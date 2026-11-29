@@ -1,20 +1,22 @@
 # oxicache
 
-In-memory cache server in Rust: [S3-FIFO](https://s3fifo.com) eviction, length-prefixed binary
+In-memory cache server in Rust: memcached's segmented-LRU eviction, length-prefixed binary
 frames over plain TCP (and the same frames over HTTP/1.1 for runtimes without sockets), tokio
 multi-threaded runtime. No persistence.
 
 | path | role |
 |---|---|
 | `crates/wire` (`oxicache-wire`) | binary request/response framing shared by both sides |
-| `crates/server` (`oxicache-server`) | `oxicache-server` binary: sharded S3-FIFO engine + TCP and HTTP front ends |
+| `crates/server` (`oxicache-server`) | `oxicache-server` binary: sharded segmented-LRU engine + TCP and HTTP front ends |
 | `crates/client-rs` (`oxicache-client`) | Rust `Client` library (any serde type, stored as MessagePack), `Cluster` over several servers + `oxicache-cli` |
 | `packages/client-ts` (`@oxicache/client`) | TypeScript `Client` library: TCP transport for Node and Bun, HTTP transport for anything with `fetch`, `cluster` over several servers |
 
 ## Features
 
-- **S3-FIFO eviction.** A sharded, mostly lock-free engine (one shard per CPU) under a fixed
-  memory budget: reads take no lock, writes take their shard's mutex only.
+- **Segmented-LRU eviction.** memcached's HOT/WARM/COLD policy with its default 20 % / 40 %
+  shares and age factors, in a sharded, mostly lock-free engine (one shard per CPU) under a
+  fixed memory budget: reads take no lock, writes take their shard's mutex only. Hit ratios
+  track memcached 1.6's on the traces in `bench/hitratio`.
 - **Protocols.** A binary TCP protocol for anything that can open a socket, and the same frames
   over HTTP/1.1 for edge runtimes and lambdas that only have `fetch`. A value written over TCP
   is readable over HTTP.

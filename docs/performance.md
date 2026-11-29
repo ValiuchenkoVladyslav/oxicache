@@ -32,7 +32,7 @@ since been removed: ~5 % throughput on small-value, read-heavy loads did not jus
 
 ## Arenas
 
-A bump arena does not fit the value store: S3-FIFO frees individual entries in an order
+A bump arena does not fit the value store: eviction frees individual entries in an order
 unrelated to insertion, which is exactly what bump/region allocators cannot do. The
 arena-shaped optimisation that *does* fit is reducing allocations per operation, which was
 applied instead:

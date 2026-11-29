@@ -1,0 +1,14 @@
+[package]
+name = "hitratio"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Standalone: not a member of the oxicache workspace.
+[workspace]
+
+[dependencies]
+oxicache-client = { path = "../../crates/client-rs" }
+oxicache-server = { path = "../../crates/server" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util"] }
+rmp-serde = "1"

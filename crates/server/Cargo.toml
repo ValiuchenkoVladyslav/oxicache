@@ -3,7 +3,7 @@ name = "oxicache-server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "In-memory cache server (TCP and HTTP front ends) using S3-FIFO eviction"
+description = "In-memory cache server (TCP and HTTP front ends) using memcached-style segmented-LRU eviction"
 
 [dependencies]
 oxicache-wire.workspace = true

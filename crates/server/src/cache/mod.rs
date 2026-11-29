@@ -1,11 +1,11 @@
-//! S3-FIFO cache. Keys are hashed once; the top bits pick a shard, which owns
-//! both the cuckoo index for its keys and the S3-FIFO queues that decide what
-//! stays in it. Batch reads pin an epoch once and prefetch every key's
+//! Segmented-LRU cache (memcached's HOT/WARM/COLD). Keys are hashed once; the
+//! top bits pick a shard, which owns both the cuckoo index for its keys and
+//! the queues that decide what stays in it. Batch reads pin an epoch once and prefetch every key's
 //! candidate buckets before reading any of them.
 
 mod key;
-mod s3fifo;
 mod slab;
+mod slru;
 mod table;
 
 use std::cell::Cell;
@@ -14,9 +14,9 @@ use std::num::NonZeroUsize;
 use std::sync::atomic::Ordering::Relaxed;
 
 use crossbeam_epoch as epoch;
-use s3fifo::Retired;
-use s3fifo::Shard;
-pub use s3fifo::{Entry, TooLarge};
+use slru::Retired;
+use slru::Shard;
+pub use slru::{Entry, TooLarge};
 pub use table::EntryRef;
 
 pub struct Cache {
@@ -43,7 +43,7 @@ pub struct Stats {
 
 impl Cache {
     /// Build a cache with `capacity` bytes split across `shards` (rounded up
-    /// to a power of two) independent S3-FIFO shards.
+    /// to a power of two) independent segmented-LRU shards.
     pub fn new(capacity: NonZeroUsize, shards: NonZeroUsize) -> Self {
         let n = shards.get().next_power_of_two();
         let per = capacity.get() / n;
@@ -88,7 +88,7 @@ impl Cache {
             return None;
         };
         shard.stats.get_hits.fetch_add(1, Relaxed);
-        e.touch();
+        e.touch(shard.now());
         Some(e)
     }
 
@@ -124,7 +124,7 @@ impl Cache {
             if let Some(e) = &e {
                 hits += 1;
                 e.prefetch();
-                e.touch();
+                e.touch(shard.now());
             }
             found.push(e);
         }

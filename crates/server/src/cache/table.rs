@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*, fence};
 
 use crossbeam_epoch::{self as epoch, Atomic, Guard, Owned};
 
-use super::s3fifo::Entry;
+use super::slru::Entry;
 
 const SLOTS: usize = 8;
 const MIN_BUCKETS: usize = 64;
