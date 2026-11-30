@@ -3,7 +3,6 @@
 //! the queues that decide what stays in it. Batch reads pin an epoch once and prefetch every key's
 //! candidate buckets before reading any of them.
 
-mod key;
 mod slab;
 mod slru;
 mod table;

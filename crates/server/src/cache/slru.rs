@@ -25,21 +25,18 @@
 //! accumulate.
 
 use std::collections::VecDeque;
+use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 use std::sync::atomic::{
-    AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
+    AtomicU8, AtomicU32, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
 };
 
 use crossbeam_epoch::Guard;
 use parking_lot::Mutex;
 
-use super::key::Key;
 use super::slab;
 use super::table::{EntryRef, Index, Writer, retire};
-
-/// Approximate per-entry bookkeeping overhead in bytes (Arc, atomics, index slot).
-const ENTRY_OVERHEAD: usize = 128;
 
 /// memcached's `hot_lru_pct` / `warm_lru_pct`: share of live bytes HOT and
 /// WARM may hold before their tails drop to COLD.
@@ -112,42 +109,59 @@ impl std::ops::AddAssign for Retired {
     }
 }
 
-/// Per-entry metadata stored in front of the key and value bytes.
-pub struct Meta {
-    key: Key,
+/// Allocation header of an entry. The key bytes follow it, then the value
+/// bytes, all in one slab chunk: no fixed-size key slot, no second
+/// allocation for long keys. 32 bytes, so in a 32-aligned chunk it never
+/// straddles a cache line.
+#[repr(C)]
+struct Header {
+    rc: AtomicU32,
+    /// Value length; frames cap keys and values far below `u32::MAX`.
+    len: u32,
     hash: u64,
+    /// Shard clock at the last write or activating hit (memcached `it->time`).
+    time: AtomicU32,
+    /// Key length.
+    klen: u32,
     /// [`FETCHED`] / [`ACTIVE`]; set by readers, cleared under the mutex.
     flags: AtomicU8,
     /// [`HOT`], [`WARM`], [`COLD`] or [`DEAD`]; written under the mutex.
     lru: AtomicU8,
-    /// Shard clock at the last write or activating hit (memcached `it->time`).
-    time: AtomicU32,
     /// Slab class of the allocation, or [`GLIBC_CLASS`] for an entry too
     /// large for the slab, so `Drop` knows where to return it.
     class: u8,
 }
 
-/// Allocation header of an entry: refcount, value length, metadata. The
-/// value bytes follow immediately; the header is 64 bytes, so they start on
-/// a cache line of their own.
-#[repr(C)]
-struct Header {
-    rc: AtomicUsize,
-    len: usize,
-    meta: Meta,
-}
-
 const HEADER: usize = std::mem::size_of::<Header>();
-const _: () = assert!(HEADER == 64, "entry header must be exactly one cache line");
+const _: () = assert!(HEADER == 32, "entry header must stay 32 bytes");
 /// Values at least this long are copied with non-temporal stores: their
 /// destination is a cold, recycled chunk, and streaming past the cache
 /// avoids a read-for-ownership per line (2-3x faster on 1-4 KiB copies).
 const NT_MIN: usize = 1024;
 
+/// Bytes an entry holds outside its own allocation: its index slot (8 bytes
+/// at a load factor between 7/16 and 7/8 after doubling) and its queue slot
+/// (8 bytes in a `VecDeque` that grows by doubling).
+const SLOT_OVERHEAD: usize = 24;
+
+/// Bytes the allocation for a `klen`/`vlen` entry occupies: its slab chunk,
+/// or the exact size beyond the slab.
+#[inline]
+fn footprint(klen: usize, vlen: usize) -> usize {
+    let n = HEADER + klen + vlen;
+    slab::class_of(n).map_or(n, slab::class_size)
+}
+
+/// What an entry is charged against the byte budget: everything it makes
+/// resident, so the budget bounds the process's memory, not just payloads.
+#[inline]
+fn cost_of(klen: usize, vlen: usize) -> usize {
+    footprint(klen, vlen) + SLOT_OVERHEAD
+}
+
 /// A cached item: refcount, metadata, key and value live in one allocation
-/// (plus one more for keys longer than [`super::key::INLINE`]) so a hit
-/// touches one or two adjacent cache lines. Thin (one pointer) so an index
-/// slot can hold it, immutable once built, atomically refcounted.
+/// so a hit touches one or two adjacent cache lines. Thin (one pointer) so
+/// an index slot can hold it, immutable once built, atomically refcounted.
 pub struct Entry(NonNull<Header>);
 
 // SAFETY: the allocation is immutable after construction apart from atomics.
@@ -165,7 +179,7 @@ impl Clone for Entry {
     #[inline]
     fn clone(&self) -> Self {
         let old = self.header().rc.fetch_add(1, Relaxed);
-        if old > isize::MAX as usize {
+        if old > i32::MAX as u32 {
             std::process::abort();
         }
         Self(self.0)
@@ -179,13 +193,13 @@ impl Drop for Entry {
             return;
         }
         std::sync::atomic::fence(Acquire);
-        let len = self.header().len;
-        let class = self.meta().class;
+        let size = HEADER + self.header().klen as usize + self.header().len as usize;
+        let class = self.header().class;
         // SAFETY: last handle; nobody else can observe the allocation.
         unsafe {
             std::ptr::drop_in_place(self.0.as_ptr());
             if class == GLIBC_CLASS {
-                std::alloc::dealloc(self.0.as_ptr() as *mut u8, glibc_layout(len));
+                std::alloc::dealloc(self.0.as_ptr() as *mut u8, glibc_layout(size));
             } else {
                 slab::free(self.0.cast(), class);
             }
@@ -193,25 +207,30 @@ impl Drop for Entry {
     }
 }
 
-/// [`Meta::class`] value of an entry allocated by the global allocator
+/// [`Header::class`] value of an entry allocated by the global allocator
 /// because it is larger than the slab serves ([`slab::MAX_SLAB`]).
 const GLIBC_CLASS: u8 = u8::MAX;
 
 /// Layout of a beyond-the-slab entry: exact size, natural alignment.
 #[inline]
-fn glibc_layout(len: usize) -> std::alloc::Layout {
-    std::alloc::Layout::from_size_align(HEADER + len, std::mem::align_of::<Header>())
+fn glibc_layout(size: usize) -> std::alloc::Layout {
+    std::alloc::Layout::from_size_align(size, std::mem::align_of::<Header>())
         .expect("entry size overflow")
 }
 
 impl Entry {
-    pub(super) fn new(key: Key, value: &[u8], hash: u64) -> Self {
-        // The slab serves every size it covers 64-byte aligned from huge
+    pub(super) fn new(key: &[u8], value: &[u8], hash: u64) -> Self {
+        let (klen, len) = (
+            u32::try_from(key.len()).expect("key length fits u32"),
+            u32::try_from(value.len()).expect("value length fits u32"),
+        );
+        let size = HEADER + key.len() + value.len();
+        // The slab serves every size it covers 32-byte aligned from huge
         // pages; only entries beyond it go to the global allocator.
-        let (p, class) = if let Some((p, class)) = slab::alloc(HEADER + value.len()) {
+        let (p, class) = if let Some((p, class)) = slab::alloc(size) {
             (p.cast::<Header>(), class)
         } else {
-            let layout = glibc_layout(value.len());
+            let layout = glibc_layout(size);
             // SAFETY: `layout` is nonzero-sized.
             let p = unsafe { std::alloc::alloc(layout) } as *mut Header;
             let Some(p) = NonNull::new(p) else {
@@ -219,23 +238,22 @@ impl Entry {
             };
             (p, GLIBC_CLASS)
         };
-        // SAFETY: the chunk holds `HEADER + value.len()` bytes; the header
-        // is written before use and the value bytes are fully initialised
-        // by `copy_value`.
+        // SAFETY: the chunk holds `size` bytes; the header is written
+        // before use, then the key and the value fill the rest.
         unsafe {
             p.as_ptr().write(Header {
-                rc: AtomicUsize::new(1),
-                len: value.len(),
-                meta: Meta {
-                    key,
-                    hash,
-                    flags: AtomicU8::new(0),
-                    lru: AtomicU8::new(HOT),
-                    time: AtomicU32::new(0),
-                    class,
-                },
+                rc: AtomicU32::new(1),
+                len,
+                hash,
+                time: AtomicU32::new(0),
+                klen,
+                flags: AtomicU8::new(0),
+                lru: AtomicU8::new(HOT),
+                class,
             });
-            copy_value(p.as_ptr().cast::<u8>().add(HEADER), value);
+            let data = p.as_ptr().cast::<u8>().add(HEADER);
+            std::ptr::copy_nonoverlapping(key.as_ptr(), data, key.len());
+            copy_value(data.add(key.len()), value);
             Self(p)
         }
     }
@@ -247,21 +265,27 @@ impl Entry {
     }
 
     #[inline]
-    fn meta(&self) -> &Meta {
-        &self.header().meta
+    fn meta(&self) -> &Header {
+        self.header()
+    }
+
+    #[inline]
+    fn data(&self) -> *const u8 {
+        // SAFETY: the key and value bytes follow the header.
+        unsafe { self.0.as_ptr().cast::<u8>().add(HEADER) }
     }
 
     #[inline]
     pub fn key(&self) -> &[u8] {
-        self.meta().key.as_slice()
+        // SAFETY: `klen` initialised key bytes follow the header.
+        unsafe { std::slice::from_raw_parts(self.data(), self.header().klen as usize) }
     }
 
     #[inline]
     pub fn value(&self) -> &[u8] {
-        // SAFETY: `len` initialised bytes follow the header.
-        unsafe {
-            std::slice::from_raw_parts(self.0.as_ptr().cast::<u8>().add(HEADER), self.header().len)
-        }
+        let h = self.header();
+        // SAFETY: `len` initialised value bytes follow the key.
+        unsafe { std::slice::from_raw_parts(self.data().add(h.klen as usize), h.len as usize) }
     }
 
     /// Hint the CPU to fetch this entry's header and the first few data lines.
@@ -271,7 +295,8 @@ impl Entry {
         {
             use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
             let p = self.0.as_ptr() as *const i8;
-            let lines = (self.header().len / 64).min(3) + 1;
+            let h = self.header();
+            let lines = ((HEADER + h.klen as usize + h.len as usize) / 64).min(3) + 1;
             // SAFETY: prefetch is a pure hint; it never faults or dereferences.
             unsafe {
                 for i in 0..lines {
@@ -281,8 +306,8 @@ impl Entry {
         }
     }
 
-    /// Hint the CPU to fetch only the header line: enough for `live`,
-    /// `freq` and [`cost`](Self::cost), which is all a queue walk reads —
+    /// Hint the CPU to fetch only the header line: enough for the queue,
+    /// flags and [`cost`](Self::cost), which is all a queue walk reads —
     /// [`prefetch`](Self::prefetch) would pull value lines in for nothing.
     #[inline]
     pub(super) fn prefetch_header(&self) {
@@ -301,7 +326,12 @@ impl Entry {
 
     #[inline]
     fn cost(&self) -> usize {
-        self.key().len() + self.value().len() + ENTRY_OVERHEAD
+        let h = self.header();
+        if h.class == GLIBC_CLASS {
+            HEADER + h.klen as usize + h.len as usize + SLOT_OVERHEAD
+        } else {
+            slab::class_size(h.class as usize) + SLOT_OVERHEAD
+        }
     }
 
     #[inline]
@@ -396,8 +426,13 @@ unsafe fn copy_value(dst: *mut u8, src: &[u8]) {
 unsafe fn copy_nontemporal(dst: *mut u8, src: &[u8]) {
     use std::arch::x86_64::{__m256i, _mm_sfence, _mm256_loadu_si256, _mm256_stream_si256};
     const V: usize = 32;
-    let head = dst.align_offset(V).min(src.len());
-    let body = (src.len() - head) / V * V;
+    // Stream whole cache lines only. The value starts wherever the key ends,
+    // so a 32-byte-aligned start can still split a line between plain and
+    // streaming stores, and a partly streamed line costs a write-combining
+    // flush per entry: +30-45 % per op on 1-2 KiB values when measured.
+    const LINE: usize = 64;
+    let head = dst.align_offset(LINE).min(src.len());
+    let body = (src.len() - head) / LINE * LINE;
     unsafe {
         std::ptr::copy_nonoverlapping(src.as_ptr(), dst, head);
         let (s, d) = (src.as_ptr().add(head), dst.add(head));
@@ -413,12 +448,110 @@ unsafe fn copy_nontemporal(dst: *mut u8, src: &[u8]) {
     }
 }
 
+/// Entries per [`Fifo`] block: 32 KiB of handles.
+const BLOCK: usize = 4096;
+
+/// A FIFO of entry handles in fixed-size blocks. Not one `VecDeque`: a
+/// queue that grows by `realloc` leaves every outgrown buffer behind as a
+/// hole in glibc's thread arena (measured at ~14 B per cached entry), and
+/// its capacity is up to twice its length. Blocks are all one size, so a
+/// block freed at one queue's head is reused at another's tail, and a queue
+/// holds at most one partly empty block at each end.
+type Block = Box<[MaybeUninit<Entry>]>;
+
+#[derive(Default)]
+struct Fifo {
+    blocks: VecDeque<Block>,
+    /// Next slot to pop in the front block.
+    head: usize,
+    /// Next slot to fill in the back block.
+    tail: usize,
+    len: usize,
+}
+
+impl Fifo {
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    /// The `i`-th entry from the head.
+    #[inline]
+    fn get(&self, i: usize) -> Option<&Entry> {
+        if i >= self.len {
+            return None;
+        }
+        let at = self.head + i;
+        // SAFETY: the `len` slots from `head` on are initialised.
+        Some(unsafe { self.blocks[at / BLOCK][at % BLOCK].assume_init_ref() })
+    }
+
+    #[inline]
+    fn front(&self) -> Option<&Entry> {
+        self.get(0)
+    }
+
+    #[inline]
+    fn push_back(&mut self, e: Entry, spare: &mut Vec<Block>) {
+        if self.blocks.is_empty() || self.tail == BLOCK {
+            let b = spare.pop().unwrap_or_else(|| Box::new_uninit_slice(BLOCK));
+            self.blocks.push_back(b);
+            self.tail = 0;
+        }
+        self.blocks.back_mut().unwrap()[self.tail].write(e);
+        self.tail += 1;
+        self.len += 1;
+    }
+
+    #[inline]
+    fn pop_front(&mut self, spare: &mut Vec<Block>) -> Option<Entry> {
+        if self.len == 0 {
+            return None;
+        }
+        // SAFETY: `len > 0`, so the head slot is initialised; advancing
+        // `head` past it hands ownership to the caller.
+        let e = unsafe { self.blocks[0][self.head].assume_init_read() };
+        self.head += 1;
+        self.len -= 1;
+        if self.len == 0 {
+            // Empty: rewind into the one remaining block.
+            self.head = 0;
+            self.tail = 0;
+        } else if self.head == BLOCK {
+            let b = self.blocks.pop_front().unwrap();
+            // Keep a few empty blocks for the next tail; free the rest.
+            if spare.len() < SPARE_BLOCKS {
+                spare.push(b);
+            }
+            self.head = 0;
+        }
+        Some(e)
+    }
+
+    #[cfg(test)]
+    fn iter(&self) -> impl Iterator<Item = &Entry> {
+        (0..self.len).map(|i| self.get(i).unwrap())
+    }
+}
+
+impl Drop for Fifo {
+    fn drop(&mut self) {
+        let mut spare = Vec::new();
+        while self.pop_front(&mut spare).is_some() {}
+    }
+}
+
+/// Empty blocks a shard keeps for reuse.
+const SPARE_BLOCKS: usize = 4;
+
 struct Queues {
     /// Proof of exclusive index write access; lives inside the mutex.
     w: Writer,
     /// HOT, WARM, COLD, indexed by `lru - 1`; head is the tail end in
     /// memcached's terms (the next entry to leave).
-    q: [VecDeque<Entry>; 3],
+    q: [Fifo; 3],
+    /// Empty [`Fifo`] blocks, shared by the three queues.
+    spare: Vec<Block>,
     /// Bytes of live entries in each queue.
     bytes: [usize; 3],
     /// Bytes of live entries across all queues.
@@ -429,8 +562,18 @@ struct Queues {
 
 impl Queues {
     #[inline]
-    fn queue(&mut self, lru: u8) -> &mut VecDeque<Entry> {
+    fn queue(&mut self, lru: u8) -> &mut Fifo {
         &mut self.q[lru as usize - 1]
+    }
+
+    #[inline]
+    fn pop(&mut self, lru: u8) -> Option<Entry> {
+        self.q[lru as usize - 1].pop_front(&mut self.spare)
+    }
+
+    #[inline]
+    fn push(&mut self, lru: u8, e: Entry) {
+        self.q[lru as usize - 1].push_back(e, &mut self.spare);
     }
 
     /// Pop dead entries off the head of `lru`, returning what that released.
@@ -440,7 +583,7 @@ impl Queues {
             if e.live() {
                 break;
             }
-            let e = self.queue(lru).pop_front().unwrap();
+            let e = self.pop(lru).unwrap();
             self.dead_bytes -= e.cost();
             r += Retired::one(&e);
         }
@@ -455,7 +598,7 @@ impl Queues {
         self.bytes[from as usize - 1] -= cost;
         self.bytes[to as usize - 1] += cost;
         e.lru().store(to, Relaxed);
-        self.queue(to).push_back(e);
+        self.push(to, e);
     }
 }
 
@@ -528,6 +671,7 @@ impl Shard {
             q: Mutex::new(Queues {
                 w: Writer::new(),
                 q: Default::default(),
+                spare: Vec::new(),
                 bytes: [0; 3],
                 used: 0,
                 dead_bytes: 0,
@@ -566,7 +710,7 @@ impl Shard {
     /// Whether an entry for `key`/`value` can ever be resident here. Every
     /// shard has the same capacity, so one shard answers for all.
     pub fn check_fits(&self, key: &[u8], value: &[u8]) -> Result<(), TooLarge> {
-        let cost = key.len() + value.len() + ENTRY_OVERHEAD;
+        let cost = cost_of(key.len(), value.len());
         if cost > self.capacity {
             return Err(TooLarge {
                 cost,
@@ -581,7 +725,7 @@ impl Shard {
     /// [`check_fits`](Self::check_fits); an oversized entry is stored anyway
     /// and simply evicts everything else.
     pub fn set(&self, key: &[u8], value: &[u8], hash: u64, guard: &Guard) -> Retired {
-        let entry = Entry::new(Key::new(key), value, hash);
+        let entry = Entry::new(key, value, hash);
         let cost = entry.cost();
         let mut retired = Retired::default();
 
@@ -611,9 +755,18 @@ impl Shard {
         }
         q.used += cost;
         q.bytes[HOT as usize - 1] += cost;
-        q.queue(HOT).push_back(entry);
+        q.push(HOT, entry);
         retired += self.juggle(&mut q, now);
         self.maybe_compact(&mut q);
+        // The next write's juggle and eviction read the queue tails; start
+        // those misses now, while this write's caller gets on with its work.
+        for v in &q.q {
+            for i in 0..2 {
+                if let Some(e) = v.get(i) {
+                    e.prefetch_header();
+                }
+            }
+        }
         retired
     }
 
@@ -690,14 +843,14 @@ impl Shard {
                 break;
             };
             if e.take_active() {
-                let e = q.queue(lru).pop_front().unwrap();
+                let e = q.pop(lru).unwrap();
                 q.relink(e, WARM);
                 moved = Pull::Moved;
                 if lru == HOT {
                     break;
                 }
             } else if over || e.age(now) > max_age {
-                let e = q.queue(lru).pop_front().unwrap();
+                let e = q.pop(lru).unwrap();
                 q.relink(e, COLD);
                 return Pull::Moved;
             } else {
@@ -714,7 +867,7 @@ impl Shard {
         let _ = q.skip_dead(COLD);
         match q.queue(COLD).front() {
             Some(e) if e.take_active() => {
-                let e = q.queue(COLD).pop_front().unwrap();
+                let e = q.pop(COLD).unwrap();
                 e.meta().time.store(now, Relaxed);
                 q.relink(e, WARM);
                 Pull::Moved
@@ -732,7 +885,7 @@ impl Shard {
         while self.pull_cold(q, now) == Pull::Moved {
             retired += q.skip_dead(COLD);
         }
-        let Some(e) = q.queue(COLD).pop_front() else {
+        let Some(e) = q.pop(COLD) else {
             return (retired != Retired::default()).then_some(retired);
         };
         let cost = e.cost();
@@ -752,35 +905,27 @@ impl Shard {
         if q.dead_bytes <= self.capacity / 4 {
             return;
         }
-        for v in &mut q.q {
-            compact(v);
+        let Queues {
+            q: queues, spare, ..
+        } = q;
+        for v in queues.iter_mut() {
+            // Stable: walk the queue once, re-appending live entries, so
+            // blocks stay full. Each liveness check dereferences an entry;
+            // prefetching a few headers ahead overlaps the misses.
+            const AHEAD: usize = 8;
+            let n = v.len();
+            for _ in 0..n {
+                if let Some(e) = v.get(AHEAD) {
+                    e.prefetch_header();
+                }
+                let e = v.pop_front(spare).unwrap();
+                if e.live() {
+                    v.push_back(e, spare);
+                }
+            }
         }
         q.dead_bytes = 0;
     }
-}
-
-/// Stable in-place removal of dead entries. Each liveness check
-/// dereferences an entry, so the walk prefetches a few headers ahead to
-/// overlap the misses.
-fn compact(q: &mut VecDeque<Entry>) {
-    const AHEAD: usize = 8;
-    let s = q.make_contiguous();
-    let n = s.len();
-    let mut w = 0;
-    for i in 0..n {
-        if let Some(e) = s.get(i + AHEAD) {
-            e.prefetch_header();
-        }
-        // SAFETY: `w <= i < n == s.len()`.
-        unsafe {
-            if s.get_unchecked(i).live() {
-                let p = s.as_mut_ptr();
-                std::ptr::swap(p.add(w), p.add(i));
-                w += 1;
-            }
-        }
-    }
-    q.truncate(w);
 }
 
 #[cfg(test)]
@@ -861,7 +1006,7 @@ mod tests {
             slab::MAX_SLAB + 100, // beyond the slab: global-allocator path
         ] {
             let v: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
-            let e = Entry::new(Key::new(b"k"), &v, 7);
+            let e = Entry::new(b"k", &v, 7);
             assert_eq!(e.value(), &v[..]);
             assert_eq!(e.key(), b"k");
             let c = e.clone();
@@ -887,7 +1032,7 @@ mod tests {
 
     #[test]
     fn respects_capacity() {
-        let cap = 100 * (ENTRY_OVERHEAD + 10 + 100);
+        let cap = 100 * (cost_of(10, 100));
         let s = shard(cap);
         for i in 0..1000 {
             set(&s, i, 100);
@@ -902,7 +1047,7 @@ mod tests {
     /// go active, leave HOT for WARM, and keep being rescued there.
     #[test]
     fn hot_keys_survive_scan() {
-        let cap = 100 * (ENTRY_OVERHEAD + 10 + 100);
+        let cap = 100 * (cost_of(10, 100));
         let s = shard(cap);
         for i in 0..10 {
             set(&s, i, 100);
@@ -943,7 +1088,7 @@ mod tests {
     /// moved to WARM instead of being evicted.
     #[test]
     fn cold_hit_moves_to_warm() {
-        let cap = 100 * (ENTRY_OVERHEAD + 10 + 100);
+        let cap = 100 * (cost_of(10, 100));
         let s = shard(cap);
         for i in 0..60 {
             set(&s, i, 100);
@@ -961,14 +1106,14 @@ mod tests {
     /// HOT and WARM stay within their byte shares once the shard is full.
     #[test]
     fn segments_respect_their_shares() {
-        let cap = 1000 * (ENTRY_OVERHEAD + 10 + 100);
+        let cap = 1000 * (cost_of(10, 100));
         let s = shard(cap);
         for i in 0..20_000 {
             set(&s, i % 3000, 100);
             hit(&s, (i * 7) % 600);
         }
         let q = s.q.lock();
-        let slack = ENTRY_OVERHEAD + 10 + 100;
+        let slack = cost_of(10, 100);
         assert!(q.bytes[HOT as usize - 1] <= q.used * HOT_PCT / 100 + slack);
         assert!(q.bytes[WARM as usize - 1] <= q.used * WARM_PCT / 100 + slack);
         assert!(q.bytes[COLD as usize - 1] > 0);
@@ -976,7 +1121,7 @@ mod tests {
 
     #[test]
     fn delete_frees_budget_and_compacts() {
-        let cap = 100 * (ENTRY_OVERHEAD + 10 + 100);
+        let cap = 100 * (cost_of(10, 100));
         let s = shard(cap);
         for i in 0..100 {
             set(&s, i, 100);
@@ -990,14 +1135,14 @@ mod tests {
             q.dead_bytes <= cap / 4,
             "compaction should bound dead bytes"
         );
-        assert!(q.q.iter().map(VecDeque::len).sum::<usize>() <= 25);
+        assert!(q.q.iter().map(Fifo::len).sum::<usize>() <= 25);
     }
 
     #[test]
     fn replacing_at_full_capacity_evicts_only_the_old_entry() {
         // Ten equal entries fill the shard exactly; overwriting one with a
         // same-sized value must keep the other nine.
-        let s = shard(10 * (key(0).len() + 100 + ENTRY_OVERHEAD));
+        let s = shard(10 * (cost_of(key(0).len(), 100)));
         for i in 0..10 {
             set(&s, i, 100);
         }
@@ -1019,7 +1164,7 @@ mod tests {
 
     #[test]
     fn evictions_count_capacity_pressure_only() {
-        let cap = 100 * (ENTRY_OVERHEAD + 10 + 100);
+        let cap = 100 * (cost_of(10, 100));
         let s = shard(cap);
         for i in 0..1000 {
             set(&s, i, 100);
@@ -1092,7 +1237,7 @@ mod tests {
     /// even while WARM is under its byte share.
     #[test]
     fn idle_warm_entries_age_out() {
-        let cap = 100 * (ENTRY_OVERHEAD + 10 + 100);
+        let cap = 100 * (cost_of(10, 100));
         let s = shard(cap);
         // Fill first: the byte shares are of live bytes, so in a near-empty
         // shard a single WARM entry is already over WARM's 40 %.

@@ -7,8 +7,9 @@
 //! are carved from [`REGION`]-sized mappings aligned to 2 MiB and advised
 //! `MADV_HUGEPAGE`, so the entry working set sits on huge pages (glibc's
 //! heap left the dTLB missing about twice per looked-up key), and every
-//! class size is a multiple of 64, so entries are cache-line aligned for
-//! free — the padded-allocation trick this replaces is not needed.
+//! class size is a multiple of [`STEP`] (32 bytes), so an entry's 32-byte
+//! header never straddles a cache line — the padded-allocation trick this
+//! replaces is not needed.
 //!
 //! Sizes above [`MAX_SLAB`] are not served; the caller keeps those on the
 //! global allocator. Memory is never returned to the kernel: the cache is
@@ -22,13 +23,24 @@ use parking_lot::Mutex;
 
 /// Largest chunk the slab serves.
 pub const MAX_SLAB: usize = 64 << 10;
-/// Sizes up to this are classed in 64-byte steps; beyond it, four classes
-/// per doubling (at most 1/4 of a chunk is padding).
+/// Granularity and alignment of the small classes. 32 rather than 64: at
+/// cache-record sizes the half-step of padding saved per entry is ~5 % of
+/// memory, and the entry header still sits within one line.
+pub const STEP: usize = 32;
+/// Sizes up to this are classed in [`STEP`]-byte steps; beyond it,
+/// [`PER_DOUBLING`] classes per doubling (at most 1/8 of a chunk is padding,
+/// against up to 1/5 for memcached's 1.25 growth factor).
 const LINEAR_MAX: usize = 1024;
-const LINEAR: usize = LINEAR_MAX / 64;
-/// Total classes: 16 linear plus 4 per doubling from 1 KiB to 64 KiB.
+const LINEAR: usize = LINEAR_MAX / STEP;
+const PER_DOUBLING: usize = 8;
+const PER_DOUBLING_BITS: usize = PER_DOUBLING.trailing_zeros() as usize;
+/// Total classes: 32 linear plus 8 per doubling from 1 KiB to 64 KiB.
 pub const CLASSES: usize =
-    LINEAR + 4 * (MAX_SLAB.trailing_zeros() - LINEAR_MAX.trailing_zeros()) as usize;
+    LINEAR + PER_DOUBLING * (MAX_SLAB.trailing_zeros() - LINEAR_MAX.trailing_zeros()) as usize;
+const _: () = assert!(
+    CLASSES < u8::MAX as usize,
+    "class ids are u8, u8::MAX is reserved"
+);
 /// A magazine refill or flush moves about this many bytes of chunks, so
 /// list-lock traffic amortises over many operations for every class.
 const BATCH_BYTES: usize = 64 << 10;
@@ -41,27 +53,27 @@ const HUGE: usize = 2 << 20;
 pub fn class_of(size: usize) -> Option<usize> {
     debug_assert!(size > 0);
     if size <= LINEAR_MAX {
-        return Some(size.div_ceil(64) - 1);
+        return Some(size.div_ceil(STEP) - 1);
     }
     if size > MAX_SLAB {
         return None;
     }
-    // For size in (2^k, 2^(k+1)], classes step by 2^(k-2).
+    // For size in (2^k, 2^(k+1)], classes step by 2^k / PER_DOUBLING.
     let k = (usize::BITS - 1 - (size - 1).leading_zeros()) as usize;
-    let step = 1 << (k - 2);
+    let step = 1 << (k - PER_DOUBLING_BITS);
     let sub = (size - (1 << k)).div_ceil(step);
-    Some(LINEAR + 4 * (k - LINEAR_MAX.trailing_zeros() as usize) + sub - 1)
+    Some(LINEAR + PER_DOUBLING * (k - LINEAR_MAX.trailing_zeros() as usize) + sub - 1)
 }
 
-/// Chunk size of `class`; always a multiple of 64.
+/// Chunk size of `class`; always a multiple of [`STEP`].
 #[inline]
 pub fn class_size(class: usize) -> usize {
     if class < LINEAR {
-        return (class + 1) * 64;
+        return (class + 1) * STEP;
     }
     let g = class - LINEAR;
-    let k = LINEAR_MAX.trailing_zeros() as usize + g / 4;
-    (1 << k) + (g % 4 + 1) * (1 << (k - 2))
+    let k = LINEAR_MAX.trailing_zeros() as usize + g / PER_DOUBLING;
+    (1 << k) + (g % PER_DOUBLING + 1) * (1 << (k - PER_DOUBLING_BITS))
 }
 
 /// Chunks a magazine moves per refill/flush.
@@ -183,7 +195,7 @@ thread_local! {
         RefCell::new(Magazines(std::array::from_fn(|_| Vec::new())));
 }
 
-/// A 64-byte-aligned chunk of at least `size` bytes and the class that
+/// A [`STEP`]-aligned chunk of at least `size` bytes and the class that
 /// [`free`] takes back, or `None` for sizes beyond [`MAX_SLAB`].
 #[inline]
 pub fn alloc(size: usize) -> Option<(NonNull<u8>, u8)> {
@@ -205,7 +217,7 @@ pub fn alloc(size: usize) -> Option<(NonNull<u8>, u8)> {
             CENTRAL.refill(class, &mut one, 1);
             one[0]
         });
-    debug_assert_eq!(p % 64, 0);
+    debug_assert_eq!(p % STEP, 0);
     // SAFETY: chunk addresses come from `map_region`, never null.
     Some((unsafe { NonNull::new_unchecked(p as *mut u8) }, class as u8))
 }
@@ -235,24 +247,24 @@ mod tests {
     use super::*;
 
     /// Every size maps to a class whose chunk fits it, wastes at most a
-    /// quarter (plus the 64-byte step), and is cache-line granular.
+    /// eighth (plus one [`STEP`]), and is [`STEP`]-granular.
     #[test]
     fn classes_cover_all_sizes() {
         let mut prev = 0;
         for c in 0..CLASSES {
             let s = class_size(c);
             assert!(s > prev, "sizes must increase");
-            assert_eq!(s % 64, 0);
+            assert_eq!(s % STEP, 0);
             assert_eq!(class_of(s), Some(c), "a class serves its own size");
             prev = s;
         }
-        assert_eq!(class_size(0), 64);
+        assert_eq!(class_size(0), STEP);
         assert_eq!(class_size(CLASSES - 1), MAX_SLAB);
         for size in 1..=MAX_SLAB {
             let c = class_of(size).expect("in range");
             let s = class_size(c);
             assert!(s >= size);
-            assert!(s - size < size / 4 + 64, "waste at {size}: {}", s - size);
+            assert!(s - size < size / 8 + STEP, "waste at {size}: {}", s - size);
             if c > 0 {
                 assert!(class_size(c - 1) < size, "not the tightest class");
             }
@@ -266,7 +278,7 @@ mod tests {
         for size in [1, 64, 65, 240, 1024, 1088, 4160, MAX_SLAB] {
             for _ in 0..10 {
                 let (p, c) = alloc(size).expect("slab size");
-                assert_eq!(p.as_ptr() as usize % 64, 0);
+                assert_eq!(p.as_ptr() as usize % STEP, 0);
                 assert!(class_size(c as usize) >= size);
                 // SAFETY: the chunk is at least `size` writable bytes.
                 unsafe {

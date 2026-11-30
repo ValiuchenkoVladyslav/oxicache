@@ -1,6 +1,6 @@
 //! Look-aside hit-ratio benchmark: replays one deterministic key trace
-//! against oxicache (over TCP, or its engine in-process), memcached, an exact
-//! LRU or a textbook S3-FIFO. Each request is a GET; a miss is followed by a SET of that key (the usual cache-aside
+//! against oxicache (over TCP, or its engine in-process), memcached, or an exact
+//! LRU. Each request is a GET; a miss is followed by a SET of that key (the usual cache-aside
 //! pattern). Requests go in chunks of `CHUNK`: one batched GET, then SETs for
 //! the misses, so both servers see the same, slightly reordered, stream.
 
@@ -65,7 +65,7 @@ fn trace(workload: &str, n: usize, seed: u64) -> Vec<u64> {
                 out.push(z.sample(&mut r));
             }
         }
-        // S3-FIFO's target: a Zipf hot set polluted by one-hit wonders
+        // A Zipf hot set polluted by one-hit wonders
         // (crawlers, long tail, unique ids) - here 50% of requests.
         "onehit" => {
             let z = Zipf::new(200_000, 0.9);
@@ -118,7 +118,6 @@ enum Backend {
     Oxi(oxicache_client::Client),
     Mc(BufReader<TcpStream>),
     Lru(Lru),
-    S3(S3),
     Lib(oxicache_server::Cache),
 }
 
@@ -147,88 +146,11 @@ impl Lru {
     }
 }
 
-/// Textbook S3-FIFO (Yang et al., SOSP'23) counted in items: small = 10%,
-/// main = 90%, ghost holds as many ids as main, 2-bit frequency, promote
-/// from small on freq > 1 (as oxicache does), reinsert in main on freq > 0.
-struct S3 {
-    small_cap: usize,
-    main_cap: usize,
-    small: std::collections::VecDeque<u64>,
-    main: std::collections::VecDeque<u64>,
-    freq: HashMap<u64, u8>, // resident ids
-    ghost: std::collections::VecDeque<u64>,
-    ghost_set: std::collections::HashSet<u64>,
-}
-impl S3 {
-    fn new(cap: usize) -> Self {
-        Self {
-            small_cap: cap / 10,
-            main_cap: cap - cap / 10,
-            small: Default::default(),
-            main: Default::default(),
-            freq: HashMap::new(),
-            ghost: Default::default(),
-            ghost_set: Default::default(),
-        }
-    }
-    fn access(&mut self, id: u64) -> bool {
-        if let Some(f) = self.freq.get_mut(&id) {
-            *f = (*f + 1).min(3);
-            return true;
-        }
-        while self.small.len() + self.main.len() >= self.small_cap + self.main_cap {
-            if self.small.len() >= self.small_cap || self.main.is_empty() {
-                self.evict_small()
-            } else {
-                self.evict_main()
-            }
-        }
-        self.freq.insert(id, 0);
-        if self.ghost_set.remove(&id) {
-            self.main.push_back(id)
-        } else {
-            self.small.push_back(id)
-        }
-        false
-    }
-    fn evict_small(&mut self) {
-        let Some(id) = self.small.pop_front() else {
-            return self.evict_main();
-        };
-        if self.freq[&id] > 1 {
-            self.freq.insert(id, 0);
-            self.main.push_back(id);
-        } else {
-            self.freq.remove(&id);
-            if self.ghost_set.insert(id) {
-                self.ghost.push_back(id)
-            }
-            while self.ghost.len() > self.main_cap {
-                let o = self.ghost.pop_front().unwrap();
-                self.ghost_set.remove(&o);
-            }
-        }
-    }
-    fn evict_main(&mut self) {
-        while let Some(id) = self.main.pop_front() {
-            let f = self.freq.get_mut(&id).unwrap();
-            if *f > 0 {
-                *f -= 1;
-                self.main.push_back(id)
-            } else {
-                self.freq.remove(&id);
-                return;
-            }
-        }
-    }
-}
-
 impl Backend {
     /// GET each id; SET the misses. Returns the number of hits.
     async fn chunk(&mut self, ids: &[u64], value: &str) -> usize {
         match self {
             Backend::Lru(l) => ids.iter().filter(|&&i| l.access(i)).count(),
-            Backend::S3(l) => ids.iter().filter(|&&i| l.access(i)).count(),
             Backend::Lib(c) => {
                 // oxicache's engine in-process; values encoded as the client would.
                 let v = rmp_serde::to_vec(value).unwrap();
@@ -314,13 +236,14 @@ async fn main() {
     let a: Vec<String> = std::env::args().collect();
     if a.len() < 5 {
         eprintln!(
-            "usage: hitratio <oxi|mc|lru|s3|lib> <addr|items|bytes/shards> <workload|fill> <requests> [warmup]"
+            "usage: hitratio <oxi|mc|lru|lib> <addr|items|bytes/shards> <workload|fill> <requests> [warmup]"
         );
         std::process::exit(2);
     }
     let n: usize = a[4].parse().unwrap();
     let warm: usize = a.get(5).map(|s| s.parse().unwrap()).unwrap_or(n / 5);
-    let value = "v".repeat(VALUE_LEN);
+    let vlen = std::env::var("VALUE_LEN").map_or(VALUE_LEN, |v| v.parse().unwrap());
+    let value = "v".repeat(vlen);
     let mut be = match a[1].as_str() {
         "oxi" => Backend::Oxi(
             oxicache_client::Client::connect(a[2].parse::<SocketAddr>().unwrap(), "t")
@@ -345,7 +268,6 @@ async fn main() {
                 shards.parse().unwrap(),
             ))
         }
-        "s3" => Backend::S3(S3::new(a[2].parse().unwrap())),
         _ => panic!("backend"),
     };
     let ids = if a[3] == "fill" {

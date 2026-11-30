@@ -17,6 +17,10 @@ multi-threaded runtime. No persistence.
   shares and age factors, in a sharded, mostly lock-free engine (one shard per CPU) under a
   fixed memory budget: reads take no lock, writes take their shard's mutex only. Hit ratios
   track memcached 1.6's on the traces in `bench/hitratio`.
+- **Compact records.** Each record is charged its real footprint (32-byte header, key and value
+  in one slab chunk, plus its index and queue slots), so the process stays within the
+  configured capacity. It uses 2–18 % less memory per record than memcached 1.6 at 16 B–4 KB
+  values (docs/performance.md, round 17).
 - **Protocols.** A binary TCP protocol for anything that can open a socket, and the same frames
   over HTTP/1.1 for edge runtimes and lambdas that only have `fetch`. A value written over TCP
   is readable over HTTP.

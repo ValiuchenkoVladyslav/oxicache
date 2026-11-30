@@ -57,11 +57,82 @@ impl Bucket {
     }
 }
 
+/// A table's bucket array, mapped straight from the kernel (zero pages are
+/// empty slots) and unmapped on drop. Not `Box<[Bucket]>`: glibc serves
+/// those from a thread arena, and every doubling of the index then leaves
+/// the previous array behind as a hole the arena keeps resident — measured
+/// at ~12 B per cached entry on top of the index itself.
+struct Buckets {
+    ptr: std::ptr::NonNull<Bucket>,
+    len: usize,
+}
+
+// SAFETY: the buckets are atomics; the mapping is owned by this value.
+unsafe impl Send for Buckets {}
+unsafe impl Sync for Buckets {}
+
+impl Buckets {
+    fn new(len: usize) -> Self {
+        let bytes = len * std::mem::size_of::<Bucket>();
+        // SAFETY: a fresh anonymous mapping; all-zero bytes are valid
+        // (empty) buckets, and mmap returns page-aligned memory, which
+        // satisfies `Bucket`'s 64-byte alignment.
+        let p = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                bytes,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if p == libc::MAP_FAILED {
+            std::alloc::handle_alloc_error(
+                std::alloc::Layout::array::<Bucket>(len).expect("bucket layout"),
+            );
+        }
+        Self {
+            ptr: std::ptr::NonNull::new(p.cast()).expect("mmap returned null"),
+            len,
+        }
+    }
+}
+
+impl std::ops::Deref for Buckets {
+    type Target = [Bucket];
+    #[inline(always)]
+    fn deref(&self) -> &[Bucket] {
+        // SAFETY: `len` buckets are mapped for the life of `self`.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+impl std::ops::DerefMut for Buckets {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut [Bucket] {
+        // SAFETY: as above, and `&mut self` is unique.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+impl Drop for Buckets {
+    fn drop(&mut self) {
+        // SAFETY: the mapping was created by `new` with this size.
+        unsafe {
+            libc::munmap(
+                self.ptr.as_ptr().cast(),
+                self.len * std::mem::size_of::<Bucket>(),
+            );
+        }
+    }
+}
+
 /// Line-aligned so the header every lookup reads (`buckets`, `mask`) never
 /// shares a line with a neighbouring allocation another thread writes.
 #[repr(align(64))]
 struct Table {
-    buckets: Box<[Bucket]>,
+    buckets: Buckets,
     mask: usize,
     /// Whether dropping this table drops the entry handles in its slots.
     /// Cleared for tables retired by a resize, whose handles moved on;
@@ -73,9 +144,7 @@ impl Table {
     fn new(buckets: usize) -> Self {
         let buckets = buckets.next_power_of_two().max(MIN_BUCKETS);
         Self {
-            buckets: (0..buckets)
-                .map(|_| Bucket(std::array::from_fn(|_| AtomicU64::new(0))))
-                .collect(),
+            buckets: Buckets::new(buckets),
             mask: buckets - 1,
             owns: AtomicBool::new(true),
         }
@@ -162,7 +231,7 @@ impl Drop for Table {
         if !*self.owns.get_mut() {
             return;
         }
-        for b in &mut self.buckets {
+        for b in self.buckets.iter_mut() {
             for s in &mut b.0 {
                 let w = *s.get_mut();
                 if w != 0 {
@@ -452,7 +521,7 @@ impl Index {
         let mut n = old_t.buckets.len() * 2;
         'retry: loop {
             let fresh = Table::new(n);
-            for b in &old_t.buckets {
+            for b in old_t.buckets.iter() {
                 for s in &b.0 {
                     let w = s.load(Relaxed);
                     if w != 0 {
@@ -520,7 +589,6 @@ pub fn retire(entry: Entry, guard: &Guard) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::key::Key;
     use super::*;
 
     fn h(k: &[u8]) -> u64 {
@@ -531,7 +599,7 @@ mod tests {
     }
 
     fn e(k: &str, v: &str) -> Entry {
-        Entry::new(Key::new(k.as_bytes()), v.as_bytes(), h(k.as_bytes()))
+        Entry::new(k.as_bytes(), v.as_bytes(), h(k.as_bytes()))
     }
 
     #[test]
@@ -703,7 +771,7 @@ mod tests {
         let hash = |i: usize| (0xABCDu64 << 48) | ((i as u64) << 8) | 0x2A;
         for i in 0..n {
             let k = format!("col{i}");
-            let e = Entry::new(Key::new(k.as_bytes()), b"v", hash(i));
+            let e = Entry::new(k.as_bytes(), b"v", hash(i));
             assert!(idx.insert(&mut w, hash(i), e, &g).is_none());
         }
         assert_eq!(idx.len(), n);
