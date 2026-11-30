@@ -6,7 +6,7 @@
  * Every client of one cluster has to agree on the mapping, so the recipe is
  * fixed and spelled out rather than tuned:
  *
- * - a hash is MurmurHash3's 32-bit x86 variant with seed 0 (`murmurhash` on
+ * - a hash is MurmurHash3's 32-bit x86 variant with seed 0 (`murmur-hash` on
  *   npm; the `murmur3` crate in Rust), which spreads
  *   near-identical names — every server of a cluster looks like every other —
  *   over the whole word;
@@ -23,7 +23,7 @@
  * `testdata/ring.tsv` pins both to the same answers.
  */
 
-import murmurhash from "murmurhash";
+import { hash32 } from "murmur-hash";
 
 /**
  * Points one server puts on the ring. Ketama uses 160; measured over 3 to 16
@@ -36,7 +36,9 @@ const utf8 = new TextEncoder();
 
 /**
  * Where `bytes` land on the ring: MurmurHash3's 32-bit x86 variant with seed 0,
- * from the `murmurhash` package (the Rust client uses the `murmur3` crate).
+ * from the `murmur-hash` package (the Rust client uses the `murmur3` crate).
+ * Typed as `Uint8Array` on purpose: `hash32` would also take a string and
+ * UTF-8-encode it, and hashes anything else as `String(value)`.
  *
  * Unkeyed by necessity: every client of a cluster has to place a key on the
  * same server without sharing a secret. A caller who picks keys can therefore
@@ -44,7 +46,7 @@ const utf8 = new TextEncoder();
  * cannot do worse than fill that server's budget.
  */
 export function hash(bytes: Uint8Array): number {
-  return murmurhash.v3(bytes, 0);
+  return hash32(bytes, 0);
 }
 
 /** One server's point on the ring, with what it takes to order it. */

@@ -7,7 +7,7 @@
 //! is fixed and spelled out rather than tuned:
 //!
 //! * a hash is MurmurHash3's 32-bit x86 variant with seed 0 (the `murmur3`
-//!   crate; `murmurhash` on npm for TypeScript), which spreads
+//!   crate; `murmur-hash` on npm for TypeScript), which spreads
 //!   near-identical names — every server of a cluster looks like every
 //!   other — over the whole word;
 //! * each server puts [`POINTS`] points on the ring, at

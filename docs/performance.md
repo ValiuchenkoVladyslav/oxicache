@@ -758,7 +758,7 @@ Engine microbenchmark, single thread, 64 MiB, minimum of 7 runs (noise on this b
 | where | input | requirement | choice |
 |---|---|---|---|
 | server key → shard, bucket, tag | keys chosen by clients, often derived from end-user input | random per process, hard to collide on purpose, a few ns | `rapidhash::fast::RandomState`, with the index made collision-proof (below) |
-| cluster ring, Rust and TypeScript clients | server names, keys | identical in both languages with no shared secret, so it cannot be keyed | MurmurHash3 x86_32, seed 0: the `murmur3` crate and the `murmurhash` npm package, replacing the hand-written copies. `testdata/ring.tsv` and the published vectors pin both |
+| cluster ring, Rust and TypeScript clients | server names, keys | identical in both languages with no shared secret, so it cannot be keyed | MurmurHash3 x86_32, seed 0: the `murmur3` crate and the `murmur-hash` npm package (native ESM, no dependencies, side-effect free), replacing the hand-written copies. `testdata/ring.tsv` and the published vectors pin both |
 | token check | the client's token | constant time | `subtle::ConstantTimeEq`, replacing a hand-written fold the compiler was free to short-circuit |
 
 Keyed hashes considered for the server, ns per key (single thread, minimum of 9 runs):
