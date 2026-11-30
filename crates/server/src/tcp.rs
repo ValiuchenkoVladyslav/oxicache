@@ -540,11 +540,13 @@ async fn by<T>(
     }
 }
 
-/// Constant-time byte comparison, so a wrong token's reply time does not
-/// reveal how many leading bytes matched. The length check short-circuits
-/// on purpose: it reveals only the token's length, which is not secret.
+/// Constant-time byte comparison (`subtle`), so a wrong token's reply time
+/// does not reveal how many leading bytes matched. Unequal lengths compare
+/// unequal at once: that reveals only the token's length, which is not
+/// secret.
 pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    use subtle::ConstantTimeEq;
+    a.ct_eq(b).into()
 }
 
 /// Route a request to the cache and append the response frame to `out`.

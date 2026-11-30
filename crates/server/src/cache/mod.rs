@@ -45,6 +45,9 @@ impl Cache {
     /// to a power of two) independent segmented-LRU shards.
     pub fn new(capacity: NonZeroUsize, shards: NonZeroUsize) -> Self {
         let n = shards.get().next_power_of_two();
+        // The shard index is the top log2(n) bits of the hash and must stay
+        // clear of the index's tag (bits 32..48).
+        assert!(n <= 1 << 16, "at most 65536 shards");
         let per = capacity.get() / n;
         Self {
             shards: (0..n).map(|_| Shard::new(per)).collect(),

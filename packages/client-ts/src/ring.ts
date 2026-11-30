@@ -6,7 +6,8 @@
  * Every client of one cluster has to agree on the mapping, so the recipe is
  * fixed and spelled out rather than tuned:
  *
- * - a hash is MurmurHash3's 32-bit x86 variant with seed 0, which spreads
+ * - a hash is MurmurHash3's 32-bit x86 variant with seed 0 (`murmurhash` on
+ *   npm; the `murmur3` crate in Rust), which spreads
  *   near-identical names — every server of a cluster looks like every other —
  *   over the whole word;
  * - each server puts {@link POINTS} points on the ring, at `hash("<name>#<i>")`
@@ -22,6 +23,8 @@
  * `testdata/ring.tsv` pins both to the same answers.
  */
 
+import murmurhash from "murmurhash";
+
 /**
  * Points one server puts on the ring. Ketama uses 160; measured over 3 to 16
  * servers and 100 000 keys, 160 leaves one server up to 16 % off its fair
@@ -29,49 +32,19 @@
  */
 export const POINTS = 512;
 
-/** MurmurHash3's two mixing constants. */
-const C1 = 0xcc9e2d51;
-const C2 = 0x1b873593;
-
 const utf8 = new TextEncoder();
 
-function rotl(x: number, r: number): number {
-  return (x << r) | (x >>> (32 - r));
-}
-
-function scramble(k: number): number {
-  return Math.imul(rotl(Math.imul(k, C1), 15), C2);
-}
-
-/** Murmur3's finaliser: a bijection that spreads every input bit over the whole word. */
-function fmix32(h: number): number {
-  let x = h ^ (h >>> 16);
-  x = Math.imul(x, 0x85ebca6b);
-  x ^= x >>> 13;
-  x = Math.imul(x, 0xc2b2ae35);
-  return (x ^ (x >>> 16)) >>> 0;
-}
-
-/** Where `bytes` land on the ring: MurmurHash3's 32-bit x86 variant with seed 0. */
+/**
+ * Where `bytes` land on the ring: MurmurHash3's 32-bit x86 variant with seed 0,
+ * from the `murmurhash` package (the Rust client uses the `murmur3` crate).
+ *
+ * Unkeyed by necessity: every client of a cluster has to place a key on the
+ * same server without sharing a secret. A caller who picks keys can therefore
+ * aim them all at one server, as with memcached's client-side hashing; it
+ * cannot do worse than fill that server's budget.
+ */
 export function hash(bytes: Uint8Array): number {
-  const n = bytes.length;
-  const blocks = n - (n % 4);
-  let h = 0;
-  for (let i = 0; i < blocks; i += 4) {
-    const k =
-      (bytes[i] as number) |
-      ((bytes[i + 1] as number) << 8) |
-      ((bytes[i + 2] as number) << 16) |
-      ((bytes[i + 3] as number) << 24);
-    h ^= scramble(k);
-    h = (Math.imul(rotl(h, 13), 5) + 0xe6546b64) | 0;
-  }
-  if (blocks !== n) {
-    let k = 0;
-    for (let i = n - 1; i >= blocks; i--) k = (k << 8) | (bytes[i] as number);
-    h ^= scramble(k);
-  }
-  return fmix32(h ^ n);
+  return murmurhash.v3(bytes, 0);
 }
 
 /** One server's point on the ring, with what it takes to order it. */

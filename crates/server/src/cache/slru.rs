@@ -36,7 +36,7 @@ use crossbeam_epoch::Guard;
 use parking_lot::Mutex;
 
 use super::slab;
-use super::table::{EntryRef, Index, Writer, retire};
+use super::table::{EntryRef, Index, Inserted, Writer, retire};
 
 /// memcached's `hot_lru_pct` / `warm_lru_pct`: share of live bytes HOT and
 /// WARM may hold before their tails drop to COLD.
@@ -737,10 +737,21 @@ impl Shard {
         // how much to evict, so overwriting a key at full capacity does not
         // evict `cost` bytes of neighbours on top of the entry it replaces.
         // The new entry is not in any queue yet, so eviction cannot reach it.
-        if let Some(old) = self.index.insert(&mut q.w, hash, entry.clone(), guard) {
-            self.kill(&mut q, &old);
-            retired += Retired::one(&old);
-            retire(old, guard);
+        match self.index.insert(&mut q.w, hash, entry.clone(), guard) {
+            Inserted::New => {}
+            Inserted::Replaced(old) => {
+                self.kill(&mut q, &old);
+                retired += Retired::one(&old);
+                retire(old, guard);
+            }
+            // Colliding hashes filled both of the key's buckets; the index
+            // pushed an unrelated entry out rather than grow. Evict it.
+            Inserted::Displaced(old) => {
+                self.kill(&mut q, &old);
+                self.stats.evictions.fetch_add(1, Relaxed);
+                retired += Retired::one(&old);
+                retire(old, guard);
+            }
         }
         // memcached `do_item_alloc_pull`: evict the COLD tail; with COLD
         // empty, drain HOT (then WARM) into it and try again.
@@ -1176,6 +1187,24 @@ mod tests {
         set(&s, 999, 100);
         assert!(del(&s, &key(999)));
         assert_eq!(s.stats.evictions.load(Relaxed), before);
+    }
+
+    /// Keys forced onto one hash, as a collision attack would: the shard
+    /// keeps at most two buckets' worth of them, counts the displaced ones
+    /// as evictions, and its byte accounting stays exact.
+    #[test]
+    fn colliding_keys_stay_bounded() {
+        let s = shard(1 << 20);
+        let g = epoch::pin();
+        for i in 0..1000 {
+            s.set(&key(i), &[0; 50], 0xDEAD_BEEF_0000_0001, &g);
+        }
+        assert!(s.len() <= 16, "{}", s.len());
+        assert_eq!(s.stats.evictions.load(Relaxed), 1000 - s.len() as u64);
+        let q = s.q.lock();
+        let per = walk(&q);
+        assert_eq!(per.iter().map(|p| p.1).sum::<usize>(), q.used);
+        assert_eq!(per.iter().map(|p| p.0).sum::<usize>(), s.len());
     }
 
     #[test]

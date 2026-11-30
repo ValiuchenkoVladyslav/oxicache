@@ -19,6 +19,7 @@ rapidhash = { version = "4.5", default-features = false, features = ["std"] }
 parking_lot = "0.12"
 crossbeam-epoch = "0.9"
 libc = "0.2"
+subtle = "2.6"
 socket2 = "0.6"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }

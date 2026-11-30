@@ -752,3 +752,37 @@ Engine microbenchmark, single thread, 64 MiB, minimum of 7 runs (noise on this b
 | get miss, 128 B | 47–67 ns | 64–67 ns | 60–64 ns |
 | set + evict, 1 KiB | 579–637 ns | 665–682 ns | 611–651 ns |
 | get hit, 1 KiB | 48–115 ns | 69–74 ns | 47–61 ns |
+
+## Hashing: one choice per use (2026-11-30)
+
+| where | input | requirement | choice |
+|---|---|---|---|
+| server key → shard, bucket, tag | keys chosen by clients, often derived from end-user input | random per process, hard to collide on purpose, a few ns | `rapidhash::fast::RandomState`, with the index made collision-proof (below) |
+| cluster ring, Rust and TypeScript clients | server names, keys | identical in both languages with no shared secret, so it cannot be keyed | MurmurHash3 x86_32, seed 0: the `murmur3` crate and the `murmurhash` npm package, replacing the hand-written copies. `testdata/ring.tsv` and the published vectors pin both |
+| token check | the client's token | constant time | `subtle::ConstantTimeEq`, replacing a hand-written fold the compiler was free to short-circuit |
+
+Keyed hashes considered for the server, ns per key (single thread, minimum of 9 runs):
+
+| key | rapidhash fast | rapidhash quality | foldhash quality | ahash | SipHash-1-3 (std) |
+|---|---|---|---|---|---|
+| 12 B | 2.4 | 3.7 | 2.9 | 3.8 | 12.6 |
+| 24 B | 4.7 | 5.5 | 5.5 | 7.2 | 16.1 |
+| 48 B | 4.8 | 6.4 | 7.3 | 9.9 | 16.2 |
+| 100 B | 6.0 | 6.7 | 6.0 | 9.4 | 27.0 |
+
+SipHash would add 10–21 ns to a 60–80 ns hit. rapidhash documents itself as "minimally" DoS
+resistant: it cannot be collided without its seed, but an interactive attacker might learn the
+seed. Safety therefore comes from the index, not the hash:
+
+- **Placement used to grow the table until it fit.** Seventeen keys with one full hash never
+  fit, so the table doubled until the process ran out of memory. Keys sharing only their low
+  bits forced the same doublings. Now a key whose two buckets are full while the table is under
+  half its 7/8 load limit displaces an occupant of its home bucket instead (counted as an
+  eviction). Growth happens only when the table is full, so its size is bounded by the live
+  entries. Crafted collisions cost their two buckets, at most 16 slots per lookup, and can evict
+  only entries in those buckets, which a token holder can already do with `DEL`.
+- **The tag shared bits with the shard index** (bits 48..64 against the top log2(shards) bits),
+  so within a shard part of the tag never varied. The tag is now bits 32..48, and asserts keep
+  bucket indices and shard indices out of it.
+
+Engine microbenchmark before and after: equal within noise.
