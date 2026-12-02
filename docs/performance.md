@@ -401,6 +401,9 @@ Decision: neither. The measurable TLS overhead that was syscall-shaped is gone w
 cheaper. If a future profile shows syscalls above ~2 per request (many connections, no
 pipelining), the cheap first step is `--per-core` plus `SO_BUSY_POLL`, not io_uring.
 
+(Revisited in round 17: io_uring now serves TCP, without tokio. What this study could not see
+from syscall counts was the scheduling side — see there.)
+
 ## memcached comparison (2026-08-30)
 
 memcached 1.6.45 (`docker.io/library/memcached`, rootless podman on the host network,
@@ -708,3 +711,112 @@ All four point the same way, mildly in oxicache's favour.
 | oxicache native vs in its container, shapes A and B, 3 alternating reps | 1.183–1.222 vs 1.200–1.214 µs/req, and 4.241–4.302 vs 4.260–4.310 — overlapping. Containerisation on `--network host` costs nothing, as the 2026-08-30 container section found |
 | memtier rate-limited to oxicache's request rate (196k/conn × 8), single key 128 B | 1.73 vs 1.71 µs/req unlimited — the gap is not an artefact of memcached being driven harder |
 | memcached text vs binary protocol | binary is cheaper: 1.54 vs 1.58, 3.55 vs 3.69, 5.42 vs 5.81 µs/req on the three single-key shapes. Unavailable for the batch rows |
+
+## Round 17: io_uring front end, HTTP and tokio removed from the server (2026-12-02)
+
+The HTTP front end is gone, and the TCP front end now runs on io_uring with no async runtime:
+the server's dependency tree has no tokio at all (`oxicache-wire`'s async `fill`/`flush` sit
+behind a default `tokio` feature the server turns off; the client keeps tokio). Measured on a
+different machine from every round above — a 4-vCPU Xeon @ 2.10 GHz Firecracker guest, Linux
+6.18 — so compare the columns, not these numbers with earlier rounds. Same harness otherwise:
+`oxicache-cli bench` on the same box, key space prefilled at the row's value size, 1 s warm-up,
+6 s runs, server CPU from `/proc`, best of 3 alternating runs for CPU/req and the median for
+req/s, `tcache_count=1024` on both sides. "tokio" is the binary built from the commit before
+this round.
+
+### Design
+
+One ring per worker thread (default: one per CPU), `SINGLE_ISSUER` + `DEFER_TASKRUN`, created
+`R_DISABLED` on the main thread so a failure is a startup error. A connection is a plain state
+machine with one operation in flight: a `recv` straight into its `FrameReader`'s spare capacity
+(request bodies stay zero-copy slices of it, as before) or a `sendmsg` straight from its
+`FrameWriter`'s pieces (a large cached value is still sent from the entry). Every completion a
+worker reaps becomes the next operations, and all of them go to the kernel in the same
+`io_uring_enter` that waits for more: one syscall per wake for every connection on the worker.
+Every worker keeps an `accept` armed on the shared listener and gives each accepted socket to
+the worker with the fewest connections, over `MSG_RING`. Timeouts are a periodic sweep that
+`shutdown(2)`s an expired socket, which completes its pending operation. TLS drives rustls by
+hand: ciphertext is received into a per-connection buffer and decrypted into the
+`FrameReader`; replies are encrypted from the writer's pieces in 256 KiB rounds with one
+vectored write each, so rustls packs values into full records (a write per piece sealed every
+≥ 1 KiB value in a record of its own: TLS 1 KiB batches +28 % CPU before that fix).
+
+### What it took to win: connection migration
+
+The first version, connections pinned where they were accepted, lost on CPU/req at light load:
+
+| profile (4 workers) | tokio | io_uring, pinned |
+|---|---|---|
+| S | 1.03 µs, 847k | 1.14 µs, 893k |
+| P1: 16 conns × 1, single key | 6.39 µs, 177k | 7.83 µs, 137k |
+| DS | 3.43 µs, 338k | 3.63 µs, 413k |
+| D | 6.17 µs, 222k | 5.48 µs, 285k |
+
+Syscalls were not the problem — 0.13 per request against tokio's 0.22 on S — and at equal,
+lower thread counts io_uring was already cheaper (S at 2 workers: 0.88 vs 0.92 µs; DS 2.54 vs
+3.57). Context switches were: on P1, 126k/2 s against tokio's 29k. Eight or sixteen connections
+spread over four rings leave each ring one or two connections, so each worker sleeps after
+almost every completion and is woken for the next one, and in a VM a wakeup of an idle vCPU is
+expensive (`finish_task_switch` 27 % of the profile against 18 %). tokio gets batching for free:
+its one epoll driver hands the woken worker every ready socket, so light load naturally runs on
+one or two threads.
+
+So connections move. Every 25 ms (at its next natural wake; no timer of its own) a worker
+measures its CPU use (`CLOCK_THREAD_CPUTIME_ID`, smoothed) and publishes it. Below 40 % of a core
+it passes half its connections to the busiest worker that, together with it, stays under 75 %;
+above 90 % it gives a quarter of its connections to the least busy worker if that one is 30
+points below it. A connection moves only between two operations — nothing in flight, nothing
+queued — as a `Box<Conn>` pointer in a `MSG_RING`'s `user_data`; the target resumes it with a
+`recv`. Threshold sweep (S / P1 / C):
+
+| thresholds (merge below, merged under, spread above) | S | P1 | C |
+|---|---|---|---|
+| 25 / 55 / 85 % | 0.73 µs, 833k | 5.95 µs, 146k | 11.87 µs, 146k |
+| **40 / 75 / 90 % (kept)** | 0.70 µs, 828k | 5.72 µs, 150k | 11.77 µs, 147k |
+| 50 / 90 / 95 % | 0.73 µs, 816k | 4.89 µs, 174k | 13.40 µs, 125k |
+
+Packing tighter helps unpipelined traffic and hurts the 4 KiB write load, which needs the
+spread; the middle setting is the only one that wins C.
+
+### Result
+
+| profile | tokio | io_uring | CPU/req | req/s |
+|---|---|---|---|---|
+| A: 8×16, 16-key batch, 128 B, 10 % writes | 2.72 µs, 424k | 2.41 µs, 439k | −11 % | +4 % |
+| S: 8×16, single key, 128 B | 0.96 µs, 884k | 0.65 µs, 855k | −32 % | −3 % |
+| D: 64×2, 16-key batch | 5.34 µs, 251k | 4.32 µs, 296k | −19 % | +18 % |
+| DS: 64×2, single key | 3.11 µs, 380k | 2.49 µs, 429k | −20 % | +13 % |
+| B: 8×16, 16-key batch, 1 KiB, 50 % writes | 10.70 µs, 183k | 9.92 µs, 190k | −7 % | +4 % |
+| C: 12×32, 8-key batch, 4 KiB, 90 % writes | 12.38 µs, 150k | 12.24 µs, 143k | −1 % | −4 % |
+| P1: 16×1, single key | 7.00 µs, 172k | 5.24 µs, 151k | −25 % | −12 % |
+| L4: 4×1, single key | 12.21 µs, 78k | 6.32 µs, 97k | −48 % | +24 % |
+| TLS A | 3.67 µs, 331k | 3.23 µs, 341k | −12 % | +3 % |
+| TLS S | 1.15 µs, 780k | 0.77 µs, 758k | −33 % | −3 % |
+| TLS B | 14.15 µs, 126k | 13.81 µs, 120k | −2 % | −5 % |
+
+Server CPU per request is lower on every profile; C and TLS B are within noise. Throughput,
+client-bound as always on a shared box, is up where there are many connections or batches and
+down 3–5 % on the 8-connection single-key and large-value shapes. The one real regression is
+P1, unpipelined requests over 16 connections: −12 % req/s at −25 % CPU. That is wake-up
+latency, not work — the server uses 0.8 cores against tokio's 1.2, and tokio's searching
+workers spin a little before parking, which keeps a vCPU from halting between requests. With a
+single connection the round trip is the same on both (L1: 23–24k req/s each).
+
+Tried and rejected, no code kept:
+
+| change | measurement | verdict |
+|---|---|---|
+| spin before sleeping, fixed 20 / 50 µs (server and client pinned to separate CPUs) | P1 225k → 276k req/s (+11 % over tokio's 249k) at tokio's CPU/req | buys latency with CPU; see below |
+| spin before sleeping, adaptive (grow while sleeps are shorter than 50 µs, halve otherwise — KVM halt-polling) | P1 +12 % req/s over tokio at equal CPU, but S 0.77 → 1.90 µs/req: pipelined load sleeps briefly and often, and spins through all of it | rejected: fails the CPU metric |
+| `min_wait` batched waits (20–50 µs, wait for 2–8 completions) | S 1.19 → 1.64–1.78 µs/req, −20 % req/s: the timer wakeups cost more than they batch | rejected |
+| no `DEFER_TASKRUN` (`COOP_TASKRUN` + `TASKRUN_FLAG`) | S within noise | rejected |
+| `IORING_RECVSEND_POLL_FIRST` on every `recv` | S +4 %, P1 within noise | rejected |
+
+Left for later: multishot `recv` with provided buffers (would keep the poll armed instead of
+re-arming one per `recv`, but needs a copy or external-buffer parsing in `FrameReader`), and
+`SEND_ZC` for multi-megabyte values. Round 10's kTLS conclusions stand.
+
+Deployment notes: the server now needs Linux 5.19+ (6.1+ for `DEFER_TASKRUN`; older kernels
+get a plain ring) and io_uring not disabled; default container seccomp profiles commonly block
+it (README). There is no HTTP listener, so `/metrics` and `/health` are gone with it; the
+counters remain, rendered by `Running::metrics()` for embedders.

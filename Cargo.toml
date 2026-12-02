@@ -10,7 +10,7 @@ license = "MIT"
 
 # Only what more than one crate uses; each crate adds the tokio features it needs.
 [workspace.dependencies]
-oxicache-wire = { path = "crates/wire" }
+oxicache-wire = { path = "crates/wire", default-features = false }
 bytes = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["io-util"] }

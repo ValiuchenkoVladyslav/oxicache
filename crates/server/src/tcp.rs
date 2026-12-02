@@ -1,12 +1,16 @@
-//! TCP front end: one tokio task per connection, requests handled inline and
-//! answered in order. Request bodies are zero-copy slices of the read buffer;
-//! responses are flushed with one vectored write once the buffered input has
-//! been drained, so pipelined requests share a single syscall each way.
+//! TCP front end: the protocol side. Configuration ([`Options`]), the
+//! connection budget, and what a connection does with the bytes it has read —
+//! authenticate, then route every complete frame to the cache and append the
+//! replies — independent of how the bytes move. The I/O itself is
+//! [`crate::uring`]: one io_uring per worker thread.
+//!
+//! Requests are answered in order. Request bodies are zero-copy slices of the
+//! read buffer; replies are sent once the buffered input has been drained, so
+//! pipelined requests share one send each way.
 //!
 //! A connection must authenticate with one `Auth` frame before anything
 //! else; the check is a single well-predicted branch per frame afterwards.
 
-use std::future::Future;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -17,17 +21,12 @@ use bytes::Bytes;
 use crossbeam_epoch as epoch;
 use oxicache_wire::io::{FrameReader, FrameWriter};
 use oxicache_wire::{self as wire, Op, Status};
-use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tokio::task::JoinSet;
-use tokio::time::Instant;
-use tokio_rustls::TlsAcceptor;
-use tracing::{debug, info, warn};
+use tracing::warn;
 
 use crate::cache::{Cache, Entry};
 use crate::error::{Error, Result};
 use crate::metrics::Metrics;
+use crate::uring::Running;
 
 /// Largest request body accepted from an authenticated peer.
 pub const MAX_FRAME: usize = wire::MAX_FRAME;
@@ -38,39 +37,38 @@ pub const MAX_AUTH_FRAME: usize = 4 << 10;
 /// times, so the total is bounded here rather than by the request size; it
 /// matches what the client accepts.
 pub const MAX_RESPONSE: usize = wire::MAX_FRAME;
-/// How long in-flight connections get to finish their current batch at shutdown.
-const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
-/// Hard cap from accept to a successful AUTH, on both front ends. It is not
-/// configurable: an unauthenticated peer gets no say in how long it may sit
-/// on a connection slot, and the idle timeout (which it could keep resetting
-/// with partial input) does not apply until it has authenticated.
+/// Hard cap from accept to a successful AUTH (a TLS handshake included). It
+/// is not configurable: an unauthenticated peer gets no say in how long it
+/// may sit on a connection slot, and the idle timeout (which it could keep
+/// resetting with partial input) does not apply until it has authenticated.
 pub const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
-/// Pause after a failed `accept`, so fd exhaustion does not spin a worker.
-const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 
-/// Settings for [`Server::bind`] and [`HttpServer::bind`](crate::HttpServer::bind).
-/// Build with [`Options::new`] and the setters; a clone shares the
-/// connection budget with the original, so binding both front ends from one
-/// `Options` gives them one limit between them.
+/// Settings for [`Server::bind`]. Build with [`Options::new`] and the
+/// setters; a clone shares the connection budget and the counters with the
+/// original.
 #[derive(Clone)]
 pub struct Options {
     /// Shared secret every connection must present in an `Auth` frame before
     /// its first request. Must not be empty: there is no unauthenticated
     /// mode.
     pub token: Box<[u8]>,
-    /// Close a connection that sends nothing for this long (on HTTP: a
-    /// keep-alive connection that starts no request). `None` never closes.
+    /// Close a connection that sends nothing (or does not read its replies)
+    /// for this long. `None` never closes.
     pub idle_timeout: Option<Duration>,
-    /// Cap on open connections across every listener bound with this
+    /// Cap on open connections across every server bound with this
     /// `Options`; `None` is unlimited.
     pub limit: Option<Arc<ConnLimit>>,
     /// Serve TLS with this configuration (see
     /// [`tls::server_config`](crate::tls::server_config)); `None` is plain
     /// TCP. The handshake counts against the [`AUTH_TIMEOUT`].
     pub tls: Option<Arc<rustls::ServerConfig>>,
-    /// Operation counters, served at `GET /metrics` by the HTTP front end.
-    /// A clone shares them, like the connection budget.
+    /// Operation counters, rendered by [`Running::metrics`]. A clone shares
+    /// them, like the connection budget.
     pub metrics: Arc<Metrics>,
+    /// I/O worker threads, each with its own io_uring (default: one per CPU).
+    pub threads: NonZeroUsize,
+    /// [`AUTH_TIMEOUT`], shortened only by this crate's own tests.
+    auth_timeout: Duration,
 }
 
 /// Idle timeout every `Options` starts with: three client heartbeats
@@ -91,6 +89,8 @@ impl Options {
             limit: Some(Arc::new(ConnLimit::new(DEFAULT_MAX_CONNECTIONS))),
             tls: None,
             metrics: Arc::new(Metrics::new()),
+            threads: std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN),
+            auth_timeout: AUTH_TIMEOUT,
         }
     }
 
@@ -109,6 +109,18 @@ impl Options {
         self.tls = config;
         self
     }
+
+    /// Serve with `n` I/O worker threads.
+    pub fn threads(mut self, n: NonZeroUsize) -> Self {
+        self.threads = n;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn auth_timeout(mut self, d: Duration) -> Self {
+        self.auth_timeout = d;
+        self
+    }
 }
 
 /// The token is a secret; a `{:?}` in a log must not print it.
@@ -119,22 +131,25 @@ impl std::fmt::Debug for Options {
             .field("idle_timeout", &self.idle_timeout)
             .field("limit", &self.limit)
             .field("tls", &self.tls.is_some())
+            .field("threads", &self.threads)
             .finish()
     }
 }
 
-/// A budget of open connections. Every listener takes a permit *before*
+/// A budget of open connections. A worker reserves a slot *before* it arms
 /// `accept`, so a full server stops accepting (peers wait in the backlog)
 /// rather than accepting and dropping.
 #[derive(Debug)]
 pub struct ConnLimit {
-    sem: Arc<Semaphore>,
     max: NonZeroUsize,
-    /// Accepted connections still being served. Distinct from the permits
-    /// in use: a listener parked in `accept` also holds one, and that is
-    /// not an open connection.
+    /// Slots taken: open connections plus `accept`s armed on their behalf.
+    reserved: AtomicUsize,
+    /// Accepted connections still being served. Distinct from `reserved`: a
+    /// worker waiting in `accept` also holds a slot, and that is not an open
+    /// connection.
     open: AtomicUsize,
-    /// Accepts that had to wait, for rate-limiting the warning.
+    /// Accepts that could not be armed for want of a slot, for
+    /// rate-limiting the warning.
     hits: AtomicU64,
 }
 
@@ -145,8 +160,8 @@ const LIMIT_WARN_EVERY: u64 = 1000;
 impl ConnLimit {
     pub fn new(max: NonZeroUsize) -> Self {
         Self {
-            sem: Arc::new(Semaphore::new(max.get())),
             max,
+            reserved: AtomicUsize::new(0),
             open: AtomicUsize::new(0),
             hits: AtomicU64::new(0),
         }
@@ -166,14 +181,20 @@ impl ConnLimit {
         self.hits.load(Ordering::Relaxed)
     }
 
-    /// Wait for a free slot; the permit is released when dropped.
-    async fn acquire(&self) -> OwnedSemaphorePermit {
-        if let Ok(p) = self.sem.clone().try_acquire_owned() {
-            return p;
-        }
-        // Another listener parked in `accept` may hold the last permit
-        // while a slot is still free; that is not the limit being hit.
-        if self.open() >= self.max.get()
+    /// Take a slot if one is free; give it back with
+    /// [`unreserve`](Self::unreserve), or turn it into an open connection
+    /// with [`opened`](Self::opened).
+    pub(crate) fn try_reserve(&self) -> bool {
+        let taken = self
+            .reserved
+            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| {
+                (n < self.max.get()).then_some(n + 1)
+            })
+            .is_ok();
+        // Another worker waiting in `accept` may hold the last slot while
+        // one is still free; that is not the limit being hit.
+        if !taken
+            && self.open() >= self.max.get()
             && self
                 .hits
                 .fetch_add(1, Ordering::Relaxed)
@@ -181,64 +202,40 @@ impl ConnLimit {
         {
             warn!(max = self.max, "connection limit reached, not accepting");
         }
-        self.sem
-            .clone()
-            .acquire_owned()
-            .await
-            .expect("never closed")
+        taken
+    }
+
+    pub(crate) fn unreserve(&self) {
+        self.reserved.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    /// A reserved slot now holds an accepted connection.
+    pub(crate) fn opened(&self) {
+        self.open.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// An accepted connection is gone: its slot is free again.
+    pub(crate) fn closed(&self) {
+        self.open.fetch_sub(1, Ordering::Relaxed);
+        self.unreserve();
     }
 }
 
-/// Take a permit if there is a limit; both accept loops call this before
-/// `accept`.
-pub(crate) async fn admit(limit: Option<&Arc<ConnLimit>>) -> Option<OwnedSemaphorePermit> {
-    Some(limit?.acquire().await)
-}
-
-/// An accepted connection's slot: counted as open for as long as it lives,
-/// and holding the permit that `admit` took for it.
-pub(crate) struct Slot {
-    _permit: Option<OwnedSemaphorePermit>,
-    limit: Option<Arc<ConnLimit>>,
-}
-
-impl Slot {
-    pub(crate) fn open(
-        limit: Option<&Arc<ConnLimit>>,
-        permit: Option<OwnedSemaphorePermit>,
-    ) -> Self {
-        if let Some(l) = limit {
-            l.open.fetch_add(1, Ordering::Relaxed);
-        }
-        Self {
-            _permit: permit,
-            limit: limit.cloned(),
-        }
-    }
-}
-
-impl Drop for Slot {
-    fn drop(&mut self) {
-        if let Some(l) = &self.limit {
-            l.open.fetch_sub(1, Ordering::Relaxed);
-        }
-    }
-}
-
-/// What a front end serves with, resolved from its `Options` once at bind
-/// and shared by every connection it accepts: one refcount per connection
-/// rather than one per field.
+/// What the server serves with, resolved from its `Options` once at bind
+/// and shared by every worker.
 pub(crate) struct Shared {
     pub(crate) cache: Arc<Cache>,
     pub(crate) token: Box<[u8]>,
     pub(crate) idle_timeout: Option<Duration>,
+    pub(crate) auth_timeout: Duration,
+    pub(crate) threads: NonZeroUsize,
     pub(crate) limit: Option<Arc<ConnLimit>>,
-    pub(crate) tls: Option<TlsAcceptor>,
+    pub(crate) tls_config: Option<Arc<rustls::ServerConfig>>,
     pub(crate) metrics: Arc<Metrics>,
 }
 
 impl Shared {
-    pub(crate) fn new(cache: Arc<Cache>, opts: Options) -> Result<Arc<Self>> {
+    fn new(cache: Arc<Cache>, opts: Options) -> Result<Arc<Self>> {
         if opts.token.is_empty() {
             return Err(Error::EmptyToken);
         }
@@ -246,8 +243,10 @@ impl Shared {
             cache,
             token: opts.token,
             idle_timeout: opts.idle_timeout,
+            auth_timeout: opts.auth_timeout,
+            threads: opts.threads,
             limit: opts.limit,
-            tls: opts.tls.map(TlsAcceptor::from),
+            tls_config: opts.tls,
             metrics: opts.metrics,
         }))
     }
@@ -258,6 +257,7 @@ impl Shared {
     }
 }
 
+/// A bound listener, not yet serving; [`start`](Self::start) it.
 pub struct Server {
     listener: std::net::TcpListener,
     shared: Arc<Shared>,
@@ -276,45 +276,24 @@ impl Server {
         self.listener.local_addr().expect("bound listener")
     }
 
-    /// Connections open under the shared limit, if there is one.
-    pub fn open_connections(&self) -> Option<usize> {
-        self.shared.open_connections()
-    }
-
     /// Whether connections are served over TLS.
     pub fn is_tls(&self) -> bool {
-        self.shared.tls.is_some()
+        self.shared.tls_config.is_some()
     }
 
-    /// Accept connections on the current runtime until the task is dropped.
-    pub async fn run(&self) {
-        self.run_until(std::future::pending::<()>()).await;
-    }
-
-    /// Accept connections until `shutdown` resolves, then stop accepting and
-    /// give open connections a moment to flush the batch they are serving.
-    pub async fn run_until(&self, shutdown: impl Future<Output = ()>) {
-        info!(addr = %self.local_addr(), tls = self.is_tls(), "listening (tcp)");
-        let l = self.listener.try_clone().expect("clone listener");
-        let mut conns = JoinSet::new();
-        tokio::select! {
-            _ = accept_loop(l, self, &mut conns) => {}
-            _ = shutdown => {}
-        }
-        if conns.is_empty() {
-            return;
-        }
-        info!(open = conns.len(), "draining connections");
-        let _ = tokio::time::timeout(DRAIN_TIMEOUT, async {
-            while conns.join_next().await.is_some() {}
-        })
-        .await;
-        conns.shutdown().await;
+    /// Start serving on [`Options::threads`] io_uring workers. The server
+    /// runs until the returned handle is stopped or dropped. Fails where
+    /// io_uring is unavailable: kernels before 5.19, `kernel.io_uring_disabled`
+    /// set, or a seccomp profile (most container runtimes' default) that
+    /// blocks `io_uring_setup`.
+    pub fn start(self) -> Result<Running> {
+        let threads = self.shared.threads;
+        crate::uring::start(self.listener, self.shared, threads).map_err(Error::Uring)
     }
 }
 
-/// A non-blocking listening socket with `SO_REUSEADDR`, shared by both front ends.
-pub(crate) fn listener(addr: SocketAddr) -> std::io::Result<std::net::TcpListener> {
+/// A listening socket with `SO_REUSEADDR`.
+fn listener(addr: SocketAddr) -> std::io::Result<std::net::TcpListener> {
     use socket2::{Domain, Protocol, Socket, Type};
     let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
     socket.set_reuse_address(true)?;
@@ -324,219 +303,48 @@ pub(crate) fn listener(addr: SocketAddr) -> std::io::Result<std::net::TcpListene
     Ok(socket.into())
 }
 
-async fn accept_loop(listener: std::net::TcpListener, server: &Server, conns: &mut JoinSet<()>) {
-    let listener = TcpListener::from_std(listener).expect("register listener");
-    loop {
-        // Reap finished tasks so the set does not grow with every connection.
-        while conns.try_join_next().is_some() {}
-        let permit = admit(server.shared.limit.as_ref()).await;
-        match listener.accept().await {
-            Ok((stream, remote)) => {
-                let shared = server.shared.clone();
-                let slot = Slot::open(shared.limit.as_ref(), permit);
-                conns.spawn(async move {
-                    // Held until the connection is done, whatever the reason.
-                    let _slot = slot;
-                    debug!(%remote, "connection open");
-                    let res = serve(stream, &shared).await;
-                    match res {
-                        Ok(true) => debug!(%remote, "idle connection closed"),
-                        Ok(false) => {}
-                        Err(e) => debug!(%remote, error = %e, "connection closed"),
-                    }
-                });
-            }
-            Err(e) => {
-                warn!(error = %e, "accept failed");
-                tokio::time::sleep(ACCEPT_BACKOFF).await;
-            }
-        }
-    }
-}
-
-/// Serve one accepted socket to its end, plain or through a TLS handshake
-/// first; `Ok(true)` means the idle timeout closed it. The handshake is
-/// under the AUTH deadline, so an unauthenticated peer's time on a slot
-/// is capped whether or not it ever completes one.
-async fn serve(stream: TcpStream, shared: &Shared) -> std::io::Result<bool> {
-    stream.set_nodelay(true)?;
-    let auth_deadline = Instant::now() + AUTH_TIMEOUT;
-    if let Some(acceptor) = &shared.tls {
-        let Some(stream) = by(Some(auth_deadline), acceptor.accept(stream)).await? else {
-            return Ok(true);
-        };
-        let (r, w) = tokio::io::split(Drained(stream));
-        serve_connection(r, w, auth_deadline, shared).await
-    } else {
-        let (r, w) = stream.into_split();
-        serve_connection(r, w, auth_deadline, shared).await
-    }
-}
-
-/// A TLS stream whose reads return every decrypted byte rustls holds, not
-/// one record. tokio-rustls's `poll_read` hands out a single plaintext
-/// chunk per call (rustls `Reader::fill_buf`), and a client sends each
-/// request as its own record, so without this the loop in
-/// [`serve_connection`] saw one or two requests per wake and flushed after
-/// each: three `writev`s per `recv` instead of one. After the inner read
-/// has done its I/O, the rest of the already-decrypted plaintext is copied
-/// out synchronously; no extra syscall.
-struct Drained(tokio_rustls::server::TlsStream<TcpStream>);
-
-impl AsyncRead for Drained {
-    fn poll_read(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        use std::io::Read;
-        let before = buf.filled().len();
-        std::task::ready!(std::pin::Pin::new(&mut self.0).poll_read(cx, buf))?;
-        if buf.filled().len() == before {
-            return std::task::Poll::Ready(Ok(()));
-        }
-        let (_, conn) = self.0.get_mut();
-        while buf.remaining() > 0 {
-            // SAFETY: `Reader::read` only writes into the slice and reports
-            // how much it wrote; nothing reads the uninitialised tail.
-            let spare = unsafe {
-                let s = buf.unfilled_mut();
-                std::slice::from_raw_parts_mut(s.as_mut_ptr().cast::<u8>(), s.len())
-            };
-            match conn.reader().read(spare) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => unsafe {
-                    buf.assume_init(n);
-                    buf.advance(n);
-                },
-            }
-        }
-        std::task::Poll::Ready(Ok(()))
-    }
-}
-
-impl AsyncWrite for Drained {
-    fn poll_write(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &[u8],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        std::pin::Pin::new(&mut self.0).poll_write(cx, buf)
-    }
-    fn poll_write_vectored(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        bufs: &[std::io::IoSlice<'_>],
-    ) -> std::task::Poll<std::io::Result<usize>> {
-        std::pin::Pin::new(&mut self.0).poll_write_vectored(cx, bufs)
-    }
-    fn is_write_vectored(&self) -> bool {
-        self.0.is_write_vectored()
-    }
-    fn poll_flush(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.0).poll_flush(cx)
-    }
-    fn poll_shutdown(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.0).poll_shutdown(cx)
-    }
-}
-
-/// Serve one connection to its end; `Ok(true)` means the AUTH or idle
-/// deadline closed it.
-async fn serve_connection<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
-    mut r: R,
-    mut w: W,
-    auth_deadline: Instant,
+/// Serve every complete frame already buffered in `reader`, appending the
+/// replies to `out`. One epoch pin (`guard`) covers the whole burst: the pins
+/// the cache takes per request become re-entrant counter bumps instead of
+/// full fences, and a single-key GET borrows its entry under this pin
+/// without touching the refcount. Returns `true` when the connection must
+/// close once `out` is sent (a refused AUTH, an oversized frame).
+pub(crate) fn serve_buffered(
+    reader: &mut FrameReader,
+    out: &mut FrameWriter,
+    authed: &mut bool,
     shared: &Shared,
-) -> std::io::Result<bool> {
+    guard: &epoch::Guard,
+) -> bool {
     let Shared {
         cache,
         token,
-        idle_timeout: idle,
         metrics,
         ..
     } = shared;
-    let mut authed = false;
-    let mut reader = FrameReader::new(MAX_AUTH_FRAME);
-    let mut out = FrameWriter::new();
     loop {
-        // Serve every complete frame already buffered, then flush once. One
-        // epoch pin covers the whole burst: the pins the cache takes per
-        // request become re-entrant counter bumps instead of full fences,
-        // and a single-key GET borrows its entry under this pin without
-        // touching the refcount. The guard must drop before any await (it
-        // is not `Send`), so a fatal reply only breaks out here and the
-        // flush that closes the connection happens below.
-        let close = {
-            let guard = epoch::pin();
-            loop {
-                match reader.next_buffered() {
-                    Ok(Some((op, body))) if authed => {
-                        dispatch(op, body, cache, metrics, &mut out, &guard)
-                    }
-                    Ok(Some((op, body))) => {
-                        let ok = op == Op::Auth as u8 && ct_eq(token, body);
-                        if ok {
-                            authed = true;
-                            reader.set_max_frame(MAX_FRAME);
-                            out.header(Status::Ok as u8, 0);
-                        } else {
-                            metrics.auth_failures.fetch_add(1, Ordering::Relaxed);
-                            out.frame(
-                                Status::Unauthorized as u8,
-                                Bytes::from_static(b"auth required"),
-                            );
-                            break true;
-                        }
-                    }
-                    Ok(None) => break false,
-                    Err(e) => {
-                        out.frame(Status::TooLarge as u8, Bytes::from(e.to_string()));
-                        break true;
-                    }
+        match reader.next_buffered() {
+            Ok(Some((op, body))) if *authed => dispatch(op, body, cache, metrics, out, guard),
+            Ok(Some((op, body))) => {
+                if op == Op::Auth as u8 && ct_eq(token, body) {
+                    *authed = true;
+                    reader.set_max_frame(MAX_FRAME);
+                    out.header(Status::Ok as u8, 0);
+                } else {
+                    metrics.auth_failures.fetch_add(1, Ordering::Relaxed);
+                    out.frame(
+                        Status::Unauthorized as u8,
+                        Bytes::from_static(b"auth required"),
+                    );
+                    return true;
                 }
             }
-        };
-        if close {
-            out.flush(&mut w).await?;
-            return Ok(false);
+            Ok(None) => return false,
+            Err(e) => {
+                out.frame(Status::TooLarge as u8, Bytes::from(e.to_string()));
+                return true;
+            }
         }
-        // Until AUTH the deadline is fixed; after it the idle clock restarts
-        // at every wait, so a peer only has to move something within each
-        // `idle` window, not finish a request. The flush is under the same
-        // clock: a peer that stops reading would otherwise park this task
-        // (and its connection slot) forever.
-        let deadline = if authed {
-            idle.map(|d| Instant::now() + d)
-        } else {
-            Some(auth_deadline)
-        };
-        let Some(()) = by(deadline, out.flush(&mut w)).await? else {
-            return Ok(true);
-        };
-        let Some(filled) = by(deadline, reader.fill(&mut r)).await? else {
-            return Ok(true);
-        };
-        if !filled {
-            return Ok(false);
-        }
-    }
-}
-
-/// Run `fut` until `deadline`, if there is one; `None` means it hit it.
-async fn by<T>(
-    deadline: Option<Instant>,
-    fut: impl Future<Output = std::io::Result<T>>,
-) -> std::io::Result<Option<T>> {
-    match deadline {
-        Some(at) => tokio::time::timeout_at(at, fut).await.ok().transpose(),
-        None => fut.await.map(Some),
     }
 }
 
@@ -919,48 +727,77 @@ mod tests {
         assert!(cache.get(b"big").is_none());
     }
 
+    use std::time::Instant;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    use crate::Running;
+
     fn opts() -> Options {
-        Options::new(b"t".to_vec())
+        Options::new(b"t".to_vec()).threads(NonZeroUsize::new(2).unwrap())
     }
 
-    fn server() -> Arc<Server> {
-        server_with(opts())
-    }
-
-    fn server_with(opts: Options) -> Arc<Server> {
-        let cache = Arc::new(Cache::new(
-            NonZeroUsize::new(1 << 20).unwrap(),
+    fn cache() -> Arc<Cache> {
+        Arc::new(Cache::new(
+            NonZeroUsize::new(64 << 20).unwrap(),
             NonZeroUsize::new(1).unwrap(),
-        ));
-        Arc::new(Server::bind("127.0.0.1:0".parse().unwrap(), cache, opts).unwrap())
+        ))
+    }
+
+    fn start(opts: Options) -> Running {
+        Server::bind("127.0.0.1:0".parse().unwrap(), cache(), opts)
+            .unwrap()
+            .start()
+            .unwrap()
     }
 
     #[test]
     fn bind_failure_is_reported() {
-        let first = server();
-        let cache = Arc::new(Cache::new(
-            NonZeroUsize::new(1 << 20).unwrap(),
-            NonZeroUsize::new(1).unwrap(),
-        ));
-        let err = Server::bind(first.local_addr(), cache.clone(), opts())
+        let first = start(opts());
+        let err = Server::bind(first.local_addr(), cache(), opts())
             .err()
             .expect("port in use");
         assert!(matches!(err, Error::Bind { addr, .. } if addr == first.local_addr()));
-        let err = Server::bind("127.0.0.1:0".parse().unwrap(), cache, Options::new(""))
+        let err = Server::bind("127.0.0.1:0".parse().unwrap(), cache(), Options::new(""))
             .err()
             .expect("empty token");
         assert!(matches!(err, Error::EmptyToken), "{err}");
     }
 
+    /// Authenticate `c` with the test token, as every client must.
+    async fn auth(c: &mut (impl AsyncReadExt + AsyncWriteExt + Unpin)) {
+        c.write_all(&wire::encode_header(Op::Auth as u8, 1))
+            .await
+            .unwrap();
+        c.write_all(b"t").await.unwrap();
+        let mut hdr = [0u8; wire::HEADER_LEN];
+        c.read_exact(&mut hdr).await.unwrap();
+        assert_eq!(wire::decode_header(&hdr).0, Status::Ok as u8);
+    }
+
+    /// Send one frame and read its reply.
+    async fn roundtrip(
+        c: &mut (impl AsyncReadExt + AsyncWriteExt + Unpin),
+        op: Op,
+        body: &[u8],
+    ) -> (u8, Vec<u8>) {
+        c.write_all(&wire::encode_header(op as u8, body.len()))
+            .await
+            .unwrap();
+        c.write_all(body).await.unwrap();
+        let mut hdr = [0u8; wire::HEADER_LEN];
+        c.read_exact(&mut hdr).await.unwrap();
+        let (st, len) = wire::decode_header(&hdr);
+        let mut body = vec![0; len];
+        c.read_exact(&mut body).await.unwrap();
+        (st, body)
+    }
+
     /// A refused token is counted; the counter is shared through `Options`.
     #[tokio::test]
     async fn wrong_token_counts_an_auth_failure() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let s = server();
-        let addr = s.local_addr();
-        let srv = s.clone();
-        tokio::spawn(async move { srv.run().await });
-        let mut c = TcpStream::connect(addr).await.unwrap();
+        let s = start(opts());
+        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
         c.write_all(&wire::encode_header(Op::Auth as u8, 5))
             .await
             .unwrap();
@@ -968,18 +805,19 @@ mod tests {
         let mut hdr = [0u8; wire::HEADER_LEN];
         c.read_exact(&mut hdr).await.unwrap();
         assert_eq!(wire::decode_header(&hdr).0, Status::Unauthorized as u8);
-        assert_eq!(s.shared.metrics.auth_failures.load(Ordering::Relaxed), 1);
+        assert!(
+            s.metrics().contains("oxicache_auth_failures_total 1\n"),
+            "{}",
+            s.metrics()
+        );
     }
 
     /// PING is an op like any other: before AUTH it is refused and the
     /// connection closed, so it cannot be used to probe without a token.
     #[tokio::test]
     async fn ping_before_auth_is_unauthorized() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let s = server();
-        let addr = s.local_addr();
-        tokio::spawn(async move { s.run().await });
-        let mut c = TcpStream::connect(addr).await.unwrap();
+        let s = start(opts());
+        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
         c.write_all(&wire::encode_header(Op::Ping as u8, 0))
             .await
             .unwrap();
@@ -991,31 +829,68 @@ mod tests {
         assert_eq!(rest, b"auth required");
     }
 
+    /// Many connections over several workers, each pipelining: every reply
+    /// comes back in order on its own connection, whichever worker accepted
+    /// it and wherever it was moved to since.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn many_pipelined_connections_across_workers() {
+        let s = start(opts().threads(NonZeroUsize::new(4).unwrap()));
+        let addr = s.local_addr();
+        let mut tasks = Vec::new();
+        for c in 0..16u32 {
+            tasks.push(tokio::spawn(async move {
+                let mut sock = TcpStream::connect(addr).await.unwrap();
+                auth(&mut sock).await;
+                // Long enough to span several rebalancing windows.
+                let until = Instant::now() + Duration::from_millis(600);
+                let mut round = 0u32;
+                while Instant::now() < until {
+                    let mut out = Vec::new();
+                    for i in 0..8u32 {
+                        let key = format!("k{c}:{i}");
+                        let val = format!("v{round}:{i}");
+                        let set = wire::encode_set(key.as_bytes(), val.as_bytes());
+                        out.extend_from_slice(&wire::encode_header(Op::Set as u8, set.len()));
+                        out.extend_from_slice(&set);
+                        out.extend_from_slice(&wire::encode_header(Op::Get as u8, key.len()));
+                        out.extend_from_slice(key.as_bytes());
+                    }
+                    sock.write_all(&out).await.unwrap();
+                    for i in 0..8u32 {
+                        let mut hdr = [0u8; wire::HEADER_LEN];
+                        sock.read_exact(&mut hdr).await.unwrap();
+                        assert_eq!(wire::decode_header(&hdr), (Status::Ok as u8, 0));
+                        sock.read_exact(&mut hdr).await.unwrap();
+                        let (st, len) = wire::decode_header(&hdr);
+                        assert_eq!(st, Status::Ok as u8);
+                        let mut v = vec![0; len];
+                        sock.read_exact(&mut v).await.unwrap();
+                        assert_eq!(v, format!("v{round}:{i}").as_bytes());
+                    }
+                    round += 1;
+                    // Light load: the workers gather the connections onto
+                    // fewer of them while they are in use.
+                    tokio::time::sleep(Duration::from_millis(20 + c as u64 % 7)).await;
+                }
+                round
+            }));
+        }
+        for t in tasks {
+            assert!(t.await.unwrap() > 0);
+        }
+    }
+
     /// A peer that sends a batch and then never reads its reply is closed
     /// by the idle timeout too, so it cannot pin a connection slot.
     #[tokio::test]
     async fn stalled_reader_is_closed_after_the_timeout() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let cache = Arc::new(Cache::new(
-            NonZeroUsize::new(64 << 20).unwrap(),
-            NonZeroUsize::new(1).unwrap(),
-        ));
-        let opts = opts().idle_timeout(Some(Duration::from_millis(200)));
-        let s = Server::bind("127.0.0.1:0".parse().unwrap(), cache, opts).unwrap();
-        let addr = s.local_addr();
-        tokio::spawn(async move { s.run().await });
-        let mut c = TcpStream::connect(addr).await.unwrap();
+        let s = start(opts().idle_timeout(Some(Duration::from_millis(200))));
+        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
         auth(&mut c).await;
         // Store a value too big for the socket buffers to absorb unread.
         let big = vec![7u8; 4 << 20];
-        let set = wire::encode_set(b"k", &big);
-        c.write_all(&wire::encode_header(Op::Set as u8, set.len()))
-            .await
-            .unwrap();
-        c.write_all(&set).await.unwrap();
-        let mut hdr = [0u8; wire::HEADER_LEN];
-        c.read_exact(&mut hdr).await.unwrap();
-        assert_eq!(wire::decode_header(&hdr), (Status::Ok as u8, 0));
+        let (st, _) = roundtrip(&mut c, Op::Set, &wire::encode_set(b"k", &big)).await;
+        assert_eq!(st, Status::Ok as u8);
         // 15 × 4 MiB stays under the response cap but far above what the
         // socket buffers can absorb unread.
         let mut get = wire::BatchEncoder::new();
@@ -1027,7 +902,7 @@ mod tests {
             .await
             .unwrap();
         c.write_all(&get).await.unwrap();
-        // Do not read for a while: the server's flush blocks on our full
+        // Do not read for a while: the server's send blocks on our full
         // receive buffer, gives up, and closes. Draining afterwards must
         // then end well short of the full 60 MiB reply.
         tokio::time::sleep(Duration::from_millis(600)).await;
@@ -1039,48 +914,45 @@ mod tests {
         assert!(n < 15 * big.len(), "reply was not cut short: {n} bytes");
     }
 
-    /// Authenticate `c` with the test token, as every client must.
-    async fn auth(c: &mut TcpStream) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        c.write_all(&wire::encode_header(Op::Auth as u8, 1))
+    /// Stopping waits for open connections, up to the drain timeout.
+    #[tokio::test]
+    async fn stop_drains_open_connections() {
+        let s = start(opts());
+        let mut conn = TcpStream::connect(s.local_addr()).await.unwrap();
+        auth(&mut conn).await;
+        let stop = tokio::task::spawn_blocking(move || s.stop());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!stop.is_finished(), "an open connection is drained first");
+        // Still served while draining.
+        assert_eq!(
+            roundtrip(&mut conn, Op::Ping, b"").await.0,
+            Status::Ok as u8
+        );
+        drop(conn);
+        tokio::time::timeout(Duration::from_secs(5), stop)
             .await
+            .expect("stop ends once the connection closes")
             .unwrap();
-        c.write_all(b"t").await.unwrap();
-        let mut hdr = [0u8; wire::HEADER_LEN];
-        c.read_exact(&mut hdr).await.unwrap();
-        assert_eq!(wire::decode_header(&hdr).0, Status::Ok as u8);
     }
 
+    /// A connection that never closes is cut after the drain timeout.
     #[tokio::test]
-    async fn shutdown_drains_open_connections() {
-        let s = server();
-        let addr = s.local_addr();
-        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        let run = tokio::spawn(async move {
-            s.run_until(async {
-                let _ = rx.await;
-            })
-            .await;
-        });
-        let conn = TcpStream::connect(addr).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        tx.send(()).unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(!run.is_finished(), "an open connection is drained first");
-        drop(conn);
-        tokio::time::timeout(Duration::from_secs(5), run)
-            .await
-            .expect("drain ends once the connection closes")
-            .unwrap();
+    async fn stop_cuts_connections_after_the_drain_timeout() {
+        let s = start(opts());
+        let mut conn = TcpStream::connect(s.local_addr()).await.unwrap();
+        auth(&mut conn).await;
+        let started = Instant::now();
+        tokio::task::spawn_blocking(move || s.stop()).await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let mut rest = Vec::new();
+        conn.read_to_end(&mut rest).await.unwrap();
+        assert!(rest.is_empty());
     }
 
     #[tokio::test]
     async fn oversized_frame_is_refused() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let s = server();
-        let addr = s.local_addr();
-        tokio::spawn(async move { s.run().await });
-        let mut c = TcpStream::connect(addr).await.unwrap();
+        let s = start(opts());
+        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
         auth(&mut c).await;
         c.write_all(&wire::encode_header(Op::Get as u8, MAX_FRAME + 1))
             .await
@@ -1095,10 +967,8 @@ mod tests {
 
     #[tokio::test]
     async fn reset_connection_is_reported_not_fatal() {
-        let s = server();
+        let s = start(opts());
         let addr = s.local_addr();
-        let srv = s.clone();
-        tokio::spawn(async move { srv.run().await });
         let c = TcpStream::connect(addr).await.unwrap();
         socket2::SockRef::from(&c)
             .set_linger(Some(Duration::ZERO))
@@ -1107,66 +977,56 @@ mod tests {
         drop(c); // RST rather than FIN
         tokio::time::sleep(Duration::from_millis(50)).await;
         // The server is still accepting.
-        let (st, _) = call(&s.shared.cache, Op::Get as u8, Bytes::from_static(b"k"));
-        assert_eq!(st, Status::NotFound);
         let mut c = TcpStream::connect(addr).await.unwrap();
         auth(&mut c).await;
-        tokio::io::AsyncWriteExt::write_all(&mut c, &wire::encode_header(Op::Set as u8, 0))
-            .await
-            .unwrap();
-        let mut hdr = [0u8; wire::HEADER_LEN];
-        tokio::io::AsyncReadExt::read_exact(&mut c, &mut hdr)
-            .await
-            .unwrap();
-        assert_eq!(wire::decode_header(&hdr).0, Status::BadRequest as u8);
+        assert_eq!(
+            roundtrip(&mut c, Op::Set, b"").await.0,
+            Status::BadRequest as u8
+        );
     }
 
     /// The cap is fixed from accept; trickling bytes does not extend it,
     /// and no idle timeout (here: none at all) softens it.
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn unauthenticated_connection_is_cut_at_the_hard_cap() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let s = server_with(opts().idle_timeout(None));
-        let addr = s.local_addr();
-        tokio::spawn(async move { s.run().await });
-        let mut c = TcpStream::connect(addr).await.unwrap();
+        let cap = Duration::from_millis(300);
+        let s = start(opts().idle_timeout(None).auth_timeout(cap));
+        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
         let start = Instant::now();
-        // Half an AUTH header, then silence: never a complete frame.
-        c.write_all(&[Op::Auth as u8, 1]).await.unwrap();
+        // Half an AUTH header, then a byte now and then: never a frame.
+        c.write_all(&[Op::Auth as u8]).await.unwrap();
+        for _ in 0..2 {
+            tokio::time::sleep(cap / 3).await;
+            let _ = c.write_all(&[1]).await;
+        }
         let mut rest = Vec::new();
-        tokio::time::timeout(AUTH_TIMEOUT * 2, c.read_to_end(&mut rest))
+        tokio::time::timeout(cap * 10, c.read_to_end(&mut rest))
             .await
             .expect("closed by the server")
             .unwrap();
         assert!(rest.is_empty(), "no reply to an incomplete frame");
-        assert!(start.elapsed() >= AUTH_TIMEOUT, "cut early");
+        assert!(start.elapsed() >= cap, "cut early");
     }
 
     #[tokio::test]
     async fn idle_connection_is_closed_after_the_timeout() {
-        use tokio::io::AsyncReadExt;
-        let s = server_with(opts().idle_timeout(Some(Duration::from_millis(200))));
-        let addr = s.local_addr();
-        tokio::spawn(async move { s.run().await });
-        let mut c = TcpStream::connect(addr).await.unwrap();
+        let s = start(opts().idle_timeout(Some(Duration::from_millis(200))));
+        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
         auth(&mut c).await;
-        let start = std::time::Instant::now();
+        let start = Instant::now();
         let mut rest = Vec::new();
         tokio::time::timeout(Duration::from_secs(5), c.read_to_end(&mut rest))
             .await
             .expect("closed by the server")
             .unwrap();
         assert!(rest.is_empty());
-        assert!(start.elapsed() >= Duration::from_millis(150), "not before");
+        assert!(start.elapsed() >= Duration::from_millis(200), "not before");
     }
 
     #[tokio::test]
     async fn connections_over_the_limit_wait_for_a_slot() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let s = server_with(opts().max_connections(NonZeroUsize::new(1)));
+        let s = start(opts().max_connections(NonZeroUsize::new(1)));
         let addr = s.local_addr();
-        let srv = s.clone();
-        tokio::spawn(async move { srv.run().await });
         let mut first = TcpStream::connect(addr).await.unwrap();
         auth(&mut first).await;
         assert_eq!(s.open_connections(), Some(1));
@@ -1195,27 +1055,30 @@ mod tests {
 
     #[tokio::test]
     async fn tls_connection_authenticates_and_serves() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let s = server_with(opts().tls(Some(crate::tls::testing::server())));
+        let s = start(opts().tls(Some(crate::tls::testing::server())));
         assert!(s.is_tls());
         let addr = s.local_addr();
-        tokio::spawn(async move { s.run().await });
         let (connector, name) = crate::tls::testing::client();
         let tcp = TcpStream::connect(addr).await.unwrap();
         let mut c = connector.connect(name, tcp).await.unwrap();
-        c.write_all(&wire::encode_header(Op::Auth as u8, 1))
-            .await
-            .unwrap();
-        c.write_all(b"t").await.unwrap();
-        let mut hdr = [0u8; wire::HEADER_LEN];
-        c.read_exact(&mut hdr).await.unwrap();
-        assert_eq!(wire::decode_header(&hdr).0, Status::Ok as u8);
-        c.write_all(&wire::encode_header(Op::Del as u8, 1))
-            .await
-            .unwrap();
-        c.write_all(b"k").await.unwrap();
-        c.read_exact(&mut hdr).await.unwrap();
-        assert_eq!(wire::decode_header(&hdr), (Status::NotFound as u8, 0));
+        auth(&mut c).await;
+        assert_eq!(
+            roundtrip(&mut c, Op::Del, b"k").await,
+            (Status::NotFound as u8, vec![])
+        );
+        // A reply far above one encryption round (and one TLS record) is
+        // streamed and arrives whole.
+        let big: Vec<u8> = (0..3 << 20).map(|i| i as u8).collect();
+        assert_eq!(
+            roundtrip(&mut c, Op::Set, &wire::encode_set(b"big", &big))
+                .await
+                .0,
+            Status::Ok as u8
+        );
+        assert_eq!(
+            roundtrip(&mut c, Op::Get, b"big").await,
+            (Status::Ok as u8, big)
+        );
         // A plain-text peer is not a TLS client: closed without a reply.
         let mut plain = TcpStream::connect(addr).await.unwrap();
         plain
@@ -1234,25 +1097,24 @@ mod tests {
 
     /// The handshake is under the AUTH cap: a peer that opens a socket to
     /// a TLS listener and never sends a ClientHello is cut at the deadline.
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn unfinished_tls_handshake_is_cut_at_the_hard_cap() {
-        use tokio::io::AsyncReadExt;
-        let s = server_with(
+        let cap = Duration::from_millis(300);
+        let s = start(
             opts()
                 .idle_timeout(None)
+                .auth_timeout(cap)
                 .tls(Some(crate::tls::testing::server())),
         );
-        let addr = s.local_addr();
-        tokio::spawn(async move { s.run().await });
-        let mut c = TcpStream::connect(addr).await.unwrap();
+        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
         let start = Instant::now();
         let mut rest = Vec::new();
-        tokio::time::timeout(AUTH_TIMEOUT * 2, c.read_to_end(&mut rest))
+        tokio::time::timeout(cap * 10, c.read_to_end(&mut rest))
             .await
             .expect("closed by the server")
             .unwrap();
         assert!(rest.is_empty());
-        assert!(start.elapsed() >= AUTH_TIMEOUT, "cut early");
+        assert!(start.elapsed() >= cap, "cut early");
     }
 
     #[test]

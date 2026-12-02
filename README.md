@@ -1,31 +1,31 @@
 # oxicache
 
 In-memory cache server in Rust: [S3-FIFO](https://s3fifo.com) eviction, length-prefixed binary
-frames over plain TCP (and the same frames over HTTP/1.1 for runtimes without sockets), tokio
-multi-threaded runtime. No persistence.
+frames over plain TCP, served by one io_uring per worker thread with no async runtime. Linux
+only (5.19+). No persistence.
 
 | path | role |
 |---|---|
 | `crates/wire` (`oxicache-wire`) | binary request/response framing shared by both sides |
-| `crates/server` (`oxicache-server`) | `oxicache-server` binary: sharded S3-FIFO engine + TCP and HTTP front ends |
+| `crates/server` (`oxicache-server`) | `oxicache-server` binary: sharded S3-FIFO engine + io_uring TCP front end |
 | `crates/client-rs` (`oxicache-client`) | Rust `Client` library (any serde type, stored as MessagePack), `Cluster` over several servers + `oxicache-cli` |
-| `packages/client-ts` (`@oxicache/client`) | TypeScript `Client` library: TCP transport for Node and Bun, HTTP transport for anything with `fetch`, `cluster` over several servers |
+| `packages/client-ts` (`@oxicache/client`) | TypeScript `Client` library: TCP transport for Node and Bun, `cluster` over several servers |
 
 ## Features
 
 - **S3-FIFO eviction.** A sharded, mostly lock-free engine (one shard per CPU) under a fixed
   memory budget: reads take no lock, writes take their shard's mutex only.
-- **Protocols.** A binary TCP protocol for anything that can open a socket, and the same frames
-  over HTTP/1.1 for edge runtimes and lambdas that only have `fetch`. A value written over TCP
-  is readable over HTTP.
+- **io_uring, thread per core.** Each worker owns its ring and its connections; every
+  completion it reaps becomes the next operations, submitted in the same `io_uring_enter` that
+  waits for more — one syscall per wake for all of a worker's connections. Light load is
+  gathered onto as few workers as can carry it and heavy load spread back out, by moving whole
+  connections between rings (docs/performance.md, round 17).
 - **Pipelining and batches.** Requests on a connection are answered in order, so clients
   pipeline freely; a `BATCH` carries up to 65 536 GET/SET/DEL ops in one round trip and answers
   each one exactly as it would be answered alone — one refused item does not affect its
   neighbours.
 - **Token auth, optionally over TLS.** A shared token is required on every connection; there is
-  no unauthenticated mode. `OXICACHE_TLS_CERT` puts both listeners on TLS 1.3.
-- **Prometheus metrics.** `GET /metrics` reports hits/misses, evictions, auth failures, bytes
-  and items used against capacity, open connections, and uptime.
+  no unauthenticated mode. `OXICACHE_TLS_CERT` switches to TLS 1.3.
 - **Encoding.** The Rust and TypeScript clients both store values as plain MessagePack, so they
   read each other's data. Rust takes any `Serialize`/`DeserializeOwned` type; TypeScript takes
   any MessagePack-representable value, checked at the type level.
@@ -43,20 +43,25 @@ multi-threaded runtime. No persistence.
 The server is configured by environment variables only; it never reads its command line.
 
 ```sh
-OXICACHE_TOKEN=s3cret OXICACHE_HTTP_ADDR=0.0.0.0:4434 OXICACHE_CAPACITY=1G cargo run --release -p oxicache-server
+OXICACHE_TOKEN=s3cret OXICACHE_CAPACITY=1G cargo run --release -p oxicache-server
 ```
 
 | variable | default | meaning |
 |---|---|---|
 | `OXICACHE_TCP_ADDR` | `0.0.0.0:4433` | address the TCP front end listens on |
-| `OXICACHE_HTTP_ADDR` | unset (HTTP off) | also serve the HTTP API on this address |
 | `OXICACHE_CAPACITY` | `1G` | memory budget for cached entries; `K`/`M`/`G` suffixes |
 | `OXICACHE_TOKEN` | required | the shared secret; must not be empty |
 | `OXICACHE_IDLE_TIMEOUT` | `300` | close a connection that sends nothing for this many seconds |
-| `OXICACHE_MAX_CONNS` | `10000` | at most this many open connections, TCP and HTTP together |
-| `OXICACHE_TLS_CERT` | unset (plain) | PEM file with the server's certificate chain and private key; set, both listeners speak TLS |
+| `OXICACHE_MAX_CONNS` | `10000` | at most this many open connections |
+| `OXICACHE_TLS_CERT` | unset (plain) | PEM file with the server's certificate chain and private key; set, the server speaks TLS |
+| `OXICACHE_THREADS` | one per CPU | I/O worker threads, each with its own io_uring |
 
-SIGINT or SIGTERM stops accepting and drains open connections before exit.
+SIGINT or SIGTERM stops accepting and drains open connections (for up to 2 s) before exit.
+
+The server needs io_uring: Linux 5.19 or later (6.1+ for its preferred ring setup), with
+`kernel.io_uring_disabled` at 0 (or the server's group allowed at 1). Where it is unavailable
+the server refuses to start and says why. There is no HTTP front end any more; a leftover
+`OXICACHE_HTTP_ADDR` is refused at startup rather than ignored.
 
 On glibc systems, run the server with `GLIBC_TUNABLES=glibc.malloc.tcache_count=1024` — worth up
 to −20 % server CPU per request under eviction-heavy load (docs/performance.md). The `Dockerfile`
@@ -70,6 +75,15 @@ podman and docker alike:
 ```sh
 podman build -t oxicache .
 podman run --rm --network host -e OXICACHE_TOKEN=s3cret oxicache
+```
+
+Default seccomp profiles commonly block the io_uring syscalls — Docker's has since 25.0, and
+other runtimes and Kubernetes' `RuntimeDefault` may too — so the container needs a profile that
+allows `io_uring_setup`, `io_uring_enter` and `io_uring_register`, or
+`--security-opt seccomp=unconfined`:
+
+```sh
+podman run --rm --network host --security-opt seccomp=unconfined -e OXICACHE_TOKEN=s3cret oxicache
 ```
 
 Prefer `--network host` for a cache: rootless port mapping routes every byte through the `pasta`
@@ -122,13 +136,10 @@ Dropping the last clone closes the connection.
 
 ## TypeScript client
 
-`packages/client-ts` is a `Client` over a pluggable `Transport`, each transport on its own subpath
-so a bundle only carries the one it imports:
-
-- `@oxicache/client/transport/tcp` — a `node:net` socket (`node:tls` with `tls`), with the same
-  framing and pipelining as the Rust client. Node 18+ and Bun.
-- `@oxicache/client/transport/http` — one `fetch` per call against the server's HTTP listener.
-  Runs wherever `fetch` does: Bun, Node 18+, edge runtimes, lambdas.
+`packages/client-ts` is a `Client` over a pluggable `Transport`. The built-in one,
+`@oxicache/client/transport/tcp`, is a `node:net` socket (`node:tls` with `tls`), with the same
+framing and pipelining as the Rust client, for Node 18+ and Bun. It lives on its own subpath, so
+a bundle that brings its own transport carries no socket code.
 
 Keys are `string` (UTF-8) or `Uint8Array`; values are any MessagePack-representable data, encoded
 with [`@msgpack/msgpack`](docs/msgpack-bench.md) and checked at the type level.
@@ -136,14 +147,10 @@ with [`@msgpack/msgpack`](docs/msgpack-bench.md) and checked at the type level.
 ```ts
 import { Client, op } from "@oxicache/client";
 import { tcp } from "@oxicache/client/transport/tcp";
-import { http } from "@oxicache/client/transport/http";
 
 const c = await Client.connect(tcp({ hostname: "127.0.0.1", port: 4433, token: "s3cret" }));
-// or, from an edge function:
-const c = await Client.connect(http({ url: "http://cache.internal:4434", token: "s3cret" }));
 // over TLS, with a private CA:
 const c = await Client.connect(tcp({ hostname: "cache.internal", port: 4433, token: "s3cret", tls: { ca } }));
-const c = await Client.connect(http({ url: "https://cache.internal:4434", token: "s3cret", tls: { ca } }));
 
 await c.set("user:7", { id: 7, name: "alice", joined: new Date() });
 const u = await c.get<User>("user:7");   // User | null
@@ -161,7 +168,7 @@ c.close();
 ```
 
 A missing key is `null`/`false`, never an error; a non-OK status rejects with `StatusError` and a
-closed transport with `ClosedError`. `http({ fetch })` takes a custom `fetch` for agents or tests.
+closed transport with `ClosedError`.
 
 ## Clusters
 
@@ -211,7 +218,7 @@ and entries can go stale across an outage, so failover can be turned off where t
 ## TLS
 
 `OXICACHE_TLS_CERT=/path/to/server.pem` is the whole switch: the file holds the certificate chain
-(leaf first) and the private key, both PEM, and its presence makes both listeners speak TLS 1.3.
+(leaf first) and the private key, both PEM, and its presence makes the server speak TLS 1.3.
 Clients are not asked for a certificate; the token still authenticates them, now encrypted.
 
 Every client takes the same two things: what to trust (a private CA's PEM, or the runtime's roots)
@@ -221,9 +228,7 @@ and the name the certificate must be issued for.
 - Rust: `Client::connect_tls(addr, Tls::trusting(ca_path, server_name)?, token)`, or a `Tls` built
   from any `rustls::ClientConfig`.
 - TypeScript: `tcp({ …, tls: true })` for the system roots or `tcp({ …, tls: { ca } })` for a
-  private CA (`serverName` when the certificate is not for `hostname`); `http({ url: "https://…",
-  tls: { ca } })` — Bun honours `tls`, other runtimes take a custom `fetch` or
-  `NODE_EXTRA_CA_CERTS`.
+  private CA (`serverName` when the certificate is not for `hostname`).
 
 `testdata/tls` holds a CA and a certificate for `localhost` / `127.0.0.1` / `::1` that the test
 suites use; they are for tests only.
@@ -232,7 +237,7 @@ suites use; they are for tests only.
 
 ```sh
 bun install            # installs the husky pre-commit hook
-bun test               # client-ts unit + e2e tests over both transports (builds and spawns the debug server)
+bun test               # client-ts unit + e2e tests (builds and spawns the debug server)
 cargo test --workspace # wire, server and client-rs unit + e2e tests
 ```
 

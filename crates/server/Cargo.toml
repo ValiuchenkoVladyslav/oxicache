@@ -3,15 +3,13 @@ name = "oxicache-server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "In-memory cache server (TCP and HTTP front ends) using S3-FIFO eviction"
+description = "In-memory cache server (TCP over io_uring) using S3-FIFO eviction"
 
 [dependencies]
 oxicache-wire.workspace = true
 bytes.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
 thiserror.workspace = true
 rustls.workspace = true
-tokio-rustls.workspace = true
 rustls-pki-types.workspace = true
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -20,9 +18,9 @@ parking_lot = "0.12"
 crossbeam-epoch = "0.9"
 libc = "0.2"
 socket2 = "0.6"
-hyper = { version = "1", features = ["http1", "server"] }
-hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
-http-body-util = "0.1"
+io-uring = "0.7.17"
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["test-util"] }
+# Test clients only; the server itself runs no async runtime.
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time"] }
+tokio-rustls.workspace = true

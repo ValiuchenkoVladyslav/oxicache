@@ -1,7 +1,7 @@
 //! Operational counters and their Prometheus text rendering. One
-//! [`Metrics`] is shared by every listener bound from one
+//! [`Metrics`] is shared by every server bound from one
 //! [`Options`](crate::tcp::Options) (a clone shares it, like the connection
-//! budget), and the HTTP front end serves it at `GET /metrics`.
+//! budget); [`Running::metrics`](crate::Running::metrics) renders it.
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
@@ -13,8 +13,7 @@ use crate::tcp::ConnLimit;
 /// holds. Cache-level numbers (hits, misses, evictions, bytes, items) live
 /// with the cache's shards and are summed when rendered.
 pub struct Metrics {
-    /// Requests refused for a wrong or missing token: one per TCP
-    /// connection, one per HTTP request.
+    /// Connections refused for a wrong or missing token.
     pub auth_failures: AtomicU64,
     /// SET requests refused because the entry exceeds the per-shard capacity.
     pub set_too_large: AtomicU64,
@@ -111,7 +110,7 @@ impl Metrics {
             metric(
                 "oxicache_open_connections",
                 "gauge",
-                "Connections currently open, TCP and HTTP together",
+                "Connections currently open",
                 l.open() as u64,
             );
             metric(

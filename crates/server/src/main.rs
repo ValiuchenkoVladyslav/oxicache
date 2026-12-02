@@ -3,17 +3,19 @@
 //!
 //! ```text
 //! OXICACHE_TCP_ADDR      address the TCP front end listens on (default 0.0.0.0:4433)
-//! OXICACHE_HTTP_ADDR     address for the HTTP front end, same protocol plus /health (default: off)
 //! OXICACHE_CAPACITY      memory budget for cached entries, e.g. 512M, 4G (default 1G)
 //! OXICACHE_TOKEN         shared secret every client must present; required, non-empty
 //! OXICACHE_IDLE_TIMEOUT  close a connection that sends nothing for this many seconds (default 300)
-//! OXICACHE_MAX_CONNS     most open connections, TCP and HTTP together (default 10000)
-//! OXICACHE_TLS_CERT      PEM file with the certificate chain and private key; set = both
-//!                        listeners speak TLS (default: unset, plain TCP and HTTP)
+//! OXICACHE_MAX_CONNS     most open connections (default 10000)
+//! OXICACHE_TLS_CERT      PEM file with the certificate chain and private key; set = TLS
+//!                        (default: unset, plain TCP)
+//! OXICACHE_THREADS       I/O worker threads, one io_uring each (default: one per CPU)
 //! ```
 //!
-//! A missing token or an unparseable value fails startup like a bind error
-//! does: the message on stderr and a non-zero exit.
+//! A missing token, an unparseable value or a kernel without io_uring fails
+//! startup like a bind error does: the message on stderr and a non-zero exit.
+//! `OXICACHE_HTTP_ADDR` is refused rather than ignored: the HTTP front end is
+//! gone, and a deployment still relying on it should find out at startup.
 
 use std::net::SocketAddr;
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -21,7 +23,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use oxicache_server::{Cache, HttpServer, Options, Server};
+use oxicache_server::{Cache, Options, Server};
 use tracing::info;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -32,12 +34,12 @@ const DEFAULT_CAPACITY: &str = "1G";
 /// All configuration, read from `OXICACHE_*` variables only.
 struct Config {
     tcp_addr: SocketAddr,
-    http_addr: Option<SocketAddr>,
     capacity: NonZeroUsize,
     token: String,
     idle_timeout: NonZeroU64,
     max_conns: NonZeroUsize,
     tls_cert: Option<PathBuf>,
+    threads: NonZeroUsize,
 }
 
 impl Config {
@@ -46,7 +48,6 @@ impl Config {
             tcp_addr: Self::env("OXICACHE_TCP_ADDR", Some(DEFAULT_TCP_ADDR), |s| {
                 Ok(s.parse()?)
             })?,
-            http_addr: Self::env_opt("OXICACHE_HTTP_ADDR", |s| Ok(s.parse()?))?,
             capacity: Self::env(
                 "OXICACHE_CAPACITY",
                 Some(DEFAULT_CAPACITY),
@@ -69,6 +70,15 @@ impl Config {
                 }
                 Ok(PathBuf::from(s))
             })?,
+            threads: Self::env(
+                "OXICACHE_THREADS",
+                Some(
+                    &std::thread::available_parallelism()
+                        .unwrap_or(NonZeroUsize::MIN)
+                        .to_string(),
+                ),
+                |s| Ok(s.parse()?),
+            )?,
         })
     }
 
@@ -120,8 +130,7 @@ impl Config {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     oxicache_wire::io::tune_allocator();
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -129,15 +138,23 @@ async fn main() -> Result<()> {
         )
         .init();
 
+    if std::env::var_os("OXICACHE_HTTP_ADDR").is_some() {
+        return Err("OXICACHE_HTTP_ADDR: the HTTP front end has been removed; \
+                    unset it and use the TCP protocol"
+            .into());
+    }
     let args = Config::from_env()?;
+    // Before any thread exists, so every worker inherits the mask and the
+    // signals are left for `sigwait` below.
+    let signals = block_shutdown_signals();
 
     // One shard per CPU, so writers on different cores rarely share a lock.
     let shards = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
     let cache = Arc::new(Cache::new(args.capacity, shards));
-    // One `Options` for both listeners, so they share one connection budget.
     let opts = Options::new(args.token)
         .idle_timeout(Some(Duration::from_secs(args.idle_timeout.get())))
         .max_connections(Some(args.max_conns))
+        .threads(args.threads)
         .tls(
             args.tls_cert
                 .as_deref()
@@ -145,55 +162,47 @@ async fn main() -> Result<()> {
                 .transpose()
                 .map_err(|e| format!("OXICACHE_TLS_CERT: {e}"))?,
         );
-    let server = Server::bind(args.tcp_addr, cache.clone(), opts.clone())?;
-    let http = args
-        .http_addr
-        .map(|a| HttpServer::bind(a, cache, opts))
-        .transpose()?;
+    let server = Server::bind(args.tcp_addr, cache, opts)?.start()?;
 
     info!(
         addr = %server.local_addr(),
-        http = http.as_ref().map(|h| h.local_addr().to_string()),
         capacity = args.capacity,
         shards,
+        threads = args.threads,
         idle_timeout = args.idle_timeout,
         max_conns = args.max_conns,
         tls = args.tls_cert.as_ref().map(|p| p.display().to_string()),
         "cache ready"
     );
 
-    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-    let stop = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
-        let _ = rx.changed().await;
-    };
-    let signal = async {
-        let signal = shutdown_signal().await;
-        info!(signal, "shutting down");
-        let _ = stop_tx.send(true);
-    };
-    tokio::join!(signal, server.run_until(stop(stop_rx.clone())), async {
-        if let Some(h) = http {
-            h.run_until(stop(stop_rx)).await;
-        }
-    });
+    let signal = wait_for(&signals);
+    info!(signal, "shutting down");
+    server.stop();
     Ok(())
 }
 
-/// Resolve to the name of the first shutdown signal: SIGINT anywhere, and
-/// SIGTERM on unix, since that is what init systems and orchestrators send.
-async fn shutdown_signal() -> &'static str {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut term = signal(SignalKind::terminate()).expect("install SIGTERM handler");
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => "SIGINT",
-            _ = term.recv() => "SIGTERM",
-        }
+/// Block SIGINT and SIGTERM (what init systems and orchestrators send) in
+/// the calling thread, returning the set for [`wait_for`].
+fn block_shutdown_signals() -> libc::sigset_t {
+    // SAFETY: plain libc signal-set manipulation on a local set.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGINT);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        set
     }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
+}
+
+/// Wait for one of the blocked signals and name it.
+fn wait_for(set: &libc::sigset_t) -> &'static str {
+    let mut sig = 0;
+    // SAFETY: `set` is a valid signal set; `sig` receives the signal.
+    while unsafe { libc::sigwait(set, &mut sig) } != 0 {}
+    if sig == libc::SIGTERM {
+        "SIGTERM"
+    } else {
         "SIGINT"
     }
 }

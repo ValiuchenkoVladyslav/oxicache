@@ -1,7 +1,8 @@
 /**
- * The package is meant to be tree-shaken into edge and lambda bundles, so
- * the main entry and the HTTP transport must not reach Bun's socket API:
- * neither by importing the TCP transport nor by touching the `Bun` global.
+ * The package is meant to be tree-shaken, so the main entry must not reach
+ * Bun's socket API: neither by importing the TCP transport nor by touching
+ * the `Bun` global. A custom transport then carries no socket code it does
+ * not use.
  */
 import { describe, expect, test } from "bun:test";
 import { dirname, resolve } from "node:path";
@@ -34,8 +35,8 @@ async function reachable(...entries: string[]): Promise<Map<string, string>> {
 }
 
 describe("module graph", () => {
-  test("index + http transport never reach Bun sockets", async () => {
-    const files = await reachable("index.ts", "transport/http.ts");
+  test("the main entry never reaches Bun sockets", async () => {
+    const files = await reachable("index.ts");
     const names = [...files.keys()].map((f) => f.slice(src.length + 1));
     expect(names).not.toContain("transport/tcp.ts");
     for (const [name, text] of files) {
@@ -55,11 +56,7 @@ describe("module graph", () => {
   test("package.json is side-effect free with a subpath per transport", async () => {
     const pkg = await Bun.file(resolve(src, "../package.json")).json();
     expect(pkg.sideEffects).toBe(false);
-    expect(Object.keys(pkg.exports)).toEqual([
-      ".",
-      "./transport/tcp",
-      "./transport/http",
-    ]);
+    expect(Object.keys(pkg.exports)).toEqual([".", "./transport/tcp"]);
     for (const sub of Object.values<Record<string, string>>(pkg.exports)) {
       // The bun condition serves the TypeScript source; everything else the build.
       expect(sub.bun).toMatch(SRC_TS);

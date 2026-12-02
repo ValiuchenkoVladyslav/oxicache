@@ -3,18 +3,19 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use oxicache_client::{Batch, Client, Error};
-use oxicache_server::{Cache, Options, Server};
+use oxicache_server::{Cache, Options, Running, Server};
 use serde::{Deserialize, Serialize};
 
-async fn start() -> (Arc<Server>, Client) {
+async fn start() -> (Running, Client) {
     let cache = Arc::new(Cache::new(
         NonZeroUsize::new(64 << 20).unwrap(),
         NonZeroUsize::new(2).unwrap(),
     ));
-    let opts = Options::new(b"t".to_vec());
-    let server = Arc::new(Server::bind("127.0.0.1:0".parse().unwrap(), cache, opts).unwrap());
-    let s = server.clone();
-    tokio::spawn(async move { s.run().await });
+    let opts = Options::new(b"t".to_vec()).threads(NonZeroUsize::new(2).unwrap());
+    let server = Server::bind("127.0.0.1:0".parse().unwrap(), cache, opts)
+        .unwrap()
+        .start()
+        .unwrap();
     let client = Client::connect(server.local_addr(), "t").await.unwrap();
     (server, client)
 }

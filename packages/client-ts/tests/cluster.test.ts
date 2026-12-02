@@ -16,7 +16,6 @@ import {
   StatusError,
   type Transport,
 } from "../src/index";
-import { http } from "../src/transport/http";
 import { tcp } from "../src/transport/tcp";
 import {
   encodeRawFrame,
@@ -27,7 +26,7 @@ import {
   type Reply,
 } from "../src/wire";
 import { must } from "./must";
-import { freePort, startServer, type TestServer } from "./server";
+import { startServer, type TestServer } from "./server";
 
 const EMPTY = new Uint8Array(0);
 const utf8 = new TextDecoder();
@@ -525,56 +524,18 @@ describe("opening and closing", () => {
   });
 });
 
-describe("over the http transport", () => {
-  let servers: TestServer[];
-
-  beforeAll(async () => {
-    servers = await Promise.all([startServer(), startServer()]);
-  });
-
-  afterAll(async () => {
-    await Promise.all(servers.map((s) => s.stop()));
-  });
-
-  test("keys spread over servers reached by fetch", async () => {
-    const t = await cluster({
-      nodes: servers.map((s) => ({
-        name: s.url,
-        open: () => http({ url: s.url, token: "any" }),
-      })),
-    });
-    const c = await Client.connect(t);
-    const keys = Array.from({ length: 40 }, (_, i) => `http:${i}`);
-    expect(new Set(keys.map((k) => t.nodeFor(k))).size).toBe(2);
-    await Promise.all(keys.map((k, i) => c.set(k, i)));
-    expect(await c.batch(keys.map((k) => op.get<number>(k)))).toEqual(
-      keys.map((_, i) => i),
-    );
-    c.close();
-  });
-
-  test("a server that is not listening is down, however lazy its transport", async () => {
-    // `http` builds its transport without any I/O, so only the round trip
-    // the cluster makes as it opens can tell that nobody is there.
-    const dead = `http://127.0.0.1:${freePort()}`;
-    const t = await cluster({
-      nodes: [must(servers[0]), { url: dead }].map((s) => ({
-        name: s.url,
-        open: () => http({ url: s.url, token: "any" }),
-      })),
-      failover: quick,
-    });
-    expect(t.live()).toEqual([must(servers[0]).url]);
+describe("lazy transports", () => {
+  test("a server that is not there is down, however lazily its transport opens", async () => {
+    // A transport may open without any I/O and fail only on its first
+    // request, so the cluster pings every server as it opens.
+    const { fakes: made, nodes } = fakes(2);
+    must(made[1]).fail = new ClosedError();
+    const t = await cluster({ nodes, failover: quick });
+    expect(t.live()).toEqual([must(nodes[0]).name]);
     t.close();
-    // With none of them listening there is no cluster at all.
-    expect(
-      cluster({
-        nodes: [dead, `http://127.0.0.1:${freePort()}`].map((url) => ({
-          name: url,
-          open: () => http({ url, token: "any" }),
-        })),
-      }),
-    ).rejects.toThrow();
+    // With none of them answering there is no cluster at all.
+    must(made[0]).fail = new ClosedError();
+    expect(cluster({ nodes })).rejects.toThrow();
   });
 });
 

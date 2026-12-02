@@ -4,24 +4,25 @@ use std::num::NonZeroUsize;
 use std::process::{Command, Output};
 use std::sync::Arc;
 
-use oxicache_server::{Cache, Options, Server};
+use oxicache_server::{Cache, Options, Running, Server};
 
-async fn start(token: &[u8]) -> Arc<Server> {
+async fn start(token: &[u8]) -> Running {
     start_with(Options::new(token.to_vec())).await
 }
 
-async fn start_with(opts: Options) -> Arc<Server> {
+async fn start_with(opts: Options) -> Running {
     let cache = Arc::new(Cache::new(
         NonZeroUsize::new(64 << 20).unwrap(),
         NonZeroUsize::new(2).unwrap(),
     ));
-    let server = Arc::new(Server::bind("127.0.0.1:0".parse().unwrap(), cache, opts).unwrap());
-    let s = server.clone();
-    tokio::spawn(async move { s.run().await });
-    server
+    let opts = opts.threads(NonZeroUsize::new(2).unwrap());
+    Server::bind("127.0.0.1:0".parse().unwrap(), cache, opts)
+        .unwrap()
+        .start()
+        .unwrap()
 }
 
-/// Run the CLI on a blocking thread so the server keeps being polled.
+/// Run the CLI on a blocking thread, so the test's runtime is not blocked.
 async fn cli(args: &[&str], env: &[(&str, &str)]) -> Output {
     let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
     let env: Vec<(String, String)> = env

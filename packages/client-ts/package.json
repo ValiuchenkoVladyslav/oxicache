@@ -1,7 +1,7 @@
 {
   "name": "@oxicache/client",
   "version": "0.1.0",
-  "description": "TypeScript client for oxicache: TCP transport for Node and Bun, HTTP transport for anywhere with fetch",
+  "description": "TypeScript client for oxicache: TCP transport for Node and Bun",
   "license": "MIT",
   "type": "module",
   "sideEffects": false,
@@ -17,11 +17,6 @@
       "types": "./dist/transport/tcp.d.ts",
       "bun": "./src/transport/tcp.ts",
       "default": "./dist/transport/tcp.js"
-    },
-    "./transport/http": {
-      "types": "./dist/transport/http.d.ts",
-      "bun": "./src/transport/http.ts",
-      "default": "./dist/transport/http.js"
     }
   },
   "files": [

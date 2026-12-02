@@ -1,7 +1,7 @@
 # The oxicache wire protocol
 
 Everything a third client needs: the frame format, the six ops, the batch envelope, the
-connection lifecycle, the HTTP mapping, and the two conventions the shipped clients share on
+connection lifecycle, and the two conventions the shipped clients share on
 top of it (MessagePack values, the cluster ring).
 
 The reference implementation is `crates/wire` (`oxicache-wire`), shared by the server and the
@@ -123,51 +123,12 @@ A single GET can name a key whose value is large, and a batch can name it many t
 response is bounded on its own rather than inferred from the request size: a value larger than
 `MAX_RESPONSE` is `TooLarge` rather than truncated.
 
-## HTTP
+## Metrics
 
-With `OXICACHE_HTTP_ADDR` set, the server also serves the same protocol over HTTP/1.1, one
-request per HTTP exchange instead of one per frame. It carries the same binary bodies — nothing
-is JSON. The op is the path, the request body is the frame body, the response body is the frame
-body, and the frame status becomes the HTTP status.
-
-```
-POST /get    body: key                  -> 200, body: value | 404, empty
-POST /set    body: u32 klen, key, value -> 200, empty
-POST /del    body: key                  -> 200, empty (deleted) | 404, empty
-POST /batch  body: items                -> 200, body: replies
-POST /ping                              -> 200, empty
-GET  /health                            -> 200, no body; never needs a token
-GET  /metrics                           -> 200, body: Prometheus text metrics
-```
-
-| frame status | HTTP status |
-|---|---|
-| Ok | 200 |
-| BadRequest | 400 |
-| Unauthorized | 401 |
-| NotFound | 404 |
-| TooLarge | 413 |
-
-An unknown path is 404 with a message, and the wrong method on a known path is 405 — a missing
-key and an unknown path are both 404, and only the latter has a body. No content type is
-declared on either side; neither reads one.
-
-There is no `AUTH` op here. Every request except `/health` carries `Authorization: Bearer
-<token>`, checked the same way per request. Every response sent before the token has been
-verified — `/health`, 401, 404, 405 — carries `Connection: close`, so an unauthenticated peer
-never gets to keep a connection alive. Otherwise keep-alive is on, and hyper's per-request header
-timeout uses the idle timeout.
-
-Request bodies are refused by the announced `Content-Length` before anything is read, and by the
-actual length while reading, so a chunked body is bounded too. Both listeners serve one cache, so
-a value written over TCP is readable over HTTP. There is no CORS handling — put a reverse proxy
-in front for that. With `OXICACHE_TLS_CERT` the listener is `https://`.
-
-### Metrics
-
-`GET /metrics` is authenticated like every other path and answers in the Prometheus text
-exposition format. Only the HTTP listener serves it, so a TCP-only deployment sets
-`OXICACHE_HTTP_ADDR` (on localhost or a private interface, say) to be scrapeable.
+The server speaks only this protocol: there is no HTTP listener, and so no `/metrics` or
+`/health` endpoint (a TCP connect, or `AUTH` + `PING`, is the health check). The counters are
+still kept, and a program embedding the server reads them in the Prometheus text exposition
+format from `Running::metrics()` to publish however it likes.
 
 | metric | type | meaning |
 |---|---|---|
@@ -177,12 +138,12 @@ exposition format. Only the HTTP listener serves it, so a TCP-only deployment se
 | `oxicache_del_misses_total` | counter | DEL requests answered not found |
 | `oxicache_evictions_total` | counter | live entries evicted to make room; deletes and replacements do not count, so sustained growth means the capacity is short |
 | `oxicache_set_too_large_total` | counter | SET requests refused because the entry exceeds the per-shard capacity |
-| `oxicache_auth_failures_total` | counter | requests refused for a wrong or missing token |
+| `oxicache_auth_failures_total` | counter | connections refused for a wrong or missing token |
 | `oxicache_accept_waits_total` | counter | accepts that had to wait for a free connection slot |
 | `oxicache_used_bytes` | gauge | bytes held by cached entries, bookkeeping included |
 | `oxicache_capacity_bytes` | gauge | configured memory budget |
 | `oxicache_items` | gauge | entries currently cached |
-| `oxicache_open_connections` | gauge | connections open, TCP and HTTP together |
+| `oxicache_open_connections` | gauge | connections open |
 | `oxicache_max_connections` | gauge | configured cap on open connections |
 | `oxicache_uptime_seconds` | gauge | seconds since the server started |
 | `oxicache_build_info{version="…"}` | gauge | always 1; the version is the label |

@@ -1,9 +1,12 @@
 # Build and runtime for the oxicache server; works with docker and podman:
 #   podman build -t oxicache .
-#   podman run --rm -e OXICACHE_TOKEN=s3cret -p 4433:4433 oxicache
+#   podman run --rm --network host --security-opt seccomp=unconfined -e OXICACHE_TOKEN=s3cret oxicache
+# The server runs on io_uring, which default seccomp profiles commonly block
+# (Docker's since 25.0): run it unconfined, or with a profile that allows
+# io_uring_setup, io_uring_enter and io_uring_register.
 # Configuration is environment variables only; see crates/server/src/main.rs
-# for the full list (OXICACHE_TCP_ADDR, OXICACHE_HTTP_ADDR, OXICACHE_CAPACITY,
-# OXICACHE_TOKEN, OXICACHE_IDLE_TIMEOUT, OXICACHE_MAX_CONNS, OXICACHE_TLS_CERT).
+# for the full list (OXICACHE_TCP_ADDR, OXICACHE_CAPACITY, OXICACHE_TOKEN,
+# OXICACHE_IDLE_TIMEOUT, OXICACHE_MAX_CONNS, OXICACHE_TLS_CERT, OXICACHE_THREADS).
 
 FROM docker.io/library/rust:1-bookworm AS build
 WORKDIR /src

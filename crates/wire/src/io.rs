@@ -1,13 +1,20 @@
-//! Zero-copy frame I/O over any async byte stream, shared by server and client.
+//! Zero-copy frame buffers, shared by server and client.
 //!
 //! [`FrameReader`] accumulates socket reads in one buffer and hands out
 //! frame bodies as slices of it. [`FrameWriter`] coalesces small frames into
 //! one buffer, queues large bodies by reference, and flushes everything with
 //! vectored writes, so a pipelined burst costs one syscall each way.
+//!
+//! Both are driven either through tokio's async I/O traits (`fill`, `flush`;
+//! feature `tokio`, used by the client) or by the caller's own I/O
+//! (`read_buf`/`filled`, `seal`/`unsent`/`advance`; used by the server's
+//! io_uring loop).
 
+#[cfg(feature = "tokio")]
 use std::io::{self, IoSlice};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+#[cfg(feature = "tokio")]
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::{HEADER_LEN, decode_header, encode_header};
@@ -16,6 +23,7 @@ use crate::{HEADER_LEN, decode_header, encode_header};
 pub const BUF: usize = 64 << 10;
 /// Bodies at or above this size are written by reference instead of copied.
 pub const INLINE_BODY: usize = 1024;
+#[cfg(feature = "tokio")]
 const MAX_IOV: usize = 64;
 
 pub struct FrameReader {
@@ -105,7 +113,35 @@ impl FrameReader {
     }
 
     /// Read more input. Returns `false` at EOF.
+    #[cfg(feature = "tokio")]
     pub async fn fill<R: AsyncRead + Unpin>(&mut self, r: &mut R) -> io::Result<bool> {
+        self.reserve_for_read();
+        Ok(r.read_buf(&mut self.buf).await? != 0)
+    }
+
+    /// Room for the next read, for callers that do their own I/O: the
+    /// spare capacity after what is buffered, grown by the same policy as
+    /// [`fill`](Self::fill). Commit what was read with
+    /// [`filled`](Self::filled). The slice stays valid (and its address
+    /// stable) until the reader is used again.
+    pub fn read_buf(&mut self) -> &mut [std::mem::MaybeUninit<u8>] {
+        self.reserve_for_read();
+        self.buf.spare_capacity_mut()
+    }
+
+    /// Mark `n` bytes at the start of [`read_buf`](Self::read_buf) as read.
+    ///
+    /// # Safety
+    ///
+    /// Those `n` bytes must have been initialised, and `n` must not exceed
+    /// the length of the slice `read_buf` returned.
+    pub unsafe fn filled(&mut self, n: usize) {
+        debug_assert!(n <= self.buf.capacity() - self.buf.len());
+        // SAFETY: the caller initialised `n` bytes of the spare capacity.
+        unsafe { self.buf.set_len(self.buf.len() + n) };
+    }
+
+    fn reserve_for_read(&mut self) {
         self.release();
         // A buffer grown for one large frame would otherwise stay pinned to
         // an idle connection for its lifetime.
@@ -130,7 +166,6 @@ impl FrameReader {
             self.buf
                 .reserve(if half_arrived { want } else { want.max(BUF) });
         }
-        Ok(r.read_buf(&mut self.buf).await? != 0)
     }
 }
 
@@ -144,6 +179,9 @@ pub struct FrameWriter {
     inline_limit: usize,
     /// Bytes queued in `pieces` and `chunk` together.
     len: usize,
+    /// How far into `pieces` a write in progress has got: whole pieces
+    /// written, then bytes of the next one.
+    sent: (usize, usize),
 }
 
 /// A spilled coalescing buffer stays mutable so a [`Mark`] inside it can
@@ -194,6 +232,7 @@ impl FrameWriter {
             pieces: Vec::new(),
             inline_limit: limit,
             len: 0,
+            sent: (0, 0),
         }
     }
 
@@ -304,41 +343,72 @@ impl FrameWriter {
     }
 
     /// Write everything queued so far.
+    #[cfg(feature = "tokio")]
     pub async fn flush<W: AsyncWrite + Unpin>(&mut self, w: &mut W) -> io::Result<()> {
-        if !self.chunk.is_empty() {
-            self.pieces.push(Piece::Own(self.chunk.split()));
-        }
-        let (mut idx, mut off) = (0, 0);
-        while idx < self.pieces.len() {
+        self.seal();
+        while !self.is_empty() {
             let mut iov: [IoSlice<'_>; MAX_IOV] = [IoSlice::new(&[]); MAX_IOV];
             let mut n = 0;
-            for p in &self.pieces[idx..idx + MAX_IOV.min(self.pieces.len() - idx)] {
-                let start = if n == 0 { off } else { 0 };
-                iov[n] = IoSlice::new(&p[start..]);
+            for (slot, p) in iov.iter_mut().zip(self.unsent()) {
+                *slot = IoSlice::new(p);
                 n += 1;
             }
-            let mut written = w.write_vectored(&iov[..n]).await?;
+            let written = w.write_vectored(&iov[..n]).await?;
             if written == 0 {
                 return Err(io::Error::from(io::ErrorKind::WriteZero));
             }
-            while written > 0 {
-                let remaining = self.pieces[idx].len() - off;
-                if written >= remaining {
-                    written -= remaining;
-                    idx += 1;
-                    off = 0;
-                } else {
-                    off += written;
-                    written = 0;
-                }
+            self.advance(written);
+        }
+        Ok(())
+    }
+
+    /// Close the coalescing buffer so everything queued is visible to
+    /// [`unsent`](Self::unsent), for callers that do their own I/O. Nothing
+    /// may be queued between this and the [`advance`](Self::advance) that
+    /// empties the writer.
+    pub fn seal(&mut self) {
+        if !self.chunk.is_empty() {
+            self.pieces.push(Piece::Own(self.chunk.split()));
+        }
+    }
+
+    /// The queued bytes not yet written, in order, after a
+    /// [`seal`](Self::seal). Each slice lives in a heap buffer that does not
+    /// move until [`advance`](Self::advance) has passed it.
+    pub fn unsent(&self) -> impl Iterator<Item = &[u8]> {
+        let (idx, off) = self.sent;
+        self.pieces[idx..]
+            .iter()
+            .enumerate()
+            .map(move |(i, p)| if i == 0 { &p[off..] } else { &p[..] })
+    }
+
+    /// Record that the first `n` bytes of [`unsent`](Self::unsent) were
+    /// written. Once everything has been, the writer is empty again and
+    /// reuses its buffer.
+    pub fn advance(&mut self, mut n: usize) {
+        let (mut idx, mut off) = self.sent;
+        while n > 0 {
+            let remaining = self.pieces[idx].len() - off;
+            if n >= remaining {
+                n -= remaining;
+                idx += 1;
+                off = 0;
+            } else {
+                off += n;
+                n = 0;
             }
         }
+        if idx < self.pieces.len() {
+            self.sent = (idx, off);
+            return;
+        }
+        self.sent = (0, 0);
         self.pieces.clear();
         self.len = 0;
         // Every piece is dropped now, so the chunk's allocation is unique
         // again and `reserve` reclaims it in place instead of allocating.
         self.chunk.reserve(BUF);
-        Ok(())
     }
 
     /// Drain queued output as one contiguous buffer (for tests and callers
@@ -400,6 +470,7 @@ pub fn tune_allocator() {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn roundtrip_through_duplex() {
         let (mut a, mut b) = tokio::io::duplex(1 << 20);
@@ -425,6 +496,7 @@ mod tests {
         assert_eq!(got[2], (3, Bytes::new()));
     }
 
+    #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn writer_reuses_its_buffer() {
         let (mut a, mut b) = tokio::io::duplex(1 << 20);
@@ -443,6 +515,7 @@ mod tests {
             .unwrap();
     }
 
+    #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn claimed_large_frame_reserves_incrementally() {
         let (mut a, mut b) = tokio::io::duplex(1 << 20);
@@ -461,6 +534,39 @@ mod tests {
             "an unsent frame must not reserve its claimed size: {}",
             r.buf.capacity()
         );
+    }
+
+    /// The caller-driven path: read into `read_buf`, commit with `filled`;
+    /// write out of `unsent` in arbitrary pieces, commit with `advance`.
+    #[test]
+    fn caller_driven_io_roundtrip() {
+        let big = Bytes::from(vec![5u8; INLINE_BODY * 3]);
+        let mut w = FrameWriter::new();
+        w.frame(1, Bytes::from_static(b"small"));
+        w.frame(2, big.clone());
+        w.seal();
+        let wire: Vec<u8> = w.unsent().flat_map(|p| p.to_vec()).collect();
+        // A partial write leaves the rest unsent, in order.
+        w.advance(3);
+        let rest: Vec<u8> = w.unsent().flat_map(|p| p.to_vec()).collect();
+        assert_eq!(&rest[..], &wire[3..]);
+        w.advance(rest.len());
+        assert!(w.is_empty());
+        assert_eq!(w.unsent().count(), 0);
+
+        let mut r = FrameReader::new(1 << 20);
+        for chunk in wire.chunks(7) {
+            let spare = r.read_buf();
+            assert!(spare.len() >= chunk.len());
+            for (d, s) in spare.iter_mut().zip(chunk) {
+                d.write(*s);
+            }
+            // SAFETY: `chunk.len()` bytes were just written.
+            unsafe { r.filled(chunk.len()) };
+        }
+        assert_eq!(r.next_buffered().unwrap(), Some((1, &b"small"[..])));
+        assert_eq!(r.next_buffered().unwrap(), Some((2, &big[..])));
+        assert_eq!(r.next_buffered().unwrap(), None);
     }
 
     #[test]
@@ -550,6 +656,7 @@ mod tests {
         assert!(w.take().is_empty());
     }
 
+    #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn flush_reports_write_zero() {
         let mut w = FrameWriter::new();

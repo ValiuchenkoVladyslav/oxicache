@@ -210,9 +210,9 @@ export class ClusterTransport implements Transport {
   }
 
   private async open(): Promise<void> {
-    // Opened *and* pinged: a transport is free to connect lazily (`http`
-    // does no I/O until its first request), so only a round trip tells a
-    // server that is up from one that is not.
+    // Opened *and* pinged: a transport is free to connect lazily (do no
+    // I/O until its first request), so only a round trip tells a server
+    // that is up from one that is not.
     const settled = await Promise.allSettled(
       this.members.map((m) => m.connect().then((t) => t.ping())),
     );

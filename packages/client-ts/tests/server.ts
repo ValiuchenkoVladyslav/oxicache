@@ -76,16 +76,13 @@ async function waitForListen(
 
 export interface TestServer {
   port: number;
-  httpPort: number;
-  /** Base URL of the HTTP listener, `https://` when started with `OXICACHE_TLS_CERT`. */
-  url: string;
   proc: Subprocess;
   /** Kill the server; resolves once it has exited and its ports are free again. */
   stop(): Promise<void>;
 }
 
 /**
- * Start a server on random loopback ports (TCP and HTTP) and wait until it is
+ * Start a server on a random loopback port and wait until it is
  * listening. The server is configured by `OXICACHE_*` variables only; `env`
  * adds to or overrides the defaults, and the token is `any` unless it sets one.
  * `port` pins the TCP port, so a server can be restarted where a client
@@ -96,7 +93,6 @@ export async function startServer(
   port = freePort(),
 ): Promise<TestServer> {
   await build();
-  const httpPort = freePort();
   const proc = Bun.spawn([bin], {
     cwd: root,
     stdout: "ignore",
@@ -104,7 +100,8 @@ export async function startServer(
     env: {
       ...process.env,
       OXICACHE_TCP_ADDR: `127.0.0.1:${port}`,
-      OXICACHE_HTTP_ADDR: `127.0.0.1:${httpPort}`,
+      // A few workers are plenty for tests, whatever the machine.
+      OXICACHE_THREADS: "2",
       OXICACHE_CAPACITY: "256M",
       OXICACHE_TOKEN: "any",
       ...env,
@@ -120,12 +117,5 @@ export async function startServer(
     await stop();
     throw e;
   }
-  const scheme = env.OXICACHE_TLS_CERT ? "https" : "http";
-  return {
-    port,
-    httpPort,
-    url: `${scheme}://127.0.0.1:${httpPort}`,
-    proc,
-    stop,
-  };
+  return { port, proc, stop };
 }

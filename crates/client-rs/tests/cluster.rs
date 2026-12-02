@@ -7,16 +7,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use oxicache_client::{Batch, Client, Cluster, Error, Failover, ServerName, Tls};
-use oxicache_server::{Cache, Options, Server};
+use oxicache_server::{Cache, Options, Running, Server};
 use oxicache_wire::{KEEPALIVE, Status};
 
-/// A server on its own task; dropping it stops the accept loop and every
-/// connection it serves. The cache is small, so an oversized value is
-/// refused without allocating much.
-struct Served {
-    server: Arc<Server>,
-    task: tokio::task::JoinHandle<()>,
-}
+/// A server on its own io_uring workers; dropping it stops the listener and
+/// cuts every connection it serves. The cache is small, so an oversized
+/// value is refused without allocating much.
+struct Served(Running);
 
 impl Served {
     fn bind(addr: SocketAddr) -> Self {
@@ -28,29 +25,20 @@ impl Served {
             NonZeroUsize::new(1 << 20).unwrap(),
             NonZeroUsize::new(1).unwrap(),
         ));
-        let server = Arc::new(Server::bind(addr, cache, opts).unwrap());
-        let s = server.clone();
-        let task = tokio::spawn(async move { s.run().await });
-        Self { server, task }
+        let opts = opts.threads(NonZeroUsize::new(2).unwrap());
+        Self(Server::bind(addr, cache, opts).unwrap().start().unwrap())
     }
 
     fn addr(&self) -> SocketAddr {
-        self.server.local_addr()
+        self.0.local_addr()
     }
 
     /// Stop and release the address: the listener is gone when this
     /// returns, so the address can be bound again.
-    async fn stop(mut self) -> SocketAddr {
+    async fn stop(self) -> SocketAddr {
         let addr = self.addr();
-        self.task.abort();
-        let _ = (&mut self.task).await;
+        self.0.abort();
         addr
-    }
-}
-
-impl Drop for Served {
-    fn drop(&mut self) {
-        self.task.abort();
     }
 }
 
@@ -414,7 +402,7 @@ async fn ping_reaches_every_server() {
     c.ping().await.unwrap();
     let open: usize = servers
         .iter()
-        .map(|s| s.server.open_connections().unwrap())
+        .map(|s| s.0.open_connections().unwrap())
         .sum();
     assert_eq!(open, 3, "one connection per server");
 }

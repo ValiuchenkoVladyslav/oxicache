@@ -22,6 +22,7 @@ fn cmd(args: &[&str], env: &[(&str, &str)]) -> Command {
     c.args(args)
         .env_remove("OXICACHE_TCP_ADDR")
         .env_remove("OXICACHE_HTTP_ADDR")
+        .env_remove("OXICACHE_THREADS")
         .env_remove("OXICACHE_CAPACITY")
         .env_remove("OXICACHE_TOKEN")
         .env_remove("OXICACHE_IDLE_TIMEOUT")
@@ -93,22 +94,6 @@ impl Drop for Running {
 }
 
 impl Running {
-    /// The HTTP listener's address, read from the log once it appears.
-    fn http_addr(&mut self) -> SocketAddr {
-        loop {
-            if let Some(rest) = self.log.split("listening (http) addr=").nth(1) {
-                return rest.split_whitespace().next().unwrap().parse().unwrap();
-            }
-            let mut raw = String::new();
-            assert!(
-                self.stdout.read_line(&mut raw).unwrap() > 0,
-                "exited: {}",
-                self.log
-            );
-            self.log.push_str(&plain(&raw));
-        }
-    }
-
     /// SIGINT, then wait; returns whether it exited cleanly and the whole
     /// output, stdout and stderr together.
     fn interrupt(self) -> (bool, String) {
@@ -268,7 +253,8 @@ fn rejects_bad_values_naming_the_variable() {
     }
     for (var, bad) in [
         ("OXICACHE_TCP_ADDR", "nowhere"),
-        ("OXICACHE_HTTP_ADDR", "nowhere"),
+        ("OXICACHE_THREADS", "0"),
+        ("OXICACHE_THREADS", "many"),
         ("OXICACHE_IDLE_TIMEOUT", "0"),
         ("OXICACHE_IDLE_TIMEOUT", "1.5"),
         ("OXICACHE_MAX_CONNS", "0"),
@@ -279,79 +265,50 @@ fn rejects_bad_values_naming_the_variable() {
     }
 }
 
-/// One HTTP/1.1 request; returns the status code and body.
-fn http(
-    addr: SocketAddr,
-    method: &str,
-    path: &str,
-    auth: Option<&str>,
-    body: &[u8],
-) -> (u16, Vec<u8>) {
-    let mut s = TcpStream::connect(addr).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n");
-    if let Some(a) = auth {
-        req.push_str(&format!("Authorization: Bearer {a}\r\n"));
-    }
-    req.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
-    s.write_all(req.as_bytes()).unwrap();
-    s.write_all(body).unwrap();
-    let mut raw = Vec::new();
-    s.read_to_end(&mut raw).unwrap();
-    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
-    let head = String::from_utf8_lossy(&raw[..split]);
-    let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
-    (status, raw[split + 4..].to_vec())
-}
-
 #[test]
-fn http_front_end_serves_alongside_tcp() {
-    let mut r = start(&[
-        ("OXICACHE_CAPACITY", "1M"),
-        ("OXICACHE_HTTP_ADDR", "127.0.0.1:0"),
-        ("OXICACHE_TOKEN", "t0k"),
-    ]);
-    let h = r.http_addr();
-    assert_ne!(h, r.addr);
-    assert_eq!(http(h, "GET", "/health", None, b""), (200, vec![]));
-    let set = wire::encode_set(b"k", b"v");
-    assert_eq!(http(h, "POST", "/set", None, &set).0, 401);
-    assert_eq!(http(h, "POST", "/set", Some("t0k"), &set), (200, vec![]));
-    // The same cache is behind both front ends.
-    let mut s = TcpStream::connect(r.addr).unwrap();
-    let auth = b"t0k";
-    s.write_all(&wire::encode_header(Op::Auth as u8, auth.len()))
-        .unwrap();
-    s.write_all(auth).unwrap();
-    let mut hdr = [0u8; wire::HEADER_LEN];
-    s.read_exact(&mut hdr).unwrap();
-    assert_eq!(wire::decode_header(&hdr).0, Status::Ok as u8);
-    s.write_all(&wire::encode_header(Op::Get as u8, 1)).unwrap();
-    s.write_all(b"k").unwrap();
-    s.read_exact(&mut hdr).unwrap();
-    let (st, len) = wire::decode_header(&hdr);
-    let mut body = vec![0u8; len];
-    s.read_exact(&mut body).unwrap();
-    assert_eq!((st, &body[..]), (Status::Ok as u8, &b"v"[..]));
-    let (ok, log) = r.interrupt();
-    assert!(ok, "{log}");
-    assert!(log.contains("http="), "{log}");
-    assert!(log.contains("listening (http)"), "{log}");
-}
-
-#[test]
-fn http_bind_failure_is_fatal() {
+fn tcp_bind_failure_is_fatal() {
     let r = start(&[("OXICACHE_CAPACITY", "1M")]);
     let err = fails(
         &[],
         &[
-            ("OXICACHE_TCP_ADDR", "127.0.0.1:0"),
+            ("OXICACHE_TCP_ADDR", &r.addr.to_string()),
             ("OXICACHE_TOKEN", "t"),
             ("OXICACHE_CAPACITY", "1M"),
-            ("OXICACHE_HTTP_ADDR", &r.addr.to_string()),
         ],
     );
     assert!(err.contains("Bind") && err.contains("AddrInUse"), "{err}");
+}
+
+/// The HTTP front end is gone; a deployment still configuring it is told
+/// so at startup rather than left wondering why nothing answers there.
+#[test]
+fn http_addr_is_refused() {
+    let err = fails(
+        &[],
+        &[
+            ("OXICACHE_TOKEN", "t"),
+            ("OXICACHE_CAPACITY", "1M"),
+            ("OXICACHE_HTTP_ADDR", "127.0.0.1:0"),
+        ],
+    );
+    assert!(
+        err.contains("OXICACHE_HTTP_ADDR") && err.contains("removed"),
+        "{err}"
+    );
+}
+
+#[test]
+fn threads_are_configurable() {
+    let r = start(&[("OXICACHE_CAPACITY", "1M"), ("OXICACHE_THREADS", "3")]);
+    let (conn, status, _) = get(r.addr, b"k");
+    assert_eq!(status, Status::NotFound);
+    drop(conn);
+    let (ok, log) = r.interrupt();
+    assert!(ok, "{log}");
+    assert!(
+        log.contains("workers=3") && log.contains("threads=3"),
+        "{log}"
+    );
 }
 
 const SERVER_PEM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/tls/server.pem");
@@ -382,13 +339,11 @@ fn tls_connect(addr: SocketAddr) -> rustls::StreamOwned<rustls::ClientConnection
 }
 
 #[test]
-fn tls_cert_enables_tls_on_both_listeners() {
-    let mut r = start(&[
+fn tls_cert_enables_tls() {
+    let r = start(&[
         ("OXICACHE_CAPACITY", "1M"),
-        ("OXICACHE_HTTP_ADDR", "127.0.0.1:0"),
         ("OXICACHE_TLS_CERT", SERVER_PEM),
     ]);
-    let h = r.http_addr();
     // TCP: AUTH then PING through the handshake.
     let mut s = tls_connect(r.addr);
     s.write_all(&wire::encode_header(Op::Auth as u8, 1))
@@ -401,17 +356,6 @@ fn tls_cert_enables_tls_on_both_listeners() {
         .unwrap();
     s.read_exact(&mut hdr).unwrap();
     assert_eq!(wire::decode_header(&hdr), (Status::Ok as u8, 0));
-    // HTTP: /health over TLS.
-    let mut s = tls_connect(h);
-    s.write_all(b"GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
-        .unwrap();
-    let mut raw = Vec::new();
-    let _ = s.read_to_end(&mut raw);
-    assert!(
-        raw.starts_with(b"HTTP/1.1 200"),
-        "{}",
-        String::from_utf8_lossy(&raw)
-    );
     // Plain clients get nothing.
     let mut plain = TcpStream::connect(r.addr).unwrap();
     plain

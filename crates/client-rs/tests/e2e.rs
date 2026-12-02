@@ -6,15 +6,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use oxicache_client::{Batch, Client, Error, ServerName, Tls};
-use oxicache_server::{Cache, Options, Server};
+use oxicache_server::{Cache, Options, Running, Server};
 use oxicache_wire::Status;
 
-/// A server running on its own task; dropping it stops the accept loop
-/// and every connection it serves.
-struct Served {
-    server: Arc<Server>,
-    task: tokio::task::JoinHandle<()>,
-}
+/// A server on its own io_uring workers; dropping it stops the listener
+/// and cuts every connection it serves.
+struct Served(Running);
 
 impl Served {
     fn bind(addr: SocketAddr, opts: Options) -> Self {
@@ -22,32 +19,23 @@ impl Served {
             NonZeroUsize::new(64 << 20).unwrap(),
             NonZeroUsize::new(4).unwrap(),
         ));
-        let server = Arc::new(Server::bind(addr, cache, opts).unwrap());
-        let s = server.clone();
-        let task = tokio::spawn(async move { s.run().await });
-        Self { server, task }
+        let opts = opts.threads(NonZeroUsize::new(2).unwrap());
+        Self(Server::bind(addr, cache, opts).unwrap().start().unwrap())
     }
 
     fn local_addr(&self) -> SocketAddr {
-        self.server.local_addr()
+        self.0.local_addr()
     }
 
     fn open_connections(&self) -> usize {
-        self.server.open_connections().unwrap()
+        self.0.open_connections().unwrap()
     }
 
     /// Stop and release the address: the listener is gone when this returns.
-    async fn stop(mut self) -> SocketAddr {
+    async fn stop(self) -> SocketAddr {
         let addr = self.local_addr();
-        self.task.abort();
-        let _ = (&mut self.task).await;
+        self.0.abort();
         addr
-    }
-}
-
-impl Drop for Served {
-    fn drop(&mut self) {
-        self.task.abort();
     }
 }
 
@@ -185,9 +173,10 @@ async fn token_auth() {
         NonZeroUsize::new(1).unwrap(),
     ));
     let opts = Options::new(b"s3cret".to_vec());
-    let server = Arc::new(Server::bind("127.0.0.1:0".parse().unwrap(), cache, opts).unwrap());
-    let s = server.clone();
-    tokio::spawn(async move { s.run().await });
+    let server = Server::bind("127.0.0.1:0".parse().unwrap(), cache, opts)
+        .unwrap()
+        .start()
+        .unwrap();
     let addr = server.local_addr();
 
     // Wrong (or empty) token: no client comes out of `connect`.

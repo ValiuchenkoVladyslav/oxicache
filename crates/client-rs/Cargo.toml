@@ -10,7 +10,7 @@ name = "oxicache-cli"
 path = "src/main.rs"
 
 [dependencies]
-oxicache-wire.workspace = true
+oxicache-wire = { workspace = true, features = ["tokio"] }
 bytes.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
 thiserror.workspace = true
