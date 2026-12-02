@@ -132,9 +132,9 @@ Dropping the last clone closes the connection.
 so a bundle only carries the one it imports:
 
 - `@oxicache/client/transport/tcp` — a `node:net` socket (`node:tls` with `tls`), with the same
-  framing and pipelining as the Rust client. Node 18+ and Bun.
+  framing and pipelining as the Rust client. Node 22+ and Bun.
 - `@oxicache/client/transport/http` — one `fetch` per call against the server's HTTP listener.
-  Runs wherever `fetch` does: Bun, Node 18+, edge runtimes, lambdas.
+  Runs wherever `fetch` does: Bun, Node 22+, edge runtimes, lambdas.
 
 Keys are `string` (UTF-8) or `Uint8Array`; values are any MessagePack-representable data, encoded
 with [`@msgpack/msgpack`](docs/msgpack-bench.md) and checked at the type level.
