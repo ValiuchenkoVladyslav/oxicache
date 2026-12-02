@@ -23,6 +23,7 @@ fn cmd(args: &[&str], env: &[(&str, &str)]) -> Command {
         .env_remove("OXICACHE_TCP_ADDR")
         .env_remove("OXICACHE_HTTP_ADDR")
         .env_remove("OXICACHE_THREADS")
+        .env_remove("OXICACHE_SPIN_US")
         .env_remove("OXICACHE_CAPACITY")
         .env_remove("OXICACHE_TOKEN")
         .env_remove("OXICACHE_IDLE_TIMEOUT")
@@ -255,6 +256,8 @@ fn rejects_bad_values_naming_the_variable() {
         ("OXICACHE_TCP_ADDR", "nowhere"),
         ("OXICACHE_THREADS", "0"),
         ("OXICACHE_THREADS", "many"),
+        ("OXICACHE_SPIN_US", "-1"),
+        ("OXICACHE_SPIN_US", "fast"),
         ("OXICACHE_IDLE_TIMEOUT", "0"),
         ("OXICACHE_IDLE_TIMEOUT", "1.5"),
         ("OXICACHE_MAX_CONNS", "0"),

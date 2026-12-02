@@ -19,7 +19,9 @@ only (5.19+). No persistence.
   completion it reaps becomes the next operations, submitted in the same `io_uring_enter` that
   waits for more — one syscall per wake for all of a worker's connections. Light load is
   gathered onto as few workers as can carry it and heavy load spread back out, by moving whole
-  connections between rings (docs/performance.md, round 17).
+  connections between rings (docs/performance.md, round 17). A worker serving unpipelined
+  request/response traffic watches for the next request for a moment instead of sleeping, one
+  worker at a time (round 18).
 - **Pipelining and batches.** Requests on a connection are answered in order, so clients
   pipeline freely; a `BATCH` carries up to 65 536 GET/SET/DEL ops in one round trip and answers
   each one exactly as it would be answered alone — one refused item does not affect its
@@ -55,6 +57,7 @@ OXICACHE_TOKEN=s3cret OXICACHE_CAPACITY=1G cargo run --release -p oxicache-serve
 | `OXICACHE_MAX_CONNS` | `10000` | at most this many open connections |
 | `OXICACHE_TLS_CERT` | unset (plain) | PEM file with the server's certificate chain and private key; set, the server speaks TLS |
 | `OXICACHE_THREADS` | one per CPU | I/O worker threads, each with its own io_uring |
+| `OXICACHE_SPIN_US` | `50` | longest a worker serving unpipelined traffic spins for the next request before sleeping (one worker at a time); `0` never spins |
 
 SIGINT or SIGTERM stops accepting and drains open connections (for up to 2 s) before exit.
 

@@ -797,7 +797,7 @@ spread; the middle setting is the only one that wins C.
 Server CPU per request is lower on every profile; C and TLS B are within noise. Throughput,
 client-bound as always on a shared box, is up where there are many connections or batches and
 down 3–5 % on the 8-connection single-key and large-value shapes. The one real regression is
-P1, unpipelined requests over 16 connections: −12 % req/s at −25 % CPU. That is wake-up
+P1, unpipelined requests over 16 connections: −12 % req/s at −25 % CPU. (Round 18 closes this gap.) That is wake-up
 latency, not work — the server uses 0.8 cores against tokio's 1.2, and tokio's searching
 workers spin a little before parking, which keeps a vCPU from halting between requests. With a
 single connection the round trip is the same on both (L1: 23–24k req/s each).
@@ -820,3 +820,74 @@ Deployment notes: the server now needs Linux 5.19+ (6.1+ for `DEFER_TASKRUN`; ol
 get a plain ring) and io_uring not disabled; default container seccomp profiles commonly block
 it (README). There is no HTTP listener, so `/metrics` and `/health` are gone with it; the
 counters remain, rendered by `Running::metrics()` for embedders.
+
+## Round 18: spinning before sleep, bounded three ways (2026-12-02)
+
+Round 17's remaining loss was unpipelined traffic (P1: −12 % req/s against tokio). Measured
+first: how often the server's threads actually sleep (voluntary context switches, both servers,
+same load). Under pipelined or batched load an io_uring worker serves 50–78 requests per sleep
+(tokio 28–64), so a busy worker does not sleep; under P1 it serves 4 per sleep (tokio 9.6),
+because with one request in flight per connection there is nothing to do between a reply and
+the next request. This VM has no cpuidle driver, so a sleeping vCPU halts and its wakeup is a
+cross-CPU interrupt plus a VM exit; tokio's searching workers poll briefly before parking.
+
+How others decide (sources read: tokio, Go runtime, Seastar, glommio, monoio, Dragonfly's helio,
+KVM halt-polling and `cpuidle-haltpoll`, DPDK PMD power management, Aeron/Agrona): nobody gets
+low request/response latency without someone polling — the runtime, the kernel (NAPI busy
+poll, `IORING_REGISTER_NAPI`, SQPOLL) or the hypervisor. What differs is the bound. tokio and Go
+cap concurrent searchers at half the workers; KVM, the guest haltpoll driver and helio grow a
+per-CPU window ×2 on a sleep the window would have caught and shrink it ÷2 on a long one (KVM:
+up to 200 µs); Seastar polls a fixed 200 µs, 2 ms when virtualised ("IPIs are slow and dominate
+sleep/wake"); glommio and monoio do not spin by default.
+
+Experiments, all on one binary with knobs, `std::hint::spin_loop` ×16 per check of
+`IORING_SQ_TASKRUN` (set by the kernel when a deferred completion is waiting; no syscall),
+queued replies submitted before spinning. A worker is *latency-bound* when it was idle at least
+once per 10 requests served in the last 25 ms window — idle counted whether it then spun or
+slept, else a spin that works switches itself off (the first version oscillated exactly so).
+Measured idle per request: ≥ 1 on P1/L4, ~0.1 on 64×2 single-key, far below on pipelined load.
+Host for this round: the same kind of VM as round 17 but a slower, noisier one (tokio P1 127–212k
+across reps), so compare within a table only. 3 alternating reps.
+
+| variant | P1 | L4 | DS | S |
+|---|---|---|---|---|
+| tokio | 7.44 µs, 142k | 14.27 µs, 58k | 3.98 µs, 293k | 1.27 µs, 649k |
+| no spin (round 17) | 6.16 µs, 121k | 8.47 µs, 66k | 3.10 µs, 341k | 0.81 µs, 638k |
+| adaptive ≤ 50 µs, gated, any worker | 14.94 µs, 142k | 22.02 µs, 109k | 4.22 µs, 337k | 0.85 µs, 609k |
+| **adaptive ≤ 50 µs, gated, one spinner** | 9.69 µs, 141k | 15.11 µs, 79k | 3.50 µs, 398k | 0.83 µs, 591k |
+| same, spin budget 25 % of a core instead of the cap | 12.28 µs, 128k | 18.05 µs, 81k | 3.97 µs, 311k | 0.85 µs, 604k |
+
+Second round (another host state; tokio P1 136k here):
+
+| variant | P1 | L4 | DS | S |
+|---|---|---|---|---|
+| one spinner, adaptive ≤ 50 µs | 9.81 µs, 141k | 15.85 µs, 76k | 3.98 µs, 307k | 0.85 µs, 521k |
+| one spinner, adaptive ≤ 200 µs (KVM's ceiling) | 13.44 µs, 108k | 16.82 µs, 76k | 5.40 µs, 291k | 0.98 µs, 561k |
+| two spinners (≈ tokio/Go's half of busy workers) | 13.75 µs, 134k | 23.10 µs, 79k | 4.82 µs, 278k | 0.99 µs, 531k |
+| one spinner, fixed 2 ms (Seastar's VM default) | 13.90 µs, 106k | 23.33 µs, 49k | 6.46 µs, 249k | 2.06 µs, 556k |
+
+Longer windows and more spinners lose here because the bench client shares the four vCPUs: a
+spinning server takes CPU the client needs. Seastar's 2 ms assumes dedicated cores. One spinner
+with a 50 µs adaptive window is kept, as `OXICACHE_SPIN_US` (default 50, 0 = never spin; at most
+one worker spins at a time). Not tried: `IORING_REGISTER_NAPI` (needs a NIC with NAPI; loopback
+has none) and `UMWAIT` on the flag's cache line.
+
+Final, the build as committed against tokio (and against itself with `OXICACHE_SPIN_US=0`):
+
+| profile | tokio | io_uring, spin 50 µs | io_uring, no spin |
+|---|---|---|---|
+| P1: 16×1, single key | 8.27 µs, 127k | 9.70 µs, **136k** | 8.14 µs, 110k |
+| L4: 4×1, single key | 16.61 µs, 57k | 16.55 µs, **73k** | 9.54 µs, 71k |
+| DS: 64×2, single key | 4.59 µs, 267k | 3.71 µs, 310k | 3.70 µs, 300k |
+| S: 8×16, single key | 1.35 µs, 592k | 0.86 µs, 568k | 0.81 µs, 554k |
+| A: 8×16, 16-key batch | 3.15 µs, 323k | 2.96 µs, 289k | 3.23 µs, 284k |
+| D: 64×2, 16-key batch | 7.18 µs, 181k | 5.23 µs, 245k | 4.84 µs, 209k |
+| B: 1 KiB, 50 % writes | 14.38 µs, 127k | 13.72 µs, 123k | 13.75 µs, 128k |
+| C: 4 KiB, 90 % writes | 15.94 µs, 114k | 14.90 µs, 105k | 15.67 µs, 109k |
+| TLS S | 1.45 µs, 580k | 0.86 µs, 595k | 0.98 µs, 534k |
+
+The unpipelined gap is closed: P1 now beats tokio's throughput (+7 %) for +17 % CPU/req, L4
++29 % at equal CPU. Pipelined and batched load is untouched by the spin (spin and no-spin
+columns within noise of each other). On this host A's throughput trails tokio by ~10 % in both
+io_uring columns, where round 17's host had it +4 % — a host difference the spin is not part of,
+to re-check on dedicated hardware.

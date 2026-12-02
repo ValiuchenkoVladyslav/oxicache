@@ -133,6 +133,8 @@ struct Pool {
     /// One eventfd per worker, written to stop it.
     wakers: Vec<OwnedFd>,
     stop: AtomicBool,
+    /// Whether a worker is spinning right now: at most one does at a time.
+    spinning: AtomicBool,
     /// Stop without draining: open connections are cut at once.
     abort: AtomicBool,
     /// Every ring is enabled, so a handoff to any of them can land.
@@ -220,6 +222,7 @@ impl Drop for Running {
 /// ring.
 fn ring() -> io::Result<IoUring> {
     let tuned = IoUring::builder()
+        .setup_taskrun_flag()
         .setup_single_issuer()
         .setup_defer_taskrun()
         .setup_submit_all()
@@ -261,6 +264,7 @@ pub(crate) fn start(
         util: (0..n).map(|_| Padded(AtomicUsize::new(0))).collect(),
         wakers,
         stop: AtomicBool::new(false),
+        spinning: AtomicBool::new(false),
         abort: AtomicBool::new(false),
         started: Barrier::new(n),
         stopped_accepting: Barrier::new(n),
@@ -347,6 +351,13 @@ struct Worker {
     win_start: Instant,
     win_cpu: Duration,
     util: usize,
+    /// The current spin-before-sleep window (see [`Worker::spin`]).
+    spin: Duration,
+    /// Times this window the worker found nothing to do, and requests it
+    /// served; their ratio decides `latency_bound` at the window's end.
+    idle: u64,
+    served: u64,
+    latency_bound: bool,
     /// Connections still to pass to `migrate_to` as they go idle.
     migrate_left: usize,
     migrate_to: usize,
@@ -386,6 +397,10 @@ impl Worker {
             win_start: Instant::now(),
             win_cpu: Duration::ZERO,
             util: 0,
+            spin: Duration::ZERO,
+            idle: 0,
+            served: 0,
+            latency_bound: false,
             migrate_left: 0,
             migrate_to: 0,
         }
@@ -424,6 +439,8 @@ impl Worker {
                 break;
             }
             let wait = self.wait_for(now);
+            let found_work = wait == Some(Duration::ZERO) || self.spin();
+            let before = Instant::now();
             let res = match wait {
                 None => self.ring.submit_and_wait(1),
                 Some(d) => {
@@ -444,9 +461,13 @@ impl Worker {
                     break;
                 }
             }
+            if !found_work {
+                self.slept(before.elapsed());
+            }
             self.cqes.clear();
             self.cqes
                 .extend(self.ring.completion().map(|c| (c.user_data(), c.result())));
+
             let now = Instant::now();
             let guard = epoch::pin();
             for i in 0..self.cqes.len() {
@@ -737,7 +758,74 @@ impl Worker {
     /// connections pays a sleep and a wakeup per request, where one worker
     /// serving them all finds several ready per wake — and heavy load is
     /// spread back out.
+    /// Before blocking: if this worker is latency-bound and nobody else is
+    /// spinning, watch for work for up to the current window rather than
+    /// sleep. Returns whether work turned up (so the coming enter will not
+    /// sleep). Watching costs no syscall: with `TASKRUN_FLAG` the kernel
+    /// sets `IORING_SQ_TASKRUN` in the shared ring when a completion is
+    /// waiting to be run.
+    ///
+    /// Sleeping is what a worker serving unpipelined requests does between
+    /// every few of them, and the wakeup is expensive (a cross-CPU
+    /// interrupt, and in a VM an exit to the hypervisor), which shows up as
+    /// latency and so as throughput. Spinning trades CPU for it, so it is
+    /// bounded three ways (docs/performance.md, round 18): only a
+    /// latency-bound worker spins, only one worker at a time, and the
+    /// window adapts like KVM's halt-polling.
+    fn spin(&mut self) -> bool {
+        if self.work_pending() {
+            return true;
+        }
+        // Counted whether we then spin or sleep, so a spin that catches the
+        // next request does not switch itself off.
+        self.idle += 1;
+        if !self.latency_bound || self.spin.is_zero() {
+            return false;
+        }
+        if self
+            .pool
+            .spinning
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return false;
+        }
+        // Push queued replies out first, so the peers can answer meanwhile.
+        let _ = self.ring.submit();
+        let until = Instant::now() + self.spin;
+        let found = loop {
+            if self.work_pending() {
+                break true;
+            }
+            if Instant::now() >= until {
+                break false;
+            }
+            for _ in 0..16 {
+                std::hint::spin_loop();
+            }
+        };
+        self.pool.spinning.store(false, Ordering::Release);
+        found
+    }
+
+    fn work_pending(&mut self) -> bool {
+        self.ring.submission().taskrun() || !self.ring.completion().is_empty()
+    }
+
+    /// After a sleep of `slept`: halt-polling's rule. A sleep the window
+    /// would have covered doubles it (from [`SPIN_MIN`]), a longer one
+    /// halves it (to zero below the minimum), so a worker that is idle for
+    /// long stops spinning altogether.
+    fn slept(&mut self, slept: Duration) {
+        self.spin = next_spin(self.spin, slept, self.shared.spin);
+    }
+
     fn rebalance(&mut self, now: Instant) {
+        // Latency-bound: idle at least once per `LATENCY_BOUND_PER` requests.
+        // Pipelined or batched load is idle far less often than that.
+        self.latency_bound = self.served > 0 && self.idle * LATENCY_BOUND_PER >= self.served;
+        self.idle = 0;
+        self.served = 0;
         let cpu = thread_cpu_time();
         let wall = now - self.win_start;
         let inst = ((cpu.saturating_sub(self.win_cpu)).as_nanos() * 1000 / wall.as_nanos().max(1))
@@ -880,11 +968,19 @@ impl Worker {
                 }
             },
         }
+        let mut served = 0;
         if c.tls.as_ref().is_none_or(|t| !t.conn.is_handshaking()) {
-            c.closing = serve_buffered(&mut c.reader, &mut c.out, &mut c.authed, shared, guard)
-                || c.closing;
+            c.closing = serve_buffered(
+                &mut c.reader,
+                &mut c.out,
+                &mut c.authed,
+                shared,
+                guard,
+                &mut served,
+            ) || c.closing;
         }
         c.out.seal();
+        self.served += served;
         self.next(idx, now);
     }
 
@@ -982,6 +1078,11 @@ impl Worker {
     }
 }
 
+/// Smallest non-zero spin window.
+const SPIN_MIN: Duration = Duration::from_micros(5);
+/// A worker idle at least once per this many requests is latency-bound.
+const LATENCY_BOUND_PER: u64 = 10;
+
 /// How often a worker measures its CPU use and reconsiders where its
 /// connections should live.
 const WINDOW: Duration = Duration::from_millis(25);
@@ -994,6 +1095,18 @@ const MERGED_UTIL: usize = 750;
 /// one is at least `SPREAD_GAP` less busy.
 const HIGH_UTIL: usize = 900;
 const SPREAD_GAP: usize = 300;
+
+/// The spin window after a sleep of `slept` with the window at `spin`, at
+/// most `max`.
+fn next_spin(spin: Duration, slept: Duration, max: Duration) -> Duration {
+    if slept <= max {
+        (spin * 2).clamp(SPIN_MIN.min(max), max)
+    } else if spin / 2 < SPIN_MIN {
+        Duration::ZERO
+    } else {
+        spin / 2
+    }
+}
 
 fn thread_cpu_time() -> Duration {
     let mut ts = libc::timespec {
@@ -1075,6 +1188,27 @@ fn tls_output(t: &mut TlsConn, out: &mut FrameWriter) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Short sleeps open the window up to the cap, long ones close it, and
+    /// a zero cap never opens it.
+    #[test]
+    fn spin_window_follows_sleep_lengths() {
+        let us = Duration::from_micros;
+        let max = us(50);
+        let mut w = Duration::ZERO;
+        for want in [5, 10, 20, 40, 50, 50] {
+            w = next_spin(w, us(30), max);
+            assert_eq!(w, us(want));
+        }
+        for want in [25_000, 12_500, 6_250, 0, 0] {
+            w = next_spin(w, us(5000), max);
+            assert_eq!(w, Duration::from_nanos(want));
+        }
+        assert_eq!(
+            next_spin(Duration::ZERO, us(1), Duration::ZERO),
+            Duration::ZERO
+        );
+    }
 
     /// Every kind survives the trip through `user_data`, with its payload.
     #[test]

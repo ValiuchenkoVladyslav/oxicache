@@ -67,6 +67,10 @@ pub struct Options {
     pub metrics: Arc<Metrics>,
     /// I/O worker threads, each with its own io_uring (default: one per CPU).
     pub threads: NonZeroUsize,
+    /// Longest a latency-bound worker spins for the next request before it
+    /// sleeps (default [`DEFAULT_SPIN`]); zero never spins. At most one
+    /// worker spins at a time.
+    pub spin: Duration,
     /// [`AUTH_TIMEOUT`], shortened only by this crate's own tests.
     auth_timeout: Duration,
 }
@@ -75,6 +79,8 @@ pub struct Options {
 /// ([`wire::KEEPALIVE`], 100 s), so a client on the default interval stays
 /// connected even if two pings in a row are lost or late.
 pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(3 * wire::KEEPALIVE.as_secs());
+/// Spin window every `Options` starts with.
+pub const DEFAULT_SPIN: Duration = Duration::from_micros(50);
 /// Connection cap every `Options` starts with.
 pub const DEFAULT_MAX_CONNECTIONS: NonZeroUsize = NonZeroUsize::new(10_000).unwrap();
 
@@ -90,6 +96,7 @@ impl Options {
             tls: None,
             metrics: Arc::new(Metrics::new()),
             threads: std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN),
+            spin: DEFAULT_SPIN,
             auth_timeout: AUTH_TIMEOUT,
         }
     }
@@ -116,6 +123,12 @@ impl Options {
         self
     }
 
+    /// Spin for at most `d` before sleeping; zero never spins.
+    pub fn spin(mut self, d: Duration) -> Self {
+        self.spin = d;
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn auth_timeout(mut self, d: Duration) -> Self {
         self.auth_timeout = d;
@@ -132,6 +145,7 @@ impl std::fmt::Debug for Options {
             .field("limit", &self.limit)
             .field("tls", &self.tls.is_some())
             .field("threads", &self.threads)
+            .field("spin", &self.spin)
             .finish()
     }
 }
@@ -229,6 +243,7 @@ pub(crate) struct Shared {
     pub(crate) idle_timeout: Option<Duration>,
     pub(crate) auth_timeout: Duration,
     pub(crate) threads: NonZeroUsize,
+    pub(crate) spin: Duration,
     pub(crate) limit: Option<Arc<ConnLimit>>,
     pub(crate) tls_config: Option<Arc<rustls::ServerConfig>>,
     pub(crate) metrics: Arc<Metrics>,
@@ -245,6 +260,7 @@ impl Shared {
             idle_timeout: opts.idle_timeout,
             auth_timeout: opts.auth_timeout,
             threads: opts.threads,
+            spin: opts.spin,
             limit: opts.limit,
             tls_config: opts.tls,
             metrics: opts.metrics,
@@ -308,13 +324,15 @@ fn listener(addr: SocketAddr) -> std::io::Result<std::net::TcpListener> {
 /// the cache takes per request become re-entrant counter bumps instead of
 /// full fences, and a single-key GET borrows its entry under this pin
 /// without touching the refcount. Returns `true` when the connection must
-/// close once `out` is sent (a refused AUTH, an oversized frame).
+/// close once `out` is sent (a refused AUTH, an oversized frame). `served`
+/// counts the authenticated requests answered.
 pub(crate) fn serve_buffered(
     reader: &mut FrameReader,
     out: &mut FrameWriter,
     authed: &mut bool,
     shared: &Shared,
     guard: &epoch::Guard,
+    served: &mut u64,
 ) -> bool {
     let Shared {
         cache,
@@ -324,7 +342,10 @@ pub(crate) fn serve_buffered(
     } = shared;
     loop {
         match reader.next_buffered() {
-            Ok(Some((op, body))) if *authed => dispatch(op, body, cache, metrics, out, guard),
+            Ok(Some((op, body))) if *authed => {
+                *served += 1;
+                dispatch(op, body, cache, metrics, out, guard)
+            }
             Ok(Some((op, body))) => {
                 if op == Op::Auth as u8 && ct_eq(token, body) {
                     *authed = true;

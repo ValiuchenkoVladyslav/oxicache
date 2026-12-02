@@ -10,6 +10,8 @@
 //! OXICACHE_TLS_CERT      PEM file with the certificate chain and private key; set = TLS
 //!                        (default: unset, plain TCP)
 //! OXICACHE_THREADS       I/O worker threads, one io_uring each (default: one per CPU)
+//! OXICACHE_SPIN_US       longest a worker spins for the next request before sleeping,
+//!                        in microseconds; 0 never spins (default 50)
 //! ```
 //!
 //! A missing token, an unparseable value or a kernel without io_uring fails
@@ -40,6 +42,7 @@ struct Config {
     max_conns: NonZeroUsize,
     tls_cert: Option<PathBuf>,
     threads: NonZeroUsize,
+    spin_us: u64,
 }
 
 impl Config {
@@ -77,6 +80,11 @@ impl Config {
                         .unwrap_or(NonZeroUsize::MIN)
                         .to_string(),
                 ),
+                |s| Ok(s.parse()?),
+            )?,
+            spin_us: Self::env(
+                "OXICACHE_SPIN_US",
+                Some(&oxicache_server::DEFAULT_SPIN.as_micros().to_string()),
                 |s| Ok(s.parse()?),
             )?,
         })
@@ -155,6 +163,7 @@ fn main() -> Result<()> {
         .idle_timeout(Some(Duration::from_secs(args.idle_timeout.get())))
         .max_connections(Some(args.max_conns))
         .threads(args.threads)
+        .spin(Duration::from_micros(args.spin_us))
         .tls(
             args.tls_cert
                 .as_deref()
@@ -169,6 +178,7 @@ fn main() -> Result<()> {
         capacity = args.capacity,
         shards,
         threads = args.threads,
+        spin_us = args.spin_us,
         idle_timeout = args.idle_timeout,
         max_conns = args.max_conns,
         tls = args.tls_cert.as_ref().map(|p| p.display().to_string()),
