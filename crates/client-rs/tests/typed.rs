@@ -98,7 +98,6 @@ async fn mixed_batch_answers_each_item_in_order() {
 
     // Slots are Copy: an answer can be read twice.
     assert_eq!(out.get(user).unwrap().map(|u| u.id), Some(7));
-    // Raw statuses are there too.
     assert_eq!(out.status(0), Some(oxicache_wire::Status::Ok));
     assert_eq!(out.status(2), Some(oxicache_wire::Status::NotFound));
     assert_eq!(out.status(8), None);
@@ -271,7 +270,6 @@ async fn too_many_items_are_refused_before_sending() {
         matches!(err, Error::TooManyItems(n) if n == oxicache_wire::MAX_ITEMS + 1),
         "{err}"
     );
-    // A full batch goes through.
     let mut b = Batch::new();
     for _ in 0..oxicache_wire::MAX_ITEMS {
         b.get::<u8>("k");

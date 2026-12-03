@@ -517,7 +517,6 @@ mod tests {
             (&body[..2], &body[body.len() - 2..]),
             (&b"ab"[..], &b"cd"[..])
         );
-        // An empty body.
         w.header(4, 0);
         assert_eq!(w.take_frame(), (4, Bytes::new()));
         assert!(w.is_empty());
