@@ -252,7 +252,6 @@ impl Shared {
         }))
     }
 
-    /// Connections open under the limit, if there is one.
     pub(crate) fn open_connections(&self) -> Option<usize> {
         self.limit.as_ref().map(|l| l.open())
     }
@@ -1040,7 +1039,6 @@ mod tests {
         assert!(n < 15 * big.len(), "reply was not cut short: {n} bytes");
     }
 
-    /// Authenticate `c` with the test token, as every client must.
     async fn auth(c: &mut TcpStream) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         c.write_all(&wire::encode_header(Op::Auth as u8, 1))

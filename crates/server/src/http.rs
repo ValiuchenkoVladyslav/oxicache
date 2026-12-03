@@ -538,7 +538,6 @@ mod tests {
         assert_eq!(call(&mut c, "GET", "/metrics", &[], b"").await.0, 401);
         let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
         assert_eq!(call(&mut c, "POST", "/metrics", &AUTH, b"").await.0, 405);
-        // A hit, a miss, a delete each way, and a SET that does not fit.
         let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
         let set = wire::encode_set(b"k", b"v");
         assert_eq!(call(&mut c, "POST", "/set", &AUTH, &set).await.0, 200);
