@@ -32,7 +32,7 @@ since been removed: ~5 % throughput on small-value, read-heavy loads did not jus
 
 ## Arenas
 
-A bump arena does not fit the value store: S3-FIFO frees individual entries in an order
+A bump arena does not fit the value store: eviction frees individual entries in an order
 unrelated to insertion, which is exactly what bump/region allocators cannot do. The
 arena-shaped optimisation that *does* fit is reducing allocations per operation, which was
 applied instead:
@@ -233,7 +233,7 @@ below are the round-6 binary under this harness.
 | mimalloc (re-measured now that frees actually run) | 4 KiB writes: user −8 %, sys +11 %, total equal | rejected (feature since removed) |
 | `GLIBC_TUNABLES` non-temporal threshold 2 KiB / `malloc.hugetlb=1` | no change (glibc only streams copies ≥ 2 pages; THP no effect) | rejected |
 | `get_many` scratch lists: smallvec (current) vs plain `Vec::with_capacity` vs `tinyvec::TinyVec` | read-heavy user: 4.38 vs 4.36 (Vec, equal) vs 4.40 (tinyvec, +5 % in every pair: it zero-initialises the whole inline array and needs `Default` elements); arrayvec has no spill and batches are unbounded | switched to `Vec` (equal cost — +366 instructions/req for two tcache malloc/free pairs, ~25 ns — one dependency fewer) |
-| identity hasher for the ghost set, `hash` compare before key compare, merging small `put_slice`s | not pursued: ghost ops happen only on eviction of a DRAM-resident set and cost ~1 ns each; the others are single-cycle work next to a 100 ns miss | — |
+| `hash` compare before key compare, merging small `put_slice`s | not pursued: single-cycle work next to a 100 ns miss | — |
 
 Net, round-6 binary vs now, same client, warm cache (user / sys µs per request, req/s):
 
@@ -266,7 +266,7 @@ was paid in two dependent stages: `find` missed on the header, and `Entry::prefe
 | second pass prefetching the header of tag-matching entries (from slot words) | noise | — | — | the OoO core already overlaps the header misses |
 | same pass prefetching header + first two value lines | 4.35 → 3.72 (−16 %, every pair) | — | — | kept |
 | + 64-byte-aligned entry allocations (192 B entry: 3 lines instead of 4 in 3 of 4 cases) | → 3.41 (−22 % cumulative) | | +2…+3 % (glibc `memalign`) | kept for values < 1 KiB only; 4 KiB neutral |
-| `touch()` disabled (diagnostic) | no change | | | freq stores cost nothing |
+| `touch()` disabled (diagnostic) | no change | | | hit-marker stores cost nothing |
 | `GLIBC_TUNABLES=glibc.malloc.hugetlb=1` | −2 % | | | not adopted (THP pages never materialised) |
 
 Net, same client: read-heavy 4.4 → **3.4 µs** user; 1 KiB 50/50 22–24 → **20.5–21.2**
@@ -708,3 +708,81 @@ All four point the same way, mildly in oxicache's favour.
 | oxicache native vs in its container, shapes A and B, 3 alternating reps | 1.183–1.222 vs 1.200–1.214 µs/req, and 4.241–4.302 vs 4.260–4.310 — overlapping. Containerisation on `--network host` costs nothing, as the 2026-08-30 container section found |
 | memtier rate-limited to oxicache's request rate (196k/conn × 8), single key 128 B | 1.73 vs 1.71 µs/req unlimited — the gap is not an artefact of memcached being driven harder |
 | memcached text vs binary protocol | binary is cheaper: 1.54 vs 1.58, 3.55 vs 3.69, 5.42 vs 5.81 µs/req on the three single-key shapes. Unavailable for the batch rows |
+
+## Round 17: memcached's segmented LRU, memory per record below memcached's (2026-11-30)
+
+The engine now uses memcached 1.6's default eviction, its segmented LRU, replacing the previous policy
+(`crates/server/src/cache/slru.rs`; policy and hit ratios in `bench/hitratio/README.md`).
+oxicache has no TTL, flags or CAS, so the rest of the round cuts memory per record until it is
+at or below memcached's at every size.
+
+**Measured with** `bench/hitratio/mem.sh`: oxicache and memcached 1.6.24 (`-t 4`) each get a
+256 MiB limit and are filled with unique keys until they evict. The table reports process RSS
+per resident item. Keys are ~13 B; values are strings, which oxicache stores
+MessagePack-encoded (+2 B).
+
+| value | before | after | memcached | after vs memcached |
+|---|---|---|---|---|
+| 16 B | 163 B | **84 B** | 102 B | −18 % |
+| 100 B | — | **181 B** | 199 B | −9 % |
+| 200 B | 360 B | **284 B** | 315 B | −10 % |
+| 1000 B | 1338 B | **1179 B** | 1200 B | −2 % |
+| 4000 B | — | **4193 B** | 4589 B | −9 % |
+
+RSS now stays within the budget (247–264 MiB against the 256 MiB limit; memcached uses
+262–277 MiB). Before this round oxicache ran up to 26 % over its budget.
+
+| change | why |
+|---|---|
+| entry header 64 → 32 B; the key is stored inline after the header, at its own length, and `Key`'s fixed 30-byte slot (plus a second allocation for longer keys) is gone | the header held the key slot whatever the key length; refcount and lengths now fit in `u32`, since frames cap both at 64 MiB |
+| slab classes in 32-byte steps up to 1 KiB (was 64), and 8 classes per doubling above it (was 4) | padding averaged half a step per entry; above 1 KiB, quarter-doubling classes wasted up to 25 % (230 B on a 1 KB value). memcached's growth factor is 1.25 |
+| an entry is charged its real footprint: slab chunk plus 24 B for its index and queue slots (was key + value + a flat 128 B) | the budget now bounds RSS |
+| index bucket arrays `mmap`ped directly, not `Box<[Bucket]>` | glibc `malloc_stats` showed one thread arena with 119.6 MB of system bytes and 75.5 MB in use. Each doubling of the index or a queue left its previous buffer behind as a hole the arena kept resident, about 14 B per record |
+| queues are FIFOs of fixed 4096-slot blocks, not `VecDeque` | same arena holes (`realloc` of an arena chunk never moves it to `mmap`), plus up to 2× capacity slack. Same-size blocks recycle, with at most one partial block at each end |
+| the non-temporal value copy streams whole 64-byte lines only | values now start right after the key, and a cache line split between plain and streaming stores cost a write-combining flush per entry: +30–45 % per op on 1–2 KiB values until fixed |
+| prefetch the queue tails at the end of each write | the next write's rebalancing and eviction read them. Every record moves HOT → COLD before it is evicted, one entry read more per lifetime than the previous policy; overlapping that read brings evicting inserts back to the old cost |
+
+Engine microbenchmark, single thread, 64 MiB, minimum of 7 runs (noise on this box is about
+±10 %):
+
+| op | previous engine (main) | segmented LRU, old layout | this round |
+|---|---|---|---|
+| set + evict, 128 B | 485–595 ns | 529–700 ns | 470–550 ns |
+| get hit, 128 B | 63–93 ns | 90 ns | 78–79 ns |
+| get miss, 128 B | 47–67 ns | 64–67 ns | 60–64 ns |
+| set + evict, 1 KiB | 579–637 ns | 665–682 ns | 611–651 ns |
+| get hit, 1 KiB | 48–115 ns | 69–74 ns | 47–61 ns |
+
+## Hashing: one choice per use (2026-11-30)
+
+| where | input | requirement | choice |
+|---|---|---|---|
+| server key → shard, bucket, tag | keys chosen by clients, often derived from end-user input | random per process, hard to collide on purpose, a few ns | `rapidhash::fast::RandomState`, with the index made collision-proof (below) |
+| cluster ring, Rust and TypeScript clients | server names, keys | identical in both languages with no shared secret, so it cannot be keyed | MurmurHash3 x86_32, seed 0: the `murmur3` crate and the `murmur-hash` npm package (native ESM, no dependencies, side-effect free), replacing the hand-written copies. `testdata/ring.tsv` and the published vectors pin both |
+| token check | the client's token | constant time | `subtle::ConstantTimeEq`, replacing a hand-written fold the compiler was free to short-circuit |
+
+Keyed hashes considered for the server, ns per key (single thread, minimum of 9 runs):
+
+| key | rapidhash fast | rapidhash quality | foldhash quality | ahash | SipHash-1-3 (std) |
+|---|---|---|---|---|---|
+| 12 B | 2.4 | 3.7 | 2.9 | 3.8 | 12.6 |
+| 24 B | 4.7 | 5.5 | 5.5 | 7.2 | 16.1 |
+| 48 B | 4.8 | 6.4 | 7.3 | 9.9 | 16.2 |
+| 100 B | 6.0 | 6.7 | 6.0 | 9.4 | 27.0 |
+
+SipHash would add 10–21 ns to a 60–80 ns hit. rapidhash documents itself as "minimally" DoS
+resistant: it cannot be collided without its seed, but an interactive attacker might learn the
+seed. Safety therefore comes from the index, not the hash:
+
+- **Placement used to grow the table until it fit.** Seventeen keys with one full hash never
+  fit, so the table doubled until the process ran out of memory. Keys sharing only their low
+  bits forced the same doublings. Now a key whose two buckets are full while the table is under
+  half its 7/8 load limit displaces an occupant of its home bucket instead (counted as an
+  eviction). Growth happens only when the table is full, so its size is bounded by the live
+  entries. Crafted collisions cost their two buckets, at most 16 slots per lookup, and can evict
+  only entries in those buckets, which a token holder can already do with `DEL`.
+- **The tag shared bits with the shard index** (bits 48..64 against the top log2(shards) bits),
+  so within a shard part of the tag never varied. The tag is now bits 32..48, and asserts keep
+  bucket indices and shard indices out of it.
+
+Engine microbenchmark before and after: equal within noise.

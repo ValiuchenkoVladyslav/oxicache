@@ -14,6 +14,16 @@
 //! displacement copies an item to its new slot before clearing the old one,
 //! and a seqlock around each displacement lets a reader that missed retry,
 //! so a present key is never invisible to a concurrent reader.
+//!
+//! The 64-bit key hash is split into disjoint fields: the low bits pick the
+//! home bucket, bits 32..48 are the tag, and the cache takes its shard
+//! index from the top bits, so no field is constant within a shard.
+//!
+//! Collisions never grow the table. It doubles only when it is full (7/8
+//! of its slots); a key whose two buckets are full while the table is under
+//! half that load displaces an occupant of its home bucket instead. Keys
+//! crafted to share buckets therefore cost at most the two buckets they
+//! land in, and the table stays bounded by the number of live entries.
 
 use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
@@ -22,7 +32,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*, fence};
 
 use crossbeam_epoch::{self as epoch, Atomic, Guard, Owned};
 
-use super::s3fifo::Entry;
+use super::slru::Entry;
 
 const SLOTS: usize = 8;
 const MIN_BUCKETS: usize = 64;
@@ -57,11 +67,58 @@ impl Bucket {
     }
 }
 
+/// A table's bucket array, mapped straight from the kernel (zero pages are
+/// empty slots) and unmapped on drop. Not `Box<[Bucket]>`: glibc serves
+/// those from a thread arena, and every doubling of the index then leaves
+/// the previous array behind as a hole the arena keeps resident — measured
+/// at ~12 B per cached entry on top of the index itself.
+struct Buckets {
+    ptr: std::ptr::NonNull<Bucket>,
+    len: usize,
+}
+
+// SAFETY: the buckets are atomics; the mapping is owned by this value.
+unsafe impl Send for Buckets {}
+unsafe impl Sync for Buckets {}
+
+impl Buckets {
+    fn new(len: usize) -> Self {
+        // Zero pages are empty buckets, and pages satisfy `Bucket`'s 64-byte
+        // alignment.
+        let ptr = super::slab::map_anon(len * std::mem::size_of::<Bucket>()).cast();
+        Self { ptr, len }
+    }
+}
+
+impl std::ops::Deref for Buckets {
+    type Target = [Bucket];
+    #[inline(always)]
+    fn deref(&self) -> &[Bucket] {
+        // SAFETY: `len` buckets are mapped for the life of `self`.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+impl std::ops::DerefMut for Buckets {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut [Bucket] {
+        // SAFETY: as above, and `&mut self` is unique.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+impl Drop for Buckets {
+    fn drop(&mut self) {
+        // SAFETY: mapped by `new` with this size; the table is being dropped.
+        unsafe { super::slab::unmap(self.ptr.cast(), self.len * std::mem::size_of::<Bucket>()) }
+    }
+}
+
 /// Line-aligned so the header every lookup reads (`buckets`, `mask`) never
 /// shares a line with a neighbouring allocation another thread writes.
 #[repr(align(64))]
 struct Table {
-    buckets: Box<[Bucket]>,
+    buckets: Buckets,
     mask: usize,
     /// Whether dropping this table drops the entry handles in its slots.
     /// Cleared for tables retired by a resize, whose handles moved on;
@@ -72,10 +129,13 @@ struct Table {
 impl Table {
     fn new(buckets: usize) -> Self {
         let buckets = buckets.next_power_of_two().max(MIN_BUCKETS);
+        // Bucket indices are the low bits of the hash, below the tag.
+        assert!(
+            buckets <= 1 << 32,
+            "bucket index would overlap the tag bits"
+        );
         Self {
-            buckets: (0..buckets)
-                .map(|_| Bucket(std::array::from_fn(|_| AtomicU64::new(0))))
-                .collect(),
+            buckets: Buckets::new(buckets),
             mask: buckets - 1,
             owns: AtomicBool::new(true),
         }
@@ -162,7 +222,7 @@ impl Drop for Table {
         if !*self.owns.get_mut() {
             return;
         }
-        for b in &mut self.buckets {
+        for b in self.buckets.iter_mut() {
             for s in &mut b.0 {
                 let w = *s.get_mut();
                 if w != 0 {
@@ -174,9 +234,11 @@ impl Drop for Table {
     }
 }
 
+/// Bits 32..48 of the hash: disjoint from the bucket index (low bits) and
+/// from the shard index the cache takes from the top bits.
 #[inline]
 fn tag_of(hash: u64) -> u16 {
-    (hash >> 48) as u16
+    (hash >> 32) as u16
 }
 
 #[inline]
@@ -203,6 +265,32 @@ unsafe fn entry_at(w: u64) -> ManuallyDrop<Entry> {
 #[inline]
 unsafe fn entry_from_word(w: u64) -> Entry {
     unsafe { Entry::from_raw((w & PTR_MASK) as *const std::ffi::c_void) }
+}
+
+/// What [`Index::insert`] did.
+pub enum Inserted {
+    /// The key was not present.
+    New,
+    /// The key was present; this is its previous handle.
+    Replaced(Entry),
+    /// The key was not present, and both its buckets were full of colliding
+    /// keys while the table was mostly empty: this unrelated entry was
+    /// pushed out of its slot to make room. The caller evicts it.
+    Displaced(Entry),
+}
+
+#[cfg(test)]
+impl Inserted {
+    fn is_new(&self) -> bool {
+        matches!(self, Self::New)
+    }
+
+    fn replaced(self) -> Option<Entry> {
+        match self {
+            Self::Replaced(e) => Some(e),
+            _ => None,
+        }
+    }
 }
 
 /// Single-writer token: constructed once per shard and kept inside the
@@ -320,8 +408,8 @@ impl Index {
         }
     }
 
-    /// Insert or replace. Returns the previous handle for `key`, if any.
-    pub fn insert(&self, _w: &mut Writer, hash: u64, entry: Entry, guard: &Guard) -> Option<Entry> {
+    /// Insert or replace `entry`. See [`Inserted`] for what can come back.
+    pub fn insert(&self, _w: &mut Writer, hash: u64, entry: Entry, guard: &Guard) -> Inserted {
         let tag = tag_of(hash);
         let t = self.load(guard);
         if let Some((b, i, old)) = t.find(hash, entry.key()) {
@@ -329,7 +417,7 @@ impl Index {
                 .slot(i)
                 .store(word(tag, entry.into_raw()), Release);
             // SAFETY: the old handle is no longer reachable from the table.
-            return Some(unsafe { entry_from_word(old) });
+            return Inserted::Replaced(unsafe { entry_from_word(old) });
         }
         let new_word = word(tag, entry.into_raw());
         if self.w.len.load(Relaxed) * 8 >= t.buckets.len() * SLOTS * MAX_LOAD_EIGHTHS {
@@ -339,7 +427,26 @@ impl Index {
             let t = self.load(guard);
             if self.place(t, hash, new_word, true) {
                 self.w.len.fetch_add(1, Relaxed);
-                return None;
+                return Inserted::New;
+            }
+            let len = self.w.len.load(Relaxed);
+            // Under half the grow threshold, a failed placement is down to
+            // colliding hashes, not fullness: an 8-slot-bucket cuckoo table
+            // places at far higher loads than this.
+            if len * 2 * 8 < t.buckets.len() * SLOTS * MAX_LOAD_EIGHTHS {
+                // Growing would not separate these hashes; take a slot of
+                // the home bucket instead. Readers see the old word or the
+                // new one, as with a replacement.
+                let b = t.home(hash);
+                let seed = self.w.kick_seed.load(Relaxed);
+                self.w.kick_seed.store(
+                    seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1),
+                    Relaxed,
+                );
+                let i = (seed >> 33) % SLOTS;
+                let old = t.bucket(b).slot(i).swap(new_word, AcqRel);
+                // SAFETY: the old handle is no longer reachable from the table.
+                return Inserted::Displaced(unsafe { entry_from_word(old) });
             }
             self.grow(guard);
         }
@@ -452,7 +559,7 @@ impl Index {
         let mut n = old_t.buckets.len() * 2;
         'retry: loop {
             let fresh = Table::new(n);
-            for b in &old_t.buckets {
+            for b in old_t.buckets.iter() {
                 for s in &b.0 {
                     let w = s.load(Relaxed);
                     if w != 0 {
@@ -520,7 +627,6 @@ pub fn retire(entry: Entry, guard: &Guard) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::key::Key;
     use super::*;
 
     fn h(k: &[u8]) -> u64 {
@@ -531,7 +637,7 @@ mod tests {
     }
 
     fn e(k: &str, v: &str) -> Entry {
-        Entry::new(Key::new(k.as_bytes()), v.as_bytes(), h(k.as_bytes()))
+        Entry::new(k.as_bytes(), v.as_bytes(), h(k.as_bytes()))
     }
 
     #[test]
@@ -543,7 +649,7 @@ mod tests {
             let k = format!("key{i}");
             assert!(
                 idx.insert(&mut w, h(k.as_bytes()), e(&k, &i.to_string()), &g)
-                    .is_none()
+                    .is_new()
             );
         }
         assert_eq!(idx.len(), 5000);
@@ -555,6 +661,7 @@ mod tests {
         assert!(idx.get(h(b"nope"), b"nope", &g).is_none());
         let old = idx
             .insert(&mut w, h(b"key7"), e("key7", "new"), &g)
+            .replaced()
             .expect("replaced");
         assert_eq!(old.value(), b"7");
         assert_eq!(idx.get(h(b"key7"), b"key7", &g).unwrap().value(), b"new");
@@ -587,10 +694,7 @@ mod tests {
             .collect();
         for &id in &keys {
             let k = format!("c{id}");
-            assert!(
-                idx.insert(&mut w, h(k.as_bytes()), e(&k, "v"), &g)
-                    .is_none()
-            );
+            assert!(idx.insert(&mut w, h(k.as_bytes()), e(&k, "v"), &g).is_new());
         }
         let mut seed = 12345u64;
         for _ in 0..1_000_000 {
@@ -604,10 +708,7 @@ mod tests {
             keys[i] = next;
             next += 1;
             let k = format!("c{}", keys[i]);
-            assert!(
-                idx.insert(&mut w, h(k.as_bytes()), e(&k, "v"), &g)
-                    .is_none()
-            );
+            assert!(idx.insert(&mut w, h(k.as_bytes()), e(&k, "v"), &g).is_new());
         }
         assert_eq!(idx.len(), keys.len());
     }
@@ -621,7 +722,10 @@ mod tests {
         let a2 = a.clone();
         idx.insert(&mut w, h(b"k"), a, &g);
         let b = e("k", "b");
-        let old = idx.insert(&mut w, h(b"k"), b.clone(), &g).unwrap();
+        let old = idx
+            .insert(&mut w, h(b"k"), b.clone(), &g)
+            .replaced()
+            .unwrap();
         assert!(
             idx.remove_if_same(&mut w, h(b"k"), &a2, &g).is_none(),
             "stale handle must not remove"
@@ -688,10 +792,11 @@ mod tests {
         assert_eq!(Index::default().len(), 0);
     }
 
-    /// Keys sharing a tag and home bucket saturate both candidate buckets;
-    /// the insert must fall back to growing until the table separates them.
+    /// Keys with one and the same 64-bit hash (what an attacker who knew the
+    /// hash key would aim for) fill their two buckets and then displace one
+    /// another; the table never grows for them.
     #[test]
-    fn colliding_hashes_force_growth() {
+    fn colliding_hashes_displace_instead_of_growing() {
         let idx = Index::new();
         let mut w = Writer::new();
         // A private collector: reclamation then depends on this test alone,
@@ -699,29 +804,47 @@ mod tests {
         let collector = epoch::Collector::new();
         let handle = collector.register();
         let g = handle.pin();
-        let n = 2 * SLOTS + 4;
-        let hash = |i: usize| (0xABCDu64 << 48) | ((i as u64) << 8) | 0x2A;
-        for i in 0..n {
+        let hash = 0x0123_4567_89AB_CDEFu64;
+        let (mut new, mut displaced) = (0, 0);
+        for i in 0..1000 {
             let k = format!("col{i}");
-            let e = Entry::new(Key::new(k.as_bytes()), b"v", hash(i));
-            assert!(idx.insert(&mut w, hash(i), e, &g).is_none());
+            match idx.insert(&mut w, hash, Entry::new(k.as_bytes(), b"v", hash), &g) {
+                Inserted::New => new += 1,
+                Inserted::Displaced(old) => {
+                    displaced += 1;
+                    retire(old, &g);
+                }
+                Inserted::Replaced(_) => panic!("distinct keys"),
+            }
+            assert!(
+                idx.get(hash, k.as_bytes(), &g).is_some(),
+                "newest key resident"
+            );
+        }
+        assert_eq!(new, 2 * SLOTS, "both candidate buckets fill first");
+        assert_eq!(displaced, 1000 - 2 * SLOTS);
+        assert_eq!(idx.len(), 2 * SLOTS);
+        assert_eq!(idx.load(&g).buckets.len(), MIN_BUCKETS, "no growth");
+        g.flush();
+    }
+
+    /// Keys that all share one tag still fill the table to its load limit
+    /// and grow it: the guard only stops growth that collisions cause.
+    #[test]
+    fn shared_tags_still_grow_at_full_load() {
+        let idx = Index::new();
+        let mut w = Writer::new();
+        let g = epoch::pin();
+        let n = 4 * MIN_BUCKETS * SLOTS;
+        for i in 0..n {
+            let k = format!("k{i}");
+            let hash = (0xBEEFu64 << 32) | ((i as u64).wrapping_mul(0x9E37_79B9) & 0xFFFF_FFFF);
+            assert!(
+                idx.insert(&mut w, hash, Entry::new(k.as_bytes(), b"v", hash), &g)
+                    .is_new()
+            );
         }
         assert_eq!(idx.len(), n);
-        for i in 0..n {
-            let k = format!("col{i}");
-            assert!(idx.get(hash(i), k.as_bytes(), &g).is_some());
-        }
-        assert!(idx.load(&g).buckets.len() > MIN_BUCKETS);
-        // Let the collector reclaim the retired tables: they no longer own
-        // their entries, so dropping them must free only the bucket arrays.
-        g.flush();
-        drop(g);
-        for _ in 0..8 {
-            handle.pin().flush();
-        }
-        for i in 0..n {
-            let k = format!("col{i}");
-            assert!(idx.get(hash(i), k.as_bytes(), &handle.pin()).is_some());
-        }
+        assert!(idx.load(&g).buckets.len() >= 4 * MIN_BUCKETS);
     }
 }

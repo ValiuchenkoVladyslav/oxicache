@@ -6,7 +6,8 @@
 //! Every client of one cluster has to agree on the mapping, so the recipe
 //! is fixed and spelled out rather than tuned:
 //!
-//! * a hash is MurmurHash3's 32-bit x86 variant with seed 0, which spreads
+//! * a hash is MurmurHash3's 32-bit x86 variant with seed 0 (the `murmur3`
+//!   crate; `murmur-hash` on npm for TypeScript), which spreads
 //!   near-identical names — every server of a cluster looks like every
 //!   other — over the whole word;
 //! * each server puts [`POINTS`] points on the ring, at
@@ -29,42 +30,15 @@ use std::io::Write;
 /// is still only 4 KiB a server and built in microseconds.
 pub(crate) const POINTS: u32 = 512;
 
-/// MurmurHash3's two mixing constants.
-const C1: u32 = 0xcc9e_2d51;
-const C2: u32 = 0x1b87_3593;
-
-fn scramble(k: u32) -> u32 {
-    k.wrapping_mul(C1).rotate_left(15).wrapping_mul(C2)
-}
-
-/// Murmur3's finaliser: a bijection that spreads every input bit over the
-/// whole word.
-fn fmix32(mut h: u32) -> u32 {
-    h ^= h >> 16;
-    h = h.wrapping_mul(0x85eb_ca6b);
-    h ^= h >> 13;
-    h = h.wrapping_mul(0xc2b2_ae35);
-    h ^ (h >> 16)
-}
-
 /// Where `bytes` land on the ring: MurmurHash3's 32-bit x86 variant with
-/// seed 0.
+/// seed 0, from the `murmur3` crate.
+///
+/// Unkeyed by necessity: every client of a cluster, Rust or TypeScript, has
+/// to place a key on the same server without sharing a secret. A caller who
+/// picks keys can therefore aim them all at one server, as with memcached's
+/// client-side hashing; it cannot do worse than fill that server's budget.
 pub(crate) fn hash(bytes: &[u8]) -> u32 {
-    let mut h = 0u32;
-    let (blocks, tail) = bytes.as_chunks::<4>();
-    for block in blocks {
-        let k = u32::from_le_bytes(*block);
-        h ^= scramble(k);
-        h = h.rotate_left(13).wrapping_mul(5).wrapping_add(0xe654_6b64);
-    }
-    if !tail.is_empty() {
-        let mut k = 0u32;
-        for (i, &b) in tail.iter().enumerate() {
-            k |= u32::from(b) << (8 * i);
-        }
-        h ^= scramble(k);
-    }
-    fmix32(h ^ bytes.len() as u32)
+    murmur3::murmur3_32_of_slice(bytes, 0)
 }
 
 /// The servers of a cluster as points on a circle. Built once, read by
@@ -128,7 +102,7 @@ mod tests {
     }
 
     /// MurmurHash3's published vectors, so the ring is anchored to the
-    /// real function and not just to itself; the four inputs of 1 to 4
+    /// real function and not just to the crate; the four inputs of 1 to 4
     /// bytes cover every tail length.
     #[test]
     fn the_hash_matches_murmur3s_test_vectors() {
@@ -138,12 +112,6 @@ mod tests {
         assert_eq!(hash(b"abc"), 0xb3dd_93fa);
         assert_eq!(hash(b"abcd"), 0x43ed_676a);
         assert_eq!(hash(b"Hello, world!"), 0xc036_3e43);
-        // fmix32 keeps zero and is a bijection, so no two of these collide.
-        assert_eq!(fmix32(0), 0);
-        let mut seen: Vec<u32> = (0..1000).map(fmix32).collect();
-        seen.sort_unstable();
-        seen.dedup();
-        assert_eq!(seen.len(), 1000);
     }
 
     #[test]

@@ -1,0 +1,16 @@
+# Sourced by run.sh and mem.sh (from the repo root): binaries and the
+# oxicache + memcached pair every run starts and stops.
+B=bench/hitratio/target/release/hitratio
+S=${OXI_BIN:-target/release/oxicache-server}
+
+# start_servers <oxicache capacity> <memcached MiB>: sets $op and $mp.
+start_servers() {
+  OXICACHE_TOKEN=t OXICACHE_TCP_ADDR=127.0.0.1:4433 OXICACHE_HTTP_ADDR=127.0.0.1:4434 \
+    OXICACHE_CAPACITY=$1 $S >/dev/null 2>&1 & op=$!
+  memcached -u root -l 127.0.0.1 -p 11211 -m "$2" -t 4 ${MC_OPTS:-} & mp=$!
+  sleep 0.5
+}
+
+stop_servers() {
+  kill $op $mp; wait $op $mp 2>/dev/null || true
+}

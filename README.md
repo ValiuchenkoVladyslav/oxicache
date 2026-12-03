@@ -1,20 +1,26 @@
 # oxicache
 
-In-memory cache server in Rust: [S3-FIFO](https://s3fifo.com) eviction, length-prefixed binary
+In-memory cache server in Rust: memcached's segmented-LRU eviction, length-prefixed binary
 frames over plain TCP (and the same frames over HTTP/1.1 for runtimes without sockets), tokio
 multi-threaded runtime. No persistence.
 
 | path | role |
 |---|---|
 | `crates/wire` (`oxicache-wire`) | binary request/response framing shared by both sides |
-| `crates/server` (`oxicache-server`) | `oxicache-server` binary: sharded S3-FIFO engine + TCP and HTTP front ends |
+| `crates/server` (`oxicache-server`) | `oxicache-server` binary: sharded segmented-LRU engine + TCP and HTTP front ends |
 | `crates/client-rs` (`oxicache-client`) | Rust `Client` library (any serde type, stored as MessagePack), `Cluster` over several servers + `oxicache-cli` |
 | `packages/client-ts` (`@oxicache/client`) | TypeScript `Client` library: TCP transport for Node and Bun, HTTP transport for anything with `fetch`, `cluster` over several servers |
 
 ## Features
 
-- **S3-FIFO eviction.** A sharded, mostly lock-free engine (one shard per CPU) under a fixed
-  memory budget: reads take no lock, writes take their shard's mutex only.
+- **Segmented-LRU eviction.** memcached's HOT/WARM/COLD policy with its default 20 % / 40 %
+  shares and age factors, in a sharded, mostly lock-free engine (one shard per CPU) under a
+  fixed memory budget: reads take no lock, writes take their shard's mutex only. Hit ratios
+  track memcached 1.6's on the traces in `bench/hitratio`.
+- **Compact records.** Each record is charged its real footprint (32-byte header, key and value
+  in one slab chunk, plus its index and queue slots), so the process stays within the
+  configured capacity. It uses 2–18 % less memory per record than memcached 1.6 at 16 B–4 KB
+  values (docs/performance.md, round 17).
 - **Protocols.** A binary TCP protocol for anything that can open a socket, and the same frames
   over HTTP/1.1 for edge runtimes and lambdas that only have `fetch`. A value written over TCP
   is readable over HTTP.
@@ -126,9 +132,9 @@ Dropping the last clone closes the connection.
 so a bundle only carries the one it imports:
 
 - `@oxicache/client/transport/tcp` — a `node:net` socket (`node:tls` with `tls`), with the same
-  framing and pipelining as the Rust client. Node 18+ and Bun.
+  framing and pipelining as the Rust client. Node 22+ and Bun.
 - `@oxicache/client/transport/http` — one `fetch` per call against the server's HTTP listener.
-  Runs wherever `fetch` does: Bun, Node 18+, edge runtimes, lambdas.
+  Runs wherever `fetch` does: Bun, Node 22+, edge runtimes, lambdas.
 
 Keys are `string` (UTF-8) or `Uint8Array`; values are any MessagePack-representable data, encoded
 with [`@msgpack/msgpack`](docs/msgpack-bench.md) and checked at the type level.
