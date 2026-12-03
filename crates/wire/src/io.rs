@@ -189,8 +189,16 @@ impl FrameWriter {
     /// is already hot (a freshly encoded request); referencing is cheaper for
     /// data that is not (a cache entry).
     pub fn with_inline_limit(limit: usize) -> Self {
+        Self::with_capacity(BUF, limit)
+    }
+
+    /// Like [`with_inline_limit`](Self::with_inline_limit), with a
+    /// coalescing buffer that starts at `capacity` and grows towards
+    /// [`BUF`] as needed: for a writer that queues one response and is then
+    /// dropped, where a full-size buffer would be allocated for nothing.
+    pub fn with_capacity(capacity: usize, limit: usize) -> Self {
         Self {
-            chunk: BytesMut::with_capacity(BUF),
+            chunk: BytesMut::with_capacity(capacity.min(BUF)),
             pieces: Vec::new(),
             inline_limit: limit,
             len: 0,
@@ -350,27 +358,41 @@ impl FrameWriter {
         v
     }
 
-    /// Drain queued output as one contiguous `Bytes`: no copy at all when
-    /// everything already sits in one piece (the usual lone response frame),
-    /// one exact-sized copy otherwise.
-    pub fn take_bytes(&mut self) -> Bytes {
-        let total = self.len;
-        self.len = 0;
-        if self.pieces.is_empty() {
-            return self.chunk.split().freeze();
+    /// Drain the one frame queued as `(tag, body)`, header stripped, for
+    /// callers that carry the body in a framing of their own (the HTTP
+    /// front end). The body is handed over without a copy when it sits in
+    /// one piece — a small frame in the chunk, or one referenced body such
+    /// as a cache entry — and with one exact-size copy otherwise.
+    ///
+    /// # Panics
+    ///
+    /// If nothing is queued.
+    pub fn take_frame(&mut self) -> (u8, Bytes) {
+        let total = std::mem::take(&mut self.len);
+        if !self.chunk.is_empty() {
+            self.pieces.push(Piece::Own(self.chunk.split()));
         }
-        if self.pieces.len() == 1 && self.chunk.is_empty() {
-            return match self.pieces.pop().expect("one piece") {
-                Piece::Own(b) => b.freeze(),
-                Piece::Shared(b) => b,
-            };
-        }
-        let mut out = BytesMut::with_capacity(total);
-        for p in self.pieces.drain(..) {
-            out.put_slice(&p);
-        }
-        out.put_slice(&self.chunk.split());
-        out.freeze()
+        // `put_slice` never splits a header across pieces, so the first
+        // piece holds it whole.
+        let (tag, len) = decode_header(self.pieces[0][..HEADER_LEN].try_into().expect("a frame"));
+        debug_assert_eq!(total, HEADER_LEN + len, "exactly one frame queued");
+        let mut pieces = std::mem::take(&mut self.pieces).into_iter();
+        let body = match (pieces.next(), pieces.next(), pieces.len()) {
+            (Some(Piece::Own(mut b)), None, _) => {
+                b.advance(HEADER_LEN);
+                b.freeze()
+            }
+            (Some(Piece::Own(h)), Some(Piece::Shared(b)), 0) if h.len() == HEADER_LEN => b,
+            (first, second, _) => {
+                let mut out = BytesMut::with_capacity(len);
+                out.put_slice(&first.expect("a frame")[HEADER_LEN..]);
+                for p in second.into_iter().chain(pieces) {
+                    out.put_slice(&p);
+                }
+                out.freeze()
+            }
+        };
+        (tag, body)
     }
 }
 
@@ -471,23 +493,34 @@ mod tests {
     }
 
     #[test]
-    fn take_bytes_skips_the_flatten() {
-        // Everything in the chunk: handed over without a copy.
-        let mut w = FrameWriter::new();
+    fn take_frame_strips_the_header_without_copying() {
+        // Everything in the chunk: the body is a slice of it.
+        let mut w = FrameWriter::with_capacity(64, INLINE_BODY);
         w.frame(1, Bytes::from_static(b"small"));
-        let out = w.take_bytes();
-        assert_eq!(out[0], 1);
-        assert_eq!(&out[HEADER_LEN..], b"small");
+        assert_eq!(w.take_frame(), (1, Bytes::from_static(b"small")));
         assert!(w.is_empty());
-        // A referenced body splits the queue into header + shared pieces:
-        // one exact-sized copy.
+        // A referenced body is handed over as it is.
         let big = Bytes::from(vec![7u8; INLINE_BODY * 2]);
         w.frame(2, big.clone());
-        let out = w.take_bytes();
-        assert_eq!(out.len(), HEADER_LEN + big.len());
-        assert_eq!(&out[HEADER_LEN..], &big[..]);
+        let (tag, body) = w.take_frame();
+        assert_eq!((tag, body.as_ptr()), (2, big.as_ptr()), "no copy");
+        // Anything else is gathered into one exact-size copy.
+        let m = w.begin(3);
+        w.put_slice(b"ab");
+        w.put_bytes(big.clone());
+        w.put_slice(b"cd");
+        w.end(m);
+        let (tag, body) = w.take_frame();
+        assert_eq!(tag, 3);
+        assert_eq!(body.len(), 4 + big.len());
+        assert_eq!(
+            (&body[..2], &body[body.len() - 2..]),
+            (&b"ab"[..], &b"cd"[..])
+        );
+        // An empty body.
+        w.header(4, 0);
+        assert_eq!(w.take_frame(), (4, Bytes::new()));
         assert!(w.is_empty());
-        assert!(w.take_bytes().is_empty());
     }
 
     #[test]

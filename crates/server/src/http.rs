@@ -282,7 +282,9 @@ async fn handle(req: Request<Incoming>, shared: &Shared) -> Response<Full<Bytes>
         }
         Err(e) => return text(StatusCode::BAD_REQUEST, e.to_string()),
     };
-    let mut out = FrameWriter::new();
+    // One frame, handed to hyper and dropped: no full-size buffer, and
+    // the frame header stripped without copying the body.
+    let mut out = FrameWriter::with_capacity(256, wire::io::INLINE_BODY);
     tcp::dispatch(
         op as u8,
         &body,
@@ -291,10 +293,7 @@ async fn handle(req: Request<Incoming>, shared: &Shared) -> Response<Full<Bytes>
         &mut out,
         &crossbeam_epoch::pin(),
     );
-    let raw = out.take_bytes();
-    let (status, len) = wire::decode_header(raw[..wire::HEADER_LEN].try_into().expect("header"));
-    debug_assert_eq!(raw.len(), wire::HEADER_LEN + len);
-    let body = raw.slice(wire::HEADER_LEN..);
+    let (status, body) = out.take_frame();
     match Status::from_u8(status) {
         Some(Status::Ok) => reply(StatusCode::OK, body),
         Some(Status::NotFound) => reply(StatusCode::NOT_FOUND, body),

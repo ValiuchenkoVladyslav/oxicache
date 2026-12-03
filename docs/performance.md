@@ -786,3 +786,29 @@ seed. Safety therefore comes from the index, not the hash:
   bucket indices and shard indices out of it.
 
 Engine microbenchmark before and after: equal within noise.
+
+## Round 18: networking stack review (2026-12-03)
+
+A pass over `oxicache-wire::io`, the TCP and HTTP front ends and the Rust client's transport,
+looking for code that can go without costing anything. Same method as before (server
+user+sys from `/proc`, 2 s warm-up, 6 s runs, alternating binaries); this box has 4 CPUs,
+server pinned to two and client to the other two, so the spread is wider than in earlier
+rounds.
+
+| change | measurement | verdict |
+|---|---|---|
+| server: serve a connection on the whole stream instead of split halves (`into_split` for plain TCP, `tokio::io::split` — a lock around every poll — under TLS); reads and writes already took turns on one task | plain single-key 1.45 vs 1.45 µs/req (5 pairs); TLS single-key, 16-key and 1 KiB 50/50 batches inside the run-to-run spread | kept: less code, no cost |
+| HTTP: `FrameWriter::take_frame` hands the response body over with the frame header stripped, so a GET of a referenced entry (≥ 1 KiB) goes to hyper as the entry itself instead of a header+value copy that was then sliced; the per-request writer starts at 256 B instead of a 64 KiB buffer (`FrameWriter::with_capacity`) | 64 KiB GETs, 2 keep-alive connections: 52.4 → 48.9 µs/req (−7 %, every pair); 100 B GETs: 32.5 vs 32.7 µs/req (neutral) | kept; replaces `take_bytes` |
+
+Looked at and left alone:
+
+- `socket2` for the listener: tokio's `net` feature already depends on it, so dropping it
+  removes no crate; `std`'s `TcpListener::bind` would also lose the 1024 backlog.
+- The client's split stream and two I/O tasks: unlike the server, its reader and writer do
+  run at the same time, and `FrameWriter::flush` is not cancel-safe, so one task with a
+  `select!` would be a redesign, not a simplification.
+- A `Drained` wrapper on the client's TLS reads: the server packs a flush into full
+  16 KiB records, so a client read already carries many responses, and the next record is
+  decrypted with no syscall.
+- Replacing `subtle` with a hand-written constant-time compare: a few lines saved for a
+  primitive that is easy to get subtly wrong.
