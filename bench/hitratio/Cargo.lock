@@ -355,6 +355,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "murmur3"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dd853d0889dbf1fad6095692319333d0291a259e9ba4c5dde5cd4ac753e2f6e8"
+
+[[package]]
 name = "nu-ansi-term"
 version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -390,6 +396,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "clap",
+ "murmur3",
  "oxicache-wire",
  "rmp-serde",
  "rmpv",
@@ -417,6 +424,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "socket2",
+ "subtle",
  "thiserror",
  "tokio",
  "tokio-rustls",
