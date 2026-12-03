@@ -812,3 +812,24 @@ Looked at and left alone:
   decrypted with no syscall.
 - Replacing `subtle` with a hand-written constant-time compare: a few lines saved for a
   primitive that is easy to get subtly wrong.
+
+## Round 19: TypeScript client (2026-12-03)
+
+Harness: 8 connections × 16 in-flight calls, 100k keys, 128-character string values, 10 %
+writes, against the release server; client CPU from `process.cpuUsage()`, server and client
+pinned to separate cores on a 4-CPU box. Node 22.23 runs the built `dist/`, Bun 1.4.4 the
+sources. Baseline: ~290k single-key calls/s and ~25k 16-key batches/s on both runtimes,
+in line with round 13; the client is the bottleneck in every shape.
+
+| change | measurement | verdict |
+|---|---|---|
+| `encodeBatchFrame`: string keys UTF-8-encoded straight into the frame with `encodeInto` (frame sized for the 3-bytes-per-unit worst case, trimmed with `subarray`) instead of one `TextEncoder.encode` allocation per key plus a copy | 16-key batches, Node: 26.9k → 37.8k/s (+40 %), client 40.8 → 27.3 µs/batch, every pair; Bun: 24.7k → 27.4k/s (+11 %), 45.9 → 41.3 µs/batch; single-key calls take another path, unchanged | kept |
+
+Open: `@msgpack/msgpack` 3.1.3 decodes every string of up to 200 bytes in a JavaScript loop
+(`utf8DecodeJs`, a hard-coded `TEXT_DECODER_THRESHOLD`); on these engines `TextDecoder` is
+10–20× faster from ~16 bytes up (128 B: 708 vs 76 ns on Node, 3.8 µs vs 188 ns on Bun). The
+loop was 19–28 % of client CPU in the profile. Routing strings over 16 bytes to
+`TextDecoder` (patched in the bench harness only) took 16-key batches to ~79k/s on Node and
+79–102k/s on Bun, and single-key calls up 25–50 %. The threshold is not an option and the
+method and fields involved are private, so taking it means overriding library internals,
+switching libraries, or getting it changed upstream.
