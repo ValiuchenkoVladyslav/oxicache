@@ -361,7 +361,6 @@ export class FrameReader {
           };
         }
       }
-      // A partial frame: move it to the accumulation buffer and wait.
       this.copyIn(d.subarray(this.dpos));
       this.direct = null;
       return null;

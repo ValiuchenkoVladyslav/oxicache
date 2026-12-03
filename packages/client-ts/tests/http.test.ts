@@ -70,7 +70,6 @@ describe("http transport e2e", () => {
     const transport = http({ url: server.url, token: "any" });
     const c = await Client.connect(transport);
     await c.ping();
-    // The transport answers a ping of its own, without a client.
     await transport.ping();
     c.close();
     await expect(c.ping()).rejects.toBeInstanceOf(ClosedError);
