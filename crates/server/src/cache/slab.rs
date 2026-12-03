@@ -130,14 +130,13 @@ impl Central {
     }
 }
 
-/// A `REGION`-byte mapping aligned to [`HUGE`] and advised towards huge
-/// pages. Never unmapped; regions live as long as the process.
-fn map_region() -> usize {
+/// `len` bytes of zeroed memory straight from the kernel, page-aligned and
+/// outside every allocator's arena, so unmapping it returns it at once.
+/// Release with [`unmap`] and the same `len`.
+pub fn map_anon(len: usize) -> NonNull<u8> {
     #[cfg(unix)]
-    // SAFETY: anonymous mapping; only the surplus head and tail of it are
-    // unmapped, and nothing has handed out addresses in them yet.
+    // SAFETY: a fresh private anonymous mapping; nothing else refers to it.
     unsafe {
-        let len = REGION + HUGE;
         let p = libc::mmap(
             std::ptr::null_mut(),
             len,
@@ -147,10 +146,48 @@ fn map_region() -> usize {
             0,
         );
         if p == libc::MAP_FAILED {
-            std::alloc::handle_alloc_error(
-                std::alloc::Layout::from_size_align(REGION, HUGE).expect("region layout"),
-            );
+            std::alloc::handle_alloc_error(anon_layout(len));
         }
+        NonNull::new_unchecked(p.cast())
+    }
+    #[cfg(not(unix))]
+    // SAFETY: `anon_layout` is nonzero-sized and valid.
+    unsafe {
+        let p = std::alloc::alloc_zeroed(anon_layout(len));
+        NonNull::new(p).unwrap_or_else(|| std::alloc::handle_alloc_error(anon_layout(len)))
+    }
+}
+
+/// Return memory from [`map_anon`].
+///
+/// # Safety
+/// `p` and `len` must come from one [`map_anon`] call, and nothing may use
+/// the memory afterwards.
+pub unsafe fn unmap(p: NonNull<u8>, len: usize) {
+    #[cfg(unix)]
+    unsafe {
+        libc::munmap(p.as_ptr().cast(), len);
+    }
+    #[cfg(not(unix))]
+    unsafe {
+        std::alloc::dealloc(p.as_ptr(), anon_layout(len));
+    }
+}
+
+/// The layout [`map_anon`] stands for: page-aligned `len` bytes.
+fn anon_layout(len: usize) -> std::alloc::Layout {
+    std::alloc::Layout::from_size_align(len, 4096).expect("mapping layout")
+}
+
+/// A `REGION`-byte mapping aligned to [`HUGE`] and advised towards huge
+/// pages. Never unmapped; regions live as long as the process.
+fn map_region() -> usize {
+    #[cfg(unix)]
+    // SAFETY: only the surplus head and tail of a fresh mapping are
+    // unmapped, and nothing has handed out addresses in them yet.
+    unsafe {
+        let len = REGION + HUGE;
+        let p = map_anon(len).as_ptr().cast::<libc::c_void>();
         let addr = p as usize;
         let aligned = (addr + HUGE - 1) & !(HUGE - 1);
         if aligned > addr {

@@ -90,7 +90,7 @@ impl Cache {
             return None;
         };
         shard.stats.get_hits.fetch_add(1, Relaxed);
-        e.touch(shard.now());
+        e.touch(shard.clock());
         Some(e)
     }
 
@@ -126,7 +126,7 @@ impl Cache {
             if let Some(e) = &e {
                 hits += 1;
                 e.prefetch();
-                e.touch(shard.now());
+                e.touch(shard.clock());
             }
             found.push(e);
         }

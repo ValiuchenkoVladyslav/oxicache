@@ -290,9 +290,6 @@ async fn main() {
         let mut l = String::new();
         s.read_line(&mut l).await.unwrap();
     }
-    if let Backend::Lib(c) = &be {
-        eprintln!("{:?}", c.stats());
-    }
     println!(
         "{} {} miss_ratio={:.4} hits={} total={} secs={:.1}",
         a[1],

@@ -38,10 +38,6 @@ const SLOTS: usize = 8;
 const MIN_BUCKETS: usize = 64;
 /// Grow when the table is this full (in eighths).
 const MAX_LOAD_EIGHTHS: usize = 7;
-/// Below this load (in sixteenths, i.e. half of [`MAX_LOAD_EIGHTHS`]) a
-/// failed placement is put down to colliding hashes, not fullness: an
-/// 8-slot-bucket cuckoo table places at far higher loads than this.
-const COLLISION_LOAD_SIXTEENTHS: usize = MAX_LOAD_EIGHTHS;
 const MAX_KICKS: usize = 256;
 const PTR_BITS: u32 = 48;
 const PTR_MASK: u64 = (1 << PTR_BITS) - 1;
@@ -87,29 +83,10 @@ unsafe impl Sync for Buckets {}
 
 impl Buckets {
     fn new(len: usize) -> Self {
-        let bytes = len * std::mem::size_of::<Bucket>();
-        // SAFETY: a fresh anonymous mapping; all-zero bytes are valid
-        // (empty) buckets, and mmap returns page-aligned memory, which
-        // satisfies `Bucket`'s 64-byte alignment.
-        let p = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                bytes,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-        if p == libc::MAP_FAILED {
-            std::alloc::handle_alloc_error(
-                std::alloc::Layout::array::<Bucket>(len).expect("bucket layout"),
-            );
-        }
-        Self {
-            ptr: std::ptr::NonNull::new(p.cast()).expect("mmap returned null"),
-            len,
-        }
+        // Zero pages are empty buckets, and pages satisfy `Bucket`'s 64-byte
+        // alignment.
+        let ptr = super::slab::map_anon(len * std::mem::size_of::<Bucket>()).cast();
+        Self { ptr, len }
     }
 }
 
@@ -132,13 +109,8 @@ impl std::ops::DerefMut for Buckets {
 
 impl Drop for Buckets {
     fn drop(&mut self) {
-        // SAFETY: the mapping was created by `new` with this size.
-        unsafe {
-            libc::munmap(
-                self.ptr.as_ptr().cast(),
-                self.len * std::mem::size_of::<Bucket>(),
-            );
-        }
+        // SAFETY: mapped by `new` with this size; the table is being dropped.
+        unsafe { super::slab::unmap(self.ptr.cast(), self.len * std::mem::size_of::<Bucket>()) }
     }
 }
 
@@ -458,7 +430,10 @@ impl Index {
                 return Inserted::New;
             }
             let len = self.w.len.load(Relaxed);
-            if len * 16 < t.buckets.len() * SLOTS * COLLISION_LOAD_SIXTEENTHS {
+            // Under half the grow threshold, a failed placement is down to
+            // colliding hashes, not fullness: an 8-slot-bucket cuckoo table
+            // places at far higher loads than this.
+            if len * 2 * 8 < t.buckets.len() * SLOTS * MAX_LOAD_EIGHTHS {
                 // Growing would not separate these hashes; take a slot of
                 // the home bucket instead. Readers see the old word or the
                 // new one, as with a replacement.

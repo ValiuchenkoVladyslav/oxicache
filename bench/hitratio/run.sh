@@ -4,22 +4,19 @@
 # 200-byte values), measured by filling each; the LRU line is an exact LRU of
 # that many items.
 set -euo pipefail
+. bench/hitratio/common.sh
 N=${1:-4000000}; shift || true
 WL=${*:-zipf onehit scan shift}
-B=bench/hitratio/target/release/hitratio
-S=target/release/oxicache-server
 OXI_CAP=${OXI_CAP:-27344K}   # 100k items at 280 B charged per 200-byte record (measured by fill)
 MC_MB=${MC_MB:-29}           # ~100k items at memcached's ~304 B/item
 ITEMS=${ITEMS:-100000}      # 0 skips the in-process LRU
 for w in $WL; do
-  OXICACHE_TOKEN=t OXICACHE_TCP_ADDR=127.0.0.1:4433 OXICACHE_CAPACITY=$OXI_CAP $S >/dev/null 2>&1 & op=$!
-  memcached -u root -l 127.0.0.1 -p 11211 -m "$MC_MB" -t 4 ${MC_OPTS:-} & mp=$!
-  sleep 0.5
+  start_servers "$OXI_CAP" "$MC_MB"
   $B oxi 127.0.0.1:4433 "$w" "$N" &
   $B mc 127.0.0.1:11211 "$w" "$N" &
   if [ "$ITEMS" -gt 0 ]; then
     $B lru "$ITEMS" "$w" "$N" &
   fi
   wait $(jobs -p | grep -v -e "^$op$" -e "^$mp$")
-  kill $op $mp; wait $op $mp 2>/dev/null || true
+  stop_servers
 done

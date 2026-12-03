@@ -42,25 +42,26 @@ use super::table::{EntryRef, Index, Inserted, Writer, retire};
 /// WARM may hold before their tails drop to COLD.
 const HOT_PCT: usize = 20;
 const WARM_PCT: usize = 40;
-/// memcached's `hot_max_factor` (0.2) and `warm_max_factor` (2.0) as
-/// fractions: an entry idle longer than this multiple of the COLD tail's
-/// age drops to COLD.
-const HOT_AGE: (u32, u32) = (1, 5);
-const WARM_AGE: (u32, u32) = (2, 1);
+/// memcached's `hot_max_factor` (0.2) and `warm_max_factor` (2.0): a HOT
+/// entry idle longer than the COLD tail's age / 5, or a WARM one idle longer
+/// than twice it, drops to COLD.
+const HOT_AGE_DIVISOR: u32 = 5;
+const WARM_AGE_FACTOR: u32 = 2;
 /// Entries one `lru_pull_tail` call looks at, as in memcached.
 const PULL_TRIES: usize = 5;
 /// Cap on HOT/WARM juggling rounds per write (memcached's maintainer: 500).
 const JUGGLE_MAX: usize = 500;
 
-/// Hit flags (`Meta::flags`).
+/// Hit flags (`Header::flags`).
 const FETCHED: u8 = 1;
 const ACTIVE: u8 = 2;
 
-/// Queue an entry is in (`Meta::lru`); `DEAD` once it left the index.
-const DEAD: u8 = 0;
-const HOT: u8 = 1;
-const WARM: u8 = 2;
-const COLD: u8 = 3;
+/// Queue an entry is in (`Header::lru`), also its index into
+/// `Queues::q`; `DEAD` once it left the index.
+const HOT: u8 = 0;
+const WARM: u8 = 1;
+const COLD: u8 = 2;
+const DEAD: u8 = 3;
 
 /// An entry whose cost exceeds the byte budget of the shard it hashes to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -140,23 +141,30 @@ const _: () = assert!(HEADER == 32, "entry header must stay 32 bytes");
 const NT_MIN: usize = 1024;
 
 /// Bytes an entry holds outside its own allocation: its index slot (8 bytes
-/// at a load factor between 7/16 and 7/8 after doubling) and its queue slot
-/// (8 bytes in a `VecDeque` that grows by doubling).
+/// at a load factor between 7/16 and 7/8 after doubling, ~12 on average)
+/// and its queue slot (8 bytes in a [`Fifo`] block), rounded up for the
+/// partly filled blocks and the old table a resize keeps until the epoch
+/// frees it.
 const SLOT_OVERHEAD: usize = 24;
 
-/// Bytes the allocation for a `klen`/`vlen` entry occupies: its slab chunk,
-/// or the exact size beyond the slab.
-#[inline]
-fn footprint(klen: usize, vlen: usize) -> usize {
-    let n = HEADER + klen + vlen;
-    slab::class_of(n).map_or(n, slab::class_size)
-}
-
-/// What an entry is charged against the byte budget: everything it makes
+/// What an entry of `size` allocated bytes in slab `class` (or
+/// [`GLIBC_CLASS`]) is charged against the byte budget: everything it makes
 /// resident, so the budget bounds the process's memory, not just payloads.
 #[inline]
+fn charge(size: usize, class: u8) -> usize {
+    let alloc = if class == GLIBC_CLASS {
+        size
+    } else {
+        slab::class_size(class as usize)
+    };
+    alloc + SLOT_OVERHEAD
+}
+
+/// [`charge`] for an entry not built yet.
+#[inline]
 fn cost_of(klen: usize, vlen: usize) -> usize {
-    footprint(klen, vlen) + SLOT_OVERHEAD
+    let size = HEADER + klen + vlen;
+    charge(size, slab::class_of(size).map_or(GLIBC_CLASS, |c| c as u8))
 }
 
 /// A cached item: refcount, metadata, key and value live in one allocation
@@ -265,11 +273,6 @@ impl Entry {
     }
 
     #[inline]
-    fn meta(&self) -> &Header {
-        self.header()
-    }
-
-    #[inline]
     fn data(&self) -> *const u8 {
         // SAFETY: the key and value bytes follow the header.
         unsafe { self.0.as_ptr().cast::<u8>().add(HEADER) }
@@ -327,16 +330,12 @@ impl Entry {
     #[inline]
     fn cost(&self) -> usize {
         let h = self.header();
-        if h.class == GLIBC_CLASS {
-            HEADER + h.klen as usize + h.len as usize + SLOT_OVERHEAD
-        } else {
-            slab::class_size(h.class as usize) + SLOT_OVERHEAD
-        }
+        charge(HEADER + h.klen as usize + h.len as usize, h.class)
     }
 
     #[inline]
     pub(super) fn hash(&self) -> u64 {
-        self.meta().hash
+        self.header().hash
     }
 
     #[inline]
@@ -362,12 +361,12 @@ impl Entry {
 
     #[inline]
     fn flags(&self) -> &AtomicU8 {
-        &self.meta().flags
+        &self.header().flags
     }
 
     #[inline]
     fn lru(&self) -> &AtomicU8 {
-        &self.meta().lru
+        &self.header().lru
     }
 
     #[inline]
@@ -377,14 +376,14 @@ impl Entry {
 
     #[inline]
     fn age(&self, now: u32) -> u32 {
-        now.wrapping_sub(self.meta().time.load(Relaxed))
+        now.wrapping_sub(self.header().time.load(Relaxed))
     }
 
     /// Record a hit (memcached `do_item_bump`): the first marks the entry
     /// FETCHED, the next makes it ACTIVE. Activating a HOT or WARM entry
     /// refreshes its age; a COLD one keeps it until the tail walk moves it.
     #[inline]
-    pub(super) fn touch(&self, now: u32) {
+    pub(super) fn touch(&self, clock: &AtomicU32) {
         let f = self.flags().load(Relaxed);
         if f & ACTIVE != 0 {
             return;
@@ -394,8 +393,10 @@ impl Entry {
             return;
         }
         self.flags().fetch_or(ACTIVE, Relaxed);
+        // The clock is read only here: every write to the shard bumps it, so
+        // loading it on every hit would pull a writer-owned line in.
         if self.lru().load(Relaxed) != COLD {
-            self.meta().time.store(now, Relaxed);
+            self.header().time.store(clock.load(Relaxed), Relaxed);
         }
     }
 
@@ -547,47 +548,45 @@ const SPARE_BLOCKS: usize = 4;
 struct Queues {
     /// Proof of exclusive index write access; lives inside the mutex.
     w: Writer,
-    /// HOT, WARM, COLD, indexed by `lru - 1`; head is the tail end in
-    /// memcached's terms (the next entry to leave).
+    /// HOT, WARM, COLD, indexed by [`HOT`]/[`WARM`]/[`COLD`]; a queue's
+    /// front is the tail end in memcached's terms (the next entry to leave).
     q: [Fifo; 3],
     /// Empty [`Fifo`] blocks, shared by the three queues.
     spare: Vec<Block>,
     /// Bytes of live entries in each queue.
     bytes: [usize; 3],
-    /// Bytes of live entries across all queues.
-    used: usize,
     /// Bytes held by dead entries still sitting in a queue.
     dead_bytes: usize,
+    /// What leaving the queues released since the caller last took it.
+    released: Retired,
 }
 
 impl Queues {
+    /// Bytes of live entries across all queues.
     #[inline]
-    fn queue(&mut self, lru: u8) -> &mut Fifo {
-        &mut self.q[lru as usize - 1]
+    fn used(&self) -> usize {
+        self.bytes.iter().sum()
     }
 
     #[inline]
     fn pop(&mut self, lru: u8) -> Option<Entry> {
-        self.q[lru as usize - 1].pop_front(&mut self.spare)
+        self.q[lru as usize].pop_front(&mut self.spare)
     }
 
     #[inline]
     fn push(&mut self, lru: u8, e: Entry) {
-        self.q[lru as usize - 1].push_back(e, &mut self.spare);
+        self.q[lru as usize].push_back(e, &mut self.spare);
     }
 
-    /// Pop dead entries off the head of `lru`, returning what that released.
-    fn skip_dead(&mut self, lru: u8) -> Retired {
-        let mut r = Retired::default();
-        while let Some(e) = self.queue(lru).front() {
-            if e.live() {
-                break;
-            }
+    /// The first live entry of `lru`, after dropping the dead ones ahead of
+    /// it.
+    fn live_front(&mut self, lru: u8) -> Option<&Entry> {
+        while self.q[lru as usize].front().is_some_and(|e| !e.live()) {
             let e = self.pop(lru).unwrap();
             self.dead_bytes -= e.cost();
-            r += Retired::one(&e);
+            self.released += Retired::one(&e);
         }
-        r
+        self.q[lru as usize].front()
     }
 
     /// Append `e` (already popped from its queue) to `to`, updating the
@@ -595,10 +594,98 @@ impl Queues {
     fn relink(&mut self, e: Entry, to: u8) {
         let cost = e.cost();
         let from = e.lru().load(Relaxed);
-        self.bytes[from as usize - 1] -= cost;
-        self.bytes[to as usize - 1] += cost;
+        self.bytes[from as usize] -= cost;
+        self.bytes[to as usize] += cost;
         e.lru().store(to, Relaxed);
         self.push(to, e);
+    }
+
+    /// Mark an entry removed from the index as dead and release its budget.
+    fn kill(&mut self, e: &Entry) {
+        let lru = e.lru().swap(DEAD, Relaxed);
+        if lru != DEAD {
+            let cost = e.cost();
+            self.bytes[lru as usize] -= cost;
+            self.dead_bytes += cost;
+        }
+    }
+
+    /// An entry the index let go of: kill it and hand it to the collector.
+    fn unlink(&mut self, e: Entry, guard: &Guard) {
+        self.kill(&e);
+        self.released += Retired::one(&e);
+        retire(e, guard);
+    }
+
+    /// The maintainer thread's juggle (memcached `lru_maintainer_juggle`):
+    /// keep HOT and WARM within their byte shares and idle ages, and move
+    /// active COLD tails up to WARM.
+    fn juggle(&mut self, now: u32) {
+        // With COLD empty there is no age to compare against, so only the
+        // byte shares apply. (memcached takes 0 there, which its one-second
+        // clock makes harmless; with a per-write clock it would drain HOT
+        // and WARM into COLD on every write until COLD fills.)
+        let (hot_age, warm_age) = match self.live_front(COLD) {
+            Some(e) => {
+                let cold = e.age(now);
+                (cold / HOT_AGE_DIVISOR, cold.saturating_mul(WARM_AGE_FACTOR))
+            }
+            None => (u32::MAX, u32::MAX),
+        };
+        let total = self.used();
+        for _ in 0..JUGGLE_MAX {
+            // `||`: WARM is only looked at when HOT moved nothing, as in
+            // memcached; COLD is looked at every round.
+            let more = self.pull(HOT, total, hot_age, now) || self.pull(WARM, total, warm_age, now);
+            if !(self.pull_cold(now) || more) {
+                break;
+            }
+        }
+    }
+
+    /// One `lru_pull_tail` on HOT or WARM: rescue active tails (HOT ones to
+    /// WARM, WARM ones back to the WARM head), and drop the tail to COLD once
+    /// the queue holds more than its share of `total` live bytes or the tail
+    /// has been idle longer than `max_age`. `total == 0` drains it. Returns
+    /// whether anything moved.
+    fn pull(&mut self, lru: u8, total: usize, max_age: u32, now: u32) -> bool {
+        let pct = if lru == HOT { HOT_PCT } else { WARM_PCT };
+        let limit = total * pct / 100;
+        let mut moved = false;
+        for _ in 0..PULL_TRIES {
+            let over = self.bytes[lru as usize] > limit;
+            let Some(e) = self.live_front(lru) else {
+                break;
+            };
+            if e.take_active() {
+                let e = self.pop(lru).unwrap();
+                self.relink(e, WARM);
+                moved = true;
+                if lru == HOT {
+                    break;
+                }
+            } else if over || e.age(now) > max_age {
+                let e = self.pop(lru).unwrap();
+                self.relink(e, COLD);
+                return true;
+            } else {
+                break;
+            }
+        }
+        moved
+    }
+
+    /// `lru_pull_tail` on COLD without evicting: an active tail moves to
+    /// WARM. This is where a COLD hit gets the move memcached's bump buffer
+    /// gives it. Returns whether it moved one.
+    fn pull_cold(&mut self, now: u32) -> bool {
+        if !self.live_front(COLD).is_some_and(Entry::take_active) {
+            return false;
+        }
+        let e = self.pop(COLD).unwrap();
+        e.header().time.store(now, Relaxed);
+        self.relink(e, WARM);
+        true
     }
 }
 
@@ -654,15 +741,6 @@ pub struct Shard {
     pub(super) stats: ShardStats,
 }
 
-/// What one look at a queue's tail did.
-#[derive(PartialEq, Eq)]
-enum Pull {
-    /// Nothing moved: the tail is within its limits or the queue is empty.
-    Idle,
-    /// Entries moved between queues.
-    Moved,
-}
-
 impl Shard {
     /// `capacity` is the byte budget of live entries.
     pub fn new(capacity: usize) -> Self {
@@ -673,8 +751,8 @@ impl Shard {
                 q: Default::default(),
                 spare: Vec::new(),
                 bytes: [0; 3],
-                used: 0,
                 dead_bytes: 0,
+                released: Retired::default(),
             }),
             capacity,
             clock: AtomicU32::new(0),
@@ -684,8 +762,8 @@ impl Shard {
 
     /// The shard clock, for [`Entry::touch`].
     #[inline]
-    pub(super) fn now(&self) -> u32 {
-        self.clock.load(Relaxed)
+    pub(super) fn clock(&self) -> &AtomicU32 {
+        &self.clock
     }
 
     #[inline]
@@ -727,47 +805,38 @@ impl Shard {
     pub fn set(&self, key: &[u8], value: &[u8], hash: u64, guard: &Guard) -> Retired {
         let entry = Entry::new(key, value, hash);
         let cost = entry.cost();
-        let mut retired = Retired::default();
 
         let mut q = self.q.lock();
         let now = self.clock.load(Relaxed).wrapping_add(1);
         self.clock.store(now, Relaxed);
-        entry.meta().time.store(now, Relaxed);
+        entry.header().time.store(now, Relaxed);
         // Replace first: the old entry's budget is released before deciding
         // how much to evict, so overwriting a key at full capacity does not
         // evict `cost` bytes of neighbours on top of the entry it replaces.
         // The new entry is not in any queue yet, so eviction cannot reach it.
         match self.index.insert(&mut q.w, hash, entry.clone(), guard) {
             Inserted::New => {}
-            Inserted::Replaced(old) => {
-                self.kill(&mut q, &old);
-                retired += Retired::one(&old);
-                retire(old, guard);
-            }
+            Inserted::Replaced(old) => q.unlink(old, guard),
             // Colliding hashes filled both of the key's buckets; the index
             // pushed an unrelated entry out rather than grow. Evict it.
             Inserted::Displaced(old) => {
-                self.kill(&mut q, &old);
                 self.stats.evictions.fetch_add(1, Relaxed);
-                retired += Retired::one(&old);
-                retire(old, guard);
+                q.unlink(old, guard);
             }
         }
         // memcached `do_item_alloc_pull`: evict the COLD tail; with COLD
         // empty, drain HOT (then WARM) into it and try again.
-        while q.used + cost > self.capacity {
-            if let Some(r) = self.evict_cold(&mut q, now, guard) {
-                retired += r;
-            } else if self.pull(&mut q, HOT, 0, 0, now) == Pull::Idle
-                && self.pull(&mut q, WARM, 0, 0, now) == Pull::Idle
+        while q.used() + cost > self.capacity {
+            if !self.evict_cold(&mut q, now, guard)
+                && !q.pull(HOT, 0, 0, now)
+                && !q.pull(WARM, 0, 0, now)
             {
                 break;
             }
         }
-        q.used += cost;
-        q.bytes[HOT as usize - 1] += cost;
+        q.bytes[HOT as usize] += cost;
         q.push(HOT, entry);
-        retired += self.juggle(&mut q, now);
+        q.juggle(now);
         self.maybe_compact(&mut q);
         // The next write's juggle and eviction read the queue tails; start
         // those misses now, while this write's caller gets on with its work.
@@ -778,137 +847,39 @@ impl Shard {
                 }
             }
         }
-        retired
+        std::mem::take(&mut q.released)
     }
 
     /// Remove `key`, returning what was retired if it was present.
     pub fn del(&self, hash: u64, key: &[u8], guard: &Guard) -> Option<Retired> {
         let mut q = self.q.lock();
         let e = self.index.remove(&mut q.w, hash, key, guard)?;
-        self.kill(&mut q, &e);
-        let r = Retired::one(&e);
-        retire(e, guard);
+        q.unlink(e, guard);
         self.maybe_compact(&mut q);
-        Some(r)
+        Some(std::mem::take(&mut q.released))
     }
 
     pub fn used_bytes(&self) -> usize {
-        self.q.lock().used
-    }
-
-    /// Mark an entry removed from the index as dead and release its budget.
-    fn kill(&self, q: &mut Queues, e: &Entry) {
-        let lru = e.lru().swap(DEAD, Relaxed);
-        if lru != DEAD {
-            let cost = e.cost();
-            q.bytes[lru as usize - 1] -= cost;
-            q.used -= cost;
-            q.dead_bytes += cost;
-        }
-    }
-
-    /// The maintainer thread's juggle (memcached `lru_maintainer_juggle`):
-    /// keep HOT and WARM within their byte shares and idle ages, and move
-    /// active COLD tails up to WARM.
-    fn juggle(&self, q: &mut Queues, now: u32) -> Retired {
-        let retired = q.skip_dead(COLD);
-        // With COLD empty there is no age to compare against, so only the
-        // byte shares apply. (memcached takes 0 there, which its one-second
-        // clock makes harmless; with a per-write clock it would drain HOT
-        // and WARM into COLD on every write until COLD fills.)
-        let (hot_age, warm_age) = match q.queue(COLD).front() {
-            Some(e) => {
-                let cold = e.age(now) as u64;
-                (
-                    (cold * HOT_AGE.0 as u64 / HOT_AGE.1 as u64) as u32,
-                    (cold * WARM_AGE.0 as u64 / WARM_AGE.1 as u64).min(u32::MAX as u64) as u32,
-                )
-            }
-            None => (u32::MAX, u32::MAX),
-        };
-        let total = q.used;
-        for _ in 0..JUGGLE_MAX {
-            let mut more = self.pull(q, HOT, total, hot_age, now) == Pull::Moved
-                || self.pull(q, WARM, total, warm_age, now) == Pull::Moved;
-            more |= self.pull_cold(q, now) == Pull::Moved;
-            if !more {
-                break;
-            }
-        }
-        retired
-    }
-
-    /// One `lru_pull_tail` on HOT or WARM: rescue active tails (HOT ones to
-    /// WARM, WARM ones back to the WARM head), and drop the tail to COLD once
-    /// the queue holds more than its share of `total` live bytes or the tail
-    /// has been idle longer than `max_age`. `total == 0` drains it.
-    fn pull(&self, q: &mut Queues, lru: u8, total: usize, max_age: u32, now: u32) -> Pull {
-        let pct = if lru == HOT { HOT_PCT } else { WARM_PCT };
-        let limit = total * pct / 100;
-        let mut moved = Pull::Idle;
-        for _ in 0..PULL_TRIES {
-            // Dead entries hold no budget; dropping them is not a move.
-            let _ = q.skip_dead(lru);
-            let over = q.bytes[lru as usize - 1] > limit;
-            let Some(e) = q.queue(lru).front() else {
-                break;
-            };
-            if e.take_active() {
-                let e = q.pop(lru).unwrap();
-                q.relink(e, WARM);
-                moved = Pull::Moved;
-                if lru == HOT {
-                    break;
-                }
-            } else if over || e.age(now) > max_age {
-                let e = q.pop(lru).unwrap();
-                q.relink(e, COLD);
-                return Pull::Moved;
-            } else {
-                break;
-            }
-        }
-        moved
-    }
-
-    /// `lru_pull_tail` on COLD without evicting: an active tail moves to
-    /// WARM. This is where a COLD hit gets the move memcached's bump buffer
-    /// gives it.
-    fn pull_cold(&self, q: &mut Queues, now: u32) -> Pull {
-        let _ = q.skip_dead(COLD);
-        match q.queue(COLD).front() {
-            Some(e) if e.take_active() => {
-                let e = q.pop(COLD).unwrap();
-                e.meta().time.store(now, Relaxed);
-                q.relink(e, WARM);
-                Pull::Moved
-            }
-            _ => Pull::Idle,
-        }
+        self.q.lock().used()
     }
 
     /// Evict the COLD tail, first moving any active tails up to WARM (the
-    /// bump memcached would already have applied). `Some` reports what was
-    /// released (dead entries popped on the way count); `None` means COLD
-    /// held nothing to evict.
-    fn evict_cold(&self, q: &mut Queues, now: u32, guard: &Guard) -> Option<Retired> {
-        let mut retired = q.skip_dead(COLD);
-        while self.pull_cold(q, now) == Pull::Moved {
-            retired += q.skip_dead(COLD);
+    /// bump memcached would already have applied). Returns whether it
+    /// evicted one: `false` means COLD held nothing to evict.
+    fn evict_cold(&self, q: &mut Queues, now: u32, guard: &Guard) -> bool {
+        while q.pull_cold(now) {}
+        if q.live_front(COLD).is_none() {
+            return false;
         }
-        let Some(e) = q.pop(COLD) else {
-            return (retired != Retired::default()).then_some(retired);
-        };
-        let cost = e.cost();
+        let e = q.pop(COLD).unwrap();
         if let Some(h) = self.index.remove_if_same(&mut q.w, e.hash(), &e, guard) {
             retire(h, guard);
         }
+        q.bytes[COLD as usize] -= e.cost();
         e.lru().store(DEAD, Relaxed);
-        q.bytes[COLD as usize - 1] -= cost;
-        q.used -= cost;
         self.stats.evictions.fetch_add(1, Relaxed);
-        retired += Retired::one(&e);
-        Some(retired)
+        q.released += Retired::one(&e);
+        true
     }
 
     /// Drop dead entries eagerly once they hold a quarter of the budget.
@@ -976,7 +947,7 @@ mod tests {
     fn hit(s: &Shard, i: usize) -> bool {
         let g = epoch::pin();
         s.get(h(&key(i)), &key(i), &g)
-            .map(|e| e.touch(s.now()))
+            .map(|e| e.touch(s.clock()))
             .is_some()
     }
 
@@ -993,7 +964,7 @@ mod tests {
             for e in v.iter().filter(|e| e.live()) {
                 assert_eq!(
                     e.lru().load(Relaxed) as usize,
-                    i + 1,
+                    i,
                     "entry in the wrong queue"
                 );
                 out[i].0 += 1;
@@ -1125,9 +1096,9 @@ mod tests {
         }
         let q = s.q.lock();
         let slack = cost_of(10, 100);
-        assert!(q.bytes[HOT as usize - 1] <= q.used * HOT_PCT / 100 + slack);
-        assert!(q.bytes[WARM as usize - 1] <= q.used * WARM_PCT / 100 + slack);
-        assert!(q.bytes[COLD as usize - 1] > 0);
+        assert!(q.bytes[HOT as usize] <= q.used() * HOT_PCT / 100 + slack);
+        assert!(q.bytes[WARM as usize] <= q.used() * WARM_PCT / 100 + slack);
+        assert!(q.bytes[COLD as usize] > 0);
     }
 
     #[test]
@@ -1203,7 +1174,7 @@ mod tests {
         assert_eq!(s.stats.evictions.load(Relaxed), 1000 - s.len() as u64);
         let q = s.q.lock();
         let per = walk(&q);
-        assert_eq!(per.iter().map(|p| p.1).sum::<usize>(), q.used);
+        assert_eq!(per.iter().map(|p| p.1).sum::<usize>(), q.used());
         assert_eq!(per.iter().map(|p| p.0).sum::<usize>(), s.len());
     }
 
@@ -1258,7 +1229,7 @@ mod tests {
                 "per-queue accounting must match live entries"
             );
         }
-        assert_eq!(per.iter().map(|p| p.1).sum::<usize>(), q.used);
+        assert_eq!(per.iter().map(|p| p.1).sum::<usize>(), q.used());
         assert_eq!(s.len(), per.iter().map(|p| p.0).sum::<usize>());
     }
 
