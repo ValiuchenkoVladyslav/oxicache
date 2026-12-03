@@ -833,3 +833,22 @@ loop was 19–28 % of client CPU in the profile. Routing strings over 16 bytes t
 79–102k/s on Bun, and single-key calls up 25–50 %. The threshold is not an option and the
 method and fields involved are private, so taking it means overriding library internals,
 switching libraries, or getting it changed upstream.
+
+`msgpackr` 2.1.4 was tried as the replacement (`useRecords: false`, `mapsAsObjects`,
+`encodeUndefinedAsNil`, `int64AsType: "number"`; bigints left out) against the override
+route — a decoder subclass that sends strings over 16 bytes to `TextDecoder` — two runs
+each:
+
+| shape | current | msgpackr | override |
+|---|---|---|---|
+| Node, single key | 299–300k/s | 384–396k/s | 370–387k/s |
+| Node, 16-key batch | 42–44k/s | 87–97k/s | 83–84k/s |
+| Bun, single key | 259–280k/s | 327–388k/s | 408–452k/s |
+| Bun, 16-key batch | 29–30k/s | 73–76k/s | 81–91k/s |
+
+The same gain either way: the string decode loop is the whole difference. `msgpackr` writes a
+`bigint` as int64 before any extension is consulted, so the ext-0 decimal-string format in
+docs/protocol.md cannot be produced through its API; it reads ext 0 as `undefined`, and its
+extensions are one table per process, so registering ours would change decoding for every
+other `msgpackr` user in the application; and it adds a native addon (`msgpackr-extract`) as
+an optional dependency. Not adopted.
