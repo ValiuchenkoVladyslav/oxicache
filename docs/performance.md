@@ -931,3 +931,38 @@ Code only, no measurable effect: one helper unlinks an index slot for `remove` a
 `remove_if_same`; one PCG step for both placement walks; `Buckets` loses its `DerefMut` (and
 the `unsafe` in it); `del_many` derives its stats tally like `get_many`; the stats counters
 share one add; tests build caches through `Cache::for_tests`.
+
+## Round 22: HTTP front end without hyper (2026-12-05)
+
+Looked for HTTP/1.1 servers faster than hyper 1 that fit this server (tokio multi-thread
+runtime, `Send` connection tasks, rustls, the shared connection limit and graceful drain):
+
+| candidate | verdict |
+|---|---|
+| hyper with `pipeline_flush(true)` | one knob: queued responses go out in one write; measured below |
+| xitca-http 0.9 | a fast h1 dispatcher on tokio, but its request body is a non-`Send` boxed body, so a connection cannot run on the multi-thread runtime; it needs xitca-server's thread-per-core `LocalSet` model and its own I/O and TLS traits. Not tried: the hand-rolled server below already matches the framed TCP front end, so there was nothing left for it to win |
+| actix-http 3 | same shape: `Rc` services on single-threaded actix-rt workers. Not tried, same reason |
+| may_minihttp, ntex | their own coroutine or runtime abstraction instead of tokio. Rejected |
+| a minimal HTTP/1.1 server on `httparse` (hyper's own parser) | `h1.rs`, ~510 lines before its tests: every complete request in the read buffer is answered before one flush; large values go out by reference with `writev`; the body is handed to `dispatch` as a slice of the read buffer, no collect |
+
+Harness: a keep-alive HTTP load generator (preloaded keys, 100 B values over 10k keys or
+64 KiB values over 1k keys, `d` requests pipelined per connection), server pinned to two
+CPUs and client to the other two on this 4-CPU VM, server user+sys from `/proc`, 2 s warm-up,
+6 s runs, three alternating rounds. µs of server CPU per request, mean of the three:
+
+| profile | hyper | hyper + `pipeline_flush` | `h1.rs` |
+|---|---|---|---|
+| 8 conns × 1, GET 100 B | 14.52 | 14.61 | 11.83 (−19 %) |
+| 8 conns × 1, 10 % SET, 100 B | 14.83 | 14.81 | 11.98 (−19 %) |
+| 8 conns × 16 pipelined, GET 100 B | 5.74 | 2.83 | 1.20 (−79 %) |
+| 2 conns × 1, GET 64 KiB | 46.4 | 48.5 | 26.5 (−43 %) |
+
+Throughput moved with it: 122k → 133k req/s single in flight, 341k → 1.58M req/s pipelined,
+23.7k → 34.4k req/s for 64 KiB values. For scale, the framed TCP front end costs ~12.5 µs per
+request at 8 × 1 and ~1.05 µs at 8 × 16 here: HTTP now costs about what TCP does, and
+what is left is the syscalls and wakeups every server pays.
+
+Kept: `h1.rs` replaces hyper, hyper-util and http-body-util. Behaviour is unchanged for
+every existing test (the server's HTTP tests and the TypeScript client's HTTP transport
+tests). Parsing is stricter than before in two places: a transfer coding other than plain
+`chunked` is refused with 501, and a `Content-Length` that is not plain digits with 400.

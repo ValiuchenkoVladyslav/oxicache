@@ -28,12 +28,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, Limited};
-use hyper::body::{Body, Incoming};
-use hyper::server::conn::http1;
-use hyper::service::service_fn;
-use hyper::{Method, Request, Response, StatusCode, header};
-use hyper_util::rt::{TokioIo, TokioTimer};
 use oxicache_wire::io::FrameWriter;
 use oxicache_wire::{self as wire, Op, Status};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -43,6 +37,7 @@ use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
 use crate::error::{Error, Result};
+use crate::h1::{self, Head, Method, Response, Verdict};
 use crate::tcp::{self, AUTH_TIMEOUT, MAX_FRAME, Options, Shared};
 use oxicache_core::Cache;
 
@@ -134,7 +129,7 @@ async fn accept_loop(
                             match tokio::time::timeout(AUTH_TIMEOUT, acceptor.accept(stream)).await
                             {
                                 Ok(Ok(stream)) => serve(stream, shared, stop).await,
-                                Ok(Err(e)) => Err(e.into()),
+                                Ok(Err(e)) => Err(e),
                                 Err(_) => {
                                     debug!(%remote, "tls handshake timed out");
                                     Ok(())
@@ -160,149 +155,101 @@ async fn accept_loop(
 async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     stream: S,
     shared: Arc<Shared>,
-    mut stop: watch::Receiver<bool>,
-) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let idle = shared.idle_timeout;
-    let svc = service_fn(move |req| {
-        let shared = shared.clone();
-        async move { Ok::<_, hyper::Error>(handle(req, &shared).await) }
-    });
-    // hyper re-arms its header timeout for every request on a keep-alive
-    // connection, so it doubles as the idle timeout. `None` is passed
-    // explicitly: with a timer installed hyper would otherwise fall back to
-    // its own 30 s default.
-    let mut builder = http1::Builder::new();
-    // No automatic `Date` header: nothing reads it, and every response is
-    // ~37 bytes smaller without it.
-    builder
-        .timer(TokioTimer::new())
-        .header_read_timeout(idle)
-        .auto_date_header(false);
-    let conn = builder.serve_connection(TokioIo::new(stream), svc);
-    tokio::pin!(conn);
-    let res = tokio::select! {
-        r = conn.as_mut() => r,
-        _ = stop.changed() => {
-            conn.as_mut().graceful_shutdown();
-            conn.await
-        }
-    };
-    Ok(res?)
+    stop: watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    h1::serve(stream, &Api(&shared), shared.idle_timeout, stop).await
 }
 
-/// A response is the status code and the frame body (or a UTF-8 message);
-/// no content type is declared — neither side reads one.
-fn reply(code: StatusCode, body: Bytes) -> Response<Full<Bytes>> {
-    let mut res = Response::new(Full::new(body));
-    *res.status_mut() = code;
-    res
-}
+/// The HTTP API over [`h1`]: routing, authentication and the mapping
+/// between frame statuses and HTTP statuses.
+struct Api<'a>(&'a Shared);
 
-fn text(code: StatusCode, msg: impl Into<Bytes>) -> Response<Full<Bytes>> {
-    reply(code, msg.into())
-}
-
-/// Every response sent before the token has been verified closes the
-/// connection: an unauthenticated peer never gets to keep one alive.
-fn closing(mut res: Response<Full<Bytes>>) -> Response<Full<Bytes>> {
-    res.headers_mut().insert(
-        header::CONNECTION,
-        header::HeaderValue::from_static("close"),
-    );
-    res
-}
-
-fn authorized(req: &Request<Incoming>, token: &[u8]) -> bool {
-    req.headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.as_bytes().strip_prefix(b"Bearer "))
-        .is_some_and(|t| tcp::ct_eq(token, t))
-}
-
-async fn handle(req: Request<Incoming>, shared: &Shared) -> Response<Full<Bytes>> {
-    let Shared {
-        cache,
-        token,
-        limit,
-        metrics,
-        ..
-    } = shared;
-    let op = match req.uri().path() {
-        // Status code only, no body: a probe target.
-        "/health" => return closing(reply(StatusCode::OK, Bytes::new())),
-        // The one authenticated GET; the token gates it like any other path.
-        "/metrics" => {
-            if req.method() != Method::GET {
-                return closing(text(StatusCode::METHOD_NOT_ALLOWED, "use GET"));
+impl h1::App for Api<'_> {
+    fn head(&self, h: &Head<'_>) -> Verdict {
+        let Shared {
+            cache,
+            token,
+            limit,
+            metrics,
+            ..
+        } = self.0;
+        let authorized = || {
+            h.authorization
+                .and_then(|v| v.strip_prefix(b"Bearer "))
+                .is_some_and(|t| tcp::ct_eq(token, t))
+        };
+        let refuse = || {
+            metrics
+                .auth_failures
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Verdict::Respond(Response::new(401, "auth required", true))
+        };
+        let op = match h.path {
+            "/health" => return Verdict::Respond(Response::new(200, Bytes::new(), true)),
+            "/metrics" => {
+                if h.method != Method::Get {
+                    return Verdict::Respond(Response::new(405, "use GET", true));
+                }
+                if !authorized() {
+                    return refuse();
+                }
+                return Verdict::Respond(Response::new(
+                    200,
+                    Bytes::from(metrics.render(cache, limit.as_deref())),
+                    false,
+                ));
             }
-            if !authorized(&req, token) {
-                metrics
-                    .auth_failures
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return closing(text(StatusCode::UNAUTHORIZED, "auth required"));
-            }
-            return reply(
-                StatusCode::OK,
-                Bytes::from(metrics.render(cache, limit.as_deref())),
-            );
+            "/get" => Op::Get,
+            "/set" => Op::Set,
+            "/setex" => Op::SetEx,
+            "/del" => Op::Del,
+            "/batch" => Op::Batch,
+            "/ping" => Op::Ping,
+            p => return Verdict::Respond(Response::new(404, format!("unknown path {p}"), true)),
+        };
+        if h.method != Method::Post {
+            return Verdict::Respond(Response::new(405, "use POST", true));
         }
-        "/get" => Op::Get,
-        "/set" => Op::Set,
-        "/setex" => Op::SetEx,
-        "/del" => Op::Del,
-        "/batch" => Op::Batch,
-        "/ping" => Op::Ping,
-        p => return closing(text(StatusCode::NOT_FOUND, format!("unknown path {p}"))),
-    };
-    if req.method() != Method::POST {
-        return closing(text(StatusCode::METHOD_NOT_ALLOWED, "use POST"));
+        if !authorized() {
+            return refuse();
+        }
+        Verdict::Body {
+            limit: MAX_FRAME,
+            ctx: op as u8,
+        }
     }
-    if !authorized(&req, token) {
-        metrics
-            .auth_failures
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        return closing(text(StatusCode::UNAUTHORIZED, "auth required"));
-    }
-    // Refuse by the announced length before reading anything, and by the
-    // actual length while reading, so an unannounced (chunked) body is
-    // bounded too.
-    let claimed = req.body().size_hint().lower() as usize;
-    if claimed > MAX_FRAME {
-        return text(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            format!("frame body of {claimed} bytes exceeds the limit"),
+
+    fn handle(&self, op: u8, body: &[u8]) -> Response {
+        // One frame, handed over and dropped: no full-size buffer, and the
+        // frame header stripped without copying the body.
+        let mut out = FrameWriter::with_capacity(256, wire::io::INLINE_BODY);
+        tcp::dispatch(
+            op,
+            body,
+            &self.0.cache,
+            &self.0.metrics,
+            &mut out,
+            &oxicache_core::epoch::pin(),
         );
+        let (status, body) = out.take_frame();
+        let code = match Status::from_u8(status) {
+            Some(Status::Ok) => 200,
+            Some(Status::NotFound) => 404,
+            Some(Status::BadRequest) => 400,
+            Some(Status::TooLarge) => 413,
+            Some(Status::Unauthorized) => 401,
+            // The path already selected a known op, so this cannot happen.
+            Some(Status::UnknownOp) | None => 500,
+        };
+        Response::new(code, body, false)
     }
-    let body = match Limited::new(req.into_body(), MAX_FRAME).collect().await {
-        Ok(b) => b.to_bytes(),
-        Err(e) if e.is::<http_body_util::LengthLimitError>() => {
-            return text(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                format!("frame body exceeds the limit of {MAX_FRAME} bytes"),
-            );
-        }
-        Err(e) => return text(StatusCode::BAD_REQUEST, e.to_string()),
-    };
-    // One frame, handed to hyper and dropped: no full-size buffer, and
-    // the frame header stripped without copying the body.
-    let mut out = FrameWriter::with_capacity(256, wire::io::INLINE_BODY);
-    tcp::dispatch(
-        op as u8,
-        &body,
-        cache,
-        metrics,
-        &mut out,
-        &oxicache_core::epoch::pin(),
-    );
-    let (status, body) = out.take_frame();
-    match Status::from_u8(status) {
-        Some(Status::Ok) => reply(StatusCode::OK, body),
-        Some(Status::NotFound) => reply(StatusCode::NOT_FOUND, body),
-        Some(Status::BadRequest) => reply(StatusCode::BAD_REQUEST, body),
-        Some(Status::TooLarge) => reply(StatusCode::PAYLOAD_TOO_LARGE, body),
-        Some(Status::Unauthorized) => reply(StatusCode::UNAUTHORIZED, body),
-        // The path already selected a known op, so this cannot happen.
-        Some(Status::UnknownOp) | None => reply(StatusCode::INTERNAL_SERVER_ERROR, body),
+
+    fn too_large(&self, claimed: Option<usize>, limit: usize) -> Response {
+        let msg = match claimed {
+            Some(n) => format!("frame body of {n} bytes exceeds the limit"),
+            None => format!("frame body exceeds the limit of {limit} bytes"),
+        };
+        Response::new(413, msg, true)
     }
 }
 
@@ -629,7 +576,7 @@ mod tests {
 
     /// No keep-alive without the token: `/health`, an unknown path, a
     /// wrong method and a refused request all end the connection at once,
-    /// even with a body that hyper had already read and no idle timeout.
+    /// even with a body that was already read and no idle timeout.
     #[tokio::test]
     async fn responses_before_auth_close_the_connection() {
         let s = server_with(opts().idle_timeout(None));

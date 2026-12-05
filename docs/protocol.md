@@ -167,8 +167,12 @@ declared on either side; neither reads one.
 There is no `AUTH` op here. Every request except `/health` carries `Authorization: Bearer
 <token>`, checked the same way per request. Every response sent before the token has been
 verified — `/health`, 401, 404, 405 — carries `Connection: close`, so an unauthenticated peer
-never gets to keep a connection alive. Otherwise keep-alive is on, and hyper's per-request header
-timeout uses the idle timeout.
+never gets to keep a connection alive. Otherwise keep-alive is on, and pipelined requests are
+answered in order. The idle timeout bounds the wait for each request head (counted from the
+previous response) and each read of a body. `Expect: 100-continue` is honoured. A request body
+is framed by `Content-Length` or plain `Transfer-Encoding: chunked`; any other transfer coding
+is refused with 501, and a request with both, or with conflicting lengths, with 400. Heads
+are limited to 16 KiB and 100 headers (431).
 
 Request bodies over the limit are refused by the announced `Content-Length` before anything is
 read, and by the actual length while reading, so a chunked body is bounded too. Both listeners

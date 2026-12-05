@@ -22,9 +22,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 subtle = "2.6"
 socket2 = "0.6"
-hyper = { version = "1", features = ["http1", "server"] }
-hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
-http-body-util = "0.1"
+httparse = "1"
+itoa = "1"
 
 [dev-dependencies]
 oxicache-core = { workspace = true, features = ["test-util"] }

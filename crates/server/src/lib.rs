@@ -5,6 +5,7 @@
 //! application, depend on `oxicache-core`.
 
 pub mod error;
+mod h1;
 pub mod http;
 pub mod metrics;
 pub mod tcp;
