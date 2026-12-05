@@ -917,7 +917,7 @@ impl Shard {
     /// Insert or replace, with `deadline` (0 for none). `now` is read only
     /// if this entry or the shard has a deadline. Returns what was retired
     /// (replaced, evicted or expired) under `guard`. Callers are expected to
-    /// have run [`check_fits`](Self::check_fits); an oversized entry is
+    /// have run [`check_fits`]; an oversized entry is
     /// stored anyway and simply evicts everything else.
     pub fn set(
         &self,

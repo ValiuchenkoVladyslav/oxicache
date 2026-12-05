@@ -483,7 +483,7 @@ impl Index {
 
     /// Cuckoo placement of a fresh word. Every move copies to the destination
     /// before the source is overwritten, and `live` tables bracket the moves
-    /// with the [`moving`](Self::moving) seqlock, so readers never miss a
+    /// with the `moving` seqlock, so readers never miss a
     /// present key.
     fn place(&self, t: &Table, hash: u64, new_word: u64, live: bool) -> bool {
         let tag = tag_of(hash);

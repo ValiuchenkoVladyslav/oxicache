@@ -4,12 +4,13 @@
 //! candidate buckets before reading any of them.
 //!
 //! Entries may expire: a write can carry a TTL in milliseconds, kept as a
-//! deadline on the coarse [`clock`] in what was padding in the entry header.
-//! A lookup that finds an entry with a deadline reads the clock (at most
-//! once per call, so once per batch for the `_many` forms) and treats an
-//! expired entry as a miss; an entry without one never makes it read the
-//! clock. See [`slru`] for how expired entries are reclaimed, and
-//! [`Crawler`] for the background walk that finds the ones nobody reads.
+//! deadline on a coarse monotonic clock in what was padding in the entry
+//! header. A lookup that finds an entry with a deadline reads the clock (at
+//! most once per call, so once per batch for the `_many` forms) and treats
+//! an expired entry as a miss; an entry without one never makes it read the
+//! clock. Expired entries are reclaimed wherever a shard meets them: before
+//! any live entry is evicted, by a reader that finds one, and by the
+//! background walk [`spawn_crawler`] starts for the ones nobody reads.
 //!
 //! This crate is the engine alone, with no networking or async runtime: the
 //! `oxicache-server` crate puts TCP and HTTP front ends on top of it.
@@ -477,8 +478,12 @@ impl Crawler {
     }
 }
 
-/// Run a [`Crawler`] for `cache` on a thread of its own, until the cache is
-/// dropped.
+/// Start the crawler for `cache` on a thread of its own; it stops once the
+/// cache is dropped. The crawler finds expired entries that nobody reads:
+/// it walks each shard's queues a chunk at a time, so a shard's mutex is
+/// never held for long, and reclaims what has expired. Shards that never
+/// held an entry with a TTL are never visited, so a cache that does not use
+/// TTLs pays nothing for it.
 pub fn spawn_crawler(cache: &Arc<Cache>) -> std::thread::JoinHandle<()> {
     let weak = Arc::downgrade(cache);
     let mut crawler = cache.crawler();
