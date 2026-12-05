@@ -10,8 +10,8 @@ oxicache-client.workspace = true
 oxicache-wire.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net"] }
 clap.workspace = true
-serde = "1"
-rmpv = { version = "1", features = ["with-serde"] }
+serde.workspace = true
+rmpv.workspace = true
 
 [dev-dependencies]
 oxicache-server.workspace = true

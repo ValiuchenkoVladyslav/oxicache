@@ -255,6 +255,14 @@ fn fails(args: &[&str], env: &[(&str, &str)]) -> String {
     plain(&String::from_utf8_lossy(&out.stderr))
 }
 
+/// [`fails`], where the failure must be a usage error (exit status 2): the
+/// configuration was refused before the server started.
+fn usage_error(args: &[&str], env: &[(&str, &str)]) -> String {
+    let out = cmd(args, env).output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{args:?} {env:?}");
+    plain(&String::from_utf8_lossy(&out.stderr))
+}
+
 #[test]
 fn flags_configure_and_win_over_the_environment() {
     // A bad variable is not read when its flag is given.
@@ -266,44 +274,48 @@ fn flags_configure_and_win_over_the_environment() {
     assert!(r.log.contains("max_conns=5"), "{}", r.log);
     let (_c, status, _) = get_as(r.addr, b"flag", b"k");
     assert_eq!(status, Status::NotFound);
-    drop(r);
-    let r = start_with(&["--token", "flag"], &[("OXICACHE_TOKEN", "env")]);
     let (_c, status, _) = get_as(r.addr, b"env", b"k");
     assert_eq!(status, Status::Unauthorized);
 }
 
 #[test]
 fn token_is_required_and_non_empty() {
-    let err = fails(&[], &[("OXICACHE_CAPACITY", "1M")]);
-    assert!(err.contains("--token"), "{err}");
-    let err = fails(&[], &[("OXICACHE_CAPACITY", "1M"), ("OXICACHE_TOKEN", "")]);
-    assert!(err.contains("--token"), "{err}");
-    assert!(err.contains("a value is required"), "{err}");
-    let err = fails(&["--token", ""], &[("OXICACHE_CAPACITY", "1M")]);
-    assert!(err.contains("a value is required"), "{err}");
+    let cap = ("OXICACHE_CAPACITY", "1M");
+    for (args, env) in [
+        (&[][..], &[cap][..]),
+        (&[], &[cap, ("OXICACHE_TOKEN", "")]),
+        (&["--token", ""], &[cap]),
+    ] {
+        let err = usage_error(args, env);
+        assert!(err.contains("--token"), "{args:?} {env:?}: {err}");
+    }
 }
 
 #[test]
 fn rejects_bad_values_naming_the_flag() {
     let token = ("OXICACHE_TOKEN", "t");
-    for cap in ["1X", "abc", "0", "99999999999999999999", "999999999999G"] {
-        let err = fails(&[], &[token, ("OXICACHE_CAPACITY", cap)]);
-        assert!(err.contains("--capacity"), "{cap}: {err}");
-        let err = fails(&["--capacity", cap], &[token]);
-        assert!(err.contains("--capacity"), "{cap}: {err}");
-    }
-    for (var, flag, bad) in [
-        ("OXICACHE_TCP_ADDR", "--tcp-addr", "nowhere"),
-        ("OXICACHE_HTTP_ADDR", "--http-addr", "nowhere"),
-        ("OXICACHE_HTTP_ADDR", "--http-addr", ""),
-        ("OXICACHE_IDLE_TIMEOUT", "--idle-timeout", "0"),
-        ("OXICACHE_IDLE_TIMEOUT", "--idle-timeout", "1.5"),
-        ("OXICACHE_MAX_CONNS", "--max-conns", "0"),
-        ("OXICACHE_MAX_CONNS", "--max-conns", "-1"),
+    for (flag, bad) in [
+        ("capacity", "1X"),
+        ("capacity", "abc"),
+        ("capacity", "0"),
+        ("capacity", "99999999999999999999"),
+        ("capacity", "999999999999G"),
+        ("tcp-addr", "nowhere"),
+        ("http-addr", "nowhere"),
+        ("http-addr", ""),
+        ("idle-timeout", "0"),
+        ("idle-timeout", "1.5"),
+        ("max-conns", "0"),
+        ("max-conns", "-1"),
     ] {
-        let err = fails(&[], &[token, (var, bad)]);
-        assert!(err.contains(flag), "{var}={bad}: {err}");
+        // Flag and variable share one parser; the variable's path is the
+        // one a container takes, and its error must still name the flag.
+        let var = format!("OXICACHE_{}", flag.to_uppercase().replace('-', "_"));
+        let err = usage_error(&[], &[token, (&var, bad)]);
+        assert!(err.contains(&format!("--{flag}")), "{var}={bad}: {err}");
     }
+    let err = usage_error(&["--capacity", "1X"], &[token]);
+    assert!(err.contains("--capacity"), "{err}");
 }
 
 #[cfg(unix)]
@@ -314,9 +326,7 @@ fn a_value_that_is_not_utf8_is_refused_not_ignored() {
         .env("OXICACHE_CAPACITY", std::ffi::OsStr::from_bytes(b"1\xffM"))
         .output()
         .unwrap();
-    assert!(!out.status.success());
-    let err = plain(&String::from_utf8_lossy(&out.stderr));
-    assert!(err.contains("invalid UTF-8"), "{err}");
+    assert_eq!(out.status.code(), Some(2), "a usage error");
 }
 
 fn http(

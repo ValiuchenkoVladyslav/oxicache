@@ -1,16 +1,6 @@
 //! The `oxicache-server` binary. Every setting is a command-line flag or,
-//! when the flag is absent, its environment variable; `--help` lists them:
-//!
-//! ```text
-//! --tcp-addr      OXICACHE_TCP_ADDR      address the TCP front end listens on (default 0.0.0.0:4433)
-//! --http-addr     OXICACHE_HTTP_ADDR     address for the HTTP front end, same protocol plus /health (default: off)
-//! --capacity      OXICACHE_CAPACITY      memory budget for cached entries, e.g. 512M, 4G (default 1G)
-//! --token         OXICACHE_TOKEN         shared secret every client must present; required, non-empty
-//! --idle-timeout  OXICACHE_IDLE_TIMEOUT  close a connection that sends nothing for this many seconds (default 300)
-//! --max-conns     OXICACHE_MAX_CONNS     most open connections, TCP and HTTP together (default 10000)
-//! --tls-cert      OXICACHE_TLS_CERT      PEM file with the certificate chain and private key; set = both
-//!                                        listeners speak TLS (default: unset, plain TCP and HTTP)
-//! ```
+//! when the flag is absent, its `OXICACHE_*` environment variable; see
+//! [`Config`] or `--help`.
 //!
 //! A missing token or an unparseable value fails startup like a bind error
 //! does: the message on stderr and a non-zero exit.

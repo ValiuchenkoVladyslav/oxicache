@@ -13,7 +13,7 @@ thiserror.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true
 rustls-pki-types.workspace = true
-serde = "1"
+serde.workspace = true
 rmp-serde = "1"
 murmur3 = "0.6"
 tracing = { version = "0.1", optional = true, default-features = false, features = ["std"] }
@@ -26,5 +26,5 @@ tracing = ["dep:tracing"]
 [dev-dependencies]
 oxicache-server.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
-serde = { version = "1", features = ["derive"] }
-rmpv = { version = "1", features = ["with-serde"] }
+serde = { workspace = true, features = ["derive"] }
+rmpv.workspace = true
