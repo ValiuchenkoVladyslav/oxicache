@@ -176,44 +176,51 @@ export type BatchItem =
  * A BATCH frame: `u32 count, count × (u8 op, u32 len, body)`, each body
  * exactly what the standalone op would carry. Throws RangeError past
  * `MAX_ITEMS`.
+ *
+ * String keys are UTF-8-encoded straight into the frame, which is sized for
+ * their longest possible form and trimmed to what was written: one
+ * allocation per batch rather than one more per key.
  */
 export function encodeBatchFrame(items: readonly BatchItem[]): Uint8Array {
   checkCount(items.length);
-  const keys: Uint8Array[] = new Array(items.length);
-  let size = HEADER_LEN + U32;
+  let bound = HEADER_LEN + U32;
   for (let i = 0; i < items.length; i++) {
     // biome-ignore lint/style/noNonNullAssertion: i < items.length
     const item = items[i]!;
-    const k = toBytes(item.key);
-    keys[i] = k;
-    size += HEADER_LEN + k.length;
-    if (item.op === Op.Set) size += U32 + item.value.length;
+    const k = item.key;
+    // Three bytes per UTF-16 code unit bounds any string's UTF-8 form.
+    bound += HEADER_LEN + (typeof k === "string" ? k.length * 3 : k.length);
+    if (item.op === Op.Set) bound += U32 + item.value.length;
   }
-  const f = new Uint8Array(size);
+  const f = new Uint8Array(bound);
   f[0] = Op.Batch;
-  storeU32(f, 1, size - HEADER_LEN);
   storeU32(f, HEADER_LEN, items.length);
   let pos = HEADER_LEN + U32;
   for (let i = 0; i < items.length; i++) {
-    // biome-ignore-start lint/style/noNonNullAssertion: same bounds as the sizing pass
+    // biome-ignore lint/style/noNonNullAssertion: same bounds as the sizing pass
     const item = items[i]!;
-    const k = keys[i]!;
-    // biome-ignore-end lint/style/noNonNullAssertion: end
     f[pos] = item.op;
-    if (item.op === Op.Set) {
-      storeU32(f, pos + 1, U32 + k.length + item.value.length);
-      storeU32(f, pos + HEADER_LEN, k.length);
-      f.set(k, pos + HEADER_LEN + U32);
-      pos += HEADER_LEN + U32 + k.length;
-      f.set(item.value, pos);
-      pos += item.value.length;
+    const at = pos + HEADER_LEN + (item.op === Op.Set ? U32 : 0);
+    const k = item.key;
+    let klen: number;
+    if (typeof k === "string") {
+      klen = utf8.encodeInto(k, f.subarray(at)).written;
     } else {
-      storeU32(f, pos + 1, k.length);
-      f.set(k, pos + HEADER_LEN);
-      pos += HEADER_LEN + k.length;
+      f.set(k, at);
+      klen = k.length;
+    }
+    if (item.op === Op.Set) {
+      storeU32(f, pos + 1, U32 + klen + item.value.length);
+      storeU32(f, pos + HEADER_LEN, klen);
+      f.set(item.value, at + klen);
+      pos = at + klen + item.value.length;
+    } else {
+      storeU32(f, pos + 1, klen);
+      pos = at + klen;
     }
   }
-  return f;
+  storeU32(f, 1, pos - HEADER_LEN);
+  return f.subarray(0, pos);
 }
 
 /**
@@ -361,7 +368,6 @@ export class FrameReader {
           };
         }
       }
-      // A partial frame: move it to the accumulation buffer and wait.
       this.copyIn(d.subarray(this.dpos));
       this.direct = null;
       return null;

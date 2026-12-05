@@ -78,7 +78,6 @@ async function _shapes() {
   op.set("u", user);
   op.set("p", new Point(1, 2));
 
-  // Rejected values.
   // @ts-expect-error functions
   await c.set("f", { id: 1, fn: () => 0 });
   // @ts-expect-error symbols

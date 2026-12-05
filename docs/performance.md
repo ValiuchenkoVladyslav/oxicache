@@ -786,3 +786,69 @@ seed. Safety therefore comes from the index, not the hash:
   bucket indices and shard indices out of it.
 
 Engine microbenchmark before and after: equal within noise.
+
+## Round 18: networking stack review (2026-12-03)
+
+A pass over `oxicache-wire::io`, the TCP and HTTP front ends and the Rust client's transport,
+looking for code that can go without costing anything. Same method as before (server
+user+sys from `/proc`, 2 s warm-up, 6 s runs, alternating binaries); this box has 4 CPUs,
+server pinned to two and client to the other two, so the spread is wider than in earlier
+rounds.
+
+| change | measurement | verdict |
+|---|---|---|
+| server: serve a connection on the whole stream instead of split halves (`into_split` for plain TCP, `tokio::io::split` — a lock around every poll — under TLS); reads and writes already took turns on one task | plain single-key 1.45 vs 1.45 µs/req (5 pairs); TLS single-key, 16-key and 1 KiB 50/50 batches inside the run-to-run spread | kept: less code, no cost |
+| HTTP: `FrameWriter::take_frame` hands the response body over with the frame header stripped, so a GET of a referenced entry (≥ 1 KiB) goes to hyper as the entry itself instead of a header+value copy that was then sliced; the per-request writer starts at 256 B instead of a 64 KiB buffer (`FrameWriter::with_capacity`) | 64 KiB GETs, 2 keep-alive connections: 52.4 → 48.9 µs/req (−7 %, every pair); 100 B GETs: 32.5 vs 32.7 µs/req (neutral) | kept; replaces `take_bytes` |
+
+Looked at and left alone:
+
+- `socket2` for the listener: tokio's `net` feature already depends on it, so dropping it
+  removes no crate; `std`'s `TcpListener::bind` would also lose the 1024 backlog.
+- The client's split stream and two I/O tasks: unlike the server, its reader and writer do
+  run at the same time, and `FrameWriter::flush` is not cancel-safe, so one task with a
+  `select!` would be a redesign, not a simplification.
+- A `Drained` wrapper on the client's TLS reads: the server packs a flush into full
+  16 KiB records, so a client read already carries many responses, and the next record is
+  decrypted with no syscall.
+- Replacing `subtle` with a hand-written constant-time compare: a few lines saved for a
+  primitive that is easy to get subtly wrong.
+
+## Round 19: TypeScript client (2026-12-03)
+
+Harness: 8 connections × 16 in-flight calls, 100k keys, 128-character string values, 10 %
+writes, against the release server; client CPU from `process.cpuUsage()`, server and client
+pinned to separate cores on a 4-CPU box. Node 22.23 runs the built `dist/`, Bun 1.4.4 the
+sources. Baseline: ~290k single-key calls/s and ~25k 16-key batches/s on both runtimes,
+in line with round 13; the client is the bottleneck in every shape.
+
+| change | measurement | verdict |
+|---|---|---|
+| `encodeBatchFrame`: string keys UTF-8-encoded straight into the frame with `encodeInto` (frame sized for the 3-bytes-per-unit worst case, trimmed with `subarray`) instead of one `TextEncoder.encode` allocation per key plus a copy | 16-key batches, Node: 26.9k → 37.8k/s (+40 %), client 40.8 → 27.3 µs/batch, every pair; Bun: 24.7k → 27.4k/s (+11 %), 45.9 → 41.3 µs/batch; single-key calls take another path, unchanged | kept |
+
+Open: `@msgpack/msgpack` 3.1.3 decodes every string of up to 200 bytes in a JavaScript loop
+(`utf8DecodeJs`, a hard-coded `TEXT_DECODER_THRESHOLD`); on these engines `TextDecoder` is
+10–20× faster from ~16 bytes up (128 B: 708 vs 76 ns on Node, 3.8 µs vs 188 ns on Bun). The
+loop was 19–28 % of client CPU in the profile. Routing strings over 16 bytes to
+`TextDecoder` (patched in the bench harness only) took 16-key batches to ~79k/s on Node and
+79–102k/s on Bun, and single-key calls up 25–50 %. The threshold is not an option and the
+method and fields involved are private, so taking it means overriding library internals,
+switching libraries, or getting it changed upstream.
+
+`msgpackr` 2.1.4 was tried as the replacement (`useRecords: false`, `mapsAsObjects`,
+`encodeUndefinedAsNil`, `int64AsType: "number"`; bigints left out) against the override
+route — a decoder subclass that sends strings over 16 bytes to `TextDecoder` — two runs
+each:
+
+| shape | current | msgpackr | override |
+|---|---|---|---|
+| Node, single key | 299–300k/s | 384–396k/s | 370–387k/s |
+| Node, 16-key batch | 42–44k/s | 87–97k/s | 83–84k/s |
+| Bun, single key | 259–280k/s | 327–388k/s | 408–452k/s |
+| Bun, 16-key batch | 29–30k/s | 73–76k/s | 81–91k/s |
+
+The same gain either way: the string decode loop is the whole difference. `msgpackr` writes a
+`bigint` as int64 before any extension is consulted, so the ext-0 decimal-string format in
+docs/protocol.md cannot be produced through its API; it reads ext 0 as `undefined`, and its
+extensions are one table per process, so registering ours would change decoding for every
+other `msgpackr` user in the application; and it adds a native addon (`msgpackr-extract`) as
+an optional dependency. Not adopted.

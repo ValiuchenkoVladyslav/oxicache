@@ -124,7 +124,6 @@ impl Central {
         }
     }
 
-    /// Push everything past `keep` in `from` onto the free list.
     fn flush(&self, class: usize, from: &mut Vec<usize>, keep: usize) {
         self.free[class].lock().extend(from.drain(keep..));
     }

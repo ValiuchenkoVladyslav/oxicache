@@ -122,7 +122,6 @@ struct Header {
     hash: u64,
     /// Shard clock at the last write or activating hit (memcached `it->time`).
     time: AtomicU32,
-    /// Key length.
     klen: u32,
     /// [`FETCHED`] / [`ACTIVE`]; set by readers, cleared under the mutex.
     flags: AtomicU8,
@@ -400,7 +399,6 @@ impl Entry {
         }
     }
 
-    /// Clear ACTIVE, reporting whether it was set.
     #[inline]
     fn take_active(&self) -> bool {
         self.flags().fetch_and(!ACTIVE, Relaxed) & ACTIVE != 0
@@ -562,7 +560,6 @@ struct Queues {
 }
 
 impl Queues {
-    /// Bytes of live entries across all queues.
     #[inline]
     fn used(&self) -> usize {
         self.bytes.iter().sum()

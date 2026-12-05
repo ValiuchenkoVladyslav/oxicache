@@ -12,7 +12,6 @@ use tokio::net::TcpStream;
 const CHUNK: usize = 64;
 const VALUE_LEN: usize = 200;
 
-// ---------- deterministic RNG + Zipf ----------
 struct Rng(u64);
 impl Rng {
     fn next(&mut self) -> u64 {
@@ -113,7 +112,6 @@ fn key(id: u64) -> String {
     format!("k:{id:x}")
 }
 
-// ---------- backends ----------
 enum Backend {
     Oxi(oxicache_client::Client),
     Mc(BufReader<TcpStream>),

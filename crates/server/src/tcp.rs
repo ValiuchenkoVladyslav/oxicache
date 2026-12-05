@@ -252,7 +252,6 @@ impl Shared {
         }))
     }
 
-    /// Connections open under the limit, if there is one.
     pub(crate) fn open_connections(&self) -> Option<usize> {
         self.limit.as_ref().map(|l| l.open())
     }
@@ -365,11 +364,9 @@ async fn serve(stream: TcpStream, shared: &Shared) -> std::io::Result<bool> {
         let Some(stream) = by(Some(auth_deadline), acceptor.accept(stream)).await? else {
             return Ok(true);
         };
-        let (r, w) = tokio::io::split(Drained(stream));
-        serve_connection(r, w, auth_deadline, shared).await
+        serve_connection(Drained(stream), auth_deadline, shared).await
     } else {
-        let (r, w) = stream.into_split();
-        serve_connection(r, w, auth_deadline, shared).await
+        serve_connection(stream, auth_deadline, shared).await
     }
 }
 
@@ -448,10 +445,11 @@ impl AsyncWrite for Drained {
 }
 
 /// Serve one connection to its end; `Ok(true)` means the AUTH or idle
-/// deadline closed it.
-async fn serve_connection<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
-    mut r: R,
-    mut w: W,
+/// deadline closed it. Reads and writes take turns on this one task, so
+/// the stream is used whole: no split halves, and under TLS no lock
+/// around every poll.
+async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
+    mut s: S,
     auth_deadline: Instant,
     shared: &Shared,
 ) -> std::io::Result<bool> {
@@ -504,7 +502,7 @@ async fn serve_connection<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             }
         };
         if close {
-            out.flush(&mut w).await?;
+            out.flush(&mut s).await?;
             return Ok(false);
         }
         // Until AUTH the deadline is fixed; after it the idle clock restarts
@@ -517,10 +515,10 @@ async fn serve_connection<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         } else {
             Some(auth_deadline)
         };
-        let Some(()) = by(deadline, out.flush(&mut w)).await? else {
+        let Some(()) = by(deadline, out.flush(&mut s)).await? else {
             return Ok(true);
         };
-        let Some(filled) = by(deadline, reader.fill(&mut r)).await? else {
+        let Some(filled) = by(deadline, reader.fill(&mut s)).await? else {
             return Ok(true);
         };
         if !filled {
@@ -1041,7 +1039,6 @@ mod tests {
         assert!(n < 15 * big.len(), "reply was not cut short: {n} bytes");
     }
 
-    /// Authenticate `c` with the test token, as every client must.
     async fn auth(c: &mut TcpStream) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         c.write_all(&wire::encode_header(Op::Auth as u8, 1))

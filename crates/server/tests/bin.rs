@@ -279,7 +279,6 @@ fn rejects_bad_values_naming_the_variable() {
     }
 }
 
-/// One HTTP/1.1 request; returns the status code and body.
 fn http(
     addr: SocketAddr,
     method: &str,
@@ -389,7 +388,6 @@ fn tls_cert_enables_tls_on_both_listeners() {
         ("OXICACHE_TLS_CERT", SERVER_PEM),
     ]);
     let h = r.http_addr();
-    // TCP: AUTH then PING through the handshake.
     let mut s = tls_connect(r.addr);
     s.write_all(&wire::encode_header(Op::Auth as u8, 1))
         .unwrap();
@@ -401,7 +399,6 @@ fn tls_cert_enables_tls_on_both_listeners() {
         .unwrap();
     s.read_exact(&mut hdr).unwrap();
     assert_eq!(wire::decode_header(&hdr), (Status::Ok as u8, 0));
-    // HTTP: /health over TLS.
     let mut s = tls_connect(h);
     s.write_all(b"GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
         .unwrap();

@@ -438,13 +438,11 @@ impl Cluster {
             });
         };
         if !split {
-            // One server takes the batch as it was encoded.
             let node = &inner.nodes[only as usize];
             let result = node.client.batch_body(body, n).await;
             inner.note(node, &result);
             return result;
         }
-        // Which items each server gets, and where its answers belong.
         let mut groups: Box<[Option<Group>]> = inner.nodes.iter().map(|_| None).collect();
         for ((op, item), (i, &at)) in wire::frames(&body)?.zip(route.iter().enumerate()) {
             let group = groups[at as usize].get_or_insert_default();

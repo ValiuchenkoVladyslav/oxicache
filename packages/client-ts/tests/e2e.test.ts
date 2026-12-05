@@ -14,7 +14,6 @@ import { type Frame, FrameReader } from "../src/wire";
 import { must } from "./must";
 import { CA_PEM, SERVER_PEM, startServer, type TestServer } from "./server";
 
-/** A complete response frame. */
 function frame(status: number, body: number[] = []): Uint8Array {
   const f = new Uint8Array(5 + body.length);
   f[0] = status;
@@ -331,7 +330,6 @@ describe("tcp transport e2e", () => {
     const transport = await tcp({ port: server.port, token: "any" });
     const c = await Client.connect(transport);
     await c.ping();
-    // The transport answers a ping of its own, without a client.
     await transport.ping();
     await c.set("p", 1);
     await Promise.all([c.ping(), c.ping()]);

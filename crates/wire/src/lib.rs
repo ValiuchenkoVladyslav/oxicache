@@ -396,7 +396,6 @@ mod tests {
         src.set(b"k", b"v");
         src.del(b"z");
         let body = src.finish();
-        // Split the items over two encoders and read them back.
         let (mut even, mut odd) = (BatchEncoder::new(), BatchEncoder::new());
         for (i, (op, item)) in frames(&body).unwrap().enumerate() {
             if i % 2 == 0 {
