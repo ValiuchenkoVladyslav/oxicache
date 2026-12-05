@@ -411,18 +411,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxicache-core"
+version = "0.1.0"
+dependencies = [
+ "crossbeam-epoch",
+ "libc",
+ "parking_lot",
+ "rapidhash",
+ "thiserror",
+]
+
+[[package]]
 name = "oxicache-server"
 version = "0.1.0"
 dependencies = [
  "bytes",
- "crossbeam-epoch",
  "http-body-util",
  "hyper",
  "hyper-util",
- "libc",
+ "oxicache-core",
  "oxicache-wire",
- "parking_lot",
- "rapidhash",
  "rustls",
  "rustls-pki-types",
  "socket2",

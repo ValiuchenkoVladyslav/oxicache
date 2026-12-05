@@ -7,7 +7,8 @@ multi-threaded runtime. No persistence.
 | path | role |
 |---|---|
 | `crates/wire` (`oxicache-wire`) | binary request/response framing shared by both sides |
-| `crates/server` (`oxicache-server`) | `oxicache-server` binary: sharded segmented-LRU engine + TCP and HTTP front ends |
+| `crates/core` (`oxicache-core`) | the sharded segmented-LRU engine as a library, with no networking or async runtime: embed it in-process |
+| `crates/server` (`oxicache-server`) | `oxicache-server` binary: TCP and HTTP front ends over `oxicache-core` |
 | `crates/client-rs` (`oxicache-client`) | Rust `Client` library (any serde type, stored as MessagePack), `Cluster` over several servers + `oxicache-cli` |
 | `packages/client-ts` (`@oxicache/client`) | TypeScript `Client` library: TCP transport for Node and Bun, HTTP transport for anything with `fetch`, `cluster` over several servers |
 

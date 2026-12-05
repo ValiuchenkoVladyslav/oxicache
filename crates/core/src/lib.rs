@@ -10,6 +10,24 @@
 //! expired entry as a miss; an entry without one never makes it read the
 //! clock. See [`slru`] for how expired entries are reclaimed, and
 //! [`Crawler`] for the background walk that finds the ones nobody reads.
+//!
+//! This crate is the engine alone, with no networking or async runtime: the
+//! `oxicache-server` crate puts TCP and HTTP front ends on top of it.
+//!
+//! ```
+//! use std::num::NonZeroUsize;
+//! use std::sync::Arc;
+//!
+//! let cache = Arc::new(oxicache_core::Cache::new(
+//!     NonZeroUsize::new(64 << 20).unwrap(),
+//!     NonZeroUsize::new(4).unwrap(),
+//! ));
+//! // Only needed if entries are written with a TTL.
+//! oxicache_core::spawn_crawler(&cache);
+//!
+//! cache.set(b"key", b"value").unwrap();
+//! assert_eq!(cache.get(b"key").unwrap().value(), b"value");
+//! ```
 
 mod clock;
 mod slab;
@@ -23,7 +41,9 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
-use crossbeam_epoch as epoch;
+/// The epoch-based reclamation [`Cache::get_in`] borrows entries under:
+/// `epoch::pin()` makes the [`Guard`](epoch::Guard) it takes.
+pub use crossbeam_epoch as epoch;
 use slru::MAX_DEADLINE;
 use slru::Retired;
 use slru::Shard;
@@ -39,7 +59,7 @@ pub struct Cache {
     /// lines, which its writers keep modified.
     per_shard: usize,
     /// Added to the clock, so tests can move time forward.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     skew: std::sync::atomic::AtomicU64,
 }
 
@@ -75,14 +95,14 @@ impl Cache {
             hasher: rapidhash::fast::RandomState::default(),
             capacity: capacity.get(),
             per_shard: per,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-util"))]
             skew: Default::default(),
         }
     }
 
     /// A cache of `capacity` bytes over `shards` shards, for tests.
-    #[cfg(test)]
-    pub(crate) fn for_tests(capacity: usize, shards: usize) -> Self {
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn for_tests(capacity: usize, shards: usize) -> Self {
         Self::new(
             NonZeroUsize::new(capacity).unwrap(),
             NonZeroUsize::new(shards).unwrap(),
@@ -92,15 +112,16 @@ impl Cache {
     /// The clock reading deadlines are compared with.
     #[inline(always)]
     fn now(&self) -> u64 {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-util"))]
         return clock::now() + self.skew.load(Relaxed);
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-util")))]
         clock::now()
     }
 
-    /// Move this cache's clock forward by `ms`.
-    #[cfg(test)]
-    pub(crate) fn advance(&self, ms: u64) {
+    /// Move this cache's clock forward by `ms`, so tests can expire entries
+    /// without waiting.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn advance(&self, ms: u64) {
         self.skew.fetch_add(ms, Relaxed);
     }
 
