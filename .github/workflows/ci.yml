@@ -16,7 +16,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # The runner image ships stable Rust with rustfmt but does not list
       # clippy; this is a fast no-op when both are present.
       - run: rustup component add clippy rustfmt

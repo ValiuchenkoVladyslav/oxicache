@@ -413,6 +413,7 @@ fn tls_connect(addr: SocketAddr) -> rustls::StreamOwned<rustls::ClientConnection
     roots
         .add(rustls_pki_types::CertificateDer::from_pem_file(CA_PEM).unwrap())
         .unwrap();
+    #[allow(deprecated)] // ring: see server_config in src/tls.rs
     let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
         rustls::crypto::ring::default_provider(),
     ))

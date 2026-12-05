@@ -25,6 +25,9 @@ pub fn server_config(pem: &Path) -> Result<Arc<ServerConfig>> {
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(read)?;
     let key = PrivateKeyDer::from_pem_slice(&bytes).map_err(read)?;
+    // rustls 0.23.48 deprecates ring for lacking post-quantum key exchange;
+    // kept until ring is replaced on purpose.
+    #[allow(deprecated)]
     let config =
         ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
             .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -58,6 +61,7 @@ pub(crate) mod testing {
         roots
             .add(CertificateDer::from_pem_file(CA_PEM).unwrap())
             .unwrap();
+        #[allow(deprecated)] // ring: see server_config
         let config =
             ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
                 .with_safe_default_protocol_versions()

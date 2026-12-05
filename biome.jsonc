@@ -1,5 +1,5 @@
 {
-  "$schema": "https://biomejs.dev/schemas/2.5.11/schema.json",
+  "$schema": "https://biomejs.dev/schemas/2.6.10/schema.json",
 
   "files": {
     "includes": ["**"]
@@ -17,11 +17,16 @@
     "lineEnding": "lf"
   },
 
+  // Markdown tables are kept unpadded: padding the long ones in
+  // docs/performance.md would make them unreadable as text.
+  "overrides": [{ "includes": ["**/*.md"], "formatter": { "enabled": false } }],
+
   "linter": {
     "rules": {
       "style": {
         "useImportType": "error",
-        "useConsistentEnumValueType": "error"
+        "useConsistentEnumValueType": "error",
+        "useImportsFirst": "error"
       },
       "complexity": {
         "noForEach": "error",
@@ -32,7 +37,8 @@
         "noUselessReturn": "error",
         "noVoid": "error",
         "noDivRegex": "error",
-        "useWhile": "error"
+        "useWhile": "error",
+        "noUnnecessaryTemplateExpression": "error"
       },
       "suspicious": {
         "noDeprecatedImports": "error",
@@ -44,19 +50,17 @@
         "noUnnecessaryConditions": "error",
         "noVar": "error",
         "useErrorMessage": "error",
-        "useArraySortCompare": "error"
+        "useArraySortCompare": "error",
+        "noConditionalExpect": "error"
       },
       "correctness": {
         "noUndeclaredDependencies": "error"
       },
       "nursery": {
-        "noConditionalExpect": "error",
         "noImpliedEval": "error",
         "noMisleadingReturnType": "error",
-        "noUnnecessaryTemplateExpression": "error",
         "noUselessTypeConversion": "error",
         "useAwaitThenable": "error",
-        "useImportsFirst": "error",
         "useNullishCoalescing": "error"
       },
       "performance": {

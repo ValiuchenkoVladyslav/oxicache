@@ -158,6 +158,9 @@ impl Tls {
         for cert in CertificateDer::pem_file_iter(ca).map_err(read)? {
             roots.add(cert.map_err(read)?)?;
         }
+        // rustls 0.23.48 deprecates ring for lacking post-quantum key exchange;
+        // kept until ring is replaced on purpose.
+        #[allow(deprecated)]
         let config = rustls::ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
         ))

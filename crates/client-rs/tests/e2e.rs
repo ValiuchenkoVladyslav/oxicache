@@ -537,8 +537,8 @@ async fn a_call_arriving_during_the_backoff_joins_the_attempt() {
 
 #[tokio::test]
 async fn a_desync_during_reconnect_auth_is_permanent() {
-    // Connection 0 hangs up on the first GET; every later connection sends
-    // a frame nobody asked for as soon as it is accepted.
+    // Connection 0 hangs up on the first GET; every later connection answers
+    // AUTH with a stray frame followed by the real reply.
     let fake = Fake::serve(|mut s, n| async move {
         use tokio::io::AsyncWriteExt;
         if n == 0 {
@@ -546,16 +546,22 @@ async fn a_desync_during_reconnect_auth_is_permanent() {
             read_frame(&mut s).await;
             return;
         }
-        s.write_all(&frame(0, b"")).await.unwrap();
+        let (op, _) = read_frame(&mut s).await;
+        assert_eq!(op, oxicache_wire::Op::Auth as u8);
+        // One write, so both frames reach the client's reader together: AUTH
+        // takes the stray frame and the real reply arrives with nothing
+        // waiting for it. Sent apart, the retried GET could be queued in
+        // between and take the reply instead, a shift that ordered matching
+        // cannot detect.
+        s.write_all(&[frame(0, b""), frame(0, b"")].concat())
+            .await
+            .unwrap();
         s.flush().await.unwrap();
-        accept_auth(&mut s).await;
         std::future::pending::<()>().await;
     })
     .await;
     let c = Client::connect(fake.addr, "t").await.unwrap();
-    // Whether the stray frame lands before AUTH is queued (AUTH fails with
-    // the desync verdict) or after (AUTH takes it as its answer and the real
-    // one is the stray), the client is dead and does not try a third time.
+    // The desync is fatal: the client is dead and does not try a third time.
     let err = c.get::<u8>("a").await.unwrap_err();
     assert!(matches!(err, Error::Closed), "{err}");
     let err = c.get::<u8>("a").await.unwrap_err();

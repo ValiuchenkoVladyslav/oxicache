@@ -8,7 +8,7 @@ description = "In-memory sharded segmented-LRU cache engine (memcached-style HOT
 [dependencies]
 thiserror.workspace = true
 rapidhash = { version = "4.5", default-features = false, features = ["std"] }
-parking_lot = "0.12"
+parking_lot = "0.13"
 crossbeam-epoch = "0.9"
 libc = "0.2"
 
