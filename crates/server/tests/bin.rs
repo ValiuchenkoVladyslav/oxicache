@@ -279,6 +279,19 @@ fn rejects_bad_values_naming_the_variable() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn a_value_that_is_not_utf8_is_refused_not_ignored() {
+    use std::os::unix::ffi::OsStrExt;
+    let out = cmd(&[], &[("OXICACHE_TOKEN", "t")])
+        .env("OXICACHE_CAPACITY", std::ffi::OsStr::from_bytes(b"1\xffM"))
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = plain(&String::from_utf8_lossy(&out.stderr));
+    assert!(err.contains("OXICACHE_CAPACITY: must be UTF-8"), "{err}");
+}
+
 fn http(
     addr: SocketAddr,
     method: &str,

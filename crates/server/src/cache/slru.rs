@@ -23,12 +23,20 @@
 //! marks it dead and it is skipped lazily when it reaches the head of its
 //! queue. Dead bytes are tracked and the queues are compacted when they
 //! accumulate.
+//!
+//! An entry may carry a deadline (milliseconds on the [`clock`](super::clock),
+//! in header bytes that were padding, so a TTL costs no memory). Readers
+//! treat an entry past it as absent. It is reclaimed — removed from the
+//! index, its budget released, counted as expired rather than evicted —
+//! wherever the shard next meets it: at the tail of any queue (so an expired
+//! entry always goes before a live one is evicted), when a reader finds it
+//! and the mutex is free, or when the crawler ([`Shard::crawl`]) walks past.
 
 use std::collections::VecDeque;
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 use std::sync::atomic::{
-    AtomicU8, AtomicU32, AtomicU64,
+    AtomicBool, AtomicU8, AtomicU32, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
 };
 
@@ -130,10 +138,18 @@ struct Header {
     /// Slab class of the allocation, or [`GLIBC_CLASS`] for an entry too
     /// large for the slab, so `Drop` knows where to return it.
     class: u8,
+    /// The deadline, a 40-bit clock reading split over what used to be the
+    /// header's padding: bits 32..40 here, bits 0..32 in `deadline_lo`.
+    /// Zero is no deadline.
+    deadline_hi: u8,
+    deadline_lo: u32,
 }
 
 const HEADER: usize = std::mem::size_of::<Header>();
 const _: () = assert!(HEADER == 32, "entry header must stay 32 bytes");
+/// Latest deadline a header can hold: 2^40 ms is about 34 years of uptime,
+/// so a later one is as good as none.
+pub const MAX_DEADLINE: u64 = (1 << 40) - 1;
 /// Values at least this long are copied with non-temporal stores: their
 /// destination is a cold, recycled chunk, and streaming past the cache
 /// avoids a read-for-ownership per line (2-3x faster on 1-4 KiB copies).
@@ -225,8 +241,22 @@ fn glibc_layout(size: usize) -> std::alloc::Layout {
         .expect("entry size overflow")
 }
 
+/// Whether an entry for `key`/`value` can ever be resident in a shard of
+/// `capacity` bytes.
+#[inline]
+pub fn check_fits(key: &[u8], value: &[u8], capacity: usize) -> Result<(), TooLarge> {
+    let cost = cost_of(key.len(), value.len());
+    if cost > capacity {
+        return Err(TooLarge { cost, capacity });
+    }
+    Ok(())
+}
+
 impl Entry {
-    pub(super) fn new(key: &[u8], value: &[u8], hash: u64) -> Self {
+    /// `deadline` is a [`clock`](super::clock) reading up to
+    /// [`MAX_DEADLINE`], or 0 for none.
+    pub(super) fn new(key: &[u8], value: &[u8], hash: u64, deadline: u64) -> Self {
+        debug_assert!(deadline <= MAX_DEADLINE);
         let (klen, len) = (
             u32::try_from(key.len()).expect("key length fits u32"),
             u32::try_from(value.len()).expect("value length fits u32"),
@@ -257,6 +287,8 @@ impl Entry {
                 flags: AtomicU8::new(0),
                 lru: AtomicU8::new(HOT),
                 class,
+                deadline_hi: (deadline >> 32) as u8,
+                deadline_lo: deadline as u32,
             });
             let data = p.as_ptr().cast::<u8>().add(HEADER);
             std::ptr::copy_nonoverlapping(key.as_ptr(), data, key.len());
@@ -290,27 +322,8 @@ impl Entry {
         unsafe { std::slice::from_raw_parts(self.data().add(h.klen as usize), h.len as usize) }
     }
 
-    /// Hint the CPU to fetch this entry's header and the first few data lines.
-    #[inline]
-    pub fn prefetch(&self) {
-        #[cfg(target_arch = "x86_64")]
-        {
-            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-            let p = self.0.as_ptr() as *const i8;
-            let h = self.header();
-            let lines = ((HEADER + h.klen as usize + h.len as usize) / 64).min(3) + 1;
-            // SAFETY: prefetch is a pure hint; it never faults or dereferences.
-            unsafe {
-                for i in 0..lines {
-                    _mm_prefetch(p.add(i * 64), _MM_HINT_T0);
-                }
-            }
-        }
-    }
-
     /// Hint the CPU to fetch only the header line: enough for the queue,
-    /// flags and [`cost`](Self::cost), which is all a queue walk reads —
-    /// [`prefetch`](Self::prefetch) would pull value lines in for nothing.
+    /// flags and [`cost`](Self::cost), which is all a queue walk reads.
     #[inline]
     pub(super) fn prefetch_header(&self) {
         #[cfg(target_arch = "x86_64")]
@@ -319,6 +332,28 @@ impl Entry {
             use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
             _mm_prefetch(self.0.as_ptr() as *const i8, _MM_HINT_T0);
         }
+    }
+
+    /// The deadline, 0 for none.
+    #[inline]
+    pub fn deadline(&self) -> u64 {
+        let h = self.header();
+        ((h.deadline_hi as u64) << 32) | h.deadline_lo as u64
+    }
+
+    /// Whether the deadline has passed at clock reading `now`. One compare:
+    /// no deadline (0) wraps to the largest value and is never below `now`.
+    #[inline(always)]
+    pub fn expired(&self, now: u64) -> bool {
+        self.deadline().wrapping_sub(1) < now
+    }
+
+    /// [`expired`](Self::expired), reading the clock only if the entry has
+    /// a deadline at all.
+    #[inline(always)]
+    pub fn expired_by(&self, now: impl FnOnce() -> u64) -> bool {
+        let d = self.deadline();
+        d != 0 && d <= now()
     }
 
     #[inline]
@@ -466,6 +501,9 @@ struct Fifo {
     /// Next slot to fill in the back block.
     tail: usize,
     len: usize,
+    /// Entries ever popped: the head's sequence number, so a position kept
+    /// as `popped + i` survives pops (see [`Queues::crawl`]).
+    popped: u64,
 }
 
 impl Fifo {
@@ -512,6 +550,7 @@ impl Fifo {
         let e = unsafe { self.blocks[0][self.head].assume_init_read() };
         self.head += 1;
         self.len -= 1;
+        self.popped += 1;
         if self.len == 0 {
             // Empty: rewind into the one remaining block.
             self.head = 0;
@@ -557,6 +596,31 @@ struct Queues {
     dead_bytes: usize,
     /// What leaving the queues released since the caller last took it.
     released: Retired,
+    /// Expired entries reclaimed since the shard last added them to its
+    /// stats.
+    expired: u64,
+    /// Where the crawler resumes: a queue and a sequence number in it
+    /// (`popped` plus the position), so slots leaving the head do not move
+    /// it past ones it has not seen; compaction renumbers it.
+    crawl: (u8, u64),
+}
+
+/// What reclaiming an expired entry at a queue tail needs besides the
+/// queues: the index to remove it from, and the time.
+struct Cx<'a> {
+    index: &'a Index,
+    guard: &'a Guard,
+    /// [`clock`](super::clock) reading the write is made at, or 0 in a
+    /// shard that never held an entry with a deadline: the queue walks then
+    /// skip the deadline test, so a cache without TTLs pays nothing for it.
+    ms: u64,
+}
+
+impl Cx<'_> {
+    #[inline(always)]
+    fn expired(&self, e: &Entry) -> bool {
+        self.ms != 0 && e.expired(self.ms)
+    }
 }
 
 impl Queues {
@@ -575,15 +639,55 @@ impl Queues {
         self.q[lru as usize].push_back(e, &mut self.spare);
     }
 
-    /// The first live entry of `lru`, after dropping the dead ones ahead of
-    /// it.
-    fn live_front(&mut self, lru: u8) -> Option<&Entry> {
-        while self.q[lru as usize].front().is_some_and(|e| !e.live()) {
-            let e = self.pop(lru).unwrap();
-            self.dead_bytes -= e.cost();
-            self.released += Retired::one(&e);
+    /// The first live, unexpired entry of `lru`, after dropping the dead
+    /// ones ahead of it and reclaiming the expired ones. Every eviction and
+    /// juggle step comes through here, so the usual case — the front is
+    /// fine — stays inline and the popping is out of line.
+    #[inline(always)]
+    fn live_front(&mut self, lru: u8, cx: &Cx) -> Option<&Entry> {
+        let e: *const Entry = self.q[lru as usize].front()?;
+        // SAFETY: `e` points into the queue, which nothing changes between
+        // the lookup and this return. A raw pointer only because the borrow
+        // checker cannot see that returning the first lookup is sound when
+        // the slow path borrows `self` again; looking the front up twice
+        // costs ~4 % of a write's instructions here.
+        let e = unsafe { &*e };
+        if e.live() && !cx.expired(e) {
+            return Some(e);
         }
+        self.clear_front(lru, cx);
         self.q[lru as usize].front()
+    }
+
+    /// Pop dead and expired entries off the front of `lru` until a live,
+    /// unexpired one (or nothing) is left there.
+    #[inline(never)]
+    fn clear_front(&mut self, lru: u8, cx: &Cx) {
+        while let Some(e) = self.q[lru as usize].front() {
+            if !e.live() {
+                let e = self.pop(lru).unwrap();
+                self.dead_bytes -= e.cost();
+                self.released += Retired::one(&e);
+            } else if cx.expired(e) {
+                let e = self.pop(lru).unwrap();
+                self.drop_popped(e, cx);
+                self.expired += 1;
+            } else {
+                return;
+            }
+        }
+    }
+
+    /// Take a live entry just popped from its queue out of the cache: out
+    /// of the index, its bytes off its queue's count, its slot released.
+    #[inline]
+    fn drop_popped(&mut self, e: Entry, cx: &Cx) {
+        if let Some(h) = cx.index.remove_if_same(&mut self.w, e.hash(), &e, cx.guard) {
+            retire(h, cx.guard);
+        }
+        self.bytes[e.lru().load(Relaxed) as usize] -= e.cost();
+        e.lru().store(DEAD, Relaxed);
+        self.released += Retired::one(&e);
     }
 
     /// Append `e` (already popped from its queue) to `to`, updating the
@@ -617,12 +721,12 @@ impl Queues {
     /// The maintainer thread's juggle (memcached `lru_maintainer_juggle`):
     /// keep HOT and WARM within their byte shares and idle ages, and move
     /// active COLD tails up to WARM.
-    fn juggle(&mut self, now: u32) {
+    fn juggle(&mut self, now: u32, cx: &Cx) {
         // With COLD empty there is no age to compare against, so only the
         // byte shares apply. (memcached takes 0 there, which its one-second
         // clock makes harmless; with a per-write clock it would drain HOT
         // and WARM into COLD on every write until COLD fills.)
-        let (hot_age, warm_age) = match self.live_front(COLD) {
+        let (hot_age, warm_age) = match self.live_front(COLD, cx) {
             Some(e) => {
                 let cold = e.age(now);
                 (cold / HOT_AGE_DIVISOR, cold.saturating_mul(WARM_AGE_FACTOR))
@@ -633,8 +737,9 @@ impl Queues {
         for _ in 0..JUGGLE_MAX {
             // `||`: WARM is only looked at when HOT moved nothing, as in
             // memcached; COLD is looked at every round.
-            let more = self.pull(HOT, total, hot_age, now) || self.pull(WARM, total, warm_age, now);
-            if !(self.pull_cold(now) || more) {
+            let more = self.pull(HOT, total, hot_age, now, cx)
+                || self.pull(WARM, total, warm_age, now, cx);
+            if !(self.pull_cold(now, cx) || more) {
                 break;
             }
         }
@@ -645,13 +750,13 @@ impl Queues {
     /// the queue holds more than its share of `total` live bytes or the tail
     /// has been idle longer than `max_age`. `total == 0` drains it. Returns
     /// whether anything moved.
-    fn pull(&mut self, lru: u8, total: usize, max_age: u32, now: u32) -> bool {
+    fn pull(&mut self, lru: u8, total: usize, max_age: u32, now: u32, cx: &Cx) -> bool {
         let pct = if lru == HOT { HOT_PCT } else { WARM_PCT };
         let limit = total * pct / 100;
         let mut moved = false;
         for _ in 0..PULL_TRIES {
             let over = self.bytes[lru as usize] > limit;
-            let Some(e) = self.live_front(lru) else {
+            let Some(e) = self.live_front(lru, cx) else {
                 break;
             };
             if e.take_active() {
@@ -675,8 +780,8 @@ impl Queues {
     /// `lru_pull_tail` on COLD without evicting: an active tail moves to
     /// WARM. This is where a COLD hit gets the move memcached's bump buffer
     /// gives it. Returns whether it moved one.
-    fn pull_cold(&mut self, now: u32) -> bool {
-        if !self.live_front(COLD).is_some_and(Entry::take_active) {
+    fn pull_cold(&mut self, now: u32, cx: &Cx) -> bool {
+        if !self.live_front(COLD, cx).is_some_and(Entry::take_active) {
             return false;
         }
         let e = self.pop(COLD).unwrap();
@@ -697,29 +802,31 @@ pub(super) struct ShardStats {
     pub(super) del_hits: AtomicU64,
     pub(super) del_misses: AtomicU64,
     pub(super) evictions: AtomicU64,
+    /// Entries reclaimed because their deadline passed.
+    pub(super) expired: AtomicU64,
 }
 
 impl ShardStats {
-    /// Add a batch's worth of GET outcomes; zeros skip the shared line.
+    /// Add a batch's worth of GET outcomes.
     #[inline]
     pub(super) fn count_gets(&self, hits: u64, misses: u64) {
-        if hits > 0 {
-            self.get_hits.fetch_add(hits, Relaxed);
-        }
-        if misses > 0 {
-            self.get_misses.fetch_add(misses, Relaxed);
-        }
+        add_nonzero(&self.get_hits, hits);
+        add_nonzero(&self.get_misses, misses);
     }
 
-    /// Add a batch's worth of DEL outcomes; zeros skip the shared line.
+    /// Add a batch's worth of DEL outcomes.
     #[inline]
     pub(super) fn count_dels(&self, hits: u64, misses: u64) {
-        if hits > 0 {
-            self.del_hits.fetch_add(hits, Relaxed);
-        }
-        if misses > 0 {
-            self.del_misses.fetch_add(misses, Relaxed);
-        }
+        add_nonzero(&self.del_hits, hits);
+        add_nonzero(&self.del_misses, misses);
+    }
+}
+
+/// Add `n` to `counter`; zero skips the shared line.
+#[inline]
+fn add_nonzero(counter: &AtomicU64, n: u64) {
+    if n > 0 {
+        counter.fetch_add(n, Relaxed);
     }
 }
 
@@ -735,7 +842,23 @@ pub struct Shard {
     capacity: usize,
     /// Logical clock: one tick per write, the unit of every age.
     clock: AtomicU32,
+    /// Set by the first write with a deadline and never cleared: shards
+    /// that never held one are not crawled.
+    has_ttl: AtomicBool,
     pub(super) stats: ShardStats,
+}
+
+/// What one [`Shard::crawl`] call did.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Crawled {
+    /// Queue slots looked at.
+    pub scanned: usize,
+    /// Expired entries reclaimed among them.
+    pub expired: usize,
+    /// Whether the walk reached the end of the last queue; the next call
+    /// starts a new pass.
+    pub done: bool,
+    pub retired: Retired,
 }
 
 impl Shard {
@@ -750,9 +873,12 @@ impl Shard {
                 bytes: [0; 3],
                 dead_bytes: 0,
                 released: Retired::default(),
+                expired: 0,
+                crawl: (HOT, 0),
             }),
             capacity,
             clock: AtomicU32::new(0),
+            has_ttl: AtomicBool::new(false),
             stats: ShardStats::default(),
         }
     }
@@ -782,26 +908,37 @@ impl Shard {
         self.index.len()
     }
 
-    /// Whether an entry for `key`/`value` can ever be resident here. Every
-    /// shard has the same capacity, so one shard answers for all.
-    pub fn check_fits(&self, key: &[u8], value: &[u8]) -> Result<(), TooLarge> {
-        let cost = cost_of(key.len(), value.len());
-        if cost > self.capacity {
-            return Err(TooLarge {
-                cost,
-                capacity: self.capacity,
-            });
-        }
-        Ok(())
+    /// Whether any entry written here ever had a deadline.
+    #[inline]
+    pub fn has_ttl(&self) -> bool {
+        self.has_ttl.load(Relaxed)
     }
 
-    /// Insert or replace. Returns what was retired (replaced or evicted)
-    /// under `guard`. Callers are expected to have run
-    /// [`check_fits`](Self::check_fits); an oversized entry is stored anyway
-    /// and simply evicts everything else.
-    pub fn set(&self, key: &[u8], value: &[u8], hash: u64, guard: &Guard) -> Retired {
-        let entry = Entry::new(key, value, hash);
+    /// Insert or replace, with `deadline` (0 for none). `now` is read only
+    /// if this entry or the shard has a deadline. Returns what was retired
+    /// (replaced, evicted or expired) under `guard`. Callers are expected to
+    /// have run [`check_fits`](Self::check_fits); an oversized entry is
+    /// stored anyway and simply evicts everything else.
+    pub fn set(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        hash: u64,
+        deadline: u64,
+        now: impl FnOnce() -> u64,
+        guard: &Guard,
+    ) -> Retired {
+        let entry = Entry::new(key, value, hash, deadline);
         let cost = entry.cost();
+        let had_ttl = self.has_ttl.load(Relaxed);
+        if deadline != 0 && !had_ttl {
+            self.has_ttl.store(true, Relaxed);
+        }
+        let cx = Cx {
+            index: &self.index,
+            guard,
+            ms: if deadline != 0 || had_ttl { now() } else { 0 },
+        };
 
         let mut q = self.q.lock();
         let now = self.clock.load(Relaxed).wrapping_add(1);
@@ -822,18 +959,20 @@ impl Shard {
             }
         }
         // memcached `do_item_alloc_pull`: evict the COLD tail; with COLD
-        // empty, drain HOT (then WARM) into it and try again.
+        // empty, drain HOT (then WARM) into it and try again. Expired tails
+        // met on the way are reclaimed first, so they go before live
+        // entries are evicted.
         while q.used() + cost > self.capacity {
-            if !self.evict_cold(&mut q, now, guard)
-                && !q.pull(HOT, 0, 0, now)
-                && !q.pull(WARM, 0, 0, now)
+            if !self.evict_cold(&mut q, now, &cx)
+                && !q.pull(HOT, 0, 0, now, &cx)
+                && !q.pull(WARM, 0, 0, now, &cx)
             {
                 break;
             }
         }
         q.bytes[HOT as usize] += cost;
         q.push(HOT, entry);
-        q.juggle(now);
+        q.juggle(now, &cx);
         self.maybe_compact(&mut q);
         // The next write's juggle and eviction read the queue tails; start
         // those misses now, while this write's caller gets on with its work.
@@ -844,16 +983,109 @@ impl Shard {
                 }
             }
         }
-        std::mem::take(&mut q.released)
+        self.take(&mut q)
     }
 
-    /// Remove `key`, returning what was retired if it was present.
-    pub fn del(&self, hash: u64, key: &[u8], guard: &Guard) -> Option<Retired> {
+    /// Remove `key`: whether it was present (an expired entry is removed
+    /// but was not; `now` is read only for an entry with a deadline), and
+    /// what was retired.
+    pub fn del(
+        &self,
+        hash: u64,
+        key: &[u8],
+        now: impl FnOnce() -> u64,
+        guard: &Guard,
+    ) -> (bool, Retired) {
         let mut q = self.q.lock();
-        let e = self.index.remove(&mut q.w, hash, key, guard)?;
+        let Some(e) = self.index.remove(&mut q.w, hash, key, guard) else {
+            return (false, Retired::default());
+        };
+        let found = !e.expired_by(now);
+        if !found {
+            q.expired += 1;
+        }
         q.unlink(e, guard);
         self.maybe_compact(&mut q);
-        Some(std::mem::take(&mut q.released))
+        (found, self.take(&mut q))
+    }
+
+    /// Reclaim `e`, which a reader found expired, if the mutex is free. A
+    /// reader never waits for it: otherwise a queue tail or the crawler
+    /// gets the entry later.
+    #[cold]
+    pub fn reclaim(&self, e: &Entry, guard: &Guard) -> Retired {
+        let Some(mut q) = self.q.try_lock() else {
+            return Retired::default();
+        };
+        // No compaction here: a reader never pays for a queue walk; the
+        // next write does it.
+        if let Some(h) = self.index.remove_if_same(&mut q.w, e.hash(), e, guard) {
+            q.unlink(h, guard);
+            q.expired += 1;
+        }
+        self.take(&mut q)
+    }
+
+    /// Walk up to `budget` queue slots on from where the last call stopped
+    /// (HOT, then WARM, then COLD, each head to tail) and reclaim the
+    /// entries expired at clock reading `ms`. They are removed from the
+    /// index and their budget released at once; their slots are dropped
+    /// when they reach a queue's head or the queues are compacted, as for
+    /// deletes. The position survives pops and compaction between calls;
+    /// entries juggled to a queue the walk has passed wait for the next pass.
+    pub fn crawl(&self, budget: usize, ms: u64, guard: &Guard) -> Crawled {
+        // As in `maybe_compact`: overlap the header misses of the walk.
+        const AHEAD: usize = 8;
+        let mut c = Crawled::default();
+        let mut q = self.q.lock();
+        while c.scanned < budget {
+            let (lru, at) = q.crawl;
+            let fifo = &q.q[lru as usize];
+            let (len, popped) = (fifo.len(), fifo.popped);
+            let pos = at.saturating_sub(popped) as usize;
+            if pos >= len {
+                let next = if lru == COLD { HOT } else { lru + 1 };
+                q.crawl = (next, q.q[next as usize].popped);
+                if lru == COLD {
+                    c.done = true;
+                    break;
+                }
+                continue;
+            }
+            let end = len.min(pos + budget - c.scanned);
+            for i in pos..end {
+                let Queues { w, q: queues, .. } = &mut *q;
+                let fifo = &queues[lru as usize];
+                if let Some(e) = fifo.get(i + AHEAD) {
+                    e.prefetch_header();
+                }
+                let e = fifo.get(i).expect("within the queue");
+                if !(e.live() && e.expired(ms)) {
+                    continue;
+                }
+                if let Some(h) = self.index.remove_if_same(w, e.hash(), e, guard) {
+                    q.unlink(h, guard);
+                    c.expired += 1;
+                }
+            }
+            c.scanned += end - pos;
+            q.crawl = (lru, popped + end as u64);
+        }
+        q.expired += c.expired as u64;
+        self.maybe_compact(&mut q);
+        c.retired = self.take(&mut q);
+        c
+    }
+
+    /// What the last operation released, with its expirations added to the
+    /// stats on the way.
+    #[inline]
+    fn take(&self, q: &mut Queues) -> Retired {
+        if q.expired > 0 {
+            self.stats.expired.fetch_add(q.expired, Relaxed);
+            q.expired = 0;
+        }
+        std::mem::take(&mut q.released)
     }
 
     pub fn used_bytes(&self) -> usize {
@@ -861,21 +1093,22 @@ impl Shard {
     }
 
     /// Evict the COLD tail, first moving any active tails up to WARM (the
-    /// bump memcached would already have applied). Returns whether it
-    /// evicted one: `false` means COLD held nothing to evict.
-    fn evict_cold(&self, q: &mut Queues, now: u32, guard: &Guard) -> bool {
-        while q.pull_cold(now) {}
-        if q.live_front(COLD).is_none() {
+    /// bump memcached would already have applied). Returns whether it made
+    /// room: `false` means COLD held nothing to evict. Expired tails
+    /// reclaimed on the way count as room, and then no live entry is
+    /// evicted until the caller has checked whether that was enough.
+    fn evict_cold(&self, q: &mut Queues, now: u32, cx: &Cx) -> bool {
+        let expired = q.expired;
+        // Stops at an empty COLD or a live, unexpired, inactive front.
+        while q.pull_cold(now, cx) {}
+        if q.expired != expired {
+            return true;
+        }
+        let Some(e) = q.pop(COLD) else {
             return false;
-        }
-        let e = q.pop(COLD).unwrap();
-        if let Some(h) = self.index.remove_if_same(&mut q.w, e.hash(), &e, guard) {
-            retire(h, guard);
-        }
-        q.bytes[COLD as usize] -= e.cost();
-        e.lru().store(DEAD, Relaxed);
+        };
+        q.drop_popped(e, cx);
         self.stats.evictions.fetch_add(1, Relaxed);
-        q.released += Retired::one(&e);
         true
     }
 
@@ -885,22 +1118,37 @@ impl Shard {
             return;
         }
         let Queues {
-            q: queues, spare, ..
+            q: queues,
+            spare,
+            crawl,
+            ..
         } = q;
-        for v in queues.iter_mut() {
+        for (lru, v) in queues.iter_mut().enumerate() {
             // Stable: walk the queue once, re-appending live entries, so
             // blocks stay full. Each liveness check dereferences an entry;
             // prefetching a few headers ahead overlaps the misses.
             const AHEAD: usize = 8;
             let n = v.len();
-            for _ in 0..n {
+            // The crawler's position in this queue, if it is here: it moves
+            // to the survivors among the slots ahead of it.
+            let ahead = if crawl.0 as usize == lru {
+                crawl.1.saturating_sub(v.popped) as usize
+            } else {
+                0
+            };
+            let mut kept = 0;
+            for i in 0..n {
                 if let Some(e) = v.get(AHEAD) {
                     e.prefetch_header();
                 }
                 let e = v.pop_front(spare).unwrap();
                 if e.live() {
+                    kept += usize::from(i < ahead);
                     v.push_back(e, spare);
                 }
+            }
+            if crawl.0 as usize == lru {
+                crawl.1 = v.popped + kept as u64;
             }
         }
         q.dead_bytes = 0;
@@ -928,7 +1176,14 @@ mod tests {
     }
 
     fn set(s: &Shard, i: usize, vlen: usize) {
-        s.set(&key(i), &vec![0u8; vlen], h(&key(i)), &epoch::pin());
+        s.set(
+            &key(i),
+            &vec![0u8; vlen],
+            h(&key(i)),
+            0,
+            || 1,
+            &epoch::pin(),
+        );
     }
 
     fn get(s: &Shard, k: &[u8]) -> Option<Vec<u8>> {
@@ -937,7 +1192,7 @@ mod tests {
     }
 
     fn del(s: &Shard, k: &[u8]) -> bool {
-        s.del(h(k), k, &epoch::pin()).is_some()
+        s.del(h(k), k, || 1, &epoch::pin()).0
     }
 
     /// A hit, as `Cache::get` records it.
@@ -985,7 +1240,7 @@ mod tests {
             slab::MAX_SLAB + 100, // beyond the slab: global-allocator path
         ] {
             let v: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
-            let e = Entry::new(b"k", &v, 7);
+            let e = Entry::new(b"k", &v, 7, 0);
             assert_eq!(e.value(), &v[..]);
             assert_eq!(e.key(), b"k");
             let c = e.clone();
@@ -999,9 +1254,9 @@ mod tests {
     fn get_set_del() {
         let s = shard(1 << 20);
         assert!(get(&s, b"a").is_none());
-        s.set(b"a", b"1", h(b"a"), &epoch::pin());
+        s.set(b"a", b"1", h(b"a"), 0, || 1, &epoch::pin());
         assert_eq!(get(&s, b"a").as_deref(), Some(&b"1"[..]));
-        s.set(b"a", b"2", h(b"a"), &epoch::pin());
+        s.set(b"a", b"2", h(b"a"), 0, || 1, &epoch::pin());
         assert_eq!(get(&s, b"a").as_deref(), Some(&b"2"[..]));
         assert!(del(&s, b"a"));
         assert!(!del(&s, b"a"));
@@ -1165,7 +1420,7 @@ mod tests {
         let s = shard(1 << 20);
         let g = epoch::pin();
         for i in 0..1000 {
-            s.set(&key(i), &[0; 50], 0xDEAD_BEEF_0000_0001, &g);
+            s.set(&key(i), &[0; 50], 0xDEAD_BEEF_0000_0001, 0, || 1, &g);
         }
         assert!(s.len() <= 16, "{}", s.len());
         assert_eq!(s.stats.evictions.load(Relaxed), 1000 - s.len() as u64);
@@ -1177,9 +1432,8 @@ mod tests {
 
     #[test]
     fn check_fits_rejects_oversized() {
-        let s = shard(1000);
-        assert!(s.check_fits(b"k", &[0; 100]).is_ok());
-        assert!(s.check_fits(b"k", &[0; 5000]).is_err());
+        assert!(check_fits(b"k", &[0; 100], 1000).is_ok());
+        assert!(check_fits(b"k", &[0; 5000], 1000).is_err());
     }
 
     #[test]
@@ -1228,6 +1482,204 @@ mod tests {
         }
         assert_eq!(per.iter().map(|p| p.1).sum::<usize>(), q.used());
         assert_eq!(s.len(), per.iter().map(|p| p.0).sum::<usize>());
+    }
+
+    /// `set` with a deadline at clock reading `ms`.
+    fn set_ttl(s: &Shard, i: usize, vlen: usize, deadline: u64, ms: u64) {
+        s.set(
+            &key(i),
+            &vec![0u8; vlen],
+            h(&key(i)),
+            deadline,
+            || ms,
+            &epoch::pin(),
+        );
+    }
+
+    #[test]
+    fn deadline_round_trips_through_the_header() {
+        for d in [0, 1, 0xFFFF_FFFF, 1 << 32, 0x12_3456_789A, MAX_DEADLINE] {
+            let e = Entry::new(b"k", b"v", 1, d);
+            assert_eq!(e.deadline(), d);
+            assert_eq!(e.key(), b"k");
+            assert_eq!(e.value(), b"v");
+        }
+        let none = Entry::new(b"k", b"v", 1, 0);
+        assert!(!none.expired(1) && !none.expired(u64::MAX));
+        let e = Entry::new(b"k", b"v", 1, 100);
+        assert!(!e.expired(1) && !e.expired(99));
+        assert!(e.expired(100) && e.expired(101));
+    }
+
+    /// Expired entries at the queue tails are reclaimed before any live
+    /// entry is evicted, and they count as expired, not evicted.
+    #[test]
+    fn expired_entries_go_before_live_ones_are_evicted() {
+        let cap = 100 * cost_of(key(0).len(), 100);
+        let s = shard(cap);
+        // Fifty that expire at 10, then fifty that never do: full.
+        for i in 0..50 {
+            set_ttl(&s, i, 100, 10, 1);
+        }
+        for i in 50..100 {
+            set_ttl(&s, i, 100, 0, 1);
+        }
+        assert_eq!(s.len(), 100);
+        // Past the deadline, fifty more writes fit without an eviction.
+        for i in 100..150 {
+            set_ttl(&s, i, 100, 0, 20);
+        }
+        assert_eq!(s.stats.evictions.load(Relaxed), 0);
+        assert_eq!(s.stats.expired.load(Relaxed), 50);
+        assert_eq!(s.len(), 100);
+        assert!((50..150).all(|i| get(&s, &key(i)).is_some()));
+        assert!(s.used_bytes() <= cap);
+    }
+
+    #[test]
+    fn deleting_an_expired_entry_reports_it_absent() {
+        let s = shard(1 << 20);
+        set_ttl(&s, 0, 10, 10, 1);
+        set_ttl(&s, 1, 10, 10, 1);
+        let g = epoch::pin();
+        assert!(s.del(h(&key(0)), &key(0), || 9, &g).0, "live until 10");
+        assert!(!s.del(h(&key(1)), &key(1), || 10, &g).0);
+        assert_eq!(s.len(), 0);
+        assert_eq!(s.used_bytes(), 0);
+        assert_eq!(s.stats.expired.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn readers_reclaim_what_they_find_expired() {
+        let s = shard(1 << 20);
+        set_ttl(&s, 0, 10, 10, 1);
+        let g = epoch::pin();
+        let e = s.get(h(&key(0)), &key(0), &g).unwrap();
+        assert!(e.expired(10));
+        let r = s.reclaim(&e, &g);
+        assert_eq!(r.small, 1);
+        assert_eq!((s.len(), s.used_bytes()), (0, 0));
+        // A second reader racing for the same entry finds nothing to do.
+        assert_eq!(s.reclaim(&e, &g), Retired::default());
+        // And never one that is held: the mutex is not waited for.
+        set_ttl(&s, 1, 10, 10, 1);
+        let e = s.get(h(&key(1)), &key(1), &g).unwrap();
+        let held = s.q.lock();
+        assert_eq!(s.reclaim(&e, &g), Retired::default());
+        drop(held);
+        assert_eq!(s.len(), 1);
+        assert_eq!(s.stats.expired.load(Relaxed), 1);
+    }
+
+    /// The crawler finds expired entries anywhere in the queues, in chunks,
+    /// and leaves the rest; its budget accounting matches the live walk.
+    #[test]
+    fn crawl_reclaims_expired_entries_in_chunks() {
+        let s = shard(1 << 22);
+        for i in 0..3000 {
+            let deadline = if i % 3 == 0 { 0 } else { 50 + i as u64 % 7 };
+            set_ttl(&s, i, 40, deadline, 1);
+            if i % 5 == 0 {
+                hit(&s, i);
+                hit(&s, i);
+            }
+        }
+        let g = epoch::pin();
+        // Before the deadlines nothing goes.
+        let mut passes = 0;
+        let (mut scanned, mut expired) = (0, 0);
+        loop {
+            let c = s.crawl(256, 10, &g);
+            assert!(c.scanned <= 256);
+            scanned += c.scanned;
+            expired += c.expired;
+            if c.done {
+                passes += 1;
+                break;
+            }
+        }
+        assert_eq!((passes, expired), (1, 0));
+        assert_eq!(scanned, 3000);
+        // After them, every expired entry goes and nothing else does.
+        let mut expired = 0;
+        while !{
+            let c = s.crawl(100, 100, &g);
+            expired += c.expired;
+            c.done
+        } {}
+        assert_eq!(expired, 2000);
+        assert_eq!(s.len(), 1000);
+        assert_eq!(s.stats.expired.load(Relaxed), 2000);
+        assert!((0..3000).all(|i| get(&s, &key(i)).is_some() == (i % 3 == 0)));
+        let q = s.q.lock();
+        let per = walk(&q);
+        assert_eq!(per.iter().map(|p| p.1).sum::<usize>(), q.used());
+        assert_eq!(per.iter().map(|p| p.0).sum::<usize>(), 1000);
+    }
+
+    /// Run one crawl pass at clock reading `ms`, calling `between` after
+    /// every chunk; what it reclaimed.
+    fn crawl_pass(s: &Shard, ms: u64, mut between: impl FnMut()) -> usize {
+        let g = epoch::pin();
+        let mut expired = 0;
+        loop {
+            let c = s.crawl(256, ms, &g);
+            expired += c.expired;
+            if c.done {
+                return expired;
+            }
+            between();
+        }
+    }
+
+    /// The crawler's own reclaims make the queues compact under it in a
+    /// mass expiry; one pass still reaches every expired entry.
+    #[test]
+    fn a_crawl_pass_survives_compaction() {
+        let s = shard(1 << 20);
+        let n = 8000;
+        for i in 0..n {
+            set_ttl(&s, i, 40, 50, 1);
+        }
+        assert_eq!(s.len(), n, "all resident");
+        assert_eq!(crawl_pass(&s, 100, || {}), n);
+        assert_eq!(s.len(), 0);
+    }
+
+    /// Slots leaving a queue's head between chunks (as the juggle and
+    /// eviction pop them) do not make the pass skip the ones behind them.
+    #[test]
+    fn a_crawl_pass_survives_pops() {
+        let s = shard(1 << 24);
+        let n = 8000;
+        for i in 0..n {
+            set_ttl(&s, i, 40, if i % 2 == 0 { 0 } else { 50 }, 1);
+        }
+        let expired = crawl_pass(&s, 100, || {
+            // Rotate the head of the queue being crawled to its tail.
+            let mut q = s.q.lock();
+            let lru = q.crawl.0;
+            for _ in 0..64 {
+                let Some(e) = q.pop(lru) else { break };
+                if e.live() {
+                    q.push(lru, e);
+                } else {
+                    q.dead_bytes -= e.cost();
+                    q.released += Retired::one(&e);
+                }
+            }
+        });
+        assert_eq!(expired, n / 2);
+        assert_eq!(s.len(), n / 2);
+    }
+
+    #[test]
+    fn only_ttl_writes_mark_a_shard_for_the_crawler() {
+        let s = shard(1 << 20);
+        set(&s, 0, 10);
+        assert!(!s.has_ttl());
+        set_ttl(&s, 1, 10, 5, 1);
+        assert!(s.has_ttl());
     }
 
     /// An entry idle much longer than the COLD tail has been leaves WARM

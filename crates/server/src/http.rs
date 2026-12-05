@@ -248,6 +248,7 @@ async fn handle(req: Request<Incoming>, shared: &Shared) -> Response<Full<Bytes>
         }
         "/get" => Op::Get,
         "/set" => Op::Set,
+        "/setex" => Op::SetEx,
         "/del" => Op::Del,
         "/batch" => Op::Batch,
         "/ping" => Op::Ping,
@@ -322,10 +323,7 @@ mod tests {
     }
 
     fn server_with(opts: Options) -> Arc<HttpServer> {
-        let cache = Arc::new(Cache::new(
-            NonZeroUsize::new(1 << 20).unwrap(),
-            NonZeroUsize::new(1).unwrap(),
-        ));
+        let cache = Arc::new(Cache::for_tests(1 << 20, 1));
         Arc::new(HttpServer::bind("127.0.0.1:0".parse().unwrap(), cache, opts).unwrap())
     }
 
@@ -416,6 +414,23 @@ mod tests {
         assert_eq!(replies[2], (Status::NotFound as u8, Bytes::new()));
         let (st, body) = call(&mut c, "POST", "/del", &AUTH, b"k").await;
         assert_eq!((st, body.len()), (404, 0));
+    }
+
+    #[tokio::test]
+    async fn set_ex_path_takes_a_ttl() {
+        let s = server();
+        let mut c = connect(&s).await;
+        let set = wire::encode_set_ex(b"t", b"v", 60_000);
+        let (st, body) = call(&mut c, "POST", "/setex", &AUTH, &set).await;
+        assert_eq!((st, body.len()), (200, 0));
+        let (st, body) = call(&mut c, "POST", "/get", &AUTH, b"t").await;
+        assert_eq!((st, &body[..]), (200, &b"v"[..]));
+        assert!(s.shared.cache.get(b"t").unwrap().deadline() > 0);
+        s.shared.cache.advance(61_000);
+        let (st, body) = call(&mut c, "POST", "/get", &AUTH, b"t").await;
+        assert_eq!((st, body.len()), (404, 0));
+        let (st, _) = call(&mut c, "POST", "/setex", &AUTH, &[0; 3]).await;
+        assert_eq!(st, 400);
     }
 
     #[tokio::test]
@@ -578,10 +593,7 @@ mod tests {
     #[test]
     fn bind_failure_is_reported() {
         let first = server();
-        let cache = Arc::new(Cache::new(
-            NonZeroUsize::new(1 << 20).unwrap(),
-            NonZeroUsize::new(1).unwrap(),
-        ));
+        let cache = Arc::new(Cache::for_tests(1 << 20, 1));
         let err = HttpServer::bind(first.local_addr(), cache.clone(), opts())
             .err()
             .expect("port in use");
@@ -669,10 +681,7 @@ mod tests {
     #[tokio::test]
     async fn connection_limit_is_shared_with_the_tcp_front_end() {
         let opts = opts().max_connections(NonZeroUsize::new(1));
-        let cache = Arc::new(Cache::new(
-            NonZeroUsize::new(1 << 20).unwrap(),
-            NonZeroUsize::new(1).unwrap(),
-        ));
+        let cache = Arc::new(Cache::for_tests(1 << 20, 1));
         let t = Arc::new(
             tcp::Server::bind("127.0.0.1:0".parse().unwrap(), cache.clone(), opts.clone()).unwrap(),
         );

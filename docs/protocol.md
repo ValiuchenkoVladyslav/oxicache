@@ -1,6 +1,6 @@
 # The oxicache wire protocol
 
-Everything a third client needs: the frame format, the six ops, the batch envelope, the
+Everything a third client needs: the frame format, the seven ops, the batch envelope, the
 connection lifecycle, the HTTP mapping, and the two conventions the shipped clients share on
 top of it (MessagePack values, the cluster ring).
 
@@ -35,8 +35,26 @@ waiting for is a desync, and the shipped clients treat it as a fatal protocol er
 | 4 | AUTH | `token` | `Ok`, empty \| `Unauthorized` |
 | 5 | PING | ignored | `Ok`, empty |
 | 6 | BATCH | `u32 count, count × (u8 op, u32 len, body)` | `Ok, u32 count, count × (u8 status, u32 len, body)` |
+| 7 | SETEX | `u64 ttl_ms, u32 klen, key, value` | `Ok`, empty \| `TooLarge` |
 
 An unknown op byte is `UnknownOp`, and the connection stays open.
+
+### Expiry
+
+`SETEX` is `SET` with a time to live: its body is a SET body behind a `u64` count of
+milliseconds. Once that time has passed the entry is gone — a GET answers `NotFound`, a DEL
+answers `NotFound` — whether or not the server has reclaimed its memory yet. A TTL of 0 means
+no expiry, so `SETEX` with 0 is exactly `SET`. A TTL beyond what the server can represent
+(about 34 years) is also no expiry.
+
+A write replaces the entry whole, TTL included: a plain `SET` on a key written with `SETEX`
+leaves it without one, and a `SETEX` gives it a new one. There is no op that changes a TTL
+without rewriting the value.
+
+Deadlines are measured on the server's monotonic clock, not the wall clock, so moving the
+system time does not expire anything, and they are honoured to within one kernel tick (1–4 ms
+on common kernels). An expired entry goes before any live one is evicted; until it is reclaimed
+it still counts in the byte and item gauges (see Metrics).
 
 `AUTH` sent by a connection that is already authenticated is a no-op that answers `Ok`. `PING`'s
 body is ignored rather than validated, so a later client can attach something to it without
@@ -61,7 +79,7 @@ desync.
 ## Batches
 
 A `BATCH` body is a count followed by that many nested frames, each one a complete request in
-the same `u8 op, u32 len, body` shape. Only GET, SET and DEL are allowed as items — a nested
+the same `u8 op, u32 len, body` shape. Only GET, SET, SETEX and DEL are allowed as items — a nested
 AUTH, PING or BATCH is answered `UnknownOp` for that item alone.
 
 The response is a `count`, then that many nested response frames, one per item, in the order the
@@ -76,7 +94,7 @@ item is applied. A batch whose replies would exceed the response limit is `TooLa
 with nothing partial written.
 
 Runs of the same op are served together (one lookup pass with prefetching for GETs, one epoch
-pin for a run of writes), which is what makes a batch of GETs cheaper on the server than the
+pin for a run of writes, SET and SETEX items mixed), which is what makes a batch of GETs cheaper on the server than the
 same GETs pipelined as individual frames. That is an implementation detail of the server, not a
 requirement on the client — but it is the reason to prefer a batch.
 
@@ -133,6 +151,7 @@ body, and the frame status becomes the HTTP status.
 ```
 POST /get    body: key                  -> 200, body: value | 404, empty
 POST /set    body: u32 klen, key, value -> 200, empty
+POST /setex  body: u64 ttl_ms, u32 klen, key, value -> 200, empty
 POST /del    body: key                  -> 200, empty (deleted) | 404, empty
 POST /batch  body: items                -> 200, body: replies
 POST /ping                              -> 200, empty
@@ -175,7 +194,8 @@ exposition format. Only the HTTP listener serves it, so a TCP-only deployment se
 | `oxicache_get_misses_total` | counter | GET requests answered not found |
 | `oxicache_del_hits_total` | counter | DEL requests that removed an entry |
 | `oxicache_del_misses_total` | counter | DEL requests answered not found |
-| `oxicache_evictions_total` | counter | live entries evicted to make room; deletes and replacements do not count, so sustained growth means the capacity is short |
+| `oxicache_evictions_total` | counter | live entries evicted to make room; deletes, replacements and expiries do not count, so sustained growth means the capacity is short |
+| `oxicache_expired_total` | counter | entries reclaimed because their TTL ran out |
 | `oxicache_set_too_large_total` | counter | SET requests refused because the entry exceeds the per-shard capacity |
 | `oxicache_auth_failures_total` | counter | requests refused for a wrong or missing token |
 | `oxicache_accept_waits_total` | counter | accepts that had to wait for a free connection slot |
@@ -187,8 +207,9 @@ exposition format. Only the HTTP listener serves it, so a TCP-only deployment se
 | `oxicache_uptime_seconds` | gauge | seconds since the server started |
 | `oxicache_build_info{version="…"}` | gauge | always 1; the version is the label |
 
-The three connection metrics are absent when the connection cap is lifted. Hits, misses,
-evictions and the byte/item gauges are summed from the cache's shards when rendered; per-key
+The three connection metrics are absent when the connection cap is lifted. Expired entries
+count in the byte and item gauges until they are reclaimed. Hits, misses, evictions, expiries
+and the byte/item gauges are summed from the cache's shards when rendered; per-key
 results inside a batch count individually.
 
 ## Value encoding
@@ -252,3 +273,5 @@ its own fixture. Regenerate it with `UPDATE_RING_FIXTURE=1 cargo test -p oxicach
    individual frames.
 7. Refuse to send more than `MAX_ITEMS` items or a body over `MAX_FRAME`, so the server never has
    to.
+8. Send a TTL as whole milliseconds rounded up, at least 1 for any TTL the caller gave — even
+   0 — because on the wire 0 means the entry never expires. The shipped clients do.

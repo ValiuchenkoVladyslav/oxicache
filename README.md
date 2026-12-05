@@ -17,6 +17,9 @@ multi-threaded runtime. No persistence.
   shares and age factors, in a sharded, mostly lock-free engine (one shard per CPU) under a
   fixed memory budget: reads take no lock, writes take their shard's mutex only. Hit ratios
   track memcached 1.6's on the traces in `bench/hitratio`.
+- **Millisecond TTLs.** `SETEX` gives an entry a time to live at no memory cost, and a cache
+  that never uses TTLs never reads the clock (docs/performance.md, round 20). Expired entries
+  go before any live one is evicted.
 - **Compact records.** Each record is charged its real footprint (32-byte header, key and value
   in one slab chunk, plus its index and queue slots), so the process stays within the
   configured capacity. It uses 2–18 % less memory per record than memcached 1.6 at 16 B–4 KB
@@ -25,12 +28,12 @@ multi-threaded runtime. No persistence.
   over HTTP/1.1 for edge runtimes and lambdas that only have `fetch`. A value written over TCP
   is readable over HTTP.
 - **Pipelining and batches.** Requests on a connection are answered in order, so clients
-  pipeline freely; a `BATCH` carries up to 65 536 GET/SET/DEL ops in one round trip and answers
+  pipeline freely; a `BATCH` carries up to 65 536 GET/SET/SETEX/DEL ops in one round trip and answers
   each one exactly as it would be answered alone — one refused item does not affect its
   neighbours.
 - **Token auth, optionally over TLS.** A shared token is required on every connection; there is
   no unauthenticated mode. `OXICACHE_TLS_CERT` puts both listeners on TLS 1.3.
-- **Prometheus metrics.** `GET /metrics` reports hits/misses, evictions, auth failures, bytes
+- **Prometheus metrics.** `GET /metrics` reports hits/misses, evictions, expiries, auth failures, bytes
   and items used against capacity, open connections, and uptime.
 - **Encoding.** The Rust and TypeScript clients both store values as plain MessagePack, so they
   read each other's data. Rust takes any `Serialize`/`DeserializeOwned` type; TypeScript takes
@@ -38,9 +41,9 @@ multi-threaded runtime. No persistence.
 - **Clusters.** Several servers behind one keyspace, spread by consistent hashing in the client
   — no proxy, no replication, exactly like memcached. Both clients implement the same ring, so
   they agree on which server owns a key.
-- **Reconnects and failover.** TCP clients reconnect lazily on connection loss and re-issue the
-  in-flight calls once, with backoff; a cluster drops a server that keeps failing and lets it
-  back in later.
+- **Reconnects and failover.** TCP clients reconnect lazily on connection loss, with backoff,
+  and re-issue in-flight calls once where that cannot change their answer: unsent ones, and
+  reads. A cluster drops a server that keeps failing and lets it back in later.
 - **Bounded by default.** 10 000 connections and a 300 s idle timeout out of the box, 64 MiB
   frames, and an authentication deadline on every new connection.
 
@@ -87,6 +90,7 @@ With TLS, mount the PEM and point `OXICACHE_TLS_CERT` at it:
 
 ```sh
 cargo run --release -p oxicache-client -- set a 1 b 2
+cargo run --release -p oxicache-client -- set --ttl 30s session x   # ms, s, m, h, d; bare = seconds
 cargo run --release -p oxicache-client -- get a b c
 cargo run --release -p oxicache-client -- del a
 cargo run --release -p oxicache-client -- bench --conns 8 --pipeline 16 --batch 16
@@ -107,6 +111,7 @@ let secure = Client::connect_tls(addr, Tls::trusting(Path::new("ca.pem"), "cache
 
 #[derive(Serialize, Deserialize)] struct User { id: u64, name: String }
 client.set("user:7", User { id: 7, name: "alice".into() }).await?;
+client.set_ex("otp:7", 481_516, Duration::from_secs(300)).await?;   // gone after 5 minutes
 let user = client.get::<User>("user:7").await?;      // Option<User>
 let gone = client.del("user:7").await?;              // bool
 
@@ -115,6 +120,7 @@ let gone = client.del("user:7").await?;              // bool
 let mut b = Batch::new();
 let user = b.get::<User>("user:7");                  // Slot<Option<User>>
 b.set("seen:7", now)?;                               // Slot<()>; encodes here
+b.set_ex("lock:7", 1, Duration::from_secs(10))?;     // with a TTL
 let hits = b.get::<u64>("hits:7");
 let dropped = b.del("tmp:7");                        // Slot<bool>
 let out = client.batch(b).await?;
@@ -152,13 +158,15 @@ const c = await Client.connect(tcp({ hostname: "cache.internal", port: 4433, tok
 const c = await Client.connect(http({ url: "https://cache.internal:4434", token: "s3cret", tls: { ca } }));
 
 await c.set("user:7", { id: 7, name: "alice", joined: new Date() });
+await c.set("otp:7", 481516, 300_000);   // TTL in milliseconds; gone after 5 minutes
 const u = await c.get<User>("user:7");   // User | null
 const gone = await c.del("user:7");      // boolean
 
 // any mix of ops in one round trip, answered in order and typed by position
-const [user, , hits, dropped] = await c.batch([
+const [user, , , hits, dropped] = await c.batch([
   op.get<User>("user:7"),                // User | null
   op.set("seen:7", Date.now()),          // undefined
+  op.set("lock:7", 1, 10_000),           // undefined; with a TTL
   op.get<number>("hits:7"),              // number | null
   op.del("tmp:7"),                       // boolean
 ]);

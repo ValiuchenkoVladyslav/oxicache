@@ -132,6 +132,8 @@ async fn bench_runs() {
             "0.5",
             "--seconds",
             "1",
+            "--ttl",
+            "30s",
         ],
         &[],
     )
@@ -175,4 +177,27 @@ async fn tls_ca_connects_over_tls() {
         "{}",
         text(&out).1
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn set_takes_a_ttl() {
+    let server = start(b"t").await;
+    let addr = server.local_addr().to_string();
+    let env = [("OXICACHE_TOKEN", "t")];
+    let out = cli(&["--addr", &addr, "set", "--ttl", "200ms", "a", "1"], &env).await;
+    assert!(out.status.success(), "{}", text(&out).1);
+    let out = cli(
+        &["--addr", &addr, "set", "--ttl", "1h", "b", "2", "c", "3"],
+        &env,
+    )
+    .await;
+    assert!(out.status.success(), "{}", text(&out).1);
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let out = cli(&["--addr", &addr, "get", "a", "b", "c"], &env).await;
+    assert_eq!(text(&out).0, "a: (nil)\nb: 2\nc: 3\n");
+    for bad in ["0", "5x", "s", "1y"] {
+        let out = cli(&["--addr", &addr, "set", "--ttl", bad, "k", "v"], &env).await;
+        assert!(!out.status.success(), "--ttl {bad}");
+        assert!(text(&out).1.contains("--ttl"), "{}", text(&out).1);
+    }
 }

@@ -11,12 +11,14 @@
 //! c.set("user:7", &user).await?;
 //! let user = c.get::<User>("user:7").await?;          // Option<User>
 //! let gone = c.del("user:7").await?;                  // bool
+//! c.set_ex("session:9", &token, Duration::from_secs(1800)).await?; // gone in 30 min
 //!
 //! // Any number of gets, sets and dels in one round trip, answered in order.
 //! let mut b = Batch::new();
 //! let user = b.get::<User>("user:7");
 //! let hits = b.get::<u64>("hits:7");
 //! b.set("seen:7", true)?;
+//! b.set_ex("lock:7", 1, Duration::from_millis(500))?;
 //! let out = c.batch(b).await?;
 //! let (user, hits) = (out.get(user)?, out.get(hits)?);  // Option<User>, Option<u64>
 //! ```
@@ -33,8 +35,12 @@
 //!
 //! A lost connection — closed by the server (idle timeout, restart) or the
 //! network — is reconnected lazily by the next call, which re-authenticates
-//! and re-issues the calls that were in flight once (every op is
-//! idempotent). Failed attempts back off from 100 ms to 5 s. A refused token
+//! and re-issues the calls that were in flight once: every call it had not
+//! yet written, and the reads (get, ping) it had. A set, del or batch that
+//! may have reached the server fails with [`Error::Closed`] instead, since
+//! repeating it could change its answer (a del that removed the key would
+//! report it absent) or undo a newer write. Failed attempts back off from
+//! 100 ms to 5 s. A refused token
 //! or a server that does not speak the protocol is permanent: the client is
 //! dead and every call fails with that error. Status, encoding and decoding
 //! errors are the call's alone; the connection stays.
@@ -92,6 +98,10 @@ pub enum Error {
     Decode(#[from] wire::DecodeError),
     #[error("response of {0} bytes exceeds the client limit of {MAX_FRAME}")]
     ResponseTooLarge(usize),
+    /// Refused before sending: the server would refuse it and close the
+    /// connection, failing every other call on it.
+    #[error("request of {0} bytes exceeds the limit of {MAX_FRAME}")]
+    RequestTooLarge(usize),
     #[error("serialize: {0}")]
     Serialize(#[from] rmp_serde::encode::Error),
     #[error("deserialize: {0}")]
@@ -122,6 +132,9 @@ const BACKOFF_MAX: Duration = Duration::from_secs(5);
 /// A response as the reader hands it over: `Ok` and `NotFound` with their
 /// body, any other status already turned into the error it means.
 type Answer = oneshot::Sender<Result<(Status, Bytes)>>;
+
+/// A request the connection lost before writing it.
+struct Unsent;
 type Request = (Op, Bytes, Answer);
 
 /// How to speak TLS to the server: what its certificate must chain to
@@ -367,12 +380,23 @@ impl Conn {
     /// Queue one request and wait for its reply. `Closed` means this
     /// connection is gone, nothing else does.
     async fn send(&self, op: Op, body: Bytes) -> Result<(Status, Bytes)> {
+        self.try_send(op, body).await.unwrap_or(Err(Error::Closed))
+    }
+
+    /// [`send`](Self::send), telling a request that never reached the
+    /// socket (`Unsent`, so re-issuing it cannot apply it twice) from one
+    /// that may have (`Closed`).
+    async fn try_send(
+        &self,
+        op: Op,
+        body: Bytes,
+    ) -> std::result::Result<Result<(Status, Bytes)>, Unsent> {
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send((op, body, reply))
-            .await
-            .map_err(|_| Error::Closed)?;
-        rx.await.map_err(|_| Error::Closed)?
+        self.tx.send((op, body, reply)).await.map_err(|_| Unsent)?;
+        // The reader answers every request handed to the socket, `Closed`
+        // if the connection went first; a reply dropped unanswered was still
+        // queued in the writer.
+        rx.await.map_err(|_| Unsent)
     }
 
     /// Why this connection ended, if it has; `None` while it is live.
@@ -613,9 +637,15 @@ impl Client {
         self.inner.reconnects.load(Ordering::Relaxed)
     }
 
-    /// One request, re-issued once if the connection it was on is lost;
-    /// `body` is a refcounted `Bytes`, so keeping it for that is free.
+    /// One request, re-issued once if the connection it was on is lost —
+    /// if it was never written, or is a read: a write or delete that may
+    /// have reached the server is not repeated, so its answer is never one
+    /// that its own first copy caused. `body` is a refcounted `Bytes`, so
+    /// keeping it for that is free.
     async fn call(&self, op: Op, body: Bytes) -> Result<(Status, Bytes)> {
+        if body.len() > MAX_FRAME {
+            return Err(Error::RequestTooLarge(body.len()));
+        }
         let inner = &self.inner;
         let mut conn = match inner.current()? {
             Some(conn) => conn,
@@ -623,8 +653,12 @@ impl Client {
         };
         let mut retried = false;
         loop {
-            match conn.send(op, body.clone()).await {
-                Err(Error::Closed) if !retried => {
+            let (res, repeatable) = match conn.try_send(op, body.clone()).await {
+                Ok(res) => (res, matches!(op, Op::Get | Op::Ping)),
+                Err(Unsent) => (Err(Error::Closed), true),
+            };
+            match res {
+                Err(Error::Closed) if repeatable && !retried => {
                     conn = inner.recover(Some(&conn)).await?;
                     retried = true;
                 }
@@ -647,15 +681,40 @@ impl Client {
         Option::<V>::reply(status, body)
     }
 
-    /// Store `value` under `key`, replacing what was there.
+    /// Store `value` under `key`, replacing what was there, with no expiry.
     pub async fn set<V: Serialize>(&self, key: impl AsRef<[u8]>, value: V) -> Result<()> {
-        let key = key.as_ref();
-        // The value is serialised straight into the request body; no
-        // intermediate buffer.
-        let mut body = BytesMut::with_capacity(wire::set_size(key, &[]));
-        wire::put_set_key(&mut body, key);
+        self.store(key.as_ref(), None, value).await
+    }
+
+    /// Store `value` under `key`, replacing what was there, for `ttl`: after
+    /// that the key reads as missing. The server keeps time to the
+    /// millisecond; a `ttl` is rounded up to whole milliseconds, and at
+    /// least one.
+    pub async fn set_ex<V: Serialize>(
+        &self,
+        key: impl AsRef<[u8]>,
+        value: V,
+        ttl: Duration,
+    ) -> Result<()> {
+        self.store(key.as_ref(), Some(ttl_ms(ttl)), value).await
+    }
+
+    /// A SET, or with `ttl_ms` a SETEX. The value is serialised straight
+    /// into the request body; no intermediate buffer.
+    async fn store<V: Serialize>(&self, key: &[u8], ttl_ms: Option<u64>, value: V) -> Result<()> {
+        let mut body = BytesMut::with_capacity(wire::set_ex_size(key, &[]));
+        let op = match ttl_ms {
+            Some(ttl) => {
+                wire::put_set_ex_key(&mut body, key, ttl);
+                Op::SetEx
+            }
+            None => {
+                wire::put_set_key(&mut body, key);
+                Op::Set
+            }
+        };
         rmp_serde::encode::write_named(&mut (&mut body).writer(), &value)?;
-        self.call(Op::Set, body.freeze()).await?;
+        self.call(op, body.freeze()).await?;
         Ok(())
     }
 
@@ -752,11 +811,34 @@ impl Batch {
         Ok(self.slot())
     }
 
+    /// Store `value` under `key` for `ttl`, as [`Client::set_ex`] does;
+    /// encoding happens now, as for [`set`](Self::set).
+    pub fn set_ex<V: Serialize>(
+        &mut self,
+        key: impl AsRef<[u8]>,
+        value: V,
+        ttl: Duration,
+    ) -> Result<Slot<()>> {
+        self.enc
+            .set_ex_with(key.as_ref(), Some(ttl_ms(ttl)), |out| {
+                rmp_serde::encode::write_named(&mut out.writer(), &value)
+            })?;
+        Ok(self.slot())
+    }
+
     /// Remove `key`.
     pub fn del(&mut self, key: impl AsRef<[u8]>) -> Slot<bool> {
         self.enc.del(key.as_ref());
         self.slot()
     }
+}
+
+/// A TTL as the wire carries it: whole milliseconds, rounded up, at least
+/// one — zero on the wire means no expiry, which a TTL never asks for.
+fn ttl_ms(ttl: Duration) -> u64 {
+    u64::try_from(ttl.as_nanos().div_ceil(1_000_000))
+        .unwrap_or(u64::MAX)
+        .max(1)
 }
 
 /// One item's place in a [`Batch`], typed by what it answers with.
@@ -1016,4 +1098,11 @@ async fn read_loop<R: AsyncRead + Unpin>(
         Lost::Fatal(f) => tracing::error!(error = %f.error(), "connection dead"),
     }
     let _ = lost.set(why);
+    // Answer every request the writer handed to the socket, so its caller
+    // knows it may have been applied. Closing first means the writer queues
+    // nothing more: what it still holds is dropped unwritten.
+    pending.close();
+    while let Ok(reply) = pending.try_recv() {
+        let _ = reply.send(Err(Error::Closed));
+    }
 }

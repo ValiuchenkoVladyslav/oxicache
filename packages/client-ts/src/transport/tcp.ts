@@ -8,8 +8,12 @@
  *
  * A lost connection — closed by the server (idle timeout, restart) or the
  * network — is reconnected lazily by the next call, which re-authenticates
- * and re-issues the calls that were in flight once (every op is
- * idempotent). Failed attempts back off from `BACKOFF_MIN_MS` to
+ * and re-issues the calls that were in flight once: every call it had not
+ * yet written, and the reads (get, ping) it had. A set, del or batch that
+ * may have reached the server rejects with `ClosedError` instead, since
+ * repeating it could change its answer (a del that removed the key would
+ * report it absent) or undo a newer write. Failed attempts back off from
+ * `BACKOFF_MIN_MS` to
  * `BACKOFF_MAX_MS`. A refused token or a server that does not speak the
  * protocol is permanent: the transport is dead and every call rejects with
  * that error, as does `close()`. Status and encoding errors are the call's
@@ -307,12 +311,14 @@ class Link {
     this.lost = new ClosedError(err);
     clearTimeout(this.keepalive);
     this.keepalive = undefined;
+    const waiting = this.pending.slice(this.head);
+    // The outbox holds the newest calls' frames, never written.
+    const written = waiting.length - this.outbox.length;
     this.outbox = [];
     this.outboxBytes = 0;
-    const waiting = this.pending.slice(this.head);
     this.pending.length = 0;
     this.head = 0;
-    this.owner.onLost(this, this.lost, waiting);
+    this.owner.onLost(this, this.lost, waiting, written);
   }
 }
 
@@ -396,11 +402,19 @@ export class TcpTransport implements Transport {
   /**
    * A link is gone. The calls it was carrying are re-issued if they still
    * may be — on the next link, once it exists — and rejected otherwise.
+   * The first `written` of them may have reached the server, so of those
+   * only reads are repeated.
    */
-  onLost(link: Link, err: ClosedError, waiting: Pending[]): void {
+  onLost(
+    link: Link,
+    err: ClosedError,
+    waiting: Pending[],
+    written: number,
+  ): void {
     if (link === this.link) this.link = null;
-    for (const p of waiting) {
-      if (p.retry) {
+    for (const [i, p] of waiting.entries()) {
+      const op = p.frame[0];
+      if (p.retry && (i >= written || op === Op.Get || op === Op.Ping)) {
         p.retry = false;
         this.enqueue(p);
       } else {

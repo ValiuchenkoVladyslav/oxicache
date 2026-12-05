@@ -11,9 +11,11 @@
 //! op 5 PING  (ignored)                    -> Ok
 //! op 6 BATCH u32 count, count × (u8 op, u32 len, body)
 //!            -> Ok, u32 count, count × (u8 status, u32 len, body)
+//! op 7 SETEX u64 ttl_ms, u32 klen, key, value -> Ok | TooLarge
 //! ```
 //!
-//! A batch carries GET, SET and DEL items (at most [`MAX_ITEMS`]) and
+//! SETEX is SET with a time to live in milliseconds; 0 is none. A batch
+//! carries GET, SET, SETEX and DEL items (at most [`MAX_ITEMS`]) and
 //! answers each exactly as the standalone op would, in order; a malformed
 //! envelope is `BadRequest` for the whole frame, a bad item is its own
 //! status. Error bodies are UTF-8 messages.
@@ -37,6 +39,8 @@ pub enum Op {
     Auth = 4,
     Ping = 5,
     Batch = 6,
+    /// SET with a time to live.
+    SetEx = 7,
 }
 
 impl Op {
@@ -48,6 +52,7 @@ impl Op {
             4 => Self::Auth,
             5 => Self::Ping,
             6 => Self::Batch,
+            7 => Self::SetEx,
             _ => return None,
         })
     }
@@ -110,6 +115,7 @@ pub enum DecodeError {
 type Result<T> = std::result::Result<T, DecodeError>;
 
 const U32: usize = 4;
+const U64: usize = 8;
 
 /// Largest frame body either side accepts.
 pub const MAX_FRAME: usize = 64 << 20;
@@ -172,6 +178,53 @@ pub fn set_body(body: &[u8]) -> Result<(&[u8], &[u8])> {
     split_len(rest, klen)
 }
 
+/// Size of a SETEX body for `key` and `value`.
+#[inline]
+pub fn set_ex_size(key: &[u8], value: &[u8]) -> usize {
+    U64 + set_size(key, value)
+}
+
+/// Append the `u64 ttl_ms, u32 klen, key` prefix of a SETEX body; the value
+/// follows it.
+#[inline]
+pub fn put_set_ex_key(out: &mut BytesMut, key: &[u8], ttl_ms: u64) {
+    out.put_u64_le(ttl_ms);
+    put_set_key(out, key);
+}
+
+/// A SETEX body.
+pub fn encode_set_ex(key: &[u8], value: &[u8], ttl_ms: u64) -> Bytes {
+    let mut out = BytesMut::with_capacity(set_ex_size(key, value));
+    put_set_ex_key(&mut out, key, ttl_ms);
+    out.put_slice(value);
+    out.freeze()
+}
+
+/// The TTL in milliseconds, key and value of a SETEX body.
+#[inline]
+pub fn set_ex_body(body: &[u8]) -> Result<(u64, &[u8], &[u8])> {
+    let Some((ttl, rest)) = body.split_first_chunk::<U64>() else {
+        return Err(DecodeError::Truncated {
+            needed: U64 - body.len(),
+        });
+    };
+    let (key, value) = set_body(rest)?;
+    Ok((u64::from_le_bytes(*ttl), key, value))
+}
+
+/// The key, value and TTL (0 for none) of a SET or SETEX body, by its op
+/// byte: SETEX if it is [`Op::SetEx`], SET otherwise.
+#[inline]
+pub fn any_set_body(op: u8, body: &[u8]) -> Result<(&[u8], &[u8], u64)> {
+    if op == Op::SetEx as u8 {
+        let (ttl, k, v) = set_ex_body(body)?;
+        Ok((k, v, ttl))
+    } else {
+        let (k, v) = set_body(body)?;
+        Ok((k, v, 0))
+    }
+}
+
 /// Builds a BATCH body: items in the order they are added.
 pub struct BatchEncoder {
     out: BytesMut,
@@ -231,9 +284,28 @@ impl BatchEncoder {
         key: &[u8],
         value: impl FnOnce(&mut BytesMut) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
+        self.set_ex_with(key, None, value)
+    }
+
+    /// [`set_with`](Self::set_with) with a TTL: a SETEX item when `ttl_ms`
+    /// is `Some`, a SET item when it is `None`.
+    pub fn set_ex_with<E>(
+        &mut self,
+        key: &[u8],
+        ttl_ms: Option<u64>,
+        value: impl FnOnce(&mut BytesMut) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
         let at = self.out.len();
-        self.item(Op::Set, 0);
-        put_set_key(&mut self.out, key);
+        match ttl_ms {
+            Some(ttl) => {
+                self.item(Op::SetEx, 0);
+                put_set_ex_key(&mut self.out, key, ttl);
+            }
+            None => {
+                self.item(Op::Set, 0);
+                put_set_key(&mut self.out, key);
+            }
+        }
         if let Err(e) = value(&mut self.out) {
             self.out.truncate(at);
             self.count -= 1;
@@ -369,13 +441,46 @@ mod tests {
     }
 
     #[test]
+    fn set_ex_body_roundtrip() {
+        let b = encode_set_ex(b"key", b"value", 0x0102_0304_0506_0708);
+        assert_eq!(b.len(), set_ex_size(b"key", b"value"));
+        assert_eq!(&b[..8], &0x0102_0304_0506_0708u64.to_le_bytes());
+        assert_eq!(&b[8..], &encode_set(b"key", b"value")[..]);
+        assert_eq!(
+            set_ex_body(&b).unwrap(),
+            (0x0102_0304_0506_0708, &b"key"[..], &b"value"[..])
+        );
+        assert_eq!(
+            any_set_body(Op::SetEx as u8, &b).unwrap(),
+            (&b"key"[..], &b"value"[..], 0x0102_0304_0506_0708)
+        );
+        assert_eq!(
+            any_set_body(Op::Set as u8, &encode_set(b"k", b"v")).unwrap(),
+            (&b"k"[..], &b"v"[..], 0)
+        );
+        assert!(matches!(
+            set_ex_body(&[1, 2, 3]),
+            Err(DecodeError::Truncated { needed: 5 })
+        ));
+        assert!(matches!(
+            set_ex_body(&[0; 10]),
+            Err(DecodeError::Truncated { needed: 2 })
+        ));
+    }
+
+    #[test]
     fn batch_roundtrip() {
         let mut b = BatchEncoder::new();
         assert!(b.is_empty());
         b.get(b"a");
         b.set(b"k", b"v");
+        b.set_ex_with(b"t", Some(1500), |out| {
+            out.put_slice(b"w");
+            Ok::<_, ()>(())
+        })
+        .unwrap();
         b.del(b"");
-        assert_eq!(b.len(), 3);
+        assert_eq!(b.len(), 4);
         let body = b.finish();
         let items: Vec<_> = frames(&body).unwrap().collect();
         assert_eq!(
@@ -383,6 +488,7 @@ mod tests {
             vec![
                 (Op::Get as u8, &b"a"[..]),
                 (Op::Set as u8, &encode_set(b"k", b"v")[..]),
+                (Op::SetEx as u8, &encode_set_ex(b"t", b"w", 1500)[..]),
                 (Op::Del as u8, &b""[..]),
             ]
         );
@@ -427,7 +533,13 @@ mod tests {
         assert_eq!(b.len(), 2);
         // A failed item leaves no trace.
         assert_eq!(b.set_with(b"bad", |_| Err("no")), Err("no"));
+        assert_eq!(b.set_ex_with(b"bad", Some(9), |_| Err("no")), Err("no"));
         assert_eq!(b.len(), 2);
+        b.set_ex_with(b"t", Some(250), |out| {
+            out.put_slice(b"ttl");
+            Ok::<_, ()>(())
+        })
+        .unwrap();
         b.del(b"z");
         let body = b.finish();
         let items: Vec<_> = frames(&body).unwrap().collect();
@@ -436,6 +548,7 @@ mod tests {
             vec![
                 (Op::Get as u8, &b"a"[..]),
                 (Op::Set as u8, &encode_set(b"k", b"value")[..]),
+                (Op::SetEx as u8, &encode_set_ex(b"t", b"ttl", 250)[..]),
                 (Op::Del as u8, &b"z"[..]),
             ]
         );
@@ -494,6 +607,7 @@ mod tests {
         assert_eq!(Status::from_u8(5), Some(Status::NotFound));
         assert_eq!(Status::from_u8(6), None);
         assert_eq!(Op::from_u8(6), Some(Op::Batch));
-        assert_eq!(Op::from_u8(7), None);
+        assert_eq!(Op::from_u8(7), Some(Op::SetEx));
+        assert_eq!(Op::from_u8(8), None);
     }
 }

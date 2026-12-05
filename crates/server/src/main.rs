@@ -77,7 +77,8 @@ impl Config {
     fn env<T>(name: &str, default: Option<&str>, parse: impl Fn(&str) -> Result<T>) -> Result<T> {
         match std::env::var(name) {
             Ok(v) => parse(&v).map_err(|e| format!("{name}: {e}").into()),
-            Err(_) => match default {
+            Err(std::env::VarError::NotUnicode(_)) => Err(format!("{name}: must be UTF-8").into()),
+            Err(std::env::VarError::NotPresent) => match default {
                 Some(d) => parse(d),
                 None => Err(format!("{name} is required and must not be empty").into()),
             },
@@ -134,6 +135,8 @@ async fn main() -> Result<()> {
     // One shard per CPU, so writers on different cores rarely share a lock.
     let shards = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
     let cache = Arc::new(Cache::new(args.capacity, shards));
+    // Reclaims expired entries nobody reads; idle unless TTLs are used.
+    oxicache_server::cache::spawn_crawler(&cache);
     // One `Options` for both listeners, so they share one connection budget.
     let opts = Options::new(args.token)
         .idle_timeout(Some(Duration::from_secs(args.idle_timeout.get())))

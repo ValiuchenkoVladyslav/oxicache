@@ -10,6 +10,7 @@
  *   PING(5)  (body ignored)       -> Ok
  *   BATCH(6) u32 count, count × (u8 op, u32 len, body)
  *            -> Ok, u32 count, count × (u8 status, u32 len, body)
+ *   SETEX(7) u64 ttl_ms, u32 klen, key, value -> Ok   (SET that expires)
  */
 
 export const HEADER_LEN = 5;
@@ -26,6 +27,8 @@ export enum Op {
   /** Keeps a quiet connection open; the server ignores the body. */
   Ping = 5,
   Batch = 6,
+  /** SET with a time to live in milliseconds. */
+  SetEx = 7,
 }
 
 export enum Status {
@@ -61,6 +64,28 @@ export class DecodeError extends Error {
 }
 
 const U32 = 4;
+const U64 = 8;
+
+/**
+ * A caller's TTL in whole milliseconds as the wire carries it: absent
+ * (`undefined`, or `null` from untyped callers) is none, 0 on the wire;
+ * any number, 0 included, is rounded up to at least 1, because on the wire 0
+ * means "never expires" and a TTL that counted down to 0 must not. Throws
+ * RangeError for a negative, non-finite or unsafe-integer TTL.
+ */
+export function ttlMs(ttl: number | undefined): number {
+  if (ttl == null) return 0;
+  if (!(ttl >= 0 && ttl <= Number.MAX_SAFE_INTEGER)) {
+    throw new RangeError(`ttl must be a number of milliseconds, got ${ttl}`);
+  }
+  return Math.max(1, Math.ceil(ttl));
+}
+
+/** Store `n` (a safe integer) as a little-endian u64 at `pos`. */
+function storeU64(b: Uint8Array, pos: number, n: number): void {
+  storeU32(b, pos, n >>> 0);
+  storeU32(b, pos + U32, Math.floor(n / 0x1_0000_0000));
+}
 
 function storeU32(b: Uint8Array, pos: number, n: number): void {
   b[pos] = n & 0xff;
@@ -135,9 +160,22 @@ function checkCount(n: number): void {
   }
 }
 
+/**
+ * Refuse a request body the server would refuse (and close the connection
+ * over) before building it: the client side of `MAX_FRAME`.
+ */
+function checkBody(len: number): void {
+  if (len > MAX_FRAME) {
+    throw new RangeError(
+      `request of ${len} bytes exceeds the limit of ${MAX_FRAME}`,
+    );
+  }
+}
+
 /** A GET or DEL frame: the body is the key. */
 function keyFrame(op: Op, key: Bin): Uint8Array {
   const k = scratchKey(key);
+  checkBody(k.length);
   const f = new Uint8Array(HEADER_LEN + k.length);
   f[0] = op;
   storeU32(f, 1, k.length);
@@ -155,22 +193,43 @@ export function encodeDelFrame(key: Bin): Uint8Array {
   return keyFrame(Op.Del, key);
 }
 
-/** `SET u32 klen, key, value`. */
-export function encodeSetFrame(key: Bin, value: Uint8Array): Uint8Array {
+/**
+ * `SET u32 klen, key, value`, or with a `ttl` in whole milliseconds (see
+ * {@link ttlMs}) above 0, `SETEX u64 ttl, u32 klen, key, value`.
+ */
+export function encodeSetFrame(
+  key: Bin,
+  value: Uint8Array,
+  ttl = 0,
+): Uint8Array {
   const k = scratchKey(key);
-  const f = new Uint8Array(HEADER_LEN + U32 + k.length + value.length);
-  f[0] = Op.Set;
-  storeU32(f, 1, U32 + k.length + value.length);
-  storeU32(f, HEADER_LEN, k.length);
-  f.set(k, HEADER_LEN + U32);
-  f.set(value, HEADER_LEN + U32 + k.length);
+  const t = ttl > 0 ? U64 : 0;
+  const len = t + U32 + k.length + value.length;
+  checkBody(len);
+  const f = new Uint8Array(HEADER_LEN + len);
+  f[0] = t ? Op.SetEx : Op.Set;
+  storeU32(f, 1, len);
+  // Rounded up here too: a fraction of a millisecond sent as 0 would mean
+  // "never expires".
+  if (t) storeU64(f, HEADER_LEN, Math.ceil(ttl));
+  storeU32(f, HEADER_LEN + t, k.length);
+  f.set(k, HEADER_LEN + t + U32);
+  f.set(value, HEADER_LEN + t + U32 + k.length);
   return f;
 }
 
-/** One request of a batch, ready to encode. */
+/**
+ * One request of a batch, ready to encode. A SET with a `ttl` above 0 (whole
+ * milliseconds) goes out as a SETEX.
+ */
 export type BatchItem =
   | { readonly op: Op.Get | Op.Del; readonly key: Bin }
-  | { readonly op: Op.Set; readonly key: Bin; readonly value: Uint8Array };
+  | {
+      readonly op: Op.Set;
+      readonly key: Bin;
+      readonly value: Uint8Array;
+      readonly ttl?: number;
+    };
 
 /**
  * A BATCH frame: `u32 count, count × (u8 op, u32 len, body)`, each body
@@ -190,7 +249,7 @@ export function encodeBatchFrame(items: readonly BatchItem[]): Uint8Array {
     const k = item.key;
     // Three bytes per UTF-16 code unit bounds any string's UTF-8 form.
     bound += HEADER_LEN + (typeof k === "string" ? k.length * 3 : k.length);
-    if (item.op === Op.Set) bound += U32 + item.value.length;
+    if (item.op === Op.Set) bound += U64 + U32 + item.value.length;
   }
   const f = new Uint8Array(bound);
   f[0] = Op.Batch;
@@ -199,8 +258,10 @@ export function encodeBatchFrame(items: readonly BatchItem[]): Uint8Array {
   for (let i = 0; i < items.length; i++) {
     // biome-ignore lint/style/noNonNullAssertion: same bounds as the sizing pass
     const item = items[i]!;
-    f[pos] = item.op;
-    const at = pos + HEADER_LEN + (item.op === Op.Set ? U32 : 0);
+    const ttl = item.op === Op.Set ? (item.ttl ?? 0) : 0;
+    const t = ttl > 0 ? U64 : 0;
+    f[pos] = t ? Op.SetEx : item.op;
+    const at = pos + HEADER_LEN + t + (item.op === Op.Set ? U32 : 0);
     const k = item.key;
     let klen: number;
     if (typeof k === "string") {
@@ -210,8 +271,9 @@ export function encodeBatchFrame(items: readonly BatchItem[]): Uint8Array {
       klen = k.length;
     }
     if (item.op === Op.Set) {
-      storeU32(f, pos + 1, U32 + klen + item.value.length);
-      storeU32(f, pos + HEADER_LEN, klen);
+      storeU32(f, pos + 1, t + U32 + klen + item.value.length);
+      if (t) storeU64(f, pos + HEADER_LEN, Math.ceil(ttl));
+      storeU32(f, pos + HEADER_LEN + t, klen);
       f.set(item.value, at + klen);
       pos = at + klen + item.value.length;
     } else {
@@ -219,6 +281,7 @@ export function encodeBatchFrame(items: readonly BatchItem[]): Uint8Array {
       pos = at + klen;
     }
   }
+  checkBody(pos - HEADER_LEN);
   storeU32(f, 1, pos - HEADER_LEN);
   return f.subarray(0, pos);
 }
@@ -232,6 +295,7 @@ export function encodeBatchOf(items: readonly Uint8Array[]): Uint8Array {
   checkCount(items.length);
   let size = HEADER_LEN + U32;
   for (const item of items) size += item.length;
+  checkBody(size - HEADER_LEN);
   const f = new Uint8Array(size);
   f[0] = Op.Batch;
   storeU32(f, 1, size - HEADER_LEN);
@@ -388,11 +452,11 @@ export class FrameReader {
   /** Body length of the frame header at `s`; the caller checked the bound. */
   private frameLen(b: Uint8Array, s: number): number {
     // biome-ignore-start lint/style/noNonNullAssertion: s + 4 is within the buffer
+    // `>>> 0` last: `|` yields a signed int32, so a length of 2^31 or more
+    // would otherwise come out negative and pass the bound below.
     const len =
-      b[s + 1]! |
-      (b[s + 2]! << 8) |
-      (b[s + 3]! << 16) |
-      ((b[s + 4]! << 24) >>> 0);
+      (b[s + 1]! | (b[s + 2]! << 8) | (b[s + 3]! << 16) | (b[s + 4]! << 24)) >>>
+      0;
     // biome-ignore-end lint/style/noNonNullAssertion: end of the header read
     if (len > this.maxFrame) {
       throw new DecodeError(

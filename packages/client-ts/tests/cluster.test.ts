@@ -45,6 +45,8 @@ const NOT_NEGATIVE = /failover.retryMs/;
  */
 class Fake implements Transport {
   readonly store = new Map<string, Uint8Array>();
+  /** The TTL each key was last written with; 0 for none. */
+  readonly ttls = new Map<string, number>();
   /** Requests answered, so a test can see which server a call reached. */
   seen = 0;
   /** While set, every request fails with it. */
@@ -83,12 +85,14 @@ class Fake implements Transport {
     return Promise.resolve(this.item(op, body));
   }
 
-  /** One GET, SET or DEL, answered the way the protocol says. */
+  /** One GET, SET, SETEX or DEL, answered the way the protocol says. */
   private item(op: number, body: Uint8Array): Reply {
-    if (op === Op.Set) {
+    if (op === Op.Set || op === Op.SetEx) {
       const r = new Reader(body);
+      const ttl = op === Op.SetEx ? r.u32() + r.u32() * 2 ** 32 : 0;
       const key = utf8.decode(r.blob());
       this.store.set(key, body.subarray(r.pos));
+      this.ttls.set(key, ttl);
       return { status: Status.Ok, body: EMPTY };
     }
     const key = utf8.decode(body);
@@ -346,6 +350,24 @@ describe("batches", () => {
     expect(results[keys.length + 3]).toBeUndefined();
     expect(await c.get(must(keys[7]))).toBeNull();
     expect(await c.get<string>("fresh")).toBe("v");
+  });
+
+  test("a set with a ttl goes to its key's server, alone and in a batch", async () => {
+    const { fakes: servers, nodes } = fakes(3);
+    const t = await cluster({ nodes });
+    const c = await Client.connect(t);
+    const keys = Array.from({ length: 30 }, (_, i) => `ttl:${i}`);
+    await c.batch(keys.map((k, i) => op.set(k, i, 1000 + i)));
+    await c.set("single", 1, 2 ** 33);
+    for (const [i, key] of [...keys, "single"].entries()) {
+      const owner = nodes.findIndex((n) => n.name === t.nodeFor(key));
+      const holders = servers.filter((s) => s.store.has(key));
+      expect(holders).toEqual([must(servers[owner])]);
+      expect(must(servers[owner]).ttls.get(key)).toBe(
+        key === "single" ? 2 ** 33 : 1000 + i,
+      );
+    }
+    expect(await c.get<number>("ttl:3")).toBe(3);
   });
 
   test("a batch of one server's keys is one request to that server", async () => {

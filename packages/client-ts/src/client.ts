@@ -23,6 +23,7 @@ import {
   Op,
   Reader,
   Status,
+  ttlMs,
 } from "./wire.js";
 
 /** A GET in a batch, as the transport sees it. */
@@ -42,6 +43,11 @@ export interface SetOp {
   readonly op: Op.Set;
   readonly key: Bin;
   readonly value: Uint8Array;
+  /**
+   * Whole milliseconds to live as sent, 0 for never. `op.set` puts 0 here
+   * only for an absent TTL: a TTL of 0 it was given becomes 1.
+   */
+  readonly ttl?: number;
 }
 
 /** A DEL in a batch. */
@@ -82,8 +88,10 @@ export const op = {
   get<T = Value>(key: Bin): GetOp<T> {
     return { op: Op.Get, key };
   },
-  set<V>(key: Bin, value: V & Encodable<V>): SetOp {
-    return { op: Op.Set, key, value: encodeValue(value) };
+  /** `ttl` as in {@link Client.set}. */
+  set<V>(key: Bin, value: V & Encodable<V>, ttl?: number): SetOp {
+    // One object shape with or without a TTL, so batches stay monomorphic.
+    return { op: Op.Set, key, value: encodeValue(value), ttl: ttlMs(ttl) };
   },
   del(key: Bin): DelOp {
     return { op: Op.Del, key };
@@ -114,9 +122,16 @@ export class Client {
     return r.status === Status.NotFound ? null : decodeValue<T>(r.body);
   }
 
-  /** Store `value` under `key`, replacing whatever was there. */
-  async set<V>(key: Bin, value: V & Encodable<V>): Promise<void> {
-    await this.transport.request(encodeSetFrame(key, encodeValue(value)));
+  /**
+   * Store `value` under `key`, replacing whatever was there. With `ttl`,
+   * the entry expires and reads as missing after that many milliseconds
+   * (rounded up to a whole millisecond, at least one); without it, it never
+   * does. A negative or non-finite `ttl` throws a `RangeError`.
+   */
+  async set<V>(key: Bin, value: V & Encodable<V>, ttl?: number): Promise<void> {
+    await this.transport.request(
+      encodeSetFrame(key, encodeValue(value), ttlMs(ttl)),
+    );
   }
 
   /** Remove `key`; whether it existed. */

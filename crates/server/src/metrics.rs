@@ -78,6 +78,12 @@ impl Metrics {
             s.evictions,
         );
         metric(
+            "oxicache_expired_total",
+            "counter",
+            "Entries reclaimed because their TTL ran out",
+            s.expired,
+        );
+        metric(
             "oxicache_set_too_large_total",
             "counter",
             "SET requests refused because the entry exceeds the per-shard capacity",

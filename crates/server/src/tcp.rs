@@ -501,20 +501,24 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 }
             }
         };
-        if close {
-            out.flush(&mut s).await?;
-            return Ok(false);
-        }
         // Until AUTH the deadline is fixed; after it the idle clock restarts
         // at every wait, so a peer only has to move something within each
         // `idle` window, not finish a request. The flush is under the same
         // clock: a peer that stops reading would otherwise park this task
-        // (and its connection slot) forever.
+        // (and its connection slot) forever. An idle timeout too large to
+        // add to the clock is none.
         let deadline = if authed {
-            idle.map(|d| Instant::now() + d)
+            idle.and_then(|d| Instant::now().checked_add(d))
         } else {
             Some(auth_deadline)
         };
+        if close {
+            // The last reply before closing is bounded too, without an idle
+            // timeout by the auth one: the connection is going either way.
+            let deadline = deadline.or_else(|| Instant::now().checked_add(AUTH_TIMEOUT));
+            by(deadline, out.flush(&mut s)).await?;
+            return Ok(false);
+        }
         let Some(()) = by(deadline, out.flush(&mut s)).await? else {
             return Ok(true);
         };
@@ -570,10 +574,10 @@ pub fn dispatch(
             Some(e) => value(&e, out),
             None => out.header(Status::NotFound as u8, 0),
         },
-        Some(Op::Set) => match wire::set_body(body) {
+        Some(Op::Set | Op::SetEx) => match wire::any_set_body(op, body) {
             // The cache copies key and value into its own allocation, so the
             // request body is released as soon as this returns.
-            Ok((k, v)) => match cache.set(k, v) {
+            Ok((k, v, ttl)) => match cache.set_ex(k, v, ttl) {
                 Ok(()) => out.header(Status::Ok as u8, 0),
                 Err(e) => {
                     metrics.set_too_large.fetch_add(1, Ordering::Relaxed);
@@ -631,7 +635,7 @@ fn batch(body: &[u8], cache: &Cache, metrics: &Metrics, out: &mut FrameWriter) {
     // gives it an exact length; the unknown-length iterators used before
     // made the cache's own scratch grow from a size hint of 1.
     let mut keys: Vec<&[u8]> = Vec::new();
-    let mut entries: Vec<(&[u8], &[u8])> = Vec::new();
+    let mut entries: Vec<(&[u8], &[u8], u64)> = Vec::new();
     let mut items = items.peekable();
     while let Some((op, b)) = items.next() {
         match Op::from_u8(op) {
@@ -651,24 +655,23 @@ fn batch(body: &[u8], cache: &Cache, metrics: &Metrics, out: &mut FrameWriter) {
                     }
                 });
             }
-            Some(Op::Set) => {
-                // A run ends at the first item that does not parse; that
-                // one is refused on its own and the next run starts after it.
+            Some(Op::Set | Op::SetEx) => {
+                // SETs and SETEXs form one run. A run ends at the first item
+                // that does not parse; that one is refused on its own and
+                // the next run starts after it.
                 entries.clear();
                 entries.reserve(items.len() + 1);
                 let mut bad = None;
-                match wire::set_body(b) {
-                    Ok(kv) => entries.push(kv),
-                    Err(e) => bad = Some(e),
-                }
-                while bad.is_none() {
-                    let Some((_, b)) = items.next_if(|(o, _)| *o == op) else {
-                        break;
-                    };
-                    match wire::set_body(b) {
+                let mut item = Some((op, b));
+                while let Some((o, b)) = item {
+                    match wire::any_set_body(o, b) {
                         Ok(kv) => entries.push(kv),
-                        Err(e) => bad = Some(e),
+                        Err(e) => {
+                            bad = Some(e);
+                            break;
+                        }
                     }
+                    item = items.next_if(|(o, _)| *o == Op::Set as u8 || *o == Op::SetEx as u8);
                 }
                 match cache.set_many(entries.iter().copied()) {
                     Ok(()) => {
@@ -679,8 +682,8 @@ fn batch(body: &[u8], cache: &Cache, metrics: &Metrics, out: &mut FrameWriter) {
                     // Something does not fit: store what does, one by one,
                     // so each item answers for itself.
                     Err(_) => {
-                        for (k, v) in &entries {
-                            match cache.set(k, v) {
+                        for &(k, v, ttl) in &entries {
+                            match cache.set_ex(k, v, ttl) {
                                 Ok(()) => out.header(Status::Ok as u8, 0),
                                 Err(e) => {
                                     metrics.set_too_large.fetch_add(1, Ordering::Relaxed);
@@ -740,10 +743,7 @@ mod tests {
 
     #[test]
     fn dispatch_roundtrip() {
-        let cache = Cache::new(
-            NonZeroUsize::new(1 << 20).unwrap(),
-            NonZeroUsize::new(2).unwrap(),
-        );
+        let cache = Cache::for_tests(1 << 20, 2);
         let big = vec![9u8; wire::io::INLINE_BODY * 2];
         let set = |k: &[u8], v: &[u8]| call(&cache, Op::Set as u8, wire::encode_set(k, v));
         let get = |k: &'static [u8]| call(&cache, Op::Get as u8, Bytes::from_static(k));
@@ -765,10 +765,7 @@ mod tests {
     /// be on its own; a later item sees an earlier one's write.
     #[test]
     fn batch_answers_every_item_in_order() {
-        let cache = Cache::new(
-            NonZeroUsize::new(1 << 20).unwrap(),
-            NonZeroUsize::new(1).unwrap(),
-        );
+        let cache = Cache::for_tests(1 << 20, 1);
         let big = vec![9u8; wire::io::INLINE_BODY * 2];
         let mut b = wire::BatchEncoder::new();
         b.get(b"k");
@@ -812,10 +809,7 @@ mod tests {
     #[test]
     fn batch_items_fail_individually() {
         use bytes::BufMut;
-        let cache = Cache::new(
-            NonZeroUsize::new(1 << 20).unwrap(),
-            NonZeroUsize::new(1).unwrap(),
-        );
+        let cache = Cache::for_tests(1 << 20, 1);
         let big = vec![0u8; 1 << 20];
         let mut raw = bytes::BytesMut::new();
         raw.put_u32_le(5);
@@ -857,11 +851,86 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_ping_is_ok_and_ignores_its_body() {
-        let cache = Cache::new(
-            NonZeroUsize::new(1 << 20).unwrap(),
-            NonZeroUsize::new(1).unwrap(),
+    fn set_ex_expires() {
+        let cache = Cache::for_tests(1 << 20, 2);
+        let set_ex =
+            |k: &[u8], v: &[u8], ttl| call(&cache, Op::SetEx as u8, wire::encode_set_ex(k, v, ttl));
+        let get = |k: &'static [u8]| call(&cache, Op::Get as u8, Bytes::from_static(k));
+        assert_eq!(set_ex(b"t", b"v", 1_000), (Status::Ok, Bytes::new()));
+        assert_eq!(set_ex(b"n", b"v", 0), (Status::Ok, Bytes::new()));
+        assert_eq!(get(b"t"), (Status::Ok, Bytes::from_static(b"v")));
+        cache.advance(1_500);
+        assert_eq!(get(b"t"), (Status::NotFound, Bytes::new()));
+        assert_eq!(
+            get(b"n"),
+            (Status::Ok, Bytes::from_static(b"v")),
+            "0 is no TTL"
         );
+        assert_eq!(
+            call(&cache, Op::Del as u8, Bytes::from_static(b"t")).0,
+            Status::NotFound
+        );
+        assert_eq!(
+            call(&cache, Op::SetEx as u8, Bytes::from_static(&[1, 0, 0])).0,
+            Status::BadRequest
+        );
+        assert_eq!(set_ex(b"big", &vec![0; 2 << 20], 1_000).0, Status::TooLarge);
+    }
+
+    /// SET and SETEX items form one run, each with its own TTL, and a
+    /// malformed SETEX is refused on its own like a malformed SET.
+    #[test]
+    fn batch_mixes_set_and_set_ex() {
+        use bytes::BufMut;
+        let cache = Cache::for_tests(1 << 20, 1);
+        let mut raw = bytes::BytesMut::new();
+        raw.put_u32_le(6);
+        for (op, body) in [
+            (Op::Set as u8, wire::encode_set(b"plain", b"1")),
+            (Op::SetEx as u8, wire::encode_set_ex(b"short", b"2", 1_000)),
+            (Op::SetEx as u8, wire::encode_set_ex(b"long", b"3", 60_000)),
+            (Op::SetEx as u8, Bytes::from_static(&[0; 9])),
+            (Op::Set as u8, wire::encode_set(b"after", b"4")),
+            (Op::Get as u8, Bytes::from_static(b"short")),
+        ] {
+            raw.put_slice(&wire::encode_header(op, body.len()));
+            raw.put_slice(&body);
+        }
+        let (st, body) = call(&cache, Op::Batch as u8, raw.freeze());
+        assert_eq!(st, Status::Ok);
+        let statuses: Vec<_> = wire::decode_replies(body)
+            .unwrap()
+            .iter()
+            .map(|(s, _)| Status::from_u8(*s).unwrap())
+            .collect();
+        assert_eq!(
+            statuses,
+            [
+                Status::Ok,
+                Status::Ok,
+                Status::Ok,
+                Status::BadRequest,
+                Status::Ok,
+                Status::Ok
+            ]
+        );
+        cache.advance(2_000);
+        let mut b = wire::BatchEncoder::new();
+        for k in [&b"plain"[..], b"short", b"long", b"after"] {
+            b.get(k);
+        }
+        let (_, body) = call(&cache, Op::Batch as u8, b.finish());
+        let found: Vec<_> = wire::decode_replies(body)
+            .unwrap()
+            .iter()
+            .map(|(s, _)| *s == Status::Ok as u8)
+            .collect();
+        assert_eq!(found, [true, false, true, true]);
+    }
+
+    #[test]
+    fn dispatch_ping_is_ok_and_ignores_its_body() {
+        let cache = Cache::for_tests(1 << 20, 1);
         assert_eq!(
             call(&cache, Op::Ping as u8, Bytes::new()),
             (Status::Ok, Bytes::new())
@@ -874,10 +943,7 @@ mod tests {
 
     #[test]
     fn dispatch_errors() {
-        let cache = Cache::new(
-            NonZeroUsize::new(1 << 20).unwrap(),
-            NonZeroUsize::new(1).unwrap(),
-        );
+        let cache = Cache::for_tests(1 << 20, 1);
         assert_eq!(call(&cache, 42, Bytes::new()).0, Status::UnknownOp);
         // A SET whose key length runs past the body.
         assert_eq!(
@@ -909,10 +975,7 @@ mod tests {
 
     #[test]
     fn oversized_set_is_refused() {
-        let cache = Cache::new(
-            NonZeroUsize::new(1 << 20).unwrap(),
-            NonZeroUsize::new(1).unwrap(),
-        );
+        let cache = Cache::for_tests(1 << 20, 1);
         let big = vec![0u8; 1 << 20];
         let (st, _) = call(&cache, Op::Set as u8, wire::encode_set(b"big", &big));
         assert_eq!(st, Status::TooLarge);
@@ -928,20 +991,14 @@ mod tests {
     }
 
     fn server_with(opts: Options) -> Arc<Server> {
-        let cache = Arc::new(Cache::new(
-            NonZeroUsize::new(1 << 20).unwrap(),
-            NonZeroUsize::new(1).unwrap(),
-        ));
+        let cache = Arc::new(Cache::for_tests(1 << 20, 1));
         Arc::new(Server::bind("127.0.0.1:0".parse().unwrap(), cache, opts).unwrap())
     }
 
     #[test]
     fn bind_failure_is_reported() {
         let first = server();
-        let cache = Arc::new(Cache::new(
-            NonZeroUsize::new(1 << 20).unwrap(),
-            NonZeroUsize::new(1).unwrap(),
-        ));
+        let cache = Arc::new(Cache::for_tests(1 << 20, 1));
         let err = Server::bind(first.local_addr(), cache.clone(), opts())
             .err()
             .expect("port in use");
@@ -996,10 +1053,7 @@ mod tests {
     #[tokio::test]
     async fn stalled_reader_is_closed_after_the_timeout() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let cache = Arc::new(Cache::new(
-            NonZeroUsize::new(64 << 20).unwrap(),
-            NonZeroUsize::new(1).unwrap(),
-        ));
+        let cache = Arc::new(Cache::for_tests(64 << 20, 1));
         let opts = opts().idle_timeout(Some(Duration::from_millis(200)));
         let s = Server::bind("127.0.0.1:0".parse().unwrap(), cache, opts).unwrap();
         let addr = s.local_addr();
@@ -1030,6 +1084,46 @@ mod tests {
         // Do not read for a while: the server's flush blocks on our full
         // receive buffer, gives up, and closes. Draining afterwards must
         // then end well short of the full 60 MiB reply.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let mut drained = Vec::new();
+        let n = tokio::time::timeout(Duration::from_secs(5), c.read_to_end(&mut drained))
+            .await
+            .expect("closed by the server")
+            .unwrap_or(drained.len());
+        assert!(n < 15 * big.len(), "reply was not cut short: {n} bytes");
+    }
+
+    /// The reply flushed before a refusing close is under the idle timeout
+    /// too: a peer that sends an oversized frame and stops reading does not
+    /// keep the connection open.
+    #[tokio::test]
+    async fn closing_flush_is_bounded_by_the_timeout() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let cache = Arc::new(Cache::for_tests(64 << 20, 1));
+        let opts = opts().idle_timeout(Some(Duration::from_millis(200)));
+        let s = Server::bind("127.0.0.1:0".parse().unwrap(), cache, opts).unwrap();
+        let addr = s.local_addr();
+        tokio::spawn(async move { s.run().await });
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        auth(&mut c).await;
+        let big = vec![7u8; 4 << 20];
+        let set = wire::encode_set(b"k", &big);
+        c.write_all(&wire::encode_header(Op::Set as u8, set.len()))
+            .await
+            .unwrap();
+        c.write_all(&set).await.unwrap();
+        let mut hdr = [0u8; wire::HEADER_LEN];
+        c.read_exact(&mut hdr).await.unwrap();
+        // A 60 MiB reply, then a frame the server refuses and closes on.
+        let mut get = wire::BatchEncoder::new();
+        for _ in 0..15 {
+            get.get(b"k");
+        }
+        let get = get.finish();
+        let mut req = wire::encode_header(Op::Batch as u8, get.len()).to_vec();
+        req.extend_from_slice(&get);
+        req.extend_from_slice(&wire::encode_header(Op::Get as u8, MAX_FRAME + 1));
+        c.write_all(&req).await.unwrap();
         tokio::time::sleep(Duration::from_millis(600)).await;
         let mut drained = Vec::new();
         let n = tokio::time::timeout(Duration::from_secs(5), c.read_to_end(&mut drained))
@@ -1256,10 +1350,7 @@ mod tests {
 
     #[test]
     fn oversized_response_is_refused() {
-        let cache = Cache::new(
-            NonZeroUsize::new(256 << 20).unwrap(),
-            NonZeroUsize::new(1).unwrap(),
-        );
+        let cache = Cache::for_tests(256 << 20, 1);
         let v = vec![0u8; MAX_RESPONSE / 2];
         cache.set(b"a", &v).unwrap();
         cache.set(b"b", &v).unwrap();

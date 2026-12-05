@@ -35,7 +35,13 @@ enum Cmd {
     /// Fetch one or more keys.
     Get { keys: Vec<String> },
     /// Store key/value pairs given as alternating arguments.
-    Set { kv: Vec<String> },
+    Set {
+        /// Expire the entries after this long: `500ms`, `30s`, `15m`, `2h`,
+        /// `7d`; a bare number is seconds. Default: no expiry.
+        #[arg(long, value_parser = parse_ttl)]
+        ttl: Option<Duration>,
+        kv: Vec<String>,
+    },
     /// Delete one or more keys.
     Del { keys: Vec<String> },
     /// Run a closed-loop load test.
@@ -60,7 +66,34 @@ enum Cmd {
         write_ratio: f64,
         #[arg(long, default_value_t = 10)]
         seconds: u64,
+        /// Write every entry with this TTL (see `set --ttl`).
+        #[arg(long, value_parser = parse_ttl)]
+        ttl: Option<Duration>,
     },
+}
+
+/// A TTL: a number with an optional unit (`ms`, `s`, `m`, `h`, `d`);
+/// seconds without one.
+fn parse_ttl(s: &str) -> std::result::Result<Duration, String> {
+    let s = s.trim();
+    let at = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let (num, unit) = s.split_at(at);
+    let n: u64 = num
+        .parse()
+        .map_err(|_| format!("{s:?} is not a duration like 500ms, 30s or 15m"))?;
+    let ms = match unit.trim() {
+        "ms" => 1,
+        "" | "s" => 1_000,
+        "m" => 60_000,
+        "h" => 3_600_000,
+        "d" => 86_400_000,
+        u => return Err(format!("unknown unit {u:?}: use ms, s, m, h or d")),
+    };
+    let ms = n.checked_mul(ms).ok_or("duration out of range")?;
+    if ms == 0 {
+        return Err("a TTL must be longer than zero".into());
+    }
+    Ok(Duration::from_millis(ms))
 }
 
 #[tokio::main]
@@ -86,7 +119,7 @@ async fn main() -> Result<()> {
         .addr
         .rsplit_once(':')
         .ok_or("--addr must be host:port")?;
-    if let Cmd::Set { kv } = &args.cmd
+    if let Cmd::Set { kv, .. } = &args.cmd
         && kv.len() % 2 != 0
     {
         return Err("set expects key value pairs".into());
@@ -145,19 +178,25 @@ async fn main() -> Result<()> {
                 }
             }
         }
-        Cmd::Set { kv } => {
+        Cmd::Set { ttl, kv } => {
             // Values are stored as MessagePack strings.
             let pairs: Vec<(&str, &str)> = kv
                 .chunks(2)
                 .map(|c| (c[0].as_str(), c[1].as_str()))
                 .collect();
             if let [(k, v)] = pairs.as_slice() {
-                client.set(k, v).await?;
+                match ttl {
+                    Some(ttl) => client.set_ex(k, v, ttl).await?,
+                    None => client.set(k, v).await?,
+                }
             } else {
                 let mut b = Batch::new();
                 let slots = pairs
                     .iter()
-                    .map(|(k, v)| b.set(k, v))
+                    .map(|(k, v)| match ttl {
+                        Some(ttl) => b.set_ex(k, v, ttl),
+                        None => b.set(k, v),
+                    })
                     .collect::<oxicache_client::Result<Vec<_>>>()?;
                 let out = client.batch(b).await?;
                 for s in slots {
@@ -190,6 +229,7 @@ async fn main() -> Result<()> {
             keys,
             write_ratio,
             seconds,
+            ttl,
         } => {
             drop(client);
             bench(
@@ -203,6 +243,7 @@ async fn main() -> Result<()> {
                 keys,
                 write_ratio,
                 seconds,
+                ttl,
             )
             .await?;
         }
@@ -233,6 +274,7 @@ async fn bench(
     keyspace: usize,
     write_ratio: f64,
     seconds: u64,
+    ttl: Option<Duration>,
 ) -> Result<()> {
     let ops = Arc::new(AtomicU64::new(0));
     let reqs = Arc::new(AtomicU64::new(0));
@@ -291,7 +333,10 @@ async fn bench(
                     type Skip = serde::de::IgnoredAny;
                     if let [k] = ks.as_slice() {
                         if write {
-                            client.set(k, value.as_str()).await?;
+                            match ttl {
+                                Some(ttl) => client.set_ex(k, value.as_str(), ttl).await?,
+                                None => client.set(k, value.as_str()).await?,
+                            }
                         } else if client.get::<Skip>(k).await?.is_some() {
                             hits.fetch_add(1, Relaxed);
                         }
@@ -300,7 +345,10 @@ async fn bench(
                             Batch::with_capacity(if write { write_bytes } else { read_bytes });
                         if write {
                             for k in &ks {
-                                b.set(k, value.as_str())?;
+                                match ttl {
+                                    Some(ttl) => b.set_ex(k, value.as_str(), ttl)?,
+                                    None => b.set(k, value.as_str())?,
+                                };
                             }
                             client.batch(b).await?;
                         } else {

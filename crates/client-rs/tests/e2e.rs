@@ -412,7 +412,7 @@ async fn malformed_bodies_are_decode_errors() {
 
 /// The peer closes without reading while a large request is still being
 /// written (closing with unread data resets the connection): the write
-/// fails, the retry finds nobody listening, and the client reports it.
+/// fails, and the next call finds nobody listening and reports it.
 #[tokio::test]
 async fn write_failure_is_reported() {
     let fake = Fake::serve(|mut s, _| async move {
@@ -424,9 +424,11 @@ async fn write_failure_is_reported() {
     let c = Client::connect(fake.addr, "t").await.unwrap();
     fake.stop();
     let big = "0".repeat(32 << 20);
-    // The retry is refused, so that is the error; nobody accepts again.
+    // Part of the SET may have gone out, so it is not repeated: the
+    // connection's loss is the error. The next call reconnects, is refused,
+    // and reports that; nobody accepts again.
     let err = c.set(b"a", big.as_str()).await.unwrap_err();
-    assert!(matches!(err, Error::Io(_)), "{err}");
+    assert!(matches!(err, Error::Closed), "{err}");
     let err = c.get::<u8>(b"a").await.unwrap_err();
     assert!(matches!(err, Error::Io(_)), "{err}");
     assert_eq!(fake.accepts(), 1);
@@ -609,6 +611,21 @@ async fn in_flight_calls_are_retried_once() {
     assert_eq!(c.reconnects(), 1);
 }
 
+/// A write or delete the server may have applied is not repeated on the
+/// next connection: a repeated DEL would answer "not found" for the key its
+/// first copy removed.
+#[tokio::test]
+async fn sent_writes_are_not_repeated() {
+    let fake = hangs_up_once().await;
+    let c = Client::connect(fake.addr, "t").await.unwrap();
+    let err = c.del("a").await.unwrap_err();
+    assert!(matches!(err, Error::Closed), "{err}");
+    assert_eq!(fake.accepts(), 1, "not re-issued");
+    // The next call reconnects as usual.
+    assert_eq!(c.get::<u8>("a").await.unwrap(), Some(1));
+    assert_eq!(fake.accepts(), 2);
+}
+
 #[tokio::test]
 async fn a_retried_call_is_not_retried_again() {
     let fake = Fake::serve(|mut s, _| async move {
@@ -788,4 +805,63 @@ async fn tls_refuses_an_untrusted_server() {
     )
     .unwrap_err();
     assert!(matches!(err, Error::Pem { .. }), "{err}");
+}
+
+/// A value written with a TTL reads back until the TTL runs out and is
+/// missing after; one written without keeps. The margins are wide because
+/// a loaded runner can stall timers.
+#[tokio::test]
+async fn set_ex_expires() {
+    let (_server, client) = start().await;
+    client
+        .set_ex("short", 1u8, Duration::from_millis(150))
+        .await
+        .unwrap();
+    client
+        .set_ex("long", 2u8, Duration::from_secs(3600))
+        .await
+        .unwrap();
+    client.set("plain", 3u8).await.unwrap();
+    // Below a millisecond rounds up rather than meaning "no expiry".
+    client.set_ex("tiny", 4u8, Duration::ZERO).await.unwrap();
+    assert_eq!(client.get::<u8>("short").await.unwrap(), Some(1));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(client.get::<u8>("short").await.unwrap(), None);
+    assert_eq!(client.get::<u8>("tiny").await.unwrap(), None);
+    assert_eq!(client.get::<u8>("long").await.unwrap(), Some(2));
+    assert_eq!(client.get::<u8>("plain").await.unwrap(), Some(3));
+    assert!(!client.del("short").await.unwrap(), "expired is not there");
+
+    let mut b = Batch::new();
+    let a = b.set_ex("a", "x", Duration::from_millis(150)).unwrap();
+    let p = b.set("p", "y").unwrap();
+    let read = b.get::<String>("a");
+    let out = client.batch(b).await.unwrap();
+    out.get(a).unwrap();
+    out.get(p).unwrap();
+    assert_eq!(out.get(read).unwrap().as_deref(), Some("x"));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let mut b = Batch::new();
+    let (a, p) = (b.get::<String>("a"), b.get::<String>("p"));
+    let out = client.batch(b).await.unwrap();
+    assert_eq!(out.get(a).unwrap(), None);
+    assert_eq!(out.get(p).unwrap().as_deref(), Some("y"));
+}
+
+/// A request the server would refuse (closing the connection under every
+/// other call on it) is refused before it is sent.
+#[tokio::test]
+async fn oversized_requests_are_refused_locally() {
+    let (_server, client) = start().await;
+    let big = "7".repeat(oxicache_wire::MAX_FRAME);
+    let err = client.set("k", big.as_str()).await.unwrap_err();
+    assert!(matches!(err, Error::RequestTooLarge(_)), "{err}");
+    let mut b = Batch::new();
+    b.set("k", big.as_str()).unwrap();
+    let err = client.batch(b).await.unwrap_err();
+    assert!(matches!(err, Error::RequestTooLarge(_)), "{err}");
+    // The connection was never touched.
+    client.set("k", 1u8).await.unwrap();
+    assert_eq!(client.get::<u8>("k").await.unwrap(), Some(1));
+    assert_eq!(client.reconnects(), 0);
 }

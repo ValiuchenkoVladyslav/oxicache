@@ -168,6 +168,35 @@ describe("tcp transport e2e", () => {
     c.close();
   });
 
+  test("a ttl expires the entry, alone and in a batch", async () => {
+    const c = await Client.connect(tcp({ port: server.port, token: "any" }));
+    await c.set("ttl:short", 1, 150);
+    await c.set("ttl:long", 2, 3_600_000);
+    await c.set("ttl:none", 3);
+    const [, , seen] = await c.batch([
+      op.set("ttl:batch", "x", 150),
+      op.set("ttl:batch-none", "y"),
+      op.get<string>("ttl:batch"),
+    ]);
+    expect(seen).toBe("x");
+    expect(await c.get<number>("ttl:short")).toBe(1);
+    // Wide margins: a loaded runner can stall timers.
+    await Bun.sleep(400);
+    expect(
+      await c.batch([
+        op.get("ttl:short"),
+        op.get<number>("ttl:long"),
+        op.get<number>("ttl:none"),
+        op.get("ttl:batch"),
+        op.get<string>("ttl:batch-none"),
+      ]),
+    ).toEqual([null, 2, 3, null, "y"]);
+    expect(await c.del("ttl:short")).toBe(false);
+    expect(() => op.set("k", 1, -5)).toThrow(RangeError);
+    await expect(c.set("k", 1, Number.NaN)).rejects.toThrow(RangeError);
+    c.close();
+  });
+
   test("a batch built at runtime, of any length", async () => {
     const c = await Client.connect(tcp({ port: server.port, token: "any" }));
     const keys = Array.from({ length: 20 }, (_, i) => `arr-${i}`);
@@ -465,6 +494,28 @@ describe("reconnect", () => {
       expect(await Promise.all([c.get("a"), c.get("b")])).toEqual([1, 1]);
       expect(fake.accepts).toBe(2);
       expect(t.reconnects).toBe(1);
+      c.close();
+    } finally {
+      fake.stop();
+    }
+  });
+
+  test("writes that may have been applied are not repeated", async () => {
+    // Connection 0 hangs up on the first request; every later one answers.
+    const fake = fakeServer((s, n, f) => {
+      if (f.tag === Op.Auth) s.write(ok);
+      else if (n === 0) s.end();
+      else s.write(oneValue);
+    });
+    try {
+      const t = await tcp({ port: fake.port, token: "any" });
+      const c = await Client.connect(t);
+      // A repeated DEL would answer "not found" for the key it removed.
+      await expect(c.del("a")).rejects.toBeInstanceOf(ClosedError);
+      expect(fake.accepts).toBe(1);
+      // The next call reconnects as usual.
+      expect(await c.get<number>("a")).toBe(1);
+      expect(fake.accepts).toBe(2);
       c.close();
     } finally {
       fake.stop();
