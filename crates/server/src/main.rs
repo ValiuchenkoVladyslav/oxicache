@@ -1,6 +1,5 @@
-//! The `oxicache-server` binary. Every setting is a command-line flag or,
-//! when the flag is absent, its `OXICACHE_*` environment variable; see
-//! [`Config`] or `--help`.
+//! The `oxicache-server` binary; settings are the flags on [`Config`]
+//! (`--help`).
 //!
 //! A missing token or an unparseable value fails startup like a bind error
 //! does: the message on stderr and a non-zero exit.

@@ -371,13 +371,12 @@ async fn serve(stream: TcpStream, shared: &Shared) -> std::io::Result<bool> {
 }
 
 /// A TLS stream whose reads return every decrypted byte rustls holds, not
-/// one record. tokio-rustls's `poll_read` hands out a single plaintext
-/// chunk per call (rustls `Reader::fill_buf`), and a client sends each
-/// request as its own record, so without this the loop in
-/// [`serve_connection`] saw one or two requests per wake and flushed after
-/// each: three `writev`s per `recv` instead of one. After the inner read
-/// has done its I/O, the rest of the already-decrypted plaintext is copied
-/// out synchronously; no extra syscall.
+/// one record. tokio-rustls's `poll_read` yields one plaintext chunk per call
+/// (rustls `Reader::fill_buf`) and a client sends each request as its own
+/// record, so without this [`serve_connection`] saw one or two requests per
+/// wake and flushed after each: three `writev`s per `recv` instead of one.
+/// The rest of the decrypted plaintext is copied out synchronously, with no
+/// extra syscall.
 struct Drained(tokio_rustls::server::TlsStream<TcpStream>);
 
 impl AsyncRead for Drained {
@@ -631,9 +630,9 @@ fn batch(body: &[u8], cache: &Cache, metrics: &Metrics, out: &mut FrameWriter) {
     };
     let mark = out.begin(Status::Ok as u8);
     out.put_slice(&(items.len() as u32).to_le_bytes());
-    // Scratch for the runs below. Collecting a run before the cache call
-    // gives it an exact length; the unknown-length iterators used before
-    // made the cache's own scratch grow from a size hint of 1.
+    // Scratch for the runs below. Collecting a run first gives the cache call
+    // an exact length; an unknown-length iterator makes the cache's own
+    // scratch grow from a size hint of 1.
     let mut keys: Vec<&[u8]> = Vec::new();
     let mut entries: Vec<(&[u8], &[u8], u64)> = Vec::new();
     let mut items = items.peekable();
@@ -1060,7 +1059,6 @@ mod tests {
         tokio::spawn(async move { s.run().await });
         let mut c = TcpStream::connect(addr).await.unwrap();
         auth(&mut c).await;
-        // Store a value too big for the socket buffers to absorb unread.
         let big = vec![7u8; 4 << 20];
         let set = wire::encode_set(b"k", &big);
         c.write_all(&wire::encode_header(Op::Set as u8, set.len()))

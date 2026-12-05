@@ -113,12 +113,11 @@ impl FrameReader {
             self.buf = BytesMut::with_capacity(BUF);
         }
         // Grow towards a pending large frame geometrically rather than
-        // reserving its full claimed length up front: a peer that announces
-        // a maximal frame and sends nothing must not pin that much memory.
-        // Once at least half of the frame has arrived, reserve the rest in
-        // one step — the remainder reads into place with no further
-        // tail-copying growth, and the reservation stays bounded by what
-        // the peer has already sent.
+        // reserving its claimed length up front: a peer that announces a
+        // maximal frame and sends nothing must not pin that much memory.
+        // Once half the frame has arrived, reserve the rest in one step: it
+        // reads into place without more tail-copying growth, and the
+        // reservation stays bounded by what the peer has already sent.
         let pending = self.need.saturating_sub(self.buf.len());
         let half_arrived = pending > 0 && self.buf.len() >= pending;
         let want = if half_arrived {
