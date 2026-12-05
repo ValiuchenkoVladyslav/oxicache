@@ -30,7 +30,7 @@ multi-threaded runtime. Optionally durable: a synchronous write-ahead log, repla
   neighbours.
 - **Token auth, optionally over TLS.** A shared token is required on every connection; there is
   no unauthenticated mode. `OXICACHE_TLS_CERT` puts both listeners on TLS 1.3.
-- **Synchronous write-ahead log (optional).** With `OXICACHE_WAL` set, every SET and DEL is on
+- **Synchronous write-ahead log (optional).** With `OXICACHE_WAL_SIZE` set, every SET and DEL is on
   disk before its reply is sent, and a restart (or a crash) replays the log. The log is one
   file, zero-filled once and then rewritten in place as a ring. A sync write therefore never
   changes file-system metadata, and concurrent writers share each sync (group commit). See
@@ -66,8 +66,7 @@ OXICACHE_TOKEN=s3cret OXICACHE_HTTP_ADDR=0.0.0.0:4434 OXICACHE_CAPACITY=1G cargo
 | `OXICACHE_IDLE_TIMEOUT` | `300` | close a connection that sends nothing for this many seconds |
 | `OXICACHE_MAX_CONNS` | `10000` | at most this many open connections, TCP and HTTP together |
 | `OXICACHE_TLS_CERT` | unset (plain) | PEM file with the server's certificate chain and private key; set, both listeners speak TLS |
-| `OXICACHE_WAL` | unset (memory only) | path of the write-ahead log file; set, writes are durable before they are acknowledged |
-| `OXICACHE_WAL_SIZE` | 4 × capacity | size of the log file when it is created; at least 3 × capacity |
+| `OXICACHE_WAL_SIZE` | unset (memory only) | size of the write-ahead log, at least 3 × capacity; set, writes are durable before they are acknowledged, and the log is `oxicache.wal` in the working directory |
 
 SIGINT or SIGTERM stops accepting and drains open connections before exit.
 
@@ -77,9 +76,10 @@ already sets it, so only bare-metal deployments need to.
 
 ### Durability
 
-`OXICACHE_WAL=/var/lib/oxicache/cache.wal` turns on the write-ahead log. On first start the
-server creates the file at its full size (`OXICACHE_WAL_SIZE`, 4 × the capacity by default) and
-writes zeros through all of it. That takes a few seconds per GiB. On every later start it
+`OXICACHE_WAL_SIZE=4G` turns on the write-ahead log: a file `oxicache.wal` in the server's
+working directory. It must be at least 3 × `OXICACHE_CAPACITY`; 4 × leaves the checkpoint
+slack. On first start the server creates the file at that size and writes zeros through all
+of it. That takes a few seconds per GiB. On every later start it
 replays the log into the cache before it listens.
 
 - **What is acknowledged is durable.** A SET or DEL reply, and a BATCH reply holding any write,
@@ -117,6 +117,9 @@ Prefer `--network host` for a cache: rootless port mapping routes every byte thr
 userspace proxy, which caps throughput well below what the server can do (docs/performance.md).
 With TLS, mount the PEM and point `OXICACHE_TLS_CERT` at it:
 `-v ./server.pem:/server.pem:ro,Z -e OXICACHE_TLS_CERT=/server.pem`.
+With the write-ahead log, mount a volume and make it the working directory, since the image
+runs as an unprivileged user from `/`:
+`-v oxicache-data:/data:Z -w /data -e OXICACHE_WAL_SIZE=4G`.
 
 ### CLI
 

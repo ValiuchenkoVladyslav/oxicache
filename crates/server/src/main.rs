@@ -10,10 +10,9 @@
 //! OXICACHE_MAX_CONNS     most open connections, TCP and HTTP together (default 10000)
 //! OXICACHE_TLS_CERT      PEM file with the certificate chain and private key; set = both
 //!                        listeners speak TLS (default: unset, plain TCP and HTTP)
-//! OXICACHE_WAL           path of the write-ahead log file; set = every write is durable
-//!                        before it is acknowledged, and a restart replays it (default: unset)
-//! OXICACHE_WAL_SIZE      size of the log file when it is created (default 4 x capacity,
-//!                        at least 3 x)
+//! OXICACHE_WAL_SIZE      size of the write-ahead log, at least 3 x capacity; set = every
+//!                        write is durable before it is acknowledged, and a restart replays
+//!                        the log from `oxicache.wal` in the working directory (default: unset)
 //! ```
 //!
 //! A missing token or an unparseable value fails startup like a bind error
@@ -32,6 +31,8 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
 
 const DEFAULT_TCP_ADDR: &str = "0.0.0.0:4433";
 const DEFAULT_CAPACITY: &str = "1G";
+/// The write-ahead log's file, in the working directory.
+const WAL_FILE: &str = "oxicache.wal";
 
 /// All configuration, read from `OXICACHE_*` variables only.
 struct Config {
@@ -52,16 +53,12 @@ impl Config {
             Some(DEFAULT_CAPACITY),
             Self::parse_size,
         )?;
-        let wal = match Self::env_opt("OXICACHE_WAL", Self::parse_path)? {
-            Some(path) => {
-                let default = (capacity.get() as u64).saturating_mul(4).to_string();
-                let size = Self::env("OXICACHE_WAL_SIZE", Some(&default), |s| {
-                    Ok(Self::parse_size(s)?.get() as u64)
-                })?;
-                Some(oxicache_server::wal::Config { path, size })
-            }
-            None => None,
-        };
+        let wal = Self::env_opt("OXICACHE_WAL_SIZE", |s| {
+            Ok(oxicache_server::wal::Config {
+                path: PathBuf::from(WAL_FILE),
+                size: Self::parse_size(s)?.get() as u64,
+            })
+        })?;
         Ok(Self {
             tcp_addr: Self::env("OXICACHE_TCP_ADDR", Some(DEFAULT_TCP_ADDR), |s| {
                 Ok(s.parse()?)
@@ -135,7 +132,7 @@ impl Config {
             .parse::<usize>()?
             .checked_mul(mul)
             .ok_or_else(|| format!("size {s:?} is too large"))?;
-        NonZeroUsize::new(n).ok_or_else(|| "the capacity must not be zero".into())
+        NonZeroUsize::new(n).ok_or_else(|| "must not be zero".into())
     }
 }
 
@@ -156,7 +153,7 @@ async fn main() -> Result<()> {
         Some(wal) => {
             let started = std::time::Instant::now();
             let (cache, recovered) = Cache::with_wal(args.capacity, shards, wal)
-                .map_err(|e| format!("OXICACHE_WAL {}: {e}", wal.path.display()))?;
+                .map_err(|e| format!("OXICACHE_WAL_SIZE: {}: {e}", wal.path.display()))?;
             info!(
                 path = %wal.path.display(),
                 records = recovered.records,

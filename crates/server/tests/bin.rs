@@ -27,7 +27,6 @@ fn cmd(args: &[&str], env: &[(&str, &str)]) -> Command {
         .env_remove("OXICACHE_IDLE_TIMEOUT")
         .env_remove("OXICACHE_MAX_CONNS")
         .env_remove("OXICACHE_TLS_CERT")
-        .env_remove("OXICACHE_WAL")
         .env_remove("OXICACHE_WAL_SIZE")
         .env_remove("RUST_LOG")
         .envs(env.iter().copied())
@@ -57,14 +56,23 @@ fn plain(s: &str) -> String {
 /// Start the server on a random port with `env` and wait until it logs the
 /// address; the token is `t` unless `env` sets one. (`Running` kills and
 /// waits for the child when dropped, so a failure here leaves no zombie.)
-#[allow(clippy::zombie_processes)]
 fn start(env: &[(&str, &str)]) -> Running {
+    start_in(None, env)
+}
+
+/// [`start`], with `dir` as the server's working directory.
+#[allow(clippy::zombie_processes)]
+fn start_in(dir: Option<&std::path::Path>, env: &[(&str, &str)]) -> Running {
     let mut full = vec![("OXICACHE_TCP_ADDR", "127.0.0.1:0")];
     if !env.iter().any(|(k, _)| *k == "OXICACHE_TOKEN") {
         full.push(("OXICACHE_TOKEN", "t"));
     }
     full.extend_from_slice(env);
-    let mut child = cmd(&[], &full).spawn().unwrap();
+    let mut c = cmd(&[], &full);
+    if let Some(dir) = dir {
+        c.current_dir(dir);
+    }
+    let mut child = c.spawn().unwrap();
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
     let stderr = child.stderr.take().unwrap();
     let mut log = String::new();
@@ -461,6 +469,13 @@ fn tls_cert_must_be_a_readable_pem() {
     }
 }
 
+/// [`fails`], with `dir` as the working directory.
+fn fails_in(dir: &std::path::Path, env: &[(&str, &str)]) -> String {
+    let out = cmd(&[], env).current_dir(dir).output().unwrap();
+    assert!(!out.status.success(), "{env:?}");
+    plain(&String::from_utf8_lossy(&out.stderr))
+}
+
 /// With a write-ahead log, an acknowledged write survives SIGKILL: no
 /// shutdown path runs, so only what was durable before the reply counts.
 #[test]
@@ -468,13 +483,16 @@ fn acknowledged_writes_survive_a_kill() {
     let dir = std::env::temp_dir().join(format!("oxicache-bin-wal-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("cache.wal");
-    let env = [
-        ("OXICACHE_CAPACITY", "1M"),
-        ("OXICACHE_WAL", path.to_str().unwrap()),
-    ];
+    let path = dir.join("oxicache.wal");
+    let env = [("OXICACHE_CAPACITY", "1M"), ("OXICACHE_WAL_SIZE", "4M")];
 
-    let r = start(&env);
+    // Without OXICACHE_WAL_SIZE there is no log.
+    let r = start_in(Some(&dir), &[("OXICACHE_CAPACITY", "1M")]);
+    assert!(!r.log.contains("write-ahead log"), "{}", r.log);
+    drop(r);
+    assert!(!path.exists());
+
+    let r = start_in(Some(&dir), &env);
     assert!(r.log.contains("write-ahead log replayed"), "{}", r.log);
     assert_eq!(std::fs::metadata(&path).unwrap().len(), 4 << 20);
     let (mut s, status, _) = get(r.addr, b"k");
@@ -488,7 +506,7 @@ fn acknowledged_writes_survive_a_kill() {
     let (ok, log) = r.signal("KILL");
     assert!(!ok, "{log}");
 
-    let r = start(&env);
+    let r = start_in(Some(&dir), &env);
     assert!(r.log.contains("records=101"), "{}", r.log);
     for i in 0..100u32 {
         let (_, status, body) = get(r.addr, format!("k{i}").as_bytes());
@@ -498,32 +516,26 @@ fn acknowledged_writes_survive_a_kill() {
             assert_eq!((status, body), (Status::Ok, i.to_le_bytes().to_vec()));
         }
     }
+    let token = [
+        ("OXICACHE_TOKEN", "t"),
+        ("OXICACHE_TCP_ADDR", "127.0.0.1:0"),
+    ];
     // A second server cannot share the log.
-    let err = fails(
-        &[],
-        &[
-            ("OXICACHE_TOKEN", "t"),
-            ("OXICACHE_TCP_ADDR", "127.0.0.1:0"),
-            ("OXICACHE_CAPACITY", "1M"),
-            ("OXICACHE_WAL", path.to_str().unwrap()),
-        ],
-    );
+    let err = fails_in(&dir, &[&token[..], &env[..]].concat());
     assert!(
-        err.contains("OXICACHE_WAL") && err.contains("in use"),
+        err.contains("OXICACHE_WAL_SIZE") && err.contains("in use"),
         "{err}"
     );
     drop(r);
     // Too small for the capacity.
     std::fs::remove_file(&path).unwrap();
-    let err = fails(
-        &[],
-        &[
-            ("OXICACHE_TOKEN", "t"),
-            ("OXICACHE_CAPACITY", "1M"),
-            ("OXICACHE_WAL", path.to_str().unwrap()),
-            ("OXICACHE_WAL_SIZE", "2M"),
-        ],
-    );
+    let small = [("OXICACHE_CAPACITY", "1M"), ("OXICACHE_WAL_SIZE", "2M")];
+    let err = fails_in(&dir, &[&token[..], &small[..]].concat());
     assert!(err.contains("three times"), "{err}");
+    let err = fails_in(
+        &dir,
+        &[&token[..], &[("OXICACHE_WAL_SIZE", "0")][..]].concat(),
+    );
+    assert!(err.contains("OXICACHE_WAL_SIZE: must not be zero"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
