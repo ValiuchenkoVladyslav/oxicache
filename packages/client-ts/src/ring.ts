@@ -1,15 +1,13 @@
 /**
- * The consistent-hash ring a {@link cluster} picks a server with: every key
- * belongs to one server, and adding or losing a server moves only the keys
- * that server owns instead of reshuffling all of them.
+ * The consistent-hash ring a {@link cluster} picks a server with: adding or
+ * losing a server moves only the keys that server owns.
  *
  * Every client of one cluster has to agree on the mapping, so the recipe is
- * fixed and spelled out rather than tuned:
+ * fixed:
  *
  * - a hash is MurmurHash3's 32-bit x86 variant with seed 0 (`murmur-hash` on
- *   npm; the `murmur3` crate in Rust), which spreads
- *   near-identical names — every server of a cluster looks like every other —
- *   over the whole word;
+ *   npm; the `murmur3` crate in Rust), which spreads near-identical server
+ *   names over the whole word;
  * - each server puts {@link POINTS} points on the ring, at `hash("<name>#<i>")`
  *   for `i` in `0..POINTS`, where the name is the server's address as it was
  *   given (`10.0.0.1:4433`);
@@ -35,15 +33,13 @@ export const POINTS = 512;
 const utf8 = new TextEncoder();
 
 /**
- * Where `bytes` land on the ring: MurmurHash3's 32-bit x86 variant with seed 0,
- * from the `murmur-hash` package (the Rust client uses the `murmur3` crate).
- * Typed as `Uint8Array` on purpose: `hash32` would also take a string and
- * UTF-8-encode it, and hashes anything else as `String(value)`.
+ * Where `bytes` land on the ring (MurmurHash3 x86 32-bit, seed 0). Typed as
+ * `Uint8Array` on purpose: `hash32` would also take a string, and hashes
+ * anything else as `String(value)`.
  *
- * Unkeyed by necessity: every client of a cluster has to place a key on the
- * same server without sharing a secret. A caller who picks keys can therefore
- * aim them all at one server, as with memcached's client-side hashing; it
- * cannot do worse than fill that server's budget.
+ * Unkeyed by necessity: clients must agree on placement without sharing a
+ * secret. A caller who picks keys can therefore aim them all at one server,
+ * as with memcached; it cannot do worse than fill that server's budget.
  */
 export function hash(bytes: Uint8Array): number {
   return hash32(bytes, 0);
@@ -97,10 +93,9 @@ export class Ring {
   }
 
   /**
-   * The server `key` belongs to: the first one clockwise from the key's own
-   * hash that `live` accepts. With every server refused — a whole cluster that
-   * is down — the key's own server, because trying it is what finds out it is
-   * back.
+   * The server `key` belongs to: the first one clockwise from the key's hash
+   * that `live` accepts. If `live` refuses every server, the key's own server,
+   * because trying it is what finds out it is back.
    */
   locate(key: Uint8Array, live: (node: number) => boolean): number {
     const n = this.hashes.length;

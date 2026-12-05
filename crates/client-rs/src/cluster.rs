@@ -1,8 +1,8 @@
 //! A cluster of independent servers, the way a memcached client uses one:
 //! every key belongs to exactly one server, picked by consistent hashing
 //! (the ring in `src/ring.rs`), and the servers know nothing of each other.
-//! There is no replication and no data failover — a key that moves to
-//! another server is simply cold there.
+//! There is no replication and no data failover: a key that moves to
+//! another server is cold there.
 
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
@@ -20,18 +20,18 @@ use tokio::time::Instant;
 use crate::ring::Ring;
 use crate::{Batch, Client, Error, Outcome, Result, Tls};
 
-/// What a cluster does with a server that stops answering, the way
-/// memcached clients that eject hosts do it: after `failures` connection
-/// failures in a row the server is dropped from the ring, so its keys go
-/// to the next server round, and `retry` later it is let back in. One
-/// answer of any kind — a value, a miss, even a refusal — puts it back at
-/// once and clears the count.
+/// What a cluster does with a server that stops answering, as memcached
+/// clients that eject hosts do: after `failures` connection failures in a
+/// row the server is dropped from the ring, so its keys go to the next
+/// server round, and `retry` later it is let back in. One answer of any
+/// kind (a value, a miss, even a refusal) puts it back at once and clears
+/// the count.
 ///
 /// Dropping a server moves its keys, and moves them back when it returns,
 /// so a value written while it was out is not the one a later read finds:
-/// a cache entry can go stale across an outage. Cluster-wide that is the
-/// same trade memcached makes; [`Cluster::connect_with`] takes `None` for
-/// clusters that would rather see the error than the stale value.
+/// an entry can go stale across an outage, the same trade memcached makes.
+/// [`Cluster::connect_with`] takes `None` for clusters that would rather
+/// see the error than the stale value.
 #[derive(Clone, Copy, Debug)]
 pub struct Failover {
     /// Connection failures in a row before the server is dropped.
@@ -55,11 +55,10 @@ impl Default for Failover {
 struct Node {
     addr: SocketAddr,
     client: Client,
-    /// Failures since the last answer and, when the server has been dropped
-    /// from the ring, the millisecond after the cluster's epoch it may be
-    /// tried again — in one word, so that a call that answers and a call
-    /// that fails cannot interleave into "dropped, with a clear count",
-    /// which no later answer would clear.
+    /// Failures since the last answer and, when the server is dropped, the
+    /// millisecond after the cluster's epoch it may be tried again. One
+    /// word, so an answering call and a failing call cannot interleave into
+    /// "dropped, with a clear count", which no later answer would clear.
     health: AtomicU64,
 }
 
@@ -93,9 +92,8 @@ impl Node {
     /// The server answered, whatever it answered: it is up, and whatever
     /// it failed with before does not count any more.
     fn answered(&self) {
-        // One store, and only for a server with something to clear: an
-        // answer from a healthy server leaves the word untouched, so the
-        // common path does not write a line every other caller reads.
+        // Store only when there is something to clear, so the common path
+        // does not write a line every other caller reads.
         if self.health.load(Relaxed) != HEALTHY {
             self.health.store(HEALTHY, Relaxed);
         }
@@ -197,7 +195,7 @@ impl Inner {
 ///
 /// Cheap to clone, shared by any number of tasks, one pipelined connection
 /// per server. Every client of one cluster must be given the same servers
-/// under the same names — the addresses as written, `10.0.0.1:4433` — or
+/// under the same names (the addresses as written, `10.0.0.1:4433`) or
 /// they will not agree on where a key lives; the TypeScript client hashes
 /// the same names the same way.
 ///
@@ -207,10 +205,9 @@ impl Inner {
 /// let user = c.get::<User>("user:7").await?;
 /// ```
 ///
-/// A server that stops answering is dropped from the ring by the
-/// [`Failover`] policy and its keys move on; the call that runs into the
-/// failure gets the error, and the ones after it go to the new server.
-/// Nothing is replicated or copied over, so those keys start cold there.
+/// The [`Failover`] policy drops a server that stops answering and its keys
+/// move on: the call that hits the failure gets the error, later ones go to
+/// the new server, where those keys start cold.
 #[derive(Clone)]
 pub struct Cluster {
     inner: Arc<Inner>,
@@ -392,9 +389,8 @@ impl Cluster {
     }
 
     /// Round-trip an empty request to every server, dropped ones included:
-    /// the way to find out that a server is back before its retry is due.
-    /// Every server is waited for; if any of them fails, the first failure
-    /// to come back is the error.
+    /// the way to find out a server is back before its retry is due. Waits
+    /// for every server; the first failure to come back is the error.
     pub async fn ping(&self) -> Result<()> {
         let inner = &self.inner;
         let mut tasks = JoinSet::new();
@@ -413,14 +409,13 @@ impl Cluster {
         first.map_or(Ok(()), Err)
     }
 
-    /// Send every item of `batch` to the server that owns its key — one
-    /// request per server, all at once — and answer each slot in the order
-    /// the batch was built, exactly as [`Client::batch`] does.
+    /// Send every item of `batch` to the server that owns its key (one
+    /// request per server, all at once) and answer each slot in build order,
+    /// as [`Client::batch`] does.
     ///
-    /// Every server is waited for, and the whole call fails if any of those
-    /// requests does — so a batch is all-or-nothing about the servers it
-    /// reaches, not about the writes: the servers that did answer have
-    /// applied their share. An empty batch asks nobody anything.
+    /// Every server is waited for, and the call fails if any request does.
+    /// That is all-or-nothing about the servers, not the writes: those that
+    /// answered have applied their share. An empty batch asks nobody.
     pub async fn batch(&self, batch: Batch) -> Result<Outcome> {
         let n = batch.len();
         if n > wire::MAX_ITEMS {
@@ -472,11 +467,10 @@ impl Cluster {
             let body = group.enc.finish();
             tasks.spawn(async move { (at, items, client.call(Op::Batch, body).await) });
         }
-        // Replies land out of order and are copied into one buffer that
-        // the outcome indexes, so slots read as if one server had answered.
-        // Every server is waited for even once one has failed: they are all
-        // applying their share, and each one's outcome is the failure
-        // policy's business.
+        // Replies land out of order and are copied into one buffer the
+        // outcome indexes, so slots read as if one server had answered. Every
+        // server is waited for even after one fails: each is applying its
+        // share, and each outcome feeds the failure policy.
         let mut index = vec![(Status::Ok as u8, 0u32, 0u32); n].into_boxed_slice();
         let mut merged = BytesMut::new();
         let mut failure = None;
@@ -553,10 +547,9 @@ struct Group {
     items: Vec<u32>,
 }
 
-/// What a fan-out task returned. A task that is joined at all was not
-/// aborted (dropping the set is what aborts the rest when a fan-out gives
-/// up early), so the one way one fails to return is a panic in the client,
-/// which is re-raised in the caller that was waiting for it.
+/// What a fan-out task returned. A joined task was not aborted (dropping
+/// the set aborts the rest when a fan-out gives up early), so the only way
+/// one fails to return is a client panic, re-raised in the waiting caller.
 fn joined<T>(result: std::result::Result<T, tokio::task::JoinError>) -> T {
     result.unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
 }

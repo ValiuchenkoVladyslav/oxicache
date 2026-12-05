@@ -33,9 +33,8 @@ export type Encodable<T> = T extends Primitive
 
 /**
  * Extension type carrying a `bigint` as its decimal string, so integers of
- * any size survive. (msgpack's own int64 formats are not used for bigints:
- * decoding them as bigint would also turn every plain number above 2^32
- * into one.)
+ * any size survive. Not msgpack's int64: decoding that as bigint would also
+ * turn every plain number above 2^32 into one.
  */
 export const BIGINT_EXT = 0;
 
@@ -50,10 +49,9 @@ codec.register({
   decode: (data: Uint8Array) => BigInt(utf8d.decode(data)),
 });
 
-// Shared instances: the per-call `encode`/`decode` helpers construct a
-// fresh Encoder (with its 2 KiB buffer) or Decoder on every value, which
-// costs more than small values themselves. Reentrant use is safe — the
-// library clones itself when entered twice.
+// Shared instances: the per-call `encode`/`decode` helpers build a fresh
+// Encoder (2 KiB buffer) or Decoder per value, costing more than small values
+// themselves. Reentrant use is safe: the library clones itself when re-entered.
 const encoder = new Encoder({ extensionCodec: codec });
 const decoder = new Decoder({ extensionCodec: codec });
 

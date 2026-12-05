@@ -511,8 +511,7 @@ describe("opening and closing", () => {
   test("a connection that arrives after close is closed too", async () => {
     const { fakes: servers, nodes } = fakes(3);
     let attempt = 0;
-    // A box, so that assigning from inside the factory is visible to the
-    // test's own control flow.
+    // A box, so assignments inside the factory are visible to the test.
     const gate: { arrive?: () => void } = {};
     const slow: ClusterNode = {
       name: "10.0.0.0:4433",

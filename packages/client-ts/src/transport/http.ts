@@ -25,11 +25,10 @@ export interface HttpOptions {
   /** `fetch` to use instead of the global one (custom agents, tests). */
   fetch?: Fetch;
   /**
-   * TLS settings for an `https://` URL, passed to `fetch` as its `tls`
-   * option. Bun honours it (`{ ca }` with the PEM of a private CA,
-   * `serverName`); other runtimes ignore it, so there trust a private CA
-   * through the runtime (`NODE_EXTRA_CA_CERTS`) or a custom `fetch`
-   * instead. A publicly trusted certificate needs nothing here.
+   * TLS settings for an `https://` URL, passed as `fetch`'s `tls` option.
+   * Only Bun honours it; elsewhere trust a private CA via the runtime
+   * (`NODE_EXTRA_CA_CERTS`) or a custom `fetch`. A publicly trusted
+   * certificate needs nothing here.
    */
   tls?: TlsOptions;
 }
@@ -76,8 +75,7 @@ class HttpTransport implements Transport {
   constructor(opts: HttpOptions) {
     this.base = String(opts.url).replace(TRAILING_SLASHES, "");
     this.fetch = opts.fetch ?? globalThis.fetch;
-    // Only what the server reads; no content type — neither side looks
-    // at one, and the body is the raw frame body either way.
+    // No content type: neither side looks at one.
     this.init = {
       method: "POST",
       headers: { authorization: `Bearer ${opts.token}` },
@@ -87,24 +85,21 @@ class HttpTransport implements Transport {
 
   async request(frame: Uint8Array): Promise<Reply> {
     if (this.closed) throw this.closed;
-    // The op byte picks the path. The token travels as a header on every
-    // request instead of an AUTH frame, so sending one is a caller bug.
+    // The token travels as a header, so an AUTH frame is a caller bug.
     const op = frame[0] as Op;
     if (op === Op.Auth) {
       throw new Error(
         "AUTH is not a request over HTTP: the token rides as the Authorization header",
       );
     }
-    // `fetch` consumes `init` before it returns (the Request is built
-    // synchronously), so one reused object is safe across concurrent
-    // calls. The view is over a plain ArrayBuffer; the cast narrows the
-    // generic.
+    // `fetch` builds the Request synchronously, so reusing `init` is safe
+    // across concurrent calls. The cast narrows the generic: the view is over
+    // a plain ArrayBuffer.
     this.init.body = frame.subarray(HEADER_LEN) as Uint8Array<ArrayBuffer>;
     const res = await this.fetch(this.base + PATH[op], this.init);
     const body = new Uint8Array(await res.arrayBuffer());
     if (res.ok) return { status: Status.Ok, body };
-    // The path is known, so an empty 404 is the key's absence; an unknown
-    // path's 404 carries a message.
+    // An empty 404 is the key's absence; an unknown path's 404 has a message.
     if (res.status === 404 && body.length === 0)
       return { status: Status.NotFound, body };
     const status = STATUS[res.status];

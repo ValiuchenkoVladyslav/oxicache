@@ -86,10 +86,8 @@ export interface TestServer {
 
 /**
  * Start a server on random loopback ports (TCP and HTTP) and wait until it is
- * listening, configured through its `OXICACHE_*` variables; `env`
- * adds to or overrides the defaults, and the token is `any` unless it sets one.
- * `port` pins the TCP port, so a server can be restarted where a client
- * expects it.
+ * listening. `env` adds to or overrides its `OXICACHE_*` defaults (token
+ * `any`); `port` pins the TCP port, so a restart lands where a client expects.
  */
 export async function startServer(
   env: Record<string, string> = {},

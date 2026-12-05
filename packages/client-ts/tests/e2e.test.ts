@@ -217,9 +217,8 @@ describe("tcp transport e2e", () => {
   });
 
   test("a refused op rejects the batch, naming the op", async () => {
-    // A dedicated 4 MiB server: the shard count follows the host's CPU
-    // count, but a value bigger than the whole capacity fits no shard
-    // whatever that count is.
+    // A 4 MiB server: the shard count follows the CPU count, but a value
+    // bigger than the whole capacity fits no shard either way.
     const small = await startServer({ OXICACHE_CAPACITY: "4M" });
     try {
       const c = await Client.connect(tcp({ port: small.port, token: "any" }));
@@ -620,9 +619,8 @@ describe("reconnect", () => {
     const c = await Client.connect(tcp({ port: fake.port, token: "any" }));
     fake.stop(); // hangs up and stops listening
     // The first attempt is immediate and refused; each failure starts the
-    // next backoff step (100 ms, then 200 ms). The clock for a step is
-    // anchored before the call whose failure starts it, so a loaded machine
-    // can only lengthen what is measured, never shorten it.
+    // next backoff step (100 ms, then 200 ms). Each step's clock is anchored
+    // before the failing call, so a loaded machine can only lengthen it.
     let before = Date.now();
     await expect(c.ping()).rejects.toThrow("ECONNREFUSED");
     for (const wait of [100, 200]) {
@@ -681,11 +679,10 @@ describe("reconnect", () => {
     try {
       const c = await Client.connect(tcp({ port: fake.port, token: "any" }));
       await expect(c.ping()).rejects.toBeInstanceOf(ClosedError);
-      // The backoff clock starts at that failure: the next attempt is no
-      // sooner than 100 ms after it. A call 20 ms into the wait neither
-      // fails fast nor connects on its own; it fails with the attempt. (The
-      // clock is anchored here, not after the sleep, so a stretched sleep
-      // on a loaded machine cannot shrink the window being asserted.)
+      // The next attempt is no sooner than 100 ms after that failure. A call
+      // 20 ms into the wait neither fails fast nor connects on its own; it
+      // fails with the attempt. The clock is anchored here, not after the
+      // sleep, so a stretched sleep cannot shrink the asserted window.
       const failed = Date.now();
       expect(fake.accepts).toBe(2);
       const early = c.ping().catch((e) => e);
@@ -716,9 +713,8 @@ describe("keepalive", () => {
     const server = await startServer({ OXICACHE_IDLE_TIMEOUT: "1" });
     try {
       // Pinging every 300 ms keeps the connection open across 1.5 s of
-      // silence; the default interval (100 s) never comes due, so that
-      // client loses its connection, which is what proves the pings did
-      // the work ...
+      // silence; with the default 100 s interval the other client loses its
+      // connection, proving the pings did the work ...
       const quietT = await tcp({
         port: server.port,
         token: "any",

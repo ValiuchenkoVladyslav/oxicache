@@ -81,8 +81,8 @@ async fn keepalive_outlives_the_server_idle_timeout() {
         .await
         .unwrap();
     // The same silence with a heartbeat that never comes due loses the
-    // connection, which is what proves the first client survived because
-    // of its pings; the next call gets a new one without being told.
+    // connection, proving the first client survived because of its pings;
+    // the next call reconnects transparently.
     let silent = Client::connect_with(addr, None, "t", Duration::from_secs(60))
         .await
         .unwrap();
@@ -513,10 +513,10 @@ async fn a_call_arriving_during_the_backoff_joins_the_attempt() {
     let c = Client::connect(fake.addr, "t").await.unwrap();
     c.ping().await.unwrap_err();
     // The backoff clock starts at that failure: the next attempt is no
-    // sooner than 100 ms after it. A call 20 ms into the wait neither
-    // fails fast nor connects on its own; it fails with the attempt. (The
-    // clock is anchored here, not after the sleep, so a stretched sleep on
-    // a loaded machine cannot shrink the window being asserted.)
+    // sooner than 100 ms after it. A call 20 ms into the wait neither fails
+    // fast nor connects on its own; it fails with the attempt. The clock is
+    // anchored here, not after the sleep, so a stretched sleep on a loaded
+    // machine cannot shrink the asserted window.
     let failed = std::time::Instant::now();
     assert_eq!(fake.accepts(), 2);
     let early = tokio::spawn({
@@ -718,9 +718,9 @@ async fn failed_reconnects_back_off() {
     let c = Client::connect(fake.addr, "t").await.unwrap();
     fake.stop();
     // The first attempt is immediate and refused; each failure starts the
-    // next backoff step (100 ms, then 200 ms). The clock for a step is
-    // anchored before the call whose failure starts it, so a loaded machine
-    // can only lengthen what is measured, never shorten it.
+    // next backoff step (100 ms, then 200 ms). Each step's clock is anchored
+    // before the call whose failure starts it, so a loaded machine can only
+    // lengthen what is measured.
     let mut before = std::time::Instant::now();
     let err = c.ping().await.unwrap_err();
     assert!(matches!(err, Error::Io(_) | Error::Closed), "{err}");

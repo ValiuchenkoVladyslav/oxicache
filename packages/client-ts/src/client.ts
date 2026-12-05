@@ -57,9 +57,8 @@ export interface DelOp {
 }
 
 /**
- * Any op a batch takes. `AnyGetOp` rather than `GetOp<unknown>` so that
- * the batch's element type does not steer `op.get`'s inference away from
- * its default.
+ * Any op a batch takes. `AnyGetOp`, not `GetOp<unknown>`, so the element type
+ * does not steer `op.get`'s inference away from its default.
  */
 export type BatchOp = AnyGetOp | SetOp | DelOp;
 
@@ -113,20 +112,16 @@ export class Client {
     return new Client(await transport);
   }
 
-  /**
-   * The value stored under `key`, or `null` if there is none. `T` is what
-   * the value decodes to and is not checked at runtime.
-   */
+  /** The value stored under `key`, or `null`. `T` is not checked at runtime. */
   async get<T = Value>(key: Bin): Promise<T | null> {
     const r = await this.transport.request(encodeGetFrame(key));
     return r.status === Status.NotFound ? null : decodeValue<T>(r.body);
   }
 
   /**
-   * Store `value` under `key`, replacing whatever was there. With `ttl`,
-   * the entry expires and reads as missing after that many milliseconds
-   * (rounded up to a whole millisecond, at least one); without it, it never
-   * does. A negative or non-finite `ttl` throws a `RangeError`.
+   * Store `value` under `key`, replacing any old value. With `ttl`, the entry
+   * expires after that many milliseconds (rounded up, at least 1); without it,
+   * never. A negative or non-finite `ttl` throws a `RangeError`.
    */
   async set<V>(key: Bin, value: V & Encodable<V>, ttl?: number): Promise<void> {
     await this.transport.request(
@@ -141,10 +136,9 @@ export class Client {
   }
 
   /**
-   * Send `ops` in one request and get one result per op, in order and
-   * typed after it (see {@link op}). Every op is answered on its own: a
-   * missing key is `null`/`false`, not an error; but an op the server
-   * refuses (a value too large, say) rejects the whole call with a
+   * Send `ops` in one request; one typed result per op, in order (see
+   * {@link op}). A missing key is `null`/`false`, not an error, but an op the
+   * server refuses (a value too large, say) rejects the whole call with a
    * `StatusError` naming its index. More than `MAX_ITEMS` ops throws a
    * `RangeError` before anything is sent.
    */
@@ -152,8 +146,7 @@ export class Client {
     ops: O,
   ): Promise<BatchResults<O>> {
     const frame = encodeBatchFrame(ops as readonly BatchItem[]);
-    // Replies are turned into results in one pass over the response body,
-    // with no intermediate reply objects.
+    // One pass over the response body, with no intermediate reply objects.
     const r = new Reader((await this.transport.request(frame)).body);
     const n = r.u32();
     if (n !== ops.length) {

@@ -1,10 +1,10 @@
-//! TCP client for oxicache. One [`Client`] owns one connection and is cheap
-//! to clone; calls from any number of tasks are pipelined onto it and matched
-//! to responses in order. Every client authenticates with a token as it
-//! connects. Keys are bytes; values are any serde type, stored as MessagePack
-//! (`rmp-serde`, structs as maps — the same encoding the TypeScript client
-//! writes, so both clients can read each other's values). `get` decodes into
-//! the type the caller names; there is no byte-level value API.
+//! TCP client for oxicache. A [`Client`] owns one connection, is cheap to
+//! clone, and pipelines calls from any number of tasks onto it, matching
+//! responses in order. It authenticates with a token on connect. Keys are
+//! bytes; values are any serde type stored as MessagePack (`rmp-serde`,
+//! structs as maps, the same encoding as the TypeScript client, so each can
+//! read the other's values). `get` decodes into the type the caller names;
+//! there is no byte-level value API.
 //!
 //! ```ignore
 //! let c = Client::connect(addr, "s3cret").await?;
@@ -28,37 +28,33 @@
 //! a set, `bool` for a del) or with that item's own error, so one refused
 //! item does not hide the others.
 //!
-//! The server closes a connection that stays silent for its idle timeout
-//! (300 s by default), so a client that has sent nothing for
-//! [`KEEPALIVE`](oxicache_wire::KEEPALIVE) (100 s) pings on its own; nothing
-//! is needed from the caller to keep a quiet client connected.
+//! The server closes a connection silent for its idle timeout (300 s by
+//! default), so a client that has sent nothing for
+//! [`KEEPALIVE`](oxicache_wire::KEEPALIVE) (100 s) pings on its own.
 //!
-//! A lost connection — closed by the server (idle timeout, restart) or the
-//! network — is reconnected lazily by the next call, which re-authenticates
-//! and re-issues the calls that were in flight once: every call it had not
-//! yet written, and the reads (get, ping) it had. A set, del or batch that
-//! may have reached the server fails with [`Error::Closed`] instead, since
-//! repeating it could change its answer (a del that removed the key would
-//! report it absent) or undo a newer write. Failed attempts back off from
-//! 100 ms to 5 s. A refused token
+//! A lost connection (server idle timeout or restart, or the network) is
+//! reconnected lazily by the next call, which re-authenticates and re-issues
+//! the in-flight calls once: every call not yet written, and the reads (get,
+//! ping) that were. A set, del or batch that may have reached the server
+//! fails with [`Error::Closed`] instead, since repeating it could change its
+//! answer (a del that removed the key would report it absent) or undo a
+//! newer write. Failed attempts back off from 100 ms to 5 s. A refused token
 //! or a server that does not speak the protocol is permanent: the client is
 //! dead and every call fails with that error. Status, encoding and decoding
 //! errors are the call's alone; the connection stays.
 //!
-//! Several servers with the keyspace spread over them are a [`Cluster`]:
-//! the same calls, with the server for each key picked by consistent
-//! hashing, and a server that stops answering dropped from the ring until
-//! it is back.
+//! A [`Cluster`] spreads the keyspace over several servers: the same calls,
+//! with each key's server picked by consistent hashing, and a server that
+//! stops answering dropped from the ring until it is back.
 //!
-//! A server started with `OXICACHE_TLS_CERT` speaks TLS; connect to it with
+//! A server started with `OXICACHE_TLS_CERT` speaks TLS; connect with
 //! [`Client::connect_tls`] and a [`Tls`] naming what to trust and who the
 //! server must be.
 //!
-//! With the `tracing` feature (off by default) the client emits
-//! connection-lifecycle events under the `oxicache_client` target: connects
-//! at DEBUG, reconnects at INFO, failed attempts and their backoff at WARN,
-//! fatal errors at ERROR, keepalive pings at TRACE. Requests themselves are
-//! never traced.
+//! The `tracing` feature (off by default) emits connection-lifecycle events
+//! under the `oxicache_client` target: connects at DEBUG, reconnects at INFO,
+//! failed attempts and their backoff at WARN, fatal errors at ERROR,
+//! keepalive pings at TRACE. Requests are never traced.
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -465,8 +461,7 @@ struct Inner {
     link: RwLock<Link>,
     slow: Mutex<Backoff>,
     /// Bumped when an attempt ends, so a caller that queued on `slow`
-    /// while one was running can tell it happened and share its outcome
-    /// instead of making its own.
+    /// meanwhile shares its outcome instead of making its own.
     attempts: AtomicU64,
     reconnects: AtomicU64,
 }
@@ -637,11 +632,10 @@ impl Client {
         self.inner.reconnects.load(Ordering::Relaxed)
     }
 
-    /// One request, re-issued once if the connection it was on is lost —
-    /// if it was never written, or is a read: a write or delete that may
-    /// have reached the server is not repeated, so its answer is never one
-    /// that its own first copy caused. `body` is a refcounted `Bytes`, so
-    /// keeping it for that is free.
+    /// One request, re-issued once if its connection is lost and it was
+    /// never written or is a read. A write or delete that may have reached
+    /// the server is not repeated, so its answer is never one its own first
+    /// copy caused. `body` is a refcounted `Bytes`, so keeping it is free.
     async fn call(&self, op: Op, body: Bytes) -> Result<(Status, Bytes)> {
         if body.len() > MAX_FRAME {
             return Err(Error::RequestTooLarge(body.len()));
@@ -989,12 +983,11 @@ async fn write_loop<W: AsyncWrite + Unpin>(
                     out.frame(op as u8, body);
                     match rx.try_recv() {
                         Ok(next) => msg = next,
-                        // The callers woken by the last reply batch are
-                        // about to queue their next request; one scheduler
-                        // turn lets them, so this flush carries those too.
-                        // Only worth it while the flush is small: large
-                        // bodies already fill a packet each, and holding
-                        // them back only delays the server.
+                        // Callers woken by the last reply batch are about
+                        // to queue their next request; one scheduler turn
+                        // lets this flush carry those too. Only while the
+                        // flush is small: large bodies fill a packet each,
+                        // and holding them back only delays the server.
                         Err(_) if !yielded && queued < YIELD_BELOW => {
                             yielded = true;
                             tokio::task::yield_now().await;

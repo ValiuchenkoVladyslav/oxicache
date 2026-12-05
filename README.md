@@ -24,28 +24,23 @@ multi-threaded runtime. No persistence.
   go before any live one is evicted.
 - **Compact records.** Each record is charged its real footprint (32-byte header, key and value
   in one slab chunk, plus its index and queue slots), so the process stays within the
-  configured capacity. It uses 2–18 % less memory per record than memcached 1.6 at 16 B–4 KB
-  values (docs/performance.md, round 17).
-- **Protocols.** A binary TCP protocol for anything that can open a socket, and the same frames
-  over HTTP/1.1 for edge runtimes and lambdas that only have `fetch`. A value written over TCP
-  is readable over HTTP.
+  configured capacity: 2–18 % less memory per record than memcached 1.6 at 16 B–4 KB values
+  (docs/performance.md, round 17).
+- **Protocols.** Binary frames over TCP, and the same frames over HTTP/1.1 for edge runtimes and
+  lambdas that only have `fetch`. Both serve one cache.
 - **Pipelining and batches.** Requests on a connection are answered in order, so clients
-  pipeline freely; a `BATCH` carries up to 65 536 GET/SET/SETEX/DEL ops in one round trip and answers
-  each one exactly as it would be answered alone — one refused item does not affect its
-  neighbours.
+  pipeline freely; a `BATCH` carries up to 65 536 GET/SET/SETEX/DEL ops in one round trip and
+  answers each as it would be answered alone, so one refused item does not affect the rest.
 - **Token auth, optionally over TLS.** A shared token is required on every connection; there is
   no unauthenticated mode. `OXICACHE_TLS_CERT` puts both listeners on TLS 1.3.
 - **Prometheus metrics.** `GET /metrics` reports hits/misses, evictions, expiries, auth failures, bytes
   and items used against capacity, open connections, and uptime.
-- **Encoding.** The Rust and TypeScript clients both store values as plain MessagePack, so they
-  read each other's data. Rust takes any `Serialize`/`DeserializeOwned` type; TypeScript takes
-  any MessagePack-representable value, checked at the type level.
-- **Clusters.** Several servers behind one keyspace, spread by consistent hashing in the client
-  — no proxy, no replication, exactly like memcached. Both clients implement the same ring, so
-  they agree on which server owns a key.
-- **Reconnects and failover.** TCP clients reconnect lazily on connection loss, with backoff,
-  and re-issue in-flight calls once where that cannot change their answer: unsent ones, and
-  reads. A cluster drops a server that keeps failing and lets it back in later.
+- **Encoding.** Both clients store values as plain MessagePack, so they read each other's
+  data.
+- **Clusters.** Several servers behind one keyspace, spread by consistent hashing in the client,
+  as with memcached. Both clients use the same ring.
+- **Reconnects and failover.** TCP clients reconnect lazily, with backoff, and re-issue
+  in-flight calls once where that cannot change their answer: unsent ones, and reads. A cluster drops a server that keeps failing and lets it back in later.
 - **Bounded by default.** 10 000 connections and a 300 s idle timeout out of the box, 64 MiB
   frames, and an authentication deadline on every new connection.
 
@@ -79,8 +74,7 @@ already sets it, so only bare-metal deployments need to.
 
 ### Container
 
-The `Dockerfile` builds the release binary and ships it on `debian:bookworm-slim`; it works with
-podman and docker alike:
+The `Dockerfile` builds the release binary on `debian:bookworm-slim`, for podman or docker:
 
 ```sh
 podman build -t oxicache .
@@ -140,8 +134,8 @@ Dropping the last clone closes the connection.
 
 ## TypeScript client
 
-`packages/client-ts` is a `Client` over a pluggable `Transport`, each transport on its own subpath
-so a bundle only carries the one it imports:
+`packages/client-ts` is a `Client` over a pluggable `Transport`; each transport has its own
+subpath, so a bundle carries only the one it imports:
 
 - `@oxicache/client/transport/tcp` — a `node:net` socket (`node:tls` with `tls`), with the same
   framing and pipelining as the Rust client. Node 22+ and Bun.
@@ -185,9 +179,8 @@ closed transport with `ClosedError`. `http({ fetch })` takes a custom `fetch` fo
 
 ## Clusters
 
-Several servers, one keyspace: each key belongs to exactly one of them, chosen by consistent
-hashing in the client. The servers know nothing of each other — there is no proxy, no replication
-and no data failover, exactly as with memcached.
+Each key belongs to exactly one server, chosen by consistent hashing in the client. The servers
+know nothing of each other: no proxy, no replication and no data failover, as with memcached.
 
 ```rust
 let cache = Cluster::connect(
@@ -217,16 +210,16 @@ servers.nodeFor("user:7");                            // "10.0.0.2:4433"
 servers.live();
 ```
 
-A cluster has the same API as one server, one pipelined connection per server, and is cheap to
-clone or share. Both clients implement the same ring and are pinned to the same answers by
-`testdata/ring.tsv`, so they hit the same server for a key — as long as they are given the same
-servers under the same **names**: the Rust client names a server by its `SocketAddr` printed, and
+A cluster has the same API as one server, keeps one pipelined connection per server, and is
+cheap to clone or share. Both clients are pinned to the same ring answers by `testdata/ring.tsv`,
+so they pick the same server for a key as long as they are given the same servers under the
+same **names**: the Rust client names a server by its `SocketAddr` printed, and
 the TypeScript client by the `name` given, character for character.
 
 After a few connection failures in a row a server is dropped from the ring, its keys go to the
 next server round, and it is let back in later; one answer of any kind puts it back at once.
-Moving keys is the memcached trade, not a free lunch: a key that moves is cold on its new server,
-and entries can go stale across an outage, so failover can be turned off where that matters.
+A key that moves is cold on its new server, and entries can go stale across an outage, so
+failover can be turned off where that matters.
 
 ## TLS
 
@@ -257,4 +250,5 @@ cargo test --workspace # wire, core, server, client-rs and cli unit + e2e tests
 ```
 
 The pre-commit hook (`.husky/pre-commit`) runs `cargo fmt --check`, `clippy -D warnings`,
-`cargo build`, `cargo test` (all features), then the TypeScript type check, `bun build` and `bun test`.
+`cargo build`, `cargo test` (with all features, then the client without them), then the TypeScript
+type check, `bun build`, `biome check` and `bun test`.

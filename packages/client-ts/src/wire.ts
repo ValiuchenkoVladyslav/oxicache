@@ -67,11 +67,10 @@ const U32 = 4;
 const U64 = 8;
 
 /**
- * A caller's TTL in whole milliseconds as the wire carries it: absent
- * (`undefined`, or `null` from untyped callers) is none, 0 on the wire;
- * any number, 0 included, is rounded up to at least 1, because on the wire 0
- * means "never expires" and a TTL that counted down to 0 must not. Throws
- * RangeError for a negative, non-finite or unsafe-integer TTL.
+ * A caller's TTL as the wire carries it, in whole milliseconds. Absent
+ * (`undefined`, or `null` from untyped callers) is 0, "never expires"; any
+ * number, 0 included, is rounded up to at least 1 so it cannot mean that.
+ * Throws RangeError for a negative, non-finite or unsafe-integer TTL.
  */
 export function ttlMs(ttl: number | undefined): number {
   if (ttl == null) return 0;
@@ -95,8 +94,8 @@ function storeU32(b: Uint8Array, pos: number, n: number): void {
 }
 
 /**
- * Scratch a string key is UTF-8-encoded into on its way to a frame — no
- * allocation, one copy into the frame. Valid until the next call.
+ * Scratch a string key is UTF-8-encoded into on its way to a frame, saving an
+ * allocation. Valid until the next call.
  */
 let scratch = new Uint8Array(256);
 
@@ -160,10 +159,7 @@ function checkCount(n: number): void {
   }
 }
 
-/**
- * Refuse a request body the server would refuse (and close the connection
- * over) before building it: the client side of `MAX_FRAME`.
- */
+/** The client side of `MAX_FRAME`: the server would refuse the body and close the connection. */
 function checkBody(len: number): void {
   if (len > MAX_FRAME) {
     throw new RangeError(
@@ -209,8 +205,7 @@ export function encodeSetFrame(
   const f = new Uint8Array(HEADER_LEN + len);
   f[0] = t ? Op.SetEx : Op.Set;
   storeU32(f, 1, len);
-  // Rounded up here too: a fraction of a millisecond sent as 0 would mean
-  // "never expires".
+  // Rounded up: a fraction sent as 0 would mean "never expires".
   if (t) storeU64(f, HEADER_LEN, Math.ceil(ttl));
   storeU32(f, HEADER_LEN + t, k.length);
   f.set(k, HEADER_LEN + t + U32);
@@ -232,13 +227,11 @@ export type BatchItem =
     };
 
 /**
- * A BATCH frame: `u32 count, count × (u8 op, u32 len, body)`, each body
- * exactly what the standalone op would carry. Throws RangeError past
- * `MAX_ITEMS`.
+ * A BATCH frame: `u32 count, count × (u8 op, u32 len, body)`, each body what
+ * the standalone op would carry. Throws RangeError past `MAX_ITEMS`.
  *
- * String keys are UTF-8-encoded straight into the frame, which is sized for
- * their longest possible form and trimmed to what was written: one
- * allocation per batch rather than one more per key.
+ * String keys are encoded straight into a frame sized for their longest UTF-8
+ * form and then trimmed: one allocation per batch, not one per key.
  */
 export function encodeBatchFrame(items: readonly BatchItem[]): Uint8Array {
   checkCount(items.length);
@@ -287,9 +280,8 @@ export function encodeBatchFrame(items: readonly BatchItem[]): Uint8Array {
 }
 
 /**
- * A BATCH frame carrying items that are already encoded, exactly as they
- * arrived inside another batch: what a batch split across the servers of a
- * cluster sends to each of them. Throws RangeError past `MAX_ITEMS`.
+ * A BATCH frame of items already encoded inside another batch: what a cluster
+ * sends each server when it splits one. Throws RangeError past `MAX_ITEMS`.
  */
 export function encodeBatchOf(items: readonly Uint8Array[]): Uint8Array {
   checkCount(items.length);
@@ -370,9 +362,8 @@ export class FrameReader {
   private start = 0;
   private end = 0;
   /**
-   * The chunk being parsed in place: frames are usually whole inside one
-   * chunk and then never touch the accumulation buffer — only a trailing
-   * partial frame is copied there.
+   * The chunk being parsed in place. Frames are usually whole inside one
+   * chunk, so only a trailing partial frame is copied into `buf`.
    */
   private direct: Uint8Array | null = null;
   private dpos = 0;

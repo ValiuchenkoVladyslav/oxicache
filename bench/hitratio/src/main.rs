@@ -1,8 +1,8 @@
 //! Look-aside hit-ratio benchmark: replays one deterministic key trace
-//! against oxicache (over TCP, or its engine in-process), memcached, or an exact
-//! LRU. Each request is a GET; a miss is followed by a SET of that key (the usual cache-aside
-//! pattern). Requests go in chunks of `CHUNK`: one batched GET, then SETs for
-//! the misses, so both servers see the same, slightly reordered, stream.
+//! against oxicache (over TCP, or its engine in-process), memcached, or an
+//! exact LRU. Each request is a GET, and a miss is followed by a SET of that
+//! key. Requests go in chunks of `CHUNK`: one batched GET, then SETs for the
+//! misses, so both servers see the same, slightly reordered, stream.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -64,8 +64,8 @@ fn trace(workload: &str, n: usize, seed: u64) -> Vec<u64> {
                 out.push(z.sample(&mut r));
             }
         }
-        // A Zipf hot set polluted by one-hit wonders
-        // (crawlers, long tail, unique ids) - here 50% of requests.
+        // A Zipf hot set polluted by one-hit wonders (crawlers, long tail,
+        // unique ids), here 50% of requests.
         "onehit" => {
             let z = Zipf::new(200_000, 0.9);
             for _ in 0..n {

@@ -300,9 +300,8 @@ async fn bench(
                     rng
                 };
                 // Reused across iterations: the bench client caps the whole
-                // loopback run, so per-request allocations here cost
-                // throughput. The batch buffers are sized for headers, keys
-                // and encoded values with room to spare.
+                // loopback run, so per-request allocations cost throughput.
+                // Batch buffers fit headers, keys and values with room to spare.
                 let write_bytes = batch * (key_len + value_size + 24);
                 let read_bytes = batch * (key_len + 8);
                 let mut ks: Vec<&[u8]> = Vec::with_capacity(batch);

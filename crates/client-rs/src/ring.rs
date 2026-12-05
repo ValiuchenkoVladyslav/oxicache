@@ -1,15 +1,13 @@
 //! The consistent-hash ring a [`Cluster`](crate::Cluster) picks a server
 //! with: every key belongs to one server, and adding or losing a server
-//! moves only the keys that server owns instead of reshuffling all of
-//! them.
+//! moves only that server's keys.
 //!
 //! Every client of one cluster has to agree on the mapping, so the recipe
 //! is fixed and spelled out rather than tuned:
 //!
 //! * a hash is MurmurHash3's 32-bit x86 variant with seed 0 (the `murmur3`
 //!   crate; `murmur-hash` on npm for TypeScript), which spreads
-//!   near-identical names — every server of a cluster looks like every
-//!   other — over the whole word;
+//!   near-identical server names over the whole word;
 //! * each server puts [`POINTS`] points on the ring, at
 //!   `hash("<name>#<i>")` for `i` in `0..POINTS`, where the name is the
 //!   server's address as it was given (`10.0.0.1:4433`);
@@ -76,9 +74,9 @@ impl Ring {
     }
 
     /// The server `key` belongs to: the first one clockwise from the key's
-    /// own hash that `live` accepts. With every server refused — a whole
-    /// cluster that is down — the key's own server, because trying it is
-    /// what finds out it is back.
+    /// own hash that `live` accepts. With every server refused (the whole
+    /// cluster down), the key's own server, since trying it is what finds
+    /// out it is back.
     pub(crate) fn locate(&self, key: &[u8], live: impl Fn(usize) -> bool) -> usize {
         let n = self.points.len();
         let h = hash(key);
@@ -245,9 +243,9 @@ mod tests {
         out
     }
 
-    /// The fixture is what the TypeScript client is tested against, so a
-    /// change here that changes where keys land shows up as this test
-    /// failing rather than as two clients disagreeing in production.
+    /// The TypeScript client is tested against the same fixture, so a change
+    /// in where keys land fails here rather than as two clients disagreeing
+    /// in production.
     #[test]
     fn the_fixture_is_what_this_ring_does() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE);
