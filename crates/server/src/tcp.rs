@@ -501,20 +501,24 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 }
             }
         };
-        if close {
-            out.flush(&mut s).await?;
-            return Ok(false);
-        }
         // Until AUTH the deadline is fixed; after it the idle clock restarts
         // at every wait, so a peer only has to move something within each
         // `idle` window, not finish a request. The flush is under the same
         // clock: a peer that stops reading would otherwise park this task
-        // (and its connection slot) forever.
+        // (and its connection slot) forever. An idle timeout too large to
+        // add to the clock is none.
         let deadline = if authed {
-            idle.map(|d| Instant::now() + d)
+            idle.and_then(|d| Instant::now().checked_add(d))
         } else {
             Some(auth_deadline)
         };
+        if close {
+            // The last reply before closing is bounded too, without an idle
+            // timeout by the auth one: the connection is going either way.
+            let deadline = deadline.or_else(|| Instant::now().checked_add(AUTH_TIMEOUT));
+            by(deadline, out.flush(&mut s)).await?;
+            return Ok(false);
+        }
         let Some(()) = by(deadline, out.flush(&mut s)).await? else {
             return Ok(true);
         };
@@ -1113,6 +1117,49 @@ mod tests {
         // Do not read for a while: the server's flush blocks on our full
         // receive buffer, gives up, and closes. Draining afterwards must
         // then end well short of the full 60 MiB reply.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let mut drained = Vec::new();
+        let n = tokio::time::timeout(Duration::from_secs(5), c.read_to_end(&mut drained))
+            .await
+            .expect("closed by the server")
+            .unwrap_or(drained.len());
+        assert!(n < 15 * big.len(), "reply was not cut short: {n} bytes");
+    }
+
+    /// The reply flushed before a refusing close is under the idle timeout
+    /// too: a peer that sends an oversized frame and stops reading does not
+    /// keep the connection open.
+    #[tokio::test]
+    async fn closing_flush_is_bounded_by_the_timeout() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let cache = Arc::new(Cache::new(
+            NonZeroUsize::new(64 << 20).unwrap(),
+            NonZeroUsize::new(1).unwrap(),
+        ));
+        let opts = opts().idle_timeout(Some(Duration::from_millis(200)));
+        let s = Server::bind("127.0.0.1:0".parse().unwrap(), cache, opts).unwrap();
+        let addr = s.local_addr();
+        tokio::spawn(async move { s.run().await });
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        auth(&mut c).await;
+        let big = vec![7u8; 4 << 20];
+        let set = wire::encode_set(b"k", &big);
+        c.write_all(&wire::encode_header(Op::Set as u8, set.len()))
+            .await
+            .unwrap();
+        c.write_all(&set).await.unwrap();
+        let mut hdr = [0u8; wire::HEADER_LEN];
+        c.read_exact(&mut hdr).await.unwrap();
+        // A 60 MiB reply, then a frame the server refuses and closes on.
+        let mut get = wire::BatchEncoder::new();
+        for _ in 0..15 {
+            get.get(b"k");
+        }
+        let get = get.finish();
+        let mut req = wire::encode_header(Op::Batch as u8, get.len()).to_vec();
+        req.extend_from_slice(&get);
+        req.extend_from_slice(&wire::encode_header(Op::Get as u8, MAX_FRAME + 1));
+        c.write_all(&req).await.unwrap();
         tokio::time::sleep(Duration::from_millis(600)).await;
         let mut drained = Vec::new();
         let n = tokio::time::timeout(Duration::from_secs(5), c.read_to_end(&mut drained))

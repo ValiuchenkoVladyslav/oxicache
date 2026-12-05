@@ -77,7 +77,8 @@ impl Config {
     fn env<T>(name: &str, default: Option<&str>, parse: impl Fn(&str) -> Result<T>) -> Result<T> {
         match std::env::var(name) {
             Ok(v) => parse(&v).map_err(|e| format!("{name}: {e}").into()),
-            Err(_) => match default {
+            Err(std::env::VarError::NotUnicode(_)) => Err(format!("{name}: must be UTF-8").into()),
+            Err(std::env::VarError::NotPresent) => match default {
                 Some(d) => parse(d),
                 None => Err(format!("{name} is required and must not be empty").into()),
             },

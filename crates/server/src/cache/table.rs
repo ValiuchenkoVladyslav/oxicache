@@ -558,7 +558,7 @@ impl Index {
         let old_t = unsafe { old.deref() };
         let mut n = old_t.buckets.len() * 2;
         'retry: loop {
-            let fresh = Table::new(n);
+            let mut fresh = Table::new(n);
             for b in old_t.buckets.iter() {
                 for s in &b.0 {
                     let w = s.load(Relaxed);
@@ -566,6 +566,9 @@ impl Index {
                         // SAFETY: entry alive; we only read its hash.
                         let e = unsafe { entry_at(w) };
                         if !self.place(&fresh, e.hash(), w, false) {
+                            // The handles placed so far still belong to
+                            // `old`: dropping this table must not free them.
+                            *fresh.owns.get_mut() = false;
                             n *= 2;
                             continue 'retry;
                         }

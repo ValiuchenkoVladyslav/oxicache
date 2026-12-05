@@ -500,6 +500,28 @@ describe("reconnect", () => {
     }
   });
 
+  test("writes that may have been applied are not repeated", async () => {
+    // Connection 0 hangs up on the first request; every later one answers.
+    const fake = fakeServer((s, n, f) => {
+      if (f.tag === Op.Auth) s.write(ok);
+      else if (n === 0) s.end();
+      else s.write(oneValue);
+    });
+    try {
+      const t = await tcp({ port: fake.port, token: "any" });
+      const c = await Client.connect(t);
+      // A repeated DEL would answer "not found" for the key it removed.
+      await expect(c.del("a")).rejects.toBeInstanceOf(ClosedError);
+      expect(fake.accepts).toBe(1);
+      // The next call reconnects as usual.
+      expect(await c.get<number>("a")).toBe(1);
+      expect(fake.accepts).toBe(2);
+      c.close();
+    } finally {
+      fake.stop();
+    }
+  });
+
   test("a retried call is not retried again", async () => {
     // Every connection hangs up on its first request.
     const fake = fakeServer((s, _n, f) => {

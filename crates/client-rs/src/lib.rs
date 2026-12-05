@@ -35,8 +35,12 @@
 //!
 //! A lost connection — closed by the server (idle timeout, restart) or the
 //! network — is reconnected lazily by the next call, which re-authenticates
-//! and re-issues the calls that were in flight once (every op is
-//! idempotent). Failed attempts back off from 100 ms to 5 s. A refused token
+//! and re-issues the calls that were in flight once: every call it had not
+//! yet written, and the reads (get, ping) it had. A set, del or batch that
+//! may have reached the server fails with [`Error::Closed`] instead, since
+//! repeating it could change its answer (a del that removed the key would
+//! report it absent) or undo a newer write. Failed attempts back off from
+//! 100 ms to 5 s. A refused token
 //! or a server that does not speak the protocol is permanent: the client is
 //! dead and every call fails with that error. Status, encoding and decoding
 //! errors are the call's alone; the connection stays.
@@ -94,6 +98,10 @@ pub enum Error {
     Decode(#[from] wire::DecodeError),
     #[error("response of {0} bytes exceeds the client limit of {MAX_FRAME}")]
     ResponseTooLarge(usize),
+    /// Refused before sending: the server would refuse it and close the
+    /// connection, failing every other call on it.
+    #[error("request of {0} bytes exceeds the limit of {MAX_FRAME}")]
+    RequestTooLarge(usize),
     #[error("serialize: {0}")]
     Serialize(#[from] rmp_serde::encode::Error),
     #[error("deserialize: {0}")]
@@ -124,6 +132,9 @@ const BACKOFF_MAX: Duration = Duration::from_secs(5);
 /// A response as the reader hands it over: `Ok` and `NotFound` with their
 /// body, any other status already turned into the error it means.
 type Answer = oneshot::Sender<Result<(Status, Bytes)>>;
+
+/// A request the connection lost before writing it.
+struct Unsent;
 type Request = (Op, Bytes, Answer);
 
 /// How to speak TLS to the server: what its certificate must chain to
@@ -369,12 +380,23 @@ impl Conn {
     /// Queue one request and wait for its reply. `Closed` means this
     /// connection is gone, nothing else does.
     async fn send(&self, op: Op, body: Bytes) -> Result<(Status, Bytes)> {
+        self.try_send(op, body).await.unwrap_or(Err(Error::Closed))
+    }
+
+    /// [`send`](Self::send), telling a request that never reached the
+    /// socket (`Unsent`, so re-issuing it cannot apply it twice) from one
+    /// that may have (`Closed`).
+    async fn try_send(
+        &self,
+        op: Op,
+        body: Bytes,
+    ) -> std::result::Result<Result<(Status, Bytes)>, Unsent> {
         let (reply, rx) = oneshot::channel();
-        self.tx
-            .send((op, body, reply))
-            .await
-            .map_err(|_| Error::Closed)?;
-        rx.await.map_err(|_| Error::Closed)?
+        self.tx.send((op, body, reply)).await.map_err(|_| Unsent)?;
+        // The reader answers every request handed to the socket, `Closed`
+        // if the connection went first; a reply dropped unanswered was still
+        // queued in the writer.
+        rx.await.map_err(|_| Unsent)
     }
 
     /// Why this connection ended, if it has; `None` while it is live.
@@ -615,9 +637,15 @@ impl Client {
         self.inner.reconnects.load(Ordering::Relaxed)
     }
 
-    /// One request, re-issued once if the connection it was on is lost;
-    /// `body` is a refcounted `Bytes`, so keeping it for that is free.
+    /// One request, re-issued once if the connection it was on is lost —
+    /// if it was never written, or is a read: a write or delete that may
+    /// have reached the server is not repeated, so its answer is never one
+    /// that its own first copy caused. `body` is a refcounted `Bytes`, so
+    /// keeping it for that is free.
     async fn call(&self, op: Op, body: Bytes) -> Result<(Status, Bytes)> {
+        if body.len() > MAX_FRAME {
+            return Err(Error::RequestTooLarge(body.len()));
+        }
         let inner = &self.inner;
         let mut conn = match inner.current()? {
             Some(conn) => conn,
@@ -625,8 +653,12 @@ impl Client {
         };
         let mut retried = false;
         loop {
-            match conn.send(op, body.clone()).await {
-                Err(Error::Closed) if !retried => {
+            let (res, repeatable) = match conn.try_send(op, body.clone()).await {
+                Ok(res) => (res, matches!(op, Op::Get | Op::Ping)),
+                Err(Unsent) => (Err(Error::Closed), true),
+            };
+            match res {
+                Err(Error::Closed) if repeatable && !retried => {
                     conn = inner.recover(Some(&conn)).await?;
                     retried = true;
                 }
@@ -1066,4 +1098,11 @@ async fn read_loop<R: AsyncRead + Unpin>(
         Lost::Fatal(f) => tracing::error!(error = %f.error(), "connection dead"),
     }
     let _ = lost.set(why);
+    // Answer every request the writer handed to the socket, so its caller
+    // knows it may have been applied. Closing first means the writer queues
+    // nothing more: what it still holds is dropped unwritten.
+    pending.close();
+    while let Ok(reply) = pending.try_recv() {
+        let _ = reply.send(Err(Error::Closed));
+    }
 }

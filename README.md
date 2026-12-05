@@ -41,9 +41,9 @@ multi-threaded runtime. No persistence.
 - **Clusters.** Several servers behind one keyspace, spread by consistent hashing in the client
   — no proxy, no replication, exactly like memcached. Both clients implement the same ring, so
   they agree on which server owns a key.
-- **Reconnects and failover.** TCP clients reconnect lazily on connection loss and re-issue the
-  in-flight calls once, with backoff; a cluster drops a server that keeps failing and lets it
-  back in later.
+- **Reconnects and failover.** TCP clients reconnect lazily on connection loss, with backoff,
+  and re-issue in-flight calls once where that cannot change their answer: unsent ones, and
+  reads. A cluster drops a server that keeps failing and lets it back in later.
 - **Bounded by default.** 10 000 connections and a 300 s idle timeout out of the box, 64 MiB
   frames, and an authentication deadline on every new connection.
 

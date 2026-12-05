@@ -166,10 +166,11 @@ function keyOf(op: number, body: Uint8Array): Uint8Array {
   if (op !== Op.Set && op !== Op.SetEx) return body;
   const s = op === Op.SetEx ? U64 : 0;
   const len =
-    (body[s] as number) |
-    ((body[s + 1] as number) << 8) |
-    ((body[s + 2] as number) << 16) |
-    ((body[s + 3] as number) << 24);
+    ((body[s] as number) |
+      ((body[s + 1] as number) << 8) |
+      ((body[s + 2] as number) << 16) |
+      ((body[s + 3] as number) << 24)) >>>
+    0;
   return body.subarray(s + U32, s + U32 + len);
 }
 
