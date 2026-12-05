@@ -102,25 +102,29 @@ pub trait App {
     fn handle(&self, ctx: u8, body: &[u8]) -> Response;
 }
 
-#[derive(Clone, Copy)]
 enum Framing {
     Length(usize),
-    Chunked,
+    Chunked(Chunks),
+}
+
+/// A chunked body being decoded.
+struct Chunks {
+    /// The body decoded so far.
+    body: BytesMut,
+    limit: usize,
+    /// Bytes left in the current chunk; `None` before a size line.
+    left: Option<usize>,
 }
 
 /// A request whose head is parsed and whose body is still arriving.
 struct Pending {
     ctx: u8,
-    limit: usize,
     framing: Framing,
     keep_alive: bool,
     http10: bool,
+    head: bool,
     /// `Expect: 100-continue` not yet answered.
     expect_continue: bool,
-    /// Chunked only: the body decoded so far, and the bytes left in the
-    /// current chunk (`None` before a size line).
-    body: BytesMut,
-    chunk_left: Option<usize>,
 }
 
 /// Queue `res` on `out`: the head copied, the body by [`FrameWriter`]'s
@@ -178,6 +182,13 @@ fn parse_decimal(v: &[u8]) -> Option<usize> {
 }
 
 fn parse_hex(v: &[u8]) -> Option<usize> {
+    // Leading zeros are valid (`1*HEXDIG`) and do not count toward the cap.
+    let zeros = v.iter().take_while(|&&c| c == b'0').count();
+    let v = if zeros == v.len() {
+        v.get(..1).unwrap_or_default()
+    } else {
+        &v[zeros..]
+    };
     if v.is_empty() || v.len() > 15 || !v.iter().all(u8::is_ascii_hexdigit) {
         return None;
     }
@@ -201,10 +212,10 @@ enum Chunked {
     Bad(Response),
 }
 
-/// Decode chunked framing from `buf` into `p.body`.
-fn decode_chunked(buf: &mut BytesMut, p: &mut Pending) -> Chunked {
+/// Decode chunked framing from `buf` into `c.body`.
+fn decode_chunked(buf: &mut BytesMut, c: &mut Chunks) -> Chunked {
     loop {
-        match p.chunk_left {
+        match c.left {
             // The CRLF that ends a chunk's data.
             Some(0) => {
                 if buf.len() < 2 {
@@ -214,16 +225,16 @@ fn decode_chunked(buf: &mut BytesMut, p: &mut Pending) -> Chunked {
                     return Chunked::Bad(bad(400, "malformed chunk"));
                 }
                 buf.advance(2);
-                p.chunk_left = None;
+                c.left = None;
             }
             Some(n) => {
                 if buf.is_empty() {
                     return Chunked::Need;
                 }
                 let take = n.min(buf.len());
-                p.body.extend_from_slice(&buf[..take]);
+                c.body.extend_from_slice(&buf[..take]);
                 buf.advance(take);
-                p.chunk_left = Some(n - take);
+                c.left = Some(n - take);
             }
             None => {
                 let Some(eol) = find_crlf(buf) else {
@@ -266,11 +277,11 @@ fn decode_chunked(buf: &mut BytesMut, p: &mut Pending) -> Chunked {
                         }
                     }
                 }
-                if p.body.len().saturating_add(size) > p.limit {
-                    return Chunked::Bad(too_large(None, p.limit));
+                if c.body.len().saturating_add(size) > c.limit {
+                    return Chunked::Bad(too_large(None, c.limit));
                 }
                 buf.advance(eol + 2);
-                p.chunk_left = Some(size);
+                c.left = Some(size);
             }
         }
     }
@@ -337,6 +348,9 @@ fn parse_head<A: App>(buf: &mut BytesMut, app: &A) -> Parsed {
         } else if name.eq_ignore_ascii_case("authorization") {
             authorization = Some(h.value);
         } else if name.eq_ignore_ascii_case("host") {
+            if host {
+                return Parsed::Answer(bad(400, "duplicate host"));
+            }
             host = true;
         } else if name.eq_ignore_ascii_case("expect") {
             // HTTP/1.0 predates Expect; such a request is not answered 100.
@@ -375,18 +389,20 @@ fn parse_head<A: App>(buf: &mut BytesMut, app: &A) -> Parsed {
     let framing = match length {
         Some(l) if l > limit => return Parsed::Answer(too_large(Some(l), limit)),
         Some(l) => Framing::Length(l),
-        None if chunked => Framing::Chunked,
+        None if chunked => Framing::Chunked(Chunks {
+            body: BytesMut::new(),
+            limit,
+            left: None,
+        }),
         None => Framing::Length(0),
     };
     Parsed::Ready(Pending {
         ctx,
-        limit,
         framing,
         keep_alive,
         http10,
+        head: head_only,
         expect_continue,
-        body: BytesMut::new(),
-        chunk_left: None,
     })
 }
 
@@ -430,31 +446,31 @@ fn next<A: App>(
             Parsed::Answer(res) => return Some(res),
         },
     };
-    let res = match p.framing {
-        Framing::Length(l) if rbuf.len() < l => {
-            rbuf.reserve((l - rbuf.len()).min(MAX_RESERVE));
+    let res = match &mut p.framing {
+        Framing::Length(l) if rbuf.len() < *l => {
+            rbuf.reserve((*l - rbuf.len()).min(MAX_RESERVE));
             None
         }
         Framing::Length(l) => {
-            let res = app.handle(p.ctx, &rbuf[..l]);
-            rbuf.advance(l);
+            let res = app.handle(p.ctx, &rbuf[..*l]);
+            rbuf.advance(*l);
             Some(res)
         }
-        Framing::Chunked => match decode_chunked(rbuf, p) {
+        Framing::Chunked(c) => match decode_chunked(rbuf, c) {
             Chunked::Need => None,
-            Chunked::Done => Some(app.handle(p.ctx, &p.body)),
+            Chunked::Done => Some(app.handle(p.ctx, &c.body)),
             Chunked::Bad(res) => return Some(res),
         },
     };
-    let Some(res) = res else {
+    let Some(mut res) = res else {
         if std::mem::take(&mut p.expect_continue) {
             out.put_slice(CONTINUE);
         }
         return None;
     };
-    let mut res = res;
     res.close |= !p.keep_alive;
     res.http10 = p.http10;
+    res.head = p.head;
     *pending = None;
     Some(res)
 }
@@ -484,56 +500,60 @@ where
     let mut pending: Option<Pending> = None;
     let mut stopping = *stop.borrow();
     let mut first = Some(first_deadline);
-    let mut deadline = earliest(after(idle), first);
+    let mut deadline = until(idle, first);
+    // The read buffer held more than MAX_KEPT: replace it once that input is
+    // answered. Not `capacity()`, which only counts space past the read
+    // position and so can be small while the whole allocation is not.
+    let mut grown = false;
     loop {
         // Answer the complete requests already buffered, up to MAX_OUT of
         // responses at a time.
-        let mut full = false;
-        let close = loop {
-            if out.len() >= MAX_OUT {
-                full = true;
-                break false;
-            }
+        let (mut close, mut answered) = (false, false);
+        while !close && out.len() < MAX_OUT {
             let Some(res) = next(&mut rbuf, &mut pending, app, &mut out) else {
-                break false;
+                break;
             };
             let keep_alive = !res.close && !stopping;
             push(&mut out, res, keep_alive);
-            if !keep_alive {
-                break true;
+            close = !keep_alive;
+            answered = true;
+            if keep_alive {
+                first = None;
             }
+        }
+        // Only an authenticated head gets its body read.
+        if pending.is_some() {
             first = None;
-            deadline = after(idle);
-        };
+        }
+        let full = out.len() >= MAX_OUT;
         if !out.is_empty() {
-            let mut flush = std::pin::pin!(async {
+            let flush = async {
                 out.flush(&mut s).await?;
                 s.flush().await
-            });
-            // A timer only for a flush that does not complete at once: the
-            // common case is one write into an empty socket buffer.
-            let now = std::future::poll_fn(|cx| Poll::Ready(flush.as_mut().poll(cx))).await;
-            match now {
-                Poll::Ready(r) => r?,
-                Poll::Pending => {
-                    let deadline = earliest(after(idle), first);
-                    if crate::tcp::by(deadline, flush).await?.is_none() {
-                        return Ok(());
-                    }
-                }
-            }
-            if full {
-                // More requests may be buffered: answer them before reading.
-                continue;
+            };
+            // Without an idle timeout, the last flush is still bounded.
+            let limit = idle.or(close.then_some(LINGER));
+            if soon(|| until(limit, first), flush).await?.is_none() {
+                return Ok(());
             }
         }
         if close || stopping && pending.is_none() && rbuf.is_empty() {
-            return linger(s, rbuf).await;
+            return linger(s).await;
         }
-        if pending.is_none() && rbuf.capacity() > MAX_KEPT && rbuf.len() < READ_CHUNK {
+        // The wait for the next head counts from the end of the flush; a
+        // body read, from the last read.
+        if answered || pending.is_some() {
+            deadline = until(idle, first);
+        }
+        if full {
+            // More requests may be buffered: answer them before reading.
+            continue;
+        }
+        if grown && pending.is_none() && rbuf.len() < READ_CHUNK {
             let mut fresh = BytesMut::with_capacity(READ_CHUNK);
             fresh.extend_from_slice(&rbuf);
             rbuf = fresh;
+            grown = false;
         }
         if rbuf.capacity() - rbuf.len() < 1024 {
             rbuf.reserve(READ_CHUNK);
@@ -548,15 +568,14 @@ where
             }
             r = crate::tcp::by(deadline, s.read_buf(&mut rbuf)) => match r? {
                 Some(n) => n,
-                None => return linger(s, rbuf).await,
+                // Timed out: nothing was answered, so nothing to linger for.
+                None => return Ok(()),
             },
         };
         if n == 0 {
-            return linger(s, rbuf).await;
+            return linger(s).await;
         }
-        if pending.is_some() {
-            deadline = earliest(after(idle), first);
-        }
+        grown |= rbuf.len() > MAX_KEPT;
     }
 }
 
@@ -564,29 +583,42 @@ where
 /// whatever the peer still sends, for at most [`LINGER`]: closing with
 /// unread input would reset the connection, and a client still sending a
 /// refused body would see the reset instead of the response.
-async fn linger<S: AsyncRead + AsyncWrite + Unpin>(mut s: S, mut buf: BytesMut) -> io::Result<()> {
-    let _ = crate::tcp::by(after(Some(LINGER_READ)), s.shutdown()).await;
+async fn linger<S: AsyncRead + AsyncWrite + Unpin>(mut s: S) -> io::Result<()> {
+    // Its own buffer: the read buffer may be large and is dropped now.
+    let mut buf = BytesMut::new();
+    let _ = crate::tcp::by(Some(Instant::now() + LINGER_READ), s.shutdown()).await;
     let end = Instant::now() + LINGER;
     loop {
         buf.clear();
         buf.reserve(READ_CHUNK);
-        let wait = earliest(after(Some(LINGER_READ)), Some(end));
-        match crate::tcp::by(wait, s.read_buf(&mut buf)).await {
+        let wait = (Instant::now() + LINGER_READ).min(end);
+        match crate::tcp::by(Some(wait), s.read_buf(&mut buf)).await {
             Ok(Some(n)) if n > 0 => {}
             _ => return Ok(()),
         }
     }
 }
 
-/// `now + d`; `None` for no timeout, or one too far away to represent.
-fn after(d: Option<Duration>) -> Option<Instant> {
-    d.and_then(|d| Instant::now().checked_add(d))
-}
-
-fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
-    match (a, b) {
+/// `now + idle`, but no later than `cap`; `None` for no deadline. An idle
+/// timeout too far away to represent is none.
+fn until(idle: Option<Duration>, cap: Option<Instant>) -> Option<Instant> {
+    match (idle.and_then(|d| Instant::now().checked_add(d)), cap) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
+    }
+}
+
+/// [`crate::tcp::by`] with the deadline taken only if `fut` does not
+/// complete on its first poll: no clock read and no timer for the common
+/// flush, one write into an empty socket buffer.
+async fn soon<T>(
+    deadline: impl FnOnce() -> Option<Instant>,
+    fut: impl Future<Output = io::Result<T>>,
+) -> io::Result<Option<T>> {
+    let mut fut = std::pin::pin!(fut);
+    match std::future::poll_fn(|cx| Poll::Ready(fut.as_mut().poll(cx))).await {
+        Poll::Ready(r) => r.map(Some),
+        Poll::Pending => crate::tcp::by(deadline(), fut).await,
     }
 }
 
@@ -748,23 +780,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn keep_alive_follows_version_and_connection_header() {
-        // HTTP/1.0 closes by default...
-        let out =
-            exchange(b"POST /a HTTP/1.0\r\ncontent-length: 0\r\n\r\nPOST /a HTTP/1.0\r\n\r\n")
-                .await;
-        assert_eq!(out.matches("HTTP/1.1 200").count(), 1);
-        assert!(out.contains("connection: close"));
-        // ...unless asked to keep alive; `close` on 1.1 closes.
-        let out = exchange(
-            b"POST /a HTTP/1.0\r\nconnection: keep-alive\r\n\r\n\
-              POST /a HTTP/1.1\r\nhost: h\r\nconnection: close\r\n\r\nPOST /a HTTP/1.1\r\nhost: h\r\n\r\n",
-        )
-        .await;
-        assert_eq!(out.matches("HTTP/1.1 200").count(), 2, "{out}");
-    }
-
-    #[tokio::test]
     async fn early_answer_keeps_the_connection_only_without_a_body() {
         let out =
             exchange(b"POST /early HTTP/1.1\r\nhost: h\r\n\r\nPOST /a HTTP/1.1\r\nhost: h\r\n\r\n")
@@ -799,32 +814,6 @@ mod tests {
     async fn query_and_absolute_form_are_routed_by_path() {
         let out = exchange(b"POST http://h:1/early?x=1 HTTP/1.1\r\nhost: h\r\n\r\n").await;
         assert!(out.starts_with("HTTP/1.1 404 "), "{out}");
-    }
-
-    #[tokio::test]
-    async fn large_bodies_are_written_whole() {
-        let body = vec![b'q'; 60];
-        let mut req = b"POST /a HTTP/1.1\r\nhost: h\r\ncontent-length: 60\r\n\r\n".to_vec();
-        req.extend_from_slice(&body);
-        let out = exchange(&req).await;
-        assert!(out.ends_with(&*String::from_utf8_lossy(&body)));
-        // By reference: a body over INLINE_BODY between two inline ones.
-        let mut o = FrameWriter::new();
-        push(&mut o, Response::new(200, "a", false), true);
-        push(
-            &mut o,
-            Response::new(200, vec![b'b'; INLINE_BODY], false),
-            true,
-        );
-        push(&mut o, Response::new(200, "c", false), true);
-        let mut sink = Vec::new();
-        o.flush(&mut sink).await.unwrap();
-        let s = String::from_utf8(sink).unwrap();
-        assert!(s.ends_with(&format!(
-            "{}HTTP/1.1 200 OK\r\ncontent-length: 1\r\n\r\nc",
-            "b".repeat(INLINE_BODY)
-        )));
-        assert!(o.is_empty());
     }
 
     #[tokio::test(start_paused = true)]
@@ -876,16 +865,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn connection_headers_and_http10() {
+    async fn keep_alive_follows_version_and_connection_header() {
+        // HTTP/1.0 closes by default...
+        let out =
+            exchange(b"POST /a HTTP/1.0\r\ncontent-length: 0\r\n\r\nPOST /a HTTP/1.0\r\n\r\n")
+                .await;
+        assert_eq!(out.matches("HTTP/1.1 200").count(), 1);
+        assert!(out.contains("connection: close"));
+        // ...unless asked to keep alive, which is acknowledged (or a 1.0
+        // client would not reuse it); `close` on 1.1 closes.
+        let out = exchange(
+            b"POST /a HTTP/1.0\r\nconnection: keep-alive\r\n\r\n\
+              POST /a HTTP/1.1\r\nhost: h\r\nconnection: close\r\n\r\nPOST /a HTTP/1.1\r\nhost: h\r\n\r\n",
+        )
+        .await;
+        assert_eq!(out.matches("HTTP/1.1 200").count(), 2, "{out}");
+        assert!(out.contains("connection: keep-alive"), "{out}");
         // `close` wins whatever the order.
         let out = exchange(
             b"POST /a HTTP/1.0\r\nconnection: close, keep-alive\r\n\r\nPOST /a HTTP/1.0\r\n\r\n",
         )
         .await;
         assert_eq!(out.matches("HTTP/1.1 200").count(), 1, "{out}");
-        // A 1.0 keep-alive is acknowledged, or a 1.0 client would not reuse it.
-        let out = exchange(b"POST /a HTTP/1.0\r\nconnection: keep-alive\r\n\r\n").await;
-        assert!(out.contains("connection: keep-alive"), "{out}");
         // HTTP/1.0 with chunked framing is answered, then closed.
         let out = exchange(
             b"POST /a HTTP/1.0\r\nconnection: keep-alive\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n\
@@ -968,5 +969,60 @@ mod tests {
         let _ = c.read(&mut buf).await.unwrap();
         tokio::time::sleep(Duration::from_secs(60)).await;
         assert!(!task.is_finished());
+    }
+
+    #[tokio::test]
+    async fn duplicate_host_is_refused_and_zero_padded_chunk_sizes_are_not() {
+        let out = exchange(b"POST /a HTTP/1.1\r\nhost: a\r\nhost: b\r\n\r\n").await;
+        assert!(out.starts_with("HTTP/1.1 400 "), "{out}");
+        let out = exchange(
+            b"POST /a HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n\
+              00000000000000002\r\nhi\r\n00000000000000000\r\n\r\n",
+        )
+        .await;
+        assert_eq!(out, "HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\n\x02hi");
+    }
+
+    #[tokio::test]
+    async fn head_skips_a_handled_body_too() {
+        let out = exchange(b"HEAD /a HTTP/1.1\r\nhost: h\r\n\r\n").await;
+        assert_eq!(out, "HTTP/1.1 200 OK\r\ncontent-length: 1\r\n\r\n");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_authenticated_body_is_not_held_to_the_first_deadline() {
+        let (mut c, _tx, _task) =
+            start_with(Some(Duration::from_secs(300)), Duration::from_secs(30));
+        c.write_all(b"POST /a HTTP/1.1\r\nhost: h\r\ncontent-length: 2\r\n\r\nh")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        c.write_all(b"i").await.unwrap();
+        let want = b"HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\n\x02hi";
+        let mut buf = vec![0; want.len()];
+        c.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf[..], want);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_wait_for_a_request_counts_from_the_end_of_the_flush() {
+        let (mut c, _tx, _task) = start(Some(Duration::from_secs(5)));
+        c.write_all(b"POST /big HTTP/1.1\r\nhost: h\r\n\r\n")
+            .await
+            .unwrap();
+        // A slow reader: the flush takes 4 s of the 5...
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        let mut buf = vec![0; BIG + 64];
+        let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {BIG}\r\n\r\n");
+        c.read_exact(&mut buf[..head.len() + BIG]).await.unwrap();
+        // ...and the next request, 2 s later, is still answered.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        c.write_all(b"POST /a HTTP/1.1\r\nhost: h\r\n\r\n")
+            .await
+            .unwrap();
+        let want = b"HTTP/1.1 200 OK\r\ncontent-length: 1\r\n\r\n\x02";
+        let mut buf = vec![0; want.len()];
+        c.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf[..], want);
     }
 }

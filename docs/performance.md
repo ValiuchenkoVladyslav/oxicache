@@ -1008,6 +1008,28 @@ The in-place flush also serves the framed TCP front end (3 alternating rounds, m
 11.54 → 11.24 µs at 8 × 1 (−2.6 %), 8.13 → 7.98 µs at 64 × 1 (−1.8 %), 1.24 → 1.24 µs at
 8 × 16.
 
+Second review round. Fixed:
+- The read-buffer shrink tested `BytesMut::capacity()`, which counts only the space past the
+  read position. After bodies near a power of two (16 or 32 MiB) it saw ~128 KiB and kept the
+  whole allocation: 8 idle keep-alive connections after one 32 MiB body each held 356 MB RSS.
+  The buffer is now replaced whenever it held more than 1 MiB (36 MB in the same probe), and
+  the lingering close reads into its own small buffer.
+- The 30 s first-request cap also ran over the body of an authenticated first request, so a
+  slow upload on a fresh connection was cut at 30 s. It now ends with the authenticated head.
+- The wait for the next request head counted from when the response was queued, not from the
+  end of its flush, so a slow reader of a large response could find the connection closed.
+- A read deadline that expires closes without lingering (nothing was answered).
+- Two `Host` headers are refused; zero-padded chunk sizes are accepted; HEAD skips the body
+  on every path; the last flush is bounded even with no idle timeout.
+
+Simplified: `tcp::Server` and `HttpServer` are one generic `Front<P>` (bind, accessors, accept
+and drain written once); `Pending` keeps chunked-only state in `Framing::Chunked`; deadline
+helpers merged. A shutdown test that passed even when shutdown did nothing now checks it.
+CPU per request against the commit before (alternating rounds, medians): HTTP 8 × 1
+12.19 → 12.52 µs (+2.7 %, within the spread of 11.7–13.2), 8 × 16 1.27 → 1.25 µs; TCP 8 × 1
+12.34 → 12.12, 64 × 1 8.71 → 8.40, 8 × 16 1.39 → 1.41 µs: neutral, on a noisier box than the
+rounds above.
+
 ## TCP front end: runtime check (2026-12-05)
 
 Is there a faster runtime or library for the framed TCP front end? There is no library

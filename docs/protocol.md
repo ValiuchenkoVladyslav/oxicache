@@ -177,7 +177,7 @@ reset. A 401 carries `WWW-Authenticate: Bearer` and a 405 `Allow`; a HEAD reques
 headers without the body.
 
 Routing uses the path before the query; an absolute-form target (`http://host/path`) is routed
-by its path. HTTP/1.1 requests must carry `Host` (400 otherwise). `Expect: 100-continue` is
+by its path. HTTP/1.1 requests must carry exactly one `Host` (400 otherwise). `Expect: 100-continue` is
 honoured on HTTP/1.1. A request body is framed by `Content-Length` or plain
 `Transfer-Encoding: chunked`; any other transfer coding is refused with 501, and a request with
 both, with conflicting lengths, or with control characters in a chunk line or trailer with
