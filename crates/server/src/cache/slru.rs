@@ -241,6 +241,17 @@ fn glibc_layout(size: usize) -> std::alloc::Layout {
         .expect("entry size overflow")
 }
 
+/// Whether an entry for `key`/`value` can ever be resident in a shard of
+/// `capacity` bytes.
+#[inline]
+pub fn check_fits(key: &[u8], value: &[u8], capacity: usize) -> Result<(), TooLarge> {
+    let cost = cost_of(key.len(), value.len());
+    if cost > capacity {
+        return Err(TooLarge { cost, capacity });
+    }
+    Ok(())
+}
+
 impl Entry {
     /// `deadline` is a [`clock`](super::clock) reading up to
     /// [`MAX_DEADLINE`], or 0 for none.
@@ -311,27 +322,8 @@ impl Entry {
         unsafe { std::slice::from_raw_parts(self.data().add(h.klen as usize), h.len as usize) }
     }
 
-    /// Hint the CPU to fetch this entry's header and the first few data lines.
-    #[inline]
-    pub fn prefetch(&self) {
-        #[cfg(target_arch = "x86_64")]
-        {
-            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-            let p = self.0.as_ptr() as *const i8;
-            let h = self.header();
-            let lines = ((HEADER + h.klen as usize + h.len as usize) / 64).min(3) + 1;
-            // SAFETY: prefetch is a pure hint; it never faults or dereferences.
-            unsafe {
-                for i in 0..lines {
-                    _mm_prefetch(p.add(i * 64), _MM_HINT_T0);
-                }
-            }
-        }
-    }
-
     /// Hint the CPU to fetch only the header line: enough for the queue,
-    /// flags and [`cost`](Self::cost), which is all a queue walk reads —
-    /// [`prefetch`](Self::prefetch) would pull value lines in for nothing.
+    /// flags and [`cost`](Self::cost), which is all a queue walk reads.
     #[inline]
     pub(super) fn prefetch_header(&self) {
         #[cfg(target_arch = "x86_64")]
@@ -678,18 +670,12 @@ impl Queues {
                 self.released += Retired::one(&e);
             } else if cx.expired(e) {
                 let e = self.pop(lru).unwrap();
-                self.expire(e, cx);
+                self.drop_popped(e, cx);
+                self.expired += 1;
             } else {
                 return;
             }
         }
-    }
-
-    /// Reclaim an expired entry just popped from its queue: as an eviction
-    /// does, but counted as expired.
-    fn expire(&mut self, e: Entry, cx: &Cx) {
-        self.drop_popped(e, cx);
-        self.expired += 1;
     }
 
     /// Take a live entry just popped from its queue out of the cache: out
@@ -821,26 +807,26 @@ pub(super) struct ShardStats {
 }
 
 impl ShardStats {
-    /// Add a batch's worth of GET outcomes; zeros skip the shared line.
+    /// Add a batch's worth of GET outcomes.
     #[inline]
     pub(super) fn count_gets(&self, hits: u64, misses: u64) {
-        if hits > 0 {
-            self.get_hits.fetch_add(hits, Relaxed);
-        }
-        if misses > 0 {
-            self.get_misses.fetch_add(misses, Relaxed);
-        }
+        add_nonzero(&self.get_hits, hits);
+        add_nonzero(&self.get_misses, misses);
     }
 
-    /// Add a batch's worth of DEL outcomes; zeros skip the shared line.
+    /// Add a batch's worth of DEL outcomes.
     #[inline]
     pub(super) fn count_dels(&self, hits: u64, misses: u64) {
-        if hits > 0 {
-            self.del_hits.fetch_add(hits, Relaxed);
-        }
-        if misses > 0 {
-            self.del_misses.fetch_add(misses, Relaxed);
-        }
+        add_nonzero(&self.del_hits, hits);
+        add_nonzero(&self.del_misses, misses);
+    }
+}
+
+/// Add `n` to `counter`; zero skips the shared line.
+#[inline]
+fn add_nonzero(counter: &AtomicU64, n: u64) {
+    if n > 0 {
+        counter.fetch_add(n, Relaxed);
     }
 }
 
@@ -920,19 +906,6 @@ impl Shard {
 
     pub fn len(&self) -> usize {
         self.index.len()
-    }
-
-    /// Whether an entry for `key`/`value` can ever be resident here. Every
-    /// shard has the same capacity, so one shard answers for all.
-    pub fn check_fits(&self, key: &[u8], value: &[u8]) -> Result<(), TooLarge> {
-        let cost = cost_of(key.len(), value.len());
-        if cost > self.capacity {
-            return Err(TooLarge {
-                cost,
-                capacity: self.capacity,
-            });
-        }
-        Ok(())
     }
 
     /// Whether any entry written here ever had a deadline.
@@ -1126,11 +1099,14 @@ impl Shard {
     /// evicted until the caller has checked whether that was enough.
     fn evict_cold(&self, q: &mut Queues, now: u32, cx: &Cx) -> bool {
         let expired = q.expired;
+        // Stops at an empty COLD or a live, unexpired, inactive front.
         while q.pull_cold(now, cx) {}
-        if q.live_front(COLD, cx).is_none() || q.expired != expired {
-            return q.expired != expired;
+        if q.expired != expired {
+            return true;
         }
-        let e = q.pop(COLD).unwrap();
+        let Some(e) = q.pop(COLD) else {
+            return false;
+        };
         q.drop_popped(e, cx);
         self.stats.evictions.fetch_add(1, Relaxed);
         true
@@ -1456,9 +1432,8 @@ mod tests {
 
     #[test]
     fn check_fits_rejects_oversized() {
-        let s = shard(1000);
-        assert!(s.check_fits(b"k", &[0; 100]).is_ok());
-        assert!(s.check_fits(b"k", &[0; 5000]).is_err());
+        assert!(check_fits(b"k", &[0; 100], 1000).is_ok());
+        assert!(check_fits(b"k", &[0; 5000], 1000).is_err());
     }
 
     #[test]

@@ -323,10 +323,7 @@ mod tests {
     }
 
     fn server_with(opts: Options) -> Arc<HttpServer> {
-        let cache = Arc::new(Cache::new(
-            NonZeroUsize::new(1 << 20).unwrap(),
-            NonZeroUsize::new(1).unwrap(),
-        ));
+        let cache = Arc::new(Cache::for_tests(1 << 20, 1));
         Arc::new(HttpServer::bind("127.0.0.1:0".parse().unwrap(), cache, opts).unwrap())
     }
 
@@ -596,10 +593,7 @@ mod tests {
     #[test]
     fn bind_failure_is_reported() {
         let first = server();
-        let cache = Arc::new(Cache::new(
-            NonZeroUsize::new(1 << 20).unwrap(),
-            NonZeroUsize::new(1).unwrap(),
-        ));
+        let cache = Arc::new(Cache::for_tests(1 << 20, 1));
         let err = HttpServer::bind(first.local_addr(), cache.clone(), opts())
             .err()
             .expect("port in use");
@@ -687,10 +681,7 @@ mod tests {
     #[tokio::test]
     async fn connection_limit_is_shared_with_the_tcp_front_end() {
         let opts = opts().max_connections(NonZeroUsize::new(1));
-        let cache = Arc::new(Cache::new(
-            NonZeroUsize::new(1 << 20).unwrap(),
-            NonZeroUsize::new(1).unwrap(),
-        ));
+        let cache = Arc::new(Cache::for_tests(1 << 20, 1));
         let t = Arc::new(
             tcp::Server::bind("127.0.0.1:0".parse().unwrap(), cache.clone(), opts.clone()).unwrap(),
         );

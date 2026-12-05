@@ -35,6 +35,9 @@ pub struct Cache {
     shift: u32,
     hasher: rapidhash::fast::RandomState,
     capacity: usize,
+    /// Each shard's byte budget. Kept here so the fit check reads no shard's
+    /// lines, which its writers keep modified.
+    per_shard: usize,
     /// Added to the clock, so tests can move time forward.
     #[cfg(test)]
     skew: std::sync::atomic::AtomicU64,
@@ -71,9 +74,19 @@ impl Cache {
             shift: 64 - n.trailing_zeros(),
             hasher: rapidhash::fast::RandomState::default(),
             capacity: capacity.get(),
+            per_shard: per,
             #[cfg(test)]
             skew: Default::default(),
         }
+    }
+
+    /// A cache of `capacity` bytes over `shards` shards, for tests.
+    #[cfg(test)]
+    pub(crate) fn for_tests(capacity: usize, shards: usize) -> Self {
+        Self::new(
+            NonZeroUsize::new(capacity).unwrap(),
+            NonZeroUsize::new(shards).unwrap(),
+        )
     }
 
     /// The clock reading deadlines are compared with.
@@ -178,7 +191,6 @@ impl Cache {
             });
             if let Some(e) = &e {
                 hits += 1;
-                e.prefetch();
                 e.touch(shard.clock());
             }
             found.push(e);
@@ -226,7 +238,7 @@ impl Cache {
         let mut now = Now::new(self);
         let mut located: Vec<Write<'_, 'a>> = Vec::with_capacity(entries.size_hint().0);
         for (k, v, ttl) in entries {
-            self.shards[0].check_fits(k, v)?;
+            slru::check_fits(k, v, self.per_shard)?;
             let (shard, hash) = self.locate(k);
             shard.prefetch(hash, &guard);
             let deadline = if ttl == 0 {
@@ -273,19 +285,18 @@ impl Cache {
         for (shard, hash, _) in &located {
             shard.prefetch_entries(*hash, &guard);
         }
+        // As in `get_many`: the batch's stats go to its first shard.
+        let (total, first) = (located.len() as u64, located.first().map(|l| l.0));
         let mut retired = Retired::default();
-        let (mut hits, mut total) = (0, 0);
-        let mut last = None;
+        let mut hits = 0;
         let mut now = Now::new(self);
         for (shard, hash, k) in located {
             let (found, r) = shard.del(hash, k, || now.get(), &guard);
             hits += found as u64;
             retired += r;
-            total += 1;
-            last = Some(shard);
             f(found);
         }
-        if let Some(shard) = last {
+        if let Some(shard) = first {
             shard.stats.count_dels(hits, total - hits);
         }
         collect(&guard, retired);
@@ -357,12 +368,10 @@ impl<'c> Now<'c> {
 /// key, value and deadline.
 type Write<'s, 'a> = (&'s Shard, u64, &'a [u8], &'a [u8], u64);
 
-/// The deadline of an entry written at clock reading `now` with `ttl_ms`.
+/// The deadline of an entry written at clock reading `now` with `ttl_ms`
+/// (not 0: that is no deadline, and the caller skips the clock for it).
 #[inline]
 fn deadline(now: u64, ttl_ms: u64) -> u64 {
-    if ttl_ms == 0 {
-        return 0;
-    }
     now.saturating_add(ttl_ms).min(MAX_DEADLINE)
 }
 
@@ -518,10 +527,7 @@ mod tests {
 
     #[test]
     fn spreads_across_shards() {
-        let c = Cache::new(
-            NonZeroUsize::new(64 << 20).unwrap(),
-            NonZeroUsize::new(12).unwrap(),
-        );
+        let c = Cache::for_tests(64 << 20, 12);
         assert_eq!(c.shards.len(), 16);
         for i in 0..10_000u32 {
             c.set(i.to_string().as_bytes(), b"v").unwrap();
@@ -541,10 +547,7 @@ mod tests {
 
     #[test]
     fn get_many_in_order() {
-        let c = Cache::new(
-            NonZeroUsize::new(1 << 20).unwrap(),
-            NonZeroUsize::new(1).unwrap(),
-        );
+        let c = Cache::for_tests(1 << 20, 1);
         c.set(b"k", b"v").unwrap();
         let seen: Vec<Option<Vec<u8>>> = c.get_many([&b"k"[..], &b"x"[..], &b"k"[..]], |es| {
             es.iter()
@@ -556,10 +559,7 @@ mod tests {
 
     #[test]
     fn stats_sum_across_shards() {
-        let c = Cache::new(
-            NonZeroUsize::new(1 << 20).unwrap(),
-            NonZeroUsize::new(2).unwrap(),
-        );
+        let c = Cache::for_tests(1 << 20, 2);
         c.set(b"a", b"1").unwrap();
         c.set(b"b", b"2").unwrap();
         assert!(c.get(b"a").is_some());
@@ -578,10 +578,7 @@ mod tests {
 
     #[test]
     fn size_accounting() {
-        let c = Cache::new(
-            NonZeroUsize::new(1 << 20).unwrap(),
-            NonZeroUsize::new(1).unwrap(),
-        );
+        let c = Cache::for_tests(1 << 20, 1);
         assert!(c.is_empty());
         assert_eq!(c.used_bytes(), 0);
         c.set(b"k", b"v").unwrap();
@@ -590,10 +587,7 @@ mod tests {
     }
 
     fn one_shard(cap: usize) -> Cache {
-        Cache::new(
-            NonZeroUsize::new(cap).unwrap(),
-            NonZeroUsize::new(1).unwrap(),
-        )
+        Cache::for_tests(cap, 1)
     }
 
     #[test]
@@ -659,7 +653,6 @@ mod tests {
         assert_eq!(c.get(b"k").unwrap().deadline(), MAX_DEADLINE);
         c.advance(1 << 39);
         assert!(c.get(b"k").is_some());
-        assert_eq!(deadline(5, 0), 0);
         assert_eq!(deadline(5, 10), 15);
         assert_eq!(deadline(u64::MAX - 1, 10), MAX_DEADLINE);
     }
@@ -668,10 +661,7 @@ mod tests {
     /// without TTLs gives it nothing to do.
     #[test]
     fn crawler_reclaims_unread_expired_entries() {
-        let c = Cache::new(
-            NonZeroUsize::new(64 << 20).unwrap(),
-            NonZeroUsize::new(4).unwrap(),
-        );
+        let c = Cache::for_tests(64 << 20, 4);
         let mut crawler = c.crawler();
         for i in 0..5_000u32 {
             c.set(format!("p{i}").as_bytes(), b"v").unwrap();
@@ -719,10 +709,7 @@ mod tests {
     /// reach the flush threshold and hand the bag to the collector.
     #[test]
     fn large_retirements_are_batched_then_flushed() {
-        let c = Cache::new(
-            NonZeroUsize::new(64 << 20).unwrap(),
-            NonZeroUsize::new(1).unwrap(),
-        );
+        let c = Cache::for_tests(64 << 20, 1);
         let big = vec![1u8; 2048];
         for _ in 0..(FLUSH_ENTRIES + 8) {
             c.set(b"k", &big).unwrap();

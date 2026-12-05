@@ -17,9 +17,6 @@ Server RSS sampled at the end of each run.
 | 50 % writes, 1 KiB values, batch 16 | 41k req/s, 410 MB | 39k req/s, 550 MB | −5 % ops, +33 % RSS |
 | 90 % writes, 4 KiB values, batch 8, 12×32 in flight | 16.5k req/s, 640 MB | 11k req/s, 1.3 GB | −35 % ops, +100 % RSS |
 
-jemalloc (`tikv-jemallocator`) and snmalloc could not be built on this machine (no
-`make`/`cmake`), so they are unmeasured rather than rejected.
-
 `perf` on the read-heavy profile: ~12 % of server CPU in glibc `malloc`/`free`, the rest in
 the request closure, QUIC packet processing, AES-GCM and `memmove`/`memcmp`. The allocator is
 not the bottleneck, so there is little for a different allocator to win.
@@ -921,3 +918,19 @@ counts its pops; compaction renumbers it), and a pass reaches all of them. A rea
 reclaims an entry no longer compacts the queues, so a GET never pays for that walk. `set` loads
 the shard's TTL flag once instead of twice. Same harness, against the commit before:
 643.9M → 636.1M instructions without TTLs (−1.2 %), 661.4M → 656.7M with them (−0.7 %).
+
+## Round 21: engine simplification (2026-12-05)
+
+A review of the whole engine for code that can go at no cost. Same harness as round 20,
+against the commit before; wall time as medians of 8 alternating pinned runs.
+
+| change | measurement | verdict |
+|---|---|---|
+| `evict_cold`: after `pull_cold` stops, COLD's front is already known to be empty or a live, unexpired, inactive entry, so it pops directly instead of asking `live_front` again | with the rest: 638.8M → 631.4M instructions without TTLs (−1.2 %), 655.1M → 649.4M with them (−0.9 %) | kept |
+| the per-SET fit check reads the per-shard budget from `Cache` instead of `shards[0]`, whose line shard 0's writers keep modified | (included above) | kept |
+| `get_many` no longer calls `Entry::prefetch` on each hit: round 8's `prefetch_entries` already requests the header and first value lines from the slot words, so the second request was a leftover stage | 16-key GET batches, 100 B: 40.9 → 40.6 ns/key; the build with only the prefetch restored measured 40.8 | kept; `Entry::prefetch` removed |
+
+Code only, no measurable effect: one helper unlinks an index slot for `remove` and
+`remove_if_same`; one PCG step for both placement walks; `Buckets` loses its `DerefMut` (and
+the `unsafe` in it); `del_many` derives its stats tally like `get_many`; the stats counters
+share one add; tests build caches through `Cache::for_tests`.

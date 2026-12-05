@@ -99,14 +99,6 @@ impl std::ops::Deref for Buckets {
     }
 }
 
-impl std::ops::DerefMut for Buckets {
-    #[inline(always)]
-    fn deref_mut(&mut self) -> &mut [Bucket] {
-        // SAFETY: as above, and `&mut self` is unique.
-        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
-    }
-}
-
 impl Drop for Buckets {
     fn drop(&mut self) {
         // SAFETY: mapped by `new` with this size; the table is being dropped.
@@ -167,8 +159,8 @@ impl Table {
     /// Prefetch the header and first value lines of every entry whose tag
     /// matches `hash`. The addresses come from the slot words alone, so the
     /// value lines are requested together with the header rather than after
-    /// it (`Entry::prefetch` needs `len` from the header first), and the
-    /// misses of every key in a batch are in flight at once.
+    /// it (which needs `len` from the header first), and the misses of
+    /// every key in a batch are in flight at once.
     #[inline]
     fn prefetch_entries(&self, hash: u64) {
         let tag = tag_of(hash);
@@ -222,9 +214,9 @@ impl Drop for Table {
         if !*self.owns.get_mut() {
             return;
         }
-        for b in self.buckets.iter_mut() {
-            for s in &mut b.0 {
-                let w = *s.get_mut();
+        for b in self.buckets.iter() {
+            for s in &b.0 {
+                let w = s.load(Relaxed);
                 if w != 0 {
                     // SAFETY: an owning table holds one handle per nonzero slot.
                     unsafe { drop(entry_from_word(w)) };
@@ -232,6 +224,13 @@ impl Drop for Table {
             }
         }
     }
+}
+
+/// The next value of the placement walks' random sequence (a PCG step).
+#[inline]
+fn next_seed(seed: usize) -> usize {
+    seed.wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407)
 }
 
 /// Bits 32..48 of the hash: disjoint from the bucket index (low bits) and
@@ -438,11 +437,8 @@ impl Index {
                 // the home bucket instead. Readers see the old word or the
                 // new one, as with a replacement.
                 let b = t.home(hash);
-                let seed = self.w.kick_seed.load(Relaxed);
-                self.w.kick_seed.store(
-                    seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1),
-                    Relaxed,
-                );
+                let seed = next_seed(self.w.kick_seed.load(Relaxed));
+                self.w.kick_seed.store(seed, Relaxed);
                 let i = (seed >> 33) % SLOTS;
                 let old = t.bucket(b).slot(i).swap(new_word, AcqRel);
                 // SAFETY: the old handle is no longer reachable from the table.
@@ -456,10 +452,7 @@ impl Index {
     pub fn remove(&self, _w: &mut Writer, hash: u64, key: &[u8], guard: &Guard) -> Option<Entry> {
         let t = self.load(guard);
         let (b, i, w) = t.find(hash, key)?;
-        t.bucket(b).slot(i).store(0, Release);
-        self.w.len.fetch_sub(1, Relaxed);
-        // SAFETY: unlinked; caller retires or keeps the handle.
-        Some(unsafe { entry_from_word(w) })
+        Some(self.unlink(t, b, i, w))
     }
 
     /// Remove `key` only if it still maps to exactly `entry`.
@@ -475,10 +468,17 @@ impl Index {
         if (w & PTR_MASK) != entry.as_ptr() as u64 {
             return None;
         }
+        Some(self.unlink(t, b, i, w))
+    }
+
+    /// Clear slot `i` of bucket `b`, which holds `w`, and hand back its
+    /// handle.
+    #[inline]
+    fn unlink(&self, t: &Table, b: usize, i: usize, w: u64) -> Entry {
         t.bucket(b).slot(i).store(0, Release);
         self.w.len.fetch_sub(1, Relaxed);
         // SAFETY: unlinked; caller retires or keeps the handle.
-        Some(unsafe { entry_from_word(w) })
+        unsafe { entry_from_word(w) }
     }
 
     /// Cuckoo placement of a fresh word. Every move copies to the destination
@@ -531,9 +531,7 @@ impl Index {
             path.clear();
             let mut b = if seed & 1 == 0 { b1 } else { b2 };
             for _ in 0..MAX_KICKS {
-                seed = seed
-                    .wrapping_mul(6364136223846793005)
-                    .wrapping_add(1442695040888963407);
+                seed = next_seed(seed);
                 let i = (seed >> 33) % SLOTS;
                 if path.contains(&(b, i)) {
                     continue 'walk;

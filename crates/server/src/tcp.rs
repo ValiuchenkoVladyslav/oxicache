@@ -743,10 +743,7 @@ mod tests {
 
     #[test]
     fn dispatch_roundtrip() {
-        let cache = Cache::new(
-            NonZeroUsize::new(1 << 20).unwrap(),
-            NonZeroUsize::new(2).unwrap(),
-        );
+        let cache = Cache::for_tests(1 << 20, 2);
         let big = vec![9u8; wire::io::INLINE_BODY * 2];
         let set = |k: &[u8], v: &[u8]| call(&cache, Op::Set as u8, wire::encode_set(k, v));
         let get = |k: &'static [u8]| call(&cache, Op::Get as u8, Bytes::from_static(k));
@@ -768,10 +765,7 @@ mod tests {
     /// be on its own; a later item sees an earlier one's write.
     #[test]
     fn batch_answers_every_item_in_order() {
-        let cache = Cache::new(
-            NonZeroUsize::new(1 << 20).unwrap(),
-            NonZeroUsize::new(1).unwrap(),
-        );
+        let cache = Cache::for_tests(1 << 20, 1);
         let big = vec![9u8; wire::io::INLINE_BODY * 2];
         let mut b = wire::BatchEncoder::new();
         b.get(b"k");
@@ -815,10 +809,7 @@ mod tests {
     #[test]
     fn batch_items_fail_individually() {
         use bytes::BufMut;
-        let cache = Cache::new(
-            NonZeroUsize::new(1 << 20).unwrap(),
-            NonZeroUsize::new(1).unwrap(),
-        );
+        let cache = Cache::for_tests(1 << 20, 1);
         let big = vec![0u8; 1 << 20];
         let mut raw = bytes::BytesMut::new();
         raw.put_u32_le(5);
@@ -861,10 +852,7 @@ mod tests {
 
     #[test]
     fn set_ex_expires() {
-        let cache = Cache::new(
-            NonZeroUsize::new(1 << 20).unwrap(),
-            NonZeroUsize::new(2).unwrap(),
-        );
+        let cache = Cache::for_tests(1 << 20, 2);
         let set_ex =
             |k: &[u8], v: &[u8], ttl| call(&cache, Op::SetEx as u8, wire::encode_set_ex(k, v, ttl));
         let get = |k: &'static [u8]| call(&cache, Op::Get as u8, Bytes::from_static(k));
@@ -894,10 +882,7 @@ mod tests {
     #[test]
     fn batch_mixes_set_and_set_ex() {
         use bytes::BufMut;
-        let cache = Cache::new(
-            NonZeroUsize::new(1 << 20).unwrap(),
-            NonZeroUsize::new(1).unwrap(),
-        );
+        let cache = Cache::for_tests(1 << 20, 1);
         let mut raw = bytes::BytesMut::new();
         raw.put_u32_le(6);
         for (op, body) in [
@@ -945,10 +930,7 @@ mod tests {
 
     #[test]
     fn dispatch_ping_is_ok_and_ignores_its_body() {
-        let cache = Cache::new(
-            NonZeroUsize::new(1 << 20).unwrap(),
-            NonZeroUsize::new(1).unwrap(),
-        );
+        let cache = Cache::for_tests(1 << 20, 1);
         assert_eq!(
             call(&cache, Op::Ping as u8, Bytes::new()),
             (Status::Ok, Bytes::new())
@@ -961,10 +943,7 @@ mod tests {
 
     #[test]
     fn dispatch_errors() {
-        let cache = Cache::new(
-            NonZeroUsize::new(1 << 20).unwrap(),
-            NonZeroUsize::new(1).unwrap(),
-        );
+        let cache = Cache::for_tests(1 << 20, 1);
         assert_eq!(call(&cache, 42, Bytes::new()).0, Status::UnknownOp);
         // A SET whose key length runs past the body.
         assert_eq!(
@@ -996,10 +975,7 @@ mod tests {
 
     #[test]
     fn oversized_set_is_refused() {
-        let cache = Cache::new(
-            NonZeroUsize::new(1 << 20).unwrap(),
-            NonZeroUsize::new(1).unwrap(),
-        );
+        let cache = Cache::for_tests(1 << 20, 1);
         let big = vec![0u8; 1 << 20];
         let (st, _) = call(&cache, Op::Set as u8, wire::encode_set(b"big", &big));
         assert_eq!(st, Status::TooLarge);
@@ -1015,20 +991,14 @@ mod tests {
     }
 
     fn server_with(opts: Options) -> Arc<Server> {
-        let cache = Arc::new(Cache::new(
-            NonZeroUsize::new(1 << 20).unwrap(),
-            NonZeroUsize::new(1).unwrap(),
-        ));
+        let cache = Arc::new(Cache::for_tests(1 << 20, 1));
         Arc::new(Server::bind("127.0.0.1:0".parse().unwrap(), cache, opts).unwrap())
     }
 
     #[test]
     fn bind_failure_is_reported() {
         let first = server();
-        let cache = Arc::new(Cache::new(
-            NonZeroUsize::new(1 << 20).unwrap(),
-            NonZeroUsize::new(1).unwrap(),
-        ));
+        let cache = Arc::new(Cache::for_tests(1 << 20, 1));
         let err = Server::bind(first.local_addr(), cache.clone(), opts())
             .err()
             .expect("port in use");
@@ -1083,10 +1053,7 @@ mod tests {
     #[tokio::test]
     async fn stalled_reader_is_closed_after_the_timeout() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let cache = Arc::new(Cache::new(
-            NonZeroUsize::new(64 << 20).unwrap(),
-            NonZeroUsize::new(1).unwrap(),
-        ));
+        let cache = Arc::new(Cache::for_tests(64 << 20, 1));
         let opts = opts().idle_timeout(Some(Duration::from_millis(200)));
         let s = Server::bind("127.0.0.1:0".parse().unwrap(), cache, opts).unwrap();
         let addr = s.local_addr();
@@ -1132,10 +1099,7 @@ mod tests {
     #[tokio::test]
     async fn closing_flush_is_bounded_by_the_timeout() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let cache = Arc::new(Cache::new(
-            NonZeroUsize::new(64 << 20).unwrap(),
-            NonZeroUsize::new(1).unwrap(),
-        ));
+        let cache = Arc::new(Cache::for_tests(64 << 20, 1));
         let opts = opts().idle_timeout(Some(Duration::from_millis(200)));
         let s = Server::bind("127.0.0.1:0".parse().unwrap(), cache, opts).unwrap();
         let addr = s.local_addr();
@@ -1386,10 +1350,7 @@ mod tests {
 
     #[test]
     fn oversized_response_is_refused() {
-        let cache = Cache::new(
-            NonZeroUsize::new(256 << 20).unwrap(),
-            NonZeroUsize::new(1).unwrap(),
-        );
+        let cache = Cache::for_tests(256 << 20, 1);
         let v = vec![0u8; MAX_RESPONSE / 2];
         cache.set(b"a", &v).unwrap();
         cache.set(b"b", &v).unwrap();
