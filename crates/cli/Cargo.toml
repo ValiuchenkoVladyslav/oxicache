@@ -1,0 +1,17 @@
+[package]
+name = "oxicache-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Command line client and load generator for oxicache"
+
+[dependencies]
+oxicache-client.workspace = true
+oxicache-wire.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net"] }
+clap.workspace = true
+serde = "1"
+rmpv = { version = "1", features = ["with-serde"] }
+
+[dev-dependencies]
+oxicache-server.workspace = true

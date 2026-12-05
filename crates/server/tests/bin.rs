@@ -1,5 +1,5 @@
-//! The `oxicache-server` binary: environment configuration, startup, serving
-//! and clean shutdown on SIGINT or SIGTERM.
+//! The `oxicache-server` binary: flag and environment configuration, startup,
+//! serving and clean shutdown on SIGINT or SIGTERM.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -53,16 +53,21 @@ fn plain(s: &str) -> String {
 }
 
 /// Start the server on a random port with `env` and wait until it logs the
-/// address; the token is `t` unless `env` sets one. (`Running` kills and
-/// waits for the child when dropped, so a failure here leaves no zombie.)
-#[allow(clippy::zombie_processes)]
+/// address; the token is `t` unless `env` sets one.
 fn start(env: &[(&str, &str)]) -> Running {
+    start_with(&[], env)
+}
+
+/// [`start`] with command-line `args` as well. (`Running` kills and waits
+/// for the child when dropped, so a failure here leaves no zombie.)
+#[allow(clippy::zombie_processes)]
+fn start_with(args: &[&str], env: &[(&str, &str)]) -> Running {
     let mut full = vec![("OXICACHE_TCP_ADDR", "127.0.0.1:0")];
     if !env.iter().any(|(k, _)| *k == "OXICACHE_TOKEN") {
         full.push(("OXICACHE_TOKEN", "t"));
     }
     full.extend_from_slice(env);
-    let mut child = cmd(&[], &full).spawn().unwrap();
+    let mut child = cmd(args, &full).spawn().unwrap();
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
     let stderr = child.stderr.take().unwrap();
     let mut log = String::new();
@@ -251,31 +256,53 @@ fn fails(args: &[&str], env: &[(&str, &str)]) -> String {
 }
 
 #[test]
+fn flags_configure_and_win_over_the_environment() {
+    // A bad variable is not read when its flag is given.
+    let r = start_with(
+        &["--capacity", "2M", "--token", "flag", "--max-conns", "5"],
+        &[("OXICACHE_CAPACITY", "1X"), ("OXICACHE_TOKEN", "env")],
+    );
+    assert!(r.log.contains("capacity=2097152"), "{}", r.log);
+    assert!(r.log.contains("max_conns=5"), "{}", r.log);
+    let (_c, status, _) = get_as(r.addr, b"flag", b"k");
+    assert_eq!(status, Status::NotFound);
+    drop(r);
+    let r = start_with(&["--token", "flag"], &[("OXICACHE_TOKEN", "env")]);
+    let (_c, status, _) = get_as(r.addr, b"env", b"k");
+    assert_eq!(status, Status::Unauthorized);
+}
+
+#[test]
 fn token_is_required_and_non_empty() {
     let err = fails(&[], &[("OXICACHE_CAPACITY", "1M")]);
-    assert!(err.contains("OXICACHE_TOKEN is required"), "{err}");
+    assert!(err.contains("--token"), "{err}");
     let err = fails(&[], &[("OXICACHE_CAPACITY", "1M"), ("OXICACHE_TOKEN", "")]);
-    assert!(err.contains("OXICACHE_TOKEN"), "{err}");
+    assert!(err.contains("--token"), "{err}");
+    assert!(err.contains("empty"), "{err}");
+    let err = fails(&["--token", ""], &[("OXICACHE_CAPACITY", "1M")]);
     assert!(err.contains("empty"), "{err}");
 }
 
 #[test]
-fn rejects_bad_values_naming_the_variable() {
+fn rejects_bad_values_naming_the_flag() {
     let token = ("OXICACHE_TOKEN", "t");
     for cap in ["1X", "abc", "0", "99999999999999999999", "999999999999G"] {
         let err = fails(&[], &[token, ("OXICACHE_CAPACITY", cap)]);
-        assert!(err.contains("OXICACHE_CAPACITY"), "{cap}: {err}");
+        assert!(err.contains("--capacity"), "{cap}: {err}");
+        let err = fails(&["--capacity", cap], &[token]);
+        assert!(err.contains("--capacity"), "{cap}: {err}");
     }
-    for (var, bad) in [
-        ("OXICACHE_TCP_ADDR", "nowhere"),
-        ("OXICACHE_HTTP_ADDR", "nowhere"),
-        ("OXICACHE_IDLE_TIMEOUT", "0"),
-        ("OXICACHE_IDLE_TIMEOUT", "1.5"),
-        ("OXICACHE_MAX_CONNS", "0"),
-        ("OXICACHE_MAX_CONNS", "-1"),
+    for (var, flag, bad) in [
+        ("OXICACHE_TCP_ADDR", "--tcp-addr", "nowhere"),
+        ("OXICACHE_HTTP_ADDR", "--http-addr", "nowhere"),
+        ("OXICACHE_HTTP_ADDR", "--http-addr", ""),
+        ("OXICACHE_IDLE_TIMEOUT", "--idle-timeout", "0"),
+        ("OXICACHE_IDLE_TIMEOUT", "--idle-timeout", "1.5"),
+        ("OXICACHE_MAX_CONNS", "--max-conns", "0"),
+        ("OXICACHE_MAX_CONNS", "--max-conns", "-1"),
     ] {
         let err = fails(&[], &[token, (var, bad)]);
-        assert!(err.contains(var), "{var}={bad}: {err}");
+        assert!(err.contains(flag), "{var}={bad}: {err}");
     }
 }
 
@@ -289,7 +316,7 @@ fn a_value_that_is_not_utf8_is_refused_not_ignored() {
         .unwrap();
     assert!(!out.status.success());
     let err = plain(&String::from_utf8_lossy(&out.stderr));
-    assert!(err.contains("OXICACHE_CAPACITY: must be UTF-8"), "{err}");
+    assert!(err.contains("invalid UTF-8"), "{err}");
 }
 
 fn http(
@@ -455,6 +482,6 @@ fn tls_cert_must_be_a_readable_pem() {
                 ("OXICACHE_TLS_CERT", bad),
             ],
         );
-        assert!(err.contains("OXICACHE_TLS_CERT"), "{bad:?}: {err}");
+        assert!(err.contains("--tls-cert"), "{bad:?}: {err}");
     }
 }

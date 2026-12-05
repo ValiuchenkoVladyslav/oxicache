@@ -391,11 +391,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
+name = "oxicache-cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "oxicache-client",
+ "oxicache-server",
+ "oxicache-wire",
+ "rmpv",
+ "serde",
+ "tokio",
+]
+
+[[package]]
 name = "oxicache-client"
 version = "0.1.0"
 dependencies = [
  "bytes",
- "clap",
  "murmur3",
  "oxicache-server",
  "oxicache-wire",
@@ -426,6 +438,7 @@ name = "oxicache-server"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "clap",
  "http-body-util",
  "hyper",
  "hyper-util",

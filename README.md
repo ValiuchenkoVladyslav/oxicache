@@ -9,7 +9,8 @@ multi-threaded runtime. No persistence.
 | `crates/wire` (`oxicache-wire`) | binary request/response framing shared by both sides |
 | `crates/core` (`oxicache-core`) | the sharded segmented-LRU engine as a library, with no networking or async runtime: embed it in-process |
 | `crates/server` (`oxicache-server`) | `oxicache-server` binary: TCP and HTTP front ends over `oxicache-core` |
-| `crates/client-rs` (`oxicache-client`) | Rust `Client` library (any serde type, stored as MessagePack), `Cluster` over several servers + `oxicache-cli` |
+| `crates/client-rs` (`oxicache-client`) | Rust `Client` library (any serde type, stored as MessagePack), `Cluster` over several servers |
+| `crates/cli` (`oxicache-cli`) | `oxicache-cli` binary: get, set, del and a load generator, built on `oxicache-client` |
 | `packages/client-ts` (`@oxicache/client`) | TypeScript `Client` library: TCP transport for Node and Bun, HTTP transport for anything with `fetch`, `cluster` over several servers |
 
 ## Features
@@ -50,21 +51,25 @@ multi-threaded runtime. No persistence.
 
 ## Run
 
-The server is configured by environment variables only; it never reads its command line.
+Every setting is a command-line flag or its environment variable; when both are set, the flag
+wins. `oxicache-server --help` lists them.
 
 ```sh
-OXICACHE_TOKEN=s3cret OXICACHE_HTTP_ADDR=0.0.0.0:4434 OXICACHE_CAPACITY=1G cargo run --release -p oxicache-server
+OXICACHE_TOKEN=s3cret cargo run --release -p oxicache-server -- --http-addr 0.0.0.0:4434 --capacity 1G
 ```
 
-| variable | default | meaning |
-|---|---|---|
-| `OXICACHE_TCP_ADDR` | `0.0.0.0:4433` | address the TCP front end listens on |
-| `OXICACHE_HTTP_ADDR` | unset (HTTP off) | also serve the HTTP API on this address |
-| `OXICACHE_CAPACITY` | `1G` | memory budget for cached entries; `K`/`M`/`G` suffixes |
-| `OXICACHE_TOKEN` | required | the shared secret; must not be empty |
-| `OXICACHE_IDLE_TIMEOUT` | `300` | close a connection that sends nothing for this many seconds |
-| `OXICACHE_MAX_CONNS` | `10000` | at most this many open connections, TCP and HTTP together |
-| `OXICACHE_TLS_CERT` | unset (plain) | PEM file with the server's certificate chain and private key; set, both listeners speak TLS |
+| flag | variable | default | meaning |
+|---|---|---|---|
+| `--tcp-addr` | `OXICACHE_TCP_ADDR` | `0.0.0.0:4433` | address the TCP front end listens on |
+| `--http-addr` | `OXICACHE_HTTP_ADDR` | unset (HTTP off) | also serve the HTTP API on this address |
+| `--capacity` | `OXICACHE_CAPACITY` | `1G` | memory budget for cached entries; `K`/`M`/`G` suffixes |
+| `--token` | `OXICACHE_TOKEN` | required | the shared secret; must not be empty |
+| `--idle-timeout` | `OXICACHE_IDLE_TIMEOUT` | `300` | close a connection that sends nothing for this many seconds |
+| `--max-conns` | `OXICACHE_MAX_CONNS` | `10000` | at most this many open connections, TCP and HTTP together |
+| `--tls-cert` | `OXICACHE_TLS_CERT` | unset (plain) | PEM file with the server's certificate chain and private key; set, both listeners speak TLS |
+
+A token given as `--token` is visible to other users of the machine (`ps`) and lands in shell
+history; prefer `OXICACHE_TOKEN` outside local runs.
 
 SIGINT or SIGTERM stops accepting and drains open connections before exit.
 
@@ -90,16 +95,16 @@ With TLS, mount the PEM and point `OXICACHE_TLS_CERT` at it:
 ### CLI
 
 ```sh
-cargo run --release -p oxicache-client -- set a 1 b 2
-cargo run --release -p oxicache-client -- set --ttl 30s session x   # ms, s, m, h, d; bare = seconds
-cargo run --release -p oxicache-client -- get a b c
-cargo run --release -p oxicache-client -- del a
-cargo run --release -p oxicache-client -- bench --conns 8 --pipeline 16 --batch 16
-cargo run --release -p oxicache-client -- --addr cache.internal:4433 --tls-ca ca.pem get a
+cargo run --release -p oxicache-cli -- set a 1 b 2
+cargo run --release -p oxicache-cli -- set --ttl 30s session x   # ms, s, m, h, d; bare = seconds
+cargo run --release -p oxicache-cli -- get a b c
+cargo run --release -p oxicache-cli -- del a
+cargo run --release -p oxicache-cli -- bench --conns 8 --pipeline 16 --batch 16
+cargo run --release -p oxicache-cli -- --addr cache.internal:4433 --tls-ca ca.pem get a
 ```
 
 It reads the token from `--token` / `OXICACHE_TOKEN` and the address from `--addr` /
-`OXICACHE_ADDR`.
+`OXICACHE_ADDR`; a flag wins over its variable.
 
 ## Rust client
 
@@ -248,7 +253,7 @@ suites use; they are for tests only.
 ```sh
 bun install            # installs the husky pre-commit hook
 bun test               # client-ts unit + e2e tests over both transports (builds and spawns the debug server)
-cargo test --workspace # wire, server and client-rs unit + e2e tests
+cargo test --workspace # wire, core, server, client-rs and cli unit + e2e tests
 ```
 
 The pre-commit hook (`.husky/pre-commit`) runs `cargo fmt --check`, `clippy -D warnings`,

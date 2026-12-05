@@ -1,7 +1,7 @@
 # Build and runtime for the oxicache server; works with docker and podman:
 #   podman build -t oxicache .
 #   podman run --rm -e OXICACHE_TOKEN=s3cret -p 4433:4433 oxicache
-# Configuration is environment variables only; see crates/server/src/main.rs
+# Configure with OXICACHE_* environment variables (or flags); `oxicache-server --help`
 # for the full list (OXICACHE_TCP_ADDR, OXICACHE_HTTP_ADDR, OXICACHE_CAPACITY,
 # OXICACHE_TOKEN, OXICACHE_IDLE_TIMEOUT, OXICACHE_MAX_CONNS, OXICACHE_TLS_CERT).
 

@@ -86,7 +86,7 @@ export interface TestServer {
 
 /**
  * Start a server on random loopback ports (TCP and HTTP) and wait until it is
- * listening. The server is configured by `OXICACHE_*` variables only; `env`
+ * listening, configured through its `OXICACHE_*` variables; `env`
  * adds to or overrides the defaults, and the token is `any` unless it sets one.
  * `port` pins the TCP port, so a server can be restarted where a client
  * expects it.

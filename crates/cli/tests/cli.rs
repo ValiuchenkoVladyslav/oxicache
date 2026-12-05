@@ -80,7 +80,7 @@ async fn errors_are_reported() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn token_and_env_overrides() {
+async fn flags_take_precedence_over_env() {
     let server = start(b"s3cret").await;
     let addr = server.local_addr().to_string();
     let out = cli(
@@ -94,8 +94,6 @@ async fn token_and_env_overrides() {
     let (stdout, stderr) = text(&out);
     assert!(out.status.success(), "{stderr}");
     assert_eq!(stdout, "OK (1 entries)\n");
-    assert!(stderr.contains("--addr="), "{stderr}");
-    assert!(stderr.contains("--token overrides"), "{stderr}");
     let out = cli(
         &["get", "k"],
         &[("OXICACHE_ADDR", &addr), ("OXICACHE_TOKEN", "s3cret")],
