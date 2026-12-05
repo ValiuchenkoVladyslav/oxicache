@@ -357,8 +357,8 @@ describe("batches", () => {
     const t = await cluster({ nodes });
     const c = await Client.connect(t);
     const keys = Array.from({ length: 30 }, (_, i) => `ttl:${i}`);
-    await c.batch(keys.map((k, i) => op.set(k, i, { ttl: 1000 + i })));
-    await c.set("single", 1, { ttl: 2 ** 33 });
+    await c.batch(keys.map((k, i) => op.set(k, i, 1000 + i)));
+    await c.set("single", 1, 2 ** 33);
     for (const [i, key] of [...keys, "single"].entries()) {
       const owner = nodes.findIndex((n) => n.name === t.nodeFor(key));
       const holders = servers.filter((s) => s.store.has(key));

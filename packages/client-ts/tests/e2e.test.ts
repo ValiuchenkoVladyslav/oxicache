@@ -170,11 +170,11 @@ describe("tcp transport e2e", () => {
 
   test("a ttl expires the entry, alone and in a batch", async () => {
     const c = await Client.connect(tcp({ port: server.port, token: "any" }));
-    await c.set("ttl:short", 1, { ttl: 150 });
-    await c.set("ttl:long", 2, { ttl: 3_600_000 });
+    await c.set("ttl:short", 1, 150);
+    await c.set("ttl:long", 2, 3_600_000);
     await c.set("ttl:none", 3);
     const [, , seen] = await c.batch([
-      op.set("ttl:batch", "x", { ttl: 150 }),
+      op.set("ttl:batch", "x", 150),
       op.set("ttl:batch-none", "y"),
       op.get<string>("ttl:batch"),
     ]);
@@ -192,10 +192,8 @@ describe("tcp transport e2e", () => {
       ]),
     ).toEqual([null, 2, 3, null, "y"]);
     expect(await c.del("ttl:short")).toBe(false);
-    expect(() => op.set("k", 1, { ttl: -5 })).toThrow(RangeError);
-    await expect(c.set("k", 1, { ttl: Number.NaN })).rejects.toThrow(
-      RangeError,
-    );
+    expect(() => op.set("k", 1, -5)).toThrow(RangeError);
+    await expect(c.set("k", 1, Number.NaN)).rejects.toThrow(RangeError);
     c.close();
   });
 

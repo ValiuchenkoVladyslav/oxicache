@@ -160,7 +160,7 @@ const c = await Client.connect(tcp({ hostname: "cache.internal", port: 4433, tok
 const c = await Client.connect(http({ url: "https://cache.internal:4434", token: "s3cret", tls: { ca } }));
 
 await c.set("user:7", { id: 7, name: "alice", joined: new Date() });
-await c.set("otp:7", 481516, { ttl: 300_000 });     // milliseconds; gone after 5 minutes
+await c.set("otp:7", 481516, 300_000);   // TTL in milliseconds; gone after 5 minutes
 const u = await c.get<User>("user:7");   // User | null
 const gone = await c.del("user:7");      // boolean
 
@@ -168,7 +168,7 @@ const gone = await c.del("user:7");      // boolean
 const [user, , , hits, dropped] = await c.batch([
   op.get<User>("user:7"),                // User | null
   op.set("seen:7", Date.now()),          // undefined
-  op.set("lock:7", 1, { ttl: 10_000 }),  // undefined; with a TTL
+  op.set("lock:7", 1, 10_000),           // undefined; with a TTL
   op.get<number>("hits:7"),              // number | null
   op.del("tmp:7"),                       // boolean
 ]);

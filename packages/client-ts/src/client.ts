@@ -47,16 +47,6 @@ export interface SetOp {
   readonly ttl?: number;
 }
 
-/** Options of a SET. */
-export interface SetOptions {
-  /**
-   * Milliseconds until the entry expires and reads as missing; absent, it
-   * never does. Rounded up to a whole millisecond, at least one. A negative
-   * or non-finite TTL throws a `RangeError`.
-   */
-  readonly ttl?: number;
-}
-
 /** A DEL in a batch. */
 export interface DelOp {
   readonly op: Op.Del;
@@ -95,12 +85,10 @@ export const op = {
   get<T = Value>(key: Bin): GetOp<T> {
     return { op: Op.Get, key };
   },
-  set<V>(key: Bin, value: V & Encodable<V>, options?: SetOptions): SetOp {
-    const ttl = ttlMs(options?.ttl);
-    const bytes = encodeValue(value);
-    return ttl
-      ? { op: Op.Set, key, value: bytes, ttl }
-      : { op: Op.Set, key, value: bytes };
+  /** `ttl` as in {@link Client.set}. */
+  set<V>(key: Bin, value: V & Encodable<V>, ttl?: number): SetOp {
+    // One object shape with or without a TTL, so batches stay monomorphic.
+    return { op: Op.Set, key, value: encodeValue(value), ttl: ttlMs(ttl) };
   },
   del(key: Bin): DelOp {
     return { op: Op.Del, key };
@@ -132,16 +120,15 @@ export class Client {
   }
 
   /**
-   * Store `value` under `key`, replacing whatever was there; with
-   * `{ ttl }`, for that many milliseconds only.
+   * Store `value` under `key`, replacing whatever was there. With `ttl`,
+   * the entry expires and reads as missing after that many milliseconds
+   * (rounded up to a whole millisecond, at least one); without it, it never
+   * does. A negative or non-finite `ttl` throws a `RangeError`.
    */
-  async set<V>(
-    key: Bin,
-    value: V & Encodable<V>,
-    options?: SetOptions,
-  ): Promise<void> {
-    const ttl = ttlMs(options?.ttl);
-    await this.transport.request(encodeSetFrame(key, encodeValue(value), ttl));
+  async set<V>(key: Bin, value: V & Encodable<V>, ttl?: number): Promise<void> {
+    await this.transport.request(
+      encodeSetFrame(key, encodeValue(value), ttlMs(ttl)),
+    );
   }
 
   /** Remove `key`; whether it existed. */

@@ -8,7 +8,6 @@ export {
   type GetOp,
   op,
   type SetOp,
-  type SetOptions,
 } from "./client.js";
 export {
   type ClusterNode,

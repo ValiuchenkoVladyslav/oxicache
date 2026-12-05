@@ -68,8 +68,8 @@ describe("http transport e2e", () => {
 
   test("a ttl goes out as POST /setex and expires", async () => {
     const c = await Client.connect(http({ url: server.url, token: "any" }));
-    await c.set("http:ttl", { a: 1 }, { ttl: 150 });
-    await c.batch([op.set("http:ttl2", 2, { ttl: 150 })]);
+    await c.set("http:ttl", { a: 1 }, 150);
+    await c.batch([op.set("http:ttl2", 2, 150)]);
     expect(await c.get<{ a: number }>("http:ttl")).toEqual({ a: 1 });
     expect(await c.get<number>("http:ttl2")).toBe(2);
     await Bun.sleep(400);
