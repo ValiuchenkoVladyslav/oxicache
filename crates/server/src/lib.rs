@@ -1,12 +1,11 @@
-pub mod cache;
 pub mod error;
 pub mod http;
 pub mod metrics;
 pub mod tcp;
 pub mod tls;
 
-pub use cache::{Cache, Stats};
 pub use error::{Error, Result};
 pub use http::HttpServer;
 pub use metrics::Metrics;
+pub use oxicache_core::{Cache, Stats};
 pub use tcp::{ConnLimit, DEFAULT_IDLE_TIMEOUT, DEFAULT_MAX_CONNECTIONS, Options, Server};

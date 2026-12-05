@@ -42,9 +42,9 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
-use crate::cache::Cache;
 use crate::error::{Error, Result};
 use crate::tcp::{self, AUTH_TIMEOUT, MAX_FRAME, Options, Shared};
+use oxicache_core::Cache;
 
 /// How long in-flight requests get to finish at shutdown.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -292,7 +292,7 @@ async fn handle(req: Request<Incoming>, shared: &Shared) -> Response<Full<Bytes>
         cache,
         metrics,
         &mut out,
-        &crossbeam_epoch::pin(),
+        &oxicache_core::epoch::pin(),
     );
     let (status, body) = out.take_frame();
     match Status::from_u8(status) {
