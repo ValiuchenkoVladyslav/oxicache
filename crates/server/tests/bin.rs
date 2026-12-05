@@ -278,9 +278,9 @@ fn token_is_required_and_non_empty() {
     assert!(err.contains("--token"), "{err}");
     let err = fails(&[], &[("OXICACHE_CAPACITY", "1M"), ("OXICACHE_TOKEN", "")]);
     assert!(err.contains("--token"), "{err}");
-    assert!(err.contains("empty"), "{err}");
+    assert!(err.contains("a value is required"), "{err}");
     let err = fails(&["--token", ""], &[("OXICACHE_CAPACITY", "1M")]);
-    assert!(err.contains("empty"), "{err}");
+    assert!(err.contains("a value is required"), "{err}");
 }
 
 #[test]

@@ -22,6 +22,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
+use clap::builder::NonEmptyStringValueParser;
 use oxicache_server::{Cache, HttpServer, Options, Server};
 use tracing::info;
 
@@ -42,7 +43,7 @@ struct Config {
     #[arg(long, env = "OXICACHE_CAPACITY", default_value = "1G", value_parser = parse_size)]
     capacity: NonZeroUsize,
     /// Shared secret every client must present; must not be empty.
-    #[arg(long, env = "OXICACHE_TOKEN", hide_env_values = true, value_parser = parse_non_empty)]
+    #[arg(long, env = "OXICACHE_TOKEN", hide_env_values = true, value_parser = NonEmptyStringValueParser::new())]
     token: String,
     /// Close a connection that sends nothing for this many seconds.
     #[arg(long, env = "OXICACHE_IDLE_TIMEOUT",
@@ -53,19 +54,8 @@ struct Config {
     max_conns: NonZeroUsize,
     /// PEM file with the certificate chain and private key; when set, both
     /// listeners speak TLS.
-    #[arg(long, env = "OXICACHE_TLS_CERT", value_name = "PEM", value_parser = parse_path)]
+    #[arg(long, env = "OXICACHE_TLS_CERT", value_name = "PEM")]
     tls_cert: Option<PathBuf>,
-}
-
-fn parse_non_empty(s: &str) -> Result<String> {
-    if s.is_empty() {
-        return Err("must not be empty".into());
-    }
-    Ok(s.to_string())
-}
-
-fn parse_path(s: &str) -> Result<PathBuf> {
-    parse_non_empty(s).map(PathBuf::from)
 }
 
 fn parse_size(s: &str) -> Result<NonZeroUsize> {
