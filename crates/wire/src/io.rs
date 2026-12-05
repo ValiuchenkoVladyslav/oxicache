@@ -143,6 +143,8 @@ pub struct FrameWriter {
     inline_limit: usize,
     /// Bytes queued in `pieces` and `chunk` together.
     len: usize,
+    /// What `chunk` is reclaimed to after a flush.
+    cap: usize,
 }
 
 /// A spilled coalescing buffer stays mutable so a [`Mark`] inside it can
@@ -201,6 +203,7 @@ impl FrameWriter {
             pieces: Vec::new(),
             inline_limit: limit,
             len: 0,
+            cap: capacity.min(BUF),
         }
     }
 
@@ -312,6 +315,14 @@ impl FrameWriter {
 
     /// Write everything queued so far.
     pub async fn flush<W: AsyncWrite + Unpin>(&mut self, w: &mut W) -> io::Result<()> {
+        if self.pieces.is_empty() {
+            // Everything is in the chunk: write it in place, without
+            // splitting it off (which makes it a shared buffer) and reclaiming it.
+            w.write_all(&self.chunk).await?;
+            self.chunk.clear();
+            self.len = 0;
+            return Ok(());
+        }
         if !self.chunk.is_empty() {
             self.pieces.push(Piece::Own(self.chunk.split()));
         }
@@ -344,7 +355,7 @@ impl FrameWriter {
         self.len = 0;
         // Every piece is dropped now, so the chunk's allocation is unique
         // again and `reserve` reclaims it in place instead of allocating.
-        self.chunk.reserve(BUF);
+        self.chunk.reserve(self.cap);
         Ok(())
     }
 

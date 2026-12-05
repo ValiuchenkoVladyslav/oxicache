@@ -966,3 +966,63 @@ Kept: `h1.rs` replaces hyper, hyper-util and http-body-util. Behaviour is unchan
 every existing test (the server's HTTP tests and the TypeScript client's HTTP transport
 tests). Parsing is stricter than before in two places: a transfer coding other than plain
 `chunked` is refused with 501, and a `Content-Length` that is not plain digits with 400.
+
+Review follow-up (same day). A correctness review of `h1.rs` found, and this round fixed:
+- Routing looked for `://` before removing the query, so `POST /get?x=http://h/del` ran a DEL.
+  The query is now removed first, and only `http(s)://` targets have an authority removed.
+- Output was unbounded. A pipelined burst of `/batch` requests from a client that never reads
+  took the server from 8 MB to 1088 MB RSS, held until the peer closed. Now at most 1 MiB of
+  responses is queued before a flush, and flushes are under the idle timeout: the same burst
+  peaks at 66 MB and is freed at the timeout.
+- Closing without reading the rest of a refused body reset the connection. Node's `fetch`
+  saw EPIPE instead of a 413 (70 MB SET) or 401 (4 MB POST), and 9 of 20 1 MB POSTs with a
+  wrong token failed. Closes now linger: write side shut, input read and dropped for up to 5 s.
+  All of those now get their status.
+- An unauthenticated HTTP connection held its slot for the idle timeout (300 s); now it gets
+  the 30 s TCP `AUTH` cap, over the TLS handshake and first request together.
+- The read buffer kept the size of the largest body for the connection's life; it is now
+  replaced after any body over 1 MiB.
+- Chunk lines and trailers accepted bare LF and other control characters (a desync vector
+  behind a lenient proxy); they are now refused.
+- Smaller spec fixes: HTTP/1.0 with chunked framing closes; `close` wins in `Connection`;
+  1.0 keep-alive is acknowledged; HEAD answers carry no body; 401 and 405 carry
+  `WWW-Authenticate` and `Allow`; `Host` is required on 1.1; no `100 Continue` for 1.0; the
+  `Bearer` scheme is case-insensitive; HTTPS uses `tcp::Drained` like TLS on TCP; a huge
+  idle timeout no longer overflows `Instant`.
+
+A simplification pass came with it: `h1.rs` queues responses on `FrameWriter` instead of its own
+writev queue, a `next` step leaves one exit path for closing, and both front ends share one
+accept loop. Measured against the first version (4 alternating rounds, medians), the fixed
+server first cost +5 % CPU per request single in flight and +5 % pipelined. Two causes:
+a timer armed on every flush, and `FrameWriter::flush` splitting its buffer (which makes it
+a shared `Bytes` buffer) even when there was nothing else to write. A flush that completes at
+once now arms no timer, and a flush with only the coalescing chunk writes it in place:
+
+| build | 8 × 1, GET 100 B | 8 × 16 pipelined |
+|---|---|---|
+| first `h1.rs` | 11.22 µs | 1.12 µs |
+| fixed, before the two changes | 11.62 µs | 1.15 µs |
+| fixed | 11.38 µs | 1.12 µs |
+
+The in-place flush also serves the framed TCP front end (3 alternating rounds, medians):
+11.54 → 11.24 µs at 8 × 1 (−2.6 %), 8.13 → 7.98 µs at 64 × 1 (−1.8 %), 1.24 → 1.24 µs at
+8 × 16.
+
+## TCP front end: runtime check (2026-12-05)
+
+Is there a faster runtime or library for the framed TCP front end? There is no library
+for a custom protocol, only runtimes. A prototype served the same `tcp::dispatch` three
+ways, measured with `oxicache-cli bench` (single-key, 128 B, 10 % writes), server on two CPUs:
+
+| server | 8 × 1 | 64 × 1 | 8 × 16 |
+|---|---|---|---|
+| tokio multi-thread (as shipped) | 12.1–12.5 µs, 115k req/s | 8.3–8.6 µs, 210–220k | 1.37–1.44 µs, 620–675k |
+| one current-thread tokio runtime per core, sharing the listener | 6.2–6.9 µs, 131–141k | 5.8–7.4 µs, **145–172k** | 0.86–1.21 µs, 570–650k |
+| monoio (io_uring), one ring per core, `SO_REUSEPORT` | 11.5–13.1 µs, 85–95k | 10.5–10.9 µs, 155–158k | 1.34–1.50 µs, 590–625k |
+
+io_uring is no win here, as round 10 predicted: the syscalls it saves are a small share,
+and loopback TCP's kernel time stays. Thread-per-core cuts CPU per request where requests
+are not pipelined (−45 % at 8 × 1) but loses throughput at 64 × 1. Without work stealing,
+connections pile up unevenly on the threads that accept them. That is the next thing to
+measure (accept balancing, e.g. one `SO_REUSEPORT` listener per thread or round-robin
+handoff) before any change; nothing is kept from this round.

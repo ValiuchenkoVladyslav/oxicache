@@ -31,10 +31,9 @@ use bytes::Bytes;
 use oxicache_wire::io::FrameWriter;
 use oxicache_wire::{self as wire, Op, Status};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 use crate::error::{Error, Result};
 use crate::h1::{self, Head, Method, Response, Verdict};
@@ -43,7 +42,6 @@ use oxicache_core::Cache;
 
 /// How long in-flight requests get to finish at shutdown.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
-const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 
 pub struct HttpServer {
     listener: std::net::TcpListener,
@@ -86,7 +84,9 @@ impl HttpServer {
         let (stop_tx, stop_rx) = watch::channel(false);
         let mut conns = JoinSet::new();
         tokio::select! {
-            _ = accept_loop(l, self, stop_rx, &mut conns) => {}
+            _ = tcp::accept_loop(l, &self.shared, &mut conns, |s, remote, shared| {
+                serve_logged(s, remote, shared, stop_rx.clone())
+            }) => {}
             _ = shutdown => {}
         }
         if conns.is_empty() {
@@ -102,51 +102,33 @@ impl HttpServer {
     }
 }
 
-async fn accept_loop(
-    listener: std::net::TcpListener,
-    server: &HttpServer,
+async fn serve_logged(
+    stream: tokio::net::TcpStream,
+    remote: SocketAddr,
+    shared: Arc<Shared>,
     stop: watch::Receiver<bool>,
-    conns: &mut JoinSet<()>,
 ) {
-    let listener = TcpListener::from_std(listener).expect("register listener");
-    loop {
-        while conns.try_join_next().is_some() {}
-        let permit = tcp::admit(server.shared.limit.as_ref()).await;
-        match listener.accept().await {
-            Ok((stream, remote)) => {
-                let (shared, stop) = (server.shared.clone(), stop.clone());
-                let slot = tcp::Slot::open(shared.limit.as_ref(), permit);
-                conns.spawn(async move {
-                    let _slot = slot;
-                    debug!(%remote, "http connection open");
-                    let _ = stream.set_nodelay(true);
-                    let res = match shared.tls.clone() {
-                        None => serve(stream, shared, stop).await,
-                        // The handshake is under the same hard cap as AUTH
-                        // on TCP: a peer that never finishes one does not
-                        // get to sit on a slot.
-                        Some(acceptor) => {
-                            match tokio::time::timeout(AUTH_TIMEOUT, acceptor.accept(stream)).await
-                            {
-                                Ok(Ok(stream)) => serve(stream, shared, stop).await,
-                                Ok(Err(e)) => Err(e),
-                                Err(_) => {
-                                    debug!(%remote, "tls handshake timed out");
-                                    Ok(())
-                                }
-                            }
-                        }
-                    };
-                    if let Err(e) = res {
-                        debug!(%remote, error = %e, "http connection closed");
-                    }
-                });
+    debug!(%remote, "http connection open");
+    let _ = stream.set_nodelay(true);
+    // The same hard cap as AUTH on TCP, over the TLS handshake and the
+    // first request together: a peer that never authenticates does not get
+    // to sit on a slot.
+    let first = tokio::time::Instant::now() + AUTH_TIMEOUT;
+    let res = match shared.tls.clone() {
+        None => serve(stream, shared, first, stop).await,
+        Some(acceptor) => match tokio::time::timeout_at(first, acceptor.accept(stream)).await {
+            // Drained: see `tcp::Drained`; a pipelining client otherwise
+            // gets one flush per TLS record.
+            Ok(Ok(stream)) => serve(tcp::Drained(stream), shared, first, stop).await,
+            Ok(Err(e)) => Err(e),
+            Err(_) => {
+                debug!(%remote, "tls handshake timed out");
+                Ok(())
             }
-            Err(e) => {
-                warn!(error = %e, "accept failed");
-                tokio::time::sleep(ACCEPT_BACKOFF).await;
-            }
-        }
+        },
+    };
+    if let Err(e) = res {
+        debug!(%remote, error = %e, "http connection closed");
     }
 }
 
@@ -155,9 +137,10 @@ async fn accept_loop(
 async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     stream: S,
     shared: Arc<Shared>,
+    first: tokio::time::Instant,
     stop: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
-    h1::serve(stream, &Api(&shared), shared.idle_timeout, stop).await
+    h1::serve(stream, &Api(&shared), shared.idle_timeout, first, stop).await
 }
 
 /// The HTTP API over [`h1`]: routing, authentication and the mapping
@@ -175,20 +158,29 @@ impl h1::App for Api<'_> {
         } = self.0;
         let authorized = || {
             h.authorization
-                .and_then(|v| v.strip_prefix(b"Bearer "))
+                // The scheme is case-insensitive (RFC 9110, section 11.1).
+                .and_then(|v| {
+                    let (scheme, token) = v.split_at_checked(7)?;
+                    scheme.eq_ignore_ascii_case(b"Bearer ").then_some(token)
+                })
                 .is_some_and(|t| tcp::ct_eq(token, t))
         };
         let refuse = || {
             metrics
                 .auth_failures
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Verdict::Respond(Response::new(401, "auth required", true))
+            Verdict::Respond(
+                Response::new(401, "auth required", true)
+                    .with_headers("\r\nwww-authenticate: Bearer"),
+            )
         };
         let op = match h.path {
             "/health" => return Verdict::Respond(Response::new(200, Bytes::new(), true)),
             "/metrics" => {
                 if h.method != Method::Get {
-                    return Verdict::Respond(Response::new(405, "use GET", true));
+                    return Verdict::Respond(
+                        Response::new(405, "use GET", true).with_headers("\r\nallow: GET"),
+                    );
                 }
                 if !authorized() {
                     return refuse();
@@ -208,7 +200,9 @@ impl h1::App for Api<'_> {
             p => return Verdict::Respond(Response::new(404, format!("unknown path {p}"), true)),
         };
         if h.method != Method::Post {
-            return Verdict::Respond(Response::new(405, "use POST", true));
+            return Verdict::Respond(
+                Response::new(405, "use POST", true).with_headers("\r\nallow: POST"),
+            );
         }
         if !authorized() {
             return refuse();
@@ -242,14 +236,6 @@ impl h1::App for Api<'_> {
             Some(Status::UnknownOp) | None => 500,
         };
         Response::new(code, body, false)
-    }
-
-    fn too_large(&self, claimed: Option<usize>, limit: usize) -> Response {
-        let msg = match claimed {
-            Some(n) => format!("frame body of {n} bytes exceeds the limit"),
-            None => format!("frame body exceeds the limit of {limit} bytes"),
-        };
-        Response::new(413, msg, true)
     }
 }
 
@@ -477,7 +463,7 @@ mod tests {
         let mut c = connect(&s).await;
         let (st, body) = call(&mut c, "POST", "/get", &[], keys).await;
         assert_eq!((st, &body[..]), (401, &b"auth required"[..]));
-        for auth in ["Bearer s3cre", "Basic s3cret", "bearer s3cret"] {
+        for auth in ["Bearer s3cre", "Basic s3cret", "Bearer", "Bearers3cret"] {
             let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
             let h = [("Authorization", auth)];
             assert_eq!(
@@ -490,6 +476,9 @@ mod tests {
         let right = [("Authorization", "Bearer s3cret")];
         assert_eq!(call(&mut c, "POST", "/get", &right, keys).await.0, 404);
         assert_eq!(call(&mut c, "POST", "/get", &right, keys).await.0, 404);
+        // The scheme is case-insensitive.
+        let lower = [("Authorization", "bearer s3cret")];
+        assert_eq!(call(&mut c, "POST", "/get", &lower, keys).await.0, 404);
     }
 
     #[tokio::test]
