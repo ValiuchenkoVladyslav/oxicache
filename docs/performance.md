@@ -7,8 +7,7 @@ changes; req/s is reported for context.
 
 ## Allocator evaluation
 
-Measured 2026-08-25 on the 12-core dev box (release, fat LTO, loopback, quiet machine).
-`oxicache-cli bench --seconds 6`, 512 MiB capacity, 100k-key space, best of 2 runs.
+Measured 2026-08-25. `oxicache-cli bench --seconds 6`, 512 MiB capacity, 100k-key space, best of 2 runs.
 Server RSS sampled at the end of each run.
 
 | profile | system (glibc 2.41) | mimalloc 0.1.52 | delta |
@@ -19,7 +18,7 @@ Server RSS sampled at the end of each run.
 
 `perf` on the read-heavy profile: ~12 % of server CPU in glibc `malloc`/`free`, the rest in
 the request closure, QUIC packet processing, AES-GCM and `memmove`/`memcmp`. The allocator is
-not the bottleneck, so there is little for a different allocator to win.
+not the bottleneck, so a different one has little to win.
 
 ## Decision
 
@@ -30,9 +29,8 @@ since been removed: ~5 % throughput on small-value, read-heavy loads did not jus
 ## Arenas
 
 A bump arena does not fit the value store: eviction frees individual entries in an order
-unrelated to insertion, which is exactly what bump/region allocators cannot do. The
-arena-shaped optimisation that *does* fit is reducing allocations per operation, which was
-applied instead:
+unrelated to insertion, which bump/region allocators cannot do. Reducing allocations per
+operation does fit, and was applied instead:
 
 - key and value of a `set` entry share one allocation (3 → 2 mallocs per entry; the map's
   key object is replaced on overwrite so the old buffer is not pinned);
@@ -322,8 +320,8 @@ min of 3 alternating 6 s runs after a 2 s warm-up, syscalls per request counted 
 | C: 12×32, 4 KiB, 90 % writes | 66 / 55 = 120 µs, 27k | 93 / 57 = 150 µs, 24k | +25 % | recv 0.41 → **2.1**, writev 0.37 → 0.96 |
 | D: 64×2, 128 B, 10 % writes | 5.1 / 5.9 = 11.0 µs, 256k | 6.9 / 8.1 = 15.0 µs, 216k | +37 % | recv 0.61, writev 0.61 → **1.0** |
 
-Plain TCP makes about half a syscall per request: pipelining already amortises `recv`
-and `writev` over ~5 requests, and `epoll_wait` over ~11. The kernel time that remains
+Plain TCP makes about half a syscall per request: pipelining amortises `recv` and `writev`
+over ~5 requests, and `epoll_wait` over ~11. The kernel time that remains
 (2.5 µs on A for ~2.5 KiB out + 0.5 KiB in) is loopback TCP itself.
 
 Where TLS spends its extra time, from `perf` (user side): ring's AES-GCM is ~10 % of user
@@ -367,8 +365,8 @@ crypto API with an `aead_request` allocation. The wins kTLS is known for — `se
 `splice` of file data through an encrypted socket — do not apply: nothing here comes
 from a file.
 
-Upper bound of what it could take back, from the numbers above: the copy and framing
-share of the remaining TLS delta, i.e. perhaps 1 µs of A's 8.6 and 10–15 µs of C's 150
+Upper bound of what it could take back: the copy and framing share of the remaining TLS
+delta, perhaps 1 µs of A's 8.6 and 10–15 µs of C's 150
 (5–10 % of TLS-mode CPU, nothing in plain mode), against: a second I/O path in `tcp.rs`
 and `http.rs` (control messages for alerts and `KeyUpdate` arrive as `EMSGSIZE`/`cmsg`
 and must be handled by hand; `close_notify` on shutdown), a kernel-module dependency
@@ -433,7 +431,7 @@ still being scheduled, so a flush carried ~1.4 requests and the server got ~5.7 
 is under 16 KiB (`YIELD_BELOW`), then drains again. Server-side packing on single-key
 requests went from 0.174 to 0.072 `recv` per request (14 requests per read).
 
-Server CPU per request and req/s, old vs new client, same server binary, 2 alternating runs:
+Server CPU per request and req/s, same server binary, 2 alternating runs:
 
 | profile | old client | new client |
 |---|---|---|
@@ -454,8 +452,8 @@ Busy polling, tried on the server with the new client: `SO_BUSY_POLL=50` on acce
 sockets, `EPIOCSPARAMS` (50 µs, budget 64) on tokio's epoll fds, both, and
 `prefer_busy_poll` — all within ±3 % of the baseline on single-key, 16-key and 64×2
 shapes (both settable unprivileged on this kernel). Loopback traffic has no NAPI context
-to poll, so nothing can change here; it would need a real NIC to evaluate, and then a
-knob, which the server does not have. Rejected, no code kept.
+to poll; evaluating it needs a real NIC, and then a server knob that does not exist.
+Rejected, no code kept.
 
 ## Round 12: protocol change — single-key ops and BATCH (2026-08-30)
 
@@ -512,10 +510,9 @@ profiles, same harness:
 | opt-level = 2 | 6.21–6.67 | 38.2–41.0 |
 | lto = "thin" | 6.20–6.66 | 38.4–39.6 |
 
-All three overlap; no variant separates from the noise. The profile stays as it is —
-`target-cpu=native` was already rejected earlier (ring dispatches on CPU features at
-runtime), and the allocator question was settled in the first round. The one untried lever
-left is PGO/BOLT, which would need a representative training workload and a two-phase build.
+All three overlap within noise, so the profile stays (`target-cpu=native` and the allocator
+were settled earlier). The one untried lever left is PGO/BOLT, which would need a
+representative training workload and a two-phase build.
 
 ## Round 13: client-side copies and codec scaffolding (2026-08-30)
 
@@ -708,14 +705,14 @@ All four point the same way, mildly in oxicache's favour.
 
 ## Round 17: memcached's segmented LRU, memory per record below memcached's (2026-11-30)
 
-The engine now uses memcached 1.6's default eviction, its segmented LRU, replacing the previous policy
+The engine now uses memcached 1.6's default eviction, its segmented LRU
 (`crates/core/src/slru.rs`; policy and hit ratios in `bench/hitratio/README.md`).
-oxicache has no TTL, flags or CAS, so the rest of the round cuts memory per record until it is
-at or below memcached's at every size.
+oxicache has no TTL, flags or CAS, so the rest of the round cuts memory per record to at or
+below memcached's at every size.
 
 **Measured with** `bench/hitratio/mem.sh`: oxicache and memcached 1.6.24 (`-t 4`) each get a
-256 MiB limit and are filled with unique keys until they evict. The table reports process RSS
-per resident item. Keys are ~13 B; values are strings, which oxicache stores
+256 MiB limit and are filled with unique keys until they evict; the table is process RSS per
+resident item. Keys are ~13 B; values are strings, which oxicache stores
 MessagePack-encoded (+2 B).
 
 | value | before | after | memcached | after vs memcached |
@@ -786,8 +783,8 @@ Engine microbenchmark before and after: equal within noise.
 
 ## Round 18: networking stack review (2026-12-03)
 
-A pass over `oxicache-wire::io`, the TCP and HTTP front ends and the Rust client's transport,
-looking for code that can go without costing anything. Same method as before (server
+A pass over `oxicache-wire::io`, the TCP and HTTP front ends and the Rust client's transport
+for code that can go at no cost. Same method as before (server
 user+sys from `/proc`, 2 s warm-up, 6 s runs, alternating binaries); this box has 4 CPUs,
 server pinned to two and client to the other two, so the spread is wider than in earlier
 rounds.

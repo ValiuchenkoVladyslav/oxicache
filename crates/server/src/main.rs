@@ -1,16 +1,5 @@
-//! The `oxicache-server` binary. It is configured by environment variables
-//! only and never reads its command line:
-//!
-//! ```text
-//! OXICACHE_TCP_ADDR      address the TCP front end listens on (default 0.0.0.0:4433)
-//! OXICACHE_HTTP_ADDR     address for the HTTP front end, same protocol plus /health (default: off)
-//! OXICACHE_CAPACITY      memory budget for cached entries, e.g. 512M, 4G (default 1G)
-//! OXICACHE_TOKEN         shared secret every client must present; required, non-empty
-//! OXICACHE_IDLE_TIMEOUT  close a connection that sends nothing for this many seconds (default 300)
-//! OXICACHE_MAX_CONNS     most open connections, TCP and HTTP together (default 10000)
-//! OXICACHE_TLS_CERT      PEM file with the certificate chain and private key; set = both
-//!                        listeners speak TLS (default: unset, plain TCP and HTTP)
-//! ```
+//! The `oxicache-server` binary; settings are the flags on [`Config`]
+//! (`--help`).
 //!
 //! A missing token or an unparseable value fails startup like a bind error
 //! does: the message on stderr and a non-zero exit.
@@ -21,104 +10,58 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use clap::Parser;
+use clap::builder::NonEmptyStringValueParser;
 use oxicache_server::{Cache, HttpServer, Options, Server};
 use tracing::info;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-const DEFAULT_TCP_ADDR: &str = "0.0.0.0:4433";
-const DEFAULT_CAPACITY: &str = "1G";
-
-/// All configuration, read from `OXICACHE_*` variables only.
+/// In-memory cache server. Every flag can instead be given as its
+/// environment variable; a flag that is set wins over the variable.
+#[derive(Parser)]
+#[command(version)]
 struct Config {
+    /// Address the TCP front end listens on.
+    #[arg(long, env = "OXICACHE_TCP_ADDR", default_value = "0.0.0.0:4433")]
     tcp_addr: SocketAddr,
+    /// Also serve the HTTP API (same protocol, plus /health) on this address.
+    #[arg(long, env = "OXICACHE_HTTP_ADDR")]
     http_addr: Option<SocketAddr>,
+    /// Memory budget for cached entries; K, M and G suffixes.
+    #[arg(long, env = "OXICACHE_CAPACITY", default_value = "1G", value_parser = parse_size)]
     capacity: NonZeroUsize,
+    /// Shared secret every client must present; must not be empty.
+    #[arg(long, env = "OXICACHE_TOKEN", hide_env_values = true, value_parser = NonEmptyStringValueParser::new())]
     token: String,
+    /// Close a connection that sends nothing for this many seconds.
+    #[arg(long, env = "OXICACHE_IDLE_TIMEOUT",
+          default_value_t = NonZeroU64::new(oxicache_server::DEFAULT_IDLE_TIMEOUT.as_secs()).unwrap())]
     idle_timeout: NonZeroU64,
+    /// At most this many open connections, TCP and HTTP together.
+    #[arg(long, env = "OXICACHE_MAX_CONNS", default_value_t = oxicache_server::DEFAULT_MAX_CONNECTIONS)]
     max_conns: NonZeroUsize,
+    /// PEM file with the certificate chain and private key; when set, both
+    /// listeners speak TLS.
+    #[arg(long, env = "OXICACHE_TLS_CERT", value_name = "PEM")]
     tls_cert: Option<PathBuf>,
 }
 
-impl Config {
-    fn from_env() -> Result<Self> {
-        Ok(Self {
-            tcp_addr: Self::env("OXICACHE_TCP_ADDR", Some(DEFAULT_TCP_ADDR), |s| {
-                Ok(s.parse()?)
-            })?,
-            http_addr: Self::env_opt("OXICACHE_HTTP_ADDR", |s| Ok(s.parse()?))?,
-            capacity: Self::env(
-                "OXICACHE_CAPACITY",
-                Some(DEFAULT_CAPACITY),
-                Self::parse_size,
-            )?,
-            token: Self::env("OXICACHE_TOKEN", None, Self::parse_token)?,
-            idle_timeout: Self::env(
-                "OXICACHE_IDLE_TIMEOUT",
-                Some(&oxicache_server::DEFAULT_IDLE_TIMEOUT.as_secs().to_string()),
-                |s| Ok(s.parse()?),
-            )?,
-            max_conns: Self::env(
-                "OXICACHE_MAX_CONNS",
-                Some(&oxicache_server::DEFAULT_MAX_CONNECTIONS.to_string()),
-                |s| Ok(s.parse()?),
-            )?,
-            tls_cert: Self::env_opt("OXICACHE_TLS_CERT", |s| {
-                if s.is_empty() {
-                    return Err("must be a path".into());
-                }
-                Ok(PathBuf::from(s))
-            })?,
-        })
-    }
-
-    /// The variable's value parsed with `parse`, or `default` parsed the same way
-    /// when it is unset; a bad or missing value is an error naming the variable.
-    fn env<T>(name: &str, default: Option<&str>, parse: impl Fn(&str) -> Result<T>) -> Result<T> {
-        match std::env::var(name) {
-            Ok(v) => parse(&v).map_err(|e| format!("{name}: {e}").into()),
-            Err(std::env::VarError::NotUnicode(_)) => Err(format!("{name}: must be UTF-8").into()),
-            Err(std::env::VarError::NotPresent) => match default {
-                Some(d) => parse(d),
-                None => Err(format!("{name} is required and must not be empty").into()),
-            },
-        }
-    }
-
-    /// Like [`Self::env`], but unset is `None` rather than an error.
-    fn env_opt<T>(name: &str, parse: impl Fn(&str) -> Result<T>) -> Result<Option<T>> {
-        Self::env(name, None, |s| parse(s).map(Some)).or_else(|e| {
-            if std::env::var_os(name).is_none() {
-                Ok(None)
-            } else {
-                Err(e)
-            }
-        })
-    }
-
-    fn parse_token(s: &str) -> Result<String> {
-        if s.is_empty() {
-            return Err("must not be empty".into());
-        }
-        Ok(s.to_string())
-    }
-
-    fn parse_size(s: &str) -> Result<NonZeroUsize> {
-        let s = s.trim();
-        let (num, mul) = match s.chars().last() {
-            Some(c) if c.is_ascii_digit() => (s, 1usize),
-            Some('K' | 'k') => (&s[..s.len() - 1], 1 << 10),
-            Some('M' | 'm') => (&s[..s.len() - 1], 1 << 20),
-            Some('G' | 'g') => (&s[..s.len() - 1], 1 << 30),
-            _ => return Err(format!("unknown size suffix in {s:?}").into()),
-        };
-        let n = num
-            .trim()
-            .parse::<usize>()?
-            .checked_mul(mul)
-            .ok_or_else(|| format!("size {s:?} is too large"))?;
-        NonZeroUsize::new(n).ok_or_else(|| "the capacity must not be zero".into())
-    }
+fn parse_size(s: &str) -> Result<NonZeroUsize> {
+    let s = s.trim();
+    let (num, mul) = match s.chars().last() {
+        Some(c) if c.is_ascii_digit() => (s, 1usize),
+        Some('K' | 'k') => (&s[..s.len() - 1], 1 << 10),
+        Some('M' | 'm') => (&s[..s.len() - 1], 1 << 20),
+        Some('G' | 'g') => (&s[..s.len() - 1], 1 << 30),
+        _ => return Err(format!("unknown size suffix in {s:?}").into()),
+    };
+    let n = num
+        .trim()
+        .parse::<usize>()?
+        .checked_mul(mul)
+        .ok_or_else(|| format!("size {s:?} is too large"))?;
+    NonZeroUsize::new(n).ok_or_else(|| "the capacity must not be zero".into())
 }
 
 #[tokio::main]
@@ -130,7 +73,7 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let args = Config::from_env()?;
+    let args = Config::parse();
 
     // One shard per CPU, so writers on different cores rarely share a lock.
     let shards = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
@@ -146,7 +89,7 @@ async fn main() -> Result<()> {
                 .as_deref()
                 .map(oxicache_server::tls::server_config)
                 .transpose()
-                .map_err(|e| format!("OXICACHE_TLS_CERT: {e}"))?,
+                .map_err(|e| format!("--tls-cert: {e}"))?,
         );
     let server = Server::bind(args.tcp_addr, cache.clone(), opts.clone())?;
     let http = args

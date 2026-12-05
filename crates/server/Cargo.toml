@@ -3,6 +3,9 @@ name = "oxicache-server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+# An application, not a library: the lib target exists for the binary and
+# for the workspace's tests, which run servers in-process.
+publish = false
 description = "In-memory cache server (TCP and HTTP front ends) using memcached-style segmented-LRU eviction"
 
 [dependencies]
@@ -10,6 +13,7 @@ oxicache-core.workspace = true
 oxicache-wire.workspace = true
 bytes.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
+clap.workspace = true
 thiserror.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true

@@ -641,16 +641,15 @@ impl Queues {
 
     /// The first live, unexpired entry of `lru`, after dropping the dead
     /// ones ahead of it and reclaiming the expired ones. Every eviction and
-    /// juggle step comes through here, so the usual case — the front is
-    /// fine — stays inline and the popping is out of line.
+    /// juggle step calls this, so the common case stays inline and the
+    /// popping is out of line.
     #[inline(always)]
     fn live_front(&mut self, lru: u8, cx: &Cx) -> Option<&Entry> {
         let e: *const Entry = self.q[lru as usize].front()?;
-        // SAFETY: `e` points into the queue, which nothing changes between
-        // the lookup and this return. A raw pointer only because the borrow
-        // checker cannot see that returning the first lookup is sound when
-        // the slow path borrows `self` again; looking the front up twice
-        // costs ~4 % of a write's instructions here.
+        // SAFETY: `e` points into the queue, which nothing changes before
+        // this return. The raw pointer only works around the borrow checker
+        // (the slow path borrows `self` again); looking the front up twice
+        // costs ~4 % of a write's instructions.
         let e = unsafe { &*e };
         if e.live() && !cx.expired(e) {
             return Some(e);
@@ -690,8 +689,7 @@ impl Queues {
         self.released += Retired::one(&e);
     }
 
-    /// Append `e` (already popped from its queue) to `to`, updating the
-    /// per-queue byte counts.
+    /// Append `e`, already popped from its queue, to `to`.
     fn relink(&mut self, e: Entry, to: u8) {
         let cost = e.cost();
         let from = e.lru().load(Relaxed);
@@ -807,14 +805,12 @@ pub(super) struct ShardStats {
 }
 
 impl ShardStats {
-    /// Add a batch's worth of GET outcomes.
     #[inline]
     pub(super) fn count_gets(&self, hits: u64, misses: u64) {
         add_nonzero(&self.get_hits, hits);
         add_nonzero(&self.get_misses, misses);
     }
 
-    /// Add a batch's worth of DEL outcomes.
     #[inline]
     pub(super) fn count_dels(&self, hits: u64, misses: u64) {
         add_nonzero(&self.del_hits, hits);
@@ -916,9 +912,9 @@ impl Shard {
 
     /// Insert or replace, with `deadline` (0 for none). `now` is read only
     /// if this entry or the shard has a deadline. Returns what was retired
-    /// (replaced, evicted or expired) under `guard`. Callers are expected to
-    /// have run [`check_fits`](Self::check_fits); an oversized entry is
-    /// stored anyway and simply evicts everything else.
+    /// (replaced, evicted or expired) under `guard`. Callers should run
+    /// [`check_fits`] first: an oversized entry is stored anyway and evicts
+    /// everything else.
     pub fn set(
         &self,
         key: &[u8],
@@ -944,9 +940,9 @@ impl Shard {
         let now = self.clock.load(Relaxed).wrapping_add(1);
         self.clock.store(now, Relaxed);
         entry.header().time.store(now, Relaxed);
-        // Replace first: the old entry's budget is released before deciding
-        // how much to evict, so overwriting a key at full capacity does not
-        // evict `cost` bytes of neighbours on top of the entry it replaces.
+        // Replace first, releasing the old entry's budget before eviction:
+        // overwriting a key at full capacity must not evict `cost` bytes of
+        // neighbours on top of the entry it replaces.
         // The new entry is not in any queue yet, so eviction cannot reach it.
         match self.index.insert(&mut q.w, hash, entry.clone(), guard) {
             Inserted::New => {}
@@ -1028,11 +1024,10 @@ impl Shard {
 
     /// Walk up to `budget` queue slots on from where the last call stopped
     /// (HOT, then WARM, then COLD, each head to tail) and reclaim the
-    /// entries expired at clock reading `ms`. They are removed from the
-    /// index and their budget released at once; their slots are dropped
-    /// when they reach a queue's head or the queues are compacted, as for
-    /// deletes. The position survives pops and compaction between calls;
-    /// entries juggled to a queue the walk has passed wait for the next pass.
+    /// entries expired at clock reading `ms`: out of the index and budget at
+    /// once, their slots dropped later as for deletes. The position survives
+    /// pops and compaction between calls; entries juggled to a queue the
+    /// walk has passed wait for the next pass.
     pub fn crawl(&self, budget: usize, ms: u64, guard: &Guard) -> Crawled {
         // As in `maybe_compact`: overlap the header misses of the walk.
         const AHEAD: usize = 8;
@@ -1094,9 +1089,9 @@ impl Shard {
 
     /// Evict the COLD tail, first moving any active tails up to WARM (the
     /// bump memcached would already have applied). Returns whether it made
-    /// room: `false` means COLD held nothing to evict. Expired tails
-    /// reclaimed on the way count as room, and then no live entry is
-    /// evicted until the caller has checked whether that was enough.
+    /// room: `false` means COLD held nothing to evict. Reclaiming expired
+    /// tails counts as room, and then no live entry is evicted until the
+    /// caller has rechecked.
     fn evict_cold(&self, q: &mut Queues, now: u32, cx: &Cx) -> bool {
         let expired = q.expired;
         // Stops at an empty COLD or a live, unexpired, inactive front.
@@ -1124,13 +1119,12 @@ impl Shard {
             ..
         } = q;
         for (lru, v) in queues.iter_mut().enumerate() {
-            // Stable: walk the queue once, re-appending live entries, so
-            // blocks stay full. Each liveness check dereferences an entry;
-            // prefetching a few headers ahead overlaps the misses.
+            // Stable: re-append live entries in one walk, so blocks stay
+            // full. Prefetching headers ahead overlaps the liveness misses.
             const AHEAD: usize = 8;
             let n = v.len();
-            // The crawler's position in this queue, if it is here: it moves
-            // to the survivors among the slots ahead of it.
+            // A crawler position in this queue is renumbered to count only
+            // the surviving slots ahead of it.
             let ahead = if crawl.0 as usize == lru {
                 crawl.1.saturating_sub(v.popped) as usize
             } else {

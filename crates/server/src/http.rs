@@ -1,4 +1,4 @@
-//! HTTP front end: the same binary protocol as [`tcp`](crate::tcp), one
+//! HTTP front end: the same binary protocol as [`tcp`], one
 //! request per HTTP exchange instead of one per frame. The op is the path,
 //! the request body is the frame body, the response body is the frame body,
 //! and the frame status maps onto the HTTP status. Nothing is JSON.

@@ -1,15 +1,16 @@
 //! Segmented-LRU cache (memcached's HOT/WARM/COLD). Keys are hashed once; the
 //! top bits pick a shard, which owns both the cuckoo index for its keys and
-//! the queues that decide what stays in it. Batch reads pin an epoch once and prefetch every key's
-//! candidate buckets before reading any of them.
+//! the queues that decide what stays in it. Batch reads pin an epoch once and
+//! prefetch every key's candidate buckets before reading any of them.
 //!
 //! Entries may expire: a write can carry a TTL in milliseconds, kept as a
-//! deadline on the coarse [`clock`] in what was padding in the entry header.
-//! A lookup that finds an entry with a deadline reads the clock (at most
-//! once per call, so once per batch for the `_many` forms) and treats an
-//! expired entry as a miss; an entry without one never makes it read the
-//! clock. See [`slru`] for how expired entries are reclaimed, and
-//! [`Crawler`] for the background walk that finds the ones nobody reads.
+//! deadline on a coarse monotonic clock in what was padding in the entry
+//! header. A lookup that finds an entry with a deadline reads the clock (at
+//! most once per call, so once per batch for the `_many` forms) and treats
+//! an expired entry as a miss; an entry without one never makes it read the
+//! clock. Expired entries are reclaimed wherever a shard meets them: before
+//! any live entry is evicted, by a reader that finds one, and by the
+//! background walk [`spawn_crawler`] starts for the ones nobody reads.
 //!
 //! This crate is the engine alone, with no networking or async runtime: the
 //! `oxicache-server` crate puts TCP and HTTP front ends on top of it.
@@ -242,14 +243,12 @@ impl Cache {
 
     /// Store many `(key, value, ttl_ms)` entries under a single epoch pin; a
     /// TTL of 0 is no expiry, others count from one clock reading for the
-    /// whole call. An entry that could
-    /// never fit its shard fails the whole batch before anything is written,
-    /// rather than flushing every resident entry of that shard to make room.
-    /// Candidate buckets and then the tag-matching entries of every key are
-    /// prefetched before the writes: the insert's existence check
-    /// dereferences entries for a key compare, and this overlaps those
-    /// misses across the batch instead of paying each one inside its
-    /// shard's critical section.
+    /// whole call. An entry that could never fit its shard fails the whole
+    /// batch before anything is written, rather than flushing every resident
+    /// entry of that shard to make room. Buckets and tag-matching entries of
+    /// every key are prefetched first, so the insert's key-compare misses
+    /// overlap across the batch instead of stalling inside a shard's
+    /// critical section.
     pub fn set_many<'a, I>(&self, entries: I) -> std::result::Result<(), TooLarge>
     where
         I: IntoIterator<Item = (&'a [u8], &'a [u8], u64)>,
@@ -408,13 +407,9 @@ const CRAWL_MAX_WAIT: u64 = 60_000;
 const CRAWL_PAUSE: Duration = Duration::from_millis(1);
 const CRAWL_IDLE: Duration = Duration::from_millis(100);
 
-/// Finds expired entries that nobody reads, memcached's LRU crawler
-/// reduced to what a TTL needs: it walks each shard's queues a chunk at a
-/// time, so a shard's mutex is never held for long, and reclaims what has
-/// expired. Shards that never held an entry with a TTL are never visited,
-/// so a cache that does not use TTLs pays nothing; how often the others
-/// are walked follows how much each pass finds. [`spawn_crawler`] runs one
-/// on a thread of its own.
+/// Memcached's LRU crawler reduced to what a TTL needs (see
+/// [`spawn_crawler`]). How often a shard is walked follows how much each
+/// pass finds.
 struct Crawler {
     sched: Box<[Sched]>,
 }
@@ -477,8 +472,12 @@ impl Crawler {
     }
 }
 
-/// Run a [`Crawler`] for `cache` on a thread of its own, until the cache is
-/// dropped.
+/// Start the crawler for `cache` on a thread of its own; it stops once the
+/// cache is dropped. The crawler finds expired entries that nobody reads:
+/// it walks each shard's queues a chunk at a time, so a shard's mutex is
+/// never held for long, and reclaims what has expired. Shards that never
+/// held an entry with a TTL are never visited, so a cache that does not use
+/// TTLs pays nothing for it.
 pub fn spawn_crawler(cache: &Arc<Cache>) -> std::thread::JoinHandle<()> {
     let weak = Arc::downgrade(cache);
     let mut crawler = cache.crawler();

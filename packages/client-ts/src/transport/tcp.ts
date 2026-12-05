@@ -1,23 +1,19 @@
 /**
- * TCP transport on `node:net` (`node:tls` with `tls`), so it runs on Node
- * and Bun alike: one socket, requests pipelined onto it. Everything issued
- * in the same tick goes out in one write and responses are matched to
- * callers in order. The server closes a
- * connection that sends nothing for its idle timeout, so after `keepaliveMs`
- * without a write the transport pings by itself.
+ * TCP transport on `node:net` (`node:tls` with `tls`), for Node and Bun: one
+ * socket, requests pipelined onto it. Calls issued in the same tick go out in
+ * one write; responses are matched to callers in order. After `keepaliveMs`
+ * without a write the transport pings, so the server's idle timeout never
+ * closes it.
  *
- * A lost connection — closed by the server (idle timeout, restart) or the
- * network — is reconnected lazily by the next call, which re-authenticates
- * and re-issues the calls that were in flight once: every call it had not
- * yet written, and the reads (get, ping) it had. A set, del or batch that
- * may have reached the server rejects with `ClosedError` instead, since
- * repeating it could change its answer (a del that removed the key would
- * report it absent) or undo a newer write. Failed attempts back off from
- * `BACKOFF_MIN_MS` to
+ * A lost connection is reconnected lazily by the next call, which
+ * re-authenticates and re-issues the in-flight calls once: every call not yet
+ * written, and the reads (get, ping) that were. A set, del or batch that may
+ * have reached the server rejects with `ClosedError` instead, since repeating
+ * it could change its answer (a del would report the key absent) or undo a
+ * newer write. Failed attempts back off from `BACKOFF_MIN_MS` to
  * `BACKOFF_MAX_MS`. A refused token or a server that does not speak the
- * protocol is permanent: the transport is dead and every call rejects with
- * that error, as does `close()`. Status and encoding errors are the call's
- * alone; the connection stays.
+ * protocol is permanent: every later call rejects with that error, as after
+ * `close()`. Status and encoding errors fail only their call.
  */
 import { isIP, connect as netConnect, type Socket } from "node:net";
 import { checkServerIdentity, connect as tlsConnect } from "node:tls";
@@ -47,16 +43,16 @@ export interface TcpOptions {
   /** Shared secret; AUTH is sent before `tcp` resolves and a refusal rejects it. */
   token: Bin;
   /**
-   * Send a PING after this long without a write, so the server's idle
-   * timeout (300 s by default) never closes a quiet connection. Must be
-   * positive; defaults to `KEEPALIVE_MS` (100 s, a third of that timeout).
+   * Milliseconds without a write before a PING, so the server's idle timeout
+   * (300 s by default) never closes a quiet connection. Must be positive;
+   * defaults to `KEEPALIVE_MS` (100 s).
    */
   keepaliveMs?: number;
   /**
    * Speak TLS, for a server started with `OXICACHE_TLS_CERT`. `true` trusts
-   * the system roots and checks the certificate against `hostname`; an
-   * object names a private CA (`ca`) or another name (`serverName`). Every
-   * reconnect repeats the handshake.
+   * the system roots and checks the certificate against `hostname`; an object
+   * sets a private CA (`ca`) or another name (`serverName`). Every reconnect
+   * repeats the handshake.
    */
   tls?: boolean | TlsOptions;
 }
@@ -72,16 +68,15 @@ interface Pending {
   resolve: (reply: Reply) => void;
   reject: (err: Error) => void;
   /**
-   * Whether losing the connection re-issues this call on the next one; a
-   * call gets that once, a heartbeat or AUTH never (nothing waits on a
-   * heartbeat, and AUTH belongs to the connection it opened).
+   * Whether a lost connection re-issues this call; at most once, and never
+   * for a heartbeat (nobody waits on it) or AUTH (it belongs to its link).
    */
   retry: boolean;
 }
 
 const utf8 = new TextDecoder();
 
-/** A heartbeat's outcome is not anyone's business: a dead connection is reported by the next call. */
+/** For heartbeats: a dead connection is reported by the next call. */
 const ignore = () => {
   // nothing to do
 };
@@ -99,8 +94,7 @@ function open(
   return new Promise((resolve, reject) => {
     let socket: Socket;
     if (tls) {
-      // SNI cannot carry an IP, so an IP name is checked against the
-      // certificate directly instead of being sent.
+      // SNI cannot carry an IP, so an IP name is only checked, not sent.
       const name = tls.serverName ?? hostname;
       // node:tls takes PEM as text or a Buffer, not a bare Uint8Array.
       const pem = (c: string | Uint8Array) =>
@@ -130,9 +124,8 @@ function open(
 }
 
 /**
- * One live socket with its own in-order pending queue, write coalescing
- * and heartbeat. It reports to its owner when it is lost, handing over
- * the calls that were waiting on it.
+ * One live socket with its in-order pending queue, write coalescing and
+ * heartbeat. When lost, it hands its waiting calls back to its owner.
  */
 class Link {
   private readonly pending: Pending[] = [];
@@ -211,10 +204,7 @@ class Link {
     this.lose();
   }
 
-  /**
-   * Write what is queued, coalescing multiple frames into one write; the
-   * socket buffers whatever the kernel does not take at once.
-   */
+  /** Write what is queued as one write; the socket buffers what the kernel defers. */
   private flush(): void {
     if (this.lost || this.outbox.length === 0) return;
     let data: Uint8Array;
@@ -236,12 +226,10 @@ class Link {
   }
 
   /**
-   * (Re)start the idle clock from this write. One persistent timer checks
-   * the last write when it fires, instead of a clearTimeout/setTimeout
-   * pair on every flush. The timer is unref'd so a forgotten client does
-   * not keep the process alive; the PING is queued like any call, so its
-   * reply is matched in order and dropped. It is not retried: a heartbeat
-   * must never be what reconnects.
+   * Restart the idle clock. One timer checks `lastWrite` when it fires,
+   * instead of clearTimeout/setTimeout on every flush; it is unref'd so a
+   * forgotten client does not keep the process alive. The PING is queued like
+   * any call and never retried: a heartbeat must not be what reconnects.
    */
   private armKeepalive(): void {
     this.lastWrite = Date.now();
@@ -281,9 +269,9 @@ class Link {
         }
       }
     } catch (e) {
-      // The stream is desynchronised past this point; nothing else can be
-      // trusted, from this server ever: the transport dies with it. The
-      // oldest caller learns why, the rest get ClosedError.
+      // The stream is desynchronised and this server cannot be trusted again:
+      // the transport dies. The oldest caller learns why, the rest get
+      // ClosedError.
       const err = e instanceof Error ? e : new Error(String(e));
       this.takePending()?.reject(err);
       this.owner.condemn(new ClosedError(err));
@@ -323,9 +311,8 @@ class Link {
 }
 
 /**
- * The connection supervisor: the current link, or the reason there will
- * never be one again, plus the one reconnect attempt in progress that
- * every call finding the link down waits on.
+ * The connection supervisor: the current link or the reason there will
+ * never be one again, plus the reconnect attempt that calls wait on.
  */
 export class TcpTransport implements Transport {
   private link: Link | null = null;
@@ -400,9 +387,8 @@ export class TcpTransport implements Transport {
   }
 
   /**
-   * A link is gone. The calls it was carrying are re-issued if they still
-   * may be — on the next link, once it exists — and rejected otherwise.
-   * The first `written` of them may have reached the server, so of those
+   * A link is gone: re-issue its calls on the next link where allowed, reject
+   * the rest. The first `written` may have reached the server, so of those
    * only reads are repeated.
    */
   onLost(
@@ -450,8 +436,7 @@ export class TcpTransport implements Transport {
     try {
       link = await this.open();
     } catch (e) {
-      // A refused token will be refused again; anything else is worth
-      // another try, later.
+      // A refused token will be refused again; anything else is retried.
       if (e instanceof StatusError && e.status === Status.Unauthorized) {
         this.dead = e;
       } else {
@@ -497,7 +482,7 @@ export class TcpTransport implements Transport {
   }
 }
 
-/** Open a connection to the server's TCP listener; resolves once it is usable (and authenticated, with a token). */
+/** Open a connection to the server's TCP listener; resolves once it is authenticated. */
 export function tcp(opts: TcpOptions): Promise<TcpTransport> {
   return TcpTransport.connect(opts);
 }

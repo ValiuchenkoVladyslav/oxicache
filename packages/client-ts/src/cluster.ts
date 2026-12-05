@@ -1,14 +1,11 @@
 /**
- * A cluster of independent servers, the way a memcached client uses one:
- * every key belongs to exactly one server, picked by consistent hashing (see
- * `./ring.ts`), and the servers know nothing of each other. There is no
- * replication and no data failover — a key that moves to another server is
- * simply cold there.
+ * A cluster of independent servers, as memcached clients use one: each key
+ * belongs to one server, picked by consistent hashing (`./ring.ts`). There is
+ * no replication or data failover; a key that moves is simply cold there.
  *
- * The cluster is itself a {@link Transport}, so it is used like any other:
- * `Client.connect(cluster({ nodes }))`. It routes each request by the key in
- * its frame and splits a batch into one request per server, answered in the
- * order it was built.
+ * The cluster is itself a {@link Transport}:
+ * `Client.connect(cluster({ nodes }))`. It routes each request by its key and
+ * splits a batch into one request per server, answered in the original order.
  */
 import { Ring } from "./ring.js";
 import { ClosedError, StatusError, type Transport } from "./transport.js";
@@ -32,22 +29,19 @@ const U32 = 4;
 const U64 = 8;
 
 /**
- * What a cluster does with a server that stops answering, the way memcached
- * clients that eject hosts do it: after `failures` connection failures in a
- * row the server is dropped from the ring, so its keys go to the next server
- * round, and `retryMs` later it is let back in. One answer of any kind — a
- * value, a miss, even a refusal — puts it back at once and clears the count.
+ * What a cluster does with a server that stops answering, like memcached's
+ * host ejection: after `failures` connection failures in a row the server is
+ * dropped from the ring (its keys go to the next server) and let back in
+ * `retryMs` later. Any answer, even a refusal, puts it back at once and
+ * clears the count.
  *
- * Dropping a server moves its keys, and moves them back when it returns, so a
- * value written while it was out is not the one a later read finds: a cache
- * entry can go stale across an outage. Cluster-wide that is the same trade
- * memcached makes; pass `failover: null` for a cluster that would rather see
- * the error than the stale value.
+ * Keys move back when the server returns, so an entry can go stale across an
+ * outage, as with memcached. Pass `failover: null` to see the error instead.
  */
 export interface Failover {
   /** Connection failures in a row before the server is dropped. */
   readonly failures: number;
-  /** How long a dropped server stays out of the ring. */
+  /** Milliseconds a dropped server stays out of the ring. */
   readonly retryMs: number;
 }
 
@@ -57,15 +51,13 @@ export const DEFAULT_FAILOVER: Failover = { failures: 2, retryMs: 30_000 };
 /** One server of a cluster. */
 export interface ClusterNode {
   /**
-   * The server's identity on the ring, and what every other client of this
-   * cluster must call it too: the address as written, `10.0.0.1:4433`, which
-   * is what the Rust client hashes.
+   * The server's identity on the ring, which every client of the cluster must
+   * use too: the address as written, `10.0.0.1:4433`, as the Rust client does.
    */
   readonly name: string;
   /**
-   * Open the connection to this server — `() => tcp({ hostname, port, token })`,
-   * or any other transport. Called again when a dropped server is retried and
-   * the last attempt never got as far as a connection.
+   * Open the connection to this server, e.g. `() => tcp({ hostname, port, token })`.
+   * Called again on retry if the last attempt never connected.
    */
   open(): Transport | Promise<Transport>;
 }
@@ -77,9 +69,8 @@ export interface ClusterOptions {
   readonly failover?: Failover | null;
 }
 
-/** Whether an error says the server is not answering, as opposed to answering
- * something the call did not want. A refused token counts: the transport
- * behind it is dead, so this server is out until it is replaced. */
+/** Whether an error says the server is not answering, rather than answering
+ * something unwanted. A refused token counts: its transport is dead. */
 function unreachable(e: unknown): boolean {
   return e instanceof StatusError ? e.status === Status.Unauthorized : true;
 }
@@ -103,11 +94,10 @@ class Member {
   }
 
   /**
-   * The connection to this server, opened if there is not one yet; every
-   * call that wants it while an attempt runs waits on that one attempt. The
-   * attempt is forgotten in a `finally` on the promise rather than inside
-   * `start`, whose body runs — and would clear it — before it has been
-   * remembered when a factory throws where it could have rejected.
+   * The connection to this server, opened if needed; concurrent callers share
+   * one attempt. It is cleared in a `finally` on the promise, not in `start`:
+   * a factory that throws synchronously would run that clear before
+   * `opening` is assigned.
    */
   connect(): Promise<Transport> {
     if (this.transport !== null) return Promise.resolve(this.transport);
@@ -125,11 +115,9 @@ class Member {
     return transport;
   }
 
-  /** The server answered, whatever it answered: it is up, and whatever it
-   * failed with before does not count any more. */
+  /** The server answered something: it is up and past failures are forgiven. */
   answered(): void {
-    // `downUntil` is only ever set together with `failures`, so a clear count
-    // means there is nothing to clear.
+    // `downUntil` is only set together with `failures`.
     if (this.failures !== 0) {
       this.failures = 0;
       this.downUntil = 0;
@@ -143,8 +131,8 @@ class Member {
       this.dropOut(policy);
   }
 
-  /** Out of the ring for a whole retry window, with the count at the limit so
-   * that one failure after it re-drops the server. */
+  /** Out of the ring for a retry window, with the count at the limit so one
+   * more failure re-drops the server. */
   dropOut(policy: Failover): void {
     this.failures = policy.failures;
     this.downUntil = Date.now() + policy.retryMs;
@@ -158,9 +146,8 @@ class Member {
 
 /**
  * The key a request body is routed by: GET and DEL carry it alone, a SET puts
- * it behind its `u32` length, a SETEX puts that behind its `u64` TTL. Read
- * here rather than through a `Reader` so that routing a call allocates
- * nothing.
+ * it behind its `u32` length, a SETEX puts that behind its `u64` TTL. Not via
+ * `Reader`, so routing allocates nothing.
  */
 function keyOf(op: number, body: Uint8Array): Uint8Array {
   if (op !== Op.Set && op !== Op.SetEx) return body;
@@ -199,8 +186,8 @@ export class ClusterTransport implements Transport {
     this.ring = new Ring(members.map((m) => m.node.name));
   }
 
-  /** Connect to every server of `nodes` at once. One that is down starts out
-   * of the ring rather than costing the first keys that hash to it a timeout. */
+  /** Connect to every server at once. One that is down starts out of the
+   * ring rather than costing its first keys a timeout. */
   static async connect(
     nodes: readonly ClusterNode[],
     failover: Failover | null,
@@ -214,9 +201,8 @@ export class ClusterTransport implements Transport {
   }
 
   private async open(): Promise<void> {
-    // Opened *and* pinged: a transport is free to connect lazily (`http`
-    // does no I/O until its first request), so only a round trip tells a
-    // server that is up from one that is not.
+    // Pinged too: a transport may connect lazily (`http` does no I/O until
+    // its first request), so only a round trip shows a server is up.
     const settled = await Promise.allSettled(
       this.members.map((m) => m.connect().then((t) => t.ping())),
     );
@@ -238,22 +224,21 @@ export class ClusterTransport implements Transport {
       if (this.failover !== null) member.dropOut(this.failover);
       failure ??= { e: result.reason };
     }
-    // Nothing to spread keys over is not a cluster; the caller hears why
-    // rather than getting one that fails every call.
+    // No server up: fail now rather than return a cluster that fails every call.
     if (up === 0 && failure !== null) {
       this.close();
       throw failure.e;
     }
   }
 
-  /** Which server holds `key` right now: its own, or the one that took it
-   * over while that server is out of the ring. */
+  /** Which server holds `key` right now: its own, or its stand-in while that
+   * one is out of the ring. */
   nodeFor(key: Bin): string {
     return this.pick(toBytes(key)).node.name;
   }
 
-  /** The servers in the ring right now, in the order they were given; the
-   * ones dropped after failing are missing until they are retried. */
+  /** The servers in the ring right now, in the order given; dropped ones are
+   * missing until retried. */
   live(): string[] {
     const now = Date.now();
     return this.members.filter((m) => m.isUp(now)).map((m) => m.node.name);
@@ -274,8 +259,8 @@ export class ClusterTransport implements Transport {
     await this.request(encodePingFrame());
   }
 
-  /** Send one request to the server its key belongs to. A batch is split
-   * over the servers its keys belong to and answered as one. */
+  /** Send a request to the server its key belongs to; a batch is split by
+   * key and answered as one. */
   request(frame: Uint8Array): Promise<Reply> {
     if (this.dead) return Promise.reject(this.dead);
     const op = frame[0] as Op;
@@ -332,11 +317,9 @@ export class ClusterTransport implements Transport {
   }
 
   /**
-   * Split a batch by the server each item's key belongs to, send one request
-   * per server at once, and put the answers back in the order the batch was
-   * built. The whole call fails if any of those requests does, so a batch is
-   * all-or-nothing about the servers it reaches, not about the writes: the
-   * servers that did answer have applied their share.
+   * Split a batch by server, send the parts at once, and reassemble the
+   * answers in order. The call fails if any part does, but that is not
+   * atomic: the servers that answered have applied their share.
    */
   private async batch(frame: Uint8Array): Promise<Reply> {
     const body = frame.subarray(HEADER_LEN);
@@ -418,17 +401,14 @@ export async function cluster(opts: ClusterOptions): Promise<ClusterTransport> {
   if (names.length === 0) {
     throw new RangeError("a cluster needs at least one server");
   }
-  // The ring is built from the names, and two servers with one name would sit
-  // on top of each other.
+  // Two servers with one name would share ring points.
   if (new Set(names).size !== names.length) {
     throw new RangeError(`duplicate server in a cluster: ${names.join(", ")}`);
   }
-  // A default that fills in for a missing policy but not for an explicit
-  // `null`, which is the way to turn dropping servers off.
+  // Not for an explicit `null`, which turns dropping servers off.
   const { failover = DEFAULT_FAILOVER } = opts;
-  // `failures: 0` would drop a server on its first failure and leave the
-  // count at zero, which no answer clears; the Rust client makes it
-  // unrepresentable with a `NonZeroU32`.
+  // `failures: 0` would drop a server with the count at zero, which no answer
+  // clears; the Rust client rules it out with a `NonZeroU32`.
   if (failover !== null) {
     if (!Number.isInteger(failover.failures) || failover.failures < 1) {
       throw new RangeError(

@@ -16,14 +16,13 @@ request   := u8 op, u32 len, body[len]
 response  := u8 status, u32 len, body[len]
 ```
 
-The header is 5 bytes, the length is little-endian, and every integer in this protocol is
-little-endian. A request's tag is its op, a response's tag is its status. Values are opaque
-bytes — the server never looks inside one.
+The header is 5 bytes; every integer in this protocol is little-endian. Values are opaque
+bytes: the server never looks inside one.
 
 Requests on a connection are answered in order and nothing else is ever sent, so a client can
-pipeline freely: write as many frames as it likes and match responses to requests by position.
-There is no request id and no server-initiated frame; a response arriving that no request is
-waiting for is a desync, and the shipped clients treat it as a fatal protocol error.
+pipeline freely and match responses to requests by position. There is no request id and no
+server-initiated frame; a response that no request is waiting for is a desync, which the
+shipped clients treat as a fatal protocol error.
 
 ### Ops
 
@@ -42,8 +41,8 @@ An unknown op byte is `UnknownOp`, and the connection stays open.
 ### Expiry
 
 `SETEX` is `SET` with a time to live: its body is a SET body behind a `u64` count of
-milliseconds. Once that time has passed the entry is gone — a GET answers `NotFound`, a DEL
-answers `NotFound` — whether or not the server has reclaimed its memory yet. A TTL of 0 means
+milliseconds. Once that time has passed, GET and DEL answer `NotFound`, whether or not the
+server has reclaimed the memory yet. A TTL of 0 means
 no expiry, so `SETEX` with 0 is exactly `SET`. A TTL beyond what the server can represent
 (about 34 years) is also no expiry.
 
@@ -51,14 +50,12 @@ A write replaces the entry whole, TTL included: a plain `SET` on a key written w
 leaves it without one, and a `SETEX` gives it a new one. There is no op that changes a TTL
 without rewriting the value.
 
-Deadlines are measured on the server's monotonic clock, not the wall clock, so moving the
-system time does not expire anything, and they are honoured to within one kernel tick (1–4 ms
-on common kernels). An expired entry goes before any live one is evicted; until it is reclaimed
+Deadlines use the server's monotonic clock, so changing the system time expires nothing, and
+they are honoured to within one kernel tick (1–4 ms on common kernels). An expired entry goes before any live one is evicted; until it is reclaimed
 it still counts in the byte and item gauges (see Metrics).
 
 `AUTH` sent by a connection that is already authenticated is a no-op that answers `Ok`. `PING`'s
-body is ignored rather than validated, so a later client can attach something to it without
-being refused.
+body is ignored rather than validated, so a later client can attach something to it.
 
 ### Statuses
 
@@ -71,8 +68,8 @@ being refused.
 | 4 | Unauthorized | wrong or missing token |
 | 5 | NotFound | the key is not cached |
 
-Statuses 1–4 carry a UTF-8 message as their body; it is for humans and logs, and its wording is
-not part of the protocol. `NotFound` is an answer, not an error: a client reports it as
+Statuses 1–4 carry a UTF-8 message as their body, for humans and logs; its wording is not part
+of the protocol. `NotFound` is an answer, not an error: a client reports it as
 `None`/`null` for a GET and `false` for a DEL, never as a failure. A status byte above 5 is a
 desync.
 
@@ -82,40 +79,38 @@ A `BATCH` body is a count followed by that many nested frames, each one a comple
 the same `u8 op, u32 len, body` shape. Only GET, SET, SETEX and DEL are allowed as items — a nested
 AUTH, PING or BATCH is answered `UnknownOp` for that item alone.
 
-The response is a `count`, then that many nested response frames, one per item, in the order the
-items were sent. Each item is answered exactly as the same op would be answered on its own, so a
-refused item (a value that does not fit, a body that does not parse) is its own status and its
-neighbours still go through. Items apply in order, so a GET after a SET of the same key in one
-batch sees the write.
+The response is a `count`, then one nested response frame per item, in the order the items were
+sent. Each item is answered exactly as the same op would be on its own, so a refused item (a
+value that does not fit, a body that does not parse) gets its own status and its neighbours
+still go through. Items apply in order: a GET after a SET of the same key in one batch sees the
+write.
 
 The envelope is validated as a whole before anything runs: a truncated item, trailing bytes
 after the last one, or a count above `MAX_ITEMS` is `BadRequest` for the entire frame and no
 item is applied. A batch whose replies would exceed the response limit is `TooLarge` as a whole,
 with nothing partial written.
 
-Runs of the same op are served together (one lookup pass with prefetching for GETs, one epoch
-pin for a run of writes, SET and SETEX items mixed), which is what makes a batch of GETs cheaper on the server than the
-same GETs pipelined as individual frames. That is an implementation detail of the server, not a
-requirement on the client — but it is the reason to prefer a batch.
+The server serves runs of the same op together (one lookup pass with prefetching for GETs, one
+epoch pin for a run of writes, SET and SETEX items mixed). That is an implementation detail,
+not a requirement on the client, but it makes a batch of GETs cheaper on the server than the
+same GETs pipelined as individual frames.
 
 ## Authentication and the connection lifecycle
 
 The server requires a non-empty token. `AUTH` must be the **first** frame on every connection;
 anything else — `PING` included — is answered `Unauthorized` and the connection is closed
 immediately after that reply is flushed. A wrong token is answered the same way: one attempt per
-connection, no retry. The token is compared in constant time, so a wrong one's reply time does
-not reveal how many leading bytes matched (the length check does short-circuit; a token's length
-is not secret).
+connection. The token is compared in constant time (the length check does short-circuit; a
+token's length is not secret).
 
 Before `AUTH` succeeds, two limits apply that do not apply afterwards:
 
 - frames are capped at `MAX_AUTH_FRAME` (4 KiB) instead of `MAX_FRAME`, so an unauthenticated
   peer cannot make the server buffer much. A larger frame is `TooLarge` and the connection
   closes.
-- the connection has `AUTH_TIMEOUT` (30 s) from being accepted to a successful `AUTH`, TLS
-  handshake included. That cap is fixed and not configurable, because the idle timeout — which
-  an unauthenticated peer could keep resetting with partial input — does not start until it has
-  authenticated.
+- the connection has `AUTH_TIMEOUT` (30 s) from accept to a successful `AUTH`, TLS handshake
+  included. This cap is fixed because the idle timeout, which an unauthenticated peer could keep
+  resetting with partial input, starts only after authentication.
 
 After that, a connection that sends nothing for `OXICACHE_IDLE_TIMEOUT` (default 300 s) is
 closed. Clients keep a quiet connection open by sending `PING` after `KEEPALIVE` (100 s) without
@@ -137,16 +132,14 @@ token travels in clear text; see the README's TLS section.
 | `AUTH_TIMEOUT` | 30 s | accept to successful `AUTH`, handshake included |
 | `KEEPALIVE` | 100 s | how long a client waits without a write before it pings |
 
-A single GET can name a key whose value is large, and a batch can name it many times, so the
-response is bounded on its own rather than inferred from the request size: a value larger than
-`MAX_RESPONSE` is `TooLarge` rather than truncated.
+A small request can name a large value, and a batch can name it many times, so the response is
+bounded on its own: a value larger than `MAX_RESPONSE` is `TooLarge`, never truncated.
 
 ## HTTP
 
 With `OXICACHE_HTTP_ADDR` set, the server also serves the same protocol over HTTP/1.1, one
-request per HTTP exchange instead of one per frame. It carries the same binary bodies — nothing
-is JSON. The op is the path, the request body is the frame body, the response body is the frame
-body, and the frame status becomes the HTTP status.
+request per HTTP exchange, with the same binary bodies (nothing is JSON). The op is the path,
+request and response bodies are the frame bodies, and the frame status becomes the HTTP status.
 
 ```
 POST /get    body: key                  -> 200, body: value | 404, empty
@@ -167,8 +160,8 @@ GET  /metrics                           -> 200, body: Prometheus text metrics
 | NotFound | 404 |
 | TooLarge | 413 |
 
-An unknown path is 404 with a message, and the wrong method on a known path is 405 — a missing
-key and an unknown path are both 404, and only the latter has a body. No content type is
+An unknown path is 404 with a message (a missing key is 404 with no body), and the wrong method
+on a known path is 405. No content type is
 declared on either side; neither reads one.
 
 There is no `AUTH` op here. Every request except `/health` carries `Authorization: Bearer
@@ -177,16 +170,15 @@ verified — `/health`, 401, 404, 405 — carries `Connection: close`, so an una
 never gets to keep a connection alive. Otherwise keep-alive is on, and hyper's per-request header
 timeout uses the idle timeout.
 
-Request bodies are refused by the announced `Content-Length` before anything is read, and by the
-actual length while reading, so a chunked body is bounded too. Both listeners serve one cache, so
-a value written over TCP is readable over HTTP. There is no CORS handling — put a reverse proxy
-in front for that. With `OXICACHE_TLS_CERT` the listener is `https://`.
+Request bodies over the limit are refused by the announced `Content-Length` before anything is
+read, and by the actual length while reading, so a chunked body is bounded too. Both listeners
+serve one cache. There is no CORS handling; put a reverse proxy in front for that. With `OXICACHE_TLS_CERT` the listener is `https://`.
 
 ### Metrics
 
-`GET /metrics` is authenticated like every other path and answers in the Prometheus text
-exposition format. Only the HTTP listener serves it, so a TCP-only deployment sets
-`OXICACHE_HTTP_ADDR` (on localhost or a private interface, say) to be scrapeable.
+`GET /metrics` is authenticated and answers in the Prometheus text exposition format. Only the
+HTTP listener serves it, so a TCP-only deployment sets `OXICACHE_HTTP_ADDR` (on localhost or a
+private interface, say) to be scrapeable.
 
 | metric | type | meaning |
 |---|---|---|
@@ -209,14 +201,13 @@ exposition format. Only the HTTP listener serves it, so a TCP-only deployment se
 
 The three connection metrics are absent when the connection cap is lifted. Expired entries
 count in the byte and item gauges until they are reclaimed. Hits, misses, evictions, expiries
-and the byte/item gauges are summed from the cache's shards when rendered; per-key
-results inside a batch count individually.
+and the byte/item gauges are summed over the shards when rendered; each item in a batch counts
+individually.
 
 ## Value encoding
 
-The server stores opaque bytes, so this part is a convention between clients rather than
-protocol — but both shipped clients follow it, which is what lets a Rust client read a value a
-TypeScript client wrote:
+This is a convention between clients, not protocol; both shipped clients follow it, which lets
+a Rust client read a value a TypeScript client wrote:
 
 - values are **plain MessagePack**, no custom framing around them;
 - Rust encodes with `rmp-serde` in named mode (`write_named`), so structs are maps keyed by
@@ -230,9 +221,8 @@ Keys are raw bytes on the wire; the clients accept a string (encoded UTF-8) or a
 
 ## The cluster ring
 
-A cluster is entirely client-side: the servers know nothing of each other, and each key belongs
-to exactly one of them. Every client of one cluster has to agree on the mapping, so the recipe is
-fixed rather than tuned:
+A cluster is entirely client-side, and each key belongs to exactly one server. Every client of
+one cluster has to agree on the mapping, so the recipe is fixed:
 
 - a hash is **MurmurHash3's 32-bit x86 variant with seed 0** (matched against Murmur3's published
   test vectors, so it is anchored to the real function);
@@ -247,8 +237,7 @@ fixed rather than tuned:
   has taken a server out of the ring, the key goes to the next point clockwise whose server is
   live.
 
-The **name** is the ring identity and is hashed character for character, so two clients agree
-only if they are given the same servers under the same names. The Rust client names a server by
+The **name** is the ring identity and is hashed character for character. The Rust client names a server by
 its `SocketAddr` printed — `10.0.0.1:4433`, IPv6 in canonical short form as
 `[2001:db8::1]:4433` — and the TypeScript client by the `name` it was given. Naming one server
 `cache-a:4433` in one client and `10.0.0.1:4433` in another gives two different rings, and so

@@ -9,7 +9,8 @@ multi-threaded runtime. No persistence.
 | `crates/wire` (`oxicache-wire`) | binary request/response framing shared by both sides |
 | `crates/core` (`oxicache-core`) | the sharded segmented-LRU engine as a library, with no networking or async runtime: embed it in-process |
 | `crates/server` (`oxicache-server`) | `oxicache-server` binary: TCP and HTTP front ends over `oxicache-core` |
-| `crates/client-rs` (`oxicache-client`) | Rust `Client` library (any serde type, stored as MessagePack), `Cluster` over several servers + `oxicache-cli` |
+| `crates/client-rs` (`oxicache-client`) | Rust `Client` library (any serde type, stored as MessagePack), `Cluster` over several servers |
+| `crates/cli` (`oxicache-cli`) | `oxicache-cli` binary: get, set, del and a load generator, built on `oxicache-client` |
 | `packages/client-ts` (`@oxicache/client`) | TypeScript `Client` library: TCP transport for Node and Bun, HTTP transport for anything with `fetch`, `cluster` over several servers |
 
 ## Features
@@ -23,48 +24,47 @@ multi-threaded runtime. No persistence.
   go before any live one is evicted.
 - **Compact records.** Each record is charged its real footprint (32-byte header, key and value
   in one slab chunk, plus its index and queue slots), so the process stays within the
-  configured capacity. It uses 2–18 % less memory per record than memcached 1.6 at 16 B–4 KB
-  values (docs/performance.md, round 17).
-- **Protocols.** A binary TCP protocol for anything that can open a socket, and the same frames
-  over HTTP/1.1 for edge runtimes and lambdas that only have `fetch`. A value written over TCP
-  is readable over HTTP.
+  configured capacity: 2–18 % less memory per record than memcached 1.6 at 16 B–4 KB values
+  (docs/performance.md, round 17).
+- **Protocols.** Binary frames over TCP, and the same frames over HTTP/1.1 for edge runtimes and
+  lambdas that only have `fetch`. Both serve one cache.
 - **Pipelining and batches.** Requests on a connection are answered in order, so clients
-  pipeline freely; a `BATCH` carries up to 65 536 GET/SET/SETEX/DEL ops in one round trip and answers
-  each one exactly as it would be answered alone — one refused item does not affect its
-  neighbours.
+  pipeline freely; a `BATCH` carries up to 65 536 GET/SET/SETEX/DEL ops in one round trip and
+  answers each as it would be answered alone, so one refused item does not affect the rest.
 - **Token auth, optionally over TLS.** A shared token is required on every connection; there is
   no unauthenticated mode. `OXICACHE_TLS_CERT` puts both listeners on TLS 1.3.
 - **Prometheus metrics.** `GET /metrics` reports hits/misses, evictions, expiries, auth failures, bytes
   and items used against capacity, open connections, and uptime.
-- **Encoding.** The Rust and TypeScript clients both store values as plain MessagePack, so they
-  read each other's data. Rust takes any `Serialize`/`DeserializeOwned` type; TypeScript takes
-  any MessagePack-representable value, checked at the type level.
-- **Clusters.** Several servers behind one keyspace, spread by consistent hashing in the client
-  — no proxy, no replication, exactly like memcached. Both clients implement the same ring, so
-  they agree on which server owns a key.
-- **Reconnects and failover.** TCP clients reconnect lazily on connection loss, with backoff,
-  and re-issue in-flight calls once where that cannot change their answer: unsent ones, and
-  reads. A cluster drops a server that keeps failing and lets it back in later.
+- **Encoding.** Both clients store values as plain MessagePack, so they read each other's
+  data.
+- **Clusters.** Several servers behind one keyspace, spread by consistent hashing in the client,
+  as with memcached. Both clients use the same ring.
+- **Reconnects and failover.** TCP clients reconnect lazily, with backoff, and re-issue
+  in-flight calls once where that cannot change their answer: unsent ones, and reads. A cluster drops a server that keeps failing and lets it back in later.
 - **Bounded by default.** 10 000 connections and a 300 s idle timeout out of the box, 64 MiB
   frames, and an authentication deadline on every new connection.
 
 ## Run
 
-The server is configured by environment variables only; it never reads its command line.
+Every setting is a command-line flag or its environment variable; when both are set, the flag
+wins. `oxicache-server --help` lists them.
 
 ```sh
-OXICACHE_TOKEN=s3cret OXICACHE_HTTP_ADDR=0.0.0.0:4434 OXICACHE_CAPACITY=1G cargo run --release -p oxicache-server
+OXICACHE_TOKEN=s3cret cargo run --release -p oxicache-server -- --http-addr 0.0.0.0:4434 --capacity 1G
 ```
 
-| variable | default | meaning |
-|---|---|---|
-| `OXICACHE_TCP_ADDR` | `0.0.0.0:4433` | address the TCP front end listens on |
-| `OXICACHE_HTTP_ADDR` | unset (HTTP off) | also serve the HTTP API on this address |
-| `OXICACHE_CAPACITY` | `1G` | memory budget for cached entries; `K`/`M`/`G` suffixes |
-| `OXICACHE_TOKEN` | required | the shared secret; must not be empty |
-| `OXICACHE_IDLE_TIMEOUT` | `300` | close a connection that sends nothing for this many seconds |
-| `OXICACHE_MAX_CONNS` | `10000` | at most this many open connections, TCP and HTTP together |
-| `OXICACHE_TLS_CERT` | unset (plain) | PEM file with the server's certificate chain and private key; set, both listeners speak TLS |
+| flag | variable | default | meaning |
+|---|---|---|---|
+| `--tcp-addr` | `OXICACHE_TCP_ADDR` | `0.0.0.0:4433` | address the TCP front end listens on |
+| `--http-addr` | `OXICACHE_HTTP_ADDR` | unset (HTTP off) | also serve the HTTP API on this address |
+| `--capacity` | `OXICACHE_CAPACITY` | `1G` | memory budget for cached entries; `K`/`M`/`G` suffixes |
+| `--token` | `OXICACHE_TOKEN` | required | the shared secret; must not be empty |
+| `--idle-timeout` | `OXICACHE_IDLE_TIMEOUT` | `300` | close a connection that sends nothing for this many seconds |
+| `--max-conns` | `OXICACHE_MAX_CONNS` | `10000` | at most this many open connections, TCP and HTTP together |
+| `--tls-cert` | `OXICACHE_TLS_CERT` | unset (plain) | PEM file with the server's certificate chain and private key; set, both listeners speak TLS |
+
+A token given as `--token` is visible to other users of the machine (`ps`) and lands in shell
+history; prefer `OXICACHE_TOKEN` outside local runs.
 
 SIGINT or SIGTERM stops accepting and drains open connections before exit.
 
@@ -74,8 +74,7 @@ already sets it, so only bare-metal deployments need to.
 
 ### Container
 
-The `Dockerfile` builds the release binary and ships it on `debian:bookworm-slim`; it works with
-podman and docker alike:
+The `Dockerfile` builds the release binary and ships it on distroless (`gcr.io/distroless/cc-debian13`: glibc and nothing else, no shell, runs as a non-root user), for podman or docker:
 
 ```sh
 podman build -t oxicache .
@@ -90,16 +89,16 @@ With TLS, mount the PEM and point `OXICACHE_TLS_CERT` at it:
 ### CLI
 
 ```sh
-cargo run --release -p oxicache-client -- set a 1 b 2
-cargo run --release -p oxicache-client -- set --ttl 30s session x   # ms, s, m, h, d; bare = seconds
-cargo run --release -p oxicache-client -- get a b c
-cargo run --release -p oxicache-client -- del a
-cargo run --release -p oxicache-client -- bench --conns 8 --pipeline 16 --batch 16
-cargo run --release -p oxicache-client -- --addr cache.internal:4433 --tls-ca ca.pem get a
+cargo run --release -p oxicache-cli -- set a 1 b 2
+cargo run --release -p oxicache-cli -- set --ttl 30s session x   # ms, s, m, h, d; bare = seconds
+cargo run --release -p oxicache-cli -- get a b c
+cargo run --release -p oxicache-cli -- del a
+cargo run --release -p oxicache-cli -- bench --conns 8 --pipeline 16 --batch 16
+cargo run --release -p oxicache-cli -- --addr cache.internal:4433 --tls-ca ca.pem get a
 ```
 
 It reads the token from `--token` / `OXICACHE_TOKEN` and the address from `--addr` /
-`OXICACHE_ADDR`.
+`OXICACHE_ADDR`; a flag wins over its variable.
 
 ## Rust client
 
@@ -135,8 +134,8 @@ Dropping the last clone closes the connection.
 
 ## TypeScript client
 
-`packages/client-ts` is a `Client` over a pluggable `Transport`, each transport on its own subpath
-so a bundle only carries the one it imports:
+`packages/client-ts` is a `Client` over a pluggable `Transport`; each transport has its own
+subpath, so a bundle carries only the one it imports:
 
 - `@oxicache/client/transport/tcp` — a `node:net` socket (`node:tls` with `tls`), with the same
   framing and pipelining as the Rust client. Node 22+ and Bun.
@@ -180,9 +179,8 @@ closed transport with `ClosedError`. `http({ fetch })` takes a custom `fetch` fo
 
 ## Clusters
 
-Several servers, one keyspace: each key belongs to exactly one of them, chosen by consistent
-hashing in the client. The servers know nothing of each other — there is no proxy, no replication
-and no data failover, exactly as with memcached.
+Each key belongs to exactly one server, chosen by consistent hashing in the client. The servers
+know nothing of each other: no proxy, no replication and no data failover, as with memcached.
 
 ```rust
 let cache = Cluster::connect(
@@ -212,16 +210,16 @@ servers.nodeFor("user:7");                            // "10.0.0.2:4433"
 servers.live();
 ```
 
-A cluster has the same API as one server, one pipelined connection per server, and is cheap to
-clone or share. Both clients implement the same ring and are pinned to the same answers by
-`testdata/ring.tsv`, so they hit the same server for a key — as long as they are given the same
-servers under the same **names**: the Rust client names a server by its `SocketAddr` printed, and
+A cluster has the same API as one server, keeps one pipelined connection per server, and is
+cheap to clone or share. Both clients are pinned to the same ring answers by `testdata/ring.tsv`,
+so they pick the same server for a key as long as they are given the same servers under the
+same **names**: the Rust client names a server by its `SocketAddr` printed, and
 the TypeScript client by the `name` given, character for character.
 
 After a few connection failures in a row a server is dropped from the ring, its keys go to the
 next server round, and it is let back in later; one answer of any kind puts it back at once.
-Moving keys is the memcached trade, not a free lunch: a key that moves is cold on its new server,
-and entries can go stale across an outage, so failover can be turned off where that matters.
+A key that moves is cold on its new server, and entries can go stale across an outage, so
+failover can be turned off where that matters.
 
 ## TLS
 
@@ -248,8 +246,9 @@ suites use; they are for tests only.
 ```sh
 bun install            # installs the husky pre-commit hook
 bun test               # client-ts unit + e2e tests over both transports (builds and spawns the debug server)
-cargo test --workspace # wire, server and client-rs unit + e2e tests
+cargo test --workspace # wire, core, server, client-rs and cli unit + e2e tests
 ```
 
 The pre-commit hook (`.husky/pre-commit`) runs `cargo fmt --check`, `clippy -D warnings`,
-`cargo build`, `cargo test` (all features), then the TypeScript type check, `bun build` and `bun test`.
+`cargo build`, `cargo test` (with all features, then the client without them), then the TypeScript
+type check, `bun build`, `biome check` and `bun test`.

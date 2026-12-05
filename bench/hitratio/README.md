@@ -33,10 +33,9 @@ Miss ratio, 4M measured requests after warm-up:
 | scan | 0.575 | 0.568 | 0.606 | 0.565 | 0.567 |
 | shift | 0.313 | 0.339 | 0.250 | 0.295 | 0.311 |
 
-On `shift`, oxicache differs from memcached because of the age limits. memcached's clock ticks
-once a second, so in a run this fast nearly every item has age 0 and its age limits never fire.
-oxicache counts age in writes to the shard, so they do. With the age limits disabled in an
-experiment, oxicache scored 0.320 on `shift`.
+On `shift` the difference is the age limits. memcached's clock ticks once a second, so in a run
+this fast nearly every item has age 0 and its age limits never fire; oxicache counts age in
+writes to the shard, so its limits do. With them disabled, oxicache scored 0.320 on `shift`.
 
 ## Memory per record
 

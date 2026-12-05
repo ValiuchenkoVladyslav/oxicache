@@ -121,7 +121,6 @@ struct Table {
 impl Table {
     fn new(buckets: usize) -> Self {
         let buckets = buckets.next_power_of_two().max(MIN_BUCKETS);
-        // Bucket indices are the low bits of the hash, below the tag.
         assert!(
             buckets <= 1 << 32,
             "bucket index would overlap the tag bits"
@@ -157,10 +156,9 @@ impl Table {
     }
 
     /// Prefetch the header and first value lines of every entry whose tag
-    /// matches `hash`. The addresses come from the slot words alone, so the
-    /// value lines are requested together with the header rather than after
-    /// it (which needs `len` from the header first), and the misses of
-    /// every key in a batch are in flight at once.
+    /// matches `hash`. Addresses come from the slot words alone, so value
+    /// lines need not wait for the header's `len`, and a batch's misses are
+    /// all in flight at once.
     #[inline]
     fn prefetch_entries(&self, hash: u64) {
         let tag = tag_of(hash);
@@ -429,13 +427,11 @@ impl Index {
                 return Inserted::New;
             }
             let len = self.w.len.load(Relaxed);
-            // Under half the grow threshold, a failed placement is down to
-            // colliding hashes, not fullness: an 8-slot-bucket cuckoo table
-            // places at far higher loads than this.
+            // Under half the grow threshold, a failed placement means colliding
+            // hashes, not fullness: 8-slot buckets place at far higher loads.
             if len * 2 * 8 < t.buckets.len() * SLOTS * MAX_LOAD_EIGHTHS {
-                // Growing would not separate these hashes; take a slot of
-                // the home bucket instead. Readers see the old word or the
-                // new one, as with a replacement.
+                // Growing would not separate these hashes, so take a home
+                // bucket slot. Readers see the old word or the new one.
                 let b = t.home(hash);
                 let seed = next_seed(self.w.kick_seed.load(Relaxed));
                 self.w.kick_seed.store(seed, Relaxed);
@@ -471,8 +467,6 @@ impl Index {
         Some(self.unlink(t, b, i, w))
     }
 
-    /// Clear slot `i` of bucket `b`, which holds `w`, and hand back its
-    /// handle.
     #[inline]
     fn unlink(&self, t: &Table, b: usize, i: usize, w: u64) -> Entry {
         t.bucket(b).slot(i).store(0, Release);
@@ -481,10 +475,8 @@ impl Index {
         unsafe { entry_from_word(w) }
     }
 
-    /// Cuckoo placement of a fresh word. Every move copies to the destination
-    /// before the source is overwritten, and `live` tables bracket the moves
-    /// with the [`moving`](Self::moving) seqlock, so readers never miss a
-    /// present key.
+    /// Cuckoo placement of a fresh word. `live` tables bracket the moves with
+    /// the `moving` seqlock, so readers never miss a present key.
     fn place(&self, t: &Table, hash: u64, new_word: u64, live: bool) -> bool {
         let tag = tag_of(hash);
         let b1 = t.home(hash);

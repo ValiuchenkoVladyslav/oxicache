@@ -1,5 +1,5 @@
-//! The `oxicache-server` binary: environment configuration, startup, serving
-//! and clean shutdown on SIGINT or SIGTERM.
+//! The `oxicache-server` binary: flag and environment configuration, startup,
+//! serving and clean shutdown on SIGINT or SIGTERM.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -53,16 +53,21 @@ fn plain(s: &str) -> String {
 }
 
 /// Start the server on a random port with `env` and wait until it logs the
-/// address; the token is `t` unless `env` sets one. (`Running` kills and
-/// waits for the child when dropped, so a failure here leaves no zombie.)
-#[allow(clippy::zombie_processes)]
+/// address; the token is `t` unless `env` sets one.
 fn start(env: &[(&str, &str)]) -> Running {
+    start_with(&[], env)
+}
+
+/// [`start`] with command-line `args` as well. (`Running` kills and waits
+/// for the child when dropped, so a failure here leaves no zombie.)
+#[allow(clippy::zombie_processes)]
+fn start_with(args: &[&str], env: &[(&str, &str)]) -> Running {
     let mut full = vec![("OXICACHE_TCP_ADDR", "127.0.0.1:0")];
     if !env.iter().any(|(k, _)| *k == "OXICACHE_TOKEN") {
         full.push(("OXICACHE_TOKEN", "t"));
     }
     full.extend_from_slice(env);
-    let mut child = cmd(&[], &full).spawn().unwrap();
+    let mut child = cmd(args, &full).spawn().unwrap();
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
     let stderr = child.stderr.take().unwrap();
     let mut log = String::new();
@@ -250,33 +255,67 @@ fn fails(args: &[&str], env: &[(&str, &str)]) -> String {
     plain(&String::from_utf8_lossy(&out.stderr))
 }
 
-#[test]
-fn token_is_required_and_non_empty() {
-    let err = fails(&[], &[("OXICACHE_CAPACITY", "1M")]);
-    assert!(err.contains("OXICACHE_TOKEN is required"), "{err}");
-    let err = fails(&[], &[("OXICACHE_CAPACITY", "1M"), ("OXICACHE_TOKEN", "")]);
-    assert!(err.contains("OXICACHE_TOKEN"), "{err}");
-    assert!(err.contains("empty"), "{err}");
+/// [`fails`], where the failure must be a usage error (exit status 2): the
+/// configuration was refused before the server started.
+fn usage_error(args: &[&str], env: &[(&str, &str)]) -> String {
+    let out = cmd(args, env).output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{args:?} {env:?}");
+    plain(&String::from_utf8_lossy(&out.stderr))
 }
 
 #[test]
-fn rejects_bad_values_naming_the_variable() {
-    let token = ("OXICACHE_TOKEN", "t");
-    for cap in ["1X", "abc", "0", "99999999999999999999", "999999999999G"] {
-        let err = fails(&[], &[token, ("OXICACHE_CAPACITY", cap)]);
-        assert!(err.contains("OXICACHE_CAPACITY"), "{cap}: {err}");
-    }
-    for (var, bad) in [
-        ("OXICACHE_TCP_ADDR", "nowhere"),
-        ("OXICACHE_HTTP_ADDR", "nowhere"),
-        ("OXICACHE_IDLE_TIMEOUT", "0"),
-        ("OXICACHE_IDLE_TIMEOUT", "1.5"),
-        ("OXICACHE_MAX_CONNS", "0"),
-        ("OXICACHE_MAX_CONNS", "-1"),
+fn flags_configure_and_win_over_the_environment() {
+    // A bad variable is not read when its flag is given.
+    let r = start_with(
+        &["--capacity", "2M", "--token", "flag", "--max-conns", "5"],
+        &[("OXICACHE_CAPACITY", "1X"), ("OXICACHE_TOKEN", "env")],
+    );
+    assert!(r.log.contains("capacity=2097152"), "{}", r.log);
+    assert!(r.log.contains("max_conns=5"), "{}", r.log);
+    let (_c, status, _) = get_as(r.addr, b"flag", b"k");
+    assert_eq!(status, Status::NotFound);
+    let (_c, status, _) = get_as(r.addr, b"env", b"k");
+    assert_eq!(status, Status::Unauthorized);
+}
+
+#[test]
+fn token_is_required_and_non_empty() {
+    let cap = ("OXICACHE_CAPACITY", "1M");
+    for (args, env) in [
+        (&[][..], &[cap][..]),
+        (&[], &[cap, ("OXICACHE_TOKEN", "")]),
+        (&["--token", ""], &[cap]),
     ] {
-        let err = fails(&[], &[token, (var, bad)]);
-        assert!(err.contains(var), "{var}={bad}: {err}");
+        let err = usage_error(args, env);
+        assert!(err.contains("--token"), "{args:?} {env:?}: {err}");
     }
+}
+
+#[test]
+fn rejects_bad_values_naming_the_flag() {
+    let token = ("OXICACHE_TOKEN", "t");
+    for (flag, bad) in [
+        ("capacity", "1X"),
+        ("capacity", "abc"),
+        ("capacity", "0"),
+        ("capacity", "99999999999999999999"),
+        ("capacity", "999999999999G"),
+        ("tcp-addr", "nowhere"),
+        ("http-addr", "nowhere"),
+        ("http-addr", ""),
+        ("idle-timeout", "0"),
+        ("idle-timeout", "1.5"),
+        ("max-conns", "0"),
+        ("max-conns", "-1"),
+    ] {
+        // Flag and variable share one parser; the variable's path is the
+        // one a container takes, and its error must still name the flag.
+        let var = format!("OXICACHE_{}", flag.to_uppercase().replace('-', "_"));
+        let err = usage_error(&[], &[token, (&var, bad)]);
+        assert!(err.contains(&format!("--{flag}")), "{var}={bad}: {err}");
+    }
+    let err = usage_error(&["--capacity", "1X"], &[token]);
+    assert!(err.contains("--capacity"), "{err}");
 }
 
 #[cfg(unix)]
@@ -287,9 +326,7 @@ fn a_value_that_is_not_utf8_is_refused_not_ignored() {
         .env("OXICACHE_CAPACITY", std::ffi::OsStr::from_bytes(b"1\xffM"))
         .output()
         .unwrap();
-    assert!(!out.status.success());
-    let err = plain(&String::from_utf8_lossy(&out.stderr));
-    assert!(err.contains("OXICACHE_CAPACITY: must be UTF-8"), "{err}");
+    assert_eq!(out.status.code(), Some(2), "a usage error");
 }
 
 fn http(
@@ -376,6 +413,7 @@ fn tls_connect(addr: SocketAddr) -> rustls::StreamOwned<rustls::ClientConnection
     roots
         .add(rustls_pki_types::CertificateDer::from_pem_file(CA_PEM).unwrap())
         .unwrap();
+    #[allow(deprecated)] // ring: see server_config in src/tls.rs
     let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
@@ -455,6 +493,6 @@ fn tls_cert_must_be_a_readable_pem() {
                 ("OXICACHE_TLS_CERT", bad),
             ],
         );
-        assert!(err.contains("OXICACHE_TLS_CERT"), "{bad:?}: {err}");
+        assert!(err.contains("--tls-cert"), "{bad:?}: {err}");
     }
 }
