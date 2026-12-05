@@ -53,13 +53,8 @@ without rewriting the value.
 
 Deadlines are measured on the server's monotonic clock, not the wall clock, so moving the
 system time does not expire anything, and they are honoured to within one kernel tick (1–4 ms
-on common kernels). A client sending a sub-millisecond TTL should round it up, not down — the
-shipped clients round up to whole milliseconds and never send 0 for a non-zero duration.
-
-Expired entries are reclaimed where the server next meets them: a read or delete that finds
-one, a write that reaches one at the tail of an LRU queue — always before a live entry is
-evicted — and a background crawler that walks the shards holding TTL'd entries, more often
-the more of them it finds expired.
+on common kernels). An expired entry goes before any live one is evicted; until it is reclaimed
+it still counts in the byte and item gauges (see Metrics).
 
 `AUTH` sent by a connection that is already authenticated is a no-op that answers `Ok`. `PING`'s
 body is ignored rather than validated, so a later client can attach something to it without
@@ -278,5 +273,5 @@ its own fixture. Regenerate it with `UPDATE_RING_FIXTURE=1 cargo test -p oxicach
    individual frames.
 7. Refuse to send more than `MAX_ITEMS` items or a body over `MAX_FRAME`, so the server never has
    to.
-8. Send a TTL as whole milliseconds rounded up, and never 0 for a duration the caller meant as
-   non-zero: on the wire 0 means the entry never expires.
+8. Send a TTL as whole milliseconds rounded up, at least 1 for any TTL the caller gave — even
+   0 — because on the wire 0 means the entry never expires. The shipped clients do.

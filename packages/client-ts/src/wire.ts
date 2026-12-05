@@ -65,17 +65,16 @@ export class DecodeError extends Error {
 
 const U32 = 4;
 const U64 = 8;
-/** The `u64 ttl_ms` of a SETEX: the bytes SETEX adds in front of a SET body. */
-export const TTL_LEN = U64;
 
 /**
- * The TTL a client option asks for, in whole milliseconds as the wire carries
- * it: `undefined` is none (0), anything else is rounded up and at least 1 —
- * on the wire 0 means "never expires", which a TTL never asks for. Throws
+ * A caller's TTL in whole milliseconds as the wire carries it: absent
+ * (`undefined`, or `null` from untyped callers) is none, 0 on the wire;
+ * any number, 0 included, is rounded up to at least 1, because on the wire 0
+ * means "never expires" and a TTL that counted down to 0 must not. Throws
  * RangeError for a negative, non-finite or unsafe-integer TTL.
  */
 export function ttlMs(ttl: number | undefined): number {
-  if (ttl === undefined) return 0;
+  if (ttl == null) return 0;
   if (!(ttl >= 0 && ttl <= Number.MAX_SAFE_INTEGER)) {
     throw new RangeError(`ttl must be a number of milliseconds, got ${ttl}`);
   }

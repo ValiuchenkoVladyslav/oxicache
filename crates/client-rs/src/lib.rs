@@ -651,14 +651,7 @@ impl Client {
 
     /// Store `value` under `key`, replacing what was there, with no expiry.
     pub async fn set<V: Serialize>(&self, key: impl AsRef<[u8]>, value: V) -> Result<()> {
-        let key = key.as_ref();
-        // The value is serialised straight into the request body; no
-        // intermediate buffer.
-        let mut body = BytesMut::with_capacity(wire::set_size(key, &[]));
-        wire::put_set_key(&mut body, key);
-        rmp_serde::encode::write_named(&mut (&mut body).writer(), &value)?;
-        self.call(Op::Set, body.freeze()).await?;
-        Ok(())
+        self.store(key.as_ref(), None, value).await
     }
 
     /// Store `value` under `key`, replacing what was there, for `ttl`: after
@@ -671,11 +664,25 @@ impl Client {
         value: V,
         ttl: Duration,
     ) -> Result<()> {
-        let key = key.as_ref();
+        self.store(key.as_ref(), Some(ttl_ms(ttl)), value).await
+    }
+
+    /// A SET, or with `ttl_ms` a SETEX. The value is serialised straight
+    /// into the request body; no intermediate buffer.
+    async fn store<V: Serialize>(&self, key: &[u8], ttl_ms: Option<u64>, value: V) -> Result<()> {
         let mut body = BytesMut::with_capacity(wire::set_ex_size(key, &[]));
-        wire::put_set_ex_key(&mut body, key, ttl_ms(ttl));
+        let op = match ttl_ms {
+            Some(ttl) => {
+                wire::put_set_ex_key(&mut body, key, ttl);
+                Op::SetEx
+            }
+            None => {
+                wire::put_set_key(&mut body, key);
+                Op::Set
+            }
+        };
         rmp_serde::encode::write_named(&mut (&mut body).writer(), &value)?;
-        self.call(Op::SetEx, body.freeze()).await?;
+        self.call(op, body.freeze()).await?;
         Ok(())
     }
 

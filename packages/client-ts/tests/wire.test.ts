@@ -69,6 +69,7 @@ describe("encode", () => {
 
   test("ttlMs rounds up to whole milliseconds and refuses nonsense", () => {
     expect(ttlMs(undefined)).toBe(0);
+    expect(ttlMs(null as unknown as undefined)).toBe(0);
     expect(ttlMs(0)).toBe(1);
     expect(ttlMs(0.2)).toBe(1);
     expect(ttlMs(1.5)).toBe(2);

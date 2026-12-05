@@ -184,13 +184,6 @@ pub fn set_ex_size(key: &[u8], value: &[u8]) -> usize {
     U64 + set_size(key, value)
 }
 
-/// Append a SETEX body to `out`.
-#[inline]
-pub fn put_set_ex(out: &mut BytesMut, key: &[u8], value: &[u8], ttl_ms: u64) {
-    put_set_ex_key(out, key, ttl_ms);
-    out.put_slice(value);
-}
-
 /// Append the `u64 ttl_ms, u32 klen, key` prefix of a SETEX body; the value
 /// follows it.
 #[inline]
@@ -202,7 +195,8 @@ pub fn put_set_ex_key(out: &mut BytesMut, key: &[u8], ttl_ms: u64) {
 /// A SETEX body.
 pub fn encode_set_ex(key: &[u8], value: &[u8], ttl_ms: u64) -> Bytes {
     let mut out = BytesMut::with_capacity(set_ex_size(key, value));
-    put_set_ex(&mut out, key, value, ttl_ms);
+    put_set_ex_key(&mut out, key, ttl_ms);
+    out.put_slice(value);
     out.freeze()
 }
 
@@ -218,10 +212,11 @@ pub fn set_ex_body(body: &[u8]) -> Result<(u64, &[u8], &[u8])> {
     Ok((u64::from_le_bytes(*ttl), key, value))
 }
 
-/// The key, value and TTL (0 for none) of a SET or SETEX body, by `op`.
+/// The key, value and TTL (0 for none) of a SET or SETEX body, by its op
+/// byte: SETEX if it is [`Op::SetEx`], SET otherwise.
 #[inline]
-pub fn any_set_body(op: Op, body: &[u8]) -> Result<(&[u8], &[u8], u64)> {
-    if op == Op::SetEx {
+pub fn any_set_body(op: u8, body: &[u8]) -> Result<(&[u8], &[u8], u64)> {
+    if op == Op::SetEx as u8 {
         let (ttl, k, v) = set_ex_body(body)?;
         Ok((k, v, ttl))
     } else {
@@ -279,12 +274,6 @@ impl BatchEncoder {
     pub fn set(&mut self, key: &[u8], value: &[u8]) {
         self.item(Op::Set, set_size(key, value));
         put_set(&mut self.out, key, value);
-    }
-
-    /// A SETEX item: `value` under `key` for `ttl_ms` milliseconds.
-    pub fn set_ex(&mut self, key: &[u8], value: &[u8], ttl_ms: u64) {
-        self.item(Op::SetEx, set_ex_size(key, value));
-        put_set_ex(&mut self.out, key, value, ttl_ms);
     }
 
     /// A SET item whose value bytes are produced by `value` straight into
@@ -462,11 +451,11 @@ mod tests {
             (0x0102_0304_0506_0708, &b"key"[..], &b"value"[..])
         );
         assert_eq!(
-            any_set_body(Op::SetEx, &b).unwrap(),
+            any_set_body(Op::SetEx as u8, &b).unwrap(),
             (&b"key"[..], &b"value"[..], 0x0102_0304_0506_0708)
         );
         assert_eq!(
-            any_set_body(Op::Set, &encode_set(b"k", b"v")).unwrap(),
+            any_set_body(Op::Set as u8, &encode_set(b"k", b"v")).unwrap(),
             (&b"k"[..], &b"v"[..], 0)
         );
         assert!(matches!(
@@ -485,7 +474,11 @@ mod tests {
         assert!(b.is_empty());
         b.get(b"a");
         b.set(b"k", b"v");
-        b.set_ex(b"t", b"w", 1500);
+        b.set_ex_with(b"t", Some(1500), |out| {
+            out.put_slice(b"w");
+            Ok::<_, ()>(())
+        })
+        .unwrap();
         b.del(b"");
         assert_eq!(b.len(), 4);
         let body = b.finish();

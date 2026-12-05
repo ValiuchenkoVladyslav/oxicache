@@ -570,7 +570,7 @@ pub fn dispatch(
             Some(e) => value(&e, out),
             None => out.header(Status::NotFound as u8, 0),
         },
-        Some(op @ (Op::Set | Op::SetEx)) => match wire::any_set_body(op, body) {
+        Some(Op::Set | Op::SetEx) => match wire::any_set_body(op, body) {
             // The cache copies key and value into its own allocation, so the
             // request body is released as soon as this returns.
             Ok((k, v, ttl)) => match cache.set_ex(k, v, ttl) {
@@ -651,32 +651,23 @@ fn batch(body: &[u8], cache: &Cache, metrics: &Metrics, out: &mut FrameWriter) {
                     }
                 });
             }
-            Some(first @ (Op::Set | Op::SetEx)) => {
+            Some(Op::Set | Op::SetEx) => {
                 // SETs and SETEXs form one run. A run ends at the first item
                 // that does not parse; that one is refused on its own and
                 // the next run starts after it.
                 entries.clear();
                 entries.reserve(items.len() + 1);
                 let mut bad = None;
-                match wire::any_set_body(first, b) {
-                    Ok(kv) => entries.push(kv),
-                    Err(e) => bad = Some(e),
-                }
-                while bad.is_none() {
-                    let Some((o, b)) =
-                        items.next_if(|(o, _)| *o == Op::Set as u8 || *o == Op::SetEx as u8)
-                    else {
-                        break;
-                    };
-                    let o = if o == Op::SetEx as u8 {
-                        Op::SetEx
-                    } else {
-                        Op::Set
-                    };
+                let mut item = Some((op, b));
+                while let Some((o, b)) = item {
                     match wire::any_set_body(o, b) {
                         Ok(kv) => entries.push(kv),
-                        Err(e) => bad = Some(e),
+                        Err(e) => {
+                            bad = Some(e);
+                            break;
+                        }
                     }
+                    item = items.next_if(|(o, _)| *o == Op::Set as u8 || *o == Op::SetEx as u8);
                 }
                 match cache.set_many(entries.iter().copied()) {
                     Ok(()) => {

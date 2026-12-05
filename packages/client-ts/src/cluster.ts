@@ -24,12 +24,12 @@ import {
   Reader,
   type Reply,
   Status,
-  TTL_LEN,
   toBytes,
 } from "./wire.js";
 
 /** Bytes in the `u32` length that a SET body puts its key behind. */
 const U32 = 4;
+const U64 = 8;
 
 /**
  * What a cluster does with a server that stops answering, the way memcached
@@ -164,7 +164,7 @@ class Member {
  */
 function keyOf(op: number, body: Uint8Array): Uint8Array {
   if (op !== Op.Set && op !== Op.SetEx) return body;
-  const s = op === Op.SetEx ? TTL_LEN : 0;
+  const s = op === Op.SetEx ? U64 : 0;
   const len =
     (body[s] as number) |
     ((body[s + 1] as number) << 8) |

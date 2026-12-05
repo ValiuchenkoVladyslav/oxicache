@@ -509,6 +509,9 @@ struct Fifo {
     /// Next slot to fill in the back block.
     tail: usize,
     len: usize,
+    /// Entries ever popped: the head's sequence number, so a position kept
+    /// as `popped + i` survives pops (see [`Queues::crawl`]).
+    popped: u64,
 }
 
 impl Fifo {
@@ -555,6 +558,7 @@ impl Fifo {
         let e = unsafe { self.blocks[0][self.head].assume_init_read() };
         self.head += 1;
         self.len -= 1;
+        self.popped += 1;
         if self.len == 0 {
             // Empty: rewind into the one remaining block.
             self.head = 0;
@@ -603,8 +607,10 @@ struct Queues {
     /// Expired entries reclaimed since the shard last added them to its
     /// stats.
     expired: u64,
-    /// Where the crawler resumes: a queue and a position from its head.
-    crawl: (u8, usize),
+    /// Where the crawler resumes: a queue and a sequence number in it
+    /// (`popped` plus the position), so slots leaving the head do not move
+    /// it past ones it has not seen; compaction renumbers it.
+    crawl: (u8, u64),
 }
 
 /// What reclaiming an expired entry at a queue tail needs besides the
@@ -682,12 +688,19 @@ impl Queues {
     /// Reclaim an expired entry just popped from its queue: as an eviction
     /// does, but counted as expired.
     fn expire(&mut self, e: Entry, cx: &Cx) {
+        self.drop_popped(e, cx);
+        self.expired += 1;
+    }
+
+    /// Take a live entry just popped from its queue out of the cache: out
+    /// of the index, its bytes off its queue's count, its slot released.
+    #[inline]
+    fn drop_popped(&mut self, e: Entry, cx: &Cx) {
         if let Some(h) = cx.index.remove_if_same(&mut self.w, e.hash(), &e, cx.guard) {
             retire(h, cx.guard);
         }
         self.bytes[e.lru().load(Relaxed) as usize] -= e.cost();
         e.lru().store(DEAD, Relaxed);
-        self.expired += 1;
         self.released += Retired::one(&e);
     }
 
@@ -928,31 +941,30 @@ impl Shard {
         self.has_ttl.load(Relaxed)
     }
 
-    /// Insert or replace, with `deadline` (0 for none) at clock reading
-    /// `ms` — which may be 0, unread, when neither this entry nor the shard
-    /// has a deadline: then the queue walks skip the deadline test. Returns
-    /// what was retired (replaced, evicted or expired) under `guard`.
-    /// Callers are expected to have run [`check_fits`](Self::check_fits);
-    /// an oversized entry is stored anyway and simply evicts everything
-    /// else.
+    /// Insert or replace, with `deadline` (0 for none). `now` is read only
+    /// if this entry or the shard has a deadline. Returns what was retired
+    /// (replaced, evicted or expired) under `guard`. Callers are expected to
+    /// have run [`check_fits`](Self::check_fits); an oversized entry is
+    /// stored anyway and simply evicts everything else.
     pub fn set(
         &self,
         key: &[u8],
         value: &[u8],
         hash: u64,
         deadline: u64,
-        ms: u64,
+        now: impl FnOnce() -> u64,
         guard: &Guard,
     ) -> Retired {
         let entry = Entry::new(key, value, hash, deadline);
         let cost = entry.cost();
-        if deadline != 0 && !self.has_ttl.load(Relaxed) {
+        let had_ttl = self.has_ttl.load(Relaxed);
+        if deadline != 0 && !had_ttl {
             self.has_ttl.store(true, Relaxed);
         }
         let cx = Cx {
             index: &self.index,
             guard,
-            ms,
+            ms: if deadline != 0 || had_ttl { now() } else { 0 },
         };
 
         let mut q = self.q.lock();
@@ -1032,10 +1044,11 @@ impl Shard {
         let Some(mut q) = self.q.try_lock() else {
             return Retired::default();
         };
+        // No compaction here: a reader never pays for a queue walk; the
+        // next write does it.
         if let Some(h) = self.index.remove_if_same(&mut q.w, e.hash(), e, guard) {
             q.unlink(h, guard);
             q.expired += 1;
-            self.maybe_compact(&mut q);
         }
         self.take(&mut q)
     }
@@ -1045,23 +1058,25 @@ impl Shard {
     /// entries expired at clock reading `ms`. They are removed from the
     /// index and their budget released at once; their slots are dropped
     /// when they reach a queue's head or the queues are compacted, as for
-    /// deletes. Queues move between calls, so a pass may skip or revisit a
-    /// few slots; the next pass catches what this one skipped.
+    /// deletes. The position survives pops and compaction between calls;
+    /// entries juggled to a queue the walk has passed wait for the next pass.
     pub fn crawl(&self, budget: usize, ms: u64, guard: &Guard) -> Crawled {
         // As in `maybe_compact`: overlap the header misses of the walk.
         const AHEAD: usize = 8;
         let mut c = Crawled::default();
         let mut q = self.q.lock();
         while c.scanned < budget {
-            let (lru, pos) = q.crawl;
-            let len = q.q[lru as usize].len();
+            let (lru, at) = q.crawl;
+            let fifo = &q.q[lru as usize];
+            let (len, popped) = (fifo.len(), fifo.popped);
+            let pos = at.saturating_sub(popped) as usize;
             if pos >= len {
+                let next = if lru == COLD { HOT } else { lru + 1 };
+                q.crawl = (next, q.q[next as usize].popped);
                 if lru == COLD {
-                    q.crawl = (HOT, 0);
                     c.done = true;
                     break;
                 }
-                q.crawl = (lru + 1, 0);
                 continue;
             }
             let end = len.min(pos + budget - c.scanned);
@@ -1081,7 +1096,7 @@ impl Shard {
                 }
             }
             c.scanned += end - pos;
-            q.crawl = (lru, end);
+            q.crawl = (lru, popped + end as u64);
         }
         q.expired += c.expired as u64;
         self.maybe_compact(&mut q);
@@ -1112,18 +1127,12 @@ impl Shard {
     fn evict_cold(&self, q: &mut Queues, now: u32, cx: &Cx) -> bool {
         let expired = q.expired;
         while q.pull_cold(now, cx) {}
-        let empty = q.live_front(COLD, cx).is_none();
-        if empty || q.expired != expired {
+        if q.live_front(COLD, cx).is_none() || q.expired != expired {
             return q.expired != expired;
         }
         let e = q.pop(COLD).unwrap();
-        if let Some(h) = self.index.remove_if_same(&mut q.w, e.hash(), &e, cx.guard) {
-            retire(h, cx.guard);
-        }
-        q.bytes[COLD as usize] -= e.cost();
-        e.lru().store(DEAD, Relaxed);
+        q.drop_popped(e, cx);
         self.stats.evictions.fetch_add(1, Relaxed);
-        q.released += Retired::one(&e);
         true
     }
 
@@ -1133,22 +1142,37 @@ impl Shard {
             return;
         }
         let Queues {
-            q: queues, spare, ..
+            q: queues,
+            spare,
+            crawl,
+            ..
         } = q;
-        for v in queues.iter_mut() {
+        for (lru, v) in queues.iter_mut().enumerate() {
             // Stable: walk the queue once, re-appending live entries, so
             // blocks stay full. Each liveness check dereferences an entry;
             // prefetching a few headers ahead overlaps the misses.
             const AHEAD: usize = 8;
             let n = v.len();
-            for _ in 0..n {
+            // The crawler's position in this queue, if it is here: it moves
+            // to the survivors among the slots ahead of it.
+            let ahead = if crawl.0 as usize == lru {
+                crawl.1.saturating_sub(v.popped) as usize
+            } else {
+                0
+            };
+            let mut kept = 0;
+            for i in 0..n {
                 if let Some(e) = v.get(AHEAD) {
                     e.prefetch_header();
                 }
                 let e = v.pop_front(spare).unwrap();
                 if e.live() {
+                    kept += usize::from(i < ahead);
                     v.push_back(e, spare);
                 }
+            }
+            if crawl.0 as usize == lru {
+                crawl.1 = v.popped + kept as u64;
             }
         }
         q.dead_bytes = 0;
@@ -1176,7 +1200,14 @@ mod tests {
     }
 
     fn set(s: &Shard, i: usize, vlen: usize) {
-        s.set(&key(i), &vec![0u8; vlen], h(&key(i)), 0, 1, &epoch::pin());
+        s.set(
+            &key(i),
+            &vec![0u8; vlen],
+            h(&key(i)),
+            0,
+            || 1,
+            &epoch::pin(),
+        );
     }
 
     fn get(s: &Shard, k: &[u8]) -> Option<Vec<u8>> {
@@ -1247,9 +1278,9 @@ mod tests {
     fn get_set_del() {
         let s = shard(1 << 20);
         assert!(get(&s, b"a").is_none());
-        s.set(b"a", b"1", h(b"a"), 0, 1, &epoch::pin());
+        s.set(b"a", b"1", h(b"a"), 0, || 1, &epoch::pin());
         assert_eq!(get(&s, b"a").as_deref(), Some(&b"1"[..]));
-        s.set(b"a", b"2", h(b"a"), 0, 1, &epoch::pin());
+        s.set(b"a", b"2", h(b"a"), 0, || 1, &epoch::pin());
         assert_eq!(get(&s, b"a").as_deref(), Some(&b"2"[..]));
         assert!(del(&s, b"a"));
         assert!(!del(&s, b"a"));
@@ -1413,7 +1444,7 @@ mod tests {
         let s = shard(1 << 20);
         let g = epoch::pin();
         for i in 0..1000 {
-            s.set(&key(i), &[0; 50], 0xDEAD_BEEF_0000_0001, 0, 1, &g);
+            s.set(&key(i), &[0; 50], 0xDEAD_BEEF_0000_0001, 0, || 1, &g);
         }
         assert!(s.len() <= 16, "{}", s.len());
         assert_eq!(s.stats.evictions.load(Relaxed), 1000 - s.len() as u64);
@@ -1485,7 +1516,7 @@ mod tests {
             &vec![0u8; vlen],
             h(&key(i)),
             deadline,
-            ms,
+            || ms,
             &epoch::pin(),
         );
     }
@@ -1609,6 +1640,62 @@ mod tests {
         let per = walk(&q);
         assert_eq!(per.iter().map(|p| p.1).sum::<usize>(), q.used());
         assert_eq!(per.iter().map(|p| p.0).sum::<usize>(), 1000);
+    }
+
+    /// Run one crawl pass at clock reading `ms`, calling `between` after
+    /// every chunk; what it reclaimed.
+    fn crawl_pass(s: &Shard, ms: u64, mut between: impl FnMut()) -> usize {
+        let g = epoch::pin();
+        let mut expired = 0;
+        loop {
+            let c = s.crawl(256, ms, &g);
+            expired += c.expired;
+            if c.done {
+                return expired;
+            }
+            between();
+        }
+    }
+
+    /// The crawler's own reclaims make the queues compact under it in a
+    /// mass expiry; one pass still reaches every expired entry.
+    #[test]
+    fn a_crawl_pass_survives_compaction() {
+        let s = shard(1 << 20);
+        let n = 8000;
+        for i in 0..n {
+            set_ttl(&s, i, 40, 50, 1);
+        }
+        assert_eq!(s.len(), n, "all resident");
+        assert_eq!(crawl_pass(&s, 100, || {}), n);
+        assert_eq!(s.len(), 0);
+    }
+
+    /// Slots leaving a queue's head between chunks (as the juggle and
+    /// eviction pop them) do not make the pass skip the ones behind them.
+    #[test]
+    fn a_crawl_pass_survives_pops() {
+        let s = shard(1 << 24);
+        let n = 8000;
+        for i in 0..n {
+            set_ttl(&s, i, 40, if i % 2 == 0 { 0 } else { 50 }, 1);
+        }
+        let expired = crawl_pass(&s, 100, || {
+            // Rotate the head of the queue being crawled to its tail.
+            let mut q = s.q.lock();
+            let lru = q.crawl.0;
+            for _ in 0..64 {
+                let Some(e) = q.pop(lru) else { break };
+                if e.live() {
+                    q.push(lru, e);
+                } else {
+                    q.dead_bytes -= e.cost();
+                    q.released += Retired::one(&e);
+                }
+            }
+        });
+        assert_eq!(expired, n / 2);
+        assert_eq!(s.len(), n / 2);
     }
 
     #[test]

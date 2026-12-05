@@ -17,11 +17,9 @@ multi-threaded runtime. No persistence.
   shares and age factors, in a sharded, mostly lock-free engine (one shard per CPU) under a
   fixed memory budget: reads take no lock, writes take their shard's mutex only. Hit ratios
   track memcached 1.6's on the traces in `bench/hitratio`.
-- **TTLs at no cost to those who skip them.** `SETEX` gives an entry a time to live, kept in
-  header bytes that were padding, so it costs no memory; a cache that never uses TTLs never
-  even reads the clock. Expired entries read as absent at once and are reclaimed by readers,
-  by writers at the LRU tails (always before a live entry is evicted), and by an adaptive
-  background crawler.
+- **Millisecond TTLs.** `SETEX` gives an entry a time to live at no memory cost, and a cache
+  that never uses TTLs never reads the clock (docs/performance.md, round 20). Expired entries
+  go before any live one is evicted.
 - **Compact records.** Each record is charged its real footprint (32-byte header, key and value
   in one slab chunk, plus its index and queue slots), so the process stays within the
   configured capacity. It uses 2–18 % less memory per record than memcached 1.6 at 16 B–4 KB

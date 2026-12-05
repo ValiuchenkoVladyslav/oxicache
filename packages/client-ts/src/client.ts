@@ -43,7 +43,10 @@ export interface SetOp {
   readonly op: Op.Set;
   readonly key: Bin;
   readonly value: Uint8Array;
-  /** Whole milliseconds to live; 0 or absent never expires. */
+  /**
+   * Whole milliseconds to live as sent, 0 for never. `op.set` puts 0 here
+   * only for an absent TTL: a TTL of 0 it was given becomes 1.
+   */
   readonly ttl?: number;
 }
 

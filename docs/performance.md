@@ -913,3 +913,11 @@ Trade-offs kept: a deadline is honoured to within one kernel tick; an expired en
 in the middle of a queue (by a reader or the crawler) leaves its queue slot behind, as a
 delete does, until it reaches the head or the queues are compacted; and there is no op to
 change a TTL without rewriting the value.
+
+Review follow-up. The crawler kept its place as an offset from a queue's head, which compaction
+and head pops shift: in a mass expiry its own reclaims compacted the queues under it and one
+pass reached only ~60 % of the expired entries. Its place is now a sequence number (each queue
+counts its pops; compaction renumbers it), and a pass reaches all of them. A reader that
+reclaims an entry no longer compacts the queues, so a GET never pays for that walk. `set` loads
+the shard's TTL flag once instead of twice. Same harness, against the commit before:
+643.9M → 636.1M instructions without TTLs (−1.2 %), 661.4M → 656.7M with them (−0.7 %).

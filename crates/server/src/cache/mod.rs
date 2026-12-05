@@ -11,7 +11,7 @@
 //! clock. See [`slru`] for how expired entries are reclaimed, and
 //! [`Crawler`] for the background walk that finds the ones nobody reads.
 
-pub mod clock;
+mod clock;
 mod slab;
 mod slru;
 mod table;
@@ -24,9 +24,10 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
 use crossbeam_epoch as epoch;
+use slru::MAX_DEADLINE;
 use slru::Retired;
 use slru::Shard;
-pub use slru::{Entry, MAX_DEADLINE, TooLarge};
+pub use slru::{Entry, TooLarge};
 pub use table::EntryRef;
 
 pub struct Cache {
@@ -240,14 +241,7 @@ impl Cache {
         }
         let mut retired = Retired::default();
         for (shard, hash, k, v, deadline) in located {
-            // Only a shard that holds deadlines needs the time to find
-            // expired entries at its queue tails.
-            let ms = if deadline != 0 || shard.has_ttl() {
-                now.get()
-            } else {
-                0
-            };
-            retired += shard.set(k, v, hash, deadline, ms, &guard);
+            retired += shard.set(k, v, hash, deadline, || now.get(), &guard);
         }
         collect(&guard, retired);
         Ok(())
@@ -330,7 +324,7 @@ impl Cache {
     }
 
     /// A [`Crawler`] for this cache, with every shard due at once.
-    pub fn crawler(&self) -> Crawler {
+    fn crawler(&self) -> Crawler {
         Crawler {
             sched: vec![Sched::default(); self.shards.len()].into_boxed_slice(),
         }
@@ -391,7 +385,7 @@ const CRAWL_IDLE: Duration = Duration::from_millis(100);
 /// so a cache that does not use TTLs pays nothing; how often the others
 /// are walked follows how much each pass finds. [`spawn_crawler`] runs one
 /// on a thread of its own.
-pub struct Crawler {
+struct Crawler {
     sched: Box<[Sched]>,
 }
 
@@ -421,7 +415,7 @@ impl Default for Sched {
 impl Crawler {
     /// One step: a chunk of every shard whose pass is due. Returns whether
     /// a pass is still under way, i.e. whether to step again soon.
-    pub fn step(&mut self, cache: &Cache) -> bool {
+    fn step(&mut self, cache: &Cache) -> bool {
         let now = cache.now();
         let guard = epoch::pin();
         let mut retired = Retired::default();
