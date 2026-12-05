@@ -501,6 +501,9 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 }
             }
         };
+        // With a write-ahead log, the burst's replies wait until its writes
+        // are durable; pipelined writes share the one wait.
+        cache.commit().await;
         if close {
             out.flush(&mut s).await?;
             return Ok(false);

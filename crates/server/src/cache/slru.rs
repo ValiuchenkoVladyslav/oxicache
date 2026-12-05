@@ -37,6 +37,7 @@ use parking_lot::Mutex;
 
 use super::slab;
 use super::table::{EntryRef, Index, Inserted, Writer, retire};
+use crate::wal::{Checkpoint, Record, Wal};
 
 /// memcached's `hot_lru_pct` / `warm_lru_pct`: share of live bytes HOT and
 /// WARM may hold before their tails drop to COLD.
@@ -527,7 +528,6 @@ impl Fifo {
         Some(e)
     }
 
-    #[cfg(test)]
     fn iter(&self) -> impl Iterator<Item = &Entry> {
         (0..self.len).map(|i| self.get(i).unwrap())
     }
@@ -721,6 +721,18 @@ impl ShardStats {
             self.del_misses.fetch_add(misses, Relaxed);
         }
     }
+    /// Zero every counter, as after replaying a log at startup.
+    pub(super) fn reset(&self) {
+        for c in [
+            &self.get_hits,
+            &self.get_misses,
+            &self.del_hits,
+            &self.del_misses,
+            &self.evictions,
+        ] {
+            c.store(0, Relaxed);
+        }
+    }
 }
 
 /// Aligned so consecutive shards in the cache's slice never share a cache
@@ -799,11 +811,24 @@ impl Shard {
     /// under `guard`. Callers are expected to have run
     /// [`check_fits`](Self::check_fits); an oversized entry is stored anyway
     /// and simply evicts everything else.
-    pub fn set(&self, key: &[u8], value: &[u8], hash: u64, guard: &Guard) -> Retired {
+    ///
+    /// With a `wal`, the write is logged inside the critical section, so the
+    /// log orders a key's writes as the shard applied them.
+    pub fn set(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        hash: u64,
+        guard: &Guard,
+        wal: Option<&Wal>,
+    ) -> Retired {
         let entry = Entry::new(key, value, hash);
         let cost = entry.cost();
 
         let mut q = self.q.lock();
+        if let Some(wal) = wal {
+            wal.append(Record::Set(key, value));
+        }
         let now = self.clock.load(Relaxed).wrapping_add(1);
         self.clock.store(now, Relaxed);
         entry.header().time.store(now, Relaxed);
@@ -847,9 +872,14 @@ impl Shard {
         std::mem::take(&mut q.released)
     }
 
-    /// Remove `key`, returning what was retired if it was present.
-    pub fn del(&self, hash: u64, key: &[u8], guard: &Guard) -> Option<Retired> {
+    /// Remove `key`, returning what was retired if it was present. A `wal`
+    /// logs the delete even when the key is absent: an evicted key may still
+    /// have a SET in the log that replay would bring back.
+    pub fn del(&self, hash: u64, key: &[u8], guard: &Guard, wal: Option<&Wal>) -> Option<Retired> {
         let mut q = self.q.lock();
+        if let Some(wal) = wal {
+            wal.append(Record::Del(key));
+        }
         let e = self.index.remove(&mut q.w, hash, key, guard)?;
         q.unlink(e, guard);
         self.maybe_compact(&mut q);
@@ -858,6 +888,39 @@ impl Shard {
 
     pub fn used_bytes(&self) -> usize {
         self.q.lock().used()
+    }
+
+    /// Re-log every entry resident now, for a checkpoint. The entries are
+    /// listed under the lock and re-logged in chunks, each under the lock
+    /// again and only if still resident: one that was replaced or deleted
+    /// meanwhile has a newer record in the log already, and one evicted
+    /// needs none.
+    pub fn checkpoint(&self, ck: &Checkpoint<'_>) {
+        let entries: Vec<Entry> = {
+            let q = self.q.lock();
+            q.q.iter()
+                .flat_map(Fifo::iter)
+                .filter(|e| e.live())
+                .cloned()
+                .collect()
+        };
+        for chunk in entries.chunks(Checkpoint::CHUNK) {
+            let size = |e: &Entry| Record::Set(e.key(), e.value()).size();
+            ck.claim(chunk.iter().map(size).sum());
+            let mut unused = 0;
+            {
+                let _q = self.q.lock();
+                for e in chunk {
+                    if e.live() {
+                        ck.append(e.key(), e.value());
+                    } else {
+                        unused += size(e);
+                    }
+                }
+            }
+            ck.unclaim(unused);
+            ck.pace();
+        }
     }
 
     /// Evict the COLD tail, first moving any active tails up to WARM (the
@@ -928,7 +991,7 @@ mod tests {
     }
 
     fn set(s: &Shard, i: usize, vlen: usize) {
-        s.set(&key(i), &vec![0u8; vlen], h(&key(i)), &epoch::pin());
+        s.set(&key(i), &vec![0u8; vlen], h(&key(i)), &epoch::pin(), None);
     }
 
     fn get(s: &Shard, k: &[u8]) -> Option<Vec<u8>> {
@@ -937,7 +1000,7 @@ mod tests {
     }
 
     fn del(s: &Shard, k: &[u8]) -> bool {
-        s.del(h(k), k, &epoch::pin()).is_some()
+        s.del(h(k), k, &epoch::pin(), None).is_some()
     }
 
     /// A hit, as `Cache::get` records it.
@@ -999,9 +1062,9 @@ mod tests {
     fn get_set_del() {
         let s = shard(1 << 20);
         assert!(get(&s, b"a").is_none());
-        s.set(b"a", b"1", h(b"a"), &epoch::pin());
+        s.set(b"a", b"1", h(b"a"), &epoch::pin(), None);
         assert_eq!(get(&s, b"a").as_deref(), Some(&b"1"[..]));
-        s.set(b"a", b"2", h(b"a"), &epoch::pin());
+        s.set(b"a", b"2", h(b"a"), &epoch::pin(), None);
         assert_eq!(get(&s, b"a").as_deref(), Some(&b"2"[..]));
         assert!(del(&s, b"a"));
         assert!(!del(&s, b"a"));
@@ -1165,7 +1228,7 @@ mod tests {
         let s = shard(1 << 20);
         let g = epoch::pin();
         for i in 0..1000 {
-            s.set(&key(i), &[0; 50], 0xDEAD_BEEF_0000_0001, &g);
+            s.set(&key(i), &[0; 50], 0xDEAD_BEEF_0000_0001, &g, None);
         }
         assert!(s.len() <= 16, "{}", s.len());
         assert_eq!(s.stats.evictions.load(Relaxed), 1000 - s.len() as u64);

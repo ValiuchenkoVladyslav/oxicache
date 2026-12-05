@@ -852,3 +852,34 @@ docs/protocol.md cannot be produced through its API; it reads ext 0 as `undefine
 extensions are one table per process, so registering ours would change decoding for every
 other `msgpackr` user in the application; and it adds a native addon (`msgpackr-extract`) as
 an optional dependency. Not adopted.
+
+## Round 20: synchronous write-ahead log (2026-12-05)
+
+Design follows "How to Write to SSDs" (Lee, Ziegler, Leis, PVLDB 19(7), 2026): sequential,
+4 KiB-aligned, out-of-place writes, and units that are freed whole. Here that is one log file,
+zero-filled once and rewritten as a ring. Because the file is fully written up front, its
+extents are written, not unwritten, and its size never changes, so an `O_DSYNC` overwrite
+needs no journal commit: one device write per sync. A `fallocate`d or appended file pays a
+metadata commit on every sync. One flusher thread does group commit: everything appended
+while a write is in flight goes out in the next single `pwrite`. Format, recovery and the
+checkpoint are in `crates/server/src/wal/mod.rs`.
+
+Harness: release server and `oxicache-cli bench --write-ratio 1`, 4 s per shape, on the
+4-CPU VM's virtio disk (ext4), 256 MiB capacity, 1 GiB log.
+
+| shape (writes only) | memory only | sync WAL |
+|---|---|---|
+| 1 conn, no pipelining | 18.8k/s | 5.0k/s |
+| 64 conns, no pipelining | 167k/s | 119k/s |
+| 8 conns × 16 pipeline × 16-key batches | 1.38M ops/s | 0.84M ops/s |
+
+The single connection measures sync latency (~200 µs on this disk, one record per sync). At
+that sync rate, 64 connections reach 119k/s only by sharing syncs: about 24 records each. These are numbers from one VM, not tuned or repeated; a local NVMe
+drive with power-loss protection syncs in tens of microseconds.
+
+io_uring: not used. The flusher issues one `pwrite` per group commit, and that call's time is
+the device's sync latency, which io_uring does not shorten. What io_uring would add is two
+commits in flight at once. That conflicts with rewriting the shared partial tail block and
+with publishing durability in order, and nothing above shows the flusher to be the
+bottleneck. Revisit with a profile that does.
+

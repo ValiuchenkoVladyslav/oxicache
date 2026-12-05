@@ -107,6 +107,39 @@ impl Metrics {
             "Entries currently cached",
             s.items as u64,
         );
+        if let Some(w) = cache.wal() {
+            let st = w.stats();
+            metric(
+                "oxicache_wal_commits_total",
+                "counter",
+                "Group commits to the write-ahead log: one synchronous write each",
+                st.commits.load(Relaxed),
+            );
+            metric(
+                "oxicache_wal_bytes_total",
+                "counter",
+                "Record bytes made durable in the write-ahead log",
+                st.bytes.load(Relaxed),
+            );
+            metric(
+                "oxicache_wal_checkpoints_total",
+                "counter",
+                "Checkpoints that re-logged the cache and freed log space",
+                st.checkpoints.load(Relaxed),
+            );
+            metric(
+                "oxicache_wal_used_bytes",
+                "gauge",
+                "Bytes of the write-ahead log holding records still needed",
+                w.used_bytes(),
+            );
+            metric(
+                "oxicache_wal_size_bytes",
+                "gauge",
+                "Size of the write-ahead log file",
+                w.size(),
+            );
+        }
         if let Some(l) = limit {
             metric(
                 "oxicache_open_connections",

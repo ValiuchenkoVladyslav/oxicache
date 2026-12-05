@@ -8,9 +8,11 @@ mod slru;
 mod table;
 
 use std::cell::Cell;
+use std::future::Future;
 use std::hash::{BuildHasher, Hasher};
 use std::num::NonZeroUsize;
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, Weak};
 
 use crossbeam_epoch as epoch;
 use slru::Retired;
@@ -18,11 +20,14 @@ use slru::Shard;
 pub use slru::{Entry, TooLarge};
 pub use table::EntryRef;
 
+use crate::wal::{self, Record, Recovered, Wal};
+
 pub struct Cache {
     shards: Box<[Shard]>,
     shift: u32,
     hasher: rapidhash::fast::RandomState,
     capacity: usize,
+    wal: Option<Wal>,
 }
 
 /// A point-in-time sum of the per-shard counters, plus the configured budget.
@@ -54,6 +59,65 @@ impl Cache {
             shift: 64 - n.trailing_zeros(),
             hasher: rapidhash::fast::RandomState::default(),
             capacity: capacity.get(),
+            wal: None,
+        }
+    }
+
+    /// Build a cache backed by the write-ahead log in `config`: replay the
+    /// log into it, then log every write from now on, and checkpoint the log
+    /// in the background so it never fills. See [`crate::wal`].
+    pub fn with_wal(
+        capacity: NonZeroUsize,
+        shards: NonZeroUsize,
+        config: &wal::Config,
+    ) -> std::io::Result<(Arc<Self>, Recovered)> {
+        let mut cache = Self::new(capacity, shards);
+        let (log, recovered) = Wal::open(config, capacity.get() as u64, |r| match r {
+            // An entry that no longer fits (a smaller capacity than when it
+            // was written) is skipped, as it would be refused now.
+            Record::Set(k, v) => drop(cache.set(k, v)),
+            Record::Del(k) => drop(cache.del(k)),
+        })?;
+        // Replay is not traffic.
+        for shard in &cache.shards {
+            shard.stats.reset();
+        }
+        cache.wal = Some(log);
+        let cache = Arc::new(cache);
+        let weak: Weak<Self> = Arc::downgrade(&cache);
+        cache
+            .wal
+            .as_ref()
+            .unwrap()
+            .run_checkpoints(move |ck| weak.upgrade().map(|c| c.checkpoint(ck)).is_some())?;
+        Ok((cache, recovered))
+    }
+
+    pub fn wal(&self) -> Option<&Wal> {
+        self.wal.as_ref()
+    }
+
+    /// Re-log every resident entry, shard by shard.
+    fn checkpoint(&self, ck: &wal::Checkpoint<'_>) {
+        for s in &self.shards {
+            s.checkpoint(ck);
+        }
+    }
+
+    /// A future that resolves once every write this thread made since its
+    /// last `commit` is durable; at once without a log or without writes.
+    /// Call it right after the writes, with no `.await` in between, so the
+    /// task is still on the thread that made them.
+    pub fn commit(&self) -> impl Future<Output = ()> + '_ {
+        let lsn = if self.wal.is_some() {
+            wal::take_last()
+        } else {
+            0
+        };
+        async move {
+            if let (Some(wal), 1..) = (&self.wal, lsn) {
+                wal.wait_durable(lsn).await;
+            }
         }
     }
 
@@ -157,18 +221,24 @@ impl Cache {
         let guard = epoch::pin();
         let mut located: Vec<(&Shard, u64, &'a [u8], &'a [u8])> =
             Vec::with_capacity(entries.size_hint().0);
+        let mut logged = 0;
         for (k, v) in entries {
             self.shards[0].check_fits(k, v)?;
             let (shard, hash) = self.locate(k);
             shard.prefetch(hash, &guard);
             located.push((shard, hash, k, v));
+            logged += Record::Set(k, v).size();
+        }
+        let wal = self.wal.as_ref();
+        if let Some(wal) = wal {
+            wal.reserve(logged);
         }
         for (shard, hash, ..) in &located {
             shard.prefetch_entries(*hash, &guard);
         }
         let mut retired = Retired::default();
         for (shard, hash, k, v) in located {
-            retired += shard.set(k, v, hash, &guard);
+            retired += shard.set(k, v, hash, &guard, wal);
         }
         collect(&guard, retired);
         Ok(())
@@ -192,10 +262,16 @@ impl Cache {
         let guard = epoch::pin();
         let keys = keys.into_iter();
         let mut located: Vec<(&Shard, u64, &'a [u8])> = Vec::with_capacity(keys.size_hint().0);
+        let mut logged = 0;
         for k in keys {
             let (shard, hash) = self.locate(k);
             shard.prefetch(hash, &guard);
             located.push((shard, hash, k));
+            logged += Record::Del(k).size();
+        }
+        let wal = self.wal.as_ref();
+        if let Some(wal) = wal {
+            wal.reserve(logged);
         }
         for (shard, hash, _) in &located {
             shard.prefetch_entries(*hash, &guard);
@@ -204,7 +280,7 @@ impl Cache {
         let (mut hits, mut total) = (0, 0);
         let mut last = None;
         for (shard, hash, k) in located {
-            let found = shard.del(hash, k, &guard);
+            let found = shard.del(hash, k, &guard, wal);
             if let Some(r) = found {
                 hits += 1;
                 retired += r;

@@ -293,6 +293,7 @@ async fn handle(req: Request<Incoming>, shared: &Shared) -> Response<Full<Bytes>
         &mut out,
         &crossbeam_epoch::pin(),
     );
+    cache.commit().await;
     let (status, body) = out.take_frame();
     match Status::from_u8(status) {
         Some(Status::Ok) => reply(StatusCode::OK, body),

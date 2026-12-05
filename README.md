@@ -2,7 +2,7 @@
 
 In-memory cache server in Rust: memcached's segmented-LRU eviction, length-prefixed binary
 frames over plain TCP (and the same frames over HTTP/1.1 for runtimes without sockets), tokio
-multi-threaded runtime. No persistence.
+multi-threaded runtime. Optionally durable: a synchronous write-ahead log, replayed on restart.
 
 | path | role |
 |---|---|
@@ -30,6 +30,11 @@ multi-threaded runtime. No persistence.
   neighbours.
 - **Token auth, optionally over TLS.** A shared token is required on every connection; there is
   no unauthenticated mode. `OXICACHE_TLS_CERT` puts both listeners on TLS 1.3.
+- **Synchronous write-ahead log (optional).** With `OXICACHE_WAL` set, every SET and DEL is on
+  disk before its reply is sent, and a restart (or a crash) replays the log. The log is one
+  file, zero-filled once and then rewritten in place as a ring. A sync write therefore never
+  changes file-system metadata, and concurrent writers share each sync (group commit). See
+  [Durability](#durability).
 - **Prometheus metrics.** `GET /metrics` reports hits/misses, evictions, auth failures, bytes
   and items used against capacity, open connections, and uptime.
 - **Encoding.** The Rust and TypeScript clients both store values as plain MessagePack, so they
@@ -61,12 +66,42 @@ OXICACHE_TOKEN=s3cret OXICACHE_HTTP_ADDR=0.0.0.0:4434 OXICACHE_CAPACITY=1G cargo
 | `OXICACHE_IDLE_TIMEOUT` | `300` | close a connection that sends nothing for this many seconds |
 | `OXICACHE_MAX_CONNS` | `10000` | at most this many open connections, TCP and HTTP together |
 | `OXICACHE_TLS_CERT` | unset (plain) | PEM file with the server's certificate chain and private key; set, both listeners speak TLS |
+| `OXICACHE_WAL` | unset (memory only) | path of the write-ahead log file; set, writes are durable before they are acknowledged |
+| `OXICACHE_WAL_SIZE` | 4 × capacity | size of the log file when it is created; at least 3 × capacity |
 
 SIGINT or SIGTERM stops accepting and drains open connections before exit.
 
 On glibc systems, run the server with `GLIBC_TUNABLES=glibc.malloc.tcache_count=1024` — worth up
 to −20 % server CPU per request under eviction-heavy load (docs/performance.md). The `Dockerfile`
 already sets it, so only bare-metal deployments need to.
+
+### Durability
+
+`OXICACHE_WAL=/var/lib/oxicache/cache.wal` turns on the write-ahead log. On first start the
+server creates the file at its full size (`OXICACHE_WAL_SIZE`, 4 × the capacity by default) and
+writes zeros through all of it. That takes a few seconds per GiB. On every later start it
+replays the log into the cache before it listens.
+
+- **What is acknowledged is durable.** A SET or DEL reply, and a BATCH reply holding any write,
+  is sent only after the log is synced past that write. Pipelined requests on a connection
+  share one wait, and concurrent connections share one sync. Reads do not wait. Another client
+  can read a value that is not yet durable, as it can with any write-back cache.
+- **Throughput.** Sync latency bounds a single connection that waits for every reply (one
+  write per sync). Concurrency and pipelining amortise the sync: see docs/performance.md,
+  round 20.
+- **Space.** A background checkpoint re-logs the live entries and frees everything older, so the
+  file never grows. The log needs room for the cache's whole capacity besides the records it
+  is accumulating, which is why it must be at least 3 × the capacity. An existing file keeps its
+  size; to resize it, stop the server and delete the file, which also drops what it held.
+- **Failure.** A failed log write stops the server (fail-stop), since it can no longer tell what
+  reached the disk. Only one server can use a log file at a time.
+- **What comes back.** Eviction is not logged, so a restart may bring back an entry that had
+  been evicted but was never deleted or overwritten. It always comes back at its last written
+  value. LRU order is not kept across restarts.
+
+Use a local SSD. The log writes whole 4 KiB blocks with `O_DIRECT | O_DSYNC` where the file
+system supports it, and through the page cache with `O_DSYNC` where it does not (tmpfs).
+`GET /metrics` adds `oxicache_wal_*` counters for commits, bytes, checkpoints and log usage.
 
 ### Container
 

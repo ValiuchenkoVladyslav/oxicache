@@ -27,6 +27,8 @@ fn cmd(args: &[&str], env: &[(&str, &str)]) -> Command {
         .env_remove("OXICACHE_IDLE_TIMEOUT")
         .env_remove("OXICACHE_MAX_CONNS")
         .env_remove("OXICACHE_TLS_CERT")
+        .env_remove("OXICACHE_WAL")
+        .env_remove("OXICACHE_WAL_SIZE")
         .env_remove("RUST_LOG")
         .envs(env.iter().copied())
         .stdout(Stdio::piped())
@@ -157,6 +159,19 @@ fn get_as(addr: SocketAddr, token: &[u8], key: &[u8]) -> (TcpStream, Status, Vec
     let mut out = vec![0u8; len];
     s.read_exact(&mut out).unwrap();
     (s, Status::from_u8(status).unwrap(), out)
+}
+
+/// Send `op` with `body` on an authenticated connection and read the reply.
+fn call(s: &mut TcpStream, op: Op, body: &[u8]) -> (Status, Vec<u8>) {
+    s.write_all(&wire::encode_header(op as u8, body.len()))
+        .unwrap();
+    s.write_all(body).unwrap();
+    let mut hdr = [0u8; wire::HEADER_LEN];
+    s.read_exact(&mut hdr).unwrap();
+    let (status, len) = wire::decode_header(&hdr);
+    let mut out = vec![0u8; len];
+    s.read_exact(&mut out).unwrap();
+    (Status::from_u8(status).unwrap(), out)
 }
 
 fn get(addr: SocketAddr, key: &[u8]) -> (TcpStream, Status, Vec<u8>) {
@@ -444,4 +459,71 @@ fn tls_cert_must_be_a_readable_pem() {
         );
         assert!(err.contains("OXICACHE_TLS_CERT"), "{bad:?}: {err}");
     }
+}
+
+/// With a write-ahead log, an acknowledged write survives SIGKILL: no
+/// shutdown path runs, so only what was durable before the reply counts.
+#[test]
+fn acknowledged_writes_survive_a_kill() {
+    let dir = std::env::temp_dir().join(format!("oxicache-bin-wal-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("cache.wal");
+    let env = [
+        ("OXICACHE_CAPACITY", "1M"),
+        ("OXICACHE_WAL", path.to_str().unwrap()),
+    ];
+
+    let r = start(&env);
+    assert!(r.log.contains("write-ahead log replayed"), "{}", r.log);
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 4 << 20);
+    let (mut s, status, _) = get(r.addr, b"k");
+    assert_eq!(status, Status::NotFound);
+    for i in 0..100u32 {
+        let k = format!("k{i}");
+        let set = wire::encode_set(k.as_bytes(), &i.to_le_bytes());
+        assert_eq!(call(&mut s, Op::Set, &set).0, Status::Ok);
+    }
+    assert_eq!(call(&mut s, Op::Del, b"k7").0, Status::Ok);
+    let (ok, log) = r.signal("KILL");
+    assert!(!ok, "{log}");
+
+    let r = start(&env);
+    assert!(r.log.contains("records=101"), "{}", r.log);
+    for i in 0..100u32 {
+        let (_, status, body) = get(r.addr, format!("k{i}").as_bytes());
+        if i == 7 {
+            assert_eq!(status, Status::NotFound);
+        } else {
+            assert_eq!((status, body), (Status::Ok, i.to_le_bytes().to_vec()));
+        }
+    }
+    // A second server cannot share the log.
+    let err = fails(
+        &[],
+        &[
+            ("OXICACHE_TOKEN", "t"),
+            ("OXICACHE_TCP_ADDR", "127.0.0.1:0"),
+            ("OXICACHE_CAPACITY", "1M"),
+            ("OXICACHE_WAL", path.to_str().unwrap()),
+        ],
+    );
+    assert!(
+        err.contains("OXICACHE_WAL") && err.contains("in use"),
+        "{err}"
+    );
+    drop(r);
+    // Too small for the capacity.
+    std::fs::remove_file(&path).unwrap();
+    let err = fails(
+        &[],
+        &[
+            ("OXICACHE_TOKEN", "t"),
+            ("OXICACHE_CAPACITY", "1M"),
+            ("OXICACHE_WAL", path.to_str().unwrap()),
+            ("OXICACHE_WAL_SIZE", "2M"),
+        ],
+    );
+    assert!(err.contains("three times"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

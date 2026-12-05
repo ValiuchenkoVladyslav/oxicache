@@ -4,6 +4,7 @@ pub mod http;
 pub mod metrics;
 pub mod tcp;
 pub mod tls;
+pub mod wal;
 
 pub use cache::{Cache, Stats};
 pub use error::{Error, Result};

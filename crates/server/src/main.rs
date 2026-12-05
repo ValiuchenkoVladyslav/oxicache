@@ -10,6 +10,10 @@
 //! OXICACHE_MAX_CONNS     most open connections, TCP and HTTP together (default 10000)
 //! OXICACHE_TLS_CERT      PEM file with the certificate chain and private key; set = both
 //!                        listeners speak TLS (default: unset, plain TCP and HTTP)
+//! OXICACHE_WAL           path of the write-ahead log file; set = every write is durable
+//!                        before it is acknowledged, and a restart replays it (default: unset)
+//! OXICACHE_WAL_SIZE      size of the log file when it is created (default 4 x capacity,
+//!                        at least 3 x)
 //! ```
 //!
 //! A missing token or an unparseable value fails startup like a bind error
@@ -38,20 +42,32 @@ struct Config {
     idle_timeout: NonZeroU64,
     max_conns: NonZeroUsize,
     tls_cert: Option<PathBuf>,
+    wal: Option<oxicache_server::wal::Config>,
 }
 
 impl Config {
     fn from_env() -> Result<Self> {
+        let capacity: NonZeroUsize = Self::env(
+            "OXICACHE_CAPACITY",
+            Some(DEFAULT_CAPACITY),
+            Self::parse_size,
+        )?;
+        let wal = match Self::env_opt("OXICACHE_WAL", Self::parse_path)? {
+            Some(path) => {
+                let default = (capacity.get() as u64).saturating_mul(4).to_string();
+                let size = Self::env("OXICACHE_WAL_SIZE", Some(&default), |s| {
+                    Ok(Self::parse_size(s)?.get() as u64)
+                })?;
+                Some(oxicache_server::wal::Config { path, size })
+            }
+            None => None,
+        };
         Ok(Self {
             tcp_addr: Self::env("OXICACHE_TCP_ADDR", Some(DEFAULT_TCP_ADDR), |s| {
                 Ok(s.parse()?)
             })?,
             http_addr: Self::env_opt("OXICACHE_HTTP_ADDR", |s| Ok(s.parse()?))?,
-            capacity: Self::env(
-                "OXICACHE_CAPACITY",
-                Some(DEFAULT_CAPACITY),
-                Self::parse_size,
-            )?,
+            capacity,
             token: Self::env("OXICACHE_TOKEN", None, Self::parse_token)?,
             idle_timeout: Self::env(
                 "OXICACHE_IDLE_TIMEOUT",
@@ -63,12 +79,8 @@ impl Config {
                 Some(&oxicache_server::DEFAULT_MAX_CONNECTIONS.to_string()),
                 |s| Ok(s.parse()?),
             )?,
-            tls_cert: Self::env_opt("OXICACHE_TLS_CERT", |s| {
-                if s.is_empty() {
-                    return Err("must be a path".into());
-                }
-                Ok(PathBuf::from(s))
-            })?,
+            tls_cert: Self::env_opt("OXICACHE_TLS_CERT", Self::parse_path)?,
+            wal,
         })
     }
 
@@ -93,6 +105,13 @@ impl Config {
                 Err(e)
             }
         })
+    }
+
+    fn parse_path(s: &str) -> Result<PathBuf> {
+        if s.is_empty() {
+            return Err("must be a path".into());
+        }
+        Ok(PathBuf::from(s))
     }
 
     fn parse_token(s: &str) -> Result<String> {
@@ -133,7 +152,23 @@ async fn main() -> Result<()> {
 
     // One shard per CPU, so writers on different cores rarely share a lock.
     let shards = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
-    let cache = Arc::new(Cache::new(args.capacity, shards));
+    let cache = match &args.wal {
+        Some(wal) => {
+            let started = std::time::Instant::now();
+            let (cache, recovered) = Cache::with_wal(args.capacity, shards, wal)
+                .map_err(|e| format!("OXICACHE_WAL {}: {e}", wal.path.display()))?;
+            info!(
+                path = %wal.path.display(),
+                records = recovered.records,
+                bytes = recovered.bytes,
+                items = cache.len(),
+                ms = started.elapsed().as_millis() as u64,
+                "write-ahead log replayed"
+            );
+            cache
+        }
+        None => Arc::new(Cache::new(args.capacity, shards)),
+    };
     // One `Options` for both listeners, so they share one connection budget.
     let opts = Options::new(args.token)
         .idle_timeout(Some(Duration::from_secs(args.idle_timeout.get())))
@@ -159,6 +194,7 @@ async fn main() -> Result<()> {
         idle_timeout = args.idle_timeout,
         max_conns = args.max_conns,
         tls = args.tls_cert.as_ref().map(|p| p.display().to_string()),
+        wal = args.wal.as_ref().map(|w| w.path.display().to_string()),
         "cache ready"
     );
 
