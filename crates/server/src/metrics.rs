@@ -122,6 +122,18 @@ impl Metrics {
                 st.bytes.load(Relaxed),
             );
             metric(
+                "oxicache_wal_padding_bytes_total",
+                "counter",
+                "Zero bytes that end overlapping commits on a block boundary",
+                st.padding.load(Relaxed),
+            );
+            metric(
+                "oxicache_wal_window",
+                "gauge",
+                "Commits the log currently lets be in flight at once, adapted to the device",
+                st.window.load(Relaxed),
+            );
+            metric(
                 "oxicache_wal_checkpoints_total",
                 "counter",
                 "Checkpoints that re-logged the cache and freed log space",

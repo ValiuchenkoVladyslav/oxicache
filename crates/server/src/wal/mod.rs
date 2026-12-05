@@ -11,13 +11,18 @@
 //! file needs. Writes are whole, aligned 4 KiB blocks with `O_DIRECT` where
 //! the file system supports it.
 //!
-//! **Group commit.** Writers append encoded records to an in-memory buffer
-//! under a mutex and return; one flusher thread takes everything appended
-//! since its last write, writes it with one `pwrite` and publishes the new
-//! durable LSN. Writes that arrive while a write is in flight go out
-//! together in the next one, so the commit rate adapts to the device's sync
-//! latency. A connection answers its pipelined requests only once the log
-//! is durable past the last write among them ([`Wal::wait_durable`]).
+//! **Group commit.** Writers encode their records into one of several
+//! striped in-memory buffers (one per cache shard) and return; the only
+//! state they share is an atomic counter handing out LSNs, so appending
+//! scales with the writer threads. One flusher thread seals everything
+//! appended since its last commit, writes it as one write and publishes the
+//! new durable LSN once it and every earlier commit are done. Writes go
+//! through `io_uring` where the kernel allows it and through a pool of
+//! threads calling `pwrite` otherwise (some container runtimes forbid
+//! `io_uring`). More than one commit can be in flight; how many adapts to
+//! the device with no fixed limit (see `flush`). A connection answers its
+//! pipelined requests only once the log is durable past the last write
+//! among them ([`Wal::wait_durable`]).
 //!
 //! **Tail block.** A commit rarely ends on a block boundary. The next commit
 //! starts by rewriting that partial block with its committed prefix
@@ -31,9 +36,11 @@
 //! every live entry, waits for those records to be durable, then moves
 //! `start` past everything older, which frees that space for reuse. Writers
 //! reserve their records' space before they touch the cache. When the ring
-//! is full they wait for a checkpoint, and the checkpoint always has a
-//! reserve the size of the cache's capacity for itself, so it never waits on
-//! them.
+//! is full they wait for a checkpoint. Writers stop two cache capacities
+//! short of the end: one for a checkpoint in progress, which so never waits
+//! on them, and one for the checkpoint after a restart, whose replay may
+//! leave the ring that full. Hence the log must be at least four times the
+//! cache's capacity.
 //!
 //! Records are logged under the owning shard's lock, so for any key the log
 //! order is the order the cache applied its writes in, and replaying any
@@ -44,6 +51,8 @@
 //! write and cannot take it back, and after a failed sync it is unknown what
 //! reached the device.
 
+mod aio;
+mod flush;
 mod format;
 
 use std::cell::Cell;
@@ -51,7 +60,8 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
 use tracing::{error, info, warn};
@@ -77,6 +87,22 @@ pub struct Config {
     /// Size of the file created when none exists. An existing file keeps
     /// its own size.
     pub size: u64,
+    /// Fewest commits the flusher lets be in flight, for tests that need
+    /// overlapping commits regardless of how the device behaves.
+    pub(crate) min_window: usize,
+    /// Write through the thread pool even where io_uring works.
+    pub(crate) pool: bool,
+}
+
+impl Config {
+    pub fn new(path: impl Into<PathBuf>, size: u64) -> Self {
+        Self {
+            path: path.into(),
+            size,
+            min_window: 1,
+            pool: false,
+        }
+    }
 }
 
 /// What [`Wal::open`] found in an existing log.
@@ -89,11 +115,15 @@ pub struct Recovered {
 /// Running totals, for metrics.
 #[derive(Default)]
 pub struct WalStats {
-    /// Group commits: one `pwrite` (two when it wraps the ring) each.
+    /// Group commits: one write each (two when it wraps the ring).
     pub commits: AtomicU64,
     /// Record bytes made durable.
     pub bytes: AtomicU64,
+    /// Zero bytes that end overlapping commits on a block boundary.
+    pub padding: AtomicU64,
     pub checkpoints: AtomicU64,
+    /// Commits the flusher currently lets be in flight at once.
+    pub window: AtomicU64,
 }
 
 pub struct Wal {
@@ -102,6 +132,10 @@ pub struct Wal {
     checkpointer: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
+/// A stripe's buffer of encoded records, on its own cache lines.
+#[repr(align(128))]
+struct Stripe(Mutex<Vec<u8>>);
+
 struct Shared {
     file: File,
     data_size: u64,
@@ -109,12 +143,25 @@ struct Shared {
     /// Bytes kept free for a checkpoint's records: the cache's capacity,
     /// which bounds the live entries a checkpoint re-logs.
     reserve: u64,
-    log: Mutex<Log>,
-    /// Flusher waits here for records.
-    work: Condvar,
-    /// Writers wait here for space.
+    /// LSN of the next record. Writers take theirs from it under their
+    /// stripe's lock; the flusher may round it up to a block boundary.
+    next: AtomicU64,
+    /// `next` plus space reserved and not yet appended.
+    claimed: AtomicU64,
+    /// First LSN still needed; the superblock's `start`.
+    start: AtomicU64,
+    stripes: Box<[Stripe]>,
+    /// When the first record after the last seal was appended, in
+    /// nanoseconds after `t0` (never 0), or 0 for none yet.
+    first_append: AtomicU64,
+    t0: Instant,
+    wake: aio::Wake,
+    shutdown: AtomicBool,
+    /// Writers wait here when the log is full.
+    space_lock: Mutex<()>,
     space: Condvar,
     /// The checkpoint thread waits here until the log is long enough.
+    due_lock: Mutex<()>,
     due: Condvar,
     durable: AtomicU64,
     durable_tx: tokio::sync::watch::Sender<u64>,
@@ -122,18 +169,6 @@ struct Shared {
     durable_cv: Condvar,
     superblock: Mutex<Superblock>,
     stats: WalStats,
-}
-
-struct Log {
-    /// LSN of the next record.
-    next: u64,
-    /// `next` plus space reserved by writers that have not appended yet.
-    claimed: u64,
-    /// First LSN still needed; the superblock's `start`.
-    start: u64,
-    /// Encoded records not yet handed to the flusher.
-    pending: Vec<u8>,
-    shutdown: bool,
 }
 
 thread_local! {
@@ -147,14 +182,20 @@ pub fn take_last() -> u64 {
     LAST.with(|l| l.replace(0))
 }
 
+/// How long a writer waiting for log space sleeps between checks.
+const SPACE_POLL: Duration = Duration::from_millis(1);
+
 impl Wal {
     /// Open the log at `config.path`, creating and zero-filling it if it
     /// does not exist, and hand every record in it to `apply`, oldest first.
     /// `reserve` is the cache's capacity in bytes; the log must hold at
-    /// least three times that.
+    /// least four times that. Appends name one of `stripes` buffers; each
+    /// should have one writer at a time (a cache shard), so that appending
+    /// never contends.
     pub fn open(
         config: &Config,
         reserve: u64,
+        stripes: usize,
         apply: impl FnMut(Record<'_>),
     ) -> io::Result<(Self, Recovered)> {
         if !config.path.exists() {
@@ -178,12 +219,12 @@ impl Wal {
                 "the log file exists with a different size than configured; using it as it is (delete it to resize)"
             );
         }
-        let min = 3 * reserve + BLOCK as u64;
+        let min = 4 * reserve + 2 * BLOCK as u64;
         if sb.data_size < min {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
-                    "{}: the log holds {} bytes but needs at least {min} (three times the capacity)",
+                    "{}: the log holds {} bytes but needs at least {min} (four times the capacity)",
                     config.path.display(),
                     sb.data_size
                 ),
@@ -191,7 +232,9 @@ impl Wal {
         }
 
         let (end, recovered) = replay(&file, &sb, apply)?;
-        if end - sb.start > sb.data_size - BLOCK as u64 - reserve {
+        // A run keeps the log short enough for this (see `writer_limit`);
+        // more means the capacity grew since.
+        if end - sb.start > sb.data_size - 2 * BLOCK as u64 - reserve {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
@@ -214,6 +257,9 @@ impl Wal {
         };
         write_superblock(&file, &sb)?;
         let tail = read_tail(&file, sb.data_size, end)?;
+        let (io, wake, backend) = aio::Io::new(&file, config.pool)?;
+        let min_window = config.min_window.max(1);
+        info!(path = %config.path.display(), writes = backend, "write-ahead log open");
 
         let (durable_tx, _) = tokio::sync::watch::channel(end);
         let shared = Arc::new(Shared {
@@ -221,15 +267,19 @@ impl Wal {
             data_size: sb.data_size,
             epoch,
             reserve,
-            log: Mutex::new(Log {
-                next: end,
-                claimed: end,
-                start: sb.start,
-                pending: Vec::new(),
-                shutdown: false,
-            }),
-            work: Condvar::new(),
+            next: AtomicU64::new(end),
+            claimed: AtomicU64::new(end),
+            start: AtomicU64::new(sb.start),
+            stripes: (0..stripes.max(1))
+                .map(|_| Stripe(Mutex::new(Vec::new())))
+                .collect(),
+            first_append: AtomicU64::new(0),
+            t0: Instant::now(),
+            wake,
+            shutdown: AtomicBool::new(false),
+            space_lock: Mutex::new(()),
             space: Condvar::new(),
+            due_lock: Mutex::new(()),
             due: Condvar::new(),
             durable: AtomicU64::new(end),
             durable_tx,
@@ -238,11 +288,12 @@ impl Wal {
             superblock: Mutex::new(sb),
             stats: WalStats::default(),
         });
+        shared.stats.window.store(1, Ordering::Relaxed);
         let flusher = {
             let shared = shared.clone();
             std::thread::Builder::new()
                 .name("oxicache-wal".into())
-                .spawn(move || shared.flush_loop(tail, end))?
+                .spawn(move || flush::Flusher::new(&shared, io, tail, end, min_window).run())?
         };
         Ok((
             Self {
@@ -259,20 +310,23 @@ impl Wal {
     /// taking any shard lock, and followed by appends of exactly that size.
     pub fn reserve(&self, bytes: u64) {
         let s = &*self.shared;
-        let mut log = s.log.lock();
-        while log.claimed + bytes > s.limit(&log) && !log.shutdown {
-            s.due.notify_one();
-            s.space.wait(&mut log);
+        if !s.try_claim(bytes, s.writer_limit()) {
+            s.request_checkpoint();
+            let mut g = s.space_lock.lock();
+            while !s.try_claim(bytes, s.writer_limit()) && !s.shutdown.load(Ordering::Relaxed) {
+                s.space.wait_for(&mut g, SPACE_POLL);
+            }
         }
-        log.claimed += bytes;
-        if log.claimed - log.start >= s.trigger() {
-            s.due.notify_one();
+        if s.claimed.load(Ordering::Relaxed) - s.start.load(Ordering::Relaxed) >= s.trigger() {
+            s.request_checkpoint();
         }
     }
 
-    /// Append one record into space already reserved.
-    pub fn append(&self, rec: Record<'_>) {
-        let end = self.shared.append(rec);
+    /// Append one record into space already reserved, to `stripe`'s buffer.
+    /// Call under the lock that orders writes to the record's key.
+    #[inline]
+    pub fn append(&self, stripe: usize, rec: Record<'_>) {
+        let end = self.shared.append(stripe, rec);
         LAST.with(|l| l.set(end));
     }
 
@@ -297,8 +351,10 @@ impl Wal {
     /// Bytes of the ring in use, from the replay start to the end of the
     /// log.
     pub fn used_bytes(&self) -> u64 {
-        let log = self.shared.log.lock();
-        log.next - log.start
+        let s = &self.shared;
+        s.next
+            .load(Ordering::Relaxed)
+            .saturating_sub(s.start.load(Ordering::Relaxed))
     }
 
     pub fn size(&self) -> u64 {
@@ -335,11 +391,12 @@ impl Wal {
 
 impl Drop for Wal {
     fn drop(&mut self) {
-        self.shared.log.lock().shutdown = true;
-        self.shared.work.notify_all();
-        self.shared.space.notify_all();
-        self.shared.due.notify_all();
-        self.shared.durable_cv.notify_all();
+        let s = &self.shared;
+        s.shutdown.store(true, Ordering::SeqCst);
+        s.wake.notify();
+        s.space.notify_all();
+        s.due.notify_all();
+        s.durable_cv.notify_all();
         if let Some(t) = self.flusher.take() {
             let _ = t.join();
         }
@@ -365,35 +422,29 @@ impl Checkpoint<'_> {
     /// so a checkpoint cannot run out unless that accounting is broken. If
     /// it is, stopping beats blocking every writer forever.
     pub fn claim(&self, bytes: u64) {
-        let s = self.shared;
-        let mut log = s.log.lock();
-        if log.claimed + bytes > log.start + s.data_size - BLOCK as u64 {
-            drop(log);
+        if !self.shared.claim_hard(bytes) {
             fatal(
                 "a checkpoint",
                 &io::Error::other("the checkpoint outgrew the log's reserve"),
             );
         }
-        log.claimed += bytes;
     }
 
     /// Return claimed space that went unused because its entry was gone by
     /// the time the shard was locked.
     pub fn unclaim(&self, bytes: u64) {
-        if bytes > 0 {
-            self.shared.log.lock().claimed -= bytes;
-        }
+        self.shared.unclaim(bytes);
     }
 
     /// Re-log one live entry into claimed space; called under its shard's
     /// lock.
-    pub fn append(&self, key: &[u8], value: &[u8]) {
-        self.shared.append(Record::Set(key, value));
+    pub fn append(&self, stripe: usize, key: &[u8], value: &[u8]) {
+        self.shared.append(stripe, Record::Set(key, value));
     }
 
     /// Wait for the flusher if the checkpoint has run far ahead of it.
     pub fn pace(&self) {
-        let next = self.shared.log.lock().next;
+        let next = self.shared.next.load(Ordering::Relaxed);
         if next - self.shared.durable.load(Ordering::Acquire) > DUMP_AHEAD {
             self.shared.wait_durable_blocking(next - DUMP_AHEAD / 2);
         }
@@ -405,55 +456,117 @@ impl Checkpoint<'_> {
 
 impl Shared {
     /// Encode `rec` at the end of the log; returns the LSN after it.
-    fn append(&self, rec: Record<'_>) -> u64 {
-        let mut log = self.log.lock();
-        let lsn = log.next;
-        let wake = log.pending.is_empty();
-        rec.encode(lsn, self.epoch, &mut log.pending);
-        log.next += rec.size();
-        debug_assert!(log.next <= log.claimed, "append without a reservation");
-        let end = log.next;
-        drop(log);
-        // The flusher only sleeps with nothing pending.
-        if wake {
-            self.work.notify_one();
+    #[inline]
+    fn append(&self, stripe: usize, rec: Record<'_>) -> u64 {
+        let size = rec.size();
+        let mut buf = self.stripes[stripe % self.stripes.len()].0.lock();
+        // Taken under the stripe's lock: once the flusher has read `next`
+        // and then held every stripe's lock, each record below it is whole.
+        let lsn = self.next.fetch_add(size, Ordering::SeqCst);
+        debug_assert!(
+            lsn + size <= self.claimed.load(Ordering::Relaxed),
+            "append without a reservation"
+        );
+        rec.encode(lsn, self.epoch, &mut buf);
+        drop(buf);
+        // Only the first writer after a seal reads the clock.
+        if self.first_append.load(Ordering::Relaxed) == 0 {
+            let now = self.t0.elapsed().as_nanos() as u64 | 1;
+            let _ =
+                self.first_append
+                    .compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
         }
-        end
+        self.wake.poke();
+        lsn + size
     }
 
-    /// Highest `claimed` writers may reach: the ring less one block (the
-    /// flusher pads the last block it writes with zeros) and the
-    /// checkpoint's reserve.
-    fn limit(&self, log: &Log) -> u64 {
-        log.start + self.data_size - BLOCK as u64 - self.reserve
+    /// The highest LSN any byte may reach: a ring's length after the block
+    /// holding `start`, less the block the flusher may pad into.
+    fn hard_limit(&self) -> u64 {
+        let start = self.start.load(Ordering::Acquire);
+        start - start % BLOCK as u64 + self.data_size - BLOCK as u64
     }
 
-    /// Log length at which a checkpoint starts: early enough that the
-    /// checkpoint's own records still fit under writers' limit afterwards.
+    /// Writers' limit: the hard limit less room for two checkpoints' worth
+    /// of records. One is for the checkpoint running now. The other is for
+    /// the first checkpoint after a restart, should the process stop while
+    /// this one runs: replay then starts from the old start, and the next
+    /// checkpoint needs room on top of a log that already holds the cut-off
+    /// one's records.
+    fn writer_limit(&self) -> u64 {
+        self.hard_limit() - 2 * self.reserve
+    }
+
+    /// Add `bytes` to `claimed` if that stays within `limit`.
+    fn try_claim(&self, bytes: u64, limit: u64) -> bool {
+        let mut c = self.claimed.load(Ordering::Relaxed);
+        loop {
+            if c + bytes > limit {
+                return false;
+            }
+            match self.claimed.compare_exchange_weak(
+                c,
+                c + bytes,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(now) => c = now,
+            }
+        }
+    }
+
+    /// Claim against the hard limit: for the checkpoint and the flusher's
+    /// padding, which may use the writers' reserve.
+    fn claim_hard(&self, bytes: u64) -> bool {
+        self.try_claim(bytes, self.hard_limit())
+    }
+
+    fn unclaim(&self, bytes: u64) {
+        if bytes > 0 {
+            self.claimed.fetch_sub(bytes, Ordering::AcqRel);
+            self.space.notify_all();
+        }
+    }
+
+    /// Log length at which a checkpoint starts: a capacity's worth of
+    /// writes before writers would have to wait for one, so they rarely do.
     fn trigger(&self) -> u64 {
-        self.data_size - BLOCK as u64 - 2 * self.reserve
+        self.data_size - 2 * BLOCK as u64 - 3 * self.reserve
+    }
+
+    fn request_checkpoint(&self) {
+        self.due.notify_one();
     }
 
     fn wait_due(&self) -> bool {
-        let mut log = self.log.lock();
+        let mut g = self.due_lock.lock();
         loop {
-            if log.shutdown {
+            if self.shutdown.load(Ordering::SeqCst) {
                 return false;
             }
-            if log.claimed - log.start >= self.trigger() {
+            let used = self.claimed.load(Ordering::Relaxed) - self.start.load(Ordering::Relaxed);
+            if used >= self.trigger() {
                 return true;
             }
-            self.due.wait(&mut log);
+            // Timed, so a request that lands between the check and the wait
+            // is late by one period at most.
+            self.due.wait_for(&mut g, Duration::from_millis(100));
         }
     }
 
     fn checkpoint(&self, mut dump: impl FnMut(&Checkpoint<'_>) -> bool) -> bool {
-        let start = self.log.lock().next;
+        // `next` is always the end of a record or of padding: a place
+        // replay can start.
+        let start = self.next.load(Ordering::SeqCst);
         if !dump(&Checkpoint { shared: self }) {
             return false;
         }
-        let end = self.log.lock().next;
+        let end = self.next.load(Ordering::SeqCst);
         self.wait_durable_blocking(end);
+        if self.shutdown.load(Ordering::SeqCst) {
+            return false;
+        }
         let sb = {
             let mut sb = self.superblock.lock();
             *sb = Superblock {
@@ -466,71 +579,34 @@ impl Shared {
         if let Err(e) = write_superblock(&self.file, &sb) {
             fatal("writing the log superblock", &e);
         }
-        self.log.lock().start = start;
+        self.start.store(start, Ordering::Release);
         self.space.notify_all();
         self.stats.checkpoints.fetch_add(1, Ordering::Relaxed);
         true
     }
 
-    fn wait_durable_blocking(&self, lsn: u64) {
-        let mut g = self.durable_lock.lock();
-        while self.durable.load(Ordering::Acquire) < lsn {
-            if self.log.lock().shutdown {
-                return;
-            }
-            self.durable_cv.wait(&mut g);
+    /// When the first record since the last call was appended.
+    fn take_first_append(&self) -> Option<Instant> {
+        match self.first_append.swap(0, Ordering::Relaxed) {
+            0 => None,
+            n => Some(self.t0 + Duration::from_nanos(n)),
         }
     }
 
-    /// The flusher: write whatever is pending, publish it as durable,
-    /// repeat. `tail` holds the bytes of the partial block before
-    /// `flushed`, which every write starts by rewriting.
-    fn flush_loop(&self, mut tail: Vec<u8>, mut flushed: u64) {
-        let mut batch = Vec::new();
-        let mut buf = Aligned::default();
-        loop {
-            {
-                let mut log = self.log.lock();
-                while log.pending.is_empty() {
-                    if log.shutdown {
-                        return;
-                    }
-                    self.work.wait(&mut log);
-                }
-                std::mem::swap(&mut batch, &mut log.pending);
-            }
-            debug_assert_eq!(tail.len() as u64, flushed % BLOCK as u64);
-            let first = flushed - tail.len() as u64;
-            let len = tail.len() + batch.len();
-            let padded = len.next_multiple_of(BLOCK);
-            buf.reserve(padded);
-            let b = &mut buf.as_mut()[..padded];
-            b[..tail.len()].copy_from_slice(&tail);
-            b[tail.len()..len].copy_from_slice(&batch);
-            b[len..].fill(0);
-            if let Err(e) = write_ring(&self.file, self.data_size, first, b) {
-                fatal("writing the log", &e);
-            }
-            flushed += batch.len() as u64;
-            tail.clear();
-            tail.extend_from_slice(&b[len - (flushed % BLOCK as u64) as usize..len]);
-            self.stats.commits.fetch_add(1, Ordering::Relaxed);
-            self.stats
-                .bytes
-                .fetch_add(batch.len() as u64, Ordering::Relaxed);
-            if batch.capacity() > KEEP_BUFFER {
-                batch = Vec::new();
-            } else {
-                batch.clear();
-            }
-            if padded > KEEP_BUFFER {
-                buf = Aligned::default();
-            }
+    fn publish_durable(&self, lsn: u64) {
+        self.durable.store(lsn, Ordering::Release);
+        self.durable_tx.send_replace(lsn);
+        let _g = self.durable_lock.lock();
+        self.durable_cv.notify_all();
+    }
 
-            self.durable.store(flushed, Ordering::Release);
-            self.durable_tx.send_replace(flushed);
-            let _g = self.durable_lock.lock();
-            self.durable_cv.notify_all();
+    fn wait_durable_blocking(&self, lsn: u64) {
+        let mut g = self.durable_lock.lock();
+        while self.durable.load(Ordering::Acquire) < lsn {
+            if self.shutdown.load(Ordering::SeqCst) {
+                return;
+            }
+            self.durable_cv.wait_for(&mut g, Duration::from_millis(100));
         }
     }
 }
@@ -706,18 +782,6 @@ fn write_superblock(file: &File, sb: &Superblock) -> io::Result<()> {
     write_at(file, b.as_mut(), sb.slot())
 }
 
-/// Write `b` (whole blocks) at ring position `lsn`, in two pieces if it
-/// wraps past the end of the data area.
-fn write_ring(file: &File, data_size: u64, lsn: u64, b: &[u8]) -> io::Result<()> {
-    let pos = lsn % data_size;
-    let first = (b.len() as u64).min(data_size - pos) as usize;
-    write_at(file, &b[..first], DATA_OFFSET + pos)?;
-    if first < b.len() {
-        write_at(file, &b[first..], DATA_OFFSET)?;
-    }
-    Ok(())
-}
-
 fn read_ring(file: &File, data_size: u64, lsn: u64, b: &mut [u8]) -> io::Result<()> {
     let pos = lsn % data_size;
     let first = (b.len() as u64).min(data_size - pos) as usize;
@@ -768,32 +832,50 @@ fn replay(
         Ok(())
     };
 
+    // A record that is not valid where one could start ends the log if it
+    // is on a block boundary. Mid-block, it may be the zeros that end an
+    // overlapping commit on a block boundary (see `flush`), so the log may
+    // go on at the next block. It may also be a commit that was torn and
+    // never acknowledged, followed by commits that finished, also never
+    // acknowledged (a write is acknowledged only once everything before it
+    // is durable); replaying those is harmless, as each is newer than
+    // every acknowledged write to its key.
     let mut pos = sb.start;
+    let mut end = pos;
     let mut epoch = 0;
     let mut recovered = Recovered::default();
-    loop {
-        if pos + HEADER as u64 - sb.start > max {
-            break;
-        }
+    while pos + HEADER as u64 - sb.start <= max {
         let mut raw = [0; HEADER];
         read(pos, &mut raw)?;
         let h = Header::parse(&raw);
         let size = HEADER as u64 + h.len as u64;
-        if h.lsn != pos || h.epoch < epoch || h.epoch > sb.epoch || pos + size - sb.start > max {
-            break;
-        }
-        payload.resize(h.len as usize, 0);
-        read(pos + HEADER as u64, &mut payload)?;
-        let Some(rec) = h.decode(&raw, &payload) else {
-            break;
+        // Records of an earlier lap name an LSN `data_size` lower; a crashed
+        // run's leftovers an epoch lower than records written after them.
+        let rec = if h.lsn == pos
+            && (epoch..=sb.epoch).contains(&h.epoch)
+            && pos + size - sb.start <= max
+        {
+            payload.resize(h.len as usize, 0);
+            read(pos + HEADER as u64, &mut payload)?;
+            h.decode(&raw, &payload)
+        } else {
+            None
+        };
+        let Some(rec) = rec else {
+            if pos.is_multiple_of(BLOCK as u64) {
+                break;
+            }
+            pos = pos.next_multiple_of(BLOCK as u64);
+            continue;
         };
         apply(rec);
         epoch = h.epoch;
         pos += size;
+        end = pos;
         recovered.records += 1;
         recovered.bytes += size;
     }
-    Ok((pos, recovered))
+    Ok((end, recovered))
 }
 
 #[cfg(test)]

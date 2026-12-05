@@ -745,6 +745,9 @@ pub struct Shard {
     index: Index,
     q: Mutex<Queues>,
     capacity: usize,
+    /// This shard's log stripe: its records go to their own buffer, which
+    /// only this shard's writers (one at a time, under `q`) append to.
+    stripe: usize,
     /// Logical clock: one tick per write, the unit of every age.
     clock: AtomicU32,
     pub(super) stats: ShardStats,
@@ -752,7 +755,7 @@ pub struct Shard {
 
 impl Shard {
     /// `capacity` is the byte budget of live entries.
-    pub fn new(capacity: usize) -> Self {
+    pub fn new(capacity: usize, stripe: usize) -> Self {
         Self {
             index: Index::new(),
             q: Mutex::new(Queues {
@@ -764,6 +767,7 @@ impl Shard {
                 released: Retired::default(),
             }),
             capacity,
+            stripe,
             clock: AtomicU32::new(0),
             stats: ShardStats::default(),
         }
@@ -827,7 +831,7 @@ impl Shard {
 
         let mut q = self.q.lock();
         if let Some(wal) = wal {
-            wal.append(Record::Set(key, value));
+            wal.append(self.stripe, Record::Set(key, value));
         }
         let now = self.clock.load(Relaxed).wrapping_add(1);
         self.clock.store(now, Relaxed);
@@ -878,7 +882,7 @@ impl Shard {
     pub fn del(&self, hash: u64, key: &[u8], guard: &Guard, wal: Option<&Wal>) -> Option<Retired> {
         let mut q = self.q.lock();
         if let Some(wal) = wal {
-            wal.append(Record::Del(key));
+            wal.append(self.stripe, Record::Del(key));
         }
         let e = self.index.remove(&mut q.w, hash, key, guard)?;
         q.unlink(e, guard);
@@ -912,7 +916,7 @@ impl Shard {
                 let _q = self.q.lock();
                 for e in chunk {
                     if e.live() {
-                        ck.append(e.key(), e.value());
+                        ck.append(self.stripe, e.key(), e.value());
                     } else {
                         unused += size(e);
                     }
@@ -976,7 +980,7 @@ mod tests {
     use crossbeam_epoch as epoch;
 
     fn shard(cap: usize) -> Shard {
-        Shard::new(cap)
+        Shard::new(cap, 0)
     }
 
     fn h(k: &[u8]) -> u64 {

@@ -55,7 +55,7 @@ impl Cache {
         assert!(n <= 1 << 16, "at most 65536 shards");
         let per = capacity.get() / n;
         Self {
-            shards: (0..n).map(|_| Shard::new(per)).collect(),
+            shards: (0..n).map(|i| Shard::new(per, i)).collect(),
             shift: 64 - n.trailing_zeros(),
             hasher: rapidhash::fast::RandomState::default(),
             capacity: capacity.get(),
@@ -72,12 +72,18 @@ impl Cache {
         config: &wal::Config,
     ) -> std::io::Result<(Arc<Self>, Recovered)> {
         let mut cache = Self::new(capacity, shards);
-        let (log, recovered) = Wal::open(config, capacity.get() as u64, |r| match r {
-            // An entry that no longer fits (a smaller capacity than when it
-            // was written) is skipped, as it would be refused now.
-            Record::Set(k, v) => drop(cache.set(k, v)),
-            Record::Del(k) => drop(cache.del(k)),
-        })?;
+        let (log, recovered) =
+            Wal::open(
+                config,
+                capacity.get() as u64,
+                cache.shards.len(),
+                |r| match r {
+                    // An entry that no longer fits (a smaller capacity than when it
+                    // was written) is skipped, as it would be refused now.
+                    Record::Set(k, v) => drop(cache.set(k, v)),
+                    Record::Del(k) => drop(cache.del(k)),
+                },
+            )?;
         // Replay is not traffic.
         for shard in &cache.shards {
             shard.stats.reset();

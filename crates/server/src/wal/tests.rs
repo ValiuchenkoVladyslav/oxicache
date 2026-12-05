@@ -24,10 +24,7 @@ impl TempLog {
     }
 
     fn config(&self, size: u64) -> Config {
-        Config {
-            path: self.0.clone(),
-            size,
-        }
+        Config::new(&self.0, size)
     }
 }
 
@@ -53,18 +50,18 @@ fn own(r: Record<'_>) -> Op {
 /// Open the raw log and collect what it replays.
 fn open(cfg: &Config, reserve: u64) -> (Wal, Vec<Op>) {
     let mut ops = Vec::new();
-    let (wal, rec) = Wal::open(cfg, reserve, |r| ops.push(own(r))).unwrap();
+    let (wal, rec) = Wal::open(cfg, reserve, 1, |r| ops.push(own(r))).unwrap();
     assert_eq!(rec.records, ops.len() as u64);
     (wal, ops)
 }
 
 fn log(wal: &Wal, r: Record<'_>) {
     wal.reserve(r.size());
-    wal.append(r);
+    wal.append(0, r);
 }
 
 const RESERVE: u64 = 16 << 10;
-const SIZE: u64 = DATA_OFFSET + 4 * RESERVE + BLOCK as u64;
+const SIZE: u64 = DATA_OFFSET + 5 * RESERVE + 2 * BLOCK as u64;
 
 #[test]
 fn creates_replays_and_appends() {
@@ -137,11 +134,19 @@ fn a_torn_record_ends_the_log() {
     );
 }
 
-/// A record a crashed run wrote but never acknowledged, left after the end
+fn forge(t: &TempLog, lsn: u64, epoch: u32, r: Record<'_>, corrupt: bool) {
+    let mut buf = Vec::new();
+    r.encode(lsn, epoch, &mut buf);
+    if corrupt {
+        *buf.last_mut().unwrap() ^= 1;
+    }
+    let f = OpenOptions::new().write(true).open(&t.0).unwrap();
+    std::os::unix::fs::FileExt::write_all_at(&f, &buf, DATA_OFFSET + lsn).unwrap();
+}
+
+/// A record a crashed run wrote but never acknowledged, left beyond the end
 /// of the log, is not replayed once a later run has written up to it, even
-/// though its LSN and CRC are right. Every commit zero-pads the rest of its
-/// last block, so such a record only survives where the later run's write
-/// ended exactly on a block boundary, as forged here.
+/// though its LSN and CRC are right.
 #[test]
 fn a_crashed_runs_leftovers_are_not_replayed() {
     let t = TempLog::new();
@@ -149,21 +154,16 @@ fn a_crashed_runs_leftovers_are_not_replayed() {
     let (wal, _) = open(&cfg, RESERVE); // epoch 1
     log(&wal, Record::Set(b"a", b"1"));
     drop(wal);
-
-    // What epoch 1 might have left at the next block: a complete record,
-    // never acknowledged, after a hole recovery stops at.
-    let a = Record::Set(b"a", b"1").size();
-    let mut buf = Vec::new();
-    Record::Set(b"y", b"stale").encode(BLOCK as u64, 1, &mut buf);
-    let f = OpenOptions::new().write(true).open(&t.0).unwrap();
-    std::os::unix::fs::FileExt::write_all_at(&f, &buf, DATA_OFFSET + BLOCK as u64).unwrap();
-    drop(f);
+    // What epoch 1 might have left: a complete record two blocks on, behind
+    // a block it never wrote. Recovery stops at that block.
+    let b = 2 * BLOCK as u64;
+    forge(&t, b, 1, Record::Set(b"y", b"stale"), false);
 
     let (wal, ops) = open(&cfg, RESERVE); // epoch 2
     assert_eq!(ops, [Op::Set(b"a".into(), b"1".into())]);
-    // Epoch 2 fills the block exactly, so the stale record now directly
-    // follows the end of the log.
-    let fill = vec![9; BLOCK - a as usize - Record::Set(b"z", b"").size() as usize];
+    // Epoch 2 writes exactly up to the stale record.
+    let a = Record::Set(b"a", b"1").size();
+    let fill = vec![9; (b - a) as usize - Record::Set(b"z", b"").size() as usize];
     log(&wal, Record::Set(b"z", &fill));
     drop(wal);
     let (_, ops) = open(&cfg, RESERVE);
@@ -176,12 +176,42 @@ fn a_crashed_runs_leftovers_are_not_replayed() {
     );
 }
 
+/// Mid-block, an invalid record is the zero padding that ends an
+/// overlapping commit (or an unacknowledged torn one), and the log goes on
+/// at the next block; at a block boundary it is the end.
+#[test]
+fn replay_skips_to_the_next_block_only_from_mid_block() {
+    let t = TempLog::new();
+    let cfg = t.config(SIZE);
+    drop(open(&cfg, RESERVE).0); // epoch 1
+    let a = Record::Set(b"a", b"1");
+    forge(&t, 0, 1, a, false);
+    // Torn, then zeros to the block's end.
+    forge(&t, a.size(), 1, Record::Set(b"t", b"torn"), true);
+    let blk = BLOCK as u64;
+    forge(&t, blk, 1, Record::Del(b"b"), false);
+    // An unwritten block, then a record: not reached.
+    forge(&t, 3 * blk, 1, Record::Del(b"c"), false);
+
+    let (wal, ops) = open(&cfg, RESERVE); // epoch 2
+    assert_eq!(
+        ops,
+        [Op::Set(b"a".into(), b"1".into()), Op::Del(b"b".into())]
+    );
+    // The next run carries on after the last record it replayed.
+    log(&wal, Record::Del(b"d"));
+    drop(wal);
+    let (_, ops) = open(&cfg, RESERVE);
+    assert_eq!(ops.len(), 3);
+    assert_eq!(ops[2], Op::Del(b"d".into()));
+}
+
 #[test]
 fn only_one_process_may_open_a_log() {
     let t = TempLog::new();
     let cfg = t.config(SIZE);
     let (wal, _) = open(&cfg, RESERVE);
-    let err = Wal::open(&cfg, RESERVE, |_| {}).err().unwrap();
+    let err = Wal::open(&cfg, RESERVE, 1, |_| {}).err().unwrap();
     assert!(err.to_string().contains("in use"), "{err}");
     drop(wal);
     open(&cfg, RESERVE);
@@ -190,18 +220,27 @@ fn only_one_process_may_open_a_log() {
 #[test]
 fn refuses_a_log_too_small_for_the_capacity_or_not_a_log() {
     let t = TempLog::new();
-    let err = Wal::open(&t.config(SIZE), SIZE, |_| {}).err().unwrap();
-    assert!(err.to_string().contains("three times"), "{err}");
+    let err = Wal::open(&t.config(SIZE), SIZE, 1, |_| {}).err().unwrap();
+    assert!(err.to_string().contains("four times"), "{err}");
     std::fs::write(&t.0, vec![1; 3 * BLOCK]).unwrap();
-    let err = Wal::open(&t.config(SIZE), RESERVE, |_| {}).err().unwrap();
+    let err = Wal::open(&t.config(SIZE), RESERVE, 1, |_| {})
+        .err()
+        .unwrap();
     assert!(err.to_string().contains("superblock"), "{err}");
 }
 
 fn cache(t: &TempLog, capacity: usize, size: u64) -> Arc<Cache> {
+    cache_with(t, capacity, size, 1)
+}
+
+fn cache_with(t: &TempLog, capacity: usize, size: u64, min_window: usize) -> Arc<Cache> {
+    let mut cfg = t.config(size);
+    cfg.min_window = min_window;
+    cfg.pool = POOL.with(|p| p.get());
     Cache::with_wal(
         NonZeroUsize::new(capacity).unwrap(),
         NonZeroUsize::new(2).unwrap(),
-        &t.config(size),
+        &cfg,
     )
     .unwrap()
     .0
@@ -229,7 +268,7 @@ fn close(c: Arc<Cache>) {
 fn checkpoints_keep_a_wrapping_log_replayable() {
     let t = TempLog::new();
     let capacity = 64 << 10;
-    let size = DATA_OFFSET + 3 * capacity as u64 + 2 * BLOCK as u64;
+    let size = DATA_OFFSET + 4 * capacity as u64 + 2 * BLOCK as u64;
     let c = cache(&t, capacity, size);
     let mut last: HashMap<Vec<u8>, Option<Vec<u8>>> = HashMap::new();
     for i in 0..20_000u32 {
@@ -274,7 +313,7 @@ fn checkpoints_keep_a_wrapping_log_replayable() {
 fn checkpoints_carry_untouched_entries_forward() {
     let t = TempLog::new();
     let capacity = 64 << 10;
-    let size = DATA_OFFSET + 3 * capacity as u64 + 2 * BLOCK as u64;
+    let size = DATA_OFFSET + 4 * capacity as u64 + 2 * BLOCK as u64;
     let c = cache(&t, capacity, size);
     for i in 0..100u32 {
         c.set(format!("keep{i}").as_bytes(), &i.to_le_bytes())
@@ -301,7 +340,7 @@ fn checkpoints_carry_untouched_entries_forward() {
 fn concurrent_writers_never_overrun_the_log() {
     let t = TempLog::new();
     let capacity = 64 << 10;
-    let size = DATA_OFFSET + 3 * capacity as u64 + 2 * BLOCK as u64;
+    let size = DATA_OFFSET + 4 * capacity as u64 + 2 * BLOCK as u64;
     let c = cache(&t, capacity, size);
     std::thread::scope(|s| {
         for w in 0..4u8 {
@@ -325,6 +364,75 @@ fn concurrent_writers_never_overrun_the_log() {
             }
         }
     }
+}
+
+/// Many writers with several commits forced in flight at once: commits end
+/// on block boundaries (padding), finish in any order, and the log still
+/// replays every key at its last value, across wraps and checkpoints.
+#[test]
+fn overlapping_commits_replay_like_serial_ones() {
+    overlapping_commits(false);
+}
+
+#[test]
+fn overlapping_commits_replay_like_serial_ones_on_the_thread_pool() {
+    overlapping_commits(true);
+}
+
+thread_local! {
+    static POOL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn overlapping_commits(pool: bool) {
+    POOL.with(|p| p.set(pool));
+    let t = TempLog::new();
+    let capacity = 256 << 10;
+    let size = DATA_OFFSET + 5 * capacity as u64;
+    let c = cache_with(&t, capacity, size, 8);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let last: Vec<Vec<(String, Vec<u8>)>> = std::thread::scope(|s| {
+        let hs: Vec<_> = (0..8u8)
+            .map(|w| {
+                let (c, rt) = (&c, &rt);
+                s.spawn(move || {
+                    let mut mine = HashMap::new();
+                    for i in 0..3_000u32 {
+                        let k = format!("w{w}-{}", i % 50);
+                        let v = vec![w; (i % 97) as usize];
+                        c.set(k.as_bytes(), &v).unwrap();
+                        // Wait for durability like a connection does, so
+                        // commits stay small and many.
+                        if i % 4 == 0 {
+                            let lsn = take_last();
+                            rt.block_on(c.wal().unwrap().wait_durable(lsn));
+                        }
+                        mine.insert(k, v);
+                    }
+                    mine.into_iter().collect()
+                })
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let st = c.wal().unwrap().stats();
+    assert!(
+        st.padding.load(Ordering::Relaxed) > 0,
+        "no commit overlapped"
+    );
+    assert!(st.window.load(Ordering::Relaxed) >= 8);
+    close(c);
+
+    let c = cache(&t, capacity, size);
+    let mut found = 0;
+    for (k, v) in last.iter().flatten() {
+        if let Some(e) = c.get(k.as_bytes()) {
+            assert_eq!(e.value(), v, "key {k}");
+            found += 1;
+        }
+    }
+    assert!(found > 300, "{found}");
 }
 
 #[test]

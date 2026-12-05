@@ -33,7 +33,8 @@ multi-threaded runtime. Optionally durable: a synchronous write-ahead log, repla
 - **Synchronous write-ahead log (optional).** With `OXICACHE_WAL_SIZE` set, every SET and DEL is on
   disk before its reply is sent, and a restart (or a crash) replays the log. The log is one
   file, zero-filled once and then rewritten in place as a ring. A sync write therefore never
-  changes file-system metadata, and concurrent writers share each sync (group commit). See
+  changes file-system metadata. Concurrent writers share each sync (group commit), and
+  appending scales with them: writers share no lock, only an atomic counter. See
   [Durability](#durability).
 - **Prometheus metrics.** `GET /metrics` reports hits/misses, evictions, auth failures, bytes
   and items used against capacity, open connections, and uptime.
@@ -66,7 +67,7 @@ OXICACHE_TOKEN=s3cret OXICACHE_HTTP_ADDR=0.0.0.0:4434 OXICACHE_CAPACITY=1G cargo
 | `OXICACHE_IDLE_TIMEOUT` | `300` | close a connection that sends nothing for this many seconds |
 | `OXICACHE_MAX_CONNS` | `10000` | at most this many open connections, TCP and HTTP together |
 | `OXICACHE_TLS_CERT` | unset (plain) | PEM file with the server's certificate chain and private key; set, both listeners speak TLS |
-| `OXICACHE_WAL_SIZE` | unset (memory only) | size of the write-ahead log, at least 3 × capacity; set, writes are durable before they are acknowledged, and the log is `oxicache.wal` in the working directory |
+| `OXICACHE_WAL_SIZE` | unset (memory only) | size of the write-ahead log, at least 4 × capacity; set, writes are durable before they are acknowledged, and the log is `oxicache.wal` in the working directory |
 
 SIGINT or SIGTERM stops accepting and drains open connections before exit.
 
@@ -77,8 +78,8 @@ already sets it, so only bare-metal deployments need to.
 ### Durability
 
 `OXICACHE_WAL_SIZE=4G` turns on the write-ahead log: a file `oxicache.wal` in the server's
-working directory. It must be at least 3 × `OXICACHE_CAPACITY`; 4 × leaves the checkpoint
-slack. On first start the server creates the file at that size and writes zeros through all
+working directory. It must be at least 4 × `OXICACHE_CAPACITY`; more leaves fewer
+checkpoints per byte written. On first start the server creates the file at that size and writes zeros through all
 of it. That takes a few seconds per GiB. On every later start it
 replays the log into the cache before it listens.
 
@@ -88,10 +89,15 @@ replays the log into the cache before it listens.
   can read a value that is not yet durable, as it can with any write-back cache.
 - **Throughput.** Sync latency bounds a single connection that waits for every reply (one
   write per sync). Concurrency and pipelining amortise the sync: see docs/performance.md,
-  round 20.
+  round 20. Writes go through `io_uring`, or through a small thread pool where it is not
+  available (Docker's default seccomp profile blocks it). More than one sync may be in flight
+  when the device serves overlapping writes faster; the server measures how long writes wait
+  and adjusts how many it overlaps, with no fixed limit, settling at one on devices that gain
+  nothing from it.
 - **Space.** A background checkpoint re-logs the live entries and frees everything older, so the
-  file never grows. The log needs room for the cache's whole capacity besides the records it
-  is accumulating, which is why it must be at least 3 × the capacity. An existing file keeps its
+  file never grows. The log keeps room for two checkpoints of the cache's whole capacity (one
+  running, one after a restart) besides the records it is accumulating, which is why it must
+  be at least 4 × the capacity. An existing file keeps its
   size; to resize it, stop the server and delete the file, which also drops what it held.
 - **Failure.** A failed log write stops the server (fail-stop), since it can no longer tell what
   reached the disk. Only one server can use a log file at a time.
@@ -101,7 +107,8 @@ replays the log into the cache before it listens.
 
 Use a local SSD. The log writes whole 4 KiB blocks with `O_DIRECT | O_DSYNC` where the file
 system supports it, and through the page cache with `O_DSYNC` where it does not (tmpfs).
-`GET /metrics` adds `oxicache_wal_*` counters for commits, bytes, checkpoints and log usage.
+`GET /metrics` adds `oxicache_wal_*` metrics for commits, bytes, block padding from overlapping
+syncs, the current overlap, checkpoints and log usage.
 
 ### Container
 

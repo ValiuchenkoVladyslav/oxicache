@@ -883,3 +883,55 @@ commits in flight at once. That conflicts with rewriting the shared partial tail
 with publishing durability in order, and nothing above shows the flusher to be the
 bottleneck. Revisit with a profile that does.
 
+Superseded by round 21, which adds io_uring, overlapping commits and lock-free appends.
+
+## Round 21: scalable appends and overlapping commits (2026-12-05)
+
+Two changes to the log of round 20.
+
+**Appends.** Writers used to encode records into one buffer under one mutex. Each cache shard
+now has its own buffer, and writers share only an atomic counter that hands out LSNs. A record
+takes its LSN under its stripe's lock, nested in the shard's lock, so per-key order still holds.
+To seal a commit, the flusher reads the end of the log, then takes each stripe's lock once:
+every record below that end is then whole. It swaps the buffers out and copies each record to
+its LSN's offset.
+
+**Overlapping commits, with no fixed limit.** Writes go through io_uring, or through a thread
+pool where seccomp forbids it. Two writes in flight must never share a block: the device may
+finish them in either order. A test with that protection removed lost acknowledged writes in
+2 of 6 runs on this disk. So while more than one commit may be in flight, each commit pads the
+log to a block boundary (`oxicache_wal_padding_bytes_total`). With one commit in flight, the
+tail block is rewritten in place as before.
+
+How many commits may be in flight adapts to what it is for: how long records wait until they
+are durable. Per commit, records wait about `done − (first append + seal) / 2`. The flusher
+averages that, byte-weighted, over epochs of at least 64 completions and 50 ms. It holds a
+window for one epoch, tries one step for the next and keeps whichever served faster. A larger
+window has to win by 3%, since it pads. A failed try upward from one backs off from 1 s to
+60 s. An earlier version modelled latency against window size, and its slowly drifting
+baseline let the window ratchet up to 632 in simulation. Epochs of 32 completions over 5 ms
+were too noisy: on this disk the window wandered between 1 and 3 and cost 15–25% at 16–64
+connections. The simulation tests in `wal/flush.rs` model closed-loop clients (append, wait
+until durable, think) on three kinds of device:
+
+| simulated device, 256 busy clients | settles at | record wait |
+|---|---|---|
+| parallel, 20 µs fixed cost | 4–5 | 25 µs (31.5 µs at a window of 1) |
+| parallel, transfer 20 × the fixed cost | ~20 | 62 µs |
+| serial (latency grows with queue depth) | 1, above 1 for < 1% of the time | |
+
+Same harness as round 20 (1.5 GiB log), two runs each. Throughput is writes per second:
+
+| shape (writes only) | round 20 | striped appends, 1 commit in flight | adaptive window |
+|---|---|---|---|
+| 16 conns | 50–51k | 47–50k | 47–50k |
+| 64 conns | 119–121k | 117–134k | 118–122k |
+| 256 conns | 161–175k | 154–185k | 141–174k |
+| 8 conns × 16 pipeline × 16-key batches | 0.82–0.96M | 1.03–1.34M | 1.13–1.21M |
+
+Striped appends account for the gain on batched writes. On this VM's virtio disk, overlapping
+commits gain nothing: the window settles at 1, and staying there costs nothing measurable. The
+remaining padding (~13 MB over the 24 s run) comes from the short tries. A device that serves
+overlapping writes in parallel (local NVMe) is where a larger window should pay; that is
+untested here.
+

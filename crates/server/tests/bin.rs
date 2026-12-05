@@ -484,7 +484,7 @@ fn acknowledged_writes_survive_a_kill() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("oxicache.wal");
-    let env = [("OXICACHE_CAPACITY", "1M"), ("OXICACHE_WAL_SIZE", "4M")];
+    let env = [("OXICACHE_CAPACITY", "1M"), ("OXICACHE_WAL_SIZE", "5M")];
 
     // Without OXICACHE_WAL_SIZE there is no log.
     let r = start_in(Some(&dir), &[("OXICACHE_CAPACITY", "1M")]);
@@ -494,7 +494,7 @@ fn acknowledged_writes_survive_a_kill() {
 
     let r = start_in(Some(&dir), &env);
     assert!(r.log.contains("write-ahead log replayed"), "{}", r.log);
-    assert_eq!(std::fs::metadata(&path).unwrap().len(), 4 << 20);
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 5 << 20);
     let (mut s, status, _) = get(r.addr, b"k");
     assert_eq!(status, Status::NotFound);
     for i in 0..100u32 {
@@ -531,7 +531,7 @@ fn acknowledged_writes_survive_a_kill() {
     std::fs::remove_file(&path).unwrap();
     let small = [("OXICACHE_CAPACITY", "1M"), ("OXICACHE_WAL_SIZE", "2M")];
     let err = fails_in(&dir, &[&token[..], &small[..]].concat());
-    assert!(err.contains("three times"), "{err}");
+    assert!(err.contains("four times"), "{err}");
     let err = fails_in(
         &dir,
         &[&token[..], &[("OXICACHE_WAL_SIZE", "0")][..]].concat(),

@@ -194,6 +194,10 @@ impl Aligned {
         }
     }
 
+    pub fn len(&self) -> usize {
+        self.0.len() * BLOCK
+    }
+
     pub fn as_mut(&mut self) -> &mut [u8] {
         // SAFETY: `Page` is plain bytes with no padding, and the pages are
         // contiguous in the vector.

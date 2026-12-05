@@ -10,7 +10,7 @@
 //! OXICACHE_MAX_CONNS     most open connections, TCP and HTTP together (default 10000)
 //! OXICACHE_TLS_CERT      PEM file with the certificate chain and private key; set = both
 //!                        listeners speak TLS (default: unset, plain TCP and HTTP)
-//! OXICACHE_WAL_SIZE      size of the write-ahead log, at least 3 x capacity; set = every
+//! OXICACHE_WAL_SIZE      size of the write-ahead log, at least 4 x capacity; set = every
 //!                        write is durable before it is acknowledged, and a restart replays
 //!                        the log from `oxicache.wal` in the working directory (default: unset)
 //! ```
@@ -54,10 +54,10 @@ impl Config {
             Self::parse_size,
         )?;
         let wal = Self::env_opt("OXICACHE_WAL_SIZE", |s| {
-            Ok(oxicache_server::wal::Config {
-                path: PathBuf::from(WAL_FILE),
-                size: Self::parse_size(s)?.get() as u64,
-            })
+            Ok(oxicache_server::wal::Config::new(
+                WAL_FILE,
+                Self::parse_size(s)?.get() as u64,
+            ))
         })?;
         Ok(Self {
             tcp_addr: Self::env("OXICACHE_TCP_ADDR", Some(DEFAULT_TCP_ADDR), |s| {
