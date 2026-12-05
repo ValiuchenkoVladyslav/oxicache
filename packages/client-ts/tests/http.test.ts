@@ -66,6 +66,17 @@ describe("http transport e2e", () => {
     c.close(); // idempotent
   });
 
+  test("a ttl goes out as POST /setex and expires", async () => {
+    const c = await Client.connect(http({ url: server.url, token: "any" }));
+    await c.set("http:ttl", { a: 1 }, { ttl: 150 });
+    await c.batch([op.set("http:ttl2", 2, { ttl: 150 })]);
+    expect(await c.get<{ a: number }>("http:ttl")).toEqual({ a: 1 });
+    expect(await c.get<number>("http:ttl2")).toBe(2);
+    await Bun.sleep(400);
+    expect(await c.get("http:ttl")).toBeNull();
+    expect(await c.get("http:ttl2")).toBeNull();
+  });
+
   test("ping round-trips as POST /ping", async () => {
     const transport = http({ url: server.url, token: "any" });
     const c = await Client.connect(transport);

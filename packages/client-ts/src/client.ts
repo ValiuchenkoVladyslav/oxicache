@@ -23,6 +23,7 @@ import {
   Op,
   Reader,
   Status,
+  ttlMs,
 } from "./wire.js";
 
 /** A GET in a batch, as the transport sees it. */
@@ -42,6 +43,18 @@ export interface SetOp {
   readonly op: Op.Set;
   readonly key: Bin;
   readonly value: Uint8Array;
+  /** Whole milliseconds to live; 0 or absent never expires. */
+  readonly ttl?: number;
+}
+
+/** Options of a SET. */
+export interface SetOptions {
+  /**
+   * Milliseconds until the entry expires and reads as missing; absent, it
+   * never does. Rounded up to a whole millisecond, at least one. A negative
+   * or non-finite TTL throws a `RangeError`.
+   */
+  readonly ttl?: number;
 }
 
 /** A DEL in a batch. */
@@ -82,8 +95,12 @@ export const op = {
   get<T = Value>(key: Bin): GetOp<T> {
     return { op: Op.Get, key };
   },
-  set<V>(key: Bin, value: V & Encodable<V>): SetOp {
-    return { op: Op.Set, key, value: encodeValue(value) };
+  set<V>(key: Bin, value: V & Encodable<V>, options?: SetOptions): SetOp {
+    const ttl = ttlMs(options?.ttl);
+    const bytes = encodeValue(value);
+    return ttl
+      ? { op: Op.Set, key, value: bytes, ttl }
+      : { op: Op.Set, key, value: bytes };
   },
   del(key: Bin): DelOp {
     return { op: Op.Del, key };
@@ -114,9 +131,17 @@ export class Client {
     return r.status === Status.NotFound ? null : decodeValue<T>(r.body);
   }
 
-  /** Store `value` under `key`, replacing whatever was there. */
-  async set<V>(key: Bin, value: V & Encodable<V>): Promise<void> {
-    await this.transport.request(encodeSetFrame(key, encodeValue(value)));
+  /**
+   * Store `value` under `key`, replacing whatever was there; with
+   * `{ ttl }`, for that many milliseconds only.
+   */
+  async set<V>(
+    key: Bin,
+    value: V & Encodable<V>,
+    options?: SetOptions,
+  ): Promise<void> {
+    const ttl = ttlMs(options?.ttl);
+    await this.transport.request(encodeSetFrame(key, encodeValue(value), ttl));
   }
 
   /** Remove `key`; whether it existed. */

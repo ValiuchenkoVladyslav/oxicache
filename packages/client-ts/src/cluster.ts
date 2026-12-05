@@ -24,6 +24,7 @@ import {
   Reader,
   type Reply,
   Status,
+  TTL_LEN,
   toBytes,
 } from "./wire.js";
 
@@ -157,17 +158,19 @@ class Member {
 
 /**
  * The key a request body is routed by: GET and DEL carry it alone, a SET puts
- * it behind its `u32` length. Read here rather than through a `Reader` so
- * that routing a call allocates nothing.
+ * it behind its `u32` length, a SETEX puts that behind its `u64` TTL. Read
+ * here rather than through a `Reader` so that routing a call allocates
+ * nothing.
  */
 function keyOf(op: number, body: Uint8Array): Uint8Array {
-  if (op !== Op.Set) return body;
+  if (op !== Op.Set && op !== Op.SetEx) return body;
+  const s = op === Op.SetEx ? TTL_LEN : 0;
   const len =
-    (body[0] as number) |
-    ((body[1] as number) << 8) |
-    ((body[2] as number) << 16) |
-    ((body[3] as number) << 24);
-  return body.subarray(U32, U32 + len);
+    (body[s] as number) |
+    ((body[s + 1] as number) << 8) |
+    ((body[s + 2] as number) << 16) |
+    ((body[s + 3] as number) << 24);
+  return body.subarray(s + U32, s + U32 + len);
 }
 
 /** The items of a batch that go to one server, and where in the batch they came from. */

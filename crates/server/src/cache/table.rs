@@ -637,7 +637,7 @@ mod tests {
     }
 
     fn e(k: &str, v: &str) -> Entry {
-        Entry::new(k.as_bytes(), v.as_bytes(), h(k.as_bytes()))
+        Entry::new(k.as_bytes(), v.as_bytes(), h(k.as_bytes()), 0)
     }
 
     #[test]
@@ -808,7 +808,7 @@ mod tests {
         let (mut new, mut displaced) = (0, 0);
         for i in 0..1000 {
             let k = format!("col{i}");
-            match idx.insert(&mut w, hash, Entry::new(k.as_bytes(), b"v", hash), &g) {
+            match idx.insert(&mut w, hash, Entry::new(k.as_bytes(), b"v", hash, 0), &g) {
                 Inserted::New => new += 1,
                 Inserted::Displaced(old) => {
                     displaced += 1;
@@ -840,7 +840,7 @@ mod tests {
             let k = format!("k{i}");
             let hash = (0xBEEFu64 << 32) | ((i as u64).wrapping_mul(0x9E37_79B9) & 0xFFFF_FFFF);
             assert!(
-                idx.insert(&mut w, hash, Entry::new(k.as_bytes(), b"v", hash), &g)
+                idx.insert(&mut w, hash, Entry::new(k.as_bytes(), b"v", hash, 0), &g)
                     .is_new()
             );
         }

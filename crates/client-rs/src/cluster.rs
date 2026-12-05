@@ -368,6 +368,20 @@ impl Cluster {
         result
     }
 
+    /// Store `value` under `key` for `ttl`; see [`Client::set_ex`].
+    pub async fn set_ex<V: Serialize>(
+        &self,
+        key: impl AsRef<[u8]>,
+        value: V,
+        ttl: Duration,
+    ) -> Result<()> {
+        let key = key.as_ref();
+        let node = self.inner.pick(key);
+        let result = node.client.set_ex(key, value, ttl).await;
+        self.inner.note(node, &result);
+        result
+    }
+
     /// Remove `key`; whether there was anything to remove.
     pub async fn del(&self, key: impl AsRef<[u8]>) -> Result<bool> {
         let key = key.as_ref();
@@ -422,6 +436,7 @@ impl Cluster {
         for (op, item) in wire::frames(&body)? {
             let key = match Op::from_u8(op) {
                 Some(Op::Set) => wire::set_body(item)?.0,
+                Some(Op::SetEx) => wire::set_ex_body(item)?.1,
                 // GET and DEL carry the key alone; a `Batch` builds no
                 // other item, and anything else routes by its whole body
                 // so that the server it lands on answers it.

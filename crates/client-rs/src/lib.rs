@@ -11,12 +11,14 @@
 //! c.set("user:7", &user).await?;
 //! let user = c.get::<User>("user:7").await?;          // Option<User>
 //! let gone = c.del("user:7").await?;                  // bool
+//! c.set_ex("session:9", &token, Duration::from_secs(1800)).await?; // gone in 30 min
 //!
 //! // Any number of gets, sets and dels in one round trip, answered in order.
 //! let mut b = Batch::new();
 //! let user = b.get::<User>("user:7");
 //! let hits = b.get::<u64>("hits:7");
 //! b.set("seen:7", true)?;
+//! b.set_ex("lock:7", 1, Duration::from_millis(500))?;
 //! let out = c.batch(b).await?;
 //! let (user, hits) = (out.get(user)?, out.get(hits)?);  // Option<User>, Option<u64>
 //! ```
@@ -647,7 +649,7 @@ impl Client {
         Option::<V>::reply(status, body)
     }
 
-    /// Store `value` under `key`, replacing what was there.
+    /// Store `value` under `key`, replacing what was there, with no expiry.
     pub async fn set<V: Serialize>(&self, key: impl AsRef<[u8]>, value: V) -> Result<()> {
         let key = key.as_ref();
         // The value is serialised straight into the request body; no
@@ -656,6 +658,24 @@ impl Client {
         wire::put_set_key(&mut body, key);
         rmp_serde::encode::write_named(&mut (&mut body).writer(), &value)?;
         self.call(Op::Set, body.freeze()).await?;
+        Ok(())
+    }
+
+    /// Store `value` under `key`, replacing what was there, for `ttl`: after
+    /// that the key reads as missing. The server keeps time to the
+    /// millisecond; a `ttl` is rounded up to whole milliseconds, and at
+    /// least one.
+    pub async fn set_ex<V: Serialize>(
+        &self,
+        key: impl AsRef<[u8]>,
+        value: V,
+        ttl: Duration,
+    ) -> Result<()> {
+        let key = key.as_ref();
+        let mut body = BytesMut::with_capacity(wire::set_ex_size(key, &[]));
+        wire::put_set_ex_key(&mut body, key, ttl_ms(ttl));
+        rmp_serde::encode::write_named(&mut (&mut body).writer(), &value)?;
+        self.call(Op::SetEx, body.freeze()).await?;
         Ok(())
     }
 
@@ -752,11 +772,34 @@ impl Batch {
         Ok(self.slot())
     }
 
+    /// Store `value` under `key` for `ttl`, as [`Client::set_ex`] does;
+    /// encoding happens now, as for [`set`](Self::set).
+    pub fn set_ex<V: Serialize>(
+        &mut self,
+        key: impl AsRef<[u8]>,
+        value: V,
+        ttl: Duration,
+    ) -> Result<Slot<()>> {
+        self.enc
+            .set_ex_with(key.as_ref(), Some(ttl_ms(ttl)), |out| {
+                rmp_serde::encode::write_named(&mut out.writer(), &value)
+            })?;
+        Ok(self.slot())
+    }
+
     /// Remove `key`.
     pub fn del(&mut self, key: impl AsRef<[u8]>) -> Slot<bool> {
         self.enc.del(key.as_ref());
         self.slot()
     }
+}
+
+/// A TTL as the wire carries it: whole milliseconds, rounded up, at least
+/// one — zero on the wire means no expiry, which a TTL never asks for.
+fn ttl_ms(ttl: Duration) -> u64 {
+    u64::try_from(ttl.as_nanos().div_ceil(1_000_000))
+        .unwrap_or(u64::MAX)
+        .max(1)
 }
 
 /// One item's place in a [`Batch`], typed by what it answers with.

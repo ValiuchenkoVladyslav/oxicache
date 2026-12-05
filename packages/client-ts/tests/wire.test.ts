@@ -12,6 +12,7 @@ import {
   MAX_ITEMS,
   Op,
   Status,
+  ttlMs,
 } from "../src/wire";
 import { must } from "./must";
 
@@ -43,6 +44,40 @@ describe("encode", () => {
     expect([...f]).toEqual([2, ...le32(4 + 1 + 2), ...le32(1), 0x6b, 2, 3]);
   });
 
+  test("a set with a ttl is a SETEX: u64 ttl in front of the set body", () => {
+    const f = encodeSetFrame("k", new Uint8Array([2, 3]), 1500);
+    expect([...f]).toEqual([
+      7,
+      ...le32(8 + 4 + 1 + 2),
+      ...le32(1500),
+      ...le32(0),
+      ...le32(1),
+      0x6b,
+      2,
+      3,
+    ]);
+    // Above 2^32 the high word carries the rest.
+    const big = encodeSetFrame("k", new Uint8Array(0), 2 ** 40 + 7);
+    expect([...big.subarray(HEADER_LEN, HEADER_LEN + 8)]).toEqual([
+      ...le32(7),
+      ...le32(256),
+    ]);
+    expect([...encodeSetFrame("k", new Uint8Array([2, 3]), 0)]).toEqual([
+      ...encodeSetFrame("k", new Uint8Array([2, 3])),
+    ]);
+  });
+
+  test("ttlMs rounds up to whole milliseconds and refuses nonsense", () => {
+    expect(ttlMs(undefined)).toBe(0);
+    expect(ttlMs(0)).toBe(1);
+    expect(ttlMs(0.2)).toBe(1);
+    expect(ttlMs(1.5)).toBe(2);
+    expect(ttlMs(60_000)).toBe(60_000);
+    for (const bad of [-1, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 60]) {
+      expect(() => ttlMs(bad)).toThrow(RangeError);
+    }
+  });
+
   test("batch frame nests one frame per item", () => {
     const f = encodeBatchFrame([
       { op: Op.Get, key: "a" },
@@ -61,6 +96,25 @@ describe("encode", () => {
       ...del,
     ]);
     expect([...encodeBatchFrame([])]).toEqual([6, ...le32(4), ...le32(0)]);
+  });
+
+  test("a batch set with a ttl is a SETEX item", () => {
+    const f = encodeBatchFrame([
+      { op: Op.Set, key: "k", value: new Uint8Array([9]), ttl: 300 },
+      { op: Op.Set, key: "p", value: new Uint8Array([8]), ttl: 0 },
+    ]);
+    const setex = [7, ...le32(8 + 4 + 1 + 1), ...le32(300), ...le32(0)];
+    const set = [2, ...le32(4 + 1 + 1), ...le32(1), 0x70, 8];
+    expect([...f]).toEqual([
+      6,
+      ...le32(4 + setex.length + 6 + set.length),
+      ...le32(2),
+      ...setex,
+      ...le32(1),
+      0x6b,
+      9,
+      ...set,
+    ]);
   });
 
   test("raw frame and utf-8 strings", () => {

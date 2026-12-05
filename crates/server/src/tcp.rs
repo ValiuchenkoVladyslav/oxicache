@@ -570,10 +570,10 @@ pub fn dispatch(
             Some(e) => value(&e, out),
             None => out.header(Status::NotFound as u8, 0),
         },
-        Some(Op::Set) => match wire::set_body(body) {
+        Some(op @ (Op::Set | Op::SetEx)) => match wire::any_set_body(op, body) {
             // The cache copies key and value into its own allocation, so the
             // request body is released as soon as this returns.
-            Ok((k, v)) => match cache.set(k, v) {
+            Ok((k, v, ttl)) => match cache.set_ex(k, v, ttl) {
                 Ok(()) => out.header(Status::Ok as u8, 0),
                 Err(e) => {
                     metrics.set_too_large.fetch_add(1, Ordering::Relaxed);
@@ -631,7 +631,7 @@ fn batch(body: &[u8], cache: &Cache, metrics: &Metrics, out: &mut FrameWriter) {
     // gives it an exact length; the unknown-length iterators used before
     // made the cache's own scratch grow from a size hint of 1.
     let mut keys: Vec<&[u8]> = Vec::new();
-    let mut entries: Vec<(&[u8], &[u8])> = Vec::new();
+    let mut entries: Vec<(&[u8], &[u8], u64)> = Vec::new();
     let mut items = items.peekable();
     while let Some((op, b)) = items.next() {
         match Op::from_u8(op) {
@@ -651,21 +651,29 @@ fn batch(body: &[u8], cache: &Cache, metrics: &Metrics, out: &mut FrameWriter) {
                     }
                 });
             }
-            Some(Op::Set) => {
-                // A run ends at the first item that does not parse; that
-                // one is refused on its own and the next run starts after it.
+            Some(first @ (Op::Set | Op::SetEx)) => {
+                // SETs and SETEXs form one run. A run ends at the first item
+                // that does not parse; that one is refused on its own and
+                // the next run starts after it.
                 entries.clear();
                 entries.reserve(items.len() + 1);
                 let mut bad = None;
-                match wire::set_body(b) {
+                match wire::any_set_body(first, b) {
                     Ok(kv) => entries.push(kv),
                     Err(e) => bad = Some(e),
                 }
                 while bad.is_none() {
-                    let Some((_, b)) = items.next_if(|(o, _)| *o == op) else {
+                    let Some((o, b)) =
+                        items.next_if(|(o, _)| *o == Op::Set as u8 || *o == Op::SetEx as u8)
+                    else {
                         break;
                     };
-                    match wire::set_body(b) {
+                    let o = if o == Op::SetEx as u8 {
+                        Op::SetEx
+                    } else {
+                        Op::Set
+                    };
+                    match wire::any_set_body(o, b) {
                         Ok(kv) => entries.push(kv),
                         Err(e) => bad = Some(e),
                     }
@@ -679,8 +687,8 @@ fn batch(body: &[u8], cache: &Cache, metrics: &Metrics, out: &mut FrameWriter) {
                     // Something does not fit: store what does, one by one,
                     // so each item answers for itself.
                     Err(_) => {
-                        for (k, v) in &entries {
-                            match cache.set(k, v) {
+                        for &(k, v, ttl) in &entries {
+                            match cache.set_ex(k, v, ttl) {
                                 Ok(()) => out.header(Status::Ok as u8, 0),
                                 Err(e) => {
                                     metrics.set_too_large.fetch_add(1, Ordering::Relaxed);
@@ -854,6 +862,90 @@ mod tests {
         assert!(cache.get(b"small").is_some());
         assert!(cache.get(b"big").is_none());
         assert!(cache.get(b"after").is_some());
+    }
+
+    #[test]
+    fn set_ex_expires() {
+        let cache = Cache::new(
+            NonZeroUsize::new(1 << 20).unwrap(),
+            NonZeroUsize::new(2).unwrap(),
+        );
+        let set_ex =
+            |k: &[u8], v: &[u8], ttl| call(&cache, Op::SetEx as u8, wire::encode_set_ex(k, v, ttl));
+        let get = |k: &'static [u8]| call(&cache, Op::Get as u8, Bytes::from_static(k));
+        assert_eq!(set_ex(b"t", b"v", 1_000), (Status::Ok, Bytes::new()));
+        assert_eq!(set_ex(b"n", b"v", 0), (Status::Ok, Bytes::new()));
+        assert_eq!(get(b"t"), (Status::Ok, Bytes::from_static(b"v")));
+        cache.advance(1_500);
+        assert_eq!(get(b"t"), (Status::NotFound, Bytes::new()));
+        assert_eq!(
+            get(b"n"),
+            (Status::Ok, Bytes::from_static(b"v")),
+            "0 is no TTL"
+        );
+        assert_eq!(
+            call(&cache, Op::Del as u8, Bytes::from_static(b"t")).0,
+            Status::NotFound
+        );
+        assert_eq!(
+            call(&cache, Op::SetEx as u8, Bytes::from_static(&[1, 0, 0])).0,
+            Status::BadRequest
+        );
+        assert_eq!(set_ex(b"big", &vec![0; 2 << 20], 1_000).0, Status::TooLarge);
+    }
+
+    /// SET and SETEX items form one run, each with its own TTL, and a
+    /// malformed SETEX is refused on its own like a malformed SET.
+    #[test]
+    fn batch_mixes_set_and_set_ex() {
+        use bytes::BufMut;
+        let cache = Cache::new(
+            NonZeroUsize::new(1 << 20).unwrap(),
+            NonZeroUsize::new(1).unwrap(),
+        );
+        let mut raw = bytes::BytesMut::new();
+        raw.put_u32_le(6);
+        for (op, body) in [
+            (Op::Set as u8, wire::encode_set(b"plain", b"1")),
+            (Op::SetEx as u8, wire::encode_set_ex(b"short", b"2", 1_000)),
+            (Op::SetEx as u8, wire::encode_set_ex(b"long", b"3", 60_000)),
+            (Op::SetEx as u8, Bytes::from_static(&[0; 9])),
+            (Op::Set as u8, wire::encode_set(b"after", b"4")),
+            (Op::Get as u8, Bytes::from_static(b"short")),
+        ] {
+            raw.put_slice(&wire::encode_header(op, body.len()));
+            raw.put_slice(&body);
+        }
+        let (st, body) = call(&cache, Op::Batch as u8, raw.freeze());
+        assert_eq!(st, Status::Ok);
+        let statuses: Vec<_> = wire::decode_replies(body)
+            .unwrap()
+            .iter()
+            .map(|(s, _)| Status::from_u8(*s).unwrap())
+            .collect();
+        assert_eq!(
+            statuses,
+            [
+                Status::Ok,
+                Status::Ok,
+                Status::Ok,
+                Status::BadRequest,
+                Status::Ok,
+                Status::Ok
+            ]
+        );
+        cache.advance(2_000);
+        let mut b = wire::BatchEncoder::new();
+        for k in [&b"plain"[..], b"short", b"long", b"after"] {
+            b.get(k);
+        }
+        let (_, body) = call(&cache, Op::Batch as u8, b.finish());
+        let found: Vec<_> = wire::decode_replies(body)
+            .unwrap()
+            .iter()
+            .map(|(s, _)| *s == Status::Ok as u8)
+            .collect();
+        assert_eq!(found, [true, false, true, true]);
     }
 
     #[test]

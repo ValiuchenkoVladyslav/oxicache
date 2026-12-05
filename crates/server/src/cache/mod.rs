@@ -2,7 +2,16 @@
 //! top bits pick a shard, which owns both the cuckoo index for its keys and
 //! the queues that decide what stays in it. Batch reads pin an epoch once and prefetch every key's
 //! candidate buckets before reading any of them.
+//!
+//! Entries may expire: a write can carry a TTL in milliseconds, kept as a
+//! deadline on the coarse [`clock`] in what was padding in the entry header.
+//! A lookup that finds an entry with a deadline reads the clock (at most
+//! once per call, so once per batch for the `_many` forms) and treats an
+//! expired entry as a miss; an entry without one never makes it read the
+//! clock. See [`slru`] for how expired entries are reclaimed, and
+//! [`Crawler`] for the background walk that finds the ones nobody reads.
 
+pub mod clock;
 mod slab;
 mod slru;
 mod table;
@@ -10,12 +19,14 @@ mod table;
 use std::cell::Cell;
 use std::hash::{BuildHasher, Hasher};
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
+use std::time::Duration;
 
 use crossbeam_epoch as epoch;
 use slru::Retired;
 use slru::Shard;
-pub use slru::{Entry, TooLarge};
+pub use slru::{Entry, MAX_DEADLINE, TooLarge};
 pub use table::EntryRef;
 
 pub struct Cache {
@@ -23,6 +34,9 @@ pub struct Cache {
     shift: u32,
     hasher: rapidhash::fast::RandomState,
     capacity: usize,
+    /// Added to the clock, so tests can move time forward.
+    #[cfg(test)]
+    skew: std::sync::atomic::AtomicU64,
 }
 
 /// A point-in-time sum of the per-shard counters, plus the configured budget.
@@ -35,6 +49,8 @@ pub struct Stats {
     /// Live entries evicted to make room, as distinct from deleted or
     /// replaced ones: sustained growth here means the capacity is short.
     pub evictions: u64,
+    /// Entries reclaimed because their TTL ran out.
+    pub expired: u64,
     pub items: usize,
     pub used_bytes: usize,
     pub capacity: usize,
@@ -54,7 +70,31 @@ impl Cache {
             shift: 64 - n.trailing_zeros(),
             hasher: rapidhash::fast::RandomState::default(),
             capacity: capacity.get(),
+            #[cfg(test)]
+            skew: Default::default(),
         }
+    }
+
+    /// The clock reading deadlines are compared with.
+    #[inline(always)]
+    fn now(&self) -> u64 {
+        #[cfg(test)]
+        return clock::now() + self.skew.load(Relaxed);
+        #[cfg(not(test))]
+        clock::now()
+    }
+
+    /// Move this cache's clock forward by `ms`.
+    #[cfg(test)]
+    pub(crate) fn advance(&self, ms: u64) {
+        self.skew.fetch_add(ms, Relaxed);
+    }
+
+    /// An expired entry a lookup found: reclaim it if that is free.
+    #[cold]
+    #[inline(never)]
+    fn reap(shard: &Shard, e: &Entry, guard: &epoch::Guard) {
+        collect(guard, shard.reclaim(e, guard));
     }
 
     #[inline]
@@ -89,6 +129,11 @@ impl Cache {
             shard.stats.get_misses.fetch_add(1, Relaxed);
             return None;
         };
+        if e.expired_by(|| self.now()) {
+            Self::reap(shard, &e, guard);
+            shard.stats.get_misses.fetch_add(1, Relaxed);
+            return None;
+        }
         shard.stats.get_hits.fetch_add(1, Relaxed);
         e.touch(shard.clock());
         Some(e)
@@ -121,8 +166,15 @@ impl Cache {
         // Tallied locally and added once per batch: a per-key increment on
         // the shared counter lines costs ~4 % server CPU on batch loads.
         let mut hits = 0;
+        let mut now = Now::new(self);
         for (shard, hash, k) in &located {
-            let e = shard.get(*hash, k, &guard);
+            let e = shard.get(*hash, k, &guard).filter(|e| {
+                let expired = e.expired_by(|| now.get());
+                if expired {
+                    Self::reap(shard, e, &guard);
+                }
+                !expired
+            });
             if let Some(e) = &e {
                 hits += 1;
                 e.prefetch();
@@ -136,12 +188,27 @@ impl Cache {
         f(&found)
     }
 
+    /// Store `value` under `key` with no expiry.
     #[inline]
     pub fn set(&self, key: &[u8], value: &[u8]) -> std::result::Result<(), TooLarge> {
-        self.set_many([(key, value)])
+        self.set_many([(key, value, 0)])
     }
 
-    /// Store many entries under a single epoch pin. An entry that could
+    /// Store `value` under `key`, expiring `ttl_ms` milliseconds from now;
+    /// 0 is no expiry.
+    #[inline]
+    pub fn set_ex(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        ttl_ms: u64,
+    ) -> std::result::Result<(), TooLarge> {
+        self.set_many([(key, value, ttl_ms)])
+    }
+
+    /// Store many `(key, value, ttl_ms)` entries under a single epoch pin; a
+    /// TTL of 0 is no expiry, others count from one clock reading for the
+    /// whole call. An entry that could
     /// never fit its shard fails the whole batch before anything is written,
     /// rather than flushing every resident entry of that shard to make room.
     /// Candidate buckets and then the tag-matching entries of every key are
@@ -151,24 +218,36 @@ impl Cache {
     /// shard's critical section.
     pub fn set_many<'a, I>(&self, entries: I) -> std::result::Result<(), TooLarge>
     where
-        I: IntoIterator<Item = (&'a [u8], &'a [u8])>,
+        I: IntoIterator<Item = (&'a [u8], &'a [u8], u64)>,
     {
         let entries = entries.into_iter();
         let guard = epoch::pin();
-        let mut located: Vec<(&Shard, u64, &'a [u8], &'a [u8])> =
-            Vec::with_capacity(entries.size_hint().0);
-        for (k, v) in entries {
+        let mut now = Now::new(self);
+        let mut located: Vec<Write<'_, 'a>> = Vec::with_capacity(entries.size_hint().0);
+        for (k, v, ttl) in entries {
             self.shards[0].check_fits(k, v)?;
             let (shard, hash) = self.locate(k);
             shard.prefetch(hash, &guard);
-            located.push((shard, hash, k, v));
+            let deadline = if ttl == 0 {
+                0
+            } else {
+                deadline(now.get(), ttl)
+            };
+            located.push((shard, hash, k, v, deadline));
         }
         for (shard, hash, ..) in &located {
             shard.prefetch_entries(*hash, &guard);
         }
         let mut retired = Retired::default();
-        for (shard, hash, k, v) in located {
-            retired += shard.set(k, v, hash, &guard);
+        for (shard, hash, k, v, deadline) in located {
+            // Only a shard that holds deadlines needs the time to find
+            // expired entries at its queue tails.
+            let ms = if deadline != 0 || shard.has_ttl() {
+                now.get()
+            } else {
+                0
+            };
+            retired += shard.set(k, v, hash, deadline, ms, &guard);
         }
         collect(&guard, retired);
         Ok(())
@@ -203,15 +282,14 @@ impl Cache {
         let mut retired = Retired::default();
         let (mut hits, mut total) = (0, 0);
         let mut last = None;
+        let mut now = Now::new(self);
         for (shard, hash, k) in located {
-            let found = shard.del(hash, k, &guard);
-            if let Some(r) = found {
-                hits += 1;
-                retired += r;
-            }
+            let (found, r) = shard.del(hash, k, || now.get(), &guard);
+            hits += found as u64;
+            retired += r;
             total += 1;
             last = Some(shard);
-            f(found.is_some());
+            f(found);
         }
         if let Some(shard) = last {
             shard.stats.count_dels(hits, total - hits);
@@ -236,6 +314,7 @@ impl Cache {
             s.del_hits += shard.stats.del_hits.load(Relaxed);
             s.del_misses += shard.stats.del_misses.load(Relaxed);
             s.evictions += shard.stats.evictions.load(Relaxed);
+            s.expired += shard.stats.expired.load(Relaxed);
             s.items += shard.len();
             s.used_bytes += shard.used_bytes();
         }
@@ -249,6 +328,148 @@ impl Cache {
     pub fn used_bytes(&self) -> usize {
         self.shards.iter().map(Shard::used_bytes).sum()
     }
+
+    /// A [`Crawler`] for this cache, with every shard due at once.
+    pub fn crawler(&self) -> Crawler {
+        Crawler {
+            sched: vec![Sched::default(); self.shards.len()].into_boxed_slice(),
+        }
+    }
+}
+
+/// The clock for one call: read when first needed, then reused, so a call
+/// that meets no deadline never reads it.
+struct Now<'c> {
+    cache: &'c Cache,
+    ms: u64,
+}
+
+impl<'c> Now<'c> {
+    #[inline(always)]
+    fn new(cache: &'c Cache) -> Self {
+        Self { cache, ms: 0 }
+    }
+
+    #[inline(always)]
+    fn get(&mut self) -> u64 {
+        if self.ms == 0 {
+            self.ms = self.cache.now();
+        }
+        self.ms
+    }
+}
+
+/// A write in [`Cache::set_many`] once its shard is known: shard, hash,
+/// key, value and deadline.
+type Write<'s, 'a> = (&'s Shard, u64, &'a [u8], &'a [u8], u64);
+
+/// The deadline of an entry written at clock reading `now` with `ttl_ms`.
+#[inline]
+fn deadline(now: u64, ttl_ms: u64) -> u64 {
+    if ttl_ms == 0 {
+        return 0;
+    }
+    now.saturating_add(ttl_ms).min(MAX_DEADLINE)
+}
+
+/// Queue slots one crawler step looks at in a shard, under its mutex: a
+/// few microseconds of holding it.
+const CRAWL_CHUNK: usize = 256;
+/// Bounds on the wait between two passes over a shard. A pass that finds
+/// many expired entries halves the wait, one that finds few doubles it.
+const CRAWL_MIN_WAIT: u64 = 1_000;
+const CRAWL_MAX_WAIT: u64 = 60_000;
+/// How long the crawler thread sleeps between steps mid-pass, and when no
+/// pass is due.
+const CRAWL_PAUSE: Duration = Duration::from_millis(1);
+const CRAWL_IDLE: Duration = Duration::from_millis(100);
+
+/// Finds expired entries that nobody reads, memcached's LRU crawler
+/// reduced to what a TTL needs: it walks each shard's queues a chunk at a
+/// time, so a shard's mutex is never held for long, and reclaims what has
+/// expired. Shards that never held an entry with a TTL are never visited,
+/// so a cache that does not use TTLs pays nothing; how often the others
+/// are walked follows how much each pass finds. [`spawn_crawler`] runs one
+/// on a thread of its own.
+pub struct Crawler {
+    sched: Box<[Sched]>,
+}
+
+/// One shard's place in the crawl.
+#[derive(Clone, Copy, Debug)]
+struct Sched {
+    /// Clock reading at which the next pass may start.
+    due: u64,
+    /// Wait between the end of a pass and the start of the next one.
+    wait: u64,
+    /// Slots looked at and entries reclaimed so far in this pass.
+    scanned: usize,
+    expired: usize,
+}
+
+impl Default for Sched {
+    fn default() -> Self {
+        Self {
+            due: 0,
+            wait: CRAWL_MIN_WAIT,
+            scanned: 0,
+            expired: 0,
+        }
+    }
+}
+
+impl Crawler {
+    /// One step: a chunk of every shard whose pass is due. Returns whether
+    /// a pass is still under way, i.e. whether to step again soon.
+    pub fn step(&mut self, cache: &Cache) -> bool {
+        let now = cache.now();
+        let guard = epoch::pin();
+        let mut retired = Retired::default();
+        let mut busy = false;
+        for (shard, s) in cache.shards.iter().zip(self.sched.iter_mut()) {
+            if now < s.due || !shard.has_ttl() {
+                continue;
+            }
+            let c = shard.crawl(CRAWL_CHUNK, now, &guard);
+            retired += c.retired;
+            s.scanned += c.scanned;
+            s.expired += c.expired;
+            if !c.done {
+                busy = true;
+                continue;
+            }
+            // At least one in eight expired: there is more to find, sooner.
+            s.wait = if s.expired > 0 && s.expired * 8 >= s.scanned {
+                (s.wait / 2).max(CRAWL_MIN_WAIT)
+            } else {
+                (s.wait * 2).min(CRAWL_MAX_WAIT)
+            };
+            s.due = now + s.wait;
+            s.scanned = 0;
+            s.expired = 0;
+        }
+        collect(&guard, retired);
+        busy
+    }
+}
+
+/// Run a [`Crawler`] for `cache` on a thread of its own, until the cache is
+/// dropped.
+pub fn spawn_crawler(cache: &Arc<Cache>) -> std::thread::JoinHandle<()> {
+    let weak = Arc::downgrade(cache);
+    let mut crawler = cache.crawler();
+    std::thread::Builder::new()
+        .name("oxicache-crawler".into())
+        .spawn(move || {
+            loop {
+                let busy = match weak.upgrade() {
+                    Some(cache) => crawler.step(&cache),
+                    None => return,
+                };
+                std::thread::sleep(if busy { CRAWL_PAUSE } else { CRAWL_IDLE });
+            }
+        })
+        .expect("spawn the crawler thread")
 }
 
 /// Large entries a thread may retire between flushes. A flush reclaims at
@@ -372,6 +593,132 @@ mod tests {
         c.set(b"k", b"v").unwrap();
         assert!(!c.is_empty());
         assert!(c.used_bytes() > 0);
+    }
+
+    fn one_shard(cap: usize) -> Cache {
+        Cache::new(
+            NonZeroUsize::new(cap).unwrap(),
+            NonZeroUsize::new(1).unwrap(),
+        )
+    }
+
+    #[test]
+    fn entries_expire_after_their_ttl() {
+        let c = one_shard(1 << 20);
+        c.set_ex(b"t", b"v", 60_000).unwrap();
+        c.set(b"p", b"v").unwrap();
+        c.set_ex(b"z", b"v", 0).unwrap();
+        assert!(c.get(b"t").is_some());
+        c.advance(59_000);
+        assert!(c.get(b"t").is_some());
+        c.advance(2_000);
+        assert!(c.get(b"t").is_none(), "past its TTL");
+        assert!(c.get(b"p").is_some() && c.get(b"z").is_some(), "no TTL");
+        // The reader reclaimed it: gone from the index and the budget.
+        assert_eq!(c.len(), 2);
+        let s = c.stats();
+        assert_eq!((s.expired, s.evictions), (1, 0));
+        assert_eq!((s.get_hits, s.get_misses), (4, 1));
+    }
+
+    #[test]
+    fn a_plain_set_clears_a_ttl_and_a_set_ex_adds_one() {
+        let c = one_shard(1 << 20);
+        c.set_ex(b"k", b"1", 1_000).unwrap();
+        c.set(b"k", b"2").unwrap();
+        c.advance(10_000);
+        assert_eq!(c.get(b"k").unwrap().value(), b"2");
+        c.set_ex(b"k", b"3", 1_000).unwrap();
+        c.advance(10_000);
+        assert!(c.get(b"k").is_none());
+    }
+
+    #[test]
+    fn batches_see_expiry() {
+        let c = one_shard(1 << 20);
+        c.set_many([
+            (&b"a"[..], &b"1"[..], 1_000),
+            (b"b", b"2", 0),
+            (b"c", b"3", 5_000),
+        ])
+        .unwrap();
+        c.advance(2_000);
+        let seen: Vec<bool> = c.get_many([&b"a"[..], b"b", b"c"], |es| {
+            es.iter().map(Option::is_some).collect()
+        });
+        assert_eq!(seen, [false, true, true]);
+        c.advance(4_000);
+        let mut found = Vec::new();
+        c.del_many([&b"a"[..], b"b", b"c"], |f| found.push(f));
+        assert_eq!(found, [false, true, false], "expired keys are not deleted");
+        assert!(c.is_empty());
+        let s = c.stats();
+        assert_eq!((s.del_hits, s.del_misses), (1, 2));
+        assert_eq!(s.expired, 2);
+    }
+
+    /// A TTL too long for the header is as good as none.
+    #[test]
+    fn huge_ttls_saturate() {
+        let c = one_shard(1 << 20);
+        c.set_ex(b"k", b"v", u64::MAX).unwrap();
+        assert_eq!(c.get(b"k").unwrap().deadline(), MAX_DEADLINE);
+        c.advance(1 << 39);
+        assert!(c.get(b"k").is_some());
+        assert_eq!(deadline(5, 0), 0);
+        assert_eq!(deadline(5, 10), 15);
+        assert_eq!(deadline(u64::MAX - 1, 10), MAX_DEADLINE);
+    }
+
+    /// The crawler reclaims expired entries nobody reads, and a cache
+    /// without TTLs gives it nothing to do.
+    #[test]
+    fn crawler_reclaims_unread_expired_entries() {
+        let c = Cache::new(
+            NonZeroUsize::new(64 << 20).unwrap(),
+            NonZeroUsize::new(4).unwrap(),
+        );
+        let mut crawler = c.crawler();
+        for i in 0..5_000u32 {
+            c.set(format!("p{i}").as_bytes(), b"v").unwrap();
+        }
+        assert!(!crawler.step(&c), "no shard has a TTL entry");
+        for i in 0..20_000u32 {
+            c.set_ex(format!("t{i}").as_bytes(), b"v", 1_000).unwrap();
+        }
+        let used = c.used_bytes();
+        // Nothing expired yet: one pass over every shard reclaims nothing.
+        while crawler.step(&c) {}
+        assert_eq!(c.len(), 25_000);
+        // Having found nothing, the next pass waits twice the minimum, even
+        // though the entries have expired meanwhile.
+        assert!(crawler.sched.iter().all(|s| s.wait == 2 * CRAWL_MIN_WAIT));
+        c.advance(1_500);
+        assert!(!crawler.step(&c));
+        assert_eq!(c.len(), 25_000);
+        c.advance(1_000);
+        let mut steps = 1;
+        while crawler.step(&c) {
+            steps += 1;
+        }
+        assert!(steps >= 20_000 / 4 / CRAWL_CHUNK, "chunked: {steps} steps");
+        assert_eq!(c.len(), 5_000);
+        assert_eq!(c.stats().expired, 20_000);
+        assert!(c.used_bytes() < used / 3);
+        // Having found plenty, each shard is due again at the minimum wait.
+        assert!(crawler.sched.iter().all(|s| s.wait == CRAWL_MIN_WAIT));
+        // A pass that finds nothing backs off.
+        c.advance(CRAWL_MIN_WAIT);
+        while crawler.step(&c) {}
+        assert!(crawler.sched.iter().all(|s| s.wait == 2 * CRAWL_MIN_WAIT));
+    }
+
+    #[test]
+    fn spawned_crawler_stops_with_the_cache() {
+        let c = Arc::new(one_shard(1 << 20));
+        let t = spawn_crawler(&c);
+        drop(c);
+        t.join().unwrap();
     }
 
     /// Replacing large values retires them in batches; enough of them must

@@ -134,6 +134,8 @@ async fn main() -> Result<()> {
     // One shard per CPU, so writers on different cores rarely share a lock.
     let shards = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
     let cache = Arc::new(Cache::new(args.capacity, shards));
+    // Reclaims expired entries nobody reads; idle unless TTLs are used.
+    oxicache_server::cache::spawn_crawler(&cache);
     // One `Options` for both listeners, so they share one connection budget.
     let opts = Options::new(args.token)
         .idle_timeout(Some(Duration::from_secs(args.idle_timeout.get())))

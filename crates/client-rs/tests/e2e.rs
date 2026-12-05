@@ -789,3 +789,44 @@ async fn tls_refuses_an_untrusted_server() {
     .unwrap_err();
     assert!(matches!(err, Error::Pem { .. }), "{err}");
 }
+
+/// A value written with a TTL reads back until the TTL runs out and is
+/// missing after; one written without keeps. The margins are wide because
+/// a loaded runner can stall timers.
+#[tokio::test]
+async fn set_ex_expires() {
+    let (_server, client) = start().await;
+    client
+        .set_ex("short", 1u8, Duration::from_millis(150))
+        .await
+        .unwrap();
+    client
+        .set_ex("long", 2u8, Duration::from_secs(3600))
+        .await
+        .unwrap();
+    client.set("plain", 3u8).await.unwrap();
+    // Below a millisecond rounds up rather than meaning "no expiry".
+    client.set_ex("tiny", 4u8, Duration::ZERO).await.unwrap();
+    assert_eq!(client.get::<u8>("short").await.unwrap(), Some(1));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(client.get::<u8>("short").await.unwrap(), None);
+    assert_eq!(client.get::<u8>("tiny").await.unwrap(), None);
+    assert_eq!(client.get::<u8>("long").await.unwrap(), Some(2));
+    assert_eq!(client.get::<u8>("plain").await.unwrap(), Some(3));
+    assert!(!client.del("short").await.unwrap(), "expired is not there");
+
+    let mut b = Batch::new();
+    let a = b.set_ex("a", "x", Duration::from_millis(150)).unwrap();
+    let p = b.set("p", "y").unwrap();
+    let read = b.get::<String>("a");
+    let out = client.batch(b).await.unwrap();
+    out.get(a).unwrap();
+    out.get(p).unwrap();
+    assert_eq!(out.get(read).unwrap().as_deref(), Some("x"));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let mut b = Batch::new();
+    let (a, p) = (b.get::<String>("a"), b.get::<String>("p"));
+    let out = client.batch(b).await.unwrap();
+    assert_eq!(out.get(a).unwrap(), None);
+    assert_eq!(out.get(p).unwrap().as_deref(), Some("y"));
+}

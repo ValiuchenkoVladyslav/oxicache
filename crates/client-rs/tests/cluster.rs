@@ -623,3 +623,28 @@ fn short_replies(body: &[u8]) -> Vec<u8> {
     frame.extend_from_slice(&replies);
     frame
 }
+
+/// SETEX items are routed by their key like SETs, alone and in a batch.
+#[tokio::test]
+async fn set_ex_goes_to_the_key_owner() {
+    let (_servers, addrs) = servers(3);
+    let c = cluster(&addrs, Duration::from_secs(30)).await;
+    let keys: Vec<String> = (0..60).map(|i| format!("ttl:{i}")).collect();
+    let mut b = Batch::new();
+    for (i, k) in keys.iter().enumerate() {
+        b.set_ex(k, i as u32, Duration::from_millis(200)).unwrap();
+    }
+    c.batch(b).await.unwrap();
+    c.set_ex("single", 1u8, Duration::from_millis(200))
+        .await
+        .unwrap();
+    for (i, k) in keys.iter().enumerate() {
+        let owner = Client::connect(c.node_for(k), "t").await.unwrap();
+        assert_eq!(owner.get::<u32>(k).await.unwrap(), Some(i as u32), "{k}");
+    }
+    assert_eq!(c.get::<u8>("single").await.unwrap(), Some(1));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for k in keys.iter().chain([&"single".to_string()]) {
+        assert_eq!(c.get::<u32>(k).await.unwrap(), None, "{k} expired");
+    }
+}

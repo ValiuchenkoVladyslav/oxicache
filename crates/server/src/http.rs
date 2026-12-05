@@ -248,6 +248,7 @@ async fn handle(req: Request<Incoming>, shared: &Shared) -> Response<Full<Bytes>
         }
         "/get" => Op::Get,
         "/set" => Op::Set,
+        "/setex" => Op::SetEx,
         "/del" => Op::Del,
         "/batch" => Op::Batch,
         "/ping" => Op::Ping,
@@ -416,6 +417,23 @@ mod tests {
         assert_eq!(replies[2], (Status::NotFound as u8, Bytes::new()));
         let (st, body) = call(&mut c, "POST", "/del", &AUTH, b"k").await;
         assert_eq!((st, body.len()), (404, 0));
+    }
+
+    #[tokio::test]
+    async fn set_ex_path_takes_a_ttl() {
+        let s = server();
+        let mut c = connect(&s).await;
+        let set = wire::encode_set_ex(b"t", b"v", 60_000);
+        let (st, body) = call(&mut c, "POST", "/setex", &AUTH, &set).await;
+        assert_eq!((st, body.len()), (200, 0));
+        let (st, body) = call(&mut c, "POST", "/get", &AUTH, b"t").await;
+        assert_eq!((st, &body[..]), (200, &b"v"[..]));
+        assert!(s.shared.cache.get(b"t").unwrap().deadline() > 0);
+        s.shared.cache.advance(61_000);
+        let (st, body) = call(&mut c, "POST", "/get", &AUTH, b"t").await;
+        assert_eq!((st, body.len()), (404, 0));
+        let (st, _) = call(&mut c, "POST", "/setex", &AUTH, &[0; 3]).await;
+        assert_eq!(st, 400);
     }
 
     #[tokio::test]

@@ -852,3 +852,64 @@ docs/protocol.md cannot be produced through its API; it reads ext 0 as `undefine
 extensions are one table per process, so registering ours would change decoding for every
 other `msgpackr` user in the application; and it adds a native addon (`msgpackr-extract`) as
 an optional dependency. Not adopted.
+
+## Round 20: TTLs (2026-12-05)
+
+`SETEX` and per-entry expiry, built so that a cache that never uses them pays nothing.
+Measured on the engine alone, through `Cache`, with 16 B keys and 100 B values (loopback runs
+on this 4-CPU VM spread ±30 %, too wide for differences this size). Instruction counts are
+callgrind's over 250k SETs then 400k GETs. Wall time is min / median of 12 alternating runs
+pinned to one core: single GETs and 16-key GET batches over 50k resident keys, and 16-key SET
+batches drawing from 400k keys into 8 MiB, so every write evicts; "every entry with one" uses
+a one-hour TTL.
+
+| build | instructions, total | write path | read path |
+|---|---|---|---|
+| before | 662.1M | 460.5M | ~201M |
+| TTLs, none used | 647.5M (−2.2 %) | 445.8M | ~201.7M |
+| TTLs, every entry with one | 660.4M | 456.3M | — |
+
+| build | GET, ns | 16-key GET batch, ns/key | 16-key SET batch, ns/key |
+|---|---|---|---|
+| before | 64.9 / 92.9 | 41.6 / 43.0 | 192.0 / 232.6 |
+| TTLs, none used | 66.9 / 74.3 | 40.7 / 43.2 | 192.4 / 241.4 |
+| TTLs, every entry with one | 68.1 / 81.0 | 41.7 / 43.3 | 197.0 / 256.0 |
+
+All within this VM's run-to-run spread; the write path is slightly cheaper than before
+because of the `live_front` split below.
+
+How it stays free:
+
+- **No memory.** The deadline is a 40-bit millisecond reading (34 years) split over the five
+  bytes of padding the 32-byte entry header already had. Zero is no deadline, and the test
+  is one compare: `deadline - 1 < now` wraps for zero.
+- **No clock unless a deadline is involved.** `CLOCK_MONOTONIC_COARSE` through the vDSO,
+  3.5 ns a read against 23 ns for `CLOCK_MONOTONIC`, at the kernel tick's resolution
+  (1–4 ms). It is read at most once per request or batch, lazily: a hit on an entry without
+  a deadline, a write without one into a shard that never held one, and a delete of an entry
+  without one never read it.
+- **No deadline tests in shards without TTLs.** A shard sets a flag on its first write with a
+  deadline; until then its writes hand the queue walks a time of 0, which skips the test.
+  The crawler skips such shards too.
+- **Reclaim where the shard already is.** Every eviction and juggle step reads a queue's tail
+  through `live_front`; it now also pops expired tails, so an expired entry always goes
+  before a live one is evicted, at no extra cache miss. The fast path (the tail is live) is
+  inlined with a single lookup of the queue front; the popping loop is out of line. Before
+  that split, routing the tail checks through one non-inlined function cost writes +10 %
+  of instructions, and looking the front up twice another ~4 %.
+- **Readers never wait.** A reader that finds an expired entry answers not found and
+  reclaims it only if the shard's mutex is free (`try_lock`).
+- **A crawler for what nobody touches.** One background thread walks the shards that hold
+  TTLs, 256 queue slots per lock hold, pausing 1 ms between chunks. Passes are spaced 1–60 s
+  apart: the wait halves after a pass that found at least an eighth of the scanned entries
+  expired and doubles after one that did not, so a cache full of short TTLs is swept often and
+  one with long TTLs costs a pass a minute. It holds the cache weakly and stops with it.
+
+Tried and dropped: a clock thread storing a millisecond counter in an atomic every 1 ms, so
+that reading the time is one load. Its wake-ups cost 7–9 % wall time on single GETs on this
+box (it shares cores with the workers) — far more than the 3.5 ns vDSO read it saved.
+
+Trade-offs kept: a deadline is honoured to within one kernel tick; an expired entry reclaimed
+in the middle of a queue (by a reader or the crawler) leaves its queue slot behind, as a
+delete does, until it reaches the head or the queues are compacted; and there is no op to
+change a TTL without rewriting the value.
