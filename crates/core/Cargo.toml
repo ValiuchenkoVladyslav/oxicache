@@ -1,0 +1,19 @@
+[package]
+name = "oxicache-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "In-memory sharded segmented-LRU cache engine (memcached-style HOT/WARM/COLD) with TTLs, no networking"
+
+[dependencies]
+thiserror.workspace = true
+rapidhash = { version = "4.5", default-features = false, features = ["std"] }
+parking_lot = "0.12"
+crossbeam-epoch = "0.9"
+libc = "0.2"
+
+[features]
+# `Cache::for_tests` and `Cache::advance` (a clock offset, so TTL tests need
+# not sleep). The offset costs an atomic load per clock read: never enable
+# this outside tests.
+test-util = []

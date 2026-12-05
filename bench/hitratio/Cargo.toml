@@ -9,6 +9,6 @@ publish = false
 
 [dependencies]
 oxicache-client = { path = "../../crates/client-rs" }
-oxicache-server = { path = "../../crates/server" }
+oxicache-core = { path = "../../crates/core" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util"] }
 rmp-serde = "1"

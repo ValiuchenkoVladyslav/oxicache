@@ -186,7 +186,7 @@ available behind the same API); foldhash removed.
 
 ## Round 6: cuckoo index (2026-08-26)
 
-Replaced dashmap with a per-shard cuckoo hash index (`crates/server/src/cache/table.rs`):
+Replaced dashmap with a per-shard cuckoo hash index (`crates/core/src/table.rs`):
 eight 8-byte slots per 64-byte bucket, slot = 16-bit tag | 48-bit entry pointer, two
 candidate buckets per key computable from the hash, lock-free readers under a
 crossbeam-epoch pin taken once per batch, single writer under the existing shard mutex,
@@ -598,7 +598,7 @@ would not, but it needs a `set_many` variant that hands `Retired` back).
 ## Round 15: size-class slab on huge pages (2026-08-31)
 
 The round-8 plan, finally executed: entry allocations leave glibc for a process-wide
-size-class slab (`crates/server/src/cache/slab.rs`). Per-class free lists under short
+size-class slab (`crates/core/src/slab.rs`). Per-class free lists under short
 mutexes, fronted by per-thread magazines that refill/flush ~64 KiB of chunks at a time
 (drained to the lists when a thread exits); chunks are carved from 8 MiB regions,
 2 MiB-aligned and `MADV_HUGEPAGE`d. Classes: 64-byte steps to 1 KiB, then four per
@@ -709,7 +709,7 @@ All four point the same way, mildly in oxicache's favour.
 ## Round 17: memcached's segmented LRU, memory per record below memcached's (2026-11-30)
 
 The engine now uses memcached 1.6's default eviction, its segmented LRU, replacing the previous policy
-(`crates/server/src/cache/slru.rs`; policy and hit ratios in `bench/hitratio/README.md`).
+(`crates/core/src/slru.rs`; policy and hit ratios in `bench/hitratio/README.md`).
 oxicache has no TTL, flags or CAS, so the rest of the round cuts memory per record until it is
 at or below memcached's at every size.
 

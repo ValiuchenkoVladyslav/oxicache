@@ -6,6 +6,7 @@ license.workspace = true
 description = "In-memory cache server (TCP and HTTP front ends) using memcached-style segmented-LRU eviction"
 
 [dependencies]
+oxicache-core.workspace = true
 oxicache-wire.workspace = true
 bytes.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
@@ -15,10 +16,6 @@ tokio-rustls.workspace = true
 rustls-pki-types.workspace = true
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-rapidhash = { version = "4.5", default-features = false, features = ["std"] }
-parking_lot = "0.12"
-crossbeam-epoch = "0.9"
-libc = "0.2"
 subtle = "2.6"
 socket2 = "0.6"
 hyper = { version = "1", features = ["http1", "server"] }
@@ -26,4 +23,5 @@ hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 http-body-util = "0.1"
 
 [dev-dependencies]
+oxicache-core = { workspace = true, features = ["test-util"] }
 tokio = { workspace = true, features = ["test-util"] }

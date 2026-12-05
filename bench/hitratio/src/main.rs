@@ -116,7 +116,7 @@ enum Backend {
     Oxi(oxicache_client::Client),
     Mc(BufReader<TcpStream>),
     Lru(Lru),
-    Lib(oxicache_server::Cache),
+    Lib(oxicache_core::Cache),
 }
 
 struct Lru {
@@ -261,7 +261,7 @@ async fn main() {
         }),
         "lib" => {
             let (cap, shards) = a[2].split_once('/').unwrap();
-            Backend::Lib(oxicache_server::Cache::new(
+            Backend::Lib(oxicache_core::Cache::new(
                 cap.parse().unwrap(),
                 shards.parse().unwrap(),
             ))

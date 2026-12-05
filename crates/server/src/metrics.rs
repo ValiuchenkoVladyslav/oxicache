@@ -6,8 +6,8 @@
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
-use crate::cache::Cache;
 use crate::tcp::ConnLimit;
+use oxicache_core::Cache;
 
 /// Counters owned by the front ends: what was refused, not what the cache
 /// holds. Cache-level numbers (hits, misses, evictions, bytes, items) live
