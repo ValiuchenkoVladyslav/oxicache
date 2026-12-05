@@ -3,17 +3,18 @@
 #   podman run --rm -e OXICACHE_TOKEN=s3cret -p 4433:4433 oxicache
 # Configure with OXICACHE_* environment variables or flags (`oxicache-server --help`).
 
-FROM docker.io/library/rust:1-bookworm AS build
+FROM docker.io/library/rust:1-trixie AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 RUN cargo build --release --locked -p oxicache-server
 
-# glibc runtime: the server tunes glibc's allocator at startup, and TLS is
-# pure Rust, so nothing else is needed.
-FROM docker.io/library/debian:bookworm-slim
+# Distroless: glibc and libgcc_s, all the binary links (the server tunes
+# glibc's allocator, and TLS is pure Rust). No shell or package manager;
+# `nonroot` runs as uid 65532. Same Debian release as the build stage, so
+# the glibc matches.
+FROM gcr.io/distroless/cc-debian13:nonroot
 COPY --from=build /src/target/release/oxicache-server /usr/local/bin/oxicache-server
-USER 65534:65534
 # The per-thread tcache holds 7 chunks per size class by default; a 16-item
 # write batch retires entries in bursts that overflow it into the arena's
 # slow path. 1024 costs at most a few hundred KiB per thread and measured

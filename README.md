@@ -74,7 +74,7 @@ already sets it, so only bare-metal deployments need to.
 
 ### Container
 
-The `Dockerfile` builds the release binary on `debian:bookworm-slim`, for podman or docker:
+The `Dockerfile` builds the release binary and ships it on distroless (`gcr.io/distroless/cc-debian13`: glibc and nothing else, no shell, runs as a non-root user), for podman or docker:
 
 ```sh
 podman build -t oxicache .
