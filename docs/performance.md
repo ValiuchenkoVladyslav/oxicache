@@ -1158,9 +1158,9 @@ marked in its ghost, and its key coming back is a point for; an entry moved to F
 one hit is flagged, and leaving FREQUENT hit or not is a point for or against. Tried and
 dropped on the way: a counter clamped to ±64 (a run of returns while FREQUENT was the queue
 being evicted from flipped it; `burst` at 400k came out 0.383-0.399 run to run; the tallies
-are now judged when they hold 256 one-hit entries, and halved, so every 128 after the first), and moving one in 16 or 64 one-hit entries to
-FREQUENT as probes while not admitting them (costs the read-back traces their margin, or
-learns too slowly).
+are now judged when they hold 256 one-hit entries, and halved, so every 128 after the
+first), and moving one in 16 or 64 one-hit entries to FREQUENT as probes while not
+admitting them (costs the read-back traces their margin, or learns too slowly).
 
 ### Memory and CPU
 
@@ -1346,6 +1346,37 @@ against 178.4 and 135.4 against 189.7). The minima agree on seven of the ten; th
 are SET at 1000 B (+0.3 %), the 16-key SET batch at 100 B (+11 %, and −4 % in a 15-round
 run before it) and GET hit at 100 B (+9 %, and +2 % in that run; −6 % and −10 % by median). 90 % GET / 10 % SET, 16 shards, best / median of 9: 2 threads 3.24 / 2.97 →
 3.48 / 3.30 Mops/s, 4 threads 4.75 / 4.55 → 5.28 / 5.03.
+
+### Simplification, and the deadline in one word
+
+Two changes after the fixes that alter no decision.
+
+A simplification pass: the index has one removal function, which leaves a ghost when given
+a note, instead of two; the replacement step reports whether it made room and counts its
+own evictions, instead of returning a three-way result for the caller to count; and the
+bench tool's trace generators that differed in a parameter are merged.
+
+The deadline is one 64-bit field of the header instead of a byte and a word put together
+on every read. The header is still 32 bytes and now has no spare ones (it had three); the
+deadline is still clamped to 40 bits, so its top three bytes are there if a field is ever
+needed.
+
+Checked three ways. Nine replays (the patterns of `zipf`, `onehit`, `scan`, `burst`, `queue`
+and `turn` on one shard of 600 to 20,000 entries, and mixed value sizes) end with the same
+entries in the same queues with the same flags, and the same target, tallies, ghost and
+eviction counts, compared by hash before and after each change. The bench tool's eleven
+traces are bit-identical. And instructions, counted with the key hash's seed fixed: with
+the per-process random seed the same binary varies by ±0.4 % from run to run on a million
+SETs, which is more than either change, and with it fixed the counts repeat exactly (they
+are a little higher than the table's, which had the random seed).
+
+| work | after the fixes | simplified | deadline in one word |
+|---|---|---|---|
+| 1M evicting SETs | 4,028.1M | 4,023.1M (−5 per SET) | 4,020.1M (−3 per SET) |
+| 400k GETs | 133.91M | 133.91M | 133.81M (−2 per hit) |
+| 1M SETs, each read back | 4,374.1M | 4,369.1M | 4,364.1M |
+
+Both are under 0.15 %: worth having for the code, not for the speed.
 
 Not measured, as in round 23: memcached, and the front ends.
 

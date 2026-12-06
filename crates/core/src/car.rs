@@ -53,14 +53,14 @@
 //! queue. Dead bytes are tracked and the queues are compacted when they
 //! accumulate.
 //!
-//! An entry may carry a deadline (milliseconds on the [`clock`](super::clock),
-//! in header bytes that were padding, so a TTL costs no memory). Readers
-//! treat an entry past it as absent. It is reclaimed — removed from the
-//! index, its budget released, counted as expired rather than evicted —
-//! wherever the shard next meets it: at the tail of either queue (so an
-//! expired entry always goes before a live one is evicted), when a reader
-//! finds it and the mutex is free, or when the crawler ([`Shard::crawl`])
-//! walks past.
+//! An entry may carry a deadline (milliseconds on the
+//! [`clock`](super::clock), in its header, which is 32 bytes with or
+//! without, so a TTL costs no memory). Readers treat an entry past it as
+//! absent. It is reclaimed — removed from the index, its budget released,
+//! counted as expired rather than evicted — wherever the shard next meets
+//! it: at the tail of either queue (so an expired entry always goes before
+//! a live one is evicted), when a reader finds it and the mutex is free, or
+//! when the crawler ([`Shard::crawl`]) walks past.
 
 use std::collections::VecDeque;
 use std::mem::MaybeUninit;
@@ -211,20 +211,17 @@ struct Header {
     /// Slab class of the allocation, or [`GLIBC_CLASS`] for an entry too
     /// large for the slab, so `Drop` knows where to return it.
     class: u8,
-    /// The deadline, a 40-bit clock reading split over what used to be the
-    /// header's padding: bits 32..40 here, bits 0..32 in `deadline_lo`.
-    /// Zero is no deadline.
-    deadline_hi: u8,
-    deadline_lo: u32,
     /// [`YOUNG`] and [`ONCE`]. Apart from `flags` so that a reader's store
     /// of a hit can never put back a bit the writer has just cleared.
     stage: AtomicU8,
-    // Three spare bytes pad the header to 32.
+    /// The deadline, a clock reading up to [`MAX_DEADLINE`]; zero is no
+    /// deadline. One word, so the check every lookup makes is one load.
+    deadline: u64,
 }
 
 const HEADER: usize = std::mem::size_of::<Header>();
 const _: () = assert!(HEADER == 32, "entry header must stay 32 bytes");
-/// Latest deadline a header can hold: 2^40 ms is about 34 years of uptime,
+/// Latest deadline an entry is given: 2^40 ms is about 34 years of uptime,
 /// so a later one is as good as none.
 pub const MAX_DEADLINE: u64 = (1 << 40) - 1;
 /// Values at least this long are copied with non-temporal stores: their
@@ -363,9 +360,8 @@ impl Entry {
                 flags: AtomicU8::new(0),
                 lru: AtomicU8::new(RECENT),
                 class,
-                deadline_hi: (deadline >> 32) as u8,
-                deadline_lo: deadline as u32,
                 stage: AtomicU8::new(YOUNG),
+                deadline,
             });
             let data = p.as_ptr().cast::<u8>().add(HEADER);
             std::ptr::copy_nonoverlapping(key.as_ptr(), data, key.len());
@@ -414,8 +410,7 @@ impl Entry {
     /// The deadline, 0 for none.
     #[inline]
     pub fn deadline(&self) -> u64 {
-        let h = self.header();
-        ((h.deadline_hi as u64) << 32) | h.deadline_lo as u64
+        self.header().deadline
     }
 
     /// Whether the deadline has passed at clock reading `now`. One compare:

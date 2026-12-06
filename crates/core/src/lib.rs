@@ -5,13 +5,14 @@
 //! prefetch every key's candidate buckets before reading any of them.
 //!
 //! Entries may expire: a write can carry a TTL in milliseconds, kept as a
-//! deadline on a coarse monotonic clock in what was padding in the entry
-//! header. A lookup that finds an entry with a deadline reads the clock (at
-//! most once per call, so once per batch for the `_many` forms) and treats
-//! an expired entry as a miss; an entry without one never makes it read the
-//! clock. Expired entries are reclaimed wherever a shard meets them: before
-//! any live entry is evicted, by a reader that finds one, and by the
-//! background walk [`spawn_crawler`] starts for the ones nobody reads.
+//! deadline on a coarse monotonic clock in the entry header, which is no
+//! larger for it. A lookup that finds an entry with a deadline reads the
+//! clock (at most once per call, so once per batch for the `_many` forms)
+//! and treats an expired entry as a miss; an entry without one never makes
+//! it read the clock. Expired entries are reclaimed wherever a shard meets
+//! them: before any live entry is evicted, by a reader that finds one, and
+//! by the background walk [`spawn_crawler`] starts for the ones nobody
+//! reads.
 //!
 //! This crate is the engine alone, with no networking or async runtime: the
 //! `oxicache-server` crate puts TCP and HTTP front ends on top of it.
