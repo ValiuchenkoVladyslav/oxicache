@@ -912,7 +912,7 @@ impl Queues {
     /// The score leans against in one case: an entry moved to a FREQUENT
     /// that is empty is the next to leave it, and counts as unwanted with
     /// no time to be hit. Measured (round 25), leaving those out changes
-    /// the decision less often and the miss ratio by under 0.0003.
+    /// the decision less often and the miss ratio by 0.0003 at most.
     fn judge(&mut self, seen: u32, wanted: u32) {
         self.once_seen += seen;
         self.once_wanted += wanted;

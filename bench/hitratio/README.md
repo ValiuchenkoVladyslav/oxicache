@@ -29,6 +29,7 @@ filling each). `OXI_CAP`, `MC_MB` and `ITEMS` override the sizes; `ITEMS=0` skip
 | `burst`, `burst2` | a new key or a Zipf(0.9) key with equal odds, as in `onehit`, and every new key is read back once / twice and never again, 2-9 / 2-18 requests after its write; new keys are 33 % / 25 % of requests |
 | `queue` | the same, with every new key read once more, 500-5000 requests after its write |
 | `turn` | Zipf(0.99) over 1M keys for 300k requests, then a set of new keys read in a cycle eight times; the set is 4.5k, 18k, 52k, 90k then 216k keys |
+| `busy` | `turn`, with the Zipf requests going on while the set is read: one before each key of the cycle |
 
 `run.sh` runs the first four by default; name others after the request count. `burst` and `burst2`
 need the in-process backends (`lib`, `lru`), which replay the trace one request at a time: over
@@ -36,7 +37,7 @@ TCP a read that follows its write within a chunk would be sent before it.
 
 Miss ratio, 4M measured requests after warm-up. The oxicache columns are the engine in-process
 (`hitratio lib 28000000/1 <workload> 4000000`, and `33554432/4` for 32 MiB); memcached's are
-from the run that introduced each trace's row and were not repeated for the last seven.
+from the run that introduced each trace's row and were not repeated for the last eight.
 
 | workload | memcached 1.6.24, 100k items | oxicache, 100k items | exact LRU, 100k items | memcached, 32 MiB | oxicache, 32 MiB |
 |---|---|---|---|---|---|
@@ -51,6 +52,7 @@ from the run that introduced each trace's row and were not repeated for the last
 | burst2 | | 0.317 | 0.332 | | 0.309 |
 | queue | | 0.419 | 0.443 | | 0.407 |
 | turn | | 0.566 | 0.550 | | 0.562 |
+| busy | | 0.448 | 0.461 | | 0.322 |
 
 oxicache's policy is CAR with its ghosts kept in the index's free slots; how it was chosen,
 and what it scores at other sizes and shard counts, is in `docs/performance.md`, rounds 23

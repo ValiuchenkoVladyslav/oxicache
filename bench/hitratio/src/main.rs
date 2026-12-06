@@ -188,6 +188,27 @@ fn trace(workload: &str, n: usize, seed: u64) -> Vec<u64> {
             }
             out.truncate(n);
         }
+        "busy" => {
+            // `turn`, but the Zipf requests go on while the set is read:
+            // one before each key of the cycle.
+            let z = Zipf::new(1_000_000, 0.99);
+            for size in [4_500, 18_000, 52_000, 90_000, 216_000].into_iter().cycle() {
+                if out.len() >= n {
+                    break;
+                }
+                for _ in 0..300_000 {
+                    out.push(z.sample(&mut r));
+                }
+                for _ in 0..8 {
+                    for id in fresh..fresh + size {
+                        out.push(z.sample(&mut r));
+                        out.push(id);
+                    }
+                }
+                fresh += size;
+            }
+            out.truncate(n);
+        }
         other => panic!("unknown workload {other}"),
     }
     out
