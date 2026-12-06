@@ -409,9 +409,9 @@ const CRAWL_MAX_WAIT: u64 = 60_000;
 const CRAWL_PAUSE: Duration = Duration::from_millis(1);
 const CRAWL_IDLE: Duration = Duration::from_millis(100);
 
-/// Memcached's LRU crawler reduced to what a TTL needs (see
-/// [`spawn_crawler`]). How often a shard is walked follows how much each
-/// pass finds.
+/// The schedule of the background walk that reclaims expired entries
+/// nobody reads (see [`spawn_crawler`]). How often a shard is walked
+/// follows how much each pass finds.
 struct Crawler {
     sched: Box<[Sched]>,
 }

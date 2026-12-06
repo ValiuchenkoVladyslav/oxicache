@@ -129,7 +129,7 @@ const FROM_FREQUENT: u8 = 1;
 /// The entry left RECENT with one hit.
 const HIT_ONCE: u8 = 2;
 
-/// Queue an entry is in (`Header::lru`), also its index into `Queues::q`;
+/// Queue an entry is in (`Header::queue`), also its index into `Queues::q`;
 /// `DEAD` once it left the index.
 const RECENT: u8 = 0;
 const FREQUENT: u8 = 1;
@@ -207,7 +207,7 @@ struct Header {
     /// [`REFERENCED`] and [`HALF`].
     flags: AtomicU8,
     /// [`RECENT`], [`FREQUENT`] or [`DEAD`]; written under the mutex.
-    lru: AtomicU8,
+    queue: AtomicU8,
     /// Slab class of the allocation, or [`GLIBC_CLASS`] for an entry too
     /// large for the slab, so `Drop` knows where to return it.
     class: u8,
@@ -358,7 +358,7 @@ impl Entry {
                 hash,
                 klen,
                 flags: AtomicU8::new(0),
-                lru: AtomicU8::new(RECENT),
+                queue: AtomicU8::new(RECENT),
                 class,
                 stage: AtomicU8::new(YOUNG),
                 deadline,
@@ -476,13 +476,13 @@ impl Entry {
     }
 
     #[inline]
-    fn lru(&self) -> &AtomicU8 {
-        &self.header().lru
+    fn queue(&self) -> &AtomicU8 {
+        &self.header().queue
     }
 
     #[inline]
     fn live(&self) -> bool {
-        self.lru().load(Relaxed) != DEAD
+        self.queue().load(Relaxed) != DEAD
     }
 
     /// Record a hit: the first sets [`HALF`], the second [`REFERENCED`],
@@ -736,22 +736,22 @@ impl Queues {
     }
 
     #[inline]
-    fn pop(&mut self, lru: u8) -> Option<Entry> {
-        self.q[lru as usize].pop_front(&mut self.spare)
+    fn pop(&mut self, queue: u8) -> Option<Entry> {
+        self.q[queue as usize].pop_front(&mut self.spare)
     }
 
     #[inline]
-    fn push(&mut self, lru: u8, e: Entry) {
-        self.q[lru as usize].push_back(e, &mut self.spare);
+    fn push(&mut self, queue: u8, e: Entry) {
+        self.q[queue as usize].push_back(e, &mut self.spare);
     }
 
-    /// The first live, unexpired entry of `lru`, after dropping the dead
+    /// The first live, unexpired entry of `queue`, after dropping the dead
     /// ones ahead of it and reclaiming the expired ones. Every replacement
     /// step calls this, so the common case stays inline and the popping is
     /// out of line.
     #[inline(always)]
-    fn live_front(&mut self, lru: u8, cx: &Cx) -> Option<&Entry> {
-        let e: *const Entry = self.q[lru as usize].front()?;
+    fn live_front(&mut self, queue: u8, cx: &Cx) -> Option<&Entry> {
+        let e: *const Entry = self.q[queue as usize].front()?;
         // SAFETY: `e` points into the queue, which nothing changes before
         // this return. The raw pointer only works around the borrow checker
         // (the slow path borrows `self` again); looking the front up twice
@@ -760,21 +760,21 @@ impl Queues {
         if e.live() && !cx.expired(e) {
             return Some(e);
         }
-        self.clear_front(lru, cx);
-        self.q[lru as usize].front()
+        self.clear_front(queue, cx);
+        self.q[queue as usize].front()
     }
 
-    /// Pop dead and expired entries off the front of `lru` until a live,
+    /// Pop dead and expired entries off the front of `queue` until a live,
     /// unexpired one (or nothing) is left there.
     #[inline(never)]
-    fn clear_front(&mut self, lru: u8, cx: &Cx) {
-        while let Some(e) = self.q[lru as usize].front() {
+    fn clear_front(&mut self, queue: u8, cx: &Cx) {
+        while let Some(e) = self.q[queue as usize].front() {
             if !e.live() {
-                let e = self.pop(lru).unwrap();
+                let e = self.pop(queue).unwrap();
                 self.dead_bytes -= e.cost();
                 self.released += Retired::one(&e);
             } else if cx.expired(e) {
-                let e = self.pop(lru).unwrap();
+                let e = self.pop(queue).unwrap();
                 self.drop_popped(e, None, cx);
                 self.expired += 1;
             } else {
@@ -793,8 +793,8 @@ impl Queues {
         if let Some(h) = index.remove_if_same(&mut self.w, e.hash(), &e, ghost, cx.guard) {
             retire(h, cx.guard);
         }
-        self.bytes[e.lru().load(Relaxed) as usize] -= e.cost();
-        e.lru().store(DEAD, Relaxed);
+        self.bytes[e.queue().load(Relaxed) as usize] -= e.cost();
+        e.queue().store(DEAD, Relaxed);
         self.released += Retired::one(&e);
     }
 
@@ -821,19 +821,19 @@ impl Queues {
     /// Append `e`, just popped from its queue, to FREQUENT.
     fn promote(&mut self, e: Entry) {
         let cost = e.cost();
-        let from = e.lru().load(Relaxed);
+        let from = e.queue().load(Relaxed);
         self.bytes[from as usize] -= cost;
         self.bytes[FREQUENT as usize] += cost;
-        e.lru().store(FREQUENT, Relaxed);
+        e.queue().store(FREQUENT, Relaxed);
         self.push(FREQUENT, e);
     }
 
     /// Mark an entry removed from the index as dead and release its budget.
     fn kill(&mut self, e: &Entry) {
-        let lru = e.lru().swap(DEAD, Relaxed);
-        if lru != DEAD {
+        let queue = e.queue().swap(DEAD, Relaxed);
+        if queue != DEAD {
             let cost = e.cost();
-            self.bytes[lru as usize] -= cost;
+            self.bytes[queue as usize] -= cost;
             self.dead_bytes += cost;
         }
     }
@@ -858,28 +858,28 @@ impl Queues {
         let mut swept = 0;
         loop {
             let recent = self.bytes[RECENT as usize];
-            let mut lru = if recent > 0 && recent >= self.target {
+            let mut queue = if recent > 0 && recent >= self.target {
                 RECENT
             } else {
                 FREQUENT
             };
-            if self.live_front(lru, cx).is_none() {
-                lru ^= 1;
-                if self.live_front(lru, cx).is_none() {
+            if self.live_front(queue, cx).is_none() {
+                queue ^= 1;
+                if self.live_front(queue, cx).is_none() {
                     break;
                 }
             }
             if self.expired != expired {
                 break;
             }
-            let e = self.pop(lru).expect("a live front");
+            let e = self.pop(queue).expect("a live front");
             let f = e.flags().load(Relaxed);
             let twice = f & REFERENCED != 0;
-            if lru == FREQUENT && e.stage().load(Relaxed) & ONCE != 0 {
+            if queue == FREQUENT && e.stage().load(Relaxed) & ONCE != 0 {
                 self.judge(1, twice as u32);
             }
-            let once = lru == RECENT && !twice && f & HALF != 0;
-            if lru == RECENT && (twice || once) {
+            let once = queue == RECENT && !twice && f & HALF != 0;
+            if queue == RECENT && (twice || once) {
                 self.unhit_since = self.recent_evictions;
                 self.witness_at = self.recent_evictions + DRY_SPAN;
             }
@@ -889,12 +889,12 @@ impl Queues {
                 e.stage().store(if once { ONCE } else { 0 }, Relaxed);
                 self.promote(e);
             } else {
-                let mut note = if lru == FREQUENT { FROM_FREQUENT } else { 0 };
+                let mut note = if queue == FREQUENT { FROM_FREQUENT } else { 0 };
                 if once {
                     note |= HIT_ONCE;
                     self.judge(1, 0);
                 }
-                if lru == RECENT {
+                if queue == RECENT {
                     self.recent_evictions += 1;
                     if self.recent_evictions >= self.witness_at {
                         self.take_witness(e.hash(), cx.index.len() as u64);
@@ -1184,7 +1184,7 @@ impl Shard {
             // An overwrite is the same object with a new value: it keeps
             // its queue and its flags.
             Inserted::Replaced(old) => {
-                to = old.lru().load(Relaxed);
+                to = old.queue().load(Relaxed);
                 entry.flags().store(old.flags().load(Relaxed), Relaxed);
                 entry.stage().store(old.stage().load(Relaxed), Relaxed);
                 q.unlink(old, guard);
@@ -1197,7 +1197,7 @@ impl Shard {
             }
         }
         while q.used() + cost > self.capacity && q.replace(&cx) {}
-        entry.lru().store(to, Relaxed);
+        entry.queue().store(to, Relaxed);
         q.bytes[to as usize] += cost;
         if to == RECENT {
             q.age();
@@ -1271,14 +1271,14 @@ impl Shard {
         let mut c = Crawled::default();
         let mut q = self.q.lock();
         while c.scanned < budget {
-            let (lru, at) = q.crawl;
-            let fifo = &q.q[lru as usize];
+            let (queue, at) = q.crawl;
+            let fifo = &q.q[queue as usize];
             let (len, popped) = (fifo.len(), fifo.popped);
             let pos = at.saturating_sub(popped) as usize;
             if pos >= len {
-                let next = lru ^ 1;
+                let next = queue ^ 1;
                 q.crawl = (next, q.q[next as usize].popped);
-                if lru == FREQUENT {
+                if queue == FREQUENT {
                     c.done = true;
                     break;
                 }
@@ -1287,7 +1287,7 @@ impl Shard {
             let end = len.min(pos + budget - c.scanned);
             for i in pos..end {
                 let Queues { w, q: queues, .. } = &mut *q;
-                let fifo = &queues[lru as usize];
+                let fifo = &queues[queue as usize];
                 if let Some(e) = fifo.get(i + AHEAD) {
                     e.prefetch_header();
                 }
@@ -1301,7 +1301,7 @@ impl Shard {
                 }
             }
             c.scanned += end - pos;
-            q.crawl = (lru, popped + end as u64);
+            q.crawl = (queue, popped + end as u64);
         }
         q.expired += c.expired as u64;
         self.maybe_compact(&mut q);
@@ -1339,14 +1339,14 @@ impl Shard {
             crawl,
             ..
         } = q;
-        for (lru, v) in queues.iter_mut().enumerate() {
+        for (queue, v) in queues.iter_mut().enumerate() {
             // Stable: re-append live entries in one walk, so blocks stay
             // full. Prefetching headers ahead overlaps the liveness misses.
             const AHEAD: usize = 8;
             let n = v.len();
             // A crawler position in this queue is renumbered to count only
             // the surviving slots ahead of it.
-            let ahead = if crawl.0 as usize == lru {
+            let ahead = if crawl.0 as usize == queue {
                 crawl.1.saturating_sub(v.popped) as usize
             } else {
                 0
@@ -1362,7 +1362,7 @@ impl Shard {
                     v.push_back(e, spare);
                 }
             }
-            if crawl.0 as usize == lru {
+            if crawl.0 as usize == queue {
                 crawl.1 = v.popped + kept as u64;
             }
         }
@@ -1433,7 +1433,7 @@ mod tests {
     fn queue_of(s: &Shard, i: usize) -> Option<u8> {
         let g = epoch::pin();
         s.get(h(&key(i)), &key(i), &g)
-            .map(|e| e.lru().load(Relaxed))
+            .map(|e| e.queue().load(Relaxed))
     }
 
     /// Live entries and bytes found by walking the queues, per queue.
@@ -1442,7 +1442,7 @@ mod tests {
         for (i, v) in q.q.iter().enumerate() {
             for e in v.iter().filter(|e| e.live()) {
                 assert_eq!(
-                    e.lru().load(Relaxed) as usize,
+                    e.queue().load(Relaxed) as usize,
                     i,
                     "entry in the wrong queue"
                 );
@@ -2420,11 +2420,11 @@ mod tests {
         let expired = crawl_pass(&s, 100, || {
             // Rotate the head of the queue being crawled to its tail.
             let mut q = s.q.lock();
-            let lru = q.crawl.0;
+            let queue = q.crawl.0;
             for _ in 0..64 {
-                let Some(e) = q.pop(lru) else { break };
+                let Some(e) = q.pop(queue) else { break };
                 if e.live() {
-                    q.push(lru, e);
+                    q.push(queue, e);
                 } else {
                     q.dead_bytes -= e.cost();
                     q.released += Retired::one(&e);
