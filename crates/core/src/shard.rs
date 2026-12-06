@@ -950,9 +950,8 @@ impl Queues {
     #[cold]
     fn take_witness(&mut self, hash: u64, len: u64) {
         let now = self.recent_evictions;
-        let at = |w: &(u64, u64)| w.1;
-        *self.witness.iter_mut().min_by_key(|w| at(w)).unwrap() = (hash, now);
-        let oldest = self.witness.iter().map(at).min().unwrap();
+        *self.witness.iter_mut().min_by_key(|w| w.1).unwrap() = (hash, now);
+        let oldest = self.witness.iter().map(|w| w.1).min().unwrap();
         self.witness_at = (now + WITNESS_GAP).max(if oldest == 0 { 0 } else { oldest + len });
     }
 
@@ -2485,46 +2484,29 @@ mod tests {
                 hit(&s, i);
             }
         }
-        let g = epoch::pin();
         // Before the deadlines nothing goes.
-        let mut passes = 0;
-        let (mut scanned, mut expired) = (0, 0);
-        loop {
-            let c = s.crawl(256, 10, &g);
-            assert!(c.scanned <= 256);
-            scanned += c.scanned;
-            expired += c.expired;
-            if c.done {
-                passes += 1;
-                break;
-            }
-        }
-        assert_eq!((passes, expired), (1, 0));
-        assert_eq!(scanned, 3000);
+        assert_eq!(crawl_pass(&s, 256, 10, || {}), (3000, 0));
         // After them, every expired entry goes and nothing else does.
-        let mut expired = 0;
-        while !{
-            let c = s.crawl(100, 100, &g);
-            expired += c.expired;
-            c.done
-        } {}
-        assert_eq!(expired, 2000);
+        assert_eq!(crawl_pass(&s, 100, 100, || {}).1, 2000);
         assert_eq!(s.len(), 1000);
         assert_eq!(s.stats.expired.load(Relaxed), 2000);
         assert!((0..3000).all(|i| get(&s, &key(i)).is_some() == (i % 3 == 0)));
         assert_eq!(walk(&s.q.lock()), 1000);
     }
 
-    /// Run one crawl pass at clock reading `ms`, calling `between` after
-    /// every chunk; what it reclaimed.
-    fn crawl_pass(s: &Shard, ms: u64, mut between: impl FnMut()) -> usize {
+    /// Run one crawl pass in chunks of `budget` at clock reading `ms`,
+    /// calling `between` after every chunk; the slots it looked at and the
+    /// entries it reclaimed.
+    fn crawl_pass(s: &Shard, budget: usize, ms: u64, mut between: impl FnMut()) -> (usize, usize) {
         let g = epoch::pin();
-        let mut expired = 0;
+        let (mut scanned, mut expired) = (0, 0);
         loop {
-            let c = s.crawl(256, ms, &g);
+            let c = s.crawl(budget, ms, &g);
+            assert!(c.scanned <= budget);
+            scanned += c.scanned;
             expired += c.expired;
             if c.done {
-                return expired;
+                return (scanned, expired);
             }
             between();
         }
@@ -2540,7 +2522,7 @@ mod tests {
             set_ttl(&s, i, 40, 50, 1);
         }
         assert_eq!(s.len(), n, "all resident");
-        assert_eq!(crawl_pass(&s, 100, || {}), n);
+        assert_eq!(crawl_pass(&s, 256, 100, || {}).1, n);
         assert_eq!(s.len(), 0);
     }
 
@@ -2553,7 +2535,7 @@ mod tests {
         for i in 0..n {
             set_ttl(&s, i, 40, if i % 2 == 0 { 0 } else { 50 }, 1);
         }
-        let expired = crawl_pass(&s, 100, || {
+        let (_, expired) = crawl_pass(&s, 256, 100, || {
             // Rotate the front of the queue being crawled to its back.
             let mut q = s.q.lock();
             let queue = q.crawl.0;
