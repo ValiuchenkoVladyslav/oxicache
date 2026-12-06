@@ -34,12 +34,21 @@
 //!   hit carries a flag, and leaving FREQUENT hit again or not is a point
 //!   for or against. One-hit entries move to FREQUENT while at least one
 //!   in [`ONCE_ODDS`] proves wanted, and are evicted otherwise.
+//! - A working set of new keys read in a cycle is the one thing ghosts can
+//!   be too short-lived for: with RECENT small, every key is evicted long
+//!   before its turn comes round, and comes back after more evictions than
+//!   a ghost counts for or, in a full index, lasts. So while RECENT is
+//!   evicting keys nobody read, the shard remembers two of them by hash.
+//!   When both come back from the same distance and the shard has had
+//!   hardly a hit meanwhile, RECENT is given room for the cycle
+//!   ([`Queues::dry_return`]). A scan, whose keys do not come back, and a
+//!   cycle beside keys that are still being read, change nothing.
 //!
-//! Reads never take the mutex: they hit the index and set the reference bit
-//! with a relaxed store. Every queue is a plain FIFO; all moves happen at
-//! the tails, inside a write.
+//! Reads never take the mutex: they hit the index and set a hit flag with
+//! a relaxed store. Every queue is a plain FIFO; all moves happen at the
+//! tails, inside a write.
 //!
-//! Entries are immutable once created apart from that bit; removing one
+//! Entries are immutable once created apart from their flags; removing one
 //! marks it dead and it is skipped lazily when it reaches the head of its
 //! queue. Dead bytes are tracked and the queues are compacted when they
 //! accumulate.
@@ -96,16 +105,22 @@ const ONCE_ODDS: u32 = 17;
 /// One-hit entries judged between two decisions. The tallies are halved at
 /// each, so a decision rests on about twice as many.
 const JUDGE_EVERY: u32 = 256;
+/// What makes a shard dry (see [`Queues::dry_return`]): under one hit to
+/// this many evictions from RECENT, over at least [`DRY_SPAN`] of them.
+const DRY_ODDS: u64 = 2;
+const DRY_SPAN: u64 = 64;
 
-/// `Header::flags`. Hit at least twice (see [`Entry::touch`]); set by
-/// readers, cleared under the mutex.
+/// `Header::flags`, the hits readers record. Hit at least twice (see
+/// [`Entry::touch`]); cleared under the mutex.
 const REFERENCED: u8 = 1;
-/// Hit once; set by readers.
+/// Hit once.
 const HALF: u8 = 2;
-/// A new entry's flag until [`YOUTH`] writes later; cleared under the mutex.
-const YOUNG: u8 = 4;
+
+/// `Header::stage`, written only under the mutex. A new entry's bit until
+/// [`YOUTH`] writes later.
+const YOUNG: u8 = 1;
 /// Moved to FREQUENT on one hit, and not seen at its tail since.
-const ONCE: u8 = 8;
+const ONCE: u8 = 2;
 
 /// Evictions a ghost counts for, in a shard of `len` entries: three
 /// quarters as many. The index keeps ghosts for as long as it has slots to
@@ -187,7 +202,7 @@ struct Header {
     len: u32,
     hash: u64,
     klen: u32,
-    /// [`REFERENCED`], [`HALF`], [`YOUNG`] and [`ONCE`].
+    /// [`REFERENCED`] and [`HALF`].
     flags: AtomicU8,
     /// [`RECENT`], [`FREQUENT`] or [`DEAD`]; written under the mutex.
     lru: AtomicU8,
@@ -199,7 +214,10 @@ struct Header {
     /// Zero is no deadline.
     deadline_hi: u8,
     deadline_lo: u32,
-    // Four spare bytes pad the header to 32.
+    /// [`YOUNG`] and [`ONCE`]. Apart from `flags` so that a reader's store
+    /// of a hit can never put back a bit the writer has just cleared.
+    stage: AtomicU8,
+    // Three spare bytes pad the header to 32.
 }
 
 const HEADER: usize = std::mem::size_of::<Header>();
@@ -340,11 +358,12 @@ impl Entry {
                 len,
                 hash,
                 klen,
-                flags: AtomicU8::new(YOUNG),
+                flags: AtomicU8::new(0),
                 lru: AtomicU8::new(RECENT),
                 class,
                 deadline_hi: (deadline >> 32) as u8,
                 deadline_lo: deadline as u32,
+                stage: AtomicU8::new(YOUNG),
             });
             let data = p.as_ptr().cast::<u8>().add(HEADER);
             std::ptr::copy_nonoverlapping(key.as_ptr(), data, key.len());
@@ -455,6 +474,11 @@ impl Entry {
     }
 
     #[inline]
+    fn stage(&self) -> &AtomicU8 {
+        &self.header().stage
+    }
+
+    #[inline]
     fn lru(&self) -> &AtomicU8 {
         &self.header().lru
     }
@@ -468,31 +492,30 @@ impl Entry {
     /// and while the entry is young every hit is the first. Loaded before
     /// it is stored: a popular entry's flags are already set, and storing
     /// them again would take the header line exclusive on every hit, away
-    /// from the other readers of that key. A hit racing with another or
-    /// with the writer is kept or lost, either of which the policy
-    /// tolerates.
+    /// from the other readers of that key. A hit racing with another, or
+    /// with the writer clearing the flags, is kept or lost, either of which
+    /// the policy tolerates; what only the writer may change is in `stage`.
     #[inline]
     pub(super) fn touch(&self) {
         let f = self.flags().load(Relaxed);
         if f & REFERENCED == 0 {
-            let to = if f & (YOUNG | HALF) == HALF {
-                f | REFERENCED
-            } else {
-                f | HALF
-            };
-            if to != f {
-                self.flags().store(to, Relaxed);
+            if f & HALF == 0 {
+                self.flags().store(f | HALF, Relaxed);
+            } else if self.stage().load(Relaxed) & YOUNG == 0 {
+                self.flags().store(f | REFERENCED, Relaxed);
             }
         }
     }
 
-    /// End the entry's youth; a second hit counts from here on.
+    /// End the entry's youth, so that a second hit counts from here on.
+    /// Returns whether it was young.
     #[inline]
-    fn grow_up(&self) {
-        let f = self.flags().load(Relaxed);
-        if f & YOUNG != 0 {
-            self.flags().store(f & !YOUNG, Relaxed);
+    fn grow_up(&self) -> bool {
+        let s = self.stage().load(Relaxed);
+        if s & YOUNG != 0 {
+            self.stage().store(s & !YOUNG, Relaxed);
         }
+        s & YOUNG != 0
     }
 }
 
@@ -661,6 +684,22 @@ struct Queues {
     /// Those that were wanted again: written again while their ghost
     /// lasted, or hit again in FREQUENT.
     once_wanted: u32,
+    /// Entries RECENT has evicted, and the count when it last gave up one
+    /// that had been hit: since then it has been fed keys nobody read, as
+    /// by a scan.
+    recent_evictions: u64,
+    unhit_since: u64,
+    /// Two keys evicted during such a run, by hash, with the count at
+    /// their eviction, so that one written again tells how long a cycle
+    /// the keys come round in (see [`dry_return`](Self::dry_return)); and
+    /// the count at which the older is replaced.
+    witness: [(u64, u64); 2],
+    witness_at: u64,
+    /// The last witness that came back: how many evictions it had been
+    /// gone, and the two counts the shard is dry by.
+    dry_age: u64,
+    hits_seen: u64,
+    evictions_seen: u64,
     /// Bytes held by dead entries still sitting in a queue.
     dead_bytes: usize,
     /// What leaving the queues released since the caller last took it.
@@ -767,22 +806,22 @@ impl Queues {
     }
 
     /// Before a push to RECENT: the entry whose youth the new one ends is
-    /// young no longer. Two of them when RECENT is short, as the quarter
-    /// mark moves with its length and can step over an entry; whatever it
-    /// missed is caught [`YOUTH`] pushes back. Compaction only brings
-    /// entries closer to the back, so none passes that point unseen.
+    /// young no longer. Youth lasts [`YOUTH`] writes, or a quarter of
+    /// RECENT's length (one write at least) if that is less. That shorter
+    /// mark moves with the length, and when the queue shrinks it jumps over
+    /// entries, so there the ones before it grow up too, as far as the
+    /// first that already has. Compaction only brings entries closer to the
+    /// back, so none passes either mark unseen.
     #[inline]
     fn age(&self) {
         let recent = &self.q[RECENT as usize];
         let len = recent.len();
-        let quarter = len / 4;
-        for back in [YOUTH, quarter] {
-            if let Some(e) = len.checked_sub(back).and_then(|i| recent.get(i)) {
-                e.grow_up();
-            }
-            if quarter >= YOUTH {
-                break;
-            }
+        let youth = YOUTH.min((len / 4).max(1));
+        let Some(mut i) = len.checked_sub(youth) else {
+            return;
+        };
+        while recent.get(i).is_some_and(Entry::grow_up) && youth < YOUTH && i > 0 {
+            i -= 1;
         }
     }
 
@@ -842,21 +881,29 @@ impl Queues {
             let e = self.pop(lru).expect("a live front");
             let f = e.flags().load(Relaxed);
             let twice = f & REFERENCED != 0;
-            if lru == FREQUENT && f & ONCE != 0 {
+            if lru == FREQUENT && e.stage().load(Relaxed) & ONCE != 0 {
                 self.judge(1, twice as u32);
             }
             let once = lru == RECENT && !twice && f & HALF != 0;
+            if lru == RECENT && (twice || once) {
+                self.unhit_since = self.recent_evictions;
+                self.witness_at = self.recent_evictions + DRY_SPAN;
+            }
             if swept < SWEEP_MAX && (twice || (once && self.admit_once)) {
                 swept += 1;
-                e.flags()
-                    .store(if once { HALF | ONCE } else { HALF }, Relaxed);
+                e.flags().store(HALF, Relaxed);
+                e.stage().store(if once { ONCE } else { 0 }, Relaxed);
                 self.relink(e, FREQUENT);
             } else {
                 let mut note = if lru == FREQUENT { FROM_FREQUENT } else { 0 };
                 if once {
                     note |= HIT_ONCE;
-                    if !self.admit_once {
-                        self.judge(1, 0);
+                    self.judge(1, 0);
+                }
+                if lru == RECENT {
+                    self.recent_evictions += 1;
+                    if self.recent_evictions >= self.witness_at {
+                        self.take_witness(e.hash(), cx.index.len() as u64);
                     }
                 }
                 self.drop_popped(e, Some(note), cx);
@@ -895,6 +942,68 @@ impl Queues {
         } else {
             let step = (frequent / (recent + 1)).max(1) * ADAPT * cost;
             self.target = self.target.saturating_add(step).min(capacity);
+        }
+    }
+
+    /// Remember the key RECENT is evicting as a witness, in place of the
+    /// older one. The first is taken [`DRY_SPAN`] evictions into a run of
+    /// unread keys and the second as many later; after that each is
+    /// replaced once it has been gone for `len` evictions, the shard's
+    /// entries, which is longer than a cycle that fits.
+    #[cold]
+    fn take_witness(&mut self, hash: u64, len: u64) {
+        let now = self.recent_evictions;
+        let old = (self.witness[0].1 > self.witness[1].1) as usize;
+        self.witness[old] = (hash, now);
+        let other = self.witness[old ^ 1].1;
+        self.witness_at = if other > self.unhit_since {
+            other + len.max(DRY_SPAN)
+        } else {
+            now + DRY_SPAN
+        };
+    }
+
+    /// The witness in slot `i` was written again: a key evicted while
+    /// RECENT was being fed keys nobody read has come back, and how many
+    /// evictions that took, with the entries RECENT held it for, is the
+    /// length of its cycle. If the witness before it came back from the same
+    /// distance, and between the two the shard had hardly a hit (`hits` is
+    /// its count), the new keys are a working set read in a cycle, what
+    /// FREQUENT holds is no longer wanted, and RECENT is too small to keep
+    /// a key until its turn comes round: give RECENT room for the cycle,
+    /// unless that is longer than the shard's `len` entries.
+    ///
+    /// Ghost hits get there too while the index has ghosts to spare. When
+    /// it is full, a cycle that nearly fills the shard is several times
+    /// longer than a ghost lasts, hardly a key comes back recognised, and
+    /// [`ADAPT`] entries for each of those take tens of rounds.
+    #[cold]
+    fn dry_return(&mut self, i: usize, cost: usize, capacity: usize, len: usize, hits: u64) {
+        let (_, at) = std::mem::take(&mut self.witness[i]);
+        // Its slot is free: the next key evicted takes it.
+        self.witness_at = self.recent_evictions;
+        let now = self.recent_evictions;
+        let age = now - at;
+        let recent = self.q[RECENT as usize].len() as u64;
+        if at <= self.unhit_since || age + recent > len as u64 {
+            return;
+        }
+        let same = age.abs_diff(self.dry_age) <= age / 32;
+        let span = now - self.evictions_seen;
+        if same && span < DRY_SPAN {
+            // Too few evictions since the last one to call them dry.
+            return;
+        }
+        let dry = hits.wrapping_sub(self.hits_seen).saturating_mul(DRY_ODDS) <= span;
+        self.dry_age = age;
+        self.hits_seen = hits;
+        self.evictions_seen = now;
+        if same && dry {
+            // Room for the whole cycle and a little over, taking this
+            // entry's cost for every key's.
+            let cycle = usize::try_from(age + recent).unwrap_or(usize::MAX);
+            let room = (cycle + cycle / 32 + 1).saturating_mul(cost);
+            self.target = self.target.max(room).min(capacity);
         }
     }
 }
@@ -988,6 +1097,13 @@ impl Shard {
                 admit_once: false,
                 once_seen: 0,
                 once_wanted: 0,
+                recent_evictions: 0,
+                unhit_since: 0,
+                witness: [(0, 0); 2],
+                witness_at: DRY_SPAN,
+                dry_age: 0,
+                hits_seen: 0,
+                evictions_seen: 0,
                 dead_bytes: 0,
                 released: Retired::default(),
                 expired: 0,
@@ -1057,28 +1173,37 @@ impl Shard {
         // The new entry is not in any queue yet, so eviction cannot reach it.
         let mut to = RECENT;
         match self.index.insert(&mut q.w, hash, entry.clone(), guard) {
-            Inserted::New(ghost) if ghost.is_none_or(|g| g.age > ghost_life(self.index.len())) => {}
-            // Evicted not long ago and wanted again: it starts in FREQUENT
-            // as an entry does that was moved there.
             Inserted::New(ghost) => {
-                let note = ghost.expect("checked above").note;
-                to = FREQUENT;
-                entry.flags().store(HALF, Relaxed);
-                if note & HIT_ONCE != 0 {
-                    q.judge(0, 1);
+                let len = self.index.len();
+                // Evicted not long ago and wanted again: it starts in
+                // FREQUENT as an entry does that was moved there.
+                if let Some(g) = ghost
+                    && g.age <= ghost_life(len)
+                {
+                    to = FREQUENT;
+                    entry.flags().store(HALF, Relaxed);
+                    entry.stage().store(0, Relaxed);
+                    if g.note & HIT_ONCE != 0 {
+                        q.judge(0, 1);
+                    }
+                    q.adapt(
+                        g.note & FROM_FREQUENT != 0,
+                        cost,
+                        self.capacity,
+                        self.index.ghosts(),
+                    );
                 }
-                q.adapt(
-                    note & FROM_FREQUENT != 0,
-                    cost,
-                    self.capacity,
-                    self.index.ghosts(),
-                );
+                if let Some(i) = q.witness.iter().position(|w| w.0 == hash) {
+                    let hits = self.stats.get_hits.load(Relaxed);
+                    q.dry_return(i, cost, self.capacity, len, hits);
+                }
             }
             // An overwrite is the same object with a new value: it keeps
             // its queue and its flags.
             Inserted::Replaced(old) => {
                 to = old.lru().load(Relaxed);
                 entry.flags().store(old.flags().load(Relaxed), Relaxed);
+                entry.stage().store(old.stage().load(Relaxed), Relaxed);
                 q.unlink(old, guard);
             }
             // Colliding hashes filled both of the key's buckets; the index
@@ -1311,10 +1436,18 @@ mod tests {
         s.get(h(&key(i)), &key(i), &g).map(|e| e.touch()).is_some()
     }
 
+    /// `YOUNG` and `ONCE` as [`state`] shows them: above the hit flags.
+    const YOUNG: u8 = super::YOUNG << 2;
+    const ONCE: u8 = super::ONCE << 2;
+
+    /// An entry's hit flags and stage bits in one value.
+    fn state(e: &Entry) -> u8 {
+        e.flags().load(Relaxed) | e.stage().load(Relaxed) << 2
+    }
+
     fn flags_of(s: &Shard, i: usize) -> u8 {
         let g = epoch::pin();
-        let e = s.get(h(&key(i)), &key(i), &g).expect("resident");
-        e.flags().load(Relaxed)
+        state(&s.get(h(&key(i)), &key(i), &g).expect("resident"))
     }
 
     fn queue_of(s: &Shard, i: usize) -> Option<u8> {
@@ -1422,23 +1555,43 @@ mod tests {
         set(&s, 0, 10);
         let g = epoch::pin();
         let e = s.get(h(&key(0)), &key(0), &g).unwrap();
-        assert_eq!(e.flags().load(Relaxed), YOUNG);
+        assert_eq!(state(&e), YOUNG);
         e.touch();
-        assert_eq!(e.flags().load(Relaxed), YOUNG | HALF);
+        assert_eq!(state(&e), YOUNG | HALF);
         e.touch();
-        assert_eq!(e.flags().load(Relaxed), YOUNG | HALF);
-        e.grow_up();
-        assert_eq!(e.flags().load(Relaxed), HALF);
+        assert_eq!(state(&e), YOUNG | HALF);
+        assert!(e.grow_up());
+        assert!(!e.grow_up());
+        assert_eq!(state(&e), HALF);
         e.touch();
-        assert_eq!(e.flags().load(Relaxed), HALF | REFERENCED);
+        assert_eq!(state(&e), HALF | REFERENCED);
         e.touch();
-        assert_eq!(e.flags().load(Relaxed), HALF | REFERENCED);
+        assert_eq!(state(&e), HALF | REFERENCED);
         // Never hit while young: still two.
-        e.flags().store(ONCE, Relaxed);
+        e.flags().store(0, Relaxed);
+        e.stage().store(super::ONCE, Relaxed);
         e.touch();
-        assert_eq!(e.flags().load(Relaxed), ONCE | HALF);
+        assert_eq!(state(&e), ONCE | HALF);
         e.touch();
-        assert_eq!(e.flags().load(Relaxed), ONCE | HALF | REFERENCED);
+        assert_eq!(state(&e), ONCE | HALF | REFERENCED);
+    }
+
+    /// A reader stores the hit flags it computed from an earlier load. If
+    /// the writer ended the entry's youth in between, that store must not
+    /// bring it back: the entry would never count a second hit again.
+    #[test]
+    fn a_late_hit_cannot_make_an_entry_young_again() {
+        let s = shard(1 << 20);
+        set(&s, 0, 10);
+        let g = epoch::pin();
+        let e = s.get(h(&key(0)), &key(0), &g).unwrap();
+        // The reader's half of a hit: load, then (later) store.
+        let loaded = e.flags().load(Relaxed);
+        assert!(e.grow_up());
+        e.flags().store(loaded | HALF, Relaxed);
+        assert_eq!(state(&e), HALF);
+        e.touch();
+        assert_eq!(state(&e), HALF | REFERENCED);
     }
 
     /// Youth ends `YOUTH` writes after the entry's own; from then on a
@@ -1479,22 +1632,67 @@ mod tests {
     }
 
     /// In a RECENT shorter than four times `YOUTH`, youth is a quarter of
-    /// its length.
+    /// its length, and one write at least.
     #[test]
     fn youth_is_a_quarter_of_a_short_queue() {
         let s = shard(1 << 20);
-        for i in 0..40 {
+        for i in 0..3 {
+            set(&s, i, 10);
+            assert_eq!(flags_of(&s, i), YOUNG);
+            assert!((0..i).all(|k| flags_of(&s, k) == 0), "after {i}");
+        }
+        for i in 3..40 {
             set(&s, i, 10);
         }
-        assert!((3..=30).all(|i| flags_of(&s, i) == 0));
+        assert!((0..=30).all(|i| flags_of(&s, i) == 0));
         assert!((31..40).all(|i| flags_of(&s, i) == YOUNG));
-        // The quarter mark stepped over the first three while the queue
-        // was under four entries; they wait for the `YOUTH` mark.
-        assert!((0..3).all(|i| flags_of(&s, i) == YOUNG));
-        for i in 40..YOUTH + 3 {
-            set(&s, i, 10);
+    }
+
+    /// Two hits on an entry count as two as soon as another has been
+    /// written, however few the shard holds.
+    #[test]
+    fn two_hits_count_in_a_shard_of_three() {
+        let s = shard(3 * cost_of(10, 100));
+        let mut kept = 0;
+        for i in 0..200 {
+            set(&s, i, 100);
+            if i >= 2 {
+                hit(&s, i - 1);
+                hit(&s, i - 1);
+                kept += (queue_of(&s, i - 2) == Some(FREQUENT)) as usize;
+            }
         }
-        assert!((0..3).all(|i| flags_of(&s, i) == 0));
+        assert!(kept > 150, "{kept} of 198 reached FREQUENT");
+    }
+
+    /// When a short RECENT shrinks, its quarter mark jumps back over
+    /// entries that were young; they grow up with the next write instead
+    /// of staying young to the tail.
+    #[test]
+    fn youth_follows_a_queue_that_shrinks() {
+        let small = cost_of(10, 100);
+        let s = shard(40 * small);
+        for i in 0..40 {
+            set(&s, i, 100);
+        }
+        assert!((31..40).all(|i| flags_of(&s, i) == YOUNG));
+        // One large value takes the room of half the queue.
+        s.set(
+            &key(900),
+            &vec![0u8; 20 * small],
+            h(&key(900)),
+            0,
+            || 1,
+            &epoch::pin(),
+        );
+        let left: Vec<usize> = (0..40).filter(|&i| queue_of(&s, i).is_some()).collect();
+        assert!(left.len() < 25 && left.len() > 8, "{} left", left.len());
+        // A quarter of them are young, counting the entry just written.
+        assert_eq!(flags_of(&s, 900), YOUNG);
+        let young = left.len() / 4 - 1;
+        let (old, new) = left.split_at(left.len() - young);
+        assert!(old.iter().all(|&i| flags_of(&s, i) == 0), "{left:?}");
+        assert!(new.iter().all(|&i| flags_of(&s, i) == YOUNG), "{left:?}");
     }
 
     /// Compaction closes the gaps dead entries left, which can only bring
@@ -1854,6 +2052,104 @@ mod tests {
         }
         let distinct = requests / 8 + window;
         assert!(misses <= distinct, "{misses} misses for {distinct} keys");
+    }
+
+    /// A look-aside read as `Cache` does it: a hit is counted, a miss
+    /// writes the key.
+    fn access(s: &Shard, k: usize) -> bool {
+        let found = hit(s, k);
+        if found {
+            s.stats.get_hits.fetch_add(1, Relaxed);
+        } else {
+            set(s, k, 100);
+        }
+        found
+    }
+
+    /// A shard of `n` entries as a long skewed phase leaves it: FREQUENT
+    /// full of keys (`10_000..`) that are no longer read, and next to no
+    /// RECENT.
+    fn after_a_skewed_phase(n: usize) -> Shard {
+        let s = shard(n * cost_of(10, 100));
+        for i in 0..n {
+            set(&s, 10_000 + i, 100);
+        }
+        // Past their youth for all but the last few, then hit twice.
+        for i in 0..n {
+            hit(&s, 10_000 + i);
+            hit(&s, 10_000 + i);
+        }
+        s.q.lock().target = 0;
+        for i in 0..n {
+            set(&s, 20_000 + i, 100);
+        }
+        assert!(s.q.lock().q[FREQUENT as usize].len() > n * 9 / 10);
+        s
+    }
+
+    /// The case ghosts cannot settle: a new working set, read in a cycle
+    /// longer than a ghost counts for, in a shard whose RECENT is a sliver.
+    /// Every key would be evicted before its turn came round again, for
+    /// ever. Two witnesses coming back from the same distance, with nothing
+    /// hit in between, give RECENT the room.
+    #[test]
+    fn a_cycle_that_fits_is_kept_once_it_shows() {
+        let n = 2000;
+        let s = after_a_skewed_phase(n);
+        let cycle = n * 9 / 10;
+        assert!(cycle as u64 > ghost_life(n));
+        let hits: Vec<usize> = (0..5)
+            .map(|_| (0..cycle).filter(|&k| access(&s, k)).count())
+            .collect();
+        assert_eq!(hits[..2], [0, 0], "{hits:?}");
+        assert_eq!(hits[4], cycle, "{hits:?}");
+        assert!((0..cycle).all(|k| queue_of(&s, k).is_some()));
+    }
+
+    /// Keys that never come back are a scan, however long: FREQUENT keeps
+    /// what it has.
+    #[test]
+    fn a_scan_is_not_a_cycle() {
+        let n = 2000;
+        let s = after_a_skewed_phase(n);
+        for k in 0..5 * n {
+            assert!(!access(&s, k));
+        }
+        assert_eq!(s.q.lock().target, 0);
+        let kept = (0..n).filter(|&i| queue_of(&s, 10_000 + i) == Some(FREQUENT));
+        assert!(kept.count() > n * 9 / 10);
+    }
+
+    /// A cycle in a shard whose other keys are being read is left to the
+    /// ghosts: what FREQUENT holds is wanted, and the witnesses say
+    /// nothing against that.
+    #[test]
+    fn a_cycle_in_a_busy_shard_is_left_alone() {
+        let n = 2000;
+        let s = after_a_skewed_phase(n);
+        let cycle = n * 9 / 10;
+        for _ in 0..5 {
+            for k in 0..cycle {
+                assert!(!access(&s, k));
+                assert!(access(&s, 10_000 + k % 100));
+            }
+        }
+        assert_eq!(s.q.lock().target, 0);
+        assert!((0..100).all(|i| queue_of(&s, 10_000 + i) == Some(FREQUENT)));
+    }
+
+    /// A cycle longer than the shard holds cannot be kept, so RECENT is
+    /// not grown for it.
+    #[test]
+    fn a_cycle_that_cannot_fit_is_left_alone() {
+        let n = 2000;
+        let s = after_a_skewed_phase(n);
+        for _ in 0..5 {
+            for k in 0..n * 13 / 10 {
+                assert!(!access(&s, k));
+            }
+        }
+        assert_eq!(s.q.lock().target, 0);
     }
 
     #[test]

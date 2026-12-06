@@ -28,6 +28,7 @@ filling each). `OXI_CAP`, `MC_MB` and `ITEMS` override the sizes; `ITEMS=0` skip
 | `lfu` | Zipf(0.7) over 5M keys |
 | `burst`, `burst2` | `onehit`, with every one-off key read back once / twice within 8 requests of its write |
 | `queue` | `onehit`, with every one-off key read once more, 500-5000 requests after its write |
+| `turn` | Zipf(0.99) over 1M keys for 300k requests, then a set of new keys read in a cycle eight times; the set is 4.5k, 18k, 52k, 90k then 216k keys |
 
 `run.sh` runs the first four by default; name others after the request count. The last three
 need the in-process backends (`lib`, `lru`), which replay the trace one request at a time: over
@@ -35,12 +36,12 @@ TCP a read that follows its write within a chunk would be sent before it.
 
 Miss ratio, 4M measured requests after warm-up. The oxicache columns are the engine in-process
 (`hitratio lib 28000000/1 <workload> 4000000`, and `33554432/4` for 32 MiB); memcached's are
-from the run that introduced each trace's row and were not repeated for the last six.
+from the run that introduced each trace's row and were not repeated for the last seven.
 
 | workload | memcached 1.6.24, 100k items | oxicache, 100k items | exact LRU, 100k items | memcached, 32 MiB | oxicache, 32 MiB |
 |---|---|---|---|---|---|
 | zipf | 0.220 | 0.197 | 0.234 | 0.214 | 0.183 |
-| onehit | 0.643 | 0.595 | 0.663 | 0.639 | 0.583 |
+| onehit | 0.643 | 0.595 | 0.663 | 0.639 | 0.582 |
 | scan | 0.575 | 0.551 | 0.606 | 0.565 | 0.512 |
 | shift | 0.313 | 0.245 | 0.250 | 0.295 | 0.246 |
 | loop | | 0.551 | 0.606 | | 0.512 |
@@ -48,11 +49,13 @@ from the run that introduced each trace's row and were not repeated for the last
 | lfu | | 0.753 | 0.828 | | 0.732 |
 | burst | | 0.418 | 0.442 | | 0.407 |
 | burst2 | | 0.317 | 0.332 | | 0.309 |
-| queue | | 0.419 | 0.443 | | 0.407 |
+| queue | | 0.418 | 0.443 | | 0.407 |
+| turn | | 0.566 | 0.550 | | 0.562 |
 
 oxicache's policy is CAR with its ghosts kept in the index's free slots; how it compares with
 the segmented LRU it replaced (which scored 0.220 / 0.647 / 0.568 / 0.338 on the first four),
-at other sizes and shard counts, is in `docs/performance.md`, round 23.
+at other sizes and shard counts, is in `docs/performance.md`, rounds 23 and 24. On `turn` the
+segmented LRU scores 0.590 at 100k items, and the exact LRU is ahead of both policies.
 
 ## Memory per record
 
