@@ -1071,3 +1071,138 @@ are not pipelined (−45 % at 8 × 1) but loses throughput at 64 × 1. Without w
 connections pile up unevenly on the threads that accept them. That is the next thing to
 measure (accept balancing, e.g. one `SO_REUSEPORT` listener per thread or round-robin
 handoff) before any change; nothing is kept from this round.
+
+## Round 23: adaptive eviction, CAR with its ghosts in the index (2026-12-06)
+
+The segmented LRU of round 17 fixed what S3-FIFO got wrong here (the `shift` trace, and bytes
+per record) but its split is static: 20 % / 40 % / 40 % whatever the workload. This round
+replaces it with CAR (Bansal & Modha, FAST '04: ARC's adaptive split between recency and
+frequency, on CLOCK queues), under one bar: no worse than the segmented LRU on hit ratio,
+memory per record, or CPU. `crates/core/src/slru.rs` became `car.rs`; the policy is described
+at its top.
+
+What makes it fit that bar:
+
+- **Ghosts cost no memory.** ARC needs to remember what it evicted. Here an evicted entry's
+  index slot keeps its 16-bit tag, a two-bit note and a 45-bit sequence number, with the low
+  bit set where an entry address has a zero. The index is 7/16 to 7/8 full, so the slots are
+  there. An insert takes an empty slot, else the oldest ghost in the bucket; an insert that
+  finds a ghost with its tag consumes it. Only the tag is compared (about one new key in ten
+  thousand finds another key's ghost).
+- **Lookups got cheaper, not dearer.** Tags are never zero now, so one masked compare tells a
+  live entry of the right tag from an empty slot, a ghost and every other entry. A separate
+  test of the ghost bit had cost reads 5-14 %.
+- **A hit is one flag store, at most twice per stay.** No clock read, no age, and the header
+  field for the last access time is gone.
+- **Two queues instead of three**, and no rebalancing pass after each write: all moves happen
+  at the tail a write is evicting from.
+
+### Hit ratio
+
+Miss ratio, 4M requests after 800k of warm-up, 200 B values, GET then SET on a miss. The four
+traces of `bench/hitratio` plus six added this round (`loop`: Zipf plus a scan over the same
+150k keys every 200k requests; `decay`: keys popular when new, fading; `lfu`: Zipf(0.7) over
+5M keys; `burst` / `burst2`: `onehit` with every one-off key read back once / twice within 8
+requests of its write; `queue`: the same, read once 500-5000 requests later). Segmented LRU
+(commit `a9a5f34`) → this round, 4 shards:
+
+| items | zipf | onehit | scan | shift | loop | decay | lfu | burst | burst2 | queue |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 5,000 | 0.469 → 0.402 | 0.806 → 0.727 | 0.732 → 0.685 | 0.753 → 0.740 | 0.732 → 0.685 | 0.629 → 0.615 | 0.955 → 0.900 | 0.538 → 0.491 | 0.416 → 0.369 | 0.538 → 0.508 |
+| 20,000 | 0.355 → 0.302 | 0.738 → 0.661 | 0.655 → 0.603 | 0.590 → 0.551 | 0.655 → 0.603 | 0.539 → 0.527 | 0.911 → 0.842 | 0.492 → 0.454 | 0.384 → 0.344 | 0.492 → 0.453 |
+| 60,000 | 0.262 → 0.227 | 0.677 → 0.609 | 0.593 → 0.540 | 0.429 → 0.346 | 0.592 → 0.537 | 0.469 → 0.458 | 0.851 → 0.779 | 0.452 → 0.423 | 0.356 → 0.322 | 0.452 → 0.423 |
+| 100,000 | 0.220 → 0.197 | 0.647 → 0.596 | 0.568 → 0.551 | 0.338 → 0.245 | 0.568 → 0.551 | 0.437 → 0.424 | 0.812 → 0.754 | 0.433 → 0.419 | 0.342 → 0.317 | 0.433 → 0.419 |
+| 119,837 (32 MiB) | 0.205 → 0.183 | 0.637 → 0.582 | 0.567 → 0.512 | 0.310 → 0.246 | 0.567 → 0.512 | 0.426 → 0.422 | 0.796 → 0.732 | 0.426 → 0.407 | 0.336 → 0.309 | 0.426 → 0.407 |
+| 240,000 | 0.148 → 0.139 | 0.598 → 0.560 | 0.512 → 0.485 | 0.245 → 0.245 | 0.138 → 0.087 | 0.384 → 0.378 | 0.726 → 0.675 | 0.402 → 0.392 | 0.316 → 0.298 | 0.402 → 0.392 |
+| 400,000 | 0.111 → 0.108 | 0.573 → 0.549 | 0.495 → 0.473 | 0.245 → 0.245 | 0.020 → 0.020 | 0.357 → 0.349 | 0.663 → 0.630 | 0.386 → 0.383 | 0.300 → 0.290 | 0.386 → 0.383 |
+
+3-9 % fewer misses averaged over the ten traces, depending on size. Run at nine sizes (the
+seven above, and 57,000 and 114,000, where the index is fullest and has fewest ghosts; 60,000
+and 119,837 are where it has just doubled and has most) with 1, 4 and 16 shards: 270 cells,
+269 at or below the segmented LRU.
+
+Where it is not ahead: `loop` when the cache holds most of everything the trace touches
+(350k keys). At 240,000 items on one shard it is 0.087 against 0.083 (with 4 and 16
+shards the segmented LRU is at 0.138 and 0.166 there, this policy at 0.087 and 0.088). At
+300,000 items on one shard it is 0.040 against 0.034 over 4M requests; over 16M, 0.031
+against 0.030 there and 0.013 against 0.011 at 330,000: within 0.002 once the split has
+settled, a few scan periods slower getting there. With mixed value sizes (20 B to 3 KB by
+key, same byte budgets) every cell was ahead but that one region again (0.047 against 0.040
+over 4M requests, 0.038 against 0.037 over 16M).
+
+### What had to be added to plain CAR
+
+Each row is a version measured against the segmented LRU and what it lost on, at 100,000
+items unless a size is given:
+
+| version | result | verdict |
+|---|---|---|
+| CAR as published: RECENT's target starts at 0 and moves one entry per ghost hit | `shift` at 400k items 0.257 against 0.245: a cache larger than a sliding working set evicts new keys while it learns | target starts at half and moves four entries per ghost hit |
+| any hit moves an entry to FREQUENT (CAR's rule) | `burst` 0.476 and `queue` 0.476 against 0.433: every one-off key that is read back is carried into FREQUENT | rejected |
+| a new entry's first hit counts half for its first 64 writes | fixes `burst` (0.404); `burst2` 0.356 against 0.342, `queue` unchanged | rejected |
+| hits in those 64 writes ignored (LRU-K's correlated reference period) | `burst` 0.404, `burst2` 0.306; `queue` still 0.476 | not enough alone |
+| two hits always needed, hits in youth counting as one | never behind, but gives back 15-70 % of the gain: `zipf` 0.207, `scan` 0.549, `lfu` 0.776 | kept as the cautious state of the next row |
+| one hit is enough while it pays, learned per shard | the table above | kept |
+| ghosts valid for as long as the index holds them | right after the index doubles it remembers more evictions than the shard has entries, and a scan that repeats is taken for a working set: `loop` at 119,837 items 0.577 against 0.567 | a ghost counts for 3/4 of the shard's entries in evictions (ARC keeps 1×; that left `decay` at 0.427 against 0.426 there) |
+| youth of 64 writes whatever the queue | a shard of a few large values never lets an entry grow up | 64 writes or a quarter of RECENT, whichever is less |
+
+How "while it pays" is learned. With every one-hit entry moved to FREQUENT, the share found
+hit again at FREQUENT's tail was 52-96 % on `zipf`, `onehit`, `scan`, `loop`, `lfu` and
+31-83 % on `decay`, against 0-1 % on `burst`, `burst2` and `queue` (and 0-9 % on `shift`,
+where moving them still helps at 20k items and makes no difference above). So the threshold
+is low, one in 17. The evidence costs nothing: an entry evicted from RECENT with one hit is
+marked in its ghost, and its key coming back is a point for; an entry moved to FREQUENT on
+one hit is flagged, and leaving FREQUENT hit or not is a point for or against. Tried and
+dropped on the way: a counter clamped to ±64 (a run of returns while FREQUENT was the queue
+being evicted from flipped it; `burst` at 400k came out 0.383-0.399 run to run; the tallies
+are now judged every 256 entries and halved), and moving one in 16 or 64 one-hit entries to
+FREQUENT as probes while not admitting them (costs the read-back traces their margin, or
+learns too slowly).
+
+### Memory and CPU
+
+Memory per record is unchanged: 256 MiB, 4 shards, filled with unique keys until well past
+eviction, both engines hold the same items in the same RSS.
+
+| value | items | RSS per item, before | after |
+|---|---|---|---|
+| 16 B | 3,050,400 | 83.8 B | 83.8 B |
+| 200 B | 958,696 | 284.0 B | 284.0 B |
+| 1000 B | 228,260 | 1176.7 B | 1175.8 B |
+
+Engine alone, one shard, 16 B keys, 100 B values. Instructions are callgrind's, harness
+setup subtracted: 250k SETs drawing from 400k keys into 8 MiB (178k of them evict), then
+400k GETs (46k hits), or each SET read back at once.
+
+| work | before | after |
+|---|---|---|
+| 250k evicting SETs | 906.9M | 816.9M (−9.9 %) |
+| 400k GETs | 149.9M | 134.3M (−10.4 %) |
+| 250k SETs, each read back | 987.1M | 906.4M (−8.2 %) |
+
+Wall time, ns per key, min / median of 15 alternating runs pinned to one core (reads over 50k
+resident keys; writes draw from 400k keys into 8 MiB):
+
+| op | before, 100 B | after, 100 B | before, 1000 B | after, 1000 B |
+|---|---|---|---|---|
+| SET, evicting | 377.2 / 390.9 | 332.7 / 351.3 | 419.0 / 425.3 | 374.5 / 384.3 |
+| 16-key SET batch | 191.5 / 199.0 | 166.0 / 172.5 | 238.0 / 241.2 | 202.1 / 215.7 |
+| GET, hit | 50.0 / 51.4 | 45.1 / 45.9 | 48.9 / 51.0 | 44.6 / 45.2 |
+| GET, miss | 55.2 / 57.7 | 41.8 / 44.0 | 55.9 / 58.0 | 41.4 / 43.2 |
+| 16-key GET batch | 46.5 / 47.6 | 37.1 / 38.1 | 48.3 / 49.3 | 36.1 / 36.7 |
+
+90 % GET / 10 % SET over 2M skewed keys into 64 MiB, 16 shards, best / median of 7
+alternating 2 s runs: 2 threads 5.43 / 4.81 → 6.21 / 5.81 Mops/s, 4 threads (all the CPUs of
+this VM, so the load generator competes with itself) 7.63 / 6.43 → 8.10 / 6.53.
+
+Misses gain most: a key that is not there is now rejected by the masked compare without
+touching an entry more often than before, and the write path lost the rebalancing pass.
+
+Not measured: memcached is not installed on this box, so the memcached columns in
+`bench/hitratio/README.md` are round 17's; and the front ends, which this round does not
+touch.
+
+Tests: the index's ghosts (left by evictions only, never seen by readers including
+concurrent ones, taken oldest first, counted exactly through a million-step churn at full
+load, dropped by a doubling), and the policy rule by rule (`car.rs`).
+

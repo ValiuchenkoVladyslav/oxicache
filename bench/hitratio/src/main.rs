@@ -1,8 +1,10 @@
 //! Look-aside hit-ratio benchmark: replays one deterministic key trace
 //! against oxicache (over TCP, or its engine in-process), memcached, or an
 //! exact LRU. Each request is a GET, and a miss is followed by a SET of that
-//! key. Requests go in chunks of `CHUNK`: one batched GET, then SETs for the
-//! misses, so both servers see the same, slightly reordered, stream.
+//! key. Over TCP, requests go in chunks of `CHUNK`: one batched GET, then
+//! SETs for the misses, so both servers see the same, slightly reordered,
+//! stream. In-process backends take the trace one request at a time, which
+//! the traces that read a key back right after writing it need.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -103,6 +105,90 @@ fn trace(workload: &str, n: usize, seed: u64) -> Vec<u64> {
                 out.push(base + z.sample(&mut r));
             }
         }
+        // Zipf traffic plus a scan over the *same* 150k keys every 200k
+        // requests: a periodic job re-reading one table.
+        "loop" => {
+            let z = Zipf::new(200_000, 0.9);
+            let mut i = 0;
+            while out.len() < n {
+                out.push(z.sample(&mut r));
+                i += 1;
+                if i % 200_000 == 0 {
+                    out.extend(ONEOFF..ONEOFF + 150_000);
+                }
+            }
+            out.truncate(n);
+        }
+        // Popularity decay, the shape most clusters of the Twitter cache
+        // study show: keys are born all the time (one per 8 requests), are
+        // popular when new and fade (Zipf over age rank), and 20 % of
+        // requests go to never-repeated keys.
+        "decay" => {
+            let z = Zipf::new(400_000, 1.0);
+            for i in 0..n {
+                if r.f() < 0.2 {
+                    out.push(fresh);
+                    fresh += 1;
+                } else {
+                    let newest = (1u64 << 30) + i as u64 / 8;
+                    out.push(newest - z.sample(&mut r));
+                }
+            }
+        }
+        // A flat popularity curve over far more keys than fit: Zipf(0.7)
+        // over 5M. Only frequency tells the keys apart.
+        "lfu" => {
+            let z = Zipf::new(5_000_000, 0.7);
+            for _ in 0..n {
+                out.push(z.sample(&mut r));
+            }
+        }
+        // `onehit`, but every one-off key is read back right after it is
+        // written, 1-8 requests later: once (`burst`: read-your-write, a
+        // retry) or twice (`burst2`). Reads that say nothing about later use.
+        "burst" | "burst2" => {
+            let reads = if workload == "burst" { 1 } else { 2 };
+            let z = Zipf::new(200_000, 0.9);
+            let mut pending = std::collections::VecDeque::new();
+            while out.len() < n {
+                if pending.front().is_some_and(|&(at, _)| at <= out.len()) {
+                    out.push(pending.pop_front().unwrap().1);
+                } else if r.f() < 0.5 {
+                    out.push(fresh);
+                    for _ in 0..reads {
+                        let after = pending.back().map_or(0, |&(at, _)| at);
+                        let at = after.max(out.len() + 1 + (r.next() % 8) as usize);
+                        pending.push_back((at, fresh));
+                    }
+                    fresh += 1;
+                } else {
+                    out.push(z.sample(&mut r));
+                }
+            }
+        }
+        // `onehit`, but every one-off key is read once more, 500-5000
+        // requests after it is written: a queue (produced, consumed, done).
+        "queue" => {
+            use std::cmp::Reverse;
+            let z = Zipf::new(200_000, 0.9);
+            let mut pending = std::collections::BinaryHeap::new();
+            while out.len() < n {
+                if pending
+                    .peek()
+                    .is_some_and(|&Reverse((at, _))| at <= out.len())
+                {
+                    let Reverse((_, id)) = pending.pop().unwrap();
+                    out.push(id);
+                } else if r.f() < 0.5 {
+                    out.push(fresh);
+                    let at = out.len() + 500 + (r.next() % 4500) as usize;
+                    pending.push(Reverse((at, fresh)));
+                    fresh += 1;
+                } else {
+                    out.push(z.sample(&mut r));
+                }
+            }
+        }
         other => panic!("unknown workload {other}"),
     }
     out
@@ -152,15 +238,16 @@ impl Backend {
             Backend::Lib(c) => {
                 // oxicache's engine in-process; values encoded as the client would.
                 let v = rmp_serde::to_vec(value).unwrap();
-                let miss: Vec<u64> = ids
-                    .iter()
-                    .copied()
-                    .filter(|&i| c.get(key(i).as_bytes()).is_none())
-                    .collect();
-                for &i in &miss {
-                    c.set(key(i).as_bytes(), &v).unwrap();
+                let mut hits = 0;
+                for &i in ids {
+                    let k = key(i);
+                    if c.get(k.as_bytes()).is_some() {
+                        hits += 1;
+                    } else {
+                        c.set(k.as_bytes(), &v).unwrap();
+                    }
                 }
-                ids.len() - miss.len()
+                hits
             }
             Backend::Oxi(c) => {
                 let mut b = oxicache_client::Batch::new();

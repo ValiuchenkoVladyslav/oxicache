@@ -1,6 +1,7 @@
-//! Segmented-LRU cache (memcached's HOT/WARM/COLD). Keys are hashed once; the
-//! top bits pick a shard, which owns both the cuckoo index for its keys and
-//! the queues that decide what stays in it. Batch reads pin an epoch once and
+//! A byte-budgeted cache with adaptive eviction (CAR: ARC's balance between
+//! recency and frequency, on CLOCK queues). Keys are hashed once; the top
+//! bits pick a shard, which owns both the cuckoo index for its keys and the
+//! queues that decide what stays in it. Batch reads pin an epoch once and
 //! prefetch every key's candidate buckets before reading any of them.
 //!
 //! Entries may expire: a write can carry a TTL in milliseconds, kept as a
@@ -30,9 +31,9 @@
 //! assert_eq!(cache.get(b"key").unwrap().value(), b"value");
 //! ```
 
+mod car;
 mod clock;
 mod slab;
-mod slru;
 mod table;
 
 use std::cell::Cell;
@@ -42,13 +43,13 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
+use car::MAX_DEADLINE;
+use car::Retired;
+use car::Shard;
+pub use car::{Entry, TooLarge};
 /// The epoch-based reclamation [`Cache::get_in`] borrows entries under:
 /// `epoch::pin()` makes the [`Guard`](epoch::Guard) it takes.
 pub use crossbeam_epoch as epoch;
-use slru::MAX_DEADLINE;
-use slru::Retired;
-use slru::Shard;
-pub use slru::{Entry, TooLarge};
 pub use table::EntryRef;
 
 pub struct Cache {
@@ -83,7 +84,7 @@ pub struct Stats {
 
 impl Cache {
     /// Build a cache with `capacity` bytes split across `shards` (rounded up
-    /// to a power of two) independent segmented-LRU shards.
+    /// to a power of two) independent shards.
     pub fn new(capacity: NonZeroUsize, shards: NonZeroUsize) -> Self {
         let n = shards.get().next_power_of_two();
         // The shard index is the top log2(n) bits of the hash and must stay
@@ -171,7 +172,7 @@ impl Cache {
             return None;
         }
         shard.stats.get_hits.fetch_add(1, Relaxed);
-        e.touch(shard.clock());
+        e.touch();
         Some(e)
     }
 
@@ -213,7 +214,7 @@ impl Cache {
             });
             if let Some(e) = &e {
                 hits += 1;
-                e.touch(shard.clock());
+                e.touch();
             }
             found.push(e);
         }
@@ -258,7 +259,7 @@ impl Cache {
         let mut now = Now::new(self);
         let mut located: Vec<Write<'_, 'a>> = Vec::with_capacity(entries.size_hint().0);
         for (k, v, ttl) in entries {
-            slru::check_fits(k, v, self.per_shard)?;
+            car::check_fits(k, v, self.per_shard)?;
             let (shard, hash) = self.locate(k);
             shard.prefetch(hash, &guard);
             let deadline = if ttl == 0 {

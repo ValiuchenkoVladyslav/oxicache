@@ -1,13 +1,13 @@
 # oxicache
 
-In-memory cache server in Rust: memcached's segmented-LRU eviction, length-prefixed binary
+In-memory cache server in Rust: adaptive eviction (CAR), length-prefixed binary
 frames over plain TCP (and the same frames over HTTP/1.1 for runtimes without sockets), tokio
 multi-threaded runtime. No persistence.
 
 | path | role |
 |---|---|
 | `crates/wire` (`oxicache-wire`) | binary request/response framing shared by both sides |
-| `crates/core` (`oxicache-core`) | the sharded segmented-LRU engine as a library, with no networking or async runtime: embed it in-process |
+| `crates/core` (`oxicache-core`) | the sharded engine as a library, with no networking or async runtime: embed it in-process |
 | `crates/server` (`oxicache-server`) | `oxicache-server` binary: TCP and HTTP front ends over `oxicache-core` |
 | `crates/client-rs` (`oxicache-client`) | Rust `Client` library (any serde type, stored as MessagePack), `Cluster` over several servers |
 | `crates/cli` (`oxicache-cli`) | `oxicache-cli` binary: get, set, del and a load generator, built on `oxicache-client` |
@@ -15,10 +15,12 @@ multi-threaded runtime. No persistence.
 
 ## Features
 
-- **Segmented-LRU eviction.** memcached's HOT/WARM/COLD policy with its default 20 % / 40 %
-  shares and age factors, in a sharded, mostly lock-free engine (one shard per CPU) under a
-  fixed memory budget: reads take no lock, writes take their shard's mutex only. Hit ratios
-  track memcached 1.6's on the traces in `bench/hitratio`.
+- **Adaptive eviction.** CAR (ARC's balance between recent and frequent keys, on CLOCK queues)
+  in a sharded, mostly lock-free engine (one shard per CPU) under a fixed memory budget: reads
+  take no lock, writes take their shard's mutex only. What ARC must remember about evicted
+  keys lives in the index's free slots, so it costs no memory, and the policy learns per shard
+  whether a key read once is worth keeping. 4-22 % fewer misses than memcached 1.6 on the
+  four traces of `bench/hitratio` it was measured on (docs/performance.md, round 23).
 - **Millisecond TTLs.** `SETEX` gives an entry a time to live at no memory cost, and a cache
   that never uses TTLs never reads the clock (docs/performance.md, round 20). Expired entries
   go before any live one is evicted.

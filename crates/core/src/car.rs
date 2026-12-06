@@ -1,25 +1,45 @@
-//! One shard of the segmented LRU, modelled on memcached's (1.5+ default,
-//! `items.c`): the cuckoo [`Index`] for a slice of the key space plus three
-//! queues, HOT, WARM and COLD, guarded with the index's single writer by one
-//! mutex.
+//! One shard of the cache: the cuckoo [`Index`] for a slice of the key space
+//! plus the two queues that decide what stays in it, guarded with the
+//! index's single writer by one mutex.
 //!
-//! - New entries enter HOT. HOT and WARM are capped at 20 % and 40 % of the
-//!   shard's live bytes, and at an idle age of 0.2x / 2x that of the COLD
-//!   tail; past either cap their tail drops to COLD. Eviction takes the COLD
-//!   tail.
-//! - An entry needs two hits to become ACTIVE (the first only marks it
-//!   FETCHED); after that one hit keeps it active. An active HOT tail moves to
-//!   WARM, an active WARM tail goes back to the WARM head, an active COLD entry
-//!   moves to WARM. Every move clears ACTIVE.
+//! The policy is CAR (Bansal & Modha, FAST '04): ARC's adaptive split
+//! between recency and frequency, on CLOCK queues, so a hit only sets a
+//! bit. On top of it, how much a first hit is worth is learned.
 //!
-//! Reads never take the mutex: they hit the index and set the hit flags with
-//! relaxed atomics. memcached moves a COLD hit to WARM through a per-thread
-//! bump buffer that its maintainer thread drains; here the move happens when
-//! the entry reaches the COLD tail, which keeps reads lock-free and every
-//! queue a plain FIFO. The maintainer's HOT/WARM juggling runs inline after
-//! each write. Ages are counted in writes to the shard, not seconds.
+//! - A new key enters RECENT; hits set flags on the entry and nothing else.
+//!   When room is needed a tail (the next entry to leave a queue) that was
+//!   hit moves to the back of FREQUENT and one that was not is evicted. The
+//!   tail comes from RECENT while RECENT holds its target share of the
+//!   bytes or more, else from FREQUENT.
+//! - An eviction leaves a ghost in the index: the key's tag and a note, in
+//!   the slot the entry had, at no memory cost (see
+//!   [`table`](super::table)). A key written again while its ghost lasts,
+//!   and before the shard has turned over ([`ghost_life`]), has shown
+//!   reuse, so it enters FREQUENT, and the queue that evicted it was too
+//!   small: a ghost from RECENT raises RECENT's target, one from FREQUENT
+//!   lowers it. That is how the split follows the workload: one-off keys
+//!   leave through a small RECENT without disturbing FREQUENT, and a
+//!   working set that slides gets a RECENT large enough to hold new keys
+//!   until they are read again.
+//! - Two hits always count: the entry moves to FREQUENT. Hits in the first
+//!   [`YOUTH`] writes after the entry's own (fewer in a short queue) count
+//!   as one between them, so a key read back by the request that wrote it
+//!   has one hit however often that happens.
+//! - One hit counts when it has been paying off. In some workloads a key
+//!   read once is likely to be read again; in others (a value written,
+//!   read back, done; a job produced and consumed) it never is, and moving
+//!   those to FREQUENT fills it with dead entries. The shard keeps score:
+//!   an entry evicted from RECENT with one hit is noted in its ghost, and
+//!   its key coming back is a point for; an entry moved to FREQUENT on one
+//!   hit carries a flag, and leaving FREQUENT hit again or not is a point
+//!   for or against. One-hit entries move to FREQUENT while at least one
+//!   in [`ONCE_ODDS`] proves wanted, and are evicted otherwise.
 //!
-//! Entries are immutable once created apart from those flags; removing one
+//! Reads never take the mutex: they hit the index and set the reference bit
+//! with a relaxed store. Every queue is a plain FIFO; all moves happen at
+//! the tails, inside a write.
+//!
+//! Entries are immutable once created apart from that bit; removing one
 //! marks it dead and it is skipped lazily when it reaches the head of its
 //! queue. Dead bytes are tracked and the queues are compacted when they
 //! accumulate.
@@ -28,9 +48,10 @@
 //! in header bytes that were padding, so a TTL costs no memory). Readers
 //! treat an entry past it as absent. It is reclaimed — removed from the
 //! index, its budget released, counted as expired rather than evicted —
-//! wherever the shard next meets it: at the tail of any queue (so an expired
-//! entry always goes before a live one is evicted), when a reader finds it
-//! and the mutex is free, or when the crawler ([`Shard::crawl`]) walks past.
+//! wherever the shard next meets it: at the tail of either queue (so an
+//! expired entry always goes before a live one is evicted), when a reader
+//! finds it and the mutex is free, or when the crawler ([`Shard::crawl`])
+//! walks past.
 
 use std::collections::VecDeque;
 use std::mem::MaybeUninit;
@@ -46,30 +67,67 @@ use parking_lot::Mutex;
 use super::slab;
 use super::table::{EntryRef, Index, Inserted, Writer, retire};
 
-/// memcached's `hot_lru_pct` / `warm_lru_pct`: share of live bytes HOT and
-/// WARM may hold before their tails drop to COLD.
-const HOT_PCT: usize = 20;
-const WARM_PCT: usize = 40;
-/// memcached's `hot_max_factor` (0.2) and `warm_max_factor` (2.0): a HOT
-/// entry idle longer than the COLD tail's age / 5, or a WARM one idle longer
-/// than twice it, drops to COLD.
-const HOT_AGE_DIVISOR: u32 = 5;
-const WARM_AGE_FACTOR: u32 = 2;
-/// Entries one `lru_pull_tail` call looks at, as in memcached.
-const PULL_TRIES: usize = 5;
-/// Cap on HOT/WARM juggling rounds per write (memcached's maintainer: 500).
-const JUGGLE_MAX: usize = 500;
+/// Where RECENT's target starts, as a share of the shard's bytes. ARC
+/// starts at none; from the middle the target reaches either extreme in
+/// half the ghost hits, which is what keeps a cache much larger than a
+/// sliding working set from evicting new keys while it learns.
+const START_PCT: usize = 50;
+/// Entries' worth of bytes a ghost hit moves the target by, at least. ARC
+/// moves one; four follows a workload change four times sooner and costs
+/// nothing measurable on stable ones (docs/performance.md, round 23).
+const ADAPT: usize = 4;
+/// Referenced tails one replacement moves on before it evicts the next tail
+/// whatever its bit says, which bounds the mutex hold of the write that
+/// follows a long run of reads. Steady sweeps are a handful of entries.
+const SWEEP_MAX: usize = 256;
 
-/// Hit flags (`Header::flags`).
-const FETCHED: u8 = 1;
-const ACTIVE: u8 = 2;
+/// Writes into RECENT for which a new entry stays young, or a quarter of
+/// RECENT's length if that is less (in a shard of a few large values, 64
+/// writes would be an entry's whole stay). Short on purpose: it has to
+/// cover a request reading back its own write, not a key that is popular
+/// from birth, and the entry it ends on must still be in the CPU cache.
+const YOUTH: usize = 64;
+/// One-hit entries are worth moving to FREQUENT while at least one in this
+/// many is wanted again. Low, because the alternative for the others is
+/// only a FREQUENT slot held for one pass: measured, the workloads where
+/// it pays confirm 30-95 % of them and those where it does not under 1 %
+/// (round 23).
+const ONCE_ODDS: u32 = 17;
+/// One-hit entries judged between two decisions. The tallies are halved at
+/// each, so a decision rests on about twice as many.
+const JUDGE_EVERY: u32 = 256;
 
-/// Queue an entry is in (`Header::lru`), also its index into
-/// `Queues::q`; `DEAD` once it left the index.
-const HOT: u8 = 0;
-const WARM: u8 = 1;
-const COLD: u8 = 2;
-const DEAD: u8 = 3;
+/// `Header::flags`. Hit at least twice (see [`Entry::touch`]); set by
+/// readers, cleared under the mutex.
+const REFERENCED: u8 = 1;
+/// Hit once; set by readers.
+const HALF: u8 = 2;
+/// A new entry's flag until [`YOUTH`] writes later; cleared under the mutex.
+const YOUNG: u8 = 4;
+/// Moved to FREQUENT on one hit, and not seen at its tail since.
+const ONCE: u8 = 8;
+
+/// Evictions a ghost counts for, in a shard of `len` entries: three
+/// quarters as many. The index keeps ghosts for as long as it has slots to
+/// spare, which right after it doubles is longer than the shard takes to
+/// turn over; a key that old coming back says nothing the cache can use,
+/// and a scan that repeats would be mistaken for a working set. (ARC keeps
+/// as many ghosts as entries; a little under that measured safer.)
+#[inline]
+fn ghost_life(len: usize) -> u64 {
+    (len - len / 4) as u64
+}
+
+/// What a ghost notes about its entry: the queue it left, and whether it
+/// left RECENT with one hit.
+const FROM_FREQUENT: u8 = 1;
+const HIT_ONCE: u8 = 2;
+
+/// Queue an entry is in (`Header::lru`), also its index into `Queues::q`;
+/// `DEAD` once it left the index.
+const RECENT: u8 = 0;
+const FREQUENT: u8 = 1;
+const DEAD: u8 = 2;
 
 /// An entry whose cost exceeds the byte budget of the shard it hashes to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -128,12 +186,10 @@ struct Header {
     /// Value length; frames cap keys and values far below `u32::MAX`.
     len: u32,
     hash: u64,
-    /// Shard clock at the last write or activating hit (memcached `it->time`).
-    time: AtomicU32,
     klen: u32,
-    /// [`FETCHED`] / [`ACTIVE`]; set by readers, cleared under the mutex.
+    /// [`REFERENCED`], [`HALF`], [`YOUNG`] and [`ONCE`].
     flags: AtomicU8,
-    /// [`HOT`], [`WARM`], [`COLD`] or [`DEAD`]; written under the mutex.
+    /// [`RECENT`], [`FREQUENT`] or [`DEAD`]; written under the mutex.
     lru: AtomicU8,
     /// Slab class of the allocation, or [`GLIBC_CLASS`] for an entry too
     /// large for the slab, so `Drop` knows where to return it.
@@ -143,6 +199,7 @@ struct Header {
     /// Zero is no deadline.
     deadline_hi: u8,
     deadline_lo: u32,
+    // Four spare bytes pad the header to 32.
 }
 
 const HEADER: usize = std::mem::size_of::<Header>();
@@ -282,10 +339,9 @@ impl Entry {
                 rc: AtomicU32::new(1),
                 len,
                 hash,
-                time: AtomicU32::new(0),
                 klen,
-                flags: AtomicU8::new(0),
-                lru: AtomicU8::new(HOT),
+                flags: AtomicU8::new(YOUNG),
+                lru: AtomicU8::new(RECENT),
                 class,
                 deadline_hi: (deadline >> 32) as u8,
                 deadline_lo: deadline as u32,
@@ -408,35 +464,35 @@ impl Entry {
         self.lru().load(Relaxed) != DEAD
     }
 
+    /// Record a hit: the first sets [`HALF`], the second [`REFERENCED`],
+    /// and while the entry is young every hit is the first. Loaded before
+    /// it is stored: a popular entry's flags are already set, and storing
+    /// them again would take the header line exclusive on every hit, away
+    /// from the other readers of that key. A hit racing with another or
+    /// with the writer is kept or lost, either of which the policy
+    /// tolerates.
     #[inline]
-    fn age(&self, now: u32) -> u32 {
-        now.wrapping_sub(self.header().time.load(Relaxed))
-    }
-
-    /// Record a hit (memcached `do_item_bump`): the first marks the entry
-    /// FETCHED, the next makes it ACTIVE. Activating a HOT or WARM entry
-    /// refreshes its age; a COLD one keeps it until the tail walk moves it.
-    #[inline]
-    pub(super) fn touch(&self, clock: &AtomicU32) {
+    pub(super) fn touch(&self) {
         let f = self.flags().load(Relaxed);
-        if f & ACTIVE != 0 {
-            return;
-        }
-        if f & FETCHED == 0 {
-            self.flags().fetch_or(FETCHED, Relaxed);
-            return;
-        }
-        self.flags().fetch_or(ACTIVE, Relaxed);
-        // The clock is read only here: every write to the shard bumps it, so
-        // loading it on every hit would pull a writer-owned line in.
-        if self.lru().load(Relaxed) != COLD {
-            self.header().time.store(clock.load(Relaxed), Relaxed);
+        if f & REFERENCED == 0 {
+            let to = if f & (YOUNG | HALF) == HALF {
+                f | REFERENCED
+            } else {
+                f | HALF
+            };
+            if to != f {
+                self.flags().store(to, Relaxed);
+            }
         }
     }
 
+    /// End the entry's youth; a second hit counts from here on.
     #[inline]
-    fn take_active(&self) -> bool {
-        self.flags().fetch_and(!ACTIVE, Relaxed) & ACTIVE != 0
+    fn grow_up(&self) {
+        let f = self.flags().load(Relaxed);
+        if f & YOUNG != 0 {
+            self.flags().store(f & !YOUNG, Relaxed);
+        }
     }
 }
 
@@ -585,13 +641,26 @@ const SPARE_BLOCKS: usize = 4;
 struct Queues {
     /// Proof of exclusive index write access; lives inside the mutex.
     w: Writer,
-    /// HOT, WARM, COLD, indexed by [`HOT`]/[`WARM`]/[`COLD`]; a queue's
-    /// front is the tail end in memcached's terms (the next entry to leave).
-    q: [Fifo; 3],
-    /// Empty [`Fifo`] blocks, shared by the three queues.
+    /// RECENT and FREQUENT, indexed by [`RECENT`]/[`FREQUENT`]; a queue's
+    /// front is its tail in CLOCK terms (the next entry to leave).
+    q: [Fifo; 2],
+    /// Empty [`Fifo`] blocks, shared by the queues.
     spare: Vec<Block>,
     /// Bytes of live entries in each queue.
-    bytes: [usize; 3],
+    bytes: [usize; 2],
+    /// The bytes RECENT is meant to hold: it gives up its tail while it has
+    /// this many or more, FREQUENT gives up its own otherwise. Moved by
+    /// ghost hits ([`Queues::adapt`]).
+    target: usize,
+    /// Whether an entry with one hit moves to FREQUENT, as two always do.
+    /// Decided by [`judge`](Self::judge) from the tallies below.
+    admit_once: bool,
+    /// One-hit entries whose outcome is known: evicted from RECENT, or
+    /// seen at FREQUENT's tail after moving there.
+    once_seen: u32,
+    /// Those that were wanted again: written again while their ghost
+    /// lasted, or hit again in FREQUENT.
+    once_wanted: u32,
     /// Bytes held by dead entries still sitting in a queue.
     dead_bytes: usize,
     /// What leaving the queues released since the caller last took it.
@@ -640,9 +709,9 @@ impl Queues {
     }
 
     /// The first live, unexpired entry of `lru`, after dropping the dead
-    /// ones ahead of it and reclaiming the expired ones. Every eviction and
-    /// juggle step calls this, so the common case stays inline and the
-    /// popping is out of line.
+    /// ones ahead of it and reclaiming the expired ones. Every replacement
+    /// step calls this, so the common case stays inline and the popping is
+    /// out of line.
     #[inline(always)]
     fn live_front(&mut self, lru: u8, cx: &Cx) -> Option<&Entry> {
         let e: *const Entry = self.q[lru as usize].front()?;
@@ -669,7 +738,7 @@ impl Queues {
                 self.released += Retired::one(&e);
             } else if cx.expired(e) {
                 let e = self.pop(lru).unwrap();
-                self.drop_popped(e, cx);
+                self.drop_popped(e, None, cx);
                 self.expired += 1;
             } else {
                 return;
@@ -679,14 +748,42 @@ impl Queues {
 
     /// Take a live entry just popped from its queue out of the cache: out
     /// of the index, its bytes off its queue's count, its slot released.
+    /// An eviction passes the queue it came from in `ghost`, which the
+    /// index keeps as its trace.
     #[inline]
-    fn drop_popped(&mut self, e: Entry, cx: &Cx) {
-        if let Some(h) = cx.index.remove_if_same(&mut self.w, e.hash(), &e, cx.guard) {
+    fn drop_popped(&mut self, e: Entry, ghost: Option<u8>, cx: &Cx) {
+        let handle = match ghost {
+            Some(note) => cx
+                .index
+                .evict_if_same(&mut self.w, e.hash(), &e, note, cx.guard),
+            None => cx.index.remove_if_same(&mut self.w, e.hash(), &e, cx.guard),
+        };
+        if let Some(h) = handle {
             retire(h, cx.guard);
         }
         self.bytes[e.lru().load(Relaxed) as usize] -= e.cost();
         e.lru().store(DEAD, Relaxed);
         self.released += Retired::one(&e);
+    }
+
+    /// Before a push to RECENT: the entry whose youth the new one ends is
+    /// young no longer. Two of them when RECENT is short, as the quarter
+    /// mark moves with its length and can step over an entry; whatever it
+    /// missed is caught [`YOUTH`] pushes back. Compaction only brings
+    /// entries closer to the back, so none passes that point unseen.
+    #[inline]
+    fn age(&self) {
+        let recent = &self.q[RECENT as usize];
+        let len = recent.len();
+        let quarter = len / 4;
+        for back in [YOUTH, quarter] {
+            if let Some(e) = len.checked_sub(back).and_then(|i| recent.get(i)) {
+                e.grow_up();
+            }
+            if quarter >= YOUTH {
+                break;
+            }
+        }
     }
 
     /// Append `e`, already popped from its queue, to `to`.
@@ -716,77 +813,99 @@ impl Queues {
         retire(e, guard);
     }
 
-    /// The maintainer thread's juggle (memcached `lru_maintainer_juggle`):
-    /// keep HOT and WARM within their byte shares and idle ages, and move
-    /// active COLD tails up to WARM.
-    fn juggle(&mut self, now: u32, cx: &Cx) {
-        // With COLD empty there is no age to compare against, so only the
-        // byte shares apply. (memcached takes 0 there, which its one-second
-        // clock makes harmless; with a per-write clock it would drain HOT
-        // and WARM into COLD on every write until COLD fills.)
-        let (hot_age, warm_age) = match self.live_front(COLD, cx) {
-            Some(e) => {
-                let cold = e.age(now);
-                (cold / HOT_AGE_DIVISOR, cold.saturating_mul(WARM_AGE_FACTOR))
-            }
-            None => (u32::MAX, u32::MAX),
-        };
-        let total = self.used();
-        for _ in 0..JUGGLE_MAX {
-            // `||`: WARM is only looked at when HOT moved nothing, as in
-            // memcached; COLD is looked at every round.
-            let more = self.pull(HOT, total, hot_age, now, cx)
-                || self.pull(WARM, total, warm_age, now, cx);
-            if !(self.pull_cold(now, cx) || more) {
-                break;
-            }
-        }
-    }
-
-    /// One `lru_pull_tail` on HOT or WARM: rescue active tails (HOT ones to
-    /// WARM, WARM ones back to the WARM head), and drop the tail to COLD once
-    /// the queue holds more than its share of `total` live bytes or the tail
-    /// has been idle longer than `max_age`. `total == 0` drains it. Returns
-    /// whether anything moved.
-    fn pull(&mut self, lru: u8, total: usize, max_age: u32, now: u32, cx: &Cx) -> bool {
-        let pct = if lru == HOT { HOT_PCT } else { WARM_PCT };
-        let limit = total * pct / 100;
-        let mut moved = false;
-        for _ in 0..PULL_TRIES {
-            let over = self.bytes[lru as usize] > limit;
-            let Some(e) = self.live_front(lru, cx) else {
-                break;
+    /// CAR's replacement: make room by taking one entry out. The tail comes
+    /// from RECENT while it holds its target or more, else from FREQUENT. A
+    /// tail hit twice, or once while [`admit_once`](Self::admit_once),
+    /// moves to the back of FREQUENT; the first tail that does not is
+    /// evicted, leaving a ghost. In FREQUENT an entry starts each pass one
+    /// hit short, so one more keeps it. Expired tails met on the way are
+    /// reclaimed first, and then count as the room made.
+    fn replace(&mut self, cx: &Cx) -> Room {
+        let expired = self.expired;
+        let mut swept = 0;
+        loop {
+            let recent = self.bytes[RECENT as usize];
+            let mut lru = if recent > 0 && recent >= self.target {
+                RECENT
+            } else {
+                FREQUENT
             };
-            if e.take_active() {
-                let e = self.pop(lru).unwrap();
-                self.relink(e, WARM);
-                moved = true;
-                if lru == HOT {
+            if self.live_front(lru, cx).is_none() {
+                lru ^= 1;
+                if self.live_front(lru, cx).is_none() {
                     break;
                 }
-            } else if over || e.age(now) > max_age {
-                let e = self.pop(lru).unwrap();
-                self.relink(e, COLD);
-                return true;
-            } else {
+            }
+            if self.expired != expired {
                 break;
             }
+            let e = self.pop(lru).expect("a live front");
+            let f = e.flags().load(Relaxed);
+            let twice = f & REFERENCED != 0;
+            if lru == FREQUENT && f & ONCE != 0 {
+                self.judge(1, twice as u32);
+            }
+            let once = lru == RECENT && !twice && f & HALF != 0;
+            if swept < SWEEP_MAX && (twice || (once && self.admit_once)) {
+                swept += 1;
+                e.flags()
+                    .store(if once { HALF | ONCE } else { HALF }, Relaxed);
+                self.relink(e, FREQUENT);
+            } else {
+                let mut note = if lru == FREQUENT { FROM_FREQUENT } else { 0 };
+                if once {
+                    note |= HIT_ONCE;
+                    if !self.admit_once {
+                        self.judge(1, 0);
+                    }
+                }
+                self.drop_popped(e, Some(note), cx);
+                return Room::Evicted;
+            }
         }
-        moved
+        if self.expired != expired {
+            Room::Expired
+        } else {
+            Room::None
+        }
     }
 
-    /// `lru_pull_tail` on COLD without evicting: an active tail moves to
-    /// WARM. This is where a COLD hit gets the move memcached's bump buffer
-    /// gives it. Returns whether it moved one.
-    fn pull_cold(&mut self, now: u32, cx: &Cx) -> bool {
-        if !self.live_front(COLD, cx).is_some_and(Entry::take_active) {
-            return false;
+    /// Tally the outcome of one-hit entries, and every [`JUDGE_EVERY`] of
+    /// them decide whether the next ones move to FREQUENT. Halving the
+    /// tallies then makes the score a moving one.
+    fn judge(&mut self, seen: u32, wanted: u32) {
+        self.once_seen += seen;
+        self.once_wanted += wanted;
+        if self.once_seen >= JUDGE_EVERY {
+            self.admit_once = self.once_wanted * ONCE_ODDS >= self.once_seen;
+            self.once_seen /= 2;
+            self.once_wanted /= 2;
         }
-        let e = self.pop(COLD).unwrap();
-        e.header().time.store(now, Relaxed);
-        self.relink(e, WARM);
-        true
     }
+
+    /// A key evicted from `from` was written again while its ghost lasted:
+    /// that queue was too small for it. Move RECENT's target towards it, by
+    /// the new entry's `cost` times ARC's step (the ratio of the two ghost
+    /// populations, so the scarcer kind of evidence weighs more).
+    fn adapt(&mut self, from_frequent: bool, cost: usize, capacity: usize, ghosts: [usize; 2]) {
+        let [recent, frequent] = ghosts;
+        if from_frequent {
+            let step = (recent / (frequent + 1)).max(1) * ADAPT * cost;
+            self.target = self.target.saturating_sub(step);
+        } else {
+            let step = (frequent / (recent + 1)).max(1) * ADAPT * cost;
+            self.target = self.target.saturating_add(step).min(capacity);
+        }
+    }
+}
+
+/// What one [`Queues::replace`] did.
+enum Room {
+    /// Nothing left to take out.
+    None,
+    /// Expired entries were reclaimed; no live one was evicted.
+    Expired,
+    Evicted,
 }
 
 /// Per-shard operation counters, summed by [`Cache::stats`](super::Cache::stats).
@@ -836,8 +955,6 @@ pub struct Shard {
     index: Index,
     q: Mutex<Queues>,
     capacity: usize,
-    /// Logical clock: one tick per write, the unit of every age.
-    clock: AtomicU32,
     /// Set by the first write with a deadline and never cleared: shards
     /// that never held one are not crawled.
     has_ttl: AtomicBool,
@@ -866,23 +983,20 @@ impl Shard {
                 w: Writer::new(),
                 q: Default::default(),
                 spare: Vec::new(),
-                bytes: [0; 3],
+                bytes: [0; 2],
+                target: capacity * START_PCT / 100,
+                admit_once: false,
+                once_seen: 0,
+                once_wanted: 0,
                 dead_bytes: 0,
                 released: Retired::default(),
                 expired: 0,
-                crawl: (HOT, 0),
+                crawl: (RECENT, 0),
             }),
             capacity,
-            clock: AtomicU32::new(0),
             has_ttl: AtomicBool::new(false),
             stats: ShardStats::default(),
         }
-    }
-
-    /// The shard clock, for [`Entry::touch`].
-    #[inline]
-    pub(super) fn clock(&self) -> &AtomicU32 {
-        &self.clock
     }
 
     #[inline]
@@ -937,16 +1051,36 @@ impl Shard {
         };
 
         let mut q = self.q.lock();
-        let now = self.clock.load(Relaxed).wrapping_add(1);
-        self.clock.store(now, Relaxed);
-        entry.header().time.store(now, Relaxed);
         // Replace first, releasing the old entry's budget before eviction:
         // overwriting a key at full capacity must not evict `cost` bytes of
         // neighbours on top of the entry it replaces.
         // The new entry is not in any queue yet, so eviction cannot reach it.
+        let mut to = RECENT;
         match self.index.insert(&mut q.w, hash, entry.clone(), guard) {
-            Inserted::New => {}
-            Inserted::Replaced(old) => q.unlink(old, guard),
+            Inserted::New(ghost) if ghost.is_none_or(|g| g.age > ghost_life(self.index.len())) => {}
+            // Evicted not long ago and wanted again: it starts in FREQUENT
+            // as an entry does that was moved there.
+            Inserted::New(ghost) => {
+                let note = ghost.expect("checked above").note;
+                to = FREQUENT;
+                entry.flags().store(HALF, Relaxed);
+                if note & HIT_ONCE != 0 {
+                    q.judge(0, 1);
+                }
+                q.adapt(
+                    note & FROM_FREQUENT != 0,
+                    cost,
+                    self.capacity,
+                    self.index.ghosts(),
+                );
+            }
+            // An overwrite is the same object with a new value: it keeps
+            // its queue and its flags.
+            Inserted::Replaced(old) => {
+                to = old.lru().load(Relaxed);
+                entry.flags().store(old.flags().load(Relaxed), Relaxed);
+                q.unlink(old, guard);
+            }
             // Colliding hashes filled both of the key's buckets; the index
             // pushed an unrelated entry out rather than grow. Evict it.
             Inserted::Displaced(old) => {
@@ -954,24 +1088,26 @@ impl Shard {
                 q.unlink(old, guard);
             }
         }
-        // memcached `do_item_alloc_pull`: evict the COLD tail; with COLD
-        // empty, drain HOT (then WARM) into it and try again. Expired tails
-        // met on the way are reclaimed first, so they go before live
-        // entries are evicted.
+        let mut evicted = 0;
         while q.used() + cost > self.capacity {
-            if !self.evict_cold(&mut q, now, &cx)
-                && !q.pull(HOT, 0, 0, now, &cx)
-                && !q.pull(WARM, 0, 0, now, &cx)
-            {
-                break;
+            match q.replace(&cx) {
+                Room::Evicted => evicted += 1,
+                Room::Expired => {}
+                Room::None => break,
             }
         }
-        q.bytes[HOT as usize] += cost;
-        q.push(HOT, entry);
-        q.juggle(now, &cx);
+        if evicted > 0 {
+            self.stats.evictions.fetch_add(evicted, Relaxed);
+        }
+        entry.lru().store(to, Relaxed);
+        q.bytes[to as usize] += cost;
+        if to == RECENT {
+            q.age();
+        }
+        q.push(to, entry);
         self.maybe_compact(&mut q);
-        // The next write's juggle and eviction read the queue tails; start
-        // those misses now, while this write's caller gets on with its work.
+        // The next write's replacement reads the queue tails; start those
+        // misses now, while this write's caller gets on with its work.
         for v in &q.q {
             for i in 0..2 {
                 if let Some(e) = v.get(i) {
@@ -1023,11 +1159,11 @@ impl Shard {
     }
 
     /// Walk up to `budget` queue slots on from where the last call stopped
-    /// (HOT, then WARM, then COLD, each head to tail) and reclaim the
+    /// (RECENT, then FREQUENT, each head to tail) and reclaim the
     /// entries expired at clock reading `ms`: out of the index and budget at
     /// once, their slots dropped later as for deletes. The position survives
-    /// pops and compaction between calls; entries juggled to a queue the
-    /// walk has passed wait for the next pass.
+    /// pops and compaction between calls; entries moved to a queue the walk
+    /// has passed wait for the next pass.
     pub fn crawl(&self, budget: usize, ms: u64, guard: &Guard) -> Crawled {
         // As in `maybe_compact`: overlap the header misses of the walk.
         const AHEAD: usize = 8;
@@ -1039,9 +1175,9 @@ impl Shard {
             let (len, popped) = (fifo.len(), fifo.popped);
             let pos = at.saturating_sub(popped) as usize;
             if pos >= len {
-                let next = if lru == COLD { HOT } else { lru + 1 };
+                let next = lru ^ 1;
                 q.crawl = (next, q.q[next as usize].popped);
-                if lru == COLD {
+                if lru == FREQUENT {
                     c.done = true;
                     break;
                 }
@@ -1085,26 +1221,6 @@ impl Shard {
 
     pub fn used_bytes(&self) -> usize {
         self.q.lock().used()
-    }
-
-    /// Evict the COLD tail, first moving any active tails up to WARM (the
-    /// bump memcached would already have applied). Returns whether it made
-    /// room: `false` means COLD held nothing to evict. Reclaiming expired
-    /// tails counts as room, and then no live entry is evicted until the
-    /// caller has rechecked.
-    fn evict_cold(&self, q: &mut Queues, now: u32, cx: &Cx) -> bool {
-        let expired = q.expired;
-        // Stops at an empty COLD or a live, unexpired, inactive front.
-        while q.pull_cold(now, cx) {}
-        if q.expired != expired {
-            return true;
-        }
-        let Some(e) = q.pop(COLD) else {
-            return false;
-        };
-        q.drop_popped(e, cx);
-        self.stats.evictions.fetch_add(1, Relaxed);
-        true
     }
 
     /// Drop dead entries eagerly once they hold a quarter of the budget.
@@ -1192,9 +1308,13 @@ mod tests {
     /// A hit, as `Cache::get` records it.
     fn hit(s: &Shard, i: usize) -> bool {
         let g = epoch::pin();
-        s.get(h(&key(i)), &key(i), &g)
-            .map(|e| e.touch(s.clock()))
-            .is_some()
+        s.get(h(&key(i)), &key(i), &g).map(|e| e.touch()).is_some()
+    }
+
+    fn flags_of(s: &Shard, i: usize) -> u8 {
+        let g = epoch::pin();
+        let e = s.get(h(&key(i)), &key(i), &g).expect("resident");
+        e.flags().load(Relaxed)
     }
 
     fn queue_of(s: &Shard, i: usize) -> Option<u8> {
@@ -1204,8 +1324,8 @@ mod tests {
     }
 
     /// Live entries and bytes found by walking the queues, per queue.
-    fn walk(q: &Queues) -> [(usize, usize); 3] {
-        let mut out = [(0, 0); 3];
+    fn walk(q: &Queues) -> [(usize, usize); 2] {
+        let mut out = [(0, 0); 2];
         for (i, v) in q.q.iter().enumerate() {
             for e in v.iter().filter(|e| e.live()) {
                 assert_eq!(
@@ -1272,7 +1392,8 @@ mod tests {
     }
 
     /// Keys hit throughout a long run of one-off writes stay resident: they
-    /// go active, leave HOT for WARM, and keep being rescued there.
+    /// are referenced when they reach RECENT's tail, move to FREQUENT, and
+    /// keep being moved on there.
     #[test]
     fn hot_keys_survive_scan() {
         let cap = 100 * (cost_of(10, 100));
@@ -1290,61 +1411,449 @@ mod tests {
         }
         let survivors = (0..10).filter(|&i| get(&s, &key(i)).is_some()).count();
         assert_eq!(survivors, 10, "hot keys should survive a scan");
-        assert!((0..10).all(|i| queue_of(&s, i) == Some(WARM)));
+        assert!((0..10).all(|i| queue_of(&s, i) == Some(FREQUENT)));
     }
 
-    /// One hit only marks an entry FETCHED; it takes a second to activate.
+    /// The first hit sets `HALF` and the second `REFERENCED`; while the
+    /// entry is young every hit is the first.
     #[test]
-    fn activation_needs_two_hits() {
+    fn hits_count_to_two() {
         let s = shard(1 << 20);
         set(&s, 0, 10);
-        let flags = || {
-            let g = epoch::pin();
-            s.get(h(&key(0)), &key(0), &g)
-                .unwrap()
-                .flags()
-                .load(Relaxed)
-        };
-        assert_eq!(flags(), 0);
-        hit(&s, 0);
-        assert_eq!(flags(), FETCHED);
-        hit(&s, 0);
-        assert_eq!(flags(), FETCHED | ACTIVE);
+        let g = epoch::pin();
+        let e = s.get(h(&key(0)), &key(0), &g).unwrap();
+        assert_eq!(e.flags().load(Relaxed), YOUNG);
+        e.touch();
+        assert_eq!(e.flags().load(Relaxed), YOUNG | HALF);
+        e.touch();
+        assert_eq!(e.flags().load(Relaxed), YOUNG | HALF);
+        e.grow_up();
+        assert_eq!(e.flags().load(Relaxed), HALF);
+        e.touch();
+        assert_eq!(e.flags().load(Relaxed), HALF | REFERENCED);
+        e.touch();
+        assert_eq!(e.flags().load(Relaxed), HALF | REFERENCED);
+        // Never hit while young: still two.
+        e.flags().store(ONCE, Relaxed);
+        e.touch();
+        assert_eq!(e.flags().load(Relaxed), ONCE | HALF);
+        e.touch();
+        assert_eq!(e.flags().load(Relaxed), ONCE | HALF | REFERENCED);
     }
 
-    /// Entries never hit flow HOT -> COLD and out; a COLD entry hit twice is
-    /// moved to WARM instead of being evicted.
+    /// Youth ends `YOUTH` writes after the entry's own; from then on a
+    /// second hit counts. An overwritten entry starts its wait again, as
+    /// young as it was.
     #[test]
-    fn cold_hit_moves_to_warm() {
+    fn youth_ends_after_youth_writes() {
+        let s = shard(1 << 20);
+        let flags = |i: usize| flags_of(&s, i);
+        // RECENT long enough for the full `YOUTH`.
+        for i in 0..4 * YOUTH {
+            set(&s, 5000 + i, 10);
+        }
+        for i in 0..3 {
+            set(&s, i, 10);
+        }
+        hit(&s, 1);
+        for i in 3..YOUTH {
+            set(&s, i, 10);
+        }
+        assert_eq!([flags(0), flags(1)], [YOUNG, YOUNG | HALF]);
+        set(&s, YOUTH, 10);
+        assert_eq!([flags(0), flags(1), flags(2)], [0, YOUNG | HALF, YOUNG]);
+        set(&s, YOUTH + 1, 10);
+        assert_eq!([flags(0), flags(1), flags(2)], [0, HALF, YOUNG]);
+        hit(&s, 0);
+        hit(&s, 1);
+        assert_eq!([flags(0), flags(1)], [HALF, HALF | REFERENCED]);
+        // Key 2 is next in line; an overwrite sends it to the back.
+        set(&s, 2, 10);
+        for i in 0..YOUTH - 1 {
+            set(&s, 1000 + i, 10);
+            assert_eq!(flags(2), YOUNG, "after {i} more writes");
+        }
+        set(&s, 2000, 10);
+        assert_eq!(flags(2), 0);
+        assert!((3..YOUTH + 2).all(|i| flags(i) == 0));
+    }
+
+    /// In a RECENT shorter than four times `YOUTH`, youth is a quarter of
+    /// its length.
+    #[test]
+    fn youth_is_a_quarter_of_a_short_queue() {
+        let s = shard(1 << 20);
+        for i in 0..40 {
+            set(&s, i, 10);
+        }
+        assert!((3..=30).all(|i| flags_of(&s, i) == 0));
+        assert!((31..40).all(|i| flags_of(&s, i) == YOUNG));
+        // The quarter mark stepped over the first three while the queue
+        // was under four entries; they wait for the `YOUTH` mark.
+        assert!((0..3).all(|i| flags_of(&s, i) == YOUNG));
+        for i in 40..YOUTH + 3 {
+            set(&s, i, 10);
+        }
+        assert!((0..3).all(|i| flags_of(&s, i) == 0));
+    }
+
+    /// Compaction closes the gaps dead entries left, which can only bring
+    /// a young entry nearer the back of its queue: its youth gets longer,
+    /// never skipped.
+    #[test]
+    fn compaction_keeps_the_young_young() {
+        let cost = cost_of(10, 100);
+        let s = shard(800 * cost);
+        let flags = |i: usize| flags_of(&s, i);
+        for i in 0..600 {
+            set(&s, i, 100);
+        }
+        assert_eq!([flags(535), flags(536)], [0, YOUNG]);
+        // Kill more than a quarter of the budget, which compacts: old
+        // entries ahead of key 537 and young ones behind it.
+        for i in (560..600).chain(100..300) {
+            assert!(del(&s, &key(i)));
+        }
+        set(&s, 9000, 100);
+        assert_eq!(s.len(), 361);
+        assert_eq!(flags(537), YOUNG);
+        let (len, at) = {
+            let q = s.q.lock();
+            let recent = &q.q[RECENT as usize];
+            let at = recent.iter().position(|e| e.key() == key(537)).unwrap();
+            (recent.len(), at)
+        };
+        assert!(len < 601 - 200, "compacted: {len} slots");
+        // Key 537 was 63 entries from the back and is nearer now.
+        let left = at + YOUTH - len;
+        assert!(left > 1, "{left}");
+        for i in 0..left {
+            set(&s, 1000 + i, 100);
+            assert_eq!(flags(537), YOUNG, "after {i} more writes");
+        }
+        set(&s, 2000, 100);
+        assert_eq!([flags(537), flags(538)], [0, YOUNG]);
+    }
+
+    /// Until there is evidence for them, entries hit once are evicted like
+    /// those never hit, and noted; entries hit twice move to FREQUENT. Any
+    /// number of hits right after the write is one hit.
+    #[test]
+    fn one_hit_entries_wait_for_evidence() {
+        let n = 4 * YOUTH;
+        let cap = n * (cost_of(10, 100));
+        let s = shard(cap);
+        for i in 0..n {
+            set(&s, i, 100);
+            if i % 2 == 0 {
+                hit(&s, i);
+                hit(&s, i);
+            }
+        }
+        // All but the newest are grown up by now. Key 0 gets its second
+        // hit, key 1 both of its, key 3 one.
+        hit(&s, 0);
+        hit(&s, 1);
+        hit(&s, 1);
+        hit(&s, 3);
+        assert_eq!(
+            [0, 1, 2, 3, 5].map(|i| flags_of(&s, i)),
+            [HALF | REFERENCED, HALF | REFERENCED, HALF, HALF, 0]
+        );
+        for i in n..2 * n {
+            set(&s, i, 100);
+        }
+        assert_eq!(queue_of(&s, 0), Some(FREQUENT));
+        assert_eq!(queue_of(&s, 1), Some(FREQUENT));
+        // One hit short again, as every entry that starts a pass there.
+        assert_eq!([flags_of(&s, 0), flags_of(&s, 1)], [HALF, HALF]);
+        assert!((2..n).all(|i| queue_of(&s, i).is_none()));
+        let q = s.q.lock();
+        assert_eq!(q.q[FREQUENT as usize].len(), 2);
+        // The even keys but key 0, and key 3.
+        assert_eq!((q.once_seen, q.once_wanted), (n as u32 / 2, 0));
+        assert!(!q.admit_once);
+    }
+
+    /// The decision follows the tallies: one-hit entries are admitted
+    /// while at least one in `ONCE_ODDS` was wanted again, and old evidence
+    /// fades.
+    #[test]
+    fn judge_follows_the_odds() {
+        let s = shard(1 << 20);
+        let mut q = s.q.lock();
+        let enough = JUDGE_EVERY.div_ceil(ONCE_ODDS);
+        q.judge(0, enough - 1);
+        q.judge(JUDGE_EVERY - 1, 0);
+        assert!(!q.admit_once && q.once_seen == JUDGE_EVERY - 1, "undecided");
+        q.judge(1, 0);
+        assert!(!q.admit_once, "one short of the odds");
+        assert_eq!(q.once_seen, JUDGE_EVERY / 2);
+        assert_eq!(q.once_wanted, (enough - 1) / 2);
+        let missing = enough - q.once_wanted;
+        q.judge(JUDGE_EVERY / 2, missing);
+        assert!(q.admit_once);
+        // Nothing wanted from here on: the old points halve away.
+        for _ in 0..3 {
+            q.judge(JUDGE_EVERY / 2, 0);
+        }
+        assert!(!q.admit_once);
+    }
+
+    /// A key written, then read once a while later.
+    fn write_then_read(s: &Shard, written: &mut Vec<usize>, k: usize) {
+        set(s, k, 100);
+        written.push(k);
+        if written.len() > 100 {
+            hit(s, written[written.len() - 101]);
+        }
+    }
+
+    /// While keys read once come back after their eviction, one hit earns
+    /// a place in FREQUENT.
+    #[test]
+    fn one_hit_admission_is_earned() {
+        let s = shard(2000 * cost_of(10, 100));
+        let mut written = Vec::new();
+        // 3000 keys in a cycle.
+        for k in 0..3000 {
+            write_then_read(&s, &mut written, k);
+        }
+        assert!(!s.q.lock().admit_once, "no key has come back yet");
+        assert!(s.q.lock().once_seen > 0);
+        // Entries read once come to move to FREQUENT, flagged.
+        let mut moved = 0;
+        for k in 0..1000 {
+            assert!(queue_of(&s, k).is_none());
+            write_then_read(&s, &mut written, k);
+            if k % 50 == 0 {
+                moved += (1000..3000)
+                    .filter(|&k| queue_of(&s, k) == Some(FREQUENT))
+                    .filter(|&k| flags_of(&s, k) & ONCE != 0)
+                    .count();
+            }
+        }
+        assert!(s.q.lock().admit_once);
+        assert!(moved > 0);
+    }
+
+    /// When the entries moved to FREQUENT on one hit are not read there,
+    /// that stops.
+    #[test]
+    fn one_hit_admission_is_lost() {
+        let s = shard(2000 * cost_of(10, 100));
+        s.q.lock().admit_once = true;
+        let mut written = Vec::new();
+        for k in 0..2200 {
+            write_then_read(&s, &mut written, k);
+        }
+        let moved =
+            |from: usize| (from..from + 1500).filter(|&k| queue_of(&s, k) == Some(FREQUENT));
+        assert!(moved(0).count() > 0);
+        assert!(moved(0).all(|k| flags_of(&s, k) == HALF | ONCE));
+        for k in 2200..40_000 {
+            write_then_read(&s, &mut written, k);
+        }
+        assert!(!s.q.lock().admit_once);
+        assert_eq!(moved(38_000).count(), 0);
+    }
+
+    /// Entries never hit leave from RECENT's tail in the order they came;
+    /// one hit twice moves to FREQUENT instead.
+    #[test]
+    fn tails_hit_twice_move_to_frequent() {
         let cap = 100 * (cost_of(10, 100));
         let s = shard(cap);
-        for i in 0..60 {
+        for i in 0..100 {
             set(&s, i, 100);
         }
-        assert_eq!(queue_of(&s, 0), Some(COLD), "unhit entries drop to COLD");
+        assert!((0..100).all(|i| queue_of(&s, i) == Some(RECENT)));
         hit(&s, 0);
         hit(&s, 0);
-        for i in 60..200 {
+        for i in 100..110 {
             set(&s, i, 100);
         }
-        assert_eq!(queue_of(&s, 0), Some(WARM));
-        assert!(get(&s, &key(1)).is_none(), "unhit COLD entries are evicted");
+        assert_eq!(queue_of(&s, 0), Some(FREQUENT));
+        assert_eq!(flags_of(&s, 0), HALF);
+        assert!((1..11).all(|i| get(&s, &key(i)).is_none()));
+        assert!((11..110).all(|i| get(&s, &key(i)).is_some()));
     }
 
-    /// HOT and WARM stay within their byte shares once the shard is full.
+    /// A key written again while the index still holds its ghost enters
+    /// FREQUENT; a key never seen enters RECENT.
     #[test]
-    fn segments_respect_their_shares() {
-        let cap = 1000 * (cost_of(10, 100));
+    fn a_key_evicted_recently_returns_to_frequent() {
+        let cap = 100 * (cost_of(10, 100));
         let s = shard(cap);
-        for i in 0..20_000 {
-            set(&s, i % 3000, 100);
-            hit(&s, (i * 7) % 600);
+        for i in 0..150 {
+            set(&s, i, 100);
         }
-        let q = s.q.lock();
-        let slack = cost_of(10, 100);
-        assert!(q.bytes[HOT as usize] <= q.used() * HOT_PCT / 100 + slack);
-        assert!(q.bytes[WARM as usize] <= q.used() * WARM_PCT / 100 + slack);
-        assert!(q.bytes[COLD as usize] > 0);
+        assert!(get(&s, &key(0)).is_none(), "evicted");
+        assert_eq!(s.index.ghosts(), [50, 0]);
+        set(&s, 0, 100);
+        assert_eq!(queue_of(&s, 0), Some(FREQUENT));
+        assert_eq!(flags_of(&s, 0), HALF);
+        set(&s, 1000, 100);
+        assert_eq!(queue_of(&s, 1000), Some(RECENT));
+        assert_eq!(flags_of(&s, 1000), YOUNG);
+    }
+
+    /// A key that comes back after the shard has turned over is a new key,
+    /// whether or not the index still holds its ghost.
+    #[test]
+    fn an_old_ghost_counts_for_nothing() {
+        let cap = 100 * (cost_of(10, 100));
+        let s = shard(cap);
+        for i in 0..300 {
+            set(&s, i, 100);
+        }
+        // 200 evictions, and the index still holds most of their ghosts:
+        // more than the shard has entries.
+        assert!(s.index.ghosts()[0] > 150);
+        let target = s.q.lock().target;
+        // The first twenty to go come back as new keys.
+        for i in 0..20 {
+            set(&s, i, 100);
+            assert_eq!(queue_of(&s, i), Some(RECENT));
+        }
+        assert_eq!(s.q.lock().target, target);
+        // The last twenty, fewer than `ghost_life` evictions ago, as keys
+        // the shard gave up too early (but for a ghost or two that an
+        // insert into the same bucket has taken the slot of).
+        assert!(ghost_life(s.index.len()) > 60);
+        let mut back = 0;
+        for i in 180..200 {
+            set(&s, i, 100);
+            back += (queue_of(&s, i) == Some(FREQUENT)) as usize;
+        }
+        assert!(back >= 15, "{back}");
+        assert!(s.q.lock().target > target);
+    }
+
+    /// Deleted and expired entries leave no ghost: they were not evicted.
+    #[test]
+    fn only_evictions_leave_ghosts() {
+        let s = shard(1 << 20);
+        set(&s, 0, 100);
+        set_ttl(&s, 1, 100, 10, 1);
+        assert!(del(&s, &key(0)));
+        assert_eq!(s.crawl(16, 20, &epoch::pin()).expired, 1);
+        assert_eq!(s.index.ghosts(), [0, 0]);
+        set(&s, 0, 100);
+        set(&s, 1, 100);
+        assert_eq!(queue_of(&s, 0), Some(RECENT));
+        assert_eq!(queue_of(&s, 1), Some(RECENT));
+    }
+
+    /// Ghost hits move RECENT's target: up for keys RECENT gave up too
+    /// early, down for keys FREQUENT did.
+    #[test]
+    fn ghost_hits_move_the_target() {
+        let (n, cost) = (1000, cost_of(10, 100));
+        let cap = n * cost;
+        let s = shard(cap);
+        let target = || s.q.lock().target;
+        assert_eq!(target(), cap * START_PCT / 100);
+        // Fill, evict 20 unread keys from RECENT, and bring them back.
+        for i in 0..n + 20 {
+            set(&s, i, 100);
+        }
+        assert_eq!(s.index.ghosts(), [20, 0]);
+        let before = target();
+        for i in 0..20 {
+            set(&s, i, 100);
+        }
+        assert_eq!(target(), before + 20 * ADAPT * cost);
+        assert!((0..20).all(|i| queue_of(&s, i) == Some(FREQUENT)));
+        // They sit unread in FREQUENT. With the target above what RECENT
+        // holds, FREQUENT's tails go next; bring those back too.
+        s.q.lock().target = cap;
+        for i in 2 * n..2 * n + 20 {
+            set(&s, i, 100);
+        }
+        assert!((0..20).all(|i| get(&s, &key(i)).is_none()));
+        for i in 0..20 {
+            set(&s, i, 100);
+        }
+        assert!(target() <= cap - 20 * ADAPT * cost, "{}", target());
+        assert!(s.used_bytes() <= cap);
+    }
+
+    /// An overwrite keeps the entry's queue and its flags.
+    #[test]
+    fn an_overwrite_keeps_queue_and_flags() {
+        let cap = 100 * (cost_of(10, 100));
+        let s = shard(cap);
+        for i in 0..100 {
+            set(&s, i, 100);
+        }
+        hit(&s, 0);
+        hit(&s, 0);
+        for i in 100..110 {
+            set(&s, i, 100);
+        }
+        assert_eq!(queue_of(&s, 0), Some(FREQUENT));
+        hit(&s, 0);
+        set(&s, 0, 100);
+        assert_eq!(queue_of(&s, 0), Some(FREQUENT));
+        assert_eq!(flags_of(&s, 0), HALF | REFERENCED);
+        hit(&s, 50);
+        set(&s, 50, 100);
+        assert_eq!(queue_of(&s, 50), Some(RECENT));
+        assert_eq!(flags_of(&s, 50), HALF);
+        set(&s, 109, 100);
+        assert_eq!(flags_of(&s, 109), YOUNG);
+    }
+
+    /// With every entry hit twice, a write moves on at most `SWEEP_MAX`
+    /// tails before it evicts one anyway.
+    #[test]
+    fn a_sweep_is_bounded() {
+        let n = 4 * SWEEP_MAX;
+        let cap = n * (cost_of(10, 100));
+        let s = shard(cap);
+        for i in 0..n {
+            set(&s, i, 100);
+        }
+        // The newest `YOUTH` are young, and stay one hit short.
+        for i in 0..n {
+            hit(&s, i);
+            hit(&s, i);
+        }
+        set(&s, n, 100);
+        assert_eq!(s.len(), n);
+        assert_eq!(s.stats.evictions.load(Relaxed), 1);
+        let still = (0..n)
+            .filter(|&i| queue_of(&s, i).is_some() && flags_of(&s, i) & REFERENCED != 0)
+            .count();
+        assert_eq!(still, n - YOUTH - SWEEP_MAX - 1);
+    }
+
+    /// A working set that slides through the key space, in a shard twice
+    /// its size: nothing in the window is evicted, so every key misses once
+    /// and never again. (A fixed small RECENT fails this: new keys are read
+    /// again only after it has given them up.)
+    #[test]
+    fn a_sliding_working_set_that_fits_is_never_evicted() {
+        let (window, cost) = (500, cost_of(10, 100));
+        let s = shard(2 * window * cost);
+        let mut seed = 7u64;
+        let mut misses = 0;
+        let requests = 200_000;
+        for i in 0..requests {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            // Skewed towards the keys about to leave the window.
+            let rank = (seed % window as u64).min((seed >> 32) % window as u64) as usize;
+            let k = i / 8 + rank;
+            if !hit(&s, k) {
+                misses += 1;
+                set(&s, k, 100);
+            }
+        }
+        let distinct = requests / 8 + window;
+        assert!(misses <= distinct, "{misses} misses for {distinct} keys");
     }
 
     #[test]
@@ -1640,8 +2149,8 @@ mod tests {
         assert_eq!(s.len(), 0);
     }
 
-    /// Slots leaving a queue's head between chunks (as the juggle and
-    /// eviction pop them) do not make the pass skip the ones behind them.
+    /// Slots leaving a queue's head between chunks (as replacement pops
+    /// them) do not make the pass skip the ones behind them.
     #[test]
     fn a_crawl_pass_survives_pops() {
         let s = shard(1 << 24);
@@ -1676,27 +2185,28 @@ mod tests {
         assert!(s.has_ttl());
     }
 
-    /// An entry idle much longer than the COLD tail has been leaves WARM
-    /// even while WARM is under its byte share.
+    /// One-off keys pass through RECENT and leave FREQUENT alone, however
+    /// many there are; an idle entry leaves FREQUENT when the new keys are
+    /// read again and need the room there.
     #[test]
-    fn idle_warm_entries_age_out() {
-        let cap = 100 * (cost_of(10, 100));
+    fn idle_frequent_entries_leave_for_reused_keys() {
+        let cap = 400 * (cost_of(10, 100));
         let s = shard(cap);
-        // Fill first: the byte shares are of live bytes, so in a near-empty
-        // shard a single WARM entry is already over WARM's 40 %.
-        for i in 1..200 {
+        for i in 0..400 {
             set(&s, i, 100);
         }
-        set(&s, 0, 100);
         hit(&s, 0);
         hit(&s, 0);
-        for i in 200..230 {
+        for i in 400..4000 {
             set(&s, i, 100);
         }
-        assert_eq!(queue_of(&s, 0), Some(WARM));
-        for i in 230..2000 {
+        assert_eq!(queue_of(&s, 0), Some(FREQUENT), "a scan leaves it");
+        for i in 4000..5000 {
             set(&s, i, 100);
+            // Old enough for two hits to count, and still resident.
+            hit(&s, i - 70);
+            hit(&s, i - 70);
         }
-        assert!(get(&s, &key(0)).is_none(), "idle WARM entry should age out");
+        assert!(get(&s, &key(0)).is_none(), "an idle entry should leave");
     }
 }

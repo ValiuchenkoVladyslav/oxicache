@@ -23,19 +23,36 @@ filling each). `OXI_CAP`, `MC_MB` and `ITEMS` override the sizes; `ITEMS=0` skip
 | `onehit` | 50 % never-repeated keys mixed with Zipf(0.9) over 200k keys (miss-ratio floor 0.50) |
 | `scan` | Zipf(0.9) over 200k keys, with a 150k-key one-off scan every 200k requests |
 | `shift` | Zipf(0.8) over an 80k-key window that slides one key every 4 requests |
+| `loop` | `scan`, but the scan reads the same 150k keys every time |
+| `decay` | a key is born every 8 requests, popular when new and fading (Zipf(1.0) over age); 20 % never-repeated keys |
+| `lfu` | Zipf(0.7) over 5M keys |
+| `burst`, `burst2` | `onehit`, with every one-off key read back once / twice within 8 requests of its write |
+| `queue` | `onehit`, with every one-off key read once more, 500-5000 requests after its write |
 
-Miss ratio, 4M measured requests after warm-up:
+`run.sh` runs the first four by default; name others after the request count. The last three
+need the in-process backends (`lib`, `lru`), which replay the trace one request at a time: over
+TCP a read that follows its write within a chunk would be sent before it.
+
+Miss ratio, 4M measured requests after warm-up. The oxicache columns are the engine in-process
+(`hitratio lib 28000000/1 <workload> 4000000`, and `33554432/4` for 32 MiB); memcached's are
+from the run that introduced each trace's row and were not repeated for the last six.
 
 | workload | memcached 1.6.24, 100k items | oxicache, 100k items | exact LRU, 100k items | memcached, 32 MiB | oxicache, 32 MiB |
 |---|---|---|---|---|---|
-| zipf | 0.220 | 0.220 | 0.234 | 0.214 | 0.205 |
-| onehit | 0.643 | 0.647 | 0.663 | 0.639 | 0.637 |
-| scan | 0.575 | 0.568 | 0.606 | 0.565 | 0.567 |
-| shift | 0.313 | 0.339 | 0.250 | 0.295 | 0.311 |
+| zipf | 0.220 | 0.197 | 0.234 | 0.214 | 0.183 |
+| onehit | 0.643 | 0.595 | 0.663 | 0.639 | 0.583 |
+| scan | 0.575 | 0.551 | 0.606 | 0.565 | 0.512 |
+| shift | 0.313 | 0.245 | 0.250 | 0.295 | 0.246 |
+| loop | | 0.551 | 0.606 | | 0.512 |
+| decay | | 0.424 | 0.457 | | 0.422 |
+| lfu | | 0.753 | 0.828 | | 0.732 |
+| burst | | 0.418 | 0.442 | | 0.407 |
+| burst2 | | 0.317 | 0.332 | | 0.309 |
+| queue | | 0.419 | 0.443 | | 0.407 |
 
-On `shift` the difference is the age limits. memcached's clock ticks once a second, so in a run
-this fast nearly every item has age 0 and its age limits never fire; oxicache counts age in
-writes to the shard, so its limits do. With them disabled, oxicache scored 0.320 on `shift`.
+oxicache's policy is CAR with its ghosts kept in the index's free slots; how it compares with
+the segmented LRU it replaced (which scored 0.220 / 0.647 / 0.568 / 0.338 on the first four),
+at other sizes and shard counts, is in `docs/performance.md`, round 23.
 
 ## Memory per record
 
