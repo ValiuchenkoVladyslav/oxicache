@@ -51,6 +51,29 @@ pub use shard::{Entry, TooLarge};
 use shard::{MAX_DEADLINE, Retired, Shard};
 pub use table::EntryRef;
 
+/// Odd and without a pattern in its bits: 2^64 over the golden ratio.
+const SPREAD: u64 = 0x9E37_79B9_7F4A_7C15;
+
+/// The hash the shards and their indexes work with, made from the hasher's.
+///
+/// rapidhash's fast flavour stops one step short of mixing: for a short key
+/// it returns the two halves of a single 64x64 product, xored. Keys that
+/// share a prefix and count upwards move one factor a little and leave the
+/// other alone, and under about one set of secrets in a hundred the top
+/// bits of the result then favour some shards (one of sixteen was given
+/// twice its share), while under one in eight the low bits crowd some
+/// buckets. Keys under eight bytes that differ in length can share the
+/// whole hash. Adding the length and folding one more product, by a
+/// constant, makes every bit that comes out depend on every bit that went
+/// in, for four instructions. What that gives is chance, no better: the
+/// keys of a shard are as even as a coin makes them. Measured in
+/// `docs/performance.md`, round 26.
+#[inline]
+fn spread(hash: u64, len: usize) -> u64 {
+    let wide = u128::from(hash.wrapping_add(len as u64)) * u128::from(SPREAD);
+    wide as u64 ^ (wide >> 64) as u64
+}
+
 pub struct Cache {
     shards: Box<[Shard]>,
     shift: u32,
@@ -137,7 +160,7 @@ impl Cache {
     fn locate(&self, key: &[u8]) -> (&Shard, u64) {
         let mut h = self.hasher.build_hasher();
         h.write(key);
-        let hash = h.finish();
+        let hash = spread(h.finish(), key.len());
         let idx = if self.shift == 64 {
             0
         } else {
@@ -563,6 +586,48 @@ mod tests {
         );
         assert!(c.del(b"42"));
         assert_eq!(c.len(), 9_999);
+    }
+
+    /// The cache's hasher with secrets under which it favours shards: of
+    /// these keys it gives one shard in sixteen 136 % of its share and
+    /// another 64 %.
+    #[test]
+    fn spread_evens_out_a_hasher_that_favours_shards() {
+        const SECRETS: [u64; 7] = [
+            0xd317_144e_6b63_2723,
+            0xc182_f916_c2e9_a4cd,
+            0xebb5_6669_c1fa_a520,
+            0x3f69_e6af_45bb_9f36,
+            0x0375_9da6_fa34_d9e7,
+            0x07af_1621_1f13_d3e9,
+            0x1cb2_c380_9d43_6cdf,
+        ];
+        let state = rapidhash::fast::SeedableState::custom(0x1a65_e967_a314_9ac5, &SECRETS);
+        let mut shards = [0u32; 16];
+        for i in 0..100_000 {
+            let key = format!("user:{i}");
+            let mut h = state.build_hasher();
+            h.write(key.as_bytes());
+            shards[(spread(h.finish(), key.len()) >> 60) as usize] += 1;
+        }
+        // 6250 each on average, and 77 is one standard deviation.
+        assert!(
+            shards.iter().all(|n| (5850..=6650).contains(n)),
+            "{shards:?}"
+        );
+    }
+
+    /// The hasher alone gives some pairs of these one hash, eighty or so
+    /// under most seeds: a key of some length and a key one byte longer.
+    #[test]
+    fn keys_of_different_lengths_get_different_hashes() {
+        let c = Cache::for_tests(1 << 20, 16);
+        let mut hashes: Vec<u64> = (0..100_000)
+            .map(|i| c.locate(format!("k{i}").as_bytes()).1)
+            .collect();
+        hashes.sort_unstable();
+        hashes.dedup();
+        assert_eq!(hashes.len(), 100_000);
     }
 
     #[test]

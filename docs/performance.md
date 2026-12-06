@@ -751,7 +751,7 @@ Engine microbenchmark, single thread, 64 MiB, minimum of 7 runs (noise on this b
 
 | where | input | requirement | choice |
 |---|---|---|---|
-| server key → shard, bucket, tag | keys chosen by clients, often derived from end-user input | random per process, hard to collide on purpose, a few ns | `rapidhash::fast::RandomState`, with the index made collision-proof (below) |
+| server key → shard, bucket, tag | keys chosen by clients, often derived from end-user input | random per process, hard to collide on purpose, a few ns | `rapidhash::fast::RandomState`, with the index made collision-proof (below); since round 26 its output goes through one more multiply before it is split into fields |
 | cluster ring, Rust and TypeScript clients | server names, keys | identical in both languages with no shared secret, so it cannot be keyed | MurmurHash3 x86_32, seed 0: the `murmur3` crate and the `murmur-hash` npm package (native ESM, no dependencies, side-effect free), replacing the hand-written copies. `testdata/ring.tsv` and the published vectors pin both |
 | token check | the client's token | constant time | `subtle::ConstantTimeEq`, replacing a hand-written fold the compiler was free to short-circuit |
 
@@ -1462,8 +1462,9 @@ that share a prefix and count up, some hash seeds spread them unevenly:
 
 For the harness's 55,282-key cycle, 13 % of 24,000 seeds left at least one shard with more
 keys than it holds, up to eight of the sixteen (one shard had 146 % of its share, another
-54 %). The seeds are not independent from one process start to the next, so the bad runs
-come in bursts: 5 of the first 20, then 1 of 50, then 8 of 60.
+54 %). The unevenness goes with the hasher's secrets, which are drawn once per process, so
+a process has it or does not, whatever seed each cache in it draws. In these runs they came
+unevenly: 5 of the first 20, then 1 of 50, then 8 of 60.
 
 A shard given more of the cycle than it holds cannot keep it, under either policy. Dumped
 shard by shard, every degraded shard was one with more keys than entries, and every shard
@@ -1471,10 +1472,8 @@ at or under 100 % recovered. On one shard, with 16 keys or more over, both polic
 0.000; with one key over, this round holds 0.89 (3,562 entries) or 0.955 (57,000) and the
 segmented LRU 0.000.
 
-Not changed here. Multiplying the hash by an odd constant before taking its top bits
-brings the worst shard to 103.7 % over the same 800 seeds for both key shapes, for one
-instruction per operation. It predates the policy work and moves every key to another
-shard, so it is left as a decision.
+Not changed in this round: it predates the policy work. Round 26 takes it up, and finds
+that the shard is one of three fields of the hash with the fault.
 
 ### A trace for it
 
@@ -1586,3 +1585,167 @@ Four witness compares on a new key instead of two: 0.15 % of an evicting SET, ag
 
 Not measured, as in round 23: memcached, and the front ends. Wall time was not measured
 again; the instruction counts are the evidence that it has not moved.
+
+
+## Round 26: the key hash, finished (2026-12-06)
+
+Round 25 found processes in which some shards are given more keys than others, and left it.
+This round finds why, finds the same fault in two more places, and fixes all three with one
+multiply.
+
+### What the hasher leaves undone
+
+For a key of at most 16 bytes, `rapidhash::fast` reads the first and the last eight bytes,
+xors one with a secret and the other with the seed, multiplies them to 128 bits and returns
+the low half xored with the high half. That is the whole hash: the library calls this
+flavour non-avalanching, and its `quality` flavour mixes twice more.
+
+Keys that share a prefix and count upwards leave one factor alone and change the other in
+a few bits (a digit is four bits of a byte). The product is then close to a sum of one step
+per digit, a lattice, and whether a lattice falls evenly on sixteen shards or on a table's
+buckets depends on the secret it was multiplied by. The secrets are drawn once per process.
+
+### Measured over secrets
+
+3,000 sets of secrets and seed, drawn as the library draws them (mixed 64-bit words), 100k
+keys of each shape, 16 shards, buckets sized for three keys each. "Uneven" is past what
+chance gives in any of the 3,000: a shard over 106.5 % of its share, or bucket counts whose
+variance is over 1.05 times their mean (1.0 for a random hash; random keys reach 1.019).
+
+| keys | secrets with an uneven shard | busiest shard | with uneven buckets | worst variance / mean | pairs of keys with one whole hash |
+|---|---|---|---|---|---|
+| `user:{i}` | 0.9 % | 120 % | 21 % | 2.3 | 0 |
+| `k:{hex}` (the harnesses' keys) | 1.2 % | 160 % | 26 % | 3.0 | 0 |
+| `k{i}` | 1.1 % | 122 % | 9 % | 2.4 | 81 on average |
+| `{i}` | 1.1 % | 153 % | 2 % | 2.5 | 88 on average |
+| `tenant:42:session:{i}` | 1.2 % | 138 % | 25 % | 4.9 | 0 |
+| `item:{i:012}` | 0.4 % | 108 % | 0.03 % | 1.6 | 0 |
+| a u64 counter, little / big endian | 0.9 % / 1.4 % | 126 % / 186 % | 7 % / 26 % | 2.8 / 4.0 | 0 |
+| 40 bytes ending in a counter | 1.0 % | 214 % | 27 % | 3.9 | 0 |
+| 100 bytes ending in a counter | 1.4 % | 140 % | 20 % | 2.6 | 0 |
+| a counter at the head or in the middle, or random keys | 0 | 105 % | 0 | 1.02 | 0 |
+
+Three faults, not one:
+
+- **Shards.** About one process in a hundred gives some shard more than its share for as
+  long as it runs, up to twice. On 256 shards 1.2 % of the samples have a shard over 130 %,
+  and the worst has 318 %.
+- **Buckets.** In one process in eight the same lattice crowds some buckets of the index.
+  This costs displacement work and not keys: 200k keys in a 256 MiB cache, which they do
+  not come near filling, lost none in 1,500 runs.
+- **Whole hashes.** Keys under eight bytes are read as two overlapping four-byte words, and
+  the length is added to the seed, so a key and another one byte longer can cancel exactly:
+  `k14766` and `k147766` in one of the processes looked at, and 81 pairs per 100k such
+  keys on average, at least 7 under every seed. Lookups compare whole keys, so nothing is
+  wrong; the pair shares a shard, both buckets and a tag for good, and one's ghost is the
+  other's.
+
+In the cache itself, with 5 % more room than 200k keys take over 16 shards, 17 of 1,500
+runs (300 processes, five key shapes) evicted keys that all fit: 31,727 of them in the
+worst (`k:{hex}`).
+
+There is another side to it. With most secrets the lattice is *more* even than chance, if
+the keys are every id of a range:
+
+| keys, 16 shards, 1,500 secrets | busiest shard over its share: median / 99th / worst, before | after |
+|---|---|---|
+| every `user:{i}` of 100k | 0.9 % / 6.8 % / 18.5 % | 2.1 % / 4.1 % / 4.7 % |
+| a random half of 200k | 1.8 % / 6.1 % / 12.2 % | 2.2 % / 4.0 % / 4.8 % |
+| a random tenth of 1M | 2.1 % / 4.1 % / 14.6 % | 2.1 % / 4.0 % / 5.1 % |
+
+A benchmark that writes keys 0 to N sees the left column's median. A cache holding the
+part of a key space that is in use sees the bottom row: no gain, and the bad tail.
+
+### Candidates
+
+Instructions per GET are callgrind's, hash seed fixed, 334.3 before. The fields are over
+39,000 samples (13 shapes, 3,000 secrets), except the first row's, which is from 800.
+
+| | per GET | shards | buckets | tags | whole-hash pairs |
+|---|---|---|---|---|---|
+| shard index from the hash times an odd constant | +1.0 | even | variance / mean still to 1.78 | to 11 times the expected collisions | stay |
+| the hash times the constant, high half xored into the low | +4.0 | even | even | even but for those pairs | stay |
+| the same with the key's length added first | +6.1 | even | even | even | none |
+| the hash times the constant to 128 bits, halves xored | +3.0 | even | even | even but for those pairs | stay |
+| **the same with the key's length added first** | **+4.0** | even | even | even | none |
+| `rapidhash::quality` | +10.0 | even | even | even | none |
+
+"Even" is no uneven sample in 39,000, with the worst busiest shard at 105.5 to 106.1 % and
+the worst bucket variance at 1.022 to 1.026: what random keys give (105.6 %, 1.019). The
+five full remixes cannot be told apart by any of it.
+
+Taken: the length added, one 64x64 multiply by 2^64/φ to 128 bits, and the halves xored
+(`spread` in `lib.rs`). It is the last step of the library's own `quality` flavour, without
+the multiply before it. Every bit of the result depends on every bit of the hasher's
+output, which the xor-shift form cannot say of its tag or its bucket bits. It is not a
+bijection of the 64-bit hash; in 3.9 billion keys it made no two hashes equal that were
+not.
+
+The hash is the one the index and the entry header keep, so nothing else changed.
+
+### What it costs
+
+| instructions, hash seed fixed | before | after |
+|---|---|---|
+| per GET, 1 shard / 16 shards | 334.28 / 334.36 | 338.29 / 338.35 (+4.0, 1.2 %) |
+| per evicting SET | 3,319.4 / 3,314.9 | 3,301.6 / 3,300.8 |
+| per SET read back | 3,644.1 / 3,637.9 | 3,656.5 / 3,647.0 |
+
+A SET runs the same four instructions more. Its totals move by half a percent either way
+because every key now sits in another bucket, so the displacement walks differ: one seed's
+noise, not a saving.
+
+Wall time could not be resolved on this machine: six alternating runs of five rounds gave a
+GET hit 84.0, 79.7 and 80.6 ns (before, the xor-shift form, `quality`) with the unchanged
+control engine moving between 86 and 98 ns in the same runs. The form taken was not timed;
+the instruction counts are the evidence.
+
+### What it changes
+
+Keys that fit are kept: the 5 %-spare fill above evicts in none of 1,500 runs, where it
+did in 17.
+
+The matrix of rounds 23 to 25 is where it was: 297 cells, the same four behind the
+segmented LRU by the same amounts (`loop` at 240k on one shard, `turn` at 400k), mean
+misses against it within 0.1 points at every size. Four cells moved by more than 0.0045
+from the run they are compared with. `lfu` at 57k on four shards is at 0.810, inside the
+0.795 to 0.811 that runs of unchanged code had shown. Three `turn` cells are lower, which
+is better: 0.719 and 0.725 at 57k on one and four shards, inside their earlier ranges, and
+0.724 at 60k on four shards, 0.003 under the lowest earlier run. The 24 oxicache cells of
+`bench/hitratio`'s table are the same to three places.
+
+Round 25's cycle on 16 shards (55,282 keys, 97 % of the entries, a popular key alongside),
+400 processes each way:
+
+| | mean | median | ends under 0.955 | under 0.85 | worst | 5th percentile |
+|---|---|---|---|---|---|---|
+| before | 0.943 | 0.960 | 11 % | 5.5 % | 0.557 | 0.794 |
+| after | 0.943 | 0.959 | 43 % | 0.5 % | 0.835 | 0.897 |
+
+The mean has not moved and the shape has. The runs that lost a fifth or more are gone,
+and four runs in ten now end a little short where one in ten did. That is chance, and it
+was owed: 55,282 keys dealt at random to 16 shards of 3,562 entries put more keys than
+entries in at least one of them 39 % of the time (each shard's count is 3,455 give or take
+57). The old hash paid less because the harness's keys are consecutive numbers. With a
+random one of every ten ids instead, 200 processes each way:
+
+| | mean | ends under 0.955 | under 0.85 | worst |
+|---|---|---|---|---|
+| before | 0.940 | 41 % | 1.0 % | 0.579 |
+| after | 0.942 | 42 % | 0.5 % | 0.816 |
+
+So the trade is: for 1.2 % of a GET's instructions, no process starts with a shard, a
+bucket or a pair of keys the hash has set against it; and a cache filled with every key of
+a consecutive range loses the better-than-chance split it had in nine processes of ten.
+
+### What is left
+
+Chance itself. A shard's share of the keys varies by one part in the square root of their
+number: 1.7 % at 3,500 keys a shard, 0.1 % at a million. A cycle or a working set that
+needs the last 3 % of a small sharded cache will find one shard short of it, under any
+hash. Shards lending each other budget would end that, and the imbalance popular keys
+cause as well; it was not looked at here.
+
+Two tests hold the fix, and fail without it: `user:{i}` keys under secrets that gave one
+shard 136 % of its share and another 64 %, which must now land within 6.4 % of even; and
+100k `k{i}` keys, which must get 100k hashes.

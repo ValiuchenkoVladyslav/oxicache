@@ -28,7 +28,9 @@
 //!
 //! The 64-bit key hash is split into disjoint fields: the low bits pick the
 //! home bucket, bits 32..48 are the tag, and the cache takes its shard
-//! index from the top bits, so no field is constant within a shard.
+//! index from the top bits, so no field is constant within a shard. The
+//! cache hands over a hash whose every bit depends on the whole key (its
+//! `spread`), so each field is even on its own, whatever the keys look like.
 //!
 //! Collisions never grow the table. It doubles only when it is full (7/8
 //! of its slots); a key whose two buckets are full while the table is under
