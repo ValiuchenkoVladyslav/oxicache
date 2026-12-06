@@ -931,3 +931,143 @@ Code only, no measurable effect: one helper unlinks an index slot for `remove` a
 `remove_if_same`; one PCG step for both placement walks; `Buckets` loses its `DerefMut` (and
 the `unsafe` in it); `del_many` derives its stats tally like `get_many`; the stats counters
 share one add; tests build caches through `Cache::for_tests`.
+
+## Round 22: HTTP front end without hyper (2026-12-05)
+
+Looked for HTTP/1.1 servers faster than hyper 1 that fit this server (tokio multi-thread
+runtime, `Send` connection tasks, rustls, the shared connection limit and graceful drain):
+
+| candidate | verdict |
+|---|---|
+| hyper with `pipeline_flush(true)` | one knob: queued responses go out in one write; measured below |
+| xitca-http 0.9 | a fast h1 dispatcher on tokio, but its request body is a non-`Send` boxed body, so a connection cannot run on the multi-thread runtime; it needs xitca-server's thread-per-core `LocalSet` model and its own I/O and TLS traits. Not tried: the hand-rolled server below already matches the framed TCP front end, so there was nothing left for it to win |
+| actix-http 3 | same shape: `Rc` services on single-threaded actix-rt workers. Not tried, same reason |
+| may_minihttp, ntex | their own coroutine or runtime abstraction instead of tokio. Rejected |
+| a minimal HTTP/1.1 server on `httparse` (hyper's own parser) | `h1.rs`, ~510 lines before its tests: every complete request in the read buffer is answered before one flush; large values go out by reference with `writev`; the body is handed to `dispatch` as a slice of the read buffer, no collect |
+
+Harness: a keep-alive HTTP load generator (preloaded keys, 100 B values over 10k keys or
+64 KiB values over 1k keys, `d` requests pipelined per connection), server pinned to two
+CPUs and client to the other two on this 4-CPU VM, server user+sys from `/proc`, 2 s warm-up,
+6 s runs, three alternating rounds. µs of server CPU per request, mean of the three:
+
+| profile | hyper | hyper + `pipeline_flush` | `h1.rs` |
+|---|---|---|---|
+| 8 conns × 1, GET 100 B | 14.52 | 14.61 | 11.83 (−19 %) |
+| 8 conns × 1, 10 % SET, 100 B | 14.83 | 14.81 | 11.98 (−19 %) |
+| 8 conns × 16 pipelined, GET 100 B | 5.74 | 2.83 | 1.20 (−79 %) |
+| 2 conns × 1, GET 64 KiB | 46.4 | 48.5 | 26.5 (−43 %) |
+
+Throughput moved with it: 122k → 133k req/s single in flight, 341k → 1.58M req/s pipelined,
+23.7k → 34.4k req/s for 64 KiB values. For scale, the framed TCP front end costs ~12.5 µs per
+request at 8 × 1 and ~1.05 µs at 8 × 16 here: HTTP now costs about what TCP does, and
+what is left is the syscalls and wakeups every server pays.
+
+Kept: `h1.rs` replaces hyper, hyper-util and http-body-util. Behaviour is unchanged for
+every existing test (the server's HTTP tests and the TypeScript client's HTTP transport
+tests). Parsing is stricter than before in two places: a transfer coding other than plain
+`chunked` is refused with 501, and a `Content-Length` that is not plain digits with 400.
+
+Review follow-up (same day). A correctness review of `h1.rs` found, and this round fixed:
+- Routing looked for `://` before removing the query, so `POST /get?x=http://h/del` ran a DEL.
+  The query is now removed first, and only `http(s)://` targets have an authority removed.
+- Output was unbounded. A pipelined burst of `/batch` requests from a client that never reads
+  took the server from 8 MB to 1088 MB RSS, held until the peer closed. Now at most 1 MiB of
+  responses is queued before a flush, and flushes are under the idle timeout: the same burst
+  peaks at 66 MB and is freed at the timeout.
+- Closing without reading the rest of a refused body reset the connection. Node's `fetch`
+  saw EPIPE instead of a 413 (70 MB SET) or 401 (4 MB POST), and 9 of 20 1 MB POSTs with a
+  wrong token failed. Closes now linger: write side shut, input read and dropped for up to 5 s.
+  All of those now get their status.
+- An unauthenticated HTTP connection held its slot for the idle timeout (300 s); now it gets
+  the 30 s TCP `AUTH` cap, over the TLS handshake and first request together.
+- The read buffer kept the size of the largest body for the connection's life; it is now
+  replaced after any body over 1 MiB.
+- Chunk lines and trailers accepted bare LF and other control characters (a desync vector
+  behind a lenient proxy); they are now refused.
+- Smaller spec fixes: HTTP/1.0 with chunked framing closes; `close` wins in `Connection`;
+  1.0 keep-alive is acknowledged; HEAD answers carry no body; 401 and 405 carry
+  `WWW-Authenticate` and `Allow`; `Host` is required on 1.1; no `100 Continue` for 1.0; the
+  `Bearer` scheme is case-insensitive; HTTPS uses `tcp::Drained` like TLS on TCP; a huge
+  idle timeout no longer overflows `Instant`.
+
+A simplification pass came with it: `h1.rs` queues responses on `FrameWriter` instead of its own
+writev queue, a `next` step leaves one exit path for closing, and both front ends share one
+accept loop. Measured against the first version (4 alternating rounds, medians), the fixed
+server first cost +5 % CPU per request single in flight and +5 % pipelined. Two causes:
+a timer armed on every flush, and `FrameWriter::flush` splitting its buffer (which makes it
+a shared `Bytes` buffer) even when there was nothing else to write. A flush that completes at
+once now arms no timer, and a flush with only the coalescing chunk writes it in place:
+
+| build | 8 × 1, GET 100 B | 8 × 16 pipelined |
+|---|---|---|
+| first `h1.rs` | 11.22 µs | 1.12 µs |
+| fixed, before the two changes | 11.62 µs | 1.15 µs |
+| fixed | 11.38 µs | 1.12 µs |
+
+The in-place flush also serves the framed TCP front end (3 alternating rounds, medians):
+11.54 → 11.24 µs at 8 × 1 (−2.6 %), 8.13 → 7.98 µs at 64 × 1 (−1.8 %), 1.24 → 1.24 µs at
+8 × 16.
+
+Second review round. Fixed:
+- The read-buffer shrink tested `BytesMut::capacity()`, which counts only the space past the
+  read position. After bodies near a power of two (16 or 32 MiB) it saw ~128 KiB and kept the
+  whole allocation: 8 idle keep-alive connections after one 32 MiB body each held 356 MB RSS.
+  The buffer is now replaced whenever it held more than 1 MiB (36 MB in the same probe), and
+  the lingering close reads into its own small buffer.
+- The 30 s first-request cap also ran over the body of an authenticated first request, so a
+  slow upload on a fresh connection was cut at 30 s. It now ends with the authenticated head.
+- The wait for the next request head counted from when the response was queued, not from the
+  end of its flush, so a slow reader of a large response could find the connection closed.
+- A read deadline that expires closes without lingering (nothing was answered).
+- Two `Host` headers are refused; zero-padded chunk sizes are accepted; HEAD skips the body
+  on every path; the last flush is bounded even with no idle timeout.
+
+Simplified: `tcp::Server` and `HttpServer` are one generic `Front<P>` (bind, accessors, accept
+and drain written once); `Pending` keeps chunked-only state in `Framing::Chunked`; deadline
+helpers merged. A shutdown test that passed even when shutdown did nothing now checks it.
+CPU per request against the commit before (alternating rounds, medians): HTTP 8 × 1
+12.19 → 12.52 µs (+2.7 %, within the spread of 11.7–13.2), 8 × 16 1.27 → 1.25 µs; TCP 8 × 1
+12.34 → 12.12, 64 × 1 8.71 → 8.40, 8 × 16 1.39 → 1.41 µs: neutral, on a noisier box than the
+rounds above.
+
+Third review round, `h1.rs` only. No bug of consequence found. The review covered:
+- every byte split of pipelined, chunked and Expect requests;
+- the exact size limits;
+- linear CPU for 1-byte chunks and 1-byte segments;
+- 3000 mixed pipelined requests in the way a reverse proxy sends them;
+- Node, Bun, Python and curl clients.
+
+Fixed:
+- refusals of a HEAD request (400, 413, a malformed chunk) carried their body;
+- a stop that arrived while output was at the MAX_OUT cap went unseen until the buffered
+  requests ran out; now the next answer closes.
+
+Simplified: the flags the server sets itself (HTTP/1.0, HEAD, keep-alive) moved out of
+`Response` into a `Reply` value; one digit parser for decimal and hex; tests table-driven on
+exact response bytes (20 tests → 14, stricter).
+
+Not changed, measured: refusing a bare LF in the request head, for consistency with chunk
+lines and trailers. RFC 9112 allows a recipient to accept it, and hyper and nginx do. It
+would need a scan of every head. A short-circuiting scan cost 7 % of pipelined CPU per
+request (1.09 → 1.17 µs), a vectorized one 2 % (1.105 → 1.13 µs). Left out: the risk needs a
+proxy in front that keeps a bare LF inside a header value. Everything else in this round
+measured the same as the commit before (pipelined 1.10 → 1.09 µs).
+
+## TCP front end: runtime check (2026-12-05)
+
+Is there a faster runtime or library for the framed TCP front end? There is no library
+for a custom protocol, only runtimes. A prototype served the same `tcp::dispatch` three
+ways, measured with `oxicache-cli bench` (single-key, 128 B, 10 % writes), server on two CPUs:
+
+| server | 8 × 1 | 64 × 1 | 8 × 16 |
+|---|---|---|---|
+| tokio multi-thread (as shipped) | 12.1–12.5 µs, 115k req/s | 8.3–8.6 µs, 210–220k | 1.37–1.44 µs, 620–675k |
+| one current-thread tokio runtime per core, sharing the listener | 6.2–6.9 µs, 131–141k | 5.8–7.4 µs, **145–172k** | 0.86–1.21 µs, 570–650k |
+| monoio (io_uring), one ring per core, `SO_REUSEPORT` | 11.5–13.1 µs, 85–95k | 10.5–10.9 µs, 155–158k | 1.34–1.50 µs, 590–625k |
+
+io_uring is no win here, as round 10 predicted: the syscalls it saves are a small share,
+and loopback TCP's kernel time stays. Thread-per-core cuts CPU per request where requests
+are not pipelined (−45 % at 8 × 1) but loses throughput at 64 × 1. Without work stealing,
+connections pile up unevenly on the threads that accept them. That is the next thing to
+measure (accept balancing, e.g. one `SO_REUSEPORT` listener per thread or round-robin
+handoff) before any change; nothing is kept from this round.

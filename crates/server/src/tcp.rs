@@ -7,6 +7,7 @@
 //! else; the check is a single well-predicted branch per frame afterwards.
 
 use std::future::Future;
+use std::marker::PhantomData;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -19,7 +20,7 @@ use oxicache_wire::io::{FrameReader, FrameWriter};
 use oxicache_wire::{self as wire, Op, Status};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_rustls::TlsAcceptor;
@@ -191,22 +192,19 @@ impl ConnLimit {
 
 /// Take a permit if there is a limit; both accept loops call this before
 /// `accept`.
-pub(crate) async fn admit(limit: Option<&Arc<ConnLimit>>) -> Option<OwnedSemaphorePermit> {
+async fn admit(limit: Option<&Arc<ConnLimit>>) -> Option<OwnedSemaphorePermit> {
     Some(limit?.acquire().await)
 }
 
 /// An accepted connection's slot: counted as open for as long as it lives,
 /// and holding the permit that `admit` took for it.
-pub(crate) struct Slot {
+struct Slot {
     _permit: Option<OwnedSemaphorePermit>,
     limit: Option<Arc<ConnLimit>>,
 }
 
 impl Slot {
-    pub(crate) fn open(
-        limit: Option<&Arc<ConnLimit>>,
-        permit: Option<OwnedSemaphorePermit>,
-    ) -> Self {
+    fn open(limit: Option<&Arc<ConnLimit>>, permit: Option<OwnedSemaphorePermit>) -> Self {
         if let Some(l) = limit {
             l.open.fetch_add(1, Ordering::Relaxed);
         }
@@ -238,7 +236,7 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    pub(crate) fn new(cache: Arc<Cache>, opts: Options) -> Result<Arc<Self>> {
+    fn new(cache: Arc<Cache>, opts: Options) -> Result<Arc<Self>> {
         if opts.token.is_empty() {
             return Err(Error::EmptyToken);
         }
@@ -251,24 +249,32 @@ impl Shared {
             metrics: opts.metrics,
         }))
     }
-
-    pub(crate) fn open_connections(&self) -> Option<usize> {
-        self.limit.as_ref().map(|l| l.open())
-    }
 }
 
-pub struct Server {
+/// A bound listener and what its connections are served with: [`Server`]
+/// for the framed protocol, [`crate::HttpServer`] for HTTP. Only `run_until`
+/// differs between the two.
+pub struct Front<P> {
     listener: std::net::TcpListener,
     shared: Arc<Shared>,
+    protocol: PhantomData<P>,
 }
 
-impl Server {
-    /// Bind `addr` serving `cache`; every connection must authenticate with
-    /// `opts.token`.
+/// The framed protocol, for [`Front`].
+pub enum Framed {}
+
+pub type Server = Front<Framed>;
+
+impl<P> Front<P> {
+    /// Bind `addr` serving `cache`; peers must present `opts.token`.
     pub fn bind(addr: SocketAddr, cache: Arc<Cache>, opts: Options) -> Result<Self> {
         let shared = Shared::new(cache, opts)?;
         let listener = listener(addr).map_err(|source| Error::Bind { addr, source })?;
-        Ok(Self { listener, shared })
+        Ok(Self {
+            listener,
+            shared,
+            protocol: PhantomData,
+        })
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -277,7 +283,7 @@ impl Server {
 
     /// Connections open under the shared limit, if there is one.
     pub fn open_connections(&self) -> Option<usize> {
-        self.shared.open_connections()
+        self.shared.limit.as_ref().map(|l| l.open())
     }
 
     /// Whether connections are served over TLS.
@@ -285,25 +291,33 @@ impl Server {
         self.shared.tls.is_some()
     }
 
-    /// Accept connections on the current runtime until the task is dropped.
-    pub async fn run(&self) {
-        self.run_until(std::future::pending::<()>()).await;
-    }
-
-    /// Accept connections until `shutdown` resolves, then stop accepting and
-    /// give open connections a moment to flush the batch they are serving.
-    pub async fn run_until(&self, shutdown: impl Future<Output = ()>) {
-        info!(addr = %self.local_addr(), tls = self.is_tls(), "listening (tcp)");
+    /// Accept connections, each served by `serve`, until `shutdown`
+    /// resolves; then stop accepting, set the stop flag every connection
+    /// was handed, and give open connections [`DRAIN_TIMEOUT`] to finish.
+    pub(crate) async fn serve_until<F, Fut>(
+        &self,
+        name: &str,
+        shutdown: impl Future<Output = ()>,
+        serve: F,
+    ) where
+        F: Fn(TcpStream, SocketAddr, Arc<Shared>, &watch::Receiver<bool>) -> Fut,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        info!(addr = %self.local_addr(), tls = self.is_tls(), "listening ({name})");
         let l = self.listener.try_clone().expect("clone listener");
+        let (stop_tx, stop_rx) = watch::channel(false);
         let mut conns = JoinSet::new();
         tokio::select! {
-            _ = accept_loop(l, self, &mut conns) => {}
+            _ = accept_loop(l, &self.shared, &mut conns, |s, remote, shared| {
+                serve(s, remote, shared, &stop_rx)
+            }) => {}
             _ = shutdown => {}
         }
         if conns.is_empty() {
             return;
         }
-        info!(open = conns.len(), "draining connections");
+        info!(open = conns.len(), front = name, "draining connections");
+        let _ = stop_tx.send(true);
         let _ = tokio::time::timeout(DRAIN_TIMEOUT, async {
             while conns.join_next().await.is_some() {}
         })
@@ -312,8 +326,24 @@ impl Server {
     }
 }
 
+impl Server {
+    /// Accept connections on the current runtime until the task is dropped.
+    pub async fn run(&self) {
+        self.run_until(std::future::pending::<()>()).await;
+    }
+
+    /// Accept connections until `shutdown` resolves, then stop accepting and
+    /// give open connections a moment to flush the batch they are serving.
+    pub async fn run_until(&self, shutdown: impl Future<Output = ()>) {
+        self.serve_until("tcp", shutdown, |s, remote, shared, _| {
+            serve_logged(s, remote, shared)
+        })
+        .await;
+    }
+}
+
 /// A non-blocking listening socket with `SO_REUSEADDR`, shared by both front ends.
-pub(crate) fn listener(addr: SocketAddr) -> std::io::Result<std::net::TcpListener> {
+fn listener(addr: SocketAddr) -> std::io::Result<std::net::TcpListener> {
     use socket2::{Domain, Protocol, Socket, Type};
     let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
     socket.set_reuse_address(true)?;
@@ -323,26 +353,30 @@ pub(crate) fn listener(addr: SocketAddr) -> std::io::Result<std::net::TcpListene
     Ok(socket.into())
 }
 
-async fn accept_loop(listener: std::net::TcpListener, server: &Server, conns: &mut JoinSet<()>) {
+/// Accept connections under the shared limit and run `serve` on each in
+/// `conns`, holding its slot until it ends.
+async fn accept_loop<F, Fut>(
+    listener: std::net::TcpListener,
+    shared: &Arc<Shared>,
+    conns: &mut JoinSet<()>,
+    serve: F,
+) where
+    F: Fn(TcpStream, SocketAddr, Arc<Shared>) -> Fut,
+    Fut: Future<Output = ()> + Send + 'static,
+{
     let listener = TcpListener::from_std(listener).expect("register listener");
     loop {
         // Reap finished tasks so the set does not grow with every connection.
         while conns.try_join_next().is_some() {}
-        let permit = admit(server.shared.limit.as_ref()).await;
+        let permit = admit(shared.limit.as_ref()).await;
         match listener.accept().await {
             Ok((stream, remote)) => {
-                let shared = server.shared.clone();
                 let slot = Slot::open(shared.limit.as_ref(), permit);
+                let conn = serve(stream, remote, shared.clone());
                 conns.spawn(async move {
                     // Held until the connection is done, whatever the reason.
                     let _slot = slot;
-                    debug!(%remote, "connection open");
-                    let res = serve(stream, &shared).await;
-                    match res {
-                        Ok(true) => debug!(%remote, "idle connection closed"),
-                        Ok(false) => {}
-                        Err(e) => debug!(%remote, error = %e, "connection closed"),
-                    }
+                    conn.await
                 });
             }
             Err(e) => {
@@ -350,6 +384,15 @@ async fn accept_loop(listener: std::net::TcpListener, server: &Server, conns: &m
                 tokio::time::sleep(ACCEPT_BACKOFF).await;
             }
         }
+    }
+}
+
+async fn serve_logged(stream: TcpStream, remote: SocketAddr, shared: Arc<Shared>) {
+    debug!(%remote, "connection open");
+    match serve(stream, &shared).await {
+        Ok(true) => debug!(%remote, "idle connection closed"),
+        Ok(false) => {}
+        Err(e) => debug!(%remote, error = %e, "connection closed"),
     }
 }
 
@@ -377,7 +420,7 @@ async fn serve(stream: TcpStream, shared: &Shared) -> std::io::Result<bool> {
 /// wake and flushed after each: three `writev`s per `recv` instead of one.
 /// The rest of the decrypted plaintext is copied out synchronously, with no
 /// extra syscall.
-struct Drained(tokio_rustls::server::TlsStream<TcpStream>);
+pub(crate) struct Drained(pub(crate) tokio_rustls::server::TlsStream<TcpStream>);
 
 impl AsyncRead for Drained {
     fn poll_read(
@@ -531,7 +574,7 @@ async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
 }
 
 /// Run `fut` until `deadline`, if there is one; `None` means it hit it.
-async fn by<T>(
+pub(crate) async fn by<T>(
     deadline: Option<Instant>,
     fut: impl Future<Output = std::io::Result<T>>,
 ) -> std::io::Result<Option<T>> {

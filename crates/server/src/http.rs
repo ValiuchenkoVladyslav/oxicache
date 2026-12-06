@@ -25,59 +25,22 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, Limited};
-use hyper::body::{Body, Incoming};
-use hyper::server::conn::http1;
-use hyper::service::service_fn;
-use hyper::{Method, Request, Response, StatusCode, header};
-use hyper_util::rt::{TokioIo, TokioTimer};
 use oxicache_wire::io::FrameWriter;
 use oxicache_wire::{self as wire, Op, Status};
-use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::TcpListener;
 use tokio::sync::watch;
-use tokio::task::JoinSet;
-use tracing::{debug, info, warn};
+use tracing::debug;
 
-use crate::error::{Error, Result};
-use crate::tcp::{self, AUTH_TIMEOUT, MAX_FRAME, Options, Shared};
-use oxicache_core::Cache;
+use crate::h1::{self, Head, Method, Response, Verdict};
+use crate::tcp::{self, AUTH_TIMEOUT, MAX_FRAME, Shared};
 
-/// How long in-flight requests get to finish at shutdown.
-const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
-const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
+/// The HTTP protocol, for [`tcp::Front`].
+pub enum Http {}
 
-pub struct HttpServer {
-    listener: std::net::TcpListener,
-    shared: Arc<Shared>,
-}
+pub type HttpServer = tcp::Front<Http>;
 
 impl HttpServer {
-    /// Bind `addr` serving `cache`; every request except `/health` must
-    /// carry `opts.token`.
-    pub fn bind(addr: SocketAddr, cache: Arc<Cache>, opts: Options) -> Result<Self> {
-        let shared = Shared::new(cache, opts)?;
-        let listener = tcp::listener(addr).map_err(|source| Error::Bind { addr, source })?;
-        Ok(Self { listener, shared })
-    }
-
-    pub fn local_addr(&self) -> SocketAddr {
-        self.listener.local_addr().expect("bound listener")
-    }
-
-    /// Connections open under the shared limit, if there is one.
-    pub fn open_connections(&self) -> Option<usize> {
-        self.shared.open_connections()
-    }
-
-    /// Whether connections are served over TLS (`https://`).
-    pub fn is_tls(&self) -> bool {
-        self.shared.tls.is_some()
-    }
-
     /// Accept connections on the current runtime until the task is dropped.
     pub async fn run(&self) {
         self.run_until(std::future::pending::<()>()).await;
@@ -86,232 +49,149 @@ impl HttpServer {
     /// Accept connections until `shutdown` resolves, then stop accepting,
     /// tell open connections to finish their current request and close.
     pub async fn run_until(&self, shutdown: impl Future<Output = ()>) {
-        info!(addr = %self.local_addr(), tls = self.is_tls(), "listening (http)");
-        let l = self.listener.try_clone().expect("clone listener");
-        let (stop_tx, stop_rx) = watch::channel(false);
-        let mut conns = JoinSet::new();
-        tokio::select! {
-            _ = accept_loop(l, self, stop_rx, &mut conns) => {}
-            _ = shutdown => {}
-        }
-        if conns.is_empty() {
-            return;
-        }
-        info!(open = conns.len(), "draining http connections");
-        let _ = stop_tx.send(true);
-        let _ = tokio::time::timeout(DRAIN_TIMEOUT, async {
-            while conns.join_next().await.is_some() {}
+        self.serve_until("http", shutdown, |s, remote, shared, stop| {
+            serve_logged(s, remote, shared, stop.clone())
         })
         .await;
-        conns.shutdown().await;
     }
 }
 
-async fn accept_loop(
-    listener: std::net::TcpListener,
-    server: &HttpServer,
-    stop: watch::Receiver<bool>,
-    conns: &mut JoinSet<()>,
-) {
-    let listener = TcpListener::from_std(listener).expect("register listener");
-    loop {
-        while conns.try_join_next().is_some() {}
-        let permit = tcp::admit(server.shared.limit.as_ref()).await;
-        match listener.accept().await {
-            Ok((stream, remote)) => {
-                let (shared, stop) = (server.shared.clone(), stop.clone());
-                let slot = tcp::Slot::open(shared.limit.as_ref(), permit);
-                conns.spawn(async move {
-                    let _slot = slot;
-                    debug!(%remote, "http connection open");
-                    let _ = stream.set_nodelay(true);
-                    let res = match shared.tls.clone() {
-                        None => serve(stream, shared, stop).await,
-                        // The handshake is under the same hard cap as AUTH
-                        // on TCP: a peer that never finishes one does not
-                        // get to sit on a slot.
-                        Some(acceptor) => {
-                            match tokio::time::timeout(AUTH_TIMEOUT, acceptor.accept(stream)).await
-                            {
-                                Ok(Ok(stream)) => serve(stream, shared, stop).await,
-                                Ok(Err(e)) => Err(e.into()),
-                                Err(_) => {
-                                    debug!(%remote, "tls handshake timed out");
-                                    Ok(())
-                                }
-                            }
-                        }
-                    };
-                    if let Err(e) = res {
-                        debug!(%remote, error = %e, "http connection closed");
-                    }
-                });
-            }
-            Err(e) => {
-                warn!(error = %e, "accept failed");
-                tokio::time::sleep(ACCEPT_BACKOFF).await;
-            }
-        }
-    }
-}
-
-/// Serve HTTP/1.1 on one stream until it closes or `stop` says to finish
-/// the current request and close.
-async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
-    stream: S,
+async fn serve_logged(
+    stream: tokio::net::TcpStream,
+    remote: SocketAddr,
     shared: Arc<Shared>,
-    mut stop: watch::Receiver<bool>,
-) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let idle = shared.idle_timeout;
-    let svc = service_fn(move |req| {
-        let shared = shared.clone();
-        async move { Ok::<_, hyper::Error>(handle(req, &shared).await) }
-    });
-    // hyper re-arms its header timeout for every request on a keep-alive
-    // connection, so it doubles as the idle timeout. `None` is passed
-    // explicitly: with a timer installed hyper would otherwise fall back to
-    // its own 30 s default.
-    let mut builder = http1::Builder::new();
-    // No automatic `Date` header: nothing reads it, and every response is
-    // ~37 bytes smaller without it.
-    builder
-        .timer(TokioTimer::new())
-        .header_read_timeout(idle)
-        .auto_date_header(false);
-    let conn = builder.serve_connection(TokioIo::new(stream), svc);
-    tokio::pin!(conn);
-    let res = tokio::select! {
-        r = conn.as_mut() => r,
-        _ = stop.changed() => {
-            conn.as_mut().graceful_shutdown();
-            conn.await
-        }
+    stop: watch::Receiver<bool>,
+) {
+    debug!(%remote, "http connection open");
+    let _ = stream.set_nodelay(true);
+    // The same hard cap as AUTH on TCP, over the TLS handshake and the
+    // first request together: a peer that never authenticates does not get
+    // to sit on a slot.
+    let first = tokio::time::Instant::now() + AUTH_TIMEOUT;
+    let (api, idle) = (Api(&shared), shared.idle_timeout);
+    let res = match &shared.tls {
+        None => h1::serve(stream, &api, idle, first, stop).await,
+        Some(acceptor) => match tcp::by(Some(first), acceptor.accept(stream)).await {
+            // Drained: see `tcp::Drained`; a pipelining client otherwise
+            // gets one flush per TLS record.
+            Ok(Some(stream)) => h1::serve(tcp::Drained(stream), &api, idle, first, stop).await,
+            Ok(None) => {
+                debug!(%remote, "tls handshake timed out");
+                Ok(())
+            }
+            Err(e) => Err(e),
+        },
     };
-    Ok(res?)
+    if let Err(e) = res {
+        debug!(%remote, error = %e, "http connection closed");
+    }
 }
 
-/// A response is the status code and the frame body (or a UTF-8 message);
-/// no content type is declared — neither side reads one.
-fn reply(code: StatusCode, body: Bytes) -> Response<Full<Bytes>> {
-    let mut res = Response::new(Full::new(body));
-    *res.status_mut() = code;
-    res
-}
+/// The HTTP API over [`h1`]: routing, authentication and the mapping
+/// between frame statuses and HTTP statuses.
+struct Api<'a>(&'a Shared);
 
-fn text(code: StatusCode, msg: impl Into<Bytes>) -> Response<Full<Bytes>> {
-    reply(code, msg.into())
-}
-
-/// Every response sent before the token has been verified closes the
-/// connection: an unauthenticated peer never gets to keep one alive.
-fn closing(mut res: Response<Full<Bytes>>) -> Response<Full<Bytes>> {
-    res.headers_mut().insert(
-        header::CONNECTION,
-        header::HeaderValue::from_static("close"),
-    );
-    res
-}
-
-fn authorized(req: &Request<Incoming>, token: &[u8]) -> bool {
-    req.headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.as_bytes().strip_prefix(b"Bearer "))
-        .is_some_and(|t| tcp::ct_eq(token, t))
-}
-
-async fn handle(req: Request<Incoming>, shared: &Shared) -> Response<Full<Bytes>> {
-    let Shared {
-        cache,
-        token,
-        limit,
-        metrics,
-        ..
-    } = shared;
-    let op = match req.uri().path() {
-        // Status code only, no body: a probe target.
-        "/health" => return closing(reply(StatusCode::OK, Bytes::new())),
-        // The one authenticated GET; the token gates it like any other path.
-        "/metrics" => {
-            if req.method() != Method::GET {
-                return closing(text(StatusCode::METHOD_NOT_ALLOWED, "use GET"));
+impl h1::App for Api<'_> {
+    fn head(&self, h: &Head<'_>) -> Verdict {
+        let Shared {
+            cache,
+            token,
+            limit,
+            metrics,
+            ..
+        } = self.0;
+        let authorized = || {
+            h.authorization
+                // The scheme is case-insensitive (RFC 9110, section 11.1).
+                .and_then(|v| {
+                    let (scheme, token) = v.split_at_checked(7)?;
+                    scheme.eq_ignore_ascii_case(b"Bearer ").then_some(token)
+                })
+                .is_some_and(|t| tcp::ct_eq(token, t))
+        };
+        let refuse = || {
+            metrics
+                .auth_failures
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Verdict::Respond(
+                Response::new(401, "auth required", true)
+                    .with_headers("\r\nwww-authenticate: Bearer"),
+            )
+        };
+        let op = match h.path {
+            "/health" => return Verdict::Respond(Response::new(200, Bytes::new(), true)),
+            "/metrics" => {
+                if h.method != Method::Get {
+                    return Verdict::Respond(
+                        Response::new(405, "use GET", true).with_headers("\r\nallow: GET"),
+                    );
+                }
+                if !authorized() {
+                    return refuse();
+                }
+                return Verdict::Respond(Response::new(
+                    200,
+                    Bytes::from(metrics.render(cache, limit.as_deref())),
+                    false,
+                ));
             }
-            if !authorized(&req, token) {
-                metrics
-                    .auth_failures
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                return closing(text(StatusCode::UNAUTHORIZED, "auth required"));
-            }
-            return reply(
-                StatusCode::OK,
-                Bytes::from(metrics.render(cache, limit.as_deref())),
+            "/get" => Op::Get,
+            "/set" => Op::Set,
+            "/setex" => Op::SetEx,
+            "/del" => Op::Del,
+            "/batch" => Op::Batch,
+            "/ping" => Op::Ping,
+            p => return Verdict::Respond(Response::new(404, format!("unknown path {p}"), true)),
+        };
+        if h.method != Method::Post {
+            return Verdict::Respond(
+                Response::new(405, "use POST", true).with_headers("\r\nallow: POST"),
             );
         }
-        "/get" => Op::Get,
-        "/set" => Op::Set,
-        "/setex" => Op::SetEx,
-        "/del" => Op::Del,
-        "/batch" => Op::Batch,
-        "/ping" => Op::Ping,
-        p => return closing(text(StatusCode::NOT_FOUND, format!("unknown path {p}"))),
-    };
-    if req.method() != Method::POST {
-        return closing(text(StatusCode::METHOD_NOT_ALLOWED, "use POST"));
+        if !authorized() {
+            return refuse();
+        }
+        Verdict::Body {
+            limit: MAX_FRAME,
+            ctx: op as u8,
+        }
     }
-    if !authorized(&req, token) {
-        metrics
-            .auth_failures
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        return closing(text(StatusCode::UNAUTHORIZED, "auth required"));
-    }
-    // Refuse by the announced length before reading anything, and by the
-    // actual length while reading, so an unannounced (chunked) body is
-    // bounded too.
-    let claimed = req.body().size_hint().lower() as usize;
-    if claimed > MAX_FRAME {
-        return text(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            format!("frame body of {claimed} bytes exceeds the limit"),
+
+    fn handle(&self, op: u8, body: &[u8]) -> Response {
+        // One frame, handed over and dropped: no full-size buffer, and the
+        // frame header stripped without copying the body.
+        let mut out = FrameWriter::with_capacity(256, wire::io::INLINE_BODY);
+        tcp::dispatch(
+            op,
+            body,
+            &self.0.cache,
+            &self.0.metrics,
+            &mut out,
+            &oxicache_core::epoch::pin(),
         );
-    }
-    let body = match Limited::new(req.into_body(), MAX_FRAME).collect().await {
-        Ok(b) => b.to_bytes(),
-        Err(e) if e.is::<http_body_util::LengthLimitError>() => {
-            return text(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                format!("frame body exceeds the limit of {MAX_FRAME} bytes"),
-            );
-        }
-        Err(e) => return text(StatusCode::BAD_REQUEST, e.to_string()),
-    };
-    // One frame, handed to hyper and dropped: no full-size buffer, and
-    // the frame header stripped without copying the body.
-    let mut out = FrameWriter::with_capacity(256, wire::io::INLINE_BODY);
-    tcp::dispatch(
-        op as u8,
-        &body,
-        cache,
-        metrics,
-        &mut out,
-        &oxicache_core::epoch::pin(),
-    );
-    let (status, body) = out.take_frame();
-    match Status::from_u8(status) {
-        Some(Status::Ok) => reply(StatusCode::OK, body),
-        Some(Status::NotFound) => reply(StatusCode::NOT_FOUND, body),
-        Some(Status::BadRequest) => reply(StatusCode::BAD_REQUEST, body),
-        Some(Status::TooLarge) => reply(StatusCode::PAYLOAD_TOO_LARGE, body),
-        Some(Status::Unauthorized) => reply(StatusCode::UNAUTHORIZED, body),
-        // The path already selected a known op, so this cannot happen.
-        Some(Status::UnknownOp) | None => reply(StatusCode::INTERNAL_SERVER_ERROR, body),
+        let (status, body) = out.take_frame();
+        let code = match Status::from_u8(status) {
+            Some(Status::Ok) => 200,
+            Some(Status::NotFound) => 404,
+            Some(Status::BadRequest) => 400,
+            Some(Status::TooLarge) => 413,
+            Some(Status::Unauthorized) => 401,
+            // The path already selected a known op, so this cannot happen.
+            Some(Status::UnknownOp) | None => 500,
+        };
+        Response::new(code, body, false)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroUsize;
+    use std::time::Duration;
 
     use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use crate::tcp::Options;
+    use oxicache_core::Cache;
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
     use tokio::net::TcpStream;
 
     fn opts() -> Options {
@@ -418,15 +298,18 @@ mod tests {
 
     #[tokio::test]
     async fn set_ex_path_takes_a_ttl() {
-        let s = server();
+        let cache = Arc::new(Cache::for_tests(1 << 20, 1));
+        let s = Arc::new(
+            HttpServer::bind("127.0.0.1:0".parse().unwrap(), cache.clone(), opts()).unwrap(),
+        );
         let mut c = connect(&s).await;
         let set = wire::encode_set_ex(b"t", b"v", 60_000);
         let (st, body) = call(&mut c, "POST", "/setex", &AUTH, &set).await;
         assert_eq!((st, body.len()), (200, 0));
         let (st, body) = call(&mut c, "POST", "/get", &AUTH, b"t").await;
         assert_eq!((st, &body[..]), (200, &b"v"[..]));
-        assert!(s.shared.cache.get(b"t").unwrap().deadline() > 0);
-        s.shared.cache.advance(61_000);
+        assert!(cache.get(b"t").unwrap().deadline() > 0);
+        cache.advance(61_000);
         let (st, body) = call(&mut c, "POST", "/get", &AUTH, b"t").await;
         assert_eq!((st, body.len()), (404, 0));
         let (st, _) = call(&mut c, "POST", "/setex", &AUTH, &[0; 3]).await;
@@ -451,11 +334,10 @@ mod tests {
                 .contains("unexpected end")
         );
         // Announced length over the limit: refused without reading the body.
-        let mut req = format!(
+        let req = format!(
             "POST /get HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer s3cret\r\nContent-Length: {}\r\n\r\n",
             MAX_FRAME + 1
         );
-        req.push_str("");
         c.write_all(req.as_bytes()).await.unwrap();
         let mut buf = vec![0u8; 4096];
         let n = c.read(&mut buf).await.unwrap();
@@ -472,51 +354,17 @@ mod tests {
     async fn chunked_body_over_the_limit_is_refused() {
         let s = server();
         let mut c = connect(&s).await;
-        c.write_all(
-            b"POST /get HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer s3cret\r\nTransfer-Encoding: chunked\r\n\r\n",
-        )
-            .await
-            .unwrap();
-        let chunk = vec![b'a'; 1 << 20];
-        let mut sent = 0;
-        let mut head = Vec::new();
-        // Keep streaming until the server answers (it stops reading at the limit).
-        while sent <= MAX_FRAME + (1 << 20) {
-            c.write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
-                .await
-                .unwrap();
-            if c.write_all(&chunk).await.is_err() {
-                break;
-            }
-            c.write_all(b"\r\n").await.unwrap();
-            sent += chunk.len();
-            let mut buf = [0u8; 4096];
-            match tokio::time::timeout(Duration::from_millis(1), c.read(&mut buf)).await {
-                Ok(Ok(n)) if n > 0 => {
-                    head.extend_from_slice(&buf[..n]);
-                    break;
-                }
-                _ => {}
-            }
-        }
-        if head.is_empty() {
-            let mut buf = [0u8; 4096];
-            let n = c.read(&mut buf).await.unwrap();
-            head.extend_from_slice(&buf[..n]);
-        }
-        let head = String::from_utf8_lossy(&head);
+        // Refused at the chunk size line, before any of its data.
+        let req = format!(
+            "POST /get HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer s3cret\r\n\
+             Transfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+            MAX_FRAME + 1
+        );
+        c.write_all(req.as_bytes()).await.unwrap();
+        let mut rest = Vec::new();
+        c.read_to_end(&mut rest).await.unwrap();
+        let head = String::from_utf8_lossy(&rest);
         assert!(head.starts_with("HTTP/1.1 413"), "{head}");
-    }
-
-    #[tokio::test]
-    async fn ping_needs_a_token_and_answers_empty() {
-        let s = server();
-        let mut c = connect(&s).await;
-        assert_eq!(call(&mut c, "POST", "/ping", &[], b"").await.0, 401);
-        let mut c = connect(&s).await;
-        let (st, body) = call(&mut c, "POST", "/ping", &AUTH, b"").await;
-        assert_eq!((st, &body[..]), (200, &b""[..]));
-        assert_eq!(call(&mut c, "GET", "/ping", &[], b"").await.0, 405);
     }
 
     #[tokio::test]
@@ -530,7 +378,7 @@ mod tests {
         let mut c = connect(&s).await;
         let (st, body) = call(&mut c, "POST", "/get", &[], keys).await;
         assert_eq!((st, &body[..]), (401, &b"auth required"[..]));
-        for auth in ["Bearer s3cre", "Basic s3cret", "bearer s3cret"] {
+        for auth in ["Bearer s3cre", "Basic s3cret", "Bearer", "Bearers3cret"] {
             let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
             let h = [("Authorization", auth)];
             assert_eq!(
@@ -543,6 +391,9 @@ mod tests {
         let right = [("Authorization", "Bearer s3cret")];
         assert_eq!(call(&mut c, "POST", "/get", &right, keys).await.0, 404);
         assert_eq!(call(&mut c, "POST", "/get", &right, keys).await.0, 404);
+        // The scheme is case-insensitive.
+        let lower = [("Authorization", "bearer s3cret")];
+        assert_eq!(call(&mut c, "POST", "/get", &lower, keys).await.0, 404);
     }
 
     #[tokio::test]
@@ -590,20 +441,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn bind_failure_is_reported() {
-        let first = server();
-        let cache = Arc::new(Cache::for_tests(1 << 20, 1));
-        let err = HttpServer::bind(first.local_addr(), cache.clone(), opts())
-            .err()
-            .expect("port in use");
-        assert!(matches!(err, Error::Bind { addr, .. } if addr == first.local_addr()));
-        let err = HttpServer::bind("127.0.0.1:0".parse().unwrap(), cache, Options::new(""))
-            .err()
-            .expect("empty token");
-        assert!(matches!(err, Error::EmptyToken));
-    }
-
     #[tokio::test]
     async fn shutdown_closes_idle_keepalive_connections() {
         let s = server();
@@ -616,20 +453,22 @@ mod tests {
             .await;
         });
         let mut c = TcpStream::connect(addr).await.unwrap();
-        assert_eq!(call(&mut c, "GET", "/health", &[], b"").await.0, 200);
+        assert_eq!(call(&mut c, "POST", "/ping", &AUTH, b"").await.0, 200);
         tx.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), run)
+        // Closed by the stop flag, well before the drain timeout would
+        // abort it.
+        let mut rest = Vec::new();
+        tokio::time::timeout(Duration::from_secs(1), c.read_to_end(&mut rest))
             .await
             .expect("an idle keep-alive connection is closed by graceful shutdown")
             .unwrap();
-        let mut rest = Vec::new();
-        c.read_to_end(&mut rest).await.unwrap();
         assert!(rest.is_empty());
+        run.await.unwrap();
     }
 
     /// No keep-alive without the token: `/health`, an unknown path, a
     /// wrong method and a refused request all end the connection at once,
-    /// even with a body that hyper had already read and no idle timeout.
+    /// even with a body that was already read and no idle timeout.
     #[tokio::test]
     async fn responses_before_auth_close_the_connection() {
         let s = server_with(opts().idle_timeout(None));
@@ -658,9 +497,12 @@ mod tests {
         }
         // With the token the connection stays open across requests.
         let mut c = connect(&s).await;
-        let right = [("Authorization", "Bearer s3cret")];
-        assert_eq!(call(&mut c, "POST", "/ping", &right, b"").await.0, 200);
-        assert_eq!(call(&mut c, "POST", "/ping", &right, b"").await.0, 200);
+        for _ in 0..2 {
+            assert_eq!(
+                call(&mut c, "POST", "/ping", &AUTH, b"").await,
+                (200, vec![])
+            );
+        }
     }
 
     #[tokio::test]
