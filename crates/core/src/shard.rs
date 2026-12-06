@@ -48,7 +48,7 @@
 //! tails, inside a write.
 //!
 //! Entries are immutable once created apart from their flags; removing one
-//! marks it dead and it is skipped lazily when it reaches the head of its
+//! marks it dead and it is skipped lazily when it reaches the tail of its
 //! queue. Dead bytes are tracked and the queues are compacted when they
 //! accumulate.
 //!
@@ -104,7 +104,7 @@ const ONCE_ODDS: u32 = 17;
 /// The tally of one-hit entries at which a decision is taken. Each
 /// decision halves the tallies, so after the first there is one every half
 /// as many entries, resting on this many with the older ones counting less.
-const JUDGE_EVERY: u32 = 256;
+const JUDGE_AT: u32 = 256;
 /// Keys evicted from RECENT that the shard remembers at a time (see
 /// [`Queues::witness_return`]), and how many must come back from the same
 /// distance, one after the other, before that distance is taken for the
@@ -115,17 +115,20 @@ const CYCLE_RETURNS: u32 = 3;
 /// are not keys that were written together and will be again.
 const WITNESS_GAP: u64 = 64;
 
-/// `Header::flags`, the hits readers record. Hit at least twice (see
-/// [`Entry::touch`]); cleared under the mutex.
+/// `Header::flags`: what readers record of hits (see [`Entry::touch`]) and
+/// the writer resets. An entry with this one stays when it reaches a tail:
+/// a hit sets it on an entry that has [`HALF`].
 const REFERENCED: u8 = 1;
-/// Hit once.
+/// One hit short of [`REFERENCED`]. A first hit sets it, and so does the
+/// writer on an entry it puts in FREQUENT, where one hit therefore keeps it.
 const HALF: u8 = 2;
 
-/// `Header::stage`, written only under the mutex. A new entry's bit until
-/// [`YOUTH`] writes later.
-const YOUNG: u8 = 1;
+/// `Header::stage`, written only under the mutex; its bits are clear of the
+/// hit flags' so that the two bytes can be shown as one. A new entry's bit
+/// until [`YOUTH`] writes later.
+const YOUNG: u8 = 4;
 /// Moved to FREQUENT on one hit, and not seen at its tail since.
-const ONCE: u8 = 2;
+const ADMITTED_ONCE: u8 = 8;
 
 /// A ghost's note, two bits. The queue its entry left: the index counts
 /// ghosts by this one.
@@ -133,7 +136,7 @@ const FROM_FREQUENT: u8 = 1;
 /// The entry left RECENT with one hit.
 const HIT_ONCE: u8 = 2;
 
-/// Queue an entry is in (`Header::queue`), also its index into `Queues::q`;
+/// Queue an entry is in (`Header::queue`), also its index into `Queues::fifo`;
 /// `DEAD` once it left the index.
 const RECENT: u8 = 0;
 const FREQUENT: u8 = 1;
@@ -215,7 +218,7 @@ struct Header {
     /// Slab class of the allocation, or [`GLIBC_CLASS`] for an entry too
     /// large for the slab, so `Drop` knows where to return it.
     class: u8,
-    /// [`YOUNG`] and [`ONCE`]. Apart from `flags` so that a reader's store
+    /// [`YOUNG`] and [`ADMITTED_ONCE`]. Apart from `flags` so that a reader's store
     /// of a hit can never put back a bit the writer has just cleared.
     stage: AtomicU8,
     /// The deadline, a clock reading up to [`MAX_DEADLINE`]; zero is no
@@ -569,7 +572,7 @@ const BLOCK: usize = 4096;
 /// queue that grows by `realloc` leaves every outgrown buffer behind as a
 /// hole in glibc's thread arena (measured at ~14 B per cached entry), and
 /// its capacity is up to twice its length. Blocks are all one size, so a
-/// block freed at one queue's head is reused at another's tail, and a queue
+/// block freed at one queue's front is reused at another's back, and a queue
 /// holds at most one partly empty block at each end.
 type Block = Box<[MaybeUninit<Entry>]>;
 
@@ -577,11 +580,11 @@ type Block = Box<[MaybeUninit<Entry>]>;
 struct Fifo {
     blocks: VecDeque<Block>,
     /// Next slot to pop in the front block.
-    head: usize,
+    front: usize,
     /// Next slot to fill in the back block.
-    tail: usize,
+    back: usize,
     len: usize,
-    /// Entries ever popped: the head's sequence number, so a position kept
+    /// Entries ever popped: the front's sequence number, so a position kept
     /// as `popped + i` survives pops (see [`Queues::crawl`]).
     popped: u64,
 }
@@ -592,14 +595,14 @@ impl Fifo {
         self.len
     }
 
-    /// The `i`-th entry from the head.
+    /// The `i`-th entry from the front.
     #[inline]
     fn get(&self, i: usize) -> Option<&Entry> {
         if i >= self.len {
             return None;
         }
-        let at = self.head + i;
-        // SAFETY: the `len` slots from `head` on are initialised.
+        let at = self.front + i;
+        // SAFETY: the `len` slots from `front` on are initialised.
         Some(unsafe { self.blocks[at / BLOCK][at % BLOCK].assume_init_ref() })
     }
 
@@ -610,13 +613,13 @@ impl Fifo {
 
     #[inline]
     fn push_back(&mut self, e: Entry, spare: &mut Vec<Block>) {
-        if self.blocks.is_empty() || self.tail == BLOCK {
+        if self.blocks.is_empty() || self.back == BLOCK {
             let b = spare.pop().unwrap_or_else(|| Box::new_uninit_slice(BLOCK));
             self.blocks.push_back(b);
-            self.tail = 0;
+            self.back = 0;
         }
-        self.blocks.back_mut().unwrap()[self.tail].write(e);
-        self.tail += 1;
+        self.blocks.back_mut().unwrap()[self.back].write(e);
+        self.back += 1;
         self.len += 1;
     }
 
@@ -625,23 +628,23 @@ impl Fifo {
         if self.len == 0 {
             return None;
         }
-        // SAFETY: `len > 0`, so the head slot is initialised; advancing
-        // `head` past it hands ownership to the caller.
-        let e = unsafe { self.blocks[0][self.head].assume_init_read() };
-        self.head += 1;
+        // SAFETY: `len > 0`, so the front slot is initialised; advancing
+        // `front` past it hands ownership to the caller.
+        let e = unsafe { self.blocks[0][self.front].assume_init_read() };
+        self.front += 1;
         self.len -= 1;
         self.popped += 1;
         if self.len == 0 {
             // Empty: rewind into the one remaining block.
-            self.head = 0;
-            self.tail = 0;
-        } else if self.head == BLOCK {
+            self.front = 0;
+            self.back = 0;
+        } else if self.front == BLOCK {
             let b = self.blocks.pop_front().unwrap();
-            // Keep a few empty blocks for the next tail; free the rest.
+            // Keep a few empty blocks for the next push; free the rest.
             if spare.len() < SPARE_BLOCKS {
                 spare.push(b);
             }
-            self.head = 0;
+            self.front = 0;
         }
         Some(e)
     }
@@ -668,9 +671,9 @@ const AHEAD: usize = 8;
 struct Queues {
     /// Proof of exclusive index write access; lives inside the mutex.
     w: Writer,
-    /// RECENT and FREQUENT, indexed by [`RECENT`]/[`FREQUENT`]; a queue's
-    /// front is its tail in CLOCK terms (the next entry to leave).
-    q: [Fifo; 2],
+    /// RECENT and FREQUENT, indexed by [`RECENT`]/[`FREQUENT`]. The front
+    /// of each is what the policy calls its tail: the next entry to leave.
+    fifo: [Fifo; 2],
     /// Empty [`Fifo`] blocks, shared by the queues.
     spare: Vec<Block>,
     /// Bytes of live entries in each queue, and the budget for both.
@@ -713,7 +716,7 @@ struct Queues {
     evicted: u64,
     expired: u64,
     /// Where the crawler resumes: a queue and a sequence number in it
-    /// (`popped` plus the position), so slots leaving the head do not move
+    /// (`popped` plus the position), so slots leaving the front do not move
     /// it past ones it has not seen; compaction renumbers it.
     crawl: (u8, u64),
 }
@@ -737,12 +740,12 @@ impl Queues {
 
     #[inline]
     fn pop(&mut self, queue: u8) -> Option<Entry> {
-        self.q[queue as usize].pop_front(&mut self.spare)
+        self.fifo[queue as usize].pop_front(&mut self.spare)
     }
 
     #[inline]
     fn push(&mut self, queue: u8, e: Entry) {
-        self.q[queue as usize].push_back(e, &mut self.spare);
+        self.fifo[queue as usize].push_back(e, &mut self.spare);
     }
 
     /// The first live, unexpired entry of `queue`, after dropping the dead
@@ -751,7 +754,7 @@ impl Queues {
     /// out of line.
     #[inline(always)]
     fn live_front(&mut self, queue: u8, cx: &Cx) -> Option<&Entry> {
-        let e: *const Entry = self.q[queue as usize].front()?;
+        let e: *const Entry = self.fifo[queue as usize].front()?;
         // SAFETY: `e` points into the queue, which nothing changes before
         // this return. The raw pointer only works around the borrow checker
         // (the slow path borrows `self` again); looking the front up twice
@@ -761,14 +764,14 @@ impl Queues {
             return Some(e);
         }
         self.clear_front(queue, cx);
-        self.q[queue as usize].front()
+        self.fifo[queue as usize].front()
     }
 
     /// Pop dead and expired entries off the front of `queue` until a live,
     /// unexpired one (or nothing) is left there.
     #[inline(never)]
     fn clear_front(&mut self, queue: u8, cx: &Cx) {
-        while let Some(e) = self.q[queue as usize].front() {
+        while let Some(e) = self.fifo[queue as usize].front() {
             if !e.live() {
                 let e = self.pop(queue).unwrap();
                 self.dead_bytes -= e.cost();
@@ -807,8 +810,8 @@ impl Queues {
     /// Compaction only brings entries closer to the back, so none is
     /// passed over.
     #[inline]
-    fn age(&mut self) {
-        let recent = &self.q[RECENT as usize];
+    fn end_youth(&mut self) {
+        let recent = &self.fifo[RECENT as usize];
         let len = recent.len();
         let youth = YOUTH.min((len / 4).max(1));
         // After the push `youth` entries are young, the new one included.
@@ -832,7 +835,7 @@ impl Queues {
 
     /// An entry the index let go of: mark it dead where it sits in its
     /// queue, release its budget and hand it to the collector.
-    fn unlink(&mut self, e: Entry, guard: &Guard) {
+    fn mark_dead(&mut self, e: Entry, guard: &Guard) {
         let queue = e.queue().load(Relaxed);
         debug_assert_ne!(queue, DEAD, "the index only holds live entries");
         e.queue().store(DEAD, Relaxed);
@@ -873,14 +876,15 @@ impl Queues {
             let e = self.pop(queue).expect("a live front");
             let f = e.flags().load(Relaxed);
             let twice = f & REFERENCED != 0;
-            if queue == FREQUENT && e.stage().load(Relaxed) & ONCE != 0 {
+            if queue == FREQUENT && e.stage().load(Relaxed) & ADMITTED_ONCE != 0 {
                 self.judge(1, twice as u32);
             }
             let once = queue == RECENT && !twice && f & HALF != 0;
             if swept < SWEEP_MAX && (twice || (once && self.admit_once)) {
                 swept += 1;
                 e.flags().store(HALF, Relaxed);
-                e.stage().store(if once { ONCE } else { 0 }, Relaxed);
+                e.stage()
+                    .store(if once { ADMITTED_ONCE } else { 0 }, Relaxed);
                 self.promote(e);
             } else {
                 let mut note = if queue == FREQUENT { FROM_FREQUENT } else { 0 };
@@ -901,13 +905,18 @@ impl Queues {
         }
     }
 
-    /// Tally the outcome of one-hit entries, and when [`JUDGE_EVERY`] are
+    /// Tally the outcome of one-hit entries, and when [`JUDGE_AT`] are
     /// on it decide whether the next ones move to FREQUENT. Halving the
     /// tallies then makes the score a moving one.
+    ///
+    /// The score leans against in one case: an entry moved to a FREQUENT
+    /// that is empty is the next to leave it, and counts as unwanted with
+    /// no time to be hit. Measured (round 25), leaving those out changes
+    /// the decision less often and the miss ratio by under 0.0003.
     fn judge(&mut self, seen: u32, wanted: u32) {
         self.once_seen += seen;
         self.once_wanted += wanted;
-        if self.once_seen >= JUDGE_EVERY {
+        if self.once_seen >= JUDGE_AT {
             self.admit_once = self.once_wanted * ONCE_ODDS >= self.once_seen;
             self.once_seen /= 2;
             self.once_wanted /= 2;
@@ -968,7 +977,7 @@ impl Queues {
         // Its slot is free: the next key evicted takes it.
         self.witness_at = now;
         let age = now - at;
-        let recent = self.q[RECENT as usize].len() as u64;
+        let recent = self.fifo[RECENT as usize].len() as u64;
         if at == 0 || age + recent > len as u64 {
             return;
         }
@@ -992,7 +1001,7 @@ impl Queues {
             return;
         }
         let Queues {
-            q: queues,
+            fifo: queues,
             spare,
             crawl,
             ..
@@ -1099,7 +1108,7 @@ impl Shard {
             index: Index::new(),
             q: Mutex::new(Queues {
                 w: Writer::new(),
-                q: Default::default(),
+                fifo: Default::default(),
                 spare: Vec::new(),
                 bytes: [0; 2],
                 capacity,
@@ -1207,26 +1216,26 @@ impl Shard {
                 to = old.queue().load(Relaxed);
                 entry.flags().store(old.flags().load(Relaxed), Relaxed);
                 entry.stage().store(old.stage().load(Relaxed), Relaxed);
-                q.unlink(old, guard);
+                q.mark_dead(old, guard);
             }
             // Colliding hashes filled both of the key's buckets; the index
             // pushed an unrelated entry out rather than grow. Evict it.
             Inserted::Displaced(old) => {
                 q.evicted += 1;
-                q.unlink(old, guard);
+                q.mark_dead(old, guard);
             }
         }
         while q.used() + cost > q.capacity && q.replace(&cx) {}
         entry.queue().store(to, Relaxed);
         q.bytes[to as usize] += cost;
         if to == RECENT {
-            q.age();
+            q.end_youth();
         }
         q.push(to, entry);
         q.maybe_compact();
         // The next write's replacement reads the queue tails; start those
         // misses now, while this write's caller gets on with its work.
-        for v in &q.q {
+        for v in &q.fifo {
             for i in 0..2 {
                 if let Some(e) = v.get(i) {
                     e.prefetch_header();
@@ -1254,7 +1263,7 @@ impl Shard {
         if !found {
             q.expired += 1;
         }
-        q.unlink(e, guard);
+        q.mark_dead(e, guard);
         q.maybe_compact();
         (found, self.take(&mut q))
     }
@@ -1273,14 +1282,14 @@ impl Shard {
             .index
             .remove_if_same(&mut q.w, e.hash(), e, None, guard)
         {
-            q.unlink(h, guard);
+            q.mark_dead(h, guard);
             q.expired += 1;
         }
         self.take(&mut q)
     }
 
     /// Walk up to `budget` queue slots on from where the last call stopped
-    /// (RECENT, then FREQUENT, each head to tail) and reclaim the
+    /// (RECENT, then FREQUENT, each front to back) and reclaim the
     /// entries expired at clock reading `ms`: out of the index and budget at
     /// once, their slots dropped later as for deletes. The position survives
     /// pops and compaction between calls; entries moved to a queue the walk
@@ -1290,12 +1299,12 @@ impl Shard {
         let mut q = self.q.lock();
         while c.scanned < budget {
             let (queue, at) = q.crawl;
-            let fifo = &q.q[queue as usize];
+            let fifo = &q.fifo[queue as usize];
             let (len, popped) = (fifo.len(), fifo.popped);
             let pos = at.saturating_sub(popped) as usize;
             if pos >= len {
                 let next = queue ^ 1;
-                q.crawl = (next, q.q[next as usize].popped);
+                q.crawl = (next, q.fifo[next as usize].popped);
                 if queue == FREQUENT {
                     c.done = true;
                     break;
@@ -1304,7 +1313,9 @@ impl Shard {
             }
             let end = len.min(pos + budget - c.scanned);
             for i in pos..end {
-                let Queues { w, q: queues, .. } = &mut *q;
+                let Queues {
+                    w, fifo: queues, ..
+                } = &mut *q;
                 let fifo = &queues[queue as usize];
                 if let Some(e) = fifo.get(i + AHEAD) {
                     e.prefetch_header();
@@ -1314,7 +1325,7 @@ impl Shard {
                     continue;
                 }
                 if let Some(h) = self.index.remove_if_same(w, e.hash(), e, None, guard) {
-                    q.unlink(h, guard);
+                    q.mark_dead(h, guard);
                     c.expired += 1;
                 }
             }
@@ -1386,16 +1397,12 @@ mod tests {
         s.get(h(&key(i)), &key(i), &g).map(|e| e.touch()).is_some()
     }
 
-    /// `YOUNG` and `ONCE` as [`state`] shows them: above the hit flags.
-    const YOUNG: u8 = super::YOUNG << 2;
-    const ONCE: u8 = super::ONCE << 2;
-
     /// An entry's hit flags and stage bits in one value.
     fn state(e: &Entry) -> u8 {
-        e.flags().load(Relaxed) | e.stage().load(Relaxed) << 2
+        e.flags().load(Relaxed) | e.stage().load(Relaxed)
     }
 
-    fn flags_of(s: &Shard, i: usize) -> u8 {
+    fn state_of(s: &Shard, i: usize) -> u8 {
         let g = epoch::pin();
         state(&s.get(h(&key(i)), &key(i), &g).expect("resident"))
     }
@@ -1409,7 +1416,7 @@ mod tests {
     /// Live entries and bytes found by walking the queues, per queue.
     fn walk(q: &Queues) -> [(usize, usize); 2] {
         let mut out = [(0, 0); 2];
-        for (i, v) in q.q.iter().enumerate() {
+        for (i, v) in q.fifo.iter().enumerate() {
             for e in v.iter().filter(|e| e.live()) {
                 assert_eq!(
                     e.queue().load(Relaxed) as usize,
@@ -1478,7 +1485,7 @@ mod tests {
     /// are referenced when they reach RECENT's tail, move to FREQUENT, and
     /// keep being moved on there.
     #[test]
-    fn hot_keys_survive_scan() {
+    fn keys_read_through_a_scan_stay() {
         let cap = 100 * (cost_of(10, 100));
         let s = shard(cap);
         for i in 0..10 {
@@ -1519,11 +1526,11 @@ mod tests {
         assert_eq!(state(&e), HALF | REFERENCED);
         // Never hit while young: still two.
         e.flags().store(0, Relaxed);
-        e.stage().store(super::ONCE, Relaxed);
+        e.stage().store(ADMITTED_ONCE, Relaxed);
         e.touch();
-        assert_eq!(state(&e), ONCE | HALF);
+        assert_eq!(state(&e), ADMITTED_ONCE | HALF);
         e.touch();
-        assert_eq!(state(&e), ONCE | HALF | REFERENCED);
+        assert_eq!(state(&e), ADMITTED_ONCE | HALF | REFERENCED);
     }
 
     /// A reader stores the hit flags it computed from an earlier load. If
@@ -1550,7 +1557,7 @@ mod tests {
     #[test]
     fn youth_ends_after_youth_writes() {
         let s = shard(1 << 20);
-        let flags = |i: usize| flags_of(&s, i);
+        let flags = |i: usize| state_of(&s, i);
         // RECENT long enough for the full `YOUTH`.
         for i in 0..4 * YOUTH {
             set(&s, 5000 + i, 10);
@@ -1588,14 +1595,14 @@ mod tests {
         let s = shard(1 << 20);
         for i in 0..3 {
             set(&s, i, 10);
-            assert_eq!(flags_of(&s, i), YOUNG);
-            assert!((0..i).all(|k| flags_of(&s, k) == 0), "after {i}");
+            assert_eq!(state_of(&s, i), YOUNG);
+            assert!((0..i).all(|k| state_of(&s, k) == 0), "after {i}");
         }
         for i in 3..40 {
             set(&s, i, 10);
         }
-        assert!((0..=30).all(|i| flags_of(&s, i) == 0));
-        assert!((31..40).all(|i| flags_of(&s, i) == YOUNG));
+        assert!((0..=30).all(|i| state_of(&s, i) == 0));
+        assert!((31..40).all(|i| state_of(&s, i) == YOUNG));
     }
 
     /// Two hits on an entry count as two as soon as another has been
@@ -1625,17 +1632,17 @@ mod tests {
         for i in 0..40 {
             set(&s, i, 100);
         }
-        assert!((31..40).all(|i| flags_of(&s, i) == YOUNG));
+        assert!((31..40).all(|i| state_of(&s, i) == YOUNG));
         // One large value takes the room of half the queue.
         set(&s, 900, 20 * small);
         let left: Vec<usize> = (0..40).filter(|&i| queue_of(&s, i).is_some()).collect();
         assert!(left.len() < 25 && left.len() > 8, "{} left", left.len());
         // A quarter of them are young, counting the entry just written.
-        assert_eq!(flags_of(&s, 900), YOUNG);
+        assert_eq!(state_of(&s, 900), YOUNG);
         let young = left.len() / 4 - 1;
         let (old, new) = left.split_at(left.len() - young);
-        assert!(old.iter().all(|&i| flags_of(&s, i) == 0), "{left:?}");
-        assert!(new.iter().all(|&i| flags_of(&s, i) == YOUNG), "{left:?}");
+        assert!(old.iter().all(|&i| state_of(&s, i) == 0), "{left:?}");
+        assert!(new.iter().all(|&i| state_of(&s, i) == YOUNG), "{left:?}");
     }
 
     /// An overwrite puts an entry that has grown up behind young ones. When
@@ -1648,14 +1655,14 @@ mod tests {
             set(&s, i, 100);
         }
         set(&s, 0, 100);
-        assert_eq!(flags_of(&s, 0), 0, "as it was");
+        assert_eq!(state_of(&s, 0), 0, "as it was");
         set(&s, 40, 100);
         set(&s, 41, 100);
         // One large value takes the room of most of the queue.
         set(&s, 900, 30 * small);
         set(&s, 901, 100);
         let q = s.q.lock();
-        let recent = &q.q[RECENT as usize];
+        let recent = &q.fifo[RECENT as usize];
         let old = recent.len() - YOUTH.min(recent.len() / 4);
         let young = |e: &&Entry| e.live() && state(e) & YOUNG != 0;
         assert_eq!(recent.iter().take(old).filter(young).count(), 0);
@@ -1669,7 +1676,7 @@ mod tests {
     fn compaction_keeps_the_young_young() {
         let cost = cost_of(10, 100);
         let s = shard(800 * cost);
-        let flags = |i: usize| flags_of(&s, i);
+        let flags = |i: usize| state_of(&s, i);
         for i in 0..600 {
             set(&s, i, 100);
         }
@@ -1686,7 +1693,7 @@ mod tests {
         assert_eq!(flags(k), YOUNG);
         let (len, at) = {
             let q = s.q.lock();
-            let recent = &q.q[RECENT as usize];
+            let recent = &q.fifo[RECENT as usize];
             let at = recent.iter().position(|e| e.key() == key(k)).unwrap();
             (recent.len(), at)
         };
@@ -1724,7 +1731,7 @@ mod tests {
         hit(&s, 1);
         hit(&s, 3);
         assert_eq!(
-            [0, 1, 2, 3, 5].map(|i| flags_of(&s, i)),
+            [0, 1, 2, 3, 5].map(|i| state_of(&s, i)),
             [HALF | REFERENCED, HALF | REFERENCED, HALF, HALF, 0]
         );
         for i in n..2 * n {
@@ -1733,10 +1740,10 @@ mod tests {
         assert_eq!(queue_of(&s, 0), Some(FREQUENT));
         assert_eq!(queue_of(&s, 1), Some(FREQUENT));
         // One hit short again, as every entry that starts a pass there.
-        assert_eq!([flags_of(&s, 0), flags_of(&s, 1)], [HALF, HALF]);
+        assert_eq!([state_of(&s, 0), state_of(&s, 1)], [HALF, HALF]);
         assert!((2..n).all(|i| queue_of(&s, i).is_none()));
         let q = s.q.lock();
-        assert_eq!(q.q[FREQUENT as usize].len(), 2);
+        assert_eq!(q.fifo[FREQUENT as usize].len(), 2);
         // The even keys but key 0, and key 3.
         assert_eq!((q.once_seen, q.once_wanted), (n as u32 / 2, 0));
         assert!(!q.admit_once);
@@ -1749,20 +1756,20 @@ mod tests {
     fn judge_follows_the_odds() {
         let s = shard(1 << 20);
         let mut q = s.q.lock();
-        let enough = JUDGE_EVERY.div_ceil(ONCE_ODDS);
+        let enough = JUDGE_AT.div_ceil(ONCE_ODDS);
         q.judge(0, enough - 1);
-        q.judge(JUDGE_EVERY - 1, 0);
-        assert!(!q.admit_once && q.once_seen == JUDGE_EVERY - 1, "undecided");
+        q.judge(JUDGE_AT - 1, 0);
+        assert!(!q.admit_once && q.once_seen == JUDGE_AT - 1, "undecided");
         q.judge(1, 0);
         assert!(!q.admit_once, "one short of the odds");
-        assert_eq!(q.once_seen, JUDGE_EVERY / 2);
+        assert_eq!(q.once_seen, JUDGE_AT / 2);
         assert_eq!(q.once_wanted, (enough - 1) / 2);
         let missing = enough - q.once_wanted;
-        q.judge(JUDGE_EVERY / 2, missing);
+        q.judge(JUDGE_AT / 2, missing);
         assert!(q.admit_once);
         // Nothing wanted from here on: the old points halve away.
         for _ in 0..3 {
-            q.judge(JUDGE_EVERY / 2, 0);
+            q.judge(JUDGE_AT / 2, 0);
         }
         assert!(!q.admit_once);
     }
@@ -1796,7 +1803,7 @@ mod tests {
             if k % 50 == 0 {
                 moved += (1000..3000)
                     .filter(|&k| queue_of(&s, k) == Some(FREQUENT))
-                    .filter(|&k| flags_of(&s, k) & ONCE != 0)
+                    .filter(|&k| state_of(&s, k) & ADMITTED_ONCE != 0)
                     .count();
             }
         }
@@ -1817,7 +1824,7 @@ mod tests {
         let moved =
             |from: usize| (from..from + 1500).filter(|&k| queue_of(&s, k) == Some(FREQUENT));
         assert!(moved(0).count() > 0);
-        assert!(moved(0).all(|k| flags_of(&s, k) == HALF | ONCE));
+        assert!(moved(0).all(|k| state_of(&s, k) == HALF | ADMITTED_ONCE));
         for k in 2200..40_000 {
             write_then_read(&s, &mut written, k);
         }
@@ -1847,7 +1854,7 @@ mod tests {
     fn tails_hit_twice_move_to_frequent() {
         let s = ten_past_full();
         assert_eq!(queue_of(&s, 0), Some(FREQUENT));
-        assert_eq!(flags_of(&s, 0), HALF);
+        assert_eq!(state_of(&s, 0), HALF);
         assert!((1..11).all(|i| get(&s, &key(i)).is_none()));
         assert!((11..110).all(|i| get(&s, &key(i)).is_some()));
     }
@@ -1955,7 +1962,7 @@ mod tests {
         }
         assert_eq!(target(), before + 20 * ADAPT * cost);
         assert!((0..20).all(|i| queue_of(&s, i) == Some(FREQUENT)));
-        assert!((0..20).all(|i| flags_of(&s, i) == HALF));
+        assert!((0..20).all(|i| state_of(&s, i) == HALF));
         // They sit unread in FREQUENT. With the target above what RECENT
         // holds, FREQUENT's tails go next; bring those back too.
         s.q.lock().target = cap;
@@ -1978,13 +1985,13 @@ mod tests {
         hit(&s, 0);
         set(&s, 0, 100);
         assert_eq!(queue_of(&s, 0), Some(FREQUENT));
-        assert_eq!(flags_of(&s, 0), HALF | REFERENCED);
+        assert_eq!(state_of(&s, 0), HALF | REFERENCED);
         hit(&s, 50);
         set(&s, 50, 100);
         assert_eq!(queue_of(&s, 50), Some(RECENT));
-        assert_eq!(flags_of(&s, 50), HALF);
+        assert_eq!(state_of(&s, 50), HALF);
         set(&s, 109, 100);
-        assert_eq!(flags_of(&s, 109), YOUNG);
+        assert_eq!(state_of(&s, 109), YOUNG);
     }
 
     /// With every entry hit twice, a write moves on at most `SWEEP_MAX`
@@ -2006,7 +2013,7 @@ mod tests {
         assert_eq!(s.len(), n);
         assert_eq!(s.stats.evictions.load(Relaxed), 1);
         let still = (0..n)
-            .filter(|&i| queue_of(&s, i).is_some() && flags_of(&s, i) & REFERENCED != 0)
+            .filter(|&i| queue_of(&s, i).is_some() && state_of(&s, i) & REFERENCED != 0)
             .count();
         assert_eq!(still, n - YOUTH - SWEEP_MAX - 1);
     }
@@ -2035,7 +2042,7 @@ mod tests {
         set(&s, n, 100);
         assert!(get(&s, &key(SWEEP_MAX)).is_none(), "evicted, with its hit");
         let q = s.q.lock();
-        assert_eq!(q.q[FREQUENT as usize].len(), SWEEP_MAX);
+        assert_eq!(q.fifo[FREQUENT as usize].len(), SWEEP_MAX);
         assert_eq!((q.once_seen, q.once_wanted), (1, 0));
     }
 
@@ -2095,7 +2102,7 @@ mod tests {
         for i in 0..n {
             set(&s, 20_000 + i, 100);
         }
-        assert!(s.q.lock().q[FREQUENT as usize].len() > n * 9 / 10);
+        assert!(s.q.lock().fifo[FREQUENT as usize].len() > n * 9 / 10);
         s
     }
 
@@ -2271,7 +2278,7 @@ mod tests {
             q.dead_bytes <= cap / 4,
             "compaction should bound dead bytes"
         );
-        assert!(q.q.iter().map(Fifo::len).sum::<usize>() <= 25);
+        assert!(q.fifo.iter().map(Fifo::len).sum::<usize>() <= 25);
     }
 
     #[test]
@@ -2548,7 +2555,7 @@ mod tests {
         assert_eq!(s.len(), 0);
     }
 
-    /// Slots leaving a queue's head between chunks (as replacement pops
+    /// Slots leaving a queue's front between chunks (as replacement pops
     /// them) do not make the pass skip the ones behind them.
     #[test]
     fn a_crawl_pass_survives_pops() {
@@ -2558,7 +2565,7 @@ mod tests {
             set_ttl(&s, i, 40, if i % 2 == 0 { 0 } else { 50 }, 1);
         }
         let expired = crawl_pass(&s, 100, || {
-            // Rotate the head of the queue being crawled to its tail.
+            // Rotate the front of the queue being crawled to its back.
             let mut q = s.q.lock();
             let queue = q.crawl.0;
             for _ in 0..64 {

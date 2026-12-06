@@ -47,15 +47,14 @@ from the run that introduced each trace's row and were not repeated for the last
 | loop | | 0.551 | 0.606 | | 0.512 |
 | decay | | 0.424 | 0.457 | | 0.422 |
 | lfu | | 0.753 | 0.828 | | 0.732 |
-| burst | | 0.418 | 0.442 | | 0.407 |
+| burst | | 0.419 | 0.442 | | 0.407 |
 | burst2 | | 0.317 | 0.332 | | 0.309 |
-| queue | | 0.418 | 0.443 | | 0.407 |
+| queue | | 0.419 | 0.443 | | 0.407 |
 | turn | | 0.566 | 0.550 | | 0.562 |
 
-oxicache's policy is CAR with its ghosts kept in the index's free slots; how it compares with
-the segmented LRU it replaced (which scored 0.220 / 0.647 / 0.568 / 0.338 on the first four),
-at other sizes and shard counts, is in `docs/performance.md`, rounds 23 and 24. On `turn` the
-segmented LRU scores 0.590 at 100k items, and the exact LRU is ahead of both policies.
+oxicache's policy is CAR with its ghosts kept in the index's free slots; how it was chosen,
+and what it scores at other sizes and shard counts, is in `docs/performance.md`, rounds 23
+to 25. On `turn` the exact LRU is ahead of it at this size.
 
 ## Memory per record
 

@@ -9,14 +9,14 @@
 //!
 //! The index also remembers what was evicted, in the slots it is not using.
 //! An evicted entry's slot keeps its tag as a *ghost* (the low bit of the
-//! word set, where an entry address has a zero) with a two-bit note
-//! from the caller and a sequence number. The table is between 7/16 and 7/8 full, so there is
-//! room for one to nine ghosts per seven live entries at no memory cost, and
-//! an insert that needs a slot takes an empty one or else the oldest ghost
-//! in the bucket. An insert of a key that finds its ghost is told so: that key
-//! came back soon after being evicted. Tags are never zero, so one masked
-//! compare tells a live entry with the right tag from an empty slot, a
-//! ghost and every other entry.
+//! word set, where an entry address has a zero) with a two-bit note from
+//! the caller and a sequence number. The table is between 7/16 and 7/8
+//! full, so there is room for one to nine ghosts per seven live entries at
+//! no memory cost, and an insert that needs a slot takes an empty one or
+//! else the oldest ghost in the bucket. An insert of a key that finds its
+//! ghost is told so: that key came back soon after being evicted. Tags are
+//! never zero, so one masked compare tells a live entry with the right tag
+//! from an empty slot, a ghost and every other entry.
 //!
 //! Readers pin an epoch once per batch and borrow entries under it. There is
 //! exactly one writer per shard at a time (the shard mutex), enforced by the
@@ -43,7 +43,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*, fence};
 
 use crossbeam_epoch::{self as epoch, Atomic, Guard, Owned};
 
-use super::car::Entry;
+use super::shard::Entry;
 
 const SLOTS: usize = 8;
 const MIN_BUCKETS: usize = 64;
@@ -187,7 +187,7 @@ impl Table {
     #[inline]
     fn prefetch_entries(&self, hash: u64) {
         let tag = tag_of(hash);
-        let want = live_of(tag);
+        let want = tag_bits(tag);
         let b1 = self.home(hash);
         let b2 = self.alt(b1, tag);
         for b in [b1, b2] {
@@ -206,7 +206,7 @@ impl Table {
 
     fn find(&self, hash: u64, key: &[u8]) -> Option<(usize, usize, u64)> {
         let tag = tag_of(hash);
-        let want = live_of(tag);
+        let want = tag_bits(tag);
         let b1 = self.home(hash);
         let b2 = self.alt(b1, tag);
         for b in [b1, b2] {
@@ -267,9 +267,10 @@ fn tag_of(hash: u64) -> u16 {
     tag | (tag == 0) as u16
 }
 
-/// What a slot word holding an entry with `tag` equals under [`MATCH`].
+/// `tag` where a slot word keeps it: what a word holding an entry with that
+/// tag equals under [`MATCH`].
 #[inline(always)]
-fn live_of(tag: u16) -> u64 {
+fn tag_bits(tag: u16) -> u64 {
     (tag as u64) << PTR_BITS
 }
 
@@ -282,7 +283,7 @@ fn is_live(w: u64) -> bool {
 #[inline]
 fn ghost_word(tag: u16, seq: u64, note: u8) -> u64 {
     debug_assert!(note as u64 <= NOTE_MASK);
-    live_of(tag) | ((seq & SEQ_MASK) << SEQ_SHIFT) | ((note as u64) << NOTE_SHIFT) | GHOST
+    tag_bits(tag) | ((seq & SEQ_MASK) << SEQ_SHIFT) | ((note as u64) << NOTE_SHIFT) | GHOST
 }
 
 #[inline]
@@ -570,11 +571,11 @@ impl Index {
     }
 
     /// Consume the ghost with `hash`'s tag in its candidate buckets, if one
-    /// is there. Only the tag is compared, so about one new key
-    /// in ten thousand finds another key's ghost.
+    /// is there. Only the tag is compared, so about one new key in ten
+    /// thousand finds another key's ghost.
     fn take_ghost(&self, t: &Table, hash: u64) -> Option<Ghost> {
         let tag = tag_of(hash);
-        let want = live_of(tag) | GHOST;
+        let want = tag_bits(tag) | GHOST;
         let b1 = t.home(hash);
         for b in [b1, t.alt(b1, tag)] {
             for s in &t.bucket(b).0 {
@@ -621,9 +622,10 @@ impl Index {
         Some(i)
     }
 
-    /// Cuckoo placement of a fresh word. `live` tables bracket the moves with
-    /// the `moving` seqlock, so readers never miss a present key.
-    fn place(&self, t: &Table, hash: u64, new_word: u64, live: bool) -> bool {
+    /// Cuckoo placement of a fresh word. In a `published` table, one readers
+    /// can see, the moves are bracketed with the `moving` seqlock, so that a
+    /// reader never misses a present key.
+    fn place(&self, t: &Table, hash: u64, new_word: u64, published: bool) -> bool {
         let tag = tag_of(hash);
         let b1 = t.home(hash);
         let b2 = t.alt(b1, tag);
@@ -639,7 +641,7 @@ impl Index {
         };
         // Apply the path backwards, last hop first, so every slot is copied
         // out before it is overwritten.
-        if live {
+        if published {
             self.r.moving.fetch_add(1, Relaxed);
             fence(Release);
         }
@@ -650,7 +652,7 @@ impl Index {
             (db, di) = (sb, si);
         }
         t.bucket(db).slot(di).store(new_word, Release);
-        if live {
+        if published {
             self.r.moving.fetch_add(1, Release);
         }
         true

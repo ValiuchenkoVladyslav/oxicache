@@ -51,12 +51,13 @@ impl Zipf {
     }
 }
 
-/// Key ids: hot-set ids are < 1<<40; one-off ids are >= 1<<40, never reused.
-const ONEOFF: u64 = 1 << 40;
+/// Key ids: keys drawn from a popularity curve are below this; keys new to
+/// the trace are numbered from it, in the order they first appear.
+const FRESH: u64 = 1 << 40;
 
 fn trace(workload: &str, n: usize, seed: u64) -> Vec<u64> {
     let mut r = Rng(seed);
-    let mut fresh = ONEOFF;
+    let mut fresh = FRESH;
     let mut out = Vec::with_capacity(n);
     match workload {
         // Plain Zipf(0.99) over 1M keys: the classic CDN/KV popularity curve.
@@ -132,10 +133,10 @@ fn trace(workload: &str, n: usize, seed: u64) -> Vec<u64> {
         // A new key or a Zipf(0.9) key with equal odds, as in `onehit`, but
         // every new key is read again, and those reads come on top. In
         // `burst` and `burst2` it is read back right away, once or twice,
-        // 1-8 requests after its write unless an earlier key's read is
-        // still due (read-your-write, a retry): reads that say nothing
-        // about later use. In `queue` it is read once, 500-5000 requests
-        // later (produced, consumed, done).
+        // between the second and the ninth request after its write, or
+        // later while an earlier key's read is still due (read-your-write,
+        // a retry): reads that say nothing about later use. In `queue` it
+        // is read once, 500-5000 requests later (produced, consumed, done).
         "burst" | "burst2" | "queue" => {
             use std::cmp::Reverse;
             let (reads, soonest, spread, in_order) = match workload {
@@ -354,7 +355,7 @@ async fn main() {
         _ => panic!("backend"),
     };
     let ids = if a[3] == "fill" {
-        (ONEOFF..ONEOFF + n as u64).collect()
+        (FRESH..FRESH + n as u64).collect()
     } else {
         trace(&a[3], n + warm, 42)
     };

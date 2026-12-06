@@ -32,8 +32,8 @@
 //! assert_eq!(cache.get(b"key").unwrap().value(), b"value");
 //! ```
 
-mod car;
 mod clock;
+mod shard;
 mod slab;
 mod table;
 
@@ -44,13 +44,11 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
-use car::MAX_DEADLINE;
-use car::Retired;
-use car::Shard;
-pub use car::{Entry, TooLarge};
 /// The epoch-based reclamation [`Cache::get_in`] borrows entries under:
 /// `epoch::pin()` makes the [`Guard`](epoch::Guard) it takes.
 pub use crossbeam_epoch as epoch;
+pub use shard::{Entry, TooLarge};
+use shard::{MAX_DEADLINE, Retired, Shard};
 pub use table::EntryRef;
 
 pub struct Cache {
@@ -260,7 +258,7 @@ impl Cache {
         let mut now = Now::new(self);
         let mut located: Vec<Write<'_, 'a>> = Vec::with_capacity(entries.size_hint().0);
         for (k, v, ttl) in entries {
-            car::check_fits(k, v, self.per_shard)?;
+            shard::check_fits(k, v, self.per_shard)?;
             let (shard, hash) = self.locate(k);
             shard.prefetch(hash, &guard);
             let deadline = if ttl == 0 {
