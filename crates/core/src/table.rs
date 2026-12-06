@@ -414,12 +414,6 @@ impl Deref for EntryRef<'_> {
     }
 }
 
-impl Default for Index {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Index {
     pub fn new() -> Self {
         Self {
@@ -946,11 +940,6 @@ mod tests {
                 }
             },
         );
-    }
-
-    #[test]
-    fn default_is_empty() {
-        assert_eq!(Index::default().len(), 0);
     }
 
     /// Keys with one and the same 64-bit hash (what an attacker who knew the

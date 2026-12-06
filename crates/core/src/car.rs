@@ -661,6 +661,9 @@ impl Drop for Fifo {
 
 /// Empty blocks a shard keeps for reuse.
 const SPARE_BLOCKS: usize = 4;
+/// Slots ahead of its place whose entry header a walk over a queue
+/// prefetches, so the misses of consecutive entries overlap.
+const AHEAD: usize = 8;
 
 struct Queues {
     /// Proof of exclusive index write access; lives inside the mutex.
@@ -670,8 +673,9 @@ struct Queues {
     q: [Fifo; 2],
     /// Empty [`Fifo`] blocks, shared by the queues.
     spare: Vec<Block>,
-    /// Bytes of live entries in each queue.
+    /// Bytes of live entries in each queue, and the budget for both.
     bytes: [usize; 2],
+    capacity: usize,
     /// The bytes RECENT is meant to hold: it gives up its tail while it has
     /// this many or more, FREQUENT gives up its own otherwise. Moved by
     /// ghost hits ([`Queues::adapt`]).
@@ -725,13 +729,6 @@ struct Cx<'a> {
     ms: u64,
 }
 
-impl Cx<'_> {
-    #[inline(always)]
-    fn expired(&self, e: &Entry) -> bool {
-        self.ms != 0 && e.expired(self.ms)
-    }
-}
-
 impl Queues {
     #[inline]
     fn used(&self) -> usize {
@@ -760,7 +757,7 @@ impl Queues {
         // (the slow path borrows `self` again); looking the front up twice
         // costs ~4 % of a write's instructions.
         let e = unsafe { &*e };
-        if e.live() && !cx.expired(e) {
+        if e.live() && !e.expired(cx.ms) {
             return Some(e);
         }
         self.clear_front(queue, cx);
@@ -776,7 +773,7 @@ impl Queues {
                 let e = self.pop(queue).unwrap();
                 self.dead_bytes -= e.cost();
                 self.released += Retired::one(&e);
-            } else if cx.expired(e) {
+            } else if e.expired(cx.ms) {
                 let e = self.pop(queue).unwrap();
                 self.drop_popped(e, None, cx);
                 self.expired += 1;
@@ -833,19 +830,15 @@ impl Queues {
         self.push(FREQUENT, e);
     }
 
-    /// Mark an entry removed from the index as dead and release its budget.
-    fn kill(&mut self, e: &Entry) {
-        let queue = e.queue().swap(DEAD, Relaxed);
-        if queue != DEAD {
-            let cost = e.cost();
-            self.bytes[queue as usize] -= cost;
-            self.dead_bytes += cost;
-        }
-    }
-
-    /// An entry the index let go of: kill it and hand it to the collector.
+    /// An entry the index let go of: mark it dead where it sits in its
+    /// queue, release its budget and hand it to the collector.
     fn unlink(&mut self, e: Entry, guard: &Guard) {
-        self.kill(&e);
+        let queue = e.queue().load(Relaxed);
+        debug_assert_ne!(queue, DEAD, "the index only holds live entries");
+        e.queue().store(DEAD, Relaxed);
+        let cost = e.cost();
+        self.bytes[queue as usize] -= cost;
+        self.dead_bytes += cost;
         self.released += Retired::one(&e);
         retire(e, guard);
     }
@@ -871,11 +864,11 @@ impl Queues {
             if self.live_front(queue, cx).is_none() {
                 queue ^= 1;
                 if self.live_front(queue, cx).is_none() {
-                    break;
+                    return self.expired != expired;
                 }
             }
             if self.expired != expired {
-                break;
+                return true;
             }
             let e = self.pop(queue).expect("a live front");
             let f = e.flags().load(Relaxed);
@@ -906,7 +899,6 @@ impl Queues {
                 return true;
             }
         }
-        self.expired != expired
     }
 
     /// Tally the outcome of one-hit entries, and when [`JUDGE_EVERY`] are
@@ -926,14 +918,14 @@ impl Queues {
     /// that queue was too small for it. Move RECENT's target towards it, by
     /// the new entry's `cost` times ARC's step (the ratio of the two ghost
     /// populations, so the scarcer kind of evidence weighs more).
-    fn adapt(&mut self, from_frequent: bool, cost: usize, capacity: usize, ghosts: [usize; 2]) {
+    fn adapt(&mut self, from_frequent: bool, cost: usize, ghosts: [usize; 2]) {
         let [recent, frequent] = ghosts;
         if from_frequent {
             let step = (recent / (frequent + 1)).max(1) * ADAPT * cost;
             self.target = self.target.saturating_sub(step);
         } else {
             let step = (frequent / (recent + 1)).max(1) * ADAPT * cost;
-            self.target = self.target.saturating_add(step).min(capacity);
+            self.target = self.target.saturating_add(step).min(self.capacity);
         }
     }
 
@@ -970,7 +962,7 @@ impl Queues {
     /// room, and one evicted all the same moves the target back as its
     /// ghost is hit.
     #[cold]
-    fn witness_return(&mut self, i: usize, cost: usize, capacity: usize, len: usize) {
+    fn witness_return(&mut self, i: usize, cost: usize, len: usize) {
         let (_, at) = std::mem::take(&mut self.witness[i]);
         let now = self.recent_evictions;
         // Its slot is free: the next key evicted takes it.
@@ -990,8 +982,48 @@ impl Queues {
             // entry's cost for every key's.
             let cycle = usize::try_from(age + recent).unwrap_or(usize::MAX);
             let room = (cycle + cycle / 32 + 1).saturating_mul(cost);
-            self.target = self.target.max(room).min(capacity);
+            self.target = self.target.max(room).min(self.capacity);
         }
+    }
+
+    /// Drop dead entries eagerly once they hold a quarter of the budget.
+    fn maybe_compact(&mut self) {
+        if self.dead_bytes <= self.capacity / 4 {
+            return;
+        }
+        let Queues {
+            q: queues,
+            spare,
+            crawl,
+            ..
+        } = self;
+        for (queue, v) in queues.iter_mut().enumerate() {
+            // Stable: re-append live entries in one walk, so blocks stay
+            // full.
+            let n = v.len();
+            // A crawler position in this queue is renumbered to count only
+            // the surviving slots ahead of it.
+            let ahead = if crawl.0 as usize == queue {
+                crawl.1.saturating_sub(v.popped) as usize
+            } else {
+                0
+            };
+            let mut kept = 0;
+            for i in 0..n {
+                if let Some(e) = v.get(AHEAD) {
+                    e.prefetch_header();
+                }
+                let e = v.pop_front(spare).unwrap();
+                if e.live() {
+                    kept += usize::from(i < ahead);
+                    v.push_back(e, spare);
+                }
+            }
+            if crawl.0 as usize == queue {
+                crawl.1 = v.popped + kept as u64;
+            }
+        }
+        self.dead_bytes = 0;
     }
 }
 
@@ -1041,7 +1073,6 @@ fn add_nonzero(counter: &AtomicU64, n: u64) {
 pub struct Shard {
     index: Index,
     q: Mutex<Queues>,
-    capacity: usize,
     /// Set by the first write with a deadline and never cleared: shards
     /// that never held one are not crawled.
     has_ttl: AtomicBool,
@@ -1071,6 +1102,7 @@ impl Shard {
                 q: Default::default(),
                 spare: Vec::new(),
                 bytes: [0; 2],
+                capacity,
                 target: capacity * START_PCT / 100,
                 admit_once: false,
                 once_seen: 0,
@@ -1087,7 +1119,6 @@ impl Shard {
                 expired: 0,
                 crawl: (RECENT, 0),
             }),
-            capacity,
             has_ttl: AtomicBool::new(false),
             stats: ShardStats::default(),
         }
@@ -1164,15 +1195,10 @@ impl Shard {
                     if g.note & HIT_ONCE != 0 {
                         q.judge(0, 1);
                     }
-                    q.adapt(
-                        g.note & FROM_FREQUENT != 0,
-                        cost,
-                        self.capacity,
-                        self.index.ghosts(),
-                    );
+                    q.adapt(g.note & FROM_FREQUENT != 0, cost, self.index.ghosts());
                 }
                 if let Some(i) = q.witness.iter().position(|w| w.0 == hash) {
-                    q.witness_return(i, cost, self.capacity, len);
+                    q.witness_return(i, cost, len);
                 }
             }
             // An overwrite is the same object with a new value: it keeps
@@ -1190,14 +1216,14 @@ impl Shard {
                 q.unlink(old, guard);
             }
         }
-        while q.used() + cost > self.capacity && q.replace(&cx) {}
+        while q.used() + cost > q.capacity && q.replace(&cx) {}
         entry.queue().store(to, Relaxed);
         q.bytes[to as usize] += cost;
         if to == RECENT {
             q.age();
         }
         q.push(to, entry);
-        self.maybe_compact(&mut q);
+        q.maybe_compact();
         // The next write's replacement reads the queue tails; start those
         // misses now, while this write's caller gets on with its work.
         for v in &q.q {
@@ -1229,7 +1255,7 @@ impl Shard {
             q.expired += 1;
         }
         q.unlink(e, guard);
-        self.maybe_compact(&mut q);
+        q.maybe_compact();
         (found, self.take(&mut q))
     }
 
@@ -1260,8 +1286,6 @@ impl Shard {
     /// pops and compaction between calls; entries moved to a queue the walk
     /// has passed wait for the next pass.
     pub fn crawl(&self, budget: usize, ms: u64, guard: &Guard) -> Crawled {
-        // As in `maybe_compact`: overlap the header misses of the walk.
-        const AHEAD: usize = 8;
         let mut c = Crawled::default();
         let mut q = self.q.lock();
         while c.scanned < budget {
@@ -1298,7 +1322,7 @@ impl Shard {
             q.crawl = (queue, popped + end as u64);
         }
         q.expired += c.expired as u64;
-        self.maybe_compact(&mut q);
+        q.maybe_compact();
         c.retired = self.take(&mut q);
         c
     }
@@ -1320,47 +1344,6 @@ impl Shard {
 
     pub fn used_bytes(&self) -> usize {
         self.q.lock().used()
-    }
-
-    /// Drop dead entries eagerly once they hold a quarter of the budget.
-    fn maybe_compact(&self, q: &mut Queues) {
-        if q.dead_bytes <= self.capacity / 4 {
-            return;
-        }
-        let Queues {
-            q: queues,
-            spare,
-            crawl,
-            ..
-        } = q;
-        for (queue, v) in queues.iter_mut().enumerate() {
-            // Stable: re-append live entries in one walk, so blocks stay
-            // full. Prefetching headers ahead overlaps the liveness misses.
-            const AHEAD: usize = 8;
-            let n = v.len();
-            // A crawler position in this queue is renumbered to count only
-            // the surviving slots ahead of it.
-            let ahead = if crawl.0 as usize == queue {
-                crawl.1.saturating_sub(v.popped) as usize
-            } else {
-                0
-            };
-            let mut kept = 0;
-            for i in 0..n {
-                if let Some(e) = v.get(AHEAD) {
-                    e.prefetch_header();
-                }
-                let e = v.pop_front(spare).unwrap();
-                if e.live() {
-                    kept += usize::from(i < ahead);
-                    v.push_back(e, spare);
-                }
-            }
-            if crawl.0 as usize == queue {
-                crawl.1 = v.popped + kept as u64;
-            }
-        }
-        q.dead_bytes = 0;
     }
 }
 
@@ -1385,14 +1368,7 @@ mod tests {
     }
 
     fn set(s: &Shard, i: usize, vlen: usize) {
-        s.set(
-            &key(i),
-            &vec![0u8; vlen],
-            h(&key(i)),
-            0,
-            || 1,
-            &epoch::pin(),
-        );
+        set_ttl(s, i, vlen, 0, 1);
     }
 
     fn get(s: &Shard, k: &[u8]) -> Option<Vec<u8>> {
@@ -1651,14 +1627,7 @@ mod tests {
         }
         assert!((31..40).all(|i| flags_of(&s, i) == YOUNG));
         // One large value takes the room of half the queue.
-        s.set(
-            &key(900),
-            &vec![0u8; 20 * small],
-            h(&key(900)),
-            0,
-            || 1,
-            &epoch::pin(),
-        );
+        set(&s, 900, 20 * small);
         let left: Vec<usize> = (0..40).filter(|&i| queue_of(&s, i).is_some()).collect();
         assert!(left.len() < 25 && left.len() > 8, "{} left", left.len());
         // A quarter of them are young, counting the entry just written.
@@ -1683,9 +1652,7 @@ mod tests {
         set(&s, 40, 100);
         set(&s, 41, 100);
         // One large value takes the room of most of the queue.
-        let large = key(900);
-        let g = epoch::pin();
-        s.set(&large, &vec![0u8; 30 * small], h(&large), 0, || 1, &g);
+        set(&s, 900, 30 * small);
         set(&s, 901, 100);
         let q = s.q.lock();
         let recent = &q.q[RECENT as usize];
@@ -1959,13 +1926,11 @@ mod tests {
         for i in 1..10 {
             set(&s, i, 100);
         }
-        let large = key(99);
-        let g = epoch::pin();
-        s.set(&large, &vec![0u8; 3 * cost], h(&large), 0, || 20, &g);
+        set_ttl(&s, 99, 3 * cost, 0, 20);
         assert!(s.used_bytes() <= 10 * cost, "{}", s.used_bytes());
         assert_eq!(s.stats.expired.load(Relaxed), 1);
         assert!(s.stats.evictions.load(Relaxed) >= 2);
-        assert!(get(&s, &large).is_some());
+        assert!(get(&s, &key(99)).is_some());
     }
 
     /// A key written again while the index still holds its ghost enters
@@ -2197,7 +2162,7 @@ mod tests {
         let mut back = |age: u64| {
             q.recent_evictions += 5000;
             q.witness[1] = (7, q.recent_evictions - age);
-            q.witness_return(1, cost, n * cost, n);
+            q.witness_return(1, cost, n);
             assert_eq!(q.witness[1], (0, 0));
             q.target / cost
         };
@@ -2209,7 +2174,7 @@ mod tests {
         assert_eq!(back(969), 969 + 969 / 32 + 1);
         assert_eq!(back(999), 1000, "no more than the shard");
         // A slot that holds no witness has nothing to say.
-        q.witness_return(0, cost, n * cost, n);
+        q.witness_return(0, cost, n);
         assert_eq!(q.cycle_age, 999);
     }
 
