@@ -60,8 +60,14 @@ fn trace(workload: &str, n: usize, seed: u64) -> Vec<u64> {
     let mut out = Vec::with_capacity(n);
     match workload {
         // Plain Zipf(0.99) over 1M keys: the classic CDN/KV popularity curve.
-        "zipf" => {
-            let z = Zipf::new(1_000_000, 0.99);
+        // `lfu` is a flat curve over far more keys than fit, Zipf(0.7) over
+        // 5M: only frequency tells the keys apart.
+        "zipf" | "lfu" => {
+            let z = if workload == "zipf" {
+                Zipf::new(1_000_000, 0.99)
+            } else {
+                Zipf::new(5_000_000, 0.7)
+            };
             for _ in 0..n {
                 out.push(z.sample(&mut r));
             }
@@ -80,17 +86,19 @@ fn trace(workload: &str, n: usize, seed: u64) -> Vec<u64> {
             }
         }
         // Zipf traffic interrupted by bulk scans (batch jobs, cache warmers
-        // over cold data): every 200k requests, a 150k-key one-off scan.
-        "scan" => {
+        // over cold data): every 200k requests, a scan of 150k keys. `scan`
+        // reads new keys every time; `loop` the same ones, a periodic job
+        // re-reading one table.
+        "scan" | "loop" => {
             let z = Zipf::new(200_000, 0.9);
             let mut i = 0;
             while out.len() < n {
                 out.push(z.sample(&mut r));
                 i += 1;
                 if i % 200_000 == 0 {
-                    for _ in 0..150_000 {
-                        out.push(fresh);
-                        fresh += 1;
+                    out.extend(fresh..fresh + 150_000);
+                    if workload == "scan" {
+                        fresh += 150_000;
                     }
                 }
             }
@@ -104,20 +112,6 @@ fn trace(workload: &str, n: usize, seed: u64) -> Vec<u64> {
                 let base = i as u64 / 4; // window slides 1 key per 4 requests
                 out.push(base + z.sample(&mut r));
             }
-        }
-        // Zipf traffic plus a scan over the *same* 150k keys every 200k
-        // requests: a periodic job re-reading one table.
-        "loop" => {
-            let z = Zipf::new(200_000, 0.9);
-            let mut i = 0;
-            while out.len() < n {
-                out.push(z.sample(&mut r));
-                i += 1;
-                if i % 200_000 == 0 {
-                    out.extend(ONEOFF..ONEOFF + 150_000);
-                }
-            }
-            out.truncate(n);
         }
         // Popularity decay, the shape most clusters of the Twitter cache
         // study show: keys are born all the time (one per 8 requests), are
@@ -135,43 +129,23 @@ fn trace(workload: &str, n: usize, seed: u64) -> Vec<u64> {
                 }
             }
         }
-        // A flat popularity curve over far more keys than fit: Zipf(0.7)
-        // over 5M. Only frequency tells the keys apart.
-        "lfu" => {
-            let z = Zipf::new(5_000_000, 0.7);
-            for _ in 0..n {
-                out.push(z.sample(&mut r));
-            }
-        }
-        // `onehit`, but every one-off key is read back right after it is
-        // written, 1-8 requests later: once (`burst`: read-your-write, a
-        // retry) or twice (`burst2`). Reads that say nothing about later use.
-        "burst" | "burst2" => {
-            let reads = if workload == "burst" { 1 } else { 2 };
-            let z = Zipf::new(200_000, 0.9);
-            let mut pending = std::collections::VecDeque::new();
-            while out.len() < n {
-                if pending.front().is_some_and(|&(at, _)| at <= out.len()) {
-                    out.push(pending.pop_front().unwrap().1);
-                } else if r.f() < 0.5 {
-                    out.push(fresh);
-                    for _ in 0..reads {
-                        let after = pending.back().map_or(0, |&(at, _)| at);
-                        let at = after.max(out.len() + 1 + (r.next() % 8) as usize);
-                        pending.push_back((at, fresh));
-                    }
-                    fresh += 1;
-                } else {
-                    out.push(z.sample(&mut r));
-                }
-            }
-        }
-        // `onehit`, but every one-off key is read once more, 500-5000
-        // requests after it is written: a queue (produced, consumed, done).
-        "queue" => {
+        // A new key or a Zipf(0.9) key with equal odds, as in `onehit`, but
+        // every new key is read again, and those reads come on top. In
+        // `burst` and `burst2` it is read back right away, once or twice,
+        // 1-8 requests after its write unless an earlier key's read is
+        // still due (read-your-write, a retry): reads that say nothing
+        // about later use. In `queue` it is read once, 500-5000 requests
+        // later (produced, consumed, done).
+        "burst" | "burst2" | "queue" => {
             use std::cmp::Reverse;
+            let (reads, soonest, spread, in_order) = match workload {
+                "burst" => (1, 1, 8, true),
+                "burst2" => (2, 1, 8, true),
+                _ => (1, 500, 4500, false),
+            };
             let z = Zipf::new(200_000, 0.9);
             let mut pending = std::collections::BinaryHeap::new();
+            let mut last = 0;
             while out.len() < n {
                 if pending
                     .peek()
@@ -181,8 +155,14 @@ fn trace(workload: &str, n: usize, seed: u64) -> Vec<u64> {
                     out.push(id);
                 } else if r.f() < 0.5 {
                     out.push(fresh);
-                    let at = out.len() + 500 + (r.next() % 4500) as usize;
-                    pending.push(Reverse((at, fresh)));
+                    for _ in 0..reads {
+                        let mut at = out.len() + soonest + (r.next() % spread) as usize;
+                        if in_order {
+                            at = at.max(last);
+                            last = at;
+                        }
+                        pending.push(Reverse((at, fresh)));
+                    }
                     fresh += 1;
                 } else {
                     out.push(z.sample(&mut r));

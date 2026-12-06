@@ -9,8 +9,8 @@
 //!
 //! The index also remembers what was evicted, in the slots it is not using.
 //! An evicted entry's slot keeps its tag as a *ghost* (the low bit of the
-//! word set, where an entry address has a zero) with the queue it left and
-//! a sequence number. The table is between 7/16 and 7/8 full, so there is
+//! word set, where an entry address has a zero) with a two-bit note
+//! from the caller and a sequence number. The table is between 7/16 and 7/8 full, so there is
 //! room for one to nine ghosts per seven live entries at no memory cost, and
 //! an insert that needs a slot takes an empty one or else the oldest ghost
 //! in the bucket. An insert of a key that finds its ghost is told so: that key
@@ -290,6 +290,14 @@ fn note_of(ghost: u64) -> u8 {
     ((ghost >> NOTE_SHIFT) & NOTE_MASK) as u8
 }
 
+/// Evictions since `ghost` was left, the one that left it included, when
+/// the sequence stands at `now`. The tag above the ghost's sequence number
+/// falls to the mask.
+#[inline]
+fn age_of(ghost: u64, now: u64) -> u64 {
+    now.wrapping_sub(ghost >> SEQ_SHIFT) & SEQ_MASK
+}
+
 #[inline]
 fn tag_of_word(w: u64) -> u16 {
     (w >> PTR_BITS) as u16
@@ -322,7 +330,7 @@ unsafe fn entry_from_word(w: u64) -> Entry {
 pub struct Ghost {
     /// The two bits the eviction recorded.
     pub note: u8,
-    /// Evictions since that one.
+    /// Evictions since that one, itself included: at least 1.
     pub age: u64,
 }
 
@@ -524,12 +532,16 @@ impl Index {
         Some(self.unlink(t, b, i, w, 0))
     }
 
-    /// Remove `key` only if it still maps to exactly `entry`.
+    /// Remove `key` only if it still maps to exactly `entry`. For an
+    /// eviction, `ghost` is a note (two bits) and the slot keeps a ghost
+    /// carrying it, until an insert of the same tag consumes it or an insert
+    /// into the bucket needs the slot.
     pub fn remove_if_same(
         &self,
         _w: &mut Writer,
         hash: u64,
         entry: &Entry,
+        ghost: Option<u8>,
         guard: &Guard,
     ) -> Option<Entry> {
         let t = self.load(guard);
@@ -537,29 +549,13 @@ impl Index {
         if (w & PTR_MASK) != entry.as_ptr() as u64 {
             return None;
         }
-        Some(self.unlink(t, b, i, w, 0))
-    }
-
-    /// [`remove_if_same`](Self::remove_if_same) for an eviction: the slot
-    /// keeps a ghost of the entry, carrying `note` (two bits), until an insert of the
-    /// same tag consumes it or an insert into the bucket needs the slot.
-    pub fn evict_if_same(
-        &self,
-        _w: &mut Writer,
-        hash: u64,
-        entry: &Entry,
-        note: u8,
-        guard: &Guard,
-    ) -> Option<Entry> {
-        let t = self.load(guard);
-        let (b, i, w) = t.find(hash, entry.key())?;
-        if (w & PTR_MASK) != entry.as_ptr() as u64 {
-            return None;
-        }
-        let seq = self.w.ghost_seq.load(Relaxed);
-        self.w.ghost_seq.store(seq.wrapping_add(1), Relaxed);
-        self.w.ghosts[(note & 1) as usize].fetch_add(1, Relaxed);
-        Some(self.unlink(t, b, i, w, ghost_word(tag_of(hash), seq, note)))
+        let left = ghost.map_or(0, |note| {
+            let seq = self.w.ghost_seq.load(Relaxed);
+            self.w.ghost_seq.store(seq.wrapping_add(1), Relaxed);
+            self.w.ghosts[(note & 1) as usize].fetch_add(1, Relaxed);
+            ghost_word(tag_of(hash), seq, note)
+        });
+        Some(self.unlink(t, b, i, w, left))
     }
 
     /// Ghosts in the table, by the low bit of their note.
@@ -595,7 +591,7 @@ impl Index {
                     let now = self.w.ghost_seq.load(Relaxed);
                     return Some(Ghost {
                         note: note_of(w),
-                        age: now.wrapping_sub(w >> SEQ_SHIFT) & SEQ_MASK,
+                        age: age_of(w, now),
                     });
                 }
             }
@@ -620,7 +616,7 @@ impl Index {
                 return Some(i);
             }
             if w & GHOST != 0 {
-                let age = now.wrapping_sub(w >> SEQ_SHIFT) & SEQ_MASK;
+                let age = age_of(w, now);
                 if oldest.is_none_or(|(_, a)| age > a) {
                     oldest = Some((i, age));
                 }
@@ -877,25 +873,30 @@ mod tests {
             .replaced()
             .unwrap();
         assert!(
-            idx.remove_if_same(&mut w, h(b"k"), &a2, &g).is_none(),
+            idx.remove_if_same(&mut w, h(b"k"), &a2, None, &g).is_none(),
             "stale handle must not remove"
         );
-        assert!(idx.remove_if_same(&mut w, h(b"k"), &b, &g).is_some());
+        assert!(idx.remove_if_same(&mut w, h(b"k"), &b, None, &g).is_some());
         drop(old);
         assert_eq!(idx.len(), 0);
     }
 
-    #[test]
-    fn concurrent_readers_never_miss_present_keys() {
+    /// Run `churn` on an index holding 200 `stable{i}` keys while four
+    /// threads read those keys over and over, each calling `also` after
+    /// every one. Returns the index once the readers have stopped.
+    fn with_readers(
+        also: fn(&Index, usize, &Guard),
+        churn: impl FnOnce(&Index, &mut Writer),
+    ) -> std::sync::Arc<Index> {
         use std::sync::Arc;
         let idx = Arc::new(Index::new());
-        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
         let mut w = Writer::new();
         {
             let g = epoch::pin();
             for i in 0..200 {
                 let k = format!("stable{i}");
-                idx.insert(&mut w, h(k.as_bytes()), e(&k, "v"), &g);
+                idx.insert(&mut w, h(k.as_bytes()), e(&k, "stable"), &g);
             }
         }
         let readers: Vec<_> = (0..4)
@@ -907,10 +908,9 @@ mod tests {
                         let g = epoch::pin();
                         for i in 0..200 {
                             let k = format!("stable{i}");
-                            assert!(
-                                idx.get(h(k.as_bytes()), k.as_bytes(), &g).is_some(),
-                                "lost {k}"
-                            );
+                            let got = idx.get(h(k.as_bytes()), k.as_bytes(), &g).expect("lost");
+                            assert_eq!(got.value(), b"stable");
+                            also(&idx, i, &g);
                             n += 1;
                         }
                     }
@@ -918,23 +918,34 @@ mod tests {
                 })
             })
             .collect();
-        for round in 0..20 {
-            let g = epoch::pin();
-            for i in 0..2000 {
-                let k = format!("churn{round}-{i}");
-                idx.insert(&mut w, h(k.as_bytes()), e(&k, "x"), &g);
-            }
-            for i in 0..2000 {
-                let k = format!("churn{round}-{i}");
-                if let Some(old) = idx.remove(&mut w, h(k.as_bytes()), k.as_bytes(), &g) {
-                    retire(old, &g);
-                }
-            }
-        }
+        churn(&idx, &mut w);
         stop.store(true, Relaxed);
         for r in readers {
             assert!(r.join().unwrap() > 0);
         }
+        idx
+    }
+
+    #[test]
+    fn concurrent_readers_never_miss_present_keys() {
+        with_readers(
+            |_, _, _| {},
+            |idx, w| {
+                for round in 0..20 {
+                    let g = epoch::pin();
+                    for i in 0..2000 {
+                        let k = format!("churn{round}-{i}");
+                        idx.insert(w, h(k.as_bytes()), e(&k, "x"), &g);
+                    }
+                    for i in 0..2000 {
+                        let k = format!("churn{round}-{i}");
+                        if let Some(old) = idx.remove(w, h(k.as_bytes()), k.as_bytes(), &g) {
+                            retire(old, &g);
+                        }
+                    }
+                }
+            },
+        );
     }
 
     #[test]
@@ -1036,7 +1047,7 @@ mod tests {
         assert!(idx.insert(&mut w, hash, a.clone(), &g).is_new());
         assert!(idx.get(hash, b"a", &g).is_some());
         assert!(idx.get(hash, b"b", &g).is_none());
-        assert!(idx.evict_if_same(&mut w, hash, &a, 1, &g).is_some());
+        assert!(idx.remove_if_same(&mut w, hash, &a, Some(1), &g).is_some());
         assert!(idx.get(hash, b"a", &g).is_none());
         assert!(matches!(
             idx.insert(&mut w, hash, a, &g),
@@ -1060,16 +1071,23 @@ mod tests {
             ));
             let stale = e(k, "v");
             assert!(
-                idx.evict_if_same(&mut w, hash, &stale, note, &g).is_none(),
+                idx.remove_if_same(&mut w, hash, &stale, Some(note), &g)
+                    .is_none(),
                 "another handle of the same key must not evict"
             );
-            assert!(idx.evict_if_same(&mut w, hash, &a, note, &g).is_some());
+            assert!(
+                idx.remove_if_same(&mut w, hash, &a, Some(note), &g)
+                    .is_some()
+            );
             assert_eq!(idx.len(), 0);
             assert_eq!(idx.ghosts()[(note & 1) as usize], 1);
             assert_eq!(count_ghosts(&idx, &g), idx.ghosts());
             assert!(idx.get(hash, k.as_bytes(), &g).is_none());
             assert!(idx.remove(&mut w, hash, k.as_bytes(), &g).is_none());
-            assert!(idx.evict_if_same(&mut w, hash, &a, note, &g).is_none());
+            assert!(
+                idx.remove_if_same(&mut w, hash, &a, Some(note), &g)
+                    .is_none()
+            );
             match idx.insert(&mut w, hash, a.clone(), &g) {
                 Inserted::New(got) => assert_eq!(got, Some(Ghost { note, age: 1 })),
                 _ => panic!("the key was not present"),
@@ -1105,7 +1123,8 @@ mod tests {
         }
         // Evict the first three, oldest first.
         for i in 0..3 {
-            let evicted = idx.evict_if_same(&mut w, keys[i].1, &handles[i], (i == 1) as u8, &g);
+            let evicted =
+                idx.remove_if_same(&mut w, keys[i].1, &handles[i], Some((i == 1) as u8), &g);
             assert!(evicted.is_some());
         }
         assert_eq!(idx.ghosts(), [2, 1]);
@@ -1154,7 +1173,7 @@ mod tests {
         }
         for (i, e) in handles.iter().enumerate().take(100) {
             assert!(
-                idx.evict_if_same(&mut w, e.hash(), e, (i % 2 == 0) as u8, &g)
+                idx.remove_if_same(&mut w, e.hash(), e, Some((i % 2 == 0) as u8), &g)
                     .is_some()
             );
         }
@@ -1180,7 +1199,7 @@ mod tests {
 
     /// Evictions and inserts at the load limit, where placements walk
     /// through buckets holding ghosts: no key is lost, no ghost is counted
-    /// that is not there, and a key told it came back really was evicted.
+    /// that is not there, and some of the keys that come back find theirs.
     #[test]
     fn eviction_churn_keeps_keys_and_ghost_counts() {
         let idx = Index::new();
@@ -1204,7 +1223,7 @@ mod tests {
             let (id, old) = &keys[i];
             let note = (seed >> 40) as u8 & 3;
             assert!(
-                idx.evict_if_same(&mut w, old.hash(), old, note, &g)
+                idx.remove_if_same(&mut w, old.hash(), old, Some(note), &g)
                     .is_some(),
                 "lost c{id}"
             );
@@ -1240,60 +1259,35 @@ mod tests {
     /// found, and whatever a lookup returns is the key that was asked for.
     #[test]
     fn concurrent_readers_never_see_ghosts() {
-        use std::sync::Arc;
-        let idx = Arc::new(Index::new());
-        let stop = Arc::new(AtomicBool::new(false));
-        let mut w = Writer::new();
-        {
-            let g = epoch::pin();
-            for i in 0..200 {
-                let k = format!("stable{i}");
-                idx.insert(&mut w, h(k.as_bytes()), e(&k, "stable"), &g);
-            }
-        }
-        let readers: Vec<_> = (0..4)
-            .map(|_| {
-                let (idx, stop) = (idx.clone(), stop.clone());
-                std::thread::spawn(move || {
-                    let mut n = 0u64;
-                    while !stop.load(Relaxed) {
-                        let g = epoch::pin();
-                        for i in 0..200 {
-                            let k = format!("stable{i}");
-                            let got = idx.get(h(k.as_bytes()), k.as_bytes(), &g).expect("lost");
-                            assert_eq!(got.value(), b"stable");
-                            let k = format!("churn{i}");
-                            if let Some(got) = idx.get(h(k.as_bytes()), k.as_bytes(), &g) {
-                                assert_eq!(got.key(), k.as_bytes());
-                                assert_eq!(got.value(), b"x");
-                            }
-                            n += 1;
+        let idx = with_readers(
+            |idx, i, g| {
+                let k = format!("churn{i}");
+                if let Some(got) = idx.get(h(k.as_bytes()), k.as_bytes(), g) {
+                    assert_eq!(got.key(), k.as_bytes());
+                    assert_eq!(got.value(), b"x");
+                }
+            },
+            |idx, w| {
+                for round in 0..2000 {
+                    let g = epoch::pin();
+                    let handles: Vec<Entry> =
+                        (0..200).map(|i| e(&format!("churn{i}"), "x")).collect();
+                    for e in &handles {
+                        match idx.insert(w, e.hash(), e.clone(), &g) {
+                            Inserted::New(_) => {}
+                            _ => panic!("every churn key was evicted last round"),
                         }
                     }
-                    n
-                })
-            })
-            .collect();
-        for round in 0..2000 {
-            let g = epoch::pin();
-            let handles: Vec<Entry> = (0..200).map(|i| e(&format!("churn{i}"), "x")).collect();
-            for e in &handles {
-                match idx.insert(&mut w, e.hash(), e.clone(), &g) {
-                    Inserted::New(_) => {}
-                    _ => panic!("every churn key was evicted last round"),
+                    for (i, e) in handles.iter().enumerate() {
+                        let note = ((i + round) % 4) as u8;
+                        let old = idx
+                            .remove_if_same(w, e.hash(), e, Some(note), &g)
+                            .expect("present");
+                        retire(old, &g);
+                    }
                 }
-            }
-            for (i, e) in handles.iter().enumerate() {
-                let old = idx
-                    .evict_if_same(&mut w, e.hash(), e, ((i + round) % 4) as u8, &g)
-                    .expect("present");
-                retire(old, &g);
-            }
-        }
-        stop.store(true, Relaxed);
-        for r in readers {
-            assert!(r.join().unwrap() > 0);
-        }
+            },
+        );
         let g = epoch::pin();
         assert_eq!(idx.len(), 200);
         assert_eq!(count_ghosts(&idx, &g), idx.ghosts());

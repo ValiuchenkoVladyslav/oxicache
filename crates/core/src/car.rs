@@ -99,11 +99,12 @@ const YOUTH: usize = 64;
 /// One-hit entries are worth moving to FREQUENT while at least one in this
 /// many is wanted again. Low, because the alternative for the others is
 /// only a FREQUENT slot held for one pass: measured, the workloads where
-/// it pays confirm 30-95 % of them and those where it does not under 1 %
+/// it pays confirm 31-96 % of them and those where it does not under 1 %
 /// (round 23).
 const ONCE_ODDS: u32 = 17;
-/// One-hit entries judged between two decisions. The tallies are halved at
-/// each, so a decision rests on about twice as many.
+/// The tally of one-hit entries at which a decision is taken. Each
+/// decision halves the tallies, so after the first there is one every half
+/// as many entries, resting on this many with the older ones counting less.
 const JUDGE_EVERY: u32 = 256;
 /// What makes a shard dry (see [`Queues::dry_return`]): under one hit to
 /// this many evictions from RECENT, over at least [`DRY_SPAN`] of them.
@@ -122,6 +123,18 @@ const YOUNG: u8 = 1;
 /// Moved to FREQUENT on one hit, and not seen at its tail since.
 const ONCE: u8 = 2;
 
+/// A ghost's note, two bits. The queue its entry left: the index counts
+/// ghosts by this one.
+const FROM_FREQUENT: u8 = 1;
+/// The entry left RECENT with one hit.
+const HIT_ONCE: u8 = 2;
+
+/// Queue an entry is in (`Header::lru`), also its index into `Queues::q`;
+/// `DEAD` once it left the index.
+const RECENT: u8 = 0;
+const FREQUENT: u8 = 1;
+const DEAD: u8 = 2;
+
 /// Evictions a ghost counts for, in a shard of `len` entries: three
 /// quarters as many. The index keeps ghosts for as long as it has slots to
 /// spare, which right after it doubles is longer than the shard takes to
@@ -132,17 +145,6 @@ const ONCE: u8 = 2;
 fn ghost_life(len: usize) -> u64 {
     (len - len / 4) as u64
 }
-
-/// What a ghost notes about its entry: the queue it left, and whether it
-/// left RECENT with one hit.
-const FROM_FREQUENT: u8 = 1;
-const HIT_ONCE: u8 = 2;
-
-/// Queue an entry is in (`Header::lru`), also its index into `Queues::q`;
-/// `DEAD` once it left the index.
-const RECENT: u8 = 0;
-const FREQUENT: u8 = 1;
-const DEAD: u8 = 2;
 
 /// An entry whose cost exceeds the byte budget of the shard it hashes to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -704,8 +706,9 @@ struct Queues {
     dead_bytes: usize,
     /// What leaving the queues released since the caller last took it.
     released: Retired,
-    /// Expired entries reclaimed since the shard last added them to its
-    /// stats.
+    /// Entries evicted, and expired entries reclaimed, since the shard last
+    /// added them to its stats.
+    evicted: u64,
     expired: u64,
     /// Where the crawler resumes: a queue and a sequence number in it
     /// (`popped` plus the position), so slots leaving the head do not move
@@ -787,17 +790,12 @@ impl Queues {
 
     /// Take a live entry just popped from its queue out of the cache: out
     /// of the index, its bytes off its queue's count, its slot released.
-    /// An eviction passes the queue it came from in `ghost`, which the
-    /// index keeps as its trace.
+    /// An eviction passes a note in `ghost`, which the index keeps with the
+    /// key's tag as its trace.
     #[inline]
     fn drop_popped(&mut self, e: Entry, ghost: Option<u8>, cx: &Cx) {
-        let handle = match ghost {
-            Some(note) => cx
-                .index
-                .evict_if_same(&mut self.w, e.hash(), &e, note, cx.guard),
-            None => cx.index.remove_if_same(&mut self.w, e.hash(), &e, cx.guard),
-        };
-        if let Some(h) = handle {
+        let index = cx.index;
+        if let Some(h) = index.remove_if_same(&mut self.w, e.hash(), &e, ghost, cx.guard) {
             retire(h, cx.guard);
         }
         self.bytes[e.lru().load(Relaxed) as usize] -= e.cost();
@@ -825,14 +823,14 @@ impl Queues {
         }
     }
 
-    /// Append `e`, already popped from its queue, to `to`.
-    fn relink(&mut self, e: Entry, to: u8) {
+    /// Append `e`, just popped from its queue, to FREQUENT.
+    fn promote(&mut self, e: Entry) {
         let cost = e.cost();
         let from = e.lru().load(Relaxed);
         self.bytes[from as usize] -= cost;
-        self.bytes[to as usize] += cost;
-        e.lru().store(to, Relaxed);
-        self.push(to, e);
+        self.bytes[FREQUENT as usize] += cost;
+        e.lru().store(FREQUENT, Relaxed);
+        self.push(FREQUENT, e);
     }
 
     /// Mark an entry removed from the index as dead and release its budget.
@@ -858,8 +856,9 @@ impl Queues {
     /// moves to the back of FREQUENT; the first tail that does not is
     /// evicted, leaving a ghost. In FREQUENT an entry starts each pass one
     /// hit short, so one more keeps it. Expired tails met on the way are
-    /// reclaimed first, and then count as the room made.
-    fn replace(&mut self, cx: &Cx) -> Room {
+    /// reclaimed first, and then count as the room made. Returns whether
+    /// anything was taken out.
+    fn replace(&mut self, cx: &Cx) -> bool {
         let expired = self.expired;
         let mut swept = 0;
         loop {
@@ -893,7 +892,7 @@ impl Queues {
                 swept += 1;
                 e.flags().store(HALF, Relaxed);
                 e.stage().store(if once { ONCE } else { 0 }, Relaxed);
-                self.relink(e, FREQUENT);
+                self.promote(e);
             } else {
                 let mut note = if lru == FREQUENT { FROM_FREQUENT } else { 0 };
                 if once {
@@ -907,18 +906,15 @@ impl Queues {
                     }
                 }
                 self.drop_popped(e, Some(note), cx);
-                return Room::Evicted;
+                self.evicted += 1;
+                return true;
             }
         }
-        if self.expired != expired {
-            Room::Expired
-        } else {
-            Room::None
-        }
+        self.expired != expired
     }
 
-    /// Tally the outcome of one-hit entries, and every [`JUDGE_EVERY`] of
-    /// them decide whether the next ones move to FREQUENT. Halving the
+    /// Tally the outcome of one-hit entries, and when [`JUDGE_EVERY`] are
+    /// on it decide whether the next ones move to FREQUENT. Halving the
     /// tallies then makes the score a moving one.
     fn judge(&mut self, seen: u32, wanted: u32) {
         self.once_seen += seen;
@@ -1006,15 +1002,6 @@ impl Queues {
             self.target = self.target.max(room).min(capacity);
         }
     }
-}
-
-/// What one [`Queues::replace`] did.
-enum Room {
-    /// Nothing left to take out.
-    None,
-    /// Expired entries were reclaimed; no live one was evicted.
-    Expired,
-    Evicted,
 }
 
 /// Per-shard operation counters, summed by [`Cache::stats`](super::Cache::stats).
@@ -1106,6 +1093,7 @@ impl Shard {
                 evictions_seen: 0,
                 dead_bytes: 0,
                 released: Retired::default(),
+                evicted: 0,
                 expired: 0,
                 crawl: (RECENT, 0),
             }),
@@ -1209,21 +1197,11 @@ impl Shard {
             // Colliding hashes filled both of the key's buckets; the index
             // pushed an unrelated entry out rather than grow. Evict it.
             Inserted::Displaced(old) => {
-                self.stats.evictions.fetch_add(1, Relaxed);
+                q.evicted += 1;
                 q.unlink(old, guard);
             }
         }
-        let mut evicted = 0;
-        while q.used() + cost > self.capacity {
-            match q.replace(&cx) {
-                Room::Evicted => evicted += 1,
-                Room::Expired => {}
-                Room::None => break,
-            }
-        }
-        if evicted > 0 {
-            self.stats.evictions.fetch_add(evicted, Relaxed);
-        }
+        while q.used() + cost > self.capacity && q.replace(&cx) {}
         entry.lru().store(to, Relaxed);
         q.bytes[to as usize] += cost;
         if to == RECENT {
@@ -1276,7 +1254,10 @@ impl Shard {
         };
         // No compaction here: a reader never pays for a queue walk; the
         // next write does it.
-        if let Some(h) = self.index.remove_if_same(&mut q.w, e.hash(), e, guard) {
+        if let Some(h) = self
+            .index
+            .remove_if_same(&mut q.w, e.hash(), e, None, guard)
+        {
             q.unlink(h, guard);
             q.expired += 1;
         }
@@ -1319,7 +1300,7 @@ impl Shard {
                 if !(e.live() && e.expired(ms)) {
                     continue;
                 }
-                if let Some(h) = self.index.remove_if_same(w, e.hash(), e, guard) {
+                if let Some(h) = self.index.remove_if_same(w, e.hash(), e, None, guard) {
                     q.unlink(h, guard);
                     c.expired += 1;
                 }
@@ -1333,10 +1314,14 @@ impl Shard {
         c
     }
 
-    /// What the last operation released, with its expirations added to the
-    /// stats on the way.
+    /// What the last operation released, with its evictions and
+    /// expirations added to the stats on the way.
     #[inline]
     fn take(&self, q: &mut Queues) -> Retired {
+        if q.evicted > 0 {
+            self.stats.evictions.fetch_add(q.evicted, Relaxed);
+            q.evicted = 0;
+        }
         if q.expired > 0 {
             self.stats.expired.fetch_add(q.expired, Relaxed);
             q.expired = 0;
@@ -1706,31 +1691,33 @@ mod tests {
         for i in 0..600 {
             set(&s, i, 100);
         }
-        assert_eq!([flags(535), flags(536)], [0, YOUNG]);
+        // The second oldest of the young entries.
+        let k = 600 - YOUTH + 1;
+        assert_eq!([flags(k - 2), flags(k - 1)], [0, YOUNG]);
         // Kill more than a quarter of the budget, which compacts: old
-        // entries ahead of key 537 and young ones behind it.
+        // entries ahead of key `k` and young ones behind it.
         for i in (560..600).chain(100..300) {
             assert!(del(&s, &key(i)));
         }
         set(&s, 9000, 100);
         assert_eq!(s.len(), 361);
-        assert_eq!(flags(537), YOUNG);
+        assert_eq!(flags(k), YOUNG);
         let (len, at) = {
             let q = s.q.lock();
             let recent = &q.q[RECENT as usize];
-            let at = recent.iter().position(|e| e.key() == key(537)).unwrap();
+            let at = recent.iter().position(|e| e.key() == key(k)).unwrap();
             (recent.len(), at)
         };
         assert!(len < 601 - 200, "compacted: {len} slots");
-        // Key 537 was 63 entries from the back and is nearer now.
+        // It was `YOUTH - 1` entries from the back and is nearer now.
         let left = at + YOUTH - len;
         assert!(left > 1, "{left}");
         for i in 0..left {
             set(&s, 1000 + i, 100);
-            assert_eq!(flags(537), YOUNG, "after {i} more writes");
+            assert_eq!(flags(k), YOUNG, "after {i} more writes");
         }
         set(&s, 2000, 100);
-        assert_eq!([flags(537), flags(538)], [0, YOUNG]);
+        assert_eq!([flags(k), flags(k + 1)], [0, YOUNG]);
     }
 
     /// Until there is evidence for them, entries hit once are evicted like
@@ -1856,12 +1843,10 @@ mod tests {
         assert_eq!(moved(38_000).count(), 0);
     }
 
-    /// Entries never hit leave from RECENT's tail in the order they came;
-    /// one hit twice moves to FREQUENT instead.
-    #[test]
-    fn tails_hit_twice_move_to_frequent() {
-        let cap = 100 * (cost_of(10, 100));
-        let s = shard(cap);
+    /// A shard of 100 entries, all new and in RECENT, then ten more
+    /// writes after key 0 was hit twice.
+    fn ten_past_full() -> Shard {
+        let s = shard(100 * cost_of(10, 100));
         for i in 0..100 {
             set(&s, i, 100);
         }
@@ -1871,29 +1856,18 @@ mod tests {
         for i in 100..110 {
             set(&s, i, 100);
         }
+        s
+    }
+
+    /// Entries never hit leave from RECENT's tail in the order they came;
+    /// one hit twice moves to FREQUENT instead.
+    #[test]
+    fn tails_hit_twice_move_to_frequent() {
+        let s = ten_past_full();
         assert_eq!(queue_of(&s, 0), Some(FREQUENT));
         assert_eq!(flags_of(&s, 0), HALF);
         assert!((1..11).all(|i| get(&s, &key(i)).is_none()));
         assert!((11..110).all(|i| get(&s, &key(i)).is_some()));
-    }
-
-    /// A key written again while the index still holds its ghost enters
-    /// FREQUENT; a key never seen enters RECENT.
-    #[test]
-    fn a_key_evicted_recently_returns_to_frequent() {
-        let cap = 100 * (cost_of(10, 100));
-        let s = shard(cap);
-        for i in 0..150 {
-            set(&s, i, 100);
-        }
-        assert!(get(&s, &key(0)).is_none(), "evicted");
-        assert_eq!(s.index.ghosts(), [50, 0]);
-        set(&s, 0, 100);
-        assert_eq!(queue_of(&s, 0), Some(FREQUENT));
-        assert_eq!(flags_of(&s, 0), HALF);
-        set(&s, 1000, 100);
-        assert_eq!(queue_of(&s, 1000), Some(RECENT));
-        assert_eq!(flags_of(&s, 1000), YOUNG);
     }
 
     /// A key that comes back after the shard has turned over is a new key,
@@ -1943,8 +1917,10 @@ mod tests {
         assert_eq!(queue_of(&s, 1), Some(RECENT));
     }
 
-    /// Ghost hits move RECENT's target: up for keys RECENT gave up too
-    /// early, down for keys FREQUENT did.
+    /// A key written again while the index still holds its ghost enters
+    /// FREQUENT, one hit short like an entry moved there, and moves
+    /// RECENT's target: up if RECENT gave it up too early, down if FREQUENT
+    /// did.
     #[test]
     fn ghost_hits_move_the_target() {
         let (n, cost) = (1000, cost_of(10, 100));
@@ -1963,6 +1939,7 @@ mod tests {
         }
         assert_eq!(target(), before + 20 * ADAPT * cost);
         assert!((0..20).all(|i| queue_of(&s, i) == Some(FREQUENT)));
+        assert!((0..20).all(|i| flags_of(&s, i) == HALF));
         // They sit unread in FREQUENT. With the target above what RECENT
         // holds, FREQUENT's tails go next; bring those back too.
         s.q.lock().target = cap;
@@ -1980,16 +1957,7 @@ mod tests {
     /// An overwrite keeps the entry's queue and its flags.
     #[test]
     fn an_overwrite_keeps_queue_and_flags() {
-        let cap = 100 * (cost_of(10, 100));
-        let s = shard(cap);
-        for i in 0..100 {
-            set(&s, i, 100);
-        }
-        hit(&s, 0);
-        hit(&s, 0);
-        for i in 100..110 {
-            set(&s, i, 100);
-        }
+        let s = ten_past_full();
         assert_eq!(queue_of(&s, 0), Some(FREQUENT));
         hit(&s, 0);
         set(&s, 0, 100);

@@ -1158,7 +1158,7 @@ marked in its ghost, and its key coming back is a point for; an entry moved to F
 one hit is flagged, and leaving FREQUENT hit or not is a point for or against. Tried and
 dropped on the way: a counter clamped to ±64 (a run of returns while FREQUENT was the queue
 being evicted from flipped it; `burst` at 400k came out 0.383-0.399 run to run; the tallies
-are now judged every 256 entries and halved), and moving one in 16 or 64 one-hit entries to
+are now judged when they hold 256 one-hit entries, and halved, so every 128 after the first), and moving one in 16 or 64 one-hit entries to
 FREQUENT as probes while not admitting them (costs the read-back traces their margin, or
 learns too slowly).
 
@@ -1206,7 +1206,7 @@ Not measured: memcached is not installed on this box, so the memcached columns i
 touch.
 
 Tests: the index's ghosts (left by evictions only, never seen by readers including
-concurrent ones, taken oldest first, counted exactly through a million-step churn at full
+concurrent ones, taken oldest first, counted exactly through 300,000 rounds of churn at full
 load, dropped by a doubling), and the policy rule by rule (`car.rs`).
 
 ## Round 24: a working set that turns over, and review fixes (2026-12-06)
