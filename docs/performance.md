@@ -1030,6 +1030,29 @@ CPU per request against the commit before (alternating rounds, medians): HTTP 8 
 12.34 → 12.12, 64 × 1 8.71 → 8.40, 8 × 16 1.39 → 1.41 µs: neutral, on a noisier box than the
 rounds above.
 
+Third review round, `h1.rs` only. No bug of consequence found. The review covered:
+- every byte split of pipelined, chunked and Expect requests;
+- the exact size limits;
+- linear CPU for 1-byte chunks and 1-byte segments;
+- 3000 mixed pipelined requests in the way a reverse proxy sends them;
+- Node, Bun, Python and curl clients.
+
+Fixed:
+- refusals of a HEAD request (400, 413, a malformed chunk) carried their body;
+- a stop that arrived while output was at the MAX_OUT cap went unseen until the buffered
+  requests ran out; now the next answer closes.
+
+Simplified: the flags the server sets itself (HTTP/1.0, HEAD, keep-alive) moved out of
+`Response` into a `Reply` value; one digit parser for decimal and hex; tests table-driven on
+exact response bytes (20 tests → 14, stricter).
+
+Not changed, measured: refusing a bare LF in the request head, for consistency with chunk
+lines and trailers. RFC 9112 allows a recipient to accept it, and hyper and nginx do. It
+would need a scan of every head. A short-circuiting scan cost 7 % of pipelined CPU per
+request (1.09 → 1.17 µs), a vectorized one 2 % (1.105 → 1.13 µs). Left out: the risk needs a
+proxy in front that keeps a bare LF inside a header value. Everything else in this round
+measured the same as the commit before (pipelined 1.10 → 1.09 µs).
+
 ## TCP front end: runtime check (2026-12-05)
 
 Is there a faster runtime or library for the framed TCP front end? There is no library

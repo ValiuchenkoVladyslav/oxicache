@@ -173,8 +173,8 @@ previous response), each read of a body and each write of responses; until a req
 authenticated, the TLS handshake and the first request are also held to the 30 s cap TCP
 applies to `AUTH`. Before closing, the server reads and drops what the client still sends for
 up to 5 s, so a client still sending a body it was refused gets the 401 or 413 rather than a
-reset. A 401 carries `WWW-Authenticate: Bearer` and a 405 `Allow`; a HEAD request gets the
-headers without the body.
+reset. A 401 carries `WWW-Authenticate: Bearer` and a 405 `Allow`; a HEAD request, refusals included, gets
+the headers without the body.
 
 Routing uses the path before the query; an absolute-form target (`http://host/path`) is routed
 by its path. HTTP/1.1 requests must carry exactly one `Host` (400 otherwise). `Expect: 100-continue` is
@@ -182,7 +182,8 @@ honoured on HTTP/1.1. A request body is framed by `Content-Length` or plain
 `Transfer-Encoding: chunked`; any other transfer coding is refused with 501, and a request with
 both, with conflicting lengths, or with control characters in a chunk line or trailer with
 400. An HTTP/1.0 request that uses chunked framing is answered and the connection closed.
-`Connection: close` wins over `keep-alive`. Heads are limited to 16 KiB and 100 headers (431).
+`Connection: close` wins over `keep-alive`. As RFC 9112 allows, a bare LF ends a line in the request head
+(as in hyper and nginx); in chunk lines and trailers it is refused. Heads are limited to 16 KiB and 100 headers (431).
 Responses carry no `Date` header.
 
 Request bodies over the limit are refused by the announced `Content-Length` before anything is

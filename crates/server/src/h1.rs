@@ -72,12 +72,6 @@ pub struct Response {
     pub close: bool,
     /// Extra header lines, each starting with `\r\n`.
     pub headers: &'static str,
-    /// Set by this module: an HTTP/1.0 request, which needs an explicit
-    /// `connection: keep-alive` to stay open.
-    http10: bool,
-    /// Set by this module: the answer to a HEAD request, sent without its
-    /// body.
-    head: bool,
 }
 
 impl Response {
@@ -87,8 +81,6 @@ impl Response {
             body: body.into(),
             close,
             headers: "",
-            http10: false,
-            head: false,
         }
     }
 
@@ -116,30 +108,40 @@ struct Chunks {
     left: Option<usize>,
 }
 
+/// What the request asks of its response's framing. The default, for a
+/// request refused as malformed, closes the connection.
+#[derive(Clone, Copy, Default)]
+struct Reply {
+    keep_alive: bool,
+    /// HTTP/1.0, which needs an explicit `connection: keep-alive` to stay
+    /// open.
+    http10: bool,
+    /// HEAD: the response goes without its body.
+    head: bool,
+}
+
 /// A request whose head is parsed and whose body is still arriving.
 struct Pending {
     ctx: u8,
     framing: Framing,
-    keep_alive: bool,
-    http10: bool,
-    head: bool,
+    reply: Reply,
     /// `Expect: 100-continue` not yet answered.
     expect_continue: bool,
 }
 
 /// Queue `res` on `out`: the head copied, the body by [`FrameWriter`]'s
 /// copy-or-reference rule.
-fn push(out: &mut FrameWriter, res: Response, keep_alive: bool) {
+fn push(out: &mut FrameWriter, res: Response, r: Reply) {
     out.put_slice(status_line(res.status));
     out.put_slice(itoa::Buffer::new().format(res.body.len()).as_bytes());
-    if !keep_alive {
+    if !r.keep_alive {
         out.put_slice(b"\r\nconnection: close");
-    } else if res.http10 {
+    } else if r.http10 {
         out.put_slice(b"\r\nconnection: keep-alive");
     }
     out.put_slice(res.headers.as_bytes());
     out.put_slice(b"\r\n\r\n");
-    if !res.head {
+    if !r.head {
         out.put_bytes(res.body);
     }
 }
@@ -170,29 +172,19 @@ fn too_large(claimed: Option<usize>, limit: usize) -> Response {
 }
 
 fn bad(status: u16, msg: &'static str) -> Response {
-    Response::new(status, Bytes::from_static(msg.as_bytes()), true)
+    Response::new(status, msg, true)
 }
 
-/// A non-empty run of ASCII digits; `str::parse` would also take a sign.
-fn parse_decimal(v: &[u8]) -> Option<usize> {
-    if v.is_empty() || !v.iter().all(u8::is_ascii_digit) {
+/// A non-empty run of digits in `radix`, `None` past `usize`; std's
+/// parsers would also take a sign.
+fn parse_digits(v: &[u8], radix: u32) -> Option<usize> {
+    if v.is_empty() {
         return None;
     }
-    std::str::from_utf8(v).ok()?.parse().ok()
-}
-
-fn parse_hex(v: &[u8]) -> Option<usize> {
-    // Leading zeros are valid (`1*HEXDIG`) and do not count toward the cap.
-    let zeros = v.iter().take_while(|&&c| c == b'0').count();
-    let v = if zeros == v.len() {
-        v.get(..1).unwrap_or_default()
-    } else {
-        &v[zeros..]
-    };
-    if v.is_empty() || v.len() > 15 || !v.iter().all(u8::is_ascii_hexdigit) {
-        return None;
-    }
-    usize::from_str_radix(std::str::from_utf8(v).ok()?, 16).ok()
+    v.iter().try_fold(0usize, |n, &c| {
+        let d = char::from(c).to_digit(radix)?;
+        n.checked_mul(radix as usize)?.checked_add(d as usize)
+    })
 }
 
 fn find_crlf(b: &[u8]) -> Option<usize> {
@@ -250,7 +242,8 @@ fn decode_chunked(buf: &mut BytesMut, c: &mut Chunks) -> Chunked {
                     Some(i) => line[..i].trim_ascii_end(),
                     None => line,
                 };
-                let size = parse_hex(digits).filter(|_| !has_ctl(line));
+                // Past 15 significant hex digits is malformed, not too large.
+                let size = parse_digits(digits, 16).filter(|&n| n < 1 << 60 && !has_ctl(line));
                 let Some(size) = size else {
                     return Chunked::Bad(bad(400, "malformed chunk size"));
                 };
@@ -258,24 +251,21 @@ fn decode_chunked(buf: &mut BytesMut, c: &mut Chunks) -> Chunked {
                     // The last chunk, then trailer lines up to an empty one;
                     // trailers are not read.
                     let mut at = eol + 2;
-                    loop {
-                        let Some(e) = find_crlf(&buf[at..]) else {
-                            if buf.len() > MAX_HEAD {
-                                return Chunked::Bad(bad(431, "trailers too large"));
-                            }
-                            return Chunked::Need;
-                        };
-                        let start = at;
+                    while let Some(e) = find_crlf(&buf[at..]) {
+                        let line = &buf[at..at + e];
                         at += e + 2;
-                        if e == 0 {
+                        if line.is_empty() {
                             buf.advance(at);
                             return Chunked::Done;
                         }
-                        let line = &buf[start..start + e];
                         if has_ctl(line) || !line.contains(&b':') {
                             return Chunked::Bad(bad(400, "malformed trailer"));
                         }
                     }
+                    if buf.len() > MAX_HEAD {
+                        return Chunked::Bad(bad(431, "trailers too large"));
+                    }
+                    return Chunked::Need;
                 }
                 if c.body.len().saturating_add(size) > c.limit {
                     return Chunked::Bad(too_large(None, c.limit));
@@ -290,26 +280,32 @@ fn decode_chunked(buf: &mut BytesMut, c: &mut Chunks) -> Chunked {
 enum Parsed {
     Need,
     Ready(Pending),
-    /// Answer without reading a body.
-    Answer(Response),
+    /// Refuse the request, closing the connection; `true` for HEAD.
+    Answer(Response, bool),
+    /// The application's answer from the head, without reading a body.
+    Respond(Response, Reply),
 }
 
 fn parse_head<A: App>(buf: &mut BytesMut, app: &A) -> Parsed {
     let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
     let mut req = httparse::Request::new(&mut headers);
-    let n = match req.parse(buf) {
+    let parsed = req.parse(buf);
+    // Refusals of a HEAD request go without their body too.
+    let head = req.method == Some("HEAD");
+    let refuse = |res| Parsed::Answer(res, head);
+    let n = match parsed {
         Ok(httparse::Status::Complete(n)) => n,
         Ok(httparse::Status::Partial) if buf.len() > MAX_HEAD => {
-            return Parsed::Answer(bad(431, "request head too large"));
+            return refuse(bad(431, "request head too large"));
         }
         Ok(httparse::Status::Partial) => return Parsed::Need,
         Err(httparse::Error::TooManyHeaders) => {
-            return Parsed::Answer(bad(431, "too many headers"));
+            return refuse(bad(431, "too many headers"));
         }
-        Err(_) => return Parsed::Answer(bad(400, "malformed request")),
+        Err(_) => return refuse(bad(400, "malformed request")),
     };
     if n > MAX_HEAD {
-        return Parsed::Answer(bad(431, "request head too large"));
+        return refuse(bad(431, "request head too large"));
     }
     let method = match req.method {
         Some("GET") => Method::Get,
@@ -326,10 +322,10 @@ fn parse_head<A: App>(buf: &mut BytesMut, app: &A) -> Parsed {
     for h in req.headers.iter() {
         let name = h.name;
         if name.eq_ignore_ascii_case("content-length") {
-            match (parse_decimal(h.value.trim_ascii()), length) {
-                (None, _) => return Parsed::Answer(bad(400, "malformed content-length")),
+            match (parse_digits(h.value.trim_ascii(), 10), length) {
+                (None, _) => return refuse(bad(400, "malformed content-length")),
                 (Some(v), Some(l)) if v != l => {
-                    return Parsed::Answer(bad(400, "conflicting content-length"));
+                    return refuse(bad(400, "conflicting content-length"));
                 }
                 (v, _) => length = v,
             }
@@ -337,7 +333,7 @@ fn parse_head<A: App>(buf: &mut BytesMut, app: &A) -> Parsed {
             // Only plain `chunked`, once: anything else would need decoding
             // this server does not do, and is a smuggling vector besides.
             if chunked || !h.value.trim_ascii().eq_ignore_ascii_case(b"chunked") {
-                return Parsed::Answer(bad(501, "unsupported transfer-encoding"));
+                return refuse(bad(501, "unsupported transfer-encoding"));
             }
             chunked = true;
         } else if name.eq_ignore_ascii_case("connection") {
@@ -349,7 +345,7 @@ fn parse_head<A: App>(buf: &mut BytesMut, app: &A) -> Parsed {
             authorization = Some(h.value);
         } else if name.eq_ignore_ascii_case("host") {
             if host {
-                return Parsed::Answer(bad(400, "duplicate host"));
+                return refuse(bad(400, "duplicate host"));
             }
             host = true;
         } else if name.eq_ignore_ascii_case("expect") {
@@ -358,17 +354,20 @@ fn parse_head<A: App>(buf: &mut BytesMut, app: &A) -> Parsed {
         }
     }
     if chunked && length.is_some() {
-        return Parsed::Answer(bad(400, "content-length with chunked"));
+        return refuse(bad(400, "content-length with chunked"));
     }
     if !http10 && !host {
-        return Parsed::Answer(bad(400, "missing host"));
+        return refuse(bad(400, "missing host"));
     }
     // `close` wins over `keep-alive`, in any order. HTTP/1.0 has no chunked
     // framing, so a 1.0 message that uses it is answered and the connection
     // closed (RFC 9112, section 6.1).
-    let keep_alive = !close && (!http10 || keep_alive_token && !chunked);
+    let mut reply = Reply {
+        keep_alive: !close && (!http10 || keep_alive_token && !chunked),
+        http10,
+        head,
+    };
     let path = route_path(req.path.unwrap_or("/"));
-    let head_only = req.method == Some("HEAD");
     let verdict = app.head(&Head {
         method,
         path,
@@ -379,15 +378,13 @@ fn parse_head<A: App>(buf: &mut BytesMut, app: &A) -> Parsed {
         Verdict::Body { limit, ctx } => (ctx, limit),
         // The body is not read, so the connection is kept only if there is
         // none to skip.
-        Verdict::Respond(mut res) => {
-            res.close |= !keep_alive || chunked || length.unwrap_or(0) != 0;
-            res.http10 = http10;
-            res.head = head_only;
-            return Parsed::Answer(res);
+        Verdict::Respond(res) => {
+            reply.keep_alive &= !chunked && length.unwrap_or(0) == 0;
+            return Parsed::Respond(res, reply);
         }
     };
     let framing = match length {
-        Some(l) if l > limit => return Parsed::Answer(too_large(Some(l), limit)),
+        Some(l) if l > limit => return refuse(too_large(Some(l), limit)),
         Some(l) => Framing::Length(l),
         None if chunked => Framing::Chunked(Chunks {
             body: BytesMut::new(),
@@ -399,9 +396,7 @@ fn parse_head<A: App>(buf: &mut BytesMut, app: &A) -> Parsed {
     Parsed::Ready(Pending {
         ctx,
         framing,
-        keep_alive,
-        http10,
-        head: head_only,
+        reply,
         expect_continue,
     })
 }
@@ -416,26 +411,24 @@ fn route_path(target: &str) -> &str {
     if t.starts_with('/') {
         return t;
     }
-    for scheme in ["http://", "https://"] {
-        if let Some(rest) = t
-            .get(..scheme.len())
-            .filter(|s| s.eq_ignore_ascii_case(scheme))
+    match t.split_once("://") {
+        Some((scheme, rest))
+            if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") =>
         {
-            let rest = &t[rest.len()..];
-            return rest.find('/').map_or("/", |i| &rest[i..]);
+            rest.find('/').map_or("/", |i| &rest[i..])
         }
+        _ => t,
     }
-    t
 }
 
-/// The response to the request at the head of `rbuf`, `close` set if the
-/// connection may not stay open after it; `None` until more input arrives.
+/// The response to the request at the head of `rbuf`, with what the request
+/// asks of it; `None` until more input arrives.
 fn next<A: App>(
     rbuf: &mut BytesMut,
     pending: &mut Option<Pending>,
     app: &A,
     out: &mut FrameWriter,
-) -> Option<Response> {
+) -> Option<(Response, Reply)> {
     let p = match pending {
         Some(p) => p,
         // Skips zeroing the header array when there is nothing to parse.
@@ -443,7 +436,16 @@ fn next<A: App>(
         None => match parse_head(rbuf, app) {
             Parsed::Need => return None,
             Parsed::Ready(p) => pending.insert(p),
-            Parsed::Answer(res) => return Some(res),
+            Parsed::Answer(res, head) => {
+                return Some((
+                    res,
+                    Reply {
+                        head,
+                        ..Reply::default()
+                    },
+                ));
+            }
+            Parsed::Respond(res, r) => return Some((res, r)),
         },
     };
     let res = match &mut p.framing {
@@ -459,20 +461,27 @@ fn next<A: App>(
         Framing::Chunked(c) => match decode_chunked(rbuf, c) {
             Chunked::Need => None,
             Chunked::Done => Some(app.handle(p.ctx, &c.body)),
-            Chunked::Bad(res) => return Some(res),
+            Chunked::Bad(res) => {
+                let head = p.reply.head;
+                return Some((
+                    res,
+                    Reply {
+                        head,
+                        ..Reply::default()
+                    },
+                ));
+            }
         },
     };
-    let Some(mut res) = res else {
+    let Some(res) = res else {
         if std::mem::take(&mut p.expect_continue) {
             out.put_slice(CONTINUE);
         }
         return None;
     };
-    res.close |= !p.keep_alive;
-    res.http10 = p.http10;
-    res.head = p.head;
+    let r = p.reply;
     *pending = None;
-    Some(res)
+    Some((res, r))
 }
 
 /// Serve one connection until the peer closes it, a response closes it, or
@@ -510,14 +519,14 @@ where
         // responses at a time.
         let (mut close, mut answered) = (false, false);
         while !close && out.len() < MAX_OUT {
-            let Some(res) = next(&mut rbuf, &mut pending, app, &mut out) else {
+            let Some((res, mut r)) = next(&mut rbuf, &mut pending, app, &mut out) else {
                 break;
             };
-            let keep_alive = !res.close && !stopping;
-            push(&mut out, res, keep_alive);
-            close = !keep_alive;
+            r.keep_alive &= !res.close && !stopping;
+            close = !r.keep_alive;
+            push(&mut out, res, r);
             answered = true;
-            if keep_alive {
+            if !close {
                 first = None;
             }
         }
@@ -546,7 +555,9 @@ where
             deadline = until(idle, first);
         }
         if full {
-            // More requests may be buffered: answer them before reading.
+            // More requests may be buffered: answer them before reading,
+            // but notice a stop, which only the read below would see.
+            stopping |= stop.has_changed().unwrap_or(true);
             continue;
         }
         if grown && pending.is_none() && rbuf.len() < READ_CHUNK {
@@ -653,24 +664,17 @@ mod tests {
         }
     }
 
-    fn start(
-        idle: Option<Duration>,
-    ) -> (
+    type Conn = (
         DuplexStream,
         watch::Sender<bool>,
         tokio::task::JoinHandle<()>,
-    ) {
+    );
+
+    fn start(idle: Option<Duration>) -> Conn {
         start_with(idle, Duration::from_secs(3600))
     }
 
-    fn start_with(
-        idle: Option<Duration>,
-        first: Duration,
-    ) -> (
-        DuplexStream,
-        watch::Sender<bool>,
-        tokio::task::JoinHandle<()>,
-    ) {
+    fn start_with(idle: Option<Duration>, first: Duration) -> Conn {
         let (client, server) = tokio::io::duplex(1 << 16);
         let (tx, rx) = watch::channel(false);
         let task = tokio::spawn(async move {
@@ -690,85 +694,196 @@ mod tests {
         String::from_utf8_lossy(&out).into_owned()
     }
 
-    #[tokio::test]
-    async fn pipelined_requests_are_answered_in_order() {
-        let out = exchange(
-            b"POST /a HTTP/1.1\r\nhost: h\r\ncontent-length: 1\r\n\r\nxPOST /bb HTTP/1.1\r\nhost: h\r\ncontent-length: 2\r\n\r\nyz",
-        )
-        .await;
-        assert_eq!(
-            out,
-            "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n\x02x\
-             HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\n\x03yz"
-        );
+    /// Read exactly `want` from `c`.
+    async fn expect(c: &mut DuplexStream, want: &[u8]) {
+        let mut buf = vec![0; want.len()];
+        c.read_exact(&mut buf).await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&buf), String::from_utf8_lossy(want));
     }
 
+    /// Requests sent at once, then the client's write side closed, and every
+    /// byte the server answers before it closes.
     #[tokio::test]
-    async fn chunked_body_with_extensions_and_trailers() {
-        let out = exchange(
-            b"POST /a HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n\
-              3;ext=1\r\nabc\r\n2\r\nde\r\n0\r\ntrailer: x\r\n\r\n",
-        )
-        .await;
-        assert_eq!(out, "HTTP/1.1 200 OK\r\ncontent-length: 6\r\n\r\n\x02abcde");
-    }
-
-    #[tokio::test]
-    async fn malformed_framing_is_refused_and_closes() {
-        for (req, status) in [
+    async fn requests_get_exactly_these_answers() {
+        const OK_1: &str = "HTTP/1.1 200 OK\r\ncontent-length: 1\r\n\r\n\x02";
+        const OK_1_CLOSE: &str =
+            "HTTP/1.1 200 OK\r\ncontent-length: 1\r\nconnection: close\r\n\r\n\x02";
+        const EARLY: &str = "HTTP/1.1 404 Not Found\r\ncontent-length: 5\r\n\r\nearly";
+        let cases: &[(&[u8], &str)] = &[
+            // Pipelined requests are answered in order.
             (
-                &b"POST /a HTTP/1.1\r\nhost: h\r\ncontent-length: +1\r\n\r\nx"[..],
-                "400",
+                b"POST /a HTTP/1.1\r\nhost: h\r\ncontent-length: 1\r\n\r\nx\
+                  POST /bb HTTP/1.1\r\nhost: h\r\ncontent-length: 2\r\n\r\nyz",
+                "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n\x02x\
+                 HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\n\x03yz",
+            ),
+            // Chunk extensions and trailers are skipped, zero-padded sizes
+            // accepted.
+            (
+                b"POST /a HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n\
+                  3;ext=1\r\nabc\r\n2\r\nde\r\n0\r\ntrailer: x\r\n\r\n",
+                "HTTP/1.1 200 OK\r\ncontent-length: 6\r\n\r\n\x02abcde",
+            ),
+            (
+                b"POST /a HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n\
+                  00000000000000002\r\nhi\r\n00000000000000000\r\n\r\n",
+                "HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\n\x02hi",
+            ),
+            // An answer from the head keeps the connection only without a
+            // body to skip; the route is the path of the target.
+            (
+                b"POST /early HTTP/1.1\r\nhost: h\r\n\r\nPOST /a HTTP/1.1\r\nhost: h\r\n\r\n",
+                &[EARLY, OK_1].concat(),
+            ),
+            (
+                b"POST /early HTTP/1.1\r\nhost: h\r\ncontent-length: 1\r\n\r\nx\
+                  POST /a HTTP/1.1\r\nhost: h\r\n\r\n",
+                "HTTP/1.1 404 Not Found\r\ncontent-length: 5\r\nconnection: close\r\n\r\nearly",
+            ),
+            (b"POST http://h:1/early?x=1 HTTP/1.1\r\nhost: h\r\n\r\n", EARLY),
+            // HEAD gets the length without the body, on every path.
+            (
+                b"HEAD /early HTTP/1.1\r\nhost: h\r\n\r\n",
+                "HTTP/1.1 404 Not Found\r\ncontent-length: 5\r\n\r\n",
+            ),
+            (
+                b"HEAD /a HTTP/1.1\r\nhost: h\r\n\r\n",
+                "HTTP/1.1 200 OK\r\ncontent-length: 1\r\n\r\n",
+            ),
+            // HTTP/1.0 closes by default...
+            (
+                b"POST /a HTTP/1.0\r\ncontent-length: 0\r\n\r\nPOST /a HTTP/1.0\r\n\r\n",
+                OK_1_CLOSE,
+            ),
+            // ...unless asked to keep alive, which is acknowledged (or a 1.0
+            // client would not reuse it); `close` on 1.1 closes.
+            (
+                b"POST /a HTTP/1.0\r\nconnection: keep-alive\r\n\r\n\
+                  POST /a HTTP/1.1\r\nhost: h\r\nconnection: close\r\n\r\n\
+                  POST /a HTTP/1.1\r\nhost: h\r\n\r\n",
+                &[
+                    "HTTP/1.1 200 OK\r\ncontent-length: 1\r\nconnection: keep-alive\r\n\r\n\x02",
+                    OK_1_CLOSE,
+                ]
+                .concat(),
+            ),
+            // `close` wins whatever the order.
+            (
+                b"POST /a HTTP/1.0\r\nconnection: close, keep-alive\r\n\r\nPOST /a HTTP/1.0\r\n\r\n",
+                OK_1_CLOSE,
+            ),
+            // HTTP/1.0 with chunked framing is answered, then closed.
+            (
+                b"POST /a HTTP/1.0\r\nconnection: keep-alive\r\ntransfer-encoding: chunked\r\n\r\n\
+                  0\r\n\r\nPOST /a HTTP/1.0\r\n\r\n",
+                OK_1_CLOSE,
+            ),
+            // No 100 Continue for HTTP/1.0.
+            (
+                b"POST /a HTTP/1.0\r\nexpect: 100-continue\r\ncontent-length: 1\r\n\r\nx",
+                "HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\n\x02x",
+            ),
+        ];
+        for (req, want) in cases {
+            assert_eq!(
+                exchange(req).await,
+                *want,
+                "{}",
+                String::from_utf8_lossy(req)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_requests_are_refused_and_close() {
+        let cases: &[(&[u8], &str)] = &[
+            (
+                b"POST /a HTTP/1.1\r\nhost: h\r\ncontent-length: +1\r\n\r\nx",
+                "400 Bad Request\r\ncontent-length: 24\r\nconnection: close\r\n\r\nmalformed content-length",
             ),
             (
                 b"POST /a HTTP/1.1\r\nhost: h\r\ncontent-length: 1\r\ncontent-length: 2\r\n\r\nxy",
-                "400",
+                "400 Bad Request\r\ncontent-length: 26\r\nconnection: close\r\n\r\nconflicting content-length",
             ),
             (
                 b"POST /a HTTP/1.1\r\nhost: h\r\ncontent-length: 1\r\ntransfer-encoding: chunked\r\n\r\n",
-                "400",
+                "400 Bad Request\r\ncontent-length: 27\r\nconnection: close\r\n\r\ncontent-length with chunked",
             ),
             (
                 b"POST /a HTTP/1.1\r\nhost: h\r\ntransfer-encoding: gzip, chunked\r\n\r\n",
-                "501",
+                "501 Not Implemented\r\ncontent-length: 29\r\nconnection: close\r\n\r\nunsupported transfer-encoding",
             ),
             (
                 b"POST /a HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n+3\r\nabc\r\n0\r\n\r\n",
-                "400",
+                "400 Bad Request\r\ncontent-length: 20\r\nconnection: close\r\n\r\nmalformed chunk size",
             ),
             (
                 b"POST /a HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n3\r\nabcXY",
-                "400",
+                "400 Bad Request\r\ncontent-length: 15\r\nconnection: close\r\n\r\nmalformed chunk",
             ),
-            (b"POST /a HTTP/1.1\r\nhost: h\r\ncontent-length: 65\r\n\r\n", "413"),
+            // Refusals of HEAD carry the length but not the body.
+            (
+                b"HEAD /a HTTP/1.1\r\n\r\n",
+                "400 Bad Request\r\ncontent-length: 12\r\nconnection: close\r\n\r\n",
+            ),
+            (
+                b"HEAD /a HTTP/1.1\r\nhost: h\r\ncontent-length: 65\r\n\r\n",
+                "413 Content Too Large\r\ncontent-length: 40\r\nconnection: close\r\n\r\n",
+            ),
+            (
+                b"HEAD /a HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n+3\r\n",
+                "400 Bad Request\r\ncontent-length: 20\r\nconnection: close\r\n\r\n",
+            ),
+            (
+                b"POST /a HTTP/1.1\r\nhost: h\r\ncontent-length: 65\r\n\r\n",
+                "413 Content Too Large\r\ncontent-length: 40\r\nconnection: close\r\n\r\n\
+                 frame body of 65 bytes exceeds the limit",
+            ),
             (
                 b"POST /a HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n41\r\n",
-                "413",
+                "413 Content Too Large\r\ncontent-length: 40\r\nconnection: close\r\n\r\n\
+                 frame body exceeds the limit of 64 bytes",
             ),
-            (b"NOT HTTP\r\n\r\n", "400"),
-            (b"POST /a HTTP/1.1\r\n\r\n", "400"),
+            (
+                b"NOT HTTP\r\n\r\n",
+                "400 Bad Request\r\ncontent-length: 17\r\nconnection: close\r\n\r\nmalformed request",
+            ),
+            (
+                b"POST /a HTTP/1.1\r\n\r\n",
+                "400 Bad Request\r\ncontent-length: 12\r\nconnection: close\r\n\r\nmissing host",
+            ),
+            (
+                b"POST /a HTTP/1.1\r\nhost: a\r\nhost: b\r\n\r\n",
+                "400 Bad Request\r\ncontent-length: 14\r\nconnection: close\r\n\r\nduplicate host",
+            ),
+            // 16 significant hex digits: malformed, not too large.
+            (
+                b"POST /a HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n01000000000000000\r\n",
+                "400 Bad Request\r\ncontent-length: 20\r\nconnection: close\r\n\r\nmalformed chunk size",
+            ),
+            // Bare LF in a chunk line or a trailer.
             (
                 b"POST /a HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n2;a\nX\r\nhi\r\n0\r\n\r\n",
-                "400",
+                "400 Bad Request\r\ncontent-length: 20\r\nconnection: close\r\n\r\nmalformed chunk size",
             ),
             (
                 b"POST /a HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n0\r\nfoo\nGET /x HTTP/1.1\r\n\r\n",
-                "400",
+                "400 Bad Request\r\ncontent-length: 17\r\nconnection: close\r\n\r\nmalformed trailer",
             ),
             (
                 b"POST /a HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n0\r\nno colon\r\n\r\n",
-                "400",
+                "400 Bad Request\r\ncontent-length: 17\r\nconnection: close\r\n\r\nmalformed trailer",
             ),
-        ] {
-            let out = exchange(req).await;
-            assert!(
-                out.starts_with(&format!("HTTP/1.1 {status} "))
-                    && out.contains("connection: close"),
-                "{}: {out}",
+        ];
+        for (req, want) in cases {
+            // Nothing after the one response.
+            let want = format!("HTTP/1.1 {want}");
+            assert_eq!(
+                exchange(req).await,
+                want,
+                "{}",
                 String::from_utf8_lossy(req)
             );
-            // Nothing after the one response.
-            assert_eq!(out.matches("HTTP/1.1").count(), 1, "{out}");
         }
     }
 
@@ -780,19 +895,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn early_answer_keeps_the_connection_only_without_a_body() {
-        let out =
-            exchange(b"POST /early HTTP/1.1\r\nhost: h\r\n\r\nPOST /a HTTP/1.1\r\nhost: h\r\n\r\n")
-                .await;
-        assert_eq!(out.matches("HTTP/1.1").count(), 2, "{out}");
-        let out =
-            exchange(b"POST /early HTTP/1.1\r\nhost: h\r\ncontent-length: 1\r\n\r\nxPOST /a HTTP/1.1\r\nhost: h\r\n\r\n")
-                .await;
-        assert_eq!(out.matches("HTTP/1.1").count(), 1, "{out}");
-        assert!(out.contains("connection: close"));
-    }
-
-    #[tokio::test]
     async fn expect_continue_is_answered_before_the_body() {
         let (mut c, _tx, _task) = start(None);
         c.write_all(
@@ -800,20 +902,13 @@ mod tests {
         )
         .await
         .unwrap();
-        let mut buf = vec![0; CONTINUE.len()];
-        c.read_exact(&mut buf).await.unwrap();
-        assert_eq!(buf, CONTINUE);
+        expect(&mut c, CONTINUE).await;
         c.write_all(b"hi").await.unwrap();
-        let want = b"HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\n\x02hi";
-        let mut buf = vec![0; want.len()];
-        c.read_exact(&mut buf).await.unwrap();
-        assert_eq!(&buf[..], want);
-    }
-
-    #[tokio::test]
-    async fn query_and_absolute_form_are_routed_by_path() {
-        let out = exchange(b"POST http://h:1/early?x=1 HTTP/1.1\r\nhost: h\r\n\r\n").await;
-        assert!(out.starts_with("HTTP/1.1 404 "), "{out}");
+        expect(
+            &mut c,
+            b"HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\n\x02hi",
+        )
+        .await;
     }
 
     #[tokio::test(start_paused = true)]
@@ -858,54 +953,11 @@ mod tests {
             ("http://h?x=/set", "/"),
             ("HTTPS://h:1/early?x", "/early"),
             ("http://h", "/"),
+            ("ftp://h/get", "ftp://h/get"),
             ("*", "*"),
         ] {
             assert_eq!(route_path(target), path, "{target}");
         }
-    }
-
-    #[tokio::test]
-    async fn keep_alive_follows_version_and_connection_header() {
-        // HTTP/1.0 closes by default...
-        let out =
-            exchange(b"POST /a HTTP/1.0\r\ncontent-length: 0\r\n\r\nPOST /a HTTP/1.0\r\n\r\n")
-                .await;
-        assert_eq!(out.matches("HTTP/1.1 200").count(), 1);
-        assert!(out.contains("connection: close"));
-        // ...unless asked to keep alive, which is acknowledged (or a 1.0
-        // client would not reuse it); `close` on 1.1 closes.
-        let out = exchange(
-            b"POST /a HTTP/1.0\r\nconnection: keep-alive\r\n\r\n\
-              POST /a HTTP/1.1\r\nhost: h\r\nconnection: close\r\n\r\nPOST /a HTTP/1.1\r\nhost: h\r\n\r\n",
-        )
-        .await;
-        assert_eq!(out.matches("HTTP/1.1 200").count(), 2, "{out}");
-        assert!(out.contains("connection: keep-alive"), "{out}");
-        // `close` wins whatever the order.
-        let out = exchange(
-            b"POST /a HTTP/1.0\r\nconnection: close, keep-alive\r\n\r\nPOST /a HTTP/1.0\r\n\r\n",
-        )
-        .await;
-        assert_eq!(out.matches("HTTP/1.1 200").count(), 1, "{out}");
-        // HTTP/1.0 with chunked framing is answered, then closed.
-        let out = exchange(
-            b"POST /a HTTP/1.0\r\nconnection: keep-alive\r\ntransfer-encoding: chunked\r\n\r\n0\r\n\r\n\
-              POST /a HTTP/1.0\r\n\r\n",
-        )
-        .await;
-        assert_eq!(out.matches("HTTP/1.1 200").count(), 1, "{out}");
-        assert!(out.contains("connection: close"), "{out}");
-        // No 100 Continue for HTTP/1.0.
-        let out =
-            exchange(b"POST /a HTTP/1.0\r\nexpect: 100-continue\r\ncontent-length: 1\r\n\r\nx")
-                .await;
-        assert!(!out.contains("100 Continue"), "{out}");
-    }
-
-    #[tokio::test]
-    async fn head_gets_the_length_without_the_body() {
-        let out = exchange(b"HEAD /early HTTP/1.1\r\nhost: h\r\n\r\n").await;
-        assert_eq!(out, "HTTP/1.1 404 Not Found\r\ncontent-length: 5\r\n\r\n");
     }
 
     #[tokio::test]
@@ -971,24 +1023,6 @@ mod tests {
         assert!(!task.is_finished());
     }
 
-    #[tokio::test]
-    async fn duplicate_host_is_refused_and_zero_padded_chunk_sizes_are_not() {
-        let out = exchange(b"POST /a HTTP/1.1\r\nhost: a\r\nhost: b\r\n\r\n").await;
-        assert!(out.starts_with("HTTP/1.1 400 "), "{out}");
-        let out = exchange(
-            b"POST /a HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n\
-              00000000000000002\r\nhi\r\n00000000000000000\r\n\r\n",
-        )
-        .await;
-        assert_eq!(out, "HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\n\x02hi");
-    }
-
-    #[tokio::test]
-    async fn head_skips_a_handled_body_too() {
-        let out = exchange(b"HEAD /a HTTP/1.1\r\nhost: h\r\n\r\n").await;
-        assert_eq!(out, "HTTP/1.1 200 OK\r\ncontent-length: 1\r\n\r\n");
-    }
-
     #[tokio::test(start_paused = true)]
     async fn an_authenticated_body_is_not_held_to_the_first_deadline() {
         let (mut c, _tx, _task) =
@@ -998,10 +1032,11 @@ mod tests {
             .unwrap();
         tokio::time::sleep(Duration::from_secs(60)).await;
         c.write_all(b"i").await.unwrap();
-        let want = b"HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\n\x02hi";
-        let mut buf = vec![0; want.len()];
-        c.read_exact(&mut buf).await.unwrap();
-        assert_eq!(&buf[..], want);
+        expect(
+            &mut c,
+            b"HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\n\x02hi",
+        )
+        .await;
     }
 
     #[tokio::test(start_paused = true)]
@@ -1020,9 +1055,37 @@ mod tests {
         c.write_all(b"POST /a HTTP/1.1\r\nhost: h\r\n\r\n")
             .await
             .unwrap();
-        let want = b"HTTP/1.1 200 OK\r\ncontent-length: 1\r\n\r\n\x02";
-        let mut buf = vec![0; want.len()];
-        c.read_exact(&mut buf).await.unwrap();
-        assert_eq!(&buf[..], want);
+        expect(&mut c, b"HTTP/1.1 200 OK\r\ncontent-length: 1\r\n\r\n\x02").await;
+    }
+
+    #[tokio::test]
+    async fn stop_is_seen_while_output_is_full() {
+        // The first flush blocks (the client is not reading yet), so the
+        // rest is answered from the buffer without another read.
+        let (mut c, tx, task) = start(None);
+        let mut req = b"POST /big HTTP/1.1\r\nhost: h\r\n\r\n".repeat(4);
+        req.extend_from_slice(b"POST /a HTTP/1.1\r\nhost: h\r\n\r\n");
+        c.write_all(&req).await.unwrap();
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        tx.send(true).unwrap();
+        let mut out = Vec::new();
+        c.read_to_end(&mut out).await.unwrap();
+        task.await.unwrap();
+        // Answered up to the stop, the last with `connection: close`; the
+        // rest were never processed, so the client may retry them.
+        let out = String::from_utf8_lossy(&out);
+        let answered = out.matches("HTTP/1.1 200").count();
+        assert!(
+            answered < 5,
+            "the stop was not seen until the buffer ran out"
+        );
+        let last = out.rfind("HTTP/1.1 200").unwrap();
+        assert!(
+            out[last..].contains("connection: close"),
+            "the last answer closes"
+        );
+        assert_eq!(out.matches("connection: close").count(), 1);
     }
 }
