@@ -557,10 +557,7 @@ impl Index {
 
     /// Ghosts in the table, by the low bit of their note.
     pub fn ghosts(&self) -> [usize; 2] {
-        [
-            self.w.ghosts[0].load(Relaxed),
-            self.w.ghosts[1].load(Relaxed),
-        ]
+        self.w.ghosts.each_ref().map(|n| n.load(Relaxed))
     }
 
     /// Take the slot's entry out, leaving `left` there (0 or a ghost).
