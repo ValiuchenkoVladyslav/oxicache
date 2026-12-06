@@ -37,12 +37,11 @@
 //! - A working set of new keys read in a cycle is the one thing ghosts can
 //!   be too short-lived for: with RECENT small, every key is evicted long
 //!   before its turn comes round, and comes back after more evictions than
-//!   a ghost counts for or, in a full index, lasts. So while RECENT is
-//!   evicting keys nobody read, the shard remembers two of them by hash.
-//!   When both come back from the same distance and the shard has had
-//!   hardly a hit meanwhile, RECENT is given room for the cycle
-//!   ([`Queues::dry_return`]). A scan, whose keys do not come back, and a
-//!   cycle beside keys that are still being read, change nothing.
+//!   a ghost counts for or, in a full index, lasts. So the shard remembers
+//!   a few of the keys RECENT evicts, by hash. When several in a row come
+//!   back from the same distance, RECENT is given room for the cycle
+//!   ([`Queues::witness_return`]). A scan, whose keys do not come back,
+//!   changes nothing, and neither does a cycle too long to fit.
 //!
 //! Reads never take the mutex: they hit the index and set a hit flag with
 //! a relaxed store. Every queue is a plain FIFO; all moves happen at the
@@ -106,10 +105,15 @@ const ONCE_ODDS: u32 = 17;
 /// decision halves the tallies, so after the first there is one every half
 /// as many entries, resting on this many with the older ones counting less.
 const JUDGE_EVERY: u32 = 256;
-/// What makes a shard dry (see [`Queues::dry_return`]): under one hit to
-/// this many evictions from RECENT, over at least [`DRY_SPAN`] of them.
-const DRY_ODDS: u64 = 2;
-const DRY_SPAN: u64 = 64;
+/// Keys evicted from RECENT that the shard remembers at a time (see
+/// [`Queues::witness_return`]), and how many must come back from the same
+/// distance, one after the other, before that distance is taken for the
+/// length of a cycle. One return says no more than a ghost hit does.
+const WITNESSES: usize = 4;
+const CYCLE_RETURNS: u32 = 3;
+/// Evictions from RECENT between one witness and the next, so that they
+/// are not keys that were written together and will be again.
+const WITNESS_GAP: u64 = 64;
 
 /// `Header::flags`, the hits readers record. Hit at least twice (see
 /// [`Entry::touch`]); cleared under the mutex.
@@ -681,22 +685,21 @@ struct Queues {
     /// Those that were wanted again: written again while their ghost
     /// lasted, or hit again in FREQUENT.
     once_wanted: u32,
-    /// Entries RECENT has evicted, and the count when it last gave up one
-    /// that had been hit: since then it has been fed keys nobody read, as
-    /// by a scan.
+    /// Entries RECENT has evicted.
     recent_evictions: u64,
-    unhit_since: u64,
-    /// Two keys evicted during such a run, by hash, with the count at
-    /// their eviction, so that one written again tells how long a cycle
-    /// the keys come round in (see [`dry_return`](Self::dry_return)); and
-    /// the count at which the older is replaced.
-    witness: [(u64, u64); 2],
+    /// Keys among them that are remembered, by hash, each with the count
+    /// at its eviction (0 for none), so that one written again tells how
+    /// many evictions it was gone for (see
+    /// [`witness_return`](Self::witness_return)); and the count at which
+    /// the next is taken.
+    witness: [(u64, u64); WITNESSES],
     witness_at: u64,
-    /// The last witness that came back: how many evictions it had been
-    /// gone, and the two counts the shard is dry by.
-    dry_age: u64,
-    hits_seen: u64,
-    evictions_seen: u64,
+    /// How many evictions the last witness to come back had been gone
+    /// for, and how many in a row have come back from that distance.
+    cycle_age: u64,
+    cycle_returns: u32,
+    /// Entries at the back of RECENT that may still be young.
+    young: usize,
     /// Bytes held by dead entries still sitting in a queue.
     dead_bytes: usize,
     /// What leaving the queues released since the caller last took it.
@@ -798,24 +801,26 @@ impl Queues {
         self.released += Retired::one(&e);
     }
 
-    /// Before a push to RECENT: the entry whose youth the new one ends is
-    /// young no longer. Youth lasts [`YOUTH`] writes, or a quarter of
-    /// RECENT's length (one write at least) if that is less. That shorter
-    /// mark moves with the length, and when the queue shrinks it jumps over
-    /// entries, so there the ones before it grow up too, as far as the
-    /// first that already has. Compaction only brings entries closer to the
-    /// back, so none passes either mark unseen.
+    /// Before a push to RECENT: the entries whose youth the new one ends
+    /// are young no longer. Youth lasts [`YOUTH`] writes, or a quarter of
+    /// RECENT's length (one write at least) if that is less, so the young
+    /// are the last so many entries of the queue. That is one entry fewer
+    /// with each push while the queue is long; when a short queue shrinks,
+    /// all those the shorter youth no longer covers grow up at once.
+    /// Compaction only brings entries closer to the back, so none is
+    /// passed over.
     #[inline]
-    fn age(&self) {
+    fn age(&mut self) {
         let recent = &self.q[RECENT as usize];
         let len = recent.len();
         let youth = YOUTH.min((len / 4).max(1));
-        let Some(mut i) = len.checked_sub(youth) else {
-            return;
-        };
-        while recent.get(i).is_some_and(Entry::grow_up) && youth < YOUTH && i > 0 {
-            i -= 1;
+        // After the push `youth` entries are young, the new one included.
+        for i in len.saturating_sub(self.young)..(len + 1).saturating_sub(youth) {
+            if let Some(e) = recent.get(i) {
+                e.grow_up();
+            }
         }
+        self.young = youth;
     }
 
     /// Append `e`, just popped from its queue, to FREQUENT.
@@ -879,10 +884,6 @@ impl Queues {
                 self.judge(1, twice as u32);
             }
             let once = queue == RECENT && !twice && f & HALF != 0;
-            if queue == RECENT && (twice || once) {
-                self.unhit_since = self.recent_evictions;
-                self.witness_at = self.recent_evictions + DRY_SPAN;
-            }
             if swept < SWEEP_MAX && (twice || (once && self.admit_once)) {
                 swept += 1;
                 e.flags().store(HALF, Relaxed);
@@ -936,60 +937,55 @@ impl Queues {
         }
     }
 
-    /// Remember the key RECENT is evicting as a witness, in place of the
-    /// older one. The first is taken [`DRY_SPAN`] evictions into a run of
-    /// unread keys and the second as many later; after that each is
+    /// Remember the key RECENT is evicting as a witness, in the slot of
+    /// the one evicted longest ago (a free slot counts as that). Slots
+    /// fill [`WITNESS_GAP`] evictions apart; after that a witness is
     /// replaced once it has been gone for `len` evictions, the shard's
     /// entries, which is longer than a cycle that fits.
     #[cold]
     fn take_witness(&mut self, hash: u64, len: u64) {
         let now = self.recent_evictions;
-        let old = (self.witness[0].1 > self.witness[1].1) as usize;
-        self.witness[old] = (hash, now);
-        let other = self.witness[old ^ 1].1;
-        self.witness_at = if other > self.unhit_since {
-            other + len.max(DRY_SPAN)
-        } else {
-            now + DRY_SPAN
-        };
+        let at = |w: &(u64, u64)| w.1;
+        *self.witness.iter_mut().min_by_key(|w| at(w)).unwrap() = (hash, now);
+        let oldest = self.witness.iter().map(at).min().unwrap();
+        self.witness_at = (now + WITNESS_GAP).max(if oldest == 0 { 0 } else { oldest + len });
     }
 
-    /// The witness in slot `i` was written again: a key evicted while
-    /// RECENT was being fed keys nobody read has come back, and how many
-    /// evictions that took, with the entries RECENT held it for, is the
-    /// length of its cycle. If the witness before it came back from the same
-    /// distance, and between the two the shard had hardly a hit (`hits` is
-    /// its count), the new keys are a working set read in a cycle, what
-    /// FREQUENT holds is no longer wanted, and RECENT is too small to keep
-    /// a key until its turn comes round: give RECENT room for the cycle,
-    /// unless that is longer than the shard's `len` entries.
+    /// The witness in slot `i` was written again: a key RECENT evicted has
+    /// come back, and the evictions that took, with the entries RECENT
+    /// held it for, are the length of its cycle if it is in one. When
+    /// [`CYCLE_RETURNS`] witnesses in a row have come back from the same
+    /// distance, the keys RECENT is evicting are a working set read in a
+    /// cycle, and RECENT is too small to keep a key until its turn comes
+    /// round: give RECENT room for the cycle, unless that is more than the
+    /// shard's `len` entries, which no target can make fit.
     ///
     /// Ghost hits get there too while the index has ghosts to spare. When
     /// it is full, a cycle that nearly fills the shard is several times
     /// longer than a ghost lasts, hardly a key comes back recognised, and
     /// [`ADAPT`] entries for each of those take tens of rounds.
+    ///
+    /// Whatever FREQUENT holds that is still being read stays there: an
+    /// entry hit since its last pass is not the one evicted to make the
+    /// room, and one evicted all the same moves the target back as its
+    /// ghost is hit.
     #[cold]
-    fn dry_return(&mut self, i: usize, cost: usize, capacity: usize, len: usize, hits: u64) {
+    fn witness_return(&mut self, i: usize, cost: usize, capacity: usize, len: usize) {
         let (_, at) = std::mem::take(&mut self.witness[i]);
-        // Its slot is free: the next key evicted takes it.
-        self.witness_at = self.recent_evictions;
         let now = self.recent_evictions;
+        // Its slot is free: the next key evicted takes it.
+        self.witness_at = now;
         let age = now - at;
         let recent = self.q[RECENT as usize].len() as u64;
-        if at <= self.unhit_since || age + recent > len as u64 {
+        if at == 0 || age + recent > len as u64 {
             return;
         }
-        let same = age.abs_diff(self.dry_age) <= age / 32;
-        let span = now - self.evictions_seen;
-        if same && span < DRY_SPAN {
-            // Too few evictions since the last one to call them dry.
-            return;
+        if age.abs_diff(self.cycle_age) > age / 32 {
+            self.cycle_returns = 0;
         }
-        let dry = hits.wrapping_sub(self.hits_seen).saturating_mul(DRY_ODDS) <= span;
-        self.dry_age = age;
-        self.hits_seen = hits;
-        self.evictions_seen = now;
-        if same && dry {
+        self.cycle_age = age;
+        self.cycle_returns += 1;
+        if self.cycle_returns >= CYCLE_RETURNS {
             // Room for the whole cycle and a little over, taking this
             // entry's cost for every key's.
             let cycle = usize::try_from(age + recent).unwrap_or(usize::MAX);
@@ -1080,12 +1076,11 @@ impl Shard {
                 once_seen: 0,
                 once_wanted: 0,
                 recent_evictions: 0,
-                unhit_since: 0,
-                witness: [(0, 0); 2],
-                witness_at: DRY_SPAN,
-                dry_age: 0,
-                hits_seen: 0,
-                evictions_seen: 0,
+                witness: [(0, 0); WITNESSES],
+                witness_at: WITNESS_GAP,
+                cycle_age: 0,
+                cycle_returns: 0,
+                young: 0,
                 dead_bytes: 0,
                 released: Retired::default(),
                 evicted: 0,
@@ -1177,8 +1172,7 @@ impl Shard {
                     );
                 }
                 if let Some(i) = q.witness.iter().position(|w| w.0 == hash) {
-                    let hits = self.stats.get_hits.load(Relaxed);
-                    q.dry_return(i, cost, self.capacity, len, hits);
+                    q.witness_return(i, cost, self.capacity, len);
                 }
             }
             // An overwrite is the same object with a new value: it keeps
@@ -1675,6 +1669,32 @@ mod tests {
         assert!(new.iter().all(|&i| flags_of(&s, i) == YOUNG), "{left:?}");
     }
 
+    /// An overwrite puts an entry that has grown up behind young ones. When
+    /// the queue then shrinks, the young ahead of it grow up all the same.
+    #[test]
+    fn the_young_grow_up_past_an_overwritten_entry() {
+        let small = cost_of(10, 100);
+        let s = shard(44 * small);
+        for i in 0..40 {
+            set(&s, i, 100);
+        }
+        set(&s, 0, 100);
+        assert_eq!(flags_of(&s, 0), 0, "as it was");
+        set(&s, 40, 100);
+        set(&s, 41, 100);
+        // One large value takes the room of most of the queue.
+        let large = key(900);
+        let g = epoch::pin();
+        s.set(&large, &vec![0u8; 30 * small], h(&large), 0, || 1, &g);
+        set(&s, 901, 100);
+        let q = s.q.lock();
+        let recent = &q.q[RECENT as usize];
+        let old = recent.len() - YOUTH.min(recent.len() / 4);
+        let young = |e: &&Entry| e.live() && state(e) & YOUNG != 0;
+        assert_eq!(recent.iter().take(old).filter(young).count(), 0);
+        assert!(recent.iter().skip(old).filter(young).count() > 0);
+    }
+
     /// Compaction closes the gaps dead entries left, which can only bring
     /// a young entry nearer the back of its queue: its youth gets longer,
     /// never skipped.
@@ -1898,18 +1918,54 @@ mod tests {
     }
 
     /// Deleted and expired entries leave no ghost: they were not evicted.
+    /// That holds for an expired entry whoever reclaims it: the crawler, a
+    /// reader, or a write that finds it at a queue's tail.
     #[test]
     fn only_evictions_leave_ghosts() {
         let s = shard(1 << 20);
         set(&s, 0, 100);
         set_ttl(&s, 1, 100, 10, 1);
+        set_ttl(&s, 2, 100, 10, 1);
         assert!(del(&s, &key(0)));
-        assert_eq!(s.crawl(16, 20, &epoch::pin()).expired, 1);
+        assert_eq!(s.crawl(1, 20, &epoch::pin()).expired, 0, "key 0, dead");
+        assert_eq!(s.crawl(1, 20, &epoch::pin()).expired, 1);
+        let g = epoch::pin();
+        let e = s.get(h(&key(2)), &key(2), &g).unwrap();
+        assert_eq!(s.reclaim(&e, &g).small, 1);
         assert_eq!(s.index.ghosts(), [0, 0]);
-        set(&s, 0, 100);
-        set(&s, 1, 100);
-        assert_eq!(queue_of(&s, 0), Some(RECENT));
-        assert_eq!(queue_of(&s, 1), Some(RECENT));
+        for i in 0..3 {
+            set(&s, i, 100);
+            assert_eq!(queue_of(&s, i), Some(RECENT));
+        }
+
+        let s = shard(10 * cost_of(10, 100));
+        set_ttl(&s, 0, 100, 10, 1);
+        for i in 1..10 {
+            set(&s, i, 100);
+        }
+        set_ttl(&s, 10, 100, 0, 20);
+        assert_eq!(s.stats.expired.load(Relaxed), 1);
+        assert_eq!(s.stats.evictions.load(Relaxed), 0);
+        assert_eq!(s.index.ghosts(), [0, 0]);
+    }
+
+    /// Reclaiming an expired tail is not always room enough: the write
+    /// goes on to evict until its entry fits.
+    #[test]
+    fn a_write_makes_room_beyond_the_expired_tails() {
+        let cost = cost_of(10, 100);
+        let s = shard(10 * cost);
+        set_ttl(&s, 0, 100, 10, 1);
+        for i in 1..10 {
+            set(&s, i, 100);
+        }
+        let large = key(99);
+        let g = epoch::pin();
+        s.set(&large, &vec![0u8; 3 * cost], h(&large), 0, || 20, &g);
+        assert!(s.used_bytes() <= 10 * cost, "{}", s.used_bytes());
+        assert_eq!(s.stats.expired.load(Relaxed), 1);
+        assert!(s.stats.evictions.load(Relaxed) >= 2);
+        assert!(get(&s, &large).is_some());
     }
 
     /// A key written again while the index still holds its ghost enters
@@ -1990,6 +2046,34 @@ mod tests {
         assert_eq!(still, n - YOUTH - SWEEP_MAX - 1);
     }
 
+    /// A one-hit entry evicted because the sweep reached its bound while
+    /// one-hit entries were being moved on is tallied like any other: its
+    /// key coming back could otherwise count as wanted without the entry
+    /// having counted as seen.
+    #[test]
+    fn a_one_hit_entry_evicted_at_the_sweep_bound_is_tallied() {
+        let n = SWEEP_MAX + 2 * YOUTH;
+        let s = shard(n * cost_of(10, 100));
+        for i in 0..n {
+            set(&s, i, 100);
+        }
+        for i in 0..=SWEEP_MAX {
+            hit(&s, i);
+        }
+        {
+            let mut q = s.q.lock();
+            // Evict from RECENT whatever it holds, and move one-hit tails on.
+            q.target = 0;
+            q.admit_once = true;
+            assert_eq!((q.once_seen, q.once_wanted), (0, 0));
+        }
+        set(&s, n, 100);
+        assert!(get(&s, &key(SWEEP_MAX)).is_none(), "evicted, with its hit");
+        let q = s.q.lock();
+        assert_eq!(q.q[FREQUENT as usize].len(), SWEEP_MAX);
+        assert_eq!((q.once_seen, q.once_wanted), (1, 0));
+    }
+
     /// A working set that slides through the key space, in a shard twice
     /// its size: nothing in the window is evicted, so every key misses once
     /// and never again. (A fixed small RECENT fails this: new keys are read
@@ -2053,8 +2137,8 @@ mod tests {
     /// The case ghosts cannot settle: a new working set, read in a cycle
     /// longer than a ghost counts for, in a shard whose RECENT is a sliver.
     /// Every key would be evicted before its turn came round again, for
-    /// ever. Two witnesses coming back from the same distance, with nothing
-    /// hit in between, give RECENT the room.
+    /// ever. Witnesses coming back from the same distance give RECENT the
+    /// room: for the cycle, and not for the whole shard.
     #[test]
     fn a_cycle_that_fits_is_kept_once_it_shows() {
         let n = 2000;
@@ -2064,9 +2148,69 @@ mod tests {
         let hits: Vec<usize> = (0..5)
             .map(|_| (0..cycle).filter(|&k| access(&s, k)).count())
             .collect();
-        assert_eq!(hits[..2], [0, 0], "{hits:?}");
-        assert_eq!(hits[4], cycle, "{hits:?}");
+        assert_eq!(hits[0], 0, "{hits:?}");
+        assert!(hits[1] < cycle / 2, "not on the first return: {hits:?}");
+        assert_eq!(hits[3..], [cycle, cycle], "{hits:?}");
         assert!((0..cycle).all(|k| queue_of(&s, k).is_some()));
+        let room = s.q.lock().target / cost_of(10, 100);
+        assert!((cycle..=cycle + cycle / 32 + 2).contains(&room), "{room}");
+    }
+
+    /// Witnesses are taken [`WITNESS_GAP`] evictions apart until every slot
+    /// holds one, and after that one is replaced when it has been gone for
+    /// as many evictions as the shard has entries (one more here, counting
+    /// the entry being written).
+    #[test]
+    fn witnesses_are_taken_apart_and_kept_for_one_turn_of_the_shard() {
+        let n = 1000;
+        let s = shard(n * cost_of(10, 100));
+        let mut next = 0;
+        let mut after = |evictions: u64| {
+            while s.q.lock().recent_evictions < evictions {
+                set(&s, next, 100);
+                next += 1;
+            }
+            let mut at = s.q.lock().witness.map(|w| w.1);
+            at.sort();
+            at
+        };
+        let (gap, turn) = (WITNESS_GAP, n as u64 + 1);
+        assert_eq!(after(3 * gap), [0, gap, 2 * gap, 3 * gap]);
+        assert_eq!(after(4 * gap), [gap, 2 * gap, 3 * gap, 4 * gap]);
+        assert_eq!(after(gap + turn - 1), [gap, 2 * gap, 3 * gap, 4 * gap]);
+        assert_eq!(after(gap + turn), [2 * gap, 3 * gap, 4 * gap, gap + turn]);
+        assert_eq!(after(2 * gap + turn - 1)[3], gap + turn);
+        assert_eq!(after(2 * gap + turn)[2..], [gap + turn, 2 * gap + turn]);
+    }
+
+    /// One key coming back says no more than a ghost hit does: it takes
+    /// [`CYCLE_RETURNS`] in a row from the same distance, give or take a
+    /// thirty-second, and one from another distance starts the count
+    /// again. A witness gone for longer than the shard could hold says
+    /// nothing either way.
+    #[test]
+    fn a_cycle_takes_witnesses_in_a_row_from_one_distance() {
+        let (n, cost) = (1000, cost_of(10, 100));
+        let s = shard(n * cost);
+        let mut q = s.q.lock();
+        q.target = 0;
+        let mut back = |age: u64| {
+            q.recent_evictions += 5000;
+            q.witness[1] = (7, q.recent_evictions - age);
+            q.witness_return(1, cost, n * cost, n);
+            assert_eq!(q.witness[1], (0, 0));
+            q.target / cost
+        };
+        assert_eq!([back(900), back(900)], [0, 0]);
+        assert_eq!(back(900), 900 + 900 / 32 + 1);
+        assert_eq!([back(600), back(1001), back(600)], [929, 929, 929]);
+        assert_eq!([back(400), back(410), back(399)], [929, 929, 929]);
+        assert_eq!([back(960), back(940)], [929, 929]);
+        assert_eq!(back(969), 969 + 969 / 32 + 1);
+        assert_eq!(back(999), 1000, "no more than the shard");
+        // A slot that holds no witness has nothing to say.
+        q.witness_return(0, cost, n * cost, n);
+        assert_eq!(q.cycle_age, 999);
     }
 
     /// Keys that never come back are a scan, however long: FREQUENT keeps
@@ -2083,26 +2227,45 @@ mod tests {
         assert!(kept.count() > n * 9 / 10);
     }
 
-    /// A cycle in a shard whose other keys are being read is left to the
-    /// ghosts: what FREQUENT holds is wanted, and the witnesses say
-    /// nothing against that.
+    /// A cycle is kept whatever else the shard is doing, as long as both
+    /// fit: beside old keys that are still being read, which stay where
+    /// they are, and when some of its own keys are read back after their
+    /// write, as a request does that checks what it stored.
     #[test]
-    fn a_cycle_in_a_busy_shard_is_left_alone() {
+    fn a_cycle_is_kept_in_a_busy_shard() {
         let n = 2000;
-        let s = after_a_skewed_phase(n);
         let cycle = n * 9 / 10;
-        for _ in 0..5 {
+        let s = after_a_skewed_phase(n);
+        let mut hits = 0;
+        for round in 0..5 {
+            hits = 0;
             for k in 0..cycle {
-                assert!(!access(&s, k));
-                assert!(access(&s, 10_000 + k % 100));
+                hits += access(&s, k) as usize;
+                assert!(access(&s, 10_000 + k % 100), "round {round}");
             }
         }
-        assert_eq!(s.q.lock().target, 0);
+        assert_eq!(hits, cycle);
         assert!((0..100).all(|i| queue_of(&s, 10_000 + i) == Some(FREQUENT)));
+
+        let s = after_a_skewed_phase(n);
+        assert!(!s.q.lock().admit_once);
+        for _ in 0..5 {
+            hits = 0;
+            for k in 0..cycle {
+                let found = access(&s, k);
+                hits += found as usize;
+                if !found && k % 4 == 0 {
+                    assert!(hit(&s, k));
+                }
+            }
+        }
+        assert_eq!(hits, cycle);
     }
 
     /// A cycle longer than the shard holds cannot be kept, so RECENT is
-    /// not grown for it.
+    /// not grown for it: neither when its keys are gone for longer than a
+    /// witness is remembered, nor when RECENT is large enough that they
+    /// come back sooner than that.
     #[test]
     fn a_cycle_that_cannot_fit_is_left_alone() {
         let n = 2000;
@@ -2113,6 +2276,18 @@ mod tests {
             }
         }
         assert_eq!(s.q.lock().target, 0);
+
+        let s = after_a_skewed_phase(n);
+        let half = n / 2 * cost_of(10, 100);
+        s.q.lock().target = half;
+        // Each key is gone for 1700 evictions: more than a ghost counts
+        // for, fewer than a witness is remembered for.
+        for _ in 0..5 {
+            for k in 0..n * 135 / 100 {
+                assert!(!access(&s, k));
+            }
+        }
+        assert_eq!(s.q.lock().target, half);
     }
 
     #[test]
