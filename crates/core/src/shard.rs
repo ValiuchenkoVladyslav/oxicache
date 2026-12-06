@@ -6,42 +6,23 @@
 //! between recency and frequency, on CLOCK queues, so a hit only sets a
 //! bit. On top of it, how much a first hit is worth is learned.
 //!
-//! - A new key enters RECENT; hits set flags on the entry and nothing else.
-//!   When room is needed a tail (the next entry to leave a queue) that was
-//!   hit moves to the back of FREQUENT and one that was not is evicted. The
-//!   tail comes from RECENT while RECENT holds its target share of the
-//!   bytes or more, else from FREQUENT.
-//! - An eviction leaves a ghost in the index: the key's tag and a note, in
-//!   the slot the entry had, at no memory cost (see
-//!   [`table`](super::table)). A key written again while its ghost lasts,
-//!   and before the shard has turned over ([`ghost_life`]), has shown
-//!   reuse, so it enters FREQUENT, and the queue that evicted it was too
-//!   small: a ghost from RECENT raises RECENT's target, one from FREQUENT
-//!   lowers it. That is how the split follows the workload: one-off keys
-//!   leave through a small RECENT without disturbing FREQUENT, and a
-//!   working set that slides gets a RECENT large enough to hold new keys
-//!   until they are read again.
-//! - Two hits always count: the entry moves to FREQUENT. Hits in the first
-//!   [`YOUTH`] writes after the entry's own (fewer in a short queue) count
-//!   as one between them, so a key read back by the request that wrote it
-//!   has one hit however often that happens.
-//! - One hit counts when it has been paying off. In some workloads a key
-//!   read once is likely to be read again; in others (a value written,
-//!   read back, done; a job produced and consumed) it never is, and moving
-//!   those to FREQUENT fills it with dead entries. The shard keeps score:
-//!   an entry evicted from RECENT with one hit is noted in its ghost, and
-//!   its key coming back is a point for; an entry moved to FREQUENT on one
-//!   hit carries a flag, and leaving FREQUENT hit again or not is a point
-//!   for or against. One-hit entries move to FREQUENT while at least one
-//!   in [`ONCE_ODDS`] proves wanted, and are evicted otherwise.
-//! - A working set of new keys read in a cycle is the one thing ghosts can
-//!   be too short-lived for: with RECENT small, every key is evicted long
-//!   before its turn comes round, and comes back after more evictions than
-//!   a ghost counts for or, in a full index, lasts. So the shard remembers
-//!   a few of the keys RECENT evicts, by hash. When several in a row come
-//!   back from the same distance, RECENT is given room for the cycle
-//!   ([`Queues::witness_return`]). A scan, whose keys do not come back,
-//!   changes nothing, and neither does a cycle too long to fit.
+//! - A new key enters RECENT. When room is needed a tail (the next entry to
+//!   leave a queue) that was hit moves to the back of FREQUENT and one that
+//!   was not is evicted. The tail comes from RECENT while RECENT holds its
+//!   target share of the bytes or more, else from FREQUENT.
+//! - An eviction leaves a ghost in the index (see [`table`](super::table)).
+//!   A key written again while its ghost lasts ([`ghost_life`]) enters
+//!   FREQUENT and moves the target: a ghost from RECENT raises it, one from
+//!   FREQUENT lowers it.
+//! - Two hits move an entry to FREQUENT. Hits in the first [`YOUTH`] writes
+//!   after the entry's own count as one between them, so a key read back
+//!   by the request that wrote it has one hit however often that happens.
+//! - One hit moves it while that has been paying off: the shard tallies
+//!   what became of one-hit entries, and admits them while at least one in
+//!   [`ONCE_ODDS`] proves wanted ([`Queues::judge`]).
+//! - A working set of new keys read in a cycle longer than a ghost lasts is
+//!   found by remembering a few of the keys RECENT evicts, by hash
+//!   ([`Queues::witness_return`]).
 //!
 //! Reads never take the mutex: they hit the index and set a hit flag with
 //! a relaxed store. Every queue is a plain FIFO; all moves happen at the
@@ -86,29 +67,25 @@ const START_PCT: usize = 50;
 const ADAPT: usize = 4;
 /// Referenced tails one replacement moves on before it evicts the next tail
 /// whatever its bit says, which bounds the mutex hold of the write that
-/// follows a long run of reads. Steady sweeps are a handful of entries.
+/// follows a long run of reads.
 const SWEEP_MAX: usize = 256;
 
 /// Writes into RECENT for which a new entry stays young, or a quarter of
-/// RECENT's length if that is less (in a shard of a few large values, 64
-/// writes would be an entry's whole stay). Short on purpose: it has to
-/// cover a request reading back its own write, not a key that is popular
-/// from birth, and the entry it ends on must still be in the CPU cache.
+/// RECENT's length if that is less. Short on purpose: it has to cover a
+/// request reading back its own write, not a key that is popular from
+/// birth, and the entry it ends on must still be in the CPU cache.
 const YOUTH: usize = 64;
-/// One-hit entries are worth moving to FREQUENT while at least one in this
-/// many is wanted again. Low, because the alternative for the others is
-/// only a FREQUENT slot held for one pass: measured, the workloads where
-/// it pays confirm 31-96 % of them and those where it does not under 1 %
-/// (round 23).
+/// One-hit entries move to FREQUENT while at least one in this many is
+/// wanted again. Low, because the others only hold a FREQUENT slot for one
+/// pass (round 23).
 const ONCE_ODDS: u32 = 17;
-/// The tally of one-hit entries at which a decision is taken. Each
-/// decision halves the tallies, so after the first there is one every half
-/// as many entries, resting on this many with the older ones counting less.
+/// The tally of one-hit entries at which a decision is taken; each
+/// decision halves the tallies.
 const JUDGE_AT: u32 = 256;
 /// Keys evicted from RECENT that the shard remembers at a time (see
 /// [`Queues::witness_return`]), and how many must come back from the same
 /// distance, one after the other, before that distance is taken for the
-/// length of a cycle. One return says no more than a ghost hit does.
+/// length of a cycle.
 const WITNESSES: usize = 4;
 const CYCLE_RETURNS: u32 = 3;
 /// Evictions from RECENT between one witness and the next, so that they
@@ -143,11 +120,9 @@ const FREQUENT: u8 = 1;
 const DEAD: u8 = 2;
 
 /// Evictions a ghost counts for, in a shard of `len` entries: three
-/// quarters as many. The index keeps ghosts for as long as it has slots to
-/// spare, which right after it doubles is longer than the shard takes to
-/// turn over; a key that old coming back says nothing the cache can use,
-/// and a scan that repeats would be mistaken for a working set. (ARC keeps
-/// as many ghosts as entries; a little under that measured safer.)
+/// quarters as many. The index can keep a ghost for longer than the shard
+/// takes to turn over, and a key that old coming back says nothing the
+/// cache can use: a scan that repeats would be mistaken for a working set.
 #[inline]
 fn ghost_life(len: usize) -> u64 {
     (len - len / 4) as u64
@@ -594,7 +569,6 @@ impl Fifo {
         self.len
     }
 
-    /// The `i`-th entry from the front.
     #[inline]
     fn get(&self, i: usize) -> Option<&Entry> {
         if i >= self.len {
@@ -691,13 +665,10 @@ struct Queues {
     /// Those that were wanted again: written again while their ghost
     /// lasted, or hit again in FREQUENT.
     once_wanted: u32,
-    /// Entries RECENT has evicted.
     recent_evictions: u64,
-    /// Keys among them that are remembered, by hash, each with the count
-    /// at its eviction (0 for none), so that one written again tells how
-    /// many evictions it was gone for (see
-    /// [`witness_return`](Self::witness_return)); and the count at which
-    /// the next is taken.
+    /// Keys RECENT evicted that are remembered, by hash, each with
+    /// `recent_evictions` at its eviction (0 for none); and the count at
+    /// which the next is taken.
     witness: [(u64, u64); WITNESSES],
     witness_at: u64,
     /// How many evictions the last witness to come back had been gone
@@ -816,11 +787,8 @@ impl Queues {
     /// Before a push to RECENT: the entries whose youth the new one ends
     /// are young no longer. Youth lasts [`YOUTH`] writes, or a quarter of
     /// RECENT's length (one write at least) if that is less, so the young
-    /// are the last so many entries of the queue. That is one entry fewer
-    /// with each push while the queue is long; when a short queue shrinks,
-    /// all those the shorter youth no longer covers grow up at once.
-    /// Compaction only brings entries closer to the back, so none is
-    /// passed over.
+    /// are the last so many entries of the queue. Compaction only brings
+    /// entries closer to the back, so none is passed over.
     #[inline]
     fn end_youth(&mut self) {
         let recent = &self.fifo[RECENT as usize];
@@ -913,10 +881,9 @@ impl Queues {
     /// on it decide whether the next ones move to FREQUENT. Halving the
     /// tallies then makes the score a moving one.
     ///
-    /// The score leans against in one case: an entry moved to a FREQUENT
-    /// that is empty is the next to leave it, and counts as unwanted with
-    /// no time to be hit. Measured (round 25), leaving those out changes
-    /// the decision less often and the miss ratio by 0.0003 at most.
+    /// The score leans against in one case: an entry moved to an empty
+    /// FREQUENT is the next to leave it, with no time to be hit. Leaving
+    /// those out moves the miss ratio by 0.0003 at most (round 25).
     fn judge(&mut self, seen: u32, wanted: u32) {
         self.once_seen += seen;
         self.once_wanted += wanted;
@@ -964,15 +931,8 @@ impl Queues {
     /// round: give RECENT room for the cycle, unless that is more than the
     /// shard's `len` entries, which no target can make fit.
     ///
-    /// Ghost hits get there too while the index has ghosts to spare. When
-    /// it is full, a cycle that nearly fills the shard is several times
-    /// longer than a ghost lasts, hardly a key comes back recognised, and
-    /// [`ADAPT`] entries for each of those take tens of rounds.
-    ///
-    /// Whatever FREQUENT holds that is still being read stays there: an
-    /// entry hit since its last pass is not the one evicted to make the
-    /// room, and one evicted all the same moves the target back as its
-    /// ghost is hit.
+    /// Ghost hits cannot do this in a full index, where a cycle that
+    /// nearly fills the shard is several times longer than a ghost lasts.
     #[cold]
     fn witness_return(&mut self, i: usize, cost: usize, len: usize) {
         let (_, at) = std::mem::take(&mut self.witness[i]);
@@ -1591,8 +1551,6 @@ mod tests {
         assert!((3..YOUTH + 2).all(|i| flags(i) == 0));
     }
 
-    /// In a RECENT shorter than four times `YOUTH`, youth is a quarter of
-    /// its length, and one write at least.
     #[test]
     fn youth_is_a_quarter_of_a_short_queue() {
         let s = Shard::new(1 << 20);
@@ -1792,7 +1750,6 @@ mod tests {
     fn one_hit_admission_is_earned() {
         let s = Shard::new(2000 * cost_of(10, 100));
         let mut written = Vec::new();
-        // 3000 keys in a cycle.
         for k in 0..3000 {
             write_then_read(&s, &mut written, k);
         }
@@ -1980,7 +1937,6 @@ mod tests {
         assert!(s.used_bytes() <= cap);
     }
 
-    /// An overwrite keeps the entry's queue and its flags.
     #[test]
     fn an_overwrite_keeps_queue_and_flags() {
         let s = ten_past_full();

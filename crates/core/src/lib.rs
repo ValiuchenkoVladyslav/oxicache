@@ -56,18 +56,12 @@ const SPREAD: u64 = 0x9E37_79B9_7F4A_7C15;
 
 /// The hash the shards and their indexes work with, made from the hasher's.
 ///
-/// rapidhash's fast flavour stops one step short of mixing: for a short key
-/// it returns the two halves of a single 64x64 product, xored. Keys that
-/// share a prefix and count upwards move one factor a little and leave the
-/// other alone, and under about one set of secrets in a hundred the top
-/// bits of the result then favour some shards (one of sixteen was given
-/// twice its share), while under one in eight the low bits crowd some
-/// buckets. Keys under eight bytes that differ in length can share the
-/// whole hash. Adding the length and folding one more product, by a
-/// constant, makes every bit that comes out depend on every bit that went
-/// in, for four instructions. What that gives is chance, no better: the
-/// keys of a shard are as even as a coin makes them. Measured in
-/// `docs/performance.md`, round 26.
+/// rapidhash's fast flavour does no finishing mix. For keys that share a
+/// prefix and count upwards its output can favour some shards and crowd
+/// some buckets, depending on the secrets the process drew, and keys under
+/// eight bytes that differ in length can share the whole hash. Adding the
+/// length and folding one more product makes every bit that comes out
+/// depend on every bit that went in (`docs/performance.md`, round 26).
 #[inline]
 fn spread(hash: u64, len: usize) -> u64 {
     let wide = u128::from(hash.wrapping_add(len as u64)) * u128::from(SPREAD);
