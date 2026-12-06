@@ -4,6 +4,7 @@
 //! There is no replication and no data failover: a key that moves to
 //! another server is cold there.
 
+use std::cell::OnceCell;
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -85,8 +86,13 @@ fn deadline(health: u64) -> u64 {
 }
 
 impl Node {
-    fn is_up(&self, now: u64) -> bool {
-        deadline(self.health.load(Relaxed)) <= now
+    /// Whether the server is in the ring, reading the clock only if it
+    /// has a drop-out deadline at all: a healthy server's is 0, which no
+    /// reading is below.
+    #[inline]
+    fn is_up(&self, now: impl FnOnce() -> u64) -> bool {
+        let d = deadline(self.health.load(Relaxed));
+        d == 0 || d <= now()
     }
 
     /// The server answered, whatever it answered: it is up, and whatever
@@ -168,8 +174,10 @@ impl Inner {
         self.epoch.elapsed().as_millis() as u64
     }
 
-    /// Which server owns `key` right now.
-    fn index(&self, key: &[u8], now: u64) -> usize {
+    /// Which server owns `key` right now. `now` is called only when a
+    /// server in the way has been dropped, so routing over healthy servers
+    /// never reads the clock.
+    fn index(&self, key: &[u8], now: &impl Fn() -> u64) -> usize {
         if self.nodes.len() == 1 {
             return 0;
         }
@@ -177,7 +185,7 @@ impl Inner {
     }
 
     fn pick(&self, key: &[u8]) -> &Node {
-        &self.nodes[self.index(key, self.now())]
+        &self.nodes[self.index(key, &|| self.now())]
     }
 
     /// Feed one call's outcome to the failure policy.
@@ -342,7 +350,7 @@ impl Cluster {
         self.inner
             .nodes
             .iter()
-            .filter(|n| n.is_up(now))
+            .filter(|n| n.is_up(|| now))
             .map(|n| n.addr)
             .collect()
     }
@@ -423,24 +431,32 @@ impl Cluster {
         }
         let inner = &self.inner;
         let body = batch.enc.finish();
-        let now = inner.now();
         // Where every item goes, before anything is re-encoded: a batch
         // whose keys all land on one server is sent exactly as it was built.
-        let mut route: Vec<u32> = Vec::with_capacity(n);
-        let mut split = false;
-        for (op, item) in wire::frames(&body)? {
-            let key = match Op::from_u8(op) {
-                Some(Op::Set) => wire::set_body(item)?.0,
-                Some(Op::SetEx) => wire::set_ex_body(item)?.1,
-                // GET and DEL carry the key alone; a `Batch` builds no
-                // other item, and anything else routes by its whole body
-                // so that the server it lands on answers it.
-                _ => item,
-            };
-            let at = inner.index(key, now) as u32;
-            split |= route.first().is_some_and(|&first| first != at);
-            route.push(at);
-        }
+        // One clock reading serves the whole batch, taken only if some
+        // server is out of the ring; it lives in this block so that the
+        // cell (not `Sync`) is gone before the first await and the future
+        // stays `Send`.
+        let (route, split) = {
+            let clock = OnceCell::new();
+            let now = || *clock.get_or_init(|| inner.now());
+            let mut route: Vec<u32> = Vec::with_capacity(n);
+            let mut split = false;
+            for (op, item) in wire::frames(&body)? {
+                let key = match Op::from_u8(op) {
+                    Some(Op::Set) => wire::set_body(item)?.0,
+                    Some(Op::SetEx) => wire::set_ex_body(item)?.1,
+                    // GET and DEL carry the key alone; a `Batch` builds no
+                    // other item, and anything else routes by its whole body
+                    // so that the server it lands on answers it.
+                    _ => item,
+                };
+                let at = inner.index(key, &now) as u32;
+                split |= route.first().is_some_and(|&first| first != at);
+                route.push(at);
+            }
+            (route, split)
+        };
         let Some(&only) = route.first() else {
             return Ok(Outcome {
                 body: Bytes::new(),
@@ -533,7 +549,7 @@ impl std::fmt::Debug for Cluster {
                 self.inner
                     .nodes
                     .iter()
-                    .map(|n| format!("{} {}", n.addr, if n.is_up(now) { "up" } else { "down" })),
+                    .map(|n| format!("{} {}", n.addr, if n.is_up(|| now) { "up" } else { "down" })),
             )
             .finish()
     }
@@ -552,4 +568,18 @@ struct Group {
 /// one fails to return is a client panic, re-raised in the waiting caller.
 fn joined<T>(result: std::result::Result<T, tokio::task::JoinError>) -> T {
     result.unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Callers spawn these; a `!Sync` local held across an await would
+    /// break that without failing anything else.
+    #[allow(dead_code)]
+    fn futures_are_send(c: &Cluster, b: Batch) {
+        fn send<T: Send>(_: T) {}
+        send(c.batch(b));
+        send(c.get::<u64>(b"k"));
+    }
 }
