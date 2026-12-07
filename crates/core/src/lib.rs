@@ -155,14 +155,34 @@ impl Cache {
         let mut h = self.hasher.build_hasher();
         h.write(key);
         let hash = spread(h.finish(), key.len());
-        let idx = if self.shift == 64 {
-            0
-        } else {
-            (hash >> self.shift) as usize
-        };
+        // One shard: `shift` is 64, which `>>` would overflow.
+        let idx = hash.checked_shr(self.shift).unwrap_or(0) as usize;
         debug_assert!(idx < self.shards.len());
         // SAFETY: `shards.len() == 2^(64 - shift)`, so `hash >> shift` is below it.
         (unsafe { self.shards.get_unchecked(idx) }, hash)
+    }
+
+    /// [`locate`](Self::locate) every key, prefetching its candidate
+    /// buckets, then the entries those buckets point at: the buckets are hot
+    /// by then, and every key's entry misses are in flight before any key's
+    /// compare stalls on its entry header.
+    #[inline]
+    fn locate_all<'a>(
+        &self,
+        keys: impl IntoIterator<Item = &'a [u8]>,
+        guard: &epoch::Guard,
+    ) -> Vec<(&Shard, u64, &'a [u8])> {
+        let keys = keys.into_iter();
+        let mut located = Vec::with_capacity(keys.size_hint().0);
+        for k in keys {
+            let (shard, hash) = self.locate(k);
+            shard.prefetch(hash, guard);
+            located.push((shard, hash, k));
+        }
+        for (shard, hash, _) in &located {
+            shard.prefetch_entries(*hash, guard);
+        }
+        located
     }
 
     /// Look up one key. The returned handle keeps the value alive.
@@ -203,18 +223,7 @@ impl Cache {
         F: FnOnce(&[Option<EntryRef<'_>>]) -> R,
     {
         let guard = epoch::pin();
-        let keys = keys.into_iter();
-        let mut located: Vec<(&Shard, u64, &[u8])> = Vec::with_capacity(keys.size_hint().0);
-        for k in keys {
-            let (shard, hash) = self.locate(k);
-            shard.prefetch(hash, &guard);
-            located.push((shard, hash, k));
-        }
-        // Buckets are hot now; issue the entry prefetches for every key
-        // before any key's compare stalls on its entry header.
-        for (shard, hash, _) in &located {
-            shard.prefetch_entries(*hash, &guard);
-        }
+        let located = self.locate_all(keys, &guard);
         let mut found: Vec<Option<EntryRef<'_>>> = Vec::with_capacity(located.len());
         // Tallied locally and added once per batch: a per-key increment on
         // the shared counter lines costs ~4 % server CPU on batch loads.
@@ -312,16 +321,7 @@ impl Cache {
         F: FnMut(bool),
     {
         let guard = epoch::pin();
-        let keys = keys.into_iter();
-        let mut located: Vec<(&Shard, u64, &'a [u8])> = Vec::with_capacity(keys.size_hint().0);
-        for k in keys {
-            let (shard, hash) = self.locate(k);
-            shard.prefetch(hash, &guard);
-            located.push((shard, hash, k));
-        }
-        for (shard, hash, _) in &located {
-            shard.prefetch_entries(*hash, &guard);
-        }
+        let located = self.locate_all(keys, &guard);
         // As in `get_many`: the batch's stats go to its first shard.
         let (total, first) = (located.len() as u64, located.first().map(|l| l.0));
         let mut retired = Retired::default();
@@ -538,22 +538,17 @@ thread_local! {
 /// (−13 % user CPU on the 4 KiB write profile).
 #[inline]
 fn collect(guard: &epoch::Guard, retired: Retired) {
-    if retired.small > 0 {
-        RETIRED.with(|r| r.set((0, 0)));
-        guard.flush();
+    if retired.small == 0 && retired.large == 0 {
         return;
     }
-    if retired.large == 0 {
-        return;
-    }
-    let (n, b) = RETIRED.with(|r| {
+    let flush = RETIRED.with(|r| {
         let (n, b) = r.get();
-        let t = (n + retired.large, b + retired.large_bytes);
-        r.set(t);
-        t
+        let (n, b) = (n + retired.large, b + retired.large_bytes);
+        let flush = retired.small > 0 || n >= FLUSH_ENTRIES || b >= FLUSH_BYTES;
+        r.set(if flush { (0, 0) } else { (n, b) });
+        flush
     });
-    if n >= FLUSH_ENTRIES || b >= FLUSH_BYTES {
-        RETIRED.with(|r| r.set((0, 0)));
+    if flush {
         guard.flush();
     }
 }

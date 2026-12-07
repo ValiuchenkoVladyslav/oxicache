@@ -54,7 +54,7 @@ use crossbeam_epoch::Guard;
 use parking_lot::Mutex;
 
 use super::slab;
-use super::table::{EntryRef, Index, Inserted, Writer, retire};
+use super::table::{EntryRef, Index, Inserted, Writer, prefetch_addr, retire};
 
 /// Where RECENT's target starts, as a share of the shard's bytes. ARC
 /// starts at none; from the middle the target reaches either extreme in
@@ -271,8 +271,7 @@ impl Drop for Entry {
             return;
         }
         std::sync::atomic::fence(Acquire);
-        let size = HEADER + self.header().klen as usize + self.header().len as usize;
-        let class = self.header().class;
+        let (size, class) = (self.size(), self.header().class);
         // SAFETY: last handle; nobody else can observe the allocation.
         unsafe {
             std::ptr::drop_in_place(self.0.as_ptr());
@@ -380,12 +379,7 @@ impl Entry {
     /// flags and [`cost`](Self::cost), which is all a queue walk reads.
     #[inline]
     pub(super) fn prefetch_header(&self) {
-        #[cfg(target_arch = "x86_64")]
-        // SAFETY: prefetch is a pure hint; it never faults or dereferences.
-        unsafe {
-            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-            _mm_prefetch(self.0.as_ptr() as *const i8, _MM_HINT_T0);
-        }
+        prefetch_addr(self.0.as_ptr().cast());
     }
 
     /// The deadline, 0 for none.
@@ -414,10 +408,16 @@ impl Entry {
         a.0 == b.0
     }
 
+    /// Bytes of the allocation: header, key and value.
+    #[inline]
+    fn size(&self) -> usize {
+        let h = self.header();
+        HEADER + h.klen as usize + h.len as usize
+    }
+
     #[inline]
     fn cost(&self) -> usize {
-        let h = self.header();
-        charge(HEADER + h.klen as usize + h.len as usize, h.class)
+        charge(self.size(), self.header().class)
     }
 
     #[inline]
@@ -1303,14 +1303,8 @@ impl Shard {
     /// expirations added to the stats on the way.
     #[inline]
     fn take(&self, q: &mut Queues) -> Retired {
-        if q.evicted > 0 {
-            self.stats.evictions.fetch_add(q.evicted, Relaxed);
-            q.evicted = 0;
-        }
-        if q.expired > 0 {
-            self.stats.expired.fetch_add(q.expired, Relaxed);
-            q.expired = 0;
-        }
+        add_nonzero(&self.stats.evictions, std::mem::take(&mut q.evicted));
+        add_nonzero(&self.stats.expired, std::mem::take(&mut q.expired));
         std::mem::take(&mut q.released)
     }
 

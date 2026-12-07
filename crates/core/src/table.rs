@@ -182,17 +182,21 @@ impl Table {
         (bucket ^ h) & self.mask
     }
 
+    /// The two buckets `hash` may sit in: home, then alternate.
+    #[inline]
+    fn candidates(&self, hash: u64) -> [usize; 2] {
+        let b1 = self.home(hash);
+        [b1, self.alt(b1, tag_of(hash))]
+    }
+
     /// Prefetch the header and first value lines of every entry whose tag
     /// matches `hash`. Addresses come from the slot words alone, so value
     /// lines need not wait for the header's `len`, and a batch's misses are
     /// all in flight at once.
     #[inline]
     fn prefetch_entries(&self, hash: u64) {
-        let tag = tag_of(hash);
-        let want = tag_bits(tag);
-        let b1 = self.home(hash);
-        let b2 = self.alt(b1, tag);
-        for b in [b1, b2] {
+        let want = tag_bits(tag_of(hash));
+        for b in self.candidates(hash) {
             for s in &self.bucket(b).0 {
                 let w = s.load(Relaxed);
                 if w & MATCH == want {
@@ -207,11 +211,8 @@ impl Table {
     }
 
     fn find(&self, hash: u64, key: &[u8]) -> Option<(usize, usize, u64)> {
-        let tag = tag_of(hash);
-        let want = tag_bits(tag);
-        let b1 = self.home(hash);
-        let b2 = self.alt(b1, tag);
-        for b in [b1, b2] {
+        let want = tag_bits(tag_of(hash));
+        for b in self.candidates(hash) {
             // Load the whole bucket and build a match mask without branching
             // per slot; only live entries with the right tag are touched.
             let bucket = self.bucket(b);
@@ -311,14 +312,14 @@ fn word(tag: u16, ptr: *const std::ffi::c_void) -> u64 {
     let p = ptr as u64;
     assert_eq!(p & !PTR_MASK, 0, "entry pointer must fit in 48 bits");
     debug_assert_eq!(p & GHOST, 0, "entry pointers are aligned");
-    ((tag as u64) << PTR_BITS) | p
+    tag_bits(tag) | p
 }
 
 /// # Safety
 /// `w` must be a slot word whose entry is alive.
 #[inline]
 unsafe fn entry_at(w: u64) -> ManuallyDrop<Entry> {
-    unsafe { ManuallyDrop::new(Entry::from_raw((w & PTR_MASK) as *const std::ffi::c_void)) }
+    ManuallyDrop::new(unsafe { entry_from_word(w) })
 }
 
 /// # Safety
@@ -447,10 +448,9 @@ impl Index {
     #[inline]
     pub fn prefetch(&self, hash: u64, guard: &Guard) {
         let t = self.load(guard);
-        let b1 = t.home(hash);
-        let b2 = t.alt(b1, tag_of(hash));
-        prefetch_line(t.bucket(b1));
-        prefetch_line(t.bucket(b2));
+        for b in t.candidates(hash) {
+            prefetch_line(t.bucket(b));
+        }
     }
 
     /// Prefetch the candidate entries for `hash` (buckets must be hot).
@@ -573,10 +573,8 @@ impl Index {
     /// is there. Only the tag is compared, so about one new key in ten
     /// thousand finds another key's ghost.
     fn take_ghost(&self, t: &Table, hash: u64) -> Option<Ghost> {
-        let tag = tag_of(hash);
-        let want = tag_bits(tag) | GHOST;
-        let b1 = t.home(hash);
-        for b in [b1, t.alt(b1, tag)] {
+        let want = tag_bits(tag_of(hash)) | GHOST;
+        for b in t.candidates(hash) {
             for s in &t.bucket(b).0 {
                 let w = s.load(Relaxed);
                 if w & MATCH == want {
@@ -625,9 +623,7 @@ impl Index {
     /// can see, the moves are bracketed with the `moving` seqlock, so that a
     /// reader never misses a present key.
     fn place(&self, t: &Table, hash: u64, new_word: u64, published: bool) -> bool {
-        let tag = tag_of(hash);
-        let b1 = t.home(hash);
-        let b2 = t.alt(b1, tag);
+        let [b1, b2] = t.candidates(hash);
         for b in [b1, b2] {
             let bucket = t.bucket(b);
             if let Some(i) = self.claim(bucket) {
@@ -752,7 +748,7 @@ fn prefetch_line<T>(p: &T) {
 }
 
 #[inline]
-fn prefetch_addr(p: *const u8) {
+pub(super) fn prefetch_addr(p: *const u8) {
     #[cfg(target_arch = "x86_64")]
     // SAFETY: prefetch is a hint; it never faults or dereferences.
     unsafe {
