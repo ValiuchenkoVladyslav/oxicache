@@ -28,10 +28,11 @@
 //! a relaxed store. Every queue is a plain FIFO; all moves happen at the
 //! tails, inside a write.
 //!
-//! Entries are immutable once created apart from their flags; removing one
-//! marks it dead and it is skipped lazily when it reaches the tail of its
-//! queue. Dead bytes are tracked and the queues are compacted when they
-//! accumulate.
+//! Entries are immutable once created apart from their flags. An entry
+//! knows its queue slot: removing one empties the slot, so its memory is
+//! free as soon as readers are done with it, and an overwrite puts the new
+//! entry in the old one's slot. A queue is compacted only when deletes
+//! have left most of its slots empty.
 //!
 //! An entry may carry a deadline (milliseconds on the
 //! [`clock`](super::clock), in its header, which is 32 bytes with or
@@ -195,9 +196,11 @@ struct Header {
     /// [`YOUNG`] and [`ADMITTED_ONCE`]. Apart from `flags` so that a reader's store
     /// of a hit can never put back a bit the writer has just cleared.
     stage: AtomicU8,
-    /// The deadline, a clock reading up to [`MAX_DEADLINE`]; zero is no
-    /// deadline. One word, so the check every lookup makes is one load.
-    deadline: u64,
+    /// The deadline above [`SLOT_BITS`] bits of the entry's queue slot. The
+    /// deadline is a clock reading up to [`MAX_DEADLINE`], zero for none,
+    /// and never changes; the slot is written under the mutex. One word, so
+    /// the check every lookup makes is one load and a shift.
+    when: AtomicU64,
 }
 
 const HEADER: usize = std::mem::size_of::<Header>();
@@ -205,6 +208,12 @@ const _: () = assert!(HEADER == 32, "entry header must stay 32 bytes");
 /// Latest deadline an entry is given: 2^40 ms is about 34 years of uptime,
 /// so a later one is as good as none.
 pub const MAX_DEADLINE: u64 = (1 << 40) - 1;
+/// Low bits of a queue slot's sequence number an entry keeps, so the shard
+/// finds the slot of an entry it is handed without walking the queue. A
+/// queue longer than this many slots has several candidates; the pointer in
+/// the slot tells them apart.
+const SLOT_BITS: u32 = 24;
+const SLOT_MASK: u64 = (1 << SLOT_BITS) - 1;
 /// Values at least this long are copied with non-temporal stores: their
 /// destination is a cold, recycled chunk, and streaming past the cache
 /// avoids a read-for-ownership per line (2-3x faster on 1-4 KiB copies).
@@ -342,7 +351,7 @@ impl Entry {
                 queue: AtomicU8::new(RECENT),
                 class,
                 stage: AtomicU8::new(YOUNG),
-                deadline,
+                when: AtomicU64::new(deadline << SLOT_BITS),
             });
             let data = p.as_ptr().cast::<u8>().add(HEADER);
             std::ptr::copy_nonoverlapping(key.as_ptr(), data, key.len());
@@ -391,7 +400,19 @@ impl Entry {
     /// The deadline, 0 for none.
     #[inline]
     pub fn deadline(&self) -> u64 {
-        self.header().deadline
+        self.header().when.load(Relaxed) >> SLOT_BITS
+    }
+
+    #[inline]
+    fn slot(&self) -> u64 {
+        self.header().when.load(Relaxed) & SLOT_MASK
+    }
+
+    #[inline]
+    fn set_slot(&self, seq: u64) {
+        let when = &self.header().when;
+        let deadline = when.load(Relaxed) & !SLOT_MASK;
+        when.store(deadline | (seq & SLOT_MASK), Relaxed);
     }
 
     /// Whether the deadline has passed at clock reading `now`. One compare:
@@ -461,7 +482,7 @@ impl Entry {
         &self.header().queue
     }
 
-    #[inline]
+    #[cfg(test)]
     fn live(&self) -> bool {
         self.queue().load(Relaxed) != DEAD
     }
@@ -548,7 +569,12 @@ const BLOCK: usize = 4096;
 /// its capacity is up to twice its length. Blocks are all one size, so a
 /// block freed at one queue's front is reused at another's back, and a queue
 /// holds at most one partly empty block at each end.
-type Block = Box<[MaybeUninit<Entry>]>;
+///
+/// A slot whose entry left the cache from the middle of the queue is
+/// emptied where it is (a hole), so the entry's memory is free at once and
+/// only the 8-byte slot waits for the front to reach it.
+type Block = Box<[MaybeUninit<Option<Entry>>]>;
+const _: () = assert!(std::mem::size_of::<Option<Entry>>() == 8);
 
 #[derive(Default)]
 struct Fifo {
@@ -557,9 +583,12 @@ struct Fifo {
     front: usize,
     /// Next slot to fill in the back block.
     back: usize,
+    /// Slots, holes included.
     len: usize,
-    /// Entries ever popped: the front's sequence number, so a position kept
-    /// as `popped + i` survives pops (see [`Queues::crawl`]).
+    holes: usize,
+    /// Slots ever popped: the front's sequence number, so a position kept
+    /// as `popped + i` survives pops (see [`Queues::crawl`] and
+    /// [`Entry::slot`]).
     popped: u64,
 }
 
@@ -570,18 +599,53 @@ impl Fifo {
     }
 
     #[inline]
+    fn entries(&self) -> usize {
+        self.len - self.holes
+    }
+
+    /// The entry in slot `i`; `None` for a hole or past the end.
+    #[inline]
     fn get(&self, i: usize) -> Option<&Entry> {
         if i >= self.len {
             return None;
         }
         let at = self.front + i;
         // SAFETY: the `len` slots from `front` on are initialised.
-        Some(unsafe { self.blocks[at / BLOCK][at % BLOCK].assume_init_ref() })
+        unsafe { self.blocks[at / BLOCK][at % BLOCK].assume_init_ref() }.as_ref()
     }
 
     #[inline]
-    fn front(&self) -> Option<&Entry> {
-        self.get(0)
+    fn slot_mut(&mut self, i: usize) -> &mut Option<Entry> {
+        assert!(i < self.len);
+        let at = self.front + i;
+        // SAFETY: the `len` slots from `front` on are initialised.
+        unsafe { self.blocks[at / BLOCK][at % BLOCK].assume_init_mut() }
+    }
+
+    /// The slot holding `e`, from the sequence number `e` keeps.
+    #[inline]
+    fn find(&self, e: &Entry) -> Option<usize> {
+        let first = e.slot().wrapping_sub(self.popped) & SLOT_MASK;
+        (first as usize..self.len)
+            .step_by(1 << SLOT_BITS)
+            .find(|&i| self.get(i).is_some_and(|x| Entry::ptr_eq(x, e)))
+    }
+
+    /// Empty slot `i`, leaving a hole.
+    #[inline]
+    fn take(&mut self, i: usize) -> Option<Entry> {
+        let e = self.slot_mut(i).take();
+        self.holes += usize::from(e.is_some());
+        e
+    }
+
+    /// Fill the hole in slot `i`.
+    #[inline]
+    fn fill(&mut self, i: usize, e: Entry) {
+        e.set_slot(self.popped + i as u64);
+        let old = self.slot_mut(i).replace(e);
+        debug_assert!(old.is_none());
+        self.holes -= 1;
     }
 
     #[inline]
@@ -591,11 +655,14 @@ impl Fifo {
             self.blocks.push_back(b);
             self.back = 0;
         }
-        self.blocks.back_mut().unwrap()[self.back].write(e);
+        e.set_slot(self.popped + self.len as u64);
+        self.blocks.back_mut().unwrap()[self.back].write(Some(e));
         self.back += 1;
         self.len += 1;
     }
 
+    /// Pop the front slot: its entry, or `None` for a hole or an empty
+    /// queue.
     #[inline]
     fn pop_front(&mut self, spare: &mut Vec<Block>) -> Option<Entry> {
         if self.len == 0 {
@@ -604,6 +671,7 @@ impl Fifo {
         // SAFETY: `len > 0`, so the front slot is initialised; advancing
         // `front` past it hands ownership to the caller.
         let e = unsafe { self.blocks[0][self.front].assume_init_read() };
+        self.holes -= usize::from(e.is_none());
         self.front += 1;
         self.len -= 1;
         self.popped += 1;
@@ -619,19 +687,21 @@ impl Fifo {
             }
             self.front = 0;
         }
-        Some(e)
+        e
     }
 
     #[cfg(test)]
     fn iter(&self) -> impl Iterator<Item = &Entry> {
-        (0..self.len).map(|i| self.get(i).unwrap())
+        (0..self.len).filter_map(|i| self.get(i))
     }
 }
 
 impl Drop for Fifo {
     fn drop(&mut self) {
         let mut spare = Vec::new();
-        while self.pop_front(&mut spare).is_some() {}
+        while self.len > 0 {
+            self.pop_front(&mut spare);
+        }
     }
 }
 
@@ -677,8 +747,6 @@ struct Queues {
     cycle_returns: u32,
     /// Entries at the back of RECENT that may still be young.
     young: usize,
-    /// Bytes held by dead entries still sitting in a queue.
-    dead_bytes: usize,
     /// What leaving the queues released since the caller last took it.
     released: Retired,
     /// Entries evicted, and expired entries reclaimed, since the shard last
@@ -718,36 +786,33 @@ impl Queues {
         self.fifo[queue as usize].push_back(e, &mut self.spare);
     }
 
-    /// Whether `queue` has a live, unexpired entry at its front, after
-    /// dropping the dead ones ahead of it and reclaiming the expired ones.
-    /// Every replacement step calls this, so the common case stays inline
-    /// and the popping is out of line.
+    /// Whether `queue` has an unexpired entry at its front, after dropping
+    /// the holes ahead of it and reclaiming the expired ones. Every
+    /// replacement step calls this, so the common case stays inline and the
+    /// popping is out of line.
     #[inline(always)]
     fn live_front(&mut self, queue: u8, cx: &Cx) -> bool {
-        match self.fifo[queue as usize].front() {
-            None => return false,
-            Some(e) if e.live() && !e.expired(cx.ms) => return true,
-            Some(_) => {}
+        if let Some(e) = self.fifo[queue as usize].get(0)
+            && !e.expired(cx.ms)
+        {
+            return true;
         }
         self.clear_front(queue, cx);
-        self.fifo[queue as usize].front().is_some()
+        self.fifo[queue as usize].len() != 0
     }
 
-    /// Pop dead and expired entries off the front of `queue` until a live,
-    /// unexpired one (or nothing) is left there.
+    /// Pop holes and expired entries off the front of `queue` until an
+    /// unexpired entry (or nothing) is left there.
     #[inline(never)]
     fn clear_front(&mut self, queue: u8, cx: &Cx) {
-        while let Some(e) = self.fifo[queue as usize].front() {
-            if !e.live() {
-                let e = self.pop(queue).unwrap();
-                self.dead_bytes -= e.cost();
-                self.released += Retired::one(&e);
-            } else if e.expired(cx.ms) {
-                let e = self.pop(queue).unwrap();
+        loop {
+            let v = &self.fifo[queue as usize];
+            if v.len() == 0 || v.get(0).is_some_and(|e| !e.expired(cx.ms)) {
+                return;
+            }
+            if let Some(e) = self.pop(queue) {
                 self.drop_popped(e, None, cx);
                 self.expired += 1;
-            } else {
-                return;
             }
         }
     }
@@ -766,14 +831,12 @@ impl Queues {
     }
 
     /// Mark `e` dead, take its bytes off its queue's count and release its
-    /// slot. Returns its cost.
+    /// slot.
     #[inline]
-    fn unqueue(&mut self, e: &Entry) -> usize {
-        let cost = e.cost();
-        self.bytes[e.queue().load(Relaxed) as usize] -= cost;
+    fn unqueue(&mut self, e: &Entry) {
+        self.bytes[e.queue().load(Relaxed) as usize] -= e.cost();
         e.queue().store(DEAD, Relaxed);
         self.released += Retired::one(e);
-        cost
     }
 
     /// Append `e`, which is in no queue, to `to`, counting its `cost` there.
@@ -810,12 +873,18 @@ impl Queues {
         self.enqueue(FREQUENT, e, cost);
     }
 
-    /// An entry the index let go of: mark it dead where it sits in its
-    /// queue, release its budget and hand it to the collector.
-    fn mark_dead(&mut self, e: Entry, guard: &Guard) {
-        debug_assert!(e.live(), "the index only holds live entries");
-        self.dead_bytes += self.unqueue(&e);
+    /// An entry the index let go of: empty its queue slot, release its
+    /// budget and hand it to the collector. Returns the queue it was in and
+    /// the sequence number of the hole it left.
+    fn mark_dead(&mut self, e: Entry, guard: &Guard) -> (u8, u64) {
+        let queue = e.queue().load(Relaxed);
+        let v = &mut self.fifo[queue as usize];
+        let i = v.find(&e).expect("an entry in the index is in its queue");
+        drop(v.take(i));
+        let hole = (queue, v.popped + i as u64);
+        self.unqueue(&e);
         retire(e, guard);
+        hole
     }
 
     /// CAR's replacement: make room by taking one entry out. The tail comes
@@ -940,7 +1009,7 @@ impl Queues {
         // Its slot is free: the next key evicted takes it.
         self.witness_at = now;
         let age = now - at;
-        let recent = self.fifo[RECENT as usize].len() as u64;
+        let recent = self.fifo[RECENT as usize].entries() as u64;
         if at == 0 || age + recent > len as u64 {
             return;
         }
@@ -958,44 +1027,47 @@ impl Queues {
         }
     }
 
-    /// Drop dead entries eagerly once they hold a quarter of the budget.
+    /// Close the holes of a queue once they are most of its slots. Deletes
+    /// and expiries leave holes (overwrites reuse theirs), and a queue whose
+    /// front is not moving would otherwise keep them for good.
+    #[inline]
     fn maybe_compact(&mut self) {
-        if self.dead_bytes <= self.capacity / 4 {
-            return;
+        for queue in [RECENT, FREQUENT] {
+            let v = &self.fifo[queue as usize];
+            if v.holes > v.len / 2 {
+                self.compact(queue);
+            }
         }
+    }
+
+    /// Re-append the entries of `queue` in one walk, in order, so its
+    /// blocks are full again.
+    #[cold]
+    fn compact(&mut self, queue: u8) {
         let Queues {
-            fifo: queues,
-            spare,
-            crawl,
-            ..
+            fifo, spare, crawl, ..
         } = self;
-        for (queue, v) in queues.iter_mut().enumerate() {
-            // Stable: re-append live entries in one walk, so blocks stay
-            // full.
-            let n = v.len();
-            // A crawler position in this queue is renumbered to count only
-            // the surviving slots ahead of it.
-            let ahead = if crawl.0 as usize == queue {
-                crawl.1.saturating_sub(v.popped) as usize
-            } else {
-                0
-            };
-            let mut kept = 0;
-            for i in 0..n {
-                if let Some(e) = v.get(AHEAD) {
-                    e.prefetch_header();
-                }
-                let e = v.pop_front(spare).unwrap();
-                if e.live() {
-                    kept += usize::from(i < ahead);
-                    v.push_back(e, spare);
-                }
+        let v = &mut fifo[queue as usize];
+        // A crawler position in this queue is renumbered to count only the
+        // entries ahead of it.
+        let ahead = if crawl.0 == queue {
+            crawl.1.saturating_sub(v.popped) as usize
+        } else {
+            0
+        };
+        let mut kept = 0;
+        for i in 0..v.len() {
+            if let Some(e) = v.get(AHEAD) {
+                e.prefetch_header();
             }
-            if crawl.0 as usize == queue {
-                crawl.1 = v.popped + kept as u64;
+            if let Some(e) = v.pop_front(spare) {
+                kept += usize::from(i < ahead);
+                v.push_back(e, spare);
             }
         }
-        self.dead_bytes = 0;
+        if crawl.0 == queue {
+            crawl.1 = v.popped + kept as u64;
+        }
     }
 }
 
@@ -1085,7 +1157,6 @@ impl Shard {
                 cycle_age: 0,
                 cycle_returns: 0,
                 young: 0,
-                dead_bytes: 0,
                 released: Retired::default(),
                 evicted: 0,
                 expired: 0,
@@ -1153,6 +1224,7 @@ impl Shard {
         // neighbours on top of the entry it replaces.
         // The new entry is not in any queue yet, so eviction cannot reach it.
         let mut to = RECENT;
+        let mut hole = None;
         match self.index.insert(&mut q.w, hash, entry.clone(), guard) {
             Inserted::New(ghost) => {
                 let len = self.index.len();
@@ -1174,12 +1246,14 @@ impl Shard {
                 }
             }
             // An overwrite is the same object with a new value: it keeps
-            // its queue and its flags.
+            // its place in its queue and its flags, and counts as a hit.
             Inserted::Replaced(old) => {
-                to = old.queue().load(Relaxed);
                 entry.flags().store(old.flags().load(Relaxed), Relaxed);
                 entry.stage().store(old.stage().load(Relaxed), Relaxed);
-                q.mark_dead(old, guard);
+                entry.touch();
+                let (queue, seq) = q.mark_dead(old, guard);
+                to = queue;
+                hole = Some(seq);
             }
             // Colliding hashes filled both of the key's buckets; the index
             // pushed an unrelated entry out rather than grow. Evict it.
@@ -1189,11 +1263,18 @@ impl Shard {
             }
         }
         while q.used() + cost > q.capacity && q.replace(&cx) {}
-        if to == RECENT {
-            q.end_youth();
+        // The old entry's slot, unless making room popped it.
+        let v = &mut q.fifo[to as usize];
+        if let Some(i) = hole.and_then(|seq: u64| seq.checked_sub(v.popped)) {
+            entry.queue().store(to, Relaxed);
+            v.fill(i as usize, entry);
+            q.bytes[to as usize] += cost;
+        } else {
+            if to == RECENT {
+                q.end_youth();
+            }
+            q.enqueue(to, entry, cost);
         }
-        q.enqueue(to, entry, cost);
-        q.maybe_compact();
         // The next write's replacement reads the queue tails; start those
         // misses now, while this write's caller gets on with its work.
         for v in &q.fifo {
@@ -1252,7 +1333,7 @@ impl Shard {
     /// Walk up to `budget` queue slots on from where the last call stopped
     /// (RECENT, then FREQUENT, each front to back) and reclaim the
     /// entries expired at clock reading `ms`: out of the index and budget at
-    /// once, their slots dropped later as for deletes. The position survives
+    /// once, leaving holes as deletes do. The position survives
     /// pops and compaction between calls; entries moved to a queue the walk
     /// has passed wait for the next pass.
     pub fn crawl(&self, budget: usize, ms: u64, guard: &Guard) -> Crawled {
@@ -1281,10 +1362,9 @@ impl Shard {
                 if let Some(e) = fifo.get(i + AHEAD) {
                     e.prefetch_header();
                 }
-                let e = fifo.get(i).expect("within the queue");
-                if !(e.live() && e.expired(ms)) {
+                let Some(e) = fifo.get(i).filter(|e| e.expired(ms)) else {
                     continue;
-                }
+                };
                 if let Some(h) = self.index.remove_if_same(w, e.hash(), e, None, guard) {
                     q.mark_dead(h, guard);
                     c.expired += 1;
@@ -1515,8 +1595,8 @@ mod tests {
     }
 
     /// Youth ends `YOUTH` writes after the entry's own; from then on a
-    /// second hit counts. An overwritten entry starts its wait again, as
-    /// young as it was.
+    /// second hit counts. An overwritten entry keeps its place, so its
+    /// youth ends when it would have.
     #[test]
     fn youth_ends_after_youth_writes() {
         let s = Shard::new(1 << 20);
@@ -1540,15 +1620,11 @@ mod tests {
         hit(&s, 0);
         hit(&s, 1);
         assert_eq!([flags(0), flags(1)], [HALF, HALF | REFERENCED]);
-        // Key 2 is next in line; an overwrite sends it to the back.
+        // Key 2 is next in line, overwritten or not.
         set(&s, 2, 10);
-        for i in 0..YOUTH - 1 {
-            set(&s, 1000 + i, 10);
-            assert_eq!(flags(2), YOUNG, "after {i} more writes");
-        }
-        set(&s, 2000, 10);
-        assert_eq!(flags(2), 0);
-        assert!((3..YOUTH + 2).all(|i| flags(i) == 0));
+        assert_eq!([flags(2), flags(3)], [YOUNG | HALF, YOUNG]);
+        set(&s, 1000, 10);
+        assert_eq!([flags(2), flags(3)], [HALF, YOUNG]);
     }
 
     #[test]
@@ -1606,31 +1682,60 @@ mod tests {
         assert!(new.iter().all(|&i| state_of(&s, i) == YOUNG), "{left:?}");
     }
 
-    /// An overwrite puts an entry that has grown up behind young ones. When
-    /// the queue then shrinks, the young ahead of it grow up all the same.
+    /// An overwrite puts the new entry in the old one's slot, so the queue
+    /// keeps no handle on the old entry and grows by nothing; a delete
+    /// leaves a hole. A partition where dead entries waited in their slots
+    /// for a sweep held a quarter more memory than its budget.
     #[test]
-    fn the_young_grow_up_past_an_overwritten_entry() {
-        let small = cost_of(10, 100);
-        let s = Shard::new(44 * small);
-        for i in 0..40 {
+    fn overwrites_and_deletes_leave_no_dead_entries() {
+        let n = 1000;
+        let s = Shard::new(n * cost_of(10, 100));
+        for i in 0..n {
             set(&s, i, 100);
         }
-        set(&s, 0, 100);
-        assert_eq!(state_of(&s, 0), 0, "as it was");
-        set(&s, 40, 100);
-        set(&s, 41, 100);
-        // One large value takes the room of most of the queue.
-        set(&s, 900, 30 * small);
-        set(&s, 901, 100);
+        let order = |s: &Shard| -> Vec<Vec<u8>> {
+            let q = s.q.lock();
+            let recent = &q.fifo[RECENT as usize];
+            recent.iter().map(|e| e.key().to_vec()).collect()
+        };
+        let before = order(&s);
+        for round in 0..20 {
+            for i in 0..n {
+                set(&s, i, 100 - round);
+            }
+        }
+        assert_eq!(order(&s), before);
+        for i in (0..n).step_by(3) {
+            assert!(del(&s, &key(i)));
+        }
         let q = s.q.lock();
-        let recent = &q.fifo[RECENT as usize];
-        let old = recent.len() - YOUTH.min(recent.len() / 4);
-        let young = |e: &&Entry| e.live() && state(e) & YOUNG != 0;
-        assert_eq!(recent.iter().take(old).filter(young).count(), 0);
-        assert!(recent.iter().skip(old).filter(young).count() > 0);
+        let slots: usize = q.fifo.iter().map(Fifo::len).sum();
+        let holes: usize = q.fifo.iter().map(|v| v.holes).sum();
+        assert_eq!((slots, holes), (n, n.div_ceil(3)));
+        assert_eq!(slots - holes, s.len());
+        assert!(q.fifo.iter().flat_map(Fifo::iter).all(Entry::live));
     }
 
-    /// Compaction closes the gaps dead entries left, which can only bring
+    /// Slots popped off the front while an overwrite makes room for a
+    /// larger value can take the old entry's slot with them; the new entry
+    /// then joins the back.
+    #[test]
+    fn an_overwrite_whose_slot_was_popped_joins_the_back() {
+        let small = cost_of(10, 100);
+        let s = Shard::new(10 * small);
+        for i in 0..10 {
+            set(&s, i, 100);
+        }
+        set(&s, 0, 5 * 100);
+        assert_eq!(get(&s, &key(0)).map(|v| v.len()), Some(500));
+        assert!(s.used_bytes() <= 10 * small);
+        let q = s.q.lock();
+        let recent = &q.fifo[RECENT as usize];
+        assert_eq!(recent.iter().last().unwrap().key(), key(0));
+        assert_eq!(recent.holes, 0);
+    }
+
+    /// Compaction closes the holes deletes left, which can only bring
     /// a young entry nearer the back of its queue: its youth gets longer,
     /// never skipped.
     #[test]
@@ -1644,18 +1749,19 @@ mod tests {
         // The second oldest of the young entries.
         let k = 600 - YOUTH + 1;
         assert_eq!([flags(k - 2), flags(k - 1)], [0, YOUNG]);
-        // Kill more than a quarter of the budget, which compacts: old
-        // entries ahead of key `k` and young ones behind it.
-        for i in (560..600).chain(100..300) {
+        // Delete more than half of the queue, which compacts: old entries
+        // ahead of key `k` and young ones behind it.
+        for i in (560..600).chain(100..400) {
             assert!(del(&s, &key(i)));
         }
         set(&s, 9000, 100);
-        assert_eq!(s.len(), 361);
+        assert_eq!(s.len(), 261);
         assert_eq!(flags(k), YOUNG);
         let (len, at) = {
             let q = s.q.lock();
             let recent = &q.fifo[RECENT as usize];
-            let at = recent.iter().position(|e| e.key() == key(k)).unwrap();
+            let is_k = |i: &usize| recent.get(*i).is_some_and(|e| e.key() == key(k));
+            let at = (0..recent.len()).find(is_k).unwrap();
             (recent.len(), at)
         };
         assert!(len < 601 - 200, "compacted: {len} slots");
@@ -1938,19 +2044,18 @@ mod tests {
     }
 
     #[test]
-    fn an_overwrite_keeps_queue_and_flags() {
+    fn an_overwrite_keeps_its_queue_and_counts_as_a_hit() {
         let s = ten_past_full();
         assert_eq!(queue_of(&s, 0), Some(FREQUENT));
-        hit(&s, 0);
+        assert_eq!(state_of(&s, 0), HALF);
         set(&s, 0, 100);
         assert_eq!(queue_of(&s, 0), Some(FREQUENT));
         assert_eq!(state_of(&s, 0), HALF | REFERENCED);
-        hit(&s, 50);
         set(&s, 50, 100);
         assert_eq!(queue_of(&s, 50), Some(RECENT));
         assert_eq!(state_of(&s, 50), HALF);
         set(&s, 109, 100);
-        assert_eq!(state_of(&s, 109), YOUNG);
+        assert_eq!(state_of(&s, 109), YOUNG | HALF);
     }
 
     /// With every entry hit twice, a write moves on at most `SWEEP_MAX`
@@ -2233,11 +2338,7 @@ mod tests {
         }
         assert_eq!(s.used_bytes(), 0);
         let q = s.q.lock();
-        assert!(
-            q.dead_bytes <= cap / 4,
-            "compaction should bound dead bytes"
-        );
-        assert!(q.fifo.iter().map(Fifo::len).sum::<usize>() <= 25);
+        assert_eq!(q.fifo.iter().map(Fifo::entries).sum::<usize>(), 0);
     }
 
     #[test]
@@ -2496,12 +2597,8 @@ mod tests {
             let mut q = s.q.lock();
             let queue = q.crawl.0;
             for _ in 0..64 {
-                let Some(e) = q.pop(queue) else { break };
-                if e.live() {
+                if let Some(e) = q.pop(queue) {
                     q.push(queue, e);
-                } else {
-                    q.dead_bytes -= e.cost();
-                    q.released += Retired::one(&e);
                 }
             }
         });

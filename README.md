@@ -1,8 +1,8 @@
 # oxicache
 
 In-memory cache server in Rust: adaptive eviction (CAR), length-prefixed binary
-frames over plain TCP (and the same frames over HTTP/1.1 for runtimes without sockets), tokio
-multi-threaded runtime. No persistence.
+frames over plain TCP (and the same frames over HTTP/1.1 for runtimes without sockets), one tokio
+event loop per thread, each connection on one of them. No persistence.
 
 | path | role |
 |---|---|

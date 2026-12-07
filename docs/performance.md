@@ -1749,3 +1749,84 @@ cause as well; it was not looked at here.
 Two tests hold the fix, and fail without it: `user:{i}` keys under secrets that gave one
 shard 136 % of its share and another 64 %, which must now land within 6.4 % of even; and
 100k `k{i}` keys, which must get 100k hashes.
+
+## Round 27: against memcached under load (2026-12-07)
+
+A run of both servers in containers (256 MiB, four partitions or threads, 254-byte values)
+put oxicache behind memcached in three places that the earlier rounds had not measured:
+
+| | oxicache | memcached |
+|---|---|---|
+| memory under load | 310–321 MiB | 266–267 MiB |
+| p99.9, 16 connections × 32 in flight, 30 % writes | 4.9 ms | 2.4 ms |
+| median, 64 connections × 1 in flight | 203 µs | 173 µs |
+
+The first two were one defect in the engine, older than the CAR policy. The third was the
+front end.
+
+### Dead entries held until a sweep
+
+An entry was held by the index and by its queue slot. Overwriting or deleting it released
+its budget at once, but the slot kept the allocation until the slot reached the front of
+its queue, or until dead entries added up to a quarter of the budget; then one write walked
+every slot of the partition under the lock. A 64 MiB partition of 195,083 entries under
+overwrites held 81.9 MiB and freed 16 MiB (48,770 entries) in one write of 6 ms.
+
+An entry now knows its slot: the low 24 bits of the slot's sequence number sit beside the
+deadline in the same header word (the deadline check is a load and a shift). Removing an
+entry empties its slot, so the memory is free when readers are done with it. An overwrite
+puts the new entry in the old one's slot. A queue is compacted only when deletes have left
+most of its slots empty, which costs eight bytes a hole until then.
+
+| 64 MiB partition, 3M overwrites | before | after |
+|---|---|---|
+| peak resident memory | 81.9 MiB | 65.1 MiB |
+| slowest write | 6.1–6.5 ms | 0.4–0.9 ms |
+
+What it changes in the policy: an overwritten entry used to go to the back of its queue
+with its flags; it now stays where it is and the write counts as a hit. Of the twenty
+replay fingerprints the eighteen without overwrites or deletes are bit for bit the same.
+
+### One event loop per thread
+
+The binary served connections on tokio's work-stealing runtime, where one thread polls the
+sockets for all: a request usually woke a second thread, and a connection's state moved
+between cores. `Workers` is a set of threads with an event loop each; the accept loop gives
+every connection to the next in turn and it stays there, which is what memcached's worker
+threads do. Server held to two CPUs, load generator on two others, 64 connections with one
+GET in flight each:
+
+| | requests/s | median | server CPU per request |
+|---|---|---|---|
+| shared runtime | 197–214k | 290–316 µs | 9.0–9.8 µs |
+| one loop per thread | 283–293k | 195–208 µs | 6.5–6.7 µs |
+
+### Retired entries, sixteen at a time
+
+Every small write flushed its retired entry through the epoch collector: 1,700 of an
+overwrite's 2,900 instructions. Small retirements now wait for sixteen. One thread: an
+overwrite 496 → 381 ns, an evicting write 613 → 484 ns.
+
+### Against memcached 1.6.24
+
+Same machine, each server on two CPUs with two threads, the generator on the other two,
+three rounds each, 400k keys. The machine is shared: the same build moved by up to 20 %
+between rounds, so ranges are given.
+
+| | oxicache | memcached |
+|---|---|---|
+| 64 × 1, reads: requests/s | 252–314k | 263–278k |
+| 64 × 1, reads: p99 | 385–460 µs | 569–653 µs |
+| 64 × 1, reads: server CPU per request | 6.4–7.8 µs | 7.1–7.5 µs |
+| 64 × 1, 30 % writes: requests/s | 278–315k | 255–285k |
+| 64 × 1, 30 % writes: p99 | 353–393 µs | 530–578 µs |
+| 1 × 1: requests/s | 25.4–27.1k | 25.0–27.3k |
+| full 256 MiB cache, 30 % writes, four threads: memory | 260–261 MiB | 266 MiB |
+
+With one request in flight per connection both servers make one receive and one send per
+request, and the kernel is four fifths of the cost (oxicache 1.4 µs user and 5.2 µs system
+per request, memcached 1.8 and 5.6). That is the floor for this shape short of `io_uring`:
+the median at 64 connections is level with memcached's and the single-connection row is
+the kernel's, not either server's. Pipelined loads are not in the table: this generator
+got 330–377k requests/s from memcached's text protocol at 32 in flight, far under what a
+tuned memcached client gets, so the row would not be a fair one.

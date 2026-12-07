@@ -20,6 +20,7 @@ use oxicache_wire::io::{FrameReader, FrameWriter};
 use oxicache_wire::{self as wire, Op, Status};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
@@ -72,6 +73,61 @@ pub struct Options {
     /// Operation counters, served at `GET /metrics` by the HTTP front end.
     /// A clone shares them, like the connection budget.
     pub metrics: Arc<Metrics>,
+    /// Serve each connection on one of these threads for its whole life;
+    /// `None` serves on the runtime that accepts.
+    pub workers: Option<Workers>,
+}
+
+/// Threads that each run an event loop of their own. A connection is given
+/// to the next one in turn and stays there, so serving a request never
+/// wakes a second thread or moves the connection's state between cores.
+#[derive(Clone)]
+pub struct Workers(Arc<Pool>);
+
+struct Pool {
+    handles: Box<[Handle]>,
+    next: AtomicUsize,
+    /// Dropped with the last clone, which ends the threads.
+    _stop: watch::Sender<()>,
+}
+
+impl Workers {
+    pub fn new(threads: NonZeroUsize) -> std::io::Result<Self> {
+        let (stop, stopped) = watch::channel(());
+        let (tx, rx) = std::sync::mpsc::channel();
+        for i in 0..threads.get() {
+            let (tx, mut stopped) = (tx.clone(), stopped.clone());
+            std::thread::Builder::new()
+                .name(format!("oxicache-io-{i}"))
+                .spawn(move || {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build();
+                    let handle = rt.as_ref().map(|rt| rt.handle().clone());
+                    let _ = tx.send(handle.map_err(|e| e.kind()));
+                    // Closes the channel once every thread has reported.
+                    drop(tx);
+                    if let Ok(rt) = rt {
+                        rt.block_on(async { while stopped.changed().await.is_ok() {} });
+                    }
+                })?;
+        }
+        drop(tx);
+        let handles = rx
+            .iter()
+            .map(|h| h.map_err(std::io::Error::from))
+            .collect::<std::io::Result<Box<[Handle]>>>()?;
+        Ok(Self(Arc::new(Pool {
+            handles,
+            next: AtomicUsize::new(0),
+            _stop: stop,
+        })))
+    }
+
+    fn next(&self) -> &Handle {
+        let i = self.0.next.fetch_add(1, Ordering::Relaxed);
+        &self.0.handles[i % self.0.handles.len()]
+    }
 }
 
 /// Idle timeout every `Options` starts with: three client heartbeats
@@ -92,7 +148,13 @@ impl Options {
             limit: Some(Arc::new(ConnLimit::new(DEFAULT_MAX_CONNECTIONS))),
             tls: None,
             metrics: Arc::new(Metrics::new()),
+            workers: None,
         }
+    }
+
+    pub fn workers(mut self, workers: Option<Workers>) -> Self {
+        self.workers = workers;
+        self
     }
 
     pub fn idle_timeout(mut self, timeout: Option<Duration>) -> Self {
@@ -120,6 +182,7 @@ impl std::fmt::Debug for Options {
             .field("idle_timeout", &self.idle_timeout)
             .field("limit", &self.limit)
             .field("tls", &self.tls.is_some())
+            .field("workers", &self.workers.as_ref().map(|w| w.0.handles.len()))
             .finish()
     }
 }
@@ -233,6 +296,7 @@ pub(crate) struct Shared {
     pub(crate) limit: Option<Arc<ConnLimit>>,
     pub(crate) tls: Option<TlsAcceptor>,
     pub(crate) metrics: Arc<Metrics>,
+    workers: Option<Workers>,
 }
 
 impl Shared {
@@ -247,6 +311,7 @@ impl Shared {
             limit: opts.limit,
             tls: opts.tls.map(TlsAcceptor::from),
             metrics: opts.metrics,
+            workers: opts.workers,
         }))
     }
 }
@@ -301,6 +366,7 @@ impl<P> Front<P> {
         serve: F,
     ) where
         F: Fn(TcpStream, SocketAddr, Arc<Shared>, &watch::Receiver<bool>) -> Fut,
+        F: Send + Sync + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
         info!(addr = %self.local_addr(), tls = self.is_tls(), "listening ({name})");
@@ -308,7 +374,7 @@ impl<P> Front<P> {
         let (stop_tx, stop_rx) = watch::channel(false);
         let mut conns = JoinSet::new();
         tokio::select! {
-            _ = accept_loop(l, &self.shared, &mut conns, |s, remote, shared| {
+            _ = accept_loop(l, &self.shared, &mut conns, move |s, remote, shared| {
                 serve(s, remote, shared, &stop_rx)
             }) => {}
             _ = shutdown => {}
@@ -361,23 +427,41 @@ async fn accept_loop<F, Fut>(
     conns: &mut JoinSet<()>,
     serve: F,
 ) where
-    F: Fn(TcpStream, SocketAddr, Arc<Shared>) -> Fut,
+    F: Fn(TcpStream, SocketAddr, Arc<Shared>) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
     let listener = TcpListener::from_std(listener).expect("register listener");
+    let serve = Arc::new(serve);
     loop {
         // Reap finished tasks so the set does not grow with every connection.
         while conns.try_join_next().is_some() {}
         let permit = admit(shared.limit.as_ref()).await;
         match listener.accept().await {
             Ok((stream, remote)) => {
+                // Held until the connection is done, whatever the reason.
                 let slot = Slot::open(shared.limit.as_ref(), permit);
-                let conn = serve(stream, remote, shared.clone());
-                conns.spawn(async move {
-                    // Held until the connection is done, whatever the reason.
-                    let _slot = slot;
-                    conn.await
-                });
+                let Some(workers) = &shared.workers else {
+                    let conn = serve(stream, remote, shared.clone());
+                    conns.spawn(async move {
+                        let _slot = slot;
+                        conn.await
+                    });
+                    continue;
+                };
+                // The socket moves to the worker's event loop, where the
+                // connection's task also runs.
+                let (serve, shared) = (serve.clone(), shared.clone());
+                let stream = stream.into_std();
+                conns.spawn_on(
+                    async move {
+                        let _slot = slot;
+                        match stream.and_then(TcpStream::from_std) {
+                            Ok(stream) => serve(stream, remote, shared).await,
+                            Err(e) => warn!(%remote, error = %e, "connection not served"),
+                        }
+                    },
+                    workers.next(),
+                );
             }
             Err(e) => {
                 warn!(error = %e, "accept failed");
@@ -1206,6 +1290,41 @@ mod tests {
             .await
             .expect("drain ends once the connection closes")
             .unwrap();
+    }
+
+    /// With [`Workers`], connections are served on their threads, under
+    /// the same limit and the same drain at shutdown.
+    #[tokio::test]
+    async fn workers_serve_and_drain_connections() {
+        let workers = Workers::new(NonZeroUsize::new(2).unwrap()).unwrap();
+        let s = server_with(opts().workers(Some(workers)));
+        let addr = s.local_addr();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let run = tokio::spawn({
+            let s = s.clone();
+            async move {
+                s.run_until(async {
+                    let _ = rx.await;
+                })
+                .await;
+            }
+        });
+        let mut conns = Vec::new();
+        for _ in 0..5 {
+            let mut c = TcpStream::connect(addr).await.unwrap();
+            auth(&mut c).await;
+            conns.push(c);
+        }
+        assert_eq!(s.open_connections(), Some(5));
+        tx.send(()).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!run.is_finished(), "open connections are drained first");
+        drop(conns);
+        tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .expect("drain ends once the connections close")
+            .unwrap();
+        assert_eq!(s.open_connections(), Some(0));
     }
 
     #[tokio::test]
