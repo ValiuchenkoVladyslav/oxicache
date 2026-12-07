@@ -133,7 +133,7 @@ impl Central {
 /// outside every allocator's arena, so unmapping it returns it at once.
 /// Release with [`unmap`] and the same `len`.
 pub fn map_anon(len: usize) -> NonNull<u8> {
-    #[cfg(unix)]
+    #[cfg(all(unix, not(miri)))]
     // SAFETY: a fresh private anonymous mapping; nothing else refers to it.
     unsafe {
         let p = libc::mmap(
@@ -149,7 +149,7 @@ pub fn map_anon(len: usize) -> NonNull<u8> {
         }
         NonNull::new_unchecked(p.cast())
     }
-    #[cfg(not(unix))]
+    #[cfg(any(not(unix), miri))]
     // SAFETY: `anon_layout` is nonzero-sized and valid.
     unsafe {
         let p = std::alloc::alloc_zeroed(anon_layout(len));
@@ -162,12 +162,13 @@ pub fn map_anon(len: usize) -> NonNull<u8> {
 /// # Safety
 /// `p` and `len` must come from one [`map_anon`] call, and nothing may use
 /// the memory afterwards.
+#[cfg_attr(loom, allow(dead_code))] // Loom's buckets live on the heap.
 pub unsafe fn unmap(p: NonNull<u8>, len: usize) {
-    #[cfg(unix)]
+    #[cfg(all(unix, not(miri)))]
     unsafe {
         libc::munmap(p.as_ptr().cast(), len);
     }
-    #[cfg(not(unix))]
+    #[cfg(any(not(unix), miri))]
     unsafe {
         std::alloc::dealloc(p.as_ptr(), anon_layout(len));
     }
@@ -181,7 +182,7 @@ fn anon_layout(len: usize) -> std::alloc::Layout {
 /// A `REGION`-byte mapping aligned to [`HUGE`] and advised towards huge
 /// pages. Never unmapped; regions live as long as the process.
 fn map_region() -> usize {
-    #[cfg(unix)]
+    #[cfg(all(unix, not(miri)))]
     // SAFETY: only the surplus head and tail of a fresh mapping are
     // unmapped, and nothing has handed out addresses in them yet.
     unsafe {
@@ -200,7 +201,7 @@ fn map_region() -> usize {
         libc::madvise(aligned as *mut libc::c_void, REGION, libc::MADV_HUGEPAGE);
         aligned
     }
-    #[cfg(not(unix))]
+    #[cfg(any(not(unix), miri))]
     // SAFETY: fresh allocation of a nonzero, valid layout; leaked on purpose.
     unsafe {
         let layout = std::alloc::Layout::from_size_align(REGION, 64).expect("region layout");
@@ -278,7 +279,7 @@ pub fn free(p: NonNull<u8>, class: u8) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
 

@@ -42,13 +42,17 @@
 //! a live one is evicted), when a reader finds it and the mutex is free, or
 //! when the crawler ([`Shard::crawl`]) walks past.
 
+#[cfg(loom)]
+use loom::sync::atomic::{AtomicU8, AtomicU32, fence};
 use std::collections::VecDeque;
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 use std::sync::atomic::{
-    AtomicBool, AtomicU8, AtomicU32, AtomicU64,
+    AtomicBool, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
 };
+#[cfg(not(loom))]
+use std::sync::atomic::{AtomicU8, AtomicU32, fence};
 
 use crossbeam_epoch::Guard;
 use parking_lot::Mutex;
@@ -198,9 +202,15 @@ struct Header {
     /// The deadline, a clock reading up to [`MAX_DEADLINE`]; zero is no
     /// deadline. One word, so the check every lookup makes is one load.
     deadline: u64,
+    /// Under loom, stands for the key and value bytes: reads of them and
+    /// the final drop go through it, so loom reports a read that is not
+    /// ordered before the entry's reclamation.
+    #[cfg(loom)]
+    bytes: loom::cell::UnsafeCell<()>,
 }
 
 const HEADER: usize = std::mem::size_of::<Header>();
+#[cfg(not(loom))]
 const _: () = assert!(HEADER == 32, "entry header must stay 32 bytes");
 /// Latest deadline an entry is given: 2^40 ms is about 34 years of uptime,
 /// so a later one is as good as none.
@@ -270,10 +280,12 @@ impl Drop for Entry {
         if self.header().rc.fetch_sub(1, Release) != 1 {
             return;
         }
-        std::sync::atomic::fence(Acquire);
+        fence(Acquire);
         let (size, class) = (self.size(), self.header().class);
         // SAFETY: last handle; nobody else can observe the allocation.
         unsafe {
+            #[cfg(loom)]
+            self.header().bytes.with_mut(|_| ());
             std::ptr::drop_in_place(self.0.as_ptr());
             if class == GLIBC_CLASS {
                 std::alloc::dealloc(self.0.as_ptr() as *mut u8, glibc_layout(size));
@@ -342,6 +354,8 @@ impl Entry {
                 class,
                 stage: AtomicU8::new(YOUNG),
                 deadline,
+                #[cfg(loom)]
+                bytes: loom::cell::UnsafeCell::new(()),
             });
             let data = p.as_ptr().cast::<u8>().add(HEADER);
             std::ptr::copy_nonoverlapping(key.as_ptr(), data, key.len());
@@ -358,6 +372,8 @@ impl Entry {
 
     #[inline]
     fn data(&self) -> *const u8 {
+        #[cfg(loom)]
+        self.header().bytes.with(|_| ());
         // SAFETY: the key and value bytes follow the header.
         unsafe { self.0.as_ptr().cast::<u8>().add(HEADER) }
     }
@@ -622,7 +638,7 @@ impl Fifo {
         Some(e)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(loom)))]
     fn iter(&self) -> impl Iterator<Item = &Entry> {
         (0..self.len).map(|i| self.get(i).unwrap())
     }
@@ -1313,7 +1329,7 @@ impl Shard {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
     use crossbeam_epoch as epoch;

@@ -553,7 +553,7 @@ fn collect(guard: &epoch::Guard, retired: Retired) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
 
@@ -741,20 +741,22 @@ mod tests {
             c.set(format!("p{i}").as_bytes(), b"v").unwrap();
         }
         assert!(!crawler.step(&c), "no shard has a TTL entry");
+        // A TTL far beyond the real time the writes and the first pass take,
+        // even under Miri or a sanitizer: only `advance` expires them.
+        const TTL: u64 = 600_000;
         for i in 0..20_000u32 {
-            c.set_ex(format!("t{i}").as_bytes(), b"v", 1_000).unwrap();
+            c.set_ex(format!("t{i}").as_bytes(), b"v", TTL).unwrap();
         }
         let used = c.used_bytes();
         // Nothing expired yet: one pass over every shard reclaims nothing.
         while crawler.step(&c) {}
         assert_eq!(c.len(), 25_000);
-        // Having found nothing, the next pass waits twice the minimum, even
-        // though the entries have expired meanwhile.
+        // Having found nothing, the next pass waits twice the minimum.
         assert!(crawler.sched.iter().all(|s| s.wait == 2 * CRAWL_MIN_WAIT));
         c.advance(1_500);
         assert!(!crawler.step(&c));
         assert_eq!(c.len(), 25_000);
-        c.advance(1_000);
+        c.advance(TTL);
         let mut steps = 1;
         while crawler.step(&c) {
             steps += 1;

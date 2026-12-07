@@ -12,6 +12,14 @@ parking_lot = "0.13"
 crossbeam-epoch = "0.9"
 libc = "0.2"
 
+# Loom model checking of the index: `table::loom_tests` gives the command.
+[target.'cfg(loom)'.dependencies]
+loom = "0.7"
+crossbeam-epoch = { version = "0.9", features = ["loom"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(loom)"] }
+
 [features]
 # `Cache::for_tests` and `Cache::advance` (a clock offset, so TTL tests need
 # not sleep). The offset costs an atomic load per clock read: never enable

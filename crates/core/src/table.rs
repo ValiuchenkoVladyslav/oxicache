@@ -38,17 +38,26 @@
 //! crafted to share buckets therefore cost at most the two buckets they
 //! land in, and the table stays bounded by the number of live entries.
 
+#[cfg(loom)]
+use loom::sync::atomic::{AtomicU64, AtomicUsize, fence};
 use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
 use std::ops::Deref;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*, fence};
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering::*;
+#[cfg(not(loom))]
+use std::sync::atomic::{AtomicU64, AtomicUsize, fence};
 
 use crossbeam_epoch::{self as epoch, Atomic, Guard, Owned};
 
 use super::shard::Entry;
 
 const SLOTS: usize = 8;
+#[cfg(not(loom))]
 const MIN_BUCKETS: usize = 64;
+/// Few buckets, so a loom model fills them, and grows, in a few inserts.
+#[cfg(loom)]
+const MIN_BUCKETS: usize = 4;
 /// Grow when the table is this full (in eighths).
 const MAX_LOAD_EIGHTHS: usize = 7;
 const MAX_KICKS: usize = 256;
@@ -99,15 +108,43 @@ impl Bucket {
 /// those from a thread arena, and every doubling of the index then leaves
 /// the previous array behind as a hole the arena keeps resident — measured
 /// at ~12 B per cached entry on top of the index itself.
+#[cfg(not(loom))]
 struct Buckets {
     ptr: std::ptr::NonNull<Bucket>,
     len: usize,
 }
 
+/// Under loom, an atomic is more than its bits and cannot live in zeroed
+/// pages: the buckets are built one by one on the heap.
+#[cfg(loom)]
+struct Buckets(Box<[Bucket]>);
+
+#[cfg(loom)]
+impl Buckets {
+    fn new(len: usize) -> Self {
+        Self(
+            (0..len)
+                .map(|_| Bucket(std::array::from_fn(|_| AtomicU64::new(0))))
+                .collect(),
+        )
+    }
+}
+
+#[cfg(loom)]
+impl Deref for Buckets {
+    type Target = [Bucket];
+    fn deref(&self) -> &[Bucket] {
+        &self.0
+    }
+}
+
+#[cfg(not(loom))]
 // SAFETY: the buckets are atomics; the mapping is owned by this value.
 unsafe impl Send for Buckets {}
+#[cfg(not(loom))]
 unsafe impl Sync for Buckets {}
 
+#[cfg(not(loom))]
 impl Buckets {
     fn new(len: usize) -> Self {
         // Zero pages are empty buckets, and pages satisfy `Bucket`'s 64-byte
@@ -117,6 +154,7 @@ impl Buckets {
     }
 }
 
+#[cfg(not(loom))]
 impl std::ops::Deref for Buckets {
     type Target = [Bucket];
     #[inline(always)]
@@ -126,6 +164,7 @@ impl std::ops::Deref for Buckets {
     }
 }
 
+#[cfg(not(loom))]
 impl Drop for Buckets {
     fn drop(&mut self) {
         // SAFETY: mapped by `new` with this size; the table is being dropped.
@@ -157,6 +196,11 @@ impl Table {
             mask: buckets - 1,
             owns: AtomicBool::new(true),
         }
+    }
+
+    #[cfg(all(test, loom))]
+    fn buckets_len(&self) -> usize {
+        self.buckets.len()
     }
 
     #[inline]
@@ -477,6 +521,8 @@ impl Index {
             }
             // A displacement overlapped the lookup; the key may have moved
             // from the bucket we read second to the one we read first.
+            #[cfg(loom)]
+            loom::thread::yield_now();
         }
     }
 
@@ -762,7 +808,7 @@ pub fn retire(entry: Entry, guard: &Guard) {
     unsafe { guard.defer_unchecked(move || drop(entry)) }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
 
@@ -1277,5 +1323,174 @@ mod tests {
         let g = epoch::pin();
         assert_eq!(idx.len(), 200);
         assert_eq!(count_ghosts(&idx, &g), idx.ghosts());
+    }
+}
+
+/// Loom models of the lock-free read side: every interleaving (up to the
+/// preemption bound) of a reader with the writer's displacement, growth,
+/// replacement and removal. Run with
+/// `RUSTFLAGS="--cfg loom --cfg crossbeam_loom" cargo test -p oxicache-core
+/// --release --lib loom`.
+#[cfg(all(test, loom))]
+mod loom_tests {
+    use super::*;
+    use loom::sync::Arc;
+
+    /// A hash with home bucket `home` (of [`MIN_BUCKETS`]) and tag `tag`.
+    fn hash(home: usize, tag: u16) -> u64 {
+        (u64::from(tag) << 32) | home as u64
+    }
+
+    fn entry(name: &str, value: &str, home: usize, tag: u16) -> (u64, Entry) {
+        let h = hash(home, tag);
+        (h, Entry::new(name.as_bytes(), value.as_bytes(), h, 0))
+    }
+
+    /// The tags `0x100 + i` whose alternate bucket from `home` is `alt`.
+    fn tags_with_alt(t: &Table, home: usize, alt: usize) -> impl Iterator<Item = u16> + '_ {
+        (0x100u16..).filter(move |&tag| t.alt(home, tag) == alt)
+    }
+
+    fn model(f: impl Fn() + Sync + Send + 'static) {
+        let mut b = loom::model::Builder::new();
+        b.preemption_bound.get_or_insert(3);
+        // The single-threaded setup alone makes more atomic accesses than
+        // the default 1000 branches allow.
+        b.max_branches = 100_000;
+        b.check(f);
+    }
+
+    /// A key in flight from its alternate bucket back to its home bucket,
+    /// while a reader looks it up home-first: the reader can see it in
+    /// neither, and only the `moving` seqlock tells it to look again.
+    #[test]
+    fn a_displaced_key_is_never_missed() {
+        model(|| {
+            let idx = Arc::new(Index::new());
+            let mut w = Writer::new();
+            let g = epoch::pin();
+            let t = idx.load(&g);
+            // K's buckets are 0 and 1. Bucket 1 is filled with keys whose
+            // home is 2 and alternate 1, put there because 2 was full;
+            // then 2 is emptied, so the walk moves one of them home.
+            let tk = tags_with_alt(t, 0, 1).next().unwrap();
+            let fill: Vec<_> = tags_with_alt(t, 2, 3)
+                .take(SLOTS)
+                .enumerate()
+                .map(|(i, tag)| entry(&format!("f{i}"), "f", 2, tag))
+                .collect();
+            for (h, e) in &fill {
+                assert!(idx.insert(&mut w, *h, e.clone(), &g).is_new());
+            }
+            let tw: Vec<u16> = tags_with_alt(t, 2, 1).take(SLOTS).collect();
+            for (i, &tag) in tw.iter().enumerate() {
+                let (h, e) = entry(&format!("w{i}"), "w", 2, tag);
+                assert!(idx.insert(&mut w, h, e, &g).is_new());
+            }
+            for (h, e) in &fill {
+                drop(idx.remove(&mut w, *h, e.key(), &g).unwrap());
+            }
+            for (i, tag) in tags_with_alt(t, 0, 1).take(SLOTS).enumerate() {
+                let (h, e) = entry(&format!("v{i}"), "v", 0, tag);
+                assert!(idx.insert(&mut w, h, e, &g).is_new());
+            }
+            // The walk starts from bucket 1 (the seed is odd) at a slot the
+            // seed's next value picks: that slot's key is the one moved.
+            assert_eq!(idx.w.kick_seed.load(Relaxed) & 1, 1);
+            let moved = (next_seed(idx.w.kick_seed.load(Relaxed)) >> 33) % SLOTS;
+            drop(g);
+
+            let reader = {
+                let idx = idx.clone();
+                let tag = tw[moved];
+                loom::thread::spawn(move || {
+                    let g = epoch::pin();
+                    let key = format!("w{moved}");
+                    let e = idx.get(hash(2, tag), key.as_bytes(), &g);
+                    assert_eq!(e.expect("never invisible").value(), b"w");
+                })
+            };
+            let g = epoch::pin();
+            let (h, k) = entry("k", "k", 0, tk);
+            assert!(idx.insert(&mut w, h, k, &g).is_new());
+            drop(g);
+            reader.join().unwrap();
+            // The model did exercise the move back home.
+            let g = epoch::pin();
+            let t = idx.load(&g);
+            assert!(t.bucket(2).0.iter().any(|s| s.load(Relaxed) != 0));
+        });
+    }
+
+    /// A reader racing a resize finds its key in the old table or the new
+    /// one, and the old table outlives the reader's pin.
+    #[test]
+    fn a_reader_survives_growth() {
+        model(|| {
+            let idx = Arc::new(Index::new());
+            let mut w = Writer::new();
+            let g = epoch::pin();
+            let cap = MIN_BUCKETS * SLOTS * MAX_LOAD_EIGHTHS / 8;
+            let keys: Vec<(u64, Entry)> = (0..cap)
+                .map(|i| entry(&format!("g{i}"), "g", i % MIN_BUCKETS, 0x100 + i as u16))
+                .collect();
+            for (h, e) in &keys {
+                assert!(idx.insert(&mut w, *h, e.clone(), &g).is_new());
+            }
+            drop(g);
+            let (h0, e0) = (keys[0].0, keys[0].1.clone());
+            drop(keys);
+            let reader = {
+                let idx = idx.clone();
+                loom::thread::spawn(move || {
+                    let g = epoch::pin();
+                    let e = idx.get(h0, e0.key(), &g).expect("present throughout");
+                    assert_eq!(e.value(), b"g");
+                })
+            };
+            let g = epoch::pin();
+            let before = Table::buckets_len(idx.load(&g));
+            let (h, e) = entry("last", "g", 1, 0x7777);
+            assert!(idx.insert(&mut w, h, e, &g).is_new());
+            assert!(Table::buckets_len(idx.load(&g)) > before, "grew");
+            drop(g);
+            reader.join().unwrap();
+        });
+    }
+
+    /// A reader racing a replacement and then a removal sees the old value,
+    /// the new one or nothing, and a handle it cloned stays valid after the
+    /// writer retired the entry.
+    #[test]
+    fn replace_and_remove_retire_safely() {
+        model(|| {
+            let idx = Arc::new(Index::new());
+            let mut w = Writer::new();
+            let (h, a) = entry("k", "a", 1, 0x123);
+            {
+                let g = epoch::pin();
+                assert!(idx.insert(&mut w, h, a, &g).is_new());
+            }
+            let reader = {
+                let idx = idx.clone();
+                loom::thread::spawn(move || {
+                    let held = {
+                        let g = epoch::pin();
+                        idx.get(h, b"k", &g).map(|e| Entry::clone(&e))
+                    };
+                    if let Some(e) = held {
+                        assert!(e.value() == b"a" || e.value() == b"b");
+                    }
+                })
+            };
+            {
+                let g = epoch::pin();
+                let (_, b) = entry("k", "b", 1, 0x123);
+                let old = idx.insert(&mut w, h, b, &g).replaced().unwrap();
+                retire(old, &g);
+                retire(idx.remove(&mut w, h, b"k", &g).unwrap(), &g);
+            }
+            reader.join().unwrap();
+        });
     }
 }
