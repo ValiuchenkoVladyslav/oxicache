@@ -520,8 +520,13 @@ const FLUSH_ENTRIES: usize = 256;
 /// huge values do not sit in a bag for hundreds of requests.
 const FLUSH_BYTES: usize = 1 << 20;
 
+/// Small entries a thread may retire between flushes.
+const FLUSH_SMALL: usize = 16;
+
 thread_local! {
-    static RETIRED: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    /// Small entries, large entries and the bytes of the large ones this
+    /// thread has retired since its last flush.
+    static RETIRED: Cell<(usize, usize, usize)> = const { Cell::new((0, 0, 0)) };
 }
 
 /// Hand this thread's retired entries to the collector and reclaim what is
@@ -529,31 +534,31 @@ thread_local! {
 /// at most 8 bags then, which a batch of replacements outpaces many times
 /// over; without flushing, a write-heavy load grows without bound.
 ///
-/// Small entries (`Retired::small`) flush at once: their chunks are still
-/// cache-hot when freed and the next allocation reuses them warm, which
-/// deferral measurably loses (+7 % on the eviction profile). Large values
-/// are copied with streaming stores and gain nothing from warm chunks, so
-/// their retirements are batched up to a threshold, sparing the global
-/// epoch/queue traffic (`try_advance` scans every thread) on most batches
-/// (−13 % user CPU on the 4 KiB write profile).
+/// A flush costs about 1,700 instructions (a 2 KiB bag copied to the
+/// global queue and back, the scan of every thread's epoch), more than the
+/// rest of a small write, so retirements are batched. Small entries flush
+/// every [`FLUSH_SMALL`]: few enough that their chunks are still in the
+/// cache when the next allocations reuse them (an overwrite takes 381 ns
+/// against 496 ns flushing each time, an evicting write 484 against 613).
+/// Large values are copied with streaming stores and gain nothing from warm
+/// chunks, so they wait for [`FLUSH_ENTRIES`] or [`FLUSH_BYTES`].
 #[inline]
 fn collect(guard: &epoch::Guard, retired: Retired) {
-    if retired.small > 0 {
-        RETIRED.with(|r| r.set((0, 0)));
-        guard.flush();
+    if retired.small + retired.large == 0 {
         return;
     }
-    if retired.large == 0 {
-        return;
-    }
-    let (n, b) = RETIRED.with(|r| {
-        let (n, b) = r.get();
-        let t = (n + retired.large, b + retired.large_bytes);
+    let (small, n, b) = RETIRED.with(|r| {
+        let (small, n, b) = r.get();
+        let t = (
+            small + retired.small,
+            n + retired.large,
+            b + retired.large_bytes,
+        );
         r.set(t);
         t
     });
-    if n >= FLUSH_ENTRIES || b >= FLUSH_BYTES {
-        RETIRED.with(|r| r.set((0, 0)));
+    if small >= FLUSH_SMALL || n >= FLUSH_ENTRIES || b >= FLUSH_BYTES {
+        RETIRED.with(|r| r.set((0, 0, 0)));
         guard.flush();
     }
 }
