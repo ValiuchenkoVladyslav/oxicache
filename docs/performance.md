@@ -751,7 +751,7 @@ Engine microbenchmark, single thread, 64 MiB, minimum of 7 runs (noise on this b
 
 | where | input | requirement | choice |
 |---|---|---|---|
-| server key → shard, bucket, tag | keys chosen by clients, often derived from end-user input | random per process, hard to collide on purpose, a few ns | `rapidhash::fast::RandomState`, with the index made collision-proof (below) |
+| server key → shard, bucket, tag | keys chosen by clients, often derived from end-user input | random per process, hard to collide on purpose, a few ns | `rapidhash::fast::RandomState`, with the index made collision-proof (below); since round 26 its output goes through one more multiply before it is split into fields |
 | cluster ring, Rust and TypeScript clients | server names, keys | identical in both languages with no shared secret, so it cannot be keyed | MurmurHash3 x86_32, seed 0: the `murmur3` crate and the `murmur-hash` npm package (native ESM, no dependencies, side-effect free), replacing the hand-written copies. `testdata/ring.tsv` and the published vectors pin both |
 | token check | the client's token | constant time | `subtle::ConstantTimeEq`, replacing a hand-written fold the compiler was free to short-circuit |
 
@@ -1071,3 +1071,681 @@ are not pipelined (−45 % at 8 × 1) but loses throughput at 64 × 1. Without w
 connections pile up unevenly on the threads that accept them. That is the next thing to
 measure (accept balancing, e.g. one `SO_REUSEPORT` listener per thread or round-robin
 handoff) before any change; nothing is kept from this round.
+
+## Round 23: adaptive eviction, CAR with its ghosts in the index (2026-12-06)
+
+The segmented LRU of round 17 fixed what S3-FIFO got wrong here (the `shift` trace, and bytes
+per record) but its split is static: 20 % / 40 % / 40 % whatever the workload. This round
+replaces it with CAR (Bansal & Modha, FAST '04: ARC's adaptive split between recency and
+frequency, on CLOCK queues), under one bar: no worse than the segmented LRU on hit ratio,
+memory per record, or CPU. `crates/core/src/slru.rs` became `car.rs` (`shard.rs` since round 25); the policy is described
+at its top.
+
+What makes it fit that bar:
+
+- **Ghosts cost no memory.** ARC needs to remember what it evicted. Here an evicted entry's
+  index slot keeps its 16-bit tag, a two-bit note and a 45-bit sequence number, with the low
+  bit set where an entry address has a zero. The index is 7/16 to 7/8 full, so the slots are
+  there. An insert takes an empty slot, else the oldest ghost in the bucket; an insert that
+  finds a ghost with its tag consumes it. Only the tag is compared (about one new key in ten
+  thousand finds another key's ghost).
+- **Lookups got cheaper, not dearer.** Tags are never zero now, so one masked compare tells a
+  live entry of the right tag from an empty slot, a ghost and every other entry. A separate
+  test of the ghost bit had cost reads 5-14 %.
+- **A hit is one flag store, at most twice per stay.** No clock read, no age, and the header
+  field for the last access time is gone.
+- **Two queues instead of three**, and no rebalancing pass after each write: all moves happen
+  at the tail a write is evicting from.
+
+### Hit ratio
+
+Miss ratio, 4M requests after 800k of warm-up, 200 B values, GET then SET on a miss. The four
+traces of `bench/hitratio` plus six added this round (`loop`: Zipf plus a scan over the same
+150k keys every 200k requests; `decay`: keys popular when new, fading; `lfu`: Zipf(0.7) over
+5M keys; `burst` / `burst2`: `onehit` with every one-off key read back once / twice within 8
+requests of its write; `queue`: the same, read once 500-5000 requests later). Segmented LRU
+(commit `a9a5f34`) → this round, 4 shards:
+
+| items | zipf | onehit | scan | shift | loop | decay | lfu | burst | burst2 | queue |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 5,000 | 0.469 → 0.402 | 0.806 → 0.727 | 0.732 → 0.685 | 0.753 → 0.740 | 0.732 → 0.685 | 0.629 → 0.615 | 0.955 → 0.900 | 0.538 → 0.491 | 0.416 → 0.369 | 0.538 → 0.508 |
+| 20,000 | 0.355 → 0.302 | 0.738 → 0.661 | 0.655 → 0.603 | 0.590 → 0.551 | 0.655 → 0.603 | 0.539 → 0.527 | 0.911 → 0.842 | 0.492 → 0.454 | 0.384 → 0.344 | 0.492 → 0.453 |
+| 60,000 | 0.262 → 0.227 | 0.677 → 0.609 | 0.593 → 0.540 | 0.429 → 0.346 | 0.592 → 0.537 | 0.469 → 0.458 | 0.851 → 0.779 | 0.452 → 0.423 | 0.356 → 0.322 | 0.452 → 0.423 |
+| 100,000 | 0.220 → 0.197 | 0.647 → 0.596 | 0.568 → 0.551 | 0.338 → 0.245 | 0.568 → 0.551 | 0.437 → 0.424 | 0.812 → 0.754 | 0.433 → 0.419 | 0.342 → 0.317 | 0.433 → 0.419 |
+| 119,837 (32 MiB) | 0.205 → 0.183 | 0.637 → 0.582 | 0.567 → 0.512 | 0.310 → 0.246 | 0.567 → 0.512 | 0.426 → 0.422 | 0.796 → 0.732 | 0.426 → 0.407 | 0.336 → 0.309 | 0.426 → 0.407 |
+| 240,000 | 0.148 → 0.139 | 0.598 → 0.560 | 0.512 → 0.485 | 0.245 → 0.245 | 0.138 → 0.087 | 0.384 → 0.378 | 0.726 → 0.675 | 0.402 → 0.392 | 0.316 → 0.298 | 0.402 → 0.392 |
+| 400,000 | 0.111 → 0.108 | 0.573 → 0.549 | 0.495 → 0.473 | 0.245 → 0.245 | 0.020 → 0.020 | 0.357 → 0.349 | 0.663 → 0.630 | 0.386 → 0.383 | 0.300 → 0.290 | 0.386 → 0.383 |
+
+3-9 % fewer misses averaged over the ten traces, depending on size. Run at nine sizes (the
+seven above, and 57,000 and 114,000, where the index is fullest and has fewest ghosts; 60,000
+and 119,837 are where it has just doubled and has most) with 1, 4 and 16 shards: 270 cells,
+269 at or below the segmented LRU.
+
+Where it is not ahead: `loop` when the cache holds most of everything the trace touches
+(350k keys). At 240,000 items on one shard it is 0.087 against 0.083 (with 4 and 16
+shards the segmented LRU is at 0.138 and 0.166 there, this policy at 0.087 and 0.088). At
+300,000 items on one shard it is 0.040 against 0.034 over 4M requests; over 16M, 0.031
+against 0.030 there and 0.013 against 0.011 at 330,000: within 0.002 once the split has
+settled, a few scan periods slower getting there. With mixed value sizes (20 B to 3 KB by
+key, same byte budgets) every cell was ahead but that one region again (0.047 against 0.040
+over 4M requests, 0.038 against 0.037 over 16M).
+
+(Round 24 found a case these traces do not contain, where this round's policy never
+recovers, and fixes it.)
+
+### What had to be added to plain CAR
+
+Each row is a version measured against the segmented LRU and what it lost on, at 100,000
+items unless a size is given:
+
+| version | result | verdict |
+|---|---|---|
+| CAR as published: RECENT's target starts at 0 and moves one entry per ghost hit | `shift` at 400k items 0.257 against 0.245: a cache larger than a sliding working set evicts new keys while it learns | target starts at half and moves four entries per ghost hit |
+| any hit moves an entry to FREQUENT (CAR's rule) | `burst` 0.476 and `queue` 0.476 against 0.433: every one-off key that is read back is carried into FREQUENT | rejected |
+| a new entry's first hit counts half for its first 64 writes | fixes `burst` (0.404); `burst2` 0.356 against 0.342, `queue` unchanged | rejected |
+| hits in those 64 writes ignored (LRU-K's correlated reference period) | `burst` 0.404, `burst2` 0.306; `queue` still 0.476 | not enough alone |
+| two hits always needed, hits in youth counting as one | never behind, but gives back 15-70 % of the gain: `zipf` 0.207, `scan` 0.549, `lfu` 0.776 | kept as the cautious state of the next row |
+| one hit is enough while it pays, learned per shard | the table above | kept |
+| ghosts valid for as long as the index holds them | right after the index doubles it remembers more evictions than the shard has entries, and a scan that repeats is taken for a working set: `loop` at 119,837 items 0.577 against 0.567 | a ghost counts for 3/4 of the shard's entries in evictions (ARC keeps 1×; that left `decay` at 0.427 against 0.426 there) |
+| youth of 64 writes whatever the queue | a shard of a few large values never lets an entry grow up | 64 writes or a quarter of RECENT, whichever is less |
+
+How "while it pays" is learned. With every one-hit entry moved to FREQUENT, the share found
+hit again at FREQUENT's tail was 52-96 % on `zipf`, `onehit`, `scan`, `loop`, `lfu` and
+31-83 % on `decay`, against 0-1 % on `burst`, `burst2` and `queue` (and 0-9 % on `shift`,
+where moving them still helps at 20k items and makes no difference above). So the threshold
+is low, one in 17. The evidence costs nothing: an entry evicted from RECENT with one hit is
+marked in its ghost, and its key coming back is a point for; an entry moved to FREQUENT on
+one hit is flagged, and leaving FREQUENT hit or not is a point for or against. Tried and
+dropped on the way: a counter clamped to ±64 (a run of returns while FREQUENT was the queue
+being evicted from flipped it; `burst` at 400k came out 0.383-0.399 run to run; the tallies
+are now judged when they hold 256 one-hit entries, and halved, so every 128 after the
+first), and moving one in 16 or 64 one-hit entries to FREQUENT as probes while not
+admitting them (costs the read-back traces their margin, or learns too slowly).
+
+### Memory and CPU
+
+Memory per record is unchanged: 256 MiB, 4 shards, filled with unique keys until well past
+eviction, both engines hold the same items in the same RSS.
+
+| value | items | RSS per item, before | after |
+|---|---|---|---|
+| 16 B | 3,050,400 | 83.8 B | 83.8 B |
+| 200 B | 958,696 | 284.0 B | 284.0 B |
+| 1000 B | 228,260 | 1176.7 B | 1175.8 B |
+
+Engine alone, one shard, 16 B keys, 100 B values. Instructions are callgrind's, harness
+setup subtracted: 250k SETs drawing from 400k keys into 8 MiB (178k of them evict), then
+400k GETs (46k hits), or each SET read back at once.
+
+| work | before | after |
+|---|---|---|
+| 250k evicting SETs | 906.9M | 816.9M (−9.9 %) |
+| 400k GETs | 149.9M | 134.3M (−10.4 %) |
+| 250k SETs, each read back | 987.1M | 906.4M (−8.2 %) |
+
+Wall time, ns per key, min / median of 15 alternating runs pinned to one core (reads over 50k
+resident keys; writes draw from 400k keys into 8 MiB):
+
+| op | before, 100 B | after, 100 B | before, 1000 B | after, 1000 B |
+|---|---|---|---|---|
+| SET, evicting | 377.2 / 390.9 | 332.7 / 351.3 | 419.0 / 425.3 | 374.5 / 384.3 |
+| 16-key SET batch | 191.5 / 199.0 | 166.0 / 172.5 | 238.0 / 241.2 | 202.1 / 215.7 |
+| GET, hit | 50.0 / 51.4 | 45.1 / 45.9 | 48.9 / 51.0 | 44.6 / 45.2 |
+| GET, miss | 55.2 / 57.7 | 41.8 / 44.0 | 55.9 / 58.0 | 41.4 / 43.2 |
+| 16-key GET batch | 46.5 / 47.6 | 37.1 / 38.1 | 48.3 / 49.3 | 36.1 / 36.7 |
+
+90 % GET / 10 % SET over 2M skewed keys into 64 MiB, 16 shards, best / median of 7
+alternating 2 s runs: 2 threads 5.43 / 4.81 → 6.21 / 5.81 Mops/s, 4 threads (all the CPUs of
+this VM, so the load generator competes with itself) 7.63 / 6.43 → 8.10 / 6.53.
+
+Misses gain most: a key that is not there is now rejected by the masked compare without
+touching an entry more often than before, and the write path lost the rebalancing pass.
+
+Not measured: memcached is not installed on this box, so the memcached columns in
+`bench/hitratio/README.md` are round 17's; and the front ends, which this round does not
+touch.
+
+Tests: the index's ghosts (left by evictions only, never seen by readers including
+concurrent ones, taken oldest first, counted exactly through 300,000 rounds of churn at full
+load, dropped by a doubling), and the policy rule by rule (`car.rs`).
+
+## Round 24: a working set that turns over, and review fixes (2026-12-06)
+
+A review of round 23 found a state the policy does not leave. After a skewed phase RECENT's
+target is a few percent of the shard, which is right for that phase. If the workload then
+switches to keys it has never seen, read in a cycle that takes more than three quarters of
+the shard, every key is evicted from the small RECENT long before its turn comes round, and
+comes back after more evictions than a ghost counts for (round 23's 3/4 rule). Nothing is
+recognised, nothing moves the target, and FREQUENT keeps a shard full of keys nobody reads.
+Hit ratio over the last 10 of 60 rounds, one shard, cycle as a share of the entries the
+shard holds, after 30 requests per entry of Zipf(0.99) over 20 keys per entry:
+
+| items | engine | 50 % | 70 % | 80 % | 90 % | 97 % |
+|---|---|---|---|---|---|---|
+| 60,000 (index just doubled) | segmented LRU | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 |
+| | round 23 | 1.000 | 1.000 | 0.000 | 0.000 | 0.000 |
+| 57,000 (index full) | segmented LRU | 1.000 | 1.000 | 1.000 | 1.000 | 1.000 |
+| | round 23 | 1.000 | 1.000 | 1.000 | 1.000 | 0.000 |
+
+None of round 23's ten traces switches from a skewed phase to a cycle that nearly fills the
+cache, so its matrix did not show this.
+
+### The fix
+
+Counting ghosts for longer (ARC's one shard's worth) covers the roomy index but not the full
+one, where a ghost lasts a seventh of that: recovery took 14-46 rounds at 57,000 items, and
+`decay` was already the reason for 3/4. What was tried on top of it, each against the
+segmented LRU:
+
+| version | result | verdict |
+|---|---|---|
+| a ghost hit moves the target by 2^(age / ghosts held), for the ghosts that did not survive to be counted | recovers in 2-5 rounds; `loop` at 114k items, 16 shards 0.571 against 0.568 | rejected |
+| the same capped at 4× or 8× | no trace behind at the two sizes run (57k, 114k); 4-40 rounds in the full index | too slow |
+| the step doubles with each run of 8 ghost hits from the same queue | recovers in 2-3 rounds; `zipf`, `onehit`, `lfu`, `burst` give back most of round 23's gain, several cells behind | rejected |
+| a jump when ghosts come back to a shard with hardly a hit in it | during a 150k-key scan with no reads, new keys match old ghosts by their 16-bit tag often enough to trigger it: `scan` at 60k 0.598 against 0.592; with that excluded, one run in ten to thirty of a 1,781- or 3,562-entry shard still took 9-48 rounds, because in a full index hardly a ghost of that age survives at all | not on ghosts |
+| two witness keys per shard | below | kept |
+
+While RECENT is evicting keys that were never read, the shard remembers two of them by
+their full hash (under 100 bytes per shard with the counters): the first 64 evictions into
+such a run, the second 64 later, each replaced after as many evictions as the shard has
+entries. A witness written again says how long the cycle is. When two in a row come back
+from the same distance (within 1/32), the cycle fits the shard, and the shard had under one
+hit to two evictions between them, RECENT's target is raised to hold the cycle. A scan's
+keys do not come back; a cycle beside keys that are still being read is left to the ghosts;
+a cycle longer than the shard cannot be kept and is left alone. There is a test for each in
+`car.rs`, and the first fails with the rule switched off.
+
+(Round 25 found that "left to the ghosts" is the same stall again, and replaced the two
+conditions on hits with more witnesses.)
+
+The same harness after the fix (hit ratio over all 60 rounds, and the first round, counted
+from 0, with 99 % hits):
+
+| items | engine | 20 % | 50 % | 70 % | 80 % | 90 % | 97 % |
+|---|---|---|---|---|---|---|---|
+| 60,000, 1 shard | segmented LRU | 0.983, 1 | 0.983, 1 | 0.983, 1 | 0.958, 3 | 0.949, 4 | 0.948, 4 |
+| | this round | 0.967, 2 | 0.967, 2 | 0.965, 3 | 0.946, 4 | 0.948, 4 | 0.950, 3 |
+| 57,000, 1 shard | segmented LRU | 0.983, 1 | 0.983, 1 | 0.983, 1 | 0.958, 3 | 0.949, 4 | 0.948, 4 |
+| | this round | 0.983, 1 | 0.972, 2 | 0.952, 3 | 0.952, 3 | 0.941, 4 | 0.954, 3 |
+| 57,000, 16 shards | segmented LRU | | 0.983, 1 | 0.983, 1 | 0.958, 3 | 0.949, 4 | |
+| | this round | | 0.975, 2 | 0.957, 4 | 0.948, 6 | 0.950, 6 | |
+| 5,000, 1 shard | segmented LRU | 0.983, 1 | 0.983, 1 | 0.983, 1 | 0.958, 3 | 0.947, 4 | 0.948, 4 |
+| | this round | 0.969, 2 | 0.967, 3 | 0.966, 3 | 0.948, 4 | 0.950, 3 | 0.951, 3 |
+
+Thirty-two runs of a 3,562-entry shard with a full index and a 97 % cycle all reached 99 %
+in round 3. What is left is a trade, not a stall: a cycle the segmented LRU keeps on first
+sight (up to about 70 % of the shard) costs this policy one or two more rounds of misses,
+because a key has to come back before it is kept. Keeping new keys on sight is what would
+give up the scan results: the segmented LRU loses its hot set to a scan with no reads in it,
+and this policy does not (`scan` and `loop`, 0.60 against 0.66 at 20k items).
+
+### Hit ratio with the new trace
+
+`turn` is added to `bench/hitratio`: 300k requests of Zipf(0.99) over 1M keys, then a set of
+new keys read in a cycle eight times, the set being 4.5k, 18k, 52k, 90k then 216k keys.
+Segmented LRU → this round, miss ratio as in round 23 (1 / 4 / 16 shards where they differ):
+
+| items | turn |
+|---|---|
+| 5,000 | 0.851 → 0.830 / 0.831 / 0.833 |
+| 20,000 | 0.825 → 0.809 / 0.809 / 0.810 |
+| 57,000 | 0.741 → 0.730 / 0.734 / 0.727 |
+| 60,000 | 0.744 → 0.734 / 0.734 / 0.727 |
+| 100,000 | 0.590 → 0.565 / 0.568 / 0.565 |
+| 114,000 | 0.563 → 0.561 / 0.560 / 0.559 |
+| 119,837 | 0.566 → 0.562 |
+| 240,000 | 0.213 → 0.182 |
+| 400,000 | 0.139 → 0.141 |
+
+The other ten traces were run again at all nine sizes and three shard counts and are where
+round 23 left them, within the 0.005 that hash seeds move a cell between runs (two cells
+move more than that from run to run in either version: `scan` at 114k items on one shard
+comes out 0.518 or 0.551, and `lfu` at 57k on 4 shards 0.795 to 0.811). With `turn` that is
+297 cells, 293 at or below the segmented LRU. The four behind: `loop` at 240k items on one
+shard, 0.087 against 0.083 as before, and `turn` at 400k items at each shard count, 0.141
+against 0.139, which is the one more round described above. Averaged over the eleven traces
+it is 3-8 % fewer misses depending on size. The nearly-fits `loop` cases of round 23 and the
+mixed value sizes were run again too and are unchanged (300k items: 0.040 against 0.034 over
+4M requests, 0.031 against 0.030 over 16M; mixed sizes ahead in every cell, `turn` included,
+but `loop` at the 400k budget, 0.047 against 0.040).
+
+### Smaller things from the review
+
+- **A hit could undo the writer.** A reader records a hit by loading the flags and storing
+  them back with a bit set. `YOUNG` and `ONCE`, which only the writer changes, were in the
+  same byte, so a store computed before the writer ended an entry's youth put the bit back,
+  and an entry in FREQUENT with `YOUNG` set can never count a second hit. The review saw up
+  to 7 such entries at once with three readers aimed at the key being written, none in 6M
+  writes otherwise. The two bits are now in a byte of their own (`stage`, one of the header's
+  four spare bytes) that readers only load.
+- **Tiny queues.** In a RECENT of fewer than four entries no entry ever stopped being young,
+  so two hits did not count; and when a short RECENT shrank, the quarter mark jumped over
+  entries that then stayed young to the tail. Youth is now one write at least, and the
+  entries the mark jumps over grow up with it.
+- **One-hit tallies.** An entry evicted with one hit because a sweep had reached its bound
+  while one-hit entries were being admitted left a ghost that could count as wanted without
+  having been counted as seen. Both are counted now.
+
+### Memory and CPU
+
+Measured as in round 23, on a different host (absolute times are not comparable with that
+round's; before and after here are the segmented LRU and this round, run alternately).
+Memory per record is the same: identical item counts, 83.8 / 284.0 / 1176.0 B of RSS per
+item at 16 / 200 / 1000 B values against 83.8 / 284.1 / 1176.9.
+
+| work | segmented LRU | round 23 | this round |
+|---|---|---|---|
+| 250k evicting SETs | 907.8M | 816.9M | 823.9M (−9.2 %) |
+| 400k GETs | 149.9M | 134.3M | 135.0M (−10.0 %) |
+| 250k SETs, each read back | 982.8M | 906.4M | 912.1M (−7.2 %) |
+
+The witness compare, the second flag byte and the counters cost under 1 % of a write. Wall
+time on this host swings by 15 % between rounds of the same run, so only the medians say
+anything: over 41 alternating rounds at 100 B and 25 at 1000 B this round's median is below
+the segmented LRU's on all five operations at both sizes (SET 872.7 against 999.3 ns and
+847.6 against 936.9; GET hit 139.0 against 147.9 and 141.1 against 170.9; GET miss 147.1
+against 178.4 and 135.4 against 189.7). The minima agree on seven of the ten; the others
+are SET at 1000 B (+0.3 %), the 16-key SET batch at 100 B (+11 %, and −4 % in a 15-round
+run before it) and GET hit at 100 B (+9 %, and +2 % in that run; −6 % and −10 % by median).
+90 % GET / 10 % SET, 16 shards, best / median of 9: 2 threads 3.24 / 2.97 → 3.48 / 3.30
+Mops/s, 4 threads 4.75 / 4.55 → 5.28 / 5.03.
+
+### Simplification, and the deadline in one word
+
+Two changes after the fixes that alter no decision.
+
+A simplification pass: the index has one removal function, which leaves a ghost when given
+a note, instead of two; the replacement step reports whether it made room and counts its
+own evictions, instead of returning a three-way result for the caller to count; and the
+bench tool's trace generators that differed in a parameter are merged.
+
+The deadline is one 64-bit field of the header instead of a byte and a word put together
+on every read. The header is still 32 bytes and now has no spare ones (it had three); the
+deadline is still clamped to 40 bits, so its top three bytes are there if a field is ever
+needed.
+
+Checked three ways. Nine replays (the patterns of `zipf`, `onehit`, `scan`, `burst`, `queue`
+and `turn` on one shard of 600 to 20,000 entries, and mixed value sizes) end with the same
+entries in the same queues with the same flags, and the same target, tallies, ghost and
+eviction counts, compared by hash before and after each change. The bench tool's eleven
+traces are bit-identical. And instructions, counted with the key hash's seed fixed: with
+the per-process random seed the same binary varies by ±0.4 % from run to run on a million
+SETs, which is more than either change, and with it fixed the counts repeat exactly (they
+are a little higher than the table's, which had the random seed).
+
+| work | after the fixes | simplified | deadline in one word |
+|---|---|---|---|
+| 1M evicting SETs | 4,028.1M | 4,023.1M (−5 per SET) | 4,020.1M (−3 per SET) |
+| 400k GETs | 133.91M | 133.91M | 133.81M (−2 per hit) |
+| 1M SETs, each read back | 4,374.1M | 4,369.1M | 4,364.1M |
+
+Both are under 0.15 %: worth having for the code, not for the speed.
+
+Not measured, as in round 23: memcached, and the front ends.
+
+
+## Round 25: a second review, and a cycle kept in a busy shard (2026-12-06)
+
+A second review of the policy, and a second simplification pass, both on the code as round
+24 left it.
+
+### The stall was still there
+
+Round 24's rule raised RECENT's target for a cycle only in a shard with under one hit to two
+evictions, and only on witnesses evicted since the last hit. It called everything else "left
+to the ghosts", and in a full index the ghosts cannot do it: that was round 24's own finding.
+The review showed two ordinary ways of having hits in the shard, each of which brought the
+stall back. Hit ratio on the cycle's keys over 60 rounds, one shard, round 24's harness:
+
+- **Keys that are still being read.** One popular key of the old phase read with every key
+  of the cycle (a two-key GET): 0.000 for cycles of 80 to 97 % of the shard, against 0.945
+  to 0.958 for the segmented LRU.
+- **A few of the cycle's own keys read back.** After a `burst` phase, with 2 or 4 keys of
+  each round read once right after their write: 0.000 at 80, 90 and 97 % in a 5,000-entry
+  shard. With none read back it recovered in two or three rounds.
+
+The test round 24 wrote for the first case asserted the stall.
+
+### The rule without a condition on hits
+
+What says "cycle" is that keys come back from the same distance, and that does not depend
+on what else the shard serves. So the two conditions on hits are gone and there are more
+witnesses instead:
+
+- The shard remembers four of the keys RECENT evicts, by hash, taken at least 64 evictions
+  apart; a witness that has not come back after as many evictions as the shard has entries
+  is replaced.
+- When three in a row come back from the same distance (within 1/32), and that distance
+  with what RECENT holds is no more than the shard's entries, RECENT's target is raised to
+  the cycle and 1/32 more.
+
+Three returns, because one or two from one distance happen by chance among keys drawn from
+a popularity curve; two witnesses needing two returns scored the same or slightly worse
+over the matrix below. A scan's keys do not come back, and a cycle longer than the shard
+is rejected by the last condition, as before.
+
+The review's cases after the change, segmented LRU → this round (the range is over none, 2,
+4 and all of a round's keys read back):
+
+| case | items | 50 % | 80 % | 90 % | 97 % |
+|---|---|---|---|---|---|
+| popular key alongside | 5,000 | 0.983 → 0.968 | 0.959 → 0.950 | 0.945 → 0.952 | 0.948 → 0.953 |
+| | 57,000 | 0.983 → 0.973 | 0.958 → 0.958 | 0.949 → 0.958 | 0.948 → 0.958 |
+| | 60,000 | 0.983 → 0.967 | 0.958 → 0.964 | 0.950 → 0.959 | 0.947 → 0.965 |
+| | 57,000, 16 shards | | 0.959 → 0.957 | 0.949 → 0.956 | |
+| after `burst`, keys read back | 5,000 | | 0.983 → 0.973-0.974 | 0.983 → 0.971-0.972 | 0.950 → 0.971-0.972 |
+| | 57,000 | | 0.983 → 0.981-0.982 | 0.980 → 0.973-0.980 | 0.943 → 0.973-0.978 |
+
+Every case reaches 99 % hits in round 2 or 3 (4 or 5 on 16 shards). Where it is
+behind, it is by the round or two a key takes to come back before it is kept, which is
+round 24's trade and is what keeps a scan out.
+
+Round 24's own table, run again: within 0.002 of that round's for cycles of half the shard
+or less, and above it from 70 % up (60,000 items at 80 / 90 / 97 %: 0.963 / 0.964 / 0.954,
+from 0.946 / 0.948 / 0.950; 57,000 items: 0.960 / 0.963 / 0.965, from 0.952 / 0.941 /
+0.954).
+
+### Sixteen shards, and something that is not the policy
+
+On 16 shards with a popular key alongside and a cycle of 97 % of the entries, most runs end
+at 0.96 and reach 99 % in round 3. About one in ten ends lower, between 0.52 and 0.94; so
+does the segmented LRU, less often in these runs (0.827 twice in 72).
+
+It is not the policy. The shard is picked by the top bits of the key's hash, and for keys
+that share a prefix and count up, some hash seeds spread them unevenly:
+
+| keys | seeds with a shard over 105 % of its share | worst shard |
+|---|---|---|
+| `user:{i}`, 200k keys, 16 shards, 800 seeds | 2.5 % | 137 % (the emptiest 65 %) |
+| `k:{hex}`, the harness's keys | 1.0 % | 113 % |
+| the counter in the middle of the key, or random keys | none | 104 % |
+
+For the harness's 55,282-key cycle, 13 % of 24,000 seeds left at least one shard with more
+keys than it holds, up to eight of the sixteen (one shard had 146 % of its share, another
+54 %). The unevenness goes with the hasher's secrets, which are drawn once per process, so
+a process has it or does not, whatever seed each cache in it draws. In these runs they came
+unevenly: 5 of the first 20, then 1 of 50, then 8 of 60.
+
+A shard given more of the cycle than it holds cannot keep it, under either policy. Dumped
+shard by shard, every degraded shard was one with more keys than entries, and every shard
+at or under 100 % recovered. On one shard, with 16 keys or more over, both policies score
+0.000; with one key over, this round holds 0.89 (3,562 entries) or 0.955 (57,000) and the
+segmented LRU 0.000.
+
+Not changed in this round: it predates the policy work. Round 26 takes it up, and finds
+that the shard is one of three fields of the hash with the fault.
+
+### A trace for it
+
+None of the eleven traces has a cycle beside other traffic, which is how the stall got
+through round 24's matrix. `busy` is added to `bench/hitratio`: `turn`, with the Zipf
+requests going on while the set is read, one before each key of the cycle. Segmented LRU →
+this round (1 / 4 / 16 shards where they differ):
+
+| items | busy |
+|---|---|
+| 5,000 | 0.703 / 0.704 / 0.706 → 0.631 / 0.634 / 0.642 |
+| 20,000 | 0.639 / 0.640 / 0.640 → 0.575 / 0.576 / 0.578 |
+| 57,000 | 0.569 → 0.534 / 0.535 / 0.536 |
+| 60,000 | 0.566 / 0.566 / 0.567 → 0.522 / 0.522 / 0.523 |
+| 100,000 | 0.481 / 0.480 / 0.480 → 0.449 / 0.448 / 0.448 |
+| 114,000 | 0.460 / 0.460 / 0.461 → 0.400 / 0.392 / 0.407 |
+| 119,837 | 0.461 / 0.461 / 0.460 → 0.321 / 0.321 / 0.322 |
+| 240,000 | 0.239 → 0.250 / 0.249 / 0.249 |
+| 400,000 | 0.212 → 0.209 / 0.209 / 0.210 |
+
+Ahead by 0.03 to 0.14 at seven sizes, level at 400k, and behind at 240k. That one is the
+trade again, on the 90k-key set, which is 37 % of the cache there: the segmented LRU keeps
+new keys on first sight and misses the set for one round; this policy wants a key to come
+back first and misses it for about 1.6 (measured in windows of 200k requests: the set's
+keys miss in 1.00 and 0.48 of two windows against 0.86 and 0.00), and wins part of it back
+on the Zipf keys (0.19 against 0.20).
+
+### The matrix again
+
+All eleven earlier traces at nine sizes and three shard counts, 297 cells: 293 at or below
+the segmented LRU, and the same four behind as in round 24 (`loop` at 240k items on one
+shard, 0.087 against 0.083; `turn` at 400k at each shard count, 0.141 against 0.139).
+Averaged over the traces: 6.1, 7.3, 6.8, 8.2, 6.5, 5.2, 7.4, 5.8 and 2.8 % fewer misses,
+smallest size to largest. The ten traces of round 23 are where they were. `turn` moved
+where a set nearly fills the cache (1 / 4 / 16 shards, round 24 → this round):
+
+| items | turn |
+|---|---|
+| 57,000 | 0.730 / 0.734 / 0.727 → 0.725 / 0.721 / 0.724 |
+| 60,000 | 0.734 / 0.734 / 0.727 → 0.727 / 0.727 / 0.725 |
+
+These cells depend on the hash seed more than the others, because a witness that will
+never come back holds its slot for a shard's worth of evictions, and how old the four are
+when the set arrives decides how soon three of the new keys are remembered. Eight runs at
+57,000 items: 0.719 to 0.742 on one shard, 0.720 to 0.725 on four, 0.723 to 0.726 on
+sixteen; round 24's rule gave 0.730 to 0.742, 0.732 to 0.737 and 0.726 to 0.729. The
+segmented LRU is at 0.741, so one run in eight on one shard was behind it by 0.001 (and one
+single run before those came out at 0.746); with round 24's rule it was the same one in
+eight.
+
+### Smaller things
+
+- **Young for ever, again.** An overwrite leaves the old entry dead in its place and puts
+  the new one at the back, so the young entries are not always the last so many of the
+  queue, and the walk from a mark that round 24 used could pass one by: young to the tail,
+  never counting a second hit. The queue now counts how many of its last entries may be
+  young and walks exactly those.
+- **The two suspicions round 24 left open.** The one-hit score does lean against when
+  FREQUENT is empty: an entry moved there is the next to leave it and counts as unwanted.
+  Leaving those out changes the decision less often (85 flips to 16 at 1,000 items) and
+  the miss ratio by at most 0.0003 over three seeds, so it stays, with a note where the
+  score is kept. And an entry the index displaces is handled correctly.
+- **Tests.** One for each of the review's cases, for a cycle that cannot fit, for the
+  witnesses' spacing and lifetime, and for what the review found untested (the one-hit
+  tally at the sweep bound, expired entries leaving no ghost on any path, room made beyond
+  expired tails). Seven deliberate breakages of the rule and of those paths each fail one.
+
+### Simplification and names
+
+No decision changes in either: a replay of twenty scenarios (about six million operations,
+shards of 3 to 20,000 entries, every trace's pattern and mixed sizes) ends in the same
+state, compared by hash, before and after each.
+
+The shard's capacity moved into the queues' state, which took an argument off four
+functions; two one-use helpers are inlined; the index lost a `Default` nothing used. Then
+names: `car.rs` is `shard.rs` (it holds the shard, its queues and the entry layout; the
+policy is part of it), the queues' field, the youth and tally functions and a stage bit are
+named for what they do, and a queue has a front and a back, with "tail" kept for the
+policy's word for the next entry to leave.
+
+The pass also measured what each rule is worth, by switching it off, over 55 cells of
+trace and size, on the code as round 24 left it:
+
+| rule | without it |
+|---|---|
+| the bound on one replacement's sweep | hit ratio the same (0.012 % fewer misses in total), but the write that follows every entry being read twice holds the mutex for 1.3 ms at 100k entries and 11.2 ms at 1M, against 57-61 µs with it |
+| a ghost hit moving the target by four entries, not one | 0.18 % more misses |
+| the target starting at half, not at none | 0.22 % more misses |
+| round 24's witnesses | the traces barely move: on `turn` the rule fired at 5k and 20k items only, where the score was slightly better without it (0.8296 → 0.8293, 0.8089 → 0.8030), and never at 57k, 100k or 240k on one shard |
+
+So nothing committed showed what the witnesses are for, which is the other reason for
+`busy`.
+
+### Memory and CPU
+
+Memory per record is unchanged: the same item counts, 83.8 / 283.9 / 1175.8 B of RSS per
+item at 16 / 200 / 1000 B values against 83.8 / 284.0 / 1176.7 for the segmented LRU.
+
+Instructions, with the hash seed fixed as in round 24's last table:
+
+| work | round 24 | this round |
+|---|---|---|
+| 1M evicting SETs | 4,020.1M | 4,026.1M (+6 per SET) |
+| 400k GETs | 133.81M | 133.81M |
+| 1M SETs, each read back | 4,364.1M | 4,363.4M |
+
+Four witness compares on a new key instead of two: 0.15 % of an evicting SET, against the
+9 % that round 23 took off it. Reads are untouched.
+
+Not measured, as in round 23: memcached, and the front ends. Wall time was not measured
+again; the instruction counts are the evidence that it has not moved.
+
+
+## Round 26: the key hash, finished (2026-12-06)
+
+Round 25 found processes in which some shards are given more keys than others, and left it.
+This round finds why, finds the same fault in two more places, and fixes all three with one
+multiply.
+
+### What the hasher leaves undone
+
+For a key of at most 16 bytes, `rapidhash::fast` reads the first and the last eight bytes,
+xors one with a secret and the other with the seed, multiplies them to 128 bits and returns
+the low half xored with the high half. That is the whole hash: the library calls this
+flavour non-avalanching, and its `quality` flavour mixes twice more.
+
+Keys that share a prefix and count upwards leave one factor alone and change the other in
+a few bits (a digit is four bits of a byte). The product is then close to a sum of one step
+per digit, a lattice, and whether a lattice falls evenly on sixteen shards or on a table's
+buckets depends on the secret it was multiplied by. The secrets are drawn once per process.
+
+### Measured over secrets
+
+3,000 sets of secrets and seed, drawn as the library draws them (mixed 64-bit words), 100k
+keys of each shape, 16 shards, buckets sized for three keys each. "Uneven" is past what
+chance gives in any of the 3,000: a shard over 106.5 % of its share, or bucket counts whose
+variance is over 1.05 times their mean (1.0 for a random hash; random keys reach 1.019).
+
+| keys | secrets with an uneven shard | busiest shard | with uneven buckets | worst variance / mean | pairs of keys with one whole hash |
+|---|---|---|---|---|---|
+| `user:{i}` | 0.9 % | 120 % | 21 % | 2.3 | 0 |
+| `k:{hex}` (the harnesses' keys) | 1.2 % | 160 % | 26 % | 3.0 | 0 |
+| `k{i}` | 1.1 % | 122 % | 9 % | 2.4 | 81 on average |
+| `{i}` | 1.1 % | 153 % | 2 % | 2.5 | 88 on average |
+| `tenant:42:session:{i}` | 1.2 % | 138 % | 25 % | 4.9 | 0 |
+| `item:{i:012}` | 0.4 % | 108 % | 0.03 % | 1.6 | 0 |
+| a u64 counter, little / big endian | 0.9 % / 1.4 % | 126 % / 186 % | 7 % / 26 % | 2.8 / 4.0 | 0 |
+| 40 bytes ending in a counter | 1.0 % | 214 % | 27 % | 3.9 | 0 |
+| 100 bytes ending in a counter | 1.4 % | 140 % | 20 % | 2.6 | 0 |
+| a counter at the head or in the middle, or random keys | 0 | 105 % | 0 | 1.02 | 0 |
+
+Three faults, not one:
+
+- **Shards.** About one process in a hundred gives some shard more than its share for as
+  long as it runs, up to twice. On 256 shards 1.2 % of the samples have a shard over 130 %,
+  and the worst has 318 %.
+- **Buckets.** In one process in eight the same lattice crowds some buckets of the index.
+  This costs displacement work and not keys: 200k keys in a 256 MiB cache, which they do
+  not come near filling, lost none in 1,500 runs.
+- **Whole hashes.** Keys under eight bytes are read as two overlapping four-byte words, and
+  the length is added to the seed, so a key and another one byte longer can cancel exactly:
+  `k14766` and `k147766` in one of the processes looked at, and 81 pairs per 100k such
+  keys on average, at least 7 under every seed. Lookups compare whole keys, so nothing is
+  wrong; the pair shares a shard, both buckets and a tag for good, and one's ghost is the
+  other's.
+
+In the cache itself, with 5 % more room than 200k keys take over 16 shards, 17 of 1,500
+runs (300 processes, five key shapes) evicted keys that all fit: 31,727 of them in the
+worst (`k:{hex}`).
+
+There is another side to it. With most secrets the lattice is *more* even than chance, if
+the keys are every id of a range:
+
+| keys, 16 shards, 1,500 secrets | busiest shard over its share: median / 99th / worst, before | after |
+|---|---|---|
+| every `user:{i}` of 100k | 0.9 % / 6.8 % / 18.5 % | 2.1 % / 4.1 % / 4.7 % |
+| a random half of 200k | 1.8 % / 6.1 % / 12.2 % | 2.2 % / 4.0 % / 4.8 % |
+| a random tenth of 1M | 2.1 % / 4.1 % / 14.6 % | 2.1 % / 4.0 % / 5.1 % |
+
+A benchmark that writes keys 0 to N sees the left column's median. A cache holding the
+part of a key space that is in use sees the bottom row: no gain, and the bad tail.
+
+### Candidates
+
+Instructions per GET are callgrind's, hash seed fixed, 334.3 before. The fields are over
+39,000 samples (13 shapes, 3,000 secrets), except the first row's, which is from 800.
+
+| | per GET | shards | buckets | tags | whole-hash pairs |
+|---|---|---|---|---|---|
+| shard index from the hash times an odd constant | +1.0 | even | variance / mean still to 1.78 | to 11 times the expected collisions | stay |
+| the hash times the constant, high half xored into the low | +4.0 | even | even | even but for those pairs | stay |
+| the same with the key's length added first | +6.1 | even | even | even | none |
+| the hash times the constant to 128 bits, halves xored | +3.0 | even | even | even but for those pairs | stay |
+| **the same with the key's length added first** | **+4.0** | even | even | even | none |
+| `rapidhash::quality` | +10.0 | even | even | even | none |
+
+"Even" is no uneven sample in 39,000, with the worst busiest shard at 105.5 to 106.1 % and
+the worst bucket variance at 1.022 to 1.026: what random keys give (105.6 %, 1.019). The
+five full remixes cannot be told apart by any of it.
+
+Taken: the length added, one 64x64 multiply by 2^64/φ to 128 bits, and the halves xored
+(`spread` in `lib.rs`). It is the last step of the library's own `quality` flavour, without
+the multiply before it. Every bit of the result depends on every bit of the hasher's
+output, which the xor-shift form cannot say of its tag or its bucket bits. It is not a
+bijection of the 64-bit hash; in 3.9 billion keys it made no two hashes equal that were
+not.
+
+The hash is the one the index and the entry header keep, so nothing else changed.
+
+### What it costs
+
+| instructions, hash seed fixed | before | after |
+|---|---|---|
+| per GET, 1 shard / 16 shards | 334.28 / 334.36 | 338.29 / 338.35 (+4.0, 1.2 %) |
+| per evicting SET | 3,319.4 / 3,314.9 | 3,301.6 / 3,300.8 |
+| per SET read back | 3,644.1 / 3,637.9 | 3,656.5 / 3,647.0 |
+
+A SET runs the same four instructions more. Its totals move by half a percent either way
+because every key now sits in another bucket, so the displacement walks differ: one seed's
+noise, not a saving.
+
+Wall time could not be resolved on this machine: six alternating runs of five rounds gave a
+GET hit 84.0, 79.7 and 80.6 ns (before, the xor-shift form, `quality`) with the unchanged
+control engine moving between 86 and 98 ns in the same runs. The form taken was not timed;
+the instruction counts are the evidence.
+
+### What it changes
+
+Keys that fit are kept: the 5 %-spare fill above evicts in none of 1,500 runs, where it
+did in 17.
+
+The matrix of rounds 23 to 25 is where it was: 297 cells, the same four behind the
+segmented LRU by the same amounts (`loop` at 240k on one shard, `turn` at 400k), mean
+misses against it within 0.1 points at every size. Four cells moved by more than 0.0045
+from the run they are compared with. `lfu` at 57k on four shards is at 0.810, inside the
+0.795 to 0.811 that runs of unchanged code had shown. Three `turn` cells are lower, which
+is better: 0.719 and 0.725 at 57k on one and four shards, inside their earlier ranges, and
+0.724 at 60k on four shards, 0.003 under the lowest earlier run. The 24 oxicache cells of
+`bench/hitratio`'s table are the same to three places.
+
+Round 25's cycle on 16 shards (55,282 keys, 97 % of the entries, a popular key alongside),
+400 processes each way:
+
+| | mean | median | ends under 0.955 | under 0.85 | worst | 5th percentile |
+|---|---|---|---|---|---|---|
+| before | 0.943 | 0.960 | 11 % | 5.5 % | 0.557 | 0.794 |
+| after | 0.943 | 0.959 | 43 % | 0.5 % | 0.835 | 0.897 |
+
+The mean has not moved and the shape has. The runs that lost a fifth or more are gone,
+and four runs in ten now end a little short where one in ten did. That is chance, and it
+was owed: 55,282 keys dealt at random to 16 shards of 3,562 entries put more keys than
+entries in at least one of them 39 % of the time (each shard's count is 3,455 give or take
+57). The old hash paid less because the harness's keys are consecutive numbers. With a
+random one of every ten ids instead, 200 processes each way:
+
+| | mean | ends under 0.955 | under 0.85 | worst |
+|---|---|---|---|---|
+| before | 0.940 | 41 % | 1.0 % | 0.579 |
+| after | 0.942 | 42 % | 0.5 % | 0.816 |
+
+So the trade is: for 1.2 % of a GET's instructions, no process starts with a shard, a
+bucket or a pair of keys the hash has set against it; and a cache filled with every key of
+a consecutive range loses the better-than-chance split it had in nine processes of ten.
+
+### What is left
+
+Chance itself. A shard's share of the keys varies by one part in the square root of their
+number: 1.7 % at 3,500 keys a shard, 0.1 % at a million. A cycle or a working set that
+needs the last 3 % of a small sharded cache will find one shard short of it, under any
+hash. Shards lending each other budget would end that, and the imbalance popular keys
+cause as well; it was not looked at here.
+
+Two tests hold the fix, and fail without it: `user:{i}` keys under secrets that gave one
+shard 136 % of its share and another 64 %, which must now land within 6.4 % of even; and
+100k `k{i}` keys, which must get 100k hashes.

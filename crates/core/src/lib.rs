@@ -1,16 +1,18 @@
-//! Segmented-LRU cache (memcached's HOT/WARM/COLD). Keys are hashed once; the
-//! top bits pick a shard, which owns both the cuckoo index for its keys and
-//! the queues that decide what stays in it. Batch reads pin an epoch once and
+//! A byte-budgeted cache with adaptive eviction (CAR: ARC's balance between
+//! recency and frequency, on CLOCK queues). Keys are hashed once; the top
+//! bits pick a shard, which owns both the cuckoo index for its keys and the
+//! queues that decide what stays in it. Batch reads pin an epoch once and
 //! prefetch every key's candidate buckets before reading any of them.
 //!
 //! Entries may expire: a write can carry a TTL in milliseconds, kept as a
-//! deadline on a coarse monotonic clock in what was padding in the entry
-//! header. A lookup that finds an entry with a deadline reads the clock (at
-//! most once per call, so once per batch for the `_many` forms) and treats
-//! an expired entry as a miss; an entry without one never makes it read the
-//! clock. Expired entries are reclaimed wherever a shard meets them: before
-//! any live entry is evicted, by a reader that finds one, and by the
-//! background walk [`spawn_crawler`] starts for the ones nobody reads.
+//! deadline on a coarse monotonic clock in the entry header, which is no
+//! larger for it. A lookup that finds an entry with a deadline reads the
+//! clock (at most once per call, so once per batch for the `_many` forms)
+//! and treats an expired entry as a miss; an entry without one never makes
+//! it read the clock. Expired entries are reclaimed wherever a shard meets
+//! them: before any live entry is evicted, by a reader that finds one, and
+//! by the background walk [`spawn_crawler`] starts for the ones nobody
+//! reads.
 //!
 //! This crate is the engine alone, with no networking or async runtime: the
 //! `oxicache-server` crate puts TCP and HTTP front ends on top of it.
@@ -31,8 +33,8 @@
 //! ```
 
 mod clock;
+mod shard;
 mod slab;
-mod slru;
 mod table;
 
 use std::cell::Cell;
@@ -45,11 +47,26 @@ use std::time::Duration;
 /// The epoch-based reclamation [`Cache::get_in`] borrows entries under:
 /// `epoch::pin()` makes the [`Guard`](epoch::Guard) it takes.
 pub use crossbeam_epoch as epoch;
-use slru::MAX_DEADLINE;
-use slru::Retired;
-use slru::Shard;
-pub use slru::{Entry, TooLarge};
+pub use shard::{Entry, TooLarge};
+use shard::{MAX_DEADLINE, Retired, Shard};
 pub use table::EntryRef;
+
+/// Odd and without a pattern in its bits: 2^64 over the golden ratio.
+const SPREAD: u64 = 0x9E37_79B9_7F4A_7C15;
+
+/// The hash the shards and their indexes work with, made from the hasher's.
+///
+/// rapidhash's fast flavour does no finishing mix. For keys that share a
+/// prefix and count upwards its output can favour some shards and crowd
+/// some buckets, depending on the secrets the process drew, and keys under
+/// eight bytes that differ in length can share the whole hash. Adding the
+/// length and folding one more product makes every bit that comes out
+/// depend on every bit that went in (`docs/performance.md`, round 26).
+#[inline]
+fn spread(hash: u64, len: usize) -> u64 {
+    let wide = u128::from(hash.wrapping_add(len as u64)) * u128::from(SPREAD);
+    wide as u64 ^ (wide >> 64) as u64
+}
 
 pub struct Cache {
     shards: Box<[Shard]>,
@@ -83,7 +100,7 @@ pub struct Stats {
 
 impl Cache {
     /// Build a cache with `capacity` bytes split across `shards` (rounded up
-    /// to a power of two) independent segmented-LRU shards.
+    /// to a power of two) independent shards.
     pub fn new(capacity: NonZeroUsize, shards: NonZeroUsize) -> Self {
         let n = shards.get().next_power_of_two();
         // The shard index is the top log2(n) bits of the hash and must stay
@@ -137,7 +154,7 @@ impl Cache {
     fn locate(&self, key: &[u8]) -> (&Shard, u64) {
         let mut h = self.hasher.build_hasher();
         h.write(key);
-        let hash = h.finish();
+        let hash = spread(h.finish(), key.len());
         let idx = if self.shift == 64 {
             0
         } else {
@@ -171,7 +188,7 @@ impl Cache {
             return None;
         }
         shard.stats.get_hits.fetch_add(1, Relaxed);
-        e.touch(shard.clock());
+        e.touch();
         Some(e)
     }
 
@@ -213,7 +230,7 @@ impl Cache {
             });
             if let Some(e) = &e {
                 hits += 1;
-                e.touch(shard.clock());
+                e.touch();
             }
             found.push(e);
         }
@@ -258,7 +275,7 @@ impl Cache {
         let mut now = Now::new(self);
         let mut located: Vec<Write<'_, 'a>> = Vec::with_capacity(entries.size_hint().0);
         for (k, v, ttl) in entries {
-            slru::check_fits(k, v, self.per_shard)?;
+            shard::check_fits(k, v, self.per_shard)?;
             let (shard, hash) = self.locate(k);
             shard.prefetch(hash, &guard);
             let deadline = if ttl == 0 {
@@ -407,9 +424,9 @@ const CRAWL_MAX_WAIT: u64 = 60_000;
 const CRAWL_PAUSE: Duration = Duration::from_millis(1);
 const CRAWL_IDLE: Duration = Duration::from_millis(100);
 
-/// Memcached's LRU crawler reduced to what a TTL needs (see
-/// [`spawn_crawler`]). How often a shard is walked follows how much each
-/// pass finds.
+/// The schedule of the background walk that reclaims expired entries
+/// nobody reads (see [`spawn_crawler`]). How often a shard is walked
+/// follows how much each pass finds.
 struct Crawler {
     sched: Box<[Sched]>,
 }
@@ -563,6 +580,48 @@ mod tests {
         );
         assert!(c.del(b"42"));
         assert_eq!(c.len(), 9_999);
+    }
+
+    /// The cache's hasher with secrets under which it favours shards: of
+    /// these keys it gives one shard in sixteen 136 % of its share and
+    /// another 64 %.
+    #[test]
+    fn spread_evens_out_a_hasher_that_favours_shards() {
+        const SECRETS: [u64; 7] = [
+            0xd317_144e_6b63_2723,
+            0xc182_f916_c2e9_a4cd,
+            0xebb5_6669_c1fa_a520,
+            0x3f69_e6af_45bb_9f36,
+            0x0375_9da6_fa34_d9e7,
+            0x07af_1621_1f13_d3e9,
+            0x1cb2_c380_9d43_6cdf,
+        ];
+        let state = rapidhash::fast::SeedableState::custom(0x1a65_e967_a314_9ac5, &SECRETS);
+        let mut shards = [0u32; 16];
+        for i in 0..100_000 {
+            let key = format!("user:{i}");
+            let mut h = state.build_hasher();
+            h.write(key.as_bytes());
+            shards[(spread(h.finish(), key.len()) >> 60) as usize] += 1;
+        }
+        // 6250 each on average, and 77 is one standard deviation.
+        assert!(
+            shards.iter().all(|n| (5850..=6650).contains(n)),
+            "{shards:?}"
+        );
+    }
+
+    /// The hasher alone gives some pairs of these one hash, eighty or so
+    /// under most seeds: a key of some length and a key one byte longer.
+    #[test]
+    fn keys_of_different_lengths_get_different_hashes() {
+        let c = Cache::for_tests(1 << 20, 16);
+        let mut hashes: Vec<u64> = (0..100_000)
+            .map(|i| c.locate(format!("k{i}").as_bytes()).1)
+            .collect();
+        hashes.sort_unstable();
+        hashes.dedup();
+        assert_eq!(hashes.len(), 100_000);
     }
 
     #[test]

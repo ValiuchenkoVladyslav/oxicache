@@ -3,7 +3,7 @@ name = "oxicache-core"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "In-memory sharded segmented-LRU cache engine (memcached-style HOT/WARM/COLD) with TTLs, no networking"
+description = "In-memory sharded cache engine with adaptive eviction (CAR) and TTLs, no networking"
 
 [dependencies]
 thiserror.workspace = true

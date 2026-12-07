@@ -6,7 +6,7 @@ license.workspace = true
 # An application, not a library: the lib target exists for the binary and
 # for the workspace's tests, which run servers in-process.
 publish = false
-description = "In-memory cache server (TCP and HTTP front ends) using memcached-style segmented-LRU eviction"
+description = "In-memory cache server (TCP and HTTP front ends) with adaptive eviction (CAR)"
 
 [dependencies]
 oxicache-core.workspace = true
