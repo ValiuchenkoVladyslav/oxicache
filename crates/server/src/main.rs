@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use clap::builder::NonEmptyStringValueParser;
-use oxicache_server::{Cache, HttpServer, Options, Server};
+use oxicache_server::{Cache, HttpServer, Options, Server, Workers};
 use tracing::info;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -64,7 +64,9 @@ fn parse_size(s: &str) -> Result<NonZeroUsize> {
     NonZeroUsize::new(n).ok_or_else(|| "the capacity must not be zero".into())
 }
 
-#[tokio::main]
+/// The main thread accepts connections and waits for signals; the
+/// connections are served on the [`Workers`].
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     oxicache_wire::io::tune_allocator();
     tracing_subscriber::fmt()
@@ -84,6 +86,8 @@ async fn main() -> Result<()> {
     let opts = Options::new(args.token)
         .idle_timeout(Some(Duration::from_secs(args.idle_timeout.get())))
         .max_connections(Some(args.max_conns))
+        // One thread per CPU, as for the shards.
+        .workers(Some(Workers::new(shards)?))
         .tls(
             args.tls_cert
                 .as_deref()
