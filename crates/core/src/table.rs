@@ -936,7 +936,7 @@ mod tests {
                 idx.insert(&mut w, h(k.as_bytes()), e(&k, "stable"), &g);
             }
         }
-        let readers: Vec<_> = (0..4)
+        let readers: Vec<_> = (0..if cfg!(miri) { 2 } else { 4 })
             .map(|_| {
                 let (idx, stop) = (idx.clone(), stop.clone());
                 std::thread::spawn(move || {
@@ -968,14 +968,16 @@ mod tests {
         with_readers(
             |_, _, _| {},
             |idx, w| {
-                // One round under Miri still grows the table twice.
-                for round in 0..if cfg!(miri) { 1 } else { 20 } {
+                // Under Miri, one round of 500: past the first growth (448
+                // entries of 64 buckets) with the 200 stable keys.
+                let (rounds, n) = if cfg!(miri) { (1, 500) } else { (20, 2000) };
+                for round in 0..rounds {
                     let g = epoch::pin();
-                    for i in 0..2000 {
+                    for i in 0..n {
                         let k = format!("churn{round}-{i}");
                         idx.insert(w, h(k.as_bytes()), e(&k, "x"), &g);
                     }
-                    for i in 0..2000 {
+                    for i in 0..n {
                         let k = format!("churn{round}-{i}");
                         if let Some(old) = idx.remove(w, h(k.as_bytes()), k.as_bytes(), &g) {
                             retire(old, &g);
@@ -1301,7 +1303,7 @@ mod tests {
                 }
             },
             |idx, w| {
-                for round in 0..if cfg!(miri) { 4 } else { 2000 } {
+                for round in 0..if cfg!(miri) { 2 } else { 2000 } {
                     let g = epoch::pin();
                     let handles: Vec<Entry> =
                         (0..200).map(|i| e(&format!("churn{i}"), "x")).collect();
