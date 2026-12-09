@@ -1071,41 +1071,16 @@ impl Queues {
     }
 }
 
-/// Per-shard operation counters, summed by [`Cache::stats`](super::Cache::stats).
+/// Per-shard writer counters, summed by [`Cache::stats`](super::Cache::stats).
 /// On a line pair of their own (the alignment, inside the 128-aligned
-/// [`Shard`]) so the hits readers write never touch the index or queue lines.
+/// [`Shard`]). Readers count GETs and DELs on per-thread lines instead
+/// (`counters.rs`): a hot key's readers would all write this one.
 #[derive(Default)]
 #[repr(align(128))]
 pub(super) struct ShardStats {
-    pub(super) get_hits: AtomicU64,
-    pub(super) get_misses: AtomicU64,
-    pub(super) del_hits: AtomicU64,
-    pub(super) del_misses: AtomicU64,
     pub(super) evictions: AtomicU64,
     /// Entries reclaimed because their deadline passed.
     pub(super) expired: AtomicU64,
-}
-
-impl ShardStats {
-    #[inline]
-    pub(super) fn count_gets(&self, hits: u64, misses: u64) {
-        add_nonzero(&self.get_hits, hits);
-        add_nonzero(&self.get_misses, misses);
-    }
-
-    #[inline]
-    pub(super) fn count_dels(&self, hits: u64, misses: u64) {
-        add_nonzero(&self.del_hits, hits);
-        add_nonzero(&self.del_misses, misses);
-    }
-}
-
-/// Add `n` to `counter`; zero skips the shared line.
-#[inline]
-fn add_nonzero(counter: &AtomicU64, n: u64) {
-    if n > 0 {
-        counter.fetch_add(n, Relaxed);
-    }
 }
 
 /// Aligned so consecutive shards in the cache's slice never share a cache
@@ -2137,13 +2112,10 @@ mod tests {
         assert!(misses <= distinct, "{misses} misses for {distinct} keys");
     }
 
-    /// A look-aside read as `Cache` does it: a hit is counted, a miss
-    /// writes the key.
+    /// A look-aside read as `Cache` does it: a miss writes the key.
     fn access(s: &Shard, k: usize) -> bool {
         let found = hit(s, k);
-        if found {
-            s.stats.get_hits.fetch_add(1, Relaxed);
-        } else {
+        if !found {
             set(s, k, 100);
         }
         found

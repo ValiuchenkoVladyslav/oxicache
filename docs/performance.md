@@ -1830,3 +1830,56 @@ the median at 64 connections is level with memcached's and the single-connection
 the kernel's, not either server's. Pipelined loads are not in the table: this generator
 got 330–377k requests/s from memcached's text protocol at 32 in flight, far under what a
 tuned memcached client gets, so the row would not be a fair one.
+
+## Round 28: no shared write on a GET hit (2026-12-09)
+
+Two writes every GET made to lines other threads also write, found while looking at
+read-side contention. Engine microbenchmark: 4 KiB values, 4 vCPUs, best of 5, million
+GETs/s. "Borrow" is the entry used under the epoch pin; "+clone" also takes and drops a
+reference, as the TCP front end does for every hit of 1 KiB or more.
+
+| | 1 thread | 2 threads | 4 threads |
+|---|---|---|---|
+| one hot key, single GETs, borrow | 21.95 | 11.84 | 12.07 |
+| one hot key, single GETs, +clone | 18.04 | 14.32 | 4.45 |
+| one hot key, 16-key batches, borrow | 49.00 | 78.84 | 113.42 |
+| one hot key, 16-key batches, +clone | 28.33 | 14.33 | 11.65 |
+| 20k keys, 16-key batches, borrow | 18.68 | 31.11 | 64.27 |
+| 20k keys, 16-key batches, +clone | 17.38 | 29.57 | 53.55 |
+
+### Hit and miss counters per thread
+
+`get_in` added one to its shard's `get_hits` on every call; `get_many` and `del_many` once
+per batch. Under a hot key every reader wrote that line, and with keys spread evenly the
+line a GET wrote was usually last written by another thread. The GET and DEL counters now
+sit on 128-byte stripes, one per thread (by a number each thread takes once), summed by
+`Cache::stats`. Evictions and expiries are counted under the shard mutex and stay on the
+shard.
+
+| 4 threads, borrow, two rounds | before | after |
+|---|---|---|
+| one hot key, single GETs | 12.0–15.8 | 64.6–82.1 |
+| 20k keys, single GETs | 19.3–22.6 | 29.7–31.0 |
+| 20k keys, 16-key batches | 64.3–75.8 | 79.7–84.5 |
+
+One thread is unchanged: 8.91 against 8.99 and 48.1 against 48.4 million/s, means of six
+alternating pairs.
+
+### Tried and held back: large values written while the pin holds
+
+The reference a large value takes is on the entry header, the line every reader of the
+key loads. A version that queued the body by address, wrote the burst with a
+non-blocking `writev` before the burst's epoch pin dropped, and took a handle only on
+what the socket did not take at once, was measured through the server (two CPUs each for
+server and `oxicache-cli bench`, builds alternating, 6 s runs):
+
+| | result |
+|---|---|
+| server user CPU per request, 4 KiB and 1 KiB shapes | lower in 38 of 41 pairs (4 KiB 16-key batches 2.23–2.91 → 1.48–2.42 µs; one hot key, single GETs 0.21–0.24 → 0.16) |
+| syscalls per request (`strace -c`, 4 KiB batches) | the same: `writev` 0.5, `recvfrom` 0.25, `epoll_wait` 0.063 |
+| requests/s | within the machine's spread on read-only shapes; higher at 30 % and 50 % writes |
+| peak RSS, 1 KiB values, 30 % writes | 64–79 MiB against 64–68 over 13 pairs: 68.4 against 66.0 on average, higher in 8, equal in 3 |
+
+The pin held through the `writev` delays reclaiming everything any thread retired
+meanwhile, where a handle holds only the reply's own entries. Not adopted while it costs
+memory on a write-heavy shape.

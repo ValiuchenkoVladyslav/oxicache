@@ -33,6 +33,7 @@
 //! ```
 
 mod clock;
+mod counters;
 mod shard;
 mod slab;
 mod table;
@@ -44,6 +45,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
+use counters::Counters;
 /// The epoch-based reclamation [`Cache::get_in`] borrows entries under:
 /// `epoch::pin()` makes the [`Guard`](epoch::Guard) it takes.
 pub use crossbeam_epoch as epoch;
@@ -76,6 +78,8 @@ pub struct Cache {
     /// Each shard's byte budget. Kept here so the fit check reads no shard's
     /// lines, which its writers keep modified.
     per_shard: usize,
+    /// GET and DEL counts, on a line per thread rather than per shard.
+    counters: Counters,
     /// Added to the clock, so tests can move time forward.
     #[cfg(any(test, feature = "test-util"))]
     skew: std::sync::atomic::AtomicU64,
@@ -113,6 +117,9 @@ impl Cache {
             hasher: rapidhash::fast::RandomState::default(),
             capacity: capacity.get(),
             per_shard: per,
+            counters: Counters::new(
+                std::thread::available_parallelism().map_or(n, |p| p.get().max(n)),
+            ),
             #[cfg(any(test, feature = "test-util"))]
             skew: Default::default(),
         }
@@ -179,15 +186,15 @@ impl Cache {
     pub fn get_in<'g>(&self, key: &[u8], guard: &'g epoch::Guard) -> Option<EntryRef<'g>> {
         let (shard, hash) = self.locate(key);
         let Some(e) = shard.get(hash, key, guard) else {
-            shard.stats.get_misses.fetch_add(1, Relaxed);
+            self.counters.gets(0, 1);
             return None;
         };
         if e.expired_by(|| self.now()) {
             Self::reap(shard, &e, guard);
-            shard.stats.get_misses.fetch_add(1, Relaxed);
+            self.counters.gets(0, 1);
             return None;
         }
-        shard.stats.get_hits.fetch_add(1, Relaxed);
+        self.counters.gets(1, 0);
         e.touch();
         Some(e)
     }
@@ -234,9 +241,7 @@ impl Cache {
             }
             found.push(e);
         }
-        if let Some((shard, _, _)) = located.first() {
-            shard.stats.count_gets(hits, found.len() as u64 - hits);
-        }
+        self.counters.gets(hits, found.len() as u64 - hits);
         f(&found)
     }
 
@@ -322,8 +327,7 @@ impl Cache {
         for (shard, hash, _) in &located {
             shard.prefetch_entries(*hash, &guard);
         }
-        // As in `get_many`: the batch's stats go to its first shard.
-        let (total, first) = (located.len() as u64, located.first().map(|l| l.0));
+        let total = located.len() as u64;
         let mut retired = Retired::default();
         let mut hits = 0;
         let mut now = Now::new(self);
@@ -333,9 +337,7 @@ impl Cache {
             retired += r;
             f(found);
         }
-        if let Some(shard) = first {
-            shard.stats.count_dels(hits, total - hits);
-        }
+        self.counters.dels(hits, total - hits);
         collect(&guard, retired);
     }
 
@@ -343,18 +345,15 @@ impl Cache {
         self.shards.iter().map(Shard::len).sum()
     }
 
-    /// Sum the per-shard counters. Point-in-time, not a snapshot: counters
-    /// keep moving while they are read.
+    /// Sum the counters. Point-in-time, not a snapshot: counters keep
+    /// moving while they are read.
     pub fn stats(&self) -> Stats {
         let mut s = Stats {
             capacity: self.capacity,
             ..Stats::default()
         };
+        self.counters.add_to(&mut s);
         for shard in &self.shards {
-            s.get_hits += shard.stats.get_hits.load(Relaxed);
-            s.get_misses += shard.stats.get_misses.load(Relaxed);
-            s.del_hits += shard.stats.del_hits.load(Relaxed);
-            s.del_misses += shard.stats.del_misses.load(Relaxed);
             s.evictions += shard.stats.evictions.load(Relaxed);
             s.expired += shard.stats.expired.load(Relaxed);
             s.items += shard.len();
