@@ -348,15 +348,11 @@ impl Cache {
     /// Sum the counters. Point-in-time, not a snapshot: counters keep
     /// moving while they are read.
     pub fn stats(&self) -> Stats {
-        let t = self.counters.totals();
         let mut s = Stats {
-            get_hits: t.get_hits,
-            get_misses: t.get_misses,
-            del_hits: t.del_hits,
-            del_misses: t.del_misses,
             capacity: self.capacity,
             ..Stats::default()
         };
+        self.counters.add_to(&mut s);
         for shard in &self.shards {
             s.evictions += shard.stats.evictions.load(Relaxed);
             s.expired += shard.stats.expired.load(Relaxed);

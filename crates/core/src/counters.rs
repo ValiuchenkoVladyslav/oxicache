@@ -12,6 +12,8 @@
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
+use super::Stats;
+
 /// Most stripes a cache keeps: 128 bytes each.
 const MAX_STRIPES: usize = 1024;
 
@@ -27,15 +29,6 @@ struct Stripe {
 pub(crate) struct Counters {
     stripes: Box<[Stripe]>,
     mask: usize,
-}
-
-/// Totals of all stripes.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct Totals {
-    pub get_hits: u64,
-    pub get_misses: u64,
-    pub del_hits: u64,
-    pub del_misses: u64,
 }
 
 static NEXT_THREAD: AtomicUsize = AtomicUsize::new(0);
@@ -96,16 +89,14 @@ impl Counters {
         add_nonzero(&s.del_misses, misses);
     }
 
-    /// Sum every stripe. Point-in-time, not a snapshot.
-    pub fn totals(&self) -> Totals {
-        let mut t = Totals::default();
-        for s in &self.stripes {
-            t.get_hits += s.get_hits.load(Relaxed);
-            t.get_misses += s.get_misses.load(Relaxed);
-            t.del_hits += s.del_hits.load(Relaxed);
-            t.del_misses += s.del_misses.load(Relaxed);
+    /// Add every stripe's counts to `s`. Point-in-time, not a snapshot.
+    pub fn add_to(&self, s: &mut Stats) {
+        for t in &self.stripes {
+            s.get_hits += t.get_hits.load(Relaxed);
+            s.get_misses += t.get_misses.load(Relaxed);
+            s.del_hits += t.del_hits.load(Relaxed);
+            s.del_misses += t.del_misses.load(Relaxed);
         }
-        t
     }
 }
 
@@ -130,7 +121,8 @@ mod tests {
         for h in hs {
             h.join().unwrap();
         }
-        let t = c.totals();
+        let mut t = Stats::default();
+        c.add_to(&mut t);
         assert_eq!(
             (t.get_hits, t.get_misses, t.del_hits, t.del_misses),
             (8000, 16000, 0, 8000)
