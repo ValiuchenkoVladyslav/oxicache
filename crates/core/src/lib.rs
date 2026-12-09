@@ -34,6 +34,7 @@
 
 mod clock;
 mod counters;
+pub mod epoch;
 mod shard;
 mod slab;
 mod table;
@@ -46,9 +47,6 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
 use counters::Counters;
-/// The epoch-based reclamation [`Cache::get_in`] borrows entries under:
-/// `epoch::pin()` makes the [`Guard`](epoch::Guard) it takes.
-pub use crossbeam_epoch as epoch;
 pub use shard::{Entry, TooLarge};
 use shard::{MAX_DEADLINE, Retired, Shard};
 pub use table::EntryRef;
@@ -511,9 +509,8 @@ pub fn spawn_crawler(cache: &Arc<Cache>) -> std::thread::JoinHandle<()> {
         .expect("spawn the crawler thread")
 }
 
-/// Large entries a thread may retire between flushes. A flush reclaims at
-/// most 8 bags of 64 entries, so this must stay well under 512 for
-/// reclamation to keep pace with retirement.
+/// Large entries a thread may retire between flushes; under the
+/// collector's own cap on an unflushed bag.
 const FLUSH_ENTRIES: usize = 256;
 /// Bytes of large entries a thread may retire between flushes, so a few
 /// huge values do not sit in a bag for hundreds of requests.
@@ -528,14 +525,13 @@ thread_local! {
     static RETIRED: Cell<(usize, usize, usize)> = const { Cell::new((0, 0, 0)) };
 }
 
-/// Hand this thread's retired entries to the collector and reclaim what is
-/// already safe. The collector otherwise runs only every 128 pins and frees
-/// at most 8 bags then, which a batch of replacements outpaces many times
-/// over; without flushing, a write-heavy load grows without bound.
+/// Seal this thread's retired entries and free those of its earlier
+/// flushes that no reader can still hold (see [`epoch`]). Without flushing,
+/// retired entries wait for the collector's cap on a bag.
 ///
-/// A flush costs about 1,700 instructions (a 2 KiB bag copied to the
-/// global queue and back, the scan of every thread's epoch), more than the
-/// rest of a small write, so retirements are batched. Small entries flush
+/// A flush reads the global epoch, scans every thread's slot and may move
+/// the epoch on: well under the rest of a write, but each one is a scan of
+/// lines other threads write, so retirements are batched. Small entries flush
 /// every [`FLUSH_SMALL`]: few enough that their chunks are still in the
 /// cache when the next allocations reuse them (an overwrite takes 381 ns
 /// against 496 ns flushing each time, an evicting write 484 against 613).

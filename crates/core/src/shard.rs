@@ -51,7 +51,7 @@ use std::sync::atomic::{
     Ordering::{Acquire, Relaxed, Release},
 };
 
-use crossbeam_epoch::Guard;
+use crate::epoch::Guard;
 use parking_lot::Mutex;
 
 use super::slab;
@@ -1377,7 +1377,7 @@ impl Shard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossbeam_epoch as epoch;
+    use crate::epoch;
 
     fn h(k: &[u8]) -> u64 {
         use std::hash::{BuildHasher, Hasher};
