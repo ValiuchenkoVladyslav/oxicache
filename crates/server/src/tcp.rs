@@ -92,36 +92,34 @@ struct Pool {
 }
 
 impl Workers {
-    fn new(threads: NonZeroUsize) -> std::io::Result<Self> {
+    /// One thread per CPU. Panics if a runtime or a thread cannot be
+    /// started, as `std::thread::spawn` does: there is no server without
+    /// them.
+    fn new() -> Self {
+        let threads = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
         let (stop, stopped) = watch::channel(());
-        let (tx, rx) = std::sync::mpsc::channel();
-        for i in 0..threads.get() {
-            let (tx, mut stopped) = (tx.clone(), stopped.clone());
-            std::thread::Builder::new()
-                .name(format!("oxicache-io-{i}"))
-                .spawn(move || {
-                    let rt = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build();
-                    let handle = rt.as_ref().map(|rt| rt.handle().clone());
-                    let _ = tx.send(handle.map_err(|e| e.kind()));
-                    // Closes the channel once every thread has reported.
-                    drop(tx);
-                    if let Ok(rt) = rt {
+        let handles = (0..threads)
+            .map(|i| {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("build a worker runtime");
+                let handle = rt.handle().clone();
+                let mut stopped = stopped.clone();
+                std::thread::Builder::new()
+                    .name(format!("oxicache-io-{i}"))
+                    .spawn(move || {
                         rt.block_on(async { while stopped.changed().await.is_ok() {} });
-                    }
-                })?;
-        }
-        drop(tx);
-        let handles = rx
-            .iter()
-            .map(|h| h.map_err(std::io::Error::from))
-            .collect::<std::io::Result<Box<[Handle]>>>()?;
-        Ok(Self(Arc::new(Pool {
+                    })
+                    .expect("spawn a worker thread");
+                handle
+            })
+            .collect();
+        Self(Arc::new(Pool {
             handles,
             next: AtomicUsize::new(0),
             _stop: stop,
-        })))
+        }))
     }
 
     fn next(&self) -> &Handle {
@@ -140,18 +138,16 @@ pub const DEFAULT_MAX_CONNECTIONS: NonZeroUsize = NonZeroUsize::new(10_000).unwr
 impl Options {
     /// [`DEFAULT_IDLE_TIMEOUT`] and [`DEFAULT_MAX_CONNECTIONS`]; both are
     /// protective, so an embedder has to opt out of them with `None` rather
-    /// than remember to opt in. Starts one worker thread per CPU, which is
-    /// the only way this fails.
-    pub fn new(token: impl Into<Vec<u8>>) -> std::io::Result<Self> {
-        let threads = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
-        Ok(Self {
+    /// than remember to opt in. Starts the worker threads, one per CPU.
+    pub fn new(token: impl Into<Vec<u8>>) -> Self {
+        Self {
             token: token.into().into_boxed_slice(),
             idle_timeout: Some(DEFAULT_IDLE_TIMEOUT),
             limit: Some(Arc::new(ConnLimit::new(DEFAULT_MAX_CONNECTIONS))),
             tls: None,
             metrics: Arc::new(Metrics::new()),
-            workers: Workers::new(threads)?,
-        })
+            workers: Workers::new(),
+        }
     }
 
     pub fn idle_timeout(mut self, timeout: Option<Duration>) -> Self {
@@ -1099,7 +1095,7 @@ mod tests {
     }
 
     fn opts() -> Options {
-        Options::new(b"t".to_vec()).unwrap()
+        Options::new(b"t".to_vec())
     }
 
     fn server() -> Arc<Server> {
@@ -1130,13 +1126,9 @@ mod tests {
             .err()
             .expect("port in use");
         assert!(matches!(err, Error::Bind { addr, .. } if addr == first.local_addr()));
-        let err = Server::bind(
-            "127.0.0.1:0".parse().unwrap(),
-            cache,
-            Options::new("").unwrap(),
-        )
-        .err()
-        .expect("empty token");
+        let err = Server::bind("127.0.0.1:0".parse().unwrap(), cache, Options::new(""))
+            .err()
+            .expect("empty token");
         assert!(matches!(err, Error::EmptyToken), "{err}");
     }
 

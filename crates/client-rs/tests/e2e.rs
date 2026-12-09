@@ -56,7 +56,7 @@ fn serve(opts: Options) -> Served {
 }
 
 async fn start() -> (Served, Client) {
-    let server = serve(Options::new(b"t".to_vec()).unwrap());
+    let server = serve(Options::new(b"t".to_vec()));
     let client = Client::connect(server.local_addr(), "t").await.unwrap();
     (server, client)
 }
@@ -73,11 +73,7 @@ async fn ping_round_trips() {
 #[tokio::test]
 async fn keepalive_outlives_the_server_idle_timeout() {
     let idle = Duration::from_secs(1);
-    let server = serve(
-        Options::new(b"t".to_vec())
-            .unwrap()
-            .idle_timeout(Some(idle)),
-    );
+    let server = serve(Options::new(b"t".to_vec()).idle_timeout(Some(idle)));
     let addr = server.local_addr();
     // Pinging every 200 ms keeps the connection open across 1.5 s of silence;
     // the margins are wide because a loaded runner can stall timers.
@@ -188,7 +184,7 @@ async fn token_auth() {
         NonZeroUsize::new(64 << 20).unwrap(),
         NonZeroUsize::new(1).unwrap(),
     ));
-    let opts = Options::new(b"s3cret".to_vec()).unwrap();
+    let opts = Options::new(b"s3cret".to_vec());
     let server = Arc::new(Server::bind("127.0.0.1:0".parse().unwrap(), cache, opts).unwrap());
     let s = server.clone();
     tokio::spawn(async move { s.run().await });
@@ -581,7 +577,7 @@ async fn server_restart_is_repaired_by_the_next_call() {
     // Down: the call fails with a connection error, not a protocol one.
     let err = client.get::<u8>("k").await.unwrap_err();
     assert!(matches!(err, Error::Io(_) | Error::Closed), "{err}");
-    let server = Served::bind(addr, Options::new(b"t".to_vec()).unwrap());
+    let server = Served::bind(addr, Options::new(b"t".to_vec()));
     assert_eq!(server.local_addr(), addr);
     // Back: the next call reconnects (the cache is new, so the key is gone).
     assert_eq!(client.get::<u8>("k").await.unwrap(), None);
@@ -752,7 +748,7 @@ const SERVER_PEM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/tl
 const CA_PEM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/tls/ca.pem");
 
 fn tls_opts() -> Options {
-    Options::new(b"t".to_vec()).unwrap().tls(Some(
+    Options::new(b"t".to_vec()).tls(Some(
         oxicache_server::tls::server_config(std::path::Path::new(SERVER_PEM)).unwrap(),
     ))
 }
@@ -803,7 +799,7 @@ async fn tls_refuses_an_untrusted_server() {
     let err = Client::connect(addr, "t").await.err().unwrap();
     assert!(matches!(err, Error::Closed | Error::Io(_)), "{err}");
     // And a TLS client against a plain server does not get through either.
-    let plain = serve(Options::new(b"t".to_vec()).unwrap());
+    let plain = serve(Options::new(b"t".to_vec()));
     let err = Client::connect_tls(plain.local_addr(), trusting("localhost"), "t")
         .await
         .err()

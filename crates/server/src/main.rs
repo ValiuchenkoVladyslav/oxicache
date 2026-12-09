@@ -84,7 +84,7 @@ async fn main() -> Result<()> {
     // Reclaims expired entries nobody reads; idle unless TTLs are used.
     oxicache_core::spawn_crawler(&cache);
     // One `Options` for both listeners, so they share one connection budget.
-    let opts = Options::new(args.token)?
+    let opts = Options::new(args.token)
         .idle_timeout(Some(Duration::from_secs(args.idle_timeout.get())))
         .max_connections(Some(args.max_conns))
         .tls(

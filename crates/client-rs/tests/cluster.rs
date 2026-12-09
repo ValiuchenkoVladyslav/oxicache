@@ -20,7 +20,7 @@ struct Served {
 
 impl Served {
     fn bind(addr: SocketAddr) -> Self {
-        Self::bind_with(addr, Options::new(b"t".to_vec()).unwrap())
+        Self::bind_with(addr, Options::new(b"t".to_vec()))
     }
 
     fn bind_with(addr: SocketAddr, opts: Options) -> Self {
@@ -564,7 +564,7 @@ const SERVER_PEM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/tl
 const CA_PEM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/tls/ca.pem");
 
 fn tls_opts() -> Options {
-    Options::new(b"t".to_vec()).unwrap().tls(Some(
+    Options::new(b"t".to_vec()).tls(Some(
         oxicache_server::tls::server_config(std::path::Path::new(SERVER_PEM)).unwrap(),
     ))
 }
