@@ -1883,3 +1883,80 @@ server and `oxicache-cli bench`, builds alternating, 6 s runs):
 The pin held through the `writev` delays reclaiming everything any thread retired
 meanwhile, where a handle holds only the reply's own entries. Not adopted while it costs
 memory on a write-heavy shape.
+
+## Round 29: the engine against memcached's, in process (2026-12-09)
+
+Round 27 compared the two servers over the network, where the kernel is four fifths of
+the cost. This round takes the network out: `oxicache_core::Cache` is called directly from
+bench threads, and so is memcached 1.6.46's engine. memcached was built from its release
+tarball with its default `-O2`; its own `main()` runs in a background thread with only a
+unix socket open, so settings, slabs, the LRU maintainer, the slab mover and the clock
+start as in production. Bench threads call `item_get` + `item_remove` for a GET and
+`item_alloc` + `store_item` + `item_remove` for a SET, as its text protocol does per
+request, each thread with one worker's `LIBEVENT_THREAD` for stats. Its hash table is
+fixed at 2^21 buckets (`hashpower=21,no_hashexpand`): expansion pauses only memcached's
+own workers, so it would race the bench threads.
+
+1M keys of 16 bytes, 128-byte values, keys drawn uniformly unless stated; "mix" is 90 %
+GETs and 10 % SETs over a Zipf 0.99 curve. A 1 GiB budget except "evict", which writes all
+1M keys into 64 MiB (`-m 64`). oxicache with 12 shards, as the server builds it. 3 s runs,
+million operations per second, best of 3 rounds (2 at 16 and 32 threads); the rounds
+differed by under 7 %. The machine has 12 hardware threads, so 16 and 32 oversubscribe it.
+
+| | 1 thread | 4 threads | 12 threads | 16 threads | 32 threads |
+|---|---|---|---|---|---|
+| GET hit, entry cloned: oxicache | 6.20 | 18.0 | 29.7 | 29.7 | 29.1 |
+| GET hit: memcached | 2.83 | 9.19 | 19.6 | 19.0 | 20.1 |
+| GET hit, borrowed (`get_in`): oxicache | 6.92 | 23.7 | 34.3 | | |
+| GET miss: oxicache | 7.21 | 27.9 | 49.8 | 49.8 | 48.8 |
+| GET miss: memcached | 6.70 | 24.8 | 44.2 | 41.9 | 41.8 |
+| SET over an existing key: oxicache | 2.36 | 5.60 | 8.81 | 8.69 | 7.92 |
+| SET over an existing key: memcached | 1.39 | 1.67 | 1.72 | 1.76 | 1.68 |
+| mix: oxicache | 10.0 | 30.4 | 52.9 | 51.9 | 48.6 |
+| mix: memcached | 5.94 | 13.1 | 13.8 | 13.7 | 13.0 |
+| evict: oxicache | 2.98 | 6.56 | 9.38 | 9.23 | 8.33 |
+| evict: memcached | 1.12 | 1.22 | 0.99 | 0.95 | 0.88 |
+
+A miss is one hash and one bucket probe in both, and they are level within 10–20 %. A hit
+costs memcached an item-lock round trip twice (the lookup and the reference drop) and a
+locked stats update, against one epoch pin and a refcount for oxicache. memcached's writes
+stop scaling at four threads: every allocation and free takes the global `slabs_lock`, and
+every link the LRU lock of its slab class, of which this load has one. Under eviction
+its `item_alloc` gives up after its retries and returns nothing, which the server answers
+with `SERVER_ERROR out of memory`: 0–3 times a run up to 4 threads, 299–1,069 at 12,
+350–379 at 16 and 495–545 at 32. oxicache refused no write.
+
+### Memory under eviction
+
+The 64 MiB evict runs, 10 s at 1–12 threads, resident memory less the bench's own key
+table and access rings:
+
+| | 1 thread | 4 threads | 12 threads | 16 threads | 32 threads |
+|---|---|---|---|---|---|
+| oxicache: entries resident | 310,688 | 310,688 | 310,688 | | |
+| oxicache: peak | ~66 MiB | ~66 MiB | 75–79 MiB | 70 MiB | 78 MiB |
+| memcached: entries resident | 279,616 | 279,616 | 279,616 | | |
+| memcached: end of run | ~80 MiB | ~81 MiB | ~80 MiB | 83 MiB | 84 MiB |
+
+memcached's `-m` bounds its slab pages alone; 16 MiB of its figure is the fixed 2^21-bucket
+table, which grown on demand would be about 4 MiB. oxicache's budget charges each entry its
+slab chunk plus 24 bytes for its index and queue slots (192 + 24 bytes here, so 310,688
+entries are exactly 64 MiB), and holds 11 % more entries in it.
+
+What lies beyond the budget, from a counting copy of the slab (1 s samples, 12 threads):
+56.9 MiB of live chunks; 61.3–61.4 MiB carved, the 4.3–4.4 MiB difference sitting on the
+free lists; 0–1.3 MiB retired and not yet collected; about 10–12 MiB outside the slab
+against the 7.1 MiB the slot charge allows. Two things, then:
+
+- Outside the slab, about 3 MiB over the charge at any thread count. The likely part is the
+  index: an eviction leaves a ghost for three quarters of a shard's length in evictions, so
+  the index holds about 1.75 slots per live entry. The last huge page of the slab is
+  resident whole. (Inferred from the remainder; the index was not measured on its own.)
+- Free-list slack under many writers. A chunk is freed on whichever thread flushes the
+  epoch, while other threads' magazines run dry and carve fresh chunks; the slab never
+  unmaps, so the high-water mark of that churn stays resident. None at one thread, 4.4 MiB
+  at 12, no more past the hardware threads. Flat over the run: not a leak.
+
+Not changed: charging the index at its real size, or evicting against carved rather than
+live slab bytes, would hold the budget exactly, at the cost of about 4 MiB of entries under
+many concurrent writers.
