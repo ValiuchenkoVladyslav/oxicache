@@ -1960,3 +1960,90 @@ against the 7.1 MiB the slot charge allows. Two things, then:
 Not changed: charging the index at its real size, or evicting against carved rather than
 live slab bytes, would hold the budget exactly, at the cost of about 4 MiB of entries under
 many concurrent writers.
+
+## Round 30: an epoch collector of the cache's own (2026-12-09)
+
+crossbeam-epoch is replaced by `oxicache_core::epoch`, about 450 lines with comments and without tests.
+crossbeam's flush moves the thread's bag onto a global queue and collects up to eight bags
+back off it. That cost 1,700 instructions each time, which is why retirements were batched
+(round 27), and with several writers flushing at once the queue's head line moved between
+cores on every flush.
+
+The new collector keeps crossbeam's rule (the epoch moves from `e` to `e + 1` once every
+pinned thread shows `e`; a bag sealed at `e` is freed at `e + 2`) but no global queue:
+
+- Each thread has a 128-byte slot holding the epoch it pinned at. Slots are reused when
+  threads exit and are never freed, so there is no limit on threads. Pinning is one
+  `lock cmpxchg` on the thread's own slot, as in crossbeam.
+- A retired value is kept inline in the bag (two words and a drop function, no box per
+  retirement). The bags stay with the thread that filled them. A flush seals the open bag,
+  scans the slots, tries one compare-and-swap on the epoch, and frees this thread's bags
+  that are two epochs old.
+- A thread with bags waiting also tries every 64th outermost unpin, so a worker that stops
+  writing but keeps reading still frees them.
+- Two things go on a mutex-guarded list that any flush drains: what an exiting thread
+  could not free yet, and index tables replaced by a resize. Tables are large and retired
+  rarely. Kept on the thread that grew them, they would stay until that thread wrote again:
+  1M keys loaded by one thread held 15 MiB of old tables.
+
+`oxicache_core::epoch` was a re-export of crossbeam-epoch. It is now this module, which
+offers `pin()`, `Guard` and `Guard::flush`, the parts the server and `Cache::get_in`
+use. Code that used other crossbeam-epoch items through it must take them from
+crossbeam-epoch itself.
+
+Measured on a 4-vCPU cloud container, shared, not the machine above. Builds alternating,
+ranges over the rounds.
+
+The collector alone: a thread retires 16 boxed `u64`s and flushes, 2M values per thread.
+
+| ns per retired value (allocation, retire, a flush per 16) | crossbeam | own |
+|---|---|---|
+| 1 thread | 36.2–37.2 | 17.3–17.5 |
+| 4 threads at once | 511–559 | 65–76 |
+| a pin and unpin, 1 thread | 7.3–7.5 | 7.1 |
+
+The engine, called directly from bench threads: 16-byte keys and 12 shards. `set` overwrites
+1M keys of 128 B, `set4k` 100k keys of 4 KiB, `evict` writes 1M keys into 64 MiB,
+`evict4k` 100k keys of 4 KiB into 64 MiB, `mix` is 90 % GETs over a Zipf 0.99 curve, and
+`get` is a GET hit with a cloned entry. 3 s runs, three rounds, million operations per
+second.
+
+| | crossbeam | own |
+|---|---|---|
+| set, 1 thread | 1.74–1.95 | 1.73–1.81 |
+| set, 4 threads | 4.38–4.55 | 4.83–5.18 |
+| set4k, 4 threads | 3.21–3.43 | 3.29–3.47 |
+| evict, 1 thread | 2.21–2.34 | 2.32–2.42 |
+| evict, 4 threads | 3.61–3.80 | 3.96–4.58 |
+| evict4k, 4 threads | 2.59–2.79 | 2.63–2.86 |
+| mix, 4 threads | 18.0–19.3 | 18.4–19.7 |
+| get, 1 thread (12 alternating runs, median) | 5.51 | 5.37 |
+| get, 4 threads | 23.2–25.9 | 24.9–26.4 |
+
+On one thread the flush was never a large share of a write. With four, overwrites and
+evicting writes need 7–17 % less CPU each (`set` 857–885 → 750–807 ns, `evict`
+1,010–1,054 → 841–959 ns). Peak memory is level: within 1 MiB in every case except
+`evict4k`, whose peak moved 72–86 MiB on the old build alone.
+
+Through the server: server and `oxicache-cli bench` on two CPUs each, so 2 shards and
+2 workers. 8 connections × 16 in flight unless stated, 3 s of writes first to fill the
+keys, then a 5-6 s measured run. The table gives server CPU (user + system) per request in
+µs, and the number of pairs in which the new build used less.
+
+| | crossbeam | own | lower in |
+|---|---|---|---|
+| 128 B, 16-key batches, 50 % writes | 5.36–6.24 | 4.05–5.30 | 3/3 |
+| 128 B, 16-key batches, 30 % writes, 32 MiB (evicting) | 4.67–5.57 | 4.30–4.42 | 3/3 |
+| 128 B, single keys, 30 % writes | 0.97–1.01 | 0.93–0.99 | 2/3 |
+| 128 B, single keys, 64 × 1, 30 % writes (median) | 5.96 | 5.60 | 7/8 |
+| 1 KiB, 16-key batches, 50 % writes (median) | 13.73 | 13.55 | 6/8 |
+| 4 KiB, 16-key batches, 30 % writes (median) | 30.96 | 30.14 | 7/8 |
+| 128 B, 16-key batches, reads only (median) | 1.64 | 1.60 | 5/8 |
+
+Peak RSS matched in most runs, with single outliers on both sides (4 KiB: 454–460 against
+454–468 MiB). One shape was higher across the board: 64 × 1 single keys, at 80–84 MiB
+against 79–81 MiB over eight runs.
+
+The flush thresholds of round 27 stay. Flushing large entries every 64 entries or
+256 KiB, or every 16 or 64 KiB, did not move the throughput or peak memory of the 4 KiB
+shapes beyond the spread between runs.

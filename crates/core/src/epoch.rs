@@ -1,0 +1,645 @@
+//! Epoch-based reclamation, made for how the cache retires memory: each
+//! thread frees what it retired itself, in batches, once no reader can
+//! still hold it.
+//!
+//! [`pin`] makes the [`Guard`] that [`Cache::get_in`](crate::Cache::get_in)
+//! borrows entries under; a caller that serves many lookups at once can
+//! pin once for all of them.
+//!
+//! A global epoch counts up. Every thread that pins gets a slot of its own
+//! (a 128-byte line) and writes the epoch it saw there; unpinning clears
+//! it. Pins nest: only the outermost writes the slot.
+//!
+//! A thread that unlinks an object hands it to its [`Guard`] with
+//! `Guard::defer_drop`, which pushes it on the thread's open bag.
+//! [`Guard::flush`] seals that bag with the global epoch, tries to move the
+//! epoch on (it moves from `e` to `e + 1` only when every pinned slot shows
+//! `e`), and drops every sealed bag of this thread that is two epochs old.
+//! Two epochs is enough: a reader that could have found an object pinned
+//! at or before the epoch its bag was sealed with, and the epoch cannot
+//! pass that by two while such a pin is held.
+//!
+//! Nothing goes through a shared queue on the way. A flush reads the global
+//! epoch, scans the slots, and may make one compare-and-swap; the bags stay
+//! with the thread that filled them and are freed there. Slots are reused
+//! by later threads and never freed, so there is no limit on threads.
+//!
+//! A thread's bags are freed by that thread: when it flushes, and every
+//! 64 outermost unpins while some wait, so a thread that has
+//! stopped writing but still reads frees them too. One that stops pinning
+//! altogether keeps its last few batches until it exits. Two things go on a
+//! shared list that any thread's flush drains instead: what an exiting
+//! thread could not free yet, and index tables replaced by a resize, which
+//! are large and retired rarely.
+
+use std::cell::{Cell, UnsafeCell};
+use std::collections::VecDeque;
+use std::mem::{self, MaybeUninit};
+use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering::*, fence};
+
+use parking_lot::Mutex;
+
+/// The global epoch, on a line of its own: every flush reads it, and an
+/// advance writes it.
+#[repr(align(128))]
+struct Global(AtomicU64);
+
+static EPOCH: Global = Global(AtomicU64::new(0));
+/// The slots, newest first. Slots are pushed and never unlinked.
+static SLOTS: AtomicPtr<Slot> = AtomicPtr::new(ptr::null_mut());
+/// Bags any thread frees: those of exited threads that were not yet safe
+/// to free, and values retired with [`Guard::defer_drop_shared`].
+static SHARED: Mutex<Vec<Bag>> = Mutex::new(Vec::new());
+/// The epoch of the oldest bag in [`SHARED`], or [`NONE`]: flushes lock the
+/// list only when that bag is old enough to free. Written under the lock.
+static SHARED_OLDEST: AtomicU64 = AtomicU64::new(NONE);
+const NONE: u64 = u64::MAX;
+
+/// Bags this long are sealed by [`Guard::defer_drop`] itself (and freed
+/// by a later flush or unpin, outside the caller's locks), so a bag cannot
+/// grow without bound between flushes.
+const BAG_CAP: usize = 512;
+
+/// A thread with bags waiting tries to free them every this many outermost
+/// unpins, so one that stops flushing (it stopped writing) still frees
+/// them while it reads.
+const UNPIN_COLLECT: u32 = 64;
+
+/// One thread's pin, read by every flush.
+#[repr(align(128))]
+struct Slot {
+    /// `epoch << 1 | 1` while pinned, 0 while not.
+    epoch: AtomicU64,
+    /// Held by a live thread.
+    in_use: AtomicBool,
+    /// Set before the slot is published and never changed after.
+    next: AtomicPtr<Slot>,
+}
+
+impl Slot {
+    /// Take a free slot, or push a new one.
+    fn acquire() -> &'static Slot {
+        let mut p = SLOTS.load(Acquire);
+        while !p.is_null() {
+            // SAFETY: slots are leaked, never freed.
+            let s = unsafe { &*p };
+            if !s.in_use.load(Relaxed)
+                && s.in_use
+                    .compare_exchange(false, true, Acquire, Relaxed)
+                    .is_ok()
+            {
+                return s;
+            }
+            p = s.next.load(Relaxed);
+        }
+        let s: &'static Slot = Box::leak(Box::new(Slot {
+            epoch: AtomicU64::new(0),
+            in_use: AtomicBool::new(true),
+            next: AtomicPtr::new(ptr::null_mut()),
+        }));
+        let mut head = SLOTS.load(Relaxed);
+        loop {
+            s.next.store(head, Relaxed);
+            match SLOTS.compare_exchange_weak(head, s as *const _ as *mut _, Release, Relaxed) {
+                Ok(_) => return s,
+                Err(h) => head = h,
+            }
+        }
+    }
+}
+
+/// Move the global epoch on from `e` if every pinned thread has seen it.
+/// The caller read `e` after a `SeqCst` fence, which orders its unlinks
+/// before the slot reads and pairs with the fence every pin makes after
+/// writing its slot. Returns the global epoch after the attempt.
+fn try_advance(e: u64) -> u64 {
+    let mut p = SLOTS.load(Acquire);
+    while !p.is_null() {
+        // SAFETY: slots are leaked, never freed.
+        let s = unsafe { &*p };
+        let w = s.epoch.load(Relaxed);
+        if w & 1 == 1 && w >> 1 != e {
+            return e;
+        }
+        p = s.next.load(Relaxed);
+    }
+    // What the pinned threads did before they last pinned happens before
+    // anything freed under the new epoch.
+    fence(Acquire);
+    match EPOCH.0.compare_exchange(e, e + 1, Release, Relaxed) {
+        Ok(_) => e + 1,
+        Err(now) => now,
+    }
+}
+
+/// A value to drop later: up to two words, kept inline, with the function
+/// that drops it. No allocation per retirement.
+struct Deferred {
+    data: MaybeUninit<[usize; 2]>,
+    drop: unsafe fn(*mut [usize; 2]),
+}
+
+// SAFETY: built only from `T: Send` values (see `Deferred::new`).
+unsafe impl Send for Deferred {}
+
+impl Deferred {
+    #[inline]
+    fn new<T: Send + 'static>(value: T) -> Self {
+        const {
+            assert!(mem::size_of::<T>() <= mem::size_of::<[usize; 2]>());
+            assert!(mem::align_of::<T>() <= mem::align_of::<[usize; 2]>());
+        }
+        unsafe fn drop_as<T>(p: *mut [usize; 2]) {
+            // SAFETY: `p` holds a `T` written by `new`, dropped once.
+            unsafe { ptr::drop_in_place(p.cast::<T>()) }
+        }
+        let mut data = MaybeUninit::<[usize; 2]>::uninit();
+        // SAFETY: size and alignment checked above.
+        unsafe { data.as_mut_ptr().cast::<T>().write(value) };
+        Self {
+            data,
+            drop: drop_as::<T>,
+        }
+    }
+
+    #[inline]
+    fn run(mut self) {
+        // SAFETY: `data` holds the value `drop` expects; `self` is consumed.
+        unsafe { (self.drop)(self.data.as_mut_ptr()) }
+    }
+}
+
+/// Values retired up to the epoch the bag was sealed with.
+struct Bag {
+    epoch: u64,
+    items: Vec<Deferred>,
+}
+
+impl Bag {
+    /// Seal `items` with the current epoch. The unlinks of everything in
+    /// the bag come before the epoch read.
+    fn seal_now(items: Vec<Deferred>) -> Self {
+        fence(SeqCst);
+        Self {
+            epoch: EPOCH.0.load(Relaxed),
+            items,
+        }
+    }
+
+    #[inline]
+    fn expired(&self, global: u64) -> bool {
+        global.wrapping_sub(self.epoch) >= 2
+    }
+
+    /// Drop every item, keeping the vector for reuse.
+    fn run(&mut self) {
+        for d in self.items.drain(..) {
+            d.run();
+        }
+    }
+}
+
+/// A thread's side of the collector.
+struct Local {
+    slot: &'static Slot,
+    /// Guards alive on this thread.
+    pins: Cell<usize>,
+    /// Outermost unpins, counted to collect every [`UNPIN_COLLECT`].
+    unpins: Cell<u32>,
+    /// Retired since the last flush.
+    open: UnsafeCell<Vec<Deferred>>,
+    /// Sealed by earlier flushes, oldest first.
+    sealed: UnsafeCell<VecDeque<Bag>>,
+    /// Emptied bags' vectors, so a flush allocates nothing.
+    spare: UnsafeCell<Vec<Vec<Deferred>>>,
+}
+
+impl Local {
+    fn new() -> Self {
+        Self {
+            slot: Slot::acquire(),
+            pins: Cell::new(0),
+            unpins: Cell::new(0),
+            open: UnsafeCell::new(Vec::new()),
+            sealed: UnsafeCell::new(VecDeque::new()),
+            spare: UnsafeCell::new(Vec::new()),
+        }
+    }
+
+    #[inline]
+    fn pin(&self) {
+        let n = self.pins.get();
+        self.pins.set(n + 1);
+        if n == 0 {
+            let w = EPOCH.0.load(Relaxed) << 1 | 1;
+            // The slot write must be visible before any of the pinned
+            // thread's loads of shared pointers. On x86 a locked
+            // instruction is a full barrier and cheaper than a store and
+            // `mfence`; the slot is always 0 here, so the exchange succeeds.
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            {
+                let _ = self.slot.epoch.compare_exchange(0, w, SeqCst, SeqCst);
+                std::sync::atomic::compiler_fence(SeqCst);
+            }
+            #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+            {
+                self.slot.epoch.store(w, Relaxed);
+                fence(SeqCst);
+            }
+        }
+    }
+
+    #[inline]
+    fn unpin(&self) {
+        let n = self.pins.get() - 1;
+        self.pins.set(n);
+        if n == 0 {
+            self.slot.epoch.store(0, Release);
+            let u = self.unpins.get().wrapping_add(1);
+            self.unpins.set(u);
+            // SAFETY: only this thread touches `sealed`.
+            if u.is_multiple_of(UNPIN_COLLECT)
+                && (unsafe { !(*self.sealed.get()).is_empty() }
+                    || SHARED_OLDEST.load(Relaxed) != NONE)
+            {
+                self.collect_unpinned();
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn collect_unpinned(&self) {
+        self.flush();
+    }
+
+    #[inline]
+    fn defer(&self, d: Deferred) {
+        // SAFETY: only this thread touches `open`, and never re-entrantly:
+        // `Deferred::new` runs no user code.
+        let open = unsafe { &mut *self.open.get() };
+        open.push(d);
+        if open.len() >= BAG_CAP {
+            self.seal_full();
+        }
+    }
+
+    /// Seal a full open bag without freeing anything: the caller may hold
+    /// a shard's lock.
+    #[cold]
+    #[inline(never)]
+    fn seal_full(&self) {
+        // SAFETY: only this thread touches these.
+        let (open, sealed, spare) = unsafe {
+            (
+                &mut *self.open.get(),
+                &mut *self.sealed.get(),
+                &mut *self.spare.get(),
+            )
+        };
+        let items = mem::replace(open, spare.pop().unwrap_or_default());
+        sealed.push_back(Bag::seal_now(items));
+    }
+
+    /// Seal the open bag, move the epoch on if possible, and drop every
+    /// bag of this thread (and of exited threads) that is old enough.
+    fn flush(&self) {
+        // SAFETY: only this thread touches these, and dropping an item runs
+        // no code that pins or retires (an `Entry` or a table frees memory).
+        let (open, sealed, spare) = unsafe {
+            (
+                &mut *self.open.get(),
+                &mut *self.sealed.get(),
+                &mut *self.spare.get(),
+            )
+        };
+        let shared = SHARED_OLDEST.load(Relaxed);
+        if open.is_empty() && sealed.is_empty() && shared == NONE {
+            return;
+        }
+        // One fence for both: the unlinks of everything in the open bag
+        // come before the epoch read that seals it, and before the slot
+        // reads of `try_advance`.
+        fence(SeqCst);
+        let e = EPOCH.0.load(Relaxed);
+        if !open.is_empty() {
+            let items = mem::replace(open, spare.pop().unwrap_or_default());
+            sealed.push_back(Bag { epoch: e, items });
+        }
+        let global = try_advance(e);
+        while sealed.front().is_some_and(|b| b.expired(global)) {
+            let mut bag = sealed.pop_front().expect("checked above");
+            bag.run();
+            spare.push(bag.items);
+        }
+        if shared != NONE && global.wrapping_sub(shared) >= 2 {
+            collect_shared(global);
+        }
+    }
+}
+
+/// Drop the shared bags that are old enough.
+#[cold]
+fn collect_shared(global: u64) {
+    let ready: Vec<Bag> = {
+        let Some(mut o) = SHARED.try_lock() else {
+            return;
+        };
+        let ready = o.extract_if(.., |b| b.expired(global)).collect();
+        set_shared_oldest(&o);
+        ready
+    };
+    for mut b in ready {
+        b.run();
+    }
+}
+
+/// Put bags on the shared list.
+fn push_shared(bags: impl IntoIterator<Item = Bag>) {
+    let mut o = SHARED.lock();
+    o.extend(bags);
+    set_shared_oldest(&o);
+}
+
+/// Record the oldest bag of `list`, which is [`SHARED`] under its lock.
+fn set_shared_oldest(list: &[Bag]) {
+    let oldest = list.iter().map(|b| b.epoch).min().unwrap_or(NONE);
+    SHARED_OLDEST.store(oldest, Relaxed);
+}
+
+impl Drop for Local {
+    fn drop(&mut self) {
+        debug_assert_eq!(self.pins.get(), 0, "a guard outlived its thread");
+        self.flush();
+        let sealed = mem::take(self.sealed.get_mut());
+        if !sealed.is_empty() {
+            push_shared(sealed);
+        }
+        // The last unpin cleared the slot's epoch.
+        self.slot.in_use.store(false, Release);
+    }
+}
+
+thread_local! {
+    static LOCAL: Local = Local::new();
+}
+
+/// Pin the current thread: objects that are unlinked from now on are not
+/// freed until the returned guard (and every other guard on this thread)
+/// is dropped.
+#[inline]
+pub fn pin() -> Guard {
+    match LOCAL.try_with(|l| {
+        l.pin();
+        l as *const Local
+    }) {
+        Ok(local) => Guard {
+            local,
+            owned: false,
+        },
+        Err(_) => pin_late(),
+    }
+}
+
+/// A pin taken while this thread's local state is being torn down (from
+/// another thread-local destructor): a temporary participant serves it.
+#[cold]
+fn pin_late() -> Guard {
+    let local = Box::into_raw(Box::new(Local::new()));
+    // SAFETY: just allocated; freed by the guard's drop.
+    unsafe { (*local).pin() };
+    Guard { local, owned: true }
+}
+
+/// A pinned thread: shared pointers loaded while it lives stay valid until
+/// it drops.
+pub struct Guard {
+    /// A raw pointer, so the guard is neither `Send` nor `Sync`: it marks
+    /// this thread's slot.
+    local: *const Local,
+    /// The participant is the guard's own (see [`pin_late`]).
+    owned: bool,
+}
+
+impl Guard {
+    #[inline]
+    fn local(&self) -> &Local {
+        // SAFETY: the thread-local outlives every guard on its thread (a
+        // guard is not `Send`), and an owned one lives until this drops.
+        unsafe { &*self.local }
+    }
+
+    /// Drop `value` once no thread pinned now can still be using it.
+    ///
+    /// # Safety
+    /// Whatever `value` owns must already be unreachable to any thread
+    /// that pins from now on.
+    #[inline]
+    pub(crate) unsafe fn defer_drop<T: Send + 'static>(&self, value: T) {
+        self.local().defer(Deferred::new(value));
+    }
+
+    /// [`defer_drop`](Self::defer_drop) for a large value retired rarely
+    /// (an index table): it goes on a list every thread's flush looks at,
+    /// so it is freed soon even if this thread never flushes again.
+    ///
+    /// # Safety
+    /// As for [`defer_drop`](Self::defer_drop).
+    #[cold]
+    pub(crate) unsafe fn defer_drop_shared<T: Send + 'static>(&self, value: T) {
+        push_shared([Bag::seal_now(vec![Deferred::new(value)])]);
+    }
+
+    /// Hand what this thread retired to the collector: free what is old
+    /// enough, and try to move the epoch on so the rest will be.
+    #[inline]
+    pub fn flush(&self) {
+        self.local().flush();
+    }
+}
+
+impl Drop for Guard {
+    #[inline]
+    fn drop(&mut self) {
+        self.local().unpin();
+        if self.owned {
+            // SAFETY: allocated by `pin_late` for this guard alone.
+            drop(unsafe { Box::from_raw(self.local as *mut Local) });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    struct Counted(Arc<AtomicUsize>);
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Relaxed);
+        }
+    }
+
+    #[test]
+    fn nested_pins_write_the_slot_once() {
+        let a = pin();
+        let slot = a.local().slot;
+        let w = slot.epoch.load(Relaxed);
+        assert_eq!(w & 1, 1);
+        {
+            let _b = pin();
+            assert_eq!(slot.epoch.load(Relaxed), w);
+        }
+        assert_eq!(
+            slot.epoch.load(Relaxed),
+            w,
+            "still pinned by the outer guard"
+        );
+        drop(a);
+        assert_eq!(slot.epoch.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn retired_values_are_freed_after_flushes() {
+        let dropped = Arc::new(AtomicUsize::new(0));
+        {
+            let g = pin();
+            for _ in 0..10 {
+                unsafe { g.defer_drop(Counted(dropped.clone())) };
+            }
+            g.flush();
+        }
+        // Other tests may hold pins for a while: keep flushing.
+        for _ in 0..100_000 {
+            if dropped.load(Relaxed) == 10 {
+                break;
+            }
+            pin().flush();
+            std::thread::yield_now();
+        }
+        assert_eq!(dropped.load(Relaxed), 10);
+    }
+
+    /// A value retired while another thread is pinned is not freed until
+    /// that thread unpins.
+    #[test]
+    fn a_pinned_reader_holds_retired_values() {
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let (pinned_tx, pinned_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let reader = std::thread::spawn(move || {
+            let _g = pin();
+            pinned_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        });
+        pinned_rx.recv().unwrap();
+        let g = pin();
+        unsafe { g.defer_drop(Counted(dropped.clone())) };
+        drop(g);
+        for _ in 0..100 {
+            pin().flush();
+        }
+        assert_eq!(dropped.load(Relaxed), 0, "the reader may still see it");
+        release_tx.send(()).unwrap();
+        reader.join().unwrap();
+        for _ in 0..100_000 {
+            if dropped.load(Relaxed) == 1 {
+                break;
+            }
+            pin().flush();
+            std::thread::yield_now();
+        }
+        assert_eq!(dropped.load(Relaxed), 1);
+    }
+
+    /// What an exiting thread could not free is freed by a later flush on
+    /// another thread, and its slot is reused.
+    #[test]
+    fn exited_threads_leave_orphans_and_slots() {
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let d = dropped.clone();
+        std::thread::spawn(move || {
+            let g = pin();
+            for _ in 0..5 {
+                unsafe { g.defer_drop(Counted(d.clone())) };
+            }
+        })
+        .join()
+        .unwrap();
+        for _ in 0..100_000 {
+            if dropped.load(Relaxed) == 5 {
+                break;
+            }
+            pin().flush();
+            std::thread::yield_now();
+        }
+        assert_eq!(dropped.load(Relaxed), 5);
+        let count = || {
+            let mut n = 0;
+            let mut p = SLOTS.load(Acquire);
+            while !p.is_null() {
+                n += 1;
+                p = unsafe { &*p }.next.load(Relaxed);
+            }
+            n
+        };
+        let before = count();
+        for _ in 0..50 {
+            std::thread::spawn(|| drop(pin())).join().unwrap();
+        }
+        // Tests running alongside take slots too; without reuse this would
+        // be 50 more.
+        assert!(count() < before + 25, "slots of exited threads are reused");
+    }
+
+    /// Readers chase a pointer that a writer keeps replacing and retiring;
+    /// a freed value would be seen as poisoned.
+    #[test]
+    fn stress_readers_never_see_a_freed_value() {
+        const LIVE: u64 = 0x5afe;
+        struct Boxed(*mut AtomicU64);
+        unsafe impl Send for Boxed {}
+        impl Drop for Boxed {
+            fn drop(&mut self) {
+                let b = unsafe { Box::from_raw(self.0) };
+                b.store(0xdead, Relaxed);
+            }
+        }
+        let shared = Arc::new(AtomicPtr::new(Box::into_raw(Box::new(AtomicU64::new(
+            LIVE,
+        )))));
+        let stop = Arc::new(AtomicBool::new(false));
+        let readers: Vec<_> = (0..3)
+            .map(|_| {
+                let (shared, stop) = (shared.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    while !stop.load(Relaxed) {
+                        let _g = pin();
+                        let p = shared.load(Acquire);
+                        for _ in 0..8 {
+                            assert_eq!(unsafe { &*p }.load(Relaxed), LIVE);
+                        }
+                    }
+                })
+            })
+            .collect();
+        for i in 0..200_000 {
+            let g = pin();
+            let fresh = Box::into_raw(Box::new(AtomicU64::new(LIVE)));
+            let old = shared.swap(fresh, AcqRel);
+            unsafe { g.defer_drop(Boxed(old)) };
+            if i % 16 == 0 {
+                g.flush();
+            }
+        }
+        stop.store(true, Relaxed);
+        for r in readers {
+            r.join().unwrap();
+        }
+        let g = pin();
+        unsafe { g.defer_drop(Boxed(shared.load(Relaxed))) };
+    }
+}

@@ -1,7 +1,9 @@
 //! Process-wide size-class slab for entry allocations.
 //!
-//! Entries are allocated on one worker thread and freed on whichever thread
-//! next flushes the epoch collector, so the slab is global: per-class free
+//! Entries are allocated on one worker thread and freed by the thread that
+//! retired them (the writer that replaced, deleted or evicted them, not
+//! always the one that allocated them; an exited thread's leftovers go to
+//! whichever thread flushes next), so the slab is global: per-class free
 //! lists under short mutexes, fronted by unsynchronised per-thread
 //! magazines that refill and flush in batches of ~[`BATCH_BYTES`]. Chunks
 //! are carved from [`REGION`]-sized mappings aligned to 2 MiB and advised

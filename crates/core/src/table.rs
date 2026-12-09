@@ -41,9 +41,9 @@
 use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
 use std::ops::Deref;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*, fence};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering::*, fence};
 
-use crossbeam_epoch::{self as epoch, Atomic, Guard, Owned};
+use crate::epoch::Guard;
 
 use super::shard::Entry;
 
@@ -379,7 +379,7 @@ impl Writer {
 /// stores must not invalidate the line readers need to find the table.
 #[repr(align(128))]
 struct ReadHot {
-    table: Atomic<Table>,
+    table: AtomicPtr<Table>,
     /// Seqlock over cuckoo displacement in the live table: odd while a path
     /// is being applied. A reader that misses re-checks it and retries, so
     /// an entry in flight between its two buckets is never reported absent.
@@ -421,7 +421,7 @@ impl Index {
     pub fn new() -> Self {
         Self {
             r: ReadHot {
-                table: Atomic::new(Table::new(MIN_BUCKETS)),
+                table: AtomicPtr::new(Box::into_raw(Box::new(Table::new(MIN_BUCKETS)))),
                 moving: AtomicU64::new(0),
             },
             w: WriteHot {
@@ -438,9 +438,10 @@ impl Index {
     }
 
     #[inline]
-    fn load<'g>(&self, guard: &'g Guard) -> &'g Table {
-        // SAFETY: the table pointer is always valid and retired via the guard.
-        unsafe { self.r.table.load(Acquire, guard).deref() }
+    fn load<'g>(&self, _guard: &'g Guard) -> &'g Table {
+        // SAFETY: the table pointer is never null, and a replaced table is
+        // retired through the guard.
+        unsafe { &*self.r.table.load(Acquire) }
     }
 
     /// Prefetch both candidate buckets for `hash`.
@@ -692,9 +693,9 @@ impl Index {
     }
 
     fn grow(&self, guard: &Guard) {
-        let old = self.r.table.load(Acquire, guard);
+        let old = self.r.table.load(Acquire);
         // SAFETY: valid under the guard; single writer.
-        let old_t = unsafe { old.deref() };
+        let old_t = unsafe { &*old };
         let mut n = old_t.buckets.len() * 2;
         'retry: loop {
             let mut fresh = Table::new(n);
@@ -716,8 +717,7 @@ impl Index {
                     }
                 }
             }
-            let fresh = Owned::new(fresh).into_shared(guard);
-            self.r.table.store(fresh, Release);
+            self.r.table.store(Box::into_raw(Box::new(fresh)), Release);
             self.w.ghosts[0].store(0, Relaxed);
             self.w.ghosts[1].store(0, Relaxed);
             // Readers may still borrow `old`, so disown it through the atomic
@@ -725,10 +725,7 @@ impl Index {
             old_t.owns.store(false, Relaxed);
             // SAFETY: unlinked above; its handles moved to `fresh`, so
             // dropping it later only frees the bucket array.
-            unsafe {
-                let retired: Owned<Table> = old.into_owned();
-                guard.defer_unchecked(move || drop(retired));
-            }
+            unsafe { guard.defer_drop_shared(Box::from_raw(old)) };
             return;
         }
     }
@@ -736,13 +733,9 @@ impl Index {
 
 impl Drop for Index {
     fn drop(&mut self) {
-        // SAFETY: no readers can exist while we hold `&mut self`.
-        unsafe {
-            let t = self.r.table.load(Relaxed, epoch::unprotected());
-            if !t.is_null() {
-                drop(t.into_owned());
-            }
-        }
+        // SAFETY: no readers can exist while we hold `&mut self`, and the
+        // table pointer is never null.
+        drop(unsafe { Box::from_raw(*self.r.table.get_mut()) });
     }
 }
 
@@ -762,13 +755,14 @@ fn prefetch_addr(p: *const u8) {
 
 /// Retire an entry handle: it is dropped once every current reader unpins.
 pub fn retire(entry: Entry, guard: &Guard) {
-    // SAFETY: `Entry` is Send + 'static; dropping it later is always sound.
-    unsafe { guard.defer_unchecked(move || drop(entry)) }
+    // SAFETY: the caller unlinked it; dropping a handle later is sound.
+    unsafe { guard.defer_drop(entry) }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::epoch;
 
     fn h(k: &[u8]) -> u64 {
         use std::hash::{BuildHasher, Hasher};
@@ -950,11 +944,7 @@ mod tests {
     fn colliding_hashes_displace_instead_of_growing() {
         let idx = Index::new();
         let mut w = Writer::new();
-        // A private collector: reclamation then depends on this test alone,
-        // not on whatever other tests keep the global epoch pinned.
-        let collector = epoch::Collector::new();
-        let handle = collector.register();
-        let g = handle.pin();
+        let g = epoch::pin();
         let hash = 0x0123_4567_89AB_CDEFu64;
         let (mut new, mut displaced) = (0, 0);
         for i in 0..1000 {
