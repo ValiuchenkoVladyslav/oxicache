@@ -7,7 +7,7 @@ use std::sync::Arc;
 use oxicache_server::{Cache, Options, Server};
 
 async fn start(token: &[u8]) -> Arc<Server> {
-    start_with(Options::new(token.to_vec())).await
+    start_with(Options::new(token.to_vec()).unwrap()).await
 }
 
 async fn start_with(opts: Options) -> Arc<Server> {
@@ -146,7 +146,7 @@ async fn tls_ca_connects_over_tls() {
     const SERVER_PEM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/tls/server.pem");
     const CA_PEM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/tls/ca.pem");
     let tls = oxicache_server::tls::server_config(std::path::Path::new(SERVER_PEM)).unwrap();
-    let server = start_with(Options::new(b"t".to_vec()).tls(Some(tls))).await;
+    let server = start_with(Options::new(b"t".to_vec()).unwrap().tls(Some(tls))).await;
     let port = server.local_addr().port();
     let env = [("OXICACHE_TOKEN", "t")];
     // `localhost` resolves to ::1 too on many hosts; the CLI tries each address.

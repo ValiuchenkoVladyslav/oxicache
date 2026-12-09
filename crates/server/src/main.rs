@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use clap::builder::NonEmptyStringValueParser;
-use oxicache_server::{Cache, HttpServer, Options, Server, Workers};
+use oxicache_server::{Cache, HttpServer, Options, Server};
 use tracing::info;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -65,7 +65,8 @@ fn parse_size(s: &str) -> Result<NonZeroUsize> {
 }
 
 /// The main thread accepts connections and waits for signals; the
-/// connections are served on the [`Workers`].
+/// connections are served on the worker threads `Options` starts, one per
+/// CPU.
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     oxicache_wire::io::tune_allocator();
@@ -83,11 +84,9 @@ async fn main() -> Result<()> {
     // Reclaims expired entries nobody reads; idle unless TTLs are used.
     oxicache_core::spawn_crawler(&cache);
     // One `Options` for both listeners, so they share one connection budget.
-    let opts = Options::new(args.token)
+    let opts = Options::new(args.token)?
         .idle_timeout(Some(Duration::from_secs(args.idle_timeout.get())))
         .max_connections(Some(args.max_conns))
-        // One thread per CPU, as for the shards.
-        .workers(Some(Workers::new(shards)?))
         .tls(
             args.tls_cert
                 .as_deref()

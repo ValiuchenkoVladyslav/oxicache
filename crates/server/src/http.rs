@@ -195,7 +195,7 @@ mod tests {
     use tokio::net::TcpStream;
 
     fn opts() -> Options {
-        Options::new(b"s3cret".to_vec())
+        Options::new(b"s3cret".to_vec()).unwrap()
     }
 
     fn server() -> Arc<HttpServer> {

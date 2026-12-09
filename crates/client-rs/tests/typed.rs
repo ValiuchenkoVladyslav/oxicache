@@ -11,7 +11,7 @@ async fn start() -> (Arc<Server>, Client) {
         NonZeroUsize::new(64 << 20).unwrap(),
         NonZeroUsize::new(2).unwrap(),
     ));
-    let opts = Options::new(b"t".to_vec());
+    let opts = Options::new(b"t".to_vec()).unwrap();
     let server = Arc::new(Server::bind("127.0.0.1:0".parse().unwrap(), cache, opts).unwrap());
     let s = server.clone();
     tokio::spawn(async move { s.run().await });

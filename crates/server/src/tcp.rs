@@ -73,16 +73,16 @@ pub struct Options {
     /// Operation counters, served at `GET /metrics` by the HTTP front end.
     /// A clone shares them, like the connection budget.
     pub metrics: Arc<Metrics>,
-    /// Serve each connection on one of these threads for its whole life;
-    /// `None` serves on the runtime that accepts.
-    pub workers: Option<Workers>,
+    /// The threads connections are served on, one per CPU. A clone shares
+    /// them, so both front ends bound from one `Options` use one pool.
+    workers: Workers,
 }
 
 /// Threads that each run an event loop of their own. A connection is given
 /// to the next one in turn and stays there, so serving a request never
 /// wakes a second thread or moves the connection's state between cores.
 #[derive(Clone)]
-pub struct Workers(Arc<Pool>);
+struct Workers(Arc<Pool>);
 
 struct Pool {
     handles: Box<[Handle]>,
@@ -92,7 +92,7 @@ struct Pool {
 }
 
 impl Workers {
-    pub fn new(threads: NonZeroUsize) -> std::io::Result<Self> {
+    fn new(threads: NonZeroUsize) -> std::io::Result<Self> {
         let (stop, stopped) = watch::channel(());
         let (tx, rx) = std::sync::mpsc::channel();
         for i in 0..threads.get() {
@@ -140,21 +140,18 @@ pub const DEFAULT_MAX_CONNECTIONS: NonZeroUsize = NonZeroUsize::new(10_000).unwr
 impl Options {
     /// [`DEFAULT_IDLE_TIMEOUT`] and [`DEFAULT_MAX_CONNECTIONS`]; both are
     /// protective, so an embedder has to opt out of them with `None` rather
-    /// than remember to opt in.
-    pub fn new(token: impl Into<Vec<u8>>) -> Self {
-        Self {
+    /// than remember to opt in. Starts one worker thread per CPU, which is
+    /// the only way this fails.
+    pub fn new(token: impl Into<Vec<u8>>) -> std::io::Result<Self> {
+        let threads = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
+        Ok(Self {
             token: token.into().into_boxed_slice(),
             idle_timeout: Some(DEFAULT_IDLE_TIMEOUT),
             limit: Some(Arc::new(ConnLimit::new(DEFAULT_MAX_CONNECTIONS))),
             tls: None,
             metrics: Arc::new(Metrics::new()),
-            workers: None,
-        }
-    }
-
-    pub fn workers(mut self, workers: Option<Workers>) -> Self {
-        self.workers = workers;
-        self
+            workers: Workers::new(threads)?,
+        })
     }
 
     pub fn idle_timeout(mut self, timeout: Option<Duration>) -> Self {
@@ -182,7 +179,7 @@ impl std::fmt::Debug for Options {
             .field("idle_timeout", &self.idle_timeout)
             .field("limit", &self.limit)
             .field("tls", &self.tls.is_some())
-            .field("workers", &self.workers.as_ref().map(|w| w.0.handles.len()))
+            .field("workers", &self.workers.0.handles.len())
             .finish()
     }
 }
@@ -296,7 +293,7 @@ pub(crate) struct Shared {
     pub(crate) limit: Option<Arc<ConnLimit>>,
     pub(crate) tls: Option<TlsAcceptor>,
     pub(crate) metrics: Arc<Metrics>,
-    workers: Option<Workers>,
+    workers: Workers,
 }
 
 impl Shared {
@@ -440,16 +437,9 @@ async fn accept_loop<F, Fut>(
             Ok((stream, remote)) => {
                 // Held until the connection is done, whatever the reason.
                 let slot = Slot::open(shared.limit.as_ref(), permit);
-                let Some(workers) = &shared.workers else {
-                    let conn = serve(stream, remote, shared.clone());
-                    conns.spawn(async move {
-                        let _slot = slot;
-                        conn.await
-                    });
-                    continue;
-                };
-                // The socket moves to the worker's event loop, where the
-                // connection's task also runs.
+                // The socket moves to the next worker's event loop, where
+                // the connection's task also runs.
+                let worker = shared.workers.next();
                 let (serve, shared) = (serve.clone(), shared.clone());
                 let stream = stream.into_std();
                 conns.spawn_on(
@@ -460,7 +450,7 @@ async fn accept_loop<F, Fut>(
                             Err(e) => warn!(%remote, error = %e, "connection not served"),
                         }
                     },
-                    workers.next(),
+                    worker,
                 );
             }
             Err(e) => {
@@ -1109,7 +1099,7 @@ mod tests {
     }
 
     fn opts() -> Options {
-        Options::new(b"t".to_vec())
+        Options::new(b"t".to_vec()).unwrap()
     }
 
     fn server() -> Arc<Server> {
@@ -1121,6 +1111,17 @@ mod tests {
         Arc::new(Server::bind("127.0.0.1:0".parse().unwrap(), cache, opts).unwrap())
     }
 
+    /// Serve one connection on the test's own runtime, not on a worker, so
+    /// a paused clock also covers the server's deadlines; returns the peer.
+    async fn serve_here(opts: Options) -> TcpStream {
+        let shared = Shared::new(Arc::new(Cache::for_tests(1 << 20, 1)), opts).unwrap();
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let c = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
+        let (s, remote) = l.accept().await.unwrap();
+        tokio::spawn(serve_logged(s, remote, shared));
+        c
+    }
+
     #[test]
     fn bind_failure_is_reported() {
         let first = server();
@@ -1129,9 +1130,13 @@ mod tests {
             .err()
             .expect("port in use");
         assert!(matches!(err, Error::Bind { addr, .. } if addr == first.local_addr()));
-        let err = Server::bind("127.0.0.1:0".parse().unwrap(), cache, Options::new(""))
-            .err()
-            .expect("empty token");
+        let err = Server::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            cache,
+            Options::new("").unwrap(),
+        )
+        .err()
+        .expect("empty token");
         assert!(matches!(err, Error::EmptyToken), "{err}");
     }
 
@@ -1292,12 +1297,11 @@ mod tests {
             .unwrap();
     }
 
-    /// With [`Workers`], connections are served on their threads, under
-    /// the same limit and the same drain at shutdown.
+    /// Connections handed to the worker threads are counted under one
+    /// limit and all drained at shutdown.
     #[tokio::test]
-    async fn workers_serve_and_drain_connections() {
-        let workers = Workers::new(NonZeroUsize::new(2).unwrap()).unwrap();
-        let s = server_with(opts().workers(Some(workers)));
+    async fn connections_on_every_worker_are_drained() {
+        let s = server_with(opts());
         let addr = s.local_addr();
         let (tx, rx) = tokio::sync::oneshot::channel::<()>();
         let run = tokio::spawn({
@@ -1379,10 +1383,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn unauthenticated_connection_is_cut_at_the_hard_cap() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let s = server_with(opts().idle_timeout(None));
-        let addr = s.local_addr();
-        tokio::spawn(async move { s.run().await });
-        let mut c = TcpStream::connect(addr).await.unwrap();
+        let mut c = serve_here(opts().idle_timeout(None)).await;
         let start = Instant::now();
         // Half an AUTH header, then silence: never a complete frame.
         c.write_all(&[Op::Auth as u8, 1]).await.unwrap();
@@ -1490,14 +1491,12 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn unfinished_tls_handshake_is_cut_at_the_hard_cap() {
         use tokio::io::AsyncReadExt;
-        let s = server_with(
+        let mut c = serve_here(
             opts()
                 .idle_timeout(None)
                 .tls(Some(crate::tls::testing::server())),
-        );
-        let addr = s.local_addr();
-        tokio::spawn(async move { s.run().await });
-        let mut c = TcpStream::connect(addr).await.unwrap();
+        )
+        .await;
         let start = Instant::now();
         let mut rest = Vec::new();
         tokio::time::timeout(AUTH_TIMEOUT * 2, c.read_to_end(&mut rest))
