@@ -21,7 +21,7 @@ use oxicache_wire::{self as wire, Op, Status};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Handle;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 use tokio_rustls::TlsAcceptor;
@@ -185,7 +185,7 @@ impl std::fmt::Debug for Options {
 /// rather than accepting and dropping.
 #[derive(Debug)]
 pub struct ConnLimit {
-    sem: Arc<Semaphore>,
+    sem: Semaphore,
     max: NonZeroUsize,
     /// Accepted connections still being served. Distinct from the permits
     /// in use: a listener parked in `accept` also holds one, and that is
@@ -202,7 +202,7 @@ const LIMIT_WARN_EVERY: u64 = 1000;
 impl ConnLimit {
     pub fn new(max: NonZeroUsize) -> Self {
         Self {
-            sem: Arc::new(Semaphore::new(max.get())),
+            sem: Semaphore::new(max.get()),
             max,
             open: AtomicUsize::new(0),
             hits: AtomicU64::new(0),
@@ -223,10 +223,12 @@ impl ConnLimit {
         self.hits.load(Ordering::Relaxed)
     }
 
-    /// Wait for a free slot; the permit is released when dropped.
-    async fn acquire(&self) -> OwnedSemaphorePermit {
-        if let Ok(p) = self.sem.clone().try_acquire_owned() {
-            return p;
+    /// Wait for a free slot; it is given back when the [`Permit`] (or the
+    /// [`Slot`] it becomes) is dropped.
+    async fn acquire(&self) -> Permit<'_> {
+        if let Ok(p) = self.sem.try_acquire() {
+            p.forget();
+            return Permit(self);
         }
         // Another listener parked in `accept` may hold the last permit
         // while a slot is still free; that is not the limit being hit.
@@ -238,43 +240,74 @@ impl ConnLimit {
         {
             warn!(max = self.max, "connection limit reached, not accepting");
         }
-        self.sem
-            .clone()
-            .acquire_owned()
-            .await
-            .expect("never closed")
+        self.sem.acquire().await.expect("never closed").forget();
+        Permit(self)
+    }
+}
+
+/// A slot taken from a [`ConnLimit`] before `accept`, given back on drop
+/// if no connection came of it. Borrowed, so taking one costs no refcount;
+/// tokio's owned permits would need the semaphore behind an `Arc` of its
+/// own.
+struct Permit<'a>(&'a ConnLimit);
+
+impl Permit<'_> {
+    /// Hand the slot to an accepted connection, which counts as open until
+    /// the [`Slot`] is dropped.
+    fn into_slot(self, shared: Arc<Shared>) -> Slot {
+        self.0.open.fetch_add(1, Ordering::Relaxed);
+        std::mem::forget(self);
+        Slot { shared, held: true }
+    }
+}
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        self.0.sem.add_permits(1);
     }
 }
 
 /// Take a permit if there is a limit; both accept loops call this before
 /// `accept`.
-async fn admit(limit: Option<&Arc<ConnLimit>>) -> Option<OwnedSemaphorePermit> {
+async fn admit(limit: Option<&ConnLimit>) -> Option<Permit<'_>> {
     Some(limit?.acquire().await)
 }
 
-/// An accepted connection's slot: counted as open for as long as it lives,
-/// and holding the permit that `admit` took for it.
-struct Slot {
-    _permit: Option<OwnedSemaphorePermit>,
-    limit: Option<Arc<ConnLimit>>,
+/// What a connection is served with: the front end's [`Shared`] state and,
+/// if it was admitted under a limit, its slot there, counted as open and
+/// given back when this is dropped, whatever ends the connection. The slot
+/// is reached through `shared`, so a connection holds one refcount, not
+/// one for the state and another for the limit.
+pub(crate) struct Slot {
+    shared: Arc<Shared>,
+    held: bool,
 }
 
 impl Slot {
-    fn open(limit: Option<&Arc<ConnLimit>>, permit: Option<OwnedSemaphorePermit>) -> Self {
-        if let Some(l) = limit {
-            l.open.fetch_add(1, Ordering::Relaxed);
-        }
+    /// A connection served outside any limit.
+    fn unlimited(shared: Arc<Shared>) -> Self {
         Self {
-            _permit: permit,
-            limit: limit.cloned(),
+            shared,
+            held: false,
         }
+    }
+}
+
+impl std::ops::Deref for Slot {
+    type Target = Shared;
+
+    fn deref(&self) -> &Shared {
+        &self.shared
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        if let Some(l) = &self.limit {
+        if self.held
+            && let Some(l) = &self.shared.limit
+        {
             l.open.fetch_sub(1, Ordering::Relaxed);
+            l.sem.add_permits(1);
         }
     }
 }
@@ -358,7 +391,7 @@ impl<P> Front<P> {
         shutdown: impl Future<Output = ()>,
         serve: F,
     ) where
-        F: Fn(TcpStream, SocketAddr, Arc<Shared>, &watch::Receiver<bool>) -> Fut,
+        F: Fn(TcpStream, SocketAddr, Slot, &watch::Receiver<bool>) -> Fut,
         F: Send + Sync + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
@@ -367,8 +400,8 @@ impl<P> Front<P> {
         let (stop_tx, stop_rx) = watch::channel(false);
         let mut conns = JoinSet::new();
         tokio::select! {
-            _ = accept_loop(l, &self.shared, &mut conns, move |s, remote, shared| {
-                serve(s, remote, shared, &stop_rx)
+            _ = accept_loop(l, &self.shared, &mut conns, move |s, remote, slot| {
+                serve(s, remote, slot, &stop_rx)
             }) => {}
             _ = shutdown => {}
         }
@@ -394,8 +427,8 @@ impl Server {
     /// Accept connections until `shutdown` resolves, then stop accepting and
     /// give open connections a moment to flush the batch they are serving.
     pub async fn run_until(&self, shutdown: impl Future<Output = ()>) {
-        self.serve_until("tcp", shutdown, |s, remote, shared, _| {
-            serve_logged(s, remote, shared)
+        self.serve_until("tcp", shutdown, |s, remote, slot, _| {
+            serve_logged(s, remote, slot)
         })
         .await;
     }
@@ -420,7 +453,7 @@ async fn accept_loop<F, Fut>(
     conns: &mut JoinSet<()>,
     serve: F,
 ) where
-    F: Fn(TcpStream, SocketAddr, Arc<Shared>) -> Fut + Send + Sync + 'static,
+    F: Fn(TcpStream, SocketAddr, Slot) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
     let listener = TcpListener::from_std(listener).expect("register listener");
@@ -428,21 +461,23 @@ async fn accept_loop<F, Fut>(
     loop {
         // Reap finished tasks so the set does not grow with every connection.
         while conns.try_join_next().is_some() {}
-        let permit = admit(shared.limit.as_ref()).await;
+        let permit = admit(shared.limit.as_deref()).await;
         match listener.accept().await {
             Ok((stream, remote)) => {
                 // Held until the connection is done, whatever the reason.
-                let slot = Slot::open(shared.limit.as_ref(), permit);
+                let slot = match permit {
+                    Some(p) => p.into_slot(shared.clone()),
+                    None => Slot::unlimited(shared.clone()),
+                };
                 // The socket moves to the next worker's event loop, where
                 // the connection's task also runs.
                 let worker = shared.workers.next();
-                let (serve, shared) = (serve.clone(), shared.clone());
+                let serve = serve.clone();
                 let stream = stream.into_std();
                 conns.spawn_on(
                     async move {
-                        let _slot = slot;
                         match stream.and_then(TcpStream::from_std) {
-                            Ok(stream) => serve(stream, remote, shared).await,
+                            Ok(stream) => serve(stream, remote, slot).await,
                             Err(e) => warn!(%remote, error = %e, "connection not served"),
                         }
                     },
@@ -457,7 +492,7 @@ async fn accept_loop<F, Fut>(
     }
 }
 
-async fn serve_logged(stream: TcpStream, remote: SocketAddr, shared: Arc<Shared>) {
+async fn serve_logged(stream: TcpStream, remote: SocketAddr, shared: Slot) {
     debug!(%remote, "connection open");
     match serve(stream, &shared).await {
         Ok(true) => debug!(%remote, "idle connection closed"),
@@ -1114,7 +1149,7 @@ mod tests {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let c = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
         let (s, remote) = l.accept().await.unwrap();
-        tokio::spawn(serve_logged(s, remote, shared));
+        tokio::spawn(serve_logged(s, remote, Slot::unlimited(shared)));
         c
     }
 

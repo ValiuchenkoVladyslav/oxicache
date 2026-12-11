@@ -24,7 +24,6 @@
 
 use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::Arc;
 
 use bytes::Bytes;
 use oxicache_wire::io::FrameWriter;
@@ -33,7 +32,7 @@ use tokio::sync::watch;
 use tracing::debug;
 
 use crate::h1::{self, Head, Method, Response, Verdict};
-use crate::tcp::{self, AUTH_TIMEOUT, MAX_FRAME, Shared};
+use crate::tcp::{self, AUTH_TIMEOUT, MAX_FRAME, Shared, Slot};
 
 /// The HTTP protocol, for [`tcp::Front`].
 pub enum Http {}
@@ -59,7 +58,7 @@ impl HttpServer {
 async fn serve_logged(
     stream: tokio::net::TcpStream,
     remote: SocketAddr,
-    shared: Arc<Shared>,
+    shared: Slot,
     stop: watch::Receiver<bool>,
 ) {
     debug!(%remote, "http connection open");
@@ -186,6 +185,7 @@ impl h1::App for Api<'_> {
 #[cfg(test)]
 mod tests {
     use std::num::NonZeroUsize;
+    use std::sync::Arc;
     use std::time::Duration;
 
     use super::*;
