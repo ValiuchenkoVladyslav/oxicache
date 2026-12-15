@@ -372,61 +372,37 @@ impl FrameWriter {
     /// Write everything queued so far.
     #[cfg(feature = "tokio")]
     pub async fn flush<W: AsyncWrite + Unpin>(&mut self, w: &mut W) -> io::Result<()> {
-        if self.pieces.is_empty() {
-            // Everything is in the chunk: write it in place, without
-            // splitting it off (which makes it a shared buffer) and reclaiming it.
-            w.write_all(&self.chunk).await?;
-            self.chunk.clear();
-            self.len = 0;
-            return Ok(());
-        }
-        if !self.chunk.is_empty() {
-            self.pieces.push(Piece::Own(self.chunk.split()));
-        }
-        let (mut idx, mut off) = (0, 0);
-        while idx < self.pieces.len() {
-            let mut iov: [IoSlice<'_>; MAX_IOV] = [IoSlice::new(&[]); MAX_IOV];
+        while !self.is_empty() {
+            let mut iov = [IoSlice::new(&[]); MAX_IOV];
             let mut n = 0;
-            for p in &self.pieces[idx..idx + MAX_IOV.min(self.pieces.len() - idx)] {
-                let start = if n == 0 { off } else { 0 };
-                iov[n] = IoSlice::new(&p[start..]);
+            for (slot, s) in iov.iter_mut().zip(self.slices()) {
+                *slot = IoSlice::new(s);
                 n += 1;
             }
-            let mut written = w.write_vectored(&iov[..n]).await?;
+            let written = match &iov[..n] {
+                // Everything is in the chunk: a plain write.
+                [one] => w.write(one).await?,
+                iov => w.write_vectored(iov).await?,
+            };
             if written == 0 {
                 return Err(io::Error::from(io::ErrorKind::WriteZero));
             }
-            while written > 0 {
-                let remaining = self.pieces[idx].len() - off;
-                if written >= remaining {
-                    written -= remaining;
-                    idx += 1;
-                    off = 0;
-                } else {
-                    off += written;
-                    written = 0;
-                }
-            }
+            self.advance(written);
         }
-        self.pieces.clear();
-        self.len = 0;
-        // Every piece is dropped now, so the chunk's allocation is unique
-        // again and `reserve` reclaims it in place instead of allocating.
-        self.chunk.reserve(self.cap);
         Ok(())
     }
 
-    /// Everything queued, in order, for a caller that does its own writes:
-    /// the server hands these to the kernel. Nothing may be queued, and the
-    /// writer must not be dropped, until the write that reads them is done.
+    /// Everything queued, in order, for a caller that does its own writes
+    /// (the server hands these to the kernel; [`flush`](Self::flush) to a
+    /// tokio writer). Nothing may be queued, and the writer must not be
+    /// dropped, until the write that reads them is done.
     pub fn slices(&self) -> impl Iterator<Item = &[u8]> {
         let chunk = (!self.chunk.is_empty()).then_some(&self.chunk[..]);
         self.pieces.iter().map(|p| &p[..]).chain(chunk)
     }
 
     /// Drop the first `n` queued bytes, which a write has taken. Once
-    /// everything is written, the chunk is kept for the next writes (as
-    /// after [`flush`](Self::flush)).
+    /// everything is written, the chunk is kept for the next writes.
     pub fn advance(&mut self, mut n: usize) {
         debug_assert!(n <= self.len);
         self.len -= n;
@@ -459,8 +435,7 @@ impl FrameWriter {
         }
     }
 
-    /// Drain queued output as one contiguous buffer (for tests and callers
-    /// that do their own I/O).
+    /// Drain queued output as one contiguous buffer, for tests.
     pub fn take(&mut self) -> Vec<u8> {
         let mut v: Vec<u8> = self.pieces.drain(..).flat_map(|p| p.to_vec()).collect();
         v.extend_from_slice(&self.chunk.split());
