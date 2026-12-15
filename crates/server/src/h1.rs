@@ -406,10 +406,10 @@ fn route_path(target: &str) -> &str {
     }
 }
 
-/// The response to the request at the head of `rbuf`, with what the request
+/// The response to the request at the head of `input`, with what the request
 /// asks of it; `None` until more input arrives.
 fn next<A: App>(
-    rbuf: &mut &[u8],
+    input: &mut &[u8],
     pending: &mut Option<Pending>,
     app: &A,
     out: &mut FrameWriter,
@@ -417,8 +417,8 @@ fn next<A: App>(
     let p = match pending {
         Some(p) => p,
         // Skips zeroing the header array when there is nothing to parse.
-        None if rbuf.is_empty() => return None,
-        None => match parse_head(rbuf, app) {
+        None if input.is_empty() => return None,
+        None => match parse_head(input, app) {
             Parsed::Need => return None,
             Parsed::Ready(p) => pending.insert(p),
             Parsed::Answer(res, head) => {
@@ -436,13 +436,13 @@ fn next<A: App>(
     let res = match &mut p.framing {
         // The worker keeps what has arrived; `Session::need` tells it how
         // much more to expect.
-        Framing::Length(l) if rbuf.len() < *l => None,
+        Framing::Length(l) if input.len() < *l => None,
         Framing::Length(l) => {
-            let res = app.handle(p.ctx, &rbuf[..*l]);
-            rbuf.advance(*l);
+            let res = app.handle(p.ctx, &input[..*l]);
+            input.advance(*l);
             Some(res)
         }
-        Framing::Chunked(c) => match decode_chunked(rbuf, c) {
+        Framing::Chunked(c) => match decode_chunked(input, c) {
             Chunked::Need => None,
             Chunked::Done => Some(app.handle(p.ctx, &c.body)),
             Chunked::Bad(res) => {
