@@ -2178,3 +2178,31 @@ them, and the figures in parentheses and the single figures are medians.
   runs of the same build on this shared VM. The gain is clear only for 8 × 1 (+8 %, 3 of
   3), where the client's CPU per request also fell (16.4 → 15.1 µs, medians). 64 × 2,
   1 KiB and 4 KiB are within half a percent to 1.5 % in median, faster in 4–6 of 8–9 pairs.
+
+Review fixes, found with focused tests and a stress client (random pipelined framed traffic
+plain and over TLS, with random write splits, aborts and resets, slow readers of 4 MiB
+answers, pipelined HTTP with chunked bodies, shutdown under load, up to 2,000 clients at
+once; every answer checked):
+
+- After a peer's `close_notify`, rustls's `read_tls` takes nothing and returns 0. Bytes
+  after it in the same receive kept the worker looping forever. They are now dropped.
+- Answers queued in the same batch as a record that failed to decrypt met a rustls
+  connection that refuses plaintext. The send path unwrapped that error and the worker
+  panicked: with `panic = "abort"`, any peer could take the server down before
+  authenticating. The answers are now dropped and only the alert goes out.
+- The timer heap rebuild left out the connection being handled (it is out of its slot
+  then), so that connection lost its deadline for good: never cut at the AUTH deadline or
+  the idle timeout. It took about a thousand closed connections per worker within one
+  deadline. The heap is now rebuilt before the push.
+- A lingering close waited for its read timeout (1 s) after the peer closed, holding the
+  slot. The tokio server closed at EOF, and so does this one now.
+- The TLS ciphertext buffer kept the capacity of the largest answer for the connection's
+  life: 40 idle TLS connections that had each read a 4 MiB value held 191 MiB (tokio:
+  14 MiB). Past 64 KiB it is now freed once sent: 29 MiB, the rest is the allocator's own
+  cache (`M_TOP_PAD`, `M_TRIM_THRESHOLD`).
+
+Re-measured after the fixes, three rounds each, same setup: 10,000 idle connections
+139.4–139.6 → 11.0–11.3 MiB; 64 × 1 191–220k → 197–210k req/s at 7.13–7.34 → 6.34–6.50 µs
+CPU/req (peak 25.3–25.5 → 20.5–20.7 MiB); 8 × 16 639–686k → 659–673k req/s at
+1.03–1.11 → 0.93–1.02 µs; TLS 8 × 16 646–674k → 629–695k req/s at 1.09–1.18 → 1.00–1.09
+µs. 2,000 idle TLS connections: 44.1–44.2 → 20.3–20.4 MiB.
