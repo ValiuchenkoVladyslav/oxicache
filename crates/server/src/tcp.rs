@@ -1635,14 +1635,15 @@ mod tests {
         assert!(rest.is_empty() || rest[0] == 0x15, "{rest:?}");
     }
 
-    /// A record that fails to decrypt, after records whose requests were
-    /// answered in the same receive: the alert goes out, the connection
-    /// closes, and the worker serves on.
-    #[tokio::test]
-    async fn a_bad_record_after_answered_ones_closes_only_its_connection() {
+    /// Complete a TLS handshake with `addr` on a blocking socket, then send
+    /// the records of `plain` followed by whatever `then` adds, in one
+    /// write, and read until the server closes.
+    async fn tls_raw(
+        addr: SocketAddr,
+        plain: Vec<u8>,
+        then: impl FnOnce(&mut rustls::ClientConnection, &mut Vec<u8>) + Send + 'static,
+    ) {
         use std::io::{Read, Write};
-        let s = server_with(opts().tls(Some(crate::tls::testing::server())));
-        let addr = s.local_addr();
         let (connector, name) = crate::tls::testing::client();
         let config = connector.config().clone();
         tokio::task::spawn_blocking(move || {
@@ -1651,31 +1652,25 @@ mod tests {
             while tls.is_handshaking() {
                 tls.complete_io(&mut tcp).unwrap();
             }
-            // AUTH, then a SET of 10 KiB: records that end past rustls's
-            // first 4 KiB read, then garbage claiming to be a record.
-            let set = wire::encode_set(b"k", &[1u8; 10 << 10]);
-            let mut plain = wire::encode_header(Op::Auth as u8, 1).to_vec();
-            plain.push(b't');
-            plain.extend_from_slice(&wire::encode_header(Op::Set as u8, set.len()));
-            plain.extend_from_slice(&set);
             tls.writer().write_all(&plain).unwrap();
             let mut raw = Vec::new();
             while tls.wants_write() {
                 tls.write_tls(&mut raw).unwrap();
             }
-            raw.extend_from_slice(&[0x17, 0x03, 0x03, 0x10, 0x00]);
-            raw.extend_from_slice(&[0x55; 0x1000]);
+            then(&mut tls, &mut raw);
             tcp.write_all(&raw).unwrap();
             tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let mut rest = Vec::new();
-            // Answers and the alert, then the close.
             let _ = tcp.read_to_end(&mut rest);
         })
         .await
         .unwrap();
-        // Every worker still serves.
+    }
+
+    /// Every worker of `s` still completes handshakes and answers.
+    async fn tls_serves_on(s: &Running) {
         for _ in 0..16 {
-            let tcp = TcpStream::connect(addr).await.unwrap();
+            let tcp = TcpStream::connect(s.local_addr()).await.unwrap();
             let (connector, name) = crate::tls::testing::client();
             let mut c = tokio::time::timeout(Duration::from_secs(2), connector.connect(name, tcp))
                 .await
@@ -1686,9 +1681,52 @@ mod tests {
                 .unwrap();
             c.write_all(b"t").await.unwrap();
             let mut hdr = [0u8; wire::HEADER_LEN];
-            c.read_exact(&mut hdr).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(2), c.read_exact(&mut hdr))
+                .await
+                .expect("answered")
+                .unwrap();
             assert_eq!(wire::decode_header(&hdr), (Status::Ok as u8, 0));
         }
+    }
+
+    /// A record that fails to decrypt, after records whose requests were
+    /// answered in the same receive: the alert goes out, the connection
+    /// closes, and the worker serves on.
+    #[tokio::test]
+    async fn a_bad_record_after_answered_ones_closes_only_its_connection() {
+        let s = server_with(opts().tls(Some(crate::tls::testing::server())));
+        // AUTH, then a SET of 10 KiB: records that end past rustls's first
+        // 4 KiB read, then garbage claiming to be a record.
+        let set = wire::encode_set(b"k", &[1u8; 10 << 10]);
+        let mut plain = wire::encode_header(Op::Auth as u8, 1).to_vec();
+        plain.push(b't');
+        plain.extend_from_slice(&wire::encode_header(Op::Set as u8, set.len()));
+        plain.extend_from_slice(&set);
+        tls_raw(s.local_addr(), plain, |_, raw| {
+            raw.extend_from_slice(&[0x17, 0x03, 0x03, 0x10, 0x00]);
+            raw.extend_from_slice(&[0x55; 0x1000]);
+        })
+        .await;
+        tls_serves_on(&s).await;
+    }
+
+    /// Bytes after the peer's `close_notify`, in the same receive, are
+    /// dropped: rustls takes nothing after it.
+    #[tokio::test]
+    async fn input_after_close_notify_is_dropped() {
+        let s = server_with(opts().tls(Some(crate::tls::testing::server())));
+        let mut plain = wire::encode_header(Op::Auth as u8, 1).to_vec();
+        plain.push(b't');
+        tls_raw(s.local_addr(), plain, |tls, raw| {
+            tls.send_close_notify();
+            while tls.wants_write() {
+                tls.write_tls(raw).unwrap();
+            }
+            // More than rustls reads at once, so some is left to offer it.
+            raw.extend_from_slice(&[0x17; 10 << 10]);
+        })
+        .await;
+        tls_serves_on(&s).await;
     }
 
     /// The handshake is under the AUTH cap: a peer that opens a socket to

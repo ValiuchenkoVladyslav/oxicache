@@ -757,10 +757,16 @@ impl Worker {
         // `read_tls` takes at most what its buffer has room for; every
         // record it completes is decrypted and served before the next part.
         while !rest.is_empty() {
-            let state = tls
-                .read_tls(&mut rest)
-                .map_err(|e| e.to_string())
-                .and_then(|_| tls.process_new_packets().map_err(|e| e.to_string()));
+            let state = match tls.read_tls(&mut rest) {
+                // Past the peer's `close_notify` rustls takes nothing more
+                // (and would return 0 forever): the rest is dropped.
+                Ok(0) => {
+                    c.eof = true;
+                    return;
+                }
+                Ok(_) => tls.process_new_packets().map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            };
             match state {
                 Ok(s) if s.peer_has_closed() => c.eof = true,
                 Ok(_) => {}
