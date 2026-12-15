@@ -2053,10 +2053,11 @@ shapes beyond the spread between runs.
 The server no longer uses tokio or tokio-rustls. Each worker thread (one per CPU) runs its
 own event loop over its own io_uring, through the `io-uring` crate's raw bindings: no
 general-purpose runtime on top. The protocols became sans-IO sessions (`Session` in
-`worker.rs`, implemented by the framed protocol in `tcp.rs` and by HTTP/1.1 in `h1.rs`) that
-turn input bytes into queued answers. The worker owns the sockets, the listeners, the
-buffers, TLS and the deadlines. The client library, the CLI and its `bench` stay on tokio.
-`oxicache-wire`'s async helpers moved behind a `tokio` feature, which the client enables.
+`worker/session.rs`, implemented by the framed protocol in `tcp.rs` and by HTTP/1.1 in
+`h1.rs`) that turn input bytes into queued answers. The worker owns the sockets, the
+listeners, the buffers, TLS and the deadlines. The client library, the CLI and its `bench`
+stay on tokio. `oxicache-wire`'s async helpers moved behind a `tokio` feature, which the
+client enables.
 
 The goal was a server that uses less memory than the tokio one in every case measured,
 with as many threads and at least its throughput. It runs the same threads: `main` (which
@@ -2161,75 +2162,83 @@ have to be installed into another ring's table.
 A 4-vCPU cloud VM (kernel 6.18), shared, not the machine above. Server on CPUs 0–1 (two
 workers, two shards), clients on CPUs 2–3 (the tokio build's `oxicache-cli bench` for both
 servers), `--capacity 256M`, `--max-conns 20000`. Each run starts a fresh server,
-alternating tokio/io_uring. Both binaries are in the page cache first (fault-around maps a
-cached binary's text in larger batches, which would show as RssFile). RSS is VmRSS at the
-measuring point, peak is VmHWM; ranges are over three runs of each build unless stated.
+alternating tokio/io_uring. Both binaries sit in directories with paths of the same length
+and are in the page cache first (fault-around maps a cached binary's text in larger
+batches, which would show as RssFile). RSS is VmRSS at the measuring point, peak is VmHWM;
+ranges are over three runs of each build unless stated.
 
 | memory, MiB | tokio RSS | io_uring RSS | tokio peak | io_uring peak |
 |---|---|---|---|---|
-| idle, no connections | 4.2–4.4 | 3.7 | 4.2–4.4 | 3.7 |
-| idle, with the HTTP front end | 3.9–4.2 | 3.6–3.7 | | |
-| 10,000 idle authenticated connections | 140.0–140.1 | 10.3–10.6 | | |
-| 10,000 idle TLS connections | 201.7 | 82.5 | | |
-| 2,000 idle TLS connections | 44.2–44.3 | 20.1–20.2 | | |
-| 16 peers GET 32 MiB and do not read | 37.4–37.6 | 36.0–36.2 | 68.9–69.2 | 36.0–36.2 |
-| the same over TLS | 38.9–41.2 | 38.4 | 69.5–72.2 | 38.4 |
-| 1 MiB values, 4 × 1, 50 % writes | 73.7–85.8 | 60.9–63.9 | 73.7–85.8 | 60.9–63.9 |
-| the same over TLS | 73.4–80.3 | 59.9–63.9 | 73.4–80.3 | 59.9–63.9 |
-| 32 MiB values, 2 × 1, 50 % writes | 142.6–146.6 | 100.4–132.5 | 201.4–223.1 | 157.7–164.1 |
-| the same over TLS | 143.0–149.2 | 101.7–133.9 | 207.0–272.6 | 154.8–162.6 |
-| churn: 8 × 16 connect, AUTH, GET, close | 7.2–7.6 | 6.4–6.6 | | |
-| the same over TLS | 8.3–8.4 | 7.2 | | |
-| the same over HTTP | 5.4–5.5 | 4.5 | | |
-| HTTP front end under load (8 × 64) | 7.8–7.9 | 6.6–6.7 | | |
-| 2,000 idle HTTP keep-alive connections | 34.4–34.5 | 5.3–5.9 | | |
-| cache at 64 MiB capacity: server's own share | 5.9–6.5 | 5.7–5.8 | | |
-| cache at 256 MiB capacity: server's own share | 6.9–7.1 | 6.8–7.0 | | |
+| idle, no connections | 3.8–4.1 | 3.5–3.6 | 3.8–4.1 | 3.5–3.6 |
+| idle, with the HTTP front end | 3.9–4.1 | 3.6–3.7 | | |
+| 10,000 idle authenticated connections | 139.7–139.8 | 9.9–10.0 | | |
+| 10,000 idle TLS connections | 201.8 | 82.5 | | |
+| 2,000 idle TLS connections | 44.3 | 20.2 | | |
+| 16 peers GET 32 MiB and do not read | 37.0–37.4 | 35.8–36.0 | 68.6–69.2 | 35.8–36.0 |
+| the same over TLS | 38.9–42.4 | 38.5 | 69.7–73.4 | 38.5 |
+| 1 MiB values, 4 × 1, 50 % writes | 73.4–76.3 | 60.8–61.9 | 73.4–76.3 | 60.8–61.9 |
+| the same over TLS | 70.2–77.2 | 58.9–61.9 | 70.2–77.2 | 58.9–61.9 |
+| 32 MiB values, 2 × 1, 50 % writes | 141.0–144.0 | 100.2–132.2 | 204.7–216.2 | 162.9–170.5 |
+| the same over TLS | 117.0–149.0 | 101.8–133.8 | 243.1–276.3 | 163.1–168.0 |
+| churn: 8 × 16 connect, AUTH, GET, close | 6.9–7.0 | 6.3–6.4 | | |
+| the same over TLS | 8.5–8.7 | 7.2–7.3 | | |
+| the same over HTTP | 5.0–5.2 | 4.3–4.4 | | |
+| HTTP front end under load (8 × 64) | 7.5–7.6 | 6.4–6.5 | | |
+| 2,000 idle HTTP keep-alive connections | 34.2–34.4 | 5.4–5.5 | | |
+| cache full at 64 MiB: total | 77.4–85.6 | 77.5–81.7 | | |
+| the same, server's own share (10 runs) | 5.45–5.70 | 5.49–5.68 | | |
+| cache full at 256 MiB: total | 268.7–272.8 | 268.7–272.6 | | |
+| the same, server's own share (10 runs) | 6.58–6.81 | 6.61–6.77 | | |
 
-The "server's own share" rows are RSS less the cache's slab (its `MADV_HUGEPAGE` regions),
-four runs each after a 4 KiB, 90 % writes run that fills the cache: the slab itself is the
-same code in both builds and lands on 2 MiB steps with how much a run wrote (64 MiB:
-70–80 MiB against 72–88 MiB in total; 256 MiB: 262–268 MiB on both). The churn rows
-served as many connections per second on both builds or more (HTTP: 43–48k against
-39–41k).
+The full-cache rows are measured after a 4 KiB, 90 % writes run that fills the cache. Their
+total is the cache's slab (its `MADV_HUGEPAGE` regions), the same code in both builds, which
+lands on 2 MiB steps with how much a run wrote; the "server's own share" is RSS less the
+slab. That share is level: the io_uring build holds 0.2–0.4 MiB more anonymous memory (the
+16 receive buffers per worker that the ring keeps queued, warm once used) and maps
+0.3–0.4 MiB less of its smaller binary. The churn rows served about as many connections
+per second on both builds (TLS: 1.9–2.2k on both, bound by handshakes; HTTP: 49–51k
+against 15–47k).
 
 | profile | req/s, tokio | req/s, io_uring | µs CPU/req, tokio | µs CPU/req, io_uring | peak, tokio | peak, io_uring |
 |---|---|---|---|---|---|---|
-| 8 × 1 | 122–132k (126k) | 126–136k (132k) | 8.31 | 8.02 | 15.6–17.8 | 14.8–16.9 |
-| 64 × 1 | 181–211k (205k) | 193–216k (206k) | 7.09 | 6.81 | 25.2–25.9 | 19.9–20.0 |
-| 8 × 16 pipelined | 623–644k (638k) | 610–658k (641k) | 1.11 | 0.99 | 24.5–24.8 | 23.7–23.8 |
-| 64 × 2 | 291–325k (309k) | 304–341k (308k) | 4.21 | 3.91 | 27.5–28.1 | 22.0–22.2 |
-| 1 KiB, 50 % writes, 8 × 16 | 394–530k (445k) | 429–552k (449k) | 1.80 | 1.76 | 118.7–118.9 | 118.2–118.4 |
-| 4 KiB, 90 % writes, 12 × 32 | 373–460k (424k) | 399–493k (448k) | 2.74 | 2.54 | 270.9–289.6 | 268.9–272.9 |
-| TLS, 8 × 16 | 594–672k (621k) | 580–652k (610k) | 1.20 | 1.12 | 25.3–27.4 | 24.4–24.6 |
-| TLS, 64 × 1 | 164–193k (171k) | 169–187k (179k) | 8.81 | 7.84 | 24.5–26.6 | 19.1–21.0 |
-| 1 MiB values, 4 × 1, 50 % writes | 3.78–3.83k | 3.95–4.07k | 417 | 292 | 75.0–75.2 | 59.0–66.1 |
-| the same over TLS | 2.14k | 2.48–2.59k | 775 | 547 | 69.4–74.6 | 59.1–59.2 |
+| 8 × 1 | 131–136k (135k) | 137–144k (140k) | 7.43 | 6.87 | 15.5–17.6 | 16.7–17.4 |
+| 64 × 1 | 204–209k (207k) | 206–219k (211k) | 6.68 | 6.24 | 24.9–25.6 | 19.8–19.9 |
+| 8 × 16 pipelined | 662–786k (688k) | 654–743k (683k) | 1.01 | 0.93 | 24.4–26.4 | 23.6–25.7 |
+| 64 × 2 | 319–334k (327k) | 333–353k (338k) | 3.65 | 3.39 | 27.3–27.7 | 21.9–24.0 |
+| 1 KiB, 50 % writes, 8 × 16 | 457–602k (551k) | 453–629k (567k) | 1.43 | 1.41 | 118.4–118.7 | 118.1–118.3 |
+| 4 KiB, 90 % writes, 12 × 32 | 376–553k (448k) | 368–535k (473k) | 2.16 | 2.04 | 266.8–270.8 | 268.5–270.7 |
+| TLS, 8 × 16 | 618–695k (654k) | 653–700k (684k) | 1.06 | 0.98 | 25.2–27.3 | 24.4–26.6 |
+| TLS, 64 × 1 | 184–191k (186k) | 185–193k (187k) | 7.65 | 7.08 | 26.4–26.6 | 21.0–21.1 |
+| 1 MiB values, 4 × 1, 50 % writes | 4.30–4.81k | 5.08–5.15k | 328–354 | 213–218 | 70.3–76.4 | 59.7–62.8 |
+| the same over TLS | 2.58–2.82k | 3.12–3.24k | 612–671 | 433–439 | 72.2–75.4 | 59.0–63.0 |
 
-128 B values and 10 % writes unless stated, peak in MiB. Five runs of each build, a 2 s
-warm-up and a 6 s measured run (1 MiB values: two runs). Ranges over the runs, medians in
-parentheses, CPU per request (utime + stime from `/proc/<pid>/stat`) in median.
+128 B values and 10 % writes unless stated, peak in MiB. Five runs of each build (1 KiB:
+21, 4 KiB: 13; 1 MiB values: three), a 2 s warm-up and a 6 s measured run (1 MiB: 5 s, no
+warm-up). Ranges over the runs, medians in parentheses, CPU per request (utime + stime
+from `/proc/<pid>/stat`) in median.
 
-- **Memory** is lower in every row. Idle connections cost 0.7 KiB each instead of 13.9
-  KiB (8.1 instead of 20.2 KiB over TLS): no read buffer, no write buffer and no task
-  per connection, only the session, the TLS state if any, and the kernel's socket. A peer
-  that asks for a large value and does not read holds one ciphertext part over TLS and
-  nothing of its own in plain text. Large values are received into their entry, so a
-  32 MiB SET in flight costs 32 MiB and not as much again in an input buffer: that is the
-  slow-reader rows' peak (the SET that stored the value they ask for) and most of the
-  40–60 MiB lower peak with 32 MiB values. Where the cache
-  dominates the peak (8 × 1, 1 KiB, 4 KiB, a full cache), the total follows how many
-  2 MiB slab pages a run's writes touched, and the server's own share is lower in every
-  run measured (8 × 1: 4.9–5.0 against 5.8 MiB in five of five; 4 KiB: 6.8 against
-  7.1–7.2; 1 KiB: 6.2–6.4 against 6.9–7.0).
-- **Server CPU per request** is lower in every profile, by 2–11 % in median for small
-  values and by 30 % for 1 MiB values, which are no longer copied on
-  their way into the cache.
-- **Throughput** is at the tokio build's level or higher in median in every profile but TLS
-  8 × 16 (−1.8 %, ranges overlapping). The generator is the limit, not the server: the
-  bench client used most of its two CPUs in every run of both builds, the server well
-  under its two, so req/s follows the client's own CPU per request, which moves 10–15 %
-  between runs of the same build on this shared VM.
+- **Memory** is lower in every row where the server's own memory shows. Idle connections
+  cost 0.7 KiB each instead of 13.9 KiB (8.1 instead of 20.2 KiB over TLS): no read
+  buffer, no write buffer and no task per connection, only the session, the TLS state if
+  any, and the kernel's socket. A peer that asks for a large value and does not read holds
+  one ciphertext part over TLS and nothing of its own in plain text. Large values are
+  received into their entry, so a 32 MiB SET in flight costs 32 MiB and not as much again
+  in an input buffer: that is the slow-reader rows' peak (the SET that stored the value
+  they ask for) and most of the 35–110 MiB lower peak with 32 MiB values. Where the cache
+  dominates (8 × 1, 1 KiB, 4 KiB, a full cache), the total follows how many 2 MiB slab
+  pages a run's writes touched; peak less slab is lower (8 × 1: 4.7–5.4 against 5.4–5.6
+  MiB; 1 KiB: 6.1–6.3 against 6.4–6.7), level with 4 KiB values (6.5–6.7 against
+  6.6–6.8) and with a full cache (above).
+- **Server CPU per request** is lower in every profile, by 1–8 % in median for small
+  values and by about a third for 1 MiB values, which are no longer copied on their way
+  into the cache.
+- **Throughput** is at the tokio build's level or higher in median in every profile but
+  8 × 16 (−0.7 %, ranges overlapping); the medians add up to 3 % more. The generator is
+  the limit, not the server: the bench client used most of its two CPUs in every run of
+  both builds, the server well under its two, so req/s follows the client's own CPU per
+  request, which moves 10–20 % between runs of the same build on this shared VM (1 KiB:
+  13 runs gave the io_uring build a 9 % lower median, 8 more in the other order 12 %
+  higher).
 
 ### Found in review and fixed
 
