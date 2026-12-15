@@ -698,8 +698,8 @@ impl Worker {
     fn adopt(&mut self, new: NewConn, guard: &Guard) {
         let tls = match new.tls.map(rustls::ServerConnection::new).transpose() {
             Ok(tls) => tls.map(|mut t| {
-                // Answers are bounded by the session; rustls must take all
-                // of them, not part.
+                // `Io::encrypt` hands it at most `TLS_CHUNK` at a time, and
+                // rustls must take each part whole.
                 t.set_buffer_limit(None);
                 Box::new(t)
             }),
