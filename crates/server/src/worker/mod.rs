@@ -247,17 +247,12 @@ impl Workers {
     /// created, as `std::thread::spawn` does; a ring that cannot be set up
     /// is reported by [`check`](Self::check) instead.
     pub fn new() -> Self {
-        Self::spawn(RECV_BUF)
+        Self::with_recv_buf(RECV_BUF)
     }
 
-    /// Workers whose provided buffers are `size` bytes, for tests that
-    /// need many receives for little data.
-    #[cfg(test)]
-    pub fn with_recv_buf(size: usize) -> Self {
-        Self::spawn(size)
-    }
-
-    fn spawn(recv_buf: usize) -> Self {
+    /// Workers whose provided buffers are `recv_buf` bytes (tests use small
+    /// ones, for many receives of little data).
+    pub fn with_recv_buf(recv_buf: usize) -> Self {
         let threads = std::thread::available_parallelism().map_or(1, usize::from);
         let peers = Arc::new(Peers {
             mailboxes: (0..threads)
