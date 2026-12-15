@@ -2105,7 +2105,8 @@ How a worker runs:
   and the heap is rebuilt once they outnumber the live ones.
 - **TLS** is a rustls `ServerConnection` fed by hand. `read_tls` reads straight from the
   received buffer, and every complete record is decrypted and served before the answers
-  are encrypted and sent in one send (what `Drained` did since round 10). `close_notify`
+  are encrypted and sent in one send (what `Drained` did since round 10). Answers past
+  255 KiB are encrypted a part at a time, the next once the last is sent. `close_notify`
   goes out before a lingering close.
 - **Close and shutdown.** Closing a connection cancels everything it has in flight
   (`ASYNC_CANCEL` by fd, all). Its socket is closed and its slot under the limit given back
@@ -2200,6 +2201,25 @@ once; every answer checked):
   life: 40 idle TLS connections that had each read a 4 MiB value held 191 MiB (tokio:
   14 MiB). Past 64 KiB it is now freed once sent: 29 MiB, the rest is the allocator's own
   cache (`M_TOP_PAD`, `M_TRIM_THRESHOLD`).
+- A second review found that a TLS connection encrypted all of its queued answers at once.
+  A large GET is queued by reference to the cache entry, so each large answer to a TLS
+  peer became a private copy of the whole value until the peer had read it: 16 TLS peers
+  that each GET a 32 MiB value and do not read took the server to 665 MiB (tokio, whose
+  rustls buffer was bounded: 38 MiB). Answers are now encrypted at most 255 KiB at a
+  time: 45 MiB.
+- Refilling the provided-buffer ring wrote each entry through a `&mut` to it, the first
+  entry included, whose spare field is the ring's tail that the kernel reads at any time.
+  Entries are now written field by field through raw pointers, and the tail only with an
+  atomic release store.
+
+Re-measured after the second review, same setup, three rounds (eight for 4 KiB), tokio →
+io_uring: 10,000 idle connections 139.4–139.6 → 10.8–11.0 MiB; 8 × 1 117–137k → 133–144k
+req/s at 7.67–9.10 → 7.07–7.63 µs CPU/req; 64 × 1 205–209k → 200–227k at 6.72–6.94 →
+5.99–6.41 µs (peak 24.1–25.1 → 20.1–20.7 MiB); 8 × 16 659–727k → 671–726k at 0.93–1.04 →
+0.89–0.95 µs; 64 × 2 294–335k → 306–350k at 4.06–4.22 → 3.64–3.84 µs (peak 27.4–27.7 →
+22.6–24.7 MiB); 4 KiB 90 % writes 328–502k (432k) → 357–491k (417k) at 2.57 → 2.48 µs in
+median, generator-bound as before; TLS 8 × 16 615–656k → 606–673k at 1.14–1.25 →
+1.03–1.13 µs.
 
 Re-measured after the fixes, three rounds each, same setup: 10,000 idle connections
 139.4–139.6 → 11.0–11.3 MiB; 64 × 1 191–220k → 197–210k req/s at 7.13–7.34 → 6.34–6.50 µs
