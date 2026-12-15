@@ -1635,6 +1635,62 @@ mod tests {
         assert!(rest.is_empty() || rest[0] == 0x15, "{rest:?}");
     }
 
+    /// A record that fails to decrypt, after records whose requests were
+    /// answered in the same receive: the alert goes out, the connection
+    /// closes, and the worker serves on.
+    #[tokio::test]
+    async fn a_bad_record_after_answered_ones_closes_only_its_connection() {
+        use std::io::{Read, Write};
+        let s = server_with(opts().tls(Some(crate::tls::testing::server())));
+        let addr = s.local_addr();
+        let (connector, name) = crate::tls::testing::client();
+        let config = connector.config().clone();
+        tokio::task::spawn_blocking(move || {
+            let mut tcp = std::net::TcpStream::connect(addr).unwrap();
+            let mut tls = rustls::ClientConnection::new(config, name).unwrap();
+            while tls.is_handshaking() {
+                tls.complete_io(&mut tcp).unwrap();
+            }
+            // AUTH, then a SET of 10 KiB: records that end past rustls's
+            // first 4 KiB read, then garbage claiming to be a record.
+            let set = wire::encode_set(b"k", &[1u8; 10 << 10]);
+            let mut plain = wire::encode_header(Op::Auth as u8, 1).to_vec();
+            plain.push(b't');
+            plain.extend_from_slice(&wire::encode_header(Op::Set as u8, set.len()));
+            plain.extend_from_slice(&set);
+            tls.writer().write_all(&plain).unwrap();
+            let mut raw = Vec::new();
+            while tls.wants_write() {
+                tls.write_tls(&mut raw).unwrap();
+            }
+            raw.extend_from_slice(&[0x17, 0x03, 0x03, 0x10, 0x00]);
+            raw.extend_from_slice(&[0x55; 0x1000]);
+            tcp.write_all(&raw).unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut rest = Vec::new();
+            // Answers and the alert, then the close.
+            let _ = tcp.read_to_end(&mut rest);
+        })
+        .await
+        .unwrap();
+        // Every worker still serves.
+        for _ in 0..16 {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let (connector, name) = crate::tls::testing::client();
+            let mut c = tokio::time::timeout(Duration::from_secs(2), connector.connect(name, tcp))
+                .await
+                .expect("handshake served")
+                .unwrap();
+            c.write_all(&wire::encode_header(Op::Auth as u8, 1))
+                .await
+                .unwrap();
+            c.write_all(b"t").await.unwrap();
+            let mut hdr = [0u8; wire::HEADER_LEN];
+            c.read_exact(&mut hdr).await.unwrap();
+            assert_eq!(wire::decode_header(&hdr), (Status::Ok as u8, 0));
+        }
+    }
+
     /// The handshake is under the AUTH cap: a peer that opens a socket to
     /// a TLS listener and never sends a ClientHello is cut at the deadline.
     #[tokio::test]

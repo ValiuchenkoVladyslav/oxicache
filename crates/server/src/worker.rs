@@ -919,10 +919,13 @@ impl Worker {
         let sqe = if let Some(tls) = &mut c.tls {
             if c.tls_out.is_empty() {
                 if !c.io.out.is_empty() {
+                    // Without a buffer limit rustls takes everything, unless
+                    // the connection failed (a bad record in the input
+                    // these answer): then it takes nothing more, and only
+                    // its alert goes out before the close.
                     let mut w = tls.writer();
-                    for s in c.io.out.slices() {
-                        w.write_all(s).expect("rustls buffers without limit");
-                    }
+                    let failed = c.io.out.slices().any(|s| w.write_all(s).is_err());
+                    debug_assert!(!failed || c.io.closing.is_some());
                     c.io.out.advance(c.io.out.len());
                 }
                 while tls.wants_write() {
