@@ -13,10 +13,11 @@
 use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes, BytesMut};
+use oxicache_core::epoch::Guard;
 use oxicache_wire::io::FrameWriter;
 
 use crate::tcp::MAX_OUT;
-use crate::worker::{Cx, LINGER, Next, Session};
+use crate::worker::{LINGER, Next, Session};
 
 /// Largest request head (and chunked trailer section) accepted.
 const MAX_HEAD: usize = 16 << 10;
@@ -506,7 +507,7 @@ impl<A: App> H1<A> {
 impl<A: App + Send> Session for H1<A> {
     /// Answer the complete requests in `input`, up to [`MAX_OUT`] of
     /// responses at a time.
-    fn serve(&mut self, input: &[u8], out: &mut FrameWriter, _: &Cx<'_>) -> (usize, Next) {
+    fn serve(&mut self, input: &[u8], out: &mut FrameWriter, _: &Guard) -> (usize, Next) {
         let mut rest = input;
         let (mut close, mut answered) = (false, false);
         while !close && out.len() < MAX_OUT {

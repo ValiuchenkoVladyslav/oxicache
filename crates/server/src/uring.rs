@@ -19,27 +19,6 @@ use io_uring::{IoUring, cqueue, squeue, types};
 const SQ_ENTRIES: u32 = 256;
 const CQ_PER_SQ: u32 = 4;
 
-/// A completion, copied out of the ring so the queue can be released
-/// before it is handled (handling it pushes new submissions).
-#[derive(Clone, Copy)]
-pub(crate) struct Cqe {
-    pub user_data: u64,
-    pub res: i32,
-    pub flags: u32,
-}
-
-impl Cqe {
-    /// Whether a multishot request stays armed after this completion.
-    pub fn more(&self) -> bool {
-        cqueue::more(self.flags)
-    }
-
-    /// The provided buffer this completion's data is in, if any.
-    pub fn buffer(&self) -> Option<u16> {
-        cqueue::buffer_select(self.flags)
-    }
-}
-
 /// One thread's ring. `SINGLE_ISSUER | DEFER_TASKRUN`: only the thread that
 /// created it submits, and completion work (copying received data into
 /// buffers, posting completions) runs when that thread enters the kernel to
@@ -100,13 +79,10 @@ impl Ring {
         }
     }
 
-    /// Move every completion posted so far into `out`.
-    pub fn completions(&mut self, out: &mut Vec<Cqe>) {
-        out.extend(self.ring.completion().map(|c| Cqe {
-            user_data: c.user_data(),
-            res: c.result(),
-            flags: c.flags(),
-        }));
+    /// Move every completion posted so far into `out`, so the queue is
+    /// released before they are handled (which pushes new submissions).
+    pub fn completions(&mut self, out: &mut Vec<cqueue::Entry>) {
+        out.extend(self.ring.completion());
     }
 }
 

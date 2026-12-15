@@ -19,14 +19,14 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use oxicache_core::epoch;
+use oxicache_core::epoch::Guard;
 use oxicache_wire::io::{FrameWriter, split_frame};
 use oxicache_wire::{self as wire, HEADER_LEN, Op, Status};
 use tracing::{debug, info, warn};
 
 use crate::error::{Error, Result};
 use crate::metrics::Metrics;
-use crate::worker::{Cx, FrontId, NewConn, Next, Session, Workers};
+use crate::worker::{FrontId, NewConn, Next, Session, Workers};
 use oxicache_core::{Cache, Entry};
 
 /// Largest request body accepted from an authenticated peer.
@@ -616,7 +616,7 @@ impl FramedConn {
 }
 
 impl Session for FramedConn {
-    fn serve(&mut self, input: &[u8], out: &mut FrameWriter, cx: &Cx<'_>) -> (usize, Next) {
+    fn serve(&mut self, input: &[u8], out: &mut FrameWriter, guard: &Guard) -> (usize, Next) {
         let Shared {
             cache,
             token,
@@ -632,7 +632,7 @@ impl Session for FramedConn {
                 Ok(Some((op, body))) => {
                     used += HEADER_LEN + body.len();
                     if self.authed {
-                        dispatch(op, body, cache, metrics, out, cx.guard);
+                        dispatch(op, body, cache, metrics, out, guard);
                     } else if op == Op::Auth as u8 && ct_eq(token, body) {
                         self.authed = true;
                         self.max_frame = MAX_FRAME;
@@ -711,7 +711,7 @@ pub fn dispatch(
     cache: &Cache,
     metrics: &Metrics,
     out: &mut FrameWriter,
-    guard: &epoch::Guard,
+    guard: &Guard,
 ) {
     match Op::from_u8(op) {
         Some(Op::Get) => match cache.get_in(body, guard) {
@@ -882,7 +882,14 @@ mod tests {
 
     fn call(cache: &Cache, op: u8, body: Bytes) -> (Status, Bytes) {
         let mut out = FrameWriter::new();
-        dispatch(op, &body, cache, &Metrics::new(), &mut out, &epoch::pin());
+        dispatch(
+            op,
+            &body,
+            cache,
+            &Metrics::new(),
+            &mut out,
+            &oxicache_core::epoch::pin(),
+        );
         let raw = out.take();
         let (status, len) = wire::decode_header(raw[..wire::HEADER_LEN].try_into().unwrap());
         assert_eq!(raw.len(), wire::HEADER_LEN + len);

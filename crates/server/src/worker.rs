@@ -35,12 +35,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::{Buf, BytesMut};
-use io_uring::{opcode, types};
-use oxicache_core::epoch;
+use io_uring::{cqueue, opcode, types};
+use oxicache_core::epoch::{self, Guard};
 use oxicache_wire::io::{FrameWriter, MAX_IOV};
 use tracing::debug;
 
-use crate::uring::{BufRing, Cqe, Ring};
+use crate::uring::{BufRing, Ring};
 
 /// Provided buffers per worker, and their size: a receive takes one buffer
 /// and fills it with as much as the socket holds, up to its size. Only
@@ -88,14 +88,6 @@ pub(crate) fn front_id() -> FrontId {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-/// What a session's [`Session::serve`] needs besides the input.
-pub(crate) struct Cx<'a> {
-    /// Pinned for the whole batch of completions being handled: the pins
-    /// the cache takes per request become counter bumps, and a GET borrows
-    /// its entry under it.
-    pub guard: &'a epoch::Guard,
-}
-
 /// What a session wants once it has served what it could.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Next {
@@ -112,8 +104,11 @@ pub(crate) enum Next {
 /// socket, the buffers and TLS.
 pub(crate) trait Session: Send {
     /// Serve the complete requests at the start of `input`, queueing their
-    /// answers on `out`; returns how many bytes were consumed.
-    fn serve(&mut self, input: &[u8], out: &mut FrameWriter, cx: &Cx<'_>) -> (usize, Next);
+    /// answers on `out`; returns how many bytes were consumed. `guard` is
+    /// pinned for the whole batch of completions being handled: the pins
+    /// the cache takes per request become counter bumps, and a GET borrows
+    /// its entry under it.
+    fn serve(&mut self, input: &[u8], out: &mut FrameWriter, guard: &Guard) -> (usize, Next);
 
     /// The total length of the request `input` starts with, if the part
     /// that arrived tells; lets the worker copy only that much of a new
@@ -341,7 +336,7 @@ struct Io {
 impl Io {
     /// Serve what `data` completes: straight from `data` while nothing is
     /// held back, the rest kept in `acc`.
-    fn feed(&mut self, mut data: &[u8], cx: &Cx<'_>) {
+    fn feed(&mut self, mut data: &[u8], guard: &Guard) {
         loop {
             if data.is_empty() || self.closing.is_some() {
                 return;
@@ -350,7 +345,7 @@ impl Io {
                 return self.keep(data);
             }
             if self.acc.is_empty() {
-                let (n, next) = self.session.serve(data, &mut self.out, cx);
+                let (n, next) = self.session.serve(data, &mut self.out, guard);
                 data = &data[n..];
                 if self.next(next) {
                     // What is left is the start of a request.
@@ -367,16 +362,16 @@ impl Io {
             };
             self.keep(&data[..take]);
             data = &data[take..];
-            self.serve_kept(cx);
+            self.serve_kept(guard);
         }
     }
 
     /// Serve what `acc` holds.
-    fn serve_kept(&mut self, cx: &Cx<'_>) {
+    fn serve_kept(&mut self, guard: &Guard) {
         if self.acc.is_empty() || self.hold || self.closing.is_some() {
             return;
         }
-        let (n, next) = self.session.serve(&self.acc, &mut self.out, cx);
+        let (n, next) = self.session.serve(&self.acc, &mut self.out, guard);
         self.acc.advance(n);
         self.next(next);
         if self.acc.is_empty() {
@@ -552,11 +547,10 @@ impl Worker {
             self.now = Instant::now();
             self.ring.completions(&mut cqes);
             let guard = epoch::pin();
-            let cx = Cx { guard: &guard };
             for c in cqes.drain(..) {
-                self.complete(c, &cx);
+                self.complete(c, &guard);
             }
-            self.drive_dirty(&cx);
+            self.drive_dirty(&guard);
             drop(guard);
             self.expire();
         }
@@ -580,18 +574,18 @@ impl Worker {
         self.inflight += 1;
     }
 
-    fn complete(&mut self, c: Cqe, cx: &Cx<'_>) {
-        let kind = c.user_data & 0xff;
+    fn complete(&mut self, c: cqueue::Entry, guard: &Guard) {
+        let kind = c.user_data() & 0xff;
         if kind == WAKE {
             self.inflight -= 1;
-            return self.on_wake(cx);
+            return self.on_wake(guard);
         }
-        let idx = (c.user_data >> 8) as u32;
+        let idx = (c.user_data() >> 8) as u32;
         let mut conn = self.conns.take(idx);
-        debug_assert_eq!(conn.generation & 0xff_ffff, (c.user_data >> 40) as u32);
+        debug_assert_eq!(conn.generation & 0xff_ffff, (c.user_data() >> 40) as u32);
         match kind {
-            RECV => self.on_recv(&mut conn, c, cx),
-            SEND => self.on_send(&mut conn, c.res, cx),
+            RECV => self.on_recv(&mut conn, &c, guard),
+            SEND => self.on_send(&mut conn, c.result(), guard),
             _ => {
                 debug_assert_eq!(kind, CANCEL);
                 self.done(&mut conn);
@@ -620,15 +614,15 @@ impl Worker {
         }
     }
 
-    fn on_wake(&mut self, cx: &Cx<'_>) {
+    fn on_wake(&mut self, guard: &Guard) {
         let cmds =
             std::mem::take(&mut *self.mailbox.queue.lock().unwrap_or_else(|e| e.into_inner()));
         for cmd in cmds {
             match cmd {
-                Cmd::Conn(new) => self.adopt(new, cx),
+                Cmd::Conn(new) => self.adopt(new, guard),
                 Cmd::Stop(front) => self.each(Some(front), |w, c| {
                     c.io.session.stop();
-                    w.drive(c, cx);
+                    w.drive(c, guard);
                 }),
                 Cmd::Abort(front) => self.each(Some(front), Self::close),
                 Cmd::Exit => {
@@ -657,7 +651,7 @@ impl Worker {
         }
     }
 
-    fn adopt(&mut self, new: NewConn, cx: &Cx<'_>) {
+    fn adopt(&mut self, new: NewConn, guard: &Guard) {
         let tls = match new.tls.map(rustls::ServerConnection::new).transpose() {
             Ok(tls) => tls.map(|mut t| {
                 // Answers are bounded by the session; rustls must take all
@@ -703,23 +697,24 @@ impl Worker {
             timer: None,
             dirty: false,
         });
-        self.drive(&mut c, cx);
+        self.drive(&mut c, guard);
         self.settle(c);
     }
 
-    fn on_recv(&mut self, c: &mut Conn, cqe: Cqe, cx: &Cx<'_>) {
-        if !cqe.more() {
+    fn on_recv(&mut self, c: &mut Conn, cqe: &cqueue::Entry, guard: &Guard) {
+        if !cqueue::more(cqe.flags()) {
             c.recv = Recv::Off;
             self.done(c);
         }
-        match cqe.res {
+        match cqe.result() {
             n if n > 0 => {
-                let bid = cqe.buffer().expect("a receive with data names its buffer");
+                let bid = cqueue::buffer_select(cqe.flags())
+                    .expect("a receive with data names its buffer");
                 // SAFETY: the kernel wrote `n` bytes to buffer `bid` and
                 // hands it to us until it is recycled below; nothing here
                 // keeps the slice past that.
                 let data = unsafe { &*self.bufs.take(bid, n as usize) };
-                self.input(c, data, cx);
+                self.input(c, data, guard);
                 self.bufs.recycle(bid);
             }
             0 => c.eof = true,
@@ -739,20 +734,20 @@ impl Worker {
         }
     }
 
-    fn drive_dirty(&mut self, cx: &Cx<'_>) {
+    fn drive_dirty(&mut self, guard: &Guard) {
         for (idx, generation) in std::mem::take(&mut self.dirty) {
             if self.conns.get_mut(idx, generation).is_none() {
                 continue;
             }
             let mut c = self.conns.take(idx);
             c.dirty = false;
-            self.drive(&mut c, cx);
+            self.drive(&mut c, guard);
             self.settle(c);
         }
     }
 
     /// Hand received bytes to the connection.
-    fn input(&mut self, c: &mut Conn, data: &[u8], cx: &Cx<'_>) {
+    fn input(&mut self, c: &mut Conn, data: &[u8], guard: &Guard) {
         match c.state {
             State::Open => {}
             State::Linger { end } => {
@@ -763,7 +758,7 @@ impl Worker {
             State::Notify | State::Dead => return,
         }
         let Some(tls) = &mut c.tls else {
-            return c.io.feed(data, cx);
+            return c.io.feed(data, guard);
         };
         let mut rest = data;
         // `read_tls` takes at most what its buffer has room for; every
@@ -801,7 +796,7 @@ impl Worker {
                     }
                     Ok(plain) => {
                         let n = plain.len();
-                        c.io.feed(plain, cx);
+                        c.io.feed(plain, guard);
                         reader.consume(n);
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -814,7 +809,7 @@ impl Worker {
         }
     }
 
-    fn on_send(&mut self, c: &mut Conn, res: i32, cx: &Cx<'_>) {
+    fn on_send(&mut self, c: &mut Conn, res: i32, guard: &Guard) {
         c.sending = false;
         self.done(c);
         if c.state == State::Dead {
@@ -850,16 +845,16 @@ impl Worker {
             }
         }
         c.io.out.release();
-        self.drive(c, cx);
+        self.drive(c, guard);
     }
 
     /// Move `c` along after anything happened to it: serve what was held
     /// back, write what is queued, close, or wait for input; then arm or
     /// cancel its receive and its timer to match.
-    fn drive(&mut self, c: &mut Conn, cx: &Cx<'_>) {
+    fn drive(&mut self, c: &mut Conn, guard: &Guard) {
         if !c.sending {
             match c.state {
-                State::Open => self.drive_open(c, cx),
+                State::Open => self.drive_open(c, guard),
                 State::Notify => self.shut_write(c),
                 // The peer is done too: nothing left to drain.
                 State::Linger { .. } if c.eof => self.close(c),
@@ -904,10 +899,10 @@ impl Worker {
         self.arm_timer(c);
     }
 
-    fn drive_open(&mut self, c: &mut Conn, cx: &Cx<'_>) {
+    fn drive_open(&mut self, c: &mut Conn, guard: &Guard) {
         if c.io.hold {
             c.io.hold = false;
-            c.io.serve_kept(cx);
+            c.io.serve_kept(guard);
         }
         if self.send(c) {
             let closing = c.io.closing.is_some();
