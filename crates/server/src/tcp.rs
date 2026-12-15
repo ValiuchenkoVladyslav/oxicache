@@ -685,20 +685,12 @@ impl Session for FramedConn {
         }
         let (h, body) = input.split_first_chunk::<HEADER_LEN>()?;
         let (op, len) = wire::decode_header(h);
-        if len > self.max_frame {
+        if len > self.max_frame || !matches!(Op::from_u8(op)?, Op::Set | Op::SetEx) {
             return None;
         }
-        let (ttl, rest) = match Op::from_u8(op)? {
-            Op::Set => (0, body),
-            Op::SetEx => {
-                let (ttl, rest) = body.split_first_chunk::<8>()?;
-                (u64::from_le_bytes(*ttl), rest)
-            }
-            _ => return None,
-        };
-        let (klen, rest) = rest.split_first_chunk::<4>()?;
-        let key = rest.get(..u32::from_le_bytes(*klen) as usize)?;
-        let start = input.len() - (rest.len() - key.len());
+        // `input` holds this request alone: all after the key is value.
+        let (key, arrived, ttl) = wire::any_set_body(op, body).ok()?;
+        let start = input.len() - arrived.len();
         let value = (HEADER_LEN + len).checked_sub(start)?;
         let v = self.slot.cache.vacant(key, value, ttl).ok()?;
         Some((start, v))
