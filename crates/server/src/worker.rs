@@ -39,14 +39,13 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use bytes::{Buf, BytesMut};
 use io_uring::{cqueue, opcode, squeue, types};
 use oxicache_core::epoch::{self, Guard};
 use oxicache_wire::io::{FrameWriter, MAX_IOV};
 use tracing::{debug, warn};
 
 use crate::tcp::{Acceptor, Permit};
-use crate::uring::{BufRing, Ring};
+use crate::uring::{BufRing, InputBuf, Ring};
 
 /// Provided buffers per worker, and their size: a receive takes one buffer
 /// and fills it with as much as the socket holds, up to its size. Only
@@ -61,9 +60,6 @@ const TRIM_EVERY: Duration = Duration::from_secs(1);
 /// receive is cancelled until the answers are out, so a peer that sends
 /// without reading is held back by TCP, not by our memory.
 const MAX_HELD_INPUT: usize = 256 << 10;
-/// A connection's input buffer grown past this by a large request is
-/// replaced once that request is served.
-const MAX_KEPT: usize = 1 << 20;
 /// A request with at least this much still to come is received straight
 /// into the connection's input buffer rather than through the ring (plain
 /// connections only): a large value is copied once on its way in, not
@@ -443,9 +439,7 @@ struct Io {
     session: Box<dyn Session>,
     /// Input not consumed yet: the start of a request, or requests held
     /// back while answers are written. Empty, and unallocated, otherwise.
-    acc: BytesMut,
-    /// `acc` grew past [`MAX_KEPT`]: replace it once it is small again.
-    grown: bool,
+    acc: InputBuf,
     out: FrameWriter,
     /// Serve nothing until the queued answers are written.
     hold: bool,
@@ -496,15 +490,9 @@ impl Io {
             return;
         }
         let (n, next) = self.session.serve(&self.acc, &mut self.out, guard);
-        self.acc.advance(n);
+        // Freed once empty, and shrunk once a large request is out of it.
+        self.acc.consume(n, RECV_BUF);
         self.next(next);
-        if self.acc.is_empty() {
-            self.acc = BytesMut::new();
-            self.grown = false;
-        } else if self.grown && self.acc.len() < RECV_BUF {
-            self.acc = BytesMut::from(&self.acc[..]);
-            self.grown = false;
-        }
     }
 
     /// Record what `serve` returned; `true` for [`Next::Read`].
@@ -576,7 +564,7 @@ impl Io {
         if data.is_empty() {
             return;
         }
-        if self.acc.capacity() - self.acc.len() < data.len() {
+        if self.acc.spare() < data.len() {
             // Room for the whole request when its length is known, but no
             // more than twice what has arrived: a length is a claim, not
             // bytes on the wire.
@@ -589,7 +577,6 @@ impl Io {
                 .reserve(data.len().max(want).max(RECV_BUF.min(have * 2)));
         }
         self.acc.extend_from_slice(data);
-        self.grown |= self.acc.len() > MAX_KEPT;
     }
 }
 
@@ -1102,8 +1089,7 @@ impl Worker {
             tls,
             io: Io {
                 session: new.session,
-                acc: BytesMut::new(),
-                grown: false,
+                acc: InputBuf::default(),
                 out: FrameWriter::unallocated(16 << 10, oxicache_wire::io::INLINE_BODY),
                 hold: false,
                 filling: false,
@@ -1193,17 +1179,11 @@ impl Worker {
         } else {
             room.min(acc.len().max(RECV_BUF))
         };
-        if acc.capacity() - acc.len() < want {
-            acc.reserve(want);
-        }
-        let room = (acc.capacity() - acc.len()).min(room);
-        let sqe = opcode::Recv::new(
-            types::Fd(c.fd.as_raw_fd()),
-            acc.spare_capacity_mut().as_mut_ptr().cast(),
-            room as u32,
-        )
-        .build()
-        .user_data(user_data(DIRECT, c.idx, c.generation));
+        acc.reserve(want);
+        let room = acc.spare().min(room);
+        let sqe = opcode::Recv::new(types::Fd(c.fd.as_raw_fd()), acc.spare_ptr(), room as u32)
+            .build()
+            .user_data(user_data(DIRECT, c.idx, c.generation));
         // SAFETY: the kernel writes at most `room` bytes into `acc`'s spare
         // capacity, which stays where it is: `filling` keeps everything
         // off `acc` until the completion is reaped, and the connection
@@ -1220,13 +1200,11 @@ impl Worker {
         self.done(c);
         match res {
             n if n > 0 => {
-                let acc = &mut c.io.acc;
-                // SAFETY: the kernel initialised the next `n` bytes, within
-                // the room the receive was given.
-                unsafe { acc.set_len(acc.len() + n as usize) };
+                // SAFETY: the kernel wrote the next `n` bytes, within the
+                // room the receive was given.
+                unsafe { c.io.acc.added(n as usize) };
                 #[cfg(test)]
                 DIRECT_RECEIVED.fetch_add(n as usize, Ordering::Relaxed);
-                c.io.grown |= acc.len() > MAX_KEPT;
                 if c.state == State::Open {
                     c.io.serve_kept(guard);
                 }

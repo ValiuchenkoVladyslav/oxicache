@@ -1,13 +1,14 @@
 //! The io_uring parts the worker loop ([`crate::worker`]) is built on: a
-//! ring set up for one thread, and a ring of provided buffers that
-//! multishot receives fill. Everything `unsafe` about buffers the kernel
-//! writes into lives here.
+//! ring set up for one thread, a ring of provided buffers that multishot
+//! receives fill, and the input buffer a connection keeps a partial request
+//! in. Everything `unsafe` about buffers the kernel writes into lives here.
 
 use std::io;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 
+use bytes::{Buf, BytesMut};
 use io_uring::{IoUring, cqueue, squeue, types};
 
 /// Submission queue entries; a full queue is submitted as it goes, so this
@@ -17,6 +18,7 @@ use io_uring::{IoUring, cqueue, squeue, types};
 /// them. Both are small on purpose: the kernel's pages for them count
 /// against the process's RSS whether used or not.
 const SQ_ENTRIES: u32 = 256;
+const PAGE: usize = 4096;
 const CQ_PER_SQ: u32 = 4;
 
 /// One thread's ring. `SINGLE_ISSUER | DEFER_TASKRUN`: only the thread that
@@ -125,11 +127,196 @@ impl Mapping {
     }
 }
 
+impl Mapping {
+    /// Grow to `len` bytes, keeping the contents; the pages move rather
+    /// than being copied, so the mapping may move.
+    fn grow(&mut self, len: usize) -> io::Result<()> {
+        // SAFETY: `ptr` and `len` are what the last `mmap`/`mremap`
+        // returned; the caller holds no pointer into the mapping across
+        // this (`&mut self`).
+        let ptr = unsafe {
+            libc::mremap(
+                self.ptr.as_ptr().cast(),
+                self.len,
+                len,
+                libc::MREMAP_MAYMOVE,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return Err(io::Error::last_os_error());
+        }
+        self.ptr = NonNull::new(ptr.cast()).expect("mremap does not return null");
+        self.len = len;
+        Ok(())
+    }
+}
+
 impl Drop for Mapping {
     fn drop(&mut self) {
-        // SAFETY: `ptr` and `len` are exactly what `mmap` returned, and
-        // nothing refers to the mapping any more (see `BufRing::drop`).
+        // SAFETY: `ptr` and `len` are exactly what `mmap` (or `mremap`)
+        // returned, and nothing refers to the mapping any more (see
+        // `BufRing::drop` and `InputBuf`).
         unsafe { libc::munmap(self.ptr.as_ptr().cast(), self.len) };
+    }
+}
+
+/// A connection's input buffer: received bytes not consumed yet. On the
+/// heap while it is small. Once a large request needs more than
+/// [`INPUT_MAP_MIN`], it moves to an anonymous mapping of its own, grown
+/// with `mremap` and unmapped as soon as it is no longer needed. A heap
+/// buffer grown step by step to a large request's size leaves every step
+/// it outgrew resident in its thread's arena (the allocator keeps freed
+/// memory, see `tune_allocator`), about the request's size again; a
+/// mapping grows without copying and leaves nothing behind.
+pub(crate) struct InputBuf(Repr);
+
+enum Repr {
+    Heap(BytesMut),
+    /// The bytes are `start..end` of the mapping.
+    Map {
+        map: Mapping,
+        start: usize,
+        end: usize,
+    },
+}
+
+/// The size past which an input buffer is a mapping of its own.
+pub(crate) const INPUT_MAP_MIN: usize = 4 << 20;
+
+impl Default for InputBuf {
+    fn default() -> Self {
+        Self(Repr::Heap(BytesMut::new()))
+    }
+}
+
+impl std::ops::Deref for InputBuf {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match &self.0 {
+            Repr::Heap(b) => b,
+            // SAFETY: `start..end` of the mapping is initialised (written
+            // by `extend_from_slice`, or by the kernel before `set_len`).
+            Repr::Map { map, start, end } => unsafe {
+                std::slice::from_raw_parts(map.ptr.as_ptr().add(*start), end - start)
+            },
+        }
+    }
+}
+
+impl InputBuf {
+    /// Room after the bytes, without growing.
+    pub fn spare(&self) -> usize {
+        match &self.0 {
+            Repr::Heap(b) => b.capacity() - b.len(),
+            Repr::Map { map, end, .. } => map.len - end,
+        }
+    }
+
+    /// Make room for at least `additional` more bytes, growing to at least
+    /// twice the current size if it must grow.
+    pub fn reserve(&mut self, additional: usize) {
+        if self.spare() >= additional {
+            return;
+        }
+        let len = self.len();
+        match &mut self.0 {
+            Repr::Heap(b) if len + additional <= INPUT_MAP_MIN => b.reserve(additional),
+            Repr::Heap(b) => {
+                let cap = (len + additional).max(2 * b.capacity());
+                let map = Mapping::new(cap.next_multiple_of(PAGE)).expect("map an input buffer");
+                // SAFETY: a fresh mapping of at least `len` bytes, disjoint
+                // from `b`.
+                unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), map.ptr.as_ptr(), len) };
+                self.0 = Repr::Map {
+                    map,
+                    start: 0,
+                    end: len,
+                };
+            }
+            Repr::Map { map, start, end } => {
+                // Consumed bytes at the front are reclaimed first.
+                if *start > 0 {
+                    // SAFETY: both ranges are inside the mapping; `copy`
+                    // allows them to overlap.
+                    unsafe {
+                        let p = map.ptr.as_ptr();
+                        std::ptr::copy(p.add(*start), p, len);
+                    }
+                    (*start, *end) = (0, len);
+                }
+                if map.len - len < additional {
+                    let cap = (len + additional).max(2 * map.len).next_multiple_of(PAGE);
+                    map.grow(cap).expect("grow an input buffer");
+                }
+            }
+        }
+    }
+
+    /// Append `data`.
+    pub fn extend_from_slice(&mut self, data: &[u8]) {
+        self.reserve(data.len());
+        match &mut self.0 {
+            Repr::Heap(b) => b.extend_from_slice(data),
+            Repr::Map { map, end, .. } => {
+                // SAFETY: `reserve` made room for `data` after `end`; it is
+                // not part of the mapping.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        data.as_ptr(),
+                        map.ptr.as_ptr().add(*end),
+                        data.len(),
+                    );
+                }
+                *end += data.len();
+            }
+        }
+    }
+
+    /// Where the room after the bytes starts, for the kernel to write
+    /// [`spare`](Self::spare) bytes at most; valid until the buffer is
+    /// next touched.
+    pub fn spare_ptr(&mut self) -> *mut u8 {
+        match &mut self.0 {
+            Repr::Heap(b) => b.spare_capacity_mut().as_mut_ptr().cast(),
+            // SAFETY: `end` is within the mapping.
+            Repr::Map { map, end, .. } => unsafe { map.ptr.as_ptr().add(*end) },
+        }
+    }
+
+    /// Count `n` more bytes after the current ones as received.
+    ///
+    /// # Safety
+    ///
+    /// The `n` bytes at [`spare_ptr`](Self::spare_ptr) must have been
+    /// written, and `n` must be at most [`spare`](Self::spare).
+    pub unsafe fn added(&mut self, n: usize) {
+        debug_assert!(n <= self.spare());
+        match &mut self.0 {
+            // SAFETY: forwarded to the caller.
+            Repr::Heap(b) => unsafe { b.set_len(b.len() + n) },
+            Repr::Map { end, .. } => *end += n,
+        }
+    }
+
+    /// Drop the first `n` bytes. Once empty it gives back its memory, and
+    /// a large one holding less than `small` is moved to a small one.
+    pub fn consume(&mut self, n: usize, small: usize) {
+        let large = match &mut self.0 {
+            Repr::Heap(b) => {
+                b.advance(n);
+                b.capacity() > INPUT_MAP_MIN
+            }
+            Repr::Map { start, .. } => {
+                *start += n;
+                true
+            }
+        };
+        if self.is_empty() {
+            *self = Self::default();
+        } else if large && self.len() < small {
+            self.0 = Repr::Heap(BytesMut::from(&self[..]));
+        }
     }
 }
 
@@ -203,8 +390,7 @@ impl BufRing {
     /// `ring` as buffer group `group`, `initial` of them queued at first.
     pub fn new(ring: &Ring, group: u16, count: u16, size: usize, initial: u16) -> io::Result<Self> {
         assert!(count.is_power_of_two() && initial <= count);
-        let page = 4096;
-        let entries_len = (usize::from(count) * size_of::<RingBuf>()).next_multiple_of(page);
+        let entries_len = (usize::from(count) * size_of::<RingBuf>()).next_multiple_of(PAGE);
         let entries = Mapping::new(entries_len)?;
         let bufs = Mapping::new(usize::from(count) * size)?;
         // SAFETY: `entries` is page aligned and holds `count` entries, and
@@ -363,6 +549,49 @@ impl BufRing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An input buffer moves to a mapping of its own past
+    /// [`INPUT_MAP_MIN`], keeps its bytes through growth (by `extend` and
+    /// by writes into its spare room) and partial consumption, and goes
+    /// back to the heap once what it holds is small.
+    #[test]
+    fn input_buffer_keeps_its_bytes_through_a_mapping() {
+        let mut b = InputBuf::default();
+        assert_eq!(b.spare(), 0);
+        let data: Vec<u8> = (0..3 * INPUT_MAP_MIN as u32)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let (head, tail) = data.split_at(1000);
+        b.extend_from_slice(head);
+        assert!(matches!(b.0, Repr::Heap(_)));
+        let mut off = 0;
+        while off < tail.len() {
+            let n = (tail.len() - off).min(INPUT_MAP_MIN / 3 + 7);
+            b.reserve(n);
+            assert!(b.spare() >= n);
+            // SAFETY: `reserve` made room for `n` bytes there.
+            unsafe {
+                std::ptr::copy_nonoverlapping(tail[off..].as_ptr(), b.spare_ptr(), n);
+                b.added(n);
+            }
+            off += n;
+        }
+        assert!(matches!(b.0, Repr::Map { .. }));
+        assert!(b[..] == data[..]);
+        b.consume(INPUT_MAP_MIN, 32 << 10);
+        assert!(b[..] == data[INPUT_MAP_MIN..]);
+        // Growing again moves the bytes to the front first.
+        b.extend_from_slice(&data);
+        assert_eq!(b.len(), 5 * INPUT_MAP_MIN);
+        assert!(b[..2 * INPUT_MAP_MIN] == data[INPUT_MAP_MIN..]);
+        assert!(b[2 * INPUT_MAP_MIN..] == data[..]);
+        b.consume(b.len() - 100, 32 << 10);
+        assert!(matches!(b.0, Repr::Heap(_)), "small again");
+        assert!(b[..] == data[data.len() - 100..]);
+        b.consume(100, 32 << 10);
+        assert!(b.is_empty());
+        assert_eq!(b.spare(), 0, "freed once empty");
+    }
 
     /// Buffers taken in a burst stay resident through one trim and are
     /// given back by the next, if nothing took them in between; the
