@@ -451,6 +451,34 @@ mod tests {
         run.join().unwrap();
     }
 
+    /// A lingering close ends as soon as the peer closes its side: the
+    /// connection's slot is free again at once, not after a read timeout.
+    #[tokio::test]
+    async fn a_closed_peer_frees_its_slot_at_once() {
+        let s = server();
+        for _ in 0..3 {
+            let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
+            c.write_all(b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n")
+                .await
+                .unwrap();
+            let mut rest = Vec::new();
+            tokio::time::timeout(Duration::from_secs(1), c.read_to_end(&mut rest))
+                .await
+                .expect("closed after the answer")
+                .unwrap();
+            assert!(String::from_utf8_lossy(&rest).starts_with("HTTP/1.1 200 "));
+            drop(c);
+            let start = std::time::Instant::now();
+            while s.open_connections() != Some(0) {
+                assert!(
+                    start.elapsed() < Duration::from_millis(300),
+                    "the slot is still held"
+                );
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        }
+    }
+
     /// No keep-alive without the token: `/health`, an unknown path, a
     /// wrong method and a refused request all end the connection at once,
     /// even with a body that was already read and no idle timeout.

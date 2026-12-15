@@ -831,6 +831,8 @@ impl Worker {
             match c.state {
                 State::Open => self.drive_open(c, cx),
                 State::Notify => self.shut_write(c),
+                // The peer is done too: nothing left to drain.
+                State::Linger { .. } if c.eof => self.close(c),
                 State::Linger { .. } | State::Dead => {}
             }
         }
