@@ -1182,8 +1182,12 @@ mod tests {
     }
 
     fn server_with(opts: Options) -> Running {
-        let cache = Arc::new(Cache::for_tests(1 << 20, 1));
-        Server::bind("127.0.0.1:0".parse().unwrap(), cache, opts)
+        serve(&Arc::new(Cache::for_tests(1 << 20, 1)), opts)
+    }
+
+    /// A server of `cache` on a port of its own.
+    fn serve(cache: &Arc<Cache>, opts: Options) -> Running {
+        Server::bind("127.0.0.1:0".parse().unwrap(), cache.clone(), opts)
             .unwrap()
             .start()
     }
@@ -1273,9 +1277,7 @@ mod tests {
     #[tokio::test]
     async fn pipelined_and_split_requests_are_answered_in_order() {
         let cache = Arc::new(Cache::for_tests(64 << 20, 1));
-        let s = Server::bind("127.0.0.1:0".parse().unwrap(), cache, opts())
-            .unwrap()
-            .start();
+        let s = serve(&cache, opts());
         let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
         auth(&mut c).await;
         let big = vec![3u8; 3 << 20];
@@ -1316,9 +1318,7 @@ mod tests {
     #[tokio::test]
     async fn large_values_are_received_straight_where_they_go() {
         let cache = Arc::new(Cache::for_tests(8 << 20, 1));
-        let s = Server::bind("127.0.0.1:0".parse().unwrap(), cache.clone(), opts())
-            .unwrap()
-            .start();
+        let s = serve(&cache, opts());
         let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
         auth(&mut c).await;
         let before = crate::worker::DIRECT_RECEIVED.load(Ordering::Relaxed);
@@ -1391,9 +1391,7 @@ mod tests {
     #[tokio::test]
     async fn a_large_value_cut_off_is_not_stored() {
         let cache = Arc::new(Cache::for_tests(64 << 20, 1));
-        let s = Server::bind("127.0.0.1:0".parse().unwrap(), cache.clone(), opts())
-            .unwrap()
-            .start();
+        let s = serve(&cache, opts());
         let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
         auth(&mut c).await;
         let set = wire::encode_set(b"k", &vec![3u8; 4 << 20]);
@@ -1421,9 +1419,7 @@ mod tests {
     async fn stalled_reader_is_closed_after_the_timeout() {
         let cache = Arc::new(Cache::for_tests(64 << 20, 1));
         let opts = opts().idle_timeout(Some(Duration::from_millis(200)));
-        let s = Server::bind("127.0.0.1:0".parse().unwrap(), cache, opts)
-            .unwrap()
-            .start();
+        let s = serve(&cache, opts);
         let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
         auth(&mut c).await;
         let big = vec![7u8; 4 << 20];
@@ -1465,9 +1461,7 @@ mod tests {
     async fn closing_flush_is_bounded_by_the_timeout() {
         let cache = Arc::new(Cache::for_tests(64 << 20, 1));
         let opts = opts().idle_timeout(Some(Duration::from_millis(200)));
-        let s = Server::bind("127.0.0.1:0".parse().unwrap(), cache, opts)
-            .unwrap()
-            .start();
+        let s = serve(&cache, opts);
         let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
         auth(&mut c).await;
         let big = vec![7u8; 4 << 20];
@@ -1753,9 +1747,7 @@ mod tests {
     async fn tls_connection_authenticates_and_serves() {
         let cache = Arc::new(Cache::for_tests(64 << 20, 1));
         let opts = opts().tls(Some(crate::tls::testing::server()));
-        let s = Server::bind("127.0.0.1:0".parse().unwrap(), cache, opts)
-            .unwrap()
-            .start();
+        let s = serve(&cache, opts);
         assert!(s.is_tls());
         let addr = s.local_addr();
         let (connector, name) = crate::tls::testing::client();
@@ -1871,9 +1863,7 @@ mod tests {
     async fn a_large_tls_answer_is_encrypted_in_parts() {
         let cache = Arc::new(Cache::for_tests(64 << 20, 1));
         let opts = opts().tls(Some(crate::tls::testing::server()));
-        let s = Server::bind("127.0.0.1:0".parse().unwrap(), cache, opts)
-            .unwrap()
-            .start();
+        let s = serve(&cache, opts);
         let (connector, name) = crate::tls::testing::client();
         let tcp = TcpStream::connect(s.local_addr()).await.unwrap();
         let mut c = connector.connect(name, tcp).await.unwrap();

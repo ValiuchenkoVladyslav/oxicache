@@ -172,8 +172,12 @@ mod tests {
     }
 
     fn server_with(opts: Options) -> Running<Http> {
-        let cache = Arc::new(Cache::for_tests(1 << 20, 1));
-        HttpServer::bind("127.0.0.1:0".parse().unwrap(), cache, opts)
+        serve(&Arc::new(Cache::for_tests(1 << 20, 1)), opts)
+    }
+
+    /// A server of `cache` on a port of its own.
+    fn serve(cache: &Arc<Cache>, opts: Options) -> Running<Http> {
+        HttpServer::bind("127.0.0.1:0".parse().unwrap(), cache.clone(), opts)
             .unwrap()
             .start()
     }
@@ -267,9 +271,7 @@ mod tests {
     #[tokio::test]
     async fn set_ex_path_takes_a_ttl() {
         let cache = Arc::new(Cache::for_tests(1 << 20, 1));
-        let s = HttpServer::bind("127.0.0.1:0".parse().unwrap(), cache.clone(), opts())
-            .unwrap()
-            .start();
+        let s = serve(&cache, opts());
         let mut c = connect(&s).await;
         let set = wire::encode_set_ex(b"t", b"v", 60_000);
         let (st, body) = call(&mut c, "POST", "/setex", &AUTH, &set).await;
@@ -323,9 +325,7 @@ mod tests {
     #[tokio::test]
     async fn a_large_body_and_the_requests_after_it_are_served() {
         let cache = Arc::new(Cache::for_tests(64 << 20, 1));
-        let s = HttpServer::bind("127.0.0.1:0".parse().unwrap(), cache, opts())
-            .unwrap()
-            .start();
+        let s = serve(&cache, opts());
         let mut c = connect(&s).await;
         let big: Vec<u8> = (0..2u32 << 20).map(|i| (i % 251) as u8).collect();
         let set = wire::encode_set(b"big", &big);
@@ -564,9 +564,7 @@ mod tests {
         let t = tcp::Server::bind("127.0.0.1:0".parse().unwrap(), cache.clone(), opts.clone())
             .unwrap()
             .start();
-        let h = HttpServer::bind("127.0.0.1:0".parse().unwrap(), cache, opts)
-            .unwrap()
-            .start();
+        let h = serve(&cache, opts);
         // One TCP connection uses up the whole budget...
         let mut over_tcp = TcpStream::connect(t.local_addr()).await.unwrap();
         over_tcp
@@ -605,9 +603,7 @@ mod tests {
         let t = tcp::Server::bind("127.0.0.1:0".parse().unwrap(), cache.clone(), opts.clone())
             .unwrap()
             .start();
-        let h = HttpServer::bind("127.0.0.1:0".parse().unwrap(), cache, opts)
-            .unwrap()
-            .start();
+        let h = serve(&cache, opts);
         let auth = |c: TcpStream| async move {
             let mut c = c;
             c.write_all(&wire::encode_header(Op::Auth as u8, 6))
