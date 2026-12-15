@@ -1469,6 +1469,36 @@ mod tests {
         assert_eq!(s.open_connections(), Some(1), "the reset one is gone");
     }
 
+    /// A peer that sends part of a request and resets, both while its
+    /// worker is busy, is closed at once, not at the idle timeout. With
+    /// small buffers the multishot receive is re-armed (out of buffers)
+    /// while the data and the reset are queued, and the receive that
+    /// empties the socket would then wait for a wakeup the reset already
+    /// spent (see `Worker::on_watch`).
+    #[tokio::test]
+    async fn a_reset_behind_queued_data_is_noticed() {
+        let mut o = opts();
+        o.workers = Workers::with_recv_buf(512);
+        let workers = o.workers.clone();
+        let s = server_with(o);
+        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
+        auth(&mut c).await;
+        workers.pause(Duration::from_millis(300));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut req = wire::encode_header(Op::Set as u8, 1 << 20).to_vec();
+        req.resize(48 << 10, 7);
+        c.write_all(&req).await.unwrap();
+        socket2::SockRef::from(&c)
+            .set_linger(Some(Duration::ZERO))
+            .unwrap();
+        drop(c); // RST, behind the data
+        let end = Instant::now() + Duration::from_secs(3);
+        while s.open_connections() != Some(0) && Instant::now() < end {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(s.open_connections(), Some(0), "the reset one is gone");
+    }
+
     /// The cap is fixed from accept; trickling bytes does not extend it,
     /// and no idle timeout (here: none at all) softens it.
     #[tokio::test]

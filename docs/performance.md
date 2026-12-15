@@ -2224,3 +2224,23 @@ connections, measured before the last two fixes: 44.1–44.2 → 20.3–20.4 MiB
 profile. The req/s figures are the generator's: 4 KiB runs of either build land near 360k
 or near 450k req/s, with the client at about 4.5 or 3.8 µs of CPU per request, and one
 binary benchmarked against itself in ten alternating rounds came out 3.5 % apart in median.
+
+One more found by the stress client afterwards: about one run in twelve ended with a
+connection still open, held until the idle timeout. An ftrace of the io_uring events showed
+the cause in the kernel (6.18): a multishot receive misses a peer's reset that arrives while
+data is still queued. The round that reads that data has already spent the reset's wakeup.
+When its last receive leaves the socket empty, the receive waits for another wakeup, which
+never comes: only a FIN, not a reset, makes the kernel try once more. The request stays
+armed, and cancelling it then and receiving again returns `ECONNRESET` at once. Each socket
+now also has a one-shot poll for `POLLERR | POLLHUP`, which does not depend on the
+receive's state. When it reports a reset, the receive is cancelled and armed again (and
+again whenever it reports an empty socket after that), so the new one reads what is left
+and then the error. This costs one more submission per connection and one more completion
+at its close; the data wakeups the poll does not ask for are filtered out by their mask in
+the kernel. The repro rate went from every 5 s run of a focused client (2–10 stuck
+connections each) to none, and a unit test with 512 B buffers, which makes the receive
+re-arm while the data and the reset are both queued, reproduces it every time without the
+poll. Against the build before it (three rounds): 10,000 idle connections 11.1–11.5 →
+10.8–11.0 MiB, 64 × 1 at 6.53 → 6.71 µs CPU/req in median (ranges overlap: 6.51–6.64 and
+6.45–6.73), 8 × 16 at 0.99 → 0.96 µs. Peak RSS at 8 × 16 follows how many requests a run
+served (how much of the cache it filled), whichever build is first.

@@ -11,6 +11,8 @@
 //!   Complete requests are served straight from the ring's buffer; only a
 //!   request that a buffer ends in the middle of is copied, into a buffer of
 //!   the connection's own that is freed once it is empty again.
+//! - A poll on each socket watches for the peer's reset, which a multishot
+//!   receive can miss (see [`Worker::on_watch`]).
 //! - Every receive in one batch of completions is served before one send
 //!   of all the answers, and the next input is served only once that send
 //!   is done: pipelined requests cost one send each way.
@@ -155,6 +157,10 @@ enum Cmd {
     Stop(FrontId),
     Abort(FrontId),
     Exit,
+    /// Block the worker thread for this long, outside the ring (tests:
+    /// what happens to its sockets meanwhile is handled in one go after).
+    #[cfg(test)]
+    Pause(Duration),
 }
 
 /// A worker's queue of commands, and the eventfd that wakes it for them.
@@ -209,6 +215,17 @@ impl Workers {
     /// created, as `std::thread::spawn` does; a ring that cannot be set up
     /// is reported by [`check`](Self::check) instead.
     pub fn new() -> Self {
+        Self::spawn(RECV_BUF)
+    }
+
+    /// Workers whose provided buffers are `size` bytes, for tests that
+    /// need many receives for little data.
+    #[cfg(test)]
+    pub fn with_recv_buf(size: usize) -> Self {
+        Self::spawn(size)
+    }
+
+    fn spawn(recv_buf: usize) -> Self {
         let threads = std::thread::available_parallelism().map_or(1, usize::from);
         let (tx, rx) = std::sync::mpsc::channel();
         let mailboxes: Box<[_]> = (0..threads)
@@ -217,7 +234,7 @@ impl Workers {
                 let (mb, tx) = (mailbox.clone(), tx.clone());
                 std::thread::Builder::new()
                     .name(format!("oxicache-io-{i}"))
-                    .spawn(move || match Worker::new(mb) {
+                    .spawn(move || match Worker::new(mb, recv_buf) {
                         Ok(mut w) => {
                             let _ = tx.send(Ok(()));
                             drop(tx);
@@ -277,6 +294,16 @@ impl Workers {
     }
 }
 
+#[cfg(test)]
+impl Workers {
+    /// Block every worker thread for `d` (see `Cmd::Pause`).
+    pub fn pause(&self, d: Duration) {
+        for m in &self.0.mailboxes {
+            m.send(Cmd::Pause(d));
+        }
+    }
+}
+
 impl Drop for Pool {
     fn drop(&mut self) {
         for m in &self.mailboxes {
@@ -291,6 +318,7 @@ const WAKE: u64 = 0;
 const RECV: u64 = 1;
 const SEND: u64 = 2;
 const CANCEL: u64 = 3;
+const WATCH: u64 = 4;
 
 fn user_data(kind: u64, idx: u32, generation: u32) -> u64 {
     kind | u64::from(idx) << 8 | u64::from(generation & 0xff_ffff) << 40
@@ -463,6 +491,12 @@ struct Conn {
     iov: Vec<libc::iovec>,
     msg: libc::msghdr,
     recv: Recv,
+    /// The poll for the peer's reset (see [`Worker::on_watch`]) is in
+    /// flight.
+    watch: bool,
+    /// That poll saw the peer reset: a receive must not be left waiting
+    /// on an empty socket.
+    reset: bool,
     /// Requests in flight whose last completion has not been reaped; the
     /// connection is freed only when this is zero.
     ops: u32,
@@ -546,9 +580,9 @@ struct Worker {
 }
 
 impl Worker {
-    fn new(mailbox: Arc<Mailbox>) -> io::Result<Self> {
+    fn new(mailbox: Arc<Mailbox>, recv_buf: usize) -> io::Result<Self> {
         let ring = Ring::new()?;
-        let bufs = BufRing::new(&ring, 0, RECV_BUFS, RECV_BUF, RECV_QUEUED)?;
+        let bufs = BufRing::new(&ring, 0, RECV_BUFS, recv_buf, RECV_QUEUED)?;
         Ok(Self {
             ring,
             bufs,
@@ -617,6 +651,7 @@ impl Worker {
         match kind {
             RECV => self.on_recv(&mut conn, &c, guard),
             SEND => self.on_send(&mut conn, c.result(), guard),
+            WATCH => self.on_watch(&mut conn, c.result()),
             _ => {
                 debug_assert_eq!(kind, CANCEL);
                 self.done(&mut conn);
@@ -673,6 +708,8 @@ impl Worker {
                     self.exiting = true;
                     self.each(None, Self::close);
                 }
+                #[cfg(test)]
+                Cmd::Pause(d) => std::thread::sleep(d),
             }
         }
         if !self.exiting {
@@ -733,6 +770,8 @@ impl Worker {
             // SAFETY: an all-zero msghdr is a valid empty one.
             msg: unsafe { std::mem::zeroed() },
             recv: Recv::Off,
+            watch: false,
+            reset: false,
             ops: 0,
             state: State::Open,
             eof: false,
@@ -741,6 +780,15 @@ impl Worker {
             timer: None,
             dirty: false,
         });
+        let sqe = opcode::PollAdd::new(
+            types::Fd(c.fd.as_raw_fd()),
+            (libc::POLLERR | libc::POLLHUP | libc::POLLRDHUP) as u32,
+        )
+        .build()
+        .user_data(user_data(WATCH, idx, generation));
+        // SAFETY: names no buffer; the fd is closed only once `ops` is zero.
+        unsafe { self.push(&mut c, &sqe) };
+        c.watch = true;
         self.drive(&mut c, guard);
         self.settle(c);
     }
@@ -769,6 +817,11 @@ impl Worker {
                 return self.close(c);
             }
         }
+        // The socket is empty, so the receive waits for a wakeup; after a
+        // reset none comes (see `on_watch`): start it over.
+        if c.reset && cqueue::more(cqe.flags()) && !cqueue::sock_nonempty(cqe.flags()) {
+            self.cancel_recv(c);
+        }
         // Every receive of the batch is served first, then the answers
         // go out in one send: one write per drained burst, and nothing held
         // back (and copied) because a send went out mid-burst.
@@ -776,6 +829,38 @@ impl Worker {
             c.dirty = true;
             self.dirty.push((c.idx, c.generation));
         }
+    }
+
+    /// The poll for the peer's reset completed. A multishot receive misses
+    /// a reset that arrives while data is still queued (Linux 6.18): the
+    /// receive that empties the socket goes back to waiting for a wakeup,
+    /// since only a FIN, not a reset, makes the kernel try once more, and
+    /// the reset's wakeup has already been spent on that data. Its error
+    /// is never posted, and the connection would hold its slot until a
+    /// deadline. So a reset restarts the receive (cancel, and `drive` arms
+    /// it again), and a new one reads what is left and then the error.
+    fn on_watch(&mut self, c: &mut Conn, res: i32) {
+        c.watch = false;
+        self.done(c);
+        // A FIN (`POLLRDHUP` alone) is reported by the receive itself.
+        if res > 0 && res & i32::from(libc::POLLERR | libc::POLLHUP) != 0 {
+            c.reset = true;
+            self.cancel_recv(c);
+        }
+    }
+
+    /// Cancel `c`'s receive, if one is armed; its last completion turns it
+    /// off, and `drive` arms it again if input is still wanted.
+    fn cancel_recv(&mut self, c: &mut Conn) {
+        if c.recv != Recv::On || c.state == State::Dead {
+            return;
+        }
+        let sqe = opcode::AsyncCancel::new(user_data(RECV, c.idx, c.generation))
+            .build()
+            .user_data(user_data(CANCEL, c.idx, c.generation));
+        // SAFETY: names no buffer.
+        unsafe { self.push(c, &sqe) };
+        c.recv = Recv::Cancelling;
     }
 
     fn drive_dirty(&mut self, guard: &Guard) {
@@ -926,14 +1011,7 @@ impl Worker {
                 unsafe { self.push(c, &sqe) };
                 c.recv = Recv::On;
             }
-            (false, Recv::On) => {
-                let sqe = opcode::AsyncCancel::new(user_data(RECV, c.idx, c.generation))
-                    .build()
-                    .user_data(user_data(CANCEL, c.idx, c.generation));
-                // SAFETY: names no buffer.
-                unsafe { self.push(c, &sqe) };
-                c.recv = Recv::Cancelling;
-            }
+            (false, Recv::On) => self.cancel_recv(c),
             _ => {}
         }
         self.arm_timer(c);
@@ -1056,7 +1134,7 @@ impl Worker {
         }
         c.state = State::Dead;
         c.deadline = None;
-        if c.recv != Recv::Off || c.sending {
+        if c.recv != Recv::Off || c.sending || c.watch {
             let fd: RawFd = c.fd.as_raw_fd();
             let sqe = opcode::AsyncCancel2::new(types::CancelBuilder::fd(types::Fd(fd)).all())
                 .build()
