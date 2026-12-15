@@ -125,9 +125,7 @@ impl Mapping {
             len,
         })
     }
-}
 
-impl Mapping {
     /// Grow to `len` bytes, keeping the contents; the pages move rather
     /// than being copied, so the mapping may move.
     fn grow(&mut self, len: usize) -> io::Result<()> {
