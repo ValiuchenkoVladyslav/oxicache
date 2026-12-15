@@ -1279,6 +1279,58 @@ mod tests {
         drop(writer.await.unwrap());
     }
 
+    /// A large value is received straight into the connection's buffer,
+    /// arriving in pieces; small requests after it (received the same way
+    /// for a while) and a second large one are answered in order.
+    #[tokio::test]
+    async fn large_values_are_received_straight_into_the_input_buffer() {
+        let cache = Arc::new(Cache::for_tests(64 << 20, 1));
+        let s = Server::bind("127.0.0.1:0".parse().unwrap(), cache, opts())
+            .unwrap()
+            .start();
+        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
+        auth(&mut c).await;
+        let before = crate::worker::DIRECT_RECEIVED.load(Ordering::Relaxed);
+        let a: Vec<u8> = (0..3u32 << 20).map(|i| (i % 253) as u8).collect();
+        let b = vec![9u8; 1 << 20];
+        let mut req = Vec::new();
+        let mut want = Vec::new();
+        let set = |req: &mut Vec<u8>, want: &mut Vec<u8>, k: &[u8], v: &[u8]| {
+            let set = wire::encode_set(k, v);
+            req.extend_from_slice(&wire::encode_header(Op::Set as u8, set.len()));
+            req.extend_from_slice(&set);
+            want.extend_from_slice(&wire::encode_header(Status::Ok as u8, 0));
+        };
+        let get = |req: &mut Vec<u8>, want: &mut Vec<u8>, k: &[u8], v: &[u8]| {
+            req.extend_from_slice(&wire::encode_header(Op::Get as u8, k.len()));
+            req.extend_from_slice(k);
+            want.extend_from_slice(&wire::encode_header(Status::Ok as u8, v.len()));
+            want.extend_from_slice(v);
+        };
+        set(&mut req, &mut want, b"a", &a);
+        for i in 0..20u8 {
+            set(&mut req, &mut want, &[i], &[i; 3]);
+            get(&mut req, &mut want, &[i], &[i; 3]);
+        }
+        set(&mut req, &mut want, b"b", &b);
+        get(&mut req, &mut want, b"a", &a);
+        get(&mut req, &mut want, b"b", &b);
+        let (mut r, mut w) = c.into_split();
+        let writer = tokio::spawn(async move {
+            for piece in req.chunks(100 << 10) {
+                w.write_all(piece).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            w
+        });
+        let mut got = vec![0u8; want.len()];
+        r.read_exact(&mut got).await.unwrap();
+        assert!(got == want, "answers differ");
+        drop(writer.await.unwrap());
+        let direct = crate::worker::DIRECT_RECEIVED.load(Ordering::Relaxed) - before;
+        assert!(direct >= 3 << 20, "only {direct} bytes received directly");
+    }
+
     /// A peer that sends a batch and then never reads its reply is closed
     /// by the idle timeout too, so it cannot pin a connection slot.
     #[tokio::test]

@@ -10,7 +10,8 @@
 //!   ([`BufRing`]). A connection waiting for input holds no read buffer.
 //!   Complete requests are served straight from the ring's buffer; only a
 //!   request that a buffer ends in the middle of is copied, into a buffer of
-//!   the connection's own that is freed once it is empty again.
+//!   the connection's own that is freed once it is empty again. The rest
+//!   of a large request is received straight into that buffer instead.
 //! - A poll on each socket watches for the peer's reset, which a multishot
 //!   receive can miss (see [`Worker::on_watch`]).
 //! - Every receive in one batch of completions is served before one send
@@ -60,6 +61,16 @@ const MAX_HELD_INPUT: usize = 256 << 10;
 /// A connection's input buffer grown past this by a large request is
 /// replaced once that request is served.
 const MAX_KEPT: usize = 1 << 20;
+/// A request with at least this much still to come is received straight
+/// into the connection's input buffer rather than through the ring (plain
+/// connections only): a large value is copied once on its way in, not
+/// twice, and does not make every buffer of the ring resident.
+const DIRECT_MIN: usize = 64 << 10;
+/// After a large request, the connection's next receives go straight into
+/// its input buffer too, until this many in a row have brought no large
+/// one: a peer that sends large values keeps them out of the ring from
+/// their first byte.
+const DIRECT_STICKY: u8 = 8;
 /// Ciphertext buffers. A TLS send takes one from its worker's pool and
 /// gives it back once all of it is out, so a connection between sends holds
 /// none. Answers are encrypted at most [`TLS_CHUNK`] at a time, the next
@@ -72,6 +83,9 @@ const TLS_CHUNK: usize = TLS_BUF - (1 << 10);
 /// Capacity a worker keeps pooled for the next sends, in bytes: enough for
 /// a few large parts, or many small answers, in flight at once.
 const TLS_POOL: usize = 256 << 10;
+/// Bytes received straight into connections' input buffers, for the tests.
+#[cfg(test)]
+pub(crate) static DIRECT_RECEIVED: AtomicUsize = AtomicUsize::new(0);
 /// The largest ciphertext buffer any connection has held, for the tests.
 #[cfg(test)]
 pub(crate) static TLS_OUT_PEAK: AtomicUsize = AtomicUsize::new(0);
@@ -324,6 +338,7 @@ const RECV: u64 = 1;
 const SEND: u64 = 2;
 const CANCEL: u64 = 3;
 const WATCH: u64 = 4;
+const DIRECT: u64 = 5;
 
 fn user_data(kind: u64, idx: u32, generation: u32) -> u64 {
     kind | u64::from(idx) << 8 | u64::from(generation & 0xff_ffff) << 40
@@ -332,7 +347,10 @@ fn user_data(kind: u64, idx: u32, generation: u32) -> u64 {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Recv {
     Off,
+    /// The multishot receive into the ring's buffers.
     On,
+    /// A receive into the spare capacity of `io.acc` (see [`DIRECT_MIN`]).
+    Direct,
     /// Cancelled; the last completion has not arrived yet.
     Cancelling,
 }
@@ -362,6 +380,9 @@ struct Io {
     out: FrameWriter,
     /// Serve nothing until the queued answers are written.
     hold: bool,
+    /// A receive is writing into `acc`'s spare capacity: `acc` must not
+    /// be touched until it completes.
+    filling: bool,
     /// The session answered for the last time; `Some(linger)`.
     closing: Option<bool>,
 }
@@ -401,6 +422,7 @@ impl Io {
 
     /// Serve what `acc` holds.
     fn serve_kept(&mut self, guard: &Guard) {
+        debug_assert!(!self.filling);
         if self.acc.is_empty() || self.hold || self.closing.is_some() {
             return;
         }
@@ -457,8 +479,31 @@ impl Io {
         TLS_OUT_PEAK.fetch_max(buf.capacity(), Ordering::Relaxed);
     }
 
+    /// How much of the request `acc` holds the start of is still to come,
+    /// if that makes it a large one (see [`DIRECT_MIN`]).
+    fn large_rest(&self) -> Option<usize> {
+        if self.acc.is_empty() {
+            return None;
+        }
+        let rest = self.session.need(&self.acc)?.checked_sub(self.acc.len())?;
+        (rest >= DIRECT_MIN).then_some(rest)
+    }
+
+    /// How much to receive straight into `acc`, if anything: the rest of a
+    /// large request, or after one (`sticky`) whatever comes.
+    fn direct_room(&self, sticky: bool) -> Option<usize> {
+        if self.closing.is_some() {
+            return None;
+        }
+        match self.large_rest() {
+            Some(rest) => Some(rest),
+            None => sticky.then_some(RECV_BUF),
+        }
+    }
+
     /// Append `data` to `acc`.
     fn keep(&mut self, data: &[u8]) {
+        debug_assert!(!self.filling);
         if data.is_empty() {
             return;
         }
@@ -497,6 +542,9 @@ struct Conn {
     iov: Vec<libc::iovec>,
     msg: libc::msghdr,
     recv: Recv,
+    /// Receives left to make straight into `io.acc` before going back to
+    /// the ring (see [`DIRECT_STICKY`]).
+    sticky: u8,
     /// The poll for the peer's reset (see [`Worker::on_watch`]) is in
     /// flight.
     watch: bool,
@@ -682,6 +730,7 @@ impl Worker {
         debug_assert_eq!(conn.generation & 0xff_ffff, (c.user_data() >> 40) as u32);
         match kind {
             RECV => self.on_recv(&mut conn, &c, guard),
+            DIRECT => self.on_direct(&mut conn, c.result(), guard),
             SEND => self.on_send(&mut conn, c.result(), guard),
             WATCH => self.on_watch(&mut conn, c.result()),
             _ => {
@@ -793,6 +842,7 @@ impl Worker {
                 grown: false,
                 out: FrameWriter::unallocated(16 << 10, oxicache_wire::io::INLINE_BODY),
                 hold: false,
+                filling: false,
                 closing: None,
             },
             tls_out: Vec::new(),
@@ -802,6 +852,7 @@ impl Worker {
             // SAFETY: an all-zero msghdr is a valid empty one.
             msg: unsafe { std::mem::zeroed() },
             recv: Recv::Off,
+            sticky: 0,
             watch: false,
             reset: false,
             ops: 0,
@@ -854,13 +905,80 @@ impl Worker {
         if c.reset && cqueue::more(cqe.flags()) && !cqueue::sock_nonempty(cqe.flags()) {
             self.cancel_recv(c);
         }
-        // Every receive of the batch is served first, then the answers
-        // go out in one send: one write per drained burst, and nothing held
-        // back (and copied) because a send went out mid-burst.
+        self.mark_dirty(c);
+    }
+
+    /// Every receive of the batch is served first, then the answers go out
+    /// in one send: one write per drained burst, and nothing held back (and
+    /// copied) because a send went out mid-burst.
+    fn mark_dirty(&mut self, c: &mut Conn) {
         if !c.dirty {
             c.dirty = true;
             self.dirty.push((c.idx, c.generation));
         }
+    }
+
+    /// Receive up to `room` bytes straight into `acc`. A request's length
+    /// is a claim, not bytes on the wire, so `acc` grows with what arrives:
+    /// doubling, and once half the request is in, by all of the rest in one
+    /// step, so the tail is not copied again.
+    fn recv_direct(&mut self, c: &mut Conn, room: usize) {
+        let acc = &mut c.io.acc;
+        let want = if acc.len() >= room {
+            room
+        } else {
+            room.min(acc.len().max(RECV_BUF))
+        };
+        if acc.capacity() - acc.len() < want {
+            acc.reserve(want);
+        }
+        let room = (acc.capacity() - acc.len()).min(room);
+        let sqe = opcode::Recv::new(
+            types::Fd(c.fd.as_raw_fd()),
+            acc.spare_capacity_mut().as_mut_ptr().cast(),
+            room as u32,
+        )
+        .build()
+        .user_data(user_data(DIRECT, c.idx, c.generation));
+        // SAFETY: the kernel writes at most `room` bytes into `acc`'s spare
+        // capacity, which stays where it is: `filling` keeps everything
+        // off `acc` until the completion is reaped, and the connection
+        // (with `acc`) is freed only once `ops` is zero. The fd is closed
+        // only then too.
+        unsafe { self.push(c, &sqe) };
+        c.io.filling = true;
+        c.recv = Recv::Direct;
+    }
+
+    fn on_direct(&mut self, c: &mut Conn, res: i32, guard: &Guard) {
+        c.recv = Recv::Off;
+        c.io.filling = false;
+        self.done(c);
+        match res {
+            n if n > 0 => {
+                let acc = &mut c.io.acc;
+                // SAFETY: the kernel initialised the next `n` bytes, within
+                // the room the receive was given.
+                unsafe { acc.set_len(acc.len() + n as usize) };
+                #[cfg(test)]
+                DIRECT_RECEIVED.fetch_add(n as usize, Ordering::Relaxed);
+                c.io.grown |= acc.len() > MAX_KEPT;
+                if c.state == State::Open {
+                    c.io.serve_kept(guard);
+                }
+                c.sticky = match c.io.large_rest() {
+                    Some(_) => DIRECT_STICKY,
+                    None => c.sticky.saturating_sub(1),
+                };
+            }
+            0 => c.eof = true,
+            e if e == -libc::ECANCELED => {}
+            e => {
+                debug!(error = %io::Error::from_raw_os_error(-e), "receive failed");
+                return self.close(c);
+            }
+        }
+        self.mark_dirty(c);
     }
 
     /// The poll for the peer's reset completed. A multishot receive misses
@@ -884,10 +1002,15 @@ impl Worker {
     /// Cancel `c`'s receive, if one is armed; its last completion turns it
     /// off, and `drive` arms it again if input is still wanted.
     fn cancel_recv(&mut self, c: &mut Conn) {
-        if c.recv != Recv::On || c.state == State::Dead {
+        let kind = match c.recv {
+            Recv::On => RECV,
+            Recv::Direct => DIRECT,
+            Recv::Off | Recv::Cancelling => return,
+        };
+        if c.state == State::Dead {
             return;
         }
-        let sqe = opcode::AsyncCancel::new(user_data(RECV, c.idx, c.generation))
+        let sqe = opcode::AsyncCancel::new(user_data(kind, c.idx, c.generation))
             .build()
             .user_data(user_data(CANCEL, c.idx, c.generation));
         // SAFETY: names no buffer.
@@ -1028,7 +1151,26 @@ impl Worker {
                 State::Notify | State::Linger { .. } => true,
                 State::Dead => false,
             };
+        // The rest of a large request goes straight into `acc`; a multishot
+        // receive is stopped first. Not while answers are being written:
+        // `acc` holds what they answer until then, and is served as soon as
+        // they are out, which a receive into it would hold up.
+        let direct = match (&c.tls, c.state) {
+            (None, State::Open) if want_recv => {
+                if c.io.large_rest().is_some() {
+                    c.sticky = DIRECT_STICKY;
+                }
+                c.io.direct_room(c.sticky > 0)
+            }
+            _ => None,
+        };
         match (want_recv, c.recv) {
+            (true, Recv::Off) if let Some(room) = direct => {
+                if !c.io.hold {
+                    self.recv_direct(c, room);
+                }
+            }
+            (true, Recv::On) if direct.is_some() => self.cancel_recv(c),
             (true, Recv::Off) => {
                 let sqe = opcode::RecvMulti::new(types::Fd(c.fd.as_raw_fd()), self.bufs.group())
                     .build()
@@ -1039,13 +1181,14 @@ impl Worker {
                 unsafe { self.push(c, &sqe) };
                 c.recv = Recv::On;
             }
-            (false, Recv::On) => self.cancel_recv(c),
+            (false, Recv::On | Recv::Direct) => self.cancel_recv(c),
             _ => {}
         }
         self.arm_timer(c);
     }
 
     fn drive_open(&mut self, c: &mut Conn, guard: &Guard) {
+        debug_assert!(!(c.io.hold && c.io.filling));
         if c.io.hold {
             c.io.hold = false;
             c.io.serve_kept(guard);

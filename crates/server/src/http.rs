@@ -318,6 +318,30 @@ mod tests {
         assert_eq!(call(&mut c, "POST", "/set", &AUTH, &set).await.0, 413);
     }
 
+    /// A large body (received straight into the connection's buffer) is
+    /// served, and so are the small requests after it.
+    #[tokio::test]
+    async fn a_large_body_and_the_requests_after_it_are_served() {
+        let cache = Arc::new(Cache::for_tests(64 << 20, 1));
+        let s = HttpServer::bind("127.0.0.1:0".parse().unwrap(), cache, opts())
+            .unwrap()
+            .start();
+        let mut c = connect(&s).await;
+        let big: Vec<u8> = (0..2u32 << 20).map(|i| (i % 251) as u8).collect();
+        let set = wire::encode_set(b"big", &big);
+        assert_eq!(call(&mut c, "POST", "/set", &AUTH, &set).await.0, 200);
+        for i in 0..20u8 {
+            let set = wire::encode_set(&[i], &[i; 3]);
+            assert_eq!(call(&mut c, "POST", "/set", &AUTH, &set).await.0, 200);
+            assert_eq!(
+                call(&mut c, "POST", "/get", &AUTH, &[i]).await,
+                (200, vec![i; 3])
+            );
+        }
+        let (st, body) = call(&mut c, "POST", "/get", &AUTH, b"big").await;
+        assert!(st == 200 && body == big);
+    }
+
     #[tokio::test]
     async fn chunked_body_over_the_limit_is_refused() {
         let s = server();
