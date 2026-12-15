@@ -13,7 +13,10 @@
 //!   Complete requests are served straight from the ring's buffer; only a
 //!   request that a buffer ends in the middle of is copied, into a buffer of
 //!   the connection's own that is freed once it is empty again. The rest
-//!   of a large request is received straight into that buffer instead.
+//!   of a large request is received straight into that buffer instead,
+//!   and the rest of a large SET's value straight into the entry the
+//!   cache will keep it in ([`Session::vacant`]): it is never held whole
+//!   anywhere else, nor copied.
 //! - A poll on each socket watches for the peer's reset, which a multishot
 //!   receive can miss (see [`Worker::on_watch`]).
 //! - Every receive in one batch of completions is served before one send
@@ -40,6 +43,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use io_uring::{cqueue, opcode, squeue, types};
+use oxicache_core::Vacant;
 use oxicache_core::epoch::{self, Guard};
 use oxicache_wire::io::{FrameWriter, MAX_IOV};
 use tracing::{debug, warn};
@@ -61,9 +65,11 @@ const TRIM_EVERY: Duration = Duration::from_secs(1);
 /// without reading is held back by TCP, not by our memory.
 const MAX_HELD_INPUT: usize = 256 << 10;
 /// A request with at least this much still to come is received straight
-/// into the connection's input buffer rather than through the ring (plain
-/// connections only): a large value is copied once on its way in, not
-/// twice, and does not make every buffer of the ring resident.
+/// into the connection's input buffer, or a SET into its entry, rather
+/// than through the ring (plain connections only; over TLS a SET's value
+/// still goes from the decrypted records straight into its entry): a large
+/// value is not copied on its way in, and does not make every buffer of
+/// the ring resident.
 const DIRECT_MIN: usize = 64 << 10;
 /// After a large request, the connection's next receives go straight into
 /// its input buffer too, until this many in a row have brought no large
@@ -82,9 +88,13 @@ const TLS_CHUNK: usize = TLS_BUF - (1 << 10);
 /// Capacity a worker keeps pooled for the next sends, in bytes: enough for
 /// a few large parts, or many small answers, in flight at once.
 const TLS_POOL: usize = 256 << 10;
-/// Bytes received straight into connections' input buffers, for the tests.
+/// Bytes received straight into connections' input buffers or values,
+/// for the tests.
 #[cfg(test)]
 pub(crate) static DIRECT_RECEIVED: AtomicUsize = AtomicUsize::new(0);
+/// Requests served from a [`Vacant`] (see [`Session::vacant`]).
+#[cfg(test)]
+pub(crate) static VALUES_FILLED: AtomicUsize = AtomicUsize::new(0);
 /// The largest ciphertext buffer any connection has held, for the tests.
 #[cfg(test)]
 pub(crate) static TLS_OUT_PEAK: AtomicUsize = AtomicUsize::new(0);
@@ -140,6 +150,19 @@ pub(crate) trait Session: Send {
     /// buffer to complete it.
     fn need(&self, _input: &[u8]) -> Option<usize> {
         None
+    }
+
+    /// For a large request whose start `input` holds: where the rest of it
+    /// goes, received straight there, and how much of `input` precedes
+    /// that. `None` to receive it whole into the input buffer.
+    fn vacant(&mut self, _input: &[u8]) -> Option<(usize, Vacant)> {
+        None
+    }
+
+    /// The request [`vacant`](Self::vacant) started is all received:
+    /// serve it.
+    fn filled(&mut self, _v: Vacant, _out: &mut FrameWriter) {
+        unreachable!("only a session that makes a `Vacant` gets one back")
     }
 
     /// When the wait for input that starts now ends; `None` never.
@@ -414,7 +437,8 @@ enum Recv {
     Off,
     /// The multishot receive into the ring's buffers.
     On,
-    /// A receive into the spare capacity of `io.acc` (see [`DIRECT_MIN`]).
+    /// A receive into the spare capacity of `io.acc`, or into `io.value`
+    /// (see [`DIRECT_MIN`]).
     Direct,
     /// Cancelled; the last completion has not arrived yet.
     Cancelling,
@@ -440,11 +464,15 @@ struct Io {
     /// Input not consumed yet: the start of a request, or requests held
     /// back while answers are written. Empty, and unallocated, otherwise.
     acc: InputBuf,
+    /// The rest of a large request whose start was in `acc`, being
+    /// received straight where it stays (see [`Session::vacant`]); `acc`
+    /// is empty meanwhile.
+    value: Option<Vacant>,
     out: FrameWriter,
     /// Serve nothing until the queued answers are written.
     hold: bool,
-    /// A receive is writing into `acc`'s spare capacity: `acc` must not
-    /// be touched until it completes.
+    /// A receive is writing into `acc`'s spare capacity, or into `value`:
+    /// neither may be touched until it completes.
     filling: bool,
     /// The session answered for the last time; `Some(linger)`.
     closing: Option<bool>,
@@ -458,6 +486,13 @@ impl Io {
             if data.is_empty() || self.closing.is_some() {
                 return;
             }
+            if let Some(v) = &mut self.value {
+                let (part, rest) = data.split_at(v.remaining().min(data.len()));
+                v.extend(part);
+                data = rest;
+                self.fill_value();
+                continue;
+            }
             if self.hold {
                 return self.keep(data);
             }
@@ -466,7 +501,8 @@ impl Io {
                 data = &data[n..];
                 if self.next(next) {
                     // What is left is the start of a request.
-                    return self.keep(data);
+                    self.keep(data);
+                    return self.start_value();
                 }
                 continue;
             }
@@ -492,7 +528,46 @@ impl Io {
         let (n, next) = self.session.serve(&self.acc, &mut self.out, guard);
         // Freed once empty, and shrunk once a large request is out of it.
         self.acc.consume(n, RECV_BUF);
-        self.next(next);
+        if self.next(next) {
+            self.start_value();
+        }
+    }
+
+    /// If `acc` holds the start of a large request that the session can
+    /// take the rest of straight where it goes, start receiving it there:
+    /// what `acc` has of it moves over, and `acc` is freed.
+    fn start_value(&mut self) {
+        debug_assert!(!self.filling);
+        if self.value.is_some() || self.hold || self.closing.is_some() {
+            return;
+        }
+        if self.large_rest().is_none() {
+            return;
+        }
+        let Some((n, mut v)) = self.session.vacant(&self.acc) else {
+            return;
+        };
+        // `acc` holds this one request and nothing after it: `serve` took
+        // every complete one before it, and none can follow an incomplete
+        // one.
+        v.extend(&self.acc[n..]);
+        self.acc = InputBuf::default();
+        self.value = Some(v);
+    }
+
+    /// Serve the large request in `value` if all of it is in.
+    fn fill_value(&mut self) {
+        if self.value.as_ref().is_some_and(|v| v.remaining() == 0) {
+            let v = self.value.take().expect("checked above");
+            self.session.filled(v, &mut self.out);
+            #[cfg(test)]
+            VALUES_FILLED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// No request has started arriving.
+    fn idle(&self) -> bool {
+        self.acc.is_empty() && self.value.is_none()
     }
 
     /// Record what `serve` returned; `true` for [`Next::Read`].
@@ -539,6 +614,9 @@ impl Io {
     /// How much of the request `acc` holds the start of is still to come,
     /// if that makes it a large one (see [`DIRECT_MIN`]).
     fn large_rest(&self) -> Option<usize> {
+        if let Some(v) = &self.value {
+            return Some(v.remaining());
+        }
         if self.acc.is_empty() {
             return None;
         }
@@ -1090,6 +1168,7 @@ impl Worker {
             io: Io {
                 session: new.session,
                 acc: InputBuf::default(),
+                value: None,
                 out: FrameWriter::unallocated(16 << 10, oxicache_wire::io::INLINE_BODY),
                 hold: false,
                 filling: false,
@@ -1173,6 +1252,21 @@ impl Worker {
     /// doubling, and once half the request is in, by all of the rest in one
     /// step, so the tail is not copied again.
     fn recv_direct(&mut self, c: &mut Conn, room: usize) {
+        if let Some(v) = &mut c.io.value {
+            let room = room.min(v.remaining());
+            let sqe = opcode::Recv::new(types::Fd(c.fd.as_raw_fd()), v.spare_ptr(), room as u32)
+                .build()
+                .user_data(user_data(DIRECT, c.idx, c.generation));
+            // SAFETY: the kernel writes at most `room` bytes, the rest of
+            // the value's, which do not move: `filling` keeps everything
+            // off `value` until the completion is reaped, and the
+            // connection (with `value`) is freed only once `ops` is zero.
+            // The fd is closed only then too.
+            unsafe { self.push(c, &sqe) };
+            c.io.filling = true;
+            c.recv = Recv::Direct;
+            return;
+        }
         let acc = &mut c.io.acc;
         let want = if acc.len() >= room {
             room
@@ -1202,10 +1296,16 @@ impl Worker {
             n if n > 0 => {
                 // SAFETY: the kernel wrote the next `n` bytes, within the
                 // room the receive was given.
-                unsafe { c.io.acc.added(n as usize) };
+                unsafe {
+                    match &mut c.io.value {
+                        Some(v) => v.added(n as usize),
+                        None => c.io.acc.added(n as usize),
+                    }
+                }
                 #[cfg(test)]
                 DIRECT_RECEIVED.fetch_add(n as usize, Ordering::Relaxed);
                 if c.state == State::Open {
+                    c.io.fill_value();
                     c.io.serve_kept(guard);
                 }
                 c.sticky = match c.io.large_rest() {
@@ -1446,7 +1546,7 @@ impl Worker {
         if c.eof {
             return self.end(c, c.io.session.lingers());
         }
-        if c.io.acc.is_empty() && c.io.session.idle_close() {
+        if c.io.idle() && c.io.session.idle_close() {
             return self.linger(c);
         }
         c.deadline = match &c.tls {

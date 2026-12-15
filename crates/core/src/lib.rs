@@ -47,7 +47,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
 use counters::Counters;
-pub use shard::{Entry, TooLarge};
+pub use shard::{Entry, TooLarge, Vacant};
 use shard::{MAX_DEADLINE, Retired, Shard};
 pub use table::EntryRef;
 
@@ -259,6 +259,32 @@ impl Cache {
         ttl_ms: u64,
     ) -> std::result::Result<(), TooLarge> {
         self.set_many([(key, value, ttl_ms)])
+    }
+
+    /// An entry for `key` whose value of `len` bytes is written a part at
+    /// a time, then stored with [`insert`](Self::insert) like
+    /// [`set_ex`](Self::set_ex) would store it, the TTL counting from then.
+    /// It counts towards no budget until it is stored.
+    pub fn vacant(&self, key: &[u8], len: usize, ttl_ms: u64) -> Result<Vacant, TooLarge> {
+        shard::check_len(key, len, self.per_shard)?;
+        let (_, hash) = self.locate(key);
+        Ok(Vacant::new(key, len, hash, ttl_ms))
+    }
+
+    /// Store an entry made with [`vacant`](Self::vacant).
+    ///
+    /// # Panics
+    ///
+    /// If its value is not all written.
+    pub fn insert(&self, v: Vacant) {
+        let guard = epoch::pin();
+        let (shard, _) = self.locate(v.key());
+        let deadline = match v.ttl_ms {
+            0 => 0,
+            ttl => deadline(self.now(), ttl),
+        };
+        let retired = shard.store(v.finish(deadline), || self.now(), &guard);
+        collect(&guard, retired);
     }
 
     /// Store many `(key, value, ttl_ms)` entries under a single epoch pin; a
@@ -561,6 +587,52 @@ fn collect(guard: &epoch::Guard, retired: Retired) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A value written into a `Vacant` a part at a time is stored as
+    /// `set_ex` would store it, replacing what was there; one dropped
+    /// unfilled stores nothing, and one too large for the cache is refused
+    /// up front.
+    #[test]
+    fn a_vacant_entry_is_stored_once_filled() {
+        let c = Cache::for_tests(1 << 20, 1);
+        c.set(b"k", b"old").unwrap();
+        let value: Vec<u8> = (0..5000u32).map(|i| i as u8).collect();
+        let mut v = c.vacant(b"k", value.len(), 0).unwrap();
+        assert_eq!(v.key(), b"k");
+        for part in value.chunks(1234) {
+            v.extend(part);
+        }
+        assert_eq!(v.remaining(), 0);
+        assert_eq!(
+            c.get(b"k").unwrap().value(),
+            b"old",
+            "not stored before insert"
+        );
+        c.insert(v);
+        assert_eq!(c.get(b"k").unwrap().value(), &value[..]);
+
+        let mut v = c.vacant(b"t", 3, 1_000).unwrap();
+        v.extend(b"abc");
+        c.insert(v);
+        assert_eq!(c.get(b"t").unwrap().value(), b"abc");
+        c.advance(1_001);
+        assert!(c.get(b"t").is_none(), "the TTL holds");
+
+        let mut v = c.vacant(b"gone", 10, 0).unwrap();
+        v.extend(b"half");
+        drop(v);
+        assert!(c.get(b"gone").is_none());
+        assert!(c.vacant(b"huge", 2 << 20, 0).is_err());
+    }
+
+    #[test]
+    #[should_panic(expected = "not all written")]
+    fn a_vacant_entry_is_not_stored_unfilled() {
+        let c = Cache::for_tests(1 << 20, 1);
+        let mut v = c.vacant(b"k", 4, 0).unwrap();
+        v.extend(b"ab");
+        c.insert(v);
+    }
 
     #[test]
     fn spreads_across_shards() {

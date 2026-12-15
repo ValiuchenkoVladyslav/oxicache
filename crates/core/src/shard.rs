@@ -305,11 +305,104 @@ fn glibc_layout(size: usize) -> std::alloc::Layout {
         .expect("entry size overflow")
 }
 
+/// An entry whose value arrives a part at a time: the key is in place, and
+/// the value is written in order straight where it stays, then
+/// [`Cache::insert`](crate::Cache::insert) stores it. A large value so
+/// never has to be held whole somewhere else first and then copied.
+/// Dropped unfilled, it is freed.
+pub struct Vacant {
+    entry: Entry,
+    filled: usize,
+    pub(super) ttl_ms: u64,
+}
+
+impl Vacant {
+    pub(super) fn new(key: &[u8], len: usize, hash: u64, ttl_ms: u64) -> Self {
+        Self {
+            entry: Entry::alloc(key, len, hash, 0),
+            filled: 0,
+            ttl_ms,
+        }
+    }
+
+    pub fn key(&self) -> &[u8] {
+        self.entry.key()
+    }
+
+    /// Bytes of the value still to be written.
+    pub fn remaining(&self) -> usize {
+        self.entry.header().len as usize - self.filled
+    }
+
+    /// Write the next `data.len()` bytes of the value.
+    ///
+    /// # Panics
+    ///
+    /// If that is more than [`remaining`](Self::remaining).
+    pub fn extend(&mut self, data: &[u8]) {
+        assert!(data.len() <= self.remaining(), "more than the value");
+        // SAFETY: `remaining` bytes from `spare_ptr` are the value's, and
+        // only this handle can reach them.
+        unsafe { copy_value(self.spare_ptr(), data) };
+        self.filled += data.len();
+    }
+
+    /// Where the next byte of the value goes, for a writer of up to
+    /// [`remaining`](Self::remaining) bytes; it does not move until the
+    /// `Vacant` is dropped or inserted.
+    pub fn spare_ptr(&mut self) -> *mut u8 {
+        // SAFETY: `filled` is at most the value's length.
+        unsafe { self.entry.value_ptr().add(self.filled) }
+    }
+
+    /// Count `n` more bytes of the value as written.
+    ///
+    /// # Safety
+    ///
+    /// The `n` bytes at [`spare_ptr`](Self::spare_ptr) must have been
+    /// written, and `n` must be at most [`remaining`](Self::remaining).
+    pub unsafe fn added(&mut self, n: usize) {
+        debug_assert!(n <= self.remaining());
+        self.filled += n;
+    }
+
+    /// The entry, with `deadline` (0 for none).
+    ///
+    /// # Panics
+    ///
+    /// If the value is not all written.
+    pub(super) fn finish(self, deadline: u64) -> Entry {
+        assert_eq!(self.remaining(), 0, "the value is not all written");
+        debug_assert!(deadline <= MAX_DEADLINE);
+        // Not published yet: this is the only handle.
+        self.entry
+            .header()
+            .when
+            .store(deadline << SLOT_BITS, Relaxed);
+        self.entry
+    }
+}
+
+impl std::fmt::Debug for Vacant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Vacant")
+            .field("len", &self.entry.header().len)
+            .field("filled", &self.filled)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Whether an entry for `key`/`value` can ever be resident in a shard of
 /// `capacity` bytes.
 #[inline]
 pub fn check_fits(key: &[u8], value: &[u8], capacity: usize) -> Result<(), TooLarge> {
-    let cost = cost_of(key.len(), value.len());
+    check_len(key, value.len(), capacity)
+}
+
+/// [`check_fits`] for a value of `len` bytes.
+#[inline]
+pub fn check_len(key: &[u8], len: usize, capacity: usize) -> Result<(), TooLarge> {
+    let cost = cost_of(key.len(), len);
     if cost > capacity {
         return Err(TooLarge { cost, capacity });
     }
@@ -320,12 +413,21 @@ impl Entry {
     /// `deadline` is a [`clock`](super::clock) reading up to
     /// [`MAX_DEADLINE`], or 0 for none.
     pub(super) fn new(key: &[u8], value: &[u8], hash: u64, deadline: u64) -> Self {
+        let e = Self::alloc(key, value.len(), hash, deadline);
+        // SAFETY: `alloc` left room for exactly `value.len()` bytes there.
+        unsafe { copy_value(e.value_ptr(), value) };
+        e
+    }
+
+    /// An entry whose value, `len` bytes, is not written yet: until it is,
+    /// nothing may read it. See [`Vacant`].
+    fn alloc(key: &[u8], len: usize, hash: u64, deadline: u64) -> Self {
         debug_assert!(deadline <= MAX_DEADLINE);
-        let (klen, len) = (
+        let (klen, vlen) = (
             u32::try_from(key.len()).expect("key length fits u32"),
-            u32::try_from(value.len()).expect("value length fits u32"),
+            u32::try_from(len).expect("value length fits u32"),
         );
-        let size = HEADER + key.len() + value.len();
+        let size = HEADER + key.len() + len;
         // The slab serves every size it covers 32-byte aligned from huge
         // pages; only entries beyond it go to the global allocator.
         let (p, class) = if let Some((p, class)) = slab::alloc(size) {
@@ -340,11 +442,11 @@ impl Entry {
             (p, GLIBC_CLASS)
         };
         // SAFETY: the chunk holds `size` bytes; the header is written
-        // before use, then the key and the value fill the rest.
+        // before use, then the key; the value's bytes are the caller's.
         unsafe {
             p.as_ptr().write(Header {
                 rc: AtomicU32::new(1),
-                len,
+                len: vlen,
                 hash,
                 klen,
                 flags: AtomicU8::new(0),
@@ -355,8 +457,18 @@ impl Entry {
             });
             let data = p.as_ptr().cast::<u8>().add(HEADER);
             std::ptr::copy_nonoverlapping(key.as_ptr(), data, key.len());
-            copy_value(data.add(key.len()), value);
             Self(p)
+        }
+    }
+
+    /// Where the value's bytes go; only for an entry no one else holds.
+    fn value_ptr(&self) -> *mut u8 {
+        // SAFETY: the value follows the header and the key.
+        unsafe {
+            self.0
+                .as_ptr()
+                .cast::<u8>()
+                .add(HEADER + self.header().klen as usize)
         }
     }
 
@@ -1181,7 +1293,13 @@ impl Shard {
         now: impl FnOnce() -> u64,
         guard: &Guard,
     ) -> Retired {
-        let entry = Entry::new(key, value, hash, deadline);
+        self.store(Entry::new(key, value, hash, deadline), now, guard)
+    }
+
+    /// [`set`](Self::set) for an entry built already, with its hash and
+    /// deadline.
+    pub fn store(&self, entry: Entry, now: impl FnOnce() -> u64, guard: &Guard) -> Retired {
+        let (hash, deadline) = (entry.hash(), entry.deadline());
         let cost = entry.cost();
         let had_ttl = self.has_ttl.load(Relaxed);
         if deadline != 0 && !had_ttl {

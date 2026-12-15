@@ -26,7 +26,7 @@ use tracing::{debug, info, warn};
 use crate::error::{Error, Result};
 use crate::metrics::Metrics;
 use crate::worker::{FrontId, NewConn, Next, Session, Waker, Workers};
-use oxicache_core::{Cache, Entry};
+use oxicache_core::{Cache, Entry, Vacant};
 
 /// Largest request body accepted from an authenticated peer.
 pub const MAX_FRAME: usize = wire::MAX_FRAME;
@@ -680,6 +680,41 @@ impl Session for FramedConn {
         })
     }
 
+    /// A SET or SETEX's value is received straight into the entry that
+    /// stores it, once its key is in: a large value is not held whole in
+    /// the input buffer and then copied. Anything the normal path would
+    /// refuse (before AUTH, over the frame limit, malformed, too large for
+    /// the cache) takes the normal path, which answers it.
+    fn vacant(&mut self, input: &[u8]) -> Option<(usize, Vacant)> {
+        if !self.authed {
+            return None;
+        }
+        let (h, body) = input.split_first_chunk::<HEADER_LEN>()?;
+        let (op, len) = wire::decode_header(h);
+        if len > self.max_frame {
+            return None;
+        }
+        let (ttl, rest) = match Op::from_u8(op)? {
+            Op::Set => (0, body),
+            Op::SetEx => {
+                let (ttl, rest) = body.split_first_chunk::<8>()?;
+                (u64::from_le_bytes(*ttl), rest)
+            }
+            _ => return None,
+        };
+        let (klen, rest) = rest.split_first_chunk::<4>()?;
+        let key = rest.get(..u32::from_le_bytes(*klen) as usize)?;
+        let start = input.len() - (rest.len() - key.len());
+        let value = (HEADER_LEN + len).checked_sub(start)?;
+        let v = self.slot.cache.vacant(key, value, ttl).ok()?;
+        Some((start, v))
+    }
+
+    fn filled(&mut self, v: Vacant, out: &mut FrameWriter) {
+        self.slot.cache.insert(v);
+        out.header(Status::Ok as u8, 0);
+    }
+
     /// Until AUTH the deadline is fixed; after it the idle clock restarts
     /// at every wait, so a peer only has to move something within each
     /// `idle` window, not finish a request. An idle timeout too large to
@@ -1288,20 +1323,29 @@ mod tests {
         drop(writer.await.unwrap());
     }
 
-    /// A large value is received straight into the connection's buffer,
-    /// arriving in pieces; small requests after it (received the same way
-    /// for a while) and a second large one are answered in order.
+    /// A large value is received straight into the entry that stores it,
+    /// arriving in pieces; small requests after it (received straight
+    /// into the connection's buffer for a while), a large SETEX, a value
+    /// too large for the cache (refused, as without this) and a second
+    /// large one are answered in order.
     #[tokio::test]
-    async fn large_values_are_received_straight_into_the_input_buffer() {
-        let cache = Arc::new(Cache::for_tests(64 << 20, 1));
-        let s = Server::bind("127.0.0.1:0".parse().unwrap(), cache, opts())
+    async fn large_values_are_received_straight_where_they_go() {
+        let cache = Arc::new(Cache::for_tests(8 << 20, 1));
+        let s = Server::bind("127.0.0.1:0".parse().unwrap(), cache.clone(), opts())
             .unwrap()
             .start();
         let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
         auth(&mut c).await;
         let before = crate::worker::DIRECT_RECEIVED.load(Ordering::Relaxed);
+        let filled = crate::worker::VALUES_FILLED.load(Ordering::Relaxed);
         let a: Vec<u8> = (0..3u32 << 20).map(|i| (i % 253) as u8).collect();
         let b = vec![9u8; 1 << 20];
+        let x: Vec<u8> = (0..200u32 << 10).map(|i| (i % 241) as u8).collect();
+        let huge = vec![1u8; 9 << 20];
+        let refused = Cache::for_tests(8 << 20, 1)
+            .vacant(b"z", huge.len(), 0)
+            .unwrap_err()
+            .to_string();
         let mut req = Vec::new();
         let mut want = Vec::new();
         let set = |req: &mut Vec<u8>, want: &mut Vec<u8>, k: &[u8], v: &[u8]| {
@@ -1321,8 +1365,18 @@ mod tests {
             set(&mut req, &mut want, &[i], &[i; 3]);
             get(&mut req, &mut want, &[i], &[i; 3]);
         }
+        let setex = wire::encode_set_ex(b"x", &x, 60_000);
+        req.extend_from_slice(&wire::encode_header(Op::SetEx as u8, setex.len()));
+        req.extend_from_slice(&setex);
+        want.extend_from_slice(&wire::encode_header(Status::Ok as u8, 0));
+        let z = wire::encode_set(b"z", &huge);
+        req.extend_from_slice(&wire::encode_header(Op::Set as u8, z.len()));
+        req.extend_from_slice(&z);
+        want.extend_from_slice(&wire::encode_header(Status::TooLarge as u8, refused.len()));
+        want.extend_from_slice(refused.as_bytes());
         set(&mut req, &mut want, b"b", &b);
         get(&mut req, &mut want, b"a", &a);
+        get(&mut req, &mut want, b"x", &x);
         get(&mut req, &mut want, b"b", &b);
         let (mut r, mut w) = c.into_split();
         let writer = tokio::spawn(async move {
@@ -1338,6 +1392,42 @@ mod tests {
         drop(writer.await.unwrap());
         let direct = crate::worker::DIRECT_RECEIVED.load(Ordering::Relaxed) - before;
         assert!(direct >= 3 << 20, "only {direct} bytes received directly");
+        let filled = crate::worker::VALUES_FILLED.load(Ordering::Relaxed) - filled;
+        assert!(filled >= 3, "only {filled} values received where they go");
+        assert!(cache.get(b"z").is_none());
+        assert!(
+            cache.get(b"x").unwrap().deadline() != 0,
+            "SETEX keeps its TTL"
+        );
+    }
+
+    /// A peer that goes away halfway through a large value stores nothing,
+    /// and the next connection is served.
+    #[tokio::test]
+    async fn a_large_value_cut_off_is_not_stored() {
+        let cache = Arc::new(Cache::for_tests(64 << 20, 1));
+        let s = Server::bind("127.0.0.1:0".parse().unwrap(), cache.clone(), opts())
+            .unwrap()
+            .start();
+        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
+        auth(&mut c).await;
+        let set = wire::encode_set(b"k", &vec![3u8; 4 << 20]);
+        c.write_all(&wire::encode_header(Op::Set as u8, set.len()))
+            .await
+            .unwrap();
+        c.write_all(&set[..set.len() / 2]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(c);
+        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
+        auth(&mut c).await;
+        c.write_all(&wire::encode_header(Op::Get as u8, 1))
+            .await
+            .unwrap();
+        c.write_all(b"k").await.unwrap();
+        let mut hdr = [0u8; wire::HEADER_LEN];
+        c.read_exact(&mut hdr).await.unwrap();
+        assert_eq!(wire::decode_header(&hdr), (Status::NotFound as u8, 0));
+        assert!(cache.get(b"k").is_none());
     }
 
     /// A peer that sends a batch and then never reads its reply is closed
