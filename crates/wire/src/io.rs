@@ -1,13 +1,21 @@
-//! Zero-copy frame I/O over any async byte stream, shared by server and client.
+//! Zero-copy frame I/O, shared by server and client.
 //!
 //! [`FrameReader`] accumulates socket reads in one buffer and hands out
 //! frame bodies as slices of it. [`FrameWriter`] coalesces small frames into
 //! one buffer, queues large bodies by reference, and flushes everything with
 //! vectored writes, so a pipelined burst costs one syscall each way.
+//!
+//! The reads and writes themselves ([`FrameReader::fill`],
+//! [`FrameWriter::flush`]) go through tokio's async I/O traits and need the
+//! `tokio` feature (the client). Without it what is left does no I/O:
+//! [`split_frame`] and [`FrameWriter::slices`] / [`FrameWriter::advance`]
+//! serve a caller that owns its sockets (the server's io_uring loop).
 
+#[cfg(feature = "tokio")]
 use std::io::{self, IoSlice};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+#[cfg(feature = "tokio")]
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::{HEADER_LEN, decode_header, encode_header};
@@ -16,7 +24,23 @@ use crate::{HEADER_LEN, decode_header, encode_header};
 pub const BUF: usize = 64 << 10;
 /// Bodies at or above this size are written by reference instead of copied.
 pub const INLINE_BODY: usize = 1024;
-const MAX_IOV: usize = 64;
+/// Most slices handed to one vectored write.
+pub const MAX_IOV: usize = 64;
+
+/// The frame at the start of `buf` as `(tag, body)` once all of it is
+/// there; `Ok(None)` while more input is needed, and an error as soon as
+/// the header announces a body over `max_frame`.
+#[inline]
+pub fn split_frame(buf: &[u8], max_frame: usize) -> Result<Option<(u8, &[u8])>, FrameTooLarge> {
+    let Some((h, rest)) = buf.split_first_chunk::<HEADER_LEN>() else {
+        return Ok(None);
+    };
+    let (tag, len) = decode_header(h);
+    if len > max_frame {
+        return Err(FrameTooLarge(len));
+    }
+    Ok(rest.get(..len).map(|body| (tag, body)))
+}
 
 pub struct FrameReader {
     buf: BytesMut,
@@ -105,6 +129,7 @@ impl FrameReader {
     }
 
     /// Read more input. Returns `false` at EOF.
+    #[cfg(feature = "tokio")]
     pub async fn fill<R: AsyncRead + Unpin>(&mut self, r: &mut R) -> io::Result<bool> {
         self.release();
         // A buffer grown for one large frame would otherwise stay pinned to
@@ -200,10 +225,30 @@ impl FrameWriter {
     pub fn with_capacity(capacity: usize, limit: usize) -> Self {
         Self {
             chunk: BytesMut::with_capacity(capacity.min(BUF)),
+            ..Self::unallocated(capacity, limit)
+        }
+    }
+
+    /// Like [`with_capacity`](Self::with_capacity), but the coalescing
+    /// buffer is only allocated by the first write, and given back by
+    /// [`release`](Self::release): for a writer kept by every connection
+    /// that is idle most of the time.
+    pub fn unallocated(capacity: usize, limit: usize) -> Self {
+        Self {
+            chunk: BytesMut::new(),
             pieces: Vec::new(),
             inline_limit: limit,
             len: 0,
             cap: capacity.min(BUF),
+        }
+    }
+
+    /// Free the coalescing buffer if nothing is queued; the next write
+    /// allocates a new one.
+    pub fn release(&mut self) {
+        if self.len == 0 {
+            self.pieces = Vec::new();
+            self.chunk = BytesMut::new();
         }
     }
 
@@ -278,11 +323,22 @@ impl FrameWriter {
     /// grown, so the allocation stays small and warm.
     #[inline]
     pub fn put_slice(&mut self, b: &[u8]) {
-        if self.chunk.len() + b.len() > BUF && !self.chunk.is_empty() {
-            self.spill();
+        if b.len() > self.chunk.capacity() - self.chunk.len() {
+            self.make_room(b.len());
         }
         self.chunk.put_slice(b);
         self.len += b.len();
+    }
+
+    /// `n` more bytes do not fit the chunk: spill it if they would take it
+    /// past [`BUF`], else grow it (from nothing, to the writer's capacity).
+    #[cold]
+    fn make_room(&mut self, n: usize) {
+        if self.chunk.len() + n > BUF && !self.chunk.is_empty() {
+            self.spill();
+        } else {
+            self.chunk.reserve(n.max(self.cap));
+        }
     }
 
     /// Append body bytes by reference; large ones are written straight from `b`.
@@ -314,6 +370,7 @@ impl FrameWriter {
     }
 
     /// Write everything queued so far.
+    #[cfg(feature = "tokio")]
     pub async fn flush<W: AsyncWrite + Unpin>(&mut self, w: &mut W) -> io::Result<()> {
         if self.pieces.is_empty() {
             // Everything is in the chunk: write it in place, without
@@ -357,6 +414,49 @@ impl FrameWriter {
         // again and `reserve` reclaims it in place instead of allocating.
         self.chunk.reserve(self.cap);
         Ok(())
+    }
+
+    /// Everything queued, in order, for a caller that does its own writes:
+    /// the server hands these to the kernel. Nothing may be queued, and the
+    /// writer must not be dropped, until the write that reads them is done.
+    pub fn slices(&self) -> impl Iterator<Item = &[u8]> {
+        let chunk = (!self.chunk.is_empty()).then_some(&self.chunk[..]);
+        self.pieces.iter().map(|p| &p[..]).chain(chunk)
+    }
+
+    /// Drop the first `n` queued bytes, which a write has taken. Once
+    /// everything is written, the chunk is kept for the next writes (as
+    /// after [`flush`](Self::flush)).
+    pub fn advance(&mut self, mut n: usize) {
+        debug_assert!(n <= self.len);
+        self.len -= n;
+        if self.len == 0 {
+            self.pieces.clear();
+            self.chunk.clear();
+            // Every piece is dropped now, so the chunk's allocation is
+            // unique and `reserve` reclaims it in place.
+            if self.chunk.capacity() < self.cap {
+                self.chunk.reserve(self.cap);
+            }
+            return;
+        }
+        let done = self
+            .pieces
+            .iter()
+            .take_while(|p| {
+                let whole = n >= p.len();
+                if whole {
+                    n -= p.len();
+                }
+                whole
+            })
+            .count();
+        self.pieces.drain(..done);
+        match self.pieces.first_mut() {
+            Some(Piece::Own(b)) => b.advance(n),
+            Some(Piece::Shared(b)) => b.advance(n),
+            None => self.chunk.advance(n),
+        }
     }
 
     /// Drain queued output as one contiguous buffer (for tests and callers
@@ -432,6 +532,7 @@ pub fn tune_allocator() {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn roundtrip_through_duplex() {
         let (mut a, mut b) = tokio::io::duplex(1 << 20);
@@ -457,6 +558,7 @@ mod tests {
         assert_eq!(got[2], (3, Bytes::new()));
     }
 
+    #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn writer_reuses_its_buffer() {
         let (mut a, mut b) = tokio::io::duplex(1 << 20);
@@ -475,6 +577,7 @@ mod tests {
             .unwrap();
     }
 
+    #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn claimed_large_frame_reserves_incrementally() {
         let (mut a, mut b) = tokio::io::duplex(1 << 20);
@@ -592,6 +695,7 @@ mod tests {
         assert!(w.take().is_empty());
     }
 
+    #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn flush_reports_write_zero() {
         let mut w = FrameWriter::new();
@@ -600,6 +704,48 @@ mod tests {
         let mut full = io::Cursor::new(&mut [][..]);
         let err = w.flush(&mut full).await.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+    }
+
+    #[test]
+    fn split_frame_waits_for_the_whole_frame() {
+        let mut raw = encode_header(3, 4).to_vec();
+        raw.extend_from_slice(b"bodyNEXT");
+        for cut in 0..HEADER_LEN + 4 {
+            assert_eq!(split_frame(&raw[..cut], 4), Ok(None), "{cut}");
+        }
+        assert_eq!(split_frame(&raw, 4), Ok(Some((3, &b"body"[..]))));
+        assert_eq!(split_frame(&raw[..HEADER_LEN], 3), Err(FrameTooLarge(4)));
+    }
+
+    /// What `slices` hands out, `advance` takes back, piece by piece and
+    /// across piece boundaries, and the chunk is reused once all is gone.
+    #[test]
+    fn slices_and_advance_walk_the_queue() {
+        let mut w = FrameWriter::unallocated(256, 16);
+        assert_eq!(w.chunk.capacity(), 0, "nothing allocated before a write");
+        w.put_slice(b"ab");
+        assert!(w.chunk.capacity() >= 256);
+        w.put_bytes(Bytes::from(vec![7u8; 32]));
+        w.put_slice(b"cd");
+        let all = |w: &FrameWriter| w.slices().flatten().copied().collect::<Vec<u8>>();
+        let mut want = b"ab".to_vec();
+        want.extend_from_slice(&[7u8; 32]);
+        want.extend_from_slice(b"cd");
+        assert_eq!(all(&w), want);
+        for step in [1, 2, 30, 1] {
+            w.advance(step);
+            want.drain(..step);
+            assert_eq!(all(&w), want);
+            assert_eq!(w.len(), want.len());
+        }
+        w.advance(2);
+        assert!(w.is_empty());
+        let ptr = w.chunk.as_ptr();
+        w.put_slice(b"x");
+        assert_eq!(w.chunk.as_ptr(), ptr, "the chunk is reused");
+        w.advance(1);
+        w.release();
+        assert_eq!(w.chunk.capacity(), 0);
     }
 
     #[test]

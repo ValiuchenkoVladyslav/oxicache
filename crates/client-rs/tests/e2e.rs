@@ -6,14 +6,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use oxicache_client::{Batch, Client, Error, ServerName, Tls};
-use oxicache_server::{Cache, Options, Server};
+use oxicache_server::{Cache, Options, Running, Server};
 use oxicache_wire::Status;
 
-/// A server running on its own task; dropping it stops the accept loop
-/// and every connection it serves.
+/// A running server; dropping it stops the accept loop and every
+/// connection it serves.
 struct Served {
-    server: Arc<Server>,
-    task: tokio::task::JoinHandle<()>,
+    server: Running,
 }
 
 impl Served {
@@ -22,10 +21,8 @@ impl Served {
             NonZeroUsize::new(64 << 20).unwrap(),
             NonZeroUsize::new(4).unwrap(),
         ));
-        let server = Arc::new(Server::bind(addr, cache, opts).unwrap());
-        let s = server.clone();
-        let task = tokio::spawn(async move { s.run().await });
-        Self { server, task }
+        let server = Server::bind(addr, cache, opts).unwrap().start();
+        Self { server }
     }
 
     fn local_addr(&self) -> SocketAddr {
@@ -37,17 +34,12 @@ impl Served {
     }
 
     /// Stop and release the address: the listener is gone when this returns.
-    async fn stop(mut self) -> SocketAddr {
+    async fn stop(self) -> SocketAddr {
         let addr = self.local_addr();
-        self.task.abort();
-        let _ = (&mut self.task).await;
+        tokio::task::spawn_blocking(move || drop(self))
+            .await
+            .unwrap();
         addr
-    }
-}
-
-impl Drop for Served {
-    fn drop(&mut self) {
-        self.task.abort();
     }
 }
 
@@ -185,9 +177,9 @@ async fn token_auth() {
         NonZeroUsize::new(1).unwrap(),
     ));
     let opts = Options::new(b"s3cret".to_vec());
-    let server = Arc::new(Server::bind("127.0.0.1:0".parse().unwrap(), cache, opts).unwrap());
-    let s = server.clone();
-    tokio::spawn(async move { s.run().await });
+    let server = Server::bind("127.0.0.1:0".parse().unwrap(), cache, opts)
+        .unwrap()
+        .start();
     let addr = server.local_addr();
 
     // Wrong (or empty) token: no client comes out of `connect`.

@@ -22,17 +22,19 @@
 //! `Authorization: Bearer <token>`. HTTP/1.1 only, keep-alive on; there is
 //! no CORS handling.
 
-use std::future::Future;
 use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Instant;
 
 use bytes::Bytes;
+use oxicache_core::Cache;
 use oxicache_wire::io::FrameWriter;
 use oxicache_wire::{self as wire, Op, Status};
-use tokio::sync::watch;
-use tracing::debug;
 
-use crate::h1::{self, Head, Method, Response, Verdict};
-use crate::tcp::{self, AUTH_TIMEOUT, MAX_FRAME, Shared, Slot};
+use crate::error::Result;
+use crate::h1::{self, H1, Head, Method, Response, Verdict};
+use crate::tcp::{self, MAX_FRAME, Options, Shared, Slot};
+use crate::worker::Session;
 
 /// The HTTP protocol, for [`tcp::Front`].
 pub enum Http {}
@@ -40,57 +42,25 @@ pub enum Http {}
 pub type HttpServer = tcp::Front<Http>;
 
 impl HttpServer {
-    /// Accept connections on the current runtime until the task is dropped.
-    pub async fn run(&self) {
-        self.run_until(std::future::pending::<()>()).await;
-    }
-
-    /// Accept connections until `shutdown` resolves, then stop accepting,
-    /// tell open connections to finish their current request and close.
-    pub async fn run_until(&self, shutdown: impl Future<Output = ()>) {
-        self.serve_until("http", shutdown, |s, remote, shared, stop| {
-            serve_logged(s, remote, shared, stop.clone())
-        })
-        .await;
+    /// Bind `addr` serving `cache`; requests must carry `opts.token`.
+    pub fn bind(addr: SocketAddr, cache: Arc<Cache>, opts: Options) -> Result<Self> {
+        Self::bind_as(addr, cache, opts, "http", session)
     }
 }
 
-async fn serve_logged(
-    stream: tokio::net::TcpStream,
-    remote: SocketAddr,
-    shared: Slot,
-    stop: watch::Receiver<bool>,
-) {
-    debug!(%remote, "http connection open");
-    let _ = stream.set_nodelay(true);
-    // The same hard cap as AUTH on TCP, over the TLS handshake and the
-    // first request together: a peer that never authenticates does not get
-    // to sit on a slot.
-    let first = tokio::time::Instant::now() + AUTH_TIMEOUT;
-    let (api, idle) = (Api(&shared), shared.idle_timeout);
-    let res = match &shared.tls {
-        None => h1::serve(stream, &api, idle, first, stop).await,
-        Some(acceptor) => match tcp::by(Some(first), acceptor.accept(stream)).await {
-            // Drained: see `tcp::Drained`; a pipelining client otherwise
-            // gets one flush per TLS record.
-            Ok(Some(stream)) => h1::serve(tcp::Drained(stream), &api, idle, first, stop).await,
-            Ok(None) => {
-                debug!(%remote, "tls handshake timed out");
-                Ok(())
-            }
-            Err(e) => Err(e),
-        },
-    };
-    if let Err(e) = res {
-        debug!(%remote, error = %e, "http connection closed");
-    }
+/// The same hard cap as AUTH on TCP (`first`), over the TLS handshake and
+/// the first request together: a peer that never authenticates does not
+/// get to sit on a slot.
+fn session(slot: Slot, first: Instant) -> Box<dyn Session> {
+    let idle = slot.idle_timeout;
+    Box::new(H1::new(Api(slot), idle, first))
 }
 
 /// The HTTP API over [`h1`]: routing, authentication and the mapping
 /// between frame statuses and HTTP statuses.
-struct Api<'a>(&'a Shared);
+struct Api(Slot);
 
-impl h1::App for Api<'_> {
+impl h1::App for Api {
     fn head(&self, h: &Head<'_>) -> Verdict {
         let Shared {
             cache,
@@ -98,7 +68,7 @@ impl h1::App for Api<'_> {
             limit,
             metrics,
             ..
-        } = self.0;
+        } = &*self.0;
         let authorized = || {
             h.authorization
                 // The scheme is case-insensitive (RFC 9110, section 11.1).
@@ -189,8 +159,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::tcp::Options;
-    use oxicache_core::Cache;
+    use crate::tcp::Running;
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
     use tokio::net::TcpStream;
 
@@ -198,13 +167,15 @@ mod tests {
         Options::new(b"s3cret".to_vec())
     }
 
-    fn server() -> Arc<HttpServer> {
+    fn server() -> Running<Http> {
         server_with(opts())
     }
 
-    fn server_with(opts: Options) -> Arc<HttpServer> {
+    fn server_with(opts: Options) -> Running<Http> {
         let cache = Arc::new(Cache::for_tests(1 << 20, 1));
-        Arc::new(HttpServer::bind("127.0.0.1:0".parse().unwrap(), cache, opts).unwrap())
+        HttpServer::bind("127.0.0.1:0".parse().unwrap(), cache, opts)
+            .unwrap()
+            .start()
     }
 
     const AUTH: [(&str, &str); 1] = [("Authorization", "Bearer s3cret")];
@@ -255,11 +226,8 @@ mod tests {
         (status, body)
     }
 
-    async fn connect(s: &Arc<HttpServer>) -> TcpStream {
-        let addr = s.local_addr();
-        let srv = s.clone();
-        tokio::spawn(async move { srv.run().await });
-        TcpStream::connect(addr).await.unwrap()
+    async fn connect(s: &HttpServer) -> TcpStream {
+        TcpStream::connect(s.local_addr()).await.unwrap()
     }
 
     #[tokio::test]
@@ -299,9 +267,9 @@ mod tests {
     #[tokio::test]
     async fn set_ex_path_takes_a_ttl() {
         let cache = Arc::new(Cache::for_tests(1 << 20, 1));
-        let s = Arc::new(
-            HttpServer::bind("127.0.0.1:0".parse().unwrap(), cache.clone(), opts()).unwrap(),
-        );
+        let s = HttpServer::bind("127.0.0.1:0".parse().unwrap(), cache.clone(), opts())
+            .unwrap()
+            .start();
         let mut c = connect(&s).await;
         let set = wire::encode_set_ex(b"t", b"v", 60_000);
         let (st, body) = call(&mut c, "POST", "/setex", &AUTH, &set).await;
@@ -444,26 +412,43 @@ mod tests {
     #[tokio::test]
     async fn shutdown_closes_idle_keepalive_connections() {
         let s = server();
-        let addr = s.local_addr();
-        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-        let run = tokio::spawn(async move {
-            s.run_until(async {
-                let _ = rx.await;
-            })
-            .await;
-        });
-        let mut c = TcpStream::connect(addr).await.unwrap();
+        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
         assert_eq!(call(&mut c, "POST", "/ping", &AUTH, b"").await.0, 200);
-        tx.send(()).unwrap();
-        // Closed by the stop flag, well before the drain timeout would
-        // abort it.
+        let run = std::thread::spawn(move || s.shutdown());
+        // Closed by the stop, well before the drain timeout would abort it.
         let mut rest = Vec::new();
         tokio::time::timeout(Duration::from_secs(1), c.read_to_end(&mut rest))
             .await
             .expect("an idle keep-alive connection is closed by graceful shutdown")
             .unwrap();
         assert!(rest.is_empty());
-        run.await.unwrap();
+        drop(c);
+        run.join().unwrap();
+    }
+
+    /// A request in progress when the stop comes is answered, with
+    /// `connection: close`, and the connection closed.
+    #[tokio::test]
+    async fn shutdown_answers_the_request_in_progress() {
+        let s = server();
+        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
+        c.write_all(b"POST /ping HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer s3cret\r\nContent-Length: 2\r\n\r\nh")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let run = std::thread::spawn(move || s.shutdown());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        c.write_all(b"i").await.unwrap();
+        let mut rest = Vec::new();
+        tokio::time::timeout(Duration::from_secs(1), c.read_to_end(&mut rest))
+            .await
+            .expect("closed after the answer")
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&rest),
+            "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        );
+        run.join().unwrap();
     }
 
     /// No keep-alive without the token: `/health`, an unknown path, a
@@ -524,13 +509,12 @@ mod tests {
     async fn connection_limit_is_shared_with_the_tcp_front_end() {
         let opts = opts().max_connections(NonZeroUsize::new(1));
         let cache = Arc::new(Cache::for_tests(1 << 20, 1));
-        let t = Arc::new(
-            tcp::Server::bind("127.0.0.1:0".parse().unwrap(), cache.clone(), opts.clone()).unwrap(),
-        );
-        let h = Arc::new(HttpServer::bind("127.0.0.1:0".parse().unwrap(), cache, opts).unwrap());
-        let (ts, hs) = (t.clone(), h.clone());
-        tokio::spawn(async move { ts.run().await });
-        tokio::spawn(async move { hs.run().await });
+        let t = tcp::Server::bind("127.0.0.1:0".parse().unwrap(), cache.clone(), opts.clone())
+            .unwrap()
+            .start();
+        let h = HttpServer::bind("127.0.0.1:0".parse().unwrap(), cache, opts)
+            .unwrap()
+            .start();
         // One TCP connection uses up the whole budget...
         let mut over_tcp = TcpStream::connect(t.local_addr()).await.unwrap();
         over_tcp
@@ -565,8 +549,6 @@ mod tests {
         let s = server_with(opts().tls(Some(crate::tls::testing::server())));
         assert!(s.is_tls());
         let addr = s.local_addr();
-        let srv = s.clone();
-        tokio::spawn(async move { srv.run().await });
         let (connector, name) = crate::tls::testing::client();
         let tcp = TcpStream::connect(addr).await.unwrap();
         let mut c = connector.connect(name, tcp).await.unwrap();

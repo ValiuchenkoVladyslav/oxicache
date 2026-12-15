@@ -12,12 +12,12 @@ description = "In-memory cache server (TCP and HTTP front ends) with adaptive ev
 oxicache-core.workspace = true
 oxicache-wire.workspace = true
 bytes.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
 clap.workspace = true
 thiserror.workspace = true
 rustls.workspace = true
-tokio-rustls.workspace = true
 rustls-pki-types.workspace = true
+io-uring = "0.7"
+libc = "0.2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 subtle = "2.6"
@@ -27,4 +27,6 @@ itoa = "1"
 
 [dev-dependencies]
 oxicache-core = { workspace = true, features = ["test-util"] }
-tokio = { workspace = true, features = ["test-util"] }
+# Test clients only: the server itself runs no async runtime.
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time"] }
+tokio-rustls.workspace = true
