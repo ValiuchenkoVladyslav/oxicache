@@ -157,6 +157,21 @@ impl Drop for Mapping {
     }
 }
 
+/// One entry of a provided-buffer ring as the kernel lays it out (`struct
+/// io_uring_buf`). The `resv` field of the first entry is the ring's tail,
+/// which the kernel reads at any time: it is only ever stored to
+/// atomically, and the entries are written field by field through raw
+/// pointers, never through a reference that would cover it.
+#[repr(C)]
+struct RingBuf {
+    addr: u64,
+    len: u32,
+    bid: u16,
+    resv: u16,
+}
+
+const _: () = assert!(size_of::<RingBuf>() == size_of::<types::BufRingEntry>());
+
 /// A ring of provided buffers (`IORING_REGISTER_PBUF_RING`): the kernel
 /// picks one when data arrives for a multishot receive, so a connection
 /// waiting for input holds no buffer of its own. A buffer is the worker's
@@ -194,8 +209,7 @@ impl BufRing {
     pub fn new(ring: &Ring, group: u16, count: u16, size: usize, initial: u16) -> io::Result<Self> {
         assert!(count.is_power_of_two() && initial <= count);
         let page = 4096;
-        let entries_len =
-            (usize::from(count) * size_of::<types::BufRingEntry>()).next_multiple_of(page);
+        let entries_len = (usize::from(count) * size_of::<RingBuf>()).next_multiple_of(page);
         let entries = Mapping::new(entries_len)?;
         let bufs = Mapping::new(usize::from(count) * size)?;
         // SAFETY: `entries` is page aligned and holds `count` entries, and
@@ -258,29 +272,31 @@ impl BufRing {
         if self.queued >= self.target || self.free.is_empty() {
             return;
         }
-        let entries = self.entries.ptr.as_ptr().cast::<types::BufRingEntry>();
+        let entries = self.entries.ptr.as_ptr().cast::<RingBuf>();
         while self.queued < self.target
             && let Some(bid) = self.free.pop()
         {
-            // SAFETY: the slot at `tail` is one the kernel has consumed
-            // (there are as many slots as buffers, and at most `queued`
-            // of them are unconsumed), so writing it races nothing.
+            let addr = self.get(bid, 0).cast::<u8>() as u64;
+            // SAFETY: the slot at `tail` is in the mapping, and is one the
+            // kernel has consumed (there are as many slots as buffers, and
+            // at most `queued` of them are unconsumed), so writing it races
+            // nothing. Only its own fields are written, not the tail that
+            // shares the first slot.
             unsafe {
-                let e = &mut *entries.add(usize::from(self.tail & self.mask));
-                e.set_addr(self.get(bid, 0).cast::<u8>() as u64);
-                e.set_len(self.size as u32);
-                e.set_bid(bid);
+                let e = entries.add(usize::from(self.tail & self.mask));
+                (&raw mut (*e).addr).write(addr);
+                (&raw mut (*e).len).write(self.size as u32);
+                (&raw mut (*e).bid).write(bid);
             }
             self.tail = self.tail.wrapping_add(1);
             self.queued += 1;
         }
-        // SAFETY: `tail` points at the `resv` field of entry 0, a `u16` the
-        // kernel only reads.
+        // SAFETY: the tail is the aligned `u16` at `resv` of the first
+        // entry, which the kernel only reads and this is the only access
+        // to. Release: the entries are written before the kernel sees them.
         unsafe {
-            let tail = types::BufRingEntry::tail(entries).cast_mut();
-            // Release: the entries are written before the kernel sees them.
-            AtomicU16::from_ptr(tail).store(self.tail, Ordering::Release);
-        }
+            AtomicU16::from_ptr(&raw mut (*entries).resv).store(self.tail, Ordering::Release)
+        };
     }
 
     /// Unregister from `ring`. Call once no request that selects from this
