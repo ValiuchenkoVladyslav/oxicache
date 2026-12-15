@@ -266,7 +266,7 @@ impl Cache {
     /// [`set_ex`](Self::set_ex) would store it, the TTL counting from then.
     /// It counts towards no budget until it is stored.
     pub fn vacant(&self, key: &[u8], len: usize, ttl_ms: u64) -> Result<Vacant, TooLarge> {
-        shard::check_len(key, len, self.per_shard)?;
+        shard::check_fits(key, len, self.per_shard)?;
         let (_, hash) = self.locate(key);
         Ok(Vacant::new(key, len, hash, ttl_ms))
     }
@@ -304,7 +304,7 @@ impl Cache {
         let mut now = Now::new(self);
         let mut located: Vec<Write<'_, 'a>> = Vec::with_capacity(entries.size_hint().0);
         for (k, v, ttl) in entries {
-            shard::check_fits(k, v, self.per_shard)?;
+            shard::check_fits(k, v.len(), self.per_shard)?;
             let (shard, hash) = self.locate(k);
             shard.prefetch(hash, &guard);
             let deadline = if ttl == 0 {

@@ -392,16 +392,10 @@ impl std::fmt::Debug for Vacant {
     }
 }
 
-/// Whether an entry for `key`/`value` can ever be resident in a shard of
-/// `capacity` bytes.
+/// Whether an entry for `key` and a value of `len` bytes can ever be
+/// resident in a shard of `capacity` bytes.
 #[inline]
-pub fn check_fits(key: &[u8], value: &[u8], capacity: usize) -> Result<(), TooLarge> {
-    check_len(key, value.len(), capacity)
-}
-
-/// [`check_fits`] for a value of `len` bytes.
-#[inline]
-pub fn check_len(key: &[u8], len: usize, capacity: usize) -> Result<(), TooLarge> {
+pub fn check_fits(key: &[u8], len: usize, capacity: usize) -> Result<(), TooLarge> {
     let cost = cost_of(key.len(), len);
     if cost > capacity {
         return Err(TooLarge { cost, capacity });
@@ -2488,8 +2482,8 @@ mod tests {
 
     #[test]
     fn check_fits_rejects_oversized() {
-        assert!(check_fits(b"k", &[0; 100], 1000).is_ok());
-        assert!(check_fits(b"k", &[0; 5000], 1000).is_err());
+        assert!(check_fits(b"k", 100, 1000).is_ok());
+        assert!(check_fits(b"k", 5000, 1000).is_err());
     }
 
     #[test]
