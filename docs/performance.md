@@ -2080,15 +2080,16 @@ How a worker runs:
   as many bytes as complete it (the session reports the request's length). That buffer
   is freed as soon as it is empty.
 - **One send per drained burst.** A receive only marks its connection. Once the whole
-  batch of completions has been handled, each marked connection is driven once: one
-  `send` (or `sendmsg` over the answer queue's pieces) with everything that the batch's
-  receives answered. Before this, a connection whose burst arrived in several receives sent
-  after the first one, and the later receives of the burst were copied aside until that
-  send completed (4 KiB profile, runs a few minutes apart: 2.95–3.27 → 2.25–2.45 µs per request). One send is in
-  flight per connection. Input that arrives during a send is kept, and served after the
-  send completes, as the tokio server's flush-then-read did. Past 256 KiB of kept input the
-  receive is cancelled until the answers are out. The answer queue is allocated at the first
-  answer and freed after each complete flush, so an idle connection holds no buffer.
+  batch of completions has been handled, each marked connection is driven once: one `send`
+  (or `sendmsg` over the answer queue's pieces) with everything that the batch's receives
+  answered. Before this, a connection whose burst arrived in several receives sent after
+  the first one, and the later receives of the burst were copied aside until that send
+  completed (4 KiB profile, runs a few minutes apart: 2.95–3.27 → 2.25–2.45 µs per
+  request). One send is in flight per connection. Input that arrives during a send is
+  kept, and served after the send completes, as the tokio server's flush-then-read did.
+  Past 256 KiB of kept input the receive is cancelled until the answers are out. The
+  answer queue is allocated at the first answer and freed after each complete flush, so an
+  idle connection holds no buffer.
 - **Accept balancing.** Each listener has a blocking accept thread. It waits in `poll`,
   then takes a slot under the shared connection limit, then `accept`s, and hands the socket
   round-robin to a worker through a mailbox and an eventfd that a read on every ring
@@ -2109,13 +2110,14 @@ How a worker runs:
   255 KiB are encrypted a part at a time, the next once the last is sent. `close_notify`
   goes out before a lingering close.
 - **Close and shutdown.** Closing a connection cancels everything it has in flight
-  (`ASYNC_CANCEL` by fd, all). Its socket is closed and its slot under the limit given back
-  only when the last of those completions is reaped, so no buffer or fd is reused under an
-  operation. `Server::start` returns a `Running` handle. `shutdown()` stops accepting (a
-  `shutdown(2)` on the listener wakes its `poll`), tells the sessions (HTTP closes each
-  connection once it has no request in progress; framed connections keep being served),
-  waits up to the drain timeout, then aborts the rest. Dropping the handle aborts at once. `main` blocks SIGINT and SIGTERM
-  before any thread starts and waits for them with `sigwait`.
+  (`ASYNC_CANCEL` by fd, all). Its socket is closed and its slot under the limit given
+  back only when the last of those completions is reaped, so no buffer or fd is reused
+  under an operation. `Server::start` returns a `Running` handle. `shutdown()` stops
+  accepting (a `shutdown(2)` on the listener wakes its `poll`), tells the sessions (HTTP
+  closes each connection once it has no request in progress; framed connections keep being
+  served), waits up to the drain timeout, then aborts the rest. Dropping the handle aborts
+  at once. `main` blocks SIGINT and SIGTERM before any thread starts and waits for them
+  with `sigwait`.
 
 Behaviour is unchanged, with two exceptions. A framed connection's answers per burst are
 now capped at 1 MiB, as HTTP's already were (the rest of the burst is served after that
@@ -2180,10 +2182,10 @@ them, and the figures in parentheses and the single figures are medians.
   3), where the client's CPU per request also fell (16.4 → 15.1 µs, medians). 64 × 2,
   1 KiB and 4 KiB are within half a percent to 1.5 % in median, faster in 4–6 of 8–9 pairs.
 
-Review fixes, found with focused tests and a stress client (random pipelined framed traffic
-plain and over TLS, with random write splits, aborts and resets, slow readers of 4 MiB
-answers, pipelined HTTP with chunked bodies, shutdown under load, up to 2,000 clients at
-once; every answer checked):
+Found in review and fixed before the numbers below were taken, with focused tests and a
+stress client (random pipelined framed traffic plain and over TLS, with random write
+splits, aborts and resets, slow readers of 4 MiB answers, pipelined HTTP with chunked
+bodies, shutdown under load, up to 2,000 clients at once; every answer checked):
 
 - After a peer's `close_notify`, rustls's `read_tls` takes nothing and returns 0. Bytes
   after it in the same receive kept the worker looping forever. They are now dropped.
@@ -2201,28 +2203,24 @@ once; every answer checked):
   life: 40 idle TLS connections that had each read a 4 MiB value held 191 MiB (tokio:
   14 MiB). Past 64 KiB it is now freed once sent: 29 MiB, the rest is the allocator's own
   cache (`M_TOP_PAD`, `M_TRIM_THRESHOLD`).
-- A second review found that a TLS connection encrypted all of its queued answers at once.
-  A large GET is queued by reference to the cache entry, so each large answer to a TLS
-  peer became a private copy of the whole value until the peer had read it: 16 TLS peers
-  that each GET a 32 MiB value and do not read took the server to 665 MiB (tokio, whose
-  rustls buffer was bounded: 38 MiB). Answers are now encrypted at most 255 KiB at a
-  time: 45 MiB.
+- A TLS connection encrypted all of its queued answers at once. A large GET is queued by
+  reference to the cache entry, so each large answer to a TLS peer became a private copy
+  of the whole value until the peer had read it: 16 TLS peers that each GET a 32 MiB
+  value and do not read took the server to 665 MiB (tokio, whose rustls buffer was
+  bounded: 38 MiB). Answers are now encrypted at most 255 KiB at a time: 45 MiB.
 - Refilling the provided-buffer ring wrote each entry through a `&mut` to it, the first
   entry included, whose spare field is the ring's tail that the kernel reads at any time.
   Entries are now written field by field through raw pointers, and the tail only with an
   atomic release store.
 
-Re-measured after the second review, same setup, three rounds (eight for 4 KiB), tokio →
-io_uring: 10,000 idle connections 139.4–139.6 → 10.8–11.0 MiB; 8 × 1 117–137k → 133–144k
-req/s at 7.67–9.10 → 7.07–7.63 µs CPU/req; 64 × 1 205–209k → 200–227k at 6.72–6.94 →
-5.99–6.41 µs (peak 24.1–25.1 → 20.1–20.7 MiB); 8 × 16 659–727k → 671–726k at 0.93–1.04 →
-0.89–0.95 µs; 64 × 2 294–335k → 306–350k at 4.06–4.22 → 3.64–3.84 µs (peak 27.4–27.7 →
-22.6–24.7 MiB); 4 KiB 90 % writes 328–502k (432k) → 357–491k (417k) at 2.57 → 2.48 µs in
-median, generator-bound as before; TLS 8 × 16 615–656k → 606–673k at 1.14–1.25 →
-1.03–1.13 µs.
-
-Re-measured after the fixes, three rounds each, same setup: 10,000 idle connections
-139.4–139.6 → 11.0–11.3 MiB; 64 × 1 191–220k → 197–210k req/s at 7.13–7.34 → 6.34–6.50 µs
-CPU/req (peak 25.3–25.5 → 20.5–20.7 MiB); 8 × 16 639–686k → 659–673k req/s at
-1.03–1.11 → 0.93–1.02 µs; TLS 8 × 16 646–674k → 629–695k req/s at 1.09–1.18 → 1.00–1.09
-µs. 2,000 idle TLS connections: 44.1–44.2 → 20.3–20.4 MiB.
+Re-measured once these fixes were in (and after a pass that simplified the worker without
+changing what it does), same setup, three rounds (eight for 4 KiB), tokio → io_uring, medians
+in parentheses: 10,000 idle connections 139.5–139.6 → 11.0–11.4 MiB, and 2,000 idle TLS
+connections 44.1–44.2 → 20.3–20.4 MiB; 8 × 1 123–136k (127k) → 126–132k (129k) req/s at
+8.07 → 7.81 µs CPU/req; 64 × 1 191–205k (195k) → 190–218k (206k) at 7.28 → 6.76 µs (peak
+25.1–25.8 → 20.5–20.6 MiB); 8 × 16 631–678k (669k) → 614–669k (654k) at 1.03 → 0.99 µs;
+4 KiB 90 % writes 354–453k (371k) → 353–460k (427k) at 2.64 → 2.49 µs; TLS 8 × 16 542–626k
+(559k) → 603–702k (622k) at 1.24 → 1.12 µs. Server CPU per request stays lower in every
+profile. The req/s figures are the generator's: 4 KiB runs of either build land near 360k
+or near 450k req/s, with the client at about 4.5 or 3.8 µs of CPU per request, and one
+binary benchmarked against itself in ten alternating rounds came out 3.5 % apart in median.
