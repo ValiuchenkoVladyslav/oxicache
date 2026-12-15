@@ -613,6 +613,15 @@ impl FramedConn {
             auth_deadline: first,
         })
     }
+
+    /// The fixed AUTH deadline, then `now` plus the idle timeout.
+    fn deadline(&self, now: Instant) -> Option<Instant> {
+        if self.authed {
+            self.slot.idle_timeout.and_then(|d| now.checked_add(d))
+        } else {
+            Some(self.auth_deadline)
+        }
+    }
 }
 
 impl Session for FramedConn {
@@ -668,11 +677,7 @@ impl Session for FramedConn {
     /// `idle` window, not finish a request. An idle timeout too large to
     /// add to the clock is none.
     fn read_deadline(&mut self, now: Instant) -> Option<Instant> {
-        if self.authed {
-            self.slot.idle_timeout.and_then(|d| now.checked_add(d))
-        } else {
-            Some(self.auth_deadline)
-        }
+        self.deadline(now)
     }
 
     /// The flush is under the same clock: a peer that stops reading would
@@ -680,11 +685,7 @@ impl Session for FramedConn {
     /// closing is bounded too, without an idle timeout by the AUTH one: the
     /// connection is going either way.
     fn flush_deadline(&self, now: Instant, closing: bool) -> Option<Instant> {
-        let d = if self.authed {
-            self.slot.idle_timeout.and_then(|d| now.checked_add(d))
-        } else {
-            Some(self.auth_deadline)
-        };
+        let d = self.deadline(now);
         if closing {
             d.or_else(|| now.checked_add(AUTH_TIMEOUT))
         } else {

@@ -3,7 +3,6 @@
 //! servers in-process. Not a public API: it is not published, and nothing
 //! here is kept stable for outside users. To embed the cache in an
 //! application, depend on `oxicache-core`.
-
 //!
 //! Linux only: connections are served on io_uring event loops, one thread
 //! per CPU.

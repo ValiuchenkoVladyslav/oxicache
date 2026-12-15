@@ -274,8 +274,7 @@ enum Parsed {
 fn parse_head<A: App>(buf: &mut &[u8], app: &A) -> Parsed {
     let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
     let mut req = httparse::Request::new(&mut headers);
-    let input: &[u8] = buf;
-    let parsed = req.parse(input);
+    let parsed = req.parse(buf);
     // Refusals of a HEAD request go without their body too.
     let head = req.method == Some("HEAD");
     let refuse = |res| Parsed::Answer(res, head);
