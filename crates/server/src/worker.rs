@@ -51,6 +51,8 @@ use crate::uring::{BufRing, Ring};
 const RECV_BUFS: u16 = 128;
 const RECV_BUF: usize = 32 << 10;
 const RECV_QUEUED: u16 = 16;
+/// How often idle provided buffers are given back (see [`BufRing::trim`]).
+const TRIM_EVERY: Duration = Duration::from_secs(1);
 /// Input kept while answers are being written is capped here: past it the
 /// receive is cancelled until the answers are out, so a peer that sends
 /// without reading is held back by TCP, not by our memory.
@@ -585,6 +587,11 @@ struct Worker {
     /// total capacity.
     tls_pool: Vec<Vec<u8>>,
     tls_pooled: usize,
+    /// A receive found the ring empty in this batch of completions.
+    starved: bool,
+    /// When the buffer ring is next trimmed; `None` while there is
+    /// nothing to trim.
+    trim_at: Option<Instant>,
 }
 
 impl Worker {
@@ -604,6 +611,8 @@ impl Worker {
             dirty: Vec::new(),
             tls_pool: Vec::new(),
             tls_pooled: 0,
+            starved: false,
+            trim_at: None,
         })
     }
 
@@ -614,7 +623,11 @@ impl Worker {
             let wait = self
                 .timers
                 .peek()
-                .map(|Reverse((t, ..))| t.saturating_duration_since(self.now));
+                .map(|Reverse((t, ..))| *t)
+                .into_iter()
+                .chain(self.trim_at)
+                .min()
+                .map(|t| t.saturating_duration_since(self.now));
             self.bufs.refill();
             if let Err(e) = self.ring.submit_and_wait(wait) {
                 panic!("io_uring_enter: {e}");
@@ -625,9 +638,18 @@ impl Worker {
             for c in cqes.drain(..) {
                 self.complete(c, &guard);
             }
+            // More buffers queued only if the receives that found none were
+            // competing with many others for them: one connection sending a
+            // lot would take any number, and make them all resident.
+            if std::mem::take(&mut self.starved)
+                && self.dirty.len() * 2 >= usize::from(self.bufs.target())
+            {
+                self.bufs.starved();
+            }
             self.drive_dirty(&guard);
             drop(guard);
             self.expire();
+            self.trim();
         }
         if let Err(e) = self.bufs.unregister(&self.ring) {
             debug!(error = %e, "unregistering the buffer ring");
@@ -820,7 +842,7 @@ impl Worker {
                 self.bufs.recycle(bid);
             }
             0 => c.eof = true,
-            e if e == -libc::ENOBUFS => self.bufs.starved(),
+            e if e == -libc::ENOBUFS => self.starved = true,
             e if e == -libc::ECANCELED => {}
             e => {
                 debug!(error = %io::Error::from_raw_os_error(-e), "receive failed");
@@ -1192,6 +1214,19 @@ impl Worker {
                 Some(Reverse((c.as_ref()?.timer?, i as u32, *generation)))
             })
             .collect();
+    }
+
+    /// Trim the buffer ring every [`TRIM_EVERY`] while it has anything to
+    /// give back.
+    fn trim(&mut self) {
+        match self.trim_at {
+            Some(t) if t <= self.now => {
+                self.bufs.trim();
+                self.trim_at = self.bufs.busy().then(|| self.now + TRIM_EVERY);
+            }
+            None if self.bufs.busy() => self.trim_at = Some(self.now + TRIM_EVERY),
+            _ => {}
+        }
     }
 
     /// Close every connection whose deadline has passed.

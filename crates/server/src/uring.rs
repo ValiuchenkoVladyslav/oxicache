@@ -160,7 +160,9 @@ const _: () = assert!(size_of::<RingBuf>() == size_of::<types::BufRingEntry>());
 /// the ring holds only [`target`](Self::starved) of them, refilled from a
 /// stack of free ones before each wait: the same few, recently used (and
 /// still cached) buffers go round, and the rest are never touched unless
-/// a burst needs them.
+/// a burst needs them. After a burst, [`trim`](Self::trim) gives the
+/// memory of buffers that have not been used for a while back to the
+/// kernel, and lets the number queued shrink again.
 pub(crate) struct BufRing {
     /// `count` ring entries; the shared tail is in the first one.
     entries: Mapping,
@@ -175,8 +177,25 @@ pub(crate) struct BufRing {
     free: Vec<u16>,
     /// Buffers in the ring that the kernel has not taken yet.
     queued: u16,
-    /// How many to keep queued.
+    /// How many to keep queued, and how many at least.
     target: u16,
+    initial: u16,
+    /// Per buffer: whether its pages may be resident, and whether it was
+    /// taken since the last `trim`.
+    heat: Vec<Heat>,
+    /// A buffer was taken, and `target` grew, since the last `trim`.
+    taken: bool,
+    grew: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Heat {
+    /// Never written, or given back with `MADV_DONTNEED`.
+    Cold,
+    /// Written, and taken since the last trim.
+    Hot,
+    /// Written, but not taken since the last trim.
+    Warm,
 }
 
 impl BufRing {
@@ -208,6 +227,10 @@ impl BufRing {
             free: (0..count).rev().collect(),
             queued: 0,
             target: initial,
+            initial,
+            heat: vec![Heat::Cold; usize::from(count)],
+            taken: false,
+            grew: false,
         };
         r.refill();
         Ok(r)
@@ -222,6 +245,8 @@ impl BufRing {
     /// [`recycle`](Self::recycle)`(bid)`.
     pub fn take(&mut self, bid: u16, len: usize) -> *const [u8] {
         self.queued -= 1;
+        self.heat[usize::from(bid)] = Heat::Hot;
+        self.taken = true;
         self.get(bid, len)
     }
 
@@ -237,9 +262,62 @@ impl BufRing {
         self.free.push(bid);
     }
 
-    /// A receive found the ring empty: keep more queued from now on.
+    /// Receives found the ring empty: keep more queued from now on.
     pub fn starved(&mut self) {
         self.target = (self.target * 2).min(self.mask + 1);
+        self.grew = true;
+    }
+
+    /// How many buffers are kept queued.
+    pub fn target(&self) -> u16 {
+        self.target
+    }
+
+    /// Call every second or so while [`busy`](Self::busy): give back the
+    /// pages of free buffers not taken since the last call, and halve the
+    /// number queued if that has not had to grow since.
+    pub fn trim(&mut self) {
+        let mut cold: Vec<u16> = self
+            .free
+            .iter()
+            .copied()
+            .filter(|&bid| self.heat[usize::from(bid)] == Heat::Warm)
+            .collect();
+        cold.sort_unstable();
+        for run in cold.chunk_by(|a, b| a + 1 == *b) {
+            let start = self.get(run[0], 0).cast::<u8>().cast_mut();
+            // SAFETY: whole buffers inside the mapping, all on the free
+            // stack: not in the ring for the kernel to write, and not lent
+            // out by `take`. Their contents are not needed; the next write
+            // faults in zeroed pages.
+            let r =
+                unsafe { libc::madvise(start.cast(), run.len() * self.size, libc::MADV_DONTNEED) };
+            if r == 0 {
+                for &bid in run {
+                    self.heat[usize::from(bid)] = Heat::Cold;
+                }
+            }
+        }
+        for h in &mut self.heat {
+            if *h == Heat::Hot {
+                *h = Heat::Warm;
+            }
+        }
+        if !std::mem::take(&mut self.grew) {
+            self.target = (self.target / 2).max(self.initial);
+        }
+        self.taken = false;
+    }
+
+    /// Whether a [`trim`](Self::trim) would still have something to do.
+    pub fn busy(&self) -> bool {
+        self.taken
+            || self.grew
+            || self.target > self.initial
+            || self
+                .free
+                .iter()
+                .any(|&bid| self.heat[usize::from(bid)] != Heat::Cold)
     }
 
     /// Queue free buffers until [`target`](Self::starved) are; call before
@@ -279,5 +357,47 @@ impl BufRing {
     /// group is in flight; the memory is unmapped when `self` drops.
     pub fn unregister(&self, ring: &Ring) -> io::Result<()> {
         ring.ring.submitter().unregister_buf_ring(self.group)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Buffers taken in a burst stay resident through one trim and are
+    /// given back by the next, if nothing took them in between; the
+    /// number queued shrinks back too.
+    #[test]
+    fn trim_gives_back_buffers_left_unused() {
+        let ring = Ring::new().unwrap();
+        let mut bufs = BufRing::new(&ring, 0, 8, 4096, 2).unwrap();
+        assert!(!bufs.busy());
+        bufs.starved();
+        // As the kernel would: fill the two queued buffers, which are then
+        // read and recycled.
+        for bid in [0, 1] {
+            let p = bufs.take(bid, 4096).cast::<u8>().cast_mut();
+            // SAFETY: the buffer is ours between `take` and `recycle`.
+            unsafe { p.write_bytes(0xaa, 4096) };
+            bufs.recycle(bid);
+        }
+        assert_eq!(bufs.target(), 4);
+        bufs.trim();
+        assert_eq!(bufs.target(), 4, "it grew since the last trim");
+        assert!(bufs.busy());
+        // SAFETY: as above; read back, nothing written.
+        assert_eq!(
+            unsafe { (*bufs.get(0, 1))[0] },
+            0xaa,
+            "taken since the last trim"
+        );
+        bufs.trim();
+        assert_eq!(bufs.target(), 2);
+        for bid in [0, 1] {
+            // SAFETY: as above.
+            assert_eq!(unsafe { (*bufs.get(bid, 4096)).iter().max() }, Some(&0));
+        }
+        assert!(!bufs.busy());
+        bufs.unregister(&ring).unwrap();
     }
 }
