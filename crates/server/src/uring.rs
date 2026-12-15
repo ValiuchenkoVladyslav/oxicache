@@ -179,7 +179,7 @@ enum Repr {
 }
 
 /// The size past which an input buffer is a mapping of its own.
-pub(crate) const INPUT_MAP_MIN: usize = 4 << 20;
+const INPUT_MAP_MIN: usize = 4 << 20;
 
 impl Default for InputBuf {
     fn default() -> Self {

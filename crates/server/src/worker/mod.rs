@@ -51,7 +51,7 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::io::{self, BufRead};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -126,7 +126,7 @@ const TIMER_SLACK: usize = if cfg!(test) { 0 } else { 1024 };
 /// `LINGER_READ`, so a client still sending a body it was refused gets the
 /// response rather than a reset.
 pub(crate) const LINGER: Duration = Duration::from_secs(5);
-pub(crate) const LINGER_READ: Duration = Duration::from_secs(1);
+const LINGER_READ: Duration = Duration::from_secs(1);
 
 /// Which listener a connection came from, so a stop or an abort reaches
 /// only its connections.
@@ -1220,8 +1220,8 @@ impl Worker {
         c.state = State::Dead;
         c.deadline = None;
         if c.recv != Recv::Off || c.sending || c.watch {
-            let fd: RawFd = c.fd.as_raw_fd();
-            let sqe = opcode::AsyncCancel2::new(types::CancelBuilder::fd(types::Fd(fd)).all())
+            let fd = types::Fd(c.fd.as_raw_fd());
+            let sqe = opcode::AsyncCancel2::new(types::CancelBuilder::fd(fd).all())
                 .build()
                 .user_data(user_data(CANCEL, c.idx, c.generation));
             // SAFETY: names no buffer.
