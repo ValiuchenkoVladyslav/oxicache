@@ -35,7 +35,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::{Buf, BytesMut};
-use io_uring::{cqueue, opcode, types};
+use io_uring::{cqueue, opcode, squeue, types};
 use oxicache_core::epoch::{self, Guard};
 use oxicache_wire::io::{FrameWriter, MAX_IOV};
 use tracing::debug;
@@ -393,6 +393,37 @@ impl Io {
         false
     }
 
+    /// Encrypt up to [`TLS_CHUNK`] of the queued answers into `buf`, with
+    /// whatever else rustls has to send (handshake, alert, `close_notify`).
+    fn encrypt(&mut self, tls: &mut rustls::ServerConnection, buf: &mut Vec<u8>) {
+        if !self.out.is_empty() {
+            // Without a buffer limit rustls takes all of the part, unless the
+            // connection failed (a bad record in the input these answer):
+            // then it takes nothing more, the answers are dropped, and only
+            // its alert goes out before the close.
+            let mut w = tls.writer();
+            let mut taken = 0;
+            for s in self.out.slices() {
+                let s = &s[..s.len().min(TLS_CHUNK - taken)];
+                if w.write_all(s).is_err() {
+                    debug_assert!(self.closing.is_some());
+                    taken = self.out.len();
+                    break;
+                }
+                taken += s.len();
+                if taken == TLS_CHUNK {
+                    break;
+                }
+            }
+            self.out.advance(taken);
+        }
+        while tls.wants_write() {
+            tls.write_tls(buf).expect("writes into a Vec");
+        }
+        #[cfg(test)]
+        TLS_OUT_PEAK.fetch_max(buf.capacity(), Ordering::Relaxed);
+    }
+
     /// Append `data` to `acc`.
     fn keep(&mut self, data: &[u8]) {
         if data.is_empty() {
@@ -592,6 +623,19 @@ impl Worker {
             }
         }
         self.settle(conn);
+    }
+
+    /// Queue `sqe` for `c`; it counts as in flight, and `c` is not freed,
+    /// until [`done`](Self::done) is called for its last completion.
+    ///
+    /// # Safety
+    ///
+    /// As for [`Ring::push`].
+    unsafe fn push(&mut self, c: &mut Conn, sqe: &squeue::Entry) {
+        // SAFETY: forwarded to the caller.
+        unsafe { self.ring.push(sqe) };
+        c.ops += 1;
+        self.inflight += 1;
     }
 
     /// One of `c`'s requests has posted its last completion.
@@ -879,20 +923,16 @@ impl Worker {
                 // SAFETY: the buffers are the ring's, which outlives every
                 // request (`run` unregisters it only when nothing is in
                 // flight); the fd is closed only once `ops` is zero.
-                unsafe { self.ring.push(&sqe) };
+                unsafe { self.push(c, &sqe) };
                 c.recv = Recv::On;
-                c.ops += 1;
-                self.inflight += 1;
             }
             (false, Recv::On) => {
                 let sqe = opcode::AsyncCancel::new(user_data(RECV, c.idx, c.generation))
                     .build()
                     .user_data(user_data(CANCEL, c.idx, c.generation));
                 // SAFETY: names no buffer.
-                unsafe { self.ring.push(&sqe) };
+                unsafe { self.push(c, &sqe) };
                 c.recv = Recv::Cancelling;
-                c.ops += 1;
-                self.inflight += 1;
             }
             _ => {}
         }
@@ -910,18 +950,10 @@ impl Worker {
             return;
         }
         if let Some(linger) = c.io.closing {
-            return if linger {
-                self.linger(c)
-            } else {
-                self.close(c)
-            };
+            return self.end(c, linger);
         }
         if c.eof {
-            return if c.io.session.lingers() {
-                self.linger(c)
-            } else {
-                self.close(c)
-            };
+            return self.end(c, c.io.session.lingers());
         }
         if c.io.acc.is_empty() && c.io.session.idle_close() {
             return self.linger(c);
@@ -936,43 +968,18 @@ impl Worker {
     /// in flight.
     fn send(&mut self, c: &mut Conn) -> bool {
         debug_assert!(!c.sending);
-        let ud = user_data(SEND, c.idx, c.generation);
         let fd = types::Fd(c.fd.as_raw_fd());
         let sqe = if let Some(tls) = &mut c.tls {
             if c.tls_out.is_empty() {
-                if !c.io.out.is_empty() {
-                    // Up to `TLS_CHUNK` of the answers; without a buffer
-                    // limit rustls takes all of that, unless the connection
-                    // failed (a bad record in the input these answer): then
-                    // it takes nothing more, the answers are dropped, and
-                    // only its alert goes out before the close.
-                    let mut w = tls.writer();
-                    let mut taken = 0;
-                    for s in c.io.out.slices() {
-                        let s = &s[..s.len().min(TLS_CHUNK - taken)];
-                        if w.write_all(s).is_err() {
-                            debug_assert!(c.io.closing.is_some());
-                            taken = c.io.out.len();
-                            break;
-                        }
-                        taken += s.len();
-                        if taken == TLS_CHUNK {
-                            break;
-                        }
-                    }
-                    c.io.out.advance(taken);
-                }
-                while tls.wants_write() {
-                    tls.write_tls(&mut c.tls_out).expect("writes into a Vec");
-                }
-                #[cfg(test)]
-                TLS_OUT_PEAK.fetch_max(c.tls_out.capacity(), Ordering::Relaxed);
+                c.io.encrypt(tls, &mut c.tls_out);
                 if c.tls_out.is_empty() {
                     return false;
                 }
             }
             let rest = &c.tls_out[c.tls_sent..];
             opcode::Send::new(fd, rest.as_ptr(), rest.len() as u32)
+                .flags(libc::MSG_NOSIGNAL)
+                .build()
         } else {
             if c.io.out.is_empty() {
                 return false;
@@ -985,33 +992,34 @@ impl Worker {
                 }));
             if let [one] = c.iov[..] {
                 opcode::Send::new(fd, one.iov_base.cast(), one.iov_len as u32)
+                    .flags(libc::MSG_NOSIGNAL)
+                    .build()
             } else {
                 c.msg.msg_iov = c.iov.as_mut_ptr();
                 c.msg.msg_iovlen = c.iov.len();
-                return self.push_send(
-                    c,
-                    opcode::SendMsg::new(fd, &raw const c.msg)
-                        .flags(libc::MSG_NOSIGNAL as u32)
-                        .build()
-                        .user_data(ud),
-                );
+                opcode::SendMsg::new(fd, &raw const c.msg)
+                    .flags(libc::MSG_NOSIGNAL as u32)
+                    .build()
             }
         };
-        self.push_send(c, sqe.flags(libc::MSG_NOSIGNAL).build().user_data(ud))
-    }
-
-    fn push_send(&mut self, c: &mut Conn, sqe: io_uring::squeue::Entry) -> bool {
         // SAFETY: the send reads `tls_out`, or `out`'s pieces through
         // `iov` and `msg`, all owned by the boxed connection, which is
         // neither freed nor written to (`sending` holds back everything that
         // would) until the send's completion is reaped.
-        unsafe { self.ring.push(&sqe) };
+        unsafe { self.push(c, &sqe.user_data(user_data(SEND, c.idx, c.generation))) };
         c.sending = true;
         // Input that arrives meanwhile is kept, and served once this is out.
         c.io.hold = true;
-        c.ops += 1;
-        self.inflight += 1;
         true
+    }
+
+    /// Close `c` once its last answers are out: lingering, or at once.
+    fn end(&mut self, c: &mut Conn, linger: bool) {
+        if linger {
+            self.linger(c)
+        } else {
+            self.close(c)
+        }
     }
 
     /// Lingering close: `close_notify` first under TLS, then shut the
@@ -1054,9 +1062,7 @@ impl Worker {
                 .build()
                 .user_data(user_data(CANCEL, c.idx, c.generation));
             // SAFETY: names no buffer.
-            unsafe { self.ring.push(&sqe) };
-            c.ops += 1;
-            self.inflight += 1;
+            unsafe { self.push(c, &sqe) };
         }
     }
 
