@@ -1486,6 +1486,32 @@ mod tests {
         );
     }
 
+    /// Connections that come and go leave stale entries in a worker's
+    /// timer heap until it is rebuilt; a connection whose deadline was set
+    /// as the heap was rebuilt must still be cut at it.
+    #[tokio::test]
+    async fn deadlines_survive_a_timer_rebuild() {
+        let cap = Duration::from_millis(500);
+        let s = server_with(opts().idle_timeout(None).auth_timeout(cap));
+        let mut kept = Vec::new();
+        for _ in 0..3 {
+            for _ in 0..8 {
+                drop(TcpStream::connect(s.local_addr()).await.unwrap());
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            for _ in 0..4 {
+                kept.push(TcpStream::connect(s.local_addr()).await.unwrap());
+            }
+        }
+        for mut c in kept {
+            let mut rest = Vec::new();
+            tokio::time::timeout(cap * 4, c.read_to_end(&mut rest))
+                .await
+                .expect("closed at the AUTH deadline")
+                .unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn idle_connection_is_closed_after_the_timeout() {
         let s = server_with(opts().idle_timeout(Some(Duration::from_millis(200))));

@@ -56,6 +56,9 @@ const MAX_HELD_INPUT: usize = 256 << 10;
 /// A connection's input buffer grown past this by a large request is
 /// replaced once that request is served.
 const MAX_KEPT: usize = 1 << 20;
+/// Timer heap entries kept past two per live connection before the heap
+/// is rebuilt; small in tests, so they rebuild it often.
+const TIMER_SLACK: usize = if cfg!(test) { 0 } else { 1024 };
 /// Lingering close (HTTP): after the last response, input is read and
 /// dropped for up to this long, and until a read waits longer than
 /// `LINGER_READ`, so a client still sending a body it was refused gets the
@@ -1022,16 +1025,19 @@ impl Worker {
         if let Some(d) = c.deadline
             && c.timer.is_none_or(|t| d < t)
         {
-            c.timer = Some(d);
-            self.timers.push(Reverse((d, c.idx, c.generation)));
             // Entries of closed connections and superseded ones stay until
-            // they come up; rebuild once they outnumber the live ones.
-            if self.timers.len() > 2 * self.conns.live + 1024 {
+            // they come up; rebuild once they outnumber the live ones. Before
+            // the push: `c` is out of its slot, so a rebuild leaves it out.
+            if self.timers.len() >= 2 * self.conns.live + TIMER_SLACK {
                 self.rebuild_timers();
             }
+            c.timer = Some(d);
+            self.timers.push(Reverse((d, c.idx, c.generation)));
         }
     }
 
+    /// One entry per connection in its slot that has a timer. Not the one
+    /// being handled, which is out of its slot: its caller pushes it again.
     fn rebuild_timers(&mut self) {
         self.timers = self
             .conns
