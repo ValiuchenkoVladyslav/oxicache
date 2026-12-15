@@ -64,9 +64,9 @@ fn parse_size(s: &str) -> Result<NonZeroUsize> {
     NonZeroUsize::new(n).ok_or_else(|| "the capacity must not be zero".into())
 }
 
-/// Each listener accepts on a thread of its own; the connections are
-/// served on the worker threads `Options` starts, one per CPU. The main
-/// thread waits for a signal, then shuts both listeners down.
+/// The listeners are served, and their connections accepted and served,
+/// on the worker threads `Options` starts, one per CPU. The main thread
+/// waits for a signal, then shuts both listeners down.
 fn main() -> Result<()> {
     // Before any thread starts, so every thread inherits the mask and the
     // signals stay pending for `sigwait` here.

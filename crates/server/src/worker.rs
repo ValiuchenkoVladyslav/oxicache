@@ -2,7 +2,9 @@
 //! io_uring of its own and an event loop over it. A connection is handed to
 //! one worker when it is accepted and stays there, so serving a request
 //! never wakes a second thread or moves the connection's state between
-//! cores.
+//! cores. Listeners are served on the workers too, each on one of them,
+//! which accepts its connections and deals them out to all the workers in
+//! turn: there is no accept thread.
 //!
 //! What a worker does for every connection, whatever the protocol:
 //! - Input comes from one multishot receive per connection, into buffers
@@ -34,15 +36,16 @@ use std::collections::BinaryHeap;
 use std::io::{self, BufRead, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use bytes::{Buf, BytesMut};
 use io_uring::{cqueue, opcode, squeue, types};
 use oxicache_core::epoch::{self, Guard};
 use oxicache_wire::io::{FrameWriter, MAX_IOV};
-use tracing::debug;
+use tracing::{debug, warn};
 
+use crate::tcp::{Acceptor, Permit};
 use crate::uring::{BufRing, Ring};
 
 /// Provided buffers per worker, and their size: a receive takes one buffer
@@ -92,6 +95,11 @@ pub(crate) static TLS_OUT_PEAK: AtomicUsize = AtomicUsize::new(0);
 /// Timer heap entries kept past two per live connection before the heap
 /// is rebuilt; small in tests, so they rebuild it often.
 const TIMER_SLACK: usize = if cfg!(test) { 0 } else { 1024 };
+/// Connections a listener accepts in a row before its poll is armed again,
+/// so a flood of them does not hold up the worker's other connections.
+const ACCEPT_BATCH: usize = 64;
+/// Pause after a failed `accept`, so fd exhaustion does not spin the loop.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 /// Lingering close (HTTP): after the last response, input is read and
 /// dropped for up to this long, and until a read waits longer than
 /// `LINGER_READ`, so a client still sending a body it was refused gets the
@@ -173,6 +181,14 @@ pub(crate) struct NewConn {
 
 enum Cmd {
     Conn(NewConn),
+    /// Accept the connections of this listener.
+    Listen(Acceptor),
+    /// Stop accepting for this front end; the sender hears once its
+    /// listener is no longer used.
+    Unlisten(FrontId, mpsc::Sender<()>),
+    /// A slot under the connection limit, for this front end's listener,
+    /// which was waiting for one.
+    Admitted(FrontId, Permit),
     Stop(FrontId),
     Abort(FrontId),
     Exit,
@@ -216,17 +232,45 @@ impl Mailbox {
     }
 }
 
+/// Wakes a listener waiting for a slot under the connection limit (see
+/// [`ConnLimit`](crate::ConnLimit)) by handing it one.
+pub(crate) struct Waker {
+    mailbox: Arc<Mailbox>,
+    front: FrontId,
+}
+
+impl Waker {
+    pub fn front(&self) -> FrontId {
+        self.front
+    }
+
+    pub fn admit(self, permit: Permit) {
+        self.mailbox.send(Cmd::Admitted(self.front, permit));
+    }
+}
+
+impl std::fmt::Debug for Waker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Waker").field("front", &self.front).finish()
+    }
+}
+
 /// The worker threads, shared by every front end bound from one
 /// [`Options`](crate::Options). Dropping the last clone ends the threads.
 #[derive(Clone)]
 pub(crate) struct Workers(Arc<Pool>);
 
 struct Pool {
-    mailboxes: Box<[Arc<Mailbox>]>,
-    next: AtomicUsize,
+    peers: Arc<Peers>,
     /// Why a worker could not start (no io_uring, say), reported by the
     /// first `bind`.
     error: Option<(io::ErrorKind, String)>,
+}
+
+/// Every worker's mailbox, for dealing out accepted connections in turn.
+struct Peers {
+    mailboxes: Box<[Arc<Mailbox>]>,
+    next: AtomicUsize,
 }
 
 impl Workers {
@@ -246,37 +290,35 @@ impl Workers {
 
     fn spawn(recv_buf: usize) -> Self {
         let threads = std::thread::available_parallelism().map_or(1, usize::from);
-        let (tx, rx) = std::sync::mpsc::channel();
-        let mailboxes: Box<[_]> = (0..threads)
-            .map(|i| {
-                let mailbox = Arc::new(Mailbox::new().expect("create an eventfd"));
-                let (mb, tx) = (mailbox.clone(), tx.clone());
-                std::thread::Builder::new()
-                    .name(format!("oxicache-io-{i}"))
-                    .spawn(move || match Worker::new(mb, recv_buf) {
-                        Ok(mut w) => {
-                            let _ = tx.send(Ok(()));
-                            drop(tx);
-                            w.run();
-                        }
-                        Err(e) => {
-                            let _ = tx.send(Err(e));
-                        }
-                    })
-                    .expect("spawn a worker thread");
-                mailbox
-            })
-            .collect();
+        let peers = Arc::new(Peers {
+            mailboxes: (0..threads)
+                .map(|_| Arc::new(Mailbox::new().expect("create an eventfd")))
+                .collect(),
+            next: AtomicUsize::new(0),
+        });
+        let (tx, rx) = mpsc::channel();
+        for i in 0..threads {
+            let (peers, tx) = (peers.clone(), tx.clone());
+            std::thread::Builder::new()
+                .name(format!("oxicache-io-{i}"))
+                .spawn(move || match Worker::new(i, peers, recv_buf) {
+                    Ok(mut w) => {
+                        let _ = tx.send(Ok(()));
+                        drop(tx);
+                        w.run();
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                    }
+                })
+                .expect("spawn a worker thread");
+        }
         drop(tx);
         let error = rx
             .iter()
             .find_map(Result::err)
             .map(|e| (e.kind(), format!("setting up io_uring: {e}")));
-        Self(Arc::new(Pool {
-            mailboxes,
-            next: AtomicUsize::new(0),
-            error,
-        }))
+        Self(Arc::new(Pool { peers, error }))
     }
 
     /// Whether every worker is running.
@@ -288,26 +330,42 @@ impl Workers {
     }
 
     pub fn len(&self) -> usize {
-        self.0.mailboxes.len()
+        self.mailboxes().len()
     }
 
-    /// Serve `conn` on the next worker in turn.
-    pub fn adopt(&self, conn: NewConn) {
-        let i = self.0.next.fetch_add(1, Ordering::Relaxed);
-        self.0.mailboxes[i % self.len()].send(Cmd::Conn(conn));
+    fn mailboxes(&self) -> &[Arc<Mailbox>] {
+        &self.0.peers.mailboxes
+    }
+
+    /// Accept `acceptor`'s connections on one of the workers, which deals
+    /// them out to all of them in turn; returns which, for
+    /// [`unlisten`](Self::unlisten).
+    pub fn listen(&self, acceptor: Acceptor) -> usize {
+        let i = acceptor.front() as usize % self.len();
+        self.mailboxes()[i].send(Cmd::Listen(acceptor));
+        i
+    }
+
+    /// Stop accepting `front`'s connections on worker `i`; returns once
+    /// none will be accepted any more and the listener is not in use.
+    pub fn unlisten(&self, i: usize, front: FrontId) {
+        let (tx, rx) = mpsc::channel();
+        self.mailboxes()[i].send(Cmd::Unlisten(front, tx));
+        // An error: the worker is gone, and its listener with it.
+        let _ = rx.recv();
     }
 
     /// Tell `front`'s connections the server is stopping (see
     /// [`Session::stop`]).
     pub fn stop(&self, front: FrontId) {
-        for m in &self.0.mailboxes {
+        for m in self.mailboxes() {
             m.send(Cmd::Stop(front));
         }
     }
 
     /// Close every connection of `front` now.
     pub fn abort(&self, front: FrontId) {
-        for m in &self.0.mailboxes {
+        for m in self.mailboxes() {
             m.send(Cmd::Abort(front));
         }
     }
@@ -315,9 +373,16 @@ impl Workers {
 
 #[cfg(test)]
 impl Workers {
+    /// Serve `conn` on the next worker in turn, as if accepted.
+    pub fn adopt(&self, conn: NewConn) {
+        let peers = &self.0.peers;
+        let i = peers.next.fetch_add(1, Ordering::Relaxed);
+        peers.mailboxes[i % self.len()].send(Cmd::Conn(conn));
+    }
+
     /// Block every worker thread for `d` (see `Cmd::Pause`).
     pub fn pause(&self, d: Duration) {
-        for m in &self.0.mailboxes {
+        for m in self.mailboxes() {
             m.send(Cmd::Pause(d));
         }
     }
@@ -325,7 +390,7 @@ impl Workers {
 
 impl Drop for Pool {
     fn drop(&mut self) {
-        for m in &self.mailboxes {
+        for m in &self.peers.mailboxes {
             m.send(Cmd::Exit);
         }
     }
@@ -339,6 +404,10 @@ const SEND: u64 = 2;
 const CANCEL: u64 = 3;
 const WATCH: u64 = 4;
 const DIRECT: u64 = 5;
+/// A listener's poll; the slot is its index in `Worker::listeners`.
+const LISTEN: u64 = 6;
+/// The cancel of a listener's poll.
+const UNLISTEN: u64 = 7;
 
 fn user_data(kind: u64, idx: u32, generation: u32) -> u64 {
     kind | u64::from(idx) << 8 | u64::from(generation & 0xff_ffff) << 40
@@ -617,10 +686,27 @@ impl Slab {
     }
 }
 
+/// A listener a worker accepts connections for.
+struct Listening {
+    acceptor: Acceptor,
+    /// Its poll for a connection to accept is in flight.
+    polling: bool,
+    /// After a failed accept: poll again then.
+    retry: Option<Instant>,
+    /// Its poll is being cancelled: it is being stopped.
+    cancelling: bool,
+    /// Being stopped: tell this once its poll is cancelled.
+    stopped: Option<mpsc::Sender<()>>,
+}
+
 struct Worker {
     ring: Ring,
     bufs: BufRing,
+    /// This worker's index among its peers.
+    index: usize,
+    peers: Arc<Peers>,
     mailbox: Arc<Mailbox>,
+    listeners: Vec<Option<Listening>>,
     /// Where the eventfd read lands; read by the kernel, hence boxed.
     wake_buf: Box<u64>,
     conns: Slab,
@@ -643,13 +729,16 @@ struct Worker {
 }
 
 impl Worker {
-    fn new(mailbox: Arc<Mailbox>, recv_buf: usize) -> io::Result<Self> {
+    fn new(index: usize, peers: Arc<Peers>, recv_buf: usize) -> io::Result<Self> {
         let ring = Ring::new()?;
         let bufs = BufRing::new(&ring, 0, RECV_BUFS, recv_buf, RECV_QUEUED)?;
         Ok(Self {
             ring,
             bufs,
-            mailbox,
+            index,
+            mailbox: peers.mailboxes[index].clone(),
+            peers,
+            listeners: Vec::new(),
             wake_buf: Box::new(0),
             conns: Slab::default(),
             timers: BinaryHeap::new(),
@@ -674,6 +763,7 @@ impl Worker {
                 .map(|Reverse((t, ..))| *t)
                 .into_iter()
                 .chain(self.trim_at)
+                .chain(self.listeners.iter().flatten().filter_map(|l| l.retry))
                 .min()
                 .map(|t| t.saturating_duration_since(self.now));
             self.bufs.refill();
@@ -698,6 +788,7 @@ impl Worker {
             drop(guard);
             self.expire();
             self.trim();
+            self.retry_accepts();
         }
         if let Err(e) = self.bufs.unregister(&self.ring) {
             debug!(error = %e, "unregistering the buffer ring");
@@ -721,11 +812,22 @@ impl Worker {
 
     fn complete(&mut self, c: cqueue::Entry, guard: &Guard) {
         let kind = c.user_data() & 0xff;
-        if kind == WAKE {
-            self.inflight -= 1;
-            return self.on_wake(guard);
-        }
         let idx = (c.user_data() >> 8) as u32;
+        match kind {
+            WAKE => {
+                self.inflight -= 1;
+                return self.on_wake(guard);
+            }
+            LISTEN => {
+                self.inflight -= 1;
+                return self.on_listen(idx as usize, c.result(), guard);
+            }
+            UNLISTEN => {
+                self.inflight -= 1;
+                return;
+            }
+            _ => {}
+        }
         let mut conn = self.conns.take(idx);
         debug_assert_eq!(conn.generation & 0xff_ffff, (c.user_data() >> 40) as u32);
         match kind {
@@ -780,6 +882,42 @@ impl Worker {
         for cmd in cmds {
             match cmd {
                 Cmd::Conn(new) => self.adopt(new, guard),
+                Cmd::Listen(acceptor) => {
+                    let l = Listening {
+                        acceptor,
+                        polling: false,
+                        retry: None,
+                        cancelling: false,
+                        stopped: None,
+                    };
+                    let li = match self.listeners.iter().position(Option::is_none) {
+                        Some(li) => {
+                            self.listeners[li] = Some(l);
+                            li
+                        }
+                        None => {
+                            self.listeners.push(Some(l));
+                            self.listeners.len() - 1
+                        }
+                    };
+                    self.poll_listener(li);
+                }
+                Cmd::Unlisten(front, done) => match self.listener_of(front) {
+                    Some(li) => self.unlisten(li, Some(done)),
+                    None => drop(done.send(())),
+                },
+                // A listener that stopped meanwhile drops it: the slot goes
+                // to the next in line.
+                Cmd::Admitted(front, permit) => {
+                    if let Some(li) = self.listener_of(front) {
+                        self.listeners[li]
+                            .as_mut()
+                            .expect("a listener")
+                            .acceptor
+                            .admitted(permit);
+                        self.accept(li, guard);
+                    }
+                }
                 Cmd::Stop(front) => self.each(Some(front), |w, c| {
                     c.io.session.stop();
                     w.drive(c, guard);
@@ -787,6 +925,11 @@ impl Worker {
                 Cmd::Abort(front) => self.each(Some(front), Self::close),
                 Cmd::Exit => {
                     self.exiting = true;
+                    for li in 0..self.listeners.len() {
+                        if self.listeners[li].is_some() {
+                            self.unlisten(li, None);
+                        }
+                    }
                     self.each(None, Self::close);
                 }
                 #[cfg(test)]
@@ -795,6 +938,127 @@ impl Worker {
         }
         if !self.exiting {
             self.arm_wake();
+        }
+    }
+
+    /// The listener of `front` that is not being stopped, if any.
+    fn listener_of(&self, front: FrontId) -> Option<usize> {
+        self.listeners.iter().position(|l| {
+            l.as_ref().is_some_and(|l| {
+                !l.cancelling && l.stopped.is_none() && l.acceptor.front() == front
+            })
+        })
+    }
+
+    /// Wait for a connection on listener `li`.
+    fn poll_listener(&mut self, li: usize) {
+        let l = self.listeners[li].as_mut().expect("a listener");
+        let sqe = opcode::PollAdd::new(types::Fd(l.acceptor.fd()), libc::POLLIN as u32)
+            .build()
+            .user_data(user_data(LISTEN, li as u32, 0));
+        // SAFETY: names no buffer; the listener's fd is closed only once
+        // this poll has completed (see `unlisten`).
+        unsafe { self.ring.push(&sqe) };
+        self.inflight += 1;
+        l.polling = true;
+    }
+
+    fn on_listen(&mut self, li: usize, res: i32, guard: &Guard) {
+        let l = self.listeners[li].as_mut().expect("a listener");
+        l.polling = false;
+        if l.cancelling || l.stopped.is_some() || self.exiting {
+            return self.unlisten(li, None);
+        }
+        if res < 0 {
+            warn!(error = %io::Error::from_raw_os_error(-res), "waiting for connections failed");
+            l.retry = Some(self.now + ACCEPT_BACKOFF);
+            return;
+        }
+        self.accept(li, guard);
+    }
+
+    /// Accept what is waiting on listener `li`, each connection under a
+    /// slot of the connection limit taken first, and deal them out to the
+    /// workers in turn; then poll for more. At the limit the listener waits
+    /// for a slot (`Cmd::Admitted`), and peers wait in its backlog.
+    fn accept(&mut self, li: usize, guard: &Guard) {
+        for n in 0..ACCEPT_BATCH {
+            let l = self.listeners[li].as_mut().expect("a listener");
+            // Only a waiting connection queues the listener for a slot.
+            if n > 0 && !l.acceptor.waiting() {
+                break;
+            }
+            let front = l.acceptor.front();
+            let mailbox = &self.mailbox;
+            if !l.acceptor.admit(|| Waker {
+                mailbox: mailbox.clone(),
+                front,
+            }) {
+                return;
+            }
+            match l.acceptor.accept() {
+                Ok(Some(new)) => self.deal(new, guard),
+                Ok(None) => {}
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => {
+                    warn!(error = %e, "accept failed");
+                    l.retry = Some(self.now + ACCEPT_BACKOFF);
+                    return;
+                }
+            }
+        }
+        self.poll_listener(li);
+    }
+
+    /// Serve `new` on the next worker in turn.
+    fn deal(&mut self, new: NewConn, guard: &Guard) {
+        let i = self.peers.next.fetch_add(1, Ordering::Relaxed) % self.peers.mailboxes.len();
+        if i == self.index {
+            self.adopt(new, guard);
+        } else {
+            self.peers.mailboxes[i].send(Cmd::Conn(new));
+        }
+    }
+
+    /// Poll again the listeners whose accept failed a while ago.
+    fn retry_accepts(&mut self) {
+        for li in 0..self.listeners.len() {
+            if let Some(l) = &mut self.listeners[li]
+                && l.retry.is_some_and(|t| t <= self.now)
+            {
+                l.retry = None;
+                self.poll_listener(li);
+            }
+        }
+    }
+
+    /// Stop accepting on listener `li`: out of the queue for a slot, its
+    /// poll cancelled, and once that has completed, its fd closed and
+    /// `done` told.
+    fn unlisten(&mut self, li: usize, done: Option<mpsc::Sender<()>>) {
+        let l = self.listeners[li].as_mut().expect("a listener");
+        l.acceptor.stop();
+        if done.is_some() {
+            l.stopped = done;
+        }
+        if l.polling {
+            if !l.cancelling {
+                l.cancelling = true;
+                let sqe = opcode::AsyncCancel::new(user_data(LISTEN, li as u32, 0))
+                    .build()
+                    .user_data(user_data(UNLISTEN, li as u32, 0));
+                // SAFETY: names no buffer.
+                unsafe { self.ring.push(&sqe) };
+                self.inflight += 1;
+            }
+            // `on_listen` comes back here once the poll has completed.
+            return;
+        }
+        let l = self.listeners[li].take().expect("a listener");
+        // Dropped first: the fd is closed before the caller hears.
+        drop(l.acceptor);
+        if let Some(done) = l.stopped {
+            let _ = done.send(());
         }
     }
 

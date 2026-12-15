@@ -1,6 +1,6 @@
-//! TCP front end: the framed protocol. Connections are accepted on a thread
-//! of the front end's own and served on the worker threads
-//! ([`crate::worker`]), requests handled inline and answered in order.
+//! TCP front end: the framed protocol. Connections are accepted and served
+//! on the worker threads ([`crate::worker`]), requests handled inline and
+//! answered in order.
 //! Request bodies are zero-copy slices of the receive buffer; every request
 //! buffered is answered before the answers go out in one send, so pipelined
 //! requests share a single send each way.
@@ -12,10 +12,9 @@ use std::collections::VecDeque;
 use std::marker::PhantomData;
 use std::net::{SocketAddr, TcpListener};
 use std::num::NonZeroUsize;
-use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::thread::JoinHandle;
+use std::os::fd::{AsRawFd, RawFd};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -26,7 +25,7 @@ use tracing::{debug, info, warn};
 
 use crate::error::{Error, Result};
 use crate::metrics::Metrics;
-use crate::worker::{FrontId, NewConn, Next, Session, Workers};
+use crate::worker::{FrontId, NewConn, Next, Session, Waker, Workers};
 use oxicache_core::{Cache, Entry};
 
 /// Largest request body accepted from an authenticated peer.
@@ -49,8 +48,6 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// on a connection slot, and the idle timeout (which it could keep resetting
 /// with partial input) does not apply until it has authenticated.
 pub const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
-/// Pause after a failed `accept`, so fd exhaustion does not spin the loop.
-const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 
 /// Settings for [`Server::bind`] and [`HttpServer::bind`](crate::HttpServer::bind).
 /// Build with [`Options::new`] and the setters; a clone shares the
@@ -148,26 +145,24 @@ impl std::fmt::Debug for Options {
 #[derive(Debug)]
 pub struct ConnLimit {
     max: NonZeroUsize,
-    /// Permits not taken, and the accept loops waiting for one.
+    /// Permits not taken, and the listeners waiting for one.
     state: Mutex<Waiting>,
-    freed: Condvar,
     /// Accepted connections still being served. Distinct from the permits
-    /// in use: a listener between `poll` and `accept` also holds one, and
-    /// that is not an open connection.
+    /// in use: a listener about to `accept` also holds one, and that is not
+    /// an open connection.
     open: AtomicUsize,
     /// Accepts that had to wait, for rate-limiting the warning.
     hits: AtomicU64,
 }
 
-/// Free permits go to the waiting accept loops first come, first served:
-/// a listener that just accepted and asks again must not take the permit
-/// another front end has been waiting for, and then park on it in
-/// `accept`.
+/// Free permits go to the waiting listeners first come, first served: a
+/// listener that just accepted and asks again must not take the permit
+/// another front end has been waiting for. A permit given back while one
+/// waits is handed to it directly.
 #[derive(Debug, Default)]
 struct Waiting {
     free: usize,
-    queue: VecDeque<u64>,
-    next: u64,
+    queue: VecDeque<Waker>,
 }
 
 /// One warning per this many blocked accepts, so a saturated server does
@@ -182,7 +177,6 @@ impl ConnLimit {
                 free: max.get(),
                 ..Waiting::default()
             }),
-            freed: Condvar::new(),
             open: AtomicUsize::new(0),
             hits: AtomicU64::new(0),
         }
@@ -206,13 +200,14 @@ impl ConnLimit {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Wait for a free slot, or for `stop`; the slot is given back when the
-    /// [`Permit`] (or the [`Slot`] it becomes) is dropped.
-    fn acquire<'a>(&'a self, stop: &AtomicBool) -> Option<Permit<'a>> {
+    /// A free slot, or `None` and the [`Waker`] `waker` makes is queued,
+    /// to be handed one when it is its turn. The slot is given back when
+    /// the [`Permit`] (or the [`Slot`] it becomes) is dropped.
+    fn acquire(self: &Arc<Self>, waker: impl FnOnce() -> Waker) -> Option<Permit> {
         let mut st = self.state();
         if st.free > 0 && st.queue.is_empty() {
             st.free -= 1;
-            return Some(Permit(self));
+            return Some(Permit(Some(self.clone())));
         }
         // Another listener about to `accept` may hold the last permit
         // while a slot is still free; that is not the limit being hit.
@@ -224,55 +219,49 @@ impl ConnLimit {
         {
             warn!(max = self.max, "connection limit reached, not accepting");
         }
-        let ticket = st.next;
-        st.next += 1;
-        st.queue.push_back(ticket);
-        loop {
-            if stop.load(Ordering::SeqCst) {
-                st.queue.retain(|&t| t != ticket);
-                // The next in line may be the one this was holding up.
-                self.freed.notify_all();
-                return None;
-            }
-            if st.free > 0 && st.queue.front() == Some(&ticket) {
-                st.queue.pop_front();
-                st.free -= 1;
-                self.freed.notify_all();
-                return Some(Permit(self));
-            }
-            st = self.freed.wait(st).unwrap_or_else(|e| e.into_inner());
+        st.queue.push_back(waker());
+        None
+    }
+
+    fn release(self: &Arc<Self>) {
+        let mut st = self.state();
+        let next = st.queue.pop_front();
+        if next.is_none() {
+            st.free += 1;
+        }
+        drop(st);
+        // Outside the lock: the permit goes into the waiter's mailbox.
+        if let Some(w) = next {
+            w.admit(Permit(Some(self.clone())));
         }
     }
 
-    fn release(&self) {
-        self.state().free += 1;
-        self.freed.notify_all();
-    }
-
-    /// Wake the accept loops waiting for a slot, to see their stop flag.
-    fn wake(&self) {
-        drop(self.state());
-        self.freed.notify_all();
+    /// Take `front`'s listener out of the queue.
+    fn cancel(&self, front: FrontId) {
+        self.state().queue.retain(|w| w.front() != front);
     }
 }
 
 /// A slot taken from a [`ConnLimit`] before `accept`, given back on drop
 /// if no connection came of it.
-struct Permit<'a>(&'a ConnLimit);
+pub(crate) struct Permit(Option<Arc<ConnLimit>>);
 
-impl Permit<'_> {
+impl Permit {
     /// Hand the slot to an accepted connection, which counts as open until
     /// the [`Slot`] is dropped.
-    fn into_slot(self, shared: Arc<Shared>) -> Slot {
-        self.0.open.fetch_add(1, Ordering::Relaxed);
-        std::mem::forget(self);
+    fn into_slot(mut self, shared: Arc<Shared>) -> Slot {
+        if let Some(l) = self.0.take() {
+            l.open.fetch_add(1, Ordering::Relaxed);
+        }
         Slot::new(shared, true)
     }
 }
 
-impl Drop for Permit<'_> {
+impl Drop for Permit {
     fn drop(&mut self) {
-        self.0.release();
+        if let Some(l) = self.0.take() {
+            l.release();
+        }
     }
 }
 
@@ -411,23 +400,22 @@ impl<P> Front<P> {
         self.shared.tls.is_some()
     }
 
-    /// Start serving: connections are accepted on a thread of this front
-    /// end's own, under the shared limit, and handed to the worker
-    /// threads in turn. Serves until the handle is shut down
-    /// ([`Running::shutdown`]) or dropped.
+    /// Start serving: connections are accepted on one of the worker
+    /// threads, under the shared limit, and dealt out to all of them in
+    /// turn. Serves until the handle is shut down ([`Running::shutdown`])
+    /// or dropped.
     pub fn start(self) -> Running<P> {
         info!(addr = %self.local_addr(), tls = self.is_tls(), "listening ({})", self.name);
-        let stop = Arc::new(AtomicBool::new(false));
-        let listener = self.listener.try_clone().expect("clone listener");
-        let (shared, session, s) = (self.shared.clone(), self.session, stop.clone());
-        let acceptor = std::thread::Builder::new()
-            .name(format!("oxicache-accept-{}", self.name))
-            .spawn(move || accept_loop(listener, &shared, session, &s))
-            .expect("spawn the accept thread");
+        let acceptor = Acceptor {
+            listener: self.listener.try_clone().expect("clone listener"),
+            shared: self.shared.clone(),
+            session: self.session,
+            permit: None,
+        };
+        let worker = self.shared.workers.listen(acceptor);
         Running {
             front: self,
-            stop,
-            acceptor: Some(acceptor),
+            worker: Some(worker),
         }
     }
 }
@@ -437,8 +425,8 @@ impl<P> Front<P> {
 /// returns. [`shutdown`](Self::shutdown) stops gracefully.
 pub struct Running<P = Framed> {
     front: Front<P>,
-    stop: Arc<AtomicBool>,
-    acceptor: Option<JoinHandle<()>>,
+    /// The worker accepting its connections, until that stops.
+    worker: Option<usize>,
 }
 
 impl<P> std::ops::Deref for Running<P> {
@@ -468,18 +456,15 @@ impl<P> Running<P> {
     }
 
     fn stop_accepting(&mut self) {
-        let Some(acceptor) = self.acceptor.take() else {
+        let Some(worker) = self.worker.take() else {
             return;
         };
-        self.stop.store(true, Ordering::SeqCst);
-        if let Some(l) = &self.front.shared.limit {
-            l.wake();
-        }
-        // A listening socket shut down wakes the `poll` on it, and refuses
-        // new connections from here on.
+        let shared = &self.front.shared;
+        shared.workers.unlisten(worker, shared.id);
+        // Refuse new connections from here on; those in the backlog are
+        // reset when the listener closes.
         // SAFETY: plain syscall on a socket we own.
         unsafe { libc::shutdown(self.front.listener.as_raw_fd(), libc::SHUT_RDWR) };
-        let _ = acceptor.join();
     }
 }
 
@@ -507,89 +492,112 @@ fn listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
     use socket2::{Domain, Protocol, Socket, Type};
     let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
     socket.set_reuse_address(true)?;
-    // The accept loop waits in `poll`, so `accept` must not block when a
-    // connection that made the listener readable is gone by then.
+    // The worker polls it, so `accept` must not block when a connection
+    // that made the listener readable is gone by then.
     socket.set_nonblocking(true)?;
     socket.bind(&addr.into())?;
     socket.listen(1024)?;
     Ok(socket.into())
 }
 
-/// Accept connections under the shared limit until `stop`, and hand each to
-/// the next worker with a session from `session`. Blocking: the accept
-/// thread does nothing else, and accepting is not on any request's path.
-///
-/// A slot is taken only once a connection is waiting, so an idle listener
-/// holds none: with the last slot free, whichever front end has a
-/// connection first gets it.
-fn accept_loop(
+/// A front end's listener as the worker accepting for it sees it: each
+/// connection is admitted under the shared limit and served with a session
+/// of the front end's protocol.
+pub(crate) struct Acceptor {
+    /// A clone of the front end's socket, closed by the worker once it is
+    /// done with it.
     listener: TcpListener,
-    shared: &Arc<Shared>,
+    shared: Arc<Shared>,
     session: fn(Slot, Instant) -> Box<dyn Session>,
-    stop: &AtomicBool,
-) {
-    loop {
-        wait_readable(&listener);
-        if stop.load(Ordering::SeqCst) {
-            return;
-        }
-        let permit = match &shared.limit {
-            Some(l) => match l.acquire(stop) {
-                Some(p) => Some(p),
-                None => return,
-            },
-            None => None,
-        };
-        match listener.accept() {
-            _ if stop.load(Ordering::SeqCst) => return,
-            Ok((stream, remote)) => {
-                debug!(%remote, "connection open");
-                if let Err(e) = stream.set_nodelay(true) {
-                    debug!(%remote, error = %e, "connection not served");
-                    continue;
-                }
-                // Held until the connection is done, whatever the reason.
-                let slot = match permit {
-                    Some(p) => p.into_slot(shared.clone()),
-                    None => Slot::new(shared.clone(), false),
-                };
-                // The handshake, and on TCP the AUTH, must be done by then.
-                let first = Instant::now() + shared.auth_timeout;
-                shared.workers.adopt(NewConn {
-                    fd: stream.into(),
-                    front: shared.id,
-                    tls: shared.tls.clone(),
-                    session: session(slot, first),
-                    first,
-                });
-            }
-            // Gone before it was accepted; the permit goes back.
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(e) => {
-                warn!(error = %e, "accept failed");
-                std::thread::sleep(ACCEPT_BACKOFF);
-            }
-        }
-    }
+    /// A slot taken for the next connection.
+    permit: Option<Permit>,
 }
 
-/// Wait for a connection on `listener`, or for it to be shut down.
-fn wait_readable(listener: &TcpListener) {
-    let mut fd = libc::pollfd {
-        fd: listener.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    loop {
-        // SAFETY: one live `pollfd`, for a socket the caller owns.
-        if unsafe { libc::poll(&mut fd, 1, -1) } >= 0 {
-            return;
+impl Acceptor {
+    pub fn front(&self) -> FrontId {
+        self.shared.id
+    }
+
+    pub fn fd(&self) -> RawFd {
+        self.listener.as_raw_fd()
+    }
+
+    /// Take a slot under the limit for the next connection, unless one is
+    /// held already. `false` at the limit: `waker` is then queued and
+    /// handed a slot in turn (see [`admitted`](Self::admitted)).
+    ///
+    /// A slot is taken only once a connection is waiting, so an idle
+    /// listener holds none: with the last slot free, whichever front end
+    /// has a connection first gets it.
+    pub fn admit(&mut self, waker: impl FnOnce() -> Waker) -> bool {
+        if self.permit.is_some() {
+            return true;
         }
-        let e = std::io::Error::last_os_error();
-        if e.kind() != std::io::ErrorKind::Interrupted {
-            warn!(error = %e, "waiting for connections failed");
-            std::thread::sleep(ACCEPT_BACKOFF);
+        let Some(l) = &self.shared.limit else {
+            return true;
+        };
+        self.permit = l.acquire(waker);
+        self.permit.is_some()
+    }
+
+    /// Whether a connection is waiting to be accepted.
+    pub fn waiting(&self) -> bool {
+        let mut fd = libc::pollfd {
+            fd: self.fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one live `pollfd`, for a socket we own; no wait.
+        unsafe { libc::poll(&mut fd, 1, 0) > 0 }
+    }
+
+    /// The slot this listener was waiting for.
+    pub fn admitted(&mut self, permit: Permit) {
+        debug_assert!(self.permit.is_none());
+        self.permit = Some(permit);
+    }
+
+    /// Accept a connection under the slot taken for it: `Ok(None)` if it
+    /// was gone or not served, and `WouldBlock` if none is waiting. On an
+    /// error the slot goes back.
+    pub fn accept(&mut self) -> std::io::Result<Option<NewConn>> {
+        let (stream, remote) = match self.listener.accept() {
+            Ok(accepted) => accepted,
+            Err(e) => {
+                self.permit = None;
+                return Err(e);
+            }
+        };
+        let permit = self.permit.take();
+        debug!(%remote, "connection open");
+        if let Err(e) = stream.set_nodelay(true) {
+            debug!(%remote, error = %e, "connection not served");
+            return Ok(None);
         }
+        let shared = &self.shared;
+        // Held until the connection is done, whatever the reason.
+        let slot = match permit {
+            Some(p) => p.into_slot(shared.clone()),
+            None => Slot::new(shared.clone(), false),
+        };
+        // The handshake, and on TCP the AUTH, must be done by then.
+        let first = Instant::now() + shared.auth_timeout;
+        Ok(Some(NewConn {
+            fd: stream.into(),
+            front: shared.id,
+            tls: shared.tls.clone(),
+            session: (self.session)(slot, first),
+            first,
+        }))
+    }
+
+    /// Accept no more: out of the queue for a slot, and any slot held
+    /// given back.
+    pub fn stop(&mut self) {
+        if let Some(l) = &self.shared.limit {
+            l.cancel(self.shared.id);
+        }
+        self.permit = None;
     }
 }
 
@@ -1141,6 +1149,7 @@ mod tests {
         assert!(cache.get(b"big").is_none());
     }
 
+    use std::thread::JoinHandle;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
 

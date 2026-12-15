@@ -596,6 +596,56 @@ mod tests {
         assert!(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 200"));
     }
 
+    /// A slot freed at the limit goes to the front end that has waited
+    /// longest, not to the one whose listener asks next.
+    #[tokio::test]
+    async fn freed_slots_go_to_the_front_ends_in_the_order_they_waited() {
+        let opts = opts().max_connections(NonZeroUsize::new(1));
+        let cache = Arc::new(Cache::for_tests(1 << 20, 1));
+        let t = tcp::Server::bind("127.0.0.1:0".parse().unwrap(), cache.clone(), opts.clone())
+            .unwrap()
+            .start();
+        let h = HttpServer::bind("127.0.0.1:0".parse().unwrap(), cache, opts)
+            .unwrap()
+            .start();
+        let auth = |c: TcpStream| async move {
+            let mut c = c;
+            c.write_all(&wire::encode_header(Op::Auth as u8, 6))
+                .await
+                .unwrap();
+            c.write_all(b"s3cret").await.unwrap();
+            c
+        };
+        let mut hdr = [0u8; wire::HEADER_LEN];
+        let mut first = auth(TcpStream::connect(t.local_addr()).await.unwrap()).await;
+        first.read_exact(&mut hdr).await.unwrap();
+        // HTTP waits first, then a second TCP connection.
+        let mut over_http = connect(&h).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut second = auth(TcpStream::connect(t.local_addr()).await.unwrap()).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(first);
+        let (st, _) = tokio::time::timeout(
+            Duration::from_secs(5),
+            call(&mut over_http, "POST", "/ping", &AUTH, b""),
+        )
+        .await
+        .expect("HTTP served first");
+        assert_eq!(st, 200);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), second.read_exact(&mut hdr))
+                .await
+                .is_err(),
+            "served while HTTP holds the slot"
+        );
+        drop(over_http);
+        tokio::time::timeout(Duration::from_secs(5), second.read_exact(&mut hdr))
+            .await
+            .expect("served once the slot frees up")
+            .unwrap();
+        assert_eq!(wire::decode_header(&hdr).0, Status::Ok as u8);
+    }
+
     #[tokio::test]
     async fn tls_serves_the_same_api() {
         let s = server_with(opts().tls(Some(crate::tls::testing::server())));
