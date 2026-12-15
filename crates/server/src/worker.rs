@@ -58,15 +58,18 @@ const MAX_HELD_INPUT: usize = 256 << 10;
 /// A connection's input buffer grown past this by a large request is
 /// replaced once that request is served.
 const MAX_KEPT: usize = 1 << 20;
-/// Ciphertext buffer kept between sends; one grown past this by a large
-/// answer is freed once it is sent.
-const MAX_TLS_KEPT: usize = 64 << 10;
-/// Answers are encrypted at most this much at a time, the next part once
-/// the last is sent: a large answer (up to `MAX_RESPONSE`) to a peer that
-/// reads slowly costs this much ciphertext, not a copy of all of it. A
-/// little under 256 KiB, so that with the records' overhead the buffer
-/// still fits in 256 KiB.
-const TLS_CHUNK: usize = 255 << 10;
+/// Ciphertext buffers. A TLS send takes one from its worker's pool and
+/// gives it back once all of it is out, so a connection between sends holds
+/// none. Answers are encrypted at most [`TLS_CHUNK`] at a time, the next
+/// part once the last is sent: a large answer (up to `MAX_RESPONSE`) to a
+/// peer that reads slowly costs one buffer, not a copy of all of it.
+const TLS_BUF: usize = 64 << 10;
+/// A part's plaintext: room in [`TLS_BUF`] for the records' overhead (22
+/// bytes per record of at most 16 KiB, or per answer slice when smaller).
+const TLS_CHUNK: usize = TLS_BUF - (1 << 10);
+/// Capacity a worker keeps pooled for the next sends, in bytes: enough for
+/// a few large parts, or many small answers, in flight at once.
+const TLS_POOL: usize = 256 << 10;
 /// The largest ciphertext buffer any connection has held, for the tests.
 #[cfg(test)]
 pub(crate) static TLS_OUT_PEAK: AtomicUsize = AtomicUsize::new(0);
@@ -482,7 +485,8 @@ struct Conn {
     generation: u32,
     tls: Option<Box<rustls::ServerConnection>>,
     io: Io,
-    /// Ciphertext being sent, and how much of it has been.
+    /// Ciphertext being sent, from the worker's pool, and how much of it
+    /// has been.
     tls_out: Vec<u8>,
     tls_sent: usize,
     sending: bool,
@@ -577,6 +581,10 @@ struct Worker {
     exiting: bool,
     /// Connections that received input in this batch of completions.
     dirty: Vec<(u32, u32)>,
+    /// Ciphertext buffers no send is using (see [`TLS_BUF`]), and their
+    /// total capacity.
+    tls_pool: Vec<Vec<u8>>,
+    tls_pooled: usize,
 }
 
 impl Worker {
@@ -594,6 +602,8 @@ impl Worker {
             now: Instant::now(),
             exiting: false,
             dirty: Vec::new(),
+            tls_pool: Vec::new(),
+            tls_pooled: 0,
         })
     }
 
@@ -961,11 +971,7 @@ impl Worker {
             if !c.io.out.is_empty() && self.send(c) {
                 return;
             }
-            // Kept for the next burst, unless a large answer grew it: an
-            // idle connection does not hold on to a copy of that.
-            if c.tls_out.capacity() > MAX_TLS_KEPT {
-                c.tls_out = Vec::new();
-            }
+            self.give_back(std::mem::take(&mut c.tls_out));
         } else {
             c.io.out.advance(n);
             if !c.io.out.is_empty() {
@@ -1049,8 +1055,13 @@ impl Worker {
         let fd = types::Fd(c.fd.as_raw_fd());
         let sqe = if let Some(tls) = &mut c.tls {
             if c.tls_out.is_empty() {
+                if c.tls_out.capacity() == 0 {
+                    c.tls_out = self.tls_pool.pop().unwrap_or_default();
+                    self.tls_pooled -= c.tls_out.capacity();
+                }
                 c.io.encrypt(tls, &mut c.tls_out);
                 if c.tls_out.is_empty() {
+                    self.give_back(std::mem::take(&mut c.tls_out));
                     return false;
                 }
             }
@@ -1089,6 +1100,16 @@ impl Worker {
         // Input that arrives meanwhile is kept, and served once this is out.
         c.io.hold = true;
         true
+    }
+
+    /// Pool a ciphertext buffer a send is done with, unless it is larger
+    /// than a part needs or the pool is full.
+    fn give_back(&mut self, buf: Vec<u8>) {
+        let cap = buf.capacity();
+        if cap > 0 && cap <= TLS_BUF && self.tls_pooled + cap <= TLS_POOL {
+            self.tls_pooled += cap;
+            self.tls_pool.push(buf);
+        }
     }
 
     /// Close `c` once its last answers are out: lingering, or at once.

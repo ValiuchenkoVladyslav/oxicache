@@ -1765,7 +1765,7 @@ mod tests {
             assert!(body == big);
         }
         let peak = crate::worker::TLS_OUT_PEAK.load(Ordering::Relaxed);
-        assert!(peak <= 256 << 10, "ciphertext buffer grew to {peak} bytes");
+        assert!(peak <= 64 << 10, "ciphertext buffer grew to {peak} bytes");
     }
 
     /// A record that fails to decrypt, after records whose requests were
