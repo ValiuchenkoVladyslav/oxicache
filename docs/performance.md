@@ -2215,8 +2215,8 @@ bodies, shutdown under load, up to 2,000 clients at once; every answer checked):
 
 Re-measured once these fixes were in (and after a pass that simplified the worker without
 changing what it does), same setup, three rounds (eight for 4 KiB), tokio → io_uring, medians
-in parentheses: 10,000 idle connections 139.5–139.6 → 11.0–11.4 MiB, and 2,000 idle TLS
-connections 44.1–44.2 → 20.3–20.4 MiB; 8 × 1 123–136k (127k) → 126–132k (129k) req/s at
+in parentheses: 10,000 idle connections 139.5–139.6 → 11.0–11.4 MiB (2,000 idle TLS
+connections, measured before the last two fixes: 44.1–44.2 → 20.3–20.4 MiB); 8 × 1 123–136k (127k) → 126–132k (129k) req/s at
 8.07 → 7.81 µs CPU/req; 64 × 1 191–205k (195k) → 190–218k (206k) at 7.28 → 6.76 µs (peak
 25.1–25.8 → 20.5–20.6 MiB); 8 × 16 631–678k (669k) → 614–669k (654k) at 1.03 → 0.99 µs;
 4 KiB 90 % writes 354–453k (371k) → 353–460k (427k) at 2.64 → 2.49 µs; TLS 8 × 16 542–626k
