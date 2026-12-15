@@ -1,9 +1,8 @@
 //! TCP front end: the framed protocol. Connections are accepted and served
-//! on the worker threads ([`crate::worker`]), requests handled inline and
-//! answered in order.
-//! Request bodies are zero-copy slices of the receive buffer; every request
-//! buffered is answered before the answers go out in one send, so pipelined
-//! requests share a single send each way.
+//! on io_uring worker threads, one per CPU, requests handled inline and
+//! answered in order. Request bodies are zero-copy slices of the receive
+//! buffer; every request buffered is answered before the answers go out in
+//! one send, so pipelined requests share a single send each way.
 //!
 //! A connection must authenticate with one `Auth` frame before anything
 //! else; the check is a single well-predicted branch per frame afterwards.
@@ -440,8 +439,8 @@ impl<P> std::ops::Deref for Running<P> {
 impl<P> Running<P> {
     /// Stop accepting, tell open connections the server is stopping (HTTP
     /// closes them after the request in progress; framed connections are
-    /// left to finish), give them [`DRAIN_TIMEOUT`] to close, then close
-    /// the rest.
+    /// left to finish), give them two seconds (`DRAIN_TIMEOUT`) to close,
+    /// then close the rest.
     pub fn shutdown(mut self) {
         self.stop_accepting();
         let shared = &self.front.shared;

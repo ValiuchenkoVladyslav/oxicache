@@ -4,7 +4,9 @@
 //! never wakes a second thread or moves the connection's state between
 //! cores. Listeners are served on the workers too, each on one of them,
 //! which accepts its connections and deals them out to all the workers in
-//! turn: there is no accept thread.
+//! turn: there is no accept thread ([`accept`]). Other threads reach a
+//! worker through its mailbox, a command queue and an eventfd the ring
+//! reads.
 //!
 //! What a worker does for every connection, whatever the protocol:
 //! - Input comes from one multishot receive per connection, into buffers
@@ -32,24 +34,42 @@
 //!   encrypted and sent together.
 //!
 //! The protocol itself is a [`Session`]: the framed protocol
-//! ([`crate::tcp`]) or HTTP/1.1 ([`crate::h1`]).
+//! ([`crate::tcp`]) or HTTP/1.1 ([`crate::h1`]), fed and buffered by the
+//! connection's [`Io`] ([`session`]).
+//!
+//! A connection's life: [`adopt`](Worker::adopt) arms the reset poll and
+//! [`drive`](Worker::drive) its receive; every completion, and every batch
+//! of input, ends in `drive`, which serves what was held back, sends what is
+//! queued, and arms or cancels the receive and the deadline to match. A
+//! session that is done closes it at once, or (HTTP) shuts the write side
+//! and drains input for a while first ([`State::Linger`]).
+//! [`close`](Worker::close) cancels whatever is in flight; the connection
+//! (its socket, buffers and slot under the limit) is freed only once the
+//! last of those completions is in, since until then the kernel may still
+//! read or write its buffers.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use io_uring::{cqueue, opcode, squeue, types};
-use oxicache_core::Vacant;
 use oxicache_core::epoch::{self, Guard};
-use oxicache_wire::io::{FrameWriter, MAX_IOV};
-use tracing::{debug, warn};
+use oxicache_wire::io::MAX_IOV;
+use tracing::debug;
 
 use crate::tcp::{Acceptor, Permit};
-use crate::uring::{BufRing, InputBuf, Ring};
+use crate::uring::{BufRing, Ring};
+
+mod accept;
+mod session;
+
+use accept::Listening;
+use session::Io;
+pub(crate) use session::{Next, Session};
 
 /// Provided buffers per worker, and their size: a receive takes one buffer
 /// and fills it with as much as the socket holds, up to its size. Only
@@ -101,11 +121,6 @@ pub(crate) static TLS_OUT_PEAK: AtomicUsize = AtomicUsize::new(0);
 /// Timer heap entries kept past two per live connection before the heap
 /// is rebuilt; small in tests, so they rebuild it often.
 const TIMER_SLACK: usize = if cfg!(test) { 0 } else { 1024 };
-/// Connections a listener accepts in a row before its poll is armed again,
-/// so a flood of them does not hold up the worker's other connections.
-const ACCEPT_BATCH: usize = 64;
-/// Pause after a failed `accept`, so fd exhaustion does not spin the loop.
-const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 /// Lingering close (HTTP): after the last response, input is read and
 /// dropped for up to this long, and until a read waits longer than
 /// `LINGER_READ`, so a client still sending a body it was refused gets the
@@ -121,71 +136,6 @@ pub(crate) type FrontId = u64;
 pub(crate) fn front_id() -> FrontId {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
-}
-
-/// What a session wants once it has served what it could.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Next {
-    /// More input: what is left is the start of a request.
-    Read,
-    /// The queued answers reached their cap: write them, then serve the
-    /// rest of the input.
-    Full,
-    /// Write the queued answers, then close.
-    Close,
-}
-
-/// A protocol: turns input into queued answers. The worker owns the
-/// socket, the buffers and TLS.
-pub(crate) trait Session: Send {
-    /// Serve the complete requests at the start of `input`, queueing their
-    /// answers on `out`; returns how many bytes were consumed. `guard` is
-    /// pinned for the whole batch of completions being handled: the pins
-    /// the cache takes per request become counter bumps, and a GET borrows
-    /// its entry under it.
-    fn serve(&mut self, input: &[u8], out: &mut FrameWriter, guard: &Guard) -> (usize, Next);
-
-    /// The total length of the request `input` starts with, if the part
-    /// that arrived tells; lets the worker copy only that much of a new
-    /// buffer to complete it.
-    fn need(&self, _input: &[u8]) -> Option<usize> {
-        None
-    }
-
-    /// For a large request whose start `input` holds: where the rest of it
-    /// goes, received straight there, and how much of `input` precedes
-    /// that. `None` to receive it whole into the input buffer.
-    fn vacant(&mut self, _input: &[u8]) -> Option<(usize, Vacant)> {
-        None
-    }
-
-    /// The request [`vacant`](Self::vacant) started is all received:
-    /// serve it.
-    fn filled(&mut self, _v: Vacant, _out: &mut FrameWriter) {
-        unreachable!("only a session that makes a `Vacant` gets one back")
-    }
-
-    /// When the wait for input that starts now ends; `None` never.
-    fn read_deadline(&mut self, now: Instant) -> Option<Instant>;
-
-    /// When the write of what `serve` queued must be done by; `closing` if
-    /// the connection ends after it.
-    fn flush_deadline(&self, now: Instant, closing: bool) -> Option<Instant>;
-
-    /// The server is shutting down gracefully.
-    fn stop(&mut self) {}
-
-    /// Whether to close now that no request is buffered: after
-    /// [`stop`](Self::stop), for a protocol that closes idle connections.
-    fn idle_close(&self) -> bool {
-        false
-    }
-
-    /// Whether a close shuts the write side first and drains input for
-    /// [`LINGER`] (HTTP), instead of closing at once.
-    fn lingers(&self) -> bool {
-        false
-    }
 }
 
 /// A connection for a worker to serve.
@@ -459,195 +409,6 @@ enum State {
     Dead,
 }
 
-/// What a connection's input and answers go through, apart from its
-/// socket: the session, the input it has not consumed, the answers queued.
-struct Io {
-    session: Box<dyn Session>,
-    /// Input not consumed yet: the start of a request, or requests held
-    /// back while answers are written. Empty, and unallocated, otherwise.
-    acc: InputBuf,
-    /// The rest of a large request whose start was in `acc`, being
-    /// received straight where it stays (see [`Session::vacant`]); `acc`
-    /// is empty meanwhile.
-    value: Option<Vacant>,
-    out: FrameWriter,
-    /// Serve nothing until the queued answers are written.
-    hold: bool,
-    /// A receive is writing into `acc`'s spare capacity, or into `value`:
-    /// neither may be touched until it completes.
-    filling: bool,
-    /// The session answered for the last time; `Some(linger)`.
-    closing: Option<bool>,
-}
-
-impl Io {
-    /// Serve what `data` completes: straight from `data` while nothing is
-    /// held back, the rest kept in `acc`.
-    fn feed(&mut self, mut data: &[u8], guard: &Guard) {
-        loop {
-            if data.is_empty() || self.closing.is_some() {
-                return;
-            }
-            if let Some(v) = &mut self.value {
-                let (part, rest) = data.split_at(v.remaining().min(data.len()));
-                v.extend(part);
-                data = rest;
-                self.fill_value();
-                continue;
-            }
-            if self.hold {
-                return self.keep(data);
-            }
-            if self.acc.is_empty() {
-                let (n, next) = self.session.serve(data, &mut self.out, guard);
-                data = &data[n..];
-                if self.next(next) {
-                    // What is left is the start of a request.
-                    self.keep(data);
-                    return self.start_value();
-                }
-                continue;
-            }
-            // `acc` holds the start of a request: complete it from `data`,
-            // copying only as much as it needs if its length is known, and
-            // serve the rest of `data` in place.
-            let take = match self.session.need(&self.acc) {
-                Some(n) if n > self.acc.len() => (n - self.acc.len()).min(data.len()),
-                _ => data.len(),
-            };
-            self.keep(&data[..take]);
-            data = &data[take..];
-            self.serve_kept(guard);
-        }
-    }
-
-    /// Serve what `acc` holds.
-    fn serve_kept(&mut self, guard: &Guard) {
-        debug_assert!(!self.filling);
-        if self.acc.is_empty() || self.hold || self.closing.is_some() {
-            return;
-        }
-        let (n, next) = self.session.serve(&self.acc, &mut self.out, guard);
-        // Freed once empty, and shrunk once a large request is out of it.
-        self.acc.consume(n, RECV_BUF);
-        if self.next(next) {
-            self.start_value();
-        }
-    }
-
-    /// If `acc` holds the start of a large request that the session can
-    /// take the rest of straight where it goes, start receiving it there:
-    /// what `acc` has of it moves over, and `acc` is freed.
-    fn start_value(&mut self) {
-        debug_assert!(!self.filling);
-        if self.value.is_some() || self.hold || self.closing.is_some() {
-            return;
-        }
-        if self.large_rest().is_none() {
-            return;
-        }
-        let Some((n, mut v)) = self.session.vacant(&self.acc) else {
-            return;
-        };
-        // `acc` holds this one request and nothing after it: `serve` took
-        // every complete one before it, and none can follow an incomplete
-        // one.
-        v.extend(&self.acc[n..]);
-        self.acc = InputBuf::default();
-        self.value = Some(v);
-    }
-
-    /// Serve the large request in `value` if all of it is in.
-    fn fill_value(&mut self) {
-        if self.value.as_ref().is_some_and(|v| v.remaining() == 0) {
-            let v = self.value.take().expect("checked above");
-            self.session.filled(v, &mut self.out);
-            #[cfg(test)]
-            VALUES_FILLED.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    /// No request has started arriving.
-    fn idle(&self) -> bool {
-        self.acc.is_empty() && self.value.is_none()
-    }
-
-    /// Record what `serve` returned; `true` for [`Next::Read`].
-    fn next(&mut self, next: Next) -> bool {
-        match next {
-            Next::Read => return true,
-            Next::Full => self.hold = true,
-            Next::Close => self.closing = Some(self.session.lingers()),
-        }
-        false
-    }
-
-    /// Encrypt up to [`TLS_CHUNK`] of the queued answers into `buf`, with
-    /// whatever else rustls has to send (handshake, alert, `close_notify`).
-    fn encrypt(&mut self, tls: &mut rustls::ServerConnection, buf: &mut Vec<u8>) {
-        if !self.out.is_empty() {
-            // Without a buffer limit rustls takes all of the part, unless the
-            // connection failed (a bad record in the input these answer):
-            // then it takes nothing more, the answers are dropped, and only
-            // its alert goes out before the close.
-            let mut w = tls.writer();
-            let mut taken = 0;
-            for s in self.out.slices() {
-                let s = &s[..s.len().min(TLS_CHUNK - taken)];
-                if w.write_all(s).is_err() {
-                    debug_assert!(self.closing.is_some());
-                    taken = self.out.len();
-                    break;
-                }
-                taken += s.len();
-                if taken == TLS_CHUNK {
-                    break;
-                }
-            }
-            self.out.advance(taken);
-        }
-        while tls.wants_write() {
-            tls.write_tls(buf).expect("writes into a Vec");
-        }
-        #[cfg(test)]
-        TLS_OUT_PEAK.fetch_max(buf.capacity(), Ordering::Relaxed);
-    }
-
-    /// How much of the request being received is still to come, if that
-    /// makes it a large one (see [`DIRECT_MIN`]).
-    fn large_rest(&self) -> Option<usize> {
-        if let Some(v) = &self.value {
-            return Some(v.remaining());
-        }
-        if self.acc.is_empty() {
-            return None;
-        }
-        let rest = self.session.need(&self.acc)?.checked_sub(self.acc.len())?;
-        (rest >= DIRECT_MIN).then_some(rest)
-    }
-
-    /// Append `data` to `acc`.
-    fn keep(&mut self, data: &[u8]) {
-        debug_assert!(!self.filling);
-        if data.is_empty() {
-            return;
-        }
-        if self.acc.spare() < data.len() {
-            // Room for the whole request when its length is known, but no
-            // more than twice what has arrived: a length is a claim, not
-            // bytes on the wire.
-            let have = self.acc.len() + data.len();
-            let want = match self.session.need(&self.acc) {
-                Some(n) => n.saturating_sub(self.acc.len()).min(have),
-                None => 0,
-            };
-            self.acc
-                .reserve(data.len().max(want).max(RECV_BUF.min(have * 2)));
-        }
-        self.acc.extend_from_slice(data);
-    }
-}
-
 struct Conn {
     fd: OwnedFd,
     front: FrontId,
@@ -741,19 +502,6 @@ impl Slab {
     }
 }
 
-/// A listener a worker accepts connections for.
-struct Listening {
-    acceptor: Acceptor,
-    /// Its poll for a connection to accept is in flight.
-    polling: bool,
-    /// After a failed accept: poll again then.
-    retry: Option<Instant>,
-    /// Being stopped: its poll is being cancelled, and `stopped` is told
-    /// once that is done.
-    cancelling: bool,
-    stopped: Option<mpsc::Sender<()>>,
-}
-
 struct Worker {
     ring: Ring,
     bufs: BufRing,
@@ -818,7 +566,7 @@ impl Worker {
                 .map(|Reverse((t, ..))| *t)
                 .into_iter()
                 .chain(self.trim_at)
-                .chain(self.listeners.iter().flatten().filter_map(|l| l.retry))
+                .chain(self.next_retry())
                 .min()
                 .map(|t| t.saturating_duration_since(self.now));
             self.bufs.refill();
@@ -937,42 +685,9 @@ impl Worker {
         for cmd in cmds {
             match cmd {
                 Cmd::Conn(new) => self.adopt(new, guard),
-                Cmd::Listen(acceptor) => {
-                    let l = Listening {
-                        acceptor,
-                        polling: false,
-                        retry: None,
-                        cancelling: false,
-                        stopped: None,
-                    };
-                    let li = match self.listeners.iter().position(Option::is_none) {
-                        Some(li) => {
-                            self.listeners[li] = Some(l);
-                            li
-                        }
-                        None => {
-                            self.listeners.push(Some(l));
-                            self.listeners.len() - 1
-                        }
-                    };
-                    self.poll_listener(li);
-                }
-                Cmd::Unlisten(front, done) => match self.listener_of(front) {
-                    Some(li) => self.unlisten(li, Some(done)),
-                    None => drop(done.send(())),
-                },
-                // A listener that stopped meanwhile drops it: the slot goes
-                // to the next in line.
-                Cmd::Admitted(front, permit) => {
-                    if let Some(li) = self.listener_of(front) {
-                        self.listeners[li]
-                            .as_mut()
-                            .expect("a listener")
-                            .acceptor
-                            .admitted(permit);
-                        self.accept(li, guard);
-                    }
-                }
+                Cmd::Listen(acceptor) => self.listen(acceptor),
+                Cmd::Unlisten(front, done) => self.stop_listening(front, done),
+                Cmd::Admitted(front, permit) => self.admitted(front, permit, guard),
                 Cmd::Stop(front) => self.each(Some(front), |w, c| {
                     c.io.session.stop();
                     w.drive(c, guard);
@@ -980,11 +695,7 @@ impl Worker {
                 Cmd::Abort(front) => self.each(Some(front), Self::close),
                 Cmd::Exit => {
                     self.exiting = true;
-                    for li in 0..self.listeners.len() {
-                        if self.listeners[li].is_some() {
-                            self.unlisten(li, None);
-                        }
-                    }
+                    self.stop_all_listening();
                     self.each(None, Self::close);
                 }
                 #[cfg(test)]
@@ -993,126 +704,6 @@ impl Worker {
         }
         if !self.exiting {
             self.arm_wake();
-        }
-    }
-
-    /// The listener of `front` that is not being stopped, if any.
-    fn listener_of(&self, front: FrontId) -> Option<usize> {
-        self.listeners.iter().position(|l| {
-            l.as_ref()
-                .is_some_and(|l| !l.cancelling && l.acceptor.front() == front)
-        })
-    }
-
-    /// Wait for a connection on listener `li`.
-    fn poll_listener(&mut self, li: usize) {
-        let l = self.listeners[li].as_mut().expect("a listener");
-        let sqe = opcode::PollAdd::new(types::Fd(l.acceptor.fd()), libc::POLLIN as u32)
-            .build()
-            .user_data(user_data(LISTEN, li as u32, 0));
-        // SAFETY: names no buffer; the listener's fd is closed only once
-        // this poll has completed (see `unlisten`).
-        unsafe { self.ring.push(&sqe) };
-        self.inflight += 1;
-        l.polling = true;
-    }
-
-    fn on_listen(&mut self, li: usize, res: i32, guard: &Guard) {
-        let l = self.listeners[li].as_mut().expect("a listener");
-        l.polling = false;
-        if l.cancelling || self.exiting {
-            return self.unlisten(li, None);
-        }
-        if res < 0 {
-            warn!(error = %io::Error::from_raw_os_error(-res), "waiting for connections failed");
-            l.retry = Some(self.now + ACCEPT_BACKOFF);
-            return;
-        }
-        self.accept(li, guard);
-    }
-
-    /// Accept what is waiting on listener `li`, each connection under a
-    /// slot of the connection limit taken first, and deal them out to the
-    /// workers in turn; then poll for more. At the limit the listener waits
-    /// for a slot (`Cmd::Admitted`), and peers wait in its backlog.
-    fn accept(&mut self, li: usize, guard: &Guard) {
-        for n in 0..ACCEPT_BATCH {
-            let l = self.listeners[li].as_mut().expect("a listener");
-            // Only a waiting connection queues the listener for a slot.
-            if n > 0 && !l.acceptor.waiting() {
-                break;
-            }
-            let front = l.acceptor.front();
-            let mailbox = &self.mailbox;
-            if !l.acceptor.admit(|| Waker {
-                mailbox: mailbox.clone(),
-                front,
-            }) {
-                return;
-            }
-            match l.acceptor.accept() {
-                Ok(Some(new)) => self.deal(new, guard),
-                Ok(None) => {}
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) => {
-                    warn!(error = %e, "accept failed");
-                    l.retry = Some(self.now + ACCEPT_BACKOFF);
-                    return;
-                }
-            }
-        }
-        self.poll_listener(li);
-    }
-
-    /// Serve `new` on the next worker in turn.
-    fn deal(&mut self, new: NewConn, guard: &Guard) {
-        let i = self.peers.next.fetch_add(1, Ordering::Relaxed) % self.peers.mailboxes.len();
-        if i == self.index {
-            self.adopt(new, guard);
-        } else {
-            self.peers.mailboxes[i].send(Cmd::Conn(new));
-        }
-    }
-
-    /// Poll again the listeners whose accept failed a while ago.
-    fn retry_accepts(&mut self) {
-        for li in 0..self.listeners.len() {
-            if let Some(l) = &mut self.listeners[li]
-                && l.retry.is_some_and(|t| t <= self.now)
-            {
-                l.retry = None;
-                self.poll_listener(li);
-            }
-        }
-    }
-
-    /// Stop accepting on listener `li`: out of the queue for a slot, its
-    /// poll cancelled, and once that has completed, its fd closed and
-    /// `done` told.
-    fn unlisten(&mut self, li: usize, done: Option<mpsc::Sender<()>>) {
-        let l = self.listeners[li].as_mut().expect("a listener");
-        l.acceptor.stop();
-        if done.is_some() {
-            l.stopped = done;
-        }
-        if l.polling {
-            if !l.cancelling {
-                l.cancelling = true;
-                let sqe = opcode::AsyncCancel::new(user_data(LISTEN, li as u32, 0))
-                    .build()
-                    .user_data(user_data(UNLISTEN, li as u32, 0));
-                // SAFETY: names no buffer.
-                unsafe { self.ring.push(&sqe) };
-                self.inflight += 1;
-            }
-            // `on_listen` comes back here once the poll has completed.
-            return;
-        }
-        let l = self.listeners[li].take().expect("a listener");
-        // Dropped first: the fd is closed before the caller hears.
-        drop(l.acceptor);
-        if let Some(done) = l.stopped {
-            let _ = done.send(());
         }
     }
 
@@ -1154,15 +745,7 @@ impl Worker {
             idx,
             generation,
             tls,
-            io: Io {
-                session: new.session,
-                acc: InputBuf::default(),
-                value: None,
-                out: FrameWriter::unallocated(16 << 10, oxicache_wire::io::INLINE_BODY),
-                hold: false,
-                filling: false,
-                closing: None,
-            },
+            io: Io::new(new.session),
             tls_out: Vec::new(),
             tls_sent: 0,
             sending: false,
