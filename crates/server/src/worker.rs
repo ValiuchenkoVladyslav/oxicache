@@ -611,8 +611,8 @@ impl Io {
         TLS_OUT_PEAK.fetch_max(buf.capacity(), Ordering::Relaxed);
     }
 
-    /// How much of the request `acc` holds the start of is still to come,
-    /// if that makes it a large one (see [`DIRECT_MIN`]).
+    /// How much of the request being received is still to come, if that
+    /// makes it a large one (see [`DIRECT_MIN`]).
     fn large_rest(&self) -> Option<usize> {
         if let Some(v) = &self.value {
             return Some(v.remaining());
@@ -622,18 +622,6 @@ impl Io {
         }
         let rest = self.session.need(&self.acc)?.checked_sub(self.acc.len())?;
         (rest >= DIRECT_MIN).then_some(rest)
-    }
-
-    /// How much to receive straight into `acc`, if anything: the rest of a
-    /// large request, or after one (`sticky`) whatever comes.
-    fn direct_room(&self, sticky: bool) -> Option<usize> {
-        if self.closing.is_some() {
-            return None;
-        }
-        match self.large_rest() {
-            Some(rest) => Some(rest),
-            None => sticky.then_some(RECV_BUF),
-        }
     }
 
     /// Append `data` to `acc`.
@@ -758,9 +746,9 @@ struct Listening {
     polling: bool,
     /// After a failed accept: poll again then.
     retry: Option<Instant>,
-    /// Its poll is being cancelled: it is being stopped.
+    /// Being stopped: its poll is being cancelled, and `stopped` is told
+    /// once that is done.
     cancelling: bool,
-    /// Being stopped: tell this once its poll is cancelled.
     stopped: Option<mpsc::Sender<()>>,
 }
 
@@ -1009,9 +997,8 @@ impl Worker {
     /// The listener of `front` that is not being stopped, if any.
     fn listener_of(&self, front: FrontId) -> Option<usize> {
         self.listeners.iter().position(|l| {
-            l.as_ref().is_some_and(|l| {
-                !l.cancelling && l.stopped.is_none() && l.acceptor.front() == front
-            })
+            l.as_ref()
+                .is_some_and(|l| !l.cancelling && l.acceptor.front() == front)
         })
     }
 
@@ -1031,7 +1018,7 @@ impl Worker {
     fn on_listen(&mut self, li: usize, res: i32, guard: &Guard) {
         let l = self.listeners[li].as_mut().expect("a listener");
         l.polling = false;
-        if l.cancelling || l.stopped.is_some() || self.exiting {
+        if l.cancelling || self.exiting {
             return self.unlisten(li, None);
         }
         if res < 0 {
@@ -1247,42 +1234,27 @@ impl Worker {
         }
     }
 
-    /// Receive up to `room` bytes straight into `acc`. A request's length
-    /// is a claim, not bytes on the wire, so `acc` grows with what arrives:
-    /// doubling, and once half the request is in, by all of the rest in one
-    /// step, so the tail is not copied again.
+    /// Receive up to `room` bytes straight into `value`, or into `acc`. A
+    /// request's length is a claim, not bytes on the wire, so `acc` grows
+    /// with what arrives: doubling, and once half the request is in, by all
+    /// of the rest in one step, so the tail is not copied again.
     fn recv_direct(&mut self, c: &mut Conn, room: usize) {
-        if let Some(v) = &mut c.io.value {
-            let room = room.min(v.remaining());
-            let sqe = opcode::Recv::new(types::Fd(c.fd.as_raw_fd()), v.spare_ptr(), room as u32)
-                .build()
-                .user_data(user_data(DIRECT, c.idx, c.generation));
-            // SAFETY: the kernel writes at most `room` bytes, the rest of
-            // the value's, which do not move: `filling` keeps everything
-            // off `value` until the completion is reaped, and the
-            // connection (with `value`) is freed only once `ops` is zero.
-            // The fd is closed only then too.
-            unsafe { self.push(c, &sqe) };
-            c.io.filling = true;
-            c.recv = Recv::Direct;
-            return;
-        }
-        let acc = &mut c.io.acc;
-        let want = if acc.len() >= room {
-            room
-        } else {
-            room.min(acc.len().max(RECV_BUF))
+        let (ptr, room) = match &mut c.io.value {
+            Some(v) => (v.spare_ptr(), room.min(v.remaining())),
+            None => {
+                let acc = &mut c.io.acc;
+                acc.reserve(room.min(acc.len().max(RECV_BUF)));
+                (acc.spare_ptr(), acc.spare().min(room))
+            }
         };
-        acc.reserve(want);
-        let room = acc.spare().min(room);
-        let sqe = opcode::Recv::new(types::Fd(c.fd.as_raw_fd()), acc.spare_ptr(), room as u32)
+        let sqe = opcode::Recv::new(types::Fd(c.fd.as_raw_fd()), ptr, room as u32)
             .build()
             .user_data(user_data(DIRECT, c.idx, c.generation));
-        // SAFETY: the kernel writes at most `room` bytes into `acc`'s spare
-        // capacity, which stays where it is: `filling` keeps everything
-        // off `acc` until the completion is reaped, and the connection
-        // (with `acc`) is freed only once `ops` is zero. The fd is closed
-        // only then too.
+        // SAFETY: the kernel writes at most `room` bytes, into the rest of
+        // the value or `acc`'s spare capacity, which stay where they are:
+        // `filling` keeps everything off `value` and `acc` until the
+        // completion is reaped, and the connection (with both) is freed
+        // only once `ops` is zero. The fd is closed only then too.
         unsafe { self.push(c, &sqe) };
         c.io.filling = true;
         c.recv = Recv::Direct;
@@ -1308,10 +1280,8 @@ impl Worker {
                     c.io.fill_value();
                     c.io.serve_kept(guard);
                 }
-                c.sticky = match c.io.large_rest() {
-                    Some(_) => DIRECT_STICKY,
-                    None => c.sticky.saturating_sub(1),
-                };
+                // `drive` sets it again while a large request is coming.
+                c.sticky = c.sticky.saturating_sub(1);
             }
             0 => c.eof = true,
             e if e == -libc::ECANCELED => {}
@@ -1493,17 +1463,19 @@ impl Worker {
                 State::Notify | State::Linger { .. } => true,
                 State::Dead => false,
             };
-        // The rest of a large request goes straight into `acc`; a multishot
-        // receive is stopped first. Not while answers are being written:
-        // `acc` holds what they answer until then, and is served as soon as
-        // they are out, which a receive into it would hold up.
+        // The rest of a large request, and after one whatever comes, goes
+        // straight into `value` or `acc`; a multishot receive is stopped
+        // first. Not while answers are being written: `acc` holds what they
+        // answer until then, and is served as soon as they are out, which a
+        // receive into it would hold up.
         let direct = match (&c.tls, c.state) {
-            (None, State::Open) if want_recv => {
-                if c.io.large_rest().is_some() {
+            (None, State::Open) if want_recv && c.io.closing.is_none() => match c.io.large_rest() {
+                Some(rest) => {
                     c.sticky = DIRECT_STICKY;
+                    Some(rest)
                 }
-                c.io.direct_room(c.sticky > 0)
-            }
+                None => (c.sticky > 0).then_some(RECV_BUF),
+            },
             _ => None,
         };
         match (want_recv, c.recv) {
