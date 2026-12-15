@@ -56,6 +56,9 @@ const MAX_HELD_INPUT: usize = 256 << 10;
 /// A connection's input buffer grown past this by a large request is
 /// replaced once that request is served.
 const MAX_KEPT: usize = 1 << 20;
+/// Ciphertext buffer kept between sends; one grown past this by a large
+/// answer is freed once it is sent.
+const MAX_TLS_KEPT: usize = 64 << 10;
 /// Timer heap entries kept past two per live connection before the heap
 /// is rebuilt; small in tests, so they rebuild it often.
 const TIMER_SLACK: usize = if cfg!(test) { 0 } else { 1024 };
@@ -819,7 +822,13 @@ impl Worker {
                 self.send(c);
                 return;
             }
-            c.tls_out.clear();
+            // Kept for the next burst, unless a large answer grew it: an
+            // idle connection does not hold on to a copy of that.
+            if c.tls_out.capacity() > MAX_TLS_KEPT {
+                c.tls_out = Vec::new();
+            } else {
+                c.tls_out.clear();
+            }
             c.tls_sent = 0;
         } else {
             c.io.out.advance(n);
