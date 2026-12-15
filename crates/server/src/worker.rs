@@ -59,6 +59,15 @@ const MAX_KEPT: usize = 1 << 20;
 /// Ciphertext buffer kept between sends; one grown past this by a large
 /// answer is freed once it is sent.
 const MAX_TLS_KEPT: usize = 64 << 10;
+/// Answers are encrypted at most this much at a time, the next part once
+/// the last is sent: a large answer (up to `MAX_RESPONSE`) to a peer that
+/// reads slowly costs this much ciphertext, not a copy of all of it. A
+/// little under 256 KiB, so that with the records' overhead the buffer
+/// still fits in 256 KiB.
+const TLS_CHUNK: usize = 255 << 10;
+/// The largest ciphertext buffer any connection has held, for the tests.
+#[cfg(test)]
+pub(crate) static TLS_OUT_PEAK: AtomicUsize = AtomicUsize::new(0);
 /// Timer heap entries kept past two per live connection before the heap
 /// is rebuilt; small in tests, so they rebuild it often.
 const TIMER_SLACK: usize = if cfg!(test) { 0 } else { 1024 };
@@ -822,14 +831,17 @@ impl Worker {
                 self.send(c);
                 return;
             }
+            c.tls_out.clear();
+            c.tls_sent = 0;
+            // The next part of a large answer, in the same buffer.
+            if !c.io.out.is_empty() && self.send(c) {
+                return;
+            }
             // Kept for the next burst, unless a large answer grew it: an
             // idle connection does not hold on to a copy of that.
             if c.tls_out.capacity() > MAX_TLS_KEPT {
                 c.tls_out = Vec::new();
-            } else {
-                c.tls_out.clear();
             }
-            c.tls_sent = 0;
         } else {
             c.io.out.advance(n);
             if !c.io.out.is_empty() {
@@ -934,18 +946,32 @@ impl Worker {
         let sqe = if let Some(tls) = &mut c.tls {
             if c.tls_out.is_empty() {
                 if !c.io.out.is_empty() {
-                    // Without a buffer limit rustls takes everything, unless
-                    // the connection failed (a bad record in the input
-                    // these answer): then it takes nothing more, and only
-                    // its alert goes out before the close.
+                    // Up to `TLS_CHUNK` of the answers; without a buffer
+                    // limit rustls takes all of that, unless the connection
+                    // failed (a bad record in the input these answer): then
+                    // it takes nothing more, the answers are dropped, and
+                    // only its alert goes out before the close.
                     let mut w = tls.writer();
-                    let failed = c.io.out.slices().any(|s| w.write_all(s).is_err());
-                    debug_assert!(!failed || c.io.closing.is_some());
-                    c.io.out.advance(c.io.out.len());
+                    let mut taken = 0;
+                    for s in c.io.out.slices() {
+                        let s = &s[..s.len().min(TLS_CHUNK - taken)];
+                        if w.write_all(s).is_err() {
+                            debug_assert!(c.io.closing.is_some());
+                            taken = c.io.out.len();
+                            break;
+                        }
+                        taken += s.len();
+                        if taken == TLS_CHUNK {
+                            break;
+                        }
+                    }
+                    c.io.out.advance(taken);
                 }
                 while tls.wants_write() {
                     tls.write_tls(&mut c.tls_out).expect("writes into a Vec");
                 }
+                #[cfg(test)]
+                TLS_OUT_PEAK.fetch_max(c.tls_out.capacity(), Ordering::Relaxed);
                 if c.tls_out.is_empty() {
                     return false;
                 }

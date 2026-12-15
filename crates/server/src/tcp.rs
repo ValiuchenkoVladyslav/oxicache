@@ -1689,6 +1689,47 @@ mod tests {
         }
     }
 
+    /// A large answer is encrypted a part at a time, each once the last is
+    /// sent: a TLS peer that asks for a large value holds a bounded
+    /// ciphertext buffer, not a copy of the whole answer (a peer that does
+    /// not read would otherwise pin one per request).
+    #[tokio::test]
+    async fn a_large_tls_answer_is_encrypted_in_parts() {
+        let cache = Arc::new(Cache::for_tests(64 << 20, 1));
+        let opts = opts().tls(Some(crate::tls::testing::server()));
+        let s = Server::bind("127.0.0.1:0".parse().unwrap(), cache, opts)
+            .unwrap()
+            .start();
+        let (connector, name) = crate::tls::testing::client();
+        let tcp = TcpStream::connect(s.local_addr()).await.unwrap();
+        let mut c = connector.connect(name, tcp).await.unwrap();
+        let big: Vec<u8> = (0..4u32 << 20).map(|i| (i % 251) as u8).collect();
+        let set = wire::encode_set(b"k", &big);
+        let mut req = wire::encode_header(Op::Auth as u8, 1).to_vec();
+        req.push(b't');
+        req.extend_from_slice(&wire::encode_header(Op::Set as u8, set.len()));
+        req.extend_from_slice(&set);
+        for _ in 0..2 {
+            req.extend_from_slice(&wire::encode_header(Op::Get as u8, 1));
+            req.push(b'k');
+        }
+        c.write_all(&req).await.unwrap();
+        let mut hdr = [0u8; wire::HEADER_LEN];
+        for _ in 0..2 {
+            c.read_exact(&mut hdr).await.unwrap();
+            assert_eq!(wire::decode_header(&hdr), (Status::Ok as u8, 0));
+        }
+        for _ in 0..2 {
+            c.read_exact(&mut hdr).await.unwrap();
+            assert_eq!(wire::decode_header(&hdr), (Status::Ok as u8, big.len()));
+            let mut body = vec![0u8; big.len()];
+            c.read_exact(&mut body).await.unwrap();
+            assert!(body == big);
+        }
+        let peak = crate::worker::TLS_OUT_PEAK.load(Ordering::Relaxed);
+        assert!(peak <= 256 << 10, "ciphertext buffer grew to {peak} bytes");
+    }
+
     /// A record that fails to decrypt, after records whose requests were
     /// answered in the same receive: the alert goes out, the connection
     /// closes, and the worker serves on.
