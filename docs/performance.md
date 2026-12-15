@@ -2047,3 +2047,134 @@ against 79–81 MiB over eight runs.
 The flush thresholds of round 27 stay. Flushing large entries every 64 entries or
 256 KiB, or every 16 or 64 KiB, did not move the throughput or peak memory of the 4 KiB
 shapes beyond the spread between runs.
+
+## Round 31: io_uring event loops instead of tokio (2026-12-15)
+
+The server no longer uses tokio or tokio-rustls. Each worker thread (one per CPU) runs its
+own event loop over its own io_uring, through the `io-uring` crate's raw bindings: no
+general-purpose runtime on top. The protocols became sans-IO sessions (`Session` in
+`worker.rs`, implemented by the framed protocol in `tcp.rs` and by HTTP/1.1 in `h1.rs`) that
+turn input bytes into queued answers. The worker owns the socket, the buffers, TLS and the
+deadlines. The client library, the CLI and its `bench` stay on tokio. `oxicache-wire`'s
+async helpers moved behind a `tokio` feature, which the client enables.
+
+How a worker runs:
+
+- **Ring setup.** `SINGLE_ISSUER | DEFER_TASKRUN | COOP_TASKRUN | SUBMIT_ALL`, 256
+  submission and 1,024 completion entries. Completion work (copying received data, posting
+  completions) runs only when the worker waits, in one batch. Every submission made while
+  handling a batch goes to the kernel in the same `io_uring_enter` that waits for the next
+  batch, with the next deadline as its timeout. The queues are small on purpose: the
+  kernel's pages for them count in the process's RSS whether they are used or not
+  (1,024/8,192 entries cost 0.4 MiB idle for two workers).
+- **Receive.** One multishot receive per connection, into a ring of provided buffers that
+  each worker shares between its connections (128 × 32 KiB of address space). A connection
+  waiting for input holds no buffer. The kernel takes buffers in ring order, so a ring
+  holding all of them cycles through every one and makes them all resident (2 × 4 MiB,
+  +6.6 MiB of RSS after the 4 KiB profile when tried). The ring therefore holds only 16
+  at first, refilled before each wait from a LIFO stack of free buffers, and doubles that
+  target whenever a receive finds it empty. The same few warm buffers go round: after the
+  4 KiB profile the 2 × 4 MiB mapping had 10–20 KiB resident.
+- **Requests are served from the kernel's buffer.** Only a request that a buffer ends in
+  the middle of is copied, into an accumulation buffer of the connection's own, and only
+  as many bytes as complete it (the session reports the request's length). That buffer
+  is freed as soon as it is empty.
+- **One send per drained burst.** A receive only marks its connection. Once the whole
+  batch of completions has been handled, each marked connection is driven once: one
+  `send` (or `sendmsg` over the answer queue's pieces) with everything that the batch's
+  receives answered. Before this, a connection whose burst arrived in several receives sent
+  after the first one, and the later receives of the burst were copied aside until that
+  send completed (4 KiB profile, runs a few minutes apart: 2.95–3.27 → 2.25–2.45 µs per request). One send is in
+  flight per connection. Input that arrives during a send is kept, and served after the
+  send completes, as the tokio server's flush-then-read did. Past 256 KiB of kept input the
+  receive is cancelled until the answers are out. The answer queue is allocated at the first
+  answer and freed after each complete flush, so an idle connection holds no buffer.
+- **Accept balancing.** Each listener has a blocking accept thread. It waits in `poll`,
+  then takes a slot under the shared connection limit, then `accept`s, and hands the socket
+  round-robin to a worker through a mailbox and an eventfd that a read on every ring
+  watches. Not multishot accept: the limit must keep connections in the listen backlog, so
+  a slot has to be taken before each accept, which an always-armed accept cannot wait for.
+  `SO_REUSEPORT` per worker would also split one budget across sockets that cannot see each
+  other. Accepting is not on any request's path. The slot is now taken after `poll`, no
+  longer before a blocking `accept`, so an idle listener holds none. Waiting listeners are
+  served in arrival order (they were woken in no particular order before), so with one slot
+  left the front end that has a connection waiting gets it.
+- **Timers.** Each connection keeps its deadline (AUTH, handshake, idle, write, linger). One
+  binary heap per worker holds at most one live entry per connection: a deadline that moves
+  later costs a store, an earlier one a push. Stale entries are skipped when they surface,
+  and the heap is rebuilt once they outnumber the live ones.
+- **TLS** is a rustls `ServerConnection` fed by hand. `read_tls` reads straight from the
+  received buffer, and every complete record is decrypted and served before the answers
+  are encrypted and sent in one send (what `Drained` did since round 10). `close_notify`
+  goes out before a lingering close.
+- **Close and shutdown.** Closing a connection cancels everything it has in flight
+  (`ASYNC_CANCEL` by fd, all). Its socket is closed and its slot under the limit given back
+  only when the last of those completions is reaped, so no buffer or fd is reused under an
+  operation. `Server::start` returns a `Running` handle. `shutdown()` stops accepting (a
+  `shutdown(2)` on the listener wakes its `poll`), tells the sessions (HTTP closes each
+  connection once it has no request in progress; framed connections keep being served),
+  waits up to the drain timeout, then aborts the rest. Dropping the handle aborts at once. `main` blocks SIGINT and SIGTERM
+  before any thread starts and waits for them with `sigwait`.
+
+Behaviour is unchanged, with two exceptions. A framed connection's answers per burst are
+now capped at 1 MiB, as HTTP's already were (the rest of the burst is served after that
+write). Its idle clock now restarts after a write completes, as round 22 made HTTP's do.
+
+The server is Linux only (6.1 or later for `DEFER_TASKRUN`), and it needs io_uring at all.
+Docker's default seccomp profile refuses io_uring, so under it the server stops at startup
+with `setting up io_uring: ...`, and so does a kernel with `kernel.io_uring_disabled` set
+(README).
+
+Not tried: registered (direct) descriptors and a registered ring fd. They would save an fd
+lookup per operation and per `io_uring_enter`, but sockets accepted on the accept thread
+would have to be installed into every ring's table.
+
+Measured on a 4-vCPU cloud VM (kernel 6.18), shared, not the machine above. Server on CPUs
+0–1 (two workers, two shards), the tokio build's `oxicache-cli bench` on CPUs 2–3 for both
+servers, `--capacity 256M`, `--max-conns 20000`. Each run starts a fresh server, then a 2 s
+warm-up and a 6 s measured run, alternating tokio/io_uring. Three rounds for every
+profile, five more for the 64-connection profiles, six more for 1 KiB and 4 KiB. 128 B values
+and 10 % writes unless stated. Server CPU is utime + stime from `/proc/<pid>/stat` per
+request. RSS is VmRSS, and peak is VmHWM at the end of the run. The 10k-connection
+figure is 10,000 connections opened and authenticated by a script, then held idle for a
+second.
+
+| memory | tokio | io_uring |
+|---|---|---|
+| idle, no connections | 3.8–3.9 MiB | 3.6–3.7 MiB |
+| 10,000 idle authenticated connections | 139.5–139.6 MiB | 10.7–11.0 MiB |
+
+| profile | req/s, tokio | req/s, io_uring | µs CPU/req, tokio | µs CPU/req, io_uring | peak RSS, tokio | peak RSS, io_uring |
+|---|---|---|---|---|---|---|
+| 8 × 1 | 110–118k | 121–126k | 8.91–9.54 | 7.99–8.91 | 15.3 MiB | 14.7–15.0 MiB |
+| 64 × 1 | 162–198k (186k) | 171–230k (193k) | 7.59 | 7.03 | 25.4 MiB | 20.6 MiB |
+| 8 × 16 pipelined | 530–682k | 614–634k | 1.03–1.20 | 0.96–1.02 | 24.2–26.2 MiB | 23.6–23.8 MiB |
+| 64 × 2 | 287–342k (306k) | 290–327k (307k) | 4.12 | 3.83 | 27.2 MiB | 22.7 MiB |
+| 1 KiB, 50 % writes, 8 × 16 | 359–604k (467k) | 406–542k (474k) | 1.76 | 1.67 | 118.4 MiB | 118.2 MiB |
+| 4 KiB, 90 % writes, 12 × 32 | 352–497k (436k) | 359–481k (438k) | 2.54 | 2.52 | 270.7 MiB | 272.7 MiB |
+| TLS, 8 × 16 | 589–672k | 592–642k | 1.20–1.42 | 1.09–1.25 | 25.0–27.0 MiB | 24.5 MiB |
+| TLS, 64 × 1 | 163–194k (175k) | 163–185k (180k) | 8.37 | 7.61 | 25.2 MiB | 20.9 MiB |
+
+Ranges over the three rounds. For the profiles with more runs, the ranges are over all of
+them, and the figures in parentheses and the single figures are medians.
+
+- **Memory.** 10,000 idle connections cost 0.7 KiB each instead of 13.9 KiB: no read
+  buffer, no write buffer and no task per connection, only the session, the TLS state if
+  any, and the kernel's socket. Under load the peak is lower in every profile but 4 KiB
+  writes: by 4–5 MiB with 64 connections (lower in 8 of 8 runs), 0.2–0.6 MiB with eight.
+  The 4 KiB profile is level. Its peak is the cache at capacity, and run to run it moves
+  268.6–281.7 MiB on both builds with how full the cache's last 8 MiB slabs are when the
+  run ends (lower in 3 of 9 pairs). The server's own share there is the 10–20 KiB of
+  receive buffers above and answer queues that are freed after each send.
+- **Server CPU per request** is lower in every profile, by 2–10 % in median (8 × 16:
+  1.13 → 1.02, 64 × 1: 7.59 → 7.03, TLS 64 × 1: 8.37 → 7.61, TLS 8 × 16: 1.25 → 1.22). It is
+  level only with 4 KiB writes, where copying values into the cache dominates
+  (2.54 → 2.52). Round 10 expected about this much: the syscalls io_uring saves were a few
+  percent of a request, and the TCP stack, which it does not touch, is most of the rest.
+- **Throughput** is higher in median in every profile, and summed over the eight profiles
+  2.88M → 2.97M req/s (+2.9 %). The generator is the limit, not the server. The bench
+  client used 1.63–2.00 of its two CPUs in every run of both builds, the server well under
+  its two. So req/s follows the client's own CPU per request, which moved 10–15 % between
+  runs of the same build on this shared VM. The gain is clear only for 8 × 1 (+8 %, 3 of
+  3), where the client's CPU per request also fell (16.4 → 15.1 µs, medians). 64 × 2,
+  1 KiB and 4 KiB are within half a percent to 1.5 % in median, faster in 4–6 of 8–9 pairs.

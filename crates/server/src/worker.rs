@@ -11,15 +11,15 @@
 //!   Complete requests are served straight from the ring's buffer; only a
 //!   request that a buffer ends in the middle of is copied, into a buffer of
 //!   the connection's own that is freed once it is empty again.
-//! - Every complete request a connection has buffered is answered before
-//!   one send of all the answers, and the next input is served only once
-//!   that send is done: pipelined requests cost one send each way.
+//! - Every receive in one batch of completions is served before one send
+//!   of all the answers, and the next input is served only once that send
+//!   is done: pipelined requests cost one send each way.
 //! - Every submission made while handling one batch of completions goes to
 //!   the kernel with the one `io_uring_enter` that waits for the next batch.
 //! - Deadlines are kept per connection and checked against one timer heap
 //!   per worker, which holds at most one entry per connection: a request
 //!   that moves a deadline later costs a store, not a timer.
-//! - TLS is rustls's unbuffered core driven by hand: every record of a
+//! - TLS is a rustls `ServerConnection` fed by hand: every record of a
 //!   receive is decrypted and its requests served before the answers are
 //!   encrypted and sent together.
 //!
@@ -43,9 +43,12 @@ use tracing::debug;
 use crate::uring::{BufRing, Cqe, Ring};
 
 /// Provided buffers per worker, and their size: a receive takes one buffer
-/// and fills it with as much as the socket holds, up to its size.
+/// and fills it with as much as the socket holds, up to its size. Only
+/// [`RECV_QUEUED`] are handed to the kernel at first, more once a receive
+/// finds none left; a buffer costs memory only once data lands in it.
 const RECV_BUFS: u16 = 128;
 const RECV_BUF: usize = 32 << 10;
+const RECV_QUEUED: u16 = 16;
 /// Input kept while answers are being written is capped here: past it the
 /// receive is cancelled until the answers are out, so a peer that sends
 /// without reading is held back by TCP, not by our memory.
@@ -430,6 +433,8 @@ struct Conn {
     deadline: Option<Instant>,
     /// The earliest timer heap entry for this connection, if any.
     timer: Option<Instant>,
+    /// Received input; driven once the batch of completions is handled.
+    dirty: bool,
 }
 
 /// The connections, by slot. A slot is reused only once every request of
@@ -495,12 +500,14 @@ struct Worker {
     inflight: usize,
     now: Instant,
     exiting: bool,
+    /// Connections that received input in this batch of completions.
+    dirty: Vec<(u32, u32)>,
 }
 
 impl Worker {
     fn new(mailbox: Arc<Mailbox>) -> io::Result<Self> {
         let ring = Ring::new()?;
-        let bufs = BufRing::new(&ring, 0, RECV_BUFS, RECV_BUF)?;
+        let bufs = BufRing::new(&ring, 0, RECV_BUFS, RECV_BUF, RECV_QUEUED)?;
         Ok(Self {
             ring,
             bufs,
@@ -511,6 +518,7 @@ impl Worker {
             inflight: 0,
             now: Instant::now(),
             exiting: false,
+            dirty: Vec::new(),
         })
     }
 
@@ -522,6 +530,7 @@ impl Worker {
                 .timers
                 .peek()
                 .map(|Reverse((t, ..))| t.saturating_duration_since(self.now));
+            self.bufs.refill();
             if let Err(e) = self.ring.submit_and_wait(wait) {
                 panic!("io_uring_enter: {e}");
             }
@@ -532,6 +541,7 @@ impl Worker {
             for c in cqes.drain(..) {
                 self.complete(c, &cx);
             }
+            self.drive_dirty(&cx);
             drop(guard);
             self.expire();
         }
@@ -676,6 +686,7 @@ impl Worker {
             first: new.first,
             deadline: None,
             timer: None,
+            dirty: false,
         });
         self.drive(&mut c, cx);
         self.settle(c);
@@ -692,18 +703,37 @@ impl Worker {
                 // SAFETY: the kernel wrote `n` bytes to buffer `bid` and
                 // hands it to us until it is recycled below; nothing here
                 // keeps the slice past that.
-                let data = unsafe { &*self.bufs.get(bid, n as usize) };
+                let data = unsafe { &*self.bufs.take(bid, n as usize) };
                 self.input(c, data, cx);
                 self.bufs.recycle(bid);
             }
             0 => c.eof = true,
-            e if e == -libc::ENOBUFS || e == -libc::ECANCELED => {}
+            e if e == -libc::ENOBUFS => self.bufs.starved(),
+            e if e == -libc::ECANCELED => {}
             e => {
                 debug!(error = %io::Error::from_raw_os_error(-e), "receive failed");
                 return self.close(c);
             }
         }
-        self.drive(c, cx);
+        // Every receive of the batch is served first, then the answers
+        // go out in one send: one write per drained burst, and nothing held
+        // back (and copied) because a send went out mid-burst.
+        if !c.dirty {
+            c.dirty = true;
+            self.dirty.push((c.idx, c.generation));
+        }
+    }
+
+    fn drive_dirty(&mut self, cx: &Cx<'_>) {
+        for (idx, generation) in std::mem::take(&mut self.dirty) {
+            if self.conns.get_mut(idx, generation).is_none() {
+                continue;
+            }
+            let mut c = self.conns.take(idx);
+            c.dirty = false;
+            self.drive(&mut c, cx);
+            self.settle(c);
+        }
     }
 
     /// Hand received bytes to the connection.

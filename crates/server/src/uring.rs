@@ -10,10 +10,14 @@ use std::time::Duration;
 
 use io_uring::{IoUring, cqueue, squeue, types};
 
-/// Submission queue entries; the completion queue gets [`CQ_PER_SQ`] times
-/// as many, since every multishot receive posts many completions per entry.
-const SQ_ENTRIES: u32 = 1024;
-const CQ_PER_SQ: u32 = 8;
+/// Submission queue entries; a full queue is submitted as it goes, so this
+/// only bounds the batch. The completion queue gets [`CQ_PER_SQ`] times as
+/// many, since every multishot receive posts many completions per entry;
+/// past that the kernel keeps them on its overflow list rather than drop
+/// them. Both are small on purpose: the kernel's pages for them count
+/// against the process's RSS whether used or not.
+const SQ_ENTRIES: u32 = 256;
+const CQ_PER_SQ: u32 = 4;
 
 /// A completion, copied out of the ring so the queue can be released
 /// before it is handled (handling it pushes new submissions).
@@ -156,9 +160,16 @@ impl Drop for Mapping {
 /// A ring of provided buffers (`IORING_REGISTER_PBUF_RING`): the kernel
 /// picks one when data arrives for a multishot receive, so a connection
 /// waiting for input holds no buffer of its own. A buffer is the worker's
-/// again once its completion is reaped, and goes back to the kernel with
+/// again once its completion is reaped, and goes back with
 /// [`recycle`](Self::recycle) as soon as its bytes have been consumed or
 /// copied.
+///
+/// The kernel takes buffers in ring order, so a ring holding every buffer
+/// would cycle through all of them and make all of them resident. Instead
+/// the ring holds only [`target`](Self::starved) of them, refilled from a
+/// stack of free ones before each wait: the same few, recently used (and
+/// still cached) buffers go round, and the rest are never touched unless
+/// a burst needs them.
 pub(crate) struct BufRing {
     /// `count` ring entries; the shared tail is in the first one.
     entries: Mapping,
@@ -168,13 +179,20 @@ pub(crate) struct BufRing {
     /// Our copy of the tail; the kernel reads the shared one.
     tail: u16,
     group: u16,
+    /// Buffers neither in the ring nor being handled; the last one
+    /// recycled on top.
+    free: Vec<u16>,
+    /// Buffers in the ring that the kernel has not taken yet.
+    queued: u16,
+    /// How many to keep queued.
+    target: u16,
 }
 
 impl BufRing {
     /// `count` (a power of two) buffers of `size` bytes, registered with
-    /// `ring` as buffer group `group`.
-    pub fn new(ring: &Ring, group: u16, count: u16, size: usize) -> io::Result<Self> {
-        assert!(count.is_power_of_two());
+    /// `ring` as buffer group `group`, `initial` of them queued at first.
+    pub fn new(ring: &Ring, group: u16, count: u16, size: usize, initial: u16) -> io::Result<Self> {
+        assert!(count.is_power_of_two() && initial <= count);
         let page = 4096;
         let entries_len =
             (usize::from(count) * size_of::<types::BufRingEntry>()).next_multiple_of(page);
@@ -197,10 +215,11 @@ impl BufRing {
             mask: count - 1,
             tail: 0,
             group,
+            free: (0..count).rev().collect(),
+            queued: 0,
+            target: initial,
         };
-        for bid in 0..count {
-            r.recycle(bid);
-        }
+        r.refill();
         Ok(r)
     }
 
@@ -208,30 +227,58 @@ impl BufRing {
         self.group
     }
 
-    /// The first `len` bytes of buffer `bid`, as a raw slice: the caller
-    /// must not hold it past [`recycle`](Self::recycle)`(bid)`.
-    pub fn get(&self, bid: u16, len: usize) -> *const [u8] {
+    /// The `len` bytes a completion says the kernel put in buffer `bid`,
+    /// as a raw slice: the caller must not hold it past
+    /// [`recycle`](Self::recycle)`(bid)`.
+    pub fn take(&mut self, bid: u16, len: usize) -> *const [u8] {
+        self.queued -= 1;
+        self.get(bid, len)
+    }
+
+    fn get(&self, bid: u16, len: usize) -> *const [u8] {
         assert!(bid <= self.mask && len <= self.size);
         // SAFETY: in bounds of the mapping, checked above.
         let start = unsafe { self.bufs.ptr.as_ptr().add(usize::from(bid) * self.size) };
         std::ptr::slice_from_raw_parts(start, len)
     }
 
-    /// Give buffer `bid` back to the kernel.
+    /// Buffer `bid` is free again.
     pub fn recycle(&mut self, bid: u16) {
+        self.free.push(bid);
+    }
+
+    /// A receive found the ring empty: keep more queued from now on.
+    pub fn starved(&mut self) {
+        self.target = (self.target * 2).min(self.mask + 1);
+    }
+
+    /// Queue free buffers until [`target`](Self::starved) are; call before
+    /// waiting.
+    pub fn refill(&mut self) {
+        if self.queued >= self.target || self.free.is_empty() {
+            return;
+        }
         let entries = self.entries.ptr.as_ptr().cast::<types::BufRingEntry>();
-        // SAFETY: the slot at `tail` is one the kernel has consumed (there
-        // are as many slots as buffers and every buffer is either in the
-        // ring or with us), so writing it races nothing; `tail` points at
-        // the `resv` field of entry 0, a `u16` the kernel only reads.
-        unsafe {
-            let e = &mut *entries.add(usize::from(self.tail & self.mask));
-            e.set_addr(self.get(bid, 0).cast::<u8>() as u64);
-            e.set_len(self.size as u32);
-            e.set_bid(bid);
+        while self.queued < self.target
+            && let Some(bid) = self.free.pop()
+        {
+            // SAFETY: the slot at `tail` is one the kernel has consumed
+            // (there are as many slots as buffers, and at most `queued`
+            // of them are unconsumed), so writing it races nothing.
+            unsafe {
+                let e = &mut *entries.add(usize::from(self.tail & self.mask));
+                e.set_addr(self.get(bid, 0).cast::<u8>() as u64);
+                e.set_len(self.size as u32);
+                e.set_bid(bid);
+            }
             self.tail = self.tail.wrapping_add(1);
+            self.queued += 1;
+        }
+        // SAFETY: `tail` points at the `resv` field of entry 0, a `u16` the
+        // kernel only reads.
+        unsafe {
             let tail = types::BufRingEntry::tail(entries).cast_mut();
-            // Release: the entry is written before the kernel can see it.
+            // Release: the entries are written before the kernel sees them.
             AtomicU16::from_ptr(tail).store(self.tail, Ordering::Release);
         }
     }
