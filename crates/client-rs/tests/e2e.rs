@@ -9,7 +9,7 @@ use oxicache_client::{Batch, Client, Error, ServerName, Tls};
 use oxicache_server::{Cache, Options, Running, Server};
 use oxicache_wire::Status;
 
-/// A running server; dropping it stops the accept loop and every
+/// A running server; dropping it stops accepting and closes every
 /// connection it serves.
 struct Served {
     server: Running,

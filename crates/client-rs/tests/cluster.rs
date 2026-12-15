@@ -10,7 +10,7 @@ use oxicache_client::{Batch, Client, Cluster, Error, Failover, ServerName, Tls};
 use oxicache_server::{Cache, Options, Running, Server};
 use oxicache_wire::{KEEPALIVE, Status};
 
-/// A running server; dropping it stops the accept loop and every
+/// A running server; dropping it stops accepting and closes every
 /// connection it serves. The cache is small, so an oversized value is
 /// refused without allocating much.
 struct Served {

@@ -2081,8 +2081,9 @@ there is no accept thread.
   warm buffers go round. The ring grows (doubling its target) only when a receive found it
   empty while at least half as many connections as its target had input waiting to be
   served, i.e. when many connections really are receiving at once, not because one
-  connection's burst outran the refill. Once a second, buffers no receive has taken since the last check are given back
-  to the kernel (`MADV_DONTNEED`) and the target halves again if nothing needed more.
+  connection's burst outran the refill. Once a second, buffers no receive has taken since
+  the last check are given back to the kernel (`MADV_DONTNEED`) and the target halves
+  again if nothing needed more.
 - **Requests are served from the kernel's buffer.** Only a request that a buffer ends in
   the middle of is copied, into an input buffer of the connection's own, and only as many
   bytes as complete it (the session reports the request's length). That buffer is freed as
