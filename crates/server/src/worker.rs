@@ -356,20 +356,22 @@ impl Workers {
         &self.0.peers.mailboxes
     }
 
-    /// Accept `acceptor`'s connections on one of the workers, which deals
-    /// them out to all of them in turn; returns which, for
-    /// [`unlisten`](Self::unlisten).
-    pub fn listen(&self, acceptor: Acceptor) -> usize {
-        let i = acceptor.front() as usize % self.len();
-        self.mailboxes()[i].send(Cmd::Listen(acceptor));
-        i
+    /// The worker that accepts `front`'s connections.
+    fn listening(&self, front: FrontId) -> &Mailbox {
+        &self.mailboxes()[front as usize % self.len()]
     }
 
-    /// Stop accepting `front`'s connections on worker `i`; returns once
-    /// none will be accepted any more and the listener is not in use.
-    pub fn unlisten(&self, i: usize, front: FrontId) {
+    /// Accept `acceptor`'s connections on one of the workers, which deals
+    /// them out to all of them in turn.
+    pub fn listen(&self, acceptor: Acceptor) {
+        self.listening(acceptor.front()).send(Cmd::Listen(acceptor));
+    }
+
+    /// Stop accepting `front`'s connections; returns once none will be
+    /// accepted any more and the listener is not in use.
+    pub fn unlisten(&self, front: FrontId) {
         let (tx, rx) = mpsc::channel();
-        self.mailboxes()[i].send(Cmd::Unlisten(front, tx));
+        self.listening(front).send(Cmd::Unlisten(front, tx));
         // An error: the worker is gone, and its listener with it.
         let _ = rx.recv();
     }

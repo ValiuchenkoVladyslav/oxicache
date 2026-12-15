@@ -412,10 +412,10 @@ impl<P> Front<P> {
             session: self.session,
             permit: None,
         };
-        let worker = self.shared.workers.listen(acceptor);
+        self.shared.workers.listen(acceptor);
         Running {
             front: self,
-            worker: Some(worker),
+            listening: true,
         }
     }
 }
@@ -425,8 +425,8 @@ impl<P> Front<P> {
 /// returns. [`shutdown`](Self::shutdown) stops gracefully.
 pub struct Running<P = Framed> {
     front: Front<P>,
-    /// The worker accepting its connections, until that stops.
-    worker: Option<usize>,
+    /// Its connections are being accepted.
+    listening: bool,
 }
 
 impl<P> std::ops::Deref for Running<P> {
@@ -456,11 +456,11 @@ impl<P> Running<P> {
     }
 
     fn stop_accepting(&mut self) {
-        let Some(worker) = self.worker.take() else {
+        if !std::mem::take(&mut self.listening) {
             return;
-        };
+        }
         let shared = &self.front.shared;
-        shared.workers.unlisten(worker, shared.id);
+        shared.workers.unlisten(shared.id);
         // Refuse new connections from here on; those in the backlog are
         // reset when the listener closes.
         // SAFETY: plain syscall on a socket we own.
@@ -558,16 +558,10 @@ impl Acceptor {
     }
 
     /// Accept a connection under the slot taken for it: `Ok(None)` if it
-    /// was gone or not served, and `WouldBlock` if none is waiting. On an
+    /// could not be set up, and `WouldBlock` if none is waiting. On an
     /// error the slot goes back.
     pub fn accept(&mut self) -> std::io::Result<Option<NewConn>> {
-        let (stream, remote) = match self.listener.accept() {
-            Ok(accepted) => accepted,
-            Err(e) => {
-                self.permit = None;
-                return Err(e);
-            }
-        };
+        let (stream, remote) = self.listener.accept().inspect_err(|_| self.permit = None)?;
         let permit = self.permit.take();
         debug!(%remote, "connection open");
         if let Err(e) = stream.set_nodelay(true) {
