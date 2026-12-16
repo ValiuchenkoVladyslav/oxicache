@@ -94,7 +94,7 @@ pub(super) struct Io {
     pub(super) acc: InputBuf,
     /// The rest of a large request whose start was in `acc`, being
     /// received straight where it stays (see [`Session::vacant`]); `acc`
-    /// is empty meanwhile.
+    /// is empty until all of it is in.
     pub(super) value: Option<Vacant>,
     pub(super) out: FrameWriter,
     /// Serve nothing until the queued answers are written.
@@ -131,6 +131,11 @@ impl Io {
                 v.extend(part);
                 data = rest;
                 self.fill_value();
+                if self.value.is_some() {
+                    // Still coming, or all in and held back with the
+                    // rest: what follows it waits in `acc`.
+                    return self.keep(data);
+                }
                 continue;
             }
             if self.hold {
@@ -159,9 +164,11 @@ impl Io {
         }
     }
 
-    /// Serve what `acc` holds.
+    /// Serve the large request in `value` if all of it is in, then what
+    /// `acc` holds (which came after it).
     pub(super) fn serve_kept(&mut self, guard: &Guard) {
         debug_assert!(!self.filling);
+        self.fill_value();
         if self.acc.is_empty() || self.hold || self.closing.is_some() {
             return;
         }
@@ -195,9 +202,12 @@ impl Io {
         self.value = Some(v);
     }
 
-    /// Serve the large request in `value` if all of it is in.
-    pub(super) fn fill_value(&mut self) {
-        if self.value.as_ref().is_some_and(|v| v.remaining() == 0) {
+    /// Serve the large request in `value` if all of it is in. Not while
+    /// `hold`: a send may be reading `out`, and an answer added now could
+    /// move it; [`serve_kept`](Self::serve_kept) serves it once the send
+    /// is done.
+    fn fill_value(&mut self) {
+        if !self.hold && self.value.as_ref().is_some_and(|v| v.remaining() == 0) {
             let v = self.value.take().expect("checked above");
             self.session.filled(v, &mut self.out);
             #[cfg(test)]
@@ -283,5 +293,61 @@ impl Io {
         }
         #[cfg(test)]
         TLS_OUT_PEAK.fetch_max(buf.capacity(), Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use oxicache_core::Cache;
+    use oxicache_wire::encode_header;
+
+    use super::*;
+
+    /// Answers each `serve` call with one empty frame of tag 9, and a
+    /// filled value with an empty `Ok`.
+    struct Values(Arc<Cache>);
+
+    impl Session for Values {
+        fn serve(&mut self, input: &[u8], out: &mut FrameWriter, _: &Guard) -> (usize, Next) {
+            out.header(9, 0);
+            (input.len(), Next::Read)
+        }
+        fn filled(&mut self, v: Vacant, out: &mut FrameWriter) {
+            self.0.insert(v);
+            out.header(0, 0);
+        }
+        fn read_deadline(&mut self, _: Instant) -> Option<Instant> {
+            None
+        }
+        fn flush_deadline(&self, _: Instant, _: bool) -> Option<Instant> {
+            None
+        }
+    }
+
+    /// The end of a large value that arrives while a send is reading `out`
+    /// (`hold`) is not answered into `out`, which the answer could move
+    /// under the send; it is answered once the send is done, before the
+    /// input that followed it.
+    #[test]
+    fn a_value_completed_during_a_send_is_answered_after_it() {
+        let cache = Arc::new(Cache::for_tests(1 << 20, 1));
+        let mut io = Io::new(Box::new(Values(cache.clone())));
+        let guard = oxicache_core::epoch::pin();
+        io.value = Some(cache.vacant(b"k", 8, 0).unwrap());
+        io.hold = true;
+        io.feed(b"01234567next", &guard);
+        assert!(io.out.is_empty(), "answered while a send reads `out`");
+        assert!(cache.get(b"k").is_none());
+
+        io.hold = false;
+        io.serve_kept(&guard);
+        assert!(io.value.is_none() && io.acc.is_empty());
+        assert_eq!(
+            io.out.take(),
+            [encode_header(0, 0), encode_header(9, 0)].concat()
+        );
+        assert_eq!(cache.get(b"k").unwrap().value(), b"01234567");
     }
 }

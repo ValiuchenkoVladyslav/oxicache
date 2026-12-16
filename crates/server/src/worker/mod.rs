@@ -857,7 +857,6 @@ impl Worker {
                 #[cfg(test)]
                 DIRECT_RECEIVED.fetch_add(n as usize, Ordering::Relaxed);
                 if c.state == State::Open {
-                    c.io.fill_value();
                     c.io.serve_kept(guard);
                 }
                 // `drive` sets it again while a large request is coming.
