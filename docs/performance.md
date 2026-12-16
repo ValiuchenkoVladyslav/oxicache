@@ -2047,3 +2047,298 @@ against 79–81 MiB over eight runs.
 The flush thresholds of round 27 stay. Flushing large entries every 64 entries or
 256 KiB, or every 16 or 64 KiB, did not move the throughput or peak memory of the 4 KiB
 shapes beyond the spread between runs.
+
+## Round 31: io_uring event loops instead of tokio (2026-12-15)
+
+The server no longer uses tokio or tokio-rustls. Each worker thread (one per CPU) runs its
+own event loop over its own io_uring, through the `io-uring` crate's raw bindings: no
+general-purpose runtime on top. The protocols became sans-IO sessions (`Session` in
+`worker/session.rs`, implemented by the framed protocol in `tcp.rs` and by HTTP/1.1 in
+`h1.rs`) that turn input bytes into queued answers. The worker owns the sockets, the
+listeners, the buffers, TLS and the deadlines. The client library, the CLI and its `bench`
+stay on tokio. `oxicache-wire`'s async helpers moved behind a `tokio` feature, which the
+client enables.
+
+The goal was a server that uses less memory than the tokio one in every case measured,
+with as many threads and at least its throughput. It runs the same threads: `main` (which
+only waits for signals), the TTL crawler and one worker per CPU, 4 threads on two CPUs for
+both builds, with or without the HTTP front end. Listeners are served on the workers, so
+there is no accept thread.
+
+### How a worker runs
+
+- **Ring setup.** `SINGLE_ISSUER | DEFER_TASKRUN | COOP_TASKRUN | SUBMIT_ALL`, 256
+  submission and 1,024 completion entries. Completion work (copying received data, posting
+  completions) runs only when the worker waits, in one batch. Every submission made while
+  handling a batch goes to the kernel in the same `io_uring_enter` that waits for the next
+  batch, with the next deadline as its timeout. The queues are small on purpose: the
+  kernel's pages for them count in the process's RSS whether they are used or not
+  (1,024/8,192 entries cost 0.4 MiB idle for two workers).
+- **Receive.** One multishot receive per connection, into a ring of provided buffers that
+  each worker shares between its connections (128 × 32 KiB of address space). A connection
+  waiting for input holds no buffer. The kernel takes buffers in ring order, so a ring
+  holding all of them would cycle through every one and make them all resident. It holds 16
+  at first, refilled before each wait from a LIFO stack of free buffers, so the same few
+  warm buffers go round. The ring grows (doubling its target) only when a receive found it
+  empty while at least half as many connections as its target had input waiting to be
+  served, i.e. when many connections really are receiving at once, not because one
+  connection's burst outran the refill. Once a second, buffers no receive has taken since
+  the last check are given back to the kernel (`MADV_DONTNEED`) and the target halves
+  again if nothing needed more.
+- **Requests are served from the kernel's buffer.** Only a request that a buffer ends in
+  the middle of is copied, into an input buffer of the connection's own, and only as many
+  bytes as complete it (the session reports the request's length). That buffer is freed as
+  soon as it is empty. Past 4 MiB it moves to an anonymous mapping of its own, grown with
+  `mremap` and unmapped once the request is served: a heap buffer grown step by step to a
+  32 MiB request left every step it outgrew resident in the worker's malloc arena (the
+  allocator keeps freed memory, see `tune_allocator`), about 30 MiB per worker for good.
+- **Large requests skip the ring.** A request with at least 64 KiB still to come is
+  received with single-shot receives straight into the connection's input buffer (plain
+  connections), growing it with what arrives, and so are the connection's next few
+  receives, so a peer that sends large values keeps them out of the ring from their first
+  byte. A SET or SETEX goes further: once its key has arrived, the cache hands out a
+  `Vacant` entry (`Cache::vacant`, key in place, value not yet written), what has arrived
+  of the value moves into it, the input buffer is freed, and the rest of the value is
+  received straight into the entry; `Cache::insert` then stores it as `set_ex` would. Over
+  TLS the value is copied there from the decrypted records. A value is so never held
+  whole anywhere but in the entry that keeps it, and never copied. Anything the normal
+  path would refuse (before AUTH, over the frame limit, malformed, too large for the cache)
+  still takes the normal path, which answers it.
+- **One send per drained burst.** A receive only marks its connection. Once the whole
+  batch of completions has been handled, each marked connection is driven once: one `send`
+  (or `sendmsg` over the answer queue's pieces) with everything that the batch's receives
+  answered. One send is in flight per connection. Input that arrives during a send is kept,
+  and served after the send completes, as the tokio server's flush-then-read did. Past
+  256 KiB of kept input the receive is cancelled until the answers are out. The answer
+  queue is allocated at the first answer and freed after each complete flush, so an idle
+  connection holds no buffer.
+- **Accepting on the workers.** Each listener is given to one worker (in turn), which
+  polls it on its ring, accepts up to 64 connections per readiness and deals them out to
+  all the workers round-robin through their mailboxes (an eventfd each ring reads); one
+  for itself is adopted in place. Not multishot accept: under the connection limit a slot
+  is taken before each `accept`, so that connections over the limit wait in the listen
+  backlog. When no slot is free the listener joins a FIFO queue of waiting front ends and
+  stops polling; a closing connection hands its slot straight to the first of them, whose
+  worker is woken to accept with it. So front ends sharing one limit are served in the
+  order they started waiting, and an idle listener holds no slot. `SO_REUSEPORT` per worker
+  would split one budget across sockets that cannot see each other. Stopping a front end
+  takes its listener off its worker (waiting for the poll's cancellation) before the
+  socket is shut.
+- **Timers.** Each connection keeps its deadline (AUTH, handshake, idle, write, linger). One
+  binary heap per worker holds at most one live entry per connection: a deadline that moves
+  later costs a store, an earlier one a push. Stale entries are skipped when they surface,
+  and the heap is rebuilt once they outnumber the live ones.
+- **TLS** is a rustls `ServerConnection` fed by hand. `read_tls` reads straight from the
+  received buffer, and every complete record is decrypted and served before the answers
+  are encrypted and sent in one send. Answers are encrypted at most 63 KiB at a time, the
+  next part once the last is sent, into a 64 KiB ciphertext buffer taken from a per-worker
+  pool (up to 256 KiB kept) and given back once sent: a TLS connection between sends holds
+  no ciphertext buffer, and a peer that does not read holds one part. `close_notify` goes
+  out before a lingering close.
+- **Close and shutdown.** Closing a connection cancels everything it has in flight
+  (`ASYNC_CANCEL` by fd, all). Its socket is closed and its slot under the limit given
+  back only when the last of those completions is reaped, so no buffer or fd is reused
+  under an operation. `Server::start` returns a `Running` handle. `shutdown()` stops
+  accepting, tells the sessions (HTTP closes each connection once it has no request in
+  progress; framed connections keep being served), waits up to the drain timeout, then
+  aborts the rest. Dropping the handle aborts at once. `main` blocks SIGINT and SIGTERM
+  before any thread starts and waits for them with `sigwait`.
+
+Behaviour is unchanged, with two exceptions. A framed connection's answers per burst are
+now capped at 1 MiB, as HTTP's already were (the rest of the burst is served after that
+write). Its idle clock now restarts after a write completes, as round 22 made HTTP's do.
+
+The server is Linux only (6.1 or later for `DEFER_TASKRUN`), and it needs io_uring at all.
+Docker's default seccomp profile refuses io_uring, so under it the server stops at startup
+with `setting up io_uring: ...`, and so does a kernel with `kernel.io_uring_disabled` set
+(README).
+
+Not tried: registered (direct) descriptors and a registered ring fd. They would save an fd
+lookup per operation and per `io_uring_enter`, but sockets accepted on one worker would
+have to be installed into another ring's table.
+
+### Measurements
+
+A 4-vCPU cloud VM (kernel 6.18), shared, not the machine above. Server on CPUs 0–1 (two
+workers, two shards), clients on CPUs 2–3 (the tokio build's `oxicache-cli bench` for both
+servers), `--capacity 256M`, `--max-conns 20000`. Each run starts a fresh server,
+alternating tokio/io_uring. Both binaries sit in directories with paths of the same length
+and are in the page cache first (fault-around maps a cached binary's text in larger
+batches, which would show as RssFile). RSS is VmRSS at the measuring point, peak is VmHWM;
+ranges are over three runs of each build unless stated.
+
+| memory, MiB | tokio RSS | io_uring RSS | tokio peak | io_uring peak |
+|---|---|---|---|---|
+| idle, no connections | 3.8–4.1 | 3.5–3.6 | 3.8–4.1 | 3.5–3.6 |
+| idle, with the HTTP front end | 3.9–4.1 | 3.6–3.7 | | |
+| 10,000 idle authenticated connections | 139.7–139.8 | 9.9–10.0 | | |
+| 10,000 idle TLS connections | 201.8 | 82.5 | | |
+| 2,000 idle TLS connections | 44.3 | 20.2 | | |
+| 16 peers GET 32 MiB and do not read | 37.0–37.4 | 35.8–36.0 | 68.6–69.2 | 35.8–36.0 |
+| the same over TLS | 38.9–42.4 | 38.5 | 69.7–73.4 | 38.5 |
+| 1 MiB values, 4 × 1, 50 % writes | 73.4–76.3 | 60.8–61.9 | 73.4–76.3 | 60.8–61.9 |
+| the same over TLS | 70.2–77.2 | 58.9–61.9 | 70.2–77.2 | 58.9–61.9 |
+| 32 MiB values, 2 × 1, 50 % writes | 141.0–144.0 | 100.2–132.2 | 204.7–216.2 | 162.9–170.5 |
+| the same over TLS | 117.0–149.0 | 101.8–133.8 | 243.1–276.3 | 163.1–168.0 |
+| churn: 8 × 16 connect, AUTH, GET, close | 6.9–7.0 | 6.3–6.4 | | |
+| the same over TLS | 8.5–8.7 | 7.2–7.3 | | |
+| the same over HTTP | 5.0–5.2 | 4.3–4.4 | | |
+| HTTP front end under load (8 × 64) | 7.5–7.6 | 6.4–6.5 | | |
+| 2,000 idle HTTP keep-alive connections | 34.2–34.4 | 5.4–5.5 | | |
+| cache full at 64 MiB: total | 77.4–85.6 | 77.5–81.7 | | |
+| the same, server's own share (10 runs) | 5.45–5.70 | 5.49–5.68 | | |
+| cache full at 256 MiB: total | 268.7–272.8 | 268.7–272.6 | | |
+| the same, server's own share (10 runs) | 6.58–6.81 | 6.61–6.77 | | |
+
+The full-cache rows are measured after a 4 KiB, 90 % writes run that fills the cache. Their
+total is the cache's slab (its `MADV_HUGEPAGE` regions), the same code in both builds, which
+lands on 2 MiB steps with how much a run wrote; the "server's own share" is RSS less the
+slab. That share is level: the io_uring build holds 0.2–0.4 MiB more anonymous memory (the
+16 receive buffers per worker that the ring keeps queued, warm once used) and maps
+0.3–0.4 MiB less of its smaller binary. The churn rows served about as many connections
+per second on both builds (TLS: 1.9–2.2k on both, bound by handshakes; HTTP: 49–51k
+against 15–47k).
+
+| profile | req/s, tokio | req/s, io_uring | µs CPU/req, tokio | µs CPU/req, io_uring | peak, tokio | peak, io_uring |
+|---|---|---|---|---|---|---|
+| 8 × 1 | 131–136k (135k) | 137–144k (140k) | 7.43 | 6.87 | 15.5–17.6 | 16.7–17.4 |
+| 64 × 1 | 204–209k (207k) | 206–219k (211k) | 6.68 | 6.24 | 24.9–25.6 | 19.8–19.9 |
+| 8 × 16 pipelined | 662–786k (688k) | 654–743k (683k) | 1.01 | 0.93 | 24.4–26.4 | 23.6–25.7 |
+| 64 × 2 | 319–334k (327k) | 333–353k (338k) | 3.65 | 3.39 | 27.3–27.7 | 21.9–24.0 |
+| 1 KiB, 50 % writes, 8 × 16 | 457–602k (551k) | 453–629k (567k) | 1.43 | 1.41 | 118.4–118.7 | 118.1–118.3 |
+| 4 KiB, 90 % writes, 12 × 32 | 376–553k (448k) | 368–535k (473k) | 2.16 | 2.04 | 266.8–270.8 | 268.5–270.7 |
+| TLS, 8 × 16 | 618–695k (654k) | 653–700k (684k) | 1.06 | 0.98 | 25.2–27.3 | 24.4–26.6 |
+| TLS, 64 × 1 | 184–191k (186k) | 185–193k (187k) | 7.65 | 7.08 | 26.4–26.6 | 21.0–21.1 |
+| 1 MiB values, 4 × 1, 50 % writes | 4.30–4.81k | 5.08–5.15k | 328–354 | 213–218 | 70.3–76.4 | 59.7–62.8 |
+| the same over TLS | 2.58–2.82k | 3.12–3.24k | 612–671 | 433–439 | 72.2–75.4 | 59.0–63.0 |
+
+128 B values and 10 % writes unless stated, peak in MiB. Five runs of each build (1 KiB:
+21, 4 KiB: 13; 1 MiB values: three), a 2 s warm-up and a 6 s measured run (1 MiB: 5 s, no
+warm-up). Ranges over the runs, medians in parentheses, CPU per request (utime + stime
+from `/proc/<pid>/stat`) in median.
+
+- **Memory** is lower in every row where the server's own memory shows. Idle connections
+  cost 0.7 KiB each instead of 13.9 KiB (8.1 instead of 20.2 KiB over TLS): no read
+  buffer, no write buffer and no task per connection, only the session, the TLS state if
+  any, and the kernel's socket. A peer that asks for a large value and does not read holds
+  one ciphertext part over TLS and nothing of its own in plain text. Large values are
+  received into their entry, so a 32 MiB SET in flight costs 32 MiB and not as much again
+  in an input buffer: that is the slow-reader rows' peak (the SET that stored the value
+  they ask for) and most of the 35–110 MiB lower peak with 32 MiB values. Where the cache
+  dominates (8 × 1, 1 KiB, 4 KiB, a full cache), the total follows how many 2 MiB slab
+  pages a run's writes touched; peak less slab is lower (8 × 1: 4.7–5.4 against 5.4–5.6
+  MiB; 1 KiB: 6.1–6.3 against 6.4–6.7), level with 4 KiB values (6.5–6.7 against
+  6.6–6.8) and with a full cache (above).
+- **Server CPU per request** is lower in every profile, by 1–8 % in median for small
+  values and by about a third for 1 MiB values, which are no longer copied on their way
+  into the cache.
+- **Throughput** is at the tokio build's level or higher in median in every profile but
+  8 × 16 (−0.7 %, ranges overlapping); the medians add up to 3 % more. The generator is
+  the limit, not the server: the bench client used most of its two CPUs in every run of
+  both builds, the server well under its two, so req/s follows the client's own CPU per
+  request, which moves 10–20 % between runs of the same build on this shared VM (1 KiB:
+  13 runs gave the io_uring build a 9 % lower median, 8 more in the other order 12 %
+  higher).
+
+### Against memcached at the CPU ceiling (2026-12-17)
+
+Back on the Ryzen above (kernel 6.18). Each server held to one core: oxicache on CPU 0
+with one worker, memcached 1.6.47 (`docker.io/library/memcached`, rootless podman on the
+host network, pinned with `taskset`) with `-t 1`. CPU 1, CPU 0's SMT sibling, left idle;
+the load tool on CPUs 2–11. Each server's own max-load driver: `oxicache-cli bench
+--batch 1` against oxicache, memtier_benchmark (binary protocol, 8 threads,
+`--distinct-client-seed`) against memcached. 400k keys, prefilled by the same tool, so
+every GET hits. 12 s runs, three rounds; medians, ranges in parentheses.
+
+The server core was 100 % busy in every run. Loopback softirq on that core (13–37 %) is
+not charged to the server's process, which shows 63–87 %: saturation and CPU per request
+are taken from the core's busy time in `/proc/stat` (user, system, irq, softirq).
+
+| profile | oxicache, req/s | memcached, req/s | | µs of the core per request, oxicache / memcached |
+|---|---|---|---|---|
+| 64 × 16, 256 B, GETs | 1.49M (1.45–1.50M) | 736k (734–745k) | +103 % | 0.67 / 1.36 |
+| 64 × 16, 256 B, 30 % SETs | 1.45M (1.37–1.47M) | 787k (774–796k) | +84 % | 0.69 / 1.27 |
+| 256 × 1, 256 B, GETs | 168k (161–168k) | 116k (115–117k) | +44 % | 5.97 / 8.59 |
+| 256 × 1, 256 B, 30 % SETs | 160k (160–166k) | 116k (108–119k) | +38 % | 6.25 / 8.63 |
+| 64 × 16, 1 KiB, GETs | 952k (937–965k) | 598k (592–605k) | +59 % | 1.05 / 1.67 |
+| 64 × 16, 1 KiB, 30 % SETs | 908k (905–917k) | 633k (612–646k) | +43 % | 1.10 / 1.58 |
+
+Resident memory at the end of a run: 136 against 157 MiB with 256 B values, 458 against
+463 MiB with 1 KiB.
+
+- The drivers differ, so the req/s are each server's capacity only because both cores
+  were saturated. The protocols differ too: memcached's binary header is 24 bytes, a frame
+  header 5.
+- memtier without `--distinct-client-seed` gives every connection the same key sequence:
+  64 connections then ask for the same key at about the same time, and 6M SETs over 4M
+  keys touched only 96k of them. memcached measured 1.11–1.20M req/s at 64 × 16 with
+  256 B values and 0.83–0.91M with 1 KiB that way, on keys that stayed in its CPU caches.
+  `oxicache-cli bench` seeds each connection and pipeline slot apart.
+- A first try gave each server two cores and the drivers eight threads. The processes
+  used 151 % (oxicache) and 165 % (memcached), and the cores' busy time was not taken,
+  so whether they were saturated is not known. With one core each, they were.
+- Not measured: latency at saturation.
+
+#### A full 256 MiB cache
+
+The same pinning, `--capacity 256M` against `-m 256`. 4M keys of 256 B values, about
+1.2 GB, so both caches stay full and evict. A 10 s fill of SETs only at 64 × 16, then
+30 s at 64 × 16 with 30 % SETs over uniformly drawn keys; resident memory sampled every
+second of the 30 s. Three rounds, the servers alternating. Entries held: memcached's
+`curr_items`; for oxicache its GET hit ratio over uniform keys times the 4M keys (the
+same estimate gives memcached 705k against its 698,880).
+
+| | oxicache | memcached |
+|---|---|---|
+| resident after the fill | 258.6–258.7 MiB | 266.5 MiB |
+| resident through the 30 s | 258.7–258.8 MiB | 266.5 MiB |
+| peak | 258.7–258.8 MiB | 268.1–268.2 MiB |
+| entries held | ~777k (19.4 % of the keys) | 698,880 (17.6 %) |
+| req/s, 30 % SETs, evicting | 1.45M (1.44–1.54M) | 251k (251–252k) |
+
+Both stay at their budget plus a few MiB, flat through the run and level across rounds.
+oxicache holds 11 % more entries in 8–10 MiB less, as in round 29's in-process
+comparison. memcached's throughput drops from 787k with every key present to 251k here,
+with 82 % of its GETs missing and every SET evicting; why was not profiled. Its LRU
+maintainer and other background threads are pinned to the same core as its worker.
+
+### Found in review and fixed
+
+Found with focused tests and a stress client (random pipelined framed traffic plain and
+over TLS, with random write splits, aborts and resets, large values, slow readers of 4 MiB
+answers, pipelined HTTP with chunked bodies, shutdown under load, up to 2,000 clients at
+once; every answer checked):
+
+- After a peer's `close_notify`, rustls's `read_tls` takes nothing and returns 0. Bytes
+  after it in the same receive kept the worker looping forever. They are now dropped.
+- Answers queued in the same batch as a record that failed to decrypt met a rustls
+  connection that refuses plaintext. The send path unwrapped that error and the worker
+  panicked: with `panic = "abort"`, any peer could take the server down before
+  authenticating. The answers are now dropped and only the alert goes out.
+- The timer heap rebuild left out the connection being handled (it is out of its slot
+  then), so that connection lost its deadline for good. The heap is now rebuilt before the
+  push.
+- A lingering close waited for its read timeout (1 s) after the peer closed, holding the
+  slot. The tokio server closed at EOF, and so does this one now.
+- The TLS ciphertext buffer kept the capacity of the largest answer for the connection's
+  life (40 idle TLS connections that had each read a 4 MiB value held 191 MiB), and all
+  queued answers were encrypted at once, so each large answer to a TLS peer became a
+  private copy of the whole value until it was read (16 such peers: 665 MiB). Both are
+  gone with the pooled 63 KiB parts above.
+- Refilling the provided-buffer ring wrote each entry through a `&mut` to it, the first
+  entry included, whose spare field is the ring's tail that the kernel reads at any time.
+  Entries are now written field by field through raw pointers, and the tail only with an
+  atomic release store.
+
+One more is in the kernel (6.18). About one stress run in twelve ended with a connection
+open until the idle timeout. An ftrace of the io_uring events showed why: a multishot
+receive misses a peer's reset that arrives while data is still queued. The round that
+reads that data has already spent the reset's wakeup; when its last receive leaves the
+socket empty, the receive waits for another wakeup, which never comes (only a FIN, not a
+reset, makes the kernel try once more). Each socket now also has a one-shot poll for
+`POLLERR | POLLHUP`, which does not depend on the receive's state. When it reports a reset,
+the receive is cancelled and armed again (and again whenever it reports an empty socket
+after that), so the new one reads what is left and then the error. This costs one more
+submission per connection and one more completion at its close. A focused client that
+left 2–10 connections stuck in every 5 s run leaves none, and a unit test with 512 B
+buffers reproduces the miss every time without the poll.

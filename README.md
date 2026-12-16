@@ -1,8 +1,9 @@
 # oxicache
 
 In-memory cache server in Rust: adaptive eviction (CAR), length-prefixed binary
-frames over plain TCP (and the same frames over HTTP/1.1 for runtimes without sockets), one tokio
-event loop per thread, each connection on one of them. No persistence.
+frames over plain TCP (and the same frames over HTTP/1.1 for runtimes without sockets), one
+io_uring event loop per thread, each connection on one of them. No persistence. The server runs
+on Linux 6.1 or later; the client libraries and the CLI run anywhere tokio does.
 
 | path | role |
 |---|---|
@@ -82,6 +83,12 @@ The `Dockerfile` builds the release binary and ships it on distroless (`gcr.io/d
 podman build -t oxicache .
 podman run --rm --network host -e OXICACHE_TOKEN=s3cret oxicache
 ```
+
+The server needs io_uring. If it stops at startup with `setting up io_uring: ...`, the
+container's seccomp profile refuses it (Docker's default profile does): run it under a profile
+that allows `io_uring_setup`, `io_uring_enter` and `io_uring_register`. Outside containers the
+`kernel.io_uring_disabled` sysctl must be 0, or 1 with the server's group in
+`kernel.io_uring_group`.
 
 Prefer `--network host` for a cache: rootless port mapping routes every byte through the `pasta`
 userspace proxy, which caps throughput well below what the server can do (docs/performance.md).

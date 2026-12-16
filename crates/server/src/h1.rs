@@ -4,41 +4,26 @@
 //! every response has a `content-length` body, nothing streams, and there
 //! is no upgrade, no HTTP/2 and no response trailers.
 //!
-//! Every complete request in the read buffer is answered before one flush,
-//! so a pipelining client gets its responses in one write.
+//! Every complete request in the input is answered before one flush, so a
+//! pipelining client gets its responses in one write. This is the protocol
+//! only: [`H1`] is a [`Session`] that a worker ([`crate::worker`]) feeds
+//! input to and writes the answers of; the worker also does the lingering
+//! close.
 
-use std::future::Future;
-use std::io;
-use std::task::Poll;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes, BytesMut};
-use oxicache_wire::io::{FrameWriter, INLINE_BODY};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::watch;
-use tokio::time::Instant;
+use oxicache_core::epoch::Guard;
+use oxicache_wire::io::FrameWriter;
+
+use crate::tcp::MAX_OUT;
+use crate::worker::{LINGER, Next, Session};
 
 /// Largest request head (and chunked trailer section) accepted.
 const MAX_HEAD: usize = 16 << 10;
 /// hyper's default, so no client that worked before is refused now.
 const MAX_HEADERS: usize = 100;
-const READ_CHUNK: usize = 8 << 10;
-/// The most read buffer reserved ahead of a body that has not arrived:
-/// a `Content-Length` is a claim, not bytes on the wire.
-const MAX_RESERVE: usize = 1 << 20;
 const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
-/// Responses queued past this are flushed before the next request is
-/// parsed, so a burst of pipelined requests cannot queue unbounded output.
-const MAX_OUT: usize = 1 << 20;
-/// A read buffer grown past this by a large body is replaced once the body
-/// is answered, so it does not keep its peak size for the connection's life.
-const MAX_KEPT: usize = 1 << 20;
-/// Lingering close: after the last response, input is read and dropped for
-/// up to this long (and until a read waits longer than `LINGER_READ`), so a
-/// client still sending a body it was refused gets the response rather
-/// than a reset.
-const LINGER: Duration = Duration::from_secs(5);
-const LINGER_READ: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Method {
@@ -205,7 +190,7 @@ enum Chunked {
 }
 
 /// Decode chunked framing from `buf` into `c.body`.
-fn decode_chunked(buf: &mut BytesMut, c: &mut Chunks) -> Chunked {
+fn decode_chunked(buf: &mut &[u8], c: &mut Chunks) -> Chunked {
     loop {
         match c.left {
             // The CRLF that ends a chunk's data.
@@ -286,7 +271,7 @@ enum Parsed {
     Respond(Response, Reply),
 }
 
-fn parse_head<A: App>(buf: &mut BytesMut, app: &A) -> Parsed {
+fn parse_head<A: App>(buf: &mut &[u8], app: &A) -> Parsed {
     let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
     let mut req = httparse::Request::new(&mut headers);
     let parsed = req.parse(buf);
@@ -421,10 +406,10 @@ fn route_path(target: &str) -> &str {
     }
 }
 
-/// The response to the request at the head of `rbuf`, with what the request
+/// The response to the request at the head of `input`, with what the request
 /// asks of it; `None` until more input arrives.
 fn next<A: App>(
-    rbuf: &mut BytesMut,
+    input: &mut &[u8],
     pending: &mut Option<Pending>,
     app: &A,
     out: &mut FrameWriter,
@@ -432,8 +417,8 @@ fn next<A: App>(
     let p = match pending {
         Some(p) => p,
         // Skips zeroing the header array when there is nothing to parse.
-        None if rbuf.is_empty() => return None,
-        None => match parse_head(rbuf, app) {
+        None if input.is_empty() => return None,
+        None => match parse_head(input, app) {
             Parsed::Need => return None,
             Parsed::Ready(p) => pending.insert(p),
             Parsed::Answer(res, head) => {
@@ -449,16 +434,15 @@ fn next<A: App>(
         },
     };
     let res = match &mut p.framing {
-        Framing::Length(l) if rbuf.len() < *l => {
-            rbuf.reserve((*l - rbuf.len()).min(MAX_RESERVE));
-            None
-        }
+        // The worker keeps what has arrived; `Session::need` tells it how
+        // much more to expect.
+        Framing::Length(l) if input.len() < *l => None,
         Framing::Length(l) => {
-            let res = app.handle(p.ctx, &rbuf[..*l]);
-            rbuf.advance(*l);
+            let res = app.handle(p.ctx, &input[..*l]);
+            input.advance(*l);
             Some(res)
         }
-        Framing::Chunked(c) => match decode_chunked(rbuf, c) {
+        Framing::Chunked(c) => match decode_chunked(input, c) {
             Chunked::Need => None,
             Chunked::Done => Some(app.handle(p.ctx, &c.body)),
             Chunked::Bad(res) => {
@@ -484,159 +468,130 @@ fn next<A: App>(
     Some((res, r))
 }
 
-/// Serve one connection until the peer closes it, a response closes it, or
-/// `stop` fires (after the request in progress, if any, is answered).
+/// One HTTP/1.1 connection, serving `A`.
 ///
 /// Until the first response that keeps the connection open, which only an
-/// authenticated request gets, every wait is bounded by `first_deadline`
+/// authenticated request gets, every wait is bounded by the first deadline
 /// as well, so a peer that never authenticates holds its slot no longer
 /// than on the TCP front end. `idle`, if set, bounds the wait for each
-/// request head (counted from the previous response), each read of a body,
-/// and each flush.
-pub async fn serve<S, A>(
-    mut s: S,
-    app: &A,
+/// request head (counted from the end of the previous response's flush),
+/// each read of a body, and each flush.
+pub struct H1<A> {
+    app: A,
     idle: Option<Duration>,
-    first_deadline: Instant,
-    mut stop: watch::Receiver<bool>,
-) -> io::Result<()>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-    A: App,
-{
-    let mut rbuf = BytesMut::with_capacity(READ_CHUNK);
-    let mut out = FrameWriter::with_capacity(4096, INLINE_BODY);
-    let mut pending: Option<Pending> = None;
-    let mut stopping = *stop.borrow();
-    let mut first = Some(first_deadline);
-    let mut deadline = until(idle, first);
-    // The read buffer held more than MAX_KEPT: replace it once that input is
-    // answered. Not `capacity()`, which only counts space past the read
-    // position and so can be small while the whole allocation is not.
-    let mut grown = false;
-    loop {
-        // Answer the complete requests already buffered, up to MAX_OUT of
-        // responses at a time.
-        let (mut close, mut answered) = (false, false);
-        while !close && out.len() < MAX_OUT {
-            let Some((res, mut r)) = next(&mut rbuf, &mut pending, app, &mut out) else {
-                break;
-            };
-            r.keep_alive &= !res.close && !stopping;
-            close = !r.keep_alive;
-            push(&mut out, res, r);
-            answered = true;
-            if !close {
-                first = None;
-            }
+    first: Option<Instant>,
+    pending: Option<Pending>,
+    /// The server is stopping: the next answer closes.
+    stopping: bool,
+    /// Something was answered, or a body is being read: the wait for input
+    /// starts again when it next starts.
+    refresh: bool,
+    deadline: Option<Instant>,
+}
+
+impl<A: App> H1<A> {
+    pub fn new(app: A, idle: Option<Duration>, first: Instant) -> Self {
+        Self {
+            app,
+            idle,
+            first: Some(first),
+            pending: None,
+            stopping: false,
+            refresh: false,
+            deadline: until(Instant::now(), idle, Some(first)),
         }
-        // Only an authenticated head gets its body read.
-        if pending.is_some() {
-            first = None;
-        }
-        let full = out.len() >= MAX_OUT;
-        if !out.is_empty() {
-            let flush = async {
-                out.flush(&mut s).await?;
-                s.flush().await
-            };
-            // Without an idle timeout, the last flush is still bounded.
-            let limit = idle.or(close.then_some(LINGER));
-            if soon(|| until(limit, first), flush).await?.is_none() {
-                return Ok(());
-            }
-        }
-        if close || stopping && pending.is_none() && rbuf.is_empty() {
-            return linger(s).await;
-        }
-        // The wait for the next head counts from the end of the flush; a
-        // body read, from the last read.
-        if answered || pending.is_some() {
-            deadline = until(idle, first);
-        }
-        if full {
-            // More requests may be buffered: answer them before reading,
-            // but notice a stop, which only the read below would see.
-            stopping |= stop.has_changed().unwrap_or(true);
-            continue;
-        }
-        if grown && pending.is_none() && rbuf.len() < READ_CHUNK {
-            let mut fresh = BytesMut::with_capacity(READ_CHUNK);
-            fresh.extend_from_slice(&rbuf);
-            rbuf = fresh;
-            grown = false;
-        }
-        if rbuf.capacity() - rbuf.len() < 1024 {
-            rbuf.reserve(READ_CHUNK);
-        }
-        let n = tokio::select! {
-            // Stop first: a request that arrives with it is answered with
-            // `connection: close`.
-            biased;
-            _ = stop.changed(), if !stopping => {
-                stopping = true;
-                continue;
-            }
-            r = crate::tcp::by(deadline, s.read_buf(&mut rbuf)) => match r? {
-                Some(n) => n,
-                // Timed out: nothing was answered, so nothing to linger for.
-                None => return Ok(()),
-            },
-        };
-        if n == 0 {
-            return linger(s).await;
-        }
-        grown |= rbuf.len() > MAX_KEPT;
     }
 }
 
-/// Close the write side (a TLS `close_notify` first), then read and drop
-/// whatever the peer still sends, for at most [`LINGER`]: closing with
-/// unread input would reset the connection, and a client still sending a
-/// refused body would see the reset instead of the response.
-async fn linger<S: AsyncRead + AsyncWrite + Unpin>(mut s: S) -> io::Result<()> {
-    // Its own buffer: the read buffer may be large and is dropped now.
-    let mut buf = BytesMut::new();
-    let _ = crate::tcp::by(Some(Instant::now() + LINGER_READ), s.shutdown()).await;
-    let end = Instant::now() + LINGER;
-    loop {
-        buf.clear();
-        buf.reserve(READ_CHUNK);
-        let wait = (Instant::now() + LINGER_READ).min(end);
-        match crate::tcp::by(Some(wait), s.read_buf(&mut buf)).await {
-            Ok(Some(n)) if n > 0 => {}
-            _ => return Ok(()),
+impl<A: App + Send> Session for H1<A> {
+    /// Answer the complete requests in `input`, up to [`MAX_OUT`] of
+    /// responses at a time.
+    fn serve(&mut self, input: &[u8], out: &mut FrameWriter, _: &Guard) -> (usize, Next) {
+        let mut rest = input;
+        let (mut close, mut answered) = (false, false);
+        while !close && out.len() < MAX_OUT {
+            let Some((res, mut r)) = next(&mut rest, &mut self.pending, &self.app, out) else {
+                break;
+            };
+            r.keep_alive &= !res.close && !self.stopping;
+            close = !r.keep_alive;
+            push(out, res, r);
+            answered = true;
+            if !close {
+                self.first = None;
+            }
         }
+        // Only an authenticated head gets its body read.
+        if self.pending.is_some() {
+            self.first = None;
+        }
+        self.refresh |= answered || self.pending.is_some();
+        let next = if close {
+            Next::Close
+        } else if out.len() >= MAX_OUT {
+            Next::Full
+        } else {
+            Next::Read
+        };
+        (input.len() - rest.len(), next)
+    }
+
+    fn need(&self, _: &[u8]) -> Option<usize> {
+        match &self.pending {
+            Some(Pending {
+                framing: Framing::Length(l),
+                ..
+            }) => Some(*l),
+            _ => None,
+        }
+    }
+
+    /// The wait for the next head counts from the end of the flush; a body
+    /// read, from the last read.
+    fn read_deadline(&mut self, now: Instant) -> Option<Instant> {
+        if std::mem::take(&mut self.refresh) {
+            self.deadline = until(now, self.idle, self.first);
+        }
+        self.deadline
+    }
+
+    /// Without an idle timeout, the last flush is still bounded.
+    fn flush_deadline(&self, now: Instant, closing: bool) -> Option<Instant> {
+        until(now, self.idle.or(closing.then_some(LINGER)), self.first)
+    }
+
+    /// A request that arrives with the stop is answered with
+    /// `connection: close`; an idle connection closes.
+    fn stop(&mut self) {
+        self.stopping = true;
+    }
+
+    fn idle_close(&self) -> bool {
+        self.stopping && self.pending.is_none()
+    }
+
+    fn lingers(&self) -> bool {
+        true
     }
 }
 
 /// `now + idle`, but no later than `cap`; `None` for no deadline. An idle
 /// timeout too far away to represent is none.
-fn until(idle: Option<Duration>, cap: Option<Instant>) -> Option<Instant> {
-    match (idle.and_then(|d| Instant::now().checked_add(d)), cap) {
+fn until(now: Instant, idle: Option<Duration>, cap: Option<Instant>) -> Option<Instant> {
+    match (idle.and_then(|d| now.checked_add(d)), cap) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     }
 }
 
-/// [`crate::tcp::by`] with the deadline taken only if `fut` does not
-/// complete on its first poll: no clock read and no timer for the common
-/// flush, one write into an empty socket buffer.
-async fn soon<T>(
-    deadline: impl FnOnce() -> Option<Instant>,
-    fut: impl Future<Output = io::Result<T>>,
-) -> io::Result<Option<T>> {
-    let mut fut = std::pin::pin!(fut);
-    match std::future::poll_fn(|cx| Poll::Ready(fut.as_mut().poll(cx))).await {
-        Poll::Ready(r) => r.map(Some),
-        Poll::Pending => crate::tcp::by(deadline(), fut).await,
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::sync::LazyLock;
+
     use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+    use crate::worker::{FrontId, NewConn, Workers, front_id};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixStream;
 
     /// Echoes the body with status 200; `/close` answers and closes,
     /// `/early` answers from the head, `/big` answers 600 KiB.
@@ -664,38 +619,51 @@ mod tests {
         }
     }
 
-    type Conn = (
-        DuplexStream,
-        watch::Sender<bool>,
-        tokio::task::JoinHandle<()>,
-    );
+    /// Workers of the tests' own; each connection gets a front end id of
+    /// its own, so a stop reaches only it.
+    static WORKERS: LazyLock<Workers> = LazyLock::new(Workers::new);
 
-    fn start(idle: Option<Duration>) -> Conn {
+    /// The client's end of a connection served by [`H1`] over `Echo`, and
+    /// the id to stop it with.
+    fn start(idle: Option<Duration>) -> (UnixStream, FrontId) {
         start_with(idle, Duration::from_secs(3600))
     }
 
-    fn start_with(idle: Option<Duration>, first: Duration) -> Conn {
-        let (client, server) = tokio::io::duplex(1 << 16);
-        let (tx, rx) = watch::channel(false);
-        let task = tokio::spawn(async move {
-            let _ = serve(server, &Echo, idle, Instant::now() + first, rx).await;
+    fn start_with(idle: Option<Duration>, first: Duration) -> (UnixStream, FrontId) {
+        let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let front = front_id();
+        let first = Instant::now() + first;
+        WORKERS.adopt(NewConn {
+            fd: server.into(),
+            front,
+            tls: None,
+            session: Box::new(H1::new(Echo, idle, first)),
+            first,
         });
-        (client, tx, task)
+        client.set_nonblocking(true).unwrap();
+        (UnixStream::from_std(client).unwrap(), front)
+    }
+
+    /// Read until the server closes, which must be within `limit`.
+    async fn rest(c: &mut UnixStream, limit: Duration) -> Vec<u8> {
+        let mut out = Vec::new();
+        tokio::time::timeout(limit, c.read_to_end(&mut out))
+            .await
+            .expect("closed by the server")
+            .unwrap();
+        out
     }
 
     /// Send `req`, then read until the server closes.
     async fn exchange(req: &[u8]) -> String {
-        let (mut c, _tx, task) = start(None);
+        let (mut c, _) = start(None);
         c.write_all(req).await.unwrap();
         c.shutdown().await.unwrap();
-        let mut out = Vec::new();
-        c.read_to_end(&mut out).await.unwrap();
-        task.await.unwrap();
-        String::from_utf8_lossy(&out).into_owned()
+        String::from_utf8_lossy(&rest(&mut c, Duration::from_secs(5)).await).into_owned()
     }
 
     /// Read exactly `want` from `c`.
-    async fn expect(c: &mut DuplexStream, want: &[u8]) {
+    async fn expect(c: &mut UnixStream, want: &[u8]) {
         let mut buf = vec![0; want.len()];
         c.read_exact(&mut buf).await.unwrap();
         assert_eq!(String::from_utf8_lossy(&buf), String::from_utf8_lossy(want));
@@ -896,7 +864,7 @@ mod tests {
 
     #[tokio::test]
     async fn expect_continue_is_answered_before_the_body() {
-        let (mut c, _tx, _task) = start(None);
+        let (mut c, _) = start(None);
         c.write_all(
             b"POST /a HTTP/1.1\r\nhost: h\r\nexpect: 100-continue\r\ncontent-length: 2\r\n\r\n",
         )
@@ -911,34 +879,33 @@ mod tests {
         .await;
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn idle_timeout_bounds_a_partial_head_and_a_stalled_body() {
+        let idle = Duration::from_millis(300);
         for req in [
             &b"POST /a HTTP/1.1\r\nhost: h\r\n"[..],
             b"POST /a HTTP/1.1\r\nhost: h\r\ncontent-length: 5\r\n\r\nab",
         ] {
-            let (mut c, _tx, task) = start(Some(Duration::from_secs(5)));
+            let (mut c, _) = start(Some(idle));
+            let begin = Instant::now();
             c.write_all(req).await.unwrap();
-            // The idle timeout, then up to one LINGER_READ.
-            tokio::time::timeout(Duration::from_secs(7), task)
-                .await
-                .expect("closed after the idle timeout")
-                .unwrap();
+            // Nothing was answered: closed without a response, or lingering.
+            assert!(rest(&mut c, idle * 5).await.is_empty());
+            assert!(begin.elapsed() >= idle - Duration::from_millis(50));
         }
     }
 
     #[tokio::test]
     async fn stop_finishes_the_request_in_progress() {
-        let (mut c, tx, task) = start(None);
+        let (mut c, front) = start(None);
         c.write_all(b"POST /a HTTP/1.1\r\nhost: h\r\ncontent-length: 2\r\n\r\nh")
             .await
             .unwrap();
-        tokio::task::yield_now().await;
-        tx.send(true).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        WORKERS.stop(front);
+        tokio::time::sleep(Duration::from_millis(50)).await;
         c.write_all(b"i").await.unwrap();
-        let mut out = Vec::new();
-        c.read_to_end(&mut out).await.unwrap();
-        task.await.unwrap();
+        let out = rest(&mut c, Duration::from_secs(5)).await;
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "HTTP/1.1 200 OK\r\ncontent-length: 3\r\nconnection: close\r\n\r\n\x02hi"
@@ -964,21 +931,19 @@ mod tests {
     async fn a_refused_body_is_drained_so_the_client_reads_the_answer() {
         // Answered from the head and closed; without the lingering read the
         // server would drop its end and this write would fail.
-        let (mut c, _tx, task) = start(None);
+        let (mut c, _) = start(None);
         c.write_all(b"POST /early HTTP/1.1\r\nhost: h\r\ncontent-length: 1000000\r\n\r\n")
             .await
             .unwrap();
         c.write_all(&vec![b'x'; 1_000_000]).await.unwrap();
         c.shutdown().await.unwrap();
-        let mut out = Vec::new();
-        c.read_to_end(&mut out).await.unwrap();
-        task.await.unwrap();
+        let out = rest(&mut c, Duration::from_secs(5)).await;
         assert!(String::from_utf8_lossy(&out).starts_with("HTTP/1.1 404 "));
     }
 
     #[tokio::test]
     async fn output_past_the_cap_arrives_whole_and_in_order() {
-        let (mut c, _tx, _task) = start(None);
+        let (mut c, _) = start(None);
         c.write_all(&b"POST /big HTTP/1.1\r\nhost: h\r\n\r\n".repeat(4))
             .await
             .unwrap();
@@ -991,46 +956,48 @@ mod tests {
         assert!(buf == one.repeat(4).into_bytes());
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn a_peer_that_never_reads_is_cut_at_the_idle_timeout() {
-        let (mut c, _tx, task) = start(Some(Duration::from_secs(5)));
+        let idle = Duration::from_millis(300);
+        let (mut c, _) = start(Some(idle));
         c.write_all(&b"POST /big HTTP/1.1\r\nhost: h\r\n\r\n".repeat(4))
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(7), task)
-            .await
-            .expect("closed though its responses were never read")
-            .unwrap();
+        tokio::time::sleep(idle * 3).await;
+        // What the socket buffer took before the flush was given up.
+        let got = rest(&mut c, Duration::from_secs(5)).await;
+        assert!(
+            got.len() < 4 * BIG,
+            "closed though its responses were never read"
+        );
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn an_unauthenticated_peer_is_cut_at_the_first_deadline() {
+        let first = Duration::from_millis(300);
         // No idle timeout at all: the first deadline still applies...
-        let (mut c, _tx, task) = start_with(None, Duration::from_secs(30));
+        let (mut c, _) = start_with(None, first);
         c.write_all(b"POST /a HTTP/1.1\r\n").await.unwrap();
-        tokio::time::timeout(Duration::from_secs(32), task)
-            .await
-            .expect("closed at the first deadline")
-            .unwrap();
+        assert!(rest(&mut c, first * 5).await.is_empty());
         // ...until a response keeps the connection open.
-        let (mut c, _tx, task) = start_with(None, Duration::from_secs(30));
-        c.write_all(b"POST /a HTTP/1.1\r\nhost: h\r\n\r\n")
-            .await
-            .unwrap();
-        let mut buf = [0; 64];
-        let _ = c.read(&mut buf).await.unwrap();
-        tokio::time::sleep(Duration::from_secs(60)).await;
-        assert!(!task.is_finished());
+        let (mut c, _) = start_with(None, first);
+        for _ in 0..2 {
+            c.write_all(b"POST /a HTTP/1.1\r\nhost: h\r\n\r\n")
+                .await
+                .unwrap();
+            expect(&mut c, b"HTTP/1.1 200 OK\r\ncontent-length: 1\r\n\r\n\x02").await;
+            tokio::time::sleep(first * 2).await;
+        }
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn an_authenticated_body_is_not_held_to_the_first_deadline() {
-        let (mut c, _tx, _task) =
-            start_with(Some(Duration::from_secs(300)), Duration::from_secs(30));
+        let first = Duration::from_millis(300);
+        let (mut c, _) = start_with(Some(Duration::from_secs(300)), first);
         c.write_all(b"POST /a HTTP/1.1\r\nhost: h\r\ncontent-length: 2\r\n\r\nh")
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_secs(60)).await;
+        tokio::time::sleep(first * 2).await;
         c.write_all(b"i").await.unwrap();
         expect(
             &mut c,
@@ -1039,19 +1006,20 @@ mod tests {
         .await;
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn the_wait_for_a_request_counts_from_the_end_of_the_flush() {
-        let (mut c, _tx, _task) = start(Some(Duration::from_secs(5)));
+        let idle = Duration::from_millis(1000);
+        let (mut c, _) = start(Some(idle));
         c.write_all(b"POST /big HTTP/1.1\r\nhost: h\r\n\r\n")
             .await
             .unwrap();
-        // A slow reader: the flush takes 4 s of the 5...
-        tokio::time::sleep(Duration::from_secs(4)).await;
+        // A slow reader: the flush takes 0.8 s of the 1...
+        tokio::time::sleep(idle * 4 / 5).await;
         let mut buf = vec![0; BIG + 64];
         let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {BIG}\r\n\r\n");
         c.read_exact(&mut buf[..head.len() + BIG]).await.unwrap();
-        // ...and the next request, 2 s later, is still answered.
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        // ...and the next request, 0.4 s later, is still answered.
+        tokio::time::sleep(idle * 2 / 5).await;
         c.write_all(b"POST /a HTTP/1.1\r\nhost: h\r\n\r\n")
             .await
             .unwrap();
@@ -1062,17 +1030,14 @@ mod tests {
     async fn stop_is_seen_while_output_is_full() {
         // The first flush blocks (the client is not reading yet), so the
         // rest is answered from the buffer without another read.
-        let (mut c, tx, task) = start(None);
+        let (mut c, front) = start(None);
         let mut req = b"POST /big HTTP/1.1\r\nhost: h\r\n\r\n".repeat(4);
         req.extend_from_slice(b"POST /a HTTP/1.1\r\nhost: h\r\n\r\n");
         c.write_all(&req).await.unwrap();
-        for _ in 0..10 {
-            tokio::task::yield_now().await;
-        }
-        tx.send(true).unwrap();
-        let mut out = Vec::new();
-        c.read_to_end(&mut out).await.unwrap();
-        task.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        WORKERS.stop(front);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let out = rest(&mut c, Duration::from_secs(5)).await;
         // Answered up to the stop, the last with `connection: close`; the
         // rest were never processed, so the client may retry them.
         let out = String::from_utf8_lossy(&out);

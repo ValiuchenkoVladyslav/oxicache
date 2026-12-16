@@ -64,11 +64,13 @@ fn parse_size(s: &str) -> Result<NonZeroUsize> {
     NonZeroUsize::new(n).ok_or_else(|| "the capacity must not be zero".into())
 }
 
-/// The main thread accepts connections and waits for signals; the
-/// connections are served on the worker threads `Options` starts, one per
-/// CPU.
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
+/// The listeners are served, and their connections accepted and served,
+/// on the worker threads `Options` starts, one per CPU. The main thread
+/// waits for a signal, then shuts both listeners down.
+fn main() -> Result<()> {
+    // Before any thread starts, so every thread inherits the mask and the
+    // signals stay pending for `sigwait` here.
+    let signals = block_shutdown_signals();
     oxicache_wire::io::tune_allocator();
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -111,38 +113,42 @@ async fn main() -> Result<()> {
         "cache ready"
     );
 
-    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
-    let stop = |mut rx: tokio::sync::watch::Receiver<bool>| async move {
-        let _ = rx.changed().await;
-    };
-    let signal = async {
-        let signal = shutdown_signal().await;
-        info!(signal, "shutting down");
-        let _ = stop_tx.send(true);
-    };
-    tokio::join!(signal, server.run_until(stop(stop_rx.clone())), async {
+    let server = server.start();
+    let http = http.map(HttpServer::start);
+    let signal = wait_for(&signals);
+    info!(signal, "shutting down");
+    // Both drain at once, so the slower does not wait for the faster.
+    std::thread::scope(|s| {
         if let Some(h) = http {
-            h.run_until(stop(stop_rx)).await;
+            s.spawn(|| h.shutdown());
         }
+        server.shutdown();
     });
     Ok(())
 }
 
-/// Resolve to the name of the first shutdown signal: SIGINT anywhere, and
-/// SIGTERM on unix, since that is what init systems and orchestrators send.
-async fn shutdown_signal() -> &'static str {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut term = signal(SignalKind::terminate()).expect("install SIGTERM handler");
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => "SIGINT",
-            _ = term.recv() => "SIGTERM",
-        }
+/// SIGINT, and SIGTERM since that is what init systems and orchestrators
+/// send, blocked in the calling thread (and every thread it starts after).
+fn block_shutdown_signals() -> libc::sigset_t {
+    // SAFETY: plain libc calls on a local signal set.
+    unsafe {
+        let mut set = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGINT);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        set
     }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
+}
+
+/// Wait for one of the blocked `signals`; returns its name.
+fn wait_for(signals: &libc::sigset_t) -> &'static str {
+    let mut sig = 0;
+    // SAFETY: `signals` is an initialised set, `sig` a live int.
+    while unsafe { libc::sigwait(signals, &mut sig) } != 0 {}
+    if sig == libc::SIGTERM {
+        "SIGTERM"
+    } else {
         "SIGINT"
     }
 }

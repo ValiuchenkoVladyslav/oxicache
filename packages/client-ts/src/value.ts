@@ -2,19 +2,11 @@ import { Decoder, Encoder, ExtensionCodec } from "@msgpack/msgpack";
 
 /** Leaf types a value may contain. */
 export type Primitive =
-  | null
-  | boolean
-  | number
-  | bigint
-  | string
-  | Uint8Array
-  | Date;
+  null | boolean | number | bigint | string | Uint8Array | Date;
 
 /** Anything the client can store: msgpack-representable data. */
 export type Value =
-  | Primitive
-  | readonly Value[]
-  | { readonly [key: string]: Value };
+  Primitive | readonly Value[] | { readonly [key: string]: Value };
 
 /**
  * `T` if every part of it is msgpack-representable, otherwise a type nothing

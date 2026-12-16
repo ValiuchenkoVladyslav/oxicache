@@ -3,6 +3,9 @@
 //! servers in-process. Not a public API: it is not published, and nothing
 //! here is kept stable for outside users. To embed the cache in an
 //! application, depend on `oxicache-core`.
+//!
+//! Linux only: connections are served on io_uring event loops, one thread
+//! per CPU.
 
 pub mod error;
 mod h1;
@@ -10,9 +13,13 @@ pub mod http;
 pub mod metrics;
 pub mod tcp;
 pub mod tls;
+mod uring;
+mod worker;
 
 pub use error::{Error, Result};
-pub use http::HttpServer;
+pub use http::{Http, HttpServer};
 pub use metrics::Metrics;
 pub use oxicache_core::{Cache, Stats};
-pub use tcp::{ConnLimit, DEFAULT_IDLE_TIMEOUT, DEFAULT_MAX_CONNECTIONS, Options, Server};
+pub use tcp::{
+    ConnLimit, DEFAULT_IDLE_TIMEOUT, DEFAULT_MAX_CONNECTIONS, Framed, Options, Running, Server,
+};

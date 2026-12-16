@@ -8,8 +8,13 @@ description = "Binary wire format shared by the oxicache server and client"
 [dependencies]
 bytes.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, optional = true }
 libc = "0.2"
+
+[features]
+# `FrameReader::fill` and `FrameWriter::flush` over tokio's async I/O traits,
+# for the client. The server drives its own sockets and does without.
+tokio = ["dep:tokio"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt"] }

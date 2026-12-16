@@ -7,15 +7,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use oxicache_client::{Batch, Client, Cluster, Error, Failover, ServerName, Tls};
-use oxicache_server::{Cache, Options, Server};
+use oxicache_server::{Cache, Options, Running, Server};
 use oxicache_wire::{KEEPALIVE, Status};
 
-/// A server on its own task; dropping it stops the accept loop and every
+/// A running server; dropping it stops accepting and closes every
 /// connection it serves. The cache is small, so an oversized value is
 /// refused without allocating much.
 struct Served {
-    server: Arc<Server>,
-    task: tokio::task::JoinHandle<()>,
+    server: Running,
 }
 
 impl Served {
@@ -28,10 +27,8 @@ impl Served {
             NonZeroUsize::new(1 << 20).unwrap(),
             NonZeroUsize::new(1).unwrap(),
         ));
-        let server = Arc::new(Server::bind(addr, cache, opts).unwrap());
-        let s = server.clone();
-        let task = tokio::spawn(async move { s.run().await });
-        Self { server, task }
+        let server = Server::bind(addr, cache, opts).unwrap().start();
+        Self { server }
     }
 
     fn addr(&self) -> SocketAddr {
@@ -40,17 +37,12 @@ impl Served {
 
     /// Stop and release the address: the listener is gone when this
     /// returns, so the address can be bound again.
-    async fn stop(mut self) -> SocketAddr {
+    async fn stop(self) -> SocketAddr {
         let addr = self.addr();
-        self.task.abort();
-        let _ = (&mut self.task).await;
+        tokio::task::spawn_blocking(move || drop(self))
+            .await
+            .unwrap();
         addr
-    }
-}
-
-impl Drop for Served {
-    fn drop(&mut self) {
-        self.task.abort();
     }
 }
 
