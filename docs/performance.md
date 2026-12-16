@@ -2240,6 +2240,40 @@ from `/proc/<pid>/stat`) in median.
   13 runs gave the io_uring build a 9 % lower median, 8 more in the other order 12 %
   higher).
 
+### Against memcached at the CPU ceiling (2026-12-17)
+
+Back on the Ryzen above (kernel 6.18). Each server held to one core: oxicache on CPU 0
+with one worker, memcached 1.6.47 (`docker.io/library/memcached`, rootless podman on the
+host network, pinned with `taskset`) with `-t 1`. CPU 1, CPU 0's SMT sibling, left idle;
+the load tool on CPUs 2–11. Each server's own max-load driver: `oxicache-cli bench
+--batch 1` against oxicache, memtier_benchmark (binary protocol, 8 threads) against
+memcached. 400k keys, prefilled by the same tool, so every GET hits. 12 s runs, three
+rounds, the two servers alternating; medians, ranges in parentheses.
+
+The server core was 100 % busy in every run. Loopback softirq on that core (20–37 %) is
+not charged to the server's process, which shows 63–83 %: saturation and CPU per request
+are taken from the core's busy time in `/proc/stat` (user, system, irq, softirq).
+
+| profile | oxicache, req/s | memcached, req/s | | µs of the core per request, oxicache / memcached |
+|---|---|---|---|---|
+| 64 × 16, 256 B, GETs | 1.50M (1.45–1.50M) | 1.12M (1.11–1.20M) | +33 % | 0.67 / 0.89 |
+| 64 × 16, 256 B, 30 % SETs | 1.45M (1.37–1.47M) | 1.11M (1.11–1.18M) | +30 % | 0.69 / 0.90 |
+| 256 × 1, 256 B, GETs | 168k (161–168k) | 123k (123–129k) | +36 % | 5.97 / 8.09 |
+| 256 × 1, 256 B, 30 % SETs | 160k (160–166k) | 127k (126–131k) | +26 % | 6.25 / 7.88 |
+| 64 × 16, 1 KiB, GETs | 952k (937–965k) | 876k (834–882k) | +9 % | 1.05 / 1.14 |
+| 64 × 16, 1 KiB, 30 % SETs | 908k (905–917k) | 888k (870–911k) | +2 %, ranges overlap | 1.10 / 1.12 |
+
+Resident memory at the end of a run: 136 against 157 MiB with 256 B values, 458 against
+463 MiB with 1 KiB.
+
+- The drivers differ, so the req/s are each server's capacity only because both cores
+  were saturated. The protocols differ too: memcached's binary header is 24 bytes, a frame
+  header 5.
+- A first try gave each server two cores and the drivers eight threads. The processes
+  used 151 % (oxicache) and 165 % (memcached), and the cores' busy time was not taken,
+  so whether they were saturated is not known. With one core each, they were.
+- Not measured: latency at saturation, and eviction.
+
 ### Found in review and fixed
 
 Found with focused tests and a stress client (random pipelined framed traffic plain and
