@@ -187,15 +187,15 @@ impl Cache {
     pub fn get_in<'g>(&self, key: &[u8], guard: &'g epoch::Guard) -> Option<EntryRef<'g>> {
         let (shard, hash) = self.locate(key);
         let Some(e) = shard.get(hash, key, guard) else {
-            self.counters.gets(0, 1);
+            self.counters.gets(guard, 0, 1);
             return None;
         };
         if e.expired_by(|| self.now()) {
             Self::reap(shard, &e, guard);
-            self.counters.gets(0, 1);
+            self.counters.gets(guard, 0, 1);
             return None;
         }
-        self.counters.gets(1, 0);
+        self.counters.gets(guard, 1, 0);
         e.touch();
         Some(e)
     }
@@ -261,14 +261,14 @@ impl Cache {
             }
             found.push(e);
         }
-        self.counters.gets(hits, found.len() as u64 - hits);
+        self.counters.gets(&guard, hits, found.len() as u64 - hits);
         f(&found)
     }
 
     /// Store `value` under `key` with no expiry.
     #[inline]
     pub fn set(&self, key: &[u8], value: &[u8]) -> std::result::Result<(), TooLarge> {
-        self.set_many([(key, value, 0)])
+        self.set_ex(key, value, 0)
     }
 
     /// Store `value` under `key`, expiring `ttl_ms` milliseconds from now;
@@ -280,7 +280,23 @@ impl Cache {
         value: &[u8],
         ttl_ms: u64,
     ) -> std::result::Result<(), TooLarge> {
-        self.set_many([(key, value, ttl_ms)])
+        // `set_many` of one, without its scratch: a heap allocation per
+        // write for a list of one.
+        shard::check_fits(key, value.len(), self.per_shard)?;
+        let guard = epoch::pin();
+        let mut now = Now::new(self);
+        let (shard, hash) = self.locate(key);
+        shard.prefetch(hash, &guard);
+        let deadline = match ttl_ms {
+            0 => 0,
+            ttl => deadline(now.get(), ttl),
+        };
+        // Taking a chunk and copying the value in overlaps the bucket miss,
+        // which the insert would otherwise wait out on its own.
+        let entry = Entry::new(key, value, hash, deadline);
+        let retired = shard.store(entry, || now.get(), &guard);
+        collect(&guard, retired);
+        Ok(())
     }
 
     /// An entry for `key` whose value of `len` bytes is written a part at
@@ -324,7 +340,7 @@ impl Cache {
         let entries = entries.into_iter();
         let guard = epoch::pin();
         let mut now = Now::new(self);
-        let mut located: Vec<Write<'_, 'a>> = Vec::with_capacity(entries.size_hint().0);
+        let mut located: Vec<(&Shard, Entry)> = Vec::with_capacity(entries.size_hint().0);
         for (k, v, ttl) in entries {
             shard::check_fits(k, v.len(), self.per_shard)?;
             let (shard, hash) = self.locate(k);
@@ -334,14 +350,16 @@ impl Cache {
             } else {
                 deadline(now.get(), ttl)
             };
-            located.push((shard, hash, k, v, deadline));
+            // Built while the bucket lines are on their way. A later item
+            // that does not fit drops the ones built so far, unstored.
+            located.push((shard, Entry::new(k, v, hash, deadline)));
         }
-        for (shard, hash, ..) in &located {
-            shard.prefetch_entries(*hash, &guard);
+        for (shard, e) in &located {
+            shard.prefetch_entries(e.hash(), &guard);
         }
         let mut retired = Retired::default();
-        for (shard, hash, k, v, deadline) in located {
-            retired += shard.set(k, v, hash, deadline, || now.get(), &guard);
+        for (shard, e) in located {
+            retired += shard.store(e, || now.get(), &guard);
         }
         collect(&guard, retired);
         Ok(())
@@ -349,8 +367,13 @@ impl Cache {
 
     #[inline]
     pub fn del(&self, key: &[u8]) -> bool {
-        let mut found = false;
-        self.del_many([key], |f| found = f);
+        // `del_many` of one, without its scratch.
+        let guard = epoch::pin();
+        let (shard, hash) = self.locate(key);
+        let mut now = Now::new(self);
+        let (found, retired) = shard.del(hash, key, || now.get(), &guard);
+        self.counters.dels(&guard, found as u64, !found as u64);
+        collect(&guard, retired);
         found
     }
 
@@ -383,7 +406,7 @@ impl Cache {
             retired += r;
             f(found);
         }
-        self.counters.dels(hits, total - hits);
+        self.counters.dels(&guard, hits, total - hits);
         collect(&guard, retired);
     }
 
@@ -445,10 +468,6 @@ impl<'c> Now<'c> {
         self.ms
     }
 }
-
-/// A write in [`Cache::set_many`] once its shard is known: shard, hash,
-/// key, value and deadline.
-type Write<'s, 'a> = (&'s Shard, u64, &'a [u8], &'a [u8], u64);
 
 /// The deadline of an entry written at clock reading `now` with `ttl_ms`
 /// (not 0: that is no deadline, and the caller skips the clock for it).

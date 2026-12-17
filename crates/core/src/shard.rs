@@ -1273,11 +1273,8 @@ impl Shard {
         self.has_ttl.load(Relaxed)
     }
 
-    /// Insert or replace, with `deadline` (0 for none). `now` is read only
-    /// if this entry or the shard has a deadline. Returns what was retired
-    /// (replaced, evicted or expired) under `guard`. Callers should run
-    /// [`check_fits`] first: an oversized entry is stored anyway and evicts
-    /// everything else.
+    /// [`store`](Self::store) of a new entry for `key` and `value`.
+    #[cfg(test)]
     pub fn set(
         &self,
         key: &[u8],
@@ -1290,8 +1287,11 @@ impl Shard {
         self.store(Entry::new(key, value, hash, deadline), now, guard)
     }
 
-    /// [`set`](Self::set) for an entry built already, with its hash and
-    /// deadline.
+    /// Insert or replace `entry`, built already with its hash and deadline
+    /// (0 for none). `now` is read only if this entry or the shard has a
+    /// deadline. Returns what was retired (replaced, evicted or expired)
+    /// under `guard`. Callers should run [`check_fits`] first: an oversized
+    /// entry is stored anyway and evicts everything else.
     pub fn store(&self, entry: Entry, now: impl FnOnce() -> u64, guard: &Guard) -> Retired {
         let (hash, deadline) = (entry.hash(), entry.deadline());
         let cost = entry.cost();
