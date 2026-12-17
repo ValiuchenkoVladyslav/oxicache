@@ -634,9 +634,14 @@ impl Session for FramedConn {
             ..
         } = &*self.slot;
         let mut used = 0;
+        // End of the frames whose keys the last look-ahead warmed.
+        let mut warmed = 0;
         let next = loop {
             if out.len() >= MAX_OUT {
                 break Next::Full;
+            }
+            if self.authed && used >= warmed {
+                warmed = used + prefetch_ahead(&input[used..], self.max_frame, cache, guard);
             }
             match split_frame(&input[used..], self.max_frame) {
                 Ok(Some((op, body))) => {
@@ -720,6 +725,55 @@ impl Session for FramedConn {
             d
         }
     }
+}
+
+/// Frames [`prefetch_ahead`] looks at in one pass: a client's pipeline
+/// depth, about. Each pass warms its frames' lookups together, and the
+/// next pass runs once those are served, so the lines warmed are still in
+/// L1/L2 when they are read.
+const LOOKAHEAD: usize = 16;
+
+/// Walk the complete frames at the head of `input` (headers only, at most
+/// [`LOOKAHEAD`] of them) and warm the cache lookups of their GET and SET
+/// keys, so the memory misses of pipelined requests overlap the way a
+/// BATCH's do instead of each stalling in turn. A hint only: answers are
+/// what they would be without it. Returns the bytes of the frames walked;
+/// with fewer than two complete frames nothing is prefetched, since a lone
+/// request has nothing to overlap with.
+#[inline]
+fn prefetch_ahead(input: &[u8], max_frame: usize, cache: &Cache, guard: &Guard) -> usize {
+    // The unpipelined case pays two header reads, nothing more.
+    let Some(h) = input.first_chunk::<HEADER_LEN>() else {
+        return 0;
+    };
+    let first = HEADER_LEN + wire::decode_header(h).1;
+    match input.get(first..).map(|rest| split_frame(rest, max_frame)) {
+        Some(Ok(Some(_))) => {}
+        Some(_) => return first,
+        None => return 0,
+    }
+    let mut keys: [&[u8]; LOOKAHEAD] = [&[]; LOOKAHEAD];
+    let (mut at, mut frames, mut n) = (0, 0, 0);
+    while frames < LOOKAHEAD {
+        let Ok(Some((op, body))) = split_frame(&input[at..], max_frame) else {
+            break;
+        };
+        at += HEADER_LEN + body.len();
+        frames += 1;
+        if op == Op::Get as u8 {
+            keys[n] = body;
+            n += 1;
+        } else if (op == Op::Set as u8 || op == Op::SetEx as u8)
+            && let Ok((k, _, _)) = wire::any_set_body(op, body)
+        {
+            keys[n] = k;
+            n += 1;
+        }
+    }
+    if n > 0 {
+        cache.prefetch(&keys[..n], guard);
+    }
+    at
 }
 
 /// Constant-time byte comparison (`subtle`), so a wrong token's reply time
@@ -1308,6 +1362,69 @@ mod tests {
         r.read_exact(&mut got).await.unwrap();
         assert!(got == want, "answers differ");
         drop(writer.await.unwrap());
+    }
+
+    /// AUTH and the requests after it in one write: the look-ahead that
+    /// warms pipelined lookups starts with AUTH, and hits, misses, a
+    /// replaced value and a DEL are answered as they would be one by one.
+    /// Before AUTH, pipelined GETs are refused at the first.
+    #[tokio::test]
+    async fn auth_and_pipelined_requests_in_one_write() {
+        let cache = Arc::new(Cache::for_tests(64 << 20, 1));
+        let s = serve(&cache, opts());
+        let frame = |req: &mut Vec<u8>, op: Op, body: &[u8]| {
+            req.extend_from_slice(&wire::encode_header(op as u8, body.len()));
+            req.extend_from_slice(body);
+        };
+        let mut refused = Vec::new();
+        for _ in 0..20 {
+            frame(&mut refused, Op::Get, b"k");
+        }
+        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
+        c.write_all(&refused).await.unwrap();
+        let mut rest = Vec::new();
+        c.read_to_end(&mut rest).await.unwrap();
+        assert_eq!(
+            wire::decode_header(rest.first_chunk().unwrap()).0,
+            Status::Unauthorized as u8
+        );
+        assert_eq!(&rest[wire::HEADER_LEN..], b"auth required");
+
+        let (mut req, mut want) = (Vec::new(), Vec::new());
+        frame(&mut req, Op::Auth, b"t");
+        want.extend_from_slice(&wire::encode_header(Status::Ok as u8, 0));
+        for i in 0..40u32 {
+            let k = (i % 7).to_le_bytes();
+            let v = i.to_le_bytes();
+            match i % 4 {
+                0 => {
+                    frame(&mut req, Op::Set, &wire::encode_set(&k, &v));
+                    want.extend_from_slice(&wire::encode_header(Status::Ok as u8, 0));
+                    frame(&mut req, Op::Get, &k);
+                    want.extend_from_slice(&wire::encode_header(Status::Ok as u8, 4));
+                    want.extend_from_slice(&v);
+                }
+                1 => {
+                    frame(&mut req, Op::Get, b"absent");
+                    want.extend_from_slice(&wire::encode_header(Status::NotFound as u8, 0));
+                }
+                2 => {
+                    frame(&mut req, Op::Del, b"never set");
+                    want.extend_from_slice(&wire::encode_header(Status::NotFound as u8, 0));
+                }
+                _ => {
+                    frame(&mut req, Op::Del, &(((i - 3) % 7).to_le_bytes()));
+                    want.extend_from_slice(&wire::encode_header(Status::Ok as u8, 0));
+                    frame(&mut req, Op::Get, &(((i - 3) % 7).to_le_bytes()));
+                    want.extend_from_slice(&wire::encode_header(Status::NotFound as u8, 0));
+                }
+            }
+        }
+        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
+        c.write_all(&req).await.unwrap();
+        let mut got = vec![0u8; want.len()];
+        c.read_exact(&mut got).await.unwrap();
+        assert!(got == want, "answers differ");
     }
 
     /// A large value is received straight into the entry that stores it,

@@ -68,6 +68,9 @@ fn spread(hash: u64, len: usize) -> u64 {
     wide as u64 ^ (wide >> 64) as u64
 }
 
+/// The most keys one [`Cache::prefetch`] call takes.
+pub const PREFETCH_MAX: usize = 32;
+
 pub struct Cache {
     shards: Box<[Shard]>,
     shift: u32,
@@ -195,6 +198,25 @@ impl Cache {
         self.counters.gets(1, 0);
         e.touch();
         Some(e)
+    }
+
+    /// Warm the lookups of `keys` that will follow: the candidate buckets of
+    /// every key first, then the entries whose tags match, so the memory
+    /// misses of independent keys are in flight together, as in
+    /// [`get_many`](Self::get_many). A hint only: nothing is read for its
+    /// value, and at most [`PREFETCH_MAX`] keys are taken.
+    #[inline]
+    pub fn prefetch(&self, keys: &[&[u8]], guard: &epoch::Guard) {
+        let n = keys.len().min(PREFETCH_MAX);
+        let mut located = [(&self.shards[0], 0u64); PREFETCH_MAX];
+        for (slot, k) in located.iter_mut().zip(&keys[..n]) {
+            let (shard, hash) = self.locate(k);
+            shard.prefetch(hash, guard);
+            *slot = (shard, hash);
+        }
+        for (shard, hash) in &located[..n] {
+            shard.prefetch_entries(*hash, guard);
+        }
     }
 
     /// Look up many keys and hand the resolved entries (in key order) to `f`.
