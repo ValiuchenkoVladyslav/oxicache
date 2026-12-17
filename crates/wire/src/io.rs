@@ -724,6 +724,8 @@ mod tests {
     }
 
     #[test]
+    // `mallopt` is a foreign call Miri cannot run.
+    #[cfg_attr(miri, ignore)]
     fn allocator_tuning_is_harmless() {
         tune_allocator();
         tune_allocator();
