@@ -2342,3 +2342,109 @@ after that), so the new one reads what is left and then the error. This costs on
 submission per connection and one more completion at its close. A focused client that
 left 2–10 connections stuck in every 5 s run leaves none, and a unit test with 512 B
 buffers reproduces the miss every time without the poll.
+
+## Round 32: production traces, and the memtier comparison checked (2026-12-17)
+
+A 4-vCPU cloud VM (Xeon, 260 MiB L3, kernel 6.18), shared, not the Ryzen above. The servers
+are memcached 1.6.24 (Ubuntu's package, native) and `oxicache-server` built at the head of the
+pipelined-prefetch branch (ValiuchenkoVladyslav/oxicache#29). That branch changes no eviction
+decision, but it does lower the CPU per request below.
+
+### Twitter's production traces
+
+Until now every hit ratio here came from the synthetic traces of `bench/hitratio`.
+`bench/hitratio/twitter.sh` replays Twitter's production traces instead
+([twitter/cache-trace](https://github.com/twitter/cache-trace), OSDI '20), with their key and
+value sizes. The trace repository recommends clusters 52, 24 and 29 for miss-ratio work; 44
+has tiny objects; 45 has many keys read once. Each trace here is the first 20M requests of its
+cluster: 4M of warm-up, then 16M measured. The replay is look-aside: a GET that misses is
+filled with the recorded value size. Both servers get the same memory limit (`--capacity`,
+`-m`). The exact LRU charges key + value bytes only, with no metadata, so it gets more out of
+the same budget than either server. Method and simplifications (TTLs ignored, `add`/`cas`
+taken as SETs) are in `bench/hitratio/README.md`.
+
+| cluster | prefix footprint | best possible (infinite cache) |
+|---|---|---|
+| 52 | 596 MiB, 2.59M keys, 242 B per object | 0.144 |
+| 24 | 469 MiB, 0.65M keys, 758 B | 0.035 |
+| 29 | 1,416 MiB, 2.38M keys, 624 B | 0.250 |
+| 44 | 76 MiB, 1.70M keys, 47 B | 0.091 |
+| 45 | 698 MiB, 5.60M keys, 131 B | 0.524 |
+
+Miss ratio, then byte miss ratio, over the measured GETs. Items held at the end are
+oxicache / memcached:
+
+| cluster | cache | oxicache | memcached | exact LRU | items held |
+|---|---|---|---|---|---|
+| 44 | 8 MiB | **0.211** / 0.204 | 0.220 / 0.213 | 0.170 / 0.161 | 70.3k / 72.1k |
+| 44 | 32 MiB | **0.126** / 0.116 | 0.134 / 0.124 | 0.094 / 0.083 | 281k / 286k |
+| 52 | 16 MiB | **0.294** / 0.237 | 0.365 / 0.272 | 0.297 / 0.245 | 53.6k / 52.5k |
+| 52 | 64 MiB | **0.211** / 0.166 | 0.226 / 0.182 | 0.204 / 0.162 | 221k / 215k |
+| 52 | 256 MiB | **0.151** / 0.117 | 0.154 / 0.121 | 0.146 / 0.112 | 907k / 860k |
+| 24 | 16 MiB | **0.147** / 0.151 | 0.263 / 0.279 | 0.164 / 0.168 | 21.9k / 33.7k |
+| 24 | 64 MiB | **0.070** / 0.070 | 0.098 / 0.102 | 0.077 / 0.077 | 86.0k / 80.1k |
+| 29 | 32 MiB | **0.442** / 0.302 | 0.483 / 0.363 | 0.465 / 0.338 | 45.4k / 36.4k |
+| 29 | 128 MiB | **0.332** / 0.137 | 0.374 / 0.182 | 0.363 / 0.182 | 181k / 166k |
+| 45 | 16 MiB | **0.586** / 0.349 | 0.622 / 0.402 | 0.597 / 0.365 | 83.5k / 61.3k |
+
+- **oxicache misses less than memcached in all ten runs.** It misses less than the
+  metadata-free exact LRU in six of them.
+- **The widest gap is on mixed value sizes:** cluster 24 at 16 MiB, 0.147 against 0.263. There
+  memcached held more items (33.7k against 21.9k) and still missed more. That fits its LRU
+  evicting within each slab class, not across them; this was not confirmed further.
+- **Where the LRU is ahead is per-item memory.** On cluster 44 (47 B objects), the LRU misses
+  0.170 against our 0.211 at 8 MiB, because an entry costs us 56 B beyond the object (32 B
+  header, 24 B of index and queue slots), more than its own size. memcached pays the same kind
+  of cost and holds about as many items. Memory per record for tiny values is what this trace
+  points at.
+- **The replay over TCP is faithful.** The engine in-process (`lib`) gives the server's miss
+  ratio to 3–4 decimals in every run. The one difference above 0.001 was cluster 52 at
+  256 MiB: 0.1520 in-process against 0.1512 over TCP. Each process draws its own hash secrets,
+  so two runs never split the keys the same way.
+- **Not run:** cluster 45 at 64 MiB. Replaying cluster 45 over TCP takes about 15 minutes per
+  size: its `add`s break the replay's batches up.
+
+### The memtier comparison checked
+
+Round 31's comparison drove each server with its own load tool: `oxicache-cli bench` and
+memtier_benchmark. Four things were checked here: that both sides time the same thing, that
+both servers are saturated, whether either driver is better at packing requests into packets,
+and whether memcached was given its best settings. `bench/memtier/compare.sh` is the
+comparison as a script.
+
+- One server CPU (CPU 0, one worker or `-t 1`); the load on the other three.
+- 400k keys, 256 B values, prefilled, so every GET hits.
+- 8 s runs, three rounds alternating the servers; medians, ranges in parentheses.
+- memtier at the head of its repository (`609d7a1`), binary protocol, `--distinct-client-seed`.
+
+| shape | oxicache | memcached | µs of the server CPU per request, oxicache / memcached |
+|---|---|---|---|
+| 64 × 16, GETs | 1.85M req/s (1.54–2.08M), CPU 82–91 % busy | 527k (465–547k) | 0.49 (0.42–0.53) / 1.89 (1.83–2.15) |
+| 256 × 1, GETs | 268k (214–284k) | 160k (153–162k) | 3.74 (3.52–4.65) / 6.24 (6.16–6.51) |
+| 64 × 16, 30 % SETs | 1.09M (1.00–1.13M), CPU 63–74 % busy | 553k (480–610k) | 0.63 (0.61–0.65) / 1.81 (1.64–2.08) |
+| 256 × 1, 30 % SETs | 237k (198–239k) | 154k (154–175k) | 4.21 (4.16–5.05) / 6.48 (5.72–6.49) |
+
+- **Both sides time the same thing.** It is the server CPU's busy time in `/proc/stat` (user,
+  system, irq, softirq) per completed request. Keys (~14 B), values, the uniform key pattern
+  with a seed per connection, and the hit ratio match.
+- **memcached was saturated in every run.** So was oxicache unpipelined. At 64 × 16 oxicache's
+  CPU was 63–91 % busy: on three load CPUs, `oxicache-cli bench` cannot keep up with it any
+  more, so its req/s there is a floor and only its CPU per request compares.
+- **Packing does not favour oxicache.** How a driver packs requests into packets moves the
+  server's kernel cost a lot (round 11: −41 % from client packing alone). memtier packs
+  memcached's tighter, 0.125 TCP segments per request against our client's 0.158–0.162 at
+  64 × 16. Unpipelined, both send exactly 2.00 segments per request.
+- **Huge pages hardly matter.** The slab advises `MADV_HUGEPAGE`; memcached can only take huge
+  pages with transparent huge pages set to `always`. With `always` and `-L`, memcached measured
+  506–527k req/s at 64 × 16 GETs (1.88–1.95 µs), inside the range of the table's runs.
+- **memtier's meta protocol is no reference.** It ends every request with an `mn` no-op, so
+  memcached flushes per request: 1.65 segments and 5.3 µs per request at 64 × 16. A client of
+  the meta protocol pipelines with quiet flags and one `mn` per batch. memcached's binary
+  protocol is the best memtier offers it; how memcached does on a well-used meta protocol
+  (mc-crusher, for example) is not measured.
+- **The figures swing between sessions.** The table's oxicache rows are lower in CPU per
+  request than an earlier run of the same binary in this session gave (64 × 16 GETs 0.60–0.70 µs,
+  256 × 1 4.80–5.25 µs). memcached's moved less (1.95–2.34 and 6.23–6.48 µs). Across both
+  sets, oxicache takes 3–4× less of the CPU per request at 64 × 16 and 20–40 % less
+  unpipelined.
+- **Not measured:** latency at saturation.

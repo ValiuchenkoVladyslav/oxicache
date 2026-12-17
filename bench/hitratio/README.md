@@ -111,3 +111,7 @@ key + largest recorded value) and the miss ratio of an infinite cache. Sizes of 
 `mem.sh [MiB] [value sizes...]` gives both caches the same memory limit, fills them with unique
 keys until they evict, and reports resident items and process RSS per item. The results are in
 `docs/performance.md`, round 17.
+
+Results for clusters 52, 24, 29, 44 and 45 against memcached are in `docs/performance.md`,
+round 32. The throughput comparison with memcached (memtier_benchmark) is
+`bench/memtier/compare.sh`.
