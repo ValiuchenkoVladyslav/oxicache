@@ -36,12 +36,15 @@ fetch)
     lines=${3:-50000000}
     out="$T/cluster$c.$lines.zst"
     # `head` closes the pipe once it has its lines; curl and zstd then stop
-    # on SIGPIPE, which is the expected end, not a failure.
+    # on SIGPIPE, which is the expected end, not a failure (curl's message
+    # for it is dropped). A download that fails shows as too few requests.
     set +o pipefail
-    curl -sSL "$FULL/cluster$c.sort.zst" | zstd -dc 2>/dev/null | head -n "$lines" | zstd -q -T0 -f -o "$out"
+    curl -sL "$FULL/cluster$c.sort.zst" | zstd -dc 2>/dev/null | head -n "$lines" | zstd -q -T0 -f -o "$out"
     set -o pipefail
   fi
-  echo "$out: $(zstd -dc "$out" | wc -l) requests"
+  got=$(zstd -dc "$out" | wc -l)
+  echo "$out: $got requests"
+  [ "$got" -gt 0 ] || { echo "download failed" >&2; rm -f "$out"; exit 1; }
   ;;
 stat)
   f=$(file); [ -n "$f" ] || { echo "no trace for cluster $c; fetch it first" >&2; exit 1; }
