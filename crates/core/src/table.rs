@@ -545,7 +545,7 @@ impl Index {
         loop {
             let t = self.load(guard);
             if self.place(t, hash, new_word, true) {
-                self.w.len.fetch_add(1, Relaxed);
+                bump(&self.w.len, 1);
                 return Inserted::New(ghost);
             }
             let len = self.w.len.load(Relaxed);
@@ -595,7 +595,7 @@ impl Index {
         let left = ghost.map_or(0, |note| {
             let seq = self.w.ghost_seq.load(Relaxed);
             self.w.ghost_seq.store(seq.wrapping_add(1), Relaxed);
-            self.w.ghosts[(note & 1) as usize].fetch_add(1, Relaxed);
+            bump(&self.w.ghosts[(note & 1) as usize], 1);
             ghost_word(tag_of(hash), seq, note)
         });
         Some(self.unlink(t, b, i, w, left))
@@ -610,7 +610,7 @@ impl Index {
     #[inline]
     fn unlink(&self, t: &Table, b: usize, i: usize, w: u64, left: u64) -> Entry {
         t.bucket(b).slot(i).store(left, Release);
-        self.w.len.fetch_sub(1, Relaxed);
+        bump(&self.w.len, usize::MAX);
         // SAFETY: unlinked; caller retires or keeps the handle.
         unsafe { entry_from_word(w) }
     }
@@ -645,7 +645,7 @@ impl Index {
     /// Count a ghost that is leaving the table.
     #[inline]
     fn forget(&self, ghost: u64) {
-        self.w.ghosts[(note_of(ghost) & 1) as usize].fetch_sub(1, Relaxed);
+        bump(&self.w.ghosts[(note_of(ghost) & 1) as usize], usize::MAX);
     }
 
     /// A slot of `b` for a new word: an empty one, else the oldest ghost,
@@ -785,6 +785,14 @@ impl Drop for Index {
         // table pointer is never null.
         drop(unsafe { Box::from_raw(*self.r.table.get_mut()) });
     }
+}
+
+/// Add `n` (wrapping, so `usize::MAX` takes one off) to a count only the
+/// shard's writer changes: a load and a store, not a locked add, which
+/// would be a full barrier inside the writer's critical section.
+#[inline(always)]
+fn bump(count: &AtomicUsize, n: usize) {
+    count.store(count.load(Relaxed).wrapping_add(n), Relaxed);
 }
 
 #[inline]

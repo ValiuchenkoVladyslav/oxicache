@@ -1468,14 +1468,18 @@ impl Shard {
 
     /// What the last operation released, with its evictions and
     /// expirations added to the stats on the way.
+    /// The stats are written here alone, under the mutex: a load and a
+    /// store add to them, without a locked add's full barrier.
     #[inline]
     fn take(&self, q: &mut Queues) -> Retired {
         if q.evicted > 0 {
-            self.stats.evictions.fetch_add(q.evicted, Relaxed);
+            let e = &self.stats.evictions;
+            e.store(e.load(Relaxed) + q.evicted, Relaxed);
             q.evicted = 0;
         }
         if q.expired > 0 {
-            self.stats.expired.fetch_add(q.expired, Relaxed);
+            let e = &self.stats.expired;
+            e.store(e.load(Relaxed) + q.expired, Relaxed);
             q.expired = 0;
         }
         std::mem::take(&mut q.released)
