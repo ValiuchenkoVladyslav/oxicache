@@ -5,6 +5,10 @@
 //! SETs for the misses, so both servers see the same, slightly reordered,
 //! stream. In-process backends take the trace one request at a time, which
 //! the traces that read a key back right after writing it need.
+//!
+//! `trace` replays a production trace from stdin instead (see [`twitter`]).
+
+mod twitter;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -208,6 +212,7 @@ enum Backend {
     Oxi(oxicache_client::Client),
     Mc(BufReader<TcpStream>),
     Lru(Lru),
+    LruBytes(twitter::LruBytes),
     Lib(oxicache_core::Cache),
 }
 
@@ -241,6 +246,7 @@ impl Backend {
     async fn chunk(&mut self, ids: &[u64], value: &str) -> usize {
         match self {
             Backend::Lru(l) => ids.iter().filter(|&&i| l.access(i)).count(),
+            Backend::LruBytes(_) => panic!("`lrub` replays traces only (`trace`)"),
             Backend::Lib(c) => {
                 // oxicache's engine in-process; values encoded as the client would.
                 let v = rmp_serde::to_vec(value).unwrap();
@@ -325,9 +331,13 @@ impl Backend {
 #[tokio::main]
 async fn main() {
     let a: Vec<String> = std::env::args().collect();
+    if a.get(1).map(String::as_str) == Some("footprint") {
+        let limit = a.get(2).map_or(usize::MAX, |s| s.parse().unwrap());
+        return twitter::footprint(limit);
+    }
     if a.len() < 5 {
         eprintln!(
-            "usage: hitratio <oxi|mc|lru|lib> <addr|items|bytes/shards> <workload|fill> <requests> [warmup]"
+            "usage: hitratio <oxi|mc|lru|lrub|lib> <addr|items|bytes|bytes/shards> <workload|fill|trace> <requests> [warmup]\n       hitratio footprint [requests]   (trace on stdin)"
         );
         std::process::exit(2);
     }
@@ -352,6 +362,7 @@ async fn main() {
             order: Default::default(),
             tick: 0,
         }),
+        "lrub" => Backend::LruBytes(twitter::LruBytes::new(a[2].parse().unwrap())),
         "lib" => {
             let (cap, shards) = a[2].split_once('/').unwrap();
             Backend::Lib(oxicache_core::Cache::new(
@@ -361,6 +372,9 @@ async fn main() {
         }
         _ => panic!("backend"),
     };
+    if a[3] == "trace" {
+        return twitter::replay(be, &a[1], n, warm).await;
+    }
     let ids = if a[3] == "fill" {
         (FRESH..FRESH + n as u64).collect()
     } else {
