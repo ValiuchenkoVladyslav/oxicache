@@ -2448,3 +2448,159 @@ comparison as a script.
   sets, oxicache takes 3–4× less of the CPU per request at 64 × 16 and 20–40 % less
   unpipelined.
 - **Not measured:** latency at saturation.
+
+## Round 33: locked adds, per-call allocations, and the client (2026-12-17)
+
+The same kind of 4-vCPU cloud VM (Xeon, kernel 6.18), shared. Server on CPUs 0–1 (two workers,
+two shards), load on CPUs 2–3. The engine is measured in process from bench threads: 1M keys
+of 16 bytes and 128-byte values in 1 GiB, 12 shards as the server builds them (`evict` writes
+the 1M keys into 64 MiB, `mix` is 90 % GETs over a Zipf 0.99 curve, `hotin` is borrowed hits
+over 1,000 keys, `del` a DEL and a SET of the same key). 2 s runs, three rounds alternating
+the builds, medians with ranges.
+
+### A locked add is a barrier
+
+Every GET added to a hit or miss counter on its thread's line with `fetch_add`. On x86 that
+is a `lock add`, a full barrier: no later load starts until it retires, so the CPU could not
+start the next lookup's bucket and entry misses while this one finished. With a plain load
+and store in its place, a lookup that misses to memory took 17 % less time in a first
+measurement; the lock, not the line, was the cost.
+
+A load and a store is only exact on a line no other thread writes. The counters now pick
+their line by the caller's epoch participant: the slot the epoch collector gives each thread,
+which no other live thread holds, reused when a thread exits (with release and acquire, so the
+next holder sees the last one's counts). Slots now carry their number, and the numbers stay
+dense. A cache keeps a line for each of its first participants, twice the CPUs or the shards
+(whichever is more, rounded up to a power of two); participants past them share the old
+striped lines with atomic adds. The epoch pin itself stays a `lock
+cmpxchg`: it is the store-load fence the collector needs, and the server pins once per batch
+of completions.
+
+The writer's own counts got the same treatment: the index's entry and ghost counts and the
+shard's eviction and expiry stats only change under the shard mutex, where a locked add was a
+barrier inside the critical section.
+
+### Single-key writes
+
+`set_ex` and `del` went through `set_many` and `del_many`, which allocate a `Vec` of their
+keys: a `malloc` and a `free` per write. They have paths of their own now. `set_ex` also
+builds the entry (a slab chunk, the value copied in) after issuing the bucket prefetch and
+before the insert, so the bucket miss and the chunk's miss overlap instead of following each
+other. `set_many` builds each entry in its prefetch pass for the same reason.
+
+| ns per op | threads | before | after | |
+|---|---|---|---|---|
+| GET miss | 1 | 22.1 (21.6–22.3) | 18.4 (18.0–18.5) | −17 % |
+| GET miss | 4 | 22.1 (21.6–22.3) | 18.5 (17.5–18.5) | −16 % |
+| GET hit, borrowed | 1 | 189 (187–201) | 173 (169–177) | −8 % |
+| GET hit, borrowed | 4 | 147 (146–152) | 136 (134–150) | −8 % |
+| GET hit, borrowed, 1,000 hot keys | 1 | 30.1 (29.2–31.2) | 27.7 (27.4–28.3) | −8 % |
+| GET hit, borrowed, 1,000 hot keys | 4 | 31.1 (30.7–31.2) | 27.3 (27.1–28.3) | −12 % |
+| GET hit, entry cloned | 1 | 231 (229–238) | 224 (216–228) | −3 % |
+| GET hit, entry cloned | 4 | 188 (178–191) | 178 (176–186) | −6 % |
+| SET over an existing key | 1 | 640 (613–679) | 540 (510–542) | −16 % |
+| SET over an existing key | 4 | 928 (927–933) | 875 (864–883) | −6 % |
+| evict | 1 | 471 (468–481) | 458 (454–460) | −3 % |
+| evict | 4 | 1,055 (1,041–1,068) | 978 (975–979) | −7 % |
+| mix | 1 | 174 (171–174) | 170 (169–176) | −2 % |
+| mix | 4 | 237 (237–241) | 238 (237–239) | level |
+| 16-key batch of GETs, per key | 1 | 59.4 (58.7–60.0) | 59.6 (58.4–60.1) | level |
+| 16-key batch of SETs, per key | 1 | 297 (295–306) | 279 (279–289) | −6 % |
+| DEL then SET | 1 | 809 (807–822) | 770 (768–779) | −5 % |
+| DEL then SET | 4 | 1,598 (1,575–1,601) | 1,600 (1,596–1,614) | level |
+
+Batches already counted once per batch and pinned once, so they hardly move. A cloned entry
+still takes two locked refcount operations, which is why `get` moves less than `get_in`.
+
+### Answer buffers pooled per worker
+
+A connection's answer buffer (16 KiB) was allocated by its first answer and freed after
+every complete send, so an idle connection holds none (round 31). That is a `malloc` and a
+`free` per send; libc was 4.3 % of server CPU at 8 × 16. Workers now keep the buffers given
+back, up to 256 KiB each, and lend one to a connection before serving it; a connection still
+gives its buffer back once its answers are out. glibc kept the freed buffers anyway
+(`tune_allocator`), so this costs no resident memory: peaks below are level. libc fell to
+2.5 % of server CPU.
+
+### The server, both changes together
+
+Server CPU per request (user + system, `/proc/<pid>/stat`), µs; both builds driven by this
+round's `oxicache-cli bench` and built with `cargo build --release -p oxicache-server`, as the
+`Dockerfile` does. 5 s runs after a 2 s warm-up, three rounds alternating; medians, ranges in
+parentheses.
+
+| shape | before | after | | user, before / after | lower in |
+|---|---|---|---|---|---|
+| 8 × 16, 10 % writes | 0.669 (0.661–0.679) | 0.651 (0.648–0.660) | −2.7 % | 0.210 / 0.201 | 3/3 |
+| 8 × 16, 50 % writes | 0.814 (0.810–0.822) | 0.769 (0.768–0.769) | −5.5 % | 0.358 / 0.289 | 3/3 |
+| 64 × 1, 10 % writes | 6.01 (5.88–6.06) | 5.93 (5.82–6.01) | −1.3 % | 0.822 / 0.776 | 3/3 |
+| 8 × 16, 16-key batches | 2.315 (2.281–2.343) | 2.221 (2.161–2.263) | −4.1 % | 1.525 / 1.389 | 3/3 |
+| 16 × 16, 4M keys in 2 GiB | 0.688 (0.666–0.689) | 0.668 (0.658–0.678) | −2.9 % | 0.255 / 0.254 | 3/3 |
+
+Peak RSS was level: 25.5–25.7 MiB at 8 × 16 on both, 20.2–20.6 MiB at 64 × 1. With 4M keys it
+was 816–820 MiB against 810–814, but that cache never evicts: what it holds is what the 8 s
+warm-up wrote, and the faster build wrote more of it (GET hit ratio 88.3–88.6 % against
+87.6–88.1 %).
+
+The kernel is most of every row, so the engine's gains show mostly in user time. Pipelined
+GETs gain least: `prefetch_ahead` (round 32) already overlaps their misses, the locked add
+included.
+
+### The client
+
+`oxicache-cli bench` used 2.3–2.9 µs of client CPU per request against the server's 0.65–0.8:
+in every server table above, it is the client that runs out of CPU first. Per call it made a
+`Bytes` copy of the key, cloned the body to keep a copy for a retry (the first clone of a
+`Vec`-backed `Bytes` allocates its shared header), allocated a oneshot, and for a SET
+serialised the value into a body that started at the key's size and was reallocated as the
+value grew. Now:
+
+- Bodies up to 46 bytes (keys of GETs, DELs, PINGs) ride inline in the request: the writer's
+  queue holds 64-byte requests, and a GET allocates nothing to send but its oneshot.
+- Only reads (GET, PING), which may be re-issued after being written, keep a copy of their
+  body, inline. A request the writer never wrote comes back to its caller with its body: from
+  the channel's send error, or from the writer, which hands back what it still holds when it
+  stops. So an unsent write is still re-issued once, without a copy kept for it.
+- A SET serialises into a buffer the thread reuses and is copied out at its exact size.
+- The bench tallies its counts per task (three counters every task shared were lines both
+  bench threads wrote on every request) and stops on a flag rather than reading the clock
+  per request.
+
+Client CPU per request (`/usr/bin/time`), µs, against this round's server; three rounds
+alternating:
+
+| shape | before | after | | req/s, before → after |
+|---|---|---|---|---|
+| 8 × 16, 10 % writes | 2.310 (2.261–2.315) | 1.993 (1.944–2.012) | −14 % | 853k → 988k |
+| 8 × 16, 50 % writes | 2.949 (2.832–2.988) | 2.054 (1.999–2.078) | −30 % | 602k → 958k |
+| 8 × 16, 16-key batches | 4.39–4.64 (4 runs) | 3.75–3.89 (3 runs) | −15 % | 417–442k → 493–508k |
+
+The batch row gathers the alternating runs made before the VM was restored from a snapshot
+partway through this table. After the restore the same binaries measured about 7 µs per
+batch, so the rerun was dropped. Unpipelined (64 × 1) was not measured.
+
+### Tried and dropped
+
+- **Looking up the replaced entry before taking the shard mutex**, then prefetching its queue
+  slot as soon as the mutex is held, so that the overwrite's two misses would leave the
+  critical section: +10 % per SET at one thread, level at four. The lookup's entry miss then
+  had nothing to overlap with. Four threads' SETs lose 18 % of their time to the mutex
+  (`futex`, `sched_yield`), but it is the shard's lines changing hands, not those misses.
+- **Prefetching the entry before the mutex** in the single-key SET: within noise.
+- **Prefetching only the header line for a pipelined SET's key**, since a SET never reads the
+  old value: 8 % more server CPU per request at 100 % writes. Chunks are 32-byte aligned, so an
+  entry that starts mid-line has its key on the second line, which the key compare needs.
+- **Storing a fresh entry's refcount instead of cloning it** for the index's handle (it is
+  unpublished, so a plain store of 2 would do): nothing measurable.
+- **Handing response bodies out of the client's read buffer** instead of copying each, to
+  spare the reader thread's `malloc` and the caller thread's `free`: level.
+
+### A measuring trap
+
+A first run of the server table showed this round's build 5–8 % *worse*. Its binary was the
+`target/release/oxicache-server` that `cargo test --release` had last rebuilt: building the
+tests unifies the server's dev-dependency features into the binary, `oxicache-core/test-util`
+among them, whose clock offset costs an atomic load per clock read. The binary built with
+`-p oxicache-server` was byte-identical to the commit it came from, and that one measured
+lower than the old build in every pair. Benchmark binaries are built with
+`cargo build --release -p <crate>`.
