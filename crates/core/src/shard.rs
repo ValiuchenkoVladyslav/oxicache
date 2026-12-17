@@ -253,6 +253,7 @@ pub struct Entry(NonNull<Header>);
 
 // SAFETY: the allocation is immutable after construction apart from atomics.
 unsafe impl Send for Entry {}
+// SAFETY: as for `Send`: shared access only reads or touches atomics.
 unsafe impl Sync for Entry {}
 
 impl AsRef<[u8]> for Entry {
@@ -565,6 +566,7 @@ impl Entry {
     /// borrowed views).
     #[inline]
     pub(super) unsafe fn from_raw(p: *const std::ffi::c_void) -> Self {
+        // SAFETY: `into_raw` pointers come from a `NonNull`.
         Self(unsafe { NonNull::new_unchecked(p as *mut Header) })
     }
 
@@ -627,18 +629,20 @@ impl Entry {
 /// Copy `src` to `dst`, streaming large values past the cache.
 ///
 /// # Safety
-/// `dst` must be valid for `src.len()` writes.
+/// `dst` must be valid for `src.len()` writes and not overlap `src`.
 #[inline]
 unsafe fn copy_value(dst: *mut u8, src: &[u8]) {
     #[cfg(target_arch = "x86_64")]
     if src.len() >= NT_MIN && std::is_x86_feature_detected!("avx") {
+        // SAFETY: the caller's contract, and AVX was just detected.
         return unsafe { copy_nontemporal(dst, src) };
     }
+    // SAFETY: the caller's contract.
     unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len()) }
 }
 
 /// # Safety
-/// `dst` must be valid for `src.len()` writes; requires AVX.
+/// As for [`copy_value`]; requires AVX.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx")]
 unsafe fn copy_nontemporal(dst: *mut u8, src: &[u8]) {
@@ -651,6 +655,9 @@ unsafe fn copy_nontemporal(dst: *mut u8, src: &[u8]) {
     const LINE: usize = 64;
     let head = dst.align_offset(LINE).min(src.len());
     let body = (src.len() - head) / LINE * LINE;
+    // SAFETY: `head + body <= src.len()`, so every access stays within the
+    // caller's `src.len()` bytes; unaligned loads, and `d + i` is 64-aligned
+    // for the streaming stores.
     unsafe {
         std::ptr::copy_nonoverlapping(src.as_ptr(), dst, head);
         let (s, d) = (src.as_ptr().add(head), dst.add(head));

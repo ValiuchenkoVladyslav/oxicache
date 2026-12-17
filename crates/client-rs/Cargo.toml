@@ -28,3 +28,6 @@ oxicache-server.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 serde = { workspace = true, features = ["derive"] }
 rmpv.workspace = true
+
+[lints]
+workspace = true

@@ -166,10 +166,12 @@ pub fn map_anon(len: usize) -> NonNull<u8> {
 /// the memory afterwards.
 pub unsafe fn unmap(p: NonNull<u8>, len: usize) {
     #[cfg(unix)]
+    // SAFETY: the caller's contract: a whole mapping, used no more.
     unsafe {
         libc::munmap(p.as_ptr().cast(), len);
     }
     #[cfg(not(unix))]
+    // SAFETY: the caller's contract: one `alloc_zeroed` with this layout.
     unsafe {
         std::alloc::dealloc(p.as_ptr(), anon_layout(len));
     }

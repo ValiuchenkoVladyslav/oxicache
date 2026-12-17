@@ -237,12 +237,12 @@ impl Local {
             // thread's loads of shared pointers. On x86 a locked
             // instruction is a full barrier and cheaper than a store and
             // `mfence`; the slot is always 0 here, so the exchange succeeds.
-            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), not(miri)))]
             {
                 let _ = self.slot.epoch.compare_exchange(0, w, SeqCst, SeqCst);
                 std::sync::atomic::compiler_fence(SeqCst);
             }
-            #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+            #[cfg(not(all(any(target_arch = "x86", target_arch = "x86_64"), not(miri))))]
             {
                 self.slot.epoch.store(w, Relaxed);
                 fence(SeqCst);
@@ -258,8 +258,8 @@ impl Local {
             self.slot.epoch.store(0, Release);
             let u = self.unpins.get().wrapping_add(1);
             self.unpins.set(u);
-            // SAFETY: only this thread touches `sealed`.
             if u.is_multiple_of(UNPIN_COLLECT)
+                // SAFETY: only this thread touches `sealed`.
                 && (unsafe { !(*self.sealed.get()).is_empty() }
                     || SHARED_OLDEST.load(Relaxed) != NONE)
             {
@@ -508,6 +508,7 @@ mod tests {
         {
             let g = pin();
             for _ in 0..10 {
+                // SAFETY: a fresh value nothing else refers to.
                 unsafe { g.defer_drop(Counted(dropped.clone())) };
             }
             g.flush();
@@ -537,6 +538,7 @@ mod tests {
         });
         pinned_rx.recv().unwrap();
         let g = pin();
+        // SAFETY: a fresh value nothing else refers to.
         unsafe { g.defer_drop(Counted(dropped.clone())) };
         drop(g);
         for _ in 0..100 {
@@ -564,6 +566,7 @@ mod tests {
         std::thread::spawn(move || {
             let g = pin();
             for _ in 0..5 {
+                // SAFETY: a fresh value nothing else refers to.
                 unsafe { g.defer_drop(Counted(d.clone())) };
             }
         })
@@ -582,6 +585,7 @@ mod tests {
             let mut p = SLOTS.load(Acquire);
             while !p.is_null() {
                 n += 1;
+                // SAFETY: slots are never freed, only reused.
                 p = unsafe { &*p }.next.load(Relaxed);
             }
             n
@@ -601,9 +605,11 @@ mod tests {
     fn stress_readers_never_see_a_freed_value() {
         const LIVE: u64 = 0x5afe;
         struct Boxed(*mut AtomicU64);
+        // SAFETY: the pointee is an atomic, owned by whichever thread drops this.
         unsafe impl Send for Boxed {}
         impl Drop for Boxed {
             fn drop(&mut self) {
+                // SAFETY: from `Box::into_raw`, and dropped once.
                 let b = unsafe { Box::from_raw(self.0) };
                 b.store(0xdead, Relaxed);
             }
@@ -620,6 +626,7 @@ mod tests {
                         let _g = pin();
                         let p = shared.load(Acquire);
                         for _ in 0..8 {
+                            // SAFETY: retired values outlive the pin.
                             assert_eq!(unsafe { &*p }.load(Relaxed), LIVE);
                         }
                     }
@@ -630,6 +637,7 @@ mod tests {
             let g = pin();
             let fresh = Box::into_raw(Box::new(AtomicU64::new(LIVE)));
             let old = shared.swap(fresh, AcqRel);
+            // SAFETY: swapped out, so no thread pinning from now on sees it.
             unsafe { g.defer_drop(Boxed(old)) };
             if i % 16 == 0 {
                 g.flush();
@@ -640,6 +648,7 @@ mod tests {
             r.join().unwrap();
         }
         let g = pin();
+        // SAFETY: the readers have exited.
         unsafe { g.defer_drop(Boxed(shared.load(Relaxed))) };
     }
 }

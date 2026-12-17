@@ -148,6 +148,7 @@ struct Buckets {
 
 // SAFETY: the buckets are atomics; the mapping is owned by this value.
 unsafe impl Send for Buckets {}
+// SAFETY: as for `Send`: shared access goes through the atomics.
 unsafe impl Sync for Buckets {}
 
 impl Buckets {
@@ -363,6 +364,8 @@ fn word(tag: u16, ptr: *const std::ffi::c_void) -> u64 {
 /// `w` must be a slot word whose entry is alive.
 #[inline]
 unsafe fn entry_at(w: u64) -> ManuallyDrop<Entry> {
+    // SAFETY: a live entry's word holds its `into_raw` pointer; the
+    // `ManuallyDrop` view takes no reference count.
     unsafe { ManuallyDrop::new(Entry::from_raw((w & PTR_MASK) as *const std::ffi::c_void)) }
 }
 
@@ -370,6 +373,7 @@ unsafe fn entry_at(w: u64) -> ManuallyDrop<Entry> {
 /// Takes ownership of the handle stored in `w`.
 #[inline]
 unsafe fn entry_from_word(w: u64) -> Entry {
+    // SAFETY: the caller's contract: the word's handle is ours.
     unsafe { Entry::from_raw((w & PTR_MASK) as *const std::ffi::c_void) }
 }
 
@@ -511,8 +515,8 @@ impl Index {
             let seq = self.r.moving.load(Acquire);
             let t = self.load(guard);
             if let Some((_, _, w)) = t.find(hash, key) {
-                // SAFETY: found under the guard; the entry outlives it.
                 return Some(EntryRef {
+                    // SAFETY: found under the guard; the entry outlives it.
                     inner: unsafe { entry_at(w) },
                     _guard: PhantomData,
                 });

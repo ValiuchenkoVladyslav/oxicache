@@ -612,8 +612,8 @@ mod tests {
         bufs.trim();
         assert_eq!(bufs.target(), 4, "it grew since the last trim");
         assert!(bufs.busy());
-        // SAFETY: as above; read back, nothing written.
         assert_eq!(
+            // SAFETY: as above; read back, nothing written.
             unsafe { (*bufs.get(0, 1))[0] },
             0xaa,
             "taken since the last trim"
