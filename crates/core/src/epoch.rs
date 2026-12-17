@@ -237,6 +237,13 @@ impl Local {
             // thread's loads of shared pointers. On x86 a locked
             // instruction is a full barrier and cheaper than a store and
             // `mfence`; the slot is always 0 here, so the exchange succeeds.
+            // The language's memory model has no such rule, so Miri, which
+            // checks against that model, takes the portable path.
+            //
+            // Either way the write is a release: a flush that reads it
+            // must see this thread's earlier pin, the one that may have
+            // loaded what the flush frees, as over. On x86 the exchange
+            // continues the release sequence of the last unpin's store.
             #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), not(miri)))]
             {
                 let _ = self.slot.epoch.compare_exchange(0, w, SeqCst, SeqCst);
@@ -244,7 +251,7 @@ impl Local {
             }
             #[cfg(not(all(any(target_arch = "x86", target_arch = "x86_64"), not(miri))))]
             {
-                self.slot.epoch.store(w, Relaxed);
+                self.slot.epoch.store(w, Release);
                 fence(SeqCst);
             }
         }
@@ -328,6 +335,10 @@ impl Local {
             sealed.push_back(Bag { epoch: e, items });
         }
         let global = try_advance(e);
+        // `global` may come from another thread's advance, read here with
+        // `Relaxed`: pair with its `Release`, so that the unpins it saw
+        // happen before what this frees.
+        fence(Acquire);
         while sealed.front().is_some_and(|b| b.expired(global)) {
             let mut bag = sealed.pop_front().expect("checked above");
             bag.run();
@@ -623,17 +634,22 @@ mod tests {
                 let (shared, stop) = (shared.clone(), stop.clone());
                 std::thread::spawn(move || {
                     while !stop.load(Relaxed) {
-                        let _g = pin();
+                        let g = pin();
                         let p = shared.load(Acquire);
                         for _ in 0..8 {
                             // SAFETY: retired values outlive the pin.
                             assert_eq!(unsafe { &*p }.load(Relaxed), LIVE);
                         }
+                        // Readers move the epoch on too, so the writer
+                        // also frees under advances it did not make.
+                        g.flush();
                     }
                 })
             })
             .collect();
-        for i in 0..200_000 {
+        // Miri checks every interleaving it runs; a few thousand do.
+        let rounds = if cfg!(miri) { 2_000 } else { 200_000 };
+        for i in 0..rounds {
             let g = pin();
             let fresh = Box::into_raw(Box::new(AtomicU64::new(LIVE)));
             let old = shared.swap(fresh, AcqRel);
