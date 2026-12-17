@@ -252,6 +252,39 @@ impl FrameWriter {
         }
     }
 
+    /// Whether the coalescing buffer is unallocated and nothing is queued:
+    /// [`adopt`](Self::adopt) would be taken up.
+    #[inline]
+    pub fn wants_chunk(&self) -> bool {
+        self.len == 0 && self.chunk.capacity() == 0
+    }
+
+    /// Use `chunk`, a buffer [`release_chunk`](Self::release_chunk) handed
+    /// back (from this writer or another), as the coalescing buffer: for a
+    /// caller that keeps a pool of them, so that a writer released after
+    /// every flush does not allocate one again for its next answers. Only
+    /// when [`wants_chunk`](Self::wants_chunk); otherwise `chunk` is dropped.
+    #[inline]
+    pub fn adopt(&mut self, mut chunk: BytesMut) {
+        if self.wants_chunk() {
+            chunk.clear();
+            self.chunk = chunk;
+        }
+    }
+
+    /// [`release`](Self::release), handing the coalescing buffer to the
+    /// caller instead of freeing it. `None` if something is queued or no
+    /// buffer was allocated.
+    pub fn release_chunk(&mut self) -> Option<BytesMut> {
+        if self.len != 0 || self.chunk.capacity() == 0 {
+            return None;
+        }
+        self.pieces = Vec::new();
+        let mut chunk = std::mem::take(&mut self.chunk);
+        chunk.clear();
+        Some(chunk)
+    }
+
     /// Start a frame whose body will total `len` bytes.
     #[inline]
     pub fn header(&mut self, tag: u8, len: usize) {
@@ -531,6 +564,33 @@ mod tests {
         assert_eq!(got[0], (1, Bytes::from_static(b"small")));
         assert_eq!(got[1], (2, big));
         assert_eq!(got[2], (3, Bytes::new()));
+    }
+
+    /// A released writer hands its buffer back, and another writer takes it
+    /// up in place of allocating one; one that has a buffer, or has
+    /// something queued, gives none and takes none.
+    #[test]
+    fn chunks_pass_between_writers() {
+        let mut a = FrameWriter::unallocated(256, INLINE_BODY);
+        assert!(a.release_chunk().is_none(), "nothing allocated yet");
+        a.header(1, 3);
+        a.put_slice(b"abc");
+        assert!(a.release_chunk().is_none(), "answers still queued");
+        let n = a.len();
+        a.advance(n);
+        let chunk = a.release_chunk().expect("an empty writer gives its chunk");
+        assert!(chunk.is_empty() && chunk.capacity() >= 256);
+        assert!(a.wants_chunk());
+        let ptr = chunk.as_ptr();
+
+        let mut b = FrameWriter::unallocated(256, INLINE_BODY);
+        assert!(b.wants_chunk());
+        b.adopt(chunk);
+        assert!(!b.wants_chunk());
+        b.header(2, 1);
+        b.put_slice(b"x");
+        assert_eq!(b.slices().next().unwrap().as_ptr(), ptr, "written in place");
+        assert_eq!(b.take(), [&encode_header(2, 1)[..], b"x"].concat());
     }
 
     #[cfg(feature = "tokio")]

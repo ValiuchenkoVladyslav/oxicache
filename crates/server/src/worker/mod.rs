@@ -56,9 +56,10 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+use bytes::BytesMut;
 use io_uring::{cqueue, opcode, squeue, types};
 use oxicache_core::epoch::{self, Guard};
-use oxicache_wire::io::MAX_IOV;
+use oxicache_wire::io::{BUF, MAX_IOV};
 use tracing::debug;
 
 use crate::tcp::{Acceptor, Permit};
@@ -108,6 +109,11 @@ const TLS_CHUNK: usize = TLS_BUF - (1 << 10);
 /// Capacity a worker keeps pooled for the next sends, in bytes: enough for
 /// a few large parts, or many small answers, in flight at once.
 const TLS_POOL: usize = 256 << 10;
+/// Answer buffers (`FrameWriter` chunks) a worker keeps for its
+/// connections' next answers, in bytes. A connection gives its buffer back
+/// once its answers are out, so an idle one holds none; pooling them saves
+/// a 16 KiB allocation and free per send.
+const OUT_POOL: usize = 256 << 10;
 /// Bytes received straight into connections' input buffers or values,
 /// for the tests.
 #[cfg(test)]
@@ -519,6 +525,10 @@ struct Worker {
     /// total capacity.
     tls_pool: Vec<Vec<u8>>,
     tls_pooled: usize,
+    /// Answer buffers no connection is using (see [`OUT_POOL`]), and their
+    /// total capacity.
+    out_pool: Vec<BytesMut>,
+    out_pooled: usize,
     /// A receive found the ring empty in this batch of completions.
     starved: bool,
     /// When the buffer ring is next trimmed; `None` while there is
@@ -546,6 +556,8 @@ impl Worker {
             dirty: Vec::new(),
             tls_pool: Vec::new(),
             tls_pooled: 0,
+            out_pool: Vec::new(),
+            out_pooled: 0,
             starved: false,
             trim_at: None,
         })
@@ -932,6 +944,7 @@ impl Worker {
             }
             State::Notify | State::Dead => return,
         }
+        self.lend_out(c);
         let Some(tls) = &mut c.tls else {
             return c.io.feed(data, guard);
         };
@@ -1015,7 +1028,6 @@ impl Worker {
                 return;
             }
         }
-        c.io.out.release();
         self.drive(c, guard);
     }
 
@@ -1031,6 +1043,9 @@ impl Worker {
                 State::Linger { .. } if c.eof => self.close(c),
                 State::Linger { .. } | State::Dead => {}
             }
+        }
+        if !c.sending {
+            self.reclaim_out(c);
         }
         if c.state == State::Dead {
             return;
@@ -1084,6 +1099,7 @@ impl Worker {
         debug_assert!(!(c.io.hold && c.io.filling));
         if c.io.hold {
             c.io.hold = false;
+            self.lend_out(c);
             c.io.serve_kept(guard);
         }
         if self.send(c) {
@@ -1167,6 +1183,31 @@ impl Worker {
         if cap > 0 && cap <= TLS_BUF && self.tls_pooled + cap <= TLS_POOL {
             self.tls_pooled += cap;
             self.tls_pool.push(buf);
+        }
+    }
+
+    /// Give `c` a pooled answer buffer, if it has none, before it is served.
+    #[inline]
+    fn lend_out(&mut self, c: &mut Conn) {
+        if c.io.out.wants_chunk()
+            && let Some(b) = self.out_pool.pop()
+        {
+            self.out_pooled -= b.capacity();
+            c.io.out.adopt(b);
+        }
+    }
+
+    /// Take back `c`'s answer buffer once nothing is queued in it, into the
+    /// pool if it has room (and the buffer is no larger than a writer grows
+    /// one), else freeing it.
+    #[inline]
+    fn reclaim_out(&mut self, c: &mut Conn) {
+        if let Some(b) = c.io.out.release_chunk() {
+            let cap = b.capacity();
+            if cap <= BUF && self.out_pooled + cap <= OUT_POOL {
+                self.out_pooled += cap;
+                self.out_pool.push(b);
+            }
         }
     }
 
