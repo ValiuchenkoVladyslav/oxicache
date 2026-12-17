@@ -24,6 +24,7 @@ mkdir -p "$T"
 
 file() {
   if [ "${TW_SOURCE:-}" = sample ]; then echo "$T/cluster$c.sample.zst"; else
+    # shellcheck disable=SC2010  # our own names: cluster<N>.<lines>.zst
     ls -1 "$T"/cluster"$c".*.zst 2>/dev/null | grep -v sample | head -1 || true; fi
 }
 
