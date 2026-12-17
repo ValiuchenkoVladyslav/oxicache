@@ -1,0 +1,575 @@
+//! Replay of Twitter's production cache traces
+//! (<https://github.com/twitter/cache-trace>, OSDI '20: 54 Twemcache
+//! clusters, one week each).
+//!
+//! A trace is CSV, one request per line:
+//! `timestamp,anonymized key,key size,value size,client id,operation,TTL`.
+//! It is read from stdin (`twitter.sh` decompresses it there), so a trace
+//! many gigabytes long is never held in memory.
+//!
+//! Requests map onto the cache as a look-aside client would:
+//!
+//! - `get`/`gets` is a GET. A miss is followed by a SET of the key with the
+//!   value size the trace records for it, as the application that missed
+//!   would fill it (`FILL=0` turns this off and applies only the trace's own
+//!   writes). A GET whose recorded value size is 0 missed in production too
+//!   and is not filled.
+//! - `set`/`add`/`replace`/`cas`/`append`/`prepend` is a SET of the recorded
+//!   value size; `delete` is a DEL. `add`, `replace` and `cas` lose their
+//!   conditions, and `append`/`prepend` replace the value with one of the
+//!   recorded size.
+//! - `incr`/`decr`, keys longer than memcached's 250 bytes, and lines that
+//!   do not parse are skipped (and counted).
+//! - TTLs are ignored: a replay runs far faster than the week it records,
+//!   so trace time and the servers' clocks cannot be matched.
+//!
+//! Over TCP, requests go in chunks, each cut into runs that are sent as one
+//! batch: GETs of distinct keys (then the fills for their misses), or a run
+//! of writes, which a batch applies in order. A key is never read in the
+//! same run that wrote or read it before, so every backend sees the trace's
+//! order exactly, as the in-process ones do.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::BufRead;
+use std::ops::Range;
+
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+
+use crate::Backend;
+
+/// memcached's key limit; longer keys would be refused by it alone.
+const MAX_KEY: usize = 250;
+const CHUNK: usize = 64;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Get,
+    Set,
+    Del,
+}
+
+struct Op {
+    kind: Kind,
+    key: String,
+    vsize: usize,
+    /// Past the warm-up: counted.
+    measured: bool,
+}
+
+enum Line<'a> {
+    Op(Kind, &'a str, usize),
+    Skip,
+}
+
+/// Split one trace line. The key is taken from between the first comma and
+/// the fifth from the end, so it would survive a comma of its own.
+fn parse(line: &str) -> Line<'_> {
+    let parsed = (|| {
+        let (_ts, rest) = line.split_once(',')?;
+        let mut it = rest.rsplitn(6, ',');
+        let _ttl = it.next()?;
+        let op = it.next()?;
+        let _client = it.next()?;
+        let vsize: usize = it.next()?.trim().parse().ok()?;
+        let _ksize = it.next()?;
+        let key = it.next()?;
+        let kind = match op {
+            "get" | "gets" => Kind::Get,
+            "set" | "add" | "replace" | "cas" | "append" | "prepend" => Kind::Set,
+            "delete" => Kind::Del,
+            _ => return None,
+        };
+        let ok = !key.is_empty()
+            && key.len() <= MAX_KEY
+            && !key
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control());
+        ok.then_some(Line::Op(kind, key, vsize))
+    })();
+    parsed.unwrap_or(Line::Skip)
+}
+
+/// FNV-1a: the byte LRU and `footprint` keep keys as 64-bit hashes, so a
+/// trace with hundreds of millions of keys fits in memory.
+fn fnv(key: &[u8]) -> u64 {
+    key.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// An exact LRU bounded by bytes (key + value of every resident object, no
+/// metadata): the reference line, given the servers' budget with none of
+/// their overhead.
+pub struct LruBytes {
+    cap: usize,
+    used: usize,
+    tick: u64,
+    /// hash -> (tick of last access, bytes charged)
+    last: HashMap<u64, (u64, usize)>,
+    order: BTreeMap<u64, u64>,
+}
+
+impl LruBytes {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            used: 0,
+            tick: 0,
+            last: HashMap::new(),
+            order: BTreeMap::new(),
+        }
+    }
+
+    fn get(&mut self, h: u64) -> bool {
+        self.tick += 1;
+        let Some((t, _)) = self.last.get_mut(&h) else {
+            return false;
+        };
+        self.order.remove(t);
+        *t = self.tick;
+        self.order.insert(self.tick, h);
+        true
+    }
+
+    fn set(&mut self, h: u64, charge: usize) {
+        self.del(h);
+        if charge > self.cap {
+            return;
+        }
+        self.tick += 1;
+        self.last.insert(h, (self.tick, charge));
+        self.order.insert(self.tick, h);
+        self.used += charge;
+        while self.used > self.cap {
+            let (_, old) = self.order.pop_first().expect("used > 0 means entries");
+            let (_, c) = self.last.remove(&old).expect("order and last agree");
+            self.used -= c;
+        }
+    }
+
+    fn del(&mut self, h: u64) {
+        if let Some((t, c)) = self.last.remove(&h) {
+            self.order.remove(&t);
+            self.used -= c;
+        }
+    }
+}
+
+/// Value bytes: `'v'` repeated, sliced to each request's size.
+#[derive(Default)]
+struct Values(String);
+
+impl Values {
+    fn reserve(&mut self, n: usize) {
+        if self.0.len() < n {
+            self.0 = "v".repeat(n.next_power_of_two());
+        }
+    }
+
+    fn raw(&self, n: usize) -> &str {
+        &self.0[..n]
+    }
+
+    /// A string whose MessagePack encoding (what oxicache stores) is about
+    /// `n` bytes long: the str header is 1, 2, 3 or 5 bytes.
+    fn msgpack(&self, n: usize) -> &str {
+        let len = match n {
+            0..=32 => n.saturating_sub(1),
+            33..=257 => n - 2,
+            258..=65_538 => n - 3,
+            _ => n - 5,
+        };
+        &self.0[..len]
+    }
+}
+
+/// Cut a chunk into runs sent as one batch each: GETs of distinct keys, or
+/// writes (SET/DEL), which a batch applies in order.
+fn runs(ops: &[Op]) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut keys: HashSet<&str> = HashSet::new();
+    for (i, op) in ops.iter().enumerate() {
+        let first = &ops[start];
+        let same = match (first.kind, op.kind) {
+            (Kind::Get, Kind::Get) => !keys.contains(op.key.as_str()),
+            (Kind::Get, _) | (_, Kind::Get) => false,
+            _ => true,
+        };
+        if i > start && !same {
+            out.push(start..i);
+            start = i;
+            keys.clear();
+        }
+        if op.kind == Kind::Get {
+            keys.insert(&op.key);
+        }
+    }
+    if start < ops.len() {
+        out.push(start..ops.len());
+    }
+    out
+}
+
+impl Backend {
+    /// Apply `ops` in order; `hit[i]` says whether GET `i` hit.
+    async fn trace_chunk(&mut self, ops: &[Op], fill: bool, vals: &mut Values) -> Vec<bool> {
+        vals.reserve(ops.iter().map(|o| o.vsize).max().unwrap_or(0));
+        let vals = &*vals;
+        let mut hit = vec![false; ops.len()];
+        match self {
+            Backend::Lib(c) => {
+                for (op, h) in ops.iter().zip(&mut hit) {
+                    let k = op.key.as_bytes();
+                    let v = vals.raw(op.vsize).as_bytes();
+                    match op.kind {
+                        Kind::Get => {
+                            *h = c.get(k).is_some();
+                            if !*h && fill && op.vsize > 0 {
+                                let _ = c.set(k, v);
+                            }
+                        }
+                        Kind::Set => {
+                            let _ = c.set(k, v);
+                        }
+                        Kind::Del => {
+                            c.del(k);
+                        }
+                    }
+                }
+            }
+            Backend::LruBytes(l) => {
+                for (op, h) in ops.iter().zip(&mut hit) {
+                    let k = fnv(op.key.as_bytes());
+                    let charge = op.key.len() + op.vsize;
+                    match op.kind {
+                        Kind::Get => {
+                            *h = l.get(k);
+                            if !*h && fill && op.vsize > 0 {
+                                l.set(k, charge);
+                            }
+                        }
+                        Kind::Set => l.set(k, charge),
+                        Kind::Del => l.del(k),
+                    }
+                }
+            }
+            Backend::Oxi(c) => {
+                for r in runs(ops) {
+                    let run = &ops[r.clone()];
+                    let mut b = oxicache_client::Batch::new();
+                    if run[0].kind == Kind::Get {
+                        let slots: Vec<_> = run.iter().map(|o| b.get::<String>(&o.key)).collect();
+                        let out = c.batch(b).await.unwrap();
+                        let mut fills = oxicache_client::Batch::new();
+                        let mut any = false;
+                        for ((s, op), h) in slots.into_iter().zip(run).zip(&mut hit[r]) {
+                            // A refused item (it cannot be, for a GET) counts
+                            // as a miss.
+                            *h = matches!(out.get(s), Ok(Some(_)));
+                            if !*h && fill && op.vsize > 0 {
+                                fills.set(&op.key, vals.msgpack(op.vsize)).unwrap();
+                                any = true;
+                            }
+                        }
+                        if any {
+                            // Values too large for the cache are refused per
+                            // item, which is what a client would see.
+                            c.batch(fills).await.unwrap();
+                        }
+                    } else {
+                        for op in run {
+                            match op.kind {
+                                Kind::Set => {
+                                    b.set(&op.key, vals.msgpack(op.vsize)).unwrap();
+                                }
+                                _ => {
+                                    b.del(&op.key);
+                                }
+                            }
+                        }
+                        c.batch(b).await.unwrap();
+                    }
+                }
+            }
+            Backend::Mc(s) => {
+                let mut sets = Vec::new();
+                for r in runs(ops) {
+                    let run = &ops[r.clone()];
+                    sets.clear();
+                    if run[0].kind == Kind::Get {
+                        let mut req = String::from("get");
+                        for op in run {
+                            req.push(' ');
+                            req.push_str(&op.key);
+                        }
+                        req.push_str("\r\n");
+                        s.get_mut().write_all(req.as_bytes()).await.unwrap();
+                        let found = read_values(s).await;
+                        for (op, h) in run.iter().zip(&mut hit[r]) {
+                            *h = found.contains(&op.key);
+                            if !*h && fill && op.vsize > 0 {
+                                mc_set(&mut sets, &op.key, vals.raw(op.vsize));
+                            }
+                        }
+                    } else {
+                        for op in run {
+                            match op.kind {
+                                Kind::Set => mc_set(&mut sets, &op.key, vals.raw(op.vsize)),
+                                _ => {
+                                    sets.extend_from_slice(b"delete ");
+                                    sets.extend_from_slice(op.key.as_bytes());
+                                    sets.extend_from_slice(b" noreply\r\n");
+                                }
+                            }
+                        }
+                    }
+                    if !sets.is_empty() {
+                        s.get_mut().write_all(&sets).await.unwrap();
+                    }
+                }
+            }
+            Backend::Lru(_) => panic!("the trace replay takes `lrub <bytes>`, not `lru <items>`"),
+        }
+        hit
+    }
+}
+
+fn mc_set(buf: &mut Vec<u8>, key: &str, value: &str) {
+    buf.extend_from_slice(format!("set {key} 0 0 {} noreply\r\n", value.len()).as_bytes());
+    buf.extend_from_slice(value.as_bytes());
+    buf.extend_from_slice(b"\r\n");
+}
+
+/// Read a multiget's answer up to `END`: the keys that were found.
+async fn read_values(s: &mut tokio::io::BufReader<tokio::net::TcpStream>) -> HashSet<String> {
+    let mut found = HashSet::new();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        s.read_line(&mut line).await.unwrap();
+        if line == "END\r\n" {
+            return found;
+        }
+        let mut p = line.split_whitespace();
+        assert_eq!(p.next(), Some("VALUE"), "{line}");
+        let k = p.next().unwrap().to_owned();
+        let len: usize = p.nth(1).unwrap().parse().unwrap();
+        let mut buf = vec![0; len + 2];
+        s.read_exact(&mut buf).await.unwrap();
+        found.insert(k);
+    }
+}
+
+#[derive(Default)]
+struct Tally {
+    gets: u64,
+    hits: u64,
+    get_bytes: u64,
+    hit_bytes: u64,
+    sets: u64,
+    dels: u64,
+    skipped: u64,
+}
+
+/// Replay the first `warm + n` requests on stdin against `be`; only the
+/// last `n` are counted.
+pub async fn replay(mut be: Backend, name: &str, n: usize, warm: usize) {
+    let fill = std::env::var("FILL").map_or(true, |v| v != "0");
+    let t = std::time::Instant::now();
+    let mut vals = Values::default();
+    let mut tally = Tally::default();
+    let mut chunk: Vec<Op> = Vec::with_capacity(CHUNK);
+    let mut lines = std::io::stdin().lock().lines();
+    let mut seen = 0usize;
+    let mut done = false;
+    while !done {
+        chunk.clear();
+        while chunk.len() < CHUNK {
+            if seen >= warm + n {
+                done = true;
+                break;
+            }
+            let Some(line) = lines.next() else {
+                done = true;
+                break;
+            };
+            let line = line.expect("reading the trace from stdin");
+            let measured = seen >= warm;
+            seen += 1;
+            match parse(&line) {
+                Line::Op(kind, key, vsize) => chunk.push(Op {
+                    kind,
+                    key: key.to_owned(),
+                    vsize,
+                    measured,
+                }),
+                Line::Skip => tally.skipped += u64::from(measured),
+            }
+        }
+        let hit = be.trace_chunk(&chunk, fill, &mut vals).await;
+        for (op, h) in chunk.iter().zip(hit) {
+            if !op.measured {
+                continue;
+            }
+            match op.kind {
+                Kind::Get => {
+                    tally.gets += 1;
+                    tally.get_bytes += op.vsize as u64;
+                    if h {
+                        tally.hits += 1;
+                        tally.hit_bytes += op.vsize as u64;
+                    }
+                }
+                Kind::Set => tally.sets += 1,
+                Kind::Del => tally.dels += 1,
+            }
+        }
+    }
+    // Drain memcached's noreply writes before exiting.
+    if let Backend::Mc(s) = &mut be {
+        s.get_mut().write_all(b"version\r\n").await.unwrap();
+        let mut l = String::new();
+        s.read_line(&mut l).await.unwrap();
+    }
+    if seen < warm + n {
+        eprintln!(
+            "{name}: the trace ended after {seen} of {} requests",
+            warm + n
+        );
+    }
+    let ratio = |a: u64, b: u64| {
+        if b == 0 {
+            0.0
+        } else {
+            1.0 - a as f64 / b as f64
+        }
+    };
+    println!(
+        "{name} trace miss_ratio={:.4} byte_miss_ratio={:.4} gets={} hits={} sets={} dels={} skipped={} secs={:.1}",
+        ratio(tally.hits, tally.gets),
+        ratio(tally.hit_bytes, tally.get_bytes),
+        tally.gets,
+        tally.hits,
+        tally.sets,
+        tally.dels,
+        tally.skipped,
+        t.elapsed().as_secs_f64()
+    );
+}
+
+/// What a cache size should be judged against: requests, distinct keys,
+/// their bytes (key + largest recorded value), and the miss ratio of an
+/// infinite look-aside cache (each key's first GET, unless a write came
+/// first, and GETs that missed in production and are never filled).
+pub fn footprint(limit: usize) {
+    let mut sizes: HashMap<u64, usize> = HashMap::new();
+    let (mut reqs, mut gets, mut cold, mut skipped) = (0u64, 0u64, 0u64, 0u64);
+    for line in std::io::stdin().lock().lines().take(limit) {
+        let line = line.expect("reading the trace from stdin");
+        reqs += 1;
+        let Line::Op(kind, key, vsize) = parse(&line) else {
+            skipped += 1;
+            continue;
+        };
+        let h = fnv(key.as_bytes());
+        let charge = key.len() + vsize;
+        match kind {
+            Kind::Get => {
+                gets += 1;
+                match sizes.get_mut(&h) {
+                    Some(c) => *c = (*c).max(charge),
+                    None => {
+                        cold += 1;
+                        if vsize > 0 {
+                            sizes.insert(h, charge);
+                        }
+                    }
+                }
+            }
+            Kind::Set => {
+                let c = sizes.entry(h).or_insert(0);
+                *c = (*c).max(charge);
+            }
+            Kind::Del => {}
+        }
+    }
+    let bytes: usize = sizes.values().sum();
+    println!(
+        "requests={reqs} gets={gets} skipped={skipped} keys={} footprint_mib={:.1} mean_object_b={:.0} compulsory_miss_ratio={:.4}",
+        sizes.len(),
+        bytes as f64 / 1048576.0,
+        bytes as f64 / sizes.len().max(1) as f64,
+        cold as f64 / gets.max(1) as f64
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn op(kind: Kind, key: &str) -> Op {
+        Op {
+            kind,
+            key: key.to_owned(),
+            vsize: 1,
+            measured: true,
+        }
+    }
+
+    #[test]
+    fn parses_the_trace_format() {
+        fn ok(l: &str) -> Option<(bool, bool, String, usize)> {
+            match parse(l) {
+                Line::Op(k, key, v) => Some((k == Kind::Get, k == Kind::Del, key.to_owned(), v)),
+                Line::Skip => None,
+            }
+        }
+        assert_eq!(
+            ok("0,z44uy84G444444brpd4n44M4444F444=,32,311,4,get,0"),
+            Some((true, false, "z44uy84G444444brpd4n44M4444F444=".into(), 311))
+        );
+        assert_eq!(
+            ok("5,a,1,9,2,cas,3600"),
+            Some((false, false, "a".into(), 9))
+        );
+        assert_eq!(ok("5,a,1,0,2,delete,0"), Some((false, true, "a".into(), 0)));
+        assert_eq!(
+            ok("5,a,b,1,10,2,set,0"),
+            Some((false, false, "a,b".into(), 10))
+        );
+        assert_eq!(ok("5,a,1,0,2,incr,0"), None);
+        assert_eq!(ok(&format!("5,{},251,1,2,get,0", "k".repeat(251))), None);
+        assert_eq!(ok("garbage"), None);
+    }
+
+    #[test]
+    fn runs_keep_the_trace_order() {
+        use Kind::*;
+        let ops = [
+            op(Get, "a"),
+            op(Get, "b"),
+            op(Get, "a"),
+            op(Set, "a"),
+            op(Del, "b"),
+            op(Get, "b"),
+        ];
+        assert_eq!(runs(&ops), vec![0..2, 2..3, 3..5, 5..6]);
+        assert!(runs(&[]).is_empty());
+    }
+
+    #[test]
+    fn lru_is_bounded_by_bytes() {
+        let mut l = LruBytes::new(10);
+        l.set(1, 4);
+        l.set(2, 4);
+        assert!(l.get(1));
+        l.set(3, 4);
+        assert!(!l.get(2), "least recently used goes first");
+        assert!(l.get(1) && l.get(3));
+        l.set(4, 11);
+        assert!(!l.get(4), "larger than the whole budget");
+        l.del(1);
+        assert_eq!(l.used, 4);
+    }
+}
