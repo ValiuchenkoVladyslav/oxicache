@@ -519,6 +519,37 @@ pub fn tune_allocator() {
     }
 }
 
+/// Give the allocator's free pages back to the kernel, at most once a
+/// second for the whole process. [`tune_allocator`] keeps what bursts free
+/// so that the next one does not fault it back in, but then nothing is ever
+/// given back: a burst of 64 connections sending 256 KiB batches left
+/// 33 MiB free in glibc's heap for good, and values beyond the cache's slab
+/// freed in eviction order left holes larger ones did not fit (36 MiB over
+/// a 256 MiB budget). `malloc_trim` hands back the whole pages of every free
+/// chunk in every arena; once a second, what it costs is what the next
+/// second's bursts fault back in. No-op on non-glibc targets.
+pub fn trim_allocator() {
+    #[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]
+    {
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+        let Ok(mut last) = LAST.try_lock() else {
+            return;
+        };
+        let now = Instant::now();
+        if last.is_some_and(|t| now.duration_since(t) < Duration::from_secs(1)) {
+            return;
+        }
+        *last = Some(now);
+        drop(last);
+        // SAFETY: malloc_trim only hands free heap pages back.
+        unsafe {
+            libc::malloc_trim(0);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

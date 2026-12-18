@@ -2736,3 +2736,71 @@ the requests are.
   and its classes' ages here were all 121-148 s). Its recency order is coarser in a replay than
   in production. The size bias above does not depend on that.
 
+
+## Round 36: the allocator trimmed once a second, finer size classes (2026-12-18)
+
+Two changes, both about memory:
+
+- **glibc's free pages are given back once a second.** `tune_allocator` keeps what bursts free
+  (trim threshold 256 MiB, mmap threshold 32 MiB) so that the next burst does not fault it back
+  in, but then nothing was ever given back: 64 connections sending 16-key batches of 16 KiB
+  values left 33 MiB free in glibc's heap for good, and values beyond the slab (over 64 KiB),
+  freed in eviction order, left holes larger ones did not fit. A worker's one-second tick now
+  calls `oxicache_wire::io::trim_allocator`, a `malloc_trim(0)` at most once a second for the
+  process, which hands back the whole pages of every free chunk in every arena.
+- **16 slab classes per doubling from 1 KiB to 64 KiB instead of 8**, so at most 1/16 of a chunk
+  is padding, not 1/8: a 1 KiB value's entry takes a 1088-byte chunk instead of 1152, a 16 KiB
+  value's 17,408 bytes instead of 18,432. 128 classes in all.
+
+Measured on the Ryzen of round 31 (kernel 6.18), the server in a container: the image built
+from the `Dockerfile`, rootless podman on the host network. Rootless podman here cannot set a
+cpuset, and the server sizes its workers from its CPU affinity at start, so the container's
+entrypoint is a small static launcher that sets the affinity and then execs
+`oxicache-server`. podman's default seccomp profile blocks `io_uring_setup` (the server exits
+with `Function not implemented`); the container runs with that profile plus `io_uring_setup`,
+`io_uring_enter` and `io_uring_register` allowed.
+
+### At the CPU ceiling
+
+The server on CPU 0 (one worker), `oxicache-cli bench --batch 1` on CPUs 2–11, keys prefilled,
+12 s runs, three rounds; medians. CPU per request is CPU 0's busy time in `/proc/stat` (user,
+system, irq, softirq) over the requests; CPU 0 was 100 % busy in every run. Resident memory is
+sampled every second: the peak, and at the end of the run where it differs.
+
+| profile | req/s | µs of the core per request | resident memory |
+|---|---|---|---|
+| 400k keys, 256 B, GETs, 64 × 16 | 1.61M | 0.623 | 146–147 MiB |
+| 400k keys, 256 B, GETs, 256 × 1 | 159k | 6.29 | 146–147 MiB |
+| 400k keys, 256 B, 30 % SETs, 64 × 16 | 1.46M | 0.684 | 146–147 MiB |
+| 400k keys, 256 B, 30 % SETs, 256 × 1 | 159k | 6.30 | 146–147 MiB |
+| 400k keys, 1 KiB, GETs, 64 × 16 | 1.12M | 0.891 | 444 MiB |
+| 400k keys, 1 KiB, 30 % SETs, 64 × 16 | 1.00M | 0.997 | 444 MiB |
+| 40k keys, 16 KiB, GETs, 64 × 16 | 242k | 4.14 | 717–719 MiB, 696–698 at the end |
+| 40k keys, 16 KiB, 30 % SETs, 64 × 16, `--capacity 256M` | 236k | 4.23 | 311–312 MiB, 290–301 at the end |
+
+Every GET hit, except in the evicting 16 KiB row: 38.6 % of its GETs hit. The memory peaks
+come before the first trim: the prefill's 16-key batches of 16 KiB values leave about 20 MiB
+free in glibc's heap, which the first tick gives back.
+
+A full 256 MiB cache, as in round 31: `--capacity 256M`, 4M keys of 256 B, 10 s of SETs at
+64 × 16, then 30 s at 64 × 16 with 30 % SETs over uniformly drawn keys. 1.63M req/s (1.62–1.64M),
+0.614 µs per request, 780,335 entries held (19.5 % of the GETs hit), 258 MiB resident after the
+fill and through the 30 s, in all three rounds.
+
+### Production traces
+
+The replays of rounds 32 and 35 (`bench/hitratio`, the first 2M lines of Meta's `mc-1` and of
+Wikimedia's `text-0`, 400k of warm-up), against the server alone, pinned to four CPUs (four
+workers and four shards). Miss ratio / byte miss ratio over the measured GETs, the entries held
+and the resident memory at the end of the replay (peak in parentheses):
+
+| trace | budget | miss ratio | entries | resident memory |
+|---|---|---|---|---|
+| Meta `mc-1` | 16 MiB | 0.2226 / 0.1889 | 9,697 | 45 MiB (45) |
+| Meta `mc-1` | 64 MiB | 0.1423 / 0.0912 | 39,845 | 102 MiB (103) |
+| Meta `mc-1` | 256 MiB | 0.0956 / 0.0300 | 183,427 | 291 MiB (295) |
+| Wikimedia `text-0` | 256 MiB | 0.8426 / 0.7738 | 6,337 | 357 MiB (358) |
+| Wikimedia `text-0` | 1 GiB | 0.7207 / 0.6046 | 26,401 | 1,225 MiB (1,229) |
+
+The budget counts live entries (each its slab chunk plus 24 bytes of index and queue slots),
+and it is full in every row; what is resident beyond it is not charged to it.

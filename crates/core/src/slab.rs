@@ -30,13 +30,13 @@ pub const MAX_SLAB: usize = 64 << 10;
 /// memory, and the entry header still sits within one line.
 pub const STEP: usize = 32;
 /// Sizes up to this are classed in [`STEP`]-byte steps; beyond it,
-/// [`PER_DOUBLING`] classes per doubling (at most 1/8 of a chunk is padding,
+/// [`PER_DOUBLING`] classes per doubling (at most 1/16 of a chunk is padding,
 /// against up to 1/5 for memcached's 1.25 growth factor).
 const LINEAR_MAX: usize = 1024;
 const LINEAR: usize = LINEAR_MAX / STEP;
-const PER_DOUBLING: usize = 8;
+const PER_DOUBLING: usize = 16;
 const PER_DOUBLING_BITS: usize = PER_DOUBLING.trailing_zeros() as usize;
-/// Total classes: 32 linear plus 8 per doubling from 1 KiB to 64 KiB.
+/// Total classes: 32 linear plus 16 per doubling from 1 KiB to 64 KiB.
 pub const CLASSES: usize =
     LINEAR + PER_DOUBLING * (MAX_SLAB.trailing_zeros() - LINEAR_MAX.trailing_zeros()) as usize;
 const _: () = assert!(
@@ -290,7 +290,7 @@ mod tests {
     use super::*;
 
     /// Every size maps to a class whose chunk fits it, wastes at most a
-    /// eighth (plus one [`STEP`]), and is [`STEP`]-granular.
+    /// sixteenth (plus one [`STEP`]), and is [`STEP`]-granular.
     #[test]
     fn classes_cover_all_sizes() {
         let mut prev = 0;
@@ -307,7 +307,7 @@ mod tests {
             let c = class_of(size).expect("in range");
             let s = class_size(c);
             assert!(s >= size);
-            assert!(s - size < size / 8 + STEP, "waste at {size}: {}", s - size);
+            assert!(s - size < size / 16 + STEP, "waste at {size}: {}", s - size);
             if c > 0 {
                 assert!(class_size(c - 1) < size, "not the tightest class");
             }
