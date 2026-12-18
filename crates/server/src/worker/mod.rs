@@ -1331,11 +1331,12 @@ impl Worker {
     }
 
     /// Trim the buffer ring every [`TRIM_EVERY`] while it has anything to
-    /// give back.
+    /// give back, and the allocator's free pages with it.
     fn trim(&mut self) {
         match self.trim_at {
             Some(t) if t <= self.now => {
                 self.bufs.trim();
+                oxicache_wire::io::trim_allocator();
                 self.trim_at = self.bufs.busy().then(|| self.now + TRIM_EVERY);
             }
             None if self.bufs.busy() => self.trim_at = Some(self.now + TRIM_EVERY),
