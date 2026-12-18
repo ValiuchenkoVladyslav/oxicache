@@ -140,6 +140,47 @@ async fn bench_runs() {
     assert!(stdout.contains("req/s"), "{stdout}");
 }
 
+/// The hit ratio is of the reads: writes are not misses. With the one key
+/// present, every read hits however many writes there are.
+#[tokio::test(flavor = "multi_thread")]
+async fn bench_hit_ratio_counts_reads_only() {
+    let server = start(b"t").await;
+    let addr = server.local_addr().to_string();
+    let env = [("OXICACHE_TOKEN", "t")];
+    let out = cli(&["--addr", &addr, "set", "bench:00000000", "v"], &env).await;
+    assert!(out.status.success(), "{}", text(&out).1);
+    let bench = |keys: &'static str| {
+        let addr = addr.clone();
+        async move {
+            let args = [
+                "--addr",
+                &addr,
+                "bench",
+                "--conns",
+                "1",
+                "--pipeline",
+                "1",
+                "--batch",
+                "1",
+                "--keys",
+                keys,
+                "--write-ratio",
+                "0.5",
+                "--seconds",
+                "1",
+            ];
+            cli(&args, &env).await
+        }
+    };
+    let out = bench("1").await;
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stderr}");
+    assert!(stdout.contains("hit ratio 100.0%"), "{stdout}");
+    let out = bench("0").await;
+    assert!(!out.status.success());
+    assert!(text(&out).1.contains("--keys"), "{}", text(&out).1);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn tls_ca_connects_over_tls() {
     const SERVER_PEM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/tls/server.pem");
