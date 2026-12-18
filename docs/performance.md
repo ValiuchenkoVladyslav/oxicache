@@ -2654,9 +2654,9 @@ Miss ratio, then byte miss ratio, over the measured GETs:
   it uses at least one 1 MiB page, whatever `-m` says. Meta's value sizes touch 39 classes,
   so at `-m 16` it had 39 MiB allocated and 34.8 MB of items (`stats`: `total_malloced`,
   `bytes`). Meta runs need sizes well above 40 MiB.
-- **At 64 MiB memcached misses fewer requests and more bytes on Meta's trace**, 0.131 against
-  0.143 on requests, 0.113 against 0.093 on bytes. It holds 56k items to our 39k. The next
-  section explains why.
+- **At 64 MiB oxicache loses to memcached on requests**: it misses 0.143 of them against
+  memcached's 0.131, 9 % more misses. It wins on bytes (0.093 against 0.113). memcached holds
+  56k items to our 39k. The next section explains why; it is not fixed.
 
 - **On the CDN trace oxicache misses least, by 3-5 points**, and is also ahead of the exact
   LRU, as on most Twitter clusters. Objects there average 26 KB, so per-item overhead does not
@@ -2703,26 +2703,32 @@ the requests are.
   classes above. Each class evicts only within itself, and the slab rebalancer
   moved 32 pages in the run. Large items cannot take memory from small ones beyond the pages
   their classes already have.
-- **Size is the lever, confirmed by removing the large items.** With `MAX_VALUE`, the engine
-  in-process and the byte LRU refuse larger values (miss ratio, then byte miss ratio):
+- **This is a loss on requests, and it stays.** At 64 MiB oxicache misses 0.143 of the GETs to
+  memcached's 0.131. Where a miss costs one backend query whatever the value's size, as in a
+  look-aside KV cache, that is 9 % more load on the backend at this size. In exchange it
+  misses fewer bytes (0.093 against 0.113); at 256 MiB it is ahead on both (0.096 / 0.031
+  against 0.099 / 0.035).
+- **A size-aware second chance was tried and dropped.** In CAR's replacement, a tail that has
+  been hit moves on instead of being evicted. The change let one larger than the shard's
+  mean entry move on only with odds of the mean over its cost, so that what keeps an entry is
+  its hits per byte. Engine in-process, Meta `mc-1` (miss ratio / byte miss ratio):
 
-  | refused above | oxicache engine | exact LRU |
+  | policy | 64 MiB | 256 MiB |
   |---|---|---|
-  | nothing | 0.143 / 0.093 | 0.142 / 0.091 |
-  | 128 KiB (0.1 % of GETs) | 0.126 / 0.285 | 0.123 / 0.284 |
-  | 32 KiB | **0.120** / 0.492 | 0.114 / 0.490 |
-  | 8 KiB | 0.128 / 0.775 | 0.122 / 0.774 |
+  | CAR as it is | 0.143 / 0.094 | **0.096 / 0.031** |
+  | odds mean / cost | 0.133 / 0.115 | 0.091 / 0.041 |
+  | odds (mean / cost)^0.5 | 0.132 / 0.113 | 0.092 / 0.042 |
+  | odds mean / cost, only above 8x the mean | 0.133 / 0.112 | 0.091 / 0.041 |
+  | memcached (over TCP) | 0.131 / 0.113 | 0.099 / 0.035 |
 
-  Dropping 0.1 % of the requests takes the request miss ratio below memcached's 0.130, and
-  triples the byte miss ratio. It is the trade memcached makes, further than memcached makes it.
-- **Which one matters is the application's call.** For a look-aside KV cache, a miss usually
-  costs one backend query whatever the value's size, so requests count; a CDN pays for bytes.
-  oxicache has no size-aware admission or eviction. A policy that weighed an object's hits
-  against its size (as GDSF, AdaptSize or LHD do) would take the request hits without refusing
-  large objects outright. Not tried here.
+  Every variant moves along the same line, requests for bytes: none beats memcached on both
+  at 64 MiB, and at 256 MiB each gives up the byte lead to gain on requests. A fix would have
+  to take memcached's request hits without its byte misses, and this does not. The code is
+  not kept.
 - **The server's 37 MiB of RSS above its budget is a separate matter.** The engine in-process
-  peaks at 92 MiB for a 64 MiB budget (4 MiB of it the replay itself); refusing values over 64 KiB, which bypass the slab for glibc's
-  allocator, brings that to 84 MiB. The other ~16 MiB is slab memory, which is never returned
+  peaks at 92 MiB for a 64 MiB budget (4 MiB of it the replay itself). A run whose replay
+  never stores values over 64 KiB, which bypass the slab for glibc's allocator, peaks at
+  84 MiB (a memory measurement only; that run's hit ratios are not a comparison). The other ~16 MiB is slab memory, which is never returned
   and is not moved between size classes when the mix of sizes shifts. The server adds about
   9 MiB of its own. Not looked into further.
 - **A caveat on memcached's side:** the replay compresses ~40 minutes of trace into about two,
