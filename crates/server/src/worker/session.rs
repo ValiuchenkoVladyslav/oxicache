@@ -15,9 +15,9 @@ use oxicache_core::Vacant;
 use oxicache_core::epoch::Guard;
 use oxicache_wire::io::{FrameWriter, INLINE_BODY};
 
-use super::{DIRECT_MIN, RECV_BUF, TLS_CHUNK};
 #[cfg(test)]
-use super::{TLS_OUT_PEAK, VALUES_FILLED};
+use super::probe;
+use super::{DIRECT_MIN, RECV_BUF, TLS_CHUNK};
 use crate::uring::InputBuf;
 
 /// What a session wants once it has served what it could.
@@ -211,7 +211,9 @@ impl Io {
             let v = self.value.take().expect("checked above");
             self.session.filled(v, &mut self.out);
             #[cfg(test)]
-            VALUES_FILLED.fetch_add(1, Ordering::Relaxed);
+            probe(|p| {
+                p.values_filled.fetch_add(1, Ordering::Relaxed);
+            });
         }
     }
 
@@ -292,7 +294,9 @@ impl Io {
             tls.write_tls(buf).expect("writes into a Vec");
         }
         #[cfg(test)]
-        TLS_OUT_PEAK.fetch_max(buf.capacity(), Ordering::Relaxed);
+        probe(|p| {
+            p.tls_out_peak.fetch_max(buf.capacity(), Ordering::Relaxed);
+        });
     }
 }
 

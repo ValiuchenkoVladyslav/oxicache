@@ -114,16 +114,36 @@ const TLS_POOL: usize = 256 << 10;
 /// once its answers are out, so an idle one holds none; pooling them saves
 /// a 16 KiB allocation and free per send.
 const OUT_POOL: usize = 256 << 10;
-/// Bytes received straight into connections' input buffers or values,
-/// for the tests.
+/// What the tests read of how their server's workers served, kept per
+/// set of workers: tests run at once, each with a server of its own, and
+/// counts shared by all of them would mix theirs together.
 #[cfg(test)]
-pub(crate) static DIRECT_RECEIVED: AtomicUsize = AtomicUsize::new(0);
-/// Requests served from a [`Vacant`] (see [`Session::vacant`]).
+#[derive(Default)]
+pub(crate) struct Probe {
+    /// Bytes received straight into connections' input buffers or values.
+    pub(crate) direct_received: AtomicUsize,
+    /// Requests served from a [`Vacant`] (see [`Session::vacant`]).
+    pub(crate) values_filled: AtomicUsize,
+    /// The largest ciphertext buffer a connection has held.
+    pub(crate) tls_out_peak: AtomicUsize,
+}
+
 #[cfg(test)]
-pub(crate) static VALUES_FILLED: AtomicUsize = AtomicUsize::new(0);
-/// The largest ciphertext buffer any connection has held, for the tests.
+thread_local! {
+    /// The probe of the workers this thread is one of, if any.
+    static PROBE: std::cell::RefCell<Option<Arc<Probe>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Count something on this worker thread's probe; nothing on any other
+/// thread (a session driven by a unit test).
 #[cfg(test)]
-pub(crate) static TLS_OUT_PEAK: AtomicUsize = AtomicUsize::new(0);
+pub(crate) fn probe(f: impl FnOnce(&Probe)) {
+    PROBE.with_borrow(|p| {
+        if let Some(p) = p {
+            f(p);
+        }
+    });
+}
 /// Timer heap entries kept past two per live connection before the heap
 /// is rebuilt; small in tests, so they rebuild it often.
 const TIMER_SLACK: usize = if cfg!(test) { 0 } else { 1024 };
@@ -246,6 +266,8 @@ struct Pool {
 struct Peers {
     mailboxes: Box<[Arc<Mailbox>]>,
     next: AtomicUsize,
+    #[cfg(test)]
+    probe: Arc<Probe>,
 }
 
 impl Workers {
@@ -265,20 +287,26 @@ impl Workers {
                 .map(|_| Arc::new(Mailbox::new().expect("create an eventfd")))
                 .collect(),
             next: AtomicUsize::new(0),
+            #[cfg(test)]
+            probe: Arc::default(),
         });
         let (tx, rx) = mpsc::channel();
         for i in 0..threads {
             let (peers, tx) = (peers.clone(), tx.clone());
             std::thread::Builder::new()
                 .name(format!("oxicache-io-{i}"))
-                .spawn(move || match Worker::new(i, peers, recv_buf) {
-                    Ok(mut w) => {
-                        let _ = tx.send(Ok(()));
-                        drop(tx);
-                        w.run();
-                    }
-                    Err(e) => {
-                        let _ = tx.send(Err(e));
+                .spawn(move || {
+                    #[cfg(test)]
+                    PROBE.set(Some(peers.probe.clone()));
+                    match Worker::new(i, peers, recv_buf) {
+                        Ok(mut w) => {
+                            let _ = tx.send(Ok(()));
+                            drop(tx);
+                            w.run();
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Err(e));
+                        }
                     }
                 })
                 .expect("spawn a worker thread");
@@ -289,6 +317,12 @@ impl Workers {
             .find_map(Result::err)
             .map(|e| (e.kind(), format!("setting up io_uring: {e}")));
         Self(Arc::new(Pool { peers, error }))
+    }
+
+    /// How these workers have served, for the tests.
+    #[cfg(test)]
+    pub(crate) fn probe(&self) -> &Probe {
+        &self.0.peers.probe
     }
 
     /// Whether every worker is running.
@@ -867,7 +901,10 @@ impl Worker {
                     }
                 }
                 #[cfg(test)]
-                DIRECT_RECEIVED.fetch_add(n as usize, Ordering::Relaxed);
+                self.peers
+                    .probe
+                    .direct_received
+                    .fetch_add(n as usize, Ordering::Relaxed);
                 if c.state == State::Open {
                     c.io.serve_kept(guard);
                 }

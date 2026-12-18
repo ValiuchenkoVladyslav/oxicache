@@ -1431,11 +1431,11 @@ mod tests {
     #[tokio::test]
     async fn large_values_are_received_straight_where_they_go() {
         let cache = Arc::new(Cache::for_tests(8 << 20, 1));
-        let s = serve(&cache, opts());
+        let opts = opts();
+        let workers = opts.workers.clone();
+        let s = serve(&cache, opts);
         let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
         auth(&mut c).await;
-        let before = crate::worker::DIRECT_RECEIVED.load(Ordering::Relaxed);
-        let filled = crate::worker::VALUES_FILLED.load(Ordering::Relaxed);
         let a: Vec<u8> = (0..3u32 << 20).map(|i| (i % 253) as u8).collect();
         let b = vec![9u8; 1 << 20];
         let x: Vec<u8> = (0..200u32 << 10).map(|i| (i % 241) as u8).collect();
@@ -1488,9 +1488,9 @@ mod tests {
         r.read_exact(&mut got).await.unwrap();
         assert!(got == want, "answers differ");
         drop(writer.await.unwrap());
-        let direct = crate::worker::DIRECT_RECEIVED.load(Ordering::Relaxed) - before;
+        let direct = workers.probe().direct_received.load(Ordering::Relaxed);
         assert!(direct >= 3 << 20, "only {direct} bytes received directly");
-        let filled = crate::worker::VALUES_FILLED.load(Ordering::Relaxed) - filled;
+        let filled = workers.probe().values_filled.load(Ordering::Relaxed);
         assert!(filled >= 3, "only {filled} values received where they go");
         assert!(cache.get(b"z").is_none());
         assert!(
@@ -1982,6 +1982,7 @@ mod tests {
     async fn a_large_tls_answer_is_encrypted_in_parts() {
         let cache = Arc::new(Cache::for_tests(64 << 20, 1));
         let opts = opts().tls(Some(crate::tls::testing::server()));
+        let workers = opts.workers.clone();
         let s = serve(&cache, opts);
         let (connector, name) = crate::tls::testing::client();
         let tcp = TcpStream::connect(s.local_addr()).await.unwrap();
@@ -2012,7 +2013,7 @@ mod tests {
             c.read_exact(&mut body).await.unwrap();
             assert!(body == big);
         }
-        let peak = crate::worker::TLS_OUT_PEAK.load(Ordering::Relaxed);
+        let peak = workers.probe().tls_out_peak.load(Ordering::Relaxed);
         assert!(peak <= 64 << 10, "ciphertext buffer grew to {peak} bytes");
     }
 
