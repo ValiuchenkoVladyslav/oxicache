@@ -6,10 +6,12 @@
 //! ```text
 //! POST /get    body: key                 -> 200, body: value | 404, empty
 //! POST /set    body: u32 klen, key, value -> 200, empty
+//! POST /setex  body: u64 ttl_ms, u32 klen, key, value -> 200, empty
 //! POST /del    body: key                 -> 200 (deleted) | 404, empty
 //! POST /batch  body: items               -> 200, body: replies
 //! POST /ping                             -> 200, empty
 //! GET  /health                           -> 200, empty (no authentication)
+//! GET  /metrics                          -> 200, body: Prometheus text
 //!
 //! 400 bad request | 401 unauthorized | 404 unknown path | 405 wrong method
 //! 413 too large   (the body is a UTF-8 message, as on TCP)
