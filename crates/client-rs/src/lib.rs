@@ -1052,20 +1052,13 @@ async fn read_loop<R: AsyncRead + Unpin>(
                     };
                     let res = match Status::from_u8(status) {
                         Some(status @ (Status::Ok | Status::NotFound)) => Ok((status, body)),
-                        Some(status) => Err(Error::Status {
-                            status,
-                            message: String::from_utf8_lossy(&body).into_owned(),
-                        }),
-                        None => Err(Error::InvalidStatus(status)),
-                    };
-                    let fatal = match &res {
-                        Err(Error::InvalidStatus(b)) => Some(Lost::Fatal(Fatal::InvalidStatus(*b))),
-                        _ => None,
+                        Some(status) => Err(refused(status, body)),
+                        None => {
+                            let _ = reply.send(Err(Error::InvalidStatus(status)));
+                            break Some(Lost::Fatal(Fatal::InvalidStatus(status)));
+                        }
                     };
                     let _ = reply.send(res);
-                    if fatal.is_some() {
-                        break fatal;
-                    }
                 }
                 Ok(None) => break None,
                 Err(wire::io::FrameTooLarge(n)) => {
