@@ -21,6 +21,8 @@ use crate::worker::{LINGER, Next, Session};
 
 /// Largest request head (and chunked trailer section) accepted.
 const MAX_HEAD: usize = 16 << 10;
+/// Longest chunk-size line accepted, extensions included.
+const MAX_CHUNK_LINE: usize = 1024;
 /// hyper's default, so no client that worked before is refused now.
 const MAX_HEADERS: usize = 100;
 const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
@@ -214,8 +216,10 @@ fn decode_chunked(buf: &mut &[u8], c: &mut Chunks) -> Chunked {
                 c.left = Some(n - take);
             }
             None => {
-                let Some(eol) = find_crlf(buf) else {
-                    if buf.len() > 1024 {
+                // The same bound whether the line arrived whole or not, so
+                // segmentation never decides; the scan stops past it.
+                let Some(eol) = find_crlf(&buf[..buf.len().min(MAX_CHUNK_LINE + 2)]) else {
+                    if buf.len() > MAX_CHUNK_LINE + 1 {
                         return Chunked::Bad(bad(400, "malformed chunk size"));
                     }
                     return Chunked::Need;
@@ -852,6 +856,47 @@ mod tests {
                 "{}",
                 String::from_utf8_lossy(req)
             );
+        }
+    }
+
+    /// A chunk-size line over [`MAX_CHUNK_LINE`] is refused however it
+    /// arrives: whole in one read, or a byte at a time.
+    #[test]
+    fn long_chunk_lines_are_refused_however_they_arrive() {
+        let decode = |line: &[u8], dribble: bool| {
+            let mut c = Chunks {
+                body: BytesMut::new(),
+                limit: 64,
+                left: None,
+            };
+            let mut req = line.to_vec();
+            req.extend_from_slice(b"\r\nab\r\n0\r\n\r\n");
+            let ends = if dribble {
+                1..=req.len()
+            } else {
+                req.len()..=req.len()
+            };
+            let mut at = 0;
+            for end in ends {
+                let mut buf = &req[at..end];
+                let before = buf.len();
+                let r = decode_chunked(&mut buf, &mut c);
+                at += before - buf.len();
+                match r {
+                    Chunked::Need => {}
+                    Chunked::Done => return Ok(c.body.to_vec()),
+                    Chunked::Bad(res) => return Err(res.status),
+                }
+            }
+            panic!("incomplete");
+        };
+        let mut fits = b"2;".to_vec();
+        fits.resize(MAX_CHUNK_LINE, b'x');
+        let mut long = fits.clone();
+        long.push(b'x');
+        for dribble in [false, true] {
+            assert_eq!(decode(&fits, dribble), Ok(b"ab".to_vec()), "{dribble}");
+            assert_eq!(decode(&long, dribble), Err(400), "{dribble}");
         }
     }
 
