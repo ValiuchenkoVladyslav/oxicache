@@ -777,9 +777,25 @@ impl Index {
             old_t.owns.store(false, Relaxed);
             // SAFETY: unlinked above; its handles moved to `fresh`, so
             // dropping it later only frees the bucket array.
-            unsafe { guard.defer_drop_shared(Box::from_raw(old)) };
+            unsafe { guard.defer_drop_shared(Retired(old)) };
             return;
         }
+    }
+}
+
+/// A table unlinked by a resize. It stays a raw pointer until it is
+/// dropped: a `Box` would assert unique access while readers still borrow
+/// the table.
+struct Retired(*mut Table);
+
+// SAFETY: a `Table` is `Send`, and this is the last handle to it.
+unsafe impl Send for Retired {}
+
+impl Drop for Retired {
+    fn drop(&mut self) {
+        // SAFETY: from `Box::into_raw` in `grow`; the collector drops this
+        // once no reader can hold the table.
+        drop(unsafe { Box::from_raw(self.0) });
     }
 }
 

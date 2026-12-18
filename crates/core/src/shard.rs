@@ -2506,11 +2506,13 @@ mod tests {
     #[test]
     fn concurrent_stress() {
         let s = std::sync::Arc::new(Shard::new(200 * 1024));
+        // Enough under Miri for the index to grow while readers use it.
+        let ops = if cfg!(miri) { 2_000 } else { 20_000 };
         let threads: Vec<_> = (0..8)
             .map(|t| {
                 let s = s.clone();
                 std::thread::spawn(move || {
-                    for i in 0..20_000 {
+                    for i in 0..ops {
                         let k = (i * 7 + t) % 2000;
                         match i % 10 {
                             0..=6 => {
