@@ -45,31 +45,34 @@ enum Cmd {
     /// Delete one or more keys.
     Del { keys: Vec<String> },
     /// Run a closed-loop load test.
-    Bench {
-        /// Concurrent connections.
-        #[arg(long, default_value_t = 8)]
-        conns: usize,
-        /// In-flight requests per connection.
-        #[arg(long, default_value_t = 16)]
-        pipeline: usize,
-        /// Keys per request.
-        #[arg(long, default_value_t = 16)]
-        batch: usize,
-        /// Value size in bytes.
-        #[arg(long, default_value_t = 128)]
-        value_size: usize,
-        /// Key space size.
-        #[arg(long, default_value_t = 100_000)]
-        keys: usize,
-        /// Fraction of requests that are sets (rest are gets).
-        #[arg(long, default_value_t = 0.1)]
-        write_ratio: f64,
-        #[arg(long, default_value_t = 10)]
-        seconds: u64,
-        /// Write every entry with this TTL (see `set --ttl`).
-        #[arg(long, value_parser = parse_ttl)]
-        ttl: Option<Duration>,
-    },
+    Bench(BenchOpts),
+}
+
+#[derive(clap::Args)]
+struct BenchOpts {
+    /// Concurrent connections.
+    #[arg(long, default_value_t = 8)]
+    conns: usize,
+    /// In-flight requests per connection.
+    #[arg(long, default_value_t = 16)]
+    pipeline: usize,
+    /// Keys per request.
+    #[arg(long, default_value_t = 16)]
+    batch: usize,
+    /// Value size in bytes.
+    #[arg(long, default_value_t = 128)]
+    value_size: usize,
+    /// Key space size.
+    #[arg(long, default_value_t = 100_000)]
+    keys: usize,
+    /// Fraction of requests that are sets (rest are gets).
+    #[arg(long, default_value_t = 0.1)]
+    write_ratio: f64,
+    #[arg(long, default_value_t = 10)]
+    seconds: u64,
+    /// Write every entry with this TTL (see `set --ttl`).
+    #[arg(long, value_parser = parse_ttl)]
+    ttl: Option<Duration>,
 }
 
 /// A TTL: a number with an optional unit (`ms`, `s`, `m`, `h`, `d`);
@@ -207,31 +210,9 @@ async fn main() -> Result<()> {
                 println!("{k}: {}", if f { "deleted" } else { "(nil)" });
             }
         }
-        Cmd::Bench {
-            conns,
-            pipeline,
-            batch,
-            value_size,
-            keys,
-            write_ratio,
-            seconds,
-            ttl,
-        } => {
+        Cmd::Bench(opts) => {
             drop(client);
-            bench(
-                addr,
-                tls,
-                token,
-                conns,
-                pipeline,
-                batch,
-                value_size,
-                keys,
-                write_ratio,
-                seconds,
-                ttl,
-            )
-            .await?;
+            bench(addr, tls, token, opts).await?;
         }
     }
     Ok(())
@@ -248,20 +229,17 @@ async fn connect(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn bench(
-    addr: SocketAddr,
-    tls: Option<Tls>,
-    token: &[u8],
-    conns: usize,
-    pipeline: usize,
-    batch: usize,
-    value_size: usize,
-    keyspace: usize,
-    write_ratio: f64,
-    seconds: u64,
-    ttl: Option<Duration>,
-) -> Result<()> {
+async fn bench(addr: SocketAddr, tls: Option<Tls>, token: &[u8], opts: BenchOpts) -> Result<()> {
+    let BenchOpts {
+        conns,
+        pipeline,
+        batch,
+        value_size,
+        keys: keyspace,
+        write_ratio,
+        seconds,
+        ttl,
+    } = opts;
     let ops = Arc::new(AtomicU64::new(0));
     let reqs = Arc::new(AtomicU64::new(0));
     let hits = Arc::new(AtomicU64::new(0));
