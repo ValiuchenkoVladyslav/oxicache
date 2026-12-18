@@ -826,6 +826,7 @@ mod tests {
         let len = u32::MAX as usize + 1;
         let err = c.vacant(b"k", len, 0).unwrap_err();
         assert!(err.cost > err.capacity, "{err}");
+        assert!(c.vacant(b"k", usize::MAX, 0).is_err());
         assert!(c.vacant(b"k", 1 << 20, 0).is_ok());
     }
 

@@ -236,13 +236,14 @@ fn charge(size: usize, class: u8) -> usize {
     } else {
         slab::class_size(class as usize)
     };
-    alloc + SLOT_OVERHEAD
+    alloc.saturating_add(SLOT_OVERHEAD)
 }
 
-/// [`charge`] for an entry not built yet.
+/// [`charge`] for an entry not built yet. Saturating: a length from a
+/// caller of [`Cache::vacant`](crate::Cache::vacant) can be anything.
 #[inline]
 fn cost_of(klen: usize, vlen: usize) -> usize {
-    let size = HEADER + klen + vlen;
+    let size = HEADER.saturating_add(klen).saturating_add(vlen);
     charge(size, slab::class_of(size).map_or(GLIBC_CLASS, |c| c as u8))
 }
 
