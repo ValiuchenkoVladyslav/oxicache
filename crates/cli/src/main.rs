@@ -287,8 +287,8 @@ async fn bench(addr: SocketAddr, tls: Option<Tls>, token: &[u8], opts: BenchOpts
                 let mut slots = Vec::with_capacity(batch);
                 // Tallied per task and summed at the end: counters shared
                 // by every task would be lines the bench threads take turns
-                // writing, on every request.
-                // Keys read: the hit ratio is of these, not of every op.
+                // writing, on every request. `gets` counts keys read: the
+                // hit ratio is of these, not of every op.
                 let (mut ops, mut reqs, mut hits, mut gets) = (0u64, 0u64, 0u64, 0u64);
                 while !stop.load(Relaxed) {
                     ks.clear();

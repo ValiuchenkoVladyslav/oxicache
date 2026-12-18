@@ -173,11 +173,15 @@ impl Body {
             Self::Shared(Bytes::copy_from_slice(b))
         }
     }
+}
 
-    fn len(&self) -> usize {
+impl std::ops::Deref for Body {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
         match self {
-            Self::Inline { len, .. } => *len as usize,
-            Self::Shared(b) => b.len(),
+            Self::Inline { len, buf } => &buf[..*len as usize],
+            Self::Shared(b) => b,
         }
     }
 }
@@ -703,31 +707,26 @@ impl Client {
     /// copy caused. Only a read keeps a copy of its body for that (a key,
     /// inline); an unsent request's body comes back from the connection.
     async fn call(&self, op: Op, body: impl Into<Body>) -> Result<(Status, Bytes)> {
-        let mut body = body.into();
+        let body = body.into();
         if body.len() > MAX_FRAME {
             return Err(Error::RequestTooLarge(body.len()));
         }
         let inner = &self.inner;
-        let mut conn = match inner.current()? {
+        let conn = match inner.current()? {
             Some(conn) => conn,
             None => inner.recover(None).await?,
         };
-        let mut retried = false;
-        loop {
-            let read = matches!(op, Op::Get | Op::Ping).then(|| body.clone());
-            let again = match conn.try_send(op, body).await {
-                Ok(Err(Error::Closed)) if !retried => read,
-                Ok(res) => return res,
-                Err(Unsent(again)) if !retried => again,
-                Err(Unsent(_)) => None,
-            };
-            let Some(again) = again else {
-                return Err(Error::Closed);
-            };
-            body = again;
-            conn = inner.recover(Some(&conn)).await?;
-            retried = true;
-        }
+        let read = matches!(op, Op::Get | Op::Ping).then(|| body.clone());
+        let again = match conn.try_send(op, body).await {
+            Ok(Err(Error::Closed)) => read,
+            Ok(res) => return res,
+            Err(Unsent(again)) => again,
+        };
+        let Some(body) = again else {
+            return Err(Error::Closed);
+        };
+        // The last attempt: `send` answers an unsent request with `Closed`.
+        inner.recover(Some(&conn)).await?.send(op, body).await
     }
 
     /// Round-trip an empty request; resolves once the server has answered.
@@ -1020,7 +1019,7 @@ impl Reply for bool {
 }
 
 /// A flush this small waits one scheduler turn for more requests to
-/// coalesce (see `write_loop`); a larger one goes out at once.
+/// coalesce (see `write_requests`); a larger one goes out at once.
 const YIELD_BELOW: usize = BUF / 4;
 
 /// Writes requests as they come, handing each one's reply to the reader in
@@ -1226,10 +1225,7 @@ mod tests {
         let mut back = Vec::new();
         for r in replies {
             match r.await.unwrap() {
-                Answered::Unsent(Body::Inline { len, buf }) => {
-                    back.push(buf[..len as usize].to_vec())
-                }
-                Answered::Unsent(Body::Shared(b)) => back.push(b.to_vec()),
+                Answered::Unsent(body) => back.push(body.to_vec()),
                 Answered::Reply(_) => panic!("answered without being written"),
             }
         }
