@@ -41,7 +41,7 @@ use crate::Backend;
 const MAX_KEY: usize = 250;
 const CHUNK: usize = 64;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
     Get,
     Set,
@@ -56,37 +56,30 @@ struct Op {
     measured: bool,
 }
 
-enum Line<'a> {
-    Op(Kind, &'a str, usize),
-    Skip,
-}
-
-/// Split one trace line. The key is taken from between the first comma and
-/// the fifth from the end, so it would survive a comma of its own.
-fn parse(line: &str) -> Line<'_> {
-    let parsed = (|| {
-        let (_ts, rest) = line.split_once(',')?;
-        let mut it = rest.rsplitn(6, ',');
-        let _ttl = it.next()?;
-        let op = it.next()?;
-        let _client = it.next()?;
-        let vsize: usize = it.next()?.trim().parse().ok()?;
-        let _ksize = it.next()?;
-        let key = it.next()?;
-        let kind = match op {
-            "get" | "gets" => Kind::Get,
-            "set" | "add" | "replace" | "cas" | "append" | "prepend" => Kind::Set,
-            "delete" => Kind::Del,
-            _ => return None,
-        };
-        let ok = !key.is_empty()
-            && key.len() <= MAX_KEY
-            && !key
-                .bytes()
-                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control());
-        ok.then_some(Line::Op(kind, key, vsize))
-    })();
-    parsed.unwrap_or(Line::Skip)
+/// Split one trace line into its op, key and value size; `None` for a line
+/// that is skipped. The key is taken from between the first comma and the
+/// fifth from the end, so it would survive a comma of its own.
+fn parse(line: &str) -> Option<(Kind, &str, usize)> {
+    let (_ts, rest) = line.split_once(',')?;
+    let mut it = rest.rsplitn(6, ',');
+    let _ttl = it.next()?;
+    let op = it.next()?;
+    let _client = it.next()?;
+    let vsize: usize = it.next()?.trim().parse().ok()?;
+    let _ksize = it.next()?;
+    let key = it.next()?;
+    let kind = match op {
+        "get" | "gets" => Kind::Get,
+        "set" | "add" | "replace" | "cas" | "append" | "prepend" => Kind::Set,
+        "delete" => Kind::Del,
+        _ => return None,
+    };
+    let ok = !key.is_empty()
+        && key.len() <= MAX_KEY
+        && !key
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control());
+    ok.then_some((kind, key, vsize))
 }
 
 /// FNV-1a: the byte LRU and `footprint` keep keys as 64-bit hashes, so a
@@ -398,13 +391,13 @@ pub async fn replay(mut be: Backend, name: &str, n: usize, warm: usize) {
             let measured = seen >= warm;
             seen += 1;
             match parse(&line) {
-                Line::Op(kind, key, vsize) => chunk.push(Op {
+                Some((kind, key, vsize)) => chunk.push(Op {
                     kind,
                     key: key.to_owned(),
                     vsize,
                     measured,
                 }),
-                Line::Skip => tally.skipped += u64::from(measured),
+                None => tally.skipped += u64::from(measured),
             }
         }
         let hit = be.trace_chunk(&chunk, fill, &mut vals).await;
@@ -468,7 +461,7 @@ pub fn footprint(limit: usize) {
     for line in std::io::stdin().lock().lines().take(limit) {
         let line = line.expect("reading the trace from stdin");
         reqs += 1;
-        let Line::Op(kind, key, vsize) = parse(&line) else {
+        let Some((kind, key, vsize)) = parse(&line) else {
             skipped += 1;
             continue;
         };
@@ -519,28 +512,17 @@ mod tests {
 
     #[test]
     fn parses_the_trace_format() {
-        fn ok(l: &str) -> Option<(bool, bool, String, usize)> {
-            match parse(l) {
-                Line::Op(k, key, v) => Some((k == Kind::Get, k == Kind::Del, key.to_owned(), v)),
-                Line::Skip => None,
-            }
-        }
+        use Kind::*;
         assert_eq!(
-            ok("0,z44uy84G444444brpd4n44M4444F444=,32,311,4,get,0"),
-            Some((true, false, "z44uy84G444444brpd4n44M4444F444=".into(), 311))
+            parse("0,z44uy84G444444brpd4n44M4444F444=,32,311,4,get,0"),
+            Some((Get, "z44uy84G444444brpd4n44M4444F444=", 311))
         );
-        assert_eq!(
-            ok("5,a,1,9,2,cas,3600"),
-            Some((false, false, "a".into(), 9))
-        );
-        assert_eq!(ok("5,a,1,0,2,delete,0"), Some((false, true, "a".into(), 0)));
-        assert_eq!(
-            ok("5,a,b,1,10,2,set,0"),
-            Some((false, false, "a,b".into(), 10))
-        );
-        assert_eq!(ok("5,a,1,0,2,incr,0"), None);
-        assert_eq!(ok(&format!("5,{},251,1,2,get,0", "k".repeat(251))), None);
-        assert_eq!(ok("garbage"), None);
+        assert_eq!(parse("5,a,1,9,2,cas,3600"), Some((Set, "a", 9)));
+        assert_eq!(parse("5,a,1,0,2,delete,0"), Some((Del, "a", 0)));
+        assert_eq!(parse("5,a,b,1,10,2,set,0"), Some((Set, "a,b", 10)));
+        assert_eq!(parse("5,a,1,0,2,incr,0"), None);
+        assert_eq!(parse(&format!("5,{},251,1,2,get,0", "k".repeat(251))), None);
+        assert_eq!(parse("garbage"), None);
     }
 
     #[test]
