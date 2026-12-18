@@ -25,7 +25,7 @@ use tracing::{debug, info, warn};
 use crate::error::{Error, Result};
 use crate::metrics::Metrics;
 use crate::worker::{FrontId, NewConn, Next, Session, Waker, Workers};
-use oxicache_core::{Cache, Entry, Vacant};
+use oxicache_core::{Cache, Entry, TooLarge, Vacant};
 
 /// Largest request body accepted from an authenticated peer.
 pub const MAX_FRAME: usize = wire::MAX_FRAME;
@@ -811,13 +811,7 @@ pub fn dispatch(
         Some(Op::Set | Op::SetEx) => match wire::any_set_body(op, body) {
             // The cache copies key and value into its own allocation, so the
             // request body is released as soon as this returns.
-            Ok((k, v, ttl)) => match cache.set_ex(k, v, ttl) {
-                Ok(()) => out.header(Status::Ok as u8, 0),
-                Err(e) => {
-                    metrics.set_too_large.fetch_add(1, Ordering::Relaxed);
-                    out.frame(Status::TooLarge as u8, Bytes::from(e.to_string()))
-                }
-            },
+            Ok((k, v, ttl)) => stored(cache.set_ex(k, v, ttl), metrics, out),
             Err(e) => out.frame(Status::BadRequest as u8, Bytes::from(e.to_string())),
         },
         Some(Op::Del) => out.header(
@@ -837,6 +831,35 @@ pub fn dispatch(
             Status::UnknownOp as u8,
             Bytes::from(format!("unknown op {op}")),
         ),
+    }
+}
+
+/// Collect into `keys` the run of `op` items that `first` starts.
+#[inline]
+fn run<'a>(
+    keys: &mut Vec<&'a [u8]>,
+    op: u8,
+    first: &'a [u8],
+    items: &mut std::iter::Peekable<wire::Frames<'a>>,
+) {
+    keys.clear();
+    keys.reserve(items.len() + 1);
+    keys.push(first);
+    while let Some((_, k)) = items.next_if(|(o, _)| *o == op) {
+        keys.push(k);
+    }
+}
+
+/// A SET's answer: `Ok`, or `TooLarge` (counted) for an entry that could
+/// never fit its shard.
+#[inline]
+fn stored(r: std::result::Result<(), TooLarge>, metrics: &Metrics, out: &mut FrameWriter) {
+    match r {
+        Ok(()) => out.header(Status::Ok as u8, 0),
+        Err(e) => {
+            metrics.set_too_large.fetch_add(1, Ordering::Relaxed);
+            out.frame(Status::TooLarge as u8, Bytes::from(e.to_string()))
+        }
     }
 }
 
@@ -874,12 +897,7 @@ fn batch(body: &[u8], cache: &Cache, metrics: &Metrics, out: &mut FrameWriter) {
     while let Some((op, b)) = items.next() {
         match Op::from_u8(op) {
             Some(Op::Get) => {
-                keys.clear();
-                keys.reserve(items.len() + 1);
-                keys.push(b);
-                while let Some((_, k)) = items.next_if(|(o, _)| *o == op) {
-                    keys.push(k);
-                }
+                run(&mut keys, op, b, &mut items);
                 cache.get_many(keys.iter().copied(), |found| {
                     for e in found {
                         match e {
@@ -917,13 +935,7 @@ fn batch(body: &[u8], cache: &Cache, metrics: &Metrics, out: &mut FrameWriter) {
                     // so each item answers for itself.
                     Err(_) => {
                         for &(k, v, ttl) in &entries {
-                            match cache.set_ex(k, v, ttl) {
-                                Ok(()) => out.header(Status::Ok as u8, 0),
-                                Err(e) => {
-                                    metrics.set_too_large.fetch_add(1, Ordering::Relaxed);
-                                    out.frame(Status::TooLarge as u8, Bytes::from(e.to_string()))
-                                }
-                            }
+                            stored(cache.set_ex(k, v, ttl), metrics, out);
                         }
                     }
                 }
@@ -932,12 +944,7 @@ fn batch(body: &[u8], cache: &Cache, metrics: &Metrics, out: &mut FrameWriter) {
                 }
             }
             Some(Op::Del) => {
-                keys.clear();
-                keys.reserve(items.len() + 1);
-                keys.push(b);
-                while let Some((_, k)) = items.next_if(|(o, _)| *o == op) {
-                    keys.push(k);
-                }
+                run(&mut keys, op, b, &mut items);
                 cache.del_many(keys.iter().copied(), |found| {
                     out.header(if found { Status::Ok } else { Status::NotFound } as u8, 0)
                 });
