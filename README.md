@@ -152,7 +152,7 @@ subpath, so a bundle carries only the one it imports:
   Runs wherever `fetch` does: Bun, Node 22+, edge runtimes, lambdas.
 
 Keys are `string` (UTF-8) or `Uint8Array`; values are any MessagePack-representable data, encoded
-with [`@msgpack/msgpack`](docs/msgpack-bench.md) and checked at the type level.
+with `@msgpack/msgpack` and checked at the type level.
 
 ```ts
 import { Client, op } from "@oxicache/client";
@@ -258,9 +258,10 @@ bun test               # client-ts unit + e2e tests over both transports (builds
 cargo test --workspace # wire, core, server, client-rs and cli unit + e2e tests
 ```
 
-The pre-commit hook (`.husky/pre-commit`) runs `cargo fmt --check`, `clippy -D warnings`,
-`cargo build`, `cargo test` (with all features, then the client without them), then the TypeScript
-type check, `bun build`, `biome check` and `bun test`.
+The pre-commit hook (`.husky/pre-commit`), and CI with it, runs `cargo fmt --check`,
+`clippy -D warnings`, `cargo doc` with `-D warnings`, `cargo build`, `cargo test` (with all
+features, then the client without them), then the TypeScript type check, `bun build`,
+`biome check` and `bun test`.
 
 ### Dynamic checks
 
