@@ -144,6 +144,40 @@ describe("http transport e2e", () => {
     expect(miss).toEqual({ status: Status.NotFound, body: new Uint8Array(0) });
   });
 
+  test("close rejects a call in flight", async () => {
+    // A fetch that ignores the abort signal, and one that honours it.
+    let release: () => void = () => undefined;
+    const slow = await Client.connect(
+      http({
+        url: "http://cache.example",
+        token: "t",
+        fetch: () =>
+          new Promise((resolve) => {
+            release = () => resolve(new Response(new Uint8Array([0xc3])));
+          }),
+      }),
+    );
+    const late = slow.get("k");
+    slow.close();
+    release();
+    await expect(late).rejects.toBeInstanceOf(ClosedError);
+    const real = await Client.connect(
+      http({
+        url: "http://cache.example",
+        token: "t",
+        fetch: (_url, init) =>
+          new Promise((_resolve, reject) => {
+            init.signal?.addEventListener("abort", () =>
+              reject(new Error("aborted")),
+            );
+          }),
+      }),
+    );
+    const hung = real.get("k");
+    real.close();
+    await expect(hung).rejects.toBeInstanceOf(ClosedError);
+  });
+
   test("a frame body is posted verbatim", async () => {
     let seen: { url: string; body: Uint8Array; headers: Headers } | undefined;
     const t = http({
