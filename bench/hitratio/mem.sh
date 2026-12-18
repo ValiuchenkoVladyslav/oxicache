@@ -13,8 +13,7 @@ for v in $SIZES; do
   start_servers "${MB}M" "$MB"
   r0o=$(ps -o rss= "$op"); r0m=$(ps -o rss= "$mp")
   VALUE_LEN=$v $B oxi 127.0.0.1:4433 fill "$n" 0 >/dev/null & VALUE_LEN=$v $B mc 127.0.0.1:11211 fill "$n" 0 >/dev/null & wait %3 %4
-  io=$(curl -s -H 'Authorization: Bearer t' 127.0.0.1:4434/metrics | awk '/^oxicache_items/{print $2}')
-  im=$(printf 'stats\r\nquit\r\n' | nc -q1 127.0.0.1 11211 | awk '/curr_items/{print $3+0}')
+  items_held
   ro=$(ps -o rss= "$op"); rm_=$(ps -o rss= "$mp")
   printf "value %5d B | oxicache %8d items %6.1f B/item rss %4d MiB | memcached %8d items %6.1f B/item rss %4d MiB\n" \
     "$v" "$io" "$(echo "($ro-$r0o)*1024/$io" | bc -l)" $((ro/1024)) "$im" "$(echo "($rm_-$r0m)*1024/$im" | bc -l)" $((rm_/1024))

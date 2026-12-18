@@ -22,10 +22,12 @@ cmd=${1:?usage: twitter.sh fetch|stat|run <cluster> ...}
 c=${2:?cluster number}
 mkdir -p "$T"
 
-file() {
-  if [ "${TW_SOURCE:-}" = sample ]; then echo "$T/cluster$c.sample.zst"; else
+# find_trace: sets $f, the fetched trace of cluster $c, or exits.
+find_trace() {
+  if [ "${TW_SOURCE:-}" = sample ]; then f="$T/cluster$c.sample.zst"; else
     # shellcheck disable=SC2010  # our own names: cluster<N>.<lines>.zst
-    ls -1 "$T"/cluster"$c".*.zst 2>/dev/null | grep -v sample | head -1 || true; fi
+    f=$(ls -1 "$T"/cluster"$c".*.zst 2>/dev/null | grep -v sample | head -1 || true); fi
+  [ -n "$f" ] || { echo "no trace for cluster $c; fetch it first" >&2; exit 1; }
 }
 
 case $cmd in
@@ -48,11 +50,11 @@ fetch)
   [ "$got" -gt 0 ] || { echo "download failed" >&2; rm -f "$out"; exit 1; }
   ;;
 stat)
-  f=$(file); [ -n "$f" ] || { echo "no trace for cluster $c; fetch it first" >&2; exit 1; }
+  find_trace
   zstd -dc "$f" | $B footprint
   ;;
 run)
-  f=$(file); [ -n "$f" ] || { echo "no trace for cluster $c; fetch it first" >&2; exit 1; }
+  find_trace
   shift 2
   SIZES=${*:-64 256 1024}
   L=$(zstd -dc "$f" | wc -l)
@@ -72,8 +74,7 @@ run)
       zstd -dc "$f" | $B lrub "$bytes" trace "$N" "$W" & pids+=($!)
     fi
     wait "${pids[@]}"
-    io=$(curl -s -H 'Authorization: Bearer t' 127.0.0.1:4434/metrics | awk '/^oxicache_items/{print $2}')
-    im=$(printf 'stats\r\nquit\r\n' | nc -q1 127.0.0.1 11211 | awk '/curr_items/{print $3+0}')
+    items_held
     echo "items held: oxicache ${io:-?}, memcached ${im:-?}; rss MiB: oxicache $(( $(ps -o rss= $op) / 1024 )), memcached $(( $(ps -o rss= $mp) / 1024 ))"
     stop_servers
   done
