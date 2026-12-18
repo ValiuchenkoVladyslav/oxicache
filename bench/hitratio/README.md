@@ -1,6 +1,6 @@
 # hitratio
 
-Benchmarks that compare oxicache with memcached: hit ratio on synthetic traces and on Twitter's production traces, and memory per record.
+Benchmarks that compare oxicache with memcached: hit ratio on synthetic traces and on production traces from Twitter, Meta and Wikimedia, and memory per record.
 
 ## Hit ratio
 
@@ -81,7 +81,7 @@ good as a smoke test (its working sets are a few thousand keys). The trace repos
 clusters 52, 17, 18, 24, 44, 45 and 29 for miss-ratio work, and 12, 15, 31 and 37 as
 write-heavy.
 
-How a trace is replayed (`src/twitter.rs`):
+How a trace is replayed (`src/trace.rs`; the three formats are read by `src/format.rs`):
 
 - `get`/`gets` is a GET; a miss is filled with a SET of the value size the trace records, as
   the look-aside client that missed would. `FILL=0` applies only the trace's own writes. A GET
@@ -89,6 +89,10 @@ How a trace is replayed (`src/twitter.rs`):
 - `set`, `add`, `replace`, `cas`, `append` and `prepend` are SETs of the recorded size (their
   conditions are dropped); `delete` is a DEL. `incr`/`decr` and keys over 250 bytes are skipped
   and counted.
+- A line that stands for several requests (Meta's `op_count`) is replayed as that many.
+- `MAX_VALUE=<bytes>` makes every backend refuse larger values, as memcached refuses items over
+  its `-I` (1 MiB by default): a GET of one is not filled, and a SET of one deletes the key, as
+  memcached does. Unset, only memcached refuses them; `wiki.sh` sets it to 1000000.
 - TTLs are ignored: a replay runs far faster than the week it records, so trace time and the
   servers' clocks cannot be matched.
 - Over TCP, requests go in batches of GETs of distinct keys (then their fills) or of writes,
@@ -106,12 +110,83 @@ How a trace is replayed (`src/twitter.rs`):
 key + largest recorded value) and the miss ratio of an infinite cache. Sizes of about 1 % and
 10 % of the footprint are the usual points of comparison.
 
+The three scripts share `fetch_prefix`, `find_trace` and `trace_run` from `common.sh`. The
+binary takes the format as its workload: `hitratio <backend> <size> twitter|meta|wiki <lines>
+[warm-up lines]` and `hitratio footprint twitter|meta|wiki`, with the trace on stdin (`trace`
+is still accepted for `twitter`).
+
+## Production traces (Meta)
+
+`meta.sh` replays Meta's memcache and KV cache traces, which Meta publishes with CacheLib in a
+public S3 bucket (`s3://cachelib-workload-sharing/pub`, browsable over HTTPS). They record real
+key and value sizes and real operations, like Twitter's.
+
+```sh
+bench/hitratio/meta.sh fetch mc-1 20000000   # first 20M rows of the 2024-08-01 memcache trace
+bench/hitratio/meta.sh stat mc-1             # adds the miss ratio the trace saw in production
+bench/hitratio/meta.sh run mc-1 16 64 256
+```
+
+| trace | source | size |
+|---|---|---|
+| `mc-1` .. `mc-5` | `memcache/08_07_2024-Intel/2024-08-0N.csv`, one day each | ~3.9 GB, ~57M rows |
+| `kv-202401-1` .. `5` | `kvcache/202401/kvcache_traces_N.csv` | ~10.5 GB |
+| `kv-202210-1` .. `5`, `kv-202206-1` .. `5` | `kvcache/2022{10,06}/kvcache_traces_N.csv` | 4.7-6.7 GB |
+| `flat-1` .. `4` | `kvcache/Flat_202312/flat_kvcache_0N.csv` | 25-30 GB |
+
+- The CSV has a header, and the releases order their columns differently; the replay finds
+  `key`, `op`, `size`, `op_count` and `key_size` by name.
+- `GET` and `GET_LEASE` are GETs, `SET` and `SET_LEASE` SETs, `DELETE` a DEL. Leases are not
+  modelled.
+- A row stands for `op_count` identical requests (one in five rows has more than one), so `fetch`,
+  `WARM` and `REQUESTS` count rows and the results count requests.
+- Keys are 16-character hashes; each is padded with `0`s to its recorded `key_size` (64 B on
+  average), as CacheLib's own replayer pads it, so keys take their real room.
+- A GET of size 0 missed in production; as with Twitter's, it is not filled.
+- The 2024 releases record `cache_hits` per row; `stat` turns them into the miss ratio
+  production saw for the same requests (0.188 on `mc-1`), from a cache sized for the whole
+  fleet's traffic.
+- The traces are sampled by key (Meta's replay configs amplify them about 100x), so each
+  key's sequence of requests is whole but the footprint is a fraction of production's. The
+  first 2M rows of `mc-1`: 3.5M requests, 384k keys, 573 MiB, 1.6 KB per object, compulsory
+  miss ratio 0.096.
+- memcached gives each slab class it uses at least one 1 MiB page, whatever `-m` says, and
+  Meta's value sizes touch about 40 classes: below about 128 MiB it holds more than its limit.
+- A run over TCP is slow: about 3 minutes per size for 2M rows (the in-process lines take 2 s).
+  Rows with `op_count` above 1 cut the replay's batches short.
+
+## Production traces (Wikimedia CDN)
+
+`wiki.sh` replays Wikimedia's CDN traces (2019, [analytics.wikimedia.org/published/datasets/caching](https://analytics.wikimedia.org/published/datasets/caching/2019/README.html)):
+21 days of requests to the image caches (`upload-0` .. `upload-20`) and 21 to the page caches
+(`text-0` .. `text-20`), one day per file. Unlike the two key-value traces, this is a CDN:
+objects are large (26-44 KB per request on average, some over 100 MB), and it is a
+trace many published eviction policies were measured on (LRB, NSDI '20, among them).
+
+```sh
+bench/hitratio/wiki.sh fetch text-0 20000000
+bench/hitratio/wiki.sh stat text-0
+bench/hitratio/wiki.sh run text-0 256 1024 4096
+```
+
+- Every request is a GET of the hashed URL; a miss is filled with the response size. There are
+  no writes and no deletes.
+- The hash is 32 bits, so a few objects share a key, the same in every backend.
+- `wiki.sh` sets `MAX_VALUE=1000000`, under memcached's 1 MiB item limit, so the 0.5 % of
+  requests for larger objects are misses in every backend, not just memcached. With a larger
+  `MAX_VALUE`, give memcached `MC_OPTS="-I <size>"` too.
+- Footprints are tens of GB: the first 2M requests of `text-0` are 877k objects, 21 GiB;
+  of `upload-0`, 1.0M objects, 29 GiB. Each backend holds its own copy of the cache, and four
+  run at once, so the largest size a machine can run is about a quarter of its memory.
+- Over TCP every hit sends its value back, so a run moves tens of GB per backend; the in-process
+  `lib` and `lrub` lines are much faster.
+
 ## Memory per record
 
 `mem.sh [MiB] [value sizes...]` gives both caches the same memory limit, fills them with unique
 keys until they evict, and reports resident items and process RSS per item. The results are in
 `docs/performance.md`, round 17.
 
-Results for clusters 52, 24, 29, 44 and 45 against memcached are in `docs/performance.md`,
-round 32. The throughput comparison with memcached (memtier_benchmark) is
+Results for Twitter's clusters 52, 24, 29, 44 and 45 against memcached are in
+`docs/performance.md`, round 32; first results on Meta's and Wikimedia's traces, round 35. The throughput comparison with memcached (memtier_benchmark) is
 `bench/memtier/compare.sh`.

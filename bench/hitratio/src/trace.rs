@@ -1,26 +1,22 @@
-//! Replay of Twitter's production cache traces
-//! (<https://github.com/twitter/cache-trace>, OSDI '20: 54 Twemcache
-//! clusters, one week each).
-//!
-//! A trace is CSV, one request per line:
-//! `timestamp,anonymized key,key size,value size,client id,operation,TTL`.
-//! It is read from stdin (`twitter.sh` decompresses it there), so a trace
-//! many gigabytes long is never held in memory.
+//! Replay of a production cache trace (`twitter`, `meta` or `wiki`; the
+//! formats are in [`crate::format`]) read from stdin, so a trace many
+//! gigabytes long is never held in memory.
 //!
 //! Requests map onto the cache as a look-aside client would:
 //!
-//! - `get`/`gets` is a GET. A miss is followed by a SET of the key with the
-//!   value size the trace records for it, as the application that missed
-//!   would fill it (`FILL=0` turns this off and applies only the trace's own
-//!   writes). A GET whose recorded value size is 0 missed in production too
-//!   and is not filled.
-//! - `set`/`add`/`replace`/`cas`/`append`/`prepend` is a SET of the recorded
-//!   value size; `delete` is a DEL. `add`, `replace` and `cas` lose their
-//!   conditions, and `append`/`prepend` replace the value with one of the
-//!   recorded size.
-//! - `incr`/`decr`, keys longer than memcached's 250 bytes, and lines that
-//!   do not parse are skipped (and counted).
-//! - TTLs are ignored: a replay runs far faster than the week it records,
+//! - A GET that misses is followed by a SET of the key with the value size
+//!   the trace records for it, as the application that missed would fill it
+//!   (`FILL=0` turns this off and applies only the trace's own writes). A
+//!   GET whose recorded value size is 0 missed in production too and is not
+//!   filled.
+//! - The trace's SETs and DELs are applied as they are.
+//! - A line that stands for several requests (Meta's `op_count`) is
+//!   replayed as that many.
+//! - `MAX_VALUE=<bytes>` makes every backend refuse larger values, as
+//!   memcached refuses items over its `-I` (1 MiB by default): a GET of one
+//!   is not filled, and a SET of one deletes the key, which is what
+//!   memcached does with it.
+//! - TTLs are ignored: a replay runs far faster than the time it records,
 //!   so trace time and the servers' clocks cannot be matched.
 //!
 //! Over TCP, requests go in chunks, each cut into runs that are sent as one
@@ -36,50 +32,37 @@ use std::ops::Range;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
 use crate::Backend;
+use crate::format::{Format, Kind};
 
-/// memcached's key limit; longer keys would be refused by it alone.
-const MAX_KEY: usize = 250;
 const CHUNK: usize = 64;
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Kind {
-    Get,
-    Set,
-    Del,
-}
 
 struct Op {
     kind: Kind,
     key: String,
     vsize: usize,
+    /// A GET that, on a miss, is filled.
+    fill: bool,
     /// Past the warm-up: counted.
     measured: bool,
 }
 
-/// Split one trace line into its op, key and value size; `None` for a line
-/// that is skipped. The key is taken from between the first comma and the
-/// fifth from the end, so it would survive a comma of its own.
-fn parse(line: &str) -> Option<(Kind, &str, usize)> {
-    let (_ts, rest) = line.split_once(',')?;
-    let mut it = rest.rsplitn(6, ',');
-    let _ttl = it.next()?;
-    let op = it.next()?;
-    let _client = it.next()?;
-    let vsize: usize = it.next()?.trim().parse().ok()?;
-    let _ksize = it.next()?;
-    let key = it.next()?;
-    let kind = match op {
-        "get" | "gets" => Kind::Get,
-        "set" | "add" | "replace" | "cas" | "append" | "prepend" => Kind::Set,
-        "delete" => Kind::Del,
-        _ => return None,
-    };
-    let ok = !key.is_empty()
-        && key.len() <= MAX_KEY
-        && !key
-            .bytes()
-            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control());
-    ok.then_some((kind, key, vsize))
+/// The trace on stdin, its format read from `name` and, for the formats
+/// that have one, the header line.
+fn open(name: &str) -> (Format, impl Iterator<Item = String>) {
+    let mut lines = std::io::stdin()
+        .lock()
+        .lines()
+        .map(|l| l.expect("reading the trace from stdin"))
+        .peekable();
+    let first = lines.peek().cloned().unwrap_or_default();
+    let f = Format::open(name, &first).unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(2)
+    });
+    if f.has_header() {
+        lines.next();
+    }
+    (f, lines)
 }
 
 /// FNV-1a: the byte LRU and `footprint` keep keys as 64-bit hashes, so a
@@ -206,7 +189,7 @@ fn runs(ops: &[Op]) -> Vec<Range<usize>> {
 
 impl Backend {
     /// Apply `ops` in order; `hit[i]` says whether GET `i` hit.
-    async fn trace_chunk(&mut self, ops: &[Op], fill: bool, vals: &mut Values) -> Vec<bool> {
+    async fn trace_chunk(&mut self, ops: &[Op], vals: &mut Values) -> Vec<bool> {
         vals.reserve(ops.iter().map(|o| o.vsize).max().unwrap_or(0));
         let vals = &*vals;
         let mut hit = vec![false; ops.len()];
@@ -218,7 +201,7 @@ impl Backend {
                     match op.kind {
                         Kind::Get => {
                             *h = c.get(k).is_some();
-                            if !*h && fill && op.vsize > 0 {
+                            if !*h && op.fill {
                                 let _ = c.set(k, v);
                             }
                         }
@@ -238,7 +221,7 @@ impl Backend {
                     match op.kind {
                         Kind::Get => {
                             *h = l.get(k);
-                            if !*h && fill && op.vsize > 0 {
+                            if !*h && op.fill {
                                 l.set(k, charge);
                             }
                         }
@@ -260,7 +243,7 @@ impl Backend {
                             // A refused item (it cannot be, for a GET) counts
                             // as a miss.
                             *h = matches!(out.get(s), Ok(Some(_)));
-                            if !*h && fill && op.vsize > 0 {
+                            if !*h && op.fill {
                                 fills.set(&op.key, vals.msgpack(op.vsize)).unwrap();
                                 any = true;
                             }
@@ -301,7 +284,7 @@ impl Backend {
                         let found = read_values(s).await;
                         for (op, h) in run.iter().zip(&mut hit[r]) {
                             *h = found.contains(&op.key);
-                            if !*h && fill && op.vsize > 0 {
+                            if !*h && op.fill {
                                 mc_set(&mut sets, &op.key, vals.raw(op.vsize));
                             }
                         }
@@ -365,15 +348,21 @@ struct Tally {
     skipped: u64,
 }
 
-/// Replay the first `warm + n` requests on stdin against `be`; only the
-/// last `n` are counted.
-pub async fn replay(mut be: Backend, name: &str, n: usize, warm: usize) {
+/// `MAX_VALUE`, the largest value any backend is given; none by default.
+fn max_value() -> usize {
+    std::env::var("MAX_VALUE").map_or(usize::MAX, |v| v.parse().expect("MAX_VALUE: bytes"))
+}
+
+/// Replay the first `warm + n` lines of the trace on stdin, in format
+/// `format`, against `be`; only the requests of the last `n` are counted.
+pub async fn replay(mut be: Backend, name: &str, format: &str, n: usize, warm: usize) {
     let fill = std::env::var("FILL").map_or(true, |v| v != "0");
+    let max = max_value();
     let t = std::time::Instant::now();
+    let (format, mut lines) = open(format);
     let mut vals = Values::default();
     let mut tally = Tally::default();
     let mut chunk: Vec<Op> = Vec::with_capacity(CHUNK);
-    let mut lines = std::io::stdin().lock().lines();
     let mut seen = 0usize;
     let mut done = false;
     while !done {
@@ -387,20 +376,27 @@ pub async fn replay(mut be: Backend, name: &str, n: usize, warm: usize) {
                 done = true;
                 break;
             };
-            let line = line.expect("reading the trace from stdin");
             let measured = seen >= warm;
             seen += 1;
-            match parse(&line) {
-                Some((kind, key, vsize)) => chunk.push(Op {
+            let Some(req) = format.parse(&line) else {
+                tally.skipped += u64::from(measured);
+                continue;
+            };
+            let kind = match req.kind {
+                Kind::Set if req.vsize > max => Kind::Del,
+                k => k,
+            };
+            for _ in 0..req.count {
+                chunk.push(Op {
                     kind,
-                    key: key.to_owned(),
-                    vsize,
+                    key: req.key.clone().into_owned(),
+                    vsize: req.vsize,
+                    fill: kind == Kind::Get && fill && req.vsize > 0 && req.vsize <= max,
                     measured,
-                }),
-                None => tally.skipped += u64::from(measured),
+                });
             }
         }
-        let hit = be.trace_chunk(&chunk, fill, &mut vals).await;
+        let hit = be.trace_chunk(&chunk, &mut vals).await;
         for (op, h) in chunk.iter().zip(hit) {
             if !op.measured {
                 continue;
@@ -439,7 +435,8 @@ pub async fn replay(mut be: Backend, name: &str, n: usize, warm: usize) {
         }
     };
     println!(
-        "{name} trace miss_ratio={:.4} byte_miss_ratio={:.4} gets={} hits={} sets={} dels={} skipped={} secs={:.1}",
+        "{name} {} miss_ratio={:.4} byte_miss_ratio={:.4} gets={} hits={} sets={} dels={} skipped={} secs={:.1}",
+        format.name(),
         ratio(tally.hits, tally.gets),
         ratio(tally.hit_bytes, tally.get_bytes),
         tally.gets,
@@ -454,42 +451,59 @@ pub async fn replay(mut be: Backend, name: &str, n: usize, warm: usize) {
 /// What a cache size should be judged against: requests, distinct keys,
 /// their bytes (key + largest recorded value), and the miss ratio of an
 /// infinite look-aside cache (each key's first GET, unless a write came
-/// first, and GETs that missed in production and are never filled).
-pub fn footprint(limit: usize) {
+/// first, and GETs that are never filled: they missed in production, or
+/// their value is over `MAX_VALUE`). Where the trace records it, also the
+/// miss ratio its requests saw in production.
+pub fn footprint(format: &str, limit: usize) {
+    let max = max_value();
+    let (format, lines) = open(format);
     let mut sizes: HashMap<u64, usize> = HashMap::new();
-    let (mut reqs, mut gets, mut cold, mut skipped) = (0u64, 0u64, 0u64, 0u64);
-    for line in std::io::stdin().lock().lines().take(limit) {
-        let line = line.expect("reading the trace from stdin");
-        reqs += 1;
-        let Some((kind, key, vsize)) = parse(&line) else {
+    let (mut nlines, mut reqs, mut gets, mut cold, mut skipped) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let (mut prod_gets, mut prod_hits) = (0u64, 0u64);
+    for line in lines.take(limit) {
+        nlines += 1;
+        let Some(req) = format.parse(&line) else {
             skipped += 1;
             continue;
         };
-        let h = fnv(key.as_bytes());
-        let charge = key.len() + vsize;
-        match kind {
+        let count = req.count as u64;
+        reqs += count;
+        let h = fnv(req.key.as_bytes());
+        let charge = req.key.len() + req.vsize;
+        match req.kind {
             Kind::Get => {
-                gets += 1;
+                gets += count;
+                if let Some(p) = req.prod_hits {
+                    prod_gets += count;
+                    prod_hits += p as u64;
+                }
                 match sizes.get_mut(&h) {
                     Some(c) => *c = (*c).max(charge),
-                    None => {
+                    None if req.vsize > 0 && req.vsize <= max => {
                         cold += 1;
-                        if vsize > 0 {
-                            sizes.insert(h, charge);
-                        }
+                        sizes.insert(h, charge);
                     }
+                    None => cold += count,
                 }
             }
-            Kind::Set => {
+            Kind::Set if req.vsize <= max => {
                 let c = sizes.entry(h).or_insert(0);
                 *c = (*c).max(charge);
             }
-            Kind::Del => {}
+            Kind::Set | Kind::Del => {}
         }
     }
     let bytes: usize = sizes.values().sum();
+    let prod = if prod_gets > 0 {
+        format!(
+            " production_miss_ratio={:.4}",
+            1.0 - prod_hits as f64 / prod_gets as f64
+        )
+    } else {
+        String::new()
+    };
     println!(
-        "requests={reqs} gets={gets} skipped={skipped} keys={} footprint_mib={:.1} mean_object_b={:.0} compulsory_miss_ratio={:.4}",
+        "lines={nlines} requests={reqs} gets={gets} skipped={skipped} keys={} footprint_mib={:.1} mean_object_b={:.0} compulsory_miss_ratio={:.4}{prod}",
         sizes.len(),
         bytes as f64 / 1048576.0,
         bytes as f64 / sizes.len().max(1) as f64,
@@ -506,23 +520,9 @@ mod tests {
             kind,
             key: key.to_owned(),
             vsize: 1,
+            fill: kind == Kind::Get,
             measured: true,
         }
-    }
-
-    #[test]
-    fn parses_the_trace_format() {
-        use Kind::*;
-        assert_eq!(
-            parse("0,z44uy84G444444brpd4n44M4444F444=,32,311,4,get,0"),
-            Some((Get, "z44uy84G444444brpd4n44M4444F444=", 311))
-        );
-        assert_eq!(parse("5,a,1,9,2,cas,3600"), Some((Set, "a", 9)));
-        assert_eq!(parse("5,a,1,0,2,delete,0"), Some((Del, "a", 0)));
-        assert_eq!(parse("5,a,b,1,10,2,set,0"), Some((Set, "a,b", 10)));
-        assert_eq!(parse("5,a,1,0,2,incr,0"), None);
-        assert_eq!(parse(&format!("5,{},251,1,2,get,0", "k".repeat(251))), None);
-        assert_eq!(parse("garbage"), None);
     }
 
     #[test]
