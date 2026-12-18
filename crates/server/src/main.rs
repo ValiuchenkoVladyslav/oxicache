@@ -1,7 +1,7 @@
 //! The `oxicache-server` binary; settings are the flags on [`Config`]
 //! (`--help`).
 //!
-//! A missing token or an unparseable value fails startup like a bind error
+//! A missing token or an unparsable value fails startup like a bind error
 //! does: the message on stderr and a non-zero exit.
 
 use std::net::SocketAddr;

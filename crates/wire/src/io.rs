@@ -63,12 +63,6 @@ impl FrameReader {
         }
     }
 
-    /// Change the accepted body length, e.g. to lift a small pre-authentication
-    /// limit once the peer has proven itself.
-    pub fn set_max_frame(&mut self, max_frame: usize) {
-        self.max_frame = max_frame;
-    }
-
     /// Next complete frame already in the buffer, as `(tag, body)`. The body
     /// borrows the read buffer and is released by the next call on the reader.
     /// `Ok(None)` means more input is needed.
@@ -117,15 +111,9 @@ impl FrameReader {
     /// Like [`next_buffered`](Self::next_buffered) but the body is copied into
     /// its own allocation, for bodies handed to other tasks.
     pub fn next_buffered_owned(&mut self) -> Result<Option<(u8, Bytes)>, FrameTooLarge> {
-        self.release();
-        let Some(len) = self.head()? else {
-            return Ok(None);
-        };
-        let tag = self.buf[0];
-        self.buf.advance(HEADER_LEN);
-        let body = Bytes::copy_from_slice(&self.buf[..len]);
-        self.buf.advance(len);
-        Ok(Some((tag, body)))
+        Ok(self
+            .next_buffered()?
+            .map(|(tag, body)| (tag, Bytes::copy_from_slice(body))))
     }
 
     /// Read more input. Returns `false` at EOF.
@@ -784,6 +772,8 @@ mod tests {
     }
 
     #[test]
+    // `mallopt` is a foreign call Miri cannot run.
+    #[cfg_attr(miri, ignore)]
     fn allocator_tuning_is_harmless() {
         tune_allocator();
         tune_allocator();

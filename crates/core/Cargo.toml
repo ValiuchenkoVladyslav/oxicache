@@ -16,3 +16,6 @@ libc = "0.2"
 # not sleep). The offset costs an atomic load per clock read: never enable
 # this outside tests.
 test-util = []
+
+[lints]
+workspace = true

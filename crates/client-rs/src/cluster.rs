@@ -21,12 +21,19 @@ use tokio::time::Instant;
 use crate::ring::Ring;
 use crate::{Batch, Client, Error, Outcome, Result, Tls};
 
-/// What a cluster does with a server that stops answering, as memcached
+/// What a cluster does with a server it cannot reach, as memcached
 /// clients that eject hosts do: after `failures` connection failures in a
-/// row the server is dropped from the ring, so its keys go to the next
-/// server round, and `retry` later it is let back in. One answer of any
-/// kind (a value, a miss, even a refusal) puts it back at once and clears
-/// the count.
+/// row (refused, reset, closed) the server is dropped from the ring, so its
+/// keys go to the next server round, and `retry` later it is let back in.
+/// One answer of any kind (a value, a miss, even a refusal) puts it back at
+/// once and clears the count.
+///
+/// There are no request timeouts: a server that accepts connections but
+/// never answers fails nothing, so it is never dropped, and its calls wait
+/// for as long as the connection stays open, which can be forever. Bound
+/// calls with `tokio::time::timeout`, which leaves the connection in step (a dropped
+/// call's answer is read and discarded) but is not a failure either: the
+/// server stays in the ring. A write cut short so may still be applied.
 ///
 /// Dropping a server moves its keys, and moves them back when it returns,
 /// so a value written while it was out is not the one a later read finds:
@@ -213,8 +220,9 @@ impl Inner {
 /// let user = c.get::<User>("user:7").await?;
 /// ```
 ///
-/// The [`Failover`] policy drops a server that stops answering and its keys
-/// move on: the call that hits the failure gets the error, later ones go to
+/// The [`Failover`] policy drops a server that cannot be reached (but not
+/// one that accepts and stays silent) and its keys move on: the call that
+/// hits the failure gets the error, later ones go to
 /// the new server, where those keys start cold.
 #[derive(Clone)]
 pub struct Cluster {
@@ -225,7 +233,9 @@ impl Cluster {
     /// Connect to every server and authenticate with `token`. Servers that
     /// are down are dropped from the ring and retried by the [`Failover`]
     /// policy, but a refused token (or a server that does not speak the
-    /// protocol) fails here, and so does having no server up at all.
+    /// protocol) fails here, and so does having no server up at all. A
+    /// server that accepts but never answers holds this up; see
+    /// [`Failover`].
     ///
     /// Panics if `addrs` is empty or names the same address twice.
     pub async fn connect(
@@ -305,11 +315,7 @@ impl Cluster {
     /// to it a timeout.
     async fn open(&self) -> Result<()> {
         let inner = &self.inner;
-        let mut tasks = JoinSet::new();
-        for (i, node) in inner.nodes.iter().enumerate() {
-            let client = node.client.clone();
-            tasks.spawn(async move { (i, client.ping().await) });
-        }
+        let mut tasks = self.ping_all();
         let mut first: Option<Error> = None;
         let mut up = 0;
         while let Some(joined_result) = tasks.join_next().await {
@@ -337,6 +343,16 @@ impl Cluster {
         }
     }
 
+    /// A ping to every server at once, each answer tagged with its node.
+    fn ping_all(&self) -> JoinSet<(usize, Result<()>)> {
+        let mut tasks = JoinSet::new();
+        for (i, node) in self.inner.nodes.iter().enumerate() {
+            let client = node.client.clone();
+            tasks.spawn(async move { (i, client.ping().await) });
+        }
+        tasks
+    }
+
     /// Which server holds `key` right now: its own, or the one that took
     /// it over while that server is out of the ring.
     pub fn node_for(&self, key: impl AsRef<[u8]>) -> SocketAddr {
@@ -355,22 +371,29 @@ impl Cluster {
             .collect()
     }
 
+    /// `call` on the server that owns `key`, its outcome fed to the failure
+    /// policy.
+    async fn routed<T>(
+        &self,
+        key: &[u8],
+        call: impl AsyncFnOnce(&Client) -> Result<T>,
+    ) -> Result<T> {
+        let node = self.inner.pick(key);
+        let result = call(&node.client).await;
+        self.inner.note(node, &result);
+        result
+    }
+
     /// The value under `key` decoded as `V`, `None` if there is none.
     pub async fn get<V: DeserializeOwned>(&self, key: impl AsRef<[u8]>) -> Result<Option<V>> {
         let key = key.as_ref();
-        let node = self.inner.pick(key);
-        let result = node.client.get(key).await;
-        self.inner.note(node, &result);
-        result
+        self.routed(key, async |c| c.get(key).await).await
     }
 
     /// Store `value` under `key`, replacing what was there.
     pub async fn set<V: Serialize>(&self, key: impl AsRef<[u8]>, value: V) -> Result<()> {
         let key = key.as_ref();
-        let node = self.inner.pick(key);
-        let result = node.client.set(key, value).await;
-        self.inner.note(node, &result);
-        result
+        self.routed(key, async |c| c.set(key, value).await).await
     }
 
     /// Store `value` under `key` for `ttl`; see [`Client::set_ex`].
@@ -381,19 +404,14 @@ impl Cluster {
         ttl: Duration,
     ) -> Result<()> {
         let key = key.as_ref();
-        let node = self.inner.pick(key);
-        let result = node.client.set_ex(key, value, ttl).await;
-        self.inner.note(node, &result);
-        result
+        self.routed(key, async |c| c.set_ex(key, value, ttl).await)
+            .await
     }
 
     /// Remove `key`; whether there was anything to remove.
     pub async fn del(&self, key: impl AsRef<[u8]>) -> Result<bool> {
         let key = key.as_ref();
-        let node = self.inner.pick(key);
-        let result = node.client.del(key).await;
-        self.inner.note(node, &result);
-        result
+        self.routed(key, async |c| c.del(key).await).await
     }
 
     /// Round-trip an empty request to every server, dropped ones included:
@@ -401,11 +419,7 @@ impl Cluster {
     /// for every server; the first failure to come back is the error.
     pub async fn ping(&self) -> Result<()> {
         let inner = &self.inner;
-        let mut tasks = JoinSet::new();
-        for (i, node) in inner.nodes.iter().enumerate() {
-            let client = node.client.clone();
-            tasks.spawn(async move { (i, client.ping().await) });
-        }
+        let mut tasks = self.ping_all();
         let mut first = None;
         while let Some(joined_result) = tasks.join_next().await {
             let (i, result) = joined(joined_result);
@@ -581,5 +595,6 @@ mod tests {
         fn send<T: Send>(_: T) {}
         send(c.batch(b));
         send(c.get::<u64>(b"k"));
+        send(c.set(b"k", 1u64));
     }
 }

@@ -166,10 +166,12 @@ pub fn map_anon(len: usize) -> NonNull<u8> {
 /// the memory afterwards.
 pub unsafe fn unmap(p: NonNull<u8>, len: usize) {
     #[cfg(unix)]
+    // SAFETY: the caller's contract: a whole mapping, used no more.
     unsafe {
         libc::munmap(p.as_ptr().cast(), len);
     }
     #[cfg(not(unix))]
+    // SAFETY: the caller's contract: one `alloc_zeroed` with this layout.
     unsafe {
         std::alloc::dealloc(p.as_ptr(), anon_layout(len));
     }
@@ -182,8 +184,11 @@ fn anon_layout(len: usize) -> std::alloc::Layout {
 
 /// A `REGION`-byte mapping aligned to [`HUGE`] and advised towards huge
 /// pages. Never unmapped; regions live as long as the process.
+///
+/// Miri takes the allocator path: it treats a mapping as one allocation
+/// and cannot unmap part of it.
 fn map_region() -> usize {
-    #[cfg(unix)]
+    #[cfg(all(unix, not(miri)))]
     // SAFETY: only the surplus head and tail of a fresh mapping are
     // unmapped, and nothing has handed out addresses in them yet.
     unsafe {
@@ -202,7 +207,7 @@ fn map_region() -> usize {
         libc::madvise(aligned as *mut libc::c_void, REGION, libc::MADV_HUGEPAGE);
         aligned
     }
-    #[cfg(not(unix))]
+    #[cfg(any(not(unix), miri))]
     // SAFETY: fresh allocation of a nonzero, valid layout; leaked on purpose.
     unsafe {
         let layout = std::alloc::Layout::from_size_align(REGION, 64).expect("region layout");

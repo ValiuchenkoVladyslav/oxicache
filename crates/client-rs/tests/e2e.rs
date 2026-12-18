@@ -863,3 +863,24 @@ async fn oversized_requests_are_refused_locally() {
     assert_eq!(client.get::<u8>("k").await.unwrap(), Some(1));
     assert_eq!(client.reconnects(), 0);
 }
+
+/// A call dropped after its request was queued, as a timeout drops it,
+/// leaves the connection in step: its answer is read and discarded, and
+/// every later call gets its own.
+#[tokio::test]
+async fn a_dropped_call_does_not_shift_later_answers() {
+    let (_server, c) = start().await;
+    c.set(b"a", 1u64).await.unwrap();
+    c.set(b"b", 2u64).await.unwrap();
+    for _ in 0..100 {
+        // Polled once, so its request is queued, then dropped unanswered.
+        tokio::select! {
+            biased;
+            _ = c.get::<u64>(b"a") => {}
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(c.get::<u64>(b"b").await.unwrap(), Some(2));
+        let _ = tokio::time::timeout(Duration::ZERO, c.set(b"a", 1u64)).await;
+        assert_eq!(c.get::<u64>(b"b").await.unwrap(), Some(2));
+    }
+}

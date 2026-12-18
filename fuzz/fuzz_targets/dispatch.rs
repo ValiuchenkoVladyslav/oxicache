@@ -1,0 +1,97 @@
+//! A request stream served by the TCP front end's `dispatch` against a
+//! cache small enough to evict: every request gets exactly one well-formed
+//! response, and a GET answers with the value last written or not at all.
+#![no_main]
+
+use std::collections::HashMap;
+use std::num::NonZeroUsize;
+
+use libfuzzer_sys::fuzz_target;
+use oxicache_core::{Cache, epoch};
+use oxicache_server::Metrics;
+use oxicache_server::tcp::dispatch;
+use oxicache_wire::io::{FrameWriter, split_frame};
+use oxicache_wire::{HEADER_LEN, Op, Status, any_set_body, frames};
+
+/// What a key may read as: a known value, known absent, or either of
+/// several (a refused write or a batch may have changed it).
+#[derive(Clone)]
+enum Known {
+    Value(Vec<u8>),
+    Absent,
+    Unknown,
+}
+
+fuzz_target!(|data: &[u8]| {
+    let cache = Cache::new(
+        NonZeroUsize::new(64 << 10).unwrap(),
+        NonZeroUsize::new(2).unwrap(),
+    );
+    let metrics = Metrics::new();
+    let mut model: HashMap<Vec<u8>, Known> = HashMap::new();
+    let mut rest = data;
+    while let Ok(Some((op, body))) = split_frame(rest, 1 << 20) {
+        rest = &rest[HEADER_LEN + body.len()..];
+        let mut out = FrameWriter::new();
+        dispatch(op, body, &cache, &metrics, &mut out, &epoch::pin());
+        let raw = out.take();
+        let Ok(Some((status, reply))) = split_frame(&raw, usize::MAX) else {
+            panic!("no whole response frame");
+        };
+        assert_eq!(
+            HEADER_LEN + reply.len(),
+            raw.len(),
+            "one response per request"
+        );
+        let status = Status::from_u8(status).expect("a known status");
+
+        match Op::from_u8(op) {
+            Some(Op::Get) => {
+                let known = model.get(body).cloned().unwrap_or(Known::Absent);
+                match (status, known) {
+                    (Status::NotFound, _) => {}
+                    (Status::Ok, Known::Value(v)) => assert_eq!(reply, v.as_slice()),
+                    (Status::Ok, Known::Unknown) => {}
+                    (s, _) => panic!("GET answered {s:?} for a key never written"),
+                }
+            }
+            Some(Op::Set | Op::SetEx) => {
+                if let Ok((k, v, ttl)) = any_set_body(op, body) {
+                    let known = match (status, ttl) {
+                        // A TTL may run out while the input is served.
+                        (Status::Ok, 0) => Known::Value(v.to_vec()),
+                        _ => Known::Unknown,
+                    };
+                    model.insert(k.to_vec(), known);
+                } else {
+                    assert_eq!(status, Status::BadRequest);
+                }
+            }
+            Some(Op::Del) => {
+                model.insert(body.to_vec(), Known::Absent);
+            }
+            Some(Op::Batch) => match frames(body) {
+                Ok(items) => {
+                    assert_eq!(status, Status::Ok);
+                    let replies = frames(reply).expect("a batch answer is a batch");
+                    assert_eq!(replies.len(), items.len(), "one answer per item");
+                    for (iop, ibody) in items {
+                        let key = match Op::from_u8(iop) {
+                            Some(Op::Set | Op::SetEx) => {
+                                any_set_body(iop, ibody).ok().map(|(k, ..)| k)
+                            }
+                            Some(Op::Del) => Some(ibody),
+                            _ => None,
+                        };
+                        if let Some(k) = key {
+                            model.insert(k.to_vec(), Known::Unknown);
+                        }
+                    }
+                }
+                Err(_) => assert_eq!(status, Status::BadRequest),
+            },
+            Some(Op::Auth | Op::Ping) => assert_eq!(status, Status::Ok),
+            None => assert_eq!(status, Status::UnknownOp),
+        }
+    }
+});

@@ -71,6 +71,12 @@ class HttpTransport implements Transport {
   /** Built once and reused; `request` only swaps the body in. */
   private readonly init: RequestInit & { tls?: TlsOptions };
   private closed: ClosedError | null = null;
+  /**
+   * One per fetch in flight, aborted by `close`. Not one shared signal:
+   * Node's fetch leaves a listener on it per request until garbage
+   * collection, thousands at once, which halves throughput and warns.
+   */
+  private readonly inFlight = new Set<AbortController>();
 
   constructor(opts: HttpOptions) {
     this.base = String(opts.url).replace(TRAILING_SLASHES, "");
@@ -96,8 +102,22 @@ class HttpTransport implements Transport {
     // across concurrent calls. The cast narrows the generic: the view is over
     // a plain ArrayBuffer.
     this.init.body = frame.subarray(HEADER_LEN) as Uint8Array<ArrayBuffer>;
-    const res = await this.fetch(this.base + PATH[op], this.init);
-    const body = new Uint8Array(await res.arrayBuffer());
+    const abort = new AbortController();
+    this.init.signal = abort.signal;
+    this.inFlight.add(abort);
+    let res: Response;
+    let body: Uint8Array;
+    try {
+      res = await this.fetch(this.base + PATH[op], this.init);
+      body = new Uint8Array(await res.arrayBuffer());
+    } catch (e) {
+      if (this.closed) throw new ClosedError(e);
+      throw e;
+    } finally {
+      this.inFlight.delete(abort);
+    }
+    // Closed meanwhile, by a `fetch` that does not honour the signal.
+    if (this.closed) throw this.closed;
     if (res.ok) return { status: Status.Ok, body };
     // An empty 404 is the key's absence; an unknown path's 404 has a message.
     if (res.status === 404 && body.length === 0)
@@ -118,7 +138,10 @@ class HttpTransport implements Transport {
   }
 
   close(): void {
-    this.closed ??= new ClosedError();
+    if (this.closed) return;
+    this.closed = new ClosedError();
+    for (const abort of this.inFlight) abort.abort(this.closed);
+    this.inFlight.clear();
   }
 }
 

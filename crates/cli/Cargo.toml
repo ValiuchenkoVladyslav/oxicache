@@ -15,3 +15,6 @@ rmpv.workspace = true
 
 [dev-dependencies]
 oxicache-server.workspace = true
+
+[lints]
+workspace = true

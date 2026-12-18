@@ -1,0 +1,35 @@
+# Fuzz targets for cargo-fuzz (nightly): see "Dynamic checks" in the root
+# README. Not a member of the main workspace, so a normal build never
+# compiles it.
+[package]
+name = "oxicache-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+bytes = "1"
+oxicache-wire = { path = "../crates/wire", features = ["tokio"] }
+oxicache-core = { path = "../crates/core" }
+oxicache-server = { path = "../crates/server" }
+
+[[bin]]
+name = "wire_decode"
+path = "fuzz_targets/wire_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dispatch"
+path = "fuzz_targets/dispatch.rs"
+test = false
+doc = false
+bench = false
+
+# Its own workspace, so the root one does not claim it.
+[workspace]

@@ -11,7 +11,7 @@
 //! ([`Guard::participant`]), which no other live thread shares. A line
 //! only its thread writes needs no locked add: a load and a store do. A
 //! locked add is a full barrier on x86, and one per lookup kept the misses
-//! of consecutive lookups from overlapping (docs/performance.md, round 33).
+//! of consecutive lookups from overlapping (docs/performance.md, round 34).
 //! Participants beyond the owned lines share the rest, with atomic adds,
 //! so the counts stay exact.
 

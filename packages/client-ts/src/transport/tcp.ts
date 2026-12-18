@@ -458,10 +458,7 @@ export class TcpTransport implements Transport {
   /** Sleep `ms`, or less if `close()` comes first: nobody waits on a closed transport. */
   private backOff(ms: number): Promise<void> {
     return new Promise((resolve) => {
-      const timer = setTimeout(() => {
-        this.wake = null;
-        resolve();
-      }, ms);
+      const timer = setTimeout(() => this.wake?.(), ms);
       this.wake = () => {
         clearTimeout(timer);
         this.wake = null;

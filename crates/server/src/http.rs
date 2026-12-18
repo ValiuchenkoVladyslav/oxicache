@@ -6,10 +6,12 @@
 //! ```text
 //! POST /get    body: key                 -> 200, body: value | 404, empty
 //! POST /set    body: u32 klen, key, value -> 200, empty
+//! POST /setex  body: u64 ttl_ms, u32 klen, key, value -> 200, empty
 //! POST /del    body: key                 -> 200 (deleted) | 404, empty
 //! POST /batch  body: items               -> 200, body: replies
 //! POST /ping                             -> 200, empty
 //! GET  /health                           -> 200, empty (no authentication)
+//! GET  /metrics                          -> 200, body: Prometheus text
 //!
 //! 400 bad request | 401 unauthorized | 404 unknown path | 405 wrong method
 //! 413 too large   (the body is a UTF-8 message, as on TCP)
@@ -69,60 +71,52 @@ impl h1::App for Api {
             metrics,
             ..
         } = &*self.0;
-        let authorized = || {
-            h.authorization
-                // The scheme is case-insensitive (RFC 9110, section 11.1).
-                .and_then(|v| {
-                    let (scheme, token) = v.split_at_checked(7)?;
-                    scheme.eq_ignore_ascii_case(b"Bearer ").then_some(token)
-                })
-                .is_some_and(|t| tcp::ct_eq(token, t))
+        // `None` is /metrics, read with GET; every op is a POST.
+        let op = match h.path {
+            "/health" => return Verdict::Respond(Response::new(200, Bytes::new(), true)),
+            "/metrics" => None,
+            "/get" => Some(Op::Get),
+            "/set" => Some(Op::Set),
+            "/setex" => Some(Op::SetEx),
+            "/del" => Some(Op::Del),
+            "/batch" => Some(Op::Batch),
+            "/ping" => Some(Op::Ping),
+            p => return Verdict::Respond(Response::new(404, format!("unknown path {p}"), true)),
         };
-        let refuse = || {
+        let wrong_method = match op {
+            None => (h.method != Method::Get).then_some(("use GET", "\r\nallow: GET")),
+            Some(_) => (h.method != Method::Post).then_some(("use POST", "\r\nallow: POST")),
+        };
+        if let Some((msg, allow)) = wrong_method {
+            return Verdict::Respond(Response::new(405, msg, true).with_headers(allow));
+        }
+        let authorized = h
+            .authorization
+            // The scheme is case-insensitive (RFC 9110, section 11.1).
+            .and_then(|v| {
+                let (scheme, token) = v.split_at_checked(7)?;
+                scheme.eq_ignore_ascii_case(b"Bearer ").then_some(token)
+            })
+            .is_some_and(|t| tcp::ct_eq(token, t));
+        if !authorized {
             metrics
                 .auth_failures
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Verdict::Respond(
+            return Verdict::Respond(
                 Response::new(401, "auth required", true)
                     .with_headers("\r\nwww-authenticate: Bearer"),
-            )
-        };
-        let op = match h.path {
-            "/health" => return Verdict::Respond(Response::new(200, Bytes::new(), true)),
-            "/metrics" => {
-                if h.method != Method::Get {
-                    return Verdict::Respond(
-                        Response::new(405, "use GET", true).with_headers("\r\nallow: GET"),
-                    );
-                }
-                if !authorized() {
-                    return refuse();
-                }
-                return Verdict::Respond(Response::new(
-                    200,
-                    Bytes::from(metrics.render(cache, limit.as_deref())),
-                    false,
-                ));
-            }
-            "/get" => Op::Get,
-            "/set" => Op::Set,
-            "/setex" => Op::SetEx,
-            "/del" => Op::Del,
-            "/batch" => Op::Batch,
-            "/ping" => Op::Ping,
-            p => return Verdict::Respond(Response::new(404, format!("unknown path {p}"), true)),
-        };
-        if h.method != Method::Post {
-            return Verdict::Respond(
-                Response::new(405, "use POST", true).with_headers("\r\nallow: POST"),
             );
         }
-        if !authorized() {
-            return refuse();
-        }
-        Verdict::Body {
-            limit: MAX_FRAME,
-            ctx: op as u8,
+        match op {
+            Some(op) => Verdict::Body {
+                limit: MAX_FRAME,
+                ctx: op as u8,
+            },
+            None => Verdict::Respond(Response::new(
+                200,
+                Bytes::from(metrics.render(cache, limit.as_deref())),
+                false,
+            )),
         }
     }
 
