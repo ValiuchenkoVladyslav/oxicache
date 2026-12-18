@@ -2448,3 +2448,19 @@ comparison as a script.
   sets, oxicache takes 3–4× less of the CPU per request at 64 × 16 and 20–40 % less
   unpipelined.
 - **Not measured:** latency at saturation.
+
+## Round 33: three SIMD candidates (2026-12-17)
+
+Three places where wider compares might pay, each measured against what it replaces and kept
+only if nothing got slower. This box is a 4-vCPU VM with no hardware counters and ±25 %
+run-to-run noise across processes. So the engine runs were A/B in one process: the base
+engine, copied under another crate name, and the candidate take turns in 200k-op trials
+pinned to one CPU, and the result is the median and minimum over 40–60 trials. Scenarios that
+do not reach the change agreed within 3 %.
+
+| candidate | result | verdict |
+|---|---|---|
+| `Index::claim` finds an empty slot with `Bucket::matches(0)` (SSE2) instead of a loop that stops at the first empty word | alone, on L1-resident buckets: −62 to −74 % with empties at random slots, +175 % when slot 0 is empty. In the engine: inserting into a growing index +8 to +12 % (minimum over trials, three runs), evicting inserts +2 %, nothing faster | reverted. `claim` always takes the *first* empty slot, so buckets fill left to right and the old loop's early exit is well predicted, while `matches` loads all eight words every time. A branchless oldest-ghost pick made full buckets cost 9 ns flat (−66 % on mixed buckets, +64 to +178 % on uniform ones), so it was not tried in the engine |
+| `-C target-cpu=x86-64-v3` | LLVM VEX-encodes the same SSE2 sequences (`vpcmpeqd`, not the 4-wide `vpcmpeqq`) and adds BMI2 shifts and ~110 `vzeroupper`s. Engine, 6 alternating processes per build: hit, miss, overwrite, evict and fill all within −3 to +2 % (medians). A repeat of hit and miss (10 each) gave +2.3 % and +1.5 % | not adopted: no gain, and the image would stop running on pre-Haswell CPUs. A real win would need a 4-wide `matches`, but loading the eight slot words one by one (relaxed atomics) is most of its cost, and that does not shrink |
+| chunked bodies: `has_ctl` as a fold without early exit (vectorised) | 40 B line 35 → 3.5 ns, 1 KiB 683 → 43 ns, 4 B equal. `decode_chunked` per body: 16–64 B chunks −7 to −12 %, 1 KiB chunks with extensions −41 to −48 %, 300 trailer lines −51 to −56 % (also when rescanned on each 1 KiB read). 16 KiB chunks −2 to +5 %, inside the +7 % an identical copy of the old code swung by | **kept** |
+| chunked bodies: `find_crlf` with `memchr` (new dependency) | 57 B line −82 %, 1 KiB with no CRLF −97 %, but a 4 B size line 2.4 → 4.2 ns: `decode_chunked` on 16–64 B chunks +10 to +18 % | reverted: the typical size line is the short one |
