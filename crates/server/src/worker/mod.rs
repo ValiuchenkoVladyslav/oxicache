@@ -1202,7 +1202,7 @@ impl Worker {
     /// one), else freeing it.
     #[inline]
     fn reclaim_out(&mut self, c: &mut Conn) {
-        if let Some(b) = c.io.out.release_chunk() {
+        if let Some(b) = c.io.out.release() {
             let cap = b.capacity();
             if cap <= BUF && self.out_pooled + cap <= OUT_POOL {
                 self.out_pooled += cap;

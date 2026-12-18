@@ -231,13 +231,17 @@ impl FrameWriter {
         }
     }
 
-    /// Free the coalescing buffer if nothing is queued; the next write
-    /// allocates a new one.
-    pub fn release(&mut self) {
-        if self.len == 0 {
-            self.pieces = Vec::new();
-            self.chunk = BytesMut::new();
+    /// Give up the coalescing buffer if nothing is queued, handing it to
+    /// the caller to pool (or drop, freeing it); the next write allocates a
+    /// new one unless one is [`adopt`](Self::adopt)ed first. `None` if
+    /// something is queued or no buffer was allocated.
+    pub fn release(&mut self) -> Option<BytesMut> {
+        if self.len != 0 || self.chunk.capacity() == 0 {
+            return None;
         }
+        self.pieces = Vec::new();
+        // Nothing queued, so the chunk is empty.
+        Some(std::mem::take(&mut self.chunk))
     }
 
     /// Whether the coalescing buffer is unallocated and nothing is queued:
@@ -247,30 +251,16 @@ impl FrameWriter {
         self.len == 0 && self.chunk.capacity() == 0
     }
 
-    /// Use `chunk`, a buffer [`release_chunk`](Self::release_chunk) handed
-    /// back (from this writer or another), as the coalescing buffer: for a
-    /// caller that keeps a pool of them, so that a writer released after
-    /// every flush does not allocate one again for its next answers. Only
-    /// when [`wants_chunk`](Self::wants_chunk); otherwise `chunk` is dropped.
+    /// Take `chunk`, one [`release`](Self::release) handed back (from this
+    /// writer or another), as the coalescing buffer, so that a caller who
+    /// pools them spares the next write an allocation. Dropped unless
+    /// [`wants_chunk`](Self::wants_chunk).
     #[inline]
     pub fn adopt(&mut self, mut chunk: BytesMut) {
         if self.wants_chunk() {
             chunk.clear();
             self.chunk = chunk;
         }
-    }
-
-    /// [`release`](Self::release), handing the coalescing buffer to the
-    /// caller instead of freeing it. `None` if something is queued or no
-    /// buffer was allocated.
-    pub fn release_chunk(&mut self) -> Option<BytesMut> {
-        if self.len != 0 || self.chunk.capacity() == 0 {
-            return None;
-        }
-        self.pieces = Vec::new();
-        let mut chunk = std::mem::take(&mut self.chunk);
-        chunk.clear();
-        Some(chunk)
     }
 
     /// Start a frame whose body will total `len` bytes.
@@ -560,13 +550,13 @@ mod tests {
     #[test]
     fn chunks_pass_between_writers() {
         let mut a = FrameWriter::unallocated(256, INLINE_BODY);
-        assert!(a.release_chunk().is_none(), "nothing allocated yet");
+        assert!(a.release().is_none(), "nothing allocated yet");
         a.header(1, 3);
         a.put_slice(b"abc");
-        assert!(a.release_chunk().is_none(), "answers still queued");
+        assert!(a.release().is_none(), "answers still queued");
         let n = a.len();
         a.advance(n);
-        let chunk = a.release_chunk().expect("an empty writer gives its chunk");
+        let chunk = a.release().expect("an empty writer gives its chunk");
         assert!(chunk.is_empty() && chunk.capacity() >= 256);
         assert!(a.wants_chunk());
         let ptr = chunk.as_ptr();
