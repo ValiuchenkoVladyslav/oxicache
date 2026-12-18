@@ -1056,11 +1056,9 @@ mod tests {
     /// UnknownOp.
     #[test]
     fn batch_items_fail_individually() {
-        use bytes::BufMut;
         let cache = Cache::for_tests(1 << 20, 1);
         let big = vec![0u8; 1 << 20];
-        let mut raw = bytes::BytesMut::new();
-        raw.put_u32_le(5);
+        let mut b = wire::BatchEncoder::new();
         for (op, body) in [
             (Op::Set as u8, wire::encode_set(b"small", b"v")),
             (Op::Set as u8, wire::encode_set(b"big", &big)),
@@ -1068,10 +1066,9 @@ mod tests {
             (Op::Set as u8, Bytes::from_static(&[9, 0, 0, 0, 1])),
             (Op::Ping as u8, Bytes::new()),
         ] {
-            raw.put_slice(&wire::encode_header(op, body.len()));
-            raw.put_slice(&body);
+            b.push(op, &body);
         }
-        let (st, body) = call(&cache, Op::Batch as u8, raw.freeze());
+        let (st, body) = call(&cache, Op::Batch as u8, b.finish());
         assert_eq!(st, Status::Ok);
         let replies = wire::decode_replies(body).unwrap();
         let statuses: Vec<_> = replies
@@ -1129,10 +1126,8 @@ mod tests {
     /// malformed SETEX is refused on its own like a malformed SET.
     #[test]
     fn batch_mixes_set_and_set_ex() {
-        use bytes::BufMut;
         let cache = Cache::for_tests(1 << 20, 1);
-        let mut raw = bytes::BytesMut::new();
-        raw.put_u32_le(6);
+        let mut b = wire::BatchEncoder::new();
         for (op, body) in [
             (Op::Set as u8, wire::encode_set(b"plain", b"1")),
             (Op::SetEx as u8, wire::encode_set_ex(b"short", b"2", 1_000)),
@@ -1141,10 +1136,9 @@ mod tests {
             (Op::Set as u8, wire::encode_set(b"after", b"4")),
             (Op::Get as u8, Bytes::from_static(b"short")),
         ] {
-            raw.put_slice(&wire::encode_header(op, body.len()));
-            raw.put_slice(&body);
+            b.push(op, &body);
         }
-        let (st, body) = call(&cache, Op::Batch as u8, raw.freeze());
+        let (st, body) = call(&cache, Op::Batch as u8, b.finish());
         assert_eq!(st, Status::Ok);
         let statuses: Vec<_> = wire::decode_replies(body)
             .unwrap()
