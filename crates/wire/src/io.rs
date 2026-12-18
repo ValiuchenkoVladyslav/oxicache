@@ -111,15 +111,9 @@ impl FrameReader {
     /// Like [`next_buffered`](Self::next_buffered) but the body is copied into
     /// its own allocation, for bodies handed to other tasks.
     pub fn next_buffered_owned(&mut self) -> Result<Option<(u8, Bytes)>, FrameTooLarge> {
-        self.release();
-        let Some(len) = self.head()? else {
-            return Ok(None);
-        };
-        let tag = self.buf[0];
-        self.buf.advance(HEADER_LEN);
-        let body = Bytes::copy_from_slice(&self.buf[..len]);
-        self.buf.advance(len);
-        Ok(Some((tag, body)))
+        Ok(self
+            .next_buffered()?
+            .map(|(tag, body)| (tag, Bytes::copy_from_slice(body))))
     }
 
     /// Read more input. Returns `false` at EOF.
