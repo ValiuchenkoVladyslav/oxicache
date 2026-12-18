@@ -1870,6 +1870,9 @@ mod tests {
             .await
             .unwrap();
         c.write_all(b"t").await.unwrap();
+        // A TLS stream may keep the last records of a write until it is
+        // flushed (see `FrameWriter::flush`).
+        c.flush().await.unwrap();
         let mut hdr = [0u8; wire::HEADER_LEN];
         c.read_exact(&mut hdr).await.unwrap();
         assert_eq!(wire::decode_header(&hdr).0, Status::Ok as u8);
@@ -1877,6 +1880,7 @@ mod tests {
             .await
             .unwrap();
         c.write_all(b"k").await.unwrap();
+        c.flush().await.unwrap();
         c.read_exact(&mut hdr).await.unwrap();
         assert_eq!(wire::decode_header(&hdr), (Status::NotFound as u8, 0));
         // Pipelined, and a value larger than a TLS record, both ways.
@@ -1889,6 +1893,7 @@ mod tests {
             req.extend_from_slice(b"big");
         }
         c.write_all(&req).await.unwrap();
+        c.flush().await.unwrap();
         c.read_exact(&mut hdr).await.unwrap();
         assert_eq!(wire::decode_header(&hdr), (Status::Ok as u8, 0));
         for _ in 0..3 {
@@ -1959,6 +1964,7 @@ mod tests {
                 .await
                 .unwrap();
             c.write_all(b"t").await.unwrap();
+            c.flush().await.unwrap();
             let mut hdr = [0u8; wire::HEADER_LEN];
             tokio::time::timeout(Duration::from_secs(2), c.read_exact(&mut hdr))
                 .await
@@ -1991,6 +1997,9 @@ mod tests {
             req.push(b'k');
         }
         c.write_all(&req).await.unwrap();
+        // Without it, the request's last records can stay in the client's
+        // TLS stream when the socket is full, and the server waits for them.
+        c.flush().await.unwrap();
         let mut hdr = [0u8; wire::HEADER_LEN];
         for _ in 0..2 {
             c.read_exact(&mut hdr).await.unwrap();

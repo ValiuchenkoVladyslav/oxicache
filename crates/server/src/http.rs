@@ -193,6 +193,8 @@ mod tests {
         req.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
         c.write_all(req.as_bytes()).await.unwrap();
         c.write_all(body).await.unwrap();
+        // A TLS stream may keep a write's last records until flushed.
+        c.flush().await.unwrap();
         let mut buf = Vec::new();
         let head_end = loop {
             let mut chunk = [0u8; 4096];

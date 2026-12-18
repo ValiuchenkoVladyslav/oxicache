@@ -380,7 +380,12 @@ impl FrameWriter {
         self.len
     }
 
-    /// Write everything queued so far.
+    /// Write everything queued so far, and flush `w`: a writer that
+    /// buffers may have taken the last bytes without passing them on. A
+    /// TLS stream does that when the socket is full: it accepts the
+    /// plaintext, keeps the records it could not send, and sends them only
+    /// on its next write or flush, so without one a request's tail would
+    /// wait for the next request.
     #[cfg(feature = "tokio")]
     pub async fn flush<W: AsyncWrite + Unpin>(&mut self, w: &mut W) -> io::Result<()> {
         while !self.is_empty() {
@@ -400,7 +405,7 @@ impl FrameWriter {
             }
             self.advance(written);
         }
-        Ok(())
+        w.flush().await
     }
 
     /// Everything queued, in order, for a caller that does its own writes
@@ -706,6 +711,18 @@ mod tests {
         w.abort(m);
         assert!(w.is_empty());
         assert!(w.take().is_empty());
+    }
+
+    /// What a buffering writer took is passed on before `flush` returns,
+    /// as a TLS stream's records must be (see `flush`).
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn flush_flushes_a_buffering_writer() {
+        let mut w = FrameWriter::new();
+        w.frame(1, Bytes::from_static(b"x"));
+        let mut out = tokio::io::BufWriter::new(Vec::new());
+        w.flush(&mut out).await.unwrap();
+        assert_eq!(out.get_ref()[..], [&encode_header(1, 1)[..], b"x"].concat());
     }
 
     #[cfg(feature = "tokio")]
