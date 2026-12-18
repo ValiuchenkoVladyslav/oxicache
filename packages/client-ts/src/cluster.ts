@@ -80,6 +80,8 @@ function unreachable(e: unknown): boolean {
 class Member {
   private transport: Transport | null = null;
   private opening: Promise<Transport> | null = null;
+  /** Rejects the callers waiting on `opening`. */
+  private giveUp: ((e: ClosedError) => void) | null = null;
   // Explicit rather than inferred: `false` on its own narrows the field to
   // the literal type and reads as a condition that can never be true.
   private closed: boolean = false;
@@ -98,12 +100,17 @@ class Member {
    * The connection to this server, opened if needed; concurrent callers share
    * one attempt. It is cleared in a `finally` on the promise, not in `start`:
    * a factory that throws synchronously would run that clear before
-   * `opening` is assigned.
+   * `opening` is assigned. `close` rejects the callers waiting on it, since
+   * an attempt lasts as long as the server takes to answer, if it ever does.
    */
   connect(): Promise<Transport> {
     if (this.transport !== null) return Promise.resolve(this.transport);
-    this.opening ??= this.start().finally(() => {
+    this.opening ??= new Promise<Transport>((resolve, reject) => {
+      this.giveUp = reject;
+      this.start().then(resolve, reject);
+    }).finally(() => {
       this.opening = null;
+      this.giveUp = null;
     });
     return this.opening;
   }
@@ -139,8 +146,9 @@ class Member {
     this.downUntil = Date.now() + policy.retryMs;
   }
 
-  close(): void {
+  close(reason: ClosedError): void {
     this.closed = true;
+    this.giveUp?.(reason);
     this.transport?.close();
   }
 }
@@ -248,7 +256,7 @@ export class ClusterTransport implements Transport {
   /** Close every connection; in-flight and later calls reject with ClosedError. */
   close(): void {
     this.dead ??= new ClosedError();
-    for (const m of this.members) m.close();
+    for (const m of this.members) m.close(this.dead);
   }
 
   async ping(): Promise<void> {
