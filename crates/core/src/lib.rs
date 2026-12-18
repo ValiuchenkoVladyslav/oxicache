@@ -818,6 +818,17 @@ mod tests {
         assert_eq!(s.expired, 2);
     }
 
+    /// The entry header holds key and value lengths as `u32`: a longer
+    /// value is too large however big the shard, not a panic.
+    #[test]
+    fn values_past_u32_are_too_large() {
+        let c = one_shard(1 << 40);
+        let len = u32::MAX as usize + 1;
+        let err = c.vacant(b"k", len, 0).unwrap_err();
+        assert!(err.cost > err.capacity, "{err}");
+        assert!(c.vacant(b"k", 1 << 20, 0).is_ok());
+    }
+
     /// A TTL too long for the header is as good as none.
     #[test]
     fn huge_ttls_saturate() {

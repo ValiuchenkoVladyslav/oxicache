@@ -394,9 +394,11 @@ impl std::fmt::Debug for Vacant {
 }
 
 /// Whether an entry for `key` and a value of `len` bytes can ever be
-/// resident in a shard of `capacity` bytes.
+/// resident in a shard of `capacity` bytes. The header holds both lengths
+/// as `u32`, so no shard takes an entry costlier than a 4 GiB value.
 #[inline]
 pub fn check_fits(key: &[u8], len: usize, capacity: usize) -> Result<(), TooLarge> {
+    let capacity = capacity.min(cost_of(0, u32::MAX as usize));
     let cost = cost_of(key.len(), len);
     if cost > capacity {
         return Err(TooLarge { cost, capacity });
