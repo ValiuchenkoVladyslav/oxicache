@@ -161,21 +161,31 @@ describe("http transport e2e", () => {
     slow.close();
     release();
     await expect(late).rejects.toBeInstanceOf(ClosedError);
+    const signals: AbortSignal[] = [];
     const real = await Client.connect(
       http({
         url: "http://cache.example",
         token: "t",
         fetch: (_url, init) =>
           new Promise((_resolve, reject) => {
-            init.signal?.addEventListener("abort", () =>
+            const signal = must(init.signal ?? undefined);
+            signals.push(signal);
+            signal.addEventListener("abort", () =>
               reject(new Error("aborted")),
             );
           }),
       }),
     );
-    const hung = real.get("k");
+    const hung = [real.get("k"), real.get("j")];
+    // Both reject at once: handle the second before awaiting the first.
+    const caught = hung.map((h) => h.catch((e: unknown) => e));
     real.close();
-    await expect(hung).rejects.toBeInstanceOf(ClosedError);
+    for (const e of await Promise.all(caught))
+      expect(e).toBeInstanceOf(ClosedError);
+    // A signal per fetch: Node's fetch keeps a listener on a shared one per
+    // request until garbage collection.
+    expect(signals.length).toBe(2);
+    expect(signals[0]).not.toBe(signals[1]);
   });
 
   test("a frame body is posted verbatim", async () => {

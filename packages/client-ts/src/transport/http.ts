@@ -71,8 +71,12 @@ class HttpTransport implements Transport {
   /** Built once and reused; `request` only swaps the body in. */
   private readonly init: RequestInit & { tls?: TlsOptions };
   private closed: ClosedError | null = null;
-  /** Aborts the fetches in flight when the transport is closed. */
-  private readonly abort = new AbortController();
+  /**
+   * One per fetch in flight, aborted by `close`. Not one shared signal:
+   * Node's fetch leaves a listener on it per request until garbage
+   * collection, thousands at once, which halves throughput and warns.
+   */
+  private readonly inFlight = new Set<AbortController>();
 
   constructor(opts: HttpOptions) {
     this.base = String(opts.url).replace(TRAILING_SLASHES, "");
@@ -81,7 +85,6 @@ class HttpTransport implements Transport {
     this.init = {
       method: "POST",
       headers: { authorization: `Bearer ${opts.token}` },
-      signal: this.abort.signal,
       ...(opts.tls && { tls: opts.tls }),
     };
   }
@@ -99,6 +102,9 @@ class HttpTransport implements Transport {
     // across concurrent calls. The cast narrows the generic: the view is over
     // a plain ArrayBuffer.
     this.init.body = frame.subarray(HEADER_LEN) as Uint8Array<ArrayBuffer>;
+    const abort = new AbortController();
+    this.init.signal = abort.signal;
+    this.inFlight.add(abort);
     let res: Response;
     let body: Uint8Array;
     try {
@@ -107,6 +113,8 @@ class HttpTransport implements Transport {
     } catch (e) {
       if (this.closed) throw new ClosedError(e);
       throw e;
+    } finally {
+      this.inFlight.delete(abort);
     }
     // Closed meanwhile, by a `fetch` that does not honour the signal.
     if (this.closed) throw this.closed;
@@ -132,7 +140,8 @@ class HttpTransport implements Transport {
   close(): void {
     if (this.closed) return;
     this.closed = new ClosedError();
-    this.abort.abort(this.closed);
+    for (const abort of this.inFlight) abort.abort(this.closed);
+    this.inFlight.clear();
   }
 }
 
