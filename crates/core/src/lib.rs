@@ -478,7 +478,7 @@ impl Cache {
 
     /// Fit what the slab holds into the budget. First give the emptiest
     /// spans back to the pool, and the pool's free huge pages back to the
-    /// kernel ([`slab::maintain`]); then shrink the shards' budgets by the
+    /// kernel (`slab::maintain`); then shrink the shards' budgets by the
     /// resident slab memory their entries do not fill (free chunks in the
     /// classes' lists and the threads' caches, chunks retired but not yet
     /// freed, the ends of spans, free spans smaller than a huge page), so
@@ -522,7 +522,7 @@ impl Cache {
     }
 
     /// Move the entries still in evacuating slab spans out of them, so the
-    /// spans can go back to the pool ([`slab::maintain`] picks them).
+    /// spans can go back to the pool (`slab::maintain` picks them).
     /// Returns how many moved.
     pub fn relocate(&self) -> usize {
         let spans = slab::evacuating();
@@ -669,7 +669,7 @@ impl Crawler {
 /// TTLs pays nothing for it.
 ///
 /// The same thread fits the cache's memory into its capacity every
-/// [`REBALANCE_EVERY`] ([`Cache::rebalance`]) and moves entries out of the
+/// quarter of a second ([`Cache::rebalance`]) and moves entries out of the
 /// slab spans that are being emptied ([`Cache::relocate`]).
 pub fn spawn_crawler(cache: &Arc<Cache>) -> std::thread::JoinHandle<()> {
     let weak = Arc::downgrade(cache);
