@@ -14,6 +14,14 @@
 //! by the background walk [`spawn_crawler`] starts for the ones nobody
 //! reads.
 //!
+//! The capacity bounds the memory the entries make resident, as memcached's
+//! limit bounds its slab pages: each entry is charged its allocation and
+//! its index and queue slots, and [`Cache::rebalance`] (run by the same
+//! thread) takes off the capacity whatever else the entries' memory holds:
+//! free chunks in the slab's size classes, free heap around large entries.
+//! The slab moves entries out of the spans it empties, so memory freed in
+//! one size class serves the others (see `slab`).
+//!
 //! This crate is the engine alone, with no networking or async runtime: the
 //! `oxicache-server` crate puts TCP and HTTP front ends on top of it.
 //!
@@ -25,7 +33,8 @@
 //!     NonZeroUsize::new(64 << 20).unwrap(),
 //!     NonZeroUsize::new(4).unwrap(),
 //! ));
-//! // Only needed if entries are written with a TTL.
+//! // Reclaims expired entries, and keeps the entries' memory within the
+//! // capacity; without it the capacity bounds the entries alone.
 //! oxicache_core::spawn_crawler(&cache);
 //!
 //! cache.set(b"key", b"value").unwrap();
@@ -35,6 +44,7 @@
 mod clock;
 mod counters;
 pub mod epoch;
+mod heap;
 mod shard;
 mod slab;
 mod table;
@@ -49,6 +59,7 @@ use std::time::Duration;
 use counters::Counters;
 pub use shard::{Entry, TooLarge, Vacant};
 use shard::{MAX_DEADLINE, Retired, Shard};
+pub use slab::{Usage as SlabUsage, usage as slab_usage};
 pub use table::EntryRef;
 
 /// Odd and without a pattern in its bits: 2^64 over the golden ratio.
@@ -81,6 +92,12 @@ pub struct Cache {
     per_shard: usize,
     /// GET and DEL counts, on a line per thread rather than per shard.
     counters: Counters,
+    /// Resident memory neither in the slab nor handed out by glibc, at the
+    /// first [`rebalance`](Self::rebalance).
+    outside: std::sync::OnceLock<usize>,
+    /// What of that has been above its first reading lately; at first, a
+    /// sixteenth of the capacity.
+    heap_slack: std::sync::atomic::AtomicUsize,
     /// Added to the clock, so tests can move time forward.
     #[cfg(any(test, feature = "test-util"))]
     skew: std::sync::atomic::AtomicU64,
@@ -118,6 +135,11 @@ impl Cache {
             hasher: rapidhash::fast::RandomState::default(),
             capacity: capacity.get(),
             per_shard: per,
+            outside: std::sync::OnceLock::new(),
+            // Until the first readings, room for the first round of
+            // evictions, which leaves chunks free in some size classes
+            // while others take new spans.
+            heap_slack: std::sync::atomic::AtomicUsize::new(capacity.get() / 16),
             counters: Counters::new(
                 std::thread::available_parallelism().map_or(n, |p| p.get().max(n)),
             ),
@@ -443,6 +465,85 @@ impl Cache {
         self.shards.iter().map(Shard::used_bytes).sum()
     }
 
+    /// The shard `hash` belongs to.
+    #[inline]
+    fn shard_of(&self, hash: u64) -> &Shard {
+        let idx = if self.shift == 64 {
+            0
+        } else {
+            (hash >> self.shift) as usize
+        };
+        &self.shards[idx]
+    }
+
+    /// Fit what the slab holds into the budget. First give the emptiest
+    /// spans back to the pool, and the pool's free huge pages back to the
+    /// kernel ([`slab::maintain`]); then shrink the shards' budgets by the
+    /// resident slab memory their entries do not fill (free chunks in the
+    /// classes' lists and the threads' caches, chunks retired but not yet
+    /// freed, the ends of spans, free spans smaller than a huge page), so
+    /// that the slab's resident memory, plus the entries beyond the slab
+    /// and their index and queue slots, stays within the capacity, or
+    /// within two spans per size class in use if that is more (the slab
+    /// holds one per class however small the cache, as memcached holds a
+    /// page per class whatever its limit).
+    ///
+    /// The slab is shared by the process, so this assumes one cache uses
+    /// it; with more, each counts the others' entries as overhead (the
+    /// budgets never shrink below half).
+    pub fn rebalance(&self) {
+        slab::maintain();
+        let live: usize = self.shards.iter().map(Shard::slab_bytes).sum();
+        let u = slab::usage();
+        // Memory resident outside the slab and not handed out by glibc:
+        // free heap not given back yet, mostly the room of large entries
+        // gone. Counted from what it was at the first call, so that the
+        // program itself is not; read before the trim, at its most, and
+        // held while it comes down, so that the budget leaves room for
+        // what builds up between two calls.
+        if let (Some(rss), Some(heap)) = (heap::resident(), heap::heap_in_use()) {
+            let outside = rss.saturating_sub(u.mapped).saturating_sub(heap);
+            let base = *self.outside.get_or_init(|| outside);
+            let now = outside.saturating_sub(base);
+            let was = self.heap_slack.load(Relaxed);
+            self.heap_slack.store(now.max(was - was / 16), Relaxed);
+        }
+        heap::trim();
+        let over = u.mapped.saturating_sub(live) + self.heap_slack.load(Relaxed);
+        // However small the capacity, every size class in use has a span,
+        // mostly empty in a small cache: allow twice that, so that they
+        // can fill.
+        let total = self.capacity.max(2 * u.floor);
+        let budget = total.saturating_sub(over).max(self.capacity / 2);
+        let per = budget / self.shards.len();
+        for s in self.shards.iter() {
+            s.set_capacity(per);
+        }
+    }
+
+    /// Move the entries still in evacuating slab spans out of them, so the
+    /// spans can go back to the pool ([`slab::maintain`] picks them).
+    /// Returns how many moved.
+    pub fn relocate(&self) -> usize {
+        let spans = slab::evacuating();
+        let mut moved = 0;
+        for span in spans {
+            let guard = epoch::pin();
+            let mut retired = Retired::default();
+            for i in 0..span.chunks {
+                let p = span.base + i * span.size;
+                // SAFETY: `p` starts a chunk of the span.
+                let hash = unsafe { shard::Entry::hash_at(p) };
+                let r = self.shard_of(hash).relocate(hash, p, &guard);
+                moved += r.small + r.large;
+                retired += r;
+            }
+            collect(&guard, retired);
+            guard.flush();
+        }
+        moved
+    }
+
     /// A [`Crawler`] for this cache, with every shard due at once.
     fn crawler(&self) -> Crawler {
         Crawler {
@@ -491,6 +592,9 @@ const CRAWL_MAX_WAIT: u64 = 60_000;
 /// pass is due.
 const CRAWL_PAUSE: Duration = Duration::from_millis(1);
 const CRAWL_IDLE: Duration = Duration::from_millis(100);
+/// How often the crawler thread fits the slab into the budget
+/// ([`Cache::rebalance`]).
+const REBALANCE_EVERY: Duration = Duration::from_millis(250);
 
 /// The schedule of the background walk that reclaims expired entries
 /// nobody reads (see [`spawn_crawler`]). How often a shard is walked
@@ -563,15 +667,28 @@ impl Crawler {
 /// never held for long, and reclaims what has expired. Shards that never
 /// held an entry with a TTL are never visited, so a cache that does not use
 /// TTLs pays nothing for it.
+///
+/// The same thread fits the cache's memory into its capacity every
+/// [`REBALANCE_EVERY`] ([`Cache::rebalance`]) and moves entries out of the
+/// slab spans that are being emptied ([`Cache::relocate`]).
 pub fn spawn_crawler(cache: &Arc<Cache>) -> std::thread::JoinHandle<()> {
     let weak = Arc::downgrade(cache);
     let mut crawler = cache.crawler();
     std::thread::Builder::new()
         .name("oxicache-crawler".into())
         .spawn(move || {
+            let mut tick = std::time::Instant::now();
             loop {
                 let busy = match weak.upgrade() {
-                    Some(cache) => crawler.step(&cache),
+                    Some(cache) => {
+                        if tick.elapsed() >= REBALANCE_EVERY {
+                            tick = std::time::Instant::now();
+                            cache.rebalance();
+                        }
+                        cache.relocate();
+                        epoch::pin().flush();
+                        crawler.step(&cache)
+                    }
                     None => return,
                 };
                 std::thread::sleep(if busy { CRAWL_PAUSE } else { CRAWL_IDLE });
@@ -677,6 +794,56 @@ mod tests {
         let mut v = c.vacant(b"k", 4, 0).unwrap();
         v.extend(b"ab");
         c.insert(v);
+    }
+
+    /// Entries left scattered over a class's spans by deletes are moved out
+    /// of the spans the slab evacuates, intact, readable all the while,
+    /// and the spans go back to the pool.
+    #[test]
+    fn rebalance_moves_entries_out_of_sparse_spans() {
+        // A size class no other test uses: values of ~45 KiB.
+        let value = |i: u32| -> Vec<u8> { (0..45_000u32).map(|j| (i ^ j) as u8).collect() };
+        let c = Arc::new(Cache::for_tests(256 << 20, 4));
+        for i in 0..2_000u32 {
+            c.set(&i.to_be_bytes(), &value(i)).unwrap();
+        }
+        // Keep one in ten: every span is mostly free.
+        for i in 0..2_000u32 {
+            if i % 10 != 0 {
+                assert!(c.del(&i.to_be_bytes()));
+            }
+        }
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = {
+            let (c, stop) = (c.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !stop.load(Relaxed) {
+                    for i in (0..2_000u32).step_by(10) {
+                        let e = c.get(&i.to_be_bytes()).expect("kept keys stay");
+                        assert_eq!(e.value(), &value(i)[..]);
+                    }
+                }
+            })
+        };
+        // Deleted entries are freed once other tests' threads let the
+        // epoch move on; keep at it until the slab has acted.
+        let mut moved = 0;
+        for _ in 0..500 {
+            c.rebalance();
+            moved += c.relocate();
+            epoch::pin().flush();
+            if moved > 0 && slab::usage().evacuating == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        stop.store(true, Relaxed);
+        reader.join().unwrap();
+        assert!(moved > 0, "nothing moved");
+        for i in (0..2_000u32).step_by(10) {
+            assert_eq!(c.get(&i.to_be_bytes()).unwrap().value(), &value(i)[..]);
+        }
+        assert_eq!(c.len(), 200);
     }
 
     #[test]
