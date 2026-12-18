@@ -88,7 +88,7 @@ write.
 The envelope is validated as a whole before anything runs: a truncated item, trailing bytes
 after the last one, or a count above `MAX_ITEMS` is `BadRequest` for the entire frame and no
 item is applied. A batch whose replies would exceed the response limit is `TooLarge` as a whole,
-with nothing partial written.
+with no partial reply written; its items have still run, so its SETs and DELs took effect.
 
 The server serves runs of the same op together (one lookup pass with prefetching for GETs, one
 epoch pin for a run of writes, SET and SETEX items mixed). That is an implementation detail,

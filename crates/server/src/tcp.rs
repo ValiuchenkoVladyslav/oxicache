@@ -2078,10 +2078,14 @@ mod tests {
         let v = vec![0u8; MAX_RESPONSE / 2];
         cache.set(b"a", &v).unwrap();
         cache.set(b"b", &v).unwrap();
+        cache.set(b"c", b"v").unwrap();
         let mut b = wire::BatchEncoder::new();
         b.get(b"a");
+        b.del(b"c");
         b.get(b"b");
         let (st, _) = call(&cache, Op::Batch as u8, b.finish());
         assert_eq!(st, Status::TooLarge);
+        // No reply goes out, but the items ran: the DEL took effect.
+        assert!(cache.get(b"c").is_none());
     }
 }
