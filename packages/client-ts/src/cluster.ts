@@ -30,11 +30,17 @@ const U32 = 4;
 const U64 = 8;
 
 /**
- * What a cluster does with a server that stops answering, like memcached's
- * host ejection: after `failures` connection failures in a row the server is
+ * What a cluster does with a server it cannot reach, like memcached's host
+ * ejection: after `failures` connection failures in a row the server is
  * dropped from the ring (its keys go to the next server) and let back in
  * `retryMs` later. Any answer, even a refusal, puts it back at once and
  * clears the count.
+ *
+ * There are no request timeouts: a server that accepts connections but never
+ * answers fails nothing, so it is never dropped, and its calls (and
+ * {@link cluster} itself) wait for as long as the connection stays open,
+ * which can be forever. Racing a call against a timer abandons it, but its request is
+ * still out and may still be applied, and the server stays in the ring.
  *
  * Keys move back when the server returns, so an entry can go stale across an
  * outage, as with memcached. Pass `failover: null` to see the error instead.
@@ -66,7 +72,7 @@ export interface ClusterNode {
 export interface ClusterOptions {
   /** The servers, each named once. */
   readonly nodes: readonly ClusterNode[];
-  /** How a server that stops answering is treated; `null` never drops one. */
+  /** How a server that cannot be reached is treated; `null` never drops one. */
   readonly failover?: Failover | null;
 }
 

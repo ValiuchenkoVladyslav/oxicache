@@ -45,7 +45,7 @@
 //!
 //! A [`Cluster`] spreads the keyspace over several servers: the same calls,
 //! with each key's server picked by consistent hashing, and a server that
-//! stops answering dropped from the ring until it is back.
+//! cannot be reached dropped from the ring until it is back.
 //!
 //! A server started with `OXICACHE_TLS_CERT` speaks TLS; connect with
 //! [`Client::connect_tls`] and a [`Tls`] naming what to trust and who the

@@ -640,3 +640,39 @@ async fn set_ex_goes_to_the_key_owner() {
         assert_eq!(c.get::<u32>(k).await.unwrap(), None, "{k} expired");
     }
 }
+
+/// A server that accepts connections but never answers does not fail, so
+/// the failover policy never drops it: `connect` and calls to its keys
+/// wait until the caller gives up, and one cut short by a timeout is not a
+/// failure either.
+#[tokio::test]
+async fn a_silent_server_is_never_dropped_and_its_calls_wait() {
+    let good = serve();
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let silent_addr = silent.local_addr().unwrap();
+    drop(silent);
+    let addrs = vec![good.addr(), silent_addr];
+    let retry = Duration::from_millis(100);
+    // Down at connect, so this cluster gets going without it.
+    let c = cluster(&addrs, retry).await;
+    assert_eq!(c.live(), [good.addr()]);
+
+    // Back, accepting and holding connections without a word.
+    let silent = tokio::net::TcpListener::bind(silent_addr).await.unwrap();
+    let _held = tokio::spawn(async move {
+        let mut held = Vec::new();
+        loop {
+            held.push(silent.accept().await.unwrap().0);
+        }
+    });
+    let wait = Duration::from_millis(200);
+    let connect = Cluster::connect(addrs.clone(), "t");
+    assert!(tokio::time::timeout(wait, connect).await.is_err());
+
+    tokio::time::sleep(retry).await;
+    let key = key_on(&c, silent_addr);
+    for _ in 0..3 {
+        assert!(tokio::time::timeout(wait, c.get::<u8>(&key)).await.is_err());
+    }
+    assert_eq!(c.live(), addrs, "a silent server stays in the ring");
+}

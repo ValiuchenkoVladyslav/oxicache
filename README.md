@@ -227,6 +227,11 @@ the TypeScript client by the `name` given, character for character.
 
 After a few connection failures in a row a server is dropped from the ring, its keys go to the
 next server round, and it is let back in later; one answer of any kind puts it back at once.
+Neither client times requests out: a server that accepts connections but never answers is never
+dropped, and calls to it wait for as long as the connection stays open, which can be forever.
+Bound them yourself: `tokio::time::timeout` in Rust; in TypeScript a race against a timer, which
+abandons the call but not its request. A call cut short is not a failure, and a write cut short
+may still be applied.
 A key that moves is cold on its new server, and entries can go stale across an outage, so
 failover can be turned off where that matters.
 
