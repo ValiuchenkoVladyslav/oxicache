@@ -21,6 +21,8 @@ use crate::worker::{LINGER, Next, Session};
 
 /// Largest request head (and chunked trailer section) accepted.
 const MAX_HEAD: usize = 16 << 10;
+/// Longest chunk-size line accepted, extensions included.
+const MAX_CHUNK_LINE: usize = 1024;
 /// hyper's default, so no client that worked before is refused now.
 const MAX_HEADERS: usize = 100;
 const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
@@ -221,8 +223,10 @@ fn decode_chunked(buf: &mut &[u8], c: &mut Chunks) -> Chunked {
                 c.left = Some(n - take);
             }
             None => {
-                let Some(eol) = find_crlf(buf) else {
-                    if buf.len() > 1024 {
+                // The same bound whether the line arrived whole or not, so
+                // segmentation never decides; the scan stops past it.
+                let Some(eol) = find_crlf(&buf[..buf.len().min(MAX_CHUNK_LINE + 2)]) else {
+                    if buf.len() > MAX_CHUNK_LINE + 1 {
                         return Chunked::Bad(bad(400, "malformed chunk size"));
                     }
                     return Chunked::Need;
@@ -241,20 +245,23 @@ fn decode_chunked(buf: &mut &[u8], c: &mut Chunks) -> Chunked {
                 };
                 if size == 0 {
                     // The last chunk, then trailer lines up to an empty one;
-                    // trailers are not read.
-                    let mut at = eol + 2;
-                    while let Some(e) = find_crlf(&buf[at..]) {
-                        let line = &buf[at..at + e];
+                    // trailers are not read. The section is bounded the
+                    // same whether it arrived whole or not.
+                    let start = eol + 2;
+                    let section = &buf[start..buf.len().min(start + MAX_HEAD)];
+                    let mut at = 0;
+                    while let Some(e) = find_crlf(&section[at..]) {
+                        let line = &section[at..at + e];
                         at += e + 2;
                         if line.is_empty() {
-                            buf.advance(at);
+                            buf.advance(start + at);
                             return Chunked::Done;
                         }
                         if has_ctl(line) || !line.contains(&b':') {
                             return Chunked::Bad(bad(400, "malformed trailer"));
                         }
                     }
-                    if buf.len() > MAX_HEAD {
+                    if buf.len() - start >= MAX_HEAD {
                         return Chunked::Bad(bad(431, "trailers too large"));
                     }
                     return Chunked::Need;
@@ -859,6 +866,73 @@ mod tests {
                 "{}",
                 String::from_utf8_lossy(req)
             );
+        }
+    }
+
+    /// Decode a chunked body `req` whole in one read, or a byte at a time.
+    fn decode(req: &[u8], dribble: bool) -> Result<Vec<u8>, u16> {
+        let mut c = Chunks {
+            body: BytesMut::new(),
+            limit: 64,
+            left: None,
+        };
+        let ends = if dribble {
+            1..=req.len()
+        } else {
+            req.len()..=req.len()
+        };
+        let mut at = 0;
+        for end in ends {
+            let mut buf = &req[at..end];
+            let before = buf.len();
+            let r = decode_chunked(&mut buf, &mut c);
+            at += before - buf.len();
+            match r {
+                Chunked::Need => {}
+                Chunked::Done => return Ok(c.body.to_vec()),
+                Chunked::Bad(res) => return Err(res.status),
+            }
+        }
+        panic!("incomplete");
+    }
+
+    /// A chunk-size line over [`MAX_CHUNK_LINE`] is refused however it
+    /// arrives.
+    #[test]
+    fn long_chunk_lines_are_refused_however_they_arrive() {
+        let body = |line: &[u8]| [line, b"\r\nab\r\n0\r\n\r\n"].concat();
+        let mut fits = b"2;".to_vec();
+        fits.resize(MAX_CHUNK_LINE, b'x');
+        let mut long = fits.clone();
+        long.push(b'x');
+        for dribble in [false, true] {
+            assert_eq!(
+                decode(&body(&fits), dribble),
+                Ok(b"ab".to_vec()),
+                "{dribble}"
+            );
+            assert_eq!(decode(&body(&long), dribble), Err(400), "{dribble}");
+        }
+    }
+
+    /// A trailer section over [`MAX_HEAD`], final CRLF included, is refused
+    /// however it arrives.
+    #[test]
+    fn long_trailers_are_refused_however_they_arrive() {
+        let body = |len: usize| {
+            let mut t = b"2\r\nab\r\n0\r\nx: ".to_vec();
+            let start = t.len() - 3;
+            t.resize(start + len - 4, b'y');
+            t.extend_from_slice(b"\r\n\r\n");
+            t
+        };
+        for dribble in [false, true] {
+            assert_eq!(
+                decode(&body(MAX_HEAD), dribble),
+                Ok(b"ab".to_vec()),
+                "{dribble}"
+            );
+            assert_eq!(decode(&body(MAX_HEAD + 1), dribble), Err(431), "{dribble}");
         }
     }
 

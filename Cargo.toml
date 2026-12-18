@@ -10,9 +10,9 @@ license = "MIT"
 
 # Only what more than one crate uses; each crate adds the tokio features it needs.
 [workspace.dependencies]
-oxicache-wire = { path = "crates/wire" }
-oxicache-core = { path = "crates/core" }
-oxicache-client = { path = "crates/client-rs" }
+oxicache-wire = { path = "crates/wire", version = "0.1.0" }
+oxicache-core = { path = "crates/core", version = "0.1.0" }
+oxicache-client = { path = "crates/client-rs", version = "0.1.0" }
 oxicache-server = { path = "crates/server" }
 bytes = "1"
 thiserror = "2"
@@ -23,6 +23,10 @@ rustls-pki-types = "1"
 clap = { version = "4", features = ["derive", "env"] }
 serde = "1"
 rmpv = { version = "1", features = ["with-serde"] }
+
+[workspace.lints.clippy]
+# Every `unsafe` block and impl says why it is sound.
+undocumented_unsafe_blocks = "warn"
 
 [profile.release]
 lto = "fat"

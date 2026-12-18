@@ -236,13 +236,14 @@ fn charge(size: usize, class: u8) -> usize {
     } else {
         slab::class_size(class as usize)
     };
-    alloc + SLOT_OVERHEAD
+    alloc.saturating_add(SLOT_OVERHEAD)
 }
 
-/// [`charge`] for an entry not built yet.
+/// [`charge`] for an entry not built yet. Saturating: a length from a
+/// caller of [`Cache::vacant`](crate::Cache::vacant) can be anything.
 #[inline]
 fn cost_of(klen: usize, vlen: usize) -> usize {
-    let size = HEADER + klen + vlen;
+    let size = HEADER.saturating_add(klen).saturating_add(vlen);
     charge(size, slab::class_of(size).map_or(GLIBC_CLASS, |c| c as u8))
 }
 
@@ -253,6 +254,7 @@ pub struct Entry(NonNull<Header>);
 
 // SAFETY: the allocation is immutable after construction apart from atomics.
 unsafe impl Send for Entry {}
+// SAFETY: as for `Send`: shared access only reads or touches atomics.
 unsafe impl Sync for Entry {}
 
 impl AsRef<[u8]> for Entry {
@@ -393,9 +395,11 @@ impl std::fmt::Debug for Vacant {
 }
 
 /// Whether an entry for `key` and a value of `len` bytes can ever be
-/// resident in a shard of `capacity` bytes.
+/// resident in a shard of `capacity` bytes. The header holds both lengths
+/// as `u32`, so no shard takes an entry costlier than a 4 GiB value.
 #[inline]
 pub fn check_fits(key: &[u8], len: usize, capacity: usize) -> Result<(), TooLarge> {
+    let capacity = capacity.min(cost_of(0, u32::MAX as usize));
     let cost = cost_of(key.len(), len);
     if cost > capacity {
         return Err(TooLarge { cost, capacity });
@@ -565,6 +569,7 @@ impl Entry {
     /// borrowed views).
     #[inline]
     pub(super) unsafe fn from_raw(p: *const std::ffi::c_void) -> Self {
+        // SAFETY: `into_raw` pointers come from a `NonNull`.
         Self(unsafe { NonNull::new_unchecked(p as *mut Header) })
     }
 
@@ -627,18 +632,20 @@ impl Entry {
 /// Copy `src` to `dst`, streaming large values past the cache.
 ///
 /// # Safety
-/// `dst` must be valid for `src.len()` writes.
+/// `dst` must be valid for `src.len()` writes and not overlap `src`.
 #[inline]
 unsafe fn copy_value(dst: *mut u8, src: &[u8]) {
     #[cfg(target_arch = "x86_64")]
     if src.len() >= NT_MIN && std::is_x86_feature_detected!("avx") {
+        // SAFETY: the caller's contract, and AVX was just detected.
         return unsafe { copy_nontemporal(dst, src) };
     }
+    // SAFETY: the caller's contract.
     unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len()) }
 }
 
 /// # Safety
-/// `dst` must be valid for `src.len()` writes; requires AVX.
+/// As for [`copy_value`]; requires AVX.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx")]
 unsafe fn copy_nontemporal(dst: *mut u8, src: &[u8]) {
@@ -651,6 +658,9 @@ unsafe fn copy_nontemporal(dst: *mut u8, src: &[u8]) {
     const LINE: usize = 64;
     let head = dst.align_offset(LINE).min(src.len());
     let body = (src.len() - head) / LINE * LINE;
+    // SAFETY: `head + body <= src.len()`, so every access stays within the
+    // caller's `src.len()` bytes; unaligned loads, and `d + i` is 64-aligned
+    // for the streaming stores.
     unsafe {
         std::ptr::copy_nonoverlapping(src.as_ptr(), dst, head);
         let (s, d) = (src.as_ptr().add(head), dst.add(head));
@@ -2499,11 +2509,13 @@ mod tests {
     #[test]
     fn concurrent_stress() {
         let s = std::sync::Arc::new(Shard::new(200 * 1024));
+        // Enough under Miri for the index to grow while readers use it.
+        let ops = if cfg!(miri) { 2_000 } else { 20_000 };
         let threads: Vec<_> = (0..8)
             .map(|t| {
                 let s = s.clone();
                 std::thread::spawn(move || {
-                    for i in 0..20_000 {
+                    for i in 0..ops {
                         let k = (i * 7 + t) % 2000;
                         match i % 10 {
                             0..=6 => {

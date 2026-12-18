@@ -45,31 +45,35 @@ enum Cmd {
     /// Delete one or more keys.
     Del { keys: Vec<String> },
     /// Run a closed-loop load test.
-    Bench {
-        /// Concurrent connections.
-        #[arg(long, default_value_t = 8)]
-        conns: usize,
-        /// In-flight requests per connection.
-        #[arg(long, default_value_t = 16)]
-        pipeline: usize,
-        /// Keys per request.
-        #[arg(long, default_value_t = 16)]
-        batch: usize,
-        /// Value size in bytes.
-        #[arg(long, default_value_t = 128)]
-        value_size: usize,
-        /// Key space size.
-        #[arg(long, default_value_t = 100_000)]
-        keys: usize,
-        /// Fraction of requests that are sets (rest are gets).
-        #[arg(long, default_value_t = 0.1)]
-        write_ratio: f64,
-        #[arg(long, default_value_t = 10)]
-        seconds: u64,
-        /// Write every entry with this TTL (see `set --ttl`).
-        #[arg(long, value_parser = parse_ttl)]
-        ttl: Option<Duration>,
-    },
+    Bench(BenchOpts),
+}
+
+#[derive(clap::Args)]
+struct BenchOpts {
+    /// Concurrent connections.
+    #[arg(long, default_value_t = 8)]
+    conns: usize,
+    /// In-flight requests per connection.
+    #[arg(long, default_value_t = 16)]
+    pipeline: usize,
+    /// Keys per request.
+    #[arg(long, default_value_t = 16)]
+    batch: usize,
+    /// Value size in bytes.
+    #[arg(long, default_value_t = 128)]
+    value_size: usize,
+    /// Key space size.
+    #[arg(long, default_value_t = 100_000,
+          value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
+    keys: usize,
+    /// Fraction of requests that are sets (rest are gets).
+    #[arg(long, default_value_t = 0.1)]
+    write_ratio: f64,
+    #[arg(long, default_value_t = 10)]
+    seconds: u64,
+    /// Write every entry with this TTL (see `set --ttl`).
+    #[arg(long, value_parser = parse_ttl)]
+    ttl: Option<Duration>,
 }
 
 /// A TTL: a number with an optional unit (`ms`, `s`, `m`, `h`, `d`);
@@ -207,31 +211,9 @@ async fn main() -> Result<()> {
                 println!("{k}: {}", if f { "deleted" } else { "(nil)" });
             }
         }
-        Cmd::Bench {
-            conns,
-            pipeline,
-            batch,
-            value_size,
-            keys,
-            write_ratio,
-            seconds,
-            ttl,
-        } => {
+        Cmd::Bench(opts) => {
             drop(client);
-            bench(
-                addr,
-                tls,
-                token,
-                conns,
-                pipeline,
-                batch,
-                value_size,
-                keys,
-                write_ratio,
-                seconds,
-                ttl,
-            )
-            .await?;
+            bench(addr, tls, token, opts).await?;
         }
     }
     Ok(())
@@ -248,23 +230,22 @@ async fn connect(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn bench(
-    addr: SocketAddr,
-    tls: Option<Tls>,
-    token: &[u8],
-    conns: usize,
-    pipeline: usize,
-    batch: usize,
-    value_size: usize,
-    keyspace: usize,
-    write_ratio: f64,
-    seconds: u64,
-    ttl: Option<Duration>,
-) -> Result<()> {
+async fn bench(addr: SocketAddr, tls: Option<Tls>, token: &[u8], opts: BenchOpts) -> Result<()> {
+    let BenchOpts {
+        conns,
+        pipeline,
+        batch,
+        value_size,
+        keys: keyspace,
+        write_ratio,
+        seconds,
+        ttl,
+    } = opts;
     let ops = Arc::new(AtomicU64::new(0));
     let reqs = Arc::new(AtomicU64::new(0));
     let hits = Arc::new(AtomicU64::new(0));
+    // Keys read: the hit ratio is of these, not of every op.
+    let gets = Arc::new(AtomicU64::new(0));
     let value = "x".repeat(value_size);
     // One contiguous buffer with a fixed stride: picking a key is index
     // arithmetic, not a pointer chase into a separate allocation per key.
@@ -283,11 +264,12 @@ async fn bench(
     let mut tasks = Vec::new();
     for (c, client) in clients.into_iter().enumerate() {
         for p in 0..pipeline {
-            let (client, ops, reqs, hits, value, keys) = (
+            let (client, ops, reqs, hits, gets, value, keys) = (
                 client.clone(),
                 ops.clone(),
                 reqs.clone(),
                 hits.clone(),
+                gets.clone(),
                 value.clone(),
                 keys.clone(),
             );
@@ -349,6 +331,9 @@ async fn bench(
                             }
                         }
                     }
+                    if !write {
+                        gets.fetch_add(batch as u64, Relaxed);
+                    }
                     ops.fetch_add(batch as u64, Relaxed);
                     reqs.fetch_add(1, Relaxed);
                 }
@@ -360,12 +345,17 @@ async fn bench(
         t.await??;
     }
     let secs = start.elapsed().as_secs_f64();
-    let (ops, reqs, hits) = (ops.load(Relaxed), reqs.load(Relaxed), hits.load(Relaxed));
+    let (ops, reqs, hits, gets) = (
+        ops.load(Relaxed),
+        reqs.load(Relaxed),
+        hits.load(Relaxed),
+        gets.load(Relaxed),
+    );
     println!(
         "{conns} conns x {pipeline} pipeline, batch {batch}: {:.0} req/s, {:.0} ops/s, hit ratio {:.1}%",
         reqs as f64 / secs,
         ops as f64 / secs,
-        100.0 * hits as f64 / ops.max(1) as f64
+        100.0 * hits as f64 / gets.max(1) as f64
     );
     Ok(())
 }

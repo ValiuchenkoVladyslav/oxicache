@@ -144,6 +144,50 @@ describe("http transport e2e", () => {
     expect(miss).toEqual({ status: Status.NotFound, body: new Uint8Array(0) });
   });
 
+  test("close rejects a call in flight", async () => {
+    // A fetch that ignores the abort signal, and one that honours it.
+    let release: () => void = () => undefined;
+    const slow = await Client.connect(
+      http({
+        url: "http://cache.example",
+        token: "t",
+        fetch: () =>
+          new Promise((resolve) => {
+            release = () => resolve(new Response(new Uint8Array([0xc3])));
+          }),
+      }),
+    );
+    const late = slow.get("k");
+    slow.close();
+    release();
+    await expect(late).rejects.toBeInstanceOf(ClosedError);
+    const signals: AbortSignal[] = [];
+    const real = await Client.connect(
+      http({
+        url: "http://cache.example",
+        token: "t",
+        fetch: (_url, init) =>
+          new Promise((_resolve, reject) => {
+            const signal = must(init.signal ?? undefined);
+            signals.push(signal);
+            signal.addEventListener("abort", () =>
+              reject(new Error("aborted")),
+            );
+          }),
+      }),
+    );
+    const hung = [real.get("k"), real.get("j")];
+    // Both reject at once: handle the second before awaiting the first.
+    const caught = hung.map((h) => h.catch((e: unknown) => e));
+    real.close();
+    for (const e of await Promise.all(caught))
+      expect(e).toBeInstanceOf(ClosedError);
+    // A signal per fetch: Node's fetch keeps a listener on a shared one per
+    // request until garbage collection.
+    expect(signals.length).toBe(2);
+    expect(signals[0]).not.toBe(signals[1]);
+  });
+
   test("a frame body is posted verbatim", async () => {
     let seen: { url: string; body: Uint8Array; headers: Headers } | undefined;
     const t = http({

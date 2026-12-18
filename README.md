@@ -152,7 +152,7 @@ subpath, so a bundle carries only the one it imports:
   Runs wherever `fetch` does: Bun, Node 22+, edge runtimes, lambdas.
 
 Keys are `string` (UTF-8) or `Uint8Array`; values are any MessagePack-representable data, encoded
-with [`@msgpack/msgpack`](docs/msgpack-bench.md) and checked at the type level.
+with `@msgpack/msgpack` and checked at the type level.
 
 ```ts
 import { Client, op } from "@oxicache/client";
@@ -227,6 +227,11 @@ the TypeScript client by the `name` given, character for character.
 
 After a few connection failures in a row a server is dropped from the ring, its keys go to the
 next server round, and it is let back in later; one answer of any kind puts it back at once.
+Neither client times requests out: a server that accepts connections but never answers is never
+dropped, and calls to it wait for as long as the connection stays open, which can be forever.
+Bound them yourself: `tokio::time::timeout` in Rust; in TypeScript a race against a timer, which
+abandons the call but not its request. A call cut short is not a failure, and a write cut short
+may still be applied.
 A key that moves is cold on its new server, and entries can go stale across an outage, so
 failover can be turned off where that matters.
 
@@ -258,6 +263,31 @@ bun test               # client-ts unit + e2e tests over both transports (builds
 cargo test --workspace # wire, core, server, client-rs and cli unit + e2e tests
 ```
 
-The pre-commit hook (`.husky/pre-commit`) runs `cargo fmt --check`, `clippy -D warnings`,
-`cargo build`, `cargo test` (with all features, then the client without them), then the TypeScript
-type check, `bun build`, `biome check` and `bun test`.
+The pre-commit hook (`.husky/pre-commit`), and CI with it, runs `cargo fmt --check`,
+`clippy -D warnings`, `cargo doc` with `-D warnings`, `cargo build`, `cargo test` (with all
+features, then the client without them), then the TypeScript type check, `bun build`,
+`biome check` and `bun test`.
+
+### Dynamic checks
+
+Not part of the hook or CI (they need nightly, and take minutes to hours); run them after changing
+`unsafe` code, atomics or the decoders. `-Zbuild-std` instruments the standard library too.
+
+```sh
+rustup toolchain install nightly --component miri,rust-src
+# Miri: the wire format and the cache engine (the shard tests take hours; filter with `-- epoch::`).
+# The slab never frees its regions and holds them by address only, which Miri counts as leaked.
+cargo +nightly miri test -p oxicache-wire --all-features
+MIRIFLAGS=-Zmiri-ignore-leaks cargo +nightly miri test -p oxicache-core --all-features --lib
+# AddressSanitizer (with LeakSanitizer), then ThreadSanitizer
+RUSTFLAGS=-Zsanitizer=address cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu --workspace --all-features
+RUSTFLAGS=-Zsanitizer=thread cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu --workspace --all-features
+# Fuzzing (cargo install cargo-fuzz): the decoders, and request streams through the TCP dispatcher
+cargo +nightly fuzz run wire_decode
+cargo +nightly fuzz run dispatch
+```
+
+ThreadSanitizer does not model standalone fences, which the epoch collector (`crates/core/src/epoch.rs`)
+and the entry refcount are built on, so it reports frees after an epoch or refcount handoff (and the
+reuse of their slab chunks) as races; Miri checks those against the memory model instead. Tests with
+short real-time TTLs can also fail under its slowdown.

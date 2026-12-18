@@ -17,6 +17,7 @@ import {
   encodePingFrame,
   encodeReplies,
   HEADER_LEN,
+  loadU32,
   Op,
   Reader,
   type Reply,
@@ -29,11 +30,17 @@ const U32 = 4;
 const U64 = 8;
 
 /**
- * What a cluster does with a server that stops answering, like memcached's
- * host ejection: after `failures` connection failures in a row the server is
+ * What a cluster does with a server it cannot reach, like memcached's host
+ * ejection: after `failures` connection failures in a row the server is
  * dropped from the ring (its keys go to the next server) and let back in
  * `retryMs` later. Any answer, even a refusal, puts it back at once and
  * clears the count.
+ *
+ * There are no request timeouts: a server that accepts connections but never
+ * answers fails nothing, so it is never dropped, and its calls (and
+ * {@link cluster} itself) wait for as long as the connection stays open,
+ * which can be forever. Racing a call against a timer abandons it, but its request is
+ * still out and may still be applied, and the server stays in the ring.
  *
  * Keys move back when the server returns, so an entry can go stale across an
  * outage, as with memcached. Pass `failover: null` to see the error instead.
@@ -65,7 +72,7 @@ export interface ClusterNode {
 export interface ClusterOptions {
   /** The servers, each named once. */
   readonly nodes: readonly ClusterNode[];
-  /** How a server that stops answering is treated; `null` never drops one. */
+  /** How a server that cannot be reached is treated; `null` never drops one. */
   readonly failover?: Failover | null;
 }
 
@@ -79,6 +86,8 @@ function unreachable(e: unknown): boolean {
 class Member {
   private transport: Transport | null = null;
   private opening: Promise<Transport> | null = null;
+  /** Rejects the callers waiting on `opening`. */
+  private giveUp: ((e: ClosedError) => void) | null = null;
   // Explicit rather than inferred: `false` on its own narrows the field to
   // the literal type and reads as a condition that can never be true.
   private closed: boolean = false;
@@ -97,12 +106,17 @@ class Member {
    * The connection to this server, opened if needed; concurrent callers share
    * one attempt. It is cleared in a `finally` on the promise, not in `start`:
    * a factory that throws synchronously would run that clear before
-   * `opening` is assigned.
+   * `opening` is assigned. `close` rejects the callers waiting on it, since
+   * an attempt lasts as long as the server takes to answer, if it ever does.
    */
   connect(): Promise<Transport> {
     if (this.transport !== null) return Promise.resolve(this.transport);
-    this.opening ??= this.start().finally(() => {
+    this.opening ??= new Promise<Transport>((resolve, reject) => {
+      this.giveUp = reject;
+      this.start().then(resolve, reject);
+    }).finally(() => {
       this.opening = null;
+      this.giveUp = null;
     });
     return this.opening;
   }
@@ -138,8 +152,9 @@ class Member {
     this.downUntil = Date.now() + policy.retryMs;
   }
 
-  close(): void {
+  close(reason: ClosedError): void {
     this.closed = true;
+    this.giveUp?.(reason);
     this.transport?.close();
   }
 }
@@ -152,12 +167,7 @@ class Member {
 function keyOf(op: number, body: Uint8Array): Uint8Array {
   if (op !== Op.Set && op !== Op.SetEx) return body;
   const s = op === Op.SetEx ? U64 : 0;
-  const len =
-    ((body[s] as number) |
-      ((body[s + 1] as number) << 8) |
-      ((body[s + 2] as number) << 16) |
-      ((body[s + 3] as number) << 24)) >>>
-    0;
+  const len = loadU32(body, s);
   return body.subarray(s + U32, s + U32 + len);
 }
 
@@ -252,7 +262,7 @@ export class ClusterTransport implements Transport {
   /** Close every connection; in-flight and later calls reject with ClosedError. */
   close(): void {
     this.dead ??= new ClosedError();
-    for (const m of this.members) m.close();
+    for (const m of this.members) m.close(this.dead);
   }
 
   async ping(): Promise<void> {

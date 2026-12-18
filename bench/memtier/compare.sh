@@ -67,6 +67,7 @@ oxi() {
 
 mc() {
   local conns=$1 pipe=$2 S t c
+  # shellcheck disable=SC2086  # MC_OPTS is a list of flags, split on purpose
   taskset -c "$SERVER_CPU" "$MEMCACHED" -u root -l 127.0.0.1 -p 11211 -m 2048 -t 1 ${MC_OPTS:-} \
     >/dev/null 2>&1 & S=$!
   sleep 0.5
@@ -78,7 +79,7 @@ mc() {
   load() {
     on_load "$MEMTIER" -s 127.0.0.1 -p 11211 -P "memcache_$PROTO" --ratio "$W:$((100 - W))" \
       --key-pattern R:R --distinct-client-seed --key-minimum 1 --key-maximum "$KEYS" -d "$VALUE" \
-      -t $t -c $c --pipeline "$pipe" --test-time "$SECS" --hide-histogram 2>/dev/null |
+      -t "$t" -c "$c" --pipeline "$pipe" --test-time "$SECS" --hide-histogram 2>/dev/null |
       awk '/^Totals/ {printf "%s %.1f%%\n", $2, ($3 + $4 > 0) ? 100 * $3 / ($3 + $4) : 0}'
   }
   report memcached "$conns" "$pipe" load

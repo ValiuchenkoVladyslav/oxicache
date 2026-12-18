@@ -508,7 +508,7 @@ describe("opening and closing", () => {
     expect(t.isOpen).toBe(false);
   });
 
-  test("a connection that arrives after close is closed too", async () => {
+  test("a connection that arrives after close is closed too, its callers rejected at close", async () => {
     const { fakes: servers, nodes } = fakes(3);
     let attempt = 0;
     // A box, so assignments inside the factory are visible to the test.
@@ -539,8 +539,10 @@ describe("opening and closing", () => {
     const pending = c.get(key);
     await Bun.sleep(0);
     c.close();
+    // Rejected at close, not left waiting on a server that may never answer.
+    await expect(pending).rejects.toBeInstanceOf(ClosedError);
     must(gate.arrive)();
-    await pending;
+    await Bun.sleep(0);
     expect(attempt).toBe(2);
     expect(must(servers[0]).isOpen).toBe(false);
   });

@@ -86,6 +86,19 @@ function storeU64(b: Uint8Array, pos: number, n: number): void {
   storeU32(b, pos + U32, Math.floor(n / 0x1_0000_0000));
 }
 
+/** The little-endian u32 at `pos`; the caller checked the bound. */
+export function loadU32(b: Uint8Array, pos: number): number {
+  // `>>> 0` last: `|` yields a signed int32, so a value of 2^31 or more
+  // would otherwise come out negative.
+  return (
+    ((b[pos] as number) |
+      ((b[pos + 1] as number) << 8) |
+      ((b[pos + 2] as number) << 16) |
+      ((b[pos + 3] as number) << 24)) >>>
+    0
+  );
+}
+
 function storeU32(b: Uint8Array, pos: number, n: number): void {
   b[pos] = n & 0xff;
   b[pos + 1] = (n >>> 8) & 0xff;
@@ -442,13 +455,7 @@ export class FrameReader {
 
   /** Body length of the frame header at `s`; the caller checked the bound. */
   private frameLen(b: Uint8Array, s: number): number {
-    // biome-ignore-start lint/style/noNonNullAssertion: s + 4 is within the buffer
-    // `>>> 0` last: `|` yields a signed int32, so a length of 2^31 or more
-    // would otherwise come out negative and pass the bound below.
-    const len =
-      (b[s + 1]! | (b[s + 2]! << 8) | (b[s + 3]! << 16) | (b[s + 4]! << 24)) >>>
-      0;
-    // biome-ignore-end lint/style/noNonNullAssertion: end of the header read
+    const len = loadU32(b, s + 1);
     if (len > this.maxFrame) {
       throw new DecodeError(
         `response of ${len} bytes exceeds the client limit of ${this.maxFrame}`,
