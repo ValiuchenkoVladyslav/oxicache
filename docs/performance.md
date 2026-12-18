@@ -2804,3 +2804,107 @@ and the resident memory at the end of the replay (peak in parentheses):
 
 The budget counts live entries (each its slab chunk plus 24 bytes of index and queue slots),
 and it is full in every row; what is resident beyond it is not charged to it.
+
+
+## Round 37: the capacity bounds what the entries hold (2026-12-18)
+
+Round 36 left the server's memory above its capacity: 1,225 MiB resident for 1 GiB on Wikimedia's
+trace, 357 MiB for 256 MiB, 102 MiB for 64 MiB on Meta's. The capacity charged live entries
+(slab chunk + 24 B of slots), and nothing charged the rest. Measured at the end of the 1 GiB
+Wikimedia replay: the slab had carved 776 MiB, of which 152 MiB were free chunks in size classes
+the mix of sizes had moved away from; glibc held 413 MiB for the values over 64 KiB and 421 MiB
+resident. Now the capacity bounds all of it, the way memcached's `-m` bounds its slab pages.
+
+### Spans, shared by every size class
+
+The slab (`crates/core/src/slab.rs`) no longer carves chunks of every class from one region.
+
+- **A class owns spans**: a power of two of 64 KiB units, sized per class so that a span holds at
+  least 4 chunks and leaves at most 1/16 of itself over at its end (2 % on average). Spans are
+  split from and merged back into a buddy pool over one reserved stretch of address space, made
+  usable 8 MiB at a time on huge pages, as the regions were.
+- **Spans go back to the pool once empty, for any class.** Chunks free up in eviction order,
+  scattered over a class's spans, so every quarter of a second `slab::maintain` picks the emptiest
+  spans of each class that has more than a span and two magazine batches of chunks free and marks
+  them *evacuating*: their free chunks leave the class's list, chunks freed into them are parked.
+  `Cache::relocate` moves the entries left in them: for each chunk it reads the hash in the
+  header (atomic, since the chunk may be reused meanwhile), takes that shard's mutex, finds the
+  entry by its address in the index (`Index::find_ptr`, no key read), copies it to a chunk outside
+  the evacuating spans and puts the copy in its index and queue slot. The old copy is freed once
+  readers are done with it. Readers never wait, and a moved entry keeps its place in the policy:
+  memcached's `slab_reassign` evicts these entries instead.
+- **Huge pages are drained and given back whole.** Free spans scattered in huge pages still partly
+  in use came to 100-170 MiB at 1 GiB. When they come to more than 4 MiB plus 1/64 of what is
+  resident, the least used huge pages are drained (their spans evacuated, new spans kept out of
+  them), and free spans of a huge page or more go back to the kernel with `MADV_DONTNEED`, a whole
+  huge page at a time: no huge page in use is split, which is what cost 3-8 % on 8-64 KiB GETs in
+  the reverted release experiment.
+- **Magazines hold less**: a refill moves 16 KiB of chunks (still 32 chunks up to 512 B), not
+  64 KiB; what they hold is memory no entry uses.
+
+### The budget charges what is resident
+
+`Cache::rebalance` (every 250 ms, on the crawler thread, which now always runs in the server)
+sets the shards' budgets to the capacity less what the entries hold beyond themselves:
+
+- the slab's resident memory that live entries do not fill: free chunks, the magazines, the ends of
+  spans, the pool's free spans under a huge page;
+- glibc's free heap that is still resident, mostly the room of large values gone: resident memory
+  less the slab's less what glibc has handed out (`mallinfo2`, looked up at run time), above
+  what it was at the first call, read before a `malloc_trim` and held while it comes down
+  (half-life about 3 s). It starts at 1/16 of the capacity, for the first round of evictions.
+
+So the slab's resident memory, plus glibc's resident memory around large entries, plus the
+entries' slots, stays within the capacity. Below a capacity of twice one span per class in use,
+that is the limit instead: every class in use keeps a span however small the cache, as memcached
+gives every class a page whatever its `-m`. The budgets never go below half the capacity.
+
+### Production traces
+
+Round 35's replays (the first 2M lines, 400k of warm-up), against one server at a time, four
+workers and four shards, in this container (4 vCPU). Resident memory sampled every second: at the
+end of the replay, its peak, and its range once warm. memcached 1.6.24 `-t 4` on the same machine.
+
+| trace | budget | miss / byte miss, oxicache | memcached | RSS MiB, oxicache: end (peak), once warm | memcached | round 36 |
+|---|---|---|---|---|---|---|
+| Wikimedia `text-0` | 256 MiB | 0.862 / 0.803 | 0.876 / 0.837 | 245 (277), 257-268 | 269 | 355 (358) |
+| Wikimedia `text-0` | 1 GiB | 0.730 / 0.616 | 0.774 / 0.694 | 1,015 (1,039), 992-1,032 | 1,039 | 1,221 (1,229) |
+| Meta `mc-1` | 16 MiB | 0.248 / 0.218 | 0.140 / 0.164 | 35 (40), 34-40 | 44 | 44 (47) |
+| Meta `mc-1` | 64 MiB | 0.168 / 0.128 | 0.131 / 0.113 | 65 (71), 62-68 | 69 | 97 (100) |
+| Meta `mc-1` | 256 MiB | 0.098 / 0.033 | 0.097 / 0.035 | 251 (259), 250-259 | 263 | 284 (291) |
+
+- **Memory stops growing on every row and stays at or under memcached's.** The process is 3.7 MiB
+  empty (memcached 5.1). The peaks are the first round of evictions, a second or so after the
+  cache first fills; the 256 MiB Wikimedia row peaks 8 MiB above memcached for about a second.
+- **Wikimedia: still ahead of memcached on both ratios**, by less than in round 36, which kept
+  up to 20 % more memory than its capacity.
+- **Meta 256 MiB: even on requests**, ahead on bytes.
+- **Meta 16 and 64 MiB lose hit ratio**, to memcached and to round 36 (0.223 and 0.142 then, at
+  44 and 97 MiB). Meta's values touch some 110 of the 128 classes, and each class keeps about
+  half a span empty and two magazine batches: 11-13 MiB of free chunks at every size, plus glibc's
+  slack around the 80 values over 128 KiB. At 64 MiB the entries get 43 MiB. memcached evicts
+  within the class that needs room, so its pages stay full; the global policy here evicts across
+  classes and leaves chunks free in classes nobody is writing to until they are evacuated. Not
+  fixed: the next step would be choosing, among the next few eviction candidates, one in the
+  class that needs the room.
+
+### At the CPU ceiling
+
+Round 36's profiles on this 4-vCPU container: the server on CPU 0 (one worker), `oxicache-cli
+bench` on CPUs 1-3, keys prefilled, 10 s runs; CPU 0 was 98-99 % busy in every run below.
+Requests per second, two or three runs each, round 36's build against this one:
+
+| profile | round 36 | round 37 |
+|---|---|---|
+| 400k keys, 256 B, GETs, 64 × 16 | 142k, 144k | 148k, 142k |
+| 400k keys, 256 B, 30 % SETs, 64 × 16 | 126k, 135k, 130k, 134k | 124k, 131k, 150k, 148k |
+| 400k keys, 256 B, 30 % SETs, 256 × 1 | 217k, 229k | 219k, 227k |
+| 40k keys, 16 KiB, GETs, 64 × 16 | 9.7k, 9.5k | 9.8k, 9.8k |
+| 40k keys, 16 KiB, 30 % SETs, 64 × 16, `--capacity 256M` | 19.2k, 20.3k | 21.8k, 20.4k |
+
+No change beyond the noise. The evicting 16 KiB row now stays at 264-267 MiB for its 256 MiB
+(290-295 before), and 33.7 % of its GETs hit instead of 38.5 %: what it used to keep beyond its
+capacity held more entries.
+
+The server exports the slab's state: `oxicache_slab_mapped_bytes` (resident), `_held_bytes`
+(spans classes hold), `_free_bytes` (free chunks in them) and `oxicache_slab_evacuating_spans`.

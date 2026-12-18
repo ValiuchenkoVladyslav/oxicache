@@ -101,6 +101,11 @@ How a trace is replayed (`src/trace.rs`; the three formats are read by `src/form
   items each held and its RSS at the end, since the two count their limits differently
   (oxicache charges index and queue slots too, memcached only slab pages). The LRU line charges
   key + value bytes and nothing else, so it gets more out of the same budget than either server.
+- The server fits all the memory its entries hold into its limit (slab chunks free in size
+  classes, free heap around values over 64 KiB; `Cache::rebalance`, `docs/performance.md`
+  round 37), as memcached fits its slab pages. `lib` runs no background thread, so it charges
+  live entries only: on traces with many value sizes it holds more than the server at the same
+  size, and misses less.
 - Each line reports the miss ratio and the byte miss ratio of the measured GETs; `run` measures
   after a warm-up of the first fifth (`WARM`, `REQUESTS` override). The oxicache values are
   sized so that their MessagePack encoding, which is what the server stores, has the recorded
