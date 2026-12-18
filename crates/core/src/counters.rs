@@ -42,19 +42,12 @@ pub(crate) struct Counters {
     mask: usize,
 }
 
-/// Count `n` on a line no other thread writes.
+/// Add `n` to a count no other thread writes: a load and a store, without
+/// a locked add's full barrier. Zero leaves the line alone.
 #[inline(always)]
-fn add_owned(counter: &AtomicU64, n: u64) {
+pub(crate) fn add_unshared(count: &AtomicU64, n: u64) {
     if n > 0 {
-        counter.store(counter.load(Relaxed).wrapping_add(n), Relaxed);
-    }
-}
-
-/// Count `n` on a line other threads write too.
-#[inline(always)]
-fn add_shared(counter: &AtomicU64, n: u64) {
-    if n > 0 {
-        counter.fetch_add(n, Relaxed);
+        count.store(count.load(Relaxed).wrapping_add(n), Relaxed);
     }
 }
 
@@ -79,13 +72,15 @@ impl Counters {
         let i = guard.participant();
         if let Some(s) = self.owned.get(i) {
             for (c, n) in f(s) {
-                add_owned(c, n);
+                add_unshared(c, n);
             }
         } else {
             // SAFETY: `mask` is `shared.len() - 1`, a power of two less one.
             let s = unsafe { self.shared.get_unchecked(i & self.mask) };
             for (c, n) in f(s) {
-                add_shared(c, n);
+                if n > 0 {
+                    c.fetch_add(n, Relaxed);
+                }
             }
         }
     }
@@ -100,6 +95,7 @@ impl Counters {
         self.add(guard, |s| [(&s.del_hits, hits), (&s.del_misses, misses)]);
     }
 
+    /// Add every line's counts to `s`. Point-in-time, not a snapshot.
     pub fn add_to(&self, s: &mut Stats) {
         for t in self.owned.iter().chain(self.shared.iter()) {
             s.get_hits += t.get_hits.load(Relaxed);

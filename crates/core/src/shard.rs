@@ -54,6 +54,7 @@ use std::sync::atomic::{
 use crate::epoch::Guard;
 use parking_lot::Mutex;
 
+use super::counters::add_unshared;
 use super::slab;
 use super::table::{EntryRef, Index, Inserted, Writer, retire};
 
@@ -1477,21 +1478,12 @@ impl Shard {
     }
 
     /// What the last operation released, with its evictions and
-    /// expirations added to the stats on the way.
-    /// The stats are written here alone, under the mutex: a load and a
-    /// store add to them, without a locked add's full barrier.
+    /// expirations added to the stats on the way: only here, under the
+    /// mutex, so the adds need not be locked.
     #[inline]
     fn take(&self, q: &mut Queues) -> Retired {
-        if q.evicted > 0 {
-            let e = &self.stats.evictions;
-            e.store(e.load(Relaxed) + q.evicted, Relaxed);
-            q.evicted = 0;
-        }
-        if q.expired > 0 {
-            let e = &self.stats.expired;
-            e.store(e.load(Relaxed) + q.expired, Relaxed);
-            q.expired = 0;
-        }
+        add_unshared(&self.stats.evictions, std::mem::take(&mut q.evicted));
+        add_unshared(&self.stats.expired, std::mem::take(&mut q.expired));
         std::mem::take(&mut q.released)
     }
 

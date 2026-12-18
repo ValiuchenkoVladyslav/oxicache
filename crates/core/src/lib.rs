@@ -280,20 +280,10 @@ impl Cache {
         value: &[u8],
         ttl_ms: u64,
     ) -> std::result::Result<(), TooLarge> {
-        // `set_many` of one, without its scratch: a heap allocation per
-        // write for a list of one.
-        shard::check_fits(key, value.len(), self.per_shard)?;
+        // Not `set_many` of one: its scratch is a heap allocation per write.
         let guard = epoch::pin();
         let mut now = Now::new(self);
-        let (shard, hash) = self.locate(key);
-        shard.prefetch(hash, &guard);
-        let deadline = match ttl_ms {
-            0 => 0,
-            ttl => deadline(now.get(), ttl),
-        };
-        // Taking a chunk and copying the value in overlaps the bucket miss,
-        // which the insert would otherwise wait out on its own.
-        let entry = Entry::new(key, value, hash, deadline);
+        let (shard, entry) = self.prepare(key, value, ttl_ms, &mut now, &guard)?;
         let retired = shard.store(entry, || now.get(), &guard);
         collect(&guard, retired);
         Ok(())
@@ -342,17 +332,9 @@ impl Cache {
         let mut now = Now::new(self);
         let mut located: Vec<(&Shard, Entry)> = Vec::with_capacity(entries.size_hint().0);
         for (k, v, ttl) in entries {
-            shard::check_fits(k, v.len(), self.per_shard)?;
-            let (shard, hash) = self.locate(k);
-            shard.prefetch(hash, &guard);
-            let deadline = if ttl == 0 {
-                0
-            } else {
-                deadline(now.get(), ttl)
-            };
-            // Built while the bucket lines are on their way. A later item
-            // that does not fit drops the ones built so far, unstored.
-            located.push((shard, Entry::new(k, v, hash, deadline)));
+            // A later item that does not fit drops the entries built so
+            // far, unstored.
+            located.push(self.prepare(k, v, ttl, &mut now, &guard)?);
         }
         for (shard, e) in &located {
             shard.prefetch_entries(e.hash(), &guard);
@@ -365,9 +347,31 @@ impl Cache {
         Ok(())
     }
 
+    /// Check that `key` and `value` fit their shard, prefetch its bucket,
+    /// and build the entry: taking a chunk and copying the value in then
+    /// overlaps the bucket miss, which the insert would otherwise wait out.
+    #[inline(always)]
+    fn prepare(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        ttl_ms: u64,
+        now: &mut Now<'_>,
+        guard: &epoch::Guard,
+    ) -> std::result::Result<(&Shard, Entry), TooLarge> {
+        shard::check_fits(key, value.len(), self.per_shard)?;
+        let (shard, hash) = self.locate(key);
+        shard.prefetch(hash, guard);
+        let deadline = match ttl_ms {
+            0 => 0,
+            ttl => deadline(now.get(), ttl),
+        };
+        Ok((shard, Entry::new(key, value, hash, deadline)))
+    }
+
     #[inline]
     pub fn del(&self, key: &[u8]) -> bool {
-        // `del_many` of one, without its scratch.
+        // Not `del_many` of one: its scratch is a heap allocation per call.
         let guard = epoch::pin();
         let (shard, hash) = self.locate(key);
         let mut now = Now::new(self);

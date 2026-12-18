@@ -614,7 +614,7 @@ impl Index {
     #[inline]
     fn unlink(&self, t: &Table, b: usize, i: usize, w: u64, left: u64) -> Entry {
         t.bucket(b).slot(i).store(left, Release);
-        bump(&self.w.len, usize::MAX);
+        bump(&self.w.len, -1);
         // SAFETY: unlinked; caller retires or keeps the handle.
         unsafe { entry_from_word(w) }
     }
@@ -649,7 +649,7 @@ impl Index {
     /// Count a ghost that is leaving the table.
     #[inline]
     fn forget(&self, ghost: u64) {
-        bump(&self.w.ghosts[(note_of(ghost) & 1) as usize], usize::MAX);
+        bump(&self.w.ghosts[(note_of(ghost) & 1) as usize], -1);
     }
 
     /// A slot of `b` for a new word: an empty one, else the oldest ghost,
@@ -807,12 +807,12 @@ impl Drop for Index {
     }
 }
 
-/// Add `n` (wrapping, so `usize::MAX` takes one off) to a count only the
-/// shard's writer changes: a load and a store, not a locked add, which
-/// would be a full barrier inside the writer's critical section.
+/// Add `delta` to a count only the shard's writer changes: a load and a
+/// store, not a locked add, which would be a full barrier inside the
+/// writer's critical section.
 #[inline(always)]
-fn bump(count: &AtomicUsize, n: usize) {
-    count.store(count.load(Relaxed).wrapping_add(n), Relaxed);
+fn bump(count: &AtomicUsize, delta: isize) {
+    count.store(count.load(Relaxed).wrapping_add_signed(delta), Relaxed);
 }
 
 #[inline]
