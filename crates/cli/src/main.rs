@@ -4,7 +4,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
@@ -241,11 +241,6 @@ async fn bench(addr: SocketAddr, tls: Option<Tls>, token: &[u8], opts: BenchOpts
         seconds,
         ttl,
     } = opts;
-    let ops = Arc::new(AtomicU64::new(0));
-    let reqs = Arc::new(AtomicU64::new(0));
-    let hits = Arc::new(AtomicU64::new(0));
-    // Keys read: the hit ratio is of these, not of every op.
-    let gets = Arc::new(AtomicU64::new(0));
     let value = "x".repeat(value_size);
     // One contiguous buffer with a fixed stride: picking a key is index
     // arithmetic, not a pointer chase into a separate allocation per key.
@@ -259,20 +254,22 @@ async fn bench(addr: SocketAddr, tls: Option<Tls>, token: &[u8], opts: BenchOpts
         clients.push(connect(addr, tls.as_ref(), token).await?);
     }
     let start = Instant::now();
-    let deadline = start + Duration::from_secs(seconds);
+    // Set once, at the end: the loops read a line nobody writes until then,
+    // instead of each reading the clock per request.
+    let stop = Arc::new(AtomicBool::new(false));
+    tokio::spawn({
+        let stop = stop.clone();
+        async move {
+            tokio::time::sleep_until((start + Duration::from_secs(seconds)).into()).await;
+            stop.store(true, Relaxed);
+        }
+    });
 
     let mut tasks = Vec::new();
     for (c, client) in clients.into_iter().enumerate() {
         for p in 0..pipeline {
-            let (client, ops, reqs, hits, gets, value, keys) = (
-                client.clone(),
-                ops.clone(),
-                reqs.clone(),
-                hits.clone(),
-                gets.clone(),
-                value.clone(),
-                keys.clone(),
-            );
+            let (client, stop, value, keys) =
+                (client.clone(), stop.clone(), value.clone(), keys.clone());
             tasks.push(tokio::spawn(async move {
                 let mut rng = (c * 1_000_003 + p * 7919 + 1) as u64;
                 let mut next = move || {
@@ -288,7 +285,12 @@ async fn bench(addr: SocketAddr, tls: Option<Tls>, token: &[u8], opts: BenchOpts
                 let read_bytes = batch * (key_len + 8);
                 let mut ks: Vec<&[u8]> = Vec::with_capacity(batch);
                 let mut slots = Vec::with_capacity(batch);
-                while Instant::now() < deadline {
+                // Tallied per task and summed at the end: counters shared
+                // by every task would be lines the bench threads take turns
+                // writing, on every request. `gets` counts keys read: the
+                // hit ratio is of these, not of every op.
+                let (mut ops, mut reqs, mut hits, mut gets) = (0u64, 0u64, 0u64, 0u64);
+                while !stop.load(Relaxed) {
                     ks.clear();
                     for _ in 0..batch {
                         let i = next() as usize % keyspace * key_len;
@@ -305,7 +307,7 @@ async fn bench(addr: SocketAddr, tls: Option<Tls>, token: &[u8], opts: BenchOpts
                                 None => client.set(k, value.as_str()).await?,
                             }
                         } else if client.get::<Skip>(k).await?.is_some() {
-                            hits.fetch_add(1, Relaxed);
+                            hits += 1;
                         }
                     } else {
                         let mut b =
@@ -326,31 +328,27 @@ async fn bench(addr: SocketAddr, tls: Option<Tls>, token: &[u8], opts: BenchOpts
                             let out = client.batch(b).await?;
                             for &s in &slots {
                                 if out.get(s)?.is_some() {
-                                    hits.fetch_add(1, Relaxed);
+                                    hits += 1;
                                 }
                             }
                         }
                     }
                     if !write {
-                        gets.fetch_add(batch as u64, Relaxed);
+                        gets += batch as u64;
                     }
-                    ops.fetch_add(batch as u64, Relaxed);
-                    reqs.fetch_add(1, Relaxed);
+                    ops += batch as u64;
+                    reqs += 1;
                 }
-                Ok::<_, oxicache_client::Error>(())
+                Ok::<_, oxicache_client::Error>((ops, reqs, hits, gets))
             }));
         }
     }
+    let (mut ops, mut reqs, mut hits, mut gets) = (0, 0, 0, 0);
     for t in tasks {
-        t.await??;
+        let (o, r, h, g) = t.await??;
+        (ops, reqs, hits, gets) = (ops + o, reqs + r, hits + h, gets + g);
     }
     let secs = start.elapsed().as_secs_f64();
-    let (ops, reqs, hits, gets) = (
-        ops.load(Relaxed),
-        reqs.load(Relaxed),
-        hits.load(Relaxed),
-        gets.load(Relaxed),
-    );
     println!(
         "{conns} conns x {pipeline} pipeline, batch {batch}: {:.0} req/s, {:.0} ops/s, hit ratio {:.1}%",
         reqs as f64 / secs,

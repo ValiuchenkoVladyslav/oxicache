@@ -4,17 +4,23 @@
 //! a shard is a cache line every one of them writes: under a hot key all
 //! readers hit one shard and take turns owning its line, and with keys
 //! spread evenly the line a GET increments was usually last written by
-//! another thread. Each thread instead counts on a line of its own, chosen
-//! once per thread, and [`Cache::stats`](super::Cache::stats) adds the
-//! lines up. Threads beyond the stripe count share lines; the counts stay
-//! exact, since the adds are atomic.
+//! another thread. Each thread instead counts on a line of its own, and
+//! [`Cache::stats`](super::Cache::stats) adds the lines up.
+//!
+//! The line is picked by the caller's epoch participant
+//! ([`Guard::participant`]), which no other live thread shares. A line
+//! only its thread writes needs no locked add: a load and a store do. A
+//! locked add is a full barrier on x86, and one per lookup kept the misses
+//! of consecutive lookups from overlapping (docs/performance.md, round 34).
+//! Participants beyond the owned lines share the rest, with atomic adds,
+//! so the counts stay exact.
 
-use std::cell::Cell;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use super::Stats;
+use super::epoch::Guard;
 
-/// Most stripes a cache keeps: 128 bytes each.
+/// Most stripes of each kind a cache keeps: 128 bytes each.
 const MAX_STRIPES: usize = 1024;
 
 #[derive(Default)]
@@ -27,71 +33,71 @@ struct Stripe {
 }
 
 pub(crate) struct Counters {
-    stripes: Box<[Stripe]>,
+    /// One line per participant below its length, written by that
+    /// participant alone.
+    owned: Box<[Stripe]>,
+    /// Lines the participants past `owned` share, by their number under
+    /// `mask`.
+    shared: Box<[Stripe]>,
     mask: usize,
 }
 
-static NEXT_THREAD: AtomicUsize = AtomicUsize::new(0);
-
-thread_local! {
-    /// This thread's number, `usize::MAX` until it first counts.
-    static THREAD: Cell<usize> = const { Cell::new(usize::MAX) };
-}
-
-#[inline]
-fn thread_number() -> usize {
-    THREAD.with(|t| {
-        let n = t.get();
-        if n != usize::MAX {
-            return n;
-        }
-        let n = NEXT_THREAD.fetch_add(1, Relaxed) & (usize::MAX >> 1);
-        t.set(n);
-        n
-    })
-}
-
-/// Add `n` to `counter`; zero skips the line.
-#[inline]
-fn add_nonzero(counter: &AtomicU64, n: u64) {
+/// Add `n` to a count no other thread writes: a load and a store, without
+/// a locked add's full barrier. Zero leaves the line alone.
+#[inline(always)]
+pub(crate) fn add_unshared(count: &AtomicU64, n: u64) {
     if n > 0 {
-        counter.fetch_add(n, Relaxed);
+        count.store(count.load(Relaxed).wrapping_add(n), Relaxed);
     }
 }
 
 impl Counters {
-    /// Enough stripes for `threads` threads to count on lines of their own.
+    /// Lines for `threads` threads, with room for as many again that pin
+    /// for other reasons (a server's main thread, its crawler, threads that
+    /// came and went).
     pub fn new(threads: usize) -> Self {
         let n = threads.clamp(1, MAX_STRIPES).next_power_of_two();
         Self {
-            stripes: (0..n).map(|_| Stripe::default()).collect(),
+            owned: (0..(2 * n).min(MAX_STRIPES))
+                .map(|_| Stripe::default())
+                .collect(),
+            shared: (0..n).map(|_| Stripe::default()).collect(),
             mask: n - 1,
         }
     }
 
-    #[inline]
-    fn mine(&self) -> &Stripe {
-        // SAFETY: `mask = stripes.len() - 1` and the length is a power of two.
-        unsafe { self.stripes.get_unchecked(thread_number() & self.mask) }
+    /// Add to `guard`'s thread's line: `owned`, or one it shares.
+    #[inline(always)]
+    fn add(&self, guard: &Guard, f: impl Fn(&Stripe) -> [(&AtomicU64, u64); 2]) {
+        let i = guard.participant();
+        if let Some(s) = self.owned.get(i) {
+            for (c, n) in f(s) {
+                add_unshared(c, n);
+            }
+        } else {
+            // SAFETY: `mask` is `shared.len() - 1`, a power of two less one.
+            let s = unsafe { self.shared.get_unchecked(i & self.mask) };
+            for (c, n) in f(s) {
+                if n > 0 {
+                    c.fetch_add(n, Relaxed);
+                }
+            }
+        }
     }
 
     #[inline]
-    pub fn gets(&self, hits: u64, misses: u64) {
-        let s = self.mine();
-        add_nonzero(&s.get_hits, hits);
-        add_nonzero(&s.get_misses, misses);
+    pub fn gets(&self, guard: &Guard, hits: u64, misses: u64) {
+        self.add(guard, |s| [(&s.get_hits, hits), (&s.get_misses, misses)]);
     }
 
     #[inline]
-    pub fn dels(&self, hits: u64, misses: u64) {
-        let s = self.mine();
-        add_nonzero(&s.del_hits, hits);
-        add_nonzero(&s.del_misses, misses);
+    pub fn dels(&self, guard: &Guard, hits: u64, misses: u64) {
+        self.add(guard, |s| [(&s.del_hits, hits), (&s.del_misses, misses)]);
     }
 
-    /// Add every stripe's counts to `s`. Point-in-time, not a snapshot.
+    /// Add every line's counts to `s`. Point-in-time, not a snapshot.
     pub fn add_to(&self, s: &mut Stats) {
-        for t in &self.stripes {
+        for t in self.owned.iter().chain(self.shared.iter()) {
             s.get_hits += t.get_hits.load(Relaxed);
             s.get_misses += t.get_misses.load(Relaxed);
             s.del_hits += t.del_hits.load(Relaxed);
@@ -112,8 +118,9 @@ mod tests {
                 let c = c.clone();
                 std::thread::spawn(move || {
                     for _ in 0..1000 {
-                        c.gets(1, 2);
-                        c.dels(0, 1);
+                        let g = crate::epoch::pin();
+                        c.gets(&g, 1, 2);
+                        c.dels(&g, 0, 1);
                     }
                 })
             })

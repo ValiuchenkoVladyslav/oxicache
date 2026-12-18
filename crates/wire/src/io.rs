@@ -231,12 +231,35 @@ impl FrameWriter {
         }
     }
 
-    /// Free the coalescing buffer if nothing is queued; the next write
-    /// allocates a new one.
-    pub fn release(&mut self) {
-        if self.len == 0 {
-            self.pieces = Vec::new();
-            self.chunk = BytesMut::new();
+    /// Give up the coalescing buffer if nothing is queued, handing it to
+    /// the caller to pool (or drop, freeing it); the next write allocates a
+    /// new one unless one is [`adopt`](Self::adopt)ed first. `None` if
+    /// something is queued or no buffer was allocated.
+    pub fn release(&mut self) -> Option<BytesMut> {
+        if self.len != 0 || self.chunk.capacity() == 0 {
+            return None;
+        }
+        self.pieces = Vec::new();
+        // Nothing queued, so the chunk is empty.
+        Some(std::mem::take(&mut self.chunk))
+    }
+
+    /// Whether the coalescing buffer is unallocated and nothing is queued:
+    /// [`adopt`](Self::adopt) would be taken up.
+    #[inline]
+    pub fn wants_chunk(&self) -> bool {
+        self.len == 0 && self.chunk.capacity() == 0
+    }
+
+    /// Take `chunk`, one [`release`](Self::release) handed back (from this
+    /// writer or another), as the coalescing buffer, so that a caller who
+    /// pools them spares the next write an allocation. Dropped unless
+    /// [`wants_chunk`](Self::wants_chunk).
+    #[inline]
+    pub fn adopt(&mut self, mut chunk: BytesMut) {
+        if self.wants_chunk() {
+            chunk.clear();
+            self.chunk = chunk;
         }
     }
 
@@ -357,7 +380,12 @@ impl FrameWriter {
         self.len
     }
 
-    /// Write everything queued so far.
+    /// Write everything queued so far, and flush `w`: a writer that
+    /// buffers may have taken the last bytes without passing them on. A
+    /// TLS stream does that when the socket is full: it accepts the
+    /// plaintext, keeps the records it could not send, and sends them only
+    /// on its next write or flush, so without one a request's tail would
+    /// wait for the next request.
     #[cfg(feature = "tokio")]
     pub async fn flush<W: AsyncWrite + Unpin>(&mut self, w: &mut W) -> io::Result<()> {
         while !self.is_empty() {
@@ -377,7 +405,7 @@ impl FrameWriter {
             }
             self.advance(written);
         }
-        Ok(())
+        w.flush().await
     }
 
     /// Everything queued, in order, for a caller that does its own writes
@@ -521,6 +549,33 @@ mod tests {
         assert_eq!(got[2], (3, Bytes::new()));
     }
 
+    /// A released writer hands its buffer back, and another writer takes it
+    /// up in place of allocating one; one that has a buffer, or has
+    /// something queued, gives none and takes none.
+    #[test]
+    fn chunks_pass_between_writers() {
+        let mut a = FrameWriter::unallocated(256, INLINE_BODY);
+        assert!(a.release().is_none(), "nothing allocated yet");
+        a.header(1, 3);
+        a.put_slice(b"abc");
+        assert!(a.release().is_none(), "answers still queued");
+        let n = a.len();
+        a.advance(n);
+        let chunk = a.release().expect("an empty writer gives its chunk");
+        assert!(chunk.is_empty() && chunk.capacity() >= 256);
+        assert!(a.wants_chunk());
+        let ptr = chunk.as_ptr();
+
+        let mut b = FrameWriter::unallocated(256, INLINE_BODY);
+        assert!(b.wants_chunk());
+        b.adopt(chunk);
+        assert!(!b.wants_chunk());
+        b.header(2, 1);
+        b.put_slice(b"x");
+        assert_eq!(b.slices().next().unwrap().as_ptr(), ptr, "written in place");
+        assert_eq!(b.take(), [&encode_header(2, 1)[..], b"x"].concat());
+    }
+
     #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn writer_reuses_its_buffer() {
@@ -656,6 +711,18 @@ mod tests {
         w.abort(m);
         assert!(w.is_empty());
         assert!(w.take().is_empty());
+    }
+
+    /// What a buffering writer took is passed on before `flush` returns,
+    /// as a TLS stream's records must be (see `flush`).
+    #[cfg(feature = "tokio")]
+    #[tokio::test]
+    async fn flush_flushes_a_buffering_writer() {
+        let mut w = FrameWriter::new();
+        w.frame(1, Bytes::from_static(b"x"));
+        let mut out = tokio::io::BufWriter::new(Vec::new());
+        w.flush(&mut out).await.unwrap();
+        assert_eq!(out.get_ref()[..], [&encode_header(1, 1)[..], b"x"].concat());
     }
 
     #[cfg(feature = "tokio")]

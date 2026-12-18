@@ -1431,11 +1431,11 @@ mod tests {
     #[tokio::test]
     async fn large_values_are_received_straight_where_they_go() {
         let cache = Arc::new(Cache::for_tests(8 << 20, 1));
-        let s = serve(&cache, opts());
+        let opts = opts();
+        let workers = opts.workers.clone();
+        let s = serve(&cache, opts);
         let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
         auth(&mut c).await;
-        let before = crate::worker::DIRECT_RECEIVED.load(Ordering::Relaxed);
-        let filled = crate::worker::VALUES_FILLED.load(Ordering::Relaxed);
         let a: Vec<u8> = (0..3u32 << 20).map(|i| (i % 253) as u8).collect();
         let b = vec![9u8; 1 << 20];
         let x: Vec<u8> = (0..200u32 << 10).map(|i| (i % 241) as u8).collect();
@@ -1488,9 +1488,9 @@ mod tests {
         r.read_exact(&mut got).await.unwrap();
         assert!(got == want, "answers differ");
         drop(writer.await.unwrap());
-        let direct = crate::worker::DIRECT_RECEIVED.load(Ordering::Relaxed) - before;
+        let direct = workers.probe().direct_received.load(Ordering::Relaxed);
         assert!(direct >= 3 << 20, "only {direct} bytes received directly");
-        let filled = crate::worker::VALUES_FILLED.load(Ordering::Relaxed) - filled;
+        let filled = workers.probe().values_filled.load(Ordering::Relaxed);
         assert!(filled >= 3, "only {filled} values received where they go");
         assert!(cache.get(b"z").is_none());
         assert!(
@@ -1870,6 +1870,9 @@ mod tests {
             .await
             .unwrap();
         c.write_all(b"t").await.unwrap();
+        // A TLS stream may keep the last records of a write until it is
+        // flushed (see `FrameWriter::flush`).
+        c.flush().await.unwrap();
         let mut hdr = [0u8; wire::HEADER_LEN];
         c.read_exact(&mut hdr).await.unwrap();
         assert_eq!(wire::decode_header(&hdr).0, Status::Ok as u8);
@@ -1877,6 +1880,7 @@ mod tests {
             .await
             .unwrap();
         c.write_all(b"k").await.unwrap();
+        c.flush().await.unwrap();
         c.read_exact(&mut hdr).await.unwrap();
         assert_eq!(wire::decode_header(&hdr), (Status::NotFound as u8, 0));
         // Pipelined, and a value larger than a TLS record, both ways.
@@ -1889,6 +1893,7 @@ mod tests {
             req.extend_from_slice(b"big");
         }
         c.write_all(&req).await.unwrap();
+        c.flush().await.unwrap();
         c.read_exact(&mut hdr).await.unwrap();
         assert_eq!(wire::decode_header(&hdr), (Status::Ok as u8, 0));
         for _ in 0..3 {
@@ -1959,6 +1964,7 @@ mod tests {
                 .await
                 .unwrap();
             c.write_all(b"t").await.unwrap();
+            c.flush().await.unwrap();
             let mut hdr = [0u8; wire::HEADER_LEN];
             tokio::time::timeout(Duration::from_secs(2), c.read_exact(&mut hdr))
                 .await
@@ -1976,6 +1982,7 @@ mod tests {
     async fn a_large_tls_answer_is_encrypted_in_parts() {
         let cache = Arc::new(Cache::for_tests(64 << 20, 1));
         let opts = opts().tls(Some(crate::tls::testing::server()));
+        let workers = opts.workers.clone();
         let s = serve(&cache, opts);
         let (connector, name) = crate::tls::testing::client();
         let tcp = TcpStream::connect(s.local_addr()).await.unwrap();
@@ -1991,6 +1998,9 @@ mod tests {
             req.push(b'k');
         }
         c.write_all(&req).await.unwrap();
+        // Without it, the request's last records can stay in the client's
+        // TLS stream when the socket is full, and the server waits for them.
+        c.flush().await.unwrap();
         let mut hdr = [0u8; wire::HEADER_LEN];
         for _ in 0..2 {
             c.read_exact(&mut hdr).await.unwrap();
@@ -2003,7 +2013,7 @@ mod tests {
             c.read_exact(&mut body).await.unwrap();
             assert!(body == big);
         }
-        let peak = crate::worker::TLS_OUT_PEAK.load(Ordering::Relaxed);
+        let peak = workers.probe().tls_out_peak.load(Ordering::Relaxed);
         assert!(peak <= 64 << 10, "ciphertext buffer grew to {peak} bytes");
     }
 

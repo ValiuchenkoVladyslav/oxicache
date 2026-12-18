@@ -54,6 +54,7 @@ use std::sync::atomic::{
 use crate::epoch::Guard;
 use parking_lot::Mutex;
 
+use super::counters::add_unshared;
 use super::slab;
 use super::table::{EntryRef, Index, Inserted, Writer, retire};
 
@@ -1283,11 +1284,8 @@ impl Shard {
         self.has_ttl.load(Relaxed)
     }
 
-    /// Insert or replace, with `deadline` (0 for none). `now` is read only
-    /// if this entry or the shard has a deadline. Returns what was retired
-    /// (replaced, evicted or expired) under `guard`. Callers should run
-    /// [`check_fits`] first: an oversized entry is stored anyway and evicts
-    /// everything else.
+    /// [`store`](Self::store) of a new entry for `key` and `value`.
+    #[cfg(test)]
     pub fn set(
         &self,
         key: &[u8],
@@ -1300,8 +1298,11 @@ impl Shard {
         self.store(Entry::new(key, value, hash, deadline), now, guard)
     }
 
-    /// [`set`](Self::set) for an entry built already, with its hash and
-    /// deadline.
+    /// Insert or replace `entry`, built already with its hash and deadline
+    /// (0 for none). `now` is read only if this entry or the shard has a
+    /// deadline. Returns what was retired (replaced, evicted or expired)
+    /// under `guard`. Callers should run [`check_fits`] first: an oversized
+    /// entry is stored anyway and evicts everything else.
     pub fn store(&self, entry: Entry, now: impl FnOnce() -> u64, guard: &Guard) -> Retired {
         let (hash, deadline) = (entry.hash(), entry.deadline());
         let cost = entry.cost();
@@ -1477,17 +1478,12 @@ impl Shard {
     }
 
     /// What the last operation released, with its evictions and
-    /// expirations added to the stats on the way.
+    /// expirations added to the stats on the way: only here, under the
+    /// mutex, so the adds need not be locked.
     #[inline]
     fn take(&self, q: &mut Queues) -> Retired {
-        if q.evicted > 0 {
-            self.stats.evictions.fetch_add(q.evicted, Relaxed);
-            q.evicted = 0;
-        }
-        if q.expired > 0 {
-            self.stats.expired.fetch_add(q.expired, Relaxed);
-            q.expired = 0;
-        }
+        add_unshared(&self.stats.evictions, std::mem::take(&mut q.evicted));
+        add_unshared(&self.stats.expired, std::mem::take(&mut q.expired));
         std::mem::take(&mut q.released)
     }
 

@@ -56,9 +56,10 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
+use bytes::BytesMut;
 use io_uring::{cqueue, opcode, squeue, types};
 use oxicache_core::epoch::{self, Guard};
-use oxicache_wire::io::MAX_IOV;
+use oxicache_wire::io::{BUF, MAX_IOV};
 use tracing::debug;
 
 use crate::tcp::{Acceptor, Permit};
@@ -108,16 +109,41 @@ const TLS_CHUNK: usize = TLS_BUF - (1 << 10);
 /// Capacity a worker keeps pooled for the next sends, in bytes: enough for
 /// a few large parts, or many small answers, in flight at once.
 const TLS_POOL: usize = 256 << 10;
-/// Bytes received straight into connections' input buffers or values,
-/// for the tests.
+/// Answer buffers (`FrameWriter` chunks) a worker keeps for its
+/// connections' next answers, in bytes. A connection gives its buffer back
+/// once its answers are out, so an idle one holds none; pooling them saves
+/// a 16 KiB allocation and free per send.
+const OUT_POOL: usize = 256 << 10;
+/// What the tests read of how their server's workers served, kept per
+/// set of workers: tests run at once, each with a server of its own, and
+/// counts shared by all of them would mix theirs together.
 #[cfg(test)]
-pub(crate) static DIRECT_RECEIVED: AtomicUsize = AtomicUsize::new(0);
-/// Requests served from a [`Vacant`] (see [`Session::vacant`]).
+#[derive(Default)]
+pub(crate) struct Probe {
+    /// Bytes received straight into connections' input buffers or values.
+    pub(crate) direct_received: AtomicUsize,
+    /// Requests served from a [`Vacant`] (see [`Session::vacant`]).
+    pub(crate) values_filled: AtomicUsize,
+    /// The largest ciphertext buffer a connection has held.
+    pub(crate) tls_out_peak: AtomicUsize,
+}
+
 #[cfg(test)]
-pub(crate) static VALUES_FILLED: AtomicUsize = AtomicUsize::new(0);
-/// The largest ciphertext buffer any connection has held, for the tests.
+thread_local! {
+    /// The probe of the workers this thread is one of, if any.
+    static PROBE: std::cell::RefCell<Option<Arc<Probe>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Count something on this worker thread's probe; nothing on any other
+/// thread (a session driven by a unit test).
 #[cfg(test)]
-pub(crate) static TLS_OUT_PEAK: AtomicUsize = AtomicUsize::new(0);
+pub(crate) fn probe(f: impl FnOnce(&Probe)) {
+    PROBE.with_borrow(|p| {
+        if let Some(p) = p {
+            f(p);
+        }
+    });
+}
 /// Timer heap entries kept past two per live connection before the heap
 /// is rebuilt; small in tests, so they rebuild it often.
 const TIMER_SLACK: usize = if cfg!(test) { 0 } else { 1024 };
@@ -240,6 +266,8 @@ struct Pool {
 struct Peers {
     mailboxes: Box<[Arc<Mailbox>]>,
     next: AtomicUsize,
+    #[cfg(test)]
+    probe: Arc<Probe>,
 }
 
 impl Workers {
@@ -259,20 +287,26 @@ impl Workers {
                 .map(|_| Arc::new(Mailbox::new().expect("create an eventfd")))
                 .collect(),
             next: AtomicUsize::new(0),
+            #[cfg(test)]
+            probe: Arc::default(),
         });
         let (tx, rx) = mpsc::channel();
         for i in 0..threads {
             let (peers, tx) = (peers.clone(), tx.clone());
             std::thread::Builder::new()
                 .name(format!("oxicache-io-{i}"))
-                .spawn(move || match Worker::new(i, peers, recv_buf) {
-                    Ok(mut w) => {
-                        let _ = tx.send(Ok(()));
-                        drop(tx);
-                        w.run();
-                    }
-                    Err(e) => {
-                        let _ = tx.send(Err(e));
+                .spawn(move || {
+                    #[cfg(test)]
+                    PROBE.set(Some(peers.probe.clone()));
+                    match Worker::new(i, peers, recv_buf) {
+                        Ok(mut w) => {
+                            let _ = tx.send(Ok(()));
+                            drop(tx);
+                            w.run();
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Err(e));
+                        }
                     }
                 })
                 .expect("spawn a worker thread");
@@ -283,6 +317,12 @@ impl Workers {
             .find_map(Result::err)
             .map(|e| (e.kind(), format!("setting up io_uring: {e}")));
         Self(Arc::new(Pool { peers, error }))
+    }
+
+    /// How these workers have served, for the tests.
+    #[cfg(test)]
+    pub(crate) fn probe(&self) -> &Probe {
+        &self.0.peers.probe
     }
 
     /// Whether every worker is running.
@@ -519,6 +559,10 @@ struct Worker {
     /// total capacity.
     tls_pool: Vec<Vec<u8>>,
     tls_pooled: usize,
+    /// Answer buffers no connection is using (see [`OUT_POOL`]), and their
+    /// total capacity.
+    out_pool: Vec<BytesMut>,
+    out_pooled: usize,
     /// A receive found the ring empty in this batch of completions.
     starved: bool,
     /// When the buffer ring is next trimmed; `None` while there is
@@ -546,6 +590,8 @@ impl Worker {
             dirty: Vec::new(),
             tls_pool: Vec::new(),
             tls_pooled: 0,
+            out_pool: Vec::new(),
+            out_pooled: 0,
             starved: false,
             trim_at: None,
         })
@@ -855,7 +901,10 @@ impl Worker {
                     }
                 }
                 #[cfg(test)]
-                DIRECT_RECEIVED.fetch_add(n as usize, Ordering::Relaxed);
+                self.peers
+                    .probe
+                    .direct_received
+                    .fetch_add(n as usize, Ordering::Relaxed);
                 if c.state == State::Open {
                     c.io.serve_kept(guard);
                 }
@@ -932,6 +981,7 @@ impl Worker {
             }
             State::Notify | State::Dead => return,
         }
+        self.lend_out(c);
         let Some(tls) = &mut c.tls else {
             return c.io.feed(data, guard);
         };
@@ -1015,7 +1065,6 @@ impl Worker {
                 return;
             }
         }
-        c.io.out.release();
         self.drive(c, guard);
     }
 
@@ -1031,6 +1080,9 @@ impl Worker {
                 State::Linger { .. } if c.eof => self.close(c),
                 State::Linger { .. } | State::Dead => {}
             }
+        }
+        if !c.sending {
+            self.reclaim_out(c);
         }
         if c.state == State::Dead {
             return;
@@ -1084,6 +1136,7 @@ impl Worker {
         debug_assert!(!(c.io.hold && c.io.filling));
         if c.io.hold {
             c.io.hold = false;
+            self.lend_out(c);
             c.io.serve_kept(guard);
         }
         if self.send(c) {
@@ -1167,6 +1220,31 @@ impl Worker {
         if cap > 0 && cap <= TLS_BUF && self.tls_pooled + cap <= TLS_POOL {
             self.tls_pooled += cap;
             self.tls_pool.push(buf);
+        }
+    }
+
+    /// Give `c` a pooled answer buffer, if it has none, before it is served.
+    #[inline]
+    fn lend_out(&mut self, c: &mut Conn) {
+        if c.io.out.wants_chunk()
+            && let Some(b) = self.out_pool.pop()
+        {
+            self.out_pooled -= b.capacity();
+            c.io.out.adopt(b);
+        }
+    }
+
+    /// Take back `c`'s answer buffer once nothing is queued in it, into the
+    /// pool if it has room (and the buffer is no larger than a writer grows
+    /// one), else freeing it.
+    #[inline]
+    fn reclaim_out(&mut self, c: &mut Conn) {
+        if let Some(b) = c.io.out.release() {
+            let cap = b.capacity();
+            if cap <= BUF && self.out_pooled + cap <= OUT_POOL {
+                self.out_pooled += cap;
+                self.out_pool.push(b);
+            }
         }
     }
 

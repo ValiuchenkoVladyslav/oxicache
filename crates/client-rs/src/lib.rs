@@ -125,13 +125,72 @@ const BACKOFF_MIN: Duration = Duration::from_millis(100);
 /// Every failed attempt doubles the wait, up to this.
 const BACKOFF_MAX: Duration = Duration::from_secs(5);
 
-/// A response as the reader hands it over: `Ok` and `NotFound` with their
-/// body, any other status already turned into the error it means.
-type Answer = oneshot::Sender<Result<(Status, Bytes)>>;
+/// What a caller waits for: the response as the reader hands it over (`Ok`
+/// and `NotFound` with their body, any other status already turned into the
+/// error it means), or the body of a request the writer gave up on unsent.
+enum Answered {
+    Reply(Result<(Status, Bytes)>),
+    Unsent(Body),
+}
+type Answer = oneshot::Sender<Answered>;
 
-/// A request the connection lost before writing it.
-struct Unsent;
-type Request = (Op, Bytes, Answer);
+/// A request the connection lost before writing it, with its body if it
+/// came back (it does unless the writer died outright).
+struct Unsent(Option<Body>);
+type Request = (Op, Body, Answer);
+
+thread_local! {
+    /// Where [`Client::set`] serialises a body before copying it out.
+    static SCRATCH: std::cell::RefCell<BytesMut> = std::cell::RefCell::new(BytesMut::new());
+}
+
+/// The most of [`SCRATCH`] a thread keeps between bodies.
+const SCRATCH_KEPT: usize = 64 << 10;
+
+/// Bodies up to this long ride inline in the request: a key, mostly. A
+/// request is then 64 bytes in the writer's queue.
+const INLINE: usize = 46;
+
+/// A request body on its way to the writer: a short one (a GET's or a DEL's
+/// key) inline, so sending it allocates nothing and keeping a copy for a
+/// retry is a copy of the request; anything longer shared.
+#[derive(Clone)]
+enum Body {
+    Inline { len: u8, buf: [u8; INLINE] },
+    Shared(Bytes),
+}
+
+impl Body {
+    fn copy(b: &[u8]) -> Self {
+        if b.len() <= INLINE {
+            let mut buf = [0; INLINE];
+            buf[..b.len()].copy_from_slice(b);
+            Self::Inline {
+                len: b.len() as u8,
+                buf,
+            }
+        } else {
+            Self::Shared(Bytes::copy_from_slice(b))
+        }
+    }
+}
+
+impl std::ops::Deref for Body {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Inline { len, buf } => &buf[..*len as usize],
+            Self::Shared(b) => b,
+        }
+    }
+}
+
+impl From<Bytes> for Body {
+    fn from(b: Bytes) -> Self {
+        Self::Shared(b)
+    }
+}
 
 /// How to speak TLS to the server: what its certificate must chain to
 /// and the name (DNS or IP) it must be issued for. Build one with
@@ -313,7 +372,7 @@ impl Conn {
         let conn = Self::connect(addr, tls, keepalive)
             .await
             .map_err(Failed::of)?;
-        match conn.send(Op::Auth, token.clone()).await {
+        match conn.send(Op::Auth, token.clone().into()).await {
             Ok(_) => Ok(conn),
             // Hung up during AUTH: the reader knows whether the server
             // was speaking another protocol, which is as final as a refused
@@ -378,7 +437,7 @@ impl Conn {
 
     /// Queue one request and wait for its reply. `Closed` means this
     /// connection is gone, nothing else does.
-    async fn send(&self, op: Op, body: Bytes) -> Result<(Status, Bytes)> {
+    async fn send(&self, op: Op, body: Body) -> Result<(Status, Bytes)> {
         self.try_send(op, body).await.unwrap_or(Err(Error::Closed))
     }
 
@@ -388,14 +447,21 @@ impl Conn {
     async fn try_send(
         &self,
         op: Op,
-        body: Bytes,
+        body: Body,
     ) -> std::result::Result<Result<(Status, Bytes)>, Unsent> {
         let (reply, rx) = oneshot::channel();
-        self.tx.send((op, body, reply)).await.map_err(|_| Unsent)?;
+        if let Err(e) = self.tx.send((op, body, reply)).await {
+            return Err(Unsent(Some(e.0.1)));
+        }
         // The reader answers every request handed to the socket, `Closed`
-        // if the connection went first; a reply dropped unanswered was still
-        // queued in the writer.
-        rx.await.map_err(|_| Unsent)
+        // if the connection went first; the writer hands back the ones it
+        // still held when it stopped, and a reply dropped unanswered was
+        // still queued in a writer that died.
+        match rx.await {
+            Ok(Answered::Reply(res)) => Ok(res),
+            Ok(Answered::Unsent(body)) => Err(Unsent(Some(body))),
+            Err(_) => Err(Unsent(None)),
+        }
     }
 
     /// Why this connection ended, if it has; `None` while it is live.
@@ -638,43 +704,40 @@ impl Client {
     /// One request, re-issued once if its connection is lost and it was
     /// never written or is a read. A write or delete that may have reached
     /// the server is not repeated, so its answer is never one its own first
-    /// copy caused. `body` is a refcounted `Bytes`, so keeping it is free.
-    async fn call(&self, op: Op, body: Bytes) -> Result<(Status, Bytes)> {
+    /// copy caused. Only a read keeps a copy of its body for that (a key,
+    /// inline); an unsent request's body comes back from the connection.
+    async fn call(&self, op: Op, body: impl Into<Body>) -> Result<(Status, Bytes)> {
+        let body = body.into();
         if body.len() > MAX_FRAME {
             return Err(Error::RequestTooLarge(body.len()));
         }
         let inner = &self.inner;
-        let mut conn = match inner.current()? {
+        let conn = match inner.current()? {
             Some(conn) => conn,
             None => inner.recover(None).await?,
         };
-        let mut retried = false;
-        loop {
-            let (res, repeatable) = match conn.try_send(op, body.clone()).await {
-                Ok(res) => (res, matches!(op, Op::Get | Op::Ping)),
-                Err(Unsent) => (Err(Error::Closed), true),
-            };
-            match res {
-                Err(Error::Closed) if repeatable && !retried => {
-                    conn = inner.recover(Some(&conn)).await?;
-                    retried = true;
-                }
-                res => return res,
-            }
-        }
+        let read = matches!(op, Op::Get | Op::Ping).then(|| body.clone());
+        let again = match conn.try_send(op, body).await {
+            Ok(Err(Error::Closed)) => read,
+            Ok(res) => return res,
+            Err(Unsent(again)) => again,
+        };
+        let Some(body) = again else {
+            return Err(Error::Closed);
+        };
+        // The last attempt: `send` answers an unsent request with `Closed`.
+        inner.recover(Some(&conn)).await?.send(op, body).await
     }
 
     /// Round-trip an empty request; resolves once the server has answered.
     pub async fn ping(&self) -> Result<()> {
-        self.call(Op::Ping, Bytes::new()).await?;
+        self.call(Op::Ping, Body::copy(&[])).await?;
         Ok(())
     }
 
     /// The value under `key` decoded as `V`, `None` if there is none.
     pub async fn get<V: DeserializeOwned>(&self, key: impl AsRef<[u8]>) -> Result<Option<V>> {
-        let (status, body) = self
-            .call(Op::Get, Bytes::copy_from_slice(key.as_ref()))
-            .await?;
+        let (status, body) = self.call(Op::Get, Body::copy(key.as_ref())).await?;
         Option::<V>::reply(status, body)
     }
 
@@ -696,30 +759,38 @@ impl Client {
         self.store(key.as_ref(), Some(ttl_ms(ttl)), value).await
     }
 
-    /// A SET, or with `ttl_ms` a SETEX. The value is serialised straight
-    /// into the request body; no intermediate buffer.
+    /// A SET, or with `ttl_ms` a SETEX. The value is serialised into a
+    /// buffer the thread reuses, then the body is one copy of exactly its
+    /// size: serialised straight into a body, it would start at the key's
+    /// size and be reallocated as the value grew.
     async fn store<V: Serialize>(&self, key: &[u8], ttl_ms: Option<u64>, value: V) -> Result<()> {
-        let mut body = BytesMut::with_capacity(wire::set_ex_size(key, &[]));
-        let op = match ttl_ms {
-            Some(ttl) => {
-                wire::put_set_ex_key(&mut body, key, ttl);
-                Op::SetEx
+        let (op, body) = SCRATCH.with_borrow_mut(|buf| -> Result<_> {
+            buf.clear();
+            let op = match ttl_ms {
+                Some(ttl) => {
+                    wire::put_set_ex_key(buf, key, ttl);
+                    Op::SetEx
+                }
+                None => {
+                    wire::put_set_key(buf, key);
+                    Op::Set
+                }
+            };
+            let encoded = rmp_serde::encode::write_named(&mut (&mut *buf).writer(), &value);
+            let body = Bytes::copy_from_slice(buf);
+            if buf.capacity() > SCRATCH_KEPT {
+                *buf = BytesMut::new();
             }
-            None => {
-                wire::put_set_key(&mut body, key);
-                Op::Set
-            }
-        };
-        rmp_serde::encode::write_named(&mut (&mut body).writer(), &value)?;
-        self.call(op, body.freeze()).await?;
+            encoded?;
+            Ok((op, body))
+        })?;
+        self.call(op, body).await?;
         Ok(())
     }
 
     /// Remove `key`; whether there was anything to remove.
     pub async fn del(&self, key: impl AsRef<[u8]>) -> Result<bool> {
-        let (status, body) = self
-            .call(Op::Del, Bytes::copy_from_slice(key.as_ref()))
-            .await?;
+        let (status, body) = self.call(Op::Del, Body::copy(key.as_ref())).await?;
         bool::reply(status, body)
     }
 
@@ -948,12 +1019,31 @@ impl Reply for bool {
 }
 
 /// A flush this small waits one scheduler turn for more requests to
-/// coalesce (see `write_loop`); a larger one goes out at once.
+/// coalesce (see `write_requests`); a larger one goes out at once.
 const YIELD_BELOW: usize = BUF / 4;
 
+/// Writes requests as they come, handing each one's reply to the reader in
+/// the same order. When it stops, the requests still queued go back to
+/// their callers unsent, bodies and all, so a caller can re-issue one
+/// without keeping a copy.
 async fn write_loop<W: AsyncWrite + Unpin>(
-    mut w: W,
+    w: W,
     mut rx: mpsc::Receiver<Request>,
+    pending: mpsc::UnboundedSender<Answer>,
+    keepalive: Duration,
+    stop: oneshot::Receiver<()>,
+    lost: Arc<OnceLock<Lost>>,
+) {
+    write_requests(w, &mut rx, pending, keepalive, stop, lost).await;
+    rx.close();
+    while let Ok((_, body, reply)) = rx.try_recv() {
+        let _ = reply.send(Answered::Unsent(body));
+    }
+}
+
+async fn write_requests<W: AsyncWrite + Unpin>(
+    mut w: W,
+    rx: &mut mpsc::Receiver<Request>,
     pending: mpsc::UnboundedSender<Answer>,
     keepalive: Duration,
     mut stop: oneshot::Receiver<()>,
@@ -979,11 +1069,18 @@ async fn write_loop<W: AsyncWrite + Unpin>(
                 let (mut yielded, mut queued) = (false, 0);
                 loop {
                     let (op, body, reply) = msg;
-                    if pending.send(reply).is_err() {
+                    if let Err(e) = pending.send(reply) {
+                        let _ = e.0.send(Answered::Unsent(body));
                         return;
                     }
                     queued += body.len();
-                    out.frame(op as u8, body);
+                    match body {
+                        Body::Inline { len, buf } => {
+                            out.header(op as u8, len as usize);
+                            out.put_slice(&buf[..len as usize]);
+                        }
+                        Body::Shared(body) => out.frame(op as u8, body),
+                    }
                     match rx.try_recv() {
                         Ok(next) => msg = next,
                         // Callers woken by the last reply batch are about
@@ -1054,11 +1151,11 @@ async fn read_loop<R: AsyncRead + Unpin>(
                         Some(status @ (Status::Ok | Status::NotFound)) => Ok((status, body)),
                         Some(status) => Err(refused(status, body)),
                         None => {
-                            let _ = reply.send(Err(Error::InvalidStatus(status)));
+                            let _ = reply.send(Answered::Reply(Err(Error::InvalidStatus(status))));
                             break Some(Lost::Fatal(Fatal::InvalidStatus(status)));
                         }
                     };
-                    let _ = reply.send(res);
+                    let _ = reply.send(Answered::Reply(res));
                 }
                 Ok(None) => break None,
                 Err(wire::io::FrameTooLarge(n)) => {
@@ -1067,7 +1164,7 @@ async fn read_loop<R: AsyncRead + Unpin>(
                     // fault is the client's limit, not the protocol, so the
                     // next call may reconnect.
                     if let Ok(reply) = pending.try_recv() {
-                        let _ = reply.send(Err(Error::ResponseTooLarge(n)));
+                        let _ = reply.send(Answered::Reply(Err(Error::ResponseTooLarge(n))));
                     }
                     break Some(Lost::Transient);
                 }
@@ -1092,6 +1189,53 @@ async fn read_loop<R: AsyncRead + Unpin>(
     // nothing more: what it still holds is dropped unwritten.
     pending.close();
     while let Ok(reply) = pending.try_recv() {
-        let _ = reply.send(Err(Error::Closed));
+        let _ = reply.send(Answered::Reply(Err(Error::Closed)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A writer that stops hands every request it has not written back to
+    /// its caller with the body, which is what lets a write that never
+    /// reached the socket be re-issued without keeping a copy.
+    #[tokio::test]
+    async fn a_stopped_writer_hands_back_its_requests() {
+        let (tx, rx) = mpsc::channel::<Request>(8);
+        // The reader is gone: the writer stops at the first request.
+        let (pending, _) = mpsc::unbounded_channel::<Answer>();
+        let (_stop_tx, stop) = oneshot::channel();
+        let mut replies = Vec::new();
+        for body in [Body::copy(b"key"), Body::from(Bytes::from(vec![7; 100]))] {
+            let (reply, rx) = oneshot::channel();
+            tx.send((Op::Set, body, reply)).await.unwrap();
+            replies.push(rx);
+        }
+        let lost = Arc::new(OnceLock::new());
+        write_loop(
+            tokio::io::sink(),
+            rx,
+            pending,
+            Duration::from_secs(60),
+            stop,
+            lost,
+        )
+        .await;
+        let mut back = Vec::new();
+        for r in replies {
+            match r.await.unwrap() {
+                Answered::Unsent(body) => back.push(body.to_vec()),
+                Answered::Reply(_) => panic!("answered without being written"),
+            }
+        }
+        assert_eq!(back, [b"key".to_vec(), vec![7; 100]]);
+        // And a request sent after it stopped comes back from the channel.
+        let (reply, _rx) = oneshot::channel();
+        assert!(
+            tx.send((Op::Set, Body::copy(b"late"), reply))
+                .await
+                .is_err()
+        );
     }
 }

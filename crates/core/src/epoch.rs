@@ -36,7 +36,7 @@ use std::cell::{Cell, UnsafeCell};
 use std::collections::VecDeque;
 use std::mem::{self, MaybeUninit};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering::*, fence};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering::*, fence};
 
 use parking_lot::Mutex;
 
@@ -66,6 +66,9 @@ const BAG_CAP: usize = 512;
 /// them while it reads.
 const UNPIN_COLLECT: u32 = 64;
 
+/// Slots ever made: the next one's [`Slot::index`].
+static SLOT_COUNT: AtomicUsize = AtomicUsize::new(0);
+
 /// One thread's pin, read by every flush.
 #[repr(align(128))]
 struct Slot {
@@ -75,6 +78,10 @@ struct Slot {
     in_use: AtomicBool,
     /// Set before the slot is published and never changed after.
     next: AtomicPtr<Slot>,
+    /// The slot's number, counting from 0 in the order slots were made.
+    /// Slots are reused, so the numbers in use stay below the most threads
+    /// ever alive at once.
+    index: usize,
 }
 
 impl Slot {
@@ -97,6 +104,7 @@ impl Slot {
             epoch: AtomicU64::new(0),
             in_use: AtomicBool::new(true),
             next: AtomicPtr::new(ptr::null_mut()),
+            index: SLOT_COUNT.fetch_add(1, Relaxed),
         }));
         let mut head = SLOTS.load(Relaxed);
         loop {
@@ -462,6 +470,17 @@ impl Guard {
         push_shared([Bag::seal_now(vec![Deferred::new(value)])]);
     }
 
+    /// A number that no guard on another thread has while this one lives:
+    /// the participant's slot, which its thread holds until it exits. The
+    /// numbers are dense, below the most threads ever pinned at once, so
+    /// they can index per-thread data. A thread that takes over a slot sees
+    /// everything its last holder wrote before exiting (the slot is
+    /// released and taken with release and acquire).
+    #[inline]
+    pub(crate) fn participant(&self) -> usize {
+        self.local().slot.index
+    }
+
     /// Hand what this thread retired to the collector: free what is old
     /// enough, and try to move the epoch on so the rest will be.
     #[inline]
@@ -492,6 +511,30 @@ mod tests {
         fn drop(&mut self) {
             self.0.fetch_add(1, Relaxed);
         }
+    }
+
+    /// Threads alive at once never share a participant number, and a
+    /// thread keeps its number across pins.
+    #[test]
+    fn live_threads_have_distinct_participants() {
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let hs: Vec<_> = (0..8)
+            .map(|_| {
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let n = pin().participant();
+                    // All eight hold their slots here at once.
+                    barrier.wait();
+                    assert_eq!(pin().participant(), n);
+                    barrier.wait();
+                    n
+                })
+            })
+            .collect();
+        let mut seen: Vec<usize> = hs.into_iter().map(|h| h.join().unwrap()).collect();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), 8);
     }
 
     #[test]
