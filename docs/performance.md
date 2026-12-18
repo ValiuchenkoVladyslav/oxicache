@@ -2620,3 +2620,119 @@ among them, whose clock offset costs an atomic load per clock read. The binary b
 `-p oxicache-server` was byte-identical to the commit it came from, and that one measured
 lower than the old build in every pair. Benchmark binaries are built with
 `cargo build --release -p <crate>`.
+
+## Round 35: Meta's and Wikimedia's production traces (2026-12-18)
+
+Round 32 measured hit ratio on one company's production traces. `bench/hitratio` now replays
+two more: Meta's memcache and KV cache traces (CacheLib's public release, 2022-2024), with real
+key sizes, value sizes and operations, and Wikimedia's 2019 CDN traces, with large objects
+and only reads. The replay is the same look-aside one (`src/trace.rs`); each trace's format
+is read by `src/format.rs`. How each is mapped, with its caveats, is in
+`bench/hitratio/README.md`.
+
+A 4-vCPU cloud VM, memcached 1.6.24 with `-t 4`, oxicache with 4 shards. Each trace is its
+first 2M lines: 400k of warm-up, then 1.6M measured. That is a smoke-test length, not
+round 32's 20M, so these rows show that the benches work and what they point at, not final
+numbers.
+
+| trace | prefix footprint | best possible (infinite cache) |
+|---|---|---|
+| Meta `mc-1` (memcache, 2024-08-01) | 573 MiB, 384k keys, 1.6 KB per object; 3.5M requests | 0.096 (production saw 0.188) |
+| Wikimedia `text-0` (pages) | 21 GiB, 877k objects, 26 KB | 0.439 |
+
+Miss ratio, then byte miss ratio, over the measured GETs:
+
+| trace | cache | oxicache | memcached | exact LRU | items held, oxicache / memcached | RSS MiB, oxicache / memcached |
+|---|---|---|---|---|---|---|
+| `mc-1` | 16 MiB | 0.223 / 0.192 | (0.140 / 0.164) | 0.228 / 0.195 | 9.6k / 48.5k | 43 / 44 |
+| `mc-1` | 64 MiB | 0.143 / 0.093 | **0.131** / 0.113 | 0.142 / 0.091 | 38.9k / 56.2k | 101 / 69 |
+| `mc-1` | 256 MiB | **0.096** / 0.031 | 0.099 / 0.035 | 0.094 / 0.029 | 185k / 139k | 300 / 263 |
+| `text-0` | 256 MiB | **0.843** / 0.775 | 0.874 / 0.835 | 0.882 / 0.846 | 6.3k / 6.9k | 349 / 269 |
+| `text-0` | 1 GiB | **0.722** / 0.606 | 0.773 / 0.692 | 0.772 / 0.696 | 26.1k / 29.3k | 1229 / 1039 |
+
+- **memcached's 16 MiB row is not a like-for-like comparison.** memcached gives every slab class
+  it uses at least one 1 MiB page, whatever `-m` says. Meta's value sizes touch 39 classes,
+  so at `-m 16` it had 39 MiB allocated and 34.8 MB of items (`stats`: `total_malloced`,
+  `bytes`). Meta runs need sizes well above 40 MiB.
+- **At 64 MiB oxicache loses to memcached on requests**: it misses 0.143 of them against
+  memcached's 0.131, 9 % more misses. It wins on bytes (0.093 against 0.113). memcached holds
+  56k items to our 39k. The next section explains why; it is not fixed.
+
+- **On the CDN trace oxicache misses least, by 3-5 points**, and is also ahead of the exact
+  LRU, as on most Twitter clusters. Objects there average 26 KB, so per-item overhead does not
+  matter. With values this large both servers' RSS runs above the limit: oxicache's by 20-36 %,
+  memcached's by 1-5 %.
+- **The replay over TCP is faithful here too:** the engine in-process gives the server's miss
+  ratio to within 0.0006 on every row.
+- **Replays are slow over TCP on Meta's traces:** 190 s for oxicache and 100 s for memcached per
+  size, for 3.5M requests. Rows that stand for several requests of one key (`op_count`) cut
+  the replay's batches short, and oxicache's fills wait for an answer where memcached's are
+  `noreply`. The in-process lines take 2 s.
+
+### Why memcached holds 56k items to our 39k on Meta's trace
+
+It is not memory overhead. At the end of the 64 MiB run, every key the trace touched was
+probed in both caches (a GET of each, after the replay):
+
+- oxicache held 39.2k items with 61.8 MB of key and value bytes;
+- memcached held 55.9k items with 53.2 MB.
+
+oxicache keeps *more* payload in the same budget; its items are larger: 1,576 B on average
+against 952 B. Its `used_bytes` (66.9 MB, charged per entry as slab chunk + 24 B of index and
+queue slots) and memcached's `bytes` (56.5 MB, items with their headers, in 64 MiB of slab
+pages) say the same. The resident items by size, with each size range's share of the measured
+GETs:
+
+| key + value | share of GETs | oxicache: items, MiB | memcached: items, MiB |
+|---|---|---|---|
+| under 128 B | 49.5 % | 22.5k, 1.7 | 33.2k, 2.1 |
+| 128 B - 1 KiB | 33.1 % | 12.9k, 3.9 | 18.4k, 5.8 |
+| 1 - 8 KiB | 9.4 % | 2.6k, 7.1 | 3.3k, 7.9 |
+| 8 - 128 KiB | 3.2 % | 1.1k, 27.3 | 0.9k, 21.3 |
+| over 128 KiB | 0.1 % | 80, 18.9 | 52, 13.7 |
+
+Objects over 8 KiB get 3.3 % of the GETs and three quarters of oxicache's memory (46 MiB);
+memcached gives them 35 MiB and holds some 16k more items under 1 KiB instead, which is where
+the requests are.
+
+- **oxicache behaves like an exact LRU here.** Both are size-oblivious: a 200 KB object is kept
+  or evicted on recency and frequency alone, though it costs as much room as 1,500 small ones.
+  The metadata-free byte LRU misses 0.142, oxicache 0.143. memcached beats both on requests.
+- **memcached's size bias comes from its slab classes.** Each size class owns its own pages
+  (`stats slabs`): 20 of its 1 MiB pages for the 19 classes up to 5.7 KB, and 44 for the 20
+  classes above. Each class evicts only within itself, and the slab rebalancer
+  moved 32 pages in the run. Large items cannot take memory from small ones beyond the pages
+  their classes already have.
+- **This is a loss on requests, and it stays.** At 64 MiB oxicache misses 0.143 of the GETs to
+  memcached's 0.131. Where a miss costs one backend query whatever the value's size, as in a
+  look-aside KV cache, that is 9 % more load on the backend at this size. In exchange it
+  misses fewer bytes (0.093 against 0.113); at 256 MiB it is ahead on both (0.096 / 0.031
+  against 0.099 / 0.035).
+- **A size-aware second chance was tried and dropped.** In CAR's replacement, a tail that has
+  been hit moves on instead of being evicted. The change let one larger than the shard's
+  mean entry move on only with odds of the mean over its cost, so that what keeps an entry is
+  its hits per byte. Engine in-process, Meta `mc-1` (miss ratio / byte miss ratio):
+
+  | policy | 64 MiB | 256 MiB |
+  |---|---|---|
+  | CAR as it is | 0.143 / 0.094 | **0.096 / 0.031** |
+  | odds mean / cost | 0.133 / 0.115 | 0.091 / 0.041 |
+  | odds (mean / cost)^0.5 | 0.132 / 0.113 | 0.092 / 0.042 |
+  | odds mean / cost, only above 8x the mean | 0.133 / 0.112 | 0.091 / 0.041 |
+  | memcached (over TCP) | 0.131 / 0.113 | 0.099 / 0.035 |
+
+  Every variant moves along the same line, requests for bytes: none beats memcached on both
+  at 64 MiB, and at 256 MiB each gives up the byte lead to gain on requests. A fix would have
+  to take memcached's request hits without its byte misses, and this does not. The code is
+  not kept.
+- **The server's 37 MiB of RSS above its budget is a separate matter.** The engine in-process
+  peaks at 92 MiB for a 64 MiB budget (4 MiB of it the replay itself). A run whose replay
+  never stores values over 64 KiB, which bypass the slab for glibc's allocator, peaks at
+  84 MiB (a memory measurement only; that run's hit ratios are not a comparison). The other ~16 MiB is slab memory, which is never returned
+  and is not moved between size classes when the mix of sizes shifts. The server adds about
+  9 MiB of its own. Not looked into further.
+- **A caveat on memcached's side:** the replay compresses ~40 minutes of trace into about two,
+  and memcached's LRU works in wall-clock seconds (it re-bumps an item at most once a minute,
+  and its classes' ages here were all 121-148 s). Its recency order is coarser in a replay than
+  in production. The size bias above does not depend on that.
+
