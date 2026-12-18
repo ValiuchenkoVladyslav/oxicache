@@ -63,12 +63,6 @@ impl FrameReader {
         }
     }
 
-    /// Change the accepted body length, e.g. to lift a small pre-authentication
-    /// limit once the peer has proven itself.
-    pub fn set_max_frame(&mut self, max_frame: usize) {
-        self.max_frame = max_frame;
-    }
-
     /// Next complete frame already in the buffer, as `(tag, body)`. The body
     /// borrows the read buffer and is released by the next call on the reader.
     /// `Ok(None)` means more input is needed.
