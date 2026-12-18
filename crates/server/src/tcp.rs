@@ -980,13 +980,8 @@ mod tests {
             &mut out,
             &oxicache_core::epoch::pin(),
         );
-        let raw = out.take();
-        let (status, len) = wire::decode_header(raw[..wire::HEADER_LEN].try_into().unwrap());
-        assert_eq!(raw.len(), wire::HEADER_LEN + len);
-        (
-            Status::from_u8(status).unwrap(),
-            Bytes::copy_from_slice(&raw[wire::HEADER_LEN..]),
-        )
+        let (status, body) = out.take_frame();
+        (Status::from_u8(status).unwrap(), body)
     }
 
     #[test]
