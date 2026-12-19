@@ -1054,7 +1054,36 @@ pub fn map_anon(len: usize) -> NonNull<u8> {
     }
 }
 
-/// Return memory from [`map_anon`].
+/// [`map_anon`], on huge pages where that pays: `len` of at least one huge
+/// page in a process whose arena uses them ([`unit`]). The mapping then
+/// starts on a huge page boundary (the slack around it is unmapped again),
+/// so every whole huge page of it can be one, and is advised
+/// `MADV_HUGEPAGE`. For memory read at random addresses, as the index's
+/// buckets are: on small pages nearly every lookup misses the dTLB. Release
+/// with [`unmap`] and the same `len`.
+pub fn map_huge(len: usize) -> NonNull<u8> {
+    #[cfg(all(target_os = "linux", not(miri)))]
+    if len >= HUGE && unit() == HUGE {
+        let p = map_anon(len + HUGE).as_ptr() as usize;
+        let start = p.next_multiple_of(HUGE);
+        // SAFETY: the slack before `start` and after `start + len` is ours
+        // and unused; what is left is advised and nothing else.
+        unsafe {
+            if start > p {
+                libc::munmap(p as *mut libc::c_void, start - p);
+            }
+            let tail = p + len + HUGE - (start + len);
+            if tail > 0 {
+                libc::munmap((start + len) as *mut libc::c_void, tail);
+            }
+            libc::madvise(start as *mut libc::c_void, len, libc::MADV_HUGEPAGE);
+            return NonNull::new_unchecked(start as *mut u8);
+        }
+    }
+    map_anon(len)
+}
+
+/// Return memory from [`map_anon`] or [`map_huge`].
 ///
 /// # Safety
 /// `p` and `len` must come from one [`map_anon`] call, and nothing may use

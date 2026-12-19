@@ -157,8 +157,10 @@ unsafe impl Sync for Buckets {}
 impl Buckets {
     fn new(len: usize) -> Self {
         // Zero pages are empty buckets, and pages satisfy `Bucket`'s 64-byte
-        // alignment.
-        let ptr = super::slab::map_anon(len * std::mem::size_of::<Bucket>()).cast();
+        // alignment. Huge pages once the table is large enough: lookups
+        // land on random buckets, and on small pages each one past the
+        // first few MiB is a dTLB miss and a page walk.
+        let ptr = super::slab::map_huge(len * std::mem::size_of::<Bucket>()).cast();
         Self { ptr, len }
     }
 }
