@@ -233,7 +233,7 @@ const NT_MIN: usize = 1024;
 /// and its queue slot (8 bytes in a [`Fifo`] block), rounded up for the
 /// partly filled blocks and the old table a resize keeps until the epoch
 /// frees it.
-pub(super) const SLOT_OVERHEAD: usize = 24;
+const SLOT_OVERHEAD: usize = 24;
 
 /// What an entry of `size` bytes in slab `class` (or [`LARGE_CLASS`]) is
 /// charged against the byte budget: everything it makes resident (its
@@ -433,8 +433,8 @@ impl Entry {
             u32::try_from(len).expect("value length fits u32"),
         );
         let size = HEADER + key.len() + len;
-        // The slab serves every size it covers 32-byte aligned from huge
-        // pages; entries beyond it get pages of their own.
+        // The slab serves every size it covers, 32-byte aligned; entries
+        // beyond it get pages of their own.
         let (p, class) = match slab::alloc(size) {
             Some((p, class)) => (p.cast::<Header>(), class),
             None => {
@@ -582,8 +582,8 @@ impl Entry {
     }
 
     /// A copy of this entry in a fresh chunk, out of any evacuating span,
-    /// with one handle. For a slab entry the shard's
-    /// writer holds: nothing changes it meanwhile but its hit flags.
+    /// with one handle. For a slab entry the shard's writer holds: nothing
+    /// changes it meanwhile but its hit flags.
     fn relocated(&self) -> Self {
         let h = self.header();
         debug_assert_ne!(self.class(), LARGE_CLASS);

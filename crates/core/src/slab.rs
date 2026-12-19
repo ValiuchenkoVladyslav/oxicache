@@ -224,11 +224,17 @@ fn starts(s: usize) -> &'static [AtomicU64; WORDS] {
     unsafe { &*m.add(s) }
 }
 
+/// The start of the unit holding `p`.
+#[inline]
+fn unit_start(p: usize) -> usize {
+    let base = BASE.load(Relaxed);
+    base + ((p - base) & !(unit() - 1))
+}
+
 /// The span whose `drain` flag stands for the unit holding `p`.
 #[inline]
-fn huge_of(p: usize) -> &'static Span {
-    let base = BASE.load(Relaxed);
-    span(((p - base) & !(unit() - 1)) >> SPAN_SHIFT)
+fn unit_head(p: usize) -> &'static Span {
+    span(span_of(unit_start(p)))
 }
 
 /// Whether chunk `p` is in a span being evacuated. Only a hint outside the
@@ -279,13 +285,13 @@ fn classes_of(chunks: &[(usize, usize)]) -> Vec<usize> {
 /// The pool: free extents of the units that are resident, and the
 /// units that are not.
 struct Pages {
-    /// Every free extent, by start, with its length. None crosses a huge
-    /// page's end, and no two touch within one.
+    /// Every free extent, by start, with its length. None crosses a unit's
+    /// end, and no two touch within one.
     by_addr: BTreeMap<usize, usize>,
     /// Those a chunk may be carved from, by length then start: the ones
     /// that start outside evacuating spans and draining units.
     by_len: BTreeSet<(usize, usize)>,
-    /// Huge pages made usable and not resident, by address.
+    /// Units made usable and not resident, by address.
     cold: BTreeSet<usize>,
     /// Bytes of the reservation made usable so far, and its length.
     next: usize,
@@ -331,12 +337,19 @@ pub(crate) fn set_limit(limit: usize, slack: usize) {
 /// kernel until they are not. Called where memory has just been taken.
 #[inline]
 pub(crate) fn relieve() {
+    if let Some(over) = over_limit() {
+        relieve_now(over);
+    }
+}
+
+/// How far the slab's resident memory and the large entries' are over
+/// their limit, if by more than its slack.
+#[inline]
+fn over_limit() -> Option<usize> {
     let limit = LIMIT.load(Relaxed);
     let held = (MAPPED.load(Relaxed) + super::large::in_use() + super::large::warm())
         .saturating_sub(SHED.load(Relaxed));
-    if held > limit.saturating_add(LIMIT_SLACK.load(Relaxed)) {
-        relieve_now(held - limit);
-    }
+    (held > limit.saturating_add(LIMIT_SLACK.load(Relaxed))).then(|| held - limit)
 }
 
 #[cold]
@@ -362,16 +375,26 @@ fn mark(a: usize, class: usize) {
         (*((a + RC_AT) as *const AtomicU32)).store(0, Relaxed);
         (*((a + CLASS_AT) as *const AtomicU16)).store(class as u16, Relaxed);
     }
-    let s = span_of(a);
-    let i = (a - span_base(s)) / STEP;
-    starts(s)[i / 64].fetch_or(1 << (i % 64), Relaxed);
-    span(s).carved.fetch_add(class_size(class) as u32, Relaxed);
+    let (word, bit) = start_bit(a);
+    word.fetch_or(bit, Relaxed);
+    span(span_of(a))
+        .carved
+        .fetch_add(class_size(class) as u32, Relaxed);
+}
+
+/// The word of the bitmap of chunk starts that has the bit for `p`, and
+/// that bit.
+#[inline]
+fn start_bit(p: usize) -> (&'static AtomicU64, u64) {
+    let s = span_of(p);
+    let i = (p - span_base(s)) / STEP;
+    (&starts(s)[i / 64], 1 << (i % 64))
 }
 
 /// Whether a chunk may be carved at `a`.
 #[inline]
 fn carvable(a: usize) -> bool {
-    !in_evacuating(a) && !huge_of(a).drain.load(Relaxed)
+    !in_evacuating(a) && !unit_head(a).drain.load(Relaxed)
 }
 
 impl Pages {
@@ -392,24 +415,20 @@ impl Pages {
     fn insert(&mut self, mut a: usize, mut len: usize) {
         debug_assert!(len > 0 && a.is_multiple_of(STEP) && len.is_multiple_of(STEP));
         POOL.fetch_add(len, Relaxed);
-        let base = BASE.load(Relaxed);
-        let huge = base + ((a - base) & !(unit() - 1));
+        let start = unit_start(a);
         if let Some((&pa, &pl)) = self.by_addr.range(..a).next_back()
             && pa + pl == a
-            && pa >= huge
+            && pa >= start
         {
-            self.by_addr.remove(&pa);
-            self.by_len.remove(&(pl, pa));
-            self.warmed(pa);
+            self.unlink(pa, pl);
             a = pa;
             len += pl;
         }
         let end = a + len;
-        if end < huge + unit()
-            && let Some(nl) = self.by_addr.remove(&end)
+        if end < start + unit()
+            && let Some(&nl) = self.by_addr.get(&end)
         {
-            self.by_len.remove(&(nl, end));
-            self.warmed(end);
+            self.unlink(end, nl);
             len += nl;
         }
         self.by_addr.insert(a, len);
@@ -418,14 +437,38 @@ impl Pages {
         }
     }
 
-    /// The extent at `a` is one no more (taken, or merged into another):
-    /// whatever of it was not resident will be again as it is used.
+    /// The extent of `len` bytes at `a` is one no more (merged into
+    /// another, or [removed](Self::remove)): whatever of it was not resident
+    /// will be again as it is used.
     #[inline]
-    fn warmed(&mut self, a: usize) {
+    fn unlink(&mut self, a: usize, len: usize) {
+        self.by_addr.remove(&a);
+        self.by_len.remove(&(len, a));
         if !self.shed.is_empty()
             && let Some(n) = self.shed.remove(&a)
         {
             SHED.fetch_sub(n, Relaxed);
+        }
+    }
+
+    /// Take the extent of `len` bytes at `a` out of the pool.
+    #[inline]
+    fn remove(&mut self, a: usize, len: usize) {
+        self.unlink(a, len);
+        POOL.fetch_sub(len, Relaxed);
+    }
+
+    /// The smallest extent chunks may be carved from that has `size`
+    /// bytes, as its length and start; if there is none, the large classes'
+    /// free chunks go back to the pool first, then units are made resident.
+    fn fitting(&mut self, size: usize) -> (usize, usize) {
+        loop {
+            if let Some(&extent) = self.by_len.range((size, 0)..).next() {
+                return extent;
+            }
+            if !self.consolidate() {
+                self.warm();
+            }
         }
     }
 
@@ -474,6 +517,12 @@ impl Pages {
         }
     }
 
+    /// [`relist`](Self::relist) the extents that start in span `s`.
+    fn relist_span(&mut self, s: usize) {
+        let base = span_base(s);
+        self.relist(base, base + SPAN);
+    }
+
     /// Carve up to `n` chunks of `class` into `out`, at least one: from the
     /// smallest extent that fits one, so that large extents stay whole, and
     /// from a unit not resident yet only if none does.
@@ -481,17 +530,8 @@ impl Pages {
         let size = class_size(class);
         let mut left = n.max(1);
         loop {
-            let Some(&(mut len, mut a)) = self.by_len.range((size, 0)..).next() else {
-                // Nothing fits: first what the large classes hold free.
-                if !self.consolidate() {
-                    self.warm();
-                }
-                continue;
-            };
-            self.by_len.remove(&(len, a));
-            self.by_addr.remove(&a);
-            self.warmed(a);
-            POOL.fetch_sub(len, Relaxed);
+            let (mut len, mut a) = self.fitting(size);
+            self.remove(a, len);
             let before = left;
             // An extent may run on into a span that is evacuating.
             while left > 0 && len >= size && carvable(a) {
@@ -516,31 +556,23 @@ impl Pages {
     /// 1/[`ABSORB`] longer. Returns the chunk and its class.
     fn carve_large(&mut self, size: usize) -> (usize, usize) {
         loop {
-            let Some(&(len, a)) = self.by_len.range((size, 0)..).next() else {
-                // Nothing fits: first what the large classes hold free.
-                if !self.consolidate() {
-                    self.warm();
-                }
-                continue;
-            };
-            self.by_len.remove(&(len, a));
+            let (len, a) = self.fitting(size);
             if !carvable(a) {
                 // Its span began evacuating a moment ago.
+                self.by_len.remove(&(len, a));
                 continue;
             }
-            self.by_addr.remove(&a);
-            self.warmed(a);
-            POOL.fetch_sub(len, Relaxed);
-            let take = if len - size <= slack(size) && len <= MAX_SLAB {
+            self.remove(a, len);
+            let chunk = if len - size <= slack(size) && len <= MAX_SLAB {
                 len
             } else {
                 size
             };
-            let class = take / STEP - 1;
+            let class = chunk / STEP - 1;
             mark(a, class);
-            CARVED.fetch_add(take, Relaxed);
-            if len > take {
-                self.insert(a + take, len - take);
+            CARVED.fetch_add(chunk, Relaxed);
+            if len > chunk {
+                self.insert(a + chunk, len - chunk);
             }
             return (a, class);
         }
@@ -577,10 +609,9 @@ impl Pages {
     /// The chunk of `size` bytes at `p` is a chunk no more: its bytes are
     /// a free extent.
     fn uncarve(&mut self, p: usize, size: usize) {
-        let s = span_of(p);
-        let i = (p - span_base(s)) / STEP;
-        starts(s)[i / 64].fetch_and(!(1 << (i % 64)), Relaxed);
-        span(s).carved.fetch_sub(size as u32, Relaxed);
+        let (word, bit) = start_bit(p);
+        word.fetch_and(!bit, Relaxed);
+        span(span_of(p)).carved.fetch_sub(size as u32, Relaxed);
         CARVED.fetch_sub(size, Relaxed);
         self.insert(p, size);
     }
@@ -591,27 +622,22 @@ impl Pages {
         if self.cold.is_empty() {
             self.map_region();
         }
-        let huge = self.cold.pop_first().expect("a fresh region has units");
+        let at = self.cold.pop_first().expect("a fresh region has units");
         MAPPED.fetch_add(unit(), Relaxed);
-        self.insert(huge, unit());
+        self.insert(at, unit());
         // One more unit resident: if that is over the limit, the pages of
         // other free extents go back.
         #[cfg(all(target_os = "linux", not(miri)))]
-        {
-            let limit = LIMIT.load(Relaxed);
-            let held = (MAPPED.load(Relaxed) + super::large::in_use() + super::large::warm())
-                .saturating_sub(SHED.load(Relaxed));
-            if held > limit.saturating_add(LIMIT_SLACK.load(Relaxed)) {
-                // Not the unit just made resident: it is about to be used.
-                self.by_len.remove(&(unit(), huge));
-                self.shed(held - limit);
-                self.by_len.insert((unit(), huge));
-            }
+        if let Some(over) = over_limit() {
+            // Not the unit just made resident: it is about to be used.
+            self.by_len.remove(&(unit(), at));
+            self.shed(over);
+            self.by_len.insert((unit(), at));
         }
     }
 
     /// Give the units that are wholly free back to the kernel, whole, so
-    /// that no huge page in use is split.
+    /// that no unit in use is split.
     fn cool(&mut self) {
         let mut whole: Vec<usize> = self.by_len.range((unit(), 0)..).map(|&(_, a)| a).collect();
         whole.extend(
@@ -620,18 +646,15 @@ impl Pages {
                 .map(|&(h, _)| h)
                 .filter(|h| self.by_addr.get(h) == Some(&unit())),
         );
-        for huge in whole {
-            self.by_addr.remove(&huge);
-            self.by_len.remove(&(unit(), huge));
-            self.warmed(huge);
-            POOL.fetch_sub(unit(), Relaxed);
-            decommit(huge, unit());
-            huge_of(huge).drain.store(false, Relaxed);
-            self.cold.insert(huge);
+        for at in whole {
+            self.remove(at, unit());
+            decommit(at, unit());
+            unit_head(at).drain.store(false, Relaxed);
+            self.cold.insert(at);
             MAPPED.fetch_sub(unit(), Relaxed);
         }
         self.draining
-            .retain(|&(h, _)| huge_of(h).drain.load(Relaxed));
+            .retain(|&(h, _)| unit_head(h).drain.load(Relaxed));
     }
 
     /// Make the next region of the reservation usable; its units are
@@ -776,13 +799,7 @@ impl Class {
             self.parked.push(p);
         } else {
             self.free.push(p);
-            if size > MAGAZINE_MAX {
-                let class = size / STEP - 1;
-                FREE_LARGE.fetch_add(size, Relaxed);
-                LISTED[class / 64].fetch_or(1 << (class % 64), Relaxed);
-            } else {
-                FREE.fetch_add(size, Relaxed);
-            }
+            count_listed(size);
         }
     }
 }
@@ -791,6 +808,17 @@ impl Class {
 /// each, set under the class's lock when one is pushed and cleared, with
 /// the pool's lock held, by [`Pages::consolidate`], which then looks.
 static LISTED: [AtomicU64; CLASSES / 64] = [const { AtomicU64::new(0) }; CLASSES / 64];
+
+/// Count a chunk of `size` bytes that has just gone on its class's list
+/// (not parked).
+#[inline]
+fn count_listed(size: usize) {
+    listed(size).fetch_add(size, Relaxed);
+    if size > MAGAZINE_MAX {
+        let class = size / STEP - 1;
+        LISTED[class / 64].fetch_or(1 << (class % 64), Relaxed);
+    }
+}
 
 /// The count of listed bytes that chunks of `size` bytes belong to.
 #[inline]
@@ -1043,10 +1071,17 @@ pub struct Usage {
     pub moved: usize,
 }
 
+/// Resident bytes of the pool, the large classes' free chunks included
+/// ([`Usage::pool`]).
+#[inline]
+fn pool() -> usize {
+    (POOL.load(Relaxed) + FREE_LARGE.load(Relaxed)).saturating_sub(SHED.load(Relaxed))
+}
+
 pub fn usage() -> Usage {
     Usage {
         mapped: MAPPED.load(Relaxed).saturating_sub(SHED.load(Relaxed)),
-        pool: (POOL.load(Relaxed) + FREE_LARGE.load(Relaxed)).saturating_sub(SHED.load(Relaxed)),
+        pool: pool(),
         free: FREE.load(Relaxed),
         evacuating: EVACUATING.load(Relaxed),
         moved: MOVED.load(Relaxed),
@@ -1096,8 +1131,7 @@ fn evacuate(spans: &[usize]) {
         // carved in the spans, so their chunks can be listed.
         let mut pages = PAGES.lock();
         for &s in spans {
-            let base = span_base(s);
-            pages.relist(base, base + SPAN);
+            pages.relist_span(s);
         }
     }
     let chunks: Vec<(usize, usize)> = spans.iter().flat_map(|&s| chunks_in(s)).collect();
@@ -1146,8 +1180,7 @@ fn release(spans: &[usize]) {
     }
     for &s in spans {
         debug_assert_eq!(span(s).carved.load(Relaxed), 0);
-        let base = span_base(s);
-        pages.relist(base, base + SPAN);
+        pages.relist_span(s);
     }
 }
 
@@ -1163,16 +1196,12 @@ fn keep(s: usize) {
             let ours = span_of(p) == s;
             if ours {
                 free.push(p);
-                listed(size).fetch_add(size, Relaxed);
-                if size > MAGAZINE_MAX {
-                    LISTED[class / 64].fetch_or(1 << (class % 64), Relaxed);
-                }
+                count_listed(size);
             }
             !ours
         });
     }
-    let base = span_base(s);
-    PAGES.lock().relist(base, base + SPAN);
+    PAGES.lock().relist_span(s);
 }
 
 /// Give back to the pool the evacuating spans whose chunks are all free
@@ -1324,7 +1353,7 @@ impl Pages {
         self.draining.retain(|&(h, since)| {
             let on = tick - since <= 2 * EVAC_TICKS;
             if !on {
-                huge_of(h).drain.store(false, Relaxed);
+                unit_head(h).drain.store(false, Relaxed);
                 given_up.push(h);
             }
             on
@@ -1334,35 +1363,34 @@ impl Pages {
         }
         let resident = MAPPED.load(Relaxed);
         let allowed = unit() + resident / 128;
-        let pool =
-            (POOL.load(Relaxed) + FREE_LARGE.load(Relaxed)).saturating_sub(SHED.load(Relaxed));
+        let pool = pool();
         if pool <= allowed {
             return Vec::new();
         }
         // Chunk bytes of every resident unit that is not draining.
         let base = BASE.load(Relaxed);
         let per = unit() >> SPAN_SHIFT;
-        let mut pages = Vec::new();
+        let mut units = Vec::new();
         for h in (base..base + self.next).step_by(unit()) {
-            if self.cold.contains(&h) || huge_of(h).drain.load(Relaxed) {
+            if self.cold.contains(&h) || unit_head(h).drain.load(Relaxed) {
                 continue;
             }
             let first = span_of(h);
             let used: usize = (first..first + per)
                 .map(|s| span(s).carved.load(Relaxed) as usize)
                 .sum();
-            pages.push((used, h));
+            units.push((used, h));
         }
-        pages.sort_unstable();
+        units.sort_unstable();
         let mut want = (pool - allowed).div_ceil(unit());
         let (mut moving, mut spans) = (0, Vec::new());
-        for (used, h) in pages {
+        for (used, h) in units {
             if want == 0 || moving + used > budget {
                 break;
             }
             moving += used;
             want -= 1;
-            huge_of(h).drain.store(true, Relaxed);
+            unit_head(h).drain.store(true, Relaxed);
             self.draining.push((h, tick));
             self.relist(h, h + unit());
             let first = span_of(h);

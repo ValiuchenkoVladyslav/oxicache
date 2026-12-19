@@ -525,29 +525,17 @@ impl Cache {
     /// budgets never shrink below half).
     pub fn rebalance(&self) {
         let n = self.shards.len();
-        let (used, live) = self.shards.iter().fold((0, 0), |(u, l), s| {
-            let (used, live) = s.usage();
-            (u + used, l + live)
-        });
+        let (used, live) = self.usage();
         let was = self.budget.load(Relaxed);
         // Full, or nearly: what the slab holds idle is the entries' loss.
         let full = used + was / 16 >= was;
         slab::maintain(full);
         // A little of what large entries leave stays resident for the next.
         large::set_warm_limit(large::in_use() / WARM_SHARE);
-        let u = slab::usage();
-        let ours = u.mapped + large::in_use() + large::warm();
-        // The process at its most since the last call, against what it may
-        // come to: the capacity, what the program was at the first call,
-        // and a fixed allowance. What the peak is over is kept back from
-        // the budget, a quarter of it at a time (memory the entries give
-        // up takes a few calls to leave the process, and the whole excess
-        // each time would be kept back several times over); and what is
-        // kept back is let go once the peaks are under, an eighth of
-        // the room at a time. So the budget settles where the peaks just fit:
-        // room is left for buffers of requests under way and for the
-        // entries' memory that comes and goes between two calls, as much
-        // as they turn out to need and no more.
+        let ours = slab::usage().mapped + large::in_use() + large::warm();
+        // What the peak is over is kept back a quarter at a time: memory
+        // the entries give up takes a few calls to leave the process, and
+        // the whole excess each time would be kept back several times over.
         if let Some(peak) = heap::peak() {
             let base = *self.outside.get_or_init(|| peak.saturating_sub(ours));
             let limit = self.capacity + base + OUTSIDE_FREE;
@@ -559,14 +547,15 @@ impl Cache {
             };
             self.grown.store(kept.min(self.capacity / 2), Relaxed);
         }
-        let over = ours.saturating_sub(live) + self.grown.load(Relaxed);
+        let grown = self.grown.load(Relaxed);
+        let over = ours.saturating_sub(live) + grown;
         // What the entries' memory may come to at any moment: past it (by
         // more than what comes and goes between two calls), the slab gives
         // free pages back at once rather than wait for a unit to empty.
         slab::set_limit(
             self.capacity
                 .saturating_sub(used - live)
-                .saturating_sub(self.grown.load(Relaxed)),
+                .saturating_sub(grown),
             (self.capacity / 128).max(1 << 20),
         );
         let fits = self.capacity.saturating_sub(over).max(self.capacity / 2);
@@ -582,6 +571,15 @@ impl Cache {
         for s in self.shards.iter() {
             s.set_capacity(budget / n);
         }
+    }
+
+    /// The bytes charged to the shards' entries, and those of their own
+    /// allocations among them (all but their index and queue slots).
+    fn usage(&self) -> (usize, usize) {
+        self.shards.iter().fold((0, 0), |(u, l), s| {
+            let (used, live) = s.usage();
+            (u + used, l + live)
+        })
     }
 
     /// Give back to the slab's pool the spans [`relocate`](Self::relocate)
@@ -925,10 +923,7 @@ mod tests {
             assert_eq!(c.get(&i.to_be_bytes()).unwrap().value(), &value(i)[..]);
         }
         assert_eq!(c.len(), entries as usize / 10);
-        let (used, live) = c.shards.iter().fold((0, 0), |(u, l), s| {
-            let (used, live) = s.usage();
-            (u + used, l + live)
-        });
+        let (used, live) = c.usage();
         assert_eq!(used, c.used_bytes());
         assert!(live < used);
         moved
