@@ -765,8 +765,8 @@ impl Session for FramedConn {
 const LOOKAHEAD: usize = 16;
 
 /// Walk the complete frames at the head of `input` (headers only, at most
-/// [`LOOKAHEAD`] of them) and warm the cache lookups of their GET and SET
-/// keys, so the memory misses of pipelined requests overlap the way a
+/// [`LOOKAHEAD`] of them) and warm the cache lookups of their GET, SET and
+/// DEL keys, so the memory misses of pipelined requests overlap the way a
 /// BATCH's do instead of each stalling in turn. A hint only: answers are
 /// what they would be without it. Returns the bytes of the frames walked;
 /// with fewer than two complete frames nothing is prefetched, since a lone
@@ -791,7 +791,7 @@ fn prefetch_ahead(input: &[u8], max_frame: usize, cache: &Cache, guard: &Guard) 
         };
         at += HEADER_LEN + body.len();
         frames += 1;
-        if op == Op::Get as u8 {
+        if op == Op::Get as u8 || op == Op::Del as u8 {
             keys[n] = body;
             n += 1;
         } else if (op == Op::Set as u8 || op == Op::SetEx as u8)
