@@ -16,6 +16,8 @@ bench/hitratio/run.sh 4000000            # the first four workloads; needs `memc
 
 `run.sh` sizes oxicache and memcached to hold the same number of items (100k, measured by
 filling each). `OXI_CAP`, `MC_MB` and `ITEMS` override the sizes; `ITEMS=0` skips the LRU.
+Since round 37 the server also charges what its thread caches and partly used slab spans hold,
+and holds about 95k items at the default `OXI_CAP` (the in-process `lib` still holds 100k).
 
 | workload | trace |
 |---|---|
