@@ -54,12 +54,11 @@ oxi() {
   sleep 0.5
   on_load $OXI/oxicache-cli --token t bench --conns 64 --pipeline 16 --batch 16 \
     --value-size "$VALUE" --keys "$KEYS" --write-ratio 1 --seconds 4 >/dev/null
+  # Both tools give the hit ratio over GETs.
   load() {
     on_load $OXI/oxicache-cli --token t bench --conns "$conns" --pipeline "$pipe" --batch 1 \
       --value-size "$VALUE" --keys "$KEYS" --write-ratio "$(echo "$W / 100" | bc -l)" \
-      --seconds "$SECS" | sed -E 's/.*: ([0-9.]+) req\/s.*hit ratio ([0-9.]+)%.*/\1 \2/' |
-      # The bench's hit ratio is over all requests; memtier's over GETs.
-      awk -v w="$W" '{printf "%s %.1f%%\n", $1, w < 100 ? $2 / (1 - w / 100) : 0}'
+      --seconds "$SECS" | sed -E 's/.*: ([0-9.]+) req\/s.*hit ratio ([0-9.]+)%.*/\1 \2%/'
   }
   report oxicache "$conns" "$pipe" load
   kill $S; wait $S 2>/dev/null || true

@@ -16,8 +16,8 @@ bench/hitratio/run.sh 4000000            # the first four workloads; needs `memc
 
 `run.sh` sizes oxicache and memcached to hold the same number of items (100k, measured by
 filling each). `OXI_CAP`, `MC_MB` and `ITEMS` override the sizes; `ITEMS=0` skips the LRU.
-Since round 37 the server also charges what its thread caches and partly used slab spans hold,
-and holds about 95k items at the default `OXI_CAP` (the in-process `lib` still holds 100k).
+The server also charges what its thread caches and free slab memory hold, so at the default
+`OXI_CAP` it holds a little under the in-process `lib`'s 100k.
 
 | workload | trace |
 |---|---|
@@ -103,11 +103,14 @@ How a trace is replayed (`src/trace.rs`; the three formats are read by `src/form
   items each held and its RSS at the end, since the two count their limits differently
   (oxicache charges index and queue slots too, memcached only slab pages). The LRU line charges
   key + value bytes and nothing else, so it gets more out of the same budget than either server.
-- The server fits all the memory its entries hold into its limit (slab chunks free in size
-  classes, free heap around values over 64 KiB; `Cache::rebalance`, `docs/performance.md`
-  round 37), as memcached fits its slab pages. `lib` runs no background thread, so it charges
-  live entries only: on traces with many value sizes it holds more than the server at the same
-  size, and misses less.
+- The server fits all the memory its entries hold into its limit (slab memory no entry is in,
+  memory retired and not freed yet; `Cache::rebalance`, `docs/performance.md` rounds 37 and 38),
+  as memcached fits its slab pages. `lib` runs no background thread, so it charges live entries
+  only and holds a little more than the server at the same size. `MAINT=<n>` makes it do what the
+  server's thread does, every `n` requests (the server does it every quarter of a second, which
+  is some 1,000 to 5,000 requests of these replays): a few seconds instead of minutes, for
+  comparing changes to the slab. It is not the server's number: the server also makes room for
+  its request buffers, and here the process is the replay itself.
 - Each line reports the miss ratio and the byte miss ratio of the measured GETs; `run` measures
   after a warm-up of the first fifth (`WARM`, `REQUESTS` override). The oxicache values are
   sized so that their MessagePack encoding, which is what the server stores, has the recorded
