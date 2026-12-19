@@ -196,6 +196,7 @@ impl Backend {
         match self {
             Backend::Lib(c) => {
                 for (op, h) in ops.iter().zip(&mut hit) {
+                    maint(c);
                     let k = op.key.as_bytes();
                     let v = vals.raw(op.vsize).as_bytes();
                     match op.kind {
@@ -346,6 +347,31 @@ struct Tally {
     sets: u64,
     dels: u64,
     skipped: u64,
+}
+
+/// With `MAINT=<n>`, run the server's background maintenance every `n`
+/// requests of the in-process replay.
+fn maint(c: &oxicache_core::Cache) {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    static EVERY: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let every = *EVERY
+        .get_or_init(|| std::env::var("MAINT").map_or(0, |v| v.parse().expect("MAINT: requests")));
+    if every == 0 {
+        return;
+    }
+    let n = N.fetch_add(1, Relaxed) + 1;
+    // The server's thread fits memory to the capacity every quarter of a
+    // second, and moves entries and gives memory back as it goes.
+    if n.is_multiple_of(every) {
+        c.rebalance();
+    }
+    if n.is_multiple_of((every / 16).max(1)) {
+        c.relocate();
+        oxicache_core::epoch::pin().flush();
+        oxicache_core::flush_thread_cache();
+        c.settle();
+    }
 }
 
 /// `MAX_VALUE`, the largest value any backend is given; none by default.

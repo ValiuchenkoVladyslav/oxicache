@@ -26,9 +26,15 @@ on Linux 6.1 or later; the client libraries and the CLI run anywhere tokio does.
   that never uses TTLs never reads the clock (docs/performance.md, round 20). Expired entries
   go before any live one is evicted.
 - **Compact records.** Each record is charged its real footprint (32-byte header, key and value
-  in one slab chunk, plus its index and queue slots), so the process stays within the
-  configured capacity: 2–18 % less memory per record than memcached 1.6 at 16 B–4 KB values
-  (docs/performance.md, round 17).
+  in one slab chunk, plus its index and queue slots): 2–18 % less memory per record than
+  memcached 1.6 at 16 B–4 KB values (docs/performance.md, round 17).
+- **The capacity bounds the memory the entries hold.** A chunk is as long as its entry
+  (rounded up to 32 bytes), chunks of every size are carved from one pool, and entries are moved
+  out of sparsely used memory so that it can be reused, or returned, whole; values over 64 KiB
+  get pages of their own, given back when they go. What is resident besides the entries is taken
+  off the budget, so the entries' memory stays within the capacity and a 2 MiB huge page whatever
+  the mix of sizes (docs/performance.md, round 38). The process adds its own few MiB and its
+  buffers for the requests under way.
 - **Protocols.** Binary frames over TCP, and the same frames over HTTP/1.1 for edge runtimes and
   lambdas that only have `fetch`. Both serve one cache.
 - **Pipelining and batches.** Requests on a connection are answered in order, so clients
