@@ -3343,3 +3343,233 @@ The server's `/metrics` now give the slab's state as `oxicache_slab_mapped_bytes
 `_pool_bytes` (of that, free for any size), `_free_bytes` (free chunks only their class takes),
 `oxicache_slab_evacuating_spans`, `oxicache_slab_moved_bytes_total` and, for the entries over
 64 KiB, `oxicache_large_bytes`; `oxicache_slab_held_bytes` is gone.
+
+## Round 39: what memcached does that we did not (2026-12-19)
+
+memcached 1.6's source was read for tricks that save memory or CPU per item, and each one
+oxicache did not already have in some form was tried here, one commit each. Most of its
+tricks were already here, or better: a 32-byte header against its 48, hits that set a flag
+instead of moving an item (its FETCHED/ACTIVE bits, with the store skipped when the flag is
+set already), counters on a line per thread without a locked add (memcached takes a mutex per
+GET), the coarse clock read only for entries with a TTL, receive buffers lent only while
+input is in them, answers to a burst of pipelined requests in one send, a SET's value received
+straight into its entry. What was left:
+
+| from memcached | here | kept |
+|---|---|---|
+| the hash table expands a bucket at a time, in a thread of its own (`assoc.c`) | the index doubled all at once under the shard mutex | yes, with two smaller changes found on the way |
+| a response points at the item it holds (`resp->item`, an iovec into slab memory) | a hit of 1 KiB or more was queued as `Bytes::from_owner(entry)`, which boxes the handle | yes |
+| a TEMP queue: items with a TTL under 61 s are never bumped, only reclaimed | CAR treats every entry alike | no |
+| no stored hash, the key length in one byte | a 32-byte header with the hash in it | no (upper bound measured, below) |
+| chunks rounded to 8 bytes | to 32 | to 16 |
+| `noreply` / quiet mode | every item of a batch is answered | no (upper bound measured, below) |
+
+Method as in earlier rounds, on the same 4-vCPU VM: an engine microbenchmark in process
+(builds alternated, three or four pairs), the server on one or two CPUs with the load on the
+others, and `bench/hitratio` for hit ratios. Run-to-run spread on this VM is wide: the server
+at its CPU ceiling moves by up to 20 % between runs of one build.
+
+### The index grows without a pause
+
+When a shard's index reached 7/8 of its slots it was replaced by one twice its size, built
+under the shard mutex: every live entry placed again by its hash, which is in the entry's
+header, so one cache miss per entry, one after another. One shard of 32-byte values, the
+slowest of 8M inserts:
+
+| build | slowest insert | inserts over 1 ms, in total | 8M inserts |
+|---|---|---|---|
+| round 38 | 457-580 ms | 0.90-1.09 s | 3.6-4.2 s |
+| + the headers of the bucket 8 ahead prefetched | 307-387 ms | 0.61-0.70 s | 3.3-3.8 s |
+| + the index on huge pages | 263-335 ms | 0.54-0.61 s | 3.1-3.4 s |
+| + the entries moved a few buckets per write | **2.2-3.6 ms** | **22-30 ms** | 3.4-3.7 s |
+
+- **Prefetching ahead** (`GROW_AHEAD`): 2, 4, 8 and 16 buckets ahead were tried; 8 and 16 are
+  equal, 2 and 4 a little behind.
+- **Huge pages for the index.** The bucket arrays were mapped on small pages (only the slab's
+  arena was advised `MADV_HUGEPAGE`), and a lookup lands on a random bucket: past a few MiB of
+  index nearly every one was a dTLB miss and a page walk. Arrays of a huge page or more are now
+  mapped on a huge page boundary and advised. 4M keys of 100 B, four pairs: single GET hits
+  358-446 → 339-386 ns at one thread, 340-412 → 327-384 at four; overwrites 673-700 →
+  577-657 ns; 16-key batches level (their prefetches hide the walks). Resident memory follows
+  the same curve (the arrays are all touched either way).
+- **Moving entries along with the writes**, as memcached's hash table expands: the doubled
+  table takes over at once, the old one stays readable, and every insert and remove moves two
+  of its buckets over. Each step is inside the readers' seqlock (the one that already covered
+  cuckoo displacement), so a lookup that misses while one runs looks again; readers search the
+  old table, then the new, while a resize is under way. Writes find a key in either table: a
+  replacement takes its slot where it is, an eviction leaves its ghost there, and ghosts are
+  dropped as their buckets are moved. If an entry cannot be placed in the new table (only
+  colliding hashes could make that happen) everything is placed at once, as before. A doubled
+  table takes seven inserts per old bucket to fill again, so two buckets per write finish long
+  before the next resize.
+- **A resize that writes stop moving.** The first version moved buckets only on writes. A cache
+  filled and then only read kept searching two tables for good: GET hits 358-360 → 429-438 ns,
+  16-key batches 82-84 → 106-112 ns per key, with the resize left half done. memcached has a
+  thread for this; here the crawler thread moves 256 buckets of each shard per step (some
+  25 µs under the mutex, skipped if a writer holds it) and steps every millisecond until every
+  resize is done: a shard of 1M entries in about 0.2 s.
+
+Through the server, on two CPUs, 16 connections of one SET in flight each, writing new keys
+for 10 s while the index keeps doubling (`lat`, a closed-loop client of the framed protocol;
+three pairs):
+
+| | requests/s | p99.99 | slowest | requests over 10 ms |
+|---|---|---|---|---|
+| before | 210-221k | 2.5-3.5 ms | 35-37 ms | 64-81 |
+| after | 185-221k | 1.4-2.0 ms | 4.2-8.2 ms | 0 |
+
+With 30 % SETs on 3M keys the slowest request went from 8.8-10.6 ms to 4.3-5.1 ms. Miss ratios
+in process on the synthetic, Meta, Wikimedia and Twitter traces moved by 0.0013 at most, within
+the hasher's run-to-run spread (ghosts now leave the old table as it empties, not all at once).
+
+### A large GET value is queued as its entry's handle
+
+A hit of 1 KiB or more went into the answer as `Bytes::from_owner(entry)`: a box for the handle,
+so a `malloc` and a `free` per value, beside the entry's own reference. The answer writer now
+holds such a body as a pointer, a length and the entry handle with the function that releases
+it (`FrameWriter::put_held`), as memcached's response holds its item. Queuing and writing a
+4 KiB value, the two ways alternated in one binary:
+
+| | `from_owner` | handle |
+|---|---|---|
+| one thread, 10k keys | 77-84 ns | 50-51 ns |
+| four threads, 10k keys | 108-114 ns | 74-86 ns |
+| four threads, one key | 783-1045 ns | 538-644 ns |
+
+Through the server on one CPU, 1 KiB and 4 KiB GETs at 8 x 16 pipelined: within the spread
+(the server spends 0.9-1.5 µs a request; the saving is some 25 ns of it).
+
+### Short TTLs: memcached's TEMP queue, not kept
+
+The replays dropped TTLs, since a replay runs far faster than the trace's time. With `TTL=1`
+the in-process engine now follows the trace's time (`Cache::advance`), writes keep the TTL the
+trace records, a fill takes its key's last written TTL, and the crawler runs on that clock
+(`Cache::crawl`, both behind `test-util`). Meta's `mc-1` records TTLs from 5 s to 2 days over
+its 54 minutes; at 256 MiB 118k of its entries expire beside 150k evicted. Miss ratios with
+TTLs honoured are those without them to within 0.0003.
+
+The TEMP rule as CAR can have it: an entry due to expire within a threshold is evicted when it
+reaches a tail, whatever its hits, so it is never moved to FREQUENT. Meta `mc-1`, three runs
+each, miss ratio:
+
+| threshold | 16 MiB | 64 MiB | 256 MiB |
+|---|---|---|---|
+| none | 0.2212-0.2233 | 0.1419-0.1425 | 0.0956-0.0958 |
+| 10 s | 0.2224-0.2230 | 0.1420-0.1425 | 0.0957 |
+| 61 s (memcached's) | 0.2231-0.2235 | 0.1425-0.1428 | 0.0957-0.0960 |
+| 300 s | 0.2232 | 0.1444 | 0.0966 |
+| 61 s, no ghost | 0.2241 | 0.1431 | 0.0961 |
+
+Nothing gained, and more misses from 300 s on. memcached's TEMP queue also saves it the bumps
+of its LRU lists; a hit here is already a flag store, so there is nothing for it to save.
+Twitter's samples cover minutes and their shortest TTLs are an hour, so they cannot show it.
+
+### A smaller header: upper bound only
+
+memcached does not store an item's hash (it recomputes it) and keeps the key length in a byte.
+A 24-byte header here would mean dropping the stored hash, which the slab's compactor reads
+from chunks that may be in reuse while it looks (that is why it is an atomic in the header),
+or limiting keys to 64 KiB and packing several fields. Before building either, the engine was
+charged as if every header were 8 bytes shorter (`charge` rounding `size - 8`), which is the
+most it could give in hit ratio:
+
+| | as it is | 8 bytes less | |
+|---|---|---|---|
+| Meta 16 MiB | 0.2223 | 0.2205 | -0.0018 |
+| Meta 64 MiB | 0.1422 | 0.1415 | -0.0007 |
+| Twitter 44, 2 MiB | 0.3135 | 0.3113 | -0.0022 |
+| Twitter 44, 8 MiB | 0.2236 | 0.2221 | -0.0015 |
+| Twitter 29, 32 MiB | 0.4543 | 0.4531 | -0.0012 |
+| synthetic, Wikimedia, larger sizes | | | within 0.0004 |
+
+Chunks are rounded to the slab's step, so 8 bytes less only changes the entries that sit just
+above a step. Not worth giving up the stored hash for.
+
+### Chunks in 16-byte steps
+
+memcached rounds chunks to 8 bytes; these were rounded to 32 so that the 32-byte header never
+crossed a cache line. At 16 (and 32 at least, so that the class the slab reads at byte 22 is
+always inside a chunk) half the padding goes again, and a header crosses a line in one of the
+four positions a chunk can start at.
+
+`bench/hitratio/mem.sh 256`, server, two runs each:
+
+| value | 16 B | 50 B | 70 B | 100 B | 140 B | 200 B | 300 B | 500 B | 1,000 B | 4,000 B |
+|---|---|---|---|---|---|---|---|---|---|---|
+| step 32, items | 3,035-3,043k | 1,748k | 1,748k | 1,433-1,444k | 1,224k | 944-949k | 703-704k | 444k | 244-248k | 63.6-64.6k |
+| step 16, items | 3,029-3,038k | **1,906-1,933k** | 1,748k | 1,419-1,458k | 1,224k | 920-942k | 704k | 449-450k | 247k | 63.9-64.9k |
+
+A value size gains where its entry lands just above a multiple of 32 (50 B: 103-byte entries,
+112-byte chunks instead of 128); elsewhere the two are the same chunk. Miss ratios, in process
+and over TCP (two runs each over TCP):
+
+| | step 32 | step 16 |
+|---|---|---|
+| Twitter 44, 2 MiB, in process | 0.3135 | **0.3056** |
+| Twitter 44, 8 MiB, in process | 0.2234 | **0.2176** |
+| Twitter 44, 2 MiB, server | 0.3251-0.3271 | **0.3167-0.3178** |
+| Twitter 52, 8 MiB, server | 0.3549-0.3650 | 0.3625-0.3654 |
+| Twitter 29, 32 MiB, server | 0.4571-0.4580 | 0.4557-0.4568 |
+| Twitter 24, 45, server | level | level |
+| synthetic zipf / lfu / turn, in process | 0.1971 / 0.7533 / 0.5662 | 0.1956 / 0.7521 / 0.5637 |
+| Meta, Wikimedia, in process | | within 0.0005 |
+
+Cluster 52 at 8 MiB spreads that much in both builds. CPU: GETs, overwrites and evicting
+writes in process with 56-byte values (112-byte chunks, so a quarter of the headers across two
+lines), and the server on one CPU with 248-byte values (304-byte chunks) at 30 % SETs (median
+0.698 against 0.695 µs a request) and GETs, all within the spread. Peak resident memory of the
+Twitter replays level, now and then 1-3 MiB higher.
+
+A harness note: an engine driven without the crawler thread must call `Cache::relocate`, or
+spans picked for evacuation never empty. The first measurement of the 16-byte step without it
+held 30 % fewer items.
+
+### Quiet answers: upper bound only
+
+memcached's `noreply` (and its meta protocol's quiet mode) spares a pipelined text command its
+answer, and with it a write. Here the answers to a burst of pipelined requests already go out in
+one send, so a quiet flag would only take 5-byte answers out of that send: 1.6 ns each against
+the 715-840 ns of the SET they answer (0.2 %), measured in process. Not worth a protocol change
+in both clients.
+
+### This round's build against round 38's
+
+The server on CPU 0, `oxicache-cli bench --batch 1` on CPUs 1-3, keys prefilled, 6 s runs, the
+two builds alternated three times (the 16 KiB row seven): requests per second and µs of the
+server's CPU per request, as ranges.
+
+| profile | round 38 | round 39 |
+|---|---|---|
+| 400k keys, 256 B, GETs, 64 x 16 | 1.50-1.75M, 0.549-0.562 | 1.49-1.63M, 0.517-0.530 |
+| 400k keys, 256 B, GETs, 256 x 1 | 211-249k, 4.00-4.72 | 240-290k, 3.44-4.15 |
+| 400k keys, 256 B, 30 % SETs, 64 x 16 | 1.30-1.58M, 0.612-0.686 | 1.20-1.83M, 0.515-0.763 |
+| 400k keys, 256 B, 30 % SETs, 256 x 1 | 217-244k, 4.10-4.57 | 214-282k, 3.54-4.64 |
+| 400k keys, 1 KiB, GETs, 64 x 16 | 1.02-1.39M, 0.716-0.969 | 1.15-1.39M, 0.713-0.866 |
+| 40k keys, 16 KiB, GETs, 64 x 16 | 158-196k, 4.31-5.35 | 160-219k, 4.17-5.63 |
+
+Level within this VM's spread on every row (the unpipelined rows move between 3.4 and 6.2 µs
+from one run to the next for either build).
+
+Meta `mc-1` and Wikimedia `text-0` over TCP (round 38's replays: 2M lines, 400k of warm-up),
+miss / byte miss, resident MiB at the end and at the peak:
+
+| trace | limit | round 38 | round 39 |
+|---|---|---|---|
+| Meta `mc-1` | 64 MiB | 0.1457 / 0.0955, 67 (71) | 0.1463 / 0.0987, 67 (71) |
+| Meta `mc-1` | 256 MiB | 0.0961 / 0.0311, 259 (264) | 0.0961 / 0.0304, 260 (264) |
+| Wikimedia `text-0` | 256 MiB | 0.8486 / 0.7828, 254 (269) | 0.8487 / 0.7833, 261 (269) |
+
+`bench/hitratio/mem.sh 256`, with memcached 1.6.24 beside them:
+
+| value | round 38: items, RSS MiB | round 39: items, RSS MiB | memcached: items, RSS MiB |
+|---|---|---|---|
+| 16 B | 2,982k, 246 | 2,993k, 249 | 2,796k, 277 |
+| 50 B | 1,748k, 250 | **1,889k**, 260 | 1,766k, 277 |
+| 100 B | 1,443k, 255 | 1,438k, 255 | 1,398k, 269 |
+| 200 B | 941k, 261 | 924k, 258 | 883k, 269 |
+| 500 B | 444k, 258 | **453k**, 262 | 447k, 266 |
+| 1,000 B | 248k, 261 | 246k, 262 | 227k, 264 |
+| 4,000 B | 64.6k, 259 | 64.9k, 260 | 58.9k, 262 |
+
+More items than memcached in less memory on every row now: at 50 B round 38 held 1 % fewer
+than memcached, and at 500 B (round 38's 3 % fewer in its own table) it is level to 1 % more.
