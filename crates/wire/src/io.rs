@@ -398,11 +398,7 @@ impl FrameWriter {
         if b.len() < self.inline_limit {
             self.put_slice(&b);
         } else {
-            if !self.chunk.is_empty() {
-                self.pieces.push(Piece::Own(self.chunk.split()));
-            }
-            self.len += b.len();
-            self.pieces.push(Piece::Shared(b));
+            self.push_body(Piece::Shared(b));
         }
     }
 
@@ -432,12 +428,18 @@ impl FrameWriter {
         if held.len < self.inline_limit {
             self.put_slice(&held);
         } else {
-            if !self.chunk.is_empty() {
-                self.pieces.push(Piece::Own(self.chunk.split()));
-            }
-            self.len += held.len;
-            self.pieces.push(Piece::Held(held));
+            self.push_body(Piece::Held(held));
         }
+    }
+
+    /// Queue a body that is written from where it is, after what the chunk
+    /// holds.
+    fn push_body(&mut self, body: Piece) {
+        if !self.chunk.is_empty() {
+            self.pieces.push(Piece::Own(self.chunk.split()));
+        }
+        self.len += body.len();
+        self.pieces.push(body);
     }
 
     /// Append a whole frame with an owned body.
