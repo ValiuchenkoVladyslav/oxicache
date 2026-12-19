@@ -437,7 +437,13 @@ impl Entry {
         // pages; entries beyond it get pages of their own.
         let (p, class) = match slab::alloc(size) {
             Some((p, class)) => (p.cast::<Header>(), class),
-            None => (large::alloc(size).cast::<Header>(), LARGE_CLASS),
+            None => {
+                let p = large::alloc(size).cast::<Header>();
+                // A large entry's pages are new memory: the slab gives up
+                // free pages if that takes the process over its limit.
+                slab::relieve();
+                (p, LARGE_CLASS)
+            }
         };
         // SAFETY: the chunk holds `size` bytes; the header is written
         // before use, then the key; the value's bytes are the caller's.

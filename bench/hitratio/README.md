@@ -108,8 +108,9 @@ How a trace is replayed (`src/trace.rs`; the three formats are read by `src/form
   as memcached fits its slab pages. `lib` runs no background thread, so it charges live entries
   only and holds a little more than the server at the same size. `MAINT=<n>` makes it do what the
   server's thread does, every `n` requests (the server does it every quarter of a second, which
-  is some 1,000 to 5,000 requests of these replays): the miss ratio is then the server's to
-  within 0.001 on Meta's and Wikimedia's traces, in a few seconds instead of minutes.
+  is some 1,000 to 5,000 requests of these replays): a few seconds instead of minutes, for
+  comparing changes to the slab. It is not the server's number: the server also makes room for
+  its request buffers, and here the process is the replay itself.
 - Each line reports the miss ratio and the byte miss ratio of the measured GETs; `run` measures
   after a warm-up of the first fifth (`WARM`, `REQUESTS` override). The oxicache values are
   sized so that their MessagePack encoding, which is what the server stores, has the recorded

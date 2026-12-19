@@ -17,8 +17,9 @@
 //! The capacity bounds the memory the entries make resident, as memcached's
 //! limit bounds its slab pages: each entry is charged its allocation and
 //! its index and queue slots, and [`Cache::rebalance`] (run by the same
-//! thread) takes off the capacity whatever else the entries' memory holds:
-//! chunks free in the slab's size classes, memory retired and not freed yet.
+//! thread) takes off the capacity whatever else is resident: chunks free in
+//! the slab, memory retired and not freed yet, and what the rest of the
+//! process has grown by, so that the process stays within the capacity.
 //! The slab moves entries out of the spans it empties, so memory freed in
 //! one size class serves the others (see `slab`), and entries beyond the
 //! slab hold whole pages of their own and nothing around them (`large`).
@@ -45,6 +46,7 @@
 mod clock;
 mod counters;
 pub mod epoch;
+mod heap;
 mod large;
 mod shard;
 mod slab;
@@ -99,6 +101,12 @@ pub struct Cache {
     per_shard: usize,
     /// GET and DEL counts, on a line per thread rather than per shard.
     counters: Counters,
+    /// Resident memory that is not the entries', at the first
+    /// [`rebalance`](Self::rebalance): the program itself.
+    outside: std::sync::OnceLock<usize>,
+    /// What is kept back from the budget because the process's peaks were
+    /// over what it may come to.
+    grown: std::sync::atomic::AtomicUsize,
     /// The shards' budgets, summed, as the last `rebalance` left them.
     budget: std::sync::atomic::AtomicUsize,
     /// Added to the clock, so tests can move time forward.
@@ -141,6 +149,8 @@ impl Cache {
             hasher: rapidhash::fast::RandomState::default(),
             capacity: capacity.get(),
             per_shard: per,
+            outside: std::sync::OnceLock::new(),
+            grown: Default::default(),
             budget: std::sync::atomic::AtomicUsize::new(capacity.get() - capacity.get() / 16),
             counters: Counters::new(
                 std::thread::available_parallelism().map_or(n, |p| p.get().max(n)),
@@ -478,26 +488,37 @@ impl Cache {
         &self.shards[idx]
     }
 
-    /// Fit the memory the entries make resident into the capacity.
+    /// Fit the process's memory into the capacity.
     ///
     /// The entries are charged what they take themselves: a slab chunk
     /// or, beyond the slab, whole pages, plus their slots. What is resident
-    /// besides is taken off the shards' budgets here: chunks free in a size
-    /// class's list or in a thread's cache, chunks and pages retired but
-    /// not freed yet, the pages kept warm for the next large entries, the
-    /// slab's bitmaps, and the slab's pool beyond one of its units (the
-    /// slab takes and gives back whole units, a 2 MiB huge page or 256 KiB
-    /// for a small cache, so up to one is always partly free, and any
-    /// class can use it without the process growing). So the slab's
-    /// resident memory, plus the large entries' pages and every entry's
-    /// slots, stays within the capacity and one unit.
+    /// besides is taken off the shards' budgets here:
     ///
-    /// First the slab gets to shrink that remainder (`slab::maintain`): it
-    /// evacuates the spans with the most free chunks, harder while the
+    /// - of the entries' memory, what holds no entry: the slab's pool,
+    ///   chunks free in a size class's list or in a thread's cache, chunks
+    ///   and pages retired but not freed yet, the pages kept warm for the
+    ///   next large entries;
+    /// - what the process's peak since the last call (the kernel's own
+    ///   mark, `VmHWM`, reset at each call, so nothing in between is
+    ///   missed) is over the capacity, what the program was at the first
+    ///   call and a fixed 2 MiB: a quarter of it each time, let go again an
+    ///   eighth of the room at a time once the peaks are under. That is
+    ///   room for the buffers of requests under way, as much as they turn
+    ///   out to need.
+    ///
+    /// So the process settles within the capacity, what the program takes
+    /// when it starts, and those 2 MiB: it is not killed for memory because
+    /// its cache was given what the machine had left. What grows faster
+    /// than a call follows the last can still pass that for a moment; the
+    /// slab is told the limit and gives free pages back the moment the
+    /// entries' memory passes it (`slab::relieve`).
+    ///
+    /// Resetting `VmHWM` means it no longer shows the process's peak since
+    /// it started.
+    ///
+    /// First the slab gets to shrink what it holds idle (`slab::maintain`):
+    /// it evacuates the spans with the most free chunks, harder while the
     /// cache is full.
-    ///
-    /// What the rest of the process holds is not counted: the program
-    /// itself, and its buffers for requests under way.
     ///
     /// The slab is shared by the process, so this assumes one cache uses
     /// it; with more, each counts the others' entries as overhead (the
@@ -516,10 +537,38 @@ impl Cache {
         large::set_warm_limit(large::in_use() / WARM_SHARE);
         let u = slab::usage();
         let ours = u.mapped + large::in_use() + large::warm();
-        let over = ours
-            .saturating_sub(live)
-            .saturating_sub(u.pool.min(slab::unit()))
-            + u.mapped / slab::META_SHARE;
+        // The process at its most since the last call, against what it may
+        // come to: the capacity, what the program was at the first call,
+        // and a fixed allowance. What the peak is over is kept back from
+        // the budget, a quarter of it at a time (memory the entries give
+        // up takes a few calls to leave the process, and the whole excess
+        // each time would be kept back several times over); and what is
+        // kept back is let go once the peaks are under, an eighth of
+        // the room at a time. So the budget settles where the peaks just fit:
+        // room is left for buffers of requests under way and for the
+        // entries' memory that comes and goes between two calls, as much
+        // as they turn out to need and no more.
+        if let Some(peak) = heap::peak() {
+            let base = *self.outside.get_or_init(|| peak.saturating_sub(ours));
+            let limit = self.capacity + base + OUTSIDE_FREE;
+            let kept = self.grown.load(Relaxed);
+            let kept = if peak > limit {
+                kept + (peak - limit) / 4
+            } else {
+                kept.saturating_sub((limit - peak) / 8)
+            };
+            self.grown.store(kept.min(self.capacity / 2), Relaxed);
+        }
+        let over = ours.saturating_sub(live) + self.grown.load(Relaxed);
+        // What the entries' memory may come to at any moment: past it (by
+        // more than what comes and goes between two calls), the slab gives
+        // free pages back at once rather than wait for a unit to empty.
+        slab::set_limit(
+            self.capacity
+                .saturating_sub(used - live)
+                .saturating_sub(self.grown.load(Relaxed)),
+            (self.capacity / 128).max(1 << 20),
+        );
         let fits = self.capacity.saturating_sub(over).max(self.capacity / 2);
         // Down at once; up a step at a time, and only while the entries
         // are at the budget. It starts a sixteenth short of the capacity:
@@ -527,7 +576,7 @@ impl Cache {
         // nobody's until the slab has it back, and the first steps up are
         // taken with that already counted.
         let at_budget = used + was / 64 >= was;
-        let step = if at_budget { self.capacity / 128 } else { 0 };
+        let step = if at_budget { self.capacity / 64 } else { 0 };
         let budget = fits.min(was + step);
         self.budget.store(budget, Relaxed);
         for s in self.shards.iter() {
@@ -617,6 +666,9 @@ const CRAWL_IDLE: Duration = Duration::from_millis(100);
 /// How often the crawler thread fits the slab into the budget
 /// ([`Cache::rebalance`]).
 const REBALANCE_EVERY: Duration = Duration::from_millis(250);
+/// What the process may come to at its peaks beyond the capacity and what
+/// the program takes when it starts, before the budget gives way.
+const OUTSIDE_FREE: usize = 2 << 20;
 /// The share of the large entries' bytes that may stay resident after
 /// their entries are gone, for the large entries that follow (1/64): what
 /// that saves in page faults costs that much of the capacity.

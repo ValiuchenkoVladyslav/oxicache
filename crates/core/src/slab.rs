@@ -57,6 +57,12 @@
 //! per looked-up key), which is never split, or, for a small cache, a span
 //! on small pages ([`use_small_units`]). No chunk crosses a unit's end.
 //!
+//! Emptying a unit takes moving what lives in it. When the process is over
+//! what it may hold and cannot wait for that (the cache tells the slab its
+//! limit, [`set_limit`]), the whole pages inside free extents go back to
+//! the kernel at once ([`relieve`]); that splits huge pages, so it is only
+//! done past the limit and a margin.
+//!
 //! Sizes above [`MAX_SLAB`] are not served; those go to [`large`](super::large).
 
 use std::cell::RefCell;
@@ -105,9 +111,6 @@ const _: () = assert!(REGION.is_multiple_of(HUGE) && HUGE.is_multiple_of(SPAN));
 const _: () = assert!(MAX_SLAB <= SPAN);
 /// Words of a span's bitmap of chunk starts.
 const WORDS: usize = SPAN / STEP / 64;
-/// What the slab keeps about its memory is 1/`META_SHARE` of it: the
-/// bitmaps, a bit per [`STEP`].
-pub(crate) const META_SHARE: usize = STEP * 8;
 
 /// What the arena takes from the kernel and gives back to it at a time: a
 /// huge page, or a span in a process that asked for small units.
@@ -289,6 +292,9 @@ struct Pages {
     len: usize,
     /// Draining units, each with the tick it started at.
     draining: Vec<(usize, u64)>,
+    /// The extents whose whole pages went back to the kernel while they
+    /// wait in the pool ([`Pages::shed`]), by start, with those bytes.
+    shed: BTreeMap<usize, usize>,
 }
 
 static PAGES: Mutex<Pages> = Mutex::new(Pages::new());
@@ -302,6 +308,47 @@ static FREE: AtomicUsize = AtomicUsize::new(0);
 /// Of those, the bytes in classes without a magazine, which go back to the
 /// pool when it cannot serve a chunk ([`Pages::consolidate`]).
 static FREE_LARGE: AtomicUsize = AtomicUsize::new(0);
+/// Bytes of the pool that are not resident: pages of free extents given
+/// back to the kernel under pressure ([`Pages::shed`]).
+static SHED: AtomicUsize = AtomicUsize::new(0);
+/// What the slab's resident memory and the large entries' may come to
+/// together, and by how much they may pass it before free extents' pages
+/// are given back ([`relieve`]). Set by the cache.
+static LIMIT: AtomicUsize = AtomicUsize::new(usize::MAX);
+static LIMIT_SLACK: AtomicUsize = AtomicUsize::new(0);
+/// The page size assumed when pages of free extents are given back, and
+/// the least worth a call.
+const PAGE: usize = 4096;
+const SHED_MIN: usize = 2 * PAGE;
+
+/// Tell the slab what its resident memory and the large entries' may come
+/// to together, and by how much they may pass it.
+pub(crate) fn set_limit(limit: usize, slack: usize) {
+    LIMIT.store(limit, Relaxed);
+    LIMIT_SLACK.store(slack, Relaxed);
+}
+
+/// If the slab's resident memory and the large entries' are over their
+/// limit by more than its slack, give pages of free extents back to the
+/// kernel until they are not. Called where memory has just been taken.
+#[inline]
+pub(crate) fn relieve() {
+    let limit = LIMIT.load(Relaxed);
+    let held = (MAPPED.load(Relaxed) + super::large::in_use() + super::large::warm())
+        .saturating_sub(SHED.load(Relaxed));
+    if held > limit.saturating_add(LIMIT_SLACK.load(Relaxed)) {
+        relieve_now(held - limit);
+    }
+}
+
+#[cold]
+fn relieve_now(over: usize) {
+    #[cfg(all(target_os = "linux", not(miri)))]
+    PAGES.lock().shed(over);
+    #[cfg(not(all(target_os = "linux", not(miri))))]
+    let _ = over;
+}
+
 /// Spans evacuating now; the fast paths look for evacuating spans only
 /// while this is not zero.
 static EVACUATING: AtomicUsize = AtomicUsize::new(0);
@@ -338,6 +385,7 @@ impl Pages {
             next: 0,
             len: 0,
             draining: Vec::new(),
+            shed: BTreeMap::new(),
         }
     }
 
@@ -354,6 +402,7 @@ impl Pages {
         {
             self.by_addr.remove(&pa);
             self.by_len.remove(&(pl, pa));
+            self.warmed(pa);
             a = pa;
             len += pl;
         }
@@ -362,12 +411,55 @@ impl Pages {
             && let Some(nl) = self.by_addr.remove(&end)
         {
             self.by_len.remove(&(nl, end));
+            self.warmed(end);
             len += nl;
         }
         self.by_addr.insert(a, len);
         if carvable(a) {
             self.by_len.insert((len, a));
         }
+    }
+
+    /// The extent at `a` is one no more (taken, or merged into another):
+    /// whatever of it was not resident will be again as it is used.
+    #[inline]
+    fn warmed(&mut self, a: usize) {
+        if !self.shed.is_empty()
+            && let Some(n) = self.shed.remove(&a)
+        {
+            SHED.fetch_sub(n, Relaxed);
+        }
+    }
+
+    /// Give the whole pages of free extents back to the kernel, the
+    /// longest extents first, until about `want` bytes have gone; the
+    /// extents stay in the pool, and their pages come back as they are
+    /// carved. For when the process is over what it may hold and cannot
+    /// wait for units to be emptied: it splits huge pages, which a unit
+    /// given back whole does not. Returns the bytes given back.
+    fn shed(&mut self, want: usize) -> usize {
+        let mut gone = 0;
+        let mut picked = Vec::new();
+        for &(len, a) in self.by_len.iter().rev() {
+            if gone >= want || len < 2 * SHED_MIN {
+                break;
+            }
+            if self.shed.contains_key(&a) {
+                continue;
+            }
+            let from = a.next_multiple_of(PAGE);
+            let to = (a + len) & !(PAGE - 1);
+            if to > from && to - from >= SHED_MIN {
+                picked.push((a, from, to - from));
+                gone += to - from;
+            }
+        }
+        for (a, from, n) in picked {
+            decommit(from, n);
+            self.shed.insert(a, n);
+        }
+        SHED.fetch_add(gone, Relaxed);
+        gone
     }
 
     /// Put the extents that start in `[from, to)` among those chunks are
@@ -398,6 +490,7 @@ impl Pages {
             };
             self.by_len.remove(&(len, a));
             self.by_addr.remove(&a);
+            self.warmed(a);
             POOL.fetch_sub(len, Relaxed);
             let before = left;
             // An extent may run on into a span that is evacuating.
@@ -436,6 +529,7 @@ impl Pages {
                 continue;
             }
             self.by_addr.remove(&a);
+            self.warmed(a);
             POOL.fetch_sub(len, Relaxed);
             let take = if len - size <= slack(size) && len <= MAX_SLAB {
                 len
@@ -500,6 +594,20 @@ impl Pages {
         let huge = self.cold.pop_first().expect("a fresh region has units");
         MAPPED.fetch_add(unit(), Relaxed);
         self.insert(huge, unit());
+        // One more unit resident: if that is over the limit, the pages of
+        // other free extents go back.
+        #[cfg(all(target_os = "linux", not(miri)))]
+        {
+            let limit = LIMIT.load(Relaxed);
+            let held = (MAPPED.load(Relaxed) + super::large::in_use() + super::large::warm())
+                .saturating_sub(SHED.load(Relaxed));
+            if held > limit.saturating_add(LIMIT_SLACK.load(Relaxed)) {
+                // Not the unit just made resident: it is about to be used.
+                self.by_len.remove(&(unit(), huge));
+                self.shed(held - limit);
+                self.by_len.insert((unit(), huge));
+            }
+        }
     }
 
     /// Give the units that are wholly free back to the kernel, whole, so
@@ -515,6 +623,7 @@ impl Pages {
         for huge in whole {
             self.by_addr.remove(&huge);
             self.by_len.remove(&(unit(), huge));
+            self.warmed(huge);
             POOL.fetch_sub(unit(), Relaxed);
             decommit(huge, unit());
             huge_of(huge).drain.store(false, Relaxed);
@@ -918,7 +1027,8 @@ pub fn free(p: NonNull<u8>, class: u16) {
 /// What the slab holds.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Usage {
-    /// Bytes of units that are resident: chunks and the pool.
+    /// Bytes of the slab that are resident: chunks and the pool, less the
+    /// pages of free extents given back to the kernel under pressure.
     pub mapped: usize,
     /// Bytes of the pool, which a chunk of any class can be carved from:
     /// free extents in resident units, and the free chunks of the
@@ -935,8 +1045,8 @@ pub struct Usage {
 
 pub fn usage() -> Usage {
     Usage {
-        mapped: MAPPED.load(Relaxed),
-        pool: POOL.load(Relaxed) + FREE_LARGE.load(Relaxed),
+        mapped: MAPPED.load(Relaxed).saturating_sub(SHED.load(Relaxed)),
+        pool: (POOL.load(Relaxed) + FREE_LARGE.load(Relaxed)).saturating_sub(SHED.load(Relaxed)),
         free: FREE.load(Relaxed),
         evacuating: EVACUATING.load(Relaxed),
         moved: MOVED.load(Relaxed),
@@ -1224,7 +1334,8 @@ impl Pages {
         }
         let resident = MAPPED.load(Relaxed);
         let allowed = unit() + resident / 128;
-        let pool = POOL.load(Relaxed) + FREE_LARGE.load(Relaxed);
+        let pool =
+            (POOL.load(Relaxed) + FREE_LARGE.load(Relaxed)).saturating_sub(SHED.load(Relaxed));
         if pool <= allowed {
             return Vec::new();
         }
@@ -1386,6 +1497,35 @@ mod tests {
         for i in [0, 4, 5, 6, 7] {
             pages.uncarve(out[i], 64);
         }
+        give_back(pages, huge);
+    }
+
+    /// Under pressure the whole pages of free extents go back to the
+    /// kernel; the extents stay in the pool, and count as resident again
+    /// once they are carved or merged.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[test]
+    fn free_extents_shed_their_pages() {
+        let (mut pages, huge) = private_page();
+        let (a, _) = pages.carve_large(4096);
+        let (b, _) = pages.carve_large(32 << 10);
+        let (c, _) = pages.carve_large(4096);
+        // A 32 KiB hole between two chunks, and the rest of the unit.
+        pages.uncarve(b, 32 << 10);
+        let gone = pages.shed(usize::MAX);
+        assert!(gone >= (32 << 10) - 2 * PAGE, "{gone}");
+        assert_eq!(pages.shed.values().sum::<usize>(), gone);
+        assert_eq!(pages.shed(usize::MAX), 0, "not twice");
+        // Carved again, the hole's pages are the process's again.
+        let (d, _) = pages.carve_large(32 << 10);
+        assert_eq!(d, b);
+        assert!(!pages.shed.contains_key(&b));
+        // SAFETY: the chunk is 32 KiB of usable memory, zeroed or not.
+        unsafe { std::ptr::write_bytes(d as *mut u8, 7, 32 << 10) };
+        for (p, len) in [(a, 4096), (d, 32 << 10), (c, 4096)] {
+            pages.uncarve(p, len);
+        }
+        assert!(pages.shed.is_empty(), "merged extents are counted resident");
         give_back(pages, huge);
     }
 
