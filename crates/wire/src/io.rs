@@ -184,7 +184,7 @@ impl std::ops::Deref for Piece {
 /// cache entry's reference), queued as the handle itself: no allocation
 /// to wrap it, as `Bytes::from_owner` makes for every one. Released once
 /// written or dropped.
-pub struct Held {
+struct Held {
     ptr: *const u8,
     len: usize,
     owner: *const (),
