@@ -8,7 +8,7 @@ description = "In-memory sharded cache engine with adaptive eviction (CAR) and T
 [dependencies]
 thiserror.workspace = true
 rapidhash = { version = "4.5", default-features = false, features = ["std"] }
-parking_lot = "0.13"
+parking_lot.workspace = true
 libc = "0.2"
 
 [features]

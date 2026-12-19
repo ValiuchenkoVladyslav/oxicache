@@ -53,13 +53,14 @@ use std::collections::BinaryHeap;
 use std::io::{self, BufRead};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
 use io_uring::{cqueue, opcode, squeue, types};
 use oxicache_core::epoch::{self, Guard};
 use oxicache_wire::io::{BUF, MAX_IOV};
+use parking_lot::Mutex;
 use tracing::debug;
 
 use crate::tcp::{Acceptor, Permit};
@@ -214,7 +215,7 @@ impl Mailbox {
     }
 
     fn send(&self, cmd: Cmd) {
-        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let mut q = self.queue.lock();
         let wake = q.is_empty();
         q.push(cmd);
         drop(q);
@@ -721,8 +722,7 @@ impl Worker {
     }
 
     fn on_wake(&mut self, guard: &Guard) {
-        let cmds =
-            std::mem::take(&mut *self.mailbox.queue.lock().unwrap_or_else(|e| e.into_inner()));
+        let cmds = std::mem::take(&mut *self.mailbox.queue.lock());
         for cmd in cmds {
             match cmd {
                 Cmd::Conn(new) => self.adopt(new, guard),

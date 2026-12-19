@@ -336,6 +336,7 @@ dependencies = [
  "libc",
  "oxicache-core",
  "oxicache-wire",
+ "parking_lot",
  "rustls",
  "rustls-pki-types",
  "socket2",
