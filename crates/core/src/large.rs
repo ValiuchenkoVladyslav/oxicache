@@ -43,21 +43,19 @@ pub fn set_warm_limit(limit: usize) {
     }
 }
 
-/// The page size; entries are rounded up to it.
+/// The kernel's page size: large entries are rounded up to it, and the
+/// slab gives free memory back in whole pages.
 #[inline]
-fn page() -> usize {
-    static PAGE: AtomicUsize = AtomicUsize::new(0);
-    let p = PAGE.load(Relaxed);
-    if p != 0 {
-        return p;
-    }
-    #[cfg(all(unix, not(miri)))]
-    // SAFETY: sysconf only reads a constant.
-    let p = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(4096);
-    #[cfg(any(not(unix), miri))]
-    let p = 4096;
-    PAGE.store(p, Relaxed);
-    p
+pub(crate) fn page() -> usize {
+    static PAGE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PAGE.get_or_init(|| {
+        #[cfg(all(unix, not(miri)))]
+        // SAFETY: sysconf only reads a constant.
+        let p = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(4096);
+        #[cfg(any(not(unix), miri))]
+        let p = 4096;
+        p
+    })
 }
 
 /// What an entry of `size` bytes takes: whole pages.

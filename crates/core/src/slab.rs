@@ -316,10 +316,8 @@ static SHED: AtomicUsize = AtomicUsize::new(0);
 /// are given back ([`relieve`]). Set by the cache.
 static LIMIT: AtomicUsize = AtomicUsize::new(usize::MAX);
 static LIMIT_SLACK: AtomicUsize = AtomicUsize::new(0);
-/// The page size assumed when pages of free extents are given back, and
-/// the least worth a call.
-const PAGE: usize = 4096;
-const SHED_MIN: usize = 2 * PAGE;
+/// Pages of a free extent worth a call to give back, at least.
+const SHED_PAGES: usize = 2;
 
 /// Tell the slab what its resident memory and the large entries' may come
 /// to together, and by how much they may pass it.
@@ -438,18 +436,20 @@ impl Pages {
     /// wait for units to be emptied: it splits huge pages, which a unit
     /// given back whole does not. Returns the bytes given back.
     fn shed(&mut self, want: usize) -> usize {
+        let page = super::large::page();
+        let least = SHED_PAGES * page;
         let mut gone = 0;
         let mut picked = Vec::new();
         for &(len, a) in self.by_len.iter().rev() {
-            if gone >= want || len < 2 * SHED_MIN {
+            if gone >= want || len < 2 * least {
                 break;
             }
             if self.shed.contains_key(&a) {
                 continue;
             }
-            let from = a.next_multiple_of(PAGE);
-            let to = (a + len) & !(PAGE - 1);
-            if to > from && to - from >= SHED_MIN {
+            let from = a.next_multiple_of(page);
+            let to = (a + len) & !(page - 1);
+            if to > from && to - from >= least {
                 picked.push((a, from, to - from));
                 gone += to - from;
             }
@@ -1513,7 +1513,10 @@ mod tests {
         // A 32 KiB hole between two chunks, and the rest of the unit.
         pages.uncarve(b, 32 << 10);
         let gone = pages.shed(usize::MAX);
-        assert!(gone >= (32 << 10) - 2 * PAGE, "{gone}");
+        assert!(
+            gone >= (32 << 10) - 2 * super::super::large::page(),
+            "{gone}"
+        );
         assert_eq!(pages.shed.values().sum::<usize>(), gone);
         assert_eq!(pages.shed(usize::MAX), 0, "not twice");
         // Carved again, the hole's pages are the process's again.
