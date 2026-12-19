@@ -112,10 +112,6 @@ pub struct Cache {
     /// Added to the clock, so tests can move time forward.
     #[cfg(any(test, feature = "test-util"))]
     skew: std::sync::atomic::AtomicU64,
-    /// The crawler [`crawl`](Self::crawl) steps, for replays on a clock of
-    /// their own.
-    #[cfg(any(test, feature = "test-util"))]
-    crawl: std::sync::OnceLock<parking_lot::Mutex<Crawler>>,
 }
 
 /// A point-in-time sum of the per-shard counters, plus the configured budget.
@@ -161,8 +157,6 @@ impl Cache {
             ),
             #[cfg(any(test, feature = "test-util"))]
             skew: Default::default(),
-            #[cfg(any(test, feature = "test-util"))]
-            crawl: Default::default(),
         }
     }
 
@@ -189,19 +183,6 @@ impl Cache {
     #[cfg(any(test, feature = "test-util"))]
     pub fn advance(&self, ms: u64) {
         self.skew.fetch_add(ms, Relaxed);
-    }
-
-    /// Do what the crawler thread of [`spawn_crawler`] does about expired
-    /// entries, on this cache's clock, until no pass is under way: for a
-    /// replay that moves the clock with [`advance`](Self::advance) and
-    /// wants the crawl to keep up with it.
-    #[cfg(any(test, feature = "test-util"))]
-    pub fn crawl(&self) {
-        let mut c = self
-            .crawl
-            .get_or_init(|| parking_lot::Mutex::new(self.crawler()))
-            .lock();
-        while c.step(self) {}
     }
 
     /// An expired entry a lookup found: reclaim it if that is free.
