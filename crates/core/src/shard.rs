@@ -67,6 +67,9 @@ const START_PCT: usize = 50;
 /// moves one; four follows a workload change four times sooner and costs
 /// nothing measurable on stable ones (docs/performance.md, round 23).
 const ADAPT: usize = 4;
+/// Entries from a queue's tail on that a replacement looks at for one of
+/// the slab class it makes room for (see [`Queues::evict_same_class`]).
+const SAME_CLASS_LOOK: usize = 16;
 /// Referenced tails one replacement moves on before it evicts the next tail
 /// whatever its bit says, which bounds the mutex hold of the write that
 /// follows a long run of reads.
@@ -942,6 +945,8 @@ struct Cx<'a> {
     /// shard that never held an entry with a deadline: the queue walks then
     /// skip the deadline test, so a cache without TTLs pays nothing for it.
     ms: u64,
+    /// Slab class of the entry room is being made for, or [`GLIBC_CLASS`].
+    want: u8,
 }
 
 impl Queues {
@@ -1091,8 +1096,15 @@ impl Queues {
             if self.expired != expired {
                 return true;
             }
+            let f = self.fifo[queue as usize]
+                .get(0)
+                .expect("a live front")
+                .flags()
+                .load(Relaxed);
+            if !(swept < SWEEP_MAX && self.stays(queue, f)) && self.evict_same_class(queue, cx) {
+                return true;
+            }
             let e = self.pop(queue).expect("a live front");
-            let f = e.flags().load(Relaxed);
             let twice = f & REFERENCED != 0;
             if queue == FREQUENT && e.stage().load(Relaxed) & ADMITTED_ONCE != 0 {
                 self.judge(1, twice as u32);
@@ -1105,22 +1117,73 @@ impl Queues {
                     .store(if once { ADMITTED_ONCE } else { 0 }, Relaxed);
                 self.promote(e);
             } else {
-                let mut note = if queue == FREQUENT { FROM_FREQUENT } else { 0 };
-                if once {
-                    note |= HIT_ONCE;
-                    self.judge(1, 0);
-                }
-                if queue == RECENT {
-                    self.recent_evictions += 1;
-                    if self.recent_evictions >= self.witness_at {
-                        self.take_witness(e.hash(), cx.index.len() as u64);
-                    }
-                }
-                self.drop_popped(e, Some(note), cx);
-                self.evicted += 1;
+                self.evict(queue, e, f, cx);
                 return true;
             }
         }
+    }
+
+    /// Whether an entry of `queue` with hit flags `f` moves on at the
+    /// tail rather than leave: hit twice, or once while those are admitted.
+    #[inline]
+    fn stays(&self, queue: u8, f: u8) -> bool {
+        f & REFERENCED != 0 || (queue == RECENT && f & HALF != 0 && self.admit_once)
+    }
+
+    /// Evict `e`, out of `queue` already, whose hit flags were `f`: out of
+    /// the index with a ghost that says where it came from.
+    fn evict(&mut self, queue: u8, e: Entry, f: u8, cx: &Cx) {
+        let mut note = if queue == FREQUENT { FROM_FREQUENT } else { 0 };
+        if queue == RECENT && f & REFERENCED == 0 && f & HALF != 0 {
+            note |= HIT_ONCE;
+            self.judge(1, 0);
+        }
+        if queue == RECENT {
+            self.recent_evictions += 1;
+            if self.recent_evictions >= self.witness_at {
+                self.take_witness(e.hash(), cx.index.len() as u64);
+            }
+        }
+        self.drop_popped(e, Some(note), cx);
+        self.evicted += 1;
+    }
+
+    /// The tail of `queue` is to leave, but its chunk is of another slab
+    /// class than the entry room is made for, and would stay free in its
+    /// class until the slab moved things around. If one of the next
+    /// [`SAME_CLASS_LOOK`] entries is of the class wanted and would leave
+    /// as well when its turn came, evict it instead: its chunk is the one
+    /// the new entry takes, as memcached evicts within the class that needs
+    /// room. They are all about as old as the tail. Returns whether it did.
+    fn evict_same_class(&mut self, queue: u8, cx: &Cx) -> bool {
+        let v = &self.fifo[queue as usize];
+        let want = cx.want;
+        if want == GLIBC_CLASS || v.get(0).is_some_and(|e| e.header().class == want) {
+            return false;
+        }
+        // Not into the young end of a short queue.
+        let look = SAME_CLASS_LOOK.min(v.len() / 2);
+        for i in 1..look {
+            if let Some(e) = v.get(i + 1) {
+                e.prefetch_header();
+            }
+        }
+        let Some(i) = (1..look).find(|&i| {
+            v.get(i).is_some_and(|e| {
+                let f = e.flags().load(Relaxed);
+                e.header().class == want && !e.expired(cx.ms) && !self.stays(queue, f)
+            })
+        }) else {
+            return false;
+        };
+        let e = self.fifo[queue as usize].take(i).expect("a live entry");
+        let f = e.flags().load(Relaxed);
+        if queue == FREQUENT && e.stage().load(Relaxed) & ADMITTED_ONCE != 0 {
+            self.judge(1, 0);
+        }
+        self.evict(queue, e, f, cx);
+        self.maybe_compact();
+        true
     }
 
     /// Tally the outcome of one-hit entries, and when [`JUDGE_AT`] are
@@ -1375,6 +1438,7 @@ impl Shard {
             index: &self.index,
             guard,
             ms: if deadline != 0 || had_ttl { now() } else { 0 },
+            want: entry.header().class,
         };
 
         let mut q = self.q.lock();
@@ -2553,6 +2617,35 @@ mod tests {
         for i in 0..10 {
             assert!(get(&s, &key(i)).is_some(), "lost key {i}");
         }
+    }
+
+    /// A write that needs room for a chunk of one slab class evicts an
+    /// entry of that class from near the tail rather than the tail itself,
+    /// when the tail is of another class and both would leave; with no
+    /// such entry near the tail, the tail goes.
+    #[test]
+    fn eviction_prefers_the_class_that_needs_room() {
+        // 40 entries: even keys 100-byte values, odd ones 1000-byte.
+        let (small, large) = (cost_of(key(0).len(), 100), cost_of(key(0).len(), 1000));
+        let s = Shard::new(20 * small + 20 * large);
+        for i in 0..40 {
+            set(&s, i, if i % 2 == 0 { 100 } else { 1000 });
+        }
+        assert_eq!(s.len(), 40);
+        // Room for one more large value: key 1, the oldest large entry,
+        // goes, not key 0 at the tail.
+        set(&s, 100, 1000);
+        assert!(get(&s, &key(0)).is_some(), "the tail is of another class");
+        assert!(get(&s, &key(1)).is_none(), "the oldest of the class leaves");
+        assert_eq!(s.len(), 40);
+        // A value of a class nobody near the tail has evicts the tail.
+        let before = s.len();
+        set(&s, 101, 5000);
+        assert!(get(&s, &key(0)).is_none());
+        assert!(s.len() < before + 1);
+        let g = epoch::pin();
+        walk(&s.q.lock());
+        drop(g);
     }
 
     #[test]
