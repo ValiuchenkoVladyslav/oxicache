@@ -1075,16 +1075,15 @@ pub fn map_huge(len: usize) -> NonNull<u8> {
     if len >= HUGE && unit() == HUGE {
         let p = map_anon(len + HUGE).as_ptr() as usize;
         let start = p.next_multiple_of(HUGE);
+        let head = start - p;
         // SAFETY: the slack before `start` and after `start + len` is ours
         // and unused; what is left is advised and nothing else.
         unsafe {
-            if start > p {
-                libc::munmap(p as *mut libc::c_void, start - p);
+            if head > 0 {
+                libc::munmap(p as *mut libc::c_void, head);
             }
-            let tail = p + len + HUGE - (start + len);
-            if tail > 0 {
-                libc::munmap((start + len) as *mut libc::c_void, tail);
-            }
+            // Never empty: `head` is under a huge page.
+            libc::munmap((start + len) as *mut libc::c_void, HUGE - head);
             libc::madvise(start as *mut libc::c_void, len, libc::MADV_HUGEPAGE);
             return NonNull::new_unchecked(start as *mut u8);
         }
