@@ -676,8 +676,11 @@ impl Entry {
         Self(p)
     }
 
+    /// The handle as a pointer, which keeps the entry alive until it is
+    /// turned back with [`from_raw`](Self::from_raw) and dropped: for a
+    /// caller that queues the value for a write without a wrapper of its own.
     #[inline]
-    pub(super) fn into_raw(self) -> *const std::ffi::c_void {
+    pub fn into_raw(self) -> *const std::ffi::c_void {
         let p = self.0.as_ptr() as *const std::ffi::c_void;
         std::mem::forget(self);
         p
@@ -688,7 +691,7 @@ impl Entry {
     /// reconstructed more times than it was leaked (use `ManuallyDrop` for
     /// borrowed views).
     #[inline]
-    pub(super) unsafe fn from_raw(p: *const std::ffi::c_void) -> Self {
+    pub unsafe fn from_raw(p: *const std::ffi::c_void) -> Self {
         // SAFETY: `into_raw` pointers come from a `NonNull`.
         Self(unsafe { NonNull::new_unchecked(p as *mut Header) })
     }
