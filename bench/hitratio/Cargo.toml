@@ -9,6 +9,8 @@ publish = false
 
 [dependencies]
 oxicache-client = { path = "../../crates/client-rs" }
-oxicache-core = { path = "../../crates/core" }
+# `test-util` for `Cache::advance` and `Cache::crawl`, which `TTL=1` replays
+# use; the clock is read only for entries with a TTL, so other replays pay nothing.
+oxicache-core = { path = "../../crates/core", features = ["test-util"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util"] }
 rmp-serde = "1"

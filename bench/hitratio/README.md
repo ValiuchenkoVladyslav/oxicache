@@ -96,7 +96,10 @@ How a trace is replayed (`src/trace.rs`; the three formats are read by `src/form
   its `-I` (1 MiB by default): a GET of one is not filled, and a SET of one deletes the key, as
   memcached does. Unset, only memcached refuses them; `wiki.sh` sets it to 1000000.
 - TTLs are ignored: a replay runs far faster than the week it records, so trace time and the
-  servers' clocks cannot be matched.
+  servers' clocks cannot be matched. `TTL=1` honours them in the in-process `lib` only: its
+  cache's clock follows each request's trace time, the trace's writes keep the TTL they record
+  (Meta's and Twitter's do), a fill takes the TTL of its key's last write in the trace, and the
+  crawler runs on that clock. `lib` then also prints how many entries expired and were evicted.
 - Over TCP, requests go in batches of GETs of distinct keys (then their fills) or of writes,
   cut so that every backend applies the trace in its exact order.
 - Both servers get the same memory limit (`--capacity <MiB>M`, `-m <MiB>`); `run` prints the

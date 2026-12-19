@@ -17,7 +17,11 @@
 //!   is not filled, and a SET of one deletes the key, which is what
 //!   memcached does with it.
 //! - TTLs are ignored: a replay runs far faster than the time it records,
-//!   so trace time and the servers' clocks cannot be matched.
+//!   so trace time and the servers' clocks cannot be matched. Except with
+//!   `TTL=1`, for the in-process `lib` only: its cache's clock is moved to
+//!   each request's trace time, the trace's writes keep the TTL they
+//!   record, a miss is filled with the TTL of the key's last write in the
+//!   trace (none if it had none), and the crawler runs on that clock.
 //!
 //! Over TCP, requests go in chunks, each cut into runs that are sent as one
 //! batch: GETs of distinct keys (then the fills for their misses), or a run
@@ -44,6 +48,9 @@ struct Op {
     fill: bool,
     /// Past the warm-up: counted.
     measured: bool,
+    /// Trace time (s) and, for a write or a fill, the TTL to give (s).
+    time: u64,
+    ttl: u64,
 }
 
 /// The trace on stdin, its format read from `name` and, for the formats
@@ -189,7 +196,7 @@ fn runs(ops: &[Op]) -> Vec<Range<usize>> {
 
 impl Backend {
     /// Apply `ops` in order; `hit[i]` says whether GET `i` hit.
-    async fn trace_chunk(&mut self, ops: &[Op], vals: &mut Values) -> Vec<bool> {
+    async fn trace_chunk(&mut self, ops: &[Op], vals: &mut Values, clock: &mut Clock) -> Vec<bool> {
         vals.reserve(ops.iter().map(|o| o.vsize).max().unwrap_or(0));
         let vals = &*vals;
         let mut hit = vec![false; ops.len()];
@@ -197,17 +204,19 @@ impl Backend {
             Backend::Lib(c) => {
                 for (op, h) in ops.iter().zip(&mut hit) {
                     maint(c);
+                    clock.follow(c, op.time);
                     let k = op.key.as_bytes();
                     let v = vals.raw(op.vsize).as_bytes();
+                    let ttl = op.ttl * 1000;
                     match op.kind {
                         Kind::Get => {
                             *h = c.get(k).is_some();
                             if !*h && op.fill {
-                                let _ = c.set(k, v);
+                                let _ = c.set_ex(k, v, ttl);
                             }
                         }
                         Kind::Set => {
-                            let _ = c.set(k, v);
+                            let _ = c.set_ex(k, v, ttl);
                         }
                         Kind::Del => {
                             c.del(k);
@@ -375,6 +384,31 @@ fn maint(c: &oxicache_core::Cache) {
 }
 
 /// `MAX_VALUE`, the largest value any backend is given; none by default.
+/// The `lib` cache's clock, moved to the trace's time with `TTL=1`
+/// (requests without a time leave it where it is), and the crawler stepped
+/// as it moves, as the server's thread steps it every 100 ms or sooner.
+#[derive(Default)]
+struct Clock {
+    /// Trace time (s) of the first request, and milliseconds moved so far.
+    start: Option<u64>,
+    moved: u64,
+}
+
+impl Clock {
+    fn follow(&mut self, c: &oxicache_core::Cache, time: u64) {
+        if time == 0 {
+            return;
+        }
+        let start = *self.start.get_or_insert(time);
+        let at = time.saturating_sub(start) * 1000;
+        if at > self.moved {
+            c.advance(at - self.moved);
+            self.moved = at;
+            c.crawl();
+        }
+    }
+}
+
 fn max_value() -> usize {
     std::env::var("MAX_VALUE").map_or(usize::MAX, |v| v.parse().expect("MAX_VALUE: bytes"))
 }
@@ -391,6 +425,10 @@ pub async fn replay(mut be: Backend, name: &str, format: &str, n: usize, warm: u
     let mut chunk: Vec<Op> = Vec::with_capacity(CHUNK);
     let mut seen = 0usize;
     let mut done = false;
+    let ttls = std::env::var("TTL").is_ok_and(|v| v == "1");
+    let mut clock = Clock::default();
+    // With `TTL=1`: the TTL of each key's last write, for its fills.
+    let mut last_ttl: HashMap<String, u64> = HashMap::new();
     while !done {
         chunk.clear();
         while chunk.len() < CHUNK {
@@ -412,6 +450,14 @@ pub async fn replay(mut be: Backend, name: &str, format: &str, n: usize, warm: u
                 Kind::Set if req.vsize > max => Kind::Del,
                 k => k,
             };
+            let ttl = if !ttls {
+                0
+            } else if kind == Kind::Set {
+                last_ttl.insert(req.key.clone().into_owned(), req.ttl);
+                req.ttl
+            } else {
+                last_ttl.get(req.key.as_ref()).copied().unwrap_or(0)
+            };
             for _ in 0..req.count {
                 chunk.push(Op {
                     kind,
@@ -419,10 +465,12 @@ pub async fn replay(mut be: Backend, name: &str, format: &str, n: usize, warm: u
                     vsize: req.vsize,
                     fill: kind == Kind::Get && fill && req.vsize > 0 && req.vsize <= max,
                     measured,
+                    time: if ttls { req.time } else { 0 },
+                    ttl,
                 });
             }
         }
-        let hit = be.trace_chunk(&chunk, &mut vals).await;
+        let hit = be.trace_chunk(&chunk, &mut vals, &mut clock).await;
         for (op, h) in chunk.iter().zip(hit) {
             if !op.measured {
                 continue;
@@ -440,6 +488,15 @@ pub async fn replay(mut be: Backend, name: &str, format: &str, n: usize, warm: u
                 Kind::Del => tally.dels += 1,
             }
         }
+    }
+    if let Backend::Lib(c) = &be
+        && ttls
+    {
+        let s = c.stats();
+        eprintln!(
+            "{name}: expired={} evicted={} items={}",
+            s.expired, s.evictions, s.items
+        );
     }
     // Drain memcached's noreply writes before exiting.
     if let Backend::Mc(s) = &mut be {
@@ -548,6 +605,8 @@ mod tests {
             vsize: 1,
             fill: kind == Kind::Get,
             measured: true,
+            time: 0,
+            ttl: 0,
         }
     }
 

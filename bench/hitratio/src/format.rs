@@ -47,6 +47,11 @@ pub struct Req<'a> {
     pub count: usize,
     /// How many of the `count` hit in production, where the trace says.
     pub prod_hits: Option<usize>,
+    /// When the request was made, in the trace's seconds, and the time to
+    /// live a write gave its key, in seconds (0 for none), where the trace
+    /// records them.
+    pub time: u64,
+    pub ttl: u64,
 }
 
 impl<'a> Req<'a> {
@@ -57,6 +62,8 @@ impl<'a> Req<'a> {
             vsize,
             count: 1,
             prod_hits: None,
+            time: 0,
+            ttl: 0,
         }
     }
 }
@@ -75,6 +82,8 @@ pub struct MetaCols {
     op_count: usize,
     key_size: usize,
     cache_hits: Option<usize>,
+    op_time: Option<usize>,
+    ttl: Option<usize>,
 }
 
 impl Format {
@@ -99,6 +108,8 @@ impl Format {
                 op_count: col(',', "op_count")?,
                 key_size: col(',', "key_size")?,
                 cache_hits: col(',', "cache_hits").ok(),
+                op_time: col(',', "op_time").ok(),
+                ttl: col(',', "ttl").ok(),
             }),
             "wiki" => Format::Wiki {
                 key: first
@@ -153,9 +164,9 @@ fn fields<const N: usize>(line: &str, sep: char) -> Option<Vec<&str>> {
 /// The key is taken from between the first comma and the fifth from the
 /// end, so it would survive a comma of its own.
 fn twitter(line: &str) -> Option<Req<'_>> {
-    let (_ts, rest) = line.split_once(',')?;
+    let (ts, rest) = line.split_once(',')?;
     let mut it = rest.rsplitn(6, ',');
-    let _ttl = it.next()?;
+    let ttl = it.next()?;
     let op = it.next()?;
     let _client = it.next()?;
     let vsize: usize = it.next()?.trim().parse().ok()?;
@@ -167,7 +178,11 @@ fn twitter(line: &str) -> Option<Req<'_>> {
         "delete" => Kind::Del,
         _ => return None,
     };
-    Some(Req::one(kind, key, vsize))
+    Some(Req {
+        time: ts.trim().parse().unwrap_or(0),
+        ttl: ttl.trim().parse().unwrap_or(0),
+        ..Req::one(kind, key, vsize)
+    })
 }
 
 fn meta<'a>(c: &MetaCols, line: &'a str) -> Option<Req<'a>> {
@@ -199,6 +214,8 @@ fn meta<'a>(c: &MetaCols, line: &'a str) -> Option<Req<'a>> {
         vsize: f.get(c.size)?.parse().ok()?,
         count,
         prod_hits,
+        time: c.op_time.and_then(|i| f.get(i)?.parse().ok()).unwrap_or(0),
+        ttl: c.ttl.and_then(|i| f.get(i)?.parse().ok()).unwrap_or(0),
     })
 }
 
