@@ -2885,16 +2885,16 @@ every second: at the end of the replay, its peak, and its range once warm. memca
 |---|---|---|---|---|---|---|
 | Wikimedia `text-0` | 256 MiB | 0.843 / 0.774 | 0.859 / 0.799 | 352 (359) | 260 (278), 259-271 | 269 |
 | Wikimedia `text-0` | 1 GiB | 0.721 / 0.605 | 0.729 / 0.614 | 1,205 (1,224) | 1,016 (1,076), 995-1,038 | 1,039 |
-| Wikimedia `text-0` | 4 GiB | 0.545 / 0.412 | 0.552 / 0.418 | 4,489 (4,494) | 4,076 (4,125), 4,074-4,115 | |
+| Wikimedia `text-0` | 4 GiB | 0.545 / 0.412 | 0.552 / 0.418 | 4,489 (4,494) | 4,076 (4,125), 4,074-4,115 | 4,120 |
 | Meta `mc-1` | 16 MiB | 0.222 / 0.191 | 0.259 / 0.232 | 45 (47) | 29 (39), 31-35 | 44 |
 | Meta `mc-1` | 64 MiB | 0.142 / 0.091 | 0.160 / 0.115 | 96 (101) | 68 (72), 66-72 | 69 |
 | Meta `mc-1` | 256 MiB | 0.096 / 0.030 | 0.097 / 0.032 | 286 (291) | 256 (262), 251-260 | 263 |
 
-memcached misses 0.876 / 0.837, 0.774 / 0.694, 0.140 / 0.164, 0.131 / 0.113 and 0.097 / 0.035
-on the rows it ran.
+memcached misses 0.876 / 0.837, 0.774 / 0.694, 0.595 / 0.475, 0.140 / 0.164, 0.131 / 0.113 and
+0.097 / 0.035, in the table's order.
 
-- **Memory stops growing on every row and stays within the capacity**: at or under memcached's
-  where it ran. The process is 3.7 MiB empty (memcached 5.1). The peaks are the first round of
+- **Memory stops growing on every row and stays within the capacity**, at or under memcached's
+  once warm. The process is 3.7 MiB empty (memcached 5.1). The peaks are the first round of
   evictions, a second or so after the cache first fills.
 - **Miss ratios rise by what round 36 held beyond its capacity**: Wikimedia keeps its lead
   over memcached on both ratios, Meta 256 MiB is even with it on requests and ahead on bytes.
