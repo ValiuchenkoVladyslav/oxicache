@@ -67,6 +67,9 @@ const START_PCT: usize = 50;
 /// moves one; four follows a workload change four times sooner and costs
 /// nothing measurable on stable ones (docs/performance.md, round 23).
 const ADAPT: usize = 4;
+/// Entries from a queue's tail on that a replacement looks at for one of
+/// the slab class it makes room for (see [`Queues::evict_same_class`]).
+const SAME_CLASS_LOOK: usize = 16;
 /// Referenced tails one replacement moves on before it evicts the next tail
 /// whatever its bit says, which bounds the mutex hold of the write that
 /// follows a long run of reads.
@@ -185,7 +188,9 @@ struct Header {
     rc: AtomicU32,
     /// Value length; frames cap keys and values far below `u32::MAX`.
     len: u32,
-    hash: u64,
+    /// Atomic only so that the compactor may read it from a chunk that is
+    /// being reused while it looks (see [`Shard::relocate`]).
+    hash: AtomicU64,
     klen: u32,
     /// [`REFERENCED`] and [`HALF`].
     flags: AtomicU8,
@@ -442,18 +447,19 @@ impl Entry {
         };
         // SAFETY: the chunk holds `size` bytes; the header is written
         // before use, then the key; the value's bytes are the caller's.
+        // Field by field, the hash with an atomic store: the compactor may
+        // read it while this runs (see `Shard::relocate`).
         unsafe {
-            p.as_ptr().write(Header {
-                rc: AtomicU32::new(1),
-                len: vlen,
-                hash,
-                klen,
-                flags: AtomicU8::new(0),
-                queue: AtomicU8::new(RECENT),
-                class,
-                stage: AtomicU8::new(YOUNG),
-                when: AtomicU64::new(deadline << SLOT_BITS),
-            });
+            let h = p.as_ptr();
+            std::ptr::addr_of_mut!((*h).rc).write(AtomicU32::new(1));
+            std::ptr::addr_of_mut!((*h).len).write(vlen);
+            (*std::ptr::addr_of!((*h).hash)).store(hash, Relaxed);
+            std::ptr::addr_of_mut!((*h).klen).write(klen);
+            std::ptr::addr_of_mut!((*h).flags).write(AtomicU8::new(0));
+            std::ptr::addr_of_mut!((*h).queue).write(AtomicU8::new(RECENT));
+            std::ptr::addr_of_mut!((*h).class).write(class);
+            std::ptr::addr_of_mut!((*h).stage).write(AtomicU8::new(YOUNG));
+            std::ptr::addr_of_mut!((*h).when).write(AtomicU64::new(deadline << SLOT_BITS));
             let data = p.as_ptr().cast::<u8>().add(HEADER);
             std::ptr::copy_nonoverlapping(key.as_ptr(), data, key.len());
             Self(p)
@@ -546,6 +552,15 @@ impl Entry {
         a.0 == b.0
     }
 
+    /// The slab chunk's bytes, 0 for an entry on the global allocator.
+    #[inline]
+    fn slab_bytes(&self) -> usize {
+        match self.header().class {
+            GLIBC_CLASS => 0,
+            c => slab::class_size(c as usize),
+        }
+    }
+
     #[inline]
     fn cost(&self) -> usize {
         let h = self.header();
@@ -554,7 +569,49 @@ impl Entry {
 
     #[inline]
     pub(super) fn hash(&self) -> u64 {
-        self.header().hash
+        self.header().hash.load(Relaxed)
+    }
+
+    /// The hash in the header of the chunk at `p`, which may be free or
+    /// being reused: the compactor's first guess at whose entry is there.
+    ///
+    /// # Safety
+    /// `p` must be the start of a slab chunk.
+    pub(super) unsafe fn hash_at(p: usize) -> u64 {
+        // SAFETY: slab memory stays mapped, and every write of a header's
+        // hash is atomic.
+        unsafe { (*std::ptr::addr_of!((*(p as *const Header)).hash)).load(Relaxed) }
+    }
+
+    /// A copy of this entry in a fresh chunk of its class, out of any
+    /// evacuating span, with one handle. For a slab entry the shard's
+    /// writer holds: nothing changes it meanwhile but its hit flags.
+    fn relocated(&self) -> Self {
+        let h = self.header();
+        debug_assert_ne!(h.class, GLIBC_CLASS);
+        let size = HEADER + h.klen as usize + h.len as usize;
+        let p = slab::alloc_moved(h.class).cast::<Header>();
+        // SAFETY: the new chunk holds `size` bytes and is ours alone. The
+        // old header's atomics are read as atomics (a hit racing the copy
+        // may be lost); its other fields, the key and the value never
+        // change while the entry is in the index.
+        unsafe {
+            let n = p.as_ptr();
+            std::ptr::addr_of_mut!((*n).rc).write(AtomicU32::new(1));
+            std::ptr::addr_of_mut!((*n).len).write(h.len);
+            (*std::ptr::addr_of!((*n).hash)).store(h.hash.load(Relaxed), Relaxed);
+            std::ptr::addr_of_mut!((*n).klen).write(h.klen);
+            std::ptr::addr_of_mut!((*n).flags).write(AtomicU8::new(h.flags.load(Relaxed)));
+            std::ptr::addr_of_mut!((*n).queue).write(AtomicU8::new(h.queue.load(Relaxed)));
+            std::ptr::addr_of_mut!((*n).class).write(h.class);
+            std::ptr::addr_of_mut!((*n).stage).write(AtomicU8::new(h.stage.load(Relaxed)));
+            std::ptr::addr_of_mut!((*n).when).write(AtomicU64::new(h.when.load(Relaxed)));
+            copy_value(
+                n.cast::<u8>().add(HEADER),
+                std::slice::from_raw_parts(self.data(), size - HEADER),
+            );
+        }
+        Self(p)
     }
 
     #[inline]
@@ -838,6 +895,9 @@ struct Queues {
     spare: Vec<Block>,
     /// Bytes of live entries in each queue, and the budget for both.
     bytes: [usize; 2],
+    /// Of those, the slab chunks' bytes (their [`slab::class_size`]): what
+    /// the cache weighs the slab's own holdings against.
+    slab: usize,
     capacity: usize,
     /// The bytes RECENT is meant to hold: it gives up its tail while it has
     /// this many or more, FREQUENT gives up its own otherwise. Moved by
@@ -885,6 +945,8 @@ struct Cx<'a> {
     /// shard that never held an entry with a deadline: the queue walks then
     /// skip the deadline test, so a cache without TTLs pays nothing for it.
     ms: u64,
+    /// Slab class of the entry room is being made for, or [`GLIBC_CLASS`].
+    want: u8,
 }
 
 impl Queues {
@@ -952,6 +1014,7 @@ impl Queues {
     #[inline]
     fn unqueue(&mut self, e: &Entry) {
         self.bytes[e.queue().load(Relaxed) as usize] -= e.cost();
+        self.slab -= e.slab_bytes();
         e.queue().store(DEAD, Relaxed);
         self.released += Retired::one(e);
     }
@@ -961,6 +1024,7 @@ impl Queues {
     fn enqueue(&mut self, to: u8, e: Entry, cost: usize) {
         e.queue().store(to, Relaxed);
         self.bytes[to as usize] += cost;
+        self.slab += e.slab_bytes();
         self.push(to, e);
     }
 
@@ -987,6 +1051,7 @@ impl Queues {
     fn promote(&mut self, e: Entry) {
         let cost = e.cost();
         self.bytes[e.queue().load(Relaxed) as usize] -= cost;
+        self.slab -= e.slab_bytes();
         self.enqueue(FREQUENT, e, cost);
     }
 
@@ -1031,8 +1096,15 @@ impl Queues {
             if self.expired != expired {
                 return true;
             }
+            let f = self.fifo[queue as usize]
+                .get(0)
+                .expect("a live front")
+                .flags()
+                .load(Relaxed);
+            if !(swept < SWEEP_MAX && self.stays(queue, f)) && self.evict_same_class(queue, cx) {
+                return true;
+            }
             let e = self.pop(queue).expect("a live front");
-            let f = e.flags().load(Relaxed);
             let twice = f & REFERENCED != 0;
             if queue == FREQUENT && e.stage().load(Relaxed) & ADMITTED_ONCE != 0 {
                 self.judge(1, twice as u32);
@@ -1045,22 +1117,73 @@ impl Queues {
                     .store(if once { ADMITTED_ONCE } else { 0 }, Relaxed);
                 self.promote(e);
             } else {
-                let mut note = if queue == FREQUENT { FROM_FREQUENT } else { 0 };
-                if once {
-                    note |= HIT_ONCE;
-                    self.judge(1, 0);
-                }
-                if queue == RECENT {
-                    self.recent_evictions += 1;
-                    if self.recent_evictions >= self.witness_at {
-                        self.take_witness(e.hash(), cx.index.len() as u64);
-                    }
-                }
-                self.drop_popped(e, Some(note), cx);
-                self.evicted += 1;
+                self.evict(queue, e, f, cx);
                 return true;
             }
         }
+    }
+
+    /// Whether an entry of `queue` with hit flags `f` moves on at the
+    /// tail rather than leave: hit twice, or once while those are admitted.
+    #[inline]
+    fn stays(&self, queue: u8, f: u8) -> bool {
+        f & REFERENCED != 0 || (queue == RECENT && f & HALF != 0 && self.admit_once)
+    }
+
+    /// Evict `e`, out of `queue` already, whose hit flags were `f`: out of
+    /// the index with a ghost that says where it came from.
+    fn evict(&mut self, queue: u8, e: Entry, f: u8, cx: &Cx) {
+        let mut note = if queue == FREQUENT { FROM_FREQUENT } else { 0 };
+        if queue == RECENT && f & REFERENCED == 0 && f & HALF != 0 {
+            note |= HIT_ONCE;
+            self.judge(1, 0);
+        }
+        if queue == RECENT {
+            self.recent_evictions += 1;
+            if self.recent_evictions >= self.witness_at {
+                self.take_witness(e.hash(), cx.index.len() as u64);
+            }
+        }
+        self.drop_popped(e, Some(note), cx);
+        self.evicted += 1;
+    }
+
+    /// The tail of `queue` is to leave, but its chunk is of another slab
+    /// class than the entry room is made for, and would stay free in its
+    /// class until the slab moved things around. If one of the next
+    /// [`SAME_CLASS_LOOK`] entries is of the class wanted and would leave
+    /// as well when its turn came, evict it instead: its chunk is the one
+    /// the new entry takes, as memcached evicts within the class that needs
+    /// room. They are all about as old as the tail. Returns whether it did.
+    fn evict_same_class(&mut self, queue: u8, cx: &Cx) -> bool {
+        let v = &self.fifo[queue as usize];
+        let want = cx.want;
+        if want == GLIBC_CLASS || v.get(0).is_some_and(|e| e.header().class == want) {
+            return false;
+        }
+        // Not into the young end of a short queue.
+        let look = SAME_CLASS_LOOK.min(v.len() / 2);
+        for i in 1..look {
+            if let Some(e) = v.get(i + 1) {
+                e.prefetch_header();
+            }
+        }
+        let Some(i) = (1..look).find(|&i| {
+            v.get(i).is_some_and(|e| {
+                let f = e.flags().load(Relaxed);
+                e.header().class == want && !e.expired(cx.ms) && !self.stays(queue, f)
+            })
+        }) else {
+            return false;
+        };
+        let e = self.fifo[queue as usize].take(i).expect("a live entry");
+        let f = e.flags().load(Relaxed);
+        if queue == FREQUENT && e.stage().load(Relaxed) & ADMITTED_ONCE != 0 {
+            self.judge(1, 0);
+        }
+        self.evict(queue, e, f, cx);
+        self.maybe_compact();
+        true
     }
 
     /// Tally the outcome of one-hit entries, and when [`JUDGE_AT`] are
@@ -1238,6 +1361,7 @@ impl Shard {
                 fifo: Default::default(),
                 spare: Vec::new(),
                 bytes: [0; 2],
+                slab: 0,
                 capacity,
                 target: capacity * START_PCT / 100,
                 admit_once: false,
@@ -1314,6 +1438,7 @@ impl Shard {
             index: &self.index,
             guard,
             ms: if deadline != 0 || had_ttl { now() } else { 0 },
+            want: entry.header().class,
         };
 
         let mut q = self.q.lock();
@@ -1365,6 +1490,8 @@ impl Shard {
         let v = &mut q.fifo[to as usize];
         if let Some(i) = hole.and_then(|seq: u64| seq.checked_sub(v.popped)) {
             entry.queue().store(to, Relaxed);
+            q.slab += entry.slab_bytes();
+            let v = &mut q.fifo[to as usize];
             v.fill(i as usize, entry);
             q.bytes[to as usize] += cost;
         } else {
@@ -1490,6 +1617,48 @@ impl Shard {
     pub fn used_bytes(&self) -> usize {
         self.q.lock().used()
     }
+
+    /// Bytes of slab chunks the shard's entries take.
+    pub fn slab_bytes(&self) -> usize {
+        self.q.lock().slab
+    }
+
+    /// Change the byte budget. A smaller one is reached by the writes that
+    /// follow, each evicting until it fits.
+    pub fn set_capacity(&self, capacity: usize) {
+        let mut q = self.q.lock();
+        q.capacity = capacity;
+        q.target = q.target.min(capacity);
+    }
+
+    /// Move the entry at `p`, if it is one of this shard's (`hash` read
+    /// from its chunk, which may be stale or another chunk's garbage), into
+    /// a chunk outside the evacuating spans. The index and its queue slot
+    /// then hold the copy, and the old chunk is freed once readers are
+    /// done with it. Returns what was retired: the old entry.
+    pub fn relocate(&self, hash: u64, p: usize, guard: &Guard) -> Retired {
+        let mut q = self.q.lock();
+        let Some(old) = self.index.find_ptr(&mut q.w, hash, p, guard) else {
+            return Retired::default();
+        };
+        // In the index, so built and published: everything in it is as the
+        // writer left it.
+        let new = old.relocated();
+        let queue = old.queue().load(Relaxed);
+        let v = &mut q.fifo[queue as usize];
+        let i = v.find(&old).expect("an entry in the index is in its queue");
+        let Inserted::Replaced(prev) = self.index.insert(&mut q.w, hash, new.clone(), guard) else {
+            unreachable!("the key is in the index");
+        };
+        new.flags().store(prev.flags().load(Relaxed), Relaxed);
+        let v = &mut q.fifo[queue as usize];
+        let held = v.slot_mut(i).replace(new);
+        debug_assert!(held.as_ref().is_some_and(|h| Entry::ptr_eq(h, &prev)));
+        drop(held);
+        let r = Retired::one(&prev);
+        retire(prev, guard);
+        r
+    }
 }
 
 #[cfg(test)]
@@ -1547,9 +1716,11 @@ mod tests {
     /// is in the queue it says and that each queue's byte count matches.
     fn walk(q: &Queues) -> usize {
         let mut live = 0;
+        let mut slab = 0;
         for (i, v) in q.fifo.iter().enumerate() {
             let mut bytes = 0;
             for e in v.iter().filter(|e| e.live()) {
+                slab += e.slab_bytes();
                 assert_eq!(
                     e.queue().load(Relaxed) as usize,
                     i,
@@ -1563,6 +1734,7 @@ mod tests {
                 "per-queue accounting must match live entries"
             );
         }
+        assert_eq!(slab, q.slab, "slab bytes must match live entries");
         live
     }
 
@@ -2445,6 +2617,35 @@ mod tests {
         for i in 0..10 {
             assert!(get(&s, &key(i)).is_some(), "lost key {i}");
         }
+    }
+
+    /// A write that needs room for a chunk of one slab class evicts an
+    /// entry of that class from near the tail rather than the tail itself,
+    /// when the tail is of another class and both would leave; with no
+    /// such entry near the tail, the tail goes.
+    #[test]
+    fn eviction_prefers_the_class_that_needs_room() {
+        // 40 entries: even keys 100-byte values, odd ones 1000-byte.
+        let (small, large) = (cost_of(key(0).len(), 100), cost_of(key(0).len(), 1000));
+        let s = Shard::new(20 * small + 20 * large);
+        for i in 0..40 {
+            set(&s, i, if i % 2 == 0 { 100 } else { 1000 });
+        }
+        assert_eq!(s.len(), 40);
+        // Room for one more large value: key 1, the oldest large entry,
+        // goes, not key 0 at the tail.
+        set(&s, 100, 1000);
+        assert!(get(&s, &key(0)).is_some(), "the tail is of another class");
+        assert!(get(&s, &key(1)).is_none(), "the oldest of the class leaves");
+        assert_eq!(s.len(), 40);
+        // A value of a class nobody near the tail has evicts the tail.
+        let before = s.len();
+        set(&s, 101, 5000);
+        assert!(get(&s, &key(0)).is_none());
+        assert!(s.len() < before + 1);
+        let g = epoch::pin();
+        walk(&s.q.lock());
+        drop(g);
     }
 
     #[test]
