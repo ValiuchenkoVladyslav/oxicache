@@ -605,6 +605,39 @@ impl Index {
         Some(self.unlink(t, b, i, w, left))
     }
 
+    /// The entry at address `p`, if it is in the table under `hash`. Reads
+    /// no entry, so `p` may point anywhere; for the shard's writer, who
+    /// then knows the entry stays put.
+    pub fn find_ptr<'g>(
+        &self,
+        _w: &mut Writer,
+        hash: u64,
+        p: usize,
+        guard: &'g Guard,
+    ) -> Option<EntryRef<'g>> {
+        if p & GHOST as usize != 0 || (p as u64) & !PTR_MASK != 0 {
+            return None;
+        }
+        let t = self.load(guard);
+        let tag = tag_of(hash);
+        let want = word(tag, p as *const std::ffi::c_void);
+        let b1 = t.home(hash);
+        for b in [b1, t.alt(b1, tag)] {
+            let bucket = t.bucket(b);
+            for i in 0..SLOTS {
+                let w = bucket.slot(i).load(Acquire);
+                if w == want {
+                    return Some(EntryRef {
+                        // SAFETY: a live word, which the guard keeps alive.
+                        inner: unsafe { entry_at(w) },
+                        _guard: PhantomData,
+                    });
+                }
+            }
+        }
+        None
+    }
+
     /// Ghosts in the table, by the low bit of their note.
     pub fn ghosts(&self) -> [usize; 2] {
         self.w.ghosts.each_ref().map(|n| n.load(Relaxed))

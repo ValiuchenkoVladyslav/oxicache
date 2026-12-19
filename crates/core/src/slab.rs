@@ -1,134 +1,1029 @@
-//! Process-wide size-class slab for entry allocations.
+//! Process-wide slab for entry allocations.
 //!
 //! Entries are allocated on one worker thread and freed by the thread that
 //! retired them (the writer that replaced, deleted or evicted them, not
 //! always the one that allocated them; an exited thread's leftovers go to
-//! whichever thread flushes next), so the slab is global: per-class free
-//! lists under short mutexes, fronted by unsynchronised per-thread
-//! magazines that refill and flush in batches of ~[`BATCH_BYTES`]. Chunks
-//! are carved from [`REGION`]-sized mappings aligned to 2 MiB and advised
-//! `MADV_HUGEPAGE`, so the entry working set sits on huge pages (glibc's
-//! heap left the dTLB missing about twice per looked-up key), and every
-//! class size is a multiple of [`STEP`] (32 bytes), so an entry's 32-byte
-//! header never straddles a cache line — the padded-allocation trick this
-//! replaces is not needed.
+//! whichever thread flushes next), so the slab is global. A chunk is as
+//! long as its entry, rounded up to [`STEP`] (32 bytes, so an entry's
+//! 32-byte header never straddles a cache line), and its *class* is that
+//! length: there is a list of free chunks per class under a short mutex,
+//! fronted for the classes up to [`MAGAZINE_MAX`] by unsynchronised
+//! per-thread magazines.
 //!
-//! Sizes above [`MAX_SLAB`] are not served; the caller keeps those on the
-//! global allocator. Memory is never returned to the kernel: the cache is
-//! bounded by its byte budget, so the slab holds its high-water mark, the
-//! way the arena of a long-lived glibc process does.
+//! # One pool for every class
+//!
+//! No class owns memory. When a class's list is empty a chunk is carved
+//! from one pool of free *extents* (byte ranges), the smallest that fits
+//! first, and free extents that touch merge. So a class that holds three
+//! entries holds three chunks, not a span of its own, and what the slab
+//! holds beyond its entries does not grow with the number of sizes in use.
+//!
+//! Where a freed chunk goes depends on its size:
+//!
+//! - Above [`MAGAZINE_MAX`] it waits in its class's list for an entry of
+//!   exactly its size, which a cache of one value size always has; as soon
+//!   as the pool cannot serve some chunk, all those lists are emptied into
+//!   the pool ([`Pages::consolidate`]). A chunk carved for such a class
+//!   takes a whole extent that is up to 1/[`ABSORB`] longer than it needs:
+//!   the few bytes over, left free between two chunks, would serve nothing.
+//! - Up to [`MAGAZINE_MAX`], chunks are carved several at a time and only
+//!   their own class takes them again. When the mix of sizes moves, or
+//!   just drifts, those lists grow, and [`maintain`] turns them back into
+//!   pool by *evacuating* spans.
+//!
+//! # Spans
+//!
+//! The arena is cut into spans of [`SPAN`] bytes, and a chunk belongs to
+//! the span it starts in. An evacuating span's free chunks leave the lists
+//! (they are *parked*), nothing is carved in it, and the cache moves the
+//! entries still in it into other chunks ([`with_evacuating`], and the
+//! shard's `relocate`). Once every chunk of the span is back, they all
+//! return to the pool as extents. [`maintain`] evacuates the spans with the
+//! most free chunk bytes for the bytes still live in them, and, when the
+//! pool holds much more than chunks are taking from it, the spans of the
+//! emptiest units (below), so that those can go back to the kernel.
+//!
+//! Which chunks a span holds is read from a bitmap of chunk starts (a bit
+//! per [`STEP`]) and from the chunks themselves: the `u16` at [`CLASS_AT`]
+//! of a carved chunk holds its class, and the `u32` at [`RC_AT`] is zero
+//! while no entry lives in it (the entry's reference count is there).
+//!
+//! # Memory
+//!
+//! The arena is one reserved stretch of address space, made usable 8 MiB at
+//! a time. It becomes resident, and goes back to the kernel, a *unit* at a
+//! time ([`unit`]), lowest addresses first: a 2 MiB huge page (the arena is
+//! advised `MADV_HUGEPAGE`; glibc's heap left the dTLB missing about twice
+//! per looked-up key), which is never split, or, for a small cache, a span
+//! on small pages ([`use_small_units`]). No chunk crosses a unit's end.
+//!
+//! Emptying a unit takes moving what lives in it. When the process is over
+//! what it may hold and cannot wait for that (the cache tells the slab its
+//! limit, [`set_limit`]), the whole pages inside free extents go back to
+//! the kernel at once ([`relieve`]); that splits huge pages, so it is only
+//! done past the limit and a margin.
+//!
+//! Sizes above [`MAX_SLAB`] are not served; those go to [`large`](super::large).
 
 use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ptr::NonNull;
+use std::sync::atomic::{
+    AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed,
+};
 
 use parking_lot::Mutex;
 
 /// Largest chunk the slab serves.
 pub const MAX_SLAB: usize = 64 << 10;
-/// Granularity and alignment of the small classes. 32 rather than 64: at
-/// cache-record sizes the half-step of padding saved per entry is ~5 % of
-/// memory, and the entry header still sits within one line.
+/// Granularity and alignment of chunks. 32 rather than 64: at cache-record
+/// sizes the half-step of padding saved per entry is ~5 % of memory, and
+/// the entry header still sits within one line.
 pub const STEP: usize = 32;
-/// Sizes up to this are classed in [`STEP`]-byte steps; beyond it,
-/// [`PER_DOUBLING`] classes per doubling (at most 1/16 of a chunk is padding,
-/// against up to 1/5 for memcached's 1.25 growth factor).
-const LINEAR_MAX: usize = 1024;
-const LINEAR: usize = LINEAR_MAX / STEP;
-const PER_DOUBLING: usize = 16;
-const PER_DOUBLING_BITS: usize = PER_DOUBLING.trailing_zeros() as usize;
-/// Total classes: 32 linear plus 16 per doubling from 1 KiB to 64 KiB.
-pub const CLASSES: usize =
-    LINEAR + PER_DOUBLING * (MAX_SLAB.trailing_zeros() - LINEAR_MAX.trailing_zeros()) as usize;
-const _: () = assert!(
-    CLASSES < u8::MAX as usize,
-    "class ids are u8, u8::MAX is reserved"
-);
-/// A magazine refill or flush moves about this many bytes of chunks, so
-/// list-lock traffic amortises over many operations for every class.
-const BATCH_BYTES: usize = 64 << 10;
-/// Bytes carved from the kernel at a time; a multiple of [`HUGE`].
-const REGION: usize = 8 << 20;
+/// A class per chunk size: a chunk is as long as what it holds, rounded up
+/// to [`STEP`] (and at times a little longer, see [`ABSORB`]).
+pub const CLASSES: usize = MAX_SLAB / STEP;
+const _: () = assert!(CLASSES < u16::MAX as usize, "u16::MAX is reserved");
+/// A magazine refill moves about this many bytes of chunks, and a magazine
+/// holds up to twice that. Small: what the magazines hold is memory no
+/// entry uses, per class and per thread.
+const BATCH_BYTES: usize = 2 << 10;
+/// Classes above this size have no magazine: a chunk goes straight to and
+/// from its class's list, whose lock is little next to copying the value.
+/// Below it, chunks are carved several at a time and only their own class
+/// uses them again until their span is evacuated; above it, a free chunk
+/// goes back to the pool as soon as something does not fit there.
+const MAGAZINE_MAX: usize = 2 << 10;
+const MAGAZINES: usize = MAGAZINE_MAX / STEP;
+/// A chunk above [`MAGAZINE_MAX`] takes a whole free extent that is up to
+/// 1/16 longer than it needs, rather than leave the difference free
+/// between two chunks, where little could use it.
+const ABSORB: usize = 16;
+
+/// The unit of evacuation. A chunk belongs to the span it starts in, and
+/// may end in the next.
+const SPAN_SHIFT: u32 = 18;
+pub(crate) const SPAN: usize = 1 << SPAN_SHIFT;
 const HUGE: usize = 2 << 20;
+/// The arena is made usable this much at a time.
+const REGION: usize = 8 << 20;
+const _: () = assert!(REGION.is_multiple_of(HUGE) && HUGE.is_multiple_of(SPAN));
+const _: () = assert!(MAX_SLAB <= SPAN);
+/// Words of a span's bitmap of chunk starts.
+const WORDS: usize = SPAN / STEP / 64;
+
+/// What the arena takes from the kernel and gives back to it at a time: a
+/// huge page, or a span in a process that asked for small units.
+static UNIT: AtomicUsize = AtomicUsize::new(HUGE);
+
+/// The unit of memory the arena makes resident and gives back.
+#[inline]
+pub(crate) fn unit() -> usize {
+    UNIT.load(Relaxed)
+}
+
+/// Have the arena take and give back memory a span at a time, on small
+/// pages, rather than a huge page at a time. For a small cache: with huge
+/// pages up to one of them is free at any time, and making room in the
+/// arena means emptying one, which is a large share of a cache of a few
+/// dozen MiB; and its page tables are small enough to stay in the CPU
+/// cache. Only before the arena's first use; later it does nothing.
+pub(crate) fn use_small_units() {
+    let pages = PAGES.lock();
+    if pages.next == 0 {
+        UNIT.store(SPAN, Relaxed);
+    }
+}
+
+/// Where in a carved chunk the slab keeps its class, a `u16`: the user of
+/// the chunk may store there, atomically, only the class [`alloc`] gave.
+pub(crate) const CLASS_AT: usize = 22;
+/// Where in a chunk a nonzero `u32` says that an entry may live in it. The
+/// slab zeroes it when it carves the chunk; the user must leave it zero
+/// when it frees the chunk, and write it atomically.
+pub(crate) const RC_AT: usize = 0;
 
 /// The class serving `size` bytes, or `None` above [`MAX_SLAB`].
 #[inline]
 pub fn class_of(size: usize) -> Option<usize> {
     debug_assert!(size > 0);
-    if size <= LINEAR_MAX {
-        return Some(size.div_ceil(STEP) - 1);
-    }
-    if size > MAX_SLAB {
-        return None;
-    }
-    // For size in (2^k, 2^(k+1)], classes step by 2^k / PER_DOUBLING.
-    let k = (usize::BITS - 1 - (size - 1).leading_zeros()) as usize;
-    let step = 1 << (k - PER_DOUBLING_BITS);
-    let sub = (size - (1 << k)).div_ceil(step);
-    Some(LINEAR + PER_DOUBLING * (k - LINEAR_MAX.trailing_zeros() as usize) + sub - 1)
+    (size <= MAX_SLAB).then(|| size.div_ceil(STEP) - 1)
 }
 
-/// Chunk size of `class`; always a multiple of [`STEP`].
+/// Chunk size of `class`.
 #[inline]
-pub fn class_size(class: usize) -> usize {
-    if class < LINEAR {
-        return (class + 1) * STEP;
-    }
-    let g = class - LINEAR;
-    let k = LINEAR_MAX.trailing_zeros() as usize + g / PER_DOUBLING;
-    (1 << k) + (g % PER_DOUBLING + 1) * (1 << (k - PER_DOUBLING_BITS))
+pub const fn class_size(class: usize) -> usize {
+    (class + 1) * STEP
 }
 
-/// Chunks a magazine moves per refill/flush.
+/// How much longer than `size` a chunk for it may be.
+#[inline]
+fn slack(size: usize) -> usize {
+    if size > MAGAZINE_MAX {
+        size / ABSORB
+    } else {
+        0
+    }
+}
+
+/// Chunks a magazine moves per refill, 0 for a class without one.
 #[inline]
 fn batch(class: usize) -> usize {
-    (BATCH_BYTES / class_size(class)).clamp(1, 32)
+    if class >= MAGAZINES {
+        0
+    } else {
+        (BATCH_BYTES / class_size(class)).clamp(2, 16)
+    }
 }
 
-/// The shared side: per-class free lists and the bump region chunks are
-/// carved from. Chunk addresses travel as `usize` so the containers stay
-/// plain `Send + Sync` data.
-struct Central {
-    free: [Mutex<Vec<usize>>; CLASSES],
-    /// `(cursor, end)` of the region being carved; `(0, 0)` before the first.
-    bump: Mutex<(usize, usize)>,
+/// What the slab knows of one span.
+struct Span {
+    /// Whether the span is evacuating: its chunks are handed out no more.
+    /// Set and cleared by [`maintain`]; read everywhere as a hint, and
+    /// under a class's lock or [`PAGES`] where it decides.
+    evac: AtomicBool,
+    /// At the first span of a unit: whether the unit is being
+    /// emptied to go back to the kernel; nothing is carved in it then.
+    /// Changed under [`PAGES`].
+    drain: AtomicBool,
+    /// Bytes of the chunks that start here; changed under [`PAGES`].
+    carved: AtomicU32,
+    /// Of those, the bytes in class lists, parked ones included.
+    free: AtomicU32,
 }
 
-static CENTRAL: Central = Central {
-    free: [const { Mutex::new(Vec::new()) }; CLASSES],
-    bump: Mutex::new((0, 0)),
-};
+/// The reserved address space's start, its [`Span`]s and their bitmaps of
+/// chunk starts. Set once, under [`PAGES`], before any chunk is handed out.
+static BASE: AtomicUsize = AtomicUsize::new(0);
+static SPANS: AtomicUsize = AtomicUsize::new(0);
+static STARTS: AtomicUsize = AtomicUsize::new(0);
 
-impl Central {
-    /// Move up to `n` chunks of `class` into `into` (at least one), from
-    /// the free list if it has any, else carved fresh from the region.
-    fn refill(&self, class: usize, into: &mut Vec<usize>, n: usize) {
+#[inline]
+fn span_of(p: usize) -> usize {
+    (p - BASE.load(Relaxed)) >> SPAN_SHIFT
+}
+
+#[inline]
+fn span_base(s: usize) -> usize {
+    BASE.load(Relaxed) + (s << SPAN_SHIFT)
+}
+
+#[inline]
+fn span(s: usize) -> &'static Span {
+    let m = SPANS.load(Relaxed) as *const Span;
+    debug_assert!(!m.is_null());
+    // SAFETY: `s` lies in the reservation, whose metadata array (zeroed
+    // memory, a valid `Span` each) lives for the rest of the process.
+    unsafe { &*m.add(s) }
+}
+
+#[inline]
+fn starts(s: usize) -> &'static [AtomicU64; WORDS] {
+    let m = STARTS.load(Relaxed) as *const [AtomicU64; WORDS];
+    // SAFETY: as for `span`.
+    unsafe { &*m.add(s) }
+}
+
+/// The start of the unit holding `p`.
+#[inline]
+fn unit_start(p: usize) -> usize {
+    let base = BASE.load(Relaxed);
+    base + ((p - base) & !(unit() - 1))
+}
+
+/// The span whose `drain` flag stands for the unit holding `p`.
+#[inline]
+fn unit_head(p: usize) -> &'static Span {
+    span(span_of(unit_start(p)))
+}
+
+/// Whether chunk `p` is in a span being evacuated. Only a hint outside the
+/// class's lock.
+#[inline]
+fn in_evacuating(p: usize) -> bool {
+    span(span_of(p)).evac.load(Relaxed)
+}
+
+/// The class a carved chunk was given.
+#[inline]
+fn class_at(p: usize) -> usize {
+    // SAFETY: `p` starts a carved chunk, whose class is only ever written
+    // atomically.
+    unsafe { (*((p + CLASS_AT) as *const AtomicU16)).load(Relaxed) as usize }
+}
+
+/// Whether an entry may live in the chunk at `p`.
+#[inline]
+fn in_use(p: usize) -> bool {
+    // SAFETY: as for `class_at`.
+    unsafe { (*((p + RC_AT) as *const AtomicU32)).load(Relaxed) != 0 }
+}
+
+/// Call `f` with each chunk that starts in span `s`, lowest first.
+#[inline]
+fn each_chunk_in(s: usize, mut f: impl FnMut(usize)) {
+    let base = span_base(s);
+    for (w, word) in starts(s).iter().enumerate() {
+        let mut x = word.load(Relaxed);
+        while x != 0 {
+            f(base + (w * 64 + x.trailing_zeros() as usize) * STEP);
+            x &= x - 1;
+        }
+    }
+}
+
+/// The chunks that start in span `s`, with their classes.
+fn chunks_in(s: usize) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    each_chunk_in(s, |p| out.push((p, class_at(p))));
+    out
+}
+
+/// The classes among `chunks`, each once.
+fn classes_of(chunks: &[(usize, usize)]) -> Vec<usize> {
+    let mut classes: Vec<usize> = chunks.iter().map(|&(_, c)| c).collect();
+    classes.sort_unstable();
+    classes.dedup();
+    classes
+}
+
+/// The pool: free extents of the units that are resident, and the
+/// units that are not.
+struct Pages {
+    /// Every free extent, by end (its first byte past it), with its
+    /// length. None crosses a unit's end, and no two touch within one.
+    /// By end, so that carving a chunk off the front of an extent, the
+    /// most common change, leaves its key as it is.
+    by_addr: BTreeMap<usize, usize>,
+    /// Those a chunk may be carved from, by length then start: the ones
+    /// that start outside evacuating spans and draining units.
+    by_len: Lengths,
+    /// Units made usable and not resident, by address.
+    cold: BTreeSet<usize>,
+    /// Bytes of the reservation made usable so far, and its length.
+    next: usize,
+    len: usize,
+    /// Draining units, each with the tick it started at.
+    draining: Vec<(usize, u64)>,
+    /// The extents whose whole pages went back to the kernel while they
+    /// wait in the pool ([`Pages::shed`]), by start, with those bytes.
+    shed: BTreeMap<usize, usize>,
+    /// An empty buffer that [`Pages::consolidate`] swaps for a class's
+    /// list, so that it keeps its capacity.
+    scratch: Vec<usize>,
+}
+
+static PAGES: Mutex<Pages> = Mutex::new(Pages::new());
+
+/// Free extents by length, then start, each packed into one `u64`: the
+/// length in [`STEP`]s above [`LEN_SHIFT`] bits, the start's offset in the
+/// reservation in [`STEP`]s below. Half the bytes of a `(usize, usize)`
+/// key and one comparison each, for the same order.
+struct Lengths(BTreeSet<u64>);
+
+/// Bits of a [`Lengths`] key that hold the start: enough for the largest
+/// reservation, in [`STEP`]s.
+const LEN_SHIFT: u32 = 40 - STEP.trailing_zeros();
+const _: () = assert!(HUGE / STEP < 1 << (64 - LEN_SHIFT));
+
+impl Lengths {
+    #[inline]
+    fn key(len: usize, a: usize) -> u64 {
+        let at = (a - BASE.load(Relaxed)) / STEP;
+        debug_assert!(at < 1 << LEN_SHIFT && len / STEP < 1 << (64 - LEN_SHIFT));
+        ((len / STEP) as u64) << LEN_SHIFT | at as u64
+    }
+
+    #[inline]
+    fn unkey(k: u64) -> (usize, usize) {
+        let len = (k >> LEN_SHIFT) as usize * STEP;
+        let at = (k & ((1 << LEN_SHIFT) - 1)) as usize * STEP;
+        (len, BASE.load(Relaxed) + at)
+    }
+
+    #[inline]
+    fn insert(&mut self, len: usize, a: usize) {
+        self.0.insert(Self::key(len, a));
+    }
+
+    #[inline]
+    fn remove(&mut self, len: usize, a: usize) {
+        self.0.remove(&Self::key(len, a));
+    }
+
+    /// The shortest extent of at least `len` bytes, the lowest among
+    /// equals, as its length and start.
+    #[inline]
+    fn first_from(&self, len: usize) -> Option<(usize, usize)> {
+        let k = ((len / STEP) as u64) << LEN_SHIFT;
+        self.0.range(k..).next().map(|&k| Self::unkey(k))
+    }
+
+    /// The extents of at least `len` bytes, shortest first.
+    fn from(&self, len: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let k = ((len / STEP) as u64) << LEN_SHIFT;
+        self.0.range(k..).map(|&k| Self::unkey(k))
+    }
+
+    /// Every extent, longest first, and the highest among equals.
+    fn iter_rev(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.0.iter().rev().map(|&k| Self::unkey(k))
+    }
+
+    #[cfg(test)]
+    fn contains(&self, len: usize, a: usize) -> bool {
+        self.0.contains(&Self::key(len, a))
+    }
+}
+
+/// Bytes of resident units, of free extents in them, of carved chunks
+/// and of the chunks in class lists that are not parked.
+static MAPPED: AtomicUsize = AtomicUsize::new(0);
+static POOL: AtomicUsize = AtomicUsize::new(0);
+static CARVED: AtomicUsize = AtomicUsize::new(0);
+static FREE: AtomicUsize = AtomicUsize::new(0);
+/// Of those, the bytes in classes without a magazine, which go back to the
+/// pool when it cannot serve a chunk ([`Pages::consolidate`]).
+static FREE_LARGE: AtomicUsize = AtomicUsize::new(0);
+/// Bytes of the pool that are not resident: pages of free extents given
+/// back to the kernel under pressure ([`Pages::shed`]).
+static SHED: AtomicUsize = AtomicUsize::new(0);
+/// What the slab's resident memory and the large entries' may come to
+/// together, and by how much they may pass it before free extents' pages
+/// are given back ([`relieve`]). Set by the cache.
+static LIMIT: AtomicUsize = AtomicUsize::new(usize::MAX);
+static LIMIT_SLACK: AtomicUsize = AtomicUsize::new(0);
+/// Pages of a free extent worth a call to give back, at least.
+const SHED_PAGES: usize = 2;
+
+/// Tell the slab what its resident memory and the large entries' may come
+/// to together, and by how much they may pass it.
+pub(crate) fn set_limit(limit: usize, slack: usize) {
+    LIMIT.store(limit, Relaxed);
+    LIMIT_SLACK.store(slack, Relaxed);
+}
+
+/// If the slab's resident memory and the large entries' are over their
+/// limit by more than its slack, give pages of free extents back to the
+/// kernel until they are not. Called where memory has just been taken.
+#[inline]
+pub(crate) fn relieve() {
+    if let Some(over) = over_limit() {
+        relieve_now(over);
+    }
+}
+
+/// How far the slab's resident memory and the large entries' are over
+/// their limit, if by more than its slack.
+#[inline]
+fn over_limit() -> Option<usize> {
+    let limit = LIMIT.load(Relaxed);
+    let held = (MAPPED.load(Relaxed) + super::large::in_use() + super::large::warm())
+        .saturating_sub(SHED.load(Relaxed));
+    (held > limit.saturating_add(LIMIT_SLACK.load(Relaxed))).then(|| held - limit)
+}
+
+#[cold]
+fn relieve_now(over: usize) {
+    #[cfg(all(target_os = "linux", not(miri)))]
+    PAGES.lock().shed(over, false);
+    #[cfg(not(all(target_os = "linux", not(miri))))]
+    let _ = over;
+}
+
+/// Spans evacuating now; the fast paths look for evacuating spans only
+/// while this is not zero.
+static EVACUATING: AtomicUsize = AtomicUsize::new(0);
+/// Bytes of chunks entries were moved into, in all.
+static MOVED: AtomicUsize = AtomicUsize::new(0);
+/// The free memory at `a` becomes a chunk of `class`.
+#[inline]
+fn mark(a: usize, class: usize) {
+    // SAFETY: the chunk is free memory of the arena, ours alone until it is
+    // handed out; both are written as atomics because the compactor may
+    // read them at any time.
+    unsafe {
+        (*((a + RC_AT) as *const AtomicU32)).store(0, Relaxed);
+        (*((a + CLASS_AT) as *const AtomicU16)).store(class as u16, Relaxed);
+    }
+    let (word, bit) = start_bit(a);
+    word.store(word.load(Relaxed) | bit, Relaxed);
+    let carved = &span(span_of(a)).carved;
+    carved.store(carved.load(Relaxed) + class_size(class) as u32, Relaxed);
+}
+
+/// The word of the bitmap of chunk starts that has the bit for `p`, and
+/// that bit. Only changed with [`PAGES`] held (or, in tests, by the one
+/// owner of a private pool's spans), so a plain load and store change it:
+/// a locked read-modify-write would wait for the stores just made to the
+/// chunk, which are seldom in the cache.
+#[inline]
+fn start_bit(p: usize) -> (&'static AtomicU64, u64) {
+    let s = span_of(p);
+    let i = (p - span_base(s)) / STEP;
+    (&starts(s)[i / 64], 1 << (i % 64))
+}
+
+/// Whether a chunk may be carved at `a`.
+#[inline]
+fn carvable(a: usize) -> bool {
+    !in_evacuating(a) && !unit_head(a).drain.load(Relaxed)
+}
+
+impl Pages {
+    const fn new() -> Self {
+        Self {
+            by_addr: BTreeMap::new(),
+            by_len: Lengths(BTreeSet::new()),
+            cold: BTreeSet::new(),
+            next: 0,
+            len: 0,
+            draining: Vec::new(),
+            shed: BTreeMap::new(),
+            scratch: Vec::new(),
+        }
+    }
+
+    /// Add the free extent of `len` bytes at `a`, merged with the free
+    /// extents it touches in its unit.
+    ///
+    /// The pool's count is changed last, here and in the other changes to
+    /// the pool: a locked instruction waits for every store before it, and
+    /// those to a chunk or the bitmap of chunk starts seldom hit the cache.
+    fn insert(&mut self, a: usize, len: usize) {
+        self.place(a, len);
+        POOL.fetch_add(len, Relaxed);
+    }
+
+    /// [`insert`](Self::insert) but for the pool's count.
+    fn place(&mut self, mut a: usize, mut len: usize) {
+        debug_assert!(len > 0 && a.is_multiple_of(STEP) && len.is_multiple_of(STEP));
+        let start = unit_start(a);
+        let end = a + len;
+        // The extent that ends at `a`, if `a` is not its unit's start (one
+        // ending there is the unit before's).
+        if a > start
+            && let Some(&pl) = self.by_addr.get(&a)
         {
-            let mut free = self.free[class].lock();
-            if !free.is_empty() {
-                let at = free.len() - free.len().min(n);
-                into.extend(free.drain(at..));
+            self.unlink(a - pl, pl);
+            a -= pl;
+            len += pl;
+        }
+        // The extent that starts at `end`, grown in place: its end, its key,
+        // stays.
+        if end < start + unit()
+            && let Some((&ne, nl)) = self.by_addr.range_mut(end + 1..).next()
+            && ne - *nl == end
+        {
+            let old = *nl;
+            *nl += len;
+            self.by_len.remove(old, end);
+            self.forget_shed(end);
+            if carvable(a) {
+                self.by_len.insert(old + len, a);
+            }
+            return;
+        }
+        self.link(a, len);
+    }
+
+    /// Put the extent of `len` bytes at `a` in the maps, as it is: the
+    /// caller knows that no free extent of its unit touches it.
+    #[inline]
+    fn link(&mut self, a: usize, len: usize) {
+        self.by_addr.insert(a + len, len);
+        if carvable(a) {
+            self.by_len.insert(len, a);
+        }
+    }
+
+    /// Whatever of the extent at `a` was not resident will be again as it
+    /// is used: it is to be carved, or merged into another.
+    #[inline]
+    fn forget_shed(&mut self, a: usize) {
+        if !self.shed.is_empty()
+            && let Some(n) = self.shed.remove(&a)
+        {
+            SHED.fetch_sub(n, Relaxed);
+        }
+    }
+
+    /// The extent of `len` bytes at `a` is one no more (merged into
+    /// another, or [removed](Self::remove)).
+    #[inline]
+    fn unlink(&mut self, a: usize, len: usize) {
+        self.by_addr.remove(&(a + len));
+        self.by_len.remove(len, a);
+        self.forget_shed(a);
+    }
+
+    /// Take the first `cut` bytes of the extent of `len` bytes at `a` out
+    /// of the pool, and leave the rest, if any, where it is: it touches no
+    /// other extent, and its key in `by_addr` stays.
+    #[inline]
+    fn cut_front(&mut self, a: usize, len: usize, cut: usize) {
+        debug_assert!(cut <= len);
+        if cut == len {
+            self.unlink(a, len);
+        } else {
+            self.by_len.remove(len, a);
+            self.forget_shed(a);
+            let rest = self
+                .by_addr
+                .get_mut(&(a + len))
+                .expect("a free extent is in `by_addr`");
+            *rest = len - cut;
+            if carvable(a + cut) {
+                self.by_len.insert(len - cut, a + cut);
+            }
+        }
+        POOL.fetch_sub(cut, Relaxed);
+    }
+
+    /// Take the extent of `len` bytes at `a` out of the pool.
+    #[inline]
+    fn remove(&mut self, a: usize, len: usize) {
+        self.unlink(a, len);
+        POOL.fetch_sub(len, Relaxed);
+    }
+
+    /// The smallest extent chunks may be carved from that has `size`
+    /// bytes, as its length and start; if there is none, the large classes'
+    /// free chunks go back to the pool first, then units are made resident.
+    fn fitting(&mut self, size: usize) -> (usize, usize) {
+        loop {
+            if let Some(extent) = self.by_len.first_from(size) {
+                return extent;
+            }
+            if !self.consolidate() {
+                self.warm();
+            }
+        }
+    }
+
+    /// Give the whole pages of free extents back to the kernel, the
+    /// longest extents first, until about `want` bytes have gone; the
+    /// extents stay in the pool, and their pages come back as they are
+    /// carved. For when the process is over what it may hold and cannot
+    /// wait for units to be emptied: it splits huge pages, which a unit
+    /// given back whole does not. Returns the bytes given back.
+    ///
+    /// With `any`, the extents nothing can be carved from are taken too
+    /// (those of spans being evacuated and of units being emptied), in
+    /// address order: for memory that has stayed free because its unit
+    /// cannot be emptied.
+    fn shed(&mut self, want: usize, any: bool) -> usize {
+        let page = super::large::page();
+        let least = SHED_PAGES * page;
+        let mut gone = 0;
+        let mut picked = Vec::new();
+        let mut pick = |a: usize, len: usize, shed: &BTreeMap<usize, usize>| {
+            let from = a.next_multiple_of(page);
+            let to = (a + len) & !(page - 1);
+            if !shed.contains_key(&a) && to > from && to - from >= least {
+                picked.push((a, from, to - from));
+                gone += to - from;
+            }
+            gone < want
+        };
+        if any {
+            for (&end, &len) in &self.by_addr {
+                if !pick(end - len, len, &self.shed) {
+                    break;
+                }
+            }
+        } else {
+            for (len, a) in self.by_len.iter_rev() {
+                if len < 2 * least || !pick(a, len, &self.shed) {
+                    break;
+                }
+            }
+        }
+        for (a, from, n) in picked {
+            decommit(from, n);
+            self.shed.insert(a, n);
+        }
+        SHED.fetch_add(gone, Relaxed);
+        gone
+    }
+
+    /// Put the extents that start in `[from, to)` among those chunks are
+    /// carved from, or take them out, as [`carvable`] says now.
+    fn relist(&mut self, from: usize, to: usize) {
+        for (&end, &len) in self.by_addr.range(from + 1..) {
+            let a = end - len;
+            if a >= to {
+                break;
+            }
+            if a < from {
+                continue;
+            }
+            if carvable(a) {
+                self.by_len.insert(len, a);
+            } else {
+                self.by_len.remove(len, a);
+            }
+        }
+    }
+
+    /// [`relist`](Self::relist) the extents that start in span `s`.
+    fn relist_span(&mut self, s: usize) {
+        let base = span_base(s);
+        self.relist(base, base + SPAN);
+    }
+
+    /// Carve up to `n` chunks of `class` into `out`, at least one: from the
+    /// smallest extent that fits one, so that large extents stay whole, and
+    /// from a unit not resident yet only if none does.
+    fn carve(&mut self, class: usize, n: usize, out: &mut Vec<usize>) {
+        let size = class_size(class);
+        let mut left = n.max(1);
+        loop {
+            let (len, a) = self.fitting(size);
+            let before = left;
+            let mut at = a;
+            // An extent may run on into a span that is evacuating.
+            while left > 0 && a + len - at >= size && carvable(at) {
+                mark(at, class);
+                out.push(at);
+                at += size;
+                left -= 1;
+            }
+            self.cut_front(a, len, at - a);
+            CARVED.fetch_add(at - a, Relaxed);
+            if left < before {
                 return;
             }
         }
-        let size = class_size(class);
-        let need = size * n;
-        let mut bump = self.bump.lock();
-        if bump.1 - bump.0 < need {
-            // The tail that does not fit is wasted: under 1 % of a region.
-            let base = map_region();
-            *bump = (base, base + REGION);
-        }
-        let mut cur = bump.0;
-        bump.0 += need;
-        for _ in 0..n {
-            into.push(cur);
-            cur += size;
+    }
+
+    /// Carve one chunk for `size` bytes, above [`MAGAZINE_MAX`]: of the
+    /// smallest extent that fits, all of it if it is no more than
+    /// 1/[`ABSORB`] longer. Returns the chunk and its class.
+    fn carve_large(&mut self, size: usize) -> (usize, usize) {
+        loop {
+            let (len, a) = self.fitting(size);
+            if !carvable(a) {
+                // Its span began evacuating a moment ago.
+                self.by_len.remove(len, a);
+                continue;
+            }
+            let chunk = if len - size <= slack(size) && len <= MAX_SLAB {
+                len
+            } else {
+                size
+            };
+            let class = chunk / STEP - 1;
+            mark(a, class);
+            self.cut_front(a, len, chunk);
+            CARVED.fetch_add(chunk, Relaxed);
+            return (a, class);
         }
     }
 
-    fn flush(&self, class: usize, from: &mut Vec<usize>, keep: usize) {
-        self.free[class].lock().extend(from.drain(keep..));
+    /// Give the free chunks of the classes without a magazine back to the
+    /// pool, where they merge with their free neighbours and serve any
+    /// class. Until nothing in the pool fits a chunk they wait in their
+    /// classes' lists, so that a cache of one size never comes here.
+    /// Returns whether there were any.
+    fn consolidate(&mut self) -> bool {
+        if FREE_LARGE.load(Relaxed) == 0 {
+            return false;
+        }
+        let mut any = false;
+        for (w, word) in LISTED.iter().enumerate() {
+            let mut x = word.swap(0, Relaxed);
+            while x != 0 {
+                let class = w * 64 + x.trailing_zeros() as usize;
+                x &= x - 1;
+                let size = class_size(class);
+                // Swapped for the emptied buffer of the last class, so that
+                // neither list nor buffer is allocated again.
+                let mut chunks = std::mem::take(&mut self.scratch);
+                std::mem::swap(&mut CENTRAL[class].lock().free, &mut chunks);
+                FREE_LARGE.fetch_sub(chunks.len() * size, Relaxed);
+                for p in chunks.drain(..) {
+                    any = true;
+                    self.uncarve(p, size);
+                    span(span_of(p)).free.fetch_sub(size as u32, Relaxed);
+                }
+                self.scratch = chunks;
+            }
+        }
+        any
     }
+
+    /// The chunk of `size` bytes at `p` is a chunk no more: its bytes are
+    /// a free extent.
+    fn uncarve(&mut self, p: usize, size: usize) {
+        // The word is read first, so that its miss overlaps the work on
+        // the maps.
+        let (word, bit) = start_bit(p);
+        let w = word.load(Relaxed);
+        self.place(p, size);
+        word.store(w & !bit, Relaxed);
+        let carved = &span(span_of(p)).carved;
+        carved.store(carved.load(Relaxed) - size as u32, Relaxed);
+        CARVED.fetch_sub(size, Relaxed);
+        POOL.fetch_add(size, Relaxed);
+    }
+
+    /// Make one more unit resident: the lowest that is not, from a
+    /// fresh region if there is none.
+    fn warm(&mut self) {
+        if self.cold.is_empty() {
+            self.map_region();
+        }
+        let at = self.cold.pop_first().expect("a fresh region has units");
+        MAPPED.fetch_add(unit(), Relaxed);
+        self.insert(at, unit());
+        // One more unit resident: if that is over the limit, the pages of
+        // other free extents go back.
+        #[cfg(all(target_os = "linux", not(miri)))]
+        if let Some(over) = over_limit() {
+            // Not the unit just made resident: it is about to be used.
+            self.by_len.remove(unit(), at);
+            self.shed(over, false);
+            self.by_len.insert(unit(), at);
+        }
+    }
+
+    /// Give the units that are wholly free back to the kernel, whole, so
+    /// that no unit in use is split.
+    fn cool(&mut self) {
+        let mut whole: Vec<usize> = self.by_len.from(unit()).map(|(_, a)| a).collect();
+        whole.extend(
+            self.draining
+                .iter()
+                .map(|&(h, _)| h)
+                .filter(|&h| self.by_addr.get(&(h + unit())) == Some(&unit())),
+        );
+        for at in whole {
+            self.remove(at, unit());
+            decommit(at, unit());
+            unit_head(at).drain.store(false, Relaxed);
+            self.cold.insert(at);
+            MAPPED.fetch_sub(unit(), Relaxed);
+        }
+        self.draining
+            .retain(|&(h, _)| unit_head(h).drain.load(Relaxed));
+    }
+
+    /// Make the next region of the reservation usable; its units are
+    /// not resident until they are touched.
+    fn map_region(&mut self) {
+        if self.len == 0 {
+            let (base, len) = reserve();
+            let spans = len >> SPAN_SHIFT;
+            let meta = map_anon(spans * std::mem::size_of::<Span>());
+            let bits = map_anon(spans * std::mem::size_of::<[AtomicU64; WORDS]>());
+            BASE.store(base, Relaxed);
+            SPANS.store(meta.as_ptr() as usize, Relaxed);
+            STARTS.store(bits.as_ptr() as usize, Relaxed);
+            self.len = len;
+        }
+        assert!(
+            self.next + REGION <= self.len,
+            "the slab's address space is used up"
+        );
+        let at = BASE.load(Relaxed) + self.next;
+        self.next += REGION;
+        commit(at, REGION);
+        self.cold.extend((at..at + REGION).step_by(unit()));
+    }
+}
+
+/// Reserve address space for the slab: as much as the system lets us of
+/// 512 GiB, aligned to [`REGION`], as its start and length in bytes. Only
+/// reserved: regions are made usable as they are needed ([`commit`]).
+fn reserve() -> (usize, usize) {
+    #[cfg(all(unix, not(miri)))]
+    {
+        let mut len: usize = 1 << 39;
+        loop {
+            // SAFETY: a fresh inaccessible mapping; nothing refers to it.
+            let p = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len + REGION,
+                    libc::PROT_NONE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            if p != libc::MAP_FAILED {
+                let base = (p as usize + REGION - 1) & !(REGION - 1);
+                return (base, len);
+            }
+            assert!(len > REGION, "cannot reserve address space for the slab");
+            len /= 2;
+        }
+    }
+    #[cfg(any(not(unix), miri))]
+    {
+        // Miri and other targets: an ordinary allocation, small, usable
+        // all at once.
+        let len: usize = if cfg!(miri) { 64 << 20 } else { 4 << 30 };
+        let layout = std::alloc::Layout::from_size_align(len, REGION).expect("slab layout");
+        // SAFETY: nonzero-sized layout; leaked on purpose.
+        let p = unsafe { std::alloc::alloc(layout) };
+        if p.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        (p as usize, len)
+    }
+}
+
+/// Make `len` reserved bytes at `addr` usable: on huge pages if the kernel
+/// will, unless the units are spans.
+fn commit(addr: usize, len: usize) {
+    #[cfg(all(unix, not(miri)))]
+    // SAFETY: the range lies in the slab's reservation and is not in use.
+    unsafe {
+        if libc::mprotect(
+            addr as *mut libc::c_void,
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+        ) != 0
+        {
+            std::alloc::handle_alloc_error(anon_layout(len));
+        }
+        #[cfg(target_os = "linux")]
+        libc::madvise(
+            addr as *mut libc::c_void,
+            len,
+            if unit() == HUGE {
+                libc::MADV_HUGEPAGE
+            } else {
+                libc::MADV_NOHUGEPAGE
+            },
+        );
+    }
+    #[cfg(any(not(unix), miri))]
+    let _ = (addr, len);
+}
+
+/// Hand `len` bytes at `addr`, free and unused, back to the kernel. They
+/// stay mapped, and read as zeros when next touched.
+fn decommit(addr: usize, len: usize) {
+    #[cfg(all(target_os = "linux", not(miri)))]
+    // SAFETY: the range lies in the slab's reservation and holds no chunk
+    // in use.
+    unsafe {
+        libc::madvise(addr as *mut libc::c_void, len, libc::MADV_DONTNEED);
+    }
+    #[cfg(not(all(target_os = "linux", not(miri))))]
+    let _ = (addr, len);
+}
+
+/// One class's side of the slab.
+struct Class {
+    /// Free chunks, in spans that are not evacuating.
+    free: Vec<usize>,
+    /// Free chunks of evacuating spans, kept out of `free`.
+    parked: Vec<usize>,
+}
+
+static CENTRAL: [Mutex<Class>; CLASSES] = [const {
+    Mutex::new(Class {
+        free: Vec::new(),
+        parked: Vec::new(),
+    })
+}; CLASSES];
+
+impl Class {
+    /// Take a free chunk off the list.
+    #[inline]
+    fn pop(&mut self, size: usize) -> Option<usize> {
+        let p = self.free.pop()?;
+        span(span_of(p)).free.fetch_sub(size as u32, Relaxed);
+        listed(size).fetch_sub(size, Relaxed);
+        Some(p)
+    }
+
+    /// Take back a chunk of this class.
+    #[inline]
+    fn push(&mut self, p: usize, size: usize) {
+        let s = span(span_of(p));
+        s.free.fetch_add(size as u32, Relaxed);
+        if s.evac.load(Relaxed) {
+            self.parked.push(p);
+        } else {
+            self.free.push(p);
+            count_listed(size);
+        }
+    }
+}
+
+/// The classes above [`MAGAZINE_MAX`] whose lists may hold chunks: a bit
+/// each, set under the class's lock when one is pushed and cleared, with
+/// the pool's lock held, by [`Pages::consolidate`], which then looks.
+static LISTED: [AtomicU64; CLASSES / 64] = [const { AtomicU64::new(0) }; CLASSES / 64];
+
+/// Count a chunk of `size` bytes that has just gone on its class's list
+/// (not parked).
+#[inline]
+fn count_listed(size: usize) {
+    listed(size).fetch_add(size, Relaxed);
+    if size > MAGAZINE_MAX {
+        let class = size / STEP - 1;
+        let (word, bit) = (&LISTED[class / 64], 1 << (class % 64));
+        // Most often set already: a load is cheaper than a locked `or`.
+        if word.load(Relaxed) & bit == 0 {
+            word.fetch_or(bit, Relaxed);
+        }
+    }
+}
+
+/// The count of listed bytes that chunks of `size` bytes belong to.
+#[inline]
+fn listed(size: usize) -> &'static AtomicUsize {
+    if size > MAGAZINE_MAX {
+        &FREE_LARGE
+    } else {
+        &FREE
+    }
+}
+
+/// A chunk for `class` and the class it is of: off the class's list, or
+/// carved if the list is empty.
+fn take(class: usize) -> (usize, usize) {
+    let size = class_size(class);
+    // A class without a magazine whose bit in `LISTED` is clear has an
+    // empty list: its lock need not be taken to see that.
+    if (size <= MAGAZINE_MAX || LISTED[class / 64].load(Relaxed) & (1 << (class % 64)) != 0)
+        && let Some(p) = CENTRAL[class].lock().pop(size)
+    {
+        return (p, class);
+    }
+    // Not under the class's lock: carving takes the pool's.
+    let mut pages = PAGES.lock();
+    if size > MAGAZINE_MAX {
+        return pages.carve_large(size);
+    }
+    let mut out = Vec::with_capacity(1);
+    pages.carve(class, 1, &mut out);
+    (out[0], class)
+}
+
+/// Move about `n` chunks of `class` into `into` (at least one): off its
+/// list, or carved if the list is empty.
+fn refill(class: usize, into: &mut Vec<usize>, n: usize) {
+    let size = class_size(class);
+    {
+        let mut c = CENTRAL[class].lock();
+        if !c.free.is_empty() {
+            for _ in 0..n {
+                match c.pop(size) {
+                    Some(p) => into.push(p),
+                    None => break,
+                }
+            }
+            return;
+        }
+    }
+    PAGES.lock().carve(class, n, into);
 }
 
 /// `len` bytes of zeroed memory straight from the kernel, page-aligned and
@@ -142,7 +1037,7 @@ pub fn map_anon(len: usize) -> NonNull<u8> {
             std::ptr::null_mut(),
             len,
             libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
             -1,
             0,
         );
@@ -182,54 +1077,27 @@ fn anon_layout(len: usize) -> std::alloc::Layout {
     std::alloc::Layout::from_size_align(len, 4096).expect("mapping layout")
 }
 
-/// A `REGION`-byte mapping aligned to [`HUGE`] and advised towards huge
-/// pages. Never unmapped; regions live as long as the process.
-///
-/// Miri takes the allocator path: it treats a mapping as one allocation
-/// and cannot unmap part of it.
-fn map_region() -> usize {
-    #[cfg(all(unix, not(miri)))]
-    // SAFETY: only the surplus head and tail of a fresh mapping are
-    // unmapped, and nothing has handed out addresses in them yet.
-    unsafe {
-        let len = REGION + HUGE;
-        let p = map_anon(len).as_ptr().cast::<libc::c_void>();
-        let addr = p as usize;
-        let aligned = (addr + HUGE - 1) & !(HUGE - 1);
-        if aligned > addr {
-            libc::munmap(p, aligned - addr);
+/// Per-thread chunk caches, one list per class that has one; drained to
+/// [`CENTRAL`] when the thread exits.
+struct Magazines([Vec<usize>; MAGAZINES]);
+
+impl Magazines {
+    fn flush(&mut self) {
+        for (class, v) in self.0.iter_mut().enumerate() {
+            if !v.is_empty() {
+                let size = class_size(class);
+                let mut c = CENTRAL[class].lock();
+                for p in v.drain(..) {
+                    c.push(p, size);
+                }
+            }
         }
-        let tail = addr + len - (aligned + REGION);
-        if tail > 0 {
-            libc::munmap((aligned + REGION) as *mut libc::c_void, tail);
-        }
-        #[cfg(target_os = "linux")]
-        libc::madvise(aligned as *mut libc::c_void, REGION, libc::MADV_HUGEPAGE);
-        aligned
-    }
-    #[cfg(any(not(unix), miri))]
-    // SAFETY: fresh allocation of a nonzero, valid layout; leaked on purpose.
-    unsafe {
-        let layout = std::alloc::Layout::from_size_align(REGION, 64).expect("region layout");
-        let p = std::alloc::alloc(layout);
-        if p.is_null() {
-            std::alloc::handle_alloc_error(layout);
-        }
-        p as usize
     }
 }
 
-/// Per-thread chunk caches, one list per class; drained to [`CENTRAL`]
-/// when the thread exits.
-struct Magazines([Vec<usize>; CLASSES]);
-
 impl Drop for Magazines {
     fn drop(&mut self) {
-        for (class, v) in self.0.iter_mut().enumerate() {
-            if !v.is_empty() {
-                CENTRAL.flush(class, v, 0);
-            }
-        }
+        self.flush();
     }
 }
 
@@ -238,50 +1106,479 @@ thread_local! {
         RefCell::new(Magazines(std::array::from_fn(|_| Vec::new())));
 }
 
-/// A [`STEP`]-aligned chunk of at least `size` bytes and the class that
-/// [`free`] takes back, or `None` for sizes beyond [`MAX_SLAB`].
+/// A [`STEP`]-aligned chunk of at least `size` bytes and its class, which
+/// [`free`] takes back, or `None` for sizes beyond [`MAX_SLAB`]. The `u16`
+/// at [`CLASS_AT`] holds the class, and the `u32` at [`RC_AT`] is zero.
 #[inline]
-pub fn alloc(size: usize) -> Option<(NonNull<u8>, u8)> {
+pub fn alloc(size: usize) -> Option<(NonNull<u8>, u16)> {
     let class = class_of(size)?;
-    let p = MAG
-        .try_with(|m| {
-            let mut m = m.borrow_mut();
-            let v = &mut m.0[class];
-            if let Some(p) = v.pop() {
-                return p;
-            }
-            CENTRAL.refill(class, v, batch(class));
-            v.pop().expect("refill returns at least one chunk")
-        })
-        .unwrap_or_else(|_| {
-            // The thread is tearing down its TLS (an epoch flush on exit
-            // can allocate-free through here); go to the lists directly.
-            let mut one = Vec::with_capacity(1);
-            CENTRAL.refill(class, &mut one, 1);
-            one[0]
-        });
+    let n = batch(class);
+    let (p, class) = loop {
+        let (p, class) = if n == 0 {
+            take(class)
+        } else {
+            let p = MAG
+                .try_with(|m| {
+                    let mut m = m.borrow_mut();
+                    let v = &mut m.0[class];
+                    match v.pop() {
+                        Some(p) => p,
+                        None => {
+                            refill(class, v, n);
+                            v.pop().expect("refill returns at least one chunk")
+                        }
+                    }
+                })
+                // The thread is tearing down its TLS (an epoch flush on
+                // exit can allocate-free through here); go to the lists
+                // directly.
+                .unwrap_or_else(|_| take(class).0);
+            (p, class)
+        };
+        // A chunk cached, or popped, as its span began evacuating goes back
+        // rather than start an entry that would have to move.
+        if EVACUATING.load(Relaxed) != 0 && in_evacuating(p) {
+            CENTRAL[class].lock().push(p, class_size(class));
+            continue;
+        }
+        break (p, class);
+    };
     debug_assert_eq!(p % STEP, 0);
-    // SAFETY: chunk addresses come from `map_region`, never null.
-    Some((unsafe { NonNull::new_unchecked(p as *mut u8) }, class as u8))
+    // SAFETY: chunk addresses lie in the slab's reservation, never null.
+    Some((
+        unsafe { NonNull::new_unchecked(p as *mut u8) },
+        class as u16,
+    ))
+}
+
+/// Give this thread's cached chunks back to their classes. A thread that
+/// frees chunks without allocating (the thread moving entries), or that
+/// went idle, would otherwise keep them for good, and a span with one of
+/// them cached can never be emptied.
+pub fn flush_thread_cache() {
+    let _ = MAG.try_with(|m| m.borrow_mut().flush());
+}
+
+/// A chunk for an entry of `size` bytes moving out of an evacuating span,
+/// and its class: off a class's list or carved, so never in an evacuating
+/// span, and as tight as a new entry's (the entry may have been given a
+/// longer one).
+pub(crate) fn alloc_moved(size: usize) -> (NonNull<u8>, u16) {
+    MOVED.fetch_add(size, Relaxed);
+    let class = class_of(size).expect("a slab entry");
+    let (p, class) = loop {
+        let (p, class) = take(class);
+        if in_evacuating(p) {
+            CENTRAL[class].lock().push(p, class_size(class));
+            continue;
+        }
+        break (p, class);
+    };
+    // SAFETY: as in `alloc`.
+    (
+        unsafe { NonNull::new_unchecked(p as *mut u8) },
+        class as u16,
+    )
 }
 
 /// Return a chunk to its class. `p` must come from [`alloc`] with this
-/// `class` and not have been freed since.
+/// `class` and not have been freed since, and the `u32` at [`RC_AT`] must
+/// be zero again.
 #[inline]
-pub fn free(p: NonNull<u8>, class: u8) {
+pub fn free(p: NonNull<u8>, class: u16) {
     let class = class as usize;
     debug_assert!(class < CLASSES);
+    let p = p.as_ptr() as usize;
+    debug_assert!(!in_use(p));
+    let n = batch(class);
+    if n == 0 || (EVACUATING.load(Relaxed) != 0 && in_evacuating(p)) {
+        CENTRAL[class].lock().push(p, class_size(class));
+        return;
+    }
     let done = MAG.try_with(|m| {
         let mut m = m.borrow_mut();
         let v = &mut m.0[class];
-        v.push(p.as_ptr() as usize);
-        let cap = 2 * batch(class);
-        if v.len() > cap {
-            CENTRAL.flush(class, v, cap / 2);
+        v.push(p);
+        if v.len() > 2 * n {
+            let size = class_size(class);
+            let mut c = CENTRAL[class].lock();
+            for p in v.drain(n..) {
+                c.push(p, size);
+            }
         }
     });
     if done.is_err() {
-        CENTRAL.free[class].lock().push(p.as_ptr() as usize);
+        CENTRAL[class].lock().push(p, class_size(class));
+    }
+}
+
+/// What the slab holds.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Usage {
+    /// Bytes of the slab that are resident: chunks and the pool, less the
+    /// pages of free extents given back to the kernel under pressure.
+    pub mapped: usize,
+    /// Bytes of the pool, which a chunk of any class can be carved from:
+    /// free extents in resident units, and the free chunks of the
+    /// classes without a magazine.
+    pub pool: usize,
+    /// Bytes of free chunks in the other classes' lists, which only their
+    /// class can take.
+    pub free: usize,
+    /// Spans evacuating.
+    pub evacuating: usize,
+    /// Bytes of chunks that entries were moved into since the start.
+    pub moved: usize,
+}
+
+/// Resident bytes of the pool, the large classes' free chunks included
+/// ([`Usage::pool`]).
+#[inline]
+fn pool() -> usize {
+    (POOL.load(Relaxed) + FREE_LARGE.load(Relaxed)).saturating_sub(SHED.load(Relaxed))
+}
+
+pub fn usage() -> Usage {
+    Usage {
+        mapped: MAPPED.load(Relaxed).saturating_sub(SHED.load(Relaxed)),
+        pool: pool(),
+        free: FREE.load(Relaxed),
+        evacuating: EVACUATING.load(Relaxed),
+        moved: MOVED.load(Relaxed),
+    }
+}
+
+/// Ticks of [`maintain`] an evacuation may take before it is given up
+/// (its last chunks are cached by an idle thread, or belong to entries the
+/// caller cannot move).
+const EVAC_TICKS: u64 = 16;
+/// Ticks the pool may stay over what units are emptied for before its
+/// free pages are given back without waiting for that: long enough for an
+/// emptying to have been given up (twice [`EVAC_TICKS`]) and tried again.
+const STUCK_TICKS: u64 = 4 * EVAC_TICKS;
+/// Bytes of live chunks one [`maintain`] sets moving, at most.
+const MOVE_PER_TICK: usize = 16 << 20;
+/// Free chunks in the classes' lists are left alone up to this share of
+/// what is resident (1/64 under pressure, 1/8 otherwise), and evacuation
+/// brings them down to half of it.
+const FREE_SHARE: usize = 64;
+const FREE_SHARE_IDLE: usize = 8;
+/// A span is evacuated for its free chunks only if they come to at least
+/// this share of the bytes that have to move (1/8).
+const MIN_GAIN: usize = 8;
+/// The spans evacuating, each with the [`maintain`] tick it started at.
+/// Held by [`maintain`] and by [`with_evacuating`] for all of their work,
+/// so that no span is given back while its chunks are being looked at.
+struct Evacuations {
+    spans: Vec<(usize, u64)>,
+    tick: u64,
+    /// The tick since which the pool has held more than units are emptied
+    /// for, or 0.
+    pool_over_since: u64,
+}
+
+static EVACUATIONS: Mutex<Evacuations> = Mutex::new(Evacuations {
+    spans: Vec::new(),
+    tick: 0,
+    pool_over_since: 0,
+});
+
+/// Start evacuating `spans`: nothing more is carved in them, and their
+/// free chunks leave their lists. All at once, so that each list is walked
+/// once however many spans there are.
+fn evacuate(spans: &[usize]) {
+    if spans.is_empty() {
+        return;
+    }
+    for &s in spans {
+        span(s).evac.store(true, Relaxed);
+    }
+    EVACUATING.fetch_add(spans.len(), Relaxed);
+    {
+        // Once this lock has been held with the flags up, no chunk is
+        // carved in the spans, so their chunks can be listed.
+        let mut pages = PAGES.lock();
+        for &s in spans {
+            pages.relist_span(s);
+        }
+    }
+    let chunks: Vec<(usize, usize)> = spans.iter().flat_map(|&s| chunks_in(s)).collect();
+    for class in classes_of(&chunks) {
+        let size = class_size(class);
+        let Class { free, parked } = &mut *CENTRAL[class].lock();
+        free.retain(|&p| {
+            let ours = in_evacuating(p);
+            if ours {
+                parked.push(p);
+                listed(size).fetch_sub(size, Relaxed);
+            }
+            !ours
+        });
+    }
+}
+
+/// Whether every chunk of evacuating span `s` is back, parked.
+fn emptied(s: usize) -> bool {
+    span(s).free.load(Relaxed) == span(s).carved.load(Relaxed)
+}
+
+/// Give the chunks of the evacuating `spans`, all parked, back to the
+/// pool.
+fn release(spans: &[usize]) {
+    if spans.is_empty() {
+        return;
+    }
+    let mut leaving = spans.to_vec();
+    leaving.sort_unstable();
+    // Under the pool's lock, which keeps `consolidate` out of the lists.
+    let mut pages = PAGES.lock();
+    let chunks: Vec<(usize, usize)> = spans.iter().flat_map(|&s| chunks_in(s)).collect();
+    for class in classes_of(&chunks) {
+        CENTRAL[class]
+            .lock()
+            .parked
+            .retain(|&p| leaving.binary_search(&span_of(p)).is_err());
+    }
+    for &s in spans {
+        span(s).free.store(0, Relaxed);
+        span(s).evac.store(false, Relaxed);
+    }
+    EVACUATING.fetch_sub(spans.len(), Relaxed);
+    for (p, class) in chunks {
+        pages.uncarve(p, class_size(class));
+    }
+    for &s in spans {
+        debug_assert_eq!(span(s).carved.load(Relaxed), 0);
+        pages.relist_span(s);
+    }
+}
+
+/// Stop evacuating span `s`, which keeps its entries: its parked chunks go
+/// back on their lists.
+fn keep(s: usize) {
+    span(s).evac.store(false, Relaxed);
+    EVACUATING.fetch_sub(1, Relaxed);
+    for class in classes_of(&chunks_in(s)) {
+        let size = class_size(class);
+        let Class { free, parked } = &mut *CENTRAL[class].lock();
+        parked.retain(|&p| {
+            let ours = span_of(p) == s;
+            if ours {
+                free.push(p);
+                count_listed(size);
+            }
+            !ours
+        });
+    }
+    PAGES.lock().relist_span(s);
+}
+
+/// Give back to the pool the evacuating spans whose chunks are all free
+/// by now, without waiting for the next [`maintain`].
+pub(crate) fn settle() {
+    if EVACUATING.load(Relaxed) == 0 {
+        return;
+    }
+    let Some(mut ev) = EVACUATIONS.try_lock() else {
+        return;
+    };
+    let done: Vec<usize> = ev
+        .spans
+        .iter()
+        .map(|&(s, _)| s)
+        .filter(|&s| emptied(s))
+        .collect();
+    if !done.is_empty() {
+        ev.spans.retain(|(s, _)| !done.contains(s));
+        release(&done);
+        // A unit that was being emptied may be free now.
+        PAGES.lock().cool();
+    }
+}
+
+/// Hand `f` the chunks of the evacuating spans that an entry may live in,
+/// for the cache to move those entries out. No span is given back to the
+/// pool while `f` runs.
+pub(crate) fn with_evacuating<R>(f: impl FnOnce(&[usize]) -> R) -> R {
+    if EVACUATING.load(Relaxed) == 0 {
+        return f(&[]);
+    }
+    let ev = EVACUATIONS.lock();
+    let mut chunks = Vec::new();
+    for &(s, _) in &ev.spans {
+        each_chunk_in(s, |p| {
+            if in_use(p) {
+                chunks.push(p);
+            }
+        });
+    }
+    f(&chunks)
+}
+
+/// Every quarter of a second or so. Give back to the pool the spans whose
+/// chunks are all free, and the units wholly free to the kernel; and
+/// start evacuating the spans with the most free chunks for what has to
+/// move, while the classes' lists hold more than 1/[`FREE_SHARE`] of what
+/// is resident under `pressure` (the cache is full, so what the slab holds
+/// idle is taken from its entries) and 1/[`FREE_SHARE_IDLE`] otherwise;
+/// and the emptiest units, while the pool holds more than a unit
+/// and 1/128 of what is resident.
+pub fn maintain(pressure: bool) {
+    let Some(mut ev) = EVACUATIONS.try_lock() else {
+        return;
+    };
+    ev.tick += 1;
+    let tick = ev.tick;
+    // Finished, and stuck, evacuations.
+    let mut done = Vec::new();
+    ev.spans.retain(|&(s, since)| {
+        if emptied(s) {
+            done.push(s);
+            false
+        } else if tick - since > EVAC_TICKS {
+            keep(s);
+            false
+        } else {
+            true
+        }
+    });
+    release(&done);
+    let spans = PAGES.lock().next >> SPAN_SHIFT;
+    // The spans whose chunks are all free, and (free, live, span) of the
+    // others with free chunks.
+    let (mut idle, mut sparse) = (Vec::new(), Vec::new());
+    for s in 0..spans {
+        let m = span(s);
+        let (carved, free) = (m.carved.load(Relaxed), m.free.load(Relaxed));
+        if free == 0 || m.evac.load(Relaxed) {
+            continue;
+        }
+        if free == carved {
+            idle.push(s);
+        } else {
+            sparse.push((free as usize, (carved - free) as usize, s));
+        }
+    }
+    let mut starting = idle.clone();
+    let mut moving = 0;
+    let resident = MAPPED.load(Relaxed);
+    let allowed = resident
+        / if pressure {
+            FREE_SHARE
+        } else {
+            FREE_SHARE_IDLE
+        };
+    let listed = FREE.load(Relaxed);
+    if listed > allowed {
+        // Most gained per byte moved first.
+        sparse.sort_unstable_by(|a, b| (b.0 * a.1).cmp(&(a.0 * b.1)));
+        let mut excess = listed - allowed / 2;
+        for &(free, live, s) in &sparse {
+            if excess == 0 || free * MIN_GAIN < live || moving + live > MOVE_PER_TICK {
+                break;
+            }
+            starting.push(s);
+            moving += live;
+            excess = excess.saturating_sub(free);
+        }
+    }
+    evacuate(&starting);
+    // A span that was all free is given back at once, unless a chunk of it
+    // was taken meanwhile: then that one moves.
+    let (idle, taken): (Vec<usize>, Vec<usize>) = idle.into_iter().partition(|&s| emptied(s));
+    release(&idle);
+    ev.spans.extend(
+        taken
+            .iter()
+            .chain(&starting[idle.len() + taken.len()..])
+            .map(|&s| (s, tick)),
+    );
+    let mut pages = PAGES.lock();
+    // What the large classes hold free in plenty goes back to the pool, so
+    // that units nothing lives in show as free.
+    if FREE_LARGE.load(Relaxed) > unit() {
+        pages.consolidate();
+    }
+    pages.cool();
+    // Emptying units is what brings the pool down. Where that has been
+    // tried for long enough to have been given up and started again (an
+    // entry somebody holds cannot be moved, and one is enough to keep a
+    // unit), the free pages go back as they are: otherwise a cache that
+    // has shrunk keeps every unit such an entry is in, resident and empty.
+    let allowed = unit() + MAPPED.load(Relaxed) / 128;
+    if pool() <= allowed {
+        ev.pool_over_since = 0;
+    } else if ev.pool_over_since == 0 {
+        ev.pool_over_since = tick;
+    } else if tick - ev.pool_over_since > STUCK_TICKS {
+        #[cfg(all(target_os = "linux", not(miri)))]
+        pages.shed(pool() - allowed, true);
+    }
+    let drained = pages.drain(tick, MOVE_PER_TICK.saturating_sub(moving));
+    drop(pages);
+    let drained: Vec<usize> = drained
+        .into_iter()
+        .filter(|&s| span(s).carved.load(Relaxed) != 0 && !span(s).evac.load(Relaxed))
+        .collect();
+    evacuate(&drained);
+    ev.spans.extend(drained.into_iter().map(|s| (s, tick)));
+}
+
+impl Pages {
+    /// Pick units to empty when the pool holds more than a unit
+    /// and 1/128 of what is resident: the least used first, while their
+    /// chunks come to at most `budget` bytes. Nothing more is carved in
+    /// them; returns their spans, for the caller to evacuate. Drains that
+    /// have not finished in a while are given up.
+    fn drain(&mut self, tick: u64, budget: usize) -> Vec<usize> {
+        let mut given_up = Vec::new();
+        self.draining.retain(|&(h, since)| {
+            let on = tick - since <= 2 * EVAC_TICKS;
+            if !on {
+                unit_head(h).drain.store(false, Relaxed);
+                given_up.push(h);
+            }
+            on
+        });
+        for h in given_up {
+            self.relist(h, h + unit());
+        }
+        let resident = MAPPED.load(Relaxed);
+        let allowed = unit() + resident / 128;
+        let pool = pool();
+        if pool <= allowed {
+            return Vec::new();
+        }
+        // Chunk bytes of every resident unit that is not draining.
+        let base = BASE.load(Relaxed);
+        let per = unit() >> SPAN_SHIFT;
+        let mut units = Vec::new();
+        for h in (base..base + self.next).step_by(unit()) {
+            if self.cold.contains(&h) || unit_head(h).drain.load(Relaxed) {
+                continue;
+            }
+            let first = span_of(h);
+            let used: usize = (first..first + per)
+                .map(|s| span(s).carved.load(Relaxed) as usize)
+                .sum();
+            units.push((used, h));
+        }
+        units.sort_unstable();
+        let mut want = (pool - allowed).div_ceil(unit());
+        let (mut moving, mut spans) = (0, Vec::new());
+        for (used, h) in units {
+            if want == 0 || moving + used > budget {
+                break;
+            }
+            moving += used;
+            want -= 1;
+            unit_head(h).drain.store(true, Relaxed);
+            self.draining.push((h, tick));
+            self.relist(h, h + unit());
+            let first = span_of(h);
+            spans.extend(first..first + per);
+        }
+        spans
     }
 }
 
@@ -289,52 +1586,59 @@ pub fn free(p: NonNull<u8>, class: u8) {
 mod tests {
     use super::*;
 
-    /// Every size maps to a class whose chunk fits it, wastes at most a
-    /// sixteenth (plus one [`STEP`]), and is [`STEP`]-granular.
+    /// Every size maps to the class whose chunk is that size rounded up to
+    /// [`STEP`].
     #[test]
     fn classes_cover_all_sizes() {
-        let mut prev = 0;
-        for c in 0..CLASSES {
-            let s = class_size(c);
-            assert!(s > prev, "sizes must increase");
-            assert_eq!(s % STEP, 0);
-            assert_eq!(class_of(s), Some(c), "a class serves its own size");
-            prev = s;
-        }
-        assert_eq!(class_size(0), STEP);
-        assert_eq!(class_size(CLASSES - 1), MAX_SLAB);
         for size in 1..=MAX_SLAB {
             let c = class_of(size).expect("in range");
             let s = class_size(c);
-            assert!(s >= size);
-            assert!(s - size < size / 16 + STEP, "waste at {size}: {}", s - size);
-            if c > 0 {
-                assert!(class_size(c - 1) < size, "not the tightest class");
-            }
+            assert!(s >= size && s - size < STEP, "class of {size}: {s}");
+            assert_eq!(s % STEP, 0);
+            assert_eq!(class_of(s), Some(c), "a class serves its own size");
         }
+        assert_eq!(class_size(0), STEP);
+        assert_eq!(class_size(CLASSES - 1), MAX_SLAB);
         assert_eq!(class_of(MAX_SLAB + 1), None);
+    }
+
+    /// Put the marks the slab reads from a chunk back as it wants them in
+    /// a free one, after a test wrote over them.
+    fn unmark(p: NonNull<u8>, class: u16) {
+        // SAFETY: the chunk is the caller's, and at least `STEP` bytes.
+        unsafe {
+            (*(p.as_ptr().add(RC_AT) as *const AtomicU32)).store(0, Relaxed);
+            (*(p.as_ptr().add(CLASS_AT) as *const AtomicU16)).store(class, Relaxed);
+        }
     }
 
     #[test]
     fn chunks_are_aligned_distinct_and_writable() {
         let mut held = Vec::new();
-        for size in [1, 64, 65, 240, 1024, 1088, 4160, MAX_SLAB] {
+        for size in [1, 64, 65, 240, 1024, 1088, 2049, 4160, 40_000, MAX_SLAB] {
             for _ in 0..10 {
                 let (p, c) = alloc(size).expect("slab size");
                 assert_eq!(p.as_ptr() as usize % STEP, 0);
                 assert!(class_size(c as usize) >= size);
+                let over = class_size(c as usize) - class_size(class_of(size).unwrap());
+                assert!(over <= slack(size), "{over} bytes over {size}");
+                assert_eq!(class_at(p.as_ptr() as usize), c as usize);
+                assert!(!in_use(p.as_ptr() as usize));
                 // SAFETY: the chunk is at least `size` writable bytes.
-                unsafe {
-                    std::ptr::write_bytes(p.as_ptr(), 0xAB, size);
-                }
+                unsafe { std::ptr::write_bytes(p.as_ptr(), 0xAB, size) };
                 held.push((p, c));
             }
         }
-        let mut addrs: Vec<usize> = held.iter().map(|(p, _)| p.as_ptr() as usize).collect();
-        addrs.sort_unstable();
-        addrs.dedup();
-        assert_eq!(addrs.len(), held.len(), "live chunks never overlap");
+        let mut ranges: Vec<(usize, usize)> = held
+            .iter()
+            .map(|(p, c)| (p.as_ptr() as usize, class_size(*c as usize)))
+            .collect();
+        ranges.sort_unstable();
+        for w in ranges.windows(2) {
+            assert!(w[0].0 + w[0].1 <= w[1].0, "live chunks never overlap");
+        }
         for (p, c) in held {
+            unmark(p, c);
             free(p, c);
         }
     }
@@ -343,7 +1647,7 @@ mod tests {
     /// exiting threads drain their magazines back to the shared lists.
     #[test]
     fn cross_thread_churn() {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, u8)>(64);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, u16)>(64);
         let freer = std::thread::spawn(move || {
             for (addr, class) in rx {
                 // SAFETY: forwarded straight from `alloc` on the other thread.
@@ -353,13 +1657,123 @@ mod tests {
         for round in 0..1000 {
             let size = 64 + (round % 32) * 40;
             let (p, c) = alloc(size).unwrap();
-            // SAFETY: chunk is at least `size` bytes.
-            unsafe { std::ptr::write_bytes(p.as_ptr(), round as u8, size) };
+            // SAFETY: the chunk is at least `size` bytes; the bytes written
+            // are past the marks the slab reads.
+            unsafe { std::ptr::write_bytes(p.as_ptr().add(32), round as u8, size - 32) };
             tx.send((p.as_ptr() as usize, c)).unwrap();
         }
         drop(tx);
         freer.join().unwrap();
         let (p, c) = alloc(128).unwrap();
         free(p, c);
+    }
+
+    impl Pages {
+        /// The length of the free extent that starts at `a`, if there is
+        /// one.
+        fn len_at(&self, a: usize) -> Option<usize> {
+            let (&end, &len) = self.by_addr.range(a + 1..).next()?;
+            (end - len == a).then_some(len)
+        }
+    }
+
+    /// A pool of its own over one unit that nothing else uses: taken
+    /// from the slab's, where it was not resident, so not in its pool.
+    fn private_page() -> (Pages, usize) {
+        let mut shared = PAGES.lock();
+        if shared.cold.is_empty() {
+            shared.map_region();
+        }
+        let huge = shared.cold.pop_last().unwrap();
+        let mut pages = Pages::new();
+        pages.insert(huge, unit());
+        (pages, huge)
+    }
+
+    /// Undo [`private_page`]: every chunk carved from it must be back.
+    fn give_back(mut pages: Pages, huge: usize) {
+        assert_eq!(pages.len_at(huge), Some(unit()), "all merged again");
+        assert!(pages.by_len.contains(unit(), huge));
+        pages.by_addr.clear();
+        POOL.fetch_sub(unit(), Relaxed);
+        PAGES.lock().cold.insert(huge);
+    }
+
+    /// Free extents that touch merge.
+    #[test]
+    fn extents_merge() {
+        let (mut pages, huge) = private_page();
+        let mut out = Vec::new();
+        pages.carve(class_of(64).unwrap(), 8, &mut out);
+        assert_eq!(out, (0..8).map(|i| huge + i * 64).collect::<Vec<_>>());
+        assert_eq!(pages.len_at(huge + 512), Some(unit() - 512));
+        pages.uncarve(out[1], 64);
+        pages.uncarve(out[3], 64);
+        assert_eq!(pages.len_at(out[1]), Some(64));
+        pages.uncarve(out[2], 64);
+        assert_eq!(pages.len_at(out[1]), Some(192), "three merge");
+        assert!(pages.by_len.contains(192, out[1]));
+        for i in [0, 4, 5, 6, 7] {
+            pages.uncarve(out[i], 64);
+        }
+        give_back(pages, huge);
+    }
+
+    /// Under pressure the whole pages of free extents go back to the
+    /// kernel; the extents stay in the pool, and count as resident again
+    /// once they are carved or merged.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[test]
+    fn free_extents_shed_their_pages() {
+        let (mut pages, huge) = private_page();
+        let (a, _) = pages.carve_large(4096);
+        let (b, _) = pages.carve_large(32 << 10);
+        let (c, _) = pages.carve_large(4096);
+        // A 32 KiB hole between two chunks, and the rest of the unit.
+        pages.uncarve(b, 32 << 10);
+        let gone = pages.shed(usize::MAX, false);
+        assert!(
+            gone >= (32 << 10) - 2 * super::super::large::page(),
+            "{gone}"
+        );
+        assert_eq!(pages.shed.values().sum::<usize>(), gone);
+        assert_eq!(pages.shed(usize::MAX, true), 0, "not twice");
+        // Carved again, the hole's pages are the process's again.
+        let (d, _) = pages.carve_large(32 << 10);
+        assert_eq!(d, b);
+        assert!(!pages.shed.contains_key(&b));
+        // SAFETY: the chunk is 32 KiB of usable memory, zeroed or not.
+        unsafe { std::ptr::write_bytes(d as *mut u8, 7, 32 << 10) };
+        for (p, len) in [(a, 4096), (d, 32 << 10), (c, 4096)] {
+            pages.uncarve(p, len);
+        }
+        assert!(pages.shed.is_empty(), "merged extents are counted resident");
+        give_back(pages, huge);
+    }
+
+    /// A chunk above [`MAGAZINE_MAX`] takes a free extent a little longer
+    /// than itself whole, and only its own length of a longer one.
+    #[test]
+    fn large_chunks_take_a_close_hole_whole() {
+        let (mut pages, huge) = private_page();
+        let (a, ca) = pages.carve_large(4096);
+        let (b, cb) = pages.carve_large(8192);
+        assert_eq!((a, class_size(ca)), (huge, 4096));
+        assert_eq!((b, class_size(cb)), (huge + 4096, 8192));
+        // A hole of 4096 bytes between the page's start and `b`.
+        pages.uncarve(a, 4096);
+        // 96 bytes over, less than a sixteenth: no 96-byte extent is left.
+        let (c, cc) = pages.carve_large(4000);
+        assert_eq!((c, class_size(cc)), (a, 4096));
+        pages.uncarve(c, 4096);
+        // Too long to take whole: the rest stays free.
+        let (d, cd) = pages.carve_large(3008);
+        assert_eq!((d, class_size(cd)), (a, 3008));
+        assert_eq!(pages.len_at(a + 3008), Some(1088));
+        // Small classes take their own size and nothing over.
+        assert_eq!(slack(MAGAZINE_MAX), 0);
+        pages.uncarve(d, 3008);
+        pages.uncarve(b, 8192);
+        give_back(pages, huge);
     }
 }

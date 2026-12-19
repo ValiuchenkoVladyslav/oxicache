@@ -2804,3 +2804,542 @@ and the resident memory at the end of the replay (peak in parentheses):
 
 The budget counts live entries (each its slab chunk plus 24 bytes of index and queue slots),
 and it is full in every row; what is resident beyond it is not charged to it.
+
+
+## Round 37: the capacity bounds what the entries hold (2026-12-19)
+
+Round 36 left the server's memory above its capacity: 1,225 MiB resident for 1 GiB on Wikimedia's
+trace, 357 MiB for 256 MiB, 102 MiB for 64 MiB on Meta's. The capacity charged live entries
+(slab chunk + 24 B of slots), and nothing charged the rest. Measured at the end of the 1 GiB
+Wikimedia replay: the slab had carved 776 MiB, of which 152 MiB were free chunks in size classes
+the mix of sizes had moved away from; glibc held 413 MiB for the values over 64 KiB and 421 MiB
+resident. Now the capacity bounds all of it, the way memcached's `-m` bounds its slab pages.
+
+### Spans, shared by every size class
+
+The slab (`crates/core/src/slab.rs`) no longer carves chunks of every class from one region.
+
+- **A class owns spans**: a power of two of 16 KiB units, sized per class so that a span holds at
+  least 4 chunks and leaves at most 1/16 of itself over at its end (2-3 % on average). Spans are
+  split from and merged back into a buddy pool over one reserved stretch of address space, made
+  usable 8 MiB at a time on huge pages, as the regions were.
+- **Spans go back to the pool once empty, for any class.** Chunks free up in eviction order,
+  scattered over a class's spans, so every quarter of a second `slab::maintain` picks the
+  emptiest spans of each class that has more than a span and a magazine batch of chunks free and
+  marks them *evacuating*: their free chunks leave the class's list, chunks freed into them are
+  parked. `Cache::relocate` moves the entries left in them: for each chunk it reads the hash in
+  the header (atomic, since the chunk may be reused meanwhile), takes that shard's mutex, finds the
+  entry by its address in the index (`Index::find_ptr`, no key read), copies it to a chunk outside
+  the evacuating spans and puts the copy in its index and queue slot. The old copy is freed once
+  readers are done with it. Readers never wait, and a moved entry keeps its place in the policy:
+  memcached's `slab_reassign` evicts these entries instead.
+- **Huge pages are drained and given back whole.** When the free spans inside huge pages still
+  partly in use come to more than a huge page and 1/128 of what is resident, the least used huge
+  pages are drained (their spans evacuated, new spans kept out of them), and free spans of a huge
+  page or more go back to the kernel with `MADV_DONTNEED`, a whole huge page at a time: no huge
+  page in use is split, which is what cost 3-8 % on 8-64 KiB GETs in the reverted release
+  experiment.
+- **Thread caches hold less, and not for good**: a magazine refill moves 16 KiB of chunks (still
+  32 chunks up to 512 B), not 64 KiB, and the thread that moves entries, and each worker on its
+  one-second tick, hands its cached chunks back. The mover frees the old copies and never
+  allocates from its cache, so before that the spans holding them could never be emptied.
+- **A write evicts within its own size class when it can.** When the tail to evict is of another
+  slab class than the entry room is made for, one of the next 16 entries of that queue that is of
+  the class and would leave as well when its turn came is evicted instead: its chunk is the one the
+  new entry takes, as memcached evicts within the class that needs room, and none is left free in
+  a class nobody is writing to. 64 and 256 entries were tried and did worse on Meta's trace (0.169
+  at 64 MiB): they reach entries too young to leave.
+
+### The budget charges what is resident
+
+`Cache::rebalance` (every 250 ms, on the crawler thread, which now always runs in the server)
+sets the shards' budgets to the capacity less what the entries hold beyond themselves:
+
+- the slab's spans that live entries do not fill: free chunks, the thread caches, the ends of spans;
+- free spans of the pool in resident huge pages, beyond one huge page: any class can take those
+  without the process growing, and a small cache can fill the huge pages it has;
+- glibc's free heap that is still resident, mostly the room of large values gone: resident memory
+  less the slab's less what glibc has handed out (`mallinfo2`, looked up at run time), above
+  what it was at the first call, read before a `malloc_trim` and held while it comes down
+  (half-life about 3 s). It starts at 1/16 of the capacity, for the first round of evictions.
+
+So the slab's resident memory, plus glibc's resident memory around large entries, plus the
+entries' slots, stays within the capacity and a huge page. Below a capacity of twice one span per
+class in use, that is the limit instead: every class in use keeps a span however small the cache,
+as memcached gives every class a page whatever its `-m`. The budgets never go below half the
+capacity.
+
+Tried and dropped: letting a write that lands in a chunk already free take the budget it frees
+up at once, instead of evicting for it until the next rebalance (memcached fills a class's free
+chunks before it evicts). Between two rebalances the credit outran the corrections: Wikimedia at
+256 MiB went to 445 MiB resident.
+
+### Production traces
+
+Every round of rounds 32 and 35, oxicache alone, this build against round 36's, one replay at a
+time or two, four workers and four shards, in this container (4 vCPU). Resident memory sampled
+every second: at the end of the replay, its peak, and its range once warm. memcached's numbers
+(1.6.24 `-t 4`, same machine) are from round 37's first pass.
+
+| trace | budget | miss / byte miss, round 36 | round 37 | RSS MiB, round 36 | round 37: end (peak), once warm | memcached |
+|---|---|---|---|---|---|---|
+| Wikimedia `text-0` | 256 MiB | 0.843 / 0.774 | 0.859 / 0.799 | 352 (359) | 260 (278), 259-271 | 269 |
+| Wikimedia `text-0` | 1 GiB | 0.721 / 0.605 | 0.729 / 0.614 | 1,205 (1,224) | 1,016 (1,076), 995-1,038 | 1,039 |
+| Wikimedia `text-0` | 4 GiB | 0.545 / 0.412 | 0.552 / 0.418 | 4,489 (4,494) | 4,076 (4,125), 4,074-4,115 | 4,120 |
+| Meta `mc-1` | 16 MiB | 0.222 / 0.191 | 0.259 / 0.232 | 45 (47) | 29 (39), 31-35 | 44 |
+| Meta `mc-1` | 64 MiB | 0.142 / 0.091 | 0.160 / 0.115 | 96 (101) | 68 (72), 66-72 | 69 |
+| Meta `mc-1` | 256 MiB | 0.096 / 0.030 | 0.097 / 0.032 | 286 (291) | 256 (262), 251-260 | 263 |
+
+memcached misses 0.876 / 0.837, 0.774 / 0.694, 0.595 / 0.475, 0.140 / 0.164, 0.131 / 0.113 and
+0.097 / 0.035, in the table's order.
+
+- **Memory stops growing on every row and stays within the capacity**, at or under memcached's
+  once warm. The process is 3.7 MiB empty (memcached 5.1). The peaks are the first round of
+  evictions, a second or so after the cache first fills.
+- **Miss ratios rise by what round 36 held beyond its capacity**: Wikimedia keeps its lead
+  over memcached on both ratios, Meta 256 MiB is even with it on requests and ahead on bytes.
+- **Meta 16 and 64 MiB lose to memcached on requests** (round 36 already did at 64 MiB).
+  Meta's values touch some 110 of the 128 classes, and every class holds a span partly empty, the
+  larger classes 256 KiB to 2 MiB of it, while glibc holds the 80 values over 128 KiB: at 64 MiB
+  the entries get about 45 MiB. memcached evicts within the class that needs room, so its pages
+  stay full, and it held 39 MiB of pages at `-m 16`. The same-class eviction above recovers a
+  little of it, within the replay's run-to-run spread (about 0.005).
+
+**Twitter.** CMU's mirror of the full traces (`ftp.pdl.cmu.edu`) could not be reached from this
+container, so these are the trace repository's 1M-request samples (`TW_SOURCE=sample`), 200k of
+warm-up: a smoke test, at sizes of about 15 % and 60 % of each sample's footprint.
+
+| cluster (footprint) | budget | miss / byte miss, round 36 | round 37 | items, round 36 / 37 | RSS MiB, round 36 / 37 |
+|---|---|---|---|---|---|
+| 44 (9 MiB, 46 B) | 2 MiB | 0.314 / 0.308 | 0.334 / 0.329 | 17.6k / 13.4k | 6 / 6 |
+| 44 | 8 MiB | 0.223 / 0.216 | 0.234 / 0.227 | 70.3k / 58.6k | 13 / 12 |
+| 52 (55 MiB, 236 B) | 8 MiB | 0.350 / 0.285 | 0.368 / 0.300 | 26.6k / 19.4k | 16 / 13 |
+| 52 | 32 MiB | 0.269 / 0.214 | 0.273 / 0.217 | 110k / 97.7k | 40 / 36 |
+| 24 (74 MiB, 718 B) | 16 MiB | 0.152 / 0.157 | 0.165 / 0.171 | 22.0k / 17.9k | 24 / 21 |
+| 24 | 64 MiB | 0.094 / 0.096 | 0.095 / 0.097 | 85.3k / 79.3k | 71 / 68 |
+| 29 (163 MiB, 667 B) | 32 MiB | 0.456 / 0.323 | 0.482 / 0.363 | 44.0k / 28.8k | 45 / 37-44 |
+| 29 | 128 MiB | 0.387 / 0.218 | 0.392 / 0.225 | 181k / 161k | 140 / 130 |
+| 45 (53 MiB, 129 B) | 8 MiB | 0.853 / 0.680 | 0.855 / 0.685 | 41.6k / 34.9k | 14 / 13 |
+| 45 | 32 MiB | 0.832 / 0.636 | 0.834 / 0.639 | 165k / 150k | 37 / 35 |
+
+At these sizes the process's own few MiB and a span per class are a large share of the capacity,
+and round 36 held its live entries to the capacity on top of them. The first pass of this round
+held half as many items on most of these rows: the budget sat at its floor of half the capacity.
+Free spans inside the resident huge pages were charged though any class could use them, small
+classes kept 64 KiB spans, and the thread that moves entries cached the chunks it freed for good,
+so the spans holding them were never emptied. All three are fixed above. Cluster 29 at 32 MiB
+still sits at the floor: its values touch some 100 classes, and the larger ones each keep a
+span almost empty.
+
+### The synthetic traces
+
+`bench/hitratio/run.sh`'s workloads over TCP, 4M requests, at its 27,344K budget (100k
+200-byte records in round 36):
+
+| workload | zipf | onehit | scan | shift | loop | decay | lfu | queue | turn | busy |
+|---|---|---|---|---|---|---|---|---|---|---|
+| round 36 | 0.1973 | 0.5956 | 0.5507 | 0.2460 | 0.5506 | 0.4770 | 0.7541 | 0.4189 | 0.5656 | 0.4478 |
+| round 37 | 0.1999 | 0.5966 | 0.5507 | 0.2460 | 0.5507 | 0.4808 | 0.7565 | 0.4189 | 0.5678 | 0.4511 |
+
+Round 37 holds 95k items in 30 MiB to round 36's 100k in 31 MiB: what the thread caches and the
+partial span hold is now charged.
+
+### At the CPU ceiling
+
+Round 36's profiles on this 4-vCPU container: the server on CPU 0 (one worker), `oxicache-cli
+bench` on CPUs 1-3, keys prefilled, 10 s runs; CPU 0 was 98-99 % busy in every run. Requests per
+second, round 36's build against this one, alternated, the order swapped in the last runs. This VM
+is noisy: one build's runs of one profile spread over 10-20 %.
+
+| profile | round 36 | round 37 |
+|---|---|---|
+| 400k keys, 256 B, GETs, 64 × 16 | 146k, 149k, 176k, 150k | 148k, 143k, 182k, 147k |
+| 400k keys, 256 B, GETs, 256 × 1 | 231k, 256k, 233k | 229k, 237k, 258k |
+| 400k keys, 256 B, 30 % SETs, 64 × 16 | 140k, 124k, 152k | 125k, 122k, 134k, 141k |
+| 400k keys, 256 B, 30 % SETs, 256 × 1 | 223k, 224k, 236k | 266k, 228k, 230k |
+| 400k keys, 1 KiB, GETs, 64 × 16 | 70.0k, 70.3k, 67.3k, 70.5k | 69.3k, 74.0k, 68.4k, 65.4k |
+| 400k keys, 1 KiB, 30 % SETs, 64 × 16 | 64.3k, 63.8k, 78.2k | 64.3k, 64.0k |
+| 40k keys, 16 KiB, GETs, 64 × 16 | 11.2k, 9.7k, 9.6k | 11.8k, 9.9k |
+| 40k keys, 16 KiB, 30 % SETs, 64 × 16, `--capacity 256M` | 22.8k, 19.8k, 21.6k | 21.5k, 19.6k, 20.0k |
+| `--capacity 256M`, 4M keys, 256 B, 30 % SETs, 64 × 16 | 141k, 144k, 154k | 142k, 164k, 146k |
+
+No change beyond the noise. The crawler thread, which shares CPU 0 here, used 1-3 of the
+run's 1,000 ticks. The evicting 16 KiB row stays at 266-267 MiB for its 256 MiB (290-298 before),
+and 33-34 % of its GETs hit instead of 38.5 %; the full 256 MiB cache holds 750k entries in
+253-255 MiB (780k in 258 MiB), and 18.7 % of its GETs hit (19.5 %).
+
+The server exports the slab's state: `oxicache_slab_mapped_bytes` (resident), `_held_bytes`
+(spans classes hold), `_free_bytes` (free chunks in them) and `oxicache_slab_evacuating_spans`.
+
+
+## Round 38: one pool for every size, chunks as long as their entries, the process held to its capacity (2026-12-19)
+
+Round 37 made the capacity bound the memory the entries hold, and paid for it in hit ratio: at
+the end of the Meta replay at 64 MiB its entries were charged 40.9 MiB of the 64, at the end of
+the Wikimedia one at 256 MiB, 190.6 MiB. The rest was resident and held no entry. Where it was,
+in round 37's own counts at the end of an in-process replay of Meta's trace at 64 MiB: 10.0 MiB
+of free chunks in the 40.6 MiB the size classes held (some 110 classes in use, each with a span
+of its own partly empty, and up to two refills of chunks per class in every thread's cache), 3.1
+MiB taken off for glibc's free heap around the values over 64 KiB, and the padding inside the
+chunks (up to 1/16) on top. This round is about not having that memory to charge, and then
+about the process never coming to more than memcached does at the same limit, at its peaks and
+not only at the end of a run.
+
+### The slab
+
+`crates/core/src/slab.rs`, again. What changed, and why:
+
+- **No class owns memory.** Round 37's classes took spans from a shared pool but each still held
+  its own, so the slab held a partly empty span for every class in use however few entries the
+  class had. Now a chunk is carved, when its class has none free, from one pool of free extents
+  (byte ranges inside the 2 MiB huge pages), the smallest that fits first; free extents that
+  touch merge. What the slab holds idle no longer grows with the number of sizes in use.
+- **A chunk is as long as its entry**, rounded up to 32 bytes: 2,048 classes, one per length up
+  to 64 KiB, not 128 with up to 1/16 of padding. Nothing needed classes to be few once they
+  stopped owning spans. The class is now a `u16` in the entry header, which stays 32 bytes: the
+  queue and the two stage bits, all written only under the shard's mutex, share a byte.
+- **Above 2 KiB a freed chunk goes back to the pool**, and any size can use it. Not at once: it
+  waits in its class's list for an entry of exactly its length, which costs a lock and a pop and
+  is what a cache of one value size always finds; when the pool cannot serve some chunk, every
+  such list is emptied into it (a bitmap says which have anything). A chunk carved for these
+  sizes takes an extent that is up to 1/16 longer than it needs whole, so that the few bytes
+  over are not left between two chunks where nothing could use them.
+- **Up to 2 KiB, chunks are carved a few at a time and stay their class's**, with the
+  per-thread caches in front as before (2 KiB of chunks a refill now, 16 KiB in round 37).
+  These lists drift apart from what is wanted over time, and the slab turns them back into pool
+  by evacuating spans, as round 37 did, with two differences. A span is a fixed 256 KiB window
+  of the arena, not a class's property: a chunk belongs to the span it starts in, a bitmap of
+  chunk starts and the class kept in each chunk say what the span holds, and a chunk whose
+  reference count reads zero has no entry to move. And spans are picked by what is gained per
+  byte moved, only while the lists hold more than 1/64 of what is resident (1/8 while the cache
+  is not full) and only if a span gives back at least 1/8 of what has to move.
+- **The emptiest huge pages are still emptied and given back whole** when the pool holds more
+  than a huge page and 1/128 of what is resident; that is also what brings scattered free
+  extents together.
+- **A cache under 128 MiB takes and gives back memory 256 KiB at a time, on small pages.** With
+  huge pages up to 2 MiB is free in the slab at any time, and making room means emptying a whole
+  one: at 16 MiB the server held 12.0 MiB of entries that way and 13.8 MiB this way (measured
+  before the budget made room for the process's peaks, below). Its page tables fit in the CPU
+  cache: a 100 MiB cache of 256-byte values, 2M keys, served 2.01M requests a second on one
+  core, against round 36's 2.03M on huge pages (three runs each, 1.99-2.05M and 2.01-2.05M).
+
+### Values over 64 KiB
+
+These lived in glibc's heap, where the holes they left stayed resident until `malloc_trim` found
+whole pages in them, and round 37 measured the process to take that off the capacity. They now
+get whole pages of their own (`crates/core/src/large.rs`) from one reserved stretch of address
+space, and the pages go back with `MADV_DONTNEED` the moment the entry is freed: what large
+entries make resident is their length rounded up to 4 KiB, whatever order they come and go in,
+and there is nothing to measure.
+
+New pages have to be zeroed and mapped, which costs more than the copy: 128 KiB written into
+fresh pages took 37 µs here, 21.5 µs with the pages asked for in one call first
+(`MADV_POPULATE_WRITE`), and 6.4 µs into pages already resident. So the pages are populated in
+one call, and 1/64 of the large entries' bytes may stay resident after their entries are gone
+for the next ones to take (the tightest range that fits, the rest of it kept). The Wikimedia
+replay in process at 256 MiB took 17.2 s with no pages kept and 10.0 s with 1/64, against 9.9 s
+for round 37; keeping 1/16 took 8.3 s and cost 0.0009 of miss ratio, 1/64 costs 0.0002.
+
+### The budget, and the process's peaks
+
+`Cache::rebalance` still takes what is resident and holds no entry off the shards' budgets every
+quarter of a second. The entries are charged their chunk or their pages, plus slots; the slab
+says how much of it is resident and how much of that is pool; the large entries' pages are
+counted as they are handed out. Taken off the capacity: the pool, free chunks of the small
+classes and what the threads cache, memory retired and not freed yet, the pages kept for large
+entries.
+
+That bounds what the entries hold when the thread looks. It does not bound the process between
+two looks, and a server given a capacity close to what its machine has is killed for the peak,
+not for the average. The first build of this round ended its replays within 3 MiB of memcached
+and peaked up to 28 MiB over it (1,067 against 1,039 at 1 GiB). Two things made the peaks:
+
+- **Memory the slab had free but could not give back.** When the mix moves from values under
+  64 KiB to values over it, entries leave the slab and pages are taken for the large ones at
+  once, while the slab returns memory a whole huge page at a time, each emptied by moving what
+  lives in it. At the 1 GiB peak 61 MiB of the slab was pool. Now the cache tells the slab what
+  the entries' memory may come to, and when a large entry or a newly touched huge page takes it
+  past that by more than 1/128 of the capacity, the whole 4 KiB pages inside free extents go back
+  to the kernel then and there (`Pages::shed`, longest extents first; they stay in the pool and
+  fault back in when carved). That splits huge pages, which is why it waits for the margin.
+- **The rest of the process**: receive buffers, frames being read, answers being written. 12 to
+  20 MiB in the Wikimedia replay, 41 MiB with 64 connections pipelining 16 KiB values. Round 37
+  charged it as it stood at each look; the first build of this round did not charge it at all.
+  Now the budget is steered by the peak itself: the kernel's own high-water mark (`VmHWM`, reset
+  at each look, so nothing between two looks is missed) is held against the capacity plus what
+  the program took when it started plus 2 MiB. A quarter of what the peak is over is kept back
+  from the budget each time; an eighth of the room under it is let go each time. The budget
+  settles where the peaks just fit, so room is left for buffers as they turn out to be needed and
+  the cache gets it back when they go.
+
+Also:
+
+- **The budget goes down at once and up 1/64 of the capacity at a time**, only while the
+  entries are at it, and starts 1/16 short.
+- **Round 37's floor is gone** (twice a span per class in use, below which the capacity was not
+  enforced: 28.6 MiB for Meta's sizes, so its 16 MiB row ran at 34 MiB resident, 41 at its peak).
+- **Entries retired with values of 1 KiB or more are handed to the collector every 128 KiB**, not
+  every 1 MiB: with four workers, megabytes of dead values were resident and uncharged.
+- **Round 37's eviction within the size class is removed.** With freed chunks back in the pool it
+  changes nothing (in process, on and off: 0.2264 and 0.2246 at Meta 16 MiB, 0.1432 both at
+  64 MiB, 0.8446 and 0.8445 on Wikimedia at 256 MiB), and the policy evicts in its own order.
+
+### Tried and dropped
+
+- **Lists for every class and evacuation alone** (the first version: round 37 with shared
+  spans). A freed chunk served only its class until its span was evacuated, so with 96 classes
+  of large chunks nearly every write carved new memory and nearly every eviction left a chunk
+  to compact: 15.5 GiB moved in the 2M-request Wikimedia replay at 256 MiB, and 13 MiB of pool
+  waiting for spans to empty. Returning large chunks to the pool brought that to 3.5 GiB, and
+  the server moves 1.1 GiB.
+- **Sixteen or thirty-two classes per doubling in the shared pool, instead of exact lengths.**
+  Within 0.001 of each other and of exact lengths on every trace: what padding saves, the pool
+  loses to extents too short for anything. Exact lengths are kept because there is less to them.
+- **Other ways to fit a chunk into the pool**: taking an extent up to 1/8 or 1/4 longer whole,
+  or splitting only extents that leave at least half a chunk. Between 0.8446 and 0.8453 on
+  Wikimedia at 256 MiB, all of them.
+- **Keeping extents of 128 KiB or more ready** by evacuating the fullest spans ahead of need. It
+  doubled what was moved (7.6 GiB) and as many new huge pages were touched: the entries moved
+  out of a span need holes as large as the ones that were missing.
+- **Not charging the rest of the process** (the capacity as the entries' memory alone, as
+  memcached's `-m` is its slab pages). The best miss ratios of the round, 0.1443 at Meta 64 MiB
+  and 0.8454 at Wikimedia 256 MiB, and peaks 5 to 28 MiB over memcached's. Dropped for the peaks.
+- **Charging the growth of the rest of the process at its peak, held and let go over 10 s**
+  (round 37's rule on the high-water mark). It kept back what had been needed once for long
+  after: the 256 KiB profile below ended at 171 MiB resident of its 256, 13 % of its GETs hitting.
+  Steering by the peak against a fixed limit ends it at 258 MiB and 16 %.
+- **A second chance that weighs size**, again (round 35): a tail larger than `k` times the mean
+  entry moves on only with odds `(k x mean / cost)^a`. In process, miss / byte miss:
+
+  | | Meta 64 MiB | Meta 256 MiB | Wikimedia 256 MiB | Wikimedia 1 GiB |
+  |---|---|---|---|---|
+  | as it is | 0.1429 / 0.0921 | 0.0959 / 0.0306 | 0.8464 / 0.7795 | 0.7234 / 0.6079 |
+  | k 1, a 1 | 0.1344 / 0.1181 | 0.0910 / 0.0419 | 0.8432 / 0.7966 | 0.7241 / 0.6345 |
+  | k 1, a 0.5 | 0.1353 / 0.1157 | 0.0908 / 0.0413 | 0.8436 / 0.7916 | 0.7231 / 0.6253 |
+  | k 1, a 0.25 | 0.1371 / 0.1106 | 0.0922 / 0.0406 | 0.8442 / 0.7863 | 0.7229 / 0.6179 |
+  | k 8, a 0.5 | 0.1389 / 0.1083 | 0.0928 / 0.0388 | 0.8458 / 0.7786 | 0.7231 / 0.6071 |
+  | k 4, a 0.25 | 0.1386 / 0.1067 | 0.0926 / 0.0384 | 0.8463 / 0.7797 | 0.7228 / 0.6074 |
+  | memcached | 0.1348 / 0.1117 | 0.0976 / 0.0344 | 0.8763 / 0.8370 | 0.7750 / 0.6952 |
+
+  Still one line, requests for bytes. Only the strongest takes Meta's 64 MiB row from memcached
+  on requests, in process and before the budget gives room to buffers, and it gives memcached
+  the bytes there and at 256 MiB, where the policy as it is wins both. Not kept.
+
+### Production traces
+
+The replays of rounds 35 to 37 (`bench/hitratio`, the first 2M lines of Meta's `mc-1` and of
+Wikimedia's `text-0`, 400k of warm-up) over TCP, four workers and four shards, in a 4-vCPU
+container, three replays at a time, with memcached 1.6.24 `-t 4` on the same machine. Miss ratio
+/ byte miss ratio:
+
+| trace | limit | round 36 | round 37 | round 38 | memcached |
+|---|---|---|---|---|---|
+| Meta `mc-1` | 16 MiB | 0.2225 / 0.1900 | 0.2633 / 0.2384 | 0.2523 / 0.2247 | (0.1406 / 0.1641) |
+| Meta `mc-1` | 64 MiB | 0.1423 / 0.0904 | 0.1595 / 0.1168 | 0.1468 / 0.0977 | **0.1348** / 0.1117 |
+| Meta `mc-1` | 256 MiB | 0.0956 / 0.0303 | 0.0981 / 0.0322 | **0.0960 / 0.0306** | 0.0976 / 0.0344 |
+| Wikimedia `text-0` | 256 MiB | 0.8430 / 0.7752 | 0.8598 / 0.8001 | **0.8486 / 0.7829** | 0.8763 / 0.8370 |
+| Wikimedia `text-0` | 1 GiB | 0.7206 / 0.6041 | 0.7289 / 0.6146 | **0.7243 / 0.6085** | 0.7750 / 0.6952 |
+| Wikimedia `text-0` | 4 GiB | 0.545 / 0.412 | 0.552 / 0.418 | **0.5470 / 0.4131** | 0.595 / 0.475 |
+
+Resident memory in MiB, at the end of the replay and at its peak. Round 38 and memcached are
+sampled ten times a second, rounds 36 and 37 once a second, which misses short peaks:
+
+| trace | limit | round 36 | round 37 | round 38 | memcached | round 38's peak against memcached's |
+|---|---|---|---|---|---|---|
+| Meta `mc-1` | 16 MiB | 42 (46) | 34 (41) | 19 (25) | 44 (44) | -19 |
+| Meta `mc-1` | 64 MiB | 98 (102) | 71 (73) | 68 (71) | 69 (69) | +2 |
+| Meta `mc-1` | 256 MiB | 292 (294) | 258 (260) | 259 (264) | 263 (263) | +1 |
+| Wikimedia `text-0` | 256 MiB | 359 (361) | 273 (277) | 258 (267) | 268 (268) | -1 |
+| Wikimedia `text-0` | 1 GiB | 1,223 (1,230) | 1,036 (1,046) | 1,027 (1,040) | 1,039 (1,039) | +1 |
+| Wikimedia `text-0` | 4 GiB | 4,489 | 4,076 (4,125) | 4,094 (4,120) | 4,120 | 0 |
+
+The 4 GiB row's rounds 36 and 37 and memcached are round 37's measurements (three such servers
+do not fit this machine at once).
+
+- **The peak is memcached's to within 2 MiB on every row, and does not grow with the limit**:
+  the process is held to the capacity, the 3.8 MiB it takes empty and 2 MiB. At the end of a
+  replay it is 1 to 26 MiB under memcached.
+- **Of the misses round 37 added, this round keeps a sixth to a half** (three quarters at Meta
+  16 MiB), at peaks that are lower than round 37's on five rows of six. What it gives up against
+  round 36 is the room the peaks need: round 36 was 30 to 190 MiB over its capacity.
+- **Against memcached it misses less on four rows of six and fewer bytes on five.** Meta at
+  64 MiB loses on requests by 9 % and wins on bytes by 13 %, as round 35 found and for its
+  reason; the 16 MiB row compares 25 MiB with the 44 MiB memcached holds whatever its `-m`.
+- **What is moved** to keep it so: 170 to 320 MiB in the Meta replays (3.5M requests), 1.0 to
+  1.8 GiB in the Wikimedia ones, whose 1.7M fills write 44 GiB. The replays took the same time
+  as round 36's, within 2 %.
+
+**Twitter**, the repository's 1M-request samples as in round 37 (200k of warm-up; CMU's mirror
+of the full traces accepts a connection from here and then sends nothing). Miss / byte miss:
+
+| cluster | limit | round 36 | round 37 | round 38 | items, 36 / 37 / 38 | RSS MiB at the end, 36 / 37 / 38 |
+|---|---|---|---|---|---|---|
+| 44 | 2 MiB | 0.3135 / 0.3080 | 0.3402 / 0.3354 | 0.3250 / 0.3198 | 17.6k / 13.4k / 15.3k | 6 / 6 / 6 |
+| 44 | 8 MiB | 0.2235 / 0.2156 | 0.2357 / 0.2281 | 0.2257 / 0.2179 | 70.3k / 57.4k / 66.2k | 13 / 12 / 12 |
+| 52 | 8 MiB | 0.3528 / 0.2867 | 0.3679 / 0.2995 | 0.3606 / 0.2930 | 26.8k / 19.1k / 19.1k | 17 / 13 / 11 |
+| 52 | 32 MiB | 0.2687 / 0.2138 | 0.2726 / 0.2166 | 0.2711 / 0.2160 | 110k / 97.1k / 108k | 40 / 36 / 36 |
+| 24 | 16 MiB | 0.1520 / 0.1569 | 0.1657 / 0.1713 | 0.1552 / 0.1602 | 22.0k / 17.8k / 21.2k | 25 / 21 / 20 |
+| 24 | 64 MiB | 0.0935 / 0.0957 | 0.0952 / 0.0974 | 0.0939 / 0.0960 | 85.3k / 79.0k / 83.7k | 72 / 68 / 68 |
+| 29 | 32 MiB | 0.4537 / 0.3196 | 0.4830 / 0.3653 | 0.4572 / 0.3252 | 44.0k / 28.9k / 41.7k | 46 / 36 / 37 |
+| 29 | 128 MiB | 0.3871 / 0.2183 | 0.3916 / 0.2253 | 0.3878 / 0.2193 | 181k / 152k / 177k | 140 / 134 / 135 |
+| 45 | 8 MiB | 0.8526 / 0.6796 | 0.8554 / 0.6858 | 0.8537 / 0.6821 | 41.7k / 34.6k / 40.1k | 15 / 13 / 12 |
+| 45 | 32 MiB | 0.8324 / 0.6361 | 0.8338 / 0.6393 | 0.8326 / 0.6366 | 165k / 150k / 162k | 37 / 35 / 36 |
+
+Between rounds 36 and 37 on every row, at round 37's memory.
+
+The same samples against memcached 1.6.24 (`TW_SOURCE=sample twitter.sh run`, both given the
+same limit, side by side; a separate run, so oxicache's figures differ from the table above by
+its run-to-run spread). Miss / byte miss, items held, and resident memory at its peak, sampled
+ten times a second:
+
+| cluster | limit | oxicache | memcached | items, oxicache / memcached | peak RSS MiB, oxicache / memcached |
+|---|---|---|---|---|---|
+| 44 | 2 MiB | **0.3263 / 0.3212** | 0.3487 / 0.3488 | 13.5k / 19.7k | 7 / 7 |
+| 44 | 8 MiB | **0.2256 / 0.2178** | 0.2297 / 0.2225 | 65.9k / 72.1k | 12 / 13 |
+| 52 | 8 MiB | **0.3549** / 0.2880 | 0.3684 / **0.2728** | 23.8k / 31.7k | 13 / 24 |
+| 52 | 32 MiB | **0.2709 / 0.2160** | 0.2903 / 0.2309 | 108k / 80.0k | 38 / 37 |
+| 24 | 16 MiB | **0.1551 / 0.1601** | 0.2681 / 0.2842 | 20.9k / 18.0k | 21 / 26 |
+| 24 | 64 MiB | **0.0939 / 0.0960** | 0.1016 / 0.1047 | 83.8k / 69.3k | 69 / 71 |
+| 29 | 32 MiB | **0.4568 / 0.3242** | 0.4899 / 0.3733 | 41.0k / 36.2k | 37 / 41 |
+| 29 | 128 MiB | **0.3877 / 0.2192** | 0.3931 / 0.2269 | 170k / 158k | 135 / 136 |
+| 45 | 8 MiB | **0.8535 / 0.6817** | 0.8814 / 0.7430 | 39.1k / 23.1k | 13 / 17 |
+| 45 | 32 MiB | **0.8326 / 0.6366** | 0.8388 / 0.6497 | 164k / 135k | 37 / 40 |
+
+Fewer misses than memcached on all ten rows and fewer byte misses on nine, at a peak that is
+memcached's or lower on nine (1 MiB over on cluster 52 at 32 MiB). memcached holds more than its
+limit at the small sizes, a page per slab class: 24 MiB for `-m 8` on cluster 52.
+
+### The synthetic traces
+
+`bench/hitratio/run.sh`'s workloads over TCP, 4M requests, at its 27,344K budget:
+
+| workload | zipf | onehit | scan | shift | loop | decay | lfu | queue | turn | busy |
+|---|---|---|---|---|---|---|---|---|---|---|
+| round 36 | 0.1974 | 0.5957 | 0.5506 | 0.2460 | 0.5506 | 0.4770 | 0.7545 | 0.4189 | 0.5653 | 0.4473 |
+| round 37 | 0.2005 | 0.5965 | 0.5507 | 0.2460 | 0.5507 | 0.4817 | 0.7559 | 0.4188 | 0.5677 | 0.4504 |
+| round 38 | 0.1986 | 0.5965 | 0.5507 | 0.2460 | 0.5506 | 0.4795 | 0.7554 | 0.4190 | 0.5648 | 0.4489 |
+
+Round 38 holds 96.3k items in 30 MiB resident, round 36 100k in 32 MiB, round 37 94.2k in 30 MiB.
+
+`run.sh` itself, with memcached (`-m 29`) and the exact LRU of 100k items beside this build:
+
+| workload | zipf | onehit | scan | shift | loop | decay | lfu | queue | turn | busy |
+|---|---|---|---|---|---|---|---|---|---|---|
+| oxicache | **0.1985** | **0.5958** | **0.5507** | **0.2460** | **0.5506** | 0.4791 | **0.7556** | **0.4188** | 0.5668 | **0.4479** |
+| memcached | 0.2226 | 0.6468 | 0.5689 | 0.3132 | 0.5760 | 0.4922 | 0.8092 | 0.4337 | 0.6116 | 0.4745 |
+| exact LRU | 0.2338 | 0.6634 | 0.6062 | 0.2504 | 0.6062 | **0.4573** | 0.8275 | 0.4427 | **0.5499** | 0.4608 |
+
+Fewer misses than memcached on all ten, by 3 to 21 %, with 30 to 31 MiB resident at the peak
+against memcached's 35. The exact LRU, which holds 100k items to oxicache's 96k here, is ahead
+on `decay` and `turn`, as before.
+
+### At the CPU ceiling
+
+The server on CPU 0 (one worker), `oxicache-cli bench --batch 1` on CPUs 1-3, keys prefilled,
+8 s runs, the three builds alternated three times, in the same container. Requests per second
+as the range of the three runs; where the cache is full, the share of GETs that hit and the
+resident memory at the end and at its peak (sampled 20 times a second).
+
+| profile | round 36 | round 37 | round 38 |
+|---|---|---|---|
+| 400k keys, 256 B, GETs, 64 x 16 | 1.15-1.26M | 1.22-1.27M | 1.18-1.31M |
+| 400k keys, 256 B, GETs, 256 x 1 | 172-192k | 163-183k | 175-205k |
+| 400k keys, 256 B, 30 % SETs, 64 x 16 | 1.05-1.20M | 1.08-1.15M | 1.05-1.12M |
+| 400k keys, 256 B, 30 % SETs, 256 x 1 | 176-196k | 173-195k | 189-203k |
+| 400k keys, 1 KiB, GETs, 64 x 16 | 888-937k | 897-920k | 864-968k |
+| 400k keys, 1 KiB, 30 % SETs, 64 x 16 | 770-873k | 734-928k | 774-917k |
+| 40k keys, 16 KiB, GETs, 64 x 16 | 168-183k | 163-178k | 165-187k |
+| 40k keys, 16 KiB, 30 % SETs, 64 x 16, `--capacity 256M` | 340-351k, 38.6 %, 307 (314) MiB | 364-366k, 30.1 %, 265 (298) MiB | 357-377k, 34.2 %, 260 (262) MiB |
+| 4M keys, 256 B, 30 % SETs, 64 x 16, `--capacity 256M` | 1.50-1.52M, 19.3 %, 265 (267) MiB | 1.49-1.51M, 18.2 %, 254 (256) MiB | 1.41-1.63M, 19.3 %, 262 (262) MiB |
+| 4k keys, 256 KiB, 30 % SETs, 16 x 4, `--capacity 256M` | 28-29k, 25.5 %, 328 (631) MiB | 34-36k, 16.0 %, 262 (308) MiB | 34-35k, 16.0 %, 258 (323) MiB |
+
+- **No change in requests per second beyond this VM's noise**, which is wide (another run of the
+  first row gave 1.49-1.59M for all three builds). A cache of one value size takes the paths it
+  took before: a chunk from the thread's cache up to 2 KiB, from its class's list above.
+- **The 16 KiB row is where the peak rule shows**: 41 MiB of the process there is buffers of 64
+  pipelining connections, and the cache makes room for them. It holds the process to 262 MiB,
+  where round 37 peaked at 298 and round 36 at 314, and hits more than round 37.
+- **The 256 KiB row's peak is its prefill**: 64 connections each sending 4 MiB batches. Frames
+  being read are memory no cache can evict its way out of within the quarter second; round 36
+  reached 631 MiB there. The cache gives way afterwards and comes back to its capacity.
+
+### Against memcached at the CPU ceiling
+
+`bench/memtier/compare.sh`, three rounds: each server on CPU 0, oxicache driven by `oxicache-cli
+bench` and memcached 1.6.24 by memtier_benchmark 2.x over its binary protocol, keys prefilled,
+µs of the server's CPU per request. (The script printed oxicache's hit ratio wrong with SETs in
+the mix, dividing a ratio already taken over GETs; fixed.)
+
+| profile | oxicache | memcached |
+|---|---|---|
+| 400k keys, 256 B, GETs, 64 x 16 | 1.49M req/s, 0.583 µs | 485k req/s, 2.060 µs |
+| 400k keys, 256 B, GETs, 256 x 1 | 197k req/s, 5.03 µs | 130k req/s, 7.72 µs |
+| 400k keys, 256 B, 30 % SETs, 64 x 16 | 1.35M req/s, 0.681 µs | 541k req/s, 1.845 µs |
+| 400k keys, 256 B, 30 % SETs, 256 x 1 | 202k req/s, 4.94 µs | 138k req/s, 7.28 µs |
+| 400k keys, 1 KiB, GETs, 64 x 16 | 1.05M req/s, 0.950 µs | 386k req/s, 2.598 µs |
+| 40k keys, 16 KiB, GETs, 64 x 16 | 180k req/s, 5.58 µs | 132k req/s, 7.61 µs |
+
+Less CPU per request on all six: 1.4 to 1.5 times less unpipelined and at 16 KiB, 2.7 to 3.5
+times less pipelined, as in round 31.
+
+### Memory per record
+
+`bench/hitratio/mem.sh 256`: both given 256 MiB and filled with unique keys until they evict.
+
+| value | oxicache: items, RSS MiB | memcached: items, RSS MiB |
+|---|---|---|
+| 16 B | 2,987k, 249 | 2,796k, 277 |
+| 100 B | 1,450k, 257 | 1,398k, 269 |
+| 200 B | 951k, 262 | 883k, 269 |
+| 500 B | 432k, 250 | 447k, 266 |
+| 1,000 B | 237k, 251 | 227k, 264 |
+| 4,000 B | 61.9k, 249 | 58.9k, 262 |
+
+More items in less memory on five rows; at 500 B, 3 % fewer items in 16 MiB less (the fill
+arrives in 16-key batches from pipelining connections, and the budget makes room for them).
+
+### Attacked
+
+The design was then attacked for memory that grows or sits idle. What worked, and what was done:
+
+- **Values announced and never sent.** 40 connections each sent a SET header for a 60 MiB value
+  and nothing else, 13 bytes apiece: 2,403 MiB resident on a 1 GiB server, until they closed.
+  The pages of a value over 64 KiB were asked for when its length arrived (the one-call populate
+  above). Now an entry whose value is still to arrive is reserved, and its pages are asked for
+  64 KiB ahead of what has been received and counted as they come: the same attack leaves the
+  server at 6 MiB. Throughput on 256 KiB SETs is unchanged (33.6-33.8k against 33.9-34.0k).
+- **A handle kept on one entry per unit.** 134 handles on 3 KiB entries, 402 KiB in all, and
+  everything deleted: 232 MiB stayed resident for an empty cache, since a unit goes back whole
+  or not at all and free pages inside one went back only over the limit. Now, once the pool has
+  been over what units are emptied for through an emptying given up and tried again (16 s), the
+  free pages go back as they are: 3 MiB resident, the handles still readable.
+- **A reader that keeps its epoch pin**, not fixed and older than this round: nothing evicted
+  meanwhile can be freed, so 1 GiB written under a held pin made 1,064 MiB resident on a 64 MiB
+  cache, back to 32 MiB when the pin went. The server's workers pin for one batch; an embedder
+  that holds a guard, or a thread stopped while pinned, has no bound.
+
+What held: 20 clients pipelining 40 GETs of 4 MiB values and reading nothing (164 MiB before,
+172 after every key was overwritten under them); 5 and 10 % of one small size deleted evenly
+with the rest kept hot and only another size written (free chunks back to 1-4 MiB of 240);
+every other 3 KiB entry deleted and 6 KiB ones written, which fit no hole (256 MiB at the peak
+of a 256 MiB cache, 60 MiB moved); and 40 s of four threads writing, deleting and checking
+every byte of values from 30 B to 360 KiB while entries moved (111k values read, none wrong).
+
+Repeated runs of the 1 GiB Wikimedia row since give peaks of 1,040 to 1,048 MiB against
+memcached's 1,039: the table above has the low end of that spread.
+
+### What is not covered
+
+- The full Twitter traces (unreachable, above), and no machine but this 4-vCPU VM: the numbers
+  compare builds side by side and do not line up with round 36's tables from the Ryzen.
+- Miri and the sanitizers were not run on the new slab.
+- A burst of large requests can still take the process over its limit for the quarter second
+  before the budget follows, as the 256 KiB row shows; what is bounded is what the cache holds
+  and how long the process stays over.
+- `VmHWM` is reset by the cache's thread four times a second, so it no longer tells an operator
+  the process's peak since start.
+
+The server's `/metrics` now give the slab's state as `oxicache_slab_mapped_bytes` (resident),
+`_pool_bytes` (of that, free for any size), `_free_bytes` (free chunks only their class takes),
+`oxicache_slab_evacuating_spans`, `oxicache_slab_moved_bytes_total` and, for the entries over
+64 KiB, `oxicache_large_bytes`; `oxicache_slab_held_bytes` is gone.

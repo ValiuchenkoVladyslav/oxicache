@@ -47,7 +47,7 @@ use std::collections::VecDeque;
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 use std::sync::atomic::{
-    AtomicBool, AtomicU8, AtomicU32, AtomicU64,
+    AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
 };
 
@@ -55,8 +55,8 @@ use crate::epoch::Guard;
 use parking_lot::Mutex;
 
 use super::counters::add_unshared;
-use super::slab;
 use super::table::{EntryRef, Index, Inserted, Writer, retire};
+use super::{large, slab};
 
 /// Where RECENT's target starts, as a share of the shard's bytes. ARC
 /// starts at none; from the middle the target reaches either extreme in
@@ -102,9 +102,9 @@ const REFERENCED: u8 = 1;
 /// writer on an entry it puts in FREQUENT, where one hit therefore keeps it.
 const HALF: u8 = 2;
 
-/// `Header::stage`, written only under the mutex; its bits are clear of the
-/// hit flags' so that the two bytes can be shown as one. A new entry's bit
-/// until [`YOUTH`] writes later.
+/// `Header::state` above the queue, written only under the mutex; its bits
+/// are clear of the hit flags' so that the two bytes can be shown as one.
+/// A new entry's bit until [`YOUTH`] writes later.
 const YOUNG: u8 = 4;
 /// Moved to FREQUENT on one hit, and not seen at its tail since.
 const ADMITTED_ONCE: u8 = 8;
@@ -115,11 +115,12 @@ const FROM_FREQUENT: u8 = 1;
 /// The entry left RECENT with one hit.
 const HIT_ONCE: u8 = 2;
 
-/// Queue an entry is in (`Header::queue`), also its index into `Queues::fifo`;
-/// `DEAD` once it left the index.
+/// Queue an entry is in (the low bits of `Header::state`), also its index
+/// into `Queues::fifo`; `DEAD` once it left the index.
 const RECENT: u8 = 0;
 const FREQUENT: u8 = 1;
 const DEAD: u8 = 2;
+const QUEUE_MASK: u8 = 3;
 
 /// Evictions a ghost counts for, in a shard of `len` entries: three
 /// quarters as many. The index can keep a ghost for longer than the shard
@@ -185,18 +186,22 @@ struct Header {
     rc: AtomicU32,
     /// Value length; frames cap keys and values far below `u32::MAX`.
     len: u32,
-    hash: u64,
+    /// Atomic only so that the compactor may read it from a chunk that is
+    /// being reused while it looks (see [`Shard::relocate`]).
+    hash: AtomicU64,
     klen: u32,
     /// [`REFERENCED`] and [`HALF`].
     flags: AtomicU8,
-    /// [`RECENT`], [`FREQUENT`] or [`DEAD`]; written under the mutex.
-    queue: AtomicU8,
-    /// Slab class of the allocation, or [`GLIBC_CLASS`] for an entry too
-    /// large for the slab, so `Drop` knows where to return it.
-    class: u8,
-    /// [`YOUNG`] and [`ADMITTED_ONCE`]. Apart from `flags` so that a reader's store
-    /// of a hit can never put back a bit the writer has just cleared.
-    stage: AtomicU8,
+    /// What only the writer changes, under the mutex: the queue in the low
+    /// two bits ([`RECENT`], [`FREQUENT`] or [`DEAD`]), and [`YOUNG`] and
+    /// [`ADMITTED_ONCE`]. Apart from `flags` so that a reader's store of a
+    /// hit can never put back a bit the writer has just cleared.
+    state: AtomicU8,
+    /// Slab class of the allocation, which is its size, or [`LARGE_CLASS`]
+    /// for an entry too large for the slab, so `Drop` knows where to return
+    /// it. Atomic because the slab reads it from a chunk at any time, to
+    /// know the chunk's size ([`slab::CLASS_AT`]); it never changes.
+    class: AtomicU16,
     /// The deadline above [`SLOT_BITS`] bits of the entry's queue slot. The
     /// deadline is a clock reading up to [`MAX_DEADLINE`], zero for none,
     /// and never changes; the slot is written under the mutex. One word, so
@@ -206,6 +211,9 @@ struct Header {
 
 const HEADER: usize = std::mem::size_of::<Header>();
 const _: () = assert!(HEADER == 32, "entry header must stay 32 bytes");
+// The slab reads these two from a chunk it has handed out.
+const _: () = assert!(std::mem::offset_of!(Header, class) == slab::CLASS_AT);
+const _: () = assert!(std::mem::offset_of!(Header, rc) == slab::RC_AT);
 /// Latest deadline an entry is given: 2^40 ms is about 34 years of uptime,
 /// so a later one is as good as none.
 pub const MAX_DEADLINE: u64 = (1 << 40) - 1;
@@ -227,13 +235,14 @@ const NT_MIN: usize = 1024;
 /// frees it.
 const SLOT_OVERHEAD: usize = 24;
 
-/// What an entry of `size` allocated bytes in slab `class` (or
-/// [`GLIBC_CLASS`]) is charged against the byte budget: everything it makes
-/// resident, so the budget bounds the process's memory, not just payloads.
+/// What an entry of `size` bytes in slab `class` (or [`LARGE_CLASS`]) is
+/// charged against the byte budget: everything it makes resident (its
+/// chunk, or its pages), so the budget bounds the process's memory, not
+/// just payloads.
 #[inline]
-fn charge(size: usize, class: u8) -> usize {
-    let alloc = if class == GLIBC_CLASS {
-        size
+fn charge(size: usize, class: u16) -> usize {
+    let alloc = if class == LARGE_CLASS {
+        large::round(size)
     } else {
         slab::class_size(class as usize)
     };
@@ -245,7 +254,7 @@ fn charge(size: usize, class: u8) -> usize {
 #[inline]
 fn cost_of(klen: usize, vlen: usize) -> usize {
     let size = HEADER.saturating_add(klen).saturating_add(vlen);
-    charge(size, slab::class_of(size).map_or(GLIBC_CLASS, |c| c as u8))
+    charge(size, slab::class_of(size).map_or(LARGE_CLASS, |c| c as u16))
 }
 
 /// A cached item: refcount, metadata, key and value live in one allocation
@@ -284,12 +293,13 @@ impl Drop for Entry {
         }
         std::sync::atomic::fence(Acquire);
         let size = HEADER + self.header().klen as usize + self.header().len as usize;
-        let class = self.header().class;
-        // SAFETY: last handle; nobody else can observe the allocation.
+        let class = self.header().class.load(Relaxed);
+        // SAFETY: last handle; nobody else can observe the allocation. The
+        // header has nothing to drop, and its count is zero, as the slab
+        // wants a free chunk's to be.
         unsafe {
-            std::ptr::drop_in_place(self.0.as_ptr());
-            if class == GLIBC_CLASS {
-                std::alloc::dealloc(self.0.as_ptr() as *mut u8, glibc_layout(size));
+            if class == LARGE_CLASS {
+                large::free(self.0.cast(), size);
             } else {
                 slab::free(self.0.cast(), class);
             }
@@ -297,16 +307,10 @@ impl Drop for Entry {
     }
 }
 
-/// [`Header::class`] value of an entry allocated by the global allocator
-/// because it is larger than the slab serves ([`slab::MAX_SLAB`]).
-const GLIBC_CLASS: u8 = u8::MAX;
-
-/// Layout of a beyond-the-slab entry: exact size, natural alignment.
-#[inline]
-fn glibc_layout(size: usize) -> std::alloc::Layout {
-    std::alloc::Layout::from_size_align(size, std::mem::align_of::<Header>())
-        .expect("entry size overflow")
-}
+/// [`Header::class`] value of an entry on pages of its own
+/// ([`large`]) because it is larger than the slab serves
+/// ([`slab::MAX_SLAB`]).
+const LARGE_CLASS: u16 = u16::MAX;
 
 /// An entry whose value arrives a part at a time: the key is in place, and
 /// the value is written in order straight where it stays, then
@@ -314,17 +318,48 @@ fn glibc_layout(size: usize) -> std::alloc::Layout {
 /// never has to be held whole somewhere else first and then copied.
 /// Dropped unfilled, it is freed.
 pub struct Vacant {
-    entry: Entry,
+    entry: std::mem::ManuallyDrop<Entry>,
     filled: usize,
+    /// For an entry on pages of its own: how many of its bytes, from the
+    /// header on, are resident (see [`large::commit`]). Its pages are asked
+    /// for as the value arrives, not when it is announced: a client that
+    /// names a length and sends nothing must not cost that much memory.
+    resident: usize,
     pub(super) ttl_ms: u64,
 }
 
+/// Bytes of a [`Vacant`]'s value whose pages are asked for ahead of the
+/// writer, at most: about one receive.
+const VACANT_AHEAD: usize = 64 << 10;
+
 impl Vacant {
     pub(super) fn new(key: &[u8], len: usize, hash: u64, ttl_ms: u64) -> Self {
+        let (entry, resident) = Entry::alloc(key, len, hash, 0, true);
         Self {
-            entry: Entry::alloc(key, len, hash, 0),
+            entry: std::mem::ManuallyDrop::new(entry),
             filled: 0,
+            resident,
             ttl_ms,
+        }
+    }
+
+    /// The entry's whole size, for one on pages of its own.
+    fn size(&self) -> usize {
+        let h = self.entry.header();
+        HEADER + h.klen as usize + h.len as usize
+    }
+
+    /// Have the pages of the value's first `upto` bytes resident.
+    #[inline]
+    fn commit(&mut self, upto: usize) {
+        if self.entry.class() == LARGE_CLASS {
+            let before = HEADER + self.entry.header().klen as usize;
+            self.resident = large::commit(
+                self.entry.0.cast(),
+                self.size(),
+                self.resident,
+                before + upto,
+            );
         }
     }
 
@@ -344,9 +379,10 @@ impl Vacant {
     /// If that is more than [`remaining`](Self::remaining).
     pub fn extend(&mut self, data: &[u8]) {
         assert!(data.len() <= self.remaining(), "more than the value");
+        self.commit(self.filled + data.len());
         // SAFETY: `remaining` bytes from `spare_ptr` are the value's, and
         // only this handle can reach them.
-        unsafe { copy_value(self.spare_ptr(), data) };
+        unsafe { copy_value(self.entry.value_ptr().add(self.filled), data) };
         self.filled += data.len();
     }
 
@@ -354,6 +390,8 @@ impl Vacant {
     /// [`remaining`](Self::remaining) bytes; it does not move until the
     /// `Vacant` is dropped or inserted.
     pub fn spare_ptr(&mut self) -> *mut u8 {
+        // The pages the next receive is likely to fill, in one call.
+        self.commit(self.filled + self.remaining().min(VACANT_AHEAD));
         // SAFETY: `filled` is at most the value's length.
         unsafe { self.entry.value_ptr().add(self.filled) }
     }
@@ -367,6 +405,8 @@ impl Vacant {
     pub unsafe fn added(&mut self, n: usize) {
         debug_assert!(n <= self.remaining());
         self.filled += n;
+        // Counted, if the writer went past what was asked for ahead.
+        self.commit(self.filled);
     }
 
     /// The entry, with `deadline` (0 for none).
@@ -374,15 +414,35 @@ impl Vacant {
     /// # Panics
     ///
     /// If the value is not all written.
-    pub(super) fn finish(self, deadline: u64) -> Entry {
+    pub(super) fn finish(mut self, deadline: u64) -> Entry {
         assert_eq!(self.remaining(), 0, "the value is not all written");
         debug_assert!(deadline <= MAX_DEADLINE);
+        // All of it is resident and counted, as an entry's is (a value of
+        // no bytes was never written to).
+        self.commit(self.filled);
         // Not published yet: this is the only handle.
         self.entry
             .header()
             .when
             .store(deadline << SLOT_BITS, Relaxed);
-        self.entry
+        // SAFETY: `self` is forgotten next, so the entry is taken once.
+        let entry = unsafe { std::mem::ManuallyDrop::take(&mut self.entry) };
+        std::mem::forget(self);
+        entry
+    }
+}
+
+impl Drop for Vacant {
+    fn drop(&mut self) {
+        if self.entry.class() == LARGE_CLASS {
+            // Not every page of it may be resident, which `Entry`'s drop
+            // takes for granted.
+            // SAFETY: the only handle to the entry, which is used no more.
+            unsafe { large::free_reserved(self.entry.0.cast(), self.size(), self.resident) };
+        } else {
+            // SAFETY: dropped once, here.
+            unsafe { std::mem::ManuallyDrop::drop(&mut self.entry) };
+        }
     }
 }
 
@@ -400,7 +460,9 @@ impl std::fmt::Debug for Vacant {
 /// as `u32`, so no shard takes an entry costlier than a 4 GiB value.
 #[inline]
 pub fn check_fits(key: &[u8], len: usize, capacity: usize) -> Result<(), TooLarge> {
-    let capacity = capacity.min(cost_of(0, u32::MAX as usize));
+    // Not `cost_of` a `u32::MAX` value: that is rounded up to a page, and
+    // so is the cost of a value a little longer.
+    let capacity = capacity.min(HEADER + u32::MAX as usize + SLOT_OVERHEAD);
     let cost = cost_of(key.len(), len);
     if cost > capacity {
         return Err(TooLarge { cost, capacity });
@@ -412,7 +474,7 @@ impl Entry {
     /// `deadline` is a [`clock`](super::clock) reading up to
     /// [`MAX_DEADLINE`], or 0 for none.
     pub(super) fn new(key: &[u8], value: &[u8], hash: u64, deadline: u64) -> Self {
-        let e = Self::alloc(key, value.len(), hash, deadline);
+        let (e, _) = Self::alloc(key, value.len(), hash, deadline, false);
         // SAFETY: `alloc` left room for exactly `value.len()` bytes there.
         unsafe { copy_value(e.value_ptr(), value) };
         e
@@ -420,43 +482,52 @@ impl Entry {
 
     /// An entry whose value, `len` bytes, is not written yet: until it is,
     /// nothing may read it. See [`Vacant`].
-    fn alloc(key: &[u8], len: usize, hash: u64, deadline: u64) -> Self {
+    ///
+    /// With `lazy`, an entry on pages of its own has only the pages of its
+    /// header and key resident; the second value returned says how many
+    /// bytes that is, for [`large::commit`].
+    fn alloc(key: &[u8], len: usize, hash: u64, deadline: u64, lazy: bool) -> (Self, usize) {
         debug_assert!(deadline <= MAX_DEADLINE);
         let (klen, vlen) = (
             u32::try_from(key.len()).expect("key length fits u32"),
             u32::try_from(len).expect("value length fits u32"),
         );
         let size = HEADER + key.len() + len;
-        // The slab serves every size it covers 32-byte aligned from huge
-        // pages; only entries beyond it go to the global allocator.
-        let (p, class) = if let Some((p, class)) = slab::alloc(size) {
-            (p.cast::<Header>(), class)
-        } else {
-            let layout = glibc_layout(size);
-            // SAFETY: `layout` is nonzero-sized.
-            let p = unsafe { std::alloc::alloc(layout) } as *mut Header;
-            let Some(p) = NonNull::new(p) else {
-                std::alloc::handle_alloc_error(layout)
-            };
-            (p, GLIBC_CLASS)
+        // The slab serves every size it covers, 32-byte aligned; entries
+        // beyond it get pages of their own.
+        let (p, class, resident) = match slab::alloc(size) {
+            Some((p, class)) => (p.cast::<Header>(), class, size),
+            None => {
+                let (p, done) = large::reserve(size);
+                // All of it for a value that is here; for one still to
+                // arrive, the header's and the key's pages.
+                let upto = if lazy { HEADER + key.len() } else { size };
+                let done = large::commit(p, size, done, upto);
+                // A large entry's pages are new memory: the slab gives up
+                // free pages if that takes the process over its limit.
+                slab::relieve();
+                (p.cast::<Header>(), LARGE_CLASS, done)
+            }
         };
         // SAFETY: the chunk holds `size` bytes; the header is written
         // before use, then the key; the value's bytes are the caller's.
+        // Field by field, and the hash, the class and the count with atomic
+        // stores: the compactor may read those three while this runs (see
+        // `Shard::relocate`), and the count last, which tells it that an
+        // entry is here.
         unsafe {
-            p.as_ptr().write(Header {
-                rc: AtomicU32::new(1),
-                len: vlen,
-                hash,
-                klen,
-                flags: AtomicU8::new(0),
-                queue: AtomicU8::new(RECENT),
-                class,
-                stage: AtomicU8::new(YOUNG),
-                when: AtomicU64::new(deadline << SLOT_BITS),
-            });
+            let h = p.as_ptr();
+            std::ptr::addr_of_mut!((*h).len).write(vlen);
+            (*std::ptr::addr_of!((*h).hash)).store(hash, Relaxed);
+            std::ptr::addr_of_mut!((*h).klen).write(klen);
+            std::ptr::addr_of_mut!((*h).flags).write(AtomicU8::new(0));
+            std::ptr::addr_of_mut!((*h).state).write(AtomicU8::new(RECENT | YOUNG));
+            (*std::ptr::addr_of!((*h).class)).store(class, Relaxed);
+            std::ptr::addr_of_mut!((*h).when).write(AtomicU64::new(deadline << SLOT_BITS));
             let data = p.as_ptr().cast::<u8>().add(HEADER);
             std::ptr::copy_nonoverlapping(key.as_ptr(), data, key.len());
-            Self(p)
+            (*std::ptr::addr_of!((*h).rc)).store(1, Relaxed);
+            (Self(p), resident)
         }
     }
 
@@ -546,15 +617,63 @@ impl Entry {
         a.0 == b.0
     }
 
+    /// The slab class, or [`LARGE_CLASS`].
+    #[inline]
+    fn class(&self) -> u16 {
+        self.header().class.load(Relaxed)
+    }
+
     #[inline]
     fn cost(&self) -> usize {
         let h = self.header();
-        charge(HEADER + h.klen as usize + h.len as usize, h.class)
+        charge(HEADER + h.klen as usize + h.len as usize, self.class())
     }
 
     #[inline]
     pub(super) fn hash(&self) -> u64 {
-        self.header().hash
+        self.header().hash.load(Relaxed)
+    }
+
+    /// The hash in the header of the chunk at `p`, which may be free or
+    /// being reused: the compactor's first guess at whose entry is there.
+    ///
+    /// # Safety
+    /// `p` must be the start of a slab chunk.
+    pub(super) unsafe fn hash_at(p: usize) -> u64 {
+        // SAFETY: slab memory stays mapped, and every write of a header's
+        // hash is atomic.
+        unsafe { (*std::ptr::addr_of!((*(p as *const Header)).hash)).load(Relaxed) }
+    }
+
+    /// A copy of this entry in a fresh chunk, out of any evacuating span,
+    /// with one handle. For a slab entry the shard's writer holds: nothing
+    /// changes it meanwhile but its hit flags.
+    fn relocated(&self) -> Self {
+        let h = self.header();
+        debug_assert_ne!(self.class(), LARGE_CLASS);
+        let size = HEADER + h.klen as usize + h.len as usize;
+        let (p, class) = slab::alloc_moved(size);
+        let p = p.cast::<Header>();
+        // SAFETY: the new chunk holds `size` bytes and is ours alone. The
+        // old header's atomics are read as atomics (a hit racing the copy
+        // may be lost); its other fields, the key and the value never
+        // change while the entry is in the index.
+        unsafe {
+            let n = p.as_ptr();
+            std::ptr::addr_of_mut!((*n).len).write(h.len);
+            (*std::ptr::addr_of!((*n).hash)).store(h.hash.load(Relaxed), Relaxed);
+            std::ptr::addr_of_mut!((*n).klen).write(h.klen);
+            std::ptr::addr_of_mut!((*n).flags).write(AtomicU8::new(h.flags.load(Relaxed)));
+            std::ptr::addr_of_mut!((*n).state).write(AtomicU8::new(h.state.load(Relaxed)));
+            (*std::ptr::addr_of!((*n).class)).store(class, Relaxed);
+            std::ptr::addr_of_mut!((*n).when).write(AtomicU64::new(h.when.load(Relaxed)));
+            copy_value(
+                n.cast::<u8>().add(HEADER),
+                std::slice::from_raw_parts(self.data(), size - HEADER),
+            );
+            (*std::ptr::addr_of!((*n).rc)).store(1, Relaxed);
+        }
+        Self(p)
     }
 
     #[inline]
@@ -584,19 +703,34 @@ impl Entry {
         &self.header().flags
     }
 
+    /// [`YOUNG`] and [`ADMITTED_ONCE`].
     #[inline]
-    fn stage(&self) -> &AtomicU8 {
-        &self.header().stage
+    fn stage(&self) -> u8 {
+        self.header().state.load(Relaxed) & !QUEUE_MASK
+    }
+
+    /// Only for the shard's writer, or an entry no one else holds.
+    #[inline]
+    fn set_stage(&self, stage: u8) {
+        let s = &self.header().state;
+        s.store(s.load(Relaxed) & QUEUE_MASK | stage, Relaxed);
     }
 
     #[inline]
-    fn queue(&self) -> &AtomicU8 {
-        &self.header().queue
+    fn queue(&self) -> u8 {
+        self.header().state.load(Relaxed) & QUEUE_MASK
+    }
+
+    /// Only for the shard's writer, or an entry no one else holds.
+    #[inline]
+    fn set_queue(&self, queue: u8) {
+        let s = &self.header().state;
+        s.store(s.load(Relaxed) & !QUEUE_MASK | queue, Relaxed);
     }
 
     #[cfg(test)]
     fn live(&self) -> bool {
-        self.queue().load(Relaxed) != DEAD
+        self.queue() != DEAD
     }
 
     /// Record a hit: the first sets [`HALF`], the second [`REFERENCED`],
@@ -612,7 +746,7 @@ impl Entry {
         if f & REFERENCED == 0 {
             if f & HALF == 0 {
                 self.flags().store(f | HALF, Relaxed);
-            } else if self.stage().load(Relaxed) & YOUNG == 0 {
+            } else if self.stage() & YOUNG == 0 {
                 self.flags().store(f | REFERENCED, Relaxed);
             }
         }
@@ -622,9 +756,9 @@ impl Entry {
     /// Returns whether it was young.
     #[inline]
     fn grow_up(&self) -> bool {
-        let s = self.stage().load(Relaxed);
+        let s = self.stage();
         if s & YOUNG != 0 {
-            self.stage().store(s & !YOUNG, Relaxed);
+            self.set_stage(s & !YOUNG);
         }
         s & YOUNG != 0
     }
@@ -951,15 +1085,15 @@ impl Queues {
     /// slot.
     #[inline]
     fn unqueue(&mut self, e: &Entry) {
-        self.bytes[e.queue().load(Relaxed) as usize] -= e.cost();
-        e.queue().store(DEAD, Relaxed);
+        self.bytes[e.queue() as usize] -= e.cost();
+        e.set_queue(DEAD);
         self.released += Retired::one(e);
     }
 
     /// Append `e`, which is in no queue, to `to`, counting its `cost` there.
     #[inline]
     fn enqueue(&mut self, to: u8, e: Entry, cost: usize) {
-        e.queue().store(to, Relaxed);
+        e.set_queue(to);
         self.bytes[to as usize] += cost;
         self.push(to, e);
     }
@@ -986,7 +1120,7 @@ impl Queues {
     /// Append `e`, just popped from its queue, to FREQUENT.
     fn promote(&mut self, e: Entry) {
         let cost = e.cost();
-        self.bytes[e.queue().load(Relaxed) as usize] -= cost;
+        self.bytes[e.queue() as usize] -= cost;
         self.enqueue(FREQUENT, e, cost);
     }
 
@@ -994,7 +1128,7 @@ impl Queues {
     /// budget and hand it to the collector. Returns the queue it was in and
     /// the sequence number of the hole it left.
     fn mark_dead(&mut self, e: Entry, guard: &Guard) -> (u8, u64) {
-        let queue = e.queue().load(Relaxed);
+        let queue = e.queue();
         let v = &mut self.fifo[queue as usize];
         let i = v.find(&e).expect("an entry in the index is in its queue");
         drop(v.take(i));
@@ -1031,36 +1165,45 @@ impl Queues {
             if self.expired != expired {
                 return true;
             }
+            let f = self.fifo[queue as usize]
+                .get(0)
+                .expect("a live front")
+                .flags()
+                .load(Relaxed);
             let e = self.pop(queue).expect("a live front");
-            let f = e.flags().load(Relaxed);
             let twice = f & REFERENCED != 0;
-            if queue == FREQUENT && e.stage().load(Relaxed) & ADMITTED_ONCE != 0 {
+            if queue == FREQUENT && e.stage() & ADMITTED_ONCE != 0 {
                 self.judge(1, twice as u32);
             }
             let once = queue == RECENT && !twice && f & HALF != 0;
             if swept < SWEEP_MAX && (twice || (once && self.admit_once)) {
                 swept += 1;
                 e.flags().store(HALF, Relaxed);
-                e.stage()
-                    .store(if once { ADMITTED_ONCE } else { 0 }, Relaxed);
+                e.set_stage(if once { ADMITTED_ONCE } else { 0 });
                 self.promote(e);
             } else {
-                let mut note = if queue == FREQUENT { FROM_FREQUENT } else { 0 };
-                if once {
-                    note |= HIT_ONCE;
-                    self.judge(1, 0);
-                }
-                if queue == RECENT {
-                    self.recent_evictions += 1;
-                    if self.recent_evictions >= self.witness_at {
-                        self.take_witness(e.hash(), cx.index.len() as u64);
-                    }
-                }
-                self.drop_popped(e, Some(note), cx);
-                self.evicted += 1;
+                self.evict(queue, e, f, cx);
                 return true;
             }
         }
+    }
+
+    /// Evict `e`, out of `queue` already, whose hit flags were `f`: out of
+    /// the index with a ghost that says where it came from.
+    fn evict(&mut self, queue: u8, e: Entry, f: u8, cx: &Cx) {
+        let mut note = if queue == FREQUENT { FROM_FREQUENT } else { 0 };
+        if queue == RECENT && f & REFERENCED == 0 && f & HALF != 0 {
+            note |= HIT_ONCE;
+            self.judge(1, 0);
+        }
+        if queue == RECENT {
+            self.recent_evictions += 1;
+            if self.recent_evictions >= self.witness_at {
+                self.take_witness(e.hash(), cx.index.len() as u64);
+            }
+        }
+        self.drop_popped(e, Some(note), cx);
+        self.evicted += 1;
     }
 
     /// Tally the outcome of one-hit entries, and when [`JUDGE_AT`] are
@@ -1333,7 +1476,7 @@ impl Shard {
                 {
                     to = FREQUENT;
                     entry.flags().store(HALF, Relaxed);
-                    entry.stage().store(0, Relaxed);
+                    entry.set_stage(0);
                     if g.note & HIT_ONCE != 0 {
                         q.judge(0, 1);
                     }
@@ -1347,7 +1490,7 @@ impl Shard {
             // its place in its queue and its flags, and counts as a hit.
             Inserted::Replaced(old) => {
                 entry.flags().store(old.flags().load(Relaxed), Relaxed);
-                entry.stage().store(old.stage().load(Relaxed), Relaxed);
+                entry.set_stage(old.stage());
                 entry.touch();
                 let (queue, seq) = q.mark_dead(old, guard);
                 to = queue;
@@ -1364,7 +1507,8 @@ impl Shard {
         // The old entry's slot, unless making room popped it.
         let v = &mut q.fifo[to as usize];
         if let Some(i) = hole.and_then(|seq: u64| seq.checked_sub(v.popped)) {
-            entry.queue().store(to, Relaxed);
+            entry.set_queue(to);
+            let v = &mut q.fifo[to as usize];
             v.fill(i as usize, entry);
             q.bytes[to as usize] += cost;
         } else {
@@ -1490,6 +1634,53 @@ impl Shard {
     pub fn used_bytes(&self) -> usize {
         self.q.lock().used()
     }
+
+    /// The bytes charged to the shard's entries, and those of their own
+    /// allocations among them (slab chunks, and pages beyond the slab):
+    /// all but their slots.
+    pub fn usage(&self) -> (usize, usize) {
+        let used = self.q.lock().used();
+        (used, used - self.index.len() * SLOT_OVERHEAD)
+    }
+
+    /// Change the byte budget. A smaller one is reached by the writes that
+    /// follow, each evicting until it fits.
+    pub fn set_capacity(&self, capacity: usize) {
+        let mut q = self.q.lock();
+        q.capacity = capacity;
+        q.target = q.target.min(capacity);
+    }
+
+    /// Move the entry at `p`, if it is one of this shard's (`hash` read
+    /// from its chunk, which may be stale or another chunk's garbage), into
+    /// a chunk outside the evacuating spans. The index and its queue slot
+    /// then hold the copy, and the old chunk is freed once readers are
+    /// done with it. Returns what was retired: the old entry.
+    pub fn relocate(&self, hash: u64, p: usize, guard: &Guard) -> Retired {
+        let mut q = self.q.lock();
+        let Some(old) = self.index.find_ptr(&mut q.w, hash, p, guard) else {
+            return Retired::default();
+        };
+        // In the index, so built and published: everything in it is as the
+        // writer left it.
+        let new = old.relocated();
+        let queue = old.queue();
+        let v = &mut q.fifo[queue as usize];
+        let i = v.find(&old).expect("an entry in the index is in its queue");
+        let Inserted::Replaced(prev) = self.index.insert(&mut q.w, hash, new.clone(), guard) else {
+            unreachable!("the key is in the index");
+        };
+        new.flags().store(prev.flags().load(Relaxed), Relaxed);
+        // The copy's chunk may be of another size than the old one's.
+        q.bytes[queue as usize] = q.bytes[queue as usize] + new.cost() - prev.cost();
+        let v = &mut q.fifo[queue as usize];
+        let held = v.slot_mut(i).replace(new);
+        debug_assert!(held.as_ref().is_some_and(|h| Entry::ptr_eq(h, &prev)));
+        drop(held);
+        let r = Retired::one(&prev);
+        retire(prev, guard);
+        r
+    }
 }
 
 #[cfg(test)]
@@ -1529,7 +1720,7 @@ mod tests {
 
     /// An entry's hit flags and stage bits in one value.
     fn state(e: &Entry) -> u8 {
-        e.flags().load(Relaxed) | e.stage().load(Relaxed)
+        e.flags().load(Relaxed) | e.stage()
     }
 
     fn state_of(s: &Shard, i: usize) -> u8 {
@@ -1539,8 +1730,7 @@ mod tests {
 
     fn queue_of(s: &Shard, i: usize) -> Option<u8> {
         let g = epoch::pin();
-        s.get(h(&key(i)), &key(i), &g)
-            .map(|e| e.queue().load(Relaxed))
+        s.get(h(&key(i)), &key(i), &g).map(|e| e.queue())
     }
 
     /// Live entries found by walking the queues, after checking that each
@@ -1550,11 +1740,7 @@ mod tests {
         for (i, v) in q.fifo.iter().enumerate() {
             let mut bytes = 0;
             for e in v.iter().filter(|e| e.live()) {
-                assert_eq!(
-                    e.queue().load(Relaxed) as usize,
-                    i,
-                    "entry in the wrong queue"
-                );
+                assert_eq!(e.queue() as usize, i, "entry in the wrong queue");
                 live += 1;
                 bytes += e.cost();
             }
@@ -1577,7 +1763,7 @@ mod tests {
             NT_MIN,
             NT_MIN + 33,
             3 * NT_MIN + 7,
-            slab::MAX_SLAB + 100, // beyond the slab: global-allocator path
+            slab::MAX_SLAB + 100, // beyond the slab: pages of its own
         ] {
             let v: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
             let e = Entry::new(b"k", &v, 7, 0);
@@ -1662,7 +1848,7 @@ mod tests {
         assert_eq!(state(&e), HALF | REFERENCED);
         // Never hit while young: still two.
         e.flags().store(0, Relaxed);
-        e.stage().store(ADMITTED_ONCE, Relaxed);
+        e.set_stage(ADMITTED_ONCE);
         e.touch();
         assert_eq!(state(&e), ADMITTED_ONCE | HALF);
         e.touch();

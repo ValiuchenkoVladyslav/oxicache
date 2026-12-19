@@ -113,6 +113,43 @@ impl Metrics {
             "Entries currently cached",
             s.items as u64,
         );
+        let slab = oxicache_core::slab_usage();
+        metric(
+            "oxicache_slab_mapped_bytes",
+            "gauge",
+            "Bytes of slab memory that are resident: chunks and the pool",
+            slab.mapped as u64,
+        );
+        metric(
+            "oxicache_slab_pool_bytes",
+            "gauge",
+            "Bytes of resident slab memory free for chunks of any size class",
+            slab.pool as u64,
+        );
+        metric(
+            "oxicache_slab_free_bytes",
+            "gauge",
+            "Bytes of free slab chunks that only their own size class can take",
+            slab.free as u64,
+        );
+        metric(
+            "oxicache_slab_evacuating_spans",
+            "gauge",
+            "Slab spans whose entries are being moved out so their memory can be reused",
+            slab.evacuating as u64,
+        );
+        metric(
+            "oxicache_slab_moved_bytes_total",
+            "counter",
+            "Bytes of slab chunks that entries were moved into",
+            slab.moved as u64,
+        );
+        metric(
+            "oxicache_large_bytes",
+            "gauge",
+            "Bytes of the pages held by entries too large for the slab",
+            oxicache_core::large_bytes() as u64,
+        );
         if let Some(l) = limit {
             metric(
                 "oxicache_open_connections",
