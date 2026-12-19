@@ -1,20 +1,4 @@
-# oxicache
-
-In-memory cache server in Rust: adaptive eviction (CAR), length-prefixed binary
-frames over plain TCP (and the same frames over HTTP/1.1 for runtimes without sockets), one
-io_uring event loop per thread, each connection on one of them. No persistence. The server runs
-on Linux 6.1 or later; the client libraries and the CLI run anywhere tokio does.
-
-| path | role |
-|---|---|
-| `crates/wire` (`oxicache-wire`) | binary request/response framing shared by both sides |
-| `crates/core` (`oxicache-core`) | the sharded engine as a library, with no networking or async runtime: embed it in-process |
-| `crates/server` (`oxicache-server`) | `oxicache-server` binary: TCP and HTTP front ends over `oxicache-core` |
-| `crates/client-rs` (`oxicache-client`) | Rust `Client` library (any serde type, stored as MessagePack), `Cluster` over several servers |
-| `crates/cli` (`oxicache-cli`) | `oxicache-cli` binary: get, set, del and a load generator, built on `oxicache-client` |
-| `packages/client-ts` (`@oxicache/client`) | TypeScript `Client` library: TCP transport for Node and Bun, HTTP transport for anything with `fetch`, `cluster` over several servers |
-
-## Features
+# oxicache - In-memory cache server in Rust
 
 - **Adaptive eviction.** CAR (ARC's balance between recent and frequent keys, on CLOCK queues)
   in a sharded, mostly lock-free engine (one shard per CPU) under a fixed memory budget: reads
@@ -76,11 +60,6 @@ OXICACHE_TOKEN=s3cret cargo run --release -p oxicache-server -- --http-addr 0.0.
 | `--idle-timeout` | `OXICACHE_IDLE_TIMEOUT` | `300` | close a connection that sends nothing for this many seconds |
 | `--max-conns` | `OXICACHE_MAX_CONNS` | `10000` | at most this many open connections, TCP and HTTP together |
 | `--tls-cert` | `OXICACHE_TLS_CERT` | unset (plain) | PEM file with the server's certificate chain and private key; set, both listeners speak TLS |
-
-A token given as `--token` is visible to other users of the machine (`ps`) and lands in shell
-history; prefer `OXICACHE_TOKEN` outside local runs.
-
-SIGINT or SIGTERM stops accepting and drains open connections before exit.
 
 On glibc systems, run the server with `GLIBC_TUNABLES=glibc.malloc.tcache_count=1024` — worth up
 to −20 % server CPU per request under eviction-heavy load (docs/performance.md). The `Dockerfile`
@@ -147,23 +126,14 @@ let out = client.batch(b).await?;
 let (user, hits, dropped) = (out.get(user)?, out.get(hits)?, out.get(dropped)?);
 ```
 
-A missing key is `None`/`false`, never an error. A refused op is that slot's `Error::Status`
-while the other slots stay readable. `client.ping()` round-trips an empty request; the client
-also pings by itself on a quiet connection so the server's idle timeout does not close it.
-Dropping the last clone closes the connection.
-
 ## TypeScript client
 
-`packages/client-ts` is a `Client` over a pluggable `Transport`; each transport has its own
-subpath, so a bundle carries only the one it imports:
+`packages/client-ts` is a `Client` over a pluggable `Transport`:
 
 - `@oxicache/client/transport/tcp` — a `node:net` socket (`node:tls` with `tls`), with the same
   framing and pipelining as the Rust client. Node 22+ and Bun.
 - `@oxicache/client/transport/http` — one `fetch` per call against the server's HTTP listener.
   Runs wherever `fetch` does: Bun, Node 22+, edge runtimes, lambdas.
-
-Keys are `string` (UTF-8) or `Uint8Array`; values are any MessagePack-representable data, encoded
-with `@msgpack/msgpack` and checked at the type level.
 
 ```ts
 import { Client, op } from "@oxicache/client";
@@ -194,13 +164,10 @@ const users = await c.batch(ids.map((id) => op.get<User>(`user:${id}`)));  // (U
 c.close();
 ```
 
-A missing key is `null`/`false`, never an error; a non-OK status rejects with `StatusError` and a
-closed transport with `ClosedError`. `http({ fetch })` takes a custom `fetch` for agents or tests.
-
 ## Clusters
 
 Each key belongs to exactly one server, chosen by consistent hashing in the client. The servers
-know nothing of each other: no proxy, no replication and no data failover, as with memcached.
+know nothing of each other: no proxy, no replication and no data failover.
 
 ```rust
 let cache = Cluster::connect(
@@ -230,21 +197,7 @@ servers.nodeFor("user:7");                            // "10.0.0.2:4433"
 servers.live();
 ```
 
-A cluster has the same API as one server, keeps one pipelined connection per server, and is
-cheap to clone or share. Both clients are pinned to the same ring answers by `testdata/ring.tsv`,
-so they pick the same server for a key as long as they are given the same servers under the
-same **names**: the Rust client names a server by its `SocketAddr` printed, and
-the TypeScript client by the `name` given, character for character.
-
-After a few connection failures in a row a server is dropped from the ring, its keys go to the
-next server round, and it is let back in later; one answer of any kind puts it back at once.
-Neither client times requests out: a server that accepts connections but never answers is never
-dropped, and calls to it wait for as long as the connection stays open, which can be forever.
-Bound them yourself: `tokio::time::timeout` in Rust; in TypeScript a race against a timer, which
-abandons the call but not its request. A call cut short is not a failure, and a write cut short
-may still be applied.
-A key that moves is cold on its new server, and entries can go stale across an outage, so
-failover can be turned off where that matters.
+A cluster has the same API as one server.
 
 ## TLS
 
