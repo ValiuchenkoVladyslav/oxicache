@@ -701,6 +701,23 @@ impl Index {
         None
     }
 
+    /// Move up to `buckets` more buckets of a resize under way, for a
+    /// thread that finishes resizes no write is moving along (a cache that
+    /// is only read after growing would otherwise search two tables for
+    /// good, as memcached's expansion thread prevents). Returns whether a
+    /// resize is still under way.
+    pub fn migrate_some(&self, _w: &mut Writer, buckets: usize, guard: &Guard) -> bool {
+        if !self.migrate(buckets, guard) {
+            self.rebuild(guard);
+        }
+        self.load_old(guard).is_some()
+    }
+
+    /// Whether a resize is under way.
+    pub fn migrating(&self, guard: &Guard) -> bool {
+        self.load_old(guard).is_some()
+    }
+
     /// Ghosts in the table, by the low bit of their note.
     pub fn ghosts(&self) -> [usize; 2] {
         self.w.ghosts.each_ref().map(|n| n.load(Relaxed))

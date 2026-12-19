@@ -1660,6 +1660,21 @@ impl Shard {
     /// a chunk outside the evacuating spans. The index and its queue slot
     /// then hold the copy, and the old chunk is freed once readers are
     /// done with it. Returns what was retired: the old entry.
+    #[cfg(test)]
+    pub fn index_migrating(&self, guard: &Guard) -> bool {
+        self.index.migrating(guard)
+    }
+
+    /// Move `buckets` buckets of an index resize along, if the mutex is
+    /// free: for the background thread. Returns whether a resize is still
+    /// under way.
+    pub fn migrate(&self, buckets: usize, guard: &Guard) -> bool {
+        match self.q.try_lock() {
+            Some(mut q) => self.index.migrate_some(&mut q.w, buckets, guard),
+            None => self.index.migrating(guard),
+        }
+    }
+
     pub fn relocate(&self, hash: u64, p: usize, guard: &Guard) -> Retired {
         let mut q = self.q.lock();
         let Some(old) = self.index.find_ptr(&mut q.w, hash, p, guard) else {
