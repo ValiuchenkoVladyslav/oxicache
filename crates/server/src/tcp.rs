@@ -12,14 +12,15 @@ use std::marker::PhantomData;
 use std::net::{SocketAddr, TcpListener};
 use std::num::NonZeroUsize;
 use std::os::fd::{AsRawFd, RawFd};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use oxicache_core::epoch::Guard;
 use oxicache_wire::io::{FrameWriter, split_frame};
 use oxicache_wire::{self as wire, HEADER_LEN, Op, Status};
+use parking_lot::{Mutex, MutexGuard};
 use tracing::{debug, info, warn};
 
 use crate::error::{Error, Result};
@@ -195,8 +196,8 @@ impl ConnLimit {
         self.hits.load(Ordering::Relaxed)
     }
 
-    fn state(&self) -> std::sync::MutexGuard<'_, Waiting> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    fn state(&self) -> MutexGuard<'_, Waiting> {
+        self.state.lock()
     }
 
     /// A free slot, or `None` and the [`Waker`] `waker` makes is queued,
