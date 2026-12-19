@@ -165,6 +165,7 @@ pub struct FrameWriter {
 enum Piece {
     Own(BytesMut),
     Shared(Bytes),
+    Held(Held),
 }
 
 impl std::ops::Deref for Piece {
@@ -174,7 +175,47 @@ impl std::ops::Deref for Piece {
         match self {
             Self::Own(b) => b,
             Self::Shared(b) => b,
+            Self::Held(h) => h,
         }
+    }
+}
+
+/// A body in memory its owner keeps alive through a handle of its own (a
+/// cache entry's reference), queued as the handle itself: no allocation
+/// to wrap it, as `Bytes::from_owner` makes for every one. Released once
+/// written or dropped.
+struct Held {
+    ptr: *const u8,
+    len: usize,
+    owner: *const (),
+    release: unsafe fn(*const ()),
+}
+
+// SAFETY: `put_held`'s contract: the handle may be released from any thread.
+unsafe impl Send for Held {}
+// SAFETY: shared access only reads the bytes, which nothing changes.
+unsafe impl Sync for Held {}
+
+impl std::ops::Deref for Held {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        // SAFETY: valid until `release`, per `put_held`'s contract.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+impl AsRef<[u8]> for Held {
+    fn as_ref(&self) -> &[u8] {
+        self
+    }
+}
+
+impl Drop for Held {
+    #[inline]
+    fn drop(&mut self) {
+        // SAFETY: the handle is released exactly once, here.
+        unsafe { (self.release)(self.owner) }
     }
 }
 
@@ -357,12 +398,48 @@ impl FrameWriter {
         if b.len() < self.inline_limit {
             self.put_slice(&b);
         } else {
-            if !self.chunk.is_empty() {
-                self.pieces.push(Piece::Own(self.chunk.split()));
-            }
-            self.len += b.len();
-            self.pieces.push(Piece::Shared(b));
+            self.push_body(Piece::Shared(b));
         }
+    }
+
+    /// Append body bytes by reference to memory `owner` keeps alive, and
+    /// take over that handle: `release(owner)` is called once the bytes
+    /// are written, or the writer drops them. Unlike
+    /// [`put_bytes`](Self::put_bytes) this allocates nothing; a body shorter
+    /// than the inline limit is copied and released at once.
+    ///
+    /// # Safety
+    ///
+    /// `data` must stay valid and unchanged until `release(owner)` is
+    /// called, which may happen on any thread, and that call must release
+    /// one handle the caller owns.
+    pub unsafe fn put_held(
+        &mut self,
+        data: &[u8],
+        owner: *const (),
+        release: unsafe fn(*const ()),
+    ) {
+        let held = Held {
+            ptr: data.as_ptr(),
+            len: data.len(),
+            owner,
+            release,
+        };
+        if held.len < self.inline_limit {
+            self.put_slice(&held);
+        } else {
+            self.push_body(Piece::Held(held));
+        }
+    }
+
+    /// Queue a body that is written from where it is, after what the chunk
+    /// holds.
+    fn push_body(&mut self, body: Piece) {
+        if !self.chunk.is_empty() {
+            self.pieces.push(Piece::Own(self.chunk.split()));
+        }
+        self.len += body.len();
+        self.pieces.push(body);
     }
 
     /// Append a whole frame with an owned body.
@@ -447,6 +524,12 @@ impl FrameWriter {
         match self.pieces.first_mut() {
             Some(Piece::Own(b)) => b.advance(n),
             Some(Piece::Shared(b)) => b.advance(n),
+            Some(Piece::Held(h)) => {
+                debug_assert!(n < h.len);
+                // SAFETY: `n` is within the body, which is still held.
+                h.ptr = unsafe { h.ptr.add(n) };
+                h.len -= n;
+            }
             None => self.chunk.advance(n),
         }
     }
@@ -484,6 +567,9 @@ impl FrameWriter {
                 b.freeze()
             }
             (Some(Piece::Own(h)), Some(Piece::Shared(b)), 0) if h.len() == HEADER_LEN => b,
+            (Some(Piece::Own(h)), Some(Piece::Held(b)), 0) if h.len() == HEADER_LEN => {
+                Bytes::from_owner(b)
+            }
             (first, second, _) => {
                 let mut out = BytesMut::with_capacity(len);
                 out.put_slice(&first.expect("a frame")[HEADER_LEN..]);
@@ -553,6 +639,52 @@ pub fn trim_allocator() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A held body is written in place, survives partial writes, and its
+    /// handle is released once: when written, when dropped unwritten, and
+    /// at once when it is short enough to be copied.
+    #[test]
+    fn held_bodies_are_released_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        static RELEASED: AtomicUsize = AtomicUsize::new(0);
+        unsafe fn release(p: *const ()) {
+            // SAFETY: a `Box<Vec<u8>>` leaked below.
+            drop(unsafe { Box::from_raw(p as *mut Vec<u8>) });
+            RELEASED.fetch_add(1, Relaxed);
+        }
+        let held = |w: &mut FrameWriter, n: usize| {
+            let b = Box::new(vec![7u8; n]);
+            let data: &[u8] = &b;
+            // SAFETY: the box's bytes, which live until `release` frees it.
+            let data = unsafe { std::slice::from_raw_parts(data.as_ptr(), n) };
+            let owner = Box::into_raw(b) as *const ();
+            // SAFETY: the box lives until `release` frees it.
+            unsafe { w.put_held(data, owner, release) };
+        };
+        let mut w = FrameWriter::with_inline_limit(16);
+        w.header(0, 100);
+        held(&mut w, 100);
+        held(&mut w, 8); // copied, released now
+        assert_eq!(RELEASED.load(Relaxed), 1);
+        assert_eq!(w.len(), HEADER_LEN + 108);
+        w.advance(HEADER_LEN + 30);
+        assert_eq!(w.slices().next().unwrap(), &[7u8; 70][..]);
+        assert_eq!(RELEASED.load(Relaxed), 1);
+        w.advance(78);
+        assert!(w.is_empty());
+        assert_eq!(RELEASED.load(Relaxed), 2);
+        held(&mut w, 64);
+        drop(w);
+        assert_eq!(RELEASED.load(Relaxed), 3);
+        let mut w = FrameWriter::with_inline_limit(16);
+        w.header(0, 50);
+        held(&mut w, 50);
+        let (tag, body) = w.take_frame();
+        assert_eq!((tag, &body[..]), (0, &[7u8; 50][..]));
+        assert_eq!(RELEASED.load(Relaxed), 3);
+        drop(body);
+        assert_eq!(RELEASED.load(Relaxed), 4);
+    }
 
     #[cfg(feature = "tokio")]
     #[tokio::test]

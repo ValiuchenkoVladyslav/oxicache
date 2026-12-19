@@ -872,8 +872,20 @@ fn value(e: &Entry, out: &mut FrameWriter) {
     if v.len() < wire::io::INLINE_BODY {
         out.put_slice(v);
     } else {
-        out.put_bytes(Bytes::from_owner(Entry::clone(e)));
+        let owner = Entry::clone(e).into_raw();
+        // SAFETY: the value lives in the entry, unchanged, as long as the
+        // handle `owner` is; `release_entry` drops exactly that handle.
+        unsafe { out.put_held(v, owner.cast(), release_entry) };
     }
+}
+
+/// Drop the entry handle a queued value held (see [`value`]).
+///
+/// # Safety
+/// `p` must be an [`Entry::into_raw`] handle, released once.
+unsafe fn release_entry(p: *const ()) {
+    // SAFETY: the caller's contract.
+    drop(unsafe { Entry::from_raw(p.cast()) });
 }
 
 /// Serve a BATCH body: every item answered as its op would be on its own,

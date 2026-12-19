@@ -28,7 +28,7 @@ on Linux 6.1 or later; the client libraries and the CLI run anywhere tokio does.
 - **Compact records.** Each record is charged its real footprint (32-byte header, key and value
   in one slab chunk, plus its index and queue slots): 2–18 % less memory per record than
   memcached 1.6 at 16 B–4 KB values (docs/performance.md, round 17).
-- **The capacity bounds the process.** A chunk is as long as its entry (rounded up to 32
+- **The capacity bounds the process.** A chunk is as long as its entry (rounded up to 16
   bytes), chunks of every size are carved from one pool, and entries are moved out of sparsely
   used memory so that it can be reused, or returned, whole; values over 64 KiB get pages of
   their own, given back when they go. What is resident and holds no entry is taken off the
@@ -36,6 +36,10 @@ on Linux 6.1 or later; the client libraries and the CLI run anywhere tokio does.
   program takes and 2 MiB more: the cache makes room for the buffers of requests under way
   instead of growing past its limit. On Meta's and Wikimedia's traces the peak is within 2 MiB
   of memcached's at the same limit, from 64 MiB to 4 GiB (docs/performance.md, round 38).
+- **No pause to grow.** When a shard's index fills, the table twice its size takes over at
+  once and the entries move to it a few buckets per write, as memcached's hash table expands;
+  a write in a shard of 8M entries waits 2-4 ms at most, not half a second, and the index is on
+  huge pages (docs/performance.md, round 39).
 - **Protocols.** Binary frames over TCP, and the same frames over HTTP/1.1 for edge runtimes and
   lambdas that only have `fetch`. Both serve one cache.
 - **Pipelining and batches.** Requests on a connection are answered in order, so clients

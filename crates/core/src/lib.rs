@@ -613,6 +613,20 @@ impl Cache {
         })
     }
 
+    /// Move every shard's index resize along by a few hundred buckets, in
+    /// one short hold of its mutex each, skipping a shard whose mutex is
+    /// taken. Returns whether a resize is still under way somewhere. Writes
+    /// move a resize along themselves; this finishes one that writes have
+    /// stopped moving.
+    pub fn migrate(&self) -> bool {
+        let guard = epoch::pin();
+        let mut busy = false;
+        for shard in &self.shards {
+            busy |= shard.migrate(MIGRATE_CHUNK, &guard);
+        }
+        busy
+    }
+
     /// A [`Crawler`] for this cache, with every shard due at once.
     fn crawler(&self) -> Crawler {
         Crawler {
@@ -649,6 +663,10 @@ impl<'c> Now<'c> {
 fn deadline(now: u64, ttl_ms: u64) -> u64 {
     now.saturating_add(ttl_ms).min(MAX_DEADLINE)
 }
+
+/// Buckets of an index resize the background thread moves in one hold of
+/// a shard's mutex: some 25 us, a miss per entry overlapped with the next.
+const MIGRATE_CHUNK: usize = 256;
 
 /// Queue slots one crawler step looks at in a shard, under its mutex: a
 /// few microseconds of holding it.
@@ -745,8 +763,9 @@ impl Crawler {
 /// TTLs pays nothing for it.
 ///
 /// The same thread fits the cache's memory into its capacity every
-/// quarter of a second ([`Cache::rebalance`]) and moves entries out of the
-/// slab spans that are being emptied ([`Cache::relocate`]).
+/// quarter of a second ([`Cache::rebalance`]), moves entries out of the
+/// slab spans that are being emptied ([`Cache::relocate`]), and finishes
+/// index resizes that writes have stopped moving ([`Cache::migrate`]).
 pub fn spawn_crawler(cache: &Arc<Cache>) -> std::thread::JoinHandle<()> {
     let weak = Arc::downgrade(cache);
     let mut crawler = cache.crawler();
@@ -762,12 +781,13 @@ pub fn spawn_crawler(cache: &Arc<Cache>) -> std::thread::JoinHandle<()> {
                             cache.rebalance();
                         }
                         cache.relocate();
+                        let migrating = cache.migrate();
                         epoch::pin().flush();
                         // This thread frees what moving entries retires and
                         // never allocates from its cache.
                         slab::flush_thread_cache();
                         slab::settle();
-                        crawler.step(&cache)
+                        crawler.step(&cache) | migrating
                     }
                     None => return,
                 };
@@ -1244,6 +1264,26 @@ mod tests {
         c.advance(CRAWL_MIN_WAIT);
         while crawler.step(&c) {}
         assert!(crawler.sched.iter().all(|s| s.wait == 2 * CRAWL_MIN_WAIT));
+    }
+
+    /// A resize that writes stopped moving along, in a cache that is only
+    /// read from then on, is finished by what the background thread runs.
+    #[test]
+    fn a_resize_no_write_moves_is_finished_in_the_background() {
+        let c = Cache::for_tests(256 << 20, 1);
+        let g = epoch::pin();
+        let mut i = 0u32;
+        while !c.shards[0].index_migrating(&g) {
+            c.set(&i.to_le_bytes(), b"v").unwrap();
+            i += 1;
+        }
+        drop(g);
+        while c.migrate() {}
+        let g = epoch::pin();
+        assert!(!c.shards[0].index_migrating(&g));
+        for k in 0..i {
+            assert!(c.get_in(&k.to_le_bytes(), &g).is_some(), "{k} lost");
+        }
     }
 
     #[test]

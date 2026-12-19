@@ -179,8 +179,9 @@ impl std::ops::AddAssign for Retired {
 
 /// Allocation header of an entry. The key bytes follow it, then the value
 /// bytes, all in one slab chunk: no fixed-size key slot, no second
-/// allocation for long keys. 32 bytes, so in a 32-aligned chunk it never
-/// straddles a cache line.
+/// allocation for long keys. 32 bytes: within one cache line in a chunk
+/// that starts on a 32-byte boundary, across two in one that starts 16
+/// bytes before a line's end.
 #[repr(C)]
 struct Header {
     rc: AtomicU32,
@@ -493,7 +494,7 @@ impl Entry {
             u32::try_from(len).expect("value length fits u32"),
         );
         let size = HEADER + key.len() + len;
-        // The slab serves every size it covers, 32-byte aligned; entries
+        // The slab serves every size it covers, 16-byte aligned; entries
         // beyond it get pages of their own.
         let (p, class, resident) = match slab::alloc(size) {
             Some((p, class)) => (p.cast::<Header>(), class, size),
@@ -676,8 +677,11 @@ impl Entry {
         Self(p)
     }
 
+    /// The handle as a pointer, which keeps the entry alive until it is
+    /// turned back with [`from_raw`](Self::from_raw) and dropped: for a
+    /// caller that queues the value for a write without a wrapper of its own.
     #[inline]
-    pub(super) fn into_raw(self) -> *const std::ffi::c_void {
+    pub fn into_raw(self) -> *const std::ffi::c_void {
         let p = self.0.as_ptr() as *const std::ffi::c_void;
         std::mem::forget(self);
         p
@@ -688,7 +692,7 @@ impl Entry {
     /// reconstructed more times than it was leaked (use `ManuallyDrop` for
     /// borrowed views).
     #[inline]
-    pub(super) unsafe fn from_raw(p: *const std::ffi::c_void) -> Self {
+    pub unsafe fn from_raw(p: *const std::ffi::c_void) -> Self {
         // SAFETY: `into_raw` pointers come from a `NonNull`.
         Self(unsafe { NonNull::new_unchecked(p as *mut Header) })
     }
@@ -1649,6 +1653,22 @@ impl Shard {
         let mut q = self.q.lock();
         q.capacity = capacity;
         q.target = q.target.min(capacity);
+    }
+
+    /// Whether the index is part way through a resize.
+    #[cfg(test)]
+    pub fn index_migrating(&self, guard: &Guard) -> bool {
+        self.index.migrating(guard)
+    }
+
+    /// Move `buckets` buckets of an index resize along, if the mutex is
+    /// free: for the background thread. Returns whether a resize is still
+    /// under way.
+    pub fn migrate(&self, buckets: usize, guard: &Guard) -> bool {
+        match self.q.try_lock() {
+            Some(mut q) => self.index.migrate_some(&mut q.w, buckets, guard),
+            None => self.index.migrating(guard),
+        }
     }
 
     /// Move the entry at `p`, if it is one of this shard's (`hash` read

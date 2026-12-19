@@ -4,8 +4,8 @@
 //! retired them (the writer that replaced, deleted or evicted them, not
 //! always the one that allocated them; an exited thread's leftovers go to
 //! whichever thread flushes next), so the slab is global. A chunk is as
-//! long as its entry, rounded up to [`STEP`] (32 bytes, so an entry's
-//! 32-byte header never straddles a cache line), and its *class* is that
+//! long as its entry, rounded up to [`STEP`] (16 bytes, as memcached's
+//! chunks are rounded to 8; 32 at least), and its *class* is that
 //! length: there is a list of free chunks per class under a short mutex,
 //! fronted for the classes up to [`MAGAZINE_MAX`] by unsynchronised
 //! per-thread magazines.
@@ -76,10 +76,13 @@ use parking_lot::Mutex;
 
 /// Largest chunk the slab serves.
 pub const MAX_SLAB: usize = 64 << 10;
-/// Granularity and alignment of chunks. 32 rather than 64: at cache-record
-/// sizes the half-step of padding saved per entry is ~5 % of memory, and
-/// the entry header still sits within one line.
-pub const STEP: usize = 32;
+/// Granularity and alignment of chunks. 16 rather than 32: half the
+/// padding again: 10 % more entries of 50-byte values in the same memory,
+/// and 2-3 % fewer misses on Twitter's cluster 44, at a cost measured
+/// within noise: an entry's 32-byte header now crosses a cache line in one
+/// chunk of four that start mid-line, and the key compare and the hit flag
+/// may then take two lines (docs/performance.md, round 39).
+pub const STEP: usize = 16;
 /// A class per chunk size: a chunk is as long as what it holds, rounded up
 /// to [`STEP`] (and at times a little longer, see [`ABSORB`]).
 pub const CLASSES: usize = MAX_SLAB / STEP;
@@ -147,8 +150,14 @@ pub(crate) const RC_AT: usize = 0;
 #[inline]
 pub fn class_of(size: usize) -> Option<usize> {
     debug_assert!(size > 0);
-    (size <= MAX_SLAB).then(|| size.div_ceil(STEP) - 1)
+    // A chunk holds the class and the count the slab reads (`CLASS_AT`,
+    // `RC_AT`) whatever its use, so none is shorter than `MIN_CHUNK`.
+    (size <= MAX_SLAB).then(|| size.max(MIN_CHUNK).div_ceil(STEP) - 1)
 }
+
+/// The shortest chunk: room for the class at [`CLASS_AT`].
+const MIN_CHUNK: usize = 32;
+const _: () = assert!(CLASS_AT + 2 <= MIN_CHUNK);
 
 /// Chunk size of `class`.
 #[inline]
@@ -1054,7 +1063,35 @@ pub fn map_anon(len: usize) -> NonNull<u8> {
     }
 }
 
-/// Return memory from [`map_anon`].
+/// [`map_anon`], on huge pages where that pays: `len` of at least one huge
+/// page in a process whose arena uses them ([`unit`]). The mapping then
+/// starts on a huge page boundary (the slack around it is unmapped again),
+/// so every whole huge page of it can be one, and is advised
+/// `MADV_HUGEPAGE`. For memory read at random addresses, as the index's
+/// buckets are: on small pages nearly every lookup misses the dTLB. Release
+/// with [`unmap`] and the same `len`.
+pub fn map_huge(len: usize) -> NonNull<u8> {
+    #[cfg(all(target_os = "linux", not(miri)))]
+    if len >= HUGE && unit() == HUGE {
+        let p = map_anon(len + HUGE).as_ptr() as usize;
+        let start = p.next_multiple_of(HUGE);
+        let head = start - p;
+        // SAFETY: the slack before `start` and after `start + len` is ours
+        // and unused; what is left is advised and nothing else.
+        unsafe {
+            if head > 0 {
+                libc::munmap(p as *mut libc::c_void, head);
+            }
+            // Never empty: `head` is under a huge page.
+            libc::munmap((start + len) as *mut libc::c_void, HUGE - head);
+            libc::madvise(start as *mut libc::c_void, len, libc::MADV_HUGEPAGE);
+            return NonNull::new_unchecked(start as *mut u8);
+        }
+    }
+    map_anon(len)
+}
+
+/// Return memory from [`map_anon`] or [`map_huge`].
 ///
 /// # Safety
 /// `p` and `len` must come from one [`map_anon`] call, and nothing may use
@@ -1593,7 +1630,10 @@ mod tests {
         for size in 1..=MAX_SLAB {
             let c = class_of(size).expect("in range");
             let s = class_size(c);
-            assert!(s >= size && s - size < STEP, "class of {size}: {s}");
+            assert!(
+                s >= size && s - size.max(MIN_CHUNK) < STEP,
+                "class of {size}: {s}"
+            );
             assert_eq!(s % STEP, 0);
             assert_eq!(class_of(s), Some(c), "a class serves its own size");
         }
