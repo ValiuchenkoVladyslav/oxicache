@@ -1655,11 +1655,7 @@ impl Shard {
         q.target = q.target.min(capacity);
     }
 
-    /// Move the entry at `p`, if it is one of this shard's (`hash` read
-    /// from its chunk, which may be stale or another chunk's garbage), into
-    /// a chunk outside the evacuating spans. The index and its queue slot
-    /// then hold the copy, and the old chunk is freed once readers are
-    /// done with it. Returns what was retired: the old entry.
+    /// Whether the index is part way through a resize.
     #[cfg(test)]
     pub fn index_migrating(&self, guard: &Guard) -> bool {
         self.index.migrating(guard)
@@ -1675,6 +1671,11 @@ impl Shard {
         }
     }
 
+    /// Move the entry at `p`, if it is one of this shard's (`hash` read
+    /// from its chunk, which may be stale or another chunk's garbage), into
+    /// a chunk outside the evacuating spans. The index and its queue slot
+    /// then hold the copy, and the old chunk is freed once readers are
+    /// done with it. Returns what was retired: the old entry.
     pub fn relocate(&self, hash: u64, p: usize, guard: &Guard) -> Retired {
         let mut q = self.q.lock();
         let Some(old) = self.index.find_ptr(&mut q.w, hash, p, guard) else {
