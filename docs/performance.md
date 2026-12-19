@@ -3580,3 +3580,188 @@ miss / byte miss, resident MiB at the end and at the peak:
 
 More items than memcached in less memory on every row now: at 50 B round 38 held 1 % fewer
 than memcached, and at 500 B (round 38's 3 % fewer in its own table) it is level to 1 % more.
+
+## Round 40: four small items from Valkey and Dragonfly (2026-12-19)
+
+Valkey's and Dragonfly's sources were read for tricks oxicache lacks; four of the small ones
+were tried here, each measured alone against the commit before it, one commit per item kept.
+
+| from | here | kept |
+|---|---|---|
+| Valkey copies a reply's string below 16 KiB (`min-string-size-avoid-copy-reply`), referencing it only above | a GET value of 1 KiB or more was queued as its entry's handle | yes, copied below 1.5 KiB |
+| Dragonfly prefetches a lookup's bucket before matching (`Segment::FindIt`) | `Table::find` scans the home bucket, then the alternate | no |
+| Dragonfly sets `TCP_DEFER_ACCEPT` on its listeners | a connection was accepted, admitted and armed before its first byte | yes |
+| Valkey's batch prefetch takes the keys of every command | `prefetch_ahead` warmed GET and SET keys, not DEL | yes |
+
+The same 4-vCPU VM as earlier rounds; the load generators share it with the server over
+loopback. Server runs put the server on CPU 0 (one worker) or CPUs 0-1 (two workers) with
+`taskset`, the load on the remaining CPUs, and report µs of the server's CPU (user + system,
+from `/proc/<pid>/stat`) per request, since requests per second mostly follow the load
+generator. Builds alternated, a fresh server per run, keys prefilled. Spread is wide: one build's
+runs move by 20-40 % on the pipelined rows, and that VM noise is why most rows below need five to
+eleven runs a side. Two load generators were written for this round and not kept: an in-process
+harness over `oxicache-core` and the server's `dispatch`, and a raw-socket client of the framed
+protocol (blocking threads) for connection churn, DEL mixes and silent connections, since
+`oxicache-cli bench` sends neither DELs nor closes connections. None of the four changes the
+engine's eviction or what an entry is charged, so hit ratios were not rerun.
+
+### GET values under 1.5 KiB copied into the answer
+
+`value` queued a hit of 1 KiB or more as its entry's handle (`put_held`, round 39): a locked add on
+the entry's header, the output chunk split so the value gets a piece and an iovec of its own,
+and a locked sub when the send completes. Round 4 set the 1 KiB threshold for glibc-allocated
+`Arc` entries under tokio; it had not been measured again under the slab and io_uring.
+
+The sweep: the threshold was read from an environment variable in one build, and each value size
+run with the value copied and with it held. A threshold of T copies every row below it. 64
+connections x 16 single GETs in flight, uniform keys (400k keys of 1 KiB, fewer of the larger
+sizes, so about 400 MiB in all) on one worker, and one hot key on two workers, five runs each,
+server µs per request, median and range:
+
+| value | uniform, held | uniform, copied | hot key, held | hot key, copied |
+|---|---|---|---|---|
+| 1 KiB | 0.898 (0.840-0.946) | **0.720** (0.652-0.780) | 0.885 (0.730-0.901) | **0.766** (0.650-0.799) |
+| 2 KiB | 0.959 (0.721-1.206) | 1.130 (0.979-1.325) | 0.976 (0.902-1.110) | 0.816 (0.722-1.090) |
+| 4 KiB | 1.302 (1.196-1.471) | 1.991 (1.735-2.271) | 1.117 (1.013-1.177) | 1.122 (0.992-1.366) |
+| 8 KiB | 1.881 (1.763-2.382) | 3.193 (2.399-3.665) | 1.669 (1.617-1.799) | 1.788 (1.752-2.344) |
+| 16,000 B | 3.473 (3.107-3.674) | 5.586 (4.038-6.250) | 2.646 (2.311-3.118) | 4.109 (3.659-5.011) |
+
+Copying wins at 1 KiB and loses on uniform keys from 2 KiB up, by more as values grow: Valkey's
+16 KiB does not carry over. Its reply buffer is written once per event loop turn, where a copy
+here also costs a second pass in the kernel's send, from a chunk the user-space copy just pulled
+in. The hot-key rows show little of the refcount's cost because only two workers share the key
+and the load generator is the bottleneck; in process, four threads queuing one hot 1 KiB value
+take 716-738 ns each held and 51-57 ns copied, the locked add and sub bouncing the header's line
+between cores (round 28's effect).
+
+To place the crossover between 1 and 2 KiB, an in-process harness did what the server's send
+path does: 16 values queued, copied or held, then `writev` to a loopback TCP socket that another
+thread drains, CPU time of the sending threads (user + kernel) per value, three runs:
+
+| value | uniform, 1 thread | uniform, 2 threads | hot key, 1 thread | hot key, 2 threads |
+|---|---|---|---|---|
+| 1,027 B | 1280 → 1210 ns | 1280 → 1144 | 445 → 363 | 582 → 428 |
+| 1,300 B | 1154 → 1096 | 1090 → 1010 | 475 → 394 | 427 → 338 |
+| 1,500 B | 1190 → 1151 | 1226 → 1231 | 418 → 388 | 493 → 420 |
+| 1,800 B | 1200 → 1241 | 1296 → 1417 | 480 → 486 | 807 → 660 |
+| 2,051 B | 1648 → 1738 | 1634 → 1796 | 915 → 887 | 836 → 801 |
+| 4,099 B | 1867 → 1886 | 2056 → 2255 | 1520 → 1588 | 1664 → 1524 |
+| 16,003 B | 5505 → 5703 | 6550 → 6998 | 5162 → 4608 | 5056 → 4940 |
+
+(held → copied, medians.) Copying is cheaper to 1.3 KiB everywhere, level at 1.5 KiB, and dearer
+on uniform keys from 1.8 KiB. The step between 1.8 and 2 KiB in both columns is glibc's `memcpy`
+moving to `rep movsb` at 2 KiB. Values under `COPY_VALUE_BELOW` = 1536 bytes are now copied;
+from there up the handle is kept.
+
+Through the server, against the commit before (the 2 KiB build for the first two columns, which
+treats these sizes as the kept one does; 1.5 KiB is a stored value of 1,503 bytes):
+
+| shape | before | after | runs |
+|---|---|---|---|
+| 1 KiB, uniform, 64 x 16 | 0.853 (0.683-1.252) | **0.744** (0.613-0.977) | 11 |
+| 1 KiB, uniform, 16 x 4 batches of 16 GETs | 12.1 (10.9-13.9) µs a batch | **7.7** (7.4-9.1) | 5 |
+| 1.5 KiB, uniform, 64 x 16 | 0.874 (0.699-1.252) | 0.916 (0.820-1.156) | 11 |
+| 1.5 KiB, uniform, batches of 16 | 13.1 (11.9-13.7) | **11.8** (10.8-12.1) | 6 |
+| 1.5 KiB, uniform, two workers | 1.127 (1.048-1.564) | 1.078 (1.028-1.555) | 5 |
+| 1.5 KiB, hot key, two workers | 0.840 (0.732-1.287) | 0.845 (0.712-1.034) | 11 |
+| 1.5 KiB, 30 % SETs | 0.971 (0.879-1.107) | 0.950 (0.940-1.242) | 5 |
+| 2 KiB and 256 B (unchanged paths) | 1.037 / 0.636 | 1.030 / 0.685 | 5 |
+| final build: 1 KiB, 64 x 16 | 0.948 (0.836-0.965) | **0.671** (0.639-0.779) | 3 |
+| final build: 1 KiB, batches of 16 | 14.8 (13.2-15.2) | **8.3** (8.2-9.0) | 3 |
+
+Batches gain most: each held value split the output chunk, so a batch of 16 went out in 33
+pieces. Peak RSS is level on every row (the copies live in the 64 KiB output chunk).
+
+### The alternate bucket prefetched in `Table::find`: not kept
+
+A miss reads both of a key's buckets, and the alternate is anywhere in the table, so the
+suggestion was to request its line before scanning the home bucket. In process, single-key
+lookups through `Cache::get_in` and `Cache::del` of 4M keys of 100 B (a DRAM-resident index on
+huge pages), six alternated pairs of processes, the first two of five repetitions in each
+dropped (the first in a process ran up to twice as slow), median and range in ns:
+
+| | before | after |
+|---|---|---|
+| GET miss, 1 thread | 246 (207-292) | 237 (210-287) |
+| GET hit, 1 thread | 253 (208-290) | 246 (211-287) |
+| DEL miss, 1 thread | 257 (212-286) | 240 (213-279) |
+| GET miss, 4 threads | 226 (188-279) | 227 (169-274) |
+| GET hit, 4 threads | 223 (190-270) | 235 (164-272) |
+| DEL miss, 4 threads | 612 (479-756) | 585 (462-785) |
+| 1,000 keys (in cache), GET hit / miss, 1 thread | 44.2 / 39.4 | 41.6 / 41.2 |
+
+Within the spread everywhere. The two loads were never serialised: the second bucket's address
+depends only on the hash, and the loop's branch on the first bucket's matches is predicted (no
+match, on to the next), so the core issues the second load while the first is still in flight.
+The prefetch only helps after a false tag match or a mispredict, and costs a wasted line on
+every hit in the home bucket.
+
+### `TCP_DEFER_ACCEPT` on both listeners
+
+Every client of both front ends speaks first: an AUTH frame, a TLS ClientHello, an HTTP request.
+With `TCP_DEFER_ACCEPT` the kernel completes the handshake but hands the connection to `accept`
+only once data has arrived, so a peer that connects and says nothing takes no `--max-conns` slot.
+The kernel counts the wait in SYN-ACK retransmissions and then accepts the connection on the
+peer's next ACK anyway; the AUTH deadline starts then. Measured with `--max-conns 10`, 20
+connections that send nothing, then a client that sends AUTH and a GET:
+
+| defer | silent connections open 0.2 s | 2 s | 5 s, 10 s | 40 s |
+|---|---|---|---|---|
+| none (before) | not answered within 40 s | | | |
+| 1 s (Dragonfly's) | answered in 0.3 ms | not answered within 40 s | not answered | |
+| 30 s (kept) | | answered in 0.5 ms | answered in 0.8 ms (10 s) | not answered within 40 s |
+
+Without it the client waits for the silent ones' AUTH deadlines: 30 s for the first ten, then the
+next ten take their slots. At 1 s the silent connections are accepted 1-3 s in, so Dragonfly's
+value protects a slot for only a second or two. The kept value is the AUTH deadline: five
+retransmissions, accepted 31 s in, so a silent peer now spends 30 s waiting in the kernel and 30
+s more under the AUTH deadline, instead of 30 s in a slot. A flood of silent peers fills the SYN
+queue (1,024 here) before the slots, and the kernel then answers with SYN cookies, which serve a
+client that speaks as before. Over TLS the ClientHello arrives with the connection, and the
+handshake still counts against the AUTH deadline from accept. Four tests that opened silent
+connections to exercise drains, deadlines and slot order now send a first byte (half a frame
+header, the first byte of a TLS record, the blank line RFC 9112 lets a request lead with), and a
+new test checks that a silent connection takes no slot.
+
+Connection churn (connect, AUTH, GET, close, in a loop on 8 threads; HTTP: one `POST /get` with
+`connection: close`; TLS 1.3 with a full handshake each), server on CPU 0, 8 alternated runs (5
+of the 1 s build, 3 of the 30 s one; churn does not depend on the value), connections per second
+and server µs per connection:
+
+| | before | after |
+|---|---|---|
+| TCP | 17.0-29.4k, 37.2 (33.4-42.4) | 14.4-29.3k, 37.6 (33.5-46.4) |
+| TCP, 32 threads (5 runs) | 21.0-29.8k, 32.7 (32.1-34.6) | 19.4-32.0k, 33.6 (30.3-34.9) |
+| TLS | 1.15-1.51k, 676-766 | 1.03-1.62k, 642-780 |
+| HTTP | 26.0-36.9k, 29.0-31.1 | 23.0-36.6k, 28.7-32.8 |
+
+Level: what a short connection costs is its handshake, accept, session setup and close, and
+the receive that now completes in the accept's turn instead of a later one saves too little of
+it to show here. Kept for the slots, at no cost found.
+
+### Pipelined DELs prefetched with the rest
+
+`prefetch_ahead` warmed the lookups of the GET and SET frames in a pipelined burst, not DEL's, so
+a DEL among them missed on its bucket and entry alone. DEL keys are now taken too.
+
+In process, the server's `dispatch` behind `Cache::prefetch` exactly as `prefetch_ahead` calls it,
+bursts of 16 frames, 4M keys of 100 B, the two key selections alternated in one binary (six runs
+each), ns per frame:
+
+| mix | GET/SET keys | and DEL keys |
+|---|---|---|
+| 30 % DEL, 30 % SET, 40 % GET | 249-529 | **211-305** |
+| 30 % DEL, 30 % SET, 400k keys | 262-348 | **202-231** |
+| DELs only | 190-643 | **102-170** |
+| no DELs, 30 % SET | 193-260 | 194-254 |
+
+Through the server on CPU 0, 32 connections pipelining 16 on CPUs 1-3 (the raw client), 1M keys
+of 100 B, six alternated runs, server µs per request:
+
+| mix | before | after |
+|---|---|---|
+| 30 % DEL, 30 % SET | 1.285 (1.174-1.516) | **1.139** (1.021-1.381) |
+| DELs only | 1.207 (1.047-1.818) | **1.041** (0.882-1.200) |
+| no DELs, 30 % SET | 1.050 (1.006-1.519) | 1.073 (0.885-1.694) |
+
+Only workloads that pipeline DELs gain; the frames walked are the same, so nothing else changes.
