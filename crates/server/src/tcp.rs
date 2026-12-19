@@ -492,11 +492,36 @@ fn wait_closed(shared: &Shared, timeout: Duration) {
     }
 }
 
+/// How long the kernel holds a connection that has sent nothing before it
+/// is accepted all the same (`TCP_DEFER_ACCEPT`), as long as the AUTH
+/// deadline. The kernel counts it in SYN-ACK retransmissions: 30 s is five,
+/// which a silent peer answers 31 s in.
+const DEFER_ACCEPT_SECS: libc::c_int = AUTH_TIMEOUT.as_secs() as libc::c_int;
+
 /// A listening socket with `SO_REUSEADDR`, shared by both front ends.
 fn listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
     use socket2::{Domain, Protocol, Socket, Type};
     let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
     socket.set_reuse_address(true)?;
+    // Every client of both front ends speaks first (an AUTH frame, a TLS
+    // ClientHello, an HTTP request), so a connection is accepted once its
+    // first bytes are in, and a peer that connects and sends nothing takes
+    // no slot under `--max-conns` until the kernel stops waiting for it.
+    // Its AUTH deadline starts when it is accepted. A hint: refused,
+    // connections are accepted as before.
+    // SAFETY: a valid socket and a pointer to a `c_int` of the size given.
+    let r = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_DEFER_ACCEPT,
+            (&DEFER_ACCEPT_SECS as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if r != 0 {
+        debug!(error = %std::io::Error::last_os_error(), "TCP_DEFER_ACCEPT not set");
+    }
     // The worker polls it, so `accept` must not block when a connection
     // that made the listener readable is gone by then.
     socket.set_nonblocking(true)?;
@@ -1636,7 +1661,10 @@ mod tests {
     #[tokio::test]
     async fn shutdown_drains_open_connections() {
         let s = server();
-        let conn = TcpStream::connect(s.local_addr()).await.unwrap();
+        let mut conn = TcpStream::connect(s.local_addr()).await.unwrap();
+        // A first byte, or the listener would not hand it over yet
+        // (`TCP_DEFER_ACCEPT`).
+        conn.write_all(&[Op::Auth as u8]).await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         let run = shut_down(s);
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1794,13 +1822,20 @@ mod tests {
         let cap = Duration::from_millis(500);
         let s = server_with(opts().idle_timeout(None).auth_timeout(cap));
         let mut kept = Vec::new();
+        // Each sends a first byte, or the listener would not hand it over
+        // yet (`TCP_DEFER_ACCEPT`).
+        let open = || async {
+            let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
+            c.write_all(&[Op::Auth as u8]).await.unwrap();
+            c
+        };
         for _ in 0..3 {
             for _ in 0..8 {
-                drop(TcpStream::connect(s.local_addr()).await.unwrap());
+                drop(open().await);
             }
             tokio::time::sleep(Duration::from_millis(30)).await;
             for _ in 0..4 {
-                kept.push(TcpStream::connect(s.local_addr()).await.unwrap());
+                kept.push(open().await);
             }
         }
         for mut c in kept {
@@ -1873,6 +1908,21 @@ mod tests {
             .unwrap();
         assert_eq!(wire::decode_header(&hdr).0, Status::Ok as u8);
         assert_eq!(s.open_connections(), Some(1));
+    }
+
+    /// A peer that connects and sends nothing is not accepted yet
+    /// (`TCP_DEFER_ACCEPT`), so it takes no slot from one that speaks.
+    #[tokio::test]
+    async fn a_silent_connection_takes_no_slot() {
+        let s = server_with(opts().max_connections(NonZeroUsize::new(1)));
+        let addr = s.local_addr();
+        let _silent = TcpStream::connect(addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(s.open_connections(), Some(0));
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), auth(&mut c))
+            .await
+            .expect("served beside the silent one");
     }
 
     #[tokio::test]
@@ -2077,7 +2127,8 @@ mod tests {
     }
 
     /// The handshake is under the AUTH cap: a peer that opens a socket to
-    /// a TLS listener and never sends a ClientHello is cut at the deadline.
+    /// a TLS listener and never finishes its ClientHello is cut at the
+    /// deadline.
     #[tokio::test]
     async fn unfinished_tls_handshake_is_cut_at_the_hard_cap() {
         let cap = Duration::from_millis(500);
@@ -2088,6 +2139,9 @@ mod tests {
                 .tls(Some(crate::tls::testing::server())),
         );
         let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
+        // The first byte of a handshake record: the connection is handed
+        // over (`TCP_DEFER_ACCEPT`), and the handshake waits for the rest.
+        c.write_all(&[0x16]).await.unwrap();
         let start = Instant::now();
         let mut rest = Vec::new();
         tokio::time::timeout(cap * 4, c.read_to_end(&mut rest))
