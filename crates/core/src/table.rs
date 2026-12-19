@@ -73,6 +73,11 @@ const MAX_WALKS: usize = 4;
 /// Buckets ahead of the one being moved whose entries' headers a resize
 /// prefetches.
 const GROW_AHEAD: usize = 8;
+/// Buckets of the outgrown table a write moves to the new one while a
+/// resize is under way (see [`Index::migrate`]). A doubled table takes
+/// seven inserts per outgrown bucket to fill, so even one per write would
+/// finish in time; two keeps the reader's second table short-lived.
+const MIGRATE_STEP: usize = 2;
 
 /// A `(bucket, slot)` position in a table.
 type Slot = (usize, usize);
@@ -434,9 +439,14 @@ impl Writer {
 #[repr(align(128))]
 struct ReadHot {
     table: AtomicPtr<Table>,
-    /// Seqlock over cuckoo displacement in the live table: odd while a path
-    /// is being applied. A reader that misses re-checks it and retries, so
-    /// an entry in flight between its two buckets is never reported absent.
+    /// The table `table` replaced, while its entries are being moved over
+    /// (null otherwise): every entry is in exactly one of the two.
+    old: AtomicPtr<Table>,
+    /// Seqlock over every move of an entry between slots: cuckoo
+    /// displacement in the live table, a step of a resize, and the swap
+    /// that starts or ends one; odd while one is being applied. A reader
+    /// that misses re-checks it and retries, so an entry in flight is never
+    /// reported absent.
     moving: AtomicU64,
 }
 
@@ -450,6 +460,8 @@ struct WriteHot {
     ghost_seq: AtomicU64,
     /// Ghosts in the table, by the low bit of their note.
     ghosts: [AtomicUsize; 2],
+    /// Buckets of the old table already moved, during a resize.
+    cursor: AtomicUsize,
 }
 
 pub struct Index {
@@ -476,6 +488,7 @@ impl Index {
         Self {
             r: ReadHot {
                 table: AtomicPtr::new(Box::into_raw(Box::new(Table::new(MIN_BUCKETS)))),
+                old: AtomicPtr::new(std::ptr::null_mut()),
                 moving: AtomicU64::new(0),
             },
             w: WriteHot {
@@ -483,6 +496,7 @@ impl Index {
                 kick_seed: AtomicUsize::new(1),
                 ghost_seq: AtomicU64::new(0),
                 ghosts: [AtomicUsize::new(0), AtomicUsize::new(0)],
+                cursor: AtomicUsize::new(0),
             },
         }
     }
@@ -498,20 +512,54 @@ impl Index {
         unsafe { &*self.r.table.load(Acquire) }
     }
 
-    /// Prefetch both candidate buckets for `hash`.
+    /// The outgrown table, while a resize is moving its entries.
+    #[inline]
+    fn load_old<'g>(&self, _guard: &'g Guard) -> Option<&'g Table> {
+        let p = self.r.old.load(Acquire);
+        // SAFETY: as for `load`: retired through the guard once emptied.
+        (!p.is_null()).then(|| unsafe { &*p })
+    }
+
+    /// Prefetch both candidate buckets for `hash`, in both tables during a
+    /// resize.
     #[inline]
     pub fn prefetch(&self, hash: u64, guard: &Guard) {
+        let tag = tag_of(hash);
         let t = self.load(guard);
         let b1 = t.home(hash);
-        let b2 = t.alt(b1, tag_of(hash));
         prefetch_line(t.bucket(b1));
-        prefetch_line(t.bucket(b2));
+        prefetch_line(t.bucket(t.alt(b1, tag)));
+        if let Some(o) = self.load_old(guard) {
+            let b1 = o.home(hash);
+            prefetch_line(o.bucket(b1));
+            prefetch_line(o.bucket(o.alt(b1, tag)));
+        }
     }
 
     /// Prefetch the candidate entries for `hash` (buckets must be hot).
     #[inline]
     pub fn prefetch_entries(&self, hash: u64, guard: &Guard) {
         self.load(guard).prefetch_entries(hash);
+        if let Some(o) = self.load_old(guard) {
+            o.prefetch_entries(hash);
+        }
+    }
+
+    /// Where `key` is, for the writer: the table holding it (the live one
+    /// or, during a resize, the outgrown one), its slot, and its word.
+    #[inline]
+    fn locate<'g>(
+        &self,
+        hash: u64,
+        key: &[u8],
+        guard: &'g Guard,
+    ) -> Option<(&'g Table, usize, usize, u64)> {
+        let t = self.load(guard);
+        if let Some((b, i, w)) = t.find(hash, key) {
+            return Some((t, b, i, w));
+        }
+        let o = self.load_old(guard)?;
+        o.find(hash, key).map(|(b, i, w)| (o, b, i, w))
     }
 
     #[inline]
@@ -519,7 +567,11 @@ impl Index {
         loop {
             let seq = self.r.moving.load(Acquire);
             let t = self.load(guard);
-            if let Some((_, _, w)) = t.find(hash, key) {
+            let found = match self.load_old(guard) {
+                Some(o) => o.find(hash, key).or_else(|| t.find(hash, key)),
+                None => t.find(hash, key),
+            };
+            if let Some((_, _, w)) = found {
                 return Some(EntryRef {
                     // SAFETY: found under the guard; the entry outlives it.
                     inner: unsafe { entry_at(w) },
@@ -538,8 +590,8 @@ impl Index {
     /// Insert or replace `entry`. See [`Inserted`] for what can come back.
     pub fn insert(&self, _w: &mut Writer, hash: u64, entry: Entry, guard: &Guard) -> Inserted {
         let tag = tag_of(hash);
-        let t = self.load(guard);
-        if let Some((b, i, old)) = t.find(hash, entry.key()) {
+        // A replacement takes the old entry's slot, in whichever table.
+        if let Some((t, b, i, old)) = self.locate(hash, entry.key(), guard) {
             t.bucket(b)
                 .slot(i)
                 .store(word(tag, entry.into_raw()), Release);
@@ -547,7 +599,9 @@ impl Index {
             return Inserted::Replaced(unsafe { entry_from_word(old) });
         }
         let new_word = word(tag, entry.into_raw());
-        let ghost = self.take_ghost(t, hash);
+        let ghost = self.take_ghost(self.load(guard), hash);
+        self.migrate(MIGRATE_STEP, guard);
+        let t = self.load(guard);
         if self.w.len.load(Relaxed) * 8 >= t.buckets.len() * SLOTS * MAX_LOAD_EIGHTHS {
             self.grow(guard);
         }
@@ -579,9 +633,10 @@ impl Index {
 
     /// Remove `key`, returning its handle.
     pub fn remove(&self, _w: &mut Writer, hash: u64, key: &[u8], guard: &Guard) -> Option<Entry> {
-        let t = self.load(guard);
-        let (b, i, w) = t.find(hash, key)?;
-        Some(self.unlink(t, b, i, w, 0))
+        let (t, b, i, w) = self.locate(hash, key, guard)?;
+        let e = self.unlink(t, b, i, w, 0);
+        self.migrate(MIGRATE_STEP, guard);
+        Some(e)
     }
 
     /// Remove `key` only if it still maps to exactly `entry`. For an
@@ -596,8 +651,7 @@ impl Index {
         ghost: Option<u8>,
         guard: &Guard,
     ) -> Option<Entry> {
-        let t = self.load(guard);
-        let (b, i, w) = t.find(hash, entry.key())?;
+        let (t, b, i, w) = self.locate(hash, entry.key(), guard)?;
         if (w & PTR_MASK) != entry.as_ptr() as u64 {
             return None;
         }
@@ -623,20 +677,21 @@ impl Index {
         if p & GHOST as usize != 0 || (p as u64) & !PTR_MASK != 0 {
             return None;
         }
-        let t = self.load(guard);
         let tag = tag_of(hash);
         let want = word(tag, p as *const std::ffi::c_void);
-        let b1 = t.home(hash);
-        for b in [b1, t.alt(b1, tag)] {
-            let bucket = t.bucket(b);
-            for i in 0..SLOTS {
-                let w = bucket.slot(i).load(Acquire);
-                if w == want {
-                    return Some(EntryRef {
-                        // SAFETY: a live word, which the guard keeps alive.
-                        inner: unsafe { entry_at(w) },
-                        _guard: PhantomData,
-                    });
+        for t in [Some(self.load(guard)), self.load_old(guard)].into_iter().flatten() {
+            let b1 = t.home(hash);
+            for b in [b1, t.alt(b1, tag)] {
+                let bucket = t.bucket(b);
+                for i in 0..SLOTS {
+                    let w = bucket.slot(i).load(Acquire);
+                    if w == want {
+                        return Some(EntryRef {
+                            // SAFETY: a live word, which the guard keeps alive.
+                            inner: unsafe { entry_at(w) },
+                            _guard: PhantomData,
+                        });
+                    }
                 }
             }
         }
@@ -782,52 +837,149 @@ impl Index {
         found.map(|dest| (path, dest))
     }
 
+    /// Start a resize: the live table is replaced by one twice its size at
+    /// once, and the old one stays readable while [`migrate`](Self::migrate)
+    /// moves its entries over, a few buckets per write, as memcached's
+    /// hash table expands. A table that doubles all at once holds the
+    /// shard's writers for as long as it takes to place every entry, a miss
+    /// on each one's header: half a second at 7M entries. A resize already
+    /// under way is finished first.
     fn grow(&self, guard: &Guard) {
+        if !self.migrate(usize::MAX, guard) {
+            return self.rebuild(guard);
+        }
         let old = self.r.table.load(Acquire);
         // SAFETY: valid under the guard; single writer.
-        let old_t = unsafe { &*old };
-        let mut n = old_t.buckets.len() * 2;
-        'retry: loop {
-            let mut fresh = Table::new(n);
-            for (i, b) in old_t.buckets.iter().enumerate() {
-                // Each live slot is placed by its entry's hash, which is in
-                // the entry's header: a miss per entry, in an order no
-                // prefetcher can guess. Start the headers of the bucket
-                // `GROW_AHEAD` on now, so those misses overlap.
-                if let Some(next) = old_t.buckets.get(i + GROW_AHEAD) {
-                    for s in &next.0 {
-                        let w = s.load(Relaxed);
-                        if is_live(w) {
-                            prefetch_addr((w & PTR_MASK) as *const u8);
-                        }
+        let n = unsafe { &*old }.buckets.len() * 2;
+        let fresh = Box::into_raw(Box::new(Table::new(n)));
+        self.w.cursor.store(0, Relaxed);
+        self.r.moving.fetch_add(1, Relaxed);
+        fence(Release);
+        self.r.old.store(old, Release);
+        self.r.table.store(fresh, Release);
+        self.r.moving.fetch_add(1, Release);
+    }
+
+    /// Move up to `buckets` buckets of the outgrown table to the live one,
+    /// from where the last call stopped; past its end, retire it. Ghosts
+    /// stay behind: where one belongs in the new table depends on hash bits
+    /// its slot does not hold. Returns false if an entry found no place,
+    /// which leaves every entry in one table or the other.
+    fn migrate(&self, buckets: usize, guard: &Guard) -> bool {
+        let Some(o) = self.load_old(guard) else {
+            return true;
+        };
+        let t = self.load(guard);
+        let from = self.w.cursor.load(Relaxed);
+        let to = from.saturating_add(buckets).min(o.buckets.len());
+        // One bracket over the step: a reader that misses meanwhile retries.
+        self.r.moving.fetch_add(1, Relaxed);
+        fence(Release);
+        let mut placed = true;
+        'step: for bi in from..to {
+            // Each live slot is placed by its entry's hash, which is in the
+            // entry's header: a miss per entry, in an order no prefetcher
+            // can guess. Start the headers of the bucket `GROW_AHEAD` on
+            // now, so those misses overlap.
+            if let Some(next) = o.buckets.get(bi + GROW_AHEAD) {
+                for s in &next.0 {
+                    let w = s.load(Relaxed);
+                    if is_live(w) {
+                        prefetch_addr((w & PTR_MASK) as *const u8);
                     }
                 }
-                for s in &b.0 {
-                    let w = s.load(Relaxed);
-                    // Ghosts stay behind: where one belongs in the new
-                    // table depends on hash bits its slot does not hold.
-                    if is_live(w) {
-                        // SAFETY: entry alive; we only read its hash.
-                        let e = unsafe { entry_at(w) };
-                        if !self.place(&fresh, e.hash(), w, false) {
-                            // The handles placed so far still belong to
-                            // `old`: dropping this table must not free them.
-                            *fresh.owns.get_mut() = false;
-                            n *= 2;
-                            continue 'retry;
+            }
+            for s in &o.bucket(bi).0 {
+                let w = s.load(Relaxed);
+                if w == 0 {
+                    continue;
+                }
+                if w & GHOST == 0 {
+                    // SAFETY: entry alive; we only read its hash.
+                    let e = unsafe { entry_at(w) };
+                    if !self.place(t, e.hash(), w, false) {
+                        placed = false;
+                        self.w.cursor.store(bi, Relaxed);
+                        break 'step;
+                    }
+                } else {
+                    self.forget(w);
+                }
+                s.store(0, Release);
+            }
+        }
+        if placed {
+            self.w.cursor.store(to, Relaxed);
+            if to == o.buckets.len() {
+                self.r.old.store(std::ptr::null_mut(), Release);
+            }
+        }
+        self.r.moving.fetch_add(1, Release);
+        if placed && to == o.buckets.len() {
+            // Empty of entries now; readers may still borrow it.
+            o.owns.store(false, Relaxed);
+            // SAFETY: unlinked above; dropping it later frees only the array.
+            unsafe { guard.defer_drop_shared(Retired(o as *const Table as *mut Table)) };
+        }
+        placed
+    }
+
+    /// Place every entry of both tables into one new table, twice the live
+    /// one's size or more, all at once: for a resize whose entries do not
+    /// fit the table it is moving them to, which colliding hashes can make.
+    #[cold]
+    fn rebuild(&self, guard: &Guard) {
+        let cur = self.r.table.load(Acquire);
+        let old = self.r.old.load(Acquire);
+        // SAFETY: valid under the guard; single writer.
+        let tables: Vec<&Table> = [cur, old]
+            .into_iter()
+            .filter(|p| !p.is_null())
+            .map(|p| unsafe { &*p })
+            .collect();
+        let mut n = tables[0].buckets.len() * 2;
+        'retry: loop {
+            let mut fresh = Table::new(n);
+            for t in &tables {
+                for (i, b) in t.buckets.iter().enumerate() {
+                    if let Some(next) = t.buckets.get(i + GROW_AHEAD) {
+                        for s in &next.0 {
+                            let w = s.load(Relaxed);
+                            if is_live(w) {
+                                prefetch_addr((w & PTR_MASK) as *const u8);
+                            }
+                        }
+                    }
+                    for s in &b.0 {
+                        let w = s.load(Relaxed);
+                        if is_live(w) {
+                            // SAFETY: entry alive; we only read its hash.
+                            let e = unsafe { entry_at(w) };
+                            if !self.place(&fresh, e.hash(), w, false) {
+                                // The handles placed so far still belong to
+                                // the old tables.
+                                *fresh.owns.get_mut() = false;
+                                n *= 2;
+                                continue 'retry;
+                            }
                         }
                     }
                 }
             }
+            self.r.moving.fetch_add(1, Relaxed);
+            fence(Release);
             self.r.table.store(Box::into_raw(Box::new(fresh)), Release);
+            self.r.old.store(std::ptr::null_mut(), Release);
+            self.r.moving.fetch_add(1, Release);
             self.w.ghosts[0].store(0, Relaxed);
             self.w.ghosts[1].store(0, Relaxed);
-            // Readers may still borrow `old`, so disown it through the atomic
-            // rather than a `&mut` that would alias them.
-            old_t.owns.store(false, Relaxed);
-            // SAFETY: unlinked above; its handles moved to `fresh`, so
-            // dropping it later only frees the bucket array.
-            unsafe { guard.defer_drop_shared(Retired(old)) };
+            for t in tables {
+                // Readers may still borrow it; its handles moved to `fresh`.
+                t.owns.store(false, Relaxed);
+                // SAFETY: unlinked above; dropping it later frees only the
+                // bucket array.
+                unsafe { guard.defer_drop_shared(Retired(t as *const Table as *mut Table)) };
+            }
             return;
         }
     }
@@ -843,7 +995,7 @@ unsafe impl Send for Retired {}
 
 impl Drop for Retired {
     fn drop(&mut self) {
-        // SAFETY: from `Box::into_raw` in `grow`; the collector drops this
+        // SAFETY: from `Box::into_raw`; the collector drops this
         // once no reader can hold the table.
         drop(unsafe { Box::from_raw(self.0) });
     }
@@ -852,8 +1004,14 @@ impl Drop for Retired {
 impl Drop for Index {
     fn drop(&mut self) {
         // SAFETY: no readers can exist while we hold `&mut self`, and the
-        // table pointer is never null.
+        // table pointer is never null. During a resize each entry is in one
+        // of the two tables, and each drops its own.
         drop(unsafe { Box::from_raw(*self.r.table.get_mut()) });
+        let old = *self.r.old.get_mut();
+        if !old.is_null() {
+            // SAFETY: as above.
+            drop(unsafe { Box::from_raw(old) });
+        }
     }
 }
 
@@ -1160,15 +1318,93 @@ mod tests {
     /// Ghost words actually in the table, by the low bit of their note.
     fn count_ghosts(idx: &Index, g: &Guard) -> [usize; 2] {
         let mut n = [0; 2];
-        for b in idx.load(g).buckets.iter() {
-            for s in &b.0 {
-                let w = s.load(Relaxed);
-                if w & GHOST != 0 {
-                    n[(note_of(w) & 1) as usize] += 1;
+        for t in [Some(idx.load(g)), idx.load_old(g)].into_iter().flatten() {
+            for b in t.buckets.iter() {
+                for s in &b.0 {
+                    let w = s.load(Relaxed);
+                    if w & GHOST != 0 {
+                        n[(note_of(w) & 1) as usize] += 1;
+                    }
                 }
             }
         }
         n
+    }
+
+    /// Readers keep finding every present key while the index doubles
+    /// again and again, its entries moved a few buckets per write.
+    #[test]
+    fn concurrent_readers_never_miss_keys_while_it_grows() {
+        let idx = with_readers(
+            |_, _, _| {},
+            |idx, w| {
+                let g = epoch::pin();
+                for i in 0..60_000 {
+                    let k = format!("grow{i}");
+                    idx.insert(w, h(k.as_bytes()), e(&k, "x"), &g);
+                    if i % 3 == 0 {
+                        let k = format!("grow{}", i / 2);
+                        if let Some(old) = idx.remove(w, h(k.as_bytes()), k.as_bytes(), &g) {
+                            retire(old, &g);
+                        }
+                    }
+                }
+            },
+        );
+        let g = epoch::pin();
+        assert!(idx.load(&g).buckets.len() >= 8 * MIN_BUCKETS);
+    }
+
+    /// Every write finds a key that is still in the outgrown table: a
+    /// replacement takes its slot there, a removal empties it, an eviction
+    /// leaves its ghost there, and the compactor finds it by address. Once
+    /// the resize is done, the counts match what the table holds.
+    #[test]
+    fn writes_reach_keys_not_moved_yet() {
+        let idx = Index::new();
+        let mut w = Writer::new();
+        let g = epoch::pin();
+        let mut i = 0;
+        let mut keys = Vec::new();
+        while idx.load_old(&g).is_none() {
+            let k = format!("k{i}");
+            idx.insert(&mut w, h(k.as_bytes()), e(&k, "v"), &g);
+            keys.push(k);
+            i += 1;
+        }
+        let in_old = |k: &str| {
+            let o = idx.load_old(&g).unwrap();
+            o.find(h(k.as_bytes()), k.as_bytes()).is_some()
+        };
+        let old: Vec<String> = keys.iter().filter(|k| in_old(k)).take(4).cloned().collect();
+        assert_eq!(old.len(), 4, "keys still in the old table");
+        let len = idx.len();
+        // Replace.
+        let r = idx.insert(&mut w, h(old[0].as_bytes()), e(&old[0], "new"), &g);
+        retire(r.replaced().expect("replaced in place"), &g);
+        assert_eq!(idx.get(h(old[0].as_bytes()), old[0].as_bytes(), &g).unwrap().value(), b"new");
+        // Remove.
+        retire(idx.remove(&mut w, h(old[1].as_bytes()), old[1].as_bytes(), &g).unwrap(), &g);
+        assert!(idx.get(h(old[1].as_bytes()), old[1].as_bytes(), &g).is_none());
+        // Find by address, then evict with a ghost.
+        let e2 = Entry::clone(&idx.get(h(old[2].as_bytes()), old[2].as_bytes(), &g).unwrap());
+        assert!(idx.find_ptr(&mut w, e2.hash(), e2.as_ptr() as usize, &g).is_some());
+        let gone = idx.remove_if_same(&mut w, e2.hash(), &e2, Some(1), &g).unwrap();
+        retire(gone, &g);
+        assert_eq!(idx.len(), len - 2);
+        assert_eq!(idx.ghosts(), count_ghosts(&idx, &g));
+        while idx.load_old(&g).is_some() {
+            let k = format!("k{i}");
+            idx.insert(&mut w, h(k.as_bytes()), e(&k, "v"), &g);
+            keys.push(k);
+            i += 1;
+        }
+        assert_eq!(idx.ghosts(), count_ghosts(&idx, &g));
+        for k in keys.iter().filter(|k| **k != old[1] && **k != old[2]) {
+            assert!(idx.get(h(k.as_bytes()), k.as_bytes(), &g).is_some(), "{k} lost");
+        }
+        drop(e2);
+        g.flush();
     }
 
     #[test]
@@ -1320,6 +1556,13 @@ mod tests {
         let buckets = idx.load(&g).buckets.len();
         let mut i = 0;
         while idx.load(&g).buckets.len() == buckets {
+            let k = format!("more{i}");
+            idx.insert(&mut w, h(k.as_bytes()), e(&k, "v"), &g);
+            i += 1;
+        }
+        // The resize moves the old table a few buckets per write; the
+        // ghosts are dropped as their buckets are.
+        while idx.load_old(&g).is_some() {
             let k = format!("more{i}");
             idx.insert(&mut w, h(k.as_bytes()), e(&k, "v"), &g);
             i += 1;
