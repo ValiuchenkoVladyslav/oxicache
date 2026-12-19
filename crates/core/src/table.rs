@@ -235,6 +235,16 @@ impl Table {
         (bucket ^ h) & self.mask
     }
 
+    /// Whether either candidate bucket of `hash` holds an entry with its
+    /// tag.
+    #[inline]
+    fn holds_tag(&self, hash: u64) -> bool {
+        let tag = tag_of(hash);
+        let want = tag_bits(tag);
+        let b1 = self.home(hash);
+        self.bucket(b1).matches(want) | self.bucket(self.alt(b1, tag)).matches(want) != 0
+    }
+
     /// Prefetch the header and first value lines of every entry whose tag
     /// matches `hash`. Addresses come from the slot words alone, so value
     /// lines need not wait for the header's `len`, and a batch's misses are
@@ -622,13 +632,32 @@ impl Index {
             return Inserted::Replaced(unsafe { entry_from_word(old) });
         }
         let new_word = word(tag, entry.into_raw());
-        let ghost = self.take_ghost(self.load(guard), hash);
-        self.migrate(MIGRATE_STEP, guard);
+        // During a resize the key's ghost may still be in the outgrown table.
+        let ghost = self
+            .load_old(guard)
+            .and_then(|o| self.take_ghost(o, hash))
+            .or_else(|| self.take_ghost(self.load(guard), hash));
+        self.step(MIGRATE_STEP, guard);
         let t = self.load(guard);
         if self.w.len.load(Relaxed) * 8 >= t.buckets.len() * SLOTS * MAX_LOAD_EIGHTHS {
             self.grow(guard);
         }
         loop {
+            // During a resize, entries of the key's tag still in its buckets
+            // of the outgrown table move before it is placed, here and after
+            // any growth below. Every entry of its hash is then in the live
+            // table, where the collision rule bounds how many there are:
+            // otherwise colliding keys written meanwhile could fill the live
+            // table's two buckets for that hash, and an entry left behind
+            // would fit nowhere, not even in a table rebuilt any number of
+            // times larger. Only entries of the same tag can share a hash, so
+            // most inserts look at two buckets and move nothing.
+            if let Some(o) = self.load_old(guard)
+                && o.holds_tag(hash)
+                && !self.move_buckets_of(o, hash)
+            {
+                self.rebuild(guard);
+            }
             let t = self.load(guard);
             if self.place(t, hash, new_word, true) {
                 bump(&self.w.len, 1);
@@ -658,7 +687,7 @@ impl Index {
     pub fn remove(&self, _w: &mut Writer, hash: u64, key: &[u8], guard: &Guard) -> Option<Entry> {
         let (t, b, i, w) = self.locate(hash, key, guard)?;
         let e = self.unlink(t, b, i, w, 0);
-        self.migrate(MIGRATE_STEP, guard);
+        self.step(MIGRATE_STEP, guard);
         Some(e)
     }
 
@@ -727,9 +756,7 @@ impl Index {
     /// good, as memcached's expansion thread prevents). Returns whether a
     /// resize is still under way.
     pub fn migrate_some(&self, _w: &mut Writer, buckets: usize, guard: &Guard) -> bool {
-        if !self.migrate(buckets, guard) {
-            self.rebuild(guard);
-        }
+        self.step(buckets, guard);
         self.migrating(guard)
     }
 
@@ -898,6 +925,31 @@ impl Index {
         self.r.old.store(old, Release);
         self.r.table.store(fresh, Release);
         self.r.moving.fetch_add(1, Release);
+    }
+
+    /// [`migrate`](Self::migrate) `buckets` buckets, and if an entry finds
+    /// no place, [`rebuild`](Self::rebuild) at once: a resize left stuck
+    /// would have every later write try that entry again, and every lookup
+    /// search two tables, until the next growth.
+    fn step(&self, buckets: usize, guard: &Guard) {
+        if !self.migrate(buckets, guard) {
+            self.rebuild(guard);
+        }
+    }
+
+    /// Move the buckets of `hash` in the outgrown table `o` to the live
+    /// one, out of turn (the step that reaches them later finds them empty).
+    /// Returns false if an entry found no place.
+    fn move_buckets_of(&self, o: &Table, hash: u64) -> bool {
+        let t = self.r.table.load(Relaxed);
+        // SAFETY: the live table, which only this writer replaces.
+        let t = unsafe { &*t };
+        let b1 = o.home(hash);
+        self.r.moving.fetch_add(1, Relaxed);
+        fence(Release);
+        let moved = self.move_bucket(o, t, b1) && self.move_bucket(o, t, o.alt(b1, tag_of(hash)));
+        self.r.moving.fetch_add(1, Release);
+        moved
     }
 
     /// Move up to `buckets` buckets of the outgrown table to the live one,
@@ -1371,6 +1423,118 @@ mod tests {
         );
         let g = epoch::pin();
         assert!(idx.load(&g).buckets.len() >= 8 * MIN_BUCKETS);
+    }
+
+    /// Start a resize in `idx`, after putting a key of hash `hash` in the
+    /// table that is about to be outgrown; returns that key's entry, still
+    /// in the outgrown table.
+    fn resize_with(idx: &Index, w: &mut Writer, hash: u64, g: &Guard) -> Entry {
+        let k1 = Entry::new(b"k1", b"v", hash, 0);
+        idx.insert(w, hash, k1.clone(), g);
+        let mut i = 0;
+        while idx.load_old(g).is_none() {
+            let k = format!("fill{i}");
+            idx.insert(w, h(k.as_bytes()), e(&k, "v"), g);
+            i += 1;
+        }
+        let o = idx.load_old(g).unwrap();
+        assert!(o.find(hash, b"k1").is_some(), "k1 not moved yet");
+        k1
+    }
+
+    /// Keys of one hash written during a resize, while an entry of that
+    /// hash is still in the outgrown table: that entry moves before them,
+    /// so the collision rule bounds them all together, and the resize
+    /// finishes. Before, the live table's two buckets filled with the new
+    /// keys, the old entry fitted nowhere, and a rebuild could not fit it
+    /// either however large it made the table.
+    #[test]
+    fn colliding_keys_written_during_a_resize_do_not_strand_an_entry() {
+        let idx = Index::new();
+        let mut w = Writer::new();
+        let g = epoch::pin();
+        // The table doubles from 64 buckets at 448 entries: the key goes in
+        // the 128-bucket table's last bucket, which the resize to 256 moves
+        // last.
+        let mut i = 0;
+        while idx.load(&g).buckets.len() < 2 * MIN_BUCKETS || idx.load_old(&g).is_some() {
+            let k = format!("pre{i}");
+            idx.insert(&mut w, h(k.as_bytes()), e(&k, "v"), &g);
+            i += 1;
+        }
+        let hash = (0xC0DE << 32) | (idx.load(&g).buckets.len() as u64 - 1);
+        let k1 = resize_with(&idx, &mut w, hash, &g);
+        let mut displaced = 0;
+        for i in 0..40 {
+            let k = format!("col{i}");
+            if let Inserted::Displaced(old) =
+                idx.insert(&mut w, hash, Entry::new(k.as_bytes(), b"v", hash, 0), &g)
+            {
+                displaced += 1;
+                retire(old, &g);
+            }
+        }
+        assert!(displaced > 0, "the run of one hash was bounded");
+        while idx.migrating(&g) {
+            let k = format!("more{i}");
+            idx.insert(&mut w, h(k.as_bytes()), e(&k, "v"), &g);
+            i += 1;
+        }
+        let live = idx
+            .tables(&g)
+            .flat_map(|t| t.buckets.iter())
+            .flat_map(|b| b.0.iter())
+            .filter(|s| is_live(s.load(Relaxed)))
+            .count();
+        assert_eq!(live, idx.len());
+        drop(k1);
+        g.flush();
+    }
+
+    /// A resize step whose entry finds no place rebuilds the index at once
+    /// rather than leave the resize stuck: here the live table's two
+    /// buckets for the entry are full of entries that share them but not
+    /// its whole hash, so a larger table separates them.
+    #[test]
+    fn a_stuck_resize_step_rebuilds_at_once() {
+        let idx = Index::new();
+        let mut w = Writer::new();
+        let g = epoch::pin();
+        let tag = 0xBEEFu16;
+        // The last bucket of the table about to be outgrown (64 buckets).
+        let hash = (u64::from(tag) << 32) | (MIN_BUCKETS as u64 - 1);
+        let k1 = resize_with(&idx, &mut w, hash, &g);
+        let (o, t) = (idx.load_old(&g).unwrap(), idx.load(&g));
+        // Fill the live table's two buckets for `hash` with entries of a
+        // hash that shares them, and differs in the bit a doubling adds.
+        let other = hash | t.buckets.len() as u64;
+        let b1 = t.home(hash);
+        let mut held = Vec::new();
+        for b in [b1, t.alt(b1, tag)] {
+            for s in &t.bucket(b).0 {
+                if s.load(Relaxed) == 0 {
+                    let k = format!("pair{}", held.len());
+                    let en = Entry::new(k.as_bytes(), b"v", other, 0);
+                    s.store(word(tag, en.clone().into_raw()), Release);
+                    bump(&idx.w.len, 1);
+                    held.push((k, en));
+                }
+            }
+        }
+        assert!(held.len() >= SLOTS, "the pair was mostly empty");
+        // Let the resize reach k1's bucket, then write something unrelated.
+        let (b, _, _) = o.find(hash, b"k1").unwrap();
+        idx.w.cursor.store(b, Relaxed);
+        let len = idx.len();
+        idx.insert(&mut w, h(b"unrelated"), e("unrelated", "v"), &g);
+        assert!(!idx.migrating(&g), "rebuilt, not stuck");
+        assert_eq!(idx.len(), len + 1);
+        assert!(idx.get(hash, b"k1", &g).is_some());
+        for (k, _) in &held {
+            assert!(idx.get(other, k.as_bytes(), &g).is_some(), "{k} lost");
+        }
+        drop((k1, held));
+        g.flush();
     }
 
     /// Every write finds a key that is still in the outgrown table: a

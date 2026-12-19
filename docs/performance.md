@@ -3399,7 +3399,14 @@ slowest of 8M inserts:
   old table, then the new, while a resize is under way. Writes find a key in either table: a
   replacement takes its slot where it is, an eviction leaves its ghost there, and ghosts are
   dropped as their buckets are moved. If an entry cannot be placed in the new table (only
-  colliding hashes could make that happen) everything is placed at once, as before. A doubled
+  colliding hashes could make that happen) everything is placed at once, as before, right
+  away rather than at the next growth, so that a stuck resize does not have every write retry
+  it. And an insert whose buckets in the old table hold an entry of its tag moves those
+  buckets first (one insert in some 4,000 during a resize): without that, keys of one hash
+  written during a resize could fill the new table's two buckets for it while an entry of
+  that hash was still in the old table, which then fitted nowhere, and a rebuild of any size
+  could not place it either. Moving every insert's old buckets first did the same but cost
+  10-20 % of the inserts' time during a resize. A doubled
   table takes seven inserts per old bucket to fill again, so two buckets per write finish long
   before the next resize.
 - **A resize that writes stop moving.** The first version moved buckets only on writes. A cache
