@@ -70,6 +70,9 @@ const SEQ_MASK: u64 = (1 << (PTR_BITS - SEQ_SHIFT)) - 1;
 const MATCH: u64 = !PTR_MASK | GHOST;
 /// Retries of the displacement walk (with a fresh seed) before growing.
 const MAX_WALKS: usize = 4;
+/// Buckets ahead of the one being moved whose entries' headers a resize
+/// prefetches.
+const GROW_AHEAD: usize = 8;
 
 /// A `(bucket, slot)` position in a table.
 type Slot = (usize, usize);
@@ -784,7 +787,19 @@ impl Index {
         let mut n = old_t.buckets.len() * 2;
         'retry: loop {
             let mut fresh = Table::new(n);
-            for b in old_t.buckets.iter() {
+            for (i, b) in old_t.buckets.iter().enumerate() {
+                // Each live slot is placed by its entry's hash, which is in
+                // the entry's header: a miss per entry, in an order no
+                // prefetcher can guess. Start the headers of the bucket
+                // `GROW_AHEAD` on now, so those misses overlap.
+                if let Some(next) = old_t.buckets.get(i + GROW_AHEAD) {
+                    for s in &next.0 {
+                        let w = s.load(Relaxed);
+                        if is_live(w) {
+                            prefetch_addr((w & PTR_MASK) as *const u8);
+                        }
+                    }
+                }
                 for s in &b.0 {
                     let w = s.load(Relaxed);
                     // Ghosts stay behind: where one belongs in the new
