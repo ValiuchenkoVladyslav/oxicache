@@ -259,18 +259,23 @@ fn in_use(p: usize) -> bool {
     unsafe { (*((p + RC_AT) as *const AtomicU32)).load(Relaxed) != 0 }
 }
 
-/// The chunks that start in span `s`, with their classes.
-fn chunks_in(s: usize) -> Vec<(usize, usize)> {
+/// Call `f` with each chunk that starts in span `s`, lowest first.
+#[inline]
+fn each_chunk_in(s: usize, mut f: impl FnMut(usize)) {
     let base = span_base(s);
-    let mut out = Vec::new();
     for (w, word) in starts(s).iter().enumerate() {
         let mut x = word.load(Relaxed);
         while x != 0 {
-            let p = base + (w * 64 + x.trailing_zeros() as usize) * STEP;
-            out.push((p, class_at(p)));
+            f(base + (w * 64 + x.trailing_zeros() as usize) * STEP);
             x &= x - 1;
         }
     }
+}
+
+/// The chunks that start in span `s`, with their classes.
+fn chunks_in(s: usize) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    each_chunk_in(s, |p| out.push((p, class_at(p))));
     out
 }
 
@@ -285,12 +290,14 @@ fn classes_of(chunks: &[(usize, usize)]) -> Vec<usize> {
 /// The pool: free extents of the units that are resident, and the
 /// units that are not.
 struct Pages {
-    /// Every free extent, by start, with its length. None crosses a unit's
-    /// end, and no two touch within one.
+    /// Every free extent, by end (its first byte past it), with its
+    /// length. None crosses a unit's end, and no two touch within one.
+    /// By end, so that carving a chunk off the front of an extent, the
+    /// most common change, leaves its key as it is.
     by_addr: BTreeMap<usize, usize>,
     /// Those a chunk may be carved from, by length then start: the ones
     /// that start outside evacuating spans and draining units.
-    by_len: BTreeSet<(usize, usize)>,
+    by_len: Lengths,
     /// Units made usable and not resident, by address.
     cold: BTreeSet<usize>,
     /// Bytes of the reservation made usable so far, and its length.
@@ -301,9 +308,73 @@ struct Pages {
     /// The extents whose whole pages went back to the kernel while they
     /// wait in the pool ([`Pages::shed`]), by start, with those bytes.
     shed: BTreeMap<usize, usize>,
+    /// An empty buffer that [`Pages::consolidate`] swaps for a class's
+    /// list, so that it keeps its capacity.
+    scratch: Vec<usize>,
 }
 
 static PAGES: Mutex<Pages> = Mutex::new(Pages::new());
+
+/// Free extents by length, then start, each packed into one `u64`: the
+/// length in [`STEP`]s above [`LEN_SHIFT`] bits, the start's offset in the
+/// reservation in [`STEP`]s below. Half the bytes of a `(usize, usize)`
+/// key and one comparison each, for the same order.
+struct Lengths(BTreeSet<u64>);
+
+/// Bits of a [`Lengths`] key that hold the start: enough for the largest
+/// reservation, in [`STEP`]s.
+const LEN_SHIFT: u32 = 40 - STEP.trailing_zeros();
+const _: () = assert!(HUGE / STEP < 1 << (64 - LEN_SHIFT));
+
+impl Lengths {
+    #[inline]
+    fn key(len: usize, a: usize) -> u64 {
+        let at = (a - BASE.load(Relaxed)) / STEP;
+        debug_assert!(at < 1 << LEN_SHIFT && len / STEP < 1 << (64 - LEN_SHIFT));
+        ((len / STEP) as u64) << LEN_SHIFT | at as u64
+    }
+
+    #[inline]
+    fn unkey(k: u64) -> (usize, usize) {
+        let len = (k >> LEN_SHIFT) as usize * STEP;
+        let at = (k & ((1 << LEN_SHIFT) - 1)) as usize * STEP;
+        (len, BASE.load(Relaxed) + at)
+    }
+
+    #[inline]
+    fn insert(&mut self, len: usize, a: usize) {
+        self.0.insert(Self::key(len, a));
+    }
+
+    #[inline]
+    fn remove(&mut self, len: usize, a: usize) {
+        self.0.remove(&Self::key(len, a));
+    }
+
+    /// The shortest extent of at least `len` bytes, the lowest among
+    /// equals, as its length and start.
+    #[inline]
+    fn first_from(&self, len: usize) -> Option<(usize, usize)> {
+        let k = ((len / STEP) as u64) << LEN_SHIFT;
+        self.0.range(k..).next().map(|&k| Self::unkey(k))
+    }
+
+    /// The extents of at least `len` bytes, shortest first.
+    fn from(&self, len: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let k = ((len / STEP) as u64) << LEN_SHIFT;
+        self.0.range(k..).map(|&k| Self::unkey(k))
+    }
+
+    /// Every extent, longest first, and the highest among equals.
+    fn iter_rev(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.0.iter().rev().map(|&k| Self::unkey(k))
+    }
+
+    #[cfg(test)]
+    fn contains(&self, len: usize, a: usize) -> bool {
+        self.0.contains(&Self::key(len, a))
+    }
+}
 
 /// Bytes of resident units, of free extents in them, of carved chunks
 /// and of the chunks in class lists that are not parked.
@@ -376,14 +447,16 @@ fn mark(a: usize, class: usize) {
         (*((a + CLASS_AT) as *const AtomicU16)).store(class as u16, Relaxed);
     }
     let (word, bit) = start_bit(a);
-    word.fetch_or(bit, Relaxed);
-    span(span_of(a))
-        .carved
-        .fetch_add(class_size(class) as u32, Relaxed);
+    word.store(word.load(Relaxed) | bit, Relaxed);
+    let carved = &span(span_of(a)).carved;
+    carved.store(carved.load(Relaxed) + class_size(class) as u32, Relaxed);
 }
 
 /// The word of the bitmap of chunk starts that has the bit for `p`, and
-/// that bit.
+/// that bit. Only changed with [`PAGES`] held (or, in tests, by the one
+/// owner of a private pool's spans), so a plain load and store change it:
+/// a locked read-modify-write would wait for the stores just made to the
+/// chunk, which are seldom in the cache.
 #[inline]
 fn start_bit(p: usize) -> (&'static AtomicU64, u64) {
     let s = span_of(p);
@@ -401,54 +474,110 @@ impl Pages {
     const fn new() -> Self {
         Self {
             by_addr: BTreeMap::new(),
-            by_len: BTreeSet::new(),
+            by_len: Lengths(BTreeSet::new()),
             cold: BTreeSet::new(),
             next: 0,
             len: 0,
             draining: Vec::new(),
             shed: BTreeMap::new(),
+            scratch: Vec::new(),
         }
     }
 
     /// Add the free extent of `len` bytes at `a`, merged with the free
     /// extents it touches in its unit.
-    fn insert(&mut self, mut a: usize, mut len: usize) {
-        debug_assert!(len > 0 && a.is_multiple_of(STEP) && len.is_multiple_of(STEP));
+    ///
+    /// The pool's count is changed last, here and in the other changes to
+    /// the pool: a locked instruction waits for every store before it, and
+    /// those to a chunk or the bitmap of chunk starts seldom hit the cache.
+    fn insert(&mut self, a: usize, len: usize) {
+        self.place(a, len);
         POOL.fetch_add(len, Relaxed);
+    }
+
+    /// [`insert`](Self::insert) but for the pool's count.
+    fn place(&mut self, mut a: usize, mut len: usize) {
+        debug_assert!(len > 0 && a.is_multiple_of(STEP) && len.is_multiple_of(STEP));
         let start = unit_start(a);
-        if let Some((&pa, &pl)) = self.by_addr.range(..a).next_back()
-            && pa + pl == a
-            && pa >= start
+        let end = a + len;
+        // The extent that ends at `a`, if `a` is not its unit's start (one
+        // ending there is the unit before's).
+        if a > start
+            && let Some(&pl) = self.by_addr.get(&a)
         {
-            self.unlink(pa, pl);
-            a = pa;
+            self.unlink(a - pl, pl);
+            a -= pl;
             len += pl;
         }
-        let end = a + len;
+        // The extent that starts at `end`, grown in place: its end, its key,
+        // stays.
         if end < start + unit()
-            && let Some(&nl) = self.by_addr.get(&end)
+            && let Some((&ne, nl)) = self.by_addr.range_mut(end + 1..).next()
+            && ne - *nl == end
         {
-            self.unlink(end, nl);
-            len += nl;
+            let old = *nl;
+            *nl += len;
+            self.by_len.remove(old, end);
+            self.forget_shed(end);
+            if carvable(a) {
+                self.by_len.insert(old + len, a);
+            }
+            return;
         }
-        self.by_addr.insert(a, len);
+        self.link(a, len);
+    }
+
+    /// Put the extent of `len` bytes at `a` in the maps, as it is: the
+    /// caller knows that no free extent of its unit touches it.
+    #[inline]
+    fn link(&mut self, a: usize, len: usize) {
+        self.by_addr.insert(a + len, len);
         if carvable(a) {
-            self.by_len.insert((len, a));
+            self.by_len.insert(len, a);
         }
     }
 
-    /// The extent of `len` bytes at `a` is one no more (merged into
-    /// another, or [removed](Self::remove)): whatever of it was not resident
-    /// will be again as it is used.
+    /// Whatever of the extent at `a` was not resident will be again as it
+    /// is used: it is to be carved, or merged into another.
     #[inline]
-    fn unlink(&mut self, a: usize, len: usize) {
-        self.by_addr.remove(&a);
-        self.by_len.remove(&(len, a));
+    fn forget_shed(&mut self, a: usize) {
         if !self.shed.is_empty()
             && let Some(n) = self.shed.remove(&a)
         {
             SHED.fetch_sub(n, Relaxed);
         }
+    }
+
+    /// The extent of `len` bytes at `a` is one no more (merged into
+    /// another, or [removed](Self::remove)).
+    #[inline]
+    fn unlink(&mut self, a: usize, len: usize) {
+        self.by_addr.remove(&(a + len));
+        self.by_len.remove(len, a);
+        self.forget_shed(a);
+    }
+
+    /// Take the first `cut` bytes of the extent of `len` bytes at `a` out
+    /// of the pool, and leave the rest, if any, where it is: it touches no
+    /// other extent, and its key in `by_addr` stays.
+    #[inline]
+    fn cut_front(&mut self, a: usize, len: usize, cut: usize) {
+        debug_assert!(cut <= len);
+        if cut == len {
+            self.unlink(a, len);
+        } else {
+            self.by_len.remove(len, a);
+            self.forget_shed(a);
+            let rest = self
+                .by_addr
+                .get_mut(&(a + len))
+                .expect("a free extent is in `by_addr`");
+            *rest = len - cut;
+            if carvable(a + cut) {
+                self.by_len.insert(len - cut, a + cut);
+            }
+        }
+        POOL.fetch_sub(cut, Relaxed);
     }
 
     /// Take the extent of `len` bytes at `a` out of the pool.
@@ -463,7 +592,7 @@ impl Pages {
     /// free chunks go back to the pool first, then units are made resident.
     fn fitting(&mut self, size: usize) -> (usize, usize) {
         loop {
-            if let Some(&extent) = self.by_len.range((size, 0)..).next() {
+            if let Some(extent) = self.by_len.first_from(size) {
                 return extent;
             }
             if !self.consolidate() {
@@ -483,7 +612,7 @@ impl Pages {
         let least = SHED_PAGES * page;
         let mut gone = 0;
         let mut picked = Vec::new();
-        for &(len, a) in self.by_len.iter().rev() {
+        for (len, a) in self.by_len.iter_rev() {
             if gone >= want || len < 2 * least {
                 break;
             }
@@ -508,11 +637,18 @@ impl Pages {
     /// Put the extents that start in `[from, to)` among those chunks are
     /// carved from, or take them out, as [`carvable`] says now.
     fn relist(&mut self, from: usize, to: usize) {
-        for (&a, &len) in self.by_addr.range(from..to) {
+        for (&end, &len) in self.by_addr.range(from + 1..) {
+            let a = end - len;
+            if a >= to {
+                break;
+            }
+            if a < from {
+                continue;
+            }
             if carvable(a) {
-                self.by_len.insert((len, a));
+                self.by_len.insert(len, a);
             } else {
-                self.by_len.remove(&(len, a));
+                self.by_len.remove(len, a);
             }
         }
     }
@@ -530,21 +666,18 @@ impl Pages {
         let size = class_size(class);
         let mut left = n.max(1);
         loop {
-            let (mut len, mut a) = self.fitting(size);
-            self.remove(a, len);
+            let (len, a) = self.fitting(size);
             let before = left;
+            let mut at = a;
             // An extent may run on into a span that is evacuating.
-            while left > 0 && len >= size && carvable(a) {
-                mark(a, class);
-                out.push(a);
-                a += size;
-                len -= size;
+            while left > 0 && a + len - at >= size && carvable(at) {
+                mark(at, class);
+                out.push(at);
+                at += size;
                 left -= 1;
             }
-            CARVED.fetch_add((before - left) * size, Relaxed);
-            if len > 0 {
-                self.insert(a, len);
-            }
+            self.cut_front(a, len, at - a);
+            CARVED.fetch_add(at - a, Relaxed);
             if left < before {
                 return;
             }
@@ -559,10 +692,9 @@ impl Pages {
             let (len, a) = self.fitting(size);
             if !carvable(a) {
                 // Its span began evacuating a moment ago.
-                self.by_len.remove(&(len, a));
+                self.by_len.remove(len, a);
                 continue;
             }
-            self.remove(a, len);
             let chunk = if len - size <= slack(size) && len <= MAX_SLAB {
                 len
             } else {
@@ -570,10 +702,8 @@ impl Pages {
             };
             let class = chunk / STEP - 1;
             mark(a, class);
+            self.cut_front(a, len, chunk);
             CARVED.fetch_add(chunk, Relaxed);
-            if len > chunk {
-                self.insert(a + chunk, len - chunk);
-            }
             return (a, class);
         }
     }
@@ -594,13 +724,17 @@ impl Pages {
                 let class = w * 64 + x.trailing_zeros() as usize;
                 x &= x - 1;
                 let size = class_size(class);
-                let chunks = std::mem::take(&mut CENTRAL[class].lock().free);
+                // Swapped for the emptied buffer of the last class, so that
+                // neither list nor buffer is allocated again.
+                let mut chunks = std::mem::take(&mut self.scratch);
+                std::mem::swap(&mut CENTRAL[class].lock().free, &mut chunks);
                 FREE_LARGE.fetch_sub(chunks.len() * size, Relaxed);
-                for p in chunks {
+                for p in chunks.drain(..) {
                     any = true;
                     self.uncarve(p, size);
                     span(span_of(p)).free.fetch_sub(size as u32, Relaxed);
                 }
+                self.scratch = chunks;
             }
         }
         any
@@ -609,11 +743,16 @@ impl Pages {
     /// The chunk of `size` bytes at `p` is a chunk no more: its bytes are
     /// a free extent.
     fn uncarve(&mut self, p: usize, size: usize) {
+        // The word is read first, so that its miss overlaps the work on
+        // the maps.
         let (word, bit) = start_bit(p);
-        word.fetch_and(!bit, Relaxed);
-        span(span_of(p)).carved.fetch_sub(size as u32, Relaxed);
+        let w = word.load(Relaxed);
+        self.place(p, size);
+        word.store(w & !bit, Relaxed);
+        let carved = &span(span_of(p)).carved;
+        carved.store(carved.load(Relaxed) - size as u32, Relaxed);
         CARVED.fetch_sub(size, Relaxed);
-        self.insert(p, size);
+        POOL.fetch_add(size, Relaxed);
     }
 
     /// Make one more unit resident: the lowest that is not, from a
@@ -630,21 +769,21 @@ impl Pages {
         #[cfg(all(target_os = "linux", not(miri)))]
         if let Some(over) = over_limit() {
             // Not the unit just made resident: it is about to be used.
-            self.by_len.remove(&(unit(), at));
+            self.by_len.remove(unit(), at);
             self.shed(over);
-            self.by_len.insert((unit(), at));
+            self.by_len.insert(unit(), at);
         }
     }
 
     /// Give the units that are wholly free back to the kernel, whole, so
     /// that no unit in use is split.
     fn cool(&mut self) {
-        let mut whole: Vec<usize> = self.by_len.range((unit(), 0)..).map(|&(_, a)| a).collect();
+        let mut whole: Vec<usize> = self.by_len.from(unit()).map(|(_, a)| a).collect();
         whole.extend(
             self.draining
                 .iter()
                 .map(|&(h, _)| h)
-                .filter(|h| self.by_addr.get(h) == Some(&unit())),
+                .filter(|&h| self.by_addr.get(&(h + unit())) == Some(&unit())),
         );
         for at in whole {
             self.remove(at, unit());
@@ -816,7 +955,11 @@ fn count_listed(size: usize) {
     listed(size).fetch_add(size, Relaxed);
     if size > MAGAZINE_MAX {
         let class = size / STEP - 1;
-        LISTED[class / 64].fetch_or(1 << (class % 64), Relaxed);
+        let (word, bit) = (&LISTED[class / 64], 1 << (class % 64));
+        // Most often set already: a load is cheaper than a locked `or`.
+        if word.load(Relaxed) & bit == 0 {
+            word.fetch_or(bit, Relaxed);
+        }
     }
 }
 
@@ -834,7 +977,11 @@ fn listed(size: usize) -> &'static AtomicUsize {
 /// carved if the list is empty.
 fn take(class: usize) -> (usize, usize) {
     let size = class_size(class);
-    if let Some(p) = CENTRAL[class].lock().pop(size) {
+    // A class without a magazine whose bit in `LISTED` is clear has an
+    // empty list: its lock need not be taken to see that.
+    if (size <= MAGAZINE_MAX || LISTED[class / 64].load(Relaxed) & (1 << (class % 64)) != 0)
+        && let Some(p) = CENTRAL[class].lock().pop(size)
+    {
         return (p, class);
     }
     // Not under the class's lock: carving takes the pool's.
@@ -1160,7 +1307,8 @@ fn release(spans: &[usize]) {
     if spans.is_empty() {
         return;
     }
-    let leaving: std::collections::HashSet<usize> = spans.iter().copied().collect();
+    let mut leaving = spans.to_vec();
+    leaving.sort_unstable();
     // Under the pool's lock, which keeps `consolidate` out of the lists.
     let mut pages = PAGES.lock();
     let chunks: Vec<(usize, usize)> = spans.iter().flat_map(|&s| chunks_in(s)).collect();
@@ -1168,7 +1316,7 @@ fn release(spans: &[usize]) {
         CENTRAL[class]
             .lock()
             .parked
-            .retain(|&p| !leaving.contains(&span_of(p)));
+            .retain(|&p| leaving.binary_search(&span_of(p)).is_err());
     }
     for &s in spans {
         span(s).free.store(0, Relaxed);
@@ -1237,12 +1385,11 @@ pub(crate) fn with_evacuating<R>(f: impl FnOnce(&[usize]) -> R) -> R {
     let ev = EVACUATIONS.lock();
     let mut chunks = Vec::new();
     for &(s, _) in &ev.spans {
-        chunks.extend(
-            chunks_in(s)
-                .into_iter()
-                .map(|(p, _)| p)
-                .filter(|&p| in_use(p)),
-        );
+        each_chunk_in(s, |p| {
+            if in_use(p) {
+                chunks.push(p);
+            }
+        });
     }
     f(&chunks)
 }
@@ -1486,6 +1633,15 @@ mod tests {
         free(p, c);
     }
 
+    impl Pages {
+        /// The length of the free extent that starts at `a`, if there is
+        /// one.
+        fn len_at(&self, a: usize) -> Option<usize> {
+            let (&end, &len) = self.by_addr.range(a + 1..).next()?;
+            (end - len == a).then_some(len)
+        }
+    }
+
     /// A pool of its own over one unit that nothing else uses: taken
     /// from the slab's, where it was not resident, so not in its pool.
     fn private_page() -> (Pages, usize) {
@@ -1501,8 +1657,8 @@ mod tests {
 
     /// Undo [`private_page`]: every chunk carved from it must be back.
     fn give_back(mut pages: Pages, huge: usize) {
-        assert_eq!(pages.by_addr.get(&huge), Some(&unit()), "all merged again");
-        assert!(pages.by_len.contains(&(unit(), huge)));
+        assert_eq!(pages.len_at(huge), Some(unit()), "all merged again");
+        assert!(pages.by_len.contains(unit(), huge));
         pages.by_addr.clear();
         POOL.fetch_sub(unit(), Relaxed);
         PAGES.lock().cold.insert(huge);
@@ -1515,13 +1671,13 @@ mod tests {
         let mut out = Vec::new();
         pages.carve(class_of(64).unwrap(), 8, &mut out);
         assert_eq!(out, (0..8).map(|i| huge + i * 64).collect::<Vec<_>>());
-        assert_eq!(pages.by_addr.get(&(huge + 512)), Some(&(unit() - 512)));
+        assert_eq!(pages.len_at(huge + 512), Some(unit() - 512));
         pages.uncarve(out[1], 64);
         pages.uncarve(out[3], 64);
-        assert_eq!(pages.by_addr.get(&out[1]), Some(&64));
+        assert_eq!(pages.len_at(out[1]), Some(64));
         pages.uncarve(out[2], 64);
-        assert_eq!(pages.by_addr.get(&out[1]), Some(&192), "three merge");
-        assert!(pages.by_len.contains(&(192, out[1])));
+        assert_eq!(pages.len_at(out[1]), Some(192), "three merge");
+        assert!(pages.by_len.contains(192, out[1]));
         for i in [0, 4, 5, 6, 7] {
             pages.uncarve(out[i], 64);
         }
@@ -1578,7 +1734,7 @@ mod tests {
         // Too long to take whole: the rest stays free.
         let (d, cd) = pages.carve_large(3008);
         assert_eq!((d, class_size(cd)), (a, 3008));
-        assert_eq!(pages.by_addr.get(&(a + 3008)), Some(&1088));
+        assert_eq!(pages.len_at(a + 3008), Some(1088));
         // Small classes take their own size and nothing over.
         assert_eq!(slack(MAGAZINE_MAX), 0);
         pages.uncarve(d, 3008);
