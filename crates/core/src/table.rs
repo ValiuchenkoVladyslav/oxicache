@@ -679,7 +679,10 @@ impl Index {
         }
         let tag = tag_of(hash);
         let want = word(tag, p as *const std::ffi::c_void);
-        for t in [Some(self.load(guard)), self.load_old(guard)].into_iter().flatten() {
+        for t in [Some(self.load(guard)), self.load_old(guard)]
+            .into_iter()
+            .flatten()
+        {
             let b1 = t.home(hash);
             for b in [b1, t.alt(b1, tag)] {
                 let bucket = t.bucket(b);
@@ -1382,14 +1385,34 @@ mod tests {
         // Replace.
         let r = idx.insert(&mut w, h(old[0].as_bytes()), e(&old[0], "new"), &g);
         retire(r.replaced().expect("replaced in place"), &g);
-        assert_eq!(idx.get(h(old[0].as_bytes()), old[0].as_bytes(), &g).unwrap().value(), b"new");
+        assert_eq!(
+            idx.get(h(old[0].as_bytes()), old[0].as_bytes(), &g)
+                .unwrap()
+                .value(),
+            b"new"
+        );
         // Remove.
-        retire(idx.remove(&mut w, h(old[1].as_bytes()), old[1].as_bytes(), &g).unwrap(), &g);
-        assert!(idx.get(h(old[1].as_bytes()), old[1].as_bytes(), &g).is_none());
+        retire(
+            idx.remove(&mut w, h(old[1].as_bytes()), old[1].as_bytes(), &g)
+                .unwrap(),
+            &g,
+        );
+        assert!(
+            idx.get(h(old[1].as_bytes()), old[1].as_bytes(), &g)
+                .is_none()
+        );
         // Find by address, then evict with a ghost.
-        let e2 = Entry::clone(&idx.get(h(old[2].as_bytes()), old[2].as_bytes(), &g).unwrap());
-        assert!(idx.find_ptr(&mut w, e2.hash(), e2.as_ptr() as usize, &g).is_some());
-        let gone = idx.remove_if_same(&mut w, e2.hash(), &e2, Some(1), &g).unwrap();
+        let e2 = Entry::clone(
+            &idx.get(h(old[2].as_bytes()), old[2].as_bytes(), &g)
+                .unwrap(),
+        );
+        assert!(
+            idx.find_ptr(&mut w, e2.hash(), e2.as_ptr() as usize, &g)
+                .is_some()
+        );
+        let gone = idx
+            .remove_if_same(&mut w, e2.hash(), &e2, Some(1), &g)
+            .unwrap();
         retire(gone, &g);
         assert_eq!(idx.len(), len - 2);
         assert_eq!(idx.ghosts(), count_ghosts(&idx, &g));
@@ -1401,7 +1424,10 @@ mod tests {
         }
         assert_eq!(idx.ghosts(), count_ghosts(&idx, &g));
         for k in keys.iter().filter(|k| **k != old[1] && **k != old[2]) {
-            assert!(idx.get(h(k.as_bytes()), k.as_bytes(), &g).is_some(), "{k} lost");
+            assert!(
+                idx.get(h(k.as_bytes()), k.as_bytes(), &g).is_some(),
+                "{k} lost"
+            );
         }
         drop(e2);
         g.flush();
