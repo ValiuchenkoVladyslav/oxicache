@@ -179,8 +179,9 @@ impl std::ops::AddAssign for Retired {
 
 /// Allocation header of an entry. The key bytes follow it, then the value
 /// bytes, all in one slab chunk: no fixed-size key slot, no second
-/// allocation for long keys. 32 bytes, so in a 32-aligned chunk it never
-/// straddles a cache line.
+/// allocation for long keys. 32 bytes: within one cache line in a chunk
+/// that starts on a 32-byte boundary, across two in one that starts 16
+/// bytes before a line's end.
 #[repr(C)]
 struct Header {
     rc: AtomicU32,
@@ -493,7 +494,7 @@ impl Entry {
             u32::try_from(len).expect("value length fits u32"),
         );
         let size = HEADER + key.len() + len;
-        // The slab serves every size it covers, 32-byte aligned; entries
+        // The slab serves every size it covers, 16-byte aligned; entries
         // beyond it get pages of their own.
         let (p, class, resident) = match slab::alloc(size) {
             Some((p, class)) => (p.cast::<Header>(), class, size),
