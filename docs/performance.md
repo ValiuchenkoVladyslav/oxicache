@@ -3185,8 +3185,29 @@ of the full traces accepts a connection from here and then sends nothing). Miss 
 | 45 | 8 MiB | 0.8526 / 0.6796 | 0.8554 / 0.6858 | 0.8537 / 0.6821 | 41.7k / 34.6k / 40.1k | 15 / 13 / 12 |
 | 45 | 32 MiB | 0.8324 / 0.6361 | 0.8338 / 0.6393 | 0.8326 / 0.6366 | 165k / 150k / 162k | 37 / 35 / 36 |
 
-Between rounds 36 and 37 on every row, at round 37's memory. memcached was not run on the
-samples; round 32 has it on the full traces.
+Between rounds 36 and 37 on every row, at round 37's memory.
+
+The same samples against memcached 1.6.24 (`TW_SOURCE=sample twitter.sh run`, both given the
+same limit, side by side; a separate run, so oxicache's figures differ from the table above by
+its run-to-run spread). Miss / byte miss, items held, and resident memory at its peak, sampled
+ten times a second:
+
+| cluster | limit | oxicache | memcached | items, oxicache / memcached | peak RSS MiB, oxicache / memcached |
+|---|---|---|---|---|---|
+| 44 | 2 MiB | **0.3263 / 0.3212** | 0.3487 / 0.3488 | 13.5k / 19.7k | 7 / 7 |
+| 44 | 8 MiB | **0.2256 / 0.2178** | 0.2297 / 0.2225 | 65.9k / 72.1k | 12 / 13 |
+| 52 | 8 MiB | **0.3549** / 0.2880 | 0.3684 / **0.2728** | 23.8k / 31.7k | 13 / 24 |
+| 52 | 32 MiB | **0.2709 / 0.2160** | 0.2903 / 0.2309 | 108k / 80.0k | 38 / 37 |
+| 24 | 16 MiB | **0.1551 / 0.1601** | 0.2681 / 0.2842 | 20.9k / 18.0k | 21 / 26 |
+| 24 | 64 MiB | **0.0939 / 0.0960** | 0.1016 / 0.1047 | 83.8k / 69.3k | 69 / 71 |
+| 29 | 32 MiB | **0.4568 / 0.3242** | 0.4899 / 0.3733 | 41.0k / 36.2k | 37 / 41 |
+| 29 | 128 MiB | **0.3877 / 0.2192** | 0.3931 / 0.2269 | 170k / 158k | 135 / 136 |
+| 45 | 8 MiB | **0.8535 / 0.6817** | 0.8814 / 0.7430 | 39.1k / 23.1k | 13 / 17 |
+| 45 | 32 MiB | **0.8326 / 0.6366** | 0.8388 / 0.6497 | 164k / 135k | 37 / 40 |
+
+Fewer misses than memcached on all ten rows and fewer byte misses on nine, at a peak that is
+memcached's or lower on nine (1 MiB over on cluster 52 at 32 MiB). memcached holds more than its
+limit at the small sizes, a page per slab class: 24 MiB for `-m 8` on cluster 52.
 
 ### The synthetic traces
 
@@ -3199,6 +3220,18 @@ samples; round 32 has it on the full traces.
 | round 38 | 0.1986 | 0.5965 | 0.5507 | 0.2460 | 0.5506 | 0.4795 | 0.7554 | 0.4190 | 0.5648 | 0.4489 |
 
 Round 38 holds 96.3k items in 30 MiB resident, round 36 100k in 32 MiB, round 37 94.2k in 30 MiB.
+
+`run.sh` itself, with memcached (`-m 29`) and the exact LRU of 100k items beside this build:
+
+| workload | zipf | onehit | scan | shift | loop | decay | lfu | queue | turn | busy |
+|---|---|---|---|---|---|---|---|---|---|---|
+| oxicache | **0.1985** | **0.5958** | **0.5507** | **0.2460** | **0.5506** | 0.4791 | **0.7556** | **0.4188** | 0.5668 | **0.4479** |
+| memcached | 0.2226 | 0.6468 | 0.5689 | 0.3132 | 0.5760 | 0.4922 | 0.8092 | 0.4337 | 0.6116 | 0.4745 |
+| exact LRU | 0.2338 | 0.6634 | 0.6062 | 0.2504 | 0.6062 | **0.4573** | 0.8275 | 0.4427 | **0.5499** | 0.4608 |
+
+Fewer misses than memcached on all ten, by 3 to 21 %, with 30 to 31 MiB resident at the peak
+against memcached's 35. The exact LRU, which holds 100k items to oxicache's 96k here, is ahead
+on `decay` and `turn`, as before.
 
 ### At the CPU ceiling
 
