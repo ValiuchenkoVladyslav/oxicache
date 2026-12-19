@@ -653,6 +653,7 @@ mod tests {
         let held = |w: &mut FrameWriter, n: usize| {
             let b = Box::new(vec![7u8; n]);
             let data: &[u8] = &b;
+            // SAFETY: the box's bytes, which live until `release` frees it.
             let data = unsafe { std::slice::from_raw_parts(data.as_ptr(), n) };
             let owner = Box::into_raw(b) as *const ();
             // SAFETY: the box lives until `release` frees it.
