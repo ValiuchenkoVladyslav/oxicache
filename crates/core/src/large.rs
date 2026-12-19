@@ -9,9 +9,11 @@
 //! measured and taken off the capacity.
 //!
 //! The cost is a page fault per page of a new entry, on memory the kernel
-//! has to zero: the pages are asked for in one call before the value is
-//! copied in (`MADV_POPULATE_WRITE`), which is cheaper than faulting them
-//! one at a time.
+//! has to zero: the pages are asked for in one call before they are
+//! written (`MADV_POPULATE_WRITE`), which is cheaper than faulting them one
+//! at a time. Only pages about to be written: an entry whose value arrives
+//! a part at a time is [`reserve`]d and [`commit`]ted as it fills, so that
+//! a value announced and never sent holds addresses and no memory.
 
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -214,7 +216,9 @@ mod imp {
         }
     }
 
-    pub fn alloc(len: usize) -> *mut u8 {
+    /// `len` bytes of address space, and whether their pages are resident
+    /// already (a warm range) rather than still to be asked for.
+    pub fn alloc(len: usize) -> (*mut u8, bool) {
         let mut arena = ARENA.lock();
         // Pages that are resident already, if a warm range has enough.
         if let Some((at, rest)) = arena.warm.take(len) {
@@ -229,7 +233,7 @@ mod imp {
                 None => {}
             }
             WARM.fetch_sub(gone, Relaxed);
-            return at as *mut u8;
+            return (at as *mut u8, true);
         }
         let at = loop {
             match arena.cold.take(len) {
@@ -242,21 +246,25 @@ mod imp {
                 None => arena.grow(len),
             }
         };
-        drop(arena);
-        // All the pages at once, zeroed, rather than a fault for each as
-        // the value is copied in. Before Linux 5.14 this fails and they
-        // fault in one by one.
-        // SAFETY: the range is ours and usable.
+        (at as *mut u8, false)
+    }
+
+    /// Have the kernel map the pages of `len` bytes at `at`, zeroed, in one
+    /// call rather than a fault for each as they are written. Before Linux
+    /// 5.14 this fails and they fault in one by one.
+    pub fn populate(at: *mut u8, len: usize) {
+        // SAFETY: the range is the caller's and usable.
         unsafe {
-            libc::madvise(at as *mut libc::c_void, len, libc::MADV_POPULATE_WRITE);
+            libc::madvise(at.cast(), len, libc::MADV_POPULATE_WRITE);
         }
-        at as *mut u8
     }
 
     /// # Safety
     /// `p` and `len` must come from one [`alloc`], used no more.
-    pub unsafe fn free(p: *mut u8, len: usize) {
-        if WARM.load(Relaxed) + len <= WARM_LIMIT.load(Relaxed) {
+    /// `resident` says that all its pages are: only then may they be kept
+    /// for the next entry.
+    pub unsafe fn free(p: *mut u8, len: usize, resident: bool) {
+        if resident && WARM.load(Relaxed) + len <= WARM_LIMIT.load(Relaxed) {
             WARM.fetch_add(len, Relaxed);
             ARENA.lock().warm.insert(p as usize, len);
         } else {
@@ -287,18 +295,20 @@ mod imp {
         std::alloc::Layout::from_size_align(len, 64).expect("entry size overflow")
     }
 
-    pub fn alloc(len: usize) -> *mut u8 {
+    pub fn alloc(len: usize) -> (*mut u8, bool) {
         // SAFETY: `len` is not zero.
         let p = unsafe { std::alloc::alloc(layout(len)) };
         if p.is_null() {
             std::alloc::handle_alloc_error(layout(len));
         }
-        p
+        (p, true)
     }
+
+    pub fn populate(_at: *mut u8, _len: usize) {}
 
     /// # Safety
     /// `p` and `len` must come from one [`alloc`], used no more.
-    pub unsafe fn free(p: *mut u8, len: usize) {
+    pub unsafe fn free(p: *mut u8, len: usize, _resident: bool) {
         // SAFETY: the caller's contract.
         unsafe { std::alloc::dealloc(p, layout(len)) }
     }
@@ -306,24 +316,69 @@ mod imp {
     pub fn trim(_limit: usize) {}
 }
 
-/// Memory for an entry of `size` bytes, aligned to 64 at least.
-pub fn alloc(size: usize) -> NonNull<u8> {
+/// Address space for an entry of `size` bytes, aligned to 64 at least,
+/// and how many of its bytes, from its start, are resident and counted
+/// ([`in_use`]): all of them (rounded up to pages) if pages kept from an
+/// earlier entry serve it, none otherwise. The rest becomes so through
+/// [`commit`], before it is written.
+///
+/// An entry whose value is still to arrive is reserved, not allocated: a
+/// value that was announced and never sent then costs addresses, not
+/// memory.
+pub fn reserve(size: usize) -> (NonNull<u8>, usize) {
     let len = round(size);
-    IN_USE.fetch_add(len, Relaxed);
+    let (p, resident) = imp::alloc(len);
+    let done = if resident { len } else { 0 };
+    IN_USE.fetch_add(done, Relaxed);
     // SAFETY: `imp::alloc` returns usable memory or aborts.
-    unsafe { NonNull::new_unchecked(imp::alloc(len)) }
+    (unsafe { NonNull::new_unchecked(p) }, done)
 }
 
-/// Return memory from [`alloc`].
+/// Make the first `upto` bytes of a [`reserve`]d entry of `size` bytes
+/// resident, of which `done` are: the pages in between are asked for in
+/// one call and counted. Returns the new `done`.
+pub fn commit(p: NonNull<u8>, size: usize, done: usize, upto: usize) -> usize {
+    let to = round(upto.min(size));
+    if to <= done {
+        return done;
+    }
+    // SAFETY: `done..to` lies within the entry's pages.
+    imp::populate(unsafe { p.as_ptr().add(done) }, to - done);
+    IN_USE.fetch_add(to - done, Relaxed);
+    to
+}
+
+/// Memory for an entry of `size` bytes, aligned to 64 at least, all of it
+/// resident.
+#[cfg(test)]
+pub fn alloc(size: usize) -> NonNull<u8> {
+    let (p, done) = reserve(size);
+    commit(p, size, done, size);
+    p
+}
+
+/// Return memory from [`alloc`], or from [`reserve`] once all of it is
+/// [`commit`]ted.
 ///
 /// # Safety
-/// `p` must come from [`alloc`] with this `size`, and nothing may use the
-/// memory afterwards.
+/// `p` must come from [`alloc`] or [`reserve`] with this `size`, and nothing
+/// may use the memory afterwards.
 pub unsafe fn free(p: NonNull<u8>, size: usize) {
     let len = round(size);
     IN_USE.fetch_sub(len, Relaxed);
     // SAFETY: the caller's contract.
-    unsafe { imp::free(p.as_ptr(), len) }
+    unsafe { imp::free(p.as_ptr(), len, true) }
+}
+
+/// Return memory from [`reserve`] of which only `done` bytes were
+/// [`commit`]ted.
+///
+/// # Safety
+/// As for [`free`].
+pub unsafe fn free_reserved(p: NonNull<u8>, size: usize, done: usize) {
+    IN_USE.fetch_sub(done, Relaxed);
+    // SAFETY: the caller's contract.
+    unsafe { imp::free(p.as_ptr(), round(size), done == round(size)) }
 }
 
 #[cfg(test)]

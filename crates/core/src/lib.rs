@@ -929,6 +929,82 @@ mod tests {
         moved
     }
 
+    /// A large value that is announced and never sent holds addresses, not
+    /// memory; its pages come as its bytes do, and it reads back whole.
+    #[test]
+    fn a_value_announced_and_not_sent_takes_no_memory() {
+        let c = Cache::for_tests(4 << 30, 1);
+        let before = large::in_use();
+        let stalled: Vec<Vacant> = (0..8u32)
+            .map(|i| c.vacant(&i.to_be_bytes(), 256 << 20, 0).unwrap())
+            .collect();
+        // 2 GiB announced. Other tests' large entries come and go meanwhile,
+        // a few MiB of them.
+        assert!(large::in_use() < before + (64 << 20), "{}", large::in_use());
+        drop(stalled);
+
+        let value: Vec<u8> = (0..300_000u32).map(|i| (i * 7 + i / 251) as u8).collect();
+        let mut v = c.vacant(b"parts", value.len(), 0).unwrap();
+        v.extend(&value[..10]);
+        while v.remaining() > 0 {
+            let at = value.len() - v.remaining();
+            let n = v.remaining().min(70_001);
+            // SAFETY: `n` bytes of the value are written where it says.
+            unsafe {
+                std::ptr::copy_nonoverlapping(value[at..].as_ptr(), v.spare_ptr(), n);
+                v.added(n);
+            }
+        }
+        c.insert(v);
+        assert_eq!(c.get(b"parts").unwrap().value(), &value[..]);
+        let half = c.vacant(b"half", value.len(), 0).unwrap();
+        drop(half);
+        assert!(c.get(b"half").is_none());
+    }
+
+    /// A handle kept on one entry in every unit keeps no unit resident once
+    /// the cache has emptied: units that cannot be emptied give their free
+    /// pages back.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[test]
+    fn held_entries_do_not_keep_empty_units_resident() {
+        let c = Cache::for_tests(256 << 20, 4);
+        let value = vec![1u8; 3000];
+        let n = 70_000u32;
+        for i in 0..n {
+            c.set(&i.to_be_bytes(), &value).unwrap();
+        }
+        let held: Vec<Entry> = (0..n)
+            .step_by(500)
+            .filter_map(|i| c.get(&i.to_be_bytes()))
+            .collect();
+        let full = slab::usage().mapped;
+        for i in 0..n {
+            assert!(c.del(&i.to_be_bytes()));
+        }
+        // Other tests use the slab too: what matters is that most of this
+        // cache's 200 MiB goes although every unit of it has a held entry.
+        // Deleted entries are freed once other tests' threads let the epoch
+        // move on, as in `thin_out_and_compact`.
+        let mut low = full;
+        for _ in 0..3_000 {
+            c.rebalance();
+            c.relocate();
+            epoch::pin().flush();
+            slab::flush_thread_cache();
+            c.settle();
+            low = low.min(slab::usage().mapped);
+            if low + (100 << 20) < full {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(low + (100 << 20) < full, "{full} -> {low}");
+        for e in &held {
+            assert_eq!(e.value(), &value[..], "held entries stay readable");
+        }
+    }
+
     /// Values of ~45 KiB, whose chunks go back to the slab's pool when
     /// freed: the pool then holds far more than chunks take from it, and
     /// the emptiest of the slab's units are evacuated.

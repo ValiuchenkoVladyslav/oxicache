@@ -3298,6 +3298,36 @@ times less pipelined, as in round 31.
 More items in less memory on five rows; at 500 B, 3 % fewer items in 16 MiB less (the fill
 arrives in 16-key batches from pipelining connections, and the budget makes room for them).
 
+### Attacked
+
+The design was then attacked for memory that grows or sits idle. What worked, and what was done:
+
+- **Values announced and never sent.** 40 connections each sent a SET header for a 60 MiB value
+  and nothing else, 13 bytes apiece: 2,403 MiB resident on a 1 GiB server, until they closed.
+  The pages of a value over 64 KiB were asked for when its length arrived (the one-call populate
+  above). Now an entry whose value is still to arrive is reserved, and its pages are asked for
+  64 KiB ahead of what has been received and counted as they come: the same attack leaves the
+  server at 6 MiB. Throughput on 256 KiB SETs is unchanged (33.6-33.8k against 33.9-34.0k).
+- **A handle kept on one entry per unit.** 134 handles on 3 KiB entries, 402 KiB in all, and
+  everything deleted: 232 MiB stayed resident for an empty cache, since a unit goes back whole
+  or not at all and free pages inside one went back only over the limit. Now, once the pool has
+  been over what units are emptied for through an emptying given up and tried again (16 s), the
+  free pages go back as they are: 3 MiB resident, the handles still readable.
+- **A reader that keeps its epoch pin**, not fixed and older than this round: nothing evicted
+  meanwhile can be freed, so 1 GiB written under a held pin made 1,064 MiB resident on a 64 MiB
+  cache, back to 32 MiB when the pin went. The server's workers pin for one batch; an embedder
+  that holds a guard, or a thread stopped while pinned, has no bound.
+
+What held: 20 clients pipelining 40 GETs of 4 MiB values and reading nothing (164 MiB before,
+172 after every key was overwritten under them); 5 and 10 % of one small size deleted evenly
+with the rest kept hot and only another size written (free chunks back to 1-4 MiB of 240);
+every other 3 KiB entry deleted and 6 KiB ones written, which fit no hole (256 MiB at the peak
+of a 256 MiB cache, 60 MiB moved); and 40 s of four threads writing, deleting and checking
+every byte of values from 30 B to 360 KiB while entries moved (111k values read, none wrong).
+
+Repeated runs of the 1 GiB Wikimedia row since give peaks of 1,040 to 1,048 MiB against
+memcached's 1,039: the table above has the low end of that spread.
+
 ### What is not covered
 
 - The full Twitter traces (unreachable, above), and no machine but this 4-vCPU VM: the numbers

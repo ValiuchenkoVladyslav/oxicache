@@ -426,7 +426,7 @@ fn over_limit() -> Option<usize> {
 #[cold]
 fn relieve_now(over: usize) {
     #[cfg(all(target_os = "linux", not(miri)))]
-    PAGES.lock().shed(over);
+    PAGES.lock().shed(over, false);
     #[cfg(not(all(target_os = "linux", not(miri))))]
     let _ = over;
 }
@@ -607,23 +607,36 @@ impl Pages {
     /// carved. For when the process is over what it may hold and cannot
     /// wait for units to be emptied: it splits huge pages, which a unit
     /// given back whole does not. Returns the bytes given back.
-    fn shed(&mut self, want: usize) -> usize {
+    ///
+    /// With `any`, the extents nothing can be carved from are taken too
+    /// (those of spans being evacuated and of units being emptied), in
+    /// address order: for memory that has stayed free because its unit
+    /// cannot be emptied.
+    fn shed(&mut self, want: usize, any: bool) -> usize {
         let page = super::large::page();
         let least = SHED_PAGES * page;
         let mut gone = 0;
         let mut picked = Vec::new();
-        for (len, a) in self.by_len.iter_rev() {
-            if gone >= want || len < 2 * least {
-                break;
-            }
-            if self.shed.contains_key(&a) {
-                continue;
-            }
+        let mut pick = |a: usize, len: usize, shed: &BTreeMap<usize, usize>| {
             let from = a.next_multiple_of(page);
             let to = (a + len) & !(page - 1);
-            if to > from && to - from >= least {
+            if !shed.contains_key(&a) && to > from && to - from >= least {
                 picked.push((a, from, to - from));
                 gone += to - from;
+            }
+            gone < want
+        };
+        if any {
+            for (&end, &len) in &self.by_addr {
+                if !pick(end - len, len, &self.shed) {
+                    break;
+                }
+            }
+        } else {
+            for (len, a) in self.by_len.iter_rev() {
+                if len < 2 * least || !pick(a, len, &self.shed) {
+                    break;
+                }
             }
         }
         for (a, from, n) in picked {
@@ -770,7 +783,7 @@ impl Pages {
         if let Some(over) = over_limit() {
             // Not the unit just made resident: it is about to be used.
             self.by_len.remove(unit(), at);
-            self.shed(over);
+            self.shed(over, false);
             self.by_len.insert(unit(), at);
         }
     }
@@ -1239,6 +1252,10 @@ pub fn usage() -> Usage {
 /// (its last chunks are cached by an idle thread, or belong to entries the
 /// caller cannot move).
 const EVAC_TICKS: u64 = 16;
+/// Ticks the pool may stay over what units are emptied for before its
+/// free pages are given back without waiting for that: long enough for an
+/// emptying to have been given up (twice [`EVAC_TICKS`]) and tried again.
+const STUCK_TICKS: u64 = 4 * EVAC_TICKS;
 /// Bytes of live chunks one [`maintain`] sets moving, at most.
 const MOVE_PER_TICK: usize = 16 << 20;
 /// Free chunks in the classes' lists are left alone up to this share of
@@ -1255,11 +1272,15 @@ const MIN_GAIN: usize = 8;
 struct Evacuations {
     spans: Vec<(usize, u64)>,
     tick: u64,
+    /// The tick since which the pool has held more than units are emptied
+    /// for, or 0.
+    pool_over_since: u64,
 }
 
 static EVACUATIONS: Mutex<Evacuations> = Mutex::new(Evacuations {
     spans: Vec::new(),
     tick: 0,
+    pool_over_since: 0,
 });
 
 /// Start evacuating `spans`: nothing more is carved in them, and their
@@ -1479,6 +1500,20 @@ pub fn maintain(pressure: bool) {
         pages.consolidate();
     }
     pages.cool();
+    // Emptying units is what brings the pool down. Where that has been
+    // tried for long enough to have been given up and started again (an
+    // entry somebody holds cannot be moved, and one is enough to keep a
+    // unit), the free pages go back as they are: otherwise a cache that
+    // has shrunk keeps every unit such an entry is in, resident and empty.
+    let allowed = unit() + MAPPED.load(Relaxed) / 128;
+    if pool() <= allowed {
+        ev.pool_over_since = 0;
+    } else if ev.pool_over_since == 0 {
+        ev.pool_over_since = tick;
+    } else if tick - ev.pool_over_since > STUCK_TICKS {
+        #[cfg(all(target_os = "linux", not(miri)))]
+        pages.shed(pool() - allowed, true);
+    }
     let drained = pages.drain(tick, MOVE_PER_TICK.saturating_sub(moving));
     drop(pages);
     let drained: Vec<usize> = drained
@@ -1696,13 +1731,13 @@ mod tests {
         let (c, _) = pages.carve_large(4096);
         // A 32 KiB hole between two chunks, and the rest of the unit.
         pages.uncarve(b, 32 << 10);
-        let gone = pages.shed(usize::MAX);
+        let gone = pages.shed(usize::MAX, false);
         assert!(
             gone >= (32 << 10) - 2 * super::super::large::page(),
             "{gone}"
         );
         assert_eq!(pages.shed.values().sum::<usize>(), gone);
-        assert_eq!(pages.shed(usize::MAX), 0, "not twice");
+        assert_eq!(pages.shed(usize::MAX, true), 0, "not twice");
         // Carved again, the hole's pages are the process's again.
         let (d, _) = pages.carve_large(32 << 10);
         assert_eq!(d, b);

@@ -318,17 +318,48 @@ const LARGE_CLASS: u16 = u16::MAX;
 /// never has to be held whole somewhere else first and then copied.
 /// Dropped unfilled, it is freed.
 pub struct Vacant {
-    entry: Entry,
+    entry: std::mem::ManuallyDrop<Entry>,
     filled: usize,
+    /// For an entry on pages of its own: how many of its bytes, from the
+    /// header on, are resident (see [`large::commit`]). Its pages are asked
+    /// for as the value arrives, not when it is announced: a client that
+    /// names a length and sends nothing must not cost that much memory.
+    resident: usize,
     pub(super) ttl_ms: u64,
 }
 
+/// Bytes of a [`Vacant`]'s value whose pages are asked for ahead of the
+/// writer, at most: about one receive.
+const VACANT_AHEAD: usize = 64 << 10;
+
 impl Vacant {
     pub(super) fn new(key: &[u8], len: usize, hash: u64, ttl_ms: u64) -> Self {
+        let (entry, resident) = Entry::alloc(key, len, hash, 0, true);
         Self {
-            entry: Entry::alloc(key, len, hash, 0),
+            entry: std::mem::ManuallyDrop::new(entry),
             filled: 0,
+            resident,
             ttl_ms,
+        }
+    }
+
+    /// The entry's whole size, for one on pages of its own.
+    fn size(&self) -> usize {
+        let h = self.entry.header();
+        HEADER + h.klen as usize + h.len as usize
+    }
+
+    /// Have the pages of the value's first `upto` bytes resident.
+    #[inline]
+    fn commit(&mut self, upto: usize) {
+        if self.entry.class() == LARGE_CLASS {
+            let before = HEADER + self.entry.header().klen as usize;
+            self.resident = large::commit(
+                self.entry.0.cast(),
+                self.size(),
+                self.resident,
+                before + upto,
+            );
         }
     }
 
@@ -348,9 +379,10 @@ impl Vacant {
     /// If that is more than [`remaining`](Self::remaining).
     pub fn extend(&mut self, data: &[u8]) {
         assert!(data.len() <= self.remaining(), "more than the value");
+        self.commit(self.filled + data.len());
         // SAFETY: `remaining` bytes from `spare_ptr` are the value's, and
         // only this handle can reach them.
-        unsafe { copy_value(self.spare_ptr(), data) };
+        unsafe { copy_value(self.entry.value_ptr().add(self.filled), data) };
         self.filled += data.len();
     }
 
@@ -358,6 +390,8 @@ impl Vacant {
     /// [`remaining`](Self::remaining) bytes; it does not move until the
     /// `Vacant` is dropped or inserted.
     pub fn spare_ptr(&mut self) -> *mut u8 {
+        // The pages the next receive is likely to fill, in one call.
+        self.commit(self.filled + self.remaining().min(VACANT_AHEAD));
         // SAFETY: `filled` is at most the value's length.
         unsafe { self.entry.value_ptr().add(self.filled) }
     }
@@ -371,6 +405,8 @@ impl Vacant {
     pub unsafe fn added(&mut self, n: usize) {
         debug_assert!(n <= self.remaining());
         self.filled += n;
+        // Counted, if the writer went past what was asked for ahead.
+        self.commit(self.filled);
     }
 
     /// The entry, with `deadline` (0 for none).
@@ -378,15 +414,35 @@ impl Vacant {
     /// # Panics
     ///
     /// If the value is not all written.
-    pub(super) fn finish(self, deadline: u64) -> Entry {
+    pub(super) fn finish(mut self, deadline: u64) -> Entry {
         assert_eq!(self.remaining(), 0, "the value is not all written");
         debug_assert!(deadline <= MAX_DEADLINE);
+        // All of it is resident and counted, as an entry's is (a value of
+        // no bytes was never written to).
+        self.commit(self.filled);
         // Not published yet: this is the only handle.
         self.entry
             .header()
             .when
             .store(deadline << SLOT_BITS, Relaxed);
-        self.entry
+        // SAFETY: `self` is forgotten next, so the entry is taken once.
+        let entry = unsafe { std::mem::ManuallyDrop::take(&mut self.entry) };
+        std::mem::forget(self);
+        entry
+    }
+}
+
+impl Drop for Vacant {
+    fn drop(&mut self) {
+        if self.entry.class() == LARGE_CLASS {
+            // Not every page of it may be resident, which `Entry`'s drop
+            // takes for granted.
+            // SAFETY: the only handle to the entry, which is used no more.
+            unsafe { large::free_reserved(self.entry.0.cast(), self.size(), self.resident) };
+        } else {
+            // SAFETY: dropped once, here.
+            unsafe { std::mem::ManuallyDrop::drop(&mut self.entry) };
+        }
     }
 }
 
@@ -418,7 +474,7 @@ impl Entry {
     /// `deadline` is a [`clock`](super::clock) reading up to
     /// [`MAX_DEADLINE`], or 0 for none.
     pub(super) fn new(key: &[u8], value: &[u8], hash: u64, deadline: u64) -> Self {
-        let e = Self::alloc(key, value.len(), hash, deadline);
+        let (e, _) = Self::alloc(key, value.len(), hash, deadline, false);
         // SAFETY: `alloc` left room for exactly `value.len()` bytes there.
         unsafe { copy_value(e.value_ptr(), value) };
         e
@@ -426,7 +482,11 @@ impl Entry {
 
     /// An entry whose value, `len` bytes, is not written yet: until it is,
     /// nothing may read it. See [`Vacant`].
-    fn alloc(key: &[u8], len: usize, hash: u64, deadline: u64) -> Self {
+    ///
+    /// With `lazy`, an entry on pages of its own has only the pages of its
+    /// header and key resident; the second value returned says how many
+    /// bytes that is, for [`large::commit`].
+    fn alloc(key: &[u8], len: usize, hash: u64, deadline: u64, lazy: bool) -> (Self, usize) {
         debug_assert!(deadline <= MAX_DEADLINE);
         let (klen, vlen) = (
             u32::try_from(key.len()).expect("key length fits u32"),
@@ -435,14 +495,18 @@ impl Entry {
         let size = HEADER + key.len() + len;
         // The slab serves every size it covers, 32-byte aligned; entries
         // beyond it get pages of their own.
-        let (p, class) = match slab::alloc(size) {
-            Some((p, class)) => (p.cast::<Header>(), class),
+        let (p, class, resident) = match slab::alloc(size) {
+            Some((p, class)) => (p.cast::<Header>(), class, size),
             None => {
-                let p = large::alloc(size).cast::<Header>();
+                let (p, done) = large::reserve(size);
+                // All of it for a value that is here; for one still to
+                // arrive, the header's and the key's pages.
+                let upto = if lazy { HEADER + key.len() } else { size };
+                let done = large::commit(p, size, done, upto);
                 // A large entry's pages are new memory: the slab gives up
                 // free pages if that takes the process over its limit.
                 slab::relieve();
-                (p, LARGE_CLASS)
+                (p.cast::<Header>(), LARGE_CLASS, done)
             }
         };
         // SAFETY: the chunk holds `size` bytes; the header is written
@@ -463,7 +527,7 @@ impl Entry {
             let data = p.as_ptr().cast::<u8>().add(HEADER);
             std::ptr::copy_nonoverlapping(key.as_ptr(), data, key.len());
             (*std::ptr::addr_of!((*h).rc)).store(1, Relaxed);
-            Self(p)
+            (Self(p), resident)
         }
     }
 
