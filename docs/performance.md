@@ -3441,10 +3441,10 @@ Through the server on one CPU, 1 KiB and 4 KiB GETs at 8 x 16 pipelined: within 
 
 ### Short TTLs: memcached's TEMP queue, not kept
 
-The replays dropped TTLs, since a replay runs far faster than the trace's time. With `TTL=1`
-the in-process engine now follows the trace's time (`Cache::advance`), writes keep the TTL the
-trace records, a fill takes its key's last written TTL, and the crawler runs on that clock
-(`Cache::crawl`, both behind `test-util`). Meta's `mc-1` records TTLs from 5 s to 2 days over
+The replays drop TTLs, since a replay runs far faster than the trace's time. For this test a
+temporary replay mode (not kept, as the rule it measured was not) moved the in-process engine's
+clock to each request's trace time (`Cache::advance`), gave writes the TTL the trace records and
+a fill its key's last written TTL, and stepped the crawler on that clock. Meta's `mc-1` records TTLs from 5 s to 2 days over
 its 54 minutes; at 256 MiB 118k of its entries expire beside 150k evicted. Miss ratios with
 TTLs honoured are those without them to within 0.0003.
 
