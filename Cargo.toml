@@ -23,6 +23,7 @@ rustls-pki-types = "1"
 clap = { version = "4", features = ["derive", "env"] }
 serde = "1"
 rmpv = { version = "1", features = ["with-serde"] }
+parking_lot = "0.13"
 
 [workspace.lints.clippy]
 # Every `unsafe` block and impl says why it is sound.
