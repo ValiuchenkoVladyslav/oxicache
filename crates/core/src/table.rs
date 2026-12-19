@@ -536,6 +536,13 @@ impl Index {
         (!p.is_null()).then(|| unsafe { &*p })
     }
 
+    /// The live table, then the outgrown one while a resize is moving its
+    /// entries.
+    #[inline]
+    fn tables<'g>(&self, guard: &'g Guard) -> impl Iterator<Item = &'g Table> {
+        std::iter::once(self.load(guard)).chain(self.load_old(guard))
+    }
+
     /// Prefetch both candidate buckets for `hash`, in both tables during a
     /// resize.
     #[inline]
@@ -695,10 +702,7 @@ impl Index {
         }
         let tag = tag_of(hash);
         let want = word(tag, p as *const std::ffi::c_void);
-        for t in [Some(self.load(guard)), self.load_old(guard)]
-            .into_iter()
-            .flatten()
-        {
+        for t in self.tables(guard) {
             let b1 = t.home(hash);
             for b in [b1, t.alt(b1, tag)] {
                 let bucket = t.bucket(b);
@@ -726,7 +730,7 @@ impl Index {
         if !self.migrate(buckets, guard) {
             self.rebuild(guard);
         }
-        self.load_old(guard).is_some()
+        self.migrating(guard)
     }
 
     /// Whether a resize is under way.
@@ -957,14 +961,7 @@ impl Index {
     /// fit the table it is moving them to, which colliding hashes can make.
     #[cold]
     fn rebuild(&self, guard: &Guard) {
-        let cur = self.r.table.load(Acquire);
-        let old = self.r.old.load(Acquire);
-        // SAFETY: valid under the guard; single writer.
-        let tables: Vec<&Table> = [cur, old]
-            .into_iter()
-            .filter(|p| !p.is_null())
-            .map(|p| unsafe { &*p })
-            .collect();
+        let tables: Vec<&Table> = self.tables(guard).collect();
         let mut n = tables[0].buckets.len() * 2;
         'retry: loop {
             let mut fresh = Table::new(n);
@@ -1339,7 +1336,7 @@ mod tests {
     /// Ghost words actually in the table, by the low bit of their note.
     fn count_ghosts(idx: &Index, g: &Guard) -> [usize; 2] {
         let mut n = [0; 2];
-        for t in [Some(idx.load(g)), idx.load_old(g)].into_iter().flatten() {
+        for t in idx.tables(g) {
             for b in t.buckets.iter() {
                 for s in &b.0 {
                     let w = s.load(Relaxed);
