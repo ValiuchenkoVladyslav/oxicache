@@ -11,7 +11,7 @@
 //!
 //! # Spans
 //!
-//! A class's chunks are carved from *spans* it owns: runs of 64 KiB units,
+//! A class's chunks are carved from *spans* it owns: runs of 16 KiB units,
 //! a power of two of them, sized per class so that a span holds at least 4
 //! chunks and wastes at most 1/16 of itself at its end where it can
 //! ([`span_order`]). Spans come from one reserved stretch of address
@@ -67,16 +67,16 @@ const _: () = assert!(
 const BATCH_BYTES: usize = 16 << 10;
 
 /// The pool's unit: spans are a power of two of these, aligned to their size.
-const UNIT_SHIFT: u32 = 16;
+const UNIT_SHIFT: u32 = 14;
 const UNIT: usize = 1 << UNIT_SHIFT;
 /// Regions are made usable this many units at a time (8 MiB), and are the
 /// largest buddy order.
-const REGION_ORDER: usize = 7;
+const REGION_ORDER: usize = 9;
 const REGION: usize = UNIT << REGION_ORDER;
 const HUGE: usize = 2 << 20;
 const _: () = assert!(REGION.is_multiple_of(HUGE));
 /// The largest span a class takes: 2 MiB.
-const MAX_SPAN_ORDER: usize = 5;
+const MAX_SPAN_ORDER: usize = 7;
 /// A span holds at least this many chunks. Few, so that a class holding
 /// a handful of entries holds little memory: every class in use has a
 /// span partly empty, and with 16 chunks the spans of 64 KiB chunks were
@@ -366,12 +366,12 @@ impl Pages {
 }
 
 /// Reserve address space for the slab: as much as the system lets us of
-/// 1 TiB, aligned to [`REGION`]. Only reserved: regions are made usable
+/// 512 GiB, aligned to [`REGION`]. Only reserved: regions are made usable
 /// as they are needed ([`commit`]), and only those count as committed.
 fn reserve() -> (usize, usize) {
     #[cfg(all(unix, not(miri)))]
     {
-        let mut len: usize = 1 << 40;
+        let mut len: usize = 1 << 39;
         loop {
             // SAFETY: a fresh inaccessible mapping; nothing refers to it.
             let p = unsafe {
@@ -689,6 +689,24 @@ pub fn alloc(size: usize) -> Option<(NonNull<u8>, u8)> {
     Some((unsafe { NonNull::new_unchecked(p as *mut u8) }, class as u8))
 }
 
+/// Give this thread's cached chunks back to their classes. A thread that
+/// frees chunks without allocating (the thread moving entries), or that
+/// went idle, would otherwise keep them for good, and a span with one of
+/// them cached can never be emptied.
+pub fn flush_thread_cache() {
+    let _ = MAG.try_with(|m| {
+        let mut m = m.borrow_mut();
+        for (class, v) in m.0.iter_mut().enumerate() {
+            if !v.is_empty() {
+                let mut c = CENTRAL[class].lock();
+                for p in v.drain(..) {
+                    c.push(p);
+                }
+            }
+        }
+    });
+}
+
 /// A chunk of `class` for an entry moving out of an evacuating span: off
 /// the class's list, so never in an evacuating span.
 pub(crate) fn alloc_moved(class: u8) -> NonNull<u8> {
@@ -830,7 +848,7 @@ pub fn maintain() {
             }
         }
         // Room the magazines turn over.
-        let slack = 2 * batch(class);
+        let slack = batch(class);
         if c.free.len() <= slack {
             continue;
         }
@@ -886,7 +904,7 @@ pub fn maintain() {
 
 impl Pages {
     /// Pick huge pages to drain when the free spans inside huge pages still
-    /// partly in use come to more than a little of what is resident: the
+    /// partly in use come to more than a huge page and 1/128 of what is resident: the
     /// least used first, while their used spans come to at most `budget`
     /// bytes. Returns those spans with their classes, for the caller to
     /// evacuate under their classes' locks. Drains that have not finished
@@ -927,7 +945,7 @@ impl Pages {
             }
         }
         let resident = MAPPED.load(Relaxed);
-        let allowed = (4 << 20) + resident / 64;
+        let allowed = HUGE + resident / 128;
         if scattered <= allowed {
             return Vec::new();
         }
@@ -991,6 +1009,10 @@ mod tests {
         for (c, &order) in SPAN_ORDERS.iter().enumerate() {
             let (span, size) = (span_bytes(c), class_size(c));
             assert!(span / size >= MIN_CHUNKS, "class {c}");
+            assert!(
+                span / size <= u16::MAX as usize,
+                "class {c}: chunks count in a u16"
+            );
             assert!(
                 (span % size) * MAX_TAIL <= span,
                 "class {c}: tail {}",

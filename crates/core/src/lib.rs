@@ -59,7 +59,7 @@ use std::time::Duration;
 use counters::Counters;
 pub use shard::{Entry, TooLarge, Vacant};
 use shard::{MAX_DEADLINE, Retired, Shard};
-pub use slab::{Usage as SlabUsage, usage as slab_usage};
+pub use slab::{Usage as SlabUsage, flush_thread_cache, usage as slab_usage};
 pub use table::EntryRef;
 
 /// Odd and without a pattern in its bits: 2^64 over the golden ratio.
@@ -509,7 +509,13 @@ impl Cache {
             self.heap_slack.store(now.max(was - was / 16), Relaxed);
         }
         heap::trim();
-        let over = u.mapped.saturating_sub(live) + self.heap_slack.load(Relaxed);
+        // Free spans in huge pages partly in use are resident, but any class
+        // can take them without the process growing: one huge page of them
+        // is not charged, so that a small cache can fill the huge pages it
+        // has, as it did before spans (with that, the slab's resident memory
+        // stays within the capacity and a huge page).
+        let pool = u.mapped.saturating_sub(u.held).saturating_sub(2 << 20);
+        let over = u.held.saturating_sub(live) + pool + self.heap_slack.load(Relaxed);
         // However small the capacity, every size class in use has a span,
         // mostly empty in a small cache: allow twice that, so that they
         // can fill.
@@ -687,6 +693,9 @@ pub fn spawn_crawler(cache: &Arc<Cache>) -> std::thread::JoinHandle<()> {
                         }
                         cache.relocate();
                         epoch::pin().flush();
+                        // This thread frees what moving entries retires and
+                        // never allocates from its cache.
+                        slab::flush_thread_cache();
                         crawler.step(&cache)
                     }
                     None => return,

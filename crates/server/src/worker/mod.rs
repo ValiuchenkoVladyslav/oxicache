@@ -1337,6 +1337,9 @@ impl Worker {
             Some(t) if t <= self.now => {
                 self.bufs.trim();
                 oxicache_wire::io::trim_allocator();
+                // Chunks this worker cached may be in a span the slab is
+                // emptying, and an idle worker would keep them for good.
+                oxicache_core::flush_thread_cache();
                 self.trim_at = self.bufs.busy().then(|| self.now + TRIM_EVERY);
             }
             None if self.bufs.busy() => self.trim_at = Some(self.now + TRIM_EVERY),
