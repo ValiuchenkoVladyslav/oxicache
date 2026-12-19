@@ -261,6 +261,22 @@ impl Table {
         }
     }
 
+    /// Prefetch the headers of the live entries in the bucket `GROW_AHEAD`
+    /// past `b`, if there is one, for a resize that places bucket `b` now.
+    /// Each entry is placed by its hash, which is in its header: a miss per
+    /// entry, in an order no prefetcher can guess, which this overlaps.
+    #[inline]
+    fn prefetch_ahead(&self, b: usize) {
+        if let Some(next) = self.buckets.get(b + GROW_AHEAD) {
+            for s in &next.0 {
+                let w = s.load(Relaxed);
+                if is_live(w) {
+                    prefetch_addr((w & PTR_MASK) as *const u8);
+                }
+            }
+        }
+    }
+
     /// Inlined into lookups: as a call, a single-thread miss takes 113 ns
     /// instead of 99.
     #[inline]
@@ -897,18 +913,7 @@ impl Index {
         fence(Release);
         let mut placed = true;
         'step: for bi in from..to {
-            // Each live slot is placed by its entry's hash, which is in the
-            // entry's header: a miss per entry, in an order no prefetcher
-            // can guess. Start the headers of the bucket `GROW_AHEAD` on
-            // now, so those misses overlap.
-            if let Some(next) = o.buckets.get(bi + GROW_AHEAD) {
-                for s in &next.0 {
-                    let w = s.load(Relaxed);
-                    if is_live(w) {
-                        prefetch_addr((w & PTR_MASK) as *const u8);
-                    }
-                }
-            }
+            o.prefetch_ahead(bi);
             for s in &o.bucket(bi).0 {
                 let w = s.load(Relaxed);
                 if w == 0 {
@@ -962,14 +967,7 @@ impl Index {
             let mut fresh = Table::new(n);
             for t in &tables {
                 for (i, b) in t.buckets.iter().enumerate() {
-                    if let Some(next) = t.buckets.get(i + GROW_AHEAD) {
-                        for s in &next.0 {
-                            let w = s.load(Relaxed);
-                            if is_live(w) {
-                                prefetch_addr((w & PTR_MASK) as *const u8);
-                            }
-                        }
-                    }
+                    t.prefetch_ahead(i);
                     for s in &b.0 {
                         let w = s.load(Relaxed);
                         if is_live(w) {
