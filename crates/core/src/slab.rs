@@ -308,8 +308,8 @@ impl Pages {
     /// Give the free spans of a huge page or more back to the kernel, whole
     /// huge pages each, so no huge page in use is split.
     fn cool(&mut self) {
-        for k in HUGE_UNITS.trailing_zeros() as usize..=REGION_ORDER {
-            for &h in &self.free[k] {
+        for (k, free) in self.free.iter().enumerate().skip(HUGE_ORDER) {
+            for &h in free {
                 let h = h as usize;
                 for hp in (h..h + (1 << k)).step_by(HUGE_UNITS) {
                     if !meta(hp).cold.load(Relaxed) {
