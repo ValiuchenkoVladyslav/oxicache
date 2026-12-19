@@ -40,6 +40,12 @@ pub const MAX_RESPONSE: usize = wire::MAX_FRAME;
 /// on both front ends: a burst of pipelined requests cannot queue
 /// unbounded output.
 pub(crate) const MAX_OUT: usize = 1 << 20;
+/// GET values shorter than this are copied into the answer; longer ones are
+/// queued as their entry's handle (see [`value`]). A handle costs two locked
+/// operations on the entry's header (on a hot key, lines the workers take
+/// turns writing) and a piece and an iovec of its own; up to about 1.5 KiB
+/// the copy is cheaper (docs/performance.md, round 40).
+const COPY_VALUE_BELOW: usize = 1536;
 /// How long in-flight connections get to finish their current batch at shutdown.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Hard cap from accept to a successful AUTH, on both front ends. It is not
@@ -863,13 +869,14 @@ fn stored(r: std::result::Result<(), TooLarge>, metrics: &Metrics, out: &mut Fra
     }
 }
 
-/// An `Ok` frame carrying `e`'s value: copied while small, referenced from
-/// the cache entry (and read in place by `writev`) once it is not.
+/// An `Ok` frame carrying `e`'s value: copied while shorter than
+/// [`COPY_VALUE_BELOW`], referenced from the cache entry (and read in place
+/// by `writev`) once it is not.
 #[inline]
 fn value(e: &Entry, out: &mut FrameWriter) {
     let v = e.value();
     out.header(Status::Ok as u8, v.len());
-    if v.len() < wire::io::INLINE_BODY {
+    if v.len() < COPY_VALUE_BELOW {
         out.put_slice(v);
     } else {
         let owner = Entry::clone(e).into_raw();
@@ -999,7 +1006,7 @@ mod tests {
     #[test]
     fn dispatch_roundtrip() {
         let cache = Cache::for_tests(1 << 20, 2);
-        let big = vec![9u8; wire::io::INLINE_BODY * 2];
+        let big = vec![9u8; COPY_VALUE_BELOW * 2];
         let set = |k: &[u8], v: &[u8]| call(&cache, Op::Set as u8, wire::encode_set(k, v));
         let get = |k: &'static [u8]| call(&cache, Op::Get as u8, Bytes::from_static(k));
         let del = |k: &'static [u8]| call(&cache, Op::Del as u8, Bytes::from_static(k));
@@ -1021,7 +1028,7 @@ mod tests {
     #[test]
     fn batch_answers_every_item_in_order() {
         let cache = Cache::for_tests(1 << 20, 1);
-        let big = vec![9u8; wire::io::INLINE_BODY * 2];
+        let big = vec![9u8; COPY_VALUE_BELOW * 2];
         let mut b = wire::BatchEncoder::new();
         b.get(b"k");
         b.set(b"k", b"v");
