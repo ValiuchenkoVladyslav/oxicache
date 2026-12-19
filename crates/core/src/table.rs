@@ -911,42 +911,45 @@ impl Index {
         // One bracket over the step: a reader that misses meanwhile retries.
         self.r.moving.fetch_add(1, Relaxed);
         fence(Release);
-        let mut placed = true;
-        'step: for bi in from..to {
-            o.prefetch_ahead(bi);
-            for s in &o.bucket(bi).0 {
-                let w = s.load(Relaxed);
-                if w == 0 {
-                    continue;
-                }
-                if w & GHOST == 0 {
-                    // SAFETY: entry alive; we only read its hash.
-                    let e = unsafe { entry_at(w) };
-                    if !self.place(t, e.hash(), w, false) {
-                        placed = false;
-                        self.w.cursor.store(bi, Relaxed);
-                        break 'step;
-                    }
-                } else {
-                    self.forget(w);
-                }
-                s.store(0, Release);
-            }
-        }
-        if placed {
-            self.w.cursor.store(to, Relaxed);
-            if to == o.buckets.len() {
-                self.r.old.store(std::ptr::null_mut(), Release);
-            }
+        let stuck = (from..to).find(|&b| !self.move_bucket(o, t, b));
+        let moved = stuck.unwrap_or(to);
+        self.w.cursor.store(moved, Relaxed);
+        let emptied = moved == o.buckets.len();
+        if emptied {
+            self.r.old.store(std::ptr::null_mut(), Release);
         }
         self.r.moving.fetch_add(1, Release);
-        if placed && to == o.buckets.len() {
+        if emptied {
             // Empty of entries now; readers may still borrow it.
             o.owns.store(false, Relaxed);
             // SAFETY: unlinked above; dropping it later frees only the array.
             unsafe { guard.defer_drop_shared(Retired(o as *const Table as *mut Table)) };
         }
-        placed
+        stuck.is_none()
+    }
+
+    /// Move bucket `b` of the outgrown table `o` to the live table `t`,
+    /// dropping its ghosts. Returns false if an entry found no place: the
+    /// slots before it are empty then, and it and the rest are as they were.
+    fn move_bucket(&self, o: &Table, t: &Table, b: usize) -> bool {
+        o.prefetch_ahead(b);
+        for s in &o.bucket(b).0 {
+            let w = s.load(Relaxed);
+            if w == 0 {
+                continue;
+            }
+            if w & GHOST == 0 {
+                // SAFETY: entry alive; we only read its hash.
+                let e = unsafe { entry_at(w) };
+                if !self.place(t, e.hash(), w, false) {
+                    return false;
+                }
+            } else {
+                self.forget(w);
+            }
+            s.store(0, Release);
+        }
+        true
     }
 
     /// Place every entry of both tables into one new table, twice the live
