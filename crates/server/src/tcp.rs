@@ -1055,7 +1055,7 @@ fn value(e: &Entry, out: &mut FrameWriter) {
         let owner = Entry::clone(e).into_raw();
         // SAFETY: the value lives in the entry, unchanged, as long as the
         // handle `owner` is; `release_entry` drops exactly that handle.
-        unsafe { out.put_held(v, owner.cast(), release_entry) };
+        unsafe { out.put_held(v as *const [u8], owner.cast(), release_entry) };
     }
 }
 
