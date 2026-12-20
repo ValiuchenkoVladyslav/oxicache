@@ -25,7 +25,7 @@ use tracing::{debug, info, warn};
 use crate::error::{Error, Result};
 use crate::metrics::Metrics;
 use crate::worker::{FrontId, NewConn, Next, Session, Waker, Warm, Workers};
-use oxicache_core::{Cache, Entry, TooLarge, Vacant};
+use oxicache_core::{Cache, Entry, TooLarge, Vacant, WRITE_RUN};
 
 /// Largest request body accepted from an authenticated peer.
 pub const MAX_FRAME: usize = wire::MAX_FRAME;
@@ -678,7 +678,19 @@ impl Session for FramedConn {
                 Ok(Some((op, body))) => {
                     used += HEADER_LEN + body.len();
                     if self.authed {
-                        dispatch(op, body, cache, metrics, out, guard);
+                        used += writes(
+                            op,
+                            body,
+                            &input[used..],
+                            self.max_frame,
+                            cache,
+                            metrics,
+                            out,
+                        )
+                        .unwrap_or_else(|| {
+                            dispatch(op, body, cache, metrics, out, guard);
+                            0
+                        });
                     } else if op == Op::Auth as u8 && ct_eq(token, body) {
                         self.authed = true;
                         self.max_frame = MAX_FRAME;
@@ -843,6 +855,100 @@ fn frame_key(op: u8, body: &[u8]) -> Option<&[u8]> {
     } else {
         None
     }
+}
+
+/// Serve a run of pipelined SETs (and SETEXs), or of DELs, that `op` and
+/// `body` start and the frames at the head of `rest` go on, through
+/// [`Cache::set_many`] or [`Cache::del_many`], which take each shard's mutex
+/// once for the run's writes to it. Every frame is answered as it would be
+/// alone, in order: the writes of one shard keep their order, and the
+/// client sent the run without waiting on any of it, so it cannot tell
+/// the shards apart in time. Returns the bytes of `rest` served, or `None`
+/// when `op` starts no run of two or more, for [`dispatch`] to serve.
+#[inline]
+fn writes(
+    op: u8,
+    body: &[u8],
+    rest: &[u8],
+    max_frame: usize,
+    cache: &Cache,
+    metrics: &Metrics,
+    out: &mut FrameWriter,
+) -> Option<usize> {
+    let set = op == Op::Set as u8 || op == Op::SetEx as u8;
+    if !set && op != Op::Del as u8 {
+        return None;
+    }
+    let same = |o: u8| {
+        if set {
+            o == Op::Set as u8 || o == Op::SetEx as u8
+        } else {
+            o == op
+        }
+    };
+    // Cheap test first: the unpipelined case pays a header read.
+    let h = rest.first_chunk::<HEADER_LEN>()?;
+    if !same(h[0]) {
+        return None;
+    }
+    if !set {
+        let mut keys: [&[u8]; WRITE_RUN] = [&[]; WRITE_RUN];
+        keys[0] = body;
+        let (mut n, mut at) = (1, 0);
+        while n < WRITE_RUN {
+            match split_frame(&rest[at..], max_frame) {
+                Ok(Some((o, k))) if same(o) => {
+                    keys[n] = k;
+                    n += 1;
+                    at += HEADER_LEN + k.len();
+                }
+                _ => break,
+            }
+        }
+        if n == 1 {
+            return None;
+        }
+        cache.del_many(keys[..n].iter().copied(), |found| {
+            out.header(if found { Status::Ok } else { Status::NotFound } as u8, 0)
+        });
+        return Some(at);
+    }
+    let mut entries: [(&[u8], &[u8], u64); WRITE_RUN] = [(&[], &[], 0); WRITE_RUN];
+    entries[0] = wire::any_set_body(op, body).ok()?;
+    let (mut n, mut at) = (1, 0);
+    // A frame that does not parse ends the run, to be refused on its own.
+    while n < WRITE_RUN {
+        match split_frame(&rest[at..], max_frame) {
+            Ok(Some((o, b))) if same(o) => match wire::any_set_body(o, b) {
+                Ok(kv) => {
+                    entries[n] = kv;
+                    n += 1;
+                    at += HEADER_LEN + b.len();
+                }
+                Err(_) => break,
+            },
+            _ => break,
+        }
+    }
+    if n == 1 {
+        return None;
+    }
+    let entries = &entries[..n];
+    match cache.set_many(entries.iter().copied()) {
+        Ok(()) => {
+            for _ in entries {
+                out.header(Status::Ok as u8, 0);
+            }
+        }
+        // Something does not fit: store what does, one by one, so each
+        // frame answers for itself.
+        Err(_) => {
+            for &(k, v, ttl) in entries {
+                stored(cache.set_ex(k, v, ttl), metrics, out);
+            }
+        }
+    }
+    Some(at)
 }
 
 /// Constant-time byte comparison (`subtle`), so a wrong token's reply time
@@ -1440,6 +1546,88 @@ mod tests {
         r.read_exact(&mut got).await.unwrap();
         assert!(got == want, "answers differ");
         drop(writer.await.unwrap());
+    }
+
+    /// Runs of pipelined SETs, SETEXs and DELs over several shards, served
+    /// a run at a time: each frame answered as it would be alone, in order.
+    /// A key written twice in a run keeps the later value, a SET that does
+    /// not parse or does not fit is refused alone, and a key deleted twice
+    /// is found once.
+    #[tokio::test]
+    async fn pipelined_runs_of_writes_answer_each_frame() {
+        let cache = Arc::new(Cache::for_tests(1 << 20, 4));
+        let s = serve(&cache, opts());
+        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
+        auth(&mut c).await;
+        let frame = |req: &mut Vec<u8>, op: Op, body: &[u8]| {
+            req.extend_from_slice(&wire::encode_header(op as u8, body.len()));
+            req.extend_from_slice(body);
+        };
+        let key = |i: u32| i.to_le_bytes();
+        let mut req = Vec::new();
+        let mut want: Vec<(Status, &[u8])> = Vec::new();
+        for i in 0..40 {
+            frame(&mut req, Op::Set, &wire::encode_set(&key(i), b"first"));
+            want.push((Status::Ok, b""));
+        }
+        frame(&mut req, Op::Set, &wire::encode_set(&key(3), b"later"));
+        frame(&mut req, Op::Set, b"\xff");
+        frame(
+            &mut req,
+            Op::SetEx,
+            &wire::encode_set_ex(&key(5), b"brief", 60_000),
+        );
+        frame(
+            &mut req,
+            Op::Set,
+            &wire::encode_set(b"big", &vec![0u8; 2 << 20]),
+        );
+        frame(&mut req, Op::Set, &wire::encode_set(&key(6), b"after"));
+        want.extend([
+            (Status::Ok, &b""[..]),
+            (Status::BadRequest, b"*"),
+            (Status::Ok, b""),
+            (Status::TooLarge, b"*"),
+            (Status::Ok, b""),
+        ]);
+        for (i, found) in [
+            (0, true),
+            (1, true),
+            (2, true),
+            (1, false),
+            (99, false),
+            (7, true),
+        ] {
+            frame(&mut req, Op::Del, &key(i));
+            want.push((if found { Status::Ok } else { Status::NotFound }, b""));
+        }
+        for (i, v) in [
+            (3, &b"later"[..]),
+            (5, b"brief"),
+            (6, b"after"),
+            (1, b""),
+            (8, b"first"),
+        ] {
+            frame(&mut req, Op::Get, &key(i));
+            want.push(if v.is_empty() {
+                (Status::NotFound, v)
+            } else {
+                (Status::Ok, v)
+            });
+        }
+        c.write_all(&req).await.unwrap();
+        for (i, (status, body)) in want.into_iter().enumerate() {
+            let mut hdr = [0u8; wire::HEADER_LEN];
+            c.read_exact(&mut hdr).await.unwrap();
+            let (st, len) = wire::decode_header(&hdr);
+            let mut got = vec![0u8; len];
+            c.read_exact(&mut got).await.unwrap();
+            assert_eq!(Status::from_u8(st), Some(status), "frame {i}");
+            if body != b"*" {
+                assert_eq!(got, body, "frame {i}");
+            }
+        }
+        assert_eq!(cache.len(), 40 - 4);
     }
 
     /// AUTH and the requests after it in one write: the look-ahead that

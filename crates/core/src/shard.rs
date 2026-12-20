@@ -1451,19 +1451,67 @@ impl Shard {
     /// under `guard`. Callers should run [`check_fits`] first: an oversized
     /// entry is stored anyway and evicts everything else.
     pub fn store(&self, entry: Entry, now: impl FnOnce() -> u64, guard: &Guard) -> Retired {
-        let (hash, deadline) = (entry.hash(), entry.deadline());
-        let cost = entry.cost();
+        let cx = self.cx(entry.deadline() != 0, now, guard);
+        let mut q = self.q.lock();
+        self.put(&mut q, entry, &cx);
+        Self::warm_tails(&q);
+        self.take(&mut q)
+    }
+
+    /// [`store`](Self::store) of each of `entries` in turn, in one hold of
+    /// the mutex: each is stored, replaces and evicts exactly as it would
+    /// alone. `ttl` says whether any has a deadline. Keep runs short (see
+    /// `Cache::set_many`): every other writer of the shard waits for all of
+    /// it.
+    pub fn store_many(
+        &self,
+        entries: impl IntoIterator<Item = Entry>,
+        ttl: bool,
+        now: impl FnOnce() -> u64,
+        guard: &Guard,
+    ) -> Retired {
+        let cx = self.cx(ttl, now, guard);
+        let mut q = self.q.lock();
+        for e in entries {
+            self.put(&mut q, e, &cx);
+        }
+        Self::warm_tails(&q);
+        self.take(&mut q)
+    }
+
+    /// The context of a write; `ttl` if it stores an entry with a deadline.
+    /// The clock is read only if the write or the shard has a deadline.
+    #[inline(always)]
+    fn cx<'a>(&'a self, ttl: bool, now: impl FnOnce() -> u64, guard: &'a Guard) -> Cx<'a> {
         let had_ttl = self.has_ttl.load(Relaxed);
-        if deadline != 0 && !had_ttl {
+        if ttl && !had_ttl {
             self.has_ttl.store(true, Relaxed);
         }
-        let cx = Cx {
+        Cx {
             index: &self.index,
             guard,
-            ms: if deadline != 0 || had_ttl { now() } else { 0 },
-        };
+            ms: if ttl || had_ttl { now() } else { 0 },
+        }
+    }
 
-        let mut q = self.q.lock();
+    /// The next write's replacement reads the queue tails; start those
+    /// misses now, while this write's caller gets on with its work.
+    #[inline(always)]
+    fn warm_tails(q: &Queues) {
+        for v in &q.fifo {
+            for i in 0..2 {
+                if let Some(e) = v.get(i) {
+                    e.prefetch_header();
+                }
+            }
+        }
+    }
+
+    /// The body of [`store`](Self::store), under the mutex.
+    #[inline(always)]
+    fn put(&self, q: &mut Queues, entry: Entry, cx: &Cx) {
+        let (hash, guard) = (entry.hash(), cx.guard);
+        let cost = entry.cost();
         // Replace first, releasing the old entry's budget before eviction:
         // overwriting a key at full capacity must not evict `cost` bytes of
         // neighbours on top of the entry it replaces.
@@ -1507,7 +1555,7 @@ impl Shard {
                 q.mark_dead(old, guard);
             }
         }
-        while q.used() + cost > q.capacity && q.replace(&cx) {}
+        while q.used() + cost > q.capacity && q.replace(cx) {}
         // The old entry's slot, unless making room popped it.
         let v = &mut q.fifo[to as usize];
         if let Some(i) = hole.and_then(|seq: u64| seq.checked_sub(v.popped)) {
@@ -1521,16 +1569,6 @@ impl Shard {
             }
             q.enqueue(to, entry, cost);
         }
-        // The next write's replacement reads the queue tails; start those
-        // misses now, while this write's caller gets on with its work.
-        for v in &q.fifo {
-            for i in 0..2 {
-                if let Some(e) = v.get(i) {
-                    e.prefetch_header();
-                }
-            }
-        }
-        self.take(&mut q)
     }
 
     /// Remove `key`: whether it was present (an expired entry is removed
@@ -1554,6 +1592,37 @@ impl Shard {
         q.mark_dead(e, guard);
         q.maybe_compact();
         (found, self.take(&mut q))
+    }
+
+    /// [`del`](Self::del) of each `(hash, key)` in turn, in one hold of the
+    /// mutex, handing each one's answer to `found` as it is known. Keep
+    /// runs short, as for [`store_many`](Self::store_many).
+    pub fn del_many<'k>(
+        &self,
+        keys: impl IntoIterator<Item = (u64, &'k [u8])>,
+        mut now: impl FnMut() -> u64,
+        guard: &Guard,
+        mut found: impl FnMut(bool),
+    ) -> Retired {
+        let mut q = self.q.lock();
+        let mut removed = false;
+        for (hash, key) in keys {
+            let Some(e) = self.index.remove(&mut q.w, hash, key, guard) else {
+                found(false);
+                continue;
+            };
+            let live = !e.expired_by(&mut now);
+            if !live {
+                q.expired += 1;
+            }
+            q.mark_dead(e, guard);
+            removed = true;
+            found(live);
+        }
+        if removed {
+            q.maybe_compact();
+        }
+        self.take(&mut q)
     }
 
     /// Reclaim `e`, which a reader found expired, if the mutex is free. A
@@ -1770,6 +1839,79 @@ mod tests {
             );
         }
         live
+    }
+
+    /// Writes and deletes made a run at a time in one hold of the mutex
+    /// leave the shard exactly as the same calls one by one do: the same
+    /// entries resident, in the same queues and states, the same evicted.
+    #[test]
+    fn runs_of_writes_and_deletes_match_single_ones() {
+        let (a, b) = (Shard::new(200 << 10), Shard::new(200 << 10));
+        let g = epoch::pin();
+        let mut rng = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let value = [7u8; 300];
+        let mut ms = 1;
+        for round in 0..600 {
+            let run: Vec<(usize, usize, u64)> = (0..20)
+                .map(|_| {
+                    let r = next();
+                    let deadline = if r % 7 == 0 { ms + 5_000 } else { 0 };
+                    (
+                        (r % 3_000) as usize,
+                        50 + (r >> 20) as usize % 250,
+                        deadline,
+                    )
+                })
+                .collect();
+            let entries = |s: &[(usize, usize, u64)]| -> Vec<Entry> {
+                s.iter()
+                    .map(|&(i, n, d)| Entry::new(&key(i), &value[..n], h(&key(i)), d))
+                    .collect()
+            };
+            let ttl = run.iter().any(|r| r.2 != 0);
+            a.store_many(entries(&run), ttl, || ms, &g);
+            for e in entries(&run) {
+                b.store(e, || ms, &g);
+            }
+            for _ in 0..10 {
+                let i = (next() % 3_000) as usize;
+                assert_eq!(hit(&a, i), hit(&b, i));
+            }
+            if round % 5 == 0 {
+                let keys: Vec<Vec<u8>> = (0..12).map(|_| key((next() % 3_000) as usize)).collect();
+                let mut found = Vec::new();
+                a.del_many(
+                    keys.iter().map(|k| (h(k), &k[..])),
+                    || ms,
+                    &g,
+                    |f| found.push(f),
+                );
+                let want: Vec<bool> = keys.iter().map(|k| b.del(h(k), k, || ms, &g).0).collect();
+                assert_eq!(found, want);
+            }
+            ms += 100;
+        }
+        assert!(a.stats.evictions.load(Relaxed) > 1_000);
+        assert!(a.stats.expired.load(Relaxed) > 0);
+        assert_eq!(
+            a.stats.evictions.load(Relaxed),
+            b.stats.evictions.load(Relaxed)
+        );
+        assert_eq!(a.stats.expired.load(Relaxed), b.stats.expired.load(Relaxed));
+        assert_eq!(walk(&a.q.lock()), walk(&b.q.lock()));
+        assert_eq!(a.used_bytes(), b.used_bytes());
+        for i in 0..3_000 {
+            assert_eq!(queue_of(&a, i), queue_of(&b, i), "key {i}");
+            if queue_of(&a, i).is_some() {
+                assert_eq!(state_of(&a, i), state_of(&b, i), "key {i}");
+            }
+        }
     }
 
     #[test]
