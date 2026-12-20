@@ -2764,7 +2764,10 @@ mod tests {
     /// leaves its key where it is: nothing is deleted unseen.
     #[test]
     fn batch_getdel_keeps_what_does_not_fit() {
-        let cache = Cache::for_tests(256 << 20, 2);
+        // Room for every value below in one shard (512 MiB each), whatever
+        // shards the hash seed puts them in: no eviction may stand in for
+        // a key kept.
+        let cache = Cache::for_tests(1 << 30, 2);
         let v = vec![1u8; MAX_RESPONSE / 2];
         for k in [&b"a"[..], b"b", b"c"] {
             cache.set(k, &v).unwrap();
