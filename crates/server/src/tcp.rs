@@ -846,10 +846,10 @@ fn prefetch_ahead(input: &[u8], max_frame: usize, cache: &Cache, guard: &Guard) 
 /// A deeper one warms its own.
 const WARM_FRAMES: usize = 2;
 
-/// The key a GET, DEL, SET, SETEX or SETXF frame looks up.
+/// The key a GET, DEL, GETDEL, SET, SETEX or SETXF frame looks up.
 #[inline]
 fn frame_key(op: u8, body: &[u8]) -> Option<&[u8]> {
-    if op == Op::Get as u8 || op == Op::Del as u8 {
+    if op == Op::Get as u8 || op == Op::Del as u8 || op == Op::GetDel as u8 {
         Some(body)
     } else if wire::is_set(op) {
         wire::any_set_body(op, body).ok().map(|(k, ..)| k)
@@ -1001,6 +1001,7 @@ pub fn dispatch(
             } as u8,
             0,
         ),
+        Some(Op::GetDel) => getdel(body, cache, out),
         Some(Op::Batch) => batch(body, cache, metrics, out),
         // AUTH here means already authenticated: a no-op. PING is the
         // client's heartbeat; its body is ignored rather than validated, so
@@ -1010,6 +1011,20 @@ pub fn dispatch(
             Status::UnknownOp as u8,
             Bytes::from(format!("unknown op {op}")),
         ),
+    }
+}
+
+/// A GETDEL's answer: the value it removed, or `NotFound`. A value always
+/// fits a response, since it came in a frame of at most `MAX_FRAME` bytes
+/// with its key.
+#[inline]
+fn getdel(key: &[u8], cache: &Cache, out: &mut FrameWriter) {
+    match cache.getdel(key) {
+        Some(e) => {
+            debug_assert!(e.value().len() <= MAX_RESPONSE);
+            value(&e, out)
+        }
+        None => out.header(Status::NotFound as u8, 0),
     }
 }
 
@@ -1141,6 +1156,7 @@ fn batch(body: &[u8], cache: &Cache, metrics: &Metrics, out: &mut FrameWriter) {
                     out.header(if found { Status::Ok } else { Status::NotFound } as u8, 0)
                 });
             }
+            Some(Op::GetDel) => getdel(b, cache, out),
             _ => out.frame(
                 Status::UnknownOp as u8,
                 Bytes::from(format!("op {op} is not allowed in a batch")),
@@ -1191,6 +1207,13 @@ mod tests {
         assert_eq!(del(b"k"), (Status::Ok, Bytes::new()));
         assert_eq!(del(b"k"), (Status::NotFound, Bytes::new()));
         assert_eq!(get(b"k").0, Status::NotFound);
+        let getdel = |k: &'static [u8]| call(&cache, Op::GetDel as u8, Bytes::from_static(k));
+        assert_eq!(set(b"k", b"w"), (Status::Ok, Bytes::new()));
+        assert_eq!(getdel(b"k"), (Status::Ok, Bytes::from_static(b"w")));
+        assert_eq!(getdel(b"k"), (Status::NotFound, Bytes::new()));
+        assert_eq!(get(b"k").0, Status::NotFound);
+        assert_eq!(getdel(b"big"), (Status::Ok, Bytes::from(big.clone())));
+        assert_eq!(get(b"big").0, Status::NotFound);
         // An empty key is a key.
         assert_eq!(set(b"", b""), (Status::Ok, Bytes::new()));
         assert_eq!(get(b""), (Status::Ok, Bytes::new()));
@@ -1211,16 +1234,22 @@ mod tests {
         b.del(b"k");
         b.del(b"k");
         b.get(b"k");
+        b.getdel(b"big");
+        b.getdel(b"big");
+        b.get(b"big");
         let (st, body) = call(&cache, Op::Batch as u8, b.finish());
         assert_eq!(st, Status::Ok);
         let replies = wire::decode_replies(body).unwrap();
-        let expect: [(Status, &[u8]); 8] = [
+        let expect: [(Status, &[u8]); 11] = [
             (Status::NotFound, b""),
             (Status::Ok, b""),
             (Status::Ok, b""),
             (Status::Ok, b"v"),
             (Status::Ok, &big),
             (Status::Ok, b""),
+            (Status::NotFound, b""),
+            (Status::NotFound, b""),
+            (Status::Ok, &big),
             (Status::NotFound, b""),
             (Status::NotFound, b""),
         ];

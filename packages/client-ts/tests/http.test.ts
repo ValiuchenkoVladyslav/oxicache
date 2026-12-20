@@ -50,6 +50,9 @@ describe("http transport e2e", () => {
     expect(await c.batch([op.del("a"), op.del("nope")])).toEqual([true, false]);
     expect(await c.del("b")).toBe(true);
     expect(await c.del("b")).toBe(false);
+    await c.set("b", "two");
+    expect(await c.getdel<string>("b")).toBe("two");
+    expect(await c.getdel("b")).toBeNull();
     expect(await c.batch(keys.map((k) => op.del(k)))).toEqual(
       keys.map(() => true),
     );

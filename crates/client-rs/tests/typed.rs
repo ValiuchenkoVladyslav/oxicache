@@ -66,6 +66,25 @@ async fn single_key_shapes() {
 }
 
 #[tokio::test]
+async fn getdel_returns_the_value_and_removes_it() {
+    let (_server, c) = start().await;
+    c.set("u", alice()).await.unwrap();
+    assert_eq!(c.getdel::<User>("u").await.unwrap(), Some(alice()));
+    assert_eq!(c.get::<User>("u").await.unwrap(), None);
+    assert_eq!(c.getdel::<User>("u").await.unwrap(), None);
+
+    c.set("n", 5u32).await.unwrap();
+    let mut b = Batch::new();
+    let first = b.getdel::<u32>("n");
+    let second = b.getdel::<u32>("n");
+    let after = b.get::<u32>("n");
+    let out = c.batch(b).await.unwrap();
+    assert_eq!(out.get(first).unwrap(), Some(5));
+    assert_eq!(out.get(second).unwrap(), None, "the first took it");
+    assert_eq!(out.get(after).unwrap(), None);
+}
+
+#[tokio::test]
 async fn mixed_batch_answers_each_item_in_order() {
     let (_server, c) = start().await;
     c.set("user", alice()).await.unwrap();

@@ -1705,6 +1705,29 @@ impl Shard {
         (found, self.take(&mut q))
     }
 
+    /// Remove `key` and hand back its entry if it was live: [`del`](Self::del)
+    /// that keeps a handle on what it took out. An expired entry is removed
+    /// all the same, but is not handed back.
+    pub fn getdel(
+        &self,
+        hash: u64,
+        key: &[u8],
+        now: impl FnOnce() -> u64,
+        guard: &Guard,
+    ) -> (Option<Entry>, Retired) {
+        let mut q = self.q.lock();
+        let Some(e) = self.index.remove(&mut q.w, hash, key, guard) else {
+            return (None, Retired::default());
+        };
+        let live = (!e.expired_by(now)).then(|| e.clone());
+        if live.is_none() {
+            q.expired += 1;
+        }
+        q.mark_dead(e, guard);
+        q.maybe_compact();
+        (live, self.take(&mut q))
+    }
+
     /// [`del`](Self::del) of each `(hash, key)` in turn, in one hold of the
     /// mutex, handing each one's answer to `found` as it is known. Keep
     /// runs short, as for [`store_many`](Self::store_many).
@@ -2074,6 +2097,24 @@ mod tests {
         assert!(!del(&s, b"a"));
         assert!(get(&s, b"a").is_none());
         assert_eq!(s.used_bytes(), 0);
+    }
+
+    #[test]
+    fn getdel_takes_the_value_out() {
+        let s = Shard::new(1 << 20);
+        let g = epoch::pin();
+        assert!(s.getdel(h(b"a"), b"a", || 1, &g).0.is_none());
+        s.set(b"a", b"1", h(b"a"), 0, || 1, &g);
+        let (e, _) = s.getdel(h(b"a"), b"a", || 1, &g);
+        assert!(get(&s, b"a").is_none(), "gone from the index");
+        assert_eq!(s.used_bytes(), 0, "and from the budget");
+        assert_eq!(e.unwrap().value(), b"1", "the handle keeps the value");
+        assert!(s.getdel(h(b"a"), b"a", || 1, &g).0.is_none());
+        // An expired entry is removed, not handed back.
+        set_ttl(&s, 0, 10, 10, 1);
+        assert!(s.getdel(h(&key(0)), &key(0), || 10, &g).0.is_none());
+        assert_eq!(s.len(), 0);
+        assert_eq!(s.stats.expired.load(Relaxed), 1);
     }
 
     #[test]

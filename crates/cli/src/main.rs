@@ -1,4 +1,4 @@
-//! `oxicache-cli`: get, set, del and a load test against an oxicache server,
+//! `oxicache-cli`: get, set, del, getdel and a load test against an oxicache server,
 //! built on the `oxicache-client` library, and its stats from the HTTP
 //! listener's `/metrics`.
 
@@ -52,6 +52,8 @@ enum Cmd {
     },
     /// Delete one or more keys.
     Del { keys: Vec<String> },
+    /// Delete one or more keys and print the values they held.
+    Getdel { keys: Vec<String> },
     /// Run a closed-loop load test.
     Bench(BenchOpts),
     /// Print the server's counters and gauges, read from `GET /metrics` on
@@ -95,6 +97,18 @@ struct BenchOpts {
     /// And with this early refresh window (see `set --early`).
     #[arg(long, value_parser = parse_ttl, requires = "ttl")]
     early: Option<Duration>,
+}
+
+/// One `key: value` line per key. Any MessagePack value prints; strings
+/// without their quotes.
+fn print_values(keys: &[String], vals: Vec<Option<rmpv::Value>>) {
+    for (k, v) in keys.iter().zip(vals) {
+        match v {
+            Some(rmpv::Value::String(s)) => println!("{k}: {}", s.as_str().unwrap_or("")),
+            Some(v) => println!("{k}: {v}"),
+            None => println!("{k}: (nil)"),
+        }
+    }
 }
 
 /// A TTL: a number with an optional unit (`ms`, `s`, `m`, `h`, `d`);
@@ -168,7 +182,6 @@ async fn main() -> Result<()> {
     };
     match args.cmd {
         Cmd::Get { keys } => {
-            // Any MessagePack value prints; strings without their quotes.
             let vals: Vec<Option<rmpv::Value>> = if let [key] = keys.as_slice() {
                 vec![client.get(key).await?]
             } else {
@@ -180,13 +193,21 @@ async fn main() -> Result<()> {
                     .map(|s| out.get(s))
                     .collect::<oxicache_client::Result<_>>()?
             };
-            for (k, v) in keys.iter().zip(vals) {
-                match v {
-                    Some(rmpv::Value::String(s)) => println!("{k}: {}", s.as_str().unwrap_or("")),
-                    Some(v) => println!("{k}: {v}"),
-                    None => println!("{k}: (nil)"),
-                }
-            }
+            print_values(&keys, vals);
+        }
+        Cmd::Getdel { keys } => {
+            let vals: Vec<Option<rmpv::Value>> = if let [key] = keys.as_slice() {
+                vec![client.getdel(key).await?]
+            } else {
+                let mut b = Batch::new();
+                let slots: Vec<_> = keys.iter().map(|k| b.getdel::<rmpv::Value>(k)).collect();
+                let out = client.batch(b).await?;
+                slots
+                    .into_iter()
+                    .map(|s| out.get(s))
+                    .collect::<oxicache_client::Result<_>>()?
+            };
+            print_values(&keys, vals);
         }
         Cmd::Set { ttl, early, kv } => {
             // Values are stored as MessagePack strings.

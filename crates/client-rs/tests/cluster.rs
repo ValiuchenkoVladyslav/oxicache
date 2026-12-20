@@ -349,6 +349,8 @@ async fn one_server_is_a_cluster_too() {
     assert_eq!(c.get::<u8>("k").await.unwrap(), Some(1));
     assert_eq!(c.node_for("k"), addrs[0]);
     assert!(c.del("k").await.unwrap());
+    c.set("k", 2u8).await.unwrap();
+    assert_eq!(c.getdel::<u8>("k").await.unwrap(), Some(2));
     let mut b = Batch::new();
     let slot = b.get::<u8>("k");
     assert_eq!(c.batch(b).await.unwrap().get(slot).unwrap(), None);

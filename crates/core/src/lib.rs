@@ -535,6 +535,23 @@ impl Cache {
         found
     }
 
+    /// Delete `key` and return the value it held: GETDEL, a read and a
+    /// delete in one hold of the shard's mutex, so no other writer gets in
+    /// between and exactly one caller gets a given value. An expired entry
+    /// is removed but answers `None`, as for [`del`](Self::del); counted as
+    /// a DEL. The returned handle keeps the value alive.
+    #[inline]
+    pub fn getdel(&self, key: &[u8]) -> Option<Entry> {
+        let guard = epoch::pin();
+        let (shard, hash) = self.locate(key);
+        let mut now = Now::new(self);
+        let (found, retired) = shard.getdel(hash, key, || now.get(), &guard);
+        let hit = found.is_some();
+        self.counters.dels(&guard, hit as u64, !hit as u64);
+        collect(&guard, retired);
+        found
+    }
+
     /// Delete many keys under a single epoch pin, reporting each result to
     /// `f`, in order. Buckets and candidate entries are prefetched up front,
     /// and each shard's keys among [`WRITE_RUN`] in a row are deleted in one
@@ -1277,6 +1294,22 @@ mod tests {
                 .collect()
         });
         assert_eq!(seen, vec![Some(b"v".to_vec()), None, Some(b"v".to_vec())]);
+    }
+
+    #[test]
+    fn getdel_returns_what_it_deleted() {
+        let c = Cache::for_tests(1 << 20, 2);
+        assert!(c.getdel(b"a").is_none());
+        c.set(b"a", b"1").unwrap();
+        assert_eq!(c.getdel(b"a").unwrap().value(), b"1");
+        assert!(c.get(b"a").is_none());
+        assert!(c.getdel(b"a").is_none());
+        c.set_ex(b"t", b"2", 10).unwrap();
+        c.advance(10);
+        assert!(c.getdel(b"t").is_none(), "expired is not there");
+        let s = c.stats();
+        assert_eq!((s.del_hits, s.del_misses), (1, 3));
+        assert_eq!((s.items, s.used_bytes), (0, 0));
     }
 
     #[test]

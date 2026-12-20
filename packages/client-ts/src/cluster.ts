@@ -160,7 +160,7 @@ class Member {
 }
 
 /**
- * The key a request body is routed by: GET and DEL carry it alone, a SET puts
+ * The key a request body is routed by: GET, DEL and GETDEL carry it alone, a SET puts
  * it behind its `u32` length, a SETEX puts that behind its `u64` TTL, a SETXF
  * behind a TTL and a `u32` window. Not via `Reader`, so routing allocates
  * nothing.

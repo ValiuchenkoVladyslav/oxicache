@@ -42,13 +42,21 @@ waits for `a`'s answer before it sends `b`.
 | 6 | BATCH | `u32 count, count × (u8 op, u32 len, body)` | `Ok, u32 count, count × (u8 status, u32 len, body)` |
 | 7 | SETEX | `u64 ttl_ms, u32 klen, key, value` | `Ok`, empty \| `TooLarge` |
 | 8 | SETXF | `u64 ttl_ms, u32 early_ms, u32 klen, key, value` | `Ok`, empty \| `TooLarge` |
+| 9 | GETDEL | `key` | `Ok, value` (deleted) \| `NotFound`, empty |
 
 An unknown op byte is `UnknownOp`, and the connection stays open.
+
+`GETDEL` is `DEL` that answers with the value it removed, as `GET` would have. The read and the
+removal happen together under the shard's lock, so no write gets in between, and of several
+clients racing to `GETDEL` one key exactly one gets its value. It counts as a DEL in the
+metrics, and ignores an early refresh window as DEL does. Clients do not re-send a `GETDEL`
+that may have reached a server whose connection was then lost, as for `DEL`. A server that
+predates it answers it `UnknownOp`.
 
 ### Expiry
 
 `SETEX` is `SET` with a time to live: its body is a SET body behind a `u64` count of
-milliseconds. Once that time has passed, GET and DEL answer `NotFound`, whether or not the
+milliseconds. Once that time has passed, GET, DEL and GETDEL answer `NotFound`, whether or not the
 server has reclaimed the memory yet. A TTL of 0 means
 no expiry, so `SETEX` with 0 is exactly `SET`. A TTL beyond what the server can represent
 (about 34 years) is also no expiry.
@@ -100,13 +108,13 @@ body is ignored rather than validated, so a later client can attach something to
 
 Statuses 1–4 carry a UTF-8 message as their body, for humans and logs; its wording is not part
 of the protocol. `NotFound` is an answer, not an error: a client reports it as
-`None`/`null` for a GET and `false` for a DEL, never as a failure. A status byte above 5 is a
+`None`/`null` for a GET or a GETDEL and `false` for a DEL, never as a failure. A status byte above 5 is a
 desync.
 
 ## Batches
 
 A `BATCH` body is a count followed by that many nested frames, each one a complete request in
-the same `u8 op, u32 len, body` shape. Only GET, SET, SETEX, SETXF and DEL are allowed as items — a nested
+the same `u8 op, u32 len, body` shape. Only GET, SET, SETEX, SETXF, DEL and GETDEL are allowed as items — a nested
 AUTH, PING or BATCH is answered `UnknownOp` for that item alone.
 
 The response is a `count`, then one nested response frame per item, in the order the items were
@@ -178,6 +186,7 @@ POST /set    body: u32 klen, key, value -> 200, empty
 POST /setex  body: u64 ttl_ms, u32 klen, key, value -> 200, empty
 POST /setxf  body: u64 ttl_ms, u32 early_ms, u32 klen, key, value -> 200, empty
 POST /del    body: key                  -> 200, empty (deleted) | 404, empty
+POST /getdel body: key                  -> 200, body: value (deleted) | 404, empty
 POST /batch  body: items                -> 200, body: replies
 POST /ping                              -> 200, empty
 GET  /health                            -> 200, no body; never needs a token
@@ -232,8 +241,8 @@ private interface, say) to be scrapeable.
 |---|---|---|
 | `oxicache_get_hits_total` | counter | GET requests answered with a value |
 | `oxicache_get_misses_total` | counter | GET requests answered not found |
-| `oxicache_del_hits_total` | counter | DEL requests that removed an entry |
-| `oxicache_del_misses_total` | counter | DEL requests answered not found |
+| `oxicache_del_hits_total` | counter | DEL and GETDEL requests that removed an entry |
+| `oxicache_del_misses_total` | counter | DEL and GETDEL requests answered not found |
 | `oxicache_evictions_total` | counter | live entries evicted to make room; deletes, replacements and expiries do not count, so sustained growth means the capacity is short |
 | `oxicache_expired_total` | counter | entries reclaimed because their TTL ran out |
 | `oxicache_set_too_large_total` | counter | SET requests refused because the entry exceeds the per-shard capacity |

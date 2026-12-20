@@ -33,7 +33,7 @@
 - **Protocols.** Binary frames over TCP, and the same frames over HTTP/1.1 for edge runtimes and
   lambdas that only have `fetch`. Both serve one cache.
 - **Pipelining and batches.** Requests on a connection are answered in order, so clients
-  pipeline freely; a `BATCH` carries up to 65 536 GET/SET/SETEX/SETXF/DEL ops in one round trip and
+  pipeline freely; a `BATCH` carries up to 65 536 GET/SET/SETEX/SETXF/DEL/GETDEL ops in one round trip and
   answers each as it would be answered alone, so one refused item does not affect the rest.
 - **Token auth, optionally over TLS.** A shared token is required on every connection; there is
   no unauthenticated mode. `OXICACHE_TLS_CERT` puts both listeners on TLS 1.3.
@@ -99,6 +99,7 @@ cargo run --release -p oxicache-cli -- set --ttl 30s session x   # ms, s, m, h, 
 cargo run --release -p oxicache-cli -- set --ttl 1h --early 2s page x   # refreshed early, at random
 cargo run --release -p oxicache-cli -- get a b c
 cargo run --release -p oxicache-cli -- del a
+cargo run --release -p oxicache-cli -- getdel b                  # prints the value it deleted
 cargo run --release -p oxicache-cli -- bench --conns 8 --pipeline 16 --batch 16
 cargo run --release -p oxicache-cli -- stats --http-addr 127.0.0.1:8080       # /metrics, readable; --raw for Prometheus text
 cargo run --release -p oxicache-cli -- --addr cache.internal:4433 --tls-ca ca.pem get a
@@ -109,7 +110,7 @@ It reads the token from `--token` / `OXICACHE_TOKEN` and the address from `--add
 
 ## Rust client
 
-`get`/`set`/`del` act on one key; `batch` sends any mix of them in one round trip. Keys are any
+`get`/`set`/`del`/`getdel` act on one key; `batch` sends any mix of them in one round trip. Keys are any
 bytes; values are any `Serialize` type in and any `DeserializeOwned` type out.
 
 ```rust
@@ -123,6 +124,7 @@ client.set_ex("otp:7", 481_516, Duration::from_secs(300)).await?;   // gone afte
 client.set_ex_early("page:/", &html, Duration::from_secs(3600), Duration::from_secs(2)).await?;
 let user = client.get::<User>("user:7").await?;      // Option<User>
 let gone = client.del("user:7").await?;              // bool
+let job = client.getdel::<Job>("job:3").await?;      // Option<Job>, removed in the same step
 
 // any mix of ops in one round trip, answered in order; each op hands back a
 // typed Slot that reads its own result out of the Outcome
@@ -133,6 +135,7 @@ b.set_ex("lock:7", 1, Duration::from_secs(10))?;     // with a TTL
 b.set_ex_early("feed:7", &feed, Duration::from_secs(3600), Duration::from_millis(300))?;
 let hits = b.get::<u64>("hits:7");
 let dropped = b.del("tmp:7");                        // Slot<bool>
+let taken = b.getdel::<String>("once:7");            // Slot<Option<String>>
 let out = client.batch(b).await?;
 let (user, hits, dropped) = (out.get(user)?, out.get(hits)?, out.get(dropped)?);
 ```
@@ -163,6 +166,7 @@ await c.set("otp:7", 481516, 300_000);   // TTL in milliseconds; gone after 5 mi
 await c.set("page:/", html, 3_600_000, 2_000);   // and early refresh over ~2 s (XFetch)
 const u = await c.get<User>("user:7");   // User | null
 const gone = await c.del("user:7");      // boolean
+const job = await c.getdel<Job>("job:3"); // Job | null, removed in the same step
 
 // any mix of ops in one round trip, answered in order and typed by position
 const [user, , , hits, dropped] = await c.batch([
@@ -171,6 +175,7 @@ const [user, , , hits, dropped] = await c.batch([
   op.set("lock:7", 1, 10_000),           // undefined; with a TTL (and a window: 4th argument)
   op.get<number>("hits:7"),              // number | null
   op.del("tmp:7"),                       // boolean
+  op.getdel<string>("once:7"),           // string | null
 ]);
 const users = await c.batch(ids.map((id) => op.get<User>(`user:${id}`)));  // (User | null)[]
 c.close();

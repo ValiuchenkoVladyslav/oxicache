@@ -40,6 +40,10 @@ async function _shapes() {
   assertType<Equal<typeof dflt, Value | null>>();
   const d1 = await c.del("k");
   assertType<Equal<typeof d1, boolean>>();
+  const gd = await c.getdel<User>("k");
+  assertType<Equal<typeof gd, User | null>>();
+  const gdDflt = await c.getdel("k");
+  assertType<Equal<typeof gdDflt, Value | null>>();
   // @ts-expect-error keys are Bin, not arbitrary values
   await c.get(42);
   // @ts-expect-error one key per call; several go in a batch
@@ -48,14 +52,16 @@ async function _shapes() {
   await c.del("a", "b");
 
   // A batch is typed positionally after its ops.
-  const [u, s, gone] = await c.batch([
+  const [u, s, gone, taken] = await c.batch([
     op.get<User>("u"),
     op.set("k", 1),
     op.del("t"),
+    op.getdel<User>("t"),
   ]);
   assertType<Equal<typeof u, User | null>>();
   assertType<Equal<typeof s, undefined>>();
   assertType<Equal<typeof gone, boolean>>();
+  assertType<Equal<typeof taken, User | null>>();
   const mixed = await c.batch([op.get<[User, number]>("a"), op.get("b")]);
   assertType<Equal<typeof mixed, [[User, number] | null, Value | null]>>();
   await c.batch([]);
