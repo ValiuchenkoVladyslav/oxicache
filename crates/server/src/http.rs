@@ -611,8 +611,11 @@ mod tests {
         let mut hdr = [0u8; wire::HEADER_LEN];
         let mut first = auth(TcpStream::connect(t.local_addr()).await.unwrap()).await;
         first.read_exact(&mut hdr).await.unwrap();
-        // HTTP waits first, then a second TCP connection.
+        // HTTP waits first, then a second TCP connection. The blank line
+        // ahead of its request (which a server ignores, RFC 9112 2.2) gets
+        // it handed over by the listener (`TCP_DEFER_ACCEPT`).
         let mut over_http = connect(&h).await;
+        over_http.write_all(b"\r\n").await.unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
         let mut second = auth(TcpStream::connect(t.local_addr()).await.unwrap()).await;
         tokio::time::sleep(Duration::from_millis(100)).await;

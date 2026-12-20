@@ -834,6 +834,13 @@ const _: () = assert!(std::mem::size_of::<Option<Entry>>() == 8);
 #[derive(Default)]
 struct Fifo {
     blocks: VecDeque<Block>,
+    /// For each block, a bound on the deadlines of the entries put in it:
+    /// the least `deadline - 1` (wrapping, so no deadline is `u64::MAX`)
+    /// of any entry ever pushed or filled into it since it joined the
+    /// queue. Never raised as entries leave, so a block whose bound is not
+    /// below a clock reading has nothing expired at it, and the crawl
+    /// skips it unread.
+    soonest: VecDeque<u64>,
     /// Next slot to pop in the front block.
     front: usize,
     /// Next slot to fill in the back block.
@@ -897,6 +904,8 @@ impl Fifo {
     /// Fill the hole in slot `i`.
     #[inline]
     fn fill(&mut self, i: usize, e: Entry) {
+        let b = &mut self.soonest[(self.front + i) / BLOCK];
+        *b = (*b).min(e.deadline().wrapping_sub(1));
         e.set_slot(self.popped + i as u64);
         let old = self.slot_mut(i).replace(e);
         debug_assert!(old.is_none());
@@ -908,8 +917,11 @@ impl Fifo {
         if self.blocks.is_empty() || self.back == BLOCK {
             let b = spare.pop().unwrap_or_else(|| Box::new_uninit_slice(BLOCK));
             self.blocks.push_back(b);
+            self.soonest.push_back(u64::MAX);
             self.back = 0;
         }
+        let b = self.soonest.back_mut().unwrap();
+        *b = (*b).min(e.deadline().wrapping_sub(1));
         e.set_slot(self.popped + self.len as u64);
         self.blocks.back_mut().unwrap()[self.back].write(Some(e));
         self.back += 1;
@@ -934,8 +946,10 @@ impl Fifo {
             // Empty: rewind into the one remaining block.
             self.front = 0;
             self.back = 0;
+            self.soonest[0] = u64::MAX;
         } else if self.front == BLOCK {
             let b = self.blocks.pop_front().unwrap();
+            self.soonest.pop_front();
             // Keep a few empty blocks for the next push; free the rest.
             if spare.len() < SPARE_BLOCKS {
                 spare.push(b);
@@ -943,6 +957,15 @@ impl Fifo {
             self.front = 0;
         }
         e
+    }
+
+    /// Whether an entry in the block of slot `i` may be expired at clock
+    /// reading `ms`, and the slot that block ends before (at most `len`).
+    #[inline]
+    fn due(&self, i: usize, ms: u64) -> (bool, usize) {
+        let at = self.front + i;
+        let end = (at / BLOCK + 1) * BLOCK - self.front;
+        (self.soonest[at / BLOCK] < ms, end.min(self.len))
     }
 
     #[cfg(test)]
@@ -1365,7 +1388,7 @@ pub struct Shard {
 /// What one [`Shard::crawl`] call did.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Crawled {
-    /// Queue slots looked at.
+    /// Queue slots looked at, or passed over in blocks with nothing due.
     pub scanned: usize,
     /// Expired entries reclaimed among them.
     pub expired: usize,
@@ -1451,19 +1474,67 @@ impl Shard {
     /// under `guard`. Callers should run [`check_fits`] first: an oversized
     /// entry is stored anyway and evicts everything else.
     pub fn store(&self, entry: Entry, now: impl FnOnce() -> u64, guard: &Guard) -> Retired {
-        let (hash, deadline) = (entry.hash(), entry.deadline());
-        let cost = entry.cost();
+        let cx = self.cx(entry.deadline() != 0, now, guard);
+        let mut q = self.q.lock();
+        self.put(&mut q, entry, &cx);
+        Self::warm_tails(&q);
+        self.take(&mut q)
+    }
+
+    /// [`store`](Self::store) of each of `entries` in turn, in one hold of
+    /// the mutex: each is stored, replaces and evicts exactly as it would
+    /// alone. `ttl` says whether any has a deadline. Keep runs short (see
+    /// `Cache::set_many`): every other writer of the shard waits for all of
+    /// it.
+    pub fn store_many(
+        &self,
+        entries: impl IntoIterator<Item = Entry>,
+        ttl: bool,
+        now: impl FnOnce() -> u64,
+        guard: &Guard,
+    ) -> Retired {
+        let cx = self.cx(ttl, now, guard);
+        let mut q = self.q.lock();
+        for e in entries {
+            self.put(&mut q, e, &cx);
+        }
+        Self::warm_tails(&q);
+        self.take(&mut q)
+    }
+
+    /// The context of a write; `ttl` if it stores an entry with a deadline.
+    /// The clock is read only if the write or the shard has a deadline.
+    #[inline(always)]
+    fn cx<'a>(&'a self, ttl: bool, now: impl FnOnce() -> u64, guard: &'a Guard) -> Cx<'a> {
         let had_ttl = self.has_ttl.load(Relaxed);
-        if deadline != 0 && !had_ttl {
+        if ttl && !had_ttl {
             self.has_ttl.store(true, Relaxed);
         }
-        let cx = Cx {
+        Cx {
             index: &self.index,
             guard,
-            ms: if deadline != 0 || had_ttl { now() } else { 0 },
-        };
+            ms: if ttl || had_ttl { now() } else { 0 },
+        }
+    }
 
-        let mut q = self.q.lock();
+    /// The next write's replacement reads the queue tails; start those
+    /// misses now, while this write's caller gets on with its work.
+    #[inline(always)]
+    fn warm_tails(q: &Queues) {
+        for v in &q.fifo {
+            for i in 0..2 {
+                if let Some(e) = v.get(i) {
+                    e.prefetch_header();
+                }
+            }
+        }
+    }
+
+    /// The body of [`store`](Self::store), under the mutex.
+    #[inline(always)]
+    fn put(&self, q: &mut Queues, entry: Entry, cx: &Cx) {
+        let (hash, guard) = (entry.hash(), cx.guard);
+        let cost = entry.cost();
         // Replace first, releasing the old entry's budget before eviction:
         // overwriting a key at full capacity must not evict `cost` bytes of
         // neighbours on top of the entry it replaces.
@@ -1507,7 +1578,7 @@ impl Shard {
                 q.mark_dead(old, guard);
             }
         }
-        while q.used() + cost > q.capacity && q.replace(&cx) {}
+        while q.used() + cost > q.capacity && q.replace(cx) {}
         // The old entry's slot, unless making room popped it.
         let v = &mut q.fifo[to as usize];
         if let Some(i) = hole.and_then(|seq: u64| seq.checked_sub(v.popped)) {
@@ -1521,16 +1592,6 @@ impl Shard {
             }
             q.enqueue(to, entry, cost);
         }
-        // The next write's replacement reads the queue tails; start those
-        // misses now, while this write's caller gets on with its work.
-        for v in &q.fifo {
-            for i in 0..2 {
-                if let Some(e) = v.get(i) {
-                    e.prefetch_header();
-                }
-            }
-        }
-        self.take(&mut q)
     }
 
     /// Remove `key`: whether it was present (an expired entry is removed
@@ -1554,6 +1615,37 @@ impl Shard {
         q.mark_dead(e, guard);
         q.maybe_compact();
         (found, self.take(&mut q))
+    }
+
+    /// [`del`](Self::del) of each `(hash, key)` in turn, in one hold of the
+    /// mutex, handing each one's answer to `found` as it is known. Keep
+    /// runs short, as for [`store_many`](Self::store_many).
+    pub fn del_many<'k>(
+        &self,
+        keys: impl IntoIterator<Item = (u64, &'k [u8])>,
+        mut now: impl FnMut() -> u64,
+        guard: &Guard,
+        mut found: impl FnMut(bool),
+    ) -> Retired {
+        let mut q = self.q.lock();
+        let mut removed = false;
+        for (hash, key) in keys {
+            let Some(e) = self.index.remove(&mut q.w, hash, key, guard) else {
+                found(false);
+                continue;
+            };
+            let live = !e.expired_by(&mut now);
+            if !live {
+                q.expired += 1;
+            }
+            q.mark_dead(e, guard);
+            removed = true;
+            found(live);
+        }
+        if removed {
+            q.maybe_compact();
+        }
+        self.take(&mut q)
     }
 
     /// Reclaim `e`, which a reader found expired, if the mutex is free. A
@@ -1584,8 +1676,10 @@ impl Shard {
     /// has passed wait for the next pass.
     pub fn crawl(&self, budget: usize, ms: u64, guard: &Guard) -> Crawled {
         let mut c = Crawled::default();
+        // Slots read; a block skipped unread counts as one.
+        let mut read = 0;
         let mut q = self.q.lock();
-        while c.scanned < budget {
+        while read < budget {
             let (queue, at) = q.crawl;
             let fifo = &q.fifo[queue as usize];
             let (len, popped) = (fifo.len(), fifo.popped);
@@ -1599,7 +1693,14 @@ impl Shard {
                 }
                 continue;
             }
-            let end = len.min(pos + budget - c.scanned);
+            let (due, block_end) = fifo.due(pos, ms);
+            if !due {
+                c.scanned += block_end - pos;
+                read += 1;
+                q.crawl = (queue, popped + block_end as u64);
+                continue;
+            }
+            let end = block_end.min(pos + budget - read);
             for i in pos..end {
                 let Queues {
                     w, fifo: queues, ..
@@ -1617,6 +1718,7 @@ impl Shard {
                 }
             }
             c.scanned += end - pos;
+            read += end - pos;
             q.crawl = (queue, popped + end as u64);
         }
         q.expired += c.expired as u64;
@@ -1770,6 +1872,79 @@ mod tests {
             );
         }
         live
+    }
+
+    /// Writes and deletes made a run at a time in one hold of the mutex
+    /// leave the shard exactly as the same calls one by one do: the same
+    /// entries resident, in the same queues and states, the same evicted.
+    #[test]
+    fn runs_of_writes_and_deletes_match_single_ones() {
+        let (a, b) = (Shard::new(200 << 10), Shard::new(200 << 10));
+        let g = epoch::pin();
+        let mut rng = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let value = [7u8; 300];
+        let mut ms = 1;
+        for round in 0..600 {
+            let run: Vec<(usize, usize, u64)> = (0..20)
+                .map(|_| {
+                    let r = next();
+                    let deadline = if r % 7 == 0 { ms + 5_000 } else { 0 };
+                    (
+                        (r % 3_000) as usize,
+                        50 + (r >> 20) as usize % 250,
+                        deadline,
+                    )
+                })
+                .collect();
+            let entries = |s: &[(usize, usize, u64)]| -> Vec<Entry> {
+                s.iter()
+                    .map(|&(i, n, d)| Entry::new(&key(i), &value[..n], h(&key(i)), d))
+                    .collect()
+            };
+            let ttl = run.iter().any(|r| r.2 != 0);
+            a.store_many(entries(&run), ttl, || ms, &g);
+            for e in entries(&run) {
+                b.store(e, || ms, &g);
+            }
+            for _ in 0..10 {
+                let i = (next() % 3_000) as usize;
+                assert_eq!(hit(&a, i), hit(&b, i));
+            }
+            if round % 5 == 0 {
+                let keys: Vec<Vec<u8>> = (0..12).map(|_| key((next() % 3_000) as usize)).collect();
+                let mut found = Vec::new();
+                a.del_many(
+                    keys.iter().map(|k| (h(k), &k[..])),
+                    || ms,
+                    &g,
+                    |f| found.push(f),
+                );
+                let want: Vec<bool> = keys.iter().map(|k| b.del(h(k), k, || ms, &g).0).collect();
+                assert_eq!(found, want);
+            }
+            ms += 100;
+        }
+        assert!(a.stats.evictions.load(Relaxed) > 1_000);
+        assert!(a.stats.expired.load(Relaxed) > 0);
+        assert_eq!(
+            a.stats.evictions.load(Relaxed),
+            b.stats.evictions.load(Relaxed)
+        );
+        assert_eq!(a.stats.expired.load(Relaxed), b.stats.expired.load(Relaxed));
+        assert_eq!(walk(&a.q.lock()), walk(&b.q.lock()));
+        assert_eq!(a.used_bytes(), b.used_bytes());
+        for i in 0..3_000 {
+            assert_eq!(queue_of(&a, i), queue_of(&b, i), "key {i}");
+            if queue_of(&a, i).is_some() {
+                assert_eq!(state_of(&a, i), state_of(&b, i), "key {i}");
+            }
+        }
     }
 
     #[test]
@@ -2857,7 +3032,6 @@ mod tests {
         let (mut scanned, mut expired) = (0, 0);
         loop {
             let c = s.crawl(budget, ms, &g);
-            assert!(c.scanned <= budget);
             scanned += c.scanned;
             expired += c.expired;
             if c.done {
@@ -2865,6 +3039,50 @@ mod tests {
             }
             between();
         }
+    }
+
+    /// Blocks whose entries are all due later, or never, are passed over
+    /// unread, each for one slot of the budget; a block with one entry due
+    /// is read whole.
+    #[test]
+    fn a_crawl_skips_blocks_with_nothing_due() {
+        let s = Shard::new(1 << 24);
+        let n = 5 * BLOCK;
+        let soon = 3 * BLOCK + 17;
+        for i in 0..n {
+            let deadline = match i {
+                _ if i == soon => 100,
+                _ if i % 2 == 0 => 10_000,
+                _ => 0,
+            };
+            set_ttl(&s, i, 8, deadline, 1);
+        }
+        let g = epoch::pin();
+        let c = s.crawl(16, 50, &g);
+        assert!(c.done, "five blocks skipped in a budget of 16");
+        assert_eq!((c.scanned, c.expired), (n, 0));
+        // An overwrite fills its old slot in the first block: that block
+        // is due from the new entry's deadline on.
+        set_ttl(&s, 10, 8, 150, 1);
+        // Past both deadlines: their blocks are read in chunks, no other.
+        let mut calls = 0;
+        let (mut scanned, mut expired) = (0, 0);
+        loop {
+            let c = s.crawl(256, 200, &g);
+            calls += 1;
+            scanned += c.scanned;
+            expired += c.expired;
+            if c.done {
+                break;
+            }
+        }
+        assert_eq!((scanned, expired), (n, 2));
+        assert!(calls <= 2 * BLOCK / 256 + 1, "{calls} calls");
+        assert!(get(&s, &key(soon)).is_none() && get(&s, &key(10)).is_none());
+        // Past the rest: every block is due, and every entry with a
+        // deadline goes.
+        assert_eq!(crawl_pass(&s, 256, 20_000, || {}), (n, n / 2 - 1));
+        assert_eq!(s.len(), n / 2 - 1);
     }
 
     /// The crawler's own reclaims make the queues compact under it in a

@@ -1006,6 +1006,12 @@ fn take(class: usize) -> (usize, usize) {
     {
         return (p, class);
     }
+    carve(class)
+}
+
+/// A chunk carved for `class` and its class (see [`Pages::carve_large`]).
+fn carve(class: usize) -> (usize, usize) {
+    let size = class_size(class);
     // Not under the class's lock: carving takes the pool's.
     let mut pages = PAGES.lock();
     if size > MAGAZINE_MAX {
@@ -1114,13 +1120,161 @@ fn anon_layout(len: usize) -> std::alloc::Layout {
     std::alloc::Layout::from_size_align(len, 4096).expect("mapping layout")
 }
 
-/// Per-thread chunk caches, one list per class that has one; drained to
-/// [`CENTRAL`] when the thread exits.
-struct Magazines([Vec<usize>; MAGAZINES]);
+/// Per-thread chunk caches: one list per class that has a magazine, and
+/// a few free chunks of the classes above [`MAGAZINE_MAX`] ([`Kept`]);
+/// drained to [`CENTRAL`] when the thread exits.
+struct Magazines {
+    small: [Vec<usize>; MAGAZINES],
+    large: Kept,
+}
+
+/// Free chunks above [`MAGAZINE_MAX`] that a thread keeps for its own next
+/// allocations, at most [`KEEP_CHUNKS`] of them and [`KEEP_BYTES`] in all:
+/// a magazine bounded in bytes rather than one per class, since these
+/// classes are many and their chunks long. A writer frees about as many
+/// chunks as it allocates (what it replaced or evicted, when its epoch
+/// flush frees them), so without these each write of a large value took
+/// its class's lock twice, or the pool's when the list was empty, and
+/// several workers writing one size queued on that one lock
+/// (docs/performance.md, round 42). Like the magazines, they move to and
+/// from the lists several chunks to a lock, and are not counted as free
+/// anywhere: the cache charges them as resident memory no entry holds.
+struct Kept {
+    /// Chunks and their classes, the most recently freed last.
+    chunks: Vec<(usize, u16)>,
+    bytes: usize,
+    /// The class the last refill was for.
+    last: u16,
+}
+
+impl Kept {
+    const fn new() -> Self {
+        Self {
+            chunks: Vec::new(),
+            bytes: 0,
+            last: u16::MAX,
+        }
+    }
+
+    /// A chunk for `class` and its class: a kept one of its own class or
+    /// the shortest up to [`slack`] longer, as a carved chunk may be; else
+    /// off the class's list, with up to half of what may be kept of the
+    /// chunks behind it; else carved. `limit` is [`KEEP_BYTES`].
+    #[inline]
+    fn take(&mut self, class: usize, limit: usize) -> (usize, usize) {
+        let size = class_size(class);
+        let most = size + slack(size);
+        let mut best: Option<(usize, usize)> = None;
+        for (i, &(_, c)) in self.chunks.iter().enumerate().rev() {
+            let len = class_size(c as usize);
+            if len == size {
+                best = Some((i, len));
+                break;
+            }
+            if len > size && len <= most && best.is_none_or(|(_, b)| len < b) {
+                best = Some((i, len));
+            }
+        }
+        if let Some((i, len)) = best {
+            let (p, c) = self.chunks.remove(i);
+            self.bytes -= len;
+            return (p, c as usize);
+        }
+        self.refill(class, limit)
+    }
+
+    /// A chunk of `class` off its list, and up to half the room left here
+    /// filled from the same list under the same lock; or carved, as many
+    /// at once if the last refill was for this class too. A cache of one
+    /// value size carves one chunk in five: its lists are emptied into the
+    /// pool whenever nothing in the pool fits, and its writes then find
+    /// them empty until the frees catch up.
+    #[cold]
+    fn refill(&mut self, class: usize, limit: usize) -> (usize, usize) {
+        let size = class_size(class);
+        let room = limit.saturating_sub(self.bytes) / 2;
+        let more = (room / size).min((KEEP_CHUNKS - self.chunks.len()) / 2);
+        let again = std::mem::replace(&mut self.last, class as u16) == class as u16;
+        if LISTED[class / 64].load(Relaxed) & (1 << (class % 64)) != 0 {
+            let mut c = CENTRAL[class].lock();
+            if let Some(p) = c.pop(size) {
+                for _ in 0..more {
+                    let Some(q) = c.pop(size) else { break };
+                    self.chunks.push((q, class as u16));
+                    self.bytes += size;
+                }
+                return (p, class);
+            }
+        }
+        if !again || more == 0 {
+            return carve(class);
+        }
+        let mut pages = PAGES.lock();
+        let first = pages.carve_large(size);
+        for _ in 0..more {
+            let (q, c) = pages.carve_large(size);
+            self.chunks.push((q, c as u16));
+            self.bytes += class_size(c);
+        }
+        first
+    }
+
+    /// Keep the free chunk `p` of `class`. When that is past the bounds,
+    /// the older half goes back to the lists first, a lock per class.
+    #[inline]
+    fn keep(&mut self, p: usize, class: usize, limit: usize) {
+        let size = class_size(class);
+        if self.chunks.len() == KEEP_CHUNKS || self.bytes + size > limit {
+            self.spill((self.chunks.len() / 2).max(1));
+            if self.bytes + size > limit {
+                // Longer than may be kept at all (a small cache).
+                CENTRAL[class].lock().push(p, size);
+                return;
+            }
+        }
+        self.chunks.push((p, class as u16));
+        self.bytes += size;
+    }
+
+    /// Give the `n` oldest kept chunks (all, if `n` is more) back to their
+    /// classes' lists, taking each class's lock once.
+    #[cold]
+    fn spill(&mut self, n: usize) {
+        let n = n.min(self.chunks.len());
+        let out = &mut self.chunks[..n];
+        out.sort_unstable_by_key(|&(_, class)| class);
+        for run in out.chunk_by(|a, b| a.1 == b.1) {
+            let class = run[0].1 as usize;
+            let size = class_size(class);
+            self.bytes -= size * run.len();
+            let mut c = CENTRAL[class].lock();
+            for &(p, _) in run {
+                c.push(p, size);
+            }
+        }
+        self.chunks.drain(..n);
+    }
+}
+
+/// What a thread may keep of the chunks above [`MAGAZINE_MAX`] ([`Kept`]),
+/// in bytes ([`keep_for`]) and in chunks. 128 KiB is what a writer retires
+/// of large values between two flushes (`FLUSH_BYTES` in the crate root),
+/// and so about what one flush frees at a time.
+static KEEP_BYTES: AtomicUsize = AtomicUsize::new(KEEP_MAX);
+const KEEP_MAX: usize = 128 << 10;
+const KEEP_CHUNKS: usize = 32;
+
+/// Size what each thread keeps of the chunks above [`MAGAZINE_MAX`] to a
+/// cache of `capacity` bytes: 1/1024 of it, up to 128 KiB. It is resident
+/// memory no entry holds, which the cache takes off its entries' budget,
+/// so a small cache keeps less.
+pub(crate) fn keep_for(capacity: usize) {
+    KEEP_BYTES.store((capacity / 1024).min(KEEP_MAX), Relaxed);
+}
 
 impl Magazines {
     fn flush(&mut self) {
-        for (class, v) in self.0.iter_mut().enumerate() {
+        for (class, v) in self.small.iter_mut().enumerate() {
             if !v.is_empty() {
                 let size = class_size(class);
                 let mut c = CENTRAL[class].lock();
@@ -1129,6 +1283,7 @@ impl Magazines {
                 }
             }
         }
+        self.large.spill(usize::MAX);
     }
 }
 
@@ -1139,8 +1294,10 @@ impl Drop for Magazines {
 }
 
 thread_local! {
-    static MAG: RefCell<Magazines> =
-        RefCell::new(Magazines(std::array::from_fn(|_| Vec::new())));
+    static MAG: RefCell<Magazines> = RefCell::new(Magazines {
+        small: std::array::from_fn(|_| Vec::new()),
+        large: Kept::new(),
+    });
 }
 
 /// A [`STEP`]-aligned chunk of at least `size` bytes and its class, which
@@ -1152,12 +1309,14 @@ pub fn alloc(size: usize) -> Option<(NonNull<u8>, u16)> {
     let n = batch(class);
     let (p, class) = loop {
         let (p, class) = if n == 0 {
-            take(class)
+            MAG.try_with(|m| m.borrow_mut().large.take(class, KEEP_BYTES.load(Relaxed)))
+                // The thread is tearing down its TLS, as below.
+                .unwrap_or_else(|_| take(class))
         } else {
             let p = MAG
                 .try_with(|m| {
                     let mut m = m.borrow_mut();
-                    let v = &mut m.0[class];
+                    let v = &mut m.small[class];
                     match v.pop() {
                         Some(p) => p,
                         None => {
@@ -1228,13 +1387,26 @@ pub fn free(p: NonNull<u8>, class: u16) {
     let p = p.as_ptr() as usize;
     debug_assert!(!in_use(p));
     let n = batch(class);
-    if n == 0 || (EVACUATING.load(Relaxed) != 0 && in_evacuating(p)) {
+    if EVACUATING.load(Relaxed) != 0 && in_evacuating(p) {
         CENTRAL[class].lock().push(p, class_size(class));
+        return;
+    }
+    if n == 0 {
+        if MAG
+            .try_with(|m| {
+                m.borrow_mut()
+                    .large
+                    .keep(p, class, KEEP_BYTES.load(Relaxed))
+            })
+            .is_err()
+        {
+            CENTRAL[class].lock().push(p, class_size(class));
+        }
         return;
     }
     let done = MAG.try_with(|m| {
         let mut m = m.borrow_mut();
-        let v = &mut m.0[class];
+        let v = &mut m.small[class];
         v.push(p);
         if v.len() > 2 * n {
             let size = class_size(class);
@@ -1706,6 +1878,86 @@ mod tests {
         freer.join().unwrap();
         let (p, c) = alloc(128).unwrap();
         free(p, c);
+    }
+
+    /// A thread keeps the chunks above `MAGAZINE_MAX` it frees for its
+    /// next allocations, newest first, and serves a size from a kept chunk
+    /// up to `slack` longer; within its bounds, and the older half goes
+    /// back to the lists when they are reached.
+    #[test]
+    fn large_chunks_are_kept_for_the_thread() {
+        let limit = 64 << 10;
+        let mut kept = Kept::new();
+        let class = class_of(8000).unwrap();
+        let held: Vec<(usize, usize)> = (0..4).map(|_| take(class)).collect();
+        for &(p, c) in &held {
+            kept.keep(p, c, limit);
+        }
+        assert_eq!(kept.chunks.len(), 4);
+        let newest = held[3];
+        assert_eq!(kept.take(class, limit), newest, "the newest is taken first");
+        kept.keep(newest.0, newest.1, limit);
+
+        // A chunk a little longer serves when none of the size is kept, and
+        // one much longer does not.
+        for other in [(8000 + slack(8000)) / STEP - 1, class_of(16_000).unwrap()] {
+            let mut k = Kept::new();
+            let longer = k.take(other, limit);
+            k.keep(longer.0, longer.1, limit);
+            // (Carving may have made it longer still.)
+            let fits = class_size(longer.1) <= 8000 + slack(8000);
+            let got = k.take(class, limit);
+            assert_eq!(got == longer, fits);
+            if got != longer {
+                k.keep(got.0, got.1, limit);
+            } else {
+                k.keep(longer.0, longer.1, limit);
+            }
+            k.spill(usize::MAX);
+            assert!(k.chunks.is_empty() && k.bytes == 0);
+        }
+
+        // The bounds hold however much is freed.
+        let more: Vec<(usize, usize)> = (0..40).map(|_| take(class)).collect();
+        for &(p, c) in &more {
+            kept.keep(p, c, limit);
+            assert!(kept.bytes <= limit && kept.chunks.len() <= KEEP_CHUNKS);
+            assert_eq!(
+                kept.bytes,
+                kept.chunks
+                    .iter()
+                    .map(|&(_, c)| class_size(c as usize))
+                    .sum::<usize>()
+            );
+        }
+        kept.spill(usize::MAX);
+        assert!(kept.chunks.is_empty() && kept.bytes == 0);
+    }
+
+    /// Two refills in a row for one class carve several chunks under one
+    /// lock when its list has none, and keep those past the first.
+    #[test]
+    fn a_class_refilled_twice_carves_ahead() {
+        let limit = 64 << 10;
+        let mut kept = Kept::new();
+        // A size no other test uses, so its list stays empty.
+        let class = class_of(9_904).unwrap();
+        let first = kept.take(class, limit);
+        assert!(kept.chunks.is_empty(), "one refill carves one chunk");
+        let second = kept.take(class, limit);
+        let ahead = kept.chunks.len();
+        assert!(ahead >= 1, "the second carves ahead");
+        assert!(kept.bytes <= limit, "{} kept", kept.bytes);
+        let mut all = vec![first, second];
+        all.extend(kept.chunks.iter().map(|&(p, c)| (p, c as usize)));
+        all.sort_unstable();
+        for w in all.windows(2) {
+            assert!(w[0].0 + class_size(w[0].1) <= w[1].0, "distinct chunks");
+        }
+        kept.keep(first.0, first.1, limit);
+        kept.keep(second.0, second.1, limit);
+        kept.spill(usize::MAX);
+        assert!(kept.chunks.is_empty() && kept.bytes == 0);
     }
 
     impl Pages {

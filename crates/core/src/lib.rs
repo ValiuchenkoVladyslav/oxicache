@@ -91,6 +91,12 @@ const SMALL_CACHE: usize = 128 << 20;
 /// The most keys one [`Cache::prefetch`] call takes.
 pub const PREFETCH_MAX: usize = 32;
 
+/// Writes of a batch [`Cache::set_many`] and [`Cache::del_many`] take at a
+/// time, storing those of one shard in one hold of its mutex: enough that
+/// a few shards each get several, few enough that a hold stays short for
+/// the shard's other writers.
+pub const WRITE_RUN: usize = 32;
+
 pub struct Cache {
     shards: Box<[Shard]>,
     shift: u32,
@@ -143,6 +149,7 @@ impl Cache {
         if capacity.get() < SMALL_CACHE {
             slab::use_small_units();
         }
+        slab::keep_for(capacity.get());
         Self {
             shards: (0..n).map(|_| Shard::new(per)).collect(),
             shift: 64 - n.trailing_zeros(),
@@ -357,25 +364,46 @@ impl Cache {
     /// every key are prefetched first, so the insert's key-compare misses
     /// overlap across the batch instead of stalling inside a shard's
     /// critical section.
+    ///
+    /// Entries are taken [`WRITE_RUN`] at a time, and those of one run that
+    /// fall in the same shard are stored in one hold of its mutex, in their
+    /// order: a shard sees its writes in the order given, so the outcome
+    /// (what is stored, replaced and evicted) is the one storing them one
+    /// by one would have.
     pub fn set_many<'a, I>(&self, entries: I) -> std::result::Result<(), TooLarge>
     where
         I: IntoIterator<Item = (&'a [u8], &'a [u8], u64)>,
+        I::IntoIter: Clone,
     {
         let entries = entries.into_iter();
+        for (k, v, _) in entries.clone() {
+            shard::check_fits(k, v.len(), self.per_shard)?;
+        }
+        let mut entries = entries.peekable();
         let guard = epoch::pin();
         let mut now = Now::new(self);
-        let mut located: Vec<(&Shard, Entry)> = Vec::with_capacity(entries.size_hint().0);
-        for (k, v, ttl) in entries {
-            // A later item that does not fit drops the entries built so
-            // far, unstored.
-            located.push(self.prepare(k, v, ttl, &mut now, &guard)?);
-        }
-        for (shard, e) in &located {
-            shard.prefetch_entries(e.hash(), &guard);
-        }
         let mut retired = Retired::default();
-        for (shard, e) in located {
-            retired += shard.store(e, || now.get(), &guard);
+        while entries.peek().is_some() {
+            let mut run: [Option<(&Shard, Entry)>; WRITE_RUN] = [const { None }; WRITE_RUN];
+            let (mut n, mut ttl) = (0, false);
+            for (k, v, t) in entries.by_ref().take(WRITE_RUN) {
+                run[n] = Some(self.prepare(k, v, t, &mut now, &guard)?);
+                ttl |= t != 0;
+                n += 1;
+            }
+            for (shard, e) in run[..n].iter().flatten() {
+                shard.prefetch_entries(e.hash(), &guard);
+            }
+            for i in 0..n {
+                let Some((shard, _)) = run[i] else {
+                    continue;
+                };
+                let same = run[i..n]
+                    .iter_mut()
+                    .filter(|s| s.as_ref().is_some_and(|(o, _)| std::ptr::eq(*o, shard)))
+                    .filter_map(|s| s.take().map(|(_, e)| e));
+                retired += shard.store_many(same, ttl, || now.get(), &guard);
+            }
         }
         collect(&guard, retired);
         Ok(())
@@ -416,33 +444,62 @@ impl Cache {
     }
 
     /// Delete many keys under a single epoch pin, reporting each result to
-    /// `f`. Buckets and candidate entries are prefetched up front, as in
-    /// [`set_many`](Self::set_many).
+    /// `f`, in order. Buckets and candidate entries are prefetched up front,
+    /// and each shard's keys among [`WRITE_RUN`] in a row are deleted in one
+    /// hold of its mutex, as in [`set_many`](Self::set_many).
     pub fn del_many<'a, I, F>(&self, keys: I, mut f: F)
     where
         I: IntoIterator<Item = &'a [u8]>,
         F: FnMut(bool),
     {
         let guard = epoch::pin();
-        let keys = keys.into_iter();
-        let mut located: Vec<(&Shard, u64, &'a [u8])> = Vec::with_capacity(keys.size_hint().0);
-        for k in keys {
-            let (shard, hash) = self.locate(k);
-            shard.prefetch(hash, &guard);
-            located.push((shard, hash, k));
-        }
-        for (shard, hash, _) in &located {
-            shard.prefetch_entries(*hash, &guard);
-        }
-        let total = located.len() as u64;
+        let mut keys = keys.into_iter().peekable();
+        let (mut total, mut hits) = (0, 0);
         let mut retired = Retired::default();
-        let mut hits = 0;
         let mut now = Now::new(self);
-        for (shard, hash, k) in located {
-            let (found, r) = shard.del(hash, k, || now.get(), &guard);
-            hits += found as u64;
-            retired += r;
-            f(found);
+        while keys.peek().is_some() {
+            let mut run: [(Option<&Shard>, u64, &[u8]); WRITE_RUN] = [(None, 0, &[]); WRITE_RUN];
+            let mut n = 0;
+            for k in keys.by_ref().take(WRITE_RUN) {
+                let (shard, hash) = self.locate(k);
+                shard.prefetch(hash, &guard);
+                run[n] = (Some(shard), hash, k);
+                n += 1;
+            }
+            for (shard, hash, _) in &run[..n] {
+                if let Some(shard) = shard {
+                    shard.prefetch_entries(*hash, &guard);
+                }
+            }
+            let mut found = [false; WRITE_RUN];
+            for i in 0..n {
+                let Some(shard) = run[i].0 else {
+                    continue;
+                };
+                // This shard's keys from here on, by position.
+                let (mut at, mut m) = ([0u8; WRITE_RUN], 0);
+                for (j, r) in run.iter_mut().enumerate().take(n).skip(i) {
+                    if r.0.is_some_and(|o| std::ptr::eq(o, shard)) {
+                        r.0 = None;
+                        at[m] = j as u8;
+                        m += 1;
+                    }
+                }
+                let mut next = at[..m].iter();
+                retired += shard.del_many(
+                    at[..m]
+                        .iter()
+                        .map(|&j| (run[j as usize].1, run[j as usize].2)),
+                    || now.get(),
+                    &guard,
+                    |hit| found[usize::from(*next.next().unwrap())] = hit,
+                );
+            }
+            for &hit in &found[..n] {
+                hits += u64::from(hit);
+                f(hit);
+            }
+            total += n as u64;
         }
         self.counters.dels(&guard, hits, total - hits);
         collect(&guard, retired);
@@ -675,9 +732,15 @@ const CRAWL_CHUNK: usize = 256;
 /// many expired entries halves the wait, one that finds few doubles it.
 const CRAWL_MIN_WAIT: u64 = 1_000;
 const CRAWL_MAX_WAIT: u64 = 60_000;
-/// How long the crawler thread sleeps between steps mid-pass, and when no
-/// pass is due.
-const CRAWL_PAUSE: Duration = Duration::from_millis(1);
+/// How long the crawler thread works at a wakeup while a pass or a resize
+/// is under way, a step at a time (each a short hold of a shard's mutex),
+/// and how long it then sleeps; and how long it sleeps when neither is.
+/// A tenth of a CPU in bursts every 10 ms rather than a step every
+/// millisecond: the thread shares the workers' CPUs, and most of what a
+/// wakeup a millisecond cost was the wakeup (round 41). Less than a tenth
+/// falls behind a cache of millions of short-lived entries.
+const CRAWL_BUDGET: Duration = Duration::from_millis(1);
+const CRAWL_PAUSE: Duration = Duration::from_millis(10);
 const CRAWL_IDLE: Duration = Duration::from_millis(100);
 /// How often the crawler thread fits the slab into the budget
 /// ([`Cache::rebalance`]).
@@ -781,13 +844,19 @@ pub fn spawn_crawler(cache: &Arc<Cache>) -> std::thread::JoinHandle<()> {
                             cache.rebalance();
                         }
                         cache.relocate();
-                        let migrating = cache.migrate();
+                        let start = std::time::Instant::now();
+                        let busy = loop {
+                            let busy = cache.migrate() | crawler.step(&cache);
+                            if !busy || start.elapsed() >= CRAWL_BUDGET {
+                                break busy;
+                            }
+                        };
                         epoch::pin().flush();
                         // This thread frees what moving entries retires and
                         // never allocates from its cache.
                         slab::flush_thread_cache();
                         slab::settle();
-                        crawler.step(&cache) | migrating
+                        busy
                     }
                     None => return,
                 };
@@ -1202,6 +1271,47 @@ mod tests {
         assert_eq!(s.expired, 2);
     }
 
+    /// Batches longer than a run, over several shards: every shard's
+    /// writes are made in the order given, so the last write of a key wins
+    /// wherever it falls, and each DEL answers as it would alone (a key
+    /// deleted twice is found once), in order.
+    #[test]
+    fn batches_grouped_by_shard_keep_order() {
+        let c = Cache::for_tests(1 << 20, 4);
+        let keys: Vec<Vec<u8>> = (0..70).map(|i| format!("k{i}").into_bytes()).collect();
+        let mut sets: Vec<(&[u8], Vec<u8>, u64)> =
+            keys.iter().map(|k| (&k[..], k.clone(), 0)).collect();
+        // k0 written again in the second and third runs, k1 later in its own.
+        sets.push((&keys[0], b"second".to_vec(), 0));
+        sets.insert(40, (&keys[1], b"mid".to_vec(), 0));
+        sets.push((&keys[0], b"last".to_vec(), 0));
+        sets.push((&keys[2], b"brief".to_vec(), 1_000));
+        c.set_many(sets.iter().map(|(k, v, t)| (*k, &v[..], *t)))
+            .unwrap();
+        assert_eq!(c.len(), 70);
+        assert_eq!(c.get(&keys[0]).unwrap().value(), b"last");
+        assert_eq!(c.get(&keys[1]).unwrap().value(), b"mid");
+        assert_eq!(c.get(&keys[69]).unwrap().value(), b"k69");
+        c.advance(2_000);
+        assert!(c.get(&keys[2]).is_none(), "the last write's TTL holds");
+
+        let mut dels: Vec<&[u8]> = keys.iter().step_by(2).map(|k| &k[..]).collect();
+        dels.insert(5, &keys[4]);
+        dels.push(b"missing");
+        dels.push(&keys[68]);
+        let mut found = Vec::new();
+        c.del_many(dels.iter().copied(), |f| found.push(f));
+        let mut want = vec![true; 35];
+        want[1] = false; // k2 expired
+        want.insert(5, false); // k4 deleted already, at 2
+        want.push(false);
+        want.push(false);
+        assert_eq!(found, want);
+        assert_eq!(c.len(), 35);
+        let s = c.stats();
+        assert_eq!((s.del_hits, s.del_misses), (34, 4));
+    }
+
     /// The entry header holds key and value lengths as `u32`: a longer
     /// value is too large however big the shard, not a panic.
     #[test]
@@ -1284,6 +1394,25 @@ mod tests {
         for k in 0..i {
             assert!(c.get_in(&k.to_le_bytes(), &g).is_some(), "{k} lost");
         }
+    }
+
+    /// The crawler thread, working in bursts, reclaims a mass of expired
+    /// entries nobody reads within a few passes.
+    #[test]
+    fn spawned_crawler_reclaims_in_the_background() {
+        let c = Arc::new(Cache::for_tests(64 << 20, 4));
+        let t = spawn_crawler(&c);
+        for i in 0..100_000u32 {
+            c.set_ex(&i.to_le_bytes(), b"v", 50).unwrap();
+        }
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        while !c.is_empty() && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(c.is_empty(), "{} left", c.len());
+        assert_eq!(c.stats().expired, 100_000);
+        drop(c);
+        t.join().unwrap();
     }
 
     #[test]

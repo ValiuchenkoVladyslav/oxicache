@@ -25,8 +25,8 @@ use tracing::{debug, info, warn};
 
 use crate::error::{Error, Result};
 use crate::metrics::Metrics;
-use crate::worker::{FrontId, NewConn, Next, Session, Waker, Workers};
-use oxicache_core::{Cache, Entry, TooLarge, Vacant};
+use crate::worker::{FrontId, NewConn, Next, Session, Waker, Warm, Workers};
+use oxicache_core::{Cache, Entry, TooLarge, Vacant, WRITE_RUN};
 
 /// Largest request body accepted from an authenticated peer.
 pub const MAX_FRAME: usize = wire::MAX_FRAME;
@@ -41,6 +41,12 @@ pub const MAX_RESPONSE: usize = wire::MAX_FRAME;
 /// on both front ends: a burst of pipelined requests cannot queue
 /// unbounded output.
 pub(crate) const MAX_OUT: usize = 1 << 20;
+/// GET values shorter than this are copied into the answer; longer ones are
+/// queued as their entry's handle (see [`value`]). A handle costs two locked
+/// operations on the entry's header (on a hot key, lines the workers take
+/// turns writing) and a piece and an iovec of its own; up to about 1.5 KiB
+/// the copy is cheaper (docs/performance.md, round 40).
+const COPY_VALUE_BELOW: usize = 1536;
 /// How long in-flight connections get to finish their current batch at shutdown.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Hard cap from accept to a successful AUTH, on both front ends. It is not
@@ -487,11 +493,36 @@ fn wait_closed(shared: &Shared, timeout: Duration) {
     }
 }
 
+/// How long the kernel holds a connection that has sent nothing before it
+/// is accepted all the same (`TCP_DEFER_ACCEPT`), as long as the AUTH
+/// deadline. The kernel counts it in SYN-ACK retransmissions: 30 s is five,
+/// which a silent peer answers 31 s in.
+const DEFER_ACCEPT_SECS: libc::c_int = AUTH_TIMEOUT.as_secs() as libc::c_int;
+
 /// A listening socket with `SO_REUSEADDR`, shared by both front ends.
 fn listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
     use socket2::{Domain, Protocol, Socket, Type};
     let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
     socket.set_reuse_address(true)?;
+    // Every client of both front ends speaks first (an AUTH frame, a TLS
+    // ClientHello, an HTTP request), so a connection is accepted once its
+    // first bytes are in, and a peer that connects and sends nothing takes
+    // no slot under `--max-conns` until the kernel stops waiting for it.
+    // Its AUTH deadline starts when it is accepted. A hint: refused,
+    // connections are accepted as before.
+    // SAFETY: a valid socket and a pointer to a `c_int` of the size given.
+    let r = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_DEFER_ACCEPT,
+            (&DEFER_ACCEPT_SECS as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if r != 0 {
+        debug!(error = %std::io::Error::last_os_error(), "TCP_DEFER_ACCEPT not set");
+    }
     // The worker polls it, so `accept` must not block when a connection
     // that made the listener readable is gone by then.
     socket.set_nonblocking(true)?;
@@ -648,7 +679,19 @@ impl Session for FramedConn {
                 Ok(Some((op, body))) => {
                     used += HEADER_LEN + body.len();
                     if self.authed {
-                        dispatch(op, body, cache, metrics, out, guard);
+                        used += writes(
+                            op,
+                            body,
+                            &input[used..],
+                            self.max_frame,
+                            cache,
+                            metrics,
+                            out,
+                        )
+                        .unwrap_or_else(|| {
+                            dispatch(op, body, cache, metrics, out, guard);
+                            0
+                        });
                     } else if op == Op::Auth as u8 && ct_eq(token, body) {
                         self.authed = true;
                         self.max_frame = MAX_FRAME;
@@ -670,6 +713,32 @@ impl Session for FramedConn {
             }
         };
         (used, next)
+    }
+
+    /// The keys of the complete frames, if there are no more than
+    /// [`WARM_FRAMES`]: a deeper pipeline is [`prefetch_ahead`]'s.
+    fn warm<'a>(&'a self, input: &'a [u8], warm: &mut Warm<'a>) {
+        if !self.authed {
+            return;
+        }
+        let mut keys: [&[u8]; WARM_FRAMES] = [&[]; WARM_FRAMES];
+        let (mut at, mut n) = (0, 0);
+        for i in 0..=WARM_FRAMES {
+            let Ok(Some((op, body))) = split_frame(&input[at..], self.max_frame) else {
+                break;
+            };
+            if i == WARM_FRAMES {
+                return;
+            }
+            at += HEADER_LEN + body.len();
+            if let Some(k) = frame_key(op, body) {
+                keys[n] = k;
+                n += 1;
+            }
+        }
+        for k in &keys[..n] {
+            warm.key(&self.slot.cache, k);
+        }
     }
 
     fn need(&self, input: &[u8]) -> Option<usize> {
@@ -735,8 +804,8 @@ impl Session for FramedConn {
 const LOOKAHEAD: usize = 16;
 
 /// Walk the complete frames at the head of `input` (headers only, at most
-/// [`LOOKAHEAD`] of them) and warm the cache lookups of their GET and SET
-/// keys, so the memory misses of pipelined requests overlap the way a
+/// [`LOOKAHEAD`] of them) and warm the cache lookups of their GET, SET and
+/// DEL keys, so the memory misses of pipelined requests overlap the way a
 /// BATCH's do instead of each stalling in turn. A hint only: answers are
 /// what they would be without it. Returns the bytes of the frames walked;
 /// with fewer than two complete frames nothing is prefetched, since a lone
@@ -761,12 +830,7 @@ fn prefetch_ahead(input: &[u8], max_frame: usize, cache: &Cache, guard: &Guard) 
         };
         at += HEADER_LEN + body.len();
         frames += 1;
-        if op == Op::Get as u8 {
-            keys[n] = body;
-            n += 1;
-        } else if (op == Op::Set as u8 || op == Op::SetEx as u8)
-            && let Ok((k, _, _)) = wire::any_set_body(op, body)
-        {
+        if let Some(k) = frame_key(op, body) {
             keys[n] = k;
             n += 1;
         }
@@ -775,6 +839,117 @@ fn prefetch_ahead(input: &[u8], max_frame: usize, cache: &Cache, guard: &Guard) 
         cache.prefetch(&keys[..n], guard);
     }
     at
+}
+
+/// The most frames a connection's input may hold for [`Session::warm`] to
+/// take their keys: a shallow pipeline, whose look-ahead overlaps little.
+/// A deeper one warms its own.
+const WARM_FRAMES: usize = 2;
+
+/// The key a GET, DEL, SET or SETEX frame looks up.
+#[inline]
+fn frame_key(op: u8, body: &[u8]) -> Option<&[u8]> {
+    if op == Op::Get as u8 || op == Op::Del as u8 {
+        Some(body)
+    } else if op == Op::Set as u8 || op == Op::SetEx as u8 {
+        wire::any_set_body(op, body).ok().map(|(k, _, _)| k)
+    } else {
+        None
+    }
+}
+
+/// Serve a run of pipelined SETs (and SETEXs), or of DELs, that `op` and
+/// `body` start and the frames at the head of `rest` go on, through
+/// [`Cache::set_many`] or [`Cache::del_many`], which take each shard's mutex
+/// once for the run's writes to it. Every frame is answered as it would be
+/// alone, in order: the writes of one shard keep their order, and the
+/// client sent the run without waiting on any of it, so it cannot tell
+/// the shards apart in time. Returns the bytes of `rest` served, or `None`
+/// when `op` starts no run of two or more, for [`dispatch`] to serve.
+#[inline]
+fn writes(
+    op: u8,
+    body: &[u8],
+    rest: &[u8],
+    max_frame: usize,
+    cache: &Cache,
+    metrics: &Metrics,
+    out: &mut FrameWriter,
+) -> Option<usize> {
+    let set = op == Op::Set as u8 || op == Op::SetEx as u8;
+    if !set && op != Op::Del as u8 {
+        return None;
+    }
+    let same = |o: u8| {
+        if set {
+            o == Op::Set as u8 || o == Op::SetEx as u8
+        } else {
+            o == op
+        }
+    };
+    // Cheap test first: the unpipelined case pays a header read.
+    let h = rest.first_chunk::<HEADER_LEN>()?;
+    if !same(h[0]) {
+        return None;
+    }
+    if !set {
+        let mut keys: [&[u8]; WRITE_RUN] = [&[]; WRITE_RUN];
+        keys[0] = body;
+        let (mut n, mut at) = (1, 0);
+        while n < WRITE_RUN {
+            match split_frame(&rest[at..], max_frame) {
+                Ok(Some((o, k))) if same(o) => {
+                    keys[n] = k;
+                    n += 1;
+                    at += HEADER_LEN + k.len();
+                }
+                _ => break,
+            }
+        }
+        if n == 1 {
+            return None;
+        }
+        cache.del_many(keys[..n].iter().copied(), |found| {
+            out.header(if found { Status::Ok } else { Status::NotFound } as u8, 0)
+        });
+        return Some(at);
+    }
+    let mut entries: [(&[u8], &[u8], u64); WRITE_RUN] = [(&[], &[], 0); WRITE_RUN];
+    entries[0] = wire::any_set_body(op, body).ok()?;
+    let (mut n, mut at) = (1, 0);
+    // A frame that does not parse ends the run, to be refused on its own.
+    while n < WRITE_RUN {
+        match split_frame(&rest[at..], max_frame) {
+            Ok(Some((o, b))) if same(o) => match wire::any_set_body(o, b) {
+                Ok(kv) => {
+                    entries[n] = kv;
+                    n += 1;
+                    at += HEADER_LEN + b.len();
+                }
+                Err(_) => break,
+            },
+            _ => break,
+        }
+    }
+    if n == 1 {
+        return None;
+    }
+    let entries = &entries[..n];
+    match cache.set_many(entries.iter().copied()) {
+        Ok(()) => {
+            for _ in entries {
+                out.header(Status::Ok as u8, 0);
+            }
+        }
+        // Something does not fit: store what does, one by one, so each
+        // frame answers for itself.
+        Err(_) => {
+            for &(k, v, ttl) in entries {
+                stored(cache.set_ex(k, v, ttl), metrics, out);
+            }
+        }
+    }
+    Some(at)
 }
 
 /// Constant-time byte comparison (`subtle`), so a wrong token's reply time
@@ -864,13 +1039,14 @@ fn stored(r: std::result::Result<(), TooLarge>, metrics: &Metrics, out: &mut Fra
     }
 }
 
-/// An `Ok` frame carrying `e`'s value: copied while small, referenced from
-/// the cache entry (and read in place by `writev`) once it is not.
+/// An `Ok` frame carrying `e`'s value: copied while shorter than
+/// [`COPY_VALUE_BELOW`], referenced from the cache entry (and read in place
+/// by `writev`) once it is not.
 #[inline]
 fn value(e: &Entry, out: &mut FrameWriter) {
     let v = e.value();
     out.header(Status::Ok as u8, v.len());
-    if v.len() < wire::io::INLINE_BODY {
+    if v.len() < COPY_VALUE_BELOW {
         out.put_slice(v);
     } else {
         let owner = Entry::clone(e).into_raw();
@@ -1000,7 +1176,7 @@ mod tests {
     #[test]
     fn dispatch_roundtrip() {
         let cache = Cache::for_tests(1 << 20, 2);
-        let big = vec![9u8; wire::io::INLINE_BODY * 2];
+        let big = vec![9u8; COPY_VALUE_BELOW * 2];
         let set = |k: &[u8], v: &[u8]| call(&cache, Op::Set as u8, wire::encode_set(k, v));
         let get = |k: &'static [u8]| call(&cache, Op::Get as u8, Bytes::from_static(k));
         let del = |k: &'static [u8]| call(&cache, Op::Del as u8, Bytes::from_static(k));
@@ -1022,7 +1198,7 @@ mod tests {
     #[test]
     fn batch_answers_every_item_in_order() {
         let cache = Cache::for_tests(1 << 20, 1);
-        let big = vec![9u8; wire::io::INLINE_BODY * 2];
+        let big = vec![9u8; COPY_VALUE_BELOW * 2];
         let mut b = wire::BatchEncoder::new();
         b.get(b"k");
         b.set(b"k", b"v");
@@ -1373,6 +1549,88 @@ mod tests {
         drop(writer.await.unwrap());
     }
 
+    /// Runs of pipelined SETs, SETEXs and DELs over several shards, served
+    /// a run at a time: each frame answered as it would be alone, in order.
+    /// A key written twice in a run keeps the later value, a SET that does
+    /// not parse or does not fit is refused alone, and a key deleted twice
+    /// is found once.
+    #[tokio::test]
+    async fn pipelined_runs_of_writes_answer_each_frame() {
+        let cache = Arc::new(Cache::for_tests(1 << 20, 4));
+        let s = serve(&cache, opts());
+        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
+        auth(&mut c).await;
+        let frame = |req: &mut Vec<u8>, op: Op, body: &[u8]| {
+            req.extend_from_slice(&wire::encode_header(op as u8, body.len()));
+            req.extend_from_slice(body);
+        };
+        let key = |i: u32| i.to_le_bytes();
+        let mut req = Vec::new();
+        let mut want: Vec<(Status, &[u8])> = Vec::new();
+        for i in 0..40 {
+            frame(&mut req, Op::Set, &wire::encode_set(&key(i), b"first"));
+            want.push((Status::Ok, b""));
+        }
+        frame(&mut req, Op::Set, &wire::encode_set(&key(3), b"later"));
+        frame(&mut req, Op::Set, b"\xff");
+        frame(
+            &mut req,
+            Op::SetEx,
+            &wire::encode_set_ex(&key(5), b"brief", 60_000),
+        );
+        frame(
+            &mut req,
+            Op::Set,
+            &wire::encode_set(b"big", &vec![0u8; 2 << 20]),
+        );
+        frame(&mut req, Op::Set, &wire::encode_set(&key(6), b"after"));
+        want.extend([
+            (Status::Ok, &b""[..]),
+            (Status::BadRequest, b"*"),
+            (Status::Ok, b""),
+            (Status::TooLarge, b"*"),
+            (Status::Ok, b""),
+        ]);
+        for (i, found) in [
+            (0, true),
+            (1, true),
+            (2, true),
+            (1, false),
+            (99, false),
+            (7, true),
+        ] {
+            frame(&mut req, Op::Del, &key(i));
+            want.push((if found { Status::Ok } else { Status::NotFound }, b""));
+        }
+        for (i, v) in [
+            (3, &b"later"[..]),
+            (5, b"brief"),
+            (6, b"after"),
+            (1, b""),
+            (8, b"first"),
+        ] {
+            frame(&mut req, Op::Get, &key(i));
+            want.push(if v.is_empty() {
+                (Status::NotFound, v)
+            } else {
+                (Status::Ok, v)
+            });
+        }
+        c.write_all(&req).await.unwrap();
+        for (i, (status, body)) in want.into_iter().enumerate() {
+            let mut hdr = [0u8; wire::HEADER_LEN];
+            c.read_exact(&mut hdr).await.unwrap();
+            let (st, len) = wire::decode_header(&hdr);
+            let mut got = vec![0u8; len];
+            c.read_exact(&mut got).await.unwrap();
+            assert_eq!(Status::from_u8(st), Some(status), "frame {i}");
+            if body != b"*" {
+                assert_eq!(got, body, "frame {i}");
+            }
+        }
+        assert_eq!(cache.len(), 40 - 4);
+    }
+
     /// AUTH and the requests after it in one write: the look-ahead that
     /// warms pipelined lookups starts with AUTH, and hits, misses, a
     /// replaced value and a DEL are answered as they would be one by one.
@@ -1630,7 +1888,10 @@ mod tests {
     #[tokio::test]
     async fn shutdown_drains_open_connections() {
         let s = server();
-        let conn = TcpStream::connect(s.local_addr()).await.unwrap();
+        let mut conn = TcpStream::connect(s.local_addr()).await.unwrap();
+        // A first byte, or the listener would not hand it over yet
+        // (`TCP_DEFER_ACCEPT`).
+        conn.write_all(&[Op::Auth as u8]).await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         let run = shut_down(s);
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1788,13 +2049,20 @@ mod tests {
         let cap = Duration::from_millis(500);
         let s = server_with(opts().idle_timeout(None).auth_timeout(cap));
         let mut kept = Vec::new();
+        // Each sends a first byte, or the listener would not hand it over
+        // yet (`TCP_DEFER_ACCEPT`).
+        let open = || async {
+            let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
+            c.write_all(&[Op::Auth as u8]).await.unwrap();
+            c
+        };
         for _ in 0..3 {
             for _ in 0..8 {
-                drop(TcpStream::connect(s.local_addr()).await.unwrap());
+                drop(open().await);
             }
             tokio::time::sleep(Duration::from_millis(30)).await;
             for _ in 0..4 {
-                kept.push(TcpStream::connect(s.local_addr()).await.unwrap());
+                kept.push(open().await);
             }
         }
         for mut c in kept {
@@ -1867,6 +2135,21 @@ mod tests {
             .unwrap();
         assert_eq!(wire::decode_header(&hdr).0, Status::Ok as u8);
         assert_eq!(s.open_connections(), Some(1));
+    }
+
+    /// A peer that connects and sends nothing is not accepted yet
+    /// (`TCP_DEFER_ACCEPT`), so it takes no slot from one that speaks.
+    #[tokio::test]
+    async fn a_silent_connection_takes_no_slot() {
+        let s = server_with(opts().max_connections(NonZeroUsize::new(1)));
+        let addr = s.local_addr();
+        let _silent = TcpStream::connect(addr).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(s.open_connections(), Some(0));
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), auth(&mut c))
+            .await
+            .expect("served beside the silent one");
     }
 
     #[tokio::test]
@@ -2071,7 +2354,8 @@ mod tests {
     }
 
     /// The handshake is under the AUTH cap: a peer that opens a socket to
-    /// a TLS listener and never sends a ClientHello is cut at the deadline.
+    /// a TLS listener and never finishes its ClientHello is cut at the
+    /// deadline.
     #[tokio::test]
     async fn unfinished_tls_handshake_is_cut_at_the_hard_cap() {
         let cap = Duration::from_millis(500);
@@ -2082,6 +2366,9 @@ mod tests {
                 .tls(Some(crate::tls::testing::server())),
         );
         let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
+        // The first byte of a handshake record: the connection is handed
+        // over (`TCP_DEFER_ACCEPT`), and the handshake waits for the rest.
+        c.write_all(&[0x16]).await.unwrap();
         let start = Instant::now();
         let mut rest = Vec::new();
         tokio::time::timeout(cap * 4, c.read_to_end(&mut rest))
