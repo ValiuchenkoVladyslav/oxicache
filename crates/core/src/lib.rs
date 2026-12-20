@@ -731,9 +731,15 @@ const CRAWL_CHUNK: usize = 256;
 /// many expired entries halves the wait, one that finds few doubles it.
 const CRAWL_MIN_WAIT: u64 = 1_000;
 const CRAWL_MAX_WAIT: u64 = 60_000;
-/// How long the crawler thread sleeps between steps mid-pass, and when no
-/// pass is due.
-const CRAWL_PAUSE: Duration = Duration::from_millis(1);
+/// How long the crawler thread works at a wakeup while a pass or a resize
+/// is under way, a step at a time (each a short hold of a shard's mutex),
+/// and how long it then sleeps; and how long it sleeps when neither is.
+/// A tenth of a CPU in bursts every 10 ms rather than a step every
+/// millisecond: the thread shares the workers' CPUs, and most of what a
+/// wakeup a millisecond cost was the wakeup (round 41). Less than a tenth
+/// falls behind a cache of millions of short-lived entries.
+const CRAWL_BUDGET: Duration = Duration::from_millis(1);
+const CRAWL_PAUSE: Duration = Duration::from_millis(10);
 const CRAWL_IDLE: Duration = Duration::from_millis(100);
 /// How often the crawler thread fits the slab into the budget
 /// ([`Cache::rebalance`]).
@@ -837,13 +843,19 @@ pub fn spawn_crawler(cache: &Arc<Cache>) -> std::thread::JoinHandle<()> {
                             cache.rebalance();
                         }
                         cache.relocate();
-                        let migrating = cache.migrate();
+                        let start = std::time::Instant::now();
+                        let busy = loop {
+                            let busy = cache.migrate() | crawler.step(&cache);
+                            if !busy || start.elapsed() >= CRAWL_BUDGET {
+                                break busy;
+                            }
+                        };
                         epoch::pin().flush();
                         // This thread frees what moving entries retires and
                         // never allocates from its cache.
                         slab::flush_thread_cache();
                         slab::settle();
-                        crawler.step(&cache) | migrating
+                        busy
                     }
                     None => return,
                 };
@@ -1381,6 +1393,25 @@ mod tests {
         for k in 0..i {
             assert!(c.get_in(&k.to_le_bytes(), &g).is_some(), "{k} lost");
         }
+    }
+
+    /// The crawler thread, working in bursts, reclaims a mass of expired
+    /// entries nobody reads within a few passes.
+    #[test]
+    fn spawned_crawler_reclaims_in_the_background() {
+        let c = Arc::new(Cache::for_tests(64 << 20, 4));
+        let t = spawn_crawler(&c);
+        for i in 0..100_000u32 {
+            c.set_ex(&i.to_le_bytes(), b"v", 50).unwrap();
+        }
+        let end = std::time::Instant::now() + Duration::from_secs(20);
+        while !c.is_empty() && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(c.is_empty(), "{} left", c.len());
+        assert_eq!(c.stats().expired, 100_000);
+        drop(c);
+        t.join().unwrap();
     }
 
     #[test]
