@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import type { Socket as NetSocket } from "node:net";
 import type { Socket } from "bun";
 import {
   Client,
@@ -640,6 +641,58 @@ describe("reconnect", () => {
       expect(c.isOpen).toBe(false);
       await expect(c.get("a")).rejects.toBeInstanceOf(ClosedError);
       expect(fake.accepts).toBe(2);
+    } finally {
+      fake.stop();
+    }
+  });
+
+  test("close during a reconnect that never authenticates is final, at once", async () => {
+    // Connection 0 hangs up on the first GET; connection 1 never answers
+    // AUTH, so only close() can end the attempt.
+    let closed = 0;
+    const fake = fakeServer((s, n, f) => {
+      if (n === 0) {
+        if (f.tag === Op.Auth) s.write(ok);
+        else s.end();
+      }
+    });
+    try {
+      const c = await Client.connect(tcp({ port: fake.port, token: "any" }));
+      const inflight = c.get("a").finally(() => closed++);
+      await until(() => fake.accepts === 2);
+      await Bun.sleep(20);
+      expect(closed).toBe(0);
+      const t0 = Date.now();
+      c.close();
+      await expect(inflight).rejects.toBeInstanceOf(ClosedError);
+      expect(Date.now() - t0).toBeLessThan(100);
+      await expect(c.get("a")).rejects.toBeInstanceOf(ClosedError);
+      expect(fake.accepts).toBe(2);
+    } finally {
+      fake.stop();
+    }
+  });
+
+  test("a link authenticated just as close() comes is hung up", async () => {
+    // Connection 1 answers AUTH late; close() runs in the same turn as that
+    // answer, after AUTH has resolved but before the reconnect takes the link.
+    const fake = fakeServer((s, n, f) => {
+      if (n === 0 && f.tag !== Op.Auth) s.end();
+      else setTimeout(() => s.write(ok), n === 0 ? 0 : 50);
+    });
+    try {
+      const t = await tcp({ port: fake.port, token: "any" });
+      const c = await Client.connect(t);
+      const inflight = c.get("a");
+      await until(() => fake.accepts === 2);
+      // White-box: the socket the reconnect is opening.
+      const socket = must(
+        (t as unknown as { connecting: NetSocket | null }).connecting,
+      );
+      socket.on("data", () => t.close());
+      await expect(inflight).rejects.toBeInstanceOf(ClosedError);
+      expect(t.isOpen).toBe(false);
+      expect(t.reconnects).toBe(0);
     } finally {
       fake.stop();
     }

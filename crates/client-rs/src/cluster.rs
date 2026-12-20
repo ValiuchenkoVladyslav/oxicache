@@ -28,6 +28,10 @@ use crate::{Batch, Client, Error, Outcome, Result, Tls};
 /// One answer of any kind (a value, a miss, even a refusal) puts it back at
 /// once and clears the count.
 ///
+/// A failure is a connection that was lost or a connect attempt that
+/// failed, not a call: the calls one lost connection fails together are
+/// one failure between them.
+///
 /// There are no request timeouts: a server that accepts connections but
 /// never answers fails nothing, so it is never dropped, and its calls wait
 /// for as long as the connection stays open, which can be forever. Bound
@@ -42,7 +46,8 @@ use crate::{Batch, Client, Error, Outcome, Result, Tls};
 /// see the error than the stale value.
 #[derive(Clone, Copy, Debug)]
 pub struct Failover {
-    /// Connection failures in a row before the server is dropped.
+    /// Connection failures in a row before the server is dropped. Counts
+    /// above 65 535 are taken as 65 535, the most the cluster keeps.
     pub failures: NonZeroU32,
     /// How long a dropped server stays out of the ring.
     pub retry: Duration,
@@ -63,6 +68,10 @@ impl Default for Failover {
 struct Node {
     addr: SocketAddr,
     client: Client,
+    /// The client's [`setbacks`](Client::setbacks) count as of the last
+    /// failure counted, so that the other calls that failed with it are
+    /// not counted again.
+    counted: AtomicU64,
     /// Failures since the last answer and, when the server is dropped, the
     /// millisecond after the cluster's epoch it may be tried again. One
     /// word, so an answering call and a failing call cannot interleave into
@@ -76,6 +85,12 @@ struct Node {
 const DEADLINE_BITS: u32 = 48;
 const DEADLINE_MAX: u64 = (1 << DEADLINE_BITS) - 1;
 const FAILURES_MAX: u32 = (u64::MAX >> DEADLINE_BITS) as u32;
+
+/// The failures `policy` drops a server after, within what the count can
+/// hold: a limit above it could never be reached.
+fn limit(policy: Failover) -> u32 {
+    policy.failures.get().min(FAILURES_MAX)
+}
 
 /// A server that has never failed: in the ring, with nothing to forgive.
 const HEALTHY: u64 = 0;
@@ -112,15 +127,26 @@ impl Node {
         }
     }
 
+    /// Whether a call that failed for want of a connection failed with a
+    /// connection loss or connect attempt not counted yet, and if so count
+    /// it: one lost connection fails every call queued on it, and it is
+    /// one failure. A dead client records nothing more, and each of its
+    /// calls counts.
+    fn new_setback(&self) -> bool {
+        if self.client.is_dead() {
+            return true;
+        }
+        let seen = self.client.setbacks();
+        self.counted.fetch_max(seen, Relaxed) < seen
+    }
+
     /// One connection failure; drops the server once they add up.
     fn failed(&self, failover: Option<Failover>, now: u64) {
         let mut seen = self.health.load(Relaxed);
         loop {
             let failures = failures(seen) + 1;
             let deadline = match failover {
-                Some(policy) if failures >= policy.failures.get() => {
-                    now.saturating_add(retry(policy))
-                }
+                Some(policy) if failures >= limit(policy) => now.saturating_add(retry(policy)),
                 // Below the limit the server stays where it is, in the ring
                 // or in a drop-out window it is already serving.
                 _ => deadline(seen),
@@ -142,7 +168,7 @@ impl Node {
     /// limit so that one failure after it re-drops the server.
     fn drop_out(&self, policy: Failover, now: u64) {
         self.health.store(
-            health(policy.failures.get(), now.saturating_add(retry(policy))),
+            health(limit(policy), now.saturating_add(retry(policy))),
             Relaxed,
         );
     }
@@ -198,7 +224,11 @@ impl Inner {
     /// Feed one call's outcome to the failure policy.
     fn note<T>(&self, node: &Node, result: &Result<T>) {
         match result {
-            Err(e) if unreachable(e) => node.failed(self.failover, self.now()),
+            Err(e) if unreachable(e) => {
+                if node.new_setback() {
+                    node.failed(self.failover, self.now());
+                }
+            }
             _ => node.answered(),
         }
     }
@@ -273,6 +303,9 @@ impl Cluster {
     /// `None` to keep every server in the ring however it behaves: a key
     /// then always goes to its own server and a failure is the call's
     /// error, never a move. `keepalive` is [`Client::connect_with`]'s.
+    ///
+    /// Panics, as [`connect`](Self::connect) does, and also if
+    /// `keepalive` is zero, which would ping non-stop.
     pub async fn connect_with(
         addrs: impl IntoIterator<Item = SocketAddr>,
         tls: Option<Tls>,
@@ -280,6 +313,7 @@ impl Cluster {
         failover: Option<Failover>,
         keepalive: Duration,
     ) -> Result<Self> {
+        assert!(!keepalive.is_zero(), "a zero keepalive would ping non-stop");
         let addrs: Vec<SocketAddr> = addrs.into_iter().collect();
         assert!(!addrs.is_empty(), "a cluster needs at least one server");
         // The ring is built from the addresses as written, and two servers
@@ -295,6 +329,7 @@ impl Cluster {
             .map(|&addr| Node {
                 addr,
                 client: Client::lazy(addr, tls.clone(), token.clone(), keepalive),
+                counted: AtomicU64::new(0),
                 health: AtomicU64::new(HEALTHY),
             })
             .collect();
@@ -328,8 +363,12 @@ impl Cluster {
                     return Err(e);
                 }
                 Err(e) => {
+                    let node = &inner.nodes[i];
+                    // What failed here is behind the drop; a later call
+                    // that shares that attempt's outcome is not news.
+                    node.counted.fetch_max(node.client.setbacks(), Relaxed);
                     if let Some(policy) = inner.failover {
-                        inner.nodes[i].drop_out(policy, inner.now());
+                        node.drop_out(policy, inner.now());
                     }
                     first.get_or_insert(e);
                 }
@@ -616,5 +655,33 @@ mod tests {
         send(c.batch(b));
         send(c.get::<u64>(b"k"));
         send(c.set(b"k", 1u64));
+    }
+
+    fn node() -> Node {
+        let addr = "127.0.0.1:1".parse().unwrap();
+        Node {
+            addr,
+            client: Client::lazy(addr, None, Bytes::new(), wire::KEEPALIVE),
+            counted: AtomicU64::new(0),
+            health: AtomicU64::new(HEALTHY),
+        }
+    }
+
+    /// A limit past what the count holds is the most it holds, not a
+    /// count that never gets there.
+    #[test]
+    fn a_limit_past_the_count_s_range_still_drops() {
+        let policy = Failover {
+            failures: NonZeroU32::new(70_000).unwrap(),
+            retry: Duration::from_secs(30),
+        };
+        let n = node();
+        n.health.store(health(FAILURES_MAX - 2, 0), Relaxed);
+        n.failed(Some(policy), 1);
+        assert!(n.is_up(|| 1), "one short of the limit");
+        n.failed(Some(policy), 1);
+        assert!(!n.is_up(|| 1), "at the count's limit");
+        n.drop_out(policy, 1);
+        assert_eq!(failures(n.health.load(Relaxed)), FAILURES_MAX);
     }
 }

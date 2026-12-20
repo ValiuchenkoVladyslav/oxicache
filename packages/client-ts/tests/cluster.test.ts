@@ -413,6 +413,41 @@ describe("batches", () => {
     expect(servers.map((s) => s.seen)).toEqual([0, 0]);
   });
 
+  test("one clock reading routes a whole batch, so one key has one server", async () => {
+    const { fakes: servers, nodes } = fakes(2);
+    const t = await cluster({
+      nodes,
+      failover: { failures: 1, retryMs: 1000 },
+    });
+    const c = await Client.connect(t);
+    const key = must(
+      Array.from({ length: 100 }, (_, i) => `key:${i}`).find(
+        (k) => t.nodeFor(k) === "10.0.0.0:4433",
+      ),
+    );
+    must(servers[0]).fail = new ClosedError();
+    expect(c.get(key)).rejects.toBeInstanceOf(ClosedError);
+    await Bun.sleep(0);
+    must(servers[0]).fail = null;
+    expect(t.live()).toEqual(["10.0.0.1:4433"]);
+    counted(servers);
+    // The clock ticks a millisecond per reading, starting one short of the
+    // retry deadline: read per item, the deadline would pass between the
+    // SET and the GET and send them to different servers.
+    const realNow = Date.now;
+    let now = realNow() + 999;
+    Date.now = () => now++;
+    try {
+      expect(await c.batch([op.set(key, 1), op.get<number>(key)])).toEqual([
+        undefined,
+        1,
+      ]);
+    } finally {
+      Date.now = realNow;
+    }
+    expect(servers.map((s) => s.seen)).toEqual([0, 1]);
+  });
+
   test("a batch fails as a whole when one of its servers does", async () => {
     const { fakes: servers, nodes } = fakes(3);
     const t = await cluster({ nodes, failover: quick });

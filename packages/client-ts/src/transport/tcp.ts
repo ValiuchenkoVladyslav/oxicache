@@ -84,12 +84,14 @@ const ignore = () => {
 /**
  * A connected socket: plain, or with the TLS handshake done and the
  * certificate checked. Rejects with the socket's error (`ECONNREFUSED`, a
- * refused certificate) if it never gets there.
+ * refused certificate) if it never gets there. `track` is handed the socket
+ * as soon as it exists, so that it can be destroyed before then.
  */
 function open(
   hostname: string,
   port: number,
   tls: TlsOptions | null,
+  track: (socket: Socket) => void,
 ): Promise<Socket> {
   return new Promise((resolve, reject) => {
     let socket: Socket;
@@ -114,6 +116,7 @@ function open(
     } else {
       socket = netConnect({ host: hostname, port }, () => resolve(socket));
     }
+    track(socket);
     socket.setNoDelay(true);
     // Until it is open the socket has no link to report to.
     const failed = (err?: unknown) =>
@@ -158,9 +161,10 @@ class Link {
     tls: TlsOptions | null,
     token: Uint8Array,
     keepaliveMs: number,
+    track: (socket: Socket) => void,
   ): Promise<Link> {
     const link = new Link(owner, keepaliveMs);
-    const socket = await open(hostname, port, tls);
+    const socket = await open(hostname, port, tls, track);
     link.socket = socket;
     socket.removeAllListeners("error").removeAllListeners("close");
     socket.on("data", (chunk: Uint8Array) => link.onData(chunk));
@@ -321,6 +325,12 @@ export class TcpTransport implements Transport {
   private attempt: Promise<void> | null = null;
   /** Ends the backoff wait early; set only while an attempt is in it. */
   private wake: (() => void) | null = null;
+  /**
+   * The socket a reconnect is opening, until it is authenticated or has
+   * failed; `close()` destroys it, which fails the attempt at once rather
+   * than after a connect or AUTH that may take as long as the server likes.
+   */
+  private connecting: Socket | null = null;
   private backoffMs = BACKOFF_MIN_MS;
   private notBefore = 0;
   private reconnected = 0;
@@ -368,6 +378,7 @@ export class TcpTransport implements Transport {
     this.dead = new ClosedError();
     this.link?.discard();
     this.wake?.();
+    this.connecting?.destroy();
   }
 
   async ping(): Promise<void> {
@@ -434,8 +445,12 @@ export class TcpTransport implements Transport {
     if (this.dead) throw this.dead;
     let link: Link;
     try {
-      link = await this.open();
+      link = await this.open((s) => {
+        this.connecting = s;
+      });
     } catch (e) {
+      // The socket destroyed by `close()`: the callers learn it is closed.
+      if (this.dead && e instanceof ClosedError) throw this.dead;
       // A refused token will be refused again; anything else is retried.
       if (e instanceof StatusError && e.status === Status.Unauthorized) {
         this.dead = e;
@@ -444,6 +459,8 @@ export class TcpTransport implements Transport {
         this.backoffMs = Math.min(this.backoffMs * 2, BACKOFF_MAX_MS);
       }
       throw e;
+    } finally {
+      this.connecting = null;
     }
     if (this.dead) {
       // Closed while connecting: nobody wants this link.
@@ -467,7 +484,7 @@ export class TcpTransport implements Transport {
     });
   }
 
-  private open(): Promise<Link> {
+  private open(track: (socket: Socket) => void = ignore): Promise<Link> {
     return Link.open(
       this,
       this.hostname,
@@ -475,6 +492,7 @@ export class TcpTransport implements Transport {
       this.tls,
       this.token,
       this.keepaliveMs,
+      track,
     );
   }
 }

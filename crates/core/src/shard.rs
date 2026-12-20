@@ -354,8 +354,10 @@ pub struct Vacant {
 const VACANT_AHEAD: usize = 64 << 10;
 
 impl Vacant {
-    pub(super) fn new(key: &[u8], len: usize, hash: u64, ttl: Ttl) -> Self {
-        let (entry, resident) = Entry::alloc(key, len, hash, 0, ttl.early_code(), true);
+    /// Its hash is set when it is [finished](Self::finish), by the cache
+    /// that stores it.
+    pub(super) fn new(key: &[u8], len: usize, ttl: Ttl) -> Self {
+        let (entry, resident) = Entry::alloc(key, len, 0, 0, ttl.early_code(), true);
         Self {
             entry: std::mem::ManuallyDrop::new(entry),
             filled: 0,
@@ -385,6 +387,11 @@ impl Vacant {
 
     pub fn key(&self) -> &[u8] {
         self.entry.key()
+    }
+
+    /// The value's length, written or not.
+    pub(super) fn value_len(&self) -> usize {
+        self.entry.header().len as usize
     }
 
     /// Bytes of the value still to be written.
@@ -429,22 +436,23 @@ impl Vacant {
         self.commit(self.filled);
     }
 
-    /// The entry, with `deadline` (0 for none).
+    /// The entry, with `hash`, the storing cache's hash of its key, and
+    /// `deadline` (0 for none).
     ///
     /// # Panics
     ///
     /// If the value is not all written.
-    pub(super) fn finish(mut self, deadline: u64) -> Entry {
+    pub(super) fn finish(mut self, hash: u64, deadline: u64) -> Entry {
         assert_eq!(self.remaining(), 0, "the value is not all written");
         debug_assert!(deadline <= MAX_DEADLINE);
         // All of it is resident and counted, as an entry's is (a value of
         // no bytes was never written to).
         self.commit(self.filled);
-        // Not published yet: this is the only handle.
-        self.entry
-            .header()
-            .when
-            .store(deadline << SLOT_BITS, Relaxed);
+        // Not published yet: this is the only handle. The hash with an
+        // atomic store, as the compactor may read it (see `Entry::alloc`).
+        let h = self.entry.header();
+        h.hash.store(hash, Relaxed);
+        h.when.store(deadline << SLOT_BITS, Relaxed);
         // SAFETY: `self` is forgotten next, so the entry is taken once.
         let entry = unsafe { std::mem::ManuallyDrop::take(&mut self.entry) };
         std::mem::forget(self);

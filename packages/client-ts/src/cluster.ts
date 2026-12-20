@@ -289,8 +289,12 @@ export class ClusterTransport implements Transport {
     return this.call(this.pick(keyOf(op, frame.subarray(HEADER_LEN))), frame);
   }
 
-  private pick(key: Uint8Array): Member {
-    const now = Date.now();
+  /**
+   * The member `key` routes to at `now`. A batch passes one reading for all
+   * its items, so a retry deadline passing mid-batch cannot send two items
+   * with one key to two servers.
+   */
+  private pick(key: Uint8Array, now = Date.now()): Member {
     const at =
       this.members.length === 1
         ? 0
@@ -337,11 +341,13 @@ export class ClusterTransport implements Transport {
     const r = new Reader(body);
     const n = r.u32();
     const groups = new Map<Member, Group>();
+    // One clock reading routes the whole batch, as in the Rust client.
+    const now = Date.now();
     for (let i = 0; i < n; i++) {
       const start = r.pos;
       const op = r.u8();
       const item = r.blob();
-      const member = this.pick(keyOf(op, item));
+      const member = this.pick(keyOf(op, item), now);
       let group = groups.get(member);
       if (group === undefined) {
         group = { items: [], at: [] };

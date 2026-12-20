@@ -299,6 +299,27 @@ enum Lost {
     Fatal(Fatal),
 }
 
+/// Where a connection's I/O tasks record why it ended: the reason, set
+/// once, and the client's count of such endings, bumped by the task whose
+/// reason sticks, so one lost connection counts once however many calls
+/// it fails.
+#[derive(Clone)]
+struct Loss {
+    why: Arc<OnceLock<Lost>>,
+    setbacks: Arc<AtomicU64>,
+}
+
+impl Loss {
+    /// Record why the connection ended, unless the other task already did.
+    /// Done before any caller it fails is woken, so that caller reads the
+    /// count with this loss in it.
+    fn record(&self, why: Lost) {
+        if self.why.set(why).is_ok() {
+            self.setbacks.fetch_add(1, Ordering::Release);
+        }
+    }
+}
+
 /// A transient reason a connect + AUTH failed, kept in a form every caller
 /// waiting on that attempt can be handed (an [`Error`] is not `Clone`).
 #[derive(Clone)]
@@ -372,8 +393,9 @@ impl Conn {
         tls: Option<&Tls>,
         token: &Bytes,
         keepalive: Duration,
+        setbacks: &Arc<AtomicU64>,
     ) -> std::result::Result<Arc<Self>, Failed> {
-        let conn = Self::connect(addr, tls, keepalive)
+        let conn = Self::connect(addr, tls, keepalive, setbacks)
             .await
             .map_err(Failed::of)?;
         match conn.send(Op::Auth, token.clone().into()).await {
@@ -396,6 +418,7 @@ impl Conn {
         addr: SocketAddr,
         tls: Option<&Tls>,
         keepalive: Duration,
+        setbacks: &Arc<AtomicU64>,
     ) -> Result<Arc<Self>> {
         let stream = TcpStream::connect(addr).await?;
         stream.set_nodelay(true)?;
@@ -405,15 +428,15 @@ impl Conn {
                 .connect(tls.server_name.clone(), stream)
                 .await?;
             let (r, w) = tokio::io::split(stream);
-            Ok(Self::spawn(r, w, keepalive))
+            Ok(Self::spawn(r, w, keepalive, setbacks.clone()))
         } else {
             let (r, w) = stream.into_split();
-            Ok(Self::spawn(r, w, keepalive))
+            Ok(Self::spawn(r, w, keepalive, setbacks.clone()))
         }
     }
 
     /// Start the I/O tasks on a connected stream.
-    fn spawn<R, W>(r: R, w: W, keepalive: Duration) -> Arc<Self>
+    fn spawn<R, W>(r: R, w: W, keepalive: Duration, setbacks: Arc<AtomicU64>) -> Arc<Self>
     where
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
@@ -422,15 +445,19 @@ impl Conn {
         let (pending_tx, pending_rx) = mpsc::unbounded_channel::<Answer>();
         let (stop_tx, stop_rx) = oneshot::channel();
         let lost = Arc::new(OnceLock::new());
+        let loss = Loss {
+            why: lost.clone(),
+            setbacks,
+        };
         let writer = tokio::spawn(write_loop(
             w,
             rx,
             pending_tx,
             keepalive,
             stop_rx,
-            lost.clone(),
+            loss.clone(),
         ));
-        let reader = tokio::spawn(read_loop(r, pending_rx, stop_tx, lost.clone()));
+        let reader = tokio::spawn(read_loop(r, pending_rx, stop_tx, loss));
         Arc::new(Self {
             tx,
             lost,
@@ -537,6 +564,10 @@ struct Inner {
     /// meanwhile shares its outcome instead of making its own.
     attempts: AtomicU64,
     reconnects: AtomicU64,
+    /// Connections lost plus connect attempts failed: what a
+    /// [`Cluster`] counts failures by, so that the calls one lost
+    /// connection fails are one failure, not one each.
+    setbacks: Arc<AtomicU64>,
 }
 
 impl Inner {
@@ -591,7 +622,19 @@ impl Inner {
             return Err(last.error());
         }
         tokio::time::sleep_until(backoff.not_before).await;
-        let outcome = Conn::open(self.addr, self.tls.as_ref(), &self.token, self.keepalive).await;
+        let outcome = Conn::open(
+            self.addr,
+            self.tls.as_ref(),
+            &self.token,
+            self.keepalive,
+            &self.setbacks,
+        )
+        .await;
+        if outcome.is_err() {
+            // Before `attempts`, so a caller that shares this outcome
+            // reads the count with it in.
+            self.setbacks.fetch_add(1, Ordering::Release);
+        }
         self.attempts.fetch_add(1, Ordering::Release);
         match outcome {
             Ok(conn) => {
@@ -651,8 +694,16 @@ impl Client {
         token: Bytes,
         keepalive: Duration,
     ) -> Self {
+        assert!(!keepalive.is_zero(), "a zero keepalive would ping non-stop");
         Self {
-            inner: Self::inner(addr, tls, token, keepalive, Link::Down),
+            inner: Self::inner(
+                addr,
+                tls,
+                token,
+                keepalive,
+                Link::Down,
+                Arc::new(AtomicU64::new(0)),
+            ),
         }
     }
 
@@ -662,6 +713,7 @@ impl Client {
         token: Bytes,
         keepalive: Duration,
         link: Link,
+        setbacks: Arc<AtomicU64>,
     ) -> Arc<Inner> {
         Arc::new(Inner {
             addr,
@@ -672,6 +724,7 @@ impl Client {
             slow: Mutex::new(Backoff::fresh()),
             attempts: AtomicU64::new(0),
             reconnects: AtomicU64::new(0),
+            setbacks,
         })
     }
 
@@ -689,13 +742,14 @@ impl Client {
     ) -> Result<Self> {
         assert!(!keepalive.is_zero(), "a zero keepalive would ping non-stop");
         let token = Bytes::copy_from_slice(token.as_ref());
-        let conn = Conn::open(addr, tls.as_ref(), &token, keepalive)
+        let setbacks = Arc::new(AtomicU64::new(0));
+        let conn = Conn::open(addr, tls.as_ref(), &token, keepalive, &setbacks)
             .await
             .map_err(|f| f.error())?;
         #[cfg(feature = "tracing")]
         tracing::debug!(%addr, "connected");
         Ok(Self {
-            inner: Self::inner(addr, tls, token, keepalive, Link::Up(conn)),
+            inner: Self::inner(addr, tls, token, keepalive, Link::Up(conn), setbacks),
         })
     }
 
@@ -703,6 +757,27 @@ impl Client {
     #[doc(hidden)]
     pub fn reconnects(&self) -> u64 {
         self.inner.reconnects.load(Ordering::Relaxed)
+    }
+
+    /// Connections lost plus connect attempts failed so far. A call that
+    /// failed for want of a connection reads it after it returns: every
+    /// call one lost connection (or one failed attempt) fails reads the
+    /// same count, which is how a [`Cluster`] tells one failure from many.
+    pub(crate) fn setbacks(&self) -> u64 {
+        self.inner.setbacks.load(Ordering::Acquire)
+    }
+
+    /// Whether the client is dead: every call fails with the same error
+    /// and no new setback is ever recorded.
+    pub(crate) fn is_dead(&self) -> bool {
+        matches!(
+            &*self
+                .inner
+                .link
+                .read()
+                .unwrap_or_else(PoisonError::into_inner),
+            Link::Dead(_)
+        )
     }
 
     /// One request, re-issued once if its connection is lost and it was
@@ -1105,7 +1180,7 @@ async fn write_loop<W: AsyncWrite + Unpin>(
     pending: mpsc::UnboundedSender<Answer>,
     keepalive: Duration,
     stop: oneshot::Receiver<()>,
-    lost: Arc<OnceLock<Lost>>,
+    lost: Loss,
 ) {
     write_requests(w, &mut rx, pending, keepalive, stop, lost).await;
     rx.close();
@@ -1120,7 +1195,7 @@ async fn write_requests<W: AsyncWrite + Unpin>(
     pending: mpsc::UnboundedSender<Answer>,
     keepalive: Duration,
     mut stop: oneshot::Receiver<()>,
-    lost: Arc<OnceLock<Lost>>,
+    lost: Loss,
 ) {
     // Small request bodies were just encoded and are hot, so copying them
     // into the coalescing buffer is cheap; from 4 KiB up, riding as a
@@ -1191,7 +1266,7 @@ async fn write_requests<W: AsyncWrite + Unpin>(
             tracing::debug!(error = %_e, "write failed");
             // Dropping the write half shuts the socket down for writing, so
             // the reader sees EOF and fails the callers still queued.
-            let _ = lost.set(Lost::Transient);
+            lost.record(Lost::Transient);
             return;
         }
         idle.as_mut().reset(Instant::now() + keepalive);
@@ -1205,11 +1280,14 @@ async fn read_loop<R: AsyncRead + Unpin>(
     mut r: R,
     mut pending: mpsc::UnboundedReceiver<Answer>,
     stop: oneshot::Sender<()>,
-    lost: Arc<OnceLock<Lost>>,
+    lost: Loss,
 ) {
     // Dropped on return, which is what stops the writer.
     let _stop = stop;
     let mut reader = FrameReader::new(MAX_FRAME);
+    // The caller whose response ended the connection, answered with why
+    // only once the loss is recorded, like every other caller it fails.
+    let mut last: Option<(Answer, Error)> = None;
     let why = loop {
         let stop = loop {
             match reader.next_buffered_owned() {
@@ -1224,7 +1302,7 @@ async fn read_loop<R: AsyncRead + Unpin>(
                         Some(status @ (Status::Ok | Status::NotFound)) => Ok((status, body)),
                         Some(status) => Err(refused(status, body)),
                         None => {
-                            let _ = reply.send(Answered::Reply(Err(Error::InvalidStatus(status))));
+                            last = Some((reply, Error::InvalidStatus(status)));
                             break Some(Lost::Fatal(Fatal::InvalidStatus(status)));
                         }
                     };
@@ -1236,9 +1314,10 @@ async fn read_loop<R: AsyncRead + Unpin>(
                     // stream is desynchronised past this point, so stop. The
                     // fault is the client's limit, not the protocol, so the
                     // next call may reconnect.
-                    if let Ok(reply) = pending.try_recv() {
-                        let _ = reply.send(Answered::Reply(Err(Error::ResponseTooLarge(n))));
-                    }
+                    last = pending
+                        .try_recv()
+                        .ok()
+                        .map(|reply| (reply, Error::ResponseTooLarge(n)));
                     break Some(Lost::Transient);
                 }
             }
@@ -1256,7 +1335,10 @@ async fn read_loop<R: AsyncRead + Unpin>(
         Lost::Transient => tracing::debug!("connection lost"),
         Lost::Fatal(f) => tracing::error!(error = %f.error(), "connection dead"),
     }
-    let _ = lost.set(why);
+    lost.record(why);
+    if let Some((reply, e)) = last {
+        let _ = reply.send(Answered::Reply(Err(e)));
+    }
     // Answer every request the writer handed to the socket, so its caller
     // knows it may have been applied. Closing first means the writer queues
     // nothing more: what it still holds is dropped unwritten.
@@ -1285,7 +1367,10 @@ mod tests {
             tx.send((Op::Set, body, reply)).await.unwrap();
             replies.push(rx);
         }
-        let lost = Arc::new(OnceLock::new());
+        let lost = Loss {
+            why: Arc::new(OnceLock::new()),
+            setbacks: Arc::new(AtomicU64::new(0)),
+        };
         write_loop(
             tokio::io::sink(),
             rx,

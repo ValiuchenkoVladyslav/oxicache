@@ -9,6 +9,7 @@ import {
   StatusError,
 } from "../src/index";
 import { http } from "../src/transport/http";
+import { tcp } from "../src/transport/tcp";
 import { must } from "./must";
 import { CA_PEM, SERVER_PEM, startServer, type TestServer } from "./server";
 
@@ -245,6 +246,48 @@ describe("http token auth", () => {
     await ok.set("a", 1);
     expect(await ok.get<number>("a")).toBe(1);
     ok.close();
+  });
+});
+
+describe("a token outside ASCII", () => {
+  const TOKEN = "sécret-ключ";
+  let server: TestServer;
+  beforeAll(async () => {
+    server = await startServer({ OXICACHE_TOKEN: TOKEN });
+  });
+  afterAll(() => server.stop());
+
+  test("goes out as its UTF-8 bytes, as over TCP", async () => {
+    let sent: string | undefined;
+    const c = await Client.connect(
+      http({
+        url: "http://cache",
+        token: TOKEN,
+        fetch: async (_url, init) => {
+          sent = (init.headers as Record<string, string>).authorization;
+          return new Response(null, { status: 200 });
+        },
+      }),
+    );
+    await c.ping();
+    const bytes = Uint8Array.from(must(sent), (ch) => ch.charCodeAt(0));
+    expect(new TextDecoder().decode(bytes)).toBe(`Bearer ${TOKEN}`);
+  });
+
+  test("the server takes it over HTTP and over TCP alike", async () => {
+    const h = await Client.connect(http({ url: server.url, token: TOKEN }));
+    await h.set("u", 1);
+    expect(await h.get<number>("u")).toBe(1);
+    h.close();
+    const t = await Client.connect(tcp({ port: server.port, token: TOKEN }));
+    expect(await t.get<number>("u")).toBe(1);
+    t.close();
+  });
+
+  test("one no header can carry intact is refused up front", () => {
+    for (const token of ["a\r\nb", "a\0", " lead", "trail\t", "\ud800"]) {
+      expect(() => http({ url: "http://cache", token })).toThrow(RangeError);
+    }
   });
 });
 

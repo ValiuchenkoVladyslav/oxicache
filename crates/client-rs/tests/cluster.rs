@@ -700,3 +700,73 @@ async fn a_silent_server_is_never_dropped_and_its_calls_wait() {
     }
     assert_eq!(c.live(), addrs, "a silent server stays in the ring");
 }
+
+/// A server that answers AUTH and PING but closes each connection once it
+/// has read two SETs, unanswered: the loss of one connection with two
+/// writes on it. The task lives until the test ends.
+async fn closes_after_two_sets() -> SocketAddr {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut sets = 0;
+                loop {
+                    let mut header = [0u8; oxicache_wire::HEADER_LEN];
+                    if socket.read_exact(&mut header).await.is_err() {
+                        return;
+                    }
+                    let (op, len) = oxicache_wire::decode_header(&header);
+                    let mut body = vec![0u8; len];
+                    if socket.read_exact(&mut body).await.is_err() {
+                        return;
+                    }
+                    if op == oxicache_wire::Op::Set as u8 {
+                        sets += 1;
+                        if sets == 2 {
+                            return;
+                        }
+                        continue;
+                    }
+                    let ok = oxicache_wire::encode_header(Status::Ok as u8, 0);
+                    if socket.write_all(&ok).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// Two writes failed by one lost connection are one failure, not the two
+/// the default policy drops a server after; a second lost connection is
+/// the second failure in a row.
+#[tokio::test]
+async fn one_lost_connection_is_one_failure() {
+    let real = serve();
+    let flaky = closes_after_two_sets().await;
+    let addrs = vec![flaky, real.addr()];
+    let c = Cluster::connect(addrs.clone(), "t").await.unwrap();
+    let keys: Vec<String> = (0..10_000)
+        .map(|i| format!("key:{i}"))
+        .filter(|k| c.node_for(k) == flaky)
+        .take(2)
+        .collect();
+    let (a, b) = (&keys[0], &keys[1]);
+    let (x, y) = tokio::join!(c.set(a, 1u8), c.set(b, 2u8));
+    assert!(matches!((x, y), (Err(Error::Closed), Err(Error::Closed))));
+    assert_eq!(c.live(), addrs, "one lost connection is one failure");
+    let (x, y) = tokio::join!(c.set(a, 1u8), c.set(b, 2u8));
+    assert!(matches!((x, y), (Err(Error::Closed), Err(Error::Closed))));
+    assert_eq!(c.live(), addrs[1..], "the second lost connection drops it");
+}
+
+#[tokio::test]
+#[should_panic(expected = "a zero keepalive would ping non-stop")]
+async fn a_cluster_refuses_a_zero_keepalive() {
+    let real = serve();
+    let _ = Cluster::connect_with([real.addr()], None, "t", None, Duration::ZERO).await;
+}

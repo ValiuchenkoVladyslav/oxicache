@@ -25,13 +25,37 @@ export type Encodable<T> = T extends Primitive
 
 /**
  * Extension type carrying a `bigint` as its decimal string, so integers of
- * any size survive. Not msgpack's int64: decoding that as bigint would also
- * turn every plain number above 2^32 into one.
+ * any size survive. Used for a `bigint` that a plain number could also hold
+ * (a safe integer) and for one past 64 bits; any other `bigint` is written as
+ * msgpack's own int64/uint64, which `rmp-serde` reads as `i64`/`u64`.
  */
 export const BIGINT_EXT = 0;
 
 const utf8 = new TextEncoder();
 const utf8d = new TextDecoder();
+
+const MAX_SAFE = BigInt(Number.MAX_SAFE_INTEGER);
+const MIN_SAFE = -MAX_SAFE;
+const MAX_U64 = (1n << 64n) - 1n;
+const MIN_I64 = -(1n << 63n);
+
+/**
+ * Whether `v` goes out as msgpack int64/uint64: in 64-bit range but not a
+ * safe integer. Safe ones stay on the extension so that they come back as a
+ * `bigint` rather than a number; see {@link exact}.
+ */
+function asInt64(v: bigint): boolean {
+  return (v > MAX_SAFE && v <= MAX_U64) || (v < MIN_SAFE && v >= MIN_I64);
+}
+
+/**
+ * A msgpack int64/uint64 as JavaScript holds it exactly: a number when it is
+ * a safe integer, as every smaller msgpack integer is, otherwise a `bigint`.
+ * The library's own choices are an inexact number or always a `bigint`.
+ */
+function exact(v: bigint): number | bigint {
+  return v >= MIN_SAFE && v <= MAX_SAFE ? Number(v) : v;
+}
 
 const codec = new ExtensionCodec();
 codec.register({
@@ -41,18 +65,75 @@ codec.register({
   decode: (data: Uint8Array) => BigInt(utf8d.decode(data)),
 });
 
+/**
+ * The members of the library's classes that the subclasses below override or
+ * call. They are private in its typings but plain methods at run time. The
+ * encoder's `clone` override keeps its behaviour when the library clones it
+ * for a reentrant encode (a getter that encodes, say).
+ */
+interface EncoderInternals {
+  encode(object: unknown): Uint8Array;
+  encodeObject(object: unknown, depth: number): void;
+  encodeBigInt64(object: bigint): void;
+}
+interface DecoderInternals {
+  decode(bytes: Uint8Array): unknown;
+  view: DataView;
+  pos: number;
+}
+type Options = { extensionCodec: ExtensionCodec };
+
+const BaseEncoder = Encoder as unknown as new (o: Options) => EncoderInternals;
+const BaseDecoder = Decoder as unknown as new (o: Options) => DecoderInternals;
+
+class ValueEncoder extends BaseEncoder {
+  override encodeObject(object: unknown, depth: number): void {
+    if (typeof object === "bigint" && asInt64(object)) {
+      // 0xcf for one at or above 0, 0xd3 below; the buffer is grown first.
+      this.encodeBigInt64(object);
+    } else {
+      super.encodeObject(object, depth);
+    }
+  }
+  clone(): ValueEncoder {
+    return new ValueEncoder({ extensionCodec: codec });
+  }
+}
+
+class ValueDecoder extends BaseDecoder {
+  readU64(): number | bigint {
+    const v = this.view.getBigUint64(this.pos);
+    this.pos += 8;
+    return exact(v);
+  }
+  readI64(): number | bigint {
+    const v = this.view.getBigInt64(this.pos);
+    this.pos += 8;
+    return exact(v);
+  }
+  // No `clone` override, unlike the encoder: a decode is only re-entered
+  // from its own extension decoders, and ours never decodes a value.
+}
+
 // Shared instances: the per-call `encode`/`decode` helpers build a fresh
 // Encoder (2 KiB buffer) or Decoder per value, costing more than small values
 // themselves. Reentrant use is safe: the library clones itself when re-entered.
-const encoder = new Encoder({ extensionCodec: codec });
-const decoder = new Decoder({ extensionCodec: codec });
+const encoder = new ValueEncoder({ extensionCodec: codec });
+const decoder = new ValueDecoder({ extensionCodec: codec });
 
-/** Encode a value as MessagePack (plain, readable by any decoder; `bigint` via {@link BIGINT_EXT}). */
+/**
+ * Encode a value as MessagePack (plain, readable by any decoder; `bigint` as
+ * int64/uint64 or via {@link BIGINT_EXT}).
+ */
 export function encodeValue(value: unknown): Uint8Array {
   return encoder.encode(value);
 }
 
-/** Decode MessagePack produced by {@link encodeValue} (or any other encoder). */
+/**
+ * Decode MessagePack produced by {@link encodeValue} (or any other encoder).
+ * An int64/uint64 that is not a safe integer decodes as a `bigint`, so a
+ * 64-bit value another client wrote is never rounded.
+ */
 export function decodeValue<T>(bytes: Uint8Array): T {
   return decoder.decode(bytes) as T;
 }

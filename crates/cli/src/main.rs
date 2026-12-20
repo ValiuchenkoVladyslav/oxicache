@@ -71,13 +71,16 @@ enum Cmd {
 #[derive(clap::Args)]
 struct BenchOpts {
     /// Concurrent connections.
-    #[arg(long, default_value_t = 8)]
+    #[arg(long, default_value_t = 8,
+          value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
     conns: usize,
     /// In-flight requests per connection.
-    #[arg(long, default_value_t = 16)]
+    #[arg(long, default_value_t = 16,
+          value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
     pipeline: usize,
     /// Keys per request.
-    #[arg(long, default_value_t = 16)]
+    #[arg(long, default_value_t = 16,
+          value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
     batch: usize,
     /// Value size in bytes.
     #[arg(long, default_value_t = 128)]
@@ -415,6 +418,23 @@ async fn connect(
     }
 }
 
+/// The bench's `keyspace` keys, `bench:` and a zero-padded index, laid
+/// end to end, and the length every one of them has: the index is padded
+/// to the widest one's digits (at least 8), so that the stride holds for
+/// every key however large the key space.
+fn bench_keys(keyspace: usize) -> (usize, Arc<[u8]>) {
+    let width = key_width(keyspace);
+    let keys = (0..keyspace)
+        .flat_map(|i| format!("bench:{i:0width$}").into_bytes())
+        .collect();
+    ("bench:".len() + width, keys)
+}
+
+/// Digits of the largest index of `keyspace` keys, at least 8.
+fn key_width(keyspace: usize) -> usize {
+    keyspace.saturating_sub(1).to_string().len().max(8)
+}
+
 async fn bench(addr: SocketAddr, tls: Option<Tls>, token: &[u8], opts: BenchOpts) -> Result<()> {
     let BenchOpts {
         conns,
@@ -432,10 +452,7 @@ async fn bench(addr: SocketAddr, tls: Option<Tls>, token: &[u8], opts: BenchOpts
     let value = "x".repeat(value_size);
     // One contiguous buffer with a fixed stride: picking a key is index
     // arithmetic, not a pointer chase into a separate allocation per key.
-    let key_len = "bench:00000000".len();
-    let keys: Arc<[u8]> = (0..keyspace)
-        .flat_map(|i| format!("bench:{i:08}").into_bytes())
-        .collect();
+    let (key_len, keys) = bench_keys(keyspace);
 
     let mut clients = Vec::with_capacity(conns);
     for _ in 0..conns {
@@ -546,4 +563,30 @@ async fn bench(addr: SocketAddr, tls: Option<Tls>, token: &[u8], opts: BenchOpts
         100.0 * hits as f64 / gets.max(1) as f64
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every key is `key_len` long, so the stride finds each one whole.
+    #[test]
+    fn bench_keys_have_one_stride() {
+        let (key_len, keys) = bench_keys(1000);
+        assert_eq!(key_len, "bench:00000000".len());
+        assert_eq!(keys.len(), 1000 * key_len);
+        assert_eq!(&keys[999 * key_len..], b"bench:00000999");
+    }
+
+    /// Past 10^8 keys the indices need a ninth digit, and every key gets
+    /// it: key 100 000 000 is not cut down to key 10 000 000.
+    #[test]
+    fn key_width_grows_with_the_key_space() {
+        assert_eq!(key_width(1), 8);
+        assert_eq!(key_width(100_000_000), 8);
+        assert_eq!(key_width(100_000_001), 9);
+        assert_eq!(key_width(usize::MAX), usize::MAX.to_string().len());
+        let width = key_width(100_000_001);
+        assert_eq!(format!("bench:{:0width$}", 7), "bench:000000007");
+    }
 }

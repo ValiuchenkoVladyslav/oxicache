@@ -55,13 +55,32 @@ export enum Status {
  */
 export const KEEPALIVE_MS = 100_000;
 
-/** Anything accepted as a key or value. Strings are UTF-8 encoded. */
+/**
+ * Anything accepted as a key or value. Strings are UTF-8 encoded; one with a
+ * lone surrogate throws a RangeError (see {@link checkString}).
+ */
 export type Bin = string | Uint8Array;
 
 const utf8 = new TextEncoder();
 
+/**
+ * Refuse a string with a lone surrogate (half of an emoji cut in two, say).
+ * UTF-8 has no form for one, so encoding would turn each into U+FFFD and
+ * every such string into the same bytes: distinct keys that silently share
+ * one entry.
+ */
+function checkString(s: string): void {
+  if (!s.isWellFormed()) {
+    throw new RangeError(
+      "a string key must be well-formed UTF-16: it has a lone surrogate, which UTF-8 cannot carry",
+    );
+  }
+}
+
 export function toBytes(b: Bin): Uint8Array {
-  return typeof b === "string" ? utf8.encode(b) : b;
+  if (typeof b !== "string") return b;
+  checkString(b);
+  return utf8.encode(b);
 }
 
 export class DecodeError extends Error {
@@ -105,6 +124,11 @@ export function earlyMs(early: number | undefined, ttl: number): number {
   return Math.min(0xffff_ffff, Math.ceil(early));
 }
 
+/** An early refresh window capped at `u32`, as {@link earlyMs} caps it. */
+function earlyU32(early: number): number {
+  return Math.min(0xffff_ffff, Math.ceil(early));
+}
+
 /** Store `n` (a safe integer) as a little-endian u64 at `pos`. */
 function storeU64(b: Uint8Array, pos: number, n: number): void {
   storeU32(b, pos, n >>> 0);
@@ -139,6 +163,7 @@ let scratch = new Uint8Array(256);
 
 function scratchKey(key: Bin): Uint8Array {
   if (typeof key !== "string") return key;
+  checkString(key);
   if (scratch.length < key.length * 3) {
     // Three bytes per UTF-16 code unit bounds any string's UTF-8 form.
     scratch = new Uint8Array(Math.max(key.length * 3, scratch.length * 2));
@@ -264,7 +289,7 @@ export function encodeSetFrame(
   storeU32(f, 1, len);
   // Rounded up: a fraction sent as 0 would mean "never expires".
   if (t) storeU64(f, HEADER_LEN, Math.ceil(ttl));
-  if (op === Op.SetXf) storeU32(f, HEADER_LEN + U64, Math.ceil(early));
+  if (op === Op.SetXf) storeU32(f, HEADER_LEN + U64, earlyU32(early));
   storeU32(f, HEADER_LEN + t, k.length);
   f.set(k, HEADER_LEN + t + U32);
   f.set(value, HEADER_LEN + t + U32 + k.length);
@@ -320,6 +345,7 @@ export function encodeBatchFrame(items: readonly BatchItem[]): Uint8Array {
     const k = item.key;
     let klen: number;
     if (typeof k === "string") {
+      checkString(k);
       klen = utf8.encodeInto(k, f.subarray(at)).written;
     } else {
       f.set(k, at);
@@ -329,7 +355,7 @@ export function encodeBatchFrame(items: readonly BatchItem[]): Uint8Array {
       storeU32(f, pos + 1, t + U32 + klen + item.value.length);
       if (t) storeU64(f, pos + HEADER_LEN, Math.ceil(ttl));
       if (op === Op.SetXf) {
-        storeU32(f, pos + HEADER_LEN + U64, Math.ceil(early));
+        storeU32(f, pos + HEADER_LEN + U64, earlyU32(early));
       }
       storeU32(f, pos + HEADER_LEN + t, klen);
       f.set(item.value, at + klen);

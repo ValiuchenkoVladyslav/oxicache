@@ -354,3 +354,18 @@ async fn stats_over_tls() {
     assert!(out.status.success(), "{}", text(&out).1);
     assert!(text(&out).0.contains("items"), "{}", text(&out).0);
 }
+
+/// A bench with no connections, no pipeline or empty batches would run
+/// nothing and report a rate; each is refused up front, like `--keys 0`.
+#[tokio::test(flavor = "multi_thread")]
+async fn bench_refuses_zero_sizes() {
+    for flag in ["--conns", "--pipeline", "--batch", "--keys"] {
+        let out = cli(
+            &["--addr", "127.0.0.1:1", "--token", "t", "bench", flag, "0"],
+            &[],
+        )
+        .await;
+        assert!(!out.status.success(), "{flag} 0 was accepted");
+        assert!(text(&out).1.contains(flag), "{flag}: {}", text(&out).1);
+    }
+}

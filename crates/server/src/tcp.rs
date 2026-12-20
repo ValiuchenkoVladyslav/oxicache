@@ -770,9 +770,10 @@ impl Session for FramedConn {
         Some((start, v))
     }
 
+    /// Answered as a SET that refuses its value: a `rebalance` since
+    /// `vacant` may have shrunk the shards below it.
     fn filled(&mut self, v: Vacant, out: &mut FrameWriter) {
-        self.slot.cache.insert(v);
-        out.header(Status::Ok as u8, 0);
+        stored(self.slot.cache.insert(v), &self.slot.metrics, out);
     }
 
     /// Until AUTH the deadline is fixed; after it the idle clock restarts
@@ -1110,7 +1111,11 @@ fn getdel_pipelined(keys: &[&[u8]], cache: &Cache, out: &mut FrameWriter) -> usi
 /// it could not return.
 #[inline(never)]
 fn getdel_batched(keys: &[&[u8]], later: usize, cache: &Cache, out: &mut FrameWriter, mark: Mark) {
-    let mut left = room(out, mark, later + keys.len());
+    // Bytes left for values and refusal messages, a header for every item
+    // set aside. Shared with the answers: a refusal's message is written
+    // after later keys of its cache chunk were decided, but before those of
+    // the next chunk, which must not count on the bytes it took.
+    let left = std::cell::Cell::new(room(out, mark, later + keys.len()));
     // Values taken and not yet written, which a refusal's message must
     // leave room for.
     let pending = std::cell::Cell::new(0);
@@ -1118,9 +1123,9 @@ fn getdel_batched(keys: &[&[u8]], later: usize, cache: &Cache, out: &mut FrameWr
     cache.getdel_many_while(
         keys.iter().copied(),
         |len| match len {
-            Some(l) if l > left => Verdict::Keep,
+            Some(l) if l > left.get() => Verdict::Keep,
             Some(l) => {
-                left -= l;
+                left.set(left.get() - l);
                 pending.set(pending.get() + l);
                 Verdict::Take
             }
@@ -1136,9 +1141,13 @@ fn getdel_batched(keys: &[&[u8]], later: usize, cache: &Cache, out: &mut FrameWr
                 Taken::Missing => taken(None, out),
                 Taken::Kept(l) => {
                     let room = room(out, mark, later + keys.len() - answered);
+                    let before = out.len();
                     refuse(out, Status::TooLarge, room.saturating_sub(pending.get()), || {
                         format!("value of {l} bytes does not fit in the rest of the batch's response")
-                    })
+                    });
+                    // Its header was set aside; its message was not.
+                    let msg = out.len() - before - HEADER_LEN;
+                    left.set(left.get().saturating_sub(msg));
                 }
             }
         },
@@ -2221,6 +2230,40 @@ mod tests {
         assert!(n < 15 * big.len(), "reply was not cut short: {n} bytes");
     }
 
+    /// A large value the cache took the start of is checked again once
+    /// all of it is in: if a `rebalance` shrank the shard below it
+    /// meanwhile, it is refused as a SET would be, not stored at the cost
+    /// of every other entry.
+    #[tokio::test]
+    async fn a_large_value_the_budget_shrank_under_is_refused() {
+        let cache = Arc::new(Cache::for_tests(8 << 20, 1));
+        let s = serve(&cache, opts());
+        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
+        auth(&mut c).await;
+        for i in 0..100u32 {
+            cache.set(&i.to_be_bytes(), b"v").unwrap();
+        }
+        // Fits the shard as it starts, not once `rebalance` has run.
+        let big = vec![3u8; (8 << 20) - (128 << 10)];
+        let set = wire::encode_set(b"big", &big);
+        let mut req = wire::encode_header(Op::Set as u8, set.len()).to_vec();
+        req.extend_from_slice(&set);
+        let (head, rest) = req.split_at(1 << 20);
+        c.write_all(head).await.unwrap();
+        // Time for the server to start receiving it into its entry.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        cache.rebalance();
+        c.write_all(rest).await.unwrap();
+        let mut hdr = [0u8; wire::HEADER_LEN];
+        c.read_exact(&mut hdr).await.unwrap();
+        let (status, len) = wire::decode_header(&hdr);
+        assert_eq!(status, Status::TooLarge as u8);
+        let mut msg = vec![0u8; len];
+        c.read_exact(&mut msg).await.unwrap();
+        assert!(cache.get(b"big").is_none());
+        assert_eq!(cache.len(), 100, "nothing evicted");
+    }
+
     async fn auth(c: &mut TcpStream) {
         c.write_all(&wire::encode_header(Op::Auth as u8, 1))
             .await
@@ -2830,6 +2873,45 @@ mod tests {
             assert!(replies[i].1.is_empty(), "no room for a message");
         }
         assert!(cache.get(b"b").is_some());
+    }
+
+    /// A refusal's message takes bytes of the reply too: a GETDEL in a
+    /// later chunk of the cache's run (`WRITE_RUN` keys) that would fit
+    /// only without that message is kept, not taken and then lost with a
+    /// reply over the limit.
+    #[test]
+    fn batch_getdel_counts_refusal_messages_across_chunks() {
+        let cache = Cache::for_tests(256 << 20, 2);
+        // 33 items: the last is in the second chunk of 32.
+        let room = MAX_RESPONSE - 4 - 33 * HEADER_LEN;
+        let tail = 1000;
+        cache.set(b"a", &vec![1u8; room - tail]).unwrap();
+        cache.set(b"b", &vec![2u8; 2 * tail]).unwrap();
+        cache.set(b"c", &vec![3u8; tail]).unwrap();
+        let mut b = wire::BatchEncoder::new();
+        b.getdel(b"a");
+        b.getdel(b"b");
+        for i in 0..30u8 {
+            b.getdel(&[b'm', i]);
+        }
+        b.getdel(b"c");
+        let (st, body) = call(&cache, Op::Batch as u8, b.finish());
+        assert_eq!(st, Status::Ok);
+        assert!(body.len() <= MAX_RESPONSE);
+        let replies = wire::decode_replies(body).unwrap();
+        assert_eq!(replies.len(), 33);
+        assert_eq!(Status::from_u8(replies[0].0), Some(Status::Ok));
+        assert_eq!(replies[0].1.len(), room - tail);
+        assert_eq!(Status::from_u8(replies[1].0), Some(Status::TooLarge));
+        assert!(!replies[1].1.is_empty(), "a refusal says why");
+        for (s, _) in &replies[2..32] {
+            assert_eq!(Status::from_u8(*s), Some(Status::NotFound));
+        }
+        assert_eq!(Status::from_u8(replies[32].0), Some(Status::TooLarge));
+        // Only what was returned is gone.
+        assert!(cache.get(b"a").is_none());
+        assert_eq!(cache.get(b"b").unwrap().value().len(), 2 * tail, "kept");
+        assert_eq!(cache.get(b"c").unwrap().value().len(), tail, "kept");
     }
 
     /// Pipelined GETDELs gathered into a run stop where the output reaches
