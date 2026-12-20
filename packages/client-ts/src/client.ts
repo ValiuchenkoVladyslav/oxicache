@@ -15,6 +15,7 @@ import {
   type BatchItem,
   type Bin,
   DecodeError,
+  earlyMs,
   encodeBatchFrame,
   encodeDelFrame,
   encodeGetFrame,
@@ -48,6 +49,8 @@ export interface SetOp {
    * only for an absent TTL: a TTL of 0 it was given becomes 1.
    */
   readonly ttl?: number;
+  /** Whole milliseconds of early refresh window as sent, 0 for none. */
+  readonly early?: number;
 }
 
 /** A DEL in a batch. */
@@ -87,10 +90,22 @@ export const op = {
   get<T = Value>(key: Bin): GetOp<T> {
     return { op: Op.Get, key };
   },
-  /** `ttl` as in {@link Client.set}. */
-  set<V>(key: Bin, value: V & Encodable<V>, ttl?: number): SetOp {
+  /** `ttl` and `early` as in {@link Client.set}. */
+  set<V>(
+    key: Bin,
+    value: V & Encodable<V>,
+    ttl?: number,
+    early?: number,
+  ): SetOp {
     // One object shape with or without a TTL, so batches stay monomorphic.
-    return { op: Op.Set, key, value: encodeValue(value), ttl: ttlMs(ttl) };
+    const t = ttlMs(ttl);
+    return {
+      op: Op.Set,
+      key,
+      value: encodeValue(value),
+      ttl: t,
+      early: earlyMs(early, t),
+    };
   },
   del(key: Bin): DelOp {
     return { op: Op.Del, key };
@@ -122,10 +137,24 @@ export class Client {
    * Store `value` under `key`, replacing any old value. With `ttl`, the entry
    * expires after that many milliseconds (rounded up, at least 1); without it,
    * never. A negative or non-finite `ttl` throws a `RangeError`.
+   *
+   * With `early` as well, the entry is refreshed early (XFetch): a GET `r`
+   * milliseconds before the TTL runs out finds it missing with probability
+   * `exp(-r / early)`, each GET drawing for itself, so one reader refreshes
+   * it a little before it expires while the others still read it. `early`
+   * is about how long the value takes to recompute, in milliseconds (kept
+   * within an eighth below, up to about 46 days); 0 is none. It needs a
+   * `ttl`; without one, or negative, it throws a `RangeError`.
    */
-  async set<V>(key: Bin, value: V & Encodable<V>, ttl?: number): Promise<void> {
+  async set<V>(
+    key: Bin,
+    value: V & Encodable<V>,
+    ttl?: number,
+    early?: number,
+  ): Promise<void> {
+    const t = ttlMs(ttl);
     await this.transport.request(
-      encodeSetFrame(key, encodeValue(value), ttlMs(ttl)),
+      encodeSetFrame(key, encodeValue(value), t, earlyMs(early, t)),
     );
   }
 

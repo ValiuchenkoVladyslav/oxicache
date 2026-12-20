@@ -55,8 +55,8 @@ fuzz_target!(|data: &[u8]| {
                     (s, _) => panic!("GET answered {s:?} for a key never written"),
                 }
             }
-            Some(Op::Set | Op::SetEx) => {
-                if let Ok((k, v, ttl)) = any_set_body(op, body) {
+            Some(Op::Set | Op::SetEx | Op::SetXf) => {
+                if let Ok((k, v, ttl, _)) = any_set_body(op, body) {
                     let known = match (status, ttl) {
                         // A TTL may run out while the input is served.
                         (Status::Ok, 0) => Known::Value(v.to_vec()),
@@ -77,7 +77,7 @@ fuzz_target!(|data: &[u8]| {
                     assert_eq!(replies.len(), items.len(), "one answer per item");
                     for (iop, ibody) in items {
                         let key = match Op::from_u8(iop) {
-                            Some(Op::Set | Op::SetEx) => {
+                            Some(Op::Set | Op::SetEx | Op::SetXf) => {
                                 any_set_body(iop, ibody).ok().map(|(k, ..)| k)
                             }
                             Some(Op::Del) => Some(ibody),

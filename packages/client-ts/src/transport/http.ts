@@ -51,6 +51,7 @@ const PATH: Readonly<Record<Op, string>> = {
   [Op.Ping]: "/ping",
   [Op.Batch]: "/batch",
   [Op.SetEx]: "/setex",
+  [Op.SetXf]: "/setxf",
 };
 
 /** HTTP status codes the server uses for each frame status. */

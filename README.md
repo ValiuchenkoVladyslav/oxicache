@@ -6,6 +6,12 @@
   keys lives in the index's free slots, so it costs no memory, and the policy learns per shard
   whether a key read once is worth keeping. 4-22 % fewer misses than memcached 1.6 on the
   four traces of `bench/hitratio` it was measured on (docs/performance.md, round 23).
+- **Probabilistic early refresh.** A write with a TTL can also ask for XFetch (Vattani et al.,
+  VLDB 2015) over a window about as long as the value takes to recompute: near the deadline a
+  read is now and then answered as a miss, more often the nearer it is, so one reader refreshes
+  the key before it expires while the rest still hit, and a hot key's readers do not all miss
+  at once. The window lives in spare header bits: no memory either (docs/protocol.md, Early
+  refresh; docs/performance.md, round 43).
 - **Millisecond TTLs.** `SETEX` gives an entry a time to live at no memory cost, and a cache
   that never uses TTLs never reads the clock (docs/performance.md, round 20). Expired entries
   go before any live one is evicted.
@@ -27,7 +33,7 @@
 - **Protocols.** Binary frames over TCP, and the same frames over HTTP/1.1 for edge runtimes and
   lambdas that only have `fetch`. Both serve one cache.
 - **Pipelining and batches.** Requests on a connection are answered in order, so clients
-  pipeline freely; a `BATCH` carries up to 65 536 GET/SET/SETEX/DEL ops in one round trip and
+  pipeline freely; a `BATCH` carries up to 65 536 GET/SET/SETEX/SETXF/DEL ops in one round trip and
   answers each as it would be answered alone, so one refused item does not affect the rest.
 - **Token auth, optionally over TLS.** A shared token is required on every connection; there is
   no unauthenticated mode. `OXICACHE_TLS_CERT` puts both listeners on TLS 1.3.
@@ -90,6 +96,7 @@ With TLS, mount the PEM and point `OXICACHE_TLS_CERT` at it:
 ```sh
 cargo run --release -p oxicache-cli -- set a 1 b 2
 cargo run --release -p oxicache-cli -- set --ttl 30s session x   # ms, s, m, h, d; bare = seconds
+cargo run --release -p oxicache-cli -- set --ttl 1h --early 2s page x   # refreshed early, at random
 cargo run --release -p oxicache-cli -- get a b c
 cargo run --release -p oxicache-cli -- del a
 cargo run --release -p oxicache-cli -- bench --conns 8 --pipeline 16 --batch 16
@@ -112,6 +119,8 @@ let secure = Client::connect_tls(addr, Tls::trusting(Path::new("ca.pem"), "cache
 #[derive(Serialize, Deserialize)] struct User { id: u64, name: String }
 client.set("user:7", User { id: 7, name: "alice".into() }).await?;
 client.set_ex("otp:7", 481_516, Duration::from_secs(300)).await?;   // gone after 5 minutes
+// gone after an hour; reads in its last seconds miss now and then, so one reader refreshes it
+client.set_ex_early("page:/", &html, Duration::from_secs(3600), Duration::from_secs(2)).await?;
 let user = client.get::<User>("user:7").await?;      // Option<User>
 let gone = client.del("user:7").await?;              // bool
 
@@ -121,6 +130,7 @@ let mut b = Batch::new();
 let user = b.get::<User>("user:7");                  // Slot<Option<User>>
 b.set("seen:7", now)?;                               // Slot<()>; encodes here
 b.set_ex("lock:7", 1, Duration::from_secs(10))?;     // with a TTL
+b.set_ex_early("feed:7", &feed, Duration::from_secs(3600), Duration::from_millis(300))?;
 let hits = b.get::<u64>("hits:7");
 let dropped = b.del("tmp:7");                        // Slot<bool>
 let out = client.batch(b).await?;
@@ -150,6 +160,7 @@ const c = await Client.connect(http({ url: "https://cache.internal:4434", token:
 
 await c.set("user:7", { id: 7, name: "alice", joined: new Date() });
 await c.set("otp:7", 481516, 300_000);   // TTL in milliseconds; gone after 5 minutes
+await c.set("page:/", html, 3_600_000, 2_000);   // and early refresh over ~2 s (XFetch)
 const u = await c.get<User>("user:7");   // User | null
 const gone = await c.del("user:7");      // boolean
 
@@ -157,7 +168,7 @@ const gone = await c.del("user:7");      // boolean
 const [user, , , hits, dropped] = await c.batch([
   op.get<User>("user:7"),                // User | null
   op.set("seen:7", Date.now()),          // undefined
-  op.set("lock:7", 1, 10_000),           // undefined; with a TTL
+  op.set("lock:7", 1, 10_000),           // undefined; with a TTL (and a window: 4th argument)
   op.get<number>("hits:7"),              // number | null
   op.del("tmp:7"),                       // boolean
 ]);

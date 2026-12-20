@@ -641,6 +641,26 @@ async fn set_ex_goes_to_the_key_owner() {
     }
 }
 
+/// SETXF items are routed by their key too, alone and in a batch.
+#[tokio::test]
+async fn set_ex_early_goes_to_the_key_owner() {
+    let (_servers, addrs) = servers(3);
+    let c = cluster(&addrs, Duration::from_secs(30)).await;
+    let (ttl, early) = (Duration::from_secs(3600), Duration::from_millis(10));
+    let keys: Vec<String> = (0..60).map(|i| format!("xf:{i}")).collect();
+    let mut b = Batch::new();
+    for (i, k) in keys.iter().enumerate() {
+        b.set_ex_early(k, i as u32, ttl, early).unwrap();
+    }
+    c.batch(b).await.unwrap();
+    c.set_ex_early("single", 1u8, ttl, early).await.unwrap();
+    for (i, k) in keys.iter().enumerate() {
+        let owner = Client::connect(c.node_for(k), "t").await.unwrap();
+        assert_eq!(owner.get::<u32>(k).await.unwrap(), Some(i as u32), "{k}");
+    }
+    assert_eq!(c.get::<u8>("single").await.unwrap(), Some(1));
+}
+
 /// A server that accepts connections but never answers does not fail, so
 /// the failover policy never drops it: `connect` and calls to its keys
 /// wait until the caller gives up, and one cut short by a timeout is not a

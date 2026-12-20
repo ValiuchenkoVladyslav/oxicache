@@ -197,6 +197,29 @@ describe("tcp transport e2e", () => {
     c.close();
   });
 
+  test("early refresh misses some reads near the deadline, alone and in a batch", async () => {
+    const c = await Client.connect(tcp({ port: server.port, token: "any" }));
+    const hour = 3_600_000;
+    await c.set("xf:far", 1, hour, 10);
+    // Every read is well within a window of the deadline: most miss.
+    await c.set("xf:near", 2, hour / 1000, hour);
+    await c.batch([op.set("xf:batch", 3, hour / 1000, hour)]);
+    const hits = async (read: () => Promise<unknown>) =>
+      (await Promise.all(Array.from({ length: 50 }, read))).filter(
+        (v) => v !== null,
+      ).length;
+    expect(await hits(() => c.get("xf:far"))).toBe(50);
+    expect(await hits(() => c.get("xf:near"))).toBeLessThan(25);
+    const batched = await hits(async () => {
+      const [v] = await c.batch([op.get("xf:batch")]);
+      return v;
+    });
+    expect(batched).toBeLessThan(25);
+    expect(() => op.set("k", 1, undefined, 5)).toThrow(RangeError);
+    await expect(c.set("k", 1, 100, -1)).rejects.toThrow(RangeError);
+    c.close();
+  });
+
   test("a batch built at runtime, of any length", async () => {
     const c = await Client.connect(tcp({ port: server.port, token: "any" }));
     const keys = Array.from({ length: 20 }, (_, i) => `arr-${i}`);

@@ -14,6 +14,12 @@
 //! by the background walk [`spawn_crawler`] starts for the ones nobody
 //! reads.
 //!
+//! A write with a TTL may also ask for probabilistic early refresh (XFetch,
+//! see [`Ttl::with_early`]): near its deadline a read of the entry is now
+//! and then answered a miss, so that one reader refreshes the key before
+//! it expires while the others still hit. The window is kept in the same
+//! header, in the bits above the key's length, at no memory cost either.
+//!
 //! The capacity bounds the memory the entries make resident, as memcached's
 //! limit bounds its slab pages: each entry is charged its allocation and
 //! its index and queue slots, and [`Cache::rebalance`] (run by the same
@@ -45,6 +51,7 @@
 
 mod clock;
 mod counters;
+mod early;
 pub mod epoch;
 mod heap;
 mod large;
@@ -60,9 +67,10 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
 use counters::Counters;
+pub use early::MAX_WINDOW_MS;
 pub use large::in_use as large_bytes;
-pub use shard::{Entry, TooLarge, Vacant};
-use shard::{MAX_DEADLINE, Retired, Shard};
+pub use shard::{Entry, MAX_KEY, TooLarge, Vacant};
+use shard::{Lapse, MAX_DEADLINE, Retired, Shard};
 pub use slab::{Usage as SlabUsage, flush_thread_cache, usage as slab_usage};
 pub use table::EntryRef;
 
@@ -96,6 +104,76 @@ pub const PREFETCH_MAX: usize = 32;
 /// a few shards each get several, few enough that a hold stays short for
 /// the shard's other writers.
 pub const WRITE_RUN: usize = 32;
+
+/// How a write expires: a TTL in milliseconds (0 for none) and, with one,
+/// an optional early refresh window. One word, so the batches of writes
+/// that carry it are no larger for it; a plain `u64` converts to a TTL
+/// without early refresh.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Ttl(u64);
+
+/// Bits of a [`Ttl`] that hold the TTL; the byte above holds the window's
+/// code. A longer TTL is beyond [`MAX_DEADLINE`] anyway, so as good as none.
+const TTL_BITS: u32 = 56;
+const TTL_MASK: u64 = (1 << TTL_BITS) - 1;
+
+impl Ttl {
+    /// No expiry.
+    pub const NONE: Self = Self(0);
+
+    /// Expire `ms` milliseconds after the write; 0 is no expiry.
+    #[inline]
+    pub const fn ms(ms: u64) -> Self {
+        Self(if ms > TTL_MASK { TTL_MASK } else { ms })
+    }
+
+    /// Expire `ms` milliseconds after the write, and refresh early with
+    /// a window of `early_ms` (XFetch's δ·β: about how long the value takes
+    /// to recompute). A read `r` ms before the deadline is answered as a
+    /// miss with probability `exp(-r / early_ms)`, each read drawing for
+    /// itself, and the entry stays for the reads that hit; a write, as
+    /// always, replaces it. The window is kept to within an eighth below,
+    /// up to [`MAX_WINDOW_MS`]. Without a TTL (`ms` 0), or with a window of
+    /// 0, it is [`Ttl::ms`].
+    #[inline]
+    pub const fn with_early(ms: u64, early_ms: u64) -> Self {
+        let code = if ms == 0 { 0 } else { early::code(early_ms) };
+        Self(Self::ms(ms).0 | (code as u64) << TTL_BITS)
+    }
+
+    /// The TTL in milliseconds, 0 for none.
+    #[inline(always)]
+    pub const fn as_ms(self) -> u64 {
+        self.0 & TTL_MASK
+    }
+
+    /// The early refresh window in milliseconds as kept, 0 for none.
+    #[inline]
+    pub const fn early_ms(self) -> u64 {
+        match self.early_code() {
+            0 => 0,
+            c => early::window(c),
+        }
+    }
+
+    #[inline(always)]
+    const fn early_code(self) -> u8 {
+        (self.0 >> TTL_BITS) as u8
+    }
+
+    /// Whether the write expires at all.
+    #[inline(always)]
+    const fn is_some(self) -> bool {
+        self.as_ms() != 0
+    }
+}
+
+impl From<u64> for Ttl {
+    #[inline(always)]
+    fn from(ms: u64) -> Self {
+        Self::ms(ms)
+    }
+}
 
 pub struct Cache {
     shards: Box<[Shard]>,
@@ -231,10 +309,15 @@ impl Cache {
             self.counters.gets(guard, 0, 1);
             return None;
         };
-        if e.expired_by(|| self.now()) {
-            Self::reap(shard, &e, guard);
-            self.counters.gets(guard, 0, 1);
-            return None;
+        match e.lapse_by(|| self.now()) {
+            Lapse::Live => {}
+            lapse => {
+                if lapse == Lapse::Expired {
+                    Self::reap(shard, &e, guard);
+                }
+                self.counters.gets(guard, 0, 1);
+                return None;
+            }
         }
         self.counters.gets(guard, 1, 0);
         e.touch();
@@ -289,13 +372,16 @@ impl Cache {
         let mut hits = 0;
         let mut now = Now::new(self);
         for (shard, hash, k) in &located {
-            let e = shard.get(*hash, k, &guard).filter(|e| {
-                let expired = e.expired_by(|| now.get());
-                if expired {
-                    Self::reap(shard, e, &guard);
-                }
-                !expired
-            });
+            let e = shard
+                .get(*hash, k, &guard)
+                .filter(|e| match e.lapse_by(|| now.get()) {
+                    Lapse::Live => true,
+                    Lapse::Expired => {
+                        Self::reap(shard, e, &guard);
+                        false
+                    }
+                    Lapse::Early => false,
+                });
             if let Some(e) = &e {
                 hits += 1;
                 e.touch();
@@ -312,19 +398,20 @@ impl Cache {
         self.set_ex(key, value, 0)
     }
 
-    /// Store `value` under `key`, expiring `ttl_ms` milliseconds from now;
-    /// 0 is no expiry.
+    /// Store `value` under `key`, expiring as `ttl` says: a number is
+    /// milliseconds from now, 0 for no expiry; a [`Ttl`] may also ask for
+    /// early refresh.
     #[inline]
     pub fn set_ex(
         &self,
         key: &[u8],
         value: &[u8],
-        ttl_ms: u64,
+        ttl: impl Into<Ttl>,
     ) -> std::result::Result<(), TooLarge> {
         // Not `set_many` of one: its scratch is a heap allocation per write.
         let guard = epoch::pin();
         let mut now = Now::new(self);
-        let (shard, entry) = self.prepare(key, value, ttl_ms, &mut now, &guard)?;
+        let (shard, entry) = self.prepare(key, value, ttl.into(), &mut now, &guard)?;
         let retired = shard.store(entry, || now.get(), &guard);
         collect(&guard, retired);
         Ok(())
@@ -334,10 +421,10 @@ impl Cache {
     /// a time, then stored with [`insert`](Self::insert) like
     /// [`set_ex`](Self::set_ex) would store it, the TTL counting from then.
     /// It counts towards no budget until it is stored.
-    pub fn vacant(&self, key: &[u8], len: usize, ttl_ms: u64) -> Result<Vacant, TooLarge> {
+    pub fn vacant(&self, key: &[u8], len: usize, ttl: impl Into<Ttl>) -> Result<Vacant, TooLarge> {
         shard::check_fits(key, len, self.per_shard)?;
         let (_, hash) = self.locate(key);
-        Ok(Vacant::new(key, len, hash, ttl_ms))
+        Ok(Vacant::new(key, len, hash, ttl.into()))
     }
 
     /// Store an entry made with [`vacant`](Self::vacant).
@@ -348,7 +435,7 @@ impl Cache {
     pub fn insert(&self, v: Vacant) {
         let guard = epoch::pin();
         let (shard, _) = self.locate(v.key());
-        let deadline = match v.ttl_ms {
+        let deadline = match v.ttl.as_ms() {
             0 => 0,
             ttl => deadline(self.now(), ttl),
         };
@@ -356,9 +443,9 @@ impl Cache {
         collect(&guard, retired);
     }
 
-    /// Store many `(key, value, ttl_ms)` entries under a single epoch pin; a
-    /// TTL of 0 is no expiry, others count from one clock reading for the
-    /// whole call. An entry that could never fit its shard fails the whole
+    /// Store many `(key, value, ttl)` entries under a single epoch pin; a
+    /// TTL is as for [`set_ex`](Self::set_ex), 0 is no expiry, and the
+    /// others count from one clock reading for the whole call. An entry that could never fit its shard fails the whole
     /// batch before anything is written, rather than flushing every resident
     /// entry of that shard to make room. Buckets and tag-matching entries of
     /// every key are prefetched first, so the insert's key-compare misses
@@ -370,10 +457,11 @@ impl Cache {
     /// order: a shard sees its writes in the order given, so the outcome
     /// (what is stored, replaced and evicted) is the one storing them one
     /// by one would have.
-    pub fn set_many<'a, I>(&self, entries: I) -> std::result::Result<(), TooLarge>
+    pub fn set_many<'a, I, T>(&self, entries: I) -> std::result::Result<(), TooLarge>
     where
-        I: IntoIterator<Item = (&'a [u8], &'a [u8], u64)>,
+        I: IntoIterator<Item = (&'a [u8], &'a [u8], T)>,
         I::IntoIter: Clone,
+        T: Into<Ttl>,
     {
         let entries = entries.into_iter();
         for (k, v, _) in entries.clone() {
@@ -387,8 +475,9 @@ impl Cache {
             let mut run: [Option<(&Shard, Entry)>; WRITE_RUN] = [const { None }; WRITE_RUN];
             let (mut n, mut ttl) = (0, false);
             for (k, v, t) in entries.by_ref().take(WRITE_RUN) {
+                let t = t.into();
                 run[n] = Some(self.prepare(k, v, t, &mut now, &guard)?);
-                ttl |= t != 0;
+                ttl |= t.is_some();
                 n += 1;
             }
             for (shard, e) in run[..n].iter().flatten() {
@@ -417,18 +506,19 @@ impl Cache {
         &self,
         key: &[u8],
         value: &[u8],
-        ttl_ms: u64,
+        ttl: Ttl,
         now: &mut Now<'_>,
         guard: &epoch::Guard,
     ) -> std::result::Result<(&Shard, Entry), TooLarge> {
         shard::check_fits(key, value.len(), self.per_shard)?;
         let (shard, hash) = self.locate(key);
         shard.prefetch(hash, guard);
-        let deadline = match ttl_ms {
+        let deadline = match ttl.as_ms() {
             0 => 0,
-            ttl => deadline(now.get(), ttl),
+            ms => deadline(now.get(), ms),
         };
-        Ok((shard, Entry::new(key, value, hash, deadline)))
+        let early = ttl.early_code();
+        Ok((shard, Entry::with_early(key, value, hash, deadline, early)))
     }
 
     #[inline]
@@ -1322,6 +1412,98 @@ mod tests {
         assert!(err.cost > err.capacity, "{err}");
         assert!(c.vacant(b"k", usize::MAX, 0).is_err());
         assert!(c.vacant(b"k", 1 << 20, 0).is_ok());
+    }
+
+    /// Keys share their header word with the early refresh code: a longer
+    /// one is too large, not a panic.
+    #[test]
+    fn keys_past_the_header_are_too_large() {
+        let c = one_shard(1 << 30);
+        let long = vec![b'k'; MAX_KEY + 1];
+        let err = c
+            .set_ex(&long, b"v", Ttl::with_early(1_000, 100))
+            .unwrap_err();
+        assert!(err.cost > err.capacity, "{err}");
+        assert!(c.vacant(&long, 1, 0).is_err());
+        let longest = vec![b'k'; MAX_KEY];
+        c.set_ex(&longest, b"v", Ttl::with_early(60_000, 1_000))
+            .unwrap();
+        let e = c.get(&longest).unwrap();
+        assert_eq!((e.key(), e.value()), (&longest[..], &b"v"[..]));
+        assert!(e.early() > 0);
+    }
+
+    #[test]
+    fn ttls_pack_a_window() {
+        assert_eq!(Ttl::from(5), Ttl::ms(5));
+        assert_eq!((Ttl::NONE.as_ms(), Ttl::NONE.early_ms()), (0, 0));
+        let t = Ttl::with_early(60_000, 1_000);
+        assert_eq!(t.as_ms(), 60_000);
+        assert!((875..=1_000).contains(&t.early_ms()), "{}", t.early_ms());
+        // No TTL, no window; a window of 0 is none; huge TTLs stay TTLs.
+        assert_eq!(Ttl::with_early(0, 1_000), Ttl::NONE);
+        assert_eq!(Ttl::with_early(10, 0), Ttl::ms(10));
+        assert_eq!(Ttl::ms(u64::MAX).early_ms(), 0);
+        assert!(Ttl::ms(u64::MAX).as_ms() > MAX_DEADLINE);
+        assert_eq!(
+            Ttl::with_early(u64::MAX, u64::MAX).early_ms(),
+            MAX_WINDOW_MS
+        );
+    }
+
+    /// Far from its deadline an entry with a window always hits; within a
+    /// few windows of it, some reads miss and the entry stays for the
+    /// others; past it, it is gone as any other.
+    #[test]
+    fn early_refresh_misses_some_reads_near_the_deadline() {
+        let c = one_shard(1 << 20);
+        c.set_ex(b"e", b"v", Ttl::with_early(60_000, 1_000))
+            .unwrap();
+        c.set_ex(b"t", b"v", 60_000).unwrap();
+        assert_eq!(
+            c.get(b"e").unwrap().early(),
+            Ttl::with_early(1, 1_000).early_ms()
+        );
+        assert_eq!(c.get(b"t").unwrap().early(), 0);
+        let hits = |k: &[u8], n| (0..n).filter(|_| c.get(k).is_some()).count();
+        assert_eq!(hits(b"e", 1_000), 1_000, "37 windows out: never");
+        // 500 ms out with a ~1 s window: about e^-0.5 of reads miss.
+        c.advance(59_500);
+        let n = hits(b"e", 4_000);
+        assert!((2_000..2_800).contains(&(4_000 - n)), "{n} hits");
+        assert_eq!(hits(b"t", 1_000), 1_000, "no window, no early miss");
+        // The batch path draws too, and early misses reclaim nothing.
+        let seen = (0..2_000)
+            .filter(|_| c.get_many([&b"e"[..]], |es| es[0].is_some()))
+            .count();
+        assert!((600..1_050).contains(&seen), "{seen} batch hits");
+        assert_eq!(c.len(), 2);
+        let s = c.stats();
+        assert_eq!(s.expired, 0);
+        assert_eq!(s.get_hits + s.get_misses, 1_002 + 4_000 + 1_000 + 2_000);
+        c.advance(1_000);
+        assert_eq!(hits(b"e", 10), 0);
+        assert_eq!(c.stats().expired, 1);
+    }
+
+    /// A refresh is an ordinary write: it replaces the entry, window and all.
+    #[test]
+    fn writes_replace_the_window() {
+        let c = one_shard(1 << 20);
+        c.set_ex(b"k", b"1", Ttl::with_early(1_000, 500)).unwrap();
+        c.set_ex(b"k", b"2", 1_000).unwrap();
+        assert_eq!(c.get(b"k").unwrap().early(), 0);
+        c.set_many([(&b"k"[..], &b"3"[..], Ttl::with_early(1_000, 500))])
+            .unwrap();
+        assert!(c.get(b"k").unwrap().early() > 0);
+        c.set(b"k", b"4").unwrap();
+        assert_eq!(c.get(b"k").unwrap().early(), 0);
+        let mut v = c.vacant(b"k", 1, Ttl::with_early(1_000, 500)).unwrap();
+        v.extend(b"5");
+        c.insert(v);
+        let e = c.get(b"k").unwrap();
+        assert_eq!((e.value(), e.key()), (&b"5"[..], &b"k"[..]));
+        assert!(e.early() > 0 && e.deadline() > 0);
     }
 
     /// A TTL too long for the header is as good as none.

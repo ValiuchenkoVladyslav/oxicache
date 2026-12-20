@@ -12,6 +12,8 @@
 //! let user = c.get::<User>("user:7").await?;          // Option<User>
 //! let gone = c.del("user:7").await?;                  // bool
 //! c.set_ex("session:9", &token, Duration::from_secs(1800)).await?; // gone in 30 min
+//! // Gone in an hour, and refreshed by some reader a little before that.
+//! c.set_ex_early("page:/", &html, Duration::from_secs(3600), Duration::from_secs(2)).await?;
 //!
 //! // Any number of gets, sets and dels in one round trip, answered in order.
 //! let mut b = Batch::new();
@@ -756,20 +758,49 @@ impl Client {
         value: V,
         ttl: Duration,
     ) -> Result<()> {
-        self.store(key.as_ref(), Some(ttl_ms(ttl)), value).await
+        self.store(key.as_ref(), Some((ttl_ms(ttl), 0)), value)
+            .await
     }
 
-    /// A SET, or with `ttl_ms` a SETEX. The value is serialised into a
+    /// [`set_ex`](Self::set_ex) with probabilistic early refresh (XFetch):
+    /// a GET `r` before the TTL runs out finds the key missing with
+    /// probability `exp(-r / early)`, each GET drawing for itself, so one
+    /// reader refreshes it a little before it expires, at a random time,
+    /// while the others still read it. `early` is about how long the value
+    /// takes to recompute; the server keeps it to the millisecond (rounded
+    /// up) within an eighth below, and at most about 46 days. A zero
+    /// `early` is [`set_ex`](Self::set_ex).
+    pub async fn set_ex_early<V: Serialize>(
+        &self,
+        key: impl AsRef<[u8]>,
+        value: V,
+        ttl: Duration,
+        early: Duration,
+    ) -> Result<()> {
+        let ttl = (ttl_ms(ttl), early_ms(early));
+        self.store(key.as_ref(), Some(ttl), value).await
+    }
+
+    /// A SET, or with `ttl` a SETEX, or a SETXF if it has a window. The value is serialised into a
     /// buffer the thread reuses, then the body is one copy of exactly its
     /// size: serialised straight into a body, it would start at the key's
     /// size and be reallocated as the value grew.
-    async fn store<V: Serialize>(&self, key: &[u8], ttl_ms: Option<u64>, value: V) -> Result<()> {
+    async fn store<V: Serialize>(
+        &self,
+        key: &[u8],
+        ttl: Option<(u64, u32)>,
+        value: V,
+    ) -> Result<()> {
         let (op, body) = SCRATCH.with_borrow_mut(|buf| -> Result<_> {
             buf.clear();
-            let op = match ttl_ms {
-                Some(ttl) => {
+            let op = match ttl {
+                Some((ttl, 0)) => {
                     wire::put_set_ex_key(buf, key, ttl);
                     Op::SetEx
+                }
+                Some((ttl, early)) => {
+                    wire::put_set_xf_key(buf, key, ttl, early);
+                    Op::SetXf
                 }
                 None => {
                     wire::put_set_key(buf, key);
@@ -894,6 +925,23 @@ impl Batch {
         Ok(self.slot())
     }
 
+    /// Store `value` under `key` for `ttl` with early refresh over `early`,
+    /// as [`Client::set_ex_early`] does; encoding happens now, as for
+    /// [`set`](Self::set).
+    pub fn set_ex_early<V: Serialize>(
+        &mut self,
+        key: impl AsRef<[u8]>,
+        value: V,
+        ttl: Duration,
+        early: Duration,
+    ) -> Result<Slot<()>> {
+        let ttl = (ttl_ms(ttl), early_ms(early));
+        self.enc.set_xf_with(key.as_ref(), Some(ttl), |out| {
+            rmp_serde::encode::write_named(&mut out.writer(), &value)
+        })?;
+        Ok(self.slot())
+    }
+
     /// Remove `key`.
     pub fn del(&mut self, key: impl AsRef<[u8]>) -> Slot<bool> {
         self.enc.del(key.as_ref());
@@ -907,6 +955,13 @@ fn ttl_ms(ttl: Duration) -> u64 {
     u64::try_from(ttl.as_nanos().div_ceil(1_000_000))
         .unwrap_or(u64::MAX)
         .max(1)
+}
+
+/// An early refresh window as the wire carries it: whole milliseconds,
+/// rounded up, at most `u32::MAX` (the server keeps less than that); zero
+/// is none.
+fn early_ms(early: Duration) -> u32 {
+    u32::try_from(early.as_nanos().div_ceil(1_000_000)).unwrap_or(u32::MAX)
 }
 
 /// One item's place in a [`Batch`], typed by what it answers with.

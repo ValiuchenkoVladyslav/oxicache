@@ -408,6 +408,20 @@ impl Cluster {
             .await
     }
 
+    /// Store `value` under `key` for `ttl` with early refresh over `early`;
+    /// see [`Client::set_ex_early`].
+    pub async fn set_ex_early<V: Serialize>(
+        &self,
+        key: impl AsRef<[u8]>,
+        value: V,
+        ttl: Duration,
+        early: Duration,
+    ) -> Result<()> {
+        let key = key.as_ref();
+        self.routed(key, async |c| c.set_ex_early(key, value, ttl, early).await)
+            .await
+    }
+
     /// Remove `key`; whether there was anything to remove.
     pub async fn del(&self, key: impl AsRef<[u8]>) -> Result<bool> {
         let key = key.as_ref();
@@ -460,6 +474,7 @@ impl Cluster {
                 let key = match Op::from_u8(op) {
                     Some(Op::Set) => wire::set_body(item)?.0,
                     Some(Op::SetEx) => wire::set_ex_body(item)?.1,
+                    Some(Op::SetXf) => wire::set_xf_body(item)?.2,
                     // GET and DEL carry the key alone; a `Batch` builds no
                     // other item, and anything else routes by its whole body
                     // so that the server it lands on answers it.

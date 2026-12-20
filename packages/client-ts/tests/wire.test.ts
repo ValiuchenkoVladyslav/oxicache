@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   DecodeError,
   decodeReplies,
+  earlyMs,
   encodeBatchFrame,
   encodeDelFrame,
   encodeGetFrame,
@@ -78,6 +79,55 @@ describe("encode", () => {
     ]);
     expect(item[HEADER_LEN + 4]).toBe(Op.SetEx);
     expect(item[HEADER_LEN + 4 + HEADER_LEN]).toBe(1);
+  });
+
+  test("a set with a ttl and a window is a SETXF: u32 window after the ttl", () => {
+    const f = encodeSetFrame("k", new Uint8Array([2]), 1500, 200);
+    expect([...f]).toEqual([
+      8,
+      ...le32(8 + 4 + 4 + 1 + 1),
+      ...le32(1500),
+      ...le32(0),
+      ...le32(200),
+      ...le32(1),
+      0x6b,
+      2,
+    ]);
+    // No window is a SETEX, and no TTL a SET whatever the window.
+    expect(encodeSetFrame("k", new Uint8Array(0), 1500, 0)[0]).toBe(Op.SetEx);
+    expect(encodeSetFrame("k", new Uint8Array(0), 0, 200)[0]).toBe(Op.Set);
+    const b = encodeBatchFrame([
+      { op: Op.Set, key: "k", value: new Uint8Array([9]), ttl: 300, early: 7 },
+      { op: Op.Set, key: "p", value: new Uint8Array([8]), ttl: 300, early: 0 },
+    ]);
+    const setxf = [8, ...le32(8 + 4 + 4 + 1 + 1), ...le32(300), ...le32(0)];
+    const setex = [7, ...le32(8 + 4 + 1 + 1), ...le32(300), ...le32(0)];
+    expect([...b]).toEqual([
+      6,
+      ...le32(4 + setxf.length + 10 + setex.length + 6),
+      ...le32(2),
+      ...setxf,
+      ...le32(7),
+      ...le32(1),
+      0x6b,
+      9,
+      ...setex,
+      ...le32(1),
+      0x70,
+      8,
+    ]);
+  });
+
+  test("earlyMs rounds up, caps at u32 and needs a ttl", () => {
+    expect(earlyMs(undefined, 0)).toBe(0);
+    expect(earlyMs(undefined, 100)).toBe(0);
+    expect(earlyMs(0, 100)).toBe(0);
+    expect(earlyMs(0.2, 100)).toBe(1);
+    expect(earlyMs(2 ** 40, 100)).toBe(0xffff_ffff);
+    expect(() => earlyMs(5, 0)).toThrow(RangeError);
+    for (const bad of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => earlyMs(bad, 100)).toThrow(RangeError);
+    }
   });
 
   test("requests the server would refuse are refused here", () => {

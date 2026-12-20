@@ -12,10 +12,15 @@
 //! op 6 BATCH u32 count, count × (u8 op, u32 len, body)
 //!            -> Ok, u32 count, count × (u8 status, u32 len, body)
 //! op 7 SETEX u64 ttl_ms, u32 klen, key, value -> Ok | TooLarge
+//! op 8 SETXF u64 ttl_ms, u32 early_ms, u32 klen, key, value -> Ok | TooLarge
 //! ```
 //!
-//! SETEX is SET with a time to live in milliseconds; 0 is none. A batch
-//! carries GET, SET, SETEX and DEL items (at most [`MAX_ITEMS`]) and
+//! SETEX is SET with a time to live in milliseconds; 0 is none. SETXF is
+//! SETEX with probabilistic early refresh (XFetch) over a window of
+//! `early_ms`: near the deadline, reads are now and then answered
+//! `NotFound` so that one reader refreshes the key before it expires; a
+//! window of 0 makes it SETEX. A batch carries GET, SET, SETEX, SETXF and
+//! DEL items (at most [`MAX_ITEMS`]) and
 //! answers each exactly as the standalone op would, in order; a malformed
 //! envelope is `BadRequest` for the whole frame, a bad item is its own
 //! status. Error bodies are UTF-8 messages.
@@ -41,6 +46,8 @@ pub enum Op {
     Batch = 6,
     /// SET with a time to live.
     SetEx = 7,
+    /// SETEX with probabilistic early refresh.
+    SetXf = 8,
 }
 
 impl Op {
@@ -53,6 +60,7 @@ impl Op {
             5 => Self::Ping,
             6 => Self::Batch,
             7 => Self::SetEx,
+            8 => Self::SetXf,
             _ => return None,
         })
     }
@@ -203,26 +211,75 @@ pub fn encode_set_ex(key: &[u8], value: &[u8], ttl_ms: u64) -> Bytes {
 /// The TTL in milliseconds, key and value of a SETEX body.
 #[inline]
 pub fn set_ex_body(body: &[u8]) -> Result<(u64, &[u8], &[u8])> {
+    let (ttl, rest) = set_ex_body_prefix(body)?;
+    let (key, value) = set_body(rest)?;
+    Ok((ttl, key, value))
+}
+
+/// Size of a SETXF body for `key` and `value`.
+#[inline]
+pub fn set_xf_size(key: &[u8], value: &[u8]) -> usize {
+    U32 + set_ex_size(key, value)
+}
+
+/// Append the `u64 ttl_ms, u32 early_ms, u32 klen, key` prefix of a SETXF
+/// body; the value follows it.
+#[inline]
+pub fn put_set_xf_key(out: &mut BytesMut, key: &[u8], ttl_ms: u64, early_ms: u32) {
+    out.put_u64_le(ttl_ms);
+    out.put_u32_le(early_ms);
+    put_set_key(out, key);
+}
+
+/// A SETXF body.
+pub fn encode_set_xf(key: &[u8], value: &[u8], ttl_ms: u64, early_ms: u32) -> Bytes {
+    let mut out = BytesMut::with_capacity(set_xf_size(key, value));
+    put_set_xf_key(&mut out, key, ttl_ms, early_ms);
+    out.put_slice(value);
+    out.freeze()
+}
+
+/// The TTL and early refresh window in milliseconds, key and value of a
+/// SETXF body.
+#[inline]
+pub fn set_xf_body(body: &[u8]) -> Result<(u64, u32, &[u8], &[u8])> {
+    let (ttl, rest) = set_ex_body_prefix(body)?;
+    let (early, rest) = split_count(rest)?;
+    let (key, value) = set_body(rest)?;
+    Ok((ttl, early as u32, key, value))
+}
+
+#[inline]
+fn set_ex_body_prefix(body: &[u8]) -> Result<(u64, &[u8])> {
     let Some((ttl, rest)) = body.split_first_chunk::<U64>() else {
         return Err(DecodeError::Truncated {
             needed: U64 - body.len(),
         });
     };
-    let (key, value) = set_body(rest)?;
-    Ok((u64::from_le_bytes(*ttl), key, value))
+    Ok((u64::from_le_bytes(*ttl), rest))
 }
 
-/// The key, value and TTL (0 for none) of a SET or SETEX body, by its op
-/// byte: SETEX if it is [`Op::SetEx`], SET otherwise.
+/// The key, value, TTL (0 for none) and early refresh window (0 for none)
+/// of a SET, SETEX or SETXF body, by its op byte: SETEX if it is
+/// [`Op::SetEx`], SETXF if it is [`Op::SetXf`], SET otherwise.
 #[inline]
-pub fn any_set_body(op: u8, body: &[u8]) -> Result<(&[u8], &[u8], u64)> {
+pub fn any_set_body(op: u8, body: &[u8]) -> Result<(&[u8], &[u8], u64, u32)> {
     if op == Op::SetEx as u8 {
         let (ttl, k, v) = set_ex_body(body)?;
-        Ok((k, v, ttl))
+        Ok((k, v, ttl, 0))
+    } else if op == Op::SetXf as u8 {
+        let (ttl, early, k, v) = set_xf_body(body)?;
+        Ok((k, v, ttl, early))
     } else {
         let (k, v) = set_body(body)?;
-        Ok((k, v, 0))
+        Ok((k, v, 0, 0))
     }
+}
+
+/// Whether `op` is a write that stores a value: SET, SETEX or SETXF.
+#[inline(always)]
+pub fn is_set(op: u8) -> bool {
+    (Op::Set as u8 == op) | (Op::SetEx as u8 == op) | (Op::SetXf as u8 == op)
 }
 
 /// Builds a BATCH body: items in the order they are added.
@@ -295,11 +352,27 @@ impl BatchEncoder {
         ttl_ms: Option<u64>,
         value: impl FnOnce(&mut BytesMut) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
+        self.set_xf_with(key, ttl_ms.map(|t| (t, 0)), value)
+    }
+
+    /// [`set_ex_with`](Self::set_ex_with) with an early refresh window: a
+    /// SETXF item when `ttl` is `Some((ttl_ms, early_ms))` with a window,
+    /// a SETEX item when the window is 0, a SET item when it is `None`.
+    pub fn set_xf_with<E>(
+        &mut self,
+        key: &[u8],
+        ttl: Option<(u64, u32)>,
+        value: impl FnOnce(&mut BytesMut) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
         let at = self.out.len();
-        match ttl_ms {
-            Some(ttl) => {
+        match ttl {
+            Some((ttl, 0)) => {
                 self.item(Op::SetEx, 0);
                 put_set_ex_key(&mut self.out, key, ttl);
+            }
+            Some((ttl, early)) => {
+                self.item(Op::SetXf, 0);
+                put_set_xf_key(&mut self.out, key, ttl, early);
             }
             None => {
                 self.item(Op::Set, 0);
@@ -452,11 +525,11 @@ mod tests {
         );
         assert_eq!(
             any_set_body(Op::SetEx as u8, &b).unwrap(),
-            (&b"key"[..], &b"value"[..], 0x0102_0304_0506_0708)
+            (&b"key"[..], &b"value"[..], 0x0102_0304_0506_0708, 0)
         );
         assert_eq!(
             any_set_body(Op::Set as u8, &encode_set(b"k", b"v")).unwrap(),
-            (&b"k"[..], &b"v"[..], 0)
+            (&b"k"[..], &b"v"[..], 0, 0)
         );
         assert!(matches!(
             set_ex_body(&[1, 2, 3]),
@@ -466,6 +539,62 @@ mod tests {
             set_ex_body(&[0; 10]),
             Err(DecodeError::Truncated { needed: 2 })
         ));
+    }
+
+    #[test]
+    fn set_xf_body_roundtrip() {
+        let b = encode_set_xf(b"key", b"value", 0x0102_0304_0506_0708, 0x0A0B_0C0D);
+        assert_eq!(b.len(), set_xf_size(b"key", b"value"));
+        assert_eq!(&b[..8], &0x0102_0304_0506_0708u64.to_le_bytes());
+        assert_eq!(&b[8..12], &0x0A0B_0C0Du32.to_le_bytes());
+        assert_eq!(&b[12..], &encode_set(b"key", b"value")[..]);
+        assert_eq!(
+            set_xf_body(&b).unwrap(),
+            (
+                0x0102_0304_0506_0708,
+                0x0A0B_0C0D,
+                &b"key"[..],
+                &b"value"[..]
+            )
+        );
+        assert_eq!(
+            any_set_body(Op::SetXf as u8, &b).unwrap(),
+            (
+                &b"key"[..],
+                &b"value"[..],
+                0x0102_0304_0506_0708,
+                0x0A0B_0C0D
+            )
+        );
+        assert!(matches!(
+            set_xf_body(&[0; 10]),
+            Err(DecodeError::Truncated { needed: 2 })
+        ));
+        assert!(matches!(
+            set_xf_body(&[0; 13]),
+            Err(DecodeError::Truncated { needed: 3 })
+        ));
+        // Through a batch: a window makes it SETXF, none SETEX.
+        let mut enc = BatchEncoder::new();
+        enc.set_xf_with(b"a", Some((60_000, 500)), |o| {
+            o.put_slice(b"1");
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+        enc.set_xf_with(b"b", Some((60_000, 0)), |o| {
+            o.put_slice(b"2");
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+        let body = enc.finish();
+        let items: Vec<_> = frames(&body).unwrap().collect();
+        assert_eq!(
+            items,
+            [
+                (Op::SetXf as u8, &encode_set_xf(b"a", b"1", 60_000, 500)[..]),
+                (Op::SetEx as u8, &encode_set_ex(b"b", b"2", 60_000)[..]),
+            ]
+        );
     }
 
     #[test]
@@ -608,6 +737,9 @@ mod tests {
         assert_eq!(Status::from_u8(6), None);
         assert_eq!(Op::from_u8(6), Some(Op::Batch));
         assert_eq!(Op::from_u8(7), Some(Op::SetEx));
-        assert_eq!(Op::from_u8(8), None);
+        assert_eq!(Op::from_u8(8), Some(Op::SetXf));
+        assert_eq!(Op::from_u8(9), None);
+        assert!(is_set(2) && is_set(7) && is_set(8));
+        assert!(!is_set(1) && !is_set(3) && !is_set(9));
     }
 }
