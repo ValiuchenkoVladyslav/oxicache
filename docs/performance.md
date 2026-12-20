@@ -4209,26 +4209,35 @@ compares to a bitmask) on every lookup. Two places still read the slots one at a
 
 An empty slot is a word that is 0 under `MATCH`: tags are never zero, so only an empty word has
 neither tag bits nor the ghost bit, and `matches(0)` gives the empty slots with no new code. The
-ghost scan after it, for a bucket with no empty slot, is the loop as it was.
+ghost scan after it, for a bucket with no empty slot, is the loop as it was. Choosing the oldest
+ghost without branches, tried as well, made every bucket slower.
 
-**Microbenchmark** (not kept): each version called on 2^20 random buckets out of 4,096 (256 KiB,
-L2-resident), filled at random with empty slots, ghosts and live words in proportions across the
-index's range of 7/16 to 7/8 live. Best of 15 passes, three runs, ns per call:
+**Which buckets `claim` sees.** A debug build (not kept) recorded every eighth bucket handed
+to `claim` through `Cache::set` (100 B values, 4 shards, one thread) after a warm-up of the same
+length, and counted how many had an empty slot. It then timed both versions of `claim`, without
+`forget` (the same in both), on 4,096 of those buckets in shuffled order (L2-resident). Calls with
+no empty slot and no ghost are the cuckoo walk's, which reads full buckets:
 
-| bucket | `claim` now | with `matches(0)` |
-|---|---|---|
-| 7/16 live, the rest empty | 7.5-9.9 | 3.0-4.1 |
-| 7/16 live, 1/4 ghosts | 13.5-17.9 | 4.3-5.8 |
-| 5/8 live, 1/8 ghosts | 12.3-16.1 | 5.1-6.9 |
-| 7/8 live, 1/16 ghosts | 10.1-13.2 | 11.1-11.6 |
-| 7/8 live, the rest ghosts | 11.7-15.2 | 11.1-11.8 |
-| all ghosts | 13.4-14.0 | 14.0-14.9 |
+| workload | empty slot | ghosts, no empty | neither | before, ns | after, ns |
+|---|---|---|---|---|---|
+| growing, no eviction | 88.8 % | 0 % | 11.2 % | 6.2-8.8 | 3.4-7.0 |
+| full at ~20k entries, every key new | 0 % | 76.2 % | 23.8 % | 10.7-14.0 | 9.3-15.4 |
+| full at ~1M entries, every key new | 0.1 % | 92.0 % | 7.9 % | 13.7-16.7 | 13.2-20.5 |
+| full at ~20k, random keys from 40k | 37.0 % | 48.0 % | 14.9 % | 8.9-12.0 | 7.4-10.3 |
+| full at ~20k, random keys from 200k | 3.4 % | 72.9 % | 23.6 % | 10.5-15.1 | 9.3-12.6 |
+| full at ~1M, random keys from 2M | 71.6 % | 23.1 % | 5.2 % | 10.2-14.9 | 3.5-5.5 |
 
-The scalar loop returns at the first empty slot, a branch per slot that random buckets make
-unpredictable; the mask needs one, and only buckets with no empty slot pay for it before the
-ghost scan (about 1 ns at most). Building the masks without SIMD was close behind (3.5-5.8 ns
-where there was an empty slot), and choosing the oldest ghost without branches made full buckets
-no faster and every bucket slower, so the ghost loop stays.
+Ranges are of eight timings, two in each of four runs. A cache that evicts fills its free slots
+with ghosts, so when every key is new, `claim` almost never finds an empty slot. There the two
+versions tie within the spread: the extra `matches` is lost in the ghost scan. A key that comes back
+consumes its ghost and leaves an empty slot, so caches whose keys recur, and caches still
+growing, have empty slots in most buckets `claim` sees. There the mask is 2-3 times as fast.
+
+A first, synthetic microbenchmark (random buckets with set odds of empty, ghost and live slots)
+had the mask about 1 ns slower on buckets with no empty slot (10.1-13.2 before, 11.1-11.6 after at
+7/8 live and 1/16 ghosts; 13.4-14.0 before, 14.0-20.3 after with only ghosts). It timed its own
+SSE2 compare against zero, not `matches(0)` as committed. On the recorded buckets above, with the
+committed code, that loss is not seen.
 
 `find_ptr` with `matches` first: 10.3-11.5 ns against 6.0-7.8 for the plain compare of eight
 words, whether the word was there or not. An exact compare of the whole word is already one
@@ -4246,11 +4255,13 @@ build alternated, ns per set:
 
 The medians are 9 ns apart and the best runs the same: within this VM's spread, as were runs
 with a growing cache of 4M keys and with a full cache of 1M (DRAM-resident, spread ±15 %). The
-change is kept for the microbenchmark and because it makes `claim` shorter; set by set, no
-measured path got slower.
+change is kept because no workload measured got slower, call by call or set by set, and those
+whose keys recur or that are growing call `claim` 2-3 times as fast. The gain is a few ns
+in a set of 130 ns or more.
 
 ### What is not covered
 
 - The server end to end, and more than one thread.
-- Non-x86_64 targets, where `matches` is the scalar loop: `claim` there compares each slot
-  twice in the rare bucket with no empty slot.
+- Non-x86_64 targets, where `matches` is the scalar loop: `claim` there reads each slot twice
+  in a bucket with no empty slot, which is most of them in a cache whose keys are all new. Not
+  measured.
