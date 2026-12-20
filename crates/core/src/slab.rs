@@ -1143,6 +1143,8 @@ struct Kept {
     /// Chunks and their classes, the most recently freed last.
     chunks: Vec<(usize, u16)>,
     bytes: usize,
+    /// The class the last refill was for.
+    last: u16,
 }
 
 impl Kept {
@@ -1150,6 +1152,7 @@ impl Kept {
         Self {
             chunks: Vec::new(),
             bytes: 0,
+            last: u16::MAX,
         }
     }
 
@@ -1181,15 +1184,20 @@ impl Kept {
     }
 
     /// A chunk of `class` off its list, and up to half the room left here
-    /// filled from the same list under the same lock; or one carved.
+    /// filled from the same list under the same lock; or carved, as many
+    /// at once if the last refill was for this class too. A cache of one
+    /// value size carves one chunk in five: its lists are emptied into the
+    /// pool whenever nothing in the pool fits, and its writes then find
+    /// them empty until the frees catch up.
     #[cold]
     fn refill(&mut self, class: usize, limit: usize) -> (usize, usize) {
         let size = class_size(class);
+        let room = limit.saturating_sub(self.bytes) / 2;
+        let more = (room / size).min((KEEP_CHUNKS - self.chunks.len()) / 2);
+        let again = std::mem::replace(&mut self.last, class as u16) == class as u16;
         if LISTED[class / 64].load(Relaxed) & (1 << (class % 64)) != 0 {
             let mut c = CENTRAL[class].lock();
             if let Some(p) = c.pop(size) {
-                let room = limit.saturating_sub(self.bytes) / 2;
-                let more = (room / size).min((KEEP_CHUNKS - self.chunks.len()) / 2);
                 for _ in 0..more {
                     let Some(q) = c.pop(size) else { break };
                     self.chunks.push((q, class as u16));
@@ -1198,7 +1206,17 @@ impl Kept {
                 return (p, class);
             }
         }
-        carve(class)
+        if !again || more == 0 {
+            return carve(class);
+        }
+        let mut pages = PAGES.lock();
+        let first = pages.carve_large(size);
+        for _ in 0..more {
+            let (q, c) = pages.carve_large(size);
+            self.chunks.push((q, c as u16));
+            self.bytes += class_size(c);
+        }
+        first
     }
 
     /// Keep the free chunk `p` of `class`. When that is past the bounds,
@@ -1871,11 +1889,7 @@ mod tests {
         let limit = 64 << 10;
         let mut kept = Kept::new();
         let class = class_of(8000).unwrap();
-        let held: Vec<(usize, usize)> = (0..4).map(|_| kept.take(class, limit)).collect();
-        assert!(
-            kept.chunks.is_empty(),
-            "nothing kept yet, so nothing was taken off a list"
-        );
+        let held: Vec<(usize, usize)> = (0..4).map(|_| take(class)).collect();
         for &(p, c) in &held {
             kept.keep(p, c, limit);
         }
@@ -1916,6 +1930,32 @@ mod tests {
                     .sum::<usize>()
             );
         }
+        kept.spill(usize::MAX);
+        assert!(kept.chunks.is_empty() && kept.bytes == 0);
+    }
+
+    /// Two refills in a row for one class carve several chunks under one
+    /// lock when its list has none, and keep those past the first.
+    #[test]
+    fn a_class_refilled_twice_carves_ahead() {
+        let limit = 64 << 10;
+        let mut kept = Kept::new();
+        // A size no other test uses, so its list stays empty.
+        let class = class_of(9_904).unwrap();
+        let first = kept.take(class, limit);
+        assert!(kept.chunks.is_empty(), "one refill carves one chunk");
+        let second = kept.take(class, limit);
+        let ahead = kept.chunks.len();
+        assert!(ahead >= 1, "the second carves ahead");
+        assert!(kept.bytes <= limit, "{} kept", kept.bytes);
+        let mut all = vec![first, second];
+        all.extend(kept.chunks.iter().map(|&(p, c)| (p, c as usize)));
+        all.sort_unstable();
+        for w in all.windows(2) {
+            assert!(w[0].0 + class_size(w[0].1) <= w[1].0, "distinct chunks");
+        }
+        kept.keep(first.0, first.1, limit);
+        kept.keep(second.0, second.1, limit);
         kept.spill(usize::MAX);
         assert!(kept.chunks.is_empty() && kept.bytes == 0);
     }
