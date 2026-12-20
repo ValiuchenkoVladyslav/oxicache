@@ -24,6 +24,12 @@ pipeline freely and match responses to requests by position. There is no request
 server-initiated frame; a response that no request is waiting for is a desync, which the
 shipped clients treat as a fatal protocol error.
 
+Answered in order is not applied in order across keys. The server applies a run of pipelined
+writes shard by shard, so another connection can see a later write to one key before an earlier
+write to a key in another shard. Writes to one key, and a read after a write of that key on the
+same connection, keep their order. A client that needs another reader to see `a` before `b`
+waits for `a`'s answer before it sends `b`.
+
 ### Ops
 
 | op | name | body | answers |
@@ -106,8 +112,9 @@ AUTH, PING or BATCH is answered `UnknownOp` for that item alone.
 The response is a `count`, then one nested response frame per item, in the order the items were
 sent. Each item is answered exactly as the same op would be on its own, so a refused item (a
 value that does not fit, a body that does not parse) gets its own status and its neighbours
-still go through. Items apply in order: a GET after a SET of the same key in one batch sees the
-write.
+still go through. Items apply in order for each key: a GET after a SET of the same key in one
+batch sees the write. Across keys a batch is not atomic, and other connections can see its writes
+land shard by shard, out of item order.
 
 The envelope is validated as a whole before anything runs: a truncated item, trailing bytes
 after the last one, or a count above `MAX_ITEMS` is `BadRequest` for the entire frame and no
