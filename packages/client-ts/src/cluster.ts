@@ -22,12 +22,12 @@ import {
   Reader,
   type Reply,
   Status,
+  setPrefix,
   toBytes,
 } from "./wire.js";
 
 /** Bytes in the `u32` length that a SET body puts its key behind. */
 const U32 = 4;
-const U64 = 8;
 
 /**
  * What a cluster does with a server it cannot reach, like memcached's host
@@ -167,7 +167,7 @@ class Member {
  */
 function keyOf(op: number, body: Uint8Array): Uint8Array {
   if (op !== Op.Set && op !== Op.SetEx && op !== Op.SetXf) return body;
-  const s = op === Op.SetXf ? U64 + U32 : op === Op.SetEx ? U64 : 0;
+  const s = setPrefix(op);
   const len = loadU32(body, s);
   return body.subarray(s + U32, s + U32 + len);
 }

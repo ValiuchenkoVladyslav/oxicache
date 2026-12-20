@@ -2,7 +2,8 @@
 //!
 //! Each gets whole pages of its own from one reserved stretch of address
 //! space, and its pages go back to the kernel the moment it is freed
-//! (`MADV_DONTNEED`; the addresses are reused, lowest and tightest first).
+//! (`MADV_DONTNEED`; the addresses are reused, lowest and tightest first),
+//! but for a few kept warm for the next entry (`set_warm_limit`).
 //! So what large entries make resident is their own size rounded up to a
 //! page, whatever order they come and go in: there is no heap around them
 //! whose holes stay resident, as there was in glibc's, which had to be

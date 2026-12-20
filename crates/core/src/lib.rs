@@ -180,9 +180,11 @@ pub struct Cache {
     shift: u32,
     hasher: rapidhash::fast::RandomState,
     capacity: usize,
-    /// Each shard's byte budget. Kept here so the fit check reads no shard's
-    /// lines, which its writers keep modified.
-    per_shard: usize,
+    /// Each shard's byte budget, as the last [`rebalance`](Self::rebalance)
+    /// left it: what an entry must fit in, or storing it would evict the
+    /// whole shard and still leave it over. Kept here so the fit check reads
+    /// no shard's lines, which their writers keep modified.
+    per_shard: std::sync::atomic::AtomicUsize,
     /// GET and DEL counts, on a line per thread rather than per shard.
     counters: Counters,
     /// Resident memory that is not the entries', at the first
@@ -233,7 +235,7 @@ impl Cache {
             shift: 64 - n.trailing_zeros(),
             hasher: rapidhash::fast::RandomState::default(),
             capacity: capacity.get(),
-            per_shard: per,
+            per_shard: std::sync::atomic::AtomicUsize::new(per),
             outside: std::sync::OnceLock::new(),
             grown: Default::default(),
             budget: std::sync::atomic::AtomicUsize::new(capacity.get() - capacity.get() / 16),
@@ -422,7 +424,7 @@ impl Cache {
     /// [`set_ex`](Self::set_ex) would store it, the TTL counting from then.
     /// It counts towards no budget until it is stored.
     pub fn vacant(&self, key: &[u8], len: usize, ttl: impl Into<Ttl>) -> Result<Vacant, TooLarge> {
-        shard::check_fits(key, len, self.per_shard)?;
+        shard::check_fits(key, len, self.per_shard.load(Relaxed))?;
         let (_, hash) = self.locate(key);
         Ok(Vacant::new(key, len, hash, ttl.into()))
     }
@@ -465,7 +467,7 @@ impl Cache {
     {
         let entries = entries.into_iter();
         for (k, v, _) in entries.clone() {
-            shard::check_fits(k, v.len(), self.per_shard)?;
+            shard::check_fits(k, v.len(), self.per_shard.load(Relaxed))?;
         }
         let mut entries = entries.peekable();
         let guard = epoch::pin();
@@ -510,7 +512,7 @@ impl Cache {
         now: &mut Now<'_>,
         guard: &epoch::Guard,
     ) -> std::result::Result<(&Shard, Entry), TooLarge> {
-        shard::check_fits(key, value.len(), self.per_shard)?;
+        shard::check_fits(key, value.len(), self.per_shard.load(Relaxed))?;
         let (shard, hash) = self.locate(key);
         shard.prefetch(hash, guard);
         let deadline = match ttl.as_ms() {
@@ -715,9 +717,13 @@ impl Cache {
         let step = if at_budget { self.capacity / 64 } else { 0 };
         let budget = fits.min(was + step);
         self.budget.store(budget, Relaxed);
+        // A smaller budget is checked against before the shards shrink to
+        // it, a larger one once they have grown to it.
+        self.per_shard.fetch_min(budget / n, Relaxed);
         for s in self.shards.iter() {
             s.set_capacity(budget / n);
         }
+        self.per_shard.store(budget / n, Relaxed);
     }
 
     /// The bytes charged to the shards' entries, and those of their own
@@ -1521,6 +1527,26 @@ mod tests {
 
     /// The crawler reclaims expired entries nobody reads, and a cache
     /// without TTLs gives it nothing to do.
+    /// Once `rebalance` has shrunk the shards, an entry is checked against
+    /// what they hold now: one that fit only the first budget is refused,
+    /// rather than stored at the cost of every other entry of its shard.
+    #[test]
+    fn entries_fit_the_rebalanced_budget() {
+        let c = Cache::for_tests(8 << 20, 1);
+        for i in 0..1_000u32 {
+            c.set(&i.to_be_bytes(), b"v").unwrap();
+        }
+        c.rebalance();
+        let budget = c.budget.load(Relaxed);
+        assert!(budget < 8 << 20, "{budget}");
+        let big = vec![0u8; (8 << 20) - (128 << 10)];
+        assert!(c.set(b"big", &big).is_err());
+        assert!(c.vacant(b"big", big.len(), 0).is_err());
+        assert!(c.set_many([(&b"big"[..], &big[..], 0u64)]).is_err());
+        assert_eq!(c.len(), 1_000, "nothing evicted");
+        assert!(c.set(b"small", &big[..budget / 2]).is_ok());
+    }
+
     #[test]
     fn crawler_reclaims_unread_expired_entries() {
         let c = Cache::for_tests(64 << 20, 4);

@@ -576,7 +576,11 @@ impl Pages {
             self.unlink(a, len);
         } else {
             self.by_len.remove(len, a);
-            self.forget_shed(a);
+            // Nothing cut (its span began evacuating): none of its pages
+            // came back, so what was shed of it still is.
+            if cut > 0 {
+                self.forget_shed(a);
+            }
             let rest = self
                 .by_addr
                 .get_mut(&(a + len))
@@ -751,6 +755,22 @@ impl Pages {
                 let mut chunks = std::mem::take(&mut self.scratch);
                 std::mem::swap(&mut CENTRAL[class].lock().free, &mut chunks);
                 FREE_LARGE.fetch_sub(chunks.len() * size, Relaxed);
+                // The chunks of an evacuating span are parked, as `evacuate`
+                // would have, not uncarved: that span's free and carved
+                // counts must only meet once all its chunks are back, or
+                // `release` would uncarve one still in use. Its flag was up
+                // before `evacuate` took this lock, so it reads true here
+                // for every list `evacuate` has yet to walk.
+                if chunks.iter().any(|&p| in_evacuating(p)) {
+                    let mut list = CENTRAL[class].lock();
+                    chunks.retain(|&p| {
+                        let ours = in_evacuating(p);
+                        if ours {
+                            list.parked.push(p);
+                        }
+                        !ours
+                    });
+                }
                 for p in chunks.drain(..) {
                     any = true;
                     self.uncarve(p, size);
@@ -1045,7 +1065,7 @@ fn refill(class: usize, into: &mut Vec<usize>, n: usize) {
 /// outside every allocator's arena, so unmapping it returns it at once.
 /// Release with [`unmap`] and the same `len`.
 pub fn map_anon(len: usize) -> NonNull<u8> {
-    #[cfg(unix)]
+    #[cfg(all(unix, not(miri)))]
     // SAFETY: a fresh private anonymous mapping; nothing else refers to it.
     unsafe {
         let p = libc::mmap(
@@ -1061,7 +1081,7 @@ pub fn map_anon(len: usize) -> NonNull<u8> {
         }
         NonNull::new_unchecked(p.cast())
     }
-    #[cfg(not(unix))]
+    #[cfg(any(not(unix), miri))]
     // SAFETY: `anon_layout` is nonzero-sized and valid.
     unsafe {
         let p = std::alloc::alloc_zeroed(anon_layout(len));
@@ -1103,12 +1123,12 @@ pub fn map_huge(len: usize) -> NonNull<u8> {
 /// `p` and `len` must come from one [`map_anon`] call, and nothing may use
 /// the memory afterwards.
 pub unsafe fn unmap(p: NonNull<u8>, len: usize) {
-    #[cfg(unix)]
+    #[cfg(all(unix, not(miri)))]
     // SAFETY: the caller's contract: a whole mapping, used no more.
     unsafe {
         libc::munmap(p.as_ptr().cast(), len);
     }
-    #[cfg(not(unix))]
+    #[cfg(any(not(unix), miri))]
     // SAFETY: the caller's contract: one `alloc_zeroed` with this layout.
     unsafe {
         std::alloc::dealloc(p.as_ptr(), anon_layout(len));
@@ -1894,7 +1914,14 @@ mod tests {
             kept.keep(p, c, limit);
         }
         assert_eq!(kept.chunks.len(), 4);
-        let newest = held[3];
+        // The newest of the size is taken first. (`take` may have carved one
+        // a little longer, by absorbing a close extent whole, if other tests
+        // left one in the pool: the shortest longer one, newest first, then.)
+        let newest = *held
+            .iter()
+            .rev()
+            .find(|&&(_, c)| c == class)
+            .unwrap_or_else(|| held.iter().rev().min_by_key(|&&(_, c)| c).unwrap());
         assert_eq!(kept.take(class, limit), newest, "the newest is taken first");
         kept.keep(newest.0, newest.1, limit);
 

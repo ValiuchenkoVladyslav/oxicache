@@ -1833,7 +1833,10 @@ impl Shard {
     /// allocations among them (slab chunks, and pages beyond the slab):
     /// all but their slots.
     pub fn usage(&self) -> (usize, usize) {
-        let used = self.q.lock().used();
+        // The index's length read under the same lock as `used`: a write
+        // between the two could otherwise take it past `used`.
+        let q = self.q.lock();
+        let used = q.used();
         (used, used - self.index.len() * SLOT_OVERHEAD)
     }
 
@@ -2959,6 +2962,37 @@ mod tests {
     fn check_fits_rejects_oversized() {
         assert!(check_fits(b"k", 100, 1000).is_ok());
         assert!(check_fits(b"k", 5000, 1000).is_err());
+    }
+
+    /// `usage` never sees more slots than bytes, however writes interleave
+    /// with it (it read the index's length outside the lock, and a write in
+    /// between took it past `used`: an overflow in debug builds).
+    #[test]
+    fn usage_is_consistent_under_writes() {
+        let s = Shard::new(1 << 20);
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|t| {
+            t.spawn(|| {
+                while !stop.load(Relaxed) {
+                    set(&s, 0, 8);
+                    del(&s, &key(0));
+                }
+            });
+            // Stops the writer however this thread ends, a failed
+            // assertion included.
+            struct Stop<'a>(&'a AtomicBool);
+            impl Drop for Stop<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Relaxed);
+                }
+            }
+            let _stop = Stop(&stop);
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            while std::time::Instant::now() < until {
+                let (used, own) = s.usage();
+                assert!(own <= used);
+            }
+        });
     }
 
     #[test]

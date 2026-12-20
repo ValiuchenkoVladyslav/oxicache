@@ -408,19 +408,22 @@ impl FrameWriter {
     /// [`put_bytes`](Self::put_bytes) this allocates nothing; a body shorter
     /// than the inline limit is copied and released at once.
     ///
+    /// `data` is a raw pointer, not a reference, because `release` may free
+    /// it before this call returns (a short body is released at once).
+    ///
     /// # Safety
     ///
-    /// `data` must stay valid and unchanged until `release(owner)` is
-    /// called, which may happen on any thread, and that call must release
-    /// one handle the caller owns.
+    /// `data` must be valid for reads and unchanged until `release(owner)`
+    /// is called, which may happen on any thread, and that call must
+    /// release one handle the caller owns.
     pub unsafe fn put_held(
         &mut self,
-        data: &[u8],
+        data: *const [u8],
         owner: *const (),
         release: unsafe fn(*const ()),
     ) {
         let held = Held {
-            ptr: data.as_ptr(),
+            ptr: data.cast(),
             len: data.len(),
             owner,
             release,
@@ -654,9 +657,7 @@ mod tests {
         }
         let held = |w: &mut FrameWriter, n: usize| {
             let b = Box::new(vec![7u8; n]);
-            let data: &[u8] = &b;
-            // SAFETY: the box's bytes, which live until `release` frees it.
-            let data = unsafe { std::slice::from_raw_parts(data.as_ptr(), n) };
+            let data: *const [u8] = b.as_slice();
             let owner = Box::into_raw(b) as *const ();
             // SAFETY: the box lives until `release` frees it.
             unsafe { w.put_held(data, owner, release) };
