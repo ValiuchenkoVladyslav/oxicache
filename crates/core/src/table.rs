@@ -983,6 +983,9 @@ impl Index {
         let moved = stuck.unwrap_or(to);
         self.w.cursor.store(moved, Relaxed);
         let emptied = moved == o.buckets.len();
+        // The pointer as stored, for `Retired`: one made from the `&Table`
+        // would only grant shared access, not the `Box`'s to free it.
+        let old = self.r.old.load(Relaxed);
         if emptied {
             self.r.old.store(std::ptr::null_mut(), Release);
         }
@@ -991,7 +994,7 @@ impl Index {
             // Empty of entries now; readers may still borrow it.
             o.owns.store(false, Relaxed);
             // SAFETY: unlinked above; dropping it later frees only the array.
-            unsafe { guard.defer_drop_shared(Retired(o as *const Table as *mut Table)) };
+            unsafe { guard.defer_drop_shared(Retired(old)) };
         }
         stuck.is_none()
     }
@@ -1026,6 +1029,18 @@ impl Index {
     #[cold]
     fn rebuild(&self, guard: &Guard) {
         let tables: Vec<&Table> = self.tables(guard).collect();
+        // The pointers as stored, in the same order, for `Retired` (see
+        // `migrate`).
+        let stored: Vec<*mut Table> = [self.r.table.load(Relaxed), self.r.old.load(Relaxed)]
+            .into_iter()
+            .filter(|p| !p.is_null())
+            .collect();
+        debug_assert!(
+            tables
+                .iter()
+                .zip(&stored)
+                .all(|(&t, &p)| std::ptr::eq(t, p))
+        );
         let mut n = tables[0].buckets.len() * 2;
         'retry: loop {
             let mut fresh = Table::new(n);
@@ -1055,12 +1070,12 @@ impl Index {
             self.r.moving.fetch_add(1, Release);
             self.w.ghosts[0].store(0, Relaxed);
             self.w.ghosts[1].store(0, Relaxed);
-            for t in tables {
+            for (t, p) in tables.into_iter().zip(stored) {
                 // Readers may still borrow it; its handles moved to `fresh`.
                 t.owns.store(false, Relaxed);
                 // SAFETY: unlinked above; dropping it later frees only the
                 // bucket array.
-                unsafe { guard.defer_drop_shared(Retired(t as *const Table as *mut Table)) };
+                unsafe { guard.defer_drop_shared(Retired(p)) };
             }
             return;
         }
