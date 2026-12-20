@@ -195,19 +195,22 @@ async fn main() -> Result<()> {
                 .map(|c| (c[0].as_str(), c[1].as_str()))
                 .collect();
             if let [(k, v)] = pairs.as_slice() {
-                match (ttl, early) {
-                    (Some(ttl), Some(early)) => client.set_ex_early(k, v, ttl, early).await?,
-                    (Some(ttl), None) => client.set_ex(k, v, ttl).await?,
-                    (None, _) => client.set(k, v).await?,
+                // A window of zero (none given) is sent as a plain SETEX.
+                match ttl {
+                    Some(ttl) => {
+                        client
+                            .set_ex_early(k, v, ttl, early.unwrap_or_default())
+                            .await?
+                    }
+                    None => client.set(k, v).await?,
                 }
             } else {
                 let mut b = Batch::new();
                 let slots = pairs
                     .iter()
-                    .map(|(k, v)| match (ttl, early) {
-                        (Some(ttl), Some(early)) => b.set_ex_early(k, v, ttl, early),
-                        (Some(ttl), None) => b.set_ex(k, v, ttl),
-                        (None, _) => b.set(k, v),
+                    .map(|(k, v)| match ttl {
+                        Some(ttl) => b.set_ex_early(k, v, ttl, early.unwrap_or_default()),
+                        None => b.set(k, v),
                     })
                     .collect::<oxicache_client::Result<Vec<_>>>()?;
                 let out = client.batch(b).await?;
@@ -403,6 +406,8 @@ async fn bench(addr: SocketAddr, tls: Option<Tls>, token: &[u8], opts: BenchOpts
         ttl,
         early,
     } = opts;
+    // A window of zero (none given) is sent as a plain SETEX.
+    let early = early.unwrap_or_default();
     let value = "x".repeat(value_size);
     // One contiguous buffer with a fixed stride: picking a key is index
     // arithmetic, not a pointer chase into a separate allocation per key.
@@ -464,12 +469,11 @@ async fn bench(addr: SocketAddr, tls: Option<Tls>, token: &[u8], opts: BenchOpts
                     type Skip = serde::de::IgnoredAny;
                     if let [k] = ks.as_slice() {
                         if write {
-                            match (ttl, early) {
-                                (Some(ttl), Some(early)) => {
+                            match ttl {
+                                Some(ttl) => {
                                     client.set_ex_early(k, value.as_str(), ttl, early).await?
                                 }
-                                (Some(ttl), None) => client.set_ex(k, value.as_str(), ttl).await?,
-                                (None, _) => client.set(k, value.as_str()).await?,
+                                None => client.set(k, value.as_str()).await?,
                             }
                         } else if client.get::<Skip>(k).await?.is_some() {
                             hits += 1;
@@ -479,12 +483,9 @@ async fn bench(addr: SocketAddr, tls: Option<Tls>, token: &[u8], opts: BenchOpts
                             Batch::with_capacity(if write { write_bytes } else { read_bytes });
                         if write {
                             for k in &ks {
-                                match (ttl, early) {
-                                    (Some(ttl), Some(early)) => {
-                                        b.set_ex_early(k, value.as_str(), ttl, early)?
-                                    }
-                                    (Some(ttl), None) => b.set_ex(k, value.as_str(), ttl)?,
-                                    (None, _) => b.set(k, value.as_str())?,
+                                match ttl {
+                                    Some(ttl) => b.set_ex_early(k, value.as_str(), ttl, early)?,
+                                    None => b.set(k, value.as_str())?,
                                 };
                             }
                             client.batch(b).await?;

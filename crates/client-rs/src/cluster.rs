@@ -472,9 +472,7 @@ impl Cluster {
             let mut split = false;
             for (op, item) in wire::frames(&body)? {
                 let key = match Op::from_u8(op) {
-                    Some(Op::Set) => wire::set_body(item)?.0,
-                    Some(Op::SetEx) => wire::set_ex_body(item)?.1,
-                    Some(Op::SetXf) => wire::set_xf_body(item)?.2,
+                    Some(Op::Set | Op::SetEx | Op::SetXf) => wire::any_set_body(op, item)?.0,
                     // GET and DEL carry the key alone; a `Batch` builds no
                     // other item, and anything else routes by its whole body
                     // so that the server it lands on answers it.

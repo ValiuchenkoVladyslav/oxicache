@@ -846,7 +846,7 @@ fn prefetch_ahead(input: &[u8], max_frame: usize, cache: &Cache, guard: &Guard) 
 /// A deeper one warms its own.
 const WARM_FRAMES: usize = 2;
 
-/// The key a GET, DEL, SET or SETEX frame looks up.
+/// The key a GET, DEL, SET, SETEX or SETXF frame looks up.
 #[inline]
 fn frame_key(op: u8, body: &[u8]) -> Option<&[u8]> {
     if op == Op::Get as u8 || op == Op::Del as u8 {
@@ -858,7 +858,7 @@ fn frame_key(op: u8, body: &[u8]) -> Option<&[u8]> {
     }
 }
 
-/// Serve a run of pipelined SETs (and SETEXs), or of DELs, that `op` and
+/// Serve a run of pipelined SETs (and SETEXs and SETXFs), or of DELs, that `op` and
 /// `body` start and the frames at the head of `rest` go on, through
 /// [`Cache::set_many`] or [`Cache::del_many`], which take each shard's mutex
 /// once for the run's writes to it. Every frame is answered as it would be

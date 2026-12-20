@@ -229,7 +229,7 @@ function setOp(ttl: number, early: number): Op {
 }
 
 /** Bytes of a set op's prefix before `u32 klen`: TTL, and window. */
-function setPrefix(op: Op): number {
+export function setPrefix(op: Op): number {
   return op === Op.SetXf ? U64 + U32 : op === Op.SetEx ? U64 : 0;
 }
 
