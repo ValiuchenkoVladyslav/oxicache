@@ -4,32 +4,21 @@
   in a sharded, mostly lock-free engine (one shard per CPU) under a fixed memory budget: reads
   take no lock, writes take their shard's mutex only. What ARC must remember about evicted
   keys lives in the index's free slots, so it costs no memory, and the policy learns per shard
-  whether a key read once is worth keeping. 4-22 % fewer misses than memcached 1.6 on the
-  four traces of `bench/hitratio` it was measured on (docs/performance.md, round 23).
+  whether a key read once is worth keeping.
 - **Probabilistic early refresh.** A write with a TTL can also ask for XFetch (Vattani et al.,
   VLDB 2015) over a window about as long as the value takes to recompute: near the deadline a
   read is now and then answered as a miss, more often the nearer it is, so one reader refreshes
   the key before it expires while the rest still hit, and a hot key's readers do not all miss
-  at once. The window lives in spare header bits: no memory either (docs/protocol.md, Early
-  refresh; docs/performance.md, round 43).
-- **Millisecond TTLs.** `SETEX` gives an entry a time to live at no memory cost, and a cache
-  that never uses TTLs never reads the clock (docs/performance.md, round 20). Expired entries
-  go before any live one is evicted.
-- **Compact records.** Each record is charged its real footprint (32-byte header, key and value
-  in one slab chunk, plus its index and queue slots): 2–18 % less memory per record than
-  memcached 1.6 at 16 B–4 KB values (docs/performance.md, round 17).
+  at once.
+- **Millisecond TTLs.** `SETEX` gives an entry a time to live. Expired entries go before any
+  live one is evicted.
 - **The capacity bounds the process.** A chunk is as long as its entry (rounded up to 16
   bytes), chunks of every size are carved from one pool, and entries are moved out of sparsely
   used memory so that it can be reused, or returned, whole; values over 64 KiB get pages of
   their own, given back when they go. What is resident and holds no entry is taken off the
   budget, and so is what the process's peaks come to beyond the capacity, the few MiB the
   program takes and 2 MiB more: the cache makes room for the buffers of requests under way
-  instead of growing past its limit. On Meta's and Wikimedia's traces the peak is within 2 MiB
-  of memcached's at the same limit, from 64 MiB to 4 GiB (docs/performance.md, round 38).
-- **No pause to grow.** When a shard's index fills, the table twice its size takes over at
-  once and the entries move to it a few buckets per write, as memcached's hash table expands;
-  a write in a shard of 8M entries waits 2-4 ms at most, not half a second, and the index is on
-  huge pages (docs/performance.md, round 39).
+  instead of growing past its limit.
 - **Protocols.** Binary frames over TCP, and the same frames over HTTP/1.1 for edge runtimes and
   lambdas that only have `fetch`. Both serve one cache.
 - **Pipelining and batches.** Requests on a connection are answered in order, so clients
