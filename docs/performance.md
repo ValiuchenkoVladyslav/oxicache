@@ -3989,3 +3989,210 @@ Through the server on CPU 0, against the commit before, four alternated runs:
 
 The crawler's work on long TTLs mostly goes; the server's CPU per request moves within its spread,
 since after the 1 ms bursts a crawl over 4M entries was already about 1 % of a CPU.
+
+## Round 42: the slab's locks above 2 KiB, and large frees off the workers (2026-12-20)
+
+Two items from the Dragonfly and Valkey reports that were to be measured first and built only if
+the measurement called for it.
+
+| from | here | kept |
+|---|---|---|
+| Dragonfly allocates from a heap per thread (mimalloc) | every chunk above 2 KiB was taken from and given back to its class's list under that class's lock, carved under the pool's | yes: a per-thread cache bounded in bytes, and carving ahead for one size |
+| Valkey's jemalloc purges freed pages on a background thread | `large::free` ran `MADV_DONTNEED` on the thread that dropped an entry over 64 KiB | no: it moved the work and saved none of it |
+
+The same 4-vCPU VM and method as rounds 40 and 41: the server on CPU 0, CPUs 0-1 or all four
+(sharing them with the load) with `taskset`, server CPU per request from `/proc/<pid>/stat`, the
+crawler's and the workers' own from `/proc/<pid>/task`, builds alternated, a fresh server per run.
+Two workers means two dedicated CPUs and the load on the other two; four workers share all four
+with the load generator, which is where this VM shows contention least like a real machine (below).
+`perf` is not installed here and the kernel offers no tracing, so where the time goes was measured
+with a debug build (not kept) that counts, per lock site, the acquisitions, those that found the
+lock held (`try_lock` failed) and the TSC cycles they then waited, and times each `madvise` call.
+The load: round 40's raw-socket client, extended to send values of random lengths, 64
+connections pipelining 16 for values of 4-16 KiB and 16 pipelining 2 above 64 KiB; and round 40's
+in-process harness, with threads writing and reading values of given sizes through
+`Cache::set`/`get_in` with the real crawler thread.
+
+### Contention above 2 KiB: measured
+
+In process, 20k keys over 4 shards (no eviction; a 64 MiB cache with 40k keys, evicting, gave the
+same picture), ns per operation per thread, the share of the threads' time spent waiting for the
+slab's locks, and the share of takes that found the class's lock held, three runs, median:
+
+| values | writes | 1 thread | 2 threads | 4 threads |
+|---|---|---|---|---|
+| 4 KiB | 90 % | 690 | 1,489, 8 % waiting, 19 % held | 4,387, 42 %, 57 % |
+| 4 KiB | 30 % | 295 | 542, 5 % | 1,289, 35 % |
+| 16 KiB | 90 % | 1,702 | 1,458, 4 % | 3,545, 30 % |
+| 16 KiB | 30 % | 526 | 636, 3 % | 1,350, 24 % |
+| 4-16 KiB | 90 % | 1,580 | 2,419, 14 % | 3,945, 36 % |
+| 4-16 KiB | 30 % | 622 | 892, 13 % | 1,364, 29 % |
+
+With one value size it is the class's lock: every write takes it twice, once for its chunk and
+once when its epoch flush frees the one it replaced, and all threads take the same one. With
+values of many sizes (exact-length classes, 768 of them here) the class locks are spread out, but
+the list of the length asked for is mostly empty, so the chunk is carved, and it is the pool's
+lock, which every class shares, that they queue on.
+
+Through the server, the share of the workers' CPU time spent waiting, three runs:
+
+| values | SETs | 1 worker | 2 workers (class / pool) | 4 workers (shared CPUs) |
+|---|---|---|---|---|
+| 4 KiB | 90 % | 0.2 % | 7.2 % (3.6 / 3.7) | 65 % |
+| 4 KiB | 30 % | 0.1 % | 2.2 % | 43 % |
+| 16 KiB | 90 % | 0.2 % | 3.7 % (0.4 / 3.4) | 42 % |
+| 16 KiB | 30 % | 0.1 % | 0.9 % | 22 % |
+| 4-16 KiB | 90 % | 0.4 % | 6.9 % (0 / 6.9) | 53 % |
+| 4-16 KiB | 30 % | 0.3 % | 2.2 % | 33 % |
+
+Real at two workers on their own CPUs, and the four-worker column is mostly this VM: the waits
+there are longer than the time the workers spent on a CPU, since a worker preempted by the load
+generator while holding a lock makes the others park until it runs again. A machine with a core
+per worker would sit between the two columns. Even with one value size, a fifth of the writes
+carved from the pool: the large classes' lists are emptied into the pool whenever nothing there
+fits a chunk (round 38), and the writes then find them empty until the frees catch up.
+
+### A per-thread cache of chunks above 2 KiB
+
+Each thread now keeps up to 32 free chunks above 2 KiB and 128 KiB of them (`Kept`, in the
+magazines' thread-local). A free goes there; an allocation takes the newest kept chunk of its
+length, or the shortest up to 1/16 longer (what carving may give it anyway); a miss refills from
+the class's list, taking up to half the room left under the same lock; when the cache is full,
+its older half goes back to the lists, a lock per class. 128 KiB is what a writer retires of large
+values between two flushes (`FLUSH_BYTES`), so about what one flush frees. The bound is 1/1024 of
+the capacity below 128 MiB (`slab::keep_for`, from `Cache::new`): what is kept is resident memory
+no entry holds, which the cache charges against its budget as it does everything resident (round
+38), so it bounds the process as before and costs a small cache little. Like the magazines, kept
+chunks are not in any list's count: a span holding one cannot be released until the thread
+flushes, which workers do every second and the crawler every pass.
+
+A first version kept chunks one at a time (up to 128 KiB, without refills or spills by the half).
+In process it halved the time per write at four threads, and in the server it changed nothing:
+counted, a 4 KiB write still took the class's lock 0.9 times. The server's workers seal a bag per
+flush but free them only when the epoch moves, which takes the other workers' next batch, so one
+flush frees several bags at once and most of it overflowed the cache. Moving chunks several to a
+lock fixed that: at 4 KiB, two workers, the class's lock went from 3.74M acquisitions in 5 s to
+0.75M, and those finding it held from 344k to 5k.
+
+The rest was the pool's lock: 0.71M carves in the same 5 s. **Carving ahead**: when a thread
+refills the same class twice in a row and its list is empty, it carves up to half the room left
+under one hold of the pool's lock, and keeps the rest. A cache of mixed sizes rarely refills one
+class twice in a row and carves one at a time as before. At 4 KiB the pool's lock went from 0.71M
+acquisitions to 34k; at 16 KiB from 0.55M to 0.17M (four chunks fit half of 128 KiB), with the
+waits about the same, since each hold is longer.
+
+In process, without the counters, the commit before, the cache, and carving ahead, three
+alternated runs, ns per operation per thread:
+
+| values | writes | threads | before | kept | carved ahead |
+|---|---|---|---|---|---|
+| 4 KiB | 90 % | 1 | 681 (639-779) | 757 (743-766) | 655 (651-682) |
+| 4 KiB | 90 % | 2 | 1,378 (1,369-1,614) | 1,086 (1,002-1,316) | 1,138 (1,051-1,194) |
+| 4 KiB | 90 % | 4 | 2,876 (2,461-4,220) | 1,750 (1,420-1,983) | **1,567** (1,215-1,676) |
+| 4 KiB | 30 % | 4 | 956 (914-1,326) | 513 (498-544) | **483** (464-540) |
+| 16 KiB | 90 % | 1 | 1,195 (1,105-1,418) | 1,144 (1,081-1,301) | 1,421 (1,160-1,487) |
+| 16 KiB | 90 % | 2 | 1,746 (1,541-1,773) | 1,536 (1,468-2,105) | 2,033 (1,542-2,476) |
+| 16 KiB | 90 % | 4 | 3,722 (3,657-4,000) | 2,335 (1,775-2,465) | **2,180** (1,950-2,586) |
+| 4-16 KiB | 90 % | 4 | 4,651 (3,751-5,194) | 3,620 (3,084-3,673) | **3,547** (3,022-3,853) |
+
+(Eight more alternated runs of the 16 KiB single-thread row: 1,168 (1,084-1,234) before, 1,096
+(1,046-1,782) carved ahead; one thread takes the same path as before but for the lock.)
+
+Through the server, the three builds alternated, six runs, server µs per request and thousands of
+requests a second, median and range:
+
+| values, 90 % SETs | workers | before | kept | carved ahead |
+|---|---|---|---|---|
+| 4 KiB | 1 | 2.29 (2.05-3.02), 425k | 2.49 (2.26-2.64), 391k | 2.45 (1.92-2.98), 400k |
+| 4 KiB | 2 | 2.72 (2.35-3.10), 702k | 2.48 (2.00-3.08), 774k | 2.42 (2.30-3.44), 790k |
+| 4 KiB | 4 | 3.09 (2.74-4.62), 690k | 2.44 (2.23-3.20), 849k | **2.18** (2.05-2.41), **921k** |
+| 16 KiB | 1 | 6.08 (5.88-7.52), 162k | 6.60 (4.93-7.85), 149k | 6.37 (5.09-8.54), 154k |
+| 16 KiB | 2 | 7.23 (5.17-8.83), 248k | 6.14 (5.30-7.56), 307k | **5.74** (5.47-6.74), **323k** |
+| 16 KiB | 4 | 5.65 (4.97-6.84), 309k | 5.01 (4.85-6.64), 336k | 4.93 (4.56-5.81), 344k |
+| 4-16 KiB | 1 | 4.68 (4.43-5.29), 210k | 4.62 (3.95-6.60), 214k | 4.55 (3.58-5.03), 216k |
+| 4-16 KiB | 2 | 5.37 (4.77-7.35), 347k | 4.65 (4.17-4.88), 395k | 4.75 (4.42-4.94), 386k |
+| 4-16 KiB | 4 | 5.07 (4.50-5.46), 359k | 4.61 (3.99-5.23), 398k | 4.47 (4.05-5.60), 405k |
+
+(An earlier ten-run comparison of the first version gave 2.53 against 2.57 at 4 KiB on one worker
+and 5.68 against 5.58 at 16 KiB, so the one-worker rows here are within this VM's spread.) With two
+and four workers, CPU per request falls by 10-30 % and throughput rises by 10-33 % with one value
+size, by 10-15 % with mixed ones; one worker is level. Requests of 256 B (no change in path; four
+runs against the first version) were level, 1.00 against 1.02 µs. Hit ratio over TCP
+(`bench/hitratio`'s client, 1M requests, `VALUE_LEN` 4,000 and 12,000, at 16 and 64 MiB, two
+workers) is the same within 0.0015 for zipf, onehit and scan across the three builds, with peaks
+within 1.5 MiB: for example 4,000 B zipf at 16 MiB 0.4198 / 0.4195 / 0.4200, 12,000 B scan at 64
+MiB 0.6963 / 0.6963 / 0.6962.
+
+**Tried and dropped: neighbouring lists before carving.** For mixed sizes, an empty list could
+borrow from the next longer classes with chunks listed (the `LISTED` bitmap), up to 1/16 longer,
+before carving. In process with 4-16 KiB values it was slower than carving ahead alone: at four
+threads 3,444 (3,398-4,011) against 2,758 (2,758-2,807) without eviction, 3,348 against 3,102 at
+256 MiB, three runs: a list borrowed from is soon empty too, and each try is a lock.
+
+Not done: Dragonfly's batch free of retired large entries per class (µ4). Spilling the cache's
+older half takes a class's lock once per run, which is that, and the flushes now mostly free into
+the cache.
+
+### Large frees off the workers: measured, not kept
+
+What `MADV_DONTNEED` costs, timed around each call. In process, 1 MiB values, 90 % writes, 1,000
+keys in a 256 MiB cache (evicting):
+
+| threads | `DONTNEED` calls, µs each, share of time | `POPULATE_WRITE` share | TLB shootdowns a second |
+|---|---|---|---|
+| 1 | none: every freed range was reused warm | under 0.1 % | 0 |
+| 2 | 3.7k, 83 µs, 5 % | 17 % | 1.3k |
+| 4 | 13.1k, 90 µs, 10 % | 34 % | 12.9k |
+| 1, 64 KiB-1 MiB | 9.8k, 23 µs, 7 % | 46 % | 5 |
+| 4, 64 KiB-1 MiB | 25.5k, 75 µs, 16 % | 44 % | 25k |
+
+Through the server, two workers, 256 MiB, 1 MiB values: at 90 % SETs over 400 keys (evicting)
+the discards took 7.1 % of the server's CPU (108 µs a call) and the populates 4.8 %; at 50 % over
+1,000 keys, 4.7 % and 3.9 %. The shootdowns, counted from the TLB line of `/proc/interrupts`, came
+to 0.02-0.5 per request; at a microsecond or two each on the CPU that takes one, against 200-400
+µs of server CPU per request, they are noise. The cost is the discard itself (unmapping and
+freeing 256 pages), which has to be paid by some thread.
+
+So the change was built to see what moving it buys here. A freed range that is not kept warm was
+queued (bounded at 32 MiB; past it the freeing thread discarded it itself), the crawler thread
+sorted the queue, merged adjacent ranges and discarded them at the top of every pass, a worker
+woke it when a quarter of the bound waited, an allocation drained the queue before growing the
+arena, and the budget charged the queued bytes. Alternated with the commit before, six runs, server
+µs per request (all threads, the workers', the crawler's), requests a second, shootdowns per
+request and peak RSS sampled 20 times a second:
+
+| shape (256 MiB) | before | queued to the crawler |
+|---|---|---|
+| 1 MiB, 90 % SET, 1 worker | 418 (390-464): 417 + 2, 2,351/s, 0.022, 266 MiB | 438 (416-448): 403 + 32, 2,234/s, 0.026, 271 MiB |
+| 1 MiB, 90 % SET, 2 workers | 292 (266-319): 292 + 0, 5,017/s, 0.096, 268 | 293 (287-373): 277 + 16, 5,015/s, 0.109, 274 |
+| 1 MiB, 90 % SET, 4 workers | 334 (288-404): 334 + 0, 5,238/s, 0.396, 272 | 339 (311-383): 314 + 25, 5,258/s, 0.329, 274 |
+| 256 KiB, 90 % SET, 2 workers | 57.3 (52.1-70.3), 28.6k/s, 0.005, 264 | 56.4 (55.0-70.3), 28.3k/s, 0.005, 268 |
+| 64 KiB-1 MiB, 50 % SET, 2 workers | 224 (217-233): 223 + 0, 8,639/s, 0.488, 264 | 247 (225-265): 217 + 30, 7,623/s, 0.443, 270 |
+| 1 MiB, 50 % SET, 200 keys, 2 workers | 311 (299-330), 5,290/s, 0.079, 220 | 301 (288-344): 294 + 7, 5,392/s, 0.076, 224 |
+
+The workers' CPU per request falls by 3-8 %, the crawler's rises by as much or more, and nothing
+is faster; on mixed sizes the total rises by a tenth. Merging found few neighbours (shootdowns per
+request moved by -17 % to +18 %), and the peak grew by 2-6 MiB with what waited. On a machine with
+a core the workers do not use, the workers would get those 3-8 % back; on this one the crawler
+shares their CPUs. Not kept.
+
+What would save work rather than move it is reusing more freed pages warm: a populate (zeroing the
+pages) costs about three times the discard. With 1/16 of the large entries' bytes kept warm
+instead of 1/64 (round 38's constant), four alternated runs: 1 MiB, 90 % SETs, two workers, 287
+(280-294) → 240 (224-245) µs per request and shootdowns per request 0.096 → 0.009, peak 270 → 264
+MiB; 64 KiB-1 MiB at 50 %, 236 → 222. It costs capacity: in single runs of 200 KB values at 256
+MiB, zipf missed 0.5090 → 0.5085 and onehit 0.8116 → 0.8161, and round 38 measured 1/16 at 0.0009
+of miss ratio on the Wikimedia replay against 0.0002 for 1/64. Retention by age (warm while
+reused within a second or so, under the same cap) would get the bursts' share of that without
+holding capacity in steady state; it needs the production replays to set, which this VM does not
+have (no traces, no `memcached`), and was not built.
+
+### What is not covered
+
+- Every number is from a 4-vCPU VM whose load generator shares the CPUs; four workers there
+  measure preemption of lock holders as much as contention, and nothing here shows how the
+  per-thread cache scales past four threads.
+- The per-thread bound is fixed at 1/1024 of the capacity, up to 128 KiB; a server with many more
+  workers than this one keeps proportionally more idle memory, charged to its budget.
+- The production-trace replays (Meta, Wikimedia, Twitter) were not rerun: they are not on this
+  machine. The synthetic hit-ratio runs above use one value size each.
