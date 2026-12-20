@@ -170,16 +170,30 @@ pub(crate) struct InputBuf(Repr);
 
 enum Repr {
     Heap(BytesMut),
-    /// The bytes are `start..end` of the mapping.
+    /// The bytes are `start..end` of the mapping. 32-bit offsets, as a
+    /// mapping is kept under [`INPUT_MAP_MAX`]: the variant is then three
+    /// words, and fits beside the niche of `Heap`'s pointer, so an
+    /// `InputBuf` is four words, not five.
     Map {
         map: Mapping,
-        start: usize,
-        end: usize,
+        start: u32,
+        end: u32,
     },
 }
 
 /// The size past which an input buffer is a mapping of its own.
 const INPUT_MAP_MIN: usize = 4 << 20;
+/// The largest mapping an input buffer grows to. It holds one request
+/// that has not arrived whole (frames are at most `MAX_FRAME`, 64 MiB)
+/// and what came after it, so it never comes near this.
+const INPUT_MAP_MAX: usize = u32::MAX as usize & !(PAGE - 1);
+
+/// The length of an input mapping for `want` bytes, rounded to pages.
+fn map_len(want: usize) -> usize {
+    let len = want.next_multiple_of(PAGE);
+    assert!(len <= INPUT_MAP_MAX, "input buffer of {want} bytes");
+    len
+}
 
 impl Default for InputBuf {
     fn default() -> Self {
@@ -196,7 +210,10 @@ impl std::ops::Deref for InputBuf {
             // SAFETY: `start..end` of the mapping is initialised (written
             // by `extend_from_slice`, or by the kernel before `set_len`).
             Repr::Map { map, start, end } => unsafe {
-                std::slice::from_raw_parts(map.ptr.as_ptr().add(*start), end - start)
+                std::slice::from_raw_parts(
+                    map.ptr.as_ptr().add(*start as usize),
+                    (end - start) as usize,
+                )
             },
         }
     }
@@ -207,7 +224,7 @@ impl InputBuf {
     pub fn spare(&self) -> usize {
         match &self.0 {
             Repr::Heap(b) => b.capacity() - b.len(),
-            Repr::Map { map, end, .. } => map.len - end,
+            Repr::Map { map, end, .. } => map.len - *end as usize,
         }
     }
 
@@ -222,14 +239,14 @@ impl InputBuf {
             Repr::Heap(b) if len + additional <= INPUT_MAP_MIN => b.reserve(additional),
             Repr::Heap(b) => {
                 let cap = (len + additional).max(2 * b.capacity());
-                let map = Mapping::new(cap.next_multiple_of(PAGE)).expect("map an input buffer");
+                let map = Mapping::new(map_len(cap)).expect("map an input buffer");
                 // SAFETY: a fresh mapping of at least `len` bytes, disjoint
                 // from `b`.
                 unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), map.ptr.as_ptr(), len) };
                 self.0 = Repr::Map {
                     map,
                     start: 0,
-                    end: len,
+                    end: len as u32,
                 };
             }
             Repr::Map { map, start, end } => {
@@ -239,12 +256,12 @@ impl InputBuf {
                     // allows them to overlap.
                     unsafe {
                         let p = map.ptr.as_ptr();
-                        std::ptr::copy(p.add(*start), p, len);
+                        std::ptr::copy(p.add(*start as usize), p, len);
                     }
-                    (*start, *end) = (0, len);
+                    (*start, *end) = (0, len as u32);
                 }
                 if map.len - len < additional {
-                    let cap = (len + additional).max(2 * map.len).next_multiple_of(PAGE);
+                    let cap = map_len((len + additional).max(2 * map.len));
                     map.grow(cap).expect("grow an input buffer");
                 }
             }
@@ -262,11 +279,11 @@ impl InputBuf {
                 unsafe {
                     std::ptr::copy_nonoverlapping(
                         data.as_ptr(),
-                        map.ptr.as_ptr().add(*end),
+                        map.ptr.as_ptr().add(*end as usize),
                         data.len(),
                     );
                 }
-                *end += data.len();
+                *end += data.len() as u32;
             }
         }
     }
@@ -278,7 +295,7 @@ impl InputBuf {
         match &mut self.0 {
             Repr::Heap(b) => b.spare_capacity_mut().as_mut_ptr().cast(),
             // SAFETY: `end` is within the mapping.
-            Repr::Map { map, end, .. } => unsafe { map.ptr.as_ptr().add(*end) },
+            Repr::Map { map, end, .. } => unsafe { map.ptr.as_ptr().add(*end as usize) },
         }
     }
 
@@ -293,7 +310,7 @@ impl InputBuf {
         match &mut self.0 {
             // SAFETY: forwarded to the caller.
             Repr::Heap(b) => unsafe { b.set_len(b.len() + n) },
-            Repr::Map { end, .. } => *end += n,
+            Repr::Map { end, .. } => *end += n as u32,
         }
     }
 
@@ -306,7 +323,7 @@ impl InputBuf {
                 b.capacity() > INPUT_MAP_MIN
             }
             Repr::Map { start, .. } => {
-                *start += n;
+                *start += n as u32;
                 true
             }
         };
