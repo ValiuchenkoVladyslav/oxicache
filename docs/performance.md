@@ -4462,3 +4462,58 @@ The heap case gains from the cheaper variant test. A connection's input goes thr
 
 - Time, end to end: on this VM the spread of server CPU per request (±15 %) is far wider
   than either change.
+
+## Round 47: GETDEL within the output bounds, and `set_many` against one budget (2026-12-20)
+
+Three fixes from a review of rounds 44-46, measured for what they cost the paths they touch.
+
+- **A BATCH reply no longer goes over `MAX_RESPONSE`, so it no longer loses GETDELs.** Before,
+  a batch whose replies came to more than the limit was answered `TooLarge` as a whole after its
+  items had run: the keys its GETDELs took were gone with their values unseen. Now each GET and
+  GETDEL value goes in only while it fits in what is left once every later item has room for
+  its header; one that does not is that item's `TooLarge`, and a GETDEL refused so keeps its
+  key (`Cache::getdel_many_while` asks before it removes, under the shard's lock). A run of GETs
+  is written as before and checked once at its end; only a run that went over is rewound
+  (`FrameWriter::point`/`rewind`) and answered again item by item, which a GET allows since it
+  changes nothing.
+- **A pipelined run of GETDELs stops where single frames would.** `write_run` answered up to 32
+  GETDELs without looking at `MAX_OUT` (1 MiB), so large values could queue far past it, with
+  their entries already out of the cache's budget. The run is now answered strictly in order
+  (a shard's lock is held for keys next to each other in it, rather than for all of a run's
+  keys in it), and stops before the first frame that would start with the output at `MAX_OUT`;
+  the frames after it are left unread.
+- **`set_many` reads the per-shard budget once.** The up-front check and each run's `prepare`
+  read it separately, so a `rebalance` shrinking the shards between them could fail a run after
+  earlier runs were stored, against the documented all-or-nothing.
+
+Measured as rounds 45-46 did: a harness (not kept) feeding pipelined input through the loop of
+`FramedConn::serve` (`prefetch_ahead`, `split_frame`, `writes`, `dispatch`), 64 windows of 16
+frames over 20,000 resident keys of 128 B, 4 shards, 30 passes after 3 of warm-up, release
+build (fat LTO), callgrind counting only the loop. A batch frame holds 16 items. Two runs of the
+old build give the spread (up to ±17 Ir a frame on the pipelined write mixes, ±8 on a batch
+frame).
+
+| Ir per frame | before (two runs) | after | |
+|---|---|---|---|
+| GET, pipelined | 595.2 / 595.4 | 593.9 | level |
+| SET, pipelined runs | 1,298.6 / 1,298.2 | 1,287.3 | −0.9 % |
+| 16 SETs then 16 DELs | 1,330.0 / 1,312.9 | 1,308.3 | level |
+| 16 SETs then 16 GETDELs | 1,340.2 / 1,338.4 | 1,324.0 | −1.1 % |
+| BATCH of 16 GETs | 8,337.6 / 8,345.7 | 8,376.2 | +0.4 % (+2.4 Ir an item) |
+| BATCH of 16 SETs, then of 16 DELs | 17,997.2 / 18,000.4 | 17,960.1 | level |
+| BATCH of 16 SETs, then of 16 GETDELs | 18,416.5 / 18,412.5 | 18,111.8 | −1.7 % |
+| `Cache::set_many`, runs of 32, per entry | 1,072.9 / 1,073.0 | 1,065.3 | −0.7 % |
+
+GETDEL runs got cheaper, not dearer. Not profiled further; the likely reason is that the
+in-order walk drops the bookkeeping that put shard-grouped answers back in key order, while for
+random keys over 4 shards grouping saved few lock holds. The first version of the GET check summed the run's value lengths before writing
+(+10 Ir an item); writing first and checking once costs +2.4.
+
+Wall clock, the same harness run natively three times each, alternating builds: every row
+within the spread of the runs (±5-15 % on this VM).
+
+### What is not covered
+
+- End to end through io_uring and the clients; nothing on those paths changed but what the
+  harness runs.
+- Batches and runs that do go over: they take the slow paths, by design rare.

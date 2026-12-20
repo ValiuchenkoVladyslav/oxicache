@@ -742,6 +742,29 @@ impl Index {
         Some(e)
     }
 
+    /// Remove `key` if `take` says so of its entry, in one lookup: `None`
+    /// if it is absent, `Some(None)` if `take` kept it, `Some(Some(e))`
+    /// with its handle if removed.
+    #[inline]
+    pub fn remove_if(
+        &self,
+        _w: &mut Writer,
+        hash: u64,
+        key: &[u8],
+        guard: &Guard,
+        take: impl FnOnce(&Entry) -> bool,
+    ) -> Option<Option<Entry>> {
+        let (t, b, i, w) = self.locate(hash, key, guard)?;
+        // SAFETY: a live entry's word, found by the writer, who alone can
+        // change the slot.
+        if !take(&*unsafe { entry_at(w) }) {
+            return Some(None);
+        }
+        let e = self.unlink(t, b, i, w, 0);
+        self.step(MIGRATE_STEP, guard);
+        Some(Some(e))
+    }
+
     /// Remove `key` only if it still maps to exactly `entry`. For an
     /// eviction, `ghost` is a note (two bits) and the slot keeps a ghost
     /// carrying it, until an insert of the same tag consumes it or an insert

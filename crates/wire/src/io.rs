@@ -364,6 +364,40 @@ impl FrameWriter {
         self.len = mark.len;
     }
 
+    /// The writer's position, for [`rewind`](Self::rewind): no header, no
+    /// frame, only where the next byte goes.
+    #[inline]
+    pub fn point(&self) -> Mark {
+        Mark {
+            piece: self.pieces.len(),
+            offset: self.chunk.len(),
+            len: self.len,
+        }
+    }
+
+    /// Drop everything written since `point` (from [`point`](Self::point),
+    /// and nothing rewound past it since): its held bodies are released.
+    pub fn rewind(&mut self, point: Mark) {
+        if point.piece < self.pieces.len() {
+            self.pieces.truncate(point.piece + 1);
+            match self.pieces.pop() {
+                Some(Piece::Own(mut b)) => {
+                    b.truncate(point.offset);
+                    self.chunk = b;
+                }
+                // The chunk was empty at `point`, and what came next went
+                // straight to the list.
+                _ => {
+                    debug_assert_eq!(point.offset, 0);
+                    self.chunk.clear();
+                }
+            }
+        } else {
+            self.chunk.truncate(point.offset);
+        }
+        self.len = point.len;
+    }
+
     #[inline]
     fn spill(&mut self) {
         self.pieces.push(Piece::Own(self.chunk.split()));
@@ -684,6 +718,55 @@ mod tests {
         assert_eq!((tag, &body[..]), (0, &[7u8; 50][..]));
         assert_eq!(RELEASED.load(Relaxed), 3);
         drop(body);
+        assert_eq!(RELEASED.load(Relaxed), 4);
+    }
+
+    #[test]
+    fn rewind_drops_what_followed_the_point() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        static RELEASED: AtomicUsize = AtomicUsize::new(0);
+        unsafe fn release(p: *const ()) {
+            // SAFETY: a `Box<Vec<u8>>` leaked below.
+            drop(unsafe { Box::from_raw(p as *mut Vec<u8>) });
+            RELEASED.fetch_add(1, Relaxed);
+        }
+        let held = |w: &mut FrameWriter, n: usize| {
+            let b = Box::new(vec![9u8; n]);
+            let data: *const [u8] = b.as_slice();
+            let owner = Box::into_raw(b) as *const ();
+            // SAFETY: the box lives until `release` frees it.
+            unsafe { w.put_held(data, owner, release) };
+        };
+        // From the middle of the chunk, past held bodies and a spill.
+        let mut w = FrameWriter::with_inline_limit(16);
+        let mark = w.begin(0);
+        w.put_slice(b"keep");
+        let at = w.point();
+        w.header(1, 100);
+        held(&mut w, 100);
+        w.put_slice(&[1u8; BUF + 10]);
+        held(&mut w, 40);
+        w.rewind(at);
+        assert_eq!(RELEASED.load(Relaxed), 2);
+        assert_eq!(w.since(mark), 4);
+        w.put_slice(b"!");
+        w.end(mark);
+        assert_eq!(w.take_frame(), (0, Bytes::from_static(b"keep!")));
+        // From an empty chunk, where a held body goes straight to the list.
+        let mut w = FrameWriter::with_inline_limit(16);
+        w.put_slice(b"ab");
+        held(&mut w, 30);
+        let at = w.point();
+        held(&mut w, 30);
+        w.put_slice(b"cd");
+        w.rewind(at);
+        assert_eq!(RELEASED.load(Relaxed), 3);
+        assert_eq!(w.len(), 32);
+        w.put_slice(b"ef");
+        let mut want = b"ab".to_vec();
+        want.extend_from_slice(&[9u8; 30]);
+        want.extend_from_slice(b"ef");
+        assert_eq!(w.take(), want);
         assert_eq!(RELEASED.load(Relaxed), 4);
     }
 

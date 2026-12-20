@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use oxicache_core::epoch::Guard;
-use oxicache_wire::io::{FrameWriter, split_frame};
+use oxicache_wire::io::{FrameWriter, Mark, split_frame};
 use oxicache_wire::{self as wire, HEADER_LEN, Op, Status};
 use parking_lot::{Mutex, MutexGuard};
 use tracing::{debug, info, warn};
@@ -26,7 +26,7 @@ use tracing::{debug, info, warn};
 use crate::error::{Error, Result};
 use crate::metrics::Metrics;
 use crate::worker::{FrontId, NewConn, Next, Session, Waker, Warm, Workers};
-use oxicache_core::{Cache, Entry, EntryRef, TooLarge, Ttl, Vacant, WRITE_RUN};
+use oxicache_core::{Cache, Entry, EntryRef, Taken, TooLarge, Ttl, Vacant, Verdict, WRITE_RUN};
 
 /// Largest request body accepted from an authenticated peer.
 pub const MAX_FRAME: usize = wire::MAX_FRAME;
@@ -959,10 +959,12 @@ fn write_run(
             cache.del_many(keys[..n].iter().copied(), |found| {
                 out.header(if found { Status::Ok } else { Status::NotFound } as u8, 0)
             });
-        } else {
-            getdel_run(&keys[..n], cache, out);
+            return Some(at);
         }
-        return Some(at);
+        // Only the frames answered are consumed: the rest wait, as they
+        // would one by one, until the output drains below `MAX_OUT`.
+        let answered = getdel_pipelined(&keys[..n], cache, out);
+        return Some(keys[1..answered].iter().map(|k| HEADER_LEN + k.len()).sum());
     }
     let mut entries: [(&[u8], &[u8], Ttl); WRITE_RUN] = [(&[], &[], Ttl::NONE); WRITE_RUN];
     entries[0] = set_body(op, body).ok()?;
@@ -1077,9 +1079,113 @@ fn getdel(key: &[u8], cache: &Cache, out: &mut FrameWriter, guard: &Guard) {
 }
 
 /// Serve a run of GETDELs through [`Cache::getdel_many`] (see [`getdel`]).
+/// A run of pipelined GETDELs: answered in order while the output is
+/// under [`MAX_OUT`] before each, as the loop of
+/// [`serve`](FramedConn::serve) would answer them one by one, so a run
+/// queues no more than single frames would. The first is always answered
+/// (the loop only starts a frame below the limit). Returns how many were.
 #[inline(never)]
-fn getdel_run(keys: &[&[u8]], cache: &Cache, out: &mut FrameWriter) {
-    cache.getdel_many(keys.iter().copied(), |e| taken(e, out));
+fn getdel_pipelined(keys: &[&[u8]], cache: &Cache, out: &mut FrameWriter) -> usize {
+    let mut queued = out.len();
+    cache.getdel_many_while(
+        keys.iter().copied(),
+        |len| {
+            if queued >= MAX_OUT {
+                return Verdict::Stop;
+            }
+            queued += HEADER_LEN + len.unwrap_or(0);
+            Verdict::Take
+        },
+        |t| match t {
+            Taken::Value(e) => taken(Some(e), out),
+            Taken::Missing | Taken::Kept(_) => taken(None, out),
+        },
+    )
+}
+
+/// A run of GETDELs in the batch begun at `mark`, with `later` items after
+/// it: a value goes in while the reply has room for it and a header for
+/// every item still to come; one that does not is left in the cache and
+/// answered `TooLarge` on its own. So a batch never takes a key whose value
+/// it could not return.
+#[inline(never)]
+fn getdel_batched(keys: &[&[u8]], later: usize, cache: &Cache, out: &mut FrameWriter, mark: Mark) {
+    let mut left = room(out, mark, later + keys.len());
+    // Values taken and not yet written, which a refusal's message must
+    // leave room for.
+    let pending = std::cell::Cell::new(0);
+    let mut answered = 0;
+    cache.getdel_many_while(
+        keys.iter().copied(),
+        |len| match len {
+            Some(l) if l > left => Verdict::Keep,
+            Some(l) => {
+                left -= l;
+                pending.set(pending.get() + l);
+                Verdict::Take
+            }
+            None => Verdict::Take,
+        },
+        |t| {
+            answered += 1;
+            match t {
+                Taken::Value(e) => {
+                    pending.set(pending.get() - e.value().len());
+                    taken(Some(e), out)
+                }
+                Taken::Missing => taken(None, out),
+                Taken::Kept(l) => {
+                    let room = room(out, mark, later + keys.len() - answered);
+                    refuse(out, Status::TooLarge, room.saturating_sub(pending.get()), || {
+                        format!("value of {l} bytes does not fit in the rest of the batch's response")
+                    })
+                }
+            }
+        },
+    );
+}
+
+/// Bytes the batch reply begun at `mark` has left for the item being
+/// answered, once each of the `later` items after it has room for its
+/// header: keeping every item's answer within this keeps the reply within
+/// [`MAX_RESPONSE`].
+#[inline(always)]
+fn room(out: &FrameWriter, mark: Mark, later: usize) -> usize {
+    MAX_RESPONSE.saturating_sub(out.since(mark) + later * HEADER_LEN)
+}
+
+/// An item refused with `status` in `room` bytes: its message if that
+/// fits, else the status alone (a header always does; see [`room`]).
+#[cold]
+#[inline(never)]
+fn refuse(out: &mut FrameWriter, status: Status, room: usize, msg: impl FnOnce() -> String) {
+    let msg = msg();
+    if HEADER_LEN + msg.len() <= room {
+        out.frame(status as u8, Bytes::from(msg));
+    } else {
+        out.header(status as u8, 0);
+    }
+}
+
+/// A run of GETs in the batch begun at `mark`, with `later` items after
+/// it, whose values do not all fit: each value goes in while it fits its
+/// [`room`], and one that does not is answered `TooLarge`.
+#[cold]
+#[inline(never)]
+fn gets_fitted(found: &[Option<EntryRef<'_>>], later: usize, out: &mut FrameWriter, mark: Mark) {
+    for (i, e) in found.iter().enumerate() {
+        let room = room(out, mark, later + found.len() - i - 1);
+        match e {
+            Some(e) if HEADER_LEN + e.value().len() <= room => value(e, out),
+            Some(e) => {
+                let l = e.value().len();
+                refuse(out, Status::TooLarge, room, || {
+                    format!("value of {l} bytes does not fit in the rest of the batch's response")
+                })
+            }
+            None => out.header(Status::NotFound as u8, 0),
+        }
+    }
 }
 
 /// A GETDEL's answer: the value it removed, or `NotFound`. A value always
@@ -1162,15 +1268,16 @@ fn batch_other<'a>(
     keys: &mut Vec<&'a [u8]>,
     cache: &Cache,
     out: &mut FrameWriter,
+    mark: Mark,
 ) {
     if op == Op::GetDel as u8 {
         run(keys, op, first, items);
-        getdel_run(keys, cache, out);
+        getdel_batched(keys, items.len(), cache, out, mark);
     } else {
-        out.frame(
-            Status::UnknownOp as u8,
-            Bytes::from(format!("op {op} is not allowed in a batch")),
-        )
+        let room = room(out, mark, items.len());
+        refuse(out, Status::UnknownOp, room, || {
+            format!("op {op} is not allowed in a batch")
+        })
     }
 }
 
@@ -1178,7 +1285,9 @@ fn batch_other<'a>(
 /// in order, written as it is produced under a header patched at the end.
 /// Runs of the same op go to the cache together (one epoch pin, prefetched
 /// lookups), which is what makes a batch of GETs cheaper than the same GETs
-/// pipelined.
+/// pipelined. The reply stays within [`MAX_RESPONSE`]: a value that would
+/// take it past is that item's `TooLarge` (see [`room`]), and a GETDEL
+/// refused so keeps its key.
 fn batch(body: &[u8], cache: &Cache, metrics: &Metrics, out: &mut FrameWriter) {
     let items = match wire::frames(body) {
         Ok(items) => items,
@@ -1196,12 +1305,21 @@ fn batch(body: &[u8], cache: &Cache, metrics: &Metrics, out: &mut FrameWriter) {
         match Op::from_u8(op) {
             Some(Op::Get) => {
                 run(&mut keys, op, b, &mut items);
+                let later = items.len();
+                let at = out.point();
                 cache.get_many(keys.iter().copied(), |found| {
                     for e in found {
                         match e {
                             Some(e) => value(e, out),
                             None => out.header(Status::NotFound as u8, 0),
                         }
+                    }
+                    // Checked once for the run, which usually fits. One that
+                    // does not is answered again item by item: GETs change
+                    // nothing, so only the reply is redone.
+                    if out.since(mark) + later * HEADER_LEN > MAX_RESPONSE {
+                        out.rewind(at);
+                        gets_fitted(found, later, out, mark);
                     }
                 });
             }
@@ -1232,13 +1350,22 @@ fn batch(body: &[u8], cache: &Cache, metrics: &Metrics, out: &mut FrameWriter) {
                     // Something does not fit: store what does, one by one,
                     // so each item answers for itself.
                     Err(_) => {
+                        let mut later = items.len() + usize::from(bad.is_some()) + entries.len();
                         for &(k, v, ttl) in &entries {
-                            stored(cache.set_ex(k, v, ttl), metrics, out);
+                            later -= 1;
+                            if let Err(e) = cache.set_ex(k, v, ttl) {
+                                metrics.set_too_large.fetch_add(1, Ordering::Relaxed);
+                                let room = room(out, mark, later);
+                                refuse(out, Status::TooLarge, room, || e.to_string());
+                            } else {
+                                out.header(Status::Ok as u8, 0);
+                            }
                         }
                     }
                 }
                 if let Some(e) = bad {
-                    out.frame(Status::BadRequest as u8, Bytes::from(e.to_string()));
+                    let room = room(out, mark, items.len());
+                    refuse(out, Status::BadRequest, room, || e.to_string());
                 }
             }
             Some(Op::Del) => {
@@ -1247,10 +1374,13 @@ fn batch(body: &[u8], cache: &Cache, metrics: &Metrics, out: &mut FrameWriter) {
                     out.header(if found { Status::Ok } else { Status::NotFound } as u8, 0)
                 });
             }
-            _ => batch_other(op, b, &mut items, &mut keys, cache, out),
+            _ => batch_other(op, b, &mut items, &mut keys, cache, out, mark),
         }
     }
     let total = out.since(mark);
+    // Never: every item's answer is kept within its `room`. Were it to
+    // happen, a frame over the limit is worse than a lost reply.
+    debug_assert!(total <= MAX_RESPONSE, "batch reply of {total} bytes");
     if total > MAX_RESPONSE {
         out.abort(mark);
         return out.frame(
@@ -2609,9 +2739,152 @@ mod tests {
         b.get(b"a");
         b.del(b"c");
         b.get(b"b");
-        let (st, _) = call(&cache, Op::Batch as u8, b.finish());
-        assert_eq!(st, Status::TooLarge);
-        // No reply goes out, but the items ran: the DEL took effect.
+        b.get(b"c");
+        let (st, body) = call(&cache, Op::Batch as u8, b.finish());
+        assert_eq!(st, Status::Ok);
+        assert!(body.len() <= MAX_RESPONSE);
+        let replies = wire::decode_replies(body).unwrap();
+        let st: Vec<_> = replies.iter().map(|(s, _)| Status::from_u8(*s)).collect();
+        // The value that does not fit is refused on its own; the rest run
+        // and answer as usual.
+        assert_eq!(
+            st,
+            [
+                Some(Status::Ok),
+                Some(Status::Ok),
+                Some(Status::TooLarge),
+                Some(Status::NotFound)
+            ]
+        );
+        assert_eq!(replies[0].1.len(), v.len());
         assert!(cache.get(b"c").is_none());
+    }
+
+    /// A GETDEL whose value would take the batch reply over the limit
+    /// leaves its key where it is: nothing is deleted unseen.
+    #[test]
+    fn batch_getdel_keeps_what_does_not_fit() {
+        let cache = Cache::for_tests(256 << 20, 2);
+        let v = vec![1u8; MAX_RESPONSE / 2];
+        for k in [&b"a"[..], b"b", b"c"] {
+            cache.set(k, &v).unwrap();
+        }
+        cache.set(b"s", b"small").unwrap();
+        let mut b = wire::BatchEncoder::new();
+        b.getdel(b"a");
+        b.getdel(b"b");
+        b.getdel(b"s");
+        b.getdel(b"none");
+        b.get(b"c");
+        b.getdel(b"c");
+        let (st, body) = call(&cache, Op::Batch as u8, b.finish());
+        assert_eq!(st, Status::Ok);
+        assert!(body.len() <= MAX_RESPONSE);
+        let replies = wire::decode_replies(body).unwrap();
+        let st: Vec<_> = replies.iter().map(|(s, _)| Status::from_u8(*s)).collect();
+        assert_eq!(
+            st,
+            [
+                Some(Status::Ok),
+                Some(Status::TooLarge),
+                Some(Status::Ok),
+                Some(Status::NotFound),
+                Some(Status::TooLarge),
+                Some(Status::TooLarge),
+            ]
+        );
+        assert_eq!(replies[0].1.len(), v.len());
+        assert_eq!(&replies[2].1[..], b"small");
+        assert!(!replies[1].1.is_empty(), "a refusal says why");
+        assert!(cache.get(b"a").is_none());
+        assert_eq!(cache.get(b"b").unwrap().value().len(), v.len(), "kept");
+        assert_eq!(cache.get(b"c").unwrap().value().len(), v.len(), "kept");
+        assert!(cache.get(b"s").is_none());
+
+        // A reply filled to the brim still has a header for every item.
+        // Exactly what is left once the count and 41 headers are counted.
+        let w = vec![2u8; MAX_RESPONSE - 4 - 41 * HEADER_LEN];
+        cache.set(b"w", &w).unwrap();
+        let mut b = wire::BatchEncoder::new();
+        b.get(b"w");
+        for _ in 0..20 {
+            b.getdel(b"b");
+            b.push(42, b"x");
+        }
+        let (st, body) = call(&cache, Op::Batch as u8, b.finish());
+        assert_eq!(st, Status::Ok);
+        assert_eq!(body.len(), MAX_RESPONSE, "filled exactly");
+        let replies = wire::decode_replies(body).unwrap();
+        assert_eq!(replies.len(), 41);
+        assert_eq!(replies[0].1.len(), w.len());
+        for (i, (s, _)) in replies.iter().enumerate().skip(1) {
+            let want = if i % 2 == 1 {
+                Status::TooLarge
+            } else {
+                Status::UnknownOp
+            };
+            assert_eq!(Status::from_u8(*s), Some(want), "item {i}");
+            assert!(replies[i].1.is_empty(), "no room for a message");
+        }
+        assert!(cache.get(b"b").is_some());
+    }
+
+    /// Pipelined GETDELs gathered into a run stop where the output reaches
+    /// `MAX_OUT`, as frames served one by one would: the frames after it
+    /// are left unread, their keys in place.
+    #[test]
+    fn pipelined_getdel_run_stops_at_the_output_limit() {
+        let cache = Cache::for_tests(64 << 20, 4);
+        let v = vec![3u8; MAX_OUT / 2 + 1];
+        let keys: Vec<[u8; 1]> = (0..6u8).map(|i| [i]).collect();
+        for k in &keys {
+            cache.set(k, &v).unwrap();
+        }
+        let mut rest = Vec::new();
+        for k in &keys[1..] {
+            rest.extend_from_slice(&wire::encode_header(Op::GetDel as u8, 1));
+            rest.extend_from_slice(k);
+        }
+        let mut out = FrameWriter::new();
+        let metrics = Metrics::new();
+        let used = writes(
+            Op::GetDel as u8,
+            &keys[0],
+            &rest,
+            MAX_FRAME,
+            &cache,
+            &metrics,
+            &mut out,
+        )
+        .unwrap();
+        // Two answered (the second starts below the limit and ends past
+        // it): one frame of `rest` consumed.
+        assert_eq!(used, HEADER_LEN + 1);
+        assert_eq!(out.len(), 2 * (HEADER_LEN + v.len()));
+        assert!(cache.get(&keys[0]).is_none() && cache.get(&keys[1]).is_none());
+        assert!(keys[2..].iter().all(|k| cache.get(k).is_some()));
+
+        // Small values: the whole run, as before.
+        let mut rest = Vec::new();
+        for i in 0..20u32 {
+            cache.set(&i.to_be_bytes(), b"v").unwrap();
+            if i > 0 {
+                rest.extend_from_slice(&wire::encode_header(Op::GetDel as u8, 4));
+                rest.extend_from_slice(&i.to_be_bytes());
+            }
+        }
+        let mut out = FrameWriter::new();
+        let used = writes(
+            Op::GetDel as u8,
+            &0u32.to_be_bytes(),
+            &rest,
+            MAX_FRAME,
+            &cache,
+            &metrics,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(used, rest.len());
+        assert_eq!(out.len(), 20 * (HEADER_LEN + 1));
     }
 }

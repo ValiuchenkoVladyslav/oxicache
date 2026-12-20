@@ -102,7 +102,7 @@ body is ignored rather than validated, so a later client can attach something to
 | 0 | Ok | the op's answer; the body is what the op returns |
 | 1 | BadRequest | the body did not parse |
 | 2 | UnknownOp | no such op byte (or not one a batch allows) |
-| 3 | TooLarge | the entry does not fit, or the response would exceed the frame limit |
+| 3 | TooLarge | the entry does not fit, or its value would take the response (or a batch's reply) past the limit |
 | 4 | Unauthorized | wrong or missing token |
 | 5 | NotFound | the key is not cached |
 
@@ -126,15 +126,20 @@ land shard by shard, out of item order.
 
 The envelope is validated as a whole before anything runs: a truncated item, trailing bytes
 after the last one, or a count above `MAX_ITEMS` is `BadRequest` for the entire frame and no
-item is applied. A batch whose replies would exceed the response limit is `TooLarge` as a whole,
-with no partial reply written; its items have still run, so its SETs and DELs took effect, and
-the keys its GETDELs took are gone with their values unseen. Keep a batch of GETDELs whose values
-may add up to more than the limit (64 MiB) apart, or send its GETDELs as single frames.
+item is applied.
+
+The reply never exceeds the response limit (`MAX_RESPONSE`, 64 MiB). Every item is answered, and
+room for a header is kept for each item still to come; a GET or GETDEL whose value would not fit
+in what is left is answered `TooLarge` on its own, and its neighbours go through as usual. A GETDEL
+refused that way leaves its key in place, so a batch never removes a value it cannot return. A
+refusal's message is left out (the status alone) when even that does not fit.
 
 The server serves runs of the same op together (one lookup pass with prefetching for GETs, one
-epoch pin for a run of writes, SET, SETEX and SETXF items mixed; a run of DELs or of GETDELs takes
-each shard's lock once). Pipelined frames get the same treatment: a run of SETs, of DELs or of
-GETDELs sent back to back is served as one. That is an implementation detail,
+epoch pin for a run of writes, SET, SETEX and SETXF items mixed; a run of DELs takes each shard's
+lock once, and a run of GETDELs once for keys next to each other in the same shard, since it is
+answered strictly in order). Pipelined frames get the same treatment: a run of SETs, of DELs or of
+GETDELs sent back to back is served as one, and a pipelined run of GETDELs stops, with the rest
+left for later, where the queued output reaches the bound that single frames would stop at. That is an implementation detail,
 not a requirement on the client, but it makes a batch of GETs cheaper on the server than the
 same GETs pipelined as individual frames.
 
