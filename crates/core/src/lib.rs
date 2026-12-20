@@ -149,6 +149,7 @@ impl Cache {
         if capacity.get() < SMALL_CACHE {
             slab::use_small_units();
         }
+        slab::keep_for(capacity.get());
         Self {
             shards: (0..n).map(|_| Shard::new(per)).collect(),
             shift: 64 - n.trailing_zeros(),
