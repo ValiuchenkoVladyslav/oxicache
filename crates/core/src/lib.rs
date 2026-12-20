@@ -324,9 +324,21 @@ impl Cache {
 
     /// Look up one key under the caller's epoch pin. The entry is borrowed,
     /// not cloned: no refcount is touched, and the borrow lives as long as
-    /// the pin does.
+    /// the pin does, and no longer than the cache: dropping the cache frees
+    /// the entries it holds at once, not through the epoch.
+    ///
+    /// ```compile_fail,E0505
+    /// # use std::num::NonZeroUsize;
+    /// let guard = oxicache_core::epoch::pin();
+    /// let n = |n| NonZeroUsize::new(n).unwrap();
+    /// let cache = oxicache_core::Cache::new(n(1 << 20), n(1));
+    /// cache.set(b"k", b"v").unwrap();
+    /// let e = cache.get_in(b"k", &guard).unwrap();
+    /// drop(cache); // would free the entry `e` reads
+    /// assert_eq!(e.value(), b"v");
+    /// ```
     #[inline]
-    pub fn get_in<'g>(&self, key: &[u8], guard: &'g epoch::Guard) -> Option<EntryRef<'g>> {
+    pub fn get_in<'g>(&'g self, key: &[u8], guard: &'g epoch::Guard) -> Option<EntryRef<'g>> {
         let (shard, hash) = self.locate(key);
         let Some(e) = shard.get(hash, key, guard) else {
             self.counters.gets(guard, 0, 1);
@@ -453,24 +465,31 @@ impl Cache {
     /// It counts towards no budget until it is stored.
     pub fn vacant(&self, key: &[u8], len: usize, ttl: impl Into<Ttl>) -> Result<Vacant, TooLarge> {
         shard::check_fits(key, len, self.per_shard.load(Relaxed))?;
-        let (_, hash) = self.locate(key);
-        Ok(Vacant::new(key, len, hash, ttl.into()))
+        Ok(Vacant::new(key, len, ttl.into()))
     }
 
-    /// Store an entry made with [`vacant`](Self::vacant).
+    /// Store an entry made with [`vacant`](Self::vacant), of this cache or
+    /// another: its key is hashed here.
+    ///
+    /// Refused, and dropped, if it no longer fits its shard: a
+    /// [`rebalance`](Self::rebalance) since `vacant` may have shrunk the
+    /// shards, and storing it anyway would evict every other entry of its
+    /// shard and still leave it over budget.
     ///
     /// # Panics
     ///
     /// If its value is not all written.
-    pub fn insert(&self, v: Vacant) {
+    pub fn insert(&self, v: Vacant) -> std::result::Result<(), TooLarge> {
+        shard::check_fits(v.key(), v.value_len(), self.per_shard.load(Relaxed))?;
         let guard = epoch::pin();
-        let (shard, _) = self.locate(v.key());
+        let (shard, hash) = self.locate(v.key());
         let deadline = match v.ttl.as_ms() {
             0 => 0,
             ttl => deadline(self.now(), ttl),
         };
-        let retired = shard.store(v.finish(deadline), || self.now(), &guard);
+        let retired = shard.store(v.finish(hash, deadline), || self.now(), &guard);
         collect(&guard, retired);
+        Ok(())
     }
 
     /// Store many `(key, value, ttl)` entries under a single epoch pin; a
@@ -1233,12 +1252,12 @@ mod tests {
             b"old",
             "not stored before insert"
         );
-        c.insert(v);
+        c.insert(v).unwrap();
         assert_eq!(c.get(b"k").unwrap().value(), &value[..]);
 
         let mut v = c.vacant(b"t", 3, 1_000).unwrap();
         v.extend(b"abc");
-        c.insert(v);
+        c.insert(v).unwrap();
         assert_eq!(c.get(b"t").unwrap().value(), b"abc");
         c.advance(1_001);
         assert!(c.get(b"t").is_none(), "the TTL holds");
@@ -1256,7 +1275,46 @@ mod tests {
         let c = Cache::for_tests(1 << 20, 1);
         let mut v = c.vacant(b"k", 4, 0).unwrap();
         v.extend(b"ab");
-        c.insert(v);
+        c.insert(v).unwrap();
+    }
+
+    /// A `Vacant` that fit when it was made is checked again when it is
+    /// stored: one that a `rebalance` meanwhile left too large for its
+    /// shard is refused, rather than stored at the cost of every other
+    /// entry of the shard and still over its budget.
+    #[test]
+    fn a_vacant_entry_is_checked_against_the_budget_it_is_stored_in() {
+        let c = Cache::for_tests(8 << 20, 1);
+        let big = vec![7u8; (8 << 20) - (128 << 10)];
+        let mut v = c.vacant(b"big", big.len(), 0).unwrap();
+        for i in 0..1_000u32 {
+            c.set(&i.to_be_bytes(), b"v").unwrap();
+        }
+        c.rebalance();
+        v.extend(&big);
+        let err = c.insert(v).unwrap_err();
+        assert!(err.cost > err.capacity, "{err}");
+        assert_eq!(c.len(), 1_000, "nothing evicted");
+        assert!(c.get(b"big").is_none());
+        assert!(c.used_bytes() <= c.per_shard.load(Relaxed));
+    }
+
+    /// A `Vacant` made by one cache and stored in another is filed under
+    /// the storing cache's hash of its key: found, replaced and deleted
+    /// like any entry of its own.
+    #[test]
+    fn a_vacant_entry_from_another_cache_is_stored_as_its_own() {
+        let a = Cache::for_tests(1 << 20, 4);
+        let b = Cache::for_tests(1 << 20, 4);
+        let mut v = a.vacant(b"key", 3, 0).unwrap();
+        v.extend(b"abc");
+        b.insert(v).unwrap();
+        assert_eq!(b.get(b"key").unwrap().value(), b"abc");
+        b.set(b"key", b"xyz").unwrap();
+        assert_eq!(b.len(), 1, "replaced, not stored twice");
+        assert!(b.del(b"key"));
+        assert_eq!((b.len(), b.used_bytes()), (0, 0));
+        assert!(a.is_empty());
     }
 
     /// Delete nine entries in ten, then let the slab act while a reader
@@ -1338,7 +1396,7 @@ mod tests {
                 v.added(n);
             }
         }
-        c.insert(v);
+        c.insert(v).unwrap();
         assert_eq!(c.get(b"parts").unwrap().value(), &value[..]);
         let half = c.vacant(b"half", value.len(), 0).unwrap();
         drop(half);
@@ -1785,7 +1843,7 @@ mod tests {
         assert_eq!(c.get(b"k").unwrap().early(), 0);
         let mut v = c.vacant(b"k", 1, Ttl::with_early(60_000, 500)).unwrap();
         v.extend(b"5");
-        c.insert(v);
+        c.insert(v).unwrap();
         let e = c.get(b"k").unwrap();
         assert_eq!((e.value(), e.key()), (&b"5"[..], &b"k"[..]));
         assert!(e.early() > 0 && e.deadline() > 0);

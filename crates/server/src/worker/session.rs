@@ -377,7 +377,7 @@ mod tests {
             (input.len(), Next::Read)
         }
         fn filled(&mut self, v: Vacant, out: &mut FrameWriter) {
-            self.0.insert(v);
+            self.0.insert(v).unwrap();
             out.header(0, 0);
         }
         fn read_deadline(&mut self, _: Instant) -> Option<Instant> {

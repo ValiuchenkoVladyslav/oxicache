@@ -770,9 +770,10 @@ impl Session for FramedConn {
         Some((start, v))
     }
 
+    /// Answered as a SET that refuses its value: a `rebalance` since
+    /// `vacant` may have shrunk the shards below it.
     fn filled(&mut self, v: Vacant, out: &mut FrameWriter) {
-        self.slot.cache.insert(v);
-        out.header(Status::Ok as u8, 0);
+        stored(self.slot.cache.insert(v), &self.slot.metrics, out);
     }
 
     /// Until AUTH the deadline is fixed; after it the idle clock restarts
@@ -2227,6 +2228,40 @@ mod tests {
             .expect("closed by the server")
             .unwrap_or(drained.len());
         assert!(n < 15 * big.len(), "reply was not cut short: {n} bytes");
+    }
+
+    /// A large value the cache took the start of is checked again once
+    /// all of it is in: if a `rebalance` shrank the shard below it
+    /// meanwhile, it is refused as a SET would be, not stored at the cost
+    /// of every other entry.
+    #[tokio::test]
+    async fn a_large_value_the_budget_shrank_under_is_refused() {
+        let cache = Arc::new(Cache::for_tests(8 << 20, 1));
+        let s = serve(&cache, opts());
+        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
+        auth(&mut c).await;
+        for i in 0..100u32 {
+            cache.set(&i.to_be_bytes(), b"v").unwrap();
+        }
+        // Fits the shard as it starts, not once `rebalance` has run.
+        let big = vec![3u8; (8 << 20) - (128 << 10)];
+        let set = wire::encode_set(b"big", &big);
+        let mut req = wire::encode_header(Op::Set as u8, set.len()).to_vec();
+        req.extend_from_slice(&set);
+        let (head, rest) = req.split_at(1 << 20);
+        c.write_all(head).await.unwrap();
+        // Time for the server to start receiving it into its entry.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        cache.rebalance();
+        c.write_all(rest).await.unwrap();
+        let mut hdr = [0u8; wire::HEADER_LEN];
+        c.read_exact(&mut hdr).await.unwrap();
+        let (status, len) = wire::decode_header(&hdr);
+        assert_eq!(status, Status::TooLarge as u8);
+        let mut msg = vec![0u8; len];
+        c.read_exact(&mut msg).await.unwrap();
+        assert!(cache.get(b"big").is_none());
+        assert_eq!(cache.len(), 100, "nothing evicted");
     }
 
     async fn auth(c: &mut TcpStream) {
