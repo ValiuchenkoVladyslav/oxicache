@@ -93,6 +93,7 @@ cargo run --release -p oxicache-cli -- set --ttl 30s session x   # ms, s, m, h, 
 cargo run --release -p oxicache-cli -- get a b c
 cargo run --release -p oxicache-cli -- del a
 cargo run --release -p oxicache-cli -- bench --conns 8 --pipeline 16 --batch 16
+cargo run --release -p oxicache-cli -- stats --http-addr 127.0.0.1:8080       # /metrics, readable; --raw for Prometheus text
 cargo run --release -p oxicache-cli -- --addr cache.internal:4433 --tls-ca ca.pem get a
 ```
 

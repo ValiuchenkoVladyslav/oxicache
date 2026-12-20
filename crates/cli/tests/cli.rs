@@ -239,3 +239,95 @@ async fn set_takes_a_ttl() {
         assert!(text(&out).1.contains("--ttl"), "{}", text(&out).1);
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stats_reads_the_http_metrics() {
+    use oxicache_server::HttpServer;
+    let cache = Arc::new(Cache::new(
+        NonZeroUsize::new(64 << 20).unwrap(),
+        NonZeroUsize::new(2).unwrap(),
+    ));
+    let opts = Options::new(b"t".to_vec());
+    let tcp = Server::bind("127.0.0.1:0".parse().unwrap(), cache.clone(), opts.clone())
+        .unwrap()
+        .start();
+    let http = HttpServer::bind("127.0.0.1:0".parse().unwrap(), cache, opts)
+        .unwrap()
+        .start();
+    let addr = tcp.local_addr().to_string();
+    let http_addr = http.local_addr().to_string();
+    let env = [("OXICACHE_TOKEN", "t")];
+    let out = cli(&["--addr", &addr, "set", "a", "1"], &env).await;
+    assert!(out.status.success(), "{}", text(&out).1);
+    cli(&["--addr", &addr, "get", "a", "zz"], &env).await;
+
+    let out = cli(&["stats", "--http-addr", &http_addr], &env).await;
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stderr}");
+    assert!(!stdout.contains("# HELP"), "{stdout}");
+    let value = |name: &str| {
+        stdout
+            .lines()
+            .find_map(|l| {
+                let mut f = l.split_whitespace();
+                (f.next() == Some(name)).then(|| f.next().unwrap().to_string())
+            })
+            .unwrap_or_else(|| panic!("{name} missing: {stdout}"))
+    };
+    assert_eq!(value("get_hits_total"), "1");
+    assert_eq!(value("get_misses_total"), "1");
+    assert_eq!(value("items"), "1");
+    assert!(stdout.contains("capacity_bytes"), "{stdout}");
+    assert!(stdout.contains("(64.0 MiB)"), "{stdout}");
+
+    // The env variable works like the flag; --raw is the Prometheus text.
+    let out = cli(
+        &["stats", "--raw"],
+        &[("OXICACHE_TOKEN", "t"), ("OXICACHE_HTTP_ADDR", &http_addr)],
+    )
+    .await;
+    assert!(out.status.success(), "{}", text(&out).1);
+    assert!(
+        text(&out)
+            .0
+            .contains("# TYPE oxicache_items gauge\noxicache_items 1\n")
+    );
+
+    let out = cli(
+        &["--token", "wrong", "stats", "--http-addr", &http_addr],
+        &[],
+    )
+    .await;
+    assert!(!out.status.success());
+    assert!(text(&out).1.contains("401"), "{}", text(&out).1);
+    let out = cli(&["stats"], &env).await;
+    assert!(!out.status.success());
+    assert!(text(&out).1.contains("--http-addr"), "{}", text(&out).1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stats_over_tls() {
+    use oxicache_server::HttpServer;
+    const SERVER_PEM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/tls/server.pem");
+    const CA_PEM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/tls/ca.pem");
+    let tls = oxicache_server::tls::server_config(std::path::Path::new(SERVER_PEM)).unwrap();
+    let cache = Arc::new(Cache::new(
+        NonZeroUsize::new(64 << 20).unwrap(),
+        NonZeroUsize::new(2).unwrap(),
+    ));
+    let http = HttpServer::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        cache,
+        Options::new(b"t".to_vec()).tls(Some(tls)),
+    )
+    .unwrap()
+    .start();
+    let http_addr = format!("localhost:{}", http.local_addr().port());
+    let out = cli(
+        &["--tls-ca", CA_PEM, "stats", "--http-addr", &http_addr],
+        &[("OXICACHE_TOKEN", "t")],
+    )
+    .await;
+    assert!(out.status.success(), "{}", text(&out).1);
+    assert!(text(&out).0.contains("items"), "{}", text(&out).0);
+}
