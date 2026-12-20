@@ -205,7 +205,7 @@ impl Inner {
 }
 
 /// A set of servers with the keyspace spread over them: `get`, `set`,
-/// `del` and `batch` as on a [`Client`], each key going to the server the
+/// `del`, `getdel` and `batch` as on a [`Client`], each key going to the server the
 /// ring gives it.
 ///
 /// Cheap to clone, shared by any number of tasks, one pipelined connection
@@ -428,6 +428,13 @@ impl Cluster {
         self.routed(key, async |c| c.del(key).await).await
     }
 
+    /// Remove `key` and return the value it held, as [`Client::getdel`]
+    /// does.
+    pub async fn getdel<V: DeserializeOwned>(&self, key: impl AsRef<[u8]>) -> Result<Option<V>> {
+        let key = key.as_ref();
+        self.routed(key, async |c| c.getdel(key).await).await
+    }
+
     /// Round-trip an empty request to every server, dropped ones included:
     /// the way to find out a server is back before its retry is due. Waits
     /// for every server; the first failure to come back is the error.
@@ -473,7 +480,7 @@ impl Cluster {
             for (op, item) in wire::frames(&body)? {
                 let key = match Op::from_u8(op) {
                     Some(Op::Set | Op::SetEx | Op::SetXf) => wire::any_set_body(op, item)?.0,
-                    // GET and DEL carry the key alone; a `Batch` builds no
+                    // GET, DEL and GETDEL carry the key alone; a `Batch` builds no
                     // other item, and anything else routes by its whole body
                     // so that the server it lands on answers it.
                     _ => item,

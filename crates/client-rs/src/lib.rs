@@ -11,6 +11,7 @@
 //! c.set("user:7", &user).await?;
 //! let user = c.get::<User>("user:7").await?;          // Option<User>
 //! let gone = c.del("user:7").await?;                  // bool
+//! let job = c.getdel::<Job>("job:3").await?;          // Option<Job>, and it is gone
 //! c.set_ex("session:9", &token, Duration::from_secs(1800)).await?; // gone in 30 min
 //! // Gone in an hour, and refreshed by some reader a little before that.
 //! c.set_ex_early("page:/", &html, Duration::from_secs(3600), Duration::from_secs(2)).await?;
@@ -27,7 +28,8 @@
 //!
 //! A [`Batch`] hands out a typed [`Slot`] per item; the [`Outcome`] answers
 //! each slot as the standalone call would (`Option<V>` for a get, `()` for
-//! a set, `bool` for a del) or with that item's own error, so one refused
+//! a set, `bool` for a del, `Option<V>` for a getdel) or with that item's
+//! own error, so one refused
 //! item does not hide the others.
 //!
 //! The server closes a connection silent for its idle timeout (300 s by
@@ -37,7 +39,7 @@
 //! A lost connection (server idle timeout or restart, or the network) is
 //! reconnected lazily by the next call, which re-authenticates and re-issues
 //! the in-flight calls once: every call not yet written, and the reads (get,
-//! ping) that were. A set, del or batch that may have reached the server
+//! ping) that were. A set, del, getdel or batch that may have reached the server
 //! fails with [`Error::Closed`] instead, since repeating it could change its
 //! answer (a del that removed the key would report it absent) or undo a
 //! newer write. Failed attempts back off from 100 ms to 5 s. A refused token
@@ -825,6 +827,15 @@ impl Client {
         bool::reply(status, body)
     }
 
+    /// Remove `key` and return the value it held, decoded as `V`; `None` if
+    /// there was none. Read and removal are one step on the server, so of
+    /// several callers racing for a key exactly one gets its value. The key
+    /// is gone even if the value does not decode as `V`.
+    pub async fn getdel<V: DeserializeOwned>(&self, key: impl AsRef<[u8]>) -> Result<Option<V>> {
+        let (status, body) = self.call(Op::GetDel, Body::copy(key.as_ref())).await?;
+        Option::<V>::reply(status, body)
+    }
+
     /// Send every item of `batch` in one request and answer each in order.
     /// An empty batch is a round trip that answers nothing.
     pub async fn batch(&self, batch: Batch) -> Result<Outcome> {
@@ -947,6 +958,13 @@ impl Batch {
         self.enc.del(key.as_ref());
         self.slot()
     }
+
+    /// Remove `key` and answer with the value it held, decoded as `V` when
+    /// the outcome is read, as [`Client::getdel`] does.
+    pub fn getdel<V: DeserializeOwned>(&mut self, key: impl AsRef<[u8]>) -> Slot<Option<V>> {
+        self.enc.getdel(key.as_ref());
+        self.slot()
+    }
 }
 
 /// A TTL as the wire carries it: whole milliseconds, rounded up, at least
@@ -1026,8 +1044,8 @@ mod sealed {
     pub trait Sealed {}
 }
 
-/// What a [`Slot`] answers with: `Option<V>` for a get, `()` for a set,
-/// `bool` for a del. Implemented here for exactly those.
+/// What a [`Slot`] answers with: `Option<V>` for a get or a getdel, `()`
+/// for a set, `bool` for a del. Implemented here for exactly those.
 pub trait Reply: sealed::Sealed + Sized {
     #[doc(hidden)]
     fn reply(status: Status, body: Bytes) -> Result<Self>;

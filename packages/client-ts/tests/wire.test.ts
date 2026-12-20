@@ -5,6 +5,7 @@ import {
   earlyMs,
   encodeBatchFrame,
   encodeDelFrame,
+  encodeGetDelFrame,
   encodeGetFrame,
   encodeRawFrame,
   encodeSetFrame,
@@ -39,6 +40,7 @@ describe("encode", () => {
       255,
     ]);
     expect([...encodeGetFrame("")]).toEqual([1, ...le32(0)]);
+    expect([...encodeGetDelFrame("a")]).toEqual([9, ...le32(1), 0x61]);
   });
 
   test("set frame", () => {

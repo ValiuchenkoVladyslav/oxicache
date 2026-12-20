@@ -120,6 +120,14 @@ describe("tcp transport e2e", () => {
     expect(await c.del("a")).toBe(true);
     expect(await c.del("a")).toBe(false);
     expect(await c.get("a")).toBeNull();
+    await c.set("a", { n: 2 });
+    expect(await c.getdel<{ n: number }>("a")).toEqual({ n: 2 });
+    expect(await c.getdel("a")).toBeNull();
+    expect(await c.get("a")).toBeNull();
+    await c.set("g", "v");
+    expect(
+      await c.batch([op.getdel<string>("g"), op.getdel("g"), op.get("g")]),
+    ).toEqual(["v", null, null]);
     c.close();
     expect(c.isOpen).toBe(false);
   });

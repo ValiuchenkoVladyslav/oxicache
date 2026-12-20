@@ -13,6 +13,8 @@
  *   SETEX(7) u64 ttl_ms, u32 klen, key, value -> Ok   (SET that expires)
  *   SETXF(8) u64 ttl_ms, u32 early_ms, u32 klen, key, value -> Ok
  *            (SETEX with probabilistic early refresh over `early_ms`)
+ *   GETDEL(9) key                 -> Ok value | NotFound (DEL that answers
+ *            with the value it removed)
  */
 
 export const HEADER_LEN = 5;
@@ -33,6 +35,8 @@ export enum Op {
   SetEx = 7,
   /** SETEX with probabilistic early refresh (XFetch). */
   SetXf = 8,
+  /** DEL that answers with the value it removed. */
+  GetDel = 9,
 }
 
 export enum Status {
@@ -202,7 +206,7 @@ function checkBody(len: number): void {
   }
 }
 
-/** A GET or DEL frame: the body is the key. */
+/** A GET, DEL or GETDEL frame: the body is the key. */
 function keyFrame(op: Op, key: Bin): Uint8Array {
   const k = scratchKey(key);
   checkBody(k.length);
@@ -221,6 +225,11 @@ export function encodeGetFrame(key: Bin): Uint8Array {
 /** `DEL key`. */
 export function encodeDelFrame(key: Bin): Uint8Array {
   return keyFrame(Op.Del, key);
+}
+
+/** `GETDEL key`. */
+export function encodeGetDelFrame(key: Bin): Uint8Array {
+  return keyFrame(Op.GetDel, key);
 }
 
 /** The op a SET with `ttl` and `early` (whole milliseconds) goes out as. */
@@ -268,7 +277,7 @@ export function encodeSetFrame(
  * as a SETXF.
  */
 export type BatchItem =
-  | { readonly op: Op.Get | Op.Del; readonly key: Bin }
+  | { readonly op: Op.Get | Op.Del | Op.GetDel; readonly key: Bin }
   | {
       readonly op: Op.Set;
       readonly key: Bin;

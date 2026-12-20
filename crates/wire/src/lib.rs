@@ -13,14 +13,16 @@
 //!            -> Ok, u32 count, count × (u8 status, u32 len, body)
 //! op 7 SETEX u64 ttl_ms, u32 klen, key, value -> Ok | TooLarge
 //! op 8 SETXF u64 ttl_ms, u32 early_ms, u32 klen, key, value -> Ok | TooLarge
+//! op 9 GETDEL key                         -> Ok, value (deleted) | NotFound
 //! ```
 //!
 //! SETEX is SET with a time to live in milliseconds; 0 is none. SETXF is
 //! SETEX with probabilistic early refresh (XFetch) over a window of
 //! `early_ms`: near the deadline, reads are now and then answered
 //! `NotFound` so that one reader refreshes the key before it expires; a
-//! window of 0 makes it SETEX. A batch carries GET, SET, SETEX, SETXF and
-//! DEL items (at most [`MAX_ITEMS`]) and
+//! window of 0 makes it SETEX. GETDEL is DEL that answers with the value
+//! it removed, read and removed atomically. A batch carries GET, SET,
+//! SETEX, SETXF, DEL and GETDEL items (at most [`MAX_ITEMS`]) and
 //! answers each exactly as the standalone op would, in order; a malformed
 //! envelope is `BadRequest` for the whole frame, a bad item is its own
 //! status. Error bodies are UTF-8 messages.
@@ -48,6 +50,8 @@ pub enum Op {
     SetEx = 7,
     /// SETEX with probabilistic early refresh.
     SetXf = 8,
+    /// DEL that answers with the value it removed.
+    GetDel = 9,
 }
 
 impl Op {
@@ -61,6 +65,7 @@ impl Op {
             6 => Self::Batch,
             7 => Self::SetEx,
             8 => Self::SetXf,
+            9 => Self::GetDel,
             _ => return None,
         })
     }
@@ -394,6 +399,11 @@ impl BatchEncoder {
         self.out.put_slice(key);
     }
 
+    pub fn getdel(&mut self, key: &[u8]) {
+        self.item(Op::GetDel, key.len());
+        self.out.put_slice(key);
+    }
+
     /// Append an item that is already encoded as `(op, body)`, exactly as
     /// [`frames`] yields it: what a batch being split across servers
     /// re-emits for each of them.
@@ -609,7 +619,8 @@ mod tests {
         })
         .unwrap();
         b.del(b"");
-        assert_eq!(b.len(), 4);
+        b.getdel(b"g");
+        assert_eq!(b.len(), 5);
         let body = b.finish();
         let items: Vec<_> = frames(&body).unwrap().collect();
         assert_eq!(
@@ -619,6 +630,7 @@ mod tests {
                 (Op::Set as u8, &encode_set(b"k", b"v")[..]),
                 (Op::SetEx as u8, &encode_set_ex(b"t", b"w", 1500)[..]),
                 (Op::Del as u8, &b""[..]),
+                (Op::GetDel as u8, &b"g"[..]),
             ]
         );
         assert_eq!(frames(&BatchEncoder::new().finish()).unwrap().len(), 0);
@@ -738,8 +750,9 @@ mod tests {
         assert_eq!(Op::from_u8(6), Some(Op::Batch));
         assert_eq!(Op::from_u8(7), Some(Op::SetEx));
         assert_eq!(Op::from_u8(8), Some(Op::SetXf));
-        assert_eq!(Op::from_u8(9), None);
+        assert_eq!(Op::from_u8(9), Some(Op::GetDel));
+        assert_eq!(Op::from_u8(10), None);
         assert!(is_set(2) && is_set(7) && is_set(8));
-        assert!(!is_set(1) && !is_set(3) && !is_set(9));
+        assert!(!is_set(1) && !is_set(3) && !is_set(9) && !is_set(10));
     }
 }

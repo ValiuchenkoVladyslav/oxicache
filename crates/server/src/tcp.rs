@@ -26,7 +26,7 @@ use tracing::{debug, info, warn};
 use crate::error::{Error, Result};
 use crate::metrics::Metrics;
 use crate::worker::{FrontId, NewConn, Next, Session, Waker, Warm, Workers};
-use oxicache_core::{Cache, Entry, TooLarge, Ttl, Vacant, WRITE_RUN};
+use oxicache_core::{Cache, Entry, EntryRef, TooLarge, Ttl, Vacant, WRITE_RUN};
 
 /// Largest request body accepted from an authenticated peer.
 pub const MAX_FRAME: usize = wire::MAX_FRAME;
@@ -846,10 +846,33 @@ fn prefetch_ahead(input: &[u8], max_frame: usize, cache: &Cache, guard: &Guard) 
 /// A deeper one warms its own.
 const WARM_FRAMES: usize = 2;
 
-/// The key a GET, DEL, SET, SETEX or SETXF frame looks up.
+/// A mask of the ops in `list`, one bit per op byte.
+const fn ops(list: &[Op]) -> u32 {
+    let mut mask = 0;
+    let mut i = 0;
+    while i < list.len() {
+        mask |= 1 << list[i] as u8;
+        i += 1;
+    }
+    mask
+}
+
+/// Whether `op` is in `mask` (built by [`ops`]): one shift and test, with
+/// no branch per op.
+#[inline(always)]
+fn has(mask: u32, op: u8) -> bool {
+    mask.checked_shr(u32::from(op)).is_some_and(|m| m & 1 == 1)
+}
+
+/// Ops whose body is the key alone.
+const KEY_OPS: u32 = ops(&[Op::Get, Op::Del, Op::GetDel]);
+/// Ops [`writes`] serves runs of.
+const RUN_OPS: u32 = ops(&[Op::Set, Op::SetEx, Op::SetXf, Op::Del, Op::GetDel]);
+
+/// The key a GET, DEL, GETDEL, SET, SETEX or SETXF frame looks up.
 #[inline]
 fn frame_key(op: u8, body: &[u8]) -> Option<&[u8]> {
-    if op == Op::Get as u8 || op == Op::Del as u8 {
+    if has(KEY_OPS, op) {
         Some(body)
     } else if wire::is_set(op) {
         wire::any_set_body(op, body).ok().map(|(k, ..)| k)
@@ -858,15 +881,20 @@ fn frame_key(op: u8, body: &[u8]) -> Option<&[u8]> {
     }
 }
 
-/// Serve a run of pipelined SETs (and SETEXs and SETXFs), or of DELs, that `op` and
-/// `body` start and the frames at the head of `rest` go on, through
-/// [`Cache::set_many`] or [`Cache::del_many`], which take each shard's mutex
+/// Serve a run of pipelined SETs (and SETEXs and SETXFs), of DELs or of
+/// GETDELs, that `op` and `body` start and the frames at the head of `rest`
+/// go on, through [`Cache::set_many`], [`Cache::del_many`] or
+/// [`Cache::getdel_many`], which take each shard's mutex
 /// once for the run's writes to it. Every frame is answered as it would be
 /// alone, in order: the writes of one shard keep their order, and the
 /// client sent the run without waiting on any of it, so it cannot tell
 /// the shards apart in time. Returns the bytes of `rest` served, or `None`
 /// when `op` starts no run of two or more, for [`dispatch`] to serve.
-#[inline]
+///
+/// The tests that rule a run out are inlined into the caller, so a frame
+/// that starts none (every GET, a lone write) pays an op mask and a header
+/// read, and no call.
+#[inline(always)]
 fn writes(
     op: u8,
     body: &[u8],
@@ -876,18 +904,40 @@ fn writes(
     metrics: &Metrics,
     out: &mut FrameWriter,
 ) -> Option<usize> {
-    let set = wire::is_set(op);
-    if !set && op != Op::Del as u8 {
+    if !has(RUN_OPS, op) {
         return None;
     }
-    let same = |o: u8| {
-        if set { wire::is_set(o) } else { o == op }
-    };
-    // Cheap test first: the unpipelined case pays a header read.
     let h = rest.first_chunk::<HEADER_LEN>()?;
-    if !same(h[0]) {
+    if !same_run(op, h[0]) {
         return None;
     }
+    write_run(op, body, rest, max_frame, cache, metrics, out)
+}
+
+/// Whether a frame of op `o` goes on a run that `op` starts: SETs, SETEXs
+/// and SETXFs run together, DELs and GETDELs each with their own kind.
+#[inline(always)]
+fn same_run(op: u8, o: u8) -> bool {
+    if wire::is_set(op) {
+        wire::is_set(o)
+    } else {
+        o == op
+    }
+}
+
+/// The body of [`writes`], for an `op` that the next frame may go on.
+#[inline(never)]
+fn write_run(
+    op: u8,
+    body: &[u8],
+    rest: &[u8],
+    max_frame: usize,
+    cache: &Cache,
+    metrics: &Metrics,
+    out: &mut FrameWriter,
+) -> Option<usize> {
+    let set = wire::is_set(op);
+    let same = |o: u8| same_run(op, o);
     if !set {
         let mut keys: [&[u8]; WRITE_RUN] = [&[]; WRITE_RUN];
         keys[0] = body;
@@ -905,9 +955,13 @@ fn writes(
         if n == 1 {
             return None;
         }
-        cache.del_many(keys[..n].iter().copied(), |found| {
-            out.header(if found { Status::Ok } else { Status::NotFound } as u8, 0)
-        });
+        if op == Op::Del as u8 {
+            cache.del_many(keys[..n].iter().copied(), |found| {
+                out.header(if found { Status::Ok } else { Status::NotFound } as u8, 0)
+            });
+        } else {
+            getdel_run(&keys[..n], cache, out);
+        }
         return Some(at);
     }
     let mut entries: [(&[u8], &[u8], Ttl); WRITE_RUN] = [(&[], &[], Ttl::NONE); WRITE_RUN];
@@ -1001,6 +1055,7 @@ pub fn dispatch(
             } as u8,
             0,
         ),
+        Some(Op::GetDel) => getdel(body, cache, out, guard),
         Some(Op::Batch) => batch(body, cache, metrics, out),
         // AUTH here means already authenticated: a no-op. PING is the
         // client's heartbeat; its body is ignored rather than validated, so
@@ -1010,6 +1065,34 @@ pub fn dispatch(
             Status::UnknownOp as u8,
             Bytes::from(format!("unknown op {op}")),
         ),
+    }
+}
+
+/// Serve one GETDEL. Out of line, as [`getdel_run`] is, so that GETDEL's
+/// code does not grow [`dispatch`], [`batch`] and [`writes`]: grown, they
+/// stop being inlined into their callers, and GET pays for the call.
+#[inline(never)]
+fn getdel(key: &[u8], cache: &Cache, out: &mut FrameWriter, guard: &Guard) {
+    taken(cache.getdel_in(key, guard), out)
+}
+
+/// Serve a run of GETDELs through [`Cache::getdel_many`] (see [`getdel`]).
+#[inline(never)]
+fn getdel_run(keys: &[&[u8]], cache: &Cache, out: &mut FrameWriter) {
+    cache.getdel_many(keys.iter().copied(), |e| taken(e, out));
+}
+
+/// A GETDEL's answer: the value it removed, or `NotFound`. A value always
+/// fits a response, since it came in a frame of at most `MAX_FRAME` bytes
+/// with its key, so there is no `TooLarge` to give after the entry is gone.
+#[inline]
+fn taken(e: Option<EntryRef<'_>>, out: &mut FrameWriter) {
+    match e {
+        Some(e) => {
+            debug_assert!(e.value().len() <= MAX_RESPONSE);
+            value(&e, out)
+        }
+        None => out.header(Status::NotFound as u8, 0),
     }
 }
 
@@ -1066,6 +1149,29 @@ fn value(e: &Entry, out: &mut FrameWriter) {
 unsafe fn release_entry(p: *const ()) {
     // SAFETY: the caller's contract.
     drop(unsafe { Entry::from_raw(p.cast()) });
+}
+
+/// The [`batch`] items that are not GET, SET or DEL: runs of GETDELs, and
+/// refusals of what a batch does not take. Out of line, so that `batch`'s
+/// loop compiles as it did before GETDEL, register for register.
+#[inline(never)]
+fn batch_other<'a>(
+    op: u8,
+    first: &'a [u8],
+    items: &mut std::iter::Peekable<wire::Frames<'a>>,
+    keys: &mut Vec<&'a [u8]>,
+    cache: &Cache,
+    out: &mut FrameWriter,
+) {
+    if op == Op::GetDel as u8 {
+        run(keys, op, first, items);
+        getdel_run(keys, cache, out);
+    } else {
+        out.frame(
+            Status::UnknownOp as u8,
+            Bytes::from(format!("op {op} is not allowed in a batch")),
+        )
+    }
 }
 
 /// Serve a BATCH body: every item answered as its op would be on its own,
@@ -1141,10 +1247,7 @@ fn batch(body: &[u8], cache: &Cache, metrics: &Metrics, out: &mut FrameWriter) {
                     out.header(if found { Status::Ok } else { Status::NotFound } as u8, 0)
                 });
             }
-            _ => out.frame(
-                Status::UnknownOp as u8,
-                Bytes::from(format!("op {op} is not allowed in a batch")),
-            ),
+            _ => batch_other(op, b, &mut items, &mut keys, cache, out),
         }
     }
     let total = out.since(mark);
@@ -1191,6 +1294,13 @@ mod tests {
         assert_eq!(del(b"k"), (Status::Ok, Bytes::new()));
         assert_eq!(del(b"k"), (Status::NotFound, Bytes::new()));
         assert_eq!(get(b"k").0, Status::NotFound);
+        let getdel = |k: &'static [u8]| call(&cache, Op::GetDel as u8, Bytes::from_static(k));
+        assert_eq!(set(b"k", b"w"), (Status::Ok, Bytes::new()));
+        assert_eq!(getdel(b"k"), (Status::Ok, Bytes::from_static(b"w")));
+        assert_eq!(getdel(b"k"), (Status::NotFound, Bytes::new()));
+        assert_eq!(get(b"k").0, Status::NotFound);
+        assert_eq!(getdel(b"big"), (Status::Ok, Bytes::from(big.clone())));
+        assert_eq!(get(b"big").0, Status::NotFound);
         // An empty key is a key.
         assert_eq!(set(b"", b""), (Status::Ok, Bytes::new()));
         assert_eq!(get(b""), (Status::Ok, Bytes::new()));
@@ -1211,16 +1321,22 @@ mod tests {
         b.del(b"k");
         b.del(b"k");
         b.get(b"k");
+        b.getdel(b"big");
+        b.getdel(b"big");
+        b.get(b"big");
         let (st, body) = call(&cache, Op::Batch as u8, b.finish());
         assert_eq!(st, Status::Ok);
         let replies = wire::decode_replies(body).unwrap();
-        let expect: [(Status, &[u8]); 8] = [
+        let expect: [(Status, &[u8]); 11] = [
             (Status::NotFound, b""),
             (Status::Ok, b""),
             (Status::Ok, b""),
             (Status::Ok, b"v"),
             (Status::Ok, &big),
             (Status::Ok, b""),
+            (Status::NotFound, b""),
+            (Status::NotFound, b""),
+            (Status::Ok, &big),
             (Status::NotFound, b""),
             (Status::NotFound, b""),
         ];
@@ -1671,7 +1787,24 @@ mod tests {
             frame(&mut req, Op::Del, &key(i));
             want.push((if found { Status::Ok } else { Status::NotFound }, b""));
         }
+        // A run of GETDELs answers each with its value, a key taken twice
+        // once.
         for (i, v) in [
+            (10, &b"first"[..]),
+            (11, b"first"),
+            (10, b""),
+            (99, b""),
+            (12, b"first"),
+        ] {
+            frame(&mut req, Op::GetDel, &key(i));
+            want.push(if v.is_empty() {
+                (Status::NotFound, v)
+            } else {
+                (Status::Ok, v)
+            });
+        }
+        for (i, v) in [
+            (10, &b""[..]),
             (3, &b"later"[..]),
             (5, b"brief"),
             (6, b"after"),
@@ -1697,7 +1830,7 @@ mod tests {
                 assert_eq!(got, body, "frame {i}");
             }
         }
-        assert_eq!(cache.len(), 40 - 4);
+        assert_eq!(cache.len(), 40 - 4 - 3);
         let e = cache.get(&key(9)).unwrap();
         assert!(e.deadline() != 0 && e.early() != 0, "SETXF in a run");
         assert_eq!(cache.get(&key(5)).unwrap().early(), 0);

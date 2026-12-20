@@ -62,13 +62,13 @@ impl Metrics {
         metric(
             "oxicache_del_hits_total",
             "counter",
-            "DEL requests that removed an entry",
+            "DEL and GETDEL requests that removed an entry",
             s.del_hits,
         );
         metric(
             "oxicache_del_misses_total",
             "counter",
-            "DEL requests answered not found",
+            "DEL and GETDEL requests answered not found",
             s.del_misses,
         );
         metric(

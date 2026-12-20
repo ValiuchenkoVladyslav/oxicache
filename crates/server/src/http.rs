@@ -9,6 +9,7 @@
 //! POST /setex  body: u64 ttl_ms, u32 klen, key, value -> 200, empty
 //! POST /setxf  body: u64 ttl_ms, u32 early_ms, u32 klen, key, value -> 200, empty
 //! POST /del    body: key                 -> 200 (deleted) | 404, empty
+//! POST /getdel body: key                 -> 200, body: value (deleted) | 404, empty
 //! POST /batch  body: items               -> 200, body: replies
 //! POST /ping                             -> 200, empty
 //! GET  /health                           -> 200, empty (no authentication)
@@ -81,6 +82,7 @@ impl h1::App for Api {
             "/setex" => Some(Op::SetEx),
             "/setxf" => Some(Op::SetXf),
             "/del" => Some(Op::Del),
+            "/getdel" => Some(Op::GetDel),
             "/batch" => Some(Op::Batch),
             "/ping" => Some(Op::Ping),
             p => return Verdict::Respond(Response::new(404, format!("unknown path {p}"), true)),
@@ -417,6 +419,10 @@ mod tests {
         assert_eq!(call(&mut c, "POST", "/get", &AUTH, b"x").await.0, 404);
         assert_eq!(call(&mut c, "POST", "/del", &AUTH, b"k").await.0, 200);
         assert_eq!(call(&mut c, "POST", "/del", &AUTH, b"k").await.0, 404);
+        assert_eq!(call(&mut c, "POST", "/set", &AUTH, &set).await.0, 200);
+        let (st, body) = call(&mut c, "POST", "/getdel", &AUTH, b"k").await;
+        assert_eq!((st, &body[..]), (200, &b"v"[..]));
+        assert_eq!(call(&mut c, "POST", "/getdel", &AUTH, b"k").await.0, 404);
         let big = wire::encode_set(b"big", &vec![0u8; 2 << 20]);
         assert_eq!(call(&mut c, "POST", "/set", &AUTH, &big).await.0, 413);
         let (st, body) = call(&mut c, "GET", "/metrics", &AUTH, b"").await;
@@ -429,8 +435,9 @@ mod tests {
         for line in [
             "oxicache_get_hits_total 1",
             "oxicache_get_misses_total 1",
-            "oxicache_del_hits_total 1",
-            "oxicache_del_misses_total 1",
+            // GETDEL counts as a DEL.
+            "oxicache_del_hits_total 2",
+            "oxicache_del_misses_total 2",
             "oxicache_set_too_large_total 1",
             "oxicache_auth_failures_total 1",
             "oxicache_evictions_total 0",

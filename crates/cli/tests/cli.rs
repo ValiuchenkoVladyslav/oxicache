@@ -61,6 +61,12 @@ async fn get_set_del() {
     let out = cli(&["--addr", &addr, "del", "a", "zz"], &env).await;
     assert!(out.status.success());
     assert_eq!(text(&out).0, "a: deleted\nzz: (nil)\n");
+    let out = cli(&["--addr", &addr, "getdel", "b"], &env).await;
+    assert!(out.status.success());
+    assert_eq!(text(&out).0, "b: 2\n");
+    let out = cli(&["--addr", &addr, "getdel", "b", "zz"], &env).await;
+    assert!(out.status.success());
+    assert_eq!(text(&out).0, "b: (nil)\nzz: (nil)\n");
 }
 
 #[tokio::test(flavor = "multi_thread")]

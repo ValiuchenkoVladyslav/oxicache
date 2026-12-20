@@ -1,10 +1,12 @@
 export {
+  type AnyGetDelOp,
   type AnyGetOp,
   type BatchOp,
   type BatchResult,
   type BatchResults,
   Client,
   type DelOp,
+  type GetDelOp,
   type GetOp,
   op,
   type SetOp,

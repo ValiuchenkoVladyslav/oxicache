@@ -1,6 +1,6 @@
 /**
  * The typed API over a {@link Transport}: one key per call, or a
- * {@link Client.batch} of any number of GET/SET/DEL requests answered in
+ * {@link Client.batch} of any number of GET/SET/DEL/GETDEL requests answered in
  * one exchange. Values are MessagePack ({@link encodeValue}); keys are
  * strings (UTF-8) or bytes.
  */
@@ -18,6 +18,7 @@ import {
   earlyMs,
   encodeBatchFrame,
   encodeDelFrame,
+  encodeGetDelFrame,
   encodeGetFrame,
   encodePingFrame,
   encodeSetFrame,
@@ -59,13 +60,28 @@ export interface DelOp {
   readonly key: Bin;
 }
 
+/** A GETDEL in a batch, as the transport sees it. */
+export interface AnyGetDelOp {
+  readonly op: Op.GetDel;
+  readonly key: Bin;
+}
+
+/** A GETDEL in a batch; `T` is what the value decodes to (not checked at runtime). */
+export interface GetDelOp<T = Value> extends AnyGetDelOp {
+  /** Type-level only: carries `T` so the result tuple can name it. */
+  readonly __type?: T;
+}
+
 /**
  * Any op a batch takes. `AnyGetOp`, not `GetOp<unknown>`, so the element type
  * does not steer `op.get`'s inference away from its default.
  */
-export type BatchOp = AnyGetOp | SetOp | DelOp;
+export type BatchOp = AnyGetOp | SetOp | DelOp | AnyGetDelOp;
 
-/** What one batch op resolves to: get → value or null, set → undefined, del → whether the key existed. */
+/**
+ * What one batch op resolves to: get → value or null, set → undefined,
+ * del → whether the key existed, getdel → the removed value or null.
+ */
 export type BatchResult<O> =
   O extends GetOp<infer T>
     ? T | null
@@ -73,7 +89,9 @@ export type BatchResult<O> =
       ? undefined
       : O extends DelOp
         ? boolean
-        : never;
+        : O extends GetDelOp<infer T>
+          ? T | null
+          : never;
 
 /** The results of a batch, positionally typed after its ops. */
 export type BatchResults<O extends readonly BatchOp[]> = {
@@ -109,6 +127,9 @@ export const op = {
   },
   del(key: Bin): DelOp {
     return { op: Op.Del, key };
+  },
+  getdel<T = Value>(key: Bin): GetDelOp<T> {
+    return { op: Op.GetDel, key };
   },
 } as const;
 
@@ -162,6 +183,17 @@ export class Client {
   async del(key: Bin): Promise<boolean> {
     const r = await this.transport.request(encodeDelFrame(key));
     return r.status === Status.Ok;
+  }
+
+  /**
+   * Remove `key` and return the value it held, or `null` if there was none.
+   * The read and the removal are one step on the server, so of several
+   * callers racing for a key exactly one gets its value. `T` is not checked
+   * at runtime.
+   */
+  async getdel<T = Value>(key: Bin): Promise<T | null> {
+    const r = await this.transport.request(encodeGetDelFrame(key));
+    return r.status === Status.NotFound ? null : decodeValue<T>(r.body);
   }
 
   /**
@@ -220,6 +252,7 @@ function result(
   }
   switch (o.op) {
     case Op.Get:
+    case Op.GetDel:
       return status === Status.NotFound ? null : decodeValue(body);
     case Op.Set:
       return undefined;

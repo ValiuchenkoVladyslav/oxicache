@@ -1,6 +1,7 @@
 //! A request stream served by the TCP front end's `dispatch` against a
 //! cache small enough to evict: every request gets exactly one well-formed
-//! response, and a GET answers with the value last written or not at all.
+//! response, and a GET or GETDEL answers with the value last written or not
+//! at all.
 #![no_main]
 
 use std::collections::HashMap;
@@ -46,13 +47,16 @@ fuzz_target!(|data: &[u8]| {
         let status = Status::from_u8(status).expect("a known status");
 
         match Op::from_u8(op) {
-            Some(Op::Get) => {
+            Some(Op::Get | Op::GetDel) => {
                 let known = model.get(body).cloned().unwrap_or(Known::Absent);
                 match (status, known) {
                     (Status::NotFound, _) => {}
                     (Status::Ok, Known::Value(v)) => assert_eq!(reply, v.as_slice()),
                     (Status::Ok, Known::Unknown) => {}
-                    (s, _) => panic!("GET answered {s:?} for a key never written"),
+                    (s, _) => panic!("{op} answered {s:?} for a key never written"),
+                }
+                if op == Op::GetDel as u8 {
+                    model.insert(body.to_vec(), Known::Absent);
                 }
             }
             Some(Op::Set | Op::SetEx | Op::SetXf) => {
@@ -80,7 +84,7 @@ fuzz_target!(|data: &[u8]| {
                             Some(Op::Set | Op::SetEx | Op::SetXf) => {
                                 any_set_body(iop, ibody).ok().map(|(k, ..)| k)
                             }
-                            Some(Op::Del) => Some(ibody),
+                            Some(Op::Del | Op::GetDel) => Some(ibody),
                             _ => None,
                         };
                         if let Some(k) = key {

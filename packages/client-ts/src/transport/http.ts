@@ -52,6 +52,7 @@ const PATH: Readonly<Record<Op, string>> = {
   [Op.Batch]: "/batch",
   [Op.SetEx]: "/setex",
   [Op.SetXf]: "/setxf",
+  [Op.GetDel]: "/getdel",
 };
 
 /** HTTP status codes the server uses for each frame status. */
