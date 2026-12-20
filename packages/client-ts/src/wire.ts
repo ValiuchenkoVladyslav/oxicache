@@ -11,6 +11,8 @@
  *   BATCH(6) u32 count, count × (u8 op, u32 len, body)
  *            -> Ok, u32 count, count × (u8 status, u32 len, body)
  *   SETEX(7) u64 ttl_ms, u32 klen, key, value -> Ok   (SET that expires)
+ *   SETXF(8) u64 ttl_ms, u32 early_ms, u32 klen, key, value -> Ok
+ *            (SETEX with probabilistic early refresh over `early_ms`)
  */
 
 export const HEADER_LEN = 5;
@@ -29,6 +31,8 @@ export enum Op {
   Batch = 6,
   /** SET with a time to live in milliseconds. */
   SetEx = 7,
+  /** SETEX with probabilistic early refresh (XFetch). */
+  SetXf = 8,
 }
 
 export enum Status {
@@ -78,6 +82,23 @@ export function ttlMs(ttl: number | undefined): number {
     throw new RangeError(`ttl must be a number of milliseconds, got ${ttl}`);
   }
   return Math.max(1, Math.ceil(ttl));
+}
+
+/**
+ * An early refresh window as the wire carries it, in whole milliseconds,
+ * rounded up and capped at `u32` (the server keeps at most about 46 days).
+ * Absent is 0, none; so is 0. It needs a TTL: given one without, it throws
+ * a RangeError, as it does for a negative or non-finite window.
+ */
+export function earlyMs(early: number | undefined, ttl: number): number {
+  if (early == null) return 0;
+  if (!(early >= 0 && early <= Number.MAX_VALUE)) {
+    throw new RangeError(
+      `early must be a number of milliseconds, got ${early}`,
+    );
+  }
+  if (ttl === 0) throw new RangeError("early refresh needs a ttl");
+  return Math.min(0xffff_ffff, Math.ceil(early));
 }
 
 /** Store `n` (a safe integer) as a little-endian u64 at `pos`. */
@@ -202,24 +223,39 @@ export function encodeDelFrame(key: Bin): Uint8Array {
   return keyFrame(Op.Del, key);
 }
 
+/** The op a SET with `ttl` and `early` (whole milliseconds) goes out as. */
+function setOp(ttl: number, early: number): Op {
+  return ttl > 0 ? (early > 0 ? Op.SetXf : Op.SetEx) : Op.Set;
+}
+
+/** Bytes of a set op's prefix before `u32 klen`: TTL, and window. */
+function setPrefix(op: Op): number {
+  return op === Op.SetXf ? U64 + U32 : op === Op.SetEx ? U64 : 0;
+}
+
 /**
  * `SET u32 klen, key, value`, or with a `ttl` in whole milliseconds (see
- * {@link ttlMs}) above 0, `SETEX u64 ttl, u32 klen, key, value`.
+ * {@link ttlMs}) above 0, `SETEX u64 ttl, u32 klen, key, value`, and with an
+ * `early` window as well (see {@link earlyMs}),
+ * `SETXF u64 ttl, u32 early, u32 klen, key, value`.
  */
 export function encodeSetFrame(
   key: Bin,
   value: Uint8Array,
   ttl = 0,
+  early = 0,
 ): Uint8Array {
   const k = scratchKey(key);
-  const t = ttl > 0 ? U64 : 0;
+  const op = setOp(ttl, early);
+  const t = setPrefix(op);
   const len = t + U32 + k.length + value.length;
   checkBody(len);
   const f = new Uint8Array(HEADER_LEN + len);
-  f[0] = t ? Op.SetEx : Op.Set;
+  f[0] = op;
   storeU32(f, 1, len);
   // Rounded up: a fraction sent as 0 would mean "never expires".
   if (t) storeU64(f, HEADER_LEN, Math.ceil(ttl));
+  if (op === Op.SetXf) storeU32(f, HEADER_LEN + U64, Math.ceil(early));
   storeU32(f, HEADER_LEN + t, k.length);
   f.set(k, HEADER_LEN + t + U32);
   f.set(value, HEADER_LEN + t + U32 + k.length);
@@ -228,7 +264,8 @@ export function encodeSetFrame(
 
 /**
  * One request of a batch, ready to encode. A SET with a `ttl` above 0 (whole
- * milliseconds) goes out as a SETEX.
+ * milliseconds) goes out as a SETEX, and with an `early` window above 0 too
+ * as a SETXF.
  */
 export type BatchItem =
   | { readonly op: Op.Get | Op.Del; readonly key: Bin }
@@ -237,6 +274,7 @@ export type BatchItem =
       readonly key: Bin;
       readonly value: Uint8Array;
       readonly ttl?: number;
+      readonly early?: number;
     };
 
 /**
@@ -255,7 +293,7 @@ export function encodeBatchFrame(items: readonly BatchItem[]): Uint8Array {
     const k = item.key;
     // Three bytes per UTF-16 code unit bounds any string's UTF-8 form.
     bound += HEADER_LEN + (typeof k === "string" ? k.length * 3 : k.length);
-    if (item.op === Op.Set) bound += U64 + U32 + item.value.length;
+    if (item.op === Op.Set) bound += U64 + U32 + U32 + item.value.length;
   }
   const f = new Uint8Array(bound);
   f[0] = Op.Batch;
@@ -265,8 +303,10 @@ export function encodeBatchFrame(items: readonly BatchItem[]): Uint8Array {
     // biome-ignore lint/style/noNonNullAssertion: same bounds as the sizing pass
     const item = items[i]!;
     const ttl = item.op === Op.Set ? (item.ttl ?? 0) : 0;
-    const t = ttl > 0 ? U64 : 0;
-    f[pos] = t ? Op.SetEx : item.op;
+    const early = item.op === Op.Set ? (item.early ?? 0) : 0;
+    const op = item.op === Op.Set ? setOp(ttl, early) : item.op;
+    const t = setPrefix(op);
+    f[pos] = op;
     const at = pos + HEADER_LEN + t + (item.op === Op.Set ? U32 : 0);
     const k = item.key;
     let klen: number;
@@ -279,6 +319,9 @@ export function encodeBatchFrame(items: readonly BatchItem[]): Uint8Array {
     if (item.op === Op.Set) {
       storeU32(f, pos + 1, t + U32 + klen + item.value.length);
       if (t) storeU64(f, pos + HEADER_LEN, Math.ceil(ttl));
+      if (op === Op.SetXf) {
+        storeU32(f, pos + HEADER_LEN + U64, Math.ceil(early));
+      }
       storeU32(f, pos + HEADER_LEN + t, klen);
       f.set(item.value, at + klen);
       pos = at + klen + item.value.length;

@@ -7,6 +7,7 @@
 //! POST /get    body: key                 -> 200, body: value | 404, empty
 //! POST /set    body: u32 klen, key, value -> 200, empty
 //! POST /setex  body: u64 ttl_ms, u32 klen, key, value -> 200, empty
+//! POST /setxf  body: u64 ttl_ms, u32 early_ms, u32 klen, key, value -> 200, empty
 //! POST /del    body: key                 -> 200 (deleted) | 404, empty
 //! POST /batch  body: items               -> 200, body: replies
 //! POST /ping                             -> 200, empty
@@ -78,6 +79,7 @@ impl h1::App for Api {
             "/get" => Some(Op::Get),
             "/set" => Some(Op::Set),
             "/setex" => Some(Op::SetEx),
+            "/setxf" => Some(Op::SetXf),
             "/del" => Some(Op::Del),
             "/batch" => Some(Op::Batch),
             "/ping" => Some(Op::Ping),
@@ -279,6 +281,22 @@ mod tests {
         let (st, body) = call(&mut c, "POST", "/get", &AUTH, b"t").await;
         assert_eq!((st, body.len()), (404, 0));
         let (st, _) = call(&mut c, "POST", "/setex", &AUTH, &[0; 3]).await;
+        assert_eq!(st, 400);
+    }
+
+    #[tokio::test]
+    async fn set_xf_path_takes_a_ttl_and_a_window() {
+        let cache = Arc::new(Cache::for_tests(1 << 20, 1));
+        let s = serve(&cache, opts());
+        let mut c = connect(&s).await;
+        let set = wire::encode_set_xf(b"t", b"v", 60_000, 1_000);
+        let (st, body) = call(&mut c, "POST", "/setxf", &AUTH, &set).await;
+        assert_eq!((st, body.len()), (200, 0));
+        let (st, body) = call(&mut c, "POST", "/get", &AUTH, b"t").await;
+        assert_eq!((st, &body[..]), (200, &b"v"[..]));
+        let e = cache.get(b"t").unwrap();
+        assert!(e.deadline() > 0 && e.early() > 0);
+        let (st, _) = call(&mut c, "POST", "/setxf", &AUTH, &[0; 3]).await;
         assert_eq!(st, 400);
     }
 

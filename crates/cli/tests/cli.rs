@@ -241,6 +241,23 @@ async fn set_takes_a_ttl() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn set_takes_an_early_refresh_window() {
+    let server = start(b"t").await;
+    let addr = server.local_addr().to_string();
+    let env = [("OXICACHE_TOKEN", "t")];
+    let set = ["--addr", &addr, "set", "--ttl", "1h", "--early", "10ms"];
+    let out = cli(&[&set[..], &["a", "1"]].concat(), &env).await;
+    assert!(out.status.success(), "{}", text(&out).1);
+    let out = cli(&[&set[..], &["b", "2", "c", "3"]].concat(), &env).await;
+    assert!(out.status.success(), "{}", text(&out).1);
+    let out = cli(&["--addr", &addr, "get", "a", "b", "c"], &env).await;
+    assert_eq!(text(&out).0, "a: 1\nb: 2\nc: 3\n");
+    let out = cli(&["--addr", &addr, "set", "--early", "1s", "k", "v"], &env).await;
+    assert!(!out.status.success(), "--early needs --ttl");
+    assert!(text(&out).1.contains("--ttl"), "{}", text(&out).1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn stats_reads_the_http_metrics() {
     use oxicache_server::HttpServer;
     let cache = Arc::new(Cache::new(

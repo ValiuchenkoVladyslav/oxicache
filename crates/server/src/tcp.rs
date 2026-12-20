@@ -26,7 +26,7 @@ use tracing::{debug, info, warn};
 use crate::error::{Error, Result};
 use crate::metrics::Metrics;
 use crate::worker::{FrontId, NewConn, Next, Session, Waker, Warm, Workers};
-use oxicache_core::{Cache, Entry, TooLarge, Vacant, WRITE_RUN};
+use oxicache_core::{Cache, Entry, TooLarge, Ttl, Vacant, WRITE_RUN};
 
 /// Largest request body accepted from an authenticated peer.
 pub const MAX_FRAME: usize = wire::MAX_FRAME;
@@ -759,11 +759,11 @@ impl Session for FramedConn {
         }
         let (h, body) = input.split_first_chunk::<HEADER_LEN>()?;
         let (op, len) = wire::decode_header(h);
-        if len > self.max_frame || !matches!(Op::from_u8(op)?, Op::Set | Op::SetEx) {
+        if len > self.max_frame || !wire::is_set(op) {
             return None;
         }
         // `input` holds this request alone: all after the key is value.
-        let (key, arrived, ttl) = wire::any_set_body(op, body).ok()?;
+        let (key, arrived, ttl) = set_body(op, body).ok()?;
         let start = input.len() - arrived.len();
         let value = (HEADER_LEN + len).checked_sub(start)?;
         let v = self.slot.cache.vacant(key, value, ttl).ok()?;
@@ -851,8 +851,8 @@ const WARM_FRAMES: usize = 2;
 fn frame_key(op: u8, body: &[u8]) -> Option<&[u8]> {
     if op == Op::Get as u8 || op == Op::Del as u8 {
         Some(body)
-    } else if op == Op::Set as u8 || op == Op::SetEx as u8 {
-        wire::any_set_body(op, body).ok().map(|(k, _, _)| k)
+    } else if wire::is_set(op) {
+        wire::any_set_body(op, body).ok().map(|(k, ..)| k)
     } else {
         None
     }
@@ -876,16 +876,12 @@ fn writes(
     metrics: &Metrics,
     out: &mut FrameWriter,
 ) -> Option<usize> {
-    let set = op == Op::Set as u8 || op == Op::SetEx as u8;
+    let set = wire::is_set(op);
     if !set && op != Op::Del as u8 {
         return None;
     }
     let same = |o: u8| {
-        if set {
-            o == Op::Set as u8 || o == Op::SetEx as u8
-        } else {
-            o == op
-        }
+        if set { wire::is_set(o) } else { o == op }
     };
     // Cheap test first: the unpipelined case pays a header read.
     let h = rest.first_chunk::<HEADER_LEN>()?;
@@ -914,13 +910,13 @@ fn writes(
         });
         return Some(at);
     }
-    let mut entries: [(&[u8], &[u8], u64); WRITE_RUN] = [(&[], &[], 0); WRITE_RUN];
-    entries[0] = wire::any_set_body(op, body).ok()?;
+    let mut entries: [(&[u8], &[u8], Ttl); WRITE_RUN] = [(&[], &[], Ttl::NONE); WRITE_RUN];
+    entries[0] = set_body(op, body).ok()?;
     let (mut n, mut at) = (1, 0);
     // A frame that does not parse ends the run, to be refused on its own.
     while n < WRITE_RUN {
         match split_frame(&rest[at..], max_frame) {
-            Ok(Some((o, b))) if same(o) => match wire::any_set_body(o, b) {
+            Ok(Some((o, b))) if same(o) => match set_body(o, b) {
                 Ok(kv) => {
                     entries[n] = kv;
                     n += 1;
@@ -950,6 +946,13 @@ fn writes(
         }
     }
     Some(at)
+}
+
+/// The key, value and expiry of a SET, SETEX or SETXF body, by its op.
+#[inline(always)]
+fn set_body(op: u8, body: &[u8]) -> std::result::Result<(&[u8], &[u8], Ttl), wire::DecodeError> {
+    let (k, v, ttl, early) = wire::any_set_body(op, body)?;
+    Ok((k, v, Ttl::with_early(ttl, u64::from(early))))
 }
 
 /// Constant-time byte comparison (`subtle`), so a wrong token's reply time
@@ -984,7 +987,7 @@ pub fn dispatch(
             Some(e) => value(&e, out),
             None => out.header(Status::NotFound as u8, 0),
         },
-        Some(Op::Set | Op::SetEx) => match wire::any_set_body(op, body) {
+        Some(Op::Set | Op::SetEx | Op::SetXf) => match set_body(op, body) {
             // The cache copies key and value into its own allocation, so the
             // request body is released as soon as this returns.
             Ok((k, v, ttl)) => stored(cache.set_ex(k, v, ttl), metrics, out),
@@ -1081,7 +1084,7 @@ fn batch(body: &[u8], cache: &Cache, metrics: &Metrics, out: &mut FrameWriter) {
     // an exact length; an unknown-length iterator makes the cache's own
     // scratch grow from a size hint of 1.
     let mut keys: Vec<&[u8]> = Vec::new();
-    let mut entries: Vec<(&[u8], &[u8], u64)> = Vec::new();
+    let mut entries: Vec<(&[u8], &[u8], Ttl)> = Vec::new();
     let mut items = items.peekable();
     while let Some((op, b)) = items.next() {
         match Op::from_u8(op) {
@@ -1096,8 +1099,8 @@ fn batch(body: &[u8], cache: &Cache, metrics: &Metrics, out: &mut FrameWriter) {
                     }
                 });
             }
-            Some(Op::Set | Op::SetEx) => {
-                // SETs and SETEXs form one run. A run ends at the first item
+            Some(Op::Set | Op::SetEx | Op::SetXf) => {
+                // SETs, SETEXs and SETXFs form one run. A run ends at the first item
                 // that does not parse; that one is refused on its own and
                 // the next run starts after it.
                 entries.clear();
@@ -1105,14 +1108,14 @@ fn batch(body: &[u8], cache: &Cache, metrics: &Metrics, out: &mut FrameWriter) {
                 let mut bad = None;
                 let mut item = Some((op, b));
                 while let Some((o, b)) = item {
-                    match wire::any_set_body(o, b) {
+                    match set_body(o, b) {
                         Ok(kv) => entries.push(kv),
                         Err(e) => {
                             bad = Some(e);
                             break;
                         }
                     }
-                    item = items.next_if(|(o, _)| *o == Op::Set as u8 || *o == Op::SetEx as u8);
+                    item = items.next_if(|(o, _)| wire::is_set(*o));
                 }
                 match cache.set_many(entries.iter().copied()) {
                     Ok(()) => {
@@ -1304,6 +1307,66 @@ mod tests {
             Status::BadRequest
         );
         assert_eq!(set_ex(b"big", &vec![0; 2 << 20], 1_000).0, Status::TooLarge);
+    }
+
+    /// SETXF stores a TTL and an early refresh window: far from the
+    /// deadline every GET hits, near it some miss and the entry stays,
+    /// past it all miss. A window of 0 is SETEX; a malformed body is
+    /// refused.
+    #[test]
+    fn set_xf_refreshes_early() {
+        let cache = Cache::for_tests(1 << 20, 2);
+        let set_xf = |k: &[u8], v: &[u8], ttl, early| {
+            call(
+                &cache,
+                Op::SetXf as u8,
+                wire::encode_set_xf(k, v, ttl, early),
+            )
+        };
+        let get = |k: &'static [u8]| call(&cache, Op::Get as u8, Bytes::from_static(k)).0;
+        assert_eq!(
+            set_xf(b"e", b"v", 60_000, 1_000),
+            (Status::Ok, Bytes::new())
+        );
+        assert_eq!(set_xf(b"t", b"v", 60_000, 0), (Status::Ok, Bytes::new()));
+        assert_eq!(set_xf(b"n", b"v", 0, 1_000), (Status::Ok, Bytes::new()));
+        assert!(cache.get(b"e").unwrap().early() > 0);
+        assert_eq!(cache.get(b"t").unwrap().early(), 0, "no window is SETEX");
+        assert_eq!(cache.get(b"n").unwrap().deadline(), 0, "0 is no TTL");
+        assert!((0..500).all(|_| get(b"e") == Status::Ok));
+        cache.advance(59_700);
+        let missed = (0..1_000).filter(|_| get(b"e") == Status::NotFound).count();
+        assert!((500..1_000).contains(&missed), "{missed} early misses");
+        assert!((0..500).all(|_| get(b"t") == Status::Ok));
+        assert_eq!(cache.len(), 3, "an early miss keeps the entry");
+        cache.advance(1_000);
+        assert_eq!(get(b"e"), Status::NotFound);
+        assert_eq!(get(b"n"), Status::Ok);
+        assert_eq!(
+            call(&cache, Op::SetXf as u8, wire::encode_set_ex(b"k", b"v", 1)).0,
+            Status::BadRequest
+        );
+        assert_eq!(
+            set_xf(b"big", &vec![0; 2 << 20], 1_000, 1).0,
+            Status::TooLarge
+        );
+        // In a batch, in one run with a SET.
+        let mut b = wire::BatchEncoder::new();
+        b.push(
+            Op::SetXf as u8,
+            &wire::encode_set_xf(b"bx", b"v", 60_000, 1_000),
+        );
+        b.push(Op::Set as u8, &wire::encode_set(b"bs", b"v"));
+        let (st, body) = call(&cache, Op::Batch as u8, b.finish());
+        assert_eq!(st, Status::Ok);
+        assert!(
+            wire::decode_replies(body)
+                .unwrap()
+                .iter()
+                .all(|(s, _)| *s == 0)
+        );
+        assert!(cache.get(b"bx").unwrap().early() > 0);
+        assert!(cache.get(b"bs").is_some());
     }
 
     /// SET and SETEX items form one run, each with its own TTL, and a
@@ -1580,6 +1643,11 @@ mod tests {
         );
         frame(
             &mut req,
+            Op::SetXf,
+            &wire::encode_set_xf(&key(9), b"early", 60_000, 1_000),
+        );
+        frame(
+            &mut req,
             Op::Set,
             &wire::encode_set(b"big", &vec![0u8; 2 << 20]),
         );
@@ -1587,6 +1655,7 @@ mod tests {
         want.extend([
             (Status::Ok, &b""[..]),
             (Status::BadRequest, b"*"),
+            (Status::Ok, b""),
             (Status::Ok, b""),
             (Status::TooLarge, b"*"),
             (Status::Ok, b""),
@@ -1629,6 +1698,9 @@ mod tests {
             }
         }
         assert_eq!(cache.len(), 40 - 4);
+        let e = cache.get(&key(9)).unwrap();
+        assert!(e.deadline() != 0 && e.early() != 0, "SETXF in a run");
+        assert_eq!(cache.get(&key(5)).unwrap().early(), 0);
     }
 
     /// AUTH and the requests after it in one write: the look-ahead that
@@ -1738,6 +1810,10 @@ mod tests {
         req.extend_from_slice(&wire::encode_header(Op::SetEx as u8, setex.len()));
         req.extend_from_slice(&setex);
         want.extend_from_slice(&wire::encode_header(Status::Ok as u8, 0));
+        let setxf = wire::encode_set_xf(b"y", &x, 60_000, 1_000);
+        req.extend_from_slice(&wire::encode_header(Op::SetXf as u8, setxf.len()));
+        req.extend_from_slice(&setxf);
+        want.extend_from_slice(&wire::encode_header(Status::Ok as u8, 0));
         let z = wire::encode_set(b"z", &huge);
         req.extend_from_slice(&wire::encode_header(Op::Set as u8, z.len()));
         req.extend_from_slice(&z);
@@ -1746,6 +1822,7 @@ mod tests {
         set(&mut req, &mut want, b"b", &b);
         get(&mut req, &mut want, b"a", &a);
         get(&mut req, &mut want, b"x", &x);
+        get(&mut req, &mut want, b"y", &x);
         get(&mut req, &mut want, b"b", &b);
         let (mut r, mut w) = c.into_split();
         let writer = tokio::spawn(async move {
@@ -1768,6 +1845,12 @@ mod tests {
             cache.get(b"x").unwrap().deadline() != 0,
             "SETEX keeps its TTL"
         );
+        let y = cache.get(b"y").unwrap();
+        assert!(
+            y.deadline() != 0 && y.early() != 0,
+            "SETXF keeps its window"
+        );
+        assert_eq!(cache.get(b"x").unwrap().early(), 0);
     }
 
     /// A peer that goes away halfway through a large value stores nothing,

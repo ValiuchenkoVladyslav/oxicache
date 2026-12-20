@@ -47,6 +47,8 @@ class Fake implements Transport {
   readonly store = new Map<string, Uint8Array>();
   /** The TTL each key was last written with; 0 for none. */
   readonly ttls = new Map<string, number>();
+  /** SETXF windows by whole body; only their count is checked. */
+  readonly windows = new Map<string, number>();
   /** Requests answered, so a test can see which server a call reached. */
   seen = 0;
   /** While set, every request fails with it. */
@@ -87,9 +89,10 @@ class Fake implements Transport {
 
   /** One GET, SET, SETEX or DEL, answered the way the protocol says. */
   private item(op: number, body: Uint8Array): Reply {
-    if (op === Op.Set || op === Op.SetEx) {
+    if (op === Op.Set || op === Op.SetEx || op === Op.SetXf) {
       const r = new Reader(body);
-      const ttl = op === Op.SetEx ? r.u32() + r.u32() * 2 ** 32 : 0;
+      const ttl = op !== Op.Set ? r.u32() + r.u32() * 2 ** 32 : 0;
+      if (op === Op.SetXf) this.windows.set(utf8.decode(body), r.u32());
       const key = utf8.decode(r.blob());
       this.store.set(key, body.subarray(r.pos));
       this.ttls.set(key, ttl);
@@ -368,6 +371,23 @@ describe("batches", () => {
       );
     }
     expect(await c.get<number>("ttl:3")).toBe(3);
+  });
+
+  test("a set with a window goes to its key's server, alone and in a batch", async () => {
+    const { fakes: servers, nodes } = fakes(3);
+    const t = await cluster({ nodes });
+    const c = await Client.connect(t);
+    const keys = Array.from({ length: 30 }, (_, i) => `xf:${i}`);
+    await c.batch(keys.map((k, i) => op.set(k, i, 60_000, 500)));
+    await c.set("single", 1, 60_000, 500);
+    for (const key of [...keys, "single"]) {
+      const owner = nodes.findIndex((n) => n.name === t.nodeFor(key));
+      const holders = servers.filter((s) => s.store.has(key));
+      expect(holders).toEqual([must(servers[owner])]);
+      expect(must(servers[owner]).ttls.get(key)).toBe(60_000);
+    }
+    const windows = servers.flatMap((s) => [...s.windows.values()]);
+    expect(windows).toEqual(Array(31).fill(500));
   });
 
   test("a batch of one server's keys is one request to that server", async () => {

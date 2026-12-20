@@ -4196,3 +4196,80 @@ have (no traces, no `memcached`), and was not built.
   workers than this one keeps proportionally more idle memory, charged to its budget.
 - The production-trace replays (Meta, Wikimedia, Twitter) were not rerun: they are not on this
   machine. The synthetic hit-ratio runs above use one value size each.
+
+## Round 43: probabilistic early refresh, per write (2026-12-20)
+
+A write can now ask for XFetch (Vattani et al., VLDB 2015): `SETXF`, `SETEX` with a window `w`.
+A GET `r` ms before such an entry's deadline answers `NotFound` with probability `exp(-r / w)`,
+each GET drawing for itself, so one reader refreshes a hot key before it expires while the others
+still hit (docs/protocol.md, Early refresh). Two constraints were set: peak memory must not grow,
+and paths that do not use it must not slow down.
+
+### Where the window is kept
+
+The header is 32 bytes and every bit of `when` is taken (a 40-bit deadline over a 24-bit queue
+slot). The window goes in the top byte of `klen`, which held a key length of at most 64 MiB (the
+frame limit) in 32 bits: keys are now limited to 16 MiB less a byte (`MAX_KEY`, refused as
+`TooLarge` beyond), and every read of the length masks it. The byte is a float with 5 bits of
+exponent and 3 of mantissa: windows from 1 ms to `15 × 2^28` ms (46.6 days), kept to within an
+eighth below. Nothing else in the entry, the index or the queues changed: `HEADER == 32` still
+holds by assertion. Through the engine and the server, a write's expiry travels as `Ttl`, one
+`u64` (56 bits of TTL, a byte of window code): the run arrays and batch scratch of the write
+paths keep their size.
+
+### What a read pays
+
+An entry without a deadline still returns before the clock is read. One with a deadline reads its
+window byte (on the header line already loaded for the key compare) after the deadline test; a
+window draws a random number only within 37 windows of the deadline, beyond which `-ln u` of a
+53-bit draw cannot reach. The draw is a per-thread xorshift64* and the XFetch test, `#[cold]`.
+
+The first build used `f64::ln` for the draw. That linked `libm.so.6`, and the server's resident
+memory at start grew by about 300 KiB of file-backed pages (`RssFile`; `RssAnon` was the same),
+which showed in every run's `VmHWM`. `ln` is now a five-term `atanh` series over the mantissa
+(within 1e-6 of `f64::ln` on `1..=2^53`, tested), and the binary links what it did before.
+
+### Measured
+
+The 4-vCPU VM of rounds 40-42: the server on CPU 0 (one worker), `oxicache-cli bench` on CPUs
+1-3, server CPU per request from `/proc/<pid>/stat`, a fresh server per run, the commit before
+and this one alternated, both binaries in the same directory.
+
+Peak RSS (`VmHWM`), median of four runs, KiB:
+
+| load | before | after |
+|---|---|---|
+| idle, after start (three runs) | 3,604-3,732 | 3,668-3,724 |
+| 1 GiB, no TTL, batch 1 | 24,420 | 24,372 |
+| 1 GiB, 1 h TTL, batch 16 | 25,152 | 25,136 |
+| 128 MiB, evicting, 3M keys of 256 B, 50 % writes | 136,386 | 136,382 |
+| same, every write with a 1 s window | | 136,402 |
+
+Server CPU per request (µs), median, interquartile range or full range:
+
+| load | before | after |
+|---|---|---|
+| 1 h TTL, batch 16, reads only (prefilled), 8 runs | 1.424 (1.407-1.507) | 1.405 (1.390-1.534) |
+| 1 h TTL, batch 16, writes only, 8 runs | 3.599 (3.544-3.769) | 3.565 (3.389-3.616) |
+| no TTL, batch 1, 10 % writes, 8 runs | 0.583 (0.558-0.615) | 0.517 (0.510-0.752) |
+| 1 h TTL, batch 16, 10 % writes, 16 runs | 2.075 (1.965-2.349) | 2.416 (2.136-2.693) |
+| same, 4 earlier runs each | 1.881 (1.777-2.021) | 2.069 (1.879-2.170) |
+| same, 4 runs each before that (first build) | 2.015 (1.762-2.064) | 1.968 (1.787-2.183) |
+
+The mixed TTL load came out slower in two of three sets and faster in one, while its reads alone
+and its writes alone come out level, and the in-process harness (one thread on its own CPU, 1M
+keys of 64 B, `get_in` and 16-key `get_many`, 12 alternated processes) gives 212 / 103 ns before
+and 210 / 100 ns after on entries with a 1 h TTL. Nothing on that path does more than the reads
+and writes measured alone; the spread is this VM's, whose load generator shares the CPUs.
+
+The window's own cost, at 10 % writes, batch 16: 2.039 µs per request with 1 h TTLs and 1 s
+windows (never drawing) and 2.096 with 2 s TTLs and 1 s windows (drawing on most reads, the hit
+ratio falling from 97.7 % to 83.5 % as the early misses are meant to), against 1.881-2.103 for the
+same TTLs without a window.
+
+### What is not covered
+
+- No stampede was replayed: what the early misses save depends on how a client recomputes, and
+  the bench never recomputes. The distribution of the draws is tested (`early::tests`).
+- An early miss is counted as a GET miss, with no counter of its own.
+- The same VM caveats as round 42: four vCPUs shared with the load, no `perf`.
