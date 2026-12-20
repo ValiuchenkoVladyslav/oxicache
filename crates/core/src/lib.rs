@@ -1489,16 +1489,17 @@ mod tests {
     /// A refresh is an ordinary write: it replaces the entry, window and all.
     #[test]
     fn writes_replace_the_window() {
+        // 60 s is over 37 windows: no read here can draw an early miss.
         let c = one_shard(1 << 20);
-        c.set_ex(b"k", b"1", Ttl::with_early(1_000, 500)).unwrap();
-        c.set_ex(b"k", b"2", 1_000).unwrap();
+        c.set_ex(b"k", b"1", Ttl::with_early(60_000, 500)).unwrap();
+        c.set_ex(b"k", b"2", 60_000).unwrap();
         assert_eq!(c.get(b"k").unwrap().early(), 0);
-        c.set_many([(&b"k"[..], &b"3"[..], Ttl::with_early(1_000, 500))])
+        c.set_many([(&b"k"[..], &b"3"[..], Ttl::with_early(60_000, 500))])
             .unwrap();
         assert!(c.get(b"k").unwrap().early() > 0);
         c.set(b"k", b"4").unwrap();
         assert_eq!(c.get(b"k").unwrap().early(), 0);
-        let mut v = c.vacant(b"k", 1, Ttl::with_early(1_000, 500)).unwrap();
+        let mut v = c.vacant(b"k", 1, Ttl::with_early(60_000, 500)).unwrap();
         v.extend(b"5");
         c.insert(v);
         let e = c.get(b"k").unwrap();
