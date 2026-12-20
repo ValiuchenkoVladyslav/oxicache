@@ -1706,26 +1706,62 @@ impl Shard {
     }
 
     /// Remove `key` and hand back its entry if it was live: [`del`](Self::del)
-    /// that keeps a handle on what it took out. An expired entry is removed
-    /// all the same, but is not handed back.
-    pub fn getdel(
+    /// that lends out what it took out, borrowed under `guard` (the entry is
+    /// retired under it, so no reference count is taken). An expired entry
+    /// is removed all the same, but is not handed back.
+    pub fn getdel<'g>(
         &self,
         hash: u64,
         key: &[u8],
         now: impl FnOnce() -> u64,
-        guard: &Guard,
-    ) -> (Option<Entry>, Retired) {
+        guard: &'g Guard,
+    ) -> (Option<EntryRef<'g>>, Retired) {
         let mut q = self.q.lock();
         let Some(e) = self.index.remove(&mut q.w, hash, key, guard) else {
             return (None, Retired::default());
         };
-        let live = (!e.expired_by(now)).then(|| e.clone());
-        if live.is_none() {
+        let live = !e.expired_by(now);
+        if !live {
             q.expired += 1;
         }
+        // SAFETY: `mark_dead` retires `e` under `guard`.
+        let found = live.then(|| unsafe { EntryRef::unlinked(&e, guard) });
         q.mark_dead(e, guard);
         q.maybe_compact();
-        (live, self.take(&mut q))
+        (found, self.take(&mut q))
+    }
+
+    /// [`getdel`](Self::getdel) of each `(hash, key)` in turn, in one hold
+    /// of the mutex, handing each one's answer to `found` as it is known.
+    /// Keep runs short, as for [`store_many`](Self::store_many).
+    pub fn getdel_many<'k, 'g>(
+        &self,
+        keys: impl IntoIterator<Item = (u64, &'k [u8])>,
+        mut now: impl FnMut() -> u64,
+        guard: &'g Guard,
+        mut found: impl FnMut(Option<EntryRef<'g>>),
+    ) -> Retired {
+        let mut q = self.q.lock();
+        let mut removed = false;
+        for (hash, key) in keys {
+            let Some(e) = self.index.remove(&mut q.w, hash, key, guard) else {
+                found(None);
+                continue;
+            };
+            let live = !e.expired_by(&mut now);
+            if !live {
+                q.expired += 1;
+            }
+            // SAFETY: `mark_dead` retires `e` under `guard`.
+            let r = live.then(|| unsafe { EntryRef::unlinked(&e, guard) });
+            q.mark_dead(e, guard);
+            removed = true;
+            found(r);
+        }
+        if removed {
+            q.maybe_compact();
+        }
+        self.take(&mut q)
     }
 
     /// [`del`](Self::del) of each `(hash, key)` in turn, in one hold of the
@@ -2003,7 +2039,7 @@ mod tests {
             rng
         };
         let value = [7u8; 300];
-        let mut ms = 1;
+        let (mut ms, mut taken) = (1, 0);
         for round in 0..600 {
             let run: Vec<(usize, usize, u64)> = (0..20)
                 .map(|_| {
@@ -2042,10 +2078,27 @@ mod tests {
                 let want: Vec<bool> = keys.iter().map(|k| b.del(h(k), k, || ms, &g).0).collect();
                 assert_eq!(found, want);
             }
+            if round % 5 == 2 {
+                let keys: Vec<Vec<u8>> = (0..12).map(|_| key((next() % 3_000) as usize)).collect();
+                let mut found = Vec::new();
+                a.getdel_many(
+                    keys.iter().map(|k| (h(k), &k[..])),
+                    || ms,
+                    &g,
+                    |e| found.push(e.map(|e| e.value().to_vec())),
+                );
+                let want: Vec<Option<Vec<u8>>> = keys
+                    .iter()
+                    .map(|k| b.getdel(h(k), k, || ms, &g).0.map(|e| e.value().to_vec()))
+                    .collect();
+                assert_eq!(found, want);
+                taken += found.iter().flatten().count();
+            }
             ms += 100;
         }
         assert!(a.stats.evictions.load(Relaxed) > 1_000);
         assert!(a.stats.expired.load(Relaxed) > 0);
+        assert!(taken > 0, "some GETDELs found their key");
         assert_eq!(
             a.stats.evictions.load(Relaxed),
             b.stats.evictions.load(Relaxed)
@@ -2108,7 +2161,7 @@ mod tests {
         let (e, _) = s.getdel(h(b"a"), b"a", || 1, &g);
         assert!(get(&s, b"a").is_none(), "gone from the index");
         assert_eq!(s.used_bytes(), 0, "and from the budget");
-        assert_eq!(e.unwrap().value(), b"1", "the handle keeps the value");
+        assert_eq!(e.unwrap().value(), b"1", "the pin keeps the value");
         assert!(s.getdel(h(b"a"), b"a", || 1, &g).0.is_none());
         // An expired entry is removed, not handed back.
         set_ttl(&s, 0, 10, 10, 1);

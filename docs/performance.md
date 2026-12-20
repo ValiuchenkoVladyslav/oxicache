@@ -4368,3 +4368,57 @@ a few ns in a set of 130 ns or more: not visible end to end on this VM.
 - Non-x86_64 targets, where `matches` is the scalar loop: `claim` there reads each slot twice
   in a bucket with no empty slot, which is most of them in a cache whose keys are all new. Not
   measured.
+
+## Round 45: GETDEL, and what adding an op costs the others (2026-12-20)
+
+GETDEL (op 9) is DEL that answers with the value it removed. It was built on the paths DEL
+already had: one hold of the shard's mutex per run (`Shard::getdel_many`), prefetched buckets
+and entries (`Cache::getdel_many`), runs of pipelined frames (`writes`) and of batch items. The
+value is not cloned: the entry is retired under the caller's epoch pin, which keeps it alive
+while the answer is written, so the borrow it hands out (`EntryRef::unlinked`) takes no
+reference count, as `get_in` takes none.
+
+### Measured: instructions, not time
+
+Wall-clock A/B runs on this VM (server on one CPU, load on three, server CPU per request)
+swung ±15 % from one run to the next for the same pair of builds, more than the change could
+move. The server runs on io_uring, which valgrind does not support, so the request path was
+measured in process instead: a test (not kept) fed pre-encoded pipelined input to the loop
+of `FramedConn::serve` (`prefetch_ahead`, `split_frame`, `writes`, `dispatch`, unchanged by
+this round apart from what is measured), 64 windows of 16 frames over 20,000 resident keys of
+128 B, 4 shards, and counted its instructions with callgrind: deterministic, so a difference
+of one instruction per frame is real. Release build (fat LTO), 30 passes after 3 of warm-up.
+
+The first version, GETDEL added as one more arm and one more run kind, cost the other ops
+2.5-5.5 instructions a frame (GET +0.4 %, 16-key GET batch +0.7 %). The cause was not GETDEL's
+code but its size: `writes` grew, so a GET called a function that pushed more registers before
+it reached its op test, and `batch`, register allocation changed, spilled three more values an
+item. Fixed by:
+
+- `writes` split into an always-inlined test (an op bitmask and the next frame's op) and an
+  out-of-line body: a frame that starts no run, every GET among them, no longer makes a call.
+- GETDEL's code out of line (`getdel`, `getdel_run`, `batch_other`), so `dispatch` and the
+  loop of `batch` compile as they did before, register for register.
+- `frame_key`'s three compares a bitmask.
+
+| Ir per frame | before GETDEL | after | |
+|---|---|---|---|
+| GET, pipelined | 695.4 | 653.4 | −6.0 % |
+| GET miss, pipelined | 598.9 | 557.0 | −7.0 % |
+| SET, pipelined runs | 1,432.9 | 1,431.7 | level |
+| SET and GET alternating | 1,139.6 | 1,099.5 | −3.5 % |
+| 16 SETs then 16 DELs | 1,451.2 | 1,450.2 | level |
+| BATCH of 16 GETs, per item | 575.5 | 574.0 | level |
+| BATCH of 16 SETs, then of 16 DELs, per item | 1,245.6 | 1,243.2 | level |
+| 16 SETs then 16 GETDELs | | 1,477.5 | |
+| BATCH of 16 SETs, then of 16 GETDELs, per item | | 1,270.7 | |
+
+A GETDEL costs a DEL plus writing the value out: 55 instructions a frame more than a DEL here.
+End to end (two runs of four rounds, 4 s each) the pipelined GET moved −9 % and the mix −8 %
+in server CPU per request, and the rest stayed within the VM's spread.
+
+### What is not covered
+
+- Time. Fewer instructions are not always less time; the end-to-end runs agree in direction
+  where they can tell anything apart.
+- More than one thread, and the HTTP front end (which reaches `dispatch` one request at a time).

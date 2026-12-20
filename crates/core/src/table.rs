@@ -501,6 +501,26 @@ pub struct EntryRef<'g> {
     _guard: PhantomData<&'g Guard>,
 }
 
+impl<'g> EntryRef<'g> {
+    /// A view of `e`, which the caller has just unlinked and retires under
+    /// `guard` before the view is used: the retired handle keeps the entry
+    /// alive until no thread pinned now is, so the view takes no reference
+    /// count.
+    ///
+    /// # Safety
+    /// `e` must be [`retire`]d under `guard` (or kept alive some other way)
+    /// for as long as `guard` lives.
+    #[inline]
+    pub(crate) unsafe fn unlinked(e: &Entry, _guard: &'g Guard) -> Self {
+        Self {
+            // SAFETY: a live entry's pointer; the `ManuallyDrop` view takes
+            // no reference count, and the caller's contract keeps it alive.
+            inner: ManuallyDrop::new(unsafe { Entry::from_raw(e.as_ptr()) }),
+            _guard: PhantomData,
+        }
+    }
+}
+
 impl Deref for EntryRef<'_> {
     type Target = Entry;
     #[inline]

@@ -543,13 +543,86 @@ impl Cache {
     #[inline]
     pub fn getdel(&self, key: &[u8]) -> Option<Entry> {
         let guard = epoch::pin();
+        self.getdel_in(key, &guard).map(|e| Entry::clone(&e))
+    }
+
+    /// [`getdel`](Self::getdel) under the caller's epoch pin. The entry is
+    /// borrowed, not cloned: it was retired under the pin, which keeps it
+    /// alive as long as the borrow, so no refcount is touched.
+    #[inline]
+    pub fn getdel_in<'g>(&self, key: &[u8], guard: &'g epoch::Guard) -> Option<EntryRef<'g>> {
         let (shard, hash) = self.locate(key);
         let mut now = Now::new(self);
-        let (found, retired) = shard.getdel(hash, key, || now.get(), &guard);
+        let (found, retired) = shard.getdel(hash, key, || now.get(), guard);
         let hit = found.is_some();
-        self.counters.dels(&guard, hit as u64, !hit as u64);
-        collect(&guard, retired);
+        self.counters.dels(guard, hit as u64, !hit as u64);
+        collect(guard, retired);
         found
+    }
+
+    /// GETDEL many keys under a single epoch pin, handing each removed
+    /// entry (borrowed, as from [`getdel_in`](Self::getdel_in)) or `None`
+    /// to `f`, in order. Batched as [`del_many`](Self::del_many) is: buckets
+    /// and candidate entries prefetched up front, and each shard's keys
+    /// among [`WRITE_RUN`] in a row taken out in one hold of its mutex.
+    pub fn getdel_many<'a, I, F>(&self, keys: I, mut f: F)
+    where
+        I: IntoIterator<Item = &'a [u8]>,
+        F: FnMut(Option<EntryRef<'_>>),
+    {
+        // The shape of `del_many`, kept apart from it so a DEL hands out
+        // nothing it does not need.
+        let guard = epoch::pin();
+        let mut keys = keys.into_iter().peekable();
+        let (mut total, mut hits) = (0, 0);
+        let mut retired = Retired::default();
+        let mut now = Now::new(self);
+        while keys.peek().is_some() {
+            let mut run: [(Option<&Shard>, u64, &[u8]); WRITE_RUN] = [(None, 0, &[]); WRITE_RUN];
+            let mut n = 0;
+            for k in keys.by_ref().take(WRITE_RUN) {
+                let (shard, hash) = self.locate(k);
+                shard.prefetch(hash, &guard);
+                run[n] = (Some(shard), hash, k);
+                n += 1;
+            }
+            for (shard, hash, _) in &run[..n] {
+                if let Some(shard) = shard {
+                    shard.prefetch_entries(*hash, &guard);
+                }
+            }
+            let mut found: [Option<EntryRef<'_>>; WRITE_RUN] = [const { None }; WRITE_RUN];
+            for i in 0..n {
+                let Some(shard) = run[i].0 else {
+                    continue;
+                };
+                let (mut at, mut m) = ([0u8; WRITE_RUN], 0);
+                for (j, r) in run.iter_mut().enumerate().take(n).skip(i) {
+                    if r.0.is_some_and(|o| std::ptr::eq(o, shard)) {
+                        r.0 = None;
+                        at[m] = j as u8;
+                        m += 1;
+                    }
+                }
+                let mut next = at[..m].iter();
+                retired += shard.getdel_many(
+                    at[..m]
+                        .iter()
+                        .map(|&j| (run[j as usize].1, run[j as usize].2)),
+                    || now.get(),
+                    &guard,
+                    |e| found[usize::from(*next.next().unwrap())] = e,
+                );
+            }
+            for e in &mut found[..n] {
+                let e = e.take();
+                hits += u64::from(e.is_some());
+                f(e);
+            }
+            total += n as u64;
+        }
+        self.counters.dels(&guard, hits, total - hits);
+        collect(&guard, retired);
     }
 
     /// Delete many keys under a single epoch pin, reporting each result to
@@ -1307,8 +1380,20 @@ mod tests {
         c.set_ex(b"t", b"2", 10).unwrap();
         c.advance(10);
         assert!(c.getdel(b"t").is_none(), "expired is not there");
+        // Many at once, across shards, a key taken twice answering once.
+        for i in 0..40u32 {
+            c.set(&i.to_be_bytes(), &(i * 3).to_le_bytes()).unwrap();
+        }
+        let keys: Vec<[u8; 4]> = (0..40u32).chain([7, 99]).map(|i| i.to_be_bytes()).collect();
+        let mut got = Vec::new();
+        c.getdel_many(keys.iter().map(|k| &k[..]), |e| {
+            got.push(e.map(|e| u32::from_le_bytes(e.value().try_into().unwrap())))
+        });
+        let want: Vec<Option<u32>> = (0..40).map(|i| Some(i * 3)).chain([None, None]).collect();
+        assert_eq!(got, want);
+        assert!(c.is_empty());
         let s = c.stats();
-        assert_eq!((s.del_hits, s.del_misses), (1, 3));
+        assert_eq!((s.del_hits, s.del_misses), (41, 5));
         assert_eq!((s.items, s.used_bytes), (0, 0));
     }
 

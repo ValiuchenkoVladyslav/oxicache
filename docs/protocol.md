@@ -127,10 +127,14 @@ land shard by shard, out of item order.
 The envelope is validated as a whole before anything runs: a truncated item, trailing bytes
 after the last one, or a count above `MAX_ITEMS` is `BadRequest` for the entire frame and no
 item is applied. A batch whose replies would exceed the response limit is `TooLarge` as a whole,
-with no partial reply written; its items have still run, so its SETs and DELs took effect.
+with no partial reply written; its items have still run, so its SETs and DELs took effect, and
+the keys its GETDELs took are gone with their values unseen. Keep a batch of GETDELs whose values
+may add up to more than the limit (64 MiB) apart, or send its GETDELs as single frames.
 
 The server serves runs of the same op together (one lookup pass with prefetching for GETs, one
-epoch pin for a run of writes, SET, SETEX and SETXF items mixed). That is an implementation detail,
+epoch pin for a run of writes, SET, SETEX and SETXF items mixed; a run of DELs or of GETDELs takes
+each shard's lock once). Pipelined frames get the same treatment: a run of SETs, of DELs or of
+GETDELs sent back to back is served as one. That is an implementation detail,
 not a requirement on the client, but it makes a batch of GETs cheaper on the server than the
 same GETs pipelined as individual frames.
 
