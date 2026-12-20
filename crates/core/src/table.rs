@@ -814,14 +814,21 @@ impl Index {
 
     /// A slot of `b` for a new word: an empty one, else the oldest ghost,
     /// which is forgotten. The caller stores into it.
+    ///
+    /// Empty slots are the words that are 0 under [`MATCH`]: tags are never
+    /// zero, so only an empty word has neither a tag nor the ghost bit. One
+    /// [`matches`](Bucket::matches) finds the first empty slot without a
+    /// branch per slot, whose outcome on a random bucket the predictor
+    /// cannot guess.
     fn claim(&self, b: &Bucket) -> Option<usize> {
+        let empty = b.matches(0);
+        if empty != 0 {
+            return Some(empty.trailing_zeros() as usize / 2);
+        }
         let now = self.w.ghost_seq.load(Relaxed);
         let mut oldest: Option<(usize, u64)> = None;
         for (i, s) in b.0.iter().enumerate() {
             let w = s.load(Relaxed);
-            if w == 0 {
-                return Some(i);
-            }
             if w & GHOST != 0 {
                 let age = age_of(w, now);
                 if oldest.is_none_or(|(_, a)| age > a) {
@@ -1158,6 +1165,11 @@ mod tests {
                 expect |= ((b.slot(i).load(Relaxed) & MATCH == want) as u32) << (2 * i);
             }
             assert_eq!(b.matches(want), expect);
+            // `claim` reads the empty slots as the words 0 under `MATCH`.
+            let empty = (0..SLOTS).fold(0, |m, i| {
+                m | ((b.slot(i).load(Relaxed) == 0) as u32) << (2 * i)
+            });
+            assert_eq!(b.matches(0), empty);
         }
     }
 

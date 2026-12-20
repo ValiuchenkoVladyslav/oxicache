@@ -4196,3 +4196,61 @@ have (no traces, no `memcached`), and was not built.
   workers than this one keeps proportionally more idle memory, charged to its budget.
 - The production-trace replays (Meta, Wikimedia, Twitter) were not rerun: they are not on this
   machine. The synthetic hit-ratio runs above use one value size each.
+
+## Round 43: bitmasks where the index still looped over slots (2026-12-20)
+
+The index already compares a bucket's eight slots at once (`Bucket::matches`, four SSE2
+compares to a bitmask) on every lookup. Two places still read the slots one at a time:
+
+| where | proposal | kept |
+|---|---|---|
+| `Index::claim`, the slot an insert takes | find the first empty slot with one `matches(0)` | yes |
+| `Index::find_ptr`, a relocated entry's slot | let `matches` pick the slots with the tag, then compare whole words | no: slower |
+
+An empty slot is a word that is 0 under `MATCH`: tags are never zero, so only an empty word has
+neither tag bits nor the ghost bit, and `matches(0)` gives the empty slots with no new code. The
+ghost scan after it, for a bucket with no empty slot, is the loop as it was.
+
+**Microbenchmark** (not kept): each version called on 2^20 random buckets out of 4,096 (256 KiB,
+L2-resident), filled at random with empty slots, ghosts and live words in proportions across the
+index's range of 7/16 to 7/8 live. Best of 15 passes, three runs, ns per call:
+
+| bucket | `claim` now | with `matches(0)` |
+|---|---|---|
+| 7/16 live, the rest empty | 7.5-9.9 | 3.0-4.1 |
+| 7/16 live, 1/4 ghosts | 13.5-17.9 | 4.3-5.8 |
+| 5/8 live, 1/8 ghosts | 12.3-16.1 | 5.1-6.9 |
+| 7/8 live, 1/16 ghosts | 10.1-13.2 | 11.1-11.6 |
+| 7/8 live, the rest ghosts | 11.7-15.2 | 11.1-11.8 |
+| all ghosts | 13.4-14.0 | 14.0-14.9 |
+
+The scalar loop returns at the first empty slot, a branch per slot that random buckets make
+unpredictable; the mask needs one, and only buckets with no empty slot pay for it before the
+ghost scan (about 1 ns at most). Building the masks without SIMD was close behind (3.5-5.8 ns
+where there was an empty slot), and choosing the oldest ghost without branches made full buckets
+no faster and every bucket slower, so the ghost loop stays.
+
+`find_ptr` with `matches` first: 10.3-11.5 ns against 6.0-7.8 for the plain compare of eight
+words, whether the word was there or not. An exact compare of the whole word is already one
+compare per slot; the mask adds the SSE2 work and a second load of each candidate.
+
+**In process** (not kept): `Cache::set` of keys never seen before, 100 B values, 4 shards, one
+thread, at capacity with about 20k entries (index cache-resident, every set evicts), median of
+three timed passes of 4M sets after two dropped, best of three per process, 13 processes of each
+build alternated, ns per set:
+
+| | min | median | max |
+|---|---|---|---|
+| before | 130.8 | 143.8 | 159.0 |
+| after | 130.3 | 134.7 | 160.6 |
+
+The medians are 9 ns apart and the best runs the same: within this VM's spread, as were runs
+with a growing cache of 4M keys and with a full cache of 1M (DRAM-resident, spread ±15 %). The
+change is kept for the microbenchmark and because it makes `claim` shorter; set by set, no
+measured path got slower.
+
+### What is not covered
+
+- The server end to end, and more than one thread.
+- Non-x86_64 targets, where `matches` is the scalar loop: `claim` there compares each slot
+  twice in the rare bucket with no empty slot.
