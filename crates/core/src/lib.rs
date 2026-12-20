@@ -168,6 +168,27 @@ impl Ttl {
     }
 }
 
+/// What [`Cache::getdel_many_while`]'s `decide` answers for a key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// Remove it and answer its value (or that it is absent).
+    Take,
+    /// Leave its live entry where it is, answered [`Taken::Kept`].
+    Keep,
+    /// Leave it and every key after it untouched and unanswered.
+    Stop,
+}
+
+/// What [`Cache::getdel_many_while`] did with a key it answered.
+pub enum Taken<'g> {
+    /// Absent or expired (an expired entry is removed).
+    Missing,
+    /// Live and kept, as `decide` asked: the length of its value.
+    Kept(usize),
+    /// Removed: its value, alive as long as the epoch pin.
+    Value(EntryRef<'g>),
+}
+
 impl From<u64> for Ttl {
     #[inline(always)]
     fn from(ms: u64) -> Self {
@@ -413,7 +434,14 @@ impl Cache {
         // Not `set_many` of one: its scratch is a heap allocation per write.
         let guard = epoch::pin();
         let mut now = Now::new(self);
-        let (shard, entry) = self.prepare(key, value, ttl.into(), &mut now, &guard)?;
+        let (shard, entry) = self.prepare(
+            key,
+            value,
+            ttl.into(),
+            self.per_shard.load(Relaxed),
+            &mut now,
+            &guard,
+        )?;
         let retired = shard.store(entry, || now.get(), &guard);
         collect(&guard, retired);
         Ok(())
@@ -466,8 +494,12 @@ impl Cache {
         T: Into<Ttl>,
     {
         let entries = entries.into_iter();
+        // One reading for the whole call: checked against it up front and
+        // stored against it run by run, so a `rebalance` that shrinks the
+        // shards meanwhile cannot fail a run after earlier ones landed.
+        let capacity = self.per_shard.load(Relaxed);
         for (k, v, _) in entries.clone() {
-            shard::check_fits(k, v.len(), self.per_shard.load(Relaxed))?;
+            shard::check_fits(k, v.len(), capacity)?;
         }
         let mut entries = entries.peekable();
         let guard = epoch::pin();
@@ -478,7 +510,7 @@ impl Cache {
             let (mut n, mut ttl) = (0, false);
             for (k, v, t) in entries.by_ref().take(WRITE_RUN) {
                 let t = t.into();
-                run[n] = Some(self.prepare(k, v, t, &mut now, &guard)?);
+                run[n] = Some(self.prepare(k, v, t, capacity, &mut now, &guard)?);
                 ttl |= t.is_some();
                 n += 1;
             }
@@ -509,10 +541,11 @@ impl Cache {
         key: &[u8],
         value: &[u8],
         ttl: Ttl,
+        capacity: usize,
         now: &mut Now<'_>,
         guard: &epoch::Guard,
     ) -> std::result::Result<(&Shard, Entry), TooLarge> {
-        shard::check_fits(key, value.len(), self.per_shard.load(Relaxed))?;
+        shard::check_fits(key, value.len(), capacity)?;
         let (shard, hash) = self.locate(key);
         shard.prefetch(hash, guard);
         let deadline = match ttl.as_ms() {
@@ -623,6 +656,81 @@ impl Cache {
         }
         self.counters.dels(&guard, hits, total - hits);
         collect(&guard, retired);
+    }
+
+    /// [`getdel_many`](Self::getdel_many) in the keys' order, asking
+    /// `decide` about each key before it is removed: given the length of
+    /// its live value (`None` for a key absent or expired), [`Verdict::Take`]
+    /// removes it, [`Verdict::Keep`] leaves it in place, and
+    /// [`Verdict::Stop`] ends the call before it. `f` hears of every key
+    /// answered, in order; returns how many were.
+    ///
+    /// Keys are taken [`WRITE_RUN`] at a time and prefetched as for
+    /// `getdel_many`, but a shard's mutex is held only for keys next to one
+    /// another: `decide` sees the keys strictly in order, so it can keep a
+    /// running budget of what the answers will take.
+    pub fn getdel_many_while<'a, I, D, F>(&self, keys: I, mut decide: D, mut f: F) -> usize
+    where
+        I: IntoIterator<Item = &'a [u8]>,
+        D: FnMut(Option<usize>) -> Verdict,
+        F: FnMut(Taken<'_>),
+    {
+        let guard = epoch::pin();
+        let mut keys = keys.into_iter().peekable();
+        let (mut answered, mut hits, mut misses) = (0, 0, 0);
+        let mut retired = Retired::default();
+        let mut now = Now::new(self);
+        while keys.peek().is_some() {
+            let first = &self.shards[0];
+            let mut run: [(&Shard, u64, &[u8]); WRITE_RUN] = [(first, 0, &[]); WRITE_RUN];
+            let mut n = 0;
+            for k in keys.by_ref().take(WRITE_RUN) {
+                let (shard, hash) = self.locate(k);
+                shard.prefetch(hash, &guard);
+                run[n] = (shard, hash, k);
+                n += 1;
+            }
+            for (shard, hash, _) in &run[..n] {
+                shard.prefetch_entries(*hash, &guard);
+            }
+            let mut found: [Option<Taken<'_>>; WRITE_RUN] = [const { None }; WRITE_RUN];
+            let (mut got, mut stop, mut i) = (0, false, 0);
+            while i < n && !stop {
+                let shard = run[i].0;
+                let mut j = i + 1;
+                while j < n && std::ptr::eq(run[j].0, shard) {
+                    j += 1;
+                }
+                let (r, stopped) = shard.getdel_while(
+                    run[i..j].iter().map(|&(_, h, k)| (h, k)),
+                    || now.get(),
+                    &guard,
+                    &mut decide,
+                    |t| {
+                        found[got] = Some(t);
+                        got += 1;
+                    },
+                );
+                retired += r;
+                stop = stopped;
+                i = j;
+            }
+            for t in found[..got].iter_mut().filter_map(Option::take) {
+                match t {
+                    Taken::Value(_) => hits += 1,
+                    Taken::Missing => misses += 1,
+                    Taken::Kept(_) => {}
+                }
+                f(t);
+            }
+            answered += got;
+            if stop {
+                break;
+            }
+        }
+        self.counters.dels(&guard, hits, misses);
+        collect(&guard, retired);
+        answered
     }
 
     /// Delete many keys under a single epoch pin, reporting each result to
@@ -1489,6 +1597,58 @@ mod tests {
     /// writes are made in the order given, so the last write of a key wins
     /// wherever it falls, and each DEL answers as it would alone (a key
     /// deleted twice is found once), in order.
+    #[test]
+    fn getdel_while_decides_in_order() {
+        let c = Cache::for_tests(1 << 20, 4);
+        let keys: Vec<[u8; 4]> = (0..70u32).map(|i| i.to_be_bytes()).collect();
+        for (i, k) in keys.iter().enumerate() {
+            c.set(k, &vec![b'v'; i + 1]).unwrap();
+        }
+        c.set_ex(b"old", b"x", 10).unwrap();
+        c.advance(10);
+        // Keep odd lengths, stop at key 60: the lengths decide sees are in
+        // key order whatever shards the keys fall in.
+        let mut asked = Vec::new();
+        let mut got = Vec::new();
+        let order: Vec<&[u8]> = [&b"old"[..], b"none"]
+            .into_iter()
+            .chain(keys.iter().map(|k| &k[..]))
+            .collect();
+        let n = c.getdel_many_while(
+            order.iter().copied(),
+            |len| {
+                asked.push(len);
+                match len {
+                    Some(61) => Verdict::Stop,
+                    Some(l) if l % 2 == 1 => Verdict::Keep,
+                    _ => Verdict::Take,
+                }
+            },
+            |t| {
+                got.push(match t {
+                    Taken::Missing => None,
+                    Taken::Kept(l) => Some(Err(l)),
+                    Taken::Value(e) => Some(Ok(e.value().len())),
+                })
+            },
+        );
+        assert_eq!(n, 62);
+        let want_asked: Vec<Option<usize>> =
+            [None, None].into_iter().chain((1..=61).map(Some)).collect();
+        assert_eq!(asked, want_asked);
+        let want: Vec<_> = [None, None]
+            .into_iter()
+            .chain((1..=60).map(|l| Some(if l % 2 == 1 { Err(l) } else { Ok(l) })))
+            .collect();
+        assert_eq!(got, want);
+        for (i, k) in keys.iter().enumerate() {
+            let l = i + 1;
+            assert_eq!(c.get(k).is_some(), l % 2 == 1 || l > 60, "key {i}");
+        }
+        let s = c.stats();
+        assert_eq!((s.del_hits, s.del_misses), (30, 2));
+    }
+
     #[test]
     fn batches_grouped_by_shard_keep_order() {
         let c = Cache::for_tests(1 << 20, 4);

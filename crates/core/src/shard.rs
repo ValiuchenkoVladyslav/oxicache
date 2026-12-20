@@ -56,7 +56,7 @@ use parking_lot::Mutex;
 
 use super::counters::add_unshared;
 use super::table::{EntryRef, Index, Inserted, Writer, retire};
-use super::{Ttl, early, large, slab};
+use super::{Taken, Ttl, Verdict, early, large, slab};
 
 /// Where RECENT's target starts, as a share of the shard's bytes. ARC
 /// starts at none; from the middle the target reaches either extreme in
@@ -1767,6 +1767,69 @@ impl Shard {
     /// [`del`](Self::del) of each `(hash, key)` in turn, in one hold of the
     /// mutex, handing each one's answer to `found` as it is known. Keep
     /// runs short, as for [`store_many`](Self::store_many).
+    /// [`getdel_many`](Self::getdel_many), in order, asking `decide` about
+    /// each key first (the length of its live value, or `None` for one
+    /// absent or expired): [`Verdict::Take`] removes it, [`Verdict::Keep`]
+    /// leaves a live entry where it is, and [`Verdict::Stop`] leaves this
+    /// key and those after it untouched and unanswered. `found` hears of
+    /// each key answered, in order. Returns what was retired, and whether
+    /// it stopped.
+    pub fn getdel_while<'k, 'g>(
+        &self,
+        keys: impl IntoIterator<Item = (u64, &'k [u8])>,
+        mut now: impl FnMut() -> u64,
+        guard: &'g Guard,
+        decide: &mut impl FnMut(Option<usize>) -> Verdict,
+        mut found: impl FnMut(Taken<'g>),
+    ) -> (Retired, bool) {
+        let mut q = self.q.lock();
+        let (mut removed, mut stopped) = (false, false);
+        for (hash, key) in keys {
+            let (mut verdict, mut live) = (Verdict::Take, None);
+            let r = self.index.remove_if(&mut q.w, hash, key, guard, |e| {
+                if !e.expired_by(&mut now) {
+                    live = Some(e.value().len());
+                }
+                verdict = decide(live);
+                // An expired entry is reclaimed unless this is a stop.
+                verdict == Verdict::Take || (live.is_none() && verdict == Verdict::Keep)
+            });
+            let taken = match r {
+                None => match decide(None) {
+                    Verdict::Stop => {
+                        stopped = true;
+                        break;
+                    }
+                    _ => Taken::Missing,
+                },
+                Some(None) if verdict == Verdict::Stop => {
+                    stopped = true;
+                    break;
+                }
+                Some(None) => Taken::Kept(live.unwrap_or(0)),
+                Some(Some(e)) => {
+                    removed = true;
+                    let t = match live {
+                        // SAFETY: retired below under `guard`, which keeps
+                        // the entry alive as long as the reference.
+                        Some(_) => Taken::Value(unsafe { EntryRef::unlinked(&e, guard) }),
+                        None => {
+                            q.expired += 1;
+                            Taken::Missing
+                        }
+                    };
+                    q.mark_dead(e, guard);
+                    t
+                }
+            };
+            found(taken);
+        }
+        if removed {
+            q.maybe_compact();
+        }
+        (self.take(&mut q), stopped)
+    }
+
     pub fn del_many<'k>(
         &self,
         keys: impl IntoIterator<Item = (u64, &'k [u8])>,
