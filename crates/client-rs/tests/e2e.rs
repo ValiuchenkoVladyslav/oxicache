@@ -846,6 +846,42 @@ async fn set_ex_expires() {
     assert_eq!(out.get(p).unwrap().as_deref(), Some("y"));
 }
 
+/// A value written with early refresh reads back far from its deadline,
+/// is now and then missing near it while it is still stored, and is gone
+/// after; a zero window is a plain TTL. Alone and in a batch.
+#[tokio::test]
+async fn set_ex_early_misses_some_reads_near_the_deadline() {
+    let (_server, client) = start().await;
+    let hour = Duration::from_secs(3600);
+    client
+        .set_ex_early("far", 1u8, hour, Duration::from_millis(10))
+        .await
+        .unwrap();
+    // Every read is within a window of the deadline: most miss.
+    client
+        .set_ex_early("near", 2u8, hour / 1000, hour)
+        .await
+        .unwrap();
+    client
+        .set_ex_early("none", 3u8, hour, Duration::ZERO)
+        .await
+        .unwrap();
+    let mut b = Batch::new();
+    let s = b.set_ex_early("b", 4u8, hour / 1000, hour).unwrap();
+    client.batch(b).await.unwrap().get(s).unwrap();
+    let (mut far, mut near, mut none, mut batched) = (0, 0, 0, 0);
+    for _ in 0..50 {
+        far += client.get::<u8>("far").await.unwrap().is_some() as u32;
+        near += client.get::<u8>("near").await.unwrap().is_some() as u32;
+        none += client.get::<u8>("none").await.unwrap().is_some() as u32;
+        let mut b = Batch::new();
+        let g = b.get::<u8>("b");
+        batched += client.batch(b).await.unwrap().get(g).unwrap().is_some() as u32;
+    }
+    assert_eq!((far, none), (50, 50));
+    assert!(near < 25 && batched < 25, "{near} and {batched} hits of 50");
+}
+
 /// A request the server would refuse (closing the connection under every
 /// other call on it) is refused before it is sent.
 #[tokio::test]

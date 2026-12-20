@@ -77,6 +77,14 @@ describe("http transport e2e", () => {
     expect(await c.get("http:ttl2")).toBeNull();
   });
 
+  test("a ttl with a window goes out as POST /setxf", async () => {
+    const c = await Client.connect(http({ url: server.url, token: "any" }));
+    await c.set("http:xf", 1, 3_600_000, 10);
+    await c.batch([op.set("http:xf2", 2, 3_600_000, 10)]);
+    expect(await c.get<number>("http:xf")).toBe(1);
+    expect(await c.get<number>("http:xf2")).toBe(2);
+  });
+
   test("ping round-trips as POST /ping", async () => {
     const transport = http({ url: server.url, token: "any" });
     const c = await Client.connect(transport);

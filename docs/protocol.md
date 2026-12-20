@@ -1,6 +1,6 @@
 # The oxicache wire protocol
 
-Everything a third client needs: the frame format, the seven ops, the batch envelope, the
+Everything a third client needs: the frame format, the eight ops, the batch envelope, the
 connection lifecycle, the HTTP mapping, and the two conventions the shipped clients share on
 top of it (MessagePack values, the cluster ring).
 
@@ -35,6 +35,7 @@ shipped clients treat as a fatal protocol error.
 | 5 | PING | ignored | `Ok`, empty |
 | 6 | BATCH | `u32 count, count × (u8 op, u32 len, body)` | `Ok, u32 count, count × (u8 status, u32 len, body)` |
 | 7 | SETEX | `u64 ttl_ms, u32 klen, key, value` | `Ok`, empty \| `TooLarge` |
+| 8 | SETXF | `u64 ttl_ms, u32 early_ms, u32 klen, key, value` | `Ok`, empty \| `TooLarge` |
 
 An unknown op byte is `UnknownOp`, and the connection stays open.
 
@@ -53,6 +54,29 @@ without rewriting the value.
 Deadlines use the server's monotonic clock, so changing the system time expires nothing, and
 they are honoured to within one kernel tick (1–4 ms on common kernels). An expired entry goes before any live one is evicted; until it is reclaimed
 it still counts in the byte and item gauges (see Metrics).
+
+### Early refresh
+
+`SETXF` is `SETEX` with probabilistic early refresh (XFetch: Vattani, Chierichetti and
+Lowenstein, "Optimal Probabilistic Cache Stampede Prevention", VLDB 2015). Its body is a SETEX
+body with a `u32` window of `early_ms` milliseconds between the TTL and the key's length. The
+window stands for XFetch's δ·β: about how long the value takes to recompute.
+
+A GET (alone, in a batch or over HTTP) that finds such an entry `r` milliseconds before its
+deadline answers `NotFound` with probability `exp(-r / early_ms)`, each GET drawing for itself.
+The entry stays: the other readers still get it, and the reader that got `NotFound` is expected
+to recompute the value and write it back, which replaces the entry as any write does. A key is
+so refreshed a little before it expires, at a random time, and the readers of a hot key do not
+all miss together when it would have. Within about 37 windows of the deadline a GET can draw
+`NotFound`; further out, it never does.
+
+The server keeps the window to within an eighth below what was asked for, and at most about
+46.6 days (`15 × 2^28` ms); longer is that. A window of 0 makes `SETXF` exactly `SETEX`, and a
+TTL of 0 makes it exactly `SET`. An early `NotFound` counts as a GET miss in the metrics and
+reclaims nothing; DEL ignores the window. The window costs no memory: it is kept in spare bits
+of the entry's header, which limits keys to 16 MiB less a byte (a longer key is `TooLarge`).
+
+A server that predates `SETXF` answers it `UnknownOp`.
 
 `AUTH` sent by a connection that is already authenticated is a no-op that answers `Ok`. `PING`'s
 body is ignored rather than validated, so a later client can attach something to it.
@@ -76,7 +100,7 @@ desync.
 ## Batches
 
 A `BATCH` body is a count followed by that many nested frames, each one a complete request in
-the same `u8 op, u32 len, body` shape. Only GET, SET, SETEX and DEL are allowed as items — a nested
+the same `u8 op, u32 len, body` shape. Only GET, SET, SETEX, SETXF and DEL are allowed as items — a nested
 AUTH, PING or BATCH is answered `UnknownOp` for that item alone.
 
 The response is a `count`, then one nested response frame per item, in the order the items were
@@ -91,7 +115,7 @@ item is applied. A batch whose replies would exceed the response limit is `TooLa
 with no partial reply written; its items have still run, so its SETs and DELs took effect.
 
 The server serves runs of the same op together (one lookup pass with prefetching for GETs, one
-epoch pin for a run of writes, SET and SETEX items mixed). That is an implementation detail,
+epoch pin for a run of writes, SET, SETEX and SETXF items mixed). That is an implementation detail,
 not a requirement on the client, but it makes a batch of GETs cheaper on the server than the
 same GETs pipelined as individual frames.
 
@@ -145,6 +169,7 @@ request and response bodies are the frame bodies, and the frame status becomes t
 POST /get    body: key                  -> 200, body: value | 404, empty
 POST /set    body: u32 klen, key, value -> 200, empty
 POST /setex  body: u64 ttl_ms, u32 klen, key, value -> 200, empty
+POST /setxf  body: u64 ttl_ms, u32 early_ms, u32 klen, key, value -> 200, empty
 POST /del    body: key                  -> 200, empty (deleted) | 404, empty
 POST /batch  body: items                -> 200, body: replies
 POST /ping                              -> 200, empty

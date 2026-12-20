@@ -161,12 +161,13 @@ class Member {
 
 /**
  * The key a request body is routed by: GET and DEL carry it alone, a SET puts
- * it behind its `u32` length, a SETEX puts that behind its `u64` TTL. Not via
- * `Reader`, so routing allocates nothing.
+ * it behind its `u32` length, a SETEX puts that behind its `u64` TTL, a SETXF
+ * behind a TTL and a `u32` window. Not via `Reader`, so routing allocates
+ * nothing.
  */
 function keyOf(op: number, body: Uint8Array): Uint8Array {
-  if (op !== Op.Set && op !== Op.SetEx) return body;
-  const s = op === Op.SetEx ? U64 : 0;
+  if (op !== Op.Set && op !== Op.SetEx && op !== Op.SetXf) return body;
+  const s = op === Op.SetXf ? U64 + U32 : op === Op.SetEx ? U64 : 0;
   const len = loadU32(body, s);
   return body.subarray(s + U32, s + U32 + len);
 }

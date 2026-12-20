@@ -56,7 +56,7 @@ use parking_lot::Mutex;
 
 use super::counters::add_unshared;
 use super::table::{EntryRef, Index, Inserted, Writer, retire};
-use super::{large, slab};
+use super::{Ttl, early, large, slab};
 
 /// Where RECENT's target starts, as a share of the shard's bytes. ARC
 /// starts at none; from the middle the target reaches either extreme in
@@ -190,6 +190,9 @@ struct Header {
     /// Atomic only so that the compactor may read it from a chunk that is
     /// being reused while it looks (see [`Shard::relocate`]).
     hash: AtomicU64,
+    /// Key length in the low [`KEY_BITS`] bits; above them the code of the
+    /// entry's early refresh window ([`early::code`]), 0 for none. Neither
+    /// ever changes; read through [`Entry::klen`] and [`Entry::early`].
     klen: u32,
     /// [`REFERENCED`] and [`HALF`].
     flags: AtomicU8,
@@ -224,6 +227,11 @@ pub const MAX_DEADLINE: u64 = (1 << 40) - 1;
 /// the slot tells them apart.
 const SLOT_BITS: u32 = 24;
 const SLOT_MASK: u64 = (1 << SLOT_BITS) - 1;
+/// Bits of [`Header::klen`] that hold the key's length; the byte above
+/// holds the early refresh code.
+const KEY_BITS: u32 = 24;
+/// Longest key an entry takes: 16 MiB less a byte.
+pub const MAX_KEY: usize = (1 << KEY_BITS) - 1;
 /// Values at least this long are copied with non-temporal stores: their
 /// destination is a cold, recycled chunk, and streaming past the cache
 /// avoids a read-for-ownership per line (2-3x faster on 1-4 KiB copies).
@@ -293,7 +301,7 @@ impl Drop for Entry {
             return;
         }
         std::sync::atomic::fence(Acquire);
-        let size = HEADER + self.header().klen as usize + self.header().len as usize;
+        let size = HEADER + self.klen() + self.header().len as usize;
         let class = self.header().class.load(Relaxed);
         // SAFETY: last handle; nobody else can observe the allocation. The
         // header has nothing to drop, and its count is zero, as the slab
@@ -306,6 +314,18 @@ impl Drop for Entry {
             }
         }
     }
+}
+
+/// What a reader makes of an entry it found ([`Entry::lapse_by`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Lapse {
+    /// A hit.
+    Live,
+    /// Past its deadline: a miss, and the entry is to be reclaimed.
+    Expired,
+    /// Live, but this read is picked to refresh it early: a miss for this
+    /// reader alone, and the entry stays.
+    Early,
 }
 
 /// [`Header::class`] value of an entry on pages of its own
@@ -326,7 +346,7 @@ pub struct Vacant {
     /// for as the value arrives, not when it is announced: a client that
     /// names a length and sends nothing must not cost that much memory.
     resident: usize,
-    pub(super) ttl_ms: u64,
+    pub(super) ttl: Ttl,
 }
 
 /// Bytes of a [`Vacant`]'s value whose pages are asked for ahead of the
@@ -334,27 +354,26 @@ pub struct Vacant {
 const VACANT_AHEAD: usize = 64 << 10;
 
 impl Vacant {
-    pub(super) fn new(key: &[u8], len: usize, hash: u64, ttl_ms: u64) -> Self {
-        let (entry, resident) = Entry::alloc(key, len, hash, 0, true);
+    pub(super) fn new(key: &[u8], len: usize, hash: u64, ttl: Ttl) -> Self {
+        let (entry, resident) = Entry::alloc(key, len, hash, 0, ttl.early_code(), true);
         Self {
             entry: std::mem::ManuallyDrop::new(entry),
             filled: 0,
             resident,
-            ttl_ms,
+            ttl,
         }
     }
 
     /// The entry's whole size, for one on pages of its own.
     fn size(&self) -> usize {
-        let h = self.entry.header();
-        HEADER + h.klen as usize + h.len as usize
+        HEADER + self.entry.klen() + self.entry.header().len as usize
     }
 
     /// Have the pages of the value's first `upto` bytes resident.
     #[inline]
     fn commit(&mut self, upto: usize) {
         if self.entry.class() == LARGE_CLASS {
-            let before = HEADER + self.entry.header().klen as usize;
+            let before = HEADER + self.entry.klen();
             self.resident = large::commit(
                 self.entry.0.cast(),
                 self.size(),
@@ -457,8 +476,9 @@ impl std::fmt::Debug for Vacant {
 }
 
 /// Whether an entry for `key` and a value of `len` bytes can ever be
-/// resident in a shard of `capacity` bytes. The header holds both lengths
-/// as `u32`, so no shard takes an entry costlier than a 4 GiB value.
+/// resident in a shard of `capacity` bytes. The header holds the value's
+/// length as `u32` and the key's in [`KEY_BITS`], so no shard takes an
+/// entry costlier than a 4 GiB value, nor a key over [`MAX_KEY`] bytes.
 #[inline]
 pub fn check_fits(key: &[u8], len: usize, capacity: usize) -> Result<(), TooLarge> {
     // Not `cost_of` a `u32::MAX` value: that is rounded up to a page, and
@@ -468,14 +488,33 @@ pub fn check_fits(key: &[u8], len: usize, capacity: usize) -> Result<(), TooLarg
     if cost > capacity {
         return Err(TooLarge { cost, capacity });
     }
+    if key.len() > MAX_KEY {
+        // Too long for the header whatever the capacity: as large as the
+        // longest key's entry allows.
+        let capacity = cost_of(MAX_KEY, 0).min(cost - 1);
+        return Err(TooLarge { cost, capacity });
+    }
     Ok(())
 }
 
 impl Entry {
     /// `deadline` is a [`clock`](super::clock) reading up to
     /// [`MAX_DEADLINE`], or 0 for none.
+    #[cfg(test)]
     pub(super) fn new(key: &[u8], value: &[u8], hash: u64, deadline: u64) -> Self {
-        let (e, _) = Self::alloc(key, value.len(), hash, deadline, false);
+        Self::with_early(key, value, hash, deadline, 0)
+    }
+
+    /// [`new`](Self::new), with the [`early::code`] of the entry's early
+    /// refresh window (0 for none; ignored without a deadline).
+    pub(super) fn with_early(
+        key: &[u8],
+        value: &[u8],
+        hash: u64,
+        deadline: u64,
+        early: u8,
+    ) -> Self {
+        let (e, _) = Self::alloc(key, value.len(), hash, deadline, early, false);
         // SAFETY: `alloc` left room for exactly `value.len()` bytes there.
         unsafe { copy_value(e.value_ptr(), value) };
         e
@@ -487,10 +526,18 @@ impl Entry {
     /// With `lazy`, an entry on pages of its own has only the pages of its
     /// header and key resident; the second value returned says how many
     /// bytes that is, for [`large::commit`].
-    fn alloc(key: &[u8], len: usize, hash: u64, deadline: u64, lazy: bool) -> (Self, usize) {
+    fn alloc(
+        key: &[u8],
+        len: usize,
+        hash: u64,
+        deadline: u64,
+        early: u8,
+        lazy: bool,
+    ) -> (Self, usize) {
         debug_assert!(deadline <= MAX_DEADLINE);
+        assert!(key.len() <= MAX_KEY, "key length fits the header");
         let (klen, vlen) = (
-            u32::try_from(key.len()).expect("key length fits u32"),
+            key.len() as u32 | u32::from(early) << KEY_BITS,
             u32::try_from(len).expect("value length fits u32"),
         );
         let size = HEADER + key.len() + len;
@@ -535,18 +582,35 @@ impl Entry {
     /// Where the value's bytes go; only for an entry no one else holds.
     fn value_ptr(&self) -> *mut u8 {
         // SAFETY: the value follows the header and the key.
-        unsafe {
-            self.0
-                .as_ptr()
-                .cast::<u8>()
-                .add(HEADER + self.header().klen as usize)
-        }
+        unsafe { self.0.as_ptr().cast::<u8>().add(HEADER + self.klen()) }
     }
 
     #[inline]
     fn header(&self) -> &Header {
         // SAFETY: valid for the life of any handle.
         unsafe { self.0.as_ref() }
+    }
+
+    /// The key's length.
+    #[inline(always)]
+    fn klen(&self) -> usize {
+        (self.header().klen & MAX_KEY as u32) as usize
+    }
+
+    /// The code of the early refresh window ([`early::code`]), 0 for none.
+    #[inline(always)]
+    fn early_code(&self) -> u8 {
+        (self.header().klen >> KEY_BITS) as u8
+    }
+
+    /// The early refresh window in milliseconds, 0 for none: the window
+    /// asked for, to within an eighth below (see [`Ttl::with_early`](crate::Ttl::with_early)).
+    #[inline]
+    pub fn early(&self) -> u64 {
+        match self.early_code() {
+            0 => 0,
+            c => early::window(c),
+        }
     }
 
     #[inline]
@@ -558,14 +622,15 @@ impl Entry {
     #[inline]
     pub fn key(&self) -> &[u8] {
         // SAFETY: `klen` initialised key bytes follow the header.
-        unsafe { std::slice::from_raw_parts(self.data(), self.header().klen as usize) }
+        unsafe { std::slice::from_raw_parts(self.data(), self.klen()) }
     }
 
     #[inline]
     pub fn value(&self) -> &[u8] {
-        let h = self.header();
         // SAFETY: `len` initialised value bytes follow the key.
-        unsafe { std::slice::from_raw_parts(self.data().add(h.klen as usize), h.len as usize) }
+        unsafe {
+            std::slice::from_raw_parts(self.data().add(self.klen()), self.header().len as usize)
+        }
     }
 
     /// Hint the CPU to fetch only the header line: enough for the queue,
@@ -613,6 +678,27 @@ impl Entry {
         d != 0 && d <= now()
     }
 
+    /// What a reader makes of the entry: [`expired_by`](Self::expired_by),
+    /// and for one with an early refresh window, whether this read is
+    /// picked to refresh it ([`early::refresh`]). The clock is read only
+    /// for an entry with a deadline.
+    #[inline(always)]
+    pub(super) fn lapse_by(&self, now: impl FnOnce() -> u64) -> Lapse {
+        let d = self.deadline();
+        if d == 0 {
+            return Lapse::Live;
+        }
+        let now = now();
+        if d <= now {
+            return Lapse::Expired;
+        }
+        match self.early_code() {
+            0 => Lapse::Live,
+            c if early::refresh(d - now, c) => Lapse::Early,
+            _ => Lapse::Live,
+        }
+    }
+
     #[inline]
     pub fn ptr_eq(a: &Self, b: &Self) -> bool {
         a.0 == b.0
@@ -626,8 +712,10 @@ impl Entry {
 
     #[inline]
     fn cost(&self) -> usize {
-        let h = self.header();
-        charge(HEADER + h.klen as usize + h.len as usize, self.class())
+        charge(
+            HEADER + self.klen() + self.header().len as usize,
+            self.class(),
+        )
     }
 
     #[inline]
@@ -652,7 +740,7 @@ impl Entry {
     fn relocated(&self) -> Self {
         let h = self.header();
         debug_assert_ne!(self.class(), LARGE_CLASS);
-        let size = HEADER + h.klen as usize + h.len as usize;
+        let size = HEADER + self.klen() + h.len as usize;
         let (p, class) = slab::alloc_moved(size);
         let p = p.cast::<Header>();
         // SAFETY: the new chunk holds `size` bytes and is ours alone. The

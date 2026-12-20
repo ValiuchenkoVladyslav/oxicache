@@ -22,8 +22,8 @@ fn feed(reader: &mut FrameReader, mut input: &[u8]) {
 }
 
 fuzz_target!(|data: &[u8]| {
-    for op in [Op::Set as u8, Op::SetEx as u8] {
-        if let Ok((k, v, _)) = any_set_body(op, data) {
+    for op in [Op::Set as u8, Op::SetEx as u8, Op::SetXf as u8] {
+        if let Ok((k, v, ..)) = any_set_body(op, data) {
             assert!(k.len() + v.len() <= data.len());
         }
     }
