@@ -3765,3 +3765,227 @@ of 100 B, six alternated runs, server µs per request:
 | no DELs, 30 % SET | 1.050 (1.006-1.519) | 1.073 (0.885-1.694) |
 
 Only workloads that pipeline DELs gain; the frames walked are the same, so nothing else changes.
+
+## Round 41: three larger items from Valkey and Dragonfly (2026-12-20)
+
+Three of the larger items the Valkey and Dragonfly reports suggested, each measured alone against
+the commit before it, one commit per item kept.
+
+| from | here | kept |
+|---|---|---|
+| Valkey prefetches the keys of many clients' commands before running any (`memory_prefetch.c`) | `prefetch_ahead` warmed one connection's pipeline; a batch of receives was served one lookup at a time | yes |
+| Dragonfly runs a pipeline's consecutive single-shard commands as one hop per shard (`MultiCommandSquasher`) | `set_many`, `del_many` and pipelined SETs and DELs took a shard's mutex per write | yes |
+| Valkey's housekeeping runs under a time budget per event-loop turn | the crawler woke every millisecond while a pass or a resize was under way | yes, 1 ms every 10 ms |
+| Valkey's active expiry scans only keys with a TTL | a crawl pass read every entry header | yes, blocks with nothing due skipped |
+
+The same 4-vCPU VM and method as round 40: the server pinned to CPU 0 (one worker) or CPUs 0-1
+(two) with `taskset`, the load on the rest, server CPU (user + system from `/proc/<pid>/stat`) per
+request, builds alternated, a fresh server per run, keys prefilled. A worker has one shard per CPU
+it may run on, so one worker has one shard and two have two. This round also splits user from
+system time: the first two items change only user-space work, and at unpipelined shapes the
+kernel's 80-85 % of a request moves by more between runs than they can save. The crawler items
+also read the crawler thread's own CPU and the workers' involuntary context switches from
+`/proc/<pid>/task`. The in-process harnesses (round 40's, extended: a batch of one-request
+connections, write batches on several threads, expiry with the real crawler thread) were not kept;
+nor was a debug build that counted completions per batch.
+
+### Lookups warmed across the connections of a completion batch
+
+`prefetch_ahead` overlaps the lookups of one connection's pipeline, and does nothing for an input
+of one frame. With many connections of one request each, every receive of a batch of completions
+carried one lookup, and the worker served them in turn, each waiting out its bucket and entry
+misses alone. Valkey batches the parsed commands of many clients and prefetches their keys before
+running any (`memory_prefetch.c`); Dragonfly squashes a pipeline's commands for the same reason.
+
+First, whether batches are more than one receive at all: a debug build counted the receives with
+data in each `submit_and_wait` batch, 400k keys of 256 B, 10 % SETs, client on the other CPUs.
+
+| shape | receives per batch (share of receives) |
+|---|---|
+| one worker, 256 x 1 | 32-63: 95 %; 16-31: 1 %; 8-15: 4 % |
+| one worker, 64 x 2 | 32-63: 87 %; 16-31: 7 %; 8-15: 5 % |
+| one worker, 16 x 1 | 8-15: 62 %; 4-7: 29 % |
+| two workers, 256 x 1 (each) | 1: 17 %; 2-3: 20 %; 4-7: 33 %; 8-15: 21 %; 16-63: 9 % |
+
+So a busy worker reaps tens of receives per wait. Before serving them, `Worker::warm` now looks at
+each receive whose connection is open, not TLS, and will be served straight from the buffer (no
+partial request kept, nothing held back), and asks its session for its keys (`Session::warm`). A
+framed connection gives the keys of its complete frames if there are one or two; a deeper pipeline
+is `prefetch_ahead`'s. The keys go to `Cache::prefetch` 32 at a time: one call per connection would
+stall on each bucket, since the call reads the buckets it fetched. A hint only; HTTP and TLS
+connections give none.
+
+In process, the server's `dispatch` over a batch of one-request "connections", 1 shard of 4M keys
+of 256 B (1.3 GB, DRAM-resident) unless noted, 10 % SETs, three runs each, ns per request:
+
+| batch | served in turn | warmed first |
+|---|---|---|
+| 40 | 369-408 | **251-262** |
+| 16 | 354-367 | **265-282** |
+| 4 | 358-378 | 251-347 |
+| 2 | 369-387 | 368-398 |
+| 40, 400k keys | 287-377 | **227-293** |
+| 40, 10k keys (in cache) | 109-110 | 105-108 |
+
+Through the server, 4M keys of 256 B (prefilled 8 s, about 97 % hits), 10 % SETs, server on CPU 0
+(or 0-1), the bench on the rest, eight alternated runs, server µs per request, median and range:
+
+| shape | user, before | user, after | user + system, before | after |
+|---|---|---|---|---|
+| 256 x 1 | 0.714 (0.617-0.826) | **0.484** (0.465-0.926) | 4.47 (3.68-5.12) | 4.06 (3.51-6.68) |
+| 64 x 2 | 0.510 (0.401-0.570) | **0.436** (0.365-0.535) | 2.58 (1.90-3.26) | 2.49 (2.27-2.70) |
+| 256 x 1, two workers | 0.857 (0.684-1.137) | **0.780** (0.623-0.828) | 5.23 (4.44-6.00) | 5.37 (4.75-6.66) |
+| 64 x 16 | 0.282 (0.244-0.328) | 0.276 (0.235-0.334) | 0.659 (0.584-0.726) | 0.641 (0.572-0.671) |
+
+The user time the change can reach falls by a third at 256 x 1; the total is the kernel's (80-85 %
+of it at these shapes), whose spread is wider than the gain, so it shows only in user time. Two
+workers gain less: their batches are smaller. A first version took the first two frames of every
+connection, deep pipelines included; its 64 x 16 user time came out at 0.340 against 0.297 (eight
+runs). That may have been noise, but those keys are `prefetch_ahead`'s anyway, warmed again and
+from further away, so connections with more than two frames are now left out.
+
+### One hold of a shard's mutex per run of writes
+
+`Cache::set_many` and `del_many` took a shard's mutex per entry, and pipelined single SETs and DELs
+went to `set_ex` and `del` a frame at a time. Dragonfly groups consecutive single-shard commands of
+a pipeline by shard and runs each group in one hop (`MultiCommandSquasher`). Round 9 dismissed
+grouping because a batch of 16 over 16 shards takes about one lock per shard anyway; that was the
+12-thread machine. The server makes one shard per CPU it may run on, so on this 4-vCPU VM a batch
+meets each shard four times, and one or two workers have one or two shards.
+
+Writes are now taken `WRITE_RUN` = 32 at a time; the entries of a run that fall in one shard are
+stored, or its keys deleted, in one hold of its mutex (`Shard::store_many`, `Shard::del_many`), in
+the order given, and the answers still go out one per item, in order. A shard sees its writes in
+the same order as before, so what is stored, replaced, evicted and expired is unchanged: a test
+drives two shards with the same 600 runs of 20 writes, hits and deletes, one through the run calls
+and one call at a time, and compares their entries, queues, states and counts. The cap keeps a
+hold to 32 entries for the shard's other writers. `FramedConn::serve` serves a run of two or more
+pipelined SETs and SETEXs (a frame that does not parse ends it), or of DELs, the same way; the
+client sent them without waiting for an answer, so it cannot tell the shards apart in time, and a
+GET ends the run.
+
+In process (the round 40 harness), threads writing batches of 16 random keys of 400k, 100 B
+values, no eviction (4 GiB) or evicting (64 MiB), four alternated pairs of processes, ns per write
+per thread (each thread's wall time), median and range:
+
+| threads, shards | 16-SET batch, before | after | 16-DEL batch (+ its SETs), before | after |
+|---|---|---|---|---|
+| 1, 1 | 183 (144-244) | 137 (114-182) | 345 (241-369) | 297 (213-350) |
+| 1, 4 | 168 (140-208) | 162 (115-204) | 305 (223-396) | 296 (266-353) |
+| 2, 2 | 479 (399-878) | **319** (197-346) | 1427 (893-1547) | **919** (706-987) |
+| 2, 4 | 391 (299-605) | **249** (210-284) | 1077 (787-1180) | **708** (478-877) |
+| 4, 4 | 1157 (905-1254) | **527** (443-648) | 2245 (1966-2384) | **1374** (1019-1610) |
+| 4, 16 | 521 (373-590) | 426 (302-600) | 1157 (847-1264) | 1034 (765-1173) |
+| 1, 4, evicting | 232 (158-273) | 245 (162-288) | 290 (226-438) | 286 (236-428) |
+| 4, 4, evicting | 1198 (1148-1539) | **895** (776-960) | 2346 (2096-2815) | **1603** (1494-1876) |
+| 4, 16, evicting | 641 (588-892) | 605 (531-796) | 1205 (1085-1640) | 1160 (1000-1506) |
+
+(The same processes' unchanged `set_ex` loop moved by up to 20 % between them, which is the noise
+on the one-thread rows.) Several writers on few shards gain most: four threads on four shards
+spent most of a write handing the shard's lines between cores, once per entry, and now once per
+run. Sixteen shards gain a little, as round 9 found.
+
+Through the server, 1M keys of 100 B, server on CPU 0 (or 0-1, or 0-3 shared with the bench),
+six alternated runs, server µs per request (a batch of 16 counts as one), median and range:
+
+| shape | user + system, before | after | user, before | after |
+|---|---|---|---|---|
+| batches of 16, 50 % SET, one worker | 3.92 (3.54-4.39) | 3.59 (3.50-4.10) | 3.35 (3.00-3.60) | 2.98 (2.84-3.45) |
+| batches of 16, 50 % SET, two workers | 6.59 (5.92-7.15) | **4.91** (4.17-5.55) | 5.03 (4.48-5.30) | **3.74** (3.28-4.22) |
+| batches of 16, all SET, four workers | 13.4 (11.7-15.1) | **11.4** (10.4-11.8) | 9.38 (8.22-10.44) | **8.18** (7.66-8.69) |
+| 64 x 16 single SETs, one worker | 0.655 (0.539-0.735) | 0.657 (0.534-0.747) | 0.368 (0.314-0.419) | 0.360 (0.300-0.404) |
+| 64 x 16 single SETs, two workers | 1.036 (0.849-1.087) | 1.037 (0.792-1.164) | 0.547 (0.468-0.555) | 0.497 (0.386-0.571) |
+| 64 x 16, 50 % SET, two workers | 0.861 (0.829-0.943) | 0.837 (0.770-0.941) | 0.359 (0.341-0.377) | 0.370 (0.342-0.405) |
+| 64 x 16, 10 % SET, one worker | 0.466 (0.422-0.504) | 0.504 (0.465-0.660) | 0.145 (0.138-0.158) | 0.146 (0.140-0.175) |
+| 64 x 16 single SETs, two workers, 64 MiB (evicting) | 1.258 (1.133-1.369) | 1.292 (1.059-1.391) | 0.779 (0.707-0.802) | 0.754 (0.625-0.801) |
+
+Batches gain with two and four workers. Pipelined single SETs gain a little user time on two
+workers and nothing measurable in total: the bench's random mix makes runs short below 100 % SETs,
+and the kernel's share of a pipelined SET is half its cost. Hit ratio over TCP (`bench/hitratio`,
+whose client sends a chunk's SETs as batches; 2M requests, server on two CPUs) is the same within
+the run-to-run spread, as the order argument says: miss ratio zipf 0.2102 / 0.2103, onehit 0.6136 /
+0.6135, scan 0.5687 / 0.5643, shift 0.2488 / 0.2470.
+
+### The crawler in bursts of 1 ms every 10 ms
+
+While a TTL pass or an index resize was under way, the crawler thread slept 1 ms between steps of
+256 queue slots (or buckets) per shard, so it woke a thousand times a second, on CPUs the workers
+use; with short TTLs that is all the time (a pass waits at least 1 s after the last, and takes
+1.6 s at 400k entries a shard). Round 20 measured a thread waking every millisecond at 7-9 % of a
+single GET. Valkey runs its active expiry and rehashing under a time budget per event-loop turn.
+
+The thread now loops over steps until 1 ms has passed or nothing is left to do, then sleeps 10 ms.
+A step is what it was, so each hold of a shard's mutex is too. The budget was swept with the
+constants read from the environment in one build. In process, 4 shards, the real crawler thread,
+100 B values: 2M entries written with a 2 s TTL and then left alone (time from the deadline until
+90 % / all are gone, and the crawler's CPU), and writers at a fixed rate on 2 s TTLs (entries held
+beyond those the TTL keeps live, and crawler CPU per second):
+
+| budget per 10 ms | burst: 90 % / all gone | burst CPU | 4M keys, 600k writes/s: excess, CPU | 400k keys, 150k/s, one shard: excess, CPU |
+|---|---|---|---|---|
+| a step per 1 ms (before) | 4.88-5.04 / 5.18-5.32 s | 841-971 ms | 80-81 %, 141-146 ms/s | 34.1 %, 42-46 ms/s |
+| 300 µs | 8.66 / 9.56 | 660 | 130 %, 42 | |
+| 500 µs | 7.75 / 8.47 | 821 | 109 %, 71 | 35.6 %, 54 |
+| **1 ms** | 3.27-4.18 / 3.76-4.70 | 631-791 | 66-69 %, 102-105 | 31.1-31.8 %, 58-74 |
+| 2 ms | 2.29 / 2.55 | 691 | 39 %, 182 | |
+
+The old thread spent most of its time waking: at 4M entries it took 40 % more CPU than the 1 ms
+budget and reclaimed less. The 200-500 µs the Valkey report suggested is a lower duty cycle than
+the old thread really had (its 256-slot steps took 25-100 µs, the headers being DRAM misses), so
+it fell behind. 1 ms is kept. On one shard of 400k entries it is a little more prompt and spends a
+little more: its passes end sooner, so more of them fit between the 1 s waits.
+
+Through the server on CPU 0 (the crawler shares it with the worker), 400k keys of 256 B, every
+write with the TTL, 10 % SETs, server µs per request, the crawler's CPU, and the worker's
+involuntary context switches, four alternated runs (median and range):
+
+| shape | µs/request, before | after | crawler ms/s | switches/s |
+|---|---|---|---|---|
+| 2 s TTL, 256 x 1 | 4.68 (4.15-5.09) | **4.39** (4.03-4.53) | 70 → 36 | 305 → 37 |
+| 2 s TTL, 64 x 16 | 0.597 (0.505-0.634) | **0.562** (0.529-0.592) | 38 → 13 | 306 → 56 |
+| 1 h TTL, 64 x 16 | 0.611 (0.500-0.658) | 0.603 (0.566-0.741) | 15 → 1 | 307 → 47 |
+| no TTL, a resize under way: 16 x 1 SETs of new keys | 4.61 (4.40-5.11) | 4.60 (4.45-4.90) | 7 → 7 | 149 → 91 |
+
+(Five more runs a side with the swept build gave the same: 2 s TTL at 256 x 1, 4.96 → 4.38; crawler
+65 → 32 ms/s.) Hit ratios are level, so entries expire as promptly where the bench reads them.
+
+### The TTL crawl skips blocks with nothing due
+
+A pass read the header of every entry in a shard that had ever held a TTL, under the mutex, to
+test its deadline: with one-hour TTLs a pass found nothing, doubled its wait, and had streamed
+every entry through the caches the workers share. Valkey scans only keys that have a TTL. Each
+4096-slot `Fifo` block now keeps a bound on the deadlines of the entries put in it: the least
+`deadline - 1` of every entry pushed into it or filled into one of its holes, `u64::MAX` for none.
+It is never raised as entries leave, so it can only be early, and it is reset when the block is
+recycled or the queue empties; compaction re-pushes the entries it keeps, which recomputes the
+bounds. The crawl passes over a block whose bound is not below the clock without reading it,
+counting it as one slot of its budget (so a hold stays short) and its slots as scanned (so the
+pass's expired share, which sets the next wait, means what it did). 8 bytes per 4096 entries and a
+compare per push.
+
+In process, 4M entries of 100 B over 4 shards with the real crawler thread, two reader threads
+on a fifth of the keys meanwhile, 20 s, three alternated pairs of processes, against the 1 ms
+bursts above:
+
+| entries | crawler ms/s, before | after | reader GET ns, before | after |
+|---|---|---|---|---|
+| all on a 1 h TTL | 10.5-11.0 | **0.5-1.0** | 369-375 | 347-387 |
+| 1 % on a 2 s TTL, spread over every block | 11.5-13.0 | 9.0-9.5 | 348-383 | 376-393 |
+| all on a 2 s TTL | 153-186 | **86-103** | 194-221 | 205-220 |
+
+The first pass of the all-2 s row runs before anything is due, and is skipped. With 1 % of the
+entries short-lived and spread evenly, every block has something due once they expire, and the
+bound stays there: the case Valkey's per-key TTL index handles and this does not. The readers'
+times move within the processes' spread.
+
+Through the server on CPU 0, against the commit before, four alternated runs:
+
+| shape | µs/request, before | after | crawler ms/s |
+|---|---|---|---|
+| 1 h TTL, 4M keys, 64 x 16 | 0.594 (0.563-0.653) | 0.570 (0.520-0.609) | 11.5 → 1 |
+| 1 h TTL, 400k keys, 64 x 16 | 0.573 (0.548-0.578) | 0.577 (0.514-0.605) | 1 → 0.5 |
+| 2 s TTL, 64 x 16 | 0.517 (0.474-0.576) | 0.534 (0.476-0.619) | 15.5 → 12 |
+| 2 s TTL, 256 x 1 | 4.32 (4.05-5.36) | 4.38 (3.65-4.82) | 31.5 → 31 |
+
+The crawler's work on long TTLs mostly goes; the server's CPU per request moves within its spread,
+since after the 1 ms bursts a crawl over 4M entries was already about 1 % of a CPU.
