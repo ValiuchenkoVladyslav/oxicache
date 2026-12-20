@@ -1,5 +1,6 @@
 //! `oxicache-cli`: get, set, del and a load test against an oxicache server,
-//! built on the `oxicache-client` library.
+//! built on the `oxicache-client` library, and its stats from the HTTP
+//! listener's `/metrics`.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -9,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
 use oxicache_client::{Batch, Client, ServerName, Tls};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -46,6 +48,16 @@ enum Cmd {
     Del { keys: Vec<String> },
     /// Run a closed-loop load test.
     Bench(BenchOpts),
+    /// Print the server's counters and gauges, read from `GET /metrics` on
+    /// its HTTP listener (TLS with --tls-ca, like the TCP one).
+    Stats {
+        /// The server's HTTP listener, `host:port` (its `--http-addr`).
+        #[arg(long, env = "OXICACHE_HTTP_ADDR")]
+        http_addr: String,
+        /// Print the Prometheus text as served, comments included.
+        #[arg(long)]
+        raw: bool,
+    },
 }
 
 #[derive(clap::Args)]
@@ -105,6 +117,11 @@ async fn main() -> Result<()> {
     oxicache_wire::io::tune_allocator();
     let args = Args::parse();
     let token = args.token.as_bytes();
+    if let Cmd::Stats { http_addr, raw } = &args.cmd {
+        let text = fetch_metrics(http_addr, args.tls_ca.as_deref(), token).await?;
+        print!("{}", if *raw { text } else { format_metrics(&text) });
+        return Ok(());
+    }
     let (host, _) = args
         .addr
         .rsplit_once(':')
@@ -120,13 +137,7 @@ async fn main() -> Result<()> {
     if addrs.is_empty() {
         return Err(format!("{}: no address", args.addr).into());
     }
-    let tls = match args.tls_ca.as_deref() {
-        Some(ca) => {
-            let name = ServerName::try_from(host.trim_matches(['[', ']']).to_string())?;
-            Some(Tls::trusting(ca, name)?)
-        }
-        None => None,
-    };
+    let tls = tls_for(host, args.tls_ca.as_deref())?;
     let mut last = None;
     let mut connected = None;
     for &a in &addrs {
@@ -215,8 +226,147 @@ async fn main() -> Result<()> {
             drop(client);
             bench(addr, tls, token, opts).await?;
         }
+        Cmd::Stats { .. } => unreachable!("answered before connecting"),
     }
     Ok(())
+}
+
+/// TLS for a server at `host` (from a `host:port`) when `ca` is given.
+fn tls_for(host: &str, ca: Option<&std::path::Path>) -> Result<Option<Tls>> {
+    let Some(ca) = ca else { return Ok(None) };
+    let name = ServerName::try_from(host.trim_matches(['[', ']']).to_string())?;
+    Ok(Some(Tls::trusting(ca, name)?))
+}
+
+/// Largest `/metrics` response read; the real one is a few KiB.
+const MAX_METRICS: usize = 1 << 20;
+
+/// `GET /metrics` from the HTTP listener at `addr`, its body as text.
+async fn fetch_metrics(addr: &str, ca: Option<&std::path::Path>, token: &[u8]) -> Result<String> {
+    let (host, _) = addr
+        .rsplit_once(':')
+        .ok_or("--http-addr must be host:port")?;
+    let tls = tls_for(host, ca)?;
+    // As for TCP: the first address that accepts is the server's.
+    let mut last = None;
+    let mut tcp = None;
+    for a in tokio::net::lookup_host(addr).await? {
+        match tokio::net::TcpStream::connect(a).await {
+            Ok(s) => {
+                tcp = Some(s);
+                break;
+            }
+            Err(e) => last = Some(e),
+        }
+    }
+    let tcp = match (tcp, last) {
+        (Some(s), _) => s,
+        (None, Some(e)) => return Err(format!("{addr}: {e}").into()),
+        (None, None) => return Err(format!("{addr}: no address").into()),
+    };
+    let mut req =
+        format!("GET /metrics HTTP/1.1\r\nhost: {addr}\r\nauthorization: Bearer ").into_bytes();
+    req.extend_from_slice(token);
+    req.extend_from_slice(b"\r\nconnection: close\r\n\r\n");
+    let (status, body) = match tls {
+        Some(tls) => {
+            let conn = tokio_rustls::TlsConnector::from(tls.config)
+                .connect(tls.server_name, tcp)
+                .await?;
+            http_get(conn, &req).await?
+        }
+        None => http_get(tcp, &req).await?,
+    };
+    let body = String::from_utf8(body).map_err(|_| "/metrics: the body is not UTF-8")?;
+    match status {
+        200 => Ok(body),
+        // Every error the server sends carries its reason as the body.
+        _ => Err(format!("/metrics: HTTP {status}: {}", body.trim()).into()),
+    }
+}
+
+/// Send `req` and read one response: its status and `content-length` body
+/// (the server frames every response that way).
+async fn http_get<S: AsyncRead + AsyncWrite + Unpin>(
+    mut s: S,
+    req: &[u8],
+) -> Result<(u16, Vec<u8>)> {
+    s.write_all(req).await?;
+    s.flush().await?;
+    let mut buf = Vec::with_capacity(4 << 10);
+    let mut want: Option<(usize, usize)> = None; // (body start, body length)
+    loop {
+        if let Some((start, len)) = want
+            && buf.len() >= start + len
+        {
+            break;
+        }
+        if buf.len() > MAX_METRICS {
+            return Err("/metrics: response too large".into());
+        }
+        if s.read_buf(&mut buf).await? == 0 {
+            return Err("/metrics: the server closed the connection mid-response".into());
+        }
+        if want.is_none()
+            && let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+        {
+            let head = std::str::from_utf8(&buf[..end]).map_err(|_| "/metrics: bad response")?;
+            let len = head
+                .lines()
+                .skip(1)
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim())
+                })
+                .and_then(|v| v.parse().ok())
+                .ok_or("/metrics: response without a content-length")?;
+            want = Some((end + 4, len));
+        }
+    }
+    let (start, len) = want.expect("set before the loop ends");
+    let status = std::str::from_utf8(&buf[..start])
+        .ok()
+        .and_then(|h| h.split(' ').nth(1)?.parse().ok())
+        .ok_or("/metrics: bad status line")?;
+    buf.truncate(start + len);
+    buf.drain(..start);
+    Ok((status, buf))
+}
+
+/// One `name value` line per sample, without the `oxicache_` prefix,
+/// values aligned; byte gauges also in a readable unit.
+fn format_metrics(text: &str) -> String {
+    let samples: Vec<(&str, &str)> = text
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| l.rsplit_once(' '))
+        .map(|(n, v)| (n.strip_prefix("oxicache_").unwrap_or(n), v))
+        .collect();
+    let width = samples.iter().map(|(n, _)| n.len()).max().unwrap_or(0);
+    let mut out = String::new();
+    for (name, value) in samples {
+        let human = match value.parse::<u64>() {
+            Ok(b)
+                if (name.ends_with("_bytes") || name.ends_with("_bytes_total")) && b >= 1 << 10 =>
+            {
+                format!(" ({})", bytes(b))
+            }
+            _ => String::new(),
+        };
+        out.push_str(&format!("{name:<width$}  {value}{human}\n"));
+    }
+    out
+}
+
+fn bytes(b: u64) -> String {
+    let (div, unit) = match b {
+        _ if b >= 1 << 30 => (1u64 << 30, "GiB"),
+        _ if b >= 1 << 20 => (1 << 20, "MiB"),
+        _ => (1 << 10, "KiB"),
+    };
+    format!("{:.1} {unit}", b as f64 / div as f64)
 }
 
 async fn connect(

@@ -12,6 +12,7 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net"] }
 clap.workspace = true
 serde.workspace = true
 rmpv.workspace = true
+tokio-rustls.workspace = true
 
 [dev-dependencies]
 oxicache-server.workspace = true
