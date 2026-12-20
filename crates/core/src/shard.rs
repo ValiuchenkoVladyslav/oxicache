@@ -1635,15 +1635,15 @@ impl Shard {
                 // Evicted not long ago and wanted again: it starts in
                 // FREQUENT as an entry does that was moved there.
                 if let Some(g) = ghost
-                    && g.age <= ghost_life(len)
+                    && g.age() <= ghost_life(len)
                 {
                     to = FREQUENT;
                     entry.flags().store(HALF, Relaxed);
                     entry.set_stage(0);
-                    if g.note & HIT_ONCE != 0 {
+                    if g.note() & HIT_ONCE != 0 {
                         q.judge(0, 1);
                     }
-                    q.adapt(g.note & FROM_FREQUENT != 0, cost, self.index.ghosts());
+                    q.adapt(g.note() & FROM_FREQUENT != 0, cost, self.index.ghosts());
                 }
                 if let Some(i) = q.witness.iter().position(|w| w.0 == hash) {
                     q.witness_return(i, cost, len);
