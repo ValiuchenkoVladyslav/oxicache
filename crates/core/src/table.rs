@@ -813,25 +813,37 @@ impl Index {
     }
 
     /// A slot of `b` for a new word: an empty one, else the oldest ghost,
-    /// which is forgotten. The caller stores into it.
+    /// which is forgotten. The caller stores into it. Neither search
+    /// branches on what a slot holds, which on the random buckets inserts
+    /// land in the predictor cannot guess.
+    ///
+    /// Empty slots are the words that are 0 under [`MATCH`]: tags are never
+    /// zero, so only an empty word has neither a tag nor the ghost bit. One
+    /// [`matches`](Bucket::matches) finds the first one.
     fn claim(&self, b: &Bucket) -> Option<usize> {
+        let empty = b.matches(0);
+        if empty != 0 {
+            return Some(empty.trailing_zeros() as usize / 2);
+        }
+        // The oldest ghost, first of equals: a running maximum of every
+        // slot's age plus one (a ghost whose age wrapped to 0 still counts),
+        // zeroed for words that are not ghosts, so a bucket with no ghost
+        // ends at 0. Without the `Option` a loop over the ghosts alone
+        // carries, a bucket of ghosts takes half the time.
         let now = self.w.ghost_seq.load(Relaxed);
-        let mut oldest: Option<(usize, u64)> = None;
+        let (mut oldest, mut most) = (0, 0);
         for (i, s) in b.0.iter().enumerate() {
             let w = s.load(Relaxed);
-            if w == 0 {
-                return Some(i);
-            }
-            if w & GHOST != 0 {
-                let age = age_of(w, now);
-                if oldest.is_none_or(|(_, a)| age > a) {
-                    oldest = Some((i, age));
-                }
+            let age = (age_of(w, now) + 1) & (w & GHOST).wrapping_neg();
+            if age > most {
+                (oldest, most) = (i, age);
             }
         }
-        let (i, _) = oldest?;
-        self.forget(b.slot(i).load(Relaxed));
-        Some(i)
+        if most == 0 {
+            return None;
+        }
+        self.forget(b.slot(oldest).load(Relaxed));
+        Some(oldest)
     }
 
     /// Cuckoo placement of a fresh word. In a `published` table, one readers
@@ -1158,6 +1170,50 @@ mod tests {
                 expect |= ((b.slot(i).load(Relaxed) & MATCH == want) as u32) << (2 * i);
             }
             assert_eq!(b.matches(want), expect);
+            // `claim` reads the empty slots as the words 0 under `MATCH`.
+            let empty = (0..SLOTS).fold(0, |m, i| {
+                m | ((b.slot(i).load(Relaxed) == 0) as u32) << (2 * i)
+            });
+            assert_eq!(b.matches(0), empty);
+        }
+    }
+
+    /// `claim` takes the first empty slot, else the oldest ghost (the
+    /// first of equals), else nothing: as a compare per slot does, on
+    /// buckets of empty slots, entries and ghosts of every age, including
+    /// ages that wrap to 0 and the oldest there is.
+    #[test]
+    fn claim_takes_an_empty_slot_else_the_oldest_ghost() {
+        fn reference(b: &Bucket, now: u64) -> Option<usize> {
+            if let Some(i) = (0..SLOTS).find(|&i| b.slot(i).load(Relaxed) == 0) {
+                return Some(i);
+            }
+            let mut oldest: Option<(usize, u64)> = None;
+            for i in 0..SLOTS {
+                let w = b.slot(i).load(Relaxed);
+                if w & GHOST != 0 && oldest.is_none_or(|(_, a)| age_of(w, now) > a) {
+                    oldest = Some((i, age_of(w, now)));
+                }
+            }
+            oldest.map(|o| o.0)
+        }
+        let idx = Index::new();
+        let now = 1000;
+        idx.w.ghost_seq.store(now, Relaxed);
+        let seqs = [now, now - 1, now - 2, now - 500, now.wrapping_sub(SEQ_MASK)];
+        let mut seed = 3;
+        for round in 0..20_000 {
+            let b = Bucket(std::array::from_fn(|_| {
+                seed = next_seed(seed);
+                let r = seed >> 33;
+                // Few empty slots, so most buckets reach the ghost scan.
+                AtomicU64::new(match r % 16 {
+                    0 if round % 2 == 0 => 0,
+                    0..=7 => ghost_word(0x8001, seqs[(r >> 8) % seqs.len()], (r >> 4) as u8 & 3),
+                    _ => word(0x8001, 0x7f00_0000_1000 as *const _),
+                })
+            }));
+            assert_eq!(idx.claim(&b), reference(&b, now));
         }
     }
 
