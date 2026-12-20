@@ -256,8 +256,10 @@ rustup toolchain install nightly --component miri,rust-src
 cargo +nightly miri test -p oxicache-wire --all-features
 MIRIFLAGS=-Zmiri-ignore-leaks cargo +nightly miri test -p oxicache-core --all-features --lib
 # AddressSanitizer (with LeakSanitizer), then ThreadSanitizer
-RUSTFLAGS=-Zsanitizer=address cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu --workspace --all-features
-RUSTFLAGS=-Zsanitizer=thread cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu --workspace --all-features
+# (RUSTDOCFLAGS too, or the doctests stop at an ABI mismatch with the instrumented std)
+export ASAN=-Zsanitizer=address TSAN=-Zsanitizer=thread
+RUSTFLAGS=$ASAN RUSTDOCFLAGS=$ASAN cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu --workspace --all-features --no-fail-fast
+RUSTFLAGS=$TSAN RUSTDOCFLAGS=$TSAN cargo +nightly test -Zbuild-std --target x86_64-unknown-linux-gnu --workspace --all-features --no-fail-fast
 # Fuzzing (cargo install cargo-fuzz): the decoders, and request streams through the TCP dispatcher
 cargo +nightly fuzz run wire_decode
 cargo +nightly fuzz run dispatch
@@ -265,5 +267,8 @@ cargo +nightly fuzz run dispatch
 
 ThreadSanitizer does not model standalone fences, which the epoch collector (`crates/core/src/epoch.rs`)
 and the entry refcount are built on, so it reports frees after an epoch or refcount handoff (and the
-reuse of their slab chunks) as races; Miri checks those against the memory model instead. Tests with
-short real-time TTLs can also fail under its slowdown.
+reuse of their slab chunks) as races; Miri checks those against the memory model instead. A test
+binary that reports any race exits non-zero, and the CLI tests fail on the reports in the binary's
+output. Under either sanitizer, tests with short real-time TTLs can fail from the slowdown, and the
+core tests that read the process's resident memory (`rebalance_*`, `held_entries_*`) can fail
+when the whole suite runs at once; run alone, the `rebalance_*` ones pass under ASan.

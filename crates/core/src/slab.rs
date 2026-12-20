@@ -1914,7 +1914,14 @@ mod tests {
             kept.keep(p, c, limit);
         }
         assert_eq!(kept.chunks.len(), 4);
-        let newest = held[3];
+        // The newest of the size is taken first. (`take` may have carved one
+        // a little longer, by absorbing a close extent whole, if other tests
+        // left one in the pool: the shortest longer one, newest first, then.)
+        let newest = *held
+            .iter()
+            .rev()
+            .find(|&&(_, c)| c == class)
+            .unwrap_or_else(|| held.iter().rev().min_by_key(|&&(_, c)| c).unwrap());
         assert_eq!(kept.take(class, limit), newest, "the newest is taken first");
         kept.keep(newest.0, newest.1, limit);
 
