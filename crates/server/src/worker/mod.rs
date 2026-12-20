@@ -70,7 +70,7 @@ mod session;
 
 use accept::Listening;
 use session::Io;
-pub(crate) use session::{Next, Session};
+pub(crate) use session::{Next, Session, Warm};
 
 /// Provided buffers per worker, and their size: a receive takes one buffer
 /// and fills it with as much as the socket holds, up to its size. Only
@@ -529,6 +529,11 @@ impl Slab {
         self.free.push(idx);
     }
 
+    /// The connection in slot `idx`, if it is not taken out.
+    fn peek(&self, idx: u32) -> Option<&Conn> {
+        self.slots.get(idx as usize)?.1.as_deref()
+    }
+
     fn get_mut(&mut self, idx: u32, generation: u32) -> Option<&mut Conn> {
         match self.slots.get_mut(idx as usize)? {
             (g, Some(c)) if *g == generation => Some(c),
@@ -617,6 +622,9 @@ impl Worker {
             self.now = Instant::now();
             self.ring.completions(&mut cqes);
             let guard = epoch::pin();
+            if cqes.len() > 1 {
+                self.warm(&cqes, &guard);
+            }
             for c in cqes.drain(..) {
                 self.complete(c, &guard);
             }
@@ -637,6 +645,37 @@ impl Worker {
         if let Err(e) = self.bufs.unregister(&self.ring) {
             debug!(error = %e, "unregistering the buffer ring");
         }
+    }
+
+    /// Warm the cache lookups of the requests this batch's receives
+    /// carry, across connections, before any is served: with many
+    /// connections of one request each, every connection's input holds one
+    /// lookup, and serving them in turn would wait out each one's misses
+    /// alone (see [`Session::warm`]). Only input the session will be handed
+    /// straight from the buffer is looked at.
+    fn warm(&self, cqes: &[cqueue::Entry], guard: &Guard) {
+        let mut warm = Warm::new(guard);
+        for c in cqes {
+            let n = c.result();
+            if c.user_data() & 0xff != RECV || n <= 0 {
+                continue;
+            }
+            let Some(bid) = cqueue::buffer_select(c.flags()) else {
+                continue;
+            };
+            let Some(conn) = self.conns.peek((c.user_data() >> 8) as u32) else {
+                continue;
+            };
+            if conn.state != State::Open || conn.tls.is_some() || !conn.io.serves_in_place() {
+                continue;
+            }
+            // SAFETY: the kernel wrote `n` bytes to buffer `bid`, which
+            // stays ours until `on_recv` recycles it, after this pass; the
+            // slices `warm` keeps are dropped at its end.
+            let data = unsafe { &*self.bufs.peek(bid, n as usize) };
+            conn.io.session.warm(data, &mut warm);
+        }
+        warm.flush();
     }
 
     fn arm_wake(&mut self) {

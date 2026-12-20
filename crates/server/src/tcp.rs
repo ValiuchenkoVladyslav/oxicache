@@ -24,7 +24,7 @@ use tracing::{debug, info, warn};
 
 use crate::error::{Error, Result};
 use crate::metrics::Metrics;
-use crate::worker::{FrontId, NewConn, Next, Session, Waker, Workers};
+use crate::worker::{FrontId, NewConn, Next, Session, Waker, Warm, Workers};
 use oxicache_core::{Cache, Entry, TooLarge, Vacant};
 
 /// Largest request body accepted from an authenticated peer.
@@ -702,6 +702,32 @@ impl Session for FramedConn {
         (used, next)
     }
 
+    /// The keys of the complete frames, if there are no more than
+    /// [`WARM_FRAMES`]: a deeper pipeline is [`prefetch_ahead`]'s.
+    fn warm<'a>(&'a self, input: &'a [u8], warm: &mut Warm<'a>) {
+        if !self.authed {
+            return;
+        }
+        let mut keys: [&[u8]; WARM_FRAMES] = [&[]; WARM_FRAMES];
+        let (mut at, mut n) = (0, 0);
+        for i in 0..=WARM_FRAMES {
+            let Ok(Some((op, body))) = split_frame(&input[at..], self.max_frame) else {
+                break;
+            };
+            if i == WARM_FRAMES {
+                return;
+            }
+            at += HEADER_LEN + body.len();
+            if let Some(k) = frame_key(op, body) {
+                keys[n] = k;
+                n += 1;
+            }
+        }
+        for k in &keys[..n] {
+            warm.key(&self.slot.cache, k);
+        }
+    }
+
     fn need(&self, input: &[u8]) -> Option<usize> {
         Some(match input.first_chunk() {
             Some(h) => HEADER_LEN.saturating_add(wire::decode_header(h).1),
@@ -791,12 +817,7 @@ fn prefetch_ahead(input: &[u8], max_frame: usize, cache: &Cache, guard: &Guard) 
         };
         at += HEADER_LEN + body.len();
         frames += 1;
-        if op == Op::Get as u8 || op == Op::Del as u8 {
-            keys[n] = body;
-            n += 1;
-        } else if (op == Op::Set as u8 || op == Op::SetEx as u8)
-            && let Ok((k, _, _)) = wire::any_set_body(op, body)
-        {
+        if let Some(k) = frame_key(op, body) {
             keys[n] = k;
             n += 1;
         }
@@ -805,6 +826,23 @@ fn prefetch_ahead(input: &[u8], max_frame: usize, cache: &Cache, guard: &Guard) 
         cache.prefetch(&keys[..n], guard);
     }
     at
+}
+
+/// The most frames a connection's input may hold for [`Session::warm`] to
+/// take their keys: a shallow pipeline, whose look-ahead overlaps little.
+/// A deeper one warms its own.
+const WARM_FRAMES: usize = 2;
+
+/// The key a GET, DEL, SET or SETEX frame looks up.
+#[inline]
+fn frame_key(op: u8, body: &[u8]) -> Option<&[u8]> {
+    if op == Op::Get as u8 || op == Op::Del as u8 {
+        Some(body)
+    } else if op == Op::Set as u8 || op == Op::SetEx as u8 {
+        wire::any_set_body(op, body).ok().map(|(k, _, _)| k)
+    } else {
+        None
+    }
 }
 
 /// Constant-time byte comparison (`subtle`), so a wrong token's reply time

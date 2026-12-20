@@ -434,6 +434,13 @@ impl BufRing {
         self.get(bid, len)
     }
 
+    /// The `len` bytes a completion says the kernel put in buffer `bid`,
+    /// read before [`take`](Self::take) is called for it: the caller must
+    /// not hold the slice past that buffer's [`recycle`](Self::recycle).
+    pub fn peek(&self, bid: u16, len: usize) -> *const [u8] {
+        self.get(bid, len)
+    }
+
     fn get(&self, bid: u16, len: usize) -> *const [u8] {
         assert!(bid <= self.mask && len <= self.size);
         // SAFETY: in bounds of the mapping, checked above.

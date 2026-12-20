@@ -11,8 +11,8 @@ use std::io::Write;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use oxicache_core::Vacant;
 use oxicache_core::epoch::Guard;
+use oxicache_core::{Cache, PREFETCH_MAX, Vacant};
 use oxicache_wire::io::{FrameWriter, INLINE_BODY};
 
 #[cfg(test)]
@@ -41,6 +41,13 @@ pub(crate) trait Session: Send {
     /// the cache takes per request become counter bumps, and a GET borrows
     /// its entry under it.
     fn serve(&mut self, input: &[u8], out: &mut FrameWriter, guard: &Guard) -> (usize, Next);
+
+    /// Name to `warm` the cache lookups of the first requests in `input`,
+    /// which [`serve`](Self::serve) is about to be given. The worker asks
+    /// every connection of a batch of receives before serving any, so the
+    /// memory misses of different connections' requests overlap. A hint
+    /// only: nothing may depend on it.
+    fn warm<'a>(&'a self, _input: &'a [u8], _warm: &mut Warm<'a>) {}
 
     /// The total length of the request `input` starts with, if the part
     /// that arrived tells; lets the worker copy only that much of a new
@@ -85,6 +92,50 @@ pub(crate) trait Session: Send {
     }
 }
 
+/// The keys a batch of receives will look up, gathered across connections
+/// (see [`Session::warm`]) and handed to [`Cache::prefetch`]
+/// [`PREFETCH_MAX`] at a time: one call per connection would wait out each
+/// key's bucket miss alone, since the call reads the buckets it fetched.
+pub(crate) struct Warm<'a> {
+    cache: Option<&'a Cache>,
+    keys: [&'a [u8]; PREFETCH_MAX],
+    n: usize,
+    guard: &'a Guard,
+}
+
+impl<'a> Warm<'a> {
+    pub(super) fn new(guard: &'a Guard) -> Self {
+        Self {
+            cache: None,
+            keys: [&[]; PREFETCH_MAX],
+            n: 0,
+            guard,
+        }
+    }
+
+    /// `key` will be looked up in `cache`.
+    #[inline]
+    pub(crate) fn key(&mut self, cache: &'a Cache, key: &'a [u8]) {
+        if self.n == PREFETCH_MAX || !self.cache.is_some_and(|c| std::ptr::eq(c, cache)) {
+            self.flush();
+            self.cache = Some(cache);
+        }
+        self.keys[self.n] = key;
+        self.n += 1;
+    }
+
+    /// Prefetch the keys gathered so far.
+    #[inline]
+    pub(super) fn flush(&mut self) {
+        if let Some(cache) = self.cache
+            && self.n > 0
+        {
+            cache.prefetch(&self.keys[..self.n], self.guard);
+        }
+        self.n = 0;
+    }
+}
+
 /// What a connection's input and answers go through, apart from its
 /// socket: the session, the input it has not consumed, the answers queued.
 pub(super) struct Io {
@@ -117,6 +168,13 @@ impl Io {
             filling: false,
             closing: None,
         }
+    }
+
+    /// Whether input that arrives now is served straight from its buffer,
+    /// from its first byte.
+    #[inline]
+    pub(super) fn serves_in_place(&self) -> bool {
+        self.acc.is_empty() && self.value.is_none() && !self.hold && self.closing.is_none()
     }
 
     /// Serve what `data` completes: straight from `data` while nothing is
