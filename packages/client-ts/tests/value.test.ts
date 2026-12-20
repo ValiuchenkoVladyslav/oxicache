@@ -80,6 +80,60 @@ describe("value codec", () => {
     expect(rt(2 ** 40)).toBe(2 ** 40);
   });
 
+  test("64-bit integers are exact both ways, as rmp-serde writes and reads them", () => {
+    const u64 = (hex: string) =>
+      new Uint8Array([0xcf, ...Buffer.from(hex, "hex")]);
+    const i64 = (hex: string) =>
+      new Uint8Array([0xd3, ...Buffer.from(hex, "hex")]);
+    // What rmp-serde writes for a u64 or i64 past 32 bits: a safe integer
+    // is a number, as every smaller msgpack integer is; anything else a
+    // bigint, never a rounded number.
+    expect(decodeValue(u64("0000000100000000"))).toBe(2 ** 32);
+    expect(decodeValue(u64("001fffffffffffff"))).toBe(2 ** 53 - 1);
+    expect(decodeValue(u64("0020000000000001"))).toBe(2n ** 53n + 1n);
+    expect(decodeValue(u64("ffffffffffffffff"))).toBe(2n ** 64n - 1n);
+    expect(decodeValue(i64("fffffffffffffffe"))).toBe(-2);
+    expect(decodeValue(i64("ffe0000000000001"))).toBe(-(2 ** 53 - 1));
+    expect(decodeValue(i64("ffdfffffffffffff"))).toBe(-(2n ** 53n) - 1n);
+    expect(decodeValue(i64("8000000000000000"))).toBe(-(2n ** 63n));
+    expect(
+      decodeValue(new Uint8Array([0x91, ...u64("8000000000000000")])),
+    ).toEqual([2n ** 63n]);
+    // A bigint a plain number cannot hold goes out as int64/uint64, which
+    // rmp-serde reads as u64/i64 and which comes back as the same bigint.
+    expect([...encodeValue(2n ** 63n - 1n)]).toEqual([
+      ...u64("7fffffffffffffff"),
+    ]);
+    expect([...encodeValue(2n ** 64n - 1n)]).toEqual([
+      ...u64("ffffffffffffffff"),
+    ]);
+    expect([...encodeValue(-(2n ** 63n))]).toEqual([
+      ...i64("8000000000000000"),
+    ]);
+    expect([...encodeValue(2n ** 53n)]).toEqual([...u64("0020000000000000")]);
+    for (const v of [2n ** 53n, 2n ** 64n - 1n, -(2n ** 53n), -(2n ** 63n)]) {
+      expect(rt(v)).toBe(v);
+      expect(rt({ v }).v).toBe(v);
+    }
+    // Safe bigints and those past 64 bits stay on the extension, so that
+    // they too come back as bigints.
+    expect(encodeValue(2n ** 53n - 1n)[1]).toBe(BIGINT_EXT);
+    expect(encodeValue(2n ** 64n)[2]).toBe(BIGINT_EXT);
+    expect(encodeValue(-(2n ** 63n) - 1n)[2]).toBe(BIGINT_EXT);
+  });
+
+  test("an encode re-entered from a getter still writes int64", () => {
+    let inner: Uint8Array = new Uint8Array(0);
+    const v = {
+      get x() {
+        inner = encodeValue(2n ** 60n);
+        return 1;
+      },
+    };
+    expect(rt(v)).toEqual({ x: 1 });
+    expect(inner[0]).toBe(0xcf);
+  });
+
   test("emits standard msgpack", () => {
     expect([...encodeValue({ a: 1 })]).toEqual([0x81, 0xa1, 0x61, 0x01]);
     expect([...encodeValue([1, "b", null])]).toEqual([

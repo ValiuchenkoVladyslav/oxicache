@@ -15,6 +15,7 @@ import {
   MAX_ITEMS,
   Op,
   Status,
+  toBytes,
   ttlMs,
 } from "../src/wire";
 import { must } from "./must";
@@ -22,6 +23,7 @@ import { must } from "./must";
 const NEEDED_100 = /needed 100/;
 const TRAILING_1 = /trailing 1 bytes/;
 const EXCEEDS_16 = /exceeds the client limit of 16/;
+const LONE_SURROGATE = /lone surrogate/;
 
 const le32 = (n: number) => [
   n & 255,
@@ -132,6 +134,25 @@ describe("encode", () => {
     }
   });
 
+  test("a raw window past u32 is capped, not wrapped round to none", () => {
+    // 2^32 would wrap to 0, a SETEX; capped it stays a SETXF.
+    const f = encodeSetFrame("k", new Uint8Array(0), 100, 2 ** 32);
+    expect([...f.subarray(HEADER_LEN + 8, HEADER_LEN + 12)]).toEqual(
+      le32(0xffff_ffff),
+    );
+    const b = encodeBatchFrame([
+      {
+        op: Op.Set,
+        key: "k",
+        value: new Uint8Array(0),
+        ttl: 100,
+        early: 2 ** 40,
+      },
+    ]);
+    const at = HEADER_LEN + 4 + HEADER_LEN + 8;
+    expect([...b.subarray(at, at + 4)]).toEqual(le32(0xffff_ffff));
+  });
+
   test("requests the server would refuse are refused here", () => {
     const big = new Uint8Array(MAX_FRAME);
     expect(() => encodeSetFrame("k", big)).toThrow(RangeError);
@@ -201,6 +222,24 @@ describe("encode", () => {
     const f = encodeRawFrame(Op.Auth, new TextEncoder().encode("é"));
     expect([...f]).toEqual([4, ...le32(2), 0xc3, 0xa9]);
     expect(encodeGetFrame("é").length).toBe(HEADER_LEN + 2);
+  });
+
+  test("a string key with a lone surrogate is refused, not collapsed to U+FFFD", () => {
+    // Each would encode as ef bf bd: two keys sharing one entry.
+    for (const key of ["\ud800", "a\udc00", "😀".slice(0, 1)]) {
+      expect(() => encodeGetFrame(key)).toThrow(LONE_SURROGATE);
+      expect(() => encodeSetFrame(key, new Uint8Array(0))).toThrow(
+        LONE_SURROGATE,
+      );
+      expect(() => encodeBatchFrame([{ op: Op.Del, key }])).toThrow(
+        LONE_SURROGATE,
+      );
+      expect(() => toBytes(key)).toThrow(LONE_SURROGATE);
+    }
+    // A whole surrogate pair is an ordinary character.
+    expect([...encodeGetFrame("😀").subarray(HEADER_LEN)]).toEqual([
+      0xf0, 0x9f, 0x98, 0x80,
+    ]);
   });
 
   test("rejects too many items", () => {

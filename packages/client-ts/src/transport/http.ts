@@ -20,7 +20,12 @@ import {
 export interface HttpOptions {
   /** Base URL of the server's HTTP listener, e.g. `http://127.0.0.1:4434`. */
   url: string | URL;
-  /** Shared secret, sent as `Authorization: Bearer <token>` on every request. */
+  /**
+   * Shared secret, sent as `Authorization: Bearer <token>` on every request,
+   * the token as UTF-8 bytes as over TCP. One with a NUL, CR or LF, with
+   * leading or trailing whitespace, or with a lone surrogate throws a
+   * RangeError.
+   */
   token: string;
   /** `fetch` to use instead of the global one (custom agents, tests). */
   fetch?: Fetch;
@@ -65,7 +70,28 @@ const STATUS: Readonly<Record<number, Status>> = {
 };
 
 const utf8 = new TextDecoder();
+const utf8e = new TextEncoder();
 const TRAILING_SLASHES = /\/+$/;
+/** What a header value cannot carry, or `fetch` would trim off. */
+const UNSENDABLE = /[\0\r\n]|^[ \t]|[ \t]$/;
+
+/**
+ * `Bearer <token>` with the token as its UTF-8 bytes, the bytes TCP's AUTH
+ * carries and the server compares. A header value is a byte string: `fetch`
+ * sends each character below 256 as that one byte (and refuses any above),
+ * so the UTF-8 bytes go in one character each. Throws a RangeError for a
+ * token no header can carry intact.
+ */
+function bearer(token: string): string {
+  if (UNSENDABLE.test(token) || !token.isWellFormed()) {
+    throw new RangeError(
+      "token cannot travel in an HTTP header: it has a NUL, CR or LF, leading or trailing whitespace, or a lone surrogate",
+    );
+  }
+  let latin1 = "";
+  for (const b of utf8e.encode(token)) latin1 += String.fromCharCode(b);
+  return `Bearer ${latin1}`;
+}
 
 class HttpTransport implements Transport {
   private readonly base: string;
@@ -86,7 +112,7 @@ class HttpTransport implements Transport {
     // No content type: neither side looks at one.
     this.init = {
       method: "POST",
-      headers: { authorization: `Bearer ${opts.token}` },
+      headers: { authorization: bearer(opts.token) },
       ...(opts.tls && { tls: opts.tls }),
     };
   }
