@@ -40,6 +40,7 @@
 
 use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
+use std::num::NonZeroU64;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering::*, fence};
 
@@ -413,13 +414,43 @@ unsafe fn entry_from_word(w: u64) -> Entry {
     unsafe { Entry::from_raw((w & PTR_MASK) as *const std::ffi::c_void) }
 }
 
-/// What the index remembered of an evicted entry.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Ghost {
+/// What the index remembered of an evicted entry: its age above the two
+/// bits of its note, in a word that is never zero since the age is at
+/// least 1. So `Option<Ghost>` is one word and [`Inserted`] two, which
+/// [`Index::insert`] returns in registers rather than through memory.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Ghost(NonZeroU64);
+
+impl Ghost {
+    /// An age of 0 (only after the sequence wraps onto the ghost's own
+    /// number) reads as 1.
+    #[inline]
+    fn new(note: u8, age: u64) -> Self {
+        debug_assert!(note as u64 <= NOTE_MASK);
+        let word = age.clamp(1, SEQ_MASK) << 2 | (note as u64 & NOTE_MASK);
+        Self(NonZeroU64::new(word).expect("the age is at least 1"))
+    }
+
     /// The two bits the eviction recorded.
-    pub note: u8,
+    #[inline]
+    pub fn note(self) -> u8 {
+        (self.0.get() & NOTE_MASK) as u8
+    }
+
     /// Evictions since that one, itself included: at least 1.
-    pub age: u64,
+    #[inline]
+    pub fn age(self) -> u64 {
+        self.0.get() >> 2
+    }
+}
+
+impl std::fmt::Debug for Ghost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Ghost")
+            .field("note", &self.note())
+            .field("age", &self.age())
+            .finish()
+    }
 }
 
 /// What [`Index::insert`] did.
@@ -817,10 +848,7 @@ impl Index {
                 s.store(0, Release);
                 self.forget(w);
                 let now = self.w.ghost_seq.load(Relaxed);
-                return Some(Ghost {
-                    note: note_of(w),
-                    age: age_of(w, now),
-                });
+                return Some(Ghost::new(note_of(w), age_of(w, now)));
             }
         }
         None
@@ -1721,7 +1749,7 @@ mod tests {
         assert!(idx.get(hash, b"a", &g).is_none());
         assert!(matches!(
             idx.insert(&mut w, hash, a, &g),
-            Inserted::New(Some(Ghost { note: 1, age: 1 }))
+            Inserted::New(Some(g)) if g == Ghost::new(1, 1)
         ));
     }
 
@@ -1759,7 +1787,7 @@ mod tests {
                     .is_none()
             );
             match idx.insert(&mut w, hash, a.clone(), &g) {
-                Inserted::New(got) => assert_eq!(got, Some(Ghost { note, age: 1 })),
+                Inserted::New(got) => assert_eq!(got, Some(Ghost::new(note, 1))),
                 _ => panic!("the key was not present"),
             }
             assert_eq!(idx.ghosts(), [0, 0]);
@@ -1811,7 +1839,7 @@ mod tests {
         // Two evictions ago: its own and the third key's.
         assert!(matches!(
             idx.insert(&mut w, keys[1].1, handles[1].clone(), &g),
-            Inserted::New(Some(Ghost { note: 1, age: 2 }))
+            Inserted::New(Some(g)) if g == Ghost::new(1, 2)
         ));
         assert!(matches!(
             idx.insert(&mut w, keys[0].1, handles[0].clone(), &g),

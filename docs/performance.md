@@ -4422,3 +4422,43 @@ in server CPU per request, and the rest stayed within the VM's spread.
 - Time. Fewer instructions are not always less time; the end-to-end runs agree in direction
   where they can tell anything apart.
 - More than one thread, and the HTTP front end (which reaches `dispatch` one request at a time).
+
+## Round 46: niches for two server-path types (2026-12-20)
+
+Two enums carried a tag byte, padded to a word, that a niche in their own fields could hold.
+Measured each on its own with callgrind instruction counts (deterministic; harnesses not
+kept), release build (fat LTO), counting only the measured loop.
+
+**`Ghost` in one `NonZeroU64`** (`table.rs`): `{ note: u8, age: u64 }` had no niche, so
+`Option<Ghost>` was 24 bytes and so was `Inserted`. `Index::insert` is not inlined, and a
+24-byte result comes back through memory. Packed as `age << 2 | note` (the age is at least
+1, so the word is never zero): `Option<Ghost>` 8 bytes, `Inserted` 16, returned in two
+registers. `Cache::set` at capacity (4 MiB, 4 shards, about 23k entries of 100 B, 14-byte
+keys), 200k sets after warm-up, two runs of each build (run to run ±2-4 Ir a set):
+
+| Ir per set | before | after | |
+|---|---|---|---|
+| new keys (every set evicts) | 1,624-1,626 | 1,613-1,617 | −0.6 % |
+| keys cycling past capacity (ghost hits) | 1,378-1,383 | 1,369-1,370 | −0.8 % |
+| replacing resident keys | 813 | 805 | −1.0 % |
+
+**`InputBuf`'s mapping offsets as `u32`** (`uring.rs`): `Repr::Map` was four words, as long
+as `Heap(BytesMut)`, so the enum needed a tag: 40 bytes. With `start` and `end` as `u32` (a
+mapping is now asserted under 4 GiB; it holds one unfinished request of at most 64 MiB and
+what followed it) the variant is three words and fits beside the niche of `BytesMut`'s
+pointer: 32 bytes. `Io` 176 → 168, the boxed `Conn` 392 → 384 (six lines). A loop of what the
+worker does with leftover input (reserve, append 300 B, read, `spare`, consume all but a
+partial request), on 64 heap buffers and on 4 mapped ones:
+
+| Ir per round | before | after | |
+|---|---|---|---|
+| heap buffer | 276.4 | 265.4 | −4.0 % |
+| mapped buffer | 154.1 | 153.1 | −0.6 % |
+
+The heap case gains from the cheaper variant test. A connection's input goes through
+`InputBuf` only when a receive ends inside a request, so per request this is far less.
+
+### What is not covered
+
+- Time, end to end: on this VM the spread of server CPU per request (±15 %) is far wider
+  than either change.
