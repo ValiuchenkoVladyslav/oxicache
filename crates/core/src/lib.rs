@@ -20,6 +20,12 @@
 //! it expires while the others still hit. The window is kept in the same
 //! header, in the bits above the key's length, at no memory cost either.
 //!
+//! A read that misses may also take a lease on the key
+//! ([`Cache::lease_get_in`]): the first reader to miss is handed a token to
+//! refill it with ([`Cache::lease_set`]), the others are told to wait, and
+//! a write or delete of the key meanwhile voids the token, so a refill
+//! computed before an invalidation cannot land after it.
+//!
 //! The capacity bounds the memory the entries make resident, as memcached's
 //! limit bounds its slab pages: each entry is charged its allocation and
 //! its index and queue slots, and [`Cache::rebalance`] (run by the same
@@ -55,6 +61,7 @@ mod early;
 pub mod epoch;
 mod heap;
 mod large;
+mod lease;
 mod shard;
 mod slab;
 mod table;
@@ -69,6 +76,7 @@ use std::time::Duration;
 use counters::Counters;
 pub use early::MAX_WINDOW_MS;
 pub use large::in_use as large_bytes;
+pub use lease::MAX_LEASE_MS;
 pub use shard::{Entry, MAX_KEY, TooLarge, Vacant};
 use shard::{Lapse, MAX_DEADLINE, Retired, Shard};
 pub use slab::{Usage as SlabUsage, flush_thread_cache, usage as slab_usage};
@@ -187,6 +195,21 @@ pub enum Taken<'g> {
     Kept(usize),
     /// Removed: its value, alive as long as the epoch pin.
     Value(EntryRef<'g>),
+}
+
+/// What [`Cache::lease_get_in`] answers.
+pub enum Leased<'g> {
+    /// The value, as a GET would have answered it.
+    Hit(EntryRef<'g>),
+    /// A miss, and a lease: recompute the value and store it with
+    /// [`Cache::lease_set`] and this token (never 0).
+    Won(u64),
+    /// A miss while another reader holds the lease: ask again in this many
+    /// milliseconds (at least 1), by when its value may be in.
+    Wait(u32),
+    /// A miss and no lease to be had (see [`Cache::lease_get_in`]): as a
+    /// GET's miss, recompute and store the value with a plain write.
+    Miss,
 }
 
 impl From<u64> for Ttl {
@@ -425,6 +448,87 @@ impl Cache {
         }
         self.counters.gets(&guard, hits, found.len() as u64 - hits);
         f(&found)
+    }
+
+    /// GET with a lease on a miss (Facebook's memcache leases, NSDI 2013):
+    /// of the readers that miss `key`, the first [`Leased::Won`] a lease of
+    /// `lease_ms` (clamped to 1..=[`MAX_LEASE_MS`]) and is the one expected
+    /// to recompute the value and [`lease_set`](Self::lease_set) it; the
+    /// others are told to [`Leased::Wait`] while it is out, rather than all
+    /// recomputing. A write or delete of `key` cancels the lease, and the
+    /// token with it.
+    ///
+    /// An entry written with early refresh ([`Ttl::with_early`]) that draws
+    /// a refresh wins the lease the same way, but while the lease is out
+    /// the other readers get the entry: one reader refreshes it and the
+    /// rest keep reading it.
+    ///
+    /// [`Leased::Miss`] is a miss with no lease: when the leases out on the
+    /// shard take up a 64th of its budget (at least 64 KiB), or another key
+    /// with the same 64-bit hash holds one. Counted as a GET: a hit, or a
+    /// miss.
+    pub fn lease_get_in<'g>(
+        &'g self,
+        key: &[u8],
+        lease_ms: u64,
+        guard: &'g epoch::Guard,
+    ) -> Leased<'g> {
+        let (shard, hash) = self.locate(key);
+        let mut early = false;
+        if let Some(e) = shard.get(hash, key, guard) {
+            match e.lapse_by(|| self.now()) {
+                Lapse::Live => {
+                    self.counters.gets(guard, 1, 0);
+                    e.touch();
+                    return Leased::Hit(e);
+                }
+                Lapse::Expired => Self::reap(shard, &e, guard),
+                Lapse::Early => early = true,
+            }
+        }
+        let r = shard.lease(hash, key, early, self.now(), lease_ms, guard);
+        let hit = r.is_ok();
+        self.counters.gets(guard, hit as u64, !hit as u64);
+        match r {
+            Ok(e) => {
+                e.touch();
+                Leased::Hit(e)
+            }
+            Err(lease::Grant::Won(t)) => Leased::Won(t),
+            Err(lease::Grant::Wait(ms)) => Leased::Wait(ms),
+            Err(lease::Grant::None) => Leased::Miss,
+        }
+    }
+
+    /// Store `value` under `key` as [`set_ex`](Self::set_ex) would, if
+    /// `token` is the lease out on `key` from
+    /// [`lease_get_in`](Self::lease_get_in): whether it was, and so whether
+    /// the value was stored. The lease is taken back either way it can be:
+    /// stored, or refused as too large (no refill is coming then). A token
+    /// whose lease was cancelled by a write or delete of `key`, or ran
+    /// out, stores nothing.
+    pub fn lease_set(
+        &self,
+        token: u64,
+        key: &[u8],
+        value: &[u8],
+        ttl: impl Into<Ttl>,
+    ) -> std::result::Result<bool, TooLarge> {
+        let guard = epoch::pin();
+        let mut now = Now::new(self);
+        let capacity = self.per_shard.load(Relaxed);
+        let (shard, entry) = match self.prepare(key, value, ttl.into(), capacity, &mut now, &guard)
+        {
+            Ok(prepared) => prepared,
+            Err(e) => {
+                let (shard, hash) = self.locate(key);
+                shard.release(hash, key, token, now.get());
+                return Err(e);
+            }
+        };
+        let (stored, retired) = shard.redeem(entry, token, now.get(), &guard);
+        collect(&guard, retired);
+        Ok(stored)
     }
 
     /// Store `value` under `key` with no expiry.
@@ -1826,6 +1930,151 @@ mod tests {
         c.advance(1_000);
         assert_eq!(hits(b"e", 10), 0);
         assert_eq!(c.stats().expired, 1);
+    }
+
+    fn lease(c: &Cache, k: &[u8], ms: u64) -> Result<Vec<u8>, Leased<'static>> {
+        let guard = epoch::pin();
+        match c.lease_get_in(k, ms, &guard) {
+            Leased::Hit(e) => Ok(e.value().to_vec()),
+            Leased::Won(t) => Err(Leased::Won(t)),
+            Leased::Wait(w) => Err(Leased::Wait(w)),
+            Leased::Miss => Err(Leased::Miss),
+        }
+    }
+
+    fn won(c: &Cache, k: &[u8], ms: u64) -> u64 {
+        match lease(c, k, ms) {
+            Err(Leased::Won(t)) => t,
+            _ => panic!("no lease won"),
+        }
+    }
+
+    fn waits(c: &Cache, k: &[u8]) -> bool {
+        matches!(lease(c, k, 1_000), Err(Leased::Wait(_)))
+    }
+
+    /// One reader of a missing key wins the lease; the rest wait until its
+    /// value lands, and then read it.
+    #[test]
+    fn a_miss_leases_the_key_to_one_reader() {
+        let c = one_shard(1 << 20);
+        let t = won(&c, b"k", 1_000);
+        assert!(waits(&c, b"k") && waits(&c, b"k"));
+        assert!(c.get(b"k").is_none(), "a plain GET is a plain miss");
+        assert_eq!(c.lease_set(t, b"k", b"v", 0), Ok(true));
+        assert_eq!(lease(&c, b"k", 1_000).ok(), Some(b"v".to_vec()));
+        // Taken back: the token stores nothing a second time.
+        assert_eq!(c.lease_set(t, b"k", b"w", 0), Ok(false));
+        assert_eq!(c.get(b"k").unwrap().value(), b"v");
+        let s = c.stats();
+        assert_eq!((s.get_hits, s.get_misses), (2, 4));
+    }
+
+    /// The point of the token: a refill computed before an invalidation
+    /// cannot land after it.
+    #[test]
+    fn a_delete_or_write_cancels_the_lease() {
+        let c = one_shard(1 << 20);
+        let t = won(&c, b"k", 1_000);
+        // DEL of a key that is not there still cancels.
+        assert!(!c.del(b"k"));
+        assert_eq!(c.lease_set(t, b"k", b"stale", 0), Ok(false));
+        assert!(c.get(b"k").is_none());
+        // ...and the next reader wins a new lease at once.
+        let t = won(&c, b"k", 1_000);
+        c.set(b"k", b"fresh").unwrap();
+        assert_eq!(c.lease_set(t, b"k", b"stale", 0), Ok(false));
+        assert_eq!(c.get(b"k").unwrap().value(), b"fresh");
+        // GETDEL and the batch forms cancel too.
+        c.del(b"k");
+        let t = won(&c, b"k", 1_000);
+        assert!(c.getdel(b"k").is_none());
+        assert_eq!(c.lease_set(t, b"k", b"stale", 0), Ok(false));
+        let t = won(&c, b"k", 1_000);
+        c.del_many([&b"k"[..]], |_| {});
+        assert_eq!(c.lease_set(t, b"k", b"stale", 0), Ok(false));
+        let t = won(&c, b"k", 1_000);
+        c.getdel_many([&b"k"[..]], |_| {});
+        assert_eq!(c.lease_set(t, b"k", b"stale", 0), Ok(false));
+        let t = won(&c, b"k", 1_000);
+        c.set_many([(&b"k"[..], &b"x"[..], 0)]).unwrap();
+        assert_eq!(c.lease_set(t, b"k", b"stale", 0), Ok(false));
+        assert_eq!(c.get(b"k").unwrap().value(), b"x");
+        // Other keys' writes leave a lease alone.
+        c.del(b"k");
+        let t = won(&c, b"k", 1_000);
+        c.set(b"j", b"1").unwrap();
+        c.del(b"i");
+        assert_eq!(c.lease_set(t, b"k", b"v", 0), Ok(true));
+    }
+
+    /// A holder that never comes back blocks the key no longer than its
+    /// lease: then the next reader wins, and the old token is void.
+    #[test]
+    fn a_lease_runs_out() {
+        let c = one_shard(1 << 20);
+        let t = won(&c, b"k", 100);
+        assert!(waits(&c, b"k"));
+        c.advance(100);
+        let u = won(&c, b"k", 100);
+        assert_ne!(t, u);
+        assert_eq!(c.lease_set(t, b"k", b"v", 0), Ok(false));
+        assert_eq!(c.lease_set(u, b"k", b"v", 60_000), Ok(true));
+        assert_eq!(c.get(b"k").unwrap().value(), b"v");
+        // An expired entry is a miss like any other.
+        c.advance(60_000);
+        let _ = won(&c, b"k", 100);
+    }
+
+    /// The wait grows with how long the lease has been out.
+    #[test]
+    fn the_wait_follows_the_lease_age() {
+        let c = one_shard(1 << 20);
+        won(&c, b"k", 10_000);
+        assert!(matches!(lease(&c, b"k", 10_000), Err(Leased::Wait(1))));
+        c.advance(300);
+        assert!(matches!(lease(&c, b"k", 10_000), Err(Leased::Wait(300))));
+        c.advance(9_600);
+        assert!(matches!(lease(&c, b"k", 10_000), Err(Leased::Wait(100))));
+    }
+
+    /// A refill too large to store gives the lease back.
+    #[test]
+    fn a_refill_too_large_gives_the_lease_back() {
+        let c = one_shard(1 << 20);
+        let t = won(&c, b"k", 10_000);
+        assert!(c.lease_set(t, b"k", &vec![0; 2 << 20], 0).is_err());
+        let _ = won(&c, b"k", 10_000);
+    }
+
+    /// With early refresh, the reader that draws a refresh wins the lease
+    /// and the others go on reading the entry until it is refreshed.
+    #[test]
+    fn early_refresh_takes_a_lease_and_the_rest_keep_reading() {
+        let c = one_shard(1 << 20);
+        c.set_ex(b"e", b"old", Ttl::with_early(60_000, 1_000))
+            .unwrap();
+        // 100 ms out: nearly every read draws a refresh.
+        c.advance(59_900);
+        let mut token = None;
+        let mut hits = 0;
+        for _ in 0..1_000 {
+            match lease(&c, b"e", 5_000) {
+                Ok(v) => {
+                    assert_eq!(v, b"old");
+                    hits += 1;
+                }
+                Err(Leased::Won(t)) => {
+                    assert!(token.is_none(), "won twice");
+                    token = Some(t);
+                }
+                Err(_) => panic!("no wait or miss while there is an entry"),
+            }
+        }
+        assert_eq!(hits, 999);
+        let t = token.unwrap();
+        assert_eq!(c.lease_set(t, b"e", b"new", 60_000), Ok(true));
+        assert_eq!(lease(&c, b"e", 5_000).ok(), Some(b"new".to_vec()));
     }
 
     /// A refresh is an ordinary write: it replaces the entry, window and all.

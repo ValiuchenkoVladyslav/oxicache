@@ -15,6 +15,10 @@
  *            (SETEX with probabilistic early refresh over `early_ms`)
  *   GETDEL(9) key                 -> Ok value | NotFound (DEL that answers
  *            with the value it removed)
+ *   LEASEGET(10) u32 lease_ms, key -> Ok value | Lease u64 token
+ *            | Retry u32 wait_ms | NotFound (GET that leases a miss)
+ *   LEASESET(11) u64 token, u64 ttl_ms, u32 early_ms, u32 klen, key, value
+ *            -> Ok | NotFound (the lease is gone; nothing stored)
  */
 
 export const HEADER_LEN = 5;
@@ -37,6 +41,10 @@ export enum Op {
   SetXf = 8,
   /** DEL that answers with the value it removed. */
   GetDel = 9,
+  /** GET that leases the key to the first reader that misses it. */
+  LeaseGet = 10,
+  /** SETXF that stores only while the lease it names is out. */
+  LeaseSet = 11,
 }
 
 export enum Status {
@@ -46,6 +54,10 @@ export enum Status {
   TooLarge = 3,
   Unauthorized = 4,
   NotFound = 5,
+  /** A LEASEGET missed and won the lease; the body is its `u64` token. */
+  Lease = 6,
+  /** A LEASEGET missed while the lease is out; the body is a `u32` wait in ms. */
+  Retry = 7,
 }
 
 /**
@@ -255,6 +267,83 @@ export function encodeDelFrame(key: Bin): Uint8Array {
 /** `GETDEL key`. */
 export function encodeGetDelFrame(key: Bin): Uint8Array {
   return keyFrame(Op.GetDel, key);
+}
+
+/**
+ * A lease's length as the wire carries it, in whole milliseconds, rounded up
+ * and capped at `u32` (the server keeps at most an hour). Throws RangeError
+ * for a negative or non-finite one.
+ */
+export function leaseMs(lease: number): number {
+  if (!(lease >= 0 && lease <= Number.MAX_VALUE)) {
+    throw new RangeError(
+      `lease must be a number of milliseconds, got ${lease}`,
+    );
+  }
+  return Math.min(0xffff_ffff, Math.ceil(lease));
+}
+
+/** `LEASEGET u32 lease_ms, key`, `lease_ms` as {@link leaseMs} gives it. */
+export function encodeLeaseGetFrame(key: Bin, lease: number): Uint8Array {
+  const k = scratchKey(key);
+  const len = U32 + k.length;
+  checkBody(len);
+  const f = new Uint8Array(HEADER_LEN + len);
+  f[0] = Op.LeaseGet;
+  storeU32(f, 1, len);
+  storeU32(f, HEADER_LEN, lease);
+  f.set(k, HEADER_LEN + U32);
+  return f;
+}
+
+/**
+ * `LEASESET u64 token, u64 ttl, u32 early, u32 klen, key, value`, `ttl` and
+ * `early` in whole milliseconds as {@link ttlMs} and {@link earlyMs} give
+ * them (0 for none).
+ */
+export function encodeLeaseSetFrame(
+  key: Bin,
+  value: Uint8Array,
+  token: bigint,
+  ttl = 0,
+  early = 0,
+): Uint8Array {
+  const k = scratchKey(key);
+  const p = U64 + U64 + U32;
+  const len = p + U32 + k.length + value.length;
+  checkBody(len);
+  const f = new Uint8Array(HEADER_LEN + len);
+  const view = new DataView(f.buffer);
+  f[0] = Op.LeaseSet;
+  storeU32(f, 1, len);
+  view.setBigUint64(HEADER_LEN, BigInt.asUintN(64, token), true);
+  storeU64(f, HEADER_LEN + U64, Math.ceil(ttl));
+  storeU32(f, HEADER_LEN + U64 + U64, early > 0 ? earlyU32(early) : 0);
+  storeU32(f, HEADER_LEN + p, k.length);
+  f.set(k, HEADER_LEN + p + U32);
+  f.set(value, HEADER_LEN + p + U32 + k.length);
+  return f;
+}
+
+/** The token of a `Lease` answer. */
+export function decodeLeaseToken(body: Uint8Array): bigint {
+  if (body.length !== U64) {
+    throw new DecodeError(`lease token of ${body.length} bytes, not 8`);
+  }
+  return new DataView(body.buffer, body.byteOffset, U64).getBigUint64(0, true);
+}
+
+/** The wait in milliseconds of a `Retry` answer. */
+export function decodeRetryMs(body: Uint8Array): number {
+  if (body.length !== U32) {
+    throw new DecodeError(`retry wait of ${body.length} bytes, not 4`);
+  }
+  return loadU32(body, 0);
+}
+
+/** Bytes of a lease op's prefix before its key (LEASEGET) or `u32 klen` (LEASESET). */
+export function leasePrefix(op: Op): number {
+  return op === Op.LeaseGet ? U32 : U64 + U64 + U32;
 }
 
 /** The op a SET with `ttl` and `early` (whole milliseconds) goes out as. */

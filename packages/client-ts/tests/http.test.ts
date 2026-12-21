@@ -22,6 +22,20 @@ describe("http transport e2e", () => {
   });
   afterAll(() => server.stop());
 
+  test("leases over http: 202 wins, 409 waits", async () => {
+    const c = await Client.connect(http({ url: server.url, token: "any" }));
+    const won = await c.leaseGet("hl", 10_000);
+    if (won.kind !== "won") throw new Error(`expected won, got ${won.kind}`);
+    const wait = await c.leaseGet("hl", 10_000);
+    expect(wait.kind).toBe("wait");
+    expect(await c.leaseSet("hl", won.token, { a: 1 })).toBe(true);
+    expect(await c.leaseGet("hl", 10_000)).toEqual({
+      kind: "hit",
+      value: { a: 1 },
+    });
+    expect(await c.leaseSet("hl", won.token, 2)).toBe(false);
+  });
+
   test("/health answers with a status only", async () => {
     const res = await fetch(`${server.url}/health`);
     expect(res.status).toBe(200);

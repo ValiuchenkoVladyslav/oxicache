@@ -14,6 +14,10 @@
 //! op 7 SETEX u64 ttl_ms, u32 klen, key, value -> Ok | TooLarge
 //! op 8 SETXF u64 ttl_ms, u32 early_ms, u32 klen, key, value -> Ok | TooLarge
 //! op 9 GETDEL key                         -> Ok, value (deleted) | NotFound
+//! op 10 LEASEGET u32 lease_ms, key        -> Ok, value | Lease, u64 token
+//!                                            | Retry, u32 wait_ms | NotFound
+//! op 11 LEASESET u64 token, u64 ttl_ms, u32 early_ms, u32 klen, key, value
+//!                                         -> Ok | NotFound (lease gone) | TooLarge
 //! ```
 //!
 //! SETEX is SET with a time to live in milliseconds; 0 is none. SETXF is
@@ -26,6 +30,13 @@
 //! answers each exactly as the standalone op would, in order; a malformed
 //! envelope is `BadRequest` for the whole frame, a bad item is its own
 //! status. Error bodies are UTF-8 messages.
+//!
+//! LEASEGET is GET with a lease on a miss (memcache leases): the first
+//! reader to miss is answered `Lease` and a token, and is expected to
+//! recompute the value and store it with LEASESET and that token; readers
+//! that miss while the lease is out are answered `Retry` and how long to
+//! wait. A write or delete of the key cancels its lease, and a LEASESET
+//! whose lease is gone stores nothing and answers `NotFound`.
 
 use std::time::Duration;
 
@@ -52,6 +63,10 @@ pub enum Op {
     SetXf = 8,
     /// DEL that answers with the value it removed.
     GetDel = 9,
+    /// GET that leases the key to the first reader that misses it.
+    LeaseGet = 10,
+    /// SETXF that stores only while the lease it names is out.
+    LeaseSet = 11,
 }
 
 impl Op {
@@ -66,13 +81,15 @@ impl Op {
             7 => Self::SetEx,
             8 => Self::SetXf,
             9 => Self::GetDel,
+            10 => Self::LeaseGet,
+            11 => Self::LeaseSet,
             _ => return None,
         })
     }
 }
 
-/// Response tags. `Ok` and `NotFound` are answers, the rest are refusals
-/// whose body is a message.
+/// Response tags. `Ok`, `NotFound`, `Lease` and `Retry` are answers, the
+/// rest are refusals whose body is a message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Status {
@@ -82,9 +99,19 @@ pub enum Status {
     TooLarge = 3,
     Unauthorized = 4,
     NotFound = 5,
+    /// A LEASEGET missed and won the lease: the body is its `u64` token.
+    Lease = 6,
+    /// A LEASEGET missed while another reader holds the lease: the body is
+    /// a `u32` count of milliseconds to wait before asking again.
+    Retry = 7,
 }
 
 impl Status {
+    /// Whether this is an answer rather than a refusal.
+    pub fn is_answer(self) -> bool {
+        matches!(self, Self::Ok | Self::NotFound | Self::Lease | Self::Retry)
+    }
+
     pub fn from_u8(b: u8) -> Option<Self> {
         Some(match b {
             0 => Self::Ok,
@@ -93,6 +120,8 @@ impl Status {
             3 => Self::TooLarge,
             4 => Self::Unauthorized,
             5 => Self::NotFound,
+            6 => Self::Lease,
+            7 => Self::Retry,
             _ => return None,
         })
     }
@@ -279,6 +308,100 @@ pub fn any_set_body(op: u8, body: &[u8]) -> Result<(&[u8], &[u8], u64, u32)> {
         let (k, v) = set_body(body)?;
         Ok((k, v, 0, 0))
     }
+}
+
+/// A LEASEGET body.
+pub fn encode_lease_get(key: &[u8], lease_ms: u32) -> Bytes {
+    let mut out = BytesMut::with_capacity(U32 + key.len());
+    out.put_u32_le(lease_ms);
+    out.put_slice(key);
+    out.freeze()
+}
+
+/// The lease length in milliseconds and key of a LEASEGET body.
+#[inline]
+pub fn lease_get_body(body: &[u8]) -> Result<(u32, &[u8])> {
+    let (ms, key) = split_count(body)?;
+    Ok((ms as u32, key))
+}
+
+/// Size of a LEASESET body for `key` and `value`.
+#[inline]
+pub fn lease_set_size(key: &[u8], value: &[u8]) -> usize {
+    U64 + set_xf_size(key, value)
+}
+
+/// Append the `u64 token, u64 ttl_ms, u32 early_ms, u32 klen, key` prefix
+/// of a LEASESET body; the value follows it.
+#[inline]
+pub fn put_lease_set_key(out: &mut BytesMut, key: &[u8], token: u64, ttl_ms: u64, early_ms: u32) {
+    out.put_u64_le(token);
+    put_set_xf_key(out, key, ttl_ms, early_ms);
+}
+
+/// A LEASESET body.
+pub fn encode_lease_set(key: &[u8], value: &[u8], token: u64, ttl_ms: u64, early_ms: u32) -> Bytes {
+    let mut out = BytesMut::with_capacity(lease_set_size(key, value));
+    put_lease_set_key(&mut out, key, token, ttl_ms, early_ms);
+    out.put_slice(value);
+    out.freeze()
+}
+
+/// A LEASESET body, parsed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LeaseSet<'a> {
+    pub token: u64,
+    /// The TTL in milliseconds, 0 for none.
+    pub ttl_ms: u64,
+    /// The early refresh window in milliseconds, 0 for none.
+    pub early_ms: u32,
+    pub key: &'a [u8],
+    pub value: &'a [u8],
+}
+
+/// The token, TTL, early refresh window, key and value of a LEASESET body.
+#[inline]
+pub fn lease_set_body(body: &[u8]) -> Result<LeaseSet<'_>> {
+    let (token, rest) = set_ex_body_prefix(body)?;
+    let (ttl_ms, early_ms, key, value) = set_xf_body(rest)?;
+    Ok(LeaseSet {
+        token,
+        ttl_ms,
+        early_ms,
+        key,
+        value,
+    })
+}
+
+/// The token of a `Lease` answer.
+pub fn lease_token(body: &[u8]) -> Result<u64> {
+    let (token, rest) = set_ex_body_prefix(body)?;
+    match rest.len() {
+        0 => Ok(token),
+        n => Err(DecodeError::Trailing(n)),
+    }
+}
+
+/// The wait in milliseconds of a `Retry` answer.
+pub fn retry_ms(body: &[u8]) -> Result<u32> {
+    let (ms, rest) = split_count(body)?;
+    match rest.len() {
+        0 => Ok(ms as u32),
+        n => Err(DecodeError::Trailing(n)),
+    }
+}
+
+/// The key a request of `op` with `body` acts on, for routing it to the
+/// server that owns it; the whole body for an op that does not parse as
+/// carrying one (so that whichever server it lands on refuses it).
+pub fn key_of(op: u8, body: &[u8]) -> &[u8] {
+    let key = match Op::from_u8(op) {
+        Some(Op::Set | Op::SetEx | Op::SetXf) => any_set_body(op, body).map(|(k, ..)| k),
+        Some(Op::LeaseGet) => lease_get_body(body).map(|(_, k)| k),
+        Some(Op::LeaseSet) => lease_set_body(body).map(|l| l.key),
+        _ => Ok(body),
+    };
+    key.unwrap_or(body)
 }
 
 /// Whether `op` is a write that stores a value: SET, SETEX or SETXF.
@@ -746,13 +869,52 @@ mod tests {
     #[test]
     fn unknown_status_byte() {
         assert_eq!(Status::from_u8(5), Some(Status::NotFound));
-        assert_eq!(Status::from_u8(6), None);
+        assert_eq!(Status::from_u8(6), Some(Status::Lease));
+        assert_eq!(Status::from_u8(7), Some(Status::Retry));
+        assert_eq!(Status::from_u8(8), None);
         assert_eq!(Op::from_u8(6), Some(Op::Batch));
         assert_eq!(Op::from_u8(7), Some(Op::SetEx));
         assert_eq!(Op::from_u8(8), Some(Op::SetXf));
         assert_eq!(Op::from_u8(9), Some(Op::GetDel));
-        assert_eq!(Op::from_u8(10), None);
+        assert_eq!(Op::from_u8(10), Some(Op::LeaseGet));
+        assert_eq!(Op::from_u8(11), Some(Op::LeaseSet));
+        assert_eq!(Op::from_u8(12), None);
         assert!(is_set(2) && is_set(7) && is_set(8));
-        assert!(!is_set(1) && !is_set(3) && !is_set(9) && !is_set(10));
+        assert!(!is_set(1) && !is_set(3) && !is_set(9) && !is_set(10) && !is_set(11));
+        assert!(Status::Retry.is_answer() && !Status::TooLarge.is_answer());
+    }
+
+    #[test]
+    fn lease_bodies_roundtrip() {
+        let g = encode_lease_get(b"key", 0x0102_0304);
+        assert_eq!(&g[..4], &0x0102_0304u32.to_le_bytes());
+        assert_eq!(lease_get_body(&g).unwrap(), (0x0102_0304, &b"key"[..]));
+        assert_eq!(key_of(Op::LeaseGet as u8, &g), b"key");
+        assert!(matches!(
+            lease_get_body(&[1, 2]),
+            Err(DecodeError::Truncated { needed: 2 })
+        ));
+        let b = encode_lease_set(b"key", b"value", 9, 60_000, 500);
+        assert_eq!(b.len(), lease_set_size(b"key", b"value"));
+        assert_eq!(&b[..8], &9u64.to_le_bytes());
+        assert_eq!(&b[8..], &encode_set_xf(b"key", b"value", 60_000, 500)[..]);
+        assert_eq!(
+            lease_set_body(&b).unwrap(),
+            LeaseSet {
+                token: 9,
+                ttl_ms: 60_000,
+                early_ms: 500,
+                key: b"key",
+                value: b"value",
+            }
+        );
+        assert_eq!(key_of(Op::LeaseSet as u8, &b), b"key");
+        assert_eq!(key_of(Op::LeaseSet as u8, &b[..3]), &b[..3]);
+        assert_eq!(key_of(Op::Get as u8, b"k"), b"k");
+        assert_eq!(key_of(Op::Set as u8, &encode_set(b"k", b"v")), b"k");
+        assert_eq!(lease_token(&7u64.to_le_bytes()), Ok(7));
+        assert!(lease_token(&[0; 9]).is_err() && lease_token(&[0; 7]).is_err());
+        assert_eq!(retry_ms(&3u32.to_le_bytes()), Ok(3));
+        assert!(retry_ms(&[0; 5]).is_err());
     }
 }

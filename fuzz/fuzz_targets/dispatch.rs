@@ -12,7 +12,10 @@ use oxicache_core::{Cache, epoch};
 use oxicache_server::Metrics;
 use oxicache_server::tcp::dispatch;
 use oxicache_wire::io::{FrameWriter, split_frame};
-use oxicache_wire::{HEADER_LEN, Op, Status, any_set_body, frames};
+use oxicache_wire::{
+    HEADER_LEN, Op, Status, any_set_body, frames, lease_get_body, lease_set_body, lease_token,
+    retry_ms,
+};
 
 /// What a key may read as: a known value, known absent, or either of
 /// several (a refused write or a batch may have changed it).
@@ -74,6 +77,32 @@ fuzz_target!(|data: &[u8]| {
             Some(Op::Del) => {
                 model.insert(body.to_vec(), Known::Absent);
             }
+            Some(Op::LeaseGet) => match lease_get_body(body) {
+                Ok((_, k)) => {
+                    let known = model.get(k).cloned().unwrap_or(Known::Absent);
+                    match (status, known) {
+                        (Status::NotFound, _) => {}
+                        (Status::Lease, _) => assert_ne!(lease_token(reply).unwrap(), 0),
+                        (Status::Retry, _) => assert!(retry_ms(reply).unwrap() >= 1),
+                        (Status::Ok, Known::Value(v)) => assert_eq!(reply, v.as_slice()),
+                        (Status::Ok, Known::Unknown) => {}
+                        (s, _) => panic!("LEASEGET answered {s:?} for a key never written"),
+                    }
+                }
+                Err(_) => assert_eq!(status, Status::BadRequest),
+            },
+            Some(Op::LeaseSet) => match lease_set_body(body) {
+                Ok(l) => {
+                    let known = match (status, l.ttl_ms) {
+                        (Status::Ok, 0) => Known::Value(l.value.to_vec()),
+                        // Refused for a stale token: unchanged.
+                        (Status::NotFound, _) => continue,
+                        _ => Known::Unknown,
+                    };
+                    model.insert(l.key.to_vec(), known);
+                }
+                Err(_) => assert_eq!(status, Status::BadRequest),
+            },
             Some(Op::Batch) => match frames(body) {
                 Ok(items) => {
                     assert_eq!(status, Status::Ok);
@@ -85,6 +114,7 @@ fuzz_target!(|data: &[u8]| {
                                 any_set_body(iop, ibody).ok().map(|(k, ..)| k)
                             }
                             Some(Op::Del | Op::GetDel) => Some(ibody),
+                            Some(Op::LeaseSet) => lease_set_body(ibody).ok().map(|l| l.key),
                             _ => None,
                         };
                         if let Some(k) = key {

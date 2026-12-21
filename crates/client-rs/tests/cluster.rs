@@ -6,7 +6,7 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
 use std::time::Duration;
 
-use oxicache_client::{Batch, Client, Cluster, Error, Failover, ServerName, Tls};
+use oxicache_client::{Batch, Client, Cluster, ComputeOptions, Error, Failover, ServerName, Tls};
 use oxicache_server::{Cache, Options, Running, Server};
 use oxicache_wire::{KEEPALIVE, Status};
 
@@ -769,4 +769,31 @@ async fn one_lost_connection_is_one_failure() {
 async fn a_cluster_refuses_a_zero_keepalive() {
     let real = serve();
     let _ = Cluster::connect_with([real.addr()], None, "t", None, Duration::ZERO).await;
+}
+
+#[tokio::test]
+async fn leases_go_to_the_key_owner() {
+    use oxicache_client::Lease;
+    let (_servers, addrs) = servers(3);
+    let c = cluster(&addrs, Duration::from_secs(60)).await;
+    for i in 0..20 {
+        let key = format!("k{i}");
+        let Lease::Won(t) = c
+            .lease_get::<u32>(&key, Duration::from_secs(10))
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert!(c.lease_set(&key, t, i).await.unwrap());
+        let v = c
+            .get_or_compute(
+                &key,
+                ComputeOptions::new(Duration::from_secs(1)),
+                || async { Err::<u32, _>(oxicache_client::Error::Closed) },
+            )
+            .await
+            .unwrap();
+        assert_eq!(v, i);
+    }
 }

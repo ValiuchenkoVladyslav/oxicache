@@ -55,6 +55,7 @@ use crate::epoch::Guard;
 use parking_lot::Mutex;
 
 use super::counters::add_unshared;
+use super::lease::{Grant, Leases};
 use super::table::{EntryRef, Index, Inserted, Writer, retire};
 use super::{Taken, Ttl, Verdict, early, large, slab};
 
@@ -1131,6 +1132,9 @@ struct Queues {
     /// (`popped` plus the position), so slots leaving the front do not move
     /// it past ones it has not seen; compaction renumbers it.
     crawl: (u8, u64),
+    /// Leases out on this shard's keys; every write and delete here
+    /// cancels its key's.
+    leases: Leases,
 }
 
 /// What reclaiming an expired entry at a queue tail needs besides the
@@ -1519,6 +1523,7 @@ impl Shard {
                 evicted: 0,
                 expired: 0,
                 crawl: (RECENT, 0),
+                leases: Leases::new(),
             }),
             has_ttl: AtomicBool::new(false),
             stats: ShardStats::default(),
@@ -1631,6 +1636,7 @@ impl Shard {
     fn put(&self, q: &mut Queues, entry: Entry, cx: &Cx) {
         let (hash, guard) = (entry.hash(), cx.guard);
         let cost = entry.cost();
+        q.leases.cancel(hash);
         // Replace first, releasing the old entry's budget before eviction:
         // overwriting a key at full capacity must not evict `cost` bytes of
         // neighbours on top of the entry it replaces.
@@ -1701,6 +1707,7 @@ impl Shard {
         guard: &Guard,
     ) -> (bool, Retired) {
         let mut q = self.q.lock();
+        q.leases.cancel(hash);
         let Some(e) = self.index.remove(&mut q.w, hash, key, guard) else {
             return (false, Retired::default());
         };
@@ -1725,6 +1732,7 @@ impl Shard {
         guard: &'g Guard,
     ) -> (Option<EntryRef<'g>>, Retired) {
         let mut q = self.q.lock();
+        q.leases.cancel(hash);
         let Some(e) = self.index.remove(&mut q.w, hash, key, guard) else {
             return (None, Retired::default());
         };
@@ -1752,6 +1760,7 @@ impl Shard {
         let mut q = self.q.lock();
         let mut removed = false;
         for (hash, key) in keys {
+            q.leases.cancel(hash);
             let Some(e) = self.index.remove(&mut q.w, hash, key, guard) else {
                 found(None);
                 continue;
@@ -1808,7 +1817,10 @@ impl Shard {
                         stopped = true;
                         break;
                     }
-                    _ => Taken::Missing,
+                    _ => {
+                        q.leases.cancel(hash);
+                        Taken::Missing
+                    }
                 },
                 Some(None) if verdict == Verdict::Stop => {
                     stopped = true;
@@ -1817,6 +1829,7 @@ impl Shard {
                 Some(None) => Taken::Kept(live.unwrap_or(0)),
                 Some(Some(e)) => {
                     removed = true;
+                    q.leases.cancel(hash);
                     let t = match live {
                         // SAFETY: retired below under `guard`, which keeps
                         // the entry alive as long as the reference.
@@ -1848,6 +1861,7 @@ impl Shard {
         let mut q = self.q.lock();
         let mut removed = false;
         for (hash, key) in keys {
+            q.leases.cancel(hash);
             let Some(e) = self.index.remove(&mut q.w, hash, key, guard) else {
                 found(false);
                 continue;
@@ -1864,6 +1878,60 @@ impl Shard {
             q.maybe_compact();
         }
         self.take(&mut q)
+    }
+
+    /// The lease side of a read of `key` that found no live entry, or (with
+    /// `early`) one it drew an early refresh on, at clock reading `now`. In
+    /// one hold of the mutex, so no write lands between the look and the
+    /// grant: a live entry found now (written since the read looked) is the
+    /// answer; for an early refresh, so is the entry while another reader
+    /// holds the lease, since that one refreshes it. Otherwise a lease of
+    /// `ms` is granted, unless one is out.
+    pub fn lease<'g>(
+        &self,
+        hash: u64,
+        key: &[u8],
+        early: bool,
+        now: u64,
+        ms: u64,
+        guard: &'g Guard,
+    ) -> Result<EntryRef<'g>, Grant> {
+        let mut q = self.q.lock();
+        let capacity = q.capacity;
+        let live = self.index.get(hash, key, guard).filter(|e| !e.expired(now));
+        if let Some(e) = live {
+            if !early || q.leases.held(hash, key, now) {
+                return Ok(e);
+            }
+            return match q.leases.grant(hash, key, now, ms, capacity) {
+                // Not reached (`held` said no lease is out on `key`); an
+                // entry to read beats a wait regardless.
+                Grant::Wait(_) => Ok(e),
+                g => Err(g),
+            };
+        }
+        Err(q.leases.grant(hash, key, now, ms, capacity))
+    }
+
+    /// Store `entry` if `token` is the lease out on its key at `now`, which
+    /// it takes back: whether it was, and what was retired. Refused, the
+    /// entry is dropped and nothing changes.
+    pub fn redeem(&self, entry: Entry, token: u64, now: u64, guard: &Guard) -> (bool, Retired) {
+        let cx = self.cx(entry.deadline() != 0, || now, guard);
+        let mut q = self.q.lock();
+        if !q.leases.redeem(entry.hash(), entry.key(), token, now) {
+            drop(q);
+            return (false, Retired::default());
+        }
+        self.put(&mut q, entry, &cx);
+        Self::warm_tails(&q);
+        (true, self.take(&mut q))
+    }
+
+    /// Give back the lease `token` names on `key`, if it is still out: its
+    /// refill will not come.
+    pub fn release(&self, hash: u64, key: &[u8], token: u64, now: u64) {
+        self.q.lock().leases.redeem(hash, key, token, now);
     }
 
     /// Reclaim `e`, which a reader found expired, if the mutex is free. A

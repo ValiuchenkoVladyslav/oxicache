@@ -83,6 +83,8 @@ impl h1::App for Api {
             "/setxf" => Some(Op::SetXf),
             "/del" => Some(Op::Del),
             "/getdel" => Some(Op::GetDel),
+            "/leaseget" => Some(Op::LeaseGet),
+            "/leaseset" => Some(Op::LeaseSet),
             "/batch" => Some(Op::Batch),
             "/ping" => Some(Op::Ping),
             p => return Verdict::Respond(Response::new(404, format!("unknown path {p}"), true)),
@@ -140,6 +142,8 @@ impl h1::App for Api {
         let code = match Status::from_u8(status) {
             Some(Status::Ok) => 200,
             Some(Status::NotFound) => 404,
+            Some(Status::Lease) => 202,
+            Some(Status::Retry) => 409,
             Some(Status::BadRequest) => 400,
             Some(Status::TooLarge) => 413,
             Some(Status::Unauthorized) => 401,
@@ -300,6 +304,25 @@ mod tests {
         assert!(e.deadline() > 0 && e.early() > 0);
         let (st, _) = call(&mut c, "POST", "/setxf", &AUTH, &[0; 3]).await;
         assert_eq!(st, 400);
+    }
+
+    #[tokio::test]
+    async fn lease_paths_answer_202_and_409() {
+        let s = server();
+        let mut c = connect(&s).await;
+        let get = wire::encode_lease_get(b"k", 10_000);
+        let (st, token) = call(&mut c, "POST", "/leaseget", &AUTH, &get).await;
+        assert_eq!(st, 202);
+        let token = wire::lease_token(&token).unwrap();
+        let (st, wait) = call(&mut c, "POST", "/leaseget", &AUTH, &get).await;
+        assert_eq!(st, 409);
+        assert!(wire::retry_ms(&wait).unwrap() >= 1);
+        let set = wire::encode_lease_set(b"k", b"v", token, 0, 0);
+        assert_eq!(call(&mut c, "POST", "/leaseset", &AUTH, &set).await.0, 200);
+        let (st, body) = call(&mut c, "POST", "/leaseset", &AUTH, &set).await;
+        assert_eq!((st, &body[..]), (404, &b""[..]));
+        let (st, body) = call(&mut c, "POST", "/leaseget", &AUTH, &get).await;
+        assert_eq!((st, &body[..]), (200, &b"v"[..]));
     }
 
     #[tokio::test]

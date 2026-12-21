@@ -1,6 +1,6 @@
 # The oxicache wire protocol
 
-Everything a third client needs: the frame format, the eight ops, the batch envelope, the
+Everything a third client needs: the frame format, the ops, the batch envelope, the
 connection lifecycle, the HTTP mapping, and the two conventions the shipped clients share on
 top of it (MessagePack values, the cluster ring).
 
@@ -43,6 +43,8 @@ waits for `a`'s answer before it sends `b`.
 | 7 | SETEX | `u64 ttl_ms, u32 klen, key, value` | `Ok`, empty \| `TooLarge` |
 | 8 | SETXF | `u64 ttl_ms, u32 early_ms, u32 klen, key, value` | `Ok`, empty \| `TooLarge` |
 | 9 | GETDEL | `key` | `Ok, value` (deleted) \| `NotFound`, empty |
+| 10 | LEASEGET | `u32 lease_ms, key` | `Ok, value` \| `Lease, u64 token` \| `Retry, u32 wait_ms` \| `NotFound`, empty |
+| 11 | LEASESET | `u64 token, u64 ttl_ms, u32 early_ms, u32 klen, key, value` | `Ok`, empty \| `NotFound`, empty (lease gone) \| `TooLarge` |
 
 An unknown op byte is `UnknownOp`, and the connection stays open.
 
@@ -92,6 +94,64 @@ of the entry's header, which limits keys to 16 MiB less a byte (a longer key is 
 
 A server that predates `SETXF` answers it `UnknownOp`.
 
+### Leases
+
+`LEASEGET` and `LEASESET` are memcache's leases (Nishtala et al., "Scaling Memcache at
+Facebook", NSDI 2013, section 3.2.1; memcached's meta protocol has them as its `N`, `W` and `Z`
+flags). They solve two problems a plain GET/SET refill has:
+
+- **Thundering herds.** When a hot key goes missing, every reader that misses it recomputes it
+  at once. With leases, only the first one does.
+- **Stale sets.** A reader that misses, reads the source, and is slow to write back can
+  overwrite a newer value, or put back a value that was deleted after it read the source. With
+  leases, an invalidation in between turns the write-back away.
+
+A `LEASEGET` is a `GET` (it answers a live entry `Ok, value` the same way) that, on a miss, asks
+for a lease of `lease_ms` milliseconds on the key:
+
+- No lease is out: the reader gets one, answered `Lease` with a `u64` token (never 0). It is
+  expected to compute the value and store it with `LEASESET` and that token.
+- Another reader holds the lease: answered `Retry` with a `u32` number of milliseconds to wait
+  before asking again. The server never holds a request back waiting for the value: requests
+  on a connection are answered in order, so a held answer would hold up every request behind
+  it. The wait is how long the lease has been out so far, at least 1 ms and at most what is
+  left of it, so the waits of a reader that keeps asking roughly double, as a backoff's would.
+- No lease can be granted: answered `NotFound`, a plain miss. This happens when the leases out
+  on the key's shard already take up a 64th of its memory budget (at least 64 KiB), or, very
+  rarely, when another key with the same 64-bit hash holds one. The reader then refills with a
+  plain write, as after a `GET`.
+
+A lease lasts `lease_ms`, clamped to between 1 ms and an hour (0 is 1 ms). Choose it longer than
+the value takes to compute. A holder that never writes back (it crashed, or its computation
+failed) leaves the other readers waiting until the lease runs out; the next reader then wins a
+new lease.
+
+`LEASESET` is `SETXF` (a TTL of 0 is no expiry, a window of 0 no early refresh) behind the
+token. It stores the value, answered `Ok`, only if the token names the lease out on the key, and
+it takes that lease back. Otherwise it stores nothing and answers `NotFound`. That happens when:
+
+- a `SET`, `SETEX`, `SETXF`, `DEL` or `GETDEL` of the key cancelled the lease. A `DEL` of a key
+  that is absent cancels it too, which is the point: the invalidation that follows a write to
+  the source cancels the refill computed from the old data;
+- the lease ran out;
+- the token was already used;
+- the token came from before a server restart.
+
+A `LEASESET` refused as `TooLarge` takes the lease back too, since no refill is coming. Evicting
+the key or letting it expire does not cancel its lease.
+
+`LEASEGET` also works with early refresh. When it finds an entry written with an early refresh
+window (`SETXF` or `LEASESET` with `early_ms`) and the reader draws an early miss, that reader
+wins a lease as on a miss. While that lease is out, the other readers that draw a miss get the
+entry instead of `Retry`, so exactly one reader refreshes the key and the rest keep reading it.
+
+Leases live in server memory beside the shard that owns the key, and are not replicated. A
+client that loses its connection after sending a `LEASEGET` must not re-send it: if the first
+copy won the lease, the second would wait that lease out. A `LEASEGET` hit and miss count as a
+GET hit and miss in the metrics. A `LEASESET` refused for its token counts as nothing, and one
+refused as too large counts in `oxicache_set_too_large_total`. A server that predates leases
+answers both ops `UnknownOp`.
+
 `AUTH` sent by a connection that is already authenticated is a no-op that answers `Ok`. `PING`'s
 body is ignored rather than validated, so a later client can attach something to it.
 
@@ -105,16 +165,18 @@ body is ignored rather than validated, so a later client can attach something to
 | 3 | TooLarge | the entry does not fit, or its value would take the response (or a batch's reply) past the limit |
 | 4 | Unauthorized | wrong or missing token |
 | 5 | NotFound | the key is not cached |
+| 6 | Lease | a `LEASEGET` missed and won the lease; the body is its `u64` token |
+| 7 | Retry | a `LEASEGET` missed while another reader holds the lease; the body is a `u32` wait in ms |
 
 Statuses 1–4 carry a UTF-8 message as their body, for humans and logs; its wording is not part
 of the protocol. `NotFound` is an answer, not an error: a client reports it as
-`None`/`null` for a GET or a GETDEL and `false` for a DEL, never as a failure. A status byte above 5 is a
-desync.
+`None`/`null` for a GET or a GETDEL and `false` for a DEL, never as a failure. `Lease` and
+`Retry` are answers too, given only to a `LEASEGET`. A status byte above 7 is a desync.
 
 ## Batches
 
 A `BATCH` body is a count followed by that many nested frames, each one a complete request in
-the same `u8 op, u32 len, body` shape. Only GET, SET, SETEX, SETXF, DEL and GETDEL are allowed as items — a nested
+the same `u8 op, u32 len, body` shape. Only GET, SET, SETEX, SETXF, DEL, GETDEL, LEASEGET and LEASESET are allowed as items — a nested
 AUTH, PING or BATCH is answered `UnknownOp` for that item alone.
 
 The response is a `count`, then one nested response frame per item, in the order the items were
@@ -196,6 +258,10 @@ POST /setex  body: u64 ttl_ms, u32 klen, key, value -> 200, empty
 POST /setxf  body: u64 ttl_ms, u32 early_ms, u32 klen, key, value -> 200, empty
 POST /del    body: key                  -> 200, empty (deleted) | 404, empty
 POST /getdel body: key                  -> 200, body: value (deleted) | 404, empty
+POST /leaseget body: u32 lease_ms, key  -> 200, body: value | 202, body: u64 token
+                                           | 409, body: u32 wait_ms | 404, empty
+POST /leaseset body: u64 token, u64 ttl_ms, u32 early_ms, u32 klen, key, value
+                                        -> 200, empty | 404, empty (lease gone)
 POST /batch  body: items                -> 200, body: replies
 POST /ping                              -> 200, empty
 GET  /health                            -> 200, no body; never needs a token
@@ -208,6 +274,8 @@ GET  /metrics                           -> 200, body: Prometheus text metrics
 | BadRequest | 400 |
 | Unauthorized | 401 |
 | NotFound | 404 |
+| Lease | 202 |
+| Retry | 409 |
 | TooLarge | 413 |
 
 An unknown path is 404 with a message (a missing key is 404 with no body), and the wrong method
@@ -330,5 +398,7 @@ its own fixture. Regenerate it with `UPDATE_RING_FIXTURE=1 cargo test -p oxicach
    individual frames.
 7. Refuse to send more than `MAX_ITEMS` items or a body over `MAX_FRAME`, so the server never has
    to.
-8. Send a TTL as whole milliseconds rounded up, at least 1 for any TTL the caller gave — even
+8. Never re-send a `LEASEGET` that may have reached a server whose connection was then lost
+   (see Leases).
+9. Send a TTL as whole milliseconds rounded up, at least 1 for any TTL the caller gave — even
    0 — because on the wire 0 means the entry never expires. The shipped clients do.
