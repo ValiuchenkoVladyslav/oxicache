@@ -822,16 +822,20 @@ async fn leases_go_to_the_key_owner() {
     }
 }
 
-/// A server named by host name is looked up when connecting, and keeps
-/// its name as written: on the ring, in `node_for` and in `live`.
+/// A server named by host name is looked up when connecting, and is named
+/// in canonical form (lowercase): on the ring, in `node_for` and in `live`.
 #[tokio::test]
 async fn a_server_named_by_host_name_is_looked_up() {
     let (_servers, addrs) = servers(2);
+    let written = [
+        format!("LocalHost.:{}", addrs[0].port()),
+        addrs[1].to_string(),
+    ];
     let names = [
         format!("localhost:{}", addrs[0].port()),
         addrs[1].to_string(),
     ];
-    let c = Cluster::connect(&names, "t").await.unwrap();
+    let c = Cluster::connect(&written, "t").await.unwrap();
     assert_eq!(c.live(), names);
     let key = (0..10_000)
         .map(|i| format!("key:{i}"))

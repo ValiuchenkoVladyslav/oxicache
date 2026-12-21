@@ -26,6 +26,7 @@ export {
   DEFAULT_FAILOVER,
   type Failover,
 } from "./cluster.js";
+export { canonicalName } from "./ring.js";
 export {
   ClosedError,
   isAnswer,

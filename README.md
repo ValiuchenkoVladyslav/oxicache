@@ -197,7 +197,7 @@ know nothing of each other: no proxy, no replication and no data failover.
 
 ```rust
 let cache = Cluster::connect(
-    ["10.0.0.1:4433", "10.0.0.2:4433", "10.0.0.3:4433"],   // the ring identity: address as written
+    ["10.0.0.1:4433", "10.0.0.2:4433", "10.0.0.3:4433"],   // the ring identity: host:port
     "s3cret",
 ).await?;
 cache.set("user:7", &user).await?;                   // goes to whichever server owns the key
@@ -213,7 +213,7 @@ import { tcp } from "@oxicache/client/transport/tcp";
 
 const servers = await cluster({
   nodes: ["10.0.0.1", "10.0.0.2", "10.0.0.3"].map((hostname) => ({
-    name: `${hostname}:4433`,                          // the ring identity: address as written
+    name: `${hostname}:4433`,                          // the ring identity: host:port
     open: () => tcp({ hostname, port: 4433, token: "s3cret" }),
   })),
 });
@@ -223,10 +223,13 @@ servers.nodeFor("user:7");                            // "10.0.0.2:4433"
 servers.live();
 ```
 
-A cluster has the same API as one server. Both clients hash each server's name exactly as written
-(`[2001:DB8::1]:4433` and `[2001:db8::1]:4433` are two different rings), so give every client the
-same strings; a host name such as `cache-a:4433` is fine, and the Rust client looks it up again on
-every reconnect.
+A cluster has the same API as one server. Both clients hash each server's `host:port` in one
+canonical form (lowercase, IPv6 as RFC 5952 writes it, no leading zeros in the port), so
+`[2001:DB8:0:0::1]:4433` and `[2001:db8::1]:4433` are one server; forms parsers disagree on, such
+as `127.1` or `010.0.0.1`, are refused. A host name such as `cache-a:4433` is fine, and never
+resolved to name the server (the ring would move with DNS): the Rust client looks it up again on
+every reconnect. Naming one server `cache-a:4433` in one client and `10.0.0.1:4433` in another
+still gives two rings.
 
 ## TLS
 

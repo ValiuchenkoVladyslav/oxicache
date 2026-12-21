@@ -10,7 +10,9 @@
 //!   near-identical server names over the whole word;
 //! * each server puts [`POINTS`] points on the ring, at
 //!   `hash("<name>#<i>")` for `i` in `0..POINTS`, where the name is the
-//!   server's address as it was given (`10.0.0.1:4433`);
+//!   server's `host:port` in [canonical](canonical) form, so that two
+//!   spellings of one address (`[2001:DB8:0:0::1]:4433`,
+//!   `[2001:db8::1]:4433`) are one server;
 //! * points are sorted by hash, and of two points with the same hash only
 //!   the one whose server name sorts first survives, so the ring does not
 //!   depend on the order the servers were listed in;
@@ -20,7 +22,162 @@
 //! The TypeScript client's `src/ring.ts` is the same algorithm, and
 //! `testdata/ring.tsv` pins both to the same answers.
 
+use std::fmt::Write as _;
 use std::io::Write;
+
+/// The name a server `host:port` is hashed under, or why it is refused.
+/// The TypeScript client's `canonicalName` follows the same rules, and
+/// `testdata/ring.tsv` pins both to the same answers; changing them moves
+/// keys, as changing the hash would.
+///
+/// * The port is decimal, 0 to 65535, and written without leading zeros.
+/// * An IPv6 address is in brackets, and written as RFC 5952 says:
+///   lowercase, no leading zeros in a group, and the longest run of two or
+///   more zero groups (the first, of equal runs) as `::`. Unlike RFC 5952
+///   an IPv4 tail (`::ffff:1.2.3.4`) is read but written in hex
+///   (`::ffff:102:304`), as every parser prints it the same way. Zone IDs
+///   (`%eth0`) are refused.
+/// * An IPv4 address is four decimal octets. Forms some parsers take and
+///   others do not are refused rather than guessed at: fewer octets
+///   (`127.1`), and leading zeros (`010.0.0.1`, octal to some).
+/// * Anything else is a host name: ASCII letters, digits, `-` and `_` in
+///   dot-separated labels, lowercased, with one trailing dot dropped. A
+///   last label of digits only is refused, as a mistyped address. A host
+///   name is never resolved here: the ring would move with DNS.
+pub(crate) fn canonical(name: &str) -> Result<String, &'static str> {
+    let (host, port) = if let Some(rest) = name.strip_prefix('[') {
+        let (addr, port) = rest
+            .split_once("]:")
+            .ok_or("an IPv6 address is written [address]:port")?;
+        let groups = ipv6(addr).ok_or("not an IPv6 address")?;
+        (format!("[{}]", ipv6_text(&groups)), port)
+    } else {
+        let (host, port) = name.rsplit_once(':').ok_or("not host:port")?;
+        if host.contains(':') {
+            return Err("an IPv6 address must be in brackets");
+        }
+        let host = if host.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+            ipv4(host).ok_or("not an IPv4 address of four decimal octets")?;
+            host.to_owned()
+        } else {
+            host_name(host).ok_or("not a host name")?
+        };
+        (host, port)
+    };
+    if port.is_empty() || port.len() > 5 || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("the port is not a number");
+    }
+    let port: u32 = port.parse().expect("1-5 digits");
+    if port > 65535 {
+        return Err("the port is over 65535");
+    }
+    Ok(format!("{host}:{port}"))
+}
+
+/// Four decimal octets, each without leading zeros.
+fn ipv4(s: &str) -> Option<[u8; 4]> {
+    let mut out = [0u8; 4];
+    let mut parts = s.split('.');
+    for o in &mut out {
+        let p = parts.next()?;
+        if p.is_empty() || p.len() > 3 || (p.len() > 1 && p.starts_with('0')) {
+            return None;
+        }
+        if !p.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        *o = p.parse().ok()?;
+    }
+    parts.next().is_none().then_some(out)
+}
+
+/// The groups of an IPv6 address: 1-4 hex digits each, at most one `::`
+/// standing for one or more zero groups, and an IPv4 address in place of
+/// the last two.
+fn ipv6(s: &str) -> Option<[u16; 8]> {
+    fn groups(part: &str, v4_last: bool) -> Option<Vec<u16>> {
+        let mut out = Vec::new();
+        if part.is_empty() {
+            return Some(out);
+        }
+        let fields: Vec<&str> = part.split(':').collect();
+        for (i, g) in fields.iter().enumerate() {
+            if v4_last && i == fields.len() - 1 && g.contains('.') {
+                let [a, b, c, d] = ipv4(g)?;
+                out.push(u16::from_be_bytes([a, b]));
+                out.push(u16::from_be_bytes([c, d]));
+            } else if (1..=4).contains(&g.len()) && g.bytes().all(|b| b.is_ascii_hexdigit()) {
+                out.push(u16::from_str_radix(g, 16).ok()?);
+            } else {
+                return None;
+            }
+        }
+        Some(out)
+    }
+    let mut out = [0u16; 8];
+    if let Some((head, tail)) = s.split_once("::") {
+        if tail.contains("::") {
+            return None;
+        }
+        let (head, tail) = (groups(head, false)?, groups(tail, true)?);
+        if head.len() + tail.len() > 7 {
+            return None;
+        }
+        out[..head.len()].copy_from_slice(&head);
+        out[8 - tail.len()..].copy_from_slice(&tail);
+    } else {
+        let all = groups(s, true)?;
+        out = all.try_into().ok()?;
+    }
+    Some(out)
+}
+
+/// RFC 5952 text for `groups`, all in hex.
+fn ipv6_text(groups: &[u16; 8]) -> String {
+    // The longest run of two or more zero groups; the first of equal ones.
+    let (mut best, mut at) = (0, 0);
+    let mut i = 0;
+    while i < 8 {
+        let start = i;
+        while i < 8 && groups[i] == 0 {
+            i += 1;
+        }
+        if i - start > best {
+            (best, at) = (i - start, start);
+        }
+        i = i.max(start + 1);
+    }
+    let mut out = String::new();
+    let hex = |out: &mut String, gs: &[u16]| {
+        for (n, g) in gs.iter().enumerate() {
+            if n > 0 {
+                out.push(':');
+            }
+            write!(out, "{g:x}").expect("a String takes any write");
+        }
+    };
+    if best >= 2 {
+        hex(&mut out, &groups[..at]);
+        out.push_str("::");
+        hex(&mut out, &groups[at + best..]);
+    } else {
+        hex(&mut out, groups);
+    }
+    out
+}
+
+/// A host name, lowercased and without a trailing dot.
+fn host_name(s: &str) -> Option<String> {
+    let s = s.strip_suffix('.').unwrap_or(s);
+    let labels: Vec<&str> = s.split('.').collect();
+    let ok = labels.iter().all(|l| {
+        !l.is_empty()
+            && l.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    });
+    let numeric = labels.last()?.bytes().all(|b| b.is_ascii_digit());
+    (ok && !numeric).then(|| s.to_ascii_lowercase())
+}
 
 /// Points one server puts on the ring. Ketama uses 160; measured over
 /// 3 to 16 servers and 100 000 keys, 160 leaves one server up to 16 % off
@@ -209,21 +366,96 @@ mod tests {
             "[::1]:4433",
             "cache-a:4433",
             "[2001:DB8:0:0::1]:4433",
+            "Cache-B.Example.:04433",
         ]
         .map(String::from)
         .to_vec()
     }
 
+    /// Server names and what [`canonical`] makes of them (`-`: refused).
+    const CANON: &[(&str, &str)] = &[
+        ("10.0.0.1:4433", "10.0.0.1:4433"),
+        ("0.0.0.0:0", "0.0.0.0:0"),
+        ("[::1]:4433", "[::1]:4433"),
+        ("[2001:DB8:0:0::1]:4433", "[2001:db8::1]:4433"),
+        ("[2001:db8::1]:4433", "[2001:db8::1]:4433"),
+        ("[0:0:0:0:0:0:0:1]:4433", "[::1]:4433"),
+        ("[::]:1", "[::]:1"),
+        ("[001:0db8::0001]:4433", "[1:db8::1]:4433"),
+        ("[1:0:0:2:0:0:0:3]:1", "[1:0:0:2::3]:1"),
+        ("[1:0:0:2:0:0:3:4]:1", "[1::2:0:0:3:4]:1"),
+        ("[1:0:2:3:4:5:6:7]:1", "[1:0:2:3:4:5:6:7]:1"),
+        ("[1:2:3:4:5:6:7::]:1", "[1:2:3:4:5:6:7:0]:1"),
+        ("[::FFFF:1.2.3.4]:4433", "[::ffff:102:304]:4433"),
+        ("[1:2:3:4:5:6:1.2.3.4]:1", "[1:2:3:4:5:6:102:304]:1"),
+        ("cache-a:4433", "cache-a:4433"),
+        ("Cache-A:4433", "cache-a:4433"),
+        ("cache-a.:4433", "cache-a:4433"),
+        ("CACHE_B.example.com:04433", "cache_b.example.com:4433"),
+        ("localhost:65535", "localhost:65535"),
+        ("", "-"),
+        ("cache-a", "-"),
+        (":4433", "-"),
+        ("cache-a:", "-"),
+        ("cache-a:65536", "-"),
+        ("cache-a:004433", "-"),
+        ("cache-a:+1", "-"),
+        ("cache-a:http", "-"),
+        ("cache a:4433", "-"),
+        ("a..b:1", "-"),
+        (".a:1", "-"),
+        ("a.b..:1", "-"),
+        ("foo.123:1", "-"),
+        ("ключ:1", "-"),
+        ("127.1:4433", "-"),
+        ("010.0.0.1:4433", "-"),
+        ("1.2.3.256:4433", "-"),
+        ("1.2.3.4.5:4433", "-"),
+        ("::1:4433", "-"),
+        ("2001:db8::1", "-"),
+        ("[::1]", "-"),
+        ("[::1]4433", "-"),
+        ("[cache-a]:4433", "-"),
+        ("[::1%eth0]:4433", "-"),
+        ("[1::2::3]:1", "-"),
+        ("[:::]:1", "-"),
+        ("[1:]:1", "-"),
+        ("[12345::]:1", "-"),
+        ("[1:2:3:4:5:6:7:8:9]:1", "-"),
+        ("[1:2:3:4:5:6:7:8::]:1", "-"),
+        ("[1:2:3:4:5:6:7::8]:1", "-"),
+        ("[1.2.3.4::]:1", "-"),
+        ("[::1.2.3]:1", "-"),
+        ("[::01.2.3.4]:1", "-"),
+    ];
+
+    #[test]
+    fn names_are_hashed_in_canonical_form() {
+        for (input, want) in CANON {
+            let got = canonical(input).unwrap_or_else(|_| "-".into());
+            assert_eq!(got, *want, "{input:?}");
+            if *want != "-" {
+                assert_eq!(canonical(want).unwrap(), *want, "{want:?} is a fixed point");
+            }
+        }
+    }
+
     fn fixture_body() -> String {
-        let names = fixture_names();
+        let written = fixture_names();
+        let names: Vec<String> = written.iter().map(|n| canonical(n).unwrap()).collect();
         let ring = Ring::new(&names);
         let down = &names[1];
         let mut out = String::new();
         out += "# The ring both clients must agree on; see crates/client-rs/src/ring.rs.\n";
         out += "# Regenerate with UPDATE_RING_FIXTURE=1 cargo test -p oxicache-client.\n";
         out += &format!("points\t{POINTS}\n");
-        for name in &names {
+        // Nodes as written; routes name them in canonical form, which is
+        // what is hashed.
+        for name in &written {
             out += &format!("node\t{name}\n");
+        }
+        for (input, want) in CANON {
+            out += &format!("canon\t{input}\t{want}\n");
         }
         for input in ["", "a", "foobar", "user:1", "10.0.0.1:4433#0", "ключ"] {
             out += &format!("hash\t{input}\t{}\n", hash(input.as_bytes()));

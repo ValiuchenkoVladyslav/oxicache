@@ -7,7 +7,7 @@
  * `Client.connect(cluster({ nodes }))`. It routes each request by its key and
  * splits a batch into one request per server, answered in the original order.
  */
-import { Ring } from "./ring.js";
+import { Ring, ringName } from "./ring.js";
 import { ClosedError, StatusError, type Transport } from "./transport.js";
 import {
   type Bin,
@@ -63,8 +63,11 @@ export const DEFAULT_FAILOVER: Failover = { failures: 2, retryMs: 30_000 };
 export interface ClusterNode {
   /**
    * The server's identity on the ring, which every client of the cluster must
-   * use too: the address as written, `10.0.0.1:4433` or `cache-a:4433`, hashed
-   * character for character, as the Rust client does.
+   * use too: its `host:port`, `10.0.0.1:4433`, `[::1]:4433` or `cache-a:4433`,
+   * hashed in canonical form (`canonicalName`) as the Rust client hashes it,
+   * so `[2001:DB8:0:0::1]:4433` and `[2001:db8::1]:4433` are one server. Any
+   * other name (an `http` transport's URL, a label) is hashed as written;
+   * the Rust client cannot name such a server, so it is never shared.
    */
   readonly name: string;
   /**
@@ -117,7 +120,11 @@ class Member {
   /** `Date.now()` until which this server stays out of the ring. */
   private downUntil = 0;
 
-  constructor(readonly node: ClusterNode) {}
+  constructor(
+    readonly node: ClusterNode,
+    /** {@link ringName}: what the ring hashes, and what the cluster reports. */
+    readonly name: string,
+  ) {}
 
   isUp(now: number): boolean {
     return this.downUntil <= now;
@@ -270,7 +277,7 @@ export class ClusterTransport implements Transport {
     private readonly members: readonly Member[],
     private readonly failover: Failover | null,
   ) {
-    this.ring = new Ring(members.map((m) => m.node.name));
+    this.ring = new Ring(members.map((m) => m.name));
   }
 
   /** Connect to every server at once. One that is down starts out of the
@@ -280,7 +287,7 @@ export class ClusterTransport implements Transport {
     failover: Failover | null,
   ): Promise<ClusterTransport> {
     const t = new ClusterTransport(
-      nodes.map((n) => new Member(n)),
+      nodes.map((n) => new Member(n, ringName(n.name))),
       failover,
     );
     await t.open();
@@ -322,14 +329,14 @@ export class ClusterTransport implements Transport {
   /** Which server holds `key` right now: its own, or its stand-in while that
    * one is out of the ring. */
   nodeFor(key: Bin): string {
-    return this.pick(toBytes(key)).node.name;
+    return this.pick(toBytes(key)).name;
   }
 
   /** The servers in the ring right now, in the order given; dropped ones are
    * missing until retried. */
   live(): string[] {
     const now = Date.now();
-    return this.members.filter((m) => m.isUp(now)).map((m) => m.node.name);
+    return this.members.filter((m) => m.isUp(now)).map((m) => m.name);
   }
 
   /** Whether the cluster is usable; its servers come and go under it. */
@@ -492,11 +499,12 @@ export class ClusterTransport implements Transport {
  * at all.
  */
 export async function cluster(opts: ClusterOptions): Promise<ClusterTransport> {
-  const names = opts.nodes.map((n) => n.name);
+  const names = opts.nodes.map((n) => ringName(n.name));
   if (names.length === 0) {
     throw new RangeError("a cluster needs at least one server");
   }
-  // Two servers with one name would share ring points.
+  // Two servers with one name (two spellings of one address, say) would share
+  // ring points.
   if (new Set(names).size !== names.length) {
     throw new RangeError(`duplicate server in a cluster: ${names.join(", ")}`);
   }
