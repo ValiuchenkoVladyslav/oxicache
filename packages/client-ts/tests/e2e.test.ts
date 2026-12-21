@@ -885,6 +885,41 @@ describe("setbacks", () => {
   });
 });
 
+describe("a dead transport in a cluster", () => {
+  test("is replaced by the next call", async () => {
+    // Connection 0 answers its first write with a stray frame too, which
+    // kills its transport; later connections answer as they should.
+    const fake = fakeServer((s, n, f) => {
+      if (n === 0 && f.tag === Op.Set) s.write(new Uint8Array([...ok, ...ok]));
+      else s.write(f.tag === Op.Get ? oneValue : ok);
+    });
+    try {
+      const transports: Awaited<ReturnType<typeof tcp>>[] = [];
+      const t = await cluster({
+        nodes: [
+          {
+            name: `127.0.0.1:${fake.port}`,
+            open: async () => {
+              const made = await tcp({ port: fake.port, token: "any" });
+              transports.push(made);
+              return made;
+            },
+          },
+        ],
+      });
+      const c = await Client.connect(t);
+      await c.set("a", 1);
+      await until(() => must(transports[0]).isDead);
+      expect(await c.get<number>("a")).toBe(1);
+      expect(fake.accepts).toBe(2);
+      expect(transports.length).toBe(2);
+      c.close();
+    } finally {
+      fake.stop();
+    }
+  });
+});
+
 describe("keepalive", () => {
   test("keepaliveMs and connectTimeoutMs must be positive", async () => {
     await Promise.all(

@@ -381,6 +381,43 @@ describe("failover", () => {
     expect(t.live().length).toBe(2);
   });
 
+  test("a transport that is dead for good is replaced by a fresh one", async () => {
+    const { nodes } = fakes(3);
+    const opened: Fake[] = [];
+    // Each open is a new connection to the same server: it sees what the
+    // last one stored.
+    const reopens: ClusterNode = {
+      name: "10.0.0.0:4433",
+      open: () => {
+        const f = new Fake();
+        for (const [k, v] of opened.at(-1)?.store ?? []) f.store.set(k, v);
+        opened.push(f);
+        return f;
+      },
+    };
+    const t = await cluster({ nodes: [reopens, ...nodes.slice(1)] });
+    const c = await Client.connect(t);
+    const key = must(
+      Array.from({ length: 100 }, (_, i) => `key:${i}`).find(
+        (k) => t.nodeFor(k) === "10.0.0.0:4433",
+      ),
+    );
+    await c.set(key, 1);
+    // Its token refused on a reconnect, say: the call fails and the
+    // transport is closed, never to answer again.
+    const first = must(opened[0]);
+    first.request = () => {
+      first.isOpen = false;
+      return Promise.reject(new StatusError(Status.Unauthorized, "no"));
+    };
+    expect(c.get(key)).rejects.toBeInstanceOf(StatusError);
+    await Bun.sleep(0);
+    // The next call opens a new connection rather than failing forever.
+    expect(await c.get<number>(key)).toBe(1);
+    expect(opened.length).toBe(2);
+    expect(t.live().length).toBe(3);
+  });
+
   test("ping reaches every server and reports the one that is down", async () => {
     const { fakes: servers, nodes } = fakes(3);
     const t = await cluster({ nodes, failover: quick });

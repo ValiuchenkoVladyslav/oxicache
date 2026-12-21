@@ -69,7 +69,10 @@ export interface ClusterNode {
   readonly name: string;
   /**
    * Open the connection to this server, e.g. `() => tcp({ hostname, port, token })`.
-   * Called again on retry if the last attempt never connected.
+   * Called again on retry if the last attempt never connected, and when the
+   * transport it gave has died for good (`Transport.isDead`: a refused token,
+   * a server that stopped speaking the protocol), which is closed and
+   * replaced on the next call that comes to this server.
    */
   open(): Transport | Promise<Transport>;
 }
@@ -82,7 +85,8 @@ export interface ClusterOptions {
 }
 
 /** Whether an error says the server is not answering, rather than answering
- * something unwanted. A refused token counts: its transport is dead. */
+ * something unwanted. A refused token counts: its transport is dead, until
+ * the next call replaces it. */
 function unreachable(e: unknown): boolean {
   return e instanceof StatusError ? e.status === Status.Unauthorized : true;
 }
@@ -104,8 +108,9 @@ class Member {
   private closed: boolean = false;
   /** Connection failures since the last answer. */
   private failures = 0;
-  /** Failed `node.open()` attempts: setbacks no transport counted. */
-  private openFailures = 0;
+  /** Setbacks the current transport does not count: failed `node.open()`
+   * attempts, and those of the dead transports it replaced. */
+  private retired = 0;
   /** The setbacks count as of the last failure counted, so that the other
    * calls that failed with it are not counted again. */
   private counted = 0;
@@ -124,9 +129,14 @@ class Member {
    * a factory that throws synchronously would run that clear before
    * `opening` is assigned. `close` rejects the callers waiting on it, since
    * an attempt lasts as long as the server takes to answer, if it ever does.
+   * A transport that is dead for good would fail every call: it is replaced.
    */
   connect(): Promise<Transport> {
-    if (this.transport !== null) return Promise.resolve(this.transport);
+    const t = this.transport;
+    if (t !== null) {
+      if (!isDead(t)) return Promise.resolve(t);
+      this.retire(t);
+    }
     this.opening ??= new Promise<Transport>((resolve, reject) => {
       this.giveUp = reject;
       this.start().then(resolve, reject);
@@ -143,7 +153,7 @@ class Member {
       transport = await this.node.open();
     } catch (e) {
       // One attempt, however many callers wait on it.
-      this.openFailures++;
+      this.retired++;
       throw e;
     }
     // Opened after the cluster was closed: nobody wants it.
@@ -161,13 +171,21 @@ class Member {
     }
   }
 
+  /** Drop a dead transport, keeping its setbacks counted, so that the next
+   * `connect` opens a fresh one. */
+  private retire(t: Transport): void {
+    this.retired += t.setbacks ?? 0;
+    this.transport = null;
+    t.close();
+  }
+
   /** Connections lost plus connect attempts failed, or `null` for a
    * transport that does not count them. */
   private setbacks(): number | null {
     const t = this.transport;
-    if (t === null) return this.openFailures;
+    if (t === null) return this.retired;
     if (t.setbacks === undefined) return null;
-    return this.openFailures + t.setbacks;
+    return this.retired + t.setbacks;
   }
 
   /**
