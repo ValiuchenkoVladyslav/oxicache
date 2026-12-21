@@ -1831,8 +1831,11 @@ mod tests {
     #[test]
     fn add_sees_an_entry_in_its_refresh_window() {
         let c = one_shard(1 << 20);
-        c.set_ex(b"e", b"v", Ttl::with_early(1_000, 1_000)).unwrap();
-        c.advance(999);
+        // 10 s left, so that a slow run does not outlast it, of a window in
+        // which a reader then misses 99 times in 100.
+        c.set_ex(b"e", b"v", Ttl::with_early(1_000_000, 1_000_000))
+            .unwrap();
+        c.advance(990_000);
         for _ in 0..100 {
             assert_eq!(c.add(b"e", b"w", 0), Ok(false));
         }
