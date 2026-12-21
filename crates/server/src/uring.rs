@@ -443,8 +443,8 @@ impl BufRing {
 
     /// The `len` bytes a completion says the kernel put in buffer `bid`,
     /// as a raw slice: the caller must not hold it past
-    /// [`recycle`](Self::recycle)`(bid)`.
-    pub fn take(&mut self, bid: u16, len: usize) -> *const [u8] {
+    /// [`recycle`](Self::recycle)`(bid)`, until when it may write to it.
+    pub fn take(&mut self, bid: u16, len: usize) -> *mut [u8] {
         self.queued -= 1;
         self.heat[usize::from(bid)] = Heat::Hot;
         self.taken = true;
@@ -458,11 +458,11 @@ impl BufRing {
         self.get(bid, len)
     }
 
-    fn get(&self, bid: u16, len: usize) -> *const [u8] {
+    fn get(&self, bid: u16, len: usize) -> *mut [u8] {
         assert!(bid <= self.mask && len <= self.size);
         // SAFETY: in bounds of the mapping, checked above.
         let start = unsafe { self.bufs.ptr.as_ptr().add(usize::from(bid) * self.size) };
-        std::ptr::slice_from_raw_parts(start, len)
+        std::ptr::slice_from_raw_parts_mut(start, len)
     }
 
     /// Buffer `bid` is free again.
@@ -493,7 +493,7 @@ impl BufRing {
             .collect();
         cold.sort_unstable();
         for run in cold.chunk_by(|a, b| a + 1 == *b) {
-            let start = self.get(run[0], 0).cast::<u8>().cast_mut();
+            let start = self.get(run[0], 0).cast::<u8>();
             // SAFETY: whole buffers inside the mapping, all on the free
             // stack: not in the ring for the kernel to write, and not lent
             // out by `take`. Their contents are not needed; the next write
@@ -627,7 +627,7 @@ mod tests {
         // As the kernel would: fill the two queued buffers, which are then
         // read and recycled.
         for bid in [0, 1] {
-            let p = bufs.take(bid, 4096).cast::<u8>().cast_mut();
+            let p = bufs.take(bid, 4096).cast::<u8>();
             // SAFETY: the buffer is ours between `take` and `recycle`.
             unsafe { p.write_bytes(0xaa, 4096) };
             bufs.recycle(bid);
