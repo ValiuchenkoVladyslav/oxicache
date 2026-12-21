@@ -16,8 +16,16 @@
 //!   memcached refuses items over its `-I` (1 MiB by default): a GET of one
 //!   is not filled, and a SET of one deletes the key, which is what
 //!   memcached does with it.
-//! - TTLs are ignored: a replay runs far faster than the time it records,
-//!   so trace time and the servers' clocks cannot be matched.
+//! - TTLs (Twitter's and Meta's; Wikimedia's trace has none) are applied
+//!   by the in-process backends, `lib` and `lrub`, on a clock the trace
+//!   drives: before each request the clock is moved to the request's time
+//!   (from the first request's), so an entry expires when the trace says,
+//!   however fast the replay runs. A write takes the TTL it records; a fill
+//!   after a miss takes the TTL of the key's last recorded write, as the
+//!   application would give it its usual one (none if no write of it was
+//!   seen). Over TCP the servers keep their own clocks, which a replay
+//!   cannot drive, so TTLs are not sent to them. `TTL=0` ignores TTLs in
+//!   every backend.
 //!
 //! Over TCP, requests go in chunks, each cut into runs that are sent as one
 //! batch: GETs of distinct keys (then the fills for their misses), or a run
@@ -25,7 +33,7 @@
 //! same run that wrote or read it before, so every backend sees the trace's
 //! order exactly, as the in-process ones do.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::BufRead;
 use std::ops::Range;
 
@@ -40,6 +48,10 @@ struct Op {
     kind: Kind,
     key: String,
     vsize: usize,
+    /// When it is made: milliseconds since the trace's first request.
+    at: u64,
+    /// What a SET or fill gives the entry: milliseconds, 0 for none.
+    ttl: u64,
     /// A GET that, on a miss, is filled.
     fill: bool,
     /// Past the warm-up: counted.
@@ -76,13 +88,23 @@ fn fnv(key: &[u8]) -> u64 {
 /// An exact LRU bounded by bytes (key + value of every resident object, no
 /// metadata): the reference line, given the servers' budget with none of
 /// their overhead.
+///
+/// Entries with a TTL expire on the trace's clock ([`LruBytes::now`]): a GET
+/// of one misses, and expired entries are dropped before any live one is
+/// evicted.
 pub struct LruBytes {
     cap: usize,
     used: usize,
     tick: u64,
-    /// hash -> (tick of last access, bytes charged)
-    last: HashMap<u64, (u64, usize)>,
+    /// hash -> (tick of last access, bytes charged, deadline or 0)
+    last: HashMap<u64, (u64, usize, u64)>,
     order: BTreeMap<u64, u64>,
+    /// (deadline, hash) of every entry with a TTL.
+    deadlines: BTreeSet<(u64, u64)>,
+    /// The trace's clock, in milliseconds.
+    pub now: u64,
+    /// Entries dropped because they expired.
+    pub expired: u64,
 }
 
 impl LruBytes {
@@ -93,12 +115,23 @@ impl LruBytes {
             tick: 0,
             last: HashMap::new(),
             order: BTreeMap::new(),
+            deadlines: BTreeSet::new(),
+            now: 0,
+            expired: 0,
         }
     }
 
     fn get(&mut self, h: u64) -> bool {
         self.tick += 1;
-        let Some((t, _)) = self.last.get_mut(&h) else {
+        if let Some(&(_, _, d)) = self.last.get(&h)
+            && d != 0
+            && d <= self.now
+        {
+            self.del(h);
+            self.expired += 1;
+            return false;
+        }
+        let Some((t, _, _)) = self.last.get_mut(&h) else {
             return false;
         };
         self.order.remove(t);
@@ -107,26 +140,74 @@ impl LruBytes {
         true
     }
 
-    fn set(&mut self, h: u64, charge: usize) {
+    /// Store `charge` bytes under `h`, expiring `ttl` ms from now (0: never).
+    fn set(&mut self, h: u64, charge: usize, ttl: u64) {
         self.del(h);
         if charge > self.cap {
             return;
         }
         self.tick += 1;
-        self.last.insert(h, (self.tick, charge));
+        let deadline = if ttl == 0 { 0 } else { self.now + ttl };
+        self.last.insert(h, (self.tick, charge, deadline));
         self.order.insert(self.tick, h);
+        if deadline != 0 {
+            self.deadlines.insert((deadline, h));
+        }
         self.used += charge;
         while self.used > self.cap {
-            let (_, old) = self.order.pop_first().expect("used > 0 means entries");
-            let (_, c) = self.last.remove(&old).expect("order and last agree");
-            self.used -= c;
+            if let Some(&(d, old)) = self.deadlines.first()
+                && d <= self.now
+            {
+                self.del(old);
+                self.expired += 1;
+                continue;
+            }
+            let old = *self
+                .order
+                .first_key_value()
+                .expect("used > 0 means entries")
+                .1;
+            self.del(old);
         }
     }
 
     fn del(&mut self, h: u64) {
-        if let Some((t, c)) = self.last.remove(&h) {
+        if let Some((t, c, d)) = self.last.remove(&h) {
             self.order.remove(&t);
+            if d != 0 {
+                self.deadlines.remove(&(d, h));
+            }
             self.used -= c;
+        }
+    }
+}
+
+/// The in-process cache's clock, driven by the trace: [`Clock::sync`] moves
+/// it to a request's time before the request is applied.
+struct Clock {
+    start: std::time::Instant,
+    /// What has been added to the cache's own clock so far.
+    added: u64,
+}
+
+impl Clock {
+    fn new() -> Self {
+        Self {
+            start: std::time::Instant::now(),
+            added: 0,
+        }
+    }
+
+    /// Make `c`'s clock read the replay's start plus `at` ms: real time
+    /// passes too, so only what it has not covered is added. Where the
+    /// replay runs slower than the trace (it never does for long), the
+    /// cache's clock is ahead of the trace's until the trace catches up.
+    fn sync(&mut self, c: &oxicache_core::Cache, at: u64) {
+        let real = self.start.elapsed().as_millis() as u64;
+        let want = at.saturating_sub(real);
+        if want > self.added {
+            c.advance(want - self.added);
+            self.added = want;
         }
     }
 }
@@ -189,7 +270,7 @@ fn runs(ops: &[Op]) -> Vec<Range<usize>> {
 
 impl Backend {
     /// Apply `ops` in order; `hit[i]` says whether GET `i` hit.
-    async fn trace_chunk(&mut self, ops: &[Op], vals: &mut Values) -> Vec<bool> {
+    async fn trace_chunk(&mut self, ops: &[Op], vals: &mut Values, clock: &mut Clock) -> Vec<bool> {
         vals.reserve(ops.iter().map(|o| o.vsize).max().unwrap_or(0));
         let vals = &*vals;
         let mut hit = vec![false; ops.len()];
@@ -197,17 +278,18 @@ impl Backend {
             Backend::Lib(c) => {
                 for (op, h) in ops.iter().zip(&mut hit) {
                     maint(c);
+                    clock.sync(c, op.at);
                     let k = op.key.as_bytes();
                     let v = vals.raw(op.vsize).as_bytes();
                     match op.kind {
                         Kind::Get => {
                             *h = c.get(k).is_some();
                             if !*h && op.fill {
-                                let _ = c.set(k, v);
+                                let _ = c.set_ex(k, v, op.ttl);
                             }
                         }
                         Kind::Set => {
-                            let _ = c.set(k, v);
+                            let _ = c.set_ex(k, v, op.ttl);
                         }
                         Kind::Del => {
                             c.del(k);
@@ -217,16 +299,17 @@ impl Backend {
             }
             Backend::LruBytes(l) => {
                 for (op, h) in ops.iter().zip(&mut hit) {
+                    l.now = l.now.max(op.at);
                     let k = fnv(op.key.as_bytes());
                     let charge = op.key.len() + op.vsize;
                     match op.kind {
                         Kind::Get => {
                             *h = l.get(k);
                             if !*h && op.fill {
-                                l.set(k, charge);
+                                l.set(k, charge, op.ttl);
                             }
                         }
-                        Kind::Set => l.set(k, charge),
+                        Kind::Set => l.set(k, charge, op.ttl),
                         Kind::Del => l.del(k),
                     }
                 }
@@ -383,7 +466,13 @@ fn max_value() -> usize {
 /// `format`, against `be`; only the requests of the last `n` are counted.
 pub async fn replay(mut be: Backend, name: &str, format: &str, n: usize, warm: usize) {
     let fill = std::env::var("FILL").map_or(true, |v| v != "0");
+    let ttls = std::env::var("TTL").map_or(true, |v| v != "0");
     let max = max_value();
+    let mut clock = Clock::new();
+    // The trace's time of its first request, in seconds.
+    let mut first: Option<u64> = None;
+    // The TTL (seconds) of each key's last recorded write, for its fills.
+    let mut key_ttl: HashMap<u64, u64> = HashMap::new();
     let t = std::time::Instant::now();
     let (format, mut lines) = open(format);
     let mut vals = Values::default();
@@ -412,17 +501,35 @@ pub async fn replay(mut be: Backend, name: &str, format: &str, n: usize, warm: u
                 Kind::Set if req.vsize > max => Kind::Del,
                 k => k,
             };
+            let at = req.time.saturating_sub(*first.get_or_insert(req.time)) * 1000;
+            let ttl = if !ttls {
+                0
+            } else if kind == Kind::Set {
+                let h = fnv(req.key.as_bytes());
+                if req.ttl == 0 {
+                    key_ttl.remove(&h);
+                } else {
+                    key_ttl.insert(h, req.ttl);
+                }
+                req.ttl
+            } else if kind == Kind::Get && !key_ttl.is_empty() {
+                key_ttl.get(&fnv(req.key.as_bytes())).copied().unwrap_or(0)
+            } else {
+                0
+            } * 1000;
             for _ in 0..req.count {
                 chunk.push(Op {
                     kind,
                     key: req.key.clone().into_owned(),
                     vsize: req.vsize,
+                    at,
+                    ttl,
                     fill: kind == Kind::Get && fill && req.vsize > 0 && req.vsize <= max,
                     measured,
                 });
             }
         }
-        let hit = be.trace_chunk(&chunk, &mut vals).await;
+        let hit = be.trace_chunk(&chunk, &mut vals, &mut clock).await;
         for (op, h) in chunk.iter().zip(hit) {
             if !op.measured {
                 continue;
@@ -460,8 +567,17 @@ pub async fn replay(mut be: Backend, name: &str, format: &str, n: usize, warm: u
             1.0 - a as f64 / b as f64
         }
     };
+    // What became of the entries that left, where the backend can tell.
+    let left = match &be {
+        Backend::Lib(c) => {
+            let s = c.stats();
+            format!(" evictions={} expired={}", s.evictions, s.expired)
+        }
+        Backend::LruBytes(l) => format!(" expired={}", l.expired),
+        _ => String::new(),
+    };
     println!(
-        "{name} {} miss_ratio={:.4} byte_miss_ratio={:.4} gets={} hits={} sets={} dels={} skipped={} secs={:.1}",
+        "{name} {} miss_ratio={:.4} byte_miss_ratio={:.4} gets={} hits={} sets={} dels={} skipped={}{left} ttls={} secs={:.1}",
         format.name(),
         ratio(tally.hits, tally.gets),
         ratio(tally.hit_bytes, tally.get_bytes),
@@ -470,6 +586,7 @@ pub async fn replay(mut be: Backend, name: &str, format: &str, n: usize, warm: u
         tally.sets,
         tally.dels,
         tally.skipped,
+        if ttls { "on" } else { "off" },
         t.elapsed().as_secs_f64()
     );
 }
@@ -546,6 +663,8 @@ mod tests {
             kind,
             key: key.to_owned(),
             vsize: 1,
+            at: 0,
+            ttl: 0,
             fill: kind == Kind::Get,
             measured: true,
         }
@@ -569,15 +688,35 @@ mod tests {
     #[test]
     fn lru_is_bounded_by_bytes() {
         let mut l = LruBytes::new(10);
-        l.set(1, 4);
-        l.set(2, 4);
+        l.set(1, 4, 0);
+        l.set(2, 4, 0);
         assert!(l.get(1));
-        l.set(3, 4);
+        l.set(3, 4, 0);
         assert!(!l.get(2), "least recently used goes first");
         assert!(l.get(1) && l.get(3));
-        l.set(4, 11);
+        l.set(4, 11, 0);
         assert!(!l.get(4), "larger than the whole budget");
         l.del(1);
         assert_eq!(l.used, 4);
+    }
+
+    #[test]
+    fn lru_expires_on_the_trace_clock_and_drops_expired_first() {
+        let mut l = LruBytes::new(10);
+        l.set(1, 4, 100);
+        l.set(2, 4, 0);
+        l.now = 99;
+        assert!(l.get(1), "live until its deadline");
+        assert!(l.get(2));
+        l.now = 100;
+        // 1 is the most recently used, but expired: it goes, not 2.
+        l.set(3, 4, 0);
+        assert_eq!(l.expired, 1);
+        assert!(l.get(2) && l.get(3));
+        l.del(2);
+        l.set(4, 4, 50);
+        l.now = 150;
+        assert!(!l.get(4), "a GET of an expired entry misses");
+        assert_eq!((l.expired, l.used), (2, 4));
     }
 }
