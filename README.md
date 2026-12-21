@@ -17,8 +17,9 @@
   reader refreshes a hot key while the rest keep reading it. The clients expose the two steps:
   `get(..).lease(..)` then `set(..).lease(token)` in Rust, `get(k, { lease })` then
   `set(k, v, { lease: token })` in TypeScript.
-- **Millisecond TTLs.** `SETEX` gives an entry a time to live. Expired entries go before any
-  live one is evicted.
+- **Millisecond TTLs.** `SETEX` gives an entry a time to live. Expired entries go before live
+  ones are evicted: every eviction checks both queue fronts, and a shard is searched whole for
+  them at most once per quarter of its entries in writes, so one that expired since may wait.
 - **The capacity bounds the process.** A chunk is as long as its entry (rounded up to 16
   bytes), chunks of every size are carved from one pool, and entries are moved out of sparsely
   used memory so that it can be reused, or returned, whole; values over 64 KiB get pages of

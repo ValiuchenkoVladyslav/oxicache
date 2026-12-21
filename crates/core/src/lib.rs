@@ -12,7 +12,9 @@
 //! it read the clock. Expired entries are reclaimed wherever a shard meets
 //! them: before any live entry is evicted, by a reader that finds one, and
 //! by the background walk [`spawn_crawler`] starts for the ones nobody
-//! reads.
+//! reads. Finding them all before an eviction walks the shard, so it is
+//! done at most once per quarter of the shard's entries in writes; in
+//! between, only the queue tails are checked.
 //!
 //! A write with a TTL may also ask for probabilistic early refresh (XFetch,
 //! see [`Ttl::with_early`]): near its deadline a read of the entry is now
