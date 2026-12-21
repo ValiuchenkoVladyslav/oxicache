@@ -16,9 +16,11 @@
 //! its queue's front it was, and [`Shard::arrange`] sorts the queues by
 //! that, to within a 64th of their length, once all is loaded.
 //!
-//! The file is a [`FileHeader`], then chunks: a length, and that many bytes
-//! of records. A record is 16 bytes (see [`Record`]), the key and the value.
-//! One longer than [`CHUNK`] has a chunk to itself. All in little endian.
+//! The file is a [`FileHeader`], then chunks: a CRC-32 of the rest of the
+//! chunk, a length, and that many bytes of records. A record is 16 bytes
+//! (see [`Record`]), the key and the value. One longer than [`CHUNK`] has a
+//! chunk to itself. All in little endian. A chunk that does not match its
+//! CRC is left out whole, before any of it is in the cache.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, ErrorKind};
@@ -26,6 +28,8 @@ use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use crc32fast::Hasher as Crc;
 
 use super::*;
 use crate::slab::sweep::Sweep;
@@ -35,8 +39,10 @@ const MAGIC: u64 = u64::from_le_bytes(*b"oxicach1");
 /// Most bytes of records a chunk of several has, and what one read or
 /// write of a longer record moves.
 const CHUNK: usize = 1 << 20;
-/// Bytes before a chunk's records: their length.
-const LEN: usize = 8;
+/// Bytes before a chunk's records: the CRC of all after it, and their
+/// length.
+const HEAD: usize = CRC + 8;
+const CRC: usize = 4;
 /// Bytes of a record before its key.
 const RECORD: usize = 16;
 /// Threads that save or load, at most: each may have a slab unit and a
@@ -74,6 +80,9 @@ pub struct Loaded {
     pub entries: usize,
     /// Entries in the file that there was no room for.
     pub left_out: usize,
+    /// Parts of the file, of 1 MiB or one larger entry, that were damaged,
+    /// and whose entries were left out besides.
+    pub damaged: usize,
 }
 
 struct FileHeader {
@@ -89,7 +98,8 @@ struct FileHeader {
     target: u64,
 }
 
-const FILE_HEADER: usize = 40;
+/// The magic number, the fields, and the CRC of both.
+const FILE_HEADER: usize = 44;
 
 impl FileHeader {
     fn encode(&self) -> [u8; FILE_HEADER] {
@@ -98,6 +108,8 @@ impl FileHeader {
         for (to, w) in b.as_chunks_mut::<8>().0.iter_mut().zip(words) {
             *to = w.to_le_bytes();
         }
+        let (words, crc) = b.split_at_mut(FILE_HEADER - CRC);
+        crc.copy_from_slice(&crc32fast::hash(words).to_le_bytes());
         b
     }
 
@@ -105,7 +117,8 @@ impl FileHeader {
         let mut b = [0; FILE_HEADER];
         file.read_exact_at(&mut b, 0)?;
         let word = |i: usize| u64::from_le_bytes(b[i * 8..][..8].try_into().unwrap());
-        if word(0) != MAGIC {
+        let (words, crc) = b.split_at(FILE_HEADER - CRC);
+        if word(0) != MAGIC || crc32fast::hash(words).to_le_bytes() != crc {
             return Err(malformed());
         }
         Ok(Self {
@@ -197,7 +210,7 @@ impl Record {
 
 #[cold]
 fn malformed() -> io::Error {
-    io::Error::new(ErrorKind::InvalidData, "not a snapshot, or damaged")
+    io::Error::new(ErrorKind::InvalidData, "the snapshot is damaged")
 }
 
 /// The wall clock less a reading of the deadlines' clock.
@@ -263,7 +276,8 @@ impl Snapshot {
     /// Open the snapshot here, if there is one, for [`Cache::load`], and
     /// remove it from its directory: it is loaded once at most, however the
     /// process ends, since the cache moves on from it. A file that is no
-    /// snapshot, or another user's, is an error and stays.
+    /// snapshot, not even a damaged one, or is another user's, is an error
+    /// and stays.
     pub fn take(&self) -> io::Result<Option<File>> {
         let open = OpenOptions::new()
             .read(true)
@@ -275,10 +289,14 @@ impl Snapshot {
             r => r?,
         };
         check_ours(&file)?;
-        FileHeader::read(&file).map_err(|e| match e.kind() {
-            ErrorKind::UnexpectedEof => malformed(),
-            _ => e,
-        })?;
+        let mut magic = [0; 8];
+        match file.read_exact_at(&mut magic, 0) {
+            Err(e) if e.kind() != ErrorKind::UnexpectedEof => return Err(e),
+            _ if magic != MAGIC.to_le_bytes() => {
+                return Err(io::Error::new(ErrorKind::InvalidData, "not a snapshot"));
+            }
+            _ => {}
+        }
         std::fs::remove_file(&self.path)?;
         // Before any of it is loaded: a power cut must not bring it back.
         self.sync_dir()?;
@@ -363,7 +381,7 @@ impl Target<'_> {
 /// One thread's side of the writing.
 struct Out<'a> {
     to: &'a Target<'a>,
-    /// The chunk being filled, its length still to be set.
+    /// The chunk being filled, its first [`HEAD`] bytes still to be set.
     buf: Vec<u8>,
     entries: u64,
     cost: u64,
@@ -373,7 +391,7 @@ impl<'a> Out<'a> {
     fn new(to: &'a Target<'a>) -> Self {
         Self {
             to,
-            buf: vec![0; LEN],
+            buf: vec![0; HEAD],
             entries: 0,
             cost: 0,
         }
@@ -390,16 +408,20 @@ impl<'a> Out<'a> {
         let record = Record::of(e).encode();
         let len = RECORD + key.len() + value.len();
         if len > CHUNK {
-            let mut head = Vec::with_capacity(LEN + RECORD + key.len());
+            let mut head = Vec::with_capacity(HEAD + RECORD + key.len());
+            head.extend_from_slice(&[0; CRC]);
             head.extend_from_slice(&(len as u64).to_le_bytes());
             head.extend_from_slice(&record);
             head.extend_from_slice(key);
-            let at = self.to.place(LEN + len);
+            let mut crc = Crc::new();
+            crc.update(&head[CRC..]);
+            let at = self.to.place(HEAD + len);
+            self.long_value(e, at + head.len() as u64, &mut crc);
+            head[..CRC].copy_from_slice(&crc.finalize().to_le_bytes());
             self.to.write(&head, at);
-            self.long_value(e, at + head.len() as u64);
             return;
         }
-        if self.buf.len() + len > LEN + CHUNK {
+        if self.buf.len() + len > HEAD + CHUNK {
             self.flush();
         }
         self.buf.extend_from_slice(&record);
@@ -407,9 +429,9 @@ impl<'a> Out<'a> {
         self.buf.extend_from_slice(value);
     }
 
-    /// Write the value of `e` at `at` a part at a time, and give back the
-    /// pages of each part if nobody else holds the entry.
-    fn long_value(&self, e: &Entry, mut at: u64) {
+    /// Write the value of `e` at `at` a part at a time, adding it to `crc`,
+    /// and give back the pages of each part if nobody else holds the entry.
+    fn long_value(&self, e: &Entry, mut at: u64, crc: &mut Crc) {
         let ours = e.class() == LARGE_CLASS && e.header().rc.load(Acquire) == 1;
         let (start, len) = (e.value_ptr(), e.value().len());
         let mut done = 0;
@@ -418,6 +440,7 @@ impl<'a> Out<'a> {
             // SAFETY: within the value. A slice of this part alone: the
             // parts before it may be discarded.
             let part = unsafe { std::slice::from_raw_parts(start.add(done), n) };
+            crc.update(part);
             self.to.write(part, at);
             if ours {
                 // SAFETY: the only handle is the caller's, which is
@@ -431,12 +454,14 @@ impl<'a> Out<'a> {
     }
 
     fn flush(&mut self) {
-        let len = self.buf.len() - LEN;
+        let len = self.buf.len() - HEAD;
         if len > 0 {
-            self.buf[..LEN].copy_from_slice(&(len as u64).to_le_bytes());
+            self.buf[CRC..HEAD].copy_from_slice(&(len as u64).to_le_bytes());
+            let crc = crc32fast::hash(&self.buf[CRC..]);
+            self.buf[..CRC].copy_from_slice(&crc.to_le_bytes());
             let at = self.to.place(self.buf.len());
             self.to.write(&self.buf, at);
-            self.buf.truncate(LEN);
+            self.buf.truncate(HEAD);
         }
     }
 
@@ -444,6 +469,28 @@ impl<'a> Out<'a> {
     fn finish(mut self) -> (u64, u64) {
         self.flush();
         (self.entries, self.cost)
+    }
+}
+
+/// A chunk to be read.
+struct Chunk {
+    /// Where its records start.
+    from: u64,
+    /// Their length.
+    len: usize,
+    /// What `sum`, now of the length alone, has to come to.
+    crc: [u8; CRC],
+    sum: Crc,
+}
+
+impl Chunk {
+    /// Fail unless all of the chunk was added to `sum`, and is as written.
+    fn check(self) -> io::Result<()> {
+        if self.sum.finalize().to_le_bytes() == self.crc {
+            Ok(())
+        } else {
+            Err(malformed())
+        }
     }
 }
 
@@ -457,44 +504,57 @@ struct Source<'a> {
     /// Records ranked below are left out: the cache is smaller than the
     /// one that was saved, and these were the next to go.
     from_rank: u64,
-    /// Records read.
+    /// Records read, but for those of damaged chunks.
     entries: AtomicU64,
+    /// Damaged chunks.
+    damaged: AtomicU64,
 }
 
 impl Source<'_> {
-    /// Where the records of the next chunk start, and their length.
-    fn next(&self) -> io::Result<Option<(u64, usize)>> {
+    fn next(&self) -> io::Result<Option<Chunk>> {
         let mut at = self.at.lock();
         if *at >= self.end {
             return Ok(None);
         }
-        let mut len = [0; LEN];
-        self.file.read_exact_at(&mut len, *at)?;
-        let len = u64::from_le_bytes(len);
-        let from = *at + LEN as u64;
+        let mut head = [0; HEAD];
+        self.file.read_exact_at(&mut head, *at)?;
+        let (&crc, len) = head.split_first_chunk().expect("longer");
+        let mut sum = Crc::new();
+        sum.update(len);
+        let len = u64::from_le_bytes(len.try_into().unwrap());
+        let from = *at + HEAD as u64;
+        // Without its length there is no telling where the next one is.
         if len < RECORD as u64 || len > self.end.saturating_sub(from) {
             return Err(malformed());
         }
         *at = from + len;
-        Ok(Some((from, len as usize)))
+        let len = len as usize;
+        Ok(Some(Chunk {
+            from,
+            len,
+            crc,
+            sum,
+        }))
     }
 
-    /// Read a chunk into `cache`. `built` has a list per shard, empty
+    /// Read `chunk` into `cache`. `built` has a list per shard, empty
     /// between calls: the chunk's entries are stored a shard at a time.
     fn load(
         &self,
         cache: &Cache,
-        from: u64,
-        len: usize,
+        mut chunk: Chunk,
         buf: &mut Vec<u8>,
         built: &mut [Vec<Entry>],
     ) -> io::Result<()> {
+        let Chunk { from, len, .. } = chunk;
         if len > CHUNK {
-            return self.load_long(cache, from, len);
+            return self.load_long(cache, chunk);
         }
         buf.resize(len, 0);
         self.file.read_exact_at(buf, from)?;
         punch(self.file, from, len);
+        chunk.sum.update(buf);
+        chunk.check()?;
         let mut rest = &buf[..];
         let mut entries = 0;
         while let Some((head, data)) = rest.split_first_chunk() {
@@ -529,7 +589,8 @@ impl Source<'_> {
 
     /// Read the one record of a chunk longer than [`CHUNK`], its value
     /// straight into its entry.
-    fn load_long(&self, cache: &Cache, mut from: u64, len: usize) -> io::Result<()> {
+    fn load_long(&self, cache: &Cache, mut chunk: Chunk) -> io::Result<()> {
+        let Chunk { mut from, len, .. } = chunk;
         let mut head = [0; RECORD];
         self.file.read_exact_at(&mut head, from)?;
         let r = Record::decode(&head);
@@ -537,14 +598,16 @@ impl Source<'_> {
         if len != RECORD + r.key_len() + vlen {
             return Err(malformed());
         }
-        self.entries.fetch_add(1, Relaxed);
+        chunk.sum.update(&head);
         let mut key = vec![0; r.key_len()];
         from += RECORD as u64;
         self.file.read_exact_at(&mut key, from)?;
+        chunk.sum.update(&key);
         from += key.len() as u64;
         let fits = check_fits(&key, vlen, cache.capacity / cache.shards.len());
         if r.rank() < self.from_rank || fits.is_err() {
             punch(self.file, from, vlen);
+            self.entries.fetch_add(1, Relaxed);
             return Ok(());
         }
         let mut v = Vacant::new(&key, vlen, Ttl(1 | u64::from(r.early()) << TTL_BITS));
@@ -553,9 +616,12 @@ impl Source<'_> {
             let part = &mut part[..CHUNK.min(v.remaining())];
             self.file.read_exact_at(part, from)?;
             punch(self.file, from, part.len());
+            chunk.sum.update(part);
             v.extend(part);
             from += part.len() as u64;
         }
+        chunk.check()?;
+        self.entries.fetch_add(1, Relaxed);
         let (shard, hash) = cache.locate(&key);
         let e = v.finish(hash, r.deadline(self.shift));
         r.restore(&e);
@@ -691,8 +757,9 @@ impl Cache {
     /// eviction, as a smaller cache does, and any too large for a shard.
     ///
     /// Entries are taken as they were written: those that have expired
-    /// since are loaded and go as expired entries do. On an error the
-    /// entries loaded before it stay.
+    /// since are loaded and go as expired entries do. Damaged parts of the
+    /// file are left out. On an error, which is where the rest of it cannot
+    /// be made out, the entries loaded before stay.
     pub fn load(&mut self, file: File) -> io::Result<Loaded> {
         let header = FileHeader::read(&file)?;
         let over = header.cost.saturating_sub(self.capacity as u64);
@@ -704,13 +771,19 @@ impl Cache {
             shift: header.wall.saturating_sub(wall_less(self.now())),
             from_rank: from_rank as u64,
             entries: AtomicU64::new(0),
+            damaged: AtomicU64::new(0),
         };
         let (n, cache) = (threads(self.capacity), &*self);
         let read = on_threads(n, || {
             let mut buf = Vec::new();
             let mut built: Vec<Vec<Entry>> = cache.shards.iter().map(|_| Vec::new()).collect();
-            while let Some((from, len)) = source.next()? {
-                source.load(cache, from, len, &mut buf, &mut built)?;
+            while let Some(chunk) = source.next()? {
+                match source.load(cache, chunk, &mut buf, &mut built) {
+                    Err(e) if e.kind() == ErrorKind::InvalidData => {
+                        source.damaged.fetch_add(1, Relaxed);
+                    }
+                    r => r?,
+                }
             }
             Ok(())
         });
@@ -737,6 +810,7 @@ impl Cache {
         Ok(Loaded {
             entries,
             left_out: source.entries.into_inner() as usize - entries,
+            damaged: source.damaged.into_inner() as usize,
         })
     }
 }

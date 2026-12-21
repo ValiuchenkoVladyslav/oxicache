@@ -85,7 +85,8 @@ already sets it, so only bare-metal deployments need to.
 - On SIGTERM or SIGINT, once connections have drained (2 s at most), every unexpired entry is
   written to the file and its memory given back as it is, so that file and process together stay
   within what the process took before, on tmpfs too. The file appears under its name once it is
-  complete; a save that fails or is killed leaves a cold start.
+  complete; a save that fails or is killed leaves a cold start. It carries a CRC-32 per MiB (or
+  larger entry); a part that does not match when it is loaded is left out, with a warning.
 - At startup the file is loaded before the listeners open, so clients are refused, not kept
   waiting, meanwhile. It is removed as loading begins, so it is never loaded twice, and tmpfs
   memory is given back as it is read. Capacity and CPU count may have changed. With less capacity

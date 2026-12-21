@@ -207,6 +207,12 @@ fn load(cache: &mut Cache, snapshot: &Snapshot) -> std::io::Result<()> {
     let read = cache.load(file);
     let took = start.elapsed();
     match read {
+        Ok(l) if l.damaged > 0 => warn!(
+            entries = l.entries,
+            left_out = l.left_out,
+            damaged_parts = l.damaged,
+            "snapshot damaged, only partly loaded"
+        ),
         Ok(l) => info!(
             entries = l.entries,
             left_out = l.left_out,

@@ -147,10 +147,9 @@ fn deadlines_hold_and_the_expired_are_not_saved() {
     let mut c = Cache::for_tests(8 << 20, 2);
     c.advance(100_000);
     let file = hold(&d).take().unwrap().unwrap();
-    let mut b = [0; 8];
-    file.read_exact_at(&mut b, 16).unwrap();
-    let earlier = i64::from_le_bytes(b) - 200_000;
-    file.write_all_at(&earlier.to_le_bytes(), 16).unwrap();
+    let mut header = FileHeader::read(&file).unwrap();
+    header.wall -= 200_000;
+    file.write_all_at(&header.encode(), 0).unwrap();
     c.load(file).unwrap();
     assert_eq!(c.len(), 2_000);
     assert!(c.get(&key(1_000)).is_none());
@@ -231,7 +230,7 @@ fn a_damaged_file_loads_what_it_can() {
     }
     c.save(&hold(&d)).unwrap();
     let whole = std::fs::read(d.file()).unwrap();
-    for (len, some) in [(40, false), (whole.len() - 1, true)] {
+    for (len, some) in [(8, false), (FILE_HEADER, false), (whole.len() - 1, true)] {
         std::fs::write(d.file(), &whole[..len]).unwrap();
         let mut c = Cache::for_tests(64 << 20, 2);
         c.load(hold(&d).take().unwrap().unwrap()).unwrap_err();
@@ -240,26 +239,82 @@ fn a_damaged_file_loads_what_it_can() {
             assert!(c.get(&key(i)).is_none_or(|e| e.value() == [7; 200]));
         }
     }
-    // A record that claims more than its chunk has.
-    let mut bad = whole.clone();
-    bad[FILE_HEADER + LEN + 12..][..4].fill(0xff);
-    std::fs::write(d.file(), &bad).unwrap();
-    let mut c = Cache::for_tests(64 << 20, 2);
-    c.load(hold(&d).take().unwrap().unwrap()).unwrap_err();
+    // Whatever is damaged, no wrong value is loaded, nor any of the chunk
+    // it is in; the rest is.
+    let load = |bytes: &[u8]| {
+        std::fs::write(d.file(), bytes).unwrap();
+        let mut c = Cache::for_tests(64 << 20, 2);
+        let r = c.load(hold(&d).take().unwrap().unwrap());
+        for i in 0..20_000 {
+            assert!(c.get(&key(i)).is_none_or(|e| e.value() == [7; 200]));
+        }
+        (r, c.len())
+    };
+    let len = |at: usize| u64::from_le_bytes(whole[at + CRC..][..8].try_into().unwrap()) as usize;
+    let first = FILE_HEADER..FILE_HEADER + HEAD + len(FILE_HEADER);
+    let records = first.start + HEAD;
+    for at in [
+        first.start,           // the CRC
+        records + 1,           // a deadline
+        records + 12,          // a value's length
+        records + RECORD,      // a key
+        records + RECORD + 50, // a value
+        first.end - 1,
+    ] {
+        let mut bad = whole.clone();
+        bad[at] ^= 0x10;
+        let (r, len) = load(&bad);
+        let l = r.unwrap();
+        assert_eq!((l.damaged, l.left_out, l.entries), (1, 0, len), "{at}");
+        assert!(len > 10_000 && len < 20_000, "{at}: {len}");
+    }
+    // Without the header nothing can be told; without a chunk's length,
+    // nothing after it.
+    for at in [9, 17, FILE_HEADER - 1, first.start + CRC + 6] {
+        let mut bad = whole.clone();
+        bad[at] ^= 0x10;
+        load(&bad).0.unwrap_err();
+    }
 
-    // An impossible clock, and the same chunk again: a key twice is no
-    // snapshot.
-    let n = u64::from_le_bytes(whole[FILE_HEADER..][..LEN].try_into().unwrap()) as usize;
-    let chunk = FILE_HEADER..FILE_HEADER + LEN + n;
-    let mut twice = whole[..chunk.end].to_vec();
-    twice.extend_from_slice(&whole[chunk]);
-    let end = twice.len() as u64;
-    twice[8..16].copy_from_slice(&end.to_le_bytes());
-    twice[16..24].copy_from_slice(&i64::MIN.to_le_bytes());
-    std::fs::write(d.file(), &twice).unwrap();
-    let mut c = Cache::for_tests(64 << 20, 2);
-    c.load(hold(&d).take().unwrap().unwrap()).unwrap_err();
-    assert!(!c.is_empty());
+    // Sound by its CRCs, but no save's: an impossible clock, and the same
+    // chunk twice.
+    let mut twice = whole[..first.end].to_vec();
+    twice.extend_from_slice(&whole[first]);
+    let header = FileHeader {
+        end: twice.len() as u64,
+        wall: i64::MIN,
+        cost: 0,
+        target: u64::MAX,
+    };
+    twice[..FILE_HEADER].copy_from_slice(&header.encode());
+    let (r, len) = load(&twice);
+    assert!(r.unwrap().damaged >= 1);
+    assert!(len > 0);
+}
+
+/// An entry with a chunk to itself is checked before it is stored too.
+#[test]
+fn a_damaged_long_value_is_left_out() {
+    let _alone = TESTS.lock();
+    let d = Dir::new("long");
+    let c = Cache::for_tests(64 << 20, 1);
+    c.set(b"long", &vec![7; 3 * CHUNK + 5]).unwrap();
+    c.set(b"short", b"v").unwrap();
+    c.save(&hold(&d)).unwrap();
+    let whole = std::fs::read(d.file()).unwrap();
+    let c = load(&d, 64 << 20, 1);
+    assert!(c.get(b"long").unwrap().value() == vec![7; 3 * CHUNK + 5]);
+    let value = whole.windows(64).position(|w| w == [7; 64]).unwrap();
+    for at in [value - 1, value, value + 2 * CHUNK, value + 3 * CHUNK + 4] {
+        let mut bad = whole.clone();
+        bad[at] ^= 1;
+        std::fs::write(d.file(), &bad).unwrap();
+        let mut c = Cache::for_tests(64 << 20, 1);
+        let l = c.load(hold(&d).take().unwrap().unwrap()).unwrap();
+        assert_eq!((l.entries, l.left_out, l.damaged), (1, 0, 1), "{at}");
+        assert!(c.get(b"long").is_none());
+        assert_eq!(c.get(b"short").unwrap().value(), b"v");
+    }
 }
 
 /// What is not a snapshot of ours is refused and left alone.
