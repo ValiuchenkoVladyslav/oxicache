@@ -451,6 +451,7 @@ impl Conn {
         let (tx, rx) = mpsc::channel::<Request>(1024);
         let (pending_tx, pending_rx) = mpsc::unbounded_channel::<Answer>();
         let (stop_tx, stop_rx) = oneshot::channel();
+        let (gone_tx, gone_rx) = oneshot::channel();
         let lost = Arc::new(OnceLock::new());
         let loss = Loss {
             why: lost.clone(),
@@ -462,9 +463,10 @@ impl Conn {
             pending_tx,
             keepalive,
             stop_rx,
+            gone_tx,
             loss.clone(),
         ));
-        let reader = tokio::spawn(read_loop(r, pending_rx, stop_tx, loss));
+        let reader = tokio::spawn(read_loop(r, pending_rx, stop_tx, gone_rx, loss));
         Arc::new(Self {
             tx,
             lost,
@@ -1197,15 +1199,20 @@ const YIELD_BELOW: usize = BUF / 4;
 /// Writes requests as they come, handing each one's reply to the reader in
 /// the same order. When it stops, the requests still queued go back to
 /// their callers unsent, bodies and all, so a caller can re-issue one
-/// without keeping a copy.
+/// without keeping a copy, and `gone` is dropped, which stops the reader.
 async fn write_loop<W: AsyncWrite + Unpin>(
     w: W,
     mut rx: mpsc::Receiver<Request>,
     pending: mpsc::UnboundedSender<Answer>,
     keepalive: Duration,
     stop: oneshot::Receiver<()>,
+    gone: oneshot::Sender<()>,
     lost: Loss,
 ) {
+    // Dropped on return, which is what stops the reader: a connection that
+    // can no longer write can no longer be asked anything, and the replies
+    // it still owes may never come.
+    let _gone = gone;
     write_requests(w, &mut rx, pending, keepalive, stop, lost).await;
     rx.close();
     while let Ok((_, body, reply)) = rx.try_recv() {
@@ -1288,8 +1295,11 @@ async fn write_requests<W: AsyncWrite + Unpin>(
         if let Err(_e) = out.flush(&mut w).await {
             #[cfg(feature = "tracing")]
             tracing::debug!(error = %_e, "write failed");
-            // Dropping the write half shuts the socket down for writing, so
-            // the reader sees EOF and fails the callers still queued.
+            // The reader is told directly (by `gone`, dropped when the
+            // writer returns) and fails the callers still queued. Waiting
+            // for EOF instead would depend on the peer: dropping a TLS
+            // stream's write half (`tokio::io::split`) sends nothing, so a
+            // peer that keeps the connection open would leave them hanging.
             lost.record(Lost::Transient);
             return;
         }
@@ -1297,13 +1307,15 @@ async fn write_requests<W: AsyncWrite + Unpin>(
     }
 }
 
-/// Reads responses and hands each to the oldest pending caller. Records
-/// why it stopped before it returns, because returning drops `pending`
-/// and that is what wakes the callers who then ask.
+/// Reads responses and hands each to the oldest pending caller, until the
+/// stream ends or the writer stops (`writer_gone` resolves). Records why
+/// it stopped before it returns, because returning drops `pending` and
+/// that is what wakes the callers who then ask.
 async fn read_loop<R: AsyncRead + Unpin>(
     mut r: R,
     mut pending: mpsc::UnboundedReceiver<Answer>,
     stop: oneshot::Sender<()>,
+    mut writer_gone: oneshot::Receiver<()>,
     lost: Loss,
 ) {
     // Dropped on return, which is what stops the writer.
@@ -1349,7 +1361,13 @@ async fn read_loop<R: AsyncRead + Unpin>(
         if let Some(why) = stop {
             break why;
         }
-        match reader.fill(&mut r).await {
+        let filled = tokio::select! {
+            biased;
+            filled = reader.fill(&mut r) => filled,
+            // A writer that stopped (a failed write) has already said why.
+            _ = &mut writer_gone => break Lost::Transient,
+        };
+        match filled {
             Ok(true) => {}
             _ => break Lost::Transient,
         }
@@ -1385,6 +1403,7 @@ mod tests {
         // The reader is gone: the writer stops at the first request.
         let (pending, _) = mpsc::unbounded_channel::<Answer>();
         let (_stop_tx, stop) = oneshot::channel();
+        let (gone, _gone_rx) = oneshot::channel();
         let mut replies = Vec::new();
         for body in [Body::copy(b"key"), Body::from(Bytes::from(vec![7; 100]))] {
             let (reply, rx) = oneshot::channel();
@@ -1401,6 +1420,7 @@ mod tests {
             pending,
             Duration::from_secs(60),
             stop,
+            gone,
             lost,
         )
         .await;
@@ -1419,5 +1439,53 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// A sink that refuses every write, as a socket the network dropped.
+    struct Broken;
+
+    impl AsyncWrite for Broken {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A failed write ends the connection even when the read side stays
+    /// open, as it does over TLS, where dropping the write half of a split
+    /// stream sends the peer nothing: the call fails rather than waiting
+    /// for a reply that will never come.
+    #[tokio::test]
+    async fn a_failed_write_fails_the_call_though_the_peer_stays() {
+        let (r, _peer) = tokio::io::duplex(64);
+        let conn = Conn::spawn(
+            r,
+            Broken,
+            Duration::from_secs(60),
+            Arc::new(AtomicU64::new(0)),
+        );
+        let sent =
+            tokio::time::timeout(Duration::from_secs(5), conn.send(Op::Ping, Body::copy(b"")))
+                .await
+                .expect("the call waited on a connection that cannot write");
+        assert!(matches!(sent, Err(Error::Closed)), "{sent:?}");
+        assert!(matches!(conn.lost(), Some(Lost::Transient)));
     }
 }
