@@ -373,11 +373,12 @@ one cluster has to agree on the mapping, so the recipe is fixed:
   has taken a server out of the ring, the key goes to the next point clockwise whose server is
   live.
 
-The **name** is the ring identity and is hashed character for character. The Rust client names a server by
-its `SocketAddr` printed — `10.0.0.1:4433`, IPv6 in canonical short form as
-`[2001:db8::1]:4433` — and the TypeScript client by the `name` it was given. Naming one server
-`cache-a:4433` in one client and `10.0.0.1:4433` in another gives two different rings, and so
-does `[2001:0db8::1]:4433`.
+The **name** is the ring identity and is hashed character for character: both clients name a
+server by the address as it was written (`host:port`, IPv6 in brackets), never a canonical form
+of it. Naming one server `cache-a:4433` in one client and `10.0.0.1:4433` in another gives two
+different rings, and so do `[2001:0db8::1]:4433` and `[2001:db8::1]:4433`. The Rust client
+resolves a host name on every (re)connect; a Rust `SocketAddr` given in place of a string is
+named as it prints, which for IPv6 is the canonical short form.
 
 `testdata/ring.tsv` pins both implementations to the same answers; a third client can use it as
 its own fixture. Regenerate it with `UPDATE_RING_FIXTURE=1 cargo test -p oxicache-client`.

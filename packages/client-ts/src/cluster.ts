@@ -60,7 +60,8 @@ export const DEFAULT_FAILOVER: Failover = { failures: 2, retryMs: 30_000 };
 export interface ClusterNode {
   /**
    * The server's identity on the ring, which every client of the cluster must
-   * use too: the address as written, `10.0.0.1:4433`, as the Rust client does.
+   * use too: the address as written, `10.0.0.1:4433` or `cache-a:4433`, hashed
+   * character for character, as the Rust client does.
    */
   readonly name: string;
   /**

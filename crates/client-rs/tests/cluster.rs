@@ -69,11 +69,28 @@ async fn cluster(addrs: &[SocketAddr], retry: Duration) -> Cluster {
         .unwrap()
 }
 
+/// [`Cluster::node_for`] and [`Cluster::live`] name servers as they were
+/// given; these tests give socket addresses, so read them back as such.
+trait Addrs {
+    fn owner(&self, key: impl AsRef<[u8]>) -> SocketAddr;
+    fn live_addrs(&self) -> Vec<SocketAddr>;
+}
+
+impl Addrs for Cluster {
+    fn owner(&self, key: impl AsRef<[u8]>) -> SocketAddr {
+        self.node_for(key).parse().unwrap()
+    }
+
+    fn live_addrs(&self) -> Vec<SocketAddr> {
+        self.live().iter().map(|a| a.parse().unwrap()).collect()
+    }
+}
+
 /// A key the ring gives to `addr`, found by trying keys in order.
 fn key_on(c: &Cluster, addr: SocketAddr) -> String {
     (0..10_000)
         .map(|i| format!("key:{i}"))
-        .find(|k| c.node_for(k) == addr)
+        .find(|k| c.owner(k) == addr)
         .expect("some key of 10 000 lands on every server")
 }
 
@@ -93,7 +110,7 @@ async fn every_key_lives_on_exactly_one_server() {
     }
     let mut held = vec![0; servers.len()];
     for k in &keys {
-        let owner = c.node_for(k);
+        let owner = c.owner(k);
         for (i, (addr, client)) in direct.iter().enumerate() {
             let got = client.get::<u32>(k).await.unwrap();
             if *addr == owner {
@@ -119,7 +136,7 @@ async fn clusters_agree_on_where_a_key_lives() {
     .await;
     for i in 0..500 {
         let key = format!("user:{i}");
-        assert_eq!(forward.node_for(&key), backward.node_for(&key), "{key}");
+        assert_eq!(forward.owner(&key), backward.owner(&key), "{key}");
     }
 }
 
@@ -135,8 +152,8 @@ async fn a_server_that_stops_answering_is_dropped_and_its_keys_move() {
     // The call that finds the server down is the one that fails.
     let err = c.get::<u8>(&key).await.unwrap_err();
     assert!(matches!(err, Error::Io(_) | Error::Closed), "{err}");
-    assert_eq!(c.live(), addrs[1..], "the dead server left the ring");
-    assert_ne!(c.node_for(&key), gone);
+    assert_eq!(c.live_addrs(), addrs[1..], "the dead server left the ring");
+    assert_ne!(c.owner(&key), gone);
 
     // The next call goes to the server that took the key over, where it is
     // cold: nothing is copied between servers.
@@ -146,7 +163,7 @@ async fn a_server_that_stops_answering_is_dropped_and_its_keys_move() {
     // Keys that never belonged to it are untouched.
     for i in 0..100 {
         let k = format!("elsewhere:{i}");
-        if c.node_for(&k) != gone {
+        if c.owner(&k) != gone {
             c.set(&k, 7u8).await.unwrap();
             assert_eq!(c.get::<u8>(&k).await.unwrap(), Some(7));
         }
@@ -162,18 +179,18 @@ async fn a_dropped_server_is_let_back_in_after_the_retry() {
     let key = key_on(&c, dying.addr());
     let gone = dying.stop().await;
     c.get::<u8>(&key).await.unwrap_err();
-    assert_eq!(c.live().len(), 2);
+    assert_eq!(c.live_addrs().len(), 2);
 
     // Still out while the retry window lasts, whatever happens on the way.
-    assert_ne!(c.node_for(&key), gone);
+    assert_ne!(c.owner(&key), gone);
     let back = Served::bind(gone);
     assert_eq!(back.addr(), gone);
     tokio::time::sleep(retry + Duration::from_millis(100)).await;
 
-    assert_eq!(c.node_for(&key), gone, "the key belongs to it again");
+    assert_eq!(c.owner(&key), gone, "the key belongs to it again");
     c.set(&key, 3u8).await.unwrap();
     assert_eq!(c.get::<u8>(&key).await.unwrap(), Some(3));
-    assert_eq!(c.live().len(), 3, "one answer puts it back for good");
+    assert_eq!(c.live_addrs().len(), 3, "one answer puts it back for good");
 }
 
 #[tokio::test]
@@ -186,18 +203,18 @@ async fn a_cluster_that_is_all_down_still_tries_the_key_owner() {
     for key in &keys {
         c.get::<u8>(key).await.unwrap_err();
     }
-    assert!(c.live().is_empty(), "both servers dropped");
+    assert!(c.live_addrs().is_empty(), "both servers dropped");
     // With nothing in the ring a key still goes to its own server, which is
     // what finds out that server is back.
     let back = Served::bind(gone);
     assert_eq!(back.addr(), gone);
-    assert_eq!(c.node_for(&keys[0]), gone);
+    assert_eq!(c.owner(&keys[0]), gone);
     assert_eq!(c.get::<u8>(&keys[0]).await.unwrap(), None);
-    assert_eq!(c.live(), vec![gone], "one answer, one server back");
+    assert_eq!(c.live_addrs(), vec![gone], "one answer, one server back");
     // The one still down keeps none of its keys: with a server in the ring
     // again they go to it rather than to the server that is not answering.
-    assert!(!c.live().contains(&other));
-    assert_eq!(c.node_for(&keys[1]), gone);
+    assert!(!c.live_addrs().contains(&other));
+    assert_eq!(c.owner(&keys[1]), gone);
     assert_eq!(c.get::<u8>(&keys[1]).await.unwrap(), None);
 }
 
@@ -220,7 +237,11 @@ async fn a_refused_call_is_not_a_failed_server() {
             "{err}"
         );
     }
-    assert_eq!(c.live(), addrs, "a refusal is the call's, not the server's");
+    assert_eq!(
+        c.live_addrs(),
+        addrs,
+        "a refusal is the call's, not the server's"
+    );
     c.set("small", 1u8).await.unwrap();
 }
 
@@ -237,8 +258,8 @@ async fn without_a_policy_a_key_never_leaves_its_server() {
         let err = c.get::<u8>(&key).await.unwrap_err();
         assert!(matches!(err, Error::Io(_) | Error::Closed), "{err}");
     }
-    assert_eq!(c.node_for(&key), gone, "no failover, no move");
-    assert_eq!(c.live(), addrs);
+    assert_eq!(c.owner(&key), gone, "no failover, no move");
+    assert_eq!(c.live_addrs(), addrs);
     // Every other server keeps serving its own share.
     let elsewhere = key_on(&c, addrs[1]);
     c.set(&elsewhere, 1u8).await.unwrap();
@@ -250,7 +271,7 @@ async fn a_batch_is_split_over_the_servers_and_answered_in_order() {
     let (_servers, addrs) = servers(3);
     let c = cluster(&addrs, Duration::from_secs(30)).await;
     let keys: Vec<String> = (0..60).map(|i| format!("item:{i}")).collect();
-    let mut owners: Vec<SocketAddr> = keys.iter().map(|k| c.node_for(k)).collect();
+    let mut owners: Vec<SocketAddr> = keys.iter().map(|k| c.owner(k)).collect();
     owners.sort_unstable();
     owners.dedup();
     assert_eq!(owners.len(), 3, "the keys must span the cluster");
@@ -299,7 +320,7 @@ async fn a_batch_of_one_server_s_keys_goes_to_that_server() {
     let out = c.batch(b).await.unwrap();
     out.get(write).unwrap();
     assert_eq!(out.get(read).unwrap(), Some(1), "a get after its own set");
-    assert_eq!(c.node_for(&key), addrs[1]);
+    assert_eq!(c.owner(&key), addrs[1]);
 }
 
 #[tokio::test]
@@ -309,7 +330,7 @@ async fn a_batch_fails_while_one_of_its_servers_is_down_and_moves_on_after() {
     let dying = servers.remove(0);
     let gone = dying.stop().await;
     let keys: Vec<String> = (0..60).map(|i| format!("item:{i}")).collect();
-    assert!(keys.iter().any(|k| c.node_for(k) == gone));
+    assert!(keys.iter().any(|k| c.owner(k) == gone));
 
     let mut b = Batch::new();
     for k in &keys {
@@ -317,7 +338,7 @@ async fn a_batch_fails_while_one_of_its_servers_is_down_and_moves_on_after() {
     }
     let err = c.batch(b).await.unwrap_err();
     assert!(matches!(err, Error::Io(_) | Error::Closed), "{err}");
-    assert_eq!(c.live(), addrs[1..]);
+    assert_eq!(c.live_addrs(), addrs[1..]);
 
     // With the server out of the ring the same batch is served by the two
     // that are left.
@@ -347,7 +368,7 @@ async fn one_server_is_a_cluster_too() {
     let c = cluster(&addrs, Duration::from_secs(30)).await;
     c.set("k", 1u8).await.unwrap();
     assert_eq!(c.get::<u8>("k").await.unwrap(), Some(1));
-    assert_eq!(c.node_for("k"), addrs[0]);
+    assert_eq!(c.owner("k"), addrs[0]);
     assert!(c.del("k").await.unwrap());
     c.set("k", 2u8).await.unwrap();
     assert_eq!(c.getdel::<u8>("k").await.unwrap(), Some(2));
@@ -362,7 +383,7 @@ async fn a_server_that_is_down_at_connect_starts_out_of_the_ring() {
     let (mut servers, addrs) = servers(3);
     let gone = servers.remove(0).stop().await;
     let c = cluster(&addrs, Duration::from_millis(300)).await;
-    assert_eq!(c.live(), addrs[1..], "nothing is sent to it first");
+    assert_eq!(c.live_addrs(), addrs[1..], "nothing is sent to it first");
     let key = format!("key:{}", 1);
     c.set(&key, 1u8).await.unwrap();
     assert_eq!(c.get::<u8>(&key).await.unwrap(), Some(1));
@@ -370,7 +391,7 @@ async fn a_server_that_is_down_at_connect_starts_out_of_the_ring() {
     // is down, and the error names the reason.
     let err = c.ping().await.unwrap_err();
     assert!(matches!(err, Error::Io(_) | Error::Closed), "{err}");
-    assert_ne!(c.node_for(&key), gone);
+    assert_ne!(c.owner(&key), gone);
 }
 
 #[tokio::test]
@@ -442,11 +463,11 @@ async fn the_default_policy_takes_two_failures() {
     let key = key_on(&c, dying.addr());
     let gone = dying.stop().await;
     c.get::<u8>(&key).await.unwrap_err();
-    assert_eq!(c.live(), addrs, "one failure is not enough");
-    assert_eq!(c.node_for(&key), gone);
+    assert_eq!(c.live_addrs(), addrs, "one failure is not enough");
+    assert_eq!(c.owner(&key), gone);
     c.get::<u8>(&key).await.unwrap_err();
-    assert_eq!(c.live(), addrs[1..], "the second drops it");
-    assert_ne!(c.node_for(&key), gone);
+    assert_eq!(c.live_addrs(), addrs[1..], "the second drops it");
+    assert_ne!(c.owner(&key), gone);
 }
 
 #[tokio::test]
@@ -458,15 +479,15 @@ async fn a_ping_finds_a_dropped_server_before_its_retry_is_due() {
     let key = key_on(&c, dying.addr());
     let gone = dying.stop().await;
     c.get::<u8>(&key).await.unwrap_err();
-    assert_eq!(c.live(), addrs[1..]);
+    assert_eq!(c.live_addrs(), addrs[1..]);
 
     let back = Served::bind(gone);
     assert_eq!(back.addr(), gone);
     // Still out: the window has 300 s to run and nothing has asked.
-    assert_ne!(c.node_for(&key), gone);
+    assert_ne!(c.owner(&key), gone);
     c.ping().await.unwrap();
-    assert_eq!(c.live(), addrs, "the answer to the ping put it back");
-    assert_eq!(c.node_for(&key), gone);
+    assert_eq!(c.live_addrs(), addrs, "the answer to the ping put it back");
+    assert_eq!(c.owner(&key), gone);
 }
 
 #[tokio::test]
@@ -476,14 +497,14 @@ async fn the_servers_a_failed_batch_did_reach_keep_their_share() {
     let dying = servers.remove(0);
     let gone = dying.stop().await;
     let keys: Vec<String> = (0..60).map(|i| format!("item:{i}")).collect();
-    assert!(keys.iter().any(|k| c.node_for(k) == gone));
+    assert!(keys.iter().any(|k| c.owner(k) == gone));
 
     // Whose share is whose has to be read before the batch: the failure
     // drops the server that is down, and its keys move to the other one.
     let mine: Vec<(usize, String)> = keys
         .iter()
         .enumerate()
-        .filter(|(_, k)| c.node_for(k) == addrs[1])
+        .filter(|(_, k)| c.owner(k) == addrs[1])
         .map(|(i, k)| (i, k.clone()))
         .collect();
     assert!(!mine.is_empty());
@@ -507,8 +528,8 @@ async fn a_server_that_answers_a_batch_short_is_an_error() {
     let addrs = vec![real.addr(), miscounting];
     let c = cluster(&addrs, Duration::from_secs(30)).await;
     let keys: Vec<String> = (0..60).map(|i| format!("item:{i}")).collect();
-    assert!(keys.iter().any(|k| c.node_for(k) == miscounting));
-    assert!(keys.iter().any(|k| c.node_for(k) == real.addr()));
+    assert!(keys.iter().any(|k| c.owner(k) == miscounting));
+    assert!(keys.iter().any(|k| c.owner(k) == real.addr()));
 
     let mut b = Batch::new();
     for k in &keys {
@@ -529,7 +550,7 @@ async fn tls_spreads_keys_over_the_servers_too() {
         .await
         .unwrap();
     let keys: Vec<String> = (0..60).map(|i| format!("tls:{i}")).collect();
-    let mut owners: Vec<SocketAddr> = keys.iter().map(|k| c.node_for(k)).collect();
+    let mut owners: Vec<SocketAddr> = keys.iter().map(|k| c.owner(k)).collect();
     owners.sort_unstable();
     owners.dedup();
     assert_eq!(owners.len(), 3, "the keys must span the cluster");
@@ -635,7 +656,7 @@ async fn set_ex_goes_to_the_key_owner() {
     c.batch(b).await.unwrap();
     c.set("single", 1u8).ex(ttl).await.unwrap();
     for (i, k) in keys.iter().enumerate() {
-        let owner = Client::connect(c.node_for(k), "t").await.unwrap();
+        let owner = Client::connect(c.owner(k), "t").await.unwrap();
         assert_eq!(owner.get::<u32>(k).await.unwrap(), Some(i as u32), "{k}");
     }
     assert_eq!(c.get::<u8>("single").await.unwrap(), Some(1));
@@ -659,7 +680,7 @@ async fn set_ex_early_goes_to_the_key_owner() {
     c.batch(b).await.unwrap();
     c.set("single", 1u8).ex(ttl).early(early).await.unwrap();
     for (i, k) in keys.iter().enumerate() {
-        let owner = Client::connect(c.node_for(k), "t").await.unwrap();
+        let owner = Client::connect(c.owner(k), "t").await.unwrap();
         assert_eq!(owner.get::<u32>(k).await.unwrap(), Some(i as u32), "{k}");
     }
     assert_eq!(c.get::<u8>("single").await.unwrap(), Some(1));
@@ -679,7 +700,7 @@ async fn a_silent_server_is_never_dropped_and_its_calls_wait() {
     let retry = Duration::from_millis(100);
     // Down at connect, so this cluster gets going without it.
     let c = cluster(&addrs, retry).await;
-    assert_eq!(c.live(), [good.addr()]);
+    assert_eq!(c.live_addrs(), [good.addr()]);
 
     // Back, accepting and holding connections without a word.
     let silent = tokio::net::TcpListener::bind(silent_addr).await.unwrap();
@@ -698,7 +719,7 @@ async fn a_silent_server_is_never_dropped_and_its_calls_wait() {
     for _ in 0..3 {
         assert!(tokio::time::timeout(wait, c.get::<u8>(&key)).await.is_err());
     }
-    assert_eq!(c.live(), addrs, "a silent server stays in the ring");
+    assert_eq!(c.live_addrs(), addrs, "a silent server stays in the ring");
 }
 
 /// A server that answers AUTH and PING but closes each connection once it
@@ -752,16 +773,20 @@ async fn one_lost_connection_is_one_failure() {
     let c = Cluster::connect(addrs.clone(), "t").await.unwrap();
     let keys: Vec<String> = (0..10_000)
         .map(|i| format!("key:{i}"))
-        .filter(|k| c.node_for(k) == flaky)
+        .filter(|k| c.owner(k) == flaky)
         .take(2)
         .collect();
     let (a, b) = (&keys[0], &keys[1]);
     let (x, y) = tokio::join!(c.set(a, 1u8), c.set(b, 2u8));
     assert!(matches!((x, y), (Err(Error::Closed), Err(Error::Closed))));
-    assert_eq!(c.live(), addrs, "one lost connection is one failure");
+    assert_eq!(c.live_addrs(), addrs, "one lost connection is one failure");
     let (x, y) = tokio::join!(c.set(a, 1u8), c.set(b, 2u8));
     assert!(matches!((x, y), (Err(Error::Closed), Err(Error::Closed))));
-    assert_eq!(c.live(), addrs[1..], "the second lost connection drops it");
+    assert_eq!(
+        c.live_addrs(),
+        addrs[1..],
+        "the second lost connection drops it"
+    );
 }
 
 #[tokio::test]
@@ -795,4 +820,25 @@ async fn leases_go_to_the_key_owner() {
             Lease::Hit(i)
         );
     }
+}
+
+/// A server named by host name is looked up when connecting, and keeps
+/// its name as written: on the ring, in `node_for` and in `live`.
+#[tokio::test]
+async fn a_server_named_by_host_name_is_looked_up() {
+    let (_servers, addrs) = servers(2);
+    let names = [
+        format!("localhost:{}", addrs[0].port()),
+        addrs[1].to_string(),
+    ];
+    let c = Cluster::connect(&names, "t").await.unwrap();
+    assert_eq!(c.live(), names);
+    let key = (0..10_000)
+        .map(|i| format!("key:{i}"))
+        .find(|k| c.node_for(k) == names[0])
+        .unwrap();
+    c.set(&key, 7u8).await.unwrap();
+    assert_eq!(c.get::<u8>(&key).await.unwrap(), Some(7));
+    let direct = Client::connect(addrs[0], "t").await.unwrap();
+    assert_eq!(direct.get::<u8>(&key).await.unwrap(), Some(7));
 }

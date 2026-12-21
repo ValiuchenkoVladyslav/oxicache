@@ -196,7 +196,7 @@ know nothing of each other: no proxy, no replication and no data failover.
 
 ```rust
 let cache = Cluster::connect(
-    ["10.0.0.1:4433".parse()?, "10.0.0.2:4433".parse()?, "10.0.0.3:4433".parse()?],
+    ["10.0.0.1:4433", "10.0.0.2:4433", "10.0.0.3:4433"],   // the ring identity: address as written
     "s3cret",
 ).await?;
 cache.set("user:7", &user).await?;                   // goes to whichever server owns the key
@@ -222,7 +222,10 @@ servers.nodeFor("user:7");                            // "10.0.0.2:4433"
 servers.live();
 ```
 
-A cluster has the same API as one server.
+A cluster has the same API as one server. Both clients hash each server's name exactly as written
+(`[2001:DB8::1]:4433` and `[2001:db8::1]:4433` are two different rings), so give every client the
+same strings; a host name such as `cache-a:4433` is fine, and the Rust client looks it up again on
+every reconnect.
 
 ## TLS
 

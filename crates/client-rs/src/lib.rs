@@ -252,6 +252,35 @@ impl std::fmt::Debug for Tls {
     }
 }
 
+/// Where a client connects. A [`Cluster`] server is named by a string,
+/// which may be `host:port`: that one is looked up again on every
+/// (re)connect, so a name whose address changes is followed.
+#[derive(Clone, Debug)]
+pub(crate) enum Addr {
+    Ip(SocketAddr),
+    Name(Box<str>),
+}
+
+impl Addr {
+    /// Open a TCP connection, trying every address a name resolves to in
+    /// turn, as [`TcpStream::connect`] does.
+    async fn connect(&self) -> std::io::Result<TcpStream> {
+        match self {
+            Self::Ip(addr) => TcpStream::connect(addr).await,
+            Self::Name(name) => TcpStream::connect(&**name).await,
+        }
+    }
+}
+
+impl std::fmt::Display for Addr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ip(addr) => addr.fmt(f),
+            Self::Name(name) => f.write_str(name),
+        }
+    }
+}
+
 /// A connection to one server, kept alive across losses: cheap to clone,
 /// shared by any number of tasks. See the crate docs for what is retried.
 #[derive(Clone)]
@@ -396,7 +425,7 @@ struct Conn {
 impl Conn {
     /// Connect and authenticate; the tasks are running when this returns.
     async fn open(
-        addr: SocketAddr,
+        addr: &Addr,
         tls: Option<&Tls>,
         token: &Bytes,
         keepalive: Duration,
@@ -422,12 +451,12 @@ impl Conn {
     /// like a refused connection: worth another try later, since the server
     /// may be restarted with a certificate this client trusts.
     async fn connect(
-        addr: SocketAddr,
+        addr: &Addr,
         tls: Option<&Tls>,
         keepalive: Duration,
         setbacks: &Arc<AtomicU64>,
     ) -> Result<Arc<Self>> {
-        let stream = TcpStream::connect(addr).await?;
+        let stream = addr.connect().await?;
         stream.set_nodelay(true)?;
 
         if let Some(tls) = tls {
@@ -563,7 +592,7 @@ impl Backoff {
 /// lock, one `Arc` clone); `slow` is taken only to reconnect, so concurrent
 /// callers that find the link down wait for the one attempt in progress.
 struct Inner {
-    addr: SocketAddr,
+    addr: Addr,
     tls: Option<Tls>,
     token: Bytes,
     keepalive: Duration,
@@ -632,7 +661,7 @@ impl Inner {
         }
         tokio::time::sleep_until(backoff.not_before).await;
         let outcome = Conn::open(
-            self.addr,
+            &self.addr,
             self.tls.as_ref(),
             &self.token,
             self.keepalive,
@@ -697,12 +726,7 @@ impl Client {
     /// [`Cluster`] builds its servers this way, so one that is down when
     /// the cluster starts is a server to retry rather than a missing
     /// client.
-    pub(crate) fn lazy(
-        addr: SocketAddr,
-        tls: Option<Tls>,
-        token: Bytes,
-        keepalive: Duration,
-    ) -> Self {
+    pub(crate) fn lazy(addr: Addr, tls: Option<Tls>, token: Bytes, keepalive: Duration) -> Self {
         assert!(!keepalive.is_zero(), "a zero keepalive would ping non-stop");
         Self {
             inner: Self::inner(
@@ -717,7 +741,7 @@ impl Client {
     }
 
     fn inner(
-        addr: SocketAddr,
+        addr: Addr,
         tls: Option<Tls>,
         token: Bytes,
         keepalive: Duration,
@@ -752,7 +776,8 @@ impl Client {
         assert!(!keepalive.is_zero(), "a zero keepalive would ping non-stop");
         let token = Bytes::copy_from_slice(token.as_ref());
         let setbacks = Arc::new(AtomicU64::new(0));
-        let conn = Conn::open(addr, tls.as_ref(), &token, keepalive, &setbacks)
+        let addr = Addr::Ip(addr);
+        let conn = Conn::open(&addr, tls.as_ref(), &token, keepalive, &setbacks)
             .await
             .map_err(|f| f.error())?;
         #[cfg(feature = "tracing")]
