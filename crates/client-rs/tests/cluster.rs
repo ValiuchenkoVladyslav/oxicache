@@ -6,7 +6,7 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
 use std::time::Duration;
 
-use oxicache_client::{Batch, Client, Cluster, ComputeOptions, Error, Failover, ServerName, Tls};
+use oxicache_client::{Batch, Client, Cluster, Error, Failover, ServerName, Tls};
 use oxicache_server::{Cache, Options, Running, Server};
 use oxicache_wire::{KEEPALIVE, Status};
 
@@ -633,7 +633,7 @@ async fn set_ex_goes_to_the_key_owner() {
         b.set_ex(k, i as u32, ttl).unwrap();
     }
     c.batch(b).await.unwrap();
-    c.set_ex("single", 1u8, ttl).await.unwrap();
+    c.set("single", 1u8).ex(ttl).await.unwrap();
     for (i, k) in keys.iter().enumerate() {
         let owner = Client::connect(c.node_for(k), "t").await.unwrap();
         assert_eq!(owner.get::<u32>(k).await.unwrap(), Some(i as u32), "{k}");
@@ -657,7 +657,7 @@ async fn set_ex_early_goes_to_the_key_owner() {
         b.set_ex_early(k, i as u32, ttl, early).unwrap();
     }
     c.batch(b).await.unwrap();
-    c.set_ex_early("single", 1u8, ttl, early).await.unwrap();
+    c.set("single", 1u8).ex(ttl).early(early).await.unwrap();
     for (i, k) in keys.iter().enumerate() {
         let owner = Client::connect(c.node_for(k), "t").await.unwrap();
         assert_eq!(owner.get::<u32>(k).await.unwrap(), Some(i as u32), "{k}");
@@ -779,21 +779,20 @@ async fn leases_go_to_the_key_owner() {
     for i in 0..20 {
         let key = format!("k{i}");
         let Lease::Won(t) = c
-            .lease_get::<u32>(&key, Duration::from_secs(10))
+            .get::<u32>(&key)
+            .lease(Duration::from_secs(10))
             .await
             .unwrap()
         else {
             panic!()
         };
-        assert!(c.lease_set(&key, t, i).await.unwrap());
-        let v = c
-            .get_or_compute(
-                &key,
-                ComputeOptions::new(Duration::from_secs(1)),
-                || async { Err::<u32, _>(oxicache_client::Error::Closed) },
-            )
-            .await
-            .unwrap();
-        assert_eq!(v, i);
+        assert!(c.set(&key, i).lease(t).await.unwrap());
+        assert_eq!(
+            c.get::<u32>(&key)
+                .lease(Duration::from_secs(1))
+                .await
+                .unwrap(),
+            Lease::Hit(i)
+        );
     }
 }

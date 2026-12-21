@@ -181,8 +181,8 @@ describe("routing", () => {
       const key = `lease:${i}`;
       counted(servers);
       // biome-ignore lint/performance/noAwaitInLoops: one key at a time, to see where each goes
-      await c.leaseGet(key, 1000);
-      await c.leaseSet(key, 1n, i, 1000, 10);
+      await c.get(key, { lease: 1000 });
+      await c.set(key, i, { ttl: 1000, early: 10, lease: 1n });
       const owner = nodes.findIndex((n) => n.name === t.nodeFor(key));
       expect(servers.map((s) => s.seen)).toEqual(
         servers.map((_, j) => (j === owner ? 2 : 0)),
@@ -377,8 +377,8 @@ describe("batches", () => {
     const t = await cluster({ nodes });
     const c = await Client.connect(t);
     const keys = Array.from({ length: 30 }, (_, i) => `ttl:${i}`);
-    await c.batch(keys.map((k, i) => op.set(k, i, 1000 + i)));
-    await c.set("single", 1, 2 ** 33);
+    await c.batch(keys.map((k, i) => op.set(k, i, { ttl: 1000 + i })));
+    await c.set("single", 1, { ttl: 2 ** 33 });
     for (const [i, key] of [...keys, "single"].entries()) {
       const owner = nodes.findIndex((n) => n.name === t.nodeFor(key));
       const holders = servers.filter((s) => s.store.has(key));
@@ -395,8 +395,10 @@ describe("batches", () => {
     const t = await cluster({ nodes });
     const c = await Client.connect(t);
     const keys = Array.from({ length: 30 }, (_, i) => `xf:${i}`);
-    await c.batch(keys.map((k, i) => op.set(k, i, 60_000, 500)));
-    await c.set("single", 1, 60_000, 500);
+    await c.batch(
+      keys.map((k, i) => op.set(k, i, { ttl: 60_000, early: 500 })),
+    );
+    await c.set("single", 1, { ttl: 60_000, early: 500 });
     for (const key of [...keys, "single"]) {
       const owner = nodes.findIndex((n) => n.name === t.nodeFor(key));
       const holders = servers.filter((s) => s.store.has(key));

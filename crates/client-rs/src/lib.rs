@@ -12,9 +12,9 @@
 //! let user = c.get::<User>("user:7").await?;          // Option<User>
 //! let gone = c.del("user:7").await?;                  // bool
 //! let job = c.getdel::<Job>("job:3").await?;          // Option<Job>, and it is gone
-//! c.set_ex("session:9", &token, Duration::from_secs(1800)).await?; // gone in 30 min
+//! c.set("session:9", &token).ex(Duration::from_secs(1800)).await?; // gone in 30 min
 //! // Gone in an hour, and refreshed by some reader a little before that.
-//! c.set_ex_early("page:/", &html, Duration::from_secs(3600), Duration::from_secs(2)).await?;
+//! c.set("page:/", &html).ex(Duration::from_secs(3600)).early(Duration::from_secs(2)).await?;
 //!
 //! // Any number of gets, sets and dels in one round trip, answered in order.
 //! let mut b = Batch::new();
@@ -25,6 +25,10 @@
 //! let out = c.batch(b).await?;
 //! let (user, hits) = (out.get(user)?, out.get(hits)?);  // Option<User>, Option<u64>
 //! ```
+//!
+//! `get` and `set` hand back a [`Get`] and a [`Set`]: builders whose
+//! options (`.ex`, `.early`, `.lease`) are methods checked when it compiles
+//! and that send when awaited; see [`cmd`].
 //!
 //! A [`Batch`] hands out a typed [`Slot`] per item; the [`Outcome`] answers
 //! each slot as the standalone call would (`Option<V>` for a get, `()` for
@@ -78,9 +82,12 @@ use tokio::time::Instant;
 use tokio_rustls::TlsConnector;
 
 mod cluster;
+pub mod cmd;
 mod ring;
 
 pub use cluster::{Cluster, Failover};
+use cmd::Via;
+pub use cmd::{Get, Set};
 pub use rustls;
 pub use rustls_pki_types::ServerName;
 
@@ -791,9 +798,13 @@ impl Client {
             return Err(Error::RequestTooLarge(body.len()));
         }
         let inner = &self.inner;
+        // Reconnecting is boxed: it is rare, and its state (a connect, a
+        // TLS handshake) inline would make every call's future several
+        // times larger, too large for the allocator's per-thread cache
+        // once awaiting a request boxes it.
         let conn = match inner.current()? {
             Some(conn) => conn,
-            None => inner.recover(None).await?,
+            None => Box::pin(inner.recover(None)).await?,
         };
         let read = matches!(op, Op::Get | Op::Ping).then(|| body.clone());
         let again = match conn.try_send(op, body).await {
@@ -805,7 +816,10 @@ impl Client {
             return Err(Error::Closed);
         };
         // The last attempt: `send` answers an unsent request with `Closed`.
-        inner.recover(Some(&conn)).await?.send(op, body).await
+        Box::pin(inner.recover(Some(&conn)))
+            .await?
+            .send(op, body)
+            .await
     }
 
     /// Round-trip an empty request; resolves once the server has answered.
@@ -814,232 +828,22 @@ impl Client {
         Ok(())
     }
 
-    /// The value under `key` decoded as `V`, `None` if there is none.
-    pub async fn get<V: DeserializeOwned>(&self, key: impl AsRef<[u8]>) -> Result<Option<V>> {
-        let (status, body) = self.call(Op::Get, Body::copy(key.as_ref())).await?;
-        Option::<V>::reply(status, body)
+    /// A GET of `key`, decoded as `V`: awaited, the value under `key`,
+    /// `None` if there is none. [`Get::lease`] asks for a lease on a miss.
+    pub fn get<V: DeserializeOwned>(&self, key: impl AsRef<[u8]>) -> Get<'_, V> {
+        Get::new(Via::Client(self), key.as_ref())
     }
 
-    /// Store `value` under `key`, replacing what was there, with no expiry.
-    pub async fn set<V: Serialize>(&self, key: impl AsRef<[u8]>, value: V) -> Result<()> {
-        self.store(key.as_ref(), None, value).await
-    }
-
-    /// Store `value` under `key`, replacing what was there, for `ttl`: after
-    /// that the key reads as missing. The server keeps time to the
-    /// millisecond; a `ttl` is rounded up to whole milliseconds, and at
-    /// least one.
-    pub async fn set_ex<V: Serialize>(
-        &self,
-        key: impl AsRef<[u8]>,
-        value: V,
-        ttl: Duration,
-    ) -> Result<()> {
-        self.store(key.as_ref(), Some((ttl_ms(ttl), 0)), value)
-            .await
-    }
-
-    /// [`set_ex`](Self::set_ex) with probabilistic early refresh (XFetch):
-    /// a GET `r` before the TTL runs out finds the key missing with
-    /// probability `exp(-r / early)`, each GET drawing for itself, so one
-    /// reader refreshes it a little before it expires, at a random time,
-    /// while the others still read it. `early` is about how long the value
-    /// takes to recompute; the server keeps it to the millisecond (rounded
-    /// up) within an eighth below, and at most about 46 days. A zero
-    /// `early` is [`set_ex`](Self::set_ex).
-    pub async fn set_ex_early<V: Serialize>(
-        &self,
-        key: impl AsRef<[u8]>,
-        value: V,
-        ttl: Duration,
-        early: Duration,
-    ) -> Result<()> {
-        let ttl = (ttl_ms(ttl), early_ms(early));
-        self.store(key.as_ref(), Some(ttl), value).await
-    }
-
-    /// A SET, or with `ttl` a SETEX, or a SETXF if it has a window. The value is serialised into a
-    /// buffer the thread reuses, then the body is one copy of exactly its
-    /// size: serialised straight into a body, it would start at the key's
-    /// size and be reallocated as the value grew.
-    async fn store<V: Serialize>(
-        &self,
-        key: &[u8],
-        ttl: Option<(u64, u32)>,
-        value: V,
-    ) -> Result<()> {
-        let (op, body) = encode_value(value, |buf| match ttl {
-            Some((ttl, 0)) => {
-                wire::put_set_ex_key(buf, key, ttl);
-                Op::SetEx
-            }
-            Some((ttl, early)) => {
-                wire::put_set_xf_key(buf, key, ttl, early);
-                Op::SetXf
-            }
-            None => {
-                wire::put_set_key(buf, key);
-                Op::Set
-            }
-        })?;
-        self.call(op, body).await?;
-        Ok(())
-    }
-
-    /// GET with a lease on a miss (memcache leases): of the callers that
-    /// miss `key`, the first is handed [`Lease::Won`] and a token, and is
-    /// expected to recompute the value and store it with
-    /// [`lease_set`](Self::lease_set); the others are told to
-    /// [`Lease::Wait`] while it does, instead of all recomputing. A write
-    /// or delete of `key` in the meantime cancels the lease, and the
-    /// refill with it, so a value read before an invalidation cannot land
-    /// after it. The lease lasts `lease` (rounded up to whole
-    /// milliseconds, at most an hour): a holder that never stores frees
-    /// the key for the next reader then.
-    ///
-    /// [`get_or_compute`](Self::get_or_compute) runs the whole protocol.
-    ///
-    /// Not re-issued if the connection is lost after it was sent: a second
-    /// copy would find the first one's lease and wait it out.
-    pub async fn lease_get<V: DeserializeOwned>(
-        &self,
-        key: impl AsRef<[u8]>,
-        lease: Duration,
-    ) -> Result<Lease<V>> {
-        let body = wire::encode_lease_get(key.as_ref(), lease_ms(lease));
-        let (status, body) = self.call(Op::LeaseGet, body).await?;
-        Lease::reply(status, body)
-    }
-
-    /// Store `value` under `key` with no expiry, if `token` is still the
-    /// lease out on it: whether it was, and so whether the value was
-    /// stored. A write or delete of `key` since [`lease_get`](Self::lease_get)
-    /// granted it, or its running out, means it is not; the value is then
-    /// stale, or someone else's turn, and nothing is stored.
-    pub async fn lease_set<V: Serialize>(
-        &self,
-        key: impl AsRef<[u8]>,
-        token: LeaseToken,
-        value: V,
-    ) -> Result<bool> {
-        self.lease_store(key.as_ref(), token, (0, 0), value).await
-    }
-
-    /// [`lease_set`](Self::lease_set) for `ttl`, as [`set_ex`](Self::set_ex).
-    pub async fn lease_set_ex<V: Serialize>(
-        &self,
-        key: impl AsRef<[u8]>,
-        token: LeaseToken,
-        value: V,
-        ttl: Duration,
-    ) -> Result<bool> {
-        self.lease_store(key.as_ref(), token, (ttl_ms(ttl), 0), value)
-            .await
-    }
-
-    /// [`lease_set`](Self::lease_set) for `ttl` with early refresh over
-    /// `early`, as [`set_ex_early`](Self::set_ex_early). The reader whose
-    /// GET draws the refresh through [`lease_get`](Self::lease_get) wins
-    /// the lease, and the others keep reading the value meanwhile.
-    pub async fn lease_set_ex_early<V: Serialize>(
-        &self,
-        key: impl AsRef<[u8]>,
-        token: LeaseToken,
-        value: V,
-        ttl: Duration,
-        early: Duration,
-    ) -> Result<bool> {
-        let ttl = (ttl_ms(ttl), early_ms(early));
-        self.lease_store(key.as_ref(), token, ttl, value).await
-    }
-
-    async fn lease_store<V: Serialize>(
-        &self,
-        key: &[u8],
-        token: LeaseToken,
-        (ttl, early): (u64, u32),
-        value: V,
-    ) -> Result<bool> {
-        let (op, body) = encode_value(value, |buf| {
-            wire::put_lease_set_key(buf, key, token.0, ttl, early);
-            Op::LeaseSet
-        })?;
-        let (status, body) = self.call(op, body).await?;
-        bool::reply(status, body)
-    }
-
-    /// The value under `key`, or else the one `compute` makes, stored as
-    /// `opts` says (a TTL, and an early refresh window, or neither), with
-    /// a lease of `opts`' length so that of the callers that miss together
-    /// only one computes (see [`lease_get`](Self::lease_get)): the rest
-    /// wait as the server says, then read what it stored. The lease should
-    /// outlast `compute`; if the one computing fails, the others wait for
-    /// its lease to run out and then one of them computes.
-    ///
-    /// With an early refresh window, the caller whose read draws a refresh
-    /// near the end of the TTL computes the value again while the others
-    /// go on reading the current one, so a hot key is refreshed by one
-    /// caller before it expires instead of missed by all of them.
-    ///
-    /// The computed value is answered even if it could not be stored: when
-    /// the key was written or deleted meanwhile, it is not, since it may
-    /// be stale for the next reader, but it is no staler for this caller
-    /// than a read made just before the write would have been.
+    /// A SET of `value` under `key`: awaited, it replaces what was there,
+    /// with no expiry unless [`Set::ex`] gives it one (and [`Set::early`]
+    /// an early refresh window); with [`Set::lease`] it stores only while
+    /// that lease holds.
     ///
     /// ```ignore
-    /// let opts = ComputeOptions::new(Duration::from_secs(5))
-    ///     .ttl(Duration::from_secs(600))
-    ///     .early(Duration::from_secs(2));
-    /// let feed = client.get_or_compute("feed:7", opts, || load_feed(7)).await?;
+    /// c.set("session:9", &token).ex(Duration::from_secs(1800)).await?;
     /// ```
-    pub async fn get_or_compute<V, E, F, Fut>(
-        &self,
-        key: impl AsRef<[u8]>,
-        opts: ComputeOptions,
-        compute: F,
-    ) -> std::result::Result<V, E>
-    where
-        V: Serialize + DeserializeOwned,
-        E: From<Error>,
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = std::result::Result<V, E>>,
-    {
-        let key = key.as_ref();
-        loop {
-            let token = match self.lease_get(key, opts.lease).await? {
-                Lease::Hit(v) => return Ok(v),
-                Lease::Wait(d) => {
-                    tokio::time::sleep(d).await;
-                    continue;
-                }
-                Lease::Won(token) => Some(token),
-                Lease::Miss => None,
-            };
-            let v = compute().await?;
-            self.fill(key, token, opts, &v).await?;
-            return Ok(v);
-        }
-    }
-
-    /// Store what [`get_or_compute`](Self::get_or_compute) computed, as
-    /// `opts` says: with the lease's token if it won one, a plain write if
-    /// no lease was to be had.
-    pub(crate) async fn fill<V: Serialize>(
-        &self,
-        key: &[u8],
-        token: Option<LeaseToken>,
-        opts: ComputeOptions,
-        value: V,
-    ) -> Result<()> {
-        let ttl = opts.wire_ttl();
-        match token {
-            Some(token) => {
-                self.lease_store(key, token, ttl.unwrap_or((0, 0)), value)
-                    .await?;
-            }
-            None => self.store(key, ttl, value).await?,
-        }
-        Ok(())
+    pub fn set<K: AsRef<[u8]>, V: Serialize>(&self, key: K, value: V) -> Set<'_, K, V> {
+        Set::new(Via::Client(self), key, value)
     }
 
     /// Remove `key`; whether there was anything to remove.
@@ -1142,7 +946,7 @@ impl Batch {
         Ok(self.slot())
     }
 
-    /// Store `value` under `key` for `ttl`, as [`Client::set_ex`] does;
+    /// Store `value` under `key` for `ttl`, as [`Set::ex`] does;
     /// encoding happens now, as for [`set`](Self::set).
     pub fn set_ex<V: Serialize>(
         &mut self,
@@ -1158,7 +962,7 @@ impl Batch {
     }
 
     /// Store `value` under `key` for `ttl` with early refresh over `early`,
-    /// as [`Client::set_ex_early`] does; encoding happens now, as for
+    /// as [`Set::early`] does; encoding happens now, as for
     /// [`set`](Self::set).
     pub fn set_ex_early<V: Serialize>(
         &mut self,
@@ -1208,13 +1012,13 @@ fn encode_value<V: Serialize>(
     })
 }
 
-/// What [`Client::lease_get`] answers.
+/// What [`Get::lease`] answers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Lease<V> {
     /// The value, as a get would have answered it.
     Hit(V),
     /// A miss, and the lease: compute the value and store it with
-    /// [`Client::lease_set`] and this token.
+    /// [`Set::lease`] and this token.
     Won(LeaseToken),
     /// A miss while another caller holds the lease: ask again after this
     /// long, by when its value may be in.
@@ -1225,56 +1029,8 @@ pub enum Lease<V> {
     Miss,
 }
 
-/// How [`Client::get_or_compute`] leases and stores: the length of the
-/// lease, and the TTL and early refresh window the value is stored with
-/// (by default none: it never expires).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ComputeOptions {
-    lease: Duration,
-    ttl: Option<Duration>,
-    early: Duration,
-}
-
-impl ComputeOptions {
-    /// A lease of `lease`, which should outlast the computation; the value
-    /// is stored with no expiry unless [`ttl`](Self::ttl) says otherwise.
-    pub fn new(lease: Duration) -> Self {
-        Self {
-            lease,
-            ttl: None,
-            early: Duration::ZERO,
-        }
-    }
-
-    /// Store the value for `ttl`, as [`Client::set_ex`] would.
-    pub fn ttl(self, ttl: Duration) -> Self {
-        Self {
-            ttl: Some(ttl),
-            ..self
-        }
-    }
-
-    /// Refresh the value early over a window of `early` (XFetch), as
-    /// [`Client::set_ex_early`] would: about how long the computation
-    /// takes. It needs a [`ttl`](Self::ttl), and is ignored without one;
-    /// zero is none.
-    pub fn early(self, early: Duration) -> Self {
-        Self { early, ..self }
-    }
-
-    /// The length of the lease.
-    pub fn lease(self) -> Duration {
-        self.lease
-    }
-
-    /// The TTL and window as the wire carries them, `None` for no TTL.
-    fn wire_ttl(self) -> Option<(u64, u32)> {
-        self.ttl.map(|ttl| (ttl_ms(ttl), early_ms(self.early)))
-    }
-}
-
-/// The token of a lease [`Client::lease_get`] won, which
-/// [`Client::lease_set`] hands back to store the refill.
+/// The token of a lease [`Get::lease`] won, which
+/// [`Set::lease`] hands back to store the refill.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LeaseToken(u64);
 

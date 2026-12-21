@@ -115,42 +115,25 @@ describe("tcp transport e2e", () => {
 
   test("a miss is leased to one caller; a delete voids the refill", async () => {
     const c = await Client.connect(tcp({ port: server.port, token: "any" }));
-    const won = await c.leaseGet<number>("lease:k", 10_000);
+    const won = await c.get<number>("lease:k", { lease: 10_000 });
     if (won.kind !== "won") throw new Error(`expected won, got ${won.kind}`);
     expect(won.token).toBeGreaterThan(0n);
-    expect((await c.leaseGet("lease:k", 10_000)).kind).toBe("wait");
-    expect(await c.leaseSet("lease:k", won.token, 7, 60_000)).toBe(true);
-    expect(await c.leaseGet<number>("lease:k", 10_000)).toEqual({
+    expect((await c.get("lease:k", { lease: 10_000 })).kind).toBe("wait");
+    expect(await c.set("lease:k", 7, { ttl: 60_000, lease: won.token })).toBe(
+      true,
+    );
+    expect(await c.get<number>("lease:k", { lease: 10_000 })).toEqual({
       kind: "hit",
       value: 7,
     });
-    expect(await c.leaseSet("lease:k", won.token, 8)).toBe(false);
+    expect(await c.set("lease:k", 8, { lease: won.token })).toBe(false);
 
-    const again = await c.leaseGet("lease:j", 10_000);
+    const again = await c.get("lease:j", { lease: 10_000 });
     if (again.kind !== "won")
       throw new Error(`expected won, got ${again.kind}`);
     expect(await c.del("lease:j")).toBe(false);
-    expect(await c.leaseSet("lease:j", again.token, 1)).toBe(false);
+    expect(await c.set("lease:j", 1, { lease: again.token })).toBe(false);
     expect(await c.get("lease:j")).toBeNull();
-    c.close();
-  });
-
-  test("getOrCompute computes once for many callers", async () => {
-    const c = await Client.connect(tcp({ port: server.port, token: "any" }));
-    let computed = 0;
-    const compute = async () => {
-      computed++;
-      await Bun.sleep(50);
-      return "value";
-    };
-    const all = await Promise.all(
-      Array.from({ length: 32 }, () =>
-        c.getOrCompute("lease:hot", compute, { lease: 5_000, ttl: 60_000 }),
-      ),
-    );
-    expect(all.every((v) => v === "value")).toBe(true);
-    expect(computed).toBe(1);
-    expect(await c.get("lease:hot")).toBe("value");
     c.close();
   });
 
@@ -220,11 +203,11 @@ describe("tcp transport e2e", () => {
 
   test("a ttl expires the entry, alone and in a batch", async () => {
     const c = await Client.connect(tcp({ port: server.port, token: "any" }));
-    await c.set("ttl:short", 1, 150);
-    await c.set("ttl:long", 2, 3_600_000);
+    await c.set("ttl:short", 1, { ttl: 150 });
+    await c.set("ttl:long", 2, { ttl: 3_600_000 });
     await c.set("ttl:none", 3);
     const [, , seen] = await c.batch([
-      op.set("ttl:batch", "x", 150),
+      op.set("ttl:batch", "x", { ttl: 150 }),
       op.set("ttl:batch-none", "y"),
       op.get<string>("ttl:batch"),
     ]);
@@ -242,18 +225,20 @@ describe("tcp transport e2e", () => {
       ]),
     ).toEqual([null, 2, 3, null, "y"]);
     expect(await c.del("ttl:short")).toBe(false);
-    expect(() => op.set("k", 1, -5)).toThrow(RangeError);
-    await expect(c.set("k", 1, Number.NaN)).rejects.toThrow(RangeError);
+    expect(() => op.set("k", 1, { ttl: -5 })).toThrow(RangeError);
+    await expect(c.set("k", 1, { ttl: Number.NaN })).rejects.toThrow(
+      RangeError,
+    );
     c.close();
   });
 
   test("early refresh misses some reads near the deadline, alone and in a batch", async () => {
     const c = await Client.connect(tcp({ port: server.port, token: "any" }));
     const hour = 3_600_000;
-    await c.set("xf:far", 1, hour, 10);
+    await c.set("xf:far", 1, { ttl: hour, early: 10 });
     // Every read is well within a window of the deadline: most miss.
-    await c.set("xf:near", 2, hour / 1000, hour);
-    await c.batch([op.set("xf:batch", 3, hour / 1000, hour)]);
+    await c.set("xf:near", 2, { ttl: hour / 1000, early: hour });
+    await c.batch([op.set("xf:batch", 3, { ttl: hour / 1000, early: hour })]);
     const hits = async (read: () => Promise<unknown>) =>
       (await Promise.all(Array.from({ length: 50 }, read))).filter(
         (v) => v !== null,
@@ -265,8 +250,16 @@ describe("tcp transport e2e", () => {
       return v;
     });
     expect(batched).toBeLessThan(25);
-    expect(() => op.set("k", 1, undefined, 5)).toThrow(RangeError);
-    await expect(c.set("k", 1, 100, -1)).rejects.toThrow(RangeError);
+    // A window without a TTL does not type-check; forced, it throws.
+    // @ts-expect-error early needs a ttl
+    expect(() => op.set("k", 1, { early: 5 })).toThrow(RangeError);
+    const forced = { early: 5 } as unknown as { ttl: number };
+    await expect(c.set("k", 1, forced)).rejects.toThrow(RangeError);
+    const notToken = { lease: 5 } as unknown as { lease: bigint };
+    await expect(c.set("k", 1, notToken)).rejects.toThrow(TypeError);
+    await expect(c.set("k", 1, { ttl: 100, early: -1 })).rejects.toThrow(
+      RangeError,
+    );
     c.close();
   });
 

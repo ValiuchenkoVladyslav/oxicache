@@ -34,11 +34,11 @@ import {
 } from "./wire.js";
 
 /**
- * What {@link Client.leaseGet} answers: the value (`hit`); a miss and the
- * lease, whose `token` stores the refill with {@link Client.leaseSet}
- * (`won`); a miss while another caller holds the lease, to ask again after
- * `ms` milliseconds (`wait`); or a miss with no lease to be had, to refill
- * with a plain `set` (`miss`).
+ * What `get(key, { lease })` answers: the value (`hit`); a miss and the
+ * lease, whose `token` stores the refill with `set(key, value, { lease:
+ * token })` (`won`); a miss while another caller holds the lease, to ask
+ * again after `ms` milliseconds (`wait`); or a miss with no lease to be
+ * had, to refill with a plain `set` (`miss`).
  */
 export type Lease<T = Value> =
   | { readonly kind: "hit"; readonly value: T }
@@ -46,18 +46,64 @@ export type Lease<T = Value> =
   | { readonly kind: "wait"; readonly ms: number }
   | { readonly kind: "miss" };
 
-/** How {@link Client.getOrCompute} leases and stores. */
-export interface ComputeOptions {
-  /**
-   * How long the lease lasts, in milliseconds: it should outlast the
-   * computation. If the caller computing fails, the others wait this long
-   * and then one of them computes.
-   */
-  lease: number;
-  /** Milliseconds the stored value lives, as in {@link Client.set}; absent is never. */
-  ttl?: number;
-  /** Early refresh window, as in {@link Client.set}; needs `ttl`. */
-  early?: number;
+/**
+ * How long a stored value lives, in milliseconds: without `ttl` it never
+ * expires; `early` is an early refresh window and needs a `ttl` (see
+ * {@link Client.set}). Every field is optional, but options whose type lets
+ * `early` be set while `ttl` is not do not type-check: see {@link Checked}.
+ */
+export interface Expiry {
+  readonly ttl?: number | undefined;
+  readonly early?: number | undefined;
+}
+
+/**
+ * Options for {@link Client.set}: an {@link Expiry}, and a lease's `token`
+ * to store only while that lease holds (the set then answers whether it
+ * stored).
+ */
+export interface SetOptions extends Expiry {
+  readonly lease?: bigint | undefined;
+}
+
+/** What options whose `early` may be set without a `ttl` are checked against. */
+export interface EarlyNeedsTtl {
+  readonly "an early refresh window needs a ttl": never;
+}
+
+/**
+ * `O` (each member of a union on its own) if its type keeps `early` with a `ttl`: `early` absent or always
+ * `undefined`, or `ttl` always present and a number. Otherwise
+ * {@link EarlyNeedsTtl}, which no options object is. Unlike a union of
+ * the valid shapes, this also refuses a non-literal
+ * `{ ttl?: number; early?: number }` under `exactOptionalPropertyTypes`.
+ */
+export type Checked<O> = O extends unknown // each member of a union alone
+  ? "early" extends keyof O
+    ? [Exclude<O["early" & keyof O], undefined>] extends [never]
+      ? O
+      : "ttl" extends keyof O
+        ? Record<never, never> extends Pick<O, "ttl" & keyof O>
+          ? EarlyNeedsTtl
+          : [Extract<O["ttl" & keyof O], undefined>] extends [never]
+            ? O
+            : EarlyNeedsTtl
+        : EarlyNeedsTtl
+    : O
+  : never;
+
+/**
+ * `O` checked as {@link Checked} does, with any key `Allowed` does not have
+ * refused: an options type is inferred, so the compiler's own check for
+ * unknown keys in an object literal does not apply.
+ */
+export type Valid<O, Allowed> = O extends unknown
+  ? Checked<O> & { readonly [K in Exclude<keyof O, keyof Allowed>]: never }
+  : never;
+
+/** Options for {@link Client.get}: `lease` milliseconds to lease a miss for. */
+export interface GetOptions {
+  readonly lease?: number | undefined;
 }
 
 /** A GET in a batch, as the transport sees it. */
@@ -140,21 +186,20 @@ export const op = {
   get<T = Value>(key: Bin): GetOp<T> {
     return { op: Op.Get, key };
   },
-  /** `ttl` and `early` as in {@link Client.set}. */
-  set<V>(
+  /** `ttl` and `early` as in {@link Client.set}; a batch takes no lease. */
+  set<V, const O extends Expiry = Record<never, never>>(
     key: Bin,
     value: V & Encodable<V>,
-    ttl?: number,
-    early?: number,
+    opts?: O & Valid<O, Expiry>,
   ): SetOp {
     // One object shape with or without a TTL, so batches stay monomorphic.
-    const t = ttlMs(ttl);
+    const t = ttlMs(opts?.ttl);
     return {
       op: Op.Set,
       key,
       value: encodeValue(value),
       ttl: t,
-      early: earlyMs(early, t),
+      early: earlyMs(opts?.early, t),
     };
   },
   del(key: Bin): DelOp {
@@ -180,8 +225,43 @@ export class Client {
     return new Client(await transport);
   }
 
-  /** The value stored under `key`, or `null`. `T` is not checked at runtime. */
-  async get<T = Value>(key: Bin): Promise<T | null> {
+  /**
+   * The value stored under `key`, or `null`. `T` is not checked at runtime.
+   *
+   * With `lease`, a GET with a lease on a miss (memcache leases), answering
+   * a {@link Lease}: of the callers that miss `key`, the first gets `won`
+   * and a token, and is expected to compute the value and store it with
+   * `set(key, value, { lease: token })`; the others get `wait` while it
+   * does, instead of all computing. A write or delete of `key` in the
+   * meantime cancels the lease, and the refill with it, so a value read
+   * before an invalidation cannot land after it. The lease lasts `lease`
+   * milliseconds (rounded up, at most an hour on the server).
+   */
+  get<T = Value>(
+    key: Bin,
+    opts?: { readonly lease?: undefined },
+  ): Promise<T | null>;
+  get<T = Value>(key: Bin, opts: { readonly lease: number }): Promise<Lease<T>>;
+  async get<T = Value>(
+    key: Bin,
+    opts?: GetOptions,
+  ): Promise<T | null | Lease<T>> {
+    const lease = opts?.lease;
+    if (lease !== undefined) {
+      const r = await this.transport.request(
+        encodeLeaseGetFrame(key, leaseMs(lease)),
+      );
+      switch (r.status) {
+        case Status.Ok:
+          return { kind: "hit", value: decodeValue<T>(r.body) };
+        case Status.Lease:
+          return { kind: "won", token: decodeLeaseToken(r.body) };
+        case Status.Retry:
+          return { kind: "wait", ms: decodeRetryMs(r.body) };
+        default:
+          return { kind: "miss" };
+      }
+    }
     const r = await this.transport.request(encodeGetFrame(key));
     return r.status === Status.NotFound ? null : decodeValue<T>(r.body);
   }
@@ -197,18 +277,51 @@ export class Client {
    * it a little before it expires while the others still read it. `early`
    * is about how long the value takes to recompute, in milliseconds (kept
    * within an eighth below, up to about 46 days); 0 is none. It needs a
-   * `ttl`; without one, or negative, it throws a `RangeError`.
+   * `ttl`: without one it does not type-check (and throws a `RangeError`
+   * if forced), nor does a negative one at runtime.
+   *
+   * With `lease`, a token from `get(key, { lease })`, the value is stored
+   * only if that is still the lease out on `key`, and the set answers
+   * whether it was. A write or delete of `key` since the lease was granted,
+   * or its running out, means it is not, and nothing is stored.
    */
+  set<
+    V,
+    const O extends Expiry & { readonly lease?: undefined } = Record<
+      never,
+      never
+    >,
+  >(
+    key: Bin,
+    value: V & Encodable<V>,
+    opts?: O & Valid<O, SetOptions>,
+  ): Promise<void>;
+  set<V, const O extends Expiry & { readonly lease: bigint }>(
+    key: Bin,
+    value: V & Encodable<V>,
+    opts: O & Valid<O, SetOptions>,
+  ): Promise<boolean>;
   async set<V>(
     key: Bin,
     value: V & Encodable<V>,
-    ttl?: number,
-    early?: number,
-  ): Promise<void> {
-    const t = ttlMs(ttl);
-    await this.transport.request(
-      encodeSetFrame(key, encodeValue(value), t, earlyMs(early, t)),
+    opts?: SetOptions,
+  ): Promise<unknown> {
+    const t = ttlMs(opts?.ttl);
+    const early = earlyMs(opts?.early, t);
+    const lease = opts?.lease;
+    if (lease === undefined) {
+      await this.transport.request(
+        encodeSetFrame(key, encodeValue(value), t, early),
+      );
+      return;
+    }
+    if (typeof lease !== "bigint") {
+      throw new TypeError(`lease must be a bigint token, got ${typeof lease}`);
+    }
+    const r = await this.transport.request(
+      encodeLeaseSetFrame(key, encodeValue(value), lease, t, early),
     );
+    return r.status === Status.Ok;
   }
 
   /** Remove `key`; whether it existed. */
@@ -254,88 +367,6 @@ export class Client {
     }
     r.finish();
     return out as BatchResults<O>;
-  }
-
-  /**
-   * GET with a lease on a miss (memcache leases): of the callers that miss
-   * `key`, the first gets `won` and a token, and is expected to compute the
-   * value and store it with {@link leaseSet}; the others get `wait` while it
-   * does, instead of all computing. A write or delete of `key` in the
-   * meantime cancels the lease, and the refill with it, so a value read
-   * before an invalidation cannot land after it. The lease lasts `lease`
-   * milliseconds (rounded up, at most an hour on the server).
-   * {@link getOrCompute} runs the whole protocol. `T` is not checked at
-   * runtime.
-   */
-  async leaseGet<T = Value>(key: Bin, lease: number): Promise<Lease<T>> {
-    const r = await this.transport.request(
-      encodeLeaseGetFrame(key, leaseMs(lease)),
-    );
-    switch (r.status) {
-      case Status.Ok:
-        return { kind: "hit", value: decodeValue<T>(r.body) };
-      case Status.Lease:
-        return { kind: "won", token: decodeLeaseToken(r.body) };
-      case Status.Retry:
-        return { kind: "wait", ms: decodeRetryMs(r.body) };
-      default:
-        return { kind: "miss" };
-    }
-  }
-
-  /**
-   * Store `value` under `key` as {@link set} would, if `token` is still the
-   * lease out on it: whether it was, and so whether the value was stored.
-   * A write or delete of `key` since {@link leaseGet} granted it, or its
-   * running out, means it is not, and nothing is stored.
-   */
-  async leaseSet<V>(
-    key: Bin,
-    token: bigint,
-    value: V & Encodable<V>,
-    ttl?: number,
-    early?: number,
-  ): Promise<boolean> {
-    const t = ttlMs(ttl);
-    const r = await this.transport.request(
-      encodeLeaseSetFrame(key, encodeValue(value), token, t, earlyMs(early, t)),
-    );
-    return r.status === Status.Ok;
-  }
-
-  /**
-   * The value under `key`, or else the one `compute` makes, stored as
-   * `opts` says, with a lease so that of the callers that miss together
-   * only one computes (see {@link leaseGet}): the rest wait as the server
-   * says, then read what it stored. The computed value is answered even if
-   * a write or delete of `key` meanwhile kept it from being stored.
-   */
-  async getOrCompute<T>(
-    key: Bin,
-    compute: () => Promise<T & Encodable<T>> | (T & Encodable<T>),
-    opts: ComputeOptions,
-  ): Promise<T> {
-    while (true) {
-      // biome-ignore lint/performance/noAwaitInLoops: each try waits on the last
-      const l = await this.leaseGet<T>(key, opts.lease);
-      switch (l.kind) {
-        case "hit":
-          return l.value;
-        case "wait":
-          await new Promise((resolve) => setTimeout(resolve, l.ms));
-          break;
-        case "won": {
-          const v = await compute();
-          await this.leaseSet(key, l.token, v, opts.ttl, opts.early);
-          return v;
-        }
-        case "miss": {
-          const v = await compute();
-          await this.set(key, v, opts.ttl, opts.early);
-          return v;
-        }
-      }
-    }
   }
 
   /** Round-trip an empty request; resolves once the server has answered. */

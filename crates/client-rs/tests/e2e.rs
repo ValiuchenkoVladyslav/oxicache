@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use oxicache_client::{Batch, Client, ComputeOptions, Error, ServerName, Tls};
+use oxicache_client::{Batch, Client, Error, ServerName, Tls};
 use oxicache_server::{Cache, Options, Running, Server};
 use oxicache_wire::Status;
 
@@ -812,16 +812,18 @@ async fn tls_refuses_an_untrusted_server() {
 async fn set_ex_expires() {
     let (_server, client) = start().await;
     client
-        .set_ex("short", 1u8, Duration::from_millis(150))
+        .set("short", 1u8)
+        .ex(Duration::from_millis(150))
         .await
         .unwrap();
     client
-        .set_ex("long", 2u8, Duration::from_secs(3600))
+        .set("long", 2u8)
+        .ex(Duration::from_secs(3600))
         .await
         .unwrap();
     client.set("plain", 3u8).await.unwrap();
     // Below a millisecond rounds up rather than meaning "no expiry".
-    client.set_ex("tiny", 4u8, Duration::ZERO).await.unwrap();
+    client.set("tiny", 4u8).ex(Duration::ZERO).await.unwrap();
     assert_eq!(client.get::<u8>("short").await.unwrap(), Some(1));
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert_eq!(client.get::<u8>("short").await.unwrap(), None);
@@ -854,16 +856,22 @@ async fn set_ex_early_misses_some_reads_near_the_deadline() {
     let (_server, client) = start().await;
     let hour = Duration::from_secs(3600);
     client
-        .set_ex_early("far", 1u8, hour, Duration::from_millis(10))
+        .set("far", 1u8)
+        .ex(hour)
+        .early(Duration::from_millis(10))
         .await
         .unwrap();
     // Every read is within a window of the deadline: most miss.
     client
-        .set_ex_early("near", 2u8, hour / 1000, hour)
+        .set("near", 2u8)
+        .ex(hour / 1000)
+        .early(hour)
         .await
         .unwrap();
     client
-        .set_ex_early("none", 3u8, hour, Duration::ZERO)
+        .set("none", 3u8)
+        .ex(hour)
+        .early(Duration::ZERO)
         .await
         .unwrap();
     let mut b = Batch::new();
@@ -926,89 +934,58 @@ async fn leases_hand_a_miss_to_one_caller() {
     use oxicache_client::Lease;
     let (_server, client) = start().await;
     let lease = Duration::from_secs(10);
-    let Lease::Won(token) = client.lease_get::<u32>("k", lease).await.unwrap() else {
+    let Lease::Won(token) = client.get::<u32>("k").lease(lease).await.unwrap() else {
         panic!("first miss wins the lease")
     };
     assert!(matches!(
-        client.lease_get::<u32>("k", lease).await.unwrap(),
+        client.get::<u32>("k").lease(lease).await.unwrap(),
         Lease::Wait(_)
     ));
     assert!(
         client
-            .lease_set_ex("k", token, 7u32, Duration::from_secs(60))
+            .set("k", 7u32)
+            .ex(Duration::from_secs(60))
+            .lease(token)
             .await
             .unwrap()
     );
     assert_eq!(
-        client.lease_get::<u32>("k", lease).await.unwrap(),
+        client.get::<u32>("k").lease(lease).await.unwrap(),
         Lease::Hit(7)
     );
     assert!(
-        !client.lease_set("k", token, 8u32).await.unwrap(),
+        !client.set("k", 8u32).lease(token).await.unwrap(),
         "used up"
     );
 
     // A delete while the value is being computed turns the refill away.
-    let Lease::Won(token) = client.lease_get::<u32>("j", lease).await.unwrap() else {
+    let Lease::Won(token) = client.get::<u32>("j").lease(lease).await.unwrap() else {
         panic!()
     };
     assert!(!client.del("j").await.unwrap());
-    assert!(!client.lease_set("j", token, 1u32).await.unwrap());
+    assert!(!client.set("j", 1u32).lease(token).await.unwrap());
     assert_eq!(client.get::<u32>("j").await.unwrap(), None);
-}
-
-#[tokio::test]
-async fn get_or_compute_computes_once_for_many_callers() {
-    let (_server, client) = start().await;
-    let computed = Arc::new(AtomicUsize::new(0));
-    let mut tasks = tokio::task::JoinSet::new();
-    for _ in 0..32 {
-        let (client, computed) = (client.clone(), computed.clone());
-        tasks.spawn(async move {
-            client
-                .get_or_compute(
-                    "hot",
-                    ComputeOptions::new(Duration::from_secs(5)).ttl(Duration::from_secs(60)),
-                    || async {
-                        computed.fetch_add(1, Ordering::Relaxed);
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                        Ok::<_, Error>(String::from("value"))
-                    },
-                )
-                .await
-                .unwrap()
-        });
-    }
-    while let Some(v) = tasks.join_next().await {
-        assert_eq!(v.unwrap(), "value");
-    }
-    assert_eq!(computed.load(Ordering::Relaxed), 1);
-    assert_eq!(
-        client.get::<String>("hot").await.unwrap().as_deref(),
-        Some("value")
-    );
 }
 
 /// With an early refresh window, a read near the deadline wins the lease
 /// while the entry is still there, and the other readers keep reading it.
 #[tokio::test]
-async fn get_or_compute_stores_the_early_refresh_window() {
+async fn a_read_in_the_early_window_wins_the_lease() {
     use oxicache_client::Lease;
     let (_server, client) = start().await;
     // A window five times the TTL: a read draws a refresh with probability
     // over 2/3 throughout.
-    let opts = ComputeOptions::new(Duration::from_secs(10))
-        .ttl(Duration::from_secs(2))
-        .early(Duration::from_secs(10));
-    let v = client
-        .get_or_compute("early", opts, || async { Ok::<_, Error>(1u32) })
+    client
+        .set("early", 1u32)
+        .ex(Duration::from_secs(2))
+        .early(Duration::from_secs(10))
         .await
         .unwrap();
-    assert_eq!(v, 1);
     let mut won = None;
     for _ in 0..50 {
         match client
-            .lease_get::<u32>("early", Duration::from_secs(10))
+            .get::<u32>("early")
+            .lease(Duration::from_secs(10))
             .await
             .unwrap()
         {
@@ -1025,7 +1002,8 @@ async fn get_or_compute_stores_the_early_refresh_window() {
     for _ in 0..20 {
         assert_eq!(
             client
-                .lease_get::<u32>("early", Duration::from_secs(10))
+                .get::<u32>("early")
+                .lease(Duration::from_secs(10))
                 .await
                 .unwrap(),
             Lease::Hit(1)
@@ -1033,30 +1011,12 @@ async fn get_or_compute_stores_the_early_refresh_window() {
     }
     assert!(
         client
-            .lease_set_ex_early(
-                "early",
-                token,
-                2u32,
-                Duration::from_secs(60),
-                Duration::from_millis(1)
-            )
+            .set("early", 2u32)
+            .ex(Duration::from_secs(60))
+            .early(Duration::from_millis(1))
+            .lease(token)
             .await
             .unwrap()
     );
     assert_eq!(client.get::<u32>("early").await.unwrap(), Some(2));
-    // Without a TTL the window is ignored: the value never draws a refresh.
-    let opts = ComputeOptions::new(Duration::from_secs(10)).early(Duration::from_secs(10));
-    client
-        .get_or_compute("plain", opts, || async { Ok::<_, Error>(3u32) })
-        .await
-        .unwrap();
-    for _ in 0..50 {
-        assert_eq!(
-            client
-                .lease_get::<u32>("plain", Duration::from_secs(10))
-                .await
-                .unwrap(),
-            Lease::Hit(3)
-        );
-    }
 }

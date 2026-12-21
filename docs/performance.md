@@ -4517,3 +4517,33 @@ within the spread of the runs (±5-15 % on this VM).
 - End to end through io_uring and the clients; nothing on those paths changed but what the
   harness runs.
 - Batches and runs that do go over: they take the slow paths, by design rare.
+
+## Round 48: the Rust client's builder API, and the box it costs (2026-12-21)
+
+`Client::get` and `Client::set` now return builders (`.ex`, `.early`, `.lease`) that implement
+`IntoFuture`. Stable Rust cannot name an `async fn`'s future in an associated type, so
+`into_future` returns `Pin<Box<dyn Future + Send>>`: one allocation per single-key request.
+Batches are unchanged.
+
+`oxicache-cli bench --batch 1 --seconds 6`, release (fat LTO), server on CPUs 0-1, client on
+2-3, 3 rounds per profile, builds alternating and swapping which goes first:
+
+| profile | old API | builders, first cut | builders, `recover` boxed |
+|---|---|---|---|
+| 8 conns x 1 in flight, 90 % reads | 142k req/s | level | 141k (level) |
+| 64 x 1, 90 % reads | 234k | level | 229k (level) |
+| 8 x 16, 90 % reads | 864k | ~620k (−33 %) | 817k (−5 %, client CPU per request +7 %) |
+| 8 x 16, 50 % writes, `--ttl 1h --early 2s` | 720k | ~610k | 730k (level) |
+
+The first cut's boxed future was 1,848 bytes, past glibc's tcache (1,032 bytes), so every
+request's allocation took malloc's slow path. Most of it was `recover` (connect, TLS handshake)
+inlined into every call's state machine though it runs only on reconnect. Boxing the two
+`recover` awaits in `Client::call` leaves a 784-byte future.
+
+### What is left
+
+The remaining ~5 % on heavily pipelined reads is that one allocation and the dynamic poll. It
+goes away once `impl_trait_in_assoc_type` is stable: `Pending` becomes an
+`impl Future` and the boxes in `cmd.rs` and `Cluster::send` are dropped (TODO in
+`crates/client-rs/src/cmd.rs`). A hand-written future for the connected path would remove it
+sooner, at the cost of a second copy of `call`'s retry logic; not done.
