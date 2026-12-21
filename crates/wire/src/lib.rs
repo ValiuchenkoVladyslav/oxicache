@@ -409,13 +409,19 @@ pub fn lease_set_body(body: &[u8]) -> Result<LeaseSet<'_>> {
     })
 }
 
-/// The token of a `Lease` answer.
-pub fn lease_token(body: &[u8]) -> Result<u64> {
-    let (token, rest) = set_ex_body_prefix(body)?;
+/// A body that is one `u64` and nothing else.
+fn exact_u64(body: &[u8]) -> Result<u64> {
+    let (n, rest) = set_ex_body_prefix(body)?;
     match rest.len() {
-        0 => Ok(token),
+        0 => Ok(n),
         n => Err(DecodeError::Trailing(n)),
     }
+}
+
+/// The token of a `Lease` answer.
+#[inline]
+pub fn lease_token(body: &[u8]) -> Result<u64> {
+    exact_u64(body)
 }
 
 /// The wait in milliseconds of a `Retry` answer.
@@ -427,11 +433,17 @@ pub fn retry_ms(body: &[u8]) -> Result<u32> {
     }
 }
 
+/// Append an EXPIRE body: a TTL in milliseconds (0 for none) and the key.
+#[inline]
+fn put_expire(out: &mut BytesMut, key: &[u8], ttl_ms: u64) {
+    out.put_u64_le(ttl_ms);
+    out.put_slice(key);
+}
+
 /// An EXPIRE body: a TTL in milliseconds (0 for none) and the key.
 pub fn encode_expire(key: &[u8], ttl_ms: u64) -> Bytes {
     let mut out = BytesMut::with_capacity(U64 + key.len());
-    out.put_u64_le(ttl_ms);
-    out.put_slice(key);
+    put_expire(&mut out, key, ttl_ms);
     out.freeze()
 }
 
@@ -441,19 +453,11 @@ pub fn expire_body(body: &[u8]) -> Result<(u64, &[u8])> {
     set_ex_body_prefix(body)
 }
 
-/// The body of a TTL answer: the milliseconds left, 0 for no expiry.
+/// The milliseconds left of a TTL answer (a little-endian `u64`, as a
+/// LEASE answer's token is), 0 for no expiry.
 #[inline]
-pub fn encode_ttl_ms(ms: u64) -> [u8; U64] {
-    ms.to_le_bytes()
-}
-
-/// The milliseconds left of a TTL answer, 0 for no expiry.
 pub fn ttl_ms(body: &[u8]) -> Result<u64> {
-    let (ms, rest) = set_ex_body_prefix(body)?;
-    match rest.len() {
-        0 => Ok(ms),
-        n => Err(DecodeError::Trailing(n)),
-    }
+    exact_u64(body)
 }
 
 /// The key a request of `op` with `body` acts on, for routing it to the
@@ -518,9 +522,15 @@ impl BatchEncoder {
         self.count += 1;
     }
 
-    pub fn get(&mut self, key: &[u8]) {
-        self.item(Op::Get, key.len());
+    /// An item whose body is just the key.
+    #[inline]
+    fn key_item(&mut self, op: Op, key: &[u8]) {
+        self.item(op, key.len());
         self.out.put_slice(key);
+    }
+
+    pub fn get(&mut self, key: &[u8]) {
+        self.key_item(Op::Get, key);
     }
 
     pub fn set(&mut self, key: &[u8], value: &[u8]) {
@@ -609,30 +619,25 @@ impl BatchEncoder {
     }
 
     pub fn del(&mut self, key: &[u8]) {
-        self.item(Op::Del, key.len());
-        self.out.put_slice(key);
+        self.key_item(Op::Del, key);
     }
 
     pub fn getdel(&mut self, key: &[u8]) {
-        self.item(Op::GetDel, key.len());
-        self.out.put_slice(key);
+        self.key_item(Op::GetDel, key);
     }
 
     /// An EXPIRE item: a TTL in milliseconds, 0 for none.
     pub fn expire(&mut self, key: &[u8], ttl_ms: u64) {
         self.item(Op::Expire, U64 + key.len());
-        self.out.put_u64_le(ttl_ms);
-        self.out.put_slice(key);
+        put_expire(&mut self.out, key, ttl_ms);
     }
 
     pub fn persist(&mut self, key: &[u8]) {
-        self.item(Op::Persist, key.len());
-        self.out.put_slice(key);
+        self.key_item(Op::Persist, key);
     }
 
     pub fn ttl(&mut self, key: &[u8]) {
-        self.item(Op::Ttl, key.len());
-        self.out.put_slice(key);
+        self.key_item(Op::Ttl, key);
     }
 
     /// Append an item that is already encoded as `(op, body)`, exactly as
@@ -1023,7 +1028,7 @@ mod tests {
         assert_eq!(key_of(Op::Expire as u8, &expire[..3]), &expire[..3]);
         assert_eq!(key_of(Op::Persist as u8, b"k"), b"k");
         assert_eq!(key_of(Op::Ttl as u8, b"k"), b"k");
-        assert_eq!(ttl_ms(&encode_ttl_ms(1_234)), Ok(1_234));
+        assert_eq!(ttl_ms(&1_234u64.to_le_bytes()), Ok(1_234));
         assert!(ttl_ms(&[0; 7]).is_err());
         assert_eq!(ttl_ms(&[0; 9]), Err(DecodeError::Trailing(1)));
     }

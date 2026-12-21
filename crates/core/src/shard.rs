@@ -228,11 +228,14 @@ const _: () = assert!(std::mem::offset_of!(Header, rc) == slab::RC_AT);
 /// Latest deadline an entry is given: 2^40 ms is about 34 years of uptime,
 /// so a later one is as good as none.
 pub const MAX_DEADLINE: u64 = (1 << 40) - 1;
-/// The deadline of an entry written at clock reading `now` with `ttl_ms`
-/// (not 0: that is no deadline, and the caller skips the clock for it).
+/// The deadline of an entry given `ttl_ms` at clock reading `now`: 0, no
+/// deadline, for a `ttl_ms` of 0, without reading the clock.
 #[inline]
-pub(super) fn deadline(now: u64, ttl_ms: u64) -> u64 {
-    now.saturating_add(ttl_ms).min(MAX_DEADLINE)
+pub(super) fn deadline(ttl_ms: u64, now: impl FnOnce() -> u64) -> u64 {
+    match ttl_ms {
+        0 => 0,
+        ms => now().saturating_add(ms).min(MAX_DEADLINE),
+    }
 }
 
 /// Low bits of a queue slot's sequence number an entry keeps, so the shard
@@ -715,11 +718,17 @@ impl Entry {
     /// for an entry with a deadline.
     #[inline(always)]
     pub(super) fn lapse_by(&self, now: impl FnOnce() -> u64) -> Lapse {
+        if self.deadline() == 0 {
+            return Lapse::Live;
+        }
+        let now = now();
+        // The deadline again, after the clock: an EXPIRE that gave the
+        // entry more time while the clock was read, and a reading newer
+        // than it, must not find it expired by the deadline it replaced.
         let d = self.deadline();
         if d == 0 {
             return Lapse::Live;
         }
-        let now = now();
         if d <= now {
             return Lapse::Expired;
         }
@@ -1023,8 +1032,7 @@ impl Fifo {
     /// Fill the hole in slot `i`.
     #[inline]
     fn fill(&mut self, i: usize, e: Entry) {
-        let b = &mut self.soonest[(self.front + i) / BLOCK];
-        *b = (*b).min(e.deadline().wrapping_sub(1));
+        self.lower(i, e.deadline());
         e.set_slot(self.popped + i as u64);
         let old = self.slot_mut(i).replace(e);
         debug_assert!(old.is_none());
@@ -1096,12 +1104,12 @@ impl Fifo {
         self.soonest[(self.front + i) / BLOCK] = bound;
     }
 
-    /// Lower the bound of the block of slot `i` for an entry there whose
-    /// deadline became `deadline` (not 0).
+    /// Lower the bound of the block of slot `i` for an entry there with
+    /// `deadline`; none (0) wraps to the largest bound and lowers nothing.
     #[inline]
     fn lower(&mut self, i: usize, deadline: u64) {
         let b = &mut self.soonest[(self.front + i) / BLOCK];
-        *b = (*b).min(deadline - 1);
+        *b = (*b).min(deadline.wrapping_sub(1));
     }
 
     /// Whether slot `i` is the first this queue has left of its block.
@@ -1745,13 +1753,23 @@ impl Shard {
         self.take(&mut q)
     }
 
+    /// Note that the shard holds an entry with a deadline, so it is crawled.
+    /// Stored only when it was not set: the flag's cache line stays shared
+    /// between the cores that read it on every write.
+    #[inline]
+    fn mark_ttl(&self) {
+        if !self.has_ttl.load(Relaxed) {
+            self.has_ttl.store(true, Relaxed);
+        }
+    }
+
     /// The context of a write; `ttl` if it stores an entry with a deadline.
     /// The clock is read only if the write or the shard has a deadline.
     #[inline(always)]
     fn cx<'a>(&'a self, ttl: bool, now: impl FnOnce() -> u64, guard: &'a Guard) -> Cx<'a> {
         let had_ttl = self.has_ttl.load(Relaxed);
         if ttl && !had_ttl {
-            self.has_ttl.store(true, Relaxed);
+            self.mark_ttl();
         }
         Cx {
             index: &self.index,
@@ -2115,15 +2133,10 @@ impl Shard {
         if e.expired(now) {
             return false;
         }
-        let deadline = match ttl_ms {
-            0 => 0,
-            ms => deadline(now, ms),
-        };
+        let deadline = deadline(ttl_ms, || now);
         if deadline != 0 {
             // Before the deadline is visible: a shard with one is crawled.
-            if !self.has_ttl.load(Relaxed) {
-                self.has_ttl.store(true, Relaxed);
-            }
+            self.mark_ttl();
             // The bounds the purge and the crawler skip by may only be too
             // low: lower them for a deadline sooner than they allow for. A
             // later deadline, or none, leaves them as safe as they were.
