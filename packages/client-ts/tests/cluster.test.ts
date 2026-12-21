@@ -324,6 +324,63 @@ describe("failover", () => {
     expect(t.live().length).toBe(2);
   });
 
+  test("calls failed by one setback are one failure", async () => {
+    const { fakes: servers, nodes } = fakes(3);
+    // A transport that counts its setbacks, as `tcp` does.
+    const server = must(servers[0]) as Fake & { setbacks: number };
+    server.setbacks = 0;
+    const t = await cluster({ nodes });
+    const c = await Client.connect(t);
+    const key = must(
+      Array.from({ length: 100 }, (_, i) => `key:${i}`).find(
+        (k) => t.nodeFor(k) === "10.0.0.0:4433",
+      ),
+    );
+    // One lost connection fails five calls: one failure of the two allowed.
+    server.fail = new ClosedError();
+    server.setbacks = 1;
+    const lost = await Promise.allSettled(
+      Array.from({ length: 5 }, () => c.get(key)),
+    );
+    expect(lost.every((r) => r.status === "rejected")).toBe(true);
+    expect(t.live().length).toBe(3);
+    // A call that fails with no new setback is not another failure either.
+    expect(c.get(key)).rejects.toBeInstanceOf(ClosedError);
+    await Bun.sleep(0);
+    expect(t.live().length).toBe(3);
+    // A failed reconnect is the second.
+    server.setbacks = 2;
+    expect(c.get(key)).rejects.toBeInstanceOf(ClosedError);
+    await Bun.sleep(0);
+    expect(t.live().length).toBe(2);
+  });
+
+  test("every call to a dead transport is a failure, since it counts nothing more", async () => {
+    const { fakes: servers, nodes } = fakes(3);
+    const server = must(servers[0]) as Fake & {
+      setbacks: number;
+      isDead: boolean;
+    };
+    server.setbacks = 0;
+    server.isDead = false;
+    const t = await cluster({ nodes });
+    const c = await Client.connect(t);
+    const key = must(
+      Array.from({ length: 100 }, (_, i) => `key:${i}`).find(
+        (k) => t.nodeFor(k) === "10.0.0.0:4433",
+      ),
+    );
+    server.fail = new ClosedError();
+    server.setbacks = 1;
+    server.isDead = true;
+    expect(c.get(key)).rejects.toBeInstanceOf(ClosedError);
+    await Bun.sleep(0);
+    expect(t.live().length).toBe(3);
+    expect(c.get(key)).rejects.toBeInstanceOf(ClosedError);
+    await Bun.sleep(0);
+    expect(t.live().length).toBe(2);
+  });
+
   test("ping reaches every server and reports the one that is down", async () => {
     const { fakes: servers, nodes } = fakes(3);
     const t = await cluster({ nodes, failover: quick });

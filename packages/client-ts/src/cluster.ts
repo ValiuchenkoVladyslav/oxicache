@@ -35,7 +35,10 @@ const U32 = 4;
  * ejection: after `failures` connection failures in a row the server is
  * dropped from the ring (its keys go to the next server) and let back in
  * `retryMs` later. Any answer, even a refusal, puts it back at once and
- * clears the count.
+ * clears the count. A failure is a lost connection or a failed connect
+ * attempt, however many calls it fails, for a transport that counts them
+ * (`Transport.setbacks`, as `tcp` does); for one that does not, each failed
+ * call is one.
  *
  * There are no request timeouts: a server that accepts connections but never
  * answers fails nothing, so it is never dropped, and its calls (and
@@ -84,6 +87,12 @@ function unreachable(e: unknown): boolean {
   return e instanceof StatusError ? e.status === Status.Unauthorized : true;
 }
 
+/** Whether a transport has failed for good, by its own word or, for one that
+ * does not say, by being closed. */
+function isDead(t: Transport): boolean {
+  return t.isDead ?? !t.isOpen;
+}
+
 /** One server's connection and what the failure policy knows about it. */
 class Member {
   private transport: Transport | null = null;
@@ -95,6 +104,11 @@ class Member {
   private closed: boolean = false;
   /** Connection failures since the last answer. */
   private failures = 0;
+  /** Failed `node.open()` attempts: setbacks no transport counted. */
+  private openFailures = 0;
+  /** The setbacks count as of the last failure counted, so that the other
+   * calls that failed with it are not counted again. */
+  private counted = 0;
   /** `Date.now()` until which this server stays out of the ring. */
   private downUntil = 0;
 
@@ -124,7 +138,14 @@ class Member {
   }
 
   private async start(): Promise<Transport> {
-    const transport = await this.node.open();
+    let transport: Transport;
+    try {
+      transport = await this.node.open();
+    } catch (e) {
+      // One attempt, however many callers wait on it.
+      this.openFailures++;
+      throw e;
+    }
     // Opened after the cluster was closed: nobody wants it.
     if (this.closed) transport.close();
     else this.transport = transport;
@@ -138,6 +159,38 @@ class Member {
       this.failures = 0;
       this.downUntil = 0;
     }
+  }
+
+  /** Connections lost plus connect attempts failed, or `null` for a
+   * transport that does not count them. */
+  private setbacks(): number | null {
+    const t = this.transport;
+    if (t === null) return this.openFailures;
+    if (t.setbacks === undefined) return null;
+    return this.openFailures + t.setbacks;
+  }
+
+  /**
+   * Whether a call that failed for want of a connection failed with a lost
+   * connection or connect attempt not counted yet, and if so count it: one
+   * lost connection fails every call queued on it, and it is one failure.
+   * Without a count from the transport every failed call is one, and so is
+   * every call to a transport that is dead (`used`, the one the call went
+   * to), which counts nothing more.
+   */
+  newSetback(used: Transport | null): boolean {
+    if (used !== null && isDead(used)) return true;
+    const seen = this.setbacks();
+    if (seen === null) return true;
+    if (seen <= this.counted) return false;
+    this.counted = seen;
+    return true;
+  }
+
+  /** What failed so far is behind a drop at connect: a later call that
+   * shares that attempt's outcome is not news. */
+  settle(): void {
+    this.counted = this.setbacks() ?? this.counted;
   }
 
   /** One connection failure; drops the server once they add up. */
@@ -237,6 +290,7 @@ export class ClusterTransport implements Transport {
         this.close();
         throw result.reason;
       }
+      member.settle();
       if (this.failover !== null) member.dropOut(this.failover);
       failure ??= { e: result.reason };
     }
@@ -314,14 +368,15 @@ export class ClusterTransport implements Transport {
   /** One request to one server, with its outcome fed to the failure policy. */
   private async call(member: Member, frame: Uint8Array): Promise<Reply> {
     if (this.dead) throw this.dead;
+    let transport: Transport | null = null;
     try {
-      const transport = await member.connect();
+      transport = await member.connect();
       const reply = await transport.request(frame);
       member.answered();
       return reply;
     } catch (e) {
-      if (unreachable(e)) member.failed(this.failover);
-      else member.answered();
+      if (!unreachable(e)) member.answered();
+      else if (member.newSetback(transport)) member.failed(this.failover);
       throw e;
     }
   }

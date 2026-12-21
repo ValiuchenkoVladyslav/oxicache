@@ -8,6 +8,7 @@ import type { Socket } from "bun";
 import {
   Client,
   ClosedError,
+  cluster,
   DecodeError,
   Op,
   op,
@@ -813,6 +814,71 @@ describe("reconnect", () => {
       expect(Date.now() - failed).toBeGreaterThanOrEqual(90);
       expect(await early).toBeInstanceOf(ClosedError);
       expect(fake.accepts).toBe(3);
+    } finally {
+      fake.stop();
+    }
+  });
+});
+
+describe("setbacks", () => {
+  test("one lost connection is one setback, and so is one failed attempt", async () => {
+    const fake = goesDown();
+    try {
+      const t = await tcp({ port: fake.port, token: "any" });
+      const c = await Client.connect(t);
+      expect(t.setbacks).toBe(0);
+      // Three writes lost with one connection, none of them repeated.
+      const lost = await Promise.allSettled([
+        c.del("a"),
+        c.del("b"),
+        c.del("c"),
+      ]);
+      expect(lost.map((r) => r.status)).toEqual([
+        "rejected",
+        "rejected",
+        "rejected",
+      ]);
+      expect(t.setbacks).toBe(1);
+      // Four callers share one failed reconnect.
+      const failed = await Promise.allSettled(
+        Array.from({ length: 4 }, () => c.ping()),
+      );
+      expect(failed.every((r) => r.status === "rejected")).toBe(true);
+      expect(fake.accepts).toBe(2);
+      expect(t.setbacks).toBe(2);
+      // Down is not dead: the next call tries again.
+      expect(t.isDead).toBe(false);
+      c.close();
+      expect(t.isDead).toBe(true);
+    } finally {
+      fake.stop();
+    }
+  });
+
+  test("a cluster counts the calls one lost connection fails as one failure", async () => {
+    // Connection 0 answers AUTH and the cluster's opening PING, then hangs
+    // up on the first write; every later connection answers everything.
+    const fake = fakeServer((s, n, f) => {
+      if (n === 0 && f.tag !== Op.Auth && f.tag !== Op.Ping) s.end();
+      else s.write(ok);
+    });
+    try {
+      const name = `127.0.0.1:${fake.port}`;
+      const t = await cluster({
+        nodes: [{ name, open: () => tcp({ port: fake.port, token: "any" }) }],
+      });
+      const c = await Client.connect(t);
+      // Five writes fail with one blip: below the default two failures.
+      const lost = await Promise.allSettled(
+        Array.from({ length: 5 }, (_, i) => c.del(`k${i}`)),
+      );
+      expect(lost.every((r) => r.status === "rejected")).toBe(true);
+      expect(t.live()).toEqual([name]);
+      // The server was fine all along: the next call reconnects to it.
+      await c.set("k", 1);
+      expect(fake.accepts).toBe(2);
+      expect(t.live()).toEqual([name]);
+      c.close();
     } finally {
       fake.stop();
     }

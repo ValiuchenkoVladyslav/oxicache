@@ -364,6 +364,7 @@ export class TcpTransport implements Transport {
   private backoffMs = BACKOFF_MIN_MS;
   private notBefore = 0;
   private reconnected = 0;
+  private setbackCount = 0;
 
   private constructor(
     private readonly hostname: string,
@@ -404,9 +405,26 @@ export class TcpTransport implements Transport {
     return this.link !== null;
   }
 
+  /** Whether the transport is closed or has failed for good: it will never
+   * reconnect, and every call rejects with the same error. */
+  get isDead(): boolean {
+    return this.dead !== null;
+  }
+
   /** How many times the connection has been re-established. */
   get reconnects(): number {
     return this.reconnected;
+  }
+
+  /**
+   * Connections lost plus reconnect attempts failed. Bumped before the calls
+   * that failed with it are rejected, so each of them reads the count with
+   * its own setback in: every call one lost connection (or one failed
+   * attempt) fails reads the same number, which is how a cluster tells one
+   * failure from many.
+   */
+  get setbacks(): number {
+    return this.setbackCount;
   }
 
   /** Close for good; every in-flight and later call rejects with ClosedError. */
@@ -445,7 +463,12 @@ export class TcpTransport implements Transport {
     waiting: Pending[],
     written: number,
   ): void {
-    if (link === this.link) this.link = null;
+    // A link that never became current (AUTH failed on it) is counted as
+    // the failed attempt it belongs to.
+    if (link === this.link) {
+      this.link = null;
+      this.setbackCount++;
+    }
     for (const [i, p] of waiting.entries()) {
       const op = p.frame[0];
       if (p.retry && (i >= written || op === Op.Get || op === Op.Ping)) {
@@ -486,6 +509,7 @@ export class TcpTransport implements Transport {
         this.connecting = s;
       });
     } catch (e) {
+      this.setbackCount++;
       // The socket destroyed by `close()`: the callers learn it is closed.
       if (this.dead && e instanceof ClosedError) throw this.dead;
       // A refused token will be refused again; anything else is retried.
