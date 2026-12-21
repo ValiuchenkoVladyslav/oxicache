@@ -153,6 +153,16 @@ async function _shapes() {
   await c.get("k", { lease: 1n });
   // @ts-expect-error options come in an object, not positionally
   await c.get("k", 5000);
+  const a0 = await c.add("k", 1);
+  assertType<Equal<typeof a0, boolean>>();
+  const a1 = await c.add("k", 1, { ttl: 1000, early: 50 });
+  assertType<Equal<typeof a1, boolean>>();
+  const ab = await c.batch([op.add("k", 1), op.add("k", 2, { ttl: 1000 })]);
+  assertType<Equal<typeof ab, [boolean, boolean]>>();
+  // @ts-expect-error an add takes no lease
+  await c.add("k", 1, { lease: 1n });
+  // @ts-expect-error an early refresh window needs a ttl, for an add too
+  await c.add("k", 1, { early: 50 });
   // @ts-expect-error a batch set takes no lease
   op.set("k", 1, { ttl: 1000, lease: 1n });
   // @ts-expect-error an early refresh window needs a ttl, in a batch too

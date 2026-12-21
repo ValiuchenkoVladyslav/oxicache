@@ -1020,3 +1020,56 @@ async fn a_read_in_the_early_window_wins_the_lease() {
     );
     assert_eq!(client.get::<u32>("early").await.unwrap(), Some(2));
 }
+
+/// ADD stores only into a missing key: a lock, taken by one of many racing
+/// callers, held until it is deleted or its TTL runs out.
+#[tokio::test]
+async fn add_stores_only_into_a_missing_key() {
+    let (_server, client) = start().await;
+    let ttl = Duration::from_secs(60);
+    assert!(client.set("lock", "a").ex(ttl).if_absent().await.unwrap());
+    assert!(!client.set("lock", "b").ex(ttl).if_absent().await.unwrap());
+    assert_eq!(
+        client.get::<String>("lock").await.unwrap().as_deref(),
+        Some("a")
+    );
+    assert!(client.del("lock").await.unwrap());
+    assert!(client.set("lock", "b").if_absent().await.unwrap());
+
+    // Of many racing callers, exactly one wins.
+    let mut tries = tokio::task::JoinSet::new();
+    for i in 0..32u32 {
+        let c = client.clone();
+        tries.spawn(async move { c.set("race", i).ex(ttl).if_absent().await.unwrap() });
+    }
+    let won = tries.join_all().await.into_iter().filter(|&w| w).count();
+    assert_eq!(won, 1);
+
+    // A lock with a TTL frees itself.
+    assert!(
+        client
+            .set("short", 1u8)
+            .ex(Duration::from_millis(50))
+            .if_absent()
+            .await
+            .unwrap()
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(client.set("short", 2u8).if_absent().await.unwrap());
+    assert_eq!(client.get::<u8>("short").await.unwrap(), Some(2));
+
+    // In a batch, each answers in order and sees the ones before it.
+    let mut b = Batch::new();
+    let first = b.add("batched", 1u8).unwrap();
+    let second = b.add_ex("batched", 2u8, ttl).unwrap();
+    let gone = b.del("batched");
+    let third = b
+        .add_ex_early("batched", 3u8, ttl, Duration::from_millis(1))
+        .unwrap();
+    let out = client.batch(b).await.unwrap();
+    assert!(out.get(first).unwrap());
+    assert!(!out.get(second).unwrap());
+    assert!(out.get(gone).unwrap());
+    assert!(out.get(third).unwrap());
+    assert_eq!(client.get::<u8>("batched").await.unwrap(), Some(3));
+}

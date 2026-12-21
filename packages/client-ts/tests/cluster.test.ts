@@ -87,13 +87,16 @@ class Fake implements Transport {
     return Promise.resolve(this.item(op, body));
   }
 
-  /** One GET, SET, SETEX or DEL, answered the way the protocol says. */
+  /** One GET, SET, SETEX, SETXF, ADD or DEL, answered the way the protocol says. */
   private item(op: number, body: Uint8Array): Reply {
-    if (op === Op.Set || op === Op.SetEx || op === Op.SetXf) {
+    if (op === Op.Set || op === Op.SetEx || op === Op.SetXf || op === Op.Add) {
       const r = new Reader(body);
       const ttl = op !== Op.Set ? r.u32() + r.u32() * 2 ** 32 : 0;
       if (op === Op.SetXf) this.windows.set(utf8.decode(body), r.u32());
+      if (op === Op.Add) r.u32();
       const key = utf8.decode(r.blob());
+      if (op === Op.Add && this.store.has(key))
+        return { status: Status.Exists, body: EMPTY };
       this.store.set(key, body.subarray(r.pos));
       this.ttls.set(key, ttl);
       return { status: Status.Ok, body: EMPTY };
@@ -206,6 +209,24 @@ describe("routing", () => {
         servers.map((_, j) => (j === owner ? 2 : 0)),
       );
     }
+  });
+
+  test("an add goes to its key's server, alone and in a batch", async () => {
+    const { fakes: servers, nodes } = fakes(3);
+    const t = await cluster({ ...opts(nodes) });
+    const c = await Client.connect(t);
+    const keys = Array.from({ length: 30 }, (_, i) => `add:${i}`);
+    expect(
+      await c.batch(keys.map((k, i) => op.add(k, i, { ttl: 60_000 }))),
+    ).toEqual(keys.map(() => true));
+    expect(await c.add("single", 1)).toBe(true);
+    expect(await c.add("single", 2)).toBe(false);
+    for (const key of [...keys, "single"]) {
+      const owner = nodes.findIndex((n) => n.name === t.nodeFor(key));
+      const holders = servers.filter((s) => s.store.has(key));
+      expect(holders).toEqual([must(servers[owner])]);
+    }
+    expect(await c.get<number>("add:3")).toBe(3);
   });
 
   test("AUTH is not a cluster request", async () => {

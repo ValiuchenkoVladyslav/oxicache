@@ -1,4 +1,5 @@
 export {
+  type AddOp,
   type AnyGetDelOp,
   type AnyGetOp,
   type BatchOp,

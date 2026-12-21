@@ -1,7 +1,7 @@
 //! A request stream served by the TCP front end's `dispatch` against a
 //! cache small enough to evict: every request gets exactly one well-formed
-//! response, and a GET or GETDEL answers with the value last written or not
-//! at all.
+//! response, a GET or GETDEL answers with the value last written or not
+//! at all, and an ADD refuses only a key that may be cached.
 #![no_main]
 
 use std::collections::HashMap;
@@ -14,7 +14,7 @@ use oxicache_server::tcp::dispatch;
 use oxicache_wire::io::{FrameWriter, split_frame};
 use oxicache_wire::{
     HEADER_LEN, Op, Status, any_set_body, frames, lease_get_body, lease_set_body, lease_token,
-    retry_ms,
+    retry_ms, set_xf_body,
 };
 
 /// What a key may read as: a known value, known absent, or either of
@@ -103,6 +103,23 @@ fuzz_target!(|data: &[u8]| {
                 }
                 Err(_) => assert_eq!(status, Status::BadRequest),
             },
+            Some(Op::Add) => match set_xf_body(body) {
+                Ok((ttl, _, k, v)) => {
+                    let known = model.get(k).cloned().unwrap_or(Known::Absent);
+                    let known = match (status, ttl, known) {
+                        (Status::Ok, 0, _) => Known::Value(v.to_vec()),
+                        // Only a cached key is refused, and left as it was.
+                        (Status::Exists, _, Known::Absent) => {
+                            panic!("ADD answered Exists for a key known absent")
+                        }
+                        (Status::Exists, _, known) => known,
+                        (Status::Ok | Status::TooLarge, ..) => Known::Unknown,
+                        (s, ..) => panic!("ADD answered {s:?}"),
+                    };
+                    model.insert(k.to_vec(), known);
+                }
+                Err(_) => assert_eq!(status, Status::BadRequest),
+            },
             Some(Op::Batch) => match frames(body) {
                 Ok(items) => {
                     assert_eq!(status, Status::Ok);
@@ -115,6 +132,7 @@ fuzz_target!(|data: &[u8]| {
                             }
                             Some(Op::Del | Op::GetDel) => Some(ibody),
                             Some(Op::LeaseSet) => lease_set_body(ibody).ok().map(|l| l.key),
+                            Some(Op::Add) => set_xf_body(ibody).ok().map(|(_, _, k, _)| k),
                             _ => None,
                         };
                         if let Some(k) = key {

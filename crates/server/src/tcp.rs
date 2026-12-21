@@ -1070,6 +1070,7 @@ pub fn dispatch(
             guard,
             HEADER_LEN + MAX_RESPONSE,
         ),
+        Some(Op::Add) => add(body, cache, metrics, out, HEADER_LEN + MAX_RESPONSE),
         Some(Op::Batch) => batch(body, cache, metrics, out),
         // AUTH here means already authenticated: a no-op. PING is the
         // client's heartbeat; its body is ignored rather than validated, so
@@ -1147,6 +1148,25 @@ fn lease(
     match cache.lease_set(l.token, l.key, l.value, ttl) {
         Ok(true) => out.header(Status::Ok as u8, 0),
         Ok(false) => out.header(Status::NotFound as u8, 0),
+        Err(e) => {
+            metrics.set_too_large.fetch_add(1, Ordering::Relaxed);
+            refuse(out, Status::TooLarge, room, || e.to_string())
+        }
+    }
+}
+
+/// Serve one ADD: `Ok` if it stored, `Exists` if the key is cached, its
+/// refusal kept within `room` bytes (header included). Out of line, as
+/// [`getdel`] is.
+#[inline(never)]
+fn add(body: &[u8], cache: &Cache, metrics: &Metrics, out: &mut FrameWriter, room: usize) {
+    let (ttl, early, k, v) = match wire::set_xf_body(body) {
+        Ok(b) => b,
+        Err(e) => return refuse(out, Status::BadRequest, room, || e.to_string()),
+    };
+    match cache.add(k, v, Ttl::with_early(ttl, u64::from(early))) {
+        Ok(true) => out.header(Status::Ok as u8, 0),
+        Ok(false) => out.header(Status::Exists as u8, 0),
         Err(e) => {
             metrics.set_too_large.fetch_add(1, Ordering::Relaxed);
             refuse(out, Status::TooLarge, room, || e.to_string())
@@ -1342,7 +1362,7 @@ unsafe fn release_entry(p: *const ()) {
 }
 
 /// The [`batch`] items that are not GET, SET or DEL: runs of GETDELs,
-/// LEASEGETs and LEASESETs one by one, and refusals of what a batch does
+/// LEASEGETs, LEASESETs and ADDs one by one, and refusals of what a batch does
 /// not take. Out of line, so that `batch`'s
 /// loop compiles as it did before GETDEL, register for register.
 #[inline(never)]
@@ -1363,6 +1383,9 @@ fn batch_other<'a>(
     } else if op == Op::LeaseGet as u8 || op == Op::LeaseSet as u8 {
         let room = room(out, mark, items.len());
         lease(op, first, cache, metrics, out, &epoch::pin(), room);
+    } else if op == Op::Add as u8 {
+        let room = room(out, mark, items.len());
+        add(first, cache, metrics, out, room);
     } else {
         let room = room(out, mark, items.len());
         refuse(out, Status::UnknownOp, room, || {
@@ -1524,6 +1547,52 @@ mod tests {
         // An empty key is a key.
         assert_eq!(set(b"", b""), (Status::Ok, Bytes::new()));
         assert_eq!(get(b""), (Status::Ok, Bytes::new()));
+    }
+
+    #[test]
+    fn add_over_dispatch_and_in_a_batch() {
+        let cache = Cache::for_tests(1 << 20, 1);
+        let add = |k: &[u8], v: &[u8], ttl| {
+            call(&cache, Op::Add as u8, wire::encode_set_xf(k, v, ttl, 0))
+        };
+        let get = |k: &'static [u8]| call(&cache, Op::Get as u8, Bytes::from_static(k));
+        assert_eq!(add(b"k", b"1", 0), (Status::Ok, Bytes::new()));
+        assert_eq!(add(b"k", b"2", 0), (Status::Exists, Bytes::new()));
+        assert_eq!(get(b"k"), (Status::Ok, Bytes::from_static(b"1")));
+        assert_eq!(add(b"t", b"1", 100), (Status::Ok, Bytes::new()));
+        cache.advance(100);
+        assert_eq!(add(b"t", b"2", 0), (Status::Ok, Bytes::new()), "expired");
+        assert_eq!(get(b"t"), (Status::Ok, Bytes::from_static(b"2")));
+        assert_eq!(add(b"big", &vec![0; 2 << 20], 0).0, Status::TooLarge);
+        assert_eq!(
+            call(&cache, Op::Add as u8, Bytes::from_static(b"k")).0,
+            Status::BadRequest
+        );
+
+        // In a batch: each ADD sees the items before it.
+        let mut b = wire::BatchEncoder::new();
+        b.push(Op::Add as u8, &wire::encode_set_xf(b"a", b"x", 0, 0));
+        b.push(Op::Add as u8, &wire::encode_set_xf(b"a", b"y", 0, 0));
+        b.del(b"a");
+        b.push(Op::Add as u8, &wire::encode_set_xf(b"a", b"z", 0, 0));
+        b.get(b"a");
+        b.push(Op::Add as u8, b"bad");
+        let (st, body) = call(&cache, Op::Batch as u8, b.finish());
+        assert_eq!(st, Status::Ok);
+        let r = wire::decode_replies(body).unwrap();
+        let statuses: Vec<_> = r.iter().map(|(s, _)| *s).collect();
+        assert_eq!(
+            statuses,
+            [
+                Status::Ok as u8,
+                Status::Exists as u8,
+                Status::Ok as u8,
+                Status::Ok as u8,
+                Status::Ok as u8,
+                Status::BadRequest as u8,
+            ]
+        );
+        assert_eq!(&r[4].1[..], b"z");
     }
 
     /// One nested frame per item, in order, each answered as the op would

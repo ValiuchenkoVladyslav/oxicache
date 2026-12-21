@@ -17,6 +17,10 @@
   reader refreshes a hot key while the rest keep reading it. The clients expose the two steps:
   `get(..).lease(..)` then `set(..).lease(token)` in Rust, `get(k, { lease })` then
   `set(k, v, { lease: token })` in TypeScript.
+- **ADD for locks and deduplication.** `ADD` stores a value only if the key is not cached, and
+  says whether it did; the look and the store are one step, so of several clients racing to add
+  a key exactly one wins. With a TTL it is a lock that frees itself if its holder dies:
+  `set(..).ex(ttl).if_absent()` in Rust, `add(k, v, { ttl })` in TypeScript.
 - **Millisecond TTLs.** `SETEX` gives an entry a time to live. Expired entries go before live
   ones are evicted: every eviction checks both queue fronts, and a shard is searched whole for
   them at most once per quarter of its entries in writes, so one that expired since may wait.
@@ -30,7 +34,7 @@
 - **Protocols.** Binary frames over TCP, and the same frames over HTTP/1.1 for edge runtimes and
   lambdas that only have `fetch`. Both serve one cache.
 - **Pipelining and batches.** Requests on a connection are answered in order, so clients
-  pipeline freely; a `BATCH` carries up to 65 536 GET/SET/SETEX/SETXF/DEL/GETDEL/LEASEGET/LEASESET ops in one round trip and
+  pipeline freely; a `BATCH` carries up to 65 536 GET/SET/SETEX/SETXF/ADD/DEL/GETDEL/LEASEGET/LEASESET ops in one round trip and
   answers each as it would be answered alone, so one refused item does not affect the rest.
 - **Token auth, optionally over TLS.** A shared token is required on every connection; there is
   no unauthenticated mode. `OXICACHE_TLS_CERT` puts both listeners on TLS 1.3.
@@ -95,6 +99,7 @@ cargo run --release -p oxicache-cli -- set a 1 b 2
 cargo run --release -p oxicache-cli -- set --ttl 30s session x   # ms, s, m, h, d; bare = seconds
 cargo run --release -p oxicache-cli -- set --ttl 1h --early 2s page x   # refreshed early, at random
 cargo run --release -p oxicache-cli -- get a b c
+cargo run --release -p oxicache-cli -- add --ttl 30s lock:7 me     # stored only if missing: "stored" or "exists"
 cargo run --release -p oxicache-cli -- del a
 cargo run --release -p oxicache-cli -- getdel b                  # prints the value it deleted
 cargo run --release -p oxicache-cli -- bench --conns 8 --pipeline 16 --batch 16
@@ -109,8 +114,9 @@ It reads the token from `--token` / `OXICACHE_TOKEN` and the address from `--add
 
 `get`/`set`/`del`/`getdel` act on one key; `batch` sends any mix of them in one round trip. Keys are any
 bytes; values are any `Serialize` type in and any `DeserializeOwned` type out. `get` and `set` return
-builders: options chain after them (`.ex(ttl)`, `.early(window)`, `.lease(token)`), each optional, and
-the compiler rejects ones that don't apply (`.early` before `.ex`, `.ex` on a get).
+builders: options chain after them (`.ex(ttl)`, `.early(window)`, `.lease(token)`, `.if_absent()`),
+each optional, and the compiler rejects ones that don't apply (`.early` before `.ex`, `.ex` on a get,
+`.lease` with `.if_absent`).
 
 ```rust
 let client = Client::connect(addr, "s3cret").await?;
@@ -124,6 +130,8 @@ client.set("page:/", &html).ex(Duration::from_secs(3600)).early(Duration::from_s
 let user = client.get::<User>("user:7").await?;      // Option<User>
 let gone = client.del("user:7").await?;              // bool
 let job = client.getdel::<Job>("job:3").await?;      // Option<Job>, removed in the same step
+// stored only if the key is missing (ADD): of racing callers exactly one gets true
+let mine = client.set("lock:7", me).ex(Duration::from_secs(30)).if_absent().await?;  // bool
 
 // one caller computes a missing key; the rest wait for its value (leases)
 // Lease::Hit(v) | Won(token) | Wait(d) | Miss
@@ -141,6 +149,7 @@ b.set_ex_early("feed:7", &feed, Duration::from_secs(3600), Duration::from_millis
 let hits = b.get::<u64>("hits:7");
 let dropped = b.del("tmp:7");                        // Slot<bool>
 let taken = b.getdel::<String>("once:7");            // Slot<Option<String>>
+let first = b.add_ex("seen:msg:9", 1, Duration::from_secs(3600))?;  // Slot<bool>: stored?
 let out = client.batch(b).await?;
 let (user, hits, dropped) = (out.get(user)?, out.get(hits)?, out.get(dropped)?);
 ```
@@ -173,6 +182,8 @@ await c.set("page:/", html, { ttl: 3_600_000, early: 2_000 });   // and early re
 const u = await c.get<User>("user:7");   // User | null
 const gone = await c.del("user:7");      // boolean
 const job = await c.getdel<Job>("job:3"); // Job | null, removed in the same step
+// stored only if the key is missing (ADD): of racing callers exactly one gets true
+const mine = await c.add("lock:7", me, { ttl: 30_000 });  // boolean
 // one caller computes a missing key; the rest wait for its value (leases)
 const l = await c.get<Feed>("feed:7", { lease: 5_000 });  // {kind: "hit" | "won" | "wait" | "miss", ...}
 if (l.kind === "won") await c.set("feed:7", await loadFeed(7), { ttl: 600_000, lease: l.token });  // false: invalidated
@@ -185,6 +196,7 @@ const [user, , , hits, dropped] = await c.batch([
   op.get<number>("hits:7"),              // number | null
   op.del("tmp:7"),                       // boolean
   op.getdel<string>("once:7"),           // string | null
+  op.add("seen:msg:9", 1, { ttl: 3_600_000 }),  // boolean: stored?
 ]);
 const users = await c.batch(ids.map((id) => op.get<User>(`user:${id}`)));  // (User | null)[]
 c.close();

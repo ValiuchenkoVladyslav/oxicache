@@ -18,6 +18,8 @@
 //!                                            | Retry, u32 wait_ms | NotFound
 //! op 11 LEASESET u64 token, u64 ttl_ms, u32 early_ms, u32 klen, key, value
 //!                                         -> Ok | NotFound (lease gone) | TooLarge
+//! op 12 ADD  u64 ttl_ms, u32 early_ms, u32 klen, key, value
+//!                                         -> Ok (stored) | Exists | TooLarge
 //! ```
 //!
 //! SETEX is SET with a time to live in milliseconds; 0 is none. SETXF is
@@ -37,6 +39,12 @@
 //! that miss while the lease is out are answered `Retry` and how long to
 //! wait. A write or delete of the key cancels its lease, and a LEASESET
 //! whose lease is gone stores nothing and answers `NotFound`.
+//!
+//! ADD is SETXF that stores only if the key is not cached (a live entry;
+//! an expired one counts as absent), answering `Exists` and storing
+//! nothing if it is. The look and the store are one hold of the shard's
+//! lock, so of several clients racing to ADD one key exactly one stores:
+//! the primitive for locks and deduplication.
 
 use std::time::Duration;
 
@@ -67,6 +75,8 @@ pub enum Op {
     LeaseGet = 10,
     /// SETXF that stores only while the lease it names is out.
     LeaseSet = 11,
+    /// SETXF that stores only if the key is not cached.
+    Add = 12,
 }
 
 impl Op {
@@ -83,13 +93,14 @@ impl Op {
             9 => Self::GetDel,
             10 => Self::LeaseGet,
             11 => Self::LeaseSet,
+            12 => Self::Add,
             _ => return None,
         })
     }
 }
 
-/// Response tags. `Ok`, `NotFound`, `Lease` and `Retry` are answers, the
-/// rest are refusals whose body is a message.
+/// Response tags. `Ok`, `NotFound`, `Lease`, `Retry` and `Exists` are
+/// answers, the rest are refusals whose body is a message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Status {
@@ -104,12 +115,17 @@ pub enum Status {
     /// A LEASEGET missed while another reader holds the lease: the body is
     /// a `u32` count of milliseconds to wait before asking again.
     Retry = 7,
+    /// An ADD found the key cached and stored nothing; the body is empty.
+    Exists = 8,
 }
 
 impl Status {
     /// Whether this is an answer rather than a refusal.
     pub fn is_answer(self) -> bool {
-        matches!(self, Self::Ok | Self::NotFound | Self::Lease | Self::Retry)
+        matches!(
+            self,
+            Self::Ok | Self::NotFound | Self::Lease | Self::Retry | Self::Exists
+        )
     }
 
     pub fn from_u8(b: u8) -> Option<Self> {
@@ -122,6 +138,7 @@ impl Status {
             5 => Self::NotFound,
             6 => Self::Lease,
             7 => Self::Retry,
+            8 => Self::Exists,
             _ => return None,
         })
     }
@@ -397,6 +414,7 @@ pub fn retry_ms(body: &[u8]) -> Result<u32> {
 pub fn key_of(op: u8, body: &[u8]) -> &[u8] {
     let key = match Op::from_u8(op) {
         Some(Op::Set | Op::SetEx | Op::SetXf) => any_set_body(op, body).map(|(k, ..)| k),
+        Some(Op::Add) => set_xf_body(body).map(|(_, _, k, _)| k),
         Some(Op::LeaseGet) => lease_get_body(body).map(|(_, k)| k),
         Some(Op::LeaseSet) => lease_set_body(body).map(|l| l.key),
         _ => Ok(body),
@@ -507,6 +525,30 @@ impl BatchEncoder {
                 put_set_key(&mut self.out, key);
             }
         }
+        if let Err(e) = value(&mut self.out) {
+            self.out.truncate(at);
+            self.count -= 1;
+            return Err(e);
+        }
+        let len = ((self.out.len() - at - HEADER_LEN) as u32).to_le_bytes();
+        self.out[at + 1..at + HEADER_LEN].copy_from_slice(&len);
+        Ok(())
+    }
+
+    /// An ADD item, with a TTL (0 for none) and early refresh window (0 for
+    /// none), whose value bytes are produced by `value` straight into the
+    /// buffer as for [`set_with`](Self::set_with). An error rolls the item
+    /// back completely.
+    pub fn add_with<E>(
+        &mut self,
+        key: &[u8],
+        ttl_ms: u64,
+        early_ms: u32,
+        value: impl FnOnce(&mut BytesMut) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        let at = self.out.len();
+        self.item(Op::Add, 0);
+        put_set_xf_key(&mut self.out, key, ttl_ms, early_ms);
         if let Err(e) = value(&mut self.out) {
             self.out.truncate(at);
             self.count -= 1;
@@ -871,17 +913,39 @@ mod tests {
         assert_eq!(Status::from_u8(5), Some(Status::NotFound));
         assert_eq!(Status::from_u8(6), Some(Status::Lease));
         assert_eq!(Status::from_u8(7), Some(Status::Retry));
-        assert_eq!(Status::from_u8(8), None);
+        assert_eq!(Status::from_u8(8), Some(Status::Exists));
+        assert_eq!(Status::from_u8(9), None);
         assert_eq!(Op::from_u8(6), Some(Op::Batch));
         assert_eq!(Op::from_u8(7), Some(Op::SetEx));
         assert_eq!(Op::from_u8(8), Some(Op::SetXf));
         assert_eq!(Op::from_u8(9), Some(Op::GetDel));
         assert_eq!(Op::from_u8(10), Some(Op::LeaseGet));
         assert_eq!(Op::from_u8(11), Some(Op::LeaseSet));
-        assert_eq!(Op::from_u8(12), None);
+        assert_eq!(Op::from_u8(12), Some(Op::Add));
+        assert_eq!(Op::from_u8(13), None);
         assert!(is_set(2) && is_set(7) && is_set(8));
         assert!(!is_set(1) && !is_set(3) && !is_set(9) && !is_set(10) && !is_set(11));
+        assert!(!is_set(12));
         assert!(Status::Retry.is_answer() && !Status::TooLarge.is_answer());
+        assert!(Status::Exists.is_answer());
+    }
+
+    #[test]
+    fn add_items_carry_a_setxf_body() {
+        let mut enc = BatchEncoder::new();
+        enc.add_with(b"lock", 30_000, 0, |o| {
+            o.put_slice(b"me");
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+        assert_eq!(enc.add_with(b"bad", 1, 0, |_| Err("no")), Err("no"));
+        assert_eq!(enc.len(), 1);
+        let body = enc.finish();
+        let items: Vec<_> = frames(&body).unwrap().collect();
+        let want = encode_set_xf(b"lock", b"me", 30_000, 0);
+        assert_eq!(items, [(Op::Add as u8, &want[..])]);
+        assert_eq!(key_of(Op::Add as u8, &want), b"lock");
+        assert_eq!(key_of(Op::Add as u8, &want[..3]), &want[..3]);
     }
 
     #[test]

@@ -3,6 +3,7 @@ import {
   DecodeError,
   decodeReplies,
   earlyMs,
+  encodeAddFrame,
   encodeBatchFrame,
   encodeDelFrame,
   encodeGetDelFrame,
@@ -120,6 +121,50 @@ describe("encode", () => {
       0x70,
       8,
     ]);
+  });
+
+  test("an add carries a SETXF body under its own op, ttl and window or not", () => {
+    const f = encodeAddFrame("k", new Uint8Array([2]), 1500, 200);
+    expect([...f]).toEqual([
+      12,
+      ...le32(8 + 4 + 4 + 1 + 1),
+      ...le32(1500),
+      ...le32(0),
+      ...le32(200),
+      ...le32(1),
+      0x6b,
+      2,
+    ]);
+    const bare = [12, ...le32(8 + 4 + 4 + 1 + 1), ...le32(0), ...le32(0)];
+    expect([...encodeAddFrame("k", new Uint8Array([2]))]).toEqual([
+      ...bare,
+      ...le32(0),
+      ...le32(1),
+      0x6b,
+      2,
+    ]);
+    const b = encodeBatchFrame([
+      {
+        op: Op.Add,
+        key: "k",
+        value: new Uint8Array([2]),
+        ttl: 1500,
+        early: 200,
+      },
+      { op: Op.Add, key: "k", value: new Uint8Array([2]) },
+    ]);
+    expect([...b]).toEqual([
+      6,
+      ...le32(4 + 2 * f.length),
+      ...le32(2),
+      ...f,
+      ...bare,
+      ...le32(0),
+      ...le32(1),
+      0x6b,
+      2,
+    ]);
+    expect(Status[8]).toBe("Exists");
   });
 
   test("earlyMs rounds up, caps at u32 and needs a ttl", () => {

@@ -1,6 +1,6 @@
 /**
  * The typed API over a {@link Transport}: one key per call, or a
- * {@link Client.batch} of any number of GET/SET/DEL/GETDEL requests answered in
+ * {@link Client.batch} of any number of GET/SET/ADD/DEL/GETDEL requests answered in
  * one exchange. Values are MessagePack ({@link encodeValue}); keys are
  * strings (UTF-8) or bytes.
  */
@@ -18,6 +18,7 @@ import {
   decodeLeaseToken,
   decodeRetryMs,
   earlyMs,
+  encodeAddFrame,
   encodeBatchFrame,
   encodeDelFrame,
   encodeGetDelFrame,
@@ -132,6 +133,17 @@ export interface SetOp {
   readonly early?: number;
 }
 
+/** An ADD in a batch: a SET that stores only into a missing key. */
+export interface AddOp {
+  readonly op: Op.Add;
+  readonly key: Bin;
+  readonly value: Uint8Array;
+  /** Whole milliseconds to live as sent, 0 for never. */
+  readonly ttl: number;
+  /** Whole milliseconds of early refresh window as sent, 0 for none. */
+  readonly early: number;
+}
+
 /** A DEL in a batch. */
 export interface DelOp {
   readonly op: Op.Del;
@@ -154,22 +166,25 @@ export interface GetDelOp<T = Value> extends AnyGetDelOp {
  * Any op a batch takes. `AnyGetOp`, not `GetOp<unknown>`, so the element type
  * does not steer `op.get`'s inference away from its default.
  */
-export type BatchOp = AnyGetOp | SetOp | DelOp | AnyGetDelOp;
+export type BatchOp = AnyGetOp | SetOp | AddOp | DelOp | AnyGetDelOp;
 
 /**
  * What one batch op resolves to: get → value or null, set → undefined,
- * del → whether the key existed, getdel → the removed value or null.
+ * add → whether it stored, del → whether the key existed, getdel → the
+ * removed value or null.
  */
 export type BatchResult<O> =
   O extends GetOp<infer T>
     ? T | null
     : O extends SetOp
       ? undefined
-      : O extends DelOp
+      : O extends AddOp
         ? boolean
-        : O extends GetDelOp<infer T>
-          ? T | null
-          : never;
+        : O extends DelOp
+          ? boolean
+          : O extends GetDelOp<infer T>
+            ? T | null
+            : never;
 
 /** The results of a batch, positionally typed after its ops. */
 export type BatchResults<O extends readonly BatchOp[]> = {
@@ -196,6 +211,21 @@ export const op = {
     const t = ttlMs(opts?.ttl);
     return {
       op: Op.Set,
+      key,
+      value: encodeValue(value),
+      ttl: t,
+      early: earlyMs(opts?.early, t),
+    };
+  },
+  /** `ttl` and `early` as in {@link Client.add}. */
+  add<V, const O extends Expiry = Record<never, never>>(
+    key: Bin,
+    value: V & Encodable<V>,
+    opts?: O & Valid<O, Expiry>,
+  ): AddOp {
+    const t = ttlMs(opts?.ttl);
+    return {
+      op: Op.Add,
       key,
       value: encodeValue(value),
       ttl: t,
@@ -324,6 +354,32 @@ export class Client {
     return r.status === Status.Ok;
   }
 
+  /**
+   * Store `value` under `key` only if `key` is not cached (ADD, or SET NX),
+   * and answer whether it stored. The look and the store are one step on
+   * the server, so of several callers racing to add a missing key exactly
+   * one gets `true`: the primitive for a lock or for deduplication. Give a
+   * lock a `ttl`, so that a holder that dies does not hold it for good.
+   * `ttl` and `early` are as in {@link Client.set}.
+   *
+   * An entry whose TTL has run out is missing; one inside its early refresh
+   * window is not. Storing cancels a lease out on `key`, as any write does.
+   * Not re-sent if the connection is lost after it was written: a second
+   * copy would find the first one's value and answer `false`.
+   */
+  async add<V, const O extends Expiry = Record<never, never>>(
+    key: Bin,
+    value: V & Encodable<V>,
+    opts?: O & Valid<O, Expiry>,
+  ): Promise<boolean> {
+    const t = ttlMs(opts?.ttl);
+    const early = earlyMs(opts?.early, t);
+    const r = await this.transport.request(
+      encodeAddFrame(key, encodeValue(value), t, early),
+    );
+    return r.status === Status.Ok;
+  }
+
   /** Remove `key`; whether it existed. */
   async del(key: Bin): Promise<boolean> {
     const r = await this.transport.request(encodeDelFrame(key));
@@ -401,6 +457,7 @@ function result(
       return status === Status.NotFound ? null : decodeValue(body);
     case Op.Set:
       return undefined;
+    case Op.Add:
     case Op.Del:
       return status === Status.Ok;
   }

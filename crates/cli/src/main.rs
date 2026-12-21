@@ -1,4 +1,4 @@
-//! `oxicache-cli`: get, set, del, getdel and a load test against an oxicache server,
+//! `oxicache-cli`: get, set, add, del, getdel and a load test against an oxicache server,
 //! built on the `oxicache-client` library, and its stats from the HTTP
 //! listener's `/metrics`.
 
@@ -50,6 +50,18 @@ enum Cmd {
         /// reader refreshes it before it expires. About how long the value
         /// takes to recompute, in `--ttl`'s units. Needs `--ttl`.
         /// Zero is none.
+        #[arg(long, value_parser = parse_window, requires = "ttl")]
+        early: Option<Duration>,
+        #[arg(required = true)]
+        kv: Vec<String>,
+    },
+    /// Store key/value pairs given as alternating arguments, each only if
+    /// its key is not cached, and print which were stored.
+    Add {
+        /// Expire the entries after this long, as for `set --ttl`.
+        #[arg(long, value_parser = parse_ttl)]
+        ttl: Option<Duration>,
+        /// Refresh early, as for `set --early`. Needs `--ttl`.
         #[arg(long, value_parser = parse_window, requires = "ttl")]
         early: Option<Duration>,
         #[arg(required = true)]
@@ -176,10 +188,10 @@ async fn main() -> Result<()> {
         .addr
         .rsplit_once(':')
         .ok_or("--addr must be host:port")?;
-    if let Cmd::Set { kv, .. } = &args.cmd
+    if let Cmd::Set { kv, .. } | Cmd::Add { kv, .. } = &args.cmd
         && kv.len() % 2 != 0
     {
-        return Err("set expects key value pairs".into());
+        return Err("set and add expect key value pairs".into());
     }
     // `localhost` may resolve to ::1 before 127.0.0.1; the first address
     // that accepts is the server's, for every connection from here on.
@@ -269,6 +281,43 @@ async fn main() -> Result<()> {
                 }
             }
             println!("OK ({} entries)", pairs.len());
+        }
+        Cmd::Add { ttl, early, kv } => {
+            // Values are stored as MessagePack strings, as for `set`.
+            let pairs: Vec<(&str, &str)> = kv
+                .chunks(2)
+                .map(|c| (c[0].as_str(), c[1].as_str()))
+                .collect();
+            let stored: Vec<bool> = if let [(k, v)] = pairs.as_slice() {
+                vec![match ttl {
+                    Some(ttl) => {
+                        client
+                            .set(k, v)
+                            .ex(ttl)
+                            .early(early.unwrap_or_default())
+                            .if_absent()
+                            .await?
+                    }
+                    None => client.set(k, v).if_absent().await?,
+                }]
+            } else {
+                let mut b = Batch::new();
+                let slots = pairs
+                    .iter()
+                    .map(|(k, v)| match ttl {
+                        Some(ttl) => b.add_ex_early(k, v, ttl, early.unwrap_or_default()),
+                        None => b.add(k, v),
+                    })
+                    .collect::<oxicache_client::Result<Vec<_>>>()?;
+                let out = client.batch(b).await?;
+                slots
+                    .into_iter()
+                    .map(|s| out.get(s))
+                    .collect::<oxicache_client::Result<_>>()?
+            };
+            for ((k, _), s) in pairs.iter().zip(stored) {
+                println!("{k}: {}", if s { "stored" } else { "exists" });
+            }
         }
         Cmd::Del { keys } => {
             let flags: Vec<bool> = if let [key] = keys.as_slice() {
