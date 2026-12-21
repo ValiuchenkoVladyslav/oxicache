@@ -2048,6 +2048,25 @@ impl Shard {
         (true, self.take(&mut q))
     }
 
+    /// Store `entry` unless its key holds an entry live at `now`: whether
+    /// it was stored, and what was retired. The look and the store are one
+    /// hold of the mutex, so of racing adds of a key exactly one stores. An
+    /// expired entry counts as absent and is replaced; an entry inside its
+    /// early refresh window is live. Stored, it cancels a lease on the key
+    /// as any write does; refused, the entry is dropped and nothing changes.
+    pub fn add(&self, entry: Entry, now: u64, guard: &Guard) -> (bool, Retired) {
+        let cx = self.cx(entry.deadline() != 0, || now, guard);
+        let mut q = self.q.lock();
+        let live = self.index.get(entry.hash(), entry.key(), guard);
+        if live.is_some_and(|e| !e.expired(now)) {
+            drop(q);
+            return (false, Retired::default());
+        }
+        self.put(&mut q, entry, &cx);
+        Self::warm_tails(&q);
+        (true, self.take(&mut q))
+    }
+
     /// Give back the lease `token` names on `key`, if it is still out: its
     /// refill will not come.
     pub fn release(&self, hash: u64, key: &[u8], token: u64, now: u64) {

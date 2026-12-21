@@ -45,6 +45,7 @@ waits for `a`'s answer before it sends `b`.
 | 9 | GETDEL | `key` | `Ok, value` (deleted) \| `NotFound`, empty |
 | 10 | LEASEGET | `u32 lease_ms, key` | `Ok, value` \| `Lease, u64 token` \| `Retry, u32 wait_ms` \| `NotFound`, empty |
 | 11 | LEASESET | `u64 token, u64 ttl_ms, u32 early_ms, u32 klen, key, value` | `Ok`, empty \| `NotFound`, empty (lease gone) \| `TooLarge` |
+| 12 | ADD | `u64 ttl_ms, u32 early_ms, u32 klen, key, value` | `Ok`, empty (stored) \| `Exists`, empty \| `TooLarge` |
 
 An unknown op byte is `UnknownOp`, and the connection stays open.
 
@@ -130,7 +131,7 @@ new lease.
 token. It stores the value, answered `Ok`, only if the token names the lease out on the key, and
 it takes that lease back. Otherwise it stores nothing and answers `NotFound`. That happens when:
 
-- a `SET`, `SETEX`, `SETXF`, `DEL` or `GETDEL` of the key cancelled the lease. A `DEL` of a key
+- a `SET`, `SETEX`, `SETXF`, `DEL` or `GETDEL` of the key, or an `ADD` that stored, cancelled the lease. A `DEL` of a key
   that is absent cancels it too, which is the point: the invalidation that follows a write to
   the source cancels the refill computed from the old data;
 - the lease ran out;
@@ -152,6 +153,32 @@ GET hit and miss in the metrics. A `LEASESET` refused for its token counts as no
 refused as too large counts in `oxicache_set_too_large_total`. A server that predates leases
 answers both ops `UnknownOp`.
 
+### Add
+
+`ADD` stores a value only if the key is not cached: memcached's `add`, Redis's `SET NX`. Its
+body is a `SETXF` body (a TTL of 0 is no expiry, a window of 0 no early refresh). If the key has
+no live entry it stores the value as `SETXF` would and answers `Ok`; if it has one, it stores
+nothing, changes nothing, and answers `Exists`. The look and the store happen together under the
+shard's lock, so no write gets in between, and of several clients racing to `ADD` one key exactly
+one is answered `Ok`. That makes it the primitive for locks (`ADD lock:x` with a TTL, so that a
+holder that dies frees it; `DEL` to release it) and for deduplication (`ADD seen:<id>`: only the
+first sighting stores).
+
+- An entry whose TTL has run out is absent, whether or not the server has reclaimed it yet. An
+  entry inside its early refresh window is live: the draw that makes a GET miss it early is a
+  reader's, not a writer's.
+- An `ADD` that stores is a write like any other: it cancels a lease out on the key (see
+  Leases). One answered `Exists` cancels nothing.
+- A value that could never fit is `TooLarge`, whether or not the key is cached. It counts in
+  `oxicache_set_too_large_total`; an `ADD` that stores or is refused for `Exists` counts in no
+  metric.
+- Eviction can remove a key at any time, and with it a lock. A lock in a cache is advisory: hold
+  it no longer than its TTL, and do not rely on it where losing it early would do harm.
+
+Clients do not re-send an `ADD` that may have reached a server whose connection was then lost:
+a second copy would find the first one's value and answer `Exists`. A server that predates it
+answers it `UnknownOp`.
+
 `AUTH` sent by a connection that is already authenticated is a no-op that answers `Ok`. `PING`'s
 body is ignored rather than validated, so a later client can attach something to it.
 
@@ -167,16 +194,18 @@ body is ignored rather than validated, so a later client can attach something to
 | 5 | NotFound | the key is not cached |
 | 6 | Lease | a `LEASEGET` missed and won the lease; the body is its `u64` token |
 | 7 | Retry | a `LEASEGET` missed while another reader holds the lease; the body is a `u32` wait in ms |
+| 8 | Exists | an `ADD` found the key cached and stored nothing; the body is empty |
 
 Statuses 1–4 carry a UTF-8 message as their body, for humans and logs; its wording is not part
 of the protocol. `NotFound` is an answer, not an error: a client reports it as
 `None`/`null` for a GET or a GETDEL and `false` for a DEL, never as a failure. `Lease` and
-`Retry` are answers too, given only to a `LEASEGET`. A status byte above 7 is a desync.
+`Retry` are answers too, given only to a `LEASEGET`, and so is `Exists`, given only to an `ADD`
+(reported as `false`). A status byte above 8 is a desync.
 
 ## Batches
 
 A `BATCH` body is a count followed by that many nested frames, each one a complete request in
-the same `u8 op, u32 len, body` shape. Only GET, SET, SETEX, SETXF, DEL, GETDEL, LEASEGET and LEASESET are allowed as items — a nested
+the same `u8 op, u32 len, body` shape. Only GET, SET, SETEX, SETXF, ADD, DEL, GETDEL, LEASEGET and LEASESET are allowed as items — a nested
 AUTH, PING or BATCH is answered `UnknownOp` for that item alone.
 
 The response is a `count`, then one nested response frame per item, in the order the items were
@@ -262,6 +291,8 @@ POST /leaseget body: u32 lease_ms, key  -> 200, body: value | 202, body: u64 tok
                                            | 409, body: u32 wait_ms | 404, empty
 POST /leaseset body: u64 token, u64 ttl_ms, u32 early_ms, u32 klen, key, value
                                         -> 200, empty | 404, empty (lease gone)
+POST /add    body: u64 ttl_ms, u32 early_ms, u32 klen, key, value
+                                        -> 200, empty (stored) | 412, empty (exists)
 POST /batch  body: items                -> 200, body: replies
 POST /ping                              -> 200, empty
 GET  /health                            -> 200, no body; never needs a token
@@ -276,6 +307,7 @@ GET  /metrics                           -> 200, body: Prometheus text metrics
 | NotFound | 404 |
 | Lease | 202 |
 | Retry | 409 |
+| Exists | 412 |
 | TooLarge | 413 |
 
 An unknown path is 404 with a message (a missing key is 404 with no body), and the wrong method
@@ -412,7 +444,7 @@ its own fixture. Regenerate it with `UPDATE_RING_FIXTURE=1 cargo test -p oxicach
    individual frames.
 7. Refuse to send more than `MAX_ITEMS` items or a body over `MAX_FRAME`, so the server never has
    to.
-8. Never re-send a `LEASEGET` that may have reached a server whose connection was then lost
-   (see Leases).
+8. Never re-send a `LEASEGET` or an `ADD` that may have reached a server whose connection was
+   then lost (see Leases and Add).
 9. Send a TTL as whole milliseconds rounded up, at least 1 for any TTL the caller gave — even
    0 — because on the wire 0 means the entry never expires. The shipped clients do.

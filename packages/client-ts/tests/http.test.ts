@@ -36,6 +36,17 @@ describe("http transport e2e", () => {
     expect(await c.set("hl", 2, { lease: won.token })).toBe(false);
   });
 
+  test("add over http: 412 when the key is cached", async () => {
+    const c = await Client.connect(http({ ...server.http, token: "any" }));
+    expect(await c.add("hadd", { a: 1 }, { ttl: 60_000 })).toBe(true);
+    expect(await c.add("hadd", { a: 2 })).toBe(false);
+    expect(await c.get("hadd")).toEqual({ a: 1 });
+    expect(await c.batch([op.add("hadd", 3), op.add("hadd2", 4)])).toEqual([
+      false,
+      true,
+    ]);
+  });
+
   test("/health answers with a status only", async () => {
     const res = await fetch(`http://127.0.0.1:${server.httpPort}/health`);
     expect(res.status).toBe(200);

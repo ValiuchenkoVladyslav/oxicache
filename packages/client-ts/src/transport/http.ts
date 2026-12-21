@@ -68,6 +68,7 @@ const PATH: Readonly<Record<Op, string>> = {
   [Op.GetDel]: "/getdel",
   [Op.LeaseGet]: "/leaseget",
   [Op.LeaseSet]: "/leaseset",
+  [Op.Add]: "/add",
 };
 
 /** HTTP status codes the server uses for each frame status. */
@@ -159,6 +160,8 @@ class HttpTransport implements Transport {
     // A LEASEGET's two other answers: the lease won, or a wait.
     if (res.status === 202) return { status: Status.Lease, body };
     if (res.status === 409) return { status: Status.Retry, body };
+    // An ADD's other answer: the key is cached.
+    if (res.status === 412) return { status: Status.Exists, body };
     if (res.ok) return { status: Status.Ok, body };
     // An empty 404 is the key's absence; an unknown path's 404 has a message.
     if (res.status === 404 && body.length === 0)

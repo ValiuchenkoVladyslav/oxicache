@@ -13,6 +13,8 @@
 //! let gone = c.del("user:7").await?;                  // bool
 //! let job = c.getdel::<Job>("job:3").await?;          // Option<Job>, and it is gone
 //! c.set("session:9", &token).ex(Duration::from_secs(1800)).await?; // gone in 30 min
+//! // Stored only if the key is missing: of racing callers, one gets `true`.
+//! let locked = c.set("lock:7", &me).ex(Duration::from_secs(30)).if_absent().await?;
 //! // Gone in an hour, and refreshed by some reader a little before that.
 //! c.set("page:/", &html).ex(Duration::from_secs(3600)).early(Duration::from_secs(2)).await?;
 //!
@@ -32,7 +34,7 @@
 //!
 //! A [`Batch`] hands out a typed [`Slot`] per item; the [`Outcome`] answers
 //! each slot as the standalone call would (`Option<V>` for a get, `()` for
-//! a set, `bool` for a del, `Option<V>` for a getdel) or with that item's
+//! a set, `bool` for a del or an add, `Option<V>` for a getdel) or with that item's
 //! own error, so one refused
 //! item does not hide the others.
 //!
@@ -43,7 +45,7 @@
 //! A lost connection (server idle timeout or restart, or the network) is
 //! reconnected lazily by the next call, which re-authenticates and re-issues
 //! the in-flight calls once: every call not yet written, and the reads (get,
-//! ping) that were. A set, del, getdel, lease get or set, or batch that may have
+//! ping) that were. A set, add, del, getdel, lease get or set, or batch that may have
 //! reached the server fails with [`Error::Closed`] instead, since repeating it could change its
 //! answer (a del that removed the key would report it absent) or undo a
 //! newer write. Failed attempts back off from 100 ms to 5 s. A refused token
@@ -1005,6 +1007,48 @@ impl Batch {
         Ok(self.slot())
     }
 
+    /// Store `value` under `key` only if `key` is not cached, as
+    /// [`Set::if_absent`] does: the slot answers whether it stored. Encoding
+    /// happens now, as for [`set`](Self::set).
+    pub fn add<V: Serialize>(&mut self, key: impl AsRef<[u8]>, value: V) -> Result<Slot<bool>> {
+        self.add_xf(key.as_ref(), value, 0, 0)
+    }
+
+    /// [`add`](Self::add) with a TTL, as [`Set::ex`] gives one.
+    pub fn add_ex<V: Serialize>(
+        &mut self,
+        key: impl AsRef<[u8]>,
+        value: V,
+        ttl: Duration,
+    ) -> Result<Slot<bool>> {
+        self.add_xf(key.as_ref(), value, ttl_ms(ttl), 0)
+    }
+
+    /// [`add_ex`](Self::add_ex) with early refresh over `early`, as
+    /// [`Set::early`] gives it.
+    pub fn add_ex_early<V: Serialize>(
+        &mut self,
+        key: impl AsRef<[u8]>,
+        value: V,
+        ttl: Duration,
+        early: Duration,
+    ) -> Result<Slot<bool>> {
+        self.add_xf(key.as_ref(), value, ttl_ms(ttl), early_ms(early))
+    }
+
+    fn add_xf<V: Serialize>(
+        &mut self,
+        key: &[u8],
+        value: V,
+        ttl: u64,
+        early: u32,
+    ) -> Result<Slot<bool>> {
+        self.enc.add_with(key, ttl, early, |out| {
+            rmp_serde::encode::write_named(&mut out.writer(), &value)
+        })?;
+        Ok(self.slot())
+    }
+
     /// Remove `key`.
     pub fn del(&mut self, key: impl AsRef<[u8]>) -> Slot<bool> {
         self.enc.del(key.as_ref());
@@ -1171,7 +1215,8 @@ mod sealed {
 }
 
 /// What a [`Slot`] answers with: `Option<V>` for a get or a getdel, `()`
-/// for a set, `bool` for a del. Implemented here for exactly those.
+/// for a set, `bool` for a del or an add. Implemented here for exactly
+/// those.
 pub trait Reply: sealed::Sealed + Sized {
     #[doc(hidden)]
     fn reply(status: Status, body: Bytes) -> Result<Self>;
@@ -1208,10 +1253,12 @@ impl Reply for () {
 
 impl sealed::Sealed for bool {}
 impl Reply for bool {
+    /// `false` for a del that found nothing, a lease set whose lease is
+    /// gone, and an add of a key that is cached.
     fn reply(status: Status, body: Bytes) -> Result<Self> {
         match status {
             Status::Ok => Ok(true),
-            Status::NotFound => Ok(false),
+            Status::NotFound | Status::Exists => Ok(false),
             other => Err(refused(other, body)),
         }
     }

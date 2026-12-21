@@ -85,6 +85,7 @@ impl h1::App for Api {
             "/getdel" => Some(Op::GetDel),
             "/leaseget" => Some(Op::LeaseGet),
             "/leaseset" => Some(Op::LeaseSet),
+            "/add" => Some(Op::Add),
             "/batch" => Some(Op::Batch),
             "/ping" => Some(Op::Ping),
             p => return Verdict::Respond(Response::new(404, format!("unknown path {p}"), true)),
@@ -144,6 +145,7 @@ impl h1::App for Api {
             Some(Status::NotFound) => 404,
             Some(Status::Lease) => 202,
             Some(Status::Retry) => 409,
+            Some(Status::Exists) => 412,
             Some(Status::BadRequest) => 400,
             Some(Status::TooLarge) => 413,
             Some(Status::Unauthorized) => 401,
@@ -323,6 +325,21 @@ mod tests {
         assert_eq!((st, &body[..]), (404, &b""[..]));
         let (st, body) = call(&mut c, "POST", "/leaseget", &AUTH, &get).await;
         assert_eq!((st, &body[..]), (200, &b"v"[..]));
+    }
+
+    #[tokio::test]
+    async fn add_path_answers_412_when_the_key_is_cached() {
+        let s = server();
+        let mut c = connect(&s).await;
+        let add = wire::encode_set_xf(b"lock", b"me", 30_000, 0);
+        let (st, body) = call(&mut c, "POST", "/add", &AUTH, &add).await;
+        assert_eq!((st, body.len()), (200, 0));
+        let other = wire::encode_set_xf(b"lock", b"you", 30_000, 0);
+        let (st, body) = call(&mut c, "POST", "/add", &AUTH, &other).await;
+        assert_eq!((st, body.len()), (412, 0));
+        let (st, body) = call(&mut c, "POST", "/get", &AUTH, b"lock").await;
+        assert_eq!((st, &body[..]), (200, &b"me"[..]));
+        assert_eq!(call(&mut c, "POST", "/add", &AUTH, &[0; 3]).await.0, 400);
     }
 
     #[tokio::test]

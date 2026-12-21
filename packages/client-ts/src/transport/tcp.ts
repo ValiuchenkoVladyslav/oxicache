@@ -7,7 +7,7 @@
  *
  * A lost connection is reconnected lazily by the next call, which
  * re-authenticates and re-issues the in-flight calls once: every call not yet
- * written, and the reads (get, ping) that were. A set, del, getdel or batch that may
+ * written, and the reads (get, ping) that were. A set, add, del, getdel or batch that may
  * have reached the server rejects with `ClosedError` instead, since repeating
  * it could change its answer (a del would report the key absent) or undo a
  * newer write. Failed attempts back off from `BACKOFF_MIN_MS` to
@@ -298,7 +298,7 @@ class Link {
       for (let f = this.reader.next(); f !== null; f = this.reader.next()) {
         const status = f.tag;
         // Statuses are dense from Ok: anything past the last is unknown.
-        if (status > Status.Retry)
+        if (status > Status.Exists)
           throw new DecodeError(`invalid status byte ${status}`);
         const p = this.takePending();
         if (p === undefined)

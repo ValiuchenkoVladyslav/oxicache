@@ -846,3 +846,32 @@ async fn a_server_named_by_host_name_is_looked_up() {
     let direct = Client::connect(addrs[0], "t").await.unwrap();
     assert_eq!(direct.get::<u8>(&key).await.unwrap(), Some(7));
 }
+
+/// ADD items are routed by their key, alone and in a batch.
+#[tokio::test]
+async fn add_goes_to_the_key_owner() {
+    let (_servers, addrs) = servers(3);
+    let c = cluster(&addrs, Duration::from_secs(30)).await;
+    let keys: Vec<String> = (0..60).map(|i| format!("add:{i}")).collect();
+    let mut b = Batch::new();
+    let slots: Vec<_> = keys
+        .iter()
+        .enumerate()
+        .map(|(i, k)| b.add(k, i as u32).unwrap())
+        .collect();
+    let out = c.batch(b).await.unwrap();
+    assert!(slots.iter().all(|s| out.get(*s).unwrap()));
+    for (i, k) in keys.iter().enumerate() {
+        let owner = Client::connect(c.owner(k), "t").await.unwrap();
+        assert_eq!(owner.get::<u32>(k).await.unwrap(), Some(i as u32), "{k}");
+        assert!(!c.set(k, 0u32).if_absent().await.unwrap(), "{k}");
+    }
+    assert!(
+        c.set("single", 1u8)
+            .ex(Duration::from_secs(60))
+            .if_absent()
+            .await
+            .unwrap()
+    );
+    assert!(!c.set("single", 2u8).if_absent().await.unwrap());
+}

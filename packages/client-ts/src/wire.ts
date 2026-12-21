@@ -19,6 +19,8 @@
  *            | Retry u32 wait_ms | NotFound (GET that leases a miss)
  *   LEASESET(11) u64 token, u64 ttl_ms, u32 early_ms, u32 klen, key, value
  *            -> Ok | NotFound (the lease is gone; nothing stored)
+ *   ADD(12)  u64 ttl_ms, u32 early_ms, u32 klen, key, value
+ *            -> Ok | Exists (SETXF that stores only into a missing key)
  */
 
 export const HEADER_LEN = 5;
@@ -45,6 +47,8 @@ export enum Op {
   LeaseGet = 10,
   /** SETXF that stores only while the lease it names is out. */
   LeaseSet = 11,
+  /** SETXF that stores only if the key is not cached. */
+  Add = 12,
 }
 
 export enum Status {
@@ -58,6 +62,8 @@ export enum Status {
   Lease = 6,
   /** A LEASEGET missed while the lease is out; the body is a `u32` wait in ms. */
   Retry = 7,
+  /** An ADD found the key cached and stored nothing; the body is empty. */
+  Exists = 8,
 }
 
 /**
@@ -351,9 +357,38 @@ function setOp(ttl: number, early: number): Op {
   return ttl > 0 ? (early > 0 ? Op.SetXf : Op.SetEx) : Op.Set;
 }
 
-/** Bytes of a set op's prefix before `u32 klen`: TTL, and window. */
+/** Bytes of a set op's (or an ADD's) prefix before `u32 klen`: TTL, and window. */
 export function setPrefix(op: Op): number {
-  return op === Op.SetXf ? U64 + U32 : op === Op.SetEx ? U64 : 0;
+  return op === Op.SetXf || op === Op.Add
+    ? U64 + U32
+    : op === Op.SetEx
+      ? U64
+      : 0;
+}
+
+/**
+ * `ADD u64 ttl, u32 early, u32 klen, key, value`, `ttl` and `early` in whole
+ * milliseconds as {@link ttlMs} and {@link earlyMs} give them (0 for none).
+ */
+export function encodeAddFrame(
+  key: Bin,
+  value: Uint8Array,
+  ttl = 0,
+  early = 0,
+): Uint8Array {
+  const k = scratchKey(key);
+  const t = U64 + U32;
+  const len = t + U32 + k.length + value.length;
+  checkBody(len);
+  const f = new Uint8Array(HEADER_LEN + len);
+  f[0] = Op.Add;
+  storeU32(f, 1, len);
+  storeU64(f, HEADER_LEN, Math.ceil(ttl));
+  storeU32(f, HEADER_LEN + U64, early > 0 ? earlyU32(early) : 0);
+  storeU32(f, HEADER_LEN + t, k.length);
+  f.set(k, HEADER_LEN + t + U32);
+  f.set(value, HEADER_LEN + t + U32 + k.length);
+  return f;
 }
 
 /**
@@ -388,12 +423,12 @@ export function encodeSetFrame(
 /**
  * One request of a batch, ready to encode. A SET with a `ttl` above 0 (whole
  * milliseconds) goes out as a SETEX, and with an `early` window above 0 too
- * as a SETXF.
+ * as a SETXF. An ADD always carries both, 0 for none.
  */
 export type BatchItem =
   | { readonly op: Op.Get | Op.Del | Op.GetDel; readonly key: Bin }
   | {
-      readonly op: Op.Set;
+      readonly op: Op.Set | Op.Add;
       readonly key: Bin;
       readonly value: Uint8Array;
       readonly ttl?: number;
@@ -416,7 +451,8 @@ export function encodeBatchFrame(items: readonly BatchItem[]): Uint8Array {
     const k = item.key;
     // Three bytes per UTF-16 code unit bounds any string's UTF-8 form.
     bound += HEADER_LEN + (typeof k === "string" ? k.length * 3 : k.length);
-    if (item.op === Op.Set) bound += U64 + U32 + U32 + item.value.length;
+    if (item.op === Op.Set || item.op === Op.Add)
+      bound += U64 + U32 + U32 + item.value.length;
   }
   const f = new Uint8Array(bound);
   f[0] = Op.Batch;
@@ -425,12 +461,13 @@ export function encodeBatchFrame(items: readonly BatchItem[]): Uint8Array {
   for (let i = 0; i < items.length; i++) {
     // biome-ignore lint/style/noNonNullAssertion: same bounds as the sizing pass
     const item = items[i]!;
-    const ttl = item.op === Op.Set ? (item.ttl ?? 0) : 0;
-    const early = item.op === Op.Set ? (item.early ?? 0) : 0;
+    const valued = item.op === Op.Set || item.op === Op.Add;
+    const ttl = valued ? (item.ttl ?? 0) : 0;
+    const early = valued ? (item.early ?? 0) : 0;
     const op = item.op === Op.Set ? setOp(ttl, early) : item.op;
     const t = setPrefix(op);
     f[pos] = op;
-    const at = pos + HEADER_LEN + t + (item.op === Op.Set ? U32 : 0);
+    const at = pos + HEADER_LEN + t + (valued ? U32 : 0);
     const k = item.key;
     let klen: number;
     if (typeof k === "string") {
@@ -440,11 +477,11 @@ export function encodeBatchFrame(items: readonly BatchItem[]): Uint8Array {
       f.set(k, at);
       klen = k.length;
     }
-    if (item.op === Op.Set) {
+    if (valued) {
       storeU32(f, pos + 1, t + U32 + klen + item.value.length);
       if (t) storeU64(f, pos + HEADER_LEN, Math.ceil(ttl));
-      if (op === Op.SetXf) {
-        storeU32(f, pos + HEADER_LEN + U64, earlyU32(early));
+      if (op === Op.SetXf || op === Op.Add) {
+        storeU32(f, pos + HEADER_LEN + U64, early > 0 ? earlyU32(early) : 0);
       }
       storeU32(f, pos + HEADER_LEN + t, klen);
       f.set(item.value, at + klen);

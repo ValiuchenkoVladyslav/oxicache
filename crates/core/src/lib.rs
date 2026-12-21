@@ -533,6 +533,29 @@ impl Cache {
         Ok(stored)
     }
 
+    /// Store `value` under `key` as [`set_ex`](Self::set_ex) would, unless
+    /// `key` is cached: whether it was stored. ADD, a look and a store in
+    /// one hold of the shard's mutex, so of several callers racing to add
+    /// one key exactly one stores. An expired entry counts as absent; an
+    /// entry inside its early refresh window does not. Storing cancels a
+    /// lease on `key` as any write does; a refusal changes nothing. An
+    /// entry that could never fit is [`TooLarge`] whether or not `key` is
+    /// cached.
+    pub fn add(
+        &self,
+        key: &[u8],
+        value: &[u8],
+        ttl: impl Into<Ttl>,
+    ) -> std::result::Result<bool, TooLarge> {
+        let guard = epoch::pin();
+        let mut now = Now::new(self);
+        let capacity = self.per_shard.load(Relaxed);
+        let (shard, entry) = self.prepare(key, value, ttl.into(), capacity, &mut now, &guard)?;
+        let (stored, retired) = shard.add(entry, now.get(), &guard);
+        collect(&guard, retired);
+        Ok(stored)
+    }
+
     /// Store `value` under `key` with no expiry.
     #[inline]
     pub fn set(&self, key: &[u8], value: &[u8]) -> std::result::Result<(), TooLarge> {
@@ -1721,6 +1744,74 @@ mod tests {
         assert_eq!((s.get_hits, s.get_misses), (4, 1));
     }
 
+    /// ADD stores only into an absent key: a lock taken once is held until
+    /// it is deleted or runs out.
+    #[test]
+    fn add_stores_only_what_is_absent() {
+        let c = one_shard(1 << 20);
+        assert_eq!(c.add(b"lock", b"a", 1_000), Ok(true));
+        assert_eq!(c.add(b"lock", b"b", 1_000), Ok(false));
+        assert_eq!(
+            c.get(b"lock").unwrap().value(),
+            b"a",
+            "a refusal changes nothing"
+        );
+        // Released by a delete...
+        assert!(c.del(b"lock"));
+        assert_eq!(c.add(b"lock", b"b", 1_000), Ok(true));
+        assert_eq!(c.get(b"lock").unwrap().value(), b"b");
+        // ...or by its TTL: an expired entry is absent, whether or not it
+        // has been reclaimed yet.
+        c.advance(999);
+        assert_eq!(c.add(b"lock", b"c", 0), Ok(false));
+        c.advance(1);
+        assert_eq!(c.add(b"lock", b"c", 0), Ok(true));
+        assert_eq!(c.get(b"lock").unwrap().value(), b"c");
+        assert_eq!(c.len(), 1);
+        // A plain write still replaces what an ADD stored.
+        c.set(b"lock", b"d").unwrap();
+        assert_eq!(c.get(b"lock").unwrap().value(), b"d");
+        // Too large either way: whether the key is cached is not asked.
+        assert!(c.add(b"lock", &vec![0; 2 << 20], 0).is_err());
+        assert!(c.add(b"other", &vec![0; 2 << 20], 0).is_err());
+        assert!(c.get(b"other").is_none());
+        // Counted as nothing: the only miss is the GET's, the only delete
+        // the DEL's.
+        let s = c.stats();
+        assert_eq!((s.get_misses, s.del_hits + s.del_misses), (1, 1));
+    }
+
+    /// An entry inside its early refresh window is live to ADD: the draw
+    /// that makes a reader miss it is a reader's, not a writer's.
+    #[test]
+    fn add_sees_an_entry_in_its_refresh_window() {
+        let c = one_shard(1 << 20);
+        c.set_ex(b"e", b"v", Ttl::with_early(1_000, 1_000)).unwrap();
+        c.advance(999);
+        for _ in 0..100 {
+            assert_eq!(c.add(b"e", b"w", 0), Ok(false));
+        }
+    }
+
+    /// Of many threads racing to add one key, exactly one stores.
+    #[test]
+    fn racing_adds_store_once() {
+        let c = Arc::new(one_shard(1 << 20));
+        for round in 0..50u32 {
+            let key = round.to_le_bytes();
+            let wins: usize = std::thread::scope(|s| {
+                let hs: Vec<_> = (0..8u8)
+                    .map(|i| {
+                        let c = &c;
+                        s.spawn(move || c.add(&key, &[i], 0).unwrap() as usize)
+                    })
+                    .collect();
+                hs.into_iter().map(|h| h.join().unwrap()).sum()
+            });
+            assert_eq!(wins, 1, "round {round}");
+        }
+    }
+
     #[test]
     fn a_plain_set_clears_a_ttl_and_a_set_ex_adds_one() {
         let c = one_shard(1 << 20);
@@ -2002,6 +2093,14 @@ mod tests {
         c.set_many([(&b"k"[..], &b"x"[..], 0)]).unwrap();
         assert_eq!(c.lease_set(t, b"k", b"stale", 0), Ok(false));
         assert_eq!(c.get(b"k").unwrap().value(), b"x");
+        // An ADD that stores cancels; one refused leaves it alone (a lease
+        // is out only on a key with no live entry, or an entry being
+        // refreshed early, and ADD refuses only the latter).
+        c.del(b"k");
+        let t = won(&c, b"k", 1_000);
+        assert_eq!(c.add(b"k", b"added", 0), Ok(true));
+        assert_eq!(c.lease_set(t, b"k", b"stale", 0), Ok(false));
+        assert_eq!(c.get(b"k").unwrap().value(), b"added");
         // Other keys' writes leave a lease alone.
         c.del(b"k");
         let t = won(&c, b"k", 1_000);

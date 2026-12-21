@@ -143,6 +143,7 @@ fn status_line(status: u16) -> &'static [u8] {
         404 => b"HTTP/1.1 404 Not Found\r\ncontent-length: ",
         405 => b"HTTP/1.1 405 Method Not Allowed\r\ncontent-length: ",
         409 => b"HTTP/1.1 409 Conflict\r\ncontent-length: ",
+        412 => b"HTTP/1.1 412 Precondition Failed\r\ncontent-length: ",
         413 => b"HTTP/1.1 413 Content Too Large\r\ncontent-length: ",
         431 => b"HTTP/1.1 431 Request Header Fields Too Large\r\ncontent-length: ",
         501 => b"HTTP/1.1 501 Not Implemented\r\ncontent-length: ",

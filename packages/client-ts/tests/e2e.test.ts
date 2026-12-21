@@ -144,6 +144,35 @@ describe("tcp transport e2e", () => {
     c.close();
   });
 
+  test("add stores only into a missing key; of racing adds one wins", async () => {
+    const c = await Client.connect(
+      tcp({ host: "127.0.0.1", port: server.port, token: "any" }),
+    );
+    expect(await c.add("add:lock", "a", { ttl: 60_000 })).toBe(true);
+    expect(await c.add("add:lock", "b", { ttl: 60_000 })).toBe(false);
+    expect(await c.get<string>("add:lock")).toBe("a");
+    expect(await c.del("add:lock")).toBe(true);
+    expect(await c.add("add:lock", "b")).toBe(true);
+    const wins = await Promise.all(
+      Array.from({ length: 32 }, (_, i) => c.add("add:race", i)),
+    );
+    expect(wins.filter((w) => w)).toHaveLength(1);
+    expect(
+      await c.batch([
+        op.add("add:b", 1),
+        op.add("add:b", 2, { ttl: 60_000, early: 5 }),
+        op.del("add:b"),
+        op.add("add:b", 3),
+        op.get<number>("add:b"),
+      ]),
+    ).toEqual([true, false, true, true, 3]);
+    // A lock with a TTL frees itself.
+    expect(await c.add("add:short", 1, { ttl: 50 })).toBe(true);
+    await Bun.sleep(100);
+    expect(await c.add("add:short", 2)).toBe(true);
+    c.close();
+  });
+
   test("single key in, single value out", async () => {
     const c = await Client.connect(
       tcp({ host: "127.0.0.1", port: server.port, token: "any" }),

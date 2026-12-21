@@ -67,6 +67,20 @@ async fn get_set_del() {
     let out = cli(&["--addr", &addr, "getdel", "b", "zz"], &env).await;
     assert!(out.status.success());
     assert_eq!(text(&out).0, "b: (nil)\nzz: (nil)\n");
+    let out = cli(&["--addr", &addr, "add", "lock", "me"], &env).await;
+    assert!(out.status.success(), "{}", text(&out).1);
+    assert_eq!(text(&out).0, "lock: stored\n");
+    let out = cli(
+        &[
+            "--addr", &addr, "add", "--ttl", "30s", "lock", "you", "new", "x",
+        ],
+        &env,
+    )
+    .await;
+    assert!(out.status.success(), "{}", text(&out).1);
+    assert_eq!(text(&out).0, "lock: exists\nnew: stored\n");
+    let out = cli(&["--addr", &addr, "get", "lock"], &env).await;
+    assert_eq!(text(&out).0, "lock: me\n");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -76,6 +90,9 @@ async fn errors_are_reported() {
     let out = cli(&["--addr", &addr, "--token", "t", "set", "a"], &[]).await;
     assert!(!out.status.success());
     assert!(text(&out).1.contains("key value pairs"));
+    let out = cli(&["--addr", &addr, "--token", "t", "add", "a"], &[]).await;
+    assert!(!out.status.success());
+    assert!(text(&out).1.contains("key value pairs"));
     let out = cli(&["--addr", "127.0.0.1:1", "--token", "t", "get", "a"], &[]).await;
     assert!(!out.status.success());
     // No token at all is a usage error, before any connection.
@@ -83,7 +100,7 @@ async fn errors_are_reported() {
     assert!(!out.status.success());
     assert!(text(&out).1.contains("--token"), "{}", text(&out).1);
     // A command with nothing to act on is a usage error, not an empty batch.
-    for cmd in ["get", "set", "del", "getdel"] {
+    for cmd in ["get", "set", "add", "del", "getdel"] {
         let out = cli(&["--addr", &addr, "--token", "t", cmd], &[]).await;
         assert!(!out.status.success(), "{cmd} with no keys");
         assert!(text(&out).1.contains("required"), "{}", text(&out).1);

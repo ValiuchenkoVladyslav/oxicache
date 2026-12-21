@@ -8,6 +8,7 @@
 //! c.set("k", &v).ex(ttl).await?;                           // for `ttl`
 //! c.set("k", &v).ex(ttl).early(window).await?;             // and refreshed early
 //! let stored: bool = c.set("k", &v).ex(ttl).lease(token).await?;
+//! let locked: bool = c.set("lock", &me).ex(ttl).if_absent().await?;
 //! let user = c.get::<User>("k").await?;                    // Option<User>
 //! let lease = c.get::<User>("k").lease(hold).await?;       // Lease<User>
 //! ```
@@ -25,6 +26,8 @@
 //! c.set("k", 1).ex(s).await?;
 //! c.set("k", 1).ex(s).early(s).await?;
 //! let _: bool = c.set("k", 1).lease(token).ex(s).early(s).await?;
+//! let _: bool = c.set("k", 1).if_absent().await?;
+//! let _: bool = c.set("k", 1).if_absent().ex(s).early(s).await?;
 //! let _: Option<u8> = c.get("k").await?;
 //! let _ = c.get::<u8>("k").lease(s).await?;
 //! # Ok(()) }
@@ -46,6 +49,12 @@
 //! # async fn f(c: oxicache_client::Client) {
 //! let s = std::time::Duration::ZERO;
 //! c.set("k", 1).ex(s).ex(s).await; // one TTL
+//! # }
+//! ```
+//!
+//! ```compile_fail
+//! # async fn f(c: oxicache_client::Client, token: oxicache_client::LeaseToken) {
+//! c.set("k", 1).lease(token).if_absent().await; // a lease set or an add, not both
 //! # }
 //! ```
 //!
@@ -131,6 +140,11 @@ pub struct Early;
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Unleased;
 
+/// A [`Set`] that stores only if the key is not cached (ADD), given by
+/// [`Set::if_absent`]: it answers whether it stored.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct IfAbsent;
+
 /// A GET of `key`, decoded as `V`. Await it for `Option<V>`, or first ask
 /// for a [`lease`](Self::lease) on a miss.
 #[must_use = "a get sends nothing until it is awaited"]
@@ -198,7 +212,8 @@ impl<'a, V: DeserializeOwned + 'a> IntoFuture for Get<'a, V, Leased> {
 /// is to store the value with no expiry, or first give it a TTL with
 /// [`ex`](Self::ex), then an early refresh window with
 /// [`early`](Self::early), and a lease's token with [`lease`](Self::lease)
-/// (in any order, each at most once).
+/// or [`if_absent`](Self::if_absent) to store only into a missing key (in
+/// any order, each at most once).
 #[must_use = "a set sends nothing until it is awaited"]
 pub struct Set<'a, K, V, E = Forever, L = Unleased> {
     via: Via<'a>,
@@ -277,6 +292,46 @@ impl<'a, K, V, E> Set<'a, K, V, E, Unleased> {
     /// value is then stale, or someone else's turn, and nothing is stored.
     pub fn lease(self, token: LeaseToken) -> Set<'a, K, V, E, LeaseToken> {
         self.to(|_| token)
+    }
+
+    /// Store the value only if the key is not cached (ADD, or SET NX); the
+    /// set then answers whether it stored. The look and the store are one
+    /// step on the server, so of several callers racing to set a missing
+    /// key exactly one gets `true`: the primitive for a lock or for
+    /// deduplication. Give a lock a TTL with [`ex`](Self::ex), so that a
+    /// holder that dies does not hold it for good.
+    ///
+    /// An entry whose TTL has run out is missing; one inside its early
+    /// refresh window is not. Storing cancels a lease out on the key, as
+    /// any write does. Not re-issued if the connection is lost after it
+    /// was sent: a second copy would find the first one's value and answer
+    /// `false`.
+    ///
+    /// ```ignore
+    /// if c.set("lock:job:7", &me).ex(Duration::from_secs(30)).if_absent().await? {
+    ///     // ours until we delete it, or for 30 s
+    /// }
+    /// ```
+    pub fn if_absent(self) -> Set<'a, K, V, E, IfAbsent> {
+        self.to(|_| IfAbsent)
+    }
+}
+
+impl<'a, K: AsRef<[u8]>, V: Serialize, E> IntoFuture for Set<'a, K, V, E, IfAbsent> {
+    type Output = Result<bool>;
+    type IntoFuture = Pending<'a, bool>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        let key = self.key.as_ref();
+        let (ttl, early) = (self.ttl, self.early);
+        let encoded = encode_value(self.value, |buf| {
+            wire::put_set_xf_key(buf, key, ttl, early);
+            Op::Add
+        });
+        match encoded {
+            Ok((op, body)) => self.via.send(key, op, body.into(), bool::reply),
+            Err(e) => failed(e),
+        }
     }
 }
 
