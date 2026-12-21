@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
-use oxicache_client::{Batch, Client, Expiry, ServerName, Tls};
+use oxicache_client::{Batch, Client, Expiry, Reply, ServerName, Slot, Tls};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -194,6 +194,23 @@ fn parse_duration(s: &str) -> std::result::Result<Duration, String> {
     Ok(Duration::from_millis(ms))
 }
 
+/// Runs `one` for a single key, or puts every key in one batch with `add`:
+/// one round trip either way.
+async fn per_key<T: Reply>(
+    client: &Client,
+    keys: &[String],
+    one: impl AsyncFnOnce(&str) -> oxicache_client::Result<T>,
+    add: impl Fn(&mut Batch, &str) -> Slot<T>,
+) -> oxicache_client::Result<Vec<T>> {
+    if let [key] = keys {
+        return Ok(vec![one(key).await?]);
+    }
+    let mut b = Batch::new();
+    let slots: Vec<_> = keys.iter().map(|k| add(&mut b, k)).collect();
+    let out = client.batch(b).await?;
+    slots.into_iter().map(|s| out.get(s)).collect()
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     oxicache_wire::io::tune_allocator();
@@ -340,65 +357,49 @@ async fn main() -> Result<()> {
             }
         }
         Cmd::Del { keys } => {
-            let flags: Vec<bool> = if let [key] = keys.as_slice() {
-                vec![client.del(key).await?]
-            } else {
-                let mut b = Batch::new();
-                let slots: Vec<_> = keys.iter().map(|k| b.del(k)).collect();
-                let out = client.batch(b).await?;
-                slots
-                    .into_iter()
-                    .map(|s| out.get(s))
-                    .collect::<oxicache_client::Result<_>>()?
-            };
+            let flags = per_key(
+                &client,
+                &keys,
+                async |k| client.del(k).await,
+                |b, k| b.del(k),
+            )
+            .await?;
             for (k, f) in keys.iter().zip(flags) {
                 println!("{k}: {}", if f { "deleted" } else { "(nil)" });
             }
         }
         Cmd::Expire { ttl, keys } => {
-            let flags: Vec<bool> = if let [key] = keys.as_slice() {
-                vec![client.expire(key, ttl).await?]
-            } else {
-                let mut b = Batch::new();
-                let slots: Vec<_> = keys.iter().map(|k| b.expire(k, ttl)).collect();
-                let out = client.batch(b).await?;
-                slots
-                    .into_iter()
-                    .map(|s| out.get(s))
-                    .collect::<oxicache_client::Result<_>>()?
-            };
+            let flags = per_key(
+                &client,
+                &keys,
+                async |k| client.expire(k, ttl).await,
+                |b, k| b.expire(k, ttl),
+            )
+            .await?;
             for (k, f) in keys.iter().zip(flags) {
                 println!("{k}: {}", if f { "updated" } else { "(nil)" });
             }
         }
         Cmd::Persist { keys } => {
-            let flags: Vec<bool> = if let [key] = keys.as_slice() {
-                vec![client.persist(key).await?]
-            } else {
-                let mut b = Batch::new();
-                let slots: Vec<_> = keys.iter().map(|k| b.persist(k)).collect();
-                let out = client.batch(b).await?;
-                slots
-                    .into_iter()
-                    .map(|s| out.get(s))
-                    .collect::<oxicache_client::Result<_>>()?
-            };
+            let flags = per_key(
+                &client,
+                &keys,
+                async |k| client.persist(k).await,
+                |b, k| b.persist(k),
+            )
+            .await?;
             for (k, f) in keys.iter().zip(flags) {
                 println!("{k}: {}", if f { "persisted" } else { "(nil)" });
             }
         }
         Cmd::Ttl { keys } => {
-            let left: Vec<Option<Expiry>> = if let [key] = keys.as_slice() {
-                vec![client.ttl(key).await?]
-            } else {
-                let mut b = Batch::new();
-                let slots: Vec<_> = keys.iter().map(|k| b.ttl(k)).collect();
-                let out = client.batch(b).await?;
-                slots
-                    .into_iter()
-                    .map(|s| out.get(s))
-                    .collect::<oxicache_client::Result<_>>()?
-            };
+            let left = per_key(
+                &client,
+                &keys,
+                async |k| client.ttl(k).await,
+                |b, k| b.ttl(k),
+            )
+            .await?;
             for (k, l) in keys.iter().zip(left) {
                 match l {
                     Some(Expiry::In(d)) => println!("{k}: {}ms", d.as_millis()),

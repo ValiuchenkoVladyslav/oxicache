@@ -31,6 +31,18 @@ import { freePort, startServer, type TestServer } from "./server";
 
 const EMPTY = new Uint8Array(0);
 const utf8 = new TextDecoder();
+
+/** A `u64` read off a body, exact below 2^53. */
+function readU64(r: Reader): number {
+  return r.u32() + r.u32() * 2 ** 32;
+}
+
+/** A body that is `n` as a `u64`. */
+function u64Body(n: number): Uint8Array {
+  const b = new Uint8Array(8);
+  new DataView(b.buffer).setBigUint64(0, BigInt(n), true);
+  return b;
+}
 const AUTH = /AUTH/;
 const REPLIES = /replies/;
 const AT_LEAST_ONE = /at least one/;
@@ -97,21 +109,14 @@ class Fake implements Transport {
       const key = utf8.decode(body.subarray(at));
       if (!this.store.has(key)) return { status: Status.NotFound, body: EMPTY };
       if (op === Op.Ttl) {
-        const ms = new Uint8Array(8);
-        new DataView(ms.buffer).setBigUint64(
-          0,
-          BigInt(this.ttls.get(key) ?? 0),
-          true,
-        );
-        return { status: Status.Ok, body: ms };
+        return { status: Status.Ok, body: u64Body(this.ttls.get(key) ?? 0) };
       }
-      const r = new Reader(body);
-      this.ttls.set(key, op === Op.Expire ? r.u32() + r.u32() * 2 ** 32 : 0);
+      this.ttls.set(key, op === Op.Expire ? readU64(new Reader(body)) : 0);
       return { status: Status.Ok, body: EMPTY };
     }
     if (op === Op.Set || op === Op.SetEx || op === Op.SetXf || op === Op.Add) {
       const r = new Reader(body);
-      const ttl = op !== Op.Set ? r.u32() + r.u32() * 2 ** 32 : 0;
+      const ttl = op !== Op.Set ? readU64(r) : 0;
       if (op === Op.SetXf) this.windows.set(utf8.decode(body), r.u32());
       if (op === Op.Add) r.u32();
       const key = utf8.decode(r.blob());

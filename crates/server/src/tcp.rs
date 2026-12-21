@@ -1118,7 +1118,7 @@ fn lease(
         // no lease: one whose token is lost would make every other reader
         // of the key wait until it lapses, and an answer past `room` would
         // throw the whole batch reply away after its items took effect.
-        if room < HEADER_LEN + 8 {
+        if room < U64_ANSWER {
             return refuse(out, Status::TooLarge, room, || {
                 "no room left in the reply for a lease".to_owned()
             });
@@ -1131,10 +1131,7 @@ fn lease(
                     format!("response of {l} bytes exceeds the limit")
                 })
             }
-            Leased::Won(token) => {
-                out.header(Status::Lease as u8, 8);
-                out.put_slice(&token.to_le_bytes());
-            }
+            Leased::Won(token) => u64_answer(out, Status::Lease, token),
             Leased::Wait(ms) => {
                 out.header(Status::Retry as u8, 4);
                 out.put_slice(&ms.to_le_bytes());
@@ -1177,35 +1174,44 @@ fn add(body: &[u8], cache: &Cache, metrics: &Metrics, out: &mut FrameWriter, roo
     }
 }
 
+/// The size of an answer that is one `u64`: a LEASE token or a TTL.
+const U64_ANSWER: usize = HEADER_LEN + 8;
+
+/// Write an answer of `status` whose body is `n`, little-endian.
+#[inline]
+fn u64_answer(out: &mut FrameWriter, status: Status, n: u64) {
+    out.header(status as u8, 8);
+    out.put_slice(&n.to_le_bytes());
+}
+
 /// Serve one EXPIRE, PERSIST or TTL, its answer kept within `room` bytes
 /// (header included). Out of line, as [`getdel`] is.
 #[inline(never)]
 fn ttl(op: u8, body: &[u8], cache: &Cache, out: &mut FrameWriter, room: usize) {
-    let found = if op == Op::Expire as u8 {
-        match wire::expire_body(body) {
+    let found = match Op::from_u8(op) {
+        Some(Op::Expire) => match wire::expire_body(body) {
             Ok((ms, key)) => cache.expire(key, ms),
             Err(e) => return refuse(out, Status::BadRequest, room, || e.to_string()),
-        }
-    } else if op == Op::Persist as u8 {
-        cache.persist(body)
-    } else {
-        // The end of a full batch may have no room for the answer; a look
-        // changes nothing, so refusing it loses nothing.
-        if room < HEADER_LEN + 8 {
-            return refuse(out, Status::TooLarge, room, || {
-                "no room left in the reply for a TTL".to_owned()
-            });
-        }
-        match cache.ttl(body) {
-            Some(left) => {
-                out.header(Status::Ok as u8, 8);
-                out.put_slice(&wire::encode_ttl_ms(left.map_or(0, |ms| ms.get())));
-            }
-            None => out.header(Status::NotFound as u8, 0),
-        }
-        return;
+        },
+        Some(Op::Persist) => cache.persist(body),
+        _ => return ttl_look(body, cache, out, room),
     };
     out.header(if found { Status::Ok } else { Status::NotFound } as u8, 0)
+}
+
+/// Serve one TTL: the milliseconds the key has left, 0 for no expiry.
+fn ttl_look(key: &[u8], cache: &Cache, out: &mut FrameWriter, room: usize) {
+    // The end of a full batch may have no room for the answer; a look
+    // changes nothing, so refusing it loses nothing.
+    if room < U64_ANSWER {
+        return refuse(out, Status::TooLarge, room, || {
+            "no room left in the reply for a TTL".to_owned()
+        });
+    }
+    match cache.ttl(key) {
+        Some(left) => u64_answer(out, Status::Ok, left.map_or(0, |ms| ms.get())),
+        None => out.header(Status::NotFound as u8, 0),
+    }
 }
 
 /// Serve a run of GETDELs through [`Cache::getdel_many`] (see [`getdel`]).
@@ -1420,7 +1426,7 @@ fn batch_other<'a>(
     } else if op == Op::Add as u8 {
         let room = room(out, mark, items.len());
         add(first, cache, metrics, out, room);
-    } else if op == Op::Expire as u8 || op == Op::Persist as u8 || op == Op::Ttl as u8 {
+    } else if matches!(Op::from_u8(op), Some(Op::Expire | Op::Persist | Op::Ttl)) {
         let room = room(out, mark, items.len());
         ttl(op, first, cache, out, room);
     } else {
@@ -1673,20 +1679,10 @@ mod tests {
         let (st, body) = call(&cache, Op::Batch as u8, b.finish());
         assert_eq!(st, Status::Ok);
         let r = wire::decode_replies(body).unwrap();
-        let statuses: Vec<_> = r.iter().map(|(s, _)| *s).collect();
-        assert_eq!(
-            statuses,
-            [
-                Status::Ok as u8,
-                Status::Ok as u8,
-                Status::Ok as u8,
-                Status::Ok as u8,
-                Status::Ok as u8,
-                Status::NotFound as u8,
-                Status::NotFound as u8,
-                Status::BadRequest as u8,
-            ]
-        );
+        let statuses: Vec<_> = r.iter().map(|(s, _)| Status::from_u8(*s)).collect();
+        let (ok, miss) = (Status::Ok, Status::NotFound);
+        let want = [ok, ok, ok, ok, ok, miss, miss, Status::BadRequest];
+        assert_eq!(statuses, want.map(Some));
         assert_eq!(wire::ttl_ms(&r[2].1), Ok(5_000));
         assert_eq!(wire::ttl_ms(&r[4].1), Ok(0));
     }

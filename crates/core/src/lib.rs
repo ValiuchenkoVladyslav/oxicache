@@ -589,11 +589,15 @@ impl Cache {
         let guard = epoch::pin();
         let (shard, hash) = self.locate(key);
         let e = shard.get(hash, key, &guard)?;
+        if e.deadline() == 0 {
+            return Some(None);
+        }
+        let now = self.now();
+        // Again after the clock, as in `Entry::lapse_by`.
         let d = e.deadline();
         if d == 0 {
             return Some(None);
         }
-        let now = self.now();
         if d <= now {
             self.reap(shard, &e, &guard);
             return None;
@@ -657,10 +661,7 @@ impl Cache {
         shard::check_fits(v.key(), v.value_len(), self.per_shard.load(Relaxed))?;
         let guard = epoch::pin();
         let (shard, hash) = self.locate(v.key());
-        let deadline = match v.ttl.as_ms() {
-            0 => 0,
-            ttl => deadline(self.now(), ttl),
-        };
+        let deadline = deadline(v.ttl.as_ms(), || self.now());
         let retired = shard.store(v.finish(hash, deadline), || self.now(), &guard);
         collect(&guard, retired);
         Ok(())
@@ -741,10 +742,7 @@ impl Cache {
         shard::check_fits(key, value.len(), capacity)?;
         let (shard, hash) = self.locate(key);
         shard.prefetch(hash, guard);
-        let deadline = match ttl.as_ms() {
-            0 => 0,
-            ms => deadline(now.get(), ms),
-        };
+        let deadline = deadline(ttl.as_ms(), || now.get());
         let early = ttl.early_code();
         Ok((shard, Entry::with_early(key, value, hash, deadline, early)))
     }
@@ -2408,8 +2406,9 @@ mod tests {
         assert_eq!(c.get(b"k").unwrap().deadline(), MAX_DEADLINE);
         c.advance(1 << 39);
         assert!(c.get(b"k").is_some());
-        assert_eq!(deadline(5, 10), 15);
-        assert_eq!(deadline(u64::MAX - 1, 10), MAX_DEADLINE);
+        assert_eq!(deadline(10, || 5), 15);
+        assert_eq!(deadline(10, || u64::MAX - 1), MAX_DEADLINE);
+        assert_eq!(deadline(0, || unreachable!()), 0);
     }
 
     /// The crawler reclaims expired entries nobody reads, and a cache

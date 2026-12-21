@@ -299,7 +299,8 @@ export function encodeTtlFrame(key: Bin): Uint8Array {
 /**
  * An EXPIRE's TTL as sent, in whole milliseconds. It must be above 0: on the
  * wire 0 is no expiry, which is PERSIST's to ask for, so an op built by hand
- * cannot ask for it by mistake. Throws RangeError otherwise.
+ * cannot ask for it by mistake. Throws RangeError otherwise. Only such an op
+ * can fail it: `Client.expire` and `op.expire` give it a TTL from `ttlMs`.
  */
 function expireU64(ttl: number): number {
   if (!(ttl > 0 && ttl <= Number.MAX_SAFE_INTEGER)) {
@@ -308,17 +309,38 @@ function expireU64(ttl: number): number {
   return Math.ceil(ttl);
 }
 
-/** `EXPIRE u64 ttl_ms, key`, `ttl_ms` as {@link ttlMs} gives it (above 0). */
-export function encodeExpireFrame(key: Bin, ttl: number): Uint8Array {
+/**
+ * A frame of `op` whose body is a `prefix`-byte number, written into the
+ * frame at its offset by `put`, and then the key.
+ */
+function prefixedKeyFrame(
+  op: Op,
+  key: Bin,
+  prefix: number,
+  put: (f: Uint8Array, at: number) => void,
+): Uint8Array {
   const k = scratchKey(key);
-  const len = U64 + k.length;
+  const len = prefix + k.length;
   checkBody(len);
   const f = new Uint8Array(HEADER_LEN + len);
-  f[0] = Op.Expire;
+  f[0] = op;
   storeU32(f, 1, len);
-  storeU64(f, HEADER_LEN, expireU64(ttl));
-  f.set(k, HEADER_LEN + U64);
+  put(f, HEADER_LEN);
+  f.set(k, HEADER_LEN + prefix);
   return f;
+}
+
+/** `EXPIRE u64 ttl_ms, key`, `ttl_ms` as {@link ttlMs} gives it (above 0). */
+export function encodeExpireFrame(key: Bin, ttl: number): Uint8Array {
+  const ms = expireU64(ttl);
+  return prefixedKeyFrame(Op.Expire, key, U64, (f, at) => storeU64(f, at, ms));
+}
+
+/** Check that an answer's body is one `u64`, `what` naming it if not. */
+function checkU64(body: Uint8Array, what: string): void {
+  if (body.length !== U64) {
+    throw new DecodeError(`${what} of ${body.length} bytes, not 8`);
+  }
 }
 
 /**
@@ -326,9 +348,7 @@ export function encodeExpireFrame(key: Bin, ttl: number): Uint8Array {
  * keeps deadlines below 2^40 ms.
  */
 export function decodeTtlMs(body: Uint8Array): number {
-  if (body.length !== U64) {
-    throw new DecodeError(`ttl of ${body.length} bytes, not 8`);
-  }
+  checkU64(body, "ttl");
   return loadU32(body, 0) + loadU32(body, U32) * 0x1_0000_0000;
 }
 
@@ -348,15 +368,9 @@ export function leaseMs(lease: number): number {
 
 /** `LEASEGET u32 lease_ms, key`, `lease_ms` as {@link leaseMs} gives it. */
 export function encodeLeaseGetFrame(key: Bin, lease: number): Uint8Array {
-  const k = scratchKey(key);
-  const len = U32 + k.length;
-  checkBody(len);
-  const f = new Uint8Array(HEADER_LEN + len);
-  f[0] = Op.LeaseGet;
-  storeU32(f, 1, len);
-  storeU32(f, HEADER_LEN, lease);
-  f.set(k, HEADER_LEN + U32);
-  return f;
+  return prefixedKeyFrame(Op.LeaseGet, key, U32, (f, at) =>
+    storeU32(f, at, lease),
+  );
 }
 
 /**
@@ -390,9 +404,7 @@ export function encodeLeaseSetFrame(
 
 /** The token of a `Lease` answer. */
 export function decodeLeaseToken(body: Uint8Array): bigint {
-  if (body.length !== U64) {
-    throw new DecodeError(`lease token of ${body.length} bytes, not 8`);
-  }
+  checkU64(body, "lease token");
   return new DataView(body.buffer, body.byteOffset, U64).getBigUint64(0, true);
 }
 
