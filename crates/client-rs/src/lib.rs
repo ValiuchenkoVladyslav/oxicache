@@ -798,9 +798,13 @@ impl Client {
             return Err(Error::RequestTooLarge(body.len()));
         }
         let inner = &self.inner;
+        // Reconnecting is boxed: it is rare, and its state (a connect, a
+        // TLS handshake) inline would make every call's future several
+        // times larger, too large for the allocator's per-thread cache
+        // once awaiting a request boxes it.
         let conn = match inner.current()? {
             Some(conn) => conn,
-            None => inner.recover(None).await?,
+            None => Box::pin(inner.recover(None)).await?,
         };
         let read = matches!(op, Op::Get | Op::Ping).then(|| body.clone());
         let again = match conn.try_send(op, body).await {
@@ -812,7 +816,10 @@ impl Client {
             return Err(Error::Closed);
         };
         // The last attempt: `send` answers an unsent request with `Closed`.
-        inner.recover(Some(&conn)).await?.send(op, body).await
+        Box::pin(inner.recover(Some(&conn)))
+            .await?
+            .send(op, body)
+            .await
     }
 
     /// Round-trip an empty request; resolves once the server has answered.
