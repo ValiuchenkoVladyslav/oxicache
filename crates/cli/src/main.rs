@@ -223,7 +223,9 @@ async fn main() -> Result<()> {
                 match ttl {
                     Some(ttl) => {
                         client
-                            .set_ex_early(k, v, ttl, early.unwrap_or_default())
+                            .set(k, v)
+                            .ex(ttl)
+                            .early(early.unwrap_or_default())
                             .await?
                     }
                     None => client.set(k, v).await?,
@@ -509,7 +511,7 @@ async fn bench(addr: SocketAddr, tls: Option<Tls>, token: &[u8], opts: BenchOpts
                         if write {
                             match ttl {
                                 Some(ttl) => {
-                                    client.set_ex_early(k, value.as_str(), ttl, early).await?
+                                    client.set(k, value.as_str()).ex(ttl).early(early).await?
                                 }
                                 None => client.set(k, value.as_str()).await?,
                             }

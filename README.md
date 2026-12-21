@@ -106,7 +106,9 @@ It reads the token from `--token` / `OXICACHE_TOKEN` and the address from `--add
 ## Rust client
 
 `get`/`set`/`del`/`getdel` act on one key; `batch` sends any mix of them in one round trip. Keys are any
-bytes; values are any `Serialize` type in and any `DeserializeOwned` type out.
+bytes; values are any `Serialize` type in and any `DeserializeOwned` type out. `get` and `set` return
+builders: options chain after them (`.ex(ttl)`, `.early(window)`, `.lease(token)`), each optional, and
+the compiler rejects ones that don't apply (`.early` before `.ex`, `.ex` on a get).
 
 ```rust
 let client = Client::connect(addr, "s3cret").await?;
@@ -114,9 +116,9 @@ let secure = Client::connect_tls(addr, Tls::trusting(Path::new("ca.pem"), "cache
 
 #[derive(Serialize, Deserialize)] struct User { id: u64, name: String }
 client.set("user:7", User { id: 7, name: "alice".into() }).await?;
-client.set_ex("otp:7", 481_516, Duration::from_secs(300)).await?;   // gone after 5 minutes
+client.set("otp:7", 481_516).ex(Duration::from_secs(300)).await?;   // gone after 5 minutes
 // gone after an hour; reads in its last seconds miss now and then, so one reader refreshes it
-client.set_ex_early("page:/", &html, Duration::from_secs(3600), Duration::from_secs(2)).await?;
+client.set("page:/", &html).ex(Duration::from_secs(3600)).early(Duration::from_secs(2)).await?;
 let user = client.get::<User>("user:7").await?;      // Option<User>
 let gone = client.del("user:7").await?;              // bool
 let job = client.getdel::<Job>("job:3").await?;      // Option<Job>, removed in the same step
@@ -126,8 +128,8 @@ let job = client.getdel::<Job>("job:3").await?;      // Option<Job>, removed in 
 let opts = ComputeOptions::new(Duration::from_secs(5)).ttl(Duration::from_secs(600));
 let feed = client.get_or_compute("feed:7", opts, || async { Ok::<_, Error>(load_feed(7).await) }).await?;
 // or by hand: Lease::Hit(v) | Won(token) | Wait(d) | Miss
-if let Lease::Won(token) = client.lease_get::<Feed>("feed:7", Duration::from_secs(5)).await? {
-    client.lease_set_ex("feed:7", token, &load_feed(7).await, Duration::from_secs(600)).await?; // false: invalidated meanwhile
+if let Lease::Won(token) = client.get::<Feed>("feed:7").lease(Duration::from_secs(5)).await? {
+    client.set("feed:7", &load_feed(7).await).ex(Duration::from_secs(600)).lease(token).await?; // false: invalidated meanwhile
 }
 
 // any mix of ops in one round trip, answered in order; each op hands back a

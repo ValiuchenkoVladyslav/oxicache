@@ -18,8 +18,9 @@ use serde::de::DeserializeOwned;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
+use crate::cmd::{self, Decode, Pending, Via};
 use crate::ring::Ring;
-use crate::{Batch, Client, ComputeOptions, Error, Lease, LeaseToken, Outcome, Result, Tls};
+use crate::{Batch, Body, Client, ComputeOptions, Error, Get, Outcome, Result, Set, Tls};
 
 /// What a cluster does with a server it cannot reach, as memcached
 /// clients that eject hosts do: after `failures` connection failures in a
@@ -410,6 +411,28 @@ impl Cluster {
             .collect()
     }
 
+    /// One request to the server that owns `key`, its outcome fed to the
+    /// failure policy.
+    pub(crate) fn send<'a, T: 'a>(
+        &'a self,
+        key: &[u8],
+        op: Op,
+        body: Body,
+        decode: Decode<T>,
+    ) -> Pending<'a, T> {
+        let inner = &*self.inner;
+        let node = inner.pick(key);
+        Box::pin(async move {
+            let result = node
+                .client
+                .call(op, body)
+                .await
+                .and_then(|(status, body)| decode(status, body));
+            inner.note(node, &result);
+            result
+        })
+    }
+
     /// `call` on the server that owns `key`, its outcome fed to the failure
     /// policy.
     async fn routed<T>(
@@ -423,42 +446,15 @@ impl Cluster {
         result
     }
 
-    /// The value under `key` decoded as `V`, `None` if there is none.
-    pub async fn get<V: DeserializeOwned>(&self, key: impl AsRef<[u8]>) -> Result<Option<V>> {
-        let key = key.as_ref();
-        self.routed(key, async |c| c.get(key).await).await
+    /// A GET of `key` on the server that owns it; see [`Client::get`].
+    pub fn get<V: DeserializeOwned>(&self, key: impl AsRef<[u8]>) -> Get<'_, V> {
+        Get::new(Via::Cluster(self), key.as_ref())
     }
 
-    /// Store `value` under `key`, replacing what was there.
-    pub async fn set<V: Serialize>(&self, key: impl AsRef<[u8]>, value: V) -> Result<()> {
-        let key = key.as_ref();
-        self.routed(key, async |c| c.set(key, value).await).await
-    }
-
-    /// Store `value` under `key` for `ttl`; see [`Client::set_ex`].
-    pub async fn set_ex<V: Serialize>(
-        &self,
-        key: impl AsRef<[u8]>,
-        value: V,
-        ttl: Duration,
-    ) -> Result<()> {
-        let key = key.as_ref();
-        self.routed(key, async |c| c.set_ex(key, value, ttl).await)
-            .await
-    }
-
-    /// Store `value` under `key` for `ttl` with early refresh over `early`;
-    /// see [`Client::set_ex_early`].
-    pub async fn set_ex_early<V: Serialize>(
-        &self,
-        key: impl AsRef<[u8]>,
-        value: V,
-        ttl: Duration,
-        early: Duration,
-    ) -> Result<()> {
-        let key = key.as_ref();
-        self.routed(key, async |c| c.set_ex_early(key, value, ttl, early).await)
-            .await
+    /// A SET of `value` under `key` on the server that owns it; see
+    /// [`Client::set`].
+    pub fn set<K: AsRef<[u8]>, V: Serialize>(&self, key: K, value: V) -> Set<'_, K, V> {
+        Set::new(Via::Cluster(self), key, value)
     }
 
     /// Remove `key`; whether there was anything to remove.
@@ -472,60 +468,6 @@ impl Cluster {
     pub async fn getdel<V: DeserializeOwned>(&self, key: impl AsRef<[u8]>) -> Result<Option<V>> {
         let key = key.as_ref();
         self.routed(key, async |c| c.getdel(key).await).await
-    }
-
-    /// GET with a lease on a miss, on the server that owns `key`; see
-    /// [`Client::lease_get`].
-    pub async fn lease_get<V: DeserializeOwned>(
-        &self,
-        key: impl AsRef<[u8]>,
-        lease: Duration,
-    ) -> Result<Lease<V>> {
-        let key = key.as_ref();
-        self.routed(key, async |c| c.lease_get(key, lease).await)
-            .await
-    }
-
-    /// Store a refill with its lease's token; see [`Client::lease_set`].
-    pub async fn lease_set<V: Serialize>(
-        &self,
-        key: impl AsRef<[u8]>,
-        token: LeaseToken,
-        value: V,
-    ) -> Result<bool> {
-        let key = key.as_ref();
-        self.routed(key, async |c| c.lease_set(key, token, value).await)
-            .await
-    }
-
-    /// [`lease_set`](Self::lease_set) for `ttl`; see [`Client::lease_set_ex`].
-    pub async fn lease_set_ex<V: Serialize>(
-        &self,
-        key: impl AsRef<[u8]>,
-        token: LeaseToken,
-        value: V,
-        ttl: Duration,
-    ) -> Result<bool> {
-        let key = key.as_ref();
-        self.routed(key, async |c| c.lease_set_ex(key, token, value, ttl).await)
-            .await
-    }
-
-    /// [`lease_set`](Self::lease_set) for `ttl` with early refresh over
-    /// `early`; see [`Client::lease_set_ex_early`].
-    pub async fn lease_set_ex_early<V: Serialize>(
-        &self,
-        key: impl AsRef<[u8]>,
-        token: LeaseToken,
-        value: V,
-        ttl: Duration,
-        early: Duration,
-    ) -> Result<bool> {
-        let key = key.as_ref();
-        self.routed(key, async |c| {
-            c.lease_set_ex_early(key, token, value, ttl, early).await
-        })
-        .await
     }
 
     /// The value under `key`, or else the one `compute` makes, with a lease
@@ -542,22 +484,7 @@ impl Cluster {
         F: FnOnce() -> Fut,
         Fut: Future<Output = std::result::Result<V, E>>,
     {
-        let key = key.as_ref();
-        loop {
-            let token = match self.lease_get(key, opts.lease()).await? {
-                Lease::Hit(v) => return Ok(v),
-                Lease::Wait(d) => {
-                    tokio::time::sleep(d).await;
-                    continue;
-                }
-                Lease::Won(token) => Some(token),
-                Lease::Miss => None,
-            };
-            let v = compute().await?;
-            self.routed(key, async |c| c.fill(key, token, opts, &v).await)
-                .await?;
-            return Ok(v);
-        }
+        cmd::get_or_compute(Via::Cluster(self), key.as_ref(), opts, compute).await
     }
 
     /// Round-trip an empty request to every server, dropped ones included:
