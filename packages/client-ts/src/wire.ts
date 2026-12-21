@@ -21,6 +21,11 @@
  *            -> Ok | NotFound (the lease is gone; nothing stored)
  *   ADD(12)  u64 ttl_ms, u32 early_ms, u32 klen, key, value
  *            -> Ok | Exists (SETXF that stores only into a missing key)
+ *   EXPIRE(13) u64 ttl_ms, key    -> Ok | NotFound (a cached key's TTL
+ *            changed, 0 for none; the value kept: memcached's touch)
+ *   PERSIST(14) key               -> Ok | NotFound (its TTL taken off)
+ *   TTL(15)  key                  -> Ok u64 ttl_ms | NotFound (the time it has
+ *            left, 0 for no expiry)
  */
 
 export const HEADER_LEN = 5;
@@ -49,6 +54,12 @@ export enum Op {
   LeaseSet = 11,
   /** SETXF that stores only if the key is not cached. */
   Add = 12,
+  /** Change a cached key's TTL, keeping its value. */
+  Expire = 13,
+  /** Take a cached key's TTL off. */
+  Persist = 14,
+  /** The time a cached key has left. */
+  Ttl = 15,
 }
 
 export enum Status {
@@ -275,6 +286,52 @@ export function encodeGetDelFrame(key: Bin): Uint8Array {
   return keyFrame(Op.GetDel, key);
 }
 
+/** `PERSIST key`. */
+export function encodePersistFrame(key: Bin): Uint8Array {
+  return keyFrame(Op.Persist, key);
+}
+
+/** `TTL key`. */
+export function encodeTtlFrame(key: Bin): Uint8Array {
+  return keyFrame(Op.Ttl, key);
+}
+
+/**
+ * An EXPIRE's TTL as sent, in whole milliseconds. It must be above 0: on the
+ * wire 0 is no expiry, which is PERSIST's to ask for, so an op built by hand
+ * cannot ask for it by mistake. Throws RangeError otherwise.
+ */
+function expireU64(ttl: number): number {
+  if (!(ttl > 0 && ttl <= Number.MAX_SAFE_INTEGER)) {
+    throw new RangeError(`an expire's ttl must be above 0 ms, got ${ttl}`);
+  }
+  return Math.ceil(ttl);
+}
+
+/** `EXPIRE u64 ttl_ms, key`, `ttl_ms` as {@link ttlMs} gives it (above 0). */
+export function encodeExpireFrame(key: Bin, ttl: number): Uint8Array {
+  const k = scratchKey(key);
+  const len = U64 + k.length;
+  checkBody(len);
+  const f = new Uint8Array(HEADER_LEN + len);
+  f[0] = Op.Expire;
+  storeU32(f, 1, len);
+  storeU64(f, HEADER_LEN, expireU64(ttl));
+  f.set(k, HEADER_LEN + U64);
+  return f;
+}
+
+/**
+ * The milliseconds left of a TTL answer, 0 for no expiry. Exact: the server
+ * keeps deadlines below 2^40 ms.
+ */
+export function decodeTtlMs(body: Uint8Array): number {
+  if (body.length !== U64) {
+    throw new DecodeError(`ttl of ${body.length} bytes, not 8`);
+  }
+  return loadU32(body, 0) + loadU32(body, U32) * 0x1_0000_0000;
+}
+
 /**
  * A lease's length as the wire carries it, in whole milliseconds, rounded up
  * and capped at `u32` (the server keeps at most an hour). Throws RangeError
@@ -426,7 +483,11 @@ export function encodeSetFrame(
  * as a SETXF. An ADD always carries both, 0 for none.
  */
 export type BatchItem =
-  | { readonly op: Op.Get | Op.Del | Op.GetDel; readonly key: Bin }
+  | {
+      readonly op: Op.Get | Op.Del | Op.GetDel | Op.Persist | Op.Ttl;
+      readonly key: Bin;
+    }
+  | { readonly op: Op.Expire; readonly key: Bin; readonly ttl: number }
   | {
       readonly op: Op.Set | Op.Add;
       readonly key: Bin;
@@ -453,6 +514,7 @@ export function encodeBatchFrame(items: readonly BatchItem[]): Uint8Array {
     bound += HEADER_LEN + (typeof k === "string" ? k.length * 3 : k.length);
     if (item.op === Op.Set || item.op === Op.Add)
       bound += U64 + U32 + U32 + item.value.length;
+    else if (item.op === Op.Expire) bound += U64;
   }
   const f = new Uint8Array(bound);
   f[0] = Op.Batch;
@@ -465,7 +527,7 @@ export function encodeBatchFrame(items: readonly BatchItem[]): Uint8Array {
     const ttl = valued ? (item.ttl ?? 0) : 0;
     const early = valued ? (item.early ?? 0) : 0;
     const op = item.op === Op.Set ? setOp(ttl, early) : item.op;
-    const t = setPrefix(op);
+    const t = op === Op.Expire ? U64 : setPrefix(op);
     f[pos] = op;
     const at = pos + HEADER_LEN + t + (valued ? U32 : 0);
     const k = item.key;
@@ -487,7 +549,9 @@ export function encodeBatchFrame(items: readonly BatchItem[]): Uint8Array {
       f.set(item.value, at + klen);
       pos = at + klen + item.value.length;
     } else {
-      storeU32(f, pos + 1, klen);
+      storeU32(f, pos + 1, t + klen);
+      if (item.op === Op.Expire)
+        storeU64(f, pos + HEADER_LEN, expireU64(item.ttl));
       pos = at + klen;
     }
   }

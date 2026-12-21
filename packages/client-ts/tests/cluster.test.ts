@@ -87,8 +87,28 @@ class Fake implements Transport {
     return Promise.resolve(this.item(op, body));
   }
 
-  /** One GET, SET, SETEX, SETXF, ADD or DEL, answered the way the protocol says. */
+  /**
+   * One GET, SET, SETEX, SETXF, ADD, DEL, EXPIRE, PERSIST or TTL, answered the
+   * way the protocol says (a TTL as it was written, not counted down).
+   */
   private item(op: number, body: Uint8Array): Reply {
+    if (op === Op.Expire || op === Op.Persist || op === Op.Ttl) {
+      const at = op === Op.Expire ? 8 : 0;
+      const key = utf8.decode(body.subarray(at));
+      if (!this.store.has(key)) return { status: Status.NotFound, body: EMPTY };
+      if (op === Op.Ttl) {
+        const ms = new Uint8Array(8);
+        new DataView(ms.buffer).setBigUint64(
+          0,
+          BigInt(this.ttls.get(key) ?? 0),
+          true,
+        );
+        return { status: Status.Ok, body: ms };
+      }
+      const r = new Reader(body);
+      this.ttls.set(key, op === Op.Expire ? r.u32() + r.u32() * 2 ** 32 : 0);
+      return { status: Status.Ok, body: EMPTY };
+    }
     if (op === Op.Set || op === Op.SetEx || op === Op.SetXf || op === Op.Add) {
       const r = new Reader(body);
       const ttl = op !== Op.Set ? r.u32() + r.u32() * 2 ** 32 : 0;
@@ -227,6 +247,38 @@ describe("routing", () => {
       expect(holders).toEqual([must(servers[owner])]);
     }
     expect(await c.get<number>("add:3")).toBe(3);
+  });
+
+  test("expire, persist and ttl go to their key's server, alone and in a batch", async () => {
+    const { fakes: servers, nodes } = fakes(3);
+    const t = await cluster({ ...opts(nodes) });
+    const c = await Client.connect(t);
+    const keys = Array.from({ length: 30 }, (_, i) => `ttl:${i}`);
+    await c.batch(keys.map((k) => op.set(k, 1)));
+    expect(await c.batch(keys.map((k) => op.expire(k, 60_000)))).toEqual(
+      keys.map(() => true),
+    );
+    expect(await c.batch(keys.map((k) => op.ttl(k)))).toEqual(
+      keys.map(() => 60_000),
+    );
+    const owners = keys.map((key) =>
+      must(servers[nodes.findIndex((n) => n.name === t.nodeFor(key))]),
+    );
+    const ttls = () => keys.map((k, i) => must(owners[i]).ttls.get(k));
+    expect(ttls()).toEqual(keys.map(() => 60_000));
+    expect(await Promise.all(keys.map((k) => c.persist(k)))).toEqual(
+      keys.map(() => true),
+    );
+    expect(ttls()).toEqual(keys.map(() => 0));
+    expect(await Promise.all(keys.map((k) => c.ttl(k)))).toEqual(
+      keys.map(() => Number.POSITIVE_INFINITY),
+    );
+    expect(await Promise.all(keys.map((k) => c.expire(k, 5)))).toEqual(
+      keys.map(() => true),
+    );
+    expect(ttls()).toEqual(keys.map(() => 5));
+    expect(await c.expire("missing", 5)).toBe(false);
+    expect(await c.ttl("missing")).toBeNull();
   });
 
   test("AUTH is not a cluster request", async () => {

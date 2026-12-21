@@ -1071,6 +1071,9 @@ pub fn dispatch(
             HEADER_LEN + MAX_RESPONSE,
         ),
         Some(Op::Add) => add(body, cache, metrics, out, HEADER_LEN + MAX_RESPONSE),
+        Some(Op::Expire | Op::Persist | Op::Ttl) => {
+            ttl(op, body, cache, out, HEADER_LEN + MAX_RESPONSE)
+        }
         Some(Op::Batch) => batch(body, cache, metrics, out),
         // AUTH here means already authenticated: a no-op. PING is the
         // client's heartbeat; its body is ignored rather than validated, so
@@ -1172,6 +1175,37 @@ fn add(body: &[u8], cache: &Cache, metrics: &Metrics, out: &mut FrameWriter, roo
             refuse(out, Status::TooLarge, room, || e.to_string())
         }
     }
+}
+
+/// Serve one EXPIRE, PERSIST or TTL, its answer kept within `room` bytes
+/// (header included). Out of line, as [`getdel`] is.
+#[inline(never)]
+fn ttl(op: u8, body: &[u8], cache: &Cache, out: &mut FrameWriter, room: usize) {
+    let found = if op == Op::Expire as u8 {
+        match wire::expire_body(body) {
+            Ok((ms, key)) => cache.expire(key, ms),
+            Err(e) => return refuse(out, Status::BadRequest, room, || e.to_string()),
+        }
+    } else if op == Op::Persist as u8 {
+        cache.persist(body)
+    } else {
+        // The end of a full batch may have no room for the answer; a look
+        // changes nothing, so refusing it loses nothing.
+        if room < HEADER_LEN + 8 {
+            return refuse(out, Status::TooLarge, room, || {
+                "no room left in the reply for a TTL".to_owned()
+            });
+        }
+        match cache.ttl(body) {
+            Some(left) => {
+                out.header(Status::Ok as u8, 8);
+                out.put_slice(&wire::encode_ttl_ms(left.map_or(0, |ms| ms.get())));
+            }
+            None => out.header(Status::NotFound as u8, 0),
+        }
+        return;
+    };
+    out.header(if found { Status::Ok } else { Status::NotFound } as u8, 0)
 }
 
 /// Serve a run of GETDELs through [`Cache::getdel_many`] (see [`getdel`]).
@@ -1362,8 +1396,8 @@ unsafe fn release_entry(p: *const ()) {
 }
 
 /// The [`batch`] items that are not GET, SET or DEL: runs of GETDELs,
-/// LEASEGETs, LEASESETs and ADDs one by one, and refusals of what a batch does
-/// not take. Out of line, so that `batch`'s
+/// LEASEGETs, LEASESETs, ADDs, EXPIREs, PERSISTs and TTLs one by one, and
+/// refusals of what a batch does not take. Out of line, so that `batch`'s
 /// loop compiles as it did before GETDEL, register for register.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -1386,6 +1420,9 @@ fn batch_other<'a>(
     } else if op == Op::Add as u8 {
         let room = room(out, mark, items.len());
         add(first, cache, metrics, out, room);
+    } else if op == Op::Expire as u8 || op == Op::Persist as u8 || op == Op::Ttl as u8 {
+        let room = room(out, mark, items.len());
+        ttl(op, first, cache, out, room);
     } else {
         let room = room(out, mark, items.len());
         refuse(out, Status::UnknownOp, room, || {
@@ -1593,6 +1630,65 @@ mod tests {
             ]
         );
         assert_eq!(&r[4].1[..], b"z");
+    }
+
+    #[test]
+    fn ttl_ops_over_dispatch_and_in_a_batch() {
+        let cache = Cache::for_tests(1 << 20, 1);
+        let expire = |k: &[u8], ms| call(&cache, Op::Expire as u8, wire::encode_expire(k, ms));
+        let persist = |k: &'static [u8]| call(&cache, Op::Persist as u8, Bytes::from_static(k));
+        let ttl = |k: &'static [u8]| {
+            let (st, body) = call(&cache, Op::Ttl as u8, Bytes::from_static(k));
+            (st, (st == Status::Ok).then(|| wire::ttl_ms(&body).unwrap()))
+        };
+        let get = |k: &'static [u8]| call(&cache, Op::Get as u8, Bytes::from_static(k));
+        assert_eq!(expire(b"k", 100), (Status::NotFound, Bytes::new()));
+        assert_eq!(persist(b"k"), (Status::NotFound, Bytes::new()));
+        assert_eq!(ttl(b"k"), (Status::NotFound, None));
+        cache.set(b"k", b"v").unwrap();
+        assert_eq!(ttl(b"k"), (Status::Ok, Some(0)), "0 is no expiry");
+        assert_eq!(expire(b"k", 100), (Status::Ok, Bytes::new()));
+        assert_eq!(ttl(b"k"), (Status::Ok, Some(100)));
+        assert_eq!(persist(b"k"), (Status::Ok, Bytes::new()));
+        assert_eq!(ttl(b"k"), (Status::Ok, Some(0)));
+        assert_eq!(expire(b"k", 100), (Status::Ok, Bytes::new()));
+        cache.advance(100);
+        assert_eq!(get(b"k").0, Status::NotFound);
+        assert_eq!(expire(b"k", 100).0, Status::NotFound);
+        assert_eq!(
+            call(&cache, Op::Expire as u8, Bytes::from_static(b"k")).0,
+            Status::BadRequest
+        );
+
+        // In a batch: each sees the items before it.
+        let mut b = wire::BatchEncoder::new();
+        b.set(b"a", b"x");
+        b.expire(b"a", 5_000);
+        b.ttl(b"a");
+        b.persist(b"a");
+        b.ttl(b"a");
+        b.expire(b"gone", 5_000);
+        b.ttl(b"gone");
+        b.push(Op::Expire as u8, b"bad");
+        let (st, body) = call(&cache, Op::Batch as u8, b.finish());
+        assert_eq!(st, Status::Ok);
+        let r = wire::decode_replies(body).unwrap();
+        let statuses: Vec<_> = r.iter().map(|(s, _)| *s).collect();
+        assert_eq!(
+            statuses,
+            [
+                Status::Ok as u8,
+                Status::Ok as u8,
+                Status::Ok as u8,
+                Status::Ok as u8,
+                Status::Ok as u8,
+                Status::NotFound as u8,
+                Status::NotFound as u8,
+                Status::BadRequest as u8,
+            ]
+        );
+        assert_eq!(wire::ttl_ms(&r[2].1), Ok(5_000));
+        assert_eq!(wire::ttl_ms(&r[4].1), Ok(0));
     }
 
     /// One nested frame per item, in order, each answered as the op would

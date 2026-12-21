@@ -2,14 +2,18 @@ import { describe, expect, test } from "bun:test";
 import {
   DecodeError,
   decodeReplies,
+  decodeTtlMs,
   earlyMs,
   encodeAddFrame,
   encodeBatchFrame,
   encodeDelFrame,
+  encodeExpireFrame,
   encodeGetDelFrame,
   encodeGetFrame,
+  encodePersistFrame,
   encodeRawFrame,
   encodeSetFrame,
+  encodeTtlFrame,
   FrameReader,
   HEADER_LEN,
   MAX_FRAME,
@@ -120,6 +124,55 @@ describe("encode", () => {
       ...le32(1),
       0x70,
       8,
+    ]);
+  });
+
+  test("expire carries a u64 ttl before its key; persist and ttl the key alone", () => {
+    const e = encodeExpireFrame("k", 1500);
+    expect([...e]).toEqual([
+      13,
+      ...le32(8 + 1),
+      ...le32(1500),
+      ...le32(0),
+      0x6b,
+    ]);
+    expect([...encodeExpireFrame("k", 2 ** 33)]).toEqual([
+      13,
+      ...le32(9),
+      ...le32(0),
+      ...le32(2),
+      0x6b,
+    ]);
+    const p = encodePersistFrame("k");
+    expect([...p]).toEqual([14, ...le32(1), 0x6b]);
+    const t = encodeTtlFrame("k");
+    expect([...t]).toEqual([15, ...le32(1), 0x6b]);
+    const b = encodeBatchFrame([
+      { op: Op.Expire, key: "k", ttl: 1500 },
+      { op: Op.Persist, key: "k" },
+      { op: Op.Ttl, key: "k" },
+    ]);
+    expect([...b]).toEqual([
+      6,
+      ...le32(4 + e.length + p.length + t.length),
+      ...le32(3),
+      ...e,
+      ...p,
+      ...t,
+    ]);
+    expect(decodeTtlMs(new Uint8Array([...le32(7), ...le32(1)]))).toBe(
+      2 ** 32 + 7,
+    );
+    expect(() => decodeTtlMs(new Uint8Array(7))).toThrow(DecodeError);
+    // 0 would be no expiry on the wire: an expire built by hand cannot send it.
+    for (const ttl of [0, -1, Number.NaN, 2 ** 53]) {
+      expect(() => encodeExpireFrame("k", ttl)).toThrow(RangeError);
+      expect(() =>
+        encodeBatchFrame([{ op: Op.Expire, key: "k", ttl }]),
+      ).toThrow(RangeError);
+    }
+    expect([...encodeExpireFrame("k", 0.5)]).toEqual([
+      ...encodeExpireFrame("k", 1),
     ]);
   });
 

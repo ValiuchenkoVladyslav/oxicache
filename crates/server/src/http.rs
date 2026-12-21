@@ -10,6 +10,9 @@
 //! POST /setxf  body: u64 ttl_ms, u32 early_ms, u32 klen, key, value -> 200, empty
 //! POST /del    body: key                 -> 200 (deleted) | 404, empty
 //! POST /getdel body: key                 -> 200, body: value (deleted) | 404, empty
+//! POST /expire body: u64 ttl_ms, key     -> 200 | 404, empty
+//! POST /persist body: key                -> 200 | 404, empty
+//! POST /ttl    body: key                 -> 200, body: u64 ttl_ms (0: none) | 404, empty
 //! POST /batch  body: items               -> 200, body: replies
 //! POST /ping                             -> 200, empty
 //! GET  /health                           -> 200, empty (no authentication)
@@ -86,6 +89,9 @@ impl h1::App for Api {
             "/leaseget" => Some(Op::LeaseGet),
             "/leaseset" => Some(Op::LeaseSet),
             "/add" => Some(Op::Add),
+            "/expire" => Some(Op::Expire),
+            "/persist" => Some(Op::Persist),
+            "/ttl" => Some(Op::Ttl),
             "/batch" => Some(Op::Batch),
             "/ping" => Some(Op::Ping),
             p => return Verdict::Respond(Response::new(404, format!("unknown path {p}"), true)),
@@ -325,6 +331,28 @@ mod tests {
         assert_eq!((st, &body[..]), (404, &b""[..]));
         let (st, body) = call(&mut c, "POST", "/leaseget", &AUTH, &get).await;
         assert_eq!((st, &body[..]), (200, &b"v"[..]));
+    }
+
+    #[tokio::test]
+    async fn ttl_paths() {
+        let s = server();
+        let mut c = connect(&s).await;
+        let expire = wire::encode_expire(b"k", 30_000);
+        assert_eq!(call(&mut c, "POST", "/expire", &AUTH, &expire).await.0, 404);
+        assert_eq!(call(&mut c, "POST", "/ttl", &AUTH, b"k").await.0, 404);
+        let set = wire::encode_set(b"k", b"v");
+        assert_eq!(call(&mut c, "POST", "/set", &AUTH, &set).await.0, 200);
+        let (st, body) = call(&mut c, "POST", "/expire", &AUTH, &expire).await;
+        assert_eq!((st, body.len()), (200, 0));
+        let (st, body) = call(&mut c, "POST", "/ttl", &AUTH, b"k").await;
+        assert_eq!(st, 200);
+        let left = wire::ttl_ms(&body).unwrap();
+        assert!((29_000..=30_000).contains(&left), "{left}");
+        let (st, body) = call(&mut c, "POST", "/persist", &AUTH, b"k").await;
+        assert_eq!((st, body.len()), (200, 0));
+        let (st, body) = call(&mut c, "POST", "/ttl", &AUTH, b"k").await;
+        assert_eq!((st, wire::ttl_ms(&body)), (200, Ok(0)));
+        assert_eq!(call(&mut c, "POST", "/expire", &AUTH, &[0; 3]).await.0, 400);
     }
 
     #[tokio::test]

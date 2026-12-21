@@ -14,7 +14,9 @@
 //! by the background walk [`spawn_crawler`] starts for the ones nobody
 //! reads. Finding them all before an eviction walks the shard, so it is
 //! done at most once per quarter of the shard's entries in writes; in
-//! between, only the queue tails are checked.
+//! between, only the queue tails are checked. An entry's deadline can be
+//! changed in place ([`Cache::expire`], [`Cache::persist`]), as memcached's
+//! `touch` does, and read back ([`Cache::ttl`]).
 //!
 //! A write with a TTL may also ask for probabilistic early refresh (XFetch,
 //! see [`Ttl::with_early`]): near its deadline a read of the entry is now
@@ -70,7 +72,7 @@ mod table;
 
 use std::cell::Cell;
 use std::hash::{BuildHasher, Hasher};
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
@@ -80,7 +82,7 @@ pub use early::MAX_WINDOW_MS;
 pub use large::in_use as large_bytes;
 pub use lease::MAX_LEASE_MS;
 pub use shard::{Entry, MAX_KEY, TooLarge, Vacant};
-use shard::{Lapse, MAX_DEADLINE, Retired, Shard};
+use shard::{Lapse, Retired, Shard, deadline};
 pub use slab::{Usage as SlabUsage, flush_thread_cache, usage as slab_usage};
 pub use table::EntryRef;
 
@@ -123,7 +125,8 @@ pub const WRITE_RUN: usize = 32;
 pub struct Ttl(u64);
 
 /// Bits of a [`Ttl`] that hold the TTL; the byte above holds the window's
-/// code. A longer TTL is beyond [`MAX_DEADLINE`] anyway, so as good as none.
+/// code. A longer TTL is beyond [`MAX_DEADLINE`](shard::MAX_DEADLINE) anyway, so as
+/// good as none.
 const TTL_BITS: u32 = 56;
 const TTL_MASK: u64 = (1 << TTL_BITS) - 1;
 
@@ -318,11 +321,12 @@ impl Cache {
         self.skew.fetch_add(ms, Relaxed);
     }
 
-    /// An expired entry a lookup found: reclaim it if that is free.
+    /// An expired entry a lookup found: reclaim it if that is free and it
+    /// is expired still (an EXPIRE may have moved its deadline since).
     #[cold]
     #[inline(never)]
-    fn reap(shard: &Shard, e: &Entry, guard: &epoch::Guard) {
-        collect(guard, shard.reclaim(e, guard));
+    fn reap(&self, shard: &Shard, e: &Entry, guard: &epoch::Guard) {
+        collect(guard, shard.reclaim(e, self.now(), guard));
     }
 
     #[inline]
@@ -373,7 +377,7 @@ impl Cache {
             Lapse::Live => {}
             lapse => {
                 if lapse == Lapse::Expired {
-                    Self::reap(shard, &e, guard);
+                    self.reap(shard, &e, guard);
                 }
                 self.counters.gets(guard, 0, 1);
                 return None;
@@ -437,7 +441,7 @@ impl Cache {
                 .filter(|e| match e.lapse_by(|| now.get()) {
                     Lapse::Live => true,
                     Lapse::Expired => {
-                        Self::reap(shard, e, &guard);
+                        self.reap(shard, e, &guard);
                         false
                     }
                     Lapse::Early => false,
@@ -484,7 +488,7 @@ impl Cache {
                     e.touch();
                     return Leased::Hit(e);
                 }
-                Lapse::Expired => Self::reap(shard, &e, guard),
+                Lapse::Expired => self.reap(shard, &e, guard),
                 Lapse::Early => early = true,
             }
         }
@@ -554,6 +558,47 @@ impl Cache {
         let (stored, retired) = shard.add(entry, now.get(), &guard);
         collect(&guard, retired);
         Ok(stored)
+    }
+
+    /// Give the entry under `key` a TTL of `ttl_ms` from now, 0 for no
+    /// expiry, keeping its value: whether `key` is cached. memcached's
+    /// `touch`: the deadline is changed in place, in one hold of the
+    /// shard's mutex, and nothing else is: not the entry's place in the
+    /// eviction queues, not its early refresh window (which applies again
+    /// once it has a TTL), not a lease on the key. An expired entry is
+    /// absent and stays expired.
+    pub fn expire(&self, key: &[u8], ttl_ms: u64) -> bool {
+        let guard = epoch::pin();
+        let (shard, hash) = self.locate(key);
+        shard.expire(hash, key, ttl_ms, || self.now(), &guard)
+    }
+
+    /// Take the TTL off the entry under `key`: whether `key` is cached.
+    /// [`expire`](Self::expire) with no expiry.
+    #[inline]
+    pub fn persist(&self, key: &[u8]) -> bool {
+        self.expire(key, 0)
+    }
+
+    /// The time the entry under `key` has left: `None` if `key` is not
+    /// cached, `Some(None)` if it does not expire, otherwise the
+    /// milliseconds until it does, at least 1. A look only, as memcached's
+    /// `mg <key> t` is without a value: not counted as a hit or a miss, and
+    /// no early refresh draw.
+    pub fn ttl(&self, key: &[u8]) -> Option<Option<NonZeroU64>> {
+        let guard = epoch::pin();
+        let (shard, hash) = self.locate(key);
+        let e = shard.get(hash, key, &guard)?;
+        let d = e.deadline();
+        if d == 0 {
+            return Some(None);
+        }
+        let now = self.now();
+        if d <= now {
+            self.reap(shard, &e, &guard);
+            return None;
+        }
+        Some(NonZeroU64::new(d - now))
     }
 
     /// Store `value` under `key` with no expiry.
@@ -1156,13 +1201,6 @@ impl<'c> Now<'c> {
     }
 }
 
-/// The deadline of an entry written at clock reading `now` with `ttl_ms`
-/// (not 0: that is no deadline, and the caller skips the clock for it).
-#[inline]
-fn deadline(now: u64, ttl_ms: u64) -> u64 {
-    now.saturating_add(ttl_ms).min(MAX_DEADLINE)
-}
-
 /// Buckets of an index resize the background thread moves in one hold of
 /// a shard's mutex: some 25 us, a miss per entry overlapped with the next.
 const MIGRATE_CHUNK: usize = 256;
@@ -1360,6 +1398,7 @@ fn collect(guard: &epoch::Guard, retired: Retired) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shard::MAX_DEADLINE;
 
     /// A value written into a `Vacant` a part at a time is stored as
     /// `set_ex` would store it, replacing what was there; one dropped
@@ -2176,6 +2215,168 @@ mod tests {
         let t = token.unwrap();
         assert_eq!(c.lease_set(t, b"e", b"new", 60_000), Ok(true));
         assert_eq!(lease(&c, b"e", 5_000).ok(), Some(b"new".to_vec()));
+    }
+
+    fn ms(n: u64) -> Option<Option<NonZeroU64>> {
+        Some(NonZeroU64::new(n))
+    }
+
+    /// EXPIRE sets, replaces and (with 0) takes off a TTL, PERSIST takes it
+    /// off, TTL reads it back; none of them finds an absent or expired key.
+    #[test]
+    fn expire_persist_and_ttl() {
+        let c = one_shard(1 << 20);
+        assert!(!c.expire(b"k", 100));
+        assert!(!c.persist(b"k"));
+        assert_eq!(c.ttl(b"k"), None);
+        c.set(b"k", b"v").unwrap();
+        assert_eq!(c.ttl(b"k"), Some(None));
+        assert!(c.expire(b"k", 100));
+        assert_eq!(c.ttl(b"k"), ms(100));
+        c.advance(40);
+        assert_eq!(c.ttl(b"k"), ms(60));
+        // Later, then sooner: the last one counts.
+        assert!(c.expire(b"k", 1_000));
+        assert!(c.expire(b"k", 10));
+        c.advance(9);
+        assert_eq!(c.get(b"k").unwrap().value(), b"v", "the value is kept");
+        assert_eq!(c.ttl(b"k"), ms(1));
+        assert!(c.persist(b"k"));
+        assert_eq!(c.ttl(b"k"), Some(None));
+        c.advance(1_000_000);
+        assert_eq!(c.get(b"k").unwrap().value(), b"v");
+        assert!(c.expire(b"k", 5));
+        assert!(c.expire(b"k", 0), "0 is no expiry, as in a SETEX");
+        assert_eq!(c.ttl(b"k"), Some(None));
+        // Past the deadline: absent to all three, and no TTL brings it back.
+        assert!(c.expire(b"k", 5));
+        c.advance(5);
+        assert!(!c.expire(b"k", 1_000));
+        assert!(!c.persist(b"k"));
+        assert_eq!(c.ttl(b"k"), None);
+        assert!(c.get(b"k").is_none());
+        // A TTL as long as the clock allows, or longer, is kept as the
+        // latest deadline.
+        c.set(b"k", b"v").unwrap();
+        assert!(c.expire(b"k", u64::MAX));
+        assert!(c.ttl(b"k").unwrap().is_some());
+        // Looks and TTL changes are not reads: no hit or miss counted.
+        let s = c.stats();
+        assert_eq!((s.get_hits, s.get_misses), (2, 1));
+    }
+
+    /// A reader that saw the old deadline pass and goes to reclaim the
+    /// entry after an EXPIRE extended it leaves it be: the EXPIRE that
+    /// answered true holds.
+    #[test]
+    fn a_reader_racing_expire_does_not_reclaim_the_entry() {
+        let c = one_shard(1 << 20);
+        c.set_ex(b"k", b"v", 100).unwrap();
+        c.advance(99);
+        let guard = epoch::pin();
+        let (shard, hash) = c.locate(b"k");
+        let seen = shard.get(hash, b"k", &guard).unwrap();
+        assert!(c.expire(b"k", 3_600_000));
+        // The reader looked at the old deadline, before the store, and
+        // reclaims after it.
+        c.advance(1);
+        c.reap(shard, &seen, &guard);
+        assert_eq!(c.get(b"k").unwrap().value(), b"v");
+        assert_eq!(c.stats().expired, 0);
+    }
+
+    /// An entry given a deadline in place is reclaimed like one written
+    /// with it: by the crawler in a shard that had no TTL before, and in
+    /// blocks whose bounds the crawler had set for later deadlines.
+    #[test]
+    fn the_crawler_reclaims_what_expire_gave_a_deadline() {
+        let c = Cache::for_tests(64 << 20, 4);
+        let mut crawler = c.crawler();
+        for i in 0..8_000u32 {
+            c.set(format!("p{i}").as_bytes(), b"v").unwrap();
+        }
+        assert!(!crawler.step(&c), "no shard has a TTL entry");
+        for i in (0..8_000u32).step_by(2) {
+            assert!(c.expire(format!("p{i}").as_bytes(), 1_000));
+        }
+        c.advance(1_000);
+        while crawler.step(&c) {}
+        assert_eq!(c.len(), 4_000);
+        assert_eq!(c.stats().expired, 4_000);
+
+        // Bounds set for an hour from now, then a deadline far sooner.
+        for i in 0..8_000u32 {
+            c.set_ex(format!("q{i}").as_bytes(), b"v", 3_600_000)
+                .unwrap();
+        }
+        c.advance(CRAWL_MAX_WAIT);
+        while crawler.step(&c) {}
+        assert_eq!(c.len(), 12_000);
+        for i in (0..8_000u32).step_by(4) {
+            assert!(c.expire(format!("q{i}").as_bytes(), 10));
+        }
+        c.advance(CRAWL_MAX_WAIT);
+        while crawler.step(&c) {}
+        assert_eq!(c.len(), 10_000);
+        assert_eq!(c.stats().expired, 6_000);
+    }
+
+    /// A shard's purge before an eviction finds an entry EXPIRE made due
+    /// sooner than anything it had seen, and reclaims it rather than evict
+    /// a live one.
+    #[test]
+    fn eviction_reclaims_what_expire_made_due_first() {
+        let c = one_shard(1 << 20);
+        let v = [0u8; 1_000];
+        let mut i = 0u32;
+        while c.stats().evictions == 0 {
+            c.set(&i.to_le_bytes(), &v).unwrap();
+            i += 1;
+        }
+        let n = c.len();
+        // The newest half, which eviction reaches last, made due at once.
+        let first = i - n as u32 / 2;
+        for k in first..i {
+            assert!(c.expire(&k.to_le_bytes(), 1));
+        }
+        c.advance(1);
+        let evicted = c.stats().evictions;
+        for k in i..i + n as u32 / 4 {
+            c.set(&k.to_le_bytes(), &v).unwrap();
+        }
+        let s = c.stats();
+        assert!(s.expired > 0, "nothing reclaimed");
+        assert!(
+            s.evictions - evicted < n as u64 / 8,
+            "{} evicted while expired entries waited",
+            s.evictions - evicted
+        );
+    }
+
+    /// EXPIRE leaves a lease on the key alone, as memcached's touch leaves
+    /// its win token: the refill still lands, and readers still wait or
+    /// read meanwhile. The early refresh window stays with the entry.
+    #[test]
+    fn expire_leaves_a_lease_and_the_window_alone() {
+        let c = one_shard(1 << 20);
+        c.set_ex(b"e", b"old", Ttl::with_early(60_000, 1_000))
+            .unwrap();
+        c.advance(59_900);
+        let t = loop {
+            if let Err(Leased::Won(t)) = lease(&c, b"e", 5_000) {
+                break t;
+            }
+        };
+        assert!(c.expire(b"e", 60_000));
+        assert!(c.get(b"e").unwrap().early() > 0, "the window is kept");
+        assert!(c.persist(b"e"));
+        assert!(c.get(b"e").unwrap().early() > 0);
+        // Without a deadline the window draws nothing: every read hits.
+        for _ in 0..1_000 {
+            assert_eq!(lease(&c, b"e", 5_000).ok(), Some(b"old".to_vec()));
+        }
+        assert_eq!(c.lease_set(t, b"e", b"new", 0), Ok(true));
+        assert_eq!(c.get(b"e").unwrap().value(), b"new");
     }
 
     /// A refresh is an ordinary write: it replaces the entry, window and all.

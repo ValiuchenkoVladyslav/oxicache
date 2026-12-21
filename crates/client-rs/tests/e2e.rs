@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use oxicache_client::{Batch, Client, Error, ServerName, Tls};
+use oxicache_client::{Batch, Client, Error, Expiry, ServerName, Tls};
 use oxicache_server::{Cache, Options, Running, Server};
 use oxicache_wire::Status;
 
@@ -1072,4 +1072,44 @@ async fn add_stores_only_into_a_missing_key() {
     assert!(out.get(gone).unwrap());
     assert!(out.get(third).unwrap());
     assert_eq!(client.get::<u8>("batched").await.unwrap(), Some(3));
+}
+
+/// EXPIRE, PERSIST and TTL change and read a key's expiry and keep its
+/// value, alone and in a batch.
+#[tokio::test]
+async fn expire_persist_and_ttl() {
+    let (_server, client) = start().await;
+    let hour = Duration::from_secs(3600);
+    assert!(!client.expire("k", hour).await.unwrap());
+    assert!(!client.persist("k").await.unwrap());
+    assert_eq!(client.ttl("k").await.unwrap(), None);
+    client.set("k", 7u32).await.unwrap();
+    assert_eq!(client.ttl("k").await.unwrap(), Some(Expiry::Never));
+    assert!(client.expire("k", hour).await.unwrap());
+    match client.ttl("k").await.unwrap() {
+        Some(Expiry::In(left)) => assert!(left <= hour && left > hour / 2, "{left:?}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(client.persist("k").await.unwrap());
+    assert_eq!(client.ttl("k").await.unwrap(), Some(Expiry::Never));
+    // A short TTL given in place expires the key; the value was kept until then.
+    assert!(client.expire("k", Duration::from_millis(50)).await.unwrap());
+    assert_eq!(client.get::<u32>("k").await.unwrap(), Some(7));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(client.get::<u32>("k").await.unwrap(), None);
+    assert!(!client.persist("k").await.unwrap());
+
+    let mut b = Batch::new();
+    b.set("b", 1u8).unwrap();
+    let expired = b.expire("b", hour);
+    let left = b.ttl("b");
+    let persisted = b.persist("b");
+    let never = b.ttl("b");
+    let missing = b.ttl("missing");
+    let out = client.batch(b).await.unwrap();
+    assert!(out.get(expired).unwrap());
+    assert!(matches!(out.get(left).unwrap(), Some(Expiry::In(_))));
+    assert!(out.get(persisted).unwrap());
+    assert_eq!(out.get(never).unwrap(), Some(Expiry::Never));
+    assert_eq!(out.get(missing).unwrap(), None);
 }

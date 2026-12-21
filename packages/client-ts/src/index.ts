@@ -9,14 +9,17 @@ export {
   Client,
   type DelOp,
   type EarlyNeedsTtl,
+  type ExpireOp,
   type Expiry,
   type GetDelOp,
   type GetOp,
   type GetOptions,
   type Lease,
   op,
+  type PersistOp,
   type SetOp,
   type SetOptions,
+  type TtlOp,
   type Valid,
 } from "./client.js";
 export {

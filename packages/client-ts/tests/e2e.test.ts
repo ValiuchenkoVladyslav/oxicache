@@ -173,6 +173,46 @@ describe("tcp transport e2e", () => {
     c.close();
   });
 
+  test("expire, persist and ttl change and read a TTL, keeping the value", async () => {
+    const c = await Client.connect(
+      tcp({ host: "127.0.0.1", port: server.port, token: "any" }),
+    );
+    expect(await c.expire("ttl:k", 60_000)).toBe(false);
+    expect(await c.persist("ttl:k")).toBe(false);
+    expect(await c.ttl("ttl:k")).toBeNull();
+    await c.set("ttl:k", 7);
+    expect(await c.ttl("ttl:k")).toBe(Number.POSITIVE_INFINITY);
+    expect(await c.expire("ttl:k", 60_000)).toBe(true);
+    const left = must(await c.ttl("ttl:k"));
+    expect(left).toBeGreaterThan(50_000);
+    expect(left).toBeLessThanOrEqual(60_000);
+    expect(await c.persist("ttl:k")).toBe(true);
+    expect(await c.ttl("ttl:k")).toBe(Number.POSITIVE_INFINITY);
+    expect(await c.expire("ttl:k", 50)).toBe(true);
+    expect(await c.get<number>("ttl:k")).toBe(7);
+    await Bun.sleep(100);
+    expect(await c.get("ttl:k")).toBeNull();
+    expect(await c.persist("ttl:k")).toBe(false);
+    const [set, expired, ttl, persisted, never, missing] = await c.batch([
+      op.set("ttl:b", 1),
+      op.expire("ttl:b", 60_000),
+      op.ttl("ttl:b"),
+      op.persist("ttl:b"),
+      op.ttl("ttl:b"),
+      op.ttl("ttl:missing"),
+    ]);
+    expect([set, expired, persisted, never, missing]).toEqual([
+      undefined,
+      true,
+      true,
+      Number.POSITIVE_INFINITY,
+      null,
+    ]);
+    expect(ttl).toBeGreaterThan(50_000);
+    expect(() => c.expire("ttl:b", -1)).toThrow(RangeError);
+    c.close();
+  });
+
   test("single key in, single value out", async () => {
     const c = await Client.connect(
       tcp({ host: "127.0.0.1", port: server.port, token: "any" }),

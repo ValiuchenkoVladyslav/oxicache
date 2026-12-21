@@ -17,6 +17,10 @@
 //! let locked = c.set("lock:7", &me).ex(Duration::from_secs(30)).if_absent().await?;
 //! // Gone in an hour, and refreshed by some reader a little before that.
 //! c.set("page:/", &html).ex(Duration::from_secs(3600)).early(Duration::from_secs(2)).await?;
+//! // Its TTL changed, taken off, read back; the value stays (memcached's touch).
+//! let cached = c.expire("session:9", Duration::from_secs(3600)).await?; // bool
+//! c.persist("session:9").await?;
+//! let left = c.ttl("session:9").await?;               // Option<Expiry>
 //!
 //! // Any number of gets, sets and dels in one round trip, answered in order.
 //! let mut b = Batch::new();
@@ -34,7 +38,8 @@
 //!
 //! A [`Batch`] hands out a typed [`Slot`] per item; the [`Outcome`] answers
 //! each slot as the standalone call would (`Option<V>` for a get, `()` for
-//! a set, `bool` for a del or an add, `Option<V>` for a getdel) or with that item's
+//! a set, `bool` for a del, an add, an expire or a persist, `Option<V>` for
+//! a getdel, `Option<Expiry>` for a ttl) or with that item's
 //! own error, so one refused
 //! item does not hide the others.
 //!
@@ -45,7 +50,8 @@
 //! A lost connection (server idle timeout or restart, or the network) is
 //! reconnected lazily by the next call, which re-authenticates and re-issues
 //! the in-flight calls once: every call not yet written, and the reads (get,
-//! ping) that were. A set, add, del, getdel, lease get or set, or batch that may have
+//! ttl, ping) that were. A set, add, del, getdel, expire, persist, lease get or
+//! set, or batch that may have
 //! reached the server fails with [`Error::Closed`] instead, since repeating it could change its
 //! answer (a del that removed the key would report it absent) or undo a
 //! newer write. Failed attempts back off from 100 ms to 5 s. A refused token
@@ -835,7 +841,7 @@ impl Client {
             Some(conn) => conn,
             None => Box::pin(inner.recover(None)).await?,
         };
-        let read = matches!(op, Op::Get | Op::Ping).then(|| body.clone());
+        let read = matches!(op, Op::Get | Op::Ttl | Op::Ping).then(|| body.clone());
         let again = match conn.try_send(op, body).await {
             Ok(Err(Error::Closed)) => read,
             Ok(res) => return res,
@@ -888,6 +894,28 @@ impl Client {
     pub async fn getdel<V: DeserializeOwned>(&self, key: impl AsRef<[u8]>) -> Result<Option<V>> {
         let (status, body) = self.call(Op::GetDel, Body::copy(key.as_ref())).await?;
         Option::<V>::reply(status, body)
+    }
+
+    /// Give `key` a TTL of `ttl` from now, keeping its value: whether `key`
+    /// is cached. memcached's `touch`: only the expiry changes, not the
+    /// value, an early refresh window it was set with, or a lease on it.
+    /// An expired key is not cached, and stays expired.
+    pub async fn expire(&self, key: impl AsRef<[u8]>, ttl: Duration) -> Result<bool> {
+        let body = wire::encode_expire(key.as_ref(), ttl_ms(ttl));
+        let (status, body) = self.call(Op::Expire, body).await?;
+        bool::reply(status, body)
+    }
+
+    /// Take the TTL off `key`, keeping its value: whether `key` is cached.
+    pub async fn persist(&self, key: impl AsRef<[u8]>) -> Result<bool> {
+        let (status, body) = self.call(Op::Persist, Body::copy(key.as_ref())).await?;
+        bool::reply(status, body)
+    }
+
+    /// When `key` expires: `None` if it is not cached.
+    pub async fn ttl(&self, key: impl AsRef<[u8]>) -> Result<Option<Expiry>> {
+        let (status, body) = self.call(Op::Ttl, Body::copy(key.as_ref())).await?;
+        Option::<Expiry>::reply(status, body)
     }
 
     /// Send every item of `batch` in one request and answer each in order.
@@ -1061,6 +1089,34 @@ impl Batch {
         self.enc.getdel(key.as_ref());
         self.slot()
     }
+
+    /// Give `key` a TTL of `ttl`, as [`Client::expire`] does.
+    pub fn expire(&mut self, key: impl AsRef<[u8]>, ttl: Duration) -> Slot<bool> {
+        self.enc.expire(key.as_ref(), ttl_ms(ttl));
+        self.slot()
+    }
+
+    /// Take the TTL off `key`, as [`Client::persist`] does.
+    pub fn persist(&mut self, key: impl AsRef<[u8]>) -> Slot<bool> {
+        self.enc.persist(key.as_ref());
+        self.slot()
+    }
+
+    /// When `key` expires, as [`Client::ttl`] answers.
+    pub fn ttl(&mut self, key: impl AsRef<[u8]>) -> Slot<Option<Expiry>> {
+        self.enc.ttl(key.as_ref());
+        self.slot()
+    }
+}
+
+/// When a cached key expires, as [`Client::ttl`] answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Expiry {
+    /// It has no TTL.
+    Never,
+    /// In this long, as of the server's answer (whole milliseconds, at
+    /// least one).
+    In(Duration),
 }
 
 /// `value` serialised behind the prefix `prefix` writes (which names the
@@ -1215,8 +1271,8 @@ mod sealed {
 }
 
 /// What a [`Slot`] answers with: `Option<V>` for a get or a getdel, `()`
-/// for a set, `bool` for a del or an add. Implemented here for exactly
-/// those.
+/// for a set, `bool` for a del, an add, an expire or a persist,
+/// `Option<Expiry>` for a ttl. Implemented here for exactly those.
 pub trait Reply: sealed::Sealed + Sized {
     #[doc(hidden)]
     fn reply(status: Status, body: Bytes) -> Result<Self>;
@@ -1241,6 +1297,20 @@ impl<V: DeserializeOwned> Reply for Option<V> {
     }
 }
 
+impl sealed::Sealed for Option<Expiry> {}
+impl Reply for Option<Expiry> {
+    fn reply(status: Status, body: Bytes) -> Result<Self> {
+        match status {
+            Status::Ok => Ok(Some(match wire::ttl_ms(&body)? {
+                0 => Expiry::Never,
+                ms => Expiry::In(Duration::from_millis(ms)),
+            })),
+            Status::NotFound => Ok(None),
+            other => Err(refused(other, body)),
+        }
+    }
+}
+
 impl sealed::Sealed for () {}
 impl Reply for () {
     fn reply(status: Status, body: Bytes) -> Result<Self> {
@@ -1253,8 +1323,8 @@ impl Reply for () {
 
 impl sealed::Sealed for bool {}
 impl Reply for bool {
-    /// `false` for a del that found nothing, a lease set whose lease is
-    /// gone, and an add of a key that is cached.
+    /// `false` for a del, an expire or a persist that found nothing, a
+    /// lease set whose lease is gone, and an add of a key that is cached.
     fn reply(status: Status, body: Bytes) -> Result<Self> {
         match status {
             Status::Ok => Ok(true),

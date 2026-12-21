@@ -6,7 +6,7 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
 use std::time::Duration;
 
-use oxicache_client::{Batch, Client, Cluster, Error, Failover, ServerName, Tls};
+use oxicache_client::{Batch, Client, Cluster, Error, Expiry, Failover, ServerName, Tls};
 use oxicache_server::{Cache, Options, Running, Server};
 use oxicache_wire::{KEEPALIVE, Status};
 
@@ -874,4 +874,34 @@ async fn add_goes_to_the_key_owner() {
             .unwrap()
     );
     assert!(!c.set("single", 2u8).if_absent().await.unwrap());
+}
+
+/// EXPIRE, PERSIST and TTL go to the key's owner, alone and in a batch.
+#[tokio::test]
+async fn ttl_ops_go_to_the_key_owner() {
+    let (_servers, addrs) = servers(3);
+    let c = cluster(&addrs, Duration::from_secs(30)).await;
+    let hour = Duration::from_secs(3600);
+    let keys: Vec<String> = (0..60).map(|i| format!("ttl:{i}")).collect();
+    for k in &keys {
+        c.set(k, 1u8).await.unwrap();
+    }
+    let mut b = Batch::new();
+    let slots: Vec<_> = keys.iter().map(|k| b.expire(k, hour)).collect();
+    let out = c.batch(b).await.unwrap();
+    assert!(slots.iter().all(|s| out.get(*s).unwrap()));
+    for k in &keys {
+        let owner = Client::connect(c.owner(k), "t").await.unwrap();
+        assert!(
+            matches!(owner.ttl(k).await.unwrap(), Some(Expiry::In(_))),
+            "{k}"
+        );
+        assert!(c.persist(k).await.unwrap(), "{k}");
+        assert_eq!(owner.ttl(k).await.unwrap(), Some(Expiry::Never), "{k}");
+        assert!(c.expire(k, hour).await.unwrap(), "{k}");
+        assert!(
+            matches!(c.ttl(k).await.unwrap(), Some(Expiry::In(_))),
+            "{k}"
+        );
+    }
 }

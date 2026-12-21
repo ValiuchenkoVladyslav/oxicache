@@ -1,6 +1,7 @@
 /**
  * The typed API over a {@link Transport}: one key per call, or a
- * {@link Client.batch} of any number of GET/SET/ADD/DEL/GETDEL requests answered in
+ * {@link Client.batch} of any number of GET/SET/ADD/DEL/GETDEL/EXPIRE/PERSIST/TTL
+ * requests answered in
  * one exchange. Values are MessagePack ({@link encodeValue}); keys are
  * strings (UTF-8) or bytes.
  */
@@ -17,16 +18,20 @@ import {
   DecodeError,
   decodeLeaseToken,
   decodeRetryMs,
+  decodeTtlMs,
   earlyMs,
   encodeAddFrame,
   encodeBatchFrame,
   encodeDelFrame,
+  encodeExpireFrame,
   encodeGetDelFrame,
   encodeGetFrame,
   encodeLeaseGetFrame,
   encodeLeaseSetFrame,
+  encodePersistFrame,
   encodePingFrame,
   encodeSetFrame,
+  encodeTtlFrame,
   leaseMs,
   Op,
   Reader,
@@ -150,6 +155,26 @@ export interface DelOp {
   readonly key: Bin;
 }
 
+/** An EXPIRE in a batch. */
+export interface ExpireOp {
+  readonly op: Op.Expire;
+  readonly key: Bin;
+  /** Whole milliseconds to live as sent, at least 1. */
+  readonly ttl: number;
+}
+
+/** A PERSIST in a batch. */
+export interface PersistOp {
+  readonly op: Op.Persist;
+  readonly key: Bin;
+}
+
+/** A TTL in a batch. */
+export interface TtlOp {
+  readonly op: Op.Ttl;
+  readonly key: Bin;
+}
+
 /** A GETDEL in a batch, as the transport sees it. */
 export interface AnyGetDelOp {
   readonly op: Op.GetDel;
@@ -166,12 +191,14 @@ export interface GetDelOp<T = Value> extends AnyGetDelOp {
  * Any op a batch takes. `AnyGetOp`, not `GetOp<unknown>`, so the element type
  * does not steer `op.get`'s inference away from its default.
  */
-export type BatchOp = AnyGetOp | SetOp | AddOp | DelOp | AnyGetDelOp;
+export type BatchOp =
+  AnyGetOp | SetOp | AddOp | DelOp | AnyGetDelOp | ExpireOp | PersistOp | TtlOp;
 
 /**
  * What one batch op resolves to: get → value or null, set → undefined,
- * add → whether it stored, del → whether the key existed, getdel → the
- * removed value or null.
+ * add → whether it stored, del, expire and persist → whether the key
+ * existed, getdel → the removed value or null, ttl → milliseconds left,
+ * `Infinity` for no expiry, or null.
  */
 export type BatchResult<O> =
   O extends GetOp<infer T>
@@ -184,7 +211,11 @@ export type BatchResult<O> =
           ? boolean
           : O extends GetDelOp<infer T>
             ? T | null
-            : never;
+            : O extends ExpireOp | PersistOp
+              ? boolean
+              : O extends TtlOp
+                ? number | null
+                : never;
 
 /** The results of a batch, positionally typed after its ops. */
 export type BatchResults<O extends readonly BatchOp[]> = {
@@ -238,7 +269,32 @@ export const op = {
   getdel<T = Value>(key: Bin): GetDelOp<T> {
     return { op: Op.GetDel, key };
   },
+  /** `ttl` as in {@link Client.expire}. */
+  expire(key: Bin, ttl: number): ExpireOp {
+    return { op: Op.Expire, key, ttl: expireMs(ttl) };
+  },
+  persist(key: Bin): PersistOp {
+    return { op: Op.Persist, key };
+  },
+  ttl(key: Bin): TtlOp {
+    return { op: Op.Ttl, key };
+  },
 } as const;
+
+/** An EXPIRE's TTL as the wire carries it: as {@link ttlMs}, but required. */
+function expireMs(ttl: number): number {
+  // An untyped caller may leave it out, which must not read as "no expiry".
+  if (!(ttl >= 0)) {
+    throw new RangeError(`ttl must be a number of milliseconds, got ${ttl}`);
+  }
+  return ttlMs(ttl);
+}
+
+/** A TTL answer's body as {@link Client.ttl} answers it. */
+function ttlLeft(body: Uint8Array): number {
+  const ms = decodeTtlMs(body);
+  return ms === 0 ? Number.POSITIVE_INFINITY : ms;
+}
 
 const utf8 = new TextDecoder();
 
@@ -387,6 +443,36 @@ export class Client {
   }
 
   /**
+   * Give `key` a TTL of `ttl` milliseconds from now (rounded up, at least 1),
+   * keeping its value; whether `key` is cached. memcached's `touch`: only the
+   * expiry changes, not the value, an `early` window it was set with, or a
+   * lease out on it. An entry whose TTL has run out is missing, and stays
+   * so. A negative or non-finite `ttl` throws a `RangeError`. Not re-sent if
+   * the connection is lost after it was written.
+   */
+  async expire(key: Bin, ttl: number): Promise<boolean> {
+    const r = await this.transport.request(
+      encodeExpireFrame(key, expireMs(ttl)),
+    );
+    return r.status === Status.Ok;
+  }
+
+  /** Take the TTL off `key`, keeping its value; whether `key` is cached. */
+  async persist(key: Bin): Promise<boolean> {
+    const r = await this.transport.request(encodePersistFrame(key));
+    return r.status === Status.Ok;
+  }
+
+  /**
+   * The milliseconds `key` has left: `Infinity` if it has no TTL, `null` if
+   * it is not cached.
+   */
+  async ttl(key: Bin): Promise<number | null> {
+    const r = await this.transport.request(encodeTtlFrame(key));
+    return r.status === Status.NotFound ? null : ttlLeft(r.body);
+  }
+
+  /**
    * Remove `key` and return the value it held, or `null` if there was none.
    * The read and the removal are one step on the server, so of several
    * callers racing for a key exactly one gets its value. `T` is not checked
@@ -459,6 +545,10 @@ function result(
       return undefined;
     case Op.Add:
     case Op.Del:
+    case Op.Expire:
+    case Op.Persist:
       return status === Status.Ok;
+    case Op.Ttl:
+      return status === Status.NotFound ? null : ttlLeft(body);
   }
 }

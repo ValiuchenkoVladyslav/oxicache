@@ -81,6 +81,28 @@ async fn get_set_del() {
     assert_eq!(text(&out).0, "lock: exists\nnew: stored\n");
     let out = cli(&["--addr", &addr, "get", "lock"], &env).await;
     assert_eq!(text(&out).0, "lock: me\n");
+    let out = cli(&["--addr", &addr, "ttl", "lock", "zz"], &env).await;
+    assert!(out.status.success(), "{}", text(&out).1);
+    assert_eq!(text(&out).0, "lock: no expiry\nzz: (nil)\n");
+    let out = cli(&["--addr", &addr, "expire", "1h", "lock"], &env).await;
+    assert!(out.status.success(), "{}", text(&out).1);
+    assert_eq!(text(&out).0, "lock: updated\n");
+    let out = cli(&["--addr", &addr, "ttl", "lock"], &env).await;
+    let (stdout, _) = text(&out);
+    let ms: u64 = stdout
+        .strip_prefix("lock: ")
+        .and_then(|s| s.strip_suffix("ms\n"))
+        .unwrap_or_else(|| panic!("{stdout}"))
+        .parse()
+        .unwrap();
+    assert!((3_500_000..=3_600_000).contains(&ms), "{ms}");
+    let out = cli(&["--addr", &addr, "persist", "lock", "zz"], &env).await;
+    assert!(out.status.success(), "{}", text(&out).1);
+    assert_eq!(text(&out).0, "lock: persisted\nzz: (nil)\n");
+    let out = cli(&["--addr", &addr, "expire", "30s", "lock", "zz"], &env).await;
+    assert_eq!(text(&out).0, "lock: updated\nzz: (nil)\n");
+    let out = cli(&["--addr", &addr, "expire", "0", "lock"], &env).await;
+    assert!(!out.status.success(), "a TTL of zero is refused");
 }
 
 #[tokio::test(flavor = "multi_thread")]

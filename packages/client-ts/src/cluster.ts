@@ -29,6 +29,7 @@ import {
 
 /** Bytes in the `u32` length that a SET body puts its key behind. */
 const U32 = 4;
+const U64 = 8;
 
 /**
  * What a cluster does with a server it cannot reach, like memcached's host
@@ -249,11 +250,13 @@ class Member {
  * The key a request body is routed by: GET, DEL and GETDEL carry it alone, a SET puts
  * it behind its `u32` length, a SETEX puts that behind its `u64` TTL, a SETXF
  * behind a TTL and a `u32` window, as does an ADD; a LEASEGET puts it behind its `u32` lease,
- * a LEASESET behind a token, a TTL, a window and its length. Not via
+ * a LEASESET behind a token, a TTL, a window and its length; an EXPIRE behind
+ * its `u64` TTL, and PERSIST and TTL carry it alone. Not via
  * `Reader`, so routing allocates nothing.
  */
 function keyOf(op: number, body: Uint8Array): Uint8Array {
   if (op === Op.LeaseGet) return body.subarray(leasePrefix(op));
+  if (op === Op.Expire) return body.subarray(U64);
   if (
     op !== Op.Set &&
     op !== Op.SetEx &&

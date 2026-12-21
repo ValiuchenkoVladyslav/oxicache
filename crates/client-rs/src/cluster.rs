@@ -20,7 +20,7 @@ use tokio::time::Instant;
 
 use crate::cmd::{Decode, Pending, Via};
 use crate::ring::{Ring, canonical};
-use crate::{Addr, Batch, Body, Client, Error, Get, Outcome, Result, Set, Tls};
+use crate::{Addr, Batch, Body, Client, Error, Expiry, Get, Outcome, Result, Set, Tls};
 
 /// What a cluster does with a server it cannot reach, as memcached
 /// clients that eject hosts do: after `failures` connection failures in a
@@ -237,7 +237,7 @@ impl Inner {
 }
 
 /// A set of servers with the keyspace spread over them: `get`, `set`,
-/// `del`, `getdel` and `batch` as on a [`Client`], each key going to the server the
+/// `del`, `getdel`, `expire`, `persist`, `ttl` and `batch` as on a [`Client`], each key going to the server the
 /// ring gives it.
 ///
 /// Cheap to clone, shared by any number of tasks, one pipelined connection
@@ -505,6 +505,24 @@ impl Cluster {
     pub async fn getdel<V: DeserializeOwned>(&self, key: impl AsRef<[u8]>) -> Result<Option<V>> {
         let key = key.as_ref();
         self.routed(key, async |c| c.getdel(key).await).await
+    }
+
+    /// Give `key` a TTL of `ttl`, as [`Client::expire`] does.
+    pub async fn expire(&self, key: impl AsRef<[u8]>, ttl: Duration) -> Result<bool> {
+        let key = key.as_ref();
+        self.routed(key, async |c| c.expire(key, ttl).await).await
+    }
+
+    /// Take the TTL off `key`, as [`Client::persist`] does.
+    pub async fn persist(&self, key: impl AsRef<[u8]>) -> Result<bool> {
+        let key = key.as_ref();
+        self.routed(key, async |c| c.persist(key).await).await
+    }
+
+    /// When `key` expires, as [`Client::ttl`] answers.
+    pub async fn ttl(&self, key: impl AsRef<[u8]>) -> Result<Option<Expiry>> {
+        let key = key.as_ref();
+        self.routed(key, async |c| c.ttl(key).await).await
     }
 
     /// Round-trip an empty request to every server, dropped ones included:

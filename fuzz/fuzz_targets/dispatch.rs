@@ -1,7 +1,8 @@
 //! A request stream served by the TCP front end's `dispatch` against a
 //! cache small enough to evict: every request gets exactly one well-formed
 //! response, a GET or GETDEL answers with the value last written or not
-//! at all, and an ADD refuses only a key that may be cached.
+//! at all, an ADD refuses only a key that may be cached, and EXPIRE, PERSIST
+//! and TTL find only such a key and change no value.
 #![no_main]
 
 use std::collections::HashMap;
@@ -14,7 +15,7 @@ use oxicache_server::tcp::dispatch;
 use oxicache_wire::io::{FrameWriter, split_frame};
 use oxicache_wire::{
     HEADER_LEN, Op, Status, any_set_body, frames, lease_get_body, lease_set_body, lease_token,
-    retry_ms, set_xf_body,
+    expire_body, retry_ms, set_xf_body, ttl_ms,
 };
 
 /// What a key may read as: a known value, known absent, or either of
@@ -120,6 +121,31 @@ fuzz_target!(|data: &[u8]| {
                 }
                 Err(_) => assert_eq!(status, Status::BadRequest),
             },
+            Some(Op::Expire | Op::Persist | Op::Ttl) => {
+                let key = if op == Op::Expire as u8 {
+                    match expire_body(body) {
+                        Ok((_, k)) => k,
+                        Err(_) => {
+                            assert_eq!(status, Status::BadRequest);
+                            continue;
+                        }
+                    }
+                } else {
+                    body
+                };
+                let known = model.get(key).cloned().unwrap_or(Known::Absent);
+                match (status, known) {
+                    (Status::NotFound, _) => assert!(reply.is_empty()),
+                    (Status::Ok, Known::Absent) => {
+                        panic!("{op} answered Ok for a key known absent")
+                    }
+                    (Status::Ok, _) if op == Op::Ttl as u8 => {
+                        ttl_ms(reply).expect("a TTL answer is a u64");
+                    }
+                    (Status::Ok, _) => assert!(reply.is_empty()),
+                    (s, _) => panic!("{op} answered {s:?}"),
+                }
+            }
             Some(Op::Batch) => match frames(body) {
                 Ok(items) => {
                     assert_eq!(status, Status::Ok);
