@@ -7,7 +7,7 @@
 //! the traces that read a key back right after writing it need.
 //!
 //! `twitter`, `meta` and `wiki` replay a production trace from stdin
-//! instead (see [`trace`] and [`format`]); `trace` is `twitter`.
+//! instead (see [`trace`] and [`format`]).
 
 mod format;
 mod trace;
@@ -378,7 +378,7 @@ async fn main() {
         }
         _ => panic!("backend"),
     };
-    if a[3] == "trace" || format::Format::NAMES.contains(&a[3].as_str()) {
+    if format::Format::NAMES.contains(&a[3].as_str()) {
         return trace::replay(be, &a[1], &a[3], n, warm).await;
     }
     let ids = if a[3] == "fill" {

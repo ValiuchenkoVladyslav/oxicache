@@ -98,8 +98,8 @@ pub struct MetaCols {
 impl Format {
     pub const NAMES: [&str; 3] = ["twitter", "meta", "wiki"];
 
-    /// The format called `name` (`trace` is `twitter`); for the formats with
-    /// a header, `first` is that header. `Err` says what is wrong.
+    /// The format called `name`; for the formats with a header, `first` is
+    /// that header. `Err` says what is wrong.
     pub fn open(name: &str, first: &str) -> Result<Self, String> {
         let col = |sep: char, want: &str| {
             first
@@ -109,7 +109,7 @@ impl Format {
                 .ok_or_else(|| format!("{name}: no column `{want}` in the header `{first}`"))
         };
         Ok(match name {
-            "twitter" | "trace" => Format::Twitter,
+            "twitter" => Format::Twitter,
             "meta" => Format::Meta(MetaCols {
                 key: col(',', "key")?,
                 op: col(',', "op")?,
