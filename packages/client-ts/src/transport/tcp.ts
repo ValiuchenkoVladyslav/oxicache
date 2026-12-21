@@ -261,7 +261,7 @@ class Link {
       for (let f = this.reader.next(); f !== null; f = this.reader.next()) {
         const status = f.tag;
         // Statuses are dense from Ok: anything past the last is unknown.
-        if (status > Status.NotFound)
+        if (status > Status.Retry)
           throw new DecodeError(`invalid status byte ${status}`);
         const p = this.takePending();
         if (p === undefined)

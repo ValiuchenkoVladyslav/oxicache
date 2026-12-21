@@ -19,7 +19,7 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use crate::ring::Ring;
-use crate::{Batch, Client, Error, Outcome, Result, Tls};
+use crate::{Batch, Client, Error, Lease, LeaseToken, Outcome, Result, Tls};
 
 /// What a cluster does with a server it cannot reach, as memcached
 /// clients that eject hosts do: after `failures` connection failures in a
@@ -474,6 +474,100 @@ impl Cluster {
         self.routed(key, async |c| c.getdel(key).await).await
     }
 
+    /// GET with a lease on a miss, on the server that owns `key`; see
+    /// [`Client::lease_get`].
+    pub async fn lease_get<V: DeserializeOwned>(
+        &self,
+        key: impl AsRef<[u8]>,
+        lease: Duration,
+    ) -> Result<Lease<V>> {
+        let key = key.as_ref();
+        self.routed(key, async |c| c.lease_get(key, lease).await)
+            .await
+    }
+
+    /// Store a refill with its lease's token; see [`Client::lease_set`].
+    pub async fn lease_set<V: Serialize>(
+        &self,
+        key: impl AsRef<[u8]>,
+        token: LeaseToken,
+        value: V,
+    ) -> Result<bool> {
+        let key = key.as_ref();
+        self.routed(key, async |c| c.lease_set(key, token, value).await)
+            .await
+    }
+
+    /// [`lease_set`](Self::lease_set) for `ttl`; see [`Client::lease_set_ex`].
+    pub async fn lease_set_ex<V: Serialize>(
+        &self,
+        key: impl AsRef<[u8]>,
+        token: LeaseToken,
+        value: V,
+        ttl: Duration,
+    ) -> Result<bool> {
+        let key = key.as_ref();
+        self.routed(key, async |c| c.lease_set_ex(key, token, value, ttl).await)
+            .await
+    }
+
+    /// [`lease_set`](Self::lease_set) for `ttl` with early refresh over
+    /// `early`; see [`Client::lease_set_ex_early`].
+    pub async fn lease_set_ex_early<V: Serialize>(
+        &self,
+        key: impl AsRef<[u8]>,
+        token: LeaseToken,
+        value: V,
+        ttl: Duration,
+        early: Duration,
+    ) -> Result<bool> {
+        let key = key.as_ref();
+        self.routed(key, async |c| {
+            c.lease_set_ex_early(key, token, value, ttl, early).await
+        })
+        .await
+    }
+
+    /// The value under `key`, or else the one `compute` makes, with a lease
+    /// so that one caller computes it; see [`Client::get_or_compute`].
+    pub async fn get_or_compute<V, E, F, Fut>(
+        &self,
+        key: impl AsRef<[u8]>,
+        lease: Duration,
+        ttl: Option<Duration>,
+        compute: F,
+    ) -> std::result::Result<V, E>
+    where
+        V: Serialize + DeserializeOwned,
+        E: From<Error>,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = std::result::Result<V, E>>,
+    {
+        let key = key.as_ref();
+        loop {
+            match self.lease_get(key, lease).await? {
+                Lease::Hit(v) => return Ok(v),
+                Lease::Wait(d) => tokio::time::sleep(d).await,
+                Lease::Won(token) => {
+                    let v = compute().await?;
+                    match ttl {
+                        Some(ttl) => self.lease_set_ex(key, token, &v, ttl).await?,
+                        None => self.lease_set(key, token, &v).await?,
+                    };
+                    return Ok(v);
+                }
+                Lease::Miss => {
+                    let v = compute().await?;
+                    match ttl {
+                        Some(ttl) => self.set_ex(key, &v, ttl).await?,
+                        None => self.set(key, &v).await?,
+                    }
+                    return Ok(v);
+                }
+            }
+        }
+    }
+
     /// Round-trip an empty request to every server, dropped ones included:
     /// the way to find out a server is back before its retry is due. Waits
     /// for every server; the first failure to come back is the error.
@@ -517,13 +611,9 @@ impl Cluster {
             let mut route: Vec<u32> = Vec::with_capacity(n);
             let mut split = false;
             for (op, item) in wire::frames(&body)? {
-                let key = match Op::from_u8(op) {
-                    Some(Op::Set | Op::SetEx | Op::SetXf) => wire::any_set_body(op, item)?.0,
-                    // GET, DEL and GETDEL carry the key alone; a `Batch` builds no
-                    // other item, and anything else routes by its whole body
-                    // so that the server it lands on answers it.
-                    _ => item,
-                };
+                // An item that does not parse routes by its whole body, so
+                // that the server it lands on refuses it.
+                let key = wire::key_of(op, item);
                 let at = inner.index(key, &now) as u32;
                 split |= route.first().is_some_and(|&first| first != at);
                 route.push(at);

@@ -113,6 +113,47 @@ describe("tcp transport e2e", () => {
     await server.stop();
   });
 
+  test("a miss is leased to one caller; a delete voids the refill", async () => {
+    const c = await Client.connect(tcp({ port: server.port, token: "any" }));
+    const won = await c.leaseGet<number>("lease:k", 10_000);
+    if (won.kind !== "won") throw new Error(`expected won, got ${won.kind}`);
+    expect(won.token).toBeGreaterThan(0n);
+    expect((await c.leaseGet("lease:k", 10_000)).kind).toBe("wait");
+    expect(await c.leaseSet("lease:k", won.token, 7, 60_000)).toBe(true);
+    expect(await c.leaseGet<number>("lease:k", 10_000)).toEqual({
+      kind: "hit",
+      value: 7,
+    });
+    expect(await c.leaseSet("lease:k", won.token, 8)).toBe(false);
+
+    const again = await c.leaseGet("lease:j", 10_000);
+    if (again.kind !== "won")
+      throw new Error(`expected won, got ${again.kind}`);
+    expect(await c.del("lease:j")).toBe(false);
+    expect(await c.leaseSet("lease:j", again.token, 1)).toBe(false);
+    expect(await c.get("lease:j")).toBeNull();
+    c.close();
+  });
+
+  test("getOrCompute computes once for many callers", async () => {
+    const c = await Client.connect(tcp({ port: server.port, token: "any" }));
+    let computed = 0;
+    const compute = async () => {
+      computed++;
+      await Bun.sleep(50);
+      return "value";
+    };
+    const all = await Promise.all(
+      Array.from({ length: 32 }, () =>
+        c.getOrCompute("lease:hot", compute, { lease: 5_000, ttl: 60_000 }),
+      ),
+    );
+    expect(all.every((v) => v === "value")).toBe(true);
+    expect(computed).toBe(1);
+    expect(await c.get("lease:hot")).toBe("value");
+    c.close();
+  });
+
   test("single key in, single value out", async () => {
     const c = await Client.connect(tcp({ port: server.port, token: "any" }));
     expect(await c.get("a")).toBeNull();

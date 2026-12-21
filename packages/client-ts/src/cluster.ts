@@ -17,6 +17,7 @@ import {
   encodePingFrame,
   encodeReplies,
   HEADER_LEN,
+  leasePrefix,
   loadU32,
   Op,
   Reader,
@@ -162,12 +163,15 @@ class Member {
 /**
  * The key a request body is routed by: GET, DEL and GETDEL carry it alone, a SET puts
  * it behind its `u32` length, a SETEX puts that behind its `u64` TTL, a SETXF
- * behind a TTL and a `u32` window. Not via `Reader`, so routing allocates
- * nothing.
+ * behind a TTL and a `u32` window; a LEASEGET puts it behind its `u32` lease,
+ * a LEASESET behind a token, a TTL, a window and its length. Not via
+ * `Reader`, so routing allocates nothing.
  */
 function keyOf(op: number, body: Uint8Array): Uint8Array {
-  if (op !== Op.Set && op !== Op.SetEx && op !== Op.SetXf) return body;
-  const s = setPrefix(op);
+  if (op === Op.LeaseGet) return body.subarray(leasePrefix(op));
+  if (op !== Op.Set && op !== Op.SetEx && op !== Op.SetXf && op !== Op.LeaseSet)
+    return body;
+  const s = op === Op.LeaseSet ? leasePrefix(op) : setPrefix(op);
   const len = loadU32(body, s);
   return body.subarray(s + U32, s + U32 + len);
 }

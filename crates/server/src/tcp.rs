@@ -26,7 +26,9 @@ use tracing::{debug, info, warn};
 use crate::error::{Error, Result};
 use crate::metrics::Metrics;
 use crate::worker::{FrontId, NewConn, Next, Session, Waker, Warm, Workers};
-use oxicache_core::{Cache, Entry, EntryRef, Taken, TooLarge, Ttl, Vacant, Verdict, WRITE_RUN};
+use oxicache_core::{
+    Cache, Entry, EntryRef, Leased, Taken, TooLarge, Ttl, Vacant, Verdict, WRITE_RUN, epoch,
+};
 
 /// Largest request body accepted from an authenticated peer.
 pub const MAX_FRAME: usize = wire::MAX_FRAME;
@@ -1059,6 +1061,15 @@ pub fn dispatch(
             0,
         ),
         Some(Op::GetDel) => getdel(body, cache, out, guard),
+        Some(Op::LeaseGet | Op::LeaseSet) => lease(
+            op,
+            body,
+            cache,
+            metrics,
+            out,
+            guard,
+            HEADER_LEN + MAX_RESPONSE,
+        ),
         Some(Op::Batch) => batch(body, cache, metrics, out),
         // AUTH here means already authenticated: a no-op. PING is the
         // client's heartbeat; its body is ignored rather than validated, so
@@ -1077,6 +1088,60 @@ pub fn dispatch(
 #[inline(never)]
 fn getdel(key: &[u8], cache: &Cache, out: &mut FrameWriter, guard: &Guard) {
     taken(cache.getdel_in(key, guard), out)
+}
+
+/// Serve one LEASEGET or LEASESET, its answer kept within `room` bytes
+/// (header included): a value that does not fit is `TooLarge`, a refusal's
+/// message is left out where it does not fit. Out of line, as [`getdel`]
+/// is.
+#[inline(never)]
+fn lease(
+    op: u8,
+    body: &[u8],
+    cache: &Cache,
+    metrics: &Metrics,
+    out: &mut FrameWriter,
+    guard: &Guard,
+    room: usize,
+) {
+    if op == Op::LeaseGet as u8 {
+        let (ms, key) = match wire::lease_get_body(body) {
+            Ok(b) => b,
+            Err(e) => return refuse(out, Status::BadRequest, room, || e.to_string()),
+        };
+        match cache.lease_get_in(key, u64::from(ms), guard) {
+            Leased::Hit(e) if HEADER_LEN + e.value().len() <= room => value(&e, out),
+            Leased::Hit(e) => {
+                let l = e.value().len();
+                refuse(out, Status::TooLarge, room, || {
+                    format!("response of {l} bytes exceeds the limit")
+                })
+            }
+            Leased::Won(token) => {
+                out.header(Status::Lease as u8, 8);
+                out.put_slice(&token.to_le_bytes());
+            }
+            Leased::Wait(ms) => {
+                out.header(Status::Retry as u8, 4);
+                out.put_slice(&ms.to_le_bytes());
+            }
+            Leased::Miss => out.header(Status::NotFound as u8, 0),
+        }
+        return;
+    }
+    let l = match wire::lease_set_body(body) {
+        Ok(b) => b,
+        Err(e) => return refuse(out, Status::BadRequest, room, || e.to_string()),
+    };
+    let ttl = Ttl::with_early(l.ttl_ms, u64::from(l.early_ms));
+    match cache.lease_set(l.token, l.key, l.value, ttl) {
+        Ok(true) => out.header(Status::Ok as u8, 0),
+        Ok(false) => out.header(Status::NotFound as u8, 0),
+        Err(e) => {
+            metrics.set_too_large.fetch_add(1, Ordering::Relaxed);
+            refuse(out, Status::TooLarge, room, || e.to_string())
+        }
+    }
 }
 
 /// Serve a run of GETDELs through [`Cache::getdel_many`] (see [`getdel`]).
@@ -1266,22 +1331,28 @@ unsafe fn release_entry(p: *const ()) {
     drop(unsafe { Entry::from_raw(p.cast()) });
 }
 
-/// The [`batch`] items that are not GET, SET or DEL: runs of GETDELs, and
-/// refusals of what a batch does not take. Out of line, so that `batch`'s
+/// The [`batch`] items that are not GET, SET or DEL: runs of GETDELs,
+/// LEASEGETs and LEASESETs one by one, and refusals of what a batch does
+/// not take. Out of line, so that `batch`'s
 /// loop compiles as it did before GETDEL, register for register.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn batch_other<'a>(
     op: u8,
     first: &'a [u8],
     items: &mut std::iter::Peekable<wire::Frames<'a>>,
     keys: &mut Vec<&'a [u8]>,
     cache: &Cache,
+    metrics: &Metrics,
     out: &mut FrameWriter,
     mark: Mark,
 ) {
     if op == Op::GetDel as u8 {
         run(keys, op, first, items);
         getdel_batched(keys, items.len(), cache, out, mark);
+    } else if op == Op::LeaseGet as u8 || op == Op::LeaseSet as u8 {
+        let room = room(out, mark, items.len());
+        lease(op, first, cache, metrics, out, &epoch::pin(), room);
     } else {
         let room = room(out, mark, items.len());
         refuse(out, Status::UnknownOp, room, || {
@@ -1383,7 +1454,7 @@ fn batch(body: &[u8], cache: &Cache, metrics: &Metrics, out: &mut FrameWriter) {
                     out.header(if found { Status::Ok } else { Status::NotFound } as u8, 0)
                 });
             }
-            _ => batch_other(op, b, &mut items, &mut keys, cache, out, mark),
+            _ => batch_other(op, b, &mut items, &mut keys, cache, metrics, out, mark),
         }
     }
     let total = out.since(mark);
@@ -1447,6 +1518,84 @@ mod tests {
 
     /// One nested frame per item, in order, each answered as the op would
     /// be on its own; a later item sees an earlier one's write.
+    #[test]
+    fn leases_over_dispatch_and_in_a_batch() {
+        let cache = Cache::for_tests(1 << 20, 1);
+        let lget = |k: &[u8]| {
+            call(
+                &cache,
+                Op::LeaseGet as u8,
+                wire::encode_lease_get(k, 10_000),
+            )
+        };
+        let lset = |k: &[u8], v: &[u8], t: u64| {
+            call(
+                &cache,
+                Op::LeaseSet as u8,
+                wire::encode_lease_set(k, v, t, 0, 0),
+            )
+        };
+        let (st, body) = lget(b"k");
+        assert_eq!(st, Status::Lease);
+        let token = wire::lease_token(&body).unwrap();
+        let (st, body) = lget(b"k");
+        assert_eq!(st, Status::Retry);
+        assert_eq!(wire::retry_ms(&body).unwrap(), 1);
+        assert_eq!(
+            lset(b"k", b"v", token ^ 1),
+            (Status::NotFound, Bytes::new())
+        );
+        assert_eq!(lset(b"k", b"v", token), (Status::Ok, Bytes::new()));
+        assert_eq!(lget(b"k"), (Status::Ok, Bytes::from_static(b"v")));
+        assert_eq!(lset(b"k", b"w", token), (Status::NotFound, Bytes::new()));
+        // A DEL between the lease and the refill turns the refill away.
+        let token = wire::lease_token(&lget(b"j").1).unwrap();
+        call(&cache, Op::Del as u8, Bytes::from_static(b"j"));
+        assert_eq!(lset(b"j", b"stale", token).0, Status::NotFound);
+        assert_eq!(
+            call(&cache, Op::Get as u8, Bytes::from_static(b"j")).0,
+            Status::NotFound
+        );
+        assert_eq!(
+            call(&cache, Op::LeaseGet as u8, Bytes::from_static(b"k")).0,
+            Status::BadRequest
+        );
+        assert_eq!(
+            call(&cache, Op::LeaseSet as u8, Bytes::from_static(b"k")).0,
+            Status::BadRequest
+        );
+
+        // In a batch: the items answer as they would alone, in order.
+        let mut b = wire::BatchEncoder::new();
+        b.push(Op::LeaseGet as u8, &wire::encode_lease_get(b"b", 1_000));
+        b.push(Op::LeaseGet as u8, &wire::encode_lease_get(b"b", 1_000));
+        b.push(Op::LeaseGet as u8, &wire::encode_lease_get(b"k", 1_000));
+        b.get(b"b");
+        let (st, body) = call(&cache, Op::Batch as u8, b.finish());
+        assert_eq!(st, Status::Ok);
+        let r = wire::decode_replies(body).unwrap();
+        assert_eq!(r[0].0, Status::Lease as u8);
+        assert_eq!(r[1].0, Status::Retry as u8);
+        assert_eq!(r[2], (Status::Ok as u8, Bytes::from_static(b"v")));
+        assert_eq!(r[3], (Status::NotFound as u8, Bytes::new()));
+        let token = wire::lease_token(&r[0].1).unwrap();
+        let mut b = wire::BatchEncoder::new();
+        b.push(
+            Op::LeaseSet as u8,
+            &wire::encode_lease_set(b"b", b"1", token, 0, 0),
+        );
+        b.push(
+            Op::LeaseSet as u8,
+            &wire::encode_lease_set(b"b", b"2", token, 0, 0),
+        );
+        b.get(b"b");
+        let (_, body) = call(&cache, Op::Batch as u8, b.finish());
+        let r = wire::decode_replies(body).unwrap();
+        assert_eq!(r[0], (Status::Ok as u8, Bytes::new()));
+        assert_eq!(r[1], (Status::NotFound as u8, Bytes::new()));
+        assert_eq!(r[2], (Status::Ok as u8, Bytes::from_static(b"1")));
+    }
+
     #[test]
     fn batch_answers_every_item_in_order() {
         let cache = Cache::for_tests(1 << 20, 1);

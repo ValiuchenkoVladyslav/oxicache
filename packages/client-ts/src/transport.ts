@@ -26,8 +26,13 @@ export class StatusError extends Error {
 /** Whether a status is an answer rather than a refusal. */
 export function isAnswer(
   status: number,
-): status is Status.Ok | Status.NotFound {
-  return status === Status.Ok || status === Status.NotFound;
+): status is Status.Ok | Status.NotFound | Status.Lease | Status.Retry {
+  return (
+    status === Status.Ok ||
+    status === Status.NotFound ||
+    status === Status.Lease ||
+    status === Status.Retry
+  );
 }
 
 /** The transport is closed (or was closed before a reply arrived). */
@@ -47,8 +52,8 @@ export class ClosedError extends Error {
 export interface Transport {
   /**
    * Send one complete request frame (`u8 op, u32 len, body`) and resolve
-   * with the response: its status (`Ok` or `NotFound`, the two answers)
-   * and body. A refusal rejects with `StatusError`, a dead transport with
+   * with the response: its status (`Ok` or `NotFound`, or for a LEASEGET
+   * also `Lease` or `Retry`: the answers) and body. A refusal rejects with `StatusError`, a dead transport with
    * `ClosedError`.
    */
   request(frame: Uint8Array): Promise<Reply>;

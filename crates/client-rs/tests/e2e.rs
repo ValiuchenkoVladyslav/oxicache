@@ -920,3 +920,72 @@ async fn a_dropped_call_does_not_shift_later_answers() {
         assert_eq!(c.get::<u64>(b"b").await.unwrap(), Some(2));
     }
 }
+
+#[tokio::test]
+async fn leases_hand_a_miss_to_one_caller() {
+    use oxicache_client::Lease;
+    let (_server, client) = start().await;
+    let lease = Duration::from_secs(10);
+    let Lease::Won(token) = client.lease_get::<u32>("k", lease).await.unwrap() else {
+        panic!("first miss wins the lease")
+    };
+    assert!(matches!(
+        client.lease_get::<u32>("k", lease).await.unwrap(),
+        Lease::Wait(_)
+    ));
+    assert!(
+        client
+            .lease_set_ex("k", token, 7u32, Duration::from_secs(60))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        client.lease_get::<u32>("k", lease).await.unwrap(),
+        Lease::Hit(7)
+    );
+    assert!(
+        !client.lease_set("k", token, 8u32).await.unwrap(),
+        "used up"
+    );
+
+    // A delete while the value is being computed turns the refill away.
+    let Lease::Won(token) = client.lease_get::<u32>("j", lease).await.unwrap() else {
+        panic!()
+    };
+    assert!(!client.del("j").await.unwrap());
+    assert!(!client.lease_set("j", token, 1u32).await.unwrap());
+    assert_eq!(client.get::<u32>("j").await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn get_or_compute_computes_once_for_many_callers() {
+    let (_server, client) = start().await;
+    let computed = Arc::new(AtomicUsize::new(0));
+    let mut tasks = tokio::task::JoinSet::new();
+    for _ in 0..32 {
+        let (client, computed) = (client.clone(), computed.clone());
+        tasks.spawn(async move {
+            client
+                .get_or_compute(
+                    "hot",
+                    Duration::from_secs(5),
+                    Some(Duration::from_secs(60)),
+                    || async {
+                        computed.fetch_add(1, Ordering::Relaxed);
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        Ok::<_, Error>(String::from("value"))
+                    },
+                )
+                .await
+                .unwrap()
+        });
+    }
+    while let Some(v) = tasks.join_next().await {
+        assert_eq!(v.unwrap(), "value");
+    }
+    assert_eq!(computed.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        client.get::<String>("hot").await.unwrap().as_deref(),
+        Some("value")
+    );
+}

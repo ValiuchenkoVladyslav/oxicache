@@ -173,6 +173,23 @@ describe("routing", () => {
     expect(t.nodeFor(key)).toBe(t.nodeFor("user:7"));
   });
 
+  test("lease requests go to the key's owner", async () => {
+    const { fakes: servers, nodes } = fakes(3);
+    const t = await cluster({ nodes });
+    const c = await Client.connect(t);
+    for (let i = 0; i < 30; i++) {
+      const key = `lease:${i}`;
+      counted(servers);
+      // biome-ignore lint/performance/noAwaitInLoops: one key at a time, to see where each goes
+      await c.leaseGet(key, 1000);
+      await c.leaseSet(key, 1n, i, 1000, 10);
+      const owner = nodes.findIndex((n) => n.name === t.nodeFor(key));
+      expect(servers.map((s) => s.seen)).toEqual(
+        servers.map((_, j) => (j === owner ? 2 : 0)),
+      );
+    }
+  });
+
   test("AUTH is not a cluster request", async () => {
     const { nodes } = fakes(2);
     const t = await cluster({ nodes });
@@ -425,19 +442,24 @@ describe("batches", () => {
         (k) => t.nodeFor(k) === "10.0.0.0:4433",
       ),
     );
-    must(servers[0]).fail = new ClosedError();
-    expect(c.get(key)).rejects.toBeInstanceOf(ClosedError);
-    await Bun.sleep(0);
-    must(servers[0]).fail = null;
-    expect(t.live()).toEqual(["10.0.0.1:4433"]);
-    counted(servers);
-    // The clock ticks a millisecond per reading, starting one short of the
-    // retry deadline: read per item, the deadline would pass between the
-    // SET and the GET and send them to different servers.
+    // The clock stands still while the server is dropped, so its retry
+    // deadline is exactly 1000 ms after `start`, however slow the runner.
     const realNow = Date.now;
-    let now = realNow() + 999;
-    Date.now = () => now++;
+    const start = realNow();
+    let now = start;
+    Date.now = () => now;
     try {
+      must(servers[0]).fail = new ClosedError();
+      expect(c.get(key)).rejects.toBeInstanceOf(ClosedError);
+      await Bun.sleep(0);
+      must(servers[0]).fail = null;
+      expect(t.live()).toEqual(["10.0.0.1:4433"]);
+      counted(servers);
+      // Then it ticks a millisecond per reading, starting one short of the
+      // retry deadline: read per item, the deadline would pass between the
+      // SET and the GET and send them to different servers.
+      now = start + 999;
+      Date.now = () => now++;
       expect(await c.batch([op.set(key, 1), op.get<number>(key)])).toEqual([
         undefined,
         1,

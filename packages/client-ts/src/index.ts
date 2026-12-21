@@ -5,9 +5,11 @@ export {
   type BatchResult,
   type BatchResults,
   Client,
+  type ComputeOptions,
   type DelOp,
   type GetDelOp,
   type GetOp,
+  type Lease,
   op,
   type SetOp,
 } from "./client.js";

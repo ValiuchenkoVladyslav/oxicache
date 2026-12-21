@@ -10,6 +10,12 @@
   read is now and then answered as a miss, more often the nearer it is, so one reader refreshes
   the key before it expires while the rest still hit, and a hot key's readers do not all miss
   at once.
+- **Leases.** As in Facebook's memcache (NSDI 2013): of the readers that miss a key, the first
+  is handed a token to recompute it and the rest are told to retry in a few ms, so one
+  recomputes rather than all. A write or delete of the key cancels the token, so a slow refill
+  computed from old data cannot land after an invalidation. Combined with early refresh, one
+  reader refreshes a hot key while the rest keep reading it. `get_or_compute` /
+  `getOrCompute` in the clients run the whole protocol.
 - **Millisecond TTLs.** `SETEX` gives an entry a time to live. Expired entries go before any
   live one is evicted.
 - **The capacity bounds the process.** A chunk is as long as its entry (rounded up to 16
@@ -22,7 +28,7 @@
 - **Protocols.** Binary frames over TCP, and the same frames over HTTP/1.1 for edge runtimes and
   lambdas that only have `fetch`. Both serve one cache.
 - **Pipelining and batches.** Requests on a connection are answered in order, so clients
-  pipeline freely; a `BATCH` carries up to 65 536 GET/SET/SETEX/SETXF/DEL/GETDEL ops in one round trip and
+  pipeline freely; a `BATCH` carries up to 65 536 GET/SET/SETEX/SETXF/DEL/GETDEL/LEASEGET/LEASESET ops in one round trip and
   answers each as it would be answered alone, so one refused item does not affect the rest.
 - **Token auth, optionally over TLS.** A shared token is required on every connection; there is
   no unauthenticated mode. `OXICACHE_TLS_CERT` puts both listeners on TLS 1.3.
@@ -115,6 +121,17 @@ let user = client.get::<User>("user:7").await?;      // Option<User>
 let gone = client.del("user:7").await?;              // bool
 let job = client.getdel::<Job>("job:3").await?;      // Option<Job>, removed in the same step
 
+// one caller computes a missing key; the rest wait for its value (leases)
+let feed = client
+    .get_or_compute("feed:7", Duration::from_secs(5), Some(Duration::from_secs(600)), || async {
+        Ok::<_, Error>(load_feed(7).await)
+    })
+    .await?;
+// or by hand: Lease::Hit(v) | Won(token) | Wait(d) | Miss
+if let Lease::Won(token) = client.lease_get::<Feed>("feed:7", Duration::from_secs(5)).await? {
+    client.lease_set_ex("feed:7", token, &load_feed(7).await, Duration::from_secs(600)).await?; // false: invalidated meanwhile
+}
+
 // any mix of ops in one round trip, answered in order; each op hands back a
 // typed Slot that reads its own result out of the Outcome
 let mut b = Batch::new();
@@ -156,6 +173,10 @@ await c.set("page:/", html, 3_600_000, 2_000);   // and early refresh over ~2 s 
 const u = await c.get<User>("user:7");   // User | null
 const gone = await c.del("user:7");      // boolean
 const job = await c.getdel<Job>("job:3"); // Job | null, removed in the same step
+// one caller computes a missing key; the rest wait for its value (leases)
+const feed = await c.getOrCompute("feed:7", () => loadFeed(7), { lease: 5_000, ttl: 600_000 });
+const l = await c.leaseGet<Feed>("feed:7", 5_000);  // {kind: "hit" | "won" | "wait" | "miss", ...}
+if (l.kind === "won") await c.leaseSet("feed:7", l.token, await loadFeed(7), 600_000);  // false: invalidated
 
 // any mix of ops in one round trip, answered in order and typed by position
 const [user, , , hits, dropped] = await c.batch([
