@@ -1798,9 +1798,6 @@ impl Shard {
         let cost = entry.cost();
         q.leases.cancel(hash);
         q.since_purge = q.since_purge.saturating_add(1);
-        if entry.deadline() != 0 {
-            q.soonest = q.soonest.min(entry.deadline());
-        }
         // Replace first, releasing the old entry's budget before eviction:
         // overwriting a key at full capacity must not evict `cost` bytes of
         // neighbours on top of the entry it replaces.
@@ -1845,6 +1842,11 @@ impl Shard {
             }
         }
         while q.used() + cost > q.capacity && q.replace(cx) {}
+        // Only now: a purge above learns the soonest deadline anew from the
+        // queues, which this entry is not in yet.
+        if entry.deadline() != 0 {
+            q.soonest = q.soonest.min(entry.deadline());
+        }
         // The old entry's slot, unless making room popped it.
         let v = &mut q.fifo[to as usize];
         if let Some(i) = hole.and_then(|seq: u64| seq.checked_sub(v.popped)) {
@@ -3568,6 +3570,34 @@ mod tests {
         }
         assert_eq!(s.stats.evictions.load(Relaxed), 10);
         assert_eq!(s.len(), 100);
+    }
+
+    /// The write whose own replacement purges the queues is not in them
+    /// yet; its deadline still counts towards when the next purge is due.
+    #[test]
+    fn a_purge_does_not_forget_the_deadline_of_the_write_it_serves() {
+        let cap = 100 * cost_of(key(0).len(), 100);
+        let s = Shard::new(cap);
+        // Fifty that never expire, then fifty that expire at 10: full.
+        for i in 0..50 {
+            set_ttl(&s, i, 100, 0, 1);
+        }
+        for i in 50..100 {
+            set_ttl(&s, i, 100, 10, 1);
+        }
+        // This one purges those fifty, and expires at 30.
+        set_ttl(&s, 100, 100, 30, 20);
+        assert_eq!(s.stats.expired.load(Relaxed), 50);
+        // Full again, with it behind live entries: past its deadline it goes
+        // before any of them.
+        for i in 101..150 {
+            set_ttl(&s, i, 100, 0, 20);
+        }
+        assert_eq!(s.len(), 100);
+        set_ttl(&s, 150, 100, 0, 40);
+        assert_eq!(s.stats.evictions.load(Relaxed), 0);
+        assert_eq!(s.stats.expired.load(Relaxed), 51);
+        assert!(get(&s, &key(0)).is_some());
     }
 
     #[test]
