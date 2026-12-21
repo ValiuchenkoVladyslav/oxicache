@@ -135,25 +135,6 @@ describe("tcp transport e2e", () => {
     c.close();
   });
 
-  test("getOrCompute computes once for many callers", async () => {
-    const c = await Client.connect(tcp({ port: server.port, token: "any" }));
-    let computed = 0;
-    const compute = async () => {
-      computed++;
-      await Bun.sleep(50);
-      return "value";
-    };
-    const all = await Promise.all(
-      Array.from({ length: 32 }, () =>
-        c.getOrCompute("lease:hot", compute, { lease: 5_000, ttl: 60_000 }),
-      ),
-    );
-    expect(all.every((v) => v === "value")).toBe(true);
-    expect(computed).toBe(1);
-    expect(await c.get("lease:hot")).toBe("value");
-    c.close();
-  });
-
   test("single key in, single value out", async () => {
     const c = await Client.connect(tcp({ port: server.port, token: "any" }));
     expect(await c.get("a")).toBeNull();

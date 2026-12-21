@@ -14,9 +14,9 @@
   is handed a token to recompute it and the rest are told to retry in a few ms, so one
   recomputes rather than all. A write or delete of the key cancels the token, so a slow refill
   computed from old data cannot land after an invalidation. Combined with early refresh, one
-  reader refreshes a hot key while the rest keep reading it. The TypeScript client's
-  `getOrCompute` runs the whole protocol; in Rust it is `get(..).lease(..)` then
-  `set(..).lease(token)`.
+  reader refreshes a hot key while the rest keep reading it. The clients expose the two steps:
+  `get(..).lease(..)` then `set(..).lease(token)` in Rust, `leaseGet` then `leaseSet` in
+  TypeScript.
 - **Millisecond TTLs.** `SETEX` gives an entry a time to live. Expired entries go before any
   live one is evicted.
 - **The capacity bounds the process.** A chunk is as long as its entry (rounded up to 16
@@ -172,7 +172,6 @@ const u = await c.get<User>("user:7");   // User | null
 const gone = await c.del("user:7");      // boolean
 const job = await c.getdel<Job>("job:3"); // Job | null, removed in the same step
 // one caller computes a missing key; the rest wait for its value (leases)
-const feed = await c.getOrCompute("feed:7", () => loadFeed(7), { lease: 5_000, ttl: 600_000 });
 const l = await c.leaseGet<Feed>("feed:7", 5_000);  // {kind: "hit" | "won" | "wait" | "miss", ...}
 if (l.kind === "won") await c.leaseSet("feed:7", l.token, await loadFeed(7), 600_000);  // false: invalidated
 

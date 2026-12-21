@@ -46,20 +46,6 @@ export type Lease<T = Value> =
   | { readonly kind: "wait"; readonly ms: number }
   | { readonly kind: "miss" };
 
-/** How {@link Client.getOrCompute} leases and stores. */
-export interface ComputeOptions {
-  /**
-   * How long the lease lasts, in milliseconds: it should outlast the
-   * computation. If the caller computing fails, the others wait this long
-   * and then one of them computes.
-   */
-  lease: number;
-  /** Milliseconds the stored value lives, as in {@link Client.set}; absent is never. */
-  ttl?: number;
-  /** Early refresh window, as in {@link Client.set}; needs `ttl`. */
-  early?: number;
-}
-
 /** A GET in a batch, as the transport sees it. */
 export interface AnyGetOp {
   readonly op: Op.Get;
@@ -263,9 +249,8 @@ export class Client {
    * does, instead of all computing. A write or delete of `key` in the
    * meantime cancels the lease, and the refill with it, so a value read
    * before an invalidation cannot land after it. The lease lasts `lease`
-   * milliseconds (rounded up, at most an hour on the server).
-   * {@link getOrCompute} runs the whole protocol. `T` is not checked at
-   * runtime.
+   * milliseconds (rounded up, at most an hour on the server). `T` is not
+   * checked at runtime.
    */
   async leaseGet<T = Value>(key: Bin, lease: number): Promise<Lease<T>> {
     const r = await this.transport.request(
@@ -301,41 +286,6 @@ export class Client {
       encodeLeaseSetFrame(key, encodeValue(value), token, t, earlyMs(early, t)),
     );
     return r.status === Status.Ok;
-  }
-
-  /**
-   * The value under `key`, or else the one `compute` makes, stored as
-   * `opts` says, with a lease so that of the callers that miss together
-   * only one computes (see {@link leaseGet}): the rest wait as the server
-   * says, then read what it stored. The computed value is answered even if
-   * a write or delete of `key` meanwhile kept it from being stored.
-   */
-  async getOrCompute<T>(
-    key: Bin,
-    compute: () => Promise<T & Encodable<T>> | (T & Encodable<T>),
-    opts: ComputeOptions,
-  ): Promise<T> {
-    while (true) {
-      // biome-ignore lint/performance/noAwaitInLoops: each try waits on the last
-      const l = await this.leaseGet<T>(key, opts.lease);
-      switch (l.kind) {
-        case "hit":
-          return l.value;
-        case "wait":
-          await new Promise((resolve) => setTimeout(resolve, l.ms));
-          break;
-        case "won": {
-          const v = await compute();
-          await this.leaseSet(key, l.token, v, opts.ttl, opts.early);
-          return v;
-        }
-        case "miss": {
-          const v = await compute();
-          await this.set(key, v, opts.ttl, opts.early);
-          return v;
-        }
-      }
-    }
   }
 
   /** Round-trip an empty request; resolves once the server has answered. */
