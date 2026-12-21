@@ -846,45 +846,6 @@ impl Client {
         Set::new(Via::Client(self), key, value)
     }
 
-    /// The value under `key`, or else the one `compute` makes, stored as
-    /// `opts` says (a TTL, and an early refresh window, or neither), with
-    /// a lease of `opts`' length so that of the callers that miss together
-    /// only one computes (see [`Get::lease`]): the rest
-    /// wait as the server says, then read what it stored. The lease should
-    /// outlast `compute`; if the one computing fails, the others wait for
-    /// its lease to run out and then one of them computes.
-    ///
-    /// With an early refresh window, the caller whose read draws a refresh
-    /// near the end of the TTL computes the value again while the others
-    /// go on reading the current one, so a hot key is refreshed by one
-    /// caller before it expires instead of missed by all of them.
-    ///
-    /// The computed value is answered even if it could not be stored: when
-    /// the key was written or deleted meanwhile, it is not, since it may
-    /// be stale for the next reader, but it is no staler for this caller
-    /// than a read made just before the write would have been.
-    ///
-    /// ```ignore
-    /// let opts = ComputeOptions::new(Duration::from_secs(5))
-    ///     .ttl(Duration::from_secs(600))
-    ///     .early(Duration::from_secs(2));
-    /// let feed = client.get_or_compute("feed:7", opts, || load_feed(7)).await?;
-    /// ```
-    pub async fn get_or_compute<V, E, F, Fut>(
-        &self,
-        key: impl AsRef<[u8]>,
-        opts: ComputeOptions,
-        compute: F,
-    ) -> std::result::Result<V, E>
-    where
-        V: Serialize + DeserializeOwned,
-        E: From<Error>,
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = std::result::Result<V, E>>,
-    {
-        cmd::get_or_compute(Via::Client(self), key.as_ref(), opts, compute).await
-    }
-
     /// Remove `key`; whether there was anything to remove.
     pub async fn del(&self, key: impl AsRef<[u8]>) -> Result<bool> {
         let (status, body) = self.call(Op::Del, Body::copy(key.as_ref())).await?;
@@ -1066,54 +1027,6 @@ pub enum Lease<V> {
     /// or another key with the same hash holds one): compute the value and
     /// store it with a plain set, as after a get's miss.
     Miss,
-}
-
-/// How [`Client::get_or_compute`] leases and stores: the length of the
-/// lease, and the TTL and early refresh window the value is stored with
-/// (by default none: it never expires).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ComputeOptions {
-    lease: Duration,
-    ttl: Option<Duration>,
-    early: Duration,
-}
-
-impl ComputeOptions {
-    /// A lease of `lease`, which should outlast the computation; the value
-    /// is stored with no expiry unless [`ttl`](Self::ttl) says otherwise.
-    pub fn new(lease: Duration) -> Self {
-        Self {
-            lease,
-            ttl: None,
-            early: Duration::ZERO,
-        }
-    }
-
-    /// Store the value for `ttl`, as [`Set::ex`] would.
-    pub fn ttl(self, ttl: Duration) -> Self {
-        Self {
-            ttl: Some(ttl),
-            ..self
-        }
-    }
-
-    /// Refresh the value early over a window of `early` (XFetch), as
-    /// [`Set::early`] would: about how long the computation
-    /// takes. It needs a [`ttl`](Self::ttl), and is ignored without one;
-    /// zero is none.
-    pub fn early(self, early: Duration) -> Self {
-        Self { early, ..self }
-    }
-
-    /// The length of the lease.
-    pub fn lease(self) -> Duration {
-        self.lease
-    }
-
-    /// The TTL and window as the wire carries them, `None` for no TTL.
-    fn wire_ttl(self) -> Option<(u64, u32)> {
-        self.ttl.map(|ttl| (ttl_ms(ttl), early_ms(self.early)))
-    }
 }
 
 /// The token of a lease [`Get::lease`] won, which

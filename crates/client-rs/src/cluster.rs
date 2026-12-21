@@ -18,9 +18,9 @@ use serde::de::DeserializeOwned;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-use crate::cmd::{self, Decode, Pending, Via};
+use crate::cmd::{Decode, Pending, Via};
 use crate::ring::Ring;
-use crate::{Batch, Body, Client, ComputeOptions, Error, Get, Outcome, Result, Set, Tls};
+use crate::{Batch, Body, Client, Error, Get, Outcome, Result, Set, Tls};
 
 /// What a cluster does with a server it cannot reach, as memcached
 /// clients that eject hosts do: after `failures` connection failures in a
@@ -468,23 +468,6 @@ impl Cluster {
     pub async fn getdel<V: DeserializeOwned>(&self, key: impl AsRef<[u8]>) -> Result<Option<V>> {
         let key = key.as_ref();
         self.routed(key, async |c| c.getdel(key).await).await
-    }
-
-    /// The value under `key`, or else the one `compute` makes, with a lease
-    /// so that one caller computes it; see [`Client::get_or_compute`].
-    pub async fn get_or_compute<V, E, F, Fut>(
-        &self,
-        key: impl AsRef<[u8]>,
-        opts: ComputeOptions,
-        compute: F,
-    ) -> std::result::Result<V, E>
-    where
-        V: Serialize + DeserializeOwned,
-        E: From<Error>,
-        F: FnOnce() -> Fut,
-        Fut: Future<Output = std::result::Result<V, E>>,
-    {
-        cmd::get_or_compute(Via::Cluster(self), key.as_ref(), opts, compute).await
     }
 
     /// Round-trip an empty request to every server, dropped ones included:

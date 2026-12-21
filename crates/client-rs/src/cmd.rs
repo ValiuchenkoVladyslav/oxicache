@@ -71,8 +71,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::{
-    Body, Client, Cluster, ComputeOptions, Lease, LeaseToken, Reply, Result, early_ms,
-    encode_value, lease_ms, ttl_ms,
+    Body, Client, Cluster, Lease, LeaseToken, Reply, Result, early_ms, encode_value, lease_ms,
+    ttl_ms,
 };
 
 /// The future an awaited request runs.
@@ -160,8 +160,6 @@ impl<'a, V> Get<'a, V> {
     /// read before an invalidation cannot land after it. The lease lasts
     /// `lease` (rounded up to whole milliseconds, at most an hour): a
     /// holder that never stores frees the key for the next reader then.
-    ///
-    /// [`Client::get_or_compute`] runs the whole protocol.
     ///
     /// Not re-issued if the connection is lost after it was sent: a second
     /// copy would find the first one's lease and wait it out.
@@ -350,38 +348,5 @@ fn store<'a, V: Serialize>(
         // A set's answer is that it was written, whatever its status.
         Ok((op, body)) => via.send(key, op, body.into(), |_, _| Ok(())),
         Err(e) => failed(e),
-    }
-}
-
-/// The value under `key`, or else the one `compute` makes: see
-/// [`Client::get_or_compute`].
-pub(crate) async fn get_or_compute<V, E, F, Fut>(
-    via: Via<'_>,
-    key: &[u8],
-    opts: ComputeOptions,
-    compute: F,
-) -> std::result::Result<V, E>
-where
-    V: Serialize + DeserializeOwned,
-    E: From<crate::Error>,
-    F: FnOnce() -> Fut,
-    Fut: Future<Output = std::result::Result<V, E>>,
-{
-    loop {
-        let token = match Get::<V>::new(via, key).lease(opts.lease).await? {
-            Lease::Hit(v) => return Ok(v),
-            Lease::Wait(d) => {
-                tokio::time::sleep(d).await;
-                continue;
-            }
-            Lease::Won(token) => Some(token),
-            Lease::Miss => None,
-        };
-        let v = compute().await?;
-        // With the lease's token if it won one, a plain write if no lease
-        // was to be had.
-        let (ttl, early) = opts.wire_ttl().unwrap_or((0, 0));
-        store(via, key, &v, ttl, early, token).await?;
-        return Ok(v);
     }
 }
