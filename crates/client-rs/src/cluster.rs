@@ -19,7 +19,7 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use crate::ring::Ring;
-use crate::{Batch, Client, Error, Lease, LeaseToken, Outcome, Result, Tls};
+use crate::{Batch, Client, ComputeOptions, Error, Lease, LeaseToken, Outcome, Result, Tls};
 
 /// What a cluster does with a server it cannot reach, as memcached
 /// clients that eject hosts do: after `failures` connection failures in a
@@ -533,8 +533,7 @@ impl Cluster {
     pub async fn get_or_compute<V, E, F, Fut>(
         &self,
         key: impl AsRef<[u8]>,
-        lease: Duration,
-        ttl: Option<Duration>,
+        opts: ComputeOptions,
         compute: F,
     ) -> std::result::Result<V, E>
     where
@@ -545,26 +544,19 @@ impl Cluster {
     {
         let key = key.as_ref();
         loop {
-            match self.lease_get(key, lease).await? {
+            let token = match self.lease_get(key, opts.lease()).await? {
                 Lease::Hit(v) => return Ok(v),
-                Lease::Wait(d) => tokio::time::sleep(d).await,
-                Lease::Won(token) => {
-                    let v = compute().await?;
-                    match ttl {
-                        Some(ttl) => self.lease_set_ex(key, token, &v, ttl).await?,
-                        None => self.lease_set(key, token, &v).await?,
-                    };
-                    return Ok(v);
+                Lease::Wait(d) => {
+                    tokio::time::sleep(d).await;
+                    continue;
                 }
-                Lease::Miss => {
-                    let v = compute().await?;
-                    match ttl {
-                        Some(ttl) => self.set_ex(key, &v, ttl).await?,
-                        None => self.set(key, &v).await?,
-                    }
-                    return Ok(v);
-                }
-            }
+                Lease::Won(token) => Some(token),
+                Lease::Miss => None,
+            };
+            let v = compute().await?;
+            self.routed(key, async |c| c.fill(key, token, opts, &v).await)
+                .await?;
+            return Ok(v);
         }
     }
 

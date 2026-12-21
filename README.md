@@ -122,11 +122,9 @@ let gone = client.del("user:7").await?;              // bool
 let job = client.getdel::<Job>("job:3").await?;      // Option<Job>, removed in the same step
 
 // one caller computes a missing key; the rest wait for its value (leases)
-let feed = client
-    .get_or_compute("feed:7", Duration::from_secs(5), Some(Duration::from_secs(600)), || async {
-        Ok::<_, Error>(load_feed(7).await)
-    })
-    .await?;
+// (`.early(..)` also refreshes it early: one caller recomputes near the TTL, the rest keep reading)
+let opts = ComputeOptions::new(Duration::from_secs(5)).ttl(Duration::from_secs(600));
+let feed = client.get_or_compute("feed:7", opts, || async { Ok::<_, Error>(load_feed(7).await) }).await?;
 // or by hand: Lease::Hit(v) | Won(token) | Wait(d) | Miss
 if let Lease::Won(token) = client.lease_get::<Feed>("feed:7", Duration::from_secs(5)).await? {
     client.lease_set_ex("feed:7", token, &load_feed(7).await, Duration::from_secs(600)).await?; // false: invalidated meanwhile

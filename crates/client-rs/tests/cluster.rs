@@ -6,7 +6,7 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
 use std::time::Duration;
 
-use oxicache_client::{Batch, Client, Cluster, Error, Failover, ServerName, Tls};
+use oxicache_client::{Batch, Client, Cluster, ComputeOptions, Error, Failover, ServerName, Tls};
 use oxicache_server::{Cache, Options, Running, Server};
 use oxicache_wire::{KEEPALIVE, Status};
 
@@ -787,9 +787,11 @@ async fn leases_go_to_the_key_owner() {
         };
         assert!(c.lease_set(&key, t, i).await.unwrap());
         let v = c
-            .get_or_compute(&key, Duration::from_secs(1), None, || async {
-                Err::<u32, _>(oxicache_client::Error::Closed)
-            })
+            .get_or_compute(
+                &key,
+                ComputeOptions::new(Duration::from_secs(1)),
+                || async { Err::<u32, _>(oxicache_client::Error::Closed) },
+            )
             .await
             .unwrap();
         assert_eq!(v, i);
