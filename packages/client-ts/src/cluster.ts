@@ -4,10 +4,10 @@
  * no replication or data failover; a key that moves is simply cold there.
  *
  * The cluster is itself a {@link Transport}:
- * `Client.connect(cluster({ nodes }))`. It routes each request by its key and
+ * `Client.connect(await cluster({ servers, open }))`. It routes each request by its key and
  * splits a batch into one request per server, answered in the original order.
  */
-import { Ring, ringName } from "./ring.js";
+import { parseServer, Ring, type Server } from "./ring.js";
 import { ClosedError, StatusError, type Transport } from "./transport.js";
 import {
   type Bin,
@@ -59,30 +59,32 @@ export interface Failover {
 /** Two failures in a row, back in after 30 s. */
 export const DEFAULT_FAILOVER: Failover = { failures: 2, retryMs: 30_000 };
 
-/** One server of a cluster. */
-export interface ClusterNode {
-  /**
-   * The server's identity on the ring, which every client of the cluster must
-   * use too: its `host:port`, `10.0.0.1:4433`, `[::1]:4433` or `cache-a:4433`,
-   * hashed in canonical form (`canonicalName`) as the Rust client hashes it,
-   * so `[2001:DB8:0:0::1]:4433` and `[2001:db8::1]:4433` are one server. Any
-   * other name (an `http` transport's URL, a label) is hashed as written;
-   * the Rust client cannot name such a server, so it is never shared.
-   */
-  readonly name: string;
-  /**
-   * Open the connection to this server, e.g. `() => tcp({ hostname, port, token })`.
-   * Called again on retry if the last attempt never connected, and when the
-   * transport it gave has died for good (`Transport.isDead`: a refused token,
-   * a server that stopped speaking the protocol), which is closed and
-   * replaced on the next call that comes to this server.
-   */
-  open(): Transport | Promise<Transport>;
-}
+/** Opens the connection to one server of a cluster. */
+export type OpenServer = (
+  host: string,
+  port: number,
+) => Transport | Promise<Transport>;
 
 export interface ClusterOptions {
-  /** The servers, each named once. */
-  readonly nodes: readonly ClusterNode[];
+  /**
+   * The servers, as `host:port` (`10.0.0.1:4433`, `[::1]:4433`,
+   * `cache-a:4433`), each once: the same list the Rust client's
+   * `Cluster::connect` takes, with the same result. Each is hashed in
+   * canonical form (`canonicalName`), so `[2001:DB8:0:0::1]:4433` and
+   * `[2001:db8::1]:4433` are one server; a name the rules refuse
+   * (`127.1:4433`, an unbracketed IPv6 address) throws a `RangeError`.
+   */
+  readonly servers: readonly string[];
+  /**
+   * Open the connection to a server, given its host (IPv6 without brackets)
+   * and port: `(host, port) => tcp({ host, port, token })`, or `http` for a
+   * server's HTTP listener. Called again on retry if the last attempt never
+   * connected, and when the transport it gave has died for good
+   * (`Transport.isDead`: a refused token, a server that stopped speaking the
+   * protocol), which is closed and replaced on the next call that comes to
+   * this server.
+   */
+  readonly open: OpenServer;
   /** How a server that cannot be reached is treated; `null` never drops one. */
   readonly failover?: Failover | null;
 }
@@ -111,7 +113,7 @@ class Member {
   private closed: boolean = false;
   /** Connection failures since the last answer. */
   private failures = 0;
-  /** Setbacks the current transport does not count: failed `node.open()`
+  /** Setbacks the current transport does not count: failed `open`
    * attempts, and those of the dead transports it replaced. */
   private retired = 0;
   /** The setbacks count as of the last failure counted, so that the other
@@ -121,10 +123,14 @@ class Member {
   private downUntil = 0;
 
   constructor(
-    readonly node: ClusterNode,
-    /** {@link ringName}: what the ring hashes, and what the cluster reports. */
-    readonly name: string,
+    /** What the ring hashes, and what the cluster reports, by its name. */
+    readonly server: Server,
+    private readonly openServer: OpenServer,
   ) {}
+
+  get name(): string {
+    return this.server.name;
+  }
 
   isUp(now: number): boolean {
     return this.downUntil <= now;
@@ -157,7 +163,7 @@ class Member {
   private async start(): Promise<Transport> {
     let transport: Transport;
     try {
-      transport = await this.node.open();
+      transport = await this.openServer(this.server.host, this.server.port);
     } catch (e) {
       // One attempt, however many callers wait on it.
       this.retired++;
@@ -283,11 +289,12 @@ export class ClusterTransport implements Transport {
   /** Connect to every server at once. One that is down starts out of the
    * ring rather than costing its first keys a timeout. */
   static async connect(
-    nodes: readonly ClusterNode[],
+    servers: readonly Server[],
+    open: OpenServer,
     failover: Failover | null,
   ): Promise<ClusterTransport> {
     const t = new ClusterTransport(
-      nodes.map((n) => new Member(n, ringName(n.name))),
+      servers.map((s) => new Member(s, open)),
       failover,
     );
     await t.open();
@@ -482,13 +489,10 @@ export class ClusterTransport implements Transport {
  * Connect to every server and spread the keyspace over them:
  *
  * ```ts
- * const nodes = ["10.0.0.1:4433", "10.0.0.2:4433"];
  * const c = await Client.connect(
- *   cluster({
- *     nodes: nodes.map((name) => ({
- *       name,
- *       open: () => tcp({ hostname: name.split(":")[0], port: 4433, token }),
- *     })),
+ *   await cluster({
+ *     servers: ["10.0.0.1:4433", "10.0.0.2:4433"],
+ *     open: (host, port) => tcp({ host, port, token }),
  *   }),
  * );
  * ```
@@ -499,7 +503,8 @@ export class ClusterTransport implements Transport {
  * at all.
  */
 export async function cluster(opts: ClusterOptions): Promise<ClusterTransport> {
-  const names = opts.nodes.map((n) => ringName(n.name));
+  const servers = opts.servers.map(parseServer);
+  const names = servers.map((s) => s.name);
   if (names.length === 0) {
     throw new RangeError("a cluster needs at least one server");
   }
@@ -524,5 +529,5 @@ export async function cluster(opts: ClusterOptions): Promise<ClusterTransport> {
       );
     }
   }
-  return ClusterTransport.connect(opts.nodes, failover);
+  return ClusterTransport.connect(servers, opts.open, failover);
 }

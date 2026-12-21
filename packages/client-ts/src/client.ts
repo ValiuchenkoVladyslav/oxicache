@@ -216,8 +216,8 @@ export class Client {
   private constructor(private readonly transport: Transport) {}
 
   /**
-   * Wrap a transport, e.g. `Client.connect(tcp({ port: 4433 }))` or
-   * `Client.connect(http({ url: "http://cache:4434" }))`.
+   * Wrap a transport, e.g. `Client.connect(tcp({ host: "cache", port: 4433, token }))` or
+   * `Client.connect(http({ host: "cache", port: 4434, token }))`.
    */
   static async connect(
     transport: Transport | Promise<Transport>,

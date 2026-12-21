@@ -3,6 +3,7 @@
  * body, the op as the path. Runs anywhere `fetch` does (Bun, Node 22+, edge
  * runtimes, lambdas); nothing here touches a socket API.
  */
+import { server } from "../ring.js";
 import {
   ClosedError,
   StatusError,
@@ -18,8 +19,15 @@ import {
 } from "../wire.js";
 
 export interface HttpOptions {
-  /** Base URL of the server's HTTP listener, e.g. `http://127.0.0.1:4434`. */
-  url: string | URL;
+  /**
+   * The host of the server's HTTP listener: a name, an IPv4 address, or an
+   * IPv6 address without brackets. Checked and written in canonical form by
+   * the cluster's rules (`canonicalName`), with `port`: a `RangeError` for
+   * one they refuse.
+   */
+  host: string;
+  /** The HTTP listener's port (its `--http-addr`), 0 to 65535. */
+  port: number;
   /**
    * Shared secret, sent as `Authorization: Bearer <token>` on every request,
    * the token as UTF-8 bytes as over TCP. One with a NUL, CR or LF, with
@@ -30,12 +38,12 @@ export interface HttpOptions {
   /** `fetch` to use instead of the global one (custom agents, tests). */
   fetch?: Fetch;
   /**
-   * TLS settings for an `https://` URL, passed as `fetch`'s `tls` option.
-   * Only Bun honours it; elsewhere trust a private CA via the runtime
-   * (`NODE_EXTRA_CA_CERTS`) or a custom `fetch`. A publicly trusted
-   * certificate needs nothing here.
+   * Speak HTTPS, for a server started with `OXICACHE_TLS_CERT`. `true` trusts
+   * what the runtime trusts; an object is passed as `fetch`'s `tls` option (a
+   * private CA, another name), which only Bun honours: elsewhere trust a
+   * private CA via the runtime (`NODE_EXTRA_CA_CERTS`) or a custom `fetch`.
    */
-  tls?: TlsOptions;
+  tls?: boolean | TlsOptions;
 }
 
 /**
@@ -73,7 +81,6 @@ const STATUS: Readonly<Record<number, Status>> = {
 
 const utf8 = new TextDecoder();
 const utf8e = new TextEncoder();
-const TRAILING_SLASHES = /\/+$/;
 /** What a header value cannot carry, or `fetch` would trim off. */
 const UNSENDABLE = /[\0\r\n]|^[ \t]|[ \t]$/;
 
@@ -109,13 +116,14 @@ class HttpTransport implements Transport {
   private readonly inFlight = new Set<AbortController>();
 
   constructor(opts: HttpOptions) {
-    this.base = String(opts.url).replace(TRAILING_SLASHES, "");
+    const { name } = server(opts.host, opts.port);
+    this.base = `${opts.tls ? "https" : "http"}://${name}`;
     this.fetch = opts.fetch ?? globalThis.fetch;
     // No content type: neither side looks at one.
     this.init = {
       method: "POST",
       headers: { authorization: bearer(opts.token) },
-      ...(opts.tls && { tls: opts.tls }),
+      ...(typeof opts.tls === "object" && { tls: opts.tls }),
     };
   }
 

@@ -183,19 +183,35 @@ function hostName(s: string): string | null {
   return name.toLowerCase();
 }
 
+/** A server: its canonical `host:port`, and the host (IPv6 without
+ * brackets) and port to connect to. */
+export interface Server {
+  readonly name: string;
+  readonly host: string;
+  readonly port: number;
+}
+
 /**
- * What a cluster node's name is hashed as: a `host:port` in
- * {@link canonicalName canonical} form, or, for any other name (a URL for the
- * `http` transport, a label for a node whose `open` the caller supplies), the
- * name as written. Only `host:port` names can be shared with the Rust client,
- * which refuses the rest, so hashing those as written cannot split a cluster.
+ * The server `host:port` names, in {@link canonicalName canonical} form; a
+ * `RangeError` for a name the rules refuse.
  */
-export function ringName(name: string): string {
-  try {
-    return canonicalName(name);
-  } catch {
-    return name;
-  }
+export function parseServer(hostPort: string): Server {
+  const name = canonicalName(hostPort);
+  const colon = name.lastIndexOf(":");
+  const host = name.startsWith("[")
+    ? name.slice(1, colon - 1)
+    : name.slice(0, colon);
+  return { name, host, port: Number(name.slice(colon + 1)) };
+}
+
+/**
+ * The server at `host` (an IPv6 address bare, without brackets) and `port`,
+ * by the same rules as {@link parseServer}.
+ */
+export function server(host: string, port: number): Server {
+  return parseServer(
+    host.includes(":") ? `[${host}]:${port}` : `${host}:${port}`,
+  );
 }
 
 /**

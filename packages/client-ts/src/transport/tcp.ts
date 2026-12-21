@@ -18,6 +18,7 @@
  */
 import { isIP, connect as netConnect, type Socket } from "node:net";
 import { checkServerIdentity, connect as tlsConnect } from "node:tls";
+import { server } from "../ring.js";
 import {
   ClosedError,
   isAnswer,
@@ -39,7 +40,13 @@ import {
 } from "../wire.js";
 
 export interface TcpOptions {
-  hostname?: string;
+  /**
+   * The server's host: a name, an IPv4 address, or an IPv6 address without
+   * brackets. Checked and written in canonical form by the cluster's rules
+   * (`canonicalName`), with `port`: a `RangeError` for one they refuse.
+   */
+  host: string;
+  /** The server's port, 0 to 65535. */
   port: number;
   /** Shared secret; AUTH is sent before `tcp` resolves and a refusal rejects it. */
   token: Bin;
@@ -60,7 +67,7 @@ export interface TcpOptions {
   connectTimeoutMs?: number;
   /**
    * Speak TLS, for a server started with `OXICACHE_TLS_CERT`. `true` trusts
-   * the system roots and checks the certificate against `hostname`; an object
+   * the system roots and checks the certificate against `host`; an object
    * sets a private CA (`ca`) or another name (`serverName`). Every reconnect
    * repeats the handshake.
    */
@@ -102,7 +109,7 @@ const ignore = () => {
  * exists, so that it can be destroyed before then.
  */
 function open(
-  hostname: string,
+  host: string,
   port: number,
   tls: TlsOptions | null,
   timeoutMs: number,
@@ -112,13 +119,13 @@ function open(
     let socket: Socket;
     if (tls) {
       // SNI cannot carry an IP, so an IP name is only checked, not sent.
-      const name = tls.serverName ?? hostname;
+      const name = tls.serverName ?? host;
       // node:tls takes PEM as text or a Buffer, not a bare Uint8Array.
       const pem = (c: string | Uint8Array) =>
         typeof c === "string" ? c : Buffer.from(c);
       socket = tlsConnect(
         {
-          host: hostname,
+          host,
           port,
           ...(tls.ca !== undefined && {
             ca: Array.isArray(tls.ca) ? tls.ca.map(pem) : pem(tls.ca),
@@ -129,11 +136,11 @@ function open(
         () => connected(),
       );
     } else {
-      socket = netConnect({ host: hostname, port }, () => connected());
+      socket = netConnect({ host, port }, () => connected());
     }
     const timer = setTimeout(() => {
       const err = new Error(
-        `connect to ${hostname}:${port} timed out after ${timeoutMs} ms`,
+        `connect to ${host}:${port} timed out after ${timeoutMs} ms`,
       );
       socket.destroy(Object.assign(err, { code: "ETIMEDOUT" }));
     }, timeoutMs);
@@ -185,7 +192,7 @@ class Link {
   /** Connect and authenticate; the link is usable when this resolves. */
   static async open(
     owner: TcpTransport,
-    hostname: string,
+    host: string,
     port: number,
     tls: TlsOptions | null,
     token: Uint8Array,
@@ -194,7 +201,7 @@ class Link {
     track: (socket: Socket) => void,
   ): Promise<Link> {
     const link = new Link(owner, keepaliveMs);
-    const socket = await open(hostname, port, tls, connectTimeoutMs, track);
+    const socket = await open(host, port, tls, connectTimeoutMs, track);
     link.socket = socket;
     socket.removeAllListeners("error").removeAllListeners("close");
     socket.on("data", (chunk: Uint8Array) => link.onData(chunk));
@@ -367,7 +374,7 @@ export class TcpTransport implements Transport {
   private setbackCount = 0;
 
   private constructor(
-    private readonly hostname: string,
+    private readonly host: string,
     private readonly port: number,
     private readonly tls: TlsOptions | null,
     private readonly token: Uint8Array,
@@ -388,9 +395,10 @@ export class TcpTransport implements Transport {
         throw new RangeError(`${name} must be in 1..2147483647, got ${ms}`);
       }
     }
+    const { host, port } = server(opts.host, opts.port);
     const t = new TcpTransport(
-      opts.hostname ?? "127.0.0.1",
-      opts.port,
+      host,
+      port,
       opts.tls === true ? {} : opts.tls === false ? null : (opts.tls ?? null),
       toBytes(opts.token),
       keepaliveMs,
@@ -553,7 +561,7 @@ export class TcpTransport implements Transport {
   private open(track: (socket: Socket) => void = ignore): Promise<Link> {
     return Link.open(
       this,
-      this.hostname,
+      this.host,
       this.port,
       this.tls,
       this.token,

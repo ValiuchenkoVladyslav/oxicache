@@ -388,9 +388,9 @@ that two spellings of one address are one server:
 So `[2001:0db8:0:0::1]:4433` and `[2001:db8::1]:4433` are one server, and `Cache-A.:04433` is
 `cache-a:4433`. A host name is never resolved to name a server, or the ring would move with DNS:
 naming one server `cache-a:4433` in one client and `10.0.0.1:4433` in another still gives two
-rings. The Rust client refuses a name these rules refuse, and resolves a host name on every
-(re)connect; the TypeScript client hashes any name that is not `host:port` (an `http`
-transport's URL, say) as written, since no Rust client can name that server. The `canon` rows
+rings. Both clients refuse a name these rules refuse, and both take a server as `host:port`
+(the TypeScript transports as a `host` and a `port`, checked by the same rules); the Rust client
+resolves a host name on every (re)connect. The `canon` rows
 of the fixture below list what the rules make of a set of names, refusals (`-`) included.
 
 `testdata/ring.tsv` pins both implementations to the same answers; a third client can use it as
