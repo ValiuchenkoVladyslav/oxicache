@@ -1,4 +1,5 @@
-//! `oxicache-cli`: get, set, add, del, getdel and a load test against an oxicache server,
+//! `oxicache-cli`: get, set, add, del, getdel, expire, persist, ttl and a load
+//! test against an oxicache server,
 //! built on the `oxicache-client` library, and its stats from the HTTP
 //! listener's `/metrics`.
 
@@ -9,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
-use oxicache_client::{Batch, Client, ServerName, Tls};
+use oxicache_client::{Batch, Client, Expiry, ServerName, Tls};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -74,6 +75,25 @@ enum Cmd {
     },
     /// Delete one or more keys and print the values they held.
     Getdel {
+        #[arg(required = true)]
+        keys: Vec<String>,
+    },
+    /// Give one or more keys a TTL, keeping their values (memcached's
+    /// `touch`).
+    Expire {
+        /// The new TTL, in `set --ttl`'s units.
+        #[arg(value_parser = parse_ttl)]
+        ttl: Duration,
+        #[arg(required = true)]
+        keys: Vec<String>,
+    },
+    /// Take the TTL off one or more keys, keeping their values.
+    Persist {
+        #[arg(required = true)]
+        keys: Vec<String>,
+    },
+    /// Print how long one or more keys have left.
+    Ttl {
         #[arg(required = true)]
         keys: Vec<String>,
     },
@@ -333,6 +353,58 @@ async fn main() -> Result<()> {
             };
             for (k, f) in keys.iter().zip(flags) {
                 println!("{k}: {}", if f { "deleted" } else { "(nil)" });
+            }
+        }
+        Cmd::Expire { ttl, keys } => {
+            let flags: Vec<bool> = if let [key] = keys.as_slice() {
+                vec![client.expire(key, ttl).await?]
+            } else {
+                let mut b = Batch::new();
+                let slots: Vec<_> = keys.iter().map(|k| b.expire(k, ttl)).collect();
+                let out = client.batch(b).await?;
+                slots
+                    .into_iter()
+                    .map(|s| out.get(s))
+                    .collect::<oxicache_client::Result<_>>()?
+            };
+            for (k, f) in keys.iter().zip(flags) {
+                println!("{k}: {}", if f { "updated" } else { "(nil)" });
+            }
+        }
+        Cmd::Persist { keys } => {
+            let flags: Vec<bool> = if let [key] = keys.as_slice() {
+                vec![client.persist(key).await?]
+            } else {
+                let mut b = Batch::new();
+                let slots: Vec<_> = keys.iter().map(|k| b.persist(k)).collect();
+                let out = client.batch(b).await?;
+                slots
+                    .into_iter()
+                    .map(|s| out.get(s))
+                    .collect::<oxicache_client::Result<_>>()?
+            };
+            for (k, f) in keys.iter().zip(flags) {
+                println!("{k}: {}", if f { "persisted" } else { "(nil)" });
+            }
+        }
+        Cmd::Ttl { keys } => {
+            let left: Vec<Option<Expiry>> = if let [key] = keys.as_slice() {
+                vec![client.ttl(key).await?]
+            } else {
+                let mut b = Batch::new();
+                let slots: Vec<_> = keys.iter().map(|k| b.ttl(k)).collect();
+                let out = client.batch(b).await?;
+                slots
+                    .into_iter()
+                    .map(|s| out.get(s))
+                    .collect::<oxicache_client::Result<_>>()?
+            };
+            for (k, l) in keys.iter().zip(left) {
+                match l {
+                    Some(Expiry::In(d)) => println!("{k}: {}ms", d.as_millis()),
+                    Some(Expiry::Never) => println!("{k}: no expiry"),
+                    None => println!("{k}: (nil)"),
+                }
             }
         }
         Cmd::Bench(opts) => {

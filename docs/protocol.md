@@ -46,6 +46,9 @@ waits for `a`'s answer before it sends `b`.
 | 10 | LEASEGET | `u32 lease_ms, key` | `Ok, value` \| `Lease, u64 token` \| `Retry, u32 wait_ms` \| `NotFound`, empty |
 | 11 | LEASESET | `u64 token, u64 ttl_ms, u32 early_ms, u32 klen, key, value` | `Ok`, empty \| `NotFound`, empty (lease gone) \| `TooLarge` |
 | 12 | ADD | `u64 ttl_ms, u32 early_ms, u32 klen, key, value` | `Ok`, empty (stored) \| `Exists`, empty \| `TooLarge` |
+| 13 | EXPIRE | `u64 ttl_ms, key` | `Ok`, empty \| `NotFound`, empty |
+| 14 | PERSIST | `key` | `Ok`, empty \| `NotFound`, empty |
+| 15 | TTL | `key` | `Ok, u64 ttl_ms` (0: no expiry) \| `NotFound`, empty |
 
 An unknown op byte is `UnknownOp`, and the connection stays open.
 
@@ -65,8 +68,8 @@ no expiry, so `SETEX` with 0 is exactly `SET`. A TTL beyond what the server can 
 (about 34 years) is also no expiry.
 
 A write replaces the entry whole, TTL included: a plain `SET` on a key written with `SETEX`
-leaves it without one, and a `SETEX` gives it a new one. There is no op that changes a TTL
-without rewriting the value.
+leaves it without one, and a `SETEX` gives it a new one. To change a TTL without rewriting the
+value, use `EXPIRE` or `PERSIST` (below).
 
 Deadlines use the server's monotonic clock, so changing the system time expires nothing, and
 they are honoured to within one kernel tick (1–4 ms on common kernels). An expired entry goes before any live one is evicted; until it is reclaimed
@@ -179,6 +182,35 @@ Clients do not re-send an `ADD` that may have reached a server whose connection 
 a second copy would find the first one's value and answer `Exists`. A server that predates it
 answers it `UnknownOp`.
 
+### Changing a TTL
+
+`EXPIRE`, `PERSIST` and `TTL` are memcached's `touch` (or `gat`, or `mg <key> T<ttl>`) and
+`mg <key> t`, on a key that is already cached:
+
+- `EXPIRE` gives the key's entry a TTL of `ttl_ms` from now, replacing any it had. A TTL of 0 is
+  no expiry, as in `SETEX`, so `EXPIRE` with 0 is `PERSIST`. A TTL beyond what the server can
+  represent is kept as the latest deadline it can.
+- `PERSIST` takes the TTL off.
+- `TTL` answers the milliseconds the entry has left as a `u64`, or 0 if it has no TTL. A live
+  entry always has at least 1 left, so 0 is never a time.
+
+All three answer `NotFound` for a key with no live entry: one never written, deleted, evicted, or
+past its deadline, whether or not the server has reclaimed it yet. An expired entry stays expired:
+`EXPIRE` cannot bring it back.
+
+Only the expiry changes, in place, under the shard's lock. As in memcached, nothing else does:
+
+- The value, and the entry's place in the eviction queues: a TTL change is not a read, so it
+  does not keep a key from eviction, and it counts as no GET hit or miss.
+- The early refresh window a `SETXF` gave the entry. It applies to whatever TTL the entry has: it
+  draws nothing while the entry has none, and applies again once `EXPIRE` gives it one.
+- A lease out on the key (see Leases). memcached's `touch` leaves an item's win token alone in
+  the same way; only a write or a delete cancels a lease.
+
+Clients re-send a `TTL` that may have reached a server whose connection was then lost, as they
+do a `GET`, but not an `EXPIRE` or a `PERSIST`. A server that predates them answers them
+`UnknownOp`.
+
 `AUTH` sent by a connection that is already authenticated is a no-op that answers `Ok`. `PING`'s
 body is ignored rather than validated, so a later client can attach something to it.
 
@@ -198,15 +230,17 @@ body is ignored rather than validated, so a later client can attach something to
 
 Statuses 1–4 carry a UTF-8 message as their body, for humans and logs; its wording is not part
 of the protocol. `NotFound` is an answer, not an error: a client reports it as
-`None`/`null` for a GET or a GETDEL and `false` for a DEL, never as a failure. `Lease` and
+`None`/`null` for a GET, a GETDEL or a TTL and `false` for a DEL, an EXPIRE or a PERSIST, never
+as a failure. `Lease` and
 `Retry` are answers too, given only to a `LEASEGET`, and so is `Exists`, given only to an `ADD`
 (reported as `false`). A status byte above 8 is a desync.
 
 ## Batches
 
 A `BATCH` body is a count followed by that many nested frames, each one a complete request in
-the same `u8 op, u32 len, body` shape. Only GET, SET, SETEX, SETXF, ADD, DEL, GETDEL, LEASEGET and LEASESET are allowed as items — a nested
-AUTH, PING or BATCH is answered `UnknownOp` for that item alone.
+the same `u8 op, u32 len, body` shape. Only GET, SET, SETEX, SETXF, ADD, DEL, GETDEL, LEASEGET,
+LEASESET, EXPIRE, PERSIST and TTL are allowed as items — a nested AUTH, PING or BATCH is answered
+`UnknownOp` for that item alone.
 
 The response is a `count`, then one nested response frame per item, in the order the items were
 sent. Each item is answered exactly as the same op would be on its own, so a refused item (a
@@ -293,6 +327,9 @@ POST /leaseset body: u64 token, u64 ttl_ms, u32 early_ms, u32 klen, key, value
                                         -> 200, empty | 404, empty (lease gone)
 POST /add    body: u64 ttl_ms, u32 early_ms, u32 klen, key, value
                                         -> 200, empty (stored) | 412, empty (exists)
+POST /expire body: u64 ttl_ms, key      -> 200, empty | 404, empty
+POST /persist body: key                 -> 200, empty | 404, empty
+POST /ttl    body: key                  -> 200, body: u64 ttl_ms (0: no expiry) | 404, empty
 POST /batch  body: items                -> 200, body: replies
 POST /ping                              -> 200, empty
 GET  /health                            -> 200, no body; never needs a token

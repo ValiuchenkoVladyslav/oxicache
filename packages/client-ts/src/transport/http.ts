@@ -69,6 +69,9 @@ const PATH: Readonly<Record<Op, string>> = {
   [Op.LeaseGet]: "/leaseget",
   [Op.LeaseSet]: "/leaseset",
   [Op.Add]: "/add",
+  [Op.Expire]: "/expire",
+  [Op.Persist]: "/persist",
+  [Op.Ttl]: "/ttl",
 };
 
 /** HTTP status codes the server uses for each frame status. */

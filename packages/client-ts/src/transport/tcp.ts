@@ -7,7 +7,8 @@
  *
  * A lost connection is reconnected lazily by the next call, which
  * re-authenticates and re-issues the in-flight calls once: every call not yet
- * written, and the reads (get, ping) that were. A set, add, del, getdel or batch that may
+ * written, and the reads (get, ttl, ping) that were. A set, add, del, getdel,
+ * expire, persist or batch that may
  * have reached the server rejects with `ClosedError` instead, since repeating
  * it could change its answer (a del would report the key absent) or undo a
  * newer write. Failed attempts back off from `BACKOFF_MIN_MS` to
@@ -479,7 +480,10 @@ export class TcpTransport implements Transport {
     }
     for (const [i, p] of waiting.entries()) {
       const op = p.frame[0];
-      if (p.retry && (i >= written || op === Op.Get || op === Op.Ping)) {
+      if (
+        p.retry &&
+        (i >= written || op === Op.Get || op === Op.Ttl || op === Op.Ping)
+      ) {
         p.retry = false;
         this.enqueue(p);
       } else {

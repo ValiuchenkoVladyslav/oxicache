@@ -47,6 +47,21 @@ describe("http transport e2e", () => {
     ]);
   });
 
+  test("expire, persist and ttl over http", async () => {
+    const c = await Client.connect(http({ ...server.http, token: "any" }));
+    expect(await c.expire("httl", 60_000)).toBe(false);
+    expect(await c.ttl("httl")).toBeNull();
+    await c.set("httl", 1);
+    expect(await c.ttl("httl")).toBe(Number.POSITIVE_INFINITY);
+    expect(await c.expire("httl", 60_000)).toBe(true);
+    expect(await c.ttl("httl")).toBeGreaterThan(50_000);
+    expect(await c.persist("httl")).toBe(true);
+    expect(await c.batch([op.ttl("httl"), op.expire("httl", 1_000)])).toEqual([
+      Number.POSITIVE_INFINITY,
+      true,
+    ]);
+  });
+
   test("/health answers with a status only", async () => {
     const res = await fetch(`http://127.0.0.1:${server.httpPort}/health`);
     expect(res.status).toBe(200);

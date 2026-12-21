@@ -20,6 +20,9 @@
 //!                                         -> Ok | NotFound (lease gone) | TooLarge
 //! op 12 ADD  u64 ttl_ms, u32 early_ms, u32 klen, key, value
 //!                                         -> Ok (stored) | Exists | TooLarge
+//! op 13 EXPIRE u64 ttl_ms, key            -> Ok | NotFound
+//! op 14 PERSIST key                       -> Ok | NotFound
+//! op 15 TTL  key                          -> Ok, u64 ttl_ms | NotFound
 //! ```
 //!
 //! SETEX is SET with a time to live in milliseconds; 0 is none. SETXF is
@@ -45,6 +48,13 @@
 //! nothing if it is. The look and the store are one hold of the shard's
 //! lock, so of several clients racing to ADD one key exactly one stores:
 //! the primitive for locks and deduplication.
+//!
+//! EXPIRE, PERSIST and TTL are memcached's `touch` and `mg <key> t`: EXPIRE
+//! gives a cached key's entry a TTL of `ttl_ms` from now (0 for none),
+//! PERSIST takes its TTL off, and TTL answers the milliseconds it has left
+//! (0 for no expiry; a live entry always has at least 1). The value, the
+//! entry's early refresh window and a lease on the key are left alone. An
+//! absent or expired key is `NotFound` to all three.
 
 use std::time::Duration;
 
@@ -77,6 +87,12 @@ pub enum Op {
     LeaseSet = 11,
     /// SETXF that stores only if the key is not cached.
     Add = 12,
+    /// Change a cached key's TTL, keeping its value.
+    Expire = 13,
+    /// Take a cached key's TTL off.
+    Persist = 14,
+    /// The time a cached key has left.
+    Ttl = 15,
 }
 
 impl Op {
@@ -94,6 +110,9 @@ impl Op {
             10 => Self::LeaseGet,
             11 => Self::LeaseSet,
             12 => Self::Add,
+            13 => Self::Expire,
+            14 => Self::Persist,
+            15 => Self::Ttl,
             _ => return None,
         })
     }
@@ -408,6 +427,35 @@ pub fn retry_ms(body: &[u8]) -> Result<u32> {
     }
 }
 
+/// An EXPIRE body: a TTL in milliseconds (0 for none) and the key.
+pub fn encode_expire(key: &[u8], ttl_ms: u64) -> Bytes {
+    let mut out = BytesMut::with_capacity(U64 + key.len());
+    out.put_u64_le(ttl_ms);
+    out.put_slice(key);
+    out.freeze()
+}
+
+/// The TTL in milliseconds (0 for none) and key of an EXPIRE body.
+#[inline]
+pub fn expire_body(body: &[u8]) -> Result<(u64, &[u8])> {
+    set_ex_body_prefix(body)
+}
+
+/// The body of a TTL answer: the milliseconds left, 0 for no expiry.
+#[inline]
+pub fn encode_ttl_ms(ms: u64) -> [u8; U64] {
+    ms.to_le_bytes()
+}
+
+/// The milliseconds left of a TTL answer, 0 for no expiry.
+pub fn ttl_ms(body: &[u8]) -> Result<u64> {
+    let (ms, rest) = set_ex_body_prefix(body)?;
+    match rest.len() {
+        0 => Ok(ms),
+        n => Err(DecodeError::Trailing(n)),
+    }
+}
+
 /// The key a request of `op` with `body` acts on, for routing it to the
 /// server that owns it; the whole body for an op that does not parse as
 /// carrying one (so that whichever server it lands on refuses it).
@@ -417,6 +465,7 @@ pub fn key_of(op: u8, body: &[u8]) -> &[u8] {
         Some(Op::Add) => set_xf_body(body).map(|(_, _, k, _)| k),
         Some(Op::LeaseGet) => lease_get_body(body).map(|(_, k)| k),
         Some(Op::LeaseSet) => lease_set_body(body).map(|l| l.key),
+        Some(Op::Expire) => expire_body(body).map(|(_, k)| k),
         _ => Ok(body),
     };
     key.unwrap_or(body)
@@ -566,6 +615,23 @@ impl BatchEncoder {
 
     pub fn getdel(&mut self, key: &[u8]) {
         self.item(Op::GetDel, key.len());
+        self.out.put_slice(key);
+    }
+
+    /// An EXPIRE item: a TTL in milliseconds, 0 for none.
+    pub fn expire(&mut self, key: &[u8], ttl_ms: u64) {
+        self.item(Op::Expire, U64 + key.len());
+        self.out.put_u64_le(ttl_ms);
+        self.out.put_slice(key);
+    }
+
+    pub fn persist(&mut self, key: &[u8]) {
+        self.item(Op::Persist, key.len());
+        self.out.put_slice(key);
+    }
+
+    pub fn ttl(&mut self, key: &[u8]) {
+        self.item(Op::Ttl, key.len());
         self.out.put_slice(key);
     }
 
@@ -922,12 +988,44 @@ mod tests {
         assert_eq!(Op::from_u8(10), Some(Op::LeaseGet));
         assert_eq!(Op::from_u8(11), Some(Op::LeaseSet));
         assert_eq!(Op::from_u8(12), Some(Op::Add));
-        assert_eq!(Op::from_u8(13), None);
+        assert_eq!(Op::from_u8(13), Some(Op::Expire));
+        assert_eq!(Op::from_u8(14), Some(Op::Persist));
+        assert_eq!(Op::from_u8(15), Some(Op::Ttl));
+        assert_eq!(Op::from_u8(16), None);
         assert!(is_set(2) && is_set(7) && is_set(8));
         assert!(!is_set(1) && !is_set(3) && !is_set(9) && !is_set(10) && !is_set(11));
-        assert!(!is_set(12));
+        assert!(!is_set(12) && !is_set(13) && !is_set(14) && !is_set(15));
         assert!(Status::Retry.is_answer() && !Status::TooLarge.is_answer());
         assert!(Status::Exists.is_answer());
+    }
+
+    #[test]
+    fn ttl_items_and_answers() {
+        let mut enc = BatchEncoder::new();
+        enc.expire(b"k", 30_000);
+        enc.persist(b"k");
+        enc.ttl(b"k");
+        let body = enc.finish();
+        let items: Vec<_> = frames(&body).unwrap().collect();
+        let expire = encode_expire(b"k", 30_000);
+        assert_eq!(
+            items,
+            [
+                (Op::Expire as u8, &expire[..]),
+                (Op::Persist as u8, &b"k"[..]),
+                (Op::Ttl as u8, &b"k"[..]),
+            ]
+        );
+        assert_eq!(expire_body(&expire), Ok((30_000, &b"k"[..])));
+        assert_eq!(expire_body(&expire[..8]), Ok((30_000, &b""[..])));
+        assert!(expire_body(&expire[..7]).is_err());
+        assert_eq!(key_of(Op::Expire as u8, &expire), b"k");
+        assert_eq!(key_of(Op::Expire as u8, &expire[..3]), &expire[..3]);
+        assert_eq!(key_of(Op::Persist as u8, b"k"), b"k");
+        assert_eq!(key_of(Op::Ttl as u8, b"k"), b"k");
+        assert_eq!(ttl_ms(&encode_ttl_ms(1_234)), Ok(1_234));
+        assert!(ttl_ms(&[0; 7]).is_err());
+        assert_eq!(ttl_ms(&[0; 9]), Err(DecodeError::Trailing(1)));
     }
 
     #[test]

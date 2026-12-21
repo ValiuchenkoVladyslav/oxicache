@@ -159,6 +159,20 @@ async function _shapes() {
   assertType<Equal<typeof a1, boolean>>();
   const ab = await c.batch([op.add("k", 1), op.add("k", 2, { ttl: 1000 })]);
   assertType<Equal<typeof ab, [boolean, boolean]>>();
+  const e0 = await c.expire("k", 1000);
+  assertType<Equal<typeof e0, boolean>>();
+  const p0 = await c.persist("k");
+  assertType<Equal<typeof p0, boolean>>();
+  const t0 = await c.ttl("k");
+  assertType<Equal<typeof t0, number | null>>();
+  const eb = await c.batch([
+    op.expire("k", 1000),
+    op.persist("k"),
+    op.ttl("k"),
+  ]);
+  assertType<Equal<typeof eb, [boolean, boolean, number | null]>>();
+  // @ts-expect-error expire needs a ttl
+  await c.expire("k");
   // @ts-expect-error an add takes no lease
   await c.add("k", 1, { lease: 1n });
   // @ts-expect-error an early refresh window needs a ttl, for an add too

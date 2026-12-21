@@ -21,7 +21,9 @@
   says whether it did; the look and the store are one step, so of several clients racing to add
   a key exactly one wins. With a TTL it is a lock that frees itself if its holder dies:
   `set(..).ex(ttl).if_absent()` in Rust, `add(k, v, { ttl })` in TypeScript.
-- **Millisecond TTLs.** `SETEX` gives an entry a time to live. Expired entries go before live
+- **Millisecond TTLs.** `SETEX` gives an entry a time to live; `EXPIRE`, `PERSIST` and `TTL`
+  change it, take it off and read it back without touching the value, as memcached's `touch`
+  does. Expired entries go before live
   ones are evicted: every eviction checks both queue fronts, and a shard is searched whole for
   them at most once per quarter of its entries in writes, so one that expired since may wait.
 - **The capacity bounds the process.** A chunk is as long as its entry (rounded up to 16
@@ -34,7 +36,7 @@
 - **Protocols.** Binary frames over TCP, and the same frames over HTTP/1.1 for edge runtimes and
   lambdas that only have `fetch`. Both serve one cache.
 - **Pipelining and batches.** Requests on a connection are answered in order, so clients
-  pipeline freely; a `BATCH` carries up to 65 536 GET/SET/SETEX/SETXF/ADD/DEL/GETDEL/LEASEGET/LEASESET ops in one round trip and
+  pipeline freely; a `BATCH` carries up to 65 536 GET/SET/SETEX/SETXF/ADD/DEL/GETDEL/LEASEGET/LEASESET/EXPIRE/PERSIST/TTL ops in one round trip and
   answers each as it would be answered alone, so one refused item does not affect the rest.
 - **Token auth, optionally over TLS.** A shared token is required on every connection; there is
   no unauthenticated mode. `OXICACHE_TLS_CERT` puts both listeners on TLS 1.3.
@@ -102,6 +104,9 @@ cargo run --release -p oxicache-cli -- get a b c
 cargo run --release -p oxicache-cli -- add --ttl 30s lock:7 me     # stored only if missing: "stored" or "exists"
 cargo run --release -p oxicache-cli -- del a
 cargo run --release -p oxicache-cli -- getdel b                  # prints the value it deleted
+cargo run --release -p oxicache-cli -- expire 1h session         # new TTL, value kept
+cargo run --release -p oxicache-cli -- persist session           # no TTL any more
+cargo run --release -p oxicache-cli -- ttl session a             # "3599871ms", "no expiry" or "(nil)"
 cargo run --release -p oxicache-cli -- bench --conns 8 --pipeline 16 --batch 16
 cargo run --release -p oxicache-cli -- stats --http-addr 127.0.0.1:8080       # /metrics, readable; --raw for Prometheus text
 cargo run --release -p oxicache-cli -- --addr cache.internal:4433 --tls-ca ca.pem get a
@@ -132,6 +137,10 @@ let gone = client.del("user:7").await?;              // bool
 let job = client.getdel::<Job>("job:3").await?;      // Option<Job>, removed in the same step
 // stored only if the key is missing (ADD): of racing callers exactly one gets true
 let mine = client.set("lock:7", me).ex(Duration::from_secs(30)).if_absent().await?;  // bool
+// a new TTL, none, or how long is left, keeping the value (memcached's touch)
+let cached = client.expire("otp:7", Duration::from_secs(600)).await?;  // bool
+let cached = client.persist("otp:7").await?;                          // bool
+let left = client.ttl("otp:7").await?;   // Option<Expiry>: None | Some(Never) | Some(In(d))
 
 // one caller computes a missing key; the rest wait for its value (leases)
 // Lease::Hit(v) | Won(token) | Wait(d) | Miss
@@ -184,6 +193,10 @@ const gone = await c.del("user:7");      // boolean
 const job = await c.getdel<Job>("job:3"); // Job | null, removed in the same step
 // stored only if the key is missing (ADD): of racing callers exactly one gets true
 const mine = await c.add("lock:7", me, { ttl: 30_000 });  // boolean
+// a new TTL, none, or how long is left, keeping the value (memcached's touch)
+await c.expire("otp:7", 600_000);        // boolean: cached?
+await c.persist("otp:7");                // boolean: cached?
+const left = await c.ttl("otp:7");       // ms left, Infinity for no expiry, null if not cached
 // one caller computes a missing key; the rest wait for its value (leases)
 const l = await c.get<Feed>("feed:7", { lease: 5_000 });  // {kind: "hit" | "won" | "wait" | "miss", ...}
 if (l.kind === "won") await c.set("feed:7", await loadFeed(7), { ttl: 600_000, lease: l.token });  // false: invalidated

@@ -212,9 +212,11 @@ struct Header {
     /// know the chunk's size ([`slab::CLASS_AT`]); it never changes.
     class: AtomicU16,
     /// The deadline above [`SLOT_BITS`] bits of the entry's queue slot. The
-    /// deadline is a clock reading up to [`MAX_DEADLINE`], zero for none,
-    /// and never changes; the slot is written under the mutex. One word, so
-    /// the check every lookup makes is one load and a shift.
+    /// deadline is a clock reading up to [`MAX_DEADLINE`], zero for none;
+    /// both are written under the mutex, the deadline only by
+    /// [`Shard::expire`]. One word, so the check every lookup makes is one
+    /// load and a shift, and a reader racing a change of the deadline sees
+    /// the old one or the new.
     when: AtomicU64,
 }
 
@@ -676,6 +678,15 @@ impl Entry {
         when.store(deadline | (seq & SLOT_MASK), Relaxed);
     }
 
+    /// Only for the shard's writer: replace the deadline, keeping the slot.
+    #[inline]
+    fn set_deadline(&self, deadline: u64) {
+        debug_assert!(deadline <= MAX_DEADLINE);
+        let when = &self.header().when;
+        let slot = when.load(Relaxed) & SLOT_MASK;
+        when.store(deadline << SLOT_BITS | slot, Relaxed);
+    }
+
     /// Whether the deadline has passed at clock reading `now`. One compare:
     /// no deadline (0) wraps to the largest value and is never below `now`.
     #[inline(always)]
@@ -938,7 +949,7 @@ struct Fifo {
     /// For each block, a bound on the deadlines of the entries put in it:
     /// the least `deadline - 1` (wrapping, so no deadline is `u64::MAX`)
     /// of any entry ever pushed or filled into it since it joined the
-    /// queue. Never raised as entries leave, so a block whose bound is not
+    /// queue, or given a deadline while there ([`Shard::expire`]). Never raised as entries leave, so a block whose bound is not
     /// below a clock reading has nothing expired at it, and the crawl
     /// skips it unread.
     soonest: VecDeque<u64>,
@@ -1076,6 +1087,14 @@ impl Fifo {
     #[inline]
     fn set_due(&mut self, i: usize, bound: u64) {
         self.soonest[(self.front + i) / BLOCK] = bound;
+    }
+
+    /// Lower the bound of the block of slot `i` for an entry there whose
+    /// deadline became `deadline` (not 0).
+    #[inline]
+    fn lower(&mut self, i: usize, deadline: u64) {
+        let b = &mut self.soonest[(self.front + i) / BLOCK];
+        *b = (*b).min(deadline - 1);
     }
 
     /// Whether slot `i` is the first this queue has left of its block.
@@ -2065,6 +2084,36 @@ impl Shard {
         self.put(&mut q, entry, &cx);
         Self::warm_tails(&q);
         (true, self.take(&mut q))
+    }
+
+    /// Give the entry of `key` live at `now` the deadline `deadline` (0 for
+    /// none), in place: whether there was one. The value, the entry's place
+    /// in its queue, its early refresh window and a lease on the key are
+    /// left as they are. An expired entry is absent and stays expired.
+    pub fn expire(&self, hash: u64, key: &[u8], deadline: u64, now: u64, guard: &Guard) -> bool {
+        if deadline != 0 && !self.has_ttl.load(Relaxed) {
+            self.has_ttl.store(true, Relaxed);
+        }
+        let mut q = self.q.lock();
+        let Some(e) = self.index.get(hash, key, guard) else {
+            return false;
+        };
+        if e.expired(now) {
+            return false;
+        }
+        if deadline != 0 {
+            // The bounds the purge and the crawler skip by may only be too
+            // low: lower them for a deadline sooner than they allow for. A
+            // later deadline, or none, leaves them as safe as they were.
+            let fifo = &mut q.fifo[e.queue() as usize];
+            let i = fifo
+                .find(&e)
+                .expect("an entry in the index is in its queue");
+            fifo.lower(i, deadline);
+            q.soonest = q.soonest.min(deadline);
+        }
+        e.set_deadline(deadline);
+        true
     }
 
     /// Give back the lease `token` names on `key`, if it is still out: its
