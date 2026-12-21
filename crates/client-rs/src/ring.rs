@@ -206,22 +206,21 @@ pub(crate) struct Ring {
 impl Ring {
     /// The ring `names` describe; `names` must not be empty and must have
     /// no duplicates, which [`Cluster`](crate::Cluster) checks.
-    pub(crate) fn new(names: &[String]) -> Self {
+    pub(crate) fn new(names: &[impl AsRef<str>]) -> Self {
         let mut points = Vec::with_capacity(names.len() * POINTS as usize);
         let mut point = Vec::new();
         for (i, name) in names.iter().enumerate() {
             for p in 0..POINTS {
                 point.clear();
-                point.extend_from_slice(name.as_bytes());
+                point.extend_from_slice(name.as_ref().as_bytes());
                 write!(point, "#{p}").expect("a Vec never fails to write");
                 points.push((hash(&point), i as u32));
             }
         }
         points.sort_unstable_by(|a, b| {
             a.0.cmp(&b.0).then_with(|| {
-                names[a.1 as usize]
-                    .as_bytes()
-                    .cmp(names[b.1 as usize].as_bytes())
+                let name = |p: &(u32, u32)| names[p.1 as usize].as_ref().as_bytes();
+                name(a).cmp(name(b))
             })
         });
         points.dedup_by_key(|p| p.0);

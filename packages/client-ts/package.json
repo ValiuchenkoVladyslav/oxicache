@@ -25,6 +25,11 @@
       "types": "./dist/transport/http.d.ts",
       "bun": "./src/transport/http.ts",
       "default": "./dist/transport/http.js"
+    },
+    "./dns": {
+      "types": "./dist/dns.d.ts",
+      "bun": "./src/dns.ts",
+      "default": "./dist/dns.js"
     }
   },
   "files": [

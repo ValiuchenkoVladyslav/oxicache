@@ -7,6 +7,13 @@
  * `Client.connect(await cluster({ servers, open }))`. It routes each request by its key and
  * splits a batch into one request per server, answered in the original order.
  */
+import {
+  type Change,
+  checkDiscovery,
+  type Discovery,
+  lookup,
+  Watcher,
+} from "./discovery.js";
 import { parseServer, Ring, type Server } from "./ring.js";
 import { ClosedError, StatusError, type Transport } from "./transport.js";
 import {
@@ -66,16 +73,41 @@ export type OpenServer = (
   port: number,
 ) => Transport | Promise<Transport>;
 
-export interface ClusterOptions {
-  /**
-   * The servers, as `host:port` (`10.0.0.1:4433`, `[::1]:4433`,
-   * `cache-a:4433`), each once: the same list the Rust client's
-   * `Cluster::connect` takes, with the same result. Each is hashed in
-   * canonical form (`canonicalName`), so `[2001:DB8:0:0::1]:4433` and
-   * `[2001:db8::1]:4433` are one server; a name the rules refuse
-   * (`127.1:4433`, an unbracketed IPv6 address) throws a `RangeError`.
-   */
-  readonly servers: readonly string[];
+/** Which servers a cluster has: a list, or where to look them up. */
+export type ClusterServers =
+  | {
+      /**
+       * The servers, as `host:port` (`10.0.0.1:4433`, `[::1]:4433`,
+       * `cache-a:4433`), each once: the same list the Rust client's
+       * `Cluster::connect` takes, with the same result. Each is hashed in
+       * canonical form (`canonicalName`), so `[2001:DB8:0:0::1]:4433` and
+       * `[2001:db8::1]:4433` are one server; a name the rules refuse
+       * (`127.1:4433`, an unbracketed IPv6 address) throws a `RangeError`.
+       */
+      readonly servers: readonly string[];
+      readonly discover?: never;
+    }
+  | {
+      /**
+       * Where to look the servers up, such as `dns` of `@oxicache/client/dns`,
+       * as the Rust client's `Cluster::discover` does. Looked up again on a
+       * timer, and at once (but at most every 5 s) when a server is dropped,
+       * and the ring is replaced when they changed: a server that appears
+       * joins at once, one that disappears leaves once it was missing from
+       * several answers, and an answer without servers changes nothing.
+       * Requests under way finish on the server they went to, and servers
+       * that stay keep their connection.
+       *
+       * Clients look up at different moments, so for up to a refresh interval
+       * they can disagree on which server owns some keys: a delete by one may
+       * miss the value another has just stored, and a lease does not hold
+       * across the two. Give entries a TTL that bounds how stale they may get.
+       */
+      readonly discover: Discovery;
+      readonly servers?: never;
+    };
+
+export type ClusterOptions = ClusterServers & {
   /**
    * Open the connection to a server, given its host (IPv6 without brackets)
    * and port: `(host, port) => tcp({ host, port, token })`, or `http` for a
@@ -88,7 +120,11 @@ export interface ClusterOptions {
   readonly open: OpenServer;
   /** How a server that cannot be reached is treated; `null` never drops one. */
   readonly failover?: Failover | null;
-}
+};
+
+/** How long a server that discovery added may take to answer a ping before it
+ * goes on the ring as one that is down. */
+const JOIN_TIMEOUT_MS = 2_000;
 
 /** Whether an error says the server is not answering, rather than answering
  * something unwanted. A refused token counts: its transport is dead, until
@@ -122,6 +158,10 @@ class Member {
   private counted = 0;
   /** `Date.now()` until which this server stays out of the ring. */
   private downUntil = 0;
+  /** Requests under way. */
+  private active = 0;
+  /** Off the ring: closed once nothing is under way. */
+  private leaving: ((m: Member) => void) | null = null;
 
   constructor(
     /** What the ring hashes, and what the cluster reports, by its name. */
@@ -219,24 +259,47 @@ class Member {
     return true;
   }
 
-  /** What failed so far is behind a drop at connect: a later call that
-   * shares that attempt's outcome is not news. */
-  settle(): void {
+  /** The server was down when it was first tried: it starts out of the ring
+   * rather than costing the first keys that hash to it a failure. */
+  startDown(policy: Failover | null): void {
+    // What failed so far is behind the drop: a later call that shares that
+    // attempt's outcome is not news.
     this.counted = this.setbacks() ?? this.counted;
+    if (policy !== null) this.dropOut(policy);
   }
 
-  /** One connection failure; drops the server once they add up. */
-  failed(policy: Failover | null): void {
+  /** One connection failure; drops the server once they add up. Whether the
+   * server is one to look for elsewhere: it was dropped, or there is no policy
+   * that ever would. */
+  failed(policy: Failover | null): boolean {
     this.failures++;
-    if (policy !== null && this.failures >= policy.failures)
-      this.dropOut(policy);
+    if (policy === null) return true;
+    if (this.failures < policy.failures) return false;
+    this.dropOut(policy);
+    return true;
   }
 
   /** Out of the ring for a retry window, with the count at the limit so one
    * more failure re-drops the server. */
-  dropOut(policy: Failover): void {
+  private dropOut(policy: Failover): void {
     this.failures = policy.failures;
     this.downUntil = Date.now() + policy.retryMs;
+  }
+
+  /** A request starts; every one is matched by an {@link end}. */
+  begin(): void {
+    this.active++;
+  }
+
+  end(): void {
+    this.active--;
+    if (this.active === 0) this.leaving?.(this);
+  }
+
+  /** Off the ring: call `idle` once the requests under way are answered. */
+  leave(idle: (m: Member) => void): void {
+    this.leaving = idle;
+    if (this.active === 0) idle(this);
   }
 
   close(reason: ClosedError): void {
@@ -284,30 +347,79 @@ const EMPTY = new Uint8Array(0);
  * lives or {@link live} which servers are still in the ring.
  */
 export class ClusterTransport implements Transport {
-  private readonly ring: Ring;
+  /** The members on the ring; replaced together with it, never changed. */
+  private members: readonly Member[];
+  private ring: Ring;
+  /** Members with a connection to close that are not on the ring: joining it,
+   * or gone from it with requests still under way. */
+  private readonly offRing = new Set<Member>();
+  private watcher: Watcher | null = null;
   private dead: ClosedError | null = null;
 
   /** Built by {@link cluster}, which is what opens it. */
   private constructor(
-    private readonly members: readonly Member[],
+    servers: readonly Server[],
+    private readonly openServer: OpenServer,
     private readonly failover: Failover | null,
   ) {
-    this.ring = new Ring(members.map((m) => m.name));
+    this.members = servers.map((s) => new Member(s, openServer));
+    this.ring = new Ring(servers.map((s) => s.name));
   }
 
   /** Connect to every server at once. One that is down starts out of the
-   * ring rather than costing its first keys a timeout. */
+   * ring rather than costing its first keys a timeout. With `discover`, which
+   * found `servers`, the ring follows it from then on. */
   static async connect(
     servers: readonly Server[],
     open: OpenServer,
     failover: Failover | null,
+    discover: Discovery | null,
   ): Promise<ClusterTransport> {
-    const t = new ClusterTransport(
-      servers.map((s) => new Member(s, open)),
-      failover,
-    );
+    const t = new ClusterTransport(servers, open, failover);
     await t.open();
+    if (discover !== null) {
+      t.watcher = new Watcher(discover, servers, (c) => t.change(c));
+    }
     return t;
+  }
+
+  /** Replace the ring: servers that stay keep their connection and health. */
+  private async change({ joined, left }: Change): Promise<void> {
+    const fresh = joined.map((s) => new Member(s, this.openServer));
+    for (const m of fresh) this.offRing.add(m);
+    await Promise.all(fresh.map((m) => this.tryOut(m)));
+    // Closed meanwhile, and the new ones with it.
+    if (this.dead !== null) return;
+    for (const m of fresh) this.offRing.delete(m);
+    const before = this.members;
+    this.members = [...before.filter((m) => !left.has(m.name)), ...fresh];
+    this.ring = new Ring(this.members.map((m) => m.name));
+    for (const m of before.filter((b) => left.has(b.name))) {
+      this.offRing.add(m);
+      m.leave(() => {
+        this.offRing.delete(m);
+        m.close(new ClosedError());
+      });
+    }
+  }
+
+  /** Connect to a server about to join; one that does not answer in time
+   * joins as one that is down. */
+  private async tryOut(m: Member): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject(new Error("no answer in time")),
+        JOIN_TIMEOUT_MS,
+      );
+    });
+    try {
+      await Promise.race([m.connect().then((t) => t.ping()), late]);
+    } catch {
+      m.startDown(this.failover);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   private async open(): Promise<void> {
@@ -331,8 +443,7 @@ export class ClusterTransport implements Transport {
         this.close();
         throw result.reason;
       }
-      member.settle();
-      if (this.failover !== null) member.dropOut(this.failover);
+      member.startDown(this.failover);
       failure ??= { e: result.reason };
     }
     // No server up: fail now rather than return a cluster that fails every call.
@@ -348,8 +459,8 @@ export class ClusterTransport implements Transport {
     return this.pick(toBytes(key)).name;
   }
 
-  /** The servers in the ring right now, in the order given; dropped ones are
-   * missing until retried. */
+  /** The servers in the ring right now, in the order given or found; dropped
+   * ones are missing until retried. */
   live(): string[] {
     const now = Date.now();
     return this.members.filter((m) => m.isUp(now)).map((m) => m.name);
@@ -363,7 +474,8 @@ export class ClusterTransport implements Transport {
   /** Close every connection; in-flight and later calls reject with ClosedError. */
   close(): void {
     this.dead ??= new ClosedError();
-    for (const m of this.members) m.close(this.dead);
+    this.watcher?.stop();
+    for (const m of [...this.members, ...this.offRing]) m.close(this.dead);
   }
 
   async ping(): Promise<void> {
@@ -410,6 +522,7 @@ export class ClusterTransport implements Transport {
   private async call(member: Member, frame: Uint8Array): Promise<Reply> {
     if (this.dead) throw this.dead;
     let transport: Transport | null = null;
+    member.begin();
     try {
       transport = await member.connect();
       const reply = await transport.request(frame);
@@ -417,8 +530,11 @@ export class ClusterTransport implements Transport {
       return reply;
     } catch (e) {
       if (!unreachable(e)) member.answered();
-      else if (member.newSetback(transport)) member.failed(this.failover);
+      else if (member.newSetback(transport) && member.failed(this.failover))
+        this.watcher?.hurry();
       throw e;
+    } finally {
+      member.end();
     }
   }
 
@@ -494,6 +610,21 @@ export class ClusterTransport implements Transport {
   }
 }
 
+/** The servers of a list, which must name each once and at least one. */
+function listed(hostPorts: readonly string[]): Server[] {
+  const servers = hostPorts.map(parseServer);
+  const names = servers.map((s) => s.name);
+  if (names.length === 0) {
+    throw new RangeError("a cluster needs at least one server");
+  }
+  // Two servers with one name (two spellings of one address, say) would share
+  // ring points.
+  if (new Set(names).size !== names.length) {
+    throw new RangeError(`duplicate server in a cluster: ${names.join(", ")}`);
+  }
+  return servers;
+}
+
 /**
  * Connect to every server and spread the keyspace over them:
  *
@@ -512,16 +643,6 @@ export class ClusterTransport implements Transport {
  * at all.
  */
 export async function cluster(opts: ClusterOptions): Promise<ClusterTransport> {
-  const servers = opts.servers.map(parseServer);
-  const names = servers.map((s) => s.name);
-  if (names.length === 0) {
-    throw new RangeError("a cluster needs at least one server");
-  }
-  // Two servers with one name (two spellings of one address, say) would share
-  // ring points.
-  if (new Set(names).size !== names.length) {
-    throw new RangeError(`duplicate server in a cluster: ${names.join(", ")}`);
-  }
   // Not for an explicit `null`, which turns dropping servers off.
   const { failover = DEFAULT_FAILOVER } = opts;
   // `failures: 0` would drop a server with the count at zero, which no answer
@@ -538,5 +659,11 @@ export async function cluster(opts: ClusterOptions): Promise<ClusterTransport> {
       );
     }
   }
-  return ClusterTransport.connect(servers, opts.open, failover);
+  const { discover = null } = opts;
+  if (discover !== null) checkDiscovery(discover);
+  const servers =
+    opts.servers === undefined
+      ? await lookup(opts.discover)
+      : listed(opts.servers);
+  return ClusterTransport.connect(servers, opts.open, failover, discover);
 }
