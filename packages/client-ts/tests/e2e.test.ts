@@ -1,5 +1,9 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import type { Socket as NetSocket } from "node:net";
+import {
+  createServer,
+  type Socket as NetSocket,
+  connect as netConnect,
+} from "node:net";
 import type { Socket } from "bun";
 import {
   Client,
@@ -816,13 +820,17 @@ describe("reconnect", () => {
 });
 
 describe("keepalive", () => {
-  test("keepaliveMs must be positive", async () => {
+  test("keepaliveMs and connectTimeoutMs must be positive", async () => {
     await Promise.all(
-      [0, -1, Number.NaN, Number.POSITIVE_INFINITY, 2147483648].map(
-        (keepaliveMs) =>
-          expect(tcp({ port: 1, token: "any", keepaliveMs })).rejects.toThrow(
-            RangeError,
-          ),
+      [0, -1, Number.NaN, Number.POSITIVE_INFINITY, 2147483648].flatMap(
+        (ms) => [
+          expect(
+            tcp({ port: 1, token: "any", keepaliveMs: ms }),
+          ).rejects.toThrow(RangeError),
+          expect(
+            tcp({ port: 1, token: "any", connectTimeoutMs: ms }),
+          ).rejects.toThrow(RangeError),
+        ],
       ),
     );
   });
@@ -981,5 +989,56 @@ describe("tcp transport over tls", () => {
     await expect(tcp({ port: server.port, token: "any" })).rejects.toThrow(
       ClosedError,
     );
+  });
+
+  test("a connect that never completes times out, and the reconnect backs off", async () => {
+    // A relay: the first connection is passed through to the server, every
+    // later one is accepted and left silent, so the TLS handshake never
+    // completes, as with a host that drops packets.
+    const relayed: NetSocket[] = [];
+    let accepts = 0;
+    const relay = createServer((s) => {
+      relayed.push(s);
+      if (accepts++ > 0) return;
+      const up = netConnect({ host: "127.0.0.1", port: server.port });
+      relayed.push(up);
+      s.pipe(up).pipe(s);
+      s.on("error", ignore).on("close", () => up.destroy());
+      up.on("error", ignore).on("close", () => s.destroy());
+    });
+    await new Promise<void>((r) => relay.listen(0, "127.0.0.1", r));
+    const { port } = relay.address() as { port: number };
+    try {
+      const t = await tcp({
+        port,
+        token: "any",
+        tls: { ca: CA_PEM },
+        connectTimeoutMs: 100,
+      });
+      const c = await Client.connect(t);
+      await c.set("k", 1);
+      must(relayed[0]).destroy();
+      await until(() => !t.isOpen);
+      // The reconnect is immediate and times out...
+      let t0 = Date.now();
+      await expect(c.get("k")).rejects.toThrow("timed out after 100 ms");
+      expect(Date.now() - t0).toBeGreaterThanOrEqual(90);
+      expect(accepts).toBe(2);
+      // ... and, being a failed attempt, the next one waits out a backoff
+      // step before its own timeout.
+      t0 = Date.now();
+      const err = await c.get("k").catch((e) => e);
+      expect((err as { code?: string }).code).toBe("ETIMEDOUT");
+      expect(Date.now() - t0).toBeGreaterThanOrEqual(180);
+      expect(accepts).toBe(3);
+      c.close();
+      // The first connect is bounded too.
+      await expect(
+        tcp({ port, token: "any", tls: { ca: CA_PEM }, connectTimeoutMs: 50 }),
+      ).rejects.toThrow("timed out");
+    } finally {
+      for (const s of relayed) s.destroy();
+      relay.close();
+    }
   });
 });

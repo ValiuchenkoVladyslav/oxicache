@@ -150,7 +150,8 @@ let (user, hits, dropped) = (out.get(user)?, out.get(hits)?, out.get(dropped)?);
 `packages/client-ts` is a `Client` over a pluggable `Transport`:
 
 - `@oxicache/client/transport/tcp` — a `node:net` socket (`node:tls` with `tls`), with the same
-  framing and pipelining as the Rust client. Node 22+ and Bun.
+  framing and pipelining as the Rust client. Node 22+ and Bun. A connect (and TLS handshake)
+  that takes longer than `connectTimeoutMs` (5 s by default) fails like a refused one.
 - `@oxicache/client/transport/http` — one `fetch` per call against the server's HTTP listener.
   Runs wherever `fetch` does: Bun, Node 22+, edge runtimes, lambdas.
 

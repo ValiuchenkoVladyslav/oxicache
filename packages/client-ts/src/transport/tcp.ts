@@ -11,7 +11,8 @@
  * have reached the server rejects with `ClosedError` instead, since repeating
  * it could change its answer (a del would report the key absent) or undo a
  * newer write. Failed attempts back off from `BACKOFF_MIN_MS` to
- * `BACKOFF_MAX_MS`. A refused token or a server that does not speak the
+ * `BACKOFF_MAX_MS`; a connect that takes longer than `connectTimeoutMs` is a
+ * failed attempt. A refused token or a server that does not speak the
  * protocol is permanent: every later call rejects with that error, as after
  * `close()`. Status and encoding errors fail only their call.
  */
@@ -49,6 +50,15 @@ export interface TcpOptions {
    */
   keepaliveMs?: number;
   /**
+   * Milliseconds the TCP connect (and TLS handshake) may take before the
+   * attempt fails with `ETIMEDOUT`, so a host that drops packets fails the
+   * call rather than holding it forever. A timed-out reconnect backs off like
+   * any other failed attempt. AUTH is not under it: a server that accepts and
+   * then stays silent is waited on, like any call. Must be positive; defaults
+   * to `CONNECT_TIMEOUT_MS` (5 s).
+   */
+  connectTimeoutMs?: number;
+  /**
    * Speak TLS, for a server started with `OXICACHE_TLS_CERT`. `true` trusts
    * the system roots and checks the certificate against `hostname`; an object
    * sets a private CA (`ca`) or another name (`serverName`). Every reconnect
@@ -56,6 +66,9 @@ export interface TcpOptions {
    */
   tls?: boolean | TlsOptions;
 }
+
+/** How long a connect (and TLS handshake) may take by default. */
+export const CONNECT_TIMEOUT_MS = 5_000;
 
 /** Wait before the second reconnect attempt in a row; the first is immediate. */
 export const BACKOFF_MIN_MS = 100;
@@ -84,13 +97,15 @@ const ignore = () => {
 /**
  * A connected socket: plain, or with the TLS handshake done and the
  * certificate checked. Rejects with the socket's error (`ECONNREFUSED`, a
- * refused certificate) if it never gets there. `track` is handed the socket
- * as soon as it exists, so that it can be destroyed before then.
+ * refused certificate) if it never gets there, or with `ETIMEDOUT` if it
+ * takes longer than `timeoutMs`. `track` is handed the socket as soon as it
+ * exists, so that it can be destroyed before then.
  */
 function open(
   hostname: string,
   port: number,
   tls: TlsOptions | null,
+  timeoutMs: number,
   track: (socket: Socket) => void,
 ): Promise<Socket> {
   return new Promise((resolve, reject) => {
@@ -111,16 +126,30 @@ function open(
           ...(!isIP(name) && { servername: name }),
           checkServerIdentity: (_host, cert) => checkServerIdentity(name, cert),
         },
-        () => resolve(socket),
+        () => connected(),
       );
     } else {
-      socket = netConnect({ host: hostname, port }, () => resolve(socket));
+      socket = netConnect({ host: hostname, port }, () => connected());
+    }
+    const timer = setTimeout(() => {
+      const err = new Error(
+        `connect to ${hostname}:${port} timed out after ${timeoutMs} ms`,
+      );
+      socket.destroy(Object.assign(err, { code: "ETIMEDOUT" }));
+    }, timeoutMs);
+    // The attempt's callers keep the process alive, not this timer.
+    timer.unref();
+    function connected() {
+      clearTimeout(timer);
+      resolve(socket);
     }
     track(socket);
     socket.setNoDelay(true);
     // Until it is open the socket has no link to report to.
-    const failed = (err?: unknown) =>
+    const failed = (err?: unknown) => {
+      clearTimeout(timer);
       reject(err instanceof Error ? err : new ClosedError(err));
+    };
     socket.once("error", failed);
     socket.once("close", failed);
   });
@@ -161,10 +190,11 @@ class Link {
     tls: TlsOptions | null,
     token: Uint8Array,
     keepaliveMs: number,
+    connectTimeoutMs: number,
     track: (socket: Socket) => void,
   ): Promise<Link> {
     const link = new Link(owner, keepaliveMs);
-    const socket = await open(hostname, port, tls, track);
+    const socket = await open(hostname, port, tls, connectTimeoutMs, track);
     link.socket = socket;
     socket.removeAllListeners("error").removeAllListeners("close");
     socket.on("data", (chunk: Uint8Array) => link.onData(chunk));
@@ -341,15 +371,21 @@ export class TcpTransport implements Transport {
     private readonly tls: TlsOptions | null,
     private readonly token: Uint8Array,
     private readonly keepaliveMs: number,
+    private readonly connectTimeoutMs: number,
   ) {}
 
   static async connect(opts: TcpOptions): Promise<TcpTransport> {
     const keepaliveMs = opts.keepaliveMs ?? KEEPALIVE_MS;
-    // setTimeout clamps anything above 2^31-1 to 1 ms: a ping storm.
-    if (!(keepaliveMs > 0 && keepaliveMs <= 2147483647)) {
-      throw new RangeError(
-        `keepaliveMs must be in 1..2147483647, got ${keepaliveMs}`,
-      );
+    const connectTimeoutMs = opts.connectTimeoutMs ?? CONNECT_TIMEOUT_MS;
+    // setTimeout clamps anything above 2^31-1 to 1 ms: a ping storm, or no
+    // time to connect at all.
+    for (const [name, ms] of [
+      ["keepaliveMs", keepaliveMs],
+      ["connectTimeoutMs", connectTimeoutMs],
+    ] as const) {
+      if (!(ms > 0 && ms <= 2147483647)) {
+        throw new RangeError(`${name} must be in 1..2147483647, got ${ms}`);
+      }
     }
     const t = new TcpTransport(
       opts.hostname ?? "127.0.0.1",
@@ -357,6 +393,7 @@ export class TcpTransport implements Transport {
       opts.tls === true ? {} : opts.tls === false ? null : (opts.tls ?? null),
       toBytes(opts.token),
       keepaliveMs,
+      connectTimeoutMs,
     );
     t.link = await t.open();
     return t;
@@ -497,6 +534,7 @@ export class TcpTransport implements Transport {
       this.tls,
       this.token,
       this.keepaliveMs,
+      this.connectTimeoutMs,
       track,
     );
   }
