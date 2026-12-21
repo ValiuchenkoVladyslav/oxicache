@@ -228,6 +228,13 @@ const _: () = assert!(std::mem::offset_of!(Header, rc) == slab::RC_AT);
 /// Latest deadline an entry is given: 2^40 ms is about 34 years of uptime,
 /// so a later one is as good as none.
 pub const MAX_DEADLINE: u64 = (1 << 40) - 1;
+/// The deadline of an entry written at clock reading `now` with `ttl_ms`
+/// (not 0: that is no deadline, and the caller skips the clock for it).
+#[inline]
+pub(super) fn deadline(now: u64, ttl_ms: u64) -> u64 {
+    now.saturating_add(ttl_ms).min(MAX_DEADLINE)
+}
+
 /// Low bits of a queue slot's sequence number an entry keeps, so the shard
 /// finds the slot of an entry it is handed without walking the queue. A
 /// queue longer than this many slots has several candidates; the pointer in
@@ -2086,22 +2093,37 @@ impl Shard {
         (true, self.take(&mut q))
     }
 
-    /// Give the entry of `key` live at `now` the deadline `deadline` (0 for
-    /// none), in place: whether there was one. The value, the entry's place
-    /// in its queue, its early refresh window and a lease on the key are
-    /// left as they are. An expired entry is absent and stays expired.
-    pub fn expire(&self, hash: u64, key: &[u8], deadline: u64, now: u64, guard: &Guard) -> bool {
-        if deadline != 0 && !self.has_ttl.load(Relaxed) {
-            self.has_ttl.store(true, Relaxed);
-        }
+    /// Give the live entry of `key` a TTL of `ttl_ms` (0 for none), in
+    /// place: whether there was one. The value, the entry's place in its
+    /// queue, its early refresh window and a lease on the key are left as
+    /// they are. An expired entry is absent and stays expired: the clock is
+    /// read under the mutex, so no later than any reader that found the
+    /// entry expired before it was taken.
+    pub fn expire(
+        &self,
+        hash: u64,
+        key: &[u8],
+        ttl_ms: u64,
+        now: impl FnOnce() -> u64,
+        guard: &Guard,
+    ) -> bool {
         let mut q = self.q.lock();
         let Some(e) = self.index.get(hash, key, guard) else {
             return false;
         };
+        let now = now();
         if e.expired(now) {
             return false;
         }
+        let deadline = match ttl_ms {
+            0 => 0,
+            ms => deadline(now, ms),
+        };
         if deadline != 0 {
+            // Before the deadline is visible: a shard with one is crawled.
+            if !self.has_ttl.load(Relaxed) {
+                self.has_ttl.store(true, Relaxed);
+            }
             // The bounds the purge and the crawler skip by may only be too
             // low: lower them for a deadline sooner than they allow for. A
             // later deadline, or none, leaves them as safe as they were.
@@ -2122,14 +2144,19 @@ impl Shard {
         self.q.lock().leases.redeem(hash, key, token, now);
     }
 
-    /// Reclaim `e`, which a reader found expired, if the mutex is free. A
-    /// reader never waits for it: otherwise a queue tail or the crawler
-    /// gets the entry later.
+    /// Reclaim `e`, which a reader found expired, if the mutex is free and
+    /// `e` is expired still at clock reading `now`: an EXPIRE may have
+    /// given it a later deadline since the reader looked, and only the
+    /// mutex's holder changes one. A reader never waits for the mutex:
+    /// otherwise a queue tail or the crawler gets the entry later.
     #[cold]
-    pub fn reclaim(&self, e: &Entry, guard: &Guard) -> Retired {
+    pub fn reclaim(&self, e: &Entry, now: u64, guard: &Guard) -> Retired {
         let Some(mut q) = self.q.try_lock() else {
             return Retired::default();
         };
+        if !e.expired(now) {
+            return Retired::default();
+        }
         // No compaction here: a reader never pays for a queue walk; the
         // next write does it.
         if let Some(h) = self
@@ -2947,7 +2974,7 @@ mod tests {
         assert_eq!(s.crawl(1, 20, &epoch::pin()).expired, 1);
         let g = epoch::pin();
         let e = s.get(h(&key(2)), &key(2), &g).unwrap();
-        assert_eq!(s.reclaim(&e, &g).small, 1);
+        assert_eq!(s.reclaim(&e, 20, &g).small, 1);
         assert_eq!(s.index.ghosts(), [0, 0]);
         for i in 0..3 {
             set(&s, i, 100);
@@ -3543,6 +3570,56 @@ mod tests {
         assert_eq!(s.stats.expired.load(Relaxed), 1);
     }
 
+    /// A reader that found an entry expired does not reclaim it once an
+    /// EXPIRE has given it a later deadline: the mutex's holder checks.
+    #[test]
+    fn a_reader_spares_what_expire_extended() {
+        let s = Shard::new(1 << 20);
+        set_ttl(&s, 0, 10, 10, 1);
+        let g = epoch::pin();
+        let e = s.get(h(&key(0)), &key(0), &g).unwrap();
+        assert!(e.expired(10), "what the reader saw");
+        assert!(s.expire(h(&key(0)), &key(0), 1_000, || 9, &g));
+        assert_eq!(s.reclaim(&e, 10, &g), Retired::default());
+        assert_eq!(s.len(), 1);
+        assert_eq!(s.stats.expired.load(Relaxed), 0);
+        assert_eq!(s.get(h(&key(0)), &key(0), &g).unwrap().deadline(), 1_009);
+    }
+
+    /// EXPIRE reads the clock with the mutex held, so its reading is no
+    /// older than that of a reader that found the entry expired before it
+    /// got the mutex: an entry missed is not brought back.
+    #[test]
+    fn expire_reads_the_clock_under_the_mutex() {
+        let s = Shard::new(1 << 20);
+        set_ttl(&s, 0, 10, 10, 1);
+        let g = epoch::pin();
+        let held = |ms| {
+            assert!(s.q.try_lock().is_none(), "read without the mutex");
+            ms
+        };
+        assert!(!s.expire(h(&key(0)), &key(0), 1_000, || held(10), &g));
+        assert!(s.expire(h(&key(0)), &key(0), 1_000, || held(9), &g));
+        // A miss reads no clock.
+        assert!(!s.expire(h(&key(1)), &key(1), 1_000, || unreachable!(), &g));
+    }
+
+    /// Only an EXPIRE that gives an entry a deadline marks the shard as
+    /// holding one: one that misses, or takes a TTL off, leaves a shard
+    /// without TTLs uncrawled, and its writes off the clock.
+    #[test]
+    fn only_a_deadline_given_marks_the_shard() {
+        let s = Shard::new(1 << 20);
+        let g = epoch::pin();
+        assert!(!s.expire(h(&key(0)), &key(0), 1_000, || 1, &g));
+        assert!(!s.has_ttl());
+        set(&s, 0, 10);
+        assert!(s.expire(h(&key(0)), &key(0), 0, || 1, &g));
+        assert!(!s.has_ttl());
+        assert!(s.expire(h(&key(0)), &key(0), 1_000, || 1, &g));
+        assert!(s.has_ttl());
+    }
+
     #[test]
     fn readers_reclaim_what_they_find_expired() {
         let s = Shard::new(1 << 20);
@@ -3550,16 +3627,16 @@ mod tests {
         let g = epoch::pin();
         let e = s.get(h(&key(0)), &key(0), &g).unwrap();
         assert!(e.expired(10));
-        let r = s.reclaim(&e, &g);
+        let r = s.reclaim(&e, 10, &g);
         assert_eq!(r.small, 1);
         assert_eq!((s.len(), s.used_bytes()), (0, 0));
         // A second reader racing for the same entry finds nothing to do.
-        assert_eq!(s.reclaim(&e, &g), Retired::default());
+        assert_eq!(s.reclaim(&e, 10, &g), Retired::default());
         // And never one that is held: the mutex is not waited for.
         set_ttl(&s, 1, 10, 10, 1);
         let e = s.get(h(&key(1)), &key(1), &g).unwrap();
         let held = s.q.lock();
-        assert_eq!(s.reclaim(&e, &g), Retired::default());
+        assert_eq!(s.reclaim(&e, 10, &g), Retired::default());
         drop(held);
         assert_eq!(s.len(), 1);
         assert_eq!(s.stats.expired.load(Relaxed), 1);

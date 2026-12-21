@@ -82,7 +82,7 @@ pub use early::MAX_WINDOW_MS;
 pub use large::in_use as large_bytes;
 pub use lease::MAX_LEASE_MS;
 pub use shard::{Entry, MAX_KEY, TooLarge, Vacant};
-use shard::{Lapse, MAX_DEADLINE, Retired, Shard};
+use shard::{Lapse, Retired, Shard, deadline};
 pub use slab::{Usage as SlabUsage, flush_thread_cache, usage as slab_usage};
 pub use table::EntryRef;
 
@@ -125,7 +125,8 @@ pub const WRITE_RUN: usize = 32;
 pub struct Ttl(u64);
 
 /// Bits of a [`Ttl`] that hold the TTL; the byte above holds the window's
-/// code. A longer TTL is beyond [`MAX_DEADLINE`] anyway, so as good as none.
+/// code. A longer TTL is beyond [`MAX_DEADLINE`](shard::MAX_DEADLINE) anyway, so as
+/// good as none.
 const TTL_BITS: u32 = 56;
 const TTL_MASK: u64 = (1 << TTL_BITS) - 1;
 
@@ -320,11 +321,12 @@ impl Cache {
         self.skew.fetch_add(ms, Relaxed);
     }
 
-    /// An expired entry a lookup found: reclaim it if that is free.
+    /// An expired entry a lookup found: reclaim it if that is free and it
+    /// is expired still (an EXPIRE may have moved its deadline since).
     #[cold]
     #[inline(never)]
-    fn reap(shard: &Shard, e: &Entry, guard: &epoch::Guard) {
-        collect(guard, shard.reclaim(e, guard));
+    fn reap(&self, shard: &Shard, e: &Entry, guard: &epoch::Guard) {
+        collect(guard, shard.reclaim(e, self.now(), guard));
     }
 
     #[inline]
@@ -375,7 +377,7 @@ impl Cache {
             Lapse::Live => {}
             lapse => {
                 if lapse == Lapse::Expired {
-                    Self::reap(shard, &e, guard);
+                    self.reap(shard, &e, guard);
                 }
                 self.counters.gets(guard, 0, 1);
                 return None;
@@ -439,7 +441,7 @@ impl Cache {
                 .filter(|e| match e.lapse_by(|| now.get()) {
                     Lapse::Live => true,
                     Lapse::Expired => {
-                        Self::reap(shard, e, &guard);
+                        self.reap(shard, e, &guard);
                         false
                     }
                     Lapse::Early => false,
@@ -486,7 +488,7 @@ impl Cache {
                     e.touch();
                     return Leased::Hit(e);
                 }
-                Lapse::Expired => Self::reap(shard, &e, guard),
+                Lapse::Expired => self.reap(shard, &e, guard),
                 Lapse::Early => early = true,
             }
         }
@@ -568,12 +570,7 @@ impl Cache {
     pub fn expire(&self, key: &[u8], ttl_ms: u64) -> bool {
         let guard = epoch::pin();
         let (shard, hash) = self.locate(key);
-        let now = self.now();
-        let d = match ttl_ms {
-            0 => 0,
-            ms => deadline(now, ms),
-        };
-        shard.expire(hash, key, d, now, &guard)
+        shard.expire(hash, key, ttl_ms, || self.now(), &guard)
     }
 
     /// Take the TTL off the entry under `key`: whether `key` is cached.
@@ -598,7 +595,7 @@ impl Cache {
         }
         let now = self.now();
         if d <= now {
-            Self::reap(shard, &e, &guard);
+            self.reap(shard, &e, &guard);
             return None;
         }
         Some(NonZeroU64::new(d - now))
@@ -1204,13 +1201,6 @@ impl<'c> Now<'c> {
     }
 }
 
-/// The deadline of an entry written at clock reading `now` with `ttl_ms`
-/// (not 0: that is no deadline, and the caller skips the clock for it).
-#[inline]
-fn deadline(now: u64, ttl_ms: u64) -> u64 {
-    now.saturating_add(ttl_ms).min(MAX_DEADLINE)
-}
-
 /// Buckets of an index resize the background thread moves in one hold of
 /// a shard's mutex: some 25 us, a miss per entry overlapped with the next.
 const MIGRATE_CHUNK: usize = 256;
@@ -1408,6 +1398,7 @@ fn collect(guard: &epoch::Guard, retired: Retired) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shard::MAX_DEADLINE;
 
     /// A value written into a `Vacant` a part at a time is stored as
     /// `set_ex` would store it, replacing what was there; one dropped
@@ -2272,6 +2263,26 @@ mod tests {
         // Looks and TTL changes are not reads: no hit or miss counted.
         let s = c.stats();
         assert_eq!((s.get_hits, s.get_misses), (2, 1));
+    }
+
+    /// A reader that saw the old deadline pass and goes to reclaim the
+    /// entry after an EXPIRE extended it leaves it be: the EXPIRE that
+    /// answered true holds.
+    #[test]
+    fn a_reader_racing_expire_does_not_reclaim_the_entry() {
+        let c = one_shard(1 << 20);
+        c.set_ex(b"k", b"v", 100).unwrap();
+        c.advance(99);
+        let guard = epoch::pin();
+        let (shard, hash) = c.locate(b"k");
+        let seen = shard.get(hash, b"k", &guard).unwrap();
+        assert!(c.expire(b"k", 3_600_000));
+        // The reader looked at the old deadline, before the store, and
+        // reclaims after it.
+        c.advance(1);
+        c.reap(shard, &seen, &guard);
+        assert_eq!(c.get(b"k").unwrap().value(), b"v");
+        assert_eq!(c.stats().expired, 0);
     }
 
     /// An entry given a deadline in place is reclaimed like one written

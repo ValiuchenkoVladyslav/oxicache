@@ -296,7 +296,19 @@ export function encodeTtlFrame(key: Bin): Uint8Array {
   return keyFrame(Op.Ttl, key);
 }
 
-/** `EXPIRE u64 ttl_ms, key`, `ttl_ms` as {@link ttlMs} gives it (0 for none). */
+/**
+ * An EXPIRE's TTL as sent, in whole milliseconds. It must be above 0: on the
+ * wire 0 is no expiry, which is PERSIST's to ask for, so an op built by hand
+ * cannot ask for it by mistake. Throws RangeError otherwise.
+ */
+function expireU64(ttl: number): number {
+  if (!(ttl > 0 && ttl <= Number.MAX_SAFE_INTEGER)) {
+    throw new RangeError(`an expire's ttl must be above 0 ms, got ${ttl}`);
+  }
+  return Math.ceil(ttl);
+}
+
+/** `EXPIRE u64 ttl_ms, key`, `ttl_ms` as {@link ttlMs} gives it (above 0). */
 export function encodeExpireFrame(key: Bin, ttl: number): Uint8Array {
   const k = scratchKey(key);
   const len = U64 + k.length;
@@ -304,7 +316,7 @@ export function encodeExpireFrame(key: Bin, ttl: number): Uint8Array {
   const f = new Uint8Array(HEADER_LEN + len);
   f[0] = Op.Expire;
   storeU32(f, 1, len);
-  storeU64(f, HEADER_LEN, Math.ceil(ttl));
+  storeU64(f, HEADER_LEN, expireU64(ttl));
   f.set(k, HEADER_LEN + U64);
   return f;
 }
@@ -539,7 +551,7 @@ export function encodeBatchFrame(items: readonly BatchItem[]): Uint8Array {
     } else {
       storeU32(f, pos + 1, t + klen);
       if (item.op === Op.Expire)
-        storeU64(f, pos + HEADER_LEN, Math.ceil(item.ttl));
+        storeU64(f, pos + HEADER_LEN, expireU64(item.ttl));
       pos = at + klen;
     }
   }

@@ -164,6 +164,16 @@ describe("encode", () => {
       2 ** 32 + 7,
     );
     expect(() => decodeTtlMs(new Uint8Array(7))).toThrow(DecodeError);
+    // 0 would be no expiry on the wire: an expire built by hand cannot send it.
+    for (const ttl of [0, -1, Number.NaN, 2 ** 53]) {
+      expect(() => encodeExpireFrame("k", ttl)).toThrow(RangeError);
+      expect(() =>
+        encodeBatchFrame([{ op: Op.Expire, key: "k", ttl }]),
+      ).toThrow(RangeError);
+    }
+    expect([...encodeExpireFrame("k", 0.5)]).toEqual([
+      ...encodeExpireFrame("k", 1),
+    ]);
   });
 
   test("an add carries a SETXF body under its own op, ttl and window or not", () => {
