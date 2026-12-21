@@ -33,6 +33,8 @@
   budget, and so is what the process's peaks come to beyond the capacity, the few MiB the
   program takes and 2 MiB more: the cache makes room for the buffers of requests under way
   instead of growing past its limit.
+- **Warm restarts.** With `--snapshot` the cache is written to a file, on tmpfs or on disk, at
+  shutdown and loaded at startup, without the process growing by it and at no cost in between.
 - **Protocols.** Binary frames over TCP, and the same frames over HTTP/1.1 for edge runtimes and
   lambdas that only have `fetch`. Both serve one cache.
 - **Pipelining and batches.** Requests on a connection are answered in order, so clients
@@ -69,10 +71,35 @@ OXICACHE_TOKEN=s3cret cargo run --release -p oxicache-server -- --http-addr 0.0.
 | `--idle-timeout` | `OXICACHE_IDLE_TIMEOUT` | `300` | close a connection that sends nothing for this many seconds |
 | `--max-conns` | `OXICACHE_MAX_CONNS` | `10000` | at most this many open connections, TCP and HTTP together |
 | `--tls-cert` | `OXICACHE_TLS_CERT` | unset (plain) | PEM file with the server's certificate chain and private key; set, both listeners speak TLS |
+| `--snapshot` | `OXICACHE_SNAPSHOT` | unset (start empty) | keep the cache in this file across restarts ([below](#warm-restarts)) |
 
 On glibc systems, run the server with `GLIBC_TUNABLES=glibc.malloc.tcache_count=1024` — worth up
 to −20 % server CPU per request under eviction-heavy load (docs/performance.md). The `Dockerfile`
 already sets it, so only bare-metal deployments need to.
+
+### Warm restarts
+
+`--snapshot /dev/shm/oxicache` (tmpfs: survives the process, not the machine) or
+`--snapshot /var/lib/oxicache/snapshot` (disk: survives both) keeps the cache across restarts:
+
+- On SIGTERM or SIGINT, once connections have drained (2 s at most), every unexpired entry is
+  written to the file and its memory given back as it is, so that file and process together stay
+  within what the process took before, on tmpfs too. The file appears under its name once it is
+  complete; a save that fails or is killed leaves a cold start.
+- At startup the file is loaded before the listeners open, so clients are refused, not kept
+  waiting, meanwhile. It is removed as loading begins, so it is never loaded twice, and tmpfs
+  memory is given back as it is read. Capacity and CPU count may have changed; with less capacity
+  the entries nearest to eviction are left out.
+- TTLs keep running in between, by the wall clock. What expired meanwhile is loaded and then goes
+  as expired entries always do. Leases do not survive.
+
+A 1 GiB cache on tmpfs took 0.4 s to save and 0.8 to 1.6 s to load on 4 cores; a disk takes as long
+as it takes to write. Give the process that long before it is killed (`docker stop -t`,
+`TimeoutStopSec`, `terminationGracePeriodSeconds`). The directory must be writable, which is
+checked at startup, and have room for the cache: Docker's `/dev/shm` is 64 MiB unless `--shm-size`
+says otherwise, and goes with the container, so mount a volume or a host tmpfs there. The file
+holds the cached data unencrypted, readable by its owner alone. Each server needs a file of its
+own.
 
 ### Container
 

@@ -210,7 +210,7 @@ mod imp {
     }
 
     /// Hand the pages of `len` bytes at `at` back to the kernel.
-    fn discard(at: usize, len: usize) {
+    pub(super) fn discard(at: usize, len: usize) {
         // SAFETY: the range is in the arena and holds nothing in use.
         unsafe {
             libc::madvise(at as *mut libc::c_void, len, libc::MADV_DONTNEED);
@@ -347,6 +347,26 @@ pub fn commit(p: NonNull<u8>, size: usize, done: usize, upto: usize) -> usize {
     imp::populate(unsafe { p.as_ptr().add(done) }, to - done);
     IN_USE.fetch_add(to - done, Relaxed);
     to
+}
+
+/// Give the kernel back the whole pages in `len` bytes at `p`, part of an
+/// entry that is about to be [`free`]d.
+///
+/// # Safety
+/// The bytes must lie in memory from [`reserve`], and nothing may read them
+/// again.
+#[cfg(unix)]
+pub unsafe fn discard_within(p: *const u8, len: usize) {
+    #[cfg(all(target_os = "linux", not(miri)))]
+    {
+        let from = round(p as usize);
+        let to = (p as usize + len) & !(page() - 1);
+        if to > from {
+            imp::discard(from, to - from);
+        }
+    }
+    #[cfg(not(all(target_os = "linux", not(miri))))]
+    let _ = (p, len);
 }
 
 /// Memory for an entry of `size` bytes, aligned to 64 at least, all of it

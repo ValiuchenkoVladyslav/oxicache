@@ -44,6 +44,9 @@
 //! reader finds it and the mutex is free, or when the crawler
 //! ([`Shard::crawl`]) walks past.
 
+#[cfg(unix)]
+pub(super) mod snapshot;
+
 use std::collections::VecDeque;
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;

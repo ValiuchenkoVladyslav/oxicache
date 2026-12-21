@@ -1,0 +1,285 @@
+use super::*;
+
+/// Saves empty the slab all tests of the process share and look at its
+/// size, so one at a time.
+static TESTS: Mutex<()> = Mutex::new(());
+
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new(name: &str) -> Self {
+        let d = std::env::temp_dir().join(format!("oxicache-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir(&d).unwrap();
+        Self(d)
+    }
+
+    fn file(&self) -> PathBuf {
+        self.0.join("snapshot")
+    }
+
+    fn files(&self) -> usize {
+        std::fs::read_dir(&self.0).unwrap().count()
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn key(i: usize) -> Vec<u8> {
+    format!("key:{i}").into_bytes()
+}
+
+fn value(i: usize) -> Vec<u8> {
+    // Some of every kind: empty, magazine classes, larger ones, pages of
+    // their own, and longer than a chunk.
+    let len = match i % 1000 {
+        0 => 70_000 + i,
+        1 => CHUNK + 12_345 + i,
+        2..20 => 2_000 + i,
+        20 => 0,
+        n => n,
+    };
+    (0..len).map(|j| (i + j) as u8).collect()
+}
+
+fn load(path: &Path, capacity: usize, shards: usize) -> Cache {
+    let mut c = Cache::for_tests(capacity, shards);
+    c.load(take_snapshot(path).unwrap().expect("a snapshot"))
+        .unwrap();
+    c
+}
+
+/// The queue's keys, front first.
+fn order(c: &Cache, queue: u8) -> Vec<Vec<u8>> {
+    let q = c.shards[0].q.lock();
+    let fifo = &q.fifo[queue as usize];
+    fifo.iter().map(|e| e.key().to_vec()).collect()
+}
+
+#[test]
+fn entries_of_every_size_come_back() {
+    let _alone = TESTS.lock();
+    let d = Dir::new("sizes");
+    const N: usize = 5_000;
+    // Another cache in the slab, which a save must leave alone.
+    let other = Cache::for_tests(64 << 20, 2);
+    let c = Cache::for_tests(256 << 20, 4);
+    for i in 0..N {
+        c.set(&key(i), &value(i)).unwrap();
+        other.set(&key(i), b"other").unwrap();
+    }
+    for i in (0..N).step_by(7) {
+        c.del(&key(i));
+    }
+    let held = c.get(&key(5)).unwrap();
+    let n = c.len();
+    let saved = c.save(&d.file()).unwrap();
+    assert_eq!(saved.entries, n as u64);
+    assert_eq!(std::fs::metadata(d.file()).unwrap().len(), saved.bytes);
+    assert_eq!(held.value(), value(5));
+    drop(held);
+    for i in 0..N {
+        assert_eq!(other.get(&key(i)).unwrap().value(), b"other");
+        other.set(&key(i), &value(i % 900 + 21)).unwrap();
+    }
+
+    // Into another number of shards.
+    let c = load(&d.file(), 256 << 20, 8);
+    assert_eq!(d.files(), 0);
+    assert_eq!(c.len(), n);
+    for i in 0..N {
+        match c.get(&key(i)) {
+            Some(e) => assert_eq!(e.value(), value(i), "{i}"),
+            None => assert!(i.is_multiple_of(7), "{i}"),
+        }
+        assert_eq!(other.get(&key(i)).unwrap().value(), value(i % 900 + 21));
+    }
+    // It works like any cache: written, deleted from, evicting, resized.
+    for i in 0..N {
+        if i % 3 == 0 {
+            assert_eq!(c.del(&key(i)), !i.is_multiple_of(7));
+        } else {
+            c.set(&key(i), b"new").unwrap();
+        }
+    }
+    c.rebalance();
+    for i in N..200_000 {
+        c.set(&key(i), &[1; 3_000]).unwrap();
+    }
+    assert!(c.stats().evictions > 0);
+    assert!(c.used_bytes() <= 256 << 20);
+}
+
+#[test]
+fn deadlines_hold_and_the_expired_are_not_saved() {
+    let _alone = TESTS.lock();
+    let d = Dir::new("ttl");
+    let c = Cache::for_tests(8 << 20, 2);
+    for i in 0..1_000 {
+        c.set_ex(&key(i), b"short", 1_000).unwrap();
+        c.set_ex(&key(i + 1_000), b"long", Ttl::with_early(60_000, 500))
+            .unwrap();
+        c.set(&key(i + 2_000), b"ever").unwrap();
+    }
+    c.advance(2_000);
+    assert_eq!(c.save(&d.file()).unwrap().entries, 2_000);
+
+    let c = load(&d.file(), 8 << 20, 2);
+    assert_eq!(c.len(), 2_000);
+    let left = c.ttl(&key(1_000)).unwrap().unwrap().get();
+    assert!((50_000..=58_100).contains(&left), "{left}");
+    let early = c.get(&key(1_000)).unwrap().early();
+    assert_eq!(early, Ttl::with_early(1, 500).early_ms());
+    assert_eq!(c.ttl(&key(2_000)), Some(None));
+    assert_eq!(c.save(&d.file()).unwrap().entries, 2_000);
+
+    // Expired while it was a file: loaded all the same, a miss, and
+    // reclaimed by the crawler.
+    let mut c = Cache::for_tests(8 << 20, 2);
+    c.advance(100_000);
+    let file = take_snapshot(&d.file()).unwrap().unwrap();
+    let mut b = [0; 8];
+    file.read_exact_at(&mut b, 16).unwrap();
+    let earlier = i64::from_le_bytes(b) - 200_000;
+    file.write_all_at(&earlier.to_le_bytes(), 16).unwrap();
+    c.load(file).unwrap();
+    assert_eq!(c.len(), 2_000);
+    assert!(c.get(&key(1_000)).is_none());
+    let mut crawler = c.crawler();
+    while crawler.step(&c) {}
+    assert_eq!((c.len(), c.stats().expired), (1_000, 1_000));
+}
+
+#[test]
+fn the_policy_comes_back() {
+    let _alone = TESTS.lock();
+    let d = Dir::new("policy");
+    const N: usize = 6_400;
+    let c = Cache::for_tests(4 << 20, 1);
+    for i in 0..N {
+        c.set(&key(i), &[0; 100]).unwrap();
+    }
+    {
+        // Half of it moved to FREQUENT, in order.
+        let mut q = c.shards[0].q.lock();
+        for i in 0..N / 2 {
+            let e = q.pop(RECENT).unwrap();
+            e.flags().store(HALF, Relaxed);
+            e.set_stage(if i.is_multiple_of(2) {
+                ADMITTED_ONCE
+            } else {
+                0
+            });
+            q.promote(e);
+        }
+        q.target = q.capacity / 5;
+    }
+    let (used, len) = (c.used_bytes(), c.len());
+    c.save(&d.file()).unwrap();
+
+    let c = load(&d.file(), 4 << 20, 1);
+    assert_eq!((c.used_bytes(), c.len()), (used, len));
+    for (queue, first) in [(FREQUENT, 0), (RECENT, N / 2)] {
+        let got = order(&c, queue);
+        assert_eq!(got.len(), N / 2);
+        for (at, k) in got.iter().enumerate() {
+            let i: usize = std::str::from_utf8(&k[4..]).unwrap().parse().unwrap();
+            let off = at.abs_diff(i - first);
+            assert!(off <= N / 2 / 64, "{i} at {at} of {queue}");
+            let e = c.get(k).unwrap();
+            let once = queue == FREQUENT && i.is_multiple_of(2);
+            assert_eq!(e.stage(), if once { ADMITTED_ONCE } else { 0 });
+        }
+    }
+    {
+        let q = c.shards[0].q.lock();
+        assert!(q.target.abs_diff(q.capacity / 5) <= q.capacity >> 15);
+        for (i, e) in q.fifo.iter().flat_map(|f| f.iter().enumerate()) {
+            assert_eq!(q.fifo[e.queue() as usize].find(e), Some(i));
+        }
+    }
+    c.save(&d.file()).unwrap();
+
+    // Into a smaller cache: the ones that were next to go are left out.
+    let small = used / 2;
+    let c = load(&d.file(), small, 1);
+    assert!(c.used_bytes() <= small && c.used_bytes() > small * 9 / 10);
+    let kept = |r: std::ops::Range<usize>| r.filter(|&i| c.get(&key(i)).is_some()).count();
+    let quarter = N / 4;
+    assert_eq!(kept(0..quarter - 100), 0, "FREQUENT's front");
+    assert_eq!(kept(2 * quarter..3 * quarter - 100), 0, "RECENT's front");
+    assert!(kept(quarter..2 * quarter) > quarter * 9 / 10);
+    assert!(kept(3 * quarter..N) > quarter * 9 / 10);
+}
+
+#[test]
+fn a_damaged_file_loads_what_it_can() {
+    let _alone = TESTS.lock();
+    let d = Dir::new("damaged");
+    let c = Cache::for_tests(64 << 20, 2);
+    for i in 0..20_000 {
+        c.set(&key(i), &[7; 200]).unwrap();
+    }
+    c.save(&d.file()).unwrap();
+    let whole = std::fs::read(d.file()).unwrap();
+    for (len, some) in [
+        (0, false),
+        (39, false),
+        (40, false),
+        (whole.len() - 1, true),
+    ] {
+        std::fs::write(d.file(), &whole[..len]).unwrap();
+        let mut c = Cache::for_tests(64 << 20, 2);
+        c.load(take_snapshot(&d.file()).unwrap().unwrap())
+            .unwrap_err();
+        assert_eq!(!c.is_empty(), some, "{len}");
+        for i in 0..20_000 {
+            assert!(c.get(&key(i)).is_none_or(|e| e.value() == [7; 200]));
+        }
+    }
+    // A record that claims more than its chunk has.
+    let mut bad = whole;
+    bad[FILE_HEADER + LEN + 12..][..4].fill(0xff);
+    std::fs::write(d.file(), &bad).unwrap();
+    let mut c = Cache::for_tests(64 << 20, 2);
+    c.load(take_snapshot(&d.file()).unwrap().unwrap())
+        .unwrap_err();
+}
+
+#[test]
+fn a_failed_save_leaves_nothing() {
+    let _alone = TESTS.lock();
+    let d = Dir::new("failed");
+    let fill = || {
+        let c = Cache::for_tests(16 << 20, 2);
+        for i in 0..10_000 {
+            c.set(&key(i), &[7; 200]).unwrap();
+        }
+        c
+    };
+    let full = OpenOptions::new().write(true).open("/dev/full").unwrap();
+    let e = fill().save_to(&full).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::StorageFull);
+    // It cannot replace a directory: the partial file goes.
+    std::fs::create_dir(d.file()).unwrap();
+    fill().save(&d.file()).unwrap_err();
+    assert_eq!(d.files(), 1);
+}
+
+/// An empty cache is saved and loaded, and what a killed save left is
+/// cleared away.
+#[test]
+fn nothing_to_save() {
+    let _alone = TESTS.lock();
+    let d = Dir::new("empty");
+    std::fs::write(partial(&d.file()), b"half").unwrap();
+    assert!(take_snapshot(&d.file()).unwrap().is_none());
+    assert_eq!(d.files(), 0);
+    let c = Cache::for_tests(1 << 20, 2);
+    assert_eq!(c.save(&d.file()).unwrap().entries, 0);
+    assert!(load(&d.file(), 1 << 20, 2).is_empty());
+}

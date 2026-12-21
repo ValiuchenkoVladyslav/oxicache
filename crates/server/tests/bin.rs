@@ -27,6 +27,7 @@ fn cmd(args: &[&str], env: &[(&str, &str)]) -> Command {
         .env_remove("OXICACHE_IDLE_TIMEOUT")
         .env_remove("OXICACHE_MAX_CONNS")
         .env_remove("OXICACHE_TLS_CERT")
+        .env_remove("OXICACHE_SNAPSHOT")
         .env_remove("RUST_LOG")
         .envs(env.iter().copied())
         .stdout(Stdio::piped())
@@ -192,6 +193,73 @@ fn sigterm_drains_and_exits_cleanly() {
     assert!(ok, "{log}");
     assert!(log.contains("SIGTERM"), "{log}");
     assert!(log.contains("draining connections"), "{log}");
+}
+
+/// A directory of its own for `test`, on tmpfs or on disk.
+fn scratch(base: &str, test: &str) -> std::path::PathBuf {
+    let dir = std::path::Path::new(base).join(format!("oxicache-{test}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn a_snapshot_keeps_the_cache_across_a_restart() {
+    for base in ["/dev/shm", env!("CARGO_TARGET_TMPDIR")] {
+        let dir = scratch(base, "restart");
+        let file = dir.join("snapshot");
+        let env = [
+            ("OXICACHE_CAPACITY", "4M"),
+            ("OXICACHE_SNAPSHOT", file.to_str().unwrap()),
+        ];
+        let r = start(&env);
+        assert!(r.log.contains("starting empty"), "{}", r.log);
+        let (mut conn, status, _) = get(r.addr, b"k");
+        assert_eq!(status, Status::NotFound);
+        let set = wire::encode_set(b"k", b"kept");
+        conn.write_all(&wire::encode_header(Op::Set as u8, set.len()))
+            .unwrap();
+        conn.write_all(&set).unwrap();
+        let mut hdr = [0u8; wire::HEADER_LEN];
+        conn.read_exact(&mut hdr).unwrap();
+        assert_eq!(wire::decode_header(&hdr), (Status::Ok as u8, 0));
+        // Saved with a connection still open, which is cut off first.
+        let (ok, log) = r.signal("TERM");
+        assert!(ok && log.contains("snapshot saved entries=1"), "{log}");
+        drop(conn);
+
+        // A start that fails to bind does not lose it.
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = taken.local_addr().unwrap().to_string();
+        let err = fails(
+            &["--token", "t"],
+            &[env[0], env[1], ("OXICACHE_TCP_ADDR", &addr)],
+        );
+        assert!(err.contains("AddrInUse"), "{err}");
+
+        let r = start(&env);
+        assert!(r.log.contains("snapshot loaded entries=1"), "{}", r.log);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "loaded once");
+        let (_conn, status, value) = get(r.addr, b"k");
+        assert_eq!((status, &value[..]), (Status::Ok, &b"kept"[..]));
+        drop(r);
+
+        // One that is damaged costs the entries, not the start.
+        std::fs::write(&file, b"not a snapshot").unwrap();
+        let r = start(&env);
+        assert!(r.log.contains("only partly loaded"), "{}", r.log);
+        drop(r);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[test]
+fn a_snapshot_that_could_not_be_saved_fails_the_start() {
+    let err = fails(
+        &["--token", "t", "--snapshot", "/nonexistent/snapshot"],
+        &[("OXICACHE_TCP_ADDR", "127.0.0.1:0")],
+    );
+    assert!(err.contains("--snapshot: /nonexistent/snapshot"), "{err}");
 }
 
 #[test]
