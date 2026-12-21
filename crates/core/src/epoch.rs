@@ -118,9 +118,12 @@ impl Slot {
 }
 
 /// Move the global epoch on from `e` if every pinned thread has seen it.
-/// The caller read `e` after a `SeqCst` fence, which orders its unlinks
-/// before the slot reads and pairs with the fence every pin makes after
-/// writing its slot. Returns the global epoch after the attempt.
+/// The caller read `e` before a `SeqCst` fence, which pairs with the fence
+/// every pin makes after writing its slot: a pin the slot reads miss made
+/// its fence later, so whatever it can find is unlinked, and sealed in a
+/// bag, by threads that see `e` or a later epoch. Read after the fence, `e`
+/// could be an epoch newer than the slots seen here. Returns the global
+/// epoch after the attempt.
 fn try_advance(e: u64) -> u64 {
     let mut p = SLOTS.load(Acquire);
     while !p.is_null() {
@@ -345,16 +348,17 @@ impl Local {
         if open.is_empty() && sealed.is_empty() && shared == NONE {
             return;
         }
-        // One fence for both: the unlinks of everything in the open bag
-        // come before the epoch read that seals it, and before the slot
-        // reads of `try_advance`.
+        // The epoch to move on from is read before the fence, for
+        // `try_advance`; the one that seals the open bag after it, so that
+        // the unlinks of everything in the bag come first.
+        let seen = EPOCH.0.load(Relaxed);
         fence(SeqCst);
         let e = EPOCH.0.load(Relaxed);
         if !open.is_empty() {
             let items = mem::replace(open, spare.pop().unwrap_or_default());
             sealed.push_back(Bag { epoch: e, items });
         }
-        let global = try_advance(e);
+        let global = try_advance(seen);
         // `global` may come from another thread's advance, read here with
         // `Relaxed`: pair with its `Release`, so that the unpins it saw
         // happen before what this frees.
