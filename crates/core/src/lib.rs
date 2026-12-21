@@ -82,7 +82,7 @@ pub use early::MAX_WINDOW_MS;
 pub use large::in_use as large_bytes;
 pub use lease::MAX_LEASE_MS;
 #[cfg(unix)]
-pub use shard::snapshot::{Saved, take_snapshot};
+pub use shard::snapshot::{Loaded, Saved, Snapshot};
 pub use shard::{Entry, MAX_KEY, TooLarge, Vacant};
 use shard::{Lapse, Retired, Shard, deadline};
 pub use slab::{Usage as SlabUsage, flush_thread_cache, usage as slab_usage};
@@ -340,11 +340,7 @@ impl Cache {
         let mut h = self.hasher.build_hasher();
         h.write(key);
         let hash = spread(h.finish(), key.len());
-        let idx = if self.shift == 64 {
-            0
-        } else {
-            (hash >> self.shift) as usize
-        };
+        let idx = self.shard_index(hash);
         debug_assert!(idx < self.shards.len());
         // SAFETY: `shards.len() == 2^(64 - shift)`, so `hash >> shift` is below it.
         (unsafe { self.shards.get_unchecked(idx) }, hash)
@@ -1027,7 +1023,7 @@ impl Cache {
         &self.shards[self.shard_index(hash)]
     }
 
-    #[inline]
+    #[inline(always)]
     fn shard_index(&self, hash: u64) -> usize {
         if self.shift == 64 {
             0

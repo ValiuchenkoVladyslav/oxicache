@@ -101,10 +101,14 @@ impl Drop for Running {
 impl Running {
     /// The HTTP listener's address, read from the log once it appears.
     fn http_addr(&mut self) -> SocketAddr {
-        loop {
-            if let Some(rest) = self.log.split("listening (http) addr=").nth(1) {
-                return rest.split_whitespace().next().unwrap().parse().unwrap();
-            }
+        self.log_until("listening (http) addr=");
+        let rest = self.log.split("listening (http) addr=").nth(1).unwrap();
+        rest.split_whitespace().next().unwrap().parse().unwrap()
+    }
+
+    /// Read the log up to a line with `what`.
+    fn log_until(&mut self, what: &str) {
+        while !self.log.contains(what) {
             let mut raw = String::new();
             assert!(
                 self.stdout.read_line(&mut raw).unwrap() > 0,
@@ -239,18 +243,76 @@ fn a_snapshot_keeps_the_cache_across_a_restart() {
 
         let r = start(&env);
         assert!(r.log.contains("snapshot loaded entries=1"), "{}", r.log);
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "loaded once");
+        assert!(!file.exists(), "loaded once");
         let (_conn, status, value) = get(r.addr, b"k");
         assert_eq!((status, &value[..]), (Status::Ok, &b"kept"[..]));
-        drop(r);
+        let (ok, log) = r.interrupt();
+        assert!(ok, "{log}");
 
         // One that is damaged costs the entries, not the start.
-        std::fs::write(&file, b"not a snapshot").unwrap();
+        let whole = std::fs::read(&file).unwrap();
+        std::fs::write(&file, &whole[..whole.len() - 1]).unwrap();
         let r = start(&env);
         assert!(r.log.contains("only partly loaded"), "{}", r.log);
         drop(r);
+
+        // Something else there is not the server's to replace.
+        std::fs::write(&file, b"my data").unwrap();
+        let err = fails(
+            &["--token", "t"],
+            &[env[0], env[1], ("OXICACHE_TCP_ADDR", "127.0.0.1:0")],
+        );
+        assert!(err.contains("not a snapshot"), "{err}");
+        assert_eq!(std::fs::read(&file).unwrap(), b"my data");
         std::fs::remove_dir_all(&dir).unwrap();
     }
+}
+
+/// A server started before the one it replaces is done waits for it and
+/// has its entries; a signal ends the wait.
+#[test]
+fn a_replacement_waits_for_the_snapshot() {
+    let dir = scratch("/dev/shm", "replace");
+    let file = dir.join("snapshot");
+    let env = [
+        ("OXICACHE_CAPACITY", "4M"),
+        ("OXICACHE_TCP_ADDR", "127.0.0.1:0"),
+        ("OXICACHE_TOKEN", "t"),
+        ("OXICACHE_SNAPSHOT", file.to_str().unwrap()),
+    ];
+    let old = start(&env);
+    let (mut conn, ..) = get(old.addr, b"k");
+    let set = wire::encode_set(b"k", b"kept");
+    conn.write_all(&wire::encode_header(Op::Set as u8, set.len()))
+        .unwrap();
+    conn.write_all(&set).unwrap();
+    conn.read_exact(&mut [0u8; wire::HEADER_LEN]).unwrap();
+
+    let addr = old.addr;
+    let waiting = || {
+        let mut child = cmd(&[], &env).spawn().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let stderr = child.stderr.take().unwrap();
+        let mut r = Running {
+            child,
+            stdout,
+            stderr,
+            addr,
+            log: String::new(),
+        };
+        r.log_until("waiting for the server");
+        r
+    };
+    let (ok, log) = waiting().signal("TERM");
+    assert!(ok && !log.contains("cache ready"), "{log}");
+
+    let mut new = waiting();
+    // Its connection is still open: it drains, then saves.
+    let (ok, log) = old.signal("TERM");
+    assert!(ok && log.contains("snapshot saved entries=1"), "{log}");
+    new.log_until("snapshot loaded entries=1");
+    drop(new);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

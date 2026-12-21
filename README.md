@@ -79,7 +79,7 @@ already sets it, so only bare-metal deployments need to.
 
 ### Warm restarts
 
-`--snapshot /dev/shm/oxicache` (tmpfs: survives the process, not the machine) or
+`--snapshot /run/oxicache/snapshot` (tmpfs: survives the process, not the machine) or
 `--snapshot /var/lib/oxicache/snapshot` (disk: survives both) keeps the cache across restarts:
 
 - On SIGTERM or SIGINT, once connections have drained (2 s at most), every unexpired entry is
@@ -88,18 +88,26 @@ already sets it, so only bare-metal deployments need to.
   complete; a save that fails or is killed leaves a cold start.
 - At startup the file is loaded before the listeners open, so clients are refused, not kept
   waiting, meanwhile. It is removed as loading begins, so it is never loaded twice, and tmpfs
-  memory is given back as it is read. Capacity and CPU count may have changed; with less capacity
-  the entries nearest to eviction are left out.
+  memory is given back as it is read. Capacity and CPU count may have changed. With less capacity
+  the entries nearest to eviction are left out. So are a few at the same capacity if the cache was
+  full: keys fall into other shards than before, and a shard given more than it holds drops its
+  coldest. That is next to none for small values, more the larger the values are for a shard (the
+  capacity over the CPU count). The log says how many (`left_out`).
+- The file is one server's, held through a `.lock` beside it from start to exit. A server started
+  while another holds it, such as the one it replaces, waits for that one to save and then loads
+  what it left. So a rollout that waits for the new server before it stops the old one needs a
+  file for each.
 - TTLs keep running in between, by the wall clock. What expired meanwhile is loaded and then goes
   as expired entries always do. Leases do not survive.
 
 A 1 GiB cache on tmpfs took 0.4 s to save and 0.8 to 1.6 s to load on 4 cores; a disk takes as long
 as it takes to write. Give the process that long before it is killed (`docker stop -t`,
-`TimeoutStopSec`, `terminationGracePeriodSeconds`). The directory must be writable, which is
-checked at startup, and have room for the cache: Docker's `/dev/shm` is 64 MiB unless `--shm-size`
-says otherwise, and goes with the container, so mount a volume or a host tmpfs there. The file
-holds the cached data unencrypted, readable by its owner alone. Each server needs a file of its
-own.
+`TimeoutStopSec`, `terminationGracePeriodSeconds`). The directory must exist and be
+writable, or the server refuses to start; it also does if there is anything else at that path,
+which it leaves alone. Use a directory of the server's own rather than one others can write to,
+such as `/dev/shm` itself. It needs room for the cache: Docker's `/dev/shm` is 64 MiB unless
+`--shm-size` says otherwise, and goes with the container, so mount a volume or a host tmpfs. The
+file holds the cached data unencrypted, readable by its owner alone.
 
 ### Container
 

@@ -1,5 +1,5 @@
 //! Writing a cache to a file at shutdown and filling one from it at
-//! startup: [`Cache::save`], [`take_snapshot`] and [`Cache::load`]. Both
+//! startup: [`Cache::save`] and [`Cache::load`], at a [`Snapshot`]. Both
 //! have the cache to themselves, so nothing here runs, or costs anything,
 //! while one is serving.
 //!
@@ -20,9 +20,9 @@
 //! of records. A record is 16 bytes (see [`Record`]), the key and the value.
 //! One longer than [`CHUNK`] has a chunk to itself. All in little endian.
 
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, ErrorKind};
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -66,6 +66,14 @@ pub struct Saved {
     pub entries: u64,
     /// The file's length.
     pub bytes: u64,
+}
+
+/// What [`Cache::load`] read.
+#[derive(Clone, Copy, Debug)]
+pub struct Loaded {
+    pub entries: usize,
+    /// Entries in the file that there was no room for.
+    pub left_out: usize,
 }
 
 struct FileHeader {
@@ -189,7 +197,7 @@ impl Record {
 
 #[cold]
 fn malformed() -> io::Error {
-    io::Error::new(ErrorKind::InvalidData, "not a whole snapshot")
+    io::Error::new(ErrorKind::InvalidData, "not a snapshot, or damaged")
 }
 
 /// The wall clock less a reading of the deadlines' clock.
@@ -214,41 +222,116 @@ fn on_threads<R: Send>(n: usize, work: impl Fn() -> R + Sync) -> Vec<R> {
     })
 }
 
-/// Where a snapshot is written until it is whole.
-fn partial(path: &Path) -> PathBuf {
+/// A place to keep a snapshot, held for this process alone until dropped:
+/// a server holds it from before it loads until it has saved, so that one
+/// started meanwhile neither misses nor breaks what this one is to leave.
+pub struct Snapshot {
+    path: PathBuf,
+    /// Locked, and left in place when dropped: removed, two processes could
+    /// each hold a lock on a file of this name.
+    _lock: File,
+}
+
+impl Snapshot {
+    /// Hold `path`, or `None` while another process does. An error also
+    /// says that [`Cache::save`] could not write there, while there is
+    /// time to mend it.
+    pub fn hold(path: &Path) -> io::Result<Option<Self>> {
+        let lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(beside(path, ".lock"))?;
+        check_ours(&lock)?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Error(e)) => return Err(e),
+        }
+        let held = Self {
+            path: path.to_owned(),
+            _lock: lock,
+        };
+        // What a save that was killed left goes too: on tmpfs it is memory.
+        drop(held.create()?);
+        std::fs::remove_file(held.partial())?;
+        Ok(Some(held))
+    }
+
+    /// Open the snapshot here, if there is one, for [`Cache::load`], and
+    /// remove it from its directory: it is loaded once at most, however the
+    /// process ends, since the cache moves on from it. A file that is no
+    /// snapshot, or another user's, is an error and stays.
+    pub fn take(&self) -> io::Result<Option<File>> {
+        let open = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&self.path);
+        let file = match open {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            r => r?,
+        };
+        check_ours(&file)?;
+        FileHeader::read(&file).map_err(|e| match e.kind() {
+            ErrorKind::UnexpectedEof => malformed(),
+            _ => e,
+        })?;
+        std::fs::remove_file(&self.path)?;
+        // Before any of it is loaded: a power cut must not bring it back.
+        self.sync_dir()?;
+        Ok(Some(file))
+    }
+
+    /// Where the snapshot is written until it is whole.
+    fn partial(&self) -> PathBuf {
+        beside(&self.path, ".tmp")
+    }
+
+    /// The [`partial`](Self::partial) file, new, for this user alone: it
+    /// holds what clients need a token for.
+    fn create(&self) -> io::Result<File> {
+        let path = self.partial();
+        match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        let mut o = OpenOptions::new();
+        o.write(true).create_new(true).mode(0o600).open(path)
+    }
+
+    /// Have the names in the directory survive a power cut as they are now.
+    fn sync_dir(&self) -> io::Result<()> {
+        let dir = match self.path.parent() {
+            Some(d) if !d.as_os_str().is_empty() => d,
+            _ => Path::new("."),
+        };
+        File::open(dir)?.sync_all()
+    }
+}
+
+/// `path` with `suffix` added to its name.
+fn beside(path: &Path, suffix: &str) -> PathBuf {
     let mut p = path.as_os_str().to_owned();
-    p.push(".tmp");
+    p.push(suffix);
     p.into()
 }
 
-/// A new file at `path`, in place of any there, for this user alone: it
-/// holds what clients need a token for.
-fn create(path: &Path) -> io::Result<File> {
-    match std::fs::remove_file(path) {
-        Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
-        _ => {}
+/// Fail unless `file` is a plain file of this user's: others may be able to
+/// create files where a snapshot is kept.
+fn check_ours(file: &File) -> io::Result<()> {
+    let m = file.metadata()?;
+    if !m.is_file() {
+        return Err(io::Error::new(ErrorKind::InvalidInput, "not a plain file"));
     }
-    let mut o = OpenOptions::new();
-    o.write(true).create_new(true).mode(0o600).open(path)
-}
-
-/// Open the snapshot at `path`, if there is one, for [`Cache::load`], and
-/// remove it from its directory: it is loaded once at most, however the
-/// process ends, since the cache moves on from it. An error also says that
-/// [`Cache::save`] could not write there, while there is time to mend it.
-pub fn take_snapshot(path: &Path) -> io::Result<Option<File>> {
-    // What a save that was killed left goes too: on tmpfs it is memory.
-    let probe = partial(path);
-    drop(create(&probe)?);
-    std::fs::remove_file(&probe)?;
-    match OpenOptions::new().read(true).write(true).open(path) {
-        Ok(f) => {
-            std::fs::remove_file(path)?;
-            Ok(Some(f))
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
+    // SAFETY: only returns the user's id.
+    if m.uid() != unsafe { libc::geteuid() } {
+        let e = "the file belongs to another user";
+        return Err(io::Error::new(ErrorKind::PermissionDenied, e));
     }
+    Ok(())
 }
 
 /// The file being written, shared by the threads that do.
@@ -374,6 +457,8 @@ struct Source<'a> {
     /// Records ranked below are left out: the cache is smaller than the
     /// one that was saved, and these were the next to go.
     from_rank: u64,
+    /// Records read.
+    entries: AtomicU64,
 }
 
 impl Source<'_> {
@@ -411,6 +496,7 @@ impl Source<'_> {
         self.file.read_exact_at(buf, from)?;
         punch(self.file, from, len);
         let mut rest = &buf[..];
+        let mut entries = 0;
         while let Some((head, data)) = rest.split_first_chunk() {
             let r = Record::decode(head);
             let (klen, vlen) = (r.key_len(), r.vlen as usize);
@@ -420,6 +506,7 @@ impl Source<'_> {
             let (key, data) = data.split_at(klen);
             let (value, data) = data.split_at(vlen);
             rest = data;
+            entries += 1;
             if r.rank() < self.from_rank {
                 continue;
             }
@@ -428,18 +515,16 @@ impl Source<'_> {
             r.restore(&e);
             built[cache.shard_index(hash)].push(e);
         }
+        self.entries.fetch_add(entries, Relaxed);
         // Each chunk from another shard on, so that the threads, which read
         // one after the other, seldom want the same one.
         let first = from as usize / CHUNK % built.len();
+        let mut whole = rest.is_empty();
         let guard = epoch::pin();
         for i in (first..built.len()).chain(0..first) {
-            cache.shards[i].restore(&mut built[i], &guard);
+            whole &= cache.shards[i].restore(&mut built[i], &guard);
         }
-        if rest.is_empty() {
-            Ok(())
-        } else {
-            Err(malformed())
-        }
+        if whole { Ok(()) } else { Err(malformed()) }
     }
 
     /// Read the one record of a chunk longer than [`CHUNK`], its value
@@ -452,6 +537,7 @@ impl Source<'_> {
         if len != RECORD + r.key_len() + vlen {
             return Err(malformed());
         }
+        self.entries.fetch_add(1, Relaxed);
         let mut key = vec![0; r.key_len()];
         from += RECORD as u64;
         self.file.read_exact_at(&mut key, from)?;
@@ -473,8 +559,11 @@ impl Source<'_> {
         let (shard, hash) = cache.locate(&key);
         let e = v.finish(hash, r.deadline(self.shift));
         r.restore(&e);
-        shard.restore(&mut vec![e], &epoch::pin());
-        Ok(())
+        if shard.restore(&mut vec![e], &epoch::pin()) {
+            Ok(())
+        } else {
+            Err(malformed())
+        }
     }
 }
 
@@ -500,24 +589,24 @@ fn punch(file: &File, from: u64, len: usize) {
 }
 
 impl Cache {
-    /// Write the cache's entries, but for the expired, to a file at `path`
-    /// for [`load`](Self::load), and drop the cache.
+    /// Write the cache's entries, but for the expired, to a file at `to` for
+    /// [`load`](Self::load), and drop the cache.
     ///
     /// Memory does not grow by the file, even where the file is memory
     /// (tmpfs): the entries' is given back as they are written. The file
-    /// appears at `path` once it is whole and on its device; until then,
+    /// appears there once it is whole and on its device; until then,
     /// and if this fails, there is at most a `.tmp` beside it.
-    pub fn save(self, path: &Path) -> io::Result<Saved> {
+    pub fn save(self, to: &Snapshot) -> io::Result<Saved> {
         let _alone = SAVES.lock();
-        let tmp = partial(path);
-        let file = create(&tmp)?;
+        let file = to.create()?;
         let r = self.save_to(&file).and_then(|saved| {
             file.sync_all()?;
-            std::fs::rename(&tmp, path)?;
+            std::fs::rename(to.partial(), &to.path)?;
+            to.sync_dir()?;
             Ok(saved)
         });
         if r.is_err() {
-            let _ = std::fs::remove_file(&tmp);
+            let _ = std::fs::remove_file(to.partial());
         }
         r
     }
@@ -595,14 +684,16 @@ impl Cache {
     }
 
     /// Fill the cache, new and empty, from the `file` that
-    /// [`take_snapshot`] opened. The capacity and the number of shards may
-    /// differ from the saved cache's; in a smaller one the entries that
-    /// were nearest to eviction are left out.
+    /// [`Snapshot::take`] opened. The capacity and the number of shards may
+    /// differ from the saved cache's. Keys fall into other shards than they
+    /// did, so even at the same capacity some shards may be given more than
+    /// they hold; those leave out the entries that were nearest to
+    /// eviction, as a smaller cache does, and any too large for a shard.
     ///
     /// Entries are taken as they were written: those that have expired
     /// since are loaded and go as expired entries do. On an error the
     /// entries loaded before it stay.
-    pub fn load(&mut self, file: File) -> io::Result<()> {
+    pub fn load(&mut self, file: File) -> io::Result<Loaded> {
         let header = FileHeader::read(&file)?;
         let over = header.cost.saturating_sub(self.capacity as u64);
         let from_rank = (u128::from(over) << SLOT_BITS) / u128::from(header.cost.max(1));
@@ -610,8 +701,9 @@ impl Cache {
             file: &file,
             at: Mutex::new(FILE_HEADER as u64),
             end: header.end,
-            shift: header.wall - wall_less(self.now()),
+            shift: header.wall.saturating_sub(wall_less(self.now())),
             from_rank: from_rank as u64,
+            entries: AtomicU64::new(0),
         };
         let (n, cache) = (threads(self.capacity), &*self);
         let read = on_threads(n, || {
@@ -620,7 +712,6 @@ impl Cache {
             while let Some((from, len)) = source.next()? {
                 source.load(cache, from, len, &mut buf, &mut built)?;
             }
-            crate::slab::flush_thread_cache();
             Ok(())
         });
         let left = Mutex::new(cache.shards.iter());
@@ -629,7 +720,9 @@ impl Cache {
                 let Some(shard) = left.lock().next() else {
                     return;
                 };
-                shard.arrange(header.target);
+                let guard = epoch::pin();
+                shard.arrange(header.target, &guard);
+                guard.flush();
             }
         });
         let (used, live) = self.usage();
@@ -639,7 +732,12 @@ impl Cache {
         self.loaded = used - live;
         // The peak `rebalance` first sees is not this one's.
         heap::peak();
-        read.into_iter().collect()
+        read.into_iter().collect::<io::Result<()>>()?;
+        let entries = self.len();
+        Ok(Loaded {
+            entries,
+            left_out: source.entries.into_inner() as usize - entries,
+        })
     }
 }
 
@@ -701,12 +799,14 @@ impl Shard {
         }
     }
 
-    /// Append `entries`, from a snapshot, to their queues while there is
-    /// room, keeping their ranks where their slots belong until
-    /// [`arrange`](Self::arrange).
-    fn restore(&self, entries: &mut Vec<Entry>, guard: &Guard) {
+    /// Append `entries`, from a snapshot, to their queues, keeping their
+    /// ranks where their slots belong, until [`arrange`](Self::arrange)
+    /// makes room for the best of them. Returns whether each key was new,
+    /// as those of a snapshot are; the rest is dropped at one that was not.
+    fn restore(&self, entries: &mut Vec<Entry>, guard: &Guard) -> bool {
+        let mut fresh = true;
         if entries.is_empty() {
-            return;
+            return fresh;
         }
         let mut q = self.q.lock();
         for i in 0..entries.len() {
@@ -715,7 +815,7 @@ impl Shard {
             }
             let e = entries[i].clone();
             let cost = e.cost();
-            if q.used() + cost > q.capacity {
+            if cost > q.capacity {
                 continue;
             }
             if e.deadline() != 0 {
@@ -725,52 +825,73 @@ impl Shard {
             let rank = e.slot();
             q.enqueue(e.queue(), e.clone(), cost);
             e.set_slot(rank);
-            if let Inserted::Replaced(old) | Inserted::Displaced(old) =
-                self.index.insert(&mut q.w, e.hash(), e, guard)
-            {
-                // Hashes that collide, which is rare: `old` has no slot to
-                // be found by yet.
+            let (old, new) = match self.index.insert(&mut q.w, e.hash(), e, guard) {
+                Inserted::New(_) => (None, true),
+                Inserted::Displaced(old) => (Some(old), true),
+                Inserted::Replaced(old) => (Some(old), false),
+            };
+            if let Some(old) = old {
+                // Rare, so a walk will do: `old` has no slot to be found by
+                // yet.
                 let fifo = &q.fifo[old.queue() as usize];
                 let is_old = |&i: &usize| fifo.get(i).is_some_and(|x| Entry::ptr_eq(x, &old));
                 let i = (0..fifo.len()).find(is_old).expect("in its queue");
                 old.set_slot(fifo.popped + i as u64);
                 q.mark_dead(old, guard);
             }
+            if !new {
+                fresh = false;
+                break;
+            }
         }
+        self.take(&mut q);
         drop(q);
         entries.clear();
+        fresh
     }
 
     /// Put the queues in the order of the ranks [`restore`](Self::restore)
-    /// left, and RECENT's target where it was.
-    fn arrange(&self, target: u64) {
+    /// left, evict the lowest ranks of both if they are over the capacity,
+    /// and set RECENT's target.
+    fn arrange(&self, target: u64, guard: &Guard) {
         const BUCKETS: usize = 64;
         let mut q = self.q.lock();
+        let q = &mut *q;
         q.target = ((q.capacity as u128 * u128::from(target.min(1 << 16))) >> 16) as usize;
+        let mut ranked: [[Fifo; 2]; BUCKETS] = std::array::from_fn(|_| Default::default());
         for queue in [RECENT, FREQUENT] {
-            let mut buckets: [Fifo; BUCKETS] = std::array::from_fn(|_| Fifo::default());
-            let Queues { fifo, spare, .. } = &mut *q;
-            let fifo = &mut fifo[queue as usize];
-            while fifo.len() > 0 {
-                if let Some(e) = fifo.get(AHEAD) {
+            while q.fifo[queue as usize].len() > 0 {
+                if let Some(e) = q.fifo[queue as usize].get(AHEAD) {
                     e.prefetch_header();
                 }
-                if let Some(e) = fifo.pop_front(spare) {
+                if let Some(e) = q.pop(queue) {
                     let b = (e.slot() as usize * BUCKETS) >> SLOT_BITS;
-                    buckets[b].push_back(e, spare);
-                }
-            }
-            for mut b in buckets {
-                while b.len() > 0 {
-                    if let Some(e) = b.get(AHEAD) {
-                        e.prefetch_header();
-                    }
-                    if let Some(e) = b.pop_front(spare) {
-                        fifo.push_back(e, spare);
-                    }
+                    ranked[b][queue as usize].push_back(e, &mut q.spare);
                 }
             }
         }
+        let cx = Cx {
+            index: &self.index,
+            guard,
+            ms: 0,
+        };
+        for (queue, b) in ranked.iter_mut().flat_map(|b| (RECENT..).zip(b)) {
+            while b.len() > 0 {
+                if let Some(e) = b.get(AHEAD) {
+                    e.prefetch_header();
+                }
+                let Some(e) = b.pop_front(&mut q.spare) else {
+                    continue;
+                };
+                if q.used() > q.capacity {
+                    q.drop_popped(e, None, &cx);
+                    q.evicted += 1;
+                } else {
+                    q.push(queue, e);
+                }
+            }
+        }
+        self.take(q);
     }
 }
 

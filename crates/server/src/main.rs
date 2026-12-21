@@ -12,8 +12,9 @@ use std::time::{Duration, Instant};
 
 use clap::Parser;
 use clap::builder::NonEmptyStringValueParser;
+use oxicache_core::Snapshot;
 use oxicache_server::{Cache, HttpServer, Options, Server};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -96,8 +97,19 @@ fn main() -> Result<()> {
         .map(oxicache_server::tls::server_config)
         .transpose()
         .map_err(|e| format!("--tls-cert: {e}"))?;
-    if let Some(path) = &args.snapshot {
-        load(&mut cache, path).map_err(|e| format!("--snapshot: {}: {e}", path.display()))?;
+    let failed = |e: std::io::Error| {
+        let path = args.snapshot.as_deref().unwrap_or(Path::new(""));
+        format!("--snapshot: {}: {e}", path.display())
+    };
+    let snapshot = match &args.snapshot {
+        Some(path) => match hold(path, &signals).map_err(failed)? {
+            Some(s) => Some(s),
+            None => return Ok(()),
+        },
+        None => None,
+    };
+    if let Some(s) = &snapshot {
+        load(&mut cache, s).map_err(failed)?;
     }
     let cache = Arc::new(cache);
     // Reclaims expired entries nobody reads, and fits the entries' memory
@@ -111,10 +123,13 @@ fn main() -> Result<()> {
     let served = serve(&args, shards, &cache, opts, &signals);
     // Also when a listener could not be bound: the file it was loaded from
     // is gone.
-    if let Some(path) = &args.snapshot {
-        save(cache, path).map_err(|e| format!("--snapshot: {}: {e}", path.display()))?;
+    let saved = snapshot.map_or(Ok(()), |s| save(cache, &s).map_err(failed));
+    if served.is_err()
+        && let Err(e) = &saved
+    {
+        error!("{e}");
     }
-    served
+    served.and(saved.map_err(Into::into))
 }
 
 /// Serve `cache` until a signal arrives and the connections have drained.
@@ -156,20 +171,49 @@ fn serve(
     Ok(())
 }
 
-/// Fill `cache` from the snapshot at `path`, if there is one. Fails only if
-/// a snapshot could not be saved there either; one that cannot be read
-/// costs its entries, not the start.
-fn load(cache: &mut Cache, path: &Path) -> std::io::Result<()> {
-    let Some(file) = oxicache_core::take_snapshot(path)? else {
-        info!(path = %path.display(), "no snapshot, starting empty");
+/// Hold `path` for this server's snapshot, once a server that is using it,
+/// most likely the one this replaces, is done. `None` if a signal comes
+/// first.
+fn hold(path: &Path, signals: &libc::sigset_t) -> std::io::Result<Option<Snapshot>> {
+    let mut told = false;
+    loop {
+        if let Some(s) = Snapshot::hold(path)? {
+            info!(path = %path.display(), "holding the snapshot file");
+            return Ok(Some(s));
+        }
+        if !std::mem::replace(&mut told, true) {
+            warn!(path = %path.display(), "waiting for the server that holds the snapshot file");
+        }
+        let wait = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 50_000_000,
+        };
+        // SAFETY: an initialised set and a live timespec; no info wanted.
+        if unsafe { libc::sigtimedwait(signals, std::ptr::null_mut(), &wait) } > 0 {
+            return Ok(None);
+        }
+    }
+}
+
+/// Fill `cache` from the snapshot, if there is one. Fails only if there is
+/// something else in its place; one that is damaged costs its entries, not
+/// the start.
+fn load(cache: &mut Cache, snapshot: &Snapshot) -> std::io::Result<()> {
+    let Some(file) = snapshot.take()? else {
+        info!("no snapshot, starting empty");
         return Ok(());
     };
     let start = Instant::now();
     let read = cache.load(file);
-    let (entries, took) = (cache.len(), start.elapsed());
+    let took = start.elapsed();
     match read {
-        Ok(()) => info!(entries, ?took, "snapshot loaded"),
-        Err(e) => warn!(entries, "snapshot only partly loaded: {e}"),
+        Ok(l) => info!(
+            entries = l.entries,
+            left_out = l.left_out,
+            ?took,
+            "snapshot loaded"
+        ),
+        Err(e) => warn!(entries = cache.len(), "snapshot only partly loaded: {e}"),
     }
     Ok(())
 }
@@ -177,9 +221,9 @@ fn load(cache: &mut Cache, path: &Path) -> std::io::Result<()> {
 /// How long the threads that served get to let go of the cache.
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Write `cache` to `path`, once this is its last handle: the workers and
+/// Write `cache` to `snapshot`, once this is its last handle: the workers and
 /// the crawler drop theirs moments after the listeners are shut down.
-fn save(mut cache: Arc<Cache>, path: &Path) -> std::io::Result<()> {
+fn save(mut cache: Arc<Cache>, snapshot: &Snapshot) -> std::io::Result<()> {
     let start = Instant::now();
     let cache = loop {
         match Arc::try_unwrap(cache) {
@@ -193,8 +237,8 @@ fn save(mut cache: Arc<Cache>, path: &Path) -> std::io::Result<()> {
         }
         std::thread::sleep(Duration::from_millis(1));
     };
-    info!(path = %path.display(), entries = cache.len(), "saving snapshot");
-    let saved = cache.save(path)?;
+    info!(entries = cache.len(), "saving snapshot");
+    let saved = cache.save(snapshot)?;
     info!(
         entries = saved.entries,
         bytes = saved.bytes,

@@ -18,8 +18,9 @@ impl Dir {
         self.0.join("snapshot")
     }
 
+    /// Files other than the lock.
     fn files(&self) -> usize {
-        std::fs::read_dir(&self.0).unwrap().count()
+        std::fs::read_dir(&self.0).unwrap().count() - 1
     }
 }
 
@@ -46,9 +47,13 @@ fn value(i: usize) -> Vec<u8> {
     (0..len).map(|j| (i + j) as u8).collect()
 }
 
-fn load(path: &Path, capacity: usize, shards: usize) -> Cache {
+fn hold(d: &Dir) -> Snapshot {
+    Snapshot::hold(&d.file()).unwrap().expect("free")
+}
+
+fn load(d: &Dir, capacity: usize, shards: usize) -> Cache {
     let mut c = Cache::for_tests(capacity, shards);
-    c.load(take_snapshot(path).unwrap().expect("a snapshot"))
+    c.load(hold(d).take().unwrap().expect("a snapshot"))
         .unwrap();
     c
 }
@@ -77,7 +82,7 @@ fn entries_of_every_size_come_back() {
     }
     let held = c.get(&key(5)).unwrap();
     let n = c.len();
-    let saved = c.save(&d.file()).unwrap();
+    let saved = c.save(&hold(&d)).unwrap();
     assert_eq!(saved.entries, n as u64);
     assert_eq!(std::fs::metadata(d.file()).unwrap().len(), saved.bytes);
     assert_eq!(held.value(), value(5));
@@ -88,7 +93,7 @@ fn entries_of_every_size_come_back() {
     }
 
     // Into another number of shards.
-    let c = load(&d.file(), 256 << 20, 8);
+    let c = load(&d, 256 << 20, 8);
     assert_eq!(d.files(), 0);
     assert_eq!(c.len(), n);
     for i in 0..N {
@@ -126,22 +131,22 @@ fn deadlines_hold_and_the_expired_are_not_saved() {
         c.set(&key(i + 2_000), b"ever").unwrap();
     }
     c.advance(2_000);
-    assert_eq!(c.save(&d.file()).unwrap().entries, 2_000);
+    assert_eq!(c.save(&hold(&d)).unwrap().entries, 2_000);
 
-    let c = load(&d.file(), 8 << 20, 2);
+    let c = load(&d, 8 << 20, 2);
     assert_eq!(c.len(), 2_000);
     let left = c.ttl(&key(1_000)).unwrap().unwrap().get();
     assert!((50_000..=58_100).contains(&left), "{left}");
     let early = c.get(&key(1_000)).unwrap().early();
     assert_eq!(early, Ttl::with_early(1, 500).early_ms());
     assert_eq!(c.ttl(&key(2_000)), Some(None));
-    assert_eq!(c.save(&d.file()).unwrap().entries, 2_000);
+    assert_eq!(c.save(&hold(&d)).unwrap().entries, 2_000);
 
     // Expired while it was a file: loaded all the same, a miss, and
     // reclaimed by the crawler.
     let mut c = Cache::for_tests(8 << 20, 2);
     c.advance(100_000);
-    let file = take_snapshot(&d.file()).unwrap().unwrap();
+    let file = hold(&d).take().unwrap().unwrap();
     let mut b = [0; 8];
     file.read_exact_at(&mut b, 16).unwrap();
     let earlier = i64::from_le_bytes(b) - 200_000;
@@ -179,9 +184,9 @@ fn the_policy_comes_back() {
         q.target = q.capacity / 5;
     }
     let (used, len) = (c.used_bytes(), c.len());
-    c.save(&d.file()).unwrap();
+    c.save(&hold(&d)).unwrap();
 
-    let c = load(&d.file(), 4 << 20, 1);
+    let c = load(&d, 4 << 20, 1);
     assert_eq!((c.used_bytes(), c.len()), (used, len));
     for (queue, first) in [(FREQUENT, 0), (RECENT, N / 2)] {
         let got = order(&c, queue);
@@ -202,11 +207,11 @@ fn the_policy_comes_back() {
             assert_eq!(q.fifo[e.queue() as usize].find(e), Some(i));
         }
     }
-    c.save(&d.file()).unwrap();
+    c.save(&hold(&d)).unwrap();
 
     // Into a smaller cache: the ones that were next to go are left out.
     let small = used / 2;
-    let c = load(&d.file(), small, 1);
+    let c = load(&d, small, 1);
     assert!(c.used_bytes() <= small && c.used_bytes() > small * 9 / 10);
     let kept = |r: std::ops::Range<usize>| r.filter(|&i| c.get(&key(i)).is_some()).count();
     let quarter = N / 4;
@@ -224,30 +229,112 @@ fn a_damaged_file_loads_what_it_can() {
     for i in 0..20_000 {
         c.set(&key(i), &[7; 200]).unwrap();
     }
-    c.save(&d.file()).unwrap();
+    c.save(&hold(&d)).unwrap();
     let whole = std::fs::read(d.file()).unwrap();
-    for (len, some) in [
-        (0, false),
-        (39, false),
-        (40, false),
-        (whole.len() - 1, true),
-    ] {
+    for (len, some) in [(40, false), (whole.len() - 1, true)] {
         std::fs::write(d.file(), &whole[..len]).unwrap();
         let mut c = Cache::for_tests(64 << 20, 2);
-        c.load(take_snapshot(&d.file()).unwrap().unwrap())
-            .unwrap_err();
+        c.load(hold(&d).take().unwrap().unwrap()).unwrap_err();
         assert_eq!(!c.is_empty(), some, "{len}");
         for i in 0..20_000 {
             assert!(c.get(&key(i)).is_none_or(|e| e.value() == [7; 200]));
         }
     }
     // A record that claims more than its chunk has.
-    let mut bad = whole;
+    let mut bad = whole.clone();
     bad[FILE_HEADER + LEN + 12..][..4].fill(0xff);
     std::fs::write(d.file(), &bad).unwrap();
     let mut c = Cache::for_tests(64 << 20, 2);
-    c.load(take_snapshot(&d.file()).unwrap().unwrap())
-        .unwrap_err();
+    c.load(hold(&d).take().unwrap().unwrap()).unwrap_err();
+
+    // An impossible clock, and the same chunk again: a key twice is no
+    // snapshot.
+    let n = u64::from_le_bytes(whole[FILE_HEADER..][..LEN].try_into().unwrap()) as usize;
+    let chunk = FILE_HEADER..FILE_HEADER + LEN + n;
+    let mut twice = whole[..chunk.end].to_vec();
+    twice.extend_from_slice(&whole[chunk]);
+    let end = twice.len() as u64;
+    twice[8..16].copy_from_slice(&end.to_le_bytes());
+    twice[16..24].copy_from_slice(&i64::MIN.to_le_bytes());
+    std::fs::write(d.file(), &twice).unwrap();
+    let mut c = Cache::for_tests(64 << 20, 2);
+    c.load(hold(&d).take().unwrap().unwrap()).unwrap_err();
+    assert!(!c.is_empty());
+}
+
+/// What is not a snapshot of ours is refused and left alone.
+#[test]
+fn only_a_snapshot_is_taken() {
+    let d = Dir::new("other");
+    let kept = d.0.join("kept");
+    std::fs::write(&kept, b"my data").unwrap();
+    let refused = |what: &str| {
+        let ino = || std::fs::symlink_metadata(d.file()).unwrap().ino();
+        let before = ino();
+        assert!(hold(&d).take().is_err(), "{what}");
+        assert_eq!(before, ino(), "{what}");
+    };
+    for text in [&b""[..], b"short", &[b'x'; 5_000]] {
+        std::fs::write(d.file(), text).unwrap();
+        refused("a file");
+        assert_eq!(std::fs::read(d.file()).unwrap(), text);
+    }
+    std::fs::remove_file(d.file()).unwrap();
+    std::os::unix::fs::symlink(&kept, d.file()).unwrap();
+    refused("a link");
+    assert_eq!(std::fs::read(&kept).unwrap(), b"my data");
+    std::fs::remove_file(d.file()).unwrap();
+    std::fs::create_dir(d.file()).unwrap();
+    refused("a directory");
+}
+
+#[test]
+fn one_holder_at_a_time() {
+    let d = Dir::new("held");
+    let first = hold(&d);
+    std::fs::write(first.partial(), b"being saved").unwrap();
+    assert!(Snapshot::hold(&d.file()).unwrap().is_none());
+    assert_eq!(std::fs::read(first.partial()).unwrap(), b"being saved");
+    drop(first);
+    hold(&d);
+}
+
+/// Shards that are given more than they hold, as keys fall into others
+/// than they were saved from, keep the entries furthest from eviction.
+#[test]
+fn an_overfull_shard_leaves_out_its_coldest() {
+    let _alone = TESTS.lock();
+    let d = Dir::new("skew");
+    let c = Cache::for_tests(16 << 20, 1);
+    const N: usize = 540;
+    for i in 0..N {
+        c.set(&key(i), &[1; 30_000]).unwrap();
+    }
+    assert_eq!(c.len(), N, "just fits");
+    c.save(&hold(&d)).unwrap();
+    let mut c = Cache::for_tests(16 << 20, 16);
+    let loaded = c.load(hold(&d).take().unwrap().unwrap()).unwrap();
+    assert_eq!(loaded.entries, c.len());
+    assert_eq!(loaded.entries + loaded.left_out, N);
+    assert!(loaded.left_out > 0, "never spread evenly");
+    for s in &c.shards {
+        let q = s.q.lock();
+        assert!(q.used() <= q.capacity);
+    }
+    // In each shard what is missing is colder than what it kept, to within
+    // a bucket.
+    let mut coldest = [usize::MAX; 16];
+    let shard = |i: usize| {
+        let at = std::ptr::from_ref(c.locate(&key(i)).0);
+        c.shards.iter().position(|s| std::ptr::eq(s, at)).unwrap()
+    };
+    let (kept, lost): (Vec<_>, Vec<_>) = (0..N).partition(|&i| c.get(&key(i)).is_some());
+    for i in kept {
+        coldest[shard(i)] = coldest[shard(i)].min(i);
+    }
+    for i in lost {
+        assert!(i <= coldest[shard(i)].saturating_add(N / 64 + 1), "{i}");
+    }
 }
 
 #[test]
@@ -266,7 +353,7 @@ fn a_failed_save_leaves_nothing() {
     assert_eq!(e.kind(), ErrorKind::StorageFull);
     // It cannot replace a directory: the partial file goes.
     std::fs::create_dir(d.file()).unwrap();
-    fill().save(&d.file()).unwrap_err();
+    fill().save(&hold(&d)).unwrap_err();
     assert_eq!(d.files(), 1);
 }
 
@@ -276,10 +363,10 @@ fn a_failed_save_leaves_nothing() {
 fn nothing_to_save() {
     let _alone = TESTS.lock();
     let d = Dir::new("empty");
-    std::fs::write(partial(&d.file()), b"half").unwrap();
-    assert!(take_snapshot(&d.file()).unwrap().is_none());
+    std::fs::write(beside(&d.file(), ".tmp"), b"half").unwrap();
+    assert!(hold(&d).take().unwrap().is_none());
     assert_eq!(d.files(), 0);
     let c = Cache::for_tests(1 << 20, 2);
-    assert_eq!(c.save(&d.file()).unwrap().entries, 0);
-    assert!(load(&d.file(), 1 << 20, 2).is_empty());
+    assert_eq!(c.save(&hold(&d)).unwrap().entries, 0);
+    assert!(load(&d, 1 << 20, 2).is_empty());
 }
