@@ -1,0 +1,19 @@
+[package]
+name = "enginebench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Standalone: not a member of the oxicache workspace.
+[workspace]
+
+[dependencies]
+# `test-util` for `Cache::advance`: the clock moves with the writes, so runs
+# are the same under callgrind. Every build compared pays the same for it.
+oxicache-core = { path = "../../crates/core", features = ["test-util"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = 1

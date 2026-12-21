@@ -4547,3 +4547,94 @@ goes away once `impl_trait_in_assoc_type` is stable: `Pending` becomes an
 `impl Future` and the boxes in `cmd.rs` and `Cluster::send` are dropped (TODO in
 `crates/client-rs/src/cmd.rs`). A hand-written future for the connected path would remove it
 sooner, at the cost of a second copy of `call`'s retry logic; not done.
+
+## Round 49: expired entries before live ones, and what the search costs (2026-12-21)
+
+`replace()` reclaimed an expired entry only when it was at the front of the queue it picked,
+so one behind a live front, or at the other queue's front, outlived live entries evicted ahead
+of it (50 live then 50 expiring entries, past the deadline: 10 writes evicted 10 live entries
+and reclaimed none). Before evicting a live entry the shard now clears the other queue's
+expired front too, and, once a deadline may have passed, searches both queues whole. A search
+runs at most once per quarter of the shard's slots in writes, and skips blocks whose deadline
+bound has not passed.
+
+Measured with `bench/ab` (added this round), this VM (4 vCPUs, Xeon), before `a13ab90` and
+after `962b76c`.
+
+### The engine's write path
+
+`bench/engine`: one shard, 8 MiB, 16 B keys, 100 B values, 250k writes over 400k keys after
+200k of warm-up; the clock moves with the writes (`Cache::advance`). Instructions are
+callgrind's, the measured loop only. Wall time is min / median of 21 alternating runs pinned to
+one CPU; the VM's spread is wide, so only `churn` and `mixed` are outside it.
+
+| scenario | Ir/op before | after | | ns/op before | after | live evictions | expired |
+|---|---|---|---|---|---|---|---|
+| no TTLs | 1,590.9 | 1,600.2 | +0.6 % | 159.6 / 255.1 | 162.3 / 250.6 | 221k → 221k | 0 → 0 |
+| all 1 h | 1,627.5 | 1,675.3 | +2.9 % | 167.5 / 254.2 | 196.3 / 260.4 | 221k → 221k | 0 → 0 |
+| 1-200 ms, clock +1 ms / 100 writes | 1,444.1 | 1,558.4 | +7.9 % | 184.2 / 247.2 | 196.0 / 291.1 | 0 → 0 | 221k → 233k |
+| half none, half 50 ms | 1,561.8 | 1,821.9 | +16.7 % | 212.4 / 284.0 | 264.4 / 355.9 | 109.4k → 99.8k | 112.0k → 117.7k |
+| 1M overwrites of 20k resident keys | 871.9 | 883.9 | +1.4 % | 137.0 / 202.4 | 120.2 / 195.3 | – | – |
+| 1M GETs | 244.4 | 244.4 | level | 50.2 / 93.6 | 48.3 / 88.1 | – | – |
+
+The cost is the search: in `mixed`, 23 walks of the whole shard, ~7M instructions each, part
+of it the reclaiming the expired entries would have cost later anyway. Searching only when the
+front entry would be evicted rather than promoted changed nothing (a search already pre-empts
+the eviction that set it off), and was not kept.
+
+### Hit ratio and replay time, synthetic traces
+
+The matrix of rounds 23-25, before and after (`bench/ab/matrix.sh`): 12 traces, 9 sizes,
+1/4/16 shards, 4M requests a cell, 324 cells. These traces have no TTLs, so the policy is the
+same: miss ratio B − A mean −0.00004, largest 0.0067 (`busy` at 114k items, where the index is
+fullest and the hash seed moves cells most). Replay time, summed over each trace's 27 cells,
+each cell's two builds run back to back on one CPU:
+
+| trace | before | after | | trace | before | after | |
+|---|---|---|---|---|---|---|---|
+| zipf | 31.7 s | 31.2 s | −1.6 % | lfu | 45.6 s | 45.2 s | −0.9 % |
+| onehit | 47.9 s | 46.9 s | −2.1 % | burst | 33.1 s | 33.3 s | +0.6 % |
+| scan | 42.2 s | 41.0 s | −2.8 % | burst2 | 27.8 s | 27.5 s | −1.1 % |
+| shift | 40.2 s | 39.9 s | −0.7 % | queue | 33.6 s | 33.7 s | +0.3 % |
+| loop | 37.1 s | 38.5 s | +3.8 % | turn | 37.3 s | 35.7 s | −4.3 % |
+| decay | 39.4 s | 39.2 s | −0.5 % | busy | 34.0 s | 34.3 s | +0.9 % |
+
+All 324: 449.9 s → 446.4 s (−0.8 %). Single cells move ±15 % between runs.
+
+### Production traces with TTLs
+
+Until this round the trace replay dropped the TTLs Twitter's and Meta's traces record. The
+in-process backends now replay them on the trace's clock (`bench/hitratio/README.md`). Meta
+`mc-1`, first 10M rows (4.4 hours; 99.9 % of writes have a TTL, many of 10-60 minutes),
+2M rows of warm-up, 4 shards (`bench/ab/traces.sh`):
+
+| MiB | miss ratio before → after | byte miss ratio | byte LRU | live evictions | expired | replay |
+|---|---|---|---|---|---|---|
+| 16 | 0.2318 → 0.2313 | 0.1901 → 0.1896 | 0.2362 | 3.92M → 3.92M | 130k → 136k | 14.7 → 13.6 s |
+| 64 | 0.1483 → 0.1477 | 0.0946 → 0.0939 | 0.1481 | 2.48M → 2.46M | 305k → 333k | 14.3 → 14.2 s |
+| 256 | 0.0971 → 0.0955 | 0.0304 → 0.0290 | 0.0965 | 1.27M → 1.23M | 567k → 645k | 13.0 → 14.4 s |
+| 1024 | 0.0745 → 0.0739 | 0.0124 → 0.0121 | 0.0738 | 167k → 110k | 533k → 692k | 14.5 → 14.3 s |
+
+With `TTL=0` the two builds agree within 0.0008 at every size. Twitter's full traces could not
+be fetched from this VM; the 1M-request sample of cluster 52 has TTLs of one day and more, so
+nothing expires in it and both builds give the same results.
+
+### Through the server
+
+`bench/ab/server.sh`: server on CPU 0, `oxicache-cli bench` on CPUs 1-3, 256 B values, 8 s,
+three rounds alternating; server CPU per request, median (the three runs):
+
+| workload | before | after | |
+|---|---|---|---|
+| GETs, 64 conns x 16 | 0.582 µs (0.594, 0.570, 0.582) | 0.579 µs (0.579, 0.569, 0.584) | level |
+| GETs, 256 x 1 | 4.33 µs (4.61, 4.33, 4.18) | 4.50 µs (4.50, 4.53, 4.40) | level |
+| 10 % SETs | 0.606 µs | 0.593 µs | level |
+| 50 % SETs, evicting, no TTL | 0.631 µs | 0.631 µs | level |
+| the same, every SET 2 s | 0.626 µs (0.638, 0.626, 0.622) | 0.648 µs (0.626, 0.648, 0.650) | +3.5 % |
+| the same, half the SETs 2 s | 0.614 µs (0.636, 0.612, 0.614) | 0.637 µs (0.638, 0.586, 0.637) | +3.7 % |
+
+### What is not covered
+
+- `PURGE_RATIO` (4) was not tuned: a larger one walks less and leaves expired entries behind
+  live ones for longer.
+- The full Twitter traces, and Meta's KV cache traces.

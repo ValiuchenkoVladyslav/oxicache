@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Build one revision for an A/B comparison (run from the repo root):
+#
+#   bench/ab/build.sh <rev> <dir>
+#
+# checks <rev> out in <dir>/src (a git worktree) and builds its server, CLI,
+# hit-ratio harness and engine bench into <dir>/target/release. The two
+# harnesses (bench/hitratio, bench/engine) are this checkout's, copied over
+# <rev>'s, so two builds differ only in the code under test. <rev>'s core
+# must have the `test-util` feature, which both harnesses take.
+# `git worktree remove --force <dir>/src` cleans up.
+set -euo pipefail
+rev=${1:?revision} out=$(realpath -m "${2:?output dir}")
+root=$(git rev-parse --show-toplevel)
+wt=$out/src
+mkdir -p "$out"
+[ -d "$wt" ] || git -C "$root" worktree add -q --detach "$wt" "$rev"
+rm -rf "$wt/bench/hitratio/src" "$wt/bench/engine"
+cp -r "$root/bench/hitratio/src" "$root/bench/hitratio/Cargo.toml" "$wt/bench/hitratio/"
+mkdir -p "$wt/bench/engine"
+cp -r "$root/bench/engine/src" "$root/bench/engine/Cargo.toml" "$wt/bench/engine/"
+export CARGO_TARGET_DIR=$out/target
+(cd "$wt" && cargo build --release -q -p oxicache-server -p oxicache-cli)
+(cd "$wt/bench/hitratio" && cargo build --release -q)
+(cd "$wt/bench/engine" && cargo build --release -q)
+echo "$out/target/release: $(git -C "$wt" rev-parse --short HEAD)"
