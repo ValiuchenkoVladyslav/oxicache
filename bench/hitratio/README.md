@@ -128,8 +128,7 @@ key + largest recorded value) and the miss ratio of an infinite cache. Sizes of 
 
 The three scripts share `fetch_prefix`, `find_trace` and `trace_run` from `common.sh`. The
 binary takes the format as its workload: `hitratio <backend> <size> twitter|meta|wiki <lines>
-[warm-up lines]` and `hitratio footprint twitter|meta|wiki`, with the trace on stdin (`trace`
-is still accepted for `twitter`).
+[warm-up lines]` and `hitratio footprint twitter|meta|wiki`, with the trace on stdin.
 
 ## Production traces (Meta)
 
