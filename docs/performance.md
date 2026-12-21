@@ -4619,6 +4619,9 @@ With `TTL=0` the two builds agree within 0.0008 at every size. Twitter's full tr
 be fetched from this VM; the 1M-request sample of cluster 52 has TTLs of one day and more, so
 nothing expires in it and both builds give the same results.
 
+The TTL replay was removed again afterwards: trace replays ignore TTLs, as before this round, so
+these numbers cannot be reproduced with the current harness.
+
 ### Through the server
 
 `bench/ab/server.sh`: server on CPU 0, `oxicache-cli bench` on CPUs 1-3, 256 B values, 8 s,

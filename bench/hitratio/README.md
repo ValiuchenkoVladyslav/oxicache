@@ -95,14 +95,8 @@ How a trace is replayed (`src/trace.rs`; the three formats are read by `src/form
 - `MAX_VALUE=<bytes>` makes every backend refuse larger values, as memcached refuses items over
   its `-I` (1 MiB by default): a GET of one is not filled, and a SET of one deletes the key, as
   memcached does. Unset, only memcached refuses them; `wiki.sh` sets it to 1000000.
-- TTLs (Twitter's and Meta's; Wikimedia's trace has none) are applied by the in-process
-  backends, `lib` and `lrub`, on a clock the trace drives: before each request the clock is
-  moved to the request's time, so an entry expires when the trace says, however fast the replay
-  runs. A write takes the TTL it records; a fill after a miss takes the TTL of the key's last
-  recorded write (none if none was seen), as the application would give it its usual one. `lrub`
-  drops expired entries before evicting live ones. Over TCP the servers keep their own clocks,
-  which a replay cannot drive, so TTLs are not sent to `oxi` or `mc`. `TTL=0` ignores TTLs
-  everywhere, as replays did before. `lib` and `lrub` lines report what expired.
+- TTLs are ignored: a replay runs far faster than the week it records, so trace time and the
+  servers' clocks cannot be matched.
 - Over TCP, requests go in batches of GETs of distinct keys (then their fills) or of writes,
   cut so that every backend applies the trace in its exact order.
 - Both servers get the same memory limit (`--capacity <MiB>M`, `-m <MiB>`); `run` prints the

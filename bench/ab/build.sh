@@ -7,7 +7,7 @@
 # hit-ratio harness and engine bench into <dir>/target/release. The two
 # harnesses (bench/hitratio, bench/engine) are this checkout's, copied over
 # <rev>'s, so two builds differ only in the code under test. <rev>'s core
-# must have the `test-util` feature, which both harnesses take.
+# must have the `test-util` feature, which bench/engine takes.
 # `git worktree remove --force <dir>/src` cleans up.
 set -euo pipefail
 rev=${1:?revision} out=$(realpath -m "${2:?output dir}")
