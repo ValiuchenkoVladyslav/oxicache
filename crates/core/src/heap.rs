@@ -22,3 +22,13 @@ pub(crate) fn peak() -> Option<usize> {
     #[cfg(not(all(target_os = "linux", not(miri))))]
     None
 }
+
+/// Give the allocator's free pages back to the kernel. No-op but on glibc.
+#[cfg(unix)]
+pub(crate) fn trim() {
+    #[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]
+    // SAFETY: only releases memory the allocator holds free.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}

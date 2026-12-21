@@ -1,0 +1,97 @@
+//! Saving to and loading from tmpfs, where the file is memory too, must not
+//! take the process and the file together past what the cache took: a server
+//! that is shutting down would be killed for it. Alone in its binary, as it
+//! reads the process's resident memory.
+#![cfg(target_os = "linux")]
+
+use std::fs::File;
+use std::num::NonZeroUsize;
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+use oxicache_core::{Cache, Snapshot};
+
+const MIB: usize = 1 << 20;
+const CAPACITY: usize = 192 * MIB;
+/// What a save may add, for the units its threads have in hand.
+const SAVING: usize = 12 * MIB;
+/// What a load may end or peak above that: the indexes grow, and a table is
+/// freed only once its successor is filled.
+const LOADING: usize = 32 * MIB;
+
+fn resident() -> usize {
+    let s = std::fs::read_to_string("/proc/self/status").unwrap();
+    let line = s.lines().find(|l| l.starts_with("RssAnon:")).unwrap();
+    let kb: usize = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+    kb << 10
+}
+
+/// The most that `taken` returned while `f` ran. It adds up what is read one
+/// after the other while memory moves between them, so it has to read where
+/// memory goes to before where it comes from: the other way round, some
+/// would be counted twice.
+fn peak(taken: impl Fn() -> usize + Sync, f: impl FnOnce()) -> usize {
+    let done = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let watch = s.spawn(|| {
+            let mut most = 0;
+            while !done.load(Relaxed) {
+                most = most.max(taken());
+                std::thread::sleep(std::time::Duration::from_micros(500));
+            }
+            most
+        });
+        f();
+        done.store(true, Relaxed);
+        watch.join().unwrap()
+    })
+}
+
+#[test]
+fn memory_stays_flat() {
+    let dir = format!("/dev/shm/oxicache-memory-{}", std::process::id());
+    let dir = Path::new(&dir);
+    let _ = std::fs::remove_dir_all(dir);
+    std::fs::create_dir(dir).unwrap();
+    let path = dir.join("snapshot");
+    let n = |n| NonZeroUsize::new(n).unwrap();
+    for len in [100, 3_000, 150_000, 5 * MIB] {
+        let c = Cache::new(n(CAPACITY), n(4));
+        let value = vec![7u8; len];
+        for i in 0..CAPACITY / (len + 60) * 9 / 10 {
+            c.set(&i.to_be_bytes(), &value).unwrap();
+        }
+        let snapshot = Snapshot::hold(&path).unwrap().unwrap();
+        let bytes =
+            |m: std::io::Result<std::fs::Metadata>| m.map_or(0, |m| m.blocks() as usize * 512);
+        let before = resident();
+        let expected = CAPACITY / 2..CAPACITY + SAVING;
+        assert!(expected.contains(&before), "{len}: {before}");
+        let tmp = dir.join("snapshot.tmp");
+        let taken = || {
+            let whole = bytes(std::fs::metadata(&path));
+            whole + bytes(std::fs::metadata(&tmp)) + resident()
+        };
+        let most = peak(taken, || {
+            c.save(&snapshot).unwrap();
+        });
+        assert!(most < before + SAVING, "saving {len}: {before} to {most}");
+
+        let file: File = snapshot.take().unwrap().unwrap();
+        let same = file.try_clone().unwrap();
+        let mut c = Cache::new(n(CAPACITY), n(4));
+        let most = peak(
+            || resident() + bytes(same.metadata()),
+            || {
+                c.load(file).unwrap();
+            },
+        );
+        assert!(most < before + LOADING, "loading {len}: {before} to {most}");
+        assert!(!c.is_empty());
+        // Gives its memory back, so that the next starts from none.
+        c.save(&snapshot).unwrap();
+        std::fs::remove_file(&path).unwrap();
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
