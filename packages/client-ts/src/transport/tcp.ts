@@ -472,10 +472,15 @@ export class TcpTransport implements Transport {
     this.reconnected++;
   }
 
-  /** Sleep `ms`, or less if `close()` comes first: nobody waits on a closed transport. */
+  /**
+   * Sleep `ms`, or less if `close()` comes first: nobody waits on a closed
+   * transport. Unref'd like the heartbeat, so a client left reconnecting to a
+   * server that is down does not keep the process alive.
+   */
   private backOff(ms: number): Promise<void> {
     return new Promise((resolve) => {
       const timer = setTimeout(() => this.wake?.(), ms);
+      timer.unref();
       this.wake = () => {
         clearTimeout(timer);
         this.wake = null;
