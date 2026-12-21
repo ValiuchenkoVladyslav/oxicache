@@ -27,14 +27,17 @@ fn resident() -> usize {
     kb << 10
 }
 
-/// The most `f` had resident, with what `file` says its file took then.
-fn peak(file: impl Fn() -> usize + Sync, f: impl FnOnce()) -> usize {
+/// The most that `taken` returned while `f` ran. It adds up what is read one
+/// after the other while memory moves between them, so it has to read where
+/// memory goes to before where it comes from: the other way round, some
+/// would be counted twice.
+fn peak(taken: impl Fn() -> usize + Sync, f: impl FnOnce()) -> usize {
     let done = AtomicBool::new(false);
     std::thread::scope(|s| {
         let watch = s.spawn(|| {
             let mut most = 0;
             while !done.load(Relaxed) {
-                most = most.max(resident() + file());
+                most = most.max(taken());
                 std::thread::sleep(std::time::Duration::from_micros(500));
             }
             most
@@ -65,9 +68,12 @@ fn memory_stays_flat() {
         let before = resident();
         let expected = CAPACITY / 2..CAPACITY + SAVING;
         assert!(expected.contains(&before), "{len}: {before}");
-        let on_disk =
-            || bytes(std::fs::metadata(dir.join("snapshot.tmp"))) + bytes(std::fs::metadata(&path));
-        let most = peak(on_disk, || {
+        let tmp = dir.join("snapshot.tmp");
+        let taken = || {
+            let whole = bytes(std::fs::metadata(&path));
+            whole + bytes(std::fs::metadata(&tmp)) + resident()
+        };
+        let most = peak(taken, || {
             c.save(&snapshot).unwrap();
         });
         assert!(most < before + SAVING, "saving {len}: {before} to {most}");
@@ -76,7 +82,7 @@ fn memory_stays_flat() {
         let same = file.try_clone().unwrap();
         let mut c = Cache::new(n(CAPACITY), n(4));
         let most = peak(
-            || bytes(same.metadata()),
+            || resident() + bytes(same.metadata()),
             || {
                 c.load(file).unwrap();
             },
