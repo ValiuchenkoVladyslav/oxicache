@@ -792,6 +792,9 @@ impl Worker {
             let idx = c.idx;
             drop(c);
             self.conns.remove(idx);
+            // What it held is free in the allocator now: have the next trim
+            // give that back, even if no more input comes.
+            self.trim_at.get_or_insert(self.now + TRIM_EVERY);
         } else {
             self.conns.put(c);
         }
@@ -1409,16 +1412,17 @@ impl Worker {
     }
 
     /// Trim the buffer ring every [`TRIM_EVERY`] while it has anything to
-    /// give back, and the allocator's free pages with it.
+    /// give back, and the allocator's free pages with it; also
+    /// [`TRIM_EVERY`] after a connection closed.
     fn trim(&mut self) {
         match self.trim_at {
             Some(t) if t <= self.now => {
                 self.bufs.trim();
-                oxicache_wire::io::trim_allocator();
+                let trimmed = oxicache_wire::io::trim_allocator();
                 // Chunks this worker cached may be in a span the slab is
                 // emptying, and an idle worker would keep them for good.
                 oxicache_core::flush_thread_cache();
-                self.trim_at = self.bufs.busy().then(|| self.now + TRIM_EVERY);
+                self.trim_at = (self.bufs.busy() || !trimmed).then(|| self.now + TRIM_EVERY);
             }
             None if self.bufs.busy() => self.trim_at = Some(self.now + TRIM_EVERY),
             _ => {}
