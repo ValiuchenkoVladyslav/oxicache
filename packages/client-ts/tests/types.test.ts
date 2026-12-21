@@ -4,7 +4,7 @@
  * includes this directory), which fails if any of them stops erroring.
  */
 import { expect, test } from "bun:test";
-import { type Client, op, type Value } from "../src/index";
+import { type Client, type Lease, op, type Value } from "../src/index";
 
 type Equal<A, B> =
   (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2
@@ -100,6 +100,69 @@ async function _shapes() {
   op.set("b", { fn: () => 1 });
   // @ts-expect-error one key and value per set; several go in a batch
   await c.set(["a", 1], ["b", 2]);
+
+  // Options: every field optional, the answer typed by what was given.
+  const s0 = await c.set("k", 1);
+  assertType<Equal<typeof s0, void>>();
+  const s1 = await c.set("k", 1, {});
+  assertType<Equal<typeof s1, void>>();
+  const s2 = await c.set("k", 1, { ttl: 1000 });
+  assertType<Equal<typeof s2, void>>();
+  const s3 = await c.set("k", 1, { ttl: 1000, early: 50 });
+  assertType<Equal<typeof s3, void>>();
+  const s4 = await c.set("k", 1, { lease: 1n });
+  assertType<Equal<typeof s4, boolean>>();
+  const s5 = await c.set("k", 1, { ttl: 1000, early: 50, lease: 1n });
+  assertType<Equal<typeof s5, boolean>>();
+  const g0 = await c.get<User>("k", {});
+  assertType<Equal<typeof g0, User | null>>();
+  const g1 = await c.get<User>("k", { lease: 5000 });
+  assertType<Equal<typeof g1, Lease<User>>>();
+  op.set("k", 1, { ttl: 1000, early: 50 });
+
+  await c.set("k", 1, { ttl: 1000, early: undefined });
+  const maybe = Math.random() > 0.5 ? 1000 : undefined;
+  await c.set("k", 1, maybe === undefined ? {} : { ttl: maybe, early: 50 });
+  const held = { ttl: 1000, early: 50 };
+  await c.set("k", 1, held);
+  const typed: { ttl: number; early?: number } = { ttl: 1000 };
+  await c.set("k", 1, typed);
+  await c.set("k", 1, { ttl: maybe });
+
+  // @ts-expect-error an early refresh window needs a ttl
+  await c.set("k", 1, { early: 50 });
+  // @ts-expect-error an early refresh window needs a ttl, not an undefined one
+  await c.set("k", 1, { ttl: undefined, early: 50 });
+  // @ts-expect-error `ttl` may be undefined while `early` is set
+  await c.set("k", 1, { ttl: maybe, early: 50 });
+  // @ts-expect-error an early refresh window needs a ttl, with a lease too
+  await c.set("k", 1, { early: 50, lease: 1n });
+  // @ts-expect-error a lease token is a bigint
+  await c.set("k", 1, { lease: 1 });
+  // @ts-expect-error a ttl is a number of milliseconds
+  await c.set("k", 1, { ttl: "1s" });
+  // @ts-expect-error unknown options are refused
+  await c.set("k", 1, { tll: 1000 });
+  // @ts-expect-error options come in an object, not positionally
+  await c.set("k", 1, 1000);
+  // @ts-expect-error a get has no ttl
+  await c.get("k", { ttl: 1000 });
+  // @ts-expect-error a get has no early refresh window
+  await c.get("k", { early: 50 });
+  // @ts-expect-error a get's lease is its length in ms, not a token
+  await c.get("k", { lease: 1n });
+  // @ts-expect-error options come in an object, not positionally
+  await c.get("k", 5000);
+  // @ts-expect-error a batch set takes no lease
+  op.set("k", 1, { ttl: 1000, lease: 1n });
+  // @ts-expect-error an early refresh window needs a ttl, in a batch too
+  op.set("k", 1, { early: 50 });
+  // @ts-expect-error del and getdel take no options
+  await c.del("k", { ttl: 1 });
+  // An options object built at runtime must be narrowed to a valid shape.
+  const loose = {} as { ttl?: number; early?: number };
+  // @ts-expect-error `early` may be set while `ttl` is not
+  await c.set("k", 1, loose);
 }
 
 test("types compile", () => {

@@ -15,8 +15,8 @@
   recomputes rather than all. A write or delete of the key cancels the token, so a slow refill
   computed from old data cannot land after an invalidation. Combined with early refresh, one
   reader refreshes a hot key while the rest keep reading it. The clients expose the two steps:
-  `get(..).lease(..)` then `set(..).lease(token)` in Rust, `leaseGet` then `leaseSet` in
-  TypeScript.
+  `get(..).lease(..)` then `set(..).lease(token)` in Rust, `get(k, { lease })` then
+  `set(k, v, { lease: token })` in TypeScript.
 - **Millisecond TTLs.** `SETEX` gives an entry a time to live. Expired entries go before any
   live one is evicted.
 - **The capacity bounds the process.** A chunk is as long as its entry (rounded up to 16
@@ -166,20 +166,20 @@ const c = await Client.connect(tcp({ hostname: "cache.internal", port: 4433, tok
 const c = await Client.connect(http({ url: "https://cache.internal:4434", token: "s3cret", tls: { ca } }));
 
 await c.set("user:7", { id: 7, name: "alice", joined: new Date() });
-await c.set("otp:7", 481516, 300_000);   // TTL in milliseconds; gone after 5 minutes
-await c.set("page:/", html, 3_600_000, 2_000);   // and early refresh over ~2 s (XFetch)
+await c.set("otp:7", 481516, { ttl: 300_000 });   // TTL in milliseconds; gone after 5 minutes
+await c.set("page:/", html, { ttl: 3_600_000, early: 2_000 });   // and early refresh over ~2 s (XFetch)
 const u = await c.get<User>("user:7");   // User | null
 const gone = await c.del("user:7");      // boolean
 const job = await c.getdel<Job>("job:3"); // Job | null, removed in the same step
 // one caller computes a missing key; the rest wait for its value (leases)
-const l = await c.leaseGet<Feed>("feed:7", 5_000);  // {kind: "hit" | "won" | "wait" | "miss", ...}
-if (l.kind === "won") await c.leaseSet("feed:7", l.token, await loadFeed(7), 600_000);  // false: invalidated
+const l = await c.get<Feed>("feed:7", { lease: 5_000 });  // {kind: "hit" | "won" | "wait" | "miss", ...}
+if (l.kind === "won") await c.set("feed:7", await loadFeed(7), { ttl: 600_000, lease: l.token });  // false: invalidated
 
 // any mix of ops in one round trip, answered in order and typed by position
 const [user, , , hits, dropped] = await c.batch([
   op.get<User>("user:7"),                // User | null
   op.set("seen:7", Date.now()),          // undefined
-  op.set("lock:7", 1, 10_000),           // undefined; with a TTL (and a window: 4th argument)
+  op.set("lock:7", 1, { ttl: 10_000 }),  // undefined; with a TTL (and `early`, as for set)
   op.get<number>("hits:7"),              // number | null
   op.del("tmp:7"),                       // boolean
   op.getdel<string>("once:7"),           // string | null
