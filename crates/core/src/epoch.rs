@@ -197,7 +197,7 @@ impl Bag {
 
     #[inline]
     fn expired(&self, global: u64) -> bool {
-        global.wrapping_sub(self.epoch) >= 2
+        two_behind(self.epoch, global)
     }
 
     /// Drop every item, keeping the vector for reuse.
@@ -206,6 +206,18 @@ impl Bag {
             d.run();
         }
     }
+}
+
+/// Whether the global epoch `global` is at least two past `epoch`, so no
+/// reader pinned at or before `epoch` is left.
+///
+/// `global` can be older than `epoch`: a flush works from the epoch it read,
+/// and meanwhile another thread can advance it and put a bag sealed with the
+/// newer one on the shared list. Such a bag is not old enough, so this must
+/// not subtract the other way round and wrap.
+#[inline]
+fn two_behind(epoch: u64, global: u64) -> bool {
+    global >= epoch.saturating_add(2)
 }
 
 /// A thread's side of the collector.
@@ -352,7 +364,7 @@ impl Local {
             bag.run();
             spare.push(bag.items);
         }
-        if shared != NONE && global.wrapping_sub(shared) >= 2 {
+        if shared != NONE && two_behind(shared, global) {
             collect_shared(global);
         }
     }
@@ -535,6 +547,22 @@ mod tests {
         seen.sort_unstable();
         seen.dedup();
         assert_eq!(seen.len(), 8);
+    }
+
+    /// A bag sealed after the epoch a flush read is not expired: the
+    /// difference must not wrap and make it look ancient.
+    #[test]
+    fn a_bag_newer_than_the_global_epoch_is_not_expired() {
+        let bag = |epoch| Bag {
+            epoch,
+            items: Vec::new(),
+        };
+        assert!(!bag(8).expired(7));
+        assert!(!bag(8).expired(8));
+        assert!(!bag(8).expired(9));
+        assert!(bag(8).expired(10));
+        assert!(!two_behind(9, 7));
+        assert!(two_behind(7, 9));
     }
 
     #[test]

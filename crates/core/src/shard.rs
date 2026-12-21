@@ -39,9 +39,10 @@
 //! without, so a TTL costs no memory). Readers treat an entry past it as
 //! absent. It is reclaimed — removed from the index, its budget released,
 //! counted as expired rather than evicted — wherever the shard next meets
-//! it: at the tail of either queue (so an expired entry always goes before
-//! a live one is evicted), when a reader finds it and the mutex is free, or
-//! when the crawler ([`Shard::crawl`]) walks past.
+//! it: at the tail of either queue, in a purge of both queues before a live
+//! entry is evicted while one may have expired ([`Queues::purge`]), when a
+//! reader finds it and the mutex is free, or when the crawler
+//! ([`Shard::crawl`]) walks past.
 
 use std::collections::VecDeque;
 use std::mem::MaybeUninit;
@@ -72,6 +73,9 @@ const ADAPT: usize = 4;
 /// whatever its bit says, which bounds the mutex hold of the write that
 /// follows a long run of reads.
 const SWEEP_MAX: usize = 256;
+/// Queue slots a [purge](Queues::purge) may walk per write since the last
+/// one: what bounds its cost, amortised, when deadlines keep passing.
+const PURGE_RATIO: usize = 4;
 
 /// Writes into RECENT for which a new entry stays young, or a quarter of
 /// RECENT's length if that is less. Short on purpose: it has to cover a
@@ -1065,6 +1069,21 @@ impl Fifo {
         (self.soonest[at / BLOCK] < ms, end.min(self.len))
     }
 
+    /// Set the bound of the block of slot `i` to `bound`, the least
+    /// `deadline - 1` of its entries, found by a walk over every slot it
+    /// has left: what lowered the bound may have gone since, and a block
+    /// whose bound stays low is read again by every walk.
+    #[inline]
+    fn set_due(&mut self, i: usize, bound: u64) {
+        self.soonest[(self.front + i) / BLOCK] = bound;
+    }
+
+    /// Whether slot `i` is the first this queue has left of its block.
+    #[inline]
+    fn block_start(&self, i: usize) -> bool {
+        i == 0 || (self.front + i).is_multiple_of(BLOCK)
+    }
+
     #[cfg(test)]
     fn iter(&self) -> impl Iterator<Item = &Entry> {
         (0..self.len).filter_map(|i| self.get(i))
@@ -1135,6 +1154,13 @@ struct Queues {
     /// Leases out on this shard's keys; every write and delete here
     /// cancels its key's.
     leases: Leases,
+    /// No entry in the queues has a deadline before this (`u64::MAX` for
+    /// none known): the earliest the last [purge](Self::purge) left, lowered
+    /// by each write since. A lower bound only, as entries that leave by
+    /// other ways do not raise it, so a purge it sets off may find nothing.
+    soonest: u64,
+    /// Writes since the last purge, which pay for the next one's walk.
+    since_purge: usize,
 }
 
 /// What reclaiming an expired entry at a queue tail needs besides the
@@ -1270,9 +1296,10 @@ impl Queues {
     /// tail hit twice, or once while [`admit_once`](Self::admit_once),
     /// moves to the back of FREQUENT; the first tail that does not is
     /// evicted, leaving a ghost. In FREQUENT an entry starts each pass one
-    /// hit short, so one more keeps it. Expired tails met on the way are
-    /// reclaimed first, and then count as the room made. Returns whether
-    /// anything was taken out.
+    /// hit short, so one more keeps it. Expired entries are reclaimed
+    /// before a live one is evicted, at either tail or, by a
+    /// [purge](Self::purge), anywhere, and then count as the room made.
+    /// Returns whether anything was taken out.
     fn replace(&mut self, cx: &Cx) -> bool {
         let expired = self.expired;
         let mut swept = 0;
@@ -1287,6 +1314,18 @@ impl Queues {
                 queue ^= 1;
                 if !self.live_front(queue, cx) {
                     return self.expired != expired;
+                }
+            }
+            // A live entry is about to leave. Expired ones go first: the
+            // other queue's tail, then, if a deadline has passed since the
+            // last purge and the writes since have paid for it, every entry
+            // in both queues.
+            if cx.ms != 0 {
+                self.live_front(queue ^ 1, cx);
+                if self.soonest <= cx.ms
+                    && self.since_purge.saturating_mul(PURGE_RATIO) >= self.slots()
+                {
+                    self.purge(cx);
                 }
             }
             if self.expired != expired {
@@ -1313,6 +1352,81 @@ impl Queues {
                 return true;
             }
         }
+    }
+
+    /// Slots in both queues, holes included: what a purge may walk.
+    #[inline]
+    fn slots(&self) -> usize {
+        self.fifo.iter().map(Fifo::len).sum()
+    }
+
+    /// Reclaim every expired entry in both queues, wherever it is, and
+    /// learn the earliest deadline left. A queue tail is all that
+    /// [`replace`](Self::replace) sees otherwise, and an expired entry
+    /// behind a live tail (written after it, or moved to FREQUENT) would
+    /// outlast live entries evicted ahead of it. Blocks with nothing due
+    /// are skipped unread, and those read get exact bounds again. Called
+    /// only once [`soonest`](Self::soonest) has passed, and once the writes
+    /// since the last purge are a [`PURGE_RATIO`]th of the slots, so that
+    /// what walking them costs is spread over those writes.
+    #[cold]
+    fn purge(&mut self, cx: &Cx) {
+        let mut soonest = u64::MAX;
+        for queue in [RECENT, FREQUENT] {
+            let mut pos = 0;
+            while pos < self.fifo[queue as usize].len() {
+                let fifo = &self.fifo[queue as usize];
+                let (due, end) = fifo.due(pos, cx.ms);
+                let bound = if due {
+                    let (n, bound) =
+                        self.reclaim_expired(queue, pos..end, cx.ms, cx.index, cx.guard);
+                    self.expired += n as u64;
+                    self.fifo[queue as usize].set_due(pos, bound);
+                    bound
+                } else {
+                    fifo.soonest[(fifo.front + pos) / BLOCK]
+                };
+                // Back from `deadline - 1` to a deadline (none stays none).
+                soonest = soonest.min(bound.saturating_add(1));
+                pos = end;
+            }
+        }
+        self.soonest = soonest;
+        self.since_purge = 0;
+    }
+
+    /// Reclaim the entries in slots `range` of `queue` expired at clock
+    /// reading `ms`, leaving holes as deletes do. Returns how many, and
+    /// the least `deadline - 1` (wrapping, as [`Fifo::soonest`] keeps it)
+    /// of the entries left in the range.
+    fn reclaim_expired(
+        &mut self,
+        queue: u8,
+        range: std::ops::Range<usize>,
+        ms: u64,
+        index: &Index,
+        guard: &Guard,
+    ) -> (usize, u64) {
+        let (mut n, mut bound) = (0, u64::MAX);
+        for i in range {
+            let Queues { w, fifo, .. } = self;
+            let fifo = &fifo[queue as usize];
+            if let Some(e) = fifo.get(i + AHEAD) {
+                e.prefetch_header();
+            }
+            let Some(e) = fifo.get(i) else {
+                continue;
+            };
+            if !e.expired(ms) {
+                bound = bound.min(e.deadline().wrapping_sub(1));
+                continue;
+            }
+            if let Some(h) = index.remove_if_same(w, e.hash(), e, None, guard) {
+                self.mark_dead(h, guard);
+                n += 1;
+            }
+        }
+        (n, bound)
     }
 
     /// Evict `e`, out of `queue` already, whose hit flags were `f`: out of
@@ -1524,6 +1638,8 @@ impl Shard {
                 expired: 0,
                 crawl: (RECENT, 0),
                 leases: Leases::new(),
+                soonest: u64::MAX,
+                since_purge: 0,
             }),
             has_ttl: AtomicBool::new(false),
             stats: ShardStats::default(),
@@ -1637,6 +1753,10 @@ impl Shard {
         let (hash, guard) = (entry.hash(), cx.guard);
         let cost = entry.cost();
         q.leases.cancel(hash);
+        q.since_purge = q.since_purge.saturating_add(1);
+        if entry.deadline() != 0 {
+            q.soonest = q.soonest.min(entry.deadline());
+        }
         // Replace first, releasing the old entry's budget before eviction:
         // overwriting a key at full capacity must not evict `cost` bytes of
         // neighbours on top of the entry it replaces.
@@ -1987,21 +2107,11 @@ impl Shard {
                 continue;
             }
             let end = block_end.min(pos + budget - read);
-            for i in pos..end {
-                let Queues {
-                    w, fifo: queues, ..
-                } = &mut *q;
-                let fifo = &queues[queue as usize];
-                if let Some(e) = fifo.get(i + AHEAD) {
-                    e.prefetch_header();
-                }
-                let Some(e) = fifo.get(i).filter(|e| e.expired(ms)) else {
-                    continue;
-                };
-                if let Some(h) = self.index.remove_if_same(w, e.hash(), e, None, guard) {
-                    q.mark_dead(h, guard);
-                    c.expired += 1;
-                }
+            let whole = fifo.block_start(pos) && end == block_end;
+            let (n, bound) = q.reclaim_expired(queue, pos..end, ms, &self.index, guard);
+            c.expired += n;
+            if whole {
+                q.fifo[queue as usize].set_due(pos, bound);
             }
             c.scanned += end - pos;
             read += end - pos;
@@ -3319,6 +3429,37 @@ mod tests {
         assert_eq!(s.len(), 100);
         assert!((50..150).all(|i| get(&s, &key(i)).is_some()));
         assert!(s.used_bytes() <= cap);
+    }
+
+    /// Expired entries behind live ones in their queue, which no tail
+    /// reaches, still go before a live entry is evicted.
+    #[test]
+    fn expired_entries_behind_live_ones_go_before_them() {
+        let cap = 100 * cost_of(key(0).len(), 100);
+        let s = Shard::new(cap);
+        // Fifty that never expire, then fifty that expire at 10: full.
+        for i in 0..50 {
+            set_ttl(&s, i, 100, 0, 1);
+        }
+        for i in 50..100 {
+            set_ttl(&s, i, 100, 10, 1);
+        }
+        for i in 100..110 {
+            set_ttl(&s, i, 100, 0, 20);
+        }
+        assert_eq!(s.stats.evictions.load(Relaxed), 0);
+        assert_eq!(s.stats.expired.load(Relaxed), 50);
+        assert!((0..50).chain(100..110).all(|i| get(&s, &key(i)).is_some()));
+        assert_eq!(s.len(), 60);
+        assert!(s.used_bytes() <= cap);
+        // Nothing left has a deadline, and the purge learnt it: the next
+        // writes evict without walking a queue.
+        assert_eq!(s.q.lock().soonest, u64::MAX);
+        for i in 110..160 {
+            set_ttl(&s, i, 100, 0, 30);
+        }
+        assert_eq!(s.stats.evictions.load(Relaxed), 10);
+        assert_eq!(s.len(), 100);
     }
 
     #[test]

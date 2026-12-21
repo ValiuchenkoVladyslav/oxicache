@@ -343,6 +343,12 @@ fn parse_head<A: App>(buf: &mut &[u8], app: &A) -> Parsed {
                 keep_alive_token |= t.eq_ignore_ascii_case(b"keep-alive");
             }
         } else if name.eq_ignore_ascii_case("authorization") {
+            // One credential: with two, a proxy that reads the first and
+            // this server, which would read another, could disagree on
+            // who is asking.
+            if authorization.is_some() {
+                return refuse(bad(400, "duplicate authorization"));
+            }
             authorization = Some(h.value);
         } else if name.eq_ignore_ascii_case("host") {
             if host {
@@ -839,6 +845,10 @@ mod tests {
             (
                 b"POST /a HTTP/1.1\r\nhost: a\r\nhost: b\r\n\r\n",
                 "400 Bad Request\r\ncontent-length: 14\r\nconnection: close\r\n\r\nduplicate host",
+            ),
+            (
+                b"POST /a HTTP/1.1\r\nhost: h\r\nauthorization: Bearer a\r\nAuthorization: Bearer b\r\n\r\n",
+                "400 Bad Request\r\ncontent-length: 23\r\nconnection: close\r\n\r\nduplicate authorization",
             ),
             // 16 significant hex digits: malformed, not too large.
             (

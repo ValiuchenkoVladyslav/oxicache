@@ -144,7 +144,9 @@ impl Leases {
             if *h.key != *key {
                 return Grant::None;
             }
-            let wait = (now - h.granted).clamp(1, h.deadline - now);
+            // `now` is read before the shard's lock is taken, so a reader
+            // can come in with a reading older than the grant it finds.
+            let wait = now.saturating_sub(h.granted).clamp(1, h.deadline - now);
             return Grant::Wait(u32::try_from(wait).unwrap_or(u32::MAX));
         }
         self.cancel(hash);
@@ -240,6 +242,19 @@ mod tests {
         assert!(l.redeem(7, b"k", u, 1100));
         assert!(!l.redeem(7, b"k", u, 1100), "once");
         assert_eq!(l.len(), 0);
+    }
+
+    /// A reader whose clock reading predates the grant it finds (read
+    /// before the lock, which the winner took first) waits the least, not
+    /// the whole lease.
+    #[test]
+    fn a_reading_older_than_the_grant_waits_one_ms() {
+        let mut l = Leases::new();
+        assert!(matches!(
+            l.grant(7, b"k", 105, 3_600_000, 1 << 20),
+            Grant::Won(_)
+        ));
+        assert_eq!(l.grant(7, b"k", 104, 3_600_000, 1 << 20), Grant::Wait(1));
     }
 
     #[test]

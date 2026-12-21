@@ -23,6 +23,12 @@
 //!   time_firstbyte`. Every request is a GET of the hashed URL with the
 //!   response's size. The hash is 32 bits, so a few objects share a key.
 //!
+//! Each request also carries the trace's clock, in seconds, and for a write
+//! the TTL it was given, in seconds (0 for none): Twitter's `timestamp` and
+//! `TTL`, Meta's `op_time` and `ttl` (where a release has them; both are
+//! seconds, `op_time` spanning about 86,400 a day), Wikimedia's
+//! `relative_unix`, which has no TTLs.
+//!
 //! Keys longer than memcached's 250 bytes, keys with whitespace, and lines
 //! that do not parse are skipped (and counted).
 
@@ -47,6 +53,10 @@ pub struct Req<'a> {
     pub count: usize,
     /// How many of the `count` hit in production, where the trace says.
     pub prod_hits: Option<usize>,
+    /// When it was made, in the trace's seconds (0 where it has no clock).
+    pub time: u64,
+    /// A write's TTL in seconds; 0 for none, and for every other request.
+    pub ttl: u64,
 }
 
 impl<'a> Req<'a> {
@@ -57,6 +67,8 @@ impl<'a> Req<'a> {
             vsize,
             count: 1,
             prod_hits: None,
+            time: 0,
+            ttl: 0,
         }
     }
 }
@@ -64,7 +76,11 @@ impl<'a> Req<'a> {
 pub enum Format {
     Twitter,
     Meta(MetaCols),
-    Wiki { key: usize, size: usize },
+    Wiki {
+        key: usize,
+        size: usize,
+        time: Option<usize>,
+    },
 }
 
 /// Where a Meta release keeps each column.
@@ -75,6 +91,8 @@ pub struct MetaCols {
     op_count: usize,
     key_size: usize,
     cache_hits: Option<usize>,
+    op_time: Option<usize>,
+    ttl: Option<usize>,
 }
 
 impl Format {
@@ -99,6 +117,8 @@ impl Format {
                 op_count: col(',', "op_count")?,
                 key_size: col(',', "key_size")?,
                 cache_hits: col(',', "cache_hits").ok(),
+                op_time: col(',', "op_time").ok(),
+                ttl: col(',', "ttl").ok(),
             }),
             "wiki" => Format::Wiki {
                 key: first
@@ -106,6 +126,7 @@ impl Format {
                     .position(|c| c.starts_with("hashed_"))
                     .ok_or_else(|| format!("wiki: no `hashed_*` column in `{first}`"))?,
                 size: col('\t', "response_size")?,
+                time: col('\t', "relative_unix").ok(),
             },
             other => return Err(format!("unknown trace format {other}")),
         })
@@ -129,9 +150,13 @@ impl Format {
         let req = match self {
             Format::Twitter => twitter(line)?,
             Format::Meta(c) => meta(c, line)?,
-            Format::Wiki { key, size } => {
+            Format::Wiki { key, size, time } => {
                 let f = fields::<8>(line.trim_end(), '\t')?;
-                Req::one(Kind::Get, f.get(*key)?, f.get(*size)?.parse().ok()?)
+                let mut r = Req::one(Kind::Get, f.get(*key)?, f.get(*size)?.parse().ok()?);
+                if let Some(t) = time {
+                    r.time = f.get(*t)?.trim().parse().ok()?;
+                }
+                r
             }
         };
         let ok = !req.key.is_empty()
@@ -153,9 +178,9 @@ fn fields<const N: usize>(line: &str, sep: char) -> Option<Vec<&str>> {
 /// The key is taken from between the first comma and the fifth from the
 /// end, so it would survive a comma of its own.
 fn twitter(line: &str) -> Option<Req<'_>> {
-    let (_ts, rest) = line.split_once(',')?;
+    let (ts, rest) = line.split_once(',')?;
     let mut it = rest.rsplitn(6, ',');
-    let _ttl = it.next()?;
+    let ttl: u64 = it.next()?.trim().parse().ok()?;
     let op = it.next()?;
     let _client = it.next()?;
     let vsize: usize = it.next()?.trim().parse().ok()?;
@@ -167,7 +192,11 @@ fn twitter(line: &str) -> Option<Req<'_>> {
         "delete" => Kind::Del,
         _ => return None,
     };
-    Some(Req::one(kind, key, vsize))
+    Some(Req {
+        time: ts.trim().parse().ok()?,
+        ttl: if kind == Kind::Set { ttl } else { 0 },
+        ..Req::one(kind, key, vsize)
+    })
 }
 
 fn meta<'a>(c: &MetaCols, line: &'a str) -> Option<Req<'a>> {
@@ -193,12 +222,20 @@ fn meta<'a>(c: &MetaCols, line: &'a str) -> Option<Req<'a>> {
         Some(i) if kind == Kind::Get => Some(f.get(i)?.parse::<usize>().ok()?.min(count)),
         _ => None,
     };
+    let num = |col: Option<usize>| -> Option<u64> {
+        match col {
+            Some(i) => f.get(i)?.parse().ok(),
+            None => Some(0),
+        }
+    };
     Some(Req {
         kind,
         key,
         vsize: f.get(c.size)?.parse().ok()?,
         count,
         prod_hits,
+        time: num(c.op_time)?,
+        ttl: if kind == Kind::Set { num(c.ttl)? } else { 0 },
     })
 }
 
@@ -206,6 +243,31 @@ fn meta<'a>(c: &MetaCols, line: &'a str) -> Option<Req<'a>> {
 mod tests {
     use super::*;
     use Kind::*;
+
+    #[test]
+    fn twitter_and_meta_carry_time_and_ttl() {
+        let r = Format::Twitter.parse("17,a,1,9,2,set,3600").unwrap();
+        assert_eq!((r.time, r.ttl), (17, 3600));
+        let r = Format::Twitter.parse("18,a,1,9,2,get,0").unwrap();
+        assert_eq!((r.time, r.ttl), (18, 0));
+        let f = Format::open(
+            "meta",
+            "op_time,key,key_size,op,op_count,size,cache_hits,ttl,usecase,sub_usecase",
+        )
+        .unwrap();
+        let r = f
+            .parse("620368076,b8fd93eabf499fb9,12,SET_LEASE,1,81,0,3445,1,2")
+            .unwrap();
+        assert_eq!((r.time, r.ttl), (620368076, 3445));
+        let r = f
+            .parse("620368077,b8fd93eabf499fb9,12,GET,1,81,0,0,1,2")
+            .unwrap();
+        assert_eq!((r.time, r.ttl), (620368077, 0));
+        // A release without the columns: no clock, no TTLs.
+        let old = Format::open("meta", "key,op,size,op_count,key_size").unwrap();
+        let r = old.parse("1665497896,SET,169,1,12").unwrap();
+        assert_eq!((r.time, r.ttl), (0, 0));
+    }
 
     fn tw(line: &str) -> Option<(Kind, String, usize)> {
         Format::Twitter

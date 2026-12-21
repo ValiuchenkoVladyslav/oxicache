@@ -1109,6 +1109,16 @@ fn lease(
             Ok(b) => b,
             Err(e) => return refuse(out, Status::BadRequest, room, || e.to_string()),
         };
+        // A won lease answers with its token, the longest answer that is
+        // not a value. Without room for it (the end of a full batch), take
+        // no lease: one whose token is lost would make every other reader
+        // of the key wait until it lapses, and an answer past `room` would
+        // throw the whole batch reply away after its items took effect.
+        if room < HEADER_LEN + 8 {
+            return refuse(out, Status::TooLarge, room, || {
+                "no room left in the reply for a lease".to_owned()
+            });
+        }
         match cache.lease_get_in(key, u64::from(ms), guard) {
             Leased::Hit(e) if HEADER_LEN + e.value().len() <= room => value(&e, out),
             Leased::Hit(e) => {
@@ -3022,6 +3032,37 @@ mod tests {
             assert!(replies[i].1.is_empty(), "no room for a message");
         }
         assert!(cache.get(b"b").is_some());
+    }
+
+    /// A LEASEGET at the end of a full batch takes no lease when its token
+    /// would not fit: the reply stays within the limit, the GETDEL before it
+    /// keeps its value, and the key is free for the next reader.
+    #[test]
+    fn batch_leaseget_without_room_takes_no_lease() {
+        let cache = Cache::for_tests(256 << 20, 2);
+        cache.set(b"gd", b"precious").unwrap();
+        // GETDEL gd answers 5 + 8 bytes; what is left after `w` and the
+        // LEASEGET's header is 7 bytes, short of a token.
+        let w = vec![1u8; MAX_RESPONSE - 4 - 3 * HEADER_LEN - 8 - 7];
+        cache.set(b"w", &w).unwrap();
+        let mut b = wire::BatchEncoder::new();
+        b.getdel(b"gd");
+        b.get(b"w");
+        b.push(Op::LeaseGet as u8, &wire::encode_lease_get(b"c", 60_000));
+        let (st, body) = call(&cache, Op::Batch as u8, b.finish());
+        assert_eq!(st, Status::Ok);
+        assert!(body.len() <= MAX_RESPONSE);
+        let replies = wire::decode_replies(body).unwrap();
+        assert_eq!(replies.len(), 3);
+        assert_eq!(&replies[0].1[..], b"precious");
+        assert_eq!(replies[1].1.len(), w.len());
+        assert_eq!(Status::from_u8(replies[2].0), Some(Status::TooLarge));
+        // No lease was taken: the next reader wins one.
+        let g = epoch::pin();
+        assert!(matches!(
+            cache.lease_get_in(b"c", 60_000, &g),
+            oxicache_core::Leased::Won(_)
+        ));
     }
 
     /// A refusal's message takes bytes of the reply too: a GETDEL in a

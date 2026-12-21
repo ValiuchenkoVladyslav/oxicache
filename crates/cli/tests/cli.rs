@@ -82,6 +82,12 @@ async fn errors_are_reported() {
     let out = cli(&["--addr", &addr, "get", "a"], &[]).await;
     assert!(!out.status.success());
     assert!(text(&out).1.contains("--token"), "{}", text(&out).1);
+    // A command with nothing to act on is a usage error, not an empty batch.
+    for cmd in ["get", "set", "del", "getdel"] {
+        let out = cli(&["--addr", &addr, "--token", "t", cmd], &[]).await;
+        assert!(!out.status.success(), "{cmd} with no keys");
+        assert!(text(&out).1.contains("required"), "{}", text(&out).1);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -258,6 +264,19 @@ async fn set_takes_an_early_refresh_window() {
     assert!(out.status.success(), "{}", text(&out).1);
     let out = cli(&["--addr", &addr, "get", "a", "b", "c"], &env).await;
     assert_eq!(text(&out).0, "a: 1\nb: 2\nc: 3\n");
+    // A window of zero is none, not an error; a TTL of zero is.
+    let out = cli(
+        &[
+            &["--addr", &addr, "set", "--ttl", "1h", "--early", "0"][..],
+            &["z", "1"],
+        ]
+        .concat(),
+        &env,
+    )
+    .await;
+    assert!(out.status.success(), "{}", text(&out).1);
+    let out = cli(&["--addr", &addr, "set", "--ttl", "0", "k", "v"], &env).await;
+    assert!(!out.status.success(), "a TTL of zero");
     let out = cli(&["--addr", &addr, "set", "--early", "1s", "k", "v"], &env).await;
     assert!(!out.status.success(), "--early needs --ttl");
     assert!(text(&out).1.contains("--ttl"), "{}", text(&out).1);

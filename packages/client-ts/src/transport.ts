@@ -61,6 +61,22 @@ export interface Transport {
   ping(): Promise<void>;
   /** Whether requests can still be made. */
   readonly isOpen: boolean;
+  /**
+   * Optional: connections lost plus connect attempts failed so far, bumped
+   * before the calls that failed with it are rejected. A cluster counts a
+   * server's failures by it, so that the calls one lost connection fails are
+   * one failure, not one each. Left out, every failed request is a failure
+   * of its own, which is right for a transport where each request is its own
+   * attempt (`http`).
+   */
+  readonly setbacks?: number;
+  /**
+   * Optional: whether the transport has failed for good, so that every later
+   * request rejects with the same error and no setback is ever counted again
+   * (`tcp` after a refused token or a server that does not speak the
+   * protocol, or after `close()`). Left out, `!isOpen` is taken for it.
+   */
+  readonly isDead?: boolean;
   /** Release the transport; in-flight and later requests reject with `ClosedError`. */
   close(): void;
 }

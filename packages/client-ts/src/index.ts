@@ -19,13 +19,14 @@ export {
   type Valid,
 } from "./client.js";
 export {
-  type ClusterNode,
   type ClusterOptions,
   ClusterTransport,
   cluster,
   DEFAULT_FAILOVER,
   type Failover,
+  type OpenServer,
 } from "./cluster.js";
+export { canonicalName } from "./ring.js";
 export {
   ClosedError,
   isAnswer,

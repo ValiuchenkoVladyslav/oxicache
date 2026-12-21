@@ -9,8 +9,9 @@
  *   npm; the `murmur3` crate in Rust), which spreads near-identical server
  *   names over the whole word;
  * - each server puts {@link POINTS} points on the ring, at `hash("<name>#<i>")`
- *   for `i` in `0..POINTS`, where the name is the server's address as it was
- *   given (`10.0.0.1:4433`);
+ *   for `i` in `0..POINTS`, where the name is the server's `host:port` in
+ *   {@link canonicalName canonical} form, so that two spellings of one
+ *   address (`[2001:DB8:0:0::1]:4433`, `[2001:db8::1]:4433`) are one server;
  * - points are sorted by hash, and of two points with the same hash only the
  *   one whose server name sorts first survives, so the ring does not depend on
  *   the order the servers were listed in;
@@ -31,6 +32,187 @@ import { hash32 } from "murmur-hash";
 export const POINTS = 512;
 
 const utf8 = new TextEncoder();
+
+// What canonicalName reads, compiled once.
+const DIGITS_AND_DOTS = /^[0-9.]*$/;
+const PORT = /^[0-9]{1,5}$/;
+const OCTET = /^(0|[1-9][0-9]{0,2})$/;
+const HEX_GROUP = /^[0-9a-fA-F]{1,4}$/;
+const LABEL = /^[A-Za-z0-9_-]+$/;
+const DIGITS = /^[0-9]+$/;
+
+/**
+ * The name a server `host:port` is hashed under; a `RangeError` says why one
+ * is refused. The Rust client's `canonical` follows the same rules, and
+ * `testdata/ring.tsv` pins both to the same answers; changing them moves keys,
+ * as changing the hash would. Written out rather than left to `URL`, which
+ * reads forms Rust refuses (`127.1`, octal `010.0.0.1`) and prints IPv4-mapped
+ * addresses its own way.
+ *
+ * - The port is decimal, 0 to 65535, and written without leading zeros.
+ * - An IPv6 address is in brackets, and written as RFC 5952 says: lowercase,
+ *   no leading zeros in a group, and the longest run of two or more zero
+ *   groups (the first, of equal runs) as `::`. Unlike RFC 5952 an IPv4 tail
+ *   (`::ffff:1.2.3.4`) is read but written in hex (`::ffff:102:304`). Zone IDs
+ *   (`%eth0`) are refused.
+ * - An IPv4 address is four decimal octets; fewer octets and leading zeros are
+ *   refused rather than guessed at.
+ * - Anything else is a host name: ASCII letters, digits, `-` and `_` in
+ *   dot-separated labels, lowercased, with one trailing dot dropped. A last
+ *   label of digits only is refused, as a mistyped address. A host name is
+ *   never resolved here: the ring would move with DNS.
+ */
+export function canonicalName(name: string): string {
+  const refuse = (why: string): never => {
+    throw new RangeError(`cluster server ${JSON.stringify(name)}: ${why}`);
+  };
+  let host: string;
+  let port: string;
+  if (name.startsWith("[")) {
+    const end = name.indexOf("]:");
+    if (end < 0) return refuse("an IPv6 address is written [address]:port");
+    const groups = ipv6(name.slice(1, end));
+    if (groups === null) return refuse("not an IPv6 address");
+    host = `[${ipv6Text(groups)}]`;
+    port = name.slice(end + 2);
+  } else {
+    const colon = name.lastIndexOf(":");
+    if (colon < 0) return refuse("not host:port");
+    const h = name.slice(0, colon);
+    port = name.slice(colon + 1);
+    if (h.includes(":")) return refuse("an IPv6 address must be in brackets");
+    if (DIGITS_AND_DOTS.test(h)) {
+      if (ipv4(h) === null) {
+        return refuse("not an IPv4 address of four decimal octets");
+      }
+      host = h;
+    } else {
+      const n = hostName(h);
+      if (n === null) return refuse("not a host name");
+      host = n;
+    }
+  }
+  if (!PORT.test(port)) return refuse("the port is not a number");
+  const p = Number(port);
+  if (p > 65535) return refuse("the port is over 65535");
+  return `${host}:${p}`;
+}
+
+/** Four decimal octets, each without leading zeros. */
+function ipv4(s: string): number[] | null {
+  const parts = s.split(".");
+  if (parts.length !== 4) return null;
+  const out: number[] = [];
+  for (const p of parts) {
+    if (!OCTET.test(p)) return null;
+    const n = Number(p);
+    if (n > 255) return null;
+    out.push(n);
+  }
+  return out;
+}
+
+/** The groups of an IPv6 address: 1-4 hex digits each, at most one `::`
+ * standing for one or more zero groups, and an IPv4 address in place of the
+ * last two. */
+function ipv6(s: string): number[] | null {
+  const groups = (part: string, v4Last: boolean): number[] | null => {
+    const out: number[] = [];
+    if (part === "") return out;
+    const fields = part.split(":");
+    for (const [i, g] of fields.entries()) {
+      if (v4Last && i === fields.length - 1 && g.includes(".")) {
+        const v4 = ipv4(g);
+        if (v4 === null) return null;
+        const [a = 0, b = 0, c = 0, d = 0] = v4;
+        out.push((a << 8) | b, (c << 8) | d);
+      } else if (HEX_GROUP.test(g)) {
+        out.push(Number.parseInt(g, 16));
+      } else {
+        return null;
+      }
+    }
+    return out;
+  };
+  const gap = s.indexOf("::");
+  if (gap < 0) {
+    const all = groups(s, true);
+    return all !== null && all.length === 8 ? all : null;
+  }
+  const tailText = s.slice(gap + 2);
+  if (tailText.includes("::")) return null;
+  const head = groups(s.slice(0, gap), false);
+  const tail = groups(tailText, true);
+  if (head === null || tail === null || head.length + tail.length > 7) {
+    return null;
+  }
+  return [
+    ...head,
+    ...new Array<number>(8 - head.length - tail.length).fill(0),
+    ...tail,
+  ];
+}
+
+/** RFC 5952 text for `groups`, all in hex. */
+function ipv6Text(groups: number[]): string {
+  // The longest run of two or more zero groups; the first of equal ones.
+  let best = 0;
+  let at = 0;
+  let i = 0;
+  while (i < 8) {
+    const start = i;
+    while (i < 8 && groups[i] === 0) i++;
+    if (i - start > best) {
+      best = i - start;
+      at = start;
+    }
+    i = Math.max(i, start + 1);
+  }
+  const hex = (gs: number[]) => gs.map((g) => g.toString(16)).join(":");
+  return best >= 2
+    ? `${hex(groups.slice(0, at))}::${hex(groups.slice(at + best))}`
+    : hex(groups);
+}
+
+/** A host name, lowercased and without a trailing dot. */
+function hostName(s: string): string | null {
+  const name = s.endsWith(".") ? s.slice(0, -1) : s;
+  const labels = name.split(".");
+  if (!labels.every((l) => LABEL.test(l))) return null;
+  if (DIGITS.test(labels[labels.length - 1] as string)) return null;
+  return name.toLowerCase();
+}
+
+/** A server: its canonical `host:port`, and the host (IPv6 without
+ * brackets) and port to connect to. */
+export interface Server {
+  readonly name: string;
+  readonly host: string;
+  readonly port: number;
+}
+
+/**
+ * The server `host:port` names, in {@link canonicalName canonical} form; a
+ * `RangeError` for a name the rules refuse.
+ */
+export function parseServer(hostPort: string): Server {
+  const name = canonicalName(hostPort);
+  const colon = name.lastIndexOf(":");
+  const host = name.startsWith("[")
+    ? name.slice(1, colon - 1)
+    : name.slice(0, colon);
+  return { name, host, port: Number(name.slice(colon + 1)) };
+}
+
+/**
+ * The server at `host` (an IPv6 address bare, without brackets) and `port`,
+ * by the same rules as {@link parseServer}.
+ */
+export function server(host: string, port: number): Server {
+  return parseServer(
+    host.includes(":") ? `[${host}]:${port}` : `${host}:${port}`,
+  );
+}
 
 /**
  * Where `bytes` land on the ring (MurmurHash3 x86 32-bit, seed 0). Typed as

@@ -6,7 +6,14 @@
  */
 import { describe, expect, test } from "bun:test";
 import { resolve } from "node:path";
-import { hash, POINTS, Ring } from "../src/ring";
+import {
+  canonicalName,
+  hash,
+  POINTS,
+  parseServer,
+  Ring,
+  server,
+} from "../src/ring";
 
 const utf8 = new TextEncoder();
 const key = (s: string) => utf8.encode(s);
@@ -150,21 +157,66 @@ describe("the shared fixture", () => {
       expect(hash(key(input as string))).toBe(Number(want));
     }
 
-    const ring = new Ring(nodes);
+    // Nodes are listed as written; the ring hashes their canonical names,
+    // which is how the routes name them.
+    const canon = nodes.map(canonicalName);
+    const ring = new Ring(canon);
     const routes = rows.filter((r) => r[0] === "route");
     expect(routes.length).toBeGreaterThan(0);
     for (const [, k, want] of routes) {
-      expect(nodes[ring.locate(key(k as string), () => true)]).toBe(
+      expect(canon[ring.locate(key(k as string), () => true)]).toBe(
         want as string,
       );
     }
 
     const down = rows.find((r) => r[0] === "down")?.[1] as string;
-    const alive = (i: number) => nodes[i] !== down;
+    const alive = (i: number) => canon[i] !== down;
     const rerouted = rows.filter((r) => r[0] === "route-down");
     expect(rerouted.length).toBe(routes.length);
     for (const [, k, want] of rerouted) {
-      expect(nodes[ring.locate(key(k as string), alive)]).toBe(want as string);
+      expect(canon[ring.locate(key(k as string), alive)]).toBe(want as string);
+    }
+  });
+
+  test("canonical names are what the Rust client makes of them", async () => {
+    const rows = (await fixture()).filter((r) => r[0] === "canon");
+    expect(rows.length).toBeGreaterThan(40);
+    const refused = rows.filter((r) => r[2] === "-");
+    const kept = rows.filter((r) => r[2] !== "-");
+    expect(refused.length).toBeGreaterThan(0);
+    expect(kept.length).toBeGreaterThan(0);
+    for (const [, input = ""] of refused) {
+      expect(() => canonicalName(input), input).toThrow(RangeError);
+    }
+    for (const [, input = "", want = ""] of kept) {
+      expect(canonicalName(input)).toBe(want);
+      expect(canonicalName(want)).toBe(want);
+    }
+  });
+
+  test("a server is its canonical name, and the host and port to dial", () => {
+    expect(parseServer("[2001:DB8:0:0::1]:04433")).toEqual({
+      name: "[2001:db8::1]:4433",
+      host: "2001:db8::1",
+      port: 4433,
+    });
+    expect(parseServer("Cache-A.:80")).toEqual({
+      name: "cache-a:80",
+      host: "cache-a",
+      port: 80,
+    });
+    // A bare IPv6 host is put in brackets; a bracketed one is not a host.
+    expect(server("::1", 4433).name).toBe("[::1]:4433");
+    expect(server("10.0.0.1", 0).host).toBe("10.0.0.1");
+    for (const [host, port] of [
+      ["127.1", 4433],
+      ["[::1]", 4433],
+      ["cache", 65536],
+      ["cache", 1.5],
+      ["cache", -1],
+      ["", 1],
+    ] as const) {
+      expect(() => server(host, port), `${host} ${port}`).toThrow(RangeError);
     }
   });
 });

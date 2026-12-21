@@ -23,7 +23,7 @@ describe("http transport e2e", () => {
   afterAll(() => server.stop());
 
   test("leases over http: 202 wins, 409 waits", async () => {
-    const c = await Client.connect(http({ url: server.url, token: "any" }));
+    const c = await Client.connect(http({ ...server.http, token: "any" }));
     const won = await c.get("hl", { lease: 10_000 });
     if (won.kind !== "won") throw new Error(`expected won, got ${won.kind}`);
     const wait = await c.get("hl", { lease: 10_000 });
@@ -37,15 +37,13 @@ describe("http transport e2e", () => {
   });
 
   test("/health answers with a status only", async () => {
-    const res = await fetch(`${server.url}/health`);
+    const res = await fetch(`http://127.0.0.1:${server.httpPort}/health`);
     expect(res.status).toBe(200);
     expect((await res.arrayBuffer()).byteLength).toBe(0);
   });
 
   test("get/set/del/batch, values are binary msgpack", async () => {
-    const c = await Client.connect(
-      http({ url: `${server.url}/`, token: "any" }),
-    );
+    const c = await Client.connect(http({ ...server.http, token: "any" }));
     expect(c.isOpen).toBe(true);
     expect(await c.get("h")).toBeNull();
     await c.set("h", { id: 7, when: new Date(1234567890123), big: 2n ** 70n });
@@ -85,7 +83,7 @@ describe("http transport e2e", () => {
   });
 
   test("a ttl goes out as POST /setex and expires", async () => {
-    const c = await Client.connect(http({ url: server.url, token: "any" }));
+    const c = await Client.connect(http({ ...server.http, token: "any" }));
     await c.set("http:ttl", { a: 1 }, { ttl: 150 });
     await c.batch([op.set("http:ttl2", 2, { ttl: 150 })]);
     expect(await c.get<{ a: number }>("http:ttl")).toEqual({ a: 1 });
@@ -96,7 +94,7 @@ describe("http transport e2e", () => {
   });
 
   test("a ttl with a window goes out as POST /setxf", async () => {
-    const c = await Client.connect(http({ url: server.url, token: "any" }));
+    const c = await Client.connect(http({ ...server.http, token: "any" }));
     await c.set("http:xf", 1, { ttl: 3_600_000, early: 10 });
     await c.batch([op.set("http:xf2", 2, { ttl: 3_600_000, early: 10 })]);
     expect(await c.get<number>("http:xf")).toBe(1);
@@ -104,7 +102,7 @@ describe("http transport e2e", () => {
   });
 
   test("ping round-trips as POST /ping", async () => {
-    const transport = http({ url: server.url, token: "any" });
+    const transport = http({ ...server.http, token: "any" });
     const c = await Client.connect(transport);
     await c.ping();
     await transport.ping();
@@ -113,7 +111,7 @@ describe("http transport e2e", () => {
   });
 
   test("large values", async () => {
-    const c = await Client.connect(http({ url: server.url, token: "any" }));
+    const c = await Client.connect(http({ ...server.http, token: "any" }));
     const big = new Uint8Array(4 << 20).fill(3);
     await c.set("hbig", big);
     const got = must(await c.get<Uint8Array>("hbig"));
@@ -122,7 +120,7 @@ describe("http transport e2e", () => {
   });
 
   test("server statuses become StatusError", async () => {
-    const t = http({ url: server.url, token: "any" });
+    const t = http({ ...server.http, token: "any" });
     // A malformed body: the SET says a 9-byte key but carries one.
     const bad = new Uint8Array([Op.Set, 5, 0, 0, 0, 9, 0, 0, 0, 1]);
     const err = await t.request(bad).catch((e) => e);
@@ -133,16 +131,17 @@ describe("http transport e2e", () => {
     const unknown = new Uint8Array([9, 0, 0, 0, 0]);
     const fetchTo = (path: string) =>
       http({
-        url: server.url,
+        ...server.http,
         token: "any",
-        fetch: (_u, init) => fetch(server.url + path, init),
+        fetch: (_u, init) =>
+          fetch(`http://127.0.0.1:${server.httpPort}${path}`, init),
       });
     const e404 = await fetchTo("/nope")
       .request(unknown)
       .catch((e) => e);
     expect((e404 as StatusError).status).toBe(Status.UnknownOp);
     const e413 = await http({
-      url: server.url,
+      ...server.http,
       token: "any",
       fetch: async () => new Response("too big", { status: 413 }),
     })
@@ -151,7 +150,7 @@ describe("http transport e2e", () => {
     expect((e413 as StatusError).status).toBe(Status.TooLarge);
     // Statuses the server never sends (a proxy's, say) are plain errors.
     const e502 = await http({
-      url: server.url,
+      ...server.http,
       token: "any",
       fetch: async () => new Response("bad gateway", { status: 502 }),
     })
@@ -175,7 +174,8 @@ describe("http transport e2e", () => {
     let release: () => void = () => undefined;
     const slow = await Client.connect(
       http({
-        url: "http://cache.example",
+        host: "cache.example",
+        port: 80,
         token: "t",
         fetch: () =>
           new Promise((resolve) => {
@@ -190,7 +190,8 @@ describe("http transport e2e", () => {
     const signals: AbortSignal[] = [];
     const real = await Client.connect(
       http({
-        url: "http://cache.example",
+        host: "cache.example",
+        port: 80,
         token: "t",
         fetch: (_url, init) =>
           new Promise((_resolve, reject) => {
@@ -217,7 +218,8 @@ describe("http transport e2e", () => {
   test("a frame body is posted verbatim", async () => {
     let seen: { url: string; body: Uint8Array; headers: Headers } | undefined;
     const t = http({
-      url: new URL("http://cache.example/"),
+      host: "Cache.Example.",
+      port: 80,
       token: "tok",
       fetch: async (url, init) => {
         seen = {
@@ -234,7 +236,7 @@ describe("http transport e2e", () => {
       body: new Uint8Array([0, 0, 0, 0]),
     });
     const s = must(seen);
-    expect(s.url).toBe("http://cache.example/del");
+    expect(s.url).toBe("http://cache.example:80/del");
     expect([...s.body]).toEqual([...frame.subarray(HEADER_LEN)]);
     expect(s.headers.get("authorization")).toBe("Bearer tok");
     expect(s.headers.get("content-type")).toBeNull();
@@ -249,14 +251,16 @@ describe("http token auth", () => {
   afterAll(() => server.stop());
 
   test("wrong token is Unauthorized, /health needs none", async () => {
-    expect((await fetch(`${server.url}/health`)).status).toBe(200);
-    const c = await Client.connect(http({ url: server.url, token: "s3cre" }));
+    expect(
+      (await fetch(`http://127.0.0.1:${server.httpPort}/health`)).status,
+    ).toBe(200);
+    const c = await Client.connect(http({ ...server.http, token: "s3cre" }));
     const err = await c.get("a").catch((e) => e);
     expect(err).toBeInstanceOf(StatusError);
     expect((err as StatusError).status).toBe(Status.Unauthorized);
     // Unlike TCP, a refused request does not end the transport.
     expect(c.isOpen).toBe(true);
-    const ok = await Client.connect(http({ url: server.url, token: "s3cret" }));
+    const ok = await Client.connect(http({ ...server.http, token: "s3cret" }));
     await ok.set("a", 1);
     expect(await ok.get<number>("a")).toBe(1);
     ok.close();
@@ -275,7 +279,8 @@ describe("a token outside ASCII", () => {
     let sent: string | undefined;
     const c = await Client.connect(
       http({
-        url: "http://cache",
+        host: "cache",
+        port: 80,
         token: TOKEN,
         fetch: async (_url, init) => {
           sent = (init.headers as Record<string, string>).authorization;
@@ -289,18 +294,33 @@ describe("a token outside ASCII", () => {
   });
 
   test("the server takes it over HTTP and over TCP alike", async () => {
-    const h = await Client.connect(http({ url: server.url, token: TOKEN }));
+    const h = await Client.connect(http({ ...server.http, token: TOKEN }));
     await h.set("u", 1);
     expect(await h.get<number>("u")).toBe(1);
     h.close();
-    const t = await Client.connect(tcp({ port: server.port, token: TOKEN }));
+    const t = await Client.connect(
+      tcp({ host: "127.0.0.1", port: server.port, token: TOKEN }),
+    );
     expect(await t.get<number>("u")).toBe(1);
     t.close();
   });
 
+  test("a host the cluster's rules refuse is refused up front", () => {
+    for (const host of ["127.1", "[::1]", "cache a", ""]) {
+      expect(() => http({ host, port: 80, token: "t" }), host).toThrow(
+        RangeError,
+      );
+    }
+    expect(() => http({ host: "cache", port: 70000, token: "t" })).toThrow(
+      RangeError,
+    );
+  });
+
   test("one no header can carry intact is refused up front", () => {
     for (const token of ["a\r\nb", "a\0", " lead", "trail\t", "\ud800"]) {
-      expect(() => http({ url: "http://cache", token })).toThrow(RangeError);
+      expect(() => http({ host: "cache", port: 80, token })).toThrow(
+        RangeError,
+      );
     }
   });
 });
@@ -313,9 +333,9 @@ describe("http transport over tls", () => {
   afterAll(() => server.stop());
 
   test("a trusted CA gets through, an untrusted one does not", async () => {
-    expect(server.url.startsWith("https://")).toBe(true);
+    expect(server.http.tls).toBe(true);
     const c = await Client.connect(
-      http({ url: server.url, token: "any", tls: { ca: CA_PEM } }),
+      http({ ...server.http, token: "any", tls: { ca: CA_PEM } }),
     );
     await c.set("t", "secure");
     expect(await c.get<string>("t")).toBe("secure");
@@ -323,18 +343,18 @@ describe("http transport over tls", () => {
     // Without the CA the certificate is not trusted, and with the wrong
     // name it is not the server's; plain http is refused. Connecting sends
     // nothing on HTTP, so the first call is where each fails.
-    const bare = await Client.connect(http({ url: server.url, token: "any" }));
+    const bare = await Client.connect(http({ ...server.http, token: "any" }));
     await expect(bare.get("t")).rejects.toThrow();
     const wrongName = await Client.connect(
       http({
-        url: server.url,
+        ...server.http,
         token: "any",
         tls: { ca: CA_PEM, serverName: "example.com" },
       }),
     );
     await expect(wrongName.get("t")).rejects.toThrow();
     const plain = await Client.connect(
-      http({ url: server.url.replace("https", "http"), token: "any" }),
+      http({ ...server.http, tls: false, token: "any" }),
     );
     await expect(plain.get("t")).rejects.toThrow();
   });

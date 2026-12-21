@@ -9,6 +9,9 @@ publish = false
 
 [dependencies]
 oxicache-client = { path = "../../crates/client-rs" }
-oxicache-core = { path = "../../crates/core" }
+# `test-util` for `Cache::advance`: the trace replay drives the engine's
+# clock with the trace's own, so its TTLs expire when the trace says. It
+# costs an atomic load per clock read, and a cache without TTLs reads none.
+oxicache-core = { path = "../../crates/core", features = ["test-util"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util"] }
 rmp-serde = "1"

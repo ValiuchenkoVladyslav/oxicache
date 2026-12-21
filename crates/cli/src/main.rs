@@ -35,7 +35,10 @@ struct Args {
 #[derive(Subcommand)]
 enum Cmd {
     /// Fetch one or more keys.
-    Get { keys: Vec<String> },
+    Get {
+        #[arg(required = true)]
+        keys: Vec<String>,
+    },
     /// Store key/value pairs given as alternating arguments.
     Set {
         /// Expire the entries after this long: `500ms`, `30s`, `15m`, `2h`,
@@ -46,14 +49,22 @@ enum Cmd {
         /// finds the key missing, more often the nearer it is, so one
         /// reader refreshes it before it expires. About how long the value
         /// takes to recompute, in `--ttl`'s units. Needs `--ttl`.
-        #[arg(long, value_parser = parse_ttl, requires = "ttl")]
+        /// Zero is none.
+        #[arg(long, value_parser = parse_window, requires = "ttl")]
         early: Option<Duration>,
+        #[arg(required = true)]
         kv: Vec<String>,
     },
     /// Delete one or more keys.
-    Del { keys: Vec<String> },
+    Del {
+        #[arg(required = true)]
+        keys: Vec<String>,
+    },
     /// Delete one or more keys and print the values they held.
-    Getdel { keys: Vec<String> },
+    Getdel {
+        #[arg(required = true)]
+        keys: Vec<String>,
+    },
     /// Run a closed-loop load test.
     Bench(BenchOpts),
     /// Print the server's counters and gauges, read from `GET /metrics` on
@@ -98,25 +109,41 @@ struct BenchOpts {
     #[arg(long, value_parser = parse_ttl)]
     ttl: Option<Duration>,
     /// And with this early refresh window (see `set --early`).
-    #[arg(long, value_parser = parse_ttl, requires = "ttl")]
+    #[arg(long, value_parser = parse_window, requires = "ttl")]
     early: Option<Duration>,
 }
 
 /// One `key: value` line per key. Any MessagePack value prints; strings
-/// without their quotes.
+/// without their quotes, and bytes that are not UTF-8 as U+FFFD.
 fn print_values(keys: &[String], vals: Vec<Option<rmpv::Value>>) {
     for (k, v) in keys.iter().zip(vals) {
         match v {
-            Some(rmpv::Value::String(s)) => println!("{k}: {}", s.as_str().unwrap_or("")),
+            Some(rmpv::Value::String(s)) => {
+                println!("{k}: {}", String::from_utf8_lossy(s.as_bytes()))
+            }
             Some(v) => println!("{k}: {v}"),
             None => println!("{k}: (nil)"),
         }
     }
 }
 
-/// A TTL: a number with an optional unit (`ms`, `s`, `m`, `h`, `d`);
-/// seconds without one.
+/// A TTL: a [duration](parse_duration) longer than zero.
 fn parse_ttl(s: &str) -> std::result::Result<Duration, String> {
+    let d = parse_duration(s)?;
+    if d.is_zero() {
+        return Err("a TTL must be longer than zero".into());
+    }
+    Ok(d)
+}
+
+/// An early refresh window: a [duration](parse_duration), zero for none.
+fn parse_window(s: &str) -> std::result::Result<Duration, String> {
+    parse_duration(s)
+}
+
+/// A number with an optional unit (`ms`, `s`, `m`, `h`, `d`); seconds
+/// without one.
+fn parse_duration(s: &str) -> std::result::Result<Duration, String> {
     let s = s.trim();
     let at = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
     let (num, unit) = s.split_at(at);
@@ -132,9 +159,6 @@ fn parse_ttl(s: &str) -> std::result::Result<Duration, String> {
         u => return Err(format!("unknown unit {u:?}: use ms, s, m, h or d")),
     };
     let ms = n.checked_mul(ms).ok_or("duration out of range")?;
-    if ms == 0 {
-        return Err("a TTL must be longer than zero".into());
-    }
     Ok(Duration::from_millis(ms))
 }
 

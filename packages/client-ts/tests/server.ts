@@ -77,8 +77,9 @@ async function waitForListen(
 export interface TestServer {
   port: number;
   httpPort: number;
-  /** Base URL of the HTTP listener, `https://` when started with `OXICACHE_TLS_CERT`. */
-  url: string;
+  /** Where the HTTP listener is, as `http()` takes it; `tls` when started
+   * with `OXICACHE_TLS_CERT`. */
+  http: { host: string; port: number; tls: boolean };
   proc: Subprocess;
   /** Kill the server; resolves once it has exited and its ports are free again. */
   stop(): Promise<void>;
@@ -118,11 +119,14 @@ export async function startServer(
     await stop();
     throw e;
   }
-  const scheme = env.OXICACHE_TLS_CERT ? "https" : "http";
   return {
     port,
     httpPort,
-    url: `${scheme}://127.0.0.1:${httpPort}`,
+    http: {
+      host: "127.0.0.1",
+      port: httpPort,
+      tls: Boolean(env.OXICACHE_TLS_CERT),
+    },
     proc,
     stop,
   };

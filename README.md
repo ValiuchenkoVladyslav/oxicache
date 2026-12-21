@@ -17,8 +17,9 @@
   reader refreshes a hot key while the rest keep reading it. The clients expose the two steps:
   `get(..).lease(..)` then `set(..).lease(token)` in Rust, `get(k, { lease })` then
   `set(k, v, { lease: token })` in TypeScript.
-- **Millisecond TTLs.** `SETEX` gives an entry a time to live. Expired entries go before any
-  live one is evicted.
+- **Millisecond TTLs.** `SETEX` gives an entry a time to live. Expired entries go before live
+  ones are evicted: every eviction checks both queue fronts, and a shard is searched whole for
+  them at most once per quarter of its entries in writes, so one that expired since may wait.
 - **The capacity bounds the process.** A chunk is as long as its entry (rounded up to 16
   bytes), chunks of every size are carved from one pool, and entries are moved out of sparsely
   used memory so that it can be reused, or returned, whole; values over 64 KiB get pages of
@@ -149,7 +150,8 @@ let (user, hits, dropped) = (out.get(user)?, out.get(hits)?, out.get(dropped)?);
 `packages/client-ts` is a `Client` over a pluggable `Transport`:
 
 - `@oxicache/client/transport/tcp` — a `node:net` socket (`node:tls` with `tls`), with the same
-  framing and pipelining as the Rust client. Node 22+ and Bun.
+  framing and pipelining as the Rust client. Node 22+ and Bun. A connect (and TLS handshake)
+  that takes longer than `connectTimeoutMs` (5 s by default) fails like a refused one.
 - `@oxicache/client/transport/http` — one `fetch` per call against the server's HTTP listener.
   Runs wherever `fetch` does: Bun, Node 22+, edge runtimes, lambdas.
 
@@ -158,12 +160,12 @@ import { Client, op } from "@oxicache/client";
 import { tcp } from "@oxicache/client/transport/tcp";
 import { http } from "@oxicache/client/transport/http";
 
-const c = await Client.connect(tcp({ hostname: "127.0.0.1", port: 4433, token: "s3cret" }));
-// or, from an edge function:
-const c = await Client.connect(http({ url: "http://cache.internal:4434", token: "s3cret" }));
-// over TLS, with a private CA:
-const c = await Client.connect(tcp({ hostname: "cache.internal", port: 4433, token: "s3cret", tls: { ca } }));
-const c = await Client.connect(http({ url: "https://cache.internal:4434", token: "s3cret", tls: { ca } }));
+const c = await Client.connect(tcp({ host: "127.0.0.1", port: 4433, token: "s3cret" }));
+// or, from an edge function, against the HTTP listener:
+const c = await Client.connect(http({ host: "cache.internal", port: 4434, token: "s3cret" }));
+// over TLS (https for `http`), with a private CA:
+const c = await Client.connect(tcp({ host: "cache.internal", port: 4433, token: "s3cret", tls: { ca } }));
+const c = await Client.connect(http({ host: "cache.internal", port: 4434, token: "s3cret", tls: { ca } }));
 
 await c.set("user:7", { id: 7, name: "alice", joined: new Date() });
 await c.set("otp:7", 481516, { ttl: 300_000 });   // TTL in milliseconds; gone after 5 minutes
@@ -195,7 +197,7 @@ know nothing of each other: no proxy, no replication and no data failover.
 
 ```rust
 let cache = Cluster::connect(
-    ["10.0.0.1:4433".parse()?, "10.0.0.2:4433".parse()?, "10.0.0.3:4433".parse()?],
+    ["10.0.0.1:4433", "10.0.0.2:4433", "10.0.0.3:4433"],   // the ring identity: host:port
     "s3cret",
 ).await?;
 cache.set("user:7", &user).await?;                   // goes to whichever server owns the key
@@ -209,19 +211,23 @@ cache.live();                                        // the servers still in the
 import { Client, cluster } from "@oxicache/client";
 import { tcp } from "@oxicache/client/transport/tcp";
 
-const servers = await cluster({
-  nodes: ["10.0.0.1", "10.0.0.2", "10.0.0.3"].map((hostname) => ({
-    name: `${hostname}:4433`,                          // the ring identity: address as written
-    open: () => tcp({ hostname, port: 4433, token: "s3cret" }),
-  })),
+const ring = await cluster({
+  servers: ["10.0.0.1:4433", "10.0.0.2:4433", "10.0.0.3:4433"],   // as the Rust client takes them
+  open: (host, port) => tcp({ host, port, token: "s3cret" }),       // or http, for HTTP listeners
 });
-const c = await Client.connect(servers);              // the cluster is itself a Transport
+const c = await Client.connect(ring);                 // the cluster is itself a Transport
 await c.set("user:7", user);
-servers.nodeFor("user:7");                            // "10.0.0.2:4433"
-servers.live();
+ring.nodeFor("user:7");                               // "10.0.0.2:4433"
+ring.live();
 ```
 
-A cluster has the same API as one server.
+A cluster has the same API as one server. Both clients hash each server's `host:port` in one
+canonical form (lowercase, IPv6 as RFC 5952 writes it, no leading zeros in the port), so
+`[2001:DB8:0:0::1]:4433` and `[2001:db8::1]:4433` are one server; forms parsers disagree on, such
+as `127.1` or `010.0.0.1`, are refused. A host name such as `cache-a:4433` is fine, and never
+resolved to name the server (the ring would move with DNS): the Rust client looks it up again on
+every reconnect. Naming one server `cache-a:4433` in one client and `10.0.0.1:4433` in another
+still gives two rings.
 
 ## TLS
 
@@ -236,8 +242,8 @@ and the name the certificate must be issued for.
 - Rust: `Client::connect_tls(addr, Tls::trusting(ca_path, server_name)?, token)`, or a `Tls` built
   from any `rustls::ClientConfig`.
 - TypeScript: `tcp({ …, tls: true })` for the system roots or `tcp({ …, tls: { ca } })` for a
-  private CA (`serverName` when the certificate is not for `hostname`); `http({ url: "https://…",
-  tls: { ca } })` — Bun honours `tls`, other runtimes take a custom `fetch` or
+  private CA (`serverName` when the certificate is not for `host`); `http({ …, tls: { ca } })`
+  speaks HTTPS — Bun honours the `ca`, other runtimes take a custom `fetch` or
   `NODE_EXTRA_CA_CERTS`.
 
 `testdata/tls` holds a CA and a certificate for `localhost` / `127.0.0.1` / `::1` that the test

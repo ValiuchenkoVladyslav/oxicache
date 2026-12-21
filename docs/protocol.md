@@ -373,11 +373,25 @@ one cluster has to agree on the mapping, so the recipe is fixed:
   has taken a server out of the ring, the key goes to the next point clockwise whose server is
   live.
 
-The **name** is the ring identity and is hashed character for character. The Rust client names a server by
-its `SocketAddr` printed — `10.0.0.1:4433`, IPv6 in canonical short form as
-`[2001:db8::1]:4433` — and the TypeScript client by the `name` it was given. Naming one server
-`cache-a:4433` in one client and `10.0.0.1:4433` in another gives two different rings, and so
-does `[2001:0db8::1]:4433`.
+The **name** is the ring identity: the server's `host:port`, hashed in this canonical form, so
+that two spellings of one address are one server:
+
+- the port in decimal, 0 to 65535, without leading zeros;
+- an IPv6 address in brackets, as RFC 5952 writes it: lowercase hex, no leading zeros in a group,
+  and the longest run of two or more zero groups (the first, of equal runs) as `::`. An IPv4 tail
+  (`::ffff:1.2.3.4`) is read but written in hex (`::ffff:102:304`). Zone IDs are refused;
+- an IPv4 address as four decimal octets. Fewer octets (`127.1`) and leading zeros
+  (`010.0.0.1`, octal to some parsers) are refused rather than guessed at;
+- anything else is a host name: ASCII letters, digits, `-` and `_` in dot-separated labels,
+  lowercased, one trailing dot dropped; a last label of digits only is refused.
+
+So `[2001:0db8:0:0::1]:4433` and `[2001:db8::1]:4433` are one server, and `Cache-A.:04433` is
+`cache-a:4433`. A host name is never resolved to name a server, or the ring would move with DNS:
+naming one server `cache-a:4433` in one client and `10.0.0.1:4433` in another still gives two
+rings. Both clients refuse a name these rules refuse, and both take a server as `host:port`
+(the TypeScript transports as a `host` and a `port`, checked by the same rules); the Rust client
+resolves a host name on every (re)connect. The `canon` rows
+of the fixture below list what the rules make of a set of names, refusals (`-`) included.
 
 `testdata/ring.tsv` pins both implementations to the same answers; a third client can use it as
 its own fixture. Regenerate it with `UPDATE_RING_FIXTURE=1 cargo test -p oxicache-client`.
