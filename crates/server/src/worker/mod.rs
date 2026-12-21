@@ -115,6 +115,10 @@ const TLS_POOL: usize = 256 << 10;
 /// once its answers are out, so an idle one holds none; pooling them saves
 /// a 16 KiB allocation and free per send.
 const OUT_POOL: usize = 256 << 10;
+/// Vectored sends' headers and slices ([`Gather`]) a worker keeps for the
+/// next ones, about 1 KiB each: as many as are in flight at once under a
+/// steady load of large answers.
+const GATHER_POOL: usize = 64;
 /// What the tests read of how their server's workers served, kept per
 /// set of workers: tests run at once, each with a server of its own, and
 /// counts shared by all of them would mix theirs together.
@@ -445,6 +449,36 @@ enum State {
     Dead,
 }
 
+/// A vectored send's header and slices, read by the kernel while the send
+/// is in flight. A connection holds one only from such a send until its
+/// answers are out: most are never sent an answer of several pieces.
+struct Gather {
+    msg: libc::msghdr,
+    iov: [libc::iovec; MAX_IOV],
+}
+
+impl Gather {
+    fn new() -> Box<Self> {
+        // SAFETY: all-zero bytes are a valid empty `msghdr`, and valid
+        // `iovec`s of no bytes.
+        Box::new(unsafe { std::mem::zeroed() })
+    }
+
+    /// Point the header at `slices`, as many as fit.
+    fn fill<'a>(&mut self, slices: impl Iterator<Item = &'a [u8]>) {
+        let mut n = 0;
+        for (v, s) in self.iov.iter_mut().zip(slices) {
+            *v = libc::iovec {
+                iov_base: s.as_ptr().cast_mut().cast(),
+                iov_len: s.len(),
+            };
+            n += 1;
+        }
+        self.msg.msg_iov = self.iov.as_mut_ptr();
+        self.msg.msg_iovlen = n;
+    }
+}
+
 struct Conn {
     fd: OwnedFd,
     front: FrontId,
@@ -458,10 +492,8 @@ struct Conn {
     tls_out: Vec<u8>,
     tls_sent: usize,
     sending: bool,
-    /// The slices of a vectored send, and its header: read by the kernel
-    /// while the send is in flight, so they live here, behind the `Box`.
-    iov: Vec<libc::iovec>,
-    msg: libc::msghdr,
+    /// The vectored send in flight, if it is one, from the worker's pool.
+    gather: Option<Box<Gather>>,
     recv: Recv,
     /// Receives left to make straight into `io.acc` before going back to
     /// the ring (see [`DIRECT_STICKY`]).
@@ -569,6 +601,10 @@ struct Worker {
     /// total capacity.
     out_pool: Vec<BytesMut>,
     out_pooled: usize,
+    /// [`Gather`]s no send is using. Boxed, as a connection holds one: the
+    /// kernel reads it where it is.
+    #[allow(clippy::vec_box)]
+    gather_pool: Vec<Box<Gather>>,
     /// A receive found the ring empty in this batch of completions.
     starved: bool,
     /// When the buffer ring is next trimmed; `None` while there is
@@ -598,6 +634,7 @@ impl Worker {
             tls_pooled: 0,
             out_pool: Vec::new(),
             out_pooled: 0,
+            gather_pool: Vec::new(),
             starved: false,
             trim_at: None,
         })
@@ -829,9 +866,7 @@ impl Worker {
             tls_out: Vec::new(),
             tls_sent: 0,
             sending: false,
-            iov: Vec::new(),
-            // SAFETY: an all-zero msghdr is a valid empty one.
-            msg: unsafe { std::mem::zeroed() },
+            gather: None,
             recv: Recv::Off,
             sticky: 0,
             watch: false,
@@ -1223,27 +1258,25 @@ impl Worker {
             if c.io.out.is_empty() {
                 return false;
             }
-            c.iov.clear();
-            c.iov
-                .extend(c.io.out.slices().take(MAX_IOV).map(|s| libc::iovec {
-                    iov_base: s.as_ptr().cast_mut().cast(),
-                    iov_len: s.len(),
-                }));
-            if let [one] = c.iov[..] {
-                opcode::Send::new(fd, one.iov_base.cast(), one.iov_len as u32)
+            let mut slices = c.io.out.slices();
+            match (slices.next(), slices.next()) {
+                (Some(one), None) => opcode::Send::new(fd, one.as_ptr(), one.len() as u32)
                     .flags(libc::MSG_NOSIGNAL)
-                    .build()
-            } else {
-                c.msg.msg_iov = c.iov.as_mut_ptr();
-                c.msg.msg_iovlen = c.iov.len();
-                opcode::SendMsg::new(fd, &raw const c.msg)
-                    .flags(libc::MSG_NOSIGNAL as u32)
-                    .build()
+                    .build(),
+                _ => {
+                    let g = c
+                        .gather
+                        .get_or_insert_with(|| self.gather_pool.pop().unwrap_or_else(Gather::new));
+                    g.fill(c.io.out.slices());
+                    opcode::SendMsg::new(fd, &raw const g.msg)
+                        .flags(libc::MSG_NOSIGNAL as u32)
+                        .build()
+                }
             }
         };
-        // SAFETY: the send reads `tls_out`, or `out`'s pieces through
-        // `iov` and `msg`, all owned by the boxed connection, which is
-        // neither freed nor written to (`sending` holds back everything that
+        // SAFETY: the send reads `tls_out`, or `out`'s pieces, maybe through
+        // `gather`, all owned by the boxed connection, which is neither
+        // freed nor written to (`sending` holds back everything that
         // would) until the send's completion is reaped.
         unsafe { self.push(c, &sqe.user_data(user_data(SEND, c.idx, c.generation))) };
         c.sending = true;
@@ -1275,9 +1308,15 @@ impl Worker {
 
     /// Take back `c`'s answer buffer once nothing is queued in it, into the
     /// pool if it has room (and the buffer is no larger than a writer grows
-    /// one), else freeing it.
+    /// one), else freeing it; and what its last send was gathered with. Not
+    /// while a send is in flight.
     #[inline]
     fn reclaim_out(&mut self, c: &mut Conn) {
+        if let Some(g) = c.gather.take()
+            && self.gather_pool.len() < GATHER_POOL
+        {
+            self.gather_pool.push(g);
+        }
         if let Some(b) = c.io.out.release() {
             let cap = b.capacity();
             if cap <= BUF && self.out_pooled + cap <= OUT_POOL {
