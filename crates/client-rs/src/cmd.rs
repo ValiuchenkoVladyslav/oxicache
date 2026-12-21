@@ -51,7 +51,14 @@
 //!
 //! Awaiting a builder boxes its future once: naming the future of an
 //! `async fn` in an [`IntoFuture`] impl needs `impl Trait` in associated
-//! types, which stable Rust does not have yet.
+//! types, which stable Rust does not have yet. That box costs about 5 %
+//! of single-key throughput with many requests in flight (see round 48 in
+//! `docs/performance.md`).
+//!
+//! TODO: once `impl_trait_in_assoc_type` is stable, make [`Pending`]
+//! `impl Future<Output = Result<T>> + Send + 'a` and drop the `Box::pin`s
+//! here and in `Cluster::send`; the boxes around `recover` in
+//! `Client::call` stay, since they keep the hot path's future small.
 
 use std::future::{Future, IntoFuture};
 use std::marker::PhantomData;
