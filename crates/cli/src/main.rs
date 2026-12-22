@@ -109,6 +109,17 @@ enum Cmd {
         #[arg(long)]
         raw: bool,
     },
+    /// Print the keys the server got the most requests for in the last
+    /// minute or two, estimated from a sample, read from `GET /hotkeys` on
+    /// its HTTP listener.
+    Hot {
+        /// The server's HTTP listener, `host:port` (its `--http-addr`).
+        #[arg(long, env = "OXICACHE_HTTP_ADDR")]
+        http_addr: String,
+        /// Print the report as served: tab-separated columns.
+        #[arg(long)]
+        raw: bool,
+    },
 }
 
 #[derive(clap::Args)]
@@ -217,8 +228,13 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     let token = args.token.as_bytes();
     if let Cmd::Stats { http_addr, raw } = &args.cmd {
-        let text = fetch_metrics(http_addr, args.tls_ca.as_deref(), token).await?;
+        let text = fetch("/metrics", http_addr, args.tls_ca.as_deref(), token).await?;
         print!("{}", if *raw { text } else { format_metrics(&text) });
+        return Ok(());
+    }
+    if let Cmd::Hot { http_addr, raw } = &args.cmd {
+        let text = fetch("/hotkeys", http_addr, args.tls_ca.as_deref(), token).await?;
+        print!("{}", if *raw { text } else { format_hot(&text) });
         return Ok(());
     }
     let (host, _) = args
@@ -412,7 +428,7 @@ async fn main() -> Result<()> {
             drop(client);
             bench(addr, tls, token, opts).await?;
         }
-        Cmd::Stats { .. } => unreachable!("answered before connecting"),
+        Cmd::Stats { .. } | Cmd::Hot { .. } => unreachable!("answered before connecting"),
     }
     Ok(())
 }
@@ -424,11 +440,17 @@ fn tls_for(host: &str, ca: Option<&std::path::Path>) -> Result<Option<Tls>> {
     Ok(Some(Tls::trusting(ca, name)?))
 }
 
-/// Largest `/metrics` response read; the real one is a few KiB.
-const MAX_METRICS: usize = 1 << 20;
+/// Largest report read; the real ones are a few KiB.
+const MAX_REPORT: usize = 1 << 20;
 
-/// `GET /metrics` from the HTTP listener at `addr`, its body as text.
-async fn fetch_metrics(addr: &str, ca: Option<&std::path::Path>, token: &[u8]) -> Result<String> {
+/// `GET path` (`/metrics`, `/hotkeys`) from the HTTP listener at `addr`, its
+/// body as text.
+async fn fetch(
+    path: &str,
+    addr: &str,
+    ca: Option<&std::path::Path>,
+    token: &[u8],
+) -> Result<String> {
     let (host, _) = addr
         .rsplit_once(':')
         .ok_or("--http-addr must be host:port")?;
@@ -451,7 +473,7 @@ async fn fetch_metrics(addr: &str, ca: Option<&std::path::Path>, token: &[u8]) -
         (None, None) => return Err(format!("{addr}: no address").into()),
     };
     let mut req =
-        format!("GET /metrics HTTP/1.1\r\nhost: {addr}\r\nauthorization: Bearer ").into_bytes();
+        format!("GET {path} HTTP/1.1\r\nhost: {addr}\r\nauthorization: Bearer ").into_bytes();
     req.extend_from_slice(token);
     req.extend_from_slice(b"\r\nconnection: close\r\n\r\n");
     let (status, body) = match tls {
@@ -459,15 +481,16 @@ async fn fetch_metrics(addr: &str, ca: Option<&std::path::Path>, token: &[u8]) -
             let conn = tokio_rustls::TlsConnector::from(tls.config)
                 .connect(tls.server_name, tcp)
                 .await?;
-            http_get(conn, &req).await?
+            http_get(conn, &req).await
         }
-        None => http_get(tcp, &req).await?,
-    };
-    let body = String::from_utf8(body).map_err(|_| "/metrics: the body is not UTF-8")?;
+        None => http_get(tcp, &req).await,
+    }
+    .map_err(|e| format!("{path}: {e}"))?;
+    let body = String::from_utf8(body).map_err(|_| format!("{path}: the body is not UTF-8"))?;
     match status {
         200 => Ok(body),
         // Every error the server sends carries its reason as the body.
-        _ => Err(format!("/metrics: HTTP {status}: {}", body.trim()).into()),
+        _ => Err(format!("{path}: HTTP {status}: {}", body.trim()).into()),
     }
 }
 
@@ -487,16 +510,16 @@ async fn http_get<S: AsyncRead + AsyncWrite + Unpin>(
         {
             break;
         }
-        if buf.len() > MAX_METRICS {
-            return Err("/metrics: response too large".into());
+        if buf.len() > MAX_REPORT {
+            return Err("response too large".into());
         }
         if s.read_buf(&mut buf).await? == 0 {
-            return Err("/metrics: the server closed the connection mid-response".into());
+            return Err("the server closed the connection mid-response".into());
         }
         if want.is_none()
             && let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n")
         {
-            let head = std::str::from_utf8(&buf[..end]).map_err(|_| "/metrics: bad response")?;
+            let head = std::str::from_utf8(&buf[..end]).map_err(|_| "bad response")?;
             let len = head
                 .lines()
                 .skip(1)
@@ -507,7 +530,7 @@ async fn http_get<S: AsyncRead + AsyncWrite + Unpin>(
                         .then(|| v.trim())
                 })
                 .and_then(|v| v.parse().ok())
-                .ok_or("/metrics: response without a content-length")?;
+                .ok_or("response without a content-length")?;
             want = Some((end + 4, len));
         }
     }
@@ -515,10 +538,38 @@ async fn http_get<S: AsyncRead + AsyncWrite + Unpin>(
     let status = std::str::from_utf8(&buf[..start])
         .ok()
         .and_then(|h| h.split(' ').nth(1)?.parse().ok())
-        .ok_or("/metrics: bad status line")?;
+        .ok_or("bad status line")?;
     buf.truncate(start + len);
     buf.drain(..start);
     Ok((status, buf))
+}
+
+/// The `/hotkeys` report with its columns lined up; the server's first line,
+/// which says what was sampled, without the `#`.
+fn format_hot(text: &str) -> String {
+    let mut out = String::new();
+    let mut rows = Vec::new();
+    for l in text.lines() {
+        // The key is last: it is escaped, so it holds no tab.
+        let cols: Vec<&str> = l.split('\t').collect();
+        match (cols[..].try_into(), l.strip_prefix("# ")) {
+            (_, Some(head)) if cols.len() == 1 => out.push_str(&format!("{head}\n")),
+            (Ok::<[&str; 5], _>(row), None) => rows.push(row),
+            _ => {}
+        }
+    }
+    if rows.is_empty() {
+        out.push_str("no key stands out\n");
+        return out;
+    }
+    out.push_str(&format!(
+        "{:>7}  {:>10}  {:>8}  key\n",
+        "share", "req/s", "samples"
+    ));
+    for [share, rate, samples, _, key] in rows {
+        out.push_str(&format!("{share:>6}%  {rate:>10}  {samples:>8}  {key}\n"));
+    }
+    out
 }
 
 /// One `name value` line per sample, without the `oxicache_` prefix,

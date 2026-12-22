@@ -9,6 +9,7 @@
 
 pub mod error;
 mod h1;
+pub mod hot;
 pub mod http;
 pub mod metrics;
 pub mod tcp;

@@ -6,6 +6,7 @@
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
+use crate::hot::HotKeys;
 use crate::tcp::ConnLimit;
 use oxicache_core::Cache;
 
@@ -18,6 +19,8 @@ pub struct Metrics {
     pub auth_failures: AtomicU64,
     /// SET requests refused because the entry exceeds the per-shard capacity.
     pub set_too_large: AtomicU64,
+    /// The keys asked for most, sampled; served at `GET /hotkeys`.
+    pub hot: HotKeys,
     start: Instant,
 }
 
@@ -32,6 +35,7 @@ impl Metrics {
         Self {
             auth_failures: AtomicU64::new(0),
             set_too_large: AtomicU64::new(0),
+            hot: HotKeys::default(),
             start: Instant::now(),
         }
     }

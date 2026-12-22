@@ -65,6 +65,9 @@
 //!
 //! Sizes above [`MAX_SLAB`] are not served; those go to [`large`](super::large).
 
+#[cfg(unix)]
+pub(crate) mod sweep;
+
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ptr::NonNull;

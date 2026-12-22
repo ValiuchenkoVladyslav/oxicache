@@ -81,6 +81,8 @@ use counters::Counters;
 pub use early::MAX_WINDOW_MS;
 pub use large::in_use as large_bytes;
 pub use lease::MAX_LEASE_MS;
+#[cfg(unix)]
+pub use shard::snapshot::{Loaded, Saved, Snapshot};
 pub use shard::{Entry, MAX_KEY, TooLarge, Vacant};
 use shard::{Lapse, Retired, Shard, deadline};
 pub use slab::{Usage as SlabUsage, flush_thread_cache, usage as slab_usage};
@@ -239,6 +241,9 @@ pub struct Cache {
     /// Resident memory that is not the entries', at the first
     /// [`rebalance`](Self::rebalance): the program itself.
     outside: std::sync::OnceLock<usize>,
+    /// Bytes of index and queue slots filled from a snapshot
+    /// ([`load`](Self::load)): resident by then, and not the program's.
+    loaded: usize,
     /// What is kept back from the budget because the process's peaks were
     /// over what it may come to.
     grown: std::sync::atomic::AtomicUsize,
@@ -286,6 +291,7 @@ impl Cache {
             capacity: capacity.get(),
             per_shard: std::sync::atomic::AtomicUsize::new(per),
             outside: std::sync::OnceLock::new(),
+            loaded: 0,
             grown: Default::default(),
             budget: std::sync::atomic::AtomicUsize::new(capacity.get() - capacity.get() / 16),
             counters: Counters::new(
@@ -334,11 +340,7 @@ impl Cache {
         let mut h = self.hasher.build_hasher();
         h.write(key);
         let hash = spread(h.finish(), key.len());
-        let idx = if self.shift == 64 {
-            0
-        } else {
-            (hash >> self.shift) as usize
-        };
+        let idx = self.shard_index(hash);
         debug_assert!(idx < self.shards.len());
         // SAFETY: `shards.len() == 2^(64 - shift)`, so `hash >> shift` is below it.
         (unsafe { self.shards.get_unchecked(idx) }, hash)
@@ -1018,12 +1020,16 @@ impl Cache {
     /// The shard `hash` belongs to.
     #[inline]
     fn shard_of(&self, hash: u64) -> &Shard {
-        let idx = if self.shift == 64 {
+        &self.shards[self.shard_index(hash)]
+    }
+
+    #[inline(always)]
+    fn shard_index(&self, hash: u64) -> usize {
+        if self.shift == 64 {
             0
         } else {
             (hash >> self.shift) as usize
-        };
-        &self.shards[idx]
+        }
     }
 
     /// Fit the process's memory into the capacity.
@@ -1075,7 +1081,9 @@ impl Cache {
         // the entries give up takes a few calls to leave the process, and
         // the whole excess each time would be kept back several times over.
         if let Some(peak) = heap::peak() {
-            let base = *self.outside.get_or_init(|| peak.saturating_sub(ours));
+            let base = *self
+                .outside
+                .get_or_init(|| peak.saturating_sub(ours + self.loaded));
             let limit = self.capacity + base + OUTSIDE_FREE;
             let kept = self.grown.load(Relaxed);
             let kept = if peak > limit {
@@ -1823,8 +1831,11 @@ mod tests {
     #[test]
     fn add_sees_an_entry_in_its_refresh_window() {
         let c = one_shard(1 << 20);
-        c.set_ex(b"e", b"v", Ttl::with_early(1_000, 1_000)).unwrap();
-        c.advance(999);
+        // 10 s left, so that a slow run does not outlast it, of a window in
+        // which a reader then misses 99 times in 100.
+        c.set_ex(b"e", b"v", Ttl::with_early(1_000_000, 1_000_000))
+            .unwrap();
+        c.advance(990_000);
         for _ in 0..100 {
             assert_eq!(c.add(b"e", b"w", 0), Ok(false));
         }

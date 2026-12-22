@@ -334,6 +334,7 @@ POST /batch  body: items                -> 200, body: replies
 POST /ping                              -> 200, empty
 GET  /health                            -> 200, no body; never needs a token
 GET  /metrics                           -> 200, body: Prometheus text metrics
+GET  /hotkeys                           -> 200, body: the hottest keys, as text
 ```
 
 | frame status | HTTP status |
@@ -407,6 +408,30 @@ count in the byte and item gauges until they are reclaimed. Hits, misses, evicti
 and the byte/item gauges are summed over the shards when rendered; each item in a batch counts
 individually.
 
+### Hot keys
+
+`GET /hotkeys`, authenticated and on the HTTP listener only like `/metrics`, names the keys that
+got the most requests over both listeners in the last one to two minutes: up to 20 lines, hottest
+first, of tab-separated columns, after two lines starting with `#`.
+
+```text
+# 41873 samples over 97 s, about 884102 requests/s
+# share_percent	requests_per_second	samples	key_bytes	key
+12.31	108832	5160	6	page:/
+```
+
+- Every request that names a key counts, whatever its op and answer, and so does each item of a
+  BATCH.
+- It is an estimate from a sample: about one receive in 128, for each of which one of its
+  requests, picked at random, stands for all. Shares and rates are what a key was counted for at
+  least. How far to trust a line is in `samples`: its error is about 1 / sqrt(samples), more when
+  requests come in batches of very different sizes. A key with fewer than 4 samples is left out,
+  so a server with little traffic reports nothing.
+- Any key with more than 1/256 of the sampled requests in a minute is found.
+- Bytes of a key other than printable ASCII, and backslashes and quotes, are escaped as in a Rust
+  byte string (`\xff`, `\t`). Keys over 256 bytes are cut there and end in `...`; `key_bytes` is the
+  whole length.
+
 ## Value encoding
 
 This is a convention between clients, not protocol; both shipped clients follow it, which lets
@@ -459,7 +484,8 @@ So `[2001:0db8:0:0::1]:4433` and `[2001:db8::1]:4433` are one server, and `Cache
 naming one server `cache-a:4433` in one client and `10.0.0.1:4433` in another still gives two
 rings. Both clients refuse a name these rules refuse, and both take a server as `host:port`
 (the TypeScript transports as a `host` and a `port`, checked by the same rules); the Rust client
-resolves a host name on every (re)connect. The `canon` rows
+resolves a host name on every (re)connect. Servers that come from DNS are named the same way: an SRV
+record by its target and port, an address record by the address and the configured port. The `canon` rows
 of the fixture below list what the rules make of a set of names, refusals (`-`) included.
 
 `testdata/ring.tsv` pins both implementations to the same answers; a third client can use it as

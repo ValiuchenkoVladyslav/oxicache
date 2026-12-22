@@ -4641,3 +4641,47 @@ three rounds alternating; server CPU per request, median (the three runs):
 - `PURGE_RATIO` (4) was not tuned: a larger one walks less and leaves expired entries behind
   live ones for longer.
 - The full Twitter traces, and Meta's KV cache traces.
+
+## Round 50: a hot-key report, and where its hook may sit (2026-12-22)
+
+`GET /hotkeys` names the keys with the most requests of the last minute or two (`crates/server/src/hot.rs`).
+Nothing is counted per request, and `oxicache-core` is untouched: a worker counts down once per
+receive it serves, and one receive in 128, at random gaps, has one of its requests' keys picked at
+random and counted for all of them in a Space-Saving summary of 256 counters. The summary's mutex is
+only ever tried: a sample that finds it taken is dropped.
+
+### Where the hook sits
+
+Callgrind, the framed session fed by hand (the io_uring loop does not run under valgrind),
+instructions per receive, three runs each, which agree to 0.1 %:
+
+| receive | before | hook at the end of `serve` | in a wrapper around it | in its caller (kept) |
+|---|---|---|---|---|
+| 1 GET | 814 | 833 | 847 | 837 |
+| 16 GETs | 9,931 | 10,047 | 9,977 | 9,970 |
+| 1 SET | 1,590 | 1,609 | 1,621 | 1,613 |
+| 16 SETs | 22,470 | – | 22,520 | 22,512 |
+| a BATCH of 16 GETs | 8,820 | 8,860 | 8,871 | 8,865 |
+
+At the end of `serve` the hook cost every pipelined GET 7 instructions, though it ran once per
+receive: what it needs was kept alive across the loop, which compiled differently. In `Io::feed`,
+which calls `serve`, the loop is as it was, and the cost is about 22 instructions a receive (39 for
+16 GETs, 45 for the batch, whose frames a sample walks), most of them the samples' share.
+
+### Time
+
+- In process, a receive of 1 GET, min / median of 40 alternating runs: 69.1 / 73.3 ns before,
+  71.2 / 75.4 after. 2 ns, where the server spends about 5 us of CPU on an unpipelined request.
+- `bench/ab/server.sh`, 9 rounds of 4 s, server CPU per request, paired median: `get-64x16`
+  -2.9 %, `mix10-64x16` +1.7 %, `evict-set50` -0.7 %, `evict-ttl2s-set50` -3.7 %,
+  `evict-ttlmix-set50` +1.0 %, `get-256x1` +4.7 %. Runs of one build spread over 20-50 %.
+- `get-256x1` again, with a second copy of the old build as a control. 30 rounds of a server each:
+  +3.0 % and +1.1 % against the two copies. Then three servers up at once, loaded in turn for 1 s,
+  120 slices each: +0.5 % and +1.4 % against the copies, which differ by 0.9 % between them.
+  Level, as far as this VM can tell.
+
+### What is not covered
+
+- More than one worker under load: the runs above pin the server to one CPU. Workers share the
+  summary's mutex, for one receive in 128 each.
+- HTTP requests pay the countdown twice or more (per receive and per request); not timed.

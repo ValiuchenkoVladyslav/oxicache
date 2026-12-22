@@ -24,12 +24,14 @@ export {
 } from "./client.js";
 export {
   type ClusterOptions,
+  type ClusterServers,
   ClusterTransport,
   cluster,
   DEFAULT_FAILOVER,
   type Failover,
   type OpenServer,
 } from "./cluster.js";
+export type { Discovery } from "./discovery.js";
 export { canonicalName } from "./ring.js";
 export {
   ClosedError,
