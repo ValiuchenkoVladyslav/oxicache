@@ -1676,8 +1676,17 @@ mod tests {
         assert_eq!(ttl(b"k"), (Status::NotFound, None));
         cache.set(b"k", b"v").unwrap();
         assert_eq!(ttl(b"k"), (Status::Ok, Some(0)), "0 is no expiry");
-        assert_eq!(expire(b"k", 100), (Status::Ok, Bytes::new()));
-        assert_eq!(ttl(b"k"), (Status::Ok, Some(100)));
+        // What is left of a minute given after `start`: the clock runs, and
+        // moves a tick (10 ms at most) at a time.
+        let near = |ms: u64, start: Instant| {
+            let gone = start.elapsed().as_millis() as u64 + 10;
+            assert!((60_000 - gone..=60_000).contains(&ms), "{ms}");
+        };
+        let start = Instant::now();
+        assert_eq!(expire(b"k", 60_000), (Status::Ok, Bytes::new()));
+        let (st, left) = ttl(b"k");
+        assert_eq!(st, Status::Ok);
+        near(left.unwrap(), start);
         assert_eq!(persist(b"k"), (Status::Ok, Bytes::new()));
         assert_eq!(ttl(b"k"), (Status::Ok, Some(0)));
         assert_eq!(expire(b"k", 100), (Status::Ok, Bytes::new()));
@@ -1692,13 +1701,14 @@ mod tests {
         // In a batch: each sees the items before it.
         let mut b = wire::BatchEncoder::new();
         b.set(b"a", b"x");
-        b.expire(b"a", 5_000);
+        b.expire(b"a", 60_000);
         b.ttl(b"a");
         b.persist(b"a");
         b.ttl(b"a");
         b.expire(b"gone", 5_000);
         b.ttl(b"gone");
         b.push(Op::Expire as u8, b"bad");
+        let start = Instant::now();
         let (st, body) = call(&cache, Op::Batch as u8, b.finish());
         assert_eq!(st, Status::Ok);
         let r = wire::decode_replies(body).unwrap();
@@ -1706,7 +1716,7 @@ mod tests {
         let (ok, miss) = (Status::Ok, Status::NotFound);
         let want = [ok, ok, ok, ok, ok, miss, miss, Status::BadRequest];
         assert_eq!(statuses, want.map(Some));
-        assert_eq!(wire::ttl_ms(&r[2].1), Ok(5_000));
+        near(wire::ttl_ms(&r[2].1).unwrap(), start);
         assert_eq!(wire::ttl_ms(&r[4].1), Ok(0));
     }
 
@@ -1729,12 +1739,19 @@ mod tests {
                 wire::encode_lease_set(k, v, t, 0, 0),
             )
         };
+        let start = Instant::now();
         let (st, body) = lget(b"k");
         assert_eq!(st, Status::Lease);
         let token = wire::lease_token(&body).unwrap();
         let (st, body) = lget(b"k");
         assert_eq!(st, Status::Retry);
-        assert_eq!(wire::retry_ms(&body).unwrap(), 1);
+        // How long the lease has been out, at least 1 ms, on a clock that
+        // moves a tick (10 ms at most) at a time.
+        let wait = u128::from(wire::retry_ms(&body).unwrap());
+        assert!(
+            (1..=start.elapsed().as_millis() + 10).contains(&wait),
+            "{wait}"
+        );
         assert_eq!(
             lset(b"k", b"v", token ^ 1),
             (Status::NotFound, Bytes::new())

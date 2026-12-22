@@ -1551,6 +1551,29 @@ mod tests {
         assert!(a.is_empty());
     }
 
+    /// Run `test`, the body of the test called `name`, in a process of its
+    /// own. The slab and the epoch are the process's: beside others, a test
+    /// of what the slab does with freed entries waits for every pin another
+    /// test holds, and moves the entries of other tests' caches.
+    fn alone(name: &str, test: impl FnOnce()) {
+        const CHILD: &str = "OXICACHE_TEST_ALONE";
+        // Miri starts no processes.
+        if cfg!(miri) || std::env::var_os(CHILD).is_some() {
+            return test();
+        }
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("tests::{name}")])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&run.stdout);
+        assert!(
+            run.status.success() && out.contains("1 passed"),
+            "{out}{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+
     /// Delete nine entries in ten, then let the slab act while a reader
     /// checks the tenths that stay: they are moved out of the spans the
     /// slab evacuates, intact and readable all the while. Returns how many
@@ -1578,8 +1601,8 @@ mod tests {
                 }
             })
         };
-        // Deleted entries are freed once other tests' threads let the
-        // epoch move on; keep at it until the slab has acted.
+        // Deleted entries are freed once the reader lets the epoch move on;
+        // keep at it until the slab has acted.
         let mut moved = 0;
         for _ in 0..500 {
             c.rebalance();
@@ -1643,41 +1666,41 @@ mod tests {
     #[cfg(all(target_os = "linux", not(miri)))]
     #[test]
     fn held_entries_do_not_keep_empty_units_resident() {
-        let c = Cache::for_tests(256 << 20, 4);
-        let value = vec![1u8; 3000];
-        let n = 70_000u32;
-        for i in 0..n {
-            c.set(&i.to_be_bytes(), &value).unwrap();
-        }
-        let held: Vec<Entry> = (0..n)
-            .step_by(500)
-            .filter_map(|i| c.get(&i.to_be_bytes()))
-            .collect();
-        let full = slab::usage().mapped;
-        for i in 0..n {
-            assert!(c.del(&i.to_be_bytes()));
-        }
-        // Other tests use the slab too: what matters is that most of this
-        // cache's 200 MiB goes although every unit of it has a held entry.
-        // Deleted entries are freed once other tests' threads let the epoch
-        // move on, as in `thin_out_and_compact`.
-        let mut low = full;
-        for _ in 0..3_000 {
-            c.rebalance();
-            c.relocate();
-            epoch::pin().flush();
-            slab::flush_thread_cache();
-            c.settle();
-            low = low.min(slab::usage().mapped);
-            if low + (100 << 20) < full {
-                break;
+        alone("held_entries_do_not_keep_empty_units_resident", || {
+            let c = Cache::for_tests(256 << 20, 4);
+            let value = vec![1u8; 3000];
+            let n = 70_000u32;
+            for i in 0..n {
+                c.set(&i.to_be_bytes(), &value).unwrap();
             }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(low + (100 << 20) < full, "{full} -> {low}");
-        for e in &held {
-            assert_eq!(e.value(), &value[..], "held entries stay readable");
-        }
+            let held: Vec<Entry> = (0..n)
+                .step_by(500)
+                .filter_map(|i| c.get(&i.to_be_bytes()))
+                .collect();
+            let full = slab::usage().mapped;
+            for i in 0..n {
+                assert!(c.del(&i.to_be_bytes()));
+            }
+            // What matters is that most of the cache's 200 MiB goes although
+            // every unit of it has a held entry.
+            let mut low = full;
+            for _ in 0..3_000 {
+                c.rebalance();
+                c.relocate();
+                epoch::pin().flush();
+                slab::flush_thread_cache();
+                c.settle();
+                low = low.min(slab::usage().mapped);
+                if low + (100 << 20) < full {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(low + (100 << 20) < full, "{full} -> {low}");
+            for e in &held {
+                assert_eq!(e.value(), &value[..], "held entries stay readable");
+            }
+        });
     }
 
     /// Values of ~45 KiB, whose chunks go back to the slab's pool when
@@ -1685,14 +1708,18 @@ mod tests {
     /// the emptiest of the slab's units are evacuated.
     #[test]
     fn rebalance_empties_sparse_units() {
-        assert!(thin_out_and_compact(45_000, 2_000) > 0, "nothing moved");
+        alone("rebalance_empties_sparse_units", || {
+            assert!(thin_out_and_compact(45_000, 2_000) > 0, "nothing moved");
+        });
     }
 
     /// Values of ~300 bytes, whose chunks only their own size class takes
     /// again: the spans with the most of them free are evacuated.
     #[test]
     fn rebalance_moves_entries_out_of_sparse_spans() {
-        assert!(thin_out_and_compact(300, 60_000) > 0, "nothing moved");
+        alone("rebalance_moves_entries_out_of_sparse_spans", || {
+            assert!(thin_out_and_compact(300, 60_000) > 0, "nothing moved");
+        });
     }
 
     #[test]
@@ -1935,13 +1962,14 @@ mod tests {
         );
         // Released by a delete...
         assert!(c.del(b"lock"));
-        assert_eq!(c.add(b"lock", b"b", 1_000), Ok(true));
+        assert_eq!(c.add(b"lock", b"b", 60_000), Ok(true));
         assert_eq!(c.get(b"lock").unwrap().value(), b"b");
         // ...or by its TTL: an expired entry is absent, whether or not it
-        // has been reclaimed yet.
-        c.advance(999);
+        // has been reclaimed yet. The machine's clock runs too, so the look
+        // before the deadline is well before it.
+        c.advance(50_000);
         assert_eq!(c.add(b"lock", b"c", 0), Ok(false));
-        c.advance(1);
+        c.advance(10_000);
         assert_eq!(c.add(b"lock", b"c", 0), Ok(true));
         assert_eq!(c.get(b"lock").unwrap().value(), b"c");
         assert_eq!(c.len(), 1);
@@ -2176,18 +2204,20 @@ mod tests {
     #[test]
     fn early_refresh_misses_some_reads_near_the_deadline() {
         let c = one_shard(1 << 20);
-        c.set_ex(b"e", b"v", Ttl::with_early(60_000, 1_000))
+        // A long window: the machine's clock runs on while the reads are
+        // counted, and what it moves is little of this.
+        c.set_ex(b"e", b"v", Ttl::with_early(600_000, 10_000))
             .unwrap();
-        c.set_ex(b"t", b"v", 60_000).unwrap();
+        c.set_ex(b"t", b"v", 600_000).unwrap();
         assert_eq!(
             c.get(b"e").unwrap().early(),
-            Ttl::with_early(1, 1_000).early_ms()
+            Ttl::with_early(1, 10_000).early_ms()
         );
         assert_eq!(c.get(b"t").unwrap().early(), 0);
         let hits = |k: &[u8], n| (0..n).filter(|_| c.get(k).is_some()).count();
-        assert_eq!(hits(b"e", 1_000), 1_000, "37 windows out: never");
-        // 500 ms out with a ~1 s window: about e^-0.5 of reads miss.
-        c.advance(59_500);
+        assert_eq!(hits(b"e", 1_000), 1_000, "60 windows out: never");
+        // 5 s out with a ~10 s window: about e^-0.5 of reads miss.
+        c.advance(595_000);
         let n = hits(b"e", 4_000);
         assert!((2_000..2_800).contains(&(4_000 - n)), "{n} hits");
         assert_eq!(hits(b"t", 1_000), 1_000, "no window, no early miss");
@@ -2200,7 +2230,7 @@ mod tests {
         let s = c.stats();
         assert_eq!(s.expired, 0);
         assert_eq!(s.get_hits + s.get_misses, 1_002 + 4_000 + 1_000 + 2_000);
-        c.advance(1_000);
+        c.advance(10_000);
         assert_eq!(hits(b"e", 10), 0);
         assert_eq!(c.stats().expired, 1);
     }
@@ -2311,12 +2341,28 @@ mod tests {
     #[test]
     fn the_wait_follows_the_lease_age() {
         let c = one_shard(1 << 20);
-        won(&c, b"k", 10_000);
-        assert!(matches!(lease(&c, b"k", 10_000), Err(Leased::Wait(1))));
+        let from = c.now();
+        won(&c, b"k", 60_000);
+        let to = c.now();
+        // The machine's clock runs too: the age is to the millisecond
+        // between the readings around the calls.
+        let check = || {
+            let asked = c.now();
+            let Err(Leased::Wait(wait)) = lease(&c, b"k", 60_000) else {
+                panic!("the lease is out");
+            };
+            let mut ages = asked - to..=c.now() - from;
+            assert!(
+                ages.any(|age| u64::from(wait) == age.clamp(1, 60_000 - age)),
+                "{wait}"
+            );
+        };
+        check();
         c.advance(300);
-        assert!(matches!(lease(&c, b"k", 10_000), Err(Leased::Wait(300))));
-        c.advance(9_600);
-        assert!(matches!(lease(&c, b"k", 10_000), Err(Leased::Wait(100))));
+        check();
+        // No longer than what is left of the lease.
+        c.advance(49_700);
+        check();
     }
 
     /// A refill too large to store gives the lease back.
@@ -2358,10 +2404,6 @@ mod tests {
         assert_eq!(lease(&c, b"e", 5_000).ok(), Some(b"new".to_vec()));
     }
 
-    fn ms(n: u64) -> Option<Option<NonZeroU64>> {
-        Some(NonZeroU64::new(n))
-    }
-
     /// EXPIRE sets, replaces and (with 0) takes off a TTL, PERSIST takes it
     /// off, TTL reads it back; none of them finds an absent or expired key.
     #[test]
@@ -2372,21 +2414,34 @@ mod tests {
         assert_eq!(c.ttl(b"k"), None);
         c.set(b"k", b"v").unwrap();
         assert_eq!(c.ttl(b"k"), Some(None));
-        assert!(c.expire(b"k", 100));
-        assert_eq!(c.ttl(b"k"), ms(100));
-        c.advance(40);
-        assert_eq!(c.ttl(b"k"), ms(60));
+        // The machine's clock runs too: the deadline, and the TTL read back,
+        // are to the millisecond between the readings around each call.
+        let expire = |ttl| {
+            let from = c.now();
+            assert!(c.expire(b"k", ttl));
+            (from + ttl, c.now() + ttl)
+        };
+        let check = |(first, last): (u64, u64)| {
+            let from = c.now();
+            let left = c.ttl(b"k").unwrap().unwrap().get();
+            let to = c.now();
+            assert!((first - to..=last - from).contains(&left), "{left}");
+        };
+        let deadline = expire(100_000);
+        check(deadline);
+        c.advance(40_000);
+        check(deadline);
         // Later, then sooner: the last one counts.
-        assert!(c.expire(b"k", 1_000));
-        assert!(c.expire(b"k", 10));
-        c.advance(9);
+        expire(1_000_000);
+        let deadline = expire(60_000);
+        c.advance(50_000);
         assert_eq!(c.get(b"k").unwrap().value(), b"v", "the value is kept");
-        assert_eq!(c.ttl(b"k"), ms(1));
+        check(deadline);
         assert!(c.persist(b"k"));
         assert_eq!(c.ttl(b"k"), Some(None));
         c.advance(1_000_000);
         assert_eq!(c.get(b"k").unwrap().value(), b"v");
-        assert!(c.expire(b"k", 5));
+        assert!(c.expire(b"k", 60_000));
         assert!(c.expire(b"k", 0), "0 is no expiry, as in a SETEX");
         assert_eq!(c.ttl(b"k"), Some(None));
         // Past the deadline: absent to all three, and no TTL brings it back.
@@ -2412,15 +2467,16 @@ mod tests {
     #[test]
     fn a_reader_racing_expire_does_not_reclaim_the_entry() {
         let c = one_shard(1 << 20);
-        c.set_ex(b"k", b"v", 100).unwrap();
-        c.advance(99);
+        // The clock is the machine's, plus `advance`: 10 s to the deadline,
+        // so that a slow run does not reach it before the EXPIRE.
+        c.set_ex(b"k", b"v", 10_000).unwrap();
         let guard = epoch::pin();
         let (shard, hash) = c.locate(b"k");
         let seen = shard.get(hash, b"k", &guard).unwrap();
         assert!(c.expire(b"k", 3_600_000));
         // The reader looked at the old deadline, before the store, and
         // reclaims after it.
-        c.advance(1);
+        c.advance(10_000);
         c.reap(shard, &seen, &guard);
         assert_eq!(c.get(b"k").unwrap().value(), b"v");
         assert_eq!(c.stats().expired, 0);
@@ -2584,9 +2640,14 @@ mod tests {
             c.set(format!("p{i}").as_bytes(), b"v").unwrap();
         }
         assert!(!crawler.step(&c), "no shard has a TTL entry");
+        // One deadline for all, a second off once they are written, however
+        // long that takes.
+        let deadline = c.now() + 600_000;
         for i in 0..20_000u32 {
-            c.set_ex(format!("t{i}").as_bytes(), b"v", 1_000).unwrap();
+            let ttl = deadline - c.now();
+            c.set_ex(format!("t{i}").as_bytes(), b"v", ttl).unwrap();
         }
+        c.advance(deadline - 1_000 - c.now());
         let used = c.used_bytes();
         // Nothing expired yet: one pass over every shard reclaims nothing.
         while crawler.step(&c) {}
@@ -2638,19 +2699,21 @@ mod tests {
     /// entries nobody reads within a few passes.
     #[test]
     fn spawned_crawler_reclaims_in_the_background() {
-        let c = Arc::new(Cache::for_tests(64 << 20, 4));
-        let t = spawn_crawler(&c);
-        for i in 0..100_000u32 {
-            c.set_ex(&i.to_le_bytes(), b"v", 50).unwrap();
-        }
-        let end = std::time::Instant::now() + Duration::from_secs(20);
-        while !c.is_empty() && std::time::Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert!(c.is_empty(), "{} left", c.len());
-        assert_eq!(c.stats().expired, 100_000);
-        drop(c);
-        t.join().unwrap();
+        alone("spawned_crawler_reclaims_in_the_background", || {
+            let c = Arc::new(Cache::for_tests(64 << 20, 4));
+            let t = spawn_crawler(&c);
+            for i in 0..100_000u32 {
+                c.set_ex(&i.to_le_bytes(), b"v", 50).unwrap();
+            }
+            let end = std::time::Instant::now() + Duration::from_secs(20);
+            while !c.is_empty() && std::time::Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(c.is_empty(), "{} left", c.len());
+            assert_eq!(c.stats().expired, 100_000);
+            drop(c);
+            t.join().unwrap();
+        });
     }
 
     #[test]
