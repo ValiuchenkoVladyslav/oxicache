@@ -4874,3 +4874,40 @@ An empty server is 3.9 MB, 0.4 MB of it anonymous: nothing was left to gain ther
 ### Not tried
 
 Six-byte queue slots (about 2 B an entry); emptying the tcaches (glibc has no call for it).
+
+## Round 53: rate limits, and what they cost everything else (2026-12-22)
+
+`TAKE` keeps a token bucket as GCRA's one number in the entry's deadline, so headers, the index and
+the queues are as they were. This round checks that the other operations are too. Before is 9c378e7.
+
+`bench/ab/engine.sh`, instructions per op:
+
+| scenario | before | after | |
+|---|---|---|---|
+| notl | 1,682.5 | 1,682.9 | +0.0 % |
+| longttl | 1,759.2 | 1,758.8 | −0.0 % |
+| churn | 1,563.2 | 1,559.7 | −0.2 % |
+| mixed | 1,845.9 | 1,849.8 | +0.2 % |
+| resident | 883.8 | 884.0 | +0.0 % |
+| gets | 248.2 | 248.1 | −0.0 % |
+
+`tcp::dispatch` in process (a harness not kept: 1,024 keys, 256 B values, 4 shards, fat LTO), callgrind
+counting only the loop, two runs of each build:
+
+| instructions per request | before | after | |
+|---|---|---|---|
+| GET, hit | 295.8 | 295.8 | −0.0 % |
+| GET, miss | 219.2 | 219.2 | +0.0 % |
+| SET | 1,106.4 | 1,105.2 | −0.1 % |
+| SETEX | 1,145.5 | 1,142.3 | −0.3 % |
+| ADD, refused | 686.1 | 683.2 | −0.4 % |
+| DEL, miss | 317.2 | 316.2 | −0.3 % |
+| GETDEL, miss | 324.2 | 324.2 | +0.0 % |
+| EXPIRE | 454.3 | 454.1 | −0.1 % |
+| TTL | 317.4 | 317.0 | −0.1 % |
+| LEASEGET, hit | 374.6 | 374.8 | +0.1 % |
+| BATCH of 4 SETs and 12 GETs | 15,833 | 15,879 | +0.3 % |
+
+Over sockets the machine was too noisy to say more: CPU per request, after against before, was −6 %
+(95 %: −20..+16) for GETs at 256 x 1, −3 % (−10..+26) for GETs at 64 x 16 and −4 % (−12..+11) with
+half SETs. The speed of `TAKE` itself was not measured.
