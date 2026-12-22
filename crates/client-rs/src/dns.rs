@@ -15,18 +15,11 @@ use std::time::Duration;
 
 use crate::Addr;
 
-/// How often a name is looked up when nothing else says.
-const REFRESH: Duration = Duration::from_secs(30);
 /// Scheduled answers in a row a server has to be missing from to go.
 const REMOVE_AFTER: NonZeroU32 = NonZeroU32::new(3).expect("3 is not zero");
-/// The longest interval kept: [`Dns::refresh`] takes any, and one that no
-/// clock can add would be a panic.
+/// The longest interval kept: a [`Dns`] takes any, and one that no clock can
+/// add would be a panic.
 const REFRESH_MAX: Duration = Duration::from_secs(365 * 24 * 3600);
-/// The longest interval a record's TTL sets; [`REFRESH`] is the shortest,
-/// since a server missing from a few answers a few seconds apart may only be
-/// restarting.
-#[cfg(feature = "dns")]
-const TTL_MAX: Duration = Duration::from_secs(300);
 
 /// A DNS name whose records are the servers of a cluster, for
 /// [`Cluster::discover`](crate::Cluster::discover).
@@ -40,6 +33,11 @@ const TTL_MAX: Duration = Duration::from_secs(300);
 /// one that comes back on another is another server, with other keys: for a
 /// single server or a quick setup.
 ///
+/// Both take how often to look the name up, a year at most, and panic if
+/// that is zero, which would be non-stop. 30 s is a good start: a server is
+/// found that much later at most, and given up after three times that. Give
+/// every client of a cluster the same.
+///
 /// An answer is trusted with care. A server that appears in one joins the
 /// ring at once, while one that disappears goes only after it was missing
 /// from [`remove_after`](Self::remove_after) scheduled answers in a row,
@@ -48,7 +46,7 @@ const TTL_MAX: Duration = Duration::from_secs(300);
 pub struct Dns {
     source: Source,
     name_by: NameBy,
-    refresh: Option<Duration>,
+    pub(crate) refresh: Duration,
     pub(crate) remove_after: NonZeroU32,
 }
 
@@ -83,54 +81,44 @@ enum Source {
     },
 }
 
-/// What a lookup answered.
-pub(crate) struct Answer {
-    /// The servers; never empty.
-    pub(crate) servers: Servers,
-    /// How long until the next scheduled lookup.
-    pub(crate) refresh: Duration,
-}
-
 impl Dns {
     /// The servers at the addresses `name` has, all on `port`: its A
     /// records, or its AAAA records if it has none, since a server with
-    /// both would otherwise be two. Looked up by the system resolver
-    /// (hosts file and search list included), which does not say how long
-    /// an answer is good for: every 30 s unless [`refresh`](Self::refresh)
-    /// says otherwise.
+    /// both would otherwise be two. Looked up every `refresh` by the system
+    /// resolver (hosts file and search list included).
     ///
     /// The system resolver may leave out the A records when it failed to get
     /// them, so once the name has had some, an answer without any is taken
     /// for a failed lookup. The first answer cannot be told apart so.
-    pub fn host(name: impl Into<String>, port: u16) -> Self {
-        Self::new(Source::Host {
+    pub fn host(name: impl Into<String>, port: u16, refresh: Duration) -> Self {
+        let source = Source::Host {
             name: name.into().into(),
             port,
             v4: false,
-        })
+        };
+        Self::new(source, refresh)
     }
 
     /// The servers the SRV records of `name` list, such as
     /// `_oxicache._tcp.cache.prod.svc.cluster.local`, a full name (the
-    /// search list is not applied). Priorities and weights are ignored:
-    /// every client has to put the same servers on its ring, each for an
-    /// equal share. Looked up again when the records' TTL is over (held
-    /// between 30 s and 5 min) unless [`refresh`](Self::refresh) says when.
-    /// The TypeScript client does not see the TTL: give both the same
-    /// interval if they share a cluster.
+    /// search list is not applied), looked up every `refresh`, whatever the
+    /// records' TTL. Priorities and weights are ignored: every client has to
+    /// put the same servers on its ring, each for an equal share.
     #[cfg(feature = "dns")]
-    pub fn srv(name: impl Into<String>) -> Self {
-        Self::new(Source::Srv {
+    pub fn srv(name: impl Into<String>, refresh: Duration) -> Self {
+        let source = Source::Srv {
             name: name.into().into(),
             nameserver: None,
-        })
+        };
+        Self::new(source, refresh)
     }
 
-    fn new(source: Source) -> Self {
+    fn new(source: Source, refresh: Duration) -> Self {
+        assert!(!refresh.is_zero(), "a zero refresh would look up non-stop");
         Self {
             source,
             name_by: NameBy(Arc::new(|host, _| host.into())),
-            refresh: None,
+            refresh: refresh.min(REFRESH_MAX),
             remove_after: REMOVE_AFTER,
         }
     }
@@ -145,16 +133,6 @@ impl Dns {
     #[must_use]
     pub fn name_by(mut self, name: impl Fn(&str, u16) -> String + Send + Sync + 'static) -> Self {
         self.name_by = NameBy(Arc::new(name));
-        self
-    }
-
-    /// Look the name up every `interval`, a year at most.
-    ///
-    /// Panics if `interval` is zero, which would look it up non-stop.
-    #[must_use]
-    pub fn refresh(mut self, interval: Duration) -> Self {
-        assert!(!interval.is_zero(), "a zero refresh would look up non-stop");
-        self.refresh = Some(interval.min(REFRESH_MAX));
         self
     }
 
@@ -180,7 +158,7 @@ impl Dns {
 
     /// Look the name up once. No servers is an error, as is one with a name
     /// the ring refuses.
-    pub(crate) async fn lookup(&mut self) -> io::Result<Answer> {
+    pub(crate) async fn lookup(&mut self) -> io::Result<Servers> {
         let (name, found) = match &mut self.source {
             Source::Host { name, port, v4 } => {
                 let found = host(name, *port, v4).await;
@@ -190,12 +168,7 @@ impl Dns {
             Source::Srv { name, nameserver } => (&*name, srv(name, *nameserver).await),
         };
         found
-            .and_then(|(servers, ttl)| {
-                Ok(Answer {
-                    servers: named(servers, &self.name_by)?,
-                    refresh: self.refresh.or(ttl).unwrap_or(REFRESH),
-                })
-            })
+            .and_then(|servers| named(servers, &self.name_by))
             .map_err(|e| io::Error::new(e.kind(), format!("dns lookup of {name}: {e}")))
     }
 }
@@ -243,14 +216,10 @@ fn host_name(target: &str) -> String {
 /// A server a lookup found: its host, port, and address.
 type Host = (String, u16, Addr);
 
-/// The servers a lookup found, and how long the answer is good for if it
-/// says.
-type Found = (Vec<Host>, Option<Duration>);
-
 /// The addresses of `name`. `had_v4` is whether an earlier answer had IPv4
 /// ones: glibc answers with the AAAA records alone when the A query failed,
 /// and taking those would put every server on the ring a second time.
-async fn host(name: &str, port: u16, had_v4: &mut bool) -> io::Result<Found> {
+async fn host(name: &str, port: u16, had_v4: &mut bool) -> io::Result<Vec<Host>> {
     let (v4, v6): (Vec<_>, Vec<_>) = tokio::net::lookup_host((name, port))
         .await?
         .partition(|a| a.is_ipv4());
@@ -263,11 +232,11 @@ async fn host(name: &str, port: u16, had_v4: &mut bool) -> io::Result<Found> {
     *had_v4 = !v4.is_empty();
     let addrs = if v4.is_empty() { v6 } else { v4 };
     let server = |a: std::net::SocketAddr| (a.ip().to_string(), a.port(), Addr::Ip(a));
-    Ok((addrs.into_iter().map(server).collect(), None))
+    Ok(addrs.into_iter().map(server).collect())
 }
 
 #[cfg(feature = "dns")]
-async fn srv(name: &str, nameserver: Option<std::net::SocketAddr>) -> io::Result<Found> {
+async fn srv(name: &str, nameserver: Option<std::net::SocketAddr>) -> io::Result<Vec<Host>> {
     use hickory_resolver::TokioResolver;
     use hickory_resolver::config::{NameServerConfig, ResolverConfig};
     use hickory_resolver::net::runtime::TokioRuntimeProvider;
@@ -297,10 +266,6 @@ async fn srv(name: &str, nameserver: Option<std::net::SocketAddr>) -> io::Result
         .srv_lookup(full)
         .await
         .map_err(io::Error::other)?;
-    let ttl = answer
-        .valid_until()
-        .saturating_duration_since(std::time::Instant::now())
-        .clamp(REFRESH, TTL_MAX);
     let servers = answer
         .answers()
         .iter()
@@ -314,7 +279,7 @@ async fn srv(name: &str, nameserver: Option<std::net::SocketAddr>) -> io::Result
             _ => None,
         })
         .collect();
-    Ok((servers, Some(ttl)))
+    Ok(servers)
 }
 
 /// The servers on the ring, each with the scheduled answers in a row it has
@@ -476,19 +441,18 @@ mod tests {
 
     #[tokio::test]
     async fn a_host_is_its_addresses_of_one_family() {
-        let answer = Dns::host("localhost", 4433).lookup().await.unwrap();
+        let lookup = async |name| {
+            let mut dns = Dns::host(name, 4433, Duration::from_secs(1));
+            dns.lookup().await.unwrap()
+        };
         assert_eq!(
-            answer.servers,
+            lookup("localhost").await,
             Servers::from([("127.0.0.1".into(), at("127.0.0.1:4433"))])
         );
-        assert_eq!(answer.refresh, REFRESH);
-        let mut dns = Dns::host("::1", 4433).refresh(Duration::from_secs(1));
-        let answer = dns.lookup().await.unwrap();
         assert_eq!(
-            answer.servers,
+            lookup("::1").await,
             Servers::from([("::1".into(), at("[::1]:4433"))])
         );
-        assert_eq!(answer.refresh, Duration::from_secs(1));
     }
 
     #[tokio::test]
@@ -503,6 +467,6 @@ mod tests {
     #[test]
     #[should_panic(expected = "non-stop")]
     fn a_zero_refresh_is_refused() {
-        let _ = Dns::host("localhost", 4433).refresh(Duration::ZERO);
+        let _ = Dns::host("localhost", 4433, Duration::ZERO);
     }
 }

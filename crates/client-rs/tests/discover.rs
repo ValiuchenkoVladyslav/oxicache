@@ -23,8 +23,8 @@ const TICK: Duration = Duration::from_millis(100);
 /// What the name server answers.
 #[derive(Clone)]
 enum Records {
-    /// An SRV record per port, with this TTL in seconds.
-    Ports(Vec<u16>, u32),
+    /// An SRV record per port.
+    Ports(Vec<u16>),
     NxDomain,
 }
 
@@ -76,27 +76,24 @@ impl NameServer {
         until(|| self.asked() >= target).await;
     }
 
-    fn dns(&self) -> Dns {
+    fn dns(&self, refresh: Duration) -> Dns {
         // All on one host, so the port has to be in the name.
-        Dns::srv(NAME)
+        Dns::srv(NAME, refresh)
             .nameserver(self.addr)
             .name_by(|host, port| format!("{host}:{port}"))
     }
 }
 
 fn ports(servers: &[&Running]) -> Records {
-    Records::Ports(
-        servers.iter().map(|s| s.local_addr().port()).collect(),
-        3600,
-    )
+    Records::Ports(servers.iter().map(|s| s.local_addr().port()).collect())
 }
 
 /// The response to `query`, which asks one question.
 fn respond(query: &[u8], records: &Records) -> Vec<u8> {
     let name = query[12..].iter().position(|&b| b == 0).unwrap() + 1;
-    let (rcode, ports, ttl) = match records {
-        Records::Ports(ports, ttl) => (0, ports.as_slice(), *ttl),
-        Records::NxDomain => (3, [].as_slice(), 0),
+    let (rcode, ports) = match records {
+        Records::Ports(ports) => (0, ports.as_slice()),
+        Records::NxDomain => (3, [].as_slice()),
     };
     let mut r = query[..2].to_vec();
     r.extend([0x81, 0x80 | rcode, 0, 1]);
@@ -106,7 +103,8 @@ fn respond(query: &[u8], records: &Records) -> Vec<u8> {
     for port in ports {
         // The question's name, SRV, IN.
         r.extend([0xc0, 12, 0, 33, 0, 1]);
-        r.extend(ttl.to_be_bytes());
+        // A TTL of zero, which nothing reads.
+        r.extend([0; 4]);
         r.extend(17u16.to_be_bytes());
         // Priority and weight, which nothing reads.
         r.extend([0, 1, 0, 2]);
@@ -178,7 +176,7 @@ fn key_on(c: &Cluster, name: &str) -> String {
 async fn the_ring_follows_the_records() {
     let (a, b, c) = (serve(), serve(), serve());
     let ns = NameServer::of(&[&a, &b]).await;
-    let dns = ns.dns().refresh(TICK);
+    let dns = ns.dns(TICK);
     let cluster = Cluster::discover(dns.remove_after(NonZeroU32::new(8).unwrap()), "t")
         .await
         .unwrap();
@@ -221,7 +219,7 @@ async fn a_named_server_is_followed_to_another_address() {
     let ns = NameServer::of(&[&a, &b]).await;
     let fixed = b.local_addr().port();
     let name = move |_: &str, port| if port == fixed { "b" } else { "a" }.to_string();
-    let dns = ns.dns().refresh(TICK).name_by(name);
+    let dns = ns.dns(TICK).name_by(name);
     let cluster = Cluster::discover(dns, "t").await.unwrap();
     assert_eq!(live(&cluster), ["a", "b"]);
     let key = key_on(&cluster, "a");
@@ -244,11 +242,11 @@ async fn a_named_server_is_followed_to_another_address() {
 async fn a_bad_answer_changes_nothing() {
     let (a, b) = (serve(), serve());
     let ns = NameServer::of(&[&a, &b]).await;
-    let dns = ns.dns().refresh(TICK).remove_after(NonZeroU32::MIN);
+    let dns = ns.dns(TICK).remove_after(NonZeroU32::MIN);
     let c = Cluster::discover(dns, "t").await.unwrap();
     // The resolver may ask more than once per lookup; either way these are
     // several lookups.
-    for bad in [Records::NxDomain, Records::Ports(vec![], 3600)] {
+    for bad in [Records::NxDomain, Records::Ports(vec![])] {
         ns.set(bad);
         ns.asked_again(10).await;
         assert_eq!(live(&c), names(&[&a, &b]));
@@ -261,9 +259,9 @@ async fn a_bad_answer_changes_nothing() {
 #[tokio::test]
 async fn a_first_lookup_that_finds_nothing_is_an_error() {
     let ns = NameServer::start(Records::NxDomain).await;
-    for bad in [Records::NxDomain, Records::Ports(vec![], 3600)] {
+    for bad in [Records::NxDomain, Records::Ports(vec![])] {
         ns.set(bad);
-        let err = Cluster::discover(ns.dns(), "t").await.unwrap_err();
+        let err = Cluster::discover(ns.dns(NEVER), "t").await.unwrap_err();
         assert!(matches!(&err, Error::Io(_)), "{err:?}");
         assert!(err.to_string().contains(NAME), "{err}");
     }
@@ -278,7 +276,7 @@ async fn a_failed_server_is_looked_up_at_once() {
         failures: NonZeroU32::MIN,
         retry: NEVER,
     };
-    let dns = ns.dns().refresh(Duration::MAX);
+    let dns = ns.dns(Duration::MAX);
     let cluster = Cluster::builder(dns, |_, _, _| Tcp::new("t"))
         .failover(failover)
         .connect()
@@ -292,16 +290,6 @@ async fn a_failed_server_is_looked_up_at_once() {
     assert_eq!(live(&cluster), names(&[&b, &c]));
 }
 
-#[tokio::test]
-async fn a_ttl_of_zero_is_not_a_busy_loop() {
-    let a = serve();
-    let ns = NameServer::start(Records::Ports(vec![a.local_addr().port()], 0)).await;
-    let _c = Cluster::discover(ns.dns(), "t").await.unwrap();
-    let asked = ns.asked();
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(ns.asked(), asked);
-}
-
 /// A refused token is final for a connection, but not for a server that DNS
 /// still names: it is tried anew at every answer.
 #[tokio::test]
@@ -309,9 +297,7 @@ async fn a_server_that_refused_the_token_is_let_in_once_it_takes_it() {
     let (a, wrong) = (serve(), serve_with("127.0.0.1:0", "other"));
     let addr = wrong.local_addr();
     let ns = NameServer::of(&[&a]).await;
-    let c = Cluster::discover(ns.dns().refresh(TICK), "t")
-        .await
-        .unwrap();
+    let c = Cluster::discover(ns.dns(TICK), "t").await.unwrap();
     let both = names(&[&a, &wrong]);
     ns.set(ports(&[&a, &wrong]));
     let name = name(&wrong);
@@ -326,9 +312,7 @@ async fn a_server_that_refused_the_token_is_let_in_once_it_takes_it() {
 async fn a_server_that_joins_down_starts_out_of_the_ring() {
     let (a, b) = (serve(), serve());
     let ns = NameServer::of(&[&a]).await;
-    let c = Cluster::discover(ns.dns().refresh(TICK), "t")
-        .await
-        .unwrap();
+    let c = Cluster::discover(ns.dns(TICK), "t").await.unwrap();
     let down = name(&b);
     let records = ports(&[&a, &b]);
     stop(b).await;
@@ -370,8 +354,8 @@ async fn a_call_under_way_finishes_on_a_server_that_left() {
     let (let_go, go) = oneshot::channel();
     let slow = slow_server(asked, go).await;
     let port = a.local_addr().port();
-    let ns = NameServer::start(Records::Ports(vec![port, slow], 3600)).await;
-    let dns = ns.dns().refresh(TICK).remove_after(NonZeroU32::MIN);
+    let ns = NameServer::start(Records::Ports(vec![port, slow])).await;
+    let dns = ns.dns(TICK).remove_after(NonZeroU32::MIN);
     let c = Cluster::discover(dns, "t").await.unwrap();
     let key = key_on(&c, &format!("localhost:{slow}"));
     let call = tokio::spawn({
@@ -389,9 +373,7 @@ async fn a_call_under_way_finishes_on_a_server_that_left() {
 async fn lookups_end_with_the_cluster() {
     let a = serve();
     let ns = NameServer::of(&[&a]).await;
-    let c = Cluster::discover(ns.dns().refresh(TICK), "t")
-        .await
-        .unwrap();
+    let c = Cluster::discover(ns.dns(TICK), "t").await.unwrap();
     ns.asked_again(2).await;
     drop(c);
     // One may be under way.

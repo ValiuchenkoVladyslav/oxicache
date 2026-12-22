@@ -20,7 +20,7 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use crate::cmd::{Decode, Pending};
-use crate::dns::{Answer, Dns, Members};
+use crate::dns::{self, Dns, Members};
 use crate::ring::Ring;
 use crate::{
     Addr, Batch, Body, Client, Error, Expiry, Get, Outcome, Reply, Result, Set, Tcp, lz4, ttl_ms,
@@ -337,7 +337,7 @@ const LOOKUP_GAP: Duration = Duration::from_secs(5);
 /// goes on the ring as one that is down.
 const JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Look `dns` up again `refresh` after the last scheduled lookup, and
+/// Look `dns` up again its `refresh` after the last scheduled lookup, and
 /// sooner when a server is dropped, and keep the ring at what [`Members`]
 /// makes of the answers after `first`. Ends once the cluster is gone.
 async fn watch(
@@ -345,12 +345,11 @@ async fn watch(
     wake: Arc<Notify>,
     mut dns: Dns,
     open: Box<Open>,
-    first: Answer,
+    first: dns::Servers,
 ) {
-    let mut members = Members::new(&first.servers, dns.remove_after);
-    let mut refresh = first.refresh;
+    let mut members = Members::new(&first, dns.remove_after);
     let mut last = Instant::now();
-    let mut due = last + refresh;
+    let mut due = last + dns.refresh;
     loop {
         let scheduled = tokio::select! {
             () = tokio::time::sleep_until(due) => true,
@@ -370,14 +369,11 @@ async fn watch(
         }
         let answer = dns.lookup().await;
         last = Instant::now();
-        if let Ok(answer) = &answer {
-            refresh = answer.refresh;
-        }
         if scheduled {
-            due = last + refresh;
+            due = last + dns.refresh;
         }
         let mut change = match answer {
-            Ok(answer) => members.answer(&answer.servers, scheduled),
+            Ok(answer) => members.answer(&answer, scheduled),
             // Not an answer: the servers there are stay.
             Err(_e) => {
                 #[cfg(feature = "tracing")]
@@ -537,7 +533,7 @@ impl Builder {
             Source::Dns(dns) => dns,
         };
         let answer = dns.lookup().await?;
-        let cluster = settings.unopened(&answer.servers);
+        let cluster = settings.unopened(&answer);
         cluster.open().await?;
         tokio::spawn(watch(
             Arc::downgrade(&cluster.inner),
@@ -672,7 +668,7 @@ impl Cluster {
     ///
     /// ```ignore
     /// let c = Cluster::discover(
-    ///     Dns::srv("_oxicache._tcp.cache.prod.svc.cluster.local"),
+    ///     Dns::srv("_oxicache._tcp.cache.prod.svc.cluster.local", Duration::from_secs(30)),
     ///     "s3cret",
     /// ).await?;
     /// ```

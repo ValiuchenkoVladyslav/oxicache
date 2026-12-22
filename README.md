@@ -387,9 +387,9 @@ Instead of a list, a cluster can be given a DNS name. It is looked up at startup
 timer, and the ring is replaced when the answer changes:
 
 ```rust
-// needs the `dns` feature; without `refresh` the records' TTL sets the interval, 30 s to 5 min
+// needs the `dns` feature; looked up every 30 s
 let cache = Cluster::discover(
-    Dns::srv("_oxicache._tcp.cache.prod.svc.cluster.local").refresh(Duration::from_secs(30)),
+    Dns::srv("_oxicache._tcp.cache.prod.svc.cluster.local", Duration::from_secs(30)),
     "s3cret",
 ).await?;
 ```
@@ -406,7 +406,7 @@ const c = await cluster({
 **Use SRV records for a cluster.** They name each server's host and port, and the host, without
 the port, is its name on the ring: a server that comes back on another address keeps its keys, and
 clients that look up the HTTP port's records agree with those that look up the TCP port's.
-`Dns::host("cache.internal", 4433)`, or `dns({ host, port })`, reads A
+`Dns::host("cache.internal", 4433, refresh)`, or `dns({ host, port })`, reads A
 records (AAAA if there are none) and needs no feature, but there a server *is* its address, and one
 that comes back on another gets other keys, cold. Use it for one server or a quick setup.
 
@@ -421,8 +421,8 @@ that comes back on another gets other keys, cold. Use it for one server or a qui
 - When failover drops a server the name is looked up at once, but no sooner than 5 s after the
   last lookup.
 - Requests under way finish on the server they went to; servers that stay keep their connection.
-- The TypeScript client does not see TTLs and looks up every 30 s by default. Give clients of both
-  kinds the same explicit interval.
+- The records' TTL is not used. Rust takes the interval as an argument, TypeScript as `refreshMs`
+  (30 s by default): give every client of a cluster the same.
 - SRV priorities and weights are ignored. SRV names, and all names in TypeScript, must be full
   ones: the search list is not applied.
 - Clients look up at different moments, and one that was running keeps a server that left for a few
