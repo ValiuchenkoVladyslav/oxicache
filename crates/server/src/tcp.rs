@@ -19,7 +19,7 @@ use bytes::Bytes;
 use oxicache_core::epoch::Guard;
 use oxicache_wire::io::{FrameWriter, Mark, split_frame};
 use oxicache_wire::{self as wire, HEADER_LEN, Op, Status};
-use parking_lot::{Mutex, MutexGuard};
+use parking_lot::Mutex;
 use tracing::{debug, info, warn};
 
 use crate::error::{Error, Result};
@@ -203,15 +203,11 @@ impl ConnLimit {
         self.hits.load(Ordering::Relaxed)
     }
 
-    fn state(&self) -> MutexGuard<'_, Waiting> {
-        self.state.lock()
-    }
-
     /// A free slot, or `None` and the [`Waker`] `waker` makes is queued,
     /// to be handed one when it is its turn. The slot is given back when
     /// the [`Permit`] (or the [`Slot`] it becomes) is dropped.
     fn acquire(self: &Arc<Self>, waker: impl FnOnce() -> Waker) -> Option<Permit> {
-        let mut st = self.state();
+        let mut st = self.state.lock();
         if st.free > 0 && st.queue.is_empty() {
             st.free -= 1;
             return Some(Permit(Some(self.clone())));
@@ -231,7 +227,7 @@ impl ConnLimit {
     }
 
     fn release(self: &Arc<Self>) {
-        let mut st = self.state();
+        let mut st = self.state.lock();
         let next = st.queue.pop_front();
         if next.is_none() {
             st.free += 1;
@@ -245,7 +241,7 @@ impl ConnLimit {
 
     /// Take `front`'s listener out of the queue.
     fn cancel(&self, front: FrontId) {
-        self.state().queue.retain(|w| w.front() != front);
+        self.state.lock().queue.retain(|w| w.front() != front);
     }
 }
 
@@ -1004,9 +1000,7 @@ fn write_run(
             return None;
         }
         if op == Op::Del as u8 {
-            cache.del_many(keys[..n].iter().copied(), |found| {
-                out.header(if found { Status::Ok } else { Status::NotFound } as u8, 0)
-            });
+            cache.del_many(keys[..n].iter().copied(), |found| found_or_not(found, out));
             return Some(at);
         }
         // Only the frames answered are consumed: the rest wait, as they
@@ -1097,14 +1091,7 @@ pub fn dispatch(
             Ok((k, v, ttl)) => stored(cache.set_ex(k, v, ttl), metrics, out),
             Err(e) => out.frame(Status::BadRequest as u8, Bytes::from(e.to_string())),
         },
-        Some(Op::Del) => out.header(
-            if cache.del(body) {
-                Status::Ok
-            } else {
-                Status::NotFound
-            } as u8,
-            0,
-        ),
+        Some(Op::Del) => found_or_not(cache.del(body), out),
         Some(Op::GetDel) => getdel(body, cache, out, guard),
         Some(Op::LeaseGet | Op::LeaseSet) => lease(
             op,
@@ -1195,10 +1182,7 @@ fn lease(
     match cache.lease_set(l.token, l.key, l.value, ttl) {
         Ok(true) => out.header(Status::Ok as u8, 0),
         Ok(false) => out.header(Status::NotFound as u8, 0),
-        Err(e) => {
-            metrics.set_too_large.fetch_add(1, Ordering::Relaxed);
-            refuse(out, Status::TooLarge, room, || e.to_string())
-        }
+        Err(e) => too_large(e, metrics, out, room),
     }
 }
 
@@ -1214,10 +1198,7 @@ fn add(body: &[u8], cache: &Cache, metrics: &Metrics, out: &mut FrameWriter, roo
     match cache.add(k, v, Ttl::with_early(ttl, u64::from(early))) {
         Ok(true) => out.header(Status::Ok as u8, 0),
         Ok(false) => out.header(Status::Exists as u8, 0),
-        Err(e) => {
-            metrics.set_too_large.fetch_add(1, Ordering::Relaxed);
-            refuse(out, Status::TooLarge, room, || e.to_string())
-        }
+        Err(e) => too_large(e, metrics, out, room),
     }
 }
 
@@ -1244,7 +1225,7 @@ fn ttl(op: u8, body: &[u8], cache: &Cache, out: &mut FrameWriter, room: usize) {
         Some(Op::Persist) => cache.persist(body),
         _ => return ttl_look(body, cache, out, room),
     };
-    out.header(if found { Status::Ok } else { Status::NotFound } as u8, 0)
+    found_or_not(found, out)
 }
 
 /// Serve one TTL: the milliseconds the key has left, 0 for no expiry.
@@ -1318,8 +1299,8 @@ fn take(body: &[u8], cache: &Cache, out: &mut FrameWriter) {
     }
 }
 
-/// Serve a run of GETDELs through [`Cache::getdel_many_while`] (see [`getdel`]).
-/// A run of pipelined GETDELs: answered in order while the output is
+/// Serve a run of pipelined GETDELs through [`Cache::getdel_many_while`]
+/// (see [`getdel`]): answered in order while the output is
 /// under [`MAX_OUT`] before each, as the loop of
 /// [`serve`](FramedConn::serve) would answer them one by one, so a run
 /// queues no more than single frames would. The first is always answered
@@ -1464,6 +1445,20 @@ fn run<'a>(
     while let Some((_, k)) = items.next_if(|(o, _)| *o == op) {
         keys.push(k);
     }
+}
+
+/// The answer of an op that says whether its key was cached.
+#[inline(always)]
+fn found_or_not(found: bool, out: &mut FrameWriter) {
+    out.header(if found { Status::Ok } else { Status::NotFound } as u8, 0)
+}
+
+/// Refuse an entry that could never fit its shard, and count it (see
+/// [`refuse`]).
+#[cold]
+fn too_large(e: TooLarge, metrics: &Metrics, out: &mut FrameWriter, room: usize) {
+    metrics.set_too_large.fetch_add(1, Ordering::Relaxed);
+    refuse(out, Status::TooLarge, room, || e.to_string());
 }
 
 /// A SET's answer: `Ok`, or `TooLarge` (counted) for an entry that could
@@ -1645,9 +1640,8 @@ fn batch(body: &[u8], cache: &Cache, metrics: &Metrics, out: &mut FrameWriter) {
                         for &(k, v, ttl) in &entries {
                             later -= 1;
                             if let Err(e) = cache.set_ex(k, v, ttl) {
-                                metrics.set_too_large.fetch_add(1, Ordering::Relaxed);
                                 let room = room(out, mark, later);
-                                refuse(out, Status::TooLarge, room, || e.to_string());
+                                too_large(e, metrics, out, room);
                             } else {
                                 out.header(Status::Ok as u8, 0);
                             }
@@ -1661,9 +1655,7 @@ fn batch(body: &[u8], cache: &Cache, metrics: &Metrics, out: &mut FrameWriter) {
             }
             Some(Op::Del) => {
                 run(&mut keys, op, b, &mut items);
-                cache.del_many(keys.iter().copied(), |found| {
-                    out.header(if found { Status::Ok } else { Status::NotFound } as u8, 0)
-                });
+                cache.del_many(keys.iter().copied(), |found| found_or_not(found, out));
             }
             _ => batch_other(op, b, &mut items, &mut keys, cache, metrics, out, mark),
         }

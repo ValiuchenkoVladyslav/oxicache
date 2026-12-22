@@ -242,6 +242,25 @@ fn split_count(body: &[u8]) -> Result<(usize, &[u8])> {
 }
 
 #[inline]
+fn split_u64(body: &[u8]) -> Result<(u64, &[u8])> {
+    let Some((n, rest)) = body.split_first_chunk::<U64>() else {
+        return Err(DecodeError::Truncated {
+            needed: U64 - body.len(),
+        });
+    };
+    Ok((u64::from_le_bytes(*n), rest))
+}
+
+/// Check that nothing is left of a body.
+#[inline]
+fn ended(rest: &[u8]) -> Result<()> {
+    match rest.len() {
+        0 => Ok(()),
+        n => Err(DecodeError::Trailing(n)),
+    }
+}
+
+#[inline]
 fn split_len(b: &[u8], len: usize) -> Result<(&[u8], &[u8])> {
     if b.len() < len {
         return Err(DecodeError::Truncated {
@@ -310,7 +329,7 @@ pub fn encode_set_ex(key: &[u8], value: &[u8], ttl_ms: u64) -> Bytes {
 /// The TTL in milliseconds, key and value of a SETEX body.
 #[inline]
 pub fn set_ex_body(body: &[u8]) -> Result<(u64, &[u8], &[u8])> {
-    let (ttl, rest) = set_ex_body_prefix(body)?;
+    let (ttl, rest) = split_u64(body)?;
     let (key, value) = set_body(rest)?;
     Ok((ttl, key, value))
 }
@@ -342,20 +361,10 @@ pub fn encode_set_xf(key: &[u8], value: &[u8], ttl_ms: u64, early_ms: u32) -> By
 /// SETXF body.
 #[inline]
 pub fn set_xf_body(body: &[u8]) -> Result<(u64, u32, &[u8], &[u8])> {
-    let (ttl, rest) = set_ex_body_prefix(body)?;
+    let (ttl, rest) = split_u64(body)?;
     let (early, rest) = split_count(rest)?;
     let (key, value) = set_body(rest)?;
     Ok((ttl, early as u32, key, value))
-}
-
-#[inline]
-fn set_ex_body_prefix(body: &[u8]) -> Result<(u64, &[u8])> {
-    let Some((ttl, rest)) = body.split_first_chunk::<U64>() else {
-        return Err(DecodeError::Truncated {
-            needed: U64 - body.len(),
-        });
-    };
-    Ok((u64::from_le_bytes(*ttl), rest))
 }
 
 /// The key, value, TTL (0 for none) and early refresh window (0 for none)
@@ -427,7 +436,7 @@ pub struct LeaseSet<'a> {
 /// The token, TTL, early refresh window, key and value of a LEASESET body.
 #[inline]
 pub fn lease_set_body(body: &[u8]) -> Result<LeaseSet<'_>> {
-    let (token, rest) = set_ex_body_prefix(body)?;
+    let (token, rest) = split_u64(body)?;
     let (ttl_ms, early_ms, key, value) = set_xf_body(rest)?;
     Ok(LeaseSet {
         token,
@@ -440,11 +449,9 @@ pub fn lease_set_body(body: &[u8]) -> Result<LeaseSet<'_>> {
 
 /// A body that is one `u64` and nothing else.
 fn exact_u64(body: &[u8]) -> Result<u64> {
-    let (n, rest) = set_ex_body_prefix(body)?;
-    match rest.len() {
-        0 => Ok(n),
-        n => Err(DecodeError::Trailing(n)),
-    }
+    let (n, rest) = split_u64(body)?;
+    ended(rest)?;
+    Ok(n)
 }
 
 /// The token of a `Lease` answer.
@@ -456,10 +463,8 @@ pub fn lease_token(body: &[u8]) -> Result<u64> {
 /// The wait in milliseconds of a `Retry` answer.
 pub fn retry_ms(body: &[u8]) -> Result<u32> {
     let (ms, rest) = split_count(body)?;
-    match rest.len() {
-        0 => Ok(ms as u32),
-        n => Err(DecodeError::Trailing(n)),
-    }
+    ended(rest)?;
+    Ok(ms as u32)
 }
 
 /// Append an EXPIRE body: a TTL in milliseconds (0 for none) and the key.
@@ -479,7 +484,7 @@ pub fn encode_expire(key: &[u8], ttl_ms: u64) -> Bytes {
 /// The TTL in milliseconds (0 for none) and key of an EXPIRE body.
 #[inline]
 pub fn expire_body(body: &[u8]) -> Result<(u64, &[u8])> {
-    set_ex_body_prefix(body)
+    split_u64(body)
 }
 
 /// The milliseconds left of a TTL answer (a little-endian `u64`, as a
@@ -508,8 +513,8 @@ pub fn encode_incr(key: &[u8], delta: i64, ttl_ms: u64) -> Bytes {
 
 /// The delta, TTL in milliseconds (0 for none) and key of an INCR or DECR body.
 pub fn incr_body(body: &[u8]) -> Result<(i64, u64, &[u8])> {
-    let (delta, rest) = set_ex_body_prefix(body)?;
-    let (ttl_ms, key) = set_ex_body_prefix(rest)?;
+    let (delta, rest) = split_u64(body)?;
+    let (ttl_ms, key) = split_u64(rest)?;
     Ok((delta as i64, ttl_ms, key))
 }
 
@@ -551,7 +556,7 @@ pub fn take_body(body: &[u8]) -> Result<([Bucket<'_>; MAX_BUCKETS], usize)> {
     let mut buckets = [Bucket::default(); MAX_BUCKETS];
     for b in &mut buckets[..n] {
         let (capacity, r) = split_count(rest)?;
-        let (refill_us, r) = set_ex_body_prefix(r)?;
+        let (refill_us, r) = split_u64(r)?;
         let (klen, r) = split_count(r)?;
         let (key, r) = split_len(r, klen)?;
         *b = Bucket {
@@ -561,10 +566,8 @@ pub fn take_body(body: &[u8]) -> Result<([Bucket<'_>; MAX_BUCKETS], usize)> {
         };
         rest = r;
     }
-    match rest.len() {
-        0 => Ok((buckets, n)),
-        n => Err(DecodeError::Trailing(n)),
-    }
+    ended(rest)?;
+    Ok((buckets, n))
 }
 
 /// A TAKE's answer.
@@ -586,12 +589,10 @@ pub const fn take_reply_size(n: usize) -> usize {
 
 /// The answer to a TAKE of `n` buckets.
 pub fn take_reply(body: &[u8], n: usize) -> Result<TakeReply> {
-    let (retry_us, rest) = set_ex_body_prefix(body)?;
+    let (retry_us, rest) = split_u64(body)?;
     let (refused_by, rest) = split_count(rest)?;
     let (remaining, rest) = split_len(rest, n * U32)?;
-    if !rest.is_empty() {
-        return Err(DecodeError::Trailing(rest.len()));
-    }
+    ended(rest)?;
     // It indexes the caller's buckets.
     if refused_by >= n {
         return Err(DecodeError::Buckets(refused_by));
@@ -844,9 +845,7 @@ pub fn frames(body: &[u8]) -> Result<Frames<'_>> {
         let (_, len) = decode_header(h.try_into().expect("HEADER_LEN bytes"));
         rest = split_len(r, len)?.1;
     }
-    if !rest.is_empty() {
-        return Err(DecodeError::Trailing(rest.len()));
-    }
+    ended(rest)?;
     Ok(Frames {
         rest: &body[U32..],
         left: n,

@@ -1018,13 +1018,19 @@ fn listed(size: usize) -> &'static AtomicUsize {
     }
 }
 
+/// Whether the bit of `class`, one without a magazine, is set in [`LISTED`].
+#[inline]
+fn is_listed(class: usize) -> bool {
+    LISTED[class / 64].load(Relaxed) & (1 << (class % 64)) != 0
+}
+
 /// A chunk for `class` and the class it is of: off the class's list, or
 /// carved if the list is empty.
 fn take(class: usize) -> (usize, usize) {
     let size = class_size(class);
     // A class without a magazine whose bit in `LISTED` is clear has an
     // empty list: its lock need not be taken to see that.
-    if (size <= MAGAZINE_MAX || LISTED[class / 64].load(Relaxed) & (1 << (class % 64)) != 0)
+    if (size <= MAGAZINE_MAX || is_listed(class))
         && let Some(p) = CENTRAL[class].lock().pop(size)
     {
         return (p, class);
@@ -1218,7 +1224,7 @@ impl Kept {
         let room = limit.saturating_sub(self.bytes) / 2;
         let more = (room / size).min((KEEP_CHUNKS - self.chunks.len()) / 2);
         let again = std::mem::replace(&mut self.last, class as u16) == class as u16;
-        if LISTED[class / 64].load(Relaxed) & (1 << (class % 64)) != 0 {
+        if is_listed(class) {
             let mut c = CENTRAL[class].lock();
             if let Some(p) = c.pop(size) {
                 for _ in 0..more {
