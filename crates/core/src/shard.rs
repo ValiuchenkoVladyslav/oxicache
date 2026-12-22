@@ -1804,7 +1804,7 @@ impl Shard {
         let cx = self.cx(entry.deadline() != 0, now, guard);
         let mut q = self.q.lock();
         self.put(&mut q, entry, &cx);
-        Self::warm_tails(&q);
+        self.warm_tails(&q, guard);
         self.take(&mut q)
     }
 
@@ -1824,8 +1824,13 @@ impl Shard {
         let mut q = self.q.lock();
         for e in entries {
             self.put(&mut q, e, &cx);
+            if q.evicted != 0 {
+                self.warm_evictions(&q, guard);
+            }
         }
-        Self::warm_tails(&q);
+        if q.evicted == 0 {
+            self.warm_tails(&q, guard);
+        }
         self.take(&mut q)
     }
 
@@ -1857,12 +1862,33 @@ impl Shard {
     /// The next write's replacement reads the queue tails; start those
     /// misses now, while this write's caller gets on with its work.
     #[inline(always)]
-    fn warm_tails(q: &Queues) {
+    fn warm_tails(&self, q: &Queues, guard: &Guard) {
+        // This hold evicted, so the next most likely will.
+        if q.evicted != 0 {
+            return self.warm_evictions(q, guard);
+        }
         for v in &q.fifo {
             for i in 0..2 {
                 if let Some(e) = v.get(i) {
                     e.prefetch_header();
                 }
+            }
+        }
+    }
+
+    /// Start the misses of the next evictions, which take an entry out of
+    /// the index and free its chunk, soon to hold a new entry. A shard that
+    /// evicts loses about one entry a write, from the one tail or the other:
+    /// at each, the header of the third entry is fetched, and by the time
+    /// that entry is the second, the header is in to say where the rest is.
+    fn warm_evictions(&self, q: &Queues, guard: &Guard) {
+        for v in &q.fifo {
+            if let Some(e) = v.get(1) {
+                self.index.prefetch(e.hash(), guard);
+                e.prefetch_chunk(1);
+            }
+            if let Some(e) = v.get(2) {
+                e.prefetch_header();
             }
         }
     }
@@ -2166,7 +2192,7 @@ impl Shard {
             return (false, Retired::default());
         }
         self.put(&mut q, entry, &cx);
-        Self::warm_tails(&q);
+        self.warm_tails(&q, guard);
         (true, self.take(&mut q))
     }
 
@@ -2185,7 +2211,7 @@ impl Shard {
             return (false, Retired::default());
         }
         self.put(&mut q, entry, &cx);
-        Self::warm_tails(&q);
+        self.warm_tails(&q, guard);
         (true, self.take(&mut q))
     }
 
