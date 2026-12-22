@@ -10,7 +10,8 @@
 //!   near-identical server names over the whole word;
 //! * each server puts [`POINTS`] points on the ring, at
 //!   `hash("<name>#<i>")` for `i` in `0..POINTS`, where the name is the
-//!   server's `host:port` in [canonical](canonical) form, so that two
+//!   one the server was given ([`NodeAddr`](crate::NodeAddr)), or without
+//!   one its `host:port` in [canonical](canonical) form, so that two
 //!   spellings of one address (`[2001:DB8:0:0::1]:4433`,
 //!   `[2001:db8::1]:4433`) are one server;
 //! * points are sorted by hash, and of two points with the same hash only
@@ -25,7 +26,8 @@
 use std::fmt::Write as _;
 use std::io::Write;
 
-/// The name a server `host:port` is hashed under, or why it is refused.
+/// The name a server `host:port` without a name of its own is hashed
+/// under, or why it is refused.
 /// The TypeScript client's `canonicalName` follows the same rules, and
 /// `testdata/ring.tsv` pins both to the same answers; changing them moves
 /// keys, as changing the hash would.
@@ -371,6 +373,9 @@ mod tests {
         .to_vec()
     }
 
+    /// Names given to servers, which are hashed as they are.
+    const NAMED: [&str; 3] = ["cache-0", "Cache-1", "кеш 2"];
+
     /// Server names and what [`canonical`] makes of them (`-`: refused).
     const CANON: &[(&str, &str)] = &[
         ("10.0.0.1:4433", "10.0.0.1:4433"),
@@ -471,6 +476,16 @@ mod tests {
             let key = format!("user:{i}");
             let at = ring.locate(key.as_bytes(), |i| &names[i] != down);
             out += &format!("route-down\t{key}\t{}\n", names[at]);
+        }
+        // Another ring, of servers with names of their own.
+        for name in NAMED {
+            out += &format!("named\t{name}\n");
+        }
+        let ring = Ring::new(&NAMED);
+        for i in 0..24u32 {
+            let key = format!("user:{i}");
+            let at = ring.locate(key.as_bytes(), |_| true);
+            out += &format!("route-named\t{key}\t{}\n", NAMED[at]);
         }
         out
     }

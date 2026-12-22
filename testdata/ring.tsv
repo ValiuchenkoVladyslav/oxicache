@@ -116,3 +116,30 @@ route-down	user:20	[::1]:4433
 route-down	user:21	[::1]:4433
 route-down	user:22	[::1]:4433
 route-down	user:23	10.0.0.1:4433
+named	cache-0
+named	Cache-1
+named	кеш 2
+route-named	user:0	cache-0
+route-named	user:1	Cache-1
+route-named	user:2	кеш 2
+route-named	user:3	cache-0
+route-named	user:4	кеш 2
+route-named	user:5	кеш 2
+route-named	user:6	cache-0
+route-named	user:7	кеш 2
+route-named	user:8	кеш 2
+route-named	user:9	кеш 2
+route-named	user:10	Cache-1
+route-named	user:11	кеш 2
+route-named	user:12	Cache-1
+route-named	user:13	Cache-1
+route-named	user:14	cache-0
+route-named	user:15	cache-0
+route-named	user:16	Cache-1
+route-named	user:17	кеш 2
+route-named	user:18	Cache-1
+route-named	user:19	кеш 2
+route-named	user:20	cache-0
+route-named	user:21	cache-0
+route-named	user:22	кеш 2
+route-named	user:23	Cache-1

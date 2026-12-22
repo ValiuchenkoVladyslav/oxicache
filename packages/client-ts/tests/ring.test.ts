@@ -13,6 +13,7 @@ import {
   parseServer,
   Ring,
   server,
+  toServer,
 } from "../src/ring";
 
 const utf8 = new TextEncoder();
@@ -175,6 +176,19 @@ describe("the shared fixture", () => {
     expect(rerouted.length).toBe(routes.length);
     for (const [, k, want] of rerouted) {
       expect(canon[ring.locate(key(k as string), alive)]).toBe(want as string);
+    }
+  });
+
+  test("named servers are hashed as the Rust client hashes them", async () => {
+    const rows = await fixture();
+    const named = rows
+      .filter((r) => r[0] === "named")
+      .map(([, name = ""]) => toServer({ name, addr: "a:1" }).name);
+    const ring = new Ring(named);
+    const routes = rows.filter((r) => r[0] === "route-named");
+    expect(routes.length).toBeGreaterThan(0);
+    for (const [, k = "", want = ""] of routes) {
+      expect(named[ring.locate(key(k), () => true)]).toBe(want);
     }
   });
 

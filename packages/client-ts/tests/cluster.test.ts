@@ -700,6 +700,36 @@ describe("opening and closing", () => {
     expect(cluster({ ...opts([twice, twice]) })).rejects.toThrow(DUPLICATE);
   });
 
+  test("a named server goes by its name, wherever it is", async () => {
+    const dialed: string[] = [];
+    const open = (host: string, port: number) => {
+      dialed.push(`${host} ${port}`);
+      return new Fake();
+    };
+    const t = await cluster({
+      servers: [{ name: "Cache-0", addr: "[0::1]:1" }, "Cache-1.:2"],
+      open,
+    });
+    expect(dialed).toEqual(["::1 1", "cache-1 2"]);
+    expect(t.live()).toEqual(["Cache-0", "cache-1:2"]);
+    for (const servers of [
+      [{ name: "", addr: "a:1" }],
+      [{ name: "\ud800", addr: "a:1" }],
+      [{ name: "a", addr: "a" }],
+    ]) {
+      expect(cluster({ servers, open })).rejects.toThrow(RangeError);
+    }
+    for (const servers of [
+      [
+        { name: "a", addr: "a:1" },
+        { name: "a", addr: "b:1" },
+      ],
+      [{ name: "a", addr: "a:1" }, "a:1"],
+    ]) {
+      expect(cluster({ servers, open })).rejects.toThrow(DUPLICATE);
+    }
+  });
+
   test("servers are host:port, by the Rust client's rules", async () => {
     const open = () => new Fake();
     for (const bad of ["n0", "127.1:4433", "::1:4433", "http://cache:80"]) {
@@ -870,22 +900,24 @@ describe("over the http transport", () => {
     c.close();
   });
 
-  test("shares a ring with TCP clients when servers go by their TCP ports", async () => {
-    const names = servers.map((s) => `127.0.0.1:${s.port}`);
+  test("shares a ring with TCP clients when the servers are named", async () => {
     const [overTcp, overHttp] = await Promise.all([
       cluster({
-        servers: names,
+        servers: servers.map((s, i) => ({
+          name: `cache-${i}`,
+          addr: `127.0.0.1:${s.port}`,
+        })),
         open: (host, port) => tcp({ host, port, token: "any" }),
       }),
       cluster({
-        servers: names,
-        // Both servers are on one host here, so the TCP port tells which.
-        open: (host, port) =>
-          http({
-            host,
-            port: must(servers.find((s) => s.port === port)).httpPort,
-            token: "any",
-          }),
+        // Another port, another host name and another order.
+        servers: servers
+          .map((s, i) => ({
+            name: `cache-${i}`,
+            addr: `localhost:${s.httpPort}`,
+          }))
+          .reverse(),
+        open: (host, port) => http({ host, port, token: "any" }),
       }),
     ]);
     const [a, b] = await Promise.all([

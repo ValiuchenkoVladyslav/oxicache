@@ -14,7 +14,13 @@ import {
   lookup,
   Watcher,
 } from "./discovery.js";
-import { parseServer, Ring, type Server } from "./ring.js";
+import {
+  type NodeAddr,
+  Ring,
+  type Server,
+  sameAddr,
+  toServer,
+} from "./ring.js";
 import { ClosedError, StatusError, type Transport } from "./transport.js";
 import {
   type Bin,
@@ -84,11 +90,12 @@ export type ClusterServers =
        * `[2001:db8::1]:4433` are one server; a name the rules refuse
        * (`127.1:4433`, an unbracketed IPv6 address) throws a `RangeError`.
        *
-       * The port is the server's TCP port even if `open` connects over HTTP:
-       * named by their HTTP ports, the same servers make another ring than
-       * the one TCP clients use.
+       * A server given as `{ name, addr }` is hashed by its `name` instead, and
+       * `addr` only says where this client connects. Clients that reach the
+       * servers at different ports or host names, such as TCP and HTTP ones,
+       * have to name them, and alike, or they build different rings.
        */
-      readonly servers: readonly string[];
+      readonly servers: readonly (string | NodeAddr)[];
       readonly discover?: never;
     }
   | {
@@ -116,9 +123,8 @@ export type ClusterServers =
 export type ClusterOptions = ClusterServers & {
   /**
    * Open the connection to a server, given its host (IPv6 without brackets)
-   * and port: `(host, port) => tcp({ host, port, token })`. The port is the
-   * one in the server's name, its TCP port, so for the HTTP listener give
-   * that one's instead: `(host) => http({ host, port: 4434, token })`.
+   * and port: `(host, port) => tcp({ host, port, token })`, or `http` for a
+   * server's HTTP listener.
    *
    * Called again on retry if the last attempt never connected, and when the
    * transport it gave has died for good (`Transport.isDead`: a refused token,
@@ -391,7 +397,8 @@ export class ClusterTransport implements Transport {
     return t;
   }
 
-  /** Replace the ring: servers that stay keep their connection and health. */
+  /** Replace the ring: servers that stay keep their connection and health. One
+   * that moved is in both lists, and gets a new connection. */
   private async change({ joined, left }: Change): Promise<void> {
     const fresh = joined.map((s) => new Member(s, this.openServer));
     for (const m of fresh) this.offRing.add(m);
@@ -461,13 +468,13 @@ export class ClusterTransport implements Transport {
     }
   }
 
-  /** Which server holds `key` right now: its own, or its stand-in while that
+  /** Which server holds `key` right now, by name: its own, or its stand-in while that
    * one is out of the ring. */
   nodeFor(key: Bin): string {
     return this.pick(toBytes(key)).name;
   }
 
-  /** The servers in the ring right now, in the order given or found; dropped
+  /** The names of the servers in the ring right now, in the order given or found; dropped
    * ones are missing until retried. */
   live(): string[] {
     const now = Date.now();
@@ -619,15 +626,18 @@ export class ClusterTransport implements Transport {
 }
 
 /** The servers of a list, which must name each once and at least one. */
-function listed(hostPorts: readonly string[]): Server[] {
-  const servers = hostPorts.map(parseServer);
+function listed(nodes: readonly (string | NodeAddr)[]): Server[] {
+  const servers = nodes.map(toServer);
   const names = servers.map((s) => s.name);
   if (names.length === 0) {
     throw new RangeError("a cluster needs at least one server");
   }
   // Two servers with one name (two spellings of one address, say) would share
-  // ring points.
-  if (new Set(names).size !== names.length) {
+  // ring points, and one server with two names would get two shares.
+  if (
+    new Set(names).size !== names.length ||
+    servers.some((s, i) => servers.findIndex((o) => sameAddr(o, s)) !== i)
+  ) {
     throw new RangeError(`duplicate server in a cluster: ${names.join(", ")}`);
   }
   return servers;

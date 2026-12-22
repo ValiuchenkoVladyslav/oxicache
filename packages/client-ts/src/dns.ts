@@ -5,6 +5,7 @@
  */
 import { Resolver } from "node:dns/promises";
 import type { Discovery } from "./discovery.js";
+import { parseServer } from "./ring.js";
 
 /**
  * Which records the servers are. Names are looked up as they are, without the
@@ -20,8 +21,6 @@ export type DnsName =
        * address keeps its keys (on Kubernetes, a StatefulSet's pods behind a
        * headless Service). Priorities and weights are ignored: every client
        * has to put the same servers on its ring, each for an equal share.
-       * For clients over HTTP too, name the records of the TCP port, and give
-       * the HTTP port in `open`.
        */
       readonly srv: string;
       readonly host?: never;
@@ -35,13 +34,20 @@ export type DnsName =
        * another server, with other keys: for a single server or a quick setup.
        */
       readonly host: string;
-      /** The TCP port of every server, for clients over HTTP too: it is part
-       * of the servers' names. */
+      /** The port of every server. */
       readonly port: number;
       readonly srv?: never;
     };
 
 export type DnsOptions = DnsName & {
+  /**
+   * The name on the ring of the server at `host` (in canonical form, IPv6
+   * without brackets) and `port`, instead of `host:port`: for clients that find
+   * the same servers at different ports or host names. `(host) => host` leaves
+   * the port out, `(host) => host.split(".")[0]` the domain too. Two servers
+   * given one name are a failed lookup. The Rust client's `Dns::name_by`.
+   */
+  readonly nameBy?: (host: string, port: number) => string;
   /** Milliseconds between lookups; 30 s by default. */
   readonly refreshMs?: number;
   /**
@@ -76,6 +82,12 @@ async function addresses(r: Resolver, host: string): Promise<string[]> {
 
 /** The servers the records of a name list, for `cluster`'s `discover`. */
 export function dns(opts: DnsOptions): Discovery {
+  const { nameBy } = opts;
+  const named = (addr: string) => {
+    if (nameBy === undefined) return addr;
+    const { host, port } = parseServer(addr);
+    return { name: nameBy(host, port), addr };
+  };
   return {
     refreshMs: opts.refreshMs ?? 30_000,
     removeAfter: opts.removeAfter ?? 3,
@@ -92,14 +104,14 @@ export function dns(opts: DnsOptions): Discovery {
       signal?.addEventListener("abort", () => resolver.cancel());
       if (opts.srv === undefined) {
         const found = await addresses(resolver, opts.host);
-        return found.map((a) => `${a}:${opts.port}`);
+        return found.map((a) => named(`${a}:${opts.port}`));
       }
       const records = await resolver.resolveSrv(opts.srv);
       return (
         records
           // A target of "." says that the service is not there (RFC 2782).
           .filter((r) => r.name !== "" && r.name !== ".")
-          .map((r) => `${r.name}:${r.port}`)
+          .map((r) => named(`${r.name}:${r.port}`))
       );
     },
   };

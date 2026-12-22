@@ -9,8 +9,8 @@
  *   npm; the `murmur3` crate in Rust), which spreads near-identical server
  *   names over the whole word;
  * - each server puts {@link POINTS} points on the ring, at `hash("<name>#<i>")`
- *   for `i` in `0..POINTS`, where the name is the server's `host:port`
- *   (its TCP port, whichever listener a client connects to) in
+ *   for `i` in `0..POINTS`, where the name is the one the server was given
+ *   ({@link NodeAddr}), as UTF-8, or without one its `host:port` in
  *   {@link canonicalName canonical} form, so that two spellings of one
  *   address (`[2001:DB8:0:0::1]:4433`, `[2001:db8::1]:4433`) are one server;
  * - points are sorted by hash, and of two points with the same hash only the
@@ -43,8 +43,8 @@ const LABEL = /^[A-Za-z0-9_-]+$/;
 const DIGITS = /^[0-9]+$/;
 
 /**
- * The name a server `host:port` is hashed under; a `RangeError` says why one
- * is refused. The Rust client's `canonical` follows the same rules, and
+ * The name a server `host:port` without a name of its own is hashed under; a
+ * `RangeError` says why one is refused. The Rust client's `canonical` follows the same rules, and
  * `testdata/ring.tsv` pins both to the same answers; changing them moves keys,
  * as changing the hash would. Written out rather than left to `URL`, which
  * reads forms Rust refuses (`127.1`, octal `010.0.0.1`) and prints IPv4-mapped
@@ -184,8 +184,21 @@ function hostName(s: string): string | null {
   return name.toLowerCase();
 }
 
-/** A server: its canonical `host:port`, and the host (IPv6 without
- * brackets) and port to connect to. */
+/**
+ * A server of a cluster under a name of its own. The name alone places its
+ * keys, so clients that reach one server at different addresses (its TCP and
+ * its HTTP port, an internal and a public host name) share its keys by giving
+ * it the same name.
+ */
+export interface NodeAddr {
+  /** Hashed as it is, case included; any text but the empty one. */
+  readonly name: string;
+  /** Where this client connects, as `host:port`. */
+  readonly addr: string;
+}
+
+/** A server: its name on the ring, and the host (IPv6 without brackets) and
+ * port to connect to. */
 export interface Server {
   readonly name: string;
   readonly host: string;
@@ -203,6 +216,27 @@ export function parseServer(hostPort: string): Server {
     ? name.slice(1, colon - 1)
     : name.slice(0, colon);
   return { name, host, port: Number(name.slice(colon + 1)) };
+}
+
+/**
+ * The server a list or a discovery gives: named, or by its `host:port` alone.
+ * A `RangeError` for an address or a name that is refused.
+ */
+export function toServer(node: string | NodeAddr): Server {
+  if (typeof node === "string") return parseServer(node);
+  const { name, addr } = node;
+  // Encoding would turn a lone surrogate into U+FFFD, and so two names into one.
+  if (name === "" || !name.isWellFormed()) {
+    throw new RangeError(
+      `cluster server ${JSON.stringify(addr)}: its name is empty or not well-formed`,
+    );
+  }
+  return { ...parseServer(addr), name };
+}
+
+/** Whether two servers are at one address, whatever their names. */
+export function sameAddr(a: Server, b: Server): boolean {
+  return a.host === b.host && a.port === b.port;
 }
 
 /**

@@ -95,12 +95,14 @@ use tokio_rustls::TlsConnector;
 mod cluster;
 pub mod cmd;
 mod dns;
+mod node;
 mod ring;
 
 pub use cluster::{Cluster, Failover};
 use cmd::Via;
 pub use cmd::{Get, Set};
 pub use dns::Dns;
+pub use node::NodeAddr;
 pub use rustls;
 pub use rustls_pki_types::ServerName;
 

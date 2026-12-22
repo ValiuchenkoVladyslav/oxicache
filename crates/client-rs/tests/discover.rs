@@ -208,6 +208,33 @@ async fn the_ring_follows_the_records() {
     assert_eq!(cluster.get::<i32>("nothing").await.unwrap(), None);
 }
 
+/// Named alike, every server here at `localhost` would be one; named by
+/// what does not change, one that moved is followed and stays itself.
+#[tokio::test]
+async fn a_named_server_is_followed_to_another_address() {
+    let (a, b, c) = (serve(), serve(), serve());
+    let ns = NameServer::of(&[&a, &b]).await;
+    let fixed = b.local_addr().port();
+    let name = move |_: &str, port| if port == fixed { "b" } else { "a" }.to_string();
+    let dns = ns.dns().refresh(TICK).name_by(name);
+    let cluster = Cluster::discover(dns, "t").await.unwrap();
+    assert_eq!(live(&cluster), ["a", "b"]);
+    let key = key_on(&cluster, "a");
+    cluster.set(&key, 1).await.unwrap();
+    ns.set(ports(&[&c, &b]));
+    // Cold there: it is another process.
+    while cluster.get::<i32>(&key).await.unwrap().is_some() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(cluster.node_for(&key), "a");
+    assert_eq!(live(&cluster), ["a", "b"]);
+    cluster.set(&key, 2).await.unwrap();
+    let direct = oxicache_client::Client::connect(c.local_addr(), "t")
+        .await
+        .unwrap();
+    assert_eq!(direct.get::<i32>(&key).await.unwrap(), Some(2));
+}
+
 #[tokio::test]
 async fn a_bad_answer_changes_nothing() {
     let (a, b) = (serve(), serve());

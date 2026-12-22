@@ -467,8 +467,11 @@ one cluster has to agree on the mapping, so the recipe is fixed:
   has taken a server out of the ring, the key goes to the next point clockwise whose server is
   live.
 
-The **name** is the ring identity: the server's `host:port`, hashed in this canonical form, so
-that two spellings of one address are one server:
+The **name** is the ring identity. A server can be given one, any non-empty text, hashed as its UTF-8
+bytes without any normalisation; its address then only says where a client connects. That is how
+clients that reach a server at different addresses, such as its TCP and its HTTP port, agree on its
+keys. A server without a name is called by its `host:port`, in this canonical form, so that two
+spellings of one address are one server:
 
 - the port in decimal, 0 to 65535, without leading zeros;
 - an IPv6 address in brackets, as RFC 5952 writes it: lowercase hex, no leading zeros in a group,
@@ -481,16 +484,12 @@ that two spellings of one address are one server:
 
 So `[2001:0db8:0:0::1]:4433` and `[2001:db8::1]:4433` are one server, and `Cache-A.:04433` is
 `cache-a:4433`. A host name is never resolved to name a server, or the ring would move with DNS:
-naming one server `cache-a:4433` in one client and `10.0.0.1:4433` in another still gives two
+listing one server as `cache-a:4433` in one client and `10.0.0.1:4433` in another still gives two
 rings. Both clients refuse a name these rules refuse, and both take a server as `host:port`
 (the TypeScript transports as a `host` and a `port`, checked by the same rules); the Rust client
 resolves a host name on every (re)connect. Servers that come from DNS are named the same way: an SRV
 record by its target and port, an address record by the address and the configured port. The `canon` rows
 of the fixture below list what the rules make of a set of names, refusals (`-`) included.
-
-The port in the name is always the server's **TCP** port (`--tcp-addr`), also in a client that
-connects to the HTTP listener. The name says which server it is, not where to connect: a client
-that named servers by their HTTP port would compute another ring over the same servers.
 
 `testdata/ring.tsv` pins both implementations to the same answers; a third client can use it as
 its own fixture. Regenerate it with `UPDATE_RING_FIXTURE=1 cargo test -p oxicache-client`.

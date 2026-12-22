@@ -12,6 +12,7 @@ import {
   type ClusterTransport,
   cluster,
   type Discovery,
+  type NodeAddr,
   Status,
   type Transport,
 } from "../src/index";
@@ -57,7 +58,7 @@ class Fake implements Transport {
 /** Fake servers `a:1`, `b:1`, …, each with the connections opened to it, and
  * a discovery that finds the ones in `found`. */
 class World implements Discovery {
-  found: string[];
+  found: (string | NodeAddr)[];
   error: Error | null = null;
   lookups = 0;
   readonly errors: unknown[] = [];
@@ -68,7 +69,7 @@ class World implements Discovery {
   readonly silent = new Set<string>();
 
   constructor(
-    found: string[],
+    found: (string | NodeAddr)[],
     readonly refreshMs = 5,
     readonly removeAfter = 3,
   ) {
@@ -79,7 +80,7 @@ class World implements Discovery {
     this.errors.push(e);
   };
 
-  lookup(_signal?: AbortSignal): Promise<string[]> {
+  lookup(_signal?: AbortSignal): Promise<(string | NodeAddr)[]> {
     this.lookups++;
     return this.error === null
       ? Promise.resolve(this.found)
@@ -289,6 +290,25 @@ describe("a discovered cluster", () => {
     expect(signal?.aborted).toBe(true);
   });
 
+  test("a named server that moves is reconnected and keeps its keys", async () => {
+    const w = new World([{ name: "n", addr: "a:1" }, "b:1"]);
+    const t = await cluster({ discover: w, open: w.open });
+    const key = keyOn(t, "n");
+    w.found = [{ name: "n", addr: "c:1" }, "b:1"];
+    await until(() => w.opened.has("c:1") && !w.only("a:1").isOpen);
+    expect(new Set(t.live())).toEqual(new Set(["b:1", "n"]));
+    expect(t.nodeFor(key)).toBe("n");
+    // Two servers with one name are no answer.
+    w.found = [
+      { name: "n", addr: "a:1" },
+      { name: "n", addr: "c:1" },
+    ];
+    await until(() => w.errors.length > 0);
+    expect(String(w.errors[0])).toContain("two servers named");
+    expect(w.only("c:1").isOpen).toBe(true);
+    t.close();
+  });
+
   test("close ends the lookups, and closes servers off the ring too", async () => {
     const w = new World(["a:1", "b:1"], 5, 1);
     const t = await cluster({ discover: w, open: w.open });
@@ -377,11 +397,18 @@ describe("dns", () => {
     ns.records.set(SRV, [srv(1), srv(2), srv(0, "\0")]);
     const d = dns({ srv: "_oxicache._tcp.x", nameservers: ns.nameservers });
     const found = await d.lookup();
-    expect(found.map((s) => s.toLowerCase()).sort()).toEqual([
+    expect(found.map((s) => String(s).toLowerCase()).sort()).toEqual([
       "localhost:1",
       "localhost:2",
     ]);
     expect([d.refreshMs, d.removeAfter]).toEqual([30_000, 3]);
+    const named = dns({
+      srv: "_oxicache._tcp.x",
+      nameservers: ns.nameservers,
+      nameBy: (host, port) => `${host}/${port}`,
+    });
+    const names = (await named.lookup()).map((s) => (s as NodeAddr).name);
+    expect(names.sort()).toEqual(["localhost/1", "localhost/2"]);
   });
 
   test("a host is its A records, or its AAAA records without any", async () => {
@@ -402,7 +429,7 @@ describe("dns", () => {
       ns.records.set(SRV, [srv(port)]);
       // biome-ignore lint/performance/noAwaitInLoops: one after the other is the point
       const [found] = await d.lookup();
-      expect(found?.endsWith(`:${port}`)).toBe(true);
+      expect(String(found).endsWith(`:${port}`)).toBe(true);
     }
   });
 
