@@ -2611,9 +2611,14 @@ mod tests {
             c.set(format!("p{i}").as_bytes(), b"v").unwrap();
         }
         assert!(!crawler.step(&c), "no shard has a TTL entry");
+        // One deadline for all, a second off once they are written, however
+        // long that takes.
+        let deadline = c.now() + 600_000;
         for i in 0..20_000u32 {
-            c.set_ex(format!("t{i}").as_bytes(), b"v", 1_000).unwrap();
+            let ttl = deadline - c.now();
+            c.set_ex(format!("t{i}").as_bytes(), b"v", ttl).unwrap();
         }
+        c.advance(deadline - 1_000 - c.now());
         let used = c.used_bytes();
         // Nothing expired yet: one pass over every shard reclaims nothing.
         while crawler.step(&c) {}
