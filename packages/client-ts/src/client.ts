@@ -20,6 +20,7 @@ import {
   DecodeError,
   decodeLeaseToken,
   decodeRetryMs,
+  decodeTake,
   decodeTtlMs,
   earlyMs,
   encodeAddFrame,
@@ -33,6 +34,7 @@ import {
   encodePersistFrame,
   encodePingFrame,
   encodeSetFrame,
+  encodeTakeFrame,
   encodeTtlFrame,
   leaseMs,
   Op,
@@ -53,6 +55,49 @@ export type Lease<T = Value> =
   | { readonly kind: "won"; readonly token: bigint }
   | { readonly kind: "wait"; readonly ms: number }
   | { readonly kind: "miss" };
+
+/**
+ * A rate limit bucket for {@link Client.takeTokens}: `key` holds `capacity`
+ * tokens, so that many requests may come at once, and gets one back every
+ * `refillEveryMs` milliseconds (kept to the microsecond, so fractions count).
+ */
+export interface Bucket<K extends Bin = Bin> {
+  readonly key: K;
+  readonly capacity: number;
+  readonly refillEveryMs: number;
+}
+
+/** Options for {@link Client.takeTokens}. */
+export interface TakeOptions {
+  /**
+   * Send the take to the server that owns this rather than to the one that
+   * owns the bucket's key: needed for several buckets in a cluster of several
+   * servers, as they are taken from in one step only on one server. The
+   * limit's name does. Every call that names a bucket must give the same
+   * route, or finds another one, full; and calls by key, such as `del`, ask
+   * the key's own server, so they do not find a routed bucket.
+   */
+  readonly route?: Bin | undefined;
+}
+
+/**
+ * What {@link Client.takeTokens} answers: whether a token was taken from every
+ * bucket, and the whole tokens each has left, in the order they were given.
+ * If not, none was taken, and `retryAfterMs` is how long (rounded up) until
+ * each has one if no one else takes it; `refusedBy` is the key of the bucket
+ * that takes longest.
+ */
+export type Tokens<K extends Bin = Bin> =
+  | {
+      readonly allowed: true;
+      readonly buckets: readonly { readonly remaining: number }[];
+    }
+  | {
+      readonly allowed: false;
+      readonly retryAfterMs: number;
+      readonly refusedBy: K;
+      readonly buckets: readonly { readonly remaining: number }[];
+    };
 
 /**
  * How long a stored value lives, in milliseconds: without `ttl` it never
@@ -482,6 +527,56 @@ export class Client {
   async getdel<T = Value>(key: Bin): Promise<T | null> {
     const r = await this.transport.request(encodeGetDelFrame(key));
     return r.status === Status.NotFound ? null : this.value<T>(key, r.body);
+  }
+
+  /**
+   * Take a token from every one of `buckets` (up to 16), or from none if one
+   * of them is empty: a rate limit.
+   *
+   * A bucket no one has taken from yet is full, and one is made by the first
+   * take; it goes by itself once it is full again. The server keeps its level
+   * alone, not its limits, so every caller of a key should bring the same
+   * ones. The look and the take are one step on the server, so of callers
+   * racing for a last token exactly one gets it.
+   *
+   * With several buckets in a cluster of several servers, give a `route` (see
+   * {@link TakeOptions}); it rejects without one. Not re-sent if the
+   * connection is lost after it was written, as it may have taken its tokens.
+   * A key that holds anything but a bucket rejects with a `StatusError`.
+   *
+   * ```ts
+   * const r = await c.takeTokens([
+   *   { key: `invite:user:${userId}`, capacity: 10, refillEveryMs: 60_000 },
+   *   { key: `invite:ip:${ip}`, capacity: 30, refillEveryMs: 60_000 },
+   * ]);
+   * if (!r.allowed) throw tooManyRequests(r.retryAfterMs);
+   * ```
+   */
+  async takeTokens<K extends Bin>(
+    buckets: readonly Bucket<K>[],
+    opts?: TakeOptions,
+  ): Promise<Tokens<K>> {
+    const frame = encodeTakeFrame(buckets);
+    // The caller may reuse the array before the answer is in.
+    const keys = buckets.map((b) => b.key);
+    // biome-ignore lint/style/noNonNullAssertion: the frame has a bucket at least
+    const first = keys[0]!;
+    const { body } = await this.transport.take(
+      frame,
+      keys.length,
+      first,
+      opts?.route,
+    );
+    const t = decodeTake(body, keys.length);
+    const left = t.remaining.map((remaining) => ({ remaining }));
+    if (t.retryUs === 0) return { allowed: true, buckets: left };
+    return {
+      allowed: false,
+      retryAfterMs: Math.ceil(t.retryUs / 1000),
+      // biome-ignore lint/style/noNonNullAssertion: decodeTake checked it
+      refusedBy: keys[t.refusedBy]!,
+      buckets: left,
+    };
   }
 
   /**

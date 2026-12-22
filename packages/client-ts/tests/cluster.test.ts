@@ -5,6 +5,7 @@
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import {
+  type Bucket,
   type Client,
   ClosedError,
   type ClusterOptions,
@@ -268,6 +269,41 @@ describe("routing", () => {
     expect(await c.add("single", 2)).toBe(false);
     onlyOnOwners(c, servers, nodes, [...keys, "single"]);
     expect(await c.get<number>("add:3")).toBe(3);
+  });
+
+  test("a take goes to its route's server, or its only key's", async () => {
+    const { servers, nodes, c } = await open();
+    const asked: { name: string; frame: Uint8Array }[] = [];
+    for (const [i, s] of servers.entries()) {
+      s.request = (frame) => {
+        asked.push({ name: must(nodes[i]).name, frame });
+        const n = must(frame[HEADER_LEN]);
+        return Promise.resolve({
+          status: Status.Ok,
+          body: new Uint8Array(12 + 4 * n),
+        });
+      };
+    }
+    for (let i = 0; i < 20; i++) {
+      const [user, ip] = [`user:${i}`, `ip:${i}`].map((key) => ({
+        key,
+        capacity: 1,
+        refillEveryMs: 1,
+      })) as [Bucket, Bucket];
+      // Refused unsent wherever the keys are, so that it is not some users'.
+      // biome-ignore lint/performance/noAwaitInLoops: one call at a time, to see where each goes
+      await expect(c.takeTokens([user, ip])).rejects.toThrow("needs a route");
+      expect(asked).toEqual([]);
+      await c.takeTokens([user]);
+      expect(must(asked.pop()).name).toBe(c.nodeFor(user.key));
+      const route = `limit:${i}`;
+      await c.takeTokens([user, ip], { route });
+      expect(must(asked.pop()).name).toBe(c.nodeFor(route));
+    }
+    c.close();
+    await expect(
+      c.takeTokens([{ key: "k", capacity: 1, refillEveryMs: 1 }]),
+    ).rejects.toThrow(ClosedError);
   });
 
   test("expire, persist and ttl go to their key's server, alone and in a batch", async () => {

@@ -9,6 +9,7 @@ An in-memory cache server in Rust, with clients for Rust and TypeScript.
   refresh renews a hot key before it expires.
 - **TTLs, locks and batches.** Millisecond TTLs, add-if-missing, get-and-delete, and any mix of
   operations in one round trip.
+- **Rate limits.** GCRA token buckets, several in one atomic step, at the cost of a small entry each.
 - **TCP and HTTP.** HTTP is for edge runtimes and lambdas that only have `fetch`.
 - **Clusters.** Consistent hashing in the client, with failover and DNS discovery.
 - **Ready to operate.** Token auth, TLS 1.3, Prometheus metrics, a hot-key report, and restarts
@@ -98,6 +99,13 @@ if let Lease::Won(token) = cache.get::<Feed>("feed:7").lease(Duration::from_secs
     cache.set("feed:7", &load_feed(7).await).ex(Duration::from_secs(600)).lease(token).await?;
 }
 
+// a rate limit: a token from every bucket, or from none
+let minute = Duration::from_secs(60);
+let buckets = [Bucket::new("invite:user:7", 10, minute), Bucket::new("invite:ip:::1", 30, minute)];
+if let Tokens::Refused { retry_after, .. } = cache.take_tokens(&buckets).route("invite").await? {
+    return too_many_requests(retry_after);
+}
+
 // many operations in one round trip
 let mut b = Batch::new();
 let user = b.get::<User>("user:7");
@@ -136,6 +144,16 @@ const mine = await cache.add("lock:7", me, { ttl: 30_000 });
 const l = await cache.get<Feed>("feed:7", { lease: 5_000 });
 if (l.kind === "won") await cache.set("feed:7", await loadFeed(7), { ttl: 600_000, lease: l.token });
 
+// a rate limit: a token from every bucket, or from none
+const r = await cache.takeTokens(
+  [
+    { key: "invite:user:7", capacity: 10, refillEveryMs: 60_000 },
+    { key: "invite:ip:::1", capacity: 30, refillEveryMs: 60_000 },
+  ],
+  { route: "invite" },
+);
+if (!r.allowed) return tooManyRequests(r.retryAfterMs);
+
 // many operations in one round trip
 const [u, hits] = await cache.batch([
   op.get<User>("user:7"),
@@ -146,6 +164,20 @@ cache.close();
 ```
 
 Also: the `early` option for early refresh, and `expire`, `persist` and `ttl`.
+
+## Rate limits
+
+A bucket allows `capacity` requests at once, then one per refill. A missing bucket is a full one, so
+there is nothing to set up, and it expires once it is full again.
+
+- Limits are not stored: every caller of a key should bring the same ones.
+- With several servers, a call with several buckets needs a `route`, any string: its buckets live on
+  the server that owns it. Give a key the same route everywhere. `del` and `ttl` do not find a routed
+  bucket.
+- `del(key)` fills a bucket, `ttl(key)` is how long until it is full; do not use `expire` on one.
+- An evicted bucket starts full again. One in use, refusals included, is kept like any key being read.
+- A call whose connection was lost is not re-sent: decide whether to let the request through when the
+  cache cannot be reached.
 
 ## Clusters
 

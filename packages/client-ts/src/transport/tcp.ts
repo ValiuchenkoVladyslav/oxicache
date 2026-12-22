@@ -568,7 +568,8 @@ export class TcpTransport implements Transport {
    */
   private backOff(ms: number): Promise<void> {
     return new Promise((resolve) => {
-      const timer = setTimeout(() => this.wake?.(), ms);
+      // Timers drop a fraction, and would end the wait before its time.
+      const timer = setTimeout(() => this.wake?.(), Math.ceil(ms));
       this.wake = () => {
         clearTimeout(timer);
         this.wake = null;

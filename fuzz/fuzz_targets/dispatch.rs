@@ -15,7 +15,7 @@ use oxicache_server::tcp::dispatch;
 use oxicache_wire::io::{FrameWriter, split_frame};
 use oxicache_wire::{
     HEADER_LEN, Op, Status, any_set_body, frames, lease_get_body, lease_set_body, lease_token,
-    expire_body, retry_ms, set_xf_body, ttl_ms,
+    expire_body, retry_ms, set_xf_body, take_body, take_reply, ttl_ms,
 };
 
 /// What a key may read as: a known value, known absent, or either of
@@ -146,6 +146,22 @@ fuzz_target!(|data: &[u8]| {
                     (s, _) => panic!("{op} answered {s:?}"),
                 }
             }
+            Some(Op::Take) => match take_body(body) {
+                Ok((buckets, n)) => match status {
+                    Status::Ok => {
+                        let r = take_reply(reply, n).expect("an answer for every bucket");
+                        for (b, left) in buckets[..n].iter().zip(r.remaining) {
+                            assert!(left <= b.capacity);
+                            if r.retry_us == 0 {
+                                model.insert(b.key.to_vec(), Known::Unknown);
+                            }
+                        }
+                    }
+                    Status::BadRequest | Status::TooLarge => {}
+                    s => panic!("TAKE answered {s:?}"),
+                },
+                Err(_) => assert_eq!(status, Status::BadRequest),
+            },
             Some(Op::Batch) => match frames(body) {
                 Ok(items) => {
                     assert_eq!(status, Status::Ok);

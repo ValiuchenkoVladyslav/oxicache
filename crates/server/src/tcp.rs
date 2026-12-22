@@ -27,7 +27,8 @@ use crate::hot;
 use crate::metrics::Metrics;
 use crate::worker::{FrontId, NewConn, Next, Session, Waker, Warm, Workers};
 use oxicache_core::{
-    Cache, Entry, EntryRef, Leased, Taken, TooLarge, Ttl, Vacant, Verdict, WRITE_RUN, epoch,
+    Bucket, Cache, Entry, EntryRef, Leased, TakeError, Taken, TooLarge, Ttl, Vacant, Verdict,
+    WRITE_RUN, epoch,
 };
 
 /// Largest request body accepted from an authenticated peer.
@@ -1063,6 +1064,7 @@ pub fn dispatch(
         Some(Op::Expire | Op::Persist | Op::Ttl) => {
             ttl(op, body, cache, out, HEADER_LEN + MAX_RESPONSE)
         }
+        Some(Op::Take) => take(body, cache, out),
         Some(Op::Batch) => batch(body, cache, metrics, out),
         // AUTH here means already authenticated: a no-op. PING is the
         // client's heartbeat; its body is ignored rather than validated, so
@@ -1200,6 +1202,35 @@ fn ttl_look(key: &[u8], cache: &Cache, out: &mut FrameWriter, room: usize) {
     match cache.ttl(key) {
         Some(left) => u64_answer(out, Status::Ok, left.map_or(0, |ms| ms.get())),
         None => out.header(Status::NotFound as u8, 0),
+    }
+}
+
+/// Serve one TAKE. Out of line, as [`getdel`] is.
+#[inline(never)]
+fn take(body: &[u8], cache: &Cache, out: &mut FrameWriter) {
+    let mut refused = |status, e: &dyn std::fmt::Display| {
+        out.frame(status as u8, Bytes::from(e.to_string()));
+    };
+    let (asked, n) = match wire::take_body(body) {
+        Ok(b) => b,
+        Err(e) => return refused(Status::BadRequest, &e),
+    };
+    let buckets = asked.map(|b| Bucket {
+        key: b.key,
+        capacity: b.capacity,
+        refill_us: b.refill_us,
+    });
+    match cache.take_tokens(&buckets[..n]) {
+        Ok(t) => {
+            out.header(Status::Ok as u8, wire::take_reply_size(n));
+            out.put_slice(&t.retry_us.to_le_bytes());
+            out.put_slice(&(t.refused_by as u32).to_le_bytes());
+            for left in t.remaining() {
+                out.put_slice(&left.to_le_bytes());
+            }
+        }
+        Err(e @ TakeError::TooLarge(_)) => refused(Status::TooLarge, &e),
+        Err(e) => refused(Status::BadRequest, &e),
     }
 }
 
@@ -1635,6 +1666,57 @@ mod tests {
             ]
         );
         assert_eq!(&r[4].1[..], b"z");
+    }
+
+    #[test]
+    fn take_over_dispatch() {
+        // The two crates' limits are one.
+        assert_eq!(wire::MAX_BUCKETS, oxicache_core::MAX_BUCKETS);
+        let cache = Cache::for_tests(1 << 20, 4);
+        let bucket = |key, capacity| wire::Bucket {
+            key,
+            capacity,
+            refill_us: 60_000_000,
+        };
+        let take = |buckets: &[wire::Bucket<'_>]| {
+            let body = wire::encode_take(buckets.iter().copied());
+            let (st, body) = call(&cache, Op::Take as u8, body);
+            assert_eq!(st, Status::Ok);
+            wire::take_reply(&body, buckets.len()).unwrap()
+        };
+        let both = [bucket(b"user", 5), bucket(b"ip", 1)];
+        let r = take(&both);
+        assert_eq!((r.retry_us, &r.remaining[..]), (0, &[4, 0][..]));
+        let r = take(&both);
+        assert!((59_000_000..=60_000_000).contains(&r.retry_us), "{r:?}");
+        assert_eq!((r.refused_by, &r.remaining[..]), (1, &[4, 0][..]));
+
+        cache.set(b"v", b"value").unwrap();
+        for body in [
+            Bytes::from_static(b"junk"),
+            wire::encode_take([]),
+            wire::encode_take([bucket(b"a", 0)]),
+            wire::encode_take([bucket(b"a", 1), bucket(b"a", 1)]),
+            wire::encode_take([bucket(b"a", 1), bucket(b"v", 1)]),
+        ] {
+            let (st, message) = call(&cache, Op::Take as u8, body);
+            assert_eq!(st, Status::BadRequest);
+            assert!(!message.is_empty());
+        }
+        let long = vec![0; 2 << 20];
+        let body = wire::encode_take([bucket(b"a", 1), bucket(&long, 1)]);
+        assert_eq!(call(&cache, Op::Take as u8, body).0, Status::TooLarge);
+        assert!(cache.get(b"a").is_none(), "nothing was taken");
+
+        // Not an op a batch carries.
+        let mut b = wire::BatchEncoder::new();
+        b.push(Op::Take as u8, &wire::encode_take([bucket(b"a", 1)]));
+        b.get(b"v");
+        let (_, body) = call(&cache, Op::Batch as u8, b.finish());
+        let r = wire::decode_replies(body).unwrap();
+        assert_eq!(r[0].0, Status::UnknownOp as u8);
+        assert_eq!(&r[1].1[..], b"value");
+        assert!(cache.get(b"a").is_none());
     }
 
     #[test]

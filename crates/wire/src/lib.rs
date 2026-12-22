@@ -23,6 +23,8 @@
 //! op 13 EXPIRE u64 ttl_ms, key            -> Ok | NotFound
 //! op 14 PERSIST key                       -> Ok | NotFound
 //! op 15 TTL  key                          -> Ok, u64 ttl_ms | NotFound
+//! op 16 TAKE u32 count, count × (u32 capacity, u64 refill_us, u32 klen, key)
+//!            -> Ok, u64 retry_us, u32 refused_by, count × u32 remaining
 //! ```
 //!
 //! SETEX is SET with a time to live in milliseconds; 0 is none. SETXF is
@@ -55,6 +57,12 @@
 //! (0 for no expiry; a live entry always has at least 1). The value, the
 //! entry's early refresh window and a lease on the key are left alone. An
 //! absent or expired key is `NotFound` to all three.
+//!
+//! TAKE takes a token from each of up to [`MAX_BUCKETS`] rate limit buckets
+//! (GCRA), or from none if one of them is empty: `retry_us` is 0 if it did,
+//! and otherwise how long until each has one, `refused_by` being the place
+//! of the bucket that takes longest. `remaining` is what each has left. Not
+//! allowed in a batch.
 
 use std::time::Duration;
 
@@ -93,6 +101,8 @@ pub enum Op {
     Persist = 14,
     /// The time a cached key has left.
     Ttl = 15,
+    /// Take a token from each of some rate limit buckets, or from none.
+    Take = 16,
 }
 
 impl Op {
@@ -113,6 +123,7 @@ impl Op {
             13 => Self::Expire,
             14 => Self::Persist,
             15 => Self::Ttl,
+            16 => Self::Take,
             _ => return None,
         })
     }
@@ -188,6 +199,8 @@ pub enum DecodeError {
     Trailing(usize),
     #[error("{0} items in one batch exceeds the limit of {MAX_ITEMS}")]
     TooMany(usize),
+    #[error("{0} buckets: a take is from 1 to {MAX_BUCKETS}")]
+    Buckets(usize),
 }
 
 type Result<T> = std::result::Result<T, DecodeError>;
@@ -199,6 +212,8 @@ const U64: usize = 8;
 pub const MAX_FRAME: usize = 64 << 20;
 /// Most items in one batch.
 pub const MAX_ITEMS: usize = 1 << 16;
+/// Most buckets in one TAKE.
+pub const MAX_BUCKETS: usize = 16;
 /// How long a client waits without a write before it pings the server.
 pub const KEEPALIVE: Duration = Duration::from_secs(100);
 
@@ -460,8 +475,94 @@ pub fn ttl_ms(body: &[u8]) -> Result<u64> {
     exact_u64(body)
 }
 
+/// A rate limit bucket of a TAKE body.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Bucket<'a> {
+    pub key: &'a [u8],
+    /// The most tokens it holds.
+    pub capacity: u32,
+    /// Microseconds until it gets one token back.
+    pub refill_us: u64,
+}
+
+/// A TAKE body. The server refuses other than 1 to [`MAX_BUCKETS`] buckets.
+pub fn encode_take<'a>(buckets: impl IntoIterator<Item = Bucket<'a>, IntoIter: Clone>) -> Bytes {
+    let buckets = buckets.into_iter();
+    let size = |b: Bucket| U32 + U64 + U32 + b.key.len();
+    let mut out = BytesMut::with_capacity(U32 + buckets.clone().map(size).sum::<usize>());
+    out.put_u32_le(buckets.clone().count() as u32);
+    for b in buckets {
+        out.put_u32_le(b.capacity);
+        out.put_u64_le(b.refill_us);
+        put_set_key(&mut out, b.key);
+    }
+    out.freeze()
+}
+
+/// The buckets of a TAKE body: the first `n` of the array.
+pub fn take_body(body: &[u8]) -> Result<([Bucket<'_>; MAX_BUCKETS], usize)> {
+    let (n, mut rest) = split_count(body)?;
+    if !(1..=MAX_BUCKETS).contains(&n) {
+        return Err(DecodeError::Buckets(n));
+    }
+    let mut buckets = [Bucket::default(); MAX_BUCKETS];
+    for b in &mut buckets[..n] {
+        let (capacity, r) = split_count(rest)?;
+        let (refill_us, r) = set_ex_body_prefix(r)?;
+        let (klen, r) = split_count(r)?;
+        let (key, r) = split_len(r, klen)?;
+        *b = Bucket {
+            key,
+            capacity: capacity as u32,
+            refill_us,
+        };
+        rest = r;
+    }
+    match rest.len() {
+        0 => Ok((buckets, n)),
+        n => Err(DecodeError::Trailing(n)),
+    }
+}
+
+/// A TAKE's answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TakeReply {
+    /// Microseconds until every bucket has a token; 0 if one was taken from
+    /// each.
+    pub retry_us: u64,
+    /// The bucket that takes longest to have one, if refused.
+    pub refused_by: u32,
+    /// The tokens each bucket has left.
+    pub remaining: Vec<u32>,
+}
+
+/// Bytes of the answer to a TAKE of `n` buckets.
+pub const fn take_reply_size(n: usize) -> usize {
+    U64 + U32 + n * U32
+}
+
+/// The answer to a TAKE of `n` buckets.
+pub fn take_reply(body: &[u8], n: usize) -> Result<TakeReply> {
+    let (retry_us, rest) = set_ex_body_prefix(body)?;
+    let (refused_by, rest) = split_count(rest)?;
+    let (remaining, rest) = split_len(rest, n * U32)?;
+    if !rest.is_empty() {
+        return Err(DecodeError::Trailing(rest.len()));
+    }
+    // It indexes the caller's buckets.
+    if refused_by >= n {
+        return Err(DecodeError::Buckets(refused_by));
+    }
+    let (remaining, _) = remaining.as_chunks::<U32>();
+    Ok(TakeReply {
+        retry_us,
+        refused_by: refused_by as u32,
+        remaining: remaining.iter().map(|b| u32::from_le_bytes(*b)).collect(),
+    })
+}
+
 /// The key a request of `op` with `body` acts on, for routing it to the
-/// server that owns it; the whole body for an op that does not parse as
+/// server that owns it (a TAKE's first); the whole body for an op that does not parse as
 /// carrying one (so that whichever server it lands on refuses it).
 pub fn key_of(op: u8, body: &[u8]) -> &[u8] {
     let key = match Op::from_u8(op) {
@@ -470,6 +571,7 @@ pub fn key_of(op: u8, body: &[u8]) -> &[u8] {
         Some(Op::LeaseGet) => lease_get_body(body).map(|(_, k)| k),
         Some(Op::LeaseSet) => lease_set_body(body).map(|l| l.key),
         Some(Op::Expire) => expire_body(body).map(|(_, k)| k),
+        Some(Op::Take) => take_body(body).map(|(b, _)| b[0].key),
         _ => Ok(body),
     };
     key.unwrap_or(body)
@@ -985,6 +1087,52 @@ mod tests {
     }
 
     #[test]
+    fn take_bodies() {
+        let a = Bucket {
+            key: b"a",
+            capacity: 3,
+            refill_us: 1 << 33,
+        };
+        let empty = Bucket { key: b"", ..a };
+        let body = encode_take([a, empty]);
+        #[rustfmt::skip]
+        assert_eq!(&body[..], [
+            2, 0, 0, 0,
+            3, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, b'a',
+            3, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0,
+        ]);
+        let (buckets, n) = take_body(&body).unwrap();
+        assert_eq!(buckets[..n], [a, empty]);
+        assert_eq!(Op::from_u8(16), Some(Op::Take));
+        assert_eq!(key_of(Op::Take as u8, &body), b"a");
+        assert_eq!(key_of(Op::Take as u8, b"junk"), b"junk");
+        for cut in 0..body.len() {
+            assert!(take_body(&body[..cut]).is_err(), "cut at {cut}");
+        }
+        let long = [&body[..], b"x"].concat();
+        assert_eq!(take_body(&long), Err(DecodeError::Trailing(1)));
+        assert!(take_body(&encode_take([a; MAX_BUCKETS])).is_ok());
+        for n in [0, MAX_BUCKETS + 1] {
+            let body = encode_take(std::iter::repeat_n(a, n));
+            assert_eq!(take_body(&body), Err(DecodeError::Buckets(n)));
+        }
+
+        #[rustfmt::skip]
+        let reply = [7, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0, 5, 0, 0, 0];
+        assert_eq!(reply.len(), take_reply_size(2));
+        let want = TakeReply {
+            retry_us: 7,
+            refused_by: 1,
+            remaining: vec![4, 5],
+        };
+        assert_eq!(take_reply(&reply, 2), Ok(want));
+        assert!(take_reply(&reply, 3).is_err());
+        assert_eq!(take_reply(&reply, 1), Err(DecodeError::Trailing(4)));
+        // A place past the last bucket names none.
+        assert_eq!(take_reply(&reply[..16], 1), Err(DecodeError::Buckets(1)));
+    }
+
+    #[test]
     fn unknown_status_byte() {
         assert_eq!(Status::from_u8(5), Some(Status::NotFound));
         assert_eq!(Status::from_u8(6), Some(Status::Lease));
@@ -1001,7 +1149,7 @@ mod tests {
         assert_eq!(Op::from_u8(13), Some(Op::Expire));
         assert_eq!(Op::from_u8(14), Some(Op::Persist));
         assert_eq!(Op::from_u8(15), Some(Op::Ttl));
-        assert_eq!(Op::from_u8(16), None);
+        assert_eq!(Op::from_u8(17), None);
         assert!(is_set(2) && is_set(7) && is_set(8));
         assert!(!is_set(1) && !is_set(3) && !is_set(9) && !is_set(10) && !is_set(11));
         assert!(!is_set(12) && !is_set(13) && !is_set(14) && !is_set(15));

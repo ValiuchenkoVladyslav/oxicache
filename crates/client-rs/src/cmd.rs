@@ -1,4 +1,5 @@
-//! The requests [`Cluster::get`] and [`Cluster::set`] hand back: builders
+//! The requests [`Cluster::get`], [`Cluster::set`] and
+//! [`Cluster::take_tokens`] hand back: builders
 //! that send nothing until awaited, each option a method that may be
 //! chained or left out.
 //!
@@ -10,6 +11,7 @@
 //! let locked: bool = c.set("lock", &me).ex(ttl).if_absent().await?;
 //! let user = c.get::<User>("k").await?;                    // Option<User>
 //! let lease = c.get::<User>("k").lease(hold).await?;       // Lease<User>
+//! let r = c.take_tokens(&buckets).route("signup").await?;  // Tokens
 //! ```
 //!
 //! What may follow what is checked when it compiles: the state an option
@@ -78,7 +80,9 @@ use oxicache_wire::{self as wire, Op, Status};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::{Body, Cluster, Lease, LeaseToken, Reply, Result, encode_value, millis_u32, ttl_ms};
+use crate::{
+    Body, Cluster, Lease, LeaseToken, Reply, Result, encode_value, millis_u32, refused, ttl_ms,
+};
 
 /// The future an awaited request runs.
 pub type Pending<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
@@ -361,6 +365,140 @@ impl<'a, K: AsRef<[u8]>, V: Serialize, E> IntoFuture for Set<'a, K, V, E, LeaseT
         self.send(bool::reply, |buf, key, ttl, early| {
             wire::put_lease_set_key(buf, key, token, ttl, early);
             Op::LeaseSet
+        })
+    }
+}
+
+/// A rate limit bucket, as [`Cluster::take_tokens`] takes from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bucket<'a> {
+    key: &'a [u8],
+    capacity: u32,
+    refill_every: Duration,
+}
+
+impl<'a> Bucket<'a> {
+    /// The bucket under `key`: it holds `capacity` tokens, so that many
+    /// requests may come at once, and gets one back every `refill_every`
+    /// (rounded up to whole microseconds). The server refuses a zero of
+    /// either, and a bucket that takes over 17 years to fill.
+    pub fn new<K: AsRef<[u8]> + ?Sized>(key: &'a K, capacity: u32, refill_every: Duration) -> Self {
+        Self {
+            key: key.as_ref(),
+            capacity,
+            refill_every,
+        }
+    }
+}
+
+/// What [`Cluster::take_tokens`] answers. `remaining` is the whole tokens
+/// each bucket has left, in the order they were given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Tokens {
+    /// A token was taken from every bucket: go on.
+    Taken { remaining: Vec<u32> },
+    /// A bucket was empty, and nothing was taken from any.
+    Refused {
+        /// How long until every bucket has a token, if no one else takes it.
+        retry_after: Duration,
+        /// The place in the buckets given of the one that takes longest.
+        refused_by: usize,
+        remaining: Vec<u32>,
+    },
+}
+
+impl Tokens {
+    /// Whether the tokens were taken.
+    pub fn allowed(&self) -> bool {
+        matches!(self, Self::Taken { .. })
+    }
+
+    /// The whole tokens each bucket has left.
+    pub fn remaining(&self) -> &[u32] {
+        let (Self::Taken { remaining } | Self::Refused { remaining, .. }) = self;
+        remaining
+    }
+
+    fn reply(status: Status, body: Bytes) -> Result<Self> {
+        if status != Status::Ok {
+            return Err(refused(status, body));
+        }
+        let n = body.len().saturating_sub(wire::take_reply_size(0)) / size_of::<u32>();
+        let r = wire::take_reply(&body, n)?;
+        Ok(match r.retry_us {
+            0 => Self::Taken {
+                remaining: r.remaining,
+            },
+            us => Self::Refused {
+                retry_after: Duration::from_micros(us),
+                refused_by: r.refused_by as usize,
+                remaining: r.remaining,
+            },
+        })
+    }
+}
+
+/// A take from some buckets, given by [`Cluster::take_tokens`]. Await it
+/// for [`Tokens`].
+#[must_use = "a take sends nothing until it is awaited"]
+pub struct TakeTokens<'a> {
+    cluster: &'a Cluster,
+    buckets: &'a [Bucket<'a>],
+    route: Option<&'a [u8]>,
+}
+
+impl<'a> TakeTokens<'a> {
+    pub(crate) fn new(cluster: &'a Cluster, buckets: &'a [Bucket<'a>]) -> Self {
+        Self {
+            cluster,
+            buckets,
+            route: None,
+        }
+    }
+
+    /// Send the take to the server that owns `route`, rather than the one
+    /// that owns the bucket's key. Several buckets have to be on one server
+    /// to be taken from in one step, so a cluster of several servers needs
+    /// this for more than one. The limit's name does: every call that names
+    /// a bucket must give the same route, or finds another one, full.
+    ///
+    /// Calls by key ([`Cluster::del`] to fill a bucket up again, say) ask
+    /// the key's own server, so they do not find a routed bucket.
+    pub fn route<R: AsRef<[u8]> + ?Sized>(mut self, route: &'a R) -> Self {
+        self.route = Some(route.as_ref());
+        self
+    }
+}
+
+impl<'a> IntoFuture for TakeTokens<'a> {
+    type Output = Result<Tokens>;
+    type IntoFuture = Pending<'a, Tokens>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        let n = self.buckets.len();
+        // By how many servers there are, not by where the keys fall: that
+        // would refuse some users' calls and not others'.
+        if self.route.is_none() && n > 1 && self.cluster.servers() > 1 {
+            return failed(crate::Error::NoRoute(n));
+        }
+        let first = self.buckets.first().map_or(&[][..], |b| b.key);
+        let body = wire::encode_take(self.buckets.iter().map(|b| wire::Bucket {
+            key: b.key,
+            capacity: b.capacity,
+            refill_us: u64::try_from(b.refill_every.as_nanos().div_ceil(1000)).unwrap_or(u64::MAX),
+        }));
+        let answer = self.cluster.send(
+            self.route.unwrap_or(first),
+            Op::Take,
+            body.into(),
+            Tokens::reply,
+        );
+        Box::pin(async move {
+            let tokens = answer.await?;
+            match tokens.remaining().len() {
+                got if got == n => Ok(tokens),
+                got => Err(crate::Error::Count { expected: n, got }),
+            }
         })
     }
 }

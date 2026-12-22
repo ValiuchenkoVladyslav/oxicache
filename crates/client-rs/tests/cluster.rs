@@ -6,7 +6,9 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
 use std::time::Duration;
 
-use oxicache_client::{Batch, Builder, Cluster, Error, Expiry, Failover, ServerName, Tcp, Tls};
+use oxicache_client::{
+    Batch, Bucket, Builder, Cluster, Error, Expiry, Failover, ServerName, Tcp, Tls,
+};
 use oxicache_server::{Cache, Options, Running, Server};
 use oxicache_wire::Status;
 
@@ -110,6 +112,32 @@ fn key_on(c: &Cluster, addr: SocketAddr) -> String {
         .map(|i| format!("key:{i}"))
         .find(|k| c.owner(k) == addr)
         .expect("some key of 10 000 lands on every server")
+}
+
+/// Several buckets are taken from in one step only on one server, which a
+/// route picks for all of them; without one the call is refused unsent,
+/// wherever its keys happen to be.
+#[tokio::test]
+async fn a_take_goes_to_its_route_or_its_only_key() {
+    let (_servers, addrs) = servers(3);
+    let c = cluster(&addrs, Duration::from_secs(30)).await;
+    let hour = Duration::from_secs(3600);
+    for i in 0..20 {
+        let (user, ip) = (format!("user:{i}"), format!("ip:{i}"));
+        let both = [Bucket::new(&user, 2, hour), Bucket::new(&ip, 1, hour)];
+        assert!(matches!(c.take_tokens(&both).await, Err(Error::NoRoute(2))));
+        // Alone, a bucket is with its key, where other calls find it.
+        assert_eq!(c.take_tokens(&both[..1]).await.unwrap().remaining(), [1]);
+        assert!(c.ttl(&user).await.unwrap().is_some());
+
+        let route = format!("limit:{i}");
+        assert!(c.take_tokens(&both).route(&route).await.unwrap().allowed());
+        assert!(!c.take_tokens(&both).route(&route).await.unwrap().allowed());
+        let owner = direct(c.owner(&route)).await;
+        for key in [&user, &ip] {
+            assert!(owner.ttl(key).await.unwrap().is_some(), "{key}");
+        }
+    }
 }
 
 #[tokio::test]

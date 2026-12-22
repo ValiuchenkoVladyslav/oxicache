@@ -180,6 +180,56 @@ describe("tcp transport e2e", () => {
     c.close();
   });
 
+  test("takeTokens takes from every bucket or from none", async () => {
+    const c = await connect(server);
+    const buckets = [
+      { key: "take:user", capacity: 3, refillEveryMs: 60_000 },
+      { key: "take:ip", capacity: 2, refillEveryMs: 60_000 },
+    ];
+    const taken = (...remaining: number[]) => ({
+      allowed: true as const,
+      buckets: remaining.map((n) => ({ remaining: n })),
+    });
+    expect(await c.takeTokens(buckets)).toEqual(taken(2, 1));
+    // One server holds every bucket: a route changes nothing.
+    expect(await c.takeTokens(buckets, { route: "limit" })).toEqual(
+      taken(1, 0),
+    );
+    const refused = await c.takeTokens(buckets);
+    if (refused.allowed) throw new Error("the address's bucket is empty");
+    expect(refused.refusedBy).toBe("take:ip");
+    expect(refused.buckets).toEqual([{ remaining: 1 }, { remaining: 0 }]);
+    expect(refused.retryAfterMs).toBeGreaterThan(50_000);
+    expect(refused.retryAfterMs).toBeLessThanOrEqual(60_000);
+    // The bucket is an entry: deleted, it is full again.
+    expect(await c.del("take:ip")).toBe(true);
+    expect(await c.takeTokens(buckets)).toEqual(taken(0, 1));
+
+    const quick = [{ key: "take:quick", capacity: 1, refillEveryMs: 200 }];
+    expect((await c.takeTokens(quick)).allowed).toBe(true);
+    const wait = await c.takeTokens(quick);
+    if (wait.allowed) throw new Error("the one token is taken");
+    // One more: a timer may be up to a millisecond early.
+    await Bun.sleep(wait.retryAfterMs + 1);
+    expect((await c.takeTokens(quick)).allowed).toBe(true);
+
+    await c.set("take:value", 1);
+    const wrong = [{ key: "take:value", capacity: 1, refillEveryMs: 1000 }];
+    await expect(c.takeTokens(wrong)).rejects.toThrow(StatusError);
+    expect(await c.get<number>("take:value")).toBe(1);
+    await expect(c.takeTokens([])).rejects.toThrow(RangeError);
+
+    const racing = await Promise.all(
+      Array.from({ length: 100 }, () =>
+        c.takeTokens([
+          { key: "take:race", capacity: 30, refillEveryMs: 3_600_000 },
+        ]),
+      ),
+    );
+    expect(racing.filter((r) => r.allowed).length).toBe(30);
+    c.close();
+  });
+
   test("expire, persist and ttl change and read a TTL, keeping the value", async () => {
     const c = await connect(server);
     expect(await c.expire("ttl:k", 60_000)).toBe(false);
@@ -670,6 +720,22 @@ describe("reconnect", () => {
     }
   });
 
+  test("a take that may have been applied is not repeated", async () => {
+    const fake = fakeServer((s, _n, f) => {
+      if (f.tag === Op.Auth) s.write(ok);
+      else s.end();
+    });
+    try {
+      const c = await connect(fake);
+      const bucket = { key: "k", capacity: 1, refillEveryMs: 1000 };
+      await expect(c.takeTokens([bucket])).rejects.toBeInstanceOf(ClosedError);
+      expect(fake.accepts).toBe(1);
+      c.close();
+    } finally {
+      fake.stop();
+    }
+  });
+
   test("a retried call is not retried again", async () => {
     // Every connection hangs up on its first request.
     const fake = fakeServer((s, _n, f) => {
@@ -825,13 +891,13 @@ describe("reconnect", () => {
     // The first attempt is immediate and refused; each failure starts the
     // next backoff step (100 ms, then 200 ms). Each step's clock is anchored
     // before the failing call, so a loaded machine can only lengthen it.
-    let before = Date.now();
+    let before = performance.now();
     await expect(c.ping()).rejects.toThrow("ECONNREFUSED");
     for (const wait of [100, 200]) {
-      const next = Date.now();
+      const next = performance.now();
       // biome-ignore lint/performance/noAwaitInLoops: the waits are sequential by design
       await expect(c.ping()).rejects.toThrow("ECONNREFUSED");
-      expect(Date.now() - before).toBeGreaterThanOrEqual(wait);
+      expect(performance.now() - before).toBeGreaterThanOrEqual(wait);
       before = next;
     }
     expect(t.isOpen).toBe(false);

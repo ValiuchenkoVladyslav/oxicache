@@ -29,17 +29,55 @@ pub fn now() -> u64 {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        use std::sync::OnceLock;
-        use std::time::Instant;
-        static ORIGIN: OnceLock<Instant> = OnceLock::new();
-        ORIGIN.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
+        origin().elapsed().as_millis() as u64 + 1
     }
+}
+
+/// [`now`] in microseconds, on the precise clock: never behind it, and
+/// ahead by a tick at most. For rate limits, whose buckets may refill
+/// several times in a tick; about 23 ns a read.
+pub fn now_us() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: as in `now`.
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+        (ts.tv_sec as u64 * 1000 + 1) * 1000 + ts.tv_nsec as u64 / 1000
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        origin().elapsed().as_micros() as u64 + 1000
+    }
+}
+
+/// What the clocks count from where there is no coarse one.
+#[cfg(not(target_os = "linux"))]
+fn origin() -> std::time::Instant {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    *ORIGIN.get_or_init(Instant::now)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    /// The two clocks are one: a deadline made from the precise reading
+    /// means the same moment to a reader of the coarse one.
+    #[test]
+    fn the_precise_clock_is_the_coarse_one_and_a_tick() {
+        for _ in 0..1000 {
+            let (coarse, us, after) = (now(), now_us(), now());
+            assert!(us / 1000 >= coarse, "{us} us behind {coarse} ms");
+            // 10 ms at the longest tick there is, and one of slack.
+            assert!(us / 1000 <= after + 11, "{us} us past {after} ms");
+        }
+    }
 
     #[test]
     fn advances_in_milliseconds() {

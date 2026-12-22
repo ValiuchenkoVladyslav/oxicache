@@ -30,6 +30,10 @@
 //! a write or delete of the key meanwhile voids the token, so a refill
 //! computed before an invalidation cannot land after it.
 //!
+//! A key may also be a rate limit ([`Cache::take_tokens`]): a token bucket
+//! kept as GCRA's one number, which is the entry's deadline, so it costs no
+//! memory of its own and goes by itself once the bucket is full again.
+//!
 //! The capacity bounds the memory the entries make resident, as memcached's
 //! limit bounds its slab pages: each entry is charged its allocation and
 //! its index and queue slots, and [`Cache::rebalance`] (run by the same
@@ -81,6 +85,7 @@ use counters::Counters;
 pub use early::MAX_WINDOW_MS;
 pub use large::in_use as large_bytes;
 pub use lease::MAX_LEASE_MS;
+pub use shard::gcra::{Bucket, MAX_BUCKETS, MAX_FILL_US, TakeError, Tokens};
 #[cfg(unix)]
 pub use shard::snapshot::{Loaded, Saved, Snapshot};
 pub use shard::{Entry, MAX_KEY, TooLarge, Vacant};
@@ -346,6 +351,14 @@ impl Cache {
         clock::now()
     }
 
+    /// [`now`](Self::now) in microseconds, on the precise clock.
+    fn now_us(&self) -> u64 {
+        #[cfg(any(test, feature = "test-util"))]
+        return clock::now_us() + self.skew.load(Relaxed) * 1000;
+        #[cfg(not(any(test, feature = "test-util")))]
+        clock::now_us()
+    }
+
     /// Move this cache's clock forward by `ms`, so tests can expire entries
     /// without waiting.
     #[cfg(any(test, feature = "test-util"))]
@@ -600,6 +613,52 @@ impl Cache {
         let (stored, retired) = shard.add(entry, now.get(), &guard);
         collect(&guard, retired);
         Ok(stored)
+    }
+
+    /// Take a token from every one of `buckets`, or from none if one of
+    /// them is empty. A bucket no one has taken from is full, and made by
+    /// the take; one whose tokens are all back expires. Its limits are not
+    /// kept, so each call goes by the ones it brings. One step whatever
+    /// shards the keys are in: of callers racing for a bucket's last token
+    /// exactly one gets it. A refused take changes nothing.
+    ///
+    /// Counted as neither a hit nor a miss. A take is a write of its keys,
+    /// so it cancels leases on them, and one refused counts as a hit does
+    /// towards keeping the buckets. [`expire`](Self::expire) on a bucket
+    /// changes when it is full, and [`persist`](Self::persist) fills it.
+    #[inline(never)]
+    pub fn take_tokens(&self, buckets: &[Bucket<'_>]) -> std::result::Result<Tokens, TakeError> {
+        self.take_tokens_at(buckets, self.now_us())
+    }
+
+    /// [`take_tokens`](Self::take_tokens) at clock reading `now`, in
+    /// microseconds.
+    fn take_tokens_at(
+        &self,
+        buckets: &[Bucket<'_>],
+        now: u64,
+    ) -> std::result::Result<Tokens, TakeError> {
+        let Some(&first) = buckets.first().filter(|_| buckets.len() <= MAX_BUCKETS) else {
+            return Err(TakeError::Count(buckets.len()));
+        };
+        let guard = epoch::pin();
+        let capacity = self.per_shard.load(Relaxed);
+        let mut found = [(&self.shards[0], 0, first); MAX_BUCKETS];
+        for (i, &b) in buckets.iter().enumerate() {
+            if b.fill_us().is_none() {
+                return Err(TakeError::Limit(i));
+            }
+            shard::check_fits(b.key, shard::gcra::VALUE, capacity)?;
+            let (shard, hash) = self.locate(b.key);
+            if found[..i].iter().any(|f| f.1 == hash && f.2.key == b.key) {
+                return Err(TakeError::Repeated(i));
+            }
+            shard.prefetch(hash, &guard);
+            found[i] = (shard, hash, b);
+        }
+        let (tokens, retired) = shard::gcra::take(&found[..buckets.len()], now, &guard)?;
+        collect(&guard, retired);
+        Ok(tokens)
     }
 
     /// Give the entry under `key` a TTL of `ttl_ms` from now, 0 for no

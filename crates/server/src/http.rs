@@ -13,6 +13,8 @@
 //! POST /expire body: u64 ttl_ms, key     -> 200 | 404, empty
 //! POST /persist body: key                -> 200 | 404, empty
 //! POST /ttl    body: key                 -> 200, body: u64 ttl_ms (0: none) | 404, empty
+//! POST /take   body: u32 count, count × (u32 capacity, u64 refill_us, u32 klen, key)
+//!              -> 200, body: u64 retry_us, u32 refused_by, count × u32 remaining
 //! POST /leaseget body: u32 lease_ms, key  -> 200, body: value | 202, body: u64 token
 //!                                            | 409, body: u32 wait_ms | 404, empty
 //! POST /leaseset body: u64 token, u64 ttl_ms, u32 early_ms, u32 klen, key, value
@@ -84,6 +86,7 @@ impl h1::App for Api {
             "/expire" => Some(Op::Expire),
             "/persist" => Some(Op::Persist),
             "/ttl" => Some(Op::Ttl),
+            "/take" => Some(Op::Take),
             "/batch" => Some(Op::Batch),
             "/ping" => Some(Op::Ping),
             p => return Verdict::Respond(Response::new(404, format!("unknown path {p}"), true)),
@@ -353,6 +356,25 @@ mod tests {
         let (st, body) = call(&mut c, "POST", "/ttl", &AUTH, b"k").await;
         assert_eq!((st, wire::ttl_ms(&body)), (200, Ok(0)));
         assert_eq!(call(&mut c, "POST", "/expire", &AUTH, &[0; 3]).await.0, 400);
+    }
+
+    #[tokio::test]
+    async fn take_path() {
+        let s = server();
+        let mut c = connect(&s).await;
+        let body = wire::encode_take([wire::Bucket {
+            key: b"b",
+            capacity: 1,
+            refill_us: 60_000_000,
+        }]);
+        // Refused or not, it is an answer.
+        for allowed in [true, false] {
+            let (st, body) = call(&mut c, "POST", "/take", &AUTH, &body).await;
+            assert_eq!(st, 200);
+            let r = wire::take_reply(&body, 1).unwrap();
+            assert_eq!((r.retry_us == 0, r.remaining), (allowed, vec![0]));
+        }
+        assert_eq!(call(&mut c, "POST", "/take", &AUTH, &[0; 3]).await.0, 400);
     }
 
     #[tokio::test]

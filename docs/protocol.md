@@ -49,6 +49,7 @@ waits for `a`'s answer before it sends `b`.
 | 13 | EXPIRE | `u64 ttl_ms, key` | `Ok`, empty \| `NotFound`, empty |
 | 14 | PERSIST | `key` | `Ok`, empty \| `NotFound`, empty |
 | 15 | TTL | `key` | `Ok, u64 ttl_ms` (0: no expiry) \| `NotFound`, empty |
+| 16 | TAKE | `u32 count, count × (u32 capacity, u64 refill_us, u32 klen, key)` | `Ok, u64 retry_us, u32 refused_by, count × u32 remaining` \| `TooLarge` |
 
 An unknown op byte is `UnknownOp`, and the connection stays open.
 
@@ -212,6 +213,41 @@ Clients re-send a `TTL` that may have reached a server whose connection was then
 do a `GET`, but not an `EXPIRE` or a `PERSIST`. A server that predates them answers them
 `UnknownOp`.
 
+### Rate limits
+
+`TAKE` takes one token from each of `count` token buckets, 1 to 16, or from none of them if any is
+empty. Each bucket is its key, its `capacity` in tokens and the microseconds it takes to get one
+back:
+
+- `retry_us` is 0 if the tokens were taken. Otherwise it is how long until every bucket has one, and
+  `refused_by` the place, from 0, of the bucket that takes longest (the first of equals). `refused_by`
+  is 0 when nothing was refused.
+- `remaining` is the whole tokens each bucket has left, in the order asked, after the take if there
+  was one.
+
+Both are status `Ok`: a refusal is an answer. `BadRequest` is for a count out of range, a capacity or
+a refill of 0, a bucket that would take more than some 17 years to fill, a key named
+twice, and a key that holds something other than a bucket, which is left as it was.
+
+The algorithm is GCRA, which needs one number: when the bucket will be full. That is the entry's
+deadline, so a bucket is an entry of a few bytes that expires when it is full, and one that is
+missing is full. The capacity and the refill are not kept: each call goes by those it brings. Its
+value is private to the server (a MessagePack extension of type 1, with what the deadline's
+milliseconds leave out).
+
+The look and the take are one step for all the buckets, across shards too: of clients racing for a
+last token exactly one gets it. A take is a write of its keys, so it cancels a lease on them. A
+refused one changes nothing, but counts towards keeping the buckets cached as a `GET` hit does.
+Neither counts as a hit or a miss. `DEL` makes a bucket full, `TTL` says how long until it is, and
+`PERSIST` and `EXPIRE` set how full it is, which is seldom of use. Eviction makes a bucket full.
+
+All of a `TAKE`'s keys are asked of the server it is sent to. With several servers a client has to
+choose one for all of them; the shipped clients send a single bucket to its key's server, and several
+to the server of a route the caller names, refusing to send them without one.
+
+`TAKE` is not allowed in a batch. Clients do not re-send one that may have reached a server whose
+connection was then lost. A server that predates it answers it `UnknownOp`.
+
 `AUTH` sent by a connection that is already authenticated is a no-op that answers `Ok`. `PING`'s
 body is ignored rather than validated, so a later client can attach something to it.
 
@@ -220,7 +256,7 @@ body is ignored rather than validated, so a later client can attach something to
 | status | name | meaning |
 |---|---|---|
 | 0 | Ok | the op's answer; the body is what the op returns |
-| 1 | BadRequest | the body did not parse |
+| 1 | BadRequest | the body did not parse, or is a `TAKE` that cannot be served |
 | 2 | UnknownOp | no such op byte (or not one a batch allows) |
 | 3 | TooLarge | the entry does not fit, or its value would take the response (or a batch's reply) past the limit |
 | 4 | Unauthorized | wrong or missing token |
@@ -240,7 +276,7 @@ as a failure. `Lease` and
 
 A `BATCH` body is a count followed by that many nested frames, each one a complete request in
 the same `u8 op, u32 len, body` shape. Only GET, SET, SETEX, SETXF, ADD, DEL, GETDEL, LEASEGET,
-LEASESET, EXPIRE, PERSIST and TTL are allowed as items — a nested AUTH, PING or BATCH is answered
+LEASESET, EXPIRE, PERSIST and TTL are allowed as items — a nested AUTH, PING, BATCH or TAKE is answered
 `UnknownOp` for that item alone.
 
 The response is a `count`, then one nested response frame per item, in the order the items were
@@ -331,6 +367,8 @@ POST /add    body: u64 ttl_ms, u32 early_ms, u32 klen, key, value
 POST /expire body: u64 ttl_ms, key      -> 200, empty | 404, empty
 POST /persist body: key                 -> 200, empty | 404, empty
 POST /ttl    body: key                  -> 200, body: u64 ttl_ms (0: no expiry) | 404, empty
+POST /take   body: u32 count, count × (u32 capacity, u64 refill_us, u32 klen, key)
+                                        -> 200, body: u64 retry_us, u32 refused_by, count × u32 remaining
 POST /batch  body: items                -> 200, body: replies
 POST /ping                              -> 200, empty
 GET  /health                            -> 200, no body; never needs a token
@@ -427,7 +465,7 @@ first, of tab-separated columns, after two lines starting with `#`.
 ```
 
 - Every request that names a key counts, whatever its op and answer, and so does each item of a
-  BATCH.
+  BATCH and each bucket of a TAKE.
 - It is an estimate from a sample: about one receive in 128, for each of which one of its
   requests, picked at random, stands for all. Shares and rates are what a key was counted for at
   least. How far to trust a line is in `samples`: its error is about 1 / sqrt(samples), more when
@@ -506,7 +544,7 @@ its own fixture. Regenerate it with `UPDATE_RING_FIXTURE=1 cargo test -p oxicach
    individual frames.
 7. Refuse to send more than `MAX_ITEMS` items or a body over `MAX_FRAME`, so the server never has
    to.
-8. Never re-send a `LEASEGET`, an `ADD` or a `GETDEL` that may have reached a server whose connection was
-   then lost (see Leases and Add).
+8. Never re-send a `LEASEGET`, an `ADD`, a `GETDEL` or a `TAKE` that may have reached a server whose
+   connection was then lost (see Leases, Add and Rate limits).
 9. Send a TTL as whole milliseconds rounded up, at least 1 for any TTL the caller gave — even
    0 — because on the wire 0 means the entry never expires. The shipped clients do.

@@ -26,6 +26,9 @@
  *   PERSIST(14) key               -> Ok | NotFound (its TTL taken off)
  *   TTL(15)  key                  -> Ok u64 ttl_ms | NotFound (the time it has
  *            left, 0 for no expiry)
+ *   TAKE(16) u32 count, count × (u32 capacity, u64 refill_us, u32 klen, key)
+ *            -> Ok u64 retry_us, u32 refused_by, count × u32 remaining (a token
+ *            from each rate limit bucket, or from none; retry_us 0 if taken)
  */
 
 export const HEADER_LEN = 5;
@@ -33,6 +36,8 @@ export const HEADER_LEN = 5;
 export const MAX_FRAME = 64 << 20;
 /** Most items in one batch. */
 export const MAX_ITEMS = 1 << 16;
+/** Most buckets one take is from. */
+export const MAX_BUCKETS = 16;
 
 export enum Op {
   Get = 1,
@@ -60,6 +65,8 @@ export enum Op {
   Persist = 14,
   /** The time a cached key has left. */
   Ttl = 15,
+  /** Take a token from each of some rate limit buckets, or from none. */
+  Take = 16,
 }
 
 export enum Status {
@@ -350,6 +357,84 @@ function checkU64(body: Uint8Array, what: string): void {
 export function decodeTtlMs(body: Uint8Array): number {
   checkU64(body, "ttl");
   return loadU32(body, 0) + loadU32(body, U32) * 0x1_0000_0000;
+}
+
+/** A rate limit bucket as a TAKE names it. */
+export interface TakeBucket {
+  readonly key: Bin;
+  readonly capacity: number;
+  readonly refillEveryMs: number;
+}
+
+/**
+ * `TAKE u32 count, count × (u32 capacity, u64 refill_us, u32 klen, key)`.
+ * Throws RangeError for what the server would refuse: other than 1 to
+ * {@link MAX_BUCKETS} buckets, a capacity that is not a whole number above
+ * 0, or a refill that is not a time above 0. A refill is sent to the nearest
+ * microsecond, and at least one.
+ */
+export function encodeTakeFrame(buckets: readonly TakeBucket[]): Uint8Array {
+  if (buckets.length < 1 || buckets.length > MAX_BUCKETS) {
+    throw new RangeError(
+      `a take is from 1 to ${MAX_BUCKETS} buckets, got ${buckets.length}`,
+    );
+  }
+  const keys = buckets.map((b) => toBytes(b.key));
+  const fixed = U32 + U64 + U32;
+  const len = keys.reduce((n, k) => n + fixed + k.length, U32);
+  checkBody(len);
+  const f = new Uint8Array(HEADER_LEN + len);
+  f[0] = Op.Take;
+  storeU32(f, 1, len);
+  storeU32(f, HEADER_LEN, buckets.length);
+  let pos = HEADER_LEN + U32;
+  for (const [i, { capacity, refillEveryMs }] of buckets.entries()) {
+    if (
+      !(Number.isInteger(capacity) && capacity > 0 && capacity <= 0xffff_ffff)
+    ) {
+      throw new RangeError(
+        `capacity must be a whole number of tokens above 0, got ${capacity}`,
+      );
+    }
+    const us = Math.max(1, Math.round(refillEveryMs * 1000));
+    if (!(refillEveryMs > 0 && us <= Number.MAX_SAFE_INTEGER)) {
+      throw new RangeError(
+        `refillEveryMs must be a number of milliseconds above 0, got ${refillEveryMs}`,
+      );
+    }
+    // biome-ignore lint/style/noNonNullAssertion: one key per bucket
+    const key = keys[i]!;
+    storeU32(f, pos, capacity);
+    storeU64(f, pos + U32, us);
+    storeU32(f, pos + U32 + U64, key.length);
+    f.set(key, pos + fixed);
+    pos += fixed + key.length;
+  }
+  return f;
+}
+
+/** A TAKE's answer. */
+export interface TakeReply {
+  /** Microseconds until every bucket has a token, 0 if one was taken from each. */
+  readonly retryUs: number;
+  /** The place of the bucket that takes longest to have one, if refused. */
+  readonly refusedBy: number;
+  /** The whole tokens each bucket has left. */
+  readonly remaining: readonly number[];
+}
+
+/** The answer to a TAKE of `n` buckets. */
+export function decodeTake(body: Uint8Array, n: number): TakeReply {
+  const r = new Reader(body);
+  // Exact: no bucket takes longer than 17 years to fill, under 2^50 us.
+  const retryUs = r.u32() + r.u32() * 0x1_0000_0000;
+  const refusedBy = r.u32();
+  const remaining = Array.from({ length: n }, () => r.u32());
+  r.finish();
+  if (refusedBy >= n) {
+    throw new DecodeError(`refused by bucket ${refusedBy} of ${n}`);
+  }
+  return { retryUs, refusedBy, remaining };
 }
 
 /**
