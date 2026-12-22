@@ -771,6 +771,144 @@ async fn a_silent_server_is_never_dropped_and_its_calls_wait() {
     assert_eq!(c.live_addrs(), addrs, "a silent server stays in the ring");
 }
 
+/// Read one request, `None` once the client has gone.
+async fn read_request(socket: &mut tokio::net::TcpStream) -> Option<u8> {
+    use tokio::io::AsyncReadExt;
+    let mut header = [0u8; oxicache_wire::HEADER_LEN];
+    socket.read_exact(&mut header).await.ok()?;
+    let (op, len) = oxicache_wire::decode_header(&header);
+    let mut body = vec![0u8; len];
+    socket.read_exact(&mut body).await.ok()?;
+    Some(op)
+}
+
+/// Answer with an empty body: a miss to a GET, `Ok` to anything else.
+async fn answer(socket: &mut tokio::net::TcpStream, op: u8) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let status = match op == oxicache_wire::Op::Get as u8 {
+        true => Status::NotFound,
+        false => Status::Ok,
+    };
+    let header = oxicache_wire::encode_header(status as u8, 0);
+    socket.write_all(&header).await
+}
+
+/// Calls given less time than a reconnect takes still get one: the attempt
+/// outlives the call that started it, and the calls meanwhile share it
+/// instead of each opening a connection of its own.
+#[tokio::test]
+async fn a_reconnect_outlives_the_call_that_started_it() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let count = accepted.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let first = count.fetch_add(1, SeqCst) == 0;
+            tokio::spawn(async move {
+                while let Some(op) = read_request(&mut socket).await {
+                    if op == oxicache_wire::Op::Auth as u8 && !first {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                    }
+                    // The first connection is lost at its first GET.
+                    if op == oxicache_wire::Op::Get as u8 && first {
+                        return;
+                    }
+                    if answer(&mut socket, op).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    let c = direct(addr).await;
+    let mut cut_short = 0;
+    let answered = loop {
+        let get = c.get::<u8>("k");
+        match tokio::time::timeout(Duration::from_millis(50), get).await {
+            Ok(got) => break got,
+            Err(_) => cut_short += 1,
+        }
+        assert!(cut_short < 100, "never reconnected");
+    };
+    assert_eq!(answered.unwrap(), None);
+    assert!(cut_short > 0, "the reconnect took less than a call has");
+    assert_eq!(accepted.load(SeqCst), 2, "one reconnect");
+}
+
+/// A host that drops what is sent to it (here a listener whose backlog is
+/// full) is a failed connect after 5 s, and leaves the ring though every
+/// call that waited for it had given up by then.
+#[tokio::test]
+async fn an_unreachable_host_is_dropped_by_calls_that_time_out() {
+    let good = serve();
+    let gone = serve().stop().await;
+    let addrs = vec![good.addr(), gone];
+    // Down at connect, so this cluster gets going without it.
+    let c = cluster(&addrs, Duration::from_millis(100)).await;
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_reuseaddr(true).unwrap();
+    socket.bind(gone).unwrap();
+    let _listener = socket.listen(1).unwrap();
+    let mut backlog = Vec::new();
+    let wait = Duration::from_millis(300);
+    while let Ok(Ok(s)) = tokio::time::timeout(wait, tokio::net::TcpStream::connect(gone)).await {
+        backlog.push(s);
+    }
+    assert_eq!(c.live_addrs(), addrs, "tried again after the retry time");
+
+    let key = key_on(&c, gone);
+    let start = std::time::Instant::now();
+    while tokio::time::timeout(wait, c.get::<u8>(&key)).await.is_err() {
+        assert!(start.elapsed() < Duration::from_secs(20), "never dropped");
+    }
+    assert!(start.elapsed() > Duration::from_secs(4), "dropped too soon");
+}
+
+/// A connection given up on while a request is being written to it (the
+/// server reads no more, and what it answered is no answer) does not take
+/// the calls queued behind that request with it.
+#[tokio::test]
+async fn a_blocked_write_ends_with_its_connection() {
+    use tokio::io::AsyncWriteExt;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (queued, go) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let (mut stuck, _) = listener.accept().await.unwrap();
+        // AUTH and the ping of the connect.
+        for _ in 0..2 {
+            let op = read_request(&mut stuck).await.unwrap();
+            answer(&mut stuck, op).await.unwrap();
+        }
+        go.await.unwrap();
+        let oversized = oxicache_wire::encode_header(Status::Ok as u8, 80 << 20);
+        stuck.write_all(&oversized).await.unwrap();
+        let (mut next, _) = listener.accept().await.unwrap();
+        while let Some(op) = read_request(&mut next).await {
+            answer(&mut next, op).await.unwrap();
+        }
+    });
+    let c = direct(addr).await;
+    let set = c.set("big", "x".repeat(40 << 20));
+    let get = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        c.get::<u8>("k").await
+    };
+    let release = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        queued.send(()).unwrap();
+    };
+    let all = async { tokio::join!(set, get, release) };
+    let (set, get, ()) = tokio::time::timeout(Duration::from_secs(10), all)
+        .await
+        .expect("a call queued behind the blocked write hangs");
+    assert!(set.is_err());
+    assert_eq!(get.unwrap(), None, "never sent, so sent again");
+}
+
 /// A server that answers AUTH and PING but closes each connection once it
 /// has read two SETs, unanswered: the loss of one connection with two
 /// writes on it. The task lives until the test ends.

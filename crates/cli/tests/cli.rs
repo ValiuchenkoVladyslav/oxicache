@@ -464,3 +464,80 @@ async fn bench_refuses_zero_sizes() {
         assert!(text(&out).1.contains(flag), "{flag}: {}", text(&out).1);
     }
 }
+
+/// One item's error does not hide the others' answers, which a `getdel` has
+/// taken out of the cache.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_item_leaves_the_others_their_answers() {
+    let cache = Arc::new(Cache::new(
+        NonZeroUsize::new(256 << 20).unwrap(),
+        NonZeroUsize::new(1).unwrap(),
+    ));
+    let server = Server::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        cache,
+        Options::new(b"t".to_vec()),
+    )
+    .unwrap()
+    .start();
+    let addr = server.local_addr().to_string();
+    let env = [("OXICACHE_TOKEN", "t")];
+    let c = oxicache_client::Cluster::connect([("a", addr.clone())], "t")
+        .await
+        .unwrap();
+    // Two that do not fit one response.
+    for k in ["a", "b"] {
+        c.set(k, "x".repeat(40 << 20)).await.unwrap();
+    }
+    c.set("small", 1u8).await.unwrap();
+    let out = cli(&["--addr", &addr, "getdel", "small", "a", "b"], &env).await;
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stdout.starts_with("small: 1\na: xxx"), "{}", &stdout[..20]);
+    assert!(stderr.starts_with("Error: b: "), "{stderr}");
+    assert!(stderr.ends_with("Error: 1 of 3 keys failed\n"), "{stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_value_the_server_refuses_is_named() {
+    let cache = Arc::new(Cache::new(
+        NonZeroUsize::new(64 << 10).unwrap(),
+        NonZeroUsize::new(1).unwrap(),
+    ));
+    let server = Server::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        cache,
+        Options::new(b"t".to_vec()),
+    )
+    .unwrap()
+    .start();
+    let addr = server.local_addr().to_string();
+    let big = "x".repeat(100 << 10);
+    let args = ["--addr", &addr, "set", "small", "1", "big", &big];
+    let out = cli(&args, &[("OXICACHE_TOKEN", "t")]).await;
+    let (stdout, stderr) = text(&out);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stdout, "OK (1 entries)\n");
+    assert!(stderr.starts_with("Error: big: "), "{stderr}");
+}
+
+/// `oxicache-cli get .. | head -1` is no crash.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reader_that_hangs_up_is_not_an_error() {
+    let server = start(b"t").await;
+    let addr = server.local_addr().to_string();
+    let out = tokio::task::spawn_blocking(move || {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        Command::new(env!("CARGO_BIN_EXE_oxicache-cli"))
+            .args(["--addr", &addr, "--token", "t", "get", "zz"])
+            .stdout(writer)
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert!(out.status.success(), "{:?}", out.status);
+    assert_eq!(text(&out).1, "");
+}
