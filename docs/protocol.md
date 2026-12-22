@@ -488,6 +488,10 @@ resolves a host name on every (re)connect. Servers that come from DNS are named 
 record by its target and port, an address record by the address and the configured port. The `canon` rows
 of the fixture below list what the rules make of a set of names, refusals (`-`) included.
 
+The port in the name is always the server's **TCP** port (`--tcp-addr`), also in a client that
+connects to the HTTP listener. The name says which server it is, not where to connect: a client
+that named servers by their HTTP port would compute another ring over the same servers.
+
 `testdata/ring.tsv` pins both implementations to the same answers; a third client can use it as
 its own fixture. Regenerate it with `UPDATE_RING_FIXTURE=1 cargo test -p oxicache-client`.
 

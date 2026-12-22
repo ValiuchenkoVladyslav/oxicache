@@ -9,7 +9,8 @@
  *   npm; the `murmur3` crate in Rust), which spreads near-identical server
  *   names over the whole word;
  * - each server puts {@link POINTS} points on the ring, at `hash("<name>#<i>")`
- *   for `i` in `0..POINTS`, where the name is the server's `host:port` in
+ *   for `i` in `0..POINTS`, where the name is the server's `host:port`
+ *   (its TCP port, whichever listener a client connects to) in
  *   {@link canonicalName canonical} form, so that two spellings of one
  *   address (`[2001:DB8:0:0::1]:4433`, `[2001:db8::1]:4433`) are one server;
  * - points are sorted by hash, and of two points with the same hash only the

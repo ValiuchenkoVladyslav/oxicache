@@ -444,7 +444,8 @@ async fn watch(inner: Weak<Inner>, wake: Arc<Notify>, mut dns: Dns, dial: Dial, 
 /// IDs) are refused. A host name is looked up again on every reconnect, so
 /// a server that moves to a new address is followed; it is never resolved
 /// to name it, so the ring does not move with DNS. A [`SocketAddr`] is
-/// taken too.
+/// taken too. TypeScript clients that connect over HTTP have to name the
+/// servers by these TCP ports as well, not by their HTTP ports.
 ///
 /// ```ignore
 /// let c = Cluster::connect(["10.0.0.1:4433", "cache-b:4433"], "s3cret").await?;

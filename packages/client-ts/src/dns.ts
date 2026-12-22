@@ -20,6 +20,8 @@ export type DnsName =
        * address keeps its keys (on Kubernetes, a StatefulSet's pods behind a
        * headless Service). Priorities and weights are ignored: every client
        * has to put the same servers on its ring, each for an equal share.
+       * For clients over HTTP too, name the records of the TCP port, and give
+       * the HTTP port in `open`.
        */
       readonly srv: string;
       readonly host?: never;
@@ -33,7 +35,8 @@ export type DnsName =
        * another server, with other keys: for a single server or a quick setup.
        */
       readonly host: string;
-      /** The port of every server. */
+      /** The TCP port of every server, for clients over HTTP too: it is part
+       * of the servers' names. */
       readonly port: number;
       readonly srv?: never;
     };

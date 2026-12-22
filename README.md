@@ -278,7 +278,7 @@ import { tcp } from "@oxicache/client/transport/tcp";
 
 const ring = await cluster({
   servers: ["10.0.0.1:4433", "10.0.0.2:4433", "10.0.0.3:4433"],   // as the Rust client takes them
-  open: (host, port) => tcp({ host, port, token: "s3cret" }),       // or http, for HTTP listeners
+  open: (host, port) => tcp({ host, port, token: "s3cret" }),       // over HTTP: see below
 });
 const c = await Client.connect(ring);                 // the cluster is itself a Transport
 await c.set("user:7", user);
@@ -293,6 +293,24 @@ as `127.1` or `010.0.0.1`, are refused. A host name such as `cache-a:4433` is fi
 resolved to name the server (the ring would move with DNS): the Rust client looks it up again on
 every reconnect. Naming one server `cache-a:4433` in one client and `10.0.0.1:4433` in another
 still gives two rings.
+
+### TCP and HTTP clients of one cluster
+
+**A server's name has its TCP port, in every client.** The TCP and HTTP listeners have different
+ports, so a client that named servers by their HTTP port would build another ring: its deletes
+would miss what TCP clients wrote, and leases would not hold between them. A client that connects
+over HTTP lists the servers as the TCP clients do, and only `open` knows the HTTP port:
+
+```ts
+const ring = await cluster({
+  servers: ["cache-0:4433", "cache-1:4433"],          // the TCP ports, as in every other client
+  open: (host) => http({ host, port: 4434, token: "s3cret" }),   // --http-addr's port
+});
+```
+
+With `discover`, look up the SRV records of the TCP port. An edge runtime has no DNS to ask: list
+the records' targets and ports there, spelled as the records have them. If servers share a host,
+`open` gets the TCP port as its second argument to tell them apart by.
 
 ### Servers from DNS
 

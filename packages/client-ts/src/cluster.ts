@@ -83,6 +83,10 @@ export type ClusterServers =
        * canonical form (`canonicalName`), so `[2001:DB8:0:0::1]:4433` and
        * `[2001:db8::1]:4433` are one server; a name the rules refuse
        * (`127.1:4433`, an unbracketed IPv6 address) throws a `RangeError`.
+       *
+       * The port is the server's TCP port even if `open` connects over HTTP:
+       * named by their HTTP ports, the same servers make another ring than
+       * the one TCP clients use.
        */
       readonly servers: readonly string[];
       readonly discover?: never;
@@ -112,12 +116,14 @@ export type ClusterServers =
 export type ClusterOptions = ClusterServers & {
   /**
    * Open the connection to a server, given its host (IPv6 without brackets)
-   * and port: `(host, port) => tcp({ host, port, token })`, or `http` for a
-   * server's HTTP listener. Called again on retry if the last attempt never
-   * connected, and when the transport it gave has died for good
-   * (`Transport.isDead`: a refused token, a server that stopped speaking the
-   * protocol), which is closed and replaced on the next call that comes to
-   * this server.
+   * and port: `(host, port) => tcp({ host, port, token })`. The port is the
+   * one in the server's name, its TCP port, so for the HTTP listener give
+   * that one's instead: `(host) => http({ host, port: 4434, token })`.
+   *
+   * Called again on retry if the last attempt never connected, and when the
+   * transport it gave has died for good (`Transport.isDead`: a refused token,
+   * a server that stopped speaking the protocol), which is closed and replaced
+   * on the next call that comes to this server.
    */
   readonly open: OpenServer;
   /** How a server that cannot be reached is treated; `null` never drops one. */

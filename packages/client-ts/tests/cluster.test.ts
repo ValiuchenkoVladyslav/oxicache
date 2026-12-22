@@ -870,6 +870,54 @@ describe("over the http transport", () => {
     c.close();
   });
 
+  test("shares a ring with TCP clients when servers go by their TCP ports", async () => {
+    const names = servers.map((s) => `127.0.0.1:${s.port}`);
+    const [overTcp, overHttp] = await Promise.all([
+      cluster({
+        servers: names,
+        open: (host, port) => tcp({ host, port, token: "any" }),
+      }),
+      cluster({
+        servers: names,
+        // Both servers are on one host here, so the TCP port tells which.
+        open: (host, port) =>
+          http({
+            host,
+            port: must(servers.find((s) => s.port === port)).httpPort,
+            token: "any",
+          }),
+      }),
+    ]);
+    const [a, b] = await Promise.all([
+      Client.connect(overTcp),
+      Client.connect(overHttp),
+    ]);
+    const keys = Array.from({ length: 40 }, (_, i) => `mixed:${i}`);
+    expect(new Set(keys.map((k) => overTcp.nodeFor(k))).size).toBe(2);
+    expect(keys.map((k) => overHttp.nodeFor(k))).toEqual(
+      keys.map((k) => overTcp.nodeFor(k)),
+    );
+    await Promise.all(keys.map((k, i) => a.set(k, i)));
+    expect(await b.batch(keys.map((k) => op.get<number>(k)))).toEqual(
+      keys.map((_, i) => i),
+    );
+    // A delete by one is seen by the other, and so is a lease.
+    expect(await b.batch(keys.map((k) => op.del(k)))).toEqual(
+      keys.map(() => true),
+    );
+    expect(await a.batch(keys.map((k) => op.get(k)))).toEqual(
+      keys.map(() => null),
+    );
+    const leases = (c: Client) =>
+      Promise.all(keys.map((k) => c.get(k, { lease: 10_000 })));
+    expect((await leases(a)).map((l) => l.kind)).toEqual(keys.map(() => "won"));
+    expect((await leases(b)).map((l) => l.kind)).toEqual(
+      keys.map(() => "wait"),
+    );
+    a.close();
+    b.close();
+  });
+
   test("a server that is not listening is down, however lazy its transport", async () => {
     // `http` builds its transport without any I/O, so only the round trip
     // the cluster makes as it opens can tell that nobody is there.
