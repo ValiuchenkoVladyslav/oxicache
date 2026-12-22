@@ -415,4 +415,5 @@ ThreadSanitizer does not model standalone fences, which the epoch collector (`cr
 and the entry refcount are built on, so it reports frees after an epoch or refcount handoff (and the
 reuse of their slab chunks) as races; Miri checks those against the memory model instead. A test
 binary that reports any race exits non-zero, and the CLI tests fail on the reports in the binary's
-output. Under either sanitizer, tests with short real-time TTLs can fail from the slowdown.
+output. Under either sanitizer, tests with short real-time TTLs can fail from the slowdown, and
+`snapshot_memory` fails because it measures the process's memory, the sanitizer's included.
