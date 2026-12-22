@@ -1,4 +1,4 @@
-# oxicache
+# oxicache — high performance cache for distributed systems
 
 An in-memory cache server in Rust, with clients for Rust and TypeScript.
 
