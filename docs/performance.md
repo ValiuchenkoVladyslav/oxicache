@@ -4685,3 +4685,190 @@ which calls `serve`, the loop is as it was, and the cost is about 22 instruction
 - More than one worker under load: the runs above pin the server to one CPU. Workers share the
   summary's mutex, for one receive in 128 each.
 - HTTP requests pay the countdown twice or more (per receive and per request); not timed.
+
+## Round 51: memory misses left in reads and writes (2026-12-22)
+
+Profiles of the server on one CPU showed much of the time outside the kernel going to memory
+misses taken one at a time. Three groups of those now overlap. Every step is a prefetch: no
+answer, eviction decision or wire byte changes.
+
+| change | why |
+|---|---|
+| **The rest of a value is prefetched before it is copied.** `prefetch_entries` returns the entry whose tag matched; a third pass of `Cache::prefetch` fetches its lines past the first three, by the length in its header. A batch does so 4 entries ahead of the copy (`VALUES_AHEAD`) | Round 21 dropped a length-based stage as a leftover, measured at 100 B. Round 40 then raised the copy limit to 1.5 KiB, so 256 B-1.5 KiB values were read line by line in `memmove`: 23 % of the samples on 256 B GETs |
+| **A run of writes prefetches the queue slots it will empty** (`warm_run`, `Shard::warm_slots`), for all shards before the first write, under `try_lock`; and the rest of the replaced entries, whose chunks are reused next | Round 34 dropped this for a single SET, where nothing overlaps with it. In a run of 16 the misses overlap |
+| **After a write that evicted, the next victim's index bucket and chunk are prefetched**, a write ahead (`warm_evictions`) | Round 17 prefetched the tails' headers only |
+
+### Through the server
+
+Server on CPU 0, `oxicache-cli bench` on CPUs 1-3, 3-4 s runs, builds alternating, base `ea55bbe`.
+Busy CPU of the server's cores per request from `/proc/stat`, median (min-max), and the process's
+user time alone. This VM moves the busy numbers by ±20 % between runs; user time is steadier.
+
+| workload | runs | busy µs/req before | after | | user µs/req before | after | |
+|---|---|---|---|---|---|---|---|
+| GETs 256 B, 64 x 16 | 7 | 0.564 (0.508-0.593) | 0.499 (0.440-0.550) | −12 % | 0.201 | 0.111 | −45 % |
+| GETs 1000 B, 64 x 16 | 10 | 0.638 (0.527-0.826) | 0.569 (0.492-0.713) | −11 % | 0.251 | 0.194 | −23 % |
+| GETs 100 B, 64 x 16 | 8 | 0.383 (0.335-0.461) | 0.379 (0.322-0.526) | level | 0.098 | 0.100 | level |
+| GETs 256 B, 256 x 1 | 10 | 3.80 (3.15-4.88) | 3.81 (2.90-5.11) | level | 0.397 | 0.269 | −32 % |
+| batches of 16 GETs, 256 B | 8 | 3.40 (3.09-4.01) | 2.87 (2.65-3.61) | −15 % | 1.68 | 1.40 | −17 % |
+| batches of 2048 GETs, 1000 B | 8 | 1035 (892-1240) | 1015 (834-1273) | level | 536 | 520 | level |
+| batches of 2048 GETs, 100 B | 8 | 189 (155-240) | 188 (159-238) | level | 146 | 146 | level |
+| 30 % SETs, 64 x 16 | 8 | 0.564 (0.494-0.653) | 0.538 (0.417-0.606) | −5 % | 0.271 | 0.201 | −26 % |
+| batches of 16 overwrites, 2M keys | 7 | 8.63 (7.76-9.98) | 6.55 (5.42-7.54) | −24 % | 6.42 | 4.54 | −29 % |
+| pipelined overwrites, 64 x 16 | 7 | 0.757 (0.667-0.955) | 0.737 (0.580-0.846) | −3 % | 0.481 | 0.388 | −19 % |
+| batches of 16 evicting SETs, 512 MiB | 7 | 11.7 (9.7-12.8) | 7.50 (7.13-9.15) | −36 % | 9.00 | 5.70 | −37 % |
+| 50 % SETs, evicting, 64 x 16 | 7 | 0.688 (0.587-0.842) | 0.661 (0.537-0.695) | −4 % | 0.395 | 0.315 | −20 % |
+| the same in batches of 16, 20 s TTL | 8 | 7.15 (6.54-7.74) | 5.68 (4.83-6.56) | −21 % | 5.33 | 3.85 | −28 % |
+| evicting SETs, 256 x 1 | 20 | 4.86 (3.60-5.85) | 5.01 (3.68-5.84) | +3 %, in the spread | 0.807 | 0.703 | −13 % |
+| GETs 16 KiB, 32 x 4 | 8 | 5.26 (4.47-5.98) | 5.43 (4.39-5.76) | level | 0.266 | 0.282 | +6 %, in the spread |
+| two workers: GETs 256 B, 64 x 16 | 8 | 0.706 (0.611-0.797) | 0.642 (0.487-0.740) | −9 % | 0.206 | 0.172 | −17 % |
+| two workers: evicting batches | 8 | 16.0 (14.5-18.0) | 14.0 (10.9-17.4) | −12 % | 11.2 | 9.74 | −13 % |
+| two workers: overwriting batches | 8 | 11.9 (10.4-13.3) | 8.57 (7.01-11.7) | −28 % | 8.29 | 5.98 | −28 % |
+
+The one-worker GET rows but the 16 KiB one are the first change alone, the one-worker overwrites
+the first two, the rest all three. The 1000 B (64 x 16) and 256 x 1 GET rows were taken before
+the prefetch was trimmed to the lines an entry touches. Peak RSS is level. The evicting 256 x 1
+row read −13 % and +8 % busy in two shorter comparisons: unpipelined, the kernel is most of the
+request, and no gain in the total shows.
+
+Latency, open loop at a fixed rate (32 connections, bursts of 16, 12 alternating runs), medians:
+
+| load | p50 | p90 | p99 | p99.9 |
+|---|---|---|---|---|
+| 256 B GETs, 768k/s | 145 → 137 µs | 202 → 191 | 370 → 288 | 1,691 → 1,704 |
+| 50 % SETs, evicting, 512k/s | 114 → 110 µs | 174 → 168 | 446 → 450 | 2,252 → 2,562 |
+
+p99 and p99.9 vary several-fold between runs on either build (p99.9: 0.4-18 ms), so these say
+only that nothing large got worse.
+
+### The engine
+
+`bench/ab/engine.sh`, 8 MiB, 11 runs: evicting writes +6 % instructions (2,802 → 2,974) and
+177 / 191 → 149 / 153 ns (min / median); with a TTL of 1 h +6 % and 193 / 205 → 156 / 162;
+overwrites of resident keys +0.4 % and GETs +0.1 %, times level. Evictions agree within 0.01 %.
+
+In process, 100 B values, ns per write (median of each run's best): runs of 16 overwriting 3M
+keys 212 → 117 (one shard), 224 → 144 (eight); runs of 16 evicting in 256 MiB 310 → 181; single
+evicting writes 479 → 402.
+
+`bench/ab/matrix.sh` at 1.5M requests a cell: B − A miss ratio mean −0.00009 over 324 cells, 22
+lower and 14 higher by more than 0.0005; replay 148.3 → 131.2 s (−11.5 %, every trace faster).
+Through the server the evicting 50 % mix read 46.1 → 44.3 % hits, and about as much less in
+earlier comparisons. The matrix shows the policy unchanged; the timed preload, in which a faster
+build writes more, is the likely reason, but that was not checked.
+
+### Tried and dropped
+
+| tried | result |
+|---|---|
+| finding the values with a second bucket match after the entry pass | user time on 100 B GETs +18 %; the entry pass returns the match instead |
+| prefetching every value of a batch in `get_many` | 2048 x 1000 B: +81 % in process, +10 % through the server (2 MiB L2) |
+| batches fetching 8 or 16 entries ahead instead of 4 | no clear difference up to 100 items; at 2048, +6..+14 % (1000 B) and +16 % (100 B) user time against the base |
+| always fetching the last byte's line too | 2048 x 100 B: +21 % user time in one comparison; only lines the entry touches are fetched now |
+| warming queue slots inside each shard's own hold | 8 shards, 3M keys: −12 % against −36 % for all shards up front |
+| warming the tails after every write of a run, evicting or not | overwrites +20 % in process |
+| fetching the buckets of both the first and the second entry at a tail | +14 % instructions instead of +6 %, and evicting runs 5-16 % slower |
+
+### What is not covered
+
+- HTTP: profiled only. Unpipelined it is mostly kernel; `Table::find`'s misses are 4 %, since
+  `Session::warm` does nothing for HTTP. Finding the key there means parsing the head twice.
+- Registered files would save `fget`, 1.25 % at 256 x 1: below what this VM can measure.
+- More than two workers, other CPUs, and aarch64, where `prefetch_addr` does nothing and the
+  passes are only overhead.
+
+## Round 52: the memory of connections, and three ways to fit more entries that were not kept (2026-12-22)
+
+Where the server's memory goes besides entries, and what could go without costing CPU. Base
+`ea55bbe`, this VM (4 vCPUs). Three changes to the server were kept, one commit each; three to
+the slab and the shard's accounting were measured and are not in.
+
+Resident memory is `/proc`'s, the clients in another process. CPU is the server's own time
+(`schedstat`), the server on CPU 0 and `oxicache-cli bench` on CPUs 1-3: both builds' servers are
+up at once and loaded in turn for 1 s at a time, the order swapping, and the ratio is taken
+within each pair. That cancels most of this VM's drift: single runs of one build differ by 20 %,
+medians of 50-100 pairs repeat within about 1 %. Intervals are 95 % (bootstrap of the median).
+
+### Connections
+
+- **Vectored sends from a pool.** Each connection carried a `msghdr`, and a `Vec` of iovecs once
+  it had been sent an answer in several pieces. Both now come from a pool of the worker's (64
+  boxes of 1 KiB) for such a send only.
+- **A trim after closes.** What closed connections held stayed in the allocator unless a later
+  burst of input set a trim off. A close now schedules one, a second later.
+- **TLS through rustls's unbuffered API.** `ServerConnection` copies input through a buffer of
+  which an idle connection keeps 4 KiB. Records are now decrypted in the provided buffer they
+  arrived in; only one that a receive ends in the middle of is copied, and that buffer is freed
+  when it is empty.
+
+Anonymous memory per connection, bytes; the burst is 64 answers of 4 KiB to each connection. Two
+runs of the base and one of the final build, agreeing with two of a build that differs in the slab
+alone, all within 10 B (burst: 25 B):
+
+| | idle before | after | | after a burst, before | after |
+|---|---|---|---|---|---|
+| TCP, 3,000 | 1,593 | 1,389 | −13 % | 2,642 | 1,402 |
+| TCP, 9,000 | 943 | 748 | −21 % | 1,987 | 752 |
+| HTTP, 3,000 | 958-965 | 763 | −20 % | same as idle | same as idle |
+| TLS, 3,000 | 11,985 | 8,812 | −26 % | 15,763 | 8,918 |
+| TLS, 9,000 | 9,865 | 6,134 | −38 % | 12,450 | 6,170 |
+| HTTPS, 3,000 | 11,340 | 8,174 | −28 % | same as idle | same as idle |
+
+The whole server, RSS in MB, 9,000 connections:
+
+| | idle before → after | after the burst | after all closed |
+|---|---|---|---|
+| TCP | 12.4 → 10.7 | 21.6 → 10.7 | 21.7 → 9.3 |
+| TLS | 91.4 → 58.7 | 114.1 → 59.0 | 114.1 → 48.1 |
+
+What closed connections leave is not all given back: up to 1,024 freed chunks of each size stay in
+each thread's tcache (the `tcache_count` the README sets), which `malloc_trim` does not reach. At
+3,000 connections that is everything they freed, and the trim gives nothing back.
+
+An empty server is 3.9 MB, 0.4 MB of it anonymous: nothing was left to gain there.
+
+| server CPU per request, µs | before | after | ratio | pairs |
+|---|---|---|---|---|
+| GETs of 100 B, 64 conns x 16 | 0.436 | 0.435 | −0.4 % (−0.7..+0.3) | 120 |
+| 50 % SETs, evicting, 64 x 16 | 0.561 | 0.571 | +0.7 % (−0.2..+1.4) | 96 |
+| TLS, GETs, 64 x 16 | 0.476 | 0.458 | −0.9 % (−1.9..+0.2) | 96 |
+| TLS, 10 % SETs, 256 x 1 | 5.81 | 5.89 | −0.6 % (−2.0..+0.5) | 96 |
+| TLS, 8 KiB values, 64 x 8 | 5.23 | 5.01 | −3.1 % (−4.1..−2.6) | 96 |
+| 10 % SETs, 2,000 conns x 1 (*) | 5.53 | 5.20 | −2.2 % (−4.3..−0.1) | 64 |
+| 8 KiB values, 64 x 8 (*) | 2.28 | 2.29 | +0.3 % (−1.0..+1.2) | 64 |
+
+(*) Measured with the two slab changes below on top, which are not in; not repeated without them.
+
+### More entries in the same capacity: not kept
+
+- **No bitmap of chunk starts.** The slab keeps a bit per 16 bytes, 0.78 % of what it maps. Every
+  chunk holds its class, so a span can be walked chunk by chunk over its free extents instead.
+  RSS 0.5 MB lower at 64 MiB and up to 3 MB at 256 MiB, instructions per operation level. But
+  over TCP at 16 MiB, Meta `mc-1`'s miss ratio rose from 0.251 to 0.254 (24 runs each, both
+  orders of starting the servers), and why was not found: the budget settles lower, as the
+  process's peaks come out higher. Level at 64 and 128 MiB.
+- **Chunks in steps of 8 bytes** (16 since round 39). For every size: +7.1 % entries of 100 B values
+  at 64 MiB, but an entry's header then crosses a cache line in three chunks of eight, and where
+  16-byte steps gave whole lines the replays took a tenth longer (entries of 56 B: 64 → 56, +9 %;
+  of 248 B: 256 → 248, +13 %; the hit-ratio matrix, all of that size, +10 %). Rounding to 8 only
+  up to 256 B, and never to 8 short of a whole line, kept most of the gain and lost that cost:
+
+  | value | 24 B | 50 B | 100 B | 150 B | 200 B and more |
+  |---|---|---|---|---|---|
+  | entries at 64 MiB | +8.4 % | +5.8 % | +4.1 % | +3.3 % | level |
+  | at 256 MiB | +10.3 % | +5.3 % | +4.1 % | – | level |
+
+  Evicting SETs were level (five sizes, 84 pairs each, −1.3..+0.3 %). But GETs of 100 B values at
+  64 conns x 16 took **+3.4 %** more CPU (+2.7..+3.8, 120 pairs; the server changes alone −0.4 %),
+  and Meta at 16 MiB missed more again (0.251 → 0.259 with the bitmap gone too); level at 64 and
+  128 MiB. It needs the bitmap gone: with 8-byte steps that would be 1.56 % of the slab.
+- **Charging slots what they take.** Each entry is charged a flat 24 bytes for its index and queue
+  slots; with the index 3/4 full they take 19. Letting a shard spend the difference (but never
+  double its index with it) held +7.0 % more entries of 16 B values and +2.2 % of 100 B at 64 MiB,
+  nothing at 50, 200 and 1,000 B: it depends on where the index stands between two doublings. The
+  matrix's miss ratio did not move (+0.00002), evicting writes took 1 % more instructions. Too
+  little for a second notion of a shard's budget.
+
+### Not tried
+
+Six-byte queue slots (about 2 B an entry); emptying the tcaches (glibc has no call for it).
