@@ -87,6 +87,7 @@ pub use shard::{Entry, MAX_KEY, TooLarge, Vacant};
 use shard::{Lapse, Retired, Shard, deadline};
 pub use slab::{Usage as SlabUsage, flush_thread_cache, usage as slab_usage};
 pub use table::EntryRef;
+use table::WARM_LINES;
 
 /// Odd and without a pattern in its bits: 2^64 over the golden ratio.
 const SPREAD: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -725,9 +726,14 @@ impl Cache {
                 ttl |= t.is_some();
                 n += 1;
             }
-            for (shard, e) in run[..n].iter().flatten() {
-                shard.prefetch_entries(e.hash(), &guard);
-            }
+            warm_run(
+                run[..n]
+                    .iter()
+                    .flatten()
+                    .map(|(shard, e)| (*shard, e.hash())),
+                |e| e.prefetch_chunk(WARM_LINES),
+                &guard,
+            );
             for i in 0..n {
                 let Some((shard, _)) = run[i] else {
                     continue;
@@ -827,11 +833,11 @@ impl Cache {
                 run[n] = (Some(shard), hash, k);
                 n += 1;
             }
-            for (shard, hash, _) in &run[..n] {
-                if let Some(shard) = shard {
-                    shard.prefetch_entries(*hash, &guard);
-                }
-            }
+            warm_run(
+                run[..n].iter().filter_map(|r| Some((r.0?, r.1))),
+                Entry::prefetch_rest,
+                &guard,
+            );
             let mut found: [Option<EntryRef<'_>>; WRITE_RUN] = [const { None }; WRITE_RUN];
             for i in 0..n {
                 let Some(shard) = run[i].0 else {
@@ -898,9 +904,11 @@ impl Cache {
                 run[n] = (shard, hash, k);
                 n += 1;
             }
-            for (shard, hash, _) in &run[..n] {
-                shard.prefetch_entries(*hash, &guard);
-            }
+            warm_run(
+                run[..n].iter().map(|r| (r.0, r.1)),
+                Entry::prefetch_rest,
+                &guard,
+            );
             let mut found: [Option<Taken<'_>>; WRITE_RUN] = [const { None }; WRITE_RUN];
             let (mut got, mut stop, mut i) = (0, false, 0);
             while i < n && !stop {
@@ -964,11 +972,11 @@ impl Cache {
                 run[n] = (Some(shard), hash, k);
                 n += 1;
             }
-            for (shard, hash, _) in &run[..n] {
-                if let Some(shard) = shard {
-                    shard.prefetch_entries(*hash, &guard);
-                }
-            }
+            warm_run(
+                run[..n].iter().filter_map(|r| Some((r.0?, r.1))),
+                |_| (),
+                &guard,
+            );
             let mut found = [false; WRITE_RUN];
             for i in 0..n {
                 let Some(shard) = run[i].0 else {
@@ -1367,6 +1375,43 @@ pub fn spawn_crawler(cache: &Arc<Cache>) -> std::thread::JoinHandle<()> {
         .expect("spawn the crawler thread")
 }
 
+/// Warm a run of at most [`WRITE_RUN`] writes, given each one's shard and
+/// hash, whose buckets are prefetched already: the entries they will most
+/// likely replace or remove, with `rest` for their lines past the first few,
+/// and the slots those hold in the queues ([`Shard::warm_slots`]). Done for
+/// all shards before the first write, so the misses of the whole run overlap.
+#[inline]
+fn warm_run<'a>(
+    run: impl Iterator<Item = (&'a Shard, u64)>,
+    rest: impl Fn(&Entry),
+    guard: &'a epoch::Guard,
+) {
+    let mut old = [const { None }; WRITE_RUN];
+    let mut n = 0;
+    for (shard, hash) in run {
+        old[n] = shard.prefetch_entries(hash, guard).map(|e| (shard, e));
+        n += 1;
+    }
+    let old = &mut old[..n];
+    for (_, e) in old.iter().flatten() {
+        rest(e);
+    }
+    // A run of one has nothing to overlap with.
+    if n < 2 {
+        return;
+    }
+    for i in 0..n {
+        let Some((shard, _)) = old[i] else {
+            continue;
+        };
+        shard.warm_slots(
+            old[i..]
+                .iter_mut()
+                .filter_map(|o| o.take_if(|(s, _)| std::ptr::eq(*s, shard)).map(|(_, e)| e)),
+        );
+    }
+}
+
 /// Large entries a thread may retire between flushes; under the
 /// collector's own cap on an unflushed bag.
 const FLUSH_ENTRIES: usize = 256;
@@ -1752,6 +1797,47 @@ mod tests {
             }
             let want = lens.get(i).map(|&len| vec![k[0]; len]);
             assert_eq!(e.map(|e| e.value().to_vec()), want);
+        }
+    }
+
+    /// Runs of writes look at the entries they will replace before taking
+    /// the shard's mutex, while other threads replace, delete and evict the
+    /// same ones.
+    #[test]
+    fn runs_warm_entries_others_are_removing() {
+        let (rounds, cap) = if cfg!(miri) {
+            (6, 16 << 10)
+        } else {
+            (2_000, 64 << 10)
+        };
+        let c = Cache::for_tests(cap, 2);
+        let keys: Vec<[u8; 2]> = (0..400u16).map(u16::to_be_bytes).collect();
+        std::thread::scope(|s| {
+            for t in 0..3 {
+                let (c, keys) = (&c, &keys);
+                s.spawn(move || {
+                    for r in 0..rounds {
+                        let from = (r * 7 + t * 5) % (keys.len() - WRITE_RUN);
+                        let run = keys[from..from + WRITE_RUN].iter().map(|k| &k[..]);
+                        match (r + t) % 3 {
+                            0 => c.del_many(run, |_| ()),
+                            1 => c.getdel_many(run, |e| {
+                                assert!(
+                                    e.is_none_or(|e| e.value().iter().all(|&b| b == e.key()[1]))
+                                )
+                            }),
+                            _ => c.set_many(run.map(|k| (k, &[][..], 0u64))).unwrap(),
+                        }
+                        for k in &keys[from..from + WRITE_RUN] {
+                            c.set(k, &vec![k[1]; 100 + r % 200]).unwrap();
+                        }
+                    }
+                });
+            }
+        });
+        for k in &keys {
+            let e = c.get(k);
+            assert!(e.is_none_or(|e| e.value().iter().all(|&b| b == k[1])));
         }
     }
 

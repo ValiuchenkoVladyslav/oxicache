@@ -687,6 +687,17 @@ impl Entry {
         }
     }
 
+    /// Hint the CPU to fetch the entry's lines from `line` on, for a write
+    /// that lets it go: the chunk is soon a new entry's, most likely one as
+    /// long. Nothing for a value of [`NT_MIN`] or longer, which would be
+    /// written past the CPU's caches. Reads the header.
+    #[inline]
+    pub(super) fn prefetch_chunk(&self, line: usize) {
+        if self.value_len() < NT_MIN {
+            self.prefetch_from(line);
+        }
+    }
+
     /// The value's length, from the header.
     #[inline]
     fn value_len(&self) -> usize {
@@ -1061,6 +1072,22 @@ impl Fifo {
         let e = self.slot_mut(i).take();
         self.holes += usize::from(e.is_some());
         e
+    }
+
+    /// Hint the CPU to fetch the slot of `e`, an entry in this queue (the
+    /// first candidate, in a queue long enough to have several).
+    #[inline]
+    fn prefetch_slot(&self, e: &Entry) {
+        let i = (e.slot().wrapping_sub(self.popped) & SLOT_MASK) as usize;
+        if i < self.len {
+            let at = self.front + i;
+            prefetch_addr(
+                self.blocks[at / BLOCK]
+                    .as_ptr()
+                    .wrapping_add(at % BLOCK)
+                    .cast(),
+            );
+        }
     }
 
     /// Fill the hole in slot `i`.
@@ -1722,6 +1749,21 @@ impl Shard {
     #[inline]
     pub fn prefetch_entries<'g>(&self, hash: u64, guard: &'g Guard) -> Option<EntryRef<'g>> {
         self.index.prefetch_entries(hash, guard)
+    }
+
+    /// `old`, entries of this shard, are about to be replaced or removed,
+    /// each from a slot anywhere in its queue: start those misses together,
+    /// for the writes to find done or on their way. Reads the entries'
+    /// headers, which the caller has prefetched. Only a hint: an entry that
+    /// has left its queue by now wastes a fetch, and all of it is skipped if
+    /// another writer holds the mutex.
+    pub fn warm_slots<'g>(&self, old: impl Iterator<Item = EntryRef<'g>>) {
+        let Some(q) = self.q.try_lock() else {
+            return;
+        };
+        for e in old {
+            q.fifo[usize::from(e.queue() == FREQUENT)].prefetch_slot(&e);
+        }
     }
 
     #[inline]
