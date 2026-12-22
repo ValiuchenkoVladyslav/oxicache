@@ -12,15 +12,16 @@
 
 use super::{Entry, Guard, Retired, Shard, TooLarge, deadline};
 
-/// Most bytes a counter's entry holds for its value: the number, and up to 7
-/// to align it.
-pub(crate) const MAX_VALUE: usize = 15;
+/// Most bytes an entry with a [cell](Entry::cell) holds for its value: the
+/// number, and up to 7 to align it.
+pub(crate) const MAX_CELL: usize = 15;
 
-/// An integer in MessagePack: at most its type, then 64 bits.
+/// The MessagePack of what a [cell](Entry::cell) holds: at most a type, then
+/// 64 bits.
 #[derive(Clone, Copy)]
 pub struct Encoded {
-    bytes: [u8; 9],
-    len: u8,
+    pub(super) bytes: [u8; 9],
+    pub(super) len: u8,
 }
 
 impl std::ops::Deref for Encoded {
@@ -108,11 +109,8 @@ impl Shard {
             && let Some(old) = e.number()
         {
             let new = apply(old, by).ok_or(IncrError::Overflow)?;
-            e.set_number(new);
-            // All that `put` does for an overwrite of the same size.
-            q.leases.cancel(hash);
-            q.since_purge = q.since_purge.saturating_add(1);
-            e.touch();
+            e.set_cell(new);
+            q.overwritten(hash, e);
             return Ok((new, Retired::default()));
         }
         let (old, deadline, early) = match live {

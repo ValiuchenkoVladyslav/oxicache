@@ -679,7 +679,7 @@ impl Cache {
         key: &[u8],
         ttl_ms: u64,
     ) -> Result<i64, IncrError> {
-        shard::check_fits(key, shard::incr::MAX_VALUE, self.per_shard.load(Relaxed))?;
+        shard::check_fits(key, shard::incr::MAX_CELL, self.per_shard.load(Relaxed))?;
         let guard = epoch::pin();
         let (shard, hash) = self.locate(key);
         let (new, retired) = shard.incr(hash, key, change, ttl_ms, || self.now(), &guard)?;
@@ -716,7 +716,7 @@ impl Cache {
             if b.fill_us().is_none() {
                 return Err(TakeError::Limit(i));
             }
-            shard::check_fits(b.key, shard::gcra::VALUE, capacity)?;
+            shard::check_fits(b.key, shard::incr::MAX_CELL, capacity)?;
             let (shard, hash) = self.locate(b.key);
             if found[..i].iter().any(|f| f.1 == hash && f.2.key == b.key) {
                 return Err(TakeError::Repeated(i));

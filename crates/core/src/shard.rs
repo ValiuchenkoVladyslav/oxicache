@@ -123,6 +123,8 @@ const STAGE: u8 = YOUNG | ADMITTED_ONCE;
 /// The entry is a counter ([`Entry::counter`]): set when it is built and
 /// never changed.
 const COUNTER: u8 = 16;
+/// The same of a rate limit's bucket ([`Entry::bucket`]).
+const BUCKET: u8 = 32;
 
 /// A ghost's note, two bits. The queue its entry left: the index counts
 /// ghosts by this one.
@@ -201,7 +203,7 @@ impl std::ops::AddAssign for Retired {
 struct Header {
     rc: AtomicU32,
     /// Value length; frames cap keys and values far below `u32::MAX`. A
-    /// counter's is that of the bytes it keeps, not of its value.
+    /// counter's or a bucket's is that of the bytes it keeps, not of its value.
     len: u32,
     /// Atomic only so that the compactor may read it from a chunk that is
     /// being reused while it looks (see [`Shard::relocate`]).
@@ -214,7 +216,7 @@ struct Header {
     flags: AtomicU8,
     /// What only the writer changes, under the mutex: the queue in the low
     /// two bits ([`RECENT`], [`FREQUENT`] or [`DEAD`]), and [`YOUNG`] and
-    /// [`ADMITTED_ONCE`]; and [`COUNTER`], which never changes. Apart from `flags` so that a reader's store of a
+    /// [`ADMITTED_ONCE`]; and [`COUNTER`] or [`BUCKET`], which never change. Apart from `flags` so that a reader's store of a
     /// hit can never put back a bit the writer has just cleared.
     state: AtomicU8,
     /// Slab class of the allocation, which is its size, or [`LARGE_CLASS`]
@@ -302,7 +304,7 @@ fn cost_of(klen: usize, vlen: usize) -> usize {
 /// A cached item: refcount, metadata, key and value live in one allocation
 /// so a hit touches one or two adjacent cache lines. Thin (one pointer) so
 /// an index slot can hold it, atomically refcounted. Key and value are
-/// immutable once built, but for the number of a [counter](Self::counter).
+/// immutable once built, but for the number in a [cell](Self::cell).
 pub struct Entry(NonNull<Header>);
 
 // SAFETY: the allocation is immutable after construction apart from atomics.
@@ -311,7 +313,7 @@ unsafe impl Send for Entry {}
 unsafe impl Sync for Entry {}
 
 /// An entry's value ([`Entry::value`]): the bytes it holds, or those of the
-/// number a counter had when it was read.
+/// number a counter or a rate limit's bucket had when it was read.
 #[derive(Clone, Copy)]
 pub enum Value<'a> {
     Bytes(&'a [u8]),
@@ -585,33 +587,45 @@ impl Entry {
         e
     }
 
-    /// An entry whose value is the integer `n`, kept as itself in an aligned
-    /// word after the key, so that the shard's writer can change it where it
-    /// is ([`set_number`](Self::set_number)) and a reader sees the old number
-    /// or the new. [`value`](Self::value) is its MessagePack, made on
-    /// reading.
+    /// An entry whose value is the integer `n`, in a [cell](Self::cell).
     pub(super) fn counter(key: &[u8], n: i64, hash: u64, deadline: u64, early: u8) -> Self {
+        Self::with_cell(key, n, hash, deadline, early, COUNTER)
+    }
+
+    /// An entry whose value is that of the rate limit bucket whose deadline
+    /// is `above` microseconds late, in a [cell](Self::cell).
+    pub(super) fn bucket(key: &[u8], above: u16, hash: u64, deadline: u64) -> Self {
+        Self::with_cell(key, i64::from(above), hash, deadline, 0, BUCKET)
+    }
+
+    /// An entry of `kind` whose value is a number, kept as itself in an
+    /// aligned word after the key, so that the shard's writer can change it
+    /// where it is ([`set_cell`](Self::set_cell)) and a reader sees the old
+    /// number or the new. [`value`](Self::value) is its MessagePack, made on
+    /// reading.
+    fn with_cell(key: &[u8], n: i64, hash: u64, deadline: u64, early: u8, kind: u8) -> Self {
         let pad = (HEADER + key.len()).next_multiple_of(8) - HEADER - key.len();
         let mut bytes = [0; 7 + 8];
         bytes[pad..pad + 8].copy_from_slice(&n.to_ne_bytes());
         let e = Self::with_early(key, &bytes[..pad + 8], hash, deadline, early);
         // Not published yet: this is the only handle.
         let s = &e.header().state;
-        s.store(s.load(Relaxed) | COUNTER, Relaxed);
+        s.store(s.load(Relaxed) | kind, Relaxed);
         e
     }
 
-    /// The word of a [counter](Self::counter); `None` for any other entry.
+    /// The number of an entry of one of these `kinds`, [`COUNTER`] and
+    /// [`BUCKET`]; `None` for any other.
     #[inline(always)]
-    fn number_cell(&self) -> Option<&AtomicI64> {
-        if self.header().state.load(Relaxed) & COUNTER == 0 {
+    fn cell(&self, kinds: u8) -> Option<&AtomicI64> {
+        if self.header().state.load(Relaxed) & kinds == 0 {
             return None;
         }
-        // SAFETY: a counter's last 8 bytes are its number, which `counter`
-        // put on a multiple of 8 from the chunk's start, itself on one of
-        // 16. They are written as an atomic from when the entry is
-        // published, and read as one but by the holder of the shard's mutex,
-        // which no write can race.
+        // SAFETY: the last 8 bytes of an entry of these kinds are its
+        // number, which `with_cell` put on a multiple of 8 from the chunk's
+        // start, itself on one of 16. They are written as an atomic from
+        // when the entry is published, and read as one but by the holder of
+        // the shard's mutex, which no write can race.
         Some(unsafe {
             &*self
                 .data()
@@ -624,13 +638,21 @@ impl Entry {
     /// entry.
     #[inline(always)]
     pub(super) fn number(&self) -> Option<i64> {
-        self.number_cell().map(|n| n.load(Acquire))
+        self.cell(COUNTER).map(|n| n.load(Acquire))
     }
 
-    /// Only for the shard's writer: change the number of a counter.
+    /// The `above` of a [bucket](Self::bucket); `None` for any other entry.
     #[inline]
-    fn set_number(&self, n: i64) {
-        self.number_cell().expect("a counter").store(n, Release);
+    pub(super) fn above(&self) -> Option<u16> {
+        self.cell(BUCKET).map(|n| n.load(Acquire) as u16)
+    }
+
+    /// Only for the shard's writer: change the number in the cell.
+    #[inline]
+    fn set_cell(&self, n: i64) {
+        self.cell(COUNTER | BUCKET)
+            .expect("an entry with a cell")
+            .store(n, Release);
     }
 
     /// An entry whose value, `len` bytes, is not written yet: until it is,
@@ -738,12 +760,17 @@ impl Entry {
         unsafe { std::slice::from_raw_parts(self.data(), self.klen()) }
     }
 
-    /// The value. That of a counter is its number at this moment: read
-    /// again, it can be another, and longer.
+    /// The value. That of a counter or a bucket is its number at this
+    /// moment: read again, it can be another, and longer.
     #[inline]
     pub fn value(&self) -> Value<'_> {
-        if let Some(n) = self.number() {
-            return Value::Number(incr::encode(n));
+        if let Some(n) = self.cell(COUNTER | BUCKET) {
+            let n = n.load(Acquire);
+            return Value::Number(if self.cell(BUCKET).is_some() {
+                gcra::encode(n as u16)
+            } else {
+                incr::encode(n)
+            });
         }
         // SAFETY: `len` initialised value bytes follow the key.
         Value::Bytes(unsafe {
@@ -785,8 +812,8 @@ impl Entry {
         }
     }
 
-    /// The length of the value's bytes, from the header. Those of a counter
-    /// are its number's, whatever its value's length.
+    /// The length of the value's bytes, from the header. Those of a
+    /// [cell](Self::cell) are its number's, whatever its value's length.
     #[inline]
     fn value_len(&self) -> usize {
         self.header().len as usize
@@ -922,7 +949,7 @@ impl Entry {
         // SAFETY: the new chunk holds `size` bytes and is ours alone. The
         // old header's atomics are read as atomics (a hit racing the copy
         // may be lost); its other fields, the key and the value do not
-        // change meanwhile, a counter's number only under the mutex.
+        // change meanwhile, a number in a cell only under the mutex.
         unsafe {
             let n = p.as_ptr();
             std::ptr::addr_of_mut!((*n).len).write(h.len);
@@ -996,7 +1023,7 @@ impl Entry {
         s.store(s.load(Relaxed) & !QUEUE_MASK | queue, Relaxed);
     }
 
-    #[cfg(test)]
+    /// Whether it is in the index still. Only for the shard's writer.
     fn live(&self) -> bool {
         self.queue() != DEAD
     }
@@ -1418,6 +1445,14 @@ impl Queues {
             retire(h, cx.guard);
         }
         self.unqueue(&e);
+    }
+
+    /// `e`, the entry of `hash`, was given another value where it is: all
+    /// that [`put`](Shard::put) does for an overwrite of the same size.
+    fn overwritten(&mut self, hash: u64, e: &Entry) {
+        self.leases.cancel(hash);
+        self.since_purge = self.since_purge.saturating_add(1);
+        e.touch();
     }
 
     /// Mark `e` dead, take its bytes off its queue's count and release its
