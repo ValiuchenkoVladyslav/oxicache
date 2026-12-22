@@ -437,16 +437,22 @@ impl Cache {
     /// misses of independent keys are in flight together, as in
     /// [`get_many`](Self::get_many). `reads` has bit `i` set if `keys[i]`
     /// will be read, not only written or deleted: then the value's lines
-    /// are fetched too. A hint only: nothing is read for its
-    /// value, and at most [`PREFETCH_MAX`] keys are taken.
+    /// are fetched too. `rewrites` has it set if the entry `keys[i]` has
+    /// will be replaced, removed or given a deadline: then so is its slot in
+    /// its queue, which that writes to with the shard's mutex held. A hint
+    /// only: nothing is read for its value, and at most [`PREFETCH_MAX`]
+    /// keys are taken.
     #[inline]
-    pub fn prefetch(&self, keys: &[&[u8]], reads: u32, guard: &epoch::Guard) {
+    pub fn prefetch(&self, keys: &[&[u8]], reads: u32, rewrites: u32, guard: &epoch::Guard) {
         let n = keys.len().min(PREFETCH_MAX);
         let mut located = [(&self.shards[0], 0u64); PREFETCH_MAX];
         for (slot, k) in located.iter_mut().zip(&keys[..n]) {
             let (shard, hash) = self.locate(k);
             shard.prefetch(hash, guard);
             *slot = (shard, hash);
+        }
+        if rewrites != 0 {
+            return self.prefetch_rewrites(&located[..n], reads, rewrites, guard);
         }
         let mut read = [const { None }; PREFETCH_MAX];
         for (i, (shard, hash)) in located[..n].iter().enumerate() {
@@ -460,6 +466,35 @@ impl Cache {
         for e in read[..n].iter().flatten() {
             e.prefetch_rest();
         }
+    }
+
+    /// The rest of [`prefetch`](Self::prefetch), once the buckets are on
+    /// their way, for keys of which some are rewritten. Out of line: a pass
+    /// over GETs alone never comes here.
+    #[inline(never)]
+    fn prefetch_rewrites(
+        &self,
+        located: &[(&Shard, u64)],
+        reads: u32,
+        rewrites: u32,
+        guard: &epoch::Guard,
+    ) {
+        let mut found = [const { None }; PREFETCH_MAX];
+        let found = &mut found[..located.len()];
+        for (e, &(shard, hash)) in found.iter_mut().zip(located) {
+            *e = shard.prefetch_entries(hash, guard).map(|e| (shard, e));
+        }
+        for (i, f) in found.iter_mut().enumerate() {
+            if let Some((_, e)) = f
+                && reads >> i & 1 == 1
+            {
+                e.prefetch_rest();
+            }
+            if rewrites >> i & 1 == 0 {
+                *f = None;
+            }
+        }
+        warm_slots(found);
     }
 
     /// Look up many keys and hand the resolved entries (in key order) to `f`.
@@ -1457,10 +1492,16 @@ fn warm_run<'a>(
         rest(e);
     }
     // A run of one has nothing to overlap with.
-    if n < 2 {
-        return;
+    if n > 1 {
+        warm_slots(old);
     }
-    for i in 0..n {
+}
+
+/// [`Shard::warm_slots`] of all the entries in `old`, those of one shard in
+/// one call. Leaves it empty.
+#[inline]
+fn warm_slots(old: &mut [Option<(&Shard, EntryRef<'_>)>]) {
+    for i in 0..old.len() {
         let Some((shard, _)) = old[i] else {
             continue;
         };
@@ -1891,7 +1932,9 @@ mod tests {
         let refs: Vec<&[u8]> = keys.iter().map(|k| &k[..]).collect();
         for n in [0, 1, 2, 12, keys.len()] {
             for reads in [0, 1, !0, 0x5555_5555] {
-                c.prefetch(&refs[..n], reads, &guard);
+                for rewrites in [0, 1, !0, 0x3333_3333] {
+                    c.prefetch(&refs[..n], reads, rewrites, &guard);
+                }
             }
         }
         let s = c.stats();

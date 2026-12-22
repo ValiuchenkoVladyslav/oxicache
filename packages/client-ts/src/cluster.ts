@@ -26,6 +26,7 @@ import {
   type Bin,
   DecodeError,
   decodeReplies,
+  EMPTY,
   encodeBatchOf,
   encodeReplies,
   HEADER_LEN,
@@ -199,6 +200,12 @@ class Member {
     return this.downUntil <= now;
   }
 
+  /** The connection, if there is one that has not failed for good. */
+  live(): Transport | null {
+    const t = this.transport;
+    return t !== null && !isDead(t) ? t : null;
+  }
+
   /**
    * The connection to this server, opened if needed; concurrent callers share
    * one attempt. It is cleared in a `finally` on the promise, not in `start`:
@@ -363,8 +370,6 @@ interface Group {
   items: Uint8Array[];
   at: number[];
 }
-
-const EMPTY = new Uint8Array(0);
 
 /** A set of servers with the keyspace spread over them: what a {@link Client}
  * sends its requests to. */
@@ -545,7 +550,16 @@ export class ClusterTransport {
     // A ping is for the cluster, not for one key: every server answers it,
     // which is also how a dropped server is found to be back early.
     if (op === Op.Ping) return this.pingAll(frame);
-    if (op === Op.Batch) return this.batch(frame);
+    if (op === Op.Batch) {
+      // An empty batch asks nobody anything.
+      if (loadU32(frame, HEADER_LEN) === 0)
+        return Promise.resolve({ status: Status.Ok, body: encodeReplies([]) });
+      // The only server there is gets it whole, with no key looked at.
+      if (this.members.length === 1)
+        // biome-ignore lint/style/noNonNullAssertion: length === 1
+        return this.call(this.members[0]!, frame);
+      return this.batch(frame);
+    }
     return this.call(this.pick(keyOf(op, frame.subarray(HEADER_LEN))), frame);
   }
 
@@ -572,7 +586,7 @@ export class ClusterTransport {
     let transport: Transport | null = null;
     member.begin();
     try {
-      transport = await member.connect();
+      transport = member.live() ?? (await member.connect());
       const reply = await transport.request(frame);
       member.answered();
       return reply;
@@ -597,7 +611,7 @@ export class ClusterTransport {
   }
 
   /**
-   * Split a batch by server, send the parts at once, and reassemble the
+   * Split a batch, not empty, by server, send the parts at once, and reassemble the
    * answers in order. The call fails if any part does, but that is not
    * atomic: the servers that answered have applied their share.
    */
@@ -622,9 +636,6 @@ export class ClusterTransport {
       group.at.push(i);
     }
     r.finish();
-    // An empty batch asks nobody anything.
-    if (groups.size === 0)
-      return { status: Status.Ok, body: encodeReplies([]) };
     const parts = [...groups.entries()];
     // biome-ignore lint/style/noNonNullAssertion: size === 1
     if (parts.length === 1) return this.call(parts[0]![0], frame);

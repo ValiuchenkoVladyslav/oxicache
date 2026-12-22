@@ -106,6 +106,9 @@ export type Bin = string | Uint8Array;
 
 const utf8 = new TextEncoder();
 
+/** The body of every response without one, such as a SET's. */
+export const EMPTY = new Uint8Array(0);
+
 /**
  * Refuse a string with a lone surrogate (half of an emoji cut in two, say).
  * UTF-8 has no form for one, so encoding would turn each into U+FFFD and
@@ -856,9 +859,12 @@ export class FrameReader {
             // biome-ignore lint/style/noNonNullAssertion: avail >= HEADER_LEN
             tag: d[s]!,
             // Not `slice`: the chunk is a Buffer, whose `slice` is a view.
-            body: new Uint8Array(
-              d.subarray(s + HEADER_LEN, s + HEADER_LEN + len),
-            ),
+            body:
+              len === 0
+                ? EMPTY
+                : new Uint8Array(
+                    d.subarray(s + HEADER_LEN, s + HEADER_LEN + len),
+                  ),
           };
         }
       }

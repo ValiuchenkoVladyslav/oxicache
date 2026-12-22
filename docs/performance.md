@@ -826,7 +826,7 @@ loop was 19–28 % of client CPU in the profile. Routing strings over 16 bytes t
 `TextDecoder` (patched in the bench harness only) took 16-key batches to ~79k/s on Node and
 79–102k/s on Bun, and single-key calls up 25–50 %. The threshold is not an option and the
 method and fields involved are private, so taking it means overriding library internals,
-switching libraries, or getting it changed upstream.
+switching libraries, or getting it changed upstream. (Taken in round 54, which overrides them.)
 
 `msgpackr` 2.1.4 was tried as the replacement (`useRecords: false`, `mapsAsObjects`,
 `encodeUndefinedAsNil`, `int64AsType: "number"`; bigints left out) against the override
@@ -4911,3 +4911,117 @@ counting only the loop, two runs of each build:
 Over sockets the machine was too noisy to say more: CPU per request, after against before, was −6 %
 (95 %: −20..+16) for GETs at 256 x 1, −3 % (−10..+26) for GETs at 64 x 16 and −4 % (−12..+11) with
 half SETs. The speed of `TAKE` itself was not measured.
+
+## Round 54: the ops the look-ahead left out, and the TypeScript client (2026-12-22)
+
+Before is 3187ad2, on a 4-vCPU VM that moves wall time and CPU per request by ±20 % between runs.
+No answer, eviction decision, stored byte or wire byte changes.
+
+### Server: every keyed op warms its lookup
+
+The look-ahead (`prefetch_ahead`, `Session::warm`) named the keys of GETs, SETs and DELs only.
+INCR, DECR, EXPIRE, PERSIST, TTL, ADD, TAKE and the leases waited out each cache miss in turn, and
+in a batch they were served item by item with nothing warmed.
+
+| change | why |
+|---|---|
+| `frame_key` names the key of every op that has one; the parsing of the rarer ones is out of line | their lookups overlap, pipelined and across connections |
+| `batch_other` takes up to 16 such items at once, warms them, then serves them in order under one epoch pin | the same inside a batch |
+| `Cache::prefetch` takes a second mask, `rewrites`: the queue slots of those entries are fetched too (`Shard::warm_slots`, as `set_many` does) | an INCR replaces its entry in the slot it has, which is anywhere in the queue: 23 % of the server's samples were that one miss (`mark_dead`), with the shard's mutex held. The keys alone gave pipelined INCRs 2 % |
+| across connections, lone SETs, DELs and GETDELs warm that slot as well | they have no run to overlap with, but other connections' requests |
+| `drive_dirty` keeps its list between batches of completions | it was allocated anew for each |
+
+Server on CPU 0, a load generator (not kept) on CPUs 1-3, 2M keys with values of a byte, 0.5 s
+slices, builds alternating, medians of 5. Busy CPU of the server's core per operation:
+
+| op | 64 connections x 16 | | batches of 16, 16 connections | |
+|---|---|---|---|---|
+| INCR | 1.150 → 0.740 µs | −36 % | 1.262 → 0.914 µs | −28 % |
+| EXPIRE | 0.765 → 0.624 | −18 % | 0.956 → 0.709 | −26 % |
+| TTL | 0.710 → 0.573 | −19 % | 0.986 → 0.649 | −34 % |
+| ADD, refused | 0.699 → 0.583 | −17 % | 0.904 → 0.703 | −22 % |
+| LEASEGET, hit | 0.652 → 0.551 | −15 % | 0.842 → 0.706 | −16 % |
+| TAKE, one bucket | 0.986 → 0.725 | −26 % | not allowed | |
+
+In process (`FramedConn::serve` fed encoded input, 1M keys, 4 shards; a harness not kept), ns per
+operation, best of 12:
+
+| shape | INCR before | after |
+|---|---|---|
+| 16 pipelined | 661 | 189 |
+| 16 connections x 1 | 686 | 175 |
+| a batch of 16 | 617 | 202 |
+
+One request at a time from 255 connections, INCR read −16 % and EXPIRE −11 %, both within this VM's
+spread: most of such a request is the kernel.
+
+What it costs the others, in the same harness, 256 B values (instructions from callgrind, times as
+the best of 18-30 runs):
+
+| | instructions before | after | | ns before | after |
+|---|---|---|---|---|---|
+| GET, 16 pipelined | 703.5 | 709.2 | +0.8 % | 107.4 | 100.9 |
+| GET, 16 connections x 1 | 869.4 | 887.0 | +2.0 % | 118.9 | 114.3 |
+| GET, a batch of 16 | 608.1 | 607.0 | −0.2 % | 124.8 | 115.8 |
+| 10 % SETs, 16 pipelined | 790.1 | 795.8 | +0.7 % | 146.5 | 147.4 |
+| SET, 16 pipelined | 1,648.7 | 1,657.3 | +0.5 % | 285.0 | 289.0 |
+| SET, 16 connections x 1 | 1,638.7 | 1,729.5 | +5.5 % | 439.6 | 418.0 |
+
+The batch of GETs was counted on a build one step older, whose batch code is the same. The times
+are level but for the last row, whose extra instructions are the fetches. `bench/engine` agrees
+within 0.2 % in all six scenarios, and `bench/hitratio check` is unchanged. Peak RSS with 256 MiB
+after a mix of these ops: 198.1 → 197.6 MiB.
+
+### TypeScript client
+
+| change | why |
+|---|---|
+| strings over 16 bytes that start with an ASCII byte are decoded by `TextDecoder` | round 19's open item: the library's loop was the largest part of a read |
+| a cluster of one server sends a batch as it is | every item's key was looked up and its bytes grouped, for the one server there is |
+| a call whose server is connected does not wait for a promise to say so | one microtask a call: about 5 % on Node, level on Bun |
+| answers without a body share one empty array | two views were made for each SET's answer |
+
+8 connections x 16 calls in flight, one server; 128-character strings and small objects (seven
+fields, 154 bytes), medians of 5 alternating runs:
+
+| shape | Node 22.24 | | Bun 1.4.5 | |
+|---|---|---|---|---|
+| GET, string | 147k → 188k/s | +28 % | 114k → 182k/s | +60 % |
+| 16-key batch, strings | 21.4k → 59.3k | +177 % | 11.6k → 38.8k | +234 % |
+| SET, string | 163k → 188k | +15 % | 166k → 206k | +25 % |
+| GET, object | 138k → 151k | +9 % | 101k → 128k | +27 % |
+| 16-key batch, objects | 18.7k → 25.2k | +34 % | 9.7k → 16.4k | +69 % |
+| SET, object | 147k → 165k | +13 % | 170k → 179k | +5 % |
+
+One string through `decodeValue`, ns:
+
+| string | Node | Bun |
+|---|---|---|
+| ASCII, 24 bytes | 247 → 182 | 472 → 222 |
+| ASCII, 64 bytes | 471 → 190 | 1,180 → 235 |
+| ASCII, 180 bytes | 1,290 → 187 | 2,037 → 234 |
+| French, 45 bytes | 359 → 299 | 699 → 232 |
+| Cyrillic, any length (the loop, as before) | level | level |
+| a Latin letter, then Cyrillic, 25 bytes | 196 → 223 | 335 → 205 |
+
+`TextDecoder` differs from the loop in two ways, both handled and tested: it drops a leading byte
+order mark unless told not to (`ignoreBOM`), and it turns a lone surrogate, which the library
+writes in short strings and reads back, into U+FFFD. A result with a U+FFFD in it is decoded again
+by the loop. Node's decoder is slower than the loop on text outside Latin-1, hence the look at the
+first byte; Bun's is faster there too, and gives that up.
+
+### Tried and dropped
+
+| tried | result |
+|---|---|
+| profile-guided optimisation of the server (`llvm-profdata` is to be had now), trained on GETs, SETs, INCRs and TTLs in three shapes | user time −3..−33 %, but all CPU per request −4..+4 %, in the spread: the kernel is most of it. Not worth a release build in two stages with a training run |
+| `Buffer.prototype.utf8Slice` for strings | 30 ns a string faster than `TextDecoder` on Node, but undocumented, and Node's and Bun's alone |
+| copying short bodies and writing short ASCII keys in a JavaScript loop | within 30 ns either way, by runtime and length |
+
+### What is not covered
+
+- HTTP requests still warm nothing across connections (round 51).
+- The Rust client was profiled only: no function of its own is above 8 % of its CPU.
+- A batch over several servers is split as before, about 15 % of the TypeScript client's CPU there.
+- Decoding objects is now mostly the library's own `doDecodeSync`.
+- Two workers contending for a shard, and aarch64, where `prefetch_addr` does nothing.

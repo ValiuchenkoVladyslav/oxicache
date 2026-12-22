@@ -706,7 +706,7 @@ impl Session for FramedConn {
             return;
         }
         let mut keys: [&[u8]; WARM_FRAMES] = [&[]; WARM_FRAMES];
-        let mut reads = [false; WARM_FRAMES];
+        let mut ops = [0; WARM_FRAMES];
         let (mut at, mut n) = (0, 0);
         for i in 0..=WARM_FRAMES {
             let Ok(Some((op, body))) = split_frame(&input[at..], self.max_frame) else {
@@ -718,12 +718,13 @@ impl Session for FramedConn {
             at += HEADER_LEN + body.len();
             if let Some(k) = frame_key(op, body) {
                 keys[n] = k;
-                reads[n] = has(READ_OPS, op);
+                ops[n] = op;
                 n += 1;
             }
         }
-        for (k, read) in keys.iter().zip(reads).take(n) {
-            warm.key(&self.slot.cache, k, read);
+        for (k, op) in keys.iter().zip(ops).take(n) {
+            let rewrite = has(REWRITE_OPS | RUN_OPS, op);
+            warm.key(&self.slot.cache, k, has(READ_OPS, op), rewrite);
         }
     }
 
@@ -794,8 +795,7 @@ impl Session for FramedConn {
 const LOOKAHEAD: usize = 16;
 
 /// Walk the complete frames at the head of `input` (headers only, at most
-/// [`LOOKAHEAD`] of them) and warm the cache lookups of their GET, SET and
-/// DEL keys, so the memory misses of pipelined requests overlap the way a
+/// [`LOOKAHEAD`] of them) and warm the cache lookups of their keys, so the memory misses of pipelined requests overlap the way a
 /// BATCH's do instead of each stalling in turn. A hint only: answers are
 /// what they would be without it. Returns the bytes of the frames walked;
 /// with fewer than two complete frames nothing is prefetched, since a lone
@@ -813,7 +813,11 @@ fn prefetch_ahead(input: &[u8], max_frame: usize, cache: &Cache, guard: &Guard) 
         None => return 0,
     }
     let mut keys: [&[u8]; LOOKAHEAD] = [&[]; LOOKAHEAD];
+    let mut ops = [0u8; LOOKAHEAD];
     let (mut at, mut frames, mut n, mut reads) = (0, 0, 0, 0);
+    // A bit for each op seen: GETs and SETs alone, as most passes are, need
+    // no look at which of the frames rewrite.
+    let mut seen = 0u32;
     while frames < LOOKAHEAD {
         let Ok(Some((op, body))) = split_frame(&input[at..], max_frame) else {
             break;
@@ -822,14 +826,29 @@ fn prefetch_ahead(input: &[u8], max_frame: usize, cache: &Cache, guard: &Guard) 
         frames += 1;
         if let Some(k) = frame_key(op, body) {
             keys[n] = k;
+            ops[n] = op;
+            seen |= 1u32.wrapping_shl(u32::from(op));
             reads |= u32::from(has(READ_OPS, op)) << n;
             n += 1;
         }
     }
     if n > 0 {
-        cache.prefetch(&keys[..n], reads, guard);
+        let rewrites = if seen & REWRITE_OPS == 0 {
+            0
+        } else {
+            rewriting(&ops[..n])
+        };
+        cache.prefetch(&keys[..n], reads, rewrites, guard);
     }
     at
+}
+
+/// Which of `ops` are [`REWRITE_OPS`], a bit each.
+#[inline(never)]
+fn rewriting(ops: &[u8]) -> u32 {
+    ops.iter()
+        .rev()
+        .fold(0, |m, &op| m << 1 | u32::from(has(REWRITE_OPS, op)))
 }
 
 /// The most frames a connection's input may hold for [`Session::warm`] to
@@ -856,19 +875,55 @@ fn has(mask: u32, op: u8) -> bool {
 }
 
 /// Ops whose body is the key alone.
-const KEY_OPS: u32 = ops(&[Op::Get, Op::Del, Op::GetDel]);
-/// Those of them that answer with the value.
-const READ_OPS: u32 = ops(&[Op::Get, Op::GetDel]);
+const KEY_OPS: u32 = ops(&[Op::Get, Op::Del, Op::GetDel, Op::Persist, Op::Ttl]);
+/// Ops that answer with the value.
+const READ_OPS: u32 = ops(&[Op::Get, Op::GetDel, Op::LeaseGet]);
+/// Ops that go to the queue slot of the entry the key has, but for
+/// [`RUN_OPS`], whose runs warm it themselves. (An ADD or a LEASESET stores
+/// where there is no entry.)
+const REWRITE_OPS: u32 = ops(&[Op::Incr, Op::Decr, Op::Take, Op::Expire]);
+/// Ops whose body has the key behind something else, but for the SETs.
+const PREFIXED_OPS: u32 = ops(&[
+    Op::LeaseGet,
+    Op::LeaseSet,
+    Op::Add,
+    Op::Expire,
+    Op::Take,
+    Op::Incr,
+    Op::Decr,
+]);
 /// Ops [`writes`] serves runs of.
 const RUN_OPS: u32 = ops(&[Op::Set, Op::SetEx, Op::SetXf, Op::Del, Op::GetDel]);
 
-/// The key a GET, DEL, GETDEL, SET, SETEX or SETXF frame looks up.
+/// Ops that [`batch_other`] serves one item at a time.
+const SINGLE_OPS: u32 = ops(&[
+    Op::LeaseGet,
+    Op::LeaseSet,
+    Op::Add,
+    Op::Expire,
+    Op::Persist,
+    Op::Ttl,
+    Op::Incr,
+    Op::Decr,
+]);
+
+/// The key a frame looks up, the first of a TAKE's; `None` for a frame
+/// without one. Some other bytes of the body if it does not parse, which
+/// does no harm to a hint.
 #[inline]
 fn frame_key(op: u8, body: &[u8]) -> Option<&[u8]> {
+    /// Out of line: the parsing of the rarer ops stays out of the loops
+    /// that GETs and SETs run through.
+    #[inline(never)]
+    fn prefixed(op: u8, body: &[u8]) -> &[u8] {
+        wire::key_of(op, body)
+    }
     if has(KEY_OPS, op) {
         Some(body)
     } else if wire::is_set(op) {
         wire::any_set_body(op, body).ok().map(|(k, ..)| k)
+    } else if has(PREFIXED_OPS, op) {
+        Some(prefixed(op, body))
     } else {
         None
     }
@@ -1454,10 +1509,10 @@ unsafe fn release_entry(p: *const ()) {
     drop(unsafe { Entry::from_raw(p.cast()) });
 }
 
-/// The [`batch`] items that are not GET, SET or DEL: runs of GETDELs,
-/// LEASEGETs, LEASESETs, ADDs, EXPIREs, PERSISTs, TTLs, INCRs and DECRs one by one, and
-/// refusals of what a batch does not take. Out of line, so that `batch`'s
-/// loop compiles as it did before GETDEL, register for register.
+/// The [`batch`] items that are not GET, SET or DEL: runs of GETDELs, and
+/// the others one by one, up to [`LOOKAHEAD`] of them with their lookups
+/// warmed together. Out of line, so that `batch`'s loop compiles as it did
+/// before GETDEL, register for register.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn batch_other<'a>(
@@ -1472,24 +1527,42 @@ fn batch_other<'a>(
 ) {
     if op == Op::GetDel as u8 {
         run(keys, op, first, items);
-        getdel_batched(keys, items.len(), cache, out, mark);
-    } else if op == Op::LeaseGet as u8 || op == Op::LeaseSet as u8 {
-        let room = room(out, mark, items.len());
-        lease(op, first, cache, metrics, out, &epoch::pin(), room);
-    } else if op == Op::Add as u8 {
-        let room = room(out, mark, items.len());
-        add(first, cache, metrics, out, room);
-    } else if matches!(Op::from_u8(op), Some(Op::Expire | Op::Persist | Op::Ttl)) {
-        let room = room(out, mark, items.len());
-        ttl(op, first, cache, out, room);
-    } else if op == Op::Incr as u8 || op == Op::Decr as u8 {
-        let room = room(out, mark, items.len());
-        incr(op, first, cache, out, room);
-    } else {
-        let room = room(out, mark, items.len());
-        refuse(out, Status::UnknownOp, room, || {
-            format!("op {op} is not allowed in a batch")
-        })
+        return getdel_batched(keys, items.len(), cache, out, mark);
+    }
+    let mut some: [(u8, &[u8]); LOOKAHEAD] = [(op, first); LOOKAHEAD];
+    let mut n = 1;
+    while n < LOOKAHEAD
+        && let Some(item) = items.next_if(|(o, _)| has(SINGLE_OPS, *o))
+    {
+        some[n] = item;
+        n += 1;
+    }
+    // One pin for all: those the ops take themselves nest in it.
+    let guard = epoch::pin();
+    if n > 1 {
+        keys.clear();
+        let (mut reads, mut rewrites) = (0, 0);
+        for &(op, body) in &some[..n] {
+            // The first may be an op that no batch takes, without a key.
+            if let Some(k) = frame_key(op, body) {
+                reads |= u32::from(has(READ_OPS, op)) << keys.len();
+                rewrites |= u32::from(has(REWRITE_OPS, op)) << keys.len();
+                keys.push(k);
+            }
+        }
+        cache.prefetch(keys, reads, rewrites, &guard);
+    }
+    for (i, &(op, body)) in some[..n].iter().enumerate() {
+        let room = room(out, mark, items.len() + n - i - 1);
+        match Op::from_u8(op) {
+            Some(Op::LeaseGet | Op::LeaseSet) => lease(op, body, cache, metrics, out, &guard, room),
+            Some(Op::Add) => add(body, cache, metrics, out, room),
+            Some(Op::Expire | Op::Persist | Op::Ttl) => ttl(op, body, cache, out, room),
+            Some(Op::Incr | Op::Decr) => incr(op, body, cache, out, room),
+            _ => refuse(out, Status::UnknownOp, room, || {
+                format!("op {op} is not allowed in a batch")
+            }),
+        }
     }
 }
 
@@ -1984,6 +2057,57 @@ mod tests {
         let (st, body) = call(&cache, Op::Batch as u8, wire::BatchEncoder::new().finish());
         assert_eq!(st, Status::Ok);
         assert!(wire::decode_replies(body).unwrap().is_empty());
+    }
+
+    /// Items that are served one by one, in runs longer than are warmed
+    /// together and with some that are refused among them, answer as the
+    /// same ops do on their own.
+    #[test]
+    fn a_long_mixed_batch_answers_as_its_ops_do_alone() {
+        let (alone, batched) = (Cache::for_tests(1 << 20, 4), Cache::for_tests(1 << 20, 4));
+        let mut items = Vec::new();
+        for i in 0..3 * LOOKAHEAD as i64 {
+            let k = format!("k{}", i % 7);
+            let k = k.as_bytes();
+            items.extend([
+                (Op::Incr, wire::encode_incr(k, i, 0)),
+                (Op::Decr, wire::encode_incr(k, 2, 60_000)),
+                (Op::Ttl, Bytes::copy_from_slice(k)),
+                (Op::Expire, wire::encode_expire(k, 0)),
+                (Op::Expire, wire::encode_expire(b"none", 5)),
+                (Op::Add, wire::encode_set_xf(k, b"v", 0, 0)),
+                (Op::Persist, Bytes::copy_from_slice(k)),
+            ]);
+            match i % 9 {
+                // Too short to have a key.
+                3 => items.push((Op::Incr, Bytes::from_static(b"short"))),
+                5 => items.push((Op::Ping, Bytes::new())),
+                7 => items.push((Op::Del, Bytes::copy_from_slice(k))),
+                8 => items.push((Op::LeaseGet, wire::encode_lease_get(k, 1_000))),
+                _ => {}
+            }
+        }
+        let mut body = (items.len() as u32).to_le_bytes().to_vec();
+        for (op, b) in &items {
+            body.extend(wire::encode_header(*op as u8, b.len()));
+            body.extend(&b[..]);
+        }
+        let (status, replies) = call(&batched, Op::Batch as u8, body.into());
+        assert_eq!(status, Status::Ok);
+        let replies = wire::decode_replies(replies).unwrap();
+        assert_eq!(replies.len(), items.len());
+        for (i, ((op, b), (status, reply))) in items.into_iter().zip(replies).enumerate() {
+            if op == Op::Ping {
+                assert_eq!(status, Status::UnknownOp as u8, "item {i}");
+                continue;
+            }
+            let (want, answer) = call(&alone, op as u8, b);
+            assert_eq!(status, want as u8, "item {i}, {op:?}");
+            // A lease's token is drawn at random.
+            if want != Status::Lease {
+                assert_eq!(reply, answer, "item {i}, {op:?}");
+            }
+        }
     }
 
     /// A refused item does not take its neighbours down with it: the SET

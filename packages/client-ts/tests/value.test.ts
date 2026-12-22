@@ -21,6 +21,40 @@ describe("value codec", () => {
     expect(rt(-(2n ** 63n))).toBe(-(2n ** 63n));
   });
 
+  test("strings of every length and script round-trip", () => {
+    const seeds = [
+      "a",
+      "ab é",
+      "жук ",
+      "漢字",
+      "x😀",
+      "\ufeffbom",
+      "\ufffd is itself",
+      "lone \ud800 high",
+      "lone low \udc00",
+    ];
+    for (const seed of seeds) {
+      for (let n = 1; n <= 40; n++) {
+        // Half a surrogate pair survives only in the strings the library
+        // encodes itself, up to 50 UTF-16 units.
+        const s = seed.repeat(n).slice(0, 50);
+        expect(rt(s)).toBe(s);
+        expect(rt({ [s]: [s, s] })).toEqual({ [s]: [s, s] });
+      }
+    }
+    for (const seed of seeds.slice(0, 5)) {
+      const s = seed.repeat(300);
+      expect(rt([s, 1])).toEqual([s, 1]);
+    }
+  });
+
+  test("a string cut short is an error", () => {
+    const b = encodeValue("a string longer than sixteen bytes");
+    for (let n = 1; n < b.length; n++) {
+      expect(() => decodeValue(b.slice(0, n))).toThrow();
+    }
+  });
+
   test("binary is preserved byte for byte", () => {
     const b = new Uint8Array([0, 1, 2, 255, 128]);
     const got = rt(b);
