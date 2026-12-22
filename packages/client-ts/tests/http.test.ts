@@ -62,6 +62,14 @@ describe("http transport e2e", () => {
     ]);
   });
 
+  test("incr and decr over http", async () => {
+    const c = await over(http({ ...server.http, token: "any" }));
+    expect(await c.incr("hn", 5)).toBe(5);
+    expect(await c.decr("hn")).toBe(4);
+    await c.set("hs", "4");
+    await expect(c.incr("hs")).rejects.toThrow(StatusError);
+  });
+
   test("/health answers with a status only", async () => {
     const res = await fetch(`http://127.0.0.1:${server.httpPort}/health`);
     expect(res.status).toBe(200);

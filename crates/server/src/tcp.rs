@@ -27,8 +27,8 @@ use crate::hot;
 use crate::metrics::Metrics;
 use crate::worker::{FrontId, NewConn, Next, Session, Waker, Warm, Workers};
 use oxicache_core::{
-    Bucket, Cache, Entry, EntryRef, Leased, TakeError, Taken, TooLarge, Ttl, Vacant, Verdict,
-    WRITE_RUN, epoch,
+    Bucket, Cache, Entry, EntryRef, IncrError, Leased, TakeError, Taken, TooLarge, Ttl, Vacant,
+    Verdict, WRITE_RUN, epoch,
 };
 
 /// Largest request body accepted from an authenticated peer.
@@ -1065,6 +1065,7 @@ pub fn dispatch(
             ttl(op, body, cache, out, HEADER_LEN + MAX_RESPONSE)
         }
         Some(Op::Take) => take(body, cache, out),
+        Some(Op::Incr | Op::Decr) => incr(op, body, cache, out, HEADER_LEN + MAX_RESPONSE),
         Some(Op::Batch) => batch(body, cache, metrics, out),
         // AUTH here means already authenticated: a no-op. PING is the
         // client's heartbeat; its body is ignored rather than validated, so
@@ -1165,7 +1166,8 @@ fn add(body: &[u8], cache: &Cache, metrics: &Metrics, out: &mut FrameWriter, roo
     }
 }
 
-/// The size of an answer that is one `u64`: a LEASE token or a TTL.
+/// The size of an answer that is one `u64`: a LEASE token, a TTL or what
+/// an INCR or DECR came to.
 const U64_ANSWER: usize = HEADER_LEN + 8;
 
 /// Write an answer of `status` whose body is `n`, little-endian.
@@ -1202,6 +1204,33 @@ fn ttl_look(key: &[u8], cache: &Cache, out: &mut FrameWriter, room: usize) {
     match cache.ttl(key) {
         Some(left) => u64_answer(out, Status::Ok, left.map_or(0, |ms| ms.get())),
         None => out.header(Status::NotFound as u8, 0),
+    }
+}
+
+/// Serve one INCR or DECR, its answer kept within `room` bytes (header included).
+/// Out of line, as [`getdel`] is.
+#[inline(never)]
+fn incr(op: u8, body: &[u8], cache: &Cache, out: &mut FrameWriter, room: usize) {
+    let (delta, ttl, key) = match wire::incr_body(body) {
+        Ok(b) => b,
+        Err(e) => return refuse(out, Status::BadRequest, room, || e.to_string()),
+    };
+    // Before anything is changed: a result that cannot be answered would leave
+    // the client not knowing that it was made.
+    if room < U64_ANSWER {
+        return refuse(out, Status::TooLarge, room, || {
+            "no room left in the reply for the result".to_owned()
+        });
+    }
+    let changed = if op == Op::Decr as u8 {
+        cache.decr(key, delta, ttl)
+    } else {
+        cache.incr(key, delta, ttl)
+    };
+    match changed {
+        Ok(n) => u64_answer(out, Status::Ok, n as u64),
+        Err(e @ IncrError::TooLarge(_)) => refuse(out, Status::TooLarge, room, || e.to_string()),
+        Err(e) => refuse(out, Status::BadRequest, room, || e.to_string()),
     }
 }
 
@@ -1426,7 +1455,7 @@ unsafe fn release_entry(p: *const ()) {
 }
 
 /// The [`batch`] items that are not GET, SET or DEL: runs of GETDELs,
-/// LEASEGETs, LEASESETs, ADDs, EXPIREs, PERSISTs and TTLs one by one, and
+/// LEASEGETs, LEASESETs, ADDs, EXPIREs, PERSISTs, TTLs, INCRs and DECRs one by one, and
 /// refusals of what a batch does not take. Out of line, so that `batch`'s
 /// loop compiles as it did before GETDEL, register for register.
 #[inline(never)]
@@ -1453,6 +1482,9 @@ fn batch_other<'a>(
     } else if matches!(Op::from_u8(op), Some(Op::Expire | Op::Persist | Op::Ttl)) {
         let room = room(out, mark, items.len());
         ttl(op, first, cache, out, room);
+    } else if op == Op::Incr as u8 || op == Op::Decr as u8 {
+        let room = room(out, mark, items.len());
+        incr(op, first, cache, out, room);
     } else {
         let room = room(out, mark, items.len());
         refuse(out, Status::UnknownOp, room, || {
@@ -1717,6 +1749,50 @@ mod tests {
         assert_eq!(r[0].0, Status::UnknownOp as u8);
         assert_eq!(&r[1].1[..], b"value");
         assert!(cache.get(b"a").is_none());
+    }
+
+    #[test]
+    fn incr_over_dispatch_and_in_a_batch() {
+        let cache = Cache::for_tests(1 << 20, 1);
+        let incr = |k: &[u8], delta| call(&cache, Op::Incr as u8, wire::encode_incr(k, delta, 0));
+        let sum = |(st, body): (Status, Bytes)| {
+            assert_eq!(st, Status::Ok);
+            wire::incr_value(&body).unwrap()
+        };
+        assert_eq!(sum(incr(b"n", 5)), 5);
+        assert_eq!(sum(incr(b"n", -7)), -2);
+        let decr = call(&cache, Op::Decr as u8, wire::encode_incr(b"n", 3, 0));
+        assert_eq!(sum(decr), -5);
+        cache.set(b"s", b"\xa15").unwrap();
+        for (k, delta) in [(b"s", 1), (b"n", i64::MIN)] {
+            let (st, message) = incr(k, delta);
+            assert_eq!(st, Status::BadRequest);
+            assert!(!message.is_empty());
+        }
+        let bad = call(&cache, Op::Incr as u8, Bytes::from_static(b"bad"));
+        assert_eq!(bad.0, Status::BadRequest);
+        assert_eq!(incr(&vec![0; 2 << 20], 1).0, Status::TooLarge);
+
+        // In a batch: each sees the items before it, and one refused leaves
+        // the others be.
+        let mut b = wire::BatchEncoder::new();
+        b.set(b"a", &[41]);
+        b.incr(b"a", 1, 0);
+        b.incr(b"s", 1, 0);
+        b.decr(b"a", 2, 0);
+        b.get(b"a");
+        let (_, body) = call(&cache, Op::Batch as u8, b.finish());
+        let r = wire::decode_replies(body).unwrap();
+        assert_eq!(wire::incr_value(&r[1].1), Ok(42));
+        assert_eq!(r[2].0, Status::BadRequest as u8);
+        assert_eq!(wire::incr_value(&r[3].1), Ok(40));
+        assert_eq!(&r[4].1[..], [40]);
+
+        // Without room to answer, nothing is added.
+        let mut out = FrameWriter::new();
+        let body = wire::encode_incr(b"a", 1, 0);
+        super::incr(Op::Incr as u8, &body, &cache, &mut out, U64_ANSWER - 1);
+        assert_eq!(cache.get(b"a").unwrap().value(), [40]);
     }
 
     #[test]

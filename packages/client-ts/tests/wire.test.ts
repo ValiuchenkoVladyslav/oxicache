@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   DecodeError,
+  decodeIncr,
   decodeReplies,
   decodeTake,
   decodeTtlMs,
@@ -11,6 +12,7 @@ import {
   encodeExpireFrame,
   encodeGetDelFrame,
   encodeGetFrame,
+  encodeIncrFrame,
   encodePersistFrame,
   encodeRawFrame,
   encodeSetFrame,
@@ -176,6 +178,46 @@ describe("encode", () => {
     expect([...encodeExpireFrame("k", 0.5)]).toEqual([
       ...encodeExpireFrame("k", 1),
     ]);
+  });
+
+  test("incr and decr carry an i64 delta and a u64 ttl before their key", () => {
+    const i = encodeIncrFrame(Op.Incr, "k", -2, 1500);
+    expect([...i]).toEqual([
+      17,
+      ...le32(16 + 1),
+      ...le32(0xffff_fffe),
+      ...le32(0xffff_ffff),
+      ...le32(1500),
+      ...le32(0),
+      0x6b,
+    ]);
+    const d = encodeIncrFrame(Op.Decr, "k", 2 ** 33 + 1);
+    expect([...d]).toEqual([
+      18,
+      ...le32(17),
+      ...le32(1),
+      ...le32(2),
+      ...le32(0),
+      ...le32(0),
+      0x6b,
+    ]);
+    // Halves that a wrong carry would get wrong.
+    for (const n of [-(2 ** 32), -(2 ** 33) - 1, Number.MIN_SAFE_INTEGER]) {
+      const f = encodeIncrFrame(Op.Incr, "", n);
+      expect(decodeIncr(f.subarray(HEADER_LEN, HEADER_LEN + 8))).toBe(n);
+    }
+    const b = encodeBatchFrame([
+      { op: Op.Incr, key: "k", delta: -2, ttl: 1500 },
+      { op: Op.Decr, key: "k", delta: 2 ** 33 + 1, ttl: 0 },
+    ]);
+    expect([...b]).toEqual([
+      6,
+      ...le32(4 + i.length + d.length),
+      ...le32(2),
+      ...i,
+      ...d,
+    ]);
+    expect(() => decodeIncr(new Uint8Array(7))).toThrow(DecodeError);
   });
 
   test("a take carries each bucket's limits before its key", () => {

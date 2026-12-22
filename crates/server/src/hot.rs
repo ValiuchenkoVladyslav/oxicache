@@ -446,6 +446,8 @@ mod tests {
             (Op::SetXf, wire::encode_set_xf(b"k", b"v", 9, 1), 1),
             (Op::Add, wire::encode_set_xf(b"k", b"v", 9, 1), 1),
             (Op::Expire, wire::encode_expire(b"k", 1), 1),
+            (Op::Incr, wire::encode_incr(b"k", 1, 1), 1),
+            (Op::Decr, wire::encode_incr(b"k", 1, 1), 1),
             (Op::LeaseGet, wire::encode_lease_get(b"k", 1), 1),
             (Op::LeaseSet, wire::encode_lease_set(b"k", b"v", 1, 2, 3), 1),
             (Op::Batch, batch.finish(), 3),

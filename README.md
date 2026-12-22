@@ -9,6 +9,7 @@ An in-memory cache server in Rust, with clients for Rust and TypeScript.
   refresh renews a hot key before it expires.
 - **TTLs, locks and batches.** Millisecond TTLs, add-if-missing, get-and-delete, and any mix of
   operations in one round trip.
+- **Counters.** Atomic increments and decrements of any integer value, at no extra memory.
 - **Rate limits.** GCRA token buckets, several in one atomic step, at the cost of a small entry each.
 - **TCP and HTTP.** HTTP is for edge runtimes and lambdas that only have `fetch`.
 - **Clusters.** Consistent hashing in the client, with failover and DNS discovery.
@@ -99,6 +100,11 @@ if let Lease::Won(token) = cache.get::<Feed>("feed:7").lease(Duration::from_secs
     cache.set("feed:7", &load_feed(7).await).ex(Duration::from_secs(600)).lease(token).await?;
 }
 
+// counters: atomic, from 0 if the key is missing; the TTL is the first change's
+let views = cache.incr("views:7", 1).await?;                        // i64
+let seats = cache.decr("seats:7", 2).await?;                        // i64, may go below 0
+let today = cache.incr("logins:7", 1).ex(Duration::from_secs(86_400)).await?;
+
 // a rate limit: a token from every bucket, or from none
 let minute = Duration::from_secs(60);
 let buckets = [Bucket::new("invite:user:7", 10, minute), Bucket::new("invite:ip:::1", 30, minute)];
@@ -144,6 +150,11 @@ const mine = await cache.add("lock:7", me, { ttl: 30_000 });
 const l = await cache.get<Feed>("feed:7", { lease: 5_000 });
 if (l.kind === "won") await cache.set("feed:7", await loadFeed(7), { ttl: 600_000, lease: l.token });
 
+// counters: atomic, from 0 if the key is missing; the TTL is the first change's
+const views = await cache.incr("views:7");                 // number
+const seats = await cache.decr("seats:7", 2);              // number, may go below 0
+const today = await cache.incr("logins:7", 1, { ttl: 86_400_000 });
+
 // a rate limit: a token from every bucket, or from none
 const r = await cache.takeTokens(
   [
@@ -164,6 +175,16 @@ cache.close();
 ```
 
 Also: the `early` option for early refresh, and `expire`, `persist` and `ttl`.
+
+## Counters
+
+`incr` and `decr` work on any integer that `get` reads and `set` stores.
+
+- Any other value is refused and left as it was, and so is a result past 64 bits, signed. The CLI's
+  `set` stores strings, which do not count.
+- A TTL is only for a counter the call creates; one that is there keeps its own.
+- An evicted counter starts again from 0, so do not count here what must be exact.
+- A call whose connection was lost is not re-sent, as it may have counted.
 
 ## Rate limits
 

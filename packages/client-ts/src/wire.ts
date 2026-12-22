@@ -29,6 +29,9 @@
  *   TAKE(16) u32 count, count × (u32 capacity, u64 refill_us, u32 klen, key)
  *            -> Ok u64 retry_us, u32 refused_by, count × u32 remaining (a token
  *            from each rate limit bucket, or from none; retry_us 0 if taken)
+ *   INCR(17) i64 delta, u64 ttl_ms, key -> Ok i64 sum (added to the integer
+ *            the key holds, 0 if absent; the TTL only for an entry it makes)
+ *   DECR(18) i64 delta, u64 ttl_ms, key -> Ok i64 difference
  */
 
 export const HEADER_LEN = 5;
@@ -67,6 +70,10 @@ export enum Op {
   Ttl = 15,
   /** Take a token from each of some rate limit buckets, or from none. */
   Take = 16,
+  /** Add to the integer a key holds. */
+  Incr = 17,
+  /** Subtract from the integer a key holds. */
+  Decr = 18,
 }
 
 export enum Status {
@@ -343,6 +350,48 @@ export function encodeExpireFrame(key: Bin, ttl: number): Uint8Array {
   return prefixedKeyFrame(Op.Expire, key, U64, (f, at) => storeU64(f, at, ms));
 }
 
+/** An INCR's or DECR's `delta` checked: a safe integer, so sent exactly. */
+export function checkDelta(delta: number): number {
+  if (!Number.isSafeInteger(delta)) {
+    throw new RangeError(`delta must be a safe integer, got ${delta}`);
+  }
+  return delta;
+}
+
+/** Store an INCR or DECR body's `i64 delta, u64 ttl` at `pos`. */
+function storeIncr(
+  b: Uint8Array,
+  pos: number,
+  delta: number,
+  ttl: number,
+): void {
+  // `>>> 0` and the floor give the two's complement halves of a negative.
+  storeU64(b, pos, checkDelta(delta));
+  storeU64(b, pos + U64, Math.ceil(ttl));
+}
+
+/**
+ * `INCR i64 delta, u64 ttl_ms, key`, or a `DECR` of the same body, `ttl` as
+ * {@link ttlMs} gives it (0 for none).
+ */
+export function encodeIncrFrame(
+  op: Op.Incr | Op.Decr,
+  key: Bin,
+  delta: number,
+  ttl = 0,
+): Uint8Array {
+  return prefixedKeyFrame(op, key, U64 + U64, (f, at) =>
+    storeIncr(f, at, delta, ttl),
+  );
+}
+
+/** What an INCR or DECR answers: an `i64`, to the nearest number. */
+export function decodeIncr(body: Uint8Array): number {
+  checkU64(body, "counter");
+  const view = new DataView(body.buffer, body.byteOffset, U64);
+  return Number(view.getBigInt64(0, true));
+}
+
 /** Check that an answer's body is one `u64`, `what` naming it if not. */
 function checkU64(body: Uint8Array, what: string): void {
   if (body.length !== U64) {
@@ -586,6 +635,12 @@ export type BatchItem =
     }
   | { readonly op: Op.Expire; readonly key: Bin; readonly ttl: number }
   | {
+      readonly op: Op.Incr | Op.Decr;
+      readonly key: Bin;
+      readonly delta: number;
+      readonly ttl: number;
+    }
+  | {
       readonly op: Op.Set | Op.Add;
       readonly key: Bin;
       readonly value: Uint8Array;
@@ -612,6 +667,7 @@ export function encodeBatchFrame(items: readonly BatchItem[]): Uint8Array {
     if (item.op === Op.Set || item.op === Op.Add)
       bound += U64 + U32 + U32 + item.value.length;
     else if (item.op === Op.Expire) bound += U64;
+    else if (item.op === Op.Incr || item.op === Op.Decr) bound += U64 + U64;
   }
   const f = new Uint8Array(bound);
   f[0] = Op.Batch;
@@ -624,7 +680,8 @@ export function encodeBatchFrame(items: readonly BatchItem[]): Uint8Array {
     const ttl = valued ? (item.ttl ?? 0) : 0;
     const early = valued ? (item.early ?? 0) : 0;
     const op = item.op === Op.Set ? setOp(ttl, early) : item.op;
-    const t = op === Op.Expire ? U64 : setPrefix(op);
+    const counts = item.op === Op.Incr || item.op === Op.Decr;
+    const t = counts ? U64 + U64 : op === Op.Expire ? U64 : setPrefix(op);
     f[pos] = op;
     const at = pos + HEADER_LEN + t + (valued ? U32 : 0);
     const k = item.key;
@@ -649,6 +706,7 @@ export function encodeBatchFrame(items: readonly BatchItem[]): Uint8Array {
       storeU32(f, pos + 1, t + klen);
       if (item.op === Op.Expire)
         storeU64(f, pos + HEADER_LEN, expireU64(item.ttl));
+      else if (counts) storeIncr(f, pos + HEADER_LEN, item.delta, item.ttl);
       pos = at + klen;
     }
   }

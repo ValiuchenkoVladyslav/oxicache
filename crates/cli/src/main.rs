@@ -1,4 +1,4 @@
-//! `oxicache-cli`: get, set, add, del, getdel, expire, persist, ttl and a load
+//! `oxicache-cli`: get, set, add, del, getdel, expire, persist, ttl, incr, decr and a load
 //! test against an oxicache server,
 //! built on the `oxicache-client` library, and its stats from the HTTP
 //! listener's `/metrics`.
@@ -97,6 +97,30 @@ enum Cmd {
     },
     /// Print how long one or more keys have left.
     Ttl {
+        #[arg(required = true)]
+        keys: Vec<String>,
+    },
+    /// Add to the integers one or more keys hold, 0 for a missing one, and
+    /// print the sums. Not for what `set` here stored: those are strings.
+    Incr {
+        /// What to add.
+        #[arg(long, default_value_t = 1, allow_negative_numbers = true)]
+        by: i64,
+        /// Expire the counters this makes after this long, as for
+        /// `set --ttl`. One that is there keeps the TTL it has.
+        #[arg(long, value_parser = parse_ttl)]
+        ttl: Option<Duration>,
+        #[arg(required = true)]
+        keys: Vec<String>,
+    },
+    /// Subtract from the integers one or more keys hold, as `incr` adds.
+    Decr {
+        /// What to subtract.
+        #[arg(long, default_value_t = 1, allow_negative_numbers = true)]
+        by: i64,
+        /// Expire the counters this makes, as for `incr --ttl`.
+        #[arg(long, value_parser = parse_ttl)]
+        ttl: Option<Duration>,
         #[arg(required = true)]
         keys: Vec<String>,
     },
@@ -451,6 +475,42 @@ async fn run() -> Result<()> {
                 Some(Expiry::Never) => "no expiry".into(),
                 None => "(nil)".into(),
             })?;
+        }
+        Cmd::Incr { by, ttl, keys } => {
+            let sums = each(
+                &client,
+                &keys,
+                async |k| match ttl {
+                    Some(ttl) => client.incr(k, by).ex(ttl).await,
+                    None => client.incr(k, by).await,
+                },
+                |b, k| {
+                    Ok(match ttl {
+                        Some(ttl) => b.incr_ex(k, by, ttl),
+                        None => b.incr(k, by),
+                    })
+                },
+            )
+            .await?;
+            report(&keys, sums, |n| n.to_string())?;
+        }
+        Cmd::Decr { by, ttl, keys } => {
+            let left = each(
+                &client,
+                &keys,
+                async |k| match ttl {
+                    Some(ttl) => client.decr(k, by).ex(ttl).await,
+                    None => client.decr(k, by).await,
+                },
+                |b, k| {
+                    Ok(match ttl {
+                        Some(ttl) => b.decr_ex(k, by, ttl),
+                        None => b.decr(k, by),
+                    })
+                },
+            )
+            .await?;
+            report(&keys, left, |n| n.to_string())?;
         }
         Cmd::Bench(opts) => {
             drop(client);

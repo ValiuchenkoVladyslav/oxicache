@@ -33,6 +33,8 @@
 //! A key may also be a rate limit ([`Cache::take_tokens`]): a token bucket
 //! kept as GCRA's one number, which is the entry's deadline, so it costs no
 //! memory of its own and goes by itself once the bucket is full again.
+//! And an integer, as MessagePack has it, may be added to in place of being
+//! read and written back ([`Cache::incr`], [`Cache::decr`]).
 //!
 //! The capacity bounds the memory the entries make resident, as memcached's
 //! limit bounds its slab pages: each entry is charged its allocation and
@@ -86,6 +88,7 @@ pub use early::MAX_WINDOW_MS;
 pub use large::in_use as large_bytes;
 pub use lease::MAX_LEASE_MS;
 pub use shard::gcra::{Bucket, MAX_BUCKETS, MAX_FILL_US, TakeError, Tokens};
+pub use shard::incr::IncrError;
 #[cfg(unix)]
 pub use shard::snapshot::{Loaded, Saved, Snapshot};
 pub use shard::{Entry, MAX_KEY, TooLarge, Vacant};
@@ -613,6 +616,45 @@ impl Cache {
         let (stored, retired) = shard.add(entry, now.get(), &guard);
         collect(&guard, retired);
         Ok(stored)
+    }
+
+    /// Add `delta` to the integer under `key` and answer the sum. The value
+    /// is a MessagePack integer, as a client stores one; an absent or expired
+    /// key counts as 0. One hold of the shard's mutex, so no increment is
+    /// lost to another. An existing entry keeps its TTL and early refresh
+    /// window; `ttl_ms` (0 for none) is only for one this makes, so a counter
+    /// lasts from its first increment.
+    ///
+    /// Counted as neither a hit nor a miss. It is a write of the key, so it
+    /// cancels a lease on it. Refused, for a value that is not an integer or
+    /// a sum past `i64`, it changes nothing.
+    #[inline]
+    pub fn incr(&self, key: &[u8], delta: i64, ttl_ms: u64) -> std::result::Result<i64, IncrError> {
+        self.count((i64::checked_add, delta), key, ttl_ms)
+    }
+
+    /// Subtract `delta` from the integer under `key` and answer the
+    /// difference: [`incr`](Self::incr) downwards, in all else the same. It
+    /// goes below 0.
+    #[inline]
+    pub fn decr(&self, key: &[u8], delta: i64, ttl_ms: u64) -> std::result::Result<i64, IncrError> {
+        self.count((i64::checked_sub, delta), key, ttl_ms)
+    }
+
+    /// The body of [`incr`](Self::incr) and [`decr`](Self::decr).
+    #[inline(never)]
+    fn count(
+        &self,
+        change: (shard::incr::Apply, i64),
+        key: &[u8],
+        ttl_ms: u64,
+    ) -> std::result::Result<i64, IncrError> {
+        shard::check_fits(key, shard::incr::MAX_VALUE, self.per_shard.load(Relaxed))?;
+        let guard = epoch::pin();
+        let (shard, hash) = self.locate(key);
+        let (new, retired) = shard.incr(hash, key, change, ttl_ms, || self.now(), &guard)?;
+        collect(&guard, retired);
+        Ok(new)
     }
 
     /// Take a token from every one of `buckets`, or from none if one of

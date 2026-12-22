@@ -25,6 +25,8 @@
 //! op 15 TTL  key                          -> Ok, u64 ttl_ms | NotFound
 //! op 16 TAKE u32 count, count × (u32 capacity, u64 refill_us, u32 klen, key)
 //!            -> Ok, u64 retry_us, u32 refused_by, count × u32 remaining
+//! op 17 INCR i64 delta, u64 ttl_ms, key   -> Ok, i64 sum | TooLarge
+//! op 18 DECR i64 delta, u64 ttl_ms, key   -> Ok, i64 difference | TooLarge
 //! ```
 //!
 //! SETEX is SET with a time to live in milliseconds; 0 is none. SETXF is
@@ -63,6 +65,12 @@
 //! and otherwise how long until each has one, `refused_by` being the place
 //! of the bucket that takes longest. `remaining` is what each has left. Not
 //! allowed in a batch.
+//!
+//! INCR adds `delta` to the MessagePack integer a key holds, 0 if it is
+//! absent, and answers the sum. `ttl_ms` (0 for none) is only for the entry
+//! it makes for an absent key; one that is there keeps its TTL. A value that
+//! is not an integer, or a sum past `i64`, is `BadRequest` and changes
+//! nothing. DECR is INCR that subtracts.
 
 use std::time::Duration;
 
@@ -103,6 +111,10 @@ pub enum Op {
     Ttl = 15,
     /// Take a token from each of some rate limit buckets, or from none.
     Take = 16,
+    /// Add to the integer a key holds.
+    Incr = 17,
+    /// Subtract from the integer a key holds.
+    Decr = 18,
 }
 
 impl Op {
@@ -124,6 +136,8 @@ impl Op {
             14 => Self::Persist,
             15 => Self::Ttl,
             16 => Self::Take,
+            17 => Self::Incr,
+            18 => Self::Decr,
             _ => return None,
         })
     }
@@ -475,6 +489,35 @@ pub fn ttl_ms(body: &[u8]) -> Result<u64> {
     exact_u64(body)
 }
 
+/// Append an INCR or DECR body: what to add or subtract, a TTL in milliseconds for an entry it
+/// makes (0 for none), and the key.
+#[inline]
+fn put_incr(out: &mut BytesMut, key: &[u8], delta: i64, ttl_ms: u64) {
+    out.put_i64_le(delta);
+    out.put_u64_le(ttl_ms);
+    out.put_slice(key);
+}
+
+/// An INCR or DECR body: what to add or subtract, a TTL in milliseconds for an entry it makes
+/// (0 for none), and the key.
+pub fn encode_incr(key: &[u8], delta: i64, ttl_ms: u64) -> Bytes {
+    let mut out = BytesMut::with_capacity(2 * U64 + key.len());
+    put_incr(&mut out, key, delta, ttl_ms);
+    out.freeze()
+}
+
+/// The delta, TTL in milliseconds (0 for none) and key of an INCR or DECR body.
+pub fn incr_body(body: &[u8]) -> Result<(i64, u64, &[u8])> {
+    let (delta, rest) = set_ex_body_prefix(body)?;
+    let (ttl_ms, key) = set_ex_body_prefix(rest)?;
+    Ok((delta as i64, ttl_ms, key))
+}
+
+/// The integer an INCR or DECR answers.
+pub fn incr_value(body: &[u8]) -> Result<i64> {
+    exact_u64(body).map(|n| n as i64)
+}
+
 /// A rate limit bucket of a TAKE body.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Bucket<'a> {
@@ -572,6 +615,7 @@ pub fn key_of(op: u8, body: &[u8]) -> &[u8] {
         Some(Op::LeaseSet) => lease_set_body(body).map(|l| l.key),
         Some(Op::Expire) => expire_body(body).map(|(_, k)| k),
         Some(Op::Take) => take_body(body).map(|(b, _)| b[0].key),
+        Some(Op::Incr | Op::Decr) => incr_body(body).map(|(.., k)| k),
         _ => Ok(body),
     };
     key.unwrap_or(body)
@@ -745,6 +789,18 @@ impl BatchEncoder {
 
     pub fn ttl(&mut self, key: &[u8]) {
         self.key_item(Op::Ttl, key);
+    }
+
+    /// An INCR item: what to add, and a TTL in milliseconds, 0 for none.
+    pub fn incr(&mut self, key: &[u8], delta: i64, ttl_ms: u64) {
+        self.item(Op::Incr, 2 * U64 + key.len());
+        put_incr(&mut self.out, key, delta, ttl_ms);
+    }
+
+    /// A DECR item, as [`incr`](Self::incr).
+    pub fn decr(&mut self, key: &[u8], delta: i64, ttl_ms: u64) {
+        self.item(Op::Decr, 2 * U64 + key.len());
+        put_incr(&mut self.out, key, delta, ttl_ms);
     }
 
     /// Append an item that is already encoded as `(op, body)`, exactly as
@@ -1149,7 +1205,9 @@ mod tests {
         assert_eq!(Op::from_u8(13), Some(Op::Expire));
         assert_eq!(Op::from_u8(14), Some(Op::Persist));
         assert_eq!(Op::from_u8(15), Some(Op::Ttl));
-        assert_eq!(Op::from_u8(17), None);
+        assert_eq!(Op::from_u8(17), Some(Op::Incr));
+        assert_eq!(Op::from_u8(18), Some(Op::Decr));
+        assert_eq!(Op::from_u8(19), None);
         assert!(is_set(2) && is_set(7) && is_set(8));
         assert!(!is_set(1) && !is_set(3) && !is_set(9) && !is_set(10) && !is_set(11));
         assert!(!is_set(12) && !is_set(13) && !is_set(14) && !is_set(15));
@@ -1184,6 +1242,33 @@ mod tests {
         assert_eq!(ttl_ms(&1_234u64.to_le_bytes()), Ok(1_234));
         assert!(ttl_ms(&[0; 7]).is_err());
         assert_eq!(ttl_ms(&[0; 9]), Err(DecodeError::Trailing(1)));
+    }
+
+    #[test]
+    fn incr_bodies() {
+        let body = encode_incr(b"k", -2, 1 << 33);
+        #[rustfmt::skip]
+        assert_eq!(&body[..], [
+            0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0, 0, 0, 0, 2, 0, 0, 0, b'k',
+        ]);
+        assert_eq!(incr_body(&body), Ok((-2, 1 << 33, &b"k"[..])));
+        assert!(incr_body(&body[..15]).is_err());
+        assert_eq!(key_of(Op::Incr as u8, &body), b"k");
+        assert_eq!(key_of(Op::Decr as u8, &body), b"k");
+        assert_eq!(key_of(Op::Incr as u8, b"bad"), b"bad");
+        let mut enc = BatchEncoder::new();
+        enc.incr(b"k", -2, 1 << 33);
+        enc.decr(b"k", -2, 1 << 33);
+        let batch = enc.finish();
+        let items: Vec<_> = frames(&batch).unwrap().collect();
+        assert_eq!(
+            items,
+            [(Op::Incr as u8, &body[..]), (Op::Decr as u8, &body[..])]
+        );
+        assert_eq!(incr_value(&(-7i64).to_le_bytes()), Ok(-7));
+        assert!(incr_value(&[0; 7]).is_err());
+        assert!(incr_value(&[0; 9]).is_err());
     }
 
     #[test]

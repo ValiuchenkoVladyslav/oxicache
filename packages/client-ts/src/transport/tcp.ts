@@ -8,7 +8,7 @@
  * A lost connection is reconnected lazily by the next call, which
  * re-authenticates and re-issues the in-flight calls once: every call not yet
  * written, and the reads (get, ttl, ping) that were. A set, add, del, getdel,
- * expire, persist or batch that may
+ * expire, persist, incr, decr or batch that may
  * have reached the server rejects with `ClosedError` instead, since repeating
  * it could change its answer (a del would report the key absent) or undo a
  * newer write. Failed attempts back off from `BACKOFF_MIN_MS` to

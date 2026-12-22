@@ -337,12 +337,14 @@ class Member {
  * it behind its `u32` length, a SETEX puts that behind its `u64` TTL, a SETXF
  * behind a TTL and a `u32` window, as does an ADD; a LEASEGET puts it behind its `u32` lease,
  * a LEASESET behind a token, a TTL, a window and its length; an EXPIRE behind
- * its `u64` TTL, and PERSIST and TTL carry it alone. Not via
+ * its `u64` TTL, an INCR and a DECR behind a delta and a TTL, and PERSIST and
+ * TTL carry it alone. Not via
  * `Reader`, so routing allocates nothing.
  */
 function keyOf(op: number, body: Uint8Array): Uint8Array {
   if (op === Op.LeaseGet) return body.subarray(leasePrefix(op));
   if (op === Op.Expire) return body.subarray(U64);
+  if (op === Op.Incr || op === Op.Decr) return body.subarray(U64 + U64);
   if (
     op !== Op.Set &&
     op !== Op.SetEx &&

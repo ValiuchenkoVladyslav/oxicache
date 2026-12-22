@@ -16,6 +16,8 @@ export {
   type GetDelOp,
   type GetOp,
   type GetOptions,
+  type IncrOp,
+  type IncrOptions,
   type Lease,
   op,
   type PersistOp,

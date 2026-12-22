@@ -45,6 +45,7 @@
 //! ([`Shard::crawl`]) walks past.
 
 pub(super) mod gcra;
+pub(super) mod incr;
 #[cfg(unix)]
 pub(super) mod snapshot;
 

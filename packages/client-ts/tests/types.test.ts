@@ -180,6 +180,12 @@ async function _shapes() {
     op.ttl("k"),
   ]);
   assertType<Equal<typeof eb, [boolean, boolean, number | null]>>();
+  const n0 = await c.incr("k");
+  assertType<Equal<typeof n0, number>>();
+  const nb = await c.batch([op.incr("k", 2, { ttl: 1000 }), op.decr("k")]);
+  assertType<Equal<typeof nb, [number, number]>>();
+  // @ts-expect-error a counter has no early refresh window of its own
+  await c.incr("k", 1, { ttl: 1000, early: 50 });
   // @ts-expect-error expire needs a ttl
   await c.expire("k");
   // @ts-expect-error an add takes no lease

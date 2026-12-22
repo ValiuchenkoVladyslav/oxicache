@@ -17,7 +17,7 @@ response  := u8 status, u32 len, body[len]
 ```
 
 The header is 5 bytes; every integer in this protocol is little-endian. Values are opaque
-bytes: the server never looks inside one.
+bytes: the server looks inside one only for `INCR`, `DECR` and `TAKE`.
 
 Requests on a connection are answered in order and nothing else is ever sent, so a client can
 pipeline freely and match responses to requests by position. There is no request id and no
@@ -50,6 +50,8 @@ waits for `a`'s answer before it sends `b`.
 | 14 | PERSIST | `key` | `Ok`, empty \| `NotFound`, empty |
 | 15 | TTL | `key` | `Ok, u64 ttl_ms` (0: no expiry) \| `NotFound`, empty |
 | 16 | TAKE | `u32 count, count × (u32 capacity, u64 refill_us, u32 klen, key)` | `Ok, u64 retry_us, u32 refused_by, count × u32 remaining` \| `TooLarge` |
+| 17 | INCR | `i64 delta, u64 ttl_ms, key` | `Ok, i64 sum` \| `TooLarge` |
+| 18 | DECR | `i64 delta, u64 ttl_ms, key` | `Ok, i64 difference` \| `TooLarge` |
 
 An unknown op byte is `UnknownOp`, and the connection stays open.
 
@@ -213,6 +215,31 @@ Clients re-send a `TTL` that may have reached a server whose connection was then
 do a `GET`, but not an `EXPIRE` or a `PERSIST`. A server that predates them answers them
 `UnknownOp`.
 
+### Counters
+
+`INCR` adds `delta`, a signed 64-bit integer, to the integer a key holds and answers the sum. `DECR`
+subtracts it and answers the difference. A key with no live entry counts as 0, and neither stops
+at 0.
+
+A counter is an ordinary value: a MessagePack integer in any of its forms, which is what the shipped
+clients store for one. So a `GET` reads it, a `SET` of an integer starts it, and nothing
+is kept beside it. The server writes the shortest form.
+
+- `ttl_ms` (0 for no expiry) is given only to the entry made for a missing key. One that is there
+  keeps its deadline and its early refresh window. So a counter with a TTL counts for that long from
+  its first change, and then starts over.
+- A value that is anything else is `BadRequest` and left as it was: a float, a string, a compressed
+  value, a rate limit bucket, an integer past `i64`. So is a result past `i64`.
+- The read and the write happen together under the shard's lock, so of several clients changing one
+  key none's change is lost. Both are writes of the key: they cancel a lease on it, and count as no
+  GET hit or miss.
+- Eviction can remove a counter at any time, and the next change then starts from 0. Do not count in
+  a cache what must be exact.
+
+In a batch with no room left in its reply for the result, the item is `TooLarge` and changes nothing.
+Clients do not re-send either op if it may have reached a server whose connection was then lost: it
+would count twice. A server that predates them answers them `UnknownOp`.
+
 ### Rate limits
 
 `TAKE` takes one token from each of `count` token buckets, 1 to 16, or from none of them if any is
@@ -256,7 +283,7 @@ body is ignored rather than validated, so a later client can attach something to
 | status | name | meaning |
 |---|---|---|
 | 0 | Ok | the op's answer; the body is what the op returns |
-| 1 | BadRequest | the body did not parse, or is a `TAKE` that cannot be served |
+| 1 | BadRequest | the body did not parse, or is a `TAKE`, an `INCR` or a `DECR` that cannot be served |
 | 2 | UnknownOp | no such op byte (or not one a batch allows) |
 | 3 | TooLarge | the entry does not fit, or its value would take the response (or a batch's reply) past the limit |
 | 4 | Unauthorized | wrong or missing token |
@@ -276,7 +303,7 @@ as a failure. `Lease` and
 
 A `BATCH` body is a count followed by that many nested frames, each one a complete request in
 the same `u8 op, u32 len, body` shape. Only GET, SET, SETEX, SETXF, ADD, DEL, GETDEL, LEASEGET,
-LEASESET, EXPIRE, PERSIST and TTL are allowed as items — a nested AUTH, PING, BATCH or TAKE is answered
+LEASESET, EXPIRE, PERSIST, TTL, INCR and DECR are allowed as items — a nested AUTH, PING, BATCH or TAKE is answered
 `UnknownOp` for that item alone.
 
 The response is a `count`, then one nested response frame per item, in the order the items were
@@ -369,6 +396,8 @@ POST /persist body: key                 -> 200, empty | 404, empty
 POST /ttl    body: key                  -> 200, body: u64 ttl_ms (0: no expiry) | 404, empty
 POST /take   body: u32 count, count × (u32 capacity, u64 refill_us, u32 klen, key)
                                         -> 200, body: u64 retry_us, u32 refused_by, count × u32 remaining
+POST /incr   body: i64 delta, u64 ttl_ms, key -> 200, body: i64 sum
+POST /decr   body: i64 delta, u64 ttl_ms, key -> 200, body: i64 difference
 POST /batch  body: items                -> 200, body: replies
 POST /ping                              -> 200, empty
 GET  /health                            -> 200, no body; never needs a token
@@ -544,7 +573,7 @@ its own fixture. Regenerate it with `UPDATE_RING_FIXTURE=1 cargo test -p oxicach
    individual frames.
 7. Refuse to send more than `MAX_ITEMS` items or a body over `MAX_FRAME`, so the server never has
    to.
-8. Never re-send a `LEASEGET`, an `ADD`, a `GETDEL` or a `TAKE` that may have reached a server whose
-   connection was then lost (see Leases, Add and Rate limits).
+8. Never re-send a `LEASEGET`, an `ADD`, a `GETDEL`, an `INCR`, a `DECR` or a `TAKE` that may have
+   reached a server whose connection was then lost (see Leases, Add, Counters and Rate limits).
 9. Send a TTL as whole milliseconds rounded up, at least 1 for any TTL the caller gave — even
    0 — because on the wire 0 means the entry never expires. The shipped clients do.

@@ -1,4 +1,5 @@
-//! The requests [`Cluster::get`], [`Cluster::set`] and
+//! The requests [`Cluster::get`], [`Cluster::set`], [`Cluster::incr`],
+//! [`Cluster::decr`] and
 //! [`Cluster::take_tokens`] hand back: builders
 //! that send nothing until awaited, each option a method that may be
 //! chained or left out.
@@ -11,6 +12,7 @@
 //! let locked: bool = c.set("lock", &me).ex(ttl).if_absent().await?;
 //! let user = c.get::<User>("k").await?;                    // Option<User>
 //! let lease = c.get::<User>("k").lease(hold).await?;       // Lease<User>
+//! let n: i64 = c.incr("hits", 1).ex(ttl).await?;           // `ttl` if it is new
 //! let r = c.take_tokens(&buckets).route("signup").await?;  // Tokens
 //! ```
 //!
@@ -366,6 +368,58 @@ impl<'a, K: AsRef<[u8]>, V: Serialize, E> IntoFuture for Set<'a, K, V, E, LeaseT
             wire::put_lease_set_key(buf, key, token, ttl, early);
             Op::LeaseSet
         })
+    }
+}
+
+/// An INCR or DECR of a key, given by [`Cluster::incr`] and
+/// [`Cluster::decr`]. Await it for what the counter now is, or first give a counter it makes a TTL with [`ex`](Self::ex).
+#[must_use = "an incr or decr sends nothing until it is awaited"]
+pub struct Incr<'a, E = Forever> {
+    cluster: &'a Cluster,
+    op: Op,
+    key: Body,
+    delta: i64,
+    /// Milliseconds, zero for no expiry.
+    ttl: u64,
+    _expiry: PhantomData<E>,
+}
+
+impl<'a> Incr<'a> {
+    pub(crate) fn new(cluster: &'a Cluster, op: Op, key: &[u8], delta: i64) -> Self {
+        Self {
+            cluster,
+            op,
+            key: Body::copy(key),
+            delta,
+            ttl: 0,
+            _expiry: PhantomData,
+        }
+    }
+
+    /// If the key is missing, have the counter made for it expire after
+    /// `ttl` (rounded up to whole milliseconds, and at least one). A counter
+    /// that is there keeps the TTL it has, or its lack of one, so one counts
+    /// for `ttl` from its first increment and then starts over.
+    pub fn ex(self, ttl: Duration) -> Incr<'a, Expires> {
+        Incr {
+            cluster: self.cluster,
+            op: self.op,
+            key: self.key,
+            delta: self.delta,
+            ttl: ttl_ms(ttl),
+            _expiry: PhantomData,
+        }
+    }
+}
+
+impl<'a, E> IntoFuture for Incr<'a, E> {
+    type Output = Result<i64>;
+    type IntoFuture = Pending<'a, i64>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        let body = wire::encode_incr(&self.key, self.delta, self.ttl);
+        self.cluster
+            .send(&self.key, self.op, body.into(), i64::reply)
     }
 }
 
