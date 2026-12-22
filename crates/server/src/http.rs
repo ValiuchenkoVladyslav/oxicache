@@ -17,6 +17,7 @@
 //! POST /ping                             -> 200, empty
 //! GET  /health                           -> 200, empty (no authentication)
 //! GET  /metrics                          -> 200, body: Prometheus text
+//! GET  /hotkeys                          -> 200, body: the hottest keys, as text (see [`hot`])
 //!
 //! 400 bad request | 401 unauthorized | 404 unknown path | 405 wrong method
 //! 413 too large   (the body is a UTF-8 message, as on TCP)
@@ -40,6 +41,7 @@ use oxicache_wire::{self as wire, Op, Status};
 
 use crate::error::Result;
 use crate::h1::{self, H1, Head, Method, Response, Verdict};
+use crate::hot;
 use crate::tcp::{self, MAX_FRAME, Options, Shared, Slot};
 use crate::worker::Session;
 
@@ -76,10 +78,10 @@ impl h1::App for Api {
             metrics,
             ..
         } = &*self.0;
-        // `None` is /metrics, read with GET; every op is a POST.
+        // `None` is a report, read with GET; every op is a POST.
         let op = match h.path {
             "/health" => return Verdict::Respond(Response::new(200, Bytes::new(), true)),
-            "/metrics" => None,
+            "/metrics" | "/hotkeys" => None,
             "/get" => Some(Op::Get),
             "/set" => Some(Op::Set),
             "/setex" => Some(Op::SetEx),
@@ -125,15 +127,21 @@ impl h1::App for Api {
                 limit: MAX_FRAME,
                 ctx: op as u8,
             },
-            None => Verdict::Respond(Response::new(
-                200,
-                Bytes::from(metrics.render(cache, limit.as_deref())),
-                false,
-            )),
+            None => {
+                let text = if h.path == "/hotkeys" {
+                    metrics.hot.render()
+                } else {
+                    metrics.render(cache, limit.as_deref())
+                };
+                Verdict::Respond(Response::new(200, Bytes::from(text), false))
+            }
         }
     }
 
     fn handle(&self, op: u8, body: &[u8]) -> Response {
+        if hot::due() {
+            self.0.metrics.hot.sample_request(op, body);
+        }
         // One frame, handed over and dropped: no full-size buffer, and the
         // frame header stripped without copying the body.
         let mut out = FrameWriter::with_capacity(256, wire::io::INLINE_BODY);
@@ -520,6 +528,53 @@ mod tests {
         ] {
             assert!(text.contains(line), "missing {line} in:\n{text}");
         }
+    }
+
+    /// Requests over both front ends of one server, in every shape they are
+    /// served in, end up in one report; the token never does.
+    #[tokio::test]
+    async fn hotkeys_reports_what_both_listeners_served() {
+        let cache = Arc::new(Cache::for_tests(16 << 20, 1));
+        let opts = opts();
+        let s = serve(&cache, opts.clone());
+        let tcp = tcp::Server::bind("127.0.0.1:0".parse().unwrap(), cache, opts)
+            .unwrap()
+            .start();
+        let mut c = connect(&s).await;
+        assert_eq!(call(&mut c, "GET", "/hotkeys", &[], b"").await.0, 401);
+        let mut c = connect(&s).await;
+        assert_eq!(call(&mut c, "POST", "/hotkeys", &AUTH, b"").await.0, 405);
+
+        let mut c = connect(&s).await;
+        // `call` writes the head and the body apart.
+        c.set_nodelay(true).unwrap();
+        for _ in 0..3000 {
+            assert_eq!(call(&mut c, "POST", "/get", &AUTH, b"web").await.0, 404);
+        }
+        let frame = |op: Op, body: &[u8]| {
+            let mut f = wire::encode_header(op as u8, body.len()).to_vec();
+            f.extend_from_slice(body);
+            f
+        };
+        let mut t = TcpStream::connect(tcp.local_addr()).await.unwrap();
+        let mut head = [0; wire::HEADER_LEN];
+        t.write_all(&frame(Op::Auth, b"s3cret")).await.unwrap();
+        t.read_exact(&mut head).await.unwrap();
+        // Sent again: answered, and still not a key.
+        let two = [frame(Op::Auth, b"s3cret"), frame(Op::Del, b"\x01tcp")].concat();
+        for _ in 0..3000 {
+            t.write_all(&two).await.unwrap();
+            t.read_exact(&mut head).await.unwrap();
+            t.read_exact(&mut head).await.unwrap();
+        }
+
+        let (st, body) = call(&mut c, "GET", "/hotkeys", &AUTH, b"").await;
+        assert_eq!(st, 200);
+        let text = String::from_utf8(body).unwrap();
+        assert!(text.starts_with("# "), "{text}");
+        assert!(text.contains("\t3\tweb\n"), "{text}");
+        assert!(text.contains("\t4\t\\x01tcp\n"), "{text}");
+        assert!(!text.contains("s3cret"), "{text}");
     }
 
     #[tokio::test]

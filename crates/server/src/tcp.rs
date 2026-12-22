@@ -24,6 +24,7 @@ use parking_lot::{Mutex, MutexGuard};
 use tracing::{debug, info, warn};
 
 use crate::error::{Error, Result};
+use crate::hot;
 use crate::metrics::Metrics;
 use crate::worker::{FrontId, NewConn, Next, Session, Waker, Warm, Workers};
 use oxicache_core::{
@@ -717,6 +718,10 @@ impl Session for FramedConn {
         (used, next)
     }
 
+    fn sample(&self, served: &[u8]) {
+        self.slot.metrics.hot.sample_frames(served);
+    }
+
     /// The keys of the complete frames, if there are no more than
     /// [`WARM_FRAMES`]: a deeper pipeline is [`prefetch_ahead`]'s.
     fn warm<'a>(&'a self, input: &'a [u8], warm: &mut Warm<'a>) {
@@ -775,6 +780,9 @@ impl Session for FramedConn {
     /// Answered as a SET that refuses its value: a `rebalance` since
     /// `vacant` may have shrunk the shards below it.
     fn filled(&mut self, v: Vacant, out: &mut FrameWriter) {
+        if hot::due() {
+            self.slot.metrics.hot.sample_key(v.key());
+        }
         stored(self.slot.cache.insert(v), &self.slot.metrics, out);
     }
 
