@@ -108,6 +108,8 @@ pub(crate) struct Warm<'a> {
     keys: [&'a [u8]; PREFETCH_MAX],
     /// Which of `keys` are read, a bit each (see [`Cache::prefetch`]).
     reads: u32,
+    /// Which of them have their entry rewritten, likewise.
+    rewrites: u32,
     n: usize,
     guard: &'a Guard,
 }
@@ -118,20 +120,23 @@ impl<'a> Warm<'a> {
             cache: None,
             keys: [&[]; PREFETCH_MAX],
             reads: 0,
+            rewrites: 0,
             n: 0,
             guard,
         }
     }
 
-    /// `key` will be looked up in `cache`, and with `read` its value read.
+    /// `key` will be looked up in `cache`, with `read` its value read, and
+    /// with `rewrite` the entry it has replaced, removed or given a deadline.
     #[inline]
-    pub(crate) fn key(&mut self, cache: &'a Cache, key: &'a [u8], read: bool) {
+    pub(crate) fn key(&mut self, cache: &'a Cache, key: &'a [u8], read: bool, rewrite: bool) {
         if self.n == PREFETCH_MAX || !self.cache.is_some_and(|c| std::ptr::eq(c, cache)) {
             self.flush();
             self.cache = Some(cache);
         }
         self.keys[self.n] = key;
         self.reads |= u32::from(read) << self.n;
+        self.rewrites |= u32::from(rewrite) << self.n;
         self.n += 1;
     }
 
@@ -141,10 +146,11 @@ impl<'a> Warm<'a> {
         if let Some(cache) = self.cache
             && self.n > 0
         {
-            cache.prefetch(&self.keys[..self.n], self.reads, self.guard);
+            cache.prefetch(&self.keys[..self.n], self.reads, self.rewrites, self.guard);
         }
         self.n = 0;
         self.reads = 0;
+        self.rewrites = 0;
     }
 }
 

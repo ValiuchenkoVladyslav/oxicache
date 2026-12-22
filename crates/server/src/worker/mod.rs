@@ -1022,7 +1022,10 @@ impl Worker {
     }
 
     fn drive_dirty(&mut self, guard: &Guard) {
-        for (idx, generation) in std::mem::take(&mut self.dirty) {
+        // Emptied and put back, to keep its allocation: this runs for every
+        // batch of completions, and nothing below marks a connection dirty.
+        let mut dirty = std::mem::take(&mut self.dirty);
+        for (idx, generation) in dirty.drain(..) {
             if self.conns.get_mut(idx, generation).is_none() {
                 continue;
             }
@@ -1031,6 +1034,8 @@ impl Worker {
             self.drive(&mut c, guard);
             self.settle(c);
         }
+        debug_assert!(self.dirty.is_empty());
+        self.dirty = dirty;
     }
 
     /// Hand received bytes to the connection.
