@@ -954,21 +954,31 @@ impl Index {
         };
         // Apply the path backwards, last hop first, so every slot is copied
         // out before it is overwritten.
+        let shift = || {
+            let (mut db, mut di) = dest;
+            for &(sb, si) in path.iter().rev() {
+                let w = t.bucket(sb).slot(si).load(Relaxed);
+                t.bucket(db).slot(di).store(w, Release);
+                (db, di) = (sb, si);
+            }
+            t.bucket(db).slot(di).store(new_word, Release);
+        };
         if published {
-            self.r.moving.fetch_add(1, Relaxed);
-            fence(Release);
-        }
-        let (mut db, mut di) = dest;
-        for &(sb, si) in path.iter().rev() {
-            let w = t.bucket(sb).slot(si).load(Relaxed);
-            t.bucket(db).slot(di).store(w, Release);
-            (db, di) = (sb, si);
-        }
-        t.bucket(db).slot(di).store(new_word, Release);
-        if published {
-            self.r.moving.fetch_add(1, Release);
+            self.moving(shift);
+        } else {
+            shift();
         }
         true
+    }
+
+    /// Run `f`, which moves published entries or tables: a reader that
+    /// misses meanwhile retries.
+    fn moving<R>(&self, f: impl FnOnce() -> R) -> R {
+        self.r.moving.fetch_add(1, Relaxed);
+        fence(Release);
+        let out = f();
+        self.r.moving.fetch_add(1, Release);
+        out
     }
 
     /// Random walk from one of the candidate buckets to a bucket with a
@@ -1021,11 +1031,10 @@ impl Index {
         let n = unsafe { &*old }.buckets.len() * 2;
         let fresh = Box::into_raw(Box::new(Table::new(n)));
         self.w.cursor.store(0, Relaxed);
-        self.r.moving.fetch_add(1, Relaxed);
-        fence(Release);
-        self.r.old.store(old, Release);
-        self.r.table.store(fresh, Release);
-        self.r.moving.fetch_add(1, Release);
+        self.moving(|| {
+            self.r.old.store(old, Release);
+            self.r.table.store(fresh, Release);
+        });
     }
 
     /// [`migrate`](Self::migrate) `buckets` buckets, and if an entry finds
@@ -1046,11 +1055,9 @@ impl Index {
         // SAFETY: the live table, which only this writer replaces.
         let t = unsafe { &*t };
         let b1 = o.home(hash);
-        self.r.moving.fetch_add(1, Relaxed);
-        fence(Release);
-        let moved = self.move_bucket(o, t, b1) && self.move_bucket(o, t, o.alt(b1, tag_of(hash)));
-        self.r.moving.fetch_add(1, Release);
-        moved
+        self.moving(|| {
+            self.move_bucket(o, t, b1) && self.move_bucket(o, t, o.alt(b1, tag_of(hash)))
+        })
     }
 
     /// Move up to `buckets` buckets of the outgrown table to the live one,

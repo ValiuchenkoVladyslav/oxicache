@@ -398,15 +398,20 @@ private interface, say) to be scrapeable.
 | `oxicache_used_bytes` | gauge | bytes held by cached entries, bookkeeping included |
 | `oxicache_capacity_bytes` | gauge | configured memory budget |
 | `oxicache_items` | gauge | entries currently cached |
+| `oxicache_slab_mapped_bytes` | gauge | slab memory that is resident: chunks and the pool |
+| `oxicache_slab_pool_bytes` | gauge | resident slab memory free for chunks of any size class |
+| `oxicache_slab_free_bytes` | gauge | free slab chunks that only their own size class can take |
+| `oxicache_slab_evacuating_spans` | gauge | slab spans whose entries are being moved out so their memory can be reused |
+| `oxicache_slab_moved_bytes_total` | counter | slab chunks that entries were moved into, in bytes |
+| `oxicache_large_bytes` | gauge | pages held by entries too large for the slab |
 | `oxicache_open_connections` | gauge | connections open, TCP and HTTP together |
 | `oxicache_max_connections` | gauge | configured cap on open connections |
 | `oxicache_uptime_seconds` | gauge | seconds since the server started |
 | `oxicache_build_info{version="…"}` | gauge | always 1; the version is the label |
 
-The three connection metrics are absent when the connection cap is lifted. Expired entries
-count in the byte and item gauges until they are reclaimed. Hits, misses, evictions, expiries
-and the byte/item gauges are summed over the shards when rendered; each item in a batch counts
-individually.
+Expired entries count in the byte and item gauges until they are reclaimed. Hits, misses,
+evictions, expiries and the byte/item gauges are summed over the shards when rendered; each item
+in a batch counts individually.
 
 ### Hot keys
 
@@ -500,7 +505,7 @@ its own fixture. Regenerate it with `UPDATE_RING_FIXTURE=1 cargo test -p oxicach
    individual frames.
 7. Refuse to send more than `MAX_ITEMS` items or a body over `MAX_FRAME`, so the server never has
    to.
-8. Never re-send a `LEASEGET` or an `ADD` that may have reached a server whose connection was
+8. Never re-send a `LEASEGET`, an `ADD` or a `GETDEL` that may have reached a server whose connection was
    then lost (see Leases and Add).
 9. Send a TTL as whole milliseconds rounded up, at least 1 for any TTL the caller gave — even
    0 — because on the wire 0 means the entry never expires. The shipped clients do.

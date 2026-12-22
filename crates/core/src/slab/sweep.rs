@@ -35,12 +35,6 @@ pub(crate) struct Unit {
     parked: Vec<usize>,
 }
 
-/// The spans of the unit at `at`.
-fn spans_of(at: usize) -> std::ops::Range<usize> {
-    let first = span_of(at);
-    first..first + (unit() >> SPAN_SHIFT)
-}
-
 impl Sweep {
     pub fn new() -> Self {
         flush_thread_cache();
@@ -51,17 +45,7 @@ impl Sweep {
             .clone()
             .filter(|s| !evacuating(s) && span(*s).carved.load(Relaxed) != 0)
             .collect();
-        for &s in &fresh {
-            span(s).evac.store(true, Relaxed);
-        }
-        EVACUATING.fetch_add(fresh.len(), Relaxed);
-        {
-            // As in `evacuate`: nothing is carved in them after this.
-            let mut pages = PAGES.lock();
-            for &s in &fresh {
-                pages.relist_span(s);
-            }
-        }
+        stop_carving(&fresh);
         // Sized up front: grown, it would be copied, at twice the memory.
         let listed_now = |c: &Mutex<Class>| {
             let c = c.lock();

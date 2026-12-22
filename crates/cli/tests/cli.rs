@@ -323,7 +323,6 @@ async fn set_takes_an_early_refresh_window() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn stats_reads_the_http_metrics() {
-    use oxicache_server::HttpServer;
     let cache = Arc::new(Cache::new(
         NonZeroUsize::new(64 << 20).unwrap(),
         NonZeroUsize::new(2).unwrap(),
@@ -332,7 +331,7 @@ async fn stats_reads_the_http_metrics() {
     let tcp = Server::bind("127.0.0.1:0".parse().unwrap(), cache.clone(), opts.clone())
         .unwrap()
         .start();
-    let http = HttpServer::bind("127.0.0.1:0".parse().unwrap(), cache, opts)
+    let http = Server::bind_http("127.0.0.1:0".parse().unwrap(), cache, opts)
         .unwrap()
         .start();
     let addr = tcp.local_addr().to_string();
@@ -388,7 +387,6 @@ async fn stats_reads_the_http_metrics() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn hot_names_the_hot_key() {
-    use oxicache_server::HttpServer;
     let cache = Arc::new(Cache::new(
         NonZeroUsize::new(64 << 20).unwrap(),
         NonZeroUsize::new(2).unwrap(),
@@ -397,7 +395,7 @@ async fn hot_names_the_hot_key() {
     let tcp = Server::bind("127.0.0.1:0".parse().unwrap(), cache.clone(), opts.clone())
         .unwrap()
         .start();
-    let http = HttpServer::bind("127.0.0.1:0".parse().unwrap(), cache, opts)
+    let http = Server::bind_http("127.0.0.1:0".parse().unwrap(), cache, opts)
         .unwrap()
         .start();
     let http_addr = http.local_addr().to_string();
@@ -428,7 +426,6 @@ async fn hot_names_the_hot_key() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn stats_over_tls() {
-    use oxicache_server::HttpServer;
     const SERVER_PEM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/tls/server.pem");
     const CA_PEM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/tls/ca.pem");
     let tls = oxicache_server::tls::server_config(std::path::Path::new(SERVER_PEM)).unwrap();
@@ -436,7 +433,7 @@ async fn stats_over_tls() {
         NonZeroUsize::new(64 << 20).unwrap(),
         NonZeroUsize::new(2).unwrap(),
     ));
-    let http = HttpServer::bind(
+    let http = Server::bind_http(
         "127.0.0.1:0".parse().unwrap(),
         cache,
         Options::new(b"t".to_vec()).tls(Some(tls)),

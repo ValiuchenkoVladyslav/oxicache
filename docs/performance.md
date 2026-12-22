@@ -4746,6 +4746,8 @@ only that nothing large got worse.
 `bench/ab/engine.sh`, 8 MiB, 11 runs: evicting writes +6 % instructions (2,802 → 2,974) and
 177 / 191 → 149 / 153 ns (min / median); with a TTL of 1 h +6 % and 193 / 205 → 156 / 162;
 overwrites of resident keys +0.4 % and GETs +0.1 %, times level. Evictions agree within 0.01 %.
+The script then counted the warm-up of the evicting scenarios with the measured loop, so their
+instruction counts here are too high to compare with later ones; the times are not affected.
 
 In process, 100 B values, ns per write (median of each run's best): runs of 16 overwriting 3M
 keys 212 → 117 (one shard), 224 → 144 (eight); runs of 16 evicting in 256 MiB 310 → 181; single

@@ -177,8 +177,6 @@ pub(crate) struct NewConn {
     pub front: FrontId,
     pub tls: Option<Arc<rustls::ServerConfig>>,
     pub session: Box<dyn Session>,
-    /// The TLS handshake must be done by then.
-    pub first: Instant,
 }
 
 enum Cmd {
@@ -508,8 +506,6 @@ struct Conn {
     state: State,
     /// The peer shut its write side (or the connection failed).
     eof: bool,
-    /// The TLS handshake's deadline.
-    first: Instant,
     deadline: Option<Instant>,
     /// The earliest timer heap entry for this connection, if any.
     timer: Option<Instant>,
@@ -868,7 +864,6 @@ impl Worker {
             ops: 0,
             state: State::Open,
             eof: false,
-            first: new.first,
             deadline: None,
             timer: None,
             dirty: false,
@@ -1183,10 +1178,8 @@ impl Worker {
         if c.io.idle() && c.io.session.idle_close() {
             return self.linger(c);
         }
-        c.deadline = match &c.tls {
-            Some(t) if t.is_handshaking() => Some(c.first),
-            _ => c.io.session.read_deadline(self.now),
-        };
+        // Bounds the TLS handshake too: a session starts under its fixed cap.
+        c.deadline = c.io.session.read_deadline(self.now);
     }
 
     /// Start writing what is queued, if anything; `true` if a send is now

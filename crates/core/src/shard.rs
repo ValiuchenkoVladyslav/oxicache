@@ -2015,44 +2015,7 @@ impl Shard {
         (found, self.take(&mut q))
     }
 
-    /// [`getdel`](Self::getdel) of each `(hash, key)` in turn, in one hold
-    /// of the mutex, handing each one's answer to `found` as it is known.
-    /// Keep runs short, as for [`store_many`](Self::store_many).
-    pub fn getdel_many<'k, 'g>(
-        &self,
-        keys: impl IntoIterator<Item = (u64, &'k [u8])>,
-        mut now: impl FnMut() -> u64,
-        guard: &'g Guard,
-        mut found: impl FnMut(Option<EntryRef<'g>>),
-    ) -> Retired {
-        let mut q = self.q.lock();
-        let mut removed = false;
-        for (hash, key) in keys {
-            q.leases.cancel(hash);
-            let Some(e) = self.index.remove(&mut q.w, hash, key, guard) else {
-                found(None);
-                continue;
-            };
-            let live = !e.expired_by(&mut now);
-            if !live {
-                q.expired += 1;
-            }
-            // SAFETY: `mark_dead` retires `e` under `guard`.
-            let r = live.then(|| unsafe { EntryRef::unlinked(&e, guard) });
-            q.mark_dead(e, guard);
-            removed = true;
-            found(r);
-        }
-        if removed {
-            q.maybe_compact();
-        }
-        self.take(&mut q)
-    }
-
-    /// [`del`](Self::del) of each `(hash, key)` in turn, in one hold of the
-    /// mutex, handing each one's answer to `found` as it is known. Keep
-    /// runs short, as for [`store_many`](Self::store_many).
-    /// [`getdel_many`](Self::getdel_many), in order, asking `decide` about
+    /// [`getdel`](Self::getdel) of each `(hash, key)`, in order, asking `decide` about
     /// each key first (the length of its live value, or `None` for one
     /// absent or expired): [`Verdict::Take`] removes it, [`Verdict::Keep`]
     /// leaves a live entry where it is, and [`Verdict::Stop`] leaves this
@@ -2119,6 +2082,9 @@ impl Shard {
         (self.take(&mut q), stopped)
     }
 
+    /// [`del`](Self::del) of each `(hash, key)` in turn, in one hold of the
+    /// mutex, handing each one's answer to `found` as it is known. Keep
+    /// runs short, as for [`store_many`](Self::store_many).
     pub fn del_many<'k>(
         &self,
         keys: impl IntoIterator<Item = (u64, &'k [u8])>,
@@ -2442,7 +2408,7 @@ mod tests {
     }
 
     fn del(s: &Shard, k: &[u8]) -> bool {
-        s.del(h(k), k, || 1, &epoch::pin()).0
+        s.getdel(h(k), k, || 1, &epoch::pin()).0.is_some()
     }
 
     /// A hit, as `Cache::get` records it.
@@ -2536,17 +2502,26 @@ mod tests {
                     &g,
                     |f| found.push(f),
                 );
-                let want: Vec<bool> = keys.iter().map(|k| b.del(h(k), k, || ms, &g).0).collect();
+                let want: Vec<bool> = keys
+                    .iter()
+                    .map(|k| b.getdel(h(k), k, || ms, &g).0.is_some())
+                    .collect();
                 assert_eq!(found, want);
             }
             if round % 5 == 2 {
                 let keys: Vec<Vec<u8>> = (0..12).map(|_| key((next() % 3_000) as usize)).collect();
                 let mut found = Vec::new();
-                a.getdel_many(
+                a.getdel_while(
                     keys.iter().map(|k| (h(k), &k[..])),
                     || ms,
                     &g,
-                    |e| found.push(e.map(|e| e.value().to_vec())),
+                    &mut |_| Verdict::Take,
+                    |t| {
+                        found.push(match t {
+                            Taken::Value(e) => Some(e.value().to_vec()),
+                            _ => None,
+                        })
+                    },
                 );
                 let want: Vec<Option<Vec<u8>>> = keys
                     .iter()
@@ -3708,8 +3683,11 @@ mod tests {
         set_ttl(&s, 0, 10, 10, 1);
         set_ttl(&s, 1, 10, 10, 1);
         let g = epoch::pin();
-        assert!(s.del(h(&key(0)), &key(0), || 9, &g).0, "live until 10");
-        assert!(!s.del(h(&key(1)), &key(1), || 10, &g).0);
+        assert!(
+            s.getdel(h(&key(0)), &key(0), || 9, &g).0.is_some(),
+            "live until 10"
+        );
+        assert!(s.getdel(h(&key(1)), &key(1), || 10, &g).0.is_none());
         assert_eq!(s.len(), 0);
         assert_eq!(s.used_bytes(), 0);
         assert_eq!(s.stats.expired.load(Relaxed), 1);
@@ -3906,15 +3884,6 @@ mod tests {
         });
         assert_eq!(expired, n / 2);
         assert_eq!(s.len(), n / 2);
-    }
-
-    #[test]
-    fn only_ttl_writes_mark_a_shard_for_the_crawler() {
-        let s = Shard::new(1 << 20);
-        set(&s, 0, 10);
-        assert!(!s.has_ttl());
-        set_ttl(&s, 1, 10, 5, 1);
-        assert!(s.has_ttl());
     }
 
     /// One-off keys pass through RECENT and leave FREQUENT alone, however

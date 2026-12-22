@@ -64,10 +64,6 @@ impl Tls {
         }))
     }
 
-    pub(super) fn is_handshaking(&self) -> bool {
-        self.conn.is_handshaking()
-    }
-
     /// Take received bytes, handing what they decrypt to, a record at a
     /// time, to `serve`. Returns whether the peer has closed its side, past
     /// which, as after an error, everything is dropped.
@@ -350,7 +346,7 @@ mod tests {
                 step,
                 served: Vec::new(),
             };
-            while p.client.is_handshaking() || p.server.is_handshaking() {
+            while p.client.is_handshaking() || p.server.conn.is_handshaking() {
                 p.feed_server().unwrap();
                 p.feed_client().unwrap();
             }

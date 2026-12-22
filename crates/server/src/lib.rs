@@ -18,9 +18,6 @@ mod uring;
 mod worker;
 
 pub use error::{Error, Result};
-pub use http::{Http, HttpServer};
 pub use metrics::Metrics;
 pub use oxicache_core::{Cache, Stats};
-pub use tcp::{
-    ConnLimit, DEFAULT_IDLE_TIMEOUT, DEFAULT_MAX_CONNECTIONS, Framed, Options, Running, Server,
-};
+pub use tcp::{ConnLimit, DEFAULT_IDLE_TIMEOUT, DEFAULT_MAX_CONNECTIONS, Options, Running, Server};

@@ -1515,6 +1515,25 @@ static EVACUATIONS: Mutex<Evacuations> = Mutex::new(Evacuations {
     pool_over_since: 0,
 });
 
+/// The spans of the unit at `at`.
+fn spans_of(at: usize) -> std::ops::Range<usize> {
+    let first = span_of(at);
+    first..first + (unit() >> SPAN_SHIFT)
+}
+
+/// Put `spans` under evacuation. Once the lock has been held with the flags
+/// up, no chunk is carved in them, so their chunks can be listed.
+fn stop_carving(spans: &[usize]) {
+    for &s in spans {
+        span(s).evac.store(true, Relaxed);
+    }
+    EVACUATING.fetch_add(spans.len(), Relaxed);
+    let mut pages = PAGES.lock();
+    for &s in spans {
+        pages.relist_span(s);
+    }
+}
+
 /// Start evacuating `spans`: nothing more is carved in them, and their
 /// free chunks leave their lists. All at once, so that each list is walked
 /// once however many spans there are.
@@ -1522,18 +1541,7 @@ fn evacuate(spans: &[usize]) {
     if spans.is_empty() {
         return;
     }
-    for &s in spans {
-        span(s).evac.store(true, Relaxed);
-    }
-    EVACUATING.fetch_add(spans.len(), Relaxed);
-    {
-        // Once this lock has been held with the flags up, no chunk is
-        // carved in the spans, so their chunks can be listed.
-        let mut pages = PAGES.lock();
-        for &s in spans {
-            pages.relist_span(s);
-        }
-    }
+    stop_carving(spans);
     let chunks: Vec<(usize, usize)> = spans.iter().flat_map(|&s| chunks_in(s)).collect();
     for class in classes_of(&chunks) {
         let size = class_size(class);
@@ -1783,14 +1791,12 @@ impl Pages {
         }
         // Chunk bytes of every resident unit that is not draining.
         let base = BASE.load(Relaxed);
-        let per = unit() >> SPAN_SHIFT;
         let mut units = Vec::new();
         for h in (base..base + self.next).step_by(unit()) {
             if self.cold.contains(&h) || unit_head(h).drain.load(Relaxed) {
                 continue;
             }
-            let first = span_of(h);
-            let used: usize = (first..first + per)
+            let used: usize = spans_of(h)
                 .map(|s| span(s).carved.load(Relaxed) as usize)
                 .sum();
             units.push((used, h));
@@ -1807,8 +1813,7 @@ impl Pages {
             unit_head(h).drain.store(true, Relaxed);
             self.draining.push((h, tick));
             self.relist(h, h + unit());
-            let first = span_of(h);
-            spans.extend(first..first + per);
+            spans.extend(spans_of(h));
         }
         spans
     }

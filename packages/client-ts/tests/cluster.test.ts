@@ -26,7 +26,7 @@ import {
   Reader,
   type Reply,
 } from "../src/wire";
-import { must } from "./must";
+import { keyOn, must } from "./must";
 import { over } from "./over";
 import {
   CA_PEM,
@@ -180,6 +180,26 @@ function fakes(n: number): { fakes: Fake[]; nodes: Node[] } {
   };
 }
 
+/** A cluster over three fake servers. */
+async function open(options: Partial<ClusterOptions> = {}) {
+  const { fakes: servers, nodes } = fakes(3);
+  const c = await cluster({ ...opts(nodes), ...options } as ClusterOptions);
+  return { servers, nodes, c };
+}
+
+/** Each of `keys` is on the server the ring names, and only there. */
+function onlyOnOwners(
+  c: Client,
+  servers: Fake[],
+  nodes: Node[],
+  keys: string[],
+): void {
+  for (const key of keys) {
+    const holders = nodes.filter((_, i) => must(servers[i]).store.has(key));
+    expect(holders.map((n) => n.name)).toEqual([c.nodeFor(key)]);
+  }
+}
+
 /** A cluster that drops a server after one failure. */
 const quick = { failures: 1, retryMs: 50 };
 
@@ -191,17 +211,10 @@ function counted(servers: Fake[]): void {
 
 describe("routing", () => {
   test("every key goes to the server the ring names, and only there", async () => {
-    const { fakes: servers, nodes } = fakes(3);
-    const c = await cluster({ ...opts(nodes) });
+    const { servers, nodes, c } = await open();
     const keys = Array.from({ length: 200 }, (_, i) => `user:${i}`);
     await Promise.all(keys.map((k, i) => c.set(k, i)));
-    for (const key of keys) {
-      const owner = c.nodeFor(key);
-      const holders = nodes
-        .map((n, i) => (must(servers[i]).store.has(key) ? n.name : null))
-        .filter((n) => n !== null);
-      expect(holders).toEqual([owner]);
-    }
+    onlyOnOwners(c, servers, nodes, keys);
     expect(await c.get<number>("user:7")).toBe(7);
     expect(servers.every((s) => s.store.size > 0)).toBe(true);
     expect(c.live()).toEqual(nodes.map((n) => n.name));
@@ -230,8 +243,7 @@ describe("routing", () => {
   });
 
   test("lease requests go to the key's owner", async () => {
-    const { fakes: servers, nodes } = fakes(3);
-    const c = await cluster({ ...opts(nodes) });
+    const { servers, nodes, c } = await open();
     for (let i = 0; i < 30; i++) {
       const key = `lease:${i}`;
       counted(servers);
@@ -246,25 +258,19 @@ describe("routing", () => {
   });
 
   test("an add goes to its key's server, alone and in a batch", async () => {
-    const { fakes: servers, nodes } = fakes(3);
-    const c = await cluster({ ...opts(nodes) });
+    const { servers, nodes, c } = await open();
     const keys = Array.from({ length: 30 }, (_, i) => `add:${i}`);
     expect(
       await c.batch(keys.map((k, i) => op.add(k, i, { ttl: 60_000 }))),
     ).toEqual(keys.map(() => true));
     expect(await c.add("single", 1)).toBe(true);
     expect(await c.add("single", 2)).toBe(false);
-    for (const key of [...keys, "single"]) {
-      const owner = nodes.findIndex((n) => n.name === c.nodeFor(key));
-      const holders = servers.filter((s) => s.store.has(key));
-      expect(holders).toEqual([must(servers[owner])]);
-    }
+    onlyOnOwners(c, servers, nodes, [...keys, "single"]);
     expect(await c.get<number>("add:3")).toBe(3);
   });
 
   test("expire, persist and ttl go to their key's server, alone and in a batch", async () => {
-    const { fakes: servers, nodes } = fakes(3);
-    const c = await cluster({ ...opts(nodes) });
+    const { servers, nodes, c } = await open();
     const keys = Array.from({ length: 30 }, (_, i) => `ttl:${i}`);
     await c.batch(keys.map((k) => op.set(k, 1)));
     expect(await c.batch(keys.map((k) => op.expire(k, 60_000)))).toEqual(
@@ -296,32 +302,24 @@ describe("routing", () => {
 
 describe("failover", () => {
   test("a server that stops answering is dropped and its keys move", async () => {
-    const { fakes: servers, nodes } = fakes(3);
-    const c = await cluster({ ...opts(nodes), failover: quick });
-    const key = Array.from({ length: 100 }, (_, i) => `key:${i}`).find(
-      (k) => c.nodeFor(k) === "10.0.0.0:4433",
-    );
-    await c.set(must(key), 1);
+    const { servers, c } = await open({ failover: quick });
+    const key = keyOn(c, "10.0.0.0:4433");
+    await c.set(key, 1);
     must(servers[0]).fail = new ClosedError();
 
-    expect(c.get(must(key))).rejects.toBeInstanceOf(ClosedError);
+    expect(c.get(key)).rejects.toBeInstanceOf(ClosedError);
     await Bun.sleep(0);
     expect(c.live()).toEqual(["10.0.0.1:4433", "10.0.0.2:4433"]);
-    expect(c.nodeFor(must(key))).not.toBe("10.0.0.0:4433");
+    expect(c.nodeFor(key)).not.toBe("10.0.0.0:4433");
     // Cold on the server that took it over: nothing is copied across.
-    expect(await c.get(must(key))).toBeNull();
-    await c.set(must(key), 2);
-    expect(await c.get<number>(must(key))).toBe(2);
+    expect(await c.get(key)).toBeNull();
+    await c.set(key, 2);
+    expect(await c.get<number>(key)).toBe(2);
   });
 
   test("a dropped server is let back in after the retry", async () => {
-    const { fakes: servers, nodes } = fakes(3);
-    const c = await cluster({ ...opts(nodes), failover: quick });
-    const key = must(
-      Array.from({ length: 100 }, (_, i) => `key:${i}`).find(
-        (k) => c.nodeFor(k) === "10.0.0.0:4433",
-      ),
-    );
+    const { servers, c } = await open({ failover: quick });
+    const key = keyOn(c, "10.0.0.0:4433");
     must(servers[0]).fail = new ClosedError();
     expect(c.get(key)).rejects.toBeInstanceOf(ClosedError);
     await Bun.sleep(0);
@@ -336,15 +334,8 @@ describe("failover", () => {
   });
 
   test("a cluster that is all down still tries the key's own server", async () => {
-    const { fakes: servers, nodes } = fakes(3);
-    const c = await cluster({ ...opts(nodes), failover: quick });
-    const keys = nodes.map((n) =>
-      must(
-        Array.from({ length: 200 }, (_, i) => `key:${i}`).find(
-          (k) => c.nodeFor(k) === n.name,
-        ),
-      ),
-    );
+    const { servers, nodes, c } = await open({ failover: quick });
+    const keys = nodes.map((n) => keyOn(c, n.name));
     for (const s of servers) s.fail = new ClosedError();
     const failed = await Promise.allSettled(keys.map((k) => c.get(k)));
     expect(failed.map((r) => r.status)).toEqual([
@@ -366,14 +357,9 @@ describe("failover", () => {
   });
 
   test("a refused call is not a failed server", async () => {
-    const { fakes: servers, nodes } = fakes(3);
-    const c = await cluster({ ...opts(nodes), failover: quick });
+    const { servers, c } = await open({ failover: quick });
     must(servers[0]).fail = new StatusError(Status.TooLarge, "too big");
-    const key = must(
-      Array.from({ length: 100 }, (_, i) => `key:${i}`).find(
-        (k) => c.nodeFor(k) === "10.0.0.0:4433",
-      ),
-    );
+    const key = keyOn(c, "10.0.0.0:4433");
     expect(c.set(key, 1)).rejects.toBeInstanceOf(StatusError);
     await Bun.sleep(0);
     expect(c.live().length).toBe(3);
@@ -381,13 +367,8 @@ describe("failover", () => {
   });
 
   test("without a policy a key never leaves its server", async () => {
-    const { fakes: servers, nodes } = fakes(3);
-    const c = await cluster({ ...opts(nodes), failover: null });
-    const key = must(
-      Array.from({ length: 100 }, (_, i) => `key:${i}`).find(
-        (k) => c.nodeFor(k) === "10.0.0.0:4433",
-      ),
-    );
+    const { servers, c } = await open({ failover: null });
+    const key = keyOn(c, "10.0.0.0:4433");
     must(servers[0]).fail = new ClosedError();
     expect(c.get(key)).rejects.toBeInstanceOf(ClosedError);
     await Bun.sleep(0);
@@ -401,11 +382,7 @@ describe("failover", () => {
     const { fakes: servers, nodes } = fakes(3);
     expect(DEFAULT_FAILOVER).toEqual({ failures: 2, retryMs: 30_000 });
     const c = await cluster({ ...opts(nodes) });
-    const key = must(
-      Array.from({ length: 100 }, (_, i) => `key:${i}`).find(
-        (k) => c.nodeFor(k) === "10.0.0.0:4433",
-      ),
-    );
+    const key = keyOn(c, "10.0.0.0:4433");
     must(servers[0]).fail = new ClosedError();
     expect(c.get(key)).rejects.toBeInstanceOf(ClosedError);
     await Bun.sleep(0);
@@ -421,11 +398,7 @@ describe("failover", () => {
     const server = must(servers[0]) as Fake & { setbacks: number };
     server.setbacks = 0;
     const c = await cluster({ ...opts(nodes) });
-    const key = must(
-      Array.from({ length: 100 }, (_, i) => `key:${i}`).find(
-        (k) => c.nodeFor(k) === "10.0.0.0:4433",
-      ),
-    );
+    const key = keyOn(c, "10.0.0.0:4433");
     // One lost connection fails five calls: one failure of the two allowed.
     server.fail = new ClosedError();
     server.setbacks = 1;
@@ -454,11 +427,7 @@ describe("failover", () => {
     server.setbacks = 0;
     server.isDead = false;
     const c = await cluster({ ...opts(nodes) });
-    const key = must(
-      Array.from({ length: 100 }, (_, i) => `key:${i}`).find(
-        (k) => c.nodeFor(k) === "10.0.0.0:4433",
-      ),
-    );
+    const key = keyOn(c, "10.0.0.0:4433");
     server.fail = new ClosedError();
     server.setbacks = 1;
     server.isDead = true;
@@ -485,11 +454,7 @@ describe("failover", () => {
       },
     };
     const c = await cluster({ ...opts([reopens, ...nodes.slice(1)]) });
-    const key = must(
-      Array.from({ length: 100 }, (_, i) => `key:${i}`).find(
-        (k) => c.nodeFor(k) === "10.0.0.0:4433",
-      ),
-    );
+    const key = keyOn(c, "10.0.0.0:4433");
     await c.set(key, 1);
     // Its token refused on a reconnect, say: the call fails and the
     // transport is closed, never to answer again.
@@ -507,8 +472,7 @@ describe("failover", () => {
   });
 
   test("ping reaches every server and reports the one that is down", async () => {
-    const { fakes: servers, nodes } = fakes(3);
-    const c = await cluster({ ...opts(nodes), failover: quick });
+    const { servers, c } = await open({ failover: quick });
     counted(servers);
     await c.ping();
     expect(servers.map((s) => s.seen)).toEqual([1, 1, 1]);
@@ -528,8 +492,7 @@ describe("failover", () => {
 
 describe("batches", () => {
   test("a batch is split over the servers and answered in order", async () => {
-    const { fakes: servers, nodes } = fakes(3);
-    const c = await cluster({ ...opts(nodes) });
+    const { servers, c } = await open();
     const keys = Array.from({ length: 30 }, (_, i) => `item:${i}`);
     expect(new Set(keys.map((k) => c.nodeFor(k))).size).toBe(3);
     counted(servers);
@@ -553,8 +516,7 @@ describe("batches", () => {
   });
 
   test("a set with a ttl goes to its key's server, alone and in a batch", async () => {
-    const { fakes: servers, nodes } = fakes(3);
-    const c = await cluster({ ...opts(nodes) });
+    const { servers, nodes, c } = await open();
     const keys = Array.from({ length: 30 }, (_, i) => `ttl:${i}`);
     await c.batch(keys.map((k, i) => op.set(k, i, { ttl: 1000 + i })));
     await c.set("single", 1, { ttl: 2 ** 33 });
@@ -570,8 +532,7 @@ describe("batches", () => {
   });
 
   test("a set with a window goes to its key's server, alone and in a batch", async () => {
-    const { fakes: servers, nodes } = fakes(3);
-    const c = await cluster({ ...opts(nodes) });
+    const { servers, nodes, c } = await open();
     const keys = Array.from({ length: 30 }, (_, i) => `xf:${i}`);
     await c.batch(
       keys.map((k, i) => op.set(k, i, { ttl: 60_000, early: 500 })),
@@ -588,13 +549,8 @@ describe("batches", () => {
   });
 
   test("a batch of one server's keys is one request to that server", async () => {
-    const { fakes: servers, nodes } = fakes(3);
-    const c = await cluster({ ...opts(nodes) });
-    const key = must(
-      Array.from({ length: 100 }, (_, i) => `key:${i}`).find(
-        (k) => c.nodeFor(k) === "10.0.0.1:4433",
-      ),
-    );
+    const { servers, c } = await open();
+    const key = keyOn(c, "10.0.0.1:4433");
     counted(servers);
     const [, value] = await c.batch([op.set(key, 1), op.get<number>(key)]);
     expect(value).toBe(1);
@@ -615,11 +571,7 @@ describe("batches", () => {
       ...opts(nodes),
       failover: { failures: 1, retryMs: 1000 },
     });
-    const key = must(
-      Array.from({ length: 100 }, (_, i) => `key:${i}`).find(
-        (k) => c.nodeFor(k) === "10.0.0.0:4433",
-      ),
-    );
+    const key = keyOn(c, "10.0.0.0:4433");
     // The clock stands still while the server is dropped, so its retry
     // deadline is exactly 1000 ms after `start`, however slow the runner.
     const realNow = Date.now;
@@ -649,8 +601,7 @@ describe("batches", () => {
   });
 
   test("a batch fails as a whole when one of its servers does", async () => {
-    const { fakes: servers, nodes } = fakes(3);
-    const c = await cluster({ ...opts(nodes), failover: quick });
+    const { servers, c } = await open({ failover: quick });
     const keys = Array.from({ length: 30 }, (_, i) => `item:${i}`);
     must(servers[0]).fail = new ClosedError();
     expect(c.batch(keys.map((k, i) => op.set(k, i)))).rejects.toBeInstanceOf(
@@ -667,8 +618,7 @@ describe("batches", () => {
   });
 
   test("a server that answers a batch short is a decode error", async () => {
-    const { fakes: servers, nodes } = fakes(3);
-    const c = await cluster({ ...opts(nodes) });
+    const { servers, nodes, c } = await open();
     must(servers[0]).miscount = true;
     const keys = Array.from({ length: 30 }, (_, i) => `item:${i}`);
     expect(c.batch(keys.map((k) => op.get(k)))).rejects.toThrow(REPLIES);
@@ -754,11 +704,7 @@ describe("opening and closing", () => {
     expect(c.live()).toEqual(["10.0.0.1:4433", "10.0.0.2:4433"]);
     // Once the retry is due it is opened again, and stays once it answers.
     await Bun.sleep(quick.retryMs + 10);
-    const key = must(
-      Array.from({ length: 100 }, (_, i) => `key:${i}`).find(
-        (k) => c.nodeFor(k) === "10.0.0.0:4433",
-      ),
-    );
+    const key = keyOn(c, "10.0.0.0:4433");
     await c.set(key, 1);
     expect(opens).toBe(2);
     expect(must(servers[0]).store.size).toBe(1);
@@ -787,8 +733,7 @@ describe("opening and closing", () => {
   });
 
   test("close ends every connection, and everything after it", async () => {
-    const { fakes: servers, nodes } = fakes(3);
-    const c = await cluster({ ...opts(nodes) });
+    const { servers, c } = await open();
     await c.set("k", 1);
     c.close();
     expect(servers.map((s) => s.isOpen)).toEqual([false, false, false]);
@@ -822,11 +767,7 @@ describe("opening and closing", () => {
       failover: quick,
     });
     await Bun.sleep(quick.retryMs + 10);
-    const key = must(
-      Array.from({ length: 100 }, (_, i) => `key:${i}`).find(
-        (k) => c.nodeFor(k) === "10.0.0.0:4433",
-      ),
-    );
+    const key = keyOn(c, "10.0.0.0:4433");
     const pending = c.get(key);
     await Bun.sleep(0);
     c.close();
@@ -1012,11 +953,7 @@ describe("over real servers", () => {
   test("a killed server's keys move, and move back when it returns", async () => {
     const dying = must(servers[0]);
     const name = `127.0.0.1:${dying.port}`;
-    const key = must(
-      Array.from({ length: 200 }, (_, i) => `moving:${i}`).find(
-        (k) => c.nodeFor(k) === name,
-      ),
-    );
+    const key = keyOn(c, name);
     await c.set(key, 1);
     await dying.stop();
     expect(c.get(key)).rejects.toBeInstanceOf(Error);

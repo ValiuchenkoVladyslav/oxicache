@@ -119,7 +119,7 @@ fn main() {
                 _ => Mode::Mixed,
             };
             // Warm up: fill and reach a steady state of evictions.
-            run_sets_warm(&c, mode, &mut rng, &val);
+            warm_up(&c, mode, &mut rng, &val);
             let s = c.stats();
             let t0 = Instant::now();
             run_sets(&c, mode, &mut rng, OPS, &val);
@@ -157,6 +157,6 @@ fn main() {
 }
 
 #[inline(never)]
-fn run_sets_warm(c: &Cache, mode: Mode, rng: &mut Rng, val: &[u8]) {
+fn warm_up(c: &Cache, mode: Mode, rng: &mut Rng, val: &[u8]) {
     sets(c, mode, rng, 200_000, val);
 }

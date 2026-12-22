@@ -7,7 +7,6 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createSocket } from "node:dgram";
 import { dns } from "../src/dns";
 import {
-  type Client,
   ClosedError,
   cluster,
   type Discovery,
@@ -17,7 +16,7 @@ import {
 } from "../src/index";
 import { tcp } from "../src/transport/tcp";
 import { Op, type Reply } from "../src/wire";
-import { must } from "./must";
+import { keyOn, must, until } from "./must";
 import { startServer } from "./server";
 
 const EMPTY = new Uint8Array(0);
@@ -111,23 +110,6 @@ class World implements Discovery {
     const target = this.lookups + n + 1;
     await until(() => this.lookups >= target);
   }
-}
-
-async function until(done: () => boolean): Promise<void> {
-  const deadline = Date.now() + 10_000;
-  while (!done()) {
-    if (Date.now() > deadline) throw new Error("never happened");
-    // biome-ignore lint/performance/noAwaitInLoops: polling is sequential by nature
-    await Bun.sleep(1);
-  }
-}
-
-function keyOn(c: Client, name: string): string {
-  return must(
-    Array.from({ length: 10_000 }, (_, i) => `key:${i}`).find(
-      (k) => c.nodeFor(k) === name,
-    ),
-  );
 }
 
 describe("a discovered cluster", () => {
