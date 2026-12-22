@@ -6,7 +6,6 @@
 
 use std::cell::OnceCell;
 use std::collections::BTreeSet;
-use std::net::SocketAddr;
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, PoisonError, RwLock, Weak};
@@ -22,7 +21,7 @@ use tokio::time::Instant;
 
 use crate::cmd::{Decode, Pending, Via};
 use crate::dns::{Answer, Dns, Members};
-use crate::ring::{Ring, canonical};
+use crate::ring::Ring;
 use crate::{Addr, Batch, Body, Client, Error, Expiry, Get, Outcome, Result, Set, Tls, lz4};
 
 /// What a cluster does with a server it cannot reach, as memcached
@@ -70,8 +69,9 @@ impl Default for Failover {
 /// One server of a cluster: its client, and what the failure policy knows
 /// about it.
 struct Node {
-    /// The server's canonical `host:port`: its name on the ring.
+    /// The server's name on the ring.
     name: Box<str>,
+    addr: Addr,
     client: Client,
     /// The client's [`setbacks`](Client::setbacks) count as of the last
     /// failure counted, so that the other calls that failed with it are
@@ -231,12 +231,13 @@ impl Dial {
         }
     }
 
-    /// The server `name` (canonical), not connected yet.
-    fn node(&self, name: &str) -> Arc<Node> {
+    /// The server `name` at `addr`, not connected yet.
+    fn node(&self, name: &str, addr: &Addr) -> Arc<Node> {
         Arc::new(Node {
             name: name.into(),
+            addr: addr.clone(),
             client: Client::lazy(
-                addr(name),
+                addr.clone(),
                 self.tls.clone(),
                 self.token.clone(),
                 self.keepalive,
@@ -320,7 +321,8 @@ impl Inner {
     }
 
     /// Put `joined` on the ring and take the servers named in `left` off
-    /// it; the others keep their connection and their health.
+    /// it; the others keep their connection and their health. One in both
+    /// is replaced: it moved, or its client was dead.
     fn swap(&self, joined: Vec<Arc<Node>>, left: &BTreeSet<String>) {
         // Only `watch` replaces the view, so it is still this one below.
         let mut nodes: Vec<_> = self
@@ -397,7 +399,9 @@ async fn watch(inner: Weak<Inner>, wake: Arc<Notify>, mut dns: Dns, dial: Dial, 
             let Some(inner) = inner.upgrade() else { return };
             for node in &inner.view().nodes {
                 if node.client.is_dead() && change.left.insert(node.name.to_string()) {
-                    change.joined.push(node.name.to_string());
+                    change
+                        .joined
+                        .push((node.name.to_string(), node.addr.clone()));
                 }
             }
         }
@@ -405,8 +409,8 @@ async fn watch(inner: Weak<Inner>, wake: Arc<Notify>, mut dns: Dns, dial: Dial, 
             continue;
         }
         let mut pings = JoinSet::new();
-        for name in &change.joined {
-            let node = dial.node(name);
+        for (name, at) in &change.joined {
+            let node = dial.node(name, at);
             pings.spawn(async move {
                 let ping = tokio::time::timeout(JOIN_TIMEOUT, node.client.ping()).await;
                 let up = matches!(ping, Ok(Ok(())));
@@ -433,21 +437,23 @@ async fn watch(inner: Weak<Inner>, wake: Arc<Notify>, mut dns: Dns, dial: Dial, 
 /// ring gives it.
 ///
 /// Cheap to clone, shared by any number of tasks, one pipelined connection
-/// per server. Every client of one cluster must be given the same servers
-/// or they will not agree on where a key lives; [`discover`](Self::discover)
-/// takes them from DNS and follows it. A server is `ip:port`,
-/// `[ipv6]:port` or `host:port`, and is hashed in canonical form (lowercase,
-/// IPv6 as RFC 5952 writes it, no leading zeros in the port; see
-/// `ring.rs`), so `[2001:DB8:0:0::1]:4433` and `[2001:db8::1]:4433`, or
-/// `Cache-A.:4433` and `cache-a:4433`, are one server, here and in the
-/// TypeScript client. Forms parsers disagree on (`127.1`, `010.0.0.1`, zone
-/// IDs) are refused. A host name is looked up again on every reconnect, so
-/// a server that moves to a new address is followed; it is never resolved
-/// to name it, so the ring does not move with DNS. A [`SocketAddr`] is
-/// taken too.
+/// per server.
+///
+/// A server is a name and an address, `("cache-0", "10.0.0.1:4433")`. The
+/// name places its keys on the ring, hashed as it is, case included; any
+/// text will do but the empty one. The address only says where this client
+/// connects. So every client of one cluster must be given the same names,
+/// or they will not agree on where a key lives, while each may reach the
+/// servers its own way: TypeScript ones over HTTP use another port, and
+/// clients elsewhere maybe other host names. [`discover`](Self::discover)
+/// takes the servers from DNS and follows it.
+///
+/// An address is a [`SocketAddr`](std::net::SocketAddr), `ip:port`, `[ipv6]:port` or `host:port`. A
+/// host name is looked up again on every reconnect, so a server that moves
+/// to a new address is followed.
 ///
 /// ```ignore
-/// let c = Cluster::connect(["10.0.0.1:4433", "cache-b:4433"], "s3cret").await?;
+/// let c = Cluster::connect([("a", "10.0.0.1:4433"), ("b", "cache-b:4433")], "s3cret").await?;
 /// c.set("user:7", &user).await?;
 /// let user = c.get::<User>("user:7").await?;
 /// ```
@@ -471,16 +477,16 @@ impl Cluster {
     /// server that accepts but never answers holds this up; see
     /// [`Failover`].
     ///
-    /// A server that is not `host:port` is an [`Error::Io`] of kind
-    /// `InvalidInput`, before anything is connected.
+    /// An address that is not `host:port`, or an empty name, is an
+    /// [`Error::Io`] of kind `InvalidInput`, before anything is connected.
     ///
-    /// Panics if `addrs` is empty or names the same address twice.
+    /// Panics if `servers` is empty or has the same name or address twice.
     pub async fn connect(
-        addrs: impl IntoIterator<Item = impl ToString>,
+        servers: impl IntoIterator<Item = (impl Into<String>, impl ToString)>,
         token: impl AsRef<[u8]>,
     ) -> Result<Self> {
         Self::connect_with(
-            addrs,
+            servers,
             None,
             token,
             Some(Failover::default()),
@@ -495,12 +501,12 @@ impl Cluster {
     /// Every server is checked against the one `tls.server_name`, so their
     /// certificates must all be issued for it (or carry every name).
     pub async fn connect_tls(
-        addrs: impl IntoIterator<Item = impl ToString>,
+        servers: impl IntoIterator<Item = (impl Into<String>, impl ToString)>,
         tls: Tls,
         token: impl AsRef<[u8]>,
     ) -> Result<Self> {
         Self::connect_with(
-            addrs,
+            servers,
             Some(tls),
             token,
             Some(Failover::default()),
@@ -517,13 +523,13 @@ impl Cluster {
     /// Panics, as [`connect`](Self::connect) does, and also if
     /// `keepalive` is zero, which would ping non-stop.
     pub async fn connect_with(
-        addrs: impl IntoIterator<Item = impl ToString>,
+        servers: impl IntoIterator<Item = (impl Into<String>, impl ToString)>,
         tls: Option<Tls>,
         token: impl AsRef<[u8]>,
         failover: Option<Failover>,
         keepalive: Duration,
     ) -> Result<Self> {
-        let cluster = Self::unopened(addrs, tls, token, failover, keepalive)?;
+        let cluster = Self::unopened(servers, tls, token, failover, keepalive)?;
         cluster.open().await?;
         Ok(cluster)
     }
@@ -583,49 +589,54 @@ impl Cluster {
         Ok(cluster)
     }
 
-    /// The cluster `addrs` describe, with nothing connected yet.
+    /// The cluster `servers` describe, with nothing connected yet.
     fn unopened(
-        addrs: impl IntoIterator<Item = impl ToString>,
+        servers: impl IntoIterator<Item = (impl Into<String>, impl ToString)>,
         tls: Option<Tls>,
         token: impl AsRef<[u8]>,
         failover: Option<Failover>,
         keepalive: Duration,
     ) -> Result<Self> {
-        // The ring is built from the canonical names, and two servers with
-        // one name (two spellings of one address, say) would sit on top of
-        // each other.
-        let names = addrs
+        let servers = servers
             .into_iter()
-            .map(|a| {
-                let a = a.to_string();
-                canonical(&a).map_err(|why| {
-                    Error::Io(std::io::Error::new(
+            .map(|(name, addr)| {
+                let (name, addr) = (name.into(), addr.to_string());
+                match Addr::parse(&addr) {
+                    Some(addr) if !name.is_empty() => Ok((name, addr)),
+                    _ => Err(Error::Io(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
-                        format!("cluster server {a:?}: {why}"),
-                    ))
-                })
+                        format!("cluster server {name:?} at {addr:?}: not a name and a host:port"),
+                    ))),
+                }
             })
-            .collect::<Result<Vec<String>>>()?;
-        assert!(!names.is_empty(), "a cluster needs at least one server");
-        let mut unique = names.clone();
-        unique.sort_unstable();
-        unique.dedup();
-        assert_eq!(unique.len(), names.len(), "duplicate server in a cluster");
+            .collect::<Result<Vec<_>>>()?;
+        assert!(!servers.is_empty(), "a cluster needs at least one server");
+        // Two servers with one name would sit on top of each other on the
+        // ring, and one server with two names would get two shares.
+        let names: BTreeSet<_> = servers.iter().map(|(name, _)| name).collect();
+        let addrs: BTreeSet<_> = servers.iter().map(|(_, addr)| addr).collect();
+        assert!(
+            names.len() == servers.len() && addrs.len() == servers.len(),
+            "duplicate server in a cluster"
+        );
         Ok(Self::of(
-            &names,
+            servers.iter().map(|(name, addr)| (name, addr)),
             &Dial::new(tls, token, keepalive),
             failover,
         ))
     }
 
-    /// The cluster of the servers `names`: canonical, each once, at least
+    /// The cluster of `servers`, names and addresses: each once, at least
     /// one.
     fn of<'a>(
-        names: impl IntoIterator<Item = &'a String>,
+        servers: impl IntoIterator<Item = (&'a String, &'a Addr)>,
         dial: &Dial,
         failover: Option<Failover>,
     ) -> Self {
-        let nodes = names.into_iter().map(|name| dial.node(name)).collect();
+        let nodes = servers
+            .into_iter()
+            .map(|(name, addr)| dial.node(name, addr))
+            .collect();
         Self {
             inner: Arc::new(Inner {
                 view: RwLock::new(Arc::new(View::new(nodes))),
@@ -677,7 +688,7 @@ impl Cluster {
         }
     }
 
-    /// Which server holds `key` right now, by canonical name: its own,
+    /// Which server holds `key` right now, by name: its own,
     /// or the one that took it over while that server is out of the ring.
     pub fn node_for(&self, key: impl AsRef<[u8]>) -> String {
         self.inner.pick(key.as_ref()).name.to_string()
@@ -921,7 +932,7 @@ fn merge(
 }
 
 impl std::fmt::Debug for Cluster {
-    /// The servers, each with the shape it is in: `10.0.0.1:4433 up`, or
+    /// The servers, each with the shape it is in: `cache-0 up`, or
     /// `down` for one the failure policy has dropped from the ring.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let now = self.inner.now();
@@ -934,16 +945,6 @@ impl std::fmt::Debug for Cluster {
                     .map(|n| format!("{} {}", n.name, if n.is_up(|| now) { "up" } else { "down" })),
             )
             .finish()
-    }
-}
-
-/// Where the client for server `name` (canonical) connects. A socket
-/// address is parsed once; anything else is a host name, resolved on every
-/// connect.
-fn addr(name: &str) -> Addr {
-    match name.parse::<SocketAddr>() {
-        Ok(addr) => Addr::Ip(addr),
-        Err(_) => Addr::Name(name.into()),
     }
 }
 
@@ -966,55 +967,65 @@ fn joined<T>(result: std::result::Result<T, tokio::task::JoinError>) -> T {
 mod tests {
     use super::*;
 
-    /// Callers spawn these; a `!Sync` local held across an await would
-    /// break that without failing anything else.
-    /// A name that is not `host:port`, or that parsers would read
-    /// differently, is refused before anything connects; two spellings of
-    /// one server are one server. The rules are `ring::canonical`'s.
+    /// The name places the keys, the address only says where to connect.
     #[test]
-    fn names_are_refused_or_canonical() {
-        let c = |names: &[&str]| Cluster::unopened(names, None, "t", None, wire::KEEPALIVE);
-        for bad in ["cache-a", "::1:4433", "127.1:4433", "[::1%eth0]:4433"] {
+    fn a_named_server_keeps_its_keys_at_any_address() {
+        let c = |servers: [(&str, &str); 2]| {
+            Cluster::unopened(servers, None, "t", None, wire::KEEPALIVE)
+        };
+        let a = c([("Cache-0", "10.0.0.1:4433"), ("кеш", "10.0.0.2:4433")]).unwrap();
+        let b = c([("кеш", "b.example:443"), ("Cache-0", "a.example:80")]).unwrap();
+        assert_eq!(a.live(), ["Cache-0", "кеш"]);
+        assert_eq!(b.inner.view().nodes[0].addr.to_string(), "b.example:443");
+        for i in 0..1000 {
+            let key = format!("key:{i}");
+            assert_eq!(a.node_for(&key), b.node_for(&key), "{key}");
+        }
+        for bad in [
+            ("", "10.0.0.1:4433"),
+            ("a", "cache-a"),
+            ("a", "::1:4433"),
+            ("a", "[cache-a]:4433"),
+            ("a", "cache-a:65536"),
+            ("a", ":4433"),
+        ] {
             assert!(
-                matches!(c(&[bad]), Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput),
-                "{bad}"
+                matches!(c([bad, ("b", "b:1")]), Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput),
+                "{bad:?}"
             );
         }
-        let ok = c(&["[2001:DB8:0:0::1]:4433", "Cache-A.:04433"]).unwrap();
-        assert_eq!(ok.live(), ["[2001:db8::1]:4433", "cache-a:4433"]);
     }
 
     #[test]
     #[should_panic(expected = "duplicate server")]
-    fn two_spellings_of_one_server_are_a_duplicate() {
-        let _ = Cluster::unopened(
-            ["[2001:db8::1]:4433", "[2001:DB8:0:0::1]:4433"],
-            None,
-            "t",
-            None,
-            wire::KEEPALIVE,
-        );
+    fn two_servers_with_one_name_are_a_duplicate() {
+        let servers = [("a", "10.0.0.1:4433"), ("a", "10.0.0.2:4433")];
+        let _ = Cluster::unopened(servers, None, "t", None, wire::KEEPALIVE);
+    }
+
+    #[test]
+    #[should_panic(expected = "duplicate server")]
+    fn one_server_with_two_names_is_a_duplicate() {
+        let servers = [("a", "10.0.0.1:4433"), ("b", "10.0.0.1:4433")];
+        let _ = Cluster::unopened(servers, None, "t", None, wire::KEEPALIVE);
     }
 
     /// Socket addresses are parsed once; host names are kept to be looked
     /// up.
     #[test]
-    fn names_connect_where_they_say() {
+    fn servers_connect_where_they_say() {
         assert!(matches!(
-            addr("[2001:db8::1]:4433"),
-            Addr::Ip(a) if a == "[2001:DB8:0:0::1]:4433".parse().unwrap()
+            Addr::parse("[2001:db8::1]:4433"),
+            Some(Addr::Ip(a)) if a == "[2001:db8::1]:4433".parse().unwrap()
         ));
-        assert!(matches!(
-            addr("[::ffff:102:304]:1"),
-            Addr::Ip(a) if a == "[::ffff:1.2.3.4]:1".parse().unwrap()
-        ));
-        assert!(matches!(addr("cache-a:4433"), Addr::Name(n) if &*n == "cache-a:4433"));
+        assert!(
+            matches!(Addr::parse("cache-a:4433"), Some(Addr::Name(n)) if &*n == "cache-a:4433")
+        );
     }
 
-    /// A cluster routes by its servers' canonical names, so it lands every
-    /// key of `testdata/ring.tsv` where the fixture (and so the TypeScript
-    /// client) says: host names and addresses written in non-canonical form
-    /// included, with and without a server down.
+    /// A cluster routes by its servers' names, so it lands every key of
+    /// `testdata/ring.tsv` where the fixture (and so the TypeScript client)
+    /// says, with and without a server down.
     #[test]
     fn a_cluster_routes_as_the_shared_fixture_says() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/ring.tsv");
@@ -1031,64 +1042,33 @@ mod tests {
                 .collect()
         };
         let nodes: Vec<&str> = field("node").iter().map(|r| r[0]).collect();
-        assert!(nodes.contains(&"cache-a:4433"), "a host name");
-        assert!(
-            nodes.contains(&"[2001:DB8:0:0::1]:4433"),
-            "an IPv6 address as nobody prints it"
-        );
-        let canon: Vec<String> = nodes.iter().map(|n| canonical(n).unwrap()).collect();
         let policy = Failover {
             failures: NonZeroU32::new(1).unwrap(),
             retry: Duration::from_secs(3600),
         };
-        let c = Cluster::unopened(&nodes, None, "t", Some(policy), wire::KEEPALIVE).unwrap();
-        assert_eq!(c.live(), canon, "named canonically, in order");
+        let c = {
+            let servers = nodes
+                .iter()
+                .zip(1..)
+                .map(|(n, port)| (*n, format!("a:{port}")));
+            Cluster::unopened(servers, None, "t", Some(policy), wire::KEEPALIVE).unwrap()
+        };
+        assert_eq!(c.live(), nodes, "in order");
         let routes = field("route");
         assert!(!routes.is_empty());
         for r in &routes {
             assert_eq!(c.node_for(r[0]), r[1], "{}", r[0]);
         }
         let down = field("down")[0][0];
-        let i = canon.iter().position(|n| n == down).unwrap();
+        let i = nodes.iter().position(|n| *n == down).unwrap();
         c.inner.view().nodes[i].drop_out(policy, c.inner.now());
         for r in field("route-down") {
             assert_eq!(c.node_for(r[0]), r[1], "{} with {down} down", r[0]);
         }
     }
 
-    /// Two spellings of one address are one name, and so one ring.
-    #[test]
-    fn spellings_of_an_address_hash_the_same() {
-        let written = ["10.0.0.1:4433", "[2001:DB8:0:0::1]:4433", "Cache-A.:04433"];
-        let printed = ["10.0.0.1:4433", "[2001:db8::1]:4433", "cache-a:4433"];
-        let c =
-            |names: &[&str]| Cluster::unopened(names, None, "t", None, wire::KEEPALIVE).unwrap();
-        let (a, b) = (c(&written), c(&printed));
-        for i in 0..1000 {
-            let key = format!("key:{i}");
-            assert_eq!(a.node_for(&key), b.node_for(&key), "{key}");
-        }
-    }
-
-    /// A name that is not `host:port` is refused before anything is
-    /// connected, rather than failing every call as a server that is down.
-    #[test]
-    fn a_malformed_server_is_refused() {
-        let err = Cluster::unopened(
-            ["10.0.0.1:4433", "cache-a"],
-            None,
-            "t",
-            None,
-            wire::KEEPALIVE,
-        )
-        .err()
-        .unwrap();
-        assert!(
-            matches!(&err, Error::Io(e) if e.kind() == std::io::ErrorKind::InvalidInput),
-            "{err:?}"
-        );
-    }
-
+    /// Callers spawn these; a `!Sync` local held across an await would
+    /// break that without failing anything else.
     #[allow(dead_code)]
     fn futures_are_send(c: &Cluster, b: Batch) {
         fn send<T: Send>(_: T) {}
@@ -1100,7 +1080,13 @@ mod tests {
     fn node() -> Node {
         Node {
             name: "127.0.0.1:1".into(),
-            client: Client::lazy(addr("127.0.0.1:1"), None, Bytes::new(), wire::KEEPALIVE),
+            addr: Addr::parse("127.0.0.1:1").unwrap(),
+            client: Client::lazy(
+                Addr::parse("127.0.0.1:1").unwrap(),
+                None,
+                Bytes::new(),
+                wire::KEEPALIVE,
+            ),
             counted: AtomicU64::new(0),
             health: AtomicU64::new(HEALTHY),
         }
@@ -1111,8 +1097,14 @@ mod tests {
     #[tokio::test]
     async fn a_request_too_large_to_send_is_not_an_answer() {
         let policy = Failover::default();
-        let c =
-            Cluster::unopened(["127.0.0.1:1"], None, "t", Some(policy), wire::KEEPALIVE).unwrap();
+        let c = Cluster::unopened(
+            [("a", "127.0.0.1:1")],
+            None,
+            "t",
+            Some(policy),
+            wire::KEEPALIVE,
+        )
+        .unwrap();
         c.inner.view().nodes[0].drop_out(policy, c.inner.now());
         let key = vec![0; wire::MAX_FRAME + 1];
         let refused = c.del(&key).await;

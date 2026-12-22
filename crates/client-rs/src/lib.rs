@@ -274,16 +274,27 @@ impl std::fmt::Debug for Tls {
     }
 }
 
-/// Where a client connects. A [`Cluster`] server is named by a string,
-/// which may be `host:port`: that one is looked up again on every
-/// (re)connect, so a name whose address changes is followed.
-#[derive(Clone, Debug)]
+/// Where a client connects. A [`Cluster`] server may be at a host name, as
+/// `host:port`: that one is looked up again on every (re)connect, so a name
+/// whose address changes is followed.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Addr {
     Ip(SocketAddr),
     Name(Box<str>),
 }
 
 impl Addr {
+    /// Read `host:port`; `None` if it is not that. An IPv6 address without
+    /// brackets is not: its last group could be the port.
+    pub(crate) fn parse(s: &str) -> Option<Self> {
+        if let Ok(addr) = s.parse() {
+            return Some(Self::Ip(addr));
+        }
+        let (host, port) = s.rsplit_once(':')?;
+        port.parse::<u16>().ok()?;
+        (!host.is_empty() && !host.contains([':', '[', ']'])).then(|| Self::Name(s.into()))
+    }
+
     /// Open a TCP connection, trying every address a name resolves to in
     /// turn, as [`TcpStream::connect`] does.
     async fn connect(&self) -> std::io::Result<TcpStream> {

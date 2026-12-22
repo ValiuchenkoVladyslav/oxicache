@@ -124,7 +124,9 @@ async fn batches_are_compressed_by_the_client_that_sends_them() {
 async fn a_cluster_compresses_too() {
     let servers = [serve(), serve()];
     let addrs = servers.each_ref().map(|(s, _)| s.local_addr());
-    let plain = Cluster::connect(addrs, "t").await.unwrap();
+    let plain = Cluster::connect(addrs.map(|a| (a.to_string(), a)), "t")
+        .await
+        .unwrap();
     let c = plain.clone().compress_above(100);
     let value = text(1000);
     let is_packed = |key: &str| {

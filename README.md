@@ -285,13 +285,13 @@ know nothing of each other: no proxy, no replication and no data failover.
 
 ```rust
 let cache = Cluster::connect(
-    ["10.0.0.1:4433", "10.0.0.2:4433", "10.0.0.3:4433"],   // the ring identity: host:port
+    [("cache-0", "10.0.0.1:4433"), ("cache-1", "10.0.0.2:4433"), ("cache-2", "10.0.0.3:4433")],
     "s3cret",
 ).await?;
 cache.set("user:7", &user).await?;                   // goes to whichever server owns the key
 let user = cache.get::<User>("user:7").await?;
 let out = cache.batch(b).await?;                     // one request per server, answered in order
-cache.node_for("user:7");                            // 10.0.0.2:4433
+cache.node_for("user:7");                            // "cache-1"
 cache.live();                                        // the servers still in the ring
 ```
 
@@ -300,22 +300,37 @@ import { Client, cluster } from "@oxicache/client";
 import { tcp } from "@oxicache/client/transport/tcp";
 
 const ring = await cluster({
-  servers: ["10.0.0.1:4433", "10.0.0.2:4433", "10.0.0.3:4433"],   // as the Rust client takes them
+  servers: [
+    { name: "cache-0", addr: "10.0.0.1:4433" },
+    { name: "cache-1", addr: "10.0.0.2:4433" },
+    { name: "cache-2", addr: "10.0.0.3:4433" },
+  ],
   open: (host, port) => tcp({ host, port, token: "s3cret" }),       // or http, for HTTP listeners
 });
 const c = await Client.connect(ring);                 // the cluster is itself a Transport
 await c.set("user:7", user);
-ring.nodeFor("user:7");                               // "10.0.0.2:4433"
+ring.nodeFor("user:7");                               // "cache-1"
 ring.live();
 ```
 
-A cluster has the same API as one server. Both clients hash each server's `host:port` in one
-canonical form (lowercase, IPv6 as RFC 5952 writes it, no leading zeros in the port), so
-`[2001:DB8:0:0::1]:4433` and `[2001:db8::1]:4433` are one server; forms parsers disagree on, such
-as `127.1` or `010.0.0.1`, are refused. A host name such as `cache-a:4433` is fine, and never
-resolved to name the server (the ring would move with DNS): the Rust client looks it up again on
-every reconnect. Naming one server `cache-a:4433` in one client and `10.0.0.1:4433` in another
-still gives two rings.
+A cluster has the same API as one server. A server's **name** decides which keys it holds, so every
+client has to use the same names; they are compared as they are, case included. The **address** is only
+where this client connects, and clients may reach one server at different ports or host names. An edge
+function shares the cluster above over HTTP:
+
+```ts
+const ring = await cluster({
+  servers: [
+    { name: "cache-0", addr: "cache-0.example.com:4434" },
+    { name: "cache-1", addr: "cache-1.example.com:4434" },
+    { name: "cache-2", addr: "cache-2.example.com:4434" },
+  ],
+  open: (host, port) => http({ host, port, token: "s3cret" }),
+});
+```
+
+An address is `host:port`, with an IPv6 address in brackets. The Rust client looks a host name up again on every reconnect. Giving two
+servers one name, or one address two names, is an error.
 
 ### Servers from DNS
 
@@ -339,12 +354,16 @@ const ring = await cluster({
 });
 ```
 
-**Use SRV records for a cluster.** They name each server's host and port, and that `host:port` is
-its name on the ring, exactly as if it were in the list: a server that comes back on another
-address keeps its keys. `Dns::host("cache.internal", 4433)`, or `dns({ host, port })`, reads A
+**Use SRV records for a cluster.** They name each server's host and port, and the host, without
+the port, is its name on the ring: a server that comes back on another address keeps its keys, and
+clients that look up the HTTP port's records agree with those that look up the TCP port's.
+`Dns::host("cache.internal", 4433)`, or `dns({ host, port })`, reads A
 records (AAAA if there are none) and needs no feature, but there a server *is* its address, and one
 that comes back on another gets other keys, cold. Use it for one server or a quick setup.
 
+- `Dns::name_by(|host, port| ..)`, or `dns({ nameBy: (host, port) => .. })`, names the servers
+  otherwise: it is needed if several share a host (two servers with one name are a failed lookup), or if
+  other clients know them by other names.
 - A server that appears joins at once (out of the ring for the failover's retry time if it does
   not answer a ping within 2 s). One that disappears leaves once it was missing from 3 scheduled
   answers in a row (`remove_after` / `removeAfter`).

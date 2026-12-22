@@ -19,8 +19,8 @@
  */
 import { isIP, connect as netConnect, type Socket } from "node:net";
 import { checkServerIdentity, connect as tlsConnect } from "node:tls";
+import { joinAddr } from "../addr.js";
 import { lz4 } from "../lz4.js";
-import { server } from "../ring.js";
 import {
   ClosedError,
   type Compression,
@@ -45,8 +45,7 @@ import {
 export interface TcpOptions {
   /**
    * The server's host: a name, an IPv4 address, or an IPv6 address without
-   * brackets. Checked and written in canonical form by the cluster's rules
-   * (`canonicalName`), with `port`: a `RangeError` for one they refuse.
+   * brackets. A `RangeError` for what cannot be one.
    */
   host: string;
   /** The server's port, 0 to 65535. */
@@ -413,7 +412,8 @@ export class TcpTransport implements Transport {
         `compressAbove must be a number of bytes, got ${compressAbove}`,
       );
     }
-    const { host, port } = server(opts.host, opts.port);
+    const { host, port } = opts;
+    joinAddr(host, port); // refuses a bad one before connecting
     const t = new TcpTransport(
       host,
       port,

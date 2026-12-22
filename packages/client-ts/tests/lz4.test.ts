@@ -135,7 +135,7 @@ describe("clients", () => {
   test("in a cluster compress as its servers' transports do", async () => {
     const c = await Client.connect(
       await cluster({
-        servers: [`127.0.0.1:${server.port}`],
+        servers: [{ name: "a", addr: `127.0.0.1:${server.port}` }],
         open: (host, port) =>
           tcp({ host, port, token: "any", compressAbove: 100 }),
       }),

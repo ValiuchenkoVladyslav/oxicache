@@ -30,7 +30,7 @@ function build(): Promise<void> {
   return built;
 }
 
-/** A loopback port that was free a moment ago. */
+/** A loopback port that was free a moment ago: for one nobody listens on. */
 export function freePort(): number {
   const l = Bun.listen({
     hostname: "127.0.0.1",
@@ -42,36 +42,48 @@ export function freePort(): number {
   return port;
 }
 
-/** Resolves once something accepts on `port`, rejects after `timeoutMs`. */
-async function waitForListen(
-  port: number,
-  alive: () => boolean,
+/** What a server logs for each listener it has bound, and to which port. */
+const LISTENING = /listening \((tcp|http)\) addr=\S+:(\d+)/g;
+
+/**
+ * The ports a server says it listens on, read from its log; rejects if it exits
+ * first, or says nothing for `timeoutMs`. The log is read to its end after
+ * that, so that the server never waits for room in the pipe.
+ */
+function listening(
+  log: ReadableStream<Uint8Array>,
   timeoutMs = 10_000,
-): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (!alive()) throw new Error("server exited before listening");
-    // biome-ignore lint/performance/noAwaitInLoops: polling is sequential by nature
-    const ok = await new Promise<boolean>((resolve) => {
-      const fail = () => resolve(false);
-      Bun.connect({
-        hostname: "127.0.0.1",
-        port,
-        socket: {
-          open(s) {
-            s.end();
-            resolve(true);
-          },
-          data: ignore,
-          error: fail,
-          connectError: fail,
-        },
-      }).catch(fail);
-    });
-    if (ok) return;
-    await Bun.sleep(20);
-  }
-  throw new Error(`server did not listen on ${port} within ${timeoutMs} ms`);
+): Promise<{ port: number; httpPort: number }> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new Error(`server not listening within ${timeoutMs} ms`)),
+      timeoutMs,
+    );
+    const read = async () => {
+      const utf8 = new TextDecoder();
+      let text: string | null = "";
+      for await (const chunk of log) {
+        if (text === null) continue;
+        text += utf8.decode(chunk, { stream: true });
+        // Whole lines only: a chunk may end within a port.
+        const lines = text.slice(0, text.lastIndexOf("\n") + 1);
+        const ports = new Map(
+          [...lines.matchAll(LISTENING)].map((m) => [m[1], Number(m[2])]),
+        );
+        const port = ports.get("tcp");
+        const httpPort = ports.get("http");
+        if (port === undefined || httpPort === undefined) continue;
+        clearTimeout(timer);
+        resolve({ port, httpPort });
+        text = null;
+      }
+      // Nothing changes if it has listened.
+      reject(new Error("server exited before listening"));
+    };
+    read()
+      .catch(reject)
+      .finally(() => clearTimeout(timer));
+  });
 }
 
 export interface TestServer {
@@ -86,24 +98,27 @@ export interface TestServer {
 }
 
 /**
- * Start a server on random loopback ports (TCP and HTTP) and wait until it is
- * listening. `env` adds to or overrides its `OXICACHE_*` defaults (token
+ * Start a server on loopback ports of its own choosing (TCP and HTTP) and wait
+ * until it is listening: a port picked here could be taken by the time the
+ * server binds it. `env` adds to or overrides its `OXICACHE_*` defaults (token
  * `any`); `port` pins the TCP port, so a restart lands where a client expects.
  */
 export async function startServer(
   env: Record<string, string> = {},
-  port = freePort(),
+  port = 0,
 ): Promise<TestServer> {
   await build();
-  const httpPort = freePort();
   const proc = Bun.spawn([bin], {
     cwd: root,
-    stdout: "ignore",
+    stdout: "pipe",
     stderr: "ignore",
     env: {
       ...process.env,
+      // The log is read: plain, and with the lines that name the ports.
+      NO_COLOR: "1",
+      RUST_LOG: "info",
       OXICACHE_TCP_ADDR: `127.0.0.1:${port}`,
-      OXICACHE_HTTP_ADDR: `127.0.0.1:${httpPort}`,
+      OXICACHE_HTTP_ADDR: "127.0.0.1:0",
       OXICACHE_CAPACITY: "256M",
       OXICACHE_TOKEN: "any",
       ...env,
@@ -114,20 +129,19 @@ export async function startServer(
     await proc.exited;
   };
   try {
-    await waitForListen(port, () => proc.exitCode === null);
+    const bound = await listening(proc.stdout);
+    return {
+      ...bound,
+      http: {
+        host: "127.0.0.1",
+        port: bound.httpPort,
+        tls: Boolean(env.OXICACHE_TLS_CERT),
+      },
+      proc,
+      stop,
+    };
   } catch (e) {
     await stop();
     throw e;
   }
-  return {
-    port,
-    httpPort,
-    http: {
-      host: "127.0.0.1",
-      port: httpPort,
-      tls: Boolean(env.OXICACHE_TLS_CERT),
-    },
-    proc,
-    stop,
-  };
 }

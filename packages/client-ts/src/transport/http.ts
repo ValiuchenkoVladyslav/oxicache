@@ -3,7 +3,7 @@
  * body, the op as the path. Runs anywhere `fetch` does (Bun, Node 22+, edge
  * runtimes, lambdas); nothing here touches a socket API.
  */
-import { server } from "../ring.js";
+import { joinAddr } from "../addr.js";
 import {
   ClosedError,
   StatusError,
@@ -21,9 +21,7 @@ import {
 export interface HttpOptions {
   /**
    * The host of the server's HTTP listener: a name, an IPv4 address, or an
-   * IPv6 address without brackets. Checked and written in canonical form by
-   * the cluster's rules (`canonicalName`), with `port`: a `RangeError` for
-   * one they refuse.
+   * IPv6 address without brackets. A `RangeError` for what cannot be one.
    */
   host: string;
   /** The HTTP listener's port (its `--http-addr`), 0 to 65535. */
@@ -120,8 +118,8 @@ class HttpTransport implements Transport {
   private readonly inFlight = new Set<AbortController>();
 
   constructor(opts: HttpOptions) {
-    const { name } = server(opts.host, opts.port);
-    this.base = `${opts.tls ? "https" : "http"}://${name}`;
+    const addr = joinAddr(opts.host, opts.port);
+    this.base = `${opts.tls ? "https" : "http"}://${addr}`;
     this.fetch = opts.fetch ?? globalThis.fetch;
     // No content type: neither side looks at one.
     this.init = {

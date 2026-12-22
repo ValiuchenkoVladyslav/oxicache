@@ -4,6 +4,7 @@
  * Edge runtimes have no DNS to ask, so this is an entry point of its own.
  */
 import { Resolver } from "node:dns/promises";
+import { joinAddr } from "./addr.js";
 import type { Discovery } from "./discovery.js";
 
 /**
@@ -15,8 +16,9 @@ export type DnsName =
       /**
        * The name of SRV records, such as
        * `_oxicache._tcp.cache.prod.svc.cluster.local`: the one to use for a
-       * cluster. Each record names a host and a port, and `host:port` is the
-       * server's name on the ring, so a server that comes back on another
+       * cluster. Each record names a host and a port, and the host is the
+       * server's name on the ring, so clients that look up another port of the
+       * same servers agree with this one, and a server that comes back on another
        * address keeps its keys (on Kubernetes, a StatefulSet's pods behind a
        * headless Service). Priorities and weights are ignored: every client
        * has to put the same servers on its ring, each for an equal share.
@@ -39,6 +41,13 @@ export type DnsName =
     };
 
 export type DnsOptions = DnsName & {
+  /**
+   * The name on the ring of the server at `host` (a name in lowercase,
+   * without a trailing dot, or an IP address) and `port`, instead of just the host: for servers
+   * that share a host, or that other clients know by another host name. Two
+   * servers given one name are a failed lookup. The Rust client's `Dns::name_by`.
+   */
+  readonly nameBy?: (host: string, port: number) => string;
   /** Milliseconds between lookups; 30 s by default. */
   readonly refreshMs?: number;
   /**
@@ -55,6 +64,8 @@ export type DnsOptions = DnsName & {
   readonly nameservers?: readonly string[];
 };
 
+const TRAILING_DOT = /\.$/;
+
 /** Whether an error says that the name has no such records, rather than that
  * nobody could tell. */
 function noRecords(e: unknown): boolean {
@@ -67,12 +78,28 @@ async function addresses(r: Resolver, host: string): Promise<string[]> {
     return await r.resolve4(host);
   } catch (e) {
     if (!noRecords(e)) throw e;
-    return (await r.resolve6(host)).map((a) => `[${a}]`);
+    return await r.resolve6(host);
   }
+}
+
+/**
+ * The host an SRV record names, the one way every client writes it, since it is
+ * what the server is called: DNS ignores case and may repeat the case of
+ * whoever asked first, and resolvers differ about the trailing dot. The Rust
+ * client's `host_name` does the same. IP addresses need no such care: both
+ * clients' resolvers print them as RFC 5952 says.
+ */
+function hostName(target: string): string {
+  return target.replace(TRAILING_DOT, "").toLowerCase();
 }
 
 /** The servers the records of a name list, for `cluster`'s `discover`. */
 export function dns(opts: DnsOptions): Discovery {
+  const { nameBy = (host: string) => host } = opts;
+  const named = (host: string, port: number) => ({
+    name: nameBy(host, port),
+    addr: joinAddr(host, port),
+  });
   return {
     refreshMs: opts.refreshMs ?? 30_000,
     removeAfter: opts.removeAfter ?? 3,
@@ -89,14 +116,14 @@ export function dns(opts: DnsOptions): Discovery {
       signal?.addEventListener("abort", () => resolver.cancel());
       if (opts.srv === undefined) {
         const found = await addresses(resolver, opts.host);
-        return found.map((a) => `${a}:${opts.port}`);
+        return found.map((a) => named(a, opts.port));
       }
       const records = await resolver.resolveSrv(opts.srv);
       return (
         records
           // A target of "." says that the service is not there (RFC 2782).
           .filter((r) => r.name !== "" && r.name !== ".")
-          .map((r) => `${r.name}:${r.port}`)
+          .map((r) => named(hostName(r.name), r.port))
       );
     },
   };

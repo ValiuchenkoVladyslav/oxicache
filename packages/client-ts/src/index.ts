@@ -1,3 +1,4 @@
+export type { NodeAddr } from "./addr.js";
 export {
   type AddOp,
   type AnyGetDelOp,
@@ -32,7 +33,6 @@ export {
   type OpenServer,
 } from "./cluster.js";
 export type { Discovery } from "./discovery.js";
-export { canonicalName } from "./ring.js";
 export {
   ClosedError,
   type Compression,

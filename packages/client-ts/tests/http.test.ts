@@ -244,7 +244,7 @@ describe("http transport e2e", () => {
   test("a frame body is posted verbatim", async () => {
     let seen: { url: string; body: Uint8Array; headers: Headers } | undefined;
     const t = http({
-      host: "Cache.Example.",
+      host: "cache.example",
       port: 80,
       token: "tok",
       fetch: async (url, init) => {
@@ -331,8 +331,8 @@ describe("a token outside ASCII", () => {
     t.close();
   });
 
-  test("a host the cluster's rules refuse is refused up front", () => {
-    for (const host of ["127.1", "[::1]", "cache a", ""]) {
+  test("what cannot be a host or a port is refused up front", () => {
+    for (const host of ["[::1]", "cache a", "cache/x", "me@cache", ""]) {
       expect(() => http({ host, port: 80, token: "t" }), host).toThrow(
         RangeError,
       );
