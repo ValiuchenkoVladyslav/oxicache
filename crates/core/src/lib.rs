@@ -1551,6 +1551,29 @@ mod tests {
         assert!(a.is_empty());
     }
 
+    /// Run `test`, the body of the test called `name`, in a process of its
+    /// own. The slab and the epoch are the process's: beside others, a test
+    /// of what the slab does with freed entries waits for every pin another
+    /// test holds, and moves the entries of other tests' caches.
+    fn alone(name: &str, test: impl FnOnce()) {
+        const CHILD: &str = "OXICACHE_TEST_ALONE";
+        // Miri starts no processes.
+        if cfg!(miri) || std::env::var_os(CHILD).is_some() {
+            return test();
+        }
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("tests::{name}")])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&run.stdout);
+        assert!(
+            run.status.success() && out.contains("1 passed"),
+            "{out}{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+
     /// Delete nine entries in ten, then let the slab act while a reader
     /// checks the tenths that stay: they are moved out of the spans the
     /// slab evacuates, intact and readable all the while. Returns how many
@@ -1578,8 +1601,8 @@ mod tests {
                 }
             })
         };
-        // Deleted entries are freed once other tests' threads let the
-        // epoch move on; keep at it until the slab has acted.
+        // Deleted entries are freed once the reader lets the epoch move on;
+        // keep at it until the slab has acted.
         let mut moved = 0;
         for _ in 0..500 {
             c.rebalance();
@@ -1643,41 +1666,41 @@ mod tests {
     #[cfg(all(target_os = "linux", not(miri)))]
     #[test]
     fn held_entries_do_not_keep_empty_units_resident() {
-        let c = Cache::for_tests(256 << 20, 4);
-        let value = vec![1u8; 3000];
-        let n = 70_000u32;
-        for i in 0..n {
-            c.set(&i.to_be_bytes(), &value).unwrap();
-        }
-        let held: Vec<Entry> = (0..n)
-            .step_by(500)
-            .filter_map(|i| c.get(&i.to_be_bytes()))
-            .collect();
-        let full = slab::usage().mapped;
-        for i in 0..n {
-            assert!(c.del(&i.to_be_bytes()));
-        }
-        // Other tests use the slab too: what matters is that most of this
-        // cache's 200 MiB goes although every unit of it has a held entry.
-        // Deleted entries are freed once other tests' threads let the epoch
-        // move on, as in `thin_out_and_compact`.
-        let mut low = full;
-        for _ in 0..3_000 {
-            c.rebalance();
-            c.relocate();
-            epoch::pin().flush();
-            slab::flush_thread_cache();
-            c.settle();
-            low = low.min(slab::usage().mapped);
-            if low + (100 << 20) < full {
-                break;
+        alone("held_entries_do_not_keep_empty_units_resident", || {
+            let c = Cache::for_tests(256 << 20, 4);
+            let value = vec![1u8; 3000];
+            let n = 70_000u32;
+            for i in 0..n {
+                c.set(&i.to_be_bytes(), &value).unwrap();
             }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(low + (100 << 20) < full, "{full} -> {low}");
-        for e in &held {
-            assert_eq!(e.value(), &value[..], "held entries stay readable");
-        }
+            let held: Vec<Entry> = (0..n)
+                .step_by(500)
+                .filter_map(|i| c.get(&i.to_be_bytes()))
+                .collect();
+            let full = slab::usage().mapped;
+            for i in 0..n {
+                assert!(c.del(&i.to_be_bytes()));
+            }
+            // What matters is that most of the cache's 200 MiB goes although
+            // every unit of it has a held entry.
+            let mut low = full;
+            for _ in 0..3_000 {
+                c.rebalance();
+                c.relocate();
+                epoch::pin().flush();
+                slab::flush_thread_cache();
+                c.settle();
+                low = low.min(slab::usage().mapped);
+                if low + (100 << 20) < full {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(low + (100 << 20) < full, "{full} -> {low}");
+            for e in &held {
+                assert_eq!(e.value(), &value[..], "held entries stay readable");
+            }
+        });
     }
 
     /// Values of ~45 KiB, whose chunks go back to the slab's pool when
@@ -1685,14 +1708,18 @@ mod tests {
     /// the emptiest of the slab's units are evacuated.
     #[test]
     fn rebalance_empties_sparse_units() {
-        assert!(thin_out_and_compact(45_000, 2_000) > 0, "nothing moved");
+        alone("rebalance_empties_sparse_units", || {
+            assert!(thin_out_and_compact(45_000, 2_000) > 0, "nothing moved");
+        });
     }
 
     /// Values of ~300 bytes, whose chunks only their own size class takes
     /// again: the spans with the most of them free are evacuated.
     #[test]
     fn rebalance_moves_entries_out_of_sparse_spans() {
-        assert!(thin_out_and_compact(300, 60_000) > 0, "nothing moved");
+        alone("rebalance_moves_entries_out_of_sparse_spans", || {
+            assert!(thin_out_and_compact(300, 60_000) > 0, "nothing moved");
+        });
     }
 
     #[test]
@@ -2670,19 +2697,21 @@ mod tests {
     /// entries nobody reads within a few passes.
     #[test]
     fn spawned_crawler_reclaims_in_the_background() {
-        let c = Arc::new(Cache::for_tests(64 << 20, 4));
-        let t = spawn_crawler(&c);
-        for i in 0..100_000u32 {
-            c.set_ex(&i.to_le_bytes(), b"v", 50).unwrap();
-        }
-        let end = std::time::Instant::now() + Duration::from_secs(20);
-        while !c.is_empty() && std::time::Instant::now() < end {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert!(c.is_empty(), "{} left", c.len());
-        assert_eq!(c.stats().expired, 100_000);
-        drop(c);
-        t.join().unwrap();
+        alone("spawned_crawler_reclaims_in_the_background", || {
+            let c = Arc::new(Cache::for_tests(64 << 20, 4));
+            let t = spawn_crawler(&c);
+            for i in 0..100_000u32 {
+                c.set_ex(&i.to_le_bytes(), b"v", 50).unwrap();
+            }
+            let end = std::time::Instant::now() + Duration::from_secs(20);
+            while !c.is_empty() && std::time::Instant::now() < end {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(c.is_empty(), "{} left", c.len());
+            assert_eq!(c.stats().expired, 100_000);
+            drop(c);
+            t.join().unwrap();
+        });
     }
 
     #[test]
