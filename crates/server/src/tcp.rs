@@ -729,6 +729,7 @@ impl Session for FramedConn {
             return;
         }
         let mut keys: [&[u8]; WARM_FRAMES] = [&[]; WARM_FRAMES];
+        let mut reads = [false; WARM_FRAMES];
         let (mut at, mut n) = (0, 0);
         for i in 0..=WARM_FRAMES {
             let Ok(Some((op, body))) = split_frame(&input[at..], self.max_frame) else {
@@ -740,11 +741,12 @@ impl Session for FramedConn {
             at += HEADER_LEN + body.len();
             if let Some(k) = frame_key(op, body) {
                 keys[n] = k;
+                reads[n] = has(READ_OPS, op);
                 n += 1;
             }
         }
-        for k in &keys[..n] {
-            warm.key(&self.slot.cache, k);
+        for (k, read) in keys.iter().zip(reads).take(n) {
+            warm.key(&self.slot.cache, k, read);
         }
     }
 
@@ -834,7 +836,7 @@ fn prefetch_ahead(input: &[u8], max_frame: usize, cache: &Cache, guard: &Guard) 
         None => return 0,
     }
     let mut keys: [&[u8]; LOOKAHEAD] = [&[]; LOOKAHEAD];
-    let (mut at, mut frames, mut n) = (0, 0, 0);
+    let (mut at, mut frames, mut n, mut reads) = (0, 0, 0, 0);
     while frames < LOOKAHEAD {
         let Ok(Some((op, body))) = split_frame(&input[at..], max_frame) else {
             break;
@@ -843,11 +845,12 @@ fn prefetch_ahead(input: &[u8], max_frame: usize, cache: &Cache, guard: &Guard) 
         frames += 1;
         if let Some(k) = frame_key(op, body) {
             keys[n] = k;
+            reads |= u32::from(has(READ_OPS, op)) << n;
             n += 1;
         }
     }
     if n > 0 {
-        cache.prefetch(&keys[..n], guard);
+        cache.prefetch(&keys[..n], reads, guard);
     }
     at
 }
@@ -877,6 +880,8 @@ fn has(mask: u32, op: u8) -> bool {
 
 /// Ops whose body is the key alone.
 const KEY_OPS: u32 = ops(&[Op::Get, Op::Del, Op::GetDel]);
+/// Those of them that answer with the value.
+const READ_OPS: u32 = ops(&[Op::Get, Op::GetDel]);
 /// Ops [`writes`] serves runs of.
 const RUN_OPS: u32 = ops(&[Op::Set, Op::SetEx, Op::SetXf, Op::Del, Op::GetDel]);
 
@@ -1383,6 +1388,10 @@ fn stored(r: std::result::Result<(), TooLarge>, metrics: &Metrics, out: &mut Fra
     }
 }
 
+/// How many entries ahead of the value being copied a batch fetches the end
+/// of the next one ([`Entry::prefetch_rest`]).
+const VALUES_AHEAD: usize = 4;
+
 /// An `Ok` frame carrying `e`'s value: copied while shorter than
 /// [`COPY_VALUE_BELOW`], referenced from the cache entry (and read in place
 /// by `writev`) once it is not.
@@ -1472,7 +1481,13 @@ fn batch(body: &[u8], cache: &Cache, metrics: &Metrics, out: &mut FrameWriter) {
                 let later = items.len();
                 let at = out.point();
                 cache.get_many(keys.iter().copied(), |found| {
-                    for e in found {
+                    for e in found.iter().take(VALUES_AHEAD).flatten() {
+                        e.prefetch_rest();
+                    }
+                    for (i, e) in found.iter().enumerate() {
+                        if let Some(Some(e)) = found.get(i + VALUES_AHEAD) {
+                            e.prefetch_rest();
+                        }
                         match e {
                             Some(e) => value(e, out),
                             None => out.header(Status::NotFound as u8, 0),

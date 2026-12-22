@@ -6,7 +6,6 @@
 //! straight into the entry that keeps it ([`Session::vacant`]). The worker
 //! owns the socket, the receive buffers and TLS.
 
-use std::io::Write;
 #[cfg(test)]
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -17,7 +16,7 @@ use oxicache_wire::io::{FrameWriter, INLINE_BODY};
 
 #[cfg(test)]
 use super::probe;
-use super::{DIRECT_MIN, RECV_BUF, TLS_CHUNK};
+use super::{DIRECT_MIN, RECV_BUF};
 use crate::hot;
 use crate::uring::InputBuf;
 
@@ -107,6 +106,8 @@ pub(crate) trait Session: Send {
 pub(crate) struct Warm<'a> {
     cache: Option<&'a Cache>,
     keys: [&'a [u8]; PREFETCH_MAX],
+    /// Which of `keys` are read, a bit each (see [`Cache::prefetch`]).
+    reads: u32,
     n: usize,
     guard: &'a Guard,
 }
@@ -116,19 +117,21 @@ impl<'a> Warm<'a> {
         Self {
             cache: None,
             keys: [&[]; PREFETCH_MAX],
+            reads: 0,
             n: 0,
             guard,
         }
     }
 
-    /// `key` will be looked up in `cache`.
+    /// `key` will be looked up in `cache`, and with `read` its value read.
     #[inline]
-    pub(crate) fn key(&mut self, cache: &'a Cache, key: &'a [u8]) {
+    pub(crate) fn key(&mut self, cache: &'a Cache, key: &'a [u8], read: bool) {
         if self.n == PREFETCH_MAX || !self.cache.is_some_and(|c| std::ptr::eq(c, cache)) {
             self.flush();
             self.cache = Some(cache);
         }
         self.keys[self.n] = key;
+        self.reads |= u32::from(read) << self.n;
         self.n += 1;
     }
 
@@ -138,9 +141,10 @@ impl<'a> Warm<'a> {
         if let Some(cache) = self.cache
             && self.n > 0
         {
-            cache.prefetch(&self.keys[..self.n], self.guard);
+            cache.prefetch(&self.keys[..self.n], self.reads, self.guard);
         }
         self.n = 0;
+        self.reads = 0;
     }
 }
 
@@ -336,39 +340,6 @@ impl Io {
                 .reserve(data.len().max(want).max(RECV_BUF.min(have * 2)));
         }
         self.acc.extend_from_slice(data);
-    }
-
-    /// Encrypt up to [`TLS_CHUNK`] of the queued answers into `buf`, with
-    /// whatever else rustls has to send (handshake, alert, `close_notify`).
-    pub(super) fn encrypt(&mut self, tls: &mut rustls::ServerConnection, buf: &mut Vec<u8>) {
-        if !self.out.is_empty() {
-            // Without a buffer limit rustls takes all of the part, unless the
-            // connection failed (a bad record in the input these answer):
-            // then it takes nothing more, the answers are dropped, and only
-            // its alert goes out before the close.
-            let mut w = tls.writer();
-            let mut taken = 0;
-            for s in self.out.slices() {
-                let s = &s[..s.len().min(TLS_CHUNK - taken)];
-                if w.write_all(s).is_err() {
-                    debug_assert!(self.closing.is_some());
-                    taken = self.out.len();
-                    break;
-                }
-                taken += s.len();
-                if taken == TLS_CHUNK {
-                    break;
-                }
-            }
-            self.out.advance(taken);
-        }
-        while tls.wants_write() {
-            tls.write_tls(buf).expect("writes into a Vec");
-        }
-        #[cfg(test)]
-        probe(|p| {
-            p.tls_out_peak.fetch_max(buf.capacity(), Ordering::Relaxed);
-        });
     }
 }
 

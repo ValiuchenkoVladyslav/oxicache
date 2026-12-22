@@ -60,7 +60,7 @@ use parking_lot::Mutex;
 
 use super::counters::add_unshared;
 use super::lease::{Grant, Leases};
-use super::table::{EntryRef, Index, Inserted, Writer, retire};
+use super::table::{EntryRef, Index, Inserted, WARM_LINES, Writer, prefetch_addr, retire};
 use super::{Taken, Ttl, Verdict, early, large, slab};
 
 /// Where RECENT's target starts, as a share of the shard's bytes. ARC
@@ -256,6 +256,11 @@ pub const MAX_KEY: usize = (1 << KEY_BITS) - 1;
 /// destination is a cold, recycled chunk, and streaming past the cache
 /// avoids a read-for-ownership per line (2-3x faster on 1-4 KiB copies).
 const NT_MIN: usize = 1024;
+
+/// Values from this length on are not prefetched past an entry's first lines
+/// ([`Entry::prefetch_rest`]): the server hands those on by reference
+/// without reading them, and copies the shorter ones.
+const WARM_MAX: usize = 1536;
 
 /// Bytes an entry holds outside its own allocation: its index slot (8 bytes
 /// at a load factor between 7/16 and 7/8 after doubling, ~12 on average)
@@ -656,9 +661,7 @@ impl Entry {
     #[inline]
     pub fn value(&self) -> &[u8] {
         // SAFETY: `len` initialised value bytes follow the key.
-        unsafe {
-            std::slice::from_raw_parts(self.data().add(self.klen()), self.header().len as usize)
-        }
+        unsafe { std::slice::from_raw_parts(self.data().add(self.klen()), self.value_len()) }
     }
 
     /// Hint the CPU to fetch only the header line: enough for the queue,
@@ -670,6 +673,45 @@ impl Entry {
         unsafe {
             use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
             _mm_prefetch(self.0.as_ptr() as *const i8, _MM_HINT_T0);
+        }
+    }
+
+    /// Hint the CPU to fetch the end of the entry, for a reader of its value:
+    /// the lines past the first few, which a lookup prefetches before it
+    /// knows the length. Nothing for a value of 1.5 KiB or longer, which a
+    /// server hands on without reading it. Reads the header.
+    #[inline]
+    pub fn prefetch_rest(&self) {
+        if self.value_len() < WARM_MAX {
+            self.prefetch_from(WARM_LINES);
+        }
+    }
+
+    /// Hint the CPU to fetch the entry's lines from `line` on, for a write
+    /// that lets it go: the chunk is soon a new entry's, most likely one as
+    /// long. Nothing for a value of [`NT_MIN`] or longer, which would be
+    /// written past the CPU's caches. Reads the header.
+    #[inline]
+    pub(super) fn prefetch_chunk(&self, line: usize) {
+        if self.value_len() < NT_MIN {
+            self.prefetch_from(line);
+        }
+    }
+
+    /// The value's length, from the header.
+    #[inline]
+    fn value_len(&self) -> usize {
+        self.header().len as usize
+    }
+
+    /// Hint the CPU to fetch the lines the entry touches, but for its first
+    /// `line`, one at least.
+    #[inline]
+    fn prefetch_from(&self, line: usize) {
+        let size = HEADER + self.klen() + self.value_len();
+        let p = self.0.as_ptr() as *const u8;
+        for at in (line * 64 - p.addr() % 64..size).step_by(64) {
+            prefetch_addr(p.wrapping_add(at));
         }
     }
 
@@ -1030,6 +1072,22 @@ impl Fifo {
         let e = self.slot_mut(i).take();
         self.holes += usize::from(e.is_some());
         e
+    }
+
+    /// Hint the CPU to fetch the slot of `e`, an entry in this queue (the
+    /// first candidate, in a queue long enough to have several).
+    #[inline]
+    fn prefetch_slot(&self, e: &Entry) {
+        let i = (e.slot().wrapping_sub(self.popped) & SLOT_MASK) as usize;
+        if i < self.len {
+            let at = self.front + i;
+            prefetch_addr(
+                self.blocks[at / BLOCK]
+                    .as_ptr()
+                    .wrapping_add(at % BLOCK)
+                    .cast(),
+            );
+        }
     }
 
     /// Fill the hole in slot `i`.
@@ -1689,8 +1747,23 @@ impl Shard {
     }
 
     #[inline]
-    pub fn prefetch_entries(&self, hash: u64, guard: &Guard) {
-        self.index.prefetch_entries(hash, guard);
+    pub fn prefetch_entries<'g>(&self, hash: u64, guard: &'g Guard) -> Option<EntryRef<'g>> {
+        self.index.prefetch_entries(hash, guard)
+    }
+
+    /// `old`, entries of this shard, are about to be replaced or removed,
+    /// each from a slot anywhere in its queue: start those misses together,
+    /// for the writes to find done or on their way. Reads the entries'
+    /// headers, which the caller has prefetched. Only a hint: an entry that
+    /// has left its queue by now wastes a fetch, and all of it is skipped if
+    /// another writer holds the mutex.
+    pub fn warm_slots<'g>(&self, old: impl Iterator<Item = EntryRef<'g>>) {
+        let Some(q) = self.q.try_lock() else {
+            return;
+        };
+        for e in old {
+            q.fifo[usize::from(e.queue() == FREQUENT)].prefetch_slot(&e);
+        }
     }
 
     #[inline]
@@ -1731,7 +1804,7 @@ impl Shard {
         let cx = self.cx(entry.deadline() != 0, now, guard);
         let mut q = self.q.lock();
         self.put(&mut q, entry, &cx);
-        Self::warm_tails(&q);
+        self.warm_tails(&q, guard);
         self.take(&mut q)
     }
 
@@ -1751,8 +1824,13 @@ impl Shard {
         let mut q = self.q.lock();
         for e in entries {
             self.put(&mut q, e, &cx);
+            if q.evicted != 0 {
+                self.warm_evictions(&q, guard);
+            }
         }
-        Self::warm_tails(&q);
+        if q.evicted == 0 {
+            self.warm_tails(&q, guard);
+        }
         self.take(&mut q)
     }
 
@@ -1784,12 +1862,33 @@ impl Shard {
     /// The next write's replacement reads the queue tails; start those
     /// misses now, while this write's caller gets on with its work.
     #[inline(always)]
-    fn warm_tails(q: &Queues) {
+    fn warm_tails(&self, q: &Queues, guard: &Guard) {
+        // This hold evicted, so the next most likely will.
+        if q.evicted != 0 {
+            return self.warm_evictions(q, guard);
+        }
         for v in &q.fifo {
             for i in 0..2 {
                 if let Some(e) = v.get(i) {
                     e.prefetch_header();
                 }
+            }
+        }
+    }
+
+    /// Start the misses of the next evictions, which take an entry out of
+    /// the index and free its chunk, soon to hold a new entry. A shard that
+    /// evicts loses about one entry a write, from the one tail or the other:
+    /// at each, the header of the third entry is fetched, and by the time
+    /// that entry is the second, the header is in to say where the rest is.
+    fn warm_evictions(&self, q: &Queues, guard: &Guard) {
+        for v in &q.fifo {
+            if let Some(e) = v.get(1) {
+                self.index.prefetch(e.hash(), guard);
+                e.prefetch_chunk(1);
+            }
+            if let Some(e) = v.get(2) {
+                e.prefetch_header();
             }
         }
     }
@@ -1801,9 +1900,6 @@ impl Shard {
         let cost = entry.cost();
         q.leases.cancel(hash);
         q.since_purge = q.since_purge.saturating_add(1);
-        if entry.deadline() != 0 {
-            q.soonest = q.soonest.min(entry.deadline());
-        }
         // Replace first, releasing the old entry's budget before eviction:
         // overwriting a key at full capacity must not evict `cost` bytes of
         // neighbours on top of the entry it replaces.
@@ -1848,6 +1944,11 @@ impl Shard {
             }
         }
         while q.used() + cost > q.capacity && q.replace(cx) {}
+        // Only now: a purge above learns the soonest deadline anew from the
+        // queues, which this entry is not in yet.
+        if entry.deadline() != 0 {
+            q.soonest = q.soonest.min(entry.deadline());
+        }
         // The old entry's slot, unless making room popped it.
         let v = &mut q.fifo[to as usize];
         if let Some(i) = hole.and_then(|seq: u64| seq.checked_sub(v.popped)) {
@@ -2091,7 +2192,7 @@ impl Shard {
             return (false, Retired::default());
         }
         self.put(&mut q, entry, &cx);
-        Self::warm_tails(&q);
+        self.warm_tails(&q, guard);
         (true, self.take(&mut q))
     }
 
@@ -2110,7 +2211,7 @@ impl Shard {
             return (false, Retired::default());
         }
         self.put(&mut q, entry, &cx);
-        Self::warm_tails(&q);
+        self.warm_tails(&q, guard);
         (true, self.take(&mut q))
     }
 
@@ -3571,6 +3672,34 @@ mod tests {
         }
         assert_eq!(s.stats.evictions.load(Relaxed), 10);
         assert_eq!(s.len(), 100);
+    }
+
+    /// The write whose own replacement purges the queues is not in them
+    /// yet; its deadline still counts towards when the next purge is due.
+    #[test]
+    fn a_purge_does_not_forget_the_deadline_of_the_write_it_serves() {
+        let cap = 100 * cost_of(key(0).len(), 100);
+        let s = Shard::new(cap);
+        // Fifty that never expire, then fifty that expire at 10: full.
+        for i in 0..50 {
+            set_ttl(&s, i, 100, 0, 1);
+        }
+        for i in 50..100 {
+            set_ttl(&s, i, 100, 10, 1);
+        }
+        // This one purges those fifty, and expires at 30.
+        set_ttl(&s, 100, 100, 30, 20);
+        assert_eq!(s.stats.expired.load(Relaxed), 50);
+        // Full again, with it behind live entries: past its deadline it goes
+        // before any of them.
+        for i in 101..150 {
+            set_ttl(&s, i, 100, 0, 20);
+        }
+        assert_eq!(s.len(), 100);
+        set_ttl(&s, 150, 100, 0, 40);
+        assert_eq!(s.stats.evictions.load(Relaxed), 0);
+        assert_eq!(s.stats.expired.load(Relaxed), 51);
+        assert!(get(&s, &key(0)).is_some());
     }
 
     #[test]

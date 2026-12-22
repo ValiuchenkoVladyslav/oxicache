@@ -29,7 +29,7 @@
 //! - Deadlines are kept per connection and checked against one timer heap
 //!   per worker, which holds at most one entry per connection: a request
 //!   that moves a deadline later costs a store, not a timer.
-//! - TLS is a rustls `ServerConnection` fed by hand: every record of a
+//! - TLS is rustls fed by hand ([`tls`]): every record of a
 //!   receive is decrypted and its requests served before the answers are
 //!   encrypted and sent together.
 //!
@@ -50,7 +50,7 @@
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
-use std::io::{self, BufRead};
+use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
@@ -68,10 +68,12 @@ use crate::uring::{BufRing, Ring};
 
 mod accept;
 mod session;
+mod tls;
 
 use accept::Listening;
 use session::Io;
 pub(crate) use session::{Next, Session, Warm};
+use tls::Tls;
 
 /// Provided buffers per worker, and their size: a receive takes one buffer
 /// and fills it with as much as the socket holds, up to its size. Only
@@ -115,6 +117,10 @@ const TLS_POOL: usize = 256 << 10;
 /// once its answers are out, so an idle one holds none; pooling them saves
 /// a 16 KiB allocation and free per send.
 const OUT_POOL: usize = 256 << 10;
+/// Vectored sends' headers and slices ([`Gather`]) a worker keeps for the
+/// next ones, about 1 KiB each: as many as are in flight at once under a
+/// steady load of large answers.
+const GATHER_POOL: usize = 64;
 /// What the tests read of how their server's workers served, kept per
 /// set of workers: tests run at once, each with a server of its own, and
 /// counts shared by all of them would mix theirs together.
@@ -445,23 +451,47 @@ enum State {
     Dead,
 }
 
+/// A vectored send's header and slices, read by the kernel while the send
+/// is in flight. A connection holds one only from such a send until its
+/// answers are out: most are never sent an answer of several pieces.
+struct Gather {
+    msg: libc::msghdr,
+    iov: [libc::iovec; MAX_IOV],
+}
+
+impl Gather {
+    fn new() -> Box<Self> {
+        // SAFETY: all-zero bytes are a valid empty `msghdr`, and valid
+        // `iovec`s of no bytes.
+        Box::new(unsafe { std::mem::zeroed() })
+    }
+
+    /// Point the header at `slices`, as many as fit.
+    fn fill<'a>(&mut self, slices: impl Iterator<Item = &'a [u8]>) {
+        let mut n = 0;
+        for (v, s) in self.iov.iter_mut().zip(slices) {
+            *v = libc::iovec {
+                iov_base: s.as_ptr().cast_mut().cast(),
+                iov_len: s.len(),
+            };
+            n += 1;
+        }
+        self.msg.msg_iov = self.iov.as_mut_ptr();
+        self.msg.msg_iovlen = n;
+    }
+}
+
 struct Conn {
     fd: OwnedFd,
     front: FrontId,
     /// Its slot in the worker's [`Slab`], and the slot's generation.
     idx: u32,
     generation: u32,
-    tls: Option<Box<rustls::ServerConnection>>,
+    tls: Option<Box<Tls>>,
     io: Io,
-    /// Ciphertext being sent, from the worker's pool, and how much of it
-    /// has been.
-    tls_out: Vec<u8>,
-    tls_sent: usize,
     sending: bool,
-    /// The slices of a vectored send, and its header: read by the kernel
-    /// while the send is in flight, so they live here, behind the `Box`.
-    iov: Vec<libc::iovec>,
-    msg: libc::msghdr,
+    /// The vectored send in flight, if it is one, from the worker's pool.
+    gather: Option<Box<Gather>>,
     recv: Recv,
     /// Receives left to make straight into `io.acc` before going back to
     /// the ring (see [`DIRECT_STICKY`]).
@@ -569,6 +599,10 @@ struct Worker {
     /// total capacity.
     out_pool: Vec<BytesMut>,
     out_pooled: usize,
+    /// [`Gather`]s no send is using. Boxed, as a connection holds one: the
+    /// kernel reads it where it is.
+    #[allow(clippy::vec_box)]
+    gather_pool: Vec<Box<Gather>>,
     /// A receive found the ring empty in this batch of completions.
     starved: bool,
     /// When the buffer ring is next trimmed; `None` while there is
@@ -598,6 +632,7 @@ impl Worker {
             tls_pooled: 0,
             out_pool: Vec::new(),
             out_pooled: 0,
+            gather_pool: Vec::new(),
             starved: false,
             trim_at: None,
         })
@@ -755,6 +790,9 @@ impl Worker {
             let idx = c.idx;
             drop(c);
             self.conns.remove(idx);
+            // What it held is free in the allocator now: have the next trim
+            // give that back, even if no more input comes.
+            self.trim_at.get_or_insert(self.now + TRIM_EVERY);
         } else {
             self.conns.put(c);
         }
@@ -803,13 +841,8 @@ impl Worker {
     }
 
     fn adopt(&mut self, new: NewConn, guard: &Guard) {
-        let tls = match new.tls.map(rustls::ServerConnection::new).transpose() {
-            Ok(tls) => tls.map(|mut t| {
-                // `Io::encrypt` hands it at most `TLS_CHUNK` at a time, and
-                // rustls must take each part whole.
-                t.set_buffer_limit(None);
-                Box::new(t)
-            }),
+        let tls = match new.tls.map(Tls::new).transpose() {
+            Ok(tls) => tls,
             Err(e) => {
                 debug!(error = %e, "tls session not created");
                 return;
@@ -826,12 +859,8 @@ impl Worker {
             generation,
             tls,
             io: Io::new(new.session),
-            tls_out: Vec::new(),
-            tls_sent: 0,
             sending: false,
-            iov: Vec::new(),
-            // SAFETY: an all-zero msghdr is a valid empty one.
-            msg: unsafe { std::mem::zeroed() },
+            gather: None,
             recv: Recv::Off,
             sticky: 0,
             watch: false,
@@ -869,7 +898,7 @@ impl Worker {
                 // SAFETY: the kernel wrote `n` bytes to buffer `bid` and
                 // hands it to us until it is recycled below; nothing here
                 // keeps the slice past that.
-                let data = unsafe { &*self.bufs.take(bid, n as usize) };
+                let data = unsafe { &mut *self.bufs.take(bid, n as usize) };
                 self.input(c, data, guard);
                 self.bufs.recycle(bid);
             }
@@ -1010,7 +1039,7 @@ impl Worker {
     }
 
     /// Hand received bytes to the connection.
-    fn input(&mut self, c: &mut Conn, data: &[u8], guard: &Guard) {
+    fn input(&mut self, c: &mut Conn, data: &mut [u8], guard: &Guard) {
         match c.state {
             State::Open => {}
             State::Linger { end } => {
@@ -1024,51 +1053,15 @@ impl Worker {
         let Some(tls) = &mut c.tls else {
             return c.io.feed(data, guard);
         };
-        let mut rest = data;
-        // `read_tls` takes at most what its buffer has room for; every
-        // record it completes is decrypted and served before the next part.
-        while !rest.is_empty() {
-            let state = match tls.read_tls(&mut rest) {
-                // Past the peer's `close_notify` rustls takes nothing more
-                // (and would return 0 forever): the rest is dropped.
-                Ok(0) => {
-                    c.eof = true;
-                    return;
-                }
-                Ok(_) => tls.process_new_packets().map_err(|e| e.to_string()),
-                Err(e) => Err(e.to_string()),
-            };
-            match state {
-                Ok(s) if s.peer_has_closed() => c.eof = true,
-                Ok(_) => {}
-                Err(e) => {
-                    debug!(error = %e, "tls error");
-                    // The alert rustls queued goes out, then the connection
-                    // closes.
-                    c.io.closing = Some(false);
-                    c.eof = true;
-                    return;
-                }
-            }
-            let mut reader = tls.reader();
-            loop {
-                match reader.fill_buf() {
-                    Ok([]) => {
-                        // `close_notify`: nothing more will come.
-                        c.eof = true;
-                        break;
-                    }
-                    Ok(plain) => {
-                        let n = plain.len();
-                        c.io.feed(plain, guard);
-                        reader.consume(n);
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(_) => {
-                        c.eof = true;
-                        break;
-                    }
-                }
+        match tls.read(data, |plain| c.io.feed(plain, guard)) {
+            // `close_notify`: nothing more will come.
+            Ok(closed) => c.eof |= closed,
+            Err(e) => {
+                debug!(error = %e, "tls error");
+                // The alert rustls queued goes out, then the connection
+                // closes.
+                c.io.closing = Some(false);
+                c.eof = true;
             }
         }
     }
@@ -1084,19 +1077,17 @@ impl Worker {
             return self.close(c);
         }
         let n = res as usize;
-        if c.tls.is_some() {
-            c.tls_sent += n;
-            if c.tls_sent < c.tls_out.len() {
-                self.send(c);
+        if let Some(tls) = &mut c.tls {
+            tls.advance(n);
+            // The rest, or the next part of a large answer, in the same
+            // buffer.
+            if (!tls.rest().is_empty() || !c.io.out.is_empty()) && self.send(c) {
                 return;
             }
-            c.tls_out.clear();
-            c.tls_sent = 0;
-            // The next part of a large answer, in the same buffer.
-            if !c.io.out.is_empty() && self.send(c) {
-                return;
+            if let Some(tls) = &mut c.tls {
+                let buf = tls.reclaim();
+                self.give_back(buf);
             }
-            self.give_back(std::mem::take(&mut c.tls_out));
         } else {
             c.io.out.advance(n);
             if !c.io.out.is_empty() {
@@ -1204,18 +1195,21 @@ impl Worker {
         debug_assert!(!c.sending);
         let fd = types::Fd(c.fd.as_raw_fd());
         let sqe = if let Some(tls) = &mut c.tls {
-            if c.tls_out.is_empty() {
-                if c.tls_out.capacity() == 0 {
-                    c.tls_out = self.tls_pool.pop().unwrap_or_default();
-                    self.tls_pooled -= c.tls_out.capacity();
+            if tls.rest().is_empty() {
+                if tls.wants_buffer()
+                    && let Some(buf) = self.tls_pool.pop()
+                {
+                    self.tls_pooled -= buf.capacity();
+                    tls.lend(buf);
                 }
-                c.io.encrypt(tls, &mut c.tls_out);
-                if c.tls_out.is_empty() {
-                    self.give_back(std::mem::take(&mut c.tls_out));
+                tls.encrypt(&mut c.io.out);
+                if tls.rest().is_empty() {
+                    let buf = tls.reclaim();
+                    self.give_back(buf);
                     return false;
                 }
             }
-            let rest = &c.tls_out[c.tls_sent..];
+            let rest = tls.rest();
             opcode::Send::new(fd, rest.as_ptr(), rest.len() as u32)
                 .flags(libc::MSG_NOSIGNAL)
                 .build()
@@ -1223,26 +1217,24 @@ impl Worker {
             if c.io.out.is_empty() {
                 return false;
             }
-            c.iov.clear();
-            c.iov
-                .extend(c.io.out.slices().take(MAX_IOV).map(|s| libc::iovec {
-                    iov_base: s.as_ptr().cast_mut().cast(),
-                    iov_len: s.len(),
-                }));
-            if let [one] = c.iov[..] {
-                opcode::Send::new(fd, one.iov_base.cast(), one.iov_len as u32)
+            let mut slices = c.io.out.slices();
+            match (slices.next(), slices.next()) {
+                (Some(one), None) => opcode::Send::new(fd, one.as_ptr(), one.len() as u32)
                     .flags(libc::MSG_NOSIGNAL)
-                    .build()
-            } else {
-                c.msg.msg_iov = c.iov.as_mut_ptr();
-                c.msg.msg_iovlen = c.iov.len();
-                opcode::SendMsg::new(fd, &raw const c.msg)
-                    .flags(libc::MSG_NOSIGNAL as u32)
-                    .build()
+                    .build(),
+                _ => {
+                    let g = c
+                        .gather
+                        .get_or_insert_with(|| self.gather_pool.pop().unwrap_or_else(Gather::new));
+                    g.fill(c.io.out.slices());
+                    opcode::SendMsg::new(fd, &raw const g.msg)
+                        .flags(libc::MSG_NOSIGNAL as u32)
+                        .build()
+                }
             }
         };
-        // SAFETY: the send reads `tls_out`, or `out`'s pieces through
-        // `iov` and `msg`, all owned by the boxed connection, which is
+        // SAFETY: the send reads `tls`'s ciphertext, or `out`'s pieces, maybe
+        // through `gather`, all owned by the boxed connection, which is
         // neither freed nor written to (`sending` holds back everything that
         // would) until the send's completion is reaped.
         unsafe { self.push(c, &sqe.user_data(user_data(SEND, c.idx, c.generation))) };
@@ -1275,9 +1267,15 @@ impl Worker {
 
     /// Take back `c`'s answer buffer once nothing is queued in it, into the
     /// pool if it has room (and the buffer is no larger than a writer grows
-    /// one), else freeing it.
+    /// one), else freeing it; and what its last send was gathered with. Not
+    /// while a send is in flight.
     #[inline]
     fn reclaim_out(&mut self, c: &mut Conn) {
+        if let Some(g) = c.gather.take()
+            && self.gather_pool.len() < GATHER_POOL
+        {
+            self.gather_pool.push(g);
+        }
         if let Some(b) = c.io.out.release() {
             let cap = b.capacity();
             if cap <= BUF && self.out_pooled + cap <= OUT_POOL {
@@ -1301,7 +1299,7 @@ impl Worker {
     fn linger(&mut self, c: &mut Conn) {
         c.io.closing = None;
         if let Some(tls) = &mut c.tls {
-            tls.send_close_notify();
+            tls.close_notify();
             c.state = State::Notify;
             if self.send(c) {
                 c.deadline = Some(self.now + LINGER_READ);
@@ -1370,16 +1368,17 @@ impl Worker {
     }
 
     /// Trim the buffer ring every [`TRIM_EVERY`] while it has anything to
-    /// give back, and the allocator's free pages with it.
+    /// give back, and the allocator's free pages with it; also
+    /// [`TRIM_EVERY`] after a connection closed.
     fn trim(&mut self) {
         match self.trim_at {
             Some(t) if t <= self.now => {
                 self.bufs.trim();
-                oxicache_wire::io::trim_allocator();
+                let trimmed = oxicache_wire::io::trim_allocator();
                 // Chunks this worker cached may be in a span the slab is
                 // emptying, and an idle worker would keep them for good.
                 oxicache_core::flush_thread_cache();
-                self.trim_at = self.bufs.busy().then(|| self.now + TRIM_EVERY);
+                self.trim_at = (self.bufs.busy() || !trimmed).then(|| self.now + TRIM_EVERY);
             }
             None if self.bufs.busy() => self.trim_at = Some(self.now + TRIM_EVERY),
             _ => {}

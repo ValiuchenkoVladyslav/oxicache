@@ -27,7 +27,7 @@ parking_lot = "0.13"
 
 [workspace.lints.clippy]
 # Every `unsafe` block and impl says why it is sound.
-undocumented_unsafe_blocks = "warn"
+undocumented_unsafe_blocks = "deny"
 
 [profile.release]
 lto = "fat"

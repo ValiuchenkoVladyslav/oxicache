@@ -74,6 +74,9 @@ const MAX_WALKS: usize = 4;
 /// Buckets ahead of the one being moved whose entries' headers a resize
 /// prefetches.
 const GROW_AHEAD: usize = 8;
+/// Lines of an entry prefetched from its slot word alone, its length not
+/// known yet: its header, its key and the start of its value.
+pub(super) const WARM_LINES: usize = 3;
 /// Buckets of the outgrown table a write moves to the new one while a
 /// resize is under way (see [`Index::migrate`]). A doubled table takes
 /// seven inserts per outgrown bucket to fill, so even one per write would
@@ -249,13 +252,15 @@ impl Table {
     /// Prefetch the header and first value lines of every entry whose tag
     /// matches `hash`. Addresses come from the slot words alone, so value
     /// lines need not wait for the header's `len`, and a batch's misses are
-    /// all in flight at once.
+    /// all in flight at once. Returns the first match's word: most likely
+    /// the entry of the key with this hash, which has not been compared.
     #[inline]
-    fn prefetch_entries(&self, hash: u64) {
+    fn prefetch_entries(&self, hash: u64) -> Option<u64> {
         let tag = tag_of(hash);
         let want = tag_bits(tag);
         let b1 = self.home(hash);
         let b2 = self.alt(b1, tag);
+        let mut first = None;
         for b in [b1, b2] {
             let bucket = self.bucket(b);
             let mut m = bucket.matches(want);
@@ -263,13 +268,18 @@ impl Table {
                 let i = m.trailing_zeros() as usize / 2;
                 m &= m - 1;
                 // A word changed since `matches` only wastes the hints.
-                let p = (bucket.slot(i).load(Relaxed) & PTR_MASK) as *const u8;
-                for i in 0..3 {
+                let w = bucket.slot(i).load(Acquire);
+                if first.is_none() && w & MATCH == want {
+                    first = Some(w);
+                }
+                let p = (w & PTR_MASK) as *const u8;
+                for i in 0..WARM_LINES {
                     // Hints past a short entry's end are harmless.
                     prefetch_addr(p.wrapping_add(i * 64));
                 }
             }
         }
+        first
     }
 
     /// Prefetch the headers of the live entries in the bucket `GROW_AHEAD`
@@ -620,13 +630,21 @@ impl Index {
         }
     }
 
-    /// Prefetch the candidate entries for `hash` (buckets must be hot).
+    /// Prefetch the candidate entries for `hash` (buckets must be hot): the
+    /// first [`WARM_LINES`] of each. Returns one of them, whose header may
+    /// still be on its way: a guess at the entry a lookup will find, for
+    /// more hints (see [`Entry::prefetch_rest`]).
     #[inline]
-    pub fn prefetch_entries(&self, hash: u64, guard: &Guard) {
-        self.load(guard).prefetch_entries(hash);
+    pub fn prefetch_entries<'g>(&self, hash: u64, guard: &'g Guard) -> Option<EntryRef<'g>> {
+        let mut w = self.load(guard).prefetch_entries(hash);
         if let Some(o) = self.load_old(guard) {
-            o.prefetch_entries(hash);
+            w = o.prefetch_entries(hash).or(w);
         }
+        w.map(|w| EntryRef {
+            // SAFETY: a live entry's word, loaded under the guard.
+            inner: unsafe { entry_at(w) },
+            _guard: PhantomData,
+        })
     }
 
     /// Where `key` is, for the writer: the table holding it (the live one
@@ -1197,7 +1215,7 @@ fn prefetch_line<T>(p: &T) {
 }
 
 #[inline]
-fn prefetch_addr(p: *const u8) {
+pub(super) fn prefetch_addr(p: *const u8) {
     #[cfg(target_arch = "x86_64")]
     // SAFETY: prefetch is a hint; it never faults or dereferences.
     unsafe {

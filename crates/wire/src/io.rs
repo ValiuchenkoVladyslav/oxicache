@@ -650,19 +650,21 @@ pub fn tune_allocator() {
 /// freed in eviction order left holes larger ones did not fit (36 MiB over
 /// a 256 MiB budget). `malloc_trim` hands back the whole pages of every free
 /// chunk in every arena; once a second, what it costs is what the next
-/// second's bursts fault back in. No-op on non-glibc targets.
-pub fn trim_allocator() {
+/// second's bursts fault back in. `false` if it did nothing because it is too
+/// soon after the last time: what was freed since is still held. No-op on
+/// non-glibc targets.
+pub fn trim_allocator() -> bool {
     #[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]
     {
         use std::sync::Mutex;
         use std::time::{Duration, Instant};
         static LAST: Mutex<Option<Instant>> = Mutex::new(None);
         let Ok(mut last) = LAST.try_lock() else {
-            return;
+            return false;
         };
         let now = Instant::now();
         if last.is_some_and(|t| now.duration_since(t) < Duration::from_secs(1)) {
-            return;
+            return false;
         }
         *last = Some(now);
         drop(last);
@@ -671,6 +673,7 @@ pub fn trim_allocator() {
             libc::malloc_trim(0);
         }
     }
+    true
 }
 
 #[cfg(test)]
