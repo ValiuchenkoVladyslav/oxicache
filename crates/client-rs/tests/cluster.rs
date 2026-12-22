@@ -279,7 +279,7 @@ async fn a_batch_is_split_over_the_servers_and_answered_in_order() {
     let sets: Vec<_> = keys
         .iter()
         .enumerate()
-        .map(|(i, k)| b.set(k, i as u32).unwrap())
+        .map(|(i, k)| b.set(k, i as u32).push().unwrap())
         .collect();
     let out = c.batch(b).await.unwrap();
     assert_eq!(out.len(), keys.len());
@@ -293,7 +293,7 @@ async fn a_batch_is_split_over_the_servers_and_answered_in_order() {
     let missing = b.get::<u32>("nobody:home");
     let dropped = b.del(&keys[7]);
     let never = b.del("nobody:home");
-    let written = b.set("fresh", "v").unwrap();
+    let written = b.set("fresh", "v").push().unwrap();
     let out = c.batch(b).await.unwrap();
     for (i, slot) in gets.into_iter().enumerate() {
         assert_eq!(out.get(slot).unwrap(), Some(i as u32), "item {i}");
@@ -315,7 +315,7 @@ async fn a_batch_of_one_server_s_keys_goes_to_that_server() {
     let c = cluster(&addrs, Duration::from_secs(30)).await;
     let key = key_on(&c, addrs[1]);
     let mut b = Batch::new();
-    let write = b.set(&key, 1u8).unwrap();
+    let write = b.set(&key, 1u8).push().unwrap();
     let read = b.get::<u8>(&key);
     let out = c.batch(b).await.unwrap();
     out.get(write).unwrap();
@@ -510,7 +510,7 @@ async fn the_servers_a_failed_batch_did_reach_keep_their_share() {
     assert!(!mine.is_empty());
     let mut b = Batch::new();
     for (i, k) in keys.iter().enumerate() {
-        b.set(k, i as u32).unwrap();
+        b.set(k, i as u32).push().unwrap();
     }
     c.batch(b).await.unwrap_err();
     // The server that was up wrote its share of the batch: a failure
@@ -558,7 +558,7 @@ async fn tls_spreads_keys_over_the_servers_too() {
     let slots: Vec<_> = keys
         .iter()
         .enumerate()
-        .map(|(i, k)| b.set(k, i as u32).unwrap())
+        .map(|(i, k)| b.set(k, i as u32).push().unwrap())
         .collect();
     let out = c.batch(b).await.unwrap();
     for s in slots {
@@ -651,7 +651,7 @@ async fn set_ex_goes_to_the_key_owner() {
     let written = tokio::time::Instant::now();
     let mut b = Batch::new();
     for (i, k) in keys.iter().enumerate() {
-        b.set_ex(k, i as u32, ttl).unwrap();
+        b.set(k, i as u32).ex(ttl).push().unwrap();
     }
     c.batch(b).await.unwrap();
     c.set("single", 1u8).ex(ttl).await.unwrap();
@@ -675,7 +675,7 @@ async fn set_ex_early_goes_to_the_key_owner() {
     let keys: Vec<String> = (0..60).map(|i| format!("xf:{i}")).collect();
     let mut b = Batch::new();
     for (i, k) in keys.iter().enumerate() {
-        b.set_ex_early(k, i as u32, ttl, early).unwrap();
+        b.set(k, i as u32).ex(ttl).early(early).push().unwrap();
     }
     c.batch(b).await.unwrap();
     c.set("single", 1u8).ex(ttl).early(early).await.unwrap();
@@ -857,7 +857,7 @@ async fn add_goes_to_the_key_owner() {
     let slots: Vec<_> = keys
         .iter()
         .enumerate()
-        .map(|(i, k)| b.add(k, i as u32).unwrap())
+        .map(|(i, k)| b.set(k, i as u32).if_absent().push().unwrap())
         .collect();
     let out = c.batch(b).await.unwrap();
     assert!(slots.iter().all(|s| out.get(*s).unwrap()));

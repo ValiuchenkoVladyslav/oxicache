@@ -26,15 +26,16 @@
 //! let mut b = Batch::new();
 //! let user = b.get::<User>("user:7");
 //! let hits = b.get::<u64>("hits:7");
-//! b.set("seen:7", true)?;
-//! b.set_ex("lock:7", 1, Duration::from_millis(500))?;
+//! b.set("seen:7", true).push()?;
+//! b.set("lock:7", 1).ex(Duration::from_millis(500)).push()?;
 //! let out = c.batch(b).await?;
 //! let (user, hits) = (out.get(user)?, out.get(hits)?);  // Option<User>, Option<u64>
 //! ```
 //!
 //! `get` and `set` hand back a [`Get`] and a [`Set`]: builders whose
 //! options (`.ex`, `.early`, `.lease`) are methods checked when it compiles
-//! and that send when awaited; see [`cmd`].
+//! and that send when awaited; a [`Batch`]'s sets take the same options and
+//! end in `.push()`. See [`cmd`].
 //!
 //! A [`Batch`] hands out a typed [`Slot`] per item; the [`Outcome`] answers
 //! each slot as the standalone call would (`Option<V>` for a get, `()` for
@@ -957,7 +958,8 @@ impl Client {
 
 /// Items for one [`Client::batch`] call, in the order they are added.
 /// Each method hands back the [`Slot`] that reads its answer from the
-/// [`Outcome`].
+/// [`Outcome`]; [`set`](Self::set) does once its options are given and it
+/// is [`push`](Set::push)ed.
 #[derive(Default)]
 pub struct Batch {
     enc: wire::BatchEncoder,
@@ -998,88 +1000,15 @@ impl Batch {
         self.slot()
     }
 
-    /// Store `value` under `key`; encoding happens now, straight into the
-    /// batch buffer, so a value that cannot be serialised is refused here
-    /// rather than at send time.
-    pub fn set<V: Serialize>(&mut self, key: impl AsRef<[u8]>, value: V) -> Result<Slot<()>> {
-        self.enc.set_with(key.as_ref(), |out| {
-            rmp_serde::encode::write_named(&mut out.writer(), &value)
-        })?;
-        Ok(self.slot())
-    }
-
-    /// Store `value` under `key` for `ttl`, as [`Set::ex`] does;
-    /// encoding happens now, as for [`set`](Self::set).
-    pub fn set_ex<V: Serialize>(
+    /// Store `value` under `key`: a [`Set`] with the options
+    /// [`Client::set`] has (but no lease), put in the batch by
+    /// [`push`](Set::push).
+    pub fn set<K: AsRef<[u8]>, V: Serialize>(
         &mut self,
-        key: impl AsRef<[u8]>,
+        key: K,
         value: V,
-        ttl: Duration,
-    ) -> Result<Slot<()>> {
-        self.enc
-            .set_ex_with(key.as_ref(), Some(ttl_ms(ttl)), |out| {
-                rmp_serde::encode::write_named(&mut out.writer(), &value)
-            })?;
-        Ok(self.slot())
-    }
-
-    /// Store `value` under `key` for `ttl` with early refresh over `early`,
-    /// as [`Set::early`] does; encoding happens now, as for
-    /// [`set`](Self::set).
-    pub fn set_ex_early<V: Serialize>(
-        &mut self,
-        key: impl AsRef<[u8]>,
-        value: V,
-        ttl: Duration,
-        early: Duration,
-    ) -> Result<Slot<()>> {
-        let ttl = (ttl_ms(ttl), early_ms(early));
-        self.enc.set_xf_with(key.as_ref(), Some(ttl), |out| {
-            rmp_serde::encode::write_named(&mut out.writer(), &value)
-        })?;
-        Ok(self.slot())
-    }
-
-    /// Store `value` under `key` only if `key` is not cached, as
-    /// [`Set::if_absent`] does: the slot answers whether it stored. Encoding
-    /// happens now, as for [`set`](Self::set).
-    pub fn add<V: Serialize>(&mut self, key: impl AsRef<[u8]>, value: V) -> Result<Slot<bool>> {
-        self.add_xf(key.as_ref(), value, 0, 0)
-    }
-
-    /// [`add`](Self::add) with a TTL, as [`Set::ex`] gives one.
-    pub fn add_ex<V: Serialize>(
-        &mut self,
-        key: impl AsRef<[u8]>,
-        value: V,
-        ttl: Duration,
-    ) -> Result<Slot<bool>> {
-        self.add_xf(key.as_ref(), value, ttl_ms(ttl), 0)
-    }
-
-    /// [`add_ex`](Self::add_ex) with early refresh over `early`, as
-    /// [`Set::early`] gives it.
-    pub fn add_ex_early<V: Serialize>(
-        &mut self,
-        key: impl AsRef<[u8]>,
-        value: V,
-        ttl: Duration,
-        early: Duration,
-    ) -> Result<Slot<bool>> {
-        self.add_xf(key.as_ref(), value, ttl_ms(ttl), early_ms(early))
-    }
-
-    fn add_xf<V: Serialize>(
-        &mut self,
-        key: &[u8],
-        value: V,
-        ttl: u64,
-        early: u32,
-    ) -> Result<Slot<bool>> {
-        self.enc.add_with(key, ttl, early, |out| {
-            rmp_serde::encode::write_named(&mut out.writer(), &value)
-        })?;
-        Ok(self.slot())
+    ) -> Set<'_, K, V, cmd::Forever, cmd::Unleased, &mut Self> {
+        Set::new(self, key, value)
     }
 
     /// Remove `key`.

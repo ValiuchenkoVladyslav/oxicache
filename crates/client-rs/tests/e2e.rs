@@ -95,7 +95,7 @@ async fn get_set_del_over_tcp() {
     assert_eq!(client.get::<u32>(b"a").await.unwrap(), None);
     client.set(b"a", 1u32).await.unwrap();
     let mut b = Batch::new();
-    b.set(b"b", 2u32).unwrap();
+    b.set(b"b", 2u32).push().unwrap();
     let a = b.get::<u32>(b"a");
     let bb = b.get::<u32>(b"b");
     let c = b.get::<u32>(b"c");
@@ -833,8 +833,12 @@ async fn set_ex_expires() {
     assert!(!client.del("short").await.unwrap(), "expired is not there");
 
     let mut b = Batch::new();
-    let a = b.set_ex("a", "x", Duration::from_millis(150)).unwrap();
-    let p = b.set("p", "y").unwrap();
+    let a = b
+        .set("a", "x")
+        .ex(Duration::from_millis(150))
+        .push()
+        .unwrap();
+    let p = b.set("p", "y").push().unwrap();
     let read = b.get::<String>("a");
     let out = client.batch(b).await.unwrap();
     out.get(a).unwrap();
@@ -875,7 +879,7 @@ async fn set_ex_early_misses_some_reads_near_the_deadline() {
         .await
         .unwrap();
     let mut b = Batch::new();
-    let s = b.set_ex_early("b", 4u8, hour / 1000, hour).unwrap();
+    let s = b.set("b", 4u8).ex(hour / 1000).early(hour).push().unwrap();
     client.batch(b).await.unwrap().get(s).unwrap();
     let (mut far, mut near, mut none, mut batched) = (0, 0, 0, 0);
     for _ in 0..50 {
@@ -899,7 +903,7 @@ async fn oversized_requests_are_refused_locally() {
     let err = client.set("k", big.as_str()).await.unwrap_err();
     assert!(matches!(err, Error::RequestTooLarge(_)), "{err}");
     let mut b = Batch::new();
-    b.set("k", big.as_str()).unwrap();
+    b.set("k", big.as_str()).push().unwrap();
     let err = client.batch(b).await.unwrap_err();
     assert!(matches!(err, Error::RequestTooLarge(_)), "{err}");
     // The connection was never touched.
@@ -1060,11 +1064,15 @@ async fn add_stores_only_into_a_missing_key() {
 
     // In a batch, each answers in order and sees the ones before it.
     let mut b = Batch::new();
-    let first = b.add("batched", 1u8).unwrap();
-    let second = b.add_ex("batched", 2u8, ttl).unwrap();
+    let first = b.set("batched", 1u8).if_absent().push().unwrap();
+    let second = b.set("batched", 2u8).ex(ttl).if_absent().push().unwrap();
     let gone = b.del("batched");
     let third = b
-        .add_ex_early("batched", 3u8, ttl, Duration::from_millis(1))
+        .set("batched", 3u8)
+        .ex(ttl)
+        .early(Duration::from_millis(1))
+        .if_absent()
+        .push()
         .unwrap();
     let out = client.batch(b).await.unwrap();
     assert!(out.get(first).unwrap());
@@ -1100,7 +1108,7 @@ async fn expire_persist_and_ttl() {
     assert!(!client.persist("k").await.unwrap());
 
     let mut b = Batch::new();
-    b.set("b", 1u8).unwrap();
+    b.set("b", 1u8).push().unwrap();
     let expired = b.expire("b", hour);
     let left = b.ttl("b");
     let persisted = b.persist("b");

@@ -324,8 +324,8 @@ async fn main() -> Result<()> {
                 let slots = pairs
                     .iter()
                     .map(|(k, v)| match ttl {
-                        Some(ttl) => b.set_ex_early(k, v, ttl, early.unwrap_or_default()),
-                        None => b.set(k, v),
+                        Some(ttl) => b.set(k, v).ex(ttl).early(early.unwrap_or_default()).push(),
+                        None => b.set(k, v).push(),
                     })
                     .collect::<oxicache_client::Result<Vec<_>>>()?;
                 let out = client.batch(b).await?;
@@ -358,8 +358,13 @@ async fn main() -> Result<()> {
                 let slots = pairs
                     .iter()
                     .map(|(k, v)| match ttl {
-                        Some(ttl) => b.add_ex_early(k, v, ttl, early.unwrap_or_default()),
-                        None => b.add(k, v),
+                        Some(ttl) => b
+                            .set(k, v)
+                            .ex(ttl)
+                            .early(early.unwrap_or_default())
+                            .if_absent()
+                            .push(),
+                        None => b.set(k, v).if_absent().push(),
                     })
                     .collect::<oxicache_client::Result<Vec<_>>>()?;
                 let out = client.batch(b).await?;
@@ -721,8 +726,10 @@ async fn bench(addr: SocketAddr, tls: Option<Tls>, token: &[u8], opts: BenchOpts
                         if write {
                             for k in &ks {
                                 match ttl {
-                                    Some(ttl) => b.set_ex_early(k, value.as_str(), ttl, early)?,
-                                    None => b.set(k, value.as_str())?,
+                                    Some(ttl) => {
+                                        b.set(k, value.as_str()).ex(ttl).early(early).push()?
+                                    }
+                                    None => b.set(k, value.as_str()).push()?,
                                 };
                             }
                             client.batch(b).await?;

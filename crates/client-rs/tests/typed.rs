@@ -94,7 +94,7 @@ async fn mixed_batch_answers_each_item_in_order() {
     let user = b.get::<User>("user");
     let hits = b.get::<u64>("hits");
     let missing = b.get::<String>("nope");
-    let tags = b.set("tags", vec!["a", "b"]).unwrap();
+    let tags = b.set("tags", vec!["a", "b"]).push().unwrap();
     let tags_now = b.get::<Vec<String>>("tags");
     let gone = b.del("hits");
     let hits_now = b.get::<u64>("hits");
@@ -141,9 +141,9 @@ async fn refused_item_does_not_hide_the_others() {
     let (_server, c) = start().await;
     let big = "x".repeat(48 << 20);
     let mut b = Batch::new();
-    let small = b.set("small", "v").unwrap();
-    let huge = b.set("huge", big.as_str()).unwrap();
-    let after = b.set("after", "w").unwrap();
+    let small = b.set("small", "v").push().unwrap();
+    let huge = b.set("huge", big.as_str()).push().unwrap();
+    let after = b.set("after", "w").push().unwrap();
     let out = c.batch(b).await.unwrap();
     out.get(small).unwrap();
     out.get(after).unwrap();
@@ -169,7 +169,7 @@ async fn sixteen_key_batches() {
     let (_server, c) = start().await;
     let mut b = Batch::new();
     for i in 0u8..16 {
-        b.set([i], i as u32 * 10).unwrap();
+        b.set([i], i as u32 * 10).push().unwrap();
     }
     c.batch(b).await.unwrap();
     let mut b = Batch::new();
@@ -196,7 +196,7 @@ async fn unserialisable_value_is_refused_when_added() {
     }
     let bad = Bad;
     let mut b = Batch::new();
-    let err = b.set("k", &bad).unwrap_err();
+    let err = b.set("k", &bad).push().unwrap_err();
     assert!(matches!(err, Error::Serialize(_)), "{err}");
     assert!(b.is_empty());
     let err = c.set("k", &bad).await.unwrap_err();

@@ -13,6 +13,14 @@
 //! let lease = c.get::<User>("k").lease(hold).await?;       // Lease<User>
 //! ```
 //!
+//! [`Batch::set`] hands back the same [`Set`], which [`push`](Set::push)
+//! puts in the batch where awaiting would send it:
+//!
+//! ```ignore
+//! b.set("k", &v).ex(ttl).early(window).push()?;            // Slot<()>
+//! let locked = b.set("lock", &me).ex(ttl).if_absent().push()?; // Slot<bool>
+//! ```
+//!
 //! What may follow what is checked when it compiles: the state an option
 //! leaves the builder in is part of its type, so `.early` exists only
 //! after `.ex` (a window needs a TTL to end), each option can be given at
@@ -30,6 +38,11 @@
 //! let _: bool = c.set("k", 1).if_absent().ex(s).early(s).await?;
 //! let _: Option<u8> = c.get("k").await?;
 //! let _ = c.get::<u8>("k").lease(s).await?;
+//!
+//! let mut b = oxicache_client::Batch::new();
+//! let _: oxicache_client::Slot<()> = b.set("k", 1).push()?;
+//! let _: oxicache_client::Slot<()> = b.set("k", 1).ex(s).early(s).push()?;
+//! let _: oxicache_client::Slot<bool> = b.set("k", 1).if_absent().ex(s).early(s).push()?;
 //! # Ok(()) }
 //! ```
 //!
@@ -58,6 +71,12 @@
 //! # }
 //! ```
 //!
+//! ```compile_fail
+//! # fn f(mut b: oxicache_client::Batch, token: oxicache_client::LeaseToken) {
+//! b.set("k", 1).lease(token).push(); // a batch has no lease sets
+//! # }
+//! ```
+//!
 //! Awaiting a builder boxes its future once: naming the future of an
 //! `async fn` in an [`IntoFuture`] impl needs `impl Trait` in associated
 //! types, which stable Rust does not have yet. That box costs about 5 %
@@ -74,14 +93,14 @@ use std::marker::PhantomData;
 use std::pin::Pin;
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{BufMut, Bytes};
 use oxicache_wire::{self as wire, Op, Status};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::{
-    Body, Client, Cluster, Lease, LeaseToken, Reply, Result, early_ms, encode_value, lease_ms,
-    ttl_ms,
+    Batch, Body, Client, Cluster, Lease, LeaseToken, Reply, Result, Slot, early_ms, encode_value,
+    lease_ms, ttl_ms,
 };
 
 /// The future an awaited request runs.
@@ -90,10 +109,10 @@ pub type Pending<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
 /// How an answer's status and body turn into what the request answers.
 pub(crate) type Decode<T> = fn(Status, Bytes) -> Result<T>;
 
-/// Where a request goes: one server, or the one of a cluster that owns
-/// its key.
+/// Where an awaited request goes: one server, or the one of a cluster that
+/// owns its key.
 #[derive(Clone, Copy)]
-pub(crate) enum Via<'a> {
+pub enum Via<'a> {
     Client(&'a Client),
     Cluster(&'a Cluster),
 }
@@ -214,9 +233,12 @@ impl<'a, V: DeserializeOwned + 'a> IntoFuture for Get<'a, V, Leased> {
 /// [`early`](Self::early), and a lease's token with [`lease`](Self::lease)
 /// or [`if_absent`](Self::if_absent) to store only into a missing key (in
 /// any order, each at most once).
-#[must_use = "a set sends nothing until it is awaited"]
-pub struct Set<'a, K, V, E = Forever, L = Unleased> {
-    via: Via<'a>,
+///
+/// One from [`Batch::set`] (`W` is the batch) takes the same options but a
+/// lease's token, and is [`push`](Self::push)ed instead of awaited.
+#[must_use = "a set does nothing until it is awaited, or pushed if it is a batch's"]
+pub struct Set<'a, K, V, E = Forever, L = Unleased, W = Via<'a>> {
+    via: W,
     key: K,
     value: V,
     /// Milliseconds, zero for no expiry.
@@ -224,11 +246,11 @@ pub struct Set<'a, K, V, E = Forever, L = Unleased> {
     /// Milliseconds, zero for none.
     early: u32,
     lease: L,
-    _expiry: PhantomData<E>,
+    _state: PhantomData<(&'a (), E)>,
 }
 
-impl<'a, K, V> Set<'a, K, V> {
-    pub(crate) fn new(via: Via<'a>, key: K, value: V) -> Self {
+impl<'a, K, V, W> Set<'a, K, V, Forever, Unleased, W> {
+    pub(crate) fn new(via: W, key: K, value: V) -> Self {
         Self {
             via,
             key,
@@ -236,14 +258,14 @@ impl<'a, K, V> Set<'a, K, V> {
             ttl: 0,
             early: 0,
             lease: Unleased,
-            _expiry: PhantomData,
+            _state: PhantomData,
         }
     }
 }
 
-impl<'a, K, V, E, L> Set<'a, K, V, E, L> {
+impl<'a, K, V, E, L, W> Set<'a, K, V, E, L, W> {
     /// The same set in another state.
-    fn to<E2, L2>(self, lease: impl FnOnce(L) -> L2) -> Set<'a, K, V, E2, L2> {
+    fn to<E2, L2>(self, lease: impl FnOnce(L) -> L2) -> Set<'a, K, V, E2, L2, W> {
         Set {
             via: self.via,
             key: self.key,
@@ -251,22 +273,22 @@ impl<'a, K, V, E, L> Set<'a, K, V, E, L> {
             ttl: self.ttl,
             early: self.early,
             lease: lease(self.lease),
-            _expiry: PhantomData,
+            _state: PhantomData,
         }
     }
 }
 
-impl<'a, K, V, L> Set<'a, K, V, Forever, L> {
+impl<'a, K, V, L, W> Set<'a, K, V, Forever, L, W> {
     /// Store the value for `ttl`: after that the key reads as missing. The
     /// server keeps time to the millisecond; a `ttl` is rounded up to whole
     /// milliseconds, and at least one.
-    pub fn ex(mut self, ttl: Duration) -> Set<'a, K, V, Expires, L> {
+    pub fn ex(mut self, ttl: Duration) -> Set<'a, K, V, Expires, L, W> {
         self.ttl = ttl_ms(ttl);
         self.to(|l| l)
     }
 }
 
-impl<'a, K, V, L> Set<'a, K, V, Expires, L> {
+impl<'a, K, V, L, W> Set<'a, K, V, Expires, L, W> {
     /// Refresh the value early (XFetch): a GET `r` before the TTL runs out
     /// finds the key missing with probability `exp(-r / early)`, each GET
     /// drawing for itself, so one reader refreshes it a little before it
@@ -278,7 +300,7 @@ impl<'a, K, V, L> Set<'a, K, V, Expires, L> {
     /// With a [`lease`](Self::lease), the reader whose GET draws the
     /// refresh through [`Get::lease`] wins the lease, and the others keep
     /// reading the value meanwhile.
-    pub fn early(mut self, early: Duration) -> Set<'a, K, V, Early, L> {
+    pub fn early(mut self, early: Duration) -> Set<'a, K, V, Early, L, W> {
         self.early = early_ms(early);
         self.to(|l| l)
     }
@@ -293,7 +315,9 @@ impl<'a, K, V, E> Set<'a, K, V, E, Unleased> {
     pub fn lease(self, token: LeaseToken) -> Set<'a, K, V, E, LeaseToken> {
         self.to(|_| token)
     }
+}
 
+impl<'a, K, V, E, W> Set<'a, K, V, E, Unleased, W> {
     /// Store the value only if the key is not cached (ADD, or SET NX); the
     /// set then answers whether it stored. The look and the store are one
     /// step on the server, so of several callers racing to set a missing
@@ -312,8 +336,35 @@ impl<'a, K, V, E> Set<'a, K, V, E, Unleased> {
     ///     // ours until we delete it, or for 30 s
     /// }
     /// ```
-    pub fn if_absent(self) -> Set<'a, K, V, E, IfAbsent> {
+    pub fn if_absent(self) -> Set<'a, K, V, E, IfAbsent, W> {
         self.to(|_| IfAbsent)
+    }
+}
+
+impl<'a, K: AsRef<[u8]>, V: Serialize, E> Set<'a, K, V, E, Unleased, &'a mut Batch> {
+    /// Put the set in its batch. The value is encoded now, straight into
+    /// the batch's buffer, so one that cannot be serialised is refused here
+    /// rather than at send time, and leaves the batch as it was.
+    pub fn push(self) -> Result<Slot<()>> {
+        let ttl = (self.ttl != 0).then_some((self.ttl, self.early));
+        self.via.enc.set_xf_with(self.key.as_ref(), ttl, |out| {
+            rmp_serde::encode::write_named(&mut out.writer(), &self.value)
+        })?;
+        Ok(self.via.slot())
+    }
+}
+
+impl<'a, K: AsRef<[u8]>, V: Serialize, E> Set<'a, K, V, E, IfAbsent, &'a mut Batch> {
+    /// Put the set in its batch, as for any other; the slot answers whether
+    /// it stored.
+    pub fn push(self) -> Result<Slot<bool>> {
+        let (ttl, early) = (self.ttl, self.early);
+        self.via
+            .enc
+            .add_with(self.key.as_ref(), ttl, early, |out| {
+                rmp_serde::encode::write_named(&mut out.writer(), &self.value)
+            })?;
+        Ok(self.via.slot())
     }
 }
 

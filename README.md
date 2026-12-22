@@ -192,13 +192,14 @@ if let Lease::Won(token) = client.get::<Feed>("feed:7").lease(Duration::from_sec
 // typed Slot that reads its own result out of the Outcome
 let mut b = Batch::new();
 let user = b.get::<User>("user:7");                  // Slot<Option<User>>
-b.set("seen:7", now)?;                               // Slot<()>; encodes here
-b.set_ex("lock:7", 1, Duration::from_secs(10))?;     // with a TTL
-b.set_ex_early("feed:7", &feed, Duration::from_secs(3600), Duration::from_millis(300))?;
+b.set("seen:7", now).push()?;                        // Slot<()>; encodes here
+// the options of `client.set`, but `.lease`; `.push()` where that has `.await`
+b.set("lock:7", 1).ex(Duration::from_secs(10)).push()?;
+b.set("feed:7", &feed).ex(Duration::from_secs(3600)).early(Duration::from_millis(300)).push()?;
 let hits = b.get::<u64>("hits:7");
 let dropped = b.del("tmp:7");                        // Slot<bool>
 let taken = b.getdel::<String>("once:7");            // Slot<Option<String>>
-let first = b.add_ex("seen:msg:9", 1, Duration::from_secs(3600))?;  // Slot<bool>: stored?
+let first = b.set("seen:msg:9", 1).ex(Duration::from_secs(3600)).if_absent().push()?;  // Slot<bool>: stored?
 let out = client.batch(b).await?;
 let (user, hits, dropped) = (out.get(user)?, out.get(hits)?, out.get(dropped)?);
 ```
