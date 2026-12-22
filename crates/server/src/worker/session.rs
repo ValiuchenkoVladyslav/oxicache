@@ -18,6 +18,7 @@ use oxicache_wire::io::{FrameWriter, INLINE_BODY};
 #[cfg(test)]
 use super::probe;
 use super::{DIRECT_MIN, RECV_BUF, TLS_CHUNK};
+use crate::hot;
 use crate::uring::InputBuf;
 
 /// What a session wants once it has served what it could.
@@ -41,6 +42,13 @@ pub(crate) trait Session: Send {
     /// the cache takes per request become counter bumps, and a GET borrows
     /// its entry under it.
     fn serve(&mut self, input: &[u8], out: &mut FrameWriter, guard: &Guard) -> (usize, Next);
+
+    /// Count the hot keys of the requests just served, `served` (see
+    /// [`hot`]): called for one [`serve`](Self::serve) in so many. Apart
+    /// from `serve` so that its loop compiles as it would without: there,
+    /// it cost every pipelined request 7 instructions
+    /// (docs/performance.md, round 50).
+    fn sample(&self, _served: &[u8]) {}
 
     /// Name to `warm` the cache lookups of the first requests in `input`,
     /// which [`serve`](Self::serve) is about to be given. The worker asks
@@ -201,6 +209,9 @@ impl Io {
             }
             if self.acc.is_empty() {
                 let (n, next) = self.session.serve(data, &mut self.out, guard);
+                if hot::due() {
+                    self.session.sample(&data[..n]);
+                }
                 data = &data[n..];
                 if self.next(next) {
                     // What is left is the start of a request.
@@ -231,6 +242,9 @@ impl Io {
             return;
         }
         let (n, next) = self.session.serve(&self.acc, &mut self.out, guard);
+        if hot::due() {
+            self.session.sample(&self.acc[..n]);
+        }
         // Freed once empty, and shrunk once a large request is out of it.
         self.acc.consume(n, RECV_BUF);
         if self.next(next) {

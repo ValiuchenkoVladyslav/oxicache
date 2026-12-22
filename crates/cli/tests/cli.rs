@@ -387,6 +387,46 @@ async fn stats_reads_the_http_metrics() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn hot_names_the_hot_key() {
+    use oxicache_server::HttpServer;
+    let cache = Arc::new(Cache::new(
+        NonZeroUsize::new(64 << 20).unwrap(),
+        NonZeroUsize::new(2).unwrap(),
+    ));
+    let opts = Options::new(b"t".to_vec());
+    let tcp = Server::bind("127.0.0.1:0".parse().unwrap(), cache.clone(), opts.clone())
+        .unwrap()
+        .start();
+    let http = HttpServer::bind("127.0.0.1:0".parse().unwrap(), cache, opts)
+        .unwrap()
+        .start();
+    let http_addr = http.local_addr().to_string();
+    let env = [
+        ("OXICACHE_TOKEN", "t"),
+        ("OXICACHE_HTTP_ADDR", http_addr.as_str()),
+    ];
+    let out = cli(&["hot"], &env).await;
+    assert!(out.status.success(), "{}", text(&out).1);
+    assert!(text(&out).0.contains("no key stands out"), "{out:?}");
+
+    let c = oxicache_client::Client::connect(tcp.local_addr(), "t")
+        .await
+        .unwrap();
+    // One request a receive, and one receive in 128 sampled.
+    for _ in 0..4000 {
+        c.del("page:/").await.unwrap();
+    }
+    let out = cli(&["hot"], &env).await;
+    let (stdout, stderr) = text(&out);
+    assert!(out.status.success(), "{stderr}");
+    assert!(stdout.contains(" samples over "), "{stdout}");
+    let row: Vec<&str> = stdout.lines().last().unwrap().split_whitespace().collect();
+    assert_eq!((row[0], row[3]), ("100.00%", "page:/"), "{stdout}");
+    let out = cli(&["hot", "--raw"], &env).await;
+    assert!(text(&out).0.contains("\t6\tpage:/\n"), "{out:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn stats_over_tls() {
     use oxicache_server::HttpServer;
     const SERVER_PEM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/tls/server.pem");

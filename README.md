@@ -44,6 +44,9 @@
   no unauthenticated mode. `OXICACHE_TLS_CERT` puts both listeners on TLS 1.3.
 - **Prometheus metrics.** `GET /metrics` reports hits/misses, evictions, expiries, auth failures, bytes
   and items used against capacity, open connections, and uptime.
+- **Hot keys.** `GET /hotkeys` (`oxicache-cli hot`) names the keys that got the most requests in
+  the last minute or two, with their share of the load: in a cluster, the key that overloads one
+  server. Always on: one receive in 128 is sampled, which costs about 2 ns a receive.
 - **Encoding.** Both clients store values as plain MessagePack, so they read each other's
   data.
 - **Clusters.** Several servers behind one keyspace, spread by consistent hashing in the client,
@@ -145,6 +148,7 @@ cargo run --release -p oxicache-cli -- persist session           # no TTL any mo
 cargo run --release -p oxicache-cli -- ttl session a             # "3599871ms", "no expiry" or "(nil)"
 cargo run --release -p oxicache-cli -- bench --conns 8 --pipeline 16 --batch 16
 cargo run --release -p oxicache-cli -- stats --http-addr 127.0.0.1:8080       # /metrics, readable; --raw for Prometheus text
+cargo run --release -p oxicache-cli -- hot --http-addr 127.0.0.1:8080         # the keys with the most requests lately
 cargo run --release -p oxicache-cli -- --addr cache.internal:4433 --tls-ca ca.pem get a
 ```
 
