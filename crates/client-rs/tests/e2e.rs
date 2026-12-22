@@ -30,7 +30,7 @@ impl Served {
     }
 
     fn open_connections(&self) -> usize {
-        self.server.open_connections().unwrap()
+        self.server.open_connections()
     }
 
     /// Stop and release the address: the listener is gone when this returns.

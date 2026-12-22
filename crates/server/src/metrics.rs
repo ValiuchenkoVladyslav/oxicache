@@ -41,7 +41,7 @@ impl Metrics {
     }
 
     /// Every metric, in the Prometheus text exposition format.
-    pub fn render(&self, cache: &Cache, limit: Option<&ConnLimit>) -> String {
+    pub fn render(&self, cache: &Cache, limit: &ConnLimit) -> String {
         use std::fmt::Write;
         let s = cache.stats();
         let mut out = String::with_capacity(2 << 10);
@@ -154,26 +154,24 @@ impl Metrics {
             "Bytes of the pages held by entries too large for the slab",
             oxicache_core::large_bytes() as u64,
         );
-        if let Some(l) = limit {
-            metric(
-                "oxicache_open_connections",
-                "gauge",
-                "Connections currently open, TCP and HTTP together",
-                l.open() as u64,
-            );
-            metric(
-                "oxicache_max_connections",
-                "gauge",
-                "Configured cap on open connections",
-                l.max().get() as u64,
-            );
-            metric(
-                "oxicache_accept_waits_total",
-                "counter",
-                "Accepts that had to wait for a free connection slot",
-                l.waits(),
-            );
-        }
+        metric(
+            "oxicache_open_connections",
+            "gauge",
+            "Connections currently open, TCP and HTTP together",
+            limit.open() as u64,
+        );
+        metric(
+            "oxicache_max_connections",
+            "gauge",
+            "Configured cap on open connections",
+            limit.max().get() as u64,
+        );
+        metric(
+            "oxicache_accept_waits_total",
+            "counter",
+            "Accepts that had to wait for a free connection slot",
+            limit.waits(),
+        );
         metric(
             "oxicache_uptime_seconds",
             "gauge",

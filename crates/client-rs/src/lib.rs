@@ -389,51 +389,57 @@ pub(crate) struct Client {
     inner: Arc<Inner>,
 }
 
-/// An error no reconnect can fix: once seen, the client is dead and every
-/// call fails with it.
+/// Why a connection ended or a connect + AUTH failed, in a form every call
+/// it fails can be handed (an [`Error`] is not `Clone`).
 #[derive(Clone)]
-enum Fatal {
-    /// The token was refused on (re)connect: rotated or wrong, and no
-    /// amount of reconnecting will change the server's mind.
-    Unauthorized(String),
+enum Failure {
+    Io(std::io::ErrorKind, String),
+    /// EOF, reset, or a hang-up before AUTH was answered.
+    Closed,
+    /// A refused token is fatal; any other status to AUTH is not our
+    /// server's doing, but no proof of a different protocol either.
+    Status(Status, String),
+    ResponseTooLarge(usize),
     /// The server sent a status byte the protocol does not have.
     InvalidStatus(u8),
     /// The server sent a frame nobody asked for: matching can't be trusted.
     Desync,
 }
 
-impl Fatal {
+impl Failure {
+    /// Every error AUTH can produce; decoding and counting never happen
+    /// on an empty reply, so those variants read as a hang-up.
+    fn of(err: Error) -> Self {
+        match err {
+            Error::Io(e) => Self::Io(e.kind(), e.to_string()),
+            Error::Status { status, message } => Self::Status(status, message),
+            Error::ResponseTooLarge(n) => Self::ResponseTooLarge(n),
+            Error::InvalidStatus(b) => Self::InvalidStatus(b),
+            _ => Self::Closed,
+        }
+    }
+
     fn error(&self) -> Error {
         match self {
-            Self::Unauthorized(message) => Error::Status {
-                status: Status::Unauthorized,
+            Self::Io(kind, message) => Error::Io(std::io::Error::new(*kind, message.clone())),
+            Self::Closed | Self::Desync => Error::Closed,
+            Self::Status(status, message) => Error::Status {
+                status: *status,
                 message: message.clone(),
             },
+            Self::ResponseTooLarge(n) => Error::ResponseTooLarge(*n),
             Self::InvalidStatus(b) => Error::InvalidStatus(*b),
-            Self::Desync => Error::Closed,
         }
     }
 
-    /// Whether a failed connect + AUTH is worth trying again.
-    fn of(err: &Error) -> Option<Self> {
-        match err {
-            Error::Status {
-                status: Status::Unauthorized,
-                message,
-            } => Some(Self::Unauthorized(message.clone())),
-            Error::InvalidStatus(b) => Some(Self::InvalidStatus(*b)),
-            _ => None,
-        }
+    /// Whether no reconnect can fix it: once seen, the client is dead and
+    /// every call fails with it.
+    fn is_fatal(&self) -> bool {
+        matches!(
+            self,
+            Self::Status(Status::Unauthorized, _) | Self::InvalidStatus(_) | Self::Desync
+        )
     }
-}
-
-/// Why a connection ended, recorded by the I/O task that ended it before
-/// the callers waiting on it are woken, so they know whether to reconnect.
-#[derive(Clone)]
-enum Lost {
-    /// EOF, reset, I/O error, oversized response: the next call reconnects.
-    Transient,
-    Fatal(Fatal),
 }
 
 /// Where a connection's I/O tasks record why it ended: the reason, set
@@ -442,7 +448,7 @@ enum Lost {
 /// it fails.
 #[derive(Clone)]
 struct Loss {
-    why: Arc<OnceLock<Lost>>,
+    why: Arc<OnceLock<Failure>>,
     setbacks: Arc<AtomicU64>,
 }
 
@@ -450,65 +456,9 @@ impl Loss {
     /// Record why the connection ended, unless the other task already did.
     /// Done before any caller it fails is woken, so that caller reads the
     /// count with this loss in it.
-    fn record(&self, why: Lost) {
+    fn record(&self, why: Failure) {
         if self.why.set(why).is_ok() {
             self.setbacks.fetch_add(1, Ordering::Release);
-        }
-    }
-}
-
-/// A transient reason a connect + AUTH failed, kept in a form every caller
-/// waiting on that attempt can be handed (an [`Error`] is not `Clone`).
-#[derive(Clone)]
-enum Setback {
-    Io(std::io::ErrorKind, String),
-    /// The server hung up before answering AUTH.
-    Closed,
-    /// A status other than `Unauthorized` to AUTH; not our server's doing,
-    /// but not proof of a different protocol either.
-    Status(Status, String),
-    ResponseTooLarge(usize),
-}
-
-impl Setback {
-    fn error(&self) -> Error {
-        match self {
-            Self::Io(kind, message) => Error::Io(std::io::Error::new(*kind, message.clone())),
-            Self::Closed => Error::Closed,
-            Self::Status(status, message) => Error::Status {
-                status: *status,
-                message: message.clone(),
-            },
-            Self::ResponseTooLarge(n) => Error::ResponseTooLarge(*n),
-        }
-    }
-}
-
-/// Why a connect + AUTH failed: for good, or for now.
-enum Failed {
-    Fatal(Fatal),
-    Setback(Setback),
-}
-
-impl Failed {
-    /// Every error AUTH can produce; decoding and counting never happen
-    /// on an empty reply, so those variants read as a hang-up.
-    fn of(err: Error) -> Self {
-        if let Some(fatal) = Fatal::of(&err) {
-            return Self::Fatal(fatal);
-        }
-        Self::Setback(match err {
-            Error::Io(e) => Setback::Io(e.kind(), e.to_string()),
-            Error::Status { status, message } => Setback::Status(status, message),
-            Error::ResponseTooLarge(n) => Setback::ResponseTooLarge(n),
-            _ => Setback::Closed,
-        })
-    }
-
-    fn error(&self) -> Error {
-        match self {
-            Self::Fatal(f) => f.error(),
-            Self::Setback(s) => s.error(),
         }
     }
 }
@@ -518,7 +468,7 @@ impl Failed {
 /// dropped.
 struct Conn {
     tx: mpsc::Sender<Request>,
-    lost: Arc<OnceLock<Lost>>,
+    lost: Arc<OnceLock<Failure>>,
     writer: tokio::task::JoinHandle<()>,
     reader: tokio::task::JoinHandle<()>,
 }
@@ -529,20 +479,17 @@ impl Conn {
         addr: &Addr,
         tcp: &Tcp,
         setbacks: &Arc<AtomicU64>,
-    ) -> std::result::Result<Arc<Self>, Failed> {
+    ) -> std::result::Result<Arc<Self>, Failure> {
         let conn = Self::connect(addr, tcp, setbacks)
             .await
-            .map_err(Failed::of)?;
+            .map_err(Failure::of)?;
         match conn.send(Op::Auth, tcp.token.0.clone().into()).await {
             Ok(_) => Ok(conn),
             // Hung up during AUTH: the reader knows whether the server
             // was speaking another protocol, which is as final as a refused
             // token.
-            Err(Error::Closed) => Err(match conn.verdict() {
-                Lost::Fatal(f) => Failed::Fatal(f),
-                Lost::Transient => Failed::Setback(Setback::Closed),
-            }),
-            Err(e) => Err(Failed::of(e)),
+            Err(Error::Closed) => Err(conn.lost().unwrap_or(Failure::Closed)),
+            Err(e) => Err(Failure::of(e)),
         }
     }
 
@@ -634,14 +581,8 @@ impl Conn {
     }
 
     /// Why this connection ended, if it has; `None` while it is live.
-    fn lost(&self) -> Option<Lost> {
+    fn lost(&self) -> Option<Failure> {
         self.lost.get().cloned()
-    }
-
-    /// A connection whose caller saw `Closed` is gone even if neither task
-    /// has said why yet.
-    fn verdict(&self) -> Lost {
-        self.lost().unwrap_or(Lost::Transient)
     }
 }
 
@@ -657,7 +598,7 @@ enum Link {
     Up(Arc<Conn>),
     /// Lost; the next call reconnects.
     Down,
-    Dead(Fatal),
+    Dead(Failure),
 }
 
 /// When the next reconnect may start, and how long the one after it waits
@@ -667,7 +608,7 @@ struct Backoff {
     not_before: Instant,
     /// What the last attempt failed with, for callers that were waiting on
     /// it; `None` after a success.
-    last: Option<Setback>,
+    last: Option<Failure>,
 }
 
 impl Backoff {
@@ -681,7 +622,7 @@ impl Backoff {
         }
     }
 
-    fn failed(&mut self, setback: Setback) {
+    fn failed(&mut self, setback: Failure) {
         self.not_before = Instant::now() + self.delay;
         self.delay = (self.delay * 2).min(BACKOFF_MAX);
         self.last = Some(setback);
@@ -734,8 +675,7 @@ impl Inner {
         // has already replaced or condemned it, or failed trying.
         let settled = match &*self.link.read().unwrap_or_else(PoisonError::into_inner) {
             Link::Up(c) => match (c.lost(), failed) {
-                (Some(Lost::Fatal(f)), _) => Some(Err(f)),
-                (Some(Lost::Transient), _) => None,
+                (Some(f), _) => f.is_fatal().then_some(Err(f)),
                 // The writer saw the loss and nobody has recorded why yet.
                 (None, Some(f)) if Arc::ptr_eq(c, f) => None,
                 (None, _) => Some(Ok(c.clone())),
@@ -779,25 +719,23 @@ impl Inner {
                 }
                 Ok(conn)
             }
-            Err(failed) => {
-                match &failed {
-                    Failed::Fatal(fatal) => {
-                        #[cfg(feature = "tracing")]
-                        tracing::error!(addr = %self.addr, error = %fatal.error(), "client dead");
-                        self.set_link(Link::Dead(fatal.clone()));
-                    }
-                    Failed::Setback(setback) => {
-                        #[cfg(feature = "tracing")]
-                        tracing::warn!(
-                            addr = %self.addr,
-                            error = %setback.error(),
-                            retry_in = ?backoff.delay,
-                            "connect failed"
-                        );
-                        backoff.failed(setback.clone());
-                    }
+            Err(failure) => {
+                let error = failure.error();
+                if failure.is_fatal() {
+                    #[cfg(feature = "tracing")]
+                    tracing::error!(addr = %self.addr, %error, "client dead");
+                    self.set_link(Link::Dead(failure));
+                } else {
+                    #[cfg(feature = "tracing")]
+                    tracing::warn!(
+                        addr = %self.addr,
+                        %error,
+                        retry_in = ?backoff.delay,
+                        "connect failed"
+                    );
+                    backoff.failed(failure);
                 }
-                Err(failed.error())
+                Err(error)
             }
         }
     }
@@ -982,10 +920,7 @@ impl Batch {
     /// batch buffer, so a value that cannot be serialised is refused here
     /// rather than at send time.
     pub fn set<V: Serialize>(&mut self, key: impl AsRef<[u8]>, value: V) -> Result<Slot<()>> {
-        self.enc.set_with(key.as_ref(), |out| {
-            rmp_serde::encode::write_named(&mut out.writer(), &value)
-        })?;
-        Ok(self.slot())
+        self.set_xf(key.as_ref(), value, None)
     }
 
     /// Store `value` under `key` for `ttl`, as [`Set::ex`] does;
@@ -996,11 +931,7 @@ impl Batch {
         value: V,
         ttl: Duration,
     ) -> Result<Slot<()>> {
-        self.enc
-            .set_ex_with(key.as_ref(), Some(ttl_ms(ttl)), |out| {
-                rmp_serde::encode::write_named(&mut out.writer(), &value)
-            })?;
-        Ok(self.slot())
+        self.set_xf(key.as_ref(), value, Some((ttl_ms(ttl), 0)))
     }
 
     /// Store `value` under `key` for `ttl` with early refresh over `early`,
@@ -1013,8 +944,16 @@ impl Batch {
         ttl: Duration,
         early: Duration,
     ) -> Result<Slot<()>> {
-        let ttl = (ttl_ms(ttl), early_ms(early));
-        self.enc.set_xf_with(key.as_ref(), Some(ttl), |out| {
+        self.set_xf(key.as_ref(), value, Some((ttl_ms(ttl), millis_u32(early))))
+    }
+
+    fn set_xf<V: Serialize>(
+        &mut self,
+        key: &[u8],
+        value: V,
+        ttl: Option<(u64, u32)>,
+    ) -> Result<Slot<()>> {
+        self.enc.set_xf_with(key, ttl, |out| {
             rmp_serde::encode::write_named(&mut out.writer(), &value)
         })?;
         Ok(self.slot())
@@ -1046,7 +985,7 @@ impl Batch {
         ttl: Duration,
         early: Duration,
     ) -> Result<Slot<bool>> {
-        self.add_xf(key.as_ref(), value, ttl_ms(ttl), early_ms(early))
+        self.add_xf(key.as_ref(), value, ttl_ms(ttl), millis_u32(early))
     }
 
     fn add_xf<V: Serialize>(
@@ -1187,10 +1126,11 @@ impl<V: DeserializeOwned> Lease<V> {
     }
 }
 
-/// A lease's length as the wire carries it: whole milliseconds, rounded
-/// up, at most `u32::MAX` (the server keeps at most an hour).
-fn lease_ms(lease: Duration) -> u32 {
-    u32::try_from(lease.as_nanos().div_ceil(1_000_000)).unwrap_or(u32::MAX)
+/// A lease's length or an early refresh window as the wire carries it: whole
+/// milliseconds, rounded up, at most `u32::MAX` (the server keeps less);
+/// a window of zero is none.
+fn millis_u32(d: Duration) -> u32 {
+    u32::try_from(d.as_nanos().div_ceil(1_000_000)).unwrap_or(u32::MAX)
 }
 
 /// A TTL as the wire carries it: whole milliseconds, rounded up, at least
@@ -1199,13 +1139,6 @@ fn ttl_ms(ttl: Duration) -> u64 {
     u64::try_from(ttl.as_nanos().div_ceil(1_000_000))
         .unwrap_or(u64::MAX)
         .max(1)
-}
-
-/// An early refresh window as the wire carries it: whole milliseconds,
-/// rounded up, at most `u32::MAX` (the server keeps less than that); zero
-/// is none.
-fn early_ms(early: Duration) -> u32 {
-    u32::try_from(early.as_nanos().div_ceil(1_000_000)).unwrap_or(u32::MAX)
 }
 
 /// One item's place in a [`Batch`], typed by what it answers with.
@@ -1442,7 +1375,7 @@ async fn write_requests<W: AsyncWrite + Unpin>(
             // for EOF instead would depend on the peer: dropping a TLS
             // stream's write half (`tokio::io::split`) sends nothing, so a
             // peer that keeps the connection open would leave them hanging.
-            lost.record(Lost::Transient);
+            lost.record(Failure::Closed);
             return;
         }
         idle.as_mut().reset(Instant::now() + keepalive);
@@ -1474,14 +1407,14 @@ async fn read_loop<R: AsyncRead + Unpin>(
                     // so a response with no reply waiting is unsolicited: the
                     // stream is desynchronised and matching can't be trusted.
                     let Ok(reply) = pending.try_recv() else {
-                        break Some(Lost::Fatal(Fatal::Desync));
+                        break Some(Failure::Desync);
                     };
                     let res = match Status::from_u8(status) {
                         Some(status) if status.is_answer() => Ok((status, body)),
                         Some(status) => Err(refused(status, body)),
                         None => {
                             last = Some((reply, Error::InvalidStatus(status)));
-                            break Some(Lost::Fatal(Fatal::InvalidStatus(status)));
+                            break Some(Failure::InvalidStatus(status));
                         }
                     };
                     let _ = reply.send(Answered::Reply(res));
@@ -1496,7 +1429,7 @@ async fn read_loop<R: AsyncRead + Unpin>(
                         .try_recv()
                         .ok()
                         .map(|reply| (reply, Error::ResponseTooLarge(n)));
-                    break Some(Lost::Transient);
+                    break Some(Failure::Closed);
                 }
             }
         };
@@ -1507,17 +1440,18 @@ async fn read_loop<R: AsyncRead + Unpin>(
             biased;
             filled = reader.fill(&mut r) => filled,
             // A writer that stopped (a failed write) has already said why.
-            _ = &mut writer_gone => break Lost::Transient,
+            _ = &mut writer_gone => break Failure::Closed,
         };
         match filled {
             Ok(true) => {}
-            _ => break Lost::Transient,
+            _ => break Failure::Closed,
         }
     };
     #[cfg(feature = "tracing")]
-    match &why {
-        Lost::Transient => tracing::debug!("connection lost"),
-        Lost::Fatal(f) => tracing::error!(error = %f.error(), "connection dead"),
+    if why.is_fatal() {
+        tracing::error!(error = %why.error(), "connection dead");
+    } else {
+        tracing::debug!("connection lost");
     }
     lost.record(why);
     if let Some((reply, e)) = last {
@@ -1628,6 +1562,6 @@ mod tests {
                 .await
                 .expect("the call waited on a connection that cannot write");
         assert!(matches!(sent, Err(Error::Closed)), "{sent:?}");
-        assert!(matches!(conn.lost(), Some(Lost::Transient)));
+        assert!(matches!(conn.lost(), Some(Failure::Closed)));
     }
 }

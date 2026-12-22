@@ -73,14 +73,12 @@ use std::marker::PhantomData;
 use std::pin::Pin;
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use oxicache_wire::{self as wire, Op, Status};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::{
-    Body, Cluster, Lease, LeaseToken, Reply, Result, early_ms, encode_value, lease_ms, ttl_ms,
-};
+use crate::{Body, Cluster, Lease, LeaseToken, Reply, Result, encode_value, millis_u32, ttl_ms};
 
 /// The future an awaited request runs.
 pub type Pending<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
@@ -158,7 +156,7 @@ impl<'a, V> Get<'a, V> {
         Get {
             cluster: self.cluster,
             key: self.key,
-            lease: Leased(lease_ms(lease)),
+            lease: Leased(millis_u32(lease)),
             _value: PhantomData,
         }
     }
@@ -257,7 +255,7 @@ impl<'a, K, V, L> Set<'a, K, V, Expires, L> {
     /// refresh through [`Get::lease`] wins the lease, and the others keep
     /// reading the value meanwhile.
     pub fn early(mut self, early: Duration) -> Set<'a, K, V, Early, L> {
-        self.early = early_ms(early);
+        self.early = millis_u32(early);
         self.to(|l| l)
     }
 }
@@ -295,21 +293,35 @@ impl<'a, K, V, E> Set<'a, K, V, E, Unleased> {
     }
 }
 
+impl<'a, K: AsRef<[u8]>, V: Serialize, E, L> Set<'a, K, V, E, L> {
+    /// Send the body `prefix` starts and the value ends. The value is
+    /// serialised into a buffer the thread reuses, then the body is one copy
+    /// of exactly its size.
+    fn send<T: 'a>(
+        self,
+        decode: Decode<T>,
+        prefix: impl FnOnce(&mut BytesMut, &[u8], u64, u32) -> Op,
+    ) -> Pending<'a, T> {
+        let key = self.key.as_ref();
+        let encoded = encode_value(self.value, self.cluster.compress_above(), |buf| {
+            prefix(buf, key, self.ttl, self.early)
+        });
+        match encoded {
+            Ok((op, body)) => self.cluster.send(key, op, body.into(), decode),
+            Err(e) => failed(e),
+        }
+    }
+}
+
 impl<'a, K: AsRef<[u8]>, V: Serialize, E> IntoFuture for Set<'a, K, V, E, IfAbsent> {
     type Output = Result<bool>;
     type IntoFuture = Pending<'a, bool>;
 
     fn into_future(self) -> Self::IntoFuture {
-        let key = self.key.as_ref();
-        let (ttl, early) = (self.ttl, self.early);
-        let encoded = encode_value(self.value, self.cluster.compress_above(), |buf| {
+        self.send(bool::reply, |buf, key, ttl, early| {
             wire::put_set_xf_key(buf, key, ttl, early);
             Op::Add
-        });
-        match encoded {
-            Ok((op, body)) => self.cluster.send(key, op, body.into(), bool::reply),
-            Err(e) => failed(e),
-        }
+        })
     }
 }
 
@@ -317,14 +329,25 @@ impl<'a, K: AsRef<[u8]>, V: Serialize, E> IntoFuture for Set<'a, K, V, E, Unleas
     type Output = Result<()>;
     type IntoFuture = Pending<'a, ()>;
 
+    /// A SET, or with a TTL a SETEX, or a SETXF if it has a window.
     fn into_future(self) -> Self::IntoFuture {
-        store(
-            self.cluster,
-            self.key.as_ref(),
-            self.value,
-            self.ttl,
-            self.early,
-            None,
+        // A set's answer is that it was written, whatever its status.
+        self.send(
+            |_, _| Ok(()),
+            |buf, key, ttl, early| match (ttl, early) {
+                (0, _) => {
+                    wire::put_set_key(buf, key);
+                    Op::Set
+                }
+                (ttl, 0) => {
+                    wire::put_set_ex_key(buf, key, ttl);
+                    Op::SetEx
+                }
+                (ttl, early) => {
+                    wire::put_set_xf_key(buf, key, ttl, early);
+                    Op::SetXf
+                }
+            },
         )
     }
 }
@@ -334,54 +357,10 @@ impl<'a, K: AsRef<[u8]>, V: Serialize, E> IntoFuture for Set<'a, K, V, E, LeaseT
     type IntoFuture = Pending<'a, bool>;
 
     fn into_future(self) -> Self::IntoFuture {
-        let key = self.key.as_ref();
-        let (ttl, early, token) = (self.ttl, self.early, self.lease.get());
-        let encoded = encode_value(self.value, self.cluster.compress_above(), |buf| {
+        let token = self.lease.get();
+        self.send(bool::reply, |buf, key, ttl, early| {
             wire::put_lease_set_key(buf, key, token, ttl, early);
             Op::LeaseSet
-        });
-        match encoded {
-            Ok((op, body)) => self.cluster.send(key, op, body.into(), bool::reply),
-            Err(e) => failed(e),
-        }
-    }
-}
-
-/// A SET, or with `ttl` a SETEX, or a SETXF if it has a window; with a
-/// `token`, a lease set answering whether it stored, though not here. The
-/// value is serialised into a buffer the thread reuses, then the body is
-/// one copy of exactly its size.
-fn store<'a, V: Serialize>(
-    cluster: &'a Cluster,
-    key: &[u8],
-    value: V,
-    ttl: u64,
-    early: u32,
-    token: Option<LeaseToken>,
-) -> Pending<'a, ()> {
-    let encoded = encode_value(value, cluster.compress_above(), |buf| {
-        match (token, ttl, early) {
-            (Some(token), ..) => {
-                wire::put_lease_set_key(buf, key, token.get(), ttl, early);
-                Op::LeaseSet
-            }
-            (None, 0, _) => {
-                wire::put_set_key(buf, key);
-                Op::Set
-            }
-            (None, ttl, 0) => {
-                wire::put_set_ex_key(buf, key, ttl);
-                Op::SetEx
-            }
-            (None, ttl, early) => {
-                wire::put_set_xf_key(buf, key, ttl, early);
-                Op::SetXf
-            }
-        }
-    });
-    match encoded {
-        // A set's answer is that it was written, whatever its status.
-        Ok((op, body)) => cluster.send(key, op, body.into(), |_, _| Ok(())),
-        Err(e) => failed(e),
+        })
     }
 }

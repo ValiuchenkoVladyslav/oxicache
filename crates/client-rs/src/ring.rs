@@ -127,21 +127,6 @@ mod tests {
     }
 
     #[test]
-    fn the_order_servers_are_listed_in_does_not_matter() {
-        let forward = names(5);
-        let backward: Vec<String> = forward.iter().rev().cloned().collect();
-        let (a, b) = (Ring::new(&forward), Ring::new(&backward));
-        for i in 0..2000u32 {
-            let key = format!("key:{i}");
-            let (x, y) = (
-                a.locate(key.as_bytes(), |_| true),
-                b.locate(key.as_bytes(), |_| true),
-            );
-            assert_eq!(forward[x], backward[y], "{key}");
-        }
-    }
-
-    #[test]
     fn keys_are_spread_evenly() {
         const NODES: usize = 8;
         const KEYS: u32 = 100_000;

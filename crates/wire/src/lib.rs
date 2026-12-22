@@ -30,8 +30,8 @@
 //! `early_ms`: near the deadline, reads are now and then answered
 //! `NotFound` so that one reader refreshes the key before it expires; a
 //! window of 0 makes it SETEX. GETDEL is DEL that answers with the value
-//! it removed, read and removed atomically. A batch carries GET, SET,
-//! SETEX, SETXF, DEL and GETDEL items (at most [`MAX_ITEMS`]) and
+//! it removed, read and removed atomically. A batch carries items of
+//! any op but AUTH, PING and BATCH (at most [`MAX_ITEMS`]) and
 //! answers each exactly as the standalone op would, in order; a malformed
 //! envelope is `BadRequest` for the whole frame, a bad item is its own
 //! status. Error bodies are UTF-8 messages.
@@ -569,28 +569,40 @@ impl BatchEncoder {
         ttl: Option<(u64, u32)>,
         value: impl FnOnce(&mut BytesMut) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
-        let at = self.out.len();
-        match ttl {
+        self.item_with(value, |out| match ttl {
             Some((ttl, 0)) => {
-                self.item(Op::SetEx, 0);
-                put_set_ex_key(&mut self.out, key, ttl);
+                put_set_ex_key(out, key, ttl);
+                Op::SetEx
             }
             Some((ttl, early)) => {
-                self.item(Op::SetXf, 0);
-                put_set_xf_key(&mut self.out, key, ttl, early);
+                put_set_xf_key(out, key, ttl, early);
+                Op::SetXf
             }
             None => {
-                self.item(Op::Set, 0);
-                put_set_key(&mut self.out, key);
+                put_set_key(out, key);
+                Op::Set
             }
-        }
+        })
+    }
+
+    /// An item of the op `prefix` answers, whose body is what `prefix` and
+    /// then `value` write: the header is patched afterwards, and an error
+    /// rolls the item back completely.
+    fn item_with<E>(
+        &mut self,
+        value: impl FnOnce(&mut BytesMut) -> std::result::Result<(), E>,
+        prefix: impl FnOnce(&mut BytesMut) -> Op,
+    ) -> std::result::Result<(), E> {
+        let at = self.out.len();
+        self.out.put_slice(&[0; HEADER_LEN]);
+        let op = prefix(&mut self.out);
         if let Err(e) = value(&mut self.out) {
             self.out.truncate(at);
-            self.count -= 1;
             return Err(e);
         }
-        let len = ((self.out.len() - at - HEADER_LEN) as u32).to_le_bytes();
-        self.out[at + 1..at + HEADER_LEN].copy_from_slice(&len);
+        let header = encode_header(op as u8, self.out.len() - at - HEADER_LEN);
+        self.out[at..at + HEADER_LEN].copy_from_slice(&header);
+        self.count += 1;
         Ok(())
     }
 
@@ -605,17 +617,10 @@ impl BatchEncoder {
         early_ms: u32,
         value: impl FnOnce(&mut BytesMut) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
-        let at = self.out.len();
-        self.item(Op::Add, 0);
-        put_set_xf_key(&mut self.out, key, ttl_ms, early_ms);
-        if let Err(e) = value(&mut self.out) {
-            self.out.truncate(at);
-            self.count -= 1;
-            return Err(e);
-        }
-        let len = ((self.out.len() - at - HEADER_LEN) as u32).to_le_bytes();
-        self.out[at + 1..at + HEADER_LEN].copy_from_slice(&len);
-        Ok(())
+        self.item_with(value, |out| {
+            put_set_xf_key(out, key, ttl_ms, early_ms);
+            Op::Add
+        })
     }
 
     pub fn del(&mut self, key: &[u8]) {

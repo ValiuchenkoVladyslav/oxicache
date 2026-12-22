@@ -95,9 +95,8 @@ struct Chunks {
     left: Option<usize>,
 }
 
-/// What the request asks of its response's framing. The default, for a
-/// request refused as malformed, closes the connection.
-#[derive(Clone, Copy, Default)]
+/// What the request asks of its response's framing.
+#[derive(Clone, Copy)]
 struct Reply {
     keep_alive: bool,
     /// HTTP/1.0, which needs an explicit `connection: keep-alive` to stay
@@ -105,6 +104,17 @@ struct Reply {
     http10: bool,
     /// HEAD: the response goes without its body.
     head: bool,
+}
+
+impl Reply {
+    /// For a refused request: the connection closes.
+    fn closing(head: bool) -> Self {
+        Self {
+            keep_alive: false,
+            http10: false,
+            head,
+        }
+    }
 }
 
 /// A request whose head is parsed and whose body is still arriving.
@@ -282,9 +292,8 @@ fn decode_chunked(buf: &mut &[u8], c: &mut Chunks) -> Chunked {
 enum Parsed {
     Need,
     Ready(Pending),
-    /// Refuse the request, closing the connection; `true` for HEAD.
-    Answer(Response, bool),
-    /// The application's answer from the head, without reading a body.
+    /// Answer without reading a body: the application's answer from the
+    /// head, or a refusal, which closes the connection.
     Respond(Response, Reply),
 }
 
@@ -294,7 +303,7 @@ fn parse_head<A: App>(buf: &mut &[u8], app: &A) -> Parsed {
     let parsed = req.parse(buf);
     // Refusals of a HEAD request go without their body too.
     let head = req.method == Some("HEAD");
-    let refuse = |res| Parsed::Answer(res, head);
+    let refuse = |res| Parsed::Respond(res, Reply::closing(head));
     let n = match parsed {
         Ok(httparse::Status::Complete(n)) => n,
         Ok(httparse::Status::Partial) if buf.len() > MAX_HEAD => {
@@ -444,15 +453,6 @@ fn next<A: App>(
         None => match parse_head(input, app) {
             Parsed::Need => return None,
             Parsed::Ready(p) => pending.insert(p),
-            Parsed::Answer(res, head) => {
-                return Some((
-                    res,
-                    Reply {
-                        head,
-                        ..Reply::default()
-                    },
-                ));
-            }
             Parsed::Respond(res, r) => return Some((res, r)),
         },
     };
@@ -468,16 +468,7 @@ fn next<A: App>(
         Framing::Chunked(c) => match decode_chunked(input, c) {
             Chunked::Need => None,
             Chunked::Done => Some(app.handle(p.ctx, &c.body)),
-            Chunked::Bad(res) => {
-                let head = p.reply.head;
-                return Some((
-                    res,
-                    Reply {
-                        head,
-                        ..Reply::default()
-                    },
-                ));
-            }
+            Chunked::Bad(res) => return Some((res, Reply::closing(p.reply.head))),
         },
     };
     let Some(res) = res else {
@@ -661,7 +652,6 @@ mod tests {
             front,
             tls: None,
             session: Box::new(H1::new(Echo, idle, first)),
-            first,
         });
         client.set_nonblocking(true).unwrap();
         (UnixStream::from_std(client).unwrap(), front)

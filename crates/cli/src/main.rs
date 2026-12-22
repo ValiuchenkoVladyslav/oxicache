@@ -205,19 +205,22 @@ fn parse_duration(s: &str) -> std::result::Result<Duration, String> {
     Ok(Duration::from_millis(ms))
 }
 
-/// Runs `one` for a single key, or puts every key in one batch with `add`:
+/// Runs `one` for a single item, or puts every one in a batch with `add`:
 /// one round trip either way.
-async fn per_key<T: Reply>(
+async fn each<I, T: Reply>(
     client: &Cluster,
-    keys: &[String],
-    one: impl AsyncFnOnce(&str) -> oxicache_client::Result<T>,
-    add: impl Fn(&mut Batch, &str) -> Slot<T>,
+    items: &[I],
+    one: impl AsyncFnOnce(&I) -> oxicache_client::Result<T>,
+    add: impl Fn(&mut Batch, &I) -> oxicache_client::Result<Slot<T>>,
 ) -> oxicache_client::Result<Vec<T>> {
-    if let [key] = keys {
-        return Ok(vec![one(key).await?]);
+    if let [item] = items {
+        return Ok(vec![one(item).await?]);
     }
     let mut b = Batch::new();
-    let slots: Vec<_> = keys.iter().map(|k| add(&mut b, k)).collect();
+    let slots = items
+        .iter()
+        .map(|i| add(&mut b, i))
+        .collect::<oxicache_client::Result<Vec<_>>>()?;
     let out = client.batch(b).await?;
     slots.into_iter().map(|s| out.get(s)).collect()
 }
@@ -274,31 +277,23 @@ async fn main() -> Result<()> {
     };
     match args.cmd {
         Cmd::Get { keys } => {
-            let vals: Vec<Option<rmpv::Value>> = if let [key] = keys.as_slice() {
-                vec![client.get(key).await?]
-            } else {
-                let mut b = Batch::new();
-                let slots: Vec<_> = keys.iter().map(|k| b.get::<rmpv::Value>(k)).collect();
-                let out = client.batch(b).await?;
-                slots
-                    .into_iter()
-                    .map(|s| out.get(s))
-                    .collect::<oxicache_client::Result<_>>()?
-            };
+            let vals = each(
+                &client,
+                &keys,
+                async |k| client.get(k).await,
+                |b, k| Ok(b.get(k)),
+            )
+            .await?;
             print_values(&keys, vals);
         }
         Cmd::Getdel { keys } => {
-            let vals: Vec<Option<rmpv::Value>> = if let [key] = keys.as_slice() {
-                vec![client.getdel(key).await?]
-            } else {
-                let mut b = Batch::new();
-                let slots: Vec<_> = keys.iter().map(|k| b.getdel::<rmpv::Value>(k)).collect();
-                let out = client.batch(b).await?;
-                slots
-                    .into_iter()
-                    .map(|s| out.get(s))
-                    .collect::<oxicache_client::Result<_>>()?
-            };
+            let vals = each(
+                &client,
+                &keys,
+                async |k| client.getdel(k).await,
+                |b, k| Ok(b.getdel(k)),
+            )
+            .await?;
             print_values(&keys, vals);
         }
         Cmd::Set { ttl, early, kv } => {
@@ -307,32 +302,26 @@ async fn main() -> Result<()> {
                 .chunks(2)
                 .map(|c| (c[0].as_str(), c[1].as_str()))
                 .collect();
-            if let [(k, v)] = pairs.as_slice() {
-                // A window of zero (none given) is sent as a plain SETEX.
-                match ttl {
+            // A window of zero (none given) is sent as a plain SETEX.
+            each(
+                &client,
+                &pairs,
+                async |&(k, v)| match ttl {
                     Some(ttl) => {
                         client
                             .set(k, v)
                             .ex(ttl)
                             .early(early.unwrap_or_default())
-                            .await?
+                            .await
                     }
-                    None => client.set(k, v).await?,
-                }
-            } else {
-                let mut b = Batch::new();
-                let slots = pairs
-                    .iter()
-                    .map(|(k, v)| match ttl {
-                        Some(ttl) => b.set_ex_early(k, v, ttl, early.unwrap_or_default()),
-                        None => b.set(k, v),
-                    })
-                    .collect::<oxicache_client::Result<Vec<_>>>()?;
-                let out = client.batch(b).await?;
-                for s in slots {
-                    out.get(s)?;
-                }
-            }
+                    None => client.set(k, v).await,
+                },
+                |b, &(k, v)| match ttl {
+                    Some(ttl) => b.set_ex_early(k, v, ttl, early.unwrap_or_default()),
+                    None => b.set(k, v),
+                },
+            )
+            .await?;
             println!("OK ({} entries)", pairs.len());
         }
         Cmd::Add { ttl, early, kv } => {
@@ -341,43 +330,36 @@ async fn main() -> Result<()> {
                 .chunks(2)
                 .map(|c| (c[0].as_str(), c[1].as_str()))
                 .collect();
-            let stored: Vec<bool> = if let [(k, v)] = pairs.as_slice() {
-                vec![match ttl {
+            let stored = each(
+                &client,
+                &pairs,
+                async |&(k, v)| match ttl {
                     Some(ttl) => {
                         client
                             .set(k, v)
                             .ex(ttl)
                             .early(early.unwrap_or_default())
                             .if_absent()
-                            .await?
+                            .await
                     }
-                    None => client.set(k, v).if_absent().await?,
-                }]
-            } else {
-                let mut b = Batch::new();
-                let slots = pairs
-                    .iter()
-                    .map(|(k, v)| match ttl {
-                        Some(ttl) => b.add_ex_early(k, v, ttl, early.unwrap_or_default()),
-                        None => b.add(k, v),
-                    })
-                    .collect::<oxicache_client::Result<Vec<_>>>()?;
-                let out = client.batch(b).await?;
-                slots
-                    .into_iter()
-                    .map(|s| out.get(s))
-                    .collect::<oxicache_client::Result<_>>()?
-            };
+                    None => client.set(k, v).if_absent().await,
+                },
+                |b, &(k, v)| match ttl {
+                    Some(ttl) => b.add_ex_early(k, v, ttl, early.unwrap_or_default()),
+                    None => b.add(k, v),
+                },
+            )
+            .await?;
             for ((k, _), s) in pairs.iter().zip(stored) {
                 println!("{k}: {}", if s { "stored" } else { "exists" });
             }
         }
         Cmd::Del { keys } => {
-            let flags = per_key(
+            let flags = each(
                 &client,
                 &keys,
                 async |k| client.del(k).await,
-                |b, k| b.del(k),
+                |b, k| Ok(b.del(k)),
             )
             .await?;
             for (k, f) in keys.iter().zip(flags) {
@@ -385,11 +367,11 @@ async fn main() -> Result<()> {
             }
         }
         Cmd::Expire { ttl, keys } => {
-            let flags = per_key(
+            let flags = each(
                 &client,
                 &keys,
                 async |k| client.expire(k, ttl).await,
-                |b, k| b.expire(k, ttl),
+                |b, k| Ok(b.expire(k, ttl)),
             )
             .await?;
             for (k, f) in keys.iter().zip(flags) {
@@ -397,11 +379,11 @@ async fn main() -> Result<()> {
             }
         }
         Cmd::Persist { keys } => {
-            let flags = per_key(
+            let flags = each(
                 &client,
                 &keys,
                 async |k| client.persist(k).await,
-                |b, k| b.persist(k),
+                |b, k| Ok(b.persist(k)),
             )
             .await?;
             for (k, f) in keys.iter().zip(flags) {
@@ -409,11 +391,11 @@ async fn main() -> Result<()> {
             }
         }
         Cmd::Ttl { keys } => {
-            let left = per_key(
+            let left = each(
                 &client,
                 &keys,
                 async |k| client.ttl(k).await,
-                |b, k| b.ttl(k),
+                |b, k| Ok(b.ttl(k)),
             )
             .await?;
             for (k, l) in keys.iter().zip(left) {
@@ -455,23 +437,10 @@ async fn fetch(
         .rsplit_once(':')
         .ok_or("--http-addr must be host:port")?;
     let tls = tls_for(host, ca)?;
-    // As for TCP: the first address that accepts is the server's.
-    let mut last = None;
-    let mut tcp = None;
-    for a in tokio::net::lookup_host(addr).await? {
-        match tokio::net::TcpStream::connect(a).await {
-            Ok(s) => {
-                tcp = Some(s);
-                break;
-            }
-            Err(e) => last = Some(e),
-        }
-    }
-    let tcp = match (tcp, last) {
-        (Some(s), _) => s,
-        (None, Some(e)) => return Err(format!("{addr}: {e}").into()),
-        (None, None) => return Err(format!("{addr}: no address").into()),
-    };
+    // Tries every address the name has: the first that accepts is the server's.
+    let tcp = tokio::net::TcpStream::connect(addr)
+        .await
+        .map_err(|e| format!("{addr}: {e}"))?;
     let mut req =
         format!("GET {path} HTTP/1.1\r\nhost: {addr}\r\nauthorization: Bearer ").into_bytes();
     req.extend_from_slice(token);

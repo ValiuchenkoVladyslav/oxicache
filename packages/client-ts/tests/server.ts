@@ -1,5 +1,8 @@
 import { resolve } from "node:path";
 import type { Subprocess } from "bun";
+import type { Client } from "../src/index";
+import { type TcpOptions, tcp } from "../src/transport/tcp";
+import { over } from "./over";
 
 const root = resolve(import.meta.dir, "../../..");
 const bin = resolve(root, "target/debug/oxicache-server");
@@ -144,4 +147,20 @@ export async function startServer(
     await stop();
     throw e;
   }
+}
+
+/** The TCP transport of the server, or the fake, on `port`. */
+export function dial(
+  { port }: { port: number },
+  options: Partial<TcpOptions> = {},
+): ReturnType<typeof tcp> {
+  return tcp({ host: "127.0.0.1", port, token: "any", ...options });
+}
+
+/** A client over {@link dial}. */
+export function connect(
+  server: { port: number },
+  options: Partial<TcpOptions> = {},
+): Promise<Client> {
+  return over(dial(server, options));
 }

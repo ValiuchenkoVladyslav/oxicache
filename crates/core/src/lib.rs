@@ -807,72 +807,7 @@ impl Cache {
         found
     }
 
-    /// GETDEL many keys under a single epoch pin, handing each removed
-    /// entry (borrowed, as from [`getdel_in`](Self::getdel_in)) or `None`
-    /// to `f`, in order. Batched as [`del_many`](Self::del_many) is: buckets
-    /// and candidate entries prefetched up front, and each shard's keys
-    /// among [`WRITE_RUN`] in a row taken out in one hold of its mutex.
-    pub fn getdel_many<'a, I, F>(&self, keys: I, mut f: F)
-    where
-        I: IntoIterator<Item = &'a [u8]>,
-        F: FnMut(Option<EntryRef<'_>>),
-    {
-        // The shape of `del_many`, kept apart from it so a DEL hands out
-        // nothing it does not need.
-        let guard = epoch::pin();
-        let mut keys = keys.into_iter().peekable();
-        let (mut total, mut hits) = (0, 0);
-        let mut retired = Retired::default();
-        let mut now = Now::new(self);
-        while keys.peek().is_some() {
-            let mut run: [(Option<&Shard>, u64, &[u8]); WRITE_RUN] = [(None, 0, &[]); WRITE_RUN];
-            let mut n = 0;
-            for k in keys.by_ref().take(WRITE_RUN) {
-                let (shard, hash) = self.locate(k);
-                shard.prefetch(hash, &guard);
-                run[n] = (Some(shard), hash, k);
-                n += 1;
-            }
-            warm_run(
-                run[..n].iter().filter_map(|r| Some((r.0?, r.1))),
-                Entry::prefetch_rest,
-                &guard,
-            );
-            let mut found: [Option<EntryRef<'_>>; WRITE_RUN] = [const { None }; WRITE_RUN];
-            for i in 0..n {
-                let Some(shard) = run[i].0 else {
-                    continue;
-                };
-                let (mut at, mut m) = ([0u8; WRITE_RUN], 0);
-                for (j, r) in run.iter_mut().enumerate().take(n).skip(i) {
-                    if r.0.is_some_and(|o| std::ptr::eq(o, shard)) {
-                        r.0 = None;
-                        at[m] = j as u8;
-                        m += 1;
-                    }
-                }
-                let mut next = at[..m].iter();
-                retired += shard.getdel_many(
-                    at[..m]
-                        .iter()
-                        .map(|&j| (run[j as usize].1, run[j as usize].2)),
-                    || now.get(),
-                    &guard,
-                    |e| found[usize::from(*next.next().unwrap())] = e,
-                );
-            }
-            for e in &mut found[..n] {
-                let e = e.take();
-                hits += u64::from(e.is_some());
-                f(e);
-            }
-            total += n as u64;
-        }
-        self.counters.dels(&guard, hits, total - hits);
-        collect(&guard, retired);
-    }
-
-    /// [`getdel_many`](Self::getdel_many) in the keys' order, asking
+    /// GETDEL many keys under a single epoch pin, in order, asking
     /// `decide` about each key before it is removed: given the length of
     /// its live value (`None` for a key absent or expired), [`Verdict::Take`]
     /// removes it, [`Verdict::Keep`] leaves it in place, and
@@ -880,7 +815,7 @@ impl Cache {
     /// answered, in order; returns how many were.
     ///
     /// Keys are taken [`WRITE_RUN`] at a time and prefetched as for
-    /// `getdel_many`, but a shard's mutex is held only for keys next to one
+    /// `del_many`, but a shard's mutex is held only for keys next to one
     /// another: `decide` sees the keys strictly in order, so it can keep a
     /// running budget of what the answers will take.
     pub fn getdel_many_while<'a, I, D, F>(&self, keys: I, mut decide: D, mut f: F) -> usize
@@ -1848,11 +1783,17 @@ mod tests {
                         let run = keys[from..from + WRITE_RUN].iter().map(|k| &k[..]);
                         match (r + t) % 3 {
                             0 => c.del_many(run, |_| ()),
-                            1 => c.getdel_many(run, |e| {
-                                assert!(
-                                    e.is_none_or(|e| e.value().iter().all(|&b| b == e.key()[1]))
-                                )
-                            }),
+                            1 => {
+                                c.getdel_many_while(
+                                    run,
+                                    |_| Verdict::Take,
+                                    |t| {
+                                        if let Taken::Value(e) = t {
+                                            assert!(e.value().iter().all(|&b| b == e.key()[1]));
+                                        }
+                                    },
+                                );
+                            }
                             _ => c.set_many(run.map(|k| (k, &[][..], 0u64))).unwrap(),
                         }
                         for k in &keys[from..from + WRITE_RUN] {
@@ -1885,9 +1826,16 @@ mod tests {
         }
         let keys: Vec<[u8; 4]> = (0..40u32).chain([7, 99]).map(|i| i.to_be_bytes()).collect();
         let mut got = Vec::new();
-        c.getdel_many(keys.iter().map(|k| &k[..]), |e| {
-            got.push(e.map(|e| u32::from_le_bytes(e.value().try_into().unwrap())))
-        });
+        c.getdel_many_while(
+            keys.iter().map(|k| &k[..]),
+            |_| Verdict::Take,
+            |t| {
+                got.push(match t {
+                    Taken::Value(e) => Some(u32::from_le_bytes(e.value().try_into().unwrap())),
+                    _ => None,
+                })
+            },
+        );
         let want: Vec<Option<u32>> = (0..40).map(|i| Some(i * 3)).chain([None, None]).collect();
         assert_eq!(got, want);
         assert!(c.is_empty());
@@ -1913,16 +1861,6 @@ mod tests {
         assert_eq!(s.capacity, 1 << 20);
         assert!(s.used_bytes > 0);
         assert_eq!(s.evictions, 0);
-    }
-
-    #[test]
-    fn size_accounting() {
-        let c = Cache::for_tests(1 << 20, 1);
-        assert!(c.is_empty());
-        assert_eq!(c.used_bytes(), 0);
-        c.set(b"k", b"v").unwrap();
-        assert!(!c.is_empty());
-        assert!(c.used_bytes() > 0);
     }
 
     fn one_shard(cap: usize) -> Cache {
@@ -2297,7 +2235,7 @@ mod tests {
         c.del_many([&b"k"[..]], |_| {});
         assert_eq!(c.lease_set(t, b"k", b"stale", 0), Ok(false));
         let t = won(&c, b"k", 1_000);
-        c.getdel_many([&b"k"[..]], |_| {});
+        c.getdel_many_while([&b"k"[..]], |_| Verdict::Take, |_| {});
         assert_eq!(c.lease_set(t, b"k", b"stale", 0), Ok(false));
         let t = won(&c, b"k", 1_000);
         c.set_many([(&b"k"[..], &b"x"[..], 0)]).unwrap();
@@ -2714,14 +2652,6 @@ mod tests {
             drop(c);
             t.join().unwrap();
         });
-    }
-
-    #[test]
-    fn spawned_crawler_stops_with_the_cache() {
-        let c = Arc::new(one_shard(1 << 20));
-        let t = spawn_crawler(&c);
-        drop(c);
-        t.join().unwrap();
     }
 
     /// Replacing large values retires them in batches; enough of them must

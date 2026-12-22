@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use clap::Parser;
 use clap::builder::NonEmptyStringValueParser;
 use oxicache_core::Snapshot;
-use oxicache_server::{Cache, HttpServer, Options, Server};
+use oxicache_server::{Cache, Options, Server};
 use tracing::{error, info, warn};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -118,7 +118,7 @@ fn main() -> Result<()> {
     // One `Options` for both listeners, so they share one connection budget.
     let opts = Options::new(args.token.clone())
         .idle_timeout(Some(Duration::from_secs(args.idle_timeout.get())))
-        .max_connections(Some(args.max_conns))
+        .max_connections(args.max_conns)
         .tls(tls);
     let served = serve(&args, shards, &cache, opts, &signals);
     // Also when a listener could not be bound: the file it was loaded from
@@ -143,7 +143,7 @@ fn serve(
     let server = Server::bind(args.tcp_addr, cache.clone(), opts.clone())?;
     let http = args
         .http_addr
-        .map(|a| HttpServer::bind(a, cache.clone(), opts))
+        .map(|a| Server::bind_http(a, cache.clone(), opts))
         .transpose()?;
 
     info!(
@@ -158,7 +158,7 @@ fn serve(
     );
 
     let server = server.start();
-    let http = http.map(HttpServer::start);
+    let http = http.map(Server::start);
     let signal = wait_for(signals);
     info!(signal, "shutting down");
     // Both drain at once, so the slower does not wait for the faster.

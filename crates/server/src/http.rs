@@ -13,6 +13,12 @@
 //! POST /expire body: u64 ttl_ms, key     -> 200 | 404, empty
 //! POST /persist body: key                -> 200 | 404, empty
 //! POST /ttl    body: key                 -> 200, body: u64 ttl_ms (0: none) | 404, empty
+//! POST /leaseget body: u32 lease_ms, key  -> 200, body: value | 202, body: u64 token
+//!                                            | 409, body: u32 wait_ms | 404, empty
+//! POST /leaseset body: u64 token, u64 ttl_ms, u32 early_ms, u32 klen, key, value
+//!                                         -> 200, empty | 404, empty (lease gone)
+//! POST /add    body: u64 ttl_ms, u32 early_ms, u32 klen, key, value
+//!                                         -> 200, empty (stored) | 412, empty (exists)
 //! POST /batch  body: items               -> 200, body: replies
 //! POST /ping                             -> 200, empty
 //! GET  /health                           -> 200, empty (no authentication)
@@ -30,37 +36,21 @@
 //! `Authorization: Bearer <token>`. HTTP/1.1 only, keep-alive on; there is
 //! no CORS handling.
 
-use std::net::SocketAddr;
-use std::sync::Arc;
 use std::time::Instant;
 
 use bytes::Bytes;
-use oxicache_core::Cache;
 use oxicache_wire::io::FrameWriter;
 use oxicache_wire::{self as wire, Op, Status};
 
-use crate::error::Result;
 use crate::h1::{self, H1, Head, Method, Response, Verdict};
 use crate::hot;
-use crate::tcp::{self, MAX_FRAME, Options, Shared, Slot};
+use crate::tcp::{self, MAX_FRAME, Shared, Slot};
 use crate::worker::Session;
-
-/// The HTTP protocol, for [`tcp::Front`].
-pub enum Http {}
-
-pub type HttpServer = tcp::Front<Http>;
-
-impl HttpServer {
-    /// Bind `addr` serving `cache`; requests must carry `opts.token`.
-    pub fn bind(addr: SocketAddr, cache: Arc<Cache>, opts: Options) -> Result<Self> {
-        Self::bind_as(addr, cache, opts, "http", session)
-    }
-}
 
 /// The same hard cap as AUTH on TCP (`first`), over the TLS handshake and
 /// the first request together: a peer that never authenticates does not
 /// get to sit on a slot.
-fn session(slot: Slot, first: Instant) -> Box<dyn Session> {
+pub(crate) fn session(slot: Slot, first: Instant) -> Box<dyn Session> {
     let idle = slot.idle_timeout;
     Box::new(H1::new(Api(slot), idle, first))
 }
@@ -131,7 +121,7 @@ impl h1::App for Api {
                 let text = if h.path == "/hotkeys" {
                     metrics.hot.render()
                 } else {
-                    metrics.render(cache, limit.as_deref())
+                    metrics.render(cache, limit)
                 };
                 Verdict::Respond(Response::new(200, Bytes::from(text), false))
             }
@@ -176,8 +166,10 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use oxicache_core::Cache;
+
     use super::*;
-    use crate::tcp::Running;
+    use crate::tcp::{Options, Running, Server};
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
     use tokio::net::TcpStream;
 
@@ -185,17 +177,17 @@ mod tests {
         Options::new(b"s3cret".to_vec())
     }
 
-    fn server() -> Running<Http> {
+    fn server() -> Running {
         server_with(opts())
     }
 
-    fn server_with(opts: Options) -> Running<Http> {
+    fn server_with(opts: Options) -> Running {
         serve(&Arc::new(Cache::for_tests(1 << 20, 1)), opts)
     }
 
     /// A server of `cache` on a port of its own.
-    fn serve(cache: &Arc<Cache>, opts: Options) -> Running<Http> {
-        HttpServer::bind("127.0.0.1:0".parse().unwrap(), cache.clone(), opts)
+    fn serve(cache: &Arc<Cache>, opts: Options) -> Running {
+        Server::bind_http("127.0.0.1:0".parse().unwrap(), cache.clone(), opts)
             .unwrap()
             .start()
     }
@@ -250,7 +242,7 @@ mod tests {
         (status, body)
     }
 
-    async fn connect(s: &HttpServer) -> TcpStream {
+    async fn connect(s: &Server) -> TcpStream {
         TcpStream::connect(s.local_addr()).await.unwrap()
     }
 
@@ -637,7 +629,7 @@ mod tests {
             assert!(String::from_utf8_lossy(&rest).starts_with("HTTP/1.1 200 "));
             drop(c);
             let start = std::time::Instant::now();
-            while s.open_connections() != Some(0) {
+            while s.open_connections() != 0 {
                 assert!(
                     start.elapsed() < Duration::from_millis(300),
                     "the slot is still held"
@@ -703,7 +695,7 @@ mod tests {
 
     #[tokio::test]
     async fn connection_limit_is_shared_with_the_tcp_front_end() {
-        let opts = opts().max_connections(NonZeroUsize::new(1));
+        let opts = opts().max_connections(NonZeroUsize::MIN);
         let cache = Arc::new(Cache::for_tests(1 << 20, 1));
         let t = tcp::Server::bind("127.0.0.1:0".parse().unwrap(), cache.clone(), opts.clone())
             .unwrap()
@@ -718,7 +710,7 @@ mod tests {
         over_tcp.write_all(b"s3cret").await.unwrap();
         let mut hdr = [0u8; wire::HEADER_LEN];
         over_tcp.read_exact(&mut hdr).await.unwrap();
-        assert_eq!(h.open_connections(), Some(1));
+        assert_eq!(h.open_connections(), 1);
         // ...so HTTP is not answered until it closes.
         let mut c = TcpStream::connect(h.local_addr()).await.unwrap();
         c.write_all(b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n")
@@ -742,7 +734,7 @@ mod tests {
     /// longest, not to the one whose listener asks next.
     #[tokio::test]
     async fn freed_slots_go_to_the_front_ends_in_the_order_they_waited() {
-        let opts = opts().max_connections(NonZeroUsize::new(1));
+        let opts = opts().max_connections(NonZeroUsize::MIN);
         let cache = Arc::new(Cache::for_tests(1 << 20, 1));
         let t = tcp::Server::bind("127.0.0.1:0".parse().unwrap(), cache.clone(), opts.clone())
             .unwrap()

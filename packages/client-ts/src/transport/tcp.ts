@@ -164,6 +164,16 @@ function open(
   });
 }
 
+/** What {@link TcpOptions} come to: every default filled in. */
+interface Settings {
+  host: string;
+  port: number;
+  tls: TlsOptions | null;
+  token: Uint8Array;
+  keepaliveMs: number;
+  connectTimeoutMs: number;
+}
+
 /**
  * One live socket with its in-order pending queue, write coalescing and
  * heartbeat. When lost, it hands its waiting calls back to its owner.
@@ -194,15 +204,11 @@ class Link {
   /** Connect and authenticate; the link is usable when this resolves. */
   static async open(
     owner: TcpTransport,
-    host: string,
-    port: number,
-    tls: TlsOptions | null,
-    token: Uint8Array,
-    keepaliveMs: number,
-    connectTimeoutMs: number,
+    s: Settings,
     track: (socket: Socket) => void,
   ): Promise<Link> {
-    const link = new Link(owner, keepaliveMs);
+    const link = new Link(owner, s.keepaliveMs);
+    const { host, port, tls, connectTimeoutMs } = s;
     const socket = await open(host, port, tls, connectTimeoutMs, track);
     link.socket = socket;
     socket.removeAllListeners("error").removeAllListeners("close");
@@ -213,7 +219,7 @@ class Link {
     socket.on("close", gone);
     socket.on("end", gone);
     try {
-      await link.call(encodeRawFrame(Op.Auth, token), false);
+      await link.call(encodeRawFrame(Op.Auth, s.token), false);
     } catch (e) {
       link.discard();
       throw e;
@@ -376,14 +382,7 @@ export class TcpTransport implements Transport {
   private setbackCount = 0;
   readonly compression: Compression = lz4;
 
-  private constructor(
-    private readonly host: string,
-    private readonly port: number,
-    private readonly tls: TlsOptions | null,
-    private readonly token: Uint8Array,
-    private readonly keepaliveMs: number,
-    private readonly connectTimeoutMs: number,
-  ) {}
+  private constructor(private readonly settings: Settings) {}
 
   static async connect(opts: TcpOptions): Promise<TcpTransport> {
     const keepaliveMs = opts.keepaliveMs ?? KEEPALIVE_MS;
@@ -400,14 +399,15 @@ export class TcpTransport implements Transport {
     }
     const { host, port } = opts;
     joinAddr(host, port); // refuses a bad one before connecting
-    const t = new TcpTransport(
+    const t = new TcpTransport({
       host,
       port,
-      opts.tls === true ? {} : opts.tls === false ? null : (opts.tls ?? null),
-      toBytes(opts.token),
+      tls:
+        opts.tls === true ? {} : opts.tls === false ? null : (opts.tls ?? null),
+      token: toBytes(opts.token),
       keepaliveMs,
       connectTimeoutMs,
-    );
+    });
     t.link = await t.open();
     return t;
   }
@@ -566,16 +566,7 @@ export class TcpTransport implements Transport {
   }
 
   private open(track: (socket: Socket) => void = ignore): Promise<Link> {
-    return Link.open(
-      this,
-      this.host,
-      this.port,
-      this.tls,
-      this.token,
-      this.keepaliveMs,
-      this.connectTimeoutMs,
-      track,
-    );
+    return Link.open(this, this.settings, track);
   }
 }
 

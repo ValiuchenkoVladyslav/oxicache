@@ -267,7 +267,7 @@ struct Inner {
     failover: Option<Failover>,
     /// The longest encoded value stored as it is; [`lz4::OFF`] for any.
     compress_above: usize,
-    /// What `down_until` counts milliseconds from.
+    /// What the retry deadline in [`Node::health`] counts milliseconds from.
     epoch: Instant,
     /// Told when a server is dropped, and when the cluster is: what
     /// [`watch`] waits on between lookups, if anything does.

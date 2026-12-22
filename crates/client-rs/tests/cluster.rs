@@ -443,10 +443,7 @@ async fn ping_reaches_every_server() {
     let (servers, addrs) = servers(3);
     let c = cluster(&addrs, Duration::from_secs(30)).await;
     c.ping().await.unwrap();
-    let open: usize = servers
-        .iter()
-        .map(|s| s.server.open_connections().unwrap())
-        .sum();
+    let open: usize = servers.iter().map(|s| s.server.open_connections()).sum();
     assert_eq!(open, 3, "one connection per server");
 }
 

@@ -45,8 +45,6 @@ pub fn split_frame(buf: &[u8], max_frame: usize) -> Result<Option<(u8, &[u8])>, 
 pub struct FrameReader {
     buf: BytesMut,
     max_frame: usize,
-    /// Total bytes the frame at the head of the buffer needs, if known.
-    need: usize,
     /// Bytes of the frame lent out by the last `next_buffered`, released on
     /// the next call.
     lent: usize,
@@ -58,7 +56,6 @@ impl FrameReader {
         Self {
             buf: BytesMut::with_capacity(BUF),
             max_frame,
-            need: 0,
             lent: 0,
         }
     }
@@ -68,44 +65,17 @@ impl FrameReader {
     /// `Ok(None)` means more input is needed.
     pub fn next_buffered(&mut self) -> Result<Option<(u8, &[u8])>, FrameTooLarge> {
         self.release();
-        let Some(len) = self.head()? else {
-            return Ok(None);
-        };
-        self.lent = HEADER_LEN + len;
-        debug_assert!(self.buf.len() >= self.lent);
-        // SAFETY: `head` returned `Some` only after checking that the buffer
-        // holds at least `HEADER_LEN + len` bytes.
-        unsafe {
-            Ok(Some((
-                *self.buf.get_unchecked(0),
-                self.buf.get_unchecked(HEADER_LEN..self.lent),
-            )))
+        let frame = split_frame(&self.buf, self.max_frame)?;
+        if let Some((_, body)) = frame {
+            self.lent = HEADER_LEN + body.len();
         }
+        Ok(frame)
     }
 
     #[inline]
     fn release(&mut self) {
         self.buf.advance(self.lent);
         self.lent = 0;
-    }
-
-    /// Body length of the frame at the head of the buffer, if complete.
-    #[inline]
-    fn head(&mut self) -> Result<Option<usize>, FrameTooLarge> {
-        if self.buf.len() < HEADER_LEN {
-            return Ok(None);
-        }
-        // SAFETY: at least `HEADER_LEN` bytes are buffered (checked above).
-        let (_, len) = decode_header(unsafe { &*(self.buf.as_ptr() as *const [u8; HEADER_LEN]) });
-        if len > self.max_frame {
-            return Err(FrameTooLarge(len));
-        }
-        if self.buf.len() < HEADER_LEN + len {
-            self.need = HEADER_LEN + len;
-            return Ok(None);
-        }
-        self.need = 0;
-        Ok(Some(len))
     }
 
     /// Like [`next_buffered`](Self::next_buffered) but the body is copied into
@@ -131,7 +101,11 @@ impl FrameReader {
         // Once half the frame has arrived, reserve the rest in one step: it
         // reads into place without more tail-copying growth, and the
         // reservation stays bounded by what the peer has already sent.
-        let pending = self.need.saturating_sub(self.buf.len());
+        let need = self
+            .buf
+            .first_chunk()
+            .map_or(0, |h| HEADER_LEN + decode_header(h).1);
+        let pending = need.saturating_sub(self.buf.len());
         let half_arrived = pending > 0 && self.buf.len() >= pending;
         let want = if half_arrived {
             pending
@@ -319,11 +293,7 @@ impl FrameWriter {
         if self.chunk.len() + HEADER_LEN > BUF && !self.chunk.is_empty() {
             self.spill();
         }
-        let mark = Mark {
-            piece: self.pieces.len(),
-            offset: self.chunk.len(),
-            len: self.len,
-        };
+        let mark = self.point();
         self.header(tag, 0);
         mark
     }
@@ -346,22 +316,6 @@ impl FrameWriter {
             };
             b[at..at + 4].copy_from_slice(&len);
         }
-    }
-
-    /// Drop everything written since `mark`, header included; the writer is
-    /// back where it was before [`begin`](Self::begin).
-    pub fn abort(&mut self, mark: Mark) {
-        if mark.piece < self.pieces.len() {
-            self.pieces.truncate(mark.piece + 1);
-            let Some(Piece::Own(mut b)) = self.pieces.pop() else {
-                unreachable!("a mark is always in an owned piece")
-            };
-            b.truncate(mark.offset);
-            self.chunk = b;
-        } else {
-            self.chunk.truncate(mark.offset);
-        }
-        self.len = mark.len;
     }
 
     /// The writer's position, for [`rewind`](Self::rewind): no header, no
@@ -934,7 +888,7 @@ mod tests {
         w.end(m);
         let m2 = w.begin(2);
         w.put_slice(b"dropped");
-        w.abort(m2);
+        w.rewind(m2);
         w.frame(9, Bytes::from_static(b"after"));
         let out = w.take();
         let frames = |mut b: &[u8]| {
@@ -958,7 +912,7 @@ mod tests {
         let mut w = FrameWriter::new();
         let m = w.begin(1);
         w.put_slice(b"x");
-        w.abort(m);
+        w.rewind(m);
         assert!(w.is_empty());
         assert!(w.take().is_empty());
     }
