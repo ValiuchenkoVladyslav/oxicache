@@ -2204,18 +2204,20 @@ mod tests {
     #[test]
     fn early_refresh_misses_some_reads_near_the_deadline() {
         let c = one_shard(1 << 20);
-        c.set_ex(b"e", b"v", Ttl::with_early(60_000, 1_000))
+        // A long window: the machine's clock runs on while the reads are
+        // counted, and what it moves is little of this.
+        c.set_ex(b"e", b"v", Ttl::with_early(600_000, 10_000))
             .unwrap();
-        c.set_ex(b"t", b"v", 60_000).unwrap();
+        c.set_ex(b"t", b"v", 600_000).unwrap();
         assert_eq!(
             c.get(b"e").unwrap().early(),
-            Ttl::with_early(1, 1_000).early_ms()
+            Ttl::with_early(1, 10_000).early_ms()
         );
         assert_eq!(c.get(b"t").unwrap().early(), 0);
         let hits = |k: &[u8], n| (0..n).filter(|_| c.get(k).is_some()).count();
-        assert_eq!(hits(b"e", 1_000), 1_000, "37 windows out: never");
-        // 500 ms out with a ~1 s window: about e^-0.5 of reads miss.
-        c.advance(59_500);
+        assert_eq!(hits(b"e", 1_000), 1_000, "60 windows out: never");
+        // 5 s out with a ~10 s window: about e^-0.5 of reads miss.
+        c.advance(595_000);
         let n = hits(b"e", 4_000);
         assert!((2_000..2_800).contains(&(4_000 - n)), "{n} hits");
         assert_eq!(hits(b"t", 1_000), 1_000, "no window, no early miss");
@@ -2228,7 +2230,7 @@ mod tests {
         let s = c.stats();
         assert_eq!(s.expired, 0);
         assert_eq!(s.get_hits + s.get_misses, 1_002 + 4_000 + 1_000 + 2_000);
-        c.advance(1_000);
+        c.advance(10_000);
         assert_eq!(hits(b"e", 10), 0);
         assert_eq!(c.stats().expired, 1);
     }
