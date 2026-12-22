@@ -270,6 +270,9 @@ impl Snapshot {
         // What a save that was killed left goes too: on tmpfs it is memory.
         drop(held.create()?);
         std::fs::remove_file(held.partial())?;
+        // Opens the directory, which takes leave to read it: without it a
+        // snapshot could be written, but not kept.
+        held.sync_dir()?;
         Ok(Some(held))
     }
 
@@ -678,7 +681,12 @@ impl Cache {
     }
 
     fn save_to(self, file: &File) -> io::Result<Saved> {
+        // Both clocks at once: read when the header is written, the wall
+        // clock would add the time the save took to every deadline.
         let now = self.now();
+        let wall = wall_less(now);
+        #[cfg(test)]
+        std::thread::sleep(tests::SAVE_TAKES.get());
         let (target, capacity) = self.shards.iter().fold((0, 0), |(t, c), s| {
             let q = s.q.lock();
             (t + q.target as u64, c + q.capacity as u64)
@@ -738,7 +746,7 @@ impl Cache {
         }
         let header = FileHeader {
             end,
-            wall: wall_less(now),
+            wall,
             cost,
             target: (target << 16) / capacity.max(1),
         };

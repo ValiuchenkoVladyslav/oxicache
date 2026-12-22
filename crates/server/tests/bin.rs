@@ -3,6 +3,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
@@ -35,49 +36,35 @@ fn cmd(args: &[&str], env: &[(&str, &str)]) -> Command {
     c
 }
 
-/// Drop ANSI colour sequences so field names can be matched textually.
-fn plain(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            for c in chars.by_ref() {
-                if c == 'm' {
-                    break;
-                }
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
 /// Start the server on a random port with `env` and wait until it logs the
 /// address; the token is `t` unless `env` sets one.
 fn start(env: &[(&str, &str)]) -> Running {
     start_with(&[], env)
 }
 
-/// [`start`] with command-line `args` as well. (`Running` kills and waits
-/// for the child when dropped, so a failure here leaves no zombie.)
-#[allow(clippy::zombie_processes)]
+/// [`start`] with command-line `args` as well.
 fn start_with(args: &[&str], env: &[(&str, &str)]) -> Running {
     let mut full = vec![("OXICACHE_TCP_ADDR", "127.0.0.1:0")];
     if !env.iter().any(|(k, _)| *k == "OXICACHE_TOKEN") {
         full.push(("OXICACHE_TOKEN", "t"));
     }
     full.extend_from_slice(env);
-    let mut child = cmd(args, &full).spawn().unwrap();
+    start_cmd(cmd(args, &full))
+}
+
+/// [`start`] of a command made with [`cmd`]. (`Running` kills and waits
+/// for the child when dropped, so a failure here leaves no zombie.)
+#[allow(clippy::zombie_processes)]
+fn start_cmd(mut cmd: Command) -> Running {
+    let mut child = cmd.spawn().unwrap();
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
     let stderr = child.stderr.take().unwrap();
     let mut log = String::new();
     loop {
         let mut raw = String::new();
         assert!(stdout.read_line(&mut raw).unwrap() > 0, "exited: {log}");
-        let line = plain(&raw);
-        log.push_str(&line);
-        if let Some(rest) = line.split("listening (tcp) addr=").nth(1) {
+        log.push_str(&raw);
+        if let Some(rest) = raw.split("listening (tcp) addr=").nth(1) {
             let addr = rest.split_whitespace().next().unwrap().parse().unwrap();
             return Running {
                 child,
@@ -115,7 +102,7 @@ impl Running {
                 "exited: {}",
                 self.log
             );
-            self.log.push_str(&plain(&raw));
+            self.log.push_str(&raw);
         }
     }
 
@@ -134,7 +121,7 @@ impl Running {
         assert!(ok);
         let mut rest = String::new();
         self.stdout.read_to_string(&mut rest).unwrap();
-        self.log.push_str(&plain(&rest));
+        self.log.push_str(&rest);
         rest.clear();
         self.stderr.read_to_string(&mut rest).unwrap();
         self.log.push_str(&rest);
@@ -239,7 +226,7 @@ fn a_snapshot_keeps_the_cache_across_a_restart() {
             &["--token", "t"],
             &[env[0], env[1], ("OXICACHE_TCP_ADDR", &addr)],
         );
-        assert!(err.contains("AddrInUse"), "{err}");
+        assert!(err.contains("Address already in use"), "{err}");
 
         let r = start(&env);
         assert!(r.log.contains("snapshot loaded entries=1"), "{}", r.log);
@@ -377,12 +364,12 @@ fn capacity_suffixes_and_defaults() {
     }
 }
 
-/// Run to exit with `env` (plus `args`) and return the plain stderr; the
+/// Run to exit with `env` (plus `args`) and return its stderr; the
 /// exit must be a failure.
 fn fails(args: &[&str], env: &[(&str, &str)]) -> String {
     let out = cmd(args, env).output().unwrap();
     assert!(!out.status.success(), "{args:?} {env:?}");
-    plain(&String::from_utf8_lossy(&out.stderr))
+    String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
 /// [`fails`], where the failure must be a usage error (exit status 2): the
@@ -390,7 +377,7 @@ fn fails(args: &[&str], env: &[(&str, &str)]) -> String {
 fn usage_error(args: &[&str], env: &[(&str, &str)]) -> String {
     let out = cmd(args, env).output().unwrap();
     assert_eq!(out.status.code(), Some(2), "{args:?} {env:?}");
-    plain(&String::from_utf8_lossy(&out.stderr))
+    String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
 #[test]
@@ -530,7 +517,60 @@ fn http_bind_failure_is_fatal() {
             ("OXICACHE_HTTP_ADDR", &r.addr.to_string()),
         ],
     );
-    assert!(err.contains("Bind") && err.contains("AddrInUse"), "{err}");
+    let what = format!("Error: binding {}: Address already in use", r.addr);
+    assert!(err.starts_with(&what), "{err}");
+}
+
+#[test]
+fn rust_log_sets_the_level_and_a_pipe_gets_no_colour() {
+    let dir = scratch(env!("CARGO_TARGET_TMPDIR"), "log");
+    let file = dir.join("snapshot");
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = taken.local_addr().unwrap().to_string();
+    // Logs about its snapshot, then exits over the address in use.
+    let log = |env: &[(&str, &str)]| {
+        let args = ["--token", "t", "--capacity", "1M", "--tcp-addr", &addr];
+        let mut c = cmd(&args, env);
+        let out = c.arg("--snapshot").arg(&file).output().unwrap();
+        assert!(!out.status.success());
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let info = log(&[]);
+    assert!(info.contains(" INFO oxicache_server: "), "{info}");
+    assert!(!info.contains('\x1b'), "{info}");
+    assert_eq!(log(&[("RUST_LOG", "warn")]), "");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_open_file_limit_is_raised_to_what_max_conns_takes() {
+    // The server with `soft` and `hard` limits on its open files.
+    let limited = |soft: u64, hard: u64| {
+        let args = ["--token", "t", "--capacity", "1M", "--max-conns", "300"];
+        let mut c = cmd(&args, &[("OXICACHE_TCP_ADDR", "127.0.0.1:0")]);
+        let l = libc::rlimit {
+            rlim_cur: soft,
+            rlim_max: hard,
+        };
+        // SAFETY: setrlimit is async-signal-safe; `l` is the closure's own.
+        unsafe {
+            c.pre_exec(move || match libc::setrlimit(libc::RLIMIT_NOFILE, &l) {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            });
+        }
+        let r = start_cmd(c);
+        let limits = std::fs::read_to_string(format!("/proc/{}/limits", r.child.id())).unwrap();
+        let line = limits.lines().find(|l| l.starts_with("Max open files"));
+        let soft = line.unwrap().split_whitespace().nth(3).unwrap();
+        (soft.parse::<u64>().unwrap(), r.interrupt().1)
+    };
+    let (soft, log) = limited(128, 1024);
+    assert!((364..1024).contains(&soft), "{soft}");
+    assert!(!log.contains("open files"), "{log}");
+    let (soft, log) = limited(128, 200);
+    assert_eq!(soft, 200);
+    assert!(log.contains("limit on open files is too low"), "{log}");
 }
 
 const SERVER_PEM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/tls/server.pem");

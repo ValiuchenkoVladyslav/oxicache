@@ -691,6 +691,10 @@ impl Session for FramedConn {
     }
 
     fn sample(&self, served: &[u8]) {
+        // Without the token nothing gets into the report.
+        if !self.authed {
+            return;
+        }
         self.slot.metrics.hot.sample_frames(served);
     }
 
