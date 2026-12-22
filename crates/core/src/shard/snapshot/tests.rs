@@ -167,6 +167,33 @@ fn deadlines_hold_and_the_expired_are_not_saved() {
     assert_eq!((c.len(), c.stats().expired), (1_000, 1_000));
 }
 
+/// A bucket is as full after a restart as it would have been without one,
+/// to the microsecond but for the time in between.
+#[test]
+fn rate_limits_go_on() {
+    let _alone = TESTS.lock();
+    let d = Dir::new("buckets");
+    let c = Cache::for_tests(1 << 20, 2);
+    let bucket = [crate::Bucket {
+        key: b"b",
+        capacity: 3,
+        refill_us: 3_600_000_123,
+    }];
+    for left in [2, 1, 0] {
+        assert_eq!(c.take_tokens(&bucket).unwrap().remaining(), [left]);
+    }
+    let before = c.take_tokens(&bucket).unwrap().retry_us;
+    assert!(before > 3_590_000_000);
+    c.save(&hold(&d)).unwrap();
+    let c = load(&d, 1 << 20, 4);
+    let after = c.take_tokens(&bucket).unwrap().retry_us;
+    // The two clocks are read a moment apart, by the millisecond.
+    assert!(
+        (before - 60_000_000..=before + 2_000).contains(&after),
+        "{before} {after}"
+    );
+}
+
 #[test]
 fn the_time_a_save_takes_counts_against_ttls() {
     let _alone = TESTS.lock();

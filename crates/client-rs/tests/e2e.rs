@@ -5,7 +5,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use oxicache_client::{Batch, Cluster, Error, Expiry, Result, ServerName, Tcp, Tls};
+use oxicache_client::{
+    Batch, Bucket, Cluster, Error, Expiry, Result, ServerName, Tcp, Tls, Tokens,
+};
 use oxicache_server::{Cache, Options, Running, Server};
 use oxicache_wire::Status;
 
@@ -636,6 +638,13 @@ async fn sent_writes_are_not_repeated() {
     let err = c.del("a").await.unwrap_err();
     assert!(matches!(err, Error::Closed), "{err}");
     assert_eq!(fake.accepts(), 1, "not re-issued");
+    // Nor is a take, which may have taken its tokens.
+    let taken = hangs_up_once().await;
+    let t = connect(taken.addr, Tcp::new("t")).await.unwrap();
+    let bucket = [Bucket::new("a", 1, Duration::from_secs(1))];
+    let err = t.take_tokens(&bucket).await.unwrap_err();
+    assert!(matches!(err, Error::Closed), "{err}");
+    assert_eq!(taken.accepts(), 1, "not re-issued");
     // The next call reconnects as usual.
     assert_eq!(c.get::<u8>("a").await.unwrap(), Some(1));
     assert_eq!(fake.accepts(), 2);
@@ -1087,6 +1096,83 @@ async fn add_stores_only_into_a_missing_key() {
 
 /// EXPIRE, PERSIST and TTL change and read a key's expiry and keep its
 /// value, alone and in a batch.
+#[tokio::test]
+async fn take_tokens() {
+    let (_server, client) = start().await;
+    let minute = Duration::from_secs(60);
+    let buckets = [
+        Bucket::new("user", 3, minute),
+        Bucket::new(b"ip", 2, minute),
+    ];
+    let taken = |remaining: [u32; 2]| Tokens::Taken {
+        remaining: remaining.into(),
+    };
+    assert_eq!(client.take_tokens(&buckets).await.unwrap(), taken([2, 1]));
+    // One server holds every bucket: a route changes nothing.
+    let routed = client.take_tokens(&buckets).route("limit").await.unwrap();
+    assert_eq!(routed, taken([1, 0]));
+    let r = client.take_tokens(&buckets).await.unwrap();
+    assert!(!r.allowed());
+    match r {
+        Tokens::Refused {
+            retry_after,
+            refused_by,
+            remaining,
+        } => {
+            assert!(retry_after <= minute && retry_after > minute / 2);
+            assert_eq!((refused_by, remaining), (1, vec![1, 0]));
+        }
+        other => panic!("{other:?}"),
+    }
+    // The bucket is an entry: deleted, it is full again.
+    assert!(client.del("ip").await.unwrap());
+    assert_eq!(client.take_tokens(&buckets).await.unwrap(), taken([0, 1]));
+
+    // A refill waits no longer than it says.
+    let quick = [Bucket::new("quick", 1, Duration::from_millis(200))];
+    assert!(client.take_tokens(&quick).await.unwrap().allowed());
+    let Tokens::Refused { retry_after, .. } = client.take_tokens(&quick).await.unwrap() else {
+        panic!("the one token is taken");
+    };
+    tokio::time::sleep(retry_after).await;
+    assert!(client.take_tokens(&quick).await.unwrap().allowed());
+
+    // A key that holds something else, and what is no limit at all.
+    client.set("v", 1).await.unwrap();
+    for bad in [
+        &[Bucket::new("v", 1, minute)][..],
+        &[],
+        &[Bucket::new("k", 0, minute)],
+        &[Bucket::new("k", 1, Duration::ZERO)],
+        &[Bucket::new("k", 1, Duration::MAX)],
+        &[Bucket::new("k", 1, minute); 2],
+    ] {
+        match client.take_tokens(bad).await {
+            Err(Error::Status { status, .. }) => assert_eq!(status, Status::BadRequest),
+            other => panic!("{bad:?}: {other:?}"),
+        }
+    }
+    assert_eq!(client.get::<i32>("v").await.unwrap(), Some(1));
+}
+
+/// Of many callers at once exactly as many pass as the bucket holds.
+#[tokio::test]
+async fn racing_callers_share_a_bucket() {
+    let (_server, client) = start().await;
+    let mut tasks = tokio::task::JoinSet::new();
+    for i in 0..200 {
+        let client = client.clone();
+        tasks.spawn(async move {
+            let own = format!("user:{i}");
+            let hour = Duration::from_secs(3600);
+            let buckets = [Bucket::new("all", 50, hour), Bucket::new(&own, 1, hour)];
+            client.take_tokens(&buckets).await.unwrap().allowed()
+        });
+    }
+    let allowed = tasks.join_all().await.into_iter().filter(|&a| a).count();
+    assert_eq!(allowed, 50);
+}
+
 #[tokio::test]
 async fn expire_persist_and_ttl() {
     let (_server, client) = start().await;

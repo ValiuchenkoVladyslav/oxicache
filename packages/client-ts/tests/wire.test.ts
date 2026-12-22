@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   DecodeError,
   decodeReplies,
+  decodeTake,
   decodeTtlMs,
   earlyMs,
   encodeAddFrame,
@@ -13,6 +14,7 @@ import {
   encodePersistFrame,
   encodeRawFrame,
   encodeSetFrame,
+  encodeTakeFrame,
   encodeTtlFrame,
   FrameReader,
   HEADER_LEN,
@@ -174,6 +176,57 @@ describe("encode", () => {
     expect([...encodeExpireFrame("k", 0.5)]).toEqual([
       ...encodeExpireFrame("k", 1),
     ]);
+  });
+
+  test("a take carries each bucket's limits before its key", () => {
+    const f = encodeTakeFrame([
+      { key: "a", capacity: 3, refillEveryMs: 2 ** 32 },
+      { key: new Uint8Array([9]), capacity: 0xffff_ffff, refillEveryMs: 0.3 },
+    ]);
+    const us = 2 ** 32 * 1000;
+    expect([...f]).toEqual([
+      16,
+      ...le32(4 + 2 * (4 + 8 + 4 + 1)),
+      ...le32(2),
+      ...le32(3),
+      ...le32(us % 2 ** 32),
+      ...le32(Math.floor(us / 2 ** 32)),
+      ...le32(1),
+      0x61,
+      ...le32(0xffff_ffff),
+      ...le32(300),
+      ...le32(0),
+      ...le32(1),
+      9,
+    ]);
+    const good = { key: "k", capacity: 1, refillEveryMs: 1 };
+    for (const bad of [
+      [],
+      Array.from({ length: 17 }, () => good),
+      ...[0, -1, 1.5, Number.NaN, 2 ** 32].map((capacity) => [
+        { ...good, capacity },
+      ]),
+      ...[0, -1, Number.NaN, Number.POSITIVE_INFINITY].map((refillEveryMs) => [
+        { ...good, refillEveryMs },
+      ]),
+      [{ ...good, key: "\ud800" }],
+    ]) {
+      expect(() => encodeTakeFrame(bad)).toThrow(RangeError);
+    }
+
+    const reply = [...le32(7), ...le32(1), ...le32(1), ...le32(4), ...le32(5)];
+    expect(decodeTake(new Uint8Array(reply), 2)).toEqual({
+      retryUs: 2 ** 32 + 7,
+      refusedBy: 1,
+      remaining: [4, 5],
+    });
+    for (const n of [1, 3]) {
+      expect(() => decodeTake(new Uint8Array(reply), n)).toThrow(DecodeError);
+    }
+    // A place past the last bucket names none.
+    expect(() => decodeTake(new Uint8Array(reply.slice(0, 16)), 1)).toThrow(
+      DecodeError,
+    );
   });
 
   test("an add carries a SETXF body under its own op, ttl and window or not", () => {

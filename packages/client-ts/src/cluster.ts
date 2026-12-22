@@ -511,8 +511,32 @@ export class ClusterTransport {
     for (const m of [...this.members, ...this.offRing]) m.close(this.dead);
   }
 
+  /**
+   * Send a TAKE of `buckets` buckets, the first under `first`, to the server
+   * `route` belongs to, or without one to the bucket's own. Several buckets
+   * are taken from in one step only on one server, so without a route they
+   * are refused as soon as there are several servers, wherever the keys
+   * fall: going by that would refuse some callers and not others.
+   */
+  take(
+    frame: Uint8Array,
+    buckets: number,
+    first: Bin,
+    route: Bin | undefined,
+  ): Promise<Reply> {
+    if (this.dead) return Promise.reject(this.dead);
+    if (route === undefined && buckets > 1 && this.members.length > 1) {
+      return Promise.reject(
+        new Error(
+          `taking from ${buckets} buckets at once in a cluster of several servers needs a route`,
+        ),
+      );
+    }
+    return this.call(this.pick(toBytes(route ?? first)), frame);
+  }
+
   /** Send a request to the server its key belongs to; a batch is split by
-   * key and answered as one. */
+   * key and answered as one. A TAKE goes through {@link take}. */
   request(frame: Uint8Array): Promise<Reply> {
     if (this.dead) return Promise.reject(this.dead);
     const op = frame[0] as Op;

@@ -105,7 +105,7 @@ mod lz4;
 mod ring;
 
 pub use cluster::{Builder, Cluster, Failover, Servers};
-pub use cmd::{Get, Set};
+pub use cmd::{Bucket, Get, Set, TakeTokens, Tokens};
 pub use dns::Dns;
 pub use oxicache_wire::{DecodeError, Status};
 pub use rustls;
@@ -142,6 +142,10 @@ pub enum Error {
     Count { expected: usize, got: usize },
     #[error("{0} items in one batch exceeds the limit of {limit}", limit = wire::MAX_ITEMS)]
     TooManyItems(usize),
+    /// Refused before sending: a take is one step on one server, and only a
+    /// [`route`](TakeTokens::route) keeps its buckets together.
+    #[error("taking from {0} buckets at once in a cluster of several servers needs a route")]
+    NoRoute(usize),
     #[error("reading {}: {source}", path.display())]
     Pem {
         path: std::path::PathBuf,

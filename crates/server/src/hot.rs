@@ -87,7 +87,7 @@ fn below(n: usize) -> usize {
 }
 
 /// Call `f` with the key of each request in `(op, body)`: none, one, or one
-/// per item of a BATCH. The ops with a key are listed: the body of an AUTH
+/// per item of a BATCH or bucket of a TAKE. The ops with a key are listed: the body of an AUTH
 /// is the server's token.
 fn each_key<'a>(op: u8, body: &'a [u8], f: &mut dyn FnMut(&'a [u8])) {
     let has_key = |op| {
@@ -101,6 +101,10 @@ fn each_key<'a>(op: u8, body: &'a [u8], f: &mut dyn FnMut(&'a [u8])) {
             if has_key(op) {
                 f(wire::key_of(op, body));
             }
+        }
+    } else if op == Op::Take as u8 {
+        if let Ok((buckets, n)) = wire::take_body(body) {
+            buckets[..n].iter().for_each(|b| f(b.key));
         }
     } else if has_key(op) {
         f(wire::key_of(op, body));
@@ -424,7 +428,14 @@ mod tests {
         batch.get(b"k");
         batch.set(b"k", b"value");
         batch.expire(b"k", 5);
+        let bucket = wire::Bucket {
+            key: b"k",
+            capacity: 1,
+            refill_us: 1,
+        };
         for (op, body, n) in [
+            (Op::Take, wire::encode_take([bucket; 2]), 2),
+            (Op::Take, b"junk"[..].into(), 0),
             (Op::Get, b"k"[..].into(), 1),
             (Op::Del, b"k"[..].into(), 1),
             (Op::GetDel, b"k"[..].into(), 1),

@@ -127,6 +127,20 @@ describe("http transport e2e", () => {
     expect(await c.get<number>("http:xf2")).toBe(2);
   });
 
+  test("takeTokens goes out as POST /take", async () => {
+    const c = await over(http({ ...server.http, token: "any" }));
+    const bucket = { key: "http:take", capacity: 1, refillEveryMs: 60_000 };
+    expect(await c.takeTokens([bucket])).toEqual({
+      allowed: true,
+      buckets: [{ remaining: 0 }],
+    });
+    expect(await c.takeTokens([bucket])).toMatchObject({
+      allowed: false,
+      refusedBy: "http:take",
+      buckets: [{ remaining: 0 }],
+    });
+  });
+
   test("ping round-trips as POST /ping", async () => {
     const transport = http({ ...server.http, token: "any" });
     const c = await over(transport);

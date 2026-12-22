@@ -70,6 +70,7 @@ const PATH: Readonly<Record<Op, string>> = {
   [Op.Expire]: "/expire",
   [Op.Persist]: "/persist",
   [Op.Ttl]: "/ttl",
+  [Op.Take]: "/take",
 };
 
 /** HTTP status codes the server uses for each frame status. */

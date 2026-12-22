@@ -20,7 +20,7 @@ use tokio::sync::Notify;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-use crate::cmd::{Decode, Pending};
+use crate::cmd::{Bucket, Decode, Pending, TakeTokens};
 use crate::dns::{Answer, Dns, Members};
 use crate::ring::Ring;
 use crate::{
@@ -862,6 +862,43 @@ impl Cluster {
     /// When `key` expires: `None` if it is not cached.
     pub async fn ttl(&self, key: impl AsRef<[u8]>) -> Result<Option<Expiry>> {
         self.on_key(Op::Ttl, key.as_ref()).await
+    }
+
+    /// Take a token from every one of `buckets` (up to 16), or from none if
+    /// one of them is empty: a rate limit. Awaited, it answers
+    /// [`Tokens`](crate::Tokens).
+    ///
+    /// A bucket no one has taken from yet is full, and one is made by the
+    /// first take; it goes by itself once it is full again. The server keeps
+    /// its level alone, not its limits, so every caller of a key should
+    /// bring the same ones. The look and the take are one step on the
+    /// server, so of callers racing for a last token exactly one gets it.
+    ///
+    /// With several buckets in a cluster of several servers, give a
+    /// [`route`](TakeTokens::route). Not re-issued if the connection is lost
+    /// after it was sent, as it may have taken its tokens.
+    ///
+    /// ```no_run
+    /// # use std::time::Duration;
+    /// # use oxicache_client::{Bucket, Cluster, Tokens};
+    /// # async fn f(c: Cluster, user: u64, ip: &str) -> oxicache_client::Result<()> {
+    /// let minute = Duration::from_secs(60);
+    /// let user = format!("invite:user:{user}");
+    /// let ip = format!("invite:ip:{ip}");
+    /// // 10 at once and then one a minute for a user, 30 at once for an address
+    /// let buckets = [Bucket::new(&user, 10, minute), Bucket::new(&ip, 30, minute)];
+    /// if let Tokens::Refused { retry_after, .. } = c.take_tokens(&buckets).await? {
+    ///     println!("too many requests: again in {retry_after:?}");
+    /// }
+    /// # Ok(()) }
+    /// ```
+    pub fn take_tokens<'a>(&'a self, buckets: &'a [Bucket<'a>]) -> TakeTokens<'a> {
+        TakeTokens::new(self, buckets)
+    }
+
+    /// How many servers the cluster has, dropped ones included.
+    pub(crate) fn servers(&self) -> usize {
+        self.inner.view().nodes.len()
     }
 
     /// Round-trip an empty request to every server, dropped ones included:

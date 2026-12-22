@@ -69,6 +69,15 @@ async function _shapes() {
   const dyn = ["a", "b"].map((k) => op.get<User>(k));
   const fromArray = await c.batch(dyn);
   assertType<Equal<typeof fromArray, (User | null)[]>>();
+  // Only a refused take has a wait and a bucket to blame, named as given.
+  const t = await c.takeTokens([{ key: "k", capacity: 1, refillEveryMs: 5 }]);
+  type Refused = Extract<typeof t, { allowed: false }>;
+  assertType<Equal<Refused["retryAfterMs"], number>>();
+  assertType<Equal<Refused["refusedBy"], "k">>();
+  // @ts-expect-error whether it passed has to be looked at first
+  const _wait: number = t.retryAfterMs;
+  // @ts-expect-error a bucket needs its refill
+  await c.takeTokens([{ key: "k", capacity: 1 }]);
   // @ts-expect-error a batch takes ops, not keys
   await c.batch(["a", "b"]);
   // @ts-expect-error several results must not be assignable to one
