@@ -27,6 +27,7 @@ const REMOVE = /removeAfter/;
 /** Node says ENODATA, Bun ENOTFOUND. */
 const NO_DATA = /ENODATA|ENOTFOUND/;
 const FAILED = /ESERVFAIL/;
+const CANCELLED = /ECANCELLED/;
 /** Longer than any test: only a failure makes for a lookup. */
 const NEVER = 3_600_000;
 
@@ -78,7 +79,7 @@ class World implements Discovery {
     this.errors.push(e);
   };
 
-  lookup(): Promise<string[]> {
+  lookup(_signal?: AbortSignal): Promise<string[]> {
     this.lookups++;
     return this.error === null
       ? Promise.resolve(this.found)
@@ -255,6 +256,39 @@ describe("a discovered cluster", () => {
     t.close();
   }, 15_000);
 
+  test("an onError that throws does not end the lookups", async () => {
+    const w = new World(["a:1"]);
+    const onError = () => {
+      throw new Error("mine");
+    };
+    const t = await cluster({
+      discover: { ...w, onError, lookup: () => w.lookup() },
+      open: w.open,
+    });
+    const { warn } = console;
+    const warned: unknown[] = [];
+    console.warn = (...args) => warned.push(args);
+    w.error = new Error("SERVFAIL");
+    await w.looks(3);
+    t.close();
+    console.warn = warn;
+    expect(warned.length).toBeGreaterThan(1);
+  });
+
+  test("close aborts a lookup under way", async () => {
+    const w = new World(["a:1"]);
+    const t = await cluster({ discover: w, open: w.open });
+    let signal: AbortSignal | undefined;
+    w.lookup = (s?: AbortSignal) => {
+      signal = s;
+      return Promise.withResolvers<never>().promise;
+    };
+    await until(() => signal !== undefined);
+    expect(signal?.aborted).toBe(false);
+    t.close();
+    expect(signal?.aborted).toBe(true);
+  });
+
   test("close ends the lookups, and closes servers off the ring too", async () => {
     const w = new World(["a:1", "b:1"], 5, 1);
     const t = await cluster({ discover: w, open: w.open });
@@ -370,6 +404,20 @@ describe("dns", () => {
       const [found] = await d.lookup();
       expect(found?.endsWith(`:${port}`)).toBe(true);
     }
+  });
+
+  test("an aborted lookup rejects at once", async () => {
+    // Nobody reads this socket, so nobody answers.
+    const silent = createSocket("udp4");
+    await new Promise<void>((done) => {
+      silent.bind(0, "127.0.0.1", done);
+    });
+    const nameservers = [`127.0.0.1:${silent.address().port}`];
+    const abort = new AbortController();
+    const found = dns({ srv: "x.test", nameservers }).lookup(abort.signal);
+    abort.abort();
+    await expect(found).rejects.toThrow(CANCELLED);
+    silent.close();
   });
 
   test("a cluster follows the records", async () => {

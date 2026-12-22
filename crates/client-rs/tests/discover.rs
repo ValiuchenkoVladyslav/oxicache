@@ -114,10 +114,14 @@ fn respond(query: &[u8], records: &Records) -> Vec<u8> {
 }
 
 fn serve() -> Running {
+    serve_with("127.0.0.1:0", "t")
+}
+
+fn serve_with(addr: &str, token: &str) -> Running {
     let one = NonZeroUsize::new(1).unwrap();
     let cache = Arc::new(Cache::new(NonZeroUsize::new(1 << 20).unwrap(), one));
-    let opts = Options::new(b"t".to_vec());
-    Server::bind("127.0.0.1:0".parse().unwrap(), cache, opts)
+    let opts = Options::new(token.as_bytes().to_vec());
+    Server::bind(addr.parse().unwrap(), cache, opts)
         .unwrap()
         .start()
 }
@@ -158,7 +162,8 @@ fn key_on(c: &Cluster, name: &str) -> String {
 async fn the_ring_follows_the_records() {
     let (a, b, c) = (serve(), serve(), serve());
     let ns = NameServer::of(&[&a, &b]).await;
-    let cluster = Cluster::discover(ns.dns().refresh(TICK), "t")
+    let dns = ns.dns().refresh(TICK);
+    let cluster = Cluster::discover(dns.remove_after(NonZeroU32::new(8).unwrap()), "t")
         .await
         .unwrap();
     assert_eq!(live(&cluster), names(&[&a, &b]));
@@ -228,7 +233,7 @@ async fn a_failed_server_is_looked_up_at_once() {
         failures: NonZeroU32::MIN,
         retry: NEVER,
     };
-    let dns = ns.dns().refresh(NEVER);
+    let dns = ns.dns().refresh(Duration::MAX);
     let cluster = Cluster::discover_with(dns, None, "t", Some(failover), KEEPALIVE)
         .await
         .unwrap();
@@ -241,15 +246,35 @@ async fn a_failed_server_is_looked_up_at_once() {
 }
 
 #[tokio::test]
-async fn the_records_ttl_sets_the_interval_within_bounds() {
-    let (a, b) = (serve(), serve());
+async fn a_ttl_of_zero_is_not_a_busy_loop() {
+    let a = serve();
+    let ns = NameServer::start(Records::Ports(vec![a.local_addr().port()], 0)).await;
+    let _c = Cluster::discover(ns.dns(), "t").await.unwrap();
+    let asked = ns.asked();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(ns.asked(), asked);
+}
+
+/// A refused token is final for a connection, but not for a server that DNS
+/// still names: it is tried anew at every answer.
+#[tokio::test]
+async fn a_server_that_refused_the_token_is_let_in_once_it_takes_it() {
+    let (a, wrong) = (serve(), serve_with("127.0.0.1:0", "other"));
+    let addr = wrong.local_addr();
     let ns = NameServer::of(&[&a]).await;
-    ns.set(Records::Ports(vec![a.local_addr().port()], 0));
-    let c = Cluster::discover(ns.dns(), "t").await.unwrap();
-    ns.set(ports(&[&a, &b]));
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_eq!(c.live().len(), 1, "a TTL of 0 is not a busy loop");
-    until(|| c.live().len() == 2).await;
+    let c = Cluster::discover(ns.dns().refresh(TICK), "t")
+        .await
+        .unwrap();
+    let both = names(&[&a, &wrong]);
+    ns.set(ports(&[&a, &wrong]));
+    let name = names(&[&wrong]).remove(0);
+    until(|| format!("{c:?}").contains(&format!("{name} down"))).await;
+    tokio::task::spawn_blocking(move || drop(wrong))
+        .await
+        .unwrap();
+    let _right = serve_with(&addr.to_string(), "t");
+    until(|| live(&c) == both).await;
+    c.set(key_on(&c, &name), 1u8).await.unwrap();
 }
 
 #[tokio::test]

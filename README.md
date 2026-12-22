@@ -296,7 +296,7 @@ Instead of a list, a cluster can be given a DNS name. It is looked up at startup
 timer, and the ring is replaced when the answer changes:
 
 ```rust
-// needs the `dns` feature; the records' TTL sets the interval if `refresh` does not
+// needs the `dns` feature; without `refresh` the records' TTL sets the interval, 30 s to 5 min
 let cache = Cluster::discover(
     Dns::srv("_oxicache._tcp.cache.prod.svc.cluster.local").refresh(Duration::from_secs(30)),
     "s3cret",
@@ -326,10 +326,13 @@ that comes back on another gets other keys, cold. Use it for one server or a qui
 - When failover drops a server the name is looked up at once, but no sooner than 5 s after the
   last lookup.
 - Requests under way finish on the server they went to; servers that stay keep their connection.
+- The TypeScript client does not see TTLs and looks up every 30 s by default. Give clients of both
+  kinds the same explicit interval.
 - SRV priorities and weights are ignored. SRV names, and all names in TypeScript, must be full
   ones: the search list is not applied.
-- Clients look up at different moments, so for up to a refresh interval they can disagree on who
-  owns some keys. A delete by one can then miss a value another has just stored, and a lease does
+- Clients look up at different moments, and one that was running keeps a server that left for a few
+  answers more. So for up to a refresh interval after a server joined, and three of them after one
+  left, they can disagree on who owns some keys. A delete by one can then miss a value another has just stored, and a lease does
   not hold across the two. Neither client sends a delete to both owners, so give entries a TTL
   that bounds how stale they may get.
 

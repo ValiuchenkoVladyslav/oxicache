@@ -14,8 +14,9 @@ export interface Discovery {
   /**
    * The servers there are now, as `host:port`, in any order. Rejecting, or
    * naming none, fails `cluster` the first time and changes nothing later.
+   * `signal` is aborted if the cluster is closed meanwhile.
    */
-  lookup(): Promise<readonly string[]>;
+  lookup(signal?: AbortSignal): Promise<readonly string[]>;
   /** Milliseconds between lookups. */
   readonly refreshMs: number;
   /** Scheduled answers in a row that a server has to be missing from before
@@ -75,9 +76,12 @@ export class Members {
 }
 
 /** Look the servers up once: canonical, each once, sorted by name. */
-export async function lookup(discovery: Discovery): Promise<Server[]> {
+export async function lookup(
+  discovery: Discovery,
+  signal?: AbortSignal,
+): Promise<Server[]> {
   const found = new Map<string, Server>();
-  for (const hostPort of await discovery.lookup()) {
+  for (const hostPort of await discovery.lookup(signal)) {
     const server = parseServer(hostPort);
     found.set(server.name, server);
   }
@@ -108,8 +112,11 @@ export function checkDiscovery(d: Discovery): void {
 export class Watcher {
   private readonly members: Members;
   private timer: ReturnType<typeof setTimeout> | undefined;
-  /** `Date.now()` of the last lookup's end, and of the next scheduled one. */
-  private last = Date.now();
+  /** Cancels the lookup under way. */
+  private abort: AbortController | null = null;
+  /** When the last lookup ended, and when the next scheduled one is, by
+   * `performance.now()`: the wall clock may be set back. */
+  private last = performance.now();
   private due: number;
   private busy: boolean = false;
   private hurried: boolean = false;
@@ -135,6 +142,16 @@ export class Watcher {
   stop(): void {
     this.stopped = true;
     clearTimeout(this.timer);
+    this.abort?.abort();
+  }
+
+  /** An `onError` that throws must not end the process over a lookup. */
+  private report(e: unknown): void {
+    try {
+      this.discovery.onError(e);
+    } catch (thrown) {
+      console.warn("oxicache: onError of a discovery threw:", thrown);
+    }
   }
 
   private plan(): void {
@@ -144,7 +161,7 @@ export class Watcher {
     const scheduled = this.due <= soon;
     this.timer = setTimeout(
       () => this.look(scheduled),
-      Math.max(0, Math.min(soon, this.due) - Date.now()),
+      Math.max(0, Math.min(soon, this.due) - performance.now()),
     );
     // Watching is no reason for the process to stay. Where timers are numbers
     // there is no process to keep.
@@ -154,17 +171,18 @@ export class Watcher {
   private async look(scheduled: boolean): Promise<void> {
     this.busy = true;
     this.hurried = false;
+    this.abort = new AbortController();
     try {
-      const servers = await lookup(this.discovery);
+      const servers = await lookup(this.discovery, this.abort.signal);
       if (this.stopped) return;
       const change = this.members.answer(servers, scheduled);
       if (change.joined.length > 0 || change.left.size > 0)
         await this.apply(change);
     } catch (e) {
-      if (!this.stopped) this.discovery.onError(e);
+      if (!this.stopped) this.report(e);
     } finally {
       this.busy = false;
-      this.last = Date.now();
+      this.last = performance.now();
       if (scheduled) this.due = this.last + this.discovery.refreshMs;
       this.plan();
     }

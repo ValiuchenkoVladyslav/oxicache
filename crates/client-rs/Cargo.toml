@@ -21,7 +21,7 @@ hickory-resolver = { version = "0.26", optional = true, default-features = false
 
 [features]
 # SRV records as a source of a cluster's servers (`Dns::srv`); address
-# records (`Dns::addresses`) go through the system resolver and need nothing.
+# records (`Dns::host`) go through the system resolver and need nothing.
 dns = ["dep:hickory-resolver"]
 # Connection-lifecycle events (connects, reconnects, losses) via `tracing`;
 # the per-request path stays uninstrumented.

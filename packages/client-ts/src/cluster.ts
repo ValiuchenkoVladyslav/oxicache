@@ -98,8 +98,10 @@ export type ClusterServers =
        * Requests under way finish on the server they went to, and servers
        * that stay keep their connection.
        *
-       * Clients look up at different moments, so for up to a refresh interval
-       * they can disagree on which server owns some keys: a delete by one may
+       * Clients look up at different moments, and one that was running keeps a
+       * server that left for a few answers more. So for up to a refresh
+       * interval after a server joined, and `removeAfter` of them after one
+       * left, they can disagree on which server owns some keys: a delete by one may
        * miss the value another has just stored, and a lease does not hold
        * across the two. Give entries a TTL that bounds how stale they may get.
        */

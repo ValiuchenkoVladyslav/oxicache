@@ -352,7 +352,7 @@ const JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 async fn watch(
     inner: Weak<Inner>,
     wake: Arc<Notify>,
-    dns: Dns,
+    mut dns: Dns,
     dial: Dial,
     mut members: Members,
     mut refresh: Duration,
@@ -371,9 +371,18 @@ async fn watch(
                 due <= soon
             }
         };
+        // Failures up to now are what this lookup answers.
+        tokio::select! {
+            biased;
+            () = wake.notified() => {}
+            () = std::future::ready(()) => {}
+        }
+        if inner.strong_count() == 0 {
+            return;
+        }
         let answer = dns.lookup().await;
         last = Instant::now();
-        let change = match &answer {
+        let mut change = match &answer {
             Ok(answer) => {
                 refresh = answer.refresh;
                 members.answer(&answer.servers, scheduled)
@@ -388,6 +397,17 @@ async fn watch(
         if scheduled {
             due = last + refresh;
         }
+        if answer.is_ok() {
+            let Some(inner) = inner.upgrade() else { return };
+            // A refused token, say, kills a client for good, but the server
+            // may be another by now: it leaves and joins anew.
+            for node in &inner.view().nodes {
+                if node.client.is_dead() && !change.left.iter().any(|l| **l == *node.name) {
+                    change.left.push(node.name.to_string());
+                    change.joined.push(node.name.to_string());
+                }
+            }
+        }
         if change == Change::default() {
             continue;
         }
@@ -396,6 +416,10 @@ async fn watch(
             let node = dial.node(name);
             pings.spawn(async move {
                 let ping = tokio::time::timeout(JOIN_TIMEOUT, node.client.ping()).await;
+                #[cfg(feature = "tracing")]
+                if !matches!(ping, Ok(Ok(()))) {
+                    tracing::warn!(server = %node.name, ?ping, "a server joins down");
+                }
                 (node, matches!(ping, Ok(Ok(()))))
             });
         }
@@ -519,8 +543,10 @@ impl Cluster {
     /// that does so later changes nothing (the `tracing` feature logs it).
     /// See [`Dns`] for what an answer does change.
     ///
-    /// Clients look up at different moments, so for up to a refresh
-    /// interval they can disagree on which server owns some keys: a delete
+    /// Clients look up at different moments, and one that was running keeps
+    /// a server that left for a few answers more. So for up to a refresh
+    /// interval after a server joined, and [`Dns::remove_after`] of them
+    /// after one left, they can disagree on which server owns some keys: a delete
     /// by one may miss the value another has just stored, and a lease does
     /// not hold across the two. Give entries a TTL that bounds how stale
     /// they may get, as for [`Failover`].
@@ -541,7 +567,7 @@ impl Cluster {
     ///
     /// Panics if `keepalive` is zero.
     pub async fn discover_with(
-        dns: Dns,
+        mut dns: Dns,
         tls: Option<Tls>,
         token: impl AsRef<[u8]>,
         failover: Option<Failover>,

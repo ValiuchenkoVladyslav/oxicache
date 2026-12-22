@@ -17,11 +17,14 @@ use crate::ring::canonical;
 const REFRESH: Duration = Duration::from_secs(30);
 /// Scheduled answers in a row a server has to be missing from to go.
 const REMOVE_AFTER: NonZeroU32 = NonZeroU32::new(3).expect("3 is not zero");
-/// What a record's TTL is held between when it sets the interval: 0 would
-/// look up non-stop, and a day would follow no change.
+/// The longest interval kept: [`Dns::refresh`] takes any, and one that no
+/// clock can add would be a panic.
+const REFRESH_MAX: Duration = Duration::from_secs(365 * 24 * 3600);
+/// The longest interval a record's TTL sets; [`REFRESH`] is the shortest,
+/// since a server missing from a few answers a few seconds apart may only be
+/// restarting.
 #[cfg(feature = "dns")]
-const TTL_RANGE: std::ops::RangeInclusive<Duration> =
-    Duration::from_secs(5)..=Duration::from_secs(300);
+const TTL_MAX: Duration = Duration::from_secs(300);
 
 /// A DNS name whose records are the servers of a cluster, for
 /// [`Cluster::discover`](crate::Cluster::discover).
@@ -50,6 +53,8 @@ enum Source {
     Host {
         name: Box<str>,
         port: u16,
+        /// Whether it has had IPv4 addresses; see [`host`].
+        v4: bool,
     },
     #[cfg(feature = "dns")]
     Srv {
@@ -74,10 +79,15 @@ impl Dns {
     /// (hosts file and search list included), which does not say how long
     /// an answer is good for: every 30 s unless [`refresh`](Self::refresh)
     /// says otherwise.
+    ///
+    /// The system resolver may leave out the A records when it failed to get
+    /// them, so once the name has had some, an answer without any is taken
+    /// for a failed lookup. The first answer cannot be told apart so.
     pub fn host(name: impl Into<String>, port: u16) -> Self {
         Self::new(Source::Host {
             name: name.into().into(),
             port,
+            v4: false,
         })
     }
 
@@ -86,7 +96,9 @@ impl Dns {
     /// search list is not applied). Priorities and weights are ignored:
     /// every client has to put the same servers on its ring, each for an
     /// equal share. Looked up again when the records' TTL is over (held
-    /// between 5 s and 5 min) unless [`refresh`](Self::refresh) says when.
+    /// between 30 s and 5 min) unless [`refresh`](Self::refresh) says when.
+    /// The TypeScript client does not see the TTL: give both the same
+    /// interval if they share a cluster.
     #[cfg(feature = "dns")]
     pub fn srv(name: impl Into<String>) -> Self {
         Self::new(Source::Srv {
@@ -103,13 +115,13 @@ impl Dns {
         }
     }
 
-    /// Look the name up every `interval`.
+    /// Look the name up every `interval`, a year at most.
     ///
     /// Panics if `interval` is zero, which would look it up non-stop.
     #[must_use]
     pub fn refresh(mut self, interval: Duration) -> Self {
         assert!(!interval.is_zero(), "a zero refresh would look up non-stop");
-        self.refresh = Some(interval);
+        self.refresh = Some(interval.min(REFRESH_MAX));
         self
     }
 
@@ -135,11 +147,14 @@ impl Dns {
 
     /// Look the name up once. No servers is an error, as is one with a name
     /// the ring refuses.
-    pub(crate) async fn lookup(&self) -> io::Result<Answer> {
-        let (name, found) = match &self.source {
-            Source::Host { name, port } => (name, host(name, *port).await),
+    pub(crate) async fn lookup(&mut self) -> io::Result<Answer> {
+        let (name, found) = match &mut self.source {
+            Source::Host { name, port, v4 } => {
+                let found = host(name, *port, v4).await;
+                (&*name, found)
+            }
             #[cfg(feature = "dns")]
-            Source::Srv { name, nameserver } => (name, srv(name, *nameserver).await),
+            Source::Srv { name, nameserver } => (&*name, srv(name, *nameserver).await),
         };
         let context = |e: io::Error| io::Error::new(e.kind(), format!("dns lookup of {name}: {e}"));
         let (servers, ttl) = found.map_err(context)?;
@@ -171,10 +186,20 @@ impl Dns {
 /// says.
 type Found = (Vec<String>, Option<Duration>);
 
-async fn host(name: &str, port: u16) -> io::Result<Found> {
+/// The addresses of `name`. `had_v4` is whether an earlier answer had IPv4
+/// ones: glibc answers with the AAAA records alone when the A query failed,
+/// and taking those would put every server on the ring a second time.
+async fn host(name: &str, port: u16, had_v4: &mut bool) -> io::Result<Found> {
     let (v4, v6): (Vec<_>, Vec<_>) = tokio::net::lookup_host((name, port))
         .await?
         .partition(|a| a.is_ipv4());
+    if v4.is_empty() && *had_v4 {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no IPv4 addresses, though it had some",
+        ));
+    }
+    *had_v4 = !v4.is_empty();
     let addrs = if v4.is_empty() { v6 } else { v4 };
     Ok((addrs.iter().map(ToString::to_string).collect(), None))
 }
@@ -213,7 +238,7 @@ async fn srv(name: &str, nameserver: Option<std::net::SocketAddr>) -> io::Result
     let ttl = answer
         .valid_until()
         .saturating_duration_since(std::time::Instant::now())
-        .clamp(*TTL_RANGE.start(), *TTL_RANGE.end());
+        .clamp(REFRESH, TTL_MAX);
     let servers = answer
         .answers()
         .iter()
@@ -330,10 +355,19 @@ mod tests {
         let answer = Dns::host("localhost", 4433).lookup().await.unwrap();
         assert_eq!(answer.servers, set(&["127.0.0.1:4433"]));
         assert_eq!(answer.refresh, REFRESH);
-        let dns = Dns::host("::1", 4433).refresh(Duration::from_secs(1));
+        let mut dns = Dns::host("::1", 4433).refresh(Duration::from_secs(1));
         let answer = dns.lookup().await.unwrap();
         assert_eq!(answer.servers, set(&["[::1]:4433"]));
         assert_eq!(answer.refresh, Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn a_host_that_had_ipv4_addresses_is_not_taken_without() {
+        let mut v4 = false;
+        host("::1", 1, &mut v4).await.unwrap();
+        host("127.0.0.1", 1, &mut v4).await.unwrap();
+        host("::1", 1, &mut v4).await.unwrap_err();
+        host("127.0.0.1", 1, &mut v4).await.unwrap();
     }
 
     #[test]

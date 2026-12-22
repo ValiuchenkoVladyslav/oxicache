@@ -79,12 +79,14 @@ export function dns(opts: DnsOptions): Discovery {
     onError:
       opts.onError ??
       ((e) => console.warn("oxicache: discovery failed, keeping servers:", e)),
-    lookup: async () => {
+    lookup: async (signal) => {
       // A new one for every lookup: Bun's answers from a cache for as long as
       // the records' TTL, which would hide a change after a failure, and count
       // one bad answer several times.
       const resolver = new Resolver();
       if (opts.nameservers) resolver.setServers(opts.nameservers);
+      // A query under way would keep the process up until it timed out.
+      signal?.addEventListener("abort", () => resolver.cancel());
       if (opts.srv === undefined) {
         const found = await addresses(resolver, opts.host);
         return found.map((a) => `${a}:${opts.port}`);
