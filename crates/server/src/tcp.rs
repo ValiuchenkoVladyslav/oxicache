@@ -28,7 +28,7 @@ use crate::metrics::Metrics;
 use crate::worker::{FrontId, NewConn, Next, Session, Waker, Warm, Workers};
 use oxicache_core::{
     Bucket, Cache, Entry, EntryRef, IncrError, Leased, TakeError, Taken, TooLarge, Ttl, Vacant,
-    Verdict, WRITE_RUN, epoch,
+    Value, Verdict, WRITE_RUN, epoch,
 };
 
 /// Largest request body accepted from an authenticated peer.
@@ -1075,14 +1075,13 @@ pub fn dispatch(
 ) {
     match Op::from_u8(op) {
         Some(Op::Get) => match cache.get_in(body, guard) {
-            Some(e) if e.value().len() > MAX_RESPONSE => out.frame(
-                Status::TooLarge as u8,
-                Bytes::from(format!(
-                    "response of {} bytes exceeds the limit",
-                    e.value().len()
-                )),
-            ),
-            Some(e) => value(&e, out),
+            Some(e) => match e.value() {
+                v if v.len() > MAX_RESPONSE => out.frame(
+                    Status::TooLarge as u8,
+                    Bytes::from(format!("response of {} bytes exceeds the limit", v.len())),
+                ),
+                v => value(&e, v, out),
+            },
             None => out.header(Status::NotFound as u8, 0),
         },
         Some(Op::Set | Op::SetEx | Op::SetXf) => match set_body(op, body) {
@@ -1158,13 +1157,12 @@ fn lease(
             });
         }
         match cache.lease_get_in(key, u64::from(ms), guard) {
-            Leased::Hit(e) if HEADER_LEN + e.value().len() <= room => value(&e, out),
-            Leased::Hit(e) => {
-                let l = e.value().len();
-                refuse(out, Status::TooLarge, room, || {
-                    format!("response of {l} bytes exceeds the limit")
-                })
-            }
+            Leased::Hit(e) => match e.value() {
+                v if HEADER_LEN + v.len() <= room => value(&e, v, out),
+                v => refuse(out, Status::TooLarge, room, || {
+                    format!("response of {} bytes exceeds the limit", v.len())
+                }),
+            },
             Leased::Won(token) => u64_answer(out, Status::Lease, token),
             Leased::Wait(ms) => {
                 out.header(Status::Retry as u8, 4);
@@ -1405,13 +1403,15 @@ fn gets_fitted(found: &[Option<EntryRef<'_>>], later: usize, out: &mut FrameWrit
     for (i, e) in found.iter().enumerate() {
         let room = room(out, mark, later + found.len() - i - 1);
         match e {
-            Some(e) if HEADER_LEN + e.value().len() <= room => value(e, out),
-            Some(e) => {
-                let l = e.value().len();
-                refuse(out, Status::TooLarge, room, || {
-                    format!("value of {l} bytes does not fit in the rest of the batch's response")
-                })
-            }
+            Some(e) => match e.value() {
+                v if HEADER_LEN + v.len() <= room => value(e, v, out),
+                v => refuse(out, Status::TooLarge, room, || {
+                    format!(
+                        "value of {} bytes does not fit in the rest of the batch's response",
+                        v.len()
+                    )
+                }),
+            },
             None => out.header(Status::NotFound as u8, 0),
         }
     }
@@ -1424,8 +1424,9 @@ fn gets_fitted(found: &[Option<EntryRef<'_>>], later: usize, out: &mut FrameWrit
 fn taken(e: Option<EntryRef<'_>>, out: &mut FrameWriter) {
     match e {
         Some(e) => {
-            debug_assert!(e.value().len() <= MAX_RESPONSE);
-            value(&e, out)
+            let v = e.value();
+            debug_assert!(v.len() <= MAX_RESPONSE);
+            value(&e, v, out)
         }
         None => out.header(Status::NotFound as u8, 0),
     }
@@ -1478,12 +1479,19 @@ fn stored(r: std::result::Result<(), TooLarge>, metrics: &Metrics, out: &mut Fra
 /// of the next one ([`Entry::prefetch_rest`]).
 const VALUES_AHEAD: usize = 4;
 
-/// An `Ok` frame carrying `e`'s value: copied while shorter than
+/// An `Ok` frame carrying `v`, the value of `e`: copied while shorter than
 /// [`COPY_VALUE_BELOW`], referenced from the cache entry (and read in place
-/// by `writev`) once it is not.
+/// by `writev`) once it is not. Read once by the caller, which has looked at
+/// its length: a counter's can be longer the next time.
 #[inline]
-fn value(e: &Entry, out: &mut FrameWriter) {
-    let v = e.value();
+fn value(e: &Entry, v: Value<'_>, out: &mut FrameWriter) {
+    let v = match v {
+        Value::Bytes(v) => v,
+        Value::Number(n) => {
+            out.header(Status::Ok as u8, n.len());
+            return out.put_slice(&n);
+        }
+    };
     out.header(Status::Ok as u8, v.len());
     if v.len() < COPY_VALUE_BELOW {
         out.put_slice(v);
@@ -1596,7 +1604,7 @@ fn batch(body: &[u8], cache: &Cache, metrics: &Metrics, out: &mut FrameWriter) {
                             e.prefetch_rest();
                         }
                         match e {
-                            Some(e) => value(e, out),
+                            Some(e) => value(e, e.value(), out),
                             None => out.header(Status::NotFound as u8, 0),
                         }
                     }

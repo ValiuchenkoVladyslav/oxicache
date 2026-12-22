@@ -53,7 +53,7 @@ use std::collections::VecDeque;
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 use std::sync::atomic::{
-    AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64,
+    AtomicBool, AtomicI64, AtomicU8, AtomicU16, AtomicU32, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
 };
 
@@ -118,6 +118,11 @@ const HALF: u8 = 2;
 const YOUNG: u8 = 4;
 /// Moved to FREQUENT on one hit, and not seen at its tail since.
 const ADMITTED_ONCE: u8 = 8;
+/// The bits of [`Entry::stage`].
+const STAGE: u8 = YOUNG | ADMITTED_ONCE;
+/// The entry is a counter ([`Entry::counter`]): set when it is built and
+/// never changed.
+const COUNTER: u8 = 16;
 
 /// A ghost's note, two bits. The queue its entry left: the index counts
 /// ghosts by this one.
@@ -163,7 +168,7 @@ pub struct Retired {
 impl Retired {
     #[inline]
     fn one(e: &Entry) -> Self {
-        if e.value().len() < NT_MIN {
+        if e.value_len() < NT_MIN {
             Self {
                 small: 1,
                 ..Self::default()
@@ -195,7 +200,8 @@ impl std::ops::AddAssign for Retired {
 #[repr(C)]
 struct Header {
     rc: AtomicU32,
-    /// Value length; frames cap keys and values far below `u32::MAX`.
+    /// Value length; frames cap keys and values far below `u32::MAX`. A
+    /// counter's is that of the bytes it keeps, not of its value.
     len: u32,
     /// Atomic only so that the compactor may read it from a chunk that is
     /// being reused while it looks (see [`Shard::relocate`]).
@@ -208,7 +214,7 @@ struct Header {
     flags: AtomicU8,
     /// What only the writer changes, under the mutex: the queue in the low
     /// two bits ([`RECENT`], [`FREQUENT`] or [`DEAD`]), and [`YOUNG`] and
-    /// [`ADMITTED_ONCE`]. Apart from `flags` so that a reader's store of a
+    /// [`ADMITTED_ONCE`]; and [`COUNTER`], which never changes. Apart from `flags` so that a reader's store of a
     /// hit can never put back a bit the writer has just cleared.
     state: AtomicU8,
     /// Slab class of the allocation, which is its size, or [`LARGE_CLASS`]
@@ -295,7 +301,8 @@ fn cost_of(klen: usize, vlen: usize) -> usize {
 
 /// A cached item: refcount, metadata, key and value live in one allocation
 /// so a hit touches one or two adjacent cache lines. Thin (one pointer) so
-/// an index slot can hold it, immutable once built, atomically refcounted.
+/// an index slot can hold it, atomically refcounted. Key and value are
+/// immutable once built, but for the number of a [counter](Self::counter).
 pub struct Entry(NonNull<Header>);
 
 // SAFETY: the allocation is immutable after construction apart from atomics.
@@ -303,10 +310,34 @@ unsafe impl Send for Entry {}
 // SAFETY: as for `Send`: shared access only reads or touches atomics.
 unsafe impl Sync for Entry {}
 
-impl AsRef<[u8]> for Entry {
+/// An entry's value ([`Entry::value`]): the bytes it holds, or those of the
+/// number a counter had when it was read.
+#[derive(Clone, Copy)]
+pub enum Value<'a> {
+    Bytes(&'a [u8]),
+    Number(incr::Encoded),
+}
+
+impl std::ops::Deref for Value<'_> {
+    type Target = [u8];
     #[inline]
-    fn as_ref(&self) -> &[u8] {
-        self.value()
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Bytes(b) => b,
+            Self::Number(n) => n,
+        }
+    }
+}
+
+impl std::fmt::Debug for Value<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        (**self).fmt(f)
+    }
+}
+
+impl<T: AsRef<[u8]> + ?Sized> PartialEq<T> for Value<'_> {
+    fn eq(&self, other: &T) -> bool {
+        **self == *other.as_ref()
     }
 }
 
@@ -554,6 +585,54 @@ impl Entry {
         e
     }
 
+    /// An entry whose value is the integer `n`, kept as itself in an aligned
+    /// word after the key, so that the shard's writer can change it where it
+    /// is ([`set_number`](Self::set_number)) and a reader sees the old number
+    /// or the new. [`value`](Self::value) is its MessagePack, made on
+    /// reading.
+    pub(super) fn counter(key: &[u8], n: i64, hash: u64, deadline: u64, early: u8) -> Self {
+        let pad = (HEADER + key.len()).next_multiple_of(8) - HEADER - key.len();
+        let mut bytes = [0; 7 + 8];
+        bytes[pad..pad + 8].copy_from_slice(&n.to_ne_bytes());
+        let e = Self::with_early(key, &bytes[..pad + 8], hash, deadline, early);
+        // Not published yet: this is the only handle.
+        let s = &e.header().state;
+        s.store(s.load(Relaxed) | COUNTER, Relaxed);
+        e
+    }
+
+    /// The word of a [counter](Self::counter); `None` for any other entry.
+    #[inline(always)]
+    fn number_cell(&self) -> Option<&AtomicI64> {
+        if self.header().state.load(Relaxed) & COUNTER == 0 {
+            return None;
+        }
+        // SAFETY: a counter's last 8 bytes are its number, which `counter`
+        // put on a multiple of 8 from the chunk's start, itself on one of
+        // 16. They are written as an atomic from when the entry is
+        // published, and read as one but by the holder of the shard's mutex,
+        // which no write can race.
+        Some(unsafe {
+            &*self
+                .data()
+                .add(self.size() - HEADER - 8)
+                .cast::<AtomicI64>()
+        })
+    }
+
+    /// The number a [counter](Self::counter) holds; `None` for any other
+    /// entry.
+    #[inline(always)]
+    pub(super) fn number(&self) -> Option<i64> {
+        self.number_cell().map(|n| n.load(Acquire))
+    }
+
+    /// Only for the shard's writer: change the number of a counter.
+    #[inline]
+    fn set_number(&self, n: i64) {
+        self.number_cell().expect("a counter").store(n, Release);
+    }
+
     /// An entry whose value, `len` bytes, is not written yet: until it is,
     /// nothing may read it. See [`Vacant`].
     ///
@@ -659,10 +738,17 @@ impl Entry {
         unsafe { std::slice::from_raw_parts(self.data(), self.klen()) }
     }
 
+    /// The value. That of a counter is its number at this moment: read
+    /// again, it can be another, and longer.
     #[inline]
-    pub fn value(&self) -> &[u8] {
+    pub fn value(&self) -> Value<'_> {
+        if let Some(n) = self.number() {
+            return Value::Number(incr::encode(n));
+        }
         // SAFETY: `len` initialised value bytes follow the key.
-        unsafe { std::slice::from_raw_parts(self.data().add(self.klen()), self.value_len()) }
+        Value::Bytes(unsafe {
+            std::slice::from_raw_parts(self.data().add(self.klen()), self.value_len())
+        })
     }
 
     /// Hint the CPU to fetch only the header line: enough for the queue,
@@ -699,7 +785,8 @@ impl Entry {
         }
     }
 
-    /// The value's length, from the header.
+    /// The length of the value's bytes, from the header. Those of a counter
+    /// are its number's, whatever its value's length.
     #[inline]
     fn value_len(&self) -> usize {
         self.header().len as usize
@@ -834,8 +921,8 @@ impl Entry {
         let p = p.cast::<Header>();
         // SAFETY: the new chunk holds `size` bytes and is ours alone. The
         // old header's atomics are read as atomics (a hit racing the copy
-        // may be lost); its other fields, the key and the value never
-        // change while the entry is in the index.
+        // may be lost); its other fields, the key and the value do not
+        // change meanwhile, a counter's number only under the mutex.
         unsafe {
             let n = p.as_ptr();
             std::ptr::addr_of_mut!((*n).len).write(h.len);
@@ -887,14 +974,14 @@ impl Entry {
     /// [`YOUNG`] and [`ADMITTED_ONCE`].
     #[inline]
     fn stage(&self) -> u8 {
-        self.header().state.load(Relaxed) & !QUEUE_MASK
+        self.header().state.load(Relaxed) & STAGE
     }
 
     /// Only for the shard's writer, or an entry no one else holds.
     #[inline]
     fn set_stage(&self, stage: u8) {
         let s = &self.header().state;
-        s.store(s.load(Relaxed) & QUEUE_MASK | stage, Relaxed);
+        s.store(s.load(Relaxed) & !STAGE | stage, Relaxed);
     }
 
     #[inline]

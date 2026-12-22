@@ -490,3 +490,34 @@ fn nothing_to_save() {
     assert_eq!(c.save(&hold(&d)).unwrap().entries, 0);
     assert!(load(&d, 1 << 20, 2).is_empty());
 }
+
+/// A counter is written as the value it has, whichever way its record goes,
+/// and counted on from after.
+#[test]
+fn counters_are_saved_as_their_values() {
+    let _alone = TESTS.lock();
+    let d = Dir::new("counters");
+    let c = Cache::for_tests(16 << 20, 1);
+    let long = vec![b'k'; CHUNK + 3];
+    let counters = [
+        (&b"a"[..], 1),
+        (b"bb", 300),
+        (&long, 70_000),
+        (b"ccc", -5_000_000_000),
+    ];
+    for (i, (key, n)) in counters.into_iter().enumerate() {
+        c.incr(key, n, 3_600_000).unwrap();
+        c.incr(key, n, 0).unwrap();
+        // What follows a counter is read from where its value ends.
+        c.set(&[i as u8], &value(i)).unwrap();
+    }
+    c.save(&hold(&d)).unwrap();
+    let c = load(&d, 16 << 20, 1);
+    assert_eq!(c.len(), 2 * counters.len());
+    assert_eq!(c.get(b"bb").unwrap().value(), [0xcd, 2, 88]);
+    for (i, (key, n)) in counters.into_iter().enumerate() {
+        assert_eq!(c.get(&[i as u8]).unwrap().value(), value(i));
+        assert_eq!(c.incr(key, n, 0), Ok(3 * n));
+        assert!(c.ttl(key).unwrap().is_some());
+    }
+}

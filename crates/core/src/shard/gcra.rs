@@ -97,7 +97,7 @@ pub enum TakeError {
 /// The TAT of the bucket `e` is, in microseconds; `None` if it is not one.
 /// One whose TTL was taken off has none to tell, so it reads as full.
 fn tat_of(e: &Entry) -> Option<u64> {
-    let [a, b, lo, hi] = *<&[u8; VALUE]>::try_from(e.value()).ok()?;
+    let [a, b, lo, hi] = *<&[u8; VALUE]>::try_from(&*e.value()).ok()?;
     ([a, b] == MARK)
         .then(|| (e.deadline() * 1000).saturating_sub(u64::from(u16::from_le_bytes([lo, hi]))))
 }

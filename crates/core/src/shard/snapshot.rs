@@ -140,7 +140,9 @@ struct Record {
 }
 
 impl Record {
-    fn of(e: &Entry) -> Self {
+    /// Of `e`, whose value is `vlen` bytes long: a counter's is not of the
+    /// length its header has.
+    fn of(e: &Entry, vlen: usize) -> Self {
         let h = e.header();
         let mut low = u64::from(h.flags.load(Relaxed) & (REFERENCED | HALF)) << FLAGS_SHIFT;
         if e.queue() == FREQUENT {
@@ -152,7 +154,7 @@ impl Record {
         Self {
             when: e.deadline() << SLOT_BITS | e.slot() & RANK_MASK | low,
             klen: h.klen,
-            vlen: h.len,
+            vlen: vlen as u32,
         }
     }
 
@@ -408,7 +410,7 @@ impl<'a> Out<'a> {
         self.entries += 1;
         self.cost += e.cost() as u64;
         let (key, value) = (e.key(), e.value());
-        let record = Record::of(e).encode();
+        let record = Record::of(e, value.len()).encode();
         let len = RECORD + key.len() + value.len();
         if len > CHUNK {
             let mut head = Vec::with_capacity(HEAD + RECORD + key.len());
@@ -416,10 +418,15 @@ impl<'a> Out<'a> {
             head.extend_from_slice(&(len as u64).to_le_bytes());
             head.extend_from_slice(&record);
             head.extend_from_slice(key);
+            if let Value::Number(n) = value {
+                head.extend_from_slice(&n);
+            }
             let mut crc = Crc::new();
             crc.update(&head[CRC..]);
             let at = self.to.place(HEAD + len);
-            self.long_value(e, at + head.len() as u64, &mut crc);
+            if let Value::Bytes(_) = value {
+                self.long_value(e, at + head.len() as u64, &mut crc);
+            }
             head[..CRC].copy_from_slice(&crc.finalize().to_le_bytes());
             self.to.write(&head, at);
             return;
@@ -429,14 +436,14 @@ impl<'a> Out<'a> {
         }
         self.buf.extend_from_slice(&record);
         self.buf.extend_from_slice(key);
-        self.buf.extend_from_slice(value);
+        self.buf.extend_from_slice(&value);
     }
 
     /// Write the value of `e` at `at` a part at a time, adding it to `crc`,
     /// and give back the pages of each part if nobody else holds the entry.
     fn long_value(&self, e: &Entry, mut at: u64, crc: &mut Crc) {
         let ours = e.class() == LARGE_CLASS && e.header().rc.load(Acquire) == 1;
-        let (start, len) = (e.value_ptr(), e.value().len());
+        let (start, len) = (e.value_ptr(), e.value_len());
         let mut done = 0;
         while done < len {
             let n = CHUNK.min(len - done);
