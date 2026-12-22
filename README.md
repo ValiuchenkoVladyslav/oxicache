@@ -9,7 +9,7 @@ An in-memory cache server in Rust, with clients for Rust and TypeScript.
   refresh renews a hot key before it expires.
 - **TTLs, locks and batches.** Millisecond TTLs, add-if-missing, get-and-delete, and any mix of
   operations in one round trip.
-- **Rate limits.** Token buckets, several in one atomic step, at the cost of a small entry each.
+- **Rate limits.** GCRA token buckets, several in one atomic step, at the cost of a small entry each.
 - **TCP and HTTP.** HTTP is for edge runtimes and lambdas that only have `fetch`.
 - **Clusters.** Consistent hashing in the client, with failover and DNS discovery.
 - **Ready to operate.** Token auth, TLS 1.3, Prometheus metrics, a hot-key report, and restarts
