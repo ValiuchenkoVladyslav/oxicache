@@ -1102,7 +1102,7 @@ mod tests {
         let policy = Failover::default();
         let c =
             Cluster::unopened(["127.0.0.1:1"], None, "t", Some(policy), wire::KEEPALIVE).unwrap();
-        c.inner.nodes[0].drop_out(policy, c.inner.now());
+        c.inner.view().nodes[0].drop_out(policy, c.inner.now());
         let key = vec![0; wire::MAX_FRAME + 1];
         let refused = c.del(&key).await;
         assert!(matches!(refused, Err(Error::RequestTooLarge(_))));
