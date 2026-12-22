@@ -549,8 +549,7 @@ describe("tcp transport e2e", () => {
 });
 
 test("a server that exits before listening is reported", async () => {
-  // An invalid variable makes the server exit before it binds; the harness
-  // polls the port instead of reading stderr, so that is what it sees.
+  // An invalid variable makes the server exit before it binds.
   await expect(startServer({ OXICACHE_CAPACITY: "1X" })).rejects.toThrow(
     "server exited before listening",
   );
@@ -1037,9 +1036,9 @@ describe("a dead transport in a cluster", () => {
 });
 
 describe("keepalive", () => {
-  test("a host and port the cluster's rules refuse are refused before connecting", async () => {
+  test("what cannot be a host or a port is refused before connecting", async () => {
     for (const [host, port] of [
-      ["127.1", 1],
+      ["", 1],
       ["[::1]", 1],
       ["cache", 65536],
     ] as const) {
