@@ -25,8 +25,9 @@ const RECORD_OVERHEAD: usize = RECORD_HEADER + 1 + 16;
 /// Most plaintext in one record.
 const RECORD_MAX: usize = 16 << 10;
 /// Input held back at most: a handshake message in as many records as the
-/// peer likes, which rustls wants in one piece. Any record is shorter.
-const MAX_PENDING: usize = 64 << 10;
+/// peer likes, which rustls wants in one piece. Any record is shorter, and
+/// so is a ClientHello by far; it is held before the peer is authenticated.
+const MAX_PENDING: usize = 20 << 10;
 
 pub(super) struct Tls {
     conn: UnbufferedServerConnection,

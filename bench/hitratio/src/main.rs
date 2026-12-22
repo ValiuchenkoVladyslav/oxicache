@@ -6,9 +6,13 @@
 //! stream. In-process backends take the trace one request at a time, which
 //! the traces that read a key back right after writing it need.
 //!
+//! `check` runs the in-process engine over every workload and fails if its
+//! hit ratio is lower than expected (see [`check`]).
+//!
 //! `twitter`, `meta` and `wiki` replay a production trace from stdin
 //! instead (see [`trace`] and [`format`]).
 
+mod check;
 mod format;
 mod trace;
 
@@ -340,9 +344,20 @@ async fn main() {
         let limit = a.get(3).map_or(usize::MAX, |s| s.parse().unwrap());
         return trace::footprint(format, limit);
     }
+    if a.get(1).map(String::as_str) == Some("check") {
+        let update = match a.get(2).map(String::as_str) {
+            None => false,
+            Some("update") => true,
+            Some(_) => {
+                eprintln!("usage: hitratio check [update]");
+                std::process::exit(2);
+            }
+        };
+        std::process::exit(if check::check(update) { 0 } else { 1 });
+    }
     if a.len() < 5 {
         eprintln!(
-            "usage: hitratio <oxi|mc|lru|lrub|lib> <addr|items|bytes|bytes/shards> <workload|fill|twitter|meta|wiki> <requests> [warmup]\n       hitratio footprint <twitter|meta|wiki> [lines]   (trace on stdin)"
+            "usage: hitratio <oxi|mc|lru|lrub|lib> <addr|items|bytes|bytes/shards> <workload|fill|twitter|meta|wiki> <requests> [warmup]\n       hitratio footprint <twitter|meta|wiki> [lines]   (trace on stdin)\n       hitratio check [update]"
         );
         std::process::exit(2);
     }
@@ -370,9 +385,11 @@ async fn main() {
         "lrub" => Backend::LruBytes(trace::LruBytes::new(a[2].parse().unwrap())),
         "lib" => {
             let (cap, shards) = a[2].split_once('/').unwrap();
-            Backend::Lib(oxicache_core::Cache::new(
+            let seed = std::env::var("HASH_SEED").map_or(1, |v| v.parse().expect("HASH_SEED"));
+            Backend::Lib(oxicache_core::Cache::with_hash_seed(
                 cap.parse().unwrap(),
                 shards.parse().unwrap(),
+                seed,
             ))
         }
         _ => panic!("backend"),

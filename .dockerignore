@@ -1,4 +1,5 @@
-.git
-target
-node_modules
-packages/*/dist
+# Only the root manifests and crates/ go into the image (see Dockerfile).
+*
+!Cargo.toml
+!Cargo.lock
+!crates

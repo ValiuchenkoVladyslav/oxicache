@@ -2,7 +2,10 @@
 name = "oxicache-cli"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
 description = "Command line client and load generator for oxicache"
 
 [dependencies]

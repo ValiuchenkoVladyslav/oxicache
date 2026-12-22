@@ -11,3 +11,13 @@ updates:
       interval: weekly
     ignore:
       - dependency-name: "@biomejs/biome" # new biome version fails ci when it tries to validate against $schema field
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly

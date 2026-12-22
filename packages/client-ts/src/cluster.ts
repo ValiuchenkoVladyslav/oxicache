@@ -177,7 +177,8 @@ class Member {
   /** The setbacks count as of the last failure counted, so that the other
    * calls that failed with it are not counted again. */
   private counted = 0;
-  /** `Date.now()` until which this server stays out of the ring. */
+  /** `performance.now()` until which this server stays out of the ring: the
+   * wall clock may be set back. */
   private downUntil = 0;
   /** Requests under way. */
   private active = 0;
@@ -305,7 +306,7 @@ class Member {
    * more failure re-drops the server. */
   private dropOut(policy: Failover): void {
     this.failures = policy.failures;
-    this.downUntil = Date.now() + policy.retryMs;
+    this.downUntil = performance.now() + policy.retryMs;
   }
 
   /** A request starts; every one is matched by an {@link end}. */
@@ -466,9 +467,12 @@ export class ClusterTransport {
       }
       // biome-ignore lint/style/noNonNullAssertion: one result per member
       const member = this.members[i]!;
-      // A token one server refuses is not weather: the cluster is
-      // misconfigured.
-      if (result.reason instanceof StatusError) {
+      // A token one server refuses is not weather, nor is an answer that is
+      // not the protocol's (another port, say): the cluster is misconfigured.
+      if (
+        result.reason instanceof StatusError ||
+        result.reason instanceof DecodeError
+      ) {
         this.close();
         throw result.reason;
       }
@@ -491,7 +495,7 @@ export class ClusterTransport {
   /** The names of the servers in the ring right now, in the order given or found; dropped
    * ones are missing until retried. */
   live(): string[] {
-    const now = Date.now();
+    const now = performance.now();
     return this.members.filter((m) => m.isUp(now)).map((m) => m.name);
   }
 
@@ -524,7 +528,7 @@ export class ClusterTransport {
    * its items, so a retry deadline passing mid-batch cannot send two items
    * with one key to two servers.
    */
-  private pick(key: Uint8Array, now = Date.now()): Member {
+  private pick(key: Uint8Array, now = performance.now()): Member {
     const at =
       this.members.length === 1
         ? 0
@@ -577,7 +581,7 @@ export class ClusterTransport {
     const n = r.u32();
     const groups = new Map<Member, Group>();
     // One clock reading routes the whole batch, as in the Rust client.
-    const now = Date.now();
+    const now = performance.now();
     for (let i = 0; i < n; i++) {
       const start = r.pos;
       const op = r.u8();

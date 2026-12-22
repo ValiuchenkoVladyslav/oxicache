@@ -64,16 +64,17 @@ predates it answers it `UnknownOp`.
 `SETEX` is `SET` with a time to live: its body is a SET body behind a `u64` count of
 milliseconds. Once that time has passed, GET, DEL and GETDEL answer `NotFound`, whether or not the
 server has reclaimed the memory yet. A TTL of 0 means
-no expiry, so `SETEX` with 0 is exactly `SET`. A TTL beyond what the server can represent
-(about 34 years) is also no expiry.
+no expiry, so `SETEX` with 0 is exactly `SET`. A TTL past the latest deadline the server
+can represent (about 34 years) is kept as that deadline.
 
 A write replaces the entry whole, TTL included: a plain `SET` on a key written with `SETEX`
 leaves it without one, and a `SETEX` gives it a new one. To change a TTL without rewriting the
 value, use `EXPIRE` or `PERSIST` (below).
 
 Deadlines use the server's monotonic clock, so changing the system time expires nothing, and
-they are honoured to within one kernel tick (1–4 ms on common kernels). An expired entry goes before any live one is evicted; until it is reclaimed
-it still counts in the byte and item gauges (see Metrics).
+they are honoured to within one kernel tick (1–4 ms on common kernels). Expired entries are
+evicted before live ones, though one that expired recently may not be found at once; until it is
+reclaimed an entry still counts in the byte and item gauges (see Metrics).
 
 ### Early refresh
 

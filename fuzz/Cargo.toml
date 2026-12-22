@@ -1,5 +1,5 @@
-# Fuzz targets for cargo-fuzz (nightly): see "Dynamic checks" in the root
-# README. Not a member of the main workspace, so a normal build never
+# Fuzz targets for cargo-fuzz: `cargo +nightly fuzz run wire_decode` (or
+# `dispatch`). Not a member of the main workspace, so a normal build never
 # compiles it.
 [package]
 name = "oxicache-fuzz"

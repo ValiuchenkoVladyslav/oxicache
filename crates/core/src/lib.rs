@@ -89,6 +89,14 @@ pub use slab::{Usage as SlabUsage, flush_thread_cache, usage as slab_usage};
 pub use table::EntryRef;
 use table::WARM_LINES;
 
+/// Seeded at random, so that nobody outside can choose keys that collide.
+#[cfg(not(any(test, feature = "hash-seed")))]
+type KeyHash = rapidhash::fast::RandomState;
+/// The same hash, seeded at random too unless [`Cache::with_hash_seed`] says
+/// otherwise.
+#[cfg(any(test, feature = "hash-seed"))]
+type KeyHash = rapidhash::fast::SeedableState<'static>;
+
 /// Odd and without a pattern in its bits: 2^64 over the golden ratio.
 const SPREAD: u64 = 0x9E37_79B9_7F4A_7C15;
 
@@ -231,7 +239,7 @@ impl From<u64> for Ttl {
 pub struct Cache {
     shards: Box<[Shard]>,
     shift: u32,
-    hasher: rapidhash::fast::RandomState,
+    hasher: KeyHash,
     capacity: usize,
     /// Each shard's byte budget, as the last [`rebalance`](Self::rebalance)
     /// left it: what an entry must fit in, or storing it would evict the
@@ -289,7 +297,7 @@ impl Cache {
         Self {
             shards: (0..n).map(|_| Shard::new(per)).collect(),
             shift: 64 - n.trailing_zeros(),
-            hasher: rapidhash::fast::RandomState::default(),
+            hasher: KeyHash::default(),
             capacity: capacity.get(),
             per_shard: std::sync::atomic::AtomicUsize::new(per),
             outside: std::sync::OnceLock::new(),
@@ -311,6 +319,22 @@ impl Cache {
             NonZeroUsize::new(capacity).unwrap(),
             NonZeroUsize::new(shards).unwrap(),
         )
+    }
+
+    /// A cache whose key hashes follow from `seed`: given the same calls on
+    /// one thread, it evicts the same entries every time.
+    #[cfg(any(test, feature = "hash-seed"))]
+    pub fn with_hash_seed(capacity: NonZeroUsize, shards: NonZeroUsize, seed: u64) -> Self {
+        let mut state = seed;
+        let mut next = || {
+            state = state.wrapping_add(SPREAD);
+            spread(state ^ state >> 31, 0)
+        };
+        // Leaked: a few bytes per cache, in tests only.
+        let secrets = Box::leak(Box::new(std::array::from_fn(|_| next())));
+        let mut cache = Self::new(capacity, shards);
+        cache.hasher = KeyHash::custom(next(), secrets);
+        cache
     }
 
     /// The clock reading deadlines are compared with.
@@ -1704,6 +1728,25 @@ mod tests {
             shards.iter().all(|n| (5850..=6650).contains(n)),
             "{shards:?}"
         );
+    }
+
+    /// What `bench/hitratio` compares runs by.
+    #[test]
+    fn one_hash_seed_evicts_the_same_entries_every_time() {
+        let left = |seed| {
+            let size = NonZeroUsize::new(1 << 20).unwrap();
+            let c = Cache::with_hash_seed(size, NonZeroUsize::new(2).unwrap(), seed);
+            let keys = (0..20_000).map(|i| format!("k{i}"));
+            for (i, k) in keys.clone().enumerate() {
+                c.set(k.as_bytes(), &[0; 100]).unwrap();
+                c.get(format!("k{}", i / 2).as_bytes());
+            }
+            assert!(c.stats().evictions > 0);
+            keys.filter(|k| c.get(k.as_bytes()).is_some())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(left(1), left(1));
+        assert_ne!(left(1), left(2));
     }
 
     /// The hasher alone gives some pairs of these one hash, eighty or so

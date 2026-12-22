@@ -2,7 +2,9 @@
 name = "oxicache-server"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 # An application, not a library: the lib target exists for the binary and
 # for the workspace's tests, which run servers in-process.
 publish = false

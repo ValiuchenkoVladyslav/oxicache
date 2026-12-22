@@ -36,6 +36,8 @@ function frame(status: number, body: number[] = []): Uint8Array {
 }
 
 const ok = frame(Status.Ok);
+/** The TCP transport, for a process of its own to import. */
+const TCP_SRC = `${import.meta.dir}/../src/transport/tcp.ts`;
 /** The reply to a GET whose value is the MessagePack `1`. */
 const oneValue = frame(Status.Ok, [1]);
 
@@ -895,6 +897,74 @@ describe("reconnect", () => {
       expect(fake.accepts).toBe(3);
     } finally {
       fake.stop();
+    }
+  });
+});
+
+describe("the process", () => {
+  /** Run `body`, with a transport `t` to `port`, in a process of its own; what
+   * it printed. Not under a top-level await, which holds the process itself. */
+  async function run(port: number, body: string): Promise<string> {
+    const p = Bun.spawn(
+      [
+        process.execPath,
+        "-e",
+        `import { tcp } from ${JSON.stringify(TCP_SRC)};
+         async function main() {
+           const t = await tcp({ host: "127.0.0.1", port: ${port}, token: "t" });
+           ${body}
+         }
+         main();`,
+      ],
+      { stdout: "pipe", stderr: "inherit", timeout: 10_000 },
+    );
+    const out = await new Response(p.stdout).text();
+    expect(await p.exited).toBe(0);
+    return out.trim();
+  }
+
+  test("does not end under a call that waits out the backoff", async () => {
+    const fake = goesDown();
+    try {
+      const out = await run(
+        fake.port,
+        `await t.ping();
+         for (let i = 0; i < 3; i++) await t.ping().catch(() => {});
+         console.log("done");`,
+      );
+      expect(out).toBe("done");
+    } finally {
+      fake.stop();
+    }
+  });
+
+  test("ends after close(), and the socket goes, though the server never hangs up", async () => {
+    // Half open: the client's FIN is not answered by one.
+    const sockets: NetSocket[] = [];
+    const stuck = createServer({ allowHalfOpen: true }, (s) => {
+      sockets.push(s);
+      s.on("data", () => s.write(ok));
+      s.on("error", ignore);
+    });
+    await new Promise<void>((r) => stuck.listen(0, "127.0.0.1", r));
+    const { port } = stuck.address() as { port: number };
+    try {
+      const t0 = performance.now();
+      expect(await run(port, 't.close(); console.log("closed");')).toBe(
+        "closed",
+      );
+      expect(performance.now() - t0).toBeLessThan(5_000);
+
+      const t = await tcp({ host: "127.0.0.1", port, token: "t" });
+      t.close();
+      // Writes to a socket that is gone fail; one that only hung up reads on.
+      const s = must(sockets[1]);
+      const poke = setInterval(() => s.write(ok), 50);
+      await until(() => s.destroyed);
+      clearInterval(poke);
+    } finally {
+      for (const s of sockets) s.destroy();
+      stuck.close();
     }
   });
 });

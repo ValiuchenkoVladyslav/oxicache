@@ -3,8 +3,11 @@
 //! built on the `oxicache-client` library, and its stats from the HTTP
 //! listener's `/metrics`.
 
+use std::fmt::Display;
+use std::io::Write;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
@@ -156,18 +159,54 @@ struct BenchOpts {
     early: Option<Duration>,
 }
 
-/// One `key: value` line per key. Any MessagePack value prints; strings
-/// without their quotes, and bytes that are not UTF-8 as U+FFFD.
-fn print_values(keys: &[String], vals: Vec<Option<rmpv::Value>>) {
-    for (k, v) in keys.iter().zip(vals) {
-        match v {
-            Some(rmpv::Value::String(s)) => {
-                println!("{k}: {}", String::from_utf8_lossy(s.as_bytes()))
+/// Write `text` to stdout. A reader that has read enough (`| head`) is not
+/// an error.
+fn say(text: &str) -> Result<()> {
+    let mut out = std::io::stdout().lock();
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
+/// One `key: answer` line per key that got one, on stdout; the others' errors
+/// go to stderr, and then the command has failed. The answers are printed
+/// either way: those of a `getdel` are held nowhere else any more.
+fn report<K: Display, T>(
+    keys: impl IntoIterator<Item = K>,
+    answers: Vec<oxicache_client::Result<T>>,
+    show: impl Fn(T) -> String,
+) -> Result<()> {
+    let (mut out, mut failed, all) = (String::new(), 0, answers.len());
+    for (k, answer) in keys.into_iter().zip(answers) {
+        match answer {
+            Ok(v) => out.push_str(&format!("{k}: {}\n", show(v))),
+            Err(e) => {
+                eprintln!("Error: {k}: {e}");
+                failed += 1;
             }
-            Some(v) => println!("{k}: {v}"),
-            None => println!("{k}: (nil)"),
         }
     }
+    say(&out)?;
+    match failed {
+        0 => Ok(()),
+        _ => Err(format!("{failed} of {all} keys failed").into()),
+    }
+}
+
+/// Any MessagePack value; strings without their quotes, and bytes that are
+/// not UTF-8 as U+FFFD.
+fn show_value(v: Option<rmpv::Value>) -> String {
+    match v {
+        Some(rmpv::Value::String(s)) => String::from_utf8_lossy(s.as_bytes()).into_owned(),
+        Some(v) => v.to_string(),
+        None => "(nil)".into(),
+    }
+}
+
+/// `yes` for what was done, `no` for what was not.
+fn show_flag(yes: &str, no: &str) -> impl Fn(bool) -> String {
+    move |done| if done { yes } else { no }.to_string()
 }
 
 /// A TTL: a [duration](parse_duration) longer than zero.
@@ -206,15 +245,16 @@ fn parse_duration(s: &str) -> std::result::Result<Duration, String> {
 }
 
 /// Runs `one` for a single item, or puts every one in a batch with `add`:
-/// one round trip either way.
+/// one round trip either way. An error of a single item, or of the batch as
+/// a whole, is the command's; items of a batch can fail one by one.
 async fn each<I, T: Reply>(
     client: &Cluster,
     items: &[I],
     one: impl AsyncFnOnce(&I) -> oxicache_client::Result<T>,
     add: impl Fn(&mut Batch, &I) -> oxicache_client::Result<Slot<T>>,
-) -> oxicache_client::Result<Vec<T>> {
+) -> oxicache_client::Result<Vec<oxicache_client::Result<T>>> {
     if let [item] = items {
-        return Ok(vec![one(item).await?]);
+        return Ok(vec![Ok(one(item).await?)]);
     }
     let mut b = Batch::new();
     let slots = items
@@ -222,23 +262,32 @@ async fn each<I, T: Reply>(
         .map(|i| add(&mut b, i))
         .collect::<oxicache_client::Result<Vec<_>>>()?;
     let out = client.batch(b).await?;
-    slots.into_iter().map(|s| out.get(s)).collect()
+    Ok(slots.into_iter().map(|s| out.get(s)).collect())
 }
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> ExitCode {
+    // Not returned from here, which would print it as `Debug` does.
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> Result<()> {
     oxicache_wire::io::tune_allocator();
     let args = Args::parse();
     let token = args.token.as_bytes();
     if let Cmd::Stats { http_addr, raw } = &args.cmd {
         let text = fetch("/metrics", http_addr, args.tls_ca.as_deref(), token).await?;
-        print!("{}", if *raw { text } else { format_metrics(&text) });
-        return Ok(());
+        return say(&if *raw { text } else { format_metrics(&text) });
     }
     if let Cmd::Hot { http_addr, raw } = &args.cmd {
         let text = fetch("/hotkeys", http_addr, args.tls_ca.as_deref(), token).await?;
-        print!("{}", if *raw { text } else { format_hot(&text) });
-        return Ok(());
+        return say(&if *raw { text } else { format_hot(&text) });
     }
     let (host, _) = args
         .addr
@@ -284,7 +333,7 @@ async fn main() -> Result<()> {
                 |b, k| Ok(b.get(k)),
             )
             .await?;
-            print_values(&keys, vals);
+            report(&keys, vals, show_value)?;
         }
         Cmd::Getdel { keys } => {
             let vals = each(
@@ -294,7 +343,7 @@ async fn main() -> Result<()> {
                 |b, k| Ok(b.getdel(k)),
             )
             .await?;
-            print_values(&keys, vals);
+            report(&keys, vals, show_value)?;
         }
         Cmd::Set { ttl, early, kv } => {
             // Values are stored as MessagePack strings.
@@ -303,7 +352,7 @@ async fn main() -> Result<()> {
                 .map(|c| (c[0].as_str(), c[1].as_str()))
                 .collect();
             // A window of zero (none given) is sent as a plain SETEX.
-            each(
+            let set = each(
                 &client,
                 &pairs,
                 async |&(k, v)| match ttl {
@@ -322,7 +371,13 @@ async fn main() -> Result<()> {
                 },
             )
             .await?;
-            println!("OK ({} entries)", pairs.len());
+            let stored = set.iter().filter(|r| r.is_ok()).count();
+            if stored > 0 {
+                say(&format!("OK ({stored} entries)\n"))?;
+            }
+            let failed = pairs.iter().zip(set).filter(|(_, r)| r.is_err());
+            let (keys, errors): (Vec<_>, Vec<_>) = failed.map(|(&(k, _), r)| (k, r)).unzip();
+            report(keys, errors, |()| String::new())?;
         }
         Cmd::Add { ttl, early, kv } => {
             // Values are stored as MessagePack strings, as for `set`.
@@ -350,9 +405,8 @@ async fn main() -> Result<()> {
                 },
             )
             .await?;
-            for ((k, _), s) in pairs.iter().zip(stored) {
-                println!("{k}: {}", if s { "stored" } else { "exists" });
-            }
+            let keys = pairs.iter().map(|(k, _)| k);
+            report(keys, stored, show_flag("stored", "exists"))?;
         }
         Cmd::Del { keys } => {
             let flags = each(
@@ -362,9 +416,7 @@ async fn main() -> Result<()> {
                 |b, k| Ok(b.del(k)),
             )
             .await?;
-            for (k, f) in keys.iter().zip(flags) {
-                println!("{k}: {}", if f { "deleted" } else { "(nil)" });
-            }
+            report(&keys, flags, show_flag("deleted", "(nil)"))?;
         }
         Cmd::Expire { ttl, keys } => {
             let flags = each(
@@ -374,9 +426,7 @@ async fn main() -> Result<()> {
                 |b, k| Ok(b.expire(k, ttl)),
             )
             .await?;
-            for (k, f) in keys.iter().zip(flags) {
-                println!("{k}: {}", if f { "updated" } else { "(nil)" });
-            }
+            report(&keys, flags, show_flag("updated", "(nil)"))?;
         }
         Cmd::Persist { keys } => {
             let flags = each(
@@ -386,9 +436,7 @@ async fn main() -> Result<()> {
                 |b, k| Ok(b.persist(k)),
             )
             .await?;
-            for (k, f) in keys.iter().zip(flags) {
-                println!("{k}: {}", if f { "persisted" } else { "(nil)" });
-            }
+            report(&keys, flags, show_flag("persisted", "(nil)"))?;
         }
         Cmd::Ttl { keys } => {
             let left = each(
@@ -398,13 +446,11 @@ async fn main() -> Result<()> {
                 |b, k| Ok(b.ttl(k)),
             )
             .await?;
-            for (k, l) in keys.iter().zip(left) {
-                match l {
-                    Some(Expiry::In(d)) => println!("{k}: {}ms", d.as_millis()),
-                    Some(Expiry::Never) => println!("{k}: no expiry"),
-                    None => println!("{k}: (nil)"),
-                }
-            }
+            report(&keys, left, |l| match l {
+                Some(Expiry::In(d)) => format!("{}ms", d.as_millis()),
+                Some(Expiry::Never) => "no expiry".into(),
+                None => "(nil)".into(),
+            })?;
         }
         Cmd::Bench(opts) => {
             drop(client);
@@ -727,13 +773,12 @@ async fn bench(addr: SocketAddr, tls: Option<Tls>, token: &[u8], opts: BenchOpts
         (ops, reqs, hits, gets) = (ops + o, reqs + r, hits + h, gets + g);
     }
     let secs = start.elapsed().as_secs_f64();
-    println!(
-        "{conns} conns x {pipeline} pipeline, batch {batch}: {:.0} req/s, {:.0} ops/s, hit ratio {:.1}%",
+    say(&format!(
+        "{conns} conns x {pipeline} pipeline, batch {batch}: {:.0} req/s, {:.0} ops/s, hit ratio {:.1}%\n",
         reqs as f64 / secs,
         ops as f64 / secs,
         100.0 * hits as f64 / gets.max(1) as f64
-    );
-    Ok(())
+    ))
 }
 
 #[cfg(test)]

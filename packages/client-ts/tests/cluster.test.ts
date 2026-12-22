@@ -10,6 +10,7 @@ import {
   type ClusterOptions,
   cluster,
   DEFAULT_FAILOVER,
+  DecodeError,
   type NodeAddr,
   op,
   Status,
@@ -574,10 +575,10 @@ describe("batches", () => {
     const key = keyOn(c, "10.0.0.0:4433");
     // The clock stands still while the server is dropped, so its retry
     // deadline is exactly 1000 ms after `start`, however slow the runner.
-    const realNow = Date.now;
-    const start = realNow();
+    const realNow = performance.now;
+    const start = realNow.call(performance);
     let now = start;
-    Date.now = () => now;
+    performance.now = () => now;
     try {
       must(servers[0]).fail = new ClosedError();
       expect(c.get(key)).rejects.toBeInstanceOf(ClosedError);
@@ -589,13 +590,13 @@ describe("batches", () => {
       // retry deadline: read per item, the deadline would pass between the
       // SET and the GET and send them to different servers.
       now = start + 999;
-      Date.now = () => now++;
+      performance.now = () => now++;
       expect(await c.batch([op.set(key, 1), op.get<number>(key)])).toEqual([
         undefined,
         1,
       ]);
     } finally {
-      Date.now = realNow;
+      performance.now = realNow;
     }
     expect(servers.map((s) => s.seen)).toEqual([0, 1]);
   });
@@ -729,6 +730,18 @@ describe("opening and closing", () => {
     );
     await Bun.sleep(0);
     // The servers that did open are closed again: nobody is left holding one.
+    expect(servers.map((s) => s.isOpen)).toEqual([false, false]);
+  });
+
+  test("a server that does not speak the protocol fails the cluster", async () => {
+    const { fakes: servers, nodes } = fakes(2);
+    const other: Node = {
+      name: "10.0.0.2:4433",
+      open: () => Promise.reject(new DecodeError("invalid status byte 72")),
+    };
+    await expect(
+      cluster({ ...opts([...nodes, other]) }),
+    ).rejects.toBeInstanceOf(DecodeError);
     expect(servers.map((s) => s.isOpen)).toEqual([false, false]);
   });
 

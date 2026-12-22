@@ -484,8 +484,8 @@ fn next<A: App>(
 
 /// One HTTP/1.1 connection, serving `A`.
 ///
-/// Until the first response that keeps the connection open, which only an
-/// authenticated request gets, every wait is bounded by the first deadline
+/// Until the first request that is authenticated, whose response does not ask
+/// to close ([`Response`]), every wait is bounded by the first deadline
 /// as well, so a peer that never authenticates holds its slot no longer
 /// than on the TCP front end. `idle`, if set, bounds the wait for each
 /// request head (counted from the end of the previous response's flush),
@@ -527,13 +527,15 @@ impl<A: App + Send> Session for H1<A> {
             let Some((res, mut r)) = next(&mut rest, &mut self.pending, &self.app, out) else {
                 break;
             };
+            // What does not ask to close was answered to an authenticated
+            // request, whose own `connection: close` does not count here.
+            if !res.close {
+                self.first = None;
+            }
             r.keep_alive &= !res.close && !self.stopping;
             close = !r.keep_alive;
             push(out, res, r);
             answered = true;
-            if !close {
-                self.first = None;
-            }
         }
         // Only an authenticated head gets its body read.
         if self.pending.is_some() {
@@ -1088,6 +1090,19 @@ mod tests {
             b"HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\n\x02hi",
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn an_authenticated_last_answer_is_not_held_to_the_first_deadline() {
+        let first = Duration::from_millis(300);
+        let (mut c, _) = start_with(Some(Duration::from_secs(300)), first);
+        c.write_all(b"POST /big HTTP/1.1\r\nhost: h\r\nconnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        // The answer does not fit the socket's buffer: the rest waits.
+        tokio::time::sleep(first * 2).await;
+        let out = rest(&mut c, Duration::from_secs(5)).await;
+        assert!(out.len() > BIG, "{}", out.len());
     }
 
     #[tokio::test]

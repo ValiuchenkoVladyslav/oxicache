@@ -21,6 +21,9 @@ use crate::tcp::{Acceptor, Permit};
 const ACCEPT_BATCH: usize = 64;
 /// Pause after a failed `accept`, so fd exhaustion does not spin the loop.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
+/// A listener warns of failed accepts this often at most: out of fds, they
+/// fail on every retry.
+const ACCEPT_WARN_EVERY: Duration = Duration::from_secs(60);
 
 /// A listener a worker accepts connections for.
 pub(super) struct Listening {
@@ -29,6 +32,8 @@ pub(super) struct Listening {
     polling: bool,
     /// After a failed accept: poll again then.
     retry: Option<Instant>,
+    /// When a failed accept was last warned of.
+    warned: Option<Instant>,
     /// Being stopped: its poll is being cancelled, and `stopped` is told
     /// once that is done.
     cancelling: bool,
@@ -42,6 +47,7 @@ impl Worker {
             acceptor,
             polling: false,
             retry: None,
+            warned: None,
             cancelling: false,
             stopped: None,
         };
@@ -158,7 +164,10 @@ impl Worker {
                 Ok(None) => {}
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) => {
-                    warn!(error = %e, "accept failed");
+                    if l.warned.is_none_or(|t| self.now >= t + ACCEPT_WARN_EVERY) {
+                        l.warned = Some(self.now);
+                        warn!(error = %e, "accept failed, retrying");
+                    }
                     l.retry = Some(self.now + ACCEPT_BACKOFF);
                     return;
                 }

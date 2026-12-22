@@ -4,9 +4,11 @@
 //! A missing token or an unparsable value fails startup like a bind error
 //! does: the message on stderr and a non-zero exit.
 
+use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -71,25 +73,33 @@ fn parse_size(s: &str) -> Result<NonZeroUsize> {
     NonZeroUsize::new(n).ok_or_else(|| "the capacity must not be zero".into())
 }
 
+fn main() -> ExitCode {
+    // Not returned from here, which would print it as `Debug` does.
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// The listeners are served, and their connections accepted and served,
 /// on the worker threads `Options` starts, one per CPU. The main thread
 /// waits for a signal, then shuts both listeners down. The snapshot, if
 /// there is to be one, is loaded before any of that and saved after it.
-fn main() -> Result<()> {
+fn run() -> Result<()> {
     // Before any thread starts, so every thread inherits the mask and the
     // signals stay pending for `sigwait` here.
     let signals = block_shutdown_signals();
     oxicache_wire::io::tune_allocator();
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::from_default_env().add_directive("info".parse()?),
-        )
-        .init();
+    init_logging();
 
     let args = Config::parse();
 
     // One shard per CPU, so writers on different cores rarely share a lock.
     let shards = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
+    raise_file_limit(args.max_conns, shards);
     let mut cache = Cache::new(args.capacity, shards);
     let tls = args
         .tls_cert
@@ -130,6 +140,48 @@ fn main() -> Result<()> {
         error!("{e}");
     }
     served.and(saved.map_err(Into::into))
+}
+
+/// Log to stdout what `RUST_LOG` asks for, or from `info` up without it; in
+/// colour only on a terminal, so that log files and collectors get plain text.
+fn init_logging() {
+    let filter = tracing_subscriber::EnvFilter::builder()
+        .with_default_directive(tracing::Level::INFO.into())
+        .from_env_lossy();
+    let log = tracing_subscriber::fmt().with_env_filter(filter);
+    if std::io::stdout().is_terminal() {
+        log.init();
+    } else {
+        log.with_ansi(false).init();
+    }
+}
+
+/// Files the server has open besides its connections, at most: listeners, the
+/// snapshot, and a ring and its wakeup per worker.
+const OTHER_FILES: u64 = 64;
+
+/// Raise the soft limit on open files, often 1024, to what `max_conns`
+/// connections take; warn if the hard limit is below that.
+fn raise_file_limit(max_conns: NonZeroUsize, workers: NonZeroUsize) {
+    let want = max_conns.get() as u64 + 2 * workers.get() as u64 + OTHER_FILES;
+    let mut l = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `l` is a live rlimit.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) } != 0 || l.rlim_cur >= want {
+        return;
+    }
+    l.rlim_cur = want.min(l.rlim_max);
+    // SAFETY: as above.
+    let raised = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &l) } == 0;
+    if !raised || l.rlim_cur < want {
+        warn!(
+            hard_limit = l.rlim_max,
+            wanted = want,
+            "the limit on open files is too low for --max-conns connections"
+        );
+    }
 }
 
 /// Serve `cache` until a signal arrives and the connections have drained.

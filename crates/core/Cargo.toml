@@ -2,7 +2,10 @@
 name = "oxicache-core"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
 description = "In-memory sharded cache engine with adaptive eviction (CAR) and TTLs, no networking"
 
 [dependencies]
@@ -17,6 +20,9 @@ libc = "0.2"
 # not sleep). The offset costs an atomic load per clock read: never enable
 # this outside tests.
 test-util = []
+# `Cache::with_hash_seed`, for runs that repeat exactly (`bench/hitratio`).
+# Whoever knows the seed can choose keys that collide: not for serving.
+hash-seed = []
 
 [lints]
 workspace = true

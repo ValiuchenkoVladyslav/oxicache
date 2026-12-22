@@ -84,6 +84,9 @@ export const BACKOFF_MIN_MS = 100;
 /** Every failed attempt doubles the wait, up to this. */
 export const BACKOFF_MAX_MS = 5_000;
 
+/** How long a server may take to hang up too once this side has. */
+const HANG_UP_MS = 1_000;
+
 interface Pending {
   /** Kept until the reply arrives, so a lost connection can re-issue it. */
   frame: Uint8Array;
@@ -247,9 +250,18 @@ class Link {
     }
   }
 
-  /** Hang up on purpose: the transport is closing, or this link is surplus. */
+  /**
+   * Hang up on purpose: the transport is closing, or this link is surplus.
+   * A server that is stuck never hangs up in turn: its socket is destroyed
+   * after `HANG_UP_MS`, and does not keep the process alive until then.
+   */
   discard(): void {
-    this.socket.end();
+    const { socket } = this;
+    const timer = setTimeout(() => socket.destroy(), HANG_UP_MS);
+    timer.unref();
+    socket.once("close", () => clearTimeout(timer));
+    socket.end();
+    socket.unref();
     this.lose();
   }
 
@@ -281,13 +293,13 @@ class Link {
    * any call and never retried: a heartbeat must not be what reconnects.
    */
   private armKeepalive(): void {
-    this.lastWrite = Date.now();
+    this.lastWrite = performance.now();
     this.keepalive ??= this.keepaliveTimer(this.keepaliveMs);
   }
 
   private keepaliveTimer(ms: number): ReturnType<typeof setTimeout> {
     const t = setTimeout(() => {
-      const left = this.lastWrite + this.keepaliveMs - Date.now();
+      const left = this.lastWrite + this.keepaliveMs - performance.now();
       if (left > 0) {
         this.keepalive = this.keepaliveTimer(left);
       } else {
@@ -377,6 +389,7 @@ export class TcpTransport implements Transport {
    */
   private connecting: Socket | null = null;
   private backoffMs = BACKOFF_MIN_MS;
+  /** By `performance.now()`: the wall clock may be set back. */
   private notBefore = 0;
   private reconnected = 0;
   private setbackCount = 0;
@@ -515,7 +528,7 @@ export class TcpTransport implements Transport {
   }
 
   private async reconnect(): Promise<void> {
-    const wait = this.notBefore - Date.now();
+    const wait = this.notBefore - performance.now();
     if (wait > 0) await this.backOff(wait);
     if (this.dead) throw this.dead;
     let link: Link;
@@ -531,7 +544,7 @@ export class TcpTransport implements Transport {
       if (e instanceof StatusError && e.status === Status.Unauthorized) {
         this.dead = e;
       } else {
-        this.notBefore = Date.now() + this.backoffMs;
+        this.notBefore = performance.now() + this.backoffMs;
         this.backoffMs = Math.min(this.backoffMs * 2, BACKOFF_MAX_MS);
       }
       throw e;
@@ -550,13 +563,12 @@ export class TcpTransport implements Transport {
 
   /**
    * Sleep `ms`, or less if `close()` comes first: nobody waits on a closed
-   * transport. Unref'd like the heartbeat, so a client left reconnecting to a
-   * server that is down does not keep the process alive.
+   * transport. Not unref'd: only a call starts an attempt, so there is always
+   * one waiting, and the process must not end under it.
    */
   private backOff(ms: number): Promise<void> {
     return new Promise((resolve) => {
       const timer = setTimeout(() => this.wake?.(), ms);
-      timer.unref();
       this.wake = () => {
         clearTimeout(timer);
         this.wake = null;

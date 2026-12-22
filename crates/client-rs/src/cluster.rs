@@ -6,6 +6,7 @@
 
 use std::cell::OnceCell;
 use std::collections::BTreeSet;
+use std::io::ErrorKind;
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, PoisonError, RwLock, Weak};
@@ -35,7 +36,9 @@ use crate::{
 ///
 /// A failure is a connection that was lost or a connect attempt that
 /// failed, not a call: the calls one lost connection fails together are
-/// one failure between them.
+/// one failure between them. An attempt fails if it takes longer than 5 s to
+/// reach the server (for each address it has, and for the TLS handshake),
+/// and it is a failure even if the calls that waited for it gave up sooner.
 ///
 /// There are no request timeouts: a server that accepts connections but
 /// never answers fails nothing, so it is never dropped, and its calls wait
@@ -132,6 +135,24 @@ impl Node {
         if self.health.load(Relaxed) != HEALTHY {
             self.health.store(HEALTHY, Relaxed);
         }
+        let failed = self.client.failed();
+        if self.counted.load(Relaxed) < failed {
+            self.counted.fetch_max(failed, Relaxed);
+        }
+    }
+
+    /// Count a connect attempt that failed after every call waiting for it
+    /// had given up, so that none of them reported it: as of when it did, so
+    /// that one long past does not drop a server that may be back. Whether
+    /// that is one to look for elsewhere, as for [`failed`](Self::failed).
+    fn unreported(&self, inner: &Inner) -> bool {
+        let failed = self.client.failed();
+        if self.counted.load(Relaxed) >= failed || self.counted.fetch_max(failed, Relaxed) >= failed
+        {
+            return false;
+        }
+        let at = self.client.failed_at().duration_since(inner.epoch);
+        self.failed(inner.failover, at.as_millis() as u64)
     }
 
     /// Whether a call that failed for want of a connection failed with a
@@ -289,7 +310,25 @@ impl Inner {
     /// The server that owns `key` right now.
     fn pick(&self, key: &[u8]) -> Arc<Node> {
         let view = self.view.read().unwrap_or_else(PoisonError::into_inner);
-        view.nodes[view.index(key, &|| self.now())].clone()
+        self.pick_in(&view, key, &|| self.now()).1.clone()
+    }
+
+    /// The server of `view` that owns `key` right now, and its index.
+    fn pick_in<'a>(
+        &self,
+        view: &'a View,
+        key: &[u8],
+        now: &impl Fn() -> u64,
+    ) -> (usize, &'a Arc<Node>) {
+        loop {
+            let at = view.index(key, now);
+            let node = &view.nodes[at];
+            // Dropped just now: the key may have moved.
+            if !node.unreported(self) {
+                return (at, node);
+            }
+            self.wake.notify_one();
+        }
     }
 
     /// Feed one call's outcome to the failure policy.
@@ -575,20 +614,22 @@ fn listed(servers: Vec<(String, String)>) -> Result<Vec<(String, Addr)>> {
         .map(|(name, addr)| match Addr::parse(&addr) {
             Some(addr) if !name.is_empty() => Ok((name, addr)),
             _ => Err(Error::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
+                ErrorKind::InvalidInput,
                 format!("cluster server {name:?} at {addr:?}: not a name and a host:port"),
             ))),
         })
         .collect::<Result<Vec<_>>>()?;
-    assert!(!servers.is_empty(), "a cluster needs at least one server");
+    let invalid = |e| Err(Error::Io(std::io::Error::new(ErrorKind::InvalidInput, e)));
+    if servers.is_empty() {
+        return invalid("a cluster needs at least one server");
+    }
     // Two servers with one name would sit on top of each other on the
     // ring, and one server with two names would get two shares.
     let names: BTreeSet<_> = servers.iter().map(|(name, _)| name).collect();
     let addrs: BTreeSet<_> = servers.iter().map(|(_, addr)| addr).collect();
-    assert!(
-        names.len() == servers.len() && addrs.len() == servers.len(),
-        "duplicate server in a cluster"
-    );
+    if names.len() != servers.len() || addrs.len() != servers.len() {
+        return invalid("duplicate server in a cluster");
+    }
     Ok(servers)
 }
 
@@ -640,10 +681,9 @@ impl Cluster {
     /// server that accepts but never answers holds this up; see
     /// [`Failover`].
     ///
-    /// An address that is not `host:port`, or an empty name, is an
-    /// [`Error::Io`] of kind `InvalidInput`, before anything is connected.
-    ///
-    /// Panics if `servers` is empty or has the same name or address twice.
+    /// An address that is not `host:port`, an empty name, the same name or
+    /// address twice, or no server at all is an [`Error::Io`] of kind
+    /// `InvalidInput`, before anything is connected.
     pub async fn connect(
         servers: impl IntoIterator<Item = (impl Into<String>, impl ToString)>,
         token: impl AsRef<[u8]>,
@@ -871,7 +911,7 @@ impl Cluster {
                 // An item that does not parse routes by its whole body, so
                 // that the server it lands on refuses it.
                 let key = wire::key_of(op, item);
-                let at = view.index(key, &now) as u32;
+                let at = inner.pick_in(&view, key, &now).0 as u32;
                 split |= route.first().is_some_and(|&first| first != at);
                 route.push(at);
             }
@@ -1058,24 +1098,30 @@ mod tests {
             ("a", ":4433"),
         ] {
             assert!(
-                matches!(c([bad, ("b", "b:1")]), Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput),
+                matches!(c([bad, ("b", "b:1")]), Err(Error::Io(e)) if e.kind() == ErrorKind::InvalidInput),
                 "{bad:?}"
             );
         }
     }
 
     #[test]
-    #[should_panic(expected = "duplicate server")]
-    fn two_servers_with_one_name_are_a_duplicate() {
-        let servers = [("a", "10.0.0.1:4433"), ("a", "10.0.0.2:4433")];
-        let _ = unopened(Cluster::alike(servers, "t"));
-    }
-
-    #[test]
-    #[should_panic(expected = "duplicate server")]
-    fn one_server_with_two_names_is_a_duplicate() {
-        let servers = [("a", "10.0.0.1:4433"), ("b", "10.0.0.1:4433")];
-        let _ = unopened(Cluster::alike(servers, "t"));
+    fn a_server_listed_twice_or_none_at_all_is_an_error() {
+        let c = |servers: &[(&str, &str)]| {
+            let servers = servers.iter().copied();
+            unopened(Cluster::builder(servers, |_, _, _| Tcp::new("t")))
+        };
+        for bad in [
+            &[][..],
+            // One name for two servers.
+            &[("a", "10.0.0.1:4433"), ("a", "10.0.0.2:4433")],
+            // Two names for one.
+            &[("a", "10.0.0.1:4433"), ("b", "10.0.0.1:4433")],
+        ] {
+            assert!(
+                matches!(c(bad), Err(Error::Io(e)) if e.kind() == ErrorKind::InvalidInput),
+                "{bad:?}"
+            );
+        }
     }
 
     /// Socket addresses are parsed once; host names are kept to be looked

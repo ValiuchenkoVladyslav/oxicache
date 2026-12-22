@@ -1,8 +1,17 @@
+use std::cell::Cell;
+use std::os::unix::fs::PermissionsExt;
+use std::time::Duration;
+
 use super::*;
 
 /// Saves empty the slab all tests of the process share and look at its
 /// size, so one at a time.
 static TESTS: Mutex<()> = Mutex::new(());
+
+thread_local! {
+    /// How much longer than it does a save on this thread is to take.
+    pub static SAVE_TAKES: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+}
 
 struct Dir(PathBuf);
 
@@ -156,6 +165,35 @@ fn deadlines_hold_and_the_expired_are_not_saved() {
     let mut crawler = c.crawler();
     while crawler.step(&c) {}
     assert_eq!((c.len(), c.stats().expired), (1_000, 1_000));
+}
+
+#[test]
+fn the_time_a_save_takes_counts_against_ttls() {
+    let _alone = TESTS.lock();
+    let d = Dir::new("slow");
+    let c = Cache::for_tests(8 << 20, 1);
+    c.set_ex(b"k", b"v", 60_000).unwrap();
+    SAVE_TAKES.set(Duration::from_millis(500));
+    c.save(&hold(&d)).unwrap();
+    SAVE_TAKES.set(Duration::ZERO);
+    let left = load(&d, 8 << 20, 1).ttl(b"k").unwrap().unwrap().get();
+    // 100 ms of slack for the coarse clock's ticks.
+    assert!(left <= 59_600, "{left}");
+}
+
+/// Such a directory takes the snapshot, but the names in it cannot be synced.
+#[test]
+fn a_directory_that_cannot_be_read_is_refused_at_once() {
+    // SAFETY: only returns the user's id.
+    if unsafe { libc::geteuid() } == 0 {
+        return; // root reads everything
+    }
+    let d = Dir::new("unreadable");
+    let mode = |m| std::fs::set_permissions(&d.0, PermissionsExt::from_mode(m)).unwrap();
+    mode(0o300);
+    let held = Snapshot::hold(&d.file()).map(|_| ());
+    mode(0o700);
+    assert_eq!(held.unwrap_err().kind(), ErrorKind::PermissionDenied);
 }
 
 #[test]

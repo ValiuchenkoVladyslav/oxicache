@@ -560,6 +560,14 @@ mod tests {
             t.read_exact(&mut head).await.unwrap();
         }
 
+        // Nor does what a peer without the token asks for.
+        for _ in 0..1500 {
+            let mut t = TcpStream::connect(tcp.local_addr()).await.unwrap();
+            t.write_all(&frame(Op::Get, b"evil")).await.unwrap();
+            t.read_exact(&mut head).await.unwrap();
+            assert_eq!(wire::decode_header(&head).0, Status::Unauthorized as u8);
+        }
+
         let (st, body) = call(&mut c, "GET", "/hotkeys", &AUTH, b"").await;
         assert_eq!(st, 200);
         let text = String::from_utf8(body).unwrap();
@@ -567,6 +575,7 @@ mod tests {
         assert!(text.contains("\t3\tweb\n"), "{text}");
         assert!(text.contains("\t4\t\\x01tcp\n"), "{text}");
         assert!(!text.contains("s3cret"), "{text}");
+        assert!(!text.contains("evil"), "{text}");
     }
 
     #[tokio::test]

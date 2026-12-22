@@ -59,7 +59,8 @@
 //! set, or batch that may have
 //! reached the server fails with [`Error::Closed`] instead, since repeating it could change its
 //! answer (a del that removed the key would report it absent) or undo a
-//! newer write. Failed attempts back off from 100 ms to 5 s. A refused token
+//! newer write. A connect that takes longer than 5 s (for each address the host has, and for the
+//! TLS handshake) has failed. Failed attempts back off from 100 ms to 5 s. A refused token
 //! or a server that does not speak the protocol is permanent: every call to
 //! that server fails with that error (until discovery replaces it). Status, encoding and decoding
 //! errors are the call's alone; the connection stays.
@@ -87,12 +88,13 @@ use std::time::Duration;
 
 use bytes::{BufMut, Bytes, BytesMut};
 use oxicache_wire::io::{BUF, FrameReader, FrameWriter};
-use oxicache_wire::{self as wire, Op, Status};
+use oxicache_wire::{self as wire, Op};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{Mutex, OwnedMutexGuard, mpsc, oneshot};
+use tokio::task::AbortHandle;
 use tokio::time::Instant;
 use tokio_rustls::TlsConnector;
 
@@ -105,10 +107,12 @@ mod ring;
 pub use cluster::{Builder, Cluster, Failover, Servers};
 pub use cmd::{Get, Set};
 pub use dns::Dns;
+pub use oxicache_wire::{DecodeError, Status};
 pub use rustls;
 pub use rustls_pki_types::ServerName;
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
@@ -148,6 +152,23 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// How long each step of a connect may take: looking the host up, reaching
+/// an address, the TLS handshake. Also how long an AUTH that no answer came
+/// to is kept once the call that sent it has given up.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// `step` of a connect, held to [`CONNECT_TIMEOUT`].
+async fn in_time<T>(step: impl Future<Output = std::io::Result<T>>) -> std::io::Result<T> {
+    tokio::time::timeout(CONNECT_TIMEOUT, step)
+        .await
+        .unwrap_or_else(|_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("connecting took longer than {CONNECT_TIMEOUT:?}"),
+            ))
+        })
+}
 
 /// Largest response body accepted from the server.
 const MAX_FRAME: usize = wire::MAX_FRAME;
@@ -364,12 +385,20 @@ impl Addr {
     }
 
     /// Open a TCP connection, trying every address a name resolves to in
-    /// turn, as [`TcpStream::connect`] does.
+    /// turn, as [`TcpStream::connect`] does, but none for too long.
     async fn connect(&self) -> std::io::Result<TcpStream> {
-        match self {
-            Self::Ip(addr) => TcpStream::connect(addr).await,
-            Self::Name(name) => TcpStream::connect(&**name).await,
+        let name = match self {
+            Self::Ip(addr) => return in_time(TcpStream::connect(addr)).await,
+            Self::Name(name) => &**name,
+        };
+        let mut last = None;
+        for addr in in_time(tokio::net::lookup_host(name)).await? {
+            match in_time(TcpStream::connect(addr)).await {
+                Ok(stream) => return Ok(stream),
+                Err(e) => last = Some(e),
+            }
         }
+        Err(last.unwrap_or_else(|| std::io::Error::other(format!("{name}: no address"))))
     }
 }
 
@@ -474,28 +503,22 @@ struct Conn {
 }
 
 impl Conn {
-    /// Connect and authenticate; the tasks are running when this returns.
-    async fn open(
-        addr: &Addr,
-        tcp: &Tcp,
-        setbacks: &Arc<AtomicU64>,
-    ) -> std::result::Result<Arc<Self>, Failure> {
-        let conn = Self::connect(addr, tcp, setbacks)
-            .await
-            .map_err(Failure::of)?;
-        match conn.send(Op::Auth, tcp.token.0.clone().into()).await {
-            Ok(_) => Ok(conn),
+    /// Authenticate; the server may take as long as it likes to answer.
+    async fn auth(&self, token: &Token) -> std::result::Result<(), Failure> {
+        match self.send(Op::Auth, token.0.clone().into()).await {
+            Ok(_) => Ok(()),
             // Hung up during AUTH: the reader knows whether the server
             // was speaking another protocol, which is as final as a refused
             // token.
-            Err(Error::Closed) => Err(conn.lost().unwrap_or(Failure::Closed)),
+            Err(Error::Closed) => Err(self.lost().unwrap_or(Failure::Closed)),
             Err(e) => Err(Failure::of(e)),
         }
     }
 
-    /// A failed handshake (refused certificate included) is an I/O error
-    /// like a refused connection: worth another try later, since the server
-    /// may be restarted with a certificate this client trusts.
+    /// Connect; the tasks are running when this returns. A failed handshake
+    /// (refused certificate included) is an I/O error like a refused
+    /// connection: worth another try later, since the server may be
+    /// restarted with a certificate this client trusts.
     async fn connect(addr: &Addr, tcp: &Tcp, setbacks: &Arc<AtomicU64>) -> Result<Arc<Self>> {
         let stream = addr.connect().await?;
         stream.set_nodelay(true)?;
@@ -507,9 +530,8 @@ impl Conn {
                 None => ServerName::try_from(addr.host_port().0)
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?,
             };
-            let stream = TlsConnector::from(tls.config.clone())
-                .connect(name, stream)
-                .await?;
+            let tls = TlsConnector::from(tls.config.clone());
+            let stream = in_time(tls.connect(name, stream)).await?;
             let (r, w) = tokio::io::split(stream);
             Ok(Self::spawn(r, w, keepalive, setbacks.clone()))
         } else {
@@ -636,7 +658,9 @@ struct Inner {
     addr: Addr,
     tcp: Tcp,
     link: RwLock<Link>,
-    slow: Mutex<Backoff>,
+    slow: Arc<Mutex<Backoff>>,
+    /// The attempt last started, which ends with the client if not before.
+    attempt: std::sync::Mutex<Option<AbortHandle>>,
     /// Bumped when an attempt ends, so a caller that queued on `slow`
     /// meanwhile shares its outcome instead of making its own.
     attempts: AtomicU64,
@@ -646,6 +670,22 @@ struct Inner {
     /// [`Cluster`] counts failures by, so that the calls one lost
     /// connection fails are one failure, not one each.
     setbacks: Arc<AtomicU64>,
+    /// `setbacks` as of the last connect attempt that failed, if another
+    /// may do better, and when that was (written first).
+    failed: AtomicU64,
+    failed_at: std::sync::Mutex<Instant>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        let attempt = self
+            .attempt
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(attempt) = attempt {
+            attempt.abort();
+        }
+    }
 }
 
 impl Inner {
@@ -668,9 +708,13 @@ impl Inner {
     /// `None` if it found the link down) stopped answering: the one another
     /// caller already opened, or a new one. Errors are the attempt's, and
     /// a fatal one is remembered for every later call.
-    async fn recover(&self, failed: Option<&Arc<Conn>>) -> Result<Arc<Conn>> {
+    ///
+    /// The attempt is a task of its own: calls may be given less time than
+    /// it takes, and if it ended with the call that started it, none of them
+    /// would ever see it through.
+    async fn recover(self: &Arc<Self>, failed: Option<&Arc<Conn>>) -> Result<Arc<Conn>> {
         let seen = self.attempts.load(Ordering::Acquire);
-        let mut backoff = self.slow.lock().await;
+        let backoff = self.slow.clone().lock_owned().await;
         // Under `slow` the link is settled: the caller that got here first
         // has already replaced or condemned it, or failed trying.
         let settled = match &*self.link.read().unwrap_or_else(PoisonError::into_inner) {
@@ -699,11 +743,47 @@ impl Inner {
             return Err(last.error());
         }
         tokio::time::sleep_until(backoff.not_before).await;
-        let outcome = Conn::open(&self.addr, &self.tcp, &self.setbacks).await;
-        if outcome.is_err() {
+        let (mut done, outcome) = oneshot::channel();
+        let inner = Arc::downgrade(self);
+        let (addr, tcp, setbacks) = (self.addr.clone(), self.tcp.clone(), self.setbacks.clone());
+        let attempt = tokio::spawn(async move {
+            let opened = match Conn::connect(&addr, &tcp, &setbacks).await {
+                Ok(conn) => tokio::select! {
+                    r = conn.auth(&tcp.token) => r.map(|()| conn),
+                    // The server is silent and the caller gone: whoever is
+                    // next in line starts over, with a new connection.
+                    () = async {
+                        done.closed().await;
+                        tokio::time::sleep(CONNECT_TIMEOUT).await;
+                    } => return,
+                },
+                Err(e) => Err(Failure::of(e)),
+            };
+            if let Some(inner) = inner.upgrade() {
+                let _ = done.send(inner.settle(backoff, opened));
+            }
+        });
+        *self.attempt.lock().unwrap_or_else(PoisonError::into_inner) = Some(attempt.abort_handle());
+        outcome.await.unwrap_or(Err(Error::Closed))
+    }
+
+    /// Record how an attempt ended, and let the next caller in.
+    fn settle(
+        &self,
+        mut backoff: OwnedMutexGuard<Backoff>,
+        outcome: std::result::Result<Arc<Conn>, Failure>,
+    ) -> Result<Arc<Conn>> {
+        if let Err(failure) = &outcome {
             // Before `attempts`, so a caller that shares this outcome
             // reads the count with it in.
-            self.setbacks.fetch_add(1, Ordering::Release);
+            let setbacks = self.setbacks.fetch_add(1, Ordering::Release) + 1;
+            if !failure.is_fatal() {
+                *self
+                    .failed_at
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Instant::now();
+                self.failed.store(setbacks, Ordering::Release);
+            }
         }
         self.attempts.fetch_add(1, Ordering::Release);
         match outcome {
@@ -751,10 +831,13 @@ impl Client {
                 addr,
                 tcp,
                 link: RwLock::new(Link::Down),
-                slow: Mutex::new(Backoff::fresh()),
+                slow: Arc::new(Mutex::new(Backoff::fresh())),
+                attempt: std::sync::Mutex::new(None),
                 attempts: AtomicU64::new(0),
                 connects: AtomicU64::new(0),
                 setbacks: Arc::new(AtomicU64::new(0)),
+                failed: AtomicU64::new(0),
+                failed_at: std::sync::Mutex::new(Instant::now()),
             }),
         }
     }
@@ -773,6 +856,21 @@ impl Client {
     /// same count, which is how a [`Cluster`] tells one failure from many.
     pub(crate) fn setbacks(&self) -> u64 {
         self.inner.setbacks.load(Ordering::Acquire)
+    }
+
+    /// [`setbacks`](Self::setbacks) as of the last connect attempt that
+    /// failed, whether or not a call was still waiting for it; 0 for none.
+    pub(crate) fn failed(&self) -> u64 {
+        self.inner.failed.load(Ordering::Acquire)
+    }
+
+    /// When that was.
+    pub(crate) fn failed_at(&self) -> Instant {
+        *self
+            .inner
+            .failed_at
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Whether the client is dead: every call fails with the same error
@@ -1189,9 +1287,11 @@ impl Outcome {
 
     /// The answer in `slot`: the item's value, or the error the server
     /// refused it with.
+    ///
+    /// `slot` must come from the batch this answers: another batch's reads
+    /// whatever item is at its place, or panics if there is none.
     pub fn get<T: Reply>(&self, slot: Slot<T>) -> Result<T> {
-        // A slot only comes from the batch this outcome answers, and the
-        // count was checked when it arrived.
+        // The count was checked when the answers arrived.
         let (status, start, len) = self.index[slot.index];
         let status = Status::from_u8(status).ok_or(Error::InvalidStatus(status))?;
         let (start, len) = (start as usize, len as usize);
@@ -1367,7 +1467,13 @@ async fn write_requests<W: AsyncWrite + Unpin>(
                 out.frame(Op::Ping as u8, Bytes::new());
             }
         }
-        if let Err(_e) = out.flush(&mut w).await {
+        // A reader that stopped has given up on what is being written, and a
+        // peer that does not read would hold it up for good.
+        let flushed = tokio::select! {
+            flushed = out.flush(&mut w) => flushed,
+            _ = &mut stop => return,
+        };
+        if let Err(_e) = flushed {
             #[cfg(feature = "tracing")]
             tracing::debug!(error = %_e, "write failed");
             // The reader is told directly (by `gone`, dropped when the

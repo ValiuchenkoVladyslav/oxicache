@@ -3,6 +3,11 @@
   "version": "0.1.0",
   "description": "TypeScript client for oxicache: TCP transport for Node and Bun, HTTP transport for anywhere with fetch",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ValiuchenkoVladyslav/oxicache.git",
+    "directory": "packages/client-ts"
+  },
   "type": "module",
   "sideEffects": false,
   "engines": {
@@ -39,7 +44,8 @@
   "scripts": {
     "check": "tsc --noEmit",
     "build": "tsc -p tsconfig.build.json",
-    "test": "bun test"
+    "test": "bun test",
+    "prepack": "bun run build"
   },
   "dependencies": {
     "@msgpack/msgpack": "^3.1.3",
