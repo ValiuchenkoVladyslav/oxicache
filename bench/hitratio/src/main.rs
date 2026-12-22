@@ -13,7 +13,6 @@ mod format;
 mod trace;
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
@@ -211,7 +210,7 @@ fn key(id: u64) -> String {
 }
 
 enum Backend {
-    Oxi(oxicache_client::Client),
+    Oxi(oxicache_client::Cluster),
     Mc(BufReader<TcpStream>),
     Lru(Lru),
     LruBytes(trace::LruBytes),
@@ -353,7 +352,7 @@ async fn main() {
     let value = "v".repeat(vlen);
     let mut be = match a[1].as_str() {
         "oxi" => Backend::Oxi(
-            oxicache_client::Client::connect(a[2].parse::<SocketAddr>().unwrap(), "t")
+            oxicache_client::Cluster::connect([("server", &a[2])], "t")
                 .await
                 .unwrap(),
         ),

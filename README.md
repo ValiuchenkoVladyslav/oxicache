@@ -164,8 +164,8 @@ each optional, and the compiler rejects ones that don't apply (`.early` before `
 `.lease` with `.if_absent`).
 
 ```rust
-let client = Client::connect(addr, "s3cret").await?;
-let secure = Client::connect_tls(addr, Tls::trusting(Path::new("ca.pem"), "cache.internal".try_into()?)?, "s3cret").await?;
+// one server is a cluster of one; for more, and for settings, see Clusters
+let client = Cluster::connect([("cache-0", "127.0.0.1:4433")], "s3cret").await?;
 
 #[derive(Serialize, Deserialize)] struct User { id: u64, name: String }
 client.set("user:7", User { id: 7, name: "alice".into() }).await?;
@@ -205,7 +205,7 @@ let (user, hits, dropped) = (out.get(user)?, out.get(hits)?, out.get(dropped)?);
 
 ## TypeScript client
 
-`packages/client-ts` is a `Client` over a pluggable `Transport`:
+`packages/client-ts` reaches each server through a pluggable `Transport`:
 
 - `@oxicache/client/transport/tcp` — a `node:net` socket (`node:tls` with `tls`), with the same
   framing and pipelining as the Rust client. Node 22+ and Bun. A connect (and TLS handshake)
@@ -214,16 +214,20 @@ let (user, hits, dropped) = (out.get(user)?, out.get(hits)?, out.get(dropped)?);
   Runs wherever `fetch` does: Bun, Node 22+, edge runtimes, lambdas.
 
 ```ts
-import { Client, op } from "@oxicache/client";
+import { cluster, op } from "@oxicache/client";
 import { tcp } from "@oxicache/client/transport/tcp";
 import { http } from "@oxicache/client/transport/http";
 
-const c = await Client.connect(tcp({ host: "127.0.0.1", port: 4433, token: "s3cret" }));
+// one server is a cluster of one; for more, and for settings, see Clusters
+const c = await cluster({
+  servers: [{ name: "cache-0", addr: "127.0.0.1:4433" }],
+  open: (host, port) => tcp({ host, port, token: "s3cret" }),
+});
 // or, from an edge function, against the HTTP listener:
-const c = await Client.connect(http({ host: "cache.internal", port: 4434, token: "s3cret" }));
-// over TLS (https for `http`), with a private CA:
-const c = await Client.connect(tcp({ host: "cache.internal", port: 4433, token: "s3cret", tls: { ca } }));
-const c = await Client.connect(http({ host: "cache.internal", port: 4434, token: "s3cret", tls: { ca } }));
+const c = await cluster({
+  servers: [{ name: "cache-0", addr: "cache.internal:4434" }],
+  open: (host, port) => http({ host, port, token: "s3cret" }),
+});
 
 await c.set("user:7", { id: 7, name: "alice", joined: new Date() });
 await c.set("otp:7", 481516, { ttl: 300_000 });   // TTL in milliseconds; gone after 5 minutes
@@ -257,22 +261,30 @@ c.close();
 
 ## Compression
 
-A TCP client can store values whose MessagePack is longer than a threshold LZ4-compressed, when that
-makes them smaller. It is off by default, and the server knows nothing of it.
+A client can store values whose MessagePack is longer than a threshold LZ4-compressed, when that
+makes them smaller. It is a setting of the whole cluster, off by default, and the servers know
+nothing of it.
 
 ```rust
-let client = Client::connect(addr, "s3cret").await?.compress_above(4096);   // bytes; Cluster has it too
+let cache = Cluster::builder(|_host, _port, _name| Tcp::new("s3cret"))
+    .compress_above(4096)                             // bytes
+    .connect(servers)
+    .await?;
 ```
 
 ```ts
-const c = await Client.connect(tcp({ host, port, token, compressAbove: 4096 }));   // also in a cluster's `open`
+const c = await cluster({
+  servers,
+  open: (host, port) => tcp({ host, port, token: "s3cret" }),
+  compressAbove: 4096,                                // bytes
+});
 ```
 
 - The threshold is about writing only. Every TCP client, Rust or TypeScript, decompresses what it
   finds compressed, so clients can have different thresholds or none. Clients from before this
   feature cannot: update every reader before setting a threshold.
-- The HTTP transport has no LZ4 (it is meant for edge runtimes). It stores values uncompressed, and
-  one it reads compressed is logged with `console.error` and answered as a miss, so do not set a
+- The HTTP transport has no LZ4 (it is meant for edge runtimes). Setting a threshold over HTTP alone
+  is an error, and a value read compressed is logged with `console.error` and answered as a miss, so do not set a
   threshold for keys that are read over HTTP. A `getdel` there still removes the value.
 - A value over 64 MiB before compression is never compressed, nor decompressed.
 - In TypeScript it comes from `lz4-napi`, a native addon the TCP transport loads: a bundler must
@@ -296,10 +308,10 @@ cache.live();                                        // the servers still in the
 ```
 
 ```ts
-import { Client, cluster } from "@oxicache/client";
+import { cluster } from "@oxicache/client";
 import { tcp } from "@oxicache/client/transport/tcp";
 
-const ring = await cluster({
+const c = await cluster({
   servers: [
     { name: "cache-0", addr: "10.0.0.1:4433" },
     { name: "cache-1", addr: "10.0.0.2:4433" },
@@ -307,19 +319,18 @@ const ring = await cluster({
   ],
   open: (host, port) => tcp({ host, port, token: "s3cret" }),       // or http, for HTTP listeners
 });
-const c = await Client.connect(ring);                 // the cluster is itself a Transport
 await c.set("user:7", user);
-ring.nodeFor("user:7");                               // "cache-1"
-ring.live();
+c.nodeFor("user:7");                                  // "cache-1"
+c.live();
 ```
 
-A cluster has the same API as one server. A server's **name** decides which keys it holds, so every
+A server's **name** decides which keys it holds, so every
 client has to use the same names; they are compared as they are, case included. The **address** is only
 where this client connects, and clients may reach one server at different ports or host names. An edge
 function shares the cluster above over HTTP:
 
 ```ts
-const ring = await cluster({
+const c = await cluster({
   servers: [
     { name: "cache-0", addr: "cache-0.example.com:4434" },
     { name: "cache-1", addr: "cache-1.example.com:4434" },
@@ -331,6 +342,41 @@ const ring = await cluster({
 
 An address is `host:port`, with an IPv6 address in brackets. The Rust client looks a host name up again on every reconnect. Giving two
 servers one name, or one address two names, is an error.
+
+### Settings
+
+Settings of the cluster stand beside its servers: `failover` (what to do with a server that cannot
+be reached) and the compression threshold. Those of one server's connection (its token, TLS, the
+keepalive interval) are what `open` answers for it, given its host, port and name, so servers can
+differ in them:
+
+```rust
+let tls = Tls::trusting(Path::new("ca.pem"))?;
+let cache = Cluster::builder(move |_host, _port, name| match name {
+    "local" => Tcp::new("s3cret"),
+    _ => Tcp::new("s3cret").tls(tls.clone()),
+})
+.failover(Failover { failures: NonZeroU32::new(3).unwrap(), retry: Duration::from_secs(10) })
+.compress_above(4096)
+.connect([("local", "127.0.0.1:4433"), ("far", "cache.example.com:4433")])   // or .discover(dns)
+.await?;
+```
+
+```ts
+const c = await cluster({
+  servers: [
+    { name: "local", addr: "127.0.0.1:4433" },
+    { name: "far", addr: "cache.example.com:4433" },
+  ],
+  open: (host, port, name) =>
+    tcp({ host, port, token: "s3cret", ...(name !== "local" && { tls: { ca } }) }),
+  failover: { failures: 3, retryMs: 10_000 },
+  compressAbove: 4096,
+});
+```
+
+In Rust, `Cluster::connect(servers, token)` and `Cluster::discover(dns, token)` are short for a
+builder with nothing set and that token for every server.
 
 ### Servers from DNS
 
@@ -348,7 +394,7 @@ let cache = Cluster::discover(
 ```ts
 import { dns } from "@oxicache/client/dns";           // node:dns: Node and Bun, not edge runtimes
 
-const ring = await cluster({
+const c = await cluster({
   discover: dns({ srv: "_oxicache._tcp.cache.prod.svc.cluster.local", refreshMs: 30_000 }),
   open: (host, port) => tcp({ host, port, token: "s3cret" }),
 });
@@ -409,9 +455,10 @@ Every client takes the same two things: what to trust (a private CA's PEM, or th
 and the name the certificate must be issued for.
 
 - `oxicache-cli --addr host:port --tls-ca ca.pem …`
-- Rust: `Client::connect_tls(addr, Tls::trusting(ca_path, server_name)?, token)`, or a `Tls` built
-  from any `rustls::ClientConfig`.
-- TypeScript: `tcp({ …, tls: true })` for the system roots or `tcp({ …, tls: { ca } })` for a
+- Rust: `Tcp::new(token).tls(Tls::trusting(ca_path)?)` in a `Cluster::builder` (`.server_name(name)`
+  on the `Tls` when the certificate is not for the host connected to), or a `Tls` built from any
+  `rustls::ClientConfig`.
+- TypeScript: in a cluster's `open`, `tcp({ …, tls: true })` for the system roots or `tcp({ …, tls: { ca } })` for a
   private CA (`serverName` when the certificate is not for `host`); `http({ …, tls: { ca } })`
   speaks HTTPS — Bun honours the `ca`, other runtimes take a custom `fetch` or
   `NODE_EXTRA_CA_CERTS`.

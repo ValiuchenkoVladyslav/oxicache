@@ -409,7 +409,7 @@ async fn hot_names_the_hot_key() {
     assert!(out.status.success(), "{}", text(&out).1);
     assert!(text(&out).0.contains("no key stands out"), "{out:?}");
 
-    let c = oxicache_client::Client::connect(tcp.local_addr(), "t")
+    let c = oxicache_client::Cluster::connect([("server", tcp.local_addr())], "t")
         .await
         .unwrap();
     // One request a receive, and one receive in 128 sampled.

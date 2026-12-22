@@ -8,9 +8,9 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use oxicache_client::{Cluster, Dns, Error, Failover};
+use oxicache_client::{Cluster, Dns, Error, Failover, Tcp};
 use oxicache_server::{Cache, Options, Running, Server};
-use oxicache_wire::{self as wire, KEEPALIVE, Op, Status};
+use oxicache_wire::{self as wire, Op, Status};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::oneshot;
@@ -234,7 +234,7 @@ async fn a_named_server_is_followed_to_another_address() {
     assert_eq!(cluster.node_for(&key), "a");
     assert_eq!(live(&cluster), ["a", "b"]);
     cluster.set(&key, 2).await.unwrap();
-    let direct = oxicache_client::Client::connect(c.local_addr(), "t")
+    let direct = Cluster::connect([("a", c.local_addr())], "t")
         .await
         .unwrap();
     assert_eq!(direct.get::<i32>(&key).await.unwrap(), Some(2));
@@ -279,7 +279,9 @@ async fn a_failed_server_is_looked_up_at_once() {
         retry: NEVER,
     };
     let dns = ns.dns().refresh(Duration::MAX);
-    let cluster = Cluster::discover_with(dns, None, "t", Some(failover), KEEPALIVE)
+    let cluster = Cluster::builder(|_, _, _| Tcp::new("t"))
+        .failover(failover)
+        .discover(dns)
         .await
         .unwrap();
     let key = key_on(&cluster, &name(&a));

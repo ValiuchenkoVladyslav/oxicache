@@ -3,11 +3,11 @@
  * belongs to one server, picked by consistent hashing (`./ring.ts`). There is
  * no replication or data failover; a key that moves is simply cold there.
  *
- * The cluster is itself a {@link Transport}:
- * `Client.connect(await cluster({ servers, open }))`. It routes each request by its key and
- * splits a batch into one request per server, answered in the original order.
+ * Each request is routed by its key, and a batch is split into one request
+ * per server, answered in the original order.
  */
 import { type NodeAddr, type Server, toServer } from "./addr.js";
+import { Client } from "./client.js";
 import {
   type Change,
   checkDiscovery,
@@ -27,7 +27,6 @@ import {
   DecodeError,
   decodeReplies,
   encodeBatchOf,
-  encodePingFrame,
   encodeReplies,
   HEADER_LEN,
   leasePrefix,
@@ -77,6 +76,7 @@ export const DEFAULT_FAILOVER: Failover = { failures: 2, retryMs: 30_000 };
 export type OpenServer = (
   host: string,
   port: number,
+  name: string,
 ) => Transport | Promise<Transport>;
 
 /** Which servers a cluster has: a list, or where to look them up. */
@@ -117,9 +117,11 @@ export type ClusterServers =
 
 export type ClusterOptions = ClusterServers & {
   /**
-   * Open the connection to a server, given its host (IPv6 without brackets)
-   * and port: `(host, port) => tcp({ host, port, token })`, or `http` for a
-   * server's HTTP listener.
+   * Open the connection to a server, given its host (IPv6 without brackets),
+   * port and name: `(host, port) => tcp({ host, port, token })`, or `http`
+   * for a server's HTTP listener. What is one server's own goes here, such as
+   * its token and `tls`, and may differ between them; what is the cluster's
+   * is an option beside this one.
    *
    * Called again on retry if the last attempt never connected, and when the
    * transport it gave has died for good (`Transport.isDead`: a refused token,
@@ -129,6 +131,16 @@ export type ClusterOptions = ClusterServers & {
   readonly open: OpenServer;
   /** How a server that cannot be reached is treated; `null` never drops one. */
   readonly failover?: Failover | null;
+  /**
+   * Store values whose MessagePack is longer than this many bytes
+   * LZ4-compressed, if that makes them smaller. Left out, none are. Reading
+   * needs no setting: compressed values are always decompressed, so clients
+   * may differ in their thresholds.
+   *
+   * It takes the `tcp` transport. Over `http` alone it is an error, and a
+   * value another client compressed is logged as one and read as a miss.
+   */
+  readonly compressAbove?: number;
 };
 
 /** How long a server that discovery added may take to answer a ping before it
@@ -211,9 +223,10 @@ class Member {
   }
 
   private async start(): Promise<Transport> {
+    const { host, port, name } = this.server;
     let transport: Transport;
     try {
-      transport = await this.openServer(this.server.host, this.server.port);
+      transport = await this.openServer(host, port, name);
     } catch (e) {
       // One attempt, however many callers wait on it.
       this.retired++;
@@ -350,12 +363,9 @@ interface Group {
 
 const EMPTY = new Uint8Array(0);
 
-/**
- * A set of servers with the keyspace spread over them. Hand it to
- * `Client.connect`; keep the reference to ask {@link nodeFor} where a key
- * lives or {@link live} which servers are still in the ring.
- */
-export class ClusterTransport implements Transport {
+/** A set of servers with the keyspace spread over them: what a {@link Client}
+ * sends its requests to. */
+export class ClusterTransport {
   /** The members on the ring; replaced together with it, never changed. */
   private members: readonly Member[];
   private ring: Ring;
@@ -365,8 +375,8 @@ export class ClusterTransport implements Transport {
   private watcher: Watcher | null = null;
   private dead: ClosedError | null = null;
   private readonly openServer: OpenServer;
-  /** That of the first server's transport to open with one: `open` gives
-   * every server the same kind. */
+  /** That of the first transport to open with one: it is the same codec in
+   * all that have it. */
   compression: Compression | undefined;
 
   /** Built by {@link cluster}, which is what opens it. */
@@ -375,8 +385,8 @@ export class ClusterTransport implements Transport {
     open: OpenServer,
     private readonly failover: Failover | null,
   ) {
-    this.openServer = async (host, port) => {
-      const transport = await open(host, port);
+    this.openServer = async (host, port, name) => {
+      const transport = await open(host, port, name);
       this.compression ??= transport.compression;
       return transport;
     };
@@ -456,8 +466,8 @@ export class ClusterTransport implements Transport {
       }
       // biome-ignore lint/style/noNonNullAssertion: one result per member
       const member = this.members[i]!;
-      // A token one server refuses is not weather: every server of a cluster
-      // shares one, so the cluster is misconfigured.
+      // A token one server refuses is not weather: the cluster is
+      // misconfigured.
       if (result.reason instanceof StatusError) {
         this.close();
         throw result.reason;
@@ -497,22 +507,11 @@ export class ClusterTransport implements Transport {
     for (const m of [...this.members, ...this.offRing]) m.close(this.dead);
   }
 
-  async ping(): Promise<void> {
-    await this.request(encodePingFrame());
-  }
-
   /** Send a request to the server its key belongs to; a batch is split by
    * key and answered as one. */
   request(frame: Uint8Array): Promise<Reply> {
     if (this.dead) return Promise.reject(this.dead);
     const op = frame[0] as Op;
-    if (op === Op.Auth) {
-      return Promise.reject(
-        new Error(
-          "AUTH is not a cluster request: every server is authenticated by its own transport",
-        ),
-      );
-    }
     // A ping is for the cluster, not for one key: every server answers it,
     // which is also how a dropped server is found to be back early.
     if (op === Op.Ping) return this.pingAll(frame);
@@ -651,25 +650,30 @@ function listed(nodes: readonly NodeAddr[]): Server[] {
  * Connect to every server and spread the keyspace over them:
  *
  * ```ts
- * const c = await Client.connect(
- *   await cluster({
- *     servers: [
- *       { name: "cache-0", addr: "10.0.0.1:4433" },
- *       { name: "cache-1", addr: "10.0.0.2:4433" },
- *     ],
- *     open: (host, port) => tcp({ host, port, token }),
- *   }),
- * );
+ * const c = await cluster({
+ *   servers: [
+ *     { name: "cache-0", addr: "10.0.0.1:4433" },
+ *     { name: "cache-1", addr: "10.0.0.2:4433" },
+ *   ],
+ *   open: (host, port) => tcp({ host, port, token }),
+ *   compressAbove: 4096,
+ * });
  * ```
  *
- * Servers that are down are dropped from the ring and retried by the
+ * A single server is a cluster of one. Servers that are down are dropped from the ring and retried by the
  * {@link Failover} policy, but a refused token (or anything else a server
  * answers the handshake with) rejects here, and so does having no server up
  * at all.
  */
-export async function cluster(opts: ClusterOptions): Promise<ClusterTransport> {
+export async function cluster(opts: ClusterOptions): Promise<Client> {
   // Not for an explicit `null`, which turns dropping servers off.
   const { failover = DEFAULT_FAILOVER } = opts;
+  const { compressAbove = Number.POSITIVE_INFINITY } = opts;
+  if (!(compressAbove >= 0)) {
+    throw new RangeError(
+      `compressAbove must be a number of bytes, got ${compressAbove}`,
+    );
+  }
   // `failures: 0` would drop a server with the count at zero, which no answer
   // clears; the Rust client rules it out with a `NonZeroU32`.
   if (failover !== null) {
@@ -690,5 +694,17 @@ export async function cluster(opts: ClusterOptions): Promise<ClusterTransport> {
     opts.servers === undefined
       ? await lookup(opts.discover)
       : listed(opts.servers);
-  return ClusterTransport.connect(servers, opts.open, failover, discover);
+  const transport = await ClusterTransport.connect(
+    servers,
+    opts.open,
+    failover,
+    discover,
+  );
+  if (opts.compressAbove !== undefined && transport.compression === undefined) {
+    transport.close();
+    throw new Error(
+      "compressAbove needs a transport that can compress: tcp, not http",
+    );
+  }
+  return new Client(transport, compressAbove);
 }

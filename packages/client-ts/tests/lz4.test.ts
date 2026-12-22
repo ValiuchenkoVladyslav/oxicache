@@ -9,12 +9,19 @@ import {
   test,
 } from "bun:test";
 import { resolve } from "node:path";
-import { Client, cluster, DecodeError, encodeValue, op } from "../src/index";
+import {
+  type Client,
+  cluster,
+  DecodeError,
+  encodeValue,
+  op,
+} from "../src/index";
 import { lz4 } from "../src/lz4";
 import { http } from "../src/transport/http";
-import { type TcpTransport, tcp } from "../src/transport/tcp";
+import { tcp } from "../src/transport/tcp";
 import { decodeValue, LZ4_MARK } from "../src/value";
 import { encodeGetFrame, MAX_FRAME } from "../src/wire";
+import { over } from "./over";
 import { startServer, type TestServer } from "./server";
 
 const COMPRESS_ABOVE = /compressAbove/;
@@ -22,7 +29,7 @@ const root = resolve(import.meta.dir, "../../..");
 const text = "oxicache ".repeat(200);
 
 describe("codec", () => {
-  const { compress, decompress } = lz4(0);
+  const { compress, decompress } = lz4;
   /** "a" 100 times as both clients store it: the Rust client's tests hold the same bytes. */
   const shared = Buffer.from("c1660000003fd9646101004a60616161616161", "hex");
 
@@ -49,33 +56,32 @@ describe("codec", () => {
 
 describe("clients", () => {
   let server: TestServer;
-  let low: TcpTransport;
-  let high: TcpTransport;
-  let none: TcpTransport;
+  let low: Client;
+  let high: Client;
+  let none: Client;
   const open = (compressAbove?: number) =>
-    tcp({
-      host: "127.0.0.1",
-      port: server.port,
-      token: "any",
+    cluster({
+      servers: [{ name: "a", addr: `127.0.0.1:${server.port}` }],
+      open: (host, port) => tcp({ host, port, token: "any" }),
       ...(compressAbove !== undefined && { compressAbove }),
     });
   /** Whether what is stored under `key` is compressed. */
-  const packed = async (key: string) =>
-    (await none.request(encodeGetFrame(key))).body[0] === LZ4_MARK;
+  const packed = async (key: string) => {
+    const t = http({ ...server.http, token: "any" });
+    return (await t.request(encodeGetFrame(key))).body[0] === LZ4_MARK;
+  };
 
   beforeAll(async () => {
     server = await startServer();
     [low, high, none] = await Promise.all([open(100), open(10_000), open()]);
   });
   afterAll(async () => {
-    for (const t of [low, high, none]) t.close();
+    for (const c of [low, high, none]) c.close();
     await server.stop();
   });
 
   test("with different thresholds read each other", async () => {
-    const clients = await Promise.all(
-      [low, high, none].map((t) => Client.connect(t)),
-    );
+    const clients = [low, high, none];
     for (const [i, writer] of clients.entries()) {
       // biome-ignore lint/performance/noAwaitInLoops: each write replaces the last
       await writer.set("k", text);
@@ -89,8 +95,7 @@ describe("clients", () => {
   });
 
   test("compress in every call that stores", async () => {
-    const c = await Client.connect(low);
-    const reader = await Client.connect(none);
+    const c = low;
     expect(await c.add("add", text)).toBe(true);
     const won = await c.get("lease", { lease: 10_000 });
     if (won.kind !== "won") throw new Error(`expected won, got ${won.kind}`);
@@ -109,46 +114,30 @@ describe("clients", () => {
         ["add", "lease", "b:set", "b:add", "b:small"].map(packed),
       ),
     ).toEqual([true, true, true, true, false]);
-    expect(await reader.get("lease", { lease: 1 })).toEqual({
+    expect(await none.get("lease", { lease: 1 })).toEqual({
       kind: "hit",
       value: text,
     });
     expect(
-      await reader.batch([
+      await none.batch([
         op.get("b:set"),
         op.getdel("b:add"),
         op.get("b:small"),
       ]),
     ).toEqual([text, text, 1]);
-    expect(await reader.getdel("add")).toBe(text);
+    expect(await none.getdel("add")).toBe(text);
   });
 
   test("get binary back as plain bytes", async () => {
-    const c = await Client.connect(low);
-    await c.set("bin", new Uint8Array(1000));
+    await low.set("bin", new Uint8Array(1000));
     expect(await packed("bin")).toBe(true);
-    const got = await c.get<Uint8Array>("bin");
+    const got = await low.get<Uint8Array>("bin");
     expect(got?.constructor).toBe(Uint8Array);
     expect(got).toEqual(new Uint8Array(1000));
   });
 
-  test("in a cluster compress as its servers' transports do", async () => {
-    const c = await Client.connect(
-      await cluster({
-        servers: [{ name: "a", addr: `127.0.0.1:${server.port}` }],
-        open: (host, port) =>
-          tcp({ host, port, token: "any", compressAbove: 100 }),
-      }),
-    );
-    await c.set("cluster", text);
-    expect(await packed("cluster")).toBe(true);
-    expect(await c.get("cluster")).toBe(text);
-    c.close();
-  });
-
   test("in Rust read them", async () => {
-    const c = await Client.connect(low);
-    await c.set("rust", text);
+    await low.set("rust", text);
     const cli = Bun.spawn(
       ["cargo", "run", "-q", "-p", "oxicache-cli", "--", "get", "rust"],
       {
@@ -178,10 +167,21 @@ describe("clients", () => {
     });
     afterAll(() => error.mockRestore());
 
+    test("cannot have a threshold", async () => {
+      const t = http({ ...server.http, token: "any" });
+      await expect(
+        cluster({
+          servers: [{ name: "a", addr: "a:1" }],
+          open: () => t,
+          compressAbove: 100,
+        }),
+      ).rejects.toThrow(COMPRESS_ABOVE);
+      expect(t.isOpen).toBe(false);
+    });
+
     test("log a compressed value and take it for a miss", async () => {
-      const writer = await Client.connect(low);
-      const c = await Client.connect(http({ ...server.http, token: "any" }));
-      await writer.batch([op.set("h", text), op.set("small", 1)]);
+      const c = await over(http({ ...server.http, token: "any" }));
+      await low.batch([op.set("h", text), op.set("small", 1)]);
       expect(await c.get("h")).toBeNull();
       expect(error).toHaveBeenCalledTimes(1);
       expect(error.mock.calls[0]?.[0]).toContain('"h" is LZ4-compressed');

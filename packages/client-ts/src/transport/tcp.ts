@@ -74,14 +74,6 @@ export interface TcpOptions {
    * repeats the handshake.
    */
   tls?: boolean | TlsOptions;
-  /**
-   * Store values whose MessagePack is longer than this many bytes
-   * LZ4-compressed, if that makes them smaller. Left out, none are. Reading
-   * needs no setting: compressed values are always decompressed, so clients
-   * may differ in their thresholds. Clients over `http` cannot decompress:
-   * they log an error and take such a value for a miss.
-   */
-  compressAbove?: number;
 }
 
 /** How long a connect (and TLS handshake) may take by default. */
@@ -382,6 +374,7 @@ export class TcpTransport implements Transport {
   private notBefore = 0;
   private reconnected = 0;
   private setbackCount = 0;
+  readonly compression: Compression = lz4;
 
   private constructor(
     private readonly host: string,
@@ -390,7 +383,6 @@ export class TcpTransport implements Transport {
     private readonly token: Uint8Array,
     private readonly keepaliveMs: number,
     private readonly connectTimeoutMs: number,
-    readonly compression: Compression,
   ) {}
 
   static async connect(opts: TcpOptions): Promise<TcpTransport> {
@@ -406,12 +398,6 @@ export class TcpTransport implements Transport {
         throw new RangeError(`${name} must be in 1..2147483647, got ${ms}`);
       }
     }
-    const compressAbove = opts.compressAbove ?? Number.POSITIVE_INFINITY;
-    if (!(compressAbove >= 0)) {
-      throw new RangeError(
-        `compressAbove must be a number of bytes, got ${compressAbove}`,
-      );
-    }
     const { host, port } = opts;
     joinAddr(host, port); // refuses a bad one before connecting
     const t = new TcpTransport(
@@ -421,7 +407,6 @@ export class TcpTransport implements Transport {
       toBytes(opts.token),
       keepaliveMs,
       connectTimeoutMs,
-      lz4(compressAbove),
     );
     t.link = await t.open();
     return t;

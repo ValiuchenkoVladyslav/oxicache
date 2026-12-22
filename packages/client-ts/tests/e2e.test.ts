@@ -6,7 +6,6 @@ import {
 } from "node:net";
 import type { Socket } from "bun";
 import {
-  Client,
   ClosedError,
   cluster,
   DecodeError,
@@ -18,6 +17,7 @@ import {
 import { tcp } from "../src/transport/tcp";
 import { type Frame, FrameReader } from "../src/wire";
 import { must } from "./must";
+import { over } from "./over";
 import { CA_PEM, SERVER_PEM, startServer, type TestServer } from "./server";
 
 function frame(status: number, body: number[] = []): Uint8Array {
@@ -32,7 +32,13 @@ const ok = frame(Status.Ok);
 /** The reply to a GET whose value is the MessagePack `1`. */
 const oneValue = frame(Status.Ok, [1]);
 
-type Conn = Socket<{ n: number; reader: FrameReader }>;
+/** `opened`: past the ping a client opens its first connection with. */
+interface ConnData {
+  n: number;
+  reader: FrameReader;
+  opened: boolean;
+}
+type Conn = Socket<ConnData>;
 
 /** Default connection hook: nothing to do on accept. */
 const ignore = () => {
@@ -69,26 +75,32 @@ function goesDown() {
 /**
  * A scripted server: `onFrame` gets every request frame with the ordinal
  * of the connection it came on (0 for the first), so a test can behave
- * differently before and after a reconnect and count accepts.
+ * differently before and after a reconnect and count accepts. The ping a
+ * client opens connection 0 with is answered here.
  */
 function fakeServer(
   onFrame: (s: Conn, n: number, f: Frame) => void,
   onOpen: (s: Conn, n: number) => void = ignore,
 ) {
   let accepts = 0;
-  const l = Bun.listen<{ n: number; reader: FrameReader }>({
+  const l = Bun.listen<ConnData>({
     hostname: "127.0.0.1",
     port: 0,
     socket: {
       open(s) {
-        s.data = { n: accepts++, reader: new FrameReader() };
+        const n = accepts++;
+        s.data = { n, reader: new FrameReader(), opened: n > 0 };
         onOpen(s, s.data.n);
       },
       data(s, chunk) {
         const r = s.data.reader;
         r.push(chunk);
-        for (let f = r.next(); f !== null; f = r.next())
-          onFrame(s, s.data.n, f);
+        for (let f = r.next(); f !== null; f = r.next()) {
+          const opening = !s.data.opened && f.tag === Op.Ping;
+          if (opening) s.write(ok);
+          else onFrame(s, s.data.n, f);
+          s.data.opened ||= f.tag !== Op.Auth;
+        }
       },
     },
   });
@@ -119,7 +131,7 @@ describe("tcp transport e2e", () => {
   });
 
   test("a miss is leased to one caller; a delete voids the refill", async () => {
-    const c = await Client.connect(
+    const c = await over(
       tcp({ host: "127.0.0.1", port: server.port, token: "any" }),
     );
     const won = await c.get<number>("lease:k", { lease: 10_000 });
@@ -145,7 +157,7 @@ describe("tcp transport e2e", () => {
   });
 
   test("add stores only into a missing key; of racing adds one wins", async () => {
-    const c = await Client.connect(
+    const c = await over(
       tcp({ host: "127.0.0.1", port: server.port, token: "any" }),
     );
     expect(await c.add("add:lock", "a", { ttl: 60_000 })).toBe(true);
@@ -174,7 +186,7 @@ describe("tcp transport e2e", () => {
   });
 
   test("expire, persist and ttl change and read a TTL, keeping the value", async () => {
-    const c = await Client.connect(
+    const c = await over(
       tcp({ host: "127.0.0.1", port: server.port, token: "any" }),
     );
     expect(await c.expire("ttl:k", 60_000)).toBe(false);
@@ -214,7 +226,7 @@ describe("tcp transport e2e", () => {
   });
 
   test("single key in, single value out", async () => {
-    const c = await Client.connect(
+    const c = await over(
       tcp({ host: "127.0.0.1", port: server.port, token: "any" }),
     );
     expect(await c.get("a")).toBeNull();
@@ -236,7 +248,7 @@ describe("tcp transport e2e", () => {
   });
 
   test("a batch answers every op in order", async () => {
-    const c = await Client.connect(
+    const c = await over(
       tcp({ host: "127.0.0.1", port: server.port, token: "any" }),
     );
     const [, , a, b, missing] = await c.batch([
@@ -282,7 +294,7 @@ describe("tcp transport e2e", () => {
   });
 
   test("a ttl expires the entry, alone and in a batch", async () => {
-    const c = await Client.connect(
+    const c = await over(
       tcp({ host: "127.0.0.1", port: server.port, token: "any" }),
     );
     await c.set("ttl:short", 1, { ttl: 150 });
@@ -315,7 +327,7 @@ describe("tcp transport e2e", () => {
   });
 
   test("early refresh misses some reads near the deadline, alone and in a batch", async () => {
-    const c = await Client.connect(
+    const c = await over(
       tcp({ host: "127.0.0.1", port: server.port, token: "any" }),
     );
     const hour = 3_600_000;
@@ -348,7 +360,7 @@ describe("tcp transport e2e", () => {
   });
 
   test("a batch built at runtime, of any length", async () => {
-    const c = await Client.connect(
+    const c = await over(
       tcp({ host: "127.0.0.1", port: server.port, token: "any" }),
     );
     const keys = Array.from({ length: 20 }, (_, i) => `arr-${i}`);
@@ -373,7 +385,7 @@ describe("tcp transport e2e", () => {
     // bigger than the whole capacity fits no shard either way.
     const small = await startServer({ OXICACHE_CAPACITY: "4M" });
     try {
-      const c = await Client.connect(
+      const c = await over(
         tcp({ host: "127.0.0.1", port: small.port, token: "any" }),
       );
       const huge = new Uint8Array(8 << 20);
@@ -397,7 +409,7 @@ describe("tcp transport e2e", () => {
   });
 
   test("objects of any shape round-trip", async () => {
-    const c = await Client.connect(
+    const c = await over(
       tcp({ host: "127.0.0.1", port: server.port, token: "any" }),
     );
     const u: User = {
@@ -419,7 +431,7 @@ describe("tcp transport e2e", () => {
   });
 
   test("every primitive kind", async () => {
-    const c = await Client.connect(
+    const c = await over(
       tcp({ host: "127.0.0.1", port: server.port, token: "any" }),
     );
     await c.batch([
@@ -460,7 +472,7 @@ describe("tcp transport e2e", () => {
   });
 
   test("binary keys and unicode string keys", async () => {
-    const c = await Client.connect(
+    const c = await over(
       tcp({ host: "127.0.0.1", port: server.port, token: "any" }),
     );
     const key = new Uint8Array([0, 255, 1, 2]);
@@ -476,7 +488,7 @@ describe("tcp transport e2e", () => {
   });
 
   test("large values", async () => {
-    const c = await Client.connect(
+    const c = await over(
       tcp({ host: "127.0.0.1", port: server.port, token: "any" }),
     );
     const big = new Uint8Array(4 << 20).fill(7);
@@ -492,7 +504,7 @@ describe("tcp transport e2e", () => {
   });
 
   test("pipelined concurrent calls share one connection", async () => {
-    const c = await Client.connect(
+    const c = await over(
       tcp({ host: "127.0.0.1", port: server.port, token: "any" }),
     );
     await Promise.all(
@@ -524,7 +536,7 @@ describe("tcp transport e2e", () => {
       port: server.port,
       token: "any",
     });
-    const c = await Client.connect(transport);
+    const c = await over(transport);
     await c.ping();
     await transport.ping();
     await c.set("p", 1);
@@ -535,7 +547,7 @@ describe("tcp transport e2e", () => {
   });
 
   test("closed connection rejects in-flight and later calls", async () => {
-    const c = await Client.connect(
+    const c = await over(
       tcp({ host: "127.0.0.1", port: server.port, token: "any" }),
     );
     const inflight = c.get("x");
@@ -543,7 +555,7 @@ describe("tcp transport e2e", () => {
     await expect(inflight).rejects.toBeInstanceOf(ClosedError);
     await expect(c.get("x")).rejects.toBeInstanceOf(ClosedError);
     await expect(
-      Client.connect(tcp({ host: "127.0.0.1", port: 1, token: "any" })),
+      over(tcp({ host: "127.0.0.1", port: 1, token: "any" })),
     ).rejects.toBeDefined();
   });
 });
@@ -565,7 +577,7 @@ describe("token auth", () => {
   });
 
   test("wrong token", async () => {
-    const err = await Client.connect(
+    const err = await over(
       tcp({ host: "127.0.0.1", port: server.port, token: "s3cre" }),
     ).catch((e) => e);
     expect(err).toBeInstanceOf(StatusError);
@@ -573,7 +585,7 @@ describe("token auth", () => {
   });
 
   test("right token works", async () => {
-    const c = await Client.connect(
+    const c = await over(
       tcp({ host: "127.0.0.1", port: server.port, token: "s3cret" }),
     );
     await c.set("a", 1);
@@ -591,13 +603,12 @@ describe("desync is permanent", () => {
       else s.write(new Uint8Array([...ok, ...ok]));
     });
     try {
-      const c = await Client.connect(
-        tcp({ host: "127.0.0.1", port: fake.port, token: "any" }),
-      );
+      const t = await tcp({ host: "127.0.0.1", port: fake.port, token: "any" });
+      const c = await over(t);
       await c.set("a", 1);
       const err = await c.get("a").catch((e) => e);
       expect(err).toBeInstanceOf(ClosedError);
-      expect(c.isOpen).toBe(false);
+      expect(t.isOpen).toBe(false);
       // A server that does not speak the protocol is not reconnected to.
       await expect(c.get("a")).rejects.toBeInstanceOf(ClosedError);
       expect(fake.accepts).toBe(1);
@@ -611,9 +622,8 @@ describe("desync is permanent", () => {
       s.write(f.tag === Op.Auth ? ok : frame(9));
     });
     try {
-      const c = await Client.connect(
-        tcp({ host: "127.0.0.1", port: fake.port, token: "any" }),
-      );
+      const t = await tcp({ host: "127.0.0.1", port: fake.port, token: "any" });
+      const c = await over(t);
       const err = await c.get("a").catch((e) => e);
       expect(err).toBeInstanceOf(DecodeError);
       expect((err as Error).message).toBe("invalid status byte 9");
@@ -621,7 +631,7 @@ describe("desync is permanent", () => {
       expect(later).toBeInstanceOf(ClosedError);
       expect((later as Error).cause).toBe(err);
       expect(fake.accepts).toBe(1);
-      expect(c.isOpen).toBe(false);
+      expect(t.isOpen).toBe(false);
     } finally {
       fake.stop();
     }
@@ -632,14 +642,14 @@ describe("reconnect", () => {
   test("a server restart is repaired by the next call", async () => {
     let server = await startServer();
     const t = await tcp({ host: "127.0.0.1", port: server.port, token: "any" });
-    const c = await Client.connect(t);
+    const c = await over(t);
     await c.set("k", 1);
     await server.stop();
     // Down: the call fails with the connection error, not a status.
     const err = await c.get("k").catch((e) => e);
     expect(err).toBeInstanceOf(Error);
     expect(err).not.toBeInstanceOf(StatusError);
-    expect(c.isOpen).toBe(false);
+    expect(t.isOpen).toBe(false);
     server = await startServer({}, server.port);
     try {
       // Back: the next call reconnects (the cache is new, so the key is gone).
@@ -647,7 +657,7 @@ describe("reconnect", () => {
       await c.set("k", 2);
       expect(await c.get<number>("k")).toBe(2);
       expect(t.reconnects).toBe(1);
-      expect(c.isOpen).toBe(true);
+      expect(t.isOpen).toBe(true);
       c.close();
     } finally {
       await server.stop();
@@ -663,7 +673,7 @@ describe("reconnect", () => {
     });
     try {
       const t = await tcp({ host: "127.0.0.1", port: fake.port, token: "any" });
-      const c = await Client.connect(t);
+      const c = await over(t);
       // Two calls lost together share the one reconnect.
       expect(await Promise.all([c.get("a"), c.get("b")])).toEqual([1, 1]);
       expect(fake.accepts).toBe(2);
@@ -683,7 +693,7 @@ describe("reconnect", () => {
     });
     try {
       const t = await tcp({ host: "127.0.0.1", port: fake.port, token: "any" });
-      const c = await Client.connect(t);
+      const c = await over(t);
       // A repeated DEL would answer "not found" for the key it removed.
       await expect(c.del("a")).rejects.toBeInstanceOf(ClosedError);
       expect(fake.accepts).toBe(1);
@@ -704,11 +714,11 @@ describe("reconnect", () => {
     });
     try {
       const t = await tcp({ host: "127.0.0.1", port: fake.port, token: "any" });
-      const c = await Client.connect(t);
+      const c = await over(t);
       await expect(c.get("a")).rejects.toBeInstanceOf(ClosedError);
       expect(fake.accepts).toBe(2);
       expect(t.reconnects).toBe(1);
-      expect(c.isOpen).toBe(false);
+      expect(t.isOpen).toBe(false);
     } finally {
       fake.stop();
     }
@@ -726,16 +736,15 @@ describe("reconnect", () => {
       }
     });
     try {
-      const c = await Client.connect(
-        tcp({ host: "127.0.0.1", port: fake.port, token: "any" }),
-      );
+      const t = await tcp({ host: "127.0.0.1", port: fake.port, token: "any" });
+      const c = await over(t);
       const err = await c.get("a").catch((e) => e);
       expect(err).toBeInstanceOf(StatusError);
       expect((err as StatusError).status).toBe(Status.Unauthorized);
       // The second call does not even try: the answer would be the same.
       await expect(c.get("a")).rejects.toBe(err);
       expect(fake.accepts).toBe(2);
-      expect(c.isOpen).toBe(false);
+      expect(t.isOpen).toBe(false);
     } finally {
       fake.stop();
     }
@@ -751,7 +760,7 @@ describe("reconnect", () => {
     });
     try {
       const t = await tcp({ host: "127.0.0.1", port: fake.port, token: "any" });
-      const c = await Client.connect(t);
+      const c = await over(t);
       const err = await c.get("a").catch((e) => e);
       expect(err).toBeInstanceOf(StatusError);
       expect((err as StatusError).status).toBe(Status.BadRequest);
@@ -776,16 +785,15 @@ describe("reconnect", () => {
       }
     });
     try {
-      const c = await Client.connect(
-        tcp({ host: "127.0.0.1", port: fake.port, token: "any" }),
-      );
+      const t = await tcp({ host: "127.0.0.1", port: fake.port, token: "any" });
+      const c = await over(t);
       const inflight = c.get("a");
-      await until(() => !c.isOpen);
+      await until(() => !t.isOpen);
       c.close();
       await expect(inflight).rejects.toBeInstanceOf(ClosedError);
       await Bun.sleep(150);
       expect(fake.accepts).toBe(2);
-      expect(c.isOpen).toBe(false);
+      expect(t.isOpen).toBe(false);
       await expect(c.get("a")).rejects.toBeInstanceOf(ClosedError);
       expect(fake.accepts).toBe(2);
     } finally {
@@ -804,7 +812,7 @@ describe("reconnect", () => {
       }
     });
     try {
-      const c = await Client.connect(
+      const c = await over(
         tcp({ host: "127.0.0.1", port: fake.port, token: "any" }),
       );
       const inflight = c.get("a").finally(() => closed++);
@@ -831,7 +839,7 @@ describe("reconnect", () => {
     });
     try {
       const t = await tcp({ host: "127.0.0.1", port: fake.port, token: "any" });
-      const c = await Client.connect(t);
+      const c = await over(t);
       const inflight = c.get("a");
       await until(() => fake.accepts === 2);
       // White-box: the socket the reconnect is opening.
@@ -849,9 +857,8 @@ describe("reconnect", () => {
 
   test("failed reconnects back off", async () => {
     const fake = fakeServer((s) => s.write(ok));
-    const c = await Client.connect(
-      tcp({ host: "127.0.0.1", port: fake.port, token: "any" }),
-    );
+    const t = await tcp({ host: "127.0.0.1", port: fake.port, token: "any" });
+    const c = await over(t);
     fake.stop(); // hangs up and stops listening
     // The first attempt is immediate and refused; each failure starts the
     // next backoff step (100 ms, then 200 ms). Each step's clock is anchored
@@ -865,12 +872,12 @@ describe("reconnect", () => {
       expect(Date.now() - before).toBeGreaterThanOrEqual(wait);
       before = next;
     }
-    expect(c.isOpen).toBe(false);
+    expect(t.isOpen).toBe(false);
   });
 
   test("close during the backoff wait is final, at once", async () => {
     const fake = fakeServer((s) => s.write(ok));
-    const c = await Client.connect(
+    const c = await over(
       tcp({ host: "127.0.0.1", port: fake.port, token: "any" }),
     );
     fake.stop();
@@ -890,7 +897,7 @@ describe("reconnect", () => {
   test("concurrent callers share one failed attempt", async () => {
     const fake = goesDown();
     try {
-      const c = await Client.connect(
+      const c = await over(
         tcp({ host: "127.0.0.1", port: fake.port, token: "any" }),
       );
       // The in-flight call's retry is the first attempt (accept 1).
@@ -916,7 +923,7 @@ describe("reconnect", () => {
   test("a call arriving during the backoff joins the attempt", async () => {
     const fake = goesDown();
     try {
-      const c = await Client.connect(
+      const c = await over(
         tcp({ host: "127.0.0.1", port: fake.port, token: "any" }),
       );
       await expect(c.ping()).rejects.toBeInstanceOf(ClosedError);
@@ -943,7 +950,7 @@ describe("setbacks", () => {
     const fake = goesDown();
     try {
       const t = await tcp({ host: "127.0.0.1", port: fake.port, token: "any" });
-      const c = await Client.connect(t);
+      const c = await over(t);
       expect(t.setbacks).toBe(0);
       // Three writes lost with one connection, none of them repeated.
       const lost = await Promise.allSettled([
@@ -982,21 +989,20 @@ describe("setbacks", () => {
     });
     try {
       const name = `127.0.0.1:${fake.port}`;
-      const t = await cluster({
+      const c = await cluster({
         servers: [{ name, addr: name }],
         open: (host, port) => tcp({ host, port, token: "any" }),
       });
-      const c = await Client.connect(t);
       // Five writes fail with one blip: below the default two failures.
       const lost = await Promise.allSettled(
         Array.from({ length: 5 }, (_, i) => c.del(`k${i}`)),
       );
       expect(lost.every((r) => r.status === "rejected")).toBe(true);
-      expect(t.live()).toEqual([name]);
+      expect(c.live()).toEqual([name]);
       // The server was fine all along: the next call reconnects to it.
       await c.set("k", 1);
       expect(fake.accepts).toBe(2);
-      expect(t.live()).toEqual([name]);
+      expect(c.live()).toEqual([name]);
       c.close();
     } finally {
       fake.stop();
@@ -1014,7 +1020,7 @@ describe("a dead transport in a cluster", () => {
     });
     try {
       const transports: Awaited<ReturnType<typeof tcp>>[] = [];
-      const t = await cluster({
+      const c = await cluster({
         servers: [{ name: "a", addr: `127.0.0.1:${fake.port}` }],
         open: async (host, port) => {
           const made = await tcp({ host, port, token: "any" });
@@ -1022,7 +1028,6 @@ describe("a dead transport in a cluster", () => {
           return made;
         },
       });
-      const c = await Client.connect(t);
       await c.set("a", 1);
       await until(() => must(transports[0]).isDead);
       expect(await c.get<number>("a")).toBe(1);
@@ -1086,16 +1091,16 @@ describe("keepalive", () => {
         port: server.port,
         token: "any",
       });
-      const quiet = await Client.connect(quietT);
-      const silent = await Client.connect(silentT);
+      const quiet = await over(quietT);
+      const silent = await over(silentT);
       await quiet.set("k", 1);
       await silent.set("k", 1);
       await Bun.sleep(1500);
       expect(await quiet.get<number>("k")).toBe(1);
-      expect(silent.isOpen).toBe(false);
+      expect(silentT.isOpen).toBe(false);
       // ... and the next call on it reconnects without being told.
       expect(await silent.get<number>("k")).toBe(1);
-      expect(silent.isOpen).toBe(true);
+      expect(silentT.isOpen).toBe(true);
       expect(quietT.reconnects).toBe(0);
       expect(silentT.reconnects).toBe(1);
       quiet.close();
@@ -1128,7 +1133,7 @@ describe("keepalive", () => {
       },
     });
     try {
-      const c = await Client.connect(
+      const c = await over(
         tcp({
           host: "127.0.0.1",
           port: fake.port,
@@ -1169,11 +1174,11 @@ describe("keepalive", () => {
         token: "any",
         keepaliveMs: 20,
       });
-      const c = await Client.connect(t);
+      const c = await over(t);
       await Bun.sleep(150);
       // The failed ping is swallowed and does not reconnect by itself; the
       // next call does.
-      expect(c.isOpen).toBe(false);
+      expect(t.isOpen).toBe(false);
       expect(fake.accepts).toBe(1);
       expect(await c.get<number>("a")).toBe(1);
       expect(t.reconnects).toBe(1);
@@ -1200,7 +1205,7 @@ describe("tcp transport over tls", () => {
       token: "any",
       tls: { ca: CA_PEM },
     });
-    const c = await Client.connect(t);
+    const c = await over(t);
     await c.set("t", "secure");
     expect(await c.get<string>("t")).toBe("secure");
     const port = server.port;
@@ -1269,7 +1274,7 @@ describe("tcp transport over tls", () => {
         tls: { ca: CA_PEM },
         connectTimeoutMs: 100,
       });
-      const c = await Client.connect(t);
+      const c = await over(t);
       await c.set("k", 1);
       must(relayed[0]).destroy();
       await until(() => !t.isOpen);

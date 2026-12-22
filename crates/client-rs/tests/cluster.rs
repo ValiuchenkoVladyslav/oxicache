@@ -6,9 +6,9 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
 use std::time::Duration;
 
-use oxicache_client::{Batch, Client, Cluster, Error, Expiry, Failover, ServerName, Tls};
+use oxicache_client::{Batch, Builder, Cluster, Error, Expiry, Failover, ServerName, Tcp, Tls};
 use oxicache_server::{Cache, Options, Running, Server};
-use oxicache_wire::{KEEPALIVE, Status};
+use oxicache_wire::Status;
 
 /// A running server; dropping it stops accepting and closes every
 /// connection it serves. The cache is small, so an oversized value is
@@ -69,9 +69,26 @@ async fn cluster(addrs: &[SocketAddr], retry: Duration) -> Cluster {
         failures: NonZeroU32::new(1).unwrap(),
         retry,
     };
-    Cluster::connect_with(named(addrs), None, "t", Some(failover), KEEPALIVE)
+    alike()
+        .failover(failover)
+        .connect(named(addrs))
         .await
         .unwrap()
+}
+
+/// The builder of servers that all take the token `t`.
+fn alike() -> Builder {
+    Cluster::builder(|_, _, _| Tcp::new("t"))
+}
+
+/// The same, over TLS.
+fn secure(tls: Tls) -> Builder {
+    Cluster::builder(move |_, _, _| Tcp::new("t").tls(tls.clone()))
+}
+
+/// A cluster of only the server at `addr`, to look at what that one holds.
+async fn direct(addr: SocketAddr) -> Cluster {
+    Cluster::connect([("a", addr)], "t").await.unwrap()
 }
 
 /// [`Cluster::node_for`] and [`Cluster::live`] answer names, which are
@@ -109,14 +126,14 @@ async fn every_key_lives_on_exactly_one_server() {
     }
     // Ask every server for every key directly: the one the ring names has
     // it, the others never heard of it.
-    let mut direct = Vec::new();
+    let mut each = Vec::new();
     for s in &servers {
-        direct.push((s.addr(), Client::connect(s.addr(), "t").await.unwrap()));
+        each.push((s.addr(), direct(s.addr()).await));
     }
     let mut held = vec![0; servers.len()];
     for k in &keys {
         let owner = c.owner(k);
-        for (i, (addr, client)) in direct.iter().enumerate() {
+        for (i, (addr, client)) in each.iter().enumerate() {
             let got = client.get::<u32>(k).await.unwrap();
             if *addr == owner {
                 assert_eq!(got, Some(k.len() as u32), "{k} missing from its server");
@@ -253,9 +270,7 @@ async fn a_refused_call_is_not_a_failed_server() {
 #[tokio::test]
 async fn without_a_policy_a_key_never_leaves_its_server() {
     let (mut servers, addrs) = servers(3);
-    let c = Cluster::connect_with(named(&addrs), None, "t", None, KEEPALIVE)
-        .await
-        .unwrap();
+    let c = alike().failover(None).connect(named(&addrs)).await.unwrap();
     let dying = servers.remove(0);
     let key = key_on(&c, dying.addr());
     let gone = dying.stop().await;
@@ -520,7 +535,7 @@ async fn the_servers_a_failed_batch_did_reach_keep_their_share() {
     c.batch(b).await.unwrap_err();
     // The server that was up wrote its share of the batch: a failure
     // somewhere else does not cut its request short.
-    let live = Client::connect(addrs[1], "t").await.unwrap();
+    let live = direct(addrs[1]).await;
     for (i, k) in mine {
         assert_eq!(live.get::<u32>(&k).await.unwrap(), Some(i as u32), "{k}");
     }
@@ -551,7 +566,8 @@ async fn tls_spreads_keys_over_the_servers_too() {
         .map(|_| Served::bind_with("127.0.0.1:0".parse().unwrap(), tls_opts()))
         .collect();
     let addrs: Vec<SocketAddr> = servers.iter().map(Served::addr).collect();
-    let c = Cluster::connect_tls(named(&addrs), trusting("127.0.0.1"), "t")
+    let c = secure(trusting("127.0.0.1"))
+        .connect(named(&addrs))
         .await
         .unwrap();
     let keys: Vec<String> = (0..60).map(|i| format!("tls:{i}")).collect();
@@ -574,10 +590,47 @@ async fn tls_spreads_keys_over_the_servers_too() {
     }
     // The certificate is for 127.0.0.1; another name is refused, and one
     // refused server is no cluster.
-    let err = Cluster::connect_tls(named(&addrs), trusting("example.com"), "t")
+    let err = secure(trusting("example.com"))
+        .connect(named(&addrs))
         .await
         .unwrap_err();
     assert!(matches!(err, Error::Io(_)), "{err}");
+}
+
+/// Every server is connected to its own way: here one over TLS, by a host
+/// name its certificate is checked against, and one plain with a token of
+/// its own.
+#[tokio::test]
+async fn servers_differ_in_tls_and_token() {
+    let cache = || {
+        let size = NonZeroUsize::new(1 << 20).unwrap();
+        Arc::new(Cache::new(size, NonZeroUsize::MIN))
+    };
+    let any = "127.0.0.1:0".parse().unwrap();
+    let tls = Server::bind(any, cache(), tls_opts()).unwrap().start();
+    let plain = Options::new(b"other".to_vec());
+    let plain = Server::bind(any, cache(), plain).unwrap().start();
+    let servers = [
+        ("tls", format!("localhost:{}", tls.local_addr().port())),
+        ("plain", plain.local_addr().to_string()),
+    ];
+    let ca = Tls::trusting(std::path::Path::new(CA_PEM)).unwrap();
+    let c = Cluster::builder(move |_, _, name| match name {
+        "tls" => Tcp::new("t").tls(ca.clone()),
+        _ => Tcp::new("other"),
+    })
+    .connect(servers)
+    .await
+    .unwrap();
+    assert_eq!(c.live(), ["tls", "plain"]);
+    let keys: Vec<String> = (0..60).map(|i| format!("mixed:{i}")).collect();
+    for name in ["tls", "plain"] {
+        assert!(keys.iter().any(|k| c.node_for(k) == name), "{name}");
+    }
+    for (i, k) in keys.iter().enumerate() {
+        c.set(k, i as u32).await.unwrap();
+        assert_eq!(c.get::<u32>(k).await.unwrap(), Some(i as u32), "{k}");
+    }
 }
 
 const SERVER_PEM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/tls/server.pem");
@@ -590,11 +643,9 @@ fn tls_opts() -> Options {
 }
 
 fn trusting(name: &str) -> Tls {
-    Tls::trusting(
-        std::path::Path::new(CA_PEM),
-        ServerName::try_from(name.to_string()).unwrap(),
-    )
-    .unwrap()
+    Tls::trusting(std::path::Path::new(CA_PEM))
+        .unwrap()
+        .server_name(ServerName::try_from(name.to_string()).unwrap())
 }
 
 /// A server that authenticates, answers a PING, and then answers every
@@ -661,7 +712,7 @@ async fn set_ex_goes_to_the_key_owner() {
     c.batch(b).await.unwrap();
     c.set("single", 1u8).ex(ttl).await.unwrap();
     for (i, k) in keys.iter().enumerate() {
-        let owner = Client::connect(c.owner(k), "t").await.unwrap();
+        let owner = direct(c.owner(k)).await;
         assert_eq!(owner.get::<u32>(k).await.unwrap(), Some(i as u32), "{k}");
     }
     assert_eq!(c.get::<u8>("single").await.unwrap(), Some(1));
@@ -685,7 +736,7 @@ async fn set_ex_early_goes_to_the_key_owner() {
     c.batch(b).await.unwrap();
     c.set("single", 1u8).ex(ttl).early(early).await.unwrap();
     for (i, k) in keys.iter().enumerate() {
-        let owner = Client::connect(c.owner(k), "t").await.unwrap();
+        let owner = direct(c.owner(k)).await;
         assert_eq!(owner.get::<u32>(k).await.unwrap(), Some(i as u32), "{k}");
     }
     assert_eq!(c.get::<u8>("single").await.unwrap(), Some(1));
@@ -797,8 +848,7 @@ async fn one_lost_connection_is_one_failure() {
 #[tokio::test]
 #[should_panic(expected = "a zero keepalive would ping non-stop")]
 async fn a_cluster_refuses_a_zero_keepalive() {
-    let real = serve();
-    let _ = Cluster::connect_with([("a", real.addr())], None, "t", None, Duration::ZERO).await;
+    let _ = Tcp::new("t").keepalive(Duration::ZERO);
 }
 
 #[tokio::test]
@@ -843,7 +893,7 @@ async fn a_server_at_a_host_name_is_looked_up() {
         .unwrap();
     c.set(&key, 7u8).await.unwrap();
     assert_eq!(c.get::<u8>(&key).await.unwrap(), Some(7));
-    let direct = Client::connect(addrs[0], "t").await.unwrap();
+    let direct = direct(addrs[0]).await;
     assert_eq!(direct.get::<u8>(&key).await.unwrap(), Some(7));
 }
 
@@ -862,7 +912,7 @@ async fn add_goes_to_the_key_owner() {
     let out = c.batch(b).await.unwrap();
     assert!(slots.iter().all(|s| out.get(*s).unwrap()));
     for (i, k) in keys.iter().enumerate() {
-        let owner = Client::connect(c.owner(k), "t").await.unwrap();
+        let owner = direct(c.owner(k)).await;
         assert_eq!(owner.get::<u32>(k).await.unwrap(), Some(i as u32), "{k}");
         assert!(!c.set(k, 0u32).if_absent().await.unwrap(), "{k}");
     }
@@ -891,7 +941,7 @@ async fn ttl_ops_go_to_the_key_owner() {
     let out = c.batch(b).await.unwrap();
     assert!(slots.iter().all(|s| out.get(*s).unwrap()));
     for k in &keys {
-        let owner = Client::connect(c.owner(k), "t").await.unwrap();
+        let owner = direct(c.owner(k)).await;
         assert!(
             matches!(owner.ttl(k).await.unwrap(), Some(Expiry::In(_))),
             "{k}"

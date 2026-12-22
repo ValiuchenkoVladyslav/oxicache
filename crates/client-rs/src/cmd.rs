@@ -1,7 +1,6 @@
-//! The requests [`Client::get`](crate::Client::get) and
-//! [`Client::set`](crate::Client::set) (and their [`Cluster`] twins) hand
-//! back: builders that send nothing until awaited, each option a method
-//! that may be chained or left out.
+//! The requests [`Cluster::get`] and [`Cluster::set`] hand back: builders
+//! that send nothing until awaited, each option a method that may be
+//! chained or left out.
 //!
 //! ```ignore
 //! c.set("k", &v).await?;                                   // no expiry
@@ -20,7 +19,7 @@
 //!
 //! ```no_run
 //! # use std::time::Duration;
-//! # async fn f(c: oxicache_client::Client, token: oxicache_client::LeaseToken) -> oxicache_client::Result<()> {
+//! # async fn f(c: oxicache_client::Cluster, token: oxicache_client::LeaseToken) -> oxicache_client::Result<()> {
 //! let s = Duration::from_secs(1);
 //! c.set("k", 1).await?;
 //! c.set("k", 1).ex(s).await?;
@@ -34,26 +33,26 @@
 //! ```
 //!
 //! ```compile_fail
-//! # async fn f(c: oxicache_client::Client) {
+//! # async fn f(c: oxicache_client::Cluster) {
 //! c.get::<u8>("k").early(std::time::Duration::ZERO).await; // a get has no early refresh
 //! # }
 //! ```
 //!
 //! ```compile_fail
-//! # async fn f(c: oxicache_client::Client) {
+//! # async fn f(c: oxicache_client::Cluster) {
 //! c.set("k", 1).early(std::time::Duration::ZERO).await; // no window without a TTL
 //! # }
 //! ```
 //!
 //! ```compile_fail
-//! # async fn f(c: oxicache_client::Client) {
+//! # async fn f(c: oxicache_client::Cluster) {
 //! let s = std::time::Duration::ZERO;
 //! c.set("k", 1).ex(s).ex(s).await; // one TTL
 //! # }
 //! ```
 //!
 //! ```compile_fail
-//! # async fn f(c: oxicache_client::Client, token: oxicache_client::LeaseToken) {
+//! # async fn f(c: oxicache_client::Cluster, token: oxicache_client::LeaseToken) {
 //! c.set("k", 1).lease(token).if_absent().await; // a lease set or an add, not both
 //! # }
 //! ```
@@ -66,7 +65,7 @@
 //!
 //! TODO: once `impl_trait_in_assoc_type` is stable, make [`Pending`]
 //! `impl Future<Output = Result<T>> + Send + 'a` and drop the `Box::pin`s
-//! here and in `Cluster::send`; the boxes around `recover` in
+//! in `Cluster::send`; the boxes around `recover` in
 //! `Client::call` stay, since they keep the hot path's future small.
 
 use std::future::{Future, IntoFuture};
@@ -80,8 +79,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::{
-    Body, Client, Cluster, Lease, LeaseToken, Reply, Result, early_ms, encode_value, lease_ms,
-    ttl_ms,
+    Body, Cluster, Lease, LeaseToken, Reply, Result, early_ms, encode_value, lease_ms, ttl_ms,
 };
 
 /// The future an awaited request runs.
@@ -89,35 +87,6 @@ pub type Pending<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
 
 /// How an answer's status and body turn into what the request answers.
 pub(crate) type Decode<T> = fn(Status, Bytes) -> Result<T>;
-
-/// Where a request goes: one server, or the one of a cluster that owns
-/// its key.
-#[derive(Clone, Copy)]
-pub(crate) enum Via<'a> {
-    Client(&'a Client),
-    Cluster(&'a Cluster),
-}
-
-impl<'a> Via<'a> {
-    /// The longest encoded value to store uncompressed.
-    fn compress_above(self) -> usize {
-        match self {
-            Self::Client(c) => c.compress_above,
-            Self::Cluster(c) => c.compress_above,
-        }
-    }
-
-    /// Send one request; `key` picks the server in a cluster.
-    fn send<T: 'a>(self, key: &[u8], op: Op, body: Body, decode: Decode<T>) -> Pending<'a, T> {
-        match self {
-            Self::Client(c) => Box::pin(async move {
-                let (status, body) = c.call(op, body).await?;
-                decode(status, body)
-            }),
-            Self::Cluster(c) => c.send(key, op, body, decode),
-        }
-    }
-}
 
 /// A future that has already failed: a request refused before sending.
 fn failed<'a, T: 'a>(e: crate::Error) -> Pending<'a, T> {
@@ -157,16 +126,16 @@ pub struct IfAbsent;
 /// for a [`lease`](Self::lease) on a miss.
 #[must_use = "a get sends nothing until it is awaited"]
 pub struct Get<'a, V, L = Plain> {
-    via: Via<'a>,
+    cluster: &'a Cluster,
     key: Body,
     lease: L,
     _value: PhantomData<fn() -> V>,
 }
 
 impl<'a, V> Get<'a, V> {
-    pub(crate) fn new(via: Via<'a>, key: &[u8]) -> Self {
+    pub(crate) fn new(cluster: &'a Cluster, key: &[u8]) -> Self {
         Self {
-            via,
+            cluster,
             key: Body::copy(key),
             lease: Plain,
             _value: PhantomData,
@@ -187,7 +156,7 @@ impl<'a, V> Get<'a, V> {
     /// copy would find the first one's lease and wait it out.
     pub fn lease(self, lease: Duration) -> Get<'a, V, Leased> {
         Get {
-            via: self.via,
+            cluster: self.cluster,
             key: self.key,
             lease: Leased(lease_ms(lease)),
             _value: PhantomData,
@@ -201,7 +170,8 @@ impl<'a, V: DeserializeOwned + 'a> IntoFuture for Get<'a, V> {
 
     fn into_future(self) -> Self::IntoFuture {
         let key = self.key.clone();
-        self.via.send(&key, Op::Get, self.key, Option::<V>::reply)
+        self.cluster
+            .send(&key, Op::Get, self.key, Option::<V>::reply)
     }
 }
 
@@ -211,7 +181,7 @@ impl<'a, V: DeserializeOwned + 'a> IntoFuture for Get<'a, V, Leased> {
 
     fn into_future(self) -> Self::IntoFuture {
         let body = wire::encode_lease_get(&self.key, self.lease.0);
-        self.via
+        self.cluster
             .send(&self.key, Op::LeaseGet, body.into(), Lease::<V>::reply)
     }
 }
@@ -224,7 +194,7 @@ impl<'a, V: DeserializeOwned + 'a> IntoFuture for Get<'a, V, Leased> {
 /// any order, each at most once).
 #[must_use = "a set sends nothing until it is awaited"]
 pub struct Set<'a, K, V, E = Forever, L = Unleased> {
-    via: Via<'a>,
+    cluster: &'a Cluster,
     key: K,
     value: V,
     /// Milliseconds, zero for no expiry.
@@ -236,9 +206,9 @@ pub struct Set<'a, K, V, E = Forever, L = Unleased> {
 }
 
 impl<'a, K, V> Set<'a, K, V> {
-    pub(crate) fn new(via: Via<'a>, key: K, value: V) -> Self {
+    pub(crate) fn new(cluster: &'a Cluster, key: K, value: V) -> Self {
         Self {
-            via,
+            cluster,
             key,
             value,
             ttl: 0,
@@ -253,7 +223,7 @@ impl<'a, K, V, E, L> Set<'a, K, V, E, L> {
     /// The same set in another state.
     fn to<E2, L2>(self, lease: impl FnOnce(L) -> L2) -> Set<'a, K, V, E2, L2> {
         Set {
-            via: self.via,
+            cluster: self.cluster,
             key: self.key,
             value: self.value,
             ttl: self.ttl,
@@ -332,12 +302,12 @@ impl<'a, K: AsRef<[u8]>, V: Serialize, E> IntoFuture for Set<'a, K, V, E, IfAbse
     fn into_future(self) -> Self::IntoFuture {
         let key = self.key.as_ref();
         let (ttl, early) = (self.ttl, self.early);
-        let encoded = encode_value(self.value, self.via.compress_above(), |buf| {
+        let encoded = encode_value(self.value, self.cluster.compress_above(), |buf| {
             wire::put_set_xf_key(buf, key, ttl, early);
             Op::Add
         });
         match encoded {
-            Ok((op, body)) => self.via.send(key, op, body.into(), bool::reply),
+            Ok((op, body)) => self.cluster.send(key, op, body.into(), bool::reply),
             Err(e) => failed(e),
         }
     }
@@ -349,7 +319,7 @@ impl<'a, K: AsRef<[u8]>, V: Serialize, E> IntoFuture for Set<'a, K, V, E, Unleas
 
     fn into_future(self) -> Self::IntoFuture {
         store(
-            self.via,
+            self.cluster,
             self.key.as_ref(),
             self.value,
             self.ttl,
@@ -366,12 +336,12 @@ impl<'a, K: AsRef<[u8]>, V: Serialize, E> IntoFuture for Set<'a, K, V, E, LeaseT
     fn into_future(self) -> Self::IntoFuture {
         let key = self.key.as_ref();
         let (ttl, early, token) = (self.ttl, self.early, self.lease.get());
-        let encoded = encode_value(self.value, self.via.compress_above(), |buf| {
+        let encoded = encode_value(self.value, self.cluster.compress_above(), |buf| {
             wire::put_lease_set_key(buf, key, token, ttl, early);
             Op::LeaseSet
         });
         match encoded {
-            Ok((op, body)) => self.via.send(key, op, body.into(), bool::reply),
+            Ok((op, body)) => self.cluster.send(key, op, body.into(), bool::reply),
             Err(e) => failed(e),
         }
     }
@@ -382,14 +352,14 @@ impl<'a, K: AsRef<[u8]>, V: Serialize, E> IntoFuture for Set<'a, K, V, E, LeaseT
 /// value is serialised into a buffer the thread reuses, then the body is
 /// one copy of exactly its size.
 fn store<'a, V: Serialize>(
-    via: Via<'a>,
+    cluster: &'a Cluster,
     key: &[u8],
     value: V,
     ttl: u64,
     early: u32,
     token: Option<LeaseToken>,
 ) -> Pending<'a, ()> {
-    let encoded = encode_value(value, via.compress_above(), |buf| {
+    let encoded = encode_value(value, cluster.compress_above(), |buf| {
         match (token, ttl, early) {
             (Some(token), ..) => {
                 wire::put_lease_set_key(buf, key, token.get(), ttl, early);
@@ -411,7 +381,7 @@ fn store<'a, V: Serialize>(
     });
     match encoded {
         // A set's answer is that it was written, whatever its status.
-        Ok((op, body)) => via.send(key, op, body.into(), |_, _| Ok(())),
+        Ok((op, body)) => cluster.send(key, op, body.into(), |_, _| Ok(())),
         Err(e) => failed(e),
     }
 }

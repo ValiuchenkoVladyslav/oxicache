@@ -19,10 +19,12 @@ use tokio::sync::Notify;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-use crate::cmd::{Decode, Pending, Via};
+use crate::cmd::{Decode, Pending};
 use crate::dns::{Answer, Dns, Members};
 use crate::ring::Ring;
-use crate::{Addr, Batch, Body, Client, Error, Expiry, Get, Outcome, Result, Set, Tls, lz4};
+use crate::{
+    Addr, Batch, Body, Client, Error, Expiry, Get, Outcome, Reply, Result, Set, Tcp, lz4, ttl_ms,
+};
 
 /// What a cluster does with a server it cannot reach, as memcached
 /// clients that eject hosts do: after `failures` connection failures in a
@@ -45,7 +47,7 @@ use crate::{Addr, Batch, Body, Client, Error, Expiry, Get, Outcome, Result, Set,
 /// Dropping a server moves its keys, and moves them back when it returns,
 /// so a value written while it was out is not the one a later read finds:
 /// an entry can go stale across an outage, the same trade memcached makes.
-/// [`Cluster::connect_with`] takes `None` for clusters that would rather
+/// [`Builder::failover`] takes `None` for clusters that would rather
 /// see the error than the stale value.
 #[derive(Clone, Copy, Debug)]
 pub struct Failover {
@@ -214,38 +216,20 @@ fn unreachable(e: &Error) -> bool {
     )
 }
 
-/// How to connect to a server, the same for every one of a cluster.
-struct Dial {
-    tls: Option<Tls>,
-    token: Bytes,
-    keepalive: Duration,
-}
+/// What a [`Cluster::builder`] is given: how to connect to the server at a
+/// host and port, of this name.
+type Open = dyn Fn(&str, u16, &str) -> Tcp + Send + Sync;
 
-impl Dial {
-    fn new(tls: Option<Tls>, token: impl AsRef<[u8]>, keepalive: Duration) -> Self {
-        assert!(!keepalive.is_zero(), "a zero keepalive would ping non-stop");
-        Self {
-            tls,
-            token: Bytes::copy_from_slice(token.as_ref()),
-            keepalive,
-        }
-    }
-
-    /// The server `name` at `addr`, not connected yet.
-    fn node(&self, name: &str, addr: &Addr) -> Arc<Node> {
-        Arc::new(Node {
-            name: name.into(),
-            addr: addr.clone(),
-            client: Client::lazy(
-                addr.clone(),
-                self.tls.clone(),
-                self.token.clone(),
-                self.keepalive,
-            ),
-            counted: AtomicU64::new(0),
-            health: AtomicU64::new(HEALTHY),
-        })
-    }
+/// The server `name` at `addr`, not connected yet.
+fn node(open: &Open, name: &str, addr: &Addr) -> Arc<Node> {
+    let (host, port) = addr.host_port();
+    Arc::new(Node {
+        name: name.into(),
+        addr: addr.clone(),
+        client: Client::new(addr.clone(), open(&host, port, name)),
+        counted: AtomicU64::new(0),
+        health: AtomicU64::new(HEALTHY),
+    })
 }
 
 /// A set of servers and the ring over them. Never changed, only replaced as
@@ -281,6 +265,8 @@ struct Inner {
     /// Replaced when discovery finds other servers; see [`View`].
     view: RwLock<Arc<View>>,
     failover: Option<Failover>,
+    /// The longest encoded value stored as it is; [`lz4::OFF`] for any.
+    compress_above: usize,
     /// What `down_until` counts milliseconds from.
     epoch: Instant,
     /// Told when a server is dropped, and when the cluster is: what
@@ -354,7 +340,13 @@ const JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// Look `dns` up again `refresh` after the last scheduled lookup, and
 /// sooner when a server is dropped, and keep the ring at what [`Members`]
 /// makes of the answers after `first`. Ends once the cluster is gone.
-async fn watch(inner: Weak<Inner>, wake: Arc<Notify>, mut dns: Dns, dial: Dial, first: Answer) {
+async fn watch(
+    inner: Weak<Inner>,
+    wake: Arc<Notify>,
+    mut dns: Dns,
+    open: Box<Open>,
+    first: Answer,
+) {
     let mut members = Members::new(&first.servers, dns.remove_after);
     let mut refresh = first.refresh;
     let mut last = Instant::now();
@@ -410,7 +402,7 @@ async fn watch(inner: Weak<Inner>, wake: Arc<Notify>, mut dns: Dns, dial: Dial, 
         }
         let mut pings = JoinSet::new();
         for (name, at) in &change.joined {
-            let node = dial.node(name, at);
+            let node = node(&*open, name, at);
             pings.spawn(async move {
                 let ping = tokio::time::timeout(JOIN_TIMEOUT, node.client.ping()).await;
                 let up = matches!(ping, Ok(Ok(())));
@@ -432,9 +424,8 @@ async fn watch(inner: Weak<Inner>, wake: Arc<Notify>, mut dns: Dns, dial: Dial, 
     }
 }
 
-/// A set of servers with the keyspace spread over them: `get`, `set`,
-/// `del`, `getdel`, `expire`, `persist`, `ttl` and `batch` as on a [`Client`], each key going to the server the
-/// ring gives it.
+/// One or more servers with the keyspace spread over them: each key goes to
+/// the server the ring gives it.
 ///
 /// Cheap to clone, shared by any number of tasks, one pipelined connection
 /// per server.
@@ -465,11 +456,143 @@ async fn watch(inner: Weak<Inner>, wake: Arc<Notify>, mut dns: Dns, dial: Dial, 
 #[derive(Clone)]
 pub struct Cluster {
     inner: Arc<Inner>,
-    /// As in [`Client`]; the servers' own clients are left without one.
-    pub(crate) compress_above: usize,
+}
+
+/// The settings of a [`Cluster`], from [`Cluster::builder`]; ends in
+/// [`connect`](Self::connect) or [`discover`](Self::discover).
+#[must_use = "a builder connects to nothing until `connect` or `discover`"]
+pub struct Builder {
+    open: Box<Open>,
+    failover: Option<Failover>,
+    compress_above: usize,
+}
+
+impl Builder {
+    /// What to do with a server that cannot be reached, instead of the
+    /// default [`Failover`]. `None` keeps every server in the ring however
+    /// it behaves: a key then always goes to its own server and a failure
+    /// is the call's error, never a move. (With [`discover`](Self::discover)
+    /// every connection failure then looks the name up again.)
+    pub fn failover(mut self, policy: impl Into<Option<Failover>>) -> Self {
+        self.failover = policy.into();
+        self
+    }
+
+    /// Store values whose MessagePack is longer than `bytes` LZ4-compressed,
+    /// if that makes them smaller; without this, none are. Reading needs no
+    /// setting: every client decompresses what it finds compressed, so
+    /// clients may differ in their thresholds. The exception is the
+    /// TypeScript client over HTTP, which cannot: it logs an error and takes
+    /// the value for a miss.
+    pub fn compress_above(mut self, bytes: usize) -> Self {
+        self.compress_above = bytes;
+        self
+    }
+
+    /// [`Cluster::connect`] with these settings.
+    pub async fn connect(
+        self,
+        servers: impl IntoIterator<Item = (impl Into<String>, impl ToString)>,
+    ) -> Result<Cluster> {
+        let (cluster, _) = self.unopened(listed(servers)?.iter().map(|(name, addr)| (name, addr)));
+        cluster.open().await?;
+        Ok(cluster)
+    }
+
+    /// [`Cluster::discover`] with these settings.
+    pub async fn discover(self, mut dns: Dns) -> Result<Cluster> {
+        let answer = dns.lookup().await?;
+        let (cluster, open) = self.unopened(&answer.servers);
+        cluster.open().await?;
+        tokio::spawn(watch(
+            Arc::downgrade(&cluster.inner),
+            cluster.inner.wake.clone(),
+            dns,
+            open,
+            answer,
+        ));
+        Ok(cluster)
+    }
+
+    /// The cluster of `servers`, at least one, with nothing connected yet.
+    fn unopened<'a>(
+        self,
+        servers: impl IntoIterator<Item = (&'a String, &'a Addr)>,
+    ) -> (Cluster, Box<Open>) {
+        let nodes = servers
+            .into_iter()
+            .map(|(name, addr)| node(&*self.open, name, addr))
+            .collect();
+        let inner = Arc::new(Inner {
+            view: RwLock::new(Arc::new(View::new(nodes))),
+            failover: self.failover,
+            compress_above: self.compress_above,
+            epoch: Instant::now(),
+            wake: Arc::default(),
+        });
+        (Cluster { inner }, self.open)
+    }
+}
+
+/// The servers of a list, by name in the order given.
+fn listed(
+    servers: impl IntoIterator<Item = (impl Into<String>, impl ToString)>,
+) -> Result<Vec<(String, Addr)>> {
+    let servers = servers
+        .into_iter()
+        .map(|(name, addr)| {
+            let (name, addr) = (name.into(), addr.to_string());
+            match Addr::parse(&addr) {
+                Some(addr) if !name.is_empty() => Ok((name, addr)),
+                _ => Err(Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("cluster server {name:?} at {addr:?}: not a name and a host:port"),
+                ))),
+            }
+        })
+        .collect::<Result<Vec<_>>>()?;
+    assert!(!servers.is_empty(), "a cluster needs at least one server");
+    // Two servers with one name would sit on top of each other on the
+    // ring, and one server with two names would get two shares.
+    let names: BTreeSet<_> = servers.iter().map(|(name, _)| name).collect();
+    let addrs: BTreeSet<_> = servers.iter().map(|(_, addr)| addr).collect();
+    assert!(
+        names.len() == servers.len() && addrs.len() == servers.len(),
+        "duplicate server in a cluster"
+    );
+    Ok(servers)
 }
 
 impl Cluster {
+    /// A cluster with settings of its own. `open` says how to connect to
+    /// each server, given its host (IPv6 without brackets), port and name,
+    /// so that each can have its own token or TLS; the rest are the
+    /// builder's methods. It is asked again for a server that DNS adds.
+    ///
+    /// ```ignore
+    /// let tls = Tls::trusting(Path::new("ca.pem"))?;
+    /// let c = Cluster::builder(move |_host, _port, name| match name {
+    ///     "local" => Tcp::new("s3cret"),
+    ///     _ => Tcp::new("s3cret").tls(tls.clone()),
+    /// })
+    /// .compress_above(4096)
+    /// .connect([("local", "127.0.0.1:4433"), ("far", "cache.example.com:4433")])
+    /// .await?;
+    /// ```
+    pub fn builder(open: impl Fn(&str, u16, &str) -> Tcp + Send + Sync + 'static) -> Builder {
+        Builder {
+            open: Box::new(open),
+            failover: Some(Failover::default()),
+            compress_above: lz4::OFF,
+        }
+    }
+
+    /// The builder for servers that differ in nothing.
+    fn alike(token: impl AsRef<[u8]>) -> Builder {
+        let tcp = Tcp::new(token);
+        Self::builder(move |_, _, _| tcp.clone())
+    }
+
     /// Connect to every server and authenticate with `token`. Servers that
     /// are down are dropped from the ring and retried by the [`Failover`]
     /// policy, but a refused token (or a server that does not speak the
@@ -485,53 +608,7 @@ impl Cluster {
         servers: impl IntoIterator<Item = (impl Into<String>, impl ToString)>,
         token: impl AsRef<[u8]>,
     ) -> Result<Self> {
-        Self::connect_with(
-            servers,
-            None,
-            token,
-            Some(Failover::default()),
-            wire::KEEPALIVE,
-        )
-        .await
-    }
-
-    /// [`connect`](Self::connect) over TLS: every server is checked
-    /// against `tls`, as [`Client::connect_tls`] checks one.
-    ///
-    /// Every server is checked against the one `tls.server_name`, so their
-    /// certificates must all be issued for it (or carry every name).
-    pub async fn connect_tls(
-        servers: impl IntoIterator<Item = (impl Into<String>, impl ToString)>,
-        tls: Tls,
-        token: impl AsRef<[u8]>,
-    ) -> Result<Self> {
-        Self::connect_with(
-            servers,
-            Some(tls),
-            token,
-            Some(Failover::default()),
-            wire::KEEPALIVE,
-        )
-        .await
-    }
-
-    /// [`connect`](Self::connect) with a failure policy of your own, or
-    /// `None` to keep every server in the ring however it behaves: a key
-    /// then always goes to its own server and a failure is the call's
-    /// error, never a move. `keepalive` is [`Client::connect_with`]'s.
-    ///
-    /// Panics, as [`connect`](Self::connect) does, and also if
-    /// `keepalive` is zero, which would ping non-stop.
-    pub async fn connect_with(
-        servers: impl IntoIterator<Item = (impl Into<String>, impl ToString)>,
-        tls: Option<Tls>,
-        token: impl AsRef<[u8]>,
-        failover: Option<Failover>,
-        keepalive: Duration,
-    ) -> Result<Self> {
-        let cluster = Self::unopened(servers, tls, token, failover, keepalive)?;
-        cluster.open().await?;
-        Ok(cluster)
+        Self::alike(token).connect(servers).await
     }
 
     /// Connect to the servers `dns` names, as [`connect`](Self::connect)
@@ -560,100 +637,18 @@ impl Cluster {
     /// ).await?;
     /// ```
     pub async fn discover(dns: Dns, token: impl AsRef<[u8]>) -> Result<Self> {
-        Self::discover_with(dns, None, token, Some(Failover::default()), wire::KEEPALIVE).await
+        Self::alike(token).discover(dns).await
     }
 
-    /// [`discover`](Self::discover) with [`connect_with`](Self::connect_with)'s
-    /// options. Without a [`Failover`] policy no server is ever dropped, and
-    /// every connection failure looks the name up again.
-    ///
-    /// Panics if `keepalive` is zero.
-    pub async fn discover_with(
-        mut dns: Dns,
-        tls: Option<Tls>,
-        token: impl AsRef<[u8]>,
-        failover: Option<Failover>,
-        keepalive: Duration,
-    ) -> Result<Self> {
-        let dial = Dial::new(tls, token, keepalive);
-        let answer = dns.lookup().await?;
-        let cluster = Self::of(&answer.servers, &dial, failover);
-        cluster.open().await?;
-        tokio::spawn(watch(
-            Arc::downgrade(&cluster.inner),
-            cluster.inner.wake.clone(),
-            dns,
-            dial,
-            answer,
-        ));
-        Ok(cluster)
+    pub(crate) fn compress_above(&self) -> usize {
+        self.inner.compress_above
     }
 
-    /// The cluster `servers` describe, with nothing connected yet.
-    fn unopened(
-        servers: impl IntoIterator<Item = (impl Into<String>, impl ToString)>,
-        tls: Option<Tls>,
-        token: impl AsRef<[u8]>,
-        failover: Option<Failover>,
-        keepalive: Duration,
-    ) -> Result<Self> {
-        let servers = servers
-            .into_iter()
-            .map(|(name, addr)| {
-                let (name, addr) = (name.into(), addr.to_string());
-                match Addr::parse(&addr) {
-                    Some(addr) if !name.is_empty() => Ok((name, addr)),
-                    _ => Err(Error::Io(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        format!("cluster server {name:?} at {addr:?}: not a name and a host:port"),
-                    ))),
-                }
-            })
-            .collect::<Result<Vec<_>>>()?;
-        assert!(!servers.is_empty(), "a cluster needs at least one server");
-        // Two servers with one name would sit on top of each other on the
-        // ring, and one server with two names would get two shares.
-        let names: BTreeSet<_> = servers.iter().map(|(name, _)| name).collect();
-        let addrs: BTreeSet<_> = servers.iter().map(|(_, addr)| addr).collect();
-        assert!(
-            names.len() == servers.len() && addrs.len() == servers.len(),
-            "duplicate server in a cluster"
-        );
-        Ok(Self::of(
-            servers.iter().map(|(name, addr)| (name, addr)),
-            &Dial::new(tls, token, keepalive),
-            failover,
-        ))
-    }
-
-    /// The cluster of `servers`, names and addresses: each once, at least
-    /// one.
-    fn of<'a>(
-        servers: impl IntoIterator<Item = (&'a String, &'a Addr)>,
-        dial: &Dial,
-        failover: Option<Failover>,
-    ) -> Self {
-        let nodes = servers
-            .into_iter()
-            .map(|(name, addr)| dial.node(name, addr))
-            .collect();
-        Self {
-            inner: Arc::new(Inner {
-                view: RwLock::new(Arc::new(View::new(nodes))),
-                failover,
-                epoch: Instant::now(),
-                wake: Arc::default(),
-            }),
-            compress_above: lz4::OFF,
-        }
-    }
-
-    /// Store values longer than `bytes` LZ4-compressed, as
-    /// [`Client::compress_above`] does.
-    #[must_use = "this returns the cluster that compresses"]
-    pub fn compress_above(mut self, bytes: usize) -> Self {
-        self.compress_above = bytes;
-        self
+    /// How many times a connection to a server has been re-established.
+    #[doc(hidden)]
+    pub fn reconnects(&self) -> u64 {
+        let view = self.inner.view();
+        view.nodes.iter().map(|n| n.client.reconnects()).sum()
     }
 
     /// Connect every server at once. One that is already known to be down
@@ -669,8 +664,8 @@ impl Cluster {
             let (i, result) = joined(joined_result);
             match result {
                 Ok(()) => up += 1,
-                // A token this server refuses is not weather: every server
-                // of a cluster shares one, so the cluster is misconfigured.
+                // A token this server refuses is not weather: the cluster
+                // is misconfigured.
                 Err(e) if matches!(e, Error::Status { .. } | Error::InvalidStatus(_)) => {
                     return Err(e);
                 }
@@ -708,8 +703,7 @@ impl Cluster {
             .collect()
     }
 
-    /// One request to the server that owns `key`, its outcome fed to the
-    /// failure policy.
+    /// [`call`](Self::call), boxed: what an awaited builder runs.
     pub(crate) fn send<'a, T: 'a>(
         &'a self,
         key: &[u8],
@@ -717,72 +711,77 @@ impl Cluster {
         body: Body,
         decode: Decode<T>,
     ) -> Pending<'a, T> {
-        let inner = &*self.inner;
-        let node = inner.pick(key);
-        Box::pin(async move {
-            let result = node
-                .client
-                .call(op, body)
-                .await
-                .and_then(|(status, body)| decode(status, body));
-            inner.note(&node, &result);
-            result
-        })
+        let node = self.inner.pick(key);
+        Box::pin(self.call(node, op, body, decode))
     }
 
-    /// `call` on the server that owns `key`, its outcome fed to the failure
-    /// policy.
-    async fn routed<T>(
-        &self,
-        key: &[u8],
-        call: impl AsyncFnOnce(&Client) -> Result<T>,
-    ) -> Result<T> {
-        let node = self.inner.pick(key);
-        let result = call(&node.client).await;
+    /// One request to `node`, its outcome fed to the failure policy.
+    async fn call<T>(&self, node: Arc<Node>, op: Op, body: Body, decode: Decode<T>) -> Result<T> {
+        let result = node
+            .client
+            .call(op, body)
+            .await
+            .and_then(|(status, body)| decode(status, body));
         self.inner.note(&node, &result);
         result
     }
 
-    /// A GET of `key` on the server that owns it; see [`Client::get`].
-    pub fn get<V: DeserializeOwned>(&self, key: impl AsRef<[u8]>) -> Get<'_, V> {
-        Get::new(Via::Cluster(self), key.as_ref())
+    /// One request whose body is `key`, to the server that owns it.
+    async fn on_key<T: Reply>(&self, op: Op, key: &[u8]) -> Result<T> {
+        self.call(self.inner.pick(key), op, Body::copy(key), T::reply)
+            .await
     }
 
-    /// A SET of `value` under `key` on the server that owns it; see
-    /// [`Client::set`].
+    /// A GET of `key`, decoded as `V`: awaited, the value under `key`,
+    /// `None` if there is none. [`Get::lease`] asks for a lease on a miss.
+    pub fn get<V: DeserializeOwned>(&self, key: impl AsRef<[u8]>) -> Get<'_, V> {
+        Get::new(self, key.as_ref())
+    }
+
+    /// A SET of `value` under `key`: awaited, it replaces what was there,
+    /// with no expiry unless [`Set::ex`] gives it one (and [`Set::early`]
+    /// an early refresh window); with [`Set::lease`] it stores only while
+    /// that lease holds.
+    ///
+    /// ```ignore
+    /// c.set("session:9", &token).ex(Duration::from_secs(1800)).await?;
+    /// ```
     pub fn set<K: AsRef<[u8]>, V: Serialize>(&self, key: K, value: V) -> Set<'_, K, V> {
-        Set::new(Via::Cluster(self), key, value)
+        Set::new(self, key, value)
     }
 
     /// Remove `key`; whether there was anything to remove.
     pub async fn del(&self, key: impl AsRef<[u8]>) -> Result<bool> {
-        let key = key.as_ref();
-        self.routed(key, async |c| c.del(key).await).await
+        self.on_key(Op::Del, key.as_ref()).await
     }
 
-    /// Remove `key` and return the value it held, as [`Client::getdel`]
-    /// does.
+    /// Remove `key` and return the value it held, decoded as `V`; `None` if
+    /// there was none. Read and removal are one step on the server, so of
+    /// several callers racing for a key exactly one gets its value. The key
+    /// is gone even if the value does not decode as `V`.
     pub async fn getdel<V: DeserializeOwned>(&self, key: impl AsRef<[u8]>) -> Result<Option<V>> {
-        let key = key.as_ref();
-        self.routed(key, async |c| c.getdel(key).await).await
+        self.on_key(Op::GetDel, key.as_ref()).await
     }
 
-    /// Give `key` a TTL of `ttl`, as [`Client::expire`] does.
+    /// Give `key` a TTL of `ttl` from now, keeping its value: whether `key`
+    /// is cached. memcached's `touch`: only the expiry changes, not the
+    /// value, an early refresh window it was set with, or a lease on it.
+    /// An expired key is not cached, and stays expired.
     pub async fn expire(&self, key: impl AsRef<[u8]>, ttl: Duration) -> Result<bool> {
         let key = key.as_ref();
-        self.routed(key, async |c| c.expire(key, ttl).await).await
+        let body = wire::encode_expire(key, ttl_ms(ttl)).into();
+        self.call(self.inner.pick(key), Op::Expire, body, bool::reply)
+            .await
     }
 
-    /// Take the TTL off `key`, as [`Client::persist`] does.
+    /// Take the TTL off `key`, keeping its value: whether `key` is cached.
     pub async fn persist(&self, key: impl AsRef<[u8]>) -> Result<bool> {
-        let key = key.as_ref();
-        self.routed(key, async |c| c.persist(key).await).await
+        self.on_key(Op::Persist, key.as_ref()).await
     }
 
-    /// When `key` expires, as [`Client::ttl`] answers.
+    /// When `key` expires: `None` if it is not cached.
     pub async fn ttl(&self, key: impl AsRef<[u8]>) -> Result<Option<Expiry>> {
-        let key = key.as_ref();
-        self.routed(key, async |c| c.ttl(key).await).await
+        self.on_key(Op::Ttl, key.as_ref()).await
     }
 
     /// Round-trip an empty request to every server, dropped ones included:
@@ -804,8 +803,7 @@ impl Cluster {
     }
 
     /// Send every item of `batch` to the server that owns its key (one
-    /// request per server, all at once) and answer each slot in build order,
-    /// as [`Client::batch`] does.
+    /// request per server, all at once) and answer each slot in build order.
     ///
     /// Every server is waited for, and the call fails if any request does.
     /// That is all-or-nothing about the servers, not the writes: those that
@@ -817,7 +815,7 @@ impl Cluster {
         }
         let inner = &self.inner;
         let view = inner.view();
-        let body = batch.finish(self.compress_above)?;
+        let body = batch.finish(self.inner.compress_above)?;
         // Where every item goes, before anything is re-encoded: a batch
         // whose keys all land on one server is sent exactly as it was built.
         // One clock reading serves the whole batch, taken only if some
@@ -967,12 +965,39 @@ fn joined<T>(result: std::result::Result<T, tokio::task::JoinError>) -> T {
 mod tests {
     use super::*;
 
+    fn unopened(servers: &[(String, Addr)], failover: Option<Failover>) -> Cluster {
+        Cluster::alike("t")
+            .failover(failover)
+            .unopened(servers.iter().map(|(name, addr)| (name, addr)))
+            .0
+    }
+
+    /// What each server is asked for: its own host, port and name.
+    #[test]
+    fn every_server_is_connected_to_its_own_way() {
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let servers = listed([
+            ("ip", "10.0.0.1:1"),
+            ("six", "[2001:db8::1]:2"),
+            ("dns", "cache-a:3"),
+        ]);
+        let builder = Cluster::builder(move |host, port, name| {
+            seen.lock().unwrap().push(format!("{name} {host} {port}"));
+            Tcp::new("t")
+        });
+        let _ = builder.unopened(servers.unwrap().iter().map(|(name, addr)| (name, addr)));
+        let asked = asked.lock().unwrap();
+        assert_eq!(
+            *asked,
+            ["ip 10.0.0.1 1", "six 2001:db8::1 2", "dns cache-a 3"]
+        );
+    }
+
     /// The name places the keys, the address only says where to connect.
     #[test]
     fn a_named_server_keeps_its_keys_at_any_address() {
-        let c = |servers: [(&str, &str); 2]| {
-            Cluster::unopened(servers, None, "t", None, wire::KEEPALIVE)
-        };
+        let c = |servers: [(&str, &str); 2]| listed(servers).map(|s| unopened(&s, None));
         let a = c([("Cache-0", "10.0.0.1:4433"), ("кеш", "10.0.0.2:4433")]).unwrap();
         let b = c([("кеш", "b.example:443"), ("Cache-0", "a.example:80")]).unwrap();
         assert_eq!(a.live(), ["Cache-0", "кеш"]);
@@ -1000,14 +1025,14 @@ mod tests {
     #[should_panic(expected = "duplicate server")]
     fn two_servers_with_one_name_are_a_duplicate() {
         let servers = [("a", "10.0.0.1:4433"), ("a", "10.0.0.2:4433")];
-        let _ = Cluster::unopened(servers, None, "t", None, wire::KEEPALIVE);
+        let _ = listed(servers);
     }
 
     #[test]
     #[should_panic(expected = "duplicate server")]
     fn one_server_with_two_names_is_a_duplicate() {
         let servers = [("a", "10.0.0.1:4433"), ("b", "10.0.0.1:4433")];
-        let _ = Cluster::unopened(servers, None, "t", None, wire::KEEPALIVE);
+        let _ = listed(servers);
     }
 
     /// Socket addresses are parsed once; host names are kept to be looked
@@ -1051,7 +1076,7 @@ mod tests {
                 .iter()
                 .zip(1..)
                 .map(|(n, port)| (*n, format!("a:{port}")));
-            Cluster::unopened(servers, None, "t", Some(policy), wire::KEEPALIVE).unwrap()
+            unopened(&listed(servers).unwrap(), Some(policy))
         };
         assert_eq!(c.live(), nodes, "in order");
         let routes = field("route");
@@ -1081,12 +1106,7 @@ mod tests {
         Node {
             name: "127.0.0.1:1".into(),
             addr: Addr::parse("127.0.0.1:1").unwrap(),
-            client: Client::lazy(
-                Addr::parse("127.0.0.1:1").unwrap(),
-                None,
-                Bytes::new(),
-                wire::KEEPALIVE,
-            ),
+            client: Client::new(Addr::parse("127.0.0.1:1").unwrap(), Tcp::new("")),
             counted: AtomicU64::new(0),
             health: AtomicU64::new(HEALTHY),
         }
@@ -1097,14 +1117,7 @@ mod tests {
     #[tokio::test]
     async fn a_request_too_large_to_send_is_not_an_answer() {
         let policy = Failover::default();
-        let c = Cluster::unopened(
-            [("a", "127.0.0.1:1")],
-            None,
-            "t",
-            Some(policy),
-            wire::KEEPALIVE,
-        )
-        .unwrap();
+        let c = unopened(&listed([("a", "127.0.0.1:1")]).unwrap(), Some(policy));
         c.inner.view().nodes[0].drop_out(policy, c.inner.now());
         let key = vec![0; wire::MAX_FRAME + 1];
         let refused = c.del(&key).await;

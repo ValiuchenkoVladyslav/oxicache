@@ -7,7 +7,7 @@ export {
   type BatchResult,
   type BatchResults,
   type Checked,
-  Client,
+  type Client,
   type DelOp,
   type EarlyNeedsTtl,
   type ExpireOp,
@@ -26,7 +26,6 @@ export {
 export {
   type ClusterOptions,
   type ClusterServers,
-  ClusterTransport,
   cluster,
   DEFAULT_FAILOVER,
   type Failover,

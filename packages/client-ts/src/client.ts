@@ -1,11 +1,12 @@
 /**
- * The typed API over a {@link Transport}: one key per call, or a
+ * The typed API over a cluster: one key per call, or a
  * {@link Client.batch} of any number of GET/SET/ADD/DEL/GETDEL/EXPIRE/PERSIST/TTL
  * requests answered in
  * one exchange. Values are MessagePack ({@link encodeValue}); keys are
  * strings (UTF-8) or bytes.
  */
-import { isAnswer, StatusError, type Transport } from "./transport.js";
+import type { ClusterTransport } from "./cluster.js";
+import { isAnswer, StatusError } from "./transport.js";
 import {
   decodeValue,
   type Encodable,
@@ -299,18 +300,13 @@ function ttlLeft(body: Uint8Array): number {
 
 const utf8 = new TextDecoder();
 
+/** A client of a cluster of one or more servers; what `cluster` returns. */
 export class Client {
-  private constructor(private readonly transport: Transport) {}
-
-  /**
-   * Wrap a transport, e.g. `Client.connect(tcp({ host: "cache", port: 4433, token }))` or
-   * `Client.connect(http({ host: "cache", port: 4434, token }))`.
-   */
-  static async connect(
-    transport: Transport | Promise<Transport>,
-  ): Promise<Client> {
-    return new Client(await transport);
-  }
+  constructor(
+    private readonly transport: ClusterTransport,
+    /** The longest encoded value, in bytes, stored as it is. */
+    private readonly compressAbove: number,
+  ) {}
 
   /**
    * The value stored under `key`, or `null`. `T` is not checked at runtime.
@@ -521,12 +517,25 @@ export class Client {
     await this.transport.request(encodePingFrame());
   }
 
-  /** Whether the transport can still be used. */
+  /** Which server holds `key` right now, by name: its own, or its stand-in
+   * while that one is out of the ring. */
+  nodeFor(key: Bin): string {
+    return this.transport.nodeFor(key);
+  }
+
+  /** The names of the servers in the ring right now, in the order given or
+   * found; dropped ones are missing until retried. */
+  live(): string[] {
+    return this.transport.live();
+  }
+
+  /** Whether the client can still be used: until {@link close}, since its
+   * servers come and go under it. */
   get isOpen(): boolean {
     return this.transport.isOpen;
   }
 
-  /** Release the transport; every in-flight and later call rejects with `ClosedError`. */
+  /** Close every connection; every in-flight and later call rejects with `ClosedError`. */
   close(): void {
     this.transport.close();
   }
@@ -535,7 +544,7 @@ export class Client {
   private encode(value: unknown): Uint8Array {
     const encoded = encodeValue(value);
     const c = this.transport.compression;
-    return c !== undefined && encoded.length > c.threshold
+    return c !== undefined && encoded.length > this.compressAbove
       ? c.compress(encoded)
       : encoded;
   }
@@ -544,23 +553,25 @@ export class Client {
    * since `op.set` encodes without knowing the client. */
   private compressed(ops: readonly BatchOp[]): readonly BatchItem[] {
     const c = this.transport.compression;
-    if (c === undefined || c.threshold === Number.POSITIVE_INFINITY) return ops;
+    if (c === undefined || this.compressAbove === Number.POSITIVE_INFINITY)
+      return ops;
     return ops.map((o) =>
-      (o.op === Op.Set || o.op === Op.Add) && o.value.length > c.threshold
+      (o.op === Op.Set || o.op === Op.Add) &&
+      o.value.length > this.compressAbove
         ? { ...o, value: c.compress(o.value) }
         : o,
     );
   }
 
   /** The MessagePack of a stored value, or `null`, logged, for a compressed
-   * one the transport cannot decompress. */
+   * one the transports cannot decompress. */
   private plain(key: Bin, stored: Uint8Array): Uint8Array | null {
     if (stored[0] !== LZ4_MARK) return stored;
     const c = this.transport.compression;
     if (c !== undefined) return c.decompress(stored);
     const name = typeof key === "string" ? key : utf8.decode(key);
     console.error(
-      `oxicache: the value of ${JSON.stringify(name)} is LZ4-compressed and is treated as a miss: it was stored by a client with a compression threshold, and only TCP clients can decompress. Read it over TCP, or store it without compression.`,
+      `oxicache: the value of ${JSON.stringify(name)} is LZ4-compressed and is treated as a miss: it was stored by a client with a compression threshold, and only the tcp transport can decompress. Read it over TCP, or store it without compression.`,
     );
     return null;
   }

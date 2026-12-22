@@ -1,13 +1,14 @@
-//! TCP client for oxicache. A [`Client`] owns one connection, is cheap to
-//! clone, and pipelines calls from any number of tasks onto it, matching
-//! responses in order. It authenticates with a token on connect. Keys are
+//! TCP client for oxicache. A [`Cluster`] spreads the keyspace over one or
+//! more servers, each key's picked by consistent hashing. It is cheap to
+//! clone, and pipelines calls from any number of tasks onto one connection
+//! per server, authenticated with a token. Keys are
 //! bytes; values are any serde type stored as MessagePack (`rmp-serde`,
 //! structs as maps, the same encoding as the TypeScript client, so each can
 //! read the other's values). `get` decodes into the type the caller names;
 //! there is no byte-level value API.
 //!
 //! ```ignore
-//! let c = Client::connect(addr, "s3cret").await?;
+//! let c = Cluster::connect([("cache-0", "10.0.0.1:4433")], "s3cret").await?;
 //! c.set("user:7", &user).await?;
 //! let user = c.get::<User>("user:7").await?;          // Option<User>
 //! let gone = c.del("user:7").await?;                  // bool
@@ -43,7 +44,7 @@
 //! own error, so one refused
 //! item does not hide the others.
 //!
-//! [`Client::compress_above`] has values longer than a threshold stored
+//! [`Builder::compress_above`] has values longer than a threshold stored
 //! LZ4-compressed. Compressed values are recognised and read by every
 //! client, whatever its own threshold, or none.
 //!
@@ -59,19 +60,18 @@
 //! reached the server fails with [`Error::Closed`] instead, since repeating it could change its
 //! answer (a del that removed the key would report it absent) or undo a
 //! newer write. Failed attempts back off from 100 ms to 5 s. A refused token
-//! or a server that does not speak the protocol is permanent: the client is
-//! dead and every call fails with that error. Status, encoding and decoding
+//! or a server that does not speak the protocol is permanent: every call to
+//! that server fails with that error (until discovery replaces it). Status, encoding and decoding
 //! errors are the call's alone; the connection stays.
 //!
-//! A [`Cluster`] spreads the keyspace over several servers: the same calls,
-//! with each key's server picked by consistent hashing, and a server that
-//! cannot be reached dropped from the ring until it is back. Its servers are
-//! a list, or what a DNS name answers ([`Cluster::discover`]): SRV records
-//! ([`Dns`], `srv` with the `dns` feature) or addresses.
+//! A server that cannot be reached is dropped from the ring until it is back
+//! ([`Failover`]). The servers are a list, or what a DNS name answers
+//! ([`Cluster::discover`]): SRV records ([`Dns`], `srv` with the `dns`
+//! feature) or addresses.
 //!
-//! A server started with `OXICACHE_TLS_CERT` speaks TLS; connect with
-//! [`Client::connect_tls`] and a [`Tls`] naming what to trust and who the
-//! server must be.
+//! [`Cluster::builder`] has the settings: those of the cluster are its
+//! methods, and those of each server's connection, such as [`Tls`] for one
+//! started with `OXICACHE_TLS_CERT`, are the [`Tcp`] it is given per server.
 //!
 //! The `tracing` feature (off by default) emits connection-lifecycle events
 //! under the `oxicache_client` target: connects at DEBUG, reconnects at INFO,
@@ -102,8 +102,7 @@ mod dns;
 mod lz4;
 mod ring;
 
-pub use cluster::{Cluster, Failover};
-use cmd::Via;
+pub use cluster::{Builder, Cluster, Failover};
 pub use cmd::{Get, Set};
 pub use dns::Dns;
 pub use rustls;
@@ -173,7 +172,7 @@ struct Unsent(Option<Body>);
 type Request = (Op, Body, Answer);
 
 thread_local! {
-    /// Where [`Client::set`] serialises a body before copying it out.
+    /// Where [`Cluster::set`] serialises a body before copying it out.
     static SCRATCH: std::cell::RefCell<BytesMut> = std::cell::RefCell::new(BytesMut::new());
 }
 
@@ -225,21 +224,71 @@ impl From<Bytes> for Body {
     }
 }
 
-/// How to speak TLS to the server: what its certificate must chain to
-/// and the name (DNS or IP) it must be issued for. Build one with
+/// How to connect to one server of a cluster: what a [`Cluster::builder`] is
+/// given for each. The TypeScript client's `tcp` options.
+#[derive(Clone, Debug)]
+pub struct Tcp {
+    token: Token,
+    tls: Option<Tls>,
+    keepalive: Duration,
+}
+
+/// The shared secret, kept out of debug output.
+#[derive(Clone)]
+struct Token(Bytes);
+
+impl std::fmt::Debug for Token {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("..")
+    }
+}
+
+impl Tcp {
+    /// A plain connection, authenticated with `token`.
+    pub fn new(token: impl AsRef<[u8]>) -> Self {
+        Self {
+            token: Token(Bytes::copy_from_slice(token.as_ref())),
+            tls: None,
+            keepalive: wire::KEEPALIVE,
+        }
+    }
+
+    /// Speak TLS, for a server started with `OXICACHE_TLS_CERT`. Every
+    /// reconnect repeats the handshake.
+    #[must_use]
+    pub fn tls(mut self, tls: Tls) -> Self {
+        self.tls = Some(tls);
+        self
+    }
+
+    /// Ping after this long without a write (100 s by default), so that the
+    /// server's idle timeout does not close the connection.
+    ///
+    /// Panics if `interval` is zero, which would ping non-stop.
+    #[must_use]
+    pub fn keepalive(mut self, interval: Duration) -> Self {
+        assert!(!interval.is_zero(), "a zero keepalive would ping non-stop");
+        self.keepalive = interval;
+        self
+    }
+}
+
+/// How to speak TLS to a server: what its certificate must chain to
+/// and the name (DNS or IP) it must be issued for, which is the host
+/// connected to unless [`server_name`](Self::server_name) gives another. Build one with
 /// [`Tls::trusting`] for a private CA, or fill the fields with any
 /// [`rustls::ClientConfig`] (system roots, client certificates, …).
 #[derive(Clone)]
 pub struct Tls {
-    pub server_name: ServerName<'static>,
+    /// `None` for the host connected to.
+    pub server_name: Option<ServerName<'static>>,
     pub config: Arc<rustls::ClientConfig>,
 }
 
 impl Tls {
-    /// Trust the CA certificates in the PEM file `ca` and require the
-    /// server's certificate to be issued for `server_name`. TLS 1.3 only,
-    /// like the server.
-    pub fn trusting(ca: &Path, server_name: ServerName<'static>) -> Result<Self> {
+    /// Trust the CA certificates in the PEM file `ca`. TLS 1.3 only, like
+    /// the server.
+    pub fn trusting(ca: &Path) -> Result<Self> {
         use rustls_pki_types::CertificateDer;
         use rustls_pki_types::pem::PemObject;
         let read = |source| Error::Pem {
@@ -260,9 +309,17 @@ impl Tls {
         .with_root_certificates(roots)
         .with_no_client_auth();
         Ok(Self {
-            server_name,
+            server_name: None,
             config: Arc::new(config),
         })
+    }
+
+    /// Require the certificate to be issued for `name` rather than for the
+    /// host connected to.
+    #[must_use]
+    pub fn server_name(mut self, name: ServerName<'static>) -> Self {
+        self.server_name = Some(name);
+        self
     }
 }
 
@@ -295,6 +352,17 @@ impl Addr {
         (!host.is_empty() && !host.contains([':', '[', ']'])).then(|| Self::Name(s.into()))
     }
 
+    /// The host, an IPv6 address without its brackets, and the port.
+    pub(crate) fn host_port(&self) -> (String, u16) {
+        match self {
+            Self::Ip(addr) => (addr.ip().to_string(), addr.port()),
+            Self::Name(name) => {
+                let (host, port) = name.rsplit_once(':').expect("parsed as host:port");
+                (host.into(), port.parse().expect("parsed as host:port"))
+            }
+        }
+    }
+
     /// Open a TCP connection, trying every address a name resolves to in
     /// turn, as [`TcpStream::connect`] does.
     async fn connect(&self) -> std::io::Result<TcpStream> {
@@ -317,10 +385,8 @@ impl std::fmt::Display for Addr {
 /// A connection to one server, kept alive across losses: cheap to clone,
 /// shared by any number of tasks. See the crate docs for what is retried.
 #[derive(Clone)]
-pub struct Client {
+pub(crate) struct Client {
     inner: Arc<Inner>,
-    /// The longest encoded value stored as it is; [`lz4::OFF`] for any.
-    compress_above: usize,
 }
 
 /// An error no reconnect can fix: once seen, the client is dead and every
@@ -461,15 +527,13 @@ impl Conn {
     /// Connect and authenticate; the tasks are running when this returns.
     async fn open(
         addr: &Addr,
-        tls: Option<&Tls>,
-        token: &Bytes,
-        keepalive: Duration,
+        tcp: &Tcp,
         setbacks: &Arc<AtomicU64>,
     ) -> std::result::Result<Arc<Self>, Failed> {
-        let conn = Self::connect(addr, tls, keepalive, setbacks)
+        let conn = Self::connect(addr, tcp, setbacks)
             .await
             .map_err(Failed::of)?;
-        match conn.send(Op::Auth, token.clone().into()).await {
+        match conn.send(Op::Auth, tcp.token.0.clone().into()).await {
             Ok(_) => Ok(conn),
             // Hung up during AUTH: the reader knows whether the server
             // was speaking another protocol, which is as final as a refused
@@ -485,18 +549,19 @@ impl Conn {
     /// A failed handshake (refused certificate included) is an I/O error
     /// like a refused connection: worth another try later, since the server
     /// may be restarted with a certificate this client trusts.
-    async fn connect(
-        addr: &Addr,
-        tls: Option<&Tls>,
-        keepalive: Duration,
-        setbacks: &Arc<AtomicU64>,
-    ) -> Result<Arc<Self>> {
+    async fn connect(addr: &Addr, tcp: &Tcp, setbacks: &Arc<AtomicU64>) -> Result<Arc<Self>> {
         let stream = addr.connect().await?;
         stream.set_nodelay(true)?;
 
-        if let Some(tls) = tls {
+        let keepalive = tcp.keepalive;
+        if let Some(tls) = &tcp.tls {
+            let name = match &tls.server_name {
+                Some(name) => name.clone(),
+                None => ServerName::try_from(addr.host_port().0)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?,
+            };
             let stream = TlsConnector::from(tls.config.clone())
-                .connect(tls.server_name.clone(), stream)
+                .connect(name, stream)
                 .await?;
             let (r, w) = tokio::io::split(stream);
             Ok(Self::spawn(r, w, keepalive, setbacks.clone()))
@@ -628,15 +693,14 @@ impl Backoff {
 /// callers that find the link down wait for the one attempt in progress.
 struct Inner {
     addr: Addr,
-    tls: Option<Tls>,
-    token: Bytes,
-    keepalive: Duration,
+    tcp: Tcp,
     link: RwLock<Link>,
     slow: Mutex<Backoff>,
     /// Bumped when an attempt ends, so a caller that queued on `slow`
     /// meanwhile shares its outcome instead of making its own.
     attempts: AtomicU64,
-    reconnects: AtomicU64,
+    /// Connections opened, the first included.
+    connects: AtomicU64,
     /// Connections lost plus connect attempts failed: what a
     /// [`Cluster`] counts failures by, so that the calls one lost
     /// connection fails are one failure, not one each.
@@ -695,14 +759,7 @@ impl Inner {
             return Err(last.error());
         }
         tokio::time::sleep_until(backoff.not_before).await;
-        let outcome = Conn::open(
-            &self.addr,
-            self.tls.as_ref(),
-            &self.token,
-            self.keepalive,
-            &self.setbacks,
-        )
-        .await;
+        let outcome = Conn::open(&self.addr, &self.tcp, &self.setbacks).await;
         if outcome.is_err() {
             // Before `attempts`, so a caller that shares this outcome
             // reads the count with it in.
@@ -711,11 +768,15 @@ impl Inner {
         self.attempts.fetch_add(1, Ordering::Release);
         match outcome {
             Ok(conn) => {
-                #[cfg(feature = "tracing")]
-                tracing::info!(addr = %self.addr, "reconnected");
                 self.set_link(Link::Up(conn.clone()));
                 *backoff = Backoff::fresh();
-                self.reconnects.fetch_add(1, Ordering::Relaxed);
+                let _before = self.connects.fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "tracing")]
+                if _before == 0 {
+                    tracing::debug!(addr = %self.addr, "connected");
+                } else {
+                    tracing::info!(addr = %self.addr, "reconnected");
+                }
                 Ok(conn)
             }
             Err(failed) => {
@@ -731,7 +792,7 @@ impl Inner {
                             addr = %self.addr,
                             error = %setback.error(),
                             retry_in = ?backoff.delay,
-                            "reconnect failed"
+                            "connect failed"
                         );
                         backoff.failed(setback.clone());
                     }
@@ -743,108 +804,29 @@ impl Inner {
 }
 
 impl Client {
-    /// Connect and authenticate with `token` before returning; a wrong
-    /// token is an [`Error::Status`] with `Unauthorized`.
-    pub async fn connect(addr: SocketAddr, token: impl AsRef<[u8]>) -> Result<Self> {
-        Self::connect_with(addr, None, token, wire::KEEPALIVE).await
-    }
-
-    /// [`connect`](Self::connect) over TLS: the handshake happens first,
-    /// checking the server against `tls`, and every reconnect repeats it.
-    /// A failed handshake is an [`Error::Io`].
-    pub async fn connect_tls(addr: SocketAddr, tls: Tls, token: impl AsRef<[u8]>) -> Result<Self> {
-        Self::connect_with(addr, Some(tls), token, wire::KEEPALIVE).await
-    }
-
     /// A client that has not connected yet: the first call opens the
-    /// connection and authenticates, exactly as a reconnect does. A
-    /// [`Cluster`] builds its servers this way, so one that is down when
-    /// the cluster starts is a server to retry rather than a missing
-    /// client.
-    pub(crate) fn lazy(addr: Addr, tls: Option<Tls>, token: Bytes, keepalive: Duration) -> Self {
-        assert!(!keepalive.is_zero(), "a zero keepalive would ping non-stop");
+    /// connection and authenticates, exactly as a reconnect does, so a
+    /// server that is down when the cluster starts is one to retry.
+    pub(crate) fn new(addr: Addr, tcp: Tcp) -> Self {
         Self {
-            inner: Self::inner(
+            inner: Arc::new(Inner {
                 addr,
-                tls,
-                token,
-                keepalive,
-                Link::Down,
-                Arc::new(AtomicU64::new(0)),
-            ),
-            compress_above: lz4::OFF,
+                tcp,
+                link: RwLock::new(Link::Down),
+                slow: Mutex::new(Backoff::fresh()),
+                attempts: AtomicU64::new(0),
+                connects: AtomicU64::new(0),
+                setbacks: Arc::new(AtomicU64::new(0)),
+            }),
         }
     }
 
-    fn inner(
-        addr: Addr,
-        tls: Option<Tls>,
-        token: Bytes,
-        keepalive: Duration,
-        link: Link,
-        setbacks: Arc<AtomicU64>,
-    ) -> Arc<Inner> {
-        Arc::new(Inner {
-            addr,
-            tls,
-            token,
-            keepalive,
-            link: RwLock::new(link),
-            slow: Mutex::new(Backoff::fresh()),
-            attempts: AtomicU64::new(0),
-            reconnects: AtomicU64::new(0),
-            setbacks,
-        })
-    }
-
-    /// [`connect`](Self::connect) or [`connect_tls`](Self::connect_tls) with
-    /// a heartbeat interval other than [`KEEPALIVE`](wire::KEEPALIVE): after
-    /// `keepalive` without a write the client pings so the server's idle
-    /// timeout does not close it. Only tests against a server with a short
-    /// idle timeout need this.
-    #[doc(hidden)]
-    pub async fn connect_with(
-        addr: SocketAddr,
-        tls: Option<Tls>,
-        token: impl AsRef<[u8]>,
-        keepalive: Duration,
-    ) -> Result<Self> {
-        assert!(!keepalive.is_zero(), "a zero keepalive would ping non-stop");
-        let token = Bytes::copy_from_slice(token.as_ref());
-        let setbacks = Arc::new(AtomicU64::new(0));
-        let addr = Addr::Ip(addr);
-        let conn = Conn::open(&addr, tls.as_ref(), &token, keepalive, &setbacks)
-            .await
-            .map_err(|f| f.error())?;
-        #[cfg(feature = "tracing")]
-        tracing::debug!(%addr, "connected");
-        Ok(Self {
-            inner: Self::inner(addr, tls, token, keepalive, Link::Up(conn), setbacks),
-            compress_above: lz4::OFF,
-        })
-    }
-
-    /// Store values whose MessagePack is longer than `bytes` LZ4-compressed,
-    /// if that makes them smaller; without this, none are. It applies to
-    /// what this handle and clones made of it later store, by `set` and in
-    /// batches. Reading needs no setting: every client decompresses what
-    /// it finds compressed, so clients may differ in their thresholds. The
-    /// exception is the TypeScript client over HTTP, which cannot: it logs
-    /// an error and takes the value for a miss.
-    ///
-    /// ```ignore
-    /// let c = Client::connect(addr, "s3cret").await?.compress_above(4096);
-    /// ```
-    #[must_use = "this returns the client that compresses"]
-    pub fn compress_above(mut self, bytes: usize) -> Self {
-        self.compress_above = bytes;
-        self
-    }
-
     /// How many times the connection has been re-established.
-    #[doc(hidden)]
-    pub fn reconnects(&self) -> u64 {
-        self.inner.reconnects.load(Ordering::Relaxed)
+    pub(crate) fn reconnects(&self) -> u64 {
+        self.inner
+            .connects
+            .load(Ordering::Relaxed)
+            .saturating_sub(1)
     }
 
     /// Connections lost plus connect attempts failed so far. A call that
@@ -873,7 +855,7 @@ impl Client {
     /// the server is not repeated, so its answer is never one its own first
     /// copy caused. Only a read keeps a copy of its body for that (a key,
     /// inline); an unsent request's body comes back from the connection.
-    async fn call(&self, op: Op, body: impl Into<Body>) -> Result<(Status, Bytes)> {
+    pub(crate) async fn call(&self, op: Op, body: impl Into<Body>) -> Result<(Status, Bytes)> {
         let body = body.into();
         if body.len() > MAX_FRAME {
             return Err(Error::RequestTooLarge(body.len()));
@@ -904,79 +886,13 @@ impl Client {
     }
 
     /// Round-trip an empty request; resolves once the server has answered.
-    pub async fn ping(&self) -> Result<()> {
+    pub(crate) async fn ping(&self) -> Result<()> {
         self.call(Op::Ping, Body::copy(&[])).await?;
         Ok(())
     }
 
-    /// A GET of `key`, decoded as `V`: awaited, the value under `key`,
-    /// `None` if there is none. [`Get::lease`] asks for a lease on a miss.
-    pub fn get<V: DeserializeOwned>(&self, key: impl AsRef<[u8]>) -> Get<'_, V> {
-        Get::new(Via::Client(self), key.as_ref())
-    }
-
-    /// A SET of `value` under `key`: awaited, it replaces what was there,
-    /// with no expiry unless [`Set::ex`] gives it one (and [`Set::early`]
-    /// an early refresh window); with [`Set::lease`] it stores only while
-    /// that lease holds.
-    ///
-    /// ```ignore
-    /// c.set("session:9", &token).ex(Duration::from_secs(1800)).await?;
-    /// ```
-    pub fn set<K: AsRef<[u8]>, V: Serialize>(&self, key: K, value: V) -> Set<'_, K, V> {
-        Set::new(Via::Client(self), key, value)
-    }
-
-    /// Remove `key`; whether there was anything to remove.
-    pub async fn del(&self, key: impl AsRef<[u8]>) -> Result<bool> {
-        let (status, body) = self.call(Op::Del, Body::copy(key.as_ref())).await?;
-        bool::reply(status, body)
-    }
-
-    /// Remove `key` and return the value it held, decoded as `V`; `None` if
-    /// there was none. Read and removal are one step on the server, so of
-    /// several callers racing for a key exactly one gets its value. The key
-    /// is gone even if the value does not decode as `V`.
-    pub async fn getdel<V: DeserializeOwned>(&self, key: impl AsRef<[u8]>) -> Result<Option<V>> {
-        let (status, body) = self.call(Op::GetDel, Body::copy(key.as_ref())).await?;
-        Option::<V>::reply(status, body)
-    }
-
-    /// Give `key` a TTL of `ttl` from now, keeping its value: whether `key`
-    /// is cached. memcached's `touch`: only the expiry changes, not the
-    /// value, an early refresh window it was set with, or a lease on it.
-    /// An expired key is not cached, and stays expired.
-    pub async fn expire(&self, key: impl AsRef<[u8]>, ttl: Duration) -> Result<bool> {
-        let body = wire::encode_expire(key.as_ref(), ttl_ms(ttl));
-        let (status, body) = self.call(Op::Expire, body).await?;
-        bool::reply(status, body)
-    }
-
-    /// Take the TTL off `key`, keeping its value: whether `key` is cached.
-    pub async fn persist(&self, key: impl AsRef<[u8]>) -> Result<bool> {
-        let (status, body) = self.call(Op::Persist, Body::copy(key.as_ref())).await?;
-        bool::reply(status, body)
-    }
-
-    /// When `key` expires: `None` if it is not cached.
-    pub async fn ttl(&self, key: impl AsRef<[u8]>) -> Result<Option<Expiry>> {
-        let (status, body) = self.call(Op::Ttl, Body::copy(key.as_ref())).await?;
-        Option::<Expiry>::reply(status, body)
-    }
-
-    /// Send every item of `batch` in one request and answer each in order.
-    /// An empty batch is a round trip that answers nothing.
-    pub async fn batch(&self, batch: Batch) -> Result<Outcome> {
-        let n = batch.enc.len();
-        if n > wire::MAX_ITEMS {
-            return Err(Error::TooManyItems(n));
-        }
-        self.batch_body(batch.finish(self.compress_above)?, n).await
-    }
-
-    /// Send an encoded BATCH body of `n` items and index the replies. A
-    /// [`Cluster`] splits a batch into one body per server and lands here
-    /// for the server that gets all of it.
+    /// Send an encoded BATCH body of `n` items and index the replies: a
+    /// batch that goes to this server whole.
     pub(crate) async fn batch_body(&self, body: Bytes, n: usize) -> Result<Outcome> {
         let (_, body) = self.call(Op::Batch, body).await?;
         let frames = wire::frames(&body)?;
@@ -996,7 +912,7 @@ impl Client {
     }
 }
 
-/// Items for one [`Client::batch`] call, in the order they are added.
+/// Items for one [`Cluster::batch`] call, in the order they are added.
 /// Each method hands back the [`Slot`] that reads its answer from the
 /// [`Outcome`].
 #[derive(Default)]
@@ -1153,32 +1069,32 @@ impl Batch {
     }
 
     /// Remove `key` and answer with the value it held, decoded as `V` when
-    /// the outcome is read, as [`Client::getdel`] does.
+    /// the outcome is read, as [`Cluster::getdel`] does.
     pub fn getdel<V: DeserializeOwned>(&mut self, key: impl AsRef<[u8]>) -> Slot<Option<V>> {
         self.enc.getdel(key.as_ref());
         self.slot()
     }
 
-    /// Give `key` a TTL of `ttl`, as [`Client::expire`] does.
+    /// Give `key` a TTL of `ttl`, as [`Cluster::expire`] does.
     pub fn expire(&mut self, key: impl AsRef<[u8]>, ttl: Duration) -> Slot<bool> {
         self.enc.expire(key.as_ref(), ttl_ms(ttl));
         self.slot()
     }
 
-    /// Take the TTL off `key`, as [`Client::persist`] does.
+    /// Take the TTL off `key`, as [`Cluster::persist`] does.
     pub fn persist(&mut self, key: impl AsRef<[u8]>) -> Slot<bool> {
         self.enc.persist(key.as_ref());
         self.slot()
     }
 
-    /// When `key` expires, as [`Client::ttl`] answers.
+    /// When `key` expires, as [`Cluster::ttl`] answers.
     pub fn ttl(&mut self, key: impl AsRef<[u8]>) -> Slot<Option<Expiry>> {
         self.enc.ttl(key.as_ref());
         self.slot()
     }
 }
 
-/// When a cached key expires, as [`Client::ttl`] answers.
+/// When a cached key expires, as [`Cluster::ttl`] answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Expiry {
     /// It has no TTL.

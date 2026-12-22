@@ -45,7 +45,4 @@ function decompress(stored: Uint8Array): Uint8Array {
   return new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
 }
 
-/** Compress values longer than `threshold` bytes; decompress any. */
-export function lz4(threshold: number): Compression {
-  return { threshold, compress, decompress };
-}
+export const lz4: Compression = { compress, decompress };
