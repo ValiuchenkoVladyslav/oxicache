@@ -2,7 +2,10 @@
 name = "oxicache-wire"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
 description = "Binary wire format shared by the oxicache server and client"
 
 [dependencies]

@@ -23,8 +23,7 @@
   `set(..).ex(ttl).if_absent()` in Rust, `add(k, v, { ttl })` in TypeScript.
 - **Millisecond TTLs.** `SETEX` gives an entry a time to live; `EXPIRE`, `PERSIST` and `TTL`
   change it, take it off and read it back without touching the value, as memcached's `touch`
-  does. Expired entries go before live
-  ones are evicted: every eviction checks both queue fronts, and a shard is searched whole for
+  does. Expired entries go before live ones are evicted: every eviction checks both queue fronts, and a shard is searched whole for
   them at most once per quarter of its entries in writes, so one that expired since may wait.
 - **The capacity bounds the process.** A chunk is as long as its entry (rounded up to 16
   bytes), chunks of every size are carved from one pool, and entries are moved out of sparsely
@@ -75,6 +74,10 @@ OXICACHE_TOKEN=s3cret cargo run --release -p oxicache-server -- --http-addr 0.0.
 | `--max-conns` | `OXICACHE_MAX_CONNS` | `10000` | at most this many open connections, TCP and HTTP together |
 | `--tls-cert` | `OXICACHE_TLS_CERT` | unset (plain) | PEM file with the server's certificate chain and private key; set, both listeners speak TLS |
 | `--snapshot` | `OXICACHE_SNAPSHOT` | unset (start empty) | keep the cache in this file across restarts ([below](#warm-restarts)) |
+
+The server logs to stdout, from `info` up; `RUST_LOG` changes that (`RUST_LOG=warn`). At startup it
+raises its soft limit on open files to what `--max-conns` takes; it warns if the hard limit
+(`ulimit -Hn`, systemd's `LimitNOFILE`) is below that.
 
 On glibc systems, run the server with `GLIBC_TUNABLES=glibc.malloc.tcache_count=1024` — worth up
 to −20 % server CPU per request under eviction-heavy load (docs/performance.md). The `Dockerfile`
@@ -481,6 +484,10 @@ The pre-commit hook (`.husky/pre-commit`), and CI with it, runs `cargo fmt --che
 `clippy -D warnings`, `cargo doc` with `-D warnings`, `cargo build`, `cargo test` (with all
 features, then the client without them), then the TypeScript type check, `bun build`,
 `biome check` and `bun test`.
+
+CI also checks that the bench harnesses and fuzz targets, which are workspaces of their own,
+still compile, that the crates build on the Rust version they declare (`rust-version` in
+`Cargo.toml`), `cargo deny check`, and that the container image builds, serves and stops cleanly.
 
 ### Dynamic checks
 

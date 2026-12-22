@@ -1,4 +1,4 @@
-# Mirrors .husky/pre-commit: the same commands, in the same order.
+# The `ci` job mirrors .husky/pre-commit: the same commands, in the same order.
 name: ci
 
 on:
@@ -6,6 +6,9 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -26,6 +29,8 @@ jobs:
           # (dependabot reads it too).
           bun-version-file: package.json
       - run: bun install --frozen-lockfile
+      # Fails if Cargo.lock is out of date; the commands below would update it.
+      - run: cargo fetch --locked
 
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
@@ -41,3 +46,43 @@ jobs:
       - run: bun run --cwd packages/client-ts build
       - run: bunx biome check
       - run: bun test
+
+  # What the workspace build never compiles, so that it does not rot.
+  extras:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo check --locked
+        working-directory: bench/engine
+      - run: cargo check --locked
+        working-directory: bench/hitratio
+      - run: cargo check
+        working-directory: fuzz
+      # the oldest Rust the crates say they support
+      - run: |
+          msrv=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          rustup toolchain install "$msrv" --profile minimal
+          cargo "+$msrv" check --workspace --all-features --locked
+
+  deny:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: EmbarkStudios/cargo-deny-action@v2
+
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -t oxicache .
+      # Docker's default seccomp profile refuses io_uring (README, Container).
+      - run: |
+          docker run -d --name oxicache --network host --security-opt seccomp=unconfined \
+            -e OXICACHE_TOKEN=ci -e OXICACHE_HTTP_ADDR=127.0.0.1:4434 oxicache
+          curl -fsS --retry 10 --retry-delay 1 --retry-connrefused http://127.0.0.1:4434/health
+          docker stop -t 10 oxicache
+          docker logs oxicache
+          test "$(docker inspect -f '{{.State.ExitCode}}' oxicache)" = 0

@@ -7,6 +7,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT"
+repository = "https://github.com/ValiuchenkoVladyslav/oxicache"
 
 # Only what more than one crate uses; each crate adds the tokio features it needs.
 [workspace.dependencies]
