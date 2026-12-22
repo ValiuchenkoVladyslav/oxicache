@@ -156,30 +156,31 @@ impl Dns {
             #[cfg(feature = "dns")]
             Source::Srv { name, nameserver } => (&*name, srv(name, *nameserver).await),
         };
-        let context = |e: io::Error| io::Error::new(e.kind(), format!("dns lookup of {name}: {e}"));
-        let (servers, ttl) = found.map_err(context)?;
-        let servers = servers
-            .iter()
-            .map(|s| {
-                canonical(s).map_err(|why| {
-                    context(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("server {s:?}: {why}"),
-                    ))
+        found
+            .and_then(|(servers, ttl)| {
+                Ok(Answer {
+                    servers: named(&servers)?,
+                    refresh: self.refresh.or(ttl).unwrap_or(REFRESH),
                 })
             })
-            .collect::<io::Result<BTreeSet<_>>>()?;
-        if servers.is_empty() {
-            return Err(context(io::Error::new(
-                io::ErrorKind::NotFound,
-                "no servers in the answer",
-            )));
-        }
-        Ok(Answer {
-            servers,
-            refresh: self.refresh.or(ttl).unwrap_or(REFRESH),
-        })
+            .map_err(|e| io::Error::new(e.kind(), format!("dns lookup of {name}: {e}")))
     }
+}
+
+/// The canonical names of `servers`, of which there has to be one.
+fn named(servers: &[String]) -> io::Result<BTreeSet<String>> {
+    if servers.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no servers in the answer",
+        ));
+    }
+    let name = |s: &String| {
+        canonical(s).map_err(|why| {
+            io::Error::new(io::ErrorKind::InvalidData, format!("server {s:?}: {why}"))
+        })
+    };
+    servers.iter().map(name).collect()
 }
 
 /// The servers a lookup found, and how long the answer is good for if it
@@ -264,7 +265,7 @@ pub(crate) struct Members {
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Change {
     pub(crate) joined: Vec<String>,
-    pub(crate) left: Vec<String>,
+    pub(crate) left: BTreeSet<String>,
 }
 
 impl Members {
@@ -280,23 +281,23 @@ impl Members {
     /// in a row would then say no more than one.
     pub(crate) fn answer(&mut self, servers: &BTreeSet<String>, scheduled: bool) -> Change {
         let mut change = Change::default();
-        self.missing.retain(|name, missing| {
-            if servers.contains(name) {
-                *missing = 0;
-            } else if scheduled {
-                *missing += 1;
-                if *missing >= self.remove_after.get() {
-                    change.left.push(name.clone());
-                    return false;
-                }
-            }
-            true
-        });
         for name in servers {
-            if !self.missing.contains_key(name) {
-                self.missing.insert(name.clone(), 0);
+            if self.missing.insert(name.clone(), 0).is_none() {
                 change.joined.push(name.clone());
             }
+        }
+        if scheduled {
+            self.missing.retain(|name, missing| {
+                if servers.contains(name) {
+                    return true;
+                }
+                *missing += 1;
+                let stays = *missing < self.remove_after.get();
+                if !stays {
+                    change.left.insert(name.clone());
+                }
+                stays
+            });
         }
         change
     }

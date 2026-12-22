@@ -5,6 +5,7 @@
 //! another server is cold there.
 
 use std::cell::OnceCell;
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -20,7 +21,7 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use crate::cmd::{Decode, Pending, Via};
-use crate::dns::{Change, Dns, Members};
+use crate::dns::{Answer, Dns, Members};
 use crate::ring::{Ring, canonical};
 use crate::{Addr, Batch, Body, Client, Error, Expiry, Get, Outcome, Result, Set, Tls};
 
@@ -318,13 +319,13 @@ impl Inner {
 
     /// Put `joined` on the ring and take the servers named in `left` off
     /// it; the others keep their connection and their health.
-    fn swap(&self, joined: Vec<Arc<Node>>, left: &[String]) {
+    fn swap(&self, joined: Vec<Arc<Node>>, left: &BTreeSet<String>) {
         // Only `watch` replaces the view, so it is still this one below.
         let mut nodes: Vec<_> = self
             .view()
             .nodes
             .iter()
-            .filter(|n| !left.iter().any(|l| **l == *n.name))
+            .filter(|n| !left.contains(&*n.name))
             .cloned()
             .collect();
         nodes.extend(joined);
@@ -347,16 +348,11 @@ const LOOKUP_GAP: Duration = Duration::from_secs(5);
 const JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Look `dns` up again `refresh` after the last scheduled lookup, and
-/// sooner when a server is dropped, and keep the ring at what `members`
-/// makes of the answers. Ends once the cluster is gone.
-async fn watch(
-    inner: Weak<Inner>,
-    wake: Arc<Notify>,
-    mut dns: Dns,
-    dial: Dial,
-    mut members: Members,
-    mut refresh: Duration,
-) {
+/// sooner when a server is dropped, and keep the ring at what [`Members`]
+/// makes of the answers after `first`. Ends once the cluster is gone.
+async fn watch(inner: Weak<Inner>, wake: Arc<Notify>, mut dns: Dns, dial: Dial, first: Answer) {
+    let mut members = Members::new(&first.servers, dns.remove_after);
+    let mut refresh = first.refresh;
     let mut last = Instant::now();
     let mut due = last + refresh;
     loop {
@@ -372,43 +368,38 @@ async fn watch(
             }
         };
         // Failures up to now are what this lookup answers.
-        tokio::select! {
-            biased;
-            () = wake.notified() => {}
-            () = std::future::ready(()) => {}
-        }
+        let _ = tokio::time::timeout(Duration::ZERO, wake.notified()).await;
         if inner.strong_count() == 0 {
             return;
         }
         let answer = dns.lookup().await;
         last = Instant::now();
-        let mut change = match &answer {
-            Ok(answer) => {
-                refresh = answer.refresh;
-                members.answer(&answer.servers, scheduled)
-            }
+        if let Ok(answer) = &answer {
+            refresh = answer.refresh;
+        }
+        if scheduled {
+            due = last + refresh;
+        }
+        let mut change = match answer {
+            Ok(answer) => members.answer(&answer.servers, scheduled),
             // Not an answer: the servers there are stay.
             Err(_e) => {
                 #[cfg(feature = "tracing")]
                 tracing::warn!(error = %_e, "discovery failed, keeping the servers");
-                Change::default()
+                continue;
             }
         };
-        if scheduled {
-            due = last + refresh;
-        }
-        if answer.is_ok() {
+        // A refused token, say, kills a client for good, but the server may
+        // be another by now: it leaves and joins anew.
+        {
             let Some(inner) = inner.upgrade() else { return };
-            // A refused token, say, kills a client for good, but the server
-            // may be another by now: it leaves and joins anew.
             for node in &inner.view().nodes {
-                if node.client.is_dead() && !change.left.iter().any(|l| **l == *node.name) {
-                    change.left.push(node.name.to_string());
+                if node.client.is_dead() && change.left.insert(node.name.to_string()) {
                     change.joined.push(node.name.to_string());
                 }
             }
         }
-        if change == Change::default() {
+        if change.joined.is_empty() && change.left.is_empty() {
             continue;
         }
         let mut pings = JoinSet::new();
@@ -416,11 +407,12 @@ async fn watch(
             let node = dial.node(name);
             pings.spawn(async move {
                 let ping = tokio::time::timeout(JOIN_TIMEOUT, node.client.ping()).await;
+                let up = matches!(ping, Ok(Ok(())));
                 #[cfg(feature = "tracing")]
-                if !matches!(ping, Ok(Ok(()))) {
+                if !up {
                     tracing::warn!(server = %node.name, ?ping, "a server joins down");
                 }
-                (node, matches!(ping, Ok(Ok(()))))
+                (node, up)
             });
         }
         let joined = pings.join_all().await;
@@ -577,14 +569,12 @@ impl Cluster {
         let answer = dns.lookup().await?;
         let cluster = Self::of(&answer.servers, &dial, failover);
         cluster.open().await?;
-        let members = Members::new(&answer.servers, dns.remove_after);
         tokio::spawn(watch(
             Arc::downgrade(&cluster.inner),
             cluster.inner.wake.clone(),
             dns,
             dial,
-            members,
-            answer.refresh,
+            answer,
         ));
         Ok(cluster)
     }

@@ -163,7 +163,7 @@ class Member {
   /** Requests under way. */
   private active = 0;
   /** Off the ring: closed once nothing is under way. */
-  private leaving: ((m: Member) => void) | null = null;
+  private leaving: (() => void) | null = null;
 
   constructor(
     /** What the ring hashes, and what the cluster reports, by its name. */
@@ -295,13 +295,13 @@ class Member {
 
   end(): void {
     this.active--;
-    if (this.active === 0) this.leaving?.(this);
+    if (this.active === 0) this.leaving?.();
   }
 
   /** Off the ring: call `idle` once the requests under way are answered. */
-  leave(idle: (m: Member) => void): void {
+  leave(idle: () => void): void {
     this.leaving = idle;
-    if (this.active === 0) idle(this);
+    if (this.active === 0) idle();
   }
 
   close(reason: ClosedError): void {

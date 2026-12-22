@@ -126,13 +126,26 @@ fn serve_with(addr: &str, token: &str) -> Running {
         .start()
 }
 
+fn name(server: &Running) -> String {
+    format!("localhost:{}", server.local_addr().port())
+}
+
 fn names(servers: &[&Running]) -> Vec<String> {
-    let mut names: Vec<_> = servers
-        .iter()
-        .map(|s| format!("localhost:{}", s.local_addr().port()))
-        .collect();
+    let mut names: Vec<_> = servers.iter().map(|s| name(s)).collect();
     names.sort_unstable();
     names
+}
+
+/// Dropping a server joins its threads.
+async fn stop(server: Running) {
+    tokio::task::spawn_blocking(move || drop(server))
+        .await
+        .unwrap();
+}
+
+/// Wait until `server` is on `c`'s list as one that is down.
+async fn joined_down(c: &Cluster, server: &str) {
+    until(|| format!("{c:?}").contains(&format!("{server} down"))).await;
 }
 
 fn live(c: &Cluster) -> Vec<String> {
@@ -179,7 +192,7 @@ async fn the_ring_follows_the_records() {
     ns.set(ports(&[&a, &b, &c]));
     until(|| cluster.live().len() == 3).await;
     assert_eq!(live(&cluster), names(&[&a, &b, &c]));
-    let new = names(&[&c]).remove(0);
+    let new = name(&c);
     for i in 0..200 {
         let key = format!("key:{i}");
         let want = (cluster.node_for(&key) != new).then_some(i);
@@ -237,9 +250,9 @@ async fn a_failed_server_is_looked_up_at_once() {
     let cluster = Cluster::discover_with(dns, None, "t", Some(failover), KEEPALIVE)
         .await
         .unwrap();
-    let key = key_on(&cluster, &names(&[&a])[0]);
+    let key = key_on(&cluster, &name(&a));
     ns.set(ports(&[&b, &c]));
-    tokio::task::spawn_blocking(move || drop(a)).await.unwrap();
+    stop(a).await;
     cluster.get::<u8>(&key).await.unwrap_err();
     until(|| cluster.live().len() == 2).await;
     assert_eq!(live(&cluster), names(&[&b, &c]));
@@ -267,11 +280,9 @@ async fn a_server_that_refused_the_token_is_let_in_once_it_takes_it() {
         .unwrap();
     let both = names(&[&a, &wrong]);
     ns.set(ports(&[&a, &wrong]));
-    let name = names(&[&wrong]).remove(0);
-    until(|| format!("{c:?}").contains(&format!("{name} down"))).await;
-    tokio::task::spawn_blocking(move || drop(wrong))
-        .await
-        .unwrap();
+    let name = name(&wrong);
+    joined_down(&c, &name).await;
+    stop(wrong).await;
     let _right = serve_with(&addr.to_string(), "t");
     until(|| live(&c) == both).await;
     c.set(key_on(&c, &name), 1u8).await.unwrap();
@@ -284,11 +295,11 @@ async fn a_server_that_joins_down_starts_out_of_the_ring() {
     let c = Cluster::discover(ns.dns().refresh(TICK), "t")
         .await
         .unwrap();
-    let down = names(&[&b]).remove(0);
+    let down = name(&b);
     let records = ports(&[&a, &b]);
-    tokio::task::spawn_blocking(move || drop(b)).await.unwrap();
+    stop(b).await;
     ns.set(records);
-    until(|| format!("{c:?}").contains(&format!("{down} down"))).await;
+    joined_down(&c, &down).await;
     assert_eq!(live(&c), names(&[&a]));
 }
 

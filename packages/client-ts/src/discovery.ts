@@ -28,7 +28,7 @@ export interface Discovery {
 
 /** The least time between two lookups when failing servers ask for them; a
  * second failure within it waits for its end. */
-export const LOOKUP_GAP_MS = 5_000;
+const LOOKUP_GAP_MS = 5_000;
 
 /** The longest `setTimeout` waits; past it, it does not wait at all. */
 const MAX_TIMEOUT_MS = 2 ** 31 - 1;
@@ -42,7 +42,7 @@ export interface Change {
 
 /** The servers on the ring, each with the scheduled answers in a row it has
  * been missing from. */
-export class Members {
+class Members {
   private readonly missing: Map<string, number>;
 
   constructor(
@@ -62,15 +62,14 @@ export class Members {
     const left = new Set<string>();
     const now = new Set(servers.map((s) => s.name));
     for (const [name, times] of this.missing) {
-      if (now.has(name)) this.missing.set(name, 0);
-      else if (scheduled) {
-        if (times + 1 >= this.removeAfter) {
-          this.missing.delete(name);
-          left.add(name);
-        } else this.missing.set(name, times + 1);
+      if (!scheduled || now.has(name)) continue;
+      this.missing.set(name, times + 1);
+      if (times + 1 >= this.removeAfter) {
+        this.missing.delete(name);
+        left.add(name);
       }
     }
-    for (const s of joined) this.missing.set(s.name, 0);
+    for (const name of now) this.missing.set(name, 0);
     return { joined, left };
   }
 }
@@ -112,13 +111,12 @@ export function checkDiscovery(d: Discovery): void {
 export class Watcher {
   private readonly members: Members;
   private timer: ReturnType<typeof setTimeout> | undefined;
-  /** Cancels the lookup under way. */
+  /** Cancels the lookup under way, if there is one. */
   private abort: AbortController | null = null;
   /** When the last lookup ended, and when the next scheduled one is, by
    * `performance.now()`: the wall clock may be set back. */
   private last = performance.now();
   private due: number;
-  private busy: boolean = false;
   private hurried: boolean = false;
   private stopped: boolean = false;
 
@@ -136,7 +134,7 @@ export class Watcher {
   hurry(): void {
     if (this.hurried) return;
     this.hurried = true;
-    if (!this.busy) this.plan();
+    if (this.abort === null) this.plan();
   }
 
   stop(): void {
@@ -169,11 +167,11 @@ export class Watcher {
   }
 
   private async look(scheduled: boolean): Promise<void> {
-    this.busy = true;
     this.hurried = false;
-    this.abort = new AbortController();
+    const abort = new AbortController();
+    this.abort = abort;
     try {
-      const servers = await lookup(this.discovery, this.abort.signal);
+      const servers = await lookup(this.discovery, abort.signal);
       if (this.stopped) return;
       const change = this.members.answer(servers, scheduled);
       if (change.joined.length > 0 || change.left.size > 0)
@@ -181,7 +179,7 @@ export class Watcher {
     } catch (e) {
       if (!this.stopped) this.report(e);
     } finally {
-      this.busy = false;
+      this.abort = null;
       this.last = performance.now();
       if (scheduled) this.due = this.last + this.discovery.refreshMs;
       this.plan();
