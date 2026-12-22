@@ -88,6 +88,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "lz4_flex"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f56455fff36934a9500d69062aec1c77037179b6f0669e4d5d6b72b84722d6a3"
+
+[[package]]
 name = "mio"
 version = "1.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -124,6 +130,7 @@ name = "oxicache-client"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "lz4_flex",
  "murmur3",
  "oxicache-wire",
  "rmp-serde",

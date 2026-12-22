@@ -7,9 +7,8 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createSocket } from "node:dgram";
 import { dns } from "../src/dns";
 import {
-  Client,
+  type Client,
   ClosedError,
-  type ClusterTransport,
   cluster,
   type Discovery,
   type NodeAddr,
@@ -123,10 +122,10 @@ async function until(done: () => boolean): Promise<void> {
   }
 }
 
-function keyOn(t: ClusterTransport, name: string): string {
+function keyOn(c: Client, name: string): string {
   return must(
     Array.from({ length: 10_000 }, (_, i) => `key:${i}`).find(
-      (k) => t.nodeFor(k) === name,
+      (k) => c.nodeFor(k) === name,
     ),
   );
 }
@@ -134,37 +133,37 @@ function keyOn(t: ClusterTransport, name: string): string {
 describe("a discovered cluster", () => {
   test("has the ring of the same servers listed", async () => {
     const w = new World(["b:1", "a:1", "b:1"], NEVER);
-    const t = await cluster({ discover: w, open: w.open });
+    const c = await cluster({ discover: w, open: w.open });
     const listed = await cluster({
       servers: ["a:1", "b:1"].map(at),
       open: w.open,
     });
-    expect(t.live()).toEqual(["a:1", "b:1"]);
+    expect(c.live()).toEqual(["a:1", "b:1"]);
     for (let i = 0; i < 200; i++) {
-      expect(t.nodeFor(`key:${i}`)).toBe(listed.nodeFor(`key:${i}`));
+      expect(c.nodeFor(`key:${i}`)).toBe(listed.nodeFor(`key:${i}`));
     }
-    t.close();
+    c.close();
   });
 
   test("a server joins at once and leaves after several answers", async () => {
     const w = new World(["a:1", "b:1"], 20);
-    const t = await cluster({ discover: w, open: w.open });
+    const c = await cluster({ discover: w, open: w.open });
     w.found = ["c:1", "a:1"];
-    await until(() => t.live().length === 3);
-    expect(t.live()).toEqual(["a:1", "b:1", "c:1"]);
+    await until(() => c.live().length === 3);
+    expect(c.live()).toEqual(["a:1", "b:1", "c:1"]);
     const joined = w.lookups;
-    await until(() => t.live().length === 2);
+    await until(() => c.live().length === 2);
     expect(w.lookups - joined).toBeGreaterThanOrEqual(1);
-    expect(t.live()).toEqual(["a:1", "c:1"]);
+    expect(c.live()).toEqual(["a:1", "c:1"]);
     expect(w.only("b:1").isOpen).toBe(false);
     // The one that stayed was never reopened.
     expect(w.only("a:1").isOpen).toBe(true);
-    t.close();
+    c.close();
   });
 
   test("one answer without a server does not take it off", async () => {
     const w = new World(["a:1", "b:1"]);
-    const t = await cluster({ discover: w, open: w.open });
+    const c = await cluster({ discover: w, open: w.open });
     const answers = [["a:1"], ["a:1"], ["a:1", "b:1"]];
     let i = 0;
     w.lookup = () => {
@@ -172,25 +171,25 @@ describe("a discovered cluster", () => {
       return Promise.resolve(must(answers[i++ % 3]).map(at));
     };
     await w.looks(12);
-    expect(t.live()).toEqual(["a:1", "b:1"]);
+    expect(c.live()).toEqual(["a:1", "b:1"]);
     expect(w.only("b:1").isOpen).toBe(true);
-    t.close();
+    c.close();
   });
 
   test("an empty answer or a failed lookup changes nothing", async () => {
     const w = new World(["a:1", "b:1"], 5, 1);
-    const t = await cluster({ discover: w, open: w.open });
+    const c = await cluster({ discover: w, open: w.open });
     w.found = [];
     await w.looks(3);
     expect(String(w.errors[0])).toMatch(NO_SERVERS);
     w.error = new Error("SERVFAIL");
     await w.looks(3);
     expect(w.errors.at(-1)).toBe(w.error);
-    expect(t.live()).toEqual(["a:1", "b:1"]);
+    expect(c.live()).toEqual(["a:1", "b:1"]);
     w.error = null;
     w.found = ["a:1"];
-    await until(() => t.live().length === 1);
-    t.close();
+    await until(() => c.live().length === 1);
+    c.close();
   });
 
   test("a first lookup that fails or finds nothing rejects", async () => {
@@ -222,47 +221,45 @@ describe("a discovered cluster", () => {
 
   test("a request under way finishes on a server that left", async () => {
     const w = new World(["a:1", "b:1"], 5, 1);
-    const t = await cluster({ discover: w, open: w.open });
-    const c = await Client.connect(t);
+    const c = await cluster({ discover: w, open: w.open });
     const b = w.only("b:1");
     const { promise, resolve } = Promise.withResolvers<void>();
     b.hold = promise;
-    const call = c.get(keyOn(t, "b:1"));
+    const call = c.get(keyOn(c, "b:1"));
     w.found = ["a:1"];
-    await until(() => t.live().length === 1);
+    await until(() => c.live().length === 1);
     expect(b.isOpen).toBe(true);
     resolve();
     expect(await call).toBeNull();
     expect(b.isOpen).toBe(false);
-    t.close();
+    c.close();
   });
 
   test("a server that joins down or silent starts out of the ring", async () => {
     const w = new World(["a:1"]);
-    const t = await cluster({ discover: w, open: w.open });
+    const c = await cluster({ discover: w, open: w.open });
     w.down.add("b:1");
     w.silent.add("c:1");
     w.found = ["a:1", "b:1", "c:1"];
     const before = w.lookups;
     // The next lookup waits for the two to be tried.
     await until(() => w.lookups >= before + 2);
-    expect(t.live()).toEqual(["a:1"]);
-    expect(t.nodeFor("key")).toBe("a:1");
-    t.close();
+    expect(c.live()).toEqual(["a:1"]);
+    expect(c.nodeFor("key")).toBe("a:1");
+    c.close();
   });
 
   test("a failed server is looked up at once, however far the timer", async () => {
     const w = new World(["a:1", "b:1"], NEVER);
     const failover = { failures: 1, retryMs: NEVER };
-    const t = await cluster({ discover: w, open: w.open, failover });
-    const c = await Client.connect(t);
+    const c = await cluster({ discover: w, open: w.open, failover });
     w.only("a:1").fail = new ClosedError();
     w.found = ["b:1", "c:1"];
-    await expect(c.get(keyOn(t, "a:1"))).rejects.toBeInstanceOf(ClosedError);
-    await until(() => t.live().length === 2);
-    expect(t.live()).toEqual(["b:1", "c:1"]);
+    await expect(c.get(keyOn(c, "a:1"))).rejects.toBeInstanceOf(ClosedError);
+    await until(() => c.live().length === 2);
+    expect(c.live()).toEqual(["b:1", "c:1"]);
     expect(w.lookups).toBe(2);
-    t.close();
+    c.close();
   }, 15_000);
 
   test("an onError that throws does not end the lookups", async () => {
@@ -270,7 +267,7 @@ describe("a discovered cluster", () => {
     const onError = () => {
       throw new Error("mine");
     };
-    const t = await cluster({
+    const c = await cluster({
       discover: { ...w, onError, lookup: () => w.lookup() },
       open: w.open,
     });
@@ -279,14 +276,14 @@ describe("a discovered cluster", () => {
     console.warn = (...args) => warned.push(args);
     w.error = new Error("SERVFAIL");
     await w.looks(3);
-    t.close();
+    c.close();
     console.warn = warn;
     expect(warned.length).toBeGreaterThan(1);
   });
 
   test("close aborts a lookup under way", async () => {
     const w = new World(["a:1"]);
-    const t = await cluster({ discover: w, open: w.open });
+    const c = await cluster({ discover: w, open: w.open });
     let signal: AbortSignal | undefined;
     w.lookup = (s?: AbortSignal) => {
       signal = s;
@@ -294,18 +291,18 @@ describe("a discovered cluster", () => {
     };
     await until(() => signal !== undefined);
     expect(signal?.aborted).toBe(false);
-    t.close();
+    c.close();
     expect(signal?.aborted).toBe(true);
   });
 
   test("a server that moves is reconnected and keeps its keys", async () => {
     const w = new World([{ name: "n", addr: "a:1" }, "b:1"]);
-    const t = await cluster({ discover: w, open: w.open });
-    const key = keyOn(t, "n");
+    const c = await cluster({ discover: w, open: w.open });
+    const key = keyOn(c, "n");
     w.found = [{ name: "n", addr: "c:1" }, "b:1"];
     await until(() => w.opened.has("c:1") && !w.only("a:1").isOpen);
-    expect(new Set(t.live())).toEqual(new Set(["b:1", "n"]));
-    expect(t.nodeFor(key)).toBe("n");
+    expect(new Set(c.live())).toEqual(new Set(["b:1", "n"]));
+    expect(c.nodeFor(key)).toBe("n");
     // Two servers with one name are no answer.
     w.found = [
       { name: "n", addr: "a:1" },
@@ -314,19 +311,18 @@ describe("a discovered cluster", () => {
     await until(() => w.errors.length > 0);
     expect(String(w.errors[0])).toContain("two servers named");
     expect(w.only("c:1").isOpen).toBe(true);
-    t.close();
+    c.close();
   });
 
   test("close ends the lookups, and closes servers off the ring too", async () => {
     const w = new World(["a:1", "b:1"], 5, 1);
-    const t = await cluster({ discover: w, open: w.open });
-    const c = await Client.connect(t);
+    const c = await cluster({ discover: w, open: w.open });
     const b = w.only("b:1");
     b.hold = Promise.withResolvers<void>().promise;
-    c.get(keyOn(t, "b:1")).catch(() => null);
+    c.get(keyOn(c, "b:1")).catch(() => null);
     w.found = ["a:1"];
-    await until(() => t.live().length === 1);
-    t.close();
+    await until(() => c.live().length === 1);
+    c.close();
     expect(b.isOpen).toBe(false);
     const { lookups } = w;
     await Bun.sleep(50);
@@ -475,18 +471,17 @@ describe("dns", () => {
     try {
       await expect(cluster({ discover, open })).rejects.toThrow(NO_DATA);
       ns.records.set(SRV, [srv(a.port)]);
-      const t = await cluster({ discover, open });
-      const c = await Client.connect(t);
-      expect(t.live()).toEqual([`localhost:${a.port}`]);
+      const c = await cluster({ discover, open });
+      expect(c.live()).toEqual([`localhost:${a.port}`]);
       ns.records.set(SRV, [srv(a.port), srv(b.port)]);
-      await until(() => t.live().length === 2);
-      const key = keyOn(t, `localhost:${b.port}`);
+      await until(() => c.live().length === 2);
+      const key = keyOn(c, `localhost:${b.port}`);
       await c.set(key, 7);
       ns.records.clear();
       await Bun.sleep(100);
       expect(await c.get<number>(key)).toBe(7);
       ns.records.set(SRV, [srv(b.port)]);
-      await until(() => t.live().length === 1);
+      await until(() => c.live().length === 1);
       expect(await c.get<number>(key)).toBe(7);
       c.close();
     } finally {

@@ -2,11 +2,11 @@ use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use oxicache_client::{Batch, Client, Error};
+use oxicache_client::{Batch, Cluster, Error};
 use oxicache_server::{Cache, Options, Running, Server};
 use serde::{Deserialize, Serialize};
 
-async fn start() -> (Running, Client) {
+async fn start() -> (Running, Cluster) {
     let cache = Arc::new(Cache::new(
         NonZeroUsize::new(64 << 20).unwrap(),
         NonZeroUsize::new(2).unwrap(),
@@ -15,7 +15,9 @@ async fn start() -> (Running, Client) {
     let server = Server::bind("127.0.0.1:0".parse().unwrap(), cache, opts)
         .unwrap()
         .start();
-    let client = Client::connect(server.local_addr(), "t").await.unwrap();
+    let client = Cluster::connect([("a", server.local_addr())], "t")
+        .await
+        .unwrap();
     (server, client)
 }
 
@@ -240,7 +242,9 @@ async fn values_are_msgpack_maps() {
         rmpv::Value::Map(vec![("x".into(), 1.into()), ("y".into(), "z".into())])
     );
     // And a map written as a generic value reads back as the struct.
-    let c2 = Client::connect(server.local_addr(), "t").await.unwrap();
+    let c2 = Cluster::connect([("a", server.local_addr())], "t")
+        .await
+        .unwrap();
     c2.set(
         "q",
         rmpv::Value::Map(vec![("x".into(), 1.into()), ("y".into(), "z".into())]),
@@ -307,14 +311,16 @@ async fn wrong_count_from_server_is_an_error() {
         let (hold, held) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
             let (mut s, _) = listener.accept().await.unwrap();
-            // Accept AUTH, then answer the request with the script.
-            let mut hdr = [0u8; 5];
-            s.read_exact(&mut hdr).await.unwrap();
-            let mut body = vec![0u8; oxicache_wire::decode_header(&hdr).1];
-            s.read_exact(&mut body).await.unwrap();
-            s.write_all(&oxicache_wire::encode_header(0, 0))
-                .await
-                .unwrap();
+            // Accept AUTH and the opening PING, then answer the request with the script.
+            for _ in 0..2 {
+                let mut hdr = [0u8; 5];
+                s.read_exact(&mut hdr).await.unwrap();
+                let mut body = vec![0u8; oxicache_wire::decode_header(&hdr).1];
+                s.read_exact(&mut body).await.unwrap();
+                s.write_all(&oxicache_wire::encode_header(0, 0))
+                    .await
+                    .unwrap();
+            }
             let mut hdr = [0u8; 5];
             s.read_exact(&mut hdr).await.unwrap();
             let mut body = vec![0u8; oxicache_wire::decode_header(&hdr).1];
@@ -339,7 +345,7 @@ async fn wrong_count_from_server_is_an_error() {
     let mut reply = oxicache_wire::encode_header(0, 4).to_vec();
     reply.extend_from_slice(&0u32.to_le_bytes());
     let (addr, fake) = scripted(reply).await;
-    let c = Client::connect(addr, "t").await.unwrap();
+    let c = Cluster::connect([("a", addr)], "t").await.unwrap();
     let mut b = Batch::new();
     b.get::<String>("a");
     b.del("b");
@@ -351,7 +357,7 @@ async fn wrong_count_from_server_is_an_error() {
     reply.extend_from_slice(&1u32.to_le_bytes());
     reply.extend_from_slice(&oxicache_wire::encode_header(0, 0));
     let (addr, fake) = scripted(reply).await;
-    let c = Client::connect(addr, "t").await.unwrap();
+    let c = Cluster::connect([("a", addr)], "t").await.unwrap();
     let mut b = Batch::new();
     b.del("a");
     b.del("b");

@@ -49,11 +49,19 @@ export class ClosedError extends Error {
   }
 }
 
+/** LZ4 for values, as {@link Transport.compression} brings it. */
+export interface Compression {
+  /** An encoded value compressed, or as it is if that is no smaller. */
+  compress(value: Uint8Array): Uint8Array;
+  /** The encoded value of a stored one that was compressed. */
+  decompress(stored: Uint8Array): Uint8Array;
+}
+
 /**
  * Carries request frames to a server and brings response bodies back.
  * `@oxicache/client/transport/tcp` (`node:net` sockets, pipelined) and
  * `@oxicache/client/transport/http` (`fetch`) are the built-in ones; anything
- * with this shape can be handed to `Client.connect`.
+ * with this shape can be what a cluster's `open` returns.
  */
 export interface Transport {
   /**
@@ -83,6 +91,12 @@ export interface Transport {
    * protocol, or after `close()`). Left out, `!isOpen` is taken for it.
    */
   readonly isDead?: boolean;
+  /**
+   * Optional: LZ4 for values, where the runtime has it (`tcp`). When to
+   * compress is the cluster's `compressAbove`. Left out, as by `http`, a
+   * value another client compressed is logged as an error and read as a miss.
+   */
+  readonly compression?: Compression | undefined;
   /** Release the transport; in-flight and later requests reject with `ClosedError`. */
   close(): void;
 }

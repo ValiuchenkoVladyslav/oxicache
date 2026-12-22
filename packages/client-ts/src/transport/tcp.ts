@@ -20,8 +20,10 @@
 import { isIP, connect as netConnect, type Socket } from "node:net";
 import { checkServerIdentity, connect as tlsConnect } from "node:tls";
 import { joinAddr } from "../addr.js";
+import { lz4 } from "../lz4.js";
 import {
   ClosedError,
+  type Compression,
   isAnswer,
   StatusError,
   type TlsOptions,
@@ -372,6 +374,7 @@ export class TcpTransport implements Transport {
   private notBefore = 0;
   private reconnected = 0;
   private setbackCount = 0;
+  readonly compression: Compression = lz4;
 
   private constructor(
     private readonly host: string,

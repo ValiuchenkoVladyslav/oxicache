@@ -1,6 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import {
-  Client,
   ClosedError,
   HEADER_LEN,
   Op,
@@ -11,6 +10,7 @@ import {
 import { http } from "../src/transport/http";
 import { tcp } from "../src/transport/tcp";
 import { must } from "./must";
+import { over } from "./over";
 import { CA_PEM, SERVER_PEM, startServer, type TestServer } from "./server";
 
 const AUTH_FRAME = new Uint8Array([Op.Auth, 0, 0, 0, 0]);
@@ -23,7 +23,7 @@ describe("http transport e2e", () => {
   afterAll(() => server.stop());
 
   test("leases over http: 202 wins, 409 waits", async () => {
-    const c = await Client.connect(http({ ...server.http, token: "any" }));
+    const c = await over(http({ ...server.http, token: "any" }));
     const won = await c.get("hl", { lease: 10_000 });
     if (won.kind !== "won") throw new Error(`expected won, got ${won.kind}`);
     const wait = await c.get("hl", { lease: 10_000 });
@@ -37,7 +37,7 @@ describe("http transport e2e", () => {
   });
 
   test("add over http: 412 when the key is cached", async () => {
-    const c = await Client.connect(http({ ...server.http, token: "any" }));
+    const c = await over(http({ ...server.http, token: "any" }));
     expect(await c.add("hadd", { a: 1 }, { ttl: 60_000 })).toBe(true);
     expect(await c.add("hadd", { a: 2 })).toBe(false);
     expect(await c.get("hadd")).toEqual({ a: 1 });
@@ -48,7 +48,7 @@ describe("http transport e2e", () => {
   });
 
   test("expire, persist and ttl over http", async () => {
-    const c = await Client.connect(http({ ...server.http, token: "any" }));
+    const c = await over(http({ ...server.http, token: "any" }));
     expect(await c.expire("httl", 60_000)).toBe(false);
     expect(await c.ttl("httl")).toBeNull();
     await c.set("httl", 1);
@@ -69,7 +69,7 @@ describe("http transport e2e", () => {
   });
 
   test("get/set/del/batch, values are binary msgpack", async () => {
-    const c = await Client.connect(http({ ...server.http, token: "any" }));
+    const c = await over(http({ ...server.http, token: "any" }));
     expect(c.isOpen).toBe(true);
     expect(await c.get("h")).toBeNull();
     await c.set("h", { id: 7, when: new Date(1234567890123), big: 2n ** 70n });
@@ -109,7 +109,7 @@ describe("http transport e2e", () => {
   });
 
   test("a ttl goes out as POST /setex and expires", async () => {
-    const c = await Client.connect(http({ ...server.http, token: "any" }));
+    const c = await over(http({ ...server.http, token: "any" }));
     await c.set("http:ttl", { a: 1 }, { ttl: 150 });
     await c.batch([op.set("http:ttl2", 2, { ttl: 150 })]);
     expect(await c.get<{ a: number }>("http:ttl")).toEqual({ a: 1 });
@@ -120,7 +120,7 @@ describe("http transport e2e", () => {
   });
 
   test("a ttl with a window goes out as POST /setxf", async () => {
-    const c = await Client.connect(http({ ...server.http, token: "any" }));
+    const c = await over(http({ ...server.http, token: "any" }));
     await c.set("http:xf", 1, { ttl: 3_600_000, early: 10 });
     await c.batch([op.set("http:xf2", 2, { ttl: 3_600_000, early: 10 })]);
     expect(await c.get<number>("http:xf")).toBe(1);
@@ -129,7 +129,7 @@ describe("http transport e2e", () => {
 
   test("ping round-trips as POST /ping", async () => {
     const transport = http({ ...server.http, token: "any" });
-    const c = await Client.connect(transport);
+    const c = await over(transport);
     await c.ping();
     await transport.ping();
     c.close();
@@ -137,7 +137,7 @@ describe("http transport e2e", () => {
   });
 
   test("large values", async () => {
-    const c = await Client.connect(http({ ...server.http, token: "any" }));
+    const c = await over(http({ ...server.http, token: "any" }));
     const big = new Uint8Array(4 << 20).fill(3);
     await c.set("hbig", big);
     const got = must(await c.get<Uint8Array>("hbig"));
@@ -196,30 +196,38 @@ describe("http transport e2e", () => {
   });
 
   test("close rejects a call in flight", async () => {
+    // The ping a client opens with is answered.
+    const pinged = (url: unknown) =>
+      String(url).endsWith("/ping")
+        ? Promise.resolve(new Response())
+        : undefined;
     // A fetch that ignores the abort signal, and one that honours it.
     let release: () => void = () => undefined;
-    const slow = await Client.connect(
+    const slow = await over(
       http({
         host: "cache.example",
         port: 80,
         token: "t",
-        fetch: () =>
+        fetch: (url) =>
+          pinged(url) ??
           new Promise((resolve) => {
             release = () => resolve(new Response(new Uint8Array([0xc3])));
           }),
       }),
     );
     const late = slow.get("k");
+    await Bun.sleep(0); // sent
     slow.close();
     release();
     await expect(late).rejects.toBeInstanceOf(ClosedError);
     const signals: AbortSignal[] = [];
-    const real = await Client.connect(
+    const real = await over(
       http({
         host: "cache.example",
         port: 80,
         token: "t",
-        fetch: (_url, init) =>
+        fetch: (url, init) =>
+          pinged(url) ??
           new Promise((_resolve, reject) => {
             const signal = must(init.signal ?? undefined);
             signals.push(signal);
@@ -232,6 +240,7 @@ describe("http transport e2e", () => {
     const hung = [real.get("k"), real.get("j")];
     // Both reject at once: handle the second before awaiting the first.
     const caught = hung.map((h) => h.catch((e: unknown) => e));
+    await Bun.sleep(0); // sent
     real.close();
     for (const e of await Promise.all(caught))
       expect(e).toBeInstanceOf(ClosedError);
@@ -280,13 +289,15 @@ describe("http token auth", () => {
     expect(
       (await fetch(`http://127.0.0.1:${server.httpPort}/health`)).status,
     ).toBe(200);
-    const c = await Client.connect(http({ ...server.http, token: "s3cre" }));
-    const err = await c.get("a").catch((e) => e);
+    const t = http({ ...server.http, token: "s3cre" });
+    const err = await over(t).catch((e) => e);
     expect(err).toBeInstanceOf(StatusError);
     expect((err as StatusError).status).toBe(Status.Unauthorized);
-    // Unlike TCP, a refused request does not end the transport.
-    expect(c.isOpen).toBe(true);
-    const ok = await Client.connect(http({ ...server.http, token: "s3cret" }));
+    // Which ended the cluster, and it the transport; the refusal does not.
+    const refused = http({ ...server.http, token: "s3cre" });
+    await expect(refused.ping()).rejects.toBeInstanceOf(StatusError);
+    expect(refused.isOpen).toBe(true);
+    const ok = await over(http({ ...server.http, token: "s3cret" }));
     await ok.set("a", 1);
     expect(await ok.get<number>("a")).toBe(1);
     ok.close();
@@ -303,7 +314,7 @@ describe("a token outside ASCII", () => {
 
   test("goes out as its UTF-8 bytes, as over TCP", async () => {
     let sent: string | undefined;
-    const c = await Client.connect(
+    const c = await over(
       http({
         host: "cache",
         port: 80,
@@ -320,11 +331,11 @@ describe("a token outside ASCII", () => {
   });
 
   test("the server takes it over HTTP and over TCP alike", async () => {
-    const h = await Client.connect(http({ ...server.http, token: TOKEN }));
+    const h = await over(http({ ...server.http, token: TOKEN }));
     await h.set("u", 1);
     expect(await h.get<number>("u")).toBe(1);
     h.close();
-    const t = await Client.connect(
+    const t = await over(
       tcp({ host: "127.0.0.1", port: server.port, token: TOKEN }),
     );
     expect(await t.get<number>("u")).toBe(1);
@@ -360,28 +371,23 @@ describe("http transport over tls", () => {
 
   test("a trusted CA gets through, an untrusted one does not", async () => {
     expect(server.http.tls).toBe(true);
-    const c = await Client.connect(
+    const c = await over(
       http({ ...server.http, token: "any", tls: { ca: CA_PEM } }),
     );
     await c.set("t", "secure");
     expect(await c.get<string>("t")).toBe("secure");
     c.close();
     // Without the CA the certificate is not trusted, and with the wrong
-    // name it is not the server's; plain http is refused. Connecting sends
-    // nothing on HTTP, so the first call is where each fails.
-    const bare = await Client.connect(http({ ...server.http, token: "any" }));
-    await expect(bare.get("t")).rejects.toThrow();
-    const wrongName = await Client.connect(
-      http({
-        ...server.http,
-        token: "any",
-        tls: { ca: CA_PEM, serverName: "example.com" },
-      }),
-    );
-    await expect(wrongName.get("t")).rejects.toThrow();
-    const plain = await Client.connect(
-      http({ ...server.http, tls: false, token: "any" }),
-    );
-    await expect(plain.get("t")).rejects.toThrow();
+    // name it is not the server's; plain http is refused.
+    for (const tls of [
+      true,
+      { ca: CA_PEM, serverName: "example.com" },
+      false,
+    ]) {
+      // biome-ignore lint/performance/noAwaitInLoops: one refusal at a time
+      await expect(
+        over(http({ ...server.http, tls, token: "any" })),
+      ).rejects.toThrow();
+    }
   });
 });

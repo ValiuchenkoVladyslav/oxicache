@@ -31,6 +31,12 @@ export type Encodable<T> = T extends Primitive
  */
 export const BIGINT_EXT = 0;
 
+/**
+ * First byte of a value stored LZ4-compressed: the one byte the MessagePack
+ * format never uses, so no plain value starts with it.
+ */
+export const LZ4_MARK = 0xc1;
+
 const utf8 = new TextEncoder();
 const utf8d = new TextDecoder();
 

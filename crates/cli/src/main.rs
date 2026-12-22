@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
-use oxicache_client::{Batch, Client, Expiry, Reply, ServerName, Slot, Tls};
+use oxicache_client::{Batch, Cluster, Expiry, Reply, ServerName, Slot, Tcp, Tls};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -208,7 +208,7 @@ fn parse_duration(s: &str) -> std::result::Result<Duration, String> {
 /// Runs `one` for a single key, or puts every key in one batch with `add`:
 /// one round trip either way.
 async fn per_key<T: Reply>(
-    client: &Client,
+    client: &Cluster,
     keys: &[String],
     one: impl AsyncFnOnce(&str) -> oxicache_client::Result<T>,
     add: impl Fn(&mut Batch, &str) -> Slot<T>,
@@ -437,7 +437,7 @@ async fn main() -> Result<()> {
 fn tls_for(host: &str, ca: Option<&std::path::Path>) -> Result<Option<Tls>> {
     let Some(ca) = ca else { return Ok(None) };
     let name = ServerName::try_from(host.trim_matches(['[', ']']).to_string())?;
-    Ok(Some(Tls::trusting(ca, name)?))
+    Ok(Some(Tls::trusting(ca)?.server_name(name)))
 }
 
 /// Largest report read; the real ones are a few KiB.
@@ -479,7 +479,7 @@ async fn fetch(
     let (status, body) = match tls {
         Some(tls) => {
             let conn = tokio_rustls::TlsConnector::from(tls.config)
-                .connect(tls.server_name, tcp)
+                .connect(tls.server_name.expect("set by tls_for"), tcp)
                 .await?;
             http_get(conn, &req).await
         }
@@ -606,15 +606,18 @@ fn bytes(b: u64) -> String {
     format!("{:.1} {unit}", b as f64 / div as f64)
 }
 
+/// A connection to the server at `addr`: a cluster of one.
 async fn connect(
     addr: SocketAddr,
     tls: Option<&Tls>,
     token: &[u8],
-) -> oxicache_client::Result<Client> {
-    match tls {
-        Some(tls) => Client::connect_tls(addr, tls.clone(), token).await,
-        None => Client::connect(addr, token).await,
+) -> oxicache_client::Result<Cluster> {
+    let mut tcp = Tcp::new(token);
+    if let Some(tls) = tls {
+        tcp = tcp.tls(tls.clone());
     }
+    let builder = Cluster::builder([("server", addr)], move |_, _, _| tcp.clone());
+    builder.connect().await
 }
 
 /// The bench's `keyspace` keys, `bench:` and a zero-padded index, laid

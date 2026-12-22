@@ -5,10 +5,9 @@
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import {
-  Client,
+  type Client,
   ClosedError,
   type ClusterOptions,
-  type ClusterTransport,
   cluster,
   DEFAULT_FAILOVER,
   type NodeAddr,
@@ -28,7 +27,14 @@ import {
   type Reply,
 } from "../src/wire";
 import { must } from "./must";
-import { freePort, startServer, type TestServer } from "./server";
+import { over } from "./over";
+import {
+  CA_PEM,
+  freePort,
+  SERVER_PEM,
+  startServer,
+  type TestServer,
+} from "./server";
 
 const EMPTY = new Uint8Array(0);
 const utf8 = new TextDecoder();
@@ -44,7 +50,6 @@ function u64Body(n: number): Uint8Array {
   new DataView(b.buffer).setBigUint64(0, BigInt(n), true);
   return b;
 }
-const AUTH = /AUTH/;
 const REPLIES = /replies/;
 const AT_LEAST_ONE = /at least one/;
 const DUPLICATE = /duplicate/;
@@ -187,12 +192,11 @@ function counted(servers: Fake[]): void {
 describe("routing", () => {
   test("every key goes to the server the ring names, and only there", async () => {
     const { fakes: servers, nodes } = fakes(3);
-    const t = await cluster({ ...opts(nodes) });
-    const c = await Client.connect(t);
+    const c = await cluster({ ...opts(nodes) });
     const keys = Array.from({ length: 200 }, (_, i) => `user:${i}`);
     await Promise.all(keys.map((k, i) => c.set(k, i)));
     for (const key of keys) {
-      const owner = t.nodeFor(key);
+      const owner = c.nodeFor(key);
       const holders = nodes
         .map((n, i) => (must(servers[i]).store.has(key) ? n.name : null))
         .filter((n) => n !== null);
@@ -200,17 +204,16 @@ describe("routing", () => {
     }
     expect(await c.get<number>("user:7")).toBe(7);
     expect(servers.every((s) => s.store.size > 0)).toBe(true);
-    expect(t.live()).toEqual(nodes.map((n) => n.name));
-    expect(t.isOpen).toBe(true);
+    expect(c.live()).toEqual(nodes.map((n) => n.name));
+    expect(c.isOpen).toBe(true);
   });
 
   test("one server takes everything, ring or no ring", async () => {
     const { fakes: servers, nodes } = fakes(1);
-    const t = await cluster({ ...opts(nodes) });
-    const c = await Client.connect(t);
+    const c = await cluster({ ...opts(nodes) });
     await c.set("a", 1);
     await c.set("b", 2);
-    expect(t.nodeFor("anything")).toBe("10.0.0.0:4433");
+    expect(c.nodeFor("anything")).toBe("10.0.0.0:4433");
     expect(must(servers[0]).store.size).toBe(2);
     expect(await c.del("a")).toBe(true);
     expect(await c.del("a")).toBe(false);
@@ -219,25 +222,23 @@ describe("routing", () => {
 
   test("keys are bytes, not only strings", async () => {
     const { nodes } = fakes(3);
-    const t = await cluster({ ...opts(nodes) });
-    const c = await Client.connect(t);
+    const c = await cluster({ ...opts(nodes) });
     const key = new TextEncoder().encode("user:7");
     await c.set(key, 7);
     expect(await c.get<number>(key)).toBe(7);
-    expect(t.nodeFor(key)).toBe(t.nodeFor("user:7"));
+    expect(c.nodeFor(key)).toBe(c.nodeFor("user:7"));
   });
 
   test("lease requests go to the key's owner", async () => {
     const { fakes: servers, nodes } = fakes(3);
-    const t = await cluster({ ...opts(nodes) });
-    const c = await Client.connect(t);
+    const c = await cluster({ ...opts(nodes) });
     for (let i = 0; i < 30; i++) {
       const key = `lease:${i}`;
       counted(servers);
       // biome-ignore lint/performance/noAwaitInLoops: one key at a time, to see where each goes
       await c.get(key, { lease: 1000 });
       await c.set(key, i, { ttl: 1000, early: 10, lease: 1n });
-      const owner = nodes.findIndex((n) => n.name === t.nodeFor(key));
+      const owner = nodes.findIndex((n) => n.name === c.nodeFor(key));
       expect(servers.map((s) => s.seen)).toEqual(
         servers.map((_, j) => (j === owner ? 2 : 0)),
       );
@@ -246,8 +247,7 @@ describe("routing", () => {
 
   test("an add goes to its key's server, alone and in a batch", async () => {
     const { fakes: servers, nodes } = fakes(3);
-    const t = await cluster({ ...opts(nodes) });
-    const c = await Client.connect(t);
+    const c = await cluster({ ...opts(nodes) });
     const keys = Array.from({ length: 30 }, (_, i) => `add:${i}`);
     expect(
       await c.batch(keys.map((k, i) => op.add(k, i, { ttl: 60_000 }))),
@@ -255,7 +255,7 @@ describe("routing", () => {
     expect(await c.add("single", 1)).toBe(true);
     expect(await c.add("single", 2)).toBe(false);
     for (const key of [...keys, "single"]) {
-      const owner = nodes.findIndex((n) => n.name === t.nodeFor(key));
+      const owner = nodes.findIndex((n) => n.name === c.nodeFor(key));
       const holders = servers.filter((s) => s.store.has(key));
       expect(holders).toEqual([must(servers[owner])]);
     }
@@ -264,8 +264,7 @@ describe("routing", () => {
 
   test("expire, persist and ttl go to their key's server, alone and in a batch", async () => {
     const { fakes: servers, nodes } = fakes(3);
-    const t = await cluster({ ...opts(nodes) });
-    const c = await Client.connect(t);
+    const c = await cluster({ ...opts(nodes) });
     const keys = Array.from({ length: 30 }, (_, i) => `ttl:${i}`);
     await c.batch(keys.map((k) => op.set(k, 1)));
     expect(await c.batch(keys.map((k) => op.expire(k, 60_000)))).toEqual(
@@ -275,7 +274,7 @@ describe("routing", () => {
       keys.map(() => 60_000),
     );
     const owners = keys.map((key) =>
-      must(servers[nodes.findIndex((n) => n.name === t.nodeFor(key))]),
+      must(servers[nodes.findIndex((n) => n.name === c.nodeFor(key))]),
     );
     const ttls = () => keys.map((k, i) => must(owners[i]).ttls.get(k));
     expect(ttls()).toEqual(keys.map(() => 60_000));
@@ -293,29 +292,22 @@ describe("routing", () => {
     expect(await c.expire("missing", 5)).toBe(false);
     expect(await c.ttl("missing")).toBeNull();
   });
-
-  test("AUTH is not a cluster request", async () => {
-    const { nodes } = fakes(2);
-    const t = await cluster({ ...opts(nodes) });
-    expect(t.request(encodeRawFrame(Op.Auth, EMPTY))).rejects.toThrow(AUTH);
-  });
 });
 
 describe("failover", () => {
   test("a server that stops answering is dropped and its keys move", async () => {
     const { fakes: servers, nodes } = fakes(3);
-    const t = await cluster({ ...opts(nodes), failover: quick });
-    const c = await Client.connect(t);
+    const c = await cluster({ ...opts(nodes), failover: quick });
     const key = Array.from({ length: 100 }, (_, i) => `key:${i}`).find(
-      (k) => t.nodeFor(k) === "10.0.0.0:4433",
+      (k) => c.nodeFor(k) === "10.0.0.0:4433",
     );
     await c.set(must(key), 1);
     must(servers[0]).fail = new ClosedError();
 
     expect(c.get(must(key))).rejects.toBeInstanceOf(ClosedError);
     await Bun.sleep(0);
-    expect(t.live()).toEqual(["10.0.0.1:4433", "10.0.0.2:4433"]);
-    expect(t.nodeFor(must(key))).not.toBe("10.0.0.0:4433");
+    expect(c.live()).toEqual(["10.0.0.1:4433", "10.0.0.2:4433"]);
+    expect(c.nodeFor(must(key))).not.toBe("10.0.0.0:4433");
     // Cold on the server that took it over: nothing is copied across.
     expect(await c.get(must(key))).toBeNull();
     await c.set(must(key), 2);
@@ -324,34 +316,32 @@ describe("failover", () => {
 
   test("a dropped server is let back in after the retry", async () => {
     const { fakes: servers, nodes } = fakes(3);
-    const t = await cluster({ ...opts(nodes), failover: quick });
-    const c = await Client.connect(t);
+    const c = await cluster({ ...opts(nodes), failover: quick });
     const key = must(
       Array.from({ length: 100 }, (_, i) => `key:${i}`).find(
-        (k) => t.nodeFor(k) === "10.0.0.0:4433",
+        (k) => c.nodeFor(k) === "10.0.0.0:4433",
       ),
     );
     must(servers[0]).fail = new ClosedError();
     expect(c.get(key)).rejects.toBeInstanceOf(ClosedError);
     await Bun.sleep(0);
-    expect(t.live().length).toBe(2);
+    expect(c.live().length).toBe(2);
 
     must(servers[0]).fail = null;
     await Bun.sleep(quick.retryMs + 10);
-    expect(t.nodeFor(key)).toBe("10.0.0.0:4433");
+    expect(c.nodeFor(key)).toBe("10.0.0.0:4433");
     await c.set(key, 3);
     expect(await c.get<number>(key)).toBe(3);
-    expect(t.live().length).toBe(3);
+    expect(c.live().length).toBe(3);
   });
 
   test("a cluster that is all down still tries the key's own server", async () => {
     const { fakes: servers, nodes } = fakes(3);
-    const t = await cluster({ ...opts(nodes), failover: quick });
-    const c = await Client.connect(t);
+    const c = await cluster({ ...opts(nodes), failover: quick });
     const keys = nodes.map((n) =>
       must(
         Array.from({ length: 200 }, (_, i) => `key:${i}`).find(
-          (k) => t.nodeFor(k) === n.name,
+          (k) => c.nodeFor(k) === n.name,
         ),
       ),
     );
@@ -362,42 +352,40 @@ describe("failover", () => {
       "rejected",
       "rejected",
     ]);
-    expect(t.live()).toEqual([]);
+    expect(c.live()).toEqual([]);
     // With nothing in the ring a key still goes to its own server, which is
     // what finds out that server is back.
     must(servers[0]).fail = null;
-    expect(t.nodeFor(must(keys[0]))).toBe("10.0.0.0:4433");
+    expect(c.nodeFor(must(keys[0]))).toBe("10.0.0.0:4433");
     expect(await c.get(must(keys[0]))).toBeNull();
-    expect(t.live()).toEqual(["10.0.0.0:4433"]);
+    expect(c.live()).toEqual(["10.0.0.0:4433"]);
     // The servers still down keep none of their keys: with one server in the
     // ring again they go to it.
-    expect(t.nodeFor(must(keys[1]))).toBe("10.0.0.0:4433");
+    expect(c.nodeFor(must(keys[1]))).toBe("10.0.0.0:4433");
     expect(await c.get(must(keys[1]))).toBeNull();
   });
 
   test("a refused call is not a failed server", async () => {
     const { fakes: servers, nodes } = fakes(3);
-    const t = await cluster({ ...opts(nodes), failover: quick });
-    const c = await Client.connect(t);
+    const c = await cluster({ ...opts(nodes), failover: quick });
     must(servers[0]).fail = new StatusError(Status.TooLarge, "too big");
     const key = must(
       Array.from({ length: 100 }, (_, i) => `key:${i}`).find(
-        (k) => t.nodeFor(k) === "10.0.0.0:4433",
+        (k) => c.nodeFor(k) === "10.0.0.0:4433",
       ),
     );
     expect(c.set(key, 1)).rejects.toBeInstanceOf(StatusError);
     await Bun.sleep(0);
-    expect(t.live().length).toBe(3);
-    expect(t.nodeFor(key)).toBe("10.0.0.0:4433");
+    expect(c.live().length).toBe(3);
+    expect(c.nodeFor(key)).toBe("10.0.0.0:4433");
   });
 
   test("without a policy a key never leaves its server", async () => {
     const { fakes: servers, nodes } = fakes(3);
-    const t = await cluster({ ...opts(nodes), failover: null });
-    const c = await Client.connect(t);
+    const c = await cluster({ ...opts(nodes), failover: null });
     const key = must(
       Array.from({ length: 100 }, (_, i) => `key:${i}`).find(
-        (k) => t.nodeFor(k) === "10.0.0.0:4433",
+        (k) => c.nodeFor(k) === "10.0.0.0:4433",
       ),
     );
     must(servers[0]).fail = new ClosedError();
@@ -405,27 +393,26 @@ describe("failover", () => {
     await Bun.sleep(0);
     expect(c.get(key)).rejects.toBeInstanceOf(ClosedError);
     await Bun.sleep(0);
-    expect(t.live().length).toBe(3);
-    expect(t.nodeFor(key)).toBe("10.0.0.0:4433");
+    expect(c.live().length).toBe(3);
+    expect(c.nodeFor(key)).toBe("10.0.0.0:4433");
   });
 
   test("the default policy takes two failures", async () => {
     const { fakes: servers, nodes } = fakes(3);
     expect(DEFAULT_FAILOVER).toEqual({ failures: 2, retryMs: 30_000 });
-    const t = await cluster({ ...opts(nodes) });
-    const c = await Client.connect(t);
+    const c = await cluster({ ...opts(nodes) });
     const key = must(
       Array.from({ length: 100 }, (_, i) => `key:${i}`).find(
-        (k) => t.nodeFor(k) === "10.0.0.0:4433",
+        (k) => c.nodeFor(k) === "10.0.0.0:4433",
       ),
     );
     must(servers[0]).fail = new ClosedError();
     expect(c.get(key)).rejects.toBeInstanceOf(ClosedError);
     await Bun.sleep(0);
-    expect(t.live().length).toBe(3);
+    expect(c.live().length).toBe(3);
     expect(c.get(key)).rejects.toBeInstanceOf(ClosedError);
     await Bun.sleep(0);
-    expect(t.live().length).toBe(2);
+    expect(c.live().length).toBe(2);
   });
 
   test("calls failed by one setback are one failure", async () => {
@@ -433,11 +420,10 @@ describe("failover", () => {
     // A transport that counts its setbacks, as `tcp` does.
     const server = must(servers[0]) as Fake & { setbacks: number };
     server.setbacks = 0;
-    const t = await cluster({ ...opts(nodes) });
-    const c = await Client.connect(t);
+    const c = await cluster({ ...opts(nodes) });
     const key = must(
       Array.from({ length: 100 }, (_, i) => `key:${i}`).find(
-        (k) => t.nodeFor(k) === "10.0.0.0:4433",
+        (k) => c.nodeFor(k) === "10.0.0.0:4433",
       ),
     );
     // One lost connection fails five calls: one failure of the two allowed.
@@ -447,16 +433,16 @@ describe("failover", () => {
       Array.from({ length: 5 }, () => c.get(key)),
     );
     expect(lost.every((r) => r.status === "rejected")).toBe(true);
-    expect(t.live().length).toBe(3);
+    expect(c.live().length).toBe(3);
     // A call that fails with no new setback is not another failure either.
     expect(c.get(key)).rejects.toBeInstanceOf(ClosedError);
     await Bun.sleep(0);
-    expect(t.live().length).toBe(3);
+    expect(c.live().length).toBe(3);
     // A failed reconnect is the second.
     server.setbacks = 2;
     expect(c.get(key)).rejects.toBeInstanceOf(ClosedError);
     await Bun.sleep(0);
-    expect(t.live().length).toBe(2);
+    expect(c.live().length).toBe(2);
   });
 
   test("every call to a dead transport is a failure, since it counts nothing more", async () => {
@@ -467,11 +453,10 @@ describe("failover", () => {
     };
     server.setbacks = 0;
     server.isDead = false;
-    const t = await cluster({ ...opts(nodes) });
-    const c = await Client.connect(t);
+    const c = await cluster({ ...opts(nodes) });
     const key = must(
       Array.from({ length: 100 }, (_, i) => `key:${i}`).find(
-        (k) => t.nodeFor(k) === "10.0.0.0:4433",
+        (k) => c.nodeFor(k) === "10.0.0.0:4433",
       ),
     );
     server.fail = new ClosedError();
@@ -479,10 +464,10 @@ describe("failover", () => {
     server.isDead = true;
     expect(c.get(key)).rejects.toBeInstanceOf(ClosedError);
     await Bun.sleep(0);
-    expect(t.live().length).toBe(3);
+    expect(c.live().length).toBe(3);
     expect(c.get(key)).rejects.toBeInstanceOf(ClosedError);
     await Bun.sleep(0);
-    expect(t.live().length).toBe(2);
+    expect(c.live().length).toBe(2);
   });
 
   test("a transport that is dead for good is replaced by a fresh one", async () => {
@@ -499,11 +484,10 @@ describe("failover", () => {
         return f;
       },
     };
-    const t = await cluster({ ...opts([reopens, ...nodes.slice(1)]) });
-    const c = await Client.connect(t);
+    const c = await cluster({ ...opts([reopens, ...nodes.slice(1)]) });
     const key = must(
       Array.from({ length: 100 }, (_, i) => `key:${i}`).find(
-        (k) => t.nodeFor(k) === "10.0.0.0:4433",
+        (k) => c.nodeFor(k) === "10.0.0.0:4433",
       ),
     );
     await c.set(key, 1);
@@ -519,25 +503,24 @@ describe("failover", () => {
     // The next call opens a new connection rather than failing forever.
     expect(await c.get<number>(key)).toBe(1);
     expect(opened.length).toBe(2);
-    expect(t.live().length).toBe(3);
+    expect(c.live().length).toBe(3);
   });
 
   test("ping reaches every server and reports the one that is down", async () => {
     const { fakes: servers, nodes } = fakes(3);
-    const t = await cluster({ ...opts(nodes), failover: quick });
-    const c = await Client.connect(t);
+    const c = await cluster({ ...opts(nodes), failover: quick });
     counted(servers);
     await c.ping();
     expect(servers.map((s) => s.seen)).toEqual([1, 1, 1]);
     must(servers[1]).fail = new ClosedError();
     expect(c.ping()).rejects.toBeInstanceOf(ClosedError);
     await Bun.sleep(0);
-    expect(t.live().length).toBe(2);
+    expect(c.live().length).toBe(2);
     // A dropped server is pinged too: that is how it is found to be back,
     // whether the ping comes through a client or from the transport itself.
     must(servers[1]).fail = null;
-    await t.ping();
-    expect(t.live().length).toBe(3);
+    await c.ping();
+    expect(c.live().length).toBe(3);
     await c.ping();
     expect(servers.map((s) => s.seen)).toEqual([4, 3, 4]);
   });
@@ -546,10 +529,9 @@ describe("failover", () => {
 describe("batches", () => {
   test("a batch is split over the servers and answered in order", async () => {
     const { fakes: servers, nodes } = fakes(3);
-    const t = await cluster({ ...opts(nodes) });
-    const c = await Client.connect(t);
+    const c = await cluster({ ...opts(nodes) });
     const keys = Array.from({ length: 30 }, (_, i) => `item:${i}`);
-    expect(new Set(keys.map((k) => t.nodeFor(k))).size).toBe(3);
+    expect(new Set(keys.map((k) => c.nodeFor(k))).size).toBe(3);
     counted(servers);
     await c.batch(keys.map((k, i) => op.set(k, i)));
     expect(servers.map((s) => s.seen)).toEqual([1, 1, 1]);
@@ -572,13 +554,12 @@ describe("batches", () => {
 
   test("a set with a ttl goes to its key's server, alone and in a batch", async () => {
     const { fakes: servers, nodes } = fakes(3);
-    const t = await cluster({ ...opts(nodes) });
-    const c = await Client.connect(t);
+    const c = await cluster({ ...opts(nodes) });
     const keys = Array.from({ length: 30 }, (_, i) => `ttl:${i}`);
     await c.batch(keys.map((k, i) => op.set(k, i, { ttl: 1000 + i })));
     await c.set("single", 1, { ttl: 2 ** 33 });
     for (const [i, key] of [...keys, "single"].entries()) {
-      const owner = nodes.findIndex((n) => n.name === t.nodeFor(key));
+      const owner = nodes.findIndex((n) => n.name === c.nodeFor(key));
       const holders = servers.filter((s) => s.store.has(key));
       expect(holders).toEqual([must(servers[owner])]);
       expect(must(servers[owner]).ttls.get(key)).toBe(
@@ -590,15 +571,14 @@ describe("batches", () => {
 
   test("a set with a window goes to its key's server, alone and in a batch", async () => {
     const { fakes: servers, nodes } = fakes(3);
-    const t = await cluster({ ...opts(nodes) });
-    const c = await Client.connect(t);
+    const c = await cluster({ ...opts(nodes) });
     const keys = Array.from({ length: 30 }, (_, i) => `xf:${i}`);
     await c.batch(
       keys.map((k, i) => op.set(k, i, { ttl: 60_000, early: 500 })),
     );
     await c.set("single", 1, { ttl: 60_000, early: 500 });
     for (const key of [...keys, "single"]) {
-      const owner = nodes.findIndex((n) => n.name === t.nodeFor(key));
+      const owner = nodes.findIndex((n) => n.name === c.nodeFor(key));
       const holders = servers.filter((s) => s.store.has(key));
       expect(holders).toEqual([must(servers[owner])]);
       expect(must(servers[owner]).ttls.get(key)).toBe(60_000);
@@ -609,11 +589,10 @@ describe("batches", () => {
 
   test("a batch of one server's keys is one request to that server", async () => {
     const { fakes: servers, nodes } = fakes(3);
-    const t = await cluster({ ...opts(nodes) });
-    const c = await Client.connect(t);
+    const c = await cluster({ ...opts(nodes) });
     const key = must(
       Array.from({ length: 100 }, (_, i) => `key:${i}`).find(
-        (k) => t.nodeFor(k) === "10.0.0.1:4433",
+        (k) => c.nodeFor(k) === "10.0.0.1:4433",
       ),
     );
     counted(servers);
@@ -624,7 +603,7 @@ describe("batches", () => {
 
   test("an empty batch asks nobody", async () => {
     const { fakes: servers, nodes } = fakes(2);
-    const c = await Client.connect(cluster({ ...opts(nodes) }));
+    const c = await cluster({ ...opts(nodes) });
     counted(servers);
     expect(await c.batch([])).toEqual([]);
     expect(servers.map((s) => s.seen)).toEqual([0, 0]);
@@ -632,14 +611,13 @@ describe("batches", () => {
 
   test("one clock reading routes a whole batch, so one key has one server", async () => {
     const { fakes: servers, nodes } = fakes(2);
-    const t = await cluster({
+    const c = await cluster({
       ...opts(nodes),
       failover: { failures: 1, retryMs: 1000 },
     });
-    const c = await Client.connect(t);
     const key = must(
       Array.from({ length: 100 }, (_, i) => `key:${i}`).find(
-        (k) => t.nodeFor(k) === "10.0.0.0:4433",
+        (k) => c.nodeFor(k) === "10.0.0.0:4433",
       ),
     );
     // The clock stands still while the server is dropped, so its retry
@@ -653,7 +631,7 @@ describe("batches", () => {
       expect(c.get(key)).rejects.toBeInstanceOf(ClosedError);
       await Bun.sleep(0);
       must(servers[0]).fail = null;
-      expect(t.live()).toEqual(["10.0.0.1:4433"]);
+      expect(c.live()).toEqual(["10.0.0.1:4433"]);
       counted(servers);
       // Then it ticks a millisecond per reading, starting one short of the
       // retry deadline: read per item, the deadline would pass between the
@@ -672,8 +650,7 @@ describe("batches", () => {
 
   test("a batch fails as a whole when one of its servers does", async () => {
     const { fakes: servers, nodes } = fakes(3);
-    const t = await cluster({ ...opts(nodes), failover: quick });
-    const c = await Client.connect(t);
+    const c = await cluster({ ...opts(nodes), failover: quick });
     const keys = Array.from({ length: 30 }, (_, i) => `item:${i}`);
     must(servers[0]).fail = new ClosedError();
     expect(c.batch(keys.map((k, i) => op.set(k, i)))).rejects.toBeInstanceOf(
@@ -683,7 +660,7 @@ describe("batches", () => {
     // The servers that did answer applied their share, and the one that did
     // not is out of the ring.
     expect(must(servers[1]).store.size).toBeGreaterThan(0);
-    expect(t.live().length).toBe(2);
+    expect(c.live().length).toBe(2);
     // With it dropped the same batch is served by the two that are left.
     const results = await c.batch(keys.map((k) => op.get<number>(k)));
     expect(results.length).toBe(keys.length);
@@ -691,11 +668,13 @@ describe("batches", () => {
 
   test("a server that answers a batch short is a decode error", async () => {
     const { fakes: servers, nodes } = fakes(3);
-    const t = await cluster({ ...opts(nodes) });
-    const c = await Client.connect(t);
+    const c = await cluster({ ...opts(nodes) });
     must(servers[0]).miscount = true;
     const keys = Array.from({ length: 30 }, (_, i) => `item:${i}`);
     expect(c.batch(keys.map((k) => op.get(k)))).rejects.toThrow(REPLIES);
+    // And from the only server, which gets the batch whole.
+    const one = await cluster({ ...opts(nodes.slice(0, 1)) });
+    expect(one.batch([op.get("a")])).rejects.toThrow(REPLIES);
   });
 });
 
@@ -708,19 +687,19 @@ describe("opening and closing", () => {
 
   test("a server goes by its name, wherever it is", async () => {
     const dialed: string[] = [];
-    const open = (host: string, port: number) => {
-      dialed.push(`${host} ${port}`);
+    const open = (host: string, port: number, name: string) => {
+      dialed.push(`${name} ${host} ${port}`);
       return new Fake();
     };
-    const t = await cluster({
+    const c = await cluster({
       servers: [
         { name: "Cache-0", addr: "[::1]:1" },
         { name: "b", addr: "cache-1:2" },
       ],
       open,
     });
-    expect(dialed).toEqual(["::1 1", "cache-1 2"]);
-    expect(t.live()).toEqual(["Cache-0", "b"]);
+    expect(dialed).toEqual(["Cache-0 ::1 1", "b cache-1 2"]);
+    expect(c.live()).toEqual(["Cache-0", "b"]);
     for (const servers of [
       [{ name: "", addr: "a:1" }],
       [{ name: "\ud800", addr: "a:1" }],
@@ -768,17 +747,16 @@ describe("opening and closing", () => {
         return must(servers[0]);
       },
     };
-    const t = await cluster({
+    const c = await cluster({
       ...opts([flaky, ...nodes.slice(1)]),
       failover: quick,
     });
-    expect(t.live()).toEqual(["10.0.0.1:4433", "10.0.0.2:4433"]);
+    expect(c.live()).toEqual(["10.0.0.1:4433", "10.0.0.2:4433"]);
     // Once the retry is due it is opened again, and stays once it answers.
     await Bun.sleep(quick.retryMs + 10);
-    const c = await Client.connect(t);
     const key = must(
       Array.from({ length: 100 }, (_, i) => `key:${i}`).find(
-        (k) => t.nodeFor(k) === "10.0.0.0:4433",
+        (k) => c.nodeFor(k) === "10.0.0.0:4433",
       ),
     );
     await c.set(key, 1);
@@ -810,17 +788,16 @@ describe("opening and closing", () => {
 
   test("close ends every connection, and everything after it", async () => {
     const { fakes: servers, nodes } = fakes(3);
-    const t = await cluster({ ...opts(nodes) });
-    const c = await Client.connect(t);
+    const c = await cluster({ ...opts(nodes) });
     await c.set("k", 1);
     c.close();
     expect(servers.map((s) => s.isOpen)).toEqual([false, false, false]);
-    expect(t.isOpen).toBe(false);
+    expect(c.isOpen).toBe(false);
     expect(c.get("k")).rejects.toBeInstanceOf(ClosedError);
     expect(c.batch([op.get("k")])).rejects.toBeInstanceOf(ClosedError);
     // Closing twice is not an error, and the first reason stands.
     c.close();
-    expect(t.isOpen).toBe(false);
+    expect(c.isOpen).toBe(false);
   });
 
   test("a connection that arrives after close is closed too, its callers rejected at close", async () => {
@@ -840,15 +817,14 @@ describe("opening and closing", () => {
         });
       },
     };
-    const t = await cluster({
+    const c = await cluster({
       ...opts([slow, ...nodes.slice(1)]),
       failover: quick,
     });
-    const c = await Client.connect(t);
     await Bun.sleep(quick.retryMs + 10);
     const key = must(
       Array.from({ length: 100 }, (_, i) => `key:${i}`).find(
-        (k) => t.nodeFor(k) === "10.0.0.0:4433",
+        (k) => c.nodeFor(k) === "10.0.0.0:4433",
       ),
     );
     const pending = c.get(key);
@@ -875,13 +851,12 @@ describe("over the http transport", () => {
   });
 
   test("keys spread over servers reached by fetch", async () => {
-    const t = await cluster({
+    const c = await cluster({
       servers: servers.map((s) => at(`127.0.0.1:${s.httpPort}`)),
       open: (host, port) => http({ host, port, token: "any" }),
     });
-    const c = await Client.connect(t);
     const keys = Array.from({ length: 40 }, (_, i) => `http:${i}`);
-    expect(new Set(keys.map((k) => t.nodeFor(k))).size).toBe(2);
+    expect(new Set(keys.map((k) => c.nodeFor(k))).size).toBe(2);
     await Promise.all(keys.map((k, i) => c.set(k, i)));
     expect(await c.batch(keys.map((k) => op.get<number>(k)))).toEqual(
       keys.map((_, i) => i),
@@ -890,7 +865,7 @@ describe("over the http transport", () => {
   });
 
   test("shares a ring with TCP clients", async () => {
-    const [overTcp, overHttp] = await Promise.all([
+    const [a, b] = await Promise.all([
       cluster({
         servers: servers.map((s, i) => ({
           name: `cache-${i}`,
@@ -909,14 +884,10 @@ describe("over the http transport", () => {
         open: (host, port) => http({ host, port, token: "any" }),
       }),
     ]);
-    const [a, b] = await Promise.all([
-      Client.connect(overTcp),
-      Client.connect(overHttp),
-    ]);
     const keys = Array.from({ length: 40 }, (_, i) => `mixed:${i}`);
-    expect(new Set(keys.map((k) => overTcp.nodeFor(k))).size).toBe(2);
-    expect(keys.map((k) => overHttp.nodeFor(k))).toEqual(
-      keys.map((k) => overTcp.nodeFor(k)),
+    expect(new Set(keys.map((k) => a.nodeFor(k))).size).toBe(2);
+    expect(keys.map((k) => b.nodeFor(k))).toEqual(
+      keys.map((k) => a.nodeFor(k)),
     );
     await Promise.all(keys.map((k, i) => a.set(k, i)));
     expect(await b.batch(keys.map((k) => op.get<number>(k)))).toEqual(
@@ -946,13 +917,13 @@ describe("over the http transport", () => {
     const dead = `127.0.0.1:${freePort()}`;
     const open = (host: string, port: number) =>
       http({ host, port, token: "any" });
-    const t = await cluster({
+    const c = await cluster({
       servers: [at(up), at(dead)],
       open,
       failover: quick,
     });
-    expect(t.live()).toEqual([up]);
-    t.close();
+    expect(c.live()).toEqual([up]);
+    c.close();
     // With none of them listening there is no cluster at all.
     expect(
       cluster({ servers: [at(dead), at(`127.0.0.1:${freePort()}`)], open }),
@@ -960,19 +931,48 @@ describe("over the http transport", () => {
   });
 });
 
+describe("servers of different kinds", () => {
+  test("each has its own tls and token", async () => {
+    const [tls, plain] = await Promise.all([
+      startServer({ OXICACHE_TLS_CERT: SERVER_PEM }),
+      startServer({ OXICACHE_TOKEN: "other" }),
+    ]);
+    try {
+      const c = await cluster({
+        servers: [
+          { name: "tls", addr: `localhost:${tls.port}` },
+          { name: "plain", addr: `127.0.0.1:${plain.port}` },
+        ],
+        open: (host, port, name) =>
+          name === "tls"
+            ? tcp({ host, port, token: "any", tls: { ca: CA_PEM } })
+            : tcp({ host, port, token: "other" }),
+      });
+      expect(c.live()).toEqual(["tls", "plain"]);
+      const keys = Array.from({ length: 60 }, (_, i) => `mixed:${i}`);
+      expect(new Set(keys.map((k) => c.nodeFor(k))).size).toBe(2);
+      await c.batch(keys.map((k, i) => op.set(k, i)));
+      expect(await Promise.all(keys.map((k) => c.get<number>(k)))).toEqual(
+        keys.map((_, i) => i),
+      );
+      c.close();
+    } finally {
+      await Promise.all([tls.stop(), plain.stop()]);
+    }
+  });
+});
+
 describe("over real servers", () => {
   let servers: TestServer[];
-  let t: ClusterTransport;
   let c: Client;
 
   beforeAll(async () => {
     servers = await Promise.all([startServer(), startServer(), startServer()]);
-    t = await cluster({
+    c = await cluster({
       servers: servers.map((s) => at(`127.0.0.1:${s.port}`)),
       open: (host, port) => tcp({ host, port, token: "any" }),
       failover: { failures: 1, retryMs: 200 },
     });
-    c = await Client.connect(t);
   });
 
   afterAll(async () => {
@@ -985,14 +985,14 @@ describe("over real servers", () => {
     await Promise.all(keys.map((k, i) => c.set(k, i)));
     const direct = await Promise.all(
       servers.map((s) =>
-        Client.connect(tcp({ host: "127.0.0.1", port: s.port, token: "any" })),
+        over(tcp({ host: "127.0.0.1", port: s.port, token: "any" })),
       ),
     );
     const held = await Promise.all(
       direct.map((d) => Promise.all(keys.map((k) => d.get<number>(k)))),
     );
     for (const [i, key] of keys.entries()) {
-      const owner = t.nodeFor(key);
+      const owner = c.nodeFor(key);
       for (const [j, s] of servers.entries()) {
         const got = must(held[j])[i];
         expect(got).toBe(`127.0.0.1:${s.port}` === owner ? i : (null as never));
@@ -1003,7 +1003,7 @@ describe("over real servers", () => {
 
   test("a batch spans the servers and comes back in order", async () => {
     const keys = Array.from({ length: 40 }, (_, i) => `batch:${i}`);
-    expect(new Set(keys.map((k) => t.nodeFor(k))).size).toBe(3);
+    expect(new Set(keys.map((k) => c.nodeFor(k))).size).toBe(3);
     await c.batch(keys.map((k, i) => op.set(k, i * 2)));
     const got = await c.batch(keys.map((k) => op.get<number>(k)));
     expect(got).toEqual(keys.map((_, i) => i * 2));
@@ -1014,14 +1014,14 @@ describe("over real servers", () => {
     const name = `127.0.0.1:${dying.port}`;
     const key = must(
       Array.from({ length: 200 }, (_, i) => `moving:${i}`).find(
-        (k) => t.nodeFor(k) === name,
+        (k) => c.nodeFor(k) === name,
       ),
     );
     await c.set(key, 1);
     await dying.stop();
     expect(c.get(key)).rejects.toBeInstanceOf(Error);
     await Bun.sleep(50);
-    expect(t.live()).not.toContain(name);
+    expect(c.live()).not.toContain(name);
     expect(await c.get(key)).toBeNull();
     await c.set(key, 2);
     expect(await c.get<number>(key)).toBe(2);
@@ -1029,10 +1029,10 @@ describe("over real servers", () => {
     // Back on the same port: after the retry window the key is its own again.
     servers[0] = await startServer({}, dying.port);
     await Bun.sleep(250);
-    expect(t.nodeFor(key)).toBe(name);
+    expect(c.nodeFor(key)).toBe(name);
     expect(await c.get(key)).toBeNull();
     await c.set(key, 3);
     expect(await c.get<number>(key)).toBe(3);
-    expect(t.live()).toContain(name);
+    expect(c.live()).toContain(name);
   });
 });
