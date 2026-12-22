@@ -9,11 +9,8 @@
 //!   crate; `murmur-hash` on npm for TypeScript), which spreads
 //!   near-identical server names over the whole word;
 //! * each server puts [`POINTS`] points on the ring, at
-//!   `hash("<name>#<i>")` for `i` in `0..POINTS`, where the name is the
-//!   one the server was given ([`NodeAddr`](crate::NodeAddr)), or without
-//!   one its `host:port` in [canonical](canonical) form, so that two
-//!   spellings of one address (`[2001:DB8:0:0::1]:4433`,
-//!   `[2001:db8::1]:4433`) are one server;
+//!   `hash("<name>#<i>")` for `i` in `0..POINTS`, where the name is what
+//!   the cluster's clients call the server, wherever each connects to it;
 //! * points are sorted by hash, and of two points with the same hash only
 //!   the one whose server name sorts first survives, so the ring does not
 //!   depend on the order the servers were listed in;
@@ -26,11 +23,10 @@
 use std::fmt::Write as _;
 use std::io::Write;
 
-/// The name a server `host:port` without a name of its own is hashed
-/// under, or why it is refused.
-/// The TypeScript client's `canonicalName` follows the same rules, and
-/// `testdata/ring.tsv` pins both to the same answers; changing them moves
-/// keys, as changing the hash would.
+/// The one way to write the address `host:port`, or why it is refused. The
+/// TypeScript client's `canonicalAddr` follows the same rules, and
+/// `testdata/ring.tsv` pins both to the same answers: the host is what a
+/// server found by DNS is called, so changing them can move keys.
 ///
 /// * The port is decimal, 0 to 65535, and written without leading zeros.
 /// * An IPv6 address is in brackets, and written as RFC 5952 says:
@@ -45,7 +41,7 @@ use std::io::Write;
 /// * Anything else is a host name: ASCII letters, digits, `-` and `_` in
 ///   dot-separated labels, lowercased, with one trailing dot dropped. A
 ///   last label of digits only is refused, as a mistyped address. A host
-///   name is never resolved here: the ring would move with DNS.
+///   name is never resolved here.
 pub(crate) fn canonical(name: &str) -> Result<String, &'static str> {
     let (host, port) = if let Some(rest) = name.strip_prefix('[') {
         let (addr, port) = rest
@@ -361,22 +357,19 @@ mod tests {
 
     fn fixture_names() -> Vec<String> {
         [
-            "10.0.0.1:4433",
-            "10.0.0.2:4433",
-            "10.0.0.3:4433",
-            "[::1]:4433",
-            "cache-a:4433",
-            "[2001:DB8:0:0::1]:4433",
-            "Cache-B.Example.:04433",
+            "cache-0",
+            "cache-1",
+            "Cache-1",
+            "10.0.0.1",
+            "::1",
+            "cache-0.cache.prod.svc.cluster.local",
+            "кеш 2",
         ]
         .map(String::from)
         .to_vec()
     }
 
-    /// Names given to servers, which are hashed as they are.
-    const NAMED: [&str; 3] = ["cache-0", "Cache-1", "кеш 2"];
-
-    /// Server names and what [`canonical`] makes of them (`-`: refused).
+    /// Addresses and what [`canonical`] makes of them (`-`: refused).
     const CANON: &[(&str, &str)] = &[
         ("10.0.0.1:4433", "10.0.0.1:4433"),
         ("0.0.0.0:0", "0.0.0.0:0"),
@@ -434,7 +427,7 @@ mod tests {
     ];
 
     #[test]
-    fn names_are_hashed_in_canonical_form() {
+    fn addresses_have_one_canonical_form() {
         for (input, want) in CANON {
             let got = canonical(input).unwrap_or_else(|_| "-".into());
             assert_eq!(got, *want, "{input:?}");
@@ -445,17 +438,14 @@ mod tests {
     }
 
     fn fixture_body() -> String {
-        let written = fixture_names();
-        let names: Vec<String> = written.iter().map(|n| canonical(n).unwrap()).collect();
+        let names = fixture_names();
         let ring = Ring::new(&names);
         let down = &names[1];
         let mut out = String::new();
         out += "# The ring both clients must agree on; see crates/client-rs/src/ring.rs.\n";
         out += "# Regenerate with UPDATE_RING_FIXTURE=1 cargo test -p oxicache-client.\n";
         out += &format!("points\t{POINTS}\n");
-        // Nodes as written; routes name them in canonical form, which is
-        // what is hashed.
-        for name in &written {
+        for name in &names {
             out += &format!("node\t{name}\n");
         }
         for (input, want) in CANON {
@@ -476,16 +466,6 @@ mod tests {
             let key = format!("user:{i}");
             let at = ring.locate(key.as_bytes(), |i| &names[i] != down);
             out += &format!("route-down\t{key}\t{}\n", names[at]);
-        }
-        // Another ring, of servers with names of their own.
-        for name in NAMED {
-            out += &format!("named\t{name}\n");
-        }
-        let ring = Ring::new(&NAMED);
-        for i in 0..24u32 {
-            let key = format!("user:{i}");
-            let at = ring.locate(key.as_bytes(), |_| true);
-            out += &format!("route-named\t{key}\t{}\n", NAMED[at]);
         }
         out
     }

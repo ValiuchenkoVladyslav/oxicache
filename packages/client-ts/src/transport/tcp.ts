@@ -19,7 +19,7 @@
  */
 import { isIP, connect as netConnect, type Socket } from "node:net";
 import { checkServerIdentity, connect as tlsConnect } from "node:tls";
-import { server } from "../ring.js";
+import { joinAddr } from "../ring.js";
 import {
   ClosedError,
   isAnswer,
@@ -43,8 +43,8 @@ import {
 export interface TcpOptions {
   /**
    * The server's host: a name, an IPv4 address, or an IPv6 address without
-   * brackets. Checked and written in canonical form by the cluster's rules
-   * (`canonicalName`), with `port`: a `RangeError` for one they refuse.
+   * brackets. With `port`, checked by the rules of a cluster's `addr`: a
+   * `RangeError` for one they refuse.
    */
   host: string;
   /** The server's port, 0 to 65535. */
@@ -396,7 +396,7 @@ export class TcpTransport implements Transport {
         throw new RangeError(`${name} must be in 1..2147483647, got ${ms}`);
       }
     }
-    const { host, port } = server(opts.host, opts.port);
+    const { host, port } = joinAddr(opts.host, opts.port);
     const t = new TcpTransport(
       host,
       port,

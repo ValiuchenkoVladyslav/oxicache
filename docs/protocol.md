@@ -467,11 +467,13 @@ one cluster has to agree on the mapping, so the recipe is fixed:
   has taken a server out of the ring, the key goes to the next point clockwise whose server is
   live.
 
-The **name** is the ring identity. A server can be given one, any non-empty text, hashed as its UTF-8
-bytes without any normalisation; its address then only says where a client connects. That is how
-clients that reach a server at different addresses, such as its TCP and its HTTP port, agree on its
-keys. A server without a name is called by its `host:port`, in this canonical form, so that two
-spellings of one address are one server:
+The **name** is the ring identity: any non-empty text, hashed as its UTF-8 bytes without any
+normalisation. Every client of a cluster has to call a server the same; its address only says where a
+client connects, so clients may reach it at different ones, such as its TCP and its HTTP port.
+
+Servers that come from DNS are named by their host unless the client is told otherwise: an SRV record by
+its target, an address record by the address, without brackets, and neither with the port. The host is
+taken from the address in this canonical form, which both clients check every address by:
 
 - the port in decimal, 0 to 65535, without leading zeros;
 - an IPv6 address in brackets, as RFC 5952 writes it: lowercase hex, no leading zeros in a group,
@@ -482,14 +484,10 @@ spellings of one address are one server:
 - anything else is a host name: ASCII letters, digits, `-` and `_` in dot-separated labels,
   lowercased, one trailing dot dropped; a last label of digits only is refused.
 
-So `[2001:0db8:0:0::1]:4433` and `[2001:db8::1]:4433` are one server, and `Cache-A.:04433` is
-`cache-a:4433`. A host name is never resolved to name a server, or the ring would move with DNS:
-listing one server as `cache-a:4433` in one client and `10.0.0.1:4433` in another still gives two
-rings. Both clients refuse a name these rules refuse, and both take a server as `host:port`
-(the TypeScript transports as a `host` and a `port`, checked by the same rules); the Rust client
-resolves a host name on every (re)connect. Servers that come from DNS are named the same way: an SRV
-record by its target and port, an address record by the address and the configured port. The `canon` rows
-of the fixture below list what the rules make of a set of names, refusals (`-`) included.
+So `[2001:0db8:0:0::1]:4433` is `[2001:db8::1]:4433`, and `Cache-A.:04433` is `cache-a:4433`. Both
+clients refuse an address these rules refuse (the TypeScript transports take it as a `host` and a
+`port`); the Rust client resolves a host name on every (re)connect. The `canon` rows of the fixture
+below list what the rules make of a set of addresses, refusals (`-`) included.
 
 `testdata/ring.tsv` pins both implementations to the same answers; a third client can use it as
 its own fixture. Regenerate it with `UPDATE_RING_FIXTURE=1 cargo test -p oxicache-client`.

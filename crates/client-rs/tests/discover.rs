@@ -77,7 +77,10 @@ impl NameServer {
     }
 
     fn dns(&self) -> Dns {
-        Dns::srv(NAME).nameserver(self.addr)
+        // All on one host, so the port has to be in the name.
+        Dns::srv(NAME)
+            .nameserver(self.addr)
+            .name_by(|host, port| format!("{host}:{port}"))
     }
 }
 
@@ -181,7 +184,10 @@ async fn the_ring_follows_the_records() {
         .unwrap();
     assert_eq!(live(&cluster), names(&[&a, &b]));
     // The ring is the one a client given the same names has.
-    let listed = Cluster::connect(names(&[&a, &b]), "t").await.unwrap();
+    let listed = {
+        let servers = [&a, &b].map(|s| (name(s), s.local_addr()));
+        Cluster::connect(servers, "t").await.unwrap()
+    };
     for i in 0..200 {
         let key = format!("key:{i}");
         assert_eq!(cluster.node_for(&key), listed.node_for(&key));
@@ -208,8 +214,7 @@ async fn the_ring_follows_the_records() {
     assert_eq!(cluster.get::<i32>("nothing").await.unwrap(), None);
 }
 
-/// Named alike, every server here at `localhost` would be one; named by
-/// what does not change, one that moved is followed and stays itself.
+/// A server that moved is followed, and stays itself by its name.
 #[tokio::test]
 async fn a_named_server_is_followed_to_another_address() {
     let (a, b, c) = (serve(), serve(), serve());

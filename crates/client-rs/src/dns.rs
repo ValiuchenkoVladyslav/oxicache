@@ -13,7 +13,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::NodeAddr;
+use crate::cluster::resolve;
 use crate::ring::canonical;
 
 /// How often a name is looked up when nothing else says.
@@ -33,9 +33,10 @@ const TTL_MAX: Duration = Duration::from_secs(300);
 /// [`Cluster::discover`](crate::Cluster::discover).
 ///
 /// `Dns::srv` (with the `dns` feature) is the one for a cluster. An SRV
-/// record names a host and a port, and `host:port` is the server's name on
-/// the ring, so a server that comes back on another address keeps its keys:
-/// on Kubernetes, a StatefulSet's pods behind a headless Service.
+/// record names a host and a port, and the host is the server's name on
+/// the ring, so clients that look up another port of the same servers agree
+/// with this one, and a server that comes back on another address keeps its
+/// keys: on Kubernetes, a StatefulSet's pods behind a headless Service.
 /// [`Dns::host`] reads address records, where a server is its address and
 /// one that comes back on another is another server, with other keys: for a
 /// single server or a quick setup.
@@ -47,7 +48,7 @@ const TTL_MAX: Duration = Duration::from_secs(300);
 #[derive(Clone, Debug)]
 pub struct Dns {
     source: Source,
-    name_by: Option<NameBy>,
+    name_by: NameBy,
     refresh: Option<Duration>,
     pub(crate) remove_after: NonZeroU32,
 }
@@ -129,22 +130,22 @@ impl Dns {
     fn new(source: Source) -> Self {
         Self {
             source,
-            name_by: None,
+            name_by: NameBy(Arc::new(|host, _| host.into())),
             refresh: None,
             remove_after: REMOVE_AFTER,
         }
     }
 
     /// Call the server at a host (in canonical form, IPv6 without brackets)
-    /// and port what `name` returns, instead of `host:port`: for clients
-    /// that find the same servers at different ports or host names.
-    /// `|host, _| host.into()` leaves the port out. A server that is at
+    /// and port what `name` returns, instead of just the host: for servers
+    /// that share a host, or that other clients know by another host name.
+    /// A server that is at
     /// another address in a later answer keeps its place on the ring, and
     /// two servers given one name are a failed lookup. The TypeScript
     /// client's `nameBy`.
     #[must_use]
     pub fn name_by(mut self, name: impl Fn(&str, u16) -> String + Send + Sync + 'static) -> Self {
-        self.name_by = Some(NameBy(Arc::new(name)));
+        self.name_by = NameBy(Arc::new(name));
         self
     }
 
@@ -192,7 +193,7 @@ impl Dns {
         found
             .and_then(|(servers, ttl)| {
                 Ok(Answer {
-                    servers: named(&servers, self.name_by.as_ref())?,
+                    servers: named(&servers, &self.name_by)?,
                     refresh: self.refresh.or(ttl).unwrap_or(REFRESH),
                 })
             })
@@ -201,7 +202,7 @@ impl Dns {
 }
 
 /// `servers`, of which there has to be one, by name.
-fn named(servers: &[String], name_by: Option<&NameBy>) -> io::Result<Servers> {
+fn named(servers: &[String], NameBy(name): &NameBy) -> io::Result<Servers> {
     if servers.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -211,21 +212,15 @@ fn named(servers: &[String], name_by: Option<&NameBy>) -> io::Result<Servers> {
     let invalid = |why: String| io::Error::new(io::ErrorKind::InvalidData, why);
     let mut found = Servers::new();
     for s in servers {
-        let node = match name_by {
-            None => s.into(),
-            Some(NameBy(name)) => {
-                let addr = canonical(s).map_err(|why| invalid(format!("server {s:?}: {why}")))?;
-                let (host, port) = host_port(&addr);
-                (name(host, port), addr).into()
-            }
-        };
-        let (name, addr) =
-            NodeAddr::resolve(node).map_err(|why| invalid(format!("server {why}")))?;
+        let refused = |why| invalid(format!("server {s:?}: {why}"));
+        let addr = canonical(s).map_err(refused)?;
+        let (host, port) = host_port(&addr);
+        let (name, addr) = resolve(name(host, port), &addr).map_err(refused)?;
         if let Some(other) = found.get(&name)
             && *other != addr
         {
             return Err(invalid(format!(
-                "{other} and {addr} are both named {name:?}"
+                "{other} and {addr} are both named {name:?}; Dns::name_by can tell them apart"
             )));
         }
         found.insert(name, addr);
@@ -378,7 +373,7 @@ impl Members {
 mod tests {
     use super::*;
 
-    /// Servers without names of their own.
+    /// Servers named by their addresses.
     fn set(addrs: &[&str]) -> Servers {
         let pair = |a: &&str| (a.to_string(), a.to_string());
         addrs.iter().map(pair).collect()
@@ -445,7 +440,7 @@ mod tests {
         let by_host = NameBy(Arc::new(|host, _| host.into()));
         let found = |s: &[&str]| {
             let s: Vec<_> = s.iter().map(ToString::to_string).collect();
-            named(&s, Some(&by_host))
+            named(&s, &by_host)
         };
         let want = [("cache-0", "cache-0:1"), ("::1", "[::1]:2")];
         let want: Servers = want.map(|(n, a)| (n.into(), a.into())).into();
@@ -460,11 +455,17 @@ mod tests {
     #[tokio::test]
     async fn a_host_is_its_addresses_of_one_family() {
         let answer = Dns::host("localhost", 4433).lookup().await.unwrap();
-        assert_eq!(answer.servers, set(&["127.0.0.1:4433"]));
+        assert_eq!(
+            answer.servers,
+            Servers::from([("127.0.0.1".into(), "127.0.0.1:4433".into())])
+        );
         assert_eq!(answer.refresh, REFRESH);
         let mut dns = Dns::host("::1", 4433).refresh(Duration::from_secs(1));
         let answer = dns.lookup().await.unwrap();
-        assert_eq!(answer.servers, set(&["[::1]:4433"]));
+        assert_eq!(
+            answer.servers,
+            Servers::from([("::1".into(), "[::1]:4433".into())])
+        );
         assert_eq!(answer.refresh, Duration::from_secs(1));
     }
 

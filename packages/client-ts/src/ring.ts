@@ -9,10 +9,8 @@
  *   npm; the `murmur3` crate in Rust), which spreads near-identical server
  *   names over the whole word;
  * - each server puts {@link POINTS} points on the ring, at `hash("<name>#<i>")`
- *   for `i` in `0..POINTS`, where the name is the one the server was given
- *   ({@link NodeAddr}), as UTF-8, or without one its `host:port` in
- *   {@link canonicalName canonical} form, so that two spellings of one
- *   address (`[2001:DB8:0:0::1]:4433`, `[2001:db8::1]:4433`) are one server;
+ *   for `i` in `0..POINTS`, where the name (in UTF-8) is what the
+ *   cluster's clients call the server, wherever each connects to it;
  * - points are sorted by hash, and of two points with the same hash only the
  *   one whose server name sorts first survives, so the ring does not depend on
  *   the order the servers were listed in;
@@ -34,7 +32,7 @@ export const POINTS = 512;
 
 const utf8 = new TextEncoder();
 
-// What canonicalName reads, compiled once.
+// What canonicalAddr reads, compiled once.
 const DIGITS_AND_DOTS = /^[0-9.]*$/;
 const PORT = /^[0-9]{1,5}$/;
 const OCTET = /^(0|[1-9][0-9]{0,2})$/;
@@ -43,12 +41,12 @@ const LABEL = /^[A-Za-z0-9_-]+$/;
 const DIGITS = /^[0-9]+$/;
 
 /**
- * The name a server `host:port` without a name of its own is hashed under; a
- * `RangeError` says why one is refused. The Rust client's `canonical` follows the same rules, and
- * `testdata/ring.tsv` pins both to the same answers; changing them moves keys,
- * as changing the hash would. Written out rather than left to `URL`, which
- * reads forms Rust refuses (`127.1`, octal `010.0.0.1`) and prints IPv4-mapped
- * addresses its own way.
+ * The one way to write the address `host:port`; a `RangeError` says why one is
+ * refused. The Rust client's `canonical` follows the same rules, and
+ * `testdata/ring.tsv` pins both to the same answers: the host is what a server
+ * found by DNS is called, so changing them can move keys. Written out rather
+ * than left to `URL`, which reads forms Rust refuses (`127.1`, octal
+ * `010.0.0.1`) and prints IPv4-mapped addresses its own way.
  *
  * - The port is decimal, 0 to 65535, and written without leading zeros.
  * - An IPv6 address is in brackets, and written as RFC 5952 says: lowercase,
@@ -61,26 +59,26 @@ const DIGITS = /^[0-9]+$/;
  * - Anything else is a host name: ASCII letters, digits, `-` and `_` in
  *   dot-separated labels, lowercased, with one trailing dot dropped. A last
  *   label of digits only is refused, as a mistyped address. A host name is
- *   never resolved here: the ring would move with DNS.
+ *   never resolved here.
  */
-export function canonicalName(name: string): string {
+export function canonicalAddr(addr: string): string {
   const refuse = (why: string): never => {
-    throw new RangeError(`cluster server ${JSON.stringify(name)}: ${why}`);
+    throw new RangeError(`server address ${JSON.stringify(addr)}: ${why}`);
   };
   let host: string;
   let port: string;
-  if (name.startsWith("[")) {
-    const end = name.indexOf("]:");
+  if (addr.startsWith("[")) {
+    const end = addr.indexOf("]:");
     if (end < 0) return refuse("an IPv6 address is written [address]:port");
-    const groups = ipv6(name.slice(1, end));
+    const groups = ipv6(addr.slice(1, end));
     if (groups === null) return refuse("not an IPv6 address");
     host = `[${ipv6Text(groups)}]`;
-    port = name.slice(end + 2);
+    port = addr.slice(end + 2);
   } else {
-    const colon = name.lastIndexOf(":");
+    const colon = addr.lastIndexOf(":");
     if (colon < 0) return refuse("not host:port");
-    const h = name.slice(0, colon);
-    port = name.slice(colon + 1);
+    const h = addr.slice(0, colon);
+    port = addr.slice(colon + 1);
     if (h.includes(":")) return refuse("an IPv6 address must be in brackets");
     if (DIGITS_AND_DOTS.test(h)) {
       if (ipv4(h) === null) {
@@ -185,68 +183,58 @@ function hostName(s: string): string | null {
 }
 
 /**
- * A server of a cluster under a name of its own. The name alone places its
- * keys, so clients that reach one server at different addresses (its TCP and
- * its HTTP port, an internal and a public host name) share its keys by giving
- * it the same name.
+ * A server of a cluster. The name alone places its keys, so every client of the
+ * cluster has to use the same one; the address is where this client connects,
+ * and may differ between them (the TCP and the HTTP port, an internal and a
+ * public host name).
  */
 export interface NodeAddr {
   /** Hashed as it is, case included; any text but the empty one. */
   readonly name: string;
-  /** Where this client connects, as `host:port`. */
+  /** `host:port`: `10.0.0.1:4433`, `[::1]:4433`, `cache-a:4433`. */
   readonly addr: string;
 }
 
-/** A server: its name on the ring, and the host (IPv6 without brackets) and
- * port to connect to. */
-export interface Server {
-  readonly name: string;
+/** An address: canonical, and as the host (IPv6 without brackets) and port to
+ * connect to. */
+export interface Addr {
+  readonly addr: string;
   readonly host: string;
   readonly port: number;
 }
 
-/**
- * The server `host:port` names, in {@link canonicalName canonical} form; a
- * `RangeError` for a name the rules refuse.
- */
-export function parseServer(hostPort: string): Server {
-  const name = canonicalName(hostPort);
-  const colon = name.lastIndexOf(":");
-  const host = name.startsWith("[")
-    ? name.slice(1, colon - 1)
-    : name.slice(0, colon);
-  return { name, host, port: Number(name.slice(colon + 1)) };
+/** A server's name on the ring, and its address. */
+export interface Server extends Addr {
+  readonly name: string;
 }
 
-/**
- * The server a list or a discovery gives: named, or by its `host:port` alone.
- * A `RangeError` for an address or a name that is refused.
- */
-export function toServer(node: string | NodeAddr): Server {
-  if (typeof node === "string") return parseServer(node);
-  const { name, addr } = node;
+/** Read `host:port`; a `RangeError` for one {@link canonicalAddr} refuses. */
+export function parseAddr(hostPort: string): Addr {
+  const addr = canonicalAddr(hostPort);
+  const colon = addr.lastIndexOf(":");
+  const host = addr.startsWith("[")
+    ? addr.slice(1, colon - 1)
+    : addr.slice(0, colon);
+  return { addr, host, port: Number(addr.slice(colon + 1)) };
+}
+
+/** The address of `host` (an IPv6 address bare, without brackets) and `port`,
+ * by the same rules as {@link parseAddr}. */
+export function joinAddr(host: string, port: number): Addr {
+  return parseAddr(
+    host.includes(":") ? `[${host}]:${port}` : `${host}:${port}`,
+  );
+}
+
+/** Check a server; a `RangeError` for an address or a name that is refused. */
+export function toServer({ name, addr }: NodeAddr): Server {
   // Encoding would turn a lone surrogate into U+FFFD, and so two names into one.
   if (name === "" || !name.isWellFormed()) {
     throw new RangeError(
       `cluster server ${JSON.stringify(addr)}: its name is empty or not well-formed`,
     );
   }
-  return { ...parseServer(addr), name };
-}
-
-/** Whether two servers are at one address, whatever their names. */
-export function sameAddr(a: Server, b: Server): boolean {
-  return a.host === b.host && a.port === b.port;
-}
-
-/**
- * The server at `host` (an IPv6 address bare, without brackets) and `port`,
- * by the same rules as {@link parseServer}.
- */
-export function server(host: string, port: number): Server {
-  return parseServer(
-    host.includes(":") ? `[${host}]:${port}` : `${host}:${port}`,
-  );
+  return { name, ...parseAddr(addr) };
 }
 
 /**

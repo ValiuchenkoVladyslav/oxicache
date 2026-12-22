@@ -984,7 +984,7 @@ describe("setbacks", () => {
     try {
       const name = `127.0.0.1:${fake.port}`;
       const t = await cluster({
-        servers: [name],
+        servers: [{ name, addr: name }],
         open: (host, port) => tcp({ host, port, token: "any" }),
       });
       const c = await Client.connect(t);
@@ -1016,7 +1016,7 @@ describe("a dead transport in a cluster", () => {
     try {
       const transports: Awaited<ReturnType<typeof tcp>>[] = [];
       const t = await cluster({
-        servers: [`127.0.0.1:${fake.port}`],
+        servers: [{ name: "a", addr: `127.0.0.1:${fake.port}` }],
         open: async (host, port) => {
           const made = await tcp({ host, port, token: "any" });
           transports.push(made);

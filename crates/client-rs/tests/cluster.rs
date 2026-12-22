@@ -57,6 +57,11 @@ fn servers(n: usize) -> (Vec<Served>, Vec<SocketAddr>) {
     (servers, addrs)
 }
 
+/// Servers named by their addresses, so that a test can read them back.
+fn named(addrs: &[SocketAddr]) -> Vec<(String, SocketAddr)> {
+    addrs.iter().map(|a| (a.to_string(), *a)).collect()
+}
+
 /// A cluster that drops a server after one failure and retries it after
 /// `retry`, so a test does not wait 30 s to see either.
 async fn cluster(addrs: &[SocketAddr], retry: Duration) -> Cluster {
@@ -64,13 +69,13 @@ async fn cluster(addrs: &[SocketAddr], retry: Duration) -> Cluster {
         failures: NonZeroU32::new(1).unwrap(),
         retry,
     };
-    Cluster::connect_with(addrs.to_vec(), None, "t", Some(failover), KEEPALIVE)
+    Cluster::connect_with(named(addrs), None, "t", Some(failover), KEEPALIVE)
         .await
         .unwrap()
 }
 
-/// [`Cluster::node_for`] and [`Cluster::live`] name servers as they were
-/// given; these tests give socket addresses, so read them back as such.
+/// [`Cluster::node_for`] and [`Cluster::live`] answer names, which are
+/// addresses here ([`named`]): read them back as such.
 trait Addrs {
     fn owner(&self, key: impl AsRef<[u8]>) -> SocketAddr;
     fn live_addrs(&self) -> Vec<SocketAddr>;
@@ -248,7 +253,7 @@ async fn a_refused_call_is_not_a_failed_server() {
 #[tokio::test]
 async fn without_a_policy_a_key_never_leaves_its_server() {
     let (mut servers, addrs) = servers(3);
-    let c = Cluster::connect_with(addrs.clone(), None, "t", None, KEEPALIVE)
+    let c = Cluster::connect_with(named(&addrs), None, "t", None, KEEPALIVE)
         .await
         .unwrap();
     let dying = servers.remove(0);
@@ -400,7 +405,7 @@ async fn a_cluster_with_nothing_up_does_not_connect() {
     for s in servers {
         s.stop().await;
     }
-    let err = Cluster::connect(addrs, "t").await.unwrap_err();
+    let err = Cluster::connect(named(&addrs), "t").await.unwrap_err();
     assert!(matches!(err, Error::Io(_) | Error::Closed), "{err}");
 }
 
@@ -409,7 +414,7 @@ async fn a_token_one_server_refuses_fails_the_cluster() {
     let good = serve();
     let picky = Served::bind("127.0.0.1:0".parse().unwrap());
     let addrs = vec![good.addr(), picky.addr()];
-    let err = Cluster::connect(addrs, "wrong").await.unwrap_err();
+    let err = Cluster::connect(named(&addrs), "wrong").await.unwrap_err();
     assert!(
         matches!(
             err,
@@ -458,7 +463,7 @@ async fn calls_from_many_tasks_share_the_connections() {
 async fn the_default_policy_takes_two_failures() {
     let (mut servers, addrs) = servers(3);
     // `connect` is the default policy: two failures in a row, 30 s out.
-    let c = Cluster::connect(addrs.clone(), "t").await.unwrap();
+    let c = Cluster::connect(named(&addrs), "t").await.unwrap();
     let dying = servers.remove(0);
     let key = key_on(&c, dying.addr());
     let gone = dying.stop().await;
@@ -546,7 +551,7 @@ async fn tls_spreads_keys_over_the_servers_too() {
         .map(|_| Served::bind_with("127.0.0.1:0".parse().unwrap(), tls_opts()))
         .collect();
     let addrs: Vec<SocketAddr> = servers.iter().map(Served::addr).collect();
-    let c = Cluster::connect_tls(addrs.clone(), trusting("127.0.0.1"), "t")
+    let c = Cluster::connect_tls(named(&addrs), trusting("127.0.0.1"), "t")
         .await
         .unwrap();
     let keys: Vec<String> = (0..60).map(|i| format!("tls:{i}")).collect();
@@ -569,7 +574,7 @@ async fn tls_spreads_keys_over_the_servers_too() {
     }
     // The certificate is for 127.0.0.1; another name is refused, and one
     // refused server is no cluster.
-    let err = Cluster::connect_tls(addrs, trusting("example.com"), "t")
+    let err = Cluster::connect_tls(named(&addrs), trusting("example.com"), "t")
         .await
         .unwrap_err();
     assert!(matches!(err, Error::Io(_)), "{err}");
@@ -711,7 +716,7 @@ async fn a_silent_server_is_never_dropped_and_its_calls_wait() {
         }
     });
     let wait = Duration::from_millis(200);
-    let connect = Cluster::connect(addrs.clone(), "t");
+    let connect = Cluster::connect(named(&addrs), "t");
     assert!(tokio::time::timeout(wait, connect).await.is_err());
 
     tokio::time::sleep(retry).await;
@@ -770,7 +775,7 @@ async fn one_lost_connection_is_one_failure() {
     let real = serve();
     let flaky = closes_after_two_sets().await;
     let addrs = vec![flaky, real.addr()];
-    let c = Cluster::connect(addrs.clone(), "t").await.unwrap();
+    let c = Cluster::connect(named(&addrs), "t").await.unwrap();
     let keys: Vec<String> = (0..10_000)
         .map(|i| format!("key:{i}"))
         .filter(|k| c.owner(k) == flaky)
@@ -793,7 +798,7 @@ async fn one_lost_connection_is_one_failure() {
 #[should_panic(expected = "a zero keepalive would ping non-stop")]
 async fn a_cluster_refuses_a_zero_keepalive() {
     let real = serve();
-    let _ = Cluster::connect_with([real.addr()], None, "t", None, Duration::ZERO).await;
+    let _ = Cluster::connect_with([("a", real.addr())], None, "t", None, Duration::ZERO).await;
 }
 
 #[tokio::test]
@@ -822,24 +827,19 @@ async fn leases_go_to_the_key_owner() {
     }
 }
 
-/// A server named by host name is looked up when connecting, and is named
-/// in canonical form (lowercase): on the ring, in `node_for` and in `live`.
+/// A host name is looked up when connecting; the server goes by its name.
 #[tokio::test]
-async fn a_server_named_by_host_name_is_looked_up() {
+async fn a_server_at_a_host_name_is_looked_up() {
     let (_servers, addrs) = servers(2);
-    let written = [
-        format!("LocalHost.:{}", addrs[0].port()),
-        addrs[1].to_string(),
+    let servers = [
+        ("Cache-0", format!("LocalHost.:{}", addrs[0].port())),
+        ("Cache-1", addrs[1].to_string()),
     ];
-    let names = [
-        format!("localhost:{}", addrs[0].port()),
-        addrs[1].to_string(),
-    ];
-    let c = Cluster::connect(&written, "t").await.unwrap();
-    assert_eq!(c.live(), names);
+    let c = Cluster::connect(servers, "t").await.unwrap();
+    assert_eq!(c.live(), ["Cache-0", "Cache-1"]);
     let key = (0..10_000)
         .map(|i| format!("key:{i}"))
-        .find(|k| c.node_for(k) == names[0])
+        .find(|k| c.node_for(k) == "Cache-0")
         .unwrap();
     c.set(&key, 7u8).await.unwrap();
     assert_eq!(c.get::<u8>(&key).await.unwrap(), Some(7));

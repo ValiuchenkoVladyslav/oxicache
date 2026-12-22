@@ -7,13 +7,12 @@
 import { describe, expect, test } from "bun:test";
 import { resolve } from "node:path";
 import {
-  canonicalName,
+  canonicalAddr,
   hash,
+  joinAddr,
   POINTS,
-  parseServer,
+  parseAddr,
   Ring,
-  server,
-  toServer,
 } from "../src/ring";
 
 const utf8 = new TextEncoder();
@@ -158,41 +157,25 @@ describe("the shared fixture", () => {
       expect(hash(key(input as string))).toBe(Number(want));
     }
 
-    // Nodes are listed as written; the ring hashes their canonical names,
-    // which is how the routes name them.
-    const canon = nodes.map(canonicalName);
-    const ring = new Ring(canon);
+    const ring = new Ring(nodes);
     const routes = rows.filter((r) => r[0] === "route");
     expect(routes.length).toBeGreaterThan(0);
     for (const [, k, want] of routes) {
-      expect(canon[ring.locate(key(k as string), () => true)]).toBe(
+      expect(nodes[ring.locate(key(k as string), () => true)]).toBe(
         want as string,
       );
     }
 
     const down = rows.find((r) => r[0] === "down")?.[1] as string;
-    const alive = (i: number) => canon[i] !== down;
+    const alive = (i: number) => nodes[i] !== down;
     const rerouted = rows.filter((r) => r[0] === "route-down");
     expect(rerouted.length).toBe(routes.length);
     for (const [, k, want] of rerouted) {
-      expect(canon[ring.locate(key(k as string), alive)]).toBe(want as string);
+      expect(nodes[ring.locate(key(k as string), alive)]).toBe(want as string);
     }
   });
 
-  test("named servers are hashed as the Rust client hashes them", async () => {
-    const rows = await fixture();
-    const named = rows
-      .filter((r) => r[0] === "named")
-      .map(([, name = ""]) => toServer({ name, addr: "a:1" }).name);
-    const ring = new Ring(named);
-    const routes = rows.filter((r) => r[0] === "route-named");
-    expect(routes.length).toBeGreaterThan(0);
-    for (const [, k = "", want = ""] of routes) {
-      expect(named[ring.locate(key(k), () => true)]).toBe(want);
-    }
-  });
-
-  test("canonical names are what the Rust client makes of them", async () => {
+  test("canonical addresses are what the Rust client makes of them", async () => {
     const rows = (await fixture()).filter((r) => r[0] === "canon");
     expect(rows.length).toBeGreaterThan(40);
     const refused = rows.filter((r) => r[2] === "-");
@@ -200,28 +183,28 @@ describe("the shared fixture", () => {
     expect(refused.length).toBeGreaterThan(0);
     expect(kept.length).toBeGreaterThan(0);
     for (const [, input = ""] of refused) {
-      expect(() => canonicalName(input), input).toThrow(RangeError);
+      expect(() => canonicalAddr(input), input).toThrow(RangeError);
     }
     for (const [, input = "", want = ""] of kept) {
-      expect(canonicalName(input)).toBe(want);
-      expect(canonicalName(want)).toBe(want);
+      expect(canonicalAddr(input)).toBe(want);
+      expect(canonicalAddr(want)).toBe(want);
     }
   });
 
-  test("a server is its canonical name, and the host and port to dial", () => {
-    expect(parseServer("[2001:DB8:0:0::1]:04433")).toEqual({
-      name: "[2001:db8::1]:4433",
+  test("an address is its canonical form, and the host and port to dial", () => {
+    expect(parseAddr("[2001:DB8:0:0::1]:04433")).toEqual({
+      addr: "[2001:db8::1]:4433",
       host: "2001:db8::1",
       port: 4433,
     });
-    expect(parseServer("Cache-A.:80")).toEqual({
-      name: "cache-a:80",
+    expect(parseAddr("Cache-A.:80")).toEqual({
+      addr: "cache-a:80",
       host: "cache-a",
       port: 80,
     });
     // A bare IPv6 host is put in brackets; a bracketed one is not a host.
-    expect(server("::1", 4433).name).toBe("[::1]:4433");
-    expect(server("10.0.0.1", 0).host).toBe("10.0.0.1");
+    expect(joinAddr("::1", 4433).addr).toBe("[::1]:4433");
+    expect(joinAddr("10.0.0.1", 0).host).toBe("10.0.0.1");
     for (const [host, port] of [
       ["127.1", 4433],
       ["[::1]", 4433],
@@ -230,7 +213,7 @@ describe("the shared fixture", () => {
       ["cache", -1],
       ["", 1],
     ] as const) {
-      expect(() => server(host, port), `${host} ${port}`).toThrow(RangeError);
+      expect(() => joinAddr(host, port), `${host} ${port}`).toThrow(RangeError);
     }
   });
 });

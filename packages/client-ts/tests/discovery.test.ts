@@ -55,6 +55,11 @@ class Fake implements Transport {
   }
 }
 
+/** The server at `addr`, named by it, or one that has a name. */
+function at(s: string | NodeAddr): NodeAddr {
+  return typeof s === "string" ? { name: s, addr: s } : s;
+}
+
 /** Fake servers `a:1`, `b:1`, …, each with the connections opened to it, and
  * a discovery that finds the ones in `found`. */
 class World implements Discovery {
@@ -80,10 +85,10 @@ class World implements Discovery {
     this.errors.push(e);
   };
 
-  lookup(_signal?: AbortSignal): Promise<(string | NodeAddr)[]> {
+  lookup(_signal?: AbortSignal): Promise<NodeAddr[]> {
     this.lookups++;
     return this.error === null
-      ? Promise.resolve(this.found)
+      ? Promise.resolve(this.found.map(at))
       : Promise.reject(this.error);
   }
 
@@ -128,9 +133,12 @@ function keyOn(t: ClusterTransport, name: string): string {
 
 describe("a discovered cluster", () => {
   test("has the ring of the same servers listed", async () => {
-    const w = new World(["B.:1", "a:1", "b:1"], NEVER);
+    const w = new World(["b:1", "a:1", "b:1"], NEVER);
     const t = await cluster({ discover: w, open: w.open });
-    const listed = await cluster({ servers: ["a:1", "b:1"], open: w.open });
+    const listed = await cluster({
+      servers: ["a:1", "b:1"].map(at),
+      open: w.open,
+    });
     expect(t.live()).toEqual(["a:1", "b:1"]);
     for (let i = 0; i < 200; i++) {
       expect(t.nodeFor(`key:${i}`)).toBe(listed.nodeFor(`key:${i}`));
@@ -161,7 +169,7 @@ describe("a discovered cluster", () => {
     let i = 0;
     w.lookup = () => {
       w.lookups++;
-      return Promise.resolve(must(answers[i++ % 3]));
+      return Promise.resolve(must(answers[i++ % 3]).map(at));
     };
     await w.looks(12);
     expect(t.live()).toEqual(["a:1", "b:1"]);
@@ -290,7 +298,7 @@ describe("a discovered cluster", () => {
     expect(signal?.aborted).toBe(true);
   });
 
-  test("a named server that moves is reconnected and keeps its keys", async () => {
+  test("a server that moves is reconnected and keeps its keys", async () => {
     const w = new World([{ name: "n", addr: "a:1" }, "b:1"]);
     const t = await cluster({ discover: w, open: w.open });
     const key = keyOn(t, "n");
@@ -397,17 +405,19 @@ describe("dns", () => {
     ns.records.set(SRV, [srv(1), srv(2), srv(0, "\0")]);
     const d = dns({ srv: "_oxicache._tcp.x", nameservers: ns.nameservers });
     const found = await d.lookup();
-    expect(found.map((s) => String(s).toLowerCase()).sort()).toEqual([
+    expect(found.map((s) => s.addr.toLowerCase()).sort()).toEqual([
       "localhost:1",
       "localhost:2",
     ]);
     expect([d.refreshMs, d.removeAfter]).toEqual([30_000, 3]);
+    // By default the host alone is the name.
+    expect(found.map((s) => s.name)).toEqual(["localhost", "localhost"]);
     const named = dns({
       srv: "_oxicache._tcp.x",
       nameservers: ns.nameservers,
       nameBy: (host, port) => `${host}/${port}`,
     });
-    const names = (await named.lookup()).map((s) => (s as NodeAddr).name);
+    const names = (await named.lookup()).map((s) => s.name);
     expect(names.sort()).toEqual(["localhost/1", "localhost/2"]);
   });
 
@@ -415,9 +425,13 @@ describe("dns", () => {
     const d = dns({ host: "x.test", port: 1, nameservers: ns.nameservers });
     const v6 = Buffer.from("20010db8000000000000000000000001", "hex");
     ns.records.set(AAAA, [v6]);
-    expect(await d.lookup()).toEqual(["[2001:db8::1]:1"]);
+    expect(await d.lookup()).toEqual([
+      { name: "2001:db8::1", addr: "[2001:db8::1]:1" },
+    ]);
     ns.records.set(A, [Buffer.from([10, 0, 0, 1])]);
-    expect(await d.lookup()).toEqual(["10.0.0.1:1"]);
+    expect(await d.lookup()).toEqual([
+      { name: "10.0.0.1", addr: "10.0.0.1:1" },
+    ]);
     // Not knowing whether there are A records is not having none.
     ns.records.set(A, SERVFAIL);
     await expect(d.lookup()).rejects.toThrow(FAILED);
@@ -429,7 +443,7 @@ describe("dns", () => {
       ns.records.set(SRV, [srv(port)]);
       // biome-ignore lint/performance/noAwaitInLoops: one after the other is the point
       const [found] = await d.lookup();
-      expect(String(found).endsWith(`:${port}`)).toBe(true);
+      expect(found?.addr.endsWith(`:${port}`)).toBe(true);
     }
   });
 
@@ -452,6 +466,7 @@ describe("dns", () => {
     const discover = dns({
       srv: "_oxicache._tcp.cache.test",
       refreshMs: 20,
+      nameBy: (host, port) => `${host}:${port}`,
       nameservers: ns.nameservers,
       onError: () => null,
     });

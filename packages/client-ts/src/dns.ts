@@ -5,7 +5,7 @@
  */
 import { Resolver } from "node:dns/promises";
 import type { Discovery } from "./discovery.js";
-import { parseServer } from "./ring.js";
+import { parseAddr } from "./ring.js";
 
 /**
  * Which records the servers are. Names are looked up as they are, without the
@@ -16,8 +16,9 @@ export type DnsName =
       /**
        * The name of SRV records, such as
        * `_oxicache._tcp.cache.prod.svc.cluster.local`: the one to use for a
-       * cluster. Each record names a host and a port, and `host:port` is the
-       * server's name on the ring, so a server that comes back on another
+       * cluster. Each record names a host and a port, and the host is the
+       * server's name on the ring, so clients that look up another port of the
+       * same servers agree with this one, and a server that comes back on another
        * address keeps its keys (on Kubernetes, a StatefulSet's pods behind a
        * headless Service). Priorities and weights are ignored: every client
        * has to put the same servers on its ring, each for an equal share.
@@ -42,10 +43,9 @@ export type DnsName =
 export type DnsOptions = DnsName & {
   /**
    * The name on the ring of the server at `host` (in canonical form, IPv6
-   * without brackets) and `port`, instead of `host:port`: for clients that find
-   * the same servers at different ports or host names. `(host) => host` leaves
-   * the port out, `(host) => host.split(".")[0]` the domain too. Two servers
-   * given one name are a failed lookup. The Rust client's `Dns::name_by`.
+   * without brackets) and `port`, instead of just the host: for servers
+   * that share a host, or that other clients know by another host name. Two
+   * servers given one name are a failed lookup. The Rust client's `Dns::name_by`.
    */
   readonly nameBy?: (host: string, port: number) => string;
   /** Milliseconds between lookups; 30 s by default. */
@@ -82,10 +82,9 @@ async function addresses(r: Resolver, host: string): Promise<string[]> {
 
 /** The servers the records of a name list, for `cluster`'s `discover`. */
 export function dns(opts: DnsOptions): Discovery {
-  const { nameBy } = opts;
+  const { nameBy = (host: string) => host } = opts;
   const named = (addr: string) => {
-    if (nameBy === undefined) return addr;
-    const { host, port } = parseServer(addr);
+    const { host, port } = parseAddr(addr);
     return { name: nameBy(host, port), addr };
   };
   return {

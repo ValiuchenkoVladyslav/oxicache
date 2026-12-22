@@ -14,13 +14,7 @@ import {
   lookup,
   Watcher,
 } from "./discovery.js";
-import {
-  type NodeAddr,
-  Ring,
-  type Server,
-  sameAddr,
-  toServer,
-} from "./ring.js";
+import { type NodeAddr, Ring, type Server, toServer } from "./ring.js";
 import { ClosedError, StatusError, type Transport } from "./transport.js";
 import {
   type Bin,
@@ -83,19 +77,14 @@ export type OpenServer = (
 export type ClusterServers =
   | {
       /**
-       * The servers, as `host:port` (`10.0.0.1:4433`, `[::1]:4433`,
-       * `cache-a:4433`), each once: the same list the Rust client's
-       * `Cluster::connect` takes, with the same result. Each is hashed in
-       * canonical form (`canonicalName`), so `[2001:DB8:0:0::1]:4433` and
-       * `[2001:db8::1]:4433` are one server; a name the rules refuse
+       * The servers, each once, by name and address. The names have to be the
+       * ones every other client of the cluster uses, the Rust client's
+       * `Cluster::connect` included: they decide which server holds a key. The
+       * address is where `open` connects, so it may be another port or host
+       * name than another client's. One that parsers disagree on
        * (`127.1:4433`, an unbracketed IPv6 address) throws a `RangeError`.
-       *
-       * A server given as `{ name, addr }` is hashed by its `name` instead, and
-       * `addr` only says where this client connects. Clients that reach the
-       * servers at different ports or host names, such as TCP and HTTP ones,
-       * have to name them, and alike, or they build different rings.
        */
-      readonly servers: readonly (string | NodeAddr)[];
+      readonly servers: readonly NodeAddr[];
       readonly discover?: never;
     }
   | {
@@ -626,17 +615,17 @@ export class ClusterTransport implements Transport {
 }
 
 /** The servers of a list, which must name each once and at least one. */
-function listed(nodes: readonly (string | NodeAddr)[]): Server[] {
+function listed(nodes: readonly NodeAddr[]): Server[] {
   const servers = nodes.map(toServer);
   const names = servers.map((s) => s.name);
   if (names.length === 0) {
     throw new RangeError("a cluster needs at least one server");
   }
-  // Two servers with one name (two spellings of one address, say) would share
-  // ring points, and one server with two names would get two shares.
+  // Two servers with one name would share ring points, and one server with two
+  // names would get two shares.
   if (
     new Set(names).size !== names.length ||
-    servers.some((s, i) => servers.findIndex((o) => sameAddr(o, s)) !== i)
+    new Set(servers.map((s) => s.addr)).size !== names.length
   ) {
     throw new RangeError(`duplicate server in a cluster: ${names.join(", ")}`);
   }
@@ -649,7 +638,10 @@ function listed(nodes: readonly (string | NodeAddr)[]): Server[] {
  * ```ts
  * const c = await Client.connect(
  *   await cluster({
- *     servers: ["10.0.0.1:4433", "10.0.0.2:4433"],
+ *     servers: [
+ *       { name: "cache-0", addr: "10.0.0.1:4433" },
+ *       { name: "cache-1", addr: "10.0.0.2:4433" },
+ *     ],
  *     open: (host, port) => tcp({ host, port, token }),
  *   }),
  * );

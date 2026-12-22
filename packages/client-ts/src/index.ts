@@ -32,7 +32,7 @@ export {
   type OpenServer,
 } from "./cluster.js";
 export type { Discovery } from "./discovery.js";
-export { canonicalName, type NodeAddr } from "./ring.js";
+export type { NodeAddr } from "./ring.js";
 export {
   ClosedError,
   isAnswer,
