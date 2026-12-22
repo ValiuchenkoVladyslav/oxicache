@@ -84,6 +84,8 @@ interface EncoderInternals {
 }
 interface DecoderInternals {
   decode(bytes: Uint8Array): unknown;
+  decodeUtf8String(byteLength: number, headerOffset: number): string;
+  bytes: Uint8Array;
   view: DataView;
   pos: number;
 }
@@ -106,7 +108,38 @@ class ValueEncoder extends BaseEncoder {
   }
 }
 
+/**
+ * Strings longer than this, in bytes, are decoded by the runtime rather than
+ * by the library, which decodes up to 200 bytes in a JavaScript loop that is
+ * several times slower on ASCII (docs/performance.md, round 54). Shorter
+ * ones gain little, and map keys up to 16 bytes come from the library's cache.
+ */
+const NATIVE_STRING_MIN = 16;
+
+/** Keeps a leading byte order mark, which is part of the string. */
+const strings = new TextDecoder("utf-8", { ignoreBOM: true });
+
 class ValueDecoder extends BaseDecoder {
+  override decodeUtf8String(byteLength: number, headerOffset: number): string {
+    const start = this.pos + headerOffset;
+    const end = start + byteLength;
+    if (
+      byteLength > NATIVE_STRING_MIN &&
+      end <= this.bytes.length &&
+      // Text in another script starts with a byte above ASCII, and Node reads
+      // that more slowly than the loop does.
+      (this.bytes[start] as number) < 0x80
+    ) {
+      const s = strings.decode(this.bytes.subarray(start, end));
+      // A replacement character may stand for a lone surrogate, which the
+      // library writes in short strings and its own loop reads back.
+      if (!s.includes("\ufffd")) {
+        this.pos = end;
+        return s;
+      }
+    }
+    return super.decodeUtf8String(byteLength, headerOffset);
+  }
   readU64(): number | bigint {
     const v = this.view.getBigUint64(this.pos);
     this.pos += 8;
