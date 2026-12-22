@@ -891,13 +891,13 @@ describe("reconnect", () => {
     // The first attempt is immediate and refused; each failure starts the
     // next backoff step (100 ms, then 200 ms). Each step's clock is anchored
     // before the failing call, so a loaded machine can only lengthen it.
-    let before = Date.now();
+    let before = performance.now();
     await expect(c.ping()).rejects.toThrow("ECONNREFUSED");
     for (const wait of [100, 200]) {
-      const next = Date.now();
+      const next = performance.now();
       // biome-ignore lint/performance/noAwaitInLoops: the waits are sequential by design
       await expect(c.ping()).rejects.toThrow("ECONNREFUSED");
-      expect(Date.now() - before).toBeGreaterThanOrEqual(wait);
+      expect(performance.now() - before).toBeGreaterThanOrEqual(wait);
       before = next;
     }
     expect(t.isOpen).toBe(false);
