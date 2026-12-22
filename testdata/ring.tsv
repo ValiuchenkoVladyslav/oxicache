@@ -8,59 +8,6 @@ node	10.0.0.1
 node	::1
 node	cache-0.cache.prod.svc.cluster.local
 node	кеш 2
-canon	10.0.0.1:4433	10.0.0.1:4433
-canon	0.0.0.0:0	0.0.0.0:0
-canon	[::1]:4433	[::1]:4433
-canon	[2001:DB8:0:0::1]:4433	[2001:db8::1]:4433
-canon	[2001:db8::1]:4433	[2001:db8::1]:4433
-canon	[0:0:0:0:0:0:0:1]:4433	[::1]:4433
-canon	[::]:1	[::]:1
-canon	[001:0db8::0001]:4433	[1:db8::1]:4433
-canon	[1:0:0:2:0:0:0:3]:1	[1:0:0:2::3]:1
-canon	[1:0:0:2:0:0:3:4]:1	[1::2:0:0:3:4]:1
-canon	[1:0:2:3:4:5:6:7]:1	[1:0:2:3:4:5:6:7]:1
-canon	[1:2:3:4:5:6:7::]:1	[1:2:3:4:5:6:7:0]:1
-canon	[::FFFF:1.2.3.4]:4433	[::ffff:102:304]:4433
-canon	[1:2:3:4:5:6:1.2.3.4]:1	[1:2:3:4:5:6:102:304]:1
-canon	cache-a:4433	cache-a:4433
-canon	Cache-A:4433	cache-a:4433
-canon	cache-a.:4433	cache-a:4433
-canon	CACHE_B.example.com:04433	cache_b.example.com:4433
-canon	localhost:65535	localhost:65535
-canon		-
-canon	cache-a	-
-canon	:4433	-
-canon	cache-a:	-
-canon	cache-a:65536	-
-canon	cache-a:004433	-
-canon	cache-a:+1	-
-canon	cache-a:http	-
-canon	cache a:4433	-
-canon	a..b:1	-
-canon	.a:1	-
-canon	a.b..:1	-
-canon	foo.123:1	-
-canon	ключ:1	-
-canon	127.1:4433	-
-canon	010.0.0.1:4433	-
-canon	1.2.3.256:4433	-
-canon	1.2.3.4.5:4433	-
-canon	::1:4433	-
-canon	2001:db8::1	-
-canon	[::1]	-
-canon	[::1]4433	-
-canon	[cache-a]:4433	-
-canon	[::1%eth0]:4433	-
-canon	[1::2::3]:1	-
-canon	[:::]:1	-
-canon	[1:]:1	-
-canon	[12345::]:1	-
-canon	[1:2:3:4:5:6:7:8:9]:1	-
-canon	[1:2:3:4:5:6:7:8::]:1	-
-canon	[1:2:3:4:5:6:7::8]:1	-
-canon	[1.2.3.4::]:1	-
-canon	[::1.2.3]:1	-
-canon	[::01.2.3.4]:1	-
 hash		0
 hash	a	1009084850
 hash	foobar	2764362941

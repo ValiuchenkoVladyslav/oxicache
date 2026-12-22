@@ -306,8 +306,7 @@ const ring = await cluster({
 });
 ```
 
-An address is `host:port`, with an IPv6 address in brackets; forms parsers disagree on, such as `127.1`
-or `010.0.0.1`, are refused. The Rust client looks a host name up again on every reconnect. Giving two
+An address is `host:port`, with an IPv6 address in brackets. The Rust client looks a host name up again on every reconnect. Giving two
 servers one name, or one address two names, is an error.
 
 ### Servers from DNS

@@ -832,7 +832,7 @@ async fn leases_go_to_the_key_owner() {
 async fn a_server_at_a_host_name_is_looked_up() {
     let (_servers, addrs) = servers(2);
     let servers = [
-        ("Cache-0", format!("LocalHost.:{}", addrs[0].port())),
+        ("Cache-0", format!("LocalHost:{}", addrs[0].port())),
         ("Cache-1", addrs[1].to_string()),
     ];
     let c = Cluster::connect(servers, "t").await.unwrap();

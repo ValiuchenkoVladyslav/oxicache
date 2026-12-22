@@ -7,6 +7,7 @@
  * `Client.connect(await cluster({ servers, open }))`. It routes each request by its key and
  * splits a batch into one request per server, answered in the original order.
  */
+import { type NodeAddr, type Server, toServer } from "./addr.js";
 import {
   type Change,
   checkDiscovery,
@@ -14,7 +15,7 @@ import {
   lookup,
   Watcher,
 } from "./discovery.js";
-import { type NodeAddr, Ring, type Server, toServer } from "./ring.js";
+import { Ring } from "./ring.js";
 import { ClosedError, StatusError, type Transport } from "./transport.js";
 import {
   type Bin,
@@ -81,8 +82,8 @@ export type ClusterServers =
        * ones every other client of the cluster uses, the Rust client's
        * `Cluster::connect` included: they decide which server holds a key. The
        * address is where `open` connects, so it may be another port or host
-       * name than another client's. One that parsers disagree on
-       * (`127.1:4433`, an unbracketed IPv6 address) throws a `RangeError`.
+       * name than another client's. One that is not `host:port`, with an IPv6
+       * address in brackets, throws a `RangeError`.
        */
       readonly servers: readonly NodeAddr[];
       readonly discover?: never;

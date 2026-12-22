@@ -13,8 +13,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::cluster::resolve;
-use crate::ring::canonical;
+use crate::Addr;
 
 /// How often a name is looked up when nothing else says.
 const REFRESH: Duration = Duration::from_secs(30);
@@ -65,8 +64,8 @@ impl fmt::Debug for NameBy {
     }
 }
 
-/// The servers of a cluster: the canonical `host:port` of each, by name.
-pub(crate) type Servers = BTreeMap<String, String>;
+/// The servers of a cluster: the address of each, by name.
+pub(crate) type Servers = BTreeMap<String, Addr>;
 
 #[derive(Clone, Debug)]
 enum Source {
@@ -136,8 +135,8 @@ impl Dns {
         }
     }
 
-    /// Call the server at a host (in canonical form, IPv6 without brackets)
-    /// and port what `name` returns, instead of just the host: for servers
+    /// Call the server at a host (a name in lowercase, without a trailing dot,
+    /// or an IP address) and port what `name` returns, instead of just the host: for servers
     /// that share a host, or that other clients know by another host name.
     /// A server that is at
     /// another address in a later answer keeps its place on the ring, and
@@ -193,7 +192,7 @@ impl Dns {
         found
             .and_then(|(servers, ttl)| {
                 Ok(Answer {
-                    servers: named(&servers, &self.name_by)?,
+                    servers: named(servers, &self.name_by)?,
                     refresh: self.refresh.or(ttl).unwrap_or(REFRESH),
                 })
             })
@@ -202,7 +201,7 @@ impl Dns {
 }
 
 /// `servers`, of which there has to be one, by name.
-fn named(servers: &[String], NameBy(name): &NameBy) -> io::Result<Servers> {
+fn named(servers: Vec<Host>, NameBy(name): &NameBy) -> io::Result<Servers> {
     if servers.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -211,11 +210,11 @@ fn named(servers: &[String], NameBy(name): &NameBy) -> io::Result<Servers> {
     }
     let invalid = |why: String| io::Error::new(io::ErrorKind::InvalidData, why);
     let mut found = Servers::new();
-    for s in servers {
-        let refused = |why| invalid(format!("server {s:?}: {why}"));
-        let addr = canonical(s).map_err(refused)?;
-        let (host, port) = host_port(&addr);
-        let (name, addr) = resolve(name(host, port), &addr).map_err(refused)?;
+    for (host, port, addr) in servers {
+        let name = name(&host, port);
+        if name.is_empty() {
+            return Err(invalid(format!("the server at {addr} has an empty name")));
+        }
         if let Some(other) = found.get(&name)
             && *other != addr
         {
@@ -228,19 +227,25 @@ fn named(servers: &[String], NameBy(name): &NameBy) -> io::Result<Servers> {
     Ok(found)
 }
 
-/// The host, IPv6 without brackets, and port of a canonical `host:port`.
-fn host_port(addr: &str) -> (&str, u16) {
-    let (host, port) = addr.rsplit_once(':').expect("canonical has a port");
-    let bare = host.strip_prefix('[').and_then(|h| h.strip_suffix(']'));
-    (
-        bare.unwrap_or(host),
-        port.parse().expect("canonical checked the port"),
-    )
+/// The host an SRV record names, the one way every client writes it, since it
+/// is what the server is called: DNS ignores case and may repeat the case of
+/// whoever asked first, and resolvers differ about the trailing dot. The
+/// TypeScript client's `hostName` does the same. IP addresses need no such
+/// care: both clients' resolvers print them as RFC 5952 says.
+#[cfg(feature = "dns")]
+fn host_name(target: &str) -> String {
+    target
+        .strip_suffix('.')
+        .unwrap_or(target)
+        .to_ascii_lowercase()
 }
+
+/// A server a lookup found: its host, port, and address.
+type Host = (String, u16, Addr);
 
 /// The servers a lookup found, and how long the answer is good for if it
 /// says.
-type Found = (Vec<String>, Option<Duration>);
+type Found = (Vec<Host>, Option<Duration>);
 
 /// The addresses of `name`. `had_v4` is whether an earlier answer had IPv4
 /// ones: glibc answers with the AAAA records alone when the A query failed,
@@ -257,7 +262,8 @@ async fn host(name: &str, port: u16, had_v4: &mut bool) -> io::Result<Found> {
     }
     *had_v4 = !v4.is_empty();
     let addrs = if v4.is_empty() { v6 } else { v4 };
-    Ok((addrs.iter().map(ToString::to_string).collect(), None))
+    let server = |a: std::net::SocketAddr| (a.ip().to_string(), a.port(), Addr::Ip(a));
+    Ok((addrs.into_iter().map(server).collect(), None))
 }
 
 #[cfg(feature = "dns")]
@@ -301,7 +307,9 @@ async fn srv(name: &str, nameserver: Option<std::net::SocketAddr>) -> io::Result
         .filter_map(|record| match &record.data {
             // A target of "." says that the service is not there (RFC 2782).
             RData::SRV(srv) if !srv.target.is_root() => {
-                Some(format!("{}:{}", srv.target.to_ascii(), srv.port))
+                let host = host_name(&srv.target.to_ascii());
+                let addr = Addr::Name(format!("{host}:{}", srv.port).into());
+                Some((host, srv.port, addr))
             }
             _ => None,
         })
@@ -313,7 +321,7 @@ async fn srv(name: &str, nameserver: Option<std::net::SocketAddr>) -> io::Result
 /// been missing from.
 pub(crate) struct Members {
     /// By name: the address, and the answers missed.
-    known: BTreeMap<String, (String, u32)>,
+    known: BTreeMap<String, (Addr, u32)>,
     remove_after: NonZeroU32,
 }
 
@@ -321,7 +329,7 @@ pub(crate) struct Members {
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Change {
     /// Names and addresses.
-    pub(crate) joined: Vec<(String, String)>,
+    pub(crate) joined: Vec<(String, Addr)>,
     /// Names. One that is at another address now is in `joined` as well.
     pub(crate) left: BTreeSet<String>,
 }
@@ -375,16 +383,16 @@ mod tests {
 
     /// Servers named by their addresses.
     fn set(addrs: &[&str]) -> Servers {
-        let pair = |a: &&str| (a.to_string(), a.to_string());
-        addrs.iter().map(pair).collect()
+        addrs.iter().map(|a| (a.to_string(), at(a))).collect()
+    }
+
+    fn at(addr: &str) -> Addr {
+        Addr::parse(addr).unwrap()
     }
 
     fn change(joined: &[&str], left: &[&str]) -> Change {
         Change {
-            joined: joined
-                .iter()
-                .map(|a| (a.to_string(), a.to_string()))
-                .collect(),
+            joined: joined.iter().map(|a| (a.to_string(), at(a))).collect(),
             left: left.iter().map(ToString::to_string).collect(),
         }
     }
@@ -424,32 +432,46 @@ mod tests {
 
     #[test]
     fn a_named_server_that_moved_is_replaced() {
-        let at = |addr: &str| Servers::from([("a".into(), addr.into())]);
-        let mut m = Members::new(&at("x:1"), REMOVE_AFTER);
-        assert_eq!(m.answer(&at("x:1"), true), Change::default());
+        let a_at = |addr: &str| Servers::from([("a".into(), at(addr))]);
+        let mut m = Members::new(&a_at("x:1"), REMOVE_AFTER);
+        assert_eq!(m.answer(&a_at("x:1"), true), Change::default());
         let moved = Change {
-            joined: vec![("a".into(), "y:1".into())],
+            joined: vec![("a".into(), at("y:1"))],
             left: BTreeSet::from(["a".into()]),
         };
-        assert_eq!(m.answer(&at("y:1"), false), moved);
-        assert_eq!(m.answer(&at("y:1"), true), Change::default());
+        assert_eq!(m.answer(&a_at("y:1"), false), moved);
+        assert_eq!(m.answer(&a_at("y:1"), true), Change::default());
     }
 
     #[test]
     fn servers_are_named_by_host_and_port() {
-        let by_host = NameBy(Arc::new(|host, _| host.into()));
-        let found = |s: &[&str]| {
-            let s: Vec<_> = s.iter().map(ToString::to_string).collect();
-            named(&s, &by_host)
+        let found = |servers: &[(&str, u16)], name: fn(&str, u16) -> String| {
+            let server = |&(host, port): &(&str, u16)| {
+                let addr = Addr::Name(format!("{host}:{port}").into());
+                (host.to_string(), port, addr)
+            };
+            named(
+                servers.iter().map(server).collect(),
+                &NameBy(Arc::new(name)),
+            )
         };
-        let want = [("cache-0", "cache-0:1"), ("::1", "[::1]:2")];
-        let want: Servers = want.map(|(n, a)| (n.into(), a.into())).into();
+        let by_both = |host: &str, port| format!("{host}/{port}");
+        let want = [("a/1", "a:1"), ("a/2", "a:2")].map(|(n, a)| (n.into(), at(a)));
         assert_eq!(
-            found(&["Cache-0.:1", "[0::1]:2", "cache-0:1"]).unwrap(),
-            want
+            found(&[("a", 1), ("a", 2), ("a", 1)], by_both).unwrap(),
+            Servers::from(want)
         );
-        let err = found(&["cache-0:1", "cache-0:2"]).unwrap_err();
+        found(&[("a", 1)], |_, _| String::new()).unwrap_err();
+        let err = found(&[("a", 1), ("a", 2)], |host, _| host.into()).unwrap_err();
         assert!(err.to_string().contains("both named"), "{err}");
+    }
+
+    #[cfg(feature = "dns")]
+    #[test]
+    fn a_host_name_is_written_one_way() {
+        for target in ["Cache-0.Example.", "cache-0.example", "CACHE-0.EXAMPLE"] {
+            assert_eq!(host_name(target), "cache-0.example");
+        }
     }
 
     #[tokio::test]
@@ -457,14 +479,14 @@ mod tests {
         let answer = Dns::host("localhost", 4433).lookup().await.unwrap();
         assert_eq!(
             answer.servers,
-            Servers::from([("127.0.0.1".into(), "127.0.0.1:4433".into())])
+            Servers::from([("127.0.0.1".into(), at("127.0.0.1:4433"))])
         );
         assert_eq!(answer.refresh, REFRESH);
         let mut dns = Dns::host("::1", 4433).refresh(Duration::from_secs(1));
         let answer = dns.lookup().await.unwrap();
         assert_eq!(
             answer.servers,
-            Servers::from([("::1".into(), "[::1]:4433".into())])
+            Servers::from([("::1".into(), at("[::1]:4433"))])
         );
         assert_eq!(answer.refresh, Duration::from_secs(1));
     }

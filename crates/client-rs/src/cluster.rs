@@ -6,7 +6,6 @@
 
 use std::cell::OnceCell;
 use std::collections::BTreeSet;
-use std::net::SocketAddr;
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, PoisonError, RwLock, Weak};
@@ -22,7 +21,7 @@ use tokio::time::Instant;
 
 use crate::cmd::{Decode, Pending, Via};
 use crate::dns::{Answer, Dns, Members};
-use crate::ring::{Ring, canonical};
+use crate::ring::Ring;
 use crate::{Addr, Batch, Body, Client, Error, Expiry, Get, Outcome, Result, Set, Tls};
 
 /// What a cluster does with a server it cannot reach, as memcached
@@ -72,8 +71,7 @@ impl Default for Failover {
 struct Node {
     /// The server's name on the ring.
     name: Box<str>,
-    /// Its canonical `host:port`.
-    addr: Box<str>,
+    addr: Addr,
     client: Client,
     /// The client's [`setbacks`](Client::setbacks) count as of the last
     /// failure counted, so that the other calls that failed with it are
@@ -233,13 +231,13 @@ impl Dial {
         }
     }
 
-    /// The server `name` at `at` (canonical), not connected yet.
-    fn node(&self, name: &str, at: &str) -> Arc<Node> {
+    /// The server `name` at `addr`, not connected yet.
+    fn node(&self, name: &str, addr: &Addr) -> Arc<Node> {
         Arc::new(Node {
             name: name.into(),
-            addr: at.into(),
+            addr: addr.clone(),
             client: Client::lazy(
-                addr(at),
+                addr.clone(),
                 self.tls.clone(),
                 self.token.clone(),
                 self.keepalive,
@@ -403,7 +401,7 @@ async fn watch(inner: Weak<Inner>, wake: Arc<Notify>, mut dns: Dns, dial: Dial, 
                 if node.client.is_dead() && change.left.insert(node.name.to_string()) {
                     change
                         .joined
-                        .push((node.name.to_string(), node.addr.to_string()));
+                        .push((node.name.to_string(), node.addr.clone()));
                 }
             }
         }
@@ -450,8 +448,7 @@ async fn watch(inner: Weak<Inner>, wake: Arc<Notify>, mut dns: Dns, dial: Dial, 
 /// clients elsewhere maybe other host names. [`discover`](Self::discover)
 /// takes the servers from DNS and follows it.
 ///
-/// An address is a [`SocketAddr`], `ip:port`, `[ipv6]:port` or `host:port`.
-/// Forms parsers disagree on (`127.1`, `010.0.0.1`, zone IDs) are refused. A
+/// An address is a [`SocketAddr`](std::net::SocketAddr), `ip:port`, `[ipv6]:port` or `host:port`. A
 /// host name is looked up again on every reconnect, so a server that moves
 /// to a new address is followed.
 ///
@@ -602,12 +599,13 @@ impl Cluster {
             .into_iter()
             .map(|(name, addr)| {
                 let (name, addr) = (name.into(), addr.to_string());
-                resolve(name, &addr).map_err(|why| {
-                    Error::Io(std::io::Error::new(
+                match Addr::parse(&addr) {
+                    Some(addr) if !name.is_empty() => Ok((name, addr)),
+                    _ => Err(Error::Io(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
-                        format!("cluster server {addr:?}: {why}"),
-                    ))
-                })
+                        format!("cluster server {name:?} at {addr:?}: not a name and a host:port"),
+                    ))),
+                }
             })
             .collect::<Result<Vec<_>>>()?;
         assert!(!servers.is_empty(), "a cluster needs at least one server");
@@ -626,10 +624,10 @@ impl Cluster {
         ))
     }
 
-    /// The cluster of `servers`, names and canonical addresses: each once,
-    /// at least one.
+    /// The cluster of `servers`, names and addresses: each once, at least
+    /// one.
     fn of<'a>(
-        servers: impl IntoIterator<Item = (&'a String, &'a String)>,
+        servers: impl IntoIterator<Item = (&'a String, &'a Addr)>,
         dial: &Dial,
         failover: Option<Failover>,
     ) -> Self {
@@ -939,28 +937,6 @@ impl std::fmt::Debug for Cluster {
     }
 }
 
-/// A server's name and canonical address, or why one is refused.
-pub(crate) fn resolve(
-    name: String,
-    addr: &str,
-) -> std::result::Result<(String, String), &'static str> {
-    if name.is_empty() {
-        return Err("its name is empty");
-    }
-    Ok((name, canonical(addr)?))
-}
-
-/// Where the client for the server at `name`, a canonical `host:port`,
-/// connects. A socket
-/// address is parsed once; anything else is a host name, resolved on every
-/// connect.
-fn addr(name: &str) -> Addr {
-    match name.parse::<SocketAddr>() {
-        Ok(addr) => Addr::Ip(addr),
-        Err(_) => Addr::Name(name.into()),
-    }
-}
-
 /// The share of a batch that goes to one server, and where in the batch
 /// its items came from.
 #[derive(Default)]
@@ -988,8 +964,8 @@ mod tests {
         };
         let a = c([("Cache-0", "10.0.0.1:4433"), ("кеш", "10.0.0.2:4433")]).unwrap();
         let b = c([("кеш", "b.example:443"), ("Cache-0", "a.example:80")]).unwrap();
-        assert_eq!(a.live(), ["Cache-0", "кеш"], "as given, not canonical");
-        assert_eq!(&*b.inner.view().nodes[0].addr, "b.example:443");
+        assert_eq!(a.live(), ["Cache-0", "кеш"]);
+        assert_eq!(b.inner.view().nodes[0].addr.to_string(), "b.example:443");
         for i in 0..1000 {
             let key = format!("key:{i}");
             assert_eq!(a.node_for(&key), b.node_for(&key), "{key}");
@@ -998,8 +974,9 @@ mod tests {
             ("", "10.0.0.1:4433"),
             ("a", "cache-a"),
             ("a", "::1:4433"),
-            ("a", "127.1:4433"),
-            ("a", "[::1%eth0]:4433"),
+            ("a", "[cache-a]:4433"),
+            ("a", "cache-a:65536"),
+            ("a", ":4433"),
         ] {
             assert!(
                 matches!(c([bad, ("b", "b:1")]), Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::InvalidInput),
@@ -1018,23 +995,21 @@ mod tests {
     #[test]
     #[should_panic(expected = "duplicate server")]
     fn one_server_with_two_names_is_a_duplicate() {
-        let servers = [("a", "[2001:db8::1]:4433"), ("b", "[2001:DB8:0:0::1]:4433")];
+        let servers = [("a", "10.0.0.1:4433"), ("b", "10.0.0.1:4433")];
         let _ = Cluster::unopened(servers, None, "t", None, wire::KEEPALIVE);
     }
 
     /// Socket addresses are parsed once; host names are kept to be looked
     /// up.
     #[test]
-    fn names_connect_where_they_say() {
+    fn servers_connect_where_they_say() {
         assert!(matches!(
-            addr("[2001:db8::1]:4433"),
-            Addr::Ip(a) if a == "[2001:DB8:0:0::1]:4433".parse().unwrap()
+            Addr::parse("[2001:db8::1]:4433"),
+            Some(Addr::Ip(a)) if a == "[2001:db8::1]:4433".parse().unwrap()
         ));
-        assert!(matches!(
-            addr("[::ffff:102:304]:1"),
-            Addr::Ip(a) if a == "[::ffff:1.2.3.4]:1".parse().unwrap()
-        ));
-        assert!(matches!(addr("cache-a:4433"), Addr::Name(n) if &*n == "cache-a:4433"));
+        assert!(
+            matches!(Addr::parse("cache-a:4433"), Some(Addr::Name(n)) if &*n == "cache-a:4433")
+        );
     }
 
     /// A cluster routes by its servers' names, so it lands every key of
@@ -1094,8 +1069,13 @@ mod tests {
     fn node() -> Node {
         Node {
             name: "127.0.0.1:1".into(),
-            addr: "127.0.0.1:1".into(),
-            client: Client::lazy(addr("127.0.0.1:1"), None, Bytes::new(), wire::KEEPALIVE),
+            addr: Addr::parse("127.0.0.1:1").unwrap(),
+            client: Client::lazy(
+                Addr::parse("127.0.0.1:1").unwrap(),
+                None,
+                Bytes::new(),
+                wire::KEEPALIVE,
+            ),
             counted: AtomicU64::new(0),
             health: AtomicU64::new(HEALTHY),
         }

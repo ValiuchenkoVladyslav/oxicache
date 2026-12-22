@@ -471,23 +471,10 @@ The **name** is the ring identity: any non-empty text, hashed as its UTF-8 bytes
 normalisation. Every client of a cluster has to call a server the same; its address only says where a
 client connects, so clients may reach it at different ones, such as its TCP and its HTTP port.
 
-Servers that come from DNS are named by their host unless the client is told otherwise: an SRV record by
-its target, an address record by the address, without brackets, and neither with the port. The host is
-taken from the address in this canonical form, which both clients check every address by:
-
-- the port in decimal, 0 to 65535, without leading zeros;
-- an IPv6 address in brackets, as RFC 5952 writes it: lowercase hex, no leading zeros in a group,
-  and the longest run of two or more zero groups (the first, of equal runs) as `::`. An IPv4 tail
-  (`::ffff:1.2.3.4`) is read but written in hex (`::ffff:102:304`). Zone IDs are refused;
-- an IPv4 address as four decimal octets. Fewer octets (`127.1`) and leading zeros
-  (`010.0.0.1`, octal to some parsers) are refused rather than guessed at;
-- anything else is a host name: ASCII letters, digits, `-` and `_` in dot-separated labels,
-  lowercased, one trailing dot dropped; a last label of digits only is refused.
-
-So `[2001:0db8:0:0::1]:4433` is `[2001:db8::1]:4433`, and `Cache-A.:04433` is `cache-a:4433`. Both
-clients refuse an address these rules refuse (the TypeScript transports take it as a `host` and a
-`port`); the Rust client resolves a host name on every (re)connect. The `canon` rows of the fixture
-below list what the rules make of a set of addresses, refusals (`-`) included.
+Servers that come from DNS are named by their host, without the port, unless the client is told
+otherwise. For an SRV record that is its target, in lowercase and without the trailing dot, since DNS
+ignores case and resolvers differ about the dot; for an address record it is the address, an IPv6 one
+as RFC 5952 writes it and without brackets.
 
 `testdata/ring.tsv` pins both implementations to the same answers; a third client can use it as
 its own fixture. Regenerate it with `UPDATE_RING_FIXTURE=1 cargo test -p oxicache-client`.

@@ -714,8 +714,8 @@ describe("opening and closing", () => {
     };
     const t = await cluster({
       servers: [
-        { name: "Cache-0", addr: "[0::1]:1" },
-        { name: "b", addr: "Cache-1.:2" },
+        { name: "Cache-0", addr: "[::1]:1" },
+        { name: "b", addr: "cache-1:2" },
       ],
       open,
     });
@@ -724,9 +724,9 @@ describe("opening and closing", () => {
     for (const servers of [
       [{ name: "", addr: "a:1" }],
       [{ name: "\ud800", addr: "a:1" }],
-      ...["n0", "127.1:4433", "::1:4433", "http://cache:80"].map((bad) => [
-        at(bad),
-      ]),
+      ...["n0", ":1", "::1:4433", "http://cache:80", "a:65536", "[a]:1"].map(
+        (bad) => [at(bad)],
+      ),
     ]) {
       expect(cluster({ servers, open })).rejects.toThrow(RangeError);
     }
@@ -735,10 +735,9 @@ describe("opening and closing", () => {
         { name: "a", addr: "a:1" },
         { name: "a", addr: "b:1" },
       ],
-      // Two spellings of one address.
       [
-        { name: "a", addr: "[::1]:4433" },
-        { name: "b", addr: "[0:0::1]:04433" },
+        { name: "a", addr: "a:1" },
+        { name: "b", addr: "a:1" },
       ],
     ]) {
       expect(cluster({ servers, open })).rejects.toThrow(DUPLICATE);

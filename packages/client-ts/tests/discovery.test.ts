@@ -405,7 +405,7 @@ describe("dns", () => {
     ns.records.set(SRV, [srv(1), srv(2), srv(0, "\0")]);
     const d = dns({ srv: "_oxicache._tcp.x", nameservers: ns.nameservers });
     const found = await d.lookup();
-    expect(found.map((s) => s.addr.toLowerCase()).sort()).toEqual([
+    expect(found.map((s) => s.addr).sort()).toEqual([
       "localhost:1",
       "localhost:2",
     ]);

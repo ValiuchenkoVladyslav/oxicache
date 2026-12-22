@@ -7,7 +7,7 @@
  * The Rust client's `src/dns.rs` and `watch` follow the same rules, so that
  * clients of one cluster end up with one ring.
  */
-import { type NodeAddr, type Server, toServer } from "./ring.js";
+import { type NodeAddr, type Server, toServer } from "./addr.js";
 
 /** Where a cluster's servers are looked up, and how its answers are taken. */
 export interface Discovery {
