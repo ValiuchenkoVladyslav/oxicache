@@ -11,6 +11,7 @@ import {
   type ClusterTransport,
   cluster,
   DEFAULT_FAILOVER,
+  type NodeAddr,
   op,
   Status,
   StatusError,
@@ -140,19 +141,24 @@ class Fake implements Transport {
   }
 }
 
-/** A server of a test cluster: its `host:port`, and how to open it. */
+/** A server of a test cluster: its `host:port` (its name too), and how to open it. */
 interface Node {
   name: string;
   open(): Transport | Promise<Transport>;
+}
+
+/** The server at `addr`, named by it. */
+function at(addr: string): NodeAddr {
+  return { name: addr, addr };
 }
 
 /** The cluster options for `nodes`: their names, and an `open` that finds
  * the node a `host` and `port` belong to. */
 function opts(
   nodes: Node[],
-): Pick<ClusterOptions, "open"> & { servers: string[] } {
+): Pick<ClusterOptions, "open"> & { servers: NodeAddr[] } {
   return {
-    servers: nodes.map((n) => n.name),
+    servers: nodes.map((n) => at(n.name)),
     open: (host, port) => {
       const name = host.includes(":") ? `[${host}]:${port}` : `${host}:${port}`;
       return must(nodes.find((n) => n.name === name)).open();
@@ -700,29 +706,42 @@ describe("opening and closing", () => {
     expect(cluster({ ...opts([twice, twice]) })).rejects.toThrow(DUPLICATE);
   });
 
-  test("servers are host:port, by the Rust client's rules", async () => {
-    const open = () => new Fake();
-    for (const bad of ["n0", "127.1:4433", "::1:4433", "http://cache:80"]) {
-      expect(cluster({ servers: [bad], open }), bad).rejects.toThrow(
-        RangeError,
-      );
-    }
-    // Two spellings of one server are one server.
-    expect(
-      cluster({ servers: ["[::1]:4433", "[0:0::1]:04433"], open }),
-    ).rejects.toThrow(DUPLICATE);
-    // `open` is given the canonical host, an IPv6 one without brackets.
+  test("a server goes by its name, wherever it is", async () => {
     const dialed: string[] = [];
+    const open = (host: string, port: number) => {
+      dialed.push(`${host} ${port}`);
+      return new Fake();
+    };
     const t = await cluster({
-      servers: ["[2001:DB8:0:0::1]:4433", "Cache-A.:80"],
-      open: (host, port) => {
-        dialed.push(`${host} ${port}`);
-        return new Fake();
-      },
+      servers: [
+        { name: "Cache-0", addr: "[::1]:1" },
+        { name: "b", addr: "cache-1:2" },
+      ],
+      open,
     });
-    expect(dialed).toEqual(["2001:db8::1 4433", "cache-a 80"]);
-    expect(t.live()).toEqual(["[2001:db8::1]:4433", "cache-a:80"]);
-    t.close();
+    expect(dialed).toEqual(["::1 1", "cache-1 2"]);
+    expect(t.live()).toEqual(["Cache-0", "b"]);
+    for (const servers of [
+      [{ name: "", addr: "a:1" }],
+      [{ name: "\ud800", addr: "a:1" }],
+      ...["n0", ":1", "::1:4433", "http://cache:80", "a:65536", "[a]:1"].map(
+        (bad) => [at(bad)],
+      ),
+    ]) {
+      expect(cluster({ servers, open })).rejects.toThrow(RangeError);
+    }
+    for (const servers of [
+      [
+        { name: "a", addr: "a:1" },
+        { name: "a", addr: "b:1" },
+      ],
+      [
+        { name: "a", addr: "a:1" },
+        { name: "b", addr: "a:1" },
+      ],
+    ]) {
+      expect(cluster({ servers, open })).rejects.toThrow(DUPLICATE);
+    }
   });
 
   test("a policy that could never let a server back is refused", async () => {
@@ -857,7 +876,7 @@ describe("over the http transport", () => {
 
   test("keys spread over servers reached by fetch", async () => {
     const t = await cluster({
-      servers: servers.map((s) => `127.0.0.1:${s.httpPort}`),
+      servers: servers.map((s) => at(`127.0.0.1:${s.httpPort}`)),
       open: (host, port) => http({ host, port, token: "any" }),
     });
     const c = await Client.connect(t);
@@ -870,6 +889,56 @@ describe("over the http transport", () => {
     c.close();
   });
 
+  test("shares a ring with TCP clients", async () => {
+    const [overTcp, overHttp] = await Promise.all([
+      cluster({
+        servers: servers.map((s, i) => ({
+          name: `cache-${i}`,
+          addr: `127.0.0.1:${s.port}`,
+        })),
+        open: (host, port) => tcp({ host, port, token: "any" }),
+      }),
+      cluster({
+        // Another port, another host name and another order.
+        servers: servers
+          .map((s, i) => ({
+            name: `cache-${i}`,
+            addr: `localhost:${s.httpPort}`,
+          }))
+          .reverse(),
+        open: (host, port) => http({ host, port, token: "any" }),
+      }),
+    ]);
+    const [a, b] = await Promise.all([
+      Client.connect(overTcp),
+      Client.connect(overHttp),
+    ]);
+    const keys = Array.from({ length: 40 }, (_, i) => `mixed:${i}`);
+    expect(new Set(keys.map((k) => overTcp.nodeFor(k))).size).toBe(2);
+    expect(keys.map((k) => overHttp.nodeFor(k))).toEqual(
+      keys.map((k) => overTcp.nodeFor(k)),
+    );
+    await Promise.all(keys.map((k, i) => a.set(k, i)));
+    expect(await b.batch(keys.map((k) => op.get<number>(k)))).toEqual(
+      keys.map((_, i) => i),
+    );
+    // A delete by one is seen by the other, and so is a lease.
+    expect(await b.batch(keys.map((k) => op.del(k)))).toEqual(
+      keys.map(() => true),
+    );
+    expect(await a.batch(keys.map((k) => op.get(k)))).toEqual(
+      keys.map(() => null),
+    );
+    const leases = (c: Client) =>
+      Promise.all(keys.map((k) => c.get(k, { lease: 10_000 })));
+    expect((await leases(a)).map((l) => l.kind)).toEqual(keys.map(() => "won"));
+    expect((await leases(b)).map((l) => l.kind)).toEqual(
+      keys.map(() => "wait"),
+    );
+    a.close();
+    b.close();
+  });
+
   test("a server that is not listening is down, however lazy its transport", async () => {
     // `http` builds its transport without any I/O, so only the round trip
     // the cluster makes as it opens can tell that nobody is there.
@@ -877,12 +946,16 @@ describe("over the http transport", () => {
     const dead = `127.0.0.1:${freePort()}`;
     const open = (host: string, port: number) =>
       http({ host, port, token: "any" });
-    const t = await cluster({ servers: [up, dead], open, failover: quick });
+    const t = await cluster({
+      servers: [at(up), at(dead)],
+      open,
+      failover: quick,
+    });
     expect(t.live()).toEqual([up]);
     t.close();
     // With none of them listening there is no cluster at all.
     expect(
-      cluster({ servers: [dead, `127.0.0.1:${freePort()}`], open }),
+      cluster({ servers: [at(dead), at(`127.0.0.1:${freePort()}`)], open }),
     ).rejects.toThrow();
   });
 });
@@ -895,7 +968,7 @@ describe("over real servers", () => {
   beforeAll(async () => {
     servers = await Promise.all([startServer(), startServer(), startServer()]);
     t = await cluster({
-      servers: servers.map((s) => `127.0.0.1:${s.port}`),
+      servers: servers.map((s) => at(`127.0.0.1:${s.port}`)),
       open: (host, port) => tcp({ host, port, token: "any" }),
       failover: { failures: 1, retryMs: 200 },
     });

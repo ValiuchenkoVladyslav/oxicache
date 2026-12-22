@@ -7,16 +7,16 @@
  * The Rust client's `src/dns.rs` and `watch` follow the same rules, so that
  * clients of one cluster end up with one ring.
  */
-import { parseServer, type Server } from "./ring.js";
+import { type NodeAddr, type Server, toServer } from "./addr.js";
 
 /** Where a cluster's servers are looked up, and how its answers are taken. */
 export interface Discovery {
   /**
-   * The servers there are now, as `host:port`, in any order. Rejecting, or
-   * naming none, fails `cluster` the first time and changes nothing later.
+   * The servers there are now, in any order. One that is at another address than before keeps its place on the ring.
+   * Rejecting, naming none, or giving two addresses one name, fails `cluster` the first time and changes nothing later.
    * `signal` is aborted if the cluster is closed meanwhile.
    */
-  lookup(signal?: AbortSignal): Promise<readonly string[]>;
+  lookup(signal?: AbortSignal): Promise<readonly NodeAddr[]>;
   /** Milliseconds between lookups. */
   readonly refreshMs: number;
   /** Scheduled answers in a row that a server has to be missing from before
@@ -36,20 +36,22 @@ const MAX_TIMEOUT_MS = 2 ** 31 - 1;
 /** What an answer changes about the ring. */
 export interface Change {
   readonly joined: Server[];
-  /** By name. */
+  /** By name. One that is at another address now is in `joined` as well. */
   readonly left: Set<string>;
 }
 
 /** The servers on the ring, each with the scheduled answers in a row it has
  * been missing from. */
 class Members {
-  private readonly missing: Map<string, number>;
+  private readonly known: Map<string, { server: Server; missing: number }>;
 
   constructor(
     servers: readonly Server[],
     private readonly removeAfter: number,
   ) {
-    this.missing = new Map(servers.map((s) => [s.name, 0]));
+    this.known = new Map(
+      servers.map((s) => [s.name, { server: s, missing: 0 }]),
+    );
   }
 
   /**
@@ -58,30 +60,43 @@ class Members {
    * row would then say no more than one.
    */
   answer(servers: readonly Server[], scheduled: boolean): Change {
-    const joined = servers.filter((s) => !this.missing.has(s.name));
+    const joined: Server[] = [];
     const left = new Set<string>();
     const now = new Set(servers.map((s) => s.name));
-    for (const [name, times] of this.missing) {
+    for (const [name, k] of this.known) {
       if (!scheduled || now.has(name)) continue;
-      this.missing.set(name, times + 1);
-      if (times + 1 >= this.removeAfter) {
-        this.missing.delete(name);
+      k.missing++;
+      if (k.missing >= this.removeAfter) {
+        this.known.delete(name);
         left.add(name);
       }
     }
-    for (const name of now) this.missing.set(name, 0);
+    for (const server of servers) {
+      const was = this.known.get(server.name)?.server;
+      if (was?.addr !== server.addr) {
+        joined.push(server);
+        if (was !== undefined) left.add(server.name);
+      }
+      this.known.set(server.name, { server, missing: 0 });
+    }
     return { joined, left };
   }
 }
 
-/** Look the servers up once: canonical, each once, sorted by name. */
+/** Look the servers up once: checked, each once, sorted by name. */
 export async function lookup(
   discovery: Discovery,
   signal?: AbortSignal,
 ): Promise<Server[]> {
   const found = new Map<string, Server>();
-  for (const hostPort of await discovery.lookup(signal)) {
-    const server = parseServer(hostPort);
+  for (const node of await discovery.lookup(signal)) {
+    const server = toServer(node);
+    const other = found.get(server.name);
+    if (other !== undefined && other.addr !== server.addr) {
+      throw new Error(
+        `discovery found two servers named ${JSON.stringify(server.name)}: ${other.addr} and ${server.addr}`,
+      );
+    }
     found.set(server.name, server);
   }
   if (found.size === 0) throw new Error("discovery found no servers");

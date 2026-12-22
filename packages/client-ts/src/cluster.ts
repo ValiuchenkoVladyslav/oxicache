@@ -7,6 +7,7 @@
  * `Client.connect(await cluster({ servers, open }))`. It routes each request by its key and
  * splits a batch into one request per server, answered in the original order.
  */
+import { type NodeAddr, type Server, toServer } from "./addr.js";
 import {
   type Change,
   checkDiscovery,
@@ -14,7 +15,7 @@ import {
   lookup,
   Watcher,
 } from "./discovery.js";
-import { parseServer, Ring, type Server } from "./ring.js";
+import { Ring } from "./ring.js";
 import { ClosedError, StatusError, type Transport } from "./transport.js";
 import {
   type Bin,
@@ -77,14 +78,14 @@ export type OpenServer = (
 export type ClusterServers =
   | {
       /**
-       * The servers, as `host:port` (`10.0.0.1:4433`, `[::1]:4433`,
-       * `cache-a:4433`), each once: the same list the Rust client's
-       * `Cluster::connect` takes, with the same result. Each is hashed in
-       * canonical form (`canonicalName`), so `[2001:DB8:0:0::1]:4433` and
-       * `[2001:db8::1]:4433` are one server; a name the rules refuse
-       * (`127.1:4433`, an unbracketed IPv6 address) throws a `RangeError`.
+       * The servers, each once, by name and address. The names have to be the
+       * ones every other client of the cluster uses, the Rust client's
+       * `Cluster::connect` included: they decide which server holds a key. The
+       * address is where `open` connects, so it may be another port or host
+       * name than another client's. One that is not `host:port`, with an IPv6
+       * address in brackets, throws a `RangeError`.
        */
-      readonly servers: readonly string[];
+      readonly servers: readonly NodeAddr[];
       readonly discover?: never;
     }
   | {
@@ -113,11 +114,12 @@ export type ClusterOptions = ClusterServers & {
   /**
    * Open the connection to a server, given its host (IPv6 without brackets)
    * and port: `(host, port) => tcp({ host, port, token })`, or `http` for a
-   * server's HTTP listener. Called again on retry if the last attempt never
-   * connected, and when the transport it gave has died for good
-   * (`Transport.isDead`: a refused token, a server that stopped speaking the
-   * protocol), which is closed and replaced on the next call that comes to
-   * this server.
+   * server's HTTP listener.
+   *
+   * Called again on retry if the last attempt never connected, and when the
+   * transport it gave has died for good (`Transport.isDead`: a refused token,
+   * a server that stopped speaking the protocol), which is closed and replaced
+   * on the next call that comes to this server.
    */
   readonly open: OpenServer;
   /** How a server that cannot be reached is treated; `null` never drops one. */
@@ -385,7 +387,8 @@ export class ClusterTransport implements Transport {
     return t;
   }
 
-  /** Replace the ring: servers that stay keep their connection and health. */
+  /** Replace the ring: servers that stay keep their connection and health. One
+   * that moved is in both lists, and gets a new connection. */
   private async change({ joined, left }: Change): Promise<void> {
     const fresh = joined.map((s) => new Member(s, this.openServer));
     for (const m of fresh) this.offRing.add(m);
@@ -455,13 +458,13 @@ export class ClusterTransport implements Transport {
     }
   }
 
-  /** Which server holds `key` right now: its own, or its stand-in while that
+  /** Which server holds `key` right now, by name: its own, or its stand-in while that
    * one is out of the ring. */
   nodeFor(key: Bin): string {
     return this.pick(toBytes(key)).name;
   }
 
-  /** The servers in the ring right now, in the order given or found; dropped
+  /** The names of the servers in the ring right now, in the order given or found; dropped
    * ones are missing until retried. */
   live(): string[] {
     const now = Date.now();
@@ -613,15 +616,18 @@ export class ClusterTransport implements Transport {
 }
 
 /** The servers of a list, which must name each once and at least one. */
-function listed(hostPorts: readonly string[]): Server[] {
-  const servers = hostPorts.map(parseServer);
+function listed(nodes: readonly NodeAddr[]): Server[] {
+  const servers = nodes.map(toServer);
   const names = servers.map((s) => s.name);
   if (names.length === 0) {
     throw new RangeError("a cluster needs at least one server");
   }
-  // Two servers with one name (two spellings of one address, say) would share
-  // ring points.
-  if (new Set(names).size !== names.length) {
+  // Two servers with one name would share ring points, and one server with two
+  // names would get two shares.
+  if (
+    new Set(names).size !== names.length ||
+    new Set(servers.map((s) => s.addr)).size !== names.length
+  ) {
     throw new RangeError(`duplicate server in a cluster: ${names.join(", ")}`);
   }
   return servers;
@@ -633,7 +639,10 @@ function listed(hostPorts: readonly string[]): Server[] {
  * ```ts
  * const c = await Client.connect(
  *   await cluster({
- *     servers: ["10.0.0.1:4433", "10.0.0.2:4433"],
+ *     servers: [
+ *       { name: "cache-0", addr: "10.0.0.1:4433" },
+ *       { name: "cache-1", addr: "10.0.0.2:4433" },
+ *     ],
  *     open: (host, port) => tcp({ host, port, token }),
  *   }),
  * );
