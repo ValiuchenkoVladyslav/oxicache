@@ -167,12 +167,12 @@ export function earlyMs(early: number | undefined, ttl: number): number {
     );
   }
   if (ttl === 0) throw new RangeError("early refresh needs a ttl");
-  return Math.min(0xffff_ffff, Math.ceil(early));
+  return msU32(early);
 }
 
-/** An early refresh window capped at `u32`, as {@link earlyMs} caps it. */
-function earlyU32(early: number): number {
-  return Math.min(0xffff_ffff, Math.ceil(early));
+/** `ms` rounded up and capped at `u32`; 0 if it is not above 0. */
+function msU32(ms: number): number {
+  return ms > 0 ? Math.min(0xffff_ffff, Math.ceil(ms)) : 0;
 }
 
 /** Store `n` (a safe integer) as a little-endian u64 at `pos`. */
@@ -277,13 +277,19 @@ function checkBody(len: number): void {
   }
 }
 
+/** A frame of `op` with room for a body of `len` bytes, the header written. */
+function newFrame(op: Op, len: number): Uint8Array {
+  checkBody(len);
+  const f = new Uint8Array(HEADER_LEN + len);
+  f[0] = op;
+  storeU32(f, 1, len);
+  return f;
+}
+
 /** A GET, DEL or GETDEL frame: the body is the key. */
 function keyFrame(op: Op, key: Bin): Uint8Array {
   const k = scratchKey(key);
-  checkBody(k.length);
-  const f = new Uint8Array(HEADER_LEN + k.length);
-  f[0] = op;
-  storeU32(f, 1, k.length);
+  const f = newFrame(op, k.length);
   f.set(k, HEADER_LEN);
   return f;
 }
@@ -337,11 +343,7 @@ function prefixedKeyFrame(
   put: (f: Uint8Array, at: number) => void,
 ): Uint8Array {
   const k = scratchKey(key);
-  const len = prefix + k.length;
-  checkBody(len);
-  const f = new Uint8Array(HEADER_LEN + len);
-  f[0] = op;
-  storeU32(f, 1, len);
+  const f = newFrame(op, prefix + k.length);
   put(f, HEADER_LEN);
   f.set(k, HEADER_LEN + prefix);
   return f;
@@ -434,10 +436,7 @@ export function encodeTakeFrame(buckets: readonly TakeBucket[]): Uint8Array {
   const keys = buckets.map((b) => toBytes(b.key));
   const fixed = U32 + U64 + U32;
   const len = keys.reduce((n, k) => n + fixed + k.length, U32);
-  checkBody(len);
-  const f = new Uint8Array(HEADER_LEN + len);
-  f[0] = Op.Take;
-  storeU32(f, 1, len);
+  const f = newFrame(Op.Take, len);
   storeU32(f, HEADER_LEN, buckets.length);
   let pos = HEADER_LEN + U32;
   for (const [i, { capacity, refillEveryMs }] of buckets.entries()) {
@@ -500,7 +499,7 @@ export function leaseMs(lease: number): number {
       `lease must be a number of milliseconds, got ${lease}`,
     );
   }
-  return Math.min(0xffff_ffff, Math.ceil(lease));
+  return msU32(lease);
 }
 
 /** `LEASEGET u32 lease_ms, key`, `lease_ms` as {@link leaseMs} gives it. */
@@ -524,18 +523,12 @@ export function encodeLeaseSetFrame(
 ): Uint8Array {
   const k = scratchKey(key);
   const p = U64 + U64 + U32;
-  const len = p + U32 + k.length + value.length;
-  checkBody(len);
-  const f = new Uint8Array(HEADER_LEN + len);
+  const f = newFrame(Op.LeaseSet, p + U32 + k.length + value.length);
   const view = new DataView(f.buffer);
-  f[0] = Op.LeaseSet;
-  storeU32(f, 1, len);
   view.setBigUint64(HEADER_LEN, BigInt.asUintN(64, token), true);
   storeU64(f, HEADER_LEN + U64, Math.ceil(ttl));
-  storeU32(f, HEADER_LEN + U64 + U64, early > 0 ? earlyU32(early) : 0);
-  storeU32(f, HEADER_LEN + p, k.length);
-  f.set(k, HEADER_LEN + p + U32);
-  f.set(value, HEADER_LEN + p + U32 + k.length);
+  storeU32(f, HEADER_LEN + U64 + U64, msU32(early));
+  storeKeyValue(f, HEADER_LEN + p, k, value);
   return f;
 }
 
@@ -572,6 +565,36 @@ export function setPrefix(op: Op): number {
       : 0;
 }
 
+/** Store a body's `u32 klen, key, value` at `pos`. */
+function storeKeyValue(
+  b: Uint8Array,
+  pos: number,
+  key: Uint8Array,
+  value: Uint8Array,
+): void {
+  storeU32(b, pos, key.length);
+  b.set(key, pos + U32);
+  b.set(value, pos + U32 + key.length);
+}
+
+/** A frame of a set op or an ADD: {@link setPrefix}, then key and value. */
+function setFrame(
+  op: Op,
+  key: Bin,
+  value: Uint8Array,
+  ttl: number,
+  early: number,
+): Uint8Array {
+  const k = scratchKey(key);
+  const t = setPrefix(op);
+  const f = newFrame(op, t + U32 + k.length + value.length);
+  // Rounded up: a fraction sent as 0 would mean "never expires".
+  if (t) storeU64(f, HEADER_LEN, Math.ceil(ttl));
+  if (t > U64) storeU32(f, HEADER_LEN + U64, msU32(early));
+  storeKeyValue(f, HEADER_LEN + t, k, value);
+  return f;
+}
+
 /**
  * `ADD u64 ttl, u32 early, u32 klen, key, value`, `ttl` and `early` in whole
  * milliseconds as {@link ttlMs} and {@link earlyMs} give them (0 for none).
@@ -582,19 +605,7 @@ export function encodeAddFrame(
   ttl = 0,
   early = 0,
 ): Uint8Array {
-  const k = scratchKey(key);
-  const t = U64 + U32;
-  const len = t + U32 + k.length + value.length;
-  checkBody(len);
-  const f = new Uint8Array(HEADER_LEN + len);
-  f[0] = Op.Add;
-  storeU32(f, 1, len);
-  storeU64(f, HEADER_LEN, Math.ceil(ttl));
-  storeU32(f, HEADER_LEN + U64, early > 0 ? earlyU32(early) : 0);
-  storeU32(f, HEADER_LEN + t, k.length);
-  f.set(k, HEADER_LEN + t + U32);
-  f.set(value, HEADER_LEN + t + U32 + k.length);
-  return f;
+  return setFrame(Op.Add, key, value, ttl, early);
 }
 
 /**
@@ -609,21 +620,7 @@ export function encodeSetFrame(
   ttl = 0,
   early = 0,
 ): Uint8Array {
-  const k = scratchKey(key);
-  const op = setOp(ttl, early);
-  const t = setPrefix(op);
-  const len = t + U32 + k.length + value.length;
-  checkBody(len);
-  const f = new Uint8Array(HEADER_LEN + len);
-  f[0] = op;
-  storeU32(f, 1, len);
-  // Rounded up: a fraction sent as 0 would mean "never expires".
-  if (t) storeU64(f, HEADER_LEN, Math.ceil(ttl));
-  if (op === Op.SetXf) storeU32(f, HEADER_LEN + U64, earlyU32(early));
-  storeU32(f, HEADER_LEN + t, k.length);
-  f.set(k, HEADER_LEN + t + U32);
-  f.set(value, HEADER_LEN + t + U32 + k.length);
-  return f;
+  return setFrame(setOp(ttl, early), key, value, ttl, early);
 }
 
 /**
@@ -700,7 +697,7 @@ export function encodeBatchFrame(items: readonly BatchItem[]): Uint8Array {
       storeU32(f, pos + 1, t + U32 + klen + item.value.length);
       if (t) storeU64(f, pos + HEADER_LEN, Math.ceil(ttl));
       if (op === Op.SetXf || op === Op.Add) {
-        storeU32(f, pos + HEADER_LEN + U64, early > 0 ? earlyU32(early) : 0);
+        storeU32(f, pos + HEADER_LEN + U64, msU32(early));
       }
       storeU32(f, pos + HEADER_LEN + t, klen);
       f.set(item.value, at + klen);
@@ -784,7 +781,7 @@ export function encodeRawFrame(op: Op, body: Uint8Array): Uint8Array {
 
 /** A complete PING request: header only. */
 export function encodePingFrame(): Uint8Array {
-  return encodeRawFrame(Op.Ping, new Uint8Array(0));
+  return encodeRawFrame(Op.Ping, EMPTY);
 }
 
 export interface Frame {

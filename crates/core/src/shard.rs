@@ -328,8 +328,7 @@ impl Drop for Entry {
             return;
         }
         std::sync::atomic::fence(Acquire);
-        let size = HEADER + self.klen() + self.header().len as usize;
-        let class = self.header().class.load(Relaxed);
+        let (size, class) = (self.size(), self.class());
         // SAFETY: last handle; nobody else can observe the allocation. The
         // header has nothing to drop, and its count is zero, as the slab
         // wants a free chunk's to be.
@@ -395,7 +394,7 @@ impl Vacant {
 
     /// The entry's whole size, for one on pages of its own.
     fn size(&self) -> usize {
-        HEADER + self.entry.klen() + self.entry.header().len as usize
+        self.entry.size()
     }
 
     /// Have the pages of the value's first `upto` bytes resident.
@@ -418,12 +417,12 @@ impl Vacant {
 
     /// The value's length, written or not.
     pub(super) fn value_len(&self) -> usize {
-        self.entry.header().len as usize
+        self.entry.value_len()
     }
 
     /// Bytes of the value still to be written.
     pub fn remaining(&self) -> usize {
-        self.entry.header().len as usize - self.filled
+        self.value_len() - self.filled
     }
 
     /// Write the next `data.len()` bytes of the value.
@@ -706,11 +705,17 @@ impl Entry {
         self.header().len as usize
     }
 
+    /// Bytes of the header, the key and the value.
+    #[inline(always)]
+    fn size(&self) -> usize {
+        HEADER + self.klen() + self.value_len()
+    }
+
     /// Hint the CPU to fetch the lines the entry touches, but for its first
     /// `line`, one at least.
     #[inline]
     fn prefetch_from(&self, line: usize) {
-        let size = HEADER + self.klen() + self.value_len();
+        let size = self.size();
         let p = self.0.as_ptr() as *const u8;
         for at in (line * 64 - p.addr() % 64..size).step_by(64) {
             prefetch_addr(p.wrapping_add(at));
@@ -799,10 +804,7 @@ impl Entry {
 
     #[inline]
     fn cost(&self) -> usize {
-        charge(
-            HEADER + self.klen() + self.header().len as usize,
-            self.class(),
-        )
+        charge(self.size(), self.class())
     }
 
     #[inline]
@@ -827,7 +829,7 @@ impl Entry {
     fn relocated(&self) -> Self {
         let h = self.header();
         debug_assert_ne!(self.class(), LARGE_CLASS);
-        let size = HEADER + self.klen() + h.len as usize;
+        let size = self.size();
         let (p, class) = slab::alloc_moved(size);
         let p = p.cast::<Header>();
         // SAFETY: the new chunk holds `size` bytes and is ours alone. The

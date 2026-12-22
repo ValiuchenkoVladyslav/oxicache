@@ -90,7 +90,7 @@ use std::time::Duration;
 
 use bytes::{BufMut, Bytes, BytesMut};
 use oxicache_wire::io::{BUF, FrameReader, FrameWriter};
-use oxicache_wire::{self as wire, Op};
+use oxicache_wire::{self as wire, MAX_FRAME, Op};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -175,9 +175,6 @@ async fn in_time<T>(step: impl Future<Output = std::io::Result<T>>) -> std::io::
             ))
         })
 }
-
-/// Largest response body accepted from the server.
-const MAX_FRAME: usize = wire::MAX_FRAME;
 
 /// Wait before the second reconnect attempt in a row; the first is immediate.
 const BACKOFF_MIN: Duration = Duration::from_millis(100);

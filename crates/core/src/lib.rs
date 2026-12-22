@@ -80,7 +80,7 @@ use std::cell::Cell;
 use std::hash::{BuildHasher, Hasher};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
 use counters::Counters;
@@ -253,7 +253,7 @@ pub struct Cache {
     /// left it: what an entry must fit in, or storing it would evict the
     /// whole shard and still leave it over. Kept here so the fit check reads
     /// no shard's lines, which their writers keep modified.
-    per_shard: std::sync::atomic::AtomicUsize,
+    per_shard: AtomicUsize,
     /// GET and DEL counts, on a line per thread rather than per shard.
     counters: Counters,
     /// Resident memory that is not the entries', at the first
@@ -264,9 +264,9 @@ pub struct Cache {
     loaded: usize,
     /// What is kept back from the budget because the process's peaks were
     /// over what it may come to.
-    grown: std::sync::atomic::AtomicUsize,
+    grown: AtomicUsize,
     /// The shards' budgets, summed, as the last `rebalance` left them.
-    budget: std::sync::atomic::AtomicUsize,
+    budget: AtomicUsize,
     /// Added to the clock, so tests can move time forward.
     #[cfg(any(test, feature = "test-util"))]
     skew: std::sync::atomic::AtomicU64,
@@ -307,11 +307,11 @@ impl Cache {
             shift: 64 - n.trailing_zeros(),
             hasher: KeyHash::default(),
             capacity: capacity.get(),
-            per_shard: std::sync::atomic::AtomicUsize::new(per),
+            per_shard: AtomicUsize::new(per),
             outside: std::sync::OnceLock::new(),
             loaded: 0,
             grown: Default::default(),
-            budget: std::sync::atomic::AtomicUsize::new(capacity.get() - capacity.get() / 16),
+            budget: AtomicUsize::new(capacity.get() - capacity.get() / 16),
             counters: Counters::new(
                 std::thread::available_parallelism().map_or(n, |p| p.get().max(n)),
             ),
@@ -612,7 +612,7 @@ impl Cache {
         key: &[u8],
         value: &[u8],
         ttl: impl Into<Ttl>,
-    ) -> std::result::Result<bool, TooLarge> {
+    ) -> Result<bool, TooLarge> {
         let guard = epoch::pin();
         let mut now = Now::new(self);
         let capacity = self.per_shard.load(Relaxed);
@@ -638,12 +638,7 @@ impl Cache {
     /// lease on `key` as any write does; a refusal changes nothing. An
     /// entry that could never fit is [`TooLarge`] whether or not `key` is
     /// cached.
-    pub fn add(
-        &self,
-        key: &[u8],
-        value: &[u8],
-        ttl: impl Into<Ttl>,
-    ) -> std::result::Result<bool, TooLarge> {
+    pub fn add(&self, key: &[u8], value: &[u8], ttl: impl Into<Ttl>) -> Result<bool, TooLarge> {
         let guard = epoch::pin();
         let mut now = Now::new(self);
         let capacity = self.per_shard.load(Relaxed);
@@ -664,7 +659,7 @@ impl Cache {
     /// cancels a lease on it. Refused, for a value that is not an integer or
     /// a sum past `i64`, it changes nothing.
     #[inline]
-    pub fn incr(&self, key: &[u8], delta: i64, ttl_ms: u64) -> std::result::Result<i64, IncrError> {
+    pub fn incr(&self, key: &[u8], delta: i64, ttl_ms: u64) -> Result<i64, IncrError> {
         self.count((i64::checked_add, delta), key, ttl_ms)
     }
 
@@ -672,7 +667,7 @@ impl Cache {
     /// difference: [`incr`](Self::incr) downwards, in all else the same. It
     /// goes below 0.
     #[inline]
-    pub fn decr(&self, key: &[u8], delta: i64, ttl_ms: u64) -> std::result::Result<i64, IncrError> {
+    pub fn decr(&self, key: &[u8], delta: i64, ttl_ms: u64) -> Result<i64, IncrError> {
         self.count((i64::checked_sub, delta), key, ttl_ms)
     }
 
@@ -683,7 +678,7 @@ impl Cache {
         change: (shard::incr::Apply, i64),
         key: &[u8],
         ttl_ms: u64,
-    ) -> std::result::Result<i64, IncrError> {
+    ) -> Result<i64, IncrError> {
         shard::check_fits(key, shard::incr::MAX_VALUE, self.per_shard.load(Relaxed))?;
         let guard = epoch::pin();
         let (shard, hash) = self.locate(key);
@@ -704,17 +699,13 @@ impl Cache {
     /// towards keeping the buckets. [`expire`](Self::expire) on a bucket
     /// changes when it is full, and [`persist`](Self::persist) fills it.
     #[inline(never)]
-    pub fn take_tokens(&self, buckets: &[Bucket<'_>]) -> std::result::Result<Tokens, TakeError> {
+    pub fn take_tokens(&self, buckets: &[Bucket<'_>]) -> Result<Tokens, TakeError> {
         self.take_tokens_at(buckets, self.now_us())
     }
 
     /// [`take_tokens`](Self::take_tokens) at clock reading `now`, in
     /// microseconds.
-    fn take_tokens_at(
-        &self,
-        buckets: &[Bucket<'_>],
-        now: u64,
-    ) -> std::result::Result<Tokens, TakeError> {
+    fn take_tokens_at(&self, buckets: &[Bucket<'_>], now: u64) -> Result<Tokens, TakeError> {
         let Some(&first) = buckets.first().filter(|_| buckets.len() <= MAX_BUCKETS) else {
             return Err(TakeError::Count(buckets.len()));
         };
@@ -785,7 +776,7 @@ impl Cache {
 
     /// Store `value` under `key` with no expiry.
     #[inline]
-    pub fn set(&self, key: &[u8], value: &[u8]) -> std::result::Result<(), TooLarge> {
+    pub fn set(&self, key: &[u8], value: &[u8]) -> Result<(), TooLarge> {
         self.set_ex(key, value, 0)
     }
 
@@ -793,12 +784,7 @@ impl Cache {
     /// milliseconds from now, 0 for no expiry; a [`Ttl`] may also ask for
     /// early refresh.
     #[inline]
-    pub fn set_ex(
-        &self,
-        key: &[u8],
-        value: &[u8],
-        ttl: impl Into<Ttl>,
-    ) -> std::result::Result<(), TooLarge> {
+    pub fn set_ex(&self, key: &[u8], value: &[u8], ttl: impl Into<Ttl>) -> Result<(), TooLarge> {
         // Not `set_many` of one: its scratch is a heap allocation per write.
         let guard = epoch::pin();
         let mut now = Now::new(self);
@@ -835,7 +821,7 @@ impl Cache {
     /// # Panics
     ///
     /// If its value is not all written.
-    pub fn insert(&self, v: Vacant) -> std::result::Result<(), TooLarge> {
+    pub fn insert(&self, v: Vacant) -> Result<(), TooLarge> {
         shard::check_fits(v.key(), v.value_len(), self.per_shard.load(Relaxed))?;
         let guard = epoch::pin();
         let (shard, hash) = self.locate(v.key());
@@ -859,7 +845,7 @@ impl Cache {
     /// order: a shard sees its writes in the order given, so the outcome
     /// (what is stored, replaced and evicted) is the one storing them one
     /// by one would have.
-    pub fn set_many<'a, I, T>(&self, entries: I) -> std::result::Result<(), TooLarge>
+    pub fn set_many<'a, I, T>(&self, entries: I) -> Result<(), TooLarge>
     where
         I: IntoIterator<Item = (&'a [u8], &'a [u8], T)>,
         I::IntoIter: Clone,
@@ -921,7 +907,7 @@ impl Cache {
         capacity: usize,
         now: &mut Now<'_>,
         guard: &epoch::Guard,
-    ) -> std::result::Result<(&Shard, Entry), TooLarge> {
+    ) -> Result<(&Shard, Entry), TooLarge> {
         shard::check_fits(key, value.len(), capacity)?;
         let (shard, hash) = self.locate(key);
         shard.prefetch(hash, guard);

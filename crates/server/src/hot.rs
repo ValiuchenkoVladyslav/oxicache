@@ -111,6 +111,7 @@ fn each_key<'a>(op: u8, body: &'a [u8], f: &mut dyn FnMut(&'a [u8])) {
     }
 }
 
+#[derive(Clone)]
 struct Counter {
     /// Requests and samples counted since the key took it over.
     requests: u64,
@@ -181,16 +182,6 @@ impl Window {
         c.key.clear();
         c.key.extend_from_slice(&key[..key.len().min(KEY_KEPT)]);
     }
-}
-
-/// One key of a [`Report`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Hot {
-    hash: u64,
-    requests: u64,
-    samples: u32,
-    len: usize,
-    key: Vec<u8>,
 }
 
 /// The samples of a server's workers.
@@ -283,7 +274,7 @@ impl HotKeys {
 
     fn render_at(&self, now: Instant) -> String {
         let (mut requests, mut samples, mut start) = (0, 0, now);
-        let mut keys: Vec<Hot> = Vec::new();
+        let mut keys: Vec<(u64, Counter)> = Vec::new();
         {
             let mut w = self.windows.lock();
             rotate(&mut w, now);
@@ -291,27 +282,21 @@ impl HotKeys {
                 requests += w.requests;
                 samples += w.samples;
                 start = start.min(w.start);
-                keys.extend(w.hashes.iter().zip(&w.counters).map(|(&hash, c)| Hot {
-                    hash,
-                    requests: c.requests,
-                    samples: c.samples,
-                    len: c.len,
-                    key: c.key.clone(),
-                }));
+                keys.extend(w.hashes.iter().copied().zip(w.counters.iter().cloned()));
             }
         }
         // A key both windows have is one key.
-        keys.sort_unstable_by_key(|k| k.hash);
-        keys.dedup_by(|b, a| {
-            let same = a.hash == b.hash;
+        keys.sort_unstable_by_key(|(hash, _)| *hash);
+        keys.dedup_by(|(hash_b, b), (hash_a, a)| {
+            let same = hash_a == hash_b;
             if same {
                 a.requests += b.requests;
                 a.samples += b.samples;
             }
             same
         });
-        keys.retain(|k| k.samples >= MIN_SAMPLES);
-        keys.sort_unstable_by(|a, b| (b.requests, &a.key).cmp(&(a.requests, &b.key)));
+        keys.retain(|(_, k)| k.samples >= MIN_SAMPLES);
+        keys.sort_unstable_by(|(_, a), (_, b)| (b.requests, &a.key).cmp(&(a.requests, &b.key)));
         keys.truncate(TOP);
 
         let secs = now.saturating_duration_since(start).as_secs().max(1);
@@ -323,7 +308,7 @@ impl HotKeys {
             rate(requests)
         );
         out.push_str("# share_percent\trequests_per_second\tsamples\tkey_bytes\tkey\n");
-        for k in &keys {
+        for (_, k) in &keys {
             let _ = writeln!(
                 out,
                 "{:.2}\t{}\t{}\t{}\t{}{}",

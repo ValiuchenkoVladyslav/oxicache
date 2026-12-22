@@ -239,14 +239,20 @@ impl Table {
         (bucket ^ h) & self.mask
     }
 
+    /// The two buckets a key of `hash` may be in.
+    #[inline(always)]
+    fn pair(&self, hash: u64) -> [usize; 2] {
+        let b1 = self.home(hash);
+        [b1, self.alt(b1, tag_of(hash))]
+    }
+
     /// Whether either candidate bucket of `hash` holds an entry with its
     /// tag.
     #[inline]
     fn holds_tag(&self, hash: u64) -> bool {
-        let tag = tag_of(hash);
-        let want = tag_bits(tag);
-        let b1 = self.home(hash);
-        self.bucket(b1).matches(want) | self.bucket(self.alt(b1, tag)).matches(want) != 0
+        let want = tag_bits(tag_of(hash));
+        let [b1, b2] = self.pair(hash);
+        self.bucket(b1).matches(want) | self.bucket(b2).matches(want) != 0
     }
 
     /// Prefetch the header and first value lines of every entry whose tag
@@ -256,12 +262,9 @@ impl Table {
     /// the entry of the key with this hash, which has not been compared.
     #[inline]
     fn prefetch_entries(&self, hash: u64) -> Option<u64> {
-        let tag = tag_of(hash);
-        let want = tag_bits(tag);
-        let b1 = self.home(hash);
-        let b2 = self.alt(b1, tag);
+        let want = tag_bits(tag_of(hash));
         let mut first = None;
-        for b in [b1, b2] {
+        for b in self.pair(hash) {
             let bucket = self.bucket(b);
             let mut m = bucket.matches(want);
             while m != 0 {
@@ -302,11 +305,8 @@ impl Table {
     /// instead of 99.
     #[inline]
     fn find(&self, hash: u64, key: &[u8]) -> Option<(usize, usize, u64)> {
-        let tag = tag_of(hash);
-        let want = tag_bits(tag);
-        let b1 = self.home(hash);
-        let b2 = self.alt(b1, tag);
-        for b in [b1, b2] {
+        let want = tag_bits(tag_of(hash));
+        for b in self.pair(hash) {
             let bucket = self.bucket(b);
             let mut m = bucket.matches(want);
             while m != 0 {
@@ -413,7 +413,7 @@ fn word(tag: u16, ptr: *const std::ffi::c_void) -> u64 {
 unsafe fn entry_at(w: u64) -> ManuallyDrop<Entry> {
     // SAFETY: a live entry's word holds its `into_raw` pointer; the
     // `ManuallyDrop` view takes no reference count.
-    unsafe { ManuallyDrop::new(Entry::from_raw((w & PTR_MASK) as *const std::ffi::c_void)) }
+    ManuallyDrop::new(unsafe { entry_from_word(w) })
 }
 
 /// # Safety
@@ -618,15 +618,14 @@ impl Index {
     /// resize.
     #[inline]
     pub fn prefetch(&self, hash: u64, guard: &Guard) {
-        let tag = tag_of(hash);
         let t = self.load(guard);
-        let b1 = t.home(hash);
+        let [b1, b2] = t.pair(hash);
         prefetch_line(t.bucket(b1));
-        prefetch_line(t.bucket(t.alt(b1, tag)));
+        prefetch_line(t.bucket(b2));
         if let Some(o) = self.load_old(guard) {
-            let b1 = o.home(hash);
+            let [b1, b2] = o.pair(hash);
             prefetch_line(o.bucket(b1));
-            prefetch_line(o.bucket(o.alt(b1, tag)));
+            prefetch_line(o.bucket(b2));
         }
     }
 
@@ -821,11 +820,9 @@ impl Index {
         if p & GHOST as usize != 0 || (p as u64) & !PTR_MASK != 0 {
             return None;
         }
-        let tag = tag_of(hash);
-        let want = word(tag, p as *const std::ffi::c_void);
+        let want = word(tag_of(hash), p as *const std::ffi::c_void);
         for t in self.tables(guard) {
-            let b1 = t.home(hash);
-            for b in [b1, t.alt(b1, tag)] {
+            for b in t.pair(hash) {
                 let bucket = t.bucket(b);
                 for i in 0..SLOTS {
                     let w = bucket.slot(i).load(Acquire);
@@ -875,10 +872,8 @@ impl Index {
     /// is there. Only the tag is compared, so about one new key in ten
     /// thousand finds another key's ghost.
     fn take_ghost(&self, t: &Table, hash: u64) -> Option<Ghost> {
-        let tag = tag_of(hash);
-        let want = tag_bits(tag) | GHOST;
-        let b1 = t.home(hash);
-        for b in [b1, t.alt(b1, tag)] {
+        let want = tag_bits(tag_of(hash)) | GHOST;
+        for b in t.pair(hash) {
             let bucket = t.bucket(b);
             let m = bucket.matches(want);
             if m != 0 {
@@ -939,9 +934,7 @@ impl Index {
     /// can see, the moves are bracketed with the `moving` seqlock, so that a
     /// reader never misses a present key.
     fn place(&self, t: &Table, hash: u64, new_word: u64, published: bool) -> bool {
-        let tag = tag_of(hash);
-        let b1 = t.home(hash);
-        let b2 = t.alt(b1, tag);
+        let [b1, b2] = t.pair(hash);
         for b in [b1, b2] {
             let bucket = t.bucket(b);
             if let Some(i) = self.claim(bucket) {
@@ -1054,10 +1047,8 @@ impl Index {
         let t = self.r.table.load(Relaxed);
         // SAFETY: the live table, which only this writer replaces.
         let t = unsafe { &*t };
-        let b1 = o.home(hash);
-        self.moving(|| {
-            self.move_bucket(o, t, b1) && self.move_bucket(o, t, o.alt(b1, tag_of(hash)))
-        })
+        let [b1, b2] = o.pair(hash);
+        self.moving(|| self.move_bucket(o, t, b1) && self.move_bucket(o, t, b2))
     }
 
     /// Move up to `buckets` buckets of the outgrown table to the live one,
@@ -1159,11 +1150,11 @@ impl Index {
                     }
                 }
             }
-            self.r.moving.fetch_add(1, Relaxed);
-            fence(Release);
-            self.r.table.store(Box::into_raw(Box::new(fresh)), Release);
-            self.r.old.store(std::ptr::null_mut(), Release);
-            self.r.moving.fetch_add(1, Release);
+            let fresh = Box::into_raw(Box::new(fresh));
+            self.moving(|| {
+                self.r.table.store(fresh, Release);
+                self.r.old.store(std::ptr::null_mut(), Release);
+            });
             self.w.ghosts[0].store(0, Relaxed);
             self.w.ghosts[1].store(0, Relaxed);
             for (t, p) in tables.into_iter().zip(stored) {

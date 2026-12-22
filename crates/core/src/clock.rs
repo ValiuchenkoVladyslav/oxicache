@@ -18,13 +18,7 @@
 pub fn now() -> u64 {
     #[cfg(target_os = "linux")]
     {
-        let mut ts = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: `ts` is a valid, writable timespec; the coarse monotonic
-        // clock exists on every Linux this builds for.
-        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_COARSE, &mut ts) };
+        let ts = read(libc::CLOCK_MONOTONIC_COARSE);
         ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000 + 1
     }
     #[cfg(not(target_os = "linux"))]
@@ -39,18 +33,27 @@ pub fn now() -> u64 {
 pub fn now_us() -> u64 {
     #[cfg(target_os = "linux")]
     {
-        let mut ts = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: as in `now`.
-        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+        let ts = read(libc::CLOCK_MONOTONIC);
         (ts.tv_sec as u64 * 1000 + 1) * 1000 + ts.tv_nsec as u64 / 1000
     }
     #[cfg(not(target_os = "linux"))]
     {
         origin().elapsed().as_micros() as u64 + 1000
     }
+}
+
+/// A reading of `clock`, one of the monotonic two.
+#[cfg(target_os = "linux")]
+#[inline(always)]
+fn read(clock: libc::clockid_t) -> libc::timespec {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid, writable timespec; both clocks exist on
+    // every Linux this builds for.
+    unsafe { libc::clock_gettime(clock, &mut ts) };
+    ts
 }
 
 /// What the clocks count from where there is no coarse one.

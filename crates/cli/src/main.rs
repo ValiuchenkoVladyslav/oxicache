@@ -54,7 +54,7 @@ enum Cmd {
         /// reader refreshes it before it expires. About how long the value
         /// takes to recompute, in `--ttl`'s units. Needs `--ttl`.
         /// Zero is none.
-        #[arg(long, value_parser = parse_window, requires = "ttl")]
+        #[arg(long, value_parser = parse_duration, requires = "ttl")]
         early: Option<Duration>,
         #[arg(required = true)]
         kv: Vec<String>,
@@ -66,7 +66,7 @@ enum Cmd {
         #[arg(long, value_parser = parse_ttl)]
         ttl: Option<Duration>,
         /// Refresh early, as for `set --early`. Needs `--ttl`.
-        #[arg(long, value_parser = parse_window, requires = "ttl")]
+        #[arg(long, value_parser = parse_duration, requires = "ttl")]
         early: Option<Duration>,
         #[arg(required = true)]
         kv: Vec<String>,
@@ -179,7 +179,7 @@ struct BenchOpts {
     #[arg(long, value_parser = parse_ttl)]
     ttl: Option<Duration>,
     /// And with this early refresh window (see `set --early`).
-    #[arg(long, value_parser = parse_window, requires = "ttl")]
+    #[arg(long, value_parser = parse_duration, requires = "ttl")]
     early: Option<Duration>,
 }
 
@@ -233,6 +233,12 @@ fn show_flag(yes: &str, no: &str) -> impl Fn(bool) -> String {
     move |done| if done { yes } else { no }.to_string()
 }
 
+/// The key/value pairs of alternating arguments, an even number of them.
+fn pairs(kv: &[String]) -> Vec<(&str, &str)> {
+    let (pairs, _) = kv.as_chunks();
+    pairs.iter().map(|[k, v]| (&**k, &**v)).collect()
+}
+
 /// A TTL: a [duration](parse_duration) longer than zero.
 fn parse_ttl(s: &str) -> std::result::Result<Duration, String> {
     let d = parse_duration(s)?;
@@ -240,11 +246,6 @@ fn parse_ttl(s: &str) -> std::result::Result<Duration, String> {
         return Err("a TTL must be longer than zero".into());
     }
     Ok(d)
-}
-
-/// An early refresh window: a [duration](parse_duration), zero for none.
-fn parse_window(s: &str) -> std::result::Result<Duration, String> {
-    parse_duration(s)
 }
 
 /// A number with an optional unit (`ms`, `s`, `m`, `h`, `d`); seconds
@@ -371,10 +372,7 @@ async fn run() -> Result<()> {
         }
         Cmd::Set { ttl, early, kv } => {
             // Values are stored as MessagePack strings.
-            let pairs: Vec<(&str, &str)> = kv
-                .chunks(2)
-                .map(|c| (c[0].as_str(), c[1].as_str()))
-                .collect();
+            let pairs = pairs(&kv);
             // A window of zero (none given) is sent as a plain SETEX.
             let set = each(
                 &client,
@@ -405,10 +403,7 @@ async fn run() -> Result<()> {
         }
         Cmd::Add { ttl, early, kv } => {
             // Values are stored as MessagePack strings, as for `set`.
-            let pairs: Vec<(&str, &str)> = kv
-                .chunks(2)
-                .map(|c| (c[0].as_str(), c[1].as_str()))
-                .collect();
+            let pairs = pairs(&kv);
             let stored = each(
                 &client,
                 &pairs,
