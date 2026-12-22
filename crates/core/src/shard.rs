@@ -60,7 +60,7 @@ use parking_lot::Mutex;
 
 use super::counters::add_unshared;
 use super::lease::{Grant, Leases};
-use super::table::{EntryRef, Index, Inserted, Writer, retire};
+use super::table::{EntryRef, Index, Inserted, WARM_LINES, Writer, prefetch_addr, retire};
 use super::{Taken, Ttl, Verdict, early, large, slab};
 
 /// Where RECENT's target starts, as a share of the shard's bytes. ARC
@@ -256,6 +256,11 @@ pub const MAX_KEY: usize = (1 << KEY_BITS) - 1;
 /// destination is a cold, recycled chunk, and streaming past the cache
 /// avoids a read-for-ownership per line (2-3x faster on 1-4 KiB copies).
 const NT_MIN: usize = 1024;
+
+/// Values from this length on are not prefetched past an entry's first lines
+/// ([`Entry::prefetch_rest`]): the server hands those on by reference
+/// without reading them, and copies the shorter ones.
+const WARM_MAX: usize = 1536;
 
 /// Bytes an entry holds outside its own allocation: its index slot (8 bytes
 /// at a load factor between 7/16 and 7/8 after doubling, ~12 on average)
@@ -656,9 +661,7 @@ impl Entry {
     #[inline]
     pub fn value(&self) -> &[u8] {
         // SAFETY: `len` initialised value bytes follow the key.
-        unsafe {
-            std::slice::from_raw_parts(self.data().add(self.klen()), self.header().len as usize)
-        }
+        unsafe { std::slice::from_raw_parts(self.data().add(self.klen()), self.value_len()) }
     }
 
     /// Hint the CPU to fetch only the header line: enough for the queue,
@@ -670,6 +673,34 @@ impl Entry {
         unsafe {
             use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
             _mm_prefetch(self.0.as_ptr() as *const i8, _MM_HINT_T0);
+        }
+    }
+
+    /// Hint the CPU to fetch the end of the entry, for a reader of its value:
+    /// the lines past the first few, which a lookup prefetches before it
+    /// knows the length. Nothing for a value of 1.5 KiB or longer, which a
+    /// server hands on without reading it. Reads the header.
+    #[inline]
+    pub fn prefetch_rest(&self) {
+        if self.value_len() < WARM_MAX {
+            self.prefetch_from(WARM_LINES);
+        }
+    }
+
+    /// The value's length, from the header.
+    #[inline]
+    fn value_len(&self) -> usize {
+        self.header().len as usize
+    }
+
+    /// Hint the CPU to fetch the lines the entry touches, but for its first
+    /// `line`, one at least.
+    #[inline]
+    fn prefetch_from(&self, line: usize) {
+        let size = HEADER + self.klen() + self.value_len();
+        let p = self.0.as_ptr() as *const u8;
+        for at in (line * 64 - p.addr() % 64..size).step_by(64) {
+            prefetch_addr(p.wrapping_add(at));
         }
     }
 
@@ -1689,8 +1720,8 @@ impl Shard {
     }
 
     #[inline]
-    pub fn prefetch_entries(&self, hash: u64, guard: &Guard) {
-        self.index.prefetch_entries(hash, guard);
+    pub fn prefetch_entries<'g>(&self, hash: u64, guard: &'g Guard) -> Option<EntryRef<'g>> {
+        self.index.prefetch_entries(hash, guard)
     }
 
     #[inline]

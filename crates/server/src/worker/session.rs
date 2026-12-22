@@ -107,6 +107,8 @@ pub(crate) trait Session: Send {
 pub(crate) struct Warm<'a> {
     cache: Option<&'a Cache>,
     keys: [&'a [u8]; PREFETCH_MAX],
+    /// Which of `keys` are read, a bit each (see [`Cache::prefetch`]).
+    reads: u32,
     n: usize,
     guard: &'a Guard,
 }
@@ -116,19 +118,21 @@ impl<'a> Warm<'a> {
         Self {
             cache: None,
             keys: [&[]; PREFETCH_MAX],
+            reads: 0,
             n: 0,
             guard,
         }
     }
 
-    /// `key` will be looked up in `cache`.
+    /// `key` will be looked up in `cache`, and with `read` its value read.
     #[inline]
-    pub(crate) fn key(&mut self, cache: &'a Cache, key: &'a [u8]) {
+    pub(crate) fn key(&mut self, cache: &'a Cache, key: &'a [u8], read: bool) {
         if self.n == PREFETCH_MAX || !self.cache.is_some_and(|c| std::ptr::eq(c, cache)) {
             self.flush();
             self.cache = Some(cache);
         }
         self.keys[self.n] = key;
+        self.reads |= u32::from(read) << self.n;
         self.n += 1;
     }
 
@@ -138,9 +142,10 @@ impl<'a> Warm<'a> {
         if let Some(cache) = self.cache
             && self.n > 0
         {
-            cache.prefetch(&self.keys[..self.n], self.guard);
+            cache.prefetch(&self.keys[..self.n], self.reads, self.guard);
         }
         self.n = 0;
+        self.reads = 0;
     }
 }
 
