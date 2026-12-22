@@ -2312,12 +2312,28 @@ mod tests {
     #[test]
     fn the_wait_follows_the_lease_age() {
         let c = one_shard(1 << 20);
-        won(&c, b"k", 10_000);
-        assert!(matches!(lease(&c, b"k", 10_000), Err(Leased::Wait(1))));
+        let from = c.now();
+        won(&c, b"k", 60_000);
+        let to = c.now();
+        // The machine's clock runs too: the age is to the millisecond
+        // between the readings around the calls.
+        let check = || {
+            let asked = c.now();
+            let Err(Leased::Wait(wait)) = lease(&c, b"k", 60_000) else {
+                panic!("the lease is out");
+            };
+            let mut ages = asked - to..=c.now() - from;
+            assert!(
+                ages.any(|age| u64::from(wait) == age.clamp(1, 60_000 - age)),
+                "{wait}"
+            );
+        };
+        check();
         c.advance(300);
-        assert!(matches!(lease(&c, b"k", 10_000), Err(Leased::Wait(300))));
-        c.advance(9_600);
-        assert!(matches!(lease(&c, b"k", 10_000), Err(Leased::Wait(100))));
+        check();
+        // No longer than what is left of the lease.
+        c.advance(49_700);
+        check();
     }
 
     /// A refill too large to store gives the lease back.
