@@ -279,9 +279,9 @@ async fn a_failed_server_is_looked_up_at_once() {
         retry: NEVER,
     };
     let dns = ns.dns().refresh(Duration::MAX);
-    let cluster = Cluster::builder(|_, _, _| Tcp::new("t"))
+    let cluster = Cluster::builder(dns, |_, _, _| Tcp::new("t"))
         .failover(failover)
-        .discover(dns)
+        .connect()
         .await
         .unwrap();
     let key = key_on(&cluster, &name(&a));

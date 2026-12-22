@@ -616,8 +616,8 @@ async fn connect(
     if let Some(tls) = tls {
         tcp = tcp.tls(tls.clone());
     }
-    let builder = Cluster::builder(move |_, _, _| tcp.clone());
-    builder.connect([("server", addr)]).await
+    let builder = Cluster::builder([("server", addr)], move |_, _, _| tcp.clone());
+    builder.connect().await
 }
 
 /// The bench's `keyspace` keys, `bench:` and a zero-padded index, laid

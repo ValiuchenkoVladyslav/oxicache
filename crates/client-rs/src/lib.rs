@@ -102,7 +102,7 @@ mod dns;
 mod lz4;
 mod ring;
 
-pub use cluster::{Builder, Cluster, Failover};
+pub use cluster::{Builder, Cluster, Failover, Servers};
 pub use cmd::{Get, Set};
 pub use dns::Dns;
 pub use rustls;

@@ -69,21 +69,17 @@ async fn cluster(addrs: &[SocketAddr], retry: Duration) -> Cluster {
         failures: NonZeroU32::new(1).unwrap(),
         retry,
     };
-    alike()
-        .failover(failover)
-        .connect(named(addrs))
-        .await
-        .unwrap()
+    alike(addrs).failover(failover).connect().await.unwrap()
 }
 
 /// The builder of servers that all take the token `t`.
-fn alike() -> Builder {
-    Cluster::builder(|_, _, _| Tcp::new("t"))
+fn alike(addrs: &[SocketAddr]) -> Builder {
+    Cluster::builder(named(addrs), |_, _, _| Tcp::new("t"))
 }
 
 /// The same, over TLS.
-fn secure(tls: Tls) -> Builder {
-    Cluster::builder(move |_, _, _| Tcp::new("t").tls(tls.clone()))
+fn secure(addrs: &[SocketAddr], tls: Tls) -> Builder {
+    Cluster::builder(named(addrs), move |_, _, _| Tcp::new("t").tls(tls.clone()))
 }
 
 /// A cluster of only the server at `addr`, to look at what that one holds.
@@ -270,7 +266,7 @@ async fn a_refused_call_is_not_a_failed_server() {
 #[tokio::test]
 async fn without_a_policy_a_key_never_leaves_its_server() {
     let (mut servers, addrs) = servers(3);
-    let c = alike().failover(None).connect(named(&addrs)).await.unwrap();
+    let c = alike(&addrs).failover(None).connect().await.unwrap();
     let dying = servers.remove(0);
     let key = key_on(&c, dying.addr());
     let gone = dying.stop().await;
@@ -566,8 +562,8 @@ async fn tls_spreads_keys_over_the_servers_too() {
         .map(|_| Served::bind_with("127.0.0.1:0".parse().unwrap(), tls_opts()))
         .collect();
     let addrs: Vec<SocketAddr> = servers.iter().map(Served::addr).collect();
-    let c = secure(trusting("127.0.0.1"))
-        .connect(named(&addrs))
+    let c = secure(&addrs, trusting("127.0.0.1"))
+        .connect()
         .await
         .unwrap();
     let keys: Vec<String> = (0..60).map(|i| format!("tls:{i}")).collect();
@@ -590,8 +586,8 @@ async fn tls_spreads_keys_over_the_servers_too() {
     }
     // The certificate is for 127.0.0.1; another name is refused, and one
     // refused server is no cluster.
-    let err = secure(trusting("example.com"))
-        .connect(named(&addrs))
+    let err = secure(&addrs, trusting("example.com"))
+        .connect()
         .await
         .unwrap_err();
     assert!(matches!(err, Error::Io(_)), "{err}");
@@ -615,11 +611,11 @@ async fn servers_differ_in_tls_and_token() {
         ("plain", plain.local_addr().to_string()),
     ];
     let ca = Tls::trusting(std::path::Path::new(CA_PEM)).unwrap();
-    let c = Cluster::builder(move |_, _, name| match name {
+    let c = Cluster::builder(servers, move |_, _, name| match name {
         "tls" => Tcp::new("t").tls(ca.clone()),
         _ => Tcp::new("other"),
     })
-    .connect(servers)
+    .connect()
     .await
     .unwrap();
     assert_eq!(c.live(), ["tls", "plain"]);

@@ -458,10 +458,44 @@ pub struct Cluster {
     inner: Arc<Inner>,
 }
 
+/// Which servers a [`Cluster::builder`] connects to: made from a list of
+/// names and addresses, or from a [`Dns`].
+pub struct Servers(Source);
+
+enum Source {
+    Listed(Vec<(String, String)>),
+    Dns(Dns),
+}
+
+impl From<Dns> for Servers {
+    fn from(dns: Dns) -> Self {
+        Self(Source::Dns(dns))
+    }
+}
+
+impl<I, N, A> From<I> for Servers
+where
+    I: IntoIterator<Item = (N, A)>,
+    N: Into<String>,
+    A: ToString,
+{
+    fn from(servers: I) -> Self {
+        let servers = servers.into_iter();
+        Self(Source::Listed(
+            servers.map(|(n, a)| (n.into(), a.to_string())).collect(),
+        ))
+    }
+}
+
 /// The settings of a [`Cluster`], from [`Cluster::builder`]; ends in
-/// [`connect`](Self::connect) or [`discover`](Self::discover).
-#[must_use = "a builder connects to nothing until `connect` or `discover`"]
+/// [`connect`](Self::connect).
+#[must_use = "a builder connects to nothing until `connect`"]
 pub struct Builder {
+    servers: Source,
+    settings: Settings,
+}
+
+struct Settings {
     open: Box<Open>,
     failover: Option<Failover>,
     compress_above: usize,
@@ -471,10 +505,10 @@ impl Builder {
     /// What to do with a server that cannot be reached, instead of the
     /// default [`Failover`]. `None` keeps every server in the ring however
     /// it behaves: a key then always goes to its own server and a failure
-    /// is the call's error, never a move. (With [`discover`](Self::discover)
-    /// every connection failure then looks the name up again.)
+    /// is the call's error, never a move. (With a [`Dns`] every connection
+    /// failure then looks the name up again.)
     pub fn failover(mut self, policy: impl Into<Option<Failover>>) -> Self {
-        self.failover = policy.into();
+        self.settings.failover = policy.into();
         self
     }
 
@@ -485,40 +519,40 @@ impl Builder {
     /// TypeScript client over HTTP, which cannot: it logs an error and takes
     /// the value for a miss.
     pub fn compress_above(mut self, bytes: usize) -> Self {
-        self.compress_above = bytes;
+        self.settings.compress_above = bytes;
         self
     }
 
-    /// [`Cluster::connect`] with these settings.
-    pub async fn connect(
-        self,
-        servers: impl IntoIterator<Item = (impl Into<String>, impl ToString)>,
-    ) -> Result<Cluster> {
-        let (cluster, _) = self.unopened(listed(servers)?.iter().map(|(name, addr)| (name, addr)));
-        cluster.open().await?;
-        Ok(cluster)
-    }
-
-    /// [`Cluster::discover`] with these settings.
-    pub async fn discover(self, mut dns: Dns) -> Result<Cluster> {
+    /// Connect to the servers: to a list as [`Cluster::connect`] does, to
+    /// what a [`Dns`] answers as [`Cluster::discover`] does.
+    pub async fn connect(self) -> Result<Cluster> {
+        let settings = self.settings;
+        let mut dns = match self.servers {
+            Source::Listed(servers) => {
+                let servers = listed(servers)?;
+                let cluster = settings.unopened(servers.iter().map(|(name, addr)| (name, addr)));
+                cluster.open().await?;
+                return Ok(cluster);
+            }
+            Source::Dns(dns) => dns,
+        };
         let answer = dns.lookup().await?;
-        let (cluster, open) = self.unopened(&answer.servers);
+        let cluster = settings.unopened(&answer.servers);
         cluster.open().await?;
         tokio::spawn(watch(
             Arc::downgrade(&cluster.inner),
             cluster.inner.wake.clone(),
             dns,
-            open,
+            settings.open,
             answer,
         ));
         Ok(cluster)
     }
+}
 
+impl Settings {
     /// The cluster of `servers`, at least one, with nothing connected yet.
-    fn unopened<'a>(
-        self,
-        servers: impl IntoIterator<Item = (&'a String, &'a Addr)>,
-    ) -> (Cluster, Box<Open>) {
+    fn unopened<'a>(&self, servers: impl IntoIterator<Item = (&'a String, &'a Addr)>) -> Cluster {
         let nodes = servers
             .into_iter()
             .map(|(name, addr)| node(&*self.open, name, addr))
@@ -530,25 +564,20 @@ impl Builder {
             epoch: Instant::now(),
             wake: Arc::default(),
         });
-        (Cluster { inner }, self.open)
+        Cluster { inner }
     }
 }
 
 /// The servers of a list, by name in the order given.
-fn listed(
-    servers: impl IntoIterator<Item = (impl Into<String>, impl ToString)>,
-) -> Result<Vec<(String, Addr)>> {
+fn listed(servers: Vec<(String, String)>) -> Result<Vec<(String, Addr)>> {
     let servers = servers
         .into_iter()
-        .map(|(name, addr)| {
-            let (name, addr) = (name.into(), addr.to_string());
-            match Addr::parse(&addr) {
-                Some(addr) if !name.is_empty() => Ok((name, addr)),
-                _ => Err(Error::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("cluster server {name:?} at {addr:?}: not a name and a host:port"),
-                ))),
-            }
+        .map(|(name, addr)| match Addr::parse(&addr) {
+            Some(addr) if !name.is_empty() => Ok((name, addr)),
+            _ => Err(Error::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("cluster server {name:?} at {addr:?}: not a name and a host:port"),
+            ))),
         })
         .collect::<Result<Vec<_>>>()?;
     assert!(!servers.is_empty(), "a cluster needs at least one server");
@@ -564,33 +593,44 @@ fn listed(
 }
 
 impl Cluster {
-    /// A cluster with settings of its own. `open` says how to connect to
-    /// each server, given its host (IPv6 without brackets), port and name,
-    /// so that each can have its own token or TLS; the rest are the
-    /// builder's methods. It is asked again for a server that DNS adds.
+    /// A cluster with settings of its own. `servers` is a list as
+    /// [`connect`](Self::connect) takes, or a [`Dns`] as
+    /// [`discover`](Self::discover) does. `open` says how to connect to each
+    /// of them, given its host (IPv6 without brackets), port and name, so
+    /// that each can have its own token or TLS; the rest are the builder's
+    /// methods. It is asked again for a server that DNS adds.
     ///
     /// ```ignore
     /// let tls = Tls::trusting(Path::new("ca.pem"))?;
-    /// let c = Cluster::builder(move |_host, _port, name| match name {
-    ///     "local" => Tcp::new("s3cret"),
-    ///     _ => Tcp::new("s3cret").tls(tls.clone()),
-    /// })
+    /// let c = Cluster::builder(
+    ///     [("local", "127.0.0.1:4433"), ("far", "cache.example.com:4433")],
+    ///     move |_host, _port, name| match name {
+    ///         "local" => Tcp::new("s3cret"),
+    ///         _ => Tcp::new("s3cret").tls(tls.clone()),
+    ///     },
+    /// )
     /// .compress_above(4096)
-    /// .connect([("local", "127.0.0.1:4433"), ("far", "cache.example.com:4433")])
+    /// .connect()
     /// .await?;
     /// ```
-    pub fn builder(open: impl Fn(&str, u16, &str) -> Tcp + Send + Sync + 'static) -> Builder {
+    pub fn builder(
+        servers: impl Into<Servers>,
+        open: impl Fn(&str, u16, &str) -> Tcp + Send + Sync + 'static,
+    ) -> Builder {
         Builder {
-            open: Box::new(open),
-            failover: Some(Failover::default()),
-            compress_above: lz4::OFF,
+            servers: servers.into().0,
+            settings: Settings {
+                open: Box::new(open),
+                failover: Some(Failover::default()),
+                compress_above: lz4::OFF,
+            },
         }
     }
 
     /// The builder for servers that differ in nothing.
-    fn alike(token: impl AsRef<[u8]>) -> Builder {
+    fn alike(servers: impl Into<Servers>, token: impl AsRef<[u8]>) -> Builder {
         let tcp = Tcp::new(token);
-        Self::builder(move |_, _, _| tcp.clone())
+        Self::builder(servers, move |_, _, _| tcp.clone())
     }
 
     /// Connect to every server and authenticate with `token`. Servers that
@@ -608,7 +648,7 @@ impl Cluster {
         servers: impl IntoIterator<Item = (impl Into<String>, impl ToString)>,
         token: impl AsRef<[u8]>,
     ) -> Result<Self> {
-        Self::alike(token).connect(servers).await
+        Self::alike(servers, token).connect().await
     }
 
     /// Connect to the servers `dns` names, as [`connect`](Self::connect)
@@ -637,7 +677,7 @@ impl Cluster {
     /// ).await?;
     /// ```
     pub async fn discover(dns: Dns, token: impl AsRef<[u8]>) -> Result<Self> {
-        Self::alike(token).discover(dns).await
+        Self::alike(dns, token).connect().await
     }
 
     pub(crate) fn compress_above(&self) -> usize {
@@ -965,11 +1005,14 @@ fn joined<T>(result: std::result::Result<T, tokio::task::JoinError>) -> T {
 mod tests {
     use super::*;
 
-    fn unopened(servers: &[(String, Addr)], failover: Option<Failover>) -> Cluster {
-        Cluster::alike("t")
-            .failover(failover)
-            .unopened(servers.iter().map(|(name, addr)| (name, addr)))
-            .0
+    /// The cluster [`Builder::connect`] makes of a list, not connected.
+    fn unopened(builder: Builder) -> Result<Cluster> {
+        let Source::Listed(servers) = builder.servers else {
+            panic!("not a list")
+        };
+        let servers = listed(servers)?;
+        let servers = servers.iter().map(|(name, addr)| (name, addr));
+        Ok(builder.settings.unopened(servers))
     }
 
     /// What each server is asked for: its own host, port and name.
@@ -977,16 +1020,16 @@ mod tests {
     fn every_server_is_connected_to_its_own_way() {
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = asked.clone();
-        let servers = listed([
+        let servers = [
             ("ip", "10.0.0.1:1"),
             ("six", "[2001:db8::1]:2"),
             ("dns", "cache-a:3"),
-        ]);
-        let builder = Cluster::builder(move |host, port, name| {
+        ];
+        let builder = Cluster::builder(servers, move |host, port, name| {
             seen.lock().unwrap().push(format!("{name} {host} {port}"));
             Tcp::new("t")
         });
-        let _ = builder.unopened(servers.unwrap().iter().map(|(name, addr)| (name, addr)));
+        unopened(builder).unwrap();
         let asked = asked.lock().unwrap();
         assert_eq!(
             *asked,
@@ -997,7 +1040,7 @@ mod tests {
     /// The name places the keys, the address only says where to connect.
     #[test]
     fn a_named_server_keeps_its_keys_at_any_address() {
-        let c = |servers: [(&str, &str); 2]| listed(servers).map(|s| unopened(&s, None));
+        let c = |servers: [(&str, &str); 2]| unopened(Cluster::alike(servers, "t"));
         let a = c([("Cache-0", "10.0.0.1:4433"), ("кеш", "10.0.0.2:4433")]).unwrap();
         let b = c([("кеш", "b.example:443"), ("Cache-0", "a.example:80")]).unwrap();
         assert_eq!(a.live(), ["Cache-0", "кеш"]);
@@ -1025,14 +1068,14 @@ mod tests {
     #[should_panic(expected = "duplicate server")]
     fn two_servers_with_one_name_are_a_duplicate() {
         let servers = [("a", "10.0.0.1:4433"), ("a", "10.0.0.2:4433")];
-        let _ = listed(servers);
+        let _ = unopened(Cluster::alike(servers, "t"));
     }
 
     #[test]
     #[should_panic(expected = "duplicate server")]
     fn one_server_with_two_names_is_a_duplicate() {
         let servers = [("a", "10.0.0.1:4433"), ("b", "10.0.0.1:4433")];
-        let _ = listed(servers);
+        let _ = unopened(Cluster::alike(servers, "t"));
     }
 
     /// Socket addresses are parsed once; host names are kept to be looked
@@ -1076,7 +1119,7 @@ mod tests {
                 .iter()
                 .zip(1..)
                 .map(|(n, port)| (*n, format!("a:{port}")));
-            unopened(&listed(servers).unwrap(), Some(policy))
+            unopened(Cluster::alike(servers, "t").failover(policy)).unwrap()
         };
         assert_eq!(c.live(), nodes, "in order");
         let routes = field("route");
@@ -1117,7 +1160,7 @@ mod tests {
     #[tokio::test]
     async fn a_request_too_large_to_send_is_not_an_answer() {
         let policy = Failover::default();
-        let c = unopened(&listed([("a", "127.0.0.1:1")]).unwrap(), Some(policy));
+        let c = unopened(Cluster::alike([("a", "127.0.0.1:1")], "t").failover(policy)).unwrap();
         c.inner.view().nodes[0].drop_out(policy, c.inner.now());
         let key = vec![0; wire::MAX_FRAME + 1];
         let refused = c.del(&key).await;

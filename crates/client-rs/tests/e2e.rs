@@ -49,8 +49,8 @@ fn serve(opts: Options) -> Served {
 
 /// A cluster of the one server at `addr`.
 async fn connect(addr: SocketAddr, tcp: Tcp) -> Result<Cluster> {
-    let builder = Cluster::builder(move |_, _, _| tcp.clone());
-    builder.connect([("a", addr)]).await
+    let builder = Cluster::builder([("a", addr)], move |_, _, _| tcp.clone());
+    builder.connect().await
 }
 
 async fn start() -> (Served, Cluster) {

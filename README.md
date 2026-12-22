@@ -266,9 +266,9 @@ makes them smaller. It is a setting of the whole cluster, off by default, and th
 nothing of it.
 
 ```rust
-let cache = Cluster::builder(|_host, _port, _name| Tcp::new("s3cret"))
+let cache = Cluster::builder(servers, |_host, _port, _name| Tcp::new("s3cret"))
     .compress_above(4096)                             // bytes
-    .connect(servers)
+    .connect()
     .await?;
 ```
 
@@ -352,13 +352,16 @@ differ in them:
 
 ```rust
 let tls = Tls::trusting(Path::new("ca.pem"))?;
-let cache = Cluster::builder(move |_host, _port, name| match name {
-    "local" => Tcp::new("s3cret"),
-    _ => Tcp::new("s3cret").tls(tls.clone()),
-})
+let cache = Cluster::builder(
+    [("local", "127.0.0.1:4433"), ("far", "cache.example.com:4433")],   // or a Dns
+    move |_host, _port, name| match name {
+        "local" => Tcp::new("s3cret"),
+        _ => Tcp::new("s3cret").tls(tls.clone()),
+    },
+)
 .failover(Failover { failures: NonZeroU32::new(3).unwrap(), retry: Duration::from_secs(10) })
 .compress_above(4096)
-.connect([("local", "127.0.0.1:4433"), ("far", "cache.example.com:4433")])   // or .discover(dns)
+.connect()
 .await?;
 ```
 

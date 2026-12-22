@@ -27,15 +27,13 @@ async fn connect(
     servers: impl IntoIterator<Item = &(Running, Arc<Cache>)>,
     above: Option<usize>,
 ) -> Cluster {
-    let mut builder = Cluster::builder(|_, _, _| Tcp::new("t"));
+    let named = |(s, _): &(Running, _)| (s.local_addr().to_string(), s.local_addr());
+    let servers = servers.into_iter().map(named);
+    let mut builder = Cluster::builder(servers, |_, _, _| Tcp::new("t"));
     if let Some(bytes) = above {
         builder = builder.compress_above(bytes);
     }
-    let named = |(s, _): &(Running, _)| (s.local_addr().to_string(), s.local_addr());
-    builder
-        .connect(servers.into_iter().map(named))
-        .await
-        .unwrap()
+    builder.connect().await.unwrap()
 }
 
 /// Whether what is stored under `key` is compressed.
