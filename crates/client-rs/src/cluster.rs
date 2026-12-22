@@ -5,20 +5,23 @@
 //! another server is cold there.
 
 use std::cell::OnceCell;
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, PoisonError, RwLock, Weak};
 use std::time::Duration;
 
 use bytes::{BufMut, Bytes, BytesMut};
 use oxicache_wire::{self as wire, Op, Status};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use tokio::sync::Notify;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use crate::cmd::{Decode, Pending, Via};
+use crate::dns::{Answer, Dns, Members};
 use crate::ring::{Ring, canonical};
 use crate::{Addr, Batch, Body, Client, Error, Expiry, Get, Outcome, Result, Set, Tls};
 
@@ -142,16 +145,20 @@ impl Node {
         self.counted.fetch_max(seen, Relaxed) < seen
     }
 
-    /// One connection failure; drops the server once they add up.
-    fn failed(&self, failover: Option<Failover>, now: u64) {
+    /// One connection failure; drops the server once they add up. Whether
+    /// the server is one to look for elsewhere: it was dropped, or there is
+    /// no policy that ever would.
+    fn failed(&self, failover: Option<Failover>, now: u64) -> bool {
         let mut seen = self.health.load(Relaxed);
         loop {
             let failures = failures(seen) + 1;
-            let deadline = match failover {
-                Some(policy) if failures >= limit(policy) => now.saturating_add(retry(policy)),
+            let (deadline, gone) = match failover {
+                Some(policy) if failures >= limit(policy) => {
+                    (now.saturating_add(retry(policy)), true)
+                }
                 // Below the limit the server stays where it is, in the ring
                 // or in a drop-out window it is already serving.
-                _ => deadline(seen),
+                _ => (deadline(seen), failover.is_none()),
             };
             match self.health.compare_exchange_weak(
                 seen,
@@ -159,10 +166,21 @@ impl Node {
                 Relaxed,
                 Relaxed,
             ) {
-                Ok(_) => return,
+                Ok(_) => return gone,
                 // Another call moved the word first; count from what it left.
                 Err(current) => seen = current,
             }
+        }
+    }
+
+    /// The server was down when it was first tried: it starts out of the
+    /// ring rather than costing the first keys that hash to it a failure.
+    fn start_down(&self, failover: Option<Failover>, now: u64) {
+        // What failed so far is behind the drop; a later call that shares
+        // that attempt's outcome is not news.
+        self.counted.fetch_max(self.client.setbacks(), Relaxed);
+        if let Some(policy) = failover {
+            self.drop_out(policy, now);
         }
     }
 
@@ -196,17 +214,55 @@ fn unreachable(e: &Error) -> bool {
     )
 }
 
-struct Inner {
-    nodes: Box<[Node]>,
-    ring: Ring,
-    failover: Option<Failover>,
-    /// What `down_until` counts milliseconds from.
-    epoch: Instant,
+/// How to connect to a server, the same for every one of a cluster.
+struct Dial {
+    tls: Option<Tls>,
+    token: Bytes,
+    keepalive: Duration,
 }
 
-impl Inner {
-    fn now(&self) -> u64 {
-        self.epoch.elapsed().as_millis() as u64
+impl Dial {
+    fn new(tls: Option<Tls>, token: impl AsRef<[u8]>, keepalive: Duration) -> Self {
+        assert!(!keepalive.is_zero(), "a zero keepalive would ping non-stop");
+        Self {
+            tls,
+            token: Bytes::copy_from_slice(token.as_ref()),
+            keepalive,
+        }
+    }
+
+    /// The server `name` (canonical), not connected yet.
+    fn node(&self, name: &str) -> Arc<Node> {
+        Arc::new(Node {
+            name: name.into(),
+            client: Client::lazy(
+                addr(name),
+                self.tls.clone(),
+                self.token.clone(),
+                self.keepalive,
+            ),
+            counted: AtomicU64::new(0),
+            health: AtomicU64::new(HEALTHY),
+        })
+    }
+}
+
+/// A set of servers and the ring over them. Never changed, only replaced as
+/// a whole; a call keeps the servers it started with, and so their
+/// connections, until it is answered.
+struct View {
+    nodes: Box<[Arc<Node>]>,
+    ring: Ring,
+}
+
+impl View {
+    fn new(nodes: Vec<Arc<Node>>) -> Self {
+        let names: Vec<&str> = nodes.iter().map(|n| &*n.name).collect();
+        let ring = Ring::new(&names);
+        Self {
+            nodes: nodes.into(),
+            ring,
+        }
     }
 
     /// Which server owns `key` right now. `now` is called only when a
@@ -218,21 +274,155 @@ impl Inner {
         }
         self.ring.locate(key, |i| self.nodes[i].is_up(now))
     }
+}
 
-    fn pick(&self, key: &[u8]) -> &Node {
-        &self.nodes[self.index(key, &|| self.now())]
+struct Inner {
+    /// Replaced when discovery finds other servers; see [`View`].
+    view: RwLock<Arc<View>>,
+    failover: Option<Failover>,
+    /// What `down_until` counts milliseconds from.
+    epoch: Instant,
+    /// Told when a server is dropped, and when the cluster is: what
+    /// [`watch`] waits on between lookups, if anything does.
+    wake: Arc<Notify>,
+}
+
+impl Inner {
+    fn now(&self) -> u64 {
+        self.epoch.elapsed().as_millis() as u64
+    }
+
+    fn view(&self) -> Arc<View> {
+        self.view
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The server that owns `key` right now.
+    fn pick(&self, key: &[u8]) -> Arc<Node> {
+        let view = self.view.read().unwrap_or_else(PoisonError::into_inner);
+        view.nodes[view.index(key, &|| self.now())].clone()
     }
 
     /// Feed one call's outcome to the failure policy.
     fn note<T>(&self, node: &Node, result: &Result<T>) {
         match result {
             Err(e) if unreachable(e) => {
-                if node.new_setback() {
-                    node.failed(self.failover, self.now());
+                if node.new_setback() && node.failed(self.failover, self.now()) {
+                    self.wake.notify_one();
                 }
             }
             _ => node.answered(),
         }
+    }
+
+    /// Put `joined` on the ring and take the servers named in `left` off
+    /// it; the others keep their connection and their health.
+    fn swap(&self, joined: Vec<Arc<Node>>, left: &BTreeSet<String>) {
+        // Only `watch` replaces the view, so it is still this one below.
+        let mut nodes: Vec<_> = self
+            .view()
+            .nodes
+            .iter()
+            .filter(|n| !left.contains(&*n.name))
+            .cloned()
+            .collect();
+        nodes.extend(joined);
+        let view = Arc::new(View::new(nodes));
+        *self.view.write().unwrap_or_else(PoisonError::into_inner) = view;
+    }
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        self.wake.notify_one();
+    }
+}
+
+/// The least time between two lookups when failing servers ask for them;
+/// a second failure within it waits for its end.
+const LOOKUP_GAP: Duration = Duration::from_secs(5);
+/// How long a server that DNS added may take to answer a ping before it
+/// goes on the ring as one that is down.
+const JOIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Look `dns` up again `refresh` after the last scheduled lookup, and
+/// sooner when a server is dropped, and keep the ring at what [`Members`]
+/// makes of the answers after `first`. Ends once the cluster is gone.
+async fn watch(inner: Weak<Inner>, wake: Arc<Notify>, mut dns: Dns, dial: Dial, first: Answer) {
+    let mut members = Members::new(&first.servers, dns.remove_after);
+    let mut refresh = first.refresh;
+    let mut last = Instant::now();
+    let mut due = last + refresh;
+    loop {
+        let scheduled = tokio::select! {
+            () = tokio::time::sleep_until(due) => true,
+            () = wake.notified() => {
+                if inner.strong_count() == 0 {
+                    return;
+                }
+                let soon = last + LOOKUP_GAP;
+                tokio::time::sleep_until(soon.min(due)).await;
+                due <= soon
+            }
+        };
+        // Failures up to now are what this lookup answers.
+        let _ = tokio::time::timeout(Duration::ZERO, wake.notified()).await;
+        if inner.strong_count() == 0 {
+            return;
+        }
+        let answer = dns.lookup().await;
+        last = Instant::now();
+        if let Ok(answer) = &answer {
+            refresh = answer.refresh;
+        }
+        if scheduled {
+            due = last + refresh;
+        }
+        let mut change = match answer {
+            Ok(answer) => members.answer(&answer.servers, scheduled),
+            // Not an answer: the servers there are stay.
+            Err(_e) => {
+                #[cfg(feature = "tracing")]
+                tracing::warn!(error = %_e, "discovery failed, keeping the servers");
+                continue;
+            }
+        };
+        // A refused token, say, kills a client for good, but the server may
+        // be another by now: it leaves and joins anew.
+        {
+            let Some(inner) = inner.upgrade() else { return };
+            for node in &inner.view().nodes {
+                if node.client.is_dead() && change.left.insert(node.name.to_string()) {
+                    change.joined.push(node.name.to_string());
+                }
+            }
+        }
+        if change.joined.is_empty() && change.left.is_empty() {
+            continue;
+        }
+        let mut pings = JoinSet::new();
+        for name in &change.joined {
+            let node = dial.node(name);
+            pings.spawn(async move {
+                let ping = tokio::time::timeout(JOIN_TIMEOUT, node.client.ping()).await;
+                let up = matches!(ping, Ok(Ok(())));
+                #[cfg(feature = "tracing")]
+                if !up {
+                    tracing::warn!(server = %node.name, ?ping, "a server joins down");
+                }
+                (node, up)
+            });
+        }
+        let joined = pings.join_all().await;
+        let Some(inner) = inner.upgrade() else { return };
+        for (node, _) in joined.iter().filter(|(_, up)| !up) {
+            node.start_down(inner.failover, inner.now());
+        }
+        inner.swap(joined.into_iter().map(|(n, _)| n).collect(), &change.left);
+        #[cfg(feature = "tracing")]
+        tracing::info!(joined = ?change.joined, left = ?change.left, "servers changed");
     }
 }
 
@@ -242,7 +432,8 @@ impl Inner {
 ///
 /// Cheap to clone, shared by any number of tasks, one pipelined connection
 /// per server. Every client of one cluster must be given the same servers
-/// or they will not agree on where a key lives. A server is `ip:port`,
+/// or they will not agree on where a key lives; [`discover`](Self::discover)
+/// takes them from DNS and follows it. A server is `ip:port`,
 /// `[ipv6]:port` or `host:port`, and is hashed in canonical form (lowercase,
 /// IPv6 as RFC 5952 writes it, no leading zeros in the port; see
 /// `ring.rs`), so `[2001:DB8:0:0::1]:4433` and `[2001:db8::1]:4433`, or
@@ -328,9 +519,63 @@ impl Cluster {
         failover: Option<Failover>,
         keepalive: Duration,
     ) -> Result<Self> {
-        assert!(!keepalive.is_zero(), "a zero keepalive would ping non-stop");
         let cluster = Self::unopened(addrs, tls, token, failover, keepalive)?;
         cluster.open().await?;
+        Ok(cluster)
+    }
+
+    /// Connect to the servers `dns` names, as [`connect`](Self::connect)
+    /// does to a list, and follow it: the name is looked up again on a
+    /// timer, and at once (but at most every 5 s) when a server is dropped,
+    /// and the ring is replaced when the servers changed. Calls under way
+    /// finish on the server they went to, and servers that stay keep their
+    /// connection.
+    ///
+    /// A first lookup that fails or finds nothing is an [`Error::Io`]; one
+    /// that does so later changes nothing (the `tracing` feature logs it).
+    /// See [`Dns`] for what an answer does change.
+    ///
+    /// Clients look up at different moments, and one that was running keeps
+    /// a server that left for a few answers more. So for up to a refresh
+    /// interval after a server joined, and [`Dns::remove_after`] of them
+    /// after one left, they can disagree on which server owns some keys: a delete
+    /// by one may miss the value another has just stored, and a lease does
+    /// not hold across the two. Give entries a TTL that bounds how stale
+    /// they may get, as for [`Failover`].
+    ///
+    /// ```ignore
+    /// let c = Cluster::discover(
+    ///     Dns::srv("_oxicache._tcp.cache.prod.svc.cluster.local"),
+    ///     "s3cret",
+    /// ).await?;
+    /// ```
+    pub async fn discover(dns: Dns, token: impl AsRef<[u8]>) -> Result<Self> {
+        Self::discover_with(dns, None, token, Some(Failover::default()), wire::KEEPALIVE).await
+    }
+
+    /// [`discover`](Self::discover) with [`connect_with`](Self::connect_with)'s
+    /// options. Without a [`Failover`] policy no server is ever dropped, and
+    /// every connection failure looks the name up again.
+    ///
+    /// Panics if `keepalive` is zero.
+    pub async fn discover_with(
+        mut dns: Dns,
+        tls: Option<Tls>,
+        token: impl AsRef<[u8]>,
+        failover: Option<Failover>,
+        keepalive: Duration,
+    ) -> Result<Self> {
+        let dial = Dial::new(tls, token, keepalive);
+        let answer = dns.lookup().await?;
+        let cluster = Self::of(&answer.servers, &dial, failover);
+        cluster.open().await?;
+        tokio::spawn(watch(
+            Arc::downgrade(&cluster.inner),
+            cluster.inner.wake.clone(),
+            dns,
+            dial,
+            answer,
+        ));
         Ok(cluster)
     }
 
@@ -362,24 +607,29 @@ impl Cluster {
         unique.sort_unstable();
         unique.dedup();
         assert_eq!(unique.len(), names.len(), "duplicate server in a cluster");
-        let token = Bytes::copy_from_slice(token.as_ref());
-        let nodes = names
-            .iter()
-            .map(|name| Node {
-                name: name.as_str().into(),
-                client: Client::lazy(addr(name), tls.clone(), token.clone(), keepalive),
-                counted: AtomicU64::new(0),
-                health: AtomicU64::new(HEALTHY),
-            })
-            .collect();
-        Ok(Self {
+        Ok(Self::of(
+            &names,
+            &Dial::new(tls, token, keepalive),
+            failover,
+        ))
+    }
+
+    /// The cluster of the servers `names`: canonical, each once, at least
+    /// one.
+    fn of<'a>(
+        names: impl IntoIterator<Item = &'a String>,
+        dial: &Dial,
+        failover: Option<Failover>,
+    ) -> Self {
+        let nodes = names.into_iter().map(|name| dial.node(name)).collect();
+        Self {
             inner: Arc::new(Inner {
-                nodes,
-                ring: Ring::new(&names),
+                view: RwLock::new(Arc::new(View::new(nodes))),
                 failover,
                 epoch: Instant::now(),
+                wake: Arc::default(),
             }),
-        })
+        }
     }
 
     /// Connect every server at once. One that is already known to be down
@@ -387,7 +637,8 @@ impl Cluster {
     /// to it a timeout.
     async fn open(&self) -> Result<()> {
         let inner = &self.inner;
-        let mut tasks = self.ping_all();
+        let view = inner.view();
+        let mut tasks = ping_all(&view);
         let mut first: Option<Error> = None;
         let mut up = 0;
         while let Some(joined_result) = tasks.join_next().await {
@@ -400,13 +651,7 @@ impl Cluster {
                     return Err(e);
                 }
                 Err(e) => {
-                    let node = &inner.nodes[i];
-                    // What failed here is behind the drop; a later call
-                    // that shares that attempt's outcome is not news.
-                    node.counted.fetch_max(node.client.setbacks(), Relaxed);
-                    if let Some(policy) = inner.failover {
-                        node.drop_out(policy, inner.now());
-                    }
+                    view.nodes[i].start_down(inner.failover, inner.now());
                     first.get_or_insert(e);
                 }
             }
@@ -419,32 +664,23 @@ impl Cluster {
         }
     }
 
-    /// A ping to every server at once, each answer tagged with its node.
-    fn ping_all(&self) -> JoinSet<(usize, Result<()>)> {
-        let mut tasks = JoinSet::new();
-        for (i, node) in self.inner.nodes.iter().enumerate() {
-            let client = node.client.clone();
-            tasks.spawn(async move { (i, client.ping().await) });
-        }
-        tasks
-    }
-
     /// Which server holds `key` right now, by canonical name: its own,
     /// or the one that took it over while that server is out of the ring.
-    pub fn node_for(&self, key: impl AsRef<[u8]>) -> &str {
-        &self.inner.pick(key.as_ref()).name
+    pub fn node_for(&self, key: impl AsRef<[u8]>) -> String {
+        self.inner.pick(key.as_ref()).name.to_string()
     }
 
     /// The servers in the ring right now, named and ordered as they were
-    /// given; the ones dropped after failing are missing until they are
-    /// retried.
-    pub fn live(&self) -> Vec<&str> {
+    /// given (or found by [`discover`](Self::discover)); the ones dropped
+    /// after failing are missing until they are retried.
+    pub fn live(&self) -> Vec<String> {
         let now = self.inner.now();
         self.inner
+            .view()
             .nodes
             .iter()
             .filter(|n| n.is_up(|| now))
-            .map(|n| &*n.name)
+            .map(|n| n.name.to_string())
             .collect()
     }
 
@@ -465,7 +701,7 @@ impl Cluster {
                 .call(op, body)
                 .await
                 .and_then(|(status, body)| decode(status, body));
-            inner.note(node, &result);
+            inner.note(&node, &result);
             result
         })
     }
@@ -479,7 +715,7 @@ impl Cluster {
     ) -> Result<T> {
         let node = self.inner.pick(key);
         let result = call(&node.client).await;
-        self.inner.note(node, &result);
+        self.inner.note(&node, &result);
         result
     }
 
@@ -530,11 +766,12 @@ impl Cluster {
     /// for every server; the first failure to come back is the error.
     pub async fn ping(&self) -> Result<()> {
         let inner = &self.inner;
-        let mut tasks = self.ping_all();
+        let view = inner.view();
+        let mut tasks = ping_all(&view);
         let mut first = None;
         while let Some(joined_result) = tasks.join_next().await {
             let (i, result) = joined(joined_result);
-            inner.note(&inner.nodes[i], &result);
+            inner.note(&view.nodes[i], &result);
             if let Err(e) = result {
                 first.get_or_insert(e);
             }
@@ -555,6 +792,7 @@ impl Cluster {
             return Err(Error::TooManyItems(n));
         }
         let inner = &self.inner;
+        let view = inner.view();
         let body = batch.enc.finish();
         // Where every item goes, before anything is re-encoded: a batch
         // whose keys all land on one server is sent exactly as it was built.
@@ -571,7 +809,7 @@ impl Cluster {
                 // An item that does not parse routes by its whole body, so
                 // that the server it lands on refuses it.
                 let key = wire::key_of(op, item);
-                let at = inner.index(key, &now) as u32;
+                let at = view.index(key, &now) as u32;
                 split |= route.first().is_some_and(|&first| first != at);
                 route.push(at);
             }
@@ -584,12 +822,12 @@ impl Cluster {
             });
         };
         if !split {
-            let node = &inner.nodes[only as usize];
+            let node = &view.nodes[only as usize];
             let result = node.client.batch_body(body, n).await;
             inner.note(node, &result);
             return result;
         }
-        let mut groups: Box<[Option<Group>]> = inner.nodes.iter().map(|_| None).collect();
+        let mut groups: Box<[Option<Group>]> = view.nodes.iter().map(|_| None).collect();
         for ((op, item), (i, &at)) in wire::frames(&body)?.zip(route.iter().enumerate()) {
             let group = groups[at as usize].get_or_insert_default();
             group.enc.push(op, item);
@@ -598,7 +836,7 @@ impl Cluster {
         let mut tasks = JoinSet::new();
         for (at, group) in groups.iter_mut().enumerate() {
             let Some(group) = group.take() else { continue };
-            let client = inner.nodes[at].client.clone();
+            let client = view.nodes[at].client.clone();
             let items = group.items;
             let body = group.enc.finish();
             tasks.spawn(async move { (at, items, client.call(Op::Batch, body).await) });
@@ -612,7 +850,7 @@ impl Cluster {
         let mut failure = None;
         while let Some(joined_result) = tasks.join_next().await {
             let (at, items, result) = joined(joined_result);
-            let node = &inner.nodes[at];
+            let node = &view.nodes[at];
             inner.note(node, &result);
             if let Err(e) =
                 result.and_then(|(_, replies)| merge(&mut merged, &mut index, &items, replies))
@@ -628,6 +866,16 @@ impl Cluster {
             }),
         }
     }
+}
+
+/// A ping to every server at once, each answer tagged with its node.
+fn ping_all(view: &View) -> JoinSet<(usize, Result<()>)> {
+    let mut tasks = JoinSet::new();
+    for (i, node) in view.nodes.iter().enumerate() {
+        let client = node.client.clone();
+        tasks.spawn(async move { (i, client.ping().await) });
+    }
+    tasks
 }
 
 /// Copy one server's replies into the merged body and record where each of
@@ -667,6 +915,7 @@ impl std::fmt::Debug for Cluster {
         f.debug_list()
             .entries(
                 self.inner
+                    .view()
                     .nodes
                     .iter()
                     .map(|n| format!("{} {}", n.name, if n.is_up(|| now) { "up" } else { "down" })),
@@ -788,7 +1037,7 @@ mod tests {
         }
         let down = field("down")[0][0];
         let i = canon.iter().position(|n| n == down).unwrap();
-        c.inner.nodes[i].drop_out(policy, c.inner.now());
+        c.inner.view().nodes[i].drop_out(policy, c.inner.now());
         for r in field("route-down") {
             assert_eq!(c.node_for(r[0]), r[1], "{} with {down} down", r[0]);
         }

@@ -17,8 +17,12 @@ serde.workspace = true
 rmp-serde = "1"
 murmur3 = "0.6"
 tracing = { version = "0.1", optional = true, default-features = false, features = ["std"] }
+hickory-resolver = { version = "0.26", optional = true, default-features = false, features = ["system-config", "tokio"] }
 
 [features]
+# SRV records as a source of a cluster's servers (`Dns::srv`); address
+# records (`Dns::host`) go through the system resolver and need nothing.
+dns = ["dep:hickory-resolver"]
 # Connection-lifecycle events (connects, reconnects, losses) via `tracing`;
 # the per-request path stays uninstrumented.
 tracing = ["dep:tracing"]

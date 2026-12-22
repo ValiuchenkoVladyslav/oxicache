@@ -148,7 +148,9 @@ interface Node {
 
 /** The cluster options for `nodes`: their names, and an `open` that finds
  * the node a `host` and `port` belong to. */
-function opts(nodes: Node[]): Pick<ClusterOptions, "servers" | "open"> {
+function opts(
+  nodes: Node[],
+): Pick<ClusterOptions, "open"> & { servers: string[] } {
   return {
     servers: nodes.map((n) => n.name),
     open: (host, port) => {

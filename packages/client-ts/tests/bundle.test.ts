@@ -38,6 +38,7 @@ describe("module graph", () => {
     const files = await reachable("index.ts", "transport/http.ts");
     const names = [...files.keys()].map((f) => f.slice(src.length + 1));
     expect(names).not.toContain("transport/tcp.ts");
+    expect(names).not.toContain("dns.ts");
     for (const [name, text] of files) {
       expect(text, name).not.toMatch(BUN_GLOBAL);
       expect(text, name).not.toMatch(BUN_IMPORT);
@@ -52,13 +53,14 @@ describe("module graph", () => {
     expect(tcp).not.toMatch(BUN_GLOBAL);
   });
 
-  test("package.json is side-effect free with a subpath per transport", async () => {
+  test("package.json is side-effect free with a subpath per transport and for dns", async () => {
     const pkg = await Bun.file(resolve(src, "../package.json")).json();
     expect(pkg.sideEffects).toBe(false);
     expect(Object.keys(pkg.exports)).toEqual([
       ".",
       "./transport/tcp",
       "./transport/http",
+      "./dns",
     ]);
     for (const sub of Object.values<Record<string, string>>(pkg.exports)) {
       // The bun condition serves the TypeScript source; everything else the build.

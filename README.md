@@ -47,7 +47,7 @@
 - **Encoding.** Both clients store values as plain MessagePack, so they read each other's
   data.
 - **Clusters.** Several servers behind one keyspace, spread by consistent hashing in the client,
-  as with memcached. Both clients use the same ring.
+  as with memcached. Both clients use the same ring, over a list of servers or the ones DNS names.
 - **Reconnects and failover.** TCP clients reconnect lazily, with backoff, and re-issue
   in-flight calls once where that cannot change their answer: unsent ones, and reads. A cluster drops a server that keeps failing and lets it back in later.
 - **Bounded by default.** 10 000 connections and a 300 s idle timeout out of the box, 64 MiB
@@ -289,6 +289,69 @@ as `127.1` or `010.0.0.1`, are refused. A host name such as `cache-a:4433` is fi
 resolved to name the server (the ring would move with DNS): the Rust client looks it up again on
 every reconnect. Naming one server `cache-a:4433` in one client and `10.0.0.1:4433` in another
 still gives two rings.
+
+### Servers from DNS
+
+Instead of a list, a cluster can be given a DNS name. It is looked up at startup and again on a
+timer, and the ring is replaced when the answer changes:
+
+```rust
+// needs the `dns` feature; without `refresh` the records' TTL sets the interval, 30 s to 5 min
+let cache = Cluster::discover(
+    Dns::srv("_oxicache._tcp.cache.prod.svc.cluster.local").refresh(Duration::from_secs(30)),
+    "s3cret",
+).await?;
+```
+
+```ts
+import { dns } from "@oxicache/client/dns";           // node:dns: Node and Bun, not edge runtimes
+
+const ring = await cluster({
+  discover: dns({ srv: "_oxicache._tcp.cache.prod.svc.cluster.local", refreshMs: 30_000 }),
+  open: (host, port) => tcp({ host, port, token: "s3cret" }),
+});
+```
+
+**Use SRV records for a cluster.** They name each server's host and port, and that `host:port` is
+its name on the ring, exactly as if it were in the list: a server that comes back on another
+address keeps its keys. `Dns::host("cache.internal", 4433)`, or `dns({ host, port })`, reads A
+records (AAAA if there are none) and needs no feature, but there a server *is* its address, and one
+that comes back on another gets other keys, cold. Use it for one server or a quick setup.
+
+- A server that appears joins at once (out of the ring for the failover's retry time if it does
+  not answer a ping within 2 s). One that disappears leaves once it was missing from 3 scheduled
+  answers in a row (`remove_after` / `removeAfter`).
+- A lookup that fails or finds no server fails the startup. Later it changes nothing and is only
+  logged: by the `tracing` feature in Rust, by `console.warn` or your `onError` in TypeScript.
+- When failover drops a server the name is looked up at once, but no sooner than 5 s after the
+  last lookup.
+- Requests under way finish on the server they went to; servers that stay keep their connection.
+- The TypeScript client does not see TTLs and looks up every 30 s by default. Give clients of both
+  kinds the same explicit interval.
+- SRV priorities and weights are ignored. SRV names, and all names in TypeScript, must be full
+  ones: the search list is not applied.
+- Clients look up at different moments, and one that was running keeps a server that left for a few
+  answers more. So for up to a refresh interval after a server joined, and three of them after one
+  left, they can disagree on who owns some keys. A delete by one can then miss a value another has just stored, and a lease does
+  not hold across the two. Neither client sends a delete to both owners, so give entries a TTL
+  that bounds how stale they may get.
+
+On Kubernetes that is a StatefulSet behind a headless Service with a named port:
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata: { name: cache, namespace: prod }
+spec:
+  clusterIP: None                   # headless: a record per pod
+  publishNotReadyAddresses: true    # DNS says which servers exist, the clients find out which answer
+  selector: { app: oxicache }
+  ports: [{ name: oxicache, port: 4433 }]   # _oxicache._tcp.cache.prod.svc.cluster.local
+# and in the StatefulSet: serviceName: cache
+```
+
+Without `publishNotReadyAddresses` a pod that fails its readiness probe for long enough goes from
+DNS, and its keys move and turn cold.
 
 ## TLS
 

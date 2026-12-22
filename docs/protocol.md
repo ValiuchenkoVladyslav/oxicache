@@ -459,7 +459,8 @@ So `[2001:0db8:0:0::1]:4433` and `[2001:db8::1]:4433` are one server, and `Cache
 naming one server `cache-a:4433` in one client and `10.0.0.1:4433` in another still gives two
 rings. Both clients refuse a name these rules refuse, and both take a server as `host:port`
 (the TypeScript transports as a `host` and a `port`, checked by the same rules); the Rust client
-resolves a host name on every (re)connect. The `canon` rows
+resolves a host name on every (re)connect. Servers that come from DNS are named the same way: an SRV
+record by its target and port, an address record by the address and the configured port. The `canon` rows
 of the fixture below list what the rules make of a set of names, refusals (`-`) included.
 
 `testdata/ring.tsv` pins both implementations to the same answers; a third client can use it as

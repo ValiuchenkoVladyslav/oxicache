@@ -61,7 +61,9 @@
 //!
 //! A [`Cluster`] spreads the keyspace over several servers: the same calls,
 //! with each key's server picked by consistent hashing, and a server that
-//! cannot be reached dropped from the ring until it is back.
+//! cannot be reached dropped from the ring until it is back. Its servers are
+//! a list, or what a DNS name answers ([`Cluster::discover`]): SRV records
+//! ([`Dns`], `srv` with the `dns` feature) or addresses.
 //!
 //! A server started with `OXICACHE_TLS_CERT` speaks TLS; connect with
 //! [`Client::connect_tls`] and a [`Tls`] naming what to trust and who the
@@ -70,7 +72,8 @@
 //! The `tracing` feature (off by default) emits connection-lifecycle events
 //! under the `oxicache_client` target: connects at DEBUG, reconnects at INFO,
 //! failed attempts and their backoff at WARN, fatal errors at ERROR,
-//! keepalive pings at TRACE. Requests are never traced.
+//! keepalive pings at TRACE. A cluster's DNS lookups that fail are WARN, and
+//! the servers they add or remove INFO. Requests are never traced.
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -91,11 +94,13 @@ use tokio_rustls::TlsConnector;
 
 mod cluster;
 pub mod cmd;
+mod dns;
 mod ring;
 
 pub use cluster::{Cluster, Failover};
 use cmd::Via;
 pub use cmd::{Get, Set};
+pub use dns::Dns;
 pub use rustls;
 pub use rustls_pki_types::ServerName;
 
