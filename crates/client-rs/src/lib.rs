@@ -43,6 +43,10 @@
 //! own error, so one refused
 //! item does not hide the others.
 //!
+//! [`Client::compress_above`] has values longer than a threshold stored
+//! LZ4-compressed. Compressed values are recognised and read by every
+//! client, whatever its own threshold, or none.
+//!
 //! The server closes a connection silent for its idle timeout (300 s by
 //! default), so a client that has sent nothing for
 //! [`KEEPALIVE`](oxicache_wire::KEEPALIVE) (100 s) pings on its own.
@@ -95,6 +99,7 @@ use tokio_rustls::TlsConnector;
 mod cluster;
 pub mod cmd;
 mod dns;
+mod lz4;
 mod ring;
 
 pub use cluster::{Cluster, Failover};
@@ -126,6 +131,10 @@ pub enum Error {
     Serialize(#[from] rmp_serde::encode::Error),
     #[error("deserialize: {0}")]
     Deserialize(#[from] rmp_serde::decode::Error),
+    #[error("decompress: {0}")]
+    Decompress(#[from] lz4_flex::block::DecompressError),
+    #[error("compressed value of {0} bytes exceeds the client limit of {MAX_FRAME}")]
+    DecompressedTooLarge(usize),
     #[error("server answered {got} items for a batch of {expected}")]
     Count { expected: usize, got: usize },
     #[error("{0} items in one batch exceeds the limit of {limit}", limit = wire::MAX_ITEMS)]
@@ -299,6 +308,8 @@ impl std::fmt::Display for Addr {
 #[derive(Clone)]
 pub struct Client {
     inner: Arc<Inner>,
+    /// The longest encoded value stored as it is; [`lz4::OFF`] for any.
+    compress_above: usize,
 }
 
 /// An error no reconnect can fix: once seen, the client is dead and every
@@ -750,6 +761,7 @@ impl Client {
                 Link::Down,
                 Arc::new(AtomicU64::new(0)),
             ),
+            compress_above: lz4::OFF,
         }
     }
 
@@ -797,7 +809,25 @@ impl Client {
         tracing::debug!(%addr, "connected");
         Ok(Self {
             inner: Self::inner(addr, tls, token, keepalive, Link::Up(conn), setbacks),
+            compress_above: lz4::OFF,
         })
+    }
+
+    /// Store values whose MessagePack is longer than `bytes` LZ4-compressed,
+    /// if that makes them smaller; without this, none are. It applies to
+    /// what this handle and clones made of it later store, by `set` and in
+    /// batches. Reading needs no setting: every client decompresses what
+    /// it finds compressed, so clients may differ in their thresholds. The
+    /// exception is the TypeScript client over HTTP, which cannot: it logs
+    /// an error and takes the value for a miss.
+    ///
+    /// ```ignore
+    /// let c = Client::connect(addr, "s3cret").await?.compress_above(4096);
+    /// ```
+    #[must_use = "this returns the client that compresses"]
+    pub fn compress_above(mut self, bytes: usize) -> Self {
+        self.compress_above = bytes;
+        self
     }
 
     /// How many times the connection has been re-established.
@@ -930,7 +960,7 @@ impl Client {
         if n > wire::MAX_ITEMS {
             return Err(Error::TooManyItems(n));
         }
-        self.batch_body(batch.enc.finish(), n).await
+        self.batch_body(batch.finish(self.compress_above)?, n).await
     }
 
     /// Send an encoded BATCH body of `n` items and index the replies. A
@@ -983,6 +1013,29 @@ impl Batch {
 
     pub fn is_empty(&self) -> bool {
         self.enc.is_empty()
+    }
+
+    /// The BATCH body, with the values longer than `above` compressed: only
+    /// now, since a batch is built without the client that sends it.
+    fn finish(self, above: usize) -> Result<Bytes> {
+        let body = self.enc.finish();
+        // Nor can a value be longer than the body it is in.
+        if body.len() <= above {
+            return Ok(body);
+        }
+        let items = wire::frames(&body)?;
+        let long = |op, item| stored_value(op, item).filter(|v| v.len() > above);
+        if !items.clone().any(|(op, item)| long(op, item).is_some()) {
+            return Ok(body);
+        }
+        let mut enc = wire::BatchEncoder::with_capacity(body.len());
+        for (op, item) in items {
+            // The value is the end of its item.
+            let packed =
+                long(op, item).and_then(|v| lz4::compress(&item[..item.len() - v.len()], v, above));
+            enc.push(op, packed.as_deref().unwrap_or(item));
+        }
+        Ok(enc.finish())
     }
 
     fn slot<T>(&self) -> Slot<T> {
@@ -1124,18 +1177,33 @@ pub enum Expiry {
     In(Duration),
 }
 
+/// The value a batch item stores, if it stores one.
+fn stored_value(op: u8, item: &[u8]) -> Option<&[u8]> {
+    if wire::is_set(op) {
+        wire::any_set_body(op, item).ok().map(|(_, v, ..)| v)
+    } else if op == Op::Add as u8 {
+        wire::set_xf_body(item).ok().map(|(.., v)| v)
+    } else {
+        None
+    }
+}
+
 /// `value` serialised behind the prefix `prefix` writes (which names the
 /// op), into a buffer the thread reuses; the body is then one copy of
-/// exactly its size.
+/// exactly its size, or the value compressed if it is longer than `above`.
 fn encode_value<V: Serialize>(
     value: V,
+    above: usize,
     prefix: impl FnOnce(&mut BytesMut) -> Op,
 ) -> Result<(Op, Bytes)> {
     SCRATCH.with_borrow_mut(|buf| -> Result<_> {
         buf.clear();
         let op = prefix(buf);
+        let at = buf.len();
         let encoded = rmp_serde::encode::write_named(&mut (&mut *buf).writer(), &value);
-        let body = Bytes::copy_from_slice(buf);
+        let (prefix, value) = buf.split_at(at);
+        let body =
+            lz4::compress(prefix, value, above).unwrap_or_else(|| Bytes::copy_from_slice(buf));
         if buf.capacity() > SCRATCH_KEPT {
             *buf = BytesMut::new();
         }
@@ -1181,7 +1249,7 @@ impl LeaseToken {
 impl<V: DeserializeOwned> Lease<V> {
     fn reply(status: Status, body: Bytes) -> Result<Self> {
         match status {
-            Status::Ok => Ok(Self::Hit(rmp_serde::from_slice(&body)?)),
+            Status::Ok => Ok(Self::Hit(lz4::decode(&body)?)),
             Status::Lease => Ok(Self::Won(LeaseToken(wire::lease_token(&body)?))),
             Status::Retry => Ok(Self::Wait(Duration::from_millis(u64::from(
                 wire::retry_ms(&body)?,
@@ -1295,7 +1363,7 @@ impl<V: DeserializeOwned> sealed::Sealed for Option<V> {}
 impl<V: DeserializeOwned> Reply for Option<V> {
     fn reply(status: Status, body: Bytes) -> Result<Self> {
         match status {
-            Status::Ok => Ok(Some(rmp_serde::from_slice(&body)?)),
+            Status::Ok => Ok(Some(lz4::decode(&body)?)),
             Status::NotFound => Ok(None),
             other => Err(refused(other, body)),
         }

@@ -23,7 +23,7 @@ use tokio::time::Instant;
 use crate::cmd::{Decode, Pending, Via};
 use crate::dns::{Answer, Dns, Members};
 use crate::ring::{Ring, canonical};
-use crate::{Addr, Batch, Body, Client, Error, Expiry, Get, Outcome, Result, Set, Tls};
+use crate::{Addr, Batch, Body, Client, Error, Expiry, Get, Outcome, Result, Set, Tls, lz4};
 
 /// What a cluster does with a server it cannot reach, as memcached
 /// clients that eject hosts do: after `failures` connection failures in a
@@ -459,6 +459,8 @@ async fn watch(inner: Weak<Inner>, wake: Arc<Notify>, mut dns: Dns, dial: Dial, 
 #[derive(Clone)]
 pub struct Cluster {
     inner: Arc<Inner>,
+    /// As in [`Client`]; the servers' own clients are left without one.
+    pub(crate) compress_above: usize,
 }
 
 impl Cluster {
@@ -631,7 +633,16 @@ impl Cluster {
                 epoch: Instant::now(),
                 wake: Arc::default(),
             }),
+            compress_above: lz4::OFF,
         }
+    }
+
+    /// Store values longer than `bytes` LZ4-compressed, as
+    /// [`Client::compress_above`] does.
+    #[must_use = "this returns the cluster that compresses"]
+    pub fn compress_above(mut self, bytes: usize) -> Self {
+        self.compress_above = bytes;
+        self
     }
 
     /// Connect every server at once. One that is already known to be down
@@ -795,7 +806,7 @@ impl Cluster {
         }
         let inner = &self.inner;
         let view = inner.view();
-        let body = batch.enc.finish();
+        let body = batch.finish(self.compress_above)?;
         // Where every item goes, before anything is re-encoded: a batch
         // whose keys all land on one server is sent exactly as it was built.
         // One clock reading serves the whole batch, taken only if some

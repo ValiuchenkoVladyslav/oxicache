@@ -48,7 +48,7 @@
   the last minute or two, with their share of the load: in a cluster, the key that overloads one
   server. Always on: one receive in 128 is sampled, which costs about 2 ns a receive.
 - **Encoding.** Both clients store values as plain MessagePack, so they read each other's
-  data.
+  data. Over TCP they can store large ones LZ4-compressed ([below](#compression)).
 - **Clusters.** Several servers behind one keyspace, spread by consistent hashing in the client,
   as with memcached. Both clients use the same ring, over a list of servers or the ones DNS names.
 - **Reconnects and failover.** TCP clients reconnect lazily, with backoff, and re-issue
@@ -254,6 +254,29 @@ const [user, , , hits, dropped] = await c.batch([
 const users = await c.batch(ids.map((id) => op.get<User>(`user:${id}`)));  // (User | null)[]
 c.close();
 ```
+
+## Compression
+
+A TCP client can store values whose MessagePack is longer than a threshold LZ4-compressed, when that
+makes them smaller. It is off by default, and the server knows nothing of it.
+
+```rust
+let client = Client::connect(addr, "s3cret").await?.compress_above(4096);   // bytes; Cluster has it too
+```
+
+```ts
+const c = await Client.connect(tcp({ host, port, token, compressAbove: 4096 }));   // also in a cluster's `open`
+```
+
+- The threshold is about writing only. Every TCP client, Rust or TypeScript, decompresses what it
+  finds compressed, so clients can have different thresholds or none. Clients from before this
+  feature cannot: update every reader before setting a threshold.
+- The HTTP transport has no LZ4 (it is meant for edge runtimes). It stores values uncompressed, and
+  one it reads compressed is logged with `console.error` and answered as a miss, so do not set a
+  threshold for keys that are read over HTTP. A `getdel` there still removes the value.
+- A value over 64 MiB before compression is never compressed, nor decompressed.
+- In TypeScript it comes from `lz4-napi`, a native addon the TCP transport loads: a bundler must
+  leave that package external.
 
 ## Clusters
 

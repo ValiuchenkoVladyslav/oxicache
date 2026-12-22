@@ -386,16 +386,16 @@ async fn oversized_response_is_reported() {
 
 #[tokio::test]
 async fn malformed_bodies_are_decode_errors() {
-    // As a batch reply: 193 items announced, none present. As a value:
-    // 0xc1 is the one byte MessagePack never uses.
-    let bad = frame(0, &[0xc1, 0, 0, 0, 0]);
+    // As a batch reply: 2521 items announced, none present. As a value: a
+    // string of 9 bytes, cut short.
+    let bad = frame(0, &[0xd9, 9, 0, 0, 0]);
     let fake = scripted(bad).await;
     let c = Client::connect(fake.addr, "t").await.unwrap();
     let mut b = Batch::new();
     b.get::<u8>(b"a");
     let err = c.batch(b).await.unwrap_err();
     assert!(matches!(err, Error::Decode(_)), "{err}");
-    // A value that is not MessagePack.
+    // A value that is not whole MessagePack.
     let err = c.get::<u8>(b"a").await.unwrap_err();
     assert!(matches!(err, Error::Deserialize(_)), "{err}");
     // The connection is fine, only the bodies were not.

@@ -39,6 +39,8 @@ describe("module graph", () => {
     const names = [...files.keys()].map((f) => f.slice(src.length + 1));
     expect(names).not.toContain("transport/tcp.ts");
     expect(names).not.toContain("dns.ts");
+    // Nor the native LZ4 addon.
+    expect(names).not.toContain("lz4.ts");
     for (const [name, text] of files) {
       expect(text, name).not.toMatch(BUN_GLOBAL);
       expect(text, name).not.toMatch(BUN_IMPORT);

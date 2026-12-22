@@ -99,6 +99,14 @@ pub(crate) enum Via<'a> {
 }
 
 impl<'a> Via<'a> {
+    /// The longest encoded value to store uncompressed.
+    fn compress_above(self) -> usize {
+        match self {
+            Self::Client(c) => c.compress_above,
+            Self::Cluster(c) => c.compress_above,
+        }
+    }
+
     /// Send one request; `key` picks the server in a cluster.
     fn send<T: 'a>(self, key: &[u8], op: Op, body: Body, decode: Decode<T>) -> Pending<'a, T> {
         match self {
@@ -324,7 +332,7 @@ impl<'a, K: AsRef<[u8]>, V: Serialize, E> IntoFuture for Set<'a, K, V, E, IfAbse
     fn into_future(self) -> Self::IntoFuture {
         let key = self.key.as_ref();
         let (ttl, early) = (self.ttl, self.early);
-        let encoded = encode_value(self.value, |buf| {
+        let encoded = encode_value(self.value, self.via.compress_above(), |buf| {
             wire::put_set_xf_key(buf, key, ttl, early);
             Op::Add
         });
@@ -358,7 +366,7 @@ impl<'a, K: AsRef<[u8]>, V: Serialize, E> IntoFuture for Set<'a, K, V, E, LeaseT
     fn into_future(self) -> Self::IntoFuture {
         let key = self.key.as_ref();
         let (ttl, early, token) = (self.ttl, self.early, self.lease.get());
-        let encoded = encode_value(self.value, |buf| {
+        let encoded = encode_value(self.value, self.via.compress_above(), |buf| {
             wire::put_lease_set_key(buf, key, token, ttl, early);
             Op::LeaseSet
         });
@@ -381,22 +389,24 @@ fn store<'a, V: Serialize>(
     early: u32,
     token: Option<LeaseToken>,
 ) -> Pending<'a, ()> {
-    let encoded = encode_value(value, |buf| match (token, ttl, early) {
-        (Some(token), ..) => {
-            wire::put_lease_set_key(buf, key, token.get(), ttl, early);
-            Op::LeaseSet
-        }
-        (None, 0, _) => {
-            wire::put_set_key(buf, key);
-            Op::Set
-        }
-        (None, ttl, 0) => {
-            wire::put_set_ex_key(buf, key, ttl);
-            Op::SetEx
-        }
-        (None, ttl, early) => {
-            wire::put_set_xf_key(buf, key, ttl, early);
-            Op::SetXf
+    let encoded = encode_value(value, via.compress_above(), |buf| {
+        match (token, ttl, early) {
+            (Some(token), ..) => {
+                wire::put_lease_set_key(buf, key, token.get(), ttl, early);
+                Op::LeaseSet
+            }
+            (None, 0, _) => {
+                wire::put_set_key(buf, key);
+                Op::Set
+            }
+            (None, ttl, 0) => {
+                wire::put_set_ex_key(buf, key, ttl);
+                Op::SetEx
+            }
+            (None, ttl, early) => {
+                wire::put_set_xf_key(buf, key, ttl, early);
+                Op::SetXf
+            }
         }
     });
     match encoded {

@@ -10,6 +10,7 @@ import {
   decodeValue,
   type Encodable,
   encodeValue,
+  LZ4_MARK,
   type Value,
 } from "./value.js";
 import {
@@ -338,8 +339,12 @@ export class Client {
         encodeLeaseGetFrame(key, leaseMs(lease)),
       );
       switch (r.status) {
-        case Status.Ok:
-          return { kind: "hit", value: decodeValue<T>(r.body) };
+        case Status.Ok: {
+          const plain = this.plain(key, r.body);
+          return plain === null
+            ? { kind: "miss" }
+            : { kind: "hit", value: decodeValue<T>(plain) };
+        }
         case Status.Lease:
           return { kind: "won", token: decodeLeaseToken(r.body) };
         case Status.Retry:
@@ -349,7 +354,7 @@ export class Client {
       }
     }
     const r = await this.transport.request(encodeGetFrame(key));
-    return r.status === Status.NotFound ? null : decodeValue<T>(r.body);
+    return r.status === Status.NotFound ? null : this.value<T>(key, r.body);
   }
 
   /**
@@ -397,7 +402,7 @@ export class Client {
     const lease = opts?.lease;
     if (lease === undefined) {
       await this.transport.request(
-        encodeSetFrame(key, encodeValue(value), t, early),
+        encodeSetFrame(key, this.encode(value), t, early),
       );
       return;
     }
@@ -405,7 +410,7 @@ export class Client {
       throw new TypeError(`lease must be a bigint token, got ${typeof lease}`);
     }
     const r = await this.transport.request(
-      encodeLeaseSetFrame(key, encodeValue(value), lease, t, early),
+      encodeLeaseSetFrame(key, this.encode(value), lease, t, early),
     );
     return r.status === Status.Ok;
   }
@@ -431,7 +436,7 @@ export class Client {
     const t = ttlMs(opts?.ttl);
     const early = earlyMs(opts?.early, t);
     const r = await this.transport.request(
-      encodeAddFrame(key, encodeValue(value), t, early),
+      encodeAddFrame(key, this.encode(value), t, early),
     );
     return r.status === Status.Ok;
   }
@@ -480,7 +485,7 @@ export class Client {
    */
   async getdel<T = Value>(key: Bin): Promise<T | null> {
     const r = await this.transport.request(encodeGetDelFrame(key));
-    return r.status === Status.NotFound ? null : decodeValue<T>(r.body);
+    return r.status === Status.NotFound ? null : this.value<T>(key, r.body);
   }
 
   /**
@@ -493,7 +498,7 @@ export class Client {
   async batch<const O extends readonly BatchOp[]>(
     ops: O,
   ): Promise<BatchResults<O>> {
-    const frame = encodeBatchFrame(ops as readonly BatchItem[]);
+    const frame = encodeBatchFrame(this.compressed(ops));
     // One pass over the response body, with no intermediate reply objects.
     const r = new Reader((await this.transport.request(frame)).body);
     const n = r.u32();
@@ -505,7 +510,7 @@ export class Client {
     const out = new Array<unknown>(n);
     for (let i = 0; i < n; i++) {
       // biome-ignore lint/style/noNonNullAssertion: i < n === ops.length
-      out[i] = result(ops[i]!, r.u8(), r.blob(), i);
+      out[i] = this.result(ops[i]!, r.u8(), r.blob(), i);
     }
     r.finish();
     return out as BatchResults<O>;
@@ -525,30 +530,73 @@ export class Client {
   close(): void {
     this.transport.close();
   }
-}
 
-/** One batch reply as its op's result. */
-function result(
-  o: BatchOp,
-  status: number,
-  body: Uint8Array,
-  i: number,
-): unknown {
-  if (!isAnswer(status) || (o.op === Op.Set && status !== Status.Ok)) {
-    throw new StatusError(status as Status, `item ${i}: ${utf8.decode(body)}`);
+  /** `value` as it is stored: compressed if longer than the threshold. */
+  private encode(value: unknown): Uint8Array {
+    const encoded = encodeValue(value);
+    const c = this.transport.compression;
+    return c !== undefined && encoded.length > c.threshold
+      ? c.compress(encoded)
+      : encoded;
   }
-  switch (o.op) {
-    case Op.Get:
-    case Op.GetDel:
-      return status === Status.NotFound ? null : decodeValue(body);
-    case Op.Set:
-      return undefined;
-    case Op.Add:
-    case Op.Del:
-    case Op.Expire:
-    case Op.Persist:
-      return status === Status.Ok;
-    case Op.Ttl:
-      return status === Status.NotFound ? null : ttlLeft(body);
+
+  /** `ops` with the values longer than the threshold compressed: only now,
+   * since `op.set` encodes without knowing the client. */
+  private compressed(ops: readonly BatchOp[]): readonly BatchItem[] {
+    const c = this.transport.compression;
+    if (c === undefined || c.threshold === Number.POSITIVE_INFINITY) return ops;
+    return ops.map((o) =>
+      (o.op === Op.Set || o.op === Op.Add) && o.value.length > c.threshold
+        ? { ...o, value: c.compress(o.value) }
+        : o,
+    );
+  }
+
+  /** The MessagePack of a stored value, or `null`, logged, for a compressed
+   * one the transport cannot decompress. */
+  private plain(key: Bin, stored: Uint8Array): Uint8Array | null {
+    if (stored[0] !== LZ4_MARK) return stored;
+    const c = this.transport.compression;
+    if (c !== undefined) return c.decompress(stored);
+    const name = typeof key === "string" ? key : utf8.decode(key);
+    console.error(
+      `oxicache: the value of ${JSON.stringify(name)} is LZ4-compressed and is treated as a miss: it was stored by a client with a compression threshold, and only TCP clients can decompress. Read it over TCP, or store it without compression.`,
+    );
+    return null;
+  }
+
+  /** A stored value decoded, or `null` if it cannot be decompressed here. */
+  private value<T>(key: Bin, stored: Uint8Array): T | null {
+    const plain = this.plain(key, stored);
+    return plain === null ? null : decodeValue<T>(plain);
+  }
+
+  /** One batch reply as its op's result. */
+  private result(
+    o: BatchOp,
+    status: number,
+    body: Uint8Array,
+    i: number,
+  ): unknown {
+    if (!isAnswer(status) || (o.op === Op.Set && status !== Status.Ok)) {
+      throw new StatusError(
+        status as Status,
+        `item ${i}: ${utf8.decode(body)}`,
+      );
+    }
+    switch (o.op) {
+      case Op.Get:
+      case Op.GetDel:
+        return status === Status.NotFound ? null : this.value(o.key, body);
+      case Op.Set:
+        return undefined;
+      case Op.Add:
+      case Op.Del:
+      case Op.Expire:
+      case Op.Persist:
+        return status === Status.Ok;
+      case Op.Ttl:
+        return status === Status.NotFound ? null : ttlLeft(body);
+    }
   }
 }

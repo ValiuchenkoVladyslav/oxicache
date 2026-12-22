@@ -437,7 +437,12 @@ first, of tab-separated columns, after two lines starting with `#`.
 This is a convention between clients, not protocol; both shipped clients follow it, which lets
 a Rust client read a value a TypeScript client wrote:
 
-- values are **plain MessagePack**, no custom framing around them;
+- values are **plain MessagePack**, no custom framing around them, unless compressed;
+- a value starting with `0xc1`, the one byte MessagePack never uses, is LZ4-compressed:
+  `u8 0xc1, u32 len, LZ4 block`, `len` being the length of the MessagePack the block holds, at most
+  64 MiB. The first byte alone says so, and a client writes such values only if it is given a
+  threshold, but reads them always. The TypeScript client over HTTP cannot decompress: it logs an
+  error and takes the value for a miss;
 - Rust encodes with `rmp-serde` in named mode (`write_named`), so structs are maps keyed by
   field name rather than positional arrays. A `Vec<u8>` is a MessagePack array; wrap it in
   `serde_bytes` for a `bin`;

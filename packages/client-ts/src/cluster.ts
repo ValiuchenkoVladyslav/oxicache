@@ -15,7 +15,12 @@ import {
   Watcher,
 } from "./discovery.js";
 import { parseServer, Ring, type Server } from "./ring.js";
-import { ClosedError, StatusError, type Transport } from "./transport.js";
+import {
+  ClosedError,
+  type Compression,
+  StatusError,
+  type Transport,
+} from "./transport.js";
 import {
   type Bin,
   DecodeError,
@@ -357,14 +362,23 @@ export class ClusterTransport implements Transport {
   private readonly offRing = new Set<Member>();
   private watcher: Watcher | null = null;
   private dead: ClosedError | null = null;
+  private readonly openServer: OpenServer;
+  /** That of the first server's transport to open with one: `open` gives
+   * every server the same kind. */
+  compression: Compression | undefined;
 
   /** Built by {@link cluster}, which is what opens it. */
   private constructor(
     servers: readonly Server[],
-    private readonly openServer: OpenServer,
+    open: OpenServer,
     private readonly failover: Failover | null,
   ) {
-    this.members = servers.map((s) => new Member(s, openServer));
+    this.openServer = async (host, port) => {
+      const transport = await open(host, port);
+      this.compression ??= transport.compression;
+      return transport;
+    };
+    this.members = servers.map((s) => new Member(s, this.openServer));
     this.ring = new Ring(servers.map((s) => s.name));
   }
 

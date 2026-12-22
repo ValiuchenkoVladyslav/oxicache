@@ -15,6 +15,7 @@ tokio-rustls.workspace = true
 rustls-pki-types.workspace = true
 serde.workspace = true
 rmp-serde = "1"
+lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 murmur3 = "0.6"
 tracing = { version = "0.1", optional = true, default-features = false, features = ["std"] }
 hickory-resolver = { version = "0.26", optional = true, default-features = false, features = ["system-config", "tokio"] }

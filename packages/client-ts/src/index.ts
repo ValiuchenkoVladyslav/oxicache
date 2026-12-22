@@ -35,6 +35,7 @@ export type { Discovery } from "./discovery.js";
 export { canonicalName } from "./ring.js";
 export {
   ClosedError,
+  type Compression,
   isAnswer,
   StatusError,
   type Transport,
