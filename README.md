@@ -485,6 +485,10 @@ The pre-commit hook (`.husky/pre-commit`), and CI with it, runs `cargo fmt --che
 features, then the client without them), then the TypeScript type check, `bun build`,
 `biome check` and `bun test`.
 
+Beside that, CI replays `bench/hitratio`'s twelve workloads against the engine, with fixed traces
+and hash seeds, and fails if any hits less than `bench/hitratio/expected.txt` says
+([how](bench/hitratio/README.md#the-check-ci-runs)).
+
 CI also checks that the bench harnesses and fuzz targets, which are workspaces of their own,
 still compile, that the crates build on the Rust version they declare (`rust-version` in
 `Cargo.toml`), `cargo deny check`, and that the container image builds, serves and stops cleanly.

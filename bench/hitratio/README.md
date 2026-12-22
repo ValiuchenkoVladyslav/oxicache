@@ -60,6 +60,29 @@ oxicache's policy is CAR with its ghosts kept in the index's free slots; how it 
 and what it scores at other sizes and shard counts, is in `docs/performance.md`, rounds 23
 to 25. On `turn` the exact LRU is ahead of it at this size.
 
+## The check CI runs
+
+`hitratio check` replays all twelve workloads against the in-process engine at both sizes of the
+table above (4M requests each, the mean of three hash seeds) and fails if one hits less than
+`expected.txt` says, by more than the row allows. It needs no memcached and takes half a minute
+on four cores:
+
+```sh
+cd bench/hitratio
+cargo run --release -- check          # compare
+cargo run --release -- check update   # write what was measured to expected.txt
+```
+
+The engine's key hashes are seeded at random in production. Here they follow from `HASH_SEED`
+(1 unless set), so a `lib` run repeats exactly, to the hit. What a row may lose is about what
+another seed moves it by: 0.10 points for most. For scale, charging 8 more bytes per 200-byte
+entry fails 7 of the 24 rows, and an engine that forgets its ghosts 21.
+
+A change that raises hit ratios should be committed with the updated file, so that they stay
+there; one that lowers them on purpose too, with the reason in its commit message. The check
+sees the eviction policy and what an entry is charged. It does not see what the server's
+background thread takes off the budget, which follows the process's memory and does not repeat.
+
 ## Production traces (Twitter)
 
 The traces above are synthetic. `twitter.sh` replays Twitter's production cache traces
