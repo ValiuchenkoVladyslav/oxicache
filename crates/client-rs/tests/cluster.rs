@@ -1114,3 +1114,22 @@ async fn ttl_ops_go_to_the_key_owner() {
         );
     }
 }
+
+/// INCR and DECR go to the key's owner, alone and in a batch.
+#[tokio::test]
+async fn incr_and_decr_go_to_the_key_owner() {
+    let (_servers, addrs) = servers(3);
+    let c = cluster(&addrs, Duration::from_secs(30)).await;
+    let keys: Vec<String> = (0..60).map(|i| format!("n:{i}")).collect();
+    let mut b = Batch::new();
+    let slots: Vec<_> = keys.iter().map(|k| b.incr(k, 1)).collect();
+    let out = c.batch(b).await.unwrap();
+    assert!(slots.iter().all(|s| out.get(*s).unwrap() == 1));
+    for k in &keys {
+        assert_eq!(c.incr(k, 1).await.unwrap(), 2, "{k}");
+        let owner = direct(c.owner(k)).await;
+        assert_eq!(owner.get::<i64>(k).await.unwrap(), Some(2), "{k}");
+        assert_eq!(c.decr(k, 1).await.unwrap(), 1, "{k}");
+        assert_eq!(owner.get::<i64>(k).await.unwrap(), Some(1), "{k}");
+    }
+}

@@ -268,6 +268,55 @@ describe("tcp transport e2e", () => {
     c.close();
   });
 
+  test("incr and decr count, on what a set stored too, and in a batch", async () => {
+    const c = await connect(server);
+    expect(await c.incr("count:n")).toBe(1);
+    expect(await c.incr("count:n", 2 ** 40)).toBe(2 ** 40 + 1);
+    expect(await c.decr("count:n", 2 ** 40 + 300)).toBe(-299);
+    expect(await c.incr("count:n", -1)).toBe(-300);
+    expect(await c.get<number>("count:n")).toBe(-300);
+    await Promise.all(
+      [0, 127, 65_535, 2 ** 32 - 1, 2 ** 52, -33, -(2 ** 40)].map(async (n) => {
+        const key = `count:${n}`;
+        await c.set(key, n);
+        expect(await c.incr(key)).toBe(n + 1);
+        expect(await c.decr(key, 2)).toBe(n - 1);
+        expect(await c.get<number>(key)).toBe(n - 1);
+      }),
+    );
+    // Past what a number holds: answered to the nearest, kept exactly.
+    await c.set("count:n", Number.MAX_SAFE_INTEGER);
+    expect(await c.incr("count:n", 2)).toBe(2 ** 53);
+    expect(await c.get<unknown>("count:n")).toBe(2n ** 53n + 1n);
+
+    // The TTL is for a counter it makes, once.
+    expect(await c.incr("count:ttl", 1, { ttl: 60_000 })).toBe(1);
+    expect(await c.decr("count:ttl", 1, { ttl: 1 })).toBe(0);
+    expect(await c.ttl("count:ttl")).toBeGreaterThan(50_000);
+
+    await Promise.all(
+      ["5", 1.5, 5n, null].map(async (value) => {
+        const key = `count:not:${typeof value}`;
+        await c.set(key, value);
+        await expect(c.incr(key)).rejects.toThrow(StatusError);
+        expect(await c.get<unknown>(key)).toBe(value);
+      }),
+    );
+    expect(
+      await c.batch([
+        op.incr("count:b", 5, { ttl: 60_000 }),
+        op.decr("count:b"),
+        op.get<number>("count:b"),
+      ]),
+    ).toEqual([5, 4, 4]);
+    for (const delta of [0.5, Number.NaN, 2 ** 53]) {
+      expect(() => op.incr("count:n", delta)).toThrow(RangeError);
+      expect(() => op.decr("count:n", delta)).toThrow(RangeError);
+    }
+    await expect(c.incr("count:n", 0.5)).rejects.toThrow(RangeError);
+    c.close();
+  });
+
   test("single key in, single value out", async () => {
     const c = await connect(server);
     expect(await c.get("a")).toBeNull();

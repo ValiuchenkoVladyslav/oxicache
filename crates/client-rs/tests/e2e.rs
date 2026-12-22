@@ -1210,3 +1210,60 @@ async fn expire_persist_and_ttl() {
     assert_eq!(out.get(never).unwrap(), Some(Expiry::Never));
     assert_eq!(out.get(missing).unwrap(), None);
 }
+
+/// INCR and DECR count from nothing, on what a set stored, and in a batch; a get
+/// reads the counter as any integer.
+#[tokio::test]
+async fn incr_and_decr() {
+    let (_server, client) = start().await;
+    let hour = Duration::from_secs(3600);
+    assert_eq!(client.incr("n", 1).await.unwrap(), 1);
+    assert_eq!(client.decr("n", 300).await.unwrap(), -299);
+    assert_eq!(client.get::<i64>("n").await.unwrap(), Some(-299));
+    assert_eq!(client.ttl("n").await.unwrap(), Some(Expiry::Never));
+    for (stored, sum) in [
+        (0i64, 1),
+        (127, 128),
+        (u32::MAX.into(), 1 << 32),
+        (-129, -128),
+    ] {
+        client.set("n", stored).await.unwrap();
+        assert_eq!(client.incr("n", 1).await.unwrap(), sum);
+        assert_eq!(client.get::<i64>("n").await.unwrap(), Some(sum));
+    }
+    // Only a counter it makes gets the TTL.
+    assert_eq!(client.incr("n", 0).ex(hour).await.unwrap(), -128);
+    assert_eq!(client.ttl("n").await.unwrap(), Some(Expiry::Never));
+    assert_eq!(client.incr("w", 1).ex(hour).await.unwrap(), 1);
+    assert!(matches!(
+        client.ttl("w").await.unwrap(),
+        Some(Expiry::In(_))
+    ));
+
+    client.set("s", "5").await.unwrap();
+    client.set("max", i64::MAX).await.unwrap();
+    for key in ["s", "max"] {
+        match client.incr(key, 1).await {
+            Err(Error::Status { status, .. }) => assert_eq!(status, Status::BadRequest),
+            other => panic!("{key}: {other:?}"),
+        }
+    }
+    assert_eq!(client.get::<String>("s").await.unwrap().unwrap(), "5");
+
+    let mut b = Batch::new();
+    let first = b.incr_ex("b", 2, hour);
+    let refused = b.incr("s", 1);
+    let second = b.incr("b", 2);
+    let left = b.ttl("b");
+    let down = b.decr("b", 5);
+    let made = b.decr_ex("d", 1, hour);
+    let its = b.ttl("d");
+    let out = client.batch(b).await.unwrap();
+    assert_eq!(out.get(down).unwrap(), -1);
+    assert_eq!(out.get(made).unwrap(), -1);
+    assert!(matches!(out.get(its).unwrap(), Some(Expiry::In(_))));
+    assert_eq!(out.get(first).unwrap(), 2);
+    assert!(out.get(refused).is_err());
+    assert_eq!(out.get(second).unwrap(), 4);
+    assert!(matches!(out.get(left).unwrap(), Some(Expiry::In(_))));
+}

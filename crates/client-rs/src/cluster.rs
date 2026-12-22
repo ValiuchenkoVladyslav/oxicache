@@ -20,7 +20,7 @@ use tokio::sync::Notify;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-use crate::cmd::{Bucket, Decode, Pending, TakeTokens};
+use crate::cmd::{Bucket, Decode, Incr, Pending, TakeTokens};
 use crate::dns::{Answer, Dns, Members};
 use crate::ring::Ring;
 use crate::{
@@ -862,6 +862,37 @@ impl Cluster {
     /// When `key` expires: `None` if it is not cached.
     pub async fn ttl(&self, key: impl AsRef<[u8]>) -> Result<Option<Expiry>> {
         self.on_key(Op::Ttl, key.as_ref()).await
+    }
+
+    /// Add `delta` to the integer under `key`:
+    /// awaited, the sum. A missing key counts as 0; [`Incr::ex`] gives the
+    /// counter made for it a TTL. One step on the server, so no increment is
+    /// lost to another's.
+    ///
+    /// A counter is an ordinary value: [`get`](Self::get) reads it, and a
+    /// [`set`](Self::set) of an integer starts it. Any other value, and a sum
+    /// past `i64`, is refused with [`Error::Status`] and left as it was. A
+    /// counter can be evicted as any key can, and then starts from 0. Not
+    /// re-issued if the connection is lost after it was sent, as it may have
+    /// been added.
+    ///
+    /// ```ignore
+    /// let views = c.incr("views:7", 1).await?;
+    /// let today = c.incr("logins:7", 1).ex(Duration::from_secs(86_400)).await?;
+    /// ```
+    pub fn incr(&self, key: impl AsRef<[u8]>, delta: i64) -> Incr<'_> {
+        Incr::new(self, Op::Incr, key.as_ref(), delta)
+    }
+
+    /// Subtract `delta` from the integer under `key`: awaited, the
+    /// difference. [`incr`](Self::incr) downwards, in all else the same; it
+    /// goes below 0.
+    ///
+    /// ```ignore
+    /// let left = c.decr("seats:7", 1).await?;
+    /// ```
+    pub fn decr(&self, key: impl AsRef<[u8]>, delta: i64) -> Incr<'_> {
+        Incr::new(self, Op::Decr, key.as_ref(), delta)
     }
 
     /// Take a token from every one of `buckets` (up to 16), or from none if

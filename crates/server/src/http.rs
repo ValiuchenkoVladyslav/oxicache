@@ -15,6 +15,8 @@
 //! POST /ttl    body: key                 -> 200, body: u64 ttl_ms (0: none) | 404, empty
 //! POST /take   body: u32 count, count × (u32 capacity, u64 refill_us, u32 klen, key)
 //!              -> 200, body: u64 retry_us, u32 refused_by, count × u32 remaining
+//! POST /incr   body: i64 delta, u64 ttl_ms, key -> 200, body: i64 sum
+//! POST /decr   body: i64 delta, u64 ttl_ms, key -> 200, body: i64 difference
 //! POST /leaseget body: u32 lease_ms, key  -> 200, body: value | 202, body: u64 token
 //!                                            | 409, body: u32 wait_ms | 404, empty
 //! POST /leaseset body: u64 token, u64 ttl_ms, u32 early_ms, u32 klen, key, value
@@ -87,6 +89,8 @@ impl h1::App for Api {
             "/persist" => Some(Op::Persist),
             "/ttl" => Some(Op::Ttl),
             "/take" => Some(Op::Take),
+            "/incr" => Some(Op::Incr),
+            "/decr" => Some(Op::Decr),
             "/batch" => Some(Op::Batch),
             "/ping" => Some(Op::Ping),
             p => return Verdict::Respond(Response::new(404, format!("unknown path {p}"), true)),
@@ -375,6 +379,18 @@ mod tests {
             assert_eq!((r.retry_us == 0, r.remaining), (allowed, vec![0]));
         }
         assert_eq!(call(&mut c, "POST", "/take", &AUTH, &[0; 3]).await.0, 400);
+    }
+
+    #[tokio::test]
+    async fn incr_and_decr_paths() {
+        let s = server();
+        let mut c = connect(&s).await;
+        for (path, n) in [("/incr", 3), ("/incr", 6), ("/decr", 3), ("/decr", 0)] {
+            let body = wire::encode_incr(b"n", 3, 0);
+            let (st, body) = call(&mut c, "POST", path, &AUTH, &body).await;
+            assert_eq!((st, wire::incr_value(&body)), (200, Ok(n)));
+        }
+        assert_eq!(call(&mut c, "POST", "/incr", &AUTH, &[0; 3]).await.0, 400);
     }
 
     #[tokio::test]

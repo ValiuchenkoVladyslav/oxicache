@@ -103,6 +103,22 @@ async fn get_set_del() {
     assert_eq!(text(&out).0, "lock: updated\nzz: (nil)\n");
     let out = cli(&["--addr", &addr, "expire", "0", "lock"], &env).await;
     assert!(!out.status.success(), "a TTL of zero is refused");
+    let out = cli(&["--addr", &addr, "incr", "n"], &env).await;
+    assert!(out.status.success(), "{}", text(&out).1);
+    assert_eq!(text(&out).0, "n: 1\n");
+    let args = [
+        "--addr", &addr, "incr", "--by", "-3", "--ttl", "1h", "n", "m",
+    ];
+    let out = cli(&args, &env).await;
+    assert!(out.status.success(), "{}", text(&out).1);
+    assert_eq!(text(&out).0, "n: -2\nm: -3\n");
+    let out = cli(&["--addr", &addr, "decr", "n"], &env).await;
+    assert_eq!(text(&out).0, "n: -3\n");
+    let out = cli(&["--addr", &addr, "decr", "--by", "2", "n", "m"], &env).await;
+    assert_eq!(text(&out).0, "n: -5\nm: -5\n");
+    let out = cli(&["--addr", &addr, "incr", "lock"], &env).await;
+    assert!(!out.status.success(), "a string is not added to");
+    assert!(text(&out).1.contains("integer"), "{}", text(&out).1);
 }
 
 #[tokio::test(flavor = "multi_thread")]

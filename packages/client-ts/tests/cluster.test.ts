@@ -21,6 +21,7 @@ import {
 import { http } from "../src/transport/http";
 import { tcp } from "../src/transport/tcp";
 import {
+  decodeIncr,
   encodeRawFrame,
   encodeReplies,
   HEADER_LEN,
@@ -69,6 +70,8 @@ class Fake implements Transport {
   readonly ttls = new Map<string, number>();
   /** SETXF windows by whole body; only their count is checked. */
   readonly windows = new Map<string, number>();
+  /** The counters of INCRs and DECRs, apart from `store`. */
+  readonly counters = new Map<string, number>();
   /** Requests answered, so a test can see which server a call reached. */
   seen = 0;
   /** While set, every request fails with it. */
@@ -112,6 +115,14 @@ class Fake implements Transport {
    * way the protocol says (a TTL as it was written, not counted down).
    */
   private item(op: number, body: Uint8Array): Reply {
+    if (op === Op.Incr || op === Op.Decr) {
+      const key = utf8.decode(body.subarray(16));
+      const delta = decodeIncr(body.subarray(0, 8));
+      const n =
+        (this.counters.get(key) ?? 0) + (op === Op.Incr ? delta : -delta);
+      this.counters.set(key, n);
+      return { status: Status.Ok, body: u64Body(n) };
+    }
     if (op === Op.Expire || op === Op.Persist || op === Op.Ttl) {
       const at = op === Op.Expire ? 8 : 0;
       const key = utf8.decode(body.subarray(at));
@@ -334,6 +345,21 @@ describe("routing", () => {
     expect(ttls()).toEqual(keys.map(() => 5));
     expect(await c.expire("missing", 5)).toBe(false);
     expect(await c.ttl("missing")).toBeNull();
+  });
+
+  test("incr and decr go to their key's server, alone and in a batch", async () => {
+    const { servers, nodes, c } = await open();
+    const keys = Array.from({ length: 30 }, (_, i) => `n:${i}`);
+    expect(await c.batch(keys.map((k) => op.incr(k, 5)))).toEqual(
+      keys.map(() => 5),
+    );
+    expect(await Promise.all(keys.map((k) => c.decr(k)))).toEqual(
+      keys.map(() => 4),
+    );
+    for (const key of keys) {
+      const i = nodes.findIndex((n) => n.name === c.nodeFor(key));
+      expect(must(servers[i]).counters.get(key)).toBe(4);
+    }
   });
 });
 

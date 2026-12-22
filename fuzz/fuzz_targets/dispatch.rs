@@ -15,7 +15,7 @@ use oxicache_server::tcp::dispatch;
 use oxicache_wire::io::{FrameWriter, split_frame};
 use oxicache_wire::{
     HEADER_LEN, Op, Status, any_set_body, frames, lease_get_body, lease_set_body, lease_token,
-    expire_body, retry_ms, set_xf_body, take_body, take_reply, ttl_ms,
+    expire_body, incr_body, incr_value, retry_ms, set_xf_body, take_body, take_reply, ttl_ms,
 };
 
 /// What a key may read as: a known value, known absent, or either of
@@ -162,6 +162,29 @@ fuzz_target!(|data: &[u8]| {
                 },
                 Err(_) => assert_eq!(status, Status::BadRequest),
             },
+            Some(Op::Incr | Op::Decr) => match incr_body(body) {
+                Ok((delta, _, k)) => {
+                    let known = model.get(k).cloned().unwrap_or(Known::Absent);
+                    match (status, known) {
+                        (Status::Ok, known) => {
+                            let n = incr_value(reply).expect("an INCR answer is an i64");
+                            if matches!(known, Known::Absent) {
+                                let want = if op == Op::Incr as u8 { delta } else { -delta };
+                                assert_eq!(n, want);
+                            }
+                            model.insert(k.to_vec(), Known::Unknown);
+                        }
+                        // Refused: unchanged.
+                        // (nothing less the least i64 is past the greatest).
+                        (Status::BadRequest, Known::Absent) if delta != i64::MIN => {
+                            panic!("INCR refused a key known absent")
+                        }
+                        (Status::BadRequest | Status::TooLarge, _) => {}
+                        (s, _) => panic!("INCR answered {s:?}"),
+                    }
+                }
+                Err(_) => assert_eq!(status, Status::BadRequest),
+            },
             Some(Op::Batch) => match frames(body) {
                 Ok(items) => {
                     assert_eq!(status, Status::Ok);
@@ -173,6 +196,7 @@ fuzz_target!(|data: &[u8]| {
                                 any_set_body(iop, ibody).ok().map(|(k, ..)| k)
                             }
                             Some(Op::Del | Op::GetDel) => Some(ibody),
+                            Some(Op::Incr | Op::Decr) => incr_body(ibody).ok().map(|(.., k)| k),
                             Some(Op::LeaseSet) => lease_set_body(ibody).ok().map(|l| l.key),
                             Some(Op::Add) => set_xf_body(ibody).ok().map(|(_, _, k, _)| k),
                             _ => None,

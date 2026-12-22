@@ -22,6 +22,8 @@
 //! let cached = c.expire("session:9", Duration::from_secs(3600)).await?; // bool
 //! c.persist("session:9").await?;
 //! let left = c.ttl("session:9").await?;               // Option<Expiry>
+//! let views = c.incr("views:7", 1).await?;            // i64, the sum
+//! let seats = c.decr("seats:7", 1).await?;            // i64, the difference
 //!
 //! // Any number of gets, sets and dels in one round trip, answered in order.
 //! let mut b = Batch::new();
@@ -40,7 +42,7 @@
 //! A [`Batch`] hands out a typed [`Slot`] per item; the [`Outcome`] answers
 //! each slot as the standalone call would (`Option<V>` for a get, `()` for
 //! a set, `bool` for a del, an add, an expire or a persist, `Option<V>` for
-//! a getdel, `Option<Expiry>` for a ttl) or with that item's
+//! a getdel, `Option<Expiry>` for a ttl, `i64` for an incr or a decr) or with that item's
 //! own error, so one refused
 //! item does not hide the others.
 //!
@@ -55,7 +57,7 @@
 //! A lost connection (server idle timeout or restart, or the network) is
 //! reconnected lazily by the next call, which re-authenticates and re-issues
 //! the in-flight calls once: every call not yet written, and the reads (get,
-//! ttl, ping) that were. A set, add, del, getdel, expire, persist, lease get or
+//! ttl, ping) that were. A set, add, del, getdel, expire, persist, incr, decr, lease get or
 //! set, or batch that may have
 //! reached the server fails with [`Error::Closed`] instead, since repeating it could change its
 //! answer (a del that removed the key would report it absent) or undo a
@@ -105,7 +107,7 @@ mod lz4;
 mod ring;
 
 pub use cluster::{Builder, Cluster, Failover, Servers};
-pub use cmd::{Bucket, Get, Set, TakeTokens, Tokens};
+pub use cmd::{Bucket, Get, Incr, Set, TakeTokens, Tokens};
 pub use dns::Dns;
 pub use oxicache_wire::{DecodeError, Status};
 pub use rustls;
@@ -1133,6 +1135,34 @@ impl Batch {
         self.enc.ttl(key.as_ref());
         self.slot()
     }
+
+    /// Add `delta` to the integer under `key`, as [`Cluster::incr`] does: the
+    /// slot answers the sum.
+    pub fn incr(&mut self, key: impl AsRef<[u8]>, delta: i64) -> Slot<i64> {
+        self.enc.incr(key.as_ref(), delta, 0);
+        self.slot()
+    }
+
+    /// [`incr`](Self::incr) with a TTL for a counter it makes, as
+    /// [`Incr::ex`] gives one.
+    pub fn incr_ex(&mut self, key: impl AsRef<[u8]>, delta: i64, ttl: Duration) -> Slot<i64> {
+        self.enc.incr(key.as_ref(), delta, ttl_ms(ttl));
+        self.slot()
+    }
+
+    /// Subtract `delta` from the integer under `key`, as [`Cluster::decr`]
+    /// does: the slot answers the difference.
+    pub fn decr(&mut self, key: impl AsRef<[u8]>, delta: i64) -> Slot<i64> {
+        self.enc.decr(key.as_ref(), delta, 0);
+        self.slot()
+    }
+
+    /// [`decr`](Self::decr) with a TTL for a counter it makes, as
+    /// [`Incr::ex`] gives one.
+    pub fn decr_ex(&mut self, key: impl AsRef<[u8]>, delta: i64, ttl: Duration) -> Slot<i64> {
+        self.enc.decr(key.as_ref(), delta, ttl_ms(ttl));
+        self.slot()
+    }
 }
 
 /// When a cached key expires, as [`Cluster::ttl`] answers.
@@ -1309,7 +1339,8 @@ mod sealed {
 
 /// What a [`Slot`] answers with: `Option<V>` for a get or a getdel, `()`
 /// for a set, `bool` for a del, an add, an expire or a persist,
-/// `Option<Expiry>` for a ttl. Implemented here for exactly those.
+/// `Option<Expiry>` for a ttl, `i64` for an incr or a decr. Implemented here for
+/// exactly those.
 pub trait Reply: sealed::Sealed + Sized {
     #[doc(hidden)]
     fn reply(status: Status, body: Bytes) -> Result<Self>;
@@ -1343,6 +1374,16 @@ impl Reply for Option<Expiry> {
                 ms => Expiry::In(Duration::from_millis(ms)),
             })),
             Status::NotFound => Ok(None),
+            other => Err(refused(other, body)),
+        }
+    }
+}
+
+impl sealed::Sealed for i64 {}
+impl Reply for i64 {
+    fn reply(status: Status, body: Bytes) -> Result<Self> {
+        match status {
+            Status::Ok => Ok(wire::incr_value(&body)?),
             other => Err(refused(other, body)),
         }
     }

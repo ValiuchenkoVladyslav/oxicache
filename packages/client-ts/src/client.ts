@@ -1,6 +1,6 @@
 /**
  * The typed API over a cluster: one key per call, or a
- * {@link Client.batch} of any number of GET/SET/ADD/DEL/GETDEL/EXPIRE/PERSIST/TTL
+ * {@link Client.batch} of any number of GET/SET/ADD/DEL/GETDEL/EXPIRE/PERSIST/TTL/INCR/DECR
  * requests answered in
  * one exchange. Values are MessagePack ({@link encodeValue}); keys are
  * strings (UTF-8) or bytes.
@@ -17,7 +17,9 @@ import {
 import {
   type BatchItem,
   type Bin,
+  checkDelta,
   DecodeError,
+  decodeIncr,
   decodeLeaseToken,
   decodeRetryMs,
   decodeTake,
@@ -29,6 +31,7 @@ import {
   encodeExpireFrame,
   encodeGetDelFrame,
   encodeGetFrame,
+  encodeIncrFrame,
   encodeLeaseGetFrame,
   encodeLeaseSetFrame,
   encodePersistFrame,
@@ -159,6 +162,15 @@ export interface GetOptions {
   readonly lease?: number | undefined;
 }
 
+/** Options for {@link Client.incr} and {@link Client.decr}. */
+export interface IncrOptions {
+  /**
+   * Milliseconds to live for the counter made if the key is missing. One that
+   * is there keeps the TTL it has, or its lack of one.
+   */
+  readonly ttl?: number | undefined;
+}
+
 /** A GET in a batch, as the transport sees it. */
 export interface AnyGetOp {
   readonly op: Op.Get;
@@ -222,6 +234,15 @@ export interface TtlOp {
   readonly key: Bin;
 }
 
+/** An INCR or a DECR in a batch. */
+export interface IncrOp {
+  readonly op: Op.Incr | Op.Decr;
+  readonly key: Bin;
+  readonly delta: number;
+  /** Whole milliseconds to live as sent, 0 for never. */
+  readonly ttl: number;
+}
+
 /** A GETDEL in a batch, as the transport sees it. */
 export interface AnyGetDelOp {
   readonly op: Op.GetDel;
@@ -239,13 +260,21 @@ export interface GetDelOp<T = Value> extends AnyGetDelOp {
  * does not steer `op.get`'s inference away from its default.
  */
 export type BatchOp =
-  AnyGetOp | SetOp | AddOp | DelOp | AnyGetDelOp | ExpireOp | PersistOp | TtlOp;
+  | AnyGetOp
+  | SetOp
+  | AddOp
+  | DelOp
+  | AnyGetDelOp
+  | ExpireOp
+  | PersistOp
+  | TtlOp
+  | IncrOp;
 
 /**
  * What one batch op resolves to: get → value or null, set → undefined,
  * add → whether it stored, del, expire and persist → whether the key
  * existed, getdel → the removed value or null, ttl → milliseconds left,
- * `Infinity` for no expiry, or null.
+ * `Infinity` for no expiry, or null, incr and decr → the new number.
  */
 export type BatchResult<O> =
   O extends GetOp<infer T>
@@ -262,7 +291,9 @@ export type BatchResult<O> =
               ? boolean
               : O extends TtlOp
                 ? number | null
-                : never;
+                : O extends IncrOp
+                  ? number
+                  : never;
 
 /** The results of a batch, positionally typed after its ops. */
 export type BatchResults<O extends readonly BatchOp[]> = {
@@ -325,6 +356,24 @@ export const op = {
   },
   ttl(key: Bin): TtlOp {
     return { op: Op.Ttl, key };
+  },
+  /** `delta` and `ttl` as in {@link Client.incr}. */
+  incr(key: Bin, delta = 1, opts?: IncrOptions): IncrOp {
+    return {
+      op: Op.Incr,
+      key,
+      delta: checkDelta(delta),
+      ttl: ttlMs(opts?.ttl),
+    };
+  },
+  /** `delta` and `ttl` as in {@link Client.decr}. */
+  decr(key: Bin, delta = 1, opts?: IncrOptions): IncrOp {
+    return {
+      op: Op.Decr,
+      key,
+      delta: checkDelta(delta),
+      ttl: ttlMs(opts?.ttl),
+    };
   },
 } as const;
 
@@ -519,6 +568,40 @@ export class Client {
   }
 
   /**
+   * Add `delta` to the integer under `key`, and answer the sum. A missing key
+   * counts as 0, and `ttl` is for the counter made for it: it counts for that
+   * long from its first increment and then starts over. One step on the
+   * server, so no increment is lost to another's.
+   *
+   * A counter is an ordinary value: `get` reads it, and a `set` of an integer
+   * starts it. Anything else (a fraction, a string, a `bigint` that a number
+   * could hold) and a sum past 64 bits reject with a `StatusError` and are
+   * left as they were. A sum past `Number.MAX_SAFE_INTEGER` is answered to the
+   * nearest number and kept exactly; `get` reads it as a `bigint`. A counter
+   * can be evicted as any key can, and then starts from 0. Not re-sent if the
+   * connection is lost after it was written, as it may have been added.
+   *
+   * A `delta` that is not a safe integer throws a `RangeError`.
+   */
+  async incr(key: Bin, delta = 1, opts?: IncrOptions): Promise<number> {
+    const r = await this.transport.request(
+      encodeIncrFrame(Op.Incr, key, delta, ttlMs(opts?.ttl)),
+    );
+    return decodeIncr(r.body);
+  }
+
+  /**
+   * Subtract `delta` from the integer under `key`, and answer the difference:
+   * {@link Client.incr} downwards, in all else the same. It goes below 0.
+   */
+  async decr(key: Bin, delta = 1, opts?: IncrOptions): Promise<number> {
+    const r = await this.transport.request(
+      encodeIncrFrame(Op.Decr, key, delta, ttlMs(opts?.ttl)),
+    );
+    return decodeIncr(r.body);
+  }
+
+  /**
    * Remove `key` and return the value it held, or `null` if there was none.
    * The read and the removal are one step on the server, so of several
    * callers racing for a key exactly one gets its value. `T` is not checked
@@ -703,6 +786,9 @@ export class Client {
         return status === Status.Ok;
       case Op.Ttl:
         return status === Status.NotFound ? null : ttlLeft(body);
+      case Op.Incr:
+      case Op.Decr:
+        return decodeIncr(body);
     }
   }
 }
