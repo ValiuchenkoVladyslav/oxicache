@@ -304,6 +304,26 @@ describe("http token auth", () => {
   });
 });
 
+describe("the global fetch", () => {
+  test("is called without a `this`, which Workers and browsers refuse", async () => {
+    const real = globalThis.fetch;
+    const receivers: unknown[] = [];
+    globalThis.fetch = Object.assign(
+      function (this: unknown) {
+        receivers.push(this);
+        return Promise.resolve(new Response(null, { status: 200 }));
+      },
+      { preconnect: real.preconnect },
+    );
+    try {
+      await http({ host: "cache", port: 80, token: "t" }).ping();
+    } finally {
+      globalThis.fetch = real;
+    }
+    expect(receivers).toEqual([globalThis]);
+  });
+});
+
 describe("a token outside ASCII", () => {
   const TOKEN = "sécret-ключ";
   let server: TestServer;

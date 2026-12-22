@@ -712,7 +712,10 @@ export class FrameReader {
           return {
             // biome-ignore lint/style/noNonNullAssertion: avail >= HEADER_LEN
             tag: d[s]!,
-            body: d.slice(s + HEADER_LEN, s + HEADER_LEN + len),
+            // Not `slice`: the chunk is a Buffer, whose `slice` is a view.
+            body: new Uint8Array(
+              d.subarray(s + HEADER_LEN, s + HEADER_LEN + len),
+            ),
           };
         }
       }

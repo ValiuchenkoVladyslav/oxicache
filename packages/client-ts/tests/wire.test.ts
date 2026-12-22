@@ -405,6 +405,17 @@ describe("FrameReader", () => {
     expect([...f.body]).toEqual([42]);
   });
 
+  test("a body is a copy, not a view of the socket's Buffer", () => {
+    const r = new FrameReader();
+    const chunk = Buffer.from([0, ...le32(1), 42]);
+    r.push(chunk);
+    const { body } = must(r.next());
+    expect(Buffer.isBuffer(body)).toBe(false);
+    expect(body.buffer.byteLength).toBe(1);
+    chunk.fill(0);
+    expect([...body]).toEqual([42]);
+  });
+
   test("grows past the initial buffer", () => {
     const r = new FrameReader();
     const big = new Uint8Array(1 << 20).fill(5);

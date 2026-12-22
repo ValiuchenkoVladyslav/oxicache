@@ -120,7 +120,9 @@ class HttpTransport implements Transport {
   constructor(opts: HttpOptions) {
     const addr = joinAddr(opts.host, opts.port);
     this.base = `${opts.tls ? "https" : "http"}://${addr}`;
-    this.fetch = opts.fetch ?? globalThis.fetch;
+    // Called as a plain function: Workers and browsers refuse the global
+    // `fetch` with another `this`, which a call through the field would be.
+    this.fetch = opts.fetch ?? ((url, init) => globalThis.fetch(url, init));
     // No content type: neither side looks at one.
     this.init = {
       method: "POST",
