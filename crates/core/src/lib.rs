@@ -1935,13 +1935,14 @@ mod tests {
         );
         // Released by a delete...
         assert!(c.del(b"lock"));
-        assert_eq!(c.add(b"lock", b"b", 1_000), Ok(true));
+        assert_eq!(c.add(b"lock", b"b", 60_000), Ok(true));
         assert_eq!(c.get(b"lock").unwrap().value(), b"b");
         // ...or by its TTL: an expired entry is absent, whether or not it
-        // has been reclaimed yet.
-        c.advance(999);
+        // has been reclaimed yet. The machine's clock runs too, so the look
+        // before the deadline is well before it.
+        c.advance(50_000);
         assert_eq!(c.add(b"lock", b"c", 0), Ok(false));
-        c.advance(1);
+        c.advance(10_000);
         assert_eq!(c.add(b"lock", b"c", 0), Ok(true));
         assert_eq!(c.get(b"lock").unwrap().value(), b"c");
         assert_eq!(c.len(), 1);
@@ -2358,10 +2359,6 @@ mod tests {
         assert_eq!(lease(&c, b"e", 5_000).ok(), Some(b"new".to_vec()));
     }
 
-    fn ms(n: u64) -> Option<Option<NonZeroU64>> {
-        Some(NonZeroU64::new(n))
-    }
-
     /// EXPIRE sets, replaces and (with 0) takes off a TTL, PERSIST takes it
     /// off, TTL reads it back; none of them finds an absent or expired key.
     #[test]
@@ -2372,21 +2369,34 @@ mod tests {
         assert_eq!(c.ttl(b"k"), None);
         c.set(b"k", b"v").unwrap();
         assert_eq!(c.ttl(b"k"), Some(None));
-        assert!(c.expire(b"k", 100));
-        assert_eq!(c.ttl(b"k"), ms(100));
-        c.advance(40);
-        assert_eq!(c.ttl(b"k"), ms(60));
+        // The machine's clock runs too: the deadline, and the TTL read back,
+        // are to the millisecond between the readings around each call.
+        let expire = |ttl| {
+            let from = c.now();
+            assert!(c.expire(b"k", ttl));
+            (from + ttl, c.now() + ttl)
+        };
+        let check = |(first, last): (u64, u64)| {
+            let from = c.now();
+            let left = c.ttl(b"k").unwrap().unwrap().get();
+            let to = c.now();
+            assert!((first - to..=last - from).contains(&left), "{left}");
+        };
+        let deadline = expire(100_000);
+        check(deadline);
+        c.advance(40_000);
+        check(deadline);
         // Later, then sooner: the last one counts.
-        assert!(c.expire(b"k", 1_000));
-        assert!(c.expire(b"k", 10));
-        c.advance(9);
+        expire(1_000_000);
+        let deadline = expire(60_000);
+        c.advance(50_000);
         assert_eq!(c.get(b"k").unwrap().value(), b"v", "the value is kept");
-        assert_eq!(c.ttl(b"k"), ms(1));
+        check(deadline);
         assert!(c.persist(b"k"));
         assert_eq!(c.ttl(b"k"), Some(None));
         c.advance(1_000_000);
         assert_eq!(c.get(b"k").unwrap().value(), b"v");
-        assert!(c.expire(b"k", 5));
+        assert!(c.expire(b"k", 60_000));
         assert!(c.expire(b"k", 0), "0 is no expiry, as in a SETEX");
         assert_eq!(c.ttl(b"k"), Some(None));
         // Past the deadline: absent to all three, and no TTL brings it back.
@@ -2412,15 +2422,16 @@ mod tests {
     #[test]
     fn a_reader_racing_expire_does_not_reclaim_the_entry() {
         let c = one_shard(1 << 20);
-        c.set_ex(b"k", b"v", 100).unwrap();
-        c.advance(99);
+        // The clock is the machine's, plus `advance`: 10 s to the deadline,
+        // so that a slow run does not reach it before the EXPIRE.
+        c.set_ex(b"k", b"v", 10_000).unwrap();
         let guard = epoch::pin();
         let (shard, hash) = c.locate(b"k");
         let seen = shard.get(hash, b"k", &guard).unwrap();
         assert!(c.expire(b"k", 3_600_000));
         // The reader looked at the old deadline, before the store, and
         // reclaims after it.
-        c.advance(1);
+        c.advance(10_000);
         c.reap(shard, &seen, &guard);
         assert_eq!(c.get(b"k").unwrap().value(), b"v");
         assert_eq!(c.stats().expired, 0);
