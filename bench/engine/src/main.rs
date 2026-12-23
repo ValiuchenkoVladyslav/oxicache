@@ -36,6 +36,10 @@
 //!   then slowly up to 600 more and back, so that the slab has to turn chunks of
 //!   one size into another's; with the background thread's part (spans
 //!   emptied, entries moved) in the time measured, every 50k writes.
+//! - `evictbatch`: `bigevict` as the server serves a pipeline of SETs: 16
+//!   keys warmed with `Cache::prefetch`, then stored with `Cache::set_many`.
+//! - `evictpipe`: the same, half of them GETs: SETs next to each other are
+//!   stored together, one between GETs with `Cache::set_ex`.
 //! - `varied`: 90 % GETs and 10 % SETs of 400k keys of 9 to 72 bytes with
 //!   values of 1 to 1000, warmed as in `bigwarm`: branches on lengths miss.
 //!
@@ -232,6 +236,44 @@ fn run_drift(c: &Cache, rng: &mut Rng, at: &mut u64, ops: u64, val: &[u8]) {
     }
 }
 
+/// Keys, [`BATCH`] at a time, as the server serves a pipeline: `sets` of
+/// every 16 are SETs.
+#[inline(never)]
+fn run_pipe(c: &Cache, rng: &mut Rng, ops: u64, sets: u64, val: &[u8], out: &mut Vec<u8>) {
+    for _ in 0..ops / BATCH as u64 {
+        let draws: [u64; BATCH] = std::array::from_fn(|_| rng.next());
+        let ks: [[u8; 16]; BATCH] = std::array::from_fn(|i| key(draws[i] % (2 * BIG)));
+        let refs: [&[u8]; BATCH] = std::array::from_fn(|i| &ks[i][..]);
+        let is_set = |i: usize| (draws[i] >> 40) % 16 < sets;
+        let rewrites = (0..BATCH).fold(0u32, |m, i| m | u32::from(is_set(i)) << i);
+        let guard = epoch::pin();
+        c.prefetch(&refs, !rewrites, rewrites, &guard);
+        out.clear();
+        let mut i = 0;
+        while i < BATCH {
+            let from = i;
+            while i < BATCH && is_set(i) {
+                i += 1;
+            }
+            match i - from {
+                0 => {
+                    if let Some(e) = c.get_in(refs[i], &guard) {
+                        out.extend_from_slice(&e.value());
+                    }
+                    i += 1;
+                }
+                1 => {
+                    let _ = black_box(c.set_ex(refs[from], val, 0u64));
+                }
+                _ => {
+                    let _ = black_box(c.set_many(refs[from..i].iter().map(|k| (*k, val, 0u64))));
+                }
+            }
+        }
+        black_box(&out);
+    }
+}
+
 const VARIED: u64 = 400_000;
 
 /// Key `i` of `varied`, 9 to 72 bytes: the number, and a prefix as an
@@ -421,6 +463,16 @@ fn scenario(name: &str) -> (Cache, u64, Slice) {
                 c,
                 4_000_000,
                 Box::new(move |c, n| run_drift(c, &mut rng, &mut at, n, &val)),
+            )
+        }
+        "evictbatch" | "evictpipe" => {
+            let c = Cache::for_tests(256 << 20, 1);
+            run_bigsets(&c, &mut rng, 3_000_000, 2 * BIG, &val);
+            let sets = if name == "evictbatch" { 16 } else { 8 };
+            (
+                c,
+                400_000,
+                Box::new(move |c, n| run_pipe(c, &mut rng, n, sets, &val, &mut out)),
             )
         }
         "varied" | "received" => {
