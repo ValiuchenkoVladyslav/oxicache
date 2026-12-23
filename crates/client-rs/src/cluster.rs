@@ -406,7 +406,7 @@ impl Inner {
     /// one given or the fastest, or if that is down the one after it.
     pub(crate) fn own(&self, view: &View) -> usize {
         let zones = &view.zones;
-        if zones.len() == 1 {
+        if zones.len() < 2 {
             return 0;
         }
         let given = |name: &str| zones.iter().position(|z| &*z.name == name);

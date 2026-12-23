@@ -21,15 +21,17 @@
 //! writes after a `LEASESET` cannot be, and are left out if the caller went on
 //! to change the key ([`Filling`]). Nor can a request that turns out not to have
 //! been sent: it is sent again only while its caller waits, and a write to every
-//! zone, for the same one to be last in each.
+//! zone, for the same one to be last in each. The `DEL`s after a change at home,
+//! which do no harm behind a later write, are sent once more if their connection
+//! was lost.
 //!
 //! The TypeScript client's `src/route.ts` does the same.
 
 use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::pin::Pin;
-use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, Weak};
 use std::task::Poll;
 
 use bytes::{BufMut, Bytes, BytesMut};
@@ -304,6 +306,20 @@ impl Post {
     }
 }
 
+/// What came of a request to `seat` that no caller waits for, once the failure
+/// policy was told. The next request to the server finds out where it went.
+fn unawaited(
+    inner: &Weak<Inner>,
+    seat: &Seat,
+    landed: std::result::Result<Result<Answer>, Moved>,
+) -> Result<Answer> {
+    let result = landed.unwrap_or(Err(Error::Closed));
+    if let Some(inner) = inner.upgrade() {
+        inner.note(&seat.node, &result);
+    }
+    result
+}
+
 /// The key that places a request.
 fn key<'a>(op: Op, body: &'a [u8], via: &'a Via) -> &'a [u8] {
     match via {
@@ -374,6 +390,7 @@ impl Inner {
         };
         let size = REQUEST_SIZE + body.len();
         let held = Behind::hold(ticket, seat, size)?;
+        let deleted = (op == Op::Del).then(|| Bytes::copy_from_slice(&body));
         let post = Post::new(seat, op, body);
         // Not the cluster itself, which may be dropped before this ends.
         let inner = Arc::downgrade(self);
@@ -382,14 +399,38 @@ impl Inner {
             let client = &seat.node.client;
             // Once: a later write of this caller may have overtaken it.
             let landed = client.finish(started, Some(seat.who), op, true).await;
-            // The next request to the server finds out where it went.
-            let result = landed.unwrap_or(Err(Error::Closed));
-            if let Some(inner) = inner.upgrade() {
-                inner.note(&seat.node, &result);
+            let result = unawaited(&inner, &seat, landed);
+            if let Some(key) = deleted
+                && result.as_ref().is_err_and(down)
+                && let Some(inner) = inner.upgrade()
+            {
+                inner.del_again(&held, std::iter::once(&*key));
             }
             drop(held);
             result
         }))
+    }
+
+    /// Delete the copies of `keys`, which were changed at home, once more: the
+    /// request that was to do it in the zone of `lost` went with its connection.
+    ///
+    /// Unlike a write this may come after later ones. If it deletes a copy of
+    /// those, that is a miss there, which the home zone answers.
+    fn del_again<'a>(self: &Arc<Self>, lost: &Behind, keys: impl Iterator<Item = &'a [u8]>) {
+        let view = self.view();
+        let at = view.zones.iter().position(|z| z.name == lost.seat.zone);
+        // By now it may be the home zone, whose own changes are not copies.
+        let Some(at) = at.filter(|&at| at != HOME) else {
+            return;
+        };
+        let mut parcels = Parcels::default();
+        for key in keys {
+            let del = (0, Op::Del as u8, key);
+            parcels.add(self, &view, at, del, false, &|| self.now());
+        }
+        for parcel in parcels.0.into_values() {
+            self.parcel_behind(&parcel.seat, parcel.enc.finish(), &lost.ticket, false);
+        }
     }
 
     /// Every zone that is up, but `except`.
@@ -496,6 +537,10 @@ impl Inner {
         via: &Via,
     ) -> Result<Answer> {
         for _ in 0..MOVES {
+            if view.zones.is_empty() {
+                // It was not when this began: DNS names others by now.
+                return Err(nobody());
+            }
             let own = self.own(&view);
             let (post, mut behind) = {
                 let _turn = self.turns.of(std::iter::once(key(op, &body, via)));
@@ -660,7 +705,7 @@ struct Behind {
     seat: Arc<Seat>,
     size: usize,
     /// What `flush` waits for: its own, or that of the call it is of.
-    _ticket: Arc<Ticket>,
+    ticket: Arc<Ticket>,
 }
 
 /// What is under way with nobody waiting for it, by number.
@@ -706,7 +751,7 @@ impl Behind {
         Some(Self {
             seat: seat.clone(),
             size,
-            _ticket: ticket.clone(),
+            ticket: ticket.clone(),
         })
     }
 }
@@ -871,6 +916,9 @@ struct Errand {
     /// The items for a key that another one changes at home. Only their own
     /// zones get them again if they were not sent: at home that would undo it.
     settled: HashSet<u32>,
+    /// Whether any did, and so perhaps after a later write that the other zones
+    /// have.
+    settled_again: AtomicBool,
     undecided: Mutex<Vec<Undecided>>,
 }
 
@@ -1100,6 +1148,7 @@ impl Inner {
             waits: waits.clone(),
             ticket: ticket.clone(),
             settled: settled.map(|(i, ..)| i).collect(),
+            settled_again: AtomicBool::new(false),
             undecided: Mutex::default(),
         });
         let mut replies = Replies::new(view, items.len());
@@ -1123,6 +1172,7 @@ impl Inner {
         }
 
         // What changed at home is gone from the other zones.
+        let settled_again = errand.settled_again.load(Relaxed);
         let mut parcels = Parcels::default();
         let mut deleted = Vec::new();
         let start = answers.len();
@@ -1154,7 +1204,7 @@ impl Inner {
             let changed = match answer {
                 Some((status, _)) => *status == Status::Ok as u8,
                 None => replies.lost.contains(&i),
-            };
+            } || settled_again;
             if matches!(kind(op), Kind::Home) && changed {
                 let key = wire::key_of(op, item);
                 deleted.push(key);
@@ -1173,7 +1223,9 @@ impl Inner {
             let _turns = self.turns.of(deleted.iter().copied());
             let fills = self.filling.read();
             deleted.iter().for_each(|key| fills.changed(key));
-            drop(self.dispatch(view, parcels, &errand, MOVES));
+            for parcel in parcels.0.into_values() {
+                self.parcel_behind(&parcel.seat, parcel.enc.finish(), ticket, true);
+            }
         }
         if lost {
             answers.truncate(start);
@@ -1235,12 +1287,12 @@ impl Inner {
                 items,
                 awaited,
             } = parcel;
-            let body = Body::from(enc.finish());
+            let body = enc.finish();
             if !awaited {
-                self.parcel_behind(&seat, body, &errand.ticket);
+                self.parcel_behind(&seat, body, &errand.ticket, false);
                 continue;
             }
-            let post = Post::new(&seat, Op::Batch, body);
+            let post = Post::new(&seat, Op::Batch, body.into());
             let (inner, errand) = (self.clone(), errand.clone());
             let name = view.zones[zone].name.clone();
             tasks.spawn(async move {
@@ -1251,7 +1303,15 @@ impl Inner {
         tasks
     }
 
-    fn parcel_behind(self: &Arc<Self>, seat: &Arc<Seat>, body: Body, ticket: &Arc<Ticket>) {
+    /// Queue a parcel that nobody waits for. One of deletes alone may be sent
+    /// `again`; see [`del_again`](Self::del_again).
+    fn parcel_behind(
+        self: &Arc<Self>,
+        seat: &Arc<Seat>,
+        body: Bytes,
+        ticket: &Arc<Ticket>,
+        again: bool,
+    ) {
         let now = self.now();
         if !seat.node.is_up(|| now) {
             return;
@@ -1259,14 +1319,20 @@ impl Inner {
         let Some(held) = Behind::hold(ticket, seat, REQUEST_SIZE + body.len()) else {
             return;
         };
-        let post = Post::new(seat, Op::Batch, body);
+        let deleted = again.then(|| body.clone());
+        let post = Post::new(seat, Op::Batch, body.into());
         let inner = Arc::downgrade(self);
         tokio::spawn(async move {
             let Post { seat, op, started } = post;
             let client = &seat.node.client;
             let landed = client.finish(started, Some(seat.who), op, true).await;
-            if let Some(inner) = inner.upgrade() {
-                inner.note(&seat.node, &landed.unwrap_or(Err(Error::Closed)));
+            let result = unawaited(&inner, &seat, landed);
+            if let Some(body) = deleted
+                && result.is_err_and(|e| down(&e))
+                && let Some(inner) = inner.upgrade()
+                && let Ok(items) = wire::frames(&body)
+            {
+                inner.del_again(&held, items.map(|(_, key)| key));
             }
             drop(held);
         });
@@ -1323,7 +1389,12 @@ impl Inner {
             if !parcels.add(self, &view, at, (i, op, item), true, &now) {
                 return None;
             }
-            if matches!(kind(op), Kind::Write | Kind::Del) && !errand.settled.contains(&i) {
+            if !matches!(kind(op), Kind::Write | Kind::Del) {
+                continue;
+            }
+            if errand.settled.contains(&i) {
+                errand.settled_again.store(true, Relaxed);
+            } else {
                 for &zone in &others {
                     parcels.add(self, &view, zone, (i, op, item), false, &now);
                 }

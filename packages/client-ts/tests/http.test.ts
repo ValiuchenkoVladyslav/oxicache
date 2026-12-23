@@ -427,6 +427,22 @@ describe("a server that says nothing", () => {
     expect((err as { code?: string }).code).toBe("ETIMEDOUT");
   });
 
+  test("is not one that answered while this process was busy", async () => {
+    const server = await startServer();
+    const c = await over(
+      http({ ...server.http, token: "any", silenceMs: 400 }),
+    );
+    try {
+      const calls = [1, 2, 3].map((i) => c.set("k", i));
+      await new Promise((r) => setImmediate(r));
+      Bun.sleepSync(600);
+      await Promise.all(calls);
+    } finally {
+      c.close();
+      await server.stop();
+    }
+  });
+
   test("the longest silenceMs is a long time", async () => {
     const t = http({
       host: "h",

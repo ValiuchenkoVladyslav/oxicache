@@ -91,6 +91,8 @@ interface DecoderInternals {
   decode(bytes: Uint8Array): unknown;
   decodeUtf8String(byteLength: number, headerOffset: number): string;
   decodeBinary(byteLength: number, headOffset: number): Uint8Array;
+  stateIsMapKey(): boolean;
+  stack: { top(): { map: object } };
   bytes: Uint8Array;
   view: DataView;
   pos: number;
@@ -99,7 +101,9 @@ type Options = { extensionCodec: ExtensionCodec };
 
 const BaseEncoder = Encoder as unknown as new (o: Options) => EncoderInternals;
 const BaseDecoder = Decoder as unknown as new (
-  o: Options & { mapKeyConverter: (key: unknown) => string | number },
+  o: Options & {
+    mapKeyConverter: (this: DecoderInternals, key: unknown) => string | number;
+  },
 ) => DecoderInternals;
 
 class ValueEncoder extends BaseEncoder {
@@ -136,8 +140,19 @@ const LIBRARY_LOOP_MAX = 200;
 /** Keeps a leading byte order mark, which is part of the string. */
 const strings = new TextDecoder("utf-8", { ignoreBOM: true });
 
+const PROTO = "__proto__";
+/** What the decoder makes of that name as a key; see {@link propertyName}. */
+const PROTO_KEY = { name: PROTO };
+
 class ValueDecoder extends BaseDecoder {
+  // What it answers for a key goes to `propertyName` alone.
   override decodeUtf8String(byteLength: number, headerOffset: number): string {
+    if (byteLength === PROTO.length) {
+      const s = super.decodeUtf8String(byteLength, headerOffset);
+      return s === PROTO && this.stateIsMapKey()
+        ? (PROTO_KEY as unknown as string)
+        : s;
+    }
     const start = this.pos + headerOffset;
     const end = start + byteLength;
     const isLong = byteLength > LIBRARY_LOOP_MAX;
@@ -183,9 +198,23 @@ class ValueDecoder extends BaseDecoder {
  * What an object calls the entry of a map under `key`. The library's own takes
  * strings and numbers alone, and an integer that is not a safe one, such as a
  * `u64` of a Rust map, is a `bigint` here.
+ *
+ * The library refuses the key `__proto__`, since assigning it would set the
+ * object's prototype. An object can have it all the same, as `JSON.parse` shows,
+ * and one that was stored has to be read: made a property of its own first, it
+ * is one like any other.
  */
-function propertyName(key: unknown): string | number {
+function propertyName(this: DecoderInternals, key: unknown): string | number {
   if (typeof key === "string" || typeof key === "number") return key;
+  if (key === PROTO_KEY) {
+    Object.defineProperty(this.stack.top().map, PROTO, {
+      configurable: true,
+      enumerable: true,
+      value: undefined,
+      writable: true,
+    });
+    return PROTO;
+  }
   if (typeof key === "bigint") return key.toString();
   throw new MsgpackError(
     `The type of key must be string or number but ${typeof key}`,

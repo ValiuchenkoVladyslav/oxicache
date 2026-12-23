@@ -1018,6 +1018,42 @@ describe("reconnect", () => {
     }
   });
 
+  test("close before the first connection authenticates is final, at once", async () => {
+    let closed = 0;
+    const mute = createServer((s) => {
+      s.on("data", ignore).on("close", () => closed++);
+    });
+    await new Promise<void>((r) => mute.listen(0, "127.0.0.1", r));
+    const at = { ...(mute.address() as { port: number }), host: "127.0.0.1" };
+    try {
+      // In the TCP connect, in the TLS handshake, and in AUTH.
+      const waits = [0, 20, 20];
+      for (const [i, tls] of [false, true, false].entries()) {
+        const t0 = performance.now();
+        const opening = tcp({ host: at.host, port: at.port, token: "t", tls });
+        // biome-ignore lint/performance/noAwaitInLoops: one after another
+        await Bun.sleep(must(waits[i]));
+        opening.close();
+        await expect(opening).rejects.toBeInstanceOf(ClosedError);
+        expect(performance.now() - t0).toBeLessThan(1000);
+      }
+      await until(() => closed >= 2);
+    } finally {
+      mute.close();
+    }
+  });
+
+  test("a connect is not late for this process being busy", async () => {
+    const server = await startServer();
+    try {
+      const opening = dial(server, { connectTimeoutMs: 400 });
+      Bun.sleepSync(600);
+      (await opening).close();
+    } finally {
+      await server.stop();
+    }
+  });
+
   test("a connection that falls silent is lost", async () => {
     // Connection 0 answers the first GET a byte at a time, slower than the
     // limit, and nothing after that. Connection 1 is not even greeted.

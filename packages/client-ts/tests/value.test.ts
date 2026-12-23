@@ -189,6 +189,16 @@ describe("value codec", () => {
     expect(() => decodeValue(new Uint8Array([0x81, 0xc3, 1]))).toThrow(KEY);
   });
 
+  test("a key called __proto__ is a property like any other", () => {
+    const json =
+      '{"a":1,"__proto__":{"isAdmin":true,"__proto__":[2]},"b":"__proto__"}';
+    const back = rt(JSON.parse(json));
+    expect(JSON.stringify(back)).toBe(json);
+    expect(Object.getPrototypeOf(back)).toBe(Object.prototype);
+    expect(back.isAdmin).toBeUndefined();
+    expect(rt("__proto__")).toBe("__proto__");
+  });
+
   test("an encode re-entered from a getter still writes int64", () => {
     let inner: Uint8Array = new Uint8Array(0);
     const v = {
