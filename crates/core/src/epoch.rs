@@ -61,6 +61,11 @@ const NONE: u64 = u64::MAX;
 /// grow without bound between flushes.
 const BAG_CAP: usize = 512;
 
+/// Emptied bags' vectors a thread keeps: what steady writes go round with.
+/// One write can seal thousands of bags (it reclaims a shard whose entries
+/// have all expired), whose vectors would be megabytes for good.
+const SPARE_BAGS: usize = 8;
+
 /// A thread with bags waiting tries to free them every this many outermost
 /// unpins, so one that stops flushing (it stopped writing) still frees
 /// them while it reads.
@@ -234,7 +239,8 @@ struct Local {
     open: UnsafeCell<Vec<Deferred>>,
     /// Sealed by earlier flushes, oldest first.
     sealed: UnsafeCell<VecDeque<Bag>>,
-    /// Emptied bags' vectors, so a flush allocates nothing.
+    /// Emptied bags' vectors, so a flush allocates nothing: up to
+    /// [`SPARE_BAGS`].
     spare: UnsafeCell<Vec<Vec<Deferred>>>,
 }
 
@@ -366,7 +372,9 @@ impl Local {
         while sealed.front().is_some_and(|b| b.expired(global)) {
             let mut bag = sealed.pop_front().expect("checked above");
             bag.run();
-            spare.push(bag.items);
+            if spare.len() < SPARE_BAGS {
+                spare.push(bag.items);
+            }
         }
         if shared != NONE && two_behind(shared, global) {
             collect_shared(global);
@@ -569,6 +577,28 @@ mod tests {
         assert!(bag(8).expired(10));
         assert!(!two_behind(9, 7));
         assert!(two_behind(7, 9));
+    }
+
+    /// A thread that once retired a great many values at a go does not keep
+    /// the vectors they waited in.
+    #[test]
+    fn a_burst_of_retirements_leaves_few_vectors() {
+        let n = 100 * BAG_CAP;
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let g = pin();
+        for _ in 0..n {
+            // SAFETY: nothing else has the value.
+            unsafe { g.defer_drop(Counted(dropped.clone())) };
+        }
+        drop(g);
+        while dropped.load(Relaxed) < n {
+            pin().flush();
+            std::thread::yield_now();
+        }
+        let g = pin();
+        // SAFETY: only this thread touches `spare`, and nothing does now.
+        let spare = unsafe { (*g.local().spare.get()).len() };
+        assert!(spare <= SPARE_BAGS, "{spare} vectors kept");
     }
 
     #[test]

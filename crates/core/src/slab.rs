@@ -1706,6 +1706,24 @@ pub(crate) fn with_evacuating<R>(f: impl FnOnce(&[usize]) -> R) -> R {
     f(&chunks)
 }
 
+/// Lists with room for up to this many chunks (32 KiB) keep it.
+const LIST_ROOM: usize = 4 << 10;
+
+/// Give up most of the room of the lists that are nearly empty, for the
+/// classes with a magazine: once every entry of a size has gone, a list has
+/// had up to a share of the capacity (8 bytes a chunk) in it. A longer
+/// chunk's list is little next to the chunk.
+fn trim_lists() {
+    for list in &CENTRAL[..MAGAZINES] {
+        let Class { free, parked } = &mut *list.lock();
+        for v in [free, parked] {
+            if v.capacity() > LIST_ROOM && v.len() < v.capacity() / 8 {
+                v.shrink_to((2 * v.len()).max(LIST_ROOM));
+            }
+        }
+    }
+}
+
 /// Every quarter of a second or so. Give back to the pool the spans whose
 /// chunks are all free, and the units wholly free to the kernel; and
 /// start evacuating the spans with the most free chunks for what has to
@@ -1734,6 +1752,7 @@ pub fn maintain(pressure: bool) {
         }
     });
     release(&done);
+    trim_lists();
     let spans = PAGES.lock().next >> SPAN_SHIFT;
     // The spans whose chunks are all free, and (free, live, span) of the
     // others with free chunks.
@@ -1997,6 +2016,33 @@ mod tests {
             done
         });
         assert!(done.is_ok());
+    }
+
+    /// A class whose chunks have all gone back to the pool does not keep
+    /// the lists they were on.
+    #[test]
+    fn emptied_lists_give_up_their_room() {
+        let size = 112;
+        let held: Vec<_> = (0..20 * LIST_ROOM).map(|_| alloc(size).unwrap()).collect();
+        for (p, c) in held {
+            free(p, c);
+        }
+        flush_thread_cache();
+        let class = class_of(size).unwrap();
+        // Other tests' chunks can keep a span or two, and one of them calls
+        // `maintain` all the time, which makes this one's calls do nothing.
+        let start = std::time::Instant::now();
+        loop {
+            maintain(true);
+            let list = CENTRAL[class].lock();
+            let room = list.free.capacity().max(list.parked.capacity());
+            drop(list);
+            if room <= 4 * LIST_ROOM {
+                break;
+            }
+            assert!(start.elapsed().as_secs() < 20, "room for {room} chunks");
+            std::thread::yield_now();
+        }
     }
 
     /// Chunks freed on other threads are reusable everywhere afterwards;

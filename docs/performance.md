@@ -3074,11 +3074,11 @@ and peaked up to 28 MiB over it (1,067 against 1,039 at 1 GiB). Two things made 
 
 Also:
 
-- **The budget goes down at once and up 1/64 of the capacity at a time**, only while the
-  entries are at it, and starts 1/16 short.
+- **The budget goes down at once and up 1/64 of the capacity at a time**, and starts 1/16 short:
+  up to there it goes back as soon as the memory allows, past it only while the entries are at it.
 - **Round 37's floor is gone** (twice a span per class in use, below which the capacity was not
   enforced: 28.6 MiB for Meta's sizes, so its 16 MiB row ran at 34 MiB resident, 41 at its peak).
-- **Entries retired with values of 1 KiB or more are handed to the collector every 128 KiB**, not
+- **Entries retired with 1 KiB or more of key and value are handed to the collector every 128 KiB**, not
   every 1 MiB: with four workers, megabytes of dead values were resident and uncharged.
 - **Round 37's eviction within the size class is removed.** With freed chunks back in the pool it
   changes nothing (in process, on and off: 0.2264 and 0.2246 at Meta 16 MiB, 0.1432 both at
