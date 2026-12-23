@@ -19,7 +19,7 @@ An in-memory cache server in Rust, with clients for Rust and TypeScript.
 
 ## Quick start
 
-The server needs Linux with io_uring.
+The server needs Linux 6.1 or later, with io_uring.
 
 ```sh
 OXICACHE_TOKEN=s3cret cargo run --release -p oxicache-server -- --zone a --capacity 1G

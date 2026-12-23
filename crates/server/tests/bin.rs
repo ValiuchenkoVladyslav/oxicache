@@ -298,6 +298,41 @@ fn a_log_nobody_reads_does_not_cost_the_snapshot() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A snapshot over the limit on file sizes is reported, and nothing of it is
+/// left.
+#[test]
+fn a_snapshot_over_the_file_size_limit_is_an_error() {
+    let dir = scratch(env!("CARGO_TARGET_TMPDIR"), "file-size");
+    let file = dir.join("snapshot");
+    let mut c = cmd(
+        &["--token", "t", "--tcp-addr", "127.0.0.1:0"],
+        &[("OXICACHE_SNAPSHOT", file.to_str().unwrap())],
+    );
+    let none = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: setrlimit is async-signal-safe, and `none` a live rlimit.
+    unsafe {
+        c.pre_exec(move || match libc::setrlimit(libc::RLIMIT_FSIZE, &none) {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        })
+    };
+    let mut child = c.spawn().unwrap();
+    let mut log = BufReader::new(child.stdout.take().unwrap()).lines();
+    assert!(log.any(|l| l.unwrap().contains("listening (tcp)")));
+    let id = child.id().to_string();
+    assert!(Command::new("kill").arg(id).status().unwrap().success());
+    log.for_each(drop);
+    let out = child.wait_with_output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{}: {err}", out.status);
+    assert!(err.contains("File too large"), "{err}");
+    assert!(!dir.join("snapshot.tmp").exists() && !file.exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// `--unix-socket` is one more way to the same cache, open before the
 /// server says it listens, and gone with it.
 #[test]
@@ -787,6 +822,73 @@ fn tls_cert_enables_tls_on_both_listeners() {
         "{log}"
     );
     assert!(log.contains("server.pem"), "{log}");
+}
+
+/// Without io_uring the server says so and does not start; it leaves the
+/// snapshot where it was. A seccomp profile may also block one of the calls
+/// only.
+#[test]
+fn blocked_io_uring_fails_the_start() {
+    let dir = scratch(env!("CARGO_TARGET_TMPDIR"), "seccomp");
+    let file = dir.join("snapshot");
+    let env = [
+        ("OXICACHE_TCP_ADDR", "127.0.0.1:0"),
+        ("OXICACHE_TOKEN", "t"),
+        ("OXICACHE_CAPACITY", "1M"),
+        ("OXICACHE_SNAPSHOT", file.to_str().unwrap()),
+    ];
+    assert!(start_cmd(cmd(&[], &env)).interrupt().0);
+    for call in [
+        libc::SYS_io_uring_setup,
+        libc::SYS_io_uring_register,
+        libc::SYS_io_uring_enter,
+    ] {
+        let mut c = cmd(&[], &env);
+        let eperm = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
+        // SAFETY: plain values. The first word a filter is given is the
+        // number of the call.
+        let mut filter = unsafe {
+            [
+                libc::BPF_STMT((libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16, 0),
+                libc::BPF_JUMP(
+                    (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16,
+                    call as u32,
+                    0,
+                    1,
+                ),
+                libc::BPF_STMT((libc::BPF_RET | libc::BPF_K) as u16, eperm),
+                libc::BPF_STMT(
+                    (libc::BPF_RET | libc::BPF_K) as u16,
+                    libc::SECCOMP_RET_ALLOW,
+                ),
+            ]
+        };
+        // SAFETY: both calls are async-signal-safe; the filter is the
+        // closure's own.
+        unsafe {
+            c.pre_exec(move || {
+                // Ends a server that starts all the same.
+                libc::alarm(10);
+                let prog = libc::sock_fprog {
+                    len: filter.len() as u16,
+                    filter: filter.as_mut_ptr(),
+                };
+                let mode = libc::SECCOMP_MODE_FILTER;
+                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                    || libc::prctl(libc::PR_SET_SECCOMP, mode, &prog) != 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let out = c.output().unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        assert!(err.contains("setting up io_uring"), "{err}");
+        assert!(file.exists(), "the snapshot is lost");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// SIGHUP has new connections served the certificate now in the file, keeps

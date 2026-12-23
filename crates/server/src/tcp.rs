@@ -8,6 +8,7 @@
 //! else; the check is a single well-predicted branch per frame afterwards.
 
 use std::collections::VecDeque;
+use std::fs::{File, TryLockError};
 use std::io::ErrorKind;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::num::NonZeroUsize;
@@ -622,8 +623,23 @@ impl SocketFile {
     }
 }
 
+/// Lock the directory of `path`, for servers that start at once to take turns.
+/// Another program's lock on it is waited for a second, no longer, and one that
+/// cannot be had is gone without.
+fn lock_dir(path: &Path) -> Option<File> {
+    let dir = File::open(Path::new(".").join(path.parent()?)).ok()?;
+    let end = Instant::now() + Duration::from_secs(1);
+    while matches!(dir.try_lock(), Err(TryLockError::WouldBlock)) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    Some(dir)
+}
+
 /// A Unix socket listening at `path`, in place of one nobody serves any more.
 fn unix_listener(path: &Path) -> std::io::Result<(UnixListener, SocketFile)> {
+    // Else the socket another server has bound since it was found stale would
+    // be removed, or one it has bound but does not listen on yet found stale.
+    let _lock = lock_dir(path);
     let listener = match UnixListener::bind(path) {
         Err(e) if e.kind() == ErrorKind::AddrInUse && is_stale(path) => {
             std::fs::remove_file(path)?;
@@ -2647,6 +2663,32 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
     }
 
+    /// Of servers that start at once on a stale socket one gets its place, and
+    /// is the one clients reach there.
+    #[test]
+    fn a_stale_unix_socket_goes_to_one_of_many_servers() {
+        let path = std::env::temp_dir().join(format!("oxicache-race-{}", std::process::id()));
+        for _ in 0..200 {
+            let _ = std::fs::remove_file(&path);
+            drop(UnixListener::bind(&path).unwrap());
+            let start = std::sync::Barrier::new(4);
+            let bind = || {
+                start.wait();
+                unix_listener(&path)
+            };
+            let bound: Vec<_> = std::thread::scope(|s| {
+                let threads = [(); 4].map(|()| s.spawn(bind));
+                threads.map(|t| t.join().unwrap()).into_iter().collect()
+            });
+            let mut won = bound.into_iter().filter_map(std::io::Result::ok);
+            let (listener, _) = won.next().expect("one server");
+            assert_eq!(won.count(), 0, "others that believe they have it");
+            UnixStream::connect(&path).unwrap();
+            listener.accept().expect("the client's connection");
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
     /// A server leaves a socket that has taken the place of its own.
     #[test]
     fn a_unix_socket_that_was_replaced_stays() {
@@ -3336,6 +3378,46 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(s.open_connections(), 0, "the reset one is gone");
+    }
+
+    /// A connection that always has more input than its worker has buffers
+    /// for does not keep them from the worker's other connections.
+    #[tokio::test]
+    async fn a_connection_that_never_pauses_starves_no_other() {
+        let mut o = opts();
+        o.workers = Workers::with_recv_buf(512);
+        let workers = o.workers.len();
+        let s = server_with(o);
+        let mut busy = TcpStream::connect(s.local_addr()).await.unwrap();
+        auth(&mut busy).await;
+        // Dealt out in turn: the last one is on the busy one's worker.
+        let mut others = Vec::new();
+        for _ in 0..workers {
+            let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
+            auth(&mut c).await;
+            others.push(c);
+        }
+        let c = others.last_mut().expect("a worker");
+        let busy = busy.into_std().unwrap();
+        busy.set_nonblocking(false).unwrap();
+        let (mut r, mut w) = (busy.try_clone().unwrap(), busy.try_clone().unwrap());
+        let reads = std::thread::spawn(move || std::io::copy(&mut r, &mut std::io::sink()));
+        let writes = std::thread::spawn(move || {
+            let pings = wire::encode_header(Op::Ping as u8, 0).repeat(200_000);
+            while std::io::Write::write_all(&mut w, &pings).is_ok() {}
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let served = tokio::time::timeout(Duration::from_secs(10), async {
+            for _ in 0..200 {
+                send(c, Op::Ping, b"").await;
+                assert_eq!(reply(c).await.0, Status::Ok);
+            }
+        })
+        .await;
+        busy.shutdown(std::net::Shutdown::Both).unwrap();
+        writes.join().unwrap();
+        let _ = reads.join().unwrap();
+        served.expect("the other connection is served too");
     }
 
     /// The cap is fixed from accept; trickling bytes does not extend it,

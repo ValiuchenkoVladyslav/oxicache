@@ -39,6 +39,9 @@ impl Ring {
             .setup_submit_all()
             .setup_cqsize(SQ_ENTRIES * CQ_PER_SQ)
             .build(SQ_ENTRIES)?;
+        // Submits nothing: a seccomp profile that allows the setup but not
+        // `io_uring_enter` is found out now, not once the server has started.
+        ring.submit()?;
         Ok(Self { ring })
     }
 
