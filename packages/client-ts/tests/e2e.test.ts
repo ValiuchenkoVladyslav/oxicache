@@ -653,6 +653,15 @@ describe("tcp transport e2e", () => {
     c.close();
   });
 
+  test("thousands of calls in one tick", async () => {
+    const c = await connect(server);
+    const keys = Array.from({ length: 5000 }, (_, i) => `many-${i}`);
+    await Promise.all(keys.map((k, i) => c.set(k, i)));
+    const got = await Promise.all(keys.map((k) => c.get<number>(k)));
+    expect(got).toEqual(keys.map((_, i) => i));
+    c.close();
+  });
+
   test("ping round-trips", async () => {
     const transport = await dial(server);
     const c = await over(transport);

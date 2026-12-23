@@ -3359,7 +3359,7 @@ mod tests {
     #[tokio::test]
     async fn a_reset_behind_queued_data_is_noticed() {
         let mut o = opts();
-        o.workers = Workers::with_recv_buf(512);
+        o.workers = Workers::with(4, 512);
         let workers = o.workers.clone();
         let s = server_with(o);
         let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
@@ -3385,7 +3385,7 @@ mod tests {
     #[tokio::test]
     async fn a_connection_that_never_pauses_starves_no_other() {
         let mut o = opts();
-        o.workers = Workers::with_recv_buf(512);
+        o.workers = Workers::with(4, 512);
         let workers = o.workers.len();
         let s = server_with(o);
         let mut busy = TcpStream::connect(s.local_addr()).await.unwrap();
@@ -3418,6 +3418,150 @@ mod tests {
         writes.join().unwrap();
         let _ = reads.join().unwrap();
         served.expect("the other connection is served too");
+    }
+
+    /// A server with one worker, and the options it has.
+    fn on_one_worker(tls: Option<Arc<rustls::ServerConfig>>) -> Running {
+        let mut o = opts().tls(tls);
+        o.workers = Workers::with(1, 32 << 10);
+        server_with(o)
+    }
+
+    /// Send `n` pings on `c`, each once the last is answered.
+    async fn pings(c: &mut (impl AsyncReadExt + AsyncWriteExt + Unpin), n: u32) {
+        for _ in 0..n {
+            send(c, Op::Ping, b"").await;
+            c.flush().await.unwrap();
+            assert_eq!(reply(c).await.0, Status::Ok);
+        }
+    }
+
+    /// Of several connections that never pause, each gets a buffer while another
+    /// waits for one, and not all the buffers there are.
+    #[tokio::test]
+    async fn many_connections_that_never_pause_share_the_buffers() {
+        use std::io::{Read, Write};
+        let s = on_one_worker(None);
+        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
+        auth(&mut c).await;
+        let answered = Arc::new(AtomicUsize::new(0));
+        let mut busy = Vec::new();
+        for _ in 0..12 {
+            let answered = answered.clone();
+            let mut b = std::net::TcpStream::connect(s.local_addr()).unwrap();
+            let (mut r, mut w) = (b.try_clone().unwrap(), b.try_clone().unwrap());
+            busy.push(std::thread::spawn(move || {
+                let mut sink = vec![0; 1 << 20];
+                while let Ok(n @ 1..) = r.read(&mut sink) {
+                    answered.fetch_add(n, Ordering::Relaxed);
+                }
+            }));
+            let mut auth = Vec::new();
+            frame(&mut auth, Op::Auth as u8, b"t");
+            b.write_all(&auth).unwrap();
+            busy.push(std::thread::spawn(move || {
+                let pings = wire::encode_header(Op::Ping as u8, 0).repeat(200_000);
+                while w.write_all(&pings).is_ok() {}
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let before = answered.load(Ordering::Relaxed);
+        pings(&mut c, 20).await;
+        let n = answered.load(Ordering::Relaxed) - before;
+        drop(s);
+        for b in busy {
+            b.join().unwrap();
+        }
+        // 15 MB, and 140 before.
+        assert!(n < 60_000_000, "{n} bytes of answers to others meanwhile");
+    }
+
+    /// Peers that connect without end are taken in no faster than what they
+    /// ask for is done, so those that are served already do not wait for
+    /// them all.
+    #[tokio::test]
+    async fn a_flood_of_connections_starves_no_other() {
+        use std::io::{Read, Write};
+        let s = on_one_worker(None);
+        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
+        auth(&mut c).await;
+        let addr = s.local_addr();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let floods: Vec<_> = (0..4)
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let mut peers: Vec<_> = (0..200)
+                            .filter_map(|_| std::net::TcpStream::connect(addr).ok())
+                            .collect();
+                        for p in &mut peers {
+                            // Refused, as it comes before AUTH.
+                            let _ = p.write_all(&wire::encode_header(Op::Ping as u8, 0));
+                        }
+                        for p in &mut peers {
+                            let _ = p.read(&mut [0; 16]);
+                        }
+                    }
+                })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let served = tokio::time::timeout(Duration::from_secs(10), pings(&mut c, 50)).await;
+        stop.store(true, Ordering::Relaxed);
+        // Those still connected would wait for their turn as well.
+        drop(s);
+        for f in floods {
+            f.join().unwrap();
+        }
+        served.expect("the other connection is served too");
+    }
+
+    /// A client's first message of a TLS handshake.
+    fn client_hello() -> Vec<u8> {
+        let (connector, name) = crate::tls::testing::client();
+        let mut tls = rustls::ClientConnection::new(connector.config().clone(), name).unwrap();
+        let mut hello = Vec::new();
+        tls.write_tls(&mut hello).unwrap();
+        hello
+    }
+
+    /// Clients that all start a TLS handshake at once do not hold up one that
+    /// is connected already until they all have their answer.
+    #[tokio::test]
+    async fn a_burst_of_handshakes_is_answered_between_other_requests() {
+        use std::io::Write;
+        let s = on_one_worker(Some(crate::tls::testing::server()));
+        let (connector, name) = crate::tls::testing::client();
+        let tcp = TcpStream::connect(s.local_addr()).await.unwrap();
+        let mut c = connector.connect(name, tcp).await.unwrap();
+        auth(&mut c).await;
+        let hello = client_hello();
+        let peers: Vec<_> = (0..300)
+            .map(|_| {
+                let mut p = std::net::TcpStream::connect(s.local_addr()).unwrap();
+                // Its first byte has it accepted.
+                p.write_all(&hello[..1]).unwrap();
+                p.set_nonblocking(true).unwrap();
+                p
+            })
+            .collect();
+        while s.open_connections() <= peers.len() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        // The worker finds them all, and the ping behind them, at once.
+        s.shared.workers.pause(Duration::from_millis(300));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for mut p in &peers {
+            p.write_all(&hello[1..]).unwrap();
+        }
+        pings(&mut c, 1).await;
+        let answered = |p: &&std::net::TcpStream| p.peek(&mut [0]).is_ok();
+        let n = peers.iter().filter(answered).count();
+        assert!(n < peers.len() / 2, "{n} were answered first");
+        while peers.iter().filter(answered).count() < peers.len() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
     }
 
     /// The cap is fixed from accept; trickling bytes does not extend it,

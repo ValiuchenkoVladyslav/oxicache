@@ -993,6 +993,40 @@ describe("what callers do not wait for", () => {
     c.close();
   });
 
+  test("a batch whose server is another by now undoes no later write", async () => {
+    const { h, o, c } = await two();
+    // As `tcp` does: they go out in the order they were made.
+    for (const fake of [h, o]) Object.assign(fake, { ordered: true });
+    for (const [i, first] of [
+      () => c.batch([op.set("k", 1)]),
+      () => c.batch([op.del("k"), op.set("j", 1)]),
+    ].entries()) {
+      h.who = { ...h.who, name: `new${i}` };
+      // biome-ignore lint/performance/noAwaitInLoops: one after another
+      await Promise.all([first(), c.set("k", 2)]);
+      await c.flush();
+      expect(h.store.get("k")).toEqual(encodeValue(2));
+      expect(o.store.get("k")).toEqual(encodeValue(2));
+    }
+    c.close();
+  });
+
+  test("nor does one to the only server there is", async () => {
+    const w = new World();
+    const h = w.add("a:1", "h");
+    Object.assign(h, { ordered: true });
+    const c = await w.cluster({ zone: "a" });
+    h.who = { ...h.who, name: "new" };
+    await Promise.all([
+      c.batch([op.set("k", 1), op.set("j", 1)]),
+      c.set("k", 2),
+      c.batch([op.set("j", 2)]),
+    ]);
+    expect(h.store.get("k")).toEqual(encodeValue(2));
+    expect(h.store.get("j")).toEqual(encodeValue(2));
+    c.close();
+  });
+
   test("deletes no copy for a change that was not sent", async () => {
     const { h, o, c } = await two();
     h.request = async () => {
@@ -1218,6 +1252,97 @@ describe("batches over servers that move", () => {
     one.who = { name: "n2", zone: "b", instance: "2" };
     await expect(c.batch([op.get("k")])).rejects.toBeInstanceOf(MovedError);
     expect(await c.batch([op.get("k")])).toEqual([1]);
+    c.close();
+  });
+
+  test.each([
+    ["alone", "own"],
+    ["alone", "other"],
+    ["in a batch", "own"],
+    ["in a batch", "other"],
+  ])(
+    "writes %s that overlap one leave the zones alike: the %s moves",
+    async (how, moving) => {
+      const w = new World();
+      const one = w.add("a:1", "n1", "a", "1");
+      const other = w.add("b:1", "n2", "b", "1");
+      // One of the name it takes, so that who has it is asked first.
+      const twin = w.add("a:2", "n3", "a", "2");
+      for (const fake of [one, other, twin])
+        Object.assign(fake, { ordered: true });
+      const near = await w.cluster({ zone: "a" });
+      const [key, also] = Array.from({ length: 99 }, (_, i) => `k${i}`).filter(
+        (k) => near.nodeFor(k) === "n1",
+      ) as [string, string];
+      near.close();
+      const c = await w.cluster({ zone: moving === "own" ? "a" : "b" });
+      twin.fail = new ClosedError();
+      const gate = holding(twin, (op) => op === Op.Ping);
+      one.who = { name: "n3", zone: "a", instance: "3" };
+      const set = (n: number) =>
+        how === "alone"
+          ? c.set(key, n)
+          : c.batch([op.set(key, n), op.set(also, n)]);
+      const first = set(1);
+      await until(() => gate.held() > 0);
+      const second = set(2);
+      // The next one knows where to go before the second has been sent again.
+      gate.letGo();
+      await until(() => c.live().includes("n3"));
+      await Bun.sleep(1);
+      const third = set(3);
+      await Bun.sleep(1);
+      gate.letGo();
+      await Promise.all([first, second, third]);
+      await c.flush();
+      for (const fake of [one, other])
+        expect(decodeValue(must(fake.store.get(key)))).toBe(3);
+      c.close();
+    },
+  );
+
+  test.each([1, 2])(
+    "what nobody waits for reaches the one there now, %d at once",
+    async (n) => {
+      const w = new World();
+      w.add("a:1", "n1");
+      const other = w.add("b:1", "n2", "b");
+      const c = await w.cluster({ zone: "a" });
+      const keys = Array.from({ length: n }, (_, i) => `k${i}`);
+      const stale = encodeValue(1);
+      for (const key of keys) other.store.set(key, stale);
+      other.who = { name: "n3", zone: "b", instance: "1" };
+      await c.batch(keys.map((k) => op.incr(k)));
+      await c.flush();
+      expect(other.store.size).toBe(0);
+      other.who = { name: "n4", zone: "b", instance: "2" };
+      if (n === 1) await c.set(must(keys[0]), 1);
+      else await c.batch(keys.map((k) => op.set(k, 1)));
+      await c.flush();
+      expect(other.store.size).toBe(n);
+      c.close();
+    },
+  );
+
+  test("a delete of a copy leaves what is the home zone by now", async () => {
+    const w = new World();
+    const home = w.add("a:1", "n1");
+    const other = w.add("b:1", "n2", "b");
+    const c = await w.cluster({ zone: "b" });
+    const gate = holding(
+      other,
+      (op) => op === Op.Del && other.who.name === "n2",
+    );
+    await c.incr("k");
+    await until(() => gate.held() > 0);
+    home.who = { name: "n1", zone: "z", instance: "1" };
+    other.who = { name: "n3", zone: "b", instance: "1" };
+    await c.ping();
+    expect(c.zones()).toEqual(["b", "z"]);
+    other.store.set("k", encodeValue(1));
+    gate.letGo();
+    await c.flush();
+    expect(other.store.has("k")).toBe(true);
     c.close();
   });
 

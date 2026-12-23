@@ -58,6 +58,7 @@ use std::sync::atomic::{
 };
 
 use crate::epoch::Guard;
+use crate::heap;
 use parking_lot::Mutex;
 
 use super::counters::add_unshared;
@@ -2563,15 +2564,21 @@ impl Shard {
         self.index.migrating(guard)
     }
 
-    /// Move `buckets` buckets of an index resize along, if the mutex is
-    /// free: for the background thread. Returns whether a resize is still
-    /// under way.
+    /// Move `buckets` buckets of an index resize along, or start one if the
+    /// index is far too large by now, if the mutex is free: for the background
+    /// thread. Returns whether a resize is still under way.
     pub fn migrate(&self, buckets: usize, guard: &Guard) -> bool {
         match self.q.try_lock() {
             Some(mut q) => {
                 let busy = self.index.migrate_some(&mut q.w, buckets, guard);
                 q.evict_stranded(guard);
-                busy
+                let shrinks = self.index.shrink(&mut q.w, guard);
+                drop(q);
+                if shrinks {
+                    // The queues have shed as much, which the allocator keeps.
+                    heap::trim();
+                }
+                busy || shrinks
             }
             None => self.index.migrating(guard),
         }

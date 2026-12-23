@@ -468,6 +468,17 @@ fn capacity_suffixes_and_defaults() {
     }
 }
 
+/// The message is lost with stderr, and not the exit status with it.
+#[test]
+fn a_failure_that_cannot_be_reported_is_no_crash() {
+    let mut c = cmd(&["--tls-cert", "/nonexistent.pem", "--token", "t"], &[]);
+    let status = c
+        .stderr(std::fs::File::create("/dev/full").unwrap())
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(1));
+}
+
 /// Run to exit with `env` (plus `args`) and return its stderr; the
 /// exit must be a failure.
 fn fails(args: &[&str], env: &[(&str, &str)]) -> String {

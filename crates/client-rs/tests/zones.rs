@@ -7,14 +7,14 @@ mod common;
 use std::collections::BTreeMap;
 use std::future::IntoFuture;
 use std::net::SocketAddr;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
 use std::time::Duration;
 
 use oxicache_client::{
     Batch, Bucket, Cluster, Error, Expiry, Failover, Lease, LeaseToken, Tcp, Tokens,
 };
-use oxicache_server::Options;
+use oxicache_server::{Cache, Options, Server};
 use oxicache_wire::{self as wire, Op};
 use tokio::net::TcpListener;
 
@@ -264,6 +264,69 @@ async fn a_delete_of_a_copy_that_is_lost_is_repeated() {
         way.send_replace(Way::Cut);
         c.flush().await;
         assert_eq!(held(&[a.addr(), b.addr()], "n").await, [None; 2]);
+    }
+}
+
+/// However much of what may be queued to a server the lost ones took.
+#[tokio::test]
+async fn many_deletes_of_copies_that_are_lost_are_repeated() {
+    let cache = || Cache::new(NonZeroUsize::new(256 << 20).unwrap(), NonZeroUsize::MIN);
+    let [a, b] = ["a", "b"].map(|zone| {
+        let opts = Options::new(b"t".to_vec()).identity(zone, zone);
+        Server::bind(any(), Arc::new(cache()), opts)
+            .unwrap()
+            .start()
+    });
+    let (via, way) = gate(b.local_addr()).await;
+    let c = Cluster::builder([a.local_addr(), via], |_, _| Tcp::new("t"))
+        .zone("a")
+        .connect()
+        .await
+        .unwrap();
+    // Over half of the limit.
+    let key = |i| format!("{i}:{}", "x".repeat(60_000));
+    let (mut set, mut take) = (Batch::new(), Batch::new());
+    for i in 0..600 {
+        set.set(key(i), 1i64).unwrap();
+        take.getdel::<i64>(key(i));
+    }
+    c.batch(set).await.unwrap();
+    c.flush().await;
+    let copy = || async { held(&[b.local_addr()], &key(0)).await };
+    assert_eq!(copy().await, [Some(1)]);
+    way.send_replace(Way::Stuck);
+    c.batch(take).await.unwrap();
+    way.send_replace(Way::Cut);
+    c.flush().await;
+    assert_eq!(copy().await, [None]);
+}
+
+/// Or whose server is another one by now, which has copies of its own.
+#[tokio::test]
+async fn a_delete_of_a_copy_goes_to_the_server_that_is_there_now() {
+    let a = serve("a");
+    for in_batch in [false, true] {
+        let b = serve_as("before", "b");
+        // One failure drops a server for longer than this takes.
+        let retry = Duration::from_secs(60);
+        let c = client(&[a.addr(), b.addr()], "a", retry).await;
+        c.set("n", 1i64).await.unwrap();
+        c.flush().await;
+        let addr = b.stop().await;
+        let b = Served::bind_as(addr, "after", "b", Options::new(b"t".to_vec()));
+        put(addr, "n", 1).await;
+        // The client has seen its connection go; the delete opens the next.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        if in_batch {
+            let mut batch = Batch::new();
+            batch.incr("n", 1);
+            c.batch(batch).await.unwrap();
+        } else {
+            c.incr("n", 1).await.unwrap();
+        }
+        c.flush().await;
+        assert_eq!(held(&[a.addr(), addr], "n").await, [Some(2), None]);
+        b.stop().await;
     }
 }
 

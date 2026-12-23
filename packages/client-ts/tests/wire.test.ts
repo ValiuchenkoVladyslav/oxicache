@@ -5,6 +5,7 @@ import {
   decodeIncr,
   decodeLeaseToken,
   decodeReplies,
+  decodeRetryMs,
   decodeTake,
   decodeTtlMs,
   earlyMs,
@@ -23,6 +24,7 @@ import {
   encodeTtlFrame,
   FrameReader,
   HEADER_LEN,
+  leaseMs,
   MAX_FRAME,
   MAX_ITEMS,
   Op,
@@ -375,6 +377,26 @@ describe("encode", () => {
     }
   });
 
+  test("leaseMs rounds up, caps at u32 and refuses nonsense", () => {
+    expect(leaseMs(1.5)).toBe(2);
+    expect(leaseMs(2 ** 40)).toBe(2 ** 32 - 1);
+    for (const bad of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => leaseMs(bad)).toThrow(RangeError);
+    }
+  });
+
+  test("a string key longer than any before it", () => {
+    const k = "é".repeat(5000);
+    expect([...encodeGetFrame(k).subarray(HEADER_LEN)]).toEqual([
+      ...toBytes(k),
+    ]);
+  });
+
+  test("the wait of a retry is a u32, and nothing else", () => {
+    expect(decodeRetryMs(new Uint8Array(le32(70_000)))).toBe(70_000);
+    expect(() => decodeRetryMs(new Uint8Array(3))).toThrow(DecodeError);
+  });
+
   test("batch frame nests one frame per item", () => {
     const f = encodeBatchFrame([
       { op: Op.Get, key: "a" },
@@ -572,6 +594,36 @@ describe("FrameReader", () => {
     const f = must(r.next());
     expect(f.body.length).toBe(big.length);
     expect(f.body[big.length - 1]).toBe(5);
+  });
+
+  test("takes chunks pushed without a read in between", () => {
+    const r = new FrameReader();
+    r.push(new Uint8Array([0, ...le32(1), 1, 0]));
+    expect(must(r.next()).body).toEqual(Uint8Array.of(1));
+    r.push(new Uint8Array([...le32(2), 2]));
+    r.push(new Uint8Array([3, 0, ...le32(1), 4]));
+    expect(must(r.next()).body).toEqual(Uint8Array.of(2, 3));
+    expect(must(r.next()).body).toEqual(Uint8Array.of(4));
+    expect(r.next()).toBeNull();
+  });
+
+  test("makes room at the front of its buffer before it grows", () => {
+    const r = new FrameReader();
+    const body = new Uint8Array(20_000).map((_, i) => i);
+    const frames = Array.from({ length: 9 }, () => [
+      ...[0, ...le32(body.length)],
+      ...body,
+    ]).flat();
+    let read = 0;
+    // Chunks that never end where a frame does.
+    for (let at = 0; at < frames.length; at += 30_001) {
+      r.push(Uint8Array.from(frames.slice(at, at + 30_001)));
+      for (let f = r.next(); f; f = r.next()) {
+        expect(f.body).toEqual(body);
+        read++;
+      }
+    }
+    expect(read).toBe(9);
   });
 
   test("rejects oversized frames", () => {

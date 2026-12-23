@@ -8,4 +8,4 @@ cargo test -p oxicache-client  # without the optional tracing feature
 bun run --cwd packages/client-ts check
 bun run --cwd packages/client-ts build
 bunx biome check
-bun test
+bun run --cwd packages/client-ts test  # with its bunfig.toml: full coverage

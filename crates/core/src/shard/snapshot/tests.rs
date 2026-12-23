@@ -208,8 +208,9 @@ fn the_time_a_save_takes_counts_against_ttls() {
     assert!(left <= 59_600, "{left}");
 }
 
-/// A wall clock an hour behind the one the file was written by: the hour is
-/// no longer to live for an entry, nor to refuse for a rate limit.
+/// A wall clock an hour behind the one of the save: the hour is no longer to
+/// live for an entry, nor to refuse for a rate limit. The time of the file is
+/// asked only if there is none in it, as something may have touched it.
 #[test]
 fn a_wall_clock_set_back_extends_nothing() {
     let _alone = TESTS.lock();
@@ -223,20 +224,38 @@ fn a_wall_clock_set_back_extends_nothing() {
     }];
     assert!(c.take_tokens(&bucket).unwrap().allowed());
     c.save(&hold(&d)).unwrap();
-    // As a clock an hour ahead of this one would have left it.
+    let whole = std::fs::read(d.file()).unwrap();
     let hour = Duration::from_secs(3_600);
-    let file = hold(&d).take().unwrap().unwrap();
-    let (mut header, _) = FileHeader::read(&file).unwrap();
-    header.wall += hour.as_millis() as i64;
-    file.write_all_at(&header.encode(), 0).unwrap();
-    file.set_modified(SystemTime::now() + hour).unwrap();
-    let mut c = Cache::for_tests(8 << 20, 1);
-    c.load(file).unwrap();
-    // The two clocks are read a moment apart, by the millisecond.
-    let left = c.ttl(b"k").unwrap().unwrap().get();
-    assert!((50_000..=60_100).contains(&left), "{left}");
-    let wait = c.take_tokens(&bucket).unwrap().retry_us;
-    assert!((50_000_000..=60_100_000).contains(&wait), "{wait}");
+    for (ahead, stamped, touched) in [
+        (true, true, false),
+        (true, false, true),
+        (false, true, true),
+    ] {
+        std::fs::write(d.file(), &whole).unwrap();
+        let file = hold(&d).take().unwrap().unwrap();
+        if ahead {
+            // As a clock an hour ahead of this one would have left it.
+            let (mut header, _) = FileHeader::read(&file).unwrap();
+            header.wall += hour.as_millis() as i64;
+            file.write_all_at(&header.encode(), 0).unwrap();
+            let later = stamp(saved_at(&file) + hour.as_millis() as i64);
+            file.write_all_at(&later, FILE_HEADER as u64).unwrap();
+        }
+        if !stamped {
+            file.write_all_at(&[0; 8 + CRC], FILE_HEADER as u64)
+                .unwrap();
+        }
+        if touched {
+            file.set_modified(SystemTime::now() + hour).unwrap();
+        }
+        let mut c = Cache::for_tests(8 << 20, 1);
+        c.load(file).unwrap();
+        // The two clocks are read a moment apart, by the millisecond.
+        let left = c.ttl(b"k").unwrap().unwrap().get();
+        assert!((50_000..=60_100).contains(&left), "{left}");
+        let wait = c.take_tokens(&bucket).unwrap().retry_us;
+        assert!((50_000_000..=60_100_000).contains(&wait), "{wait}");
+    }
 }
 
 /// Such a directory takes the snapshot, but the names in it cannot be synced.

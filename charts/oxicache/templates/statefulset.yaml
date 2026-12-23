@@ -9,6 +9,9 @@
 {{- fail (printf "zone %q: a zone is 1 to 255 letters, digits and . _ - : /" $zone) }}
 {{- end }}
 {{- $slug := include "oxicache.zoneSlug" $zone }}
+{{- if not $slug }}
+{{- fail (printf "zone %q: a zone needs a letter or a digit, for the name of its StatefulSet" $zone) }}
+{{- end }}
 {{- if hasKey $slugs $slug }}
 {{- fail (printf "zones %q and %q come to the same object name" (get $slugs $slug) $zone) }}
 {{- end }}

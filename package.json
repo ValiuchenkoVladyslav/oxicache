@@ -9,7 +9,7 @@
     "prepare": "husky",
     "check": "bun run --cwd packages/client-ts check",
     "build": "bun run --cwd packages/client-ts build",
-    "test": "bun test"
+    "test": "bun run --cwd packages/client-ts test"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.11",

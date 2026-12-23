@@ -1894,6 +1894,7 @@ impl Pages {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use parking_lot::MutexGuard;
 
     /// Every size maps to the class whose chunk is that size rounded up to
     /// [`STEP`].
@@ -2167,8 +2168,11 @@ mod tests {
     }
 
     /// A pool of its own over one unit that nothing else uses: taken
-    /// from the slab's, where it was not resident, so not in its pool.
-    fn private_page() -> (Pages, usize) {
+    /// from the slab's, where it was not resident, so not in its pool. While
+    /// the lock it comes with is held, [`maintain`] does nothing: of a unit as
+    /// empty as this one it would have it that nothing more is carved there.
+    fn private_page() -> (Pages, usize, MutexGuard<'static, Evacuations>) {
+        let quiet = EVACUATIONS.lock();
         let mut shared = PAGES.lock();
         if shared.cold.is_empty() {
             shared.map_region();
@@ -2176,7 +2180,7 @@ mod tests {
         let huge = shared.cold.pop_last().unwrap();
         let mut pages = Pages::new();
         pages.insert(huge, unit());
-        (pages, huge)
+        (pages, huge, quiet)
     }
 
     /// Undo [`private_page`]: every chunk carved from it must be back.
@@ -2191,7 +2195,7 @@ mod tests {
     /// Free extents that touch merge.
     #[test]
     fn extents_merge() {
-        let (mut pages, huge) = private_page();
+        let (mut pages, huge, _quiet) = private_page();
         let mut out = Vec::new();
         pages.carve(class_of(64).unwrap(), 8, &mut out);
         assert_eq!(out, (0..8).map(|i| huge + i * 64).collect::<Vec<_>>());
@@ -2214,7 +2218,7 @@ mod tests {
     #[cfg(all(target_os = "linux", not(miri)))]
     #[test]
     fn free_extents_shed_their_pages() {
-        let (mut pages, huge) = private_page();
+        let (mut pages, huge, _quiet) = private_page();
         let (a, _) = pages.carve_large(4096);
         let (b, _) = pages.carve_large(32 << 10);
         let (c, _) = pages.carve_large(4096);
@@ -2244,7 +2248,7 @@ mod tests {
     /// than itself whole, and only its own length of a longer one.
     #[test]
     fn large_chunks_take_a_close_hole_whole() {
-        let (mut pages, huge) = private_page();
+        let (mut pages, huge, _quiet) = private_page();
         let (a, ca) = pages.carve_large(4096);
         let (b, cb) = pages.carve_large(8192);
         assert_eq!((a, class_size(ca)), (huge, 4096));

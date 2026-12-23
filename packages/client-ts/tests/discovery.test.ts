@@ -3,7 +3,7 @@
  * over fake servers, and `dns` against a name server that answers what the
  * test tells it to.
  */
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { createSocket } from "node:dgram";
 import { dns } from "../src/dns";
 import {
@@ -411,6 +411,14 @@ describe("dns", () => {
     const found = await d.lookup();
     expect(new Set(found)).toEqual(new Set(["localhost:1", "localhost:2"]));
     expect([d.refreshMs, d.removeAfter]).toEqual([30_000, 3]);
+  });
+
+  test("a failed lookup is a warning, unless told otherwise", () => {
+    const warn = spyOn(console, "warn").mockImplementation(() => undefined);
+    const e = new Error("SERVFAIL");
+    dns({ srv: "_oxicache._tcp.x" }).onError(e);
+    expect(warn.mock.calls.map((c) => c.at(-1))).toEqual([e]);
+    warn.mockRestore();
   });
 
   test("an SRV target that cannot be a host does not cost the others", async () => {
