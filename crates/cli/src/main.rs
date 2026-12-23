@@ -23,7 +23,8 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
 struct Args {
     /// Server address, `host:port`, or the absolute path of its Unix socket;
     /// with --tls-ca the host is also the name the server's certificate must
-    /// be issued for.
+    /// be issued for. Commands go to this one server: in a cluster it has its
+    /// share of the keys, and its zone's copy of them.
     #[arg(long, env = "OXICACHE_ADDR", default_value = "127.0.0.1:4433")]
     addr: String,
     /// Shared secret presented on every connection.
@@ -171,7 +172,7 @@ struct BenchOpts {
           value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
     keys: usize,
     /// Fraction of requests that are sets (rest are gets).
-    #[arg(long, default_value_t = 0.1)]
+    #[arg(long, default_value_t = 0.1, value_parser = parse_ratio)]
     write_ratio: f64,
     #[arg(long, default_value_t = 10)]
     seconds: u64,
@@ -267,6 +268,14 @@ fn parse_duration(s: &str) -> std::result::Result<Duration, String> {
     };
     let ms = n.checked_mul(ms).ok_or("duration out of range")?;
     Ok(Duration::from_millis(ms))
+}
+
+/// A fraction, from 0 to 1: a percentage would otherwise be all writes.
+fn parse_ratio(s: &str) -> std::result::Result<f64, String> {
+    match s.parse() {
+        Ok(r) if (0.0..=1.0).contains(&r) => Ok(r),
+        _ => Err("not a fraction from 0 to 1".into()),
+    }
 }
 
 /// Runs `one` for a single item, or puts every one in a batch with `add`:
@@ -536,9 +545,24 @@ fn tls_for(host: &str, ca: Option<&std::path::Path>) -> Result<Option<Tls>> {
 /// Largest report read; the real ones are a few KiB.
 const MAX_REPORT: usize = 1 << 20;
 
+/// How long a report may take: a server that accepts and says nothing would
+/// otherwise be waited for without end.
+const REPORT_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// `GET path` (`/metrics`, `/hotkeys`) from the HTTP listener at `addr`, its
 /// body as text.
 async fn fetch(
+    path: &str,
+    addr: &str,
+    ca: Option<&std::path::Path>,
+    token: &[u8],
+) -> Result<String> {
+    tokio::time::timeout(REPORT_TIMEOUT, report_at(path, addr, ca, token))
+        .await
+        .map_err(|_| format!("{addr}: no answer in {REPORT_TIMEOUT:?}"))?
+}
+
+async fn report_at(
     path: &str,
     addr: &str,
     ca: Option<&std::path::Path>,
@@ -743,7 +767,8 @@ async fn bench(addr: &str, tls: Option<Tls>, token: &[u8], opts: BenchOpts) -> R
     tokio::spawn({
         let stop = stop.clone();
         async move {
-            tokio::time::sleep_until((start + Duration::from_secs(seconds)).into()).await;
+            // Not `start` plus it: that overflows for a run without an end.
+            tokio::time::sleep(Duration::from_secs(seconds)).await;
             stop.store(true, Relaxed);
         }
     });
@@ -768,6 +793,7 @@ async fn bench(addr: &str, tls: Option<Tls>, token: &[u8], opts: BenchOpts) -> R
                 let read_bytes = batch * (key_len + 8);
                 let mut ks: Vec<&[u8]> = Vec::with_capacity(batch);
                 let mut slots = Vec::with_capacity(batch);
+                let mut stored = Vec::with_capacity(batch);
                 // Tallied per task and summed at the end: counters shared
                 // by every task would be lines the bench threads take turns
                 // writing, on every request. `gets` counts keys read: the
@@ -798,13 +824,19 @@ async fn bench(addr: &str, tls: Option<Tls>, token: &[u8], opts: BenchOpts) -> R
                         let mut b =
                             Batch::with_capacity(if write { write_bytes } else { read_bytes });
                         if write {
+                            stored.clear();
                             for k in &ks {
-                                match ttl {
+                                stored.push(match ttl {
                                     Some(ttl) => b.set_ex_early(k, value.as_str(), ttl, early)?,
                                     None => b.set(k, value.as_str())?,
-                                };
+                                });
                             }
-                            client.batch(b).await?;
+                            let out = client.batch(b).await?;
+                            // A refused item is an error, as it is alone, and
+                            // not a request to count.
+                            for &s in &stored {
+                                out.get(s)?;
+                            }
                         } else {
                             slots.clear();
                             for k in &ks {

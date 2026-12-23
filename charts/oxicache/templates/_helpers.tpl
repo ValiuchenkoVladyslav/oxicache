@@ -36,6 +36,30 @@ helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version }}
 {{- toString $token -}}
 {{- end -}}
 
+{{/* The image. A tag of 1.10 from a values file is the number 1.1 by now, and one
+     of 20240101 is 2.0240101e+07. */}}
+{{- define "oxicache.image" -}}
+{{- if kindIs "float64" .Values.image.tag -}}
+{{- fail "image.tag is a number: put it in quotes" -}}
+{{- end -}}
+{{- .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion -}}
+{{- end -}}
+
+{{/* extraEnv, without what the chart sets too: of two variables with one name, an
+     upgrade that changes either keeps the wrong one, or none. */}}
+{{- define "oxicache.extraEnv" -}}
+{{- $own := list "OXICACHE_NAME" "OXICACHE_ZONE" "OXICACHE_TOKEN" "OXICACHE_CAPACITY" "OXICACHE_TCP_ADDR" "OXICACHE_MAX_CONNS" "OXICACHE_IDLE_TIMEOUT" "RUST_LOG" -}}
+{{- if .Values.http.enabled }}{{ $own = append $own "OXICACHE_HTTP_ADDR" }}{{ end -}}
+{{- if .Values.tls.existingSecret }}{{ $own = append $own "OXICACHE_TLS_CERT" }}{{ end -}}
+{{- if .Values.snapshot.enabled }}{{ $own = append $own "OXICACHE_SNAPSHOT" }}{{ end -}}
+{{- range .Values.extraEnv }}
+{{- if has .name $own }}
+{{- fail (printf "extraEnv: %s is set by the chart, from another of the values" .name) }}
+{{- end }}
+{{- end }}
+{{- toYaml .Values.extraEnv -}}
+{{- end -}}
+
 {{/* A size as the server takes it: a number of bytes without an exponent. */}}
 {{- define "oxicache.capacity" -}}
 {{- $capacity := .Values.capacity -}}
