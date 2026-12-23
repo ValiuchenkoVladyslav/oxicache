@@ -68,6 +68,8 @@ jobs:
       - uses: actions/checkout@v7
       - run: cargo check --locked
         working-directory: bench/engine
+      - run: cargo check --locked
+        working-directory: bench/frames
       - run: cargo test --locked
         working-directory: bench/compare/load
       - run: cargo check
