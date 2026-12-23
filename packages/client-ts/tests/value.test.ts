@@ -2,6 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { decode } from "@msgpack/msgpack";
 import { BIGINT_EXT, decodeValue, encodeValue } from "../src/value";
 
+const KEY = /type of key/;
+
 const rt = <T>(v: T): T => decodeValue<T>(encodeValue(v));
 
 describe("value codec", () => {
@@ -176,6 +178,15 @@ describe("value codec", () => {
     expect(encodeValue(2n ** 53n - 1n)[1]).toBe(BIGINT_EXT);
     expect(encodeValue(2n ** 64n)[2]).toBe(BIGINT_EXT);
     expect(encodeValue(-(2n ** 63n) - 1n)[2]).toBe(BIGINT_EXT);
+  });
+
+  test("integer keys of any size, as of a Rust map, are property names", () => {
+    const max = [0xcf, 255, 255, 255, 255, 255, 255, 255, 255];
+    expect(
+      decodeValue<unknown>(new Uint8Array([0x82, 7, 1, ...max, 2])),
+    ).toEqual({ 7: 1, "18446744073709551615": 2 });
+    // One that no property can be called.
+    expect(() => decodeValue(new Uint8Array([0x81, 0xc3, 1]))).toThrow(KEY);
   });
 
   test("an encode re-entered from a getter still writes int64", () => {

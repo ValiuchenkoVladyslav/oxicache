@@ -652,4 +652,5 @@ With one zone all of this comes to what the ring alone says.
    0 — because on the wire 0 means the entry never expires. The shipped clients do.
 10. Give up a connection that brings nothing for some seconds while requests wait on it. A machine
     that lost its power or its network does not hang up. The shipped clients take 5 s, and more for
-    a large request.
+    a large request. Have the system forget what it has not delivered (`SO_LINGER` of 0) before you close
+    it: it goes on trying for minutes, and a write that failed would come after those made since.

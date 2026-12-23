@@ -18,6 +18,7 @@ import {
   type ClusterOptions,
   cluster,
   DecodeError,
+  decodeValue,
   encodeValue,
   IdentityError,
   MovedError,
@@ -898,15 +899,53 @@ describe("what callers do not wait for", () => {
     c.close();
   });
 
+  test("fails with the server it waits for, not after another silence each", async () => {
+    const { h, c } = await two({ failover: { failures: 2, retryMs: NEVER } });
+    let asked = 0;
+    h.request = async () => {
+      asked++;
+      await Bun.sleep(20);
+      throw new Error("silent");
+    };
+    const calls = Array.from({ length: 5 }, (_, i) => [
+      c.set("k", i),
+      c.del("k"),
+      c.batch([op.set("k", i)]),
+    ]);
+    for (const { status } of await Promise.allSettled(calls.flat()))
+      expect(status).toBe("rejected");
+    // As many as it takes to drop it.
+    expect(asked).toBe(2);
+    await c.set("k", 9);
+    expect(await c.get<number>("k")).toBe(9);
+    c.close();
+  });
+
+  test("a lease set comes before an expire made after it", async () => {
+    const { h, o, c } = await two();
+    const request = h.request.bind(h);
+    h.request = async (frame, to) => {
+      if (frame[0] === Op.LeaseSet) await Bun.sleep(10);
+      return request(frame, to);
+    };
+    const set = c.set("k", 1, { lease: 1n });
+    expect(await c.expire("k", 5000)).toBe(true);
+    await set;
+    await c.flush();
+    expect([h.ttls.get("k"), o.ttls.get("k")]).toEqual([5000, 5000]);
+    c.close();
+  });
+
   test("a lease set does not overtake what came after it", async () => {
     const { h, o, c } = await two();
     const gate = holding(h, (x) => x === Op.LeaseSet);
     const after = async (key: string, next: () => Promise<unknown>) => {
       const set = c.set(key, 1, { lease: 1n });
       await until(() => gate.held() === 1);
-      await next();
+      const later = next();
       gate.letGo();
       expect(await set).toBe(true);
+      await later;
       await c.flush();
       return o.store.get(key);
     };
@@ -960,6 +999,40 @@ describe("what callers do not wait for", () => {
     await gone;
     await c.flush();
     expect([h.store.has("gone"), o.store.has("gone")]).toEqual([false, false]);
+    c.close();
+  });
+
+  test("a lease set away from home is copied unless home changed the key", async () => {
+    const { h, o, c } = await two({ zone: "o" });
+    const add = () => c.add("k", 2);
+    const batch = () => c.batch([op.get("j"), op.add("k", 2)]);
+    const getdel = () => c.getdel("k");
+    /** What the zones have after `calls` that overlap a lease set of 1, if the
+     * home zone had `old`. */
+    const after = async (
+      old: number | null,
+      ...calls: (() => Promise<unknown>)[]
+    ) => {
+      h.store.clear();
+      o.store.clear();
+      if (old !== null) h.store.set("k", encodeValue(old));
+      const set = c.set("k", 1, { lease: 1n });
+      await Promise.all([set, ...calls.map((call) => call())]);
+      await c.flush();
+      return [h, o].map(({ store }) => {
+        const value = store.get("k");
+        return value && decodeValue<number>(value);
+      });
+    };
+    expect(await after(0, add)).toEqual([1, 1]);
+    expect(await after(0, batch)).toEqual([1, 1]);
+    expect(await after(null, getdel)).toEqual([1, 1]);
+    expect(await after(0, add, batch)).toEqual([1, 1]);
+    expect(await after(null, add)).toEqual([2, undefined]);
+    expect(await after(null, batch)).toEqual([2, undefined]);
+    expect(await after(0, getdel)).toEqual([undefined, undefined]);
+    expect(await after(0, add, getdel)).toEqual([undefined, undefined]);
+    expect(await after(0, add, () => c.set("k", 3))).toEqual([3, 3]);
     c.close();
   });
 
