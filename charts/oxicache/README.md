@@ -38,19 +38,55 @@ _oxicache._tcp.cache-oxicache.prod.svc.cluster.local
   some way above it, and at twice it where values may turn from small to large all at once: with a full
   cache of 8-byte values and then 20 KB ones as fast as they could be sent, servers of 128 MiB to 1 GiB
   peaked at 1.4 to 2 times their `capacity`, and were back within it after two to six seconds.
-- **More servers.** `replicas` can change at any time. A key that moves to another server is read from
-  another zone if that has it. All zones change at once, so some keys move in every one and are missed. To
-  miss none, change one zone at a time with `kubectl scale`, refill in between, and then `helm upgrade`.
-- **More zones.** A new zone starts empty and is filled by writes, and by leases on its misses. The home
-  zone is the one that sorts first: adding one before it moves counters, locks and rate limits to it, and
-  those start anew.
+- **More servers.** `replicas` can change at any time, unless there is a snapshot. A key that moves to
+  another server is read from another zone if that has it. All zones change at once, so some keys move in
+  every one and are missed. To miss none, change one zone at a time with `kubectl scale`, refill in
+  between, and then `helm upgrade`.
+- **More zones.** A new zone starts empty. It is filled by writes, and by reads, which copy what they miss
+  from another zone. The home zone is the one that sorts first: adding one before it moves counters, locks
+  and rate limits to it, and those start anew.
 - **A zone without pods.** One that has none left with an address (scaled to 0, or all of its nodes gone)
   leaves DNS, and clients that follow DNS take it for removed after three lookups. If it was the home zone,
   the next one is home until it is back. Pods that are down but still there keep it.
-- **Upgrades** restart one server in each zone at a time, but do all zones at once, so some keys are missed in
-  every zone. `snapshot.enabled` keeps what the servers held.
-- **Snapshots later.** Kubernetes does not let `helm upgrade` change a StatefulSet's volumes. To change
-  `snapshot.enabled`, `size` or `storageClass` on a release, first delete its StatefulSets, and with them
-  the pods and what they hold in memory: `kubectl delete statefulset -l app.kubernetes.io/instance=cache`.
-  The upgrade makes them anew. A volume that is there already stays as it is.
-- **A new certificate** in the Secret is used after `kubectl rollout restart`.
+- **Snapshots** are for a single server, and the chart refuses `snapshot.enabled` with more: one of several
+  would come back with keys that were deleted while it was away. Kubernetes does not let `helm upgrade`
+  change a StatefulSet's volumes. To change `snapshot.enabled`, `size` or `storageClass` on a release,
+  first delete its StatefulSets, and with them the pods and what they hold in memory: `kubectl delete
+  statefulset -l app.kubernetes.io/instance=cache`. The upgrade makes them anew. A volume that is there
+  already stays as it is.
+- **A new certificate** in the Secret is used once the pods are replaced, as in an upgrade.
+
+## Upgrades
+
+A server that restarts is empty, and what it held is only in the other zones. So with several zones
+`helm upgrade` replaces no pod: go zone by zone, the home zone (the first by name) last.
+
+1. Upgrade the release. Nothing restarts yet, but a pod that is recreated from now on is a new one.
+
+   ```sh
+   helm upgrade cache charts/oxicache --reuse-values --set image.tag=0.2.0
+   ```
+
+2. Replace a few servers of one zone, and wait until they are ready.
+
+   ```sh
+   kubectl delete pod cache-oxicache-eu-1b-0
+   ```
+
+   ```sh
+   kubectl wait --for=condition=Ready pod/cache-oxicache-eu-1b-0 --timeout=120s
+   ```
+
+3. Wait until reads hit there again (`oxicache_get_hits_total` against `oxicache_get_misses_total` in
+   `/metrics`) and the load on what is behind the cache is back to normal. Then go on with the next few
+   of the zone.
+4. Before the next zone, wait for about as long as your entries live, or until `oxicache_items` is close
+   to what the other zones have. **A good hit rate is not enough here**: what a read copies from the other
+   zone stays for a minute at most, and only what was written since is there to stay. What the first zone
+   does not hold by then is lost with the second.
+
+The servers of the home zone take counters, locks and rate limits with them, which start anew. A new token
+or anything else that changes the pods goes the same way.
+
+With one zone Kubernetes restarts the servers one after another by itself, and each loses its keys. If the
+source cannot take that, set `updateStrategy=OnDelete` and pace it as above.

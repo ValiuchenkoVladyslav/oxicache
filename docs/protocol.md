@@ -570,9 +570,9 @@ so the recipe is fixed:
 - points are sorted by hash, and of two points with the same hash only the one whose server name
   sorts first (by bytes) survives, so the ring does not depend on the order the servers were
   listed in;
-- a key belongs to the first point at or after `hash(key)`, wrapping round the end. When failover
-  has taken a server out of the ring, the key goes to the next point clockwise whose server is
-  live.
+- a key belongs to the first point at or after `hash(key)`, wrapping round the end. While that
+  server is down, the home zone (below) and a cluster of one zone go on to the next point clockwise whose
+  server is up. In every other zone the key has no server until its own is back.
 
 The **name** is the ring identity, hashed as it is, without any normalisation. It comes from the
 server, so clients may reach one at different addresses, such as its TCP and its HTTP port, or a
@@ -596,7 +596,7 @@ refuses the token, is still of the zone it last said. One that is no longer list
 | op | where it goes |
 |---|---|
 | `GET`, `TTL` | the own zone; on a miss or an error, one other: the home zone, or the next by name if the own one is home |
-| `LEASEGET` | the own zone; another only on an error |
+| `LEASEGET` | the own zone; another on an error. With a lease in hand, a `GET` to that other, and the lease goes to the caller only if that misses too |
 | `SET`, `SETEX`, `SETXF`, `EXPIRE`, `PERSIST` | every zone that is up; waits for the own one |
 | `DEL` | every zone that is up; waits for all of them, and fails if one does not confirm |
 | `LEASESET` | the zone that gave the lease; if accepted, a plain write to the others |
@@ -604,15 +604,18 @@ refuses the token, is still of the zone it last said. One that is no longer list
 | `TAKE` | the home zone |
 | `BATCH` | each item as it would go alone |
 
+While the key's server in the own zone is down, the first zone by name where it is up takes the own one's
+place, each by its own ring. If it is up nowhere, the home zone's stand-in does.
+
 What makes this answer one client as a single server would:
 
 - **Order.** Requests that nobody waits for still go out before what the caller asks next, on the same
   connection. Over HTTP, which has no order between requests, the next one for the key waits. Of writes
   and deletes of one key that overlap, the same is last in every zone.
 - **Deleted copies.** After a change at home, a `GET` elsewhere misses and falls back to the home zone.
-  The copies are deleted as well when the answer was lost and the change may have been made. Such a
-  delete is sent once more if its connection was lost, and goes to the server that has the key now if
-  another one is at the address: it may have come back with copies of its own.
+  The copies are deleted as well when the answer was lost and the change may have been made. A delete that
+  is lost is repeated (see Missed changes), and goes to the server that has the key now if another one is
+  at the address.
 - **Misses that are not.** `EXPIRE` and `PERSIST` that find no key in the own zone take the answer of
   the zone a `GET` would fall back to. In a batch they wait for that zone in any case.
 - **Leased values.** The plain writes after a `LEASESET` go out later than it did, so they are left out
@@ -620,11 +623,31 @@ What makes this answer one client as a single server would:
   sent since is sent again after them. The requests of *another* client may still be overtaken: a lease
   guards one zone.
 - **Early refresh.** A `GET` that draws an early `NotFound` is a miss like any other, so the other zone
-  draws as well, and the caller is told to refresh only if both do. A `LEASEGET` draws once.
+  draws as well, and the caller is told to refresh only if both do. A `LEASEGET` draws once: before a
+  client looks in the other zone it asks its own with a `TTL`, and if the key is still there the lease is for
+  an early refresh and goes to the caller.
 - **Batches.** Items for one key keep their order. A batch in which an item depends on what comes of an
   earlier one, such as a `GET` after an `INCR`, takes more than one round trip. What the caller asks
   before such a batch is done may take effect in the middle of it. The Rust client sends nothing more of a
   batch that is dropped; TypeScript cannot tell that a caller stopped waiting.
+
+What keeps the zones alike when servers fail:
+
+- **Copies.** What a read finds in the other zone only is stored in the first with an `ADD`, which replaces
+  nothing, or if it holds the lease there with a `LEASESET`, which ends it. The TTL is what the original
+  has left (from a `TTL` in one `BATCH` with the `GET`), 60 s at most. An integer is not copied: it may be
+  a counter, and those are the home zone's alone. (One that a lease finds is, except into the home zone;
+  there the caller gets the lease.) A client copies nothing it has changed itself since it read. As copies
+  are short, a `TTL` that answers 60 s or less asks the other zone too, and the longer of the two counts.
+- **Servers that are down** are sent a `PING` every so often and no request. A refused connection is enough
+  to take one for down, other failures take several in a row.
+- **Missed changes.** For each server a client keeps the keys of the writes and deletes it did not confirm,
+  each key once and 32 MiB in all. Before it uses the server again it sends it a `DEL` for each, unless it
+  has changed the key again since. If the server still had one, that was an old value that another zone may
+  have copied, so the key is deleted in every zone. At home the server that stood in is sent the `DEL` too.
+  A server that is up but failed to confirm is told at once, and then every second.
+- **Confirmation.** A client can be told how many zones have to confirm a write or delete. A server that
+  stands in for the key's own does not count.
 
 The zone that gave a lease goes with the token: the shipped clients show it as one number, the server's
 token plus the ring hash of the zone's name shifted left by 64 bits.
@@ -656,3 +679,4 @@ With one zone all of this comes to what the ring alone says.
     that lost its power or its network does not hang up. The shipped clients take 5 s, and more for
     a large request. Have the system forget what it has not delivered (`SO_LINGER` of 0) before you close
     it: it goes on trying for minutes, and a write that failed would come after those made since.
+11. Do not try a server that is down with requests: one that hangs stalls each of them. `PING` it.

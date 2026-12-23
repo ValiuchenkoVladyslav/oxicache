@@ -51,7 +51,7 @@ Each setting is a flag or an environment variable; the flag wins.
 | `--http-addr` | `OXICACHE_HTTP_ADDR` | off | HTTP listener: the API, `/metrics`, `/hotkeys`, `/health` |
 | `--unix-socket` | `OXICACHE_UNIX_SOCKET` | off | also listen on a Unix socket at this path |
 | `--tls-cert` | `OXICACHE_TLS_CERT` | off | PEM with certificate chain and key; the TCP and HTTP listeners then speak TLS |
-| `--snapshot` | `OXICACHE_SNAPSHOT` | off | keep the cache in this file across restarts |
+| `--snapshot` | `OXICACHE_SNAPSHOT` | off | keep the cache in this file across restarts; [for a single server only](#snapshots) |
 | `--max-conns` | `OXICACHE_MAX_CONNS` | `10000` | open connections, of all listeners together |
 | `--idle-timeout` | `OXICACHE_IDLE_TIMEOUT` | `300` | seconds until a silent connection is closed |
 
@@ -63,12 +63,10 @@ The same unit does for every machine:
 
 ```ini
 [Service]
-ExecStart=/usr/local/bin/oxicache-server --capacity 4G --snapshot /var/lib/oxicache/snapshot
+ExecStart=/usr/local/bin/oxicache-server --capacity 4G
 EnvironmentFile=/etc/oxicache/env
 Environment=GLIBC_TUNABLES=glibc.malloc.tcache_count=1024
 ExecReload=/bin/kill -HUP $MAINPID
-TimeoutStopSec=30
-StateDirectory=oxicache
 ```
 
 ```sh
@@ -128,10 +126,15 @@ one stays.
 
 With `--snapshot` the cache is saved on SIGTERM or SIGINT and loaded at the next start.
 
+**Use it only if there is exactly one server.** One of several misses what clients change while it is
+away, and would come back with values that were deleted. Without a snapshot it comes back empty and
+[fills up from the other zone](#when-something-fails). Servers do not know of each other, so nothing but the
+Helm chart checks this.
+
 - Give the server time to save before it is killed (`docker stop -t`, `TimeoutStopSec`,
   `terminationGracePeriodSeconds`), or it starts empty.
-- Each server needs a file of its own, in a directory that exists and has room for the cache. The
-  file is LZ4-compressed where that helps, but not on tmpfs. An older server cannot load it.
+- The file needs a directory that exists and has room for the cache; in the systemd unit,
+  `StateDirectory=oxicache` makes one for `--snapshot /var/lib/oxicache/snapshot`. The file is LZ4-compressed where that helps, but not on tmpfs. An older server cannot load it.
 - Saving and loading take a few MiB more memory than the capacity, on tmpfs with the file counted.
 - The file holds the cached data unencrypted.
 
@@ -260,8 +263,8 @@ there is nothing to set up, and it expires once it is full again.
 
 Every server has a name and a zone, and tells clients both. Clients need the addresses only.
 
-- **Within a zone**, servers split the keys. If one fails, the others in its zone take its keys.
-- **Each zone holds a full copy.** If a zone cannot answer, another one can.
+- **Within a zone**, servers split the keys.
+- **Each zone holds a full copy.** What a server that is down had is read from another zone.
 
 | servers | what you get |
 |---|---|
@@ -270,9 +273,10 @@ Every server has a name and a zone, and tells clients both. Clients need the add
 | 1 in `a`, 1 in `b` | two copies |
 | 2 in `a`, 2 in `b` | two copies, each split two ways |
 
-Another server in a zone adds capacity. Another zone adds a copy, and one more write per `set`. Leave
-spare capacity in each zone: when a server fails, its hot keys go to the next one. Each client process
-opens one connection per server, in every zone, which counts towards `--max-conns`.
+Another server in a zone adds capacity. Another zone adds a copy, and one more write per `set`.
+Leave spare memory and capacity in each zone: when a server fails, another zone answers for its
+keys. Each client process opens one connection per server, in every zone, which counts towards
+`--max-conns`.
 
 ```rust
 // Cluster::connect(addresses, token) is the short form
@@ -299,6 +303,12 @@ const cache = await cluster({
 
 A client that is told no zone reads from the one that has answered fastest so far.
 
+`confirm` is how many zones have to confirm a `set`, `del`, `expire` or `persist`: a number, or all of them
+(`.confirm(Confirm::All)`, `confirm: "all"`). If fewer do, the call fails with `Error::Unconfirmed` or an
+`UnconfirmedError` that names the zones that are missing, and can be repeated. Ask for all in a process
+that ends with the request, as in a Lambda: it is not there later to
+[make up for what a server missed](#when-something-fails). While a zone is down every such call fails.
+
 ### What goes where
 
 The *own* zone is the client's. The *home* zone is the one whose name sorts first, up or not, and is the
@@ -307,8 +317,8 @@ same for every client.
 | operation | where it goes |
 |---|---|
 | `get`, `ttl` | own zone; on a miss or an error, one other zone |
-| `get` with a lease | own zone; another only on an error |
-| `set`, `expire`, `persist` | every zone; waits for the own one |
+| `get` with a lease | the same; the lease is the own zone's, for what neither has |
+| `set`, `expire`, `persist` | every zone; waits for the own one, or as many as `confirm` says |
 | `del` | every zone; waits for all that are up, and fails if one does not confirm |
 | `set` with a lease | the zone that gave the lease, then the others |
 | add, `getdel`, `incr`, `decr` | home zone; if it changed the key, the other copies are deleted |
@@ -317,26 +327,51 @@ same for every client.
 
 `cache.flush()` waits for what calls did not: the writes to the other zones.
 
+What a read finds in the other zone only, it copies into its own, unless something is there by then. The
+copy lives for a minute at most, and no longer than the original. Integers are left out, as they may be
+counters.
+
 With several zones, `early` refreshes less often than with one: a `get` that is told to refresh in its own
 zone asks another first, which decides for itself. To have hot keys refreshed early, read them with a
 lease, which asks one zone only.
 
 ### When something fails
 
-- **One server:** its zone's other servers take its keys. Reads that miss there try another zone.
+- **One server:** its keys are read from another zone, wherever they are there. In the home zone its
+  neighbours take over what only that zone decides: locks, counters and rate limits start anew there.
+  With one zone they take over everything.
 - **A whole zone:** reads and writes use the remaining ones.
 - **The whole home zone:** add, `getdel`, counters and rate limits fail until it returns. A client
   that *starts* while the whole home zone is down has never heard of it and takes the next zone for
   home, until a server of it answers. So does one that follows DNS, once no server of the home zone was in
   three answers in a row: list servers that are down for as long as they are to come back.
 
-A server that says nothing for 5 s while calls wait for it has failed too, as one that lost its power or
-its network does. Those calls wait that long, and so do those that try it again every `retry`. Set the
-limit with `Tcp::silence` or `silenceMs`.
+A server is taken for down at once if it refuses the connection, and else after `failures` in a row. One
+that says nothing for 5 s while calls wait for it has failed too, as one that lost its power or its network
+does; set the limit with `Tcp::silence` or `silenceMs`. The calls that find that out wait that long. After
+that none goes there: a ping every `retry` finds out when it is back.
 
-Zones can drift apart. One that could not be reached misses writes and deletes, and may come back with
-old values. Nothing repairs that, so give entries a TTL. A client also leaves out writes to another zone
-that would put more than 64 MiB in line for one server.
+**A server that comes back** is empty, or has missed changes if only the network was cut. A client remembers
+the keys of every write and delete that a server did not confirm, up to 32 MiB of them. Before it uses the
+server again it deletes them there, and in every zone if the server still had one, as that old value may have
+been copied. The next read fills them again.
+
+**Give entries a TTL** all the same. It is all that clears an old value when:
+
+- the network was cut and the client that made the change has ended, and its list with it;
+- the list was full;
+- another client reads from a server that was cut off, until the one that made the change has reached it;
+- a value was copied at the moment another client deleted it. That copy is gone within a minute.
+
+And some things are lost whatever clients do:
+
+- If all zones are down at once, so is everything, and the source takes the full load.
+- With one zone, each restart loses that server's keys, as there is nowhere to read them from.
+
+**To upgrade,** restart a few servers at a time and one zone after another. A good hit rate in the zone you
+have restarted does not mean that it has its copy back: what it copied goes after a minute, and only what
+was written since stays. So wait about as long as your entries live before the next zone, or watch the load
+on the source as you go on. The [chart's README](charts/oxicache/README.md#upgrades) has the steps.
 
 Two clients that change one key at once can leave each zone with the value of another. That goes for
 leases too: the value reaches the other zones a moment after the lease's own, where it may land after a
@@ -385,6 +420,9 @@ const cache = await cluster({
 await cache.set("user:7", user);
 ctx.waitUntil(cache.flush()); // the runtime stops with the request
 ```
+
+A client that ends with the request cannot repeat later what a server missed. Set `confirm: "all"` where an
+old value would do harm, and handle the error.
 
 ## Development
 

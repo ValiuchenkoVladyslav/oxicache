@@ -11,6 +11,17 @@ Clients in the cluster find all of them under one name:
 A client reads from the zone in its OXICACHE_ZONE, or without one from the zone
 that answers it fastest.
 
+{{- if and .Release.IsUpgrade (gt (len .Values.zones) 1) (ne (.Values.updateStrategy | default "") "RollingUpdate") }}
+
+The servers run on as they were. If this upgrade changes their pods, replace
+them one zone after another, in this order, or no key keeps a copy:
+{{ range .Values.zones | toStrings | sortAlpha | reverse }}
+  kubectl -n {{ $.Release.Namespace }} delete pod -l app.kubernetes.io/instance={{ $.Release.Name }},oxicache/zone={{ include "oxicache.zoneSlug" . }}
+{{- end }}
+
+How to go by a few servers at a time, and what to wait for in between, is under "Upgrades" in the chart's README.
+{{- end }}
+
 The token:
 
   kubectl -n {{ .Release.Namespace }} get secret {{ include "oxicache.tokenSecret" . }} -o jsonpath='{.data.{{ .Values.token.key | replace "." "\\." }}}' | base64 -d

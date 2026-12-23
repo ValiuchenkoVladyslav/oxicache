@@ -95,8 +95,16 @@ jobs:
       - run: |
           helm lint --strict charts/oxicache --set token.value=ci
           helm template cache charts/oxicache --set 'zones={a,eu/b}' --set token.existingSecret=t \
-            --set tls.existingSecret=c --set http.enabled=true --set snapshot.enabled=true \
+            --set tls.existingSecret=c --set http.enabled=true \
             --set zoneNodeLabel=topology.kubernetes.io/zone >/dev/null
+          helm template cache charts/oxicache --set token.value=ci --set snapshot.enabled=true |
+            grep -F 'value: /data/snapshot'
+          # Several zones are upgraded one by one; a single one by Kubernetes.
+          test "$(helm template cache charts/oxicache --set token.value=ci --set 'zones={a,b}' |
+            grep -c 'type: OnDelete')" = 2
+          helm template cache charts/oxicache --set token.value=ci | grep 'type: RollingUpdate'
+          helm template cache charts/oxicache --set token.value=ci --is-upgrade --set 'zones={a,eu/b}' \
+            --set updateStrategy=RollingUpdate | grep 'type: RollingUpdate'
           # Numbers, which a values file makes floats of.
           printf 'capacity: 4294967296\ntoken: {value: "123456"}\n' |
             helm template cache charts/oxicache -f - | grep -F 'value: "4294967296"'
@@ -108,7 +116,9 @@ jobs:
             grep -xE '  name: a{38}'
           # What would come out as something else, or be lost in an upgrade.
           for values in 'image: {tag: 1.10}' 'extraEnv: [{name: RUST_LOG, value: debug}]' \
-            'zones: [_]'; do
+            'zones: [_]' 'updateStrategy: Recreate' \
+            '{zones: [a, b], snapshot: {enabled: true}}' \
+            '{replicas: 2, snapshot: {enabled: true}}'; do
             if echo "$values" | helm template cache charts/oxicache --set token.value=ci -f - >/dev/null; then
               echo "accepted: $values"; exit 1
             fi
