@@ -1803,6 +1803,42 @@ mod tests {
         });
     }
 
+    /// The index of a cache of small entries does not stay once large ones
+    /// have taken their place: they would be left half the capacity for good.
+    #[test]
+    #[cfg_attr(miri, ignore = "slow: hundreds of thousands of entries")]
+    fn large_entries_get_what_the_index_of_small_ones_took() {
+        alone(
+            "large_entries_get_what_the_index_of_small_ones_took",
+            || {
+                let c = Cache::for_tests(32 << 20, 4);
+                let tend = || {
+                    c.rebalance();
+                    c.relocate();
+                    while c.migrate() {}
+                    epoch::pin().flush();
+                    slab::flush_thread_cache();
+                    c.settle();
+                };
+                for i in 0..600_000u32 {
+                    c.set(&i.to_be_bytes(), b"12345678").unwrap();
+                    if i % 50_000 == 0 {
+                        tend();
+                    }
+                }
+                let value = vec![7u8; 20_000];
+                for i in 0..30_000u32 {
+                    c.set(&(!i).to_be_bytes(), &value).unwrap();
+                    if i % 200 == 0 {
+                        tend();
+                    }
+                }
+                let used = c.used_bytes() >> 20;
+                assert!(used > 23, "{used} MiB of 32");
+            },
+        );
+    }
+
     /// Values of ~45 KiB, whose chunks go back to the slab's pool when
     /// freed: the pool then holds far more than chunks take from it, and
     /// the emptiest of the slab's units are evacuated.

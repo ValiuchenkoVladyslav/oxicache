@@ -5334,3 +5334,26 @@ different moments of a second:
 - The other traces at full speed, and Pogocache's without its writes held back.
 - Many connections with large values under way.
 - Expiry under load, and how soon the memory of what expired is used again.
+
+## An index that shrinks (2026-12-23)
+
+The index only ever grew. A cache full of small values that went on with large ones kept the index of the
+small ones for good, and `rebalance`, which takes what is resident outside the slab off the entries'
+budget, held that at its floor of half the capacity: the large ones got half of the cache, and at small
+sizes the process stayed over its capacity all the same. Now a table with room for sixteen times its
+entries is replaced by one with room for twice as many, by the steps it grows in, on the crawler's thread.
+Only a table that empties that far is touched, so no path of a request changes.
+
+8-byte values until the cache is full, then 20 KB ones from four connections at full speed for 12 to 14 s,
+one run each:
+
+| capacity | | peak MiB | at the end: resident | charged to entries |
+|---|---|---|---|---|
+| 128 MiB | before | 255 | 129-145 | 64 |
+| | after | 251 | 126-140 | 78-89 |
+| 512 MiB | before | 762 | 521 | 383 |
+| | after | 810 | 535 | 472 |
+
+The peak is as it was: the large values come faster than the memory of the small ones can go, and the
+index can shrink only once most of those are gone. At 1 GiB it was 1,382 MiB, and the process was back
+within its capacity after six seconds.

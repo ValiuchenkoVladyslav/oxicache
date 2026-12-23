@@ -37,6 +37,10 @@
 //! half that load displaces an occupant of its home bucket instead. Keys
 //! crafted to share buckets therefore cost at most the two buckets they
 //! land in, and the table stays bounded by the number of live entries.
+//!
+//! It shrinks when few entries are left of many ([`Index::shrink`]): a cache
+//! full of small values that goes on with large ones would otherwise keep, for
+//! good, the memory of an index for all of the small ones.
 
 use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
@@ -52,6 +56,10 @@ const SLOTS: usize = 8;
 const MIN_BUCKETS: usize = 64;
 /// Grow when the table is this full (in eighths).
 const MAX_LOAD_EIGHTHS: usize = 7;
+/// Shrink when the table has room for this many times its entries, to one
+/// with room for twice as many or a little more: it takes that many inserts to
+/// grow again, or half of them to leave to shrink again.
+const SPARSE: usize = 16;
 const MAX_KICKS: usize = 256;
 const PTR_BITS: u32 = 48;
 const PTR_MASK: u64 = (1 << PTR_BITS) - 1;
@@ -605,6 +613,12 @@ impl Deref for EntryRef<'_> {
     }
 }
 
+/// Buckets that take `entries` before the table grows, rounded up to a power
+/// of two by [`Table::new`].
+fn buckets_for(entries: usize) -> usize {
+    entries * 8 / MAX_LOAD_EIGHTHS / SLOTS + 1
+}
+
 impl Index {
     pub fn new() -> Self {
         Self::with_room(0)
@@ -613,7 +627,7 @@ impl Index {
     /// An index that takes `entries` without growing: while it does, the
     /// table it outgrew is in memory as well.
     pub fn with_room(entries: usize) -> Self {
-        let buckets = entries * 8 / MAX_LOAD_EIGHTHS / SLOTS + 1;
+        let buckets = buckets_for(entries);
         Self {
             r: ReadHot {
                 table: AtomicPtr::new(Box::into_raw(Box::new(Table::new(buckets)))),
@@ -891,6 +905,19 @@ impl Index {
         self.migrating(guard)
     }
 
+    /// Start a resize to a smaller table if this one is nearly empty
+    /// ([`SPARSE`]) and not being resized. The entries move as when it grows,
+    /// and the ghosts are forgotten as they are then. Returns whether it did.
+    pub fn shrink(&self, _wr: &mut Writer, guard: &Guard) -> bool {
+        let len = self.w.len.load(Relaxed);
+        let has = self.load(guard).buckets.len();
+        if self.migrating(guard) || has < buckets_for(len * SPARSE).max(MIN_BUCKETS * SPARSE) {
+            return false;
+        }
+        self.replace(buckets_for(len * 2));
+        true
+    }
+
     /// Whether a resize is under way.
     pub fn migrating(&self, guard: &Guard) -> bool {
         self.load_old(guard).is_some()
@@ -1061,10 +1088,14 @@ impl Index {
         if !self.migrate(usize::MAX, guard) {
             return self.rebuild(wr, guard);
         }
+        self.replace(self.load(guard).buckets.len() * 2);
+    }
+
+    /// Have an empty table of `buckets` buckets or more for the live one, whose
+    /// entries [`migrate`](Self::migrate) then moves. Not during a resize.
+    fn replace(&self, buckets: usize) {
         let old = self.r.table.load(Acquire);
-        // SAFETY: valid under the guard; single writer.
-        let n = unsafe { &*old }.buckets.len() * 2;
-        let fresh = Box::into_raw(Box::new(Table::new(n)));
+        let fresh = Box::into_raw(Box::new(Table::new(buckets)));
         self.w.cursor.store(0, Relaxed);
         self.moving(|| {
             self.r.old.store(old, Release);
@@ -1587,6 +1618,55 @@ mod tests {
                         }
                     }
                 }
+            },
+        );
+    }
+
+    /// Few entries left of many are moved to a smaller table, with readers at
+    /// them and writes in between, and it can grow again.
+    #[test]
+    #[cfg_attr(miri, ignore = "slow: thousands of entries, three times over")]
+    fn a_nearly_empty_table_shrinks() {
+        with_readers(
+            |_, _, _| {},
+            |idx, w| {
+                let n = 60_000;
+                let k = |i: usize| format!("k{i}");
+                let buckets = || idx.load(&epoch::pin()).buckets.len();
+                let mut small = usize::MAX;
+                for _ in 0..3 {
+                    for i in 0..n {
+                        let g = epoch::pin();
+                        assert!(!idx.shrink(w, &g), "at {i}");
+                        idx.insert(w, h(k(i).as_bytes()), e(&k(i), "x"), &g);
+                    }
+                    while idx.migrate_some(w, 64, &epoch::pin()) {}
+                    let full = buckets();
+                    assert!(!idx.shrink(w, &epoch::pin()), "it is full");
+                    for i in 0..n {
+                        let g = epoch::pin();
+                        let old = idx.remove(w, h(k(i).as_bytes()), k(i).as_bytes(), &g);
+                        retire(old.unwrap(), &g);
+                    }
+                    assert!(idx.shrink(w, &epoch::pin()));
+                    let mut i = 0;
+                    while idx.migrate_some(w, 8, &epoch::pin()) {
+                        let g = epoch::pin();
+                        assert!(!idx.shrink(w, &g), "one resize at a time");
+                        idx.insert(w, h(k(i).as_bytes()), e(&k(i), "y"), &g);
+                        i += 1;
+                    }
+                    assert!(buckets() * SPARSE / 4 <= full, "{} of {full}", buckets());
+                    assert!(!idx.shrink(w, &epoch::pin()), "it is small");
+                    assert_eq!(idx.len(), 200 + i);
+                    let g = epoch::pin();
+                    for i in 0..i {
+                        let got = idx.get(h(k(i).as_bytes()), k(i).as_bytes(), &g);
+                        assert_eq!(got.expect("lost").value(), b"y");
+                    }
+                    small = small.min(buckets());
+                }
+                assert!(small < n / SLOTS);
             },
         );
     }
