@@ -37,6 +37,7 @@ export type { Discovery } from "./discovery.js";
 export {
   DEFAULT_FAILOVER,
   type Failover,
+  type Opening,
   type OpenServer,
 } from "./servers.js";
 export {

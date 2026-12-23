@@ -65,6 +65,10 @@ export type ClusterOptions = ClusterServers & {
    * its token and `tls`, and may differ between them; what is the cluster's
    * is an option beside this one.
    *
+   * Return the promise of `tcp` itself, not that of an `async` function around
+   * it: only so can a cluster that is closed give up a connection still being
+   * made, which keeps the process alive for seconds otherwise.
+   *
    * Called again on retry if the last attempt never connected, and when the
    * transport it gave has died for good (`Transport.isDead`: a refused token,
    * a server that stopped speaking the protocol), which is closed and replaced

@@ -28,6 +28,7 @@ import {
   Status,
   type Transport,
 } from "../src/index";
+import { timedOut } from "../src/transport";
 import { http } from "../src/transport/http";
 import { tcp } from "../src/transport/tcp";
 import type { Reply } from "../src/wire";
@@ -38,6 +39,7 @@ import { connect, startServer, type TestServer } from "./server";
 const NO_ANSWER = /no server answered/;
 const NAMED = /all named "n"/;
 const ROUTE = /needs a route/;
+const NOT_SENT = /not sent to h1/;
 /** Longer than any test. */
 const NEVER = 3_600_000;
 
@@ -918,6 +920,93 @@ describe("what callers do not wait for", () => {
     expect(asked).toBe(2);
     await c.set("k", 9);
     expect(await c.get<number>("k")).toBe(9);
+    c.close();
+  });
+
+  test("fails with the call it waits for if no server is ever dropped", async () => {
+    const { h, o, c } = await two({ failover: null });
+    const real = h.request.bind(h);
+    let asked = 0;
+    let isSilent: boolean = true;
+    const falling: Fake["request"] = async (frame, to) => {
+      if (!isSilent) return real(frame, to);
+      asked++;
+      await Bun.sleep(20);
+      throw timedOut("the server", 20);
+    };
+    const calls = () =>
+      [1, 2, 3].flatMap((i) => [
+        c.set("k", i),
+        c.del("k"),
+        c.batch([op.set("k", i)]),
+      ]);
+    h.request = falling;
+    const [first, ...rest] = await Promise.allSettled(calls());
+    expect(asked).toBe(1);
+    const { reason } = first as PromiseRejectedResult;
+    expect(reason.code).toBe("ETIMEDOUT");
+    for (const result of rest) {
+      const late = (result as PromiseRejectedResult).reason;
+      expect(late.message).toMatch(NOT_SENT);
+      expect(late.cause).toBe(reason);
+    }
+    // One made after that finds out for itself.
+    isSilent = false;
+    await Promise.all(calls());
+    await c.flush();
+    expect(o.store.get("k")).toEqual(encodeValue(3));
+    // Nor do those that nobody waits for take their turns.
+    isSilent = true;
+    asked = 0;
+    o.request = falling;
+    await Promise.allSettled(calls());
+    await c.flush();
+    expect(asked).toBe(2);
+    c.close();
+  });
+
+  test("a delete of a stale copy that is lost is sent once more", async () => {
+    const { o, c } = await two({ failover: { failures: 3, retryMs: NEVER } });
+    const real = o.request.bind(o);
+    let left = 0;
+    o.request = async (frame, to) => {
+      const isDel = frame[0] === Op.Del || frame[0] === Op.Batch;
+      if (isDel && left-- > 0) throw new ClosedError();
+      return real(frame, to);
+    };
+    const getdel = () => c.getdel("k");
+    const batch = async () => (await c.batch([op.getdel("k")]))[0];
+    for (const [take, lost, held] of [
+      [getdel, 1, undefined],
+      [batch, 1, undefined],
+      // Not for as long as it takes.
+      [getdel, 2, encodeValue(1)],
+    ] as const) {
+      // biome-ignore lint/performance/noAwaitInLoops: one after another
+      await c.set("k", 1);
+      await c.flush();
+      left = lost;
+      expect(await take()).toBe(1);
+      await c.flush();
+      expect(o.store.get("k")).toEqual(held);
+    }
+    c.close();
+  });
+
+  test("deletes no copy for a change that was not sent", async () => {
+    const { h, o, c } = await two();
+    h.request = async () => {
+      await Bun.sleep(20);
+      throw new Error("silent");
+    };
+    const [set, late] = await Promise.allSettled([
+      c.set("k", 1),
+      c.getdel("k"),
+    ]);
+    expect(set.status).toBe("rejected");
+    expect((late as PromiseRejectedResult).reason.message).toMatch(NOT_SENT);
+    await c.flush();
+    expect(o.store.get("k")).toEqual(encodeValue(1));
     c.close();
   });
 

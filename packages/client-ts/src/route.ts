@@ -26,7 +26,7 @@
  */
 import { hash } from "./ring.js";
 import type { Seat, Servers, Zone } from "./servers.js";
-import { isZoneUp, MOVES, unreachable } from "./servers.js";
+import { isZoneUp, MOVES, NotSentError, unreachable } from "./servers.js";
 import {
   ClosedError,
   type Compression,
@@ -139,7 +139,7 @@ function isLost(e: unknown, seat: Seat, wasUp: boolean): boolean {
     !seat.member.ordered &&
     wasUp &&
     unreachable(e) &&
-    !(e instanceof IdentityError)
+    !(e instanceof IdentityError || e instanceof NotSentError)
   );
 }
 
@@ -247,12 +247,6 @@ class Replies {
 function noneLeft(zone: Zone): IdentityError {
   return new IdentityError(
     `no server of zone ${JSON.stringify(zone.name)} can be used: they were refused`,
-  );
-}
-
-function dropped(seat: Seat): Error {
-  return new Error(
-    `not sent to ${seat.name} in zone ${seat.zone}: it stopped answering`,
   );
 }
 
@@ -531,7 +525,7 @@ export class ClusterTransport {
       const others = this.others(home);
       if (others.length === 0) return;
       const del = encodeDelFrame(key);
-      for (const zone of others) this.sendBehind(zone, key, del);
+      for (const zone of others) this.sendBehind(zone, key, del, true);
     };
     try {
       const reply = await this.send(home, key, frame);
@@ -641,10 +635,9 @@ export class ClusterTransport {
       ? this.servers.call(seat, frame, key)
       : before.then(() => {
           // It may be down by now, and another in its place.
-          const later = performance.now();
-          const next = this.servers.seat(zone, key, later) ?? seat;
-          // Every one in line would wait as long again to find out the same.
-          if (!next.member.isUp(later)) throw dropped(next);
+          const next = this.servers.seat(zone, key, performance.now()) ?? seat;
+          const failure = this.servers.givenUp(next, now);
+          if (failure !== null) throw failure;
           return this.servers.call(next, frame, key);
         });
   }
@@ -695,17 +688,24 @@ export class ClusterTransport {
     zone: Zone,
     key: Uint8Array,
     frame: Uint8Array,
+    isStale = false,
   ): Promise<Reply | null> {
     const now = performance.now();
     const seat = this.servers.seat(zone, key, now);
     if (seat === null || !seat.member.isUp(now)) return Promise.resolve(null);
-    return this.follow(seat, [key], frame);
+    return this.follow(seat, [key], frame, isStale);
   }
 
+  /**
+   * Send what nobody waits for. If it deletes copies that are stale since a
+   * change at home, once more if it is lost with its connection: a later write
+   * that it then comes after is a miss there, which the home zone answers.
+   */
   private follow(
     seat: Seat,
     keys: readonly Uint8Array[],
     frame: Uint8Array,
+    isStale: boolean,
   ): Promise<Reply | null> {
     const { member } = seat;
     const size = frame.length + REQUEST_SIZE;
@@ -717,21 +717,28 @@ export class ClusterTransport {
       return Promise.resolve(null);
     }
     member.behind += size;
-    const send = async () => {
-      // It may have been dropped while this waited: every one behind it would
-      // wait as long again for nothing.
-      if (!member.isUp(performance.now())) return null;
+    const since = performance.now();
+    const send = async (again: boolean): Promise<Reply | null> => {
+      if (this.servers.givenUp(seat, since) !== null) return null;
       try {
         return await this.servers.call(seat, frame);
       } catch (e) {
         // For the next request to go where that server went.
         // biome-ignore lint/style/noNonNullAssertion: there is a key at least
         if (e instanceof MovedError) await this.servers.moved(seat, keys[0]!);
+        // By now it may be the home zone, whose own changes are not copies.
+        else if (
+          again &&
+          unreachable(e) &&
+          seat.zone !== this.servers.home?.name
+        )
+          return send(false);
         return null;
       }
     };
     const before = this.before(seat, keys);
-    const done = before === null ? send() : before.then(send);
+    const done =
+      before === null ? send(isStale) : before.then(() => send(isStale));
     this.inTurn(seat, keys, done);
     this.behind.add(done);
     done.then(() => {
@@ -879,7 +886,7 @@ export class ClusterTransport {
       }
     };
     const out = items.map(answer);
-    await this.deliver(stale, replies);
+    await this.deliver(stale, replies, true);
     const whole = out.filter((reply) => reply !== undefined);
     if (whole.length < out.length)
       throw replies.failure === null ? new ClosedError() : replies.failure.e;
@@ -887,7 +894,11 @@ export class ClusterTransport {
   }
 
   /** Send every parcel, and wait for those that are waited for. */
-  private async deliver(parcels: Parcels, replies: Replies): Promise<void> {
+  private async deliver(
+    parcels: Parcels,
+    replies: Replies,
+    isStale = false,
+  ): Promise<void> {
     const now = performance.now();
     const waits: Promise<void>[] = [];
     for (const parcel of parcels.all.values()) {
@@ -905,7 +916,12 @@ export class ClusterTransport {
         }
       } else if (seat.member.isUp(now)) {
         const keys = items.map((i) => i.key);
-        this.follow(seat, keys, encodeBatchOf(items.map((i) => i.raw)));
+        this.follow(
+          seat,
+          keys,
+          encodeBatchOf(items.map((i) => i.raw)),
+          isStale,
+        );
       }
     }
     await Promise.all(waits);
@@ -918,7 +934,8 @@ export class ClusterTransport {
     replies: Replies,
     moves: number,
   ): Promise<void> {
-    const wasUp = isZoneUp(zone, performance.now());
+    const since = performance.now();
+    const wasUp = isZoneUp(zone, since);
     try {
       // One that is sent anew has had its turn.
       const before =
@@ -930,11 +947,8 @@ export class ClusterTransport {
             );
       if (before !== null) {
         await before;
-        if (!seat.member.isUp(performance.now())) {
-          // Not sent, so nothing in it was done.
-          replies.fail(dropped(seat));
-          return;
-        }
+        const failure = this.servers.givenUp(seat, since);
+        if (failure !== null) throw failure;
       }
       const frame = encodeBatchOf(items.map((i) => i.raw));
       const { body } = await this.servers.call(seat, frame);

@@ -239,6 +239,34 @@ async fn a_change_whose_answer_is_lost_leaves_no_stale_copy() {
     }
 }
 
+/// Nor does one whose deletes elsewhere are lost with a connection.
+#[tokio::test]
+async fn a_delete_of_a_copy_that_is_lost_is_repeated() {
+    let (a, b) = (serve("a"), serve("b"));
+    let (via, way) = gate(b.addr()).await;
+    let c = Cluster::builder([a.addr(), via], |_, _| Tcp::new("t"))
+        .zone("a")
+        .connect()
+        .await
+        .unwrap();
+    for in_batch in [false, true] {
+        c.set("n", 1i64).await.unwrap();
+        c.flush().await;
+        way.send_replace(Way::Stuck);
+        let taken = if in_batch {
+            let mut batch = Batch::new();
+            let slot = batch.getdel::<i64>("n");
+            c.batch(batch).await.unwrap().get(slot)
+        } else {
+            c.getdel::<i64>("n").await
+        };
+        assert_eq!(taken.unwrap(), Some(1));
+        way.send_replace(Way::Cut);
+        c.flush().await;
+        assert_eq!(held(&[a.addr(), b.addr()], "n").await, [None; 2]);
+    }
+}
+
 /// And one in a batch of which another request failed first.
 #[tokio::test]
 async fn each_lost_change_of_a_batch_leaves_no_stale_copy() {
@@ -978,7 +1006,7 @@ async fn gate(to: SocketAddr) -> (SocketAddr, tokio::sync::watch::Sender<Way>) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_request_sent_again_undoes_no_later_write() {
     let (_servers, addrs) = each(&["a", "b"]);
-    for first in ["set", "batch", "getdel"] {
+    for first in ["set", "batch", "getdel", "set and add"] {
         let (via, way) = gate(addrs[0]).await;
         let c = Cluster::builder([via, addrs[1]], |_, _| Tcp::new("t"))
             .zone("a")
@@ -1006,9 +1034,21 @@ async fn a_request_sent_again_undoes_no_later_write() {
                 let given_up = tokio::time::timeout(limit, c.batch(batch)).await;
                 given_up.map(drop).unwrap_err();
             }
-            _ => {
+            "getdel" => {
                 let given_up = tokio::time::timeout(limit, c.getdel::<i64>("k")).await;
                 given_up.map(drop).unwrap_err();
+            }
+            _ => {
+                let mut batch = Batch::new();
+                batch.set("k", "1").unwrap();
+                batch.add("k", "3").unwrap();
+                // Takes longer to be sent again than what comes after it.
+                for i in 0..20_000 {
+                    batch.del(format!("other:{i}"));
+                }
+                let c = c.clone();
+                let batch = async move { c.batch(batch).await.map(drop) };
+                waits = Some(tokio::spawn(batch));
             }
         }
         sent().await;
@@ -1029,7 +1069,9 @@ async fn a_request_sent_again_undoes_no_later_write() {
             held.push(direct(addr).await.get::<String>("k").await.unwrap());
         }
         if overlapped {
-            assert!(held[0].is_some() && held[0] == held[1], "{held:?}");
+            // After a call at home there may be no other copy.
+            let alike = held[0] == held[1] || first == "set and add" && held[1].is_none();
+            assert!(held[0].is_some() && alike, "{first}: {held:?}");
         } else {
             // The other zone may have lost its copy, but has no other.
             assert_eq!(held[0].as_deref(), Some("2"), "{first}");

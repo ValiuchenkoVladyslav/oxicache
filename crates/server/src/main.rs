@@ -129,6 +129,11 @@ fn run() -> Result<()> {
     // Before any thread starts, so every thread inherits the mask and the
     // signals stay pending for `sigwait` here.
     let signals = block_signals();
+    // A snapshot over the limit on file sizes (`ulimit -f`, `LimitFSIZE=`)
+    // is then a write that fails, as on a full disk, and not the end of the
+    // process with half a file left behind.
+    // SAFETY: a plain libc call; no handler is installed.
+    unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
     oxicache_wire::io::tune_allocator();
     init_logging();
 

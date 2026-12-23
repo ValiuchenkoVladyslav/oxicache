@@ -154,8 +154,26 @@ export function timeToSend(bytes: number): number {
   return (bytes / SLOWEST) * 1_000;
 }
 
+/**
+ * Call `late` in `ms`, unless what this returns is called before. In two steps:
+ * once a process that was busy for that long goes on, its timers come before
+ * the answers that are there by now.
+ */
+export function deadline(ms: number, late: () => void): () => void {
+  const last = ms / 4;
+  let timer = setTimeout(() => {
+    timer = setTimeout(late, last);
+  }, ms - last);
+  return () => clearTimeout(timer);
+}
+
 /** What `who` fails with that took more than `ms`. */
 export function timedOut(who: string, ms: number): Error {
   const err = new Error(`${who} said nothing for ${Math.round(ms)} ms`);
   return Object.assign(err, { code: "ETIMEDOUT" });
+}
+
+/** Whether `e` says that nobody answered in time. */
+export function isTimeout(e: unknown): boolean {
+  return (e as { code?: unknown } | null)?.code === "ETIMEDOUT";
 }

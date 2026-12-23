@@ -898,7 +898,17 @@ impl Worker {
                 self.bufs.recycle(bid);
             }
             0 => c.eof = true,
-            e if e == -libc::ENOBUFS => self.starved = true,
+            e if e == -libc::ENOBUFS => {
+                self.starved = true;
+                // Others took every buffer, this one got none: its receive
+                // goes back ahead of theirs, which are armed again after the
+                // batch. Behind a connection that never runs out of input,
+                // and takes all there are each time, it would never get one.
+                if !c.dirty {
+                    self.bufs.refill();
+                    return self.drive(c, guard);
+                }
+            }
             e if e == -libc::ECANCELED => {}
             e => {
                 debug!(error = %io::Error::from_raw_os_error(-e), "receive failed");

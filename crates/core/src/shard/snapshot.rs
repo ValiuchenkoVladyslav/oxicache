@@ -118,7 +118,8 @@ struct FileHeader {
     /// Where the last chunk ends.
     end: u64,
     /// Wall clock less the clock deadlines are kept on, in milliseconds: a
-    /// deadline means the same moment after a reboot, or on another host.
+    /// deadline means the same moment after a reboot, or on another host,
+    /// unless the wall clock was set back (see [`Cache::load`]).
     wall: i64,
     /// What the entries were charged.
     cost: u64,
@@ -275,9 +276,10 @@ fn malformed() -> io::Error {
     io::Error::new(ErrorKind::InvalidData, "the snapshot is damaged")
 }
 
-/// The wall clock less a reading of the deadlines' clock.
-fn wall_less(now: u64) -> i64 {
-    let wall = SystemTime::now().duration_since(UNIX_EPOCH);
+/// The wall clock less a reading of the deadlines' clock. The wall clock is
+/// taken to be at `least` or later.
+fn wall_less(now: u64, least: SystemTime) -> i64 {
+    let wall = SystemTime::now().max(least).duration_since(UNIX_EPOCH);
     wall.map_or(0, |d| d.as_millis() as i64) - now as i64
 }
 
@@ -745,7 +747,8 @@ impl Source<'_> {
     /// Where the page ends that a chunk's last record ends in at `to`: up to
     /// there the file is this chunk's.
     fn chunk_end(&self, to: u64) -> u64 {
-        to.next_multiple_of(self.page)
+        // A header can put the end where no page ends any more.
+        to.checked_next_multiple_of(self.page).unwrap_or(u64::MAX)
     }
 
     /// Give back the storage of the file's whole pages from `from` to `to`,
@@ -847,7 +850,7 @@ impl Cache {
         // Both clocks at once: read when the header is written, the wall
         // clock would add the time the save took to every deadline.
         let now = self.now();
-        let wall = wall_less(now);
+        let wall = wall_less(now, UNIX_EPOCH);
         #[cfg(all(test, not(miri)))]
         std::thread::sleep(tests::SAVE_TAKES.get());
         let (target, capacity) = self.shards.iter().fold((0, 0), |(t, c), s| {
@@ -926,6 +929,9 @@ impl Cache {
         file.write_all_at(&header.encode(), 0)?;
         // The last chunk's page, whole.
         file.set_len(end)?;
+        // By this clock, which `load` compares it with: a file server's own
+        // can be ahead. Where it cannot be set, that one has to do.
+        let _ = file.set_modified(SystemTime::now());
         Ok(Saved {
             entries,
             bytes: end,
@@ -940,9 +946,10 @@ impl Cache {
     /// eviction, as a smaller cache does, and any too large for a shard.
     ///
     /// Entries are taken as they were written: those that have expired
-    /// since are loaded and go as expired entries do. Damaged parts of the
-    /// file are left out. On an error, which is where the rest of it cannot
-    /// be made out, the entries loaded before stay.
+    /// since are loaded and go as expired entries do. Where the wall clock is
+    /// behind the time the file was written, no time counts as passed since.
+    /// Damaged parts of the file are left out. On an error, which is where
+    /// the rest of it cannot be made out, the entries loaded before stay.
     pub fn load(&mut self, file: File) -> io::Result<Loaded> {
         let (header, start) = FileHeader::read(&file)?;
         let over = header.cost.saturating_sub(self.capacity as u64);
@@ -962,6 +969,12 @@ impl Cache {
             }
         }
         read_ahead(&file);
+        // A clock behind the file's own time was set back since the save (or
+        // is a machine's that has no battery for it, just started). How long
+        // ago that was is unknown then, but no entry gets longer to live, nor
+        // a rate limit longer to refuse for, than it had left.
+        let written = file.metadata().and_then(|m| m.modified());
+        let written = written.unwrap_or(UNIX_EPOCH);
         let source = Source {
             file: &file,
             at: Mutex::new(start),
@@ -969,7 +982,7 @@ impl Cache {
             chunk: header.chunk,
             page: header.page,
             in_memory: in_memory(&file),
-            shift: header.wall.saturating_sub(wall_less(self.now())),
+            shift: header.wall.saturating_sub(wall_less(self.now(), written)),
             from_rank: from_rank as u64,
             entries: AtomicU64::new(0),
             damaged: AtomicU64::new(0),

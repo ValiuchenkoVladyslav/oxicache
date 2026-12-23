@@ -610,7 +610,8 @@ What makes this answer one client as a single server would:
   connection. Over HTTP, which has no order between requests, the next one for the key waits. Of writes
   and deletes of one key that overlap, the same is last in every zone.
 - **Deleted copies.** After a change at home, a `GET` elsewhere misses and falls back to the home zone.
-  The copies are deleted as well when the answer was lost and the change may have been made.
+  The copies are deleted as well when the answer was lost and the change may have been made. Such a
+  delete is sent once more if its connection was lost.
 - **Misses that are not.** `EXPIRE` and `PERSIST` that find no key in the own zone take the answer of
   the zone a `GET` would fall back to. In a batch they wait for that zone in any case.
 - **Leased values.** The plain writes after a `LEASESET` go out later than it did, so they are left out

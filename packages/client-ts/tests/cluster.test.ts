@@ -13,6 +13,7 @@ import {
   cluster,
   DEFAULT_FAILOVER,
   DecodeError,
+  type Opening,
   op,
   Status,
   StatusError,
@@ -798,6 +799,22 @@ describe("opening and closing", () => {
     await Bun.sleep(0);
     expect(attempt).toBe(2);
     expect(must(servers[0]).isOpen).toBe(false);
+  });
+
+  test("a connection that can be given up is, at close", async () => {
+    let gaveUp = 0;
+    const refused = new Fake();
+    refused.fail = new StatusError(Status.Unauthorized, "no");
+    const opening: Opening = Object.assign(new Promise<Transport>(() => null), {
+      close: () => gaveUp++,
+    });
+    // One refuses the token, so the cluster does not wait for the other.
+    const failed = cluster({
+      servers: ["a:1", "b:1"],
+      open: (host) => (host === "a" ? refused : opening),
+    });
+    await expect(failed).rejects.toBe(refused.fail);
+    expect(gaveUp).toBe(1);
   });
 });
 
