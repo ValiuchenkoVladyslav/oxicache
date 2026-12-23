@@ -396,6 +396,71 @@ impl Table {
     }
 }
 
+/// What [`Table::search`] found of a key.
+enum Search {
+    /// Its entry's slot, and the word there.
+    Entry(usize, usize, u64),
+    /// No entry, but a ghost with its tag.
+    Ghost(usize, usize),
+    Nothing,
+}
+
+impl Table {
+    /// [`find`](Self::find) for the shard's writer, about to insert: one
+    /// look at the two buckets tells the entry to replace, or else the first
+    /// ghost with the key's tag, which only it can change meanwhile.
+    ///
+    /// The buckets are compared one after the other: they may be on their
+    /// way still, and while a mask of both ([`Bucket::matches_either`])
+    /// waits for both, a predicted branch goes on with the home bucket's
+    /// entry. Overwrites past the caches took 6 % longer with one mask.
+    #[inline(always)]
+    fn search(&self, hash: u64, key: &[u8]) -> Search {
+        let tag = tag_of(hash);
+        let mut ghost = Search::Nothing;
+        for b in self.pair(hash) {
+            let bucket = self.bucket(b);
+            let mut m = bucket.matches(tag);
+            while m != 0 {
+                let i = m.trailing_zeros() as usize / 2;
+                m &= m - 1;
+                let w = bucket.slot(i).load(Acquire);
+                if w & GHOST != 0 {
+                    if matches!(ghost, Search::Nothing) {
+                        ghost = Search::Ghost(b, i);
+                    }
+                    continue;
+                }
+                // SAFETY: a tagged word that is no ghost is a live entry,
+                // and only the caller changes slots.
+                let e = unsafe { entry_at(w) };
+                if e.key() == key {
+                    return Search::Entry(b, i, w);
+                }
+            }
+        }
+        ghost
+    }
+
+    /// Where the word `want` is, that of an entry of `hash`: for the shard's
+    /// writer. Reads no entry.
+    #[inline(always)]
+    fn find_word(&self, hash: u64, want: u64) -> Option<Slot> {
+        for b in self.pair(hash) {
+            let bucket = self.bucket(b);
+            let mut m = bucket.matches(tag_of_word(want));
+            while m != 0 {
+                let i = m.trailing_zeros() as usize / 2;
+                m &= m - 1;
+                if bucket.slot(i).load(Relaxed) == want {
+                    return Some((b, i));
+                }
+            }
+        }
+        None
+    }
+}
+
 impl Drop for Table {
     fn drop(&mut self) {
         if !*self.owns.get_mut() {
@@ -792,20 +857,34 @@ impl Index {
     /// Insert or replace `entry`. See [`Inserted`] for what can come back.
     pub fn insert(&self, _w: &mut Writer, hash: u64, entry: Entry, guard: &Guard) -> Inserted {
         let tag = tag_of(hash);
-        // A replacement takes the old entry's slot, in whichever table.
-        if let Some((t, b, i, old)) = self.locate(hash, entry.key(), guard) {
-            t.bucket(b)
-                .slot(i)
-                .store(word(tag, entry.into_raw()), Release);
-            // SAFETY: the old handle is no longer reachable from the table.
-            return Inserted::Replaced(unsafe { entry_from_word(old) });
+        let mut ghost = None;
+        for t in self.tables(guard) {
+            match t.search(hash, entry.key()) {
+                // A replacement takes the old entry's slot, in whichever
+                // table.
+                Search::Entry(b, i, old) => {
+                    t.bucket(b)
+                        .slot(i)
+                        .store(word(tag, entry.into_raw()), Release);
+                    // SAFETY: the old handle is no longer reachable from the
+                    // table.
+                    return Inserted::Replaced(unsafe { entry_from_word(old) });
+                }
+                // During a resize the key's ghost may still be in the
+                // outgrown table: that one goes before the live one's.
+                Search::Ghost(b, i) => ghost = Some(t.bucket(b).slot(i)),
+                Search::Nothing => {}
+            }
         }
         let new_word = word(tag, entry.into_raw());
-        // During a resize the key's ghost may still be in the outgrown table.
-        let ghost = self
-            .load_old(guard)
-            .and_then(|o| self.take_ghost(o, hash))
-            .or_else(|| self.take_ghost(self.load(guard), hash));
+        // Only the tag was compared, so about one new key in ten thousand
+        // finds another key's ghost.
+        let ghost = ghost.map(|s| {
+            let w = s.load(Relaxed);
+            s.store(0, Release);
+            self.forget(w);
+            Ghost::new(note_of(w), age_of(w, self.w.ghost_seq.load(Relaxed)))
+        });
         self.step(MIGRATE_STEP, guard);
         let t = self.load(guard);
         if self.w.len.load(Relaxed) * 8 >= t.buckets.len() * SLOTS * MAX_LOAD_EIGHTHS {
@@ -895,10 +974,13 @@ impl Index {
         ghost: Option<u8>,
         guard: &Guard,
     ) -> Option<Entry> {
-        let (t, b, i, w) = self.locate(hash, entry.key(), guard)?;
-        if (w & PTR_MASK) != entry.as_ptr() as u64 {
-            return None;
-        }
+        // By its address, not its key, so no entry is read. The caller's
+        // handle keeps the address from being given to another entry, and an
+        // entry that was replaced is in no slot.
+        let w = word(tag_of(hash), entry.as_ptr());
+        let (t, (b, i)) = self
+            .tables(guard)
+            .find_map(|t| Some((t, t.find_word(hash, w)?)))?;
         let left = ghost.map_or(0, |note| {
             let seq = self.w.ghost_seq.load(Relaxed);
             self.w.ghost_seq.store(seq.wrapping_add(1), Relaxed);
@@ -967,30 +1049,6 @@ impl Index {
         bump(&self.w.len, -1);
         // SAFETY: unlinked; caller retires or keeps the handle.
         unsafe { entry_from_word(w) }
-    }
-
-    /// Consume the ghost with `hash`'s tag in its candidate buckets, if one
-    /// is there. Only the tag is compared, so about one new key in ten
-    /// thousand finds another key's ghost.
-    fn take_ghost(&self, t: &Table, hash: u64) -> Option<Ghost> {
-        let tag = tag_of(hash);
-        for b in t.pair(hash) {
-            let bucket = t.bucket(b);
-            let mut m = bucket.matches(tag);
-            while m != 0 {
-                let s = bucket.slot(m.trailing_zeros() as usize / 2);
-                m &= m - 1;
-                let w = s.load(Relaxed);
-                if w & GHOST == 0 {
-                    continue;
-                }
-                s.store(0, Release);
-                self.forget(w);
-                let now = self.w.ghost_seq.load(Relaxed);
-                return Some(Ghost::new(note_of(w), age_of(w, now)));
-            }
-        }
-        None
     }
 
     /// Count a ghost that is leaving the table.
