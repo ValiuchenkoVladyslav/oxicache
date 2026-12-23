@@ -790,8 +790,10 @@ export interface Frame {
 }
 
 /**
- * Accumulates stream chunks and yields complete frames. Bodies are copied
- * out of the buffer they arrived in, so callers may hold them indefinitely.
+ * Accumulates stream chunks and yields complete frames. The body of a frame
+ * that is whole inside one chunk is a view of the chunk, so a chunk pushed
+ * must never be written to again, and a caller that keeps a body for long
+ * should copy it: it keeps the whole chunk.
  */
 export class FrameReader {
   private buf = new Uint8Array(64 << 10);
@@ -855,13 +857,10 @@ export class FrameReader {
           return {
             // biome-ignore lint/style/noNonNullAssertion: avail >= HEADER_LEN
             tag: d[s]!,
-            // Not `slice`: the chunk is a Buffer, whose `slice` is a view.
             body:
               len === 0
                 ? EMPTY
-                : new Uint8Array(
-                    d.subarray(s + HEADER_LEN, s + HEADER_LEN + len),
-                  ),
+                : new Uint8Array(d.buffer, d.byteOffset + s + HEADER_LEN, len),
           };
         }
       }
