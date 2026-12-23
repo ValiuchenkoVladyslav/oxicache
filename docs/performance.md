@@ -5521,15 +5521,19 @@ Points of hit ratio against the base, in process:
 | traces | cells | mean | worst | best |
 |---|---|---|---|---|
 | 19 the change was made with (Meta, Twitter, Wikipedia, CloudPhysics) | 53 | +0.59 | −0.19 | +3.94 |
-| 18 it had not seen: Meta | 12 | +1.31 | +0.13 | +3.46 |
-| 18 it had not seen: Twitter | 24 | +0.80 | −0.25 | +7.44 |
+| 6 other parts of the same Meta datasets | 12 | +1.31 | +0.13 | +3.46 |
+| 12 Twitter clusters it had not seen | 24 | +0.80 | −0.25 | +7.44 |
 | `matrix.sh`, synthetic | 324 | 0.00 | −0.42 | +0.57 |
 
-The median of the unseen ones is +0.25, and 23 of the 36 gain more than 0.02 points, 3 lose as much. The
-best, Twitter's cluster 50 at 64 MiB, is no accident of one size: the base hit less there the larger
-the cache was, 50.2 % at 40 MiB and 46.0 % at 80, now 50.1 and 53.5 %. Of the gate's rows only `busy` at
-28 MB moves by more than 0.1, down 0.23, and is recorded so in `expected.txt`. An evicting SET takes
-1.6 % longer for it (0.6 to 2.9), a GET no longer. 40 bytes a shard, none an entry.
+The median of the last two is +0.25, and 23 of the 36 gain more than 0.02 points, 3 lose as much. Only the
+Twitter clusters are evidence of other traffic: their median is 0, 10 of the 24 cells gain more than 0.05
+points and 2 lose as much, and without the best cell the mean is +0.54. Those two rows are recordings
+replayed in process, 6 to 7.2M requests or lines of each, at two sizes, without TTLs; Twitter's are the
+`sample10` files, in which every request counts as a read. The best, Twitter's cluster 50 at 64 MiB, is
+no accident of one size: the base hit less there the larger the cache was, 50.2 % at 40 MiB and 46.0 %
+at 80, now 50.1 and 53.5 %. Of the gate's rows only `busy` at 28 MB moves by more than 0.1, down 0.23,
+and is recorded so in `expected.txt`. An evicting SET takes 1.6 % longer for it (0.6 to 2.9), a GET no
+longer. 40 bytes a shard, none an entry.
 
 It is not free where one hit was judged well before. Over 12 hash seeds 10 of the gate's 26 rows without
 maintenance are lower for it, 6 higher and 10 level. Two things cost them, told apart by turning the parts
