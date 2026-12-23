@@ -480,7 +480,9 @@ async fn watch(
 ///
 /// An address is a [`SocketAddr`](std::net::SocketAddr), `ip:port`, `[ipv6]:port` or `host:port`. A
 /// host name is looked up again on every reconnect, so a server that moves
-/// to a new address is followed.
+/// to a new address is followed. A server on the same machine can be reached at
+/// the absolute path of its Unix socket (`--unix-socket`), for less CPU per
+/// request, and without TLS.
 ///
 /// ```ignore
 /// let c = Cluster::connect([("a", "10.0.0.1:4433"), ("b", "cache-b:4433")], "s3cret").await?;
@@ -615,7 +617,7 @@ fn listed(servers: Vec<(String, String)>) -> Result<Vec<(String, Addr)>> {
             Some(addr) if !name.is_empty() => Ok((name, addr)),
             _ => Err(Error::Io(std::io::Error::new(
                 ErrorKind::InvalidInput,
-                format!("cluster server {name:?} at {addr:?}: not a name and a host:port"),
+                format!("cluster server {name:?} at {addr:?}: not a name and a host:port or path"),
             ))),
         })
         .collect::<Result<Vec<_>>>()?;
@@ -1203,6 +1205,8 @@ mod tests {
         assert!(
             matches!(Addr::parse("cache-a:4433"), Some(Addr::Name(n)) if &*n == "cache-a:4433")
         );
+        #[cfg(unix)]
+        assert!(matches!(Addr::parse("/run/a:1"), Some(Addr::Unix(p)) if &*p == "/run/a:1"));
     }
 
     /// A cluster routes by its servers' names, so it lands every key of

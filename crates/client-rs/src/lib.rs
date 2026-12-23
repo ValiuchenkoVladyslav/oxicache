@@ -362,12 +362,29 @@ impl std::fmt::Debug for Tls {
 pub(crate) enum Addr {
     Ip(SocketAddr),
     Name(Box<str>),
+    /// The path of a Unix socket.
+    #[cfg(unix)]
+    Unix(Box<str>),
+}
+
+/// A connected socket.
+enum Socket {
+    Tcp(TcpStream),
+    #[cfg(unix)]
+    Unix(tokio::net::UnixStream),
 }
 
 impl Addr {
-    /// Read `host:port`; `None` if it is not that. An IPv6 address without
-    /// brackets is not: its last group could be the port.
+    /// Read `host:port`, or the absolute path of a Unix socket; `None` if it
+    /// is neither. An IPv6 address without brackets is not: its last group
+    /// could be the port.
     pub(crate) fn parse(s: &str) -> Option<Self> {
+        if s.starts_with('/') {
+            #[cfg(unix)]
+            return Some(Self::Unix(s.into()));
+            #[cfg(not(unix))]
+            return None;
+        }
         if let Ok(addr) = s.parse() {
             return Some(Self::Ip(addr));
         }
@@ -376,7 +393,8 @@ impl Addr {
         (!host.is_empty() && !host.contains([':', '[', ']'])).then(|| Self::Name(s.into()))
     }
 
-    /// The host, an IPv6 address without its brackets, and the port.
+    /// The host, an IPv6 address without its brackets, and the port; of a
+    /// Unix socket its path and 0.
     pub(crate) fn host_port(&self) -> (String, u16) {
         match self {
             Self::Ip(addr) => (addr.ip().to_string(), addr.port()),
@@ -384,15 +402,31 @@ impl Addr {
                 let (host, port) = name.rsplit_once(':').expect("parsed as host:port");
                 (host.into(), port.parse().expect("parsed as host:port"))
             }
+            #[cfg(unix)]
+            Self::Unix(path) => (path.to_string(), 0),
         }
     }
 
-    /// Open a TCP connection, trying every address a name resolves to in
-    /// turn, as [`TcpStream::connect`] does, but none for too long.
-    async fn connect(&self) -> std::io::Result<TcpStream> {
+    /// Open a connection, trying every address a name resolves to in turn,
+    /// as [`TcpStream::connect`] does, but none for too long.
+    async fn connect(&self) -> std::io::Result<Socket> {
+        #[cfg(unix)]
+        if let Self::Unix(path) = self {
+            return in_time(tokio::net::UnixStream::connect(&**path))
+                .await
+                .map(Socket::Unix);
+        }
+        let stream = self.connect_tcp().await?;
+        stream.set_nodelay(true)?;
+        Ok(Socket::Tcp(stream))
+    }
+
+    async fn connect_tcp(&self) -> std::io::Result<TcpStream> {
         let name = match self {
             Self::Ip(addr) => return in_time(TcpStream::connect(addr)).await,
             Self::Name(name) => &**name,
+            #[cfg(unix)]
+            Self::Unix(_) => unreachable!("not over TCP"),
         };
         let mut last = None;
         for addr in in_time(tokio::net::lookup_host(name)).await? {
@@ -410,6 +444,8 @@ impl std::fmt::Display for Addr {
         match self {
             Self::Ip(addr) => addr.fmt(f),
             Self::Name(name) => f.write_str(name),
+            #[cfg(unix)]
+            Self::Unix(path) => f.write_str(path),
         }
     }
 }
@@ -523,8 +559,20 @@ impl Conn {
     /// connection: worth another try later, since the server may be
     /// restarted with a certificate this client trusts.
     async fn connect(addr: &Addr, tcp: &Tcp, setbacks: &Arc<AtomicU64>) -> Result<Arc<Self>> {
-        let stream = addr.connect().await?;
-        stream.set_nodelay(true)?;
+        let stream = match addr.connect().await? {
+            Socket::Tcp(s) => s,
+            // Not without the TLS that was asked for, though it would work.
+            #[cfg(unix)]
+            Socket::Unix(_) if tcp.tls.is_some() => {
+                let why = "a unix socket is served without TLS";
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, why).into());
+            }
+            #[cfg(unix)]
+            Socket::Unix(s) => {
+                let (r, w) = s.into_split();
+                return Ok(Self::spawn(r, w, tcp.keepalive, setbacks.clone()));
+            }
+        };
 
         let keepalive = tcp.keepalive;
         if let Some(tls) = &tcp.tls {

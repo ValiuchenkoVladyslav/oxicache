@@ -47,6 +47,32 @@ fn text(o: &Output) -> (String, String) {
     )
 }
 
+/// An address that is a path is a Unix socket's; TLS is not dropped silently
+/// for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn over_a_unix_socket() {
+    let path = std::env::temp_dir().join(format!("oxicache-cli-{}", std::process::id()));
+    let cache = Arc::new(Cache::new(
+        NonZeroUsize::new(1 << 20).unwrap(),
+        NonZeroUsize::MIN,
+    ));
+    let server = Server::bind_unix(&path, cache, Options::new("t"))
+        .unwrap()
+        .start();
+    let addr = path.to_str().unwrap();
+    let env = [("OXICACHE_TOKEN", "t"), ("OXICACHE_ADDR", addr)];
+    let out = cli(&["set", "a", "1"], &env).await;
+    assert!(out.status.success(), "{}", text(&out).1);
+    let out = cli(&["get", "a"], &env).await;
+    assert_eq!(text(&out).0, "a: 1\n");
+    let out = cli(&["--tls-ca", "ca.pem", "get", "a"], &env).await;
+    assert!(!out.status.success());
+    assert!(text(&out).1.contains("without TLS"), "{}", text(&out).1);
+    server.shutdown();
+    let out = cli(&["get", "a"], &env).await;
+    assert!(!out.status.success());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn get_set_del() {
     let server = start(b"t").await;

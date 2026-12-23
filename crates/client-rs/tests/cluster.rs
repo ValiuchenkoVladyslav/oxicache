@@ -1133,3 +1133,52 @@ async fn incr_and_decr_go_to_the_key_owner() {
         assert_eq!(owner.get::<i64>(k).await.unwrap(), Some(1), "{k}");
     }
 }
+
+/// A server may be at a Unix socket's path, next to others over TCP; it is
+/// connected to again like them, and never without the TLS asked for.
+#[tokio::test]
+async fn a_server_at_a_unix_socket() {
+    let path = std::env::temp_dir().join(format!("oxicache-cluster-{}", std::process::id()));
+    let start = || {
+        let mib = NonZeroUsize::new(1 << 20).unwrap();
+        let cache = Arc::new(Cache::new(mib, NonZeroUsize::MIN));
+        Server::bind_unix(&path, cache, Options::new("t"))
+            .unwrap()
+            .start()
+    };
+    let near = start();
+    let far = serve();
+    let at = path.to_str().unwrap().to_owned();
+    let servers = [("near", at.clone()), ("far", far.addr().to_string())];
+    let c = Cluster::connect(servers, "t").await.unwrap();
+    let keys: Vec<String> = (0..64).map(|i| format!("k{i}")).collect();
+    for k in &keys {
+        c.set(k, k).await.unwrap();
+    }
+    for k in &keys {
+        assert_eq!(c.get::<String>(k).await.unwrap().as_ref(), Some(k));
+    }
+    assert!(near.open_connections() == 1 && far.server.open_connections() == 1);
+
+    tokio::task::spawn_blocking(move || drop(near))
+        .await
+        .unwrap();
+    let near = start();
+    let one = Cluster::connect([("near", at.clone())], "t").await.unwrap();
+    one.set("k", "v").await.unwrap();
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    while near.open_connections() < 2 {
+        assert!(std::time::Instant::now() < end, "not connected again");
+        for k in &keys {
+            let _ = c.set(k, k).await;
+        }
+    }
+
+    let ca = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/tls/ca.pem");
+    let tcp = Tcp::new("t").tls(Tls::trusting(ca.as_ref()).unwrap());
+    let secure = Cluster::builder([("near", at)], move |_, _, _| tcp.clone());
+    let Err(err) = secure.connect().await else {
+        panic!("no TLS there")
+    };
+    assert!(err.to_string().contains("without TLS"), "{err}");
+}

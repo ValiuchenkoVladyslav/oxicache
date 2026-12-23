@@ -23,6 +23,7 @@ fn cmd(args: &[&str], env: &[(&str, &str)]) -> Command {
     c.args(args)
         .env_remove("OXICACHE_TCP_ADDR")
         .env_remove("OXICACHE_HTTP_ADDR")
+        .env_remove("OXICACHE_UNIX_SOCKET")
         .env_remove("OXICACHE_CAPACITY")
         .env_remove("OXICACHE_TOKEN")
         .env_remove("OXICACHE_IDLE_TIMEOUT")
@@ -254,6 +255,33 @@ fn a_snapshot_keeps_the_cache_across_a_restart() {
         assert_eq!(std::fs::read(&file).unwrap(), b"my data");
         std::fs::remove_dir_all(&dir).unwrap();
     }
+}
+
+/// `--unix-socket` is one more way to the same cache, open before the
+/// server says it listens, and gone with it.
+#[test]
+fn a_unix_socket_reaches_the_cache() {
+    let dir = scratch(env!("CARGO_TARGET_TMPDIR"), "unix");
+    let path = dir.join("sock");
+    let mut r = start(&[("OXICACHE_UNIX_SOCKET", path.to_str().unwrap())]);
+    r.log_until("listening (unix) addr=");
+    let mut s = std::os::unix::net::UnixStream::connect(&path).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let set = wire::encode_set(b"k", b"v");
+    for (op, body) in [(Op::Auth, &b"t"[..]), (Op::Set, &set)] {
+        s.write_all(&wire::encode_header(op as u8, body.len()))
+            .unwrap();
+        s.write_all(body).unwrap();
+        let mut hdr = [0u8; wire::HEADER_LEN];
+        s.read_exact(&mut hdr).unwrap();
+        assert_eq!(wire::decode_header(&hdr), (Status::Ok as u8, 0));
+    }
+    let (_conn, status, value) = get(r.addr, b"k");
+    assert_eq!((status, &value[..]), (Status::Ok, &b"v"[..]));
+    let (ok, log) = r.signal("TERM");
+    assert!(ok, "{log}");
+    assert!(!path.exists());
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// A server started before the one it replaces is done waits for it and

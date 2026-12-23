@@ -31,6 +31,11 @@ struct Config {
     /// Also serve the HTTP API (same protocol, plus /health) on this address.
     #[arg(long, env = "OXICACHE_HTTP_ADDR")]
     http_addr: Option<SocketAddr>,
+    /// Also serve the TCP protocol on a Unix socket at this path, for clients
+    /// on this machine: less CPU per request. Without TLS; the token is
+    /// needed as well, and the umask says who may connect.
+    #[arg(long, env = "OXICACHE_UNIX_SOCKET", value_name = "PATH")]
+    unix_socket: Option<PathBuf>,
     /// Memory budget for cached entries; K, M and G suffixes.
     #[arg(long, env = "OXICACHE_CAPACITY", default_value = "1G", value_parser = parse_size)]
     capacity: NonZeroUsize,
@@ -41,11 +46,11 @@ struct Config {
     #[arg(long, env = "OXICACHE_IDLE_TIMEOUT",
           default_value_t = NonZeroU64::new(oxicache_server::DEFAULT_IDLE_TIMEOUT.as_secs()).unwrap())]
     idle_timeout: NonZeroU64,
-    /// At most this many open connections, TCP and HTTP together.
+    /// At most this many open connections, of all listeners together.
     #[arg(long, env = "OXICACHE_MAX_CONNS", default_value_t = oxicache_server::DEFAULT_MAX_CONNECTIONS)]
     max_conns: NonZeroUsize,
-    /// PEM file with the certificate chain and private key; when set, both
-    /// listeners speak TLS.
+    /// PEM file with the certificate chain and private key; when set, the TCP
+    /// and HTTP listeners speak TLS.
     #[arg(long, env = "OXICACHE_TLS_CERT", value_name = "PEM")]
     tls_cert: Option<PathBuf>,
     /// Keep the cache across restarts: written to this file on SIGTERM or
@@ -86,7 +91,7 @@ fn main() -> ExitCode {
 
 /// The listeners are served, and their connections accepted and served,
 /// on the worker threads `Options` starts, one per CPU. The main thread
-/// waits for a signal, then shuts both listeners down. The snapshot, if
+/// waits for a signal, then shuts the listeners down. The snapshot, if
 /// there is to be one, is loaded before any of that and saved after it.
 fn run() -> Result<()> {
     // Before any thread starts, so every thread inherits the mask and the
@@ -125,7 +130,7 @@ fn run() -> Result<()> {
     // Reclaims expired entries nobody reads, and fits the entries' memory
     // into the capacity (`Cache::rebalance`).
     oxicache_core::spawn_crawler(&cache);
-    // One `Options` for both listeners, so they share one connection budget.
+    // One `Options` for all listeners, so they share one connection budget.
     let opts = Options::new(args.token.clone())
         .idle_timeout(Some(Duration::from_secs(args.idle_timeout.get())))
         .max_connections(args.max_conns)
@@ -195,7 +200,12 @@ fn serve(
     let server = Server::bind(args.tcp_addr, cache.clone(), opts.clone())?;
     let http = args
         .http_addr
-        .map(|a| Server::bind_http(a, cache.clone(), opts))
+        .map(|a| Server::bind_http(a, cache.clone(), opts.clone()))
+        .transpose()?;
+    let unix = args
+        .unix_socket
+        .as_deref()
+        .map(|p| Server::bind_unix(p, cache.clone(), opts))
         .transpose()?;
 
     info!(
@@ -210,13 +220,17 @@ fn serve(
     );
 
     let server = server.start();
-    let http = http.map(Server::start);
+    let others: Vec<_> = [http, unix]
+        .into_iter()
+        .flatten()
+        .map(Server::start)
+        .collect();
     let signal = wait_for(signals);
     info!(signal, "shutting down");
-    // Both drain at once, so the slower does not wait for the faster.
+    // All drain at once, so that none waits for a slower one.
     std::thread::scope(|s| {
-        if let Some(h) = http {
-            s.spawn(|| h.shutdown());
+        for o in others {
+            s.spawn(|| o.shutdown());
         }
         server.shutdown();
     });
