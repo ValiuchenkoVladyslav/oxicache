@@ -9,7 +9,8 @@ Rust client; `packages/client-ts/src/wire.ts` is the same protocol in TypeScript
 
 ## Frames
 
-Every message, in both directions, is one frame:
+Frames go over TCP, or over the server's Unix socket if it has one (`--unix-socket`, never with
+TLS). Every message, in both directions, is one frame:
 
 ```
 request   := u8 op, u32 len, body[len]
@@ -499,7 +500,7 @@ private interface, say) to be scrapeable.
 | `oxicache_slab_evacuating_spans` | gauge | slab spans whose entries are being moved out so their memory can be reused |
 | `oxicache_slab_moved_bytes_total` | counter | slab chunks that entries were moved into, in bytes |
 | `oxicache_large_bytes` | gauge | pages held by entries too large for the slab |
-| `oxicache_open_connections` | gauge | connections open, TCP and HTTP together |
+| `oxicache_open_connections` | gauge | connections open, of all listeners together |
 | `oxicache_max_connections` | gauge | configured cap on open connections |
 | `oxicache_uptime_seconds` | gauge | seconds since the server started |
 | `oxicache_build_info{version="…"}` | gauge | always 1; the version is the label |

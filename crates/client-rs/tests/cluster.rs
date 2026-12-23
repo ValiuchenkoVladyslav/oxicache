@@ -4,14 +4,14 @@
 mod common;
 
 use std::net::SocketAddr;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
 use std::time::Duration;
 
 use oxicache_client::{
     Batch, Bucket, Builder, Cluster, Error, Expiry, Failover, ServerName, Tcp, Tls,
 };
-use oxicache_server::Options;
+use oxicache_server::{Cache, Options, Server};
 use oxicache_wire::Status;
 
 use common::{Served, addr_of, any, direct, serve, servers, who};
@@ -1140,4 +1140,53 @@ async fn incr_and_decr_go_to_the_key_owner() {
         assert_eq!(c.decr(k, 1).await.unwrap(), 1, "{k}");
         assert_eq!(owner.get::<i64>(k).await.unwrap(), Some(1), "{k}");
     }
+}
+
+/// A server may be at a Unix socket's path, next to others over TCP; it is
+/// connected to again like them, and never without the TLS asked for.
+#[tokio::test]
+async fn a_server_at_a_unix_socket() {
+    let path = std::env::temp_dir().join(format!("oxicache-cluster-{}", std::process::id()));
+    let start = || {
+        let mib = NonZeroUsize::new(1 << 20).unwrap();
+        let cache = Arc::new(Cache::new(mib, NonZeroUsize::MIN));
+        Server::bind_unix(&path, cache, Options::new("t").identity("near", "a"))
+            .unwrap()
+            .start()
+    };
+    let near = start();
+    let far = serve();
+    let at = path.to_str().unwrap().to_owned();
+    let servers = [at.clone(), far.addr().to_string()];
+    let c = Cluster::connect(servers, "t").await.unwrap();
+    let keys: Vec<String> = (0..64).map(|i| format!("k{i}")).collect();
+    for k in &keys {
+        c.set(k, k).await.unwrap();
+    }
+    for k in &keys {
+        assert_eq!(c.get::<String>(k).await.unwrap().as_ref(), Some(k));
+    }
+    assert!(near.open_connections() == 1 && far.server.open_connections() == 1);
+
+    tokio::task::spawn_blocking(move || drop(near))
+        .await
+        .unwrap();
+    let near = start();
+    let one = Cluster::connect([&at], "t").await.unwrap();
+    one.set("k", "v").await.unwrap();
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    while near.open_connections() < 2 {
+        assert!(std::time::Instant::now() < end, "not connected again");
+        for k in &keys {
+            let _ = c.set(k, k).await;
+        }
+    }
+
+    let ca = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/tls/ca.pem");
+    let tcp = Tcp::new("t").tls(Tls::trusting(ca.as_ref()).unwrap());
+    let secure = Cluster::builder([at], move |_, _| tcp.clone());
+    let Err(err) = secure.connect().await else {
+        panic!("no TLS there")
+    };
+    assert!(err.to_string().contains("without TLS"), "{err}");
 }
