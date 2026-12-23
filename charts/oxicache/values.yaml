@@ -1,0 +1,83 @@
+# The zones, each of which holds a full copy of the cache. The names are what
+# servers report, and with `zoneNodeLabel` also the nodes they run on.
+# The home zone is the one that sorts first. A zone more is a copy more, and a
+# write more for every `set`.
+zones:
+  - a
+
+# Pods run on nodes where this label is the name of their zone, and stay
+# Pending if there are none. Leave it empty to run them anywhere, such as with
+# one zone or on a cluster of one.
+zoneNodeLabel: ""
+
+# Servers in each zone, which split its keys.
+replicas: 1
+
+# Memory of each server, all of the process included: `512M`, `4G`.
+capacity: 1G
+
+image:
+  # Built from the Dockerfile of the repository; there is no public one.
+  repository: oxicache
+  # The chart's appVersion if empty.
+  tag: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# The secret that clients present: a value, or a Secret that is there already.
+token:
+  value: ""
+  existingSecret: ""
+  key: token
+
+# TLS on both ports, from a Secret with the certificate chain and its key in one
+# PEM file, as cert-manager writes with `additionalOutputFormats: CombinedPEM`.
+tls:
+  existingSecret: ""
+  key: tls-combined.pem
+
+# The address to listen on in the pod. `[::]` on a cluster that has IPv6 alone.
+listen: 0.0.0.0
+
+# The HTTP listener: the API for edge runtimes, /metrics, /hotkeys and /health.
+http:
+  enabled: false
+
+# Keep the cache across restarts, in a volume for each server.
+snapshot:
+  enabled: false
+  # Room for two copies of a full cache, as the new one is written beside the old.
+  size: 4Gi
+  storageClass: ""
+
+# Open connections, one for each client process, and seconds until a silent one
+# is closed.
+maxConns: 10000
+idleTimeout: 300
+
+# RUST_LOG.
+logLevel: info
+# More environment variables, as a container has them.
+extraEnv: []
+
+# A memory limit goes above `capacity`: the server keeps within that.
+resources: {}
+
+# Time to save the snapshot in.
+terminationGracePeriodSeconds: 60
+
+# The server needs io_uring, which the default profiles of container runtimes
+# refuse. A profile of your own that allows the io_uring calls does too:
+# `{ type: Localhost, localhostProfile: ... }`.
+seccompProfile:
+  type: Unconfined
+
+# At most one server is taken down at a time by drains.
+podDisruptionBudget:
+  enabled: true
+
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []
+# Replaces the default, which is to prefer a node for each server.
+affinity: {}

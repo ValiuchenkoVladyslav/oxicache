@@ -311,6 +311,10 @@ same for every client.
   that *starts* while the whole home zone is down has never heard of it and takes the next zone for
   home, until a server of it answers.
 
+A server that says nothing for 5 s while calls wait for it has failed too, as one that lost its power or
+its network does. Those calls wait that long, and so do those that try it again every `retry`. Set the
+limit with `Tcp::silence` or `silenceMs`.
+
 Zones can drift apart. One that could not be reached misses writes and deletes, and may come back with
 old values. Nothing repairs that, so give entries a TTL. A client also leaves out writes to another zone
 that would put more than 64 MiB in line for one server.

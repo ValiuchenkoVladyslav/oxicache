@@ -83,6 +83,18 @@ jobs:
       - uses: actions/checkout@v7
       - uses: EmbarkStudios/cargo-deny-action@v2
 
+  chart:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      # What every branch of the templates comes to: `helm` is in the runner image.
+      - run: |
+          helm lint --strict charts/oxicache --set token.value=ci
+          helm template cache charts/oxicache --set 'zones={a,eu/b}' --set token.existingSecret=t \
+            --set tls.existingSecret=c --set http.enabled=true --set snapshot.enabled=true \
+            --set zoneNodeLabel=topology.kubernetes.io/zone >/dev/null
+
   image:
     runs-on: ubuntu-latest
     timeout-minutes: 30
