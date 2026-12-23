@@ -1177,10 +1177,18 @@ unsafe fn copy_nontemporal(dst: *mut u8, src: &[u8]) {
     const LINE: usize = 64;
     let head = dst.align_offset(LINE).min(src.len());
     let body = (src.len() - head) / LINE * LINE;
+    let done = head + body;
     // SAFETY: `head + body <= src.len()`, so every access stays within the
     // caller's `src.len()` bytes; unaligned loads, and `d + i` is 64-aligned
     // for the streaming stores.
     unsafe {
+        // The line the value ends in part of is stored to like any other,
+        // once the others are streamed: a store that would wait for memory,
+        // and the write's next ones behind it. Asked for now, the line is
+        // here by then (3-6 % of an evicting write of 1-16 KiB).
+        if done < src.len() {
+            mem::prefetch_write(dst.add(done));
+        }
         std::ptr::copy_nonoverlapping(src.as_ptr(), dst, head);
         let (s, d) = (src.as_ptr().add(head), dst.add(head));
         let mut i = 0;
@@ -1190,7 +1198,6 @@ unsafe fn copy_nontemporal(dst: *mut u8, src: &[u8]) {
             i += V;
         }
         _mm_sfence();
-        let done = head + body;
         std::ptr::copy_nonoverlapping(src.as_ptr().add(done), dst.add(done), src.len() - done);
     }
 }

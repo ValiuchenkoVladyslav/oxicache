@@ -1,4 +1,5 @@
-//! Keys compared without a call.
+//! Bytes compared and fetched by hand: a key with an entry's, without a
+//! call, and a line about to be written.
 //!
 //! `==` on slices calls libc's `bcmp`, which finds out what the length is
 //! by a branch per size class. On keys of mixed lengths those branches miss
@@ -6,6 +7,21 @@
 //! registers. Keys are short and their length is known by then, so a few
 //! loads that overlap in the middle do, whatever the length in the class:
 //! the way ARM's optimized routines and wyhash read their short inputs.
+
+/// Hint the CPU to fetch the line at `p` to be written. Written out: the
+/// compiler makes a `prefetchw` only for targets it is told have one. For
+/// CPUs with AVX, which all take it, if some as a no-op.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(super) fn prefetch_write(p: *const u8) {
+    #[cfg(not(miri))]
+    // SAFETY: a hint; it neither faults nor changes anything.
+    unsafe {
+        std::arch::asm!("prefetchw [{}]", in(reg) p, options(nostack, preserves_flags, readonly));
+    }
+    #[cfg(miri)]
+    let _ = p;
+}
 
 /// Where four 16-byte runs begin that cover `len` bytes, 17 to 64: one at
 /// each end, and up to 32 bytes the other two repeat them.
