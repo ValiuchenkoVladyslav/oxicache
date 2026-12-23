@@ -772,6 +772,8 @@ impl Worker {
                 self.inflight -= 1;
                 return;
             }
+            // There was nothing left to cancel. The connection may be gone.
+            CANCEL => return,
             _ => {}
         }
         let mut conn = self.conns.take(idx);
@@ -781,10 +783,9 @@ impl Worker {
             DIRECT => self.on_direct(&mut conn, c.result(), guard),
             SEND => self.on_send(&mut conn, c.result(), guard),
             SHORT => self.on_short(&mut conn, c.result(), guard),
-            WATCH => self.on_watch(&mut conn, c.result()),
             _ => {
-                debug_assert_eq!(kind, CANCEL);
-                self.done(&mut conn);
+                debug_assert_eq!(kind, WATCH);
+                self.on_watch(&mut conn, c.result());
             }
         }
         self.settle(conn);
@@ -939,6 +940,11 @@ impl Worker {
                 return self.close(c);
             }
         }
+        if c.state == State::Dead && c.recv != Recv::Off {
+            // The cancel came while the receive was between two waits, when
+            // the kernel does not find it.
+            self.cancel(c, RECV);
+        }
         // The socket is empty, so the receive waits for a wakeup; after a
         // reset none comes (see `on_watch`): start it over.
         if c.reset && cqueue::more(cqe.flags()) && !cqueue::sock_nonempty(cqe.flags()) {
@@ -1044,15 +1050,21 @@ impl Worker {
             Recv::Direct => DIRECT,
             Recv::Off | Recv::Cancelling => return,
         };
-        if c.state == State::Dead {
-            return;
-        }
+        self.cancel(c, kind);
+        c.recv = Recv::Cancelling;
+    }
+
+    /// Cancel `c`'s request of this `kind`; its last completion says when it
+    /// is over, and may be on its way already. By its user data, which the
+    /// kernel finds it by: looking for every request of a socket goes
+    /// through those of all the others, three times (Linux 6.18), and took
+    /// a millisecond per connection closed with 10,000 open.
+    fn cancel(&mut self, c: &Conn, kind: u64) {
         let sqe = opcode::AsyncCancel::new(user_data(kind, c.idx, c.generation))
             .build()
-            .user_data(user_data(CANCEL, c.idx, c.generation));
-        // SAFETY: names no buffer.
-        unsafe { self.push(c, &sqe) };
-        c.recv = Recv::Cancelling;
+            .user_data(CANCEL);
+        // SAFETY: names no buffer and no descriptor.
+        unsafe { self.ring.push(&quiet(sqe)) };
     }
 
     fn drive_dirty(&mut self, guard: &Guard) {
@@ -1470,16 +1482,18 @@ impl Worker {
         if c.state == State::Dead {
             return;
         }
+        self.cancel_recv(c);
+        if c.watch {
+            self.cancel(c, WATCH);
+        }
+        if c.quiet > 0 {
+            // Over once it is submitted; nothing else may say so.
+            self.hurry = true;
+        } else if c.sending {
+            self.cancel(c, SEND);
+        }
         c.state = State::Dead;
         c.deadline = None;
-        if c.recv != Recv::Off || c.sending || c.watch {
-            let fd = types::Fd(c.fd.as_raw_fd());
-            let sqe = opcode::AsyncCancel2::new(types::CancelBuilder::fd(fd).all())
-                .build()
-                .user_data(user_data(CANCEL, c.idx, c.generation));
-            // SAFETY: names no buffer.
-            unsafe { self.push(c, &sqe) };
-        }
     }
 
     fn arm_timer(&mut self, c: &mut Conn) {
