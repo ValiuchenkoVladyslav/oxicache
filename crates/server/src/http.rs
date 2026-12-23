@@ -155,6 +155,10 @@ impl h1::App for Api {
         }
     }
 
+    fn id(&self) -> u64 {
+        self.0.id()
+    }
+
     fn headers(&self) -> &str {
         &self.0.server_header
     }

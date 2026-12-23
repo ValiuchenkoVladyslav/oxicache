@@ -10,7 +10,10 @@
 //! input to and writes the answers of; the worker also does the lingering
 //! close.
 
+use std::cell::RefCell;
+use std::hint::black_box;
 use std::mem::MaybeUninit;
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes, BytesMut};
@@ -78,12 +81,17 @@ impl Response {
 }
 
 pub trait App {
+    /// Must follow from `head` alone when it is [`Verdict::Body`]: the next
+    /// request with the same head is not asked about (see [`Seen`]).
     fn head(&self, head: &Head<'_>) -> Verdict;
     /// Serve a request whose body is all here, and answer it with `answer`.
     fn handle(&self, ctx: u8, body: &[u8], answer: Answer<'_>, guard: &Guard);
     /// Header lines for every response, refusals made here included, each
     /// starting with `\r\n`.
     fn headers(&self) -> &str;
+    /// What tells this application from others whose [`head`](Self::head)
+    /// may decide otherwise.
+    fn id(&self) -> u64;
 }
 
 /// Where the one answer of a request goes.
@@ -333,8 +341,158 @@ enum Parsed {
     Respond(Response, Reply),
 }
 
+/// The heads of the last requests served on this thread. A client that
+/// keeps its connection sends the same head again and again, but for the
+/// digits of its `Content-Length`, and so do all the clients of one program.
+/// What was made of a head the first time holds for the next one with the
+/// same bytes, so that is looked for before anything is parsed. (FAST, the
+/// encoding of market data, decodes by such templates, and an inline cache
+/// of a JavaScript engine remembers the last shape seen at a place.)
+struct Seen(Vec<Template>);
+
+/// A head that was parsed and accepted, of a request with a body whose
+/// length it says.
+struct Template {
+    /// The [`App::id`] it was accepted by.
+    app: u64,
+    head: Vec<u8>,
+    /// Where in `head` the digits of its only `Content-Length` are.
+    digits: Range<usize>,
+    /// The longest body it may announce.
+    limit: usize,
+    ctx: u8,
+    reply: Reply,
+}
+
+/// Heads kept per worker thread, and the longest kept: 8 KiB at most.
+const SEEN: usize = 8;
+const SEEN_HEAD: usize = 1 << 10;
+/// The first bytes of a request: its method and path, and nothing of its
+/// token. Templates that differ there are told apart by one compare.
+const START: usize = 16;
+
+thread_local! {
+    static HEADS: RefCell<Seen> = const { RefCell::new(Seen(Vec::new())) };
+}
+
+impl Seen {
+    /// The request at the start of `input`, if its head is one seen before
+    /// and all here: how long its head is, and what follows from it.
+    #[inline]
+    fn find(&mut self, input: &[u8], app: u64) -> Option<(usize, Pending)> {
+        let start = input.first_chunk::<START>()?;
+        for i in 0..self.0.len() {
+            let t = &self.0[i];
+            if t.head.first_chunk() != Some(start) || t.app != app {
+                continue;
+            }
+            let Some((n, length)) = t.matches(input) else {
+                continue;
+            };
+            let found = Pending {
+                ctx: t.ctx,
+                framing: Framing::Length(length),
+                reply: t.reply,
+                expect_continue: false,
+            };
+            // Towards the front, which is looked at first and is safe from
+            // `keep`.
+            if i > 0 {
+                self.0.swap(i, i - 1);
+            }
+            return Some((n, found));
+        }
+        None
+    }
+
+    /// Remember `head`, in place of the last one: one that is seen again has
+    /// moved on from there, so heads that never come again push out only
+    /// each other.
+    fn keep(&mut self, head: &[u8], mut t: Template) {
+        if self.0.len() == SEEN {
+            // Its allocation serves again.
+            t.head = self.0.pop().expect("SEEN of them").head;
+            t.head.clear();
+        }
+        t.head.extend_from_slice(head);
+        self.0.push(t);
+    }
+}
+
+impl Template {
+    /// Whether `input` starts with this head, whatever its `Content-Length`:
+    /// the length of the head, and of the body it announces.
+    #[inline]
+    fn matches(&self, input: &[u8]) -> Option<(usize, usize)> {
+        let (before, after) = (
+            &self.head[..self.digits.start],
+            &self.head[self.digits.end..],
+        );
+        let (first, rest) = input.split_at_checked(before.len())?;
+        let (mut length, mut digits) = (0, 0);
+        // `limit` has no more digits than this; a longer number is parsed.
+        for &c in rest.iter().take(8) {
+            if !c.is_ascii_digit() {
+                break;
+            }
+            length = length * 10 + usize::from(c - b'0');
+            digits += 1;
+        }
+        let last = rest.get(digits..digits + after.len())?;
+        // The token is in one of the two: both are compared to their ends
+        // before anything depends on the outcome.
+        let same = black_box(differ(first, before) | differ(last, after)) == 0;
+        (same && digits > 0 && length <= self.limit)
+            .then_some((before.len() + digits + after.len(), length))
+    }
+}
+
+/// 0 if `a` and `b`, of one length, are equal, in a time that does not say
+/// where they are not: [`ct_eq`](crate::tcp::ct_eq) for more than a token,
+/// which goes byte by byte where this is vectorised.
+#[inline]
+fn differ(a: &[u8], b: &[u8]) -> u8 {
+    a.iter().zip(b).fold(0, |d, (a, b)| d | (a ^ b))
+}
+
+/// Whether to look for a connection's next head among the [`Seen`]: not
+/// once several in a row were not there, but for one in 16 tries. A client
+/// may put something new in every head, a trace id say, and then looking for
+/// it and keeping it is for nothing.
+#[derive(Default)]
+struct Luck(u8);
+
+impl Luck {
+    #[inline]
+    fn holds(&self) -> bool {
+        self.0 < 4 || self.0.is_multiple_of(16)
+    }
+
+    #[inline]
+    fn missed(&mut self) {
+        self.0 = self.0.checked_add(1).unwrap_or(16);
+    }
+}
+
+/// The head of the request that `buf` starts with, taken off it.
+#[inline]
+fn take_head<A: App>(buf: &mut &[u8], app: &A, luck: &mut Luck) -> Parsed {
+    let look = luck.holds();
+    if look && let Some((n, p)) = HEADS.with_borrow_mut(|h| h.find(buf, app.id())) {
+        *luck = Luck(0);
+        buf.advance(n);
+        return Parsed::Ready(p);
+    }
+    let parsed = parse_head(buf, app, look);
+    if matches!(parsed, Parsed::Ready(_)) {
+        luck.missed();
+    }
+    parsed
+}
+
+/// Parse it; `keep` it for [`Seen::find`] if it can be.
 #[inline(never)]
-fn parse_head<A: App>(buf: &mut &[u8], app: &A) -> Parsed {
+fn parse_head<A: App>(buf: &mut &[u8], app: &A, keep: bool) -> Parsed {
     let mut headers = [const { MaybeUninit::uninit() }; MAX_HEADERS];
     let mut req = httparse::Request::new(&mut []);
     let parsed = req.parse_with_uninit_headers(buf, &mut headers);
@@ -363,6 +521,8 @@ fn parse_head<A: App>(buf: &mut &[u8], app: &A) -> Parsed {
     let http10 = req.version == Some(0);
     let (mut close, mut keep_alive_token) = (false, false);
     let mut length = None;
+    // Where the digits of the one `Content-Length` are.
+    let mut digits = None;
     let mut chunked = false;
     let mut authorization = None;
     let mut host = false;
@@ -375,7 +535,11 @@ fn parse_head<A: App>(buf: &mut &[u8], app: &A) -> Parsed {
                 (Some(v), Some(l)) if v != l => {
                     return refuse(bad(400, "conflicting content-length"));
                 }
-                (v, _) => length = v,
+                (v, before) => {
+                    length = v;
+                    let at = h.value.as_ptr().addr() - buf.as_ptr().addr();
+                    digits = before.is_none().then_some(at..at + h.value.len());
+                }
             }
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
             // Only plain `chunked`, once: anything else would need decoding
@@ -427,6 +591,7 @@ fn parse_head<A: App>(buf: &mut &[u8], app: &A) -> Parsed {
         path,
         authorization,
     });
+    let bytes = &buf[..n];
     buf.advance(n);
     let (ctx, limit) = match verdict {
         Verdict::Body { limit, ctx } => (ctx, limit),
@@ -447,6 +612,22 @@ fn parse_head<A: App>(buf: &mut &[u8], app: &A) -> Parsed {
         }),
         None => Framing::Length(0),
     };
+    if keep
+        && let Some(digits) = digits
+        && !expect_continue
+        && n <= SEEN_HEAD
+        && bytes[digits.clone()].iter().all(u8::is_ascii_digit)
+    {
+        let t = Template {
+            app: app.id(),
+            head: Vec::new(),
+            digits,
+            limit,
+            ctx,
+            reply,
+        };
+        HEADS.with_borrow_mut(|h| h.keep(bytes, t));
+    }
     Parsed::Ready(Pending {
         ctx,
         framing,
@@ -488,9 +669,11 @@ enum Step {
 /// Serve the request at the head of `input`; `stopping` closes the
 /// connection after its answer.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn next<A: App>(
     input: &mut &[u8],
     pending: &mut Option<Pending>,
+    luck: &mut Luck,
     app: &A,
     stopping: bool,
     out: &mut FrameWriter,
@@ -512,7 +695,7 @@ fn next<A: App>(
     let p = match pending {
         Some(p) => p,
         None if input.is_empty() => return Step::Need,
-        None => match parse_head(input, app) {
+        None => match take_head(input, app, luck) {
             Parsed::Need => return Step::Need,
             // Most requests arrive whole.
             Parsed::Ready(Pending {
@@ -567,6 +750,7 @@ pub struct H1<A> {
     idle: Option<Duration>,
     first: Option<Instant>,
     pending: Option<Pending>,
+    luck: Luck,
     /// The server is stopping: the next answer closes.
     stopping: bool,
     /// Something was answered, or a body is being read: the wait for input
@@ -582,6 +766,7 @@ impl<A: App> H1<A> {
             idle,
             first: Some(first),
             pending: None,
+            luck: Luck::default(),
             stopping: false,
             refresh: false,
             deadline: until(Instant::now(), idle, Some(first)),
@@ -597,10 +782,10 @@ impl<A: App + Send> Session for H1<A> {
         let (mut close, mut answered) = (false, false);
         let stopping = self.stopping;
         while !close && out.len() < MAX_OUT {
-            let pending = &mut self.pending;
+            let (pending, luck) = (&mut self.pending, &mut self.luck);
             // What does not ask to close was answered to an authenticated
             // request, whose own `connection: close` does not count here.
-            match next(&mut rest, pending, &self.app, stopping, out, guard) {
+            match next(&mut rest, pending, luck, &self.app, stopping, out, guard) {
                 Step::Need => break,
                 Step::Answered { keep_alive } => {
                     self.first = None;
@@ -718,6 +903,10 @@ mod tests {
                 out.put_slice(body);
             }
         }
+
+        fn id(&self) -> u64 {
+            0
+        }
     }
 
     /// Workers of the tests' own; each connection gets a front end id of
@@ -767,6 +956,159 @@ mod tests {
         let mut buf = vec![0; want.len()];
         c.read_exact(&mut buf).await.unwrap();
         assert_eq!(String::from_utf8_lossy(&buf), String::from_utf8_lossy(want));
+    }
+
+    /// Echoes the body of a request that carries its token.
+    struct Guarded(u64, &'static [u8]);
+
+    impl App for Guarded {
+        fn head(&self, h: &Head<'_>) -> Verdict {
+            if h.authorization != Some(self.1) {
+                return Verdict::Respond(Response::new(401, "who?", true));
+            }
+            let ctx = h.path.len() as u8;
+            Verdict::Body { limit: 64, ctx }
+        }
+
+        fn handle(&self, ctx: u8, body: &[u8], answer: Answer<'_>, guard: &Guard) {
+            Echo.handle(ctx, body, answer, guard);
+        }
+
+        fn headers(&self) -> &str {
+            ""
+        }
+
+        fn id(&self) -> u64 {
+            self.0
+        }
+    }
+
+    /// What a new connection makes of `input`, all of it there at once.
+    fn served(app: Guarded, input: &[u8]) -> (usize, Next, Vec<u8>) {
+        let mut h = H1::new(app, None, Instant::now());
+        let mut out = FrameWriter::with_capacity(64, 64);
+        let (used, next) = h.serve(input, &mut out, &oxicache_core::epoch::pin());
+        (used, next, out.slices().flatten().copied().collect())
+    }
+
+    /// Whether this thread has a template for the head `input` starts with.
+    fn seen(input: &[u8], app: u64) -> bool {
+        HEADS.with_borrow_mut(|h| h.find(input, app).is_some())
+    }
+
+    fn forget() {
+        HEADS.with_borrow_mut(|h| h.0.clear());
+    }
+
+    /// A request whose head differs in any one byte from one seen before is
+    /// answered as it would be with none seen.
+    #[test]
+    fn a_head_like_one_seen_is_answered_as_if_parsed() {
+        const REQS: [&[u8]; 3] = [
+            b"POST /a HTTP/1.1\r\nhost: h\r\nauthorization: T1\r\nContent-Length: 12\r\n\r\nabcdefghijkl",
+            b"POST /a HTTP/1.1\r\nhost: h\r\ncontent-length:  12 \r\nauthorization: T1\r\n\r\nabcdefghijkl",
+            b"HEAD /a HTTP/1.0\r\ncontent-length: 012\r\nconnection: keep-alive\r\nauthorization: T1\r\n\r\nabcdefghijkl",
+        ];
+        let app = || Guarded(1, b"T1");
+        for req in REQS {
+            for at in 0..req.len() {
+                for with in [
+                    "", "x", "0", "1", "9", "77", " ", "\r", "\n", "\0", ",", "A",
+                ] {
+                    // In place of the byte, and before it.
+                    for end in [at + 1, at] {
+                        let other = [&req[..at], with.as_bytes(), &req[end..]].concat();
+                        forget();
+                        let want = served(app(), &other);
+                        forget();
+                        served(app(), req);
+                        assert!(seen(req, 1));
+                        assert_eq!(
+                            served(app(), &other),
+                            want,
+                            "{:?}",
+                            String::from_utf8_lossy(&other)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The length of a body is not part of what is remembered, but its limit
+    /// is.
+    #[test]
+    fn a_seen_head_takes_any_length_within_the_limit() {
+        let req = |n: usize| {
+            let mut r = format!(
+                "POST /a HTTP/1.1\r\nhost: h\r\nauthorization: T1\r\ncontent-length: {n}\r\n\r\n"
+            )
+            .into_bytes();
+            r.extend(std::iter::repeat_n(b'v', n));
+            r
+        };
+        forget();
+        assert_eq!(served(Guarded(1, b"T1"), &req(3)).1, Next::Read);
+        for n in [0, 9, 10, 64] {
+            let r = req(n);
+            assert!(seen(&r, 1), "{n}");
+            let (used, next, out) = served(Guarded(1, b"T1"), &r);
+            assert_eq!((used, next), (r.len(), Next::Read), "{n}");
+            assert!(out.ends_with(&r[r.len() - n..]));
+        }
+        assert!(!seen(&req(65), 1));
+        let (_, next, out) = served(Guarded(1, b"T1"), &req(65));
+        assert_eq!(next, Next::Close);
+        assert!(out.starts_with(b"HTTP/1.1 413 "));
+    }
+
+    /// What one application accepted, another, with a token of its own, does
+    /// not take from this thread's memory.
+    #[test]
+    fn a_head_seen_by_another_app_is_not() {
+        let req = b"POST /a HTTP/1.1\r\nhost: h\r\nauthorization: T1\r\ncontent-length: 0\r\n\r\n";
+        forget();
+        assert!(
+            served(Guarded(1, b"T1"), req)
+                .2
+                .starts_with(b"HTTP/1.1 200 ")
+        );
+        assert!(!seen(req, 2));
+        assert!(
+            served(Guarded(2, b"T2"), req)
+                .2
+                .starts_with(b"HTTP/1.1 401 ")
+        );
+        assert!(!seen(req, 2));
+    }
+
+    /// Only [`SEEN`] heads are kept; those that come again stay, whatever
+    /// passes by, and a connection that never repeats a head stops looking.
+    #[test]
+    fn heads_that_never_come_again_push_out_only_each_other() {
+        let req = |path: &str| {
+            format!(
+                "POST /{path} HTTP/1.1\r\nhost: h\r\nauthorization: T1\r\ncontent-length: 0\r\n\r\n"
+            )
+            .into_bytes()
+        };
+        forget();
+        for _ in 0..3 {
+            served(Guarded(1, b"T1"), &req("often"));
+        }
+        for i in 0..100 {
+            served(Guarded(1, b"T1"), &req(&format!("once{i}")));
+        }
+        assert!(seen(&req("often"), 1));
+        assert_eq!(HEADS.with_borrow(|h| h.0.len()), SEEN);
+
+        let mut luck = Luck::default();
+        let looks = (0..10_000).filter(|_| {
+            let look = luck.holds();
+            luck.missed();
+            look
+        });
+        assert_eq!(looks.count(), 10_000 / 16 + 3);
     }
 
     /// Requests sent at once, then the client's write side closed, and every

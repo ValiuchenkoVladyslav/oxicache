@@ -353,6 +353,11 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
+    /// Tells this front end from every other of the process.
+    pub(crate) fn id(&self) -> FrontId {
+        self.id
+    }
+
     fn new(cache: Arc<Cache>, opts: Options) -> Result<Arc<Self>> {
         if opts.token.is_empty() {
             return Err(Error::EmptyToken);
