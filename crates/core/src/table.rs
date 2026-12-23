@@ -95,29 +95,46 @@ const _: () = assert!(
 struct Bucket([AtomicU64; SLOTS]);
 
 impl Bucket {
-    /// The slots whose word equals `want` under [`MATCH`], as bit `2 * i`
-    /// for slot `i`. The words are read relaxed, so a match is a candidate:
-    /// the caller reloads the slot with `Acquire` before dereferencing it.
+    /// The slots whose word has the tag `tag`, live or a ghost (0: the empty
+    /// slots, as no key's tag is 0), as bit `2 * i` for slot `i`. The words
+    /// are read relaxed, so a match is a candidate: the caller reloads the
+    /// slot, which also tells a ghost from an entry (see [`MATCH`]).
     ///
-    /// On x86_64 the 8 compares are 4 SSE2 ones: a miss reads two buckets,
-    /// and a scalar compare per slot puts ~75 instructions per bucket
-    /// between one lookup's loads and the next's. With SSE2 a single-thread
-    /// miss takes 97 ns instead of 147.
+    /// On x86_64 the eight tags are gathered into one SSE2 register and
+    /// compared at once, as DPDK's `rte_hash` compares the signatures it
+    /// keeps side by side: half the instructions of comparing whole words,
+    /// and a miss, which reads two buckets, fits more lookups in the CPU's
+    /// window.
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     #[inline(always)]
-    fn matches(&self, want: u64) -> u32 {
+    fn matches(&self, tag: u16) -> u32 {
         use std::arch::x86_64::*;
         // SAFETY: SSE2 is part of the x86_64 baseline.
         unsafe {
-            let mask = _mm_set1_epi64x(MATCH as i64);
-            let want = _mm_set1_epi64x(want as i64);
-            // Equal 32-bit halves of each pair of words, as all-ones lanes.
-            let eq = |w| _mm_cmpeq_epi32(_mm_and_si128(w, mask), want);
-            let lo = _mm_packs_epi32(eq(self.pair::<0>()), eq(self.pair::<1>()));
-            let hi = _mm_packs_epi32(eq(self.pair::<2>()), eq(self.pair::<3>()));
-            // Bits 2i and 2i+1: the low and high halves of slot i.
-            let halves = _mm_movemask_epi8(_mm_packs_epi16(lo, hi)) as u32;
-            halves & (halves >> 1) & 0x5555
+            let eq = _mm_cmpeq_epi16(self.tags(), _mm_set1_epi16(tag as i16));
+            _mm_movemask_epi8(eq) as u32 & 0x5555
+        }
+    }
+
+    /// The tags of the eight slots, that of slot `i` in lane `i`.
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[inline(always)]
+    fn tags(&self) -> std::arch::x86_64::__m128i {
+        use std::arch::x86_64::*;
+        // SAFETY: SSE2 is part of the x86_64 baseline.
+        unsafe {
+            // The high halves of four words, each shifted down to its tag.
+            // The shift keeps the sign, so that the pack, which saturates
+            // signed, keeps every tag as it is.
+            let four = |a, b| {
+                let high =
+                    _mm_shuffle_ps::<0b11_01_11_01>(_mm_castsi128_ps(a), _mm_castsi128_ps(b));
+                _mm_srai_epi32::<16>(_mm_castps_si128(high))
+            };
+            _mm_packs_epi32(
+                four(self.pair::<0>(), self.pair::<1>()),
+                four(self.pair::<2>(), self.pair::<3>()),
+            )
         }
     }
 
@@ -151,10 +168,10 @@ impl Bucket {
 
     #[cfg(any(not(target_arch = "x86_64"), miri))]
     #[inline(always)]
-    fn matches(&self, want: u64) -> u32 {
+    fn matches(&self, tag: u16) -> u32 {
         let mut m = 0;
         for i in 0..SLOTS {
-            m |= ((self.slot(i).load(Relaxed) & MATCH == want) as u32) << (2 * i);
+            m |= ((tag_of_word(self.slot(i).load(Relaxed)) == tag) as u32) << (2 * i);
         }
         m
     }
@@ -268,13 +285,13 @@ impl Table {
         [b1, self.alt(b1, tag_of(hash))]
     }
 
-    /// Whether either candidate bucket of `hash` holds an entry with its
-    /// tag.
+    /// Whether either candidate bucket of `hash` holds its tag, an entry's
+    /// or a ghost's.
     #[inline]
     fn holds_tag(&self, hash: u64) -> bool {
-        let want = tag_bits(tag_of(hash));
+        let tag = tag_of(hash);
         let [b1, b2] = self.pair(hash);
-        self.bucket(b1).matches(want) | self.bucket(b2).matches(want) != 0
+        self.bucket(b1).matches(tag) | self.bucket(b2).matches(tag) != 0
     }
 
     /// Prefetch the header and first value lines of every entry whose tag
@@ -284,19 +301,19 @@ impl Table {
     /// the entry of the key with this hash, which has not been compared.
     #[inline]
     fn prefetch_entries(&self, hash: u64) -> Option<u64> {
-        let want = tag_bits(tag_of(hash));
+        let tag = tag_of(hash);
         let mut first = None;
         for b in self.pair(hash) {
             let bucket = self.bucket(b);
-            let mut m = bucket.matches(want);
+            let mut m = bucket.matches(tag);
             while m != 0 {
                 let i = m.trailing_zeros() as usize / 2;
                 m &= m - 1;
-                // A word changed since `matches` only wastes the hints.
                 let w = bucket.slot(i).load(Acquire);
-                if first.is_none() && w & MATCH == want {
-                    first = Some(w);
+                if w & MATCH != tag_bits(tag) {
+                    continue;
                 }
+                first = first.or(Some(w));
                 let p = (w & PTR_MASK) as *const u8;
                 for i in 0..WARM_LINES {
                     // Hints past a short entry's end are harmless.
@@ -327,17 +344,17 @@ impl Table {
     /// instead of 99.
     #[inline]
     fn find(&self, hash: u64, key: &[u8]) -> Option<(usize, usize, u64)> {
-        let want = tag_bits(tag_of(hash));
+        let tag = tag_of(hash);
         for b in self.pair(hash) {
             let bucket = self.bucket(b);
-            let mut m = bucket.matches(want);
+            let mut m = bucket.matches(tag);
             while m != 0 {
                 let i = m.trailing_zeros() as usize / 2;
                 m &= m - 1;
-                // The candidate may have changed since; only this load's
-                // word is dereferenced.
+                // The candidate may be a ghost, or have changed since; only
+                // this load's word is dereferenced.
                 let w = bucket.slot(i).load(Acquire);
-                if w & MATCH != want {
+                if w & MATCH != tag_bits(tag) {
                     continue;
                 }
                 // SAFETY: a word that matched is a live entry under the guard.
@@ -901,15 +918,17 @@ impl Index {
     /// is there. Only the tag is compared, so about one new key in ten
     /// thousand finds another key's ghost.
     fn take_ghost(&self, t: &Table, hash: u64) -> Option<Ghost> {
-        let want = tag_bits(tag_of(hash)) | GHOST;
+        let tag = tag_of(hash);
         for b in t.pair(hash) {
             let bucket = t.bucket(b);
-            let m = bucket.matches(want);
-            if m != 0 {
-                // Slots are written only by the shard's writer, which is the
-                // caller: the word `matches` saw is still there.
+            let mut m = bucket.matches(tag);
+            while m != 0 {
                 let s = bucket.slot(m.trailing_zeros() as usize / 2);
+                m &= m - 1;
                 let w = s.load(Relaxed);
+                if w & GHOST == 0 {
+                    continue;
+                }
                 s.store(0, Release);
                 self.forget(w);
                 let now = self.w.ghost_seq.load(Relaxed);
@@ -930,9 +949,8 @@ impl Index {
     /// branches on what a slot holds, which on the random buckets inserts
     /// land in the predictor cannot guess.
     ///
-    /// Empty slots are the words that are 0 under [`MATCH`]: tags are never
-    /// zero, so only an empty word has neither a tag nor the ghost bit. One
-    /// [`matches`](Bucket::matches) finds the first one.
+    /// Empty slots are the words with the tag 0, which no entry and no ghost
+    /// has. One [`matches`](Bucket::matches) finds the first one.
     fn claim(&self, b: &Bucket) -> Option<usize> {
         let empty = b.matches(0);
         if empty != 0 {
@@ -1272,14 +1290,13 @@ mod tests {
         Entry::new(k.as_bytes(), v.as_bytes(), h(k.as_bytes()), 0)
     }
 
-    /// `matches` agrees with a compare per slot over every slot position
-    /// and words that differ from the wanted one in each half: other tags,
-    /// a tag one bit off, the tag's ghost, empty slots.
+    /// `matches` agrees with a compare per slot over every slot position,
+    /// for tags with either sign and one bit apart, entries and ghosts, and
+    /// empty slots.
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn bucket_matches_is_a_compare_per_slot() {
         let want_tag = 0x8001;
-        let want = tag_bits(want_tag);
         let kinds = [
             0,
             word(want_tag, 0x7f00_0000_1000 as *const _),
@@ -1296,16 +1313,16 @@ mod tests {
                 seed = next_seed(seed);
                 AtomicU64::new(kinds[(seed >> 40) % kinds.len()])
             }));
-            let mut expect = 0;
-            for i in 0..SLOTS {
-                expect |= ((b.slot(i).load(Relaxed) & MATCH == want) as u32) << (2 * i);
+            let slots = |is: &dyn Fn(u64) -> bool| {
+                (0..SLOTS).fold(0, |m, i| {
+                    m | (is(b.slot(i).load(Relaxed)) as u32) << (2 * i)
+                })
+            };
+            for tag in [want_tag, want_tag ^ 1, want_tag ^ 0x8000, 0xffff, 0x7fff] {
+                assert_eq!(b.matches(tag), slots(&|w| tag_of_word(w) == tag));
             }
-            assert_eq!(b.matches(want), expect);
-            // `claim` reads the empty slots as the words 0 under `MATCH`.
-            let empty = (0..SLOTS).fold(0, |m, i| {
-                m | ((b.slot(i).load(Relaxed) == 0) as u32) << (2 * i)
-            });
-            assert_eq!(b.matches(0), empty);
+            // `claim` reads the empty slots as those with the tag 0.
+            assert_eq!(b.matches(0), slots(&|w| w == 0));
         }
     }
 
