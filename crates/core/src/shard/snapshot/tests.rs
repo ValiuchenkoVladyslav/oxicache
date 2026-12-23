@@ -156,7 +156,7 @@ fn deadlines_hold_and_the_expired_are_not_saved() {
     let mut c = Cache::for_tests(8 << 20, 2);
     c.advance(100_000);
     let file = hold(&d).take().unwrap().unwrap();
-    let mut header = FileHeader::read(&file).unwrap();
+    let (mut header, _) = FileHeader::read(&file).unwrap();
     header.wall -= 200_000;
     file.write_all_at(&header.encode(), 0).unwrap();
     c.load(file).unwrap();
@@ -303,6 +303,37 @@ fn a_damaged_file_loads_what_it_can() {
     damaged(true, noise);
 }
 
+/// `whole`, a file with no chunk compressed, as the version before would
+/// have written it: with chunks of up to 1 MiB, and less of a header.
+fn version_1(whole: &[u8]) -> Vec<u8> {
+    let mut chunks = vec![Vec::new()];
+    let mut at = PAGE as usize;
+    while at < whole.len() {
+        let len = u64::from_le_bytes(whole[at + CRC..][..8].try_into().unwrap());
+        let records = &whole[at + HEAD..][..len as usize];
+        at = (at + HEAD + len as usize).next_multiple_of(PAGE as usize);
+        if chunks.last().unwrap().len() + records.len() > CHUNK_1 {
+            chunks.push(Vec::new());
+        }
+        chunks.last_mut().unwrap().extend_from_slice(records);
+    }
+    assert!(chunks[0].len() > CHUNK);
+    let mut old = whole[..FILE_HEADER_1].to_vec();
+    for records in chunks {
+        let len = (records.len() as u64).to_le_bytes();
+        let crc = crc32fast::hash(&[&len, &records[..]].concat());
+        old.extend_from_slice(&crc.to_le_bytes());
+        old.extend_from_slice(&len);
+        old.extend_from_slice(&records);
+    }
+    let end = old.len() as u64;
+    old[..8].copy_from_slice(b"oxicach1");
+    old[8..16].copy_from_slice(&end.to_le_bytes());
+    let crc = crc32fast::hash(&old[..FILE_HEADER_1 - CRC]);
+    old[FILE_HEADER_1 - CRC..FILE_HEADER_1].copy_from_slice(&crc.to_le_bytes());
+    old
+}
+
 /// A cache of these values, whose chunks are written `raw` or compressed.
 fn damaged(raw: bool, value: impl Fn(usize) -> Vec<u8>) {
     let _alone = TESTS.lock();
@@ -313,7 +344,12 @@ fn damaged(raw: bool, value: impl Fn(usize) -> Vec<u8>) {
     }
     c.save(&hold(&d)).unwrap();
     let whole = std::fs::read(d.file()).unwrap();
-    for (len, some) in [(8, false), (FILE_HEADER, false), (whole.len() - 1, true)] {
+    let in_memory = in_memory(&File::open(d.file()).unwrap());
+    for (len, some) in [
+        (8, false),
+        (FILE_HEADER, false),
+        (whole.len() - PAGE as usize, true),
+    ] {
         std::fs::write(d.file(), &whole[..len]).unwrap();
         let mut c = Cache::for_tests(64 << 20, 2);
         c.load(hold(&d).take().unwrap().unwrap()).unwrap_err();
@@ -335,10 +371,11 @@ fn damaged(raw: bool, value: impl Fn(usize) -> Vec<u8>) {
     };
     let len = |at: usize| {
         let len = u64::from_le_bytes(whole[at + CRC..][..8].try_into().unwrap());
-        assert_eq!(len & PACKED == 0, raw);
+        assert_eq!(len & PACKED == 0, raw || in_memory);
         (len & !PACKED) as usize
     };
-    let first = FILE_HEADER..FILE_HEADER + HEAD + len(FILE_HEADER);
+    let start = PAGE as usize;
+    let first = start..start + HEAD + len(start);
     let records = first.start + HEAD;
     for at in [
         first.start,           // the CRC
@@ -366,24 +403,25 @@ fn damaged(raw: bool, value: impl Fn(usize) -> Vec<u8>) {
     // Sound by its CRCs, but no save's: an impossible clock, and the same
     // chunk twice.
     let mut twice = whole[..first.end].to_vec();
+    twice.resize(first.end.next_multiple_of(start), 0);
     twice.extend_from_slice(&whole[first]);
     let header = FileHeader {
         end: twice.len() as u64,
         wall: i64::MIN,
         cost: 0,
         target: u64::MAX,
+        entries: u64::MAX,
+        chunk: 0,
+        page: 0,
     };
     twice[..FILE_HEADER].copy_from_slice(&header.encode());
     let (r, len) = load(&twice);
     assert!(r.unwrap().damaged >= 1);
     assert!(len > 0);
 
-    // A file of the version before, which compressed nothing.
-    let mut old = whole;
-    old[..8].copy_from_slice(b"oxicach1");
-    let crc = crc32fast::hash(&old[..FILE_HEADER - CRC]);
-    old[FILE_HEADER - CRC..FILE_HEADER].copy_from_slice(&crc.to_le_bytes());
-    assert_eq!(load(&old).1, 20_000);
+    if raw {
+        assert_eq!(load(&version_1(&whole)).1, 20_000);
+    }
 }
 
 /// An entry with a chunk to itself is checked before it is stored too.

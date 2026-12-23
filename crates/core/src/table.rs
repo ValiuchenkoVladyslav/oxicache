@@ -594,9 +594,16 @@ impl Deref for EntryRef<'_> {
 
 impl Index {
     pub fn new() -> Self {
+        Self::with_room(0)
+    }
+
+    /// An index that takes `entries` without growing: while it does, the
+    /// table it outgrew is in memory as well.
+    pub fn with_room(entries: usize) -> Self {
+        let buckets = entries * 8 / MAX_LOAD_EIGHTHS / SLOTS + 1;
         Self {
             r: ReadHot {
-                table: AtomicPtr::new(Box::into_raw(Box::new(Table::new(MIN_BUCKETS)))),
+                table: AtomicPtr::new(Box::into_raw(Box::new(Table::new(buckets)))),
                 old: AtomicPtr::new(std::ptr::null_mut()),
                 moving: AtomicU64::new(0),
             },

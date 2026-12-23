@@ -238,7 +238,8 @@ fn a_snapshot_keeps_the_cache_across_a_restart() {
 
         // One that is damaged costs the entries, not the start.
         let whole = std::fs::read(&file).unwrap();
-        std::fs::write(&file, &whole[..whole.len() - 1]).unwrap();
+        // The file ends in padding up to a page, which nobody would miss.
+        std::fs::write(&file, &whole[..whole.len() - 4096]).unwrap();
         let r = start(&env);
         assert!(r.log.contains("only partly loaded"), "{}", r.log);
         drop(r);
