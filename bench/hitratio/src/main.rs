@@ -147,7 +147,12 @@ fn trace(workload: &str, n: usize, seed: u64) -> Vec<u64> {
         // later while an earlier key's read is still due (read-your-write,
         // a retry): reads that say nothing about later use. In `queue` it
         // is read once, 500-5000 requests later (produced, consumed, done).
-        "burst" | "burst2" | "queue" => {
+        // `thrice` is `queue`, but one new key in ten is read once more, 50k
+        // to 400k requests after its write: too few for what is read twice to
+        // be worth a place that keys of the Zipf curve would have, and too
+        // many for a cache that takes any later read as a sign that it is.
+        // Meta's key-value traces are like that.
+        "burst" | "burst2" | "queue" | "thrice" => {
             use std::cmp::Reverse;
             let (reads, soonest, spread, in_order) = match workload {
                 "burst" => (1, 1, 8, true),
@@ -172,6 +177,10 @@ fn trace(workload: &str, n: usize, seed: u64) -> Vec<u64> {
                             at = at.max(last);
                             last = at;
                         }
+                        pending.push(Reverse((at, fresh)));
+                    }
+                    if workload == "thrice" && r.f() < 0.1 {
+                        let at = out.len() + 50_000 + (r.next() % 350_000) as usize;
                         pending.push(Reverse((at, fresh)));
                     }
                     fresh += 1;

@@ -14,7 +14,7 @@ A=$(realpath "${1:?dir A}")/target/release/hitratio
 B=$(realpath "${2:?dir B}")/target/release/hitratio
 LANES=${LANES:-3} N=${REQUESTS:-4000000}
 cells() {
-  for w in zipf onehit scan shift loop decay lfu burst burst2 queue turn busy; do
+  for w in zipf onehit scan shift loop decay lfu burst burst2 queue thrice turn busy; do
     for it in 5000 20000 57000 60000 100000 114000 119837 240000 400000; do
       cap=$((it * 280)); [ "$it" = 119837 ] && cap=33554432
       for sh in 1 4 16; do echo "$w $it $cap $sh"; done

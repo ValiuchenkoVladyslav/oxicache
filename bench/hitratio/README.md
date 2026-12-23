@@ -33,6 +33,7 @@ The server also charges what its thread caches and free slab memory hold, so at 
 | `lfu` | Zipf(0.7) over 5M keys |
 | `burst`, `burst2` | a new key or a Zipf(0.9) key with equal odds, as in `onehit`, and every new key is read back once / twice and never again, 2-9 / 2-18 requests after its write; new keys are 33 % / 25 % of requests |
 | `queue` | the same, with every new key read once more, 500-5000 requests after its write |
+| `thrice` | `queue`, with one new key in ten read again, 50k-400k requests after its write |
 | `turn` | Zipf(0.99) over 1M keys for 300k requests, then a set of new keys read in a cycle eight times; the set is 4.5k, 18k, 52k, 90k then 216k keys |
 | `busy` | `turn`, with the Zipf requests going on while the set is read: one before each key of the cycle |
 
