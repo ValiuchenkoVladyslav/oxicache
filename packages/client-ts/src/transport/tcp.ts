@@ -1,11 +1,11 @@
 /**
  * TCP transport on `node:net` (`node:tls` with `tls`), for Node and Bun: one
- * socket, requests pipelined onto it. Calls issued in the same tick go out in
- * one write; responses are matched to callers in order. After `keepaliveMs`
- * without a write the transport pings, so the server's idle timeout never
- * closes it. A connection that calls wait on and that brings nothing for
- * `silenceMs` is taken for lost: a machine that lost its power or its network
- * does not hang up.
+ * socket, requests pipelined onto it. Calls issued in the same tick, or in the
+ * microtasks after it, go out in one write; responses are matched to callers
+ * in order. After `keepaliveMs` without a write the transport pings, so the
+ * server's idle timeout never closes it. A connection that calls wait on and that brings
+ * nothing for `silenceMs` is taken for lost: a machine that lost its power or
+ * its network does not hang up.
  *
  * A lost connection is reconnected lazily by the next call, which
  * re-authenticates and re-issues the in-flight calls once: every call not yet
@@ -286,13 +286,18 @@ class Link {
     });
   }
 
+  /**
+   * `nextTick` runs once no microtask is left, so one write carries every
+   * call the last read led to, however many awaits its caller goes through
+   * first. A microtask of its own would run between them.
+   */
   send(p: Pending): void {
     this.pending.push(p);
     this.outbox.push(p.frame);
     this.outboxBytes += p.frame.length;
     if (!this.flushScheduled) {
       this.flushScheduled = true;
-      queueMicrotask(() => {
+      process.nextTick(() => {
         this.flushScheduled = false;
         this.flush();
       });

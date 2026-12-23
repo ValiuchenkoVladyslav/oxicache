@@ -1,7 +1,7 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import {
   createServer,
-  type Socket as NetSocket,
+  Socket as NetSocket,
   connect as netConnect,
 } from "node:net";
 import type { Socket } from "bun";
@@ -17,7 +17,13 @@ import {
   StatusError,
 } from "../src/index";
 import { tcp } from "../src/transport/tcp";
-import { encodeRawFrame, type Frame, FrameReader } from "../src/wire";
+import {
+  encodeGetFrame,
+  encodeRawFrame,
+  encodeSetFrame,
+  type Frame,
+  FrameReader,
+} from "../src/wire";
 import { must, until } from "./must";
 import { over } from "./over";
 import {
@@ -582,6 +588,43 @@ describe("tcp transport e2e", () => {
     await c.set("text", text);
     expect(await c.get<string>("text")).toBe(text);
     c.close();
+  });
+
+  test("calls made some microtasks apart go out in one write", async () => {
+    const c = await connect(server);
+    const write = spyOn(NetSocket.prototype, "write");
+    try {
+      // As callers do that one read has answered, each after awaits of its own.
+      const late = (i: number) => {
+        let before = Promise.resolve();
+        for (let k = 0; k < i; k++) before = before.then(ignore);
+        return before.then(() => c.get(`apart:${i}`));
+      };
+      await Promise.all(Array.from({ length: 16 }, (_, i) => late(i)));
+      expect(write).toHaveBeenCalledTimes(1);
+    } finally {
+      write.mockRestore();
+      c.close();
+    }
+  });
+
+  test("answers held are not changed by later reads", async () => {
+    const t = await dial(server);
+    const value = (i: number) => new Uint8Array(100 + i).fill(i);
+    await Promise.all(
+      Array.from({ length: 200 }, (_, i) =>
+        t.request(encodeSetFrame(`held:${i}`, value(i))),
+      ),
+    );
+    const held: Uint8Array[] = [];
+    for (let i = 0; i < 200; i += 20) {
+      const some = Array.from({ length: 20 }, (_, j) =>
+        t.request(encodeGetFrame(`held:${i + j}`)),
+      );
+      for (const r of await Promise.all(some)) held.push(r.body);
+    }
+    expect(held).toEqual(Array.from({ length: 200 }, (_, i) => value(i)));
+    t.close();
   });
 
   test("pipelined concurrent calls share one connection", async () => {
