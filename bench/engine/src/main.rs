@@ -26,6 +26,10 @@
 //! - `bigmiss`: GETs of absent keys, warmed as in `bigwarm`.
 //! - `bigsets`: overwrites of the resident keys, no eviction.
 //! - `bigevict`: SETs of 4M keys in 256 MiB: most evict.
+//! - `evict512`, `evict1k`, `evict1500`, `evict2k`, `evict4k`, `evict16k`:
+//!   SETs of values that long, of twice the keys that fit in 512 MiB.
+//! - `received`: `varied` with its keys written well before they are read,
+//!   as a receive from a socket leaves them.
 //! - `varied`: 90 % GETs and 10 % SETs of 400k keys of 9 to 72 bytes with
 //!   values of 1 to 1000, warmed as in `bigwarm`: branches on lengths miss.
 //!
@@ -178,6 +182,16 @@ fn run_bigsets(c: &Cache, rng: &mut Rng, ops: u64, keys: u64, val: &[u8]) {
     }
 }
 
+/// SETs of values of `len` bytes, each from another place in 32 KiB, as
+/// they come out of a receive buffer.
+#[inline(never)]
+fn run_values(c: &Cache, rng: &mut Rng, ops: u64, keys: u64, val: &[u8], len: usize) {
+    for i in 0..ops {
+        let from = (i as usize * 4133) % (val.len() - len);
+        let _ = black_box(c.set_ex(&key(rng.next() % keys), &val[from..from + len], 0u64));
+    }
+}
+
 const VARIED: u64 = 400_000;
 
 /// Key `i` of `varied`, 9 to 72 bytes: the number, and a prefix as an
@@ -221,6 +235,46 @@ fn run_varied(c: &Cache, rng: &mut Rng, ops: u64, out: &mut Vec<u8>, val: &[u8])
             }
         }
         black_box(&out);
+    }
+}
+
+/// `varied` with its keys written well before they are read, as a socket's
+/// receive leaves them: [`AHEAD`] at a time, end to end in one buffer.
+#[inline(never)]
+fn run_received(c: &Cache, rng: &mut Rng, ops: u64, out: &mut Vec<u8>, val: &[u8]) {
+    const AHEAD: usize = 512;
+    let mut buf = vec![0u8; AHEAD * 72];
+    let mut at = [(0usize, 0usize, 0u64); AHEAD];
+    for _ in 0..ops / AHEAD as u64 {
+        let mut end = 0;
+        for a in &mut at {
+            let r = rng.next();
+            let mut b = [0u8; 72];
+            let k = varied_key(r % VARIED, &mut b);
+            buf[end..end + k.len()].copy_from_slice(k);
+            *a = (end, k.len(), r);
+            end += k.len();
+        }
+        for at in at.as_chunks::<BATCH>().0 {
+            let refs: [&[u8]; BATCH] = at.map(|(from, len, _)| &buf[from..from + len]);
+            let mut reads = 0u32;
+            for (i, (_, _, r)) in at.iter().enumerate() {
+                reads |= u32::from(!(r >> 32).is_multiple_of(10)) << i;
+            }
+            let guard = epoch::pin();
+            c.prefetch(&refs, reads, 0, &guard);
+            out.clear();
+            for (i, k) in refs.iter().enumerate() {
+                if reads >> i & 1 == 1 {
+                    if let Some(e) = c.get_in(k, &guard) {
+                        out.extend_from_slice(&e.value());
+                    }
+                } else {
+                    let _ = black_box(c.set_ex(k, &val[..varied_len(at[i].2 % VARIED)], 0u64));
+                }
+            }
+            black_box(&out);
+        }
     }
 }
 
@@ -292,7 +346,25 @@ fn scenario(name: &str) -> (Cache, u64, Slice) {
                 Box::new(move |c, n| run_bigsets(c, &mut rng, n, 2 * BIG, &val)),
             )
         }
-        "varied" => {
+        "evict512" | "evict1k" | "evict1500" | "evict2k" | "evict4k" | "evict16k" => {
+            let len = match name {
+                "evict512" => 512,
+                "evict1k" => 1 << 10,
+                "evict1500" => 1500,
+                "evict2k" => 2 << 10,
+                "evict4k" => 4 << 10,
+                _ => 16 << 10,
+            };
+            let cap = 512 << 20;
+            let c = Cache::for_tests(cap, 1);
+            let keys = 2 * (cap / len) as u64;
+            let val = vec![7u8; len + (32 << 10)];
+            let mut run = move |c: &Cache, n| run_values(c, &mut rng, n, keys, &val, len);
+            run(&c, 3 * keys / 2);
+            (c, 100_000, Box::new(run))
+        }
+        "varied" | "received" => {
+            let received = name == "received";
             let c = Cache::for_tests(1 << 30, 1);
             let val = vec![7u8; 1001];
             for i in 0..VARIED {
@@ -302,7 +374,10 @@ fn scenario(name: &str) -> (Cache, u64, Slice) {
             (
                 c,
                 400_000,
-                Box::new(move |c, n| run_varied(c, &mut rng, n, &mut out, &val)),
+                Box::new(move |c, n| match received {
+                    true => run_received(c, &mut rng, n, &mut out, &val),
+                    false => run_varied(c, &mut rng, n, &mut out, &val),
+                }),
             )
         }
         _ => panic!("scenario"),
