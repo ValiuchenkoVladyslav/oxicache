@@ -26,7 +26,7 @@ use crate::cmd::{Bucket, Incr, TakeTokens};
 use crate::dns::{Answer, Dns, Members};
 use crate::missed::{Changes, Missed};
 use crate::ring::Ring;
-use crate::route::{Filling, HOME, Tickets, Turns, Via};
+use crate::route::{Filling, HOME, Ticket, Tickets, Turns, Via};
 use crate::{Addr, Body, Client, Error, Expiry, Get, Reply, Result, Set, Tcp, Who, lz4, ttl_ms};
 
 /// What a cluster does with a server it cannot reach: it is dropped after
@@ -591,11 +591,11 @@ impl Inner {
     }
 
     /// `node` answered. If it was down, it is told what it has missed.
-    fn answered(self: &Arc<Self>, node: &Node) {
+    pub(crate) fn answered(self: &Arc<Self>, node: &Node) {
         if node.answered()
             && let Some(seat) = self.with_view(|v| v.seat_of(node).cloned())
         {
-            self.replay(&seat.name, None);
+            self.replay(&seat.name, true, &Ticket::new(self));
         }
     }
 
@@ -679,7 +679,7 @@ impl Inner {
         // had before.
         for name in self.missed.servers() {
             if view.named(&name).is_some_and(|seat| seat.node.is_up()) {
-                self.replay(&name, None);
+                self.replay(&name, false, &Ticket::new(self));
             }
         }
     }
@@ -802,7 +802,7 @@ async fn keep(inner: Weak<Inner>, news: Arc<Notify>, retry: Duration) {
     }
 }
 
-/// Whether `node`, which is not used, answers a ping. What it has missed is
+/// Whether `node`, which was not used, answers a ping. What it has missed is
 /// deleted there before it is used again, for nobody to read it.
 async fn returned(inner: Arc<Inner>, node: Arc<Node>) -> bool {
     if !there(&node).await {
@@ -812,9 +812,8 @@ async fn returned(inner: Arc<Inner>, node: Arc<Node>) -> bool {
     let seat = inner.with_view(|v| v.seat_of(&node).cloned());
     if let Some(seat) = seat
         && node.client.who().is_some_and(|who| who.number == seat.who)
-        && !inner.catch_up(&seat).await
     {
-        return false;
+        return inner.catch_up(&seat).await;
     }
     inner.answered(&node);
     true
@@ -994,10 +993,16 @@ async fn watch(
 ///
 /// The client remembers the keys of the writes and deletes a server did not
 /// confirm, up to 32 MiB of them. Once the server answers again, and before it is
-/// used, they are deleted there, and in every zone if it still had one: another
-/// client may have copied the old value. The next read fills them again. What does
-/// not fit, or was remembered by a process that has ended, is left to its TTL. A
-/// process that ends soon can ask for confirmation instead ([`Builder::confirm`]).
+/// used, they are deleted in every zone at once, whether it still had them or not:
+/// another client may have copied the old value. The next read fills them again.
+/// Only what was set with a TTL that has run out by then is not deleted in the
+/// other zones, and only the home zone keeps what it decides alone, as counters
+/// and [`if_absent`](Set::if_absent). But a lock that this client gave back with a
+/// `del` meanwhile is deleted there too, though somebody else may have it by now.
+///
+/// What does not fit, or was remembered by a process that has ended, is left to its
+/// TTL. A process that ends soon can ask for confirmation instead
+/// ([`Builder::confirm`]).
 ///
 /// A server that gives no name and zone, being older than this client, is
 /// refused, and so are two that go by one name: neither has a place in the

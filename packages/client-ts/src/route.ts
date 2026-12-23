@@ -20,8 +20,8 @@
  * neighbours of a server that is down stand in for it.
  *
  * What a read finds in the other zone only is copied into the first, so that an
- * empty server fills up again. And what a server has missed is deleted there
- * once it answers again (`./missed.ts`).
+ * empty server fills up again. And what a server has missed is deleted in every
+ * zone once it answers again (`./missed.ts`).
  *
  * What a request does not wait for is still sent before what the caller asks
  * next, so one caller's requests take effect in every zone in the order they
@@ -268,6 +268,17 @@ interface Item {
   readonly raw: Uint8Array;
 }
 
+/** What is written or deleted: an item, or a request on its own. */
+type Change = Pick<Item, "key" | "raw">;
+
+/** What a server is being told that it missed. */
+interface Telling {
+  /** How many keys were taken off the list. */
+  readonly taken: number;
+  /** Whether the server confirmed it. */
+  readonly confirmed: Promise<boolean>;
+}
+
 /** The items of a batch that go to one server. */
 interface Parcel {
   readonly zone: Zone;
@@ -280,8 +291,8 @@ interface Parcel {
 /** The parcels of a batch, one per server. */
 class Parcels {
   readonly all = new Map<Seat, Parcel>();
-  /** The servers that are down, each with a key they miss a change of. */
-  readonly skipped: (readonly [Seat, Uint8Array])[] = [];
+  /** The servers that are down, each with a change they miss. */
+  readonly skipped: (readonly [Seat, Item])[] = [];
 
   constructor(private readonly servers: Servers) {}
 
@@ -313,7 +324,7 @@ class Parcels {
     const { key } = item;
     const place = this.servers.place(zone, key);
     const seat = place.seat ?? (must ? this.servers.sendsTo(zone, key) : null);
-    for (const s of place.skipped) if (s !== seat) this.skipped.push([s, key]);
+    for (const s of place.skipped) if (s !== seat) this.skipped.push([s, item]);
     if (seat === null) return { goes: false, isOwn: false };
     this.put(zone, seat, item, awaited);
     return { goes: true, isOwn: place.isOwn || place.seat === null };
@@ -410,9 +421,9 @@ export class ClusterTransport {
     /** How many zones have to confirm a change, besides the first. */
     private readonly confirm: number | "all" | null,
   ) {
-    servers.onUse = (names) => {
+    servers.onUse = (names, answered) => {
       if (this.missed.isEmpty) return;
-      for (const name of names) this.replay(name);
+      for (const name of names) this.replay(name, answered);
     };
     servers.onReturn = (seat) => this.catchUp(seat);
   }
@@ -520,7 +531,8 @@ export class ClusterTransport {
         const sent = this.sendTo(to, key, frame);
         sent.catch((e) => {
           const miss = { isCopy: false, since };
-          this.leaveBehind(this.failed(e, to.seat, [key], miss));
+          const change = { key, raw: frame };
+          this.leaveBehind(this.failed(e, to.seat, [change], miss));
         });
         return sent;
       }
@@ -726,6 +738,7 @@ export class ClusterTransport {
     if (home === undefined) throw nobody();
     const since = this.changes.changed(key, !isTouch(op));
     const miss = { isCopy: false, since };
+    const item = { at: 0, op, key, raw };
     const isDel = op === Op.Del;
     const [first, second] = this.reads(home, key);
     const waits = new Map<Zone, Promise<unknown>>();
@@ -740,7 +753,7 @@ export class ClusterTransport {
       const seat =
         place.seat ?? (zone === first ? servers.sendsTo(zone, key) : null);
       for (const s of place.skipped)
-        if (s !== seat) this.missedBy(s, [key], miss);
+        if (s !== seat) this.missedBy(s, [item], miss);
       if (seat === null) {
         if (zone === first) throw noneLeft(zone);
         continue;
@@ -758,9 +771,8 @@ export class ClusterTransport {
         const to = { seat };
         const sent = this.sendTo(to, key, raw);
         this.inTurn(seat, [key], sent);
-        waits.set(zone, this.landed(sent, to, [key], miss).then(land));
+        waits.set(zone, this.landed(sent, to, [item], miss).then(land));
       } else {
-        const item = { at: 0, op, key, raw };
         waits.set(zone, this.follow(seat, [item], raw, miss).then(land));
       }
     }
@@ -811,7 +823,7 @@ export class ClusterTransport {
     const wasUp = isZoneUp(home);
     const tellOthers = () => {
       this.changed(key);
-      this.delElsewhere(home.name, [key]);
+      this.delElsewhere(home.name, [key], true);
     };
     try {
       const reply = await this.send(home, key, frame);
@@ -824,20 +836,21 @@ export class ClusterTransport {
     }
   }
 
-  /** Delete `keys` in every zone but the one called `except`. */
+  /** Delete `keys` in every zone but the one called `except`. If it is their
+   * copies that are to go, the home zone keeps what it has. */
   private delElsewhere(
     except: string,
     keys: readonly Uint8Array[],
+    isCopy: boolean,
   ): Promise<unknown>[] {
+    const home = this.servers.home?.name;
     let since = this.changes.now;
     for (const key of keys) since = this.changes.changed(key, true);
     const done: Promise<unknown>[] = [];
     for (const zone of this.servers.view.zones) {
-      if (zone.name === except) continue;
+      if (zone.name === except || (isCopy && zone.name === home)) continue;
       const parcels = new Parcels(this.servers);
       for (const key of keys) parcels.change(zone, delOf(key), false, false);
-      // At home there are no copies.
-      const isCopy = zone.name !== this.servers.home?.name;
       done.push(...this.leave(parcels, { isCopy, since }));
     }
     return done;
@@ -846,7 +859,8 @@ export class ClusterTransport {
   /** Send parcels of changes that nobody waits for, and remember what of them
    * goes to no server. */
   private leave(parcels: Parcels, miss: Miss): Promise<unknown>[] {
-    for (const [seat, key] of parcels.skipped) this.missedBy(seat, [key], miss);
+    for (const [seat, item] of parcels.skipped)
+      this.missedBy(seat, [item], miss);
     return [...parcels.all.values()].map(({ seat, items }) =>
       this.follow(seat, items, frameOf(items), miss),
     );
@@ -890,7 +904,8 @@ export class ClusterTransport {
       // An EXPIRE that overtook it there would find nothing to expire.
       this.inTurn(seat, [key], sent);
       // It may have been stored there, and only there.
-      this.landed(sent, to, [key], { isCopy: false, since });
+      const change = { key, raw: frame };
+      this.landed(sent, to, [change], { isCopy: false, since });
       reply = await sent;
       isTaken = reply.status === Status.Ok;
       while (isTaken && fill.since !== "overtaken" && fill.undecided.length > 0)
@@ -907,6 +922,7 @@ export class ClusterTransport {
     // What came after it has the zones' answers to itself.
     if (!isTaken || !isLast) return reply;
     const plain = plainSetFrame(frame);
+    const item = { at: 0, op: plain[0] as Op, key, raw: plain };
     const miss = { isCopy: false, since: this.changes.changed(key, true) };
     const confirmed = new Set<string>();
     if (servers.owner(from, key)?.member.isUp) confirmed.add(from.name);
@@ -914,9 +930,8 @@ export class ClusterTransport {
     for (const zone of servers.view.zones) {
       if (zone.name === from.name) continue;
       const { seat: to, isOwn, skipped } = servers.place(zone, key);
-      for (const s of skipped) this.missedBy(s, [key], miss);
+      for (const s of skipped) this.missedBy(s, [item], miss);
       if (to === null) continue;
-      const item = { at: 0, op: plain[0] as Op, key, raw: plain };
       const landing = this.follow(to, [item], plain, miss);
       waits.push(
         landing.then(({ reply: stored }) => {
@@ -968,19 +983,22 @@ export class ClusterTransport {
     return this.servers.view.zones.find((z) => z.name === name);
   }
 
-  /** `seat` did not confirm changes of `keys`. If it is up it is told at once:
-   * done when that was tried. */
+  /** `seat` did not confirm `changes`. If it is up it is told at once: done when
+   * that was tried. */
   private missedBy(
     seat: Seat,
-    keys: readonly Uint8Array[],
+    changes: readonly Change[],
     miss: Miss,
   ): Promise<unknown> | null {
-    for (const key of keys) {
+    const now = performance.now();
+    for (const { key, raw } of changes) {
       // What came after it either got there or is on the list itself.
-      if (!this.changes.isReplaced(key, miss.since))
-        this.missed.add(seat.name, key, miss);
+      if (this.changes.isReplaced(key, miss.since)) continue;
+      const ttl = ttlOf(raw);
+      const until = ttl > 0 ? now + ttl : Number.POSITIVE_INFINITY;
+      this.missed.add(seat.name, key, miss, until);
     }
-    return seat.member.isUp ? this.replay(seat.name) : null;
+    return seat.member.isUp ? this.replay(seat.name, false) : null;
   }
 
   /** The same for one that failed with `e`. If it was not sent, the server at the
@@ -989,34 +1007,34 @@ export class ClusterTransport {
   private async failed(
     e: unknown,
     seat: Seat,
-    keys: readonly Uint8Array[],
+    changes: readonly Change[],
     miss: Miss,
   ): Promise<void> {
     if (!unreachable(e) || this.servers.dead) return;
-    const tried = [this.missedBy(seat, keys, miss)];
+    const tried = [this.missedBy(seat, changes, miss)];
     const zone = this.zone(seat.zone);
     if (zone && (e instanceof MovedError || e instanceof NotSentError))
-      for (const key of keys) {
-        const now = this.servers.sendsTo(zone, key);
+      for (const change of changes) {
+        const now = this.servers.sendsTo(zone, change.key);
         if (now !== null && now.name !== seat.name)
-          tried.push(this.missedBy(now, [key], miss));
+          tried.push(this.missedBy(now, [change], miss));
       }
     await Promise.all(tried);
   }
 
-  /** What comes of a change that was `sent`. What its server did not confirm is
-   * remembered; {@link flush} waits until it was told that. */
+  /** What comes of `changes` that were `sent`. What their server did not confirm
+   * is remembered; {@link flush} waits until it was told that. */
   private landed(
     sent: Promise<Reply>,
     to: To,
-    keys: readonly Uint8Array[],
+    changes: readonly Change[],
     miss: Miss,
   ): Promise<Landing> {
     let tried: Promise<void> | null = null;
     const landing = sent.then(
       (reply): Landing => ({ reply, failure: null }),
       (e): Landing => {
-        tried = this.failed(e, to.seat, keys, miss);
+        tried = this.failed(e, to.seat, changes, miss);
         return { reply: null, failure: { e } };
       },
     );
@@ -1032,17 +1050,18 @@ export class ClusterTransport {
 
   /**
    * Tell the server called `name` what it has missed, if there is anything, until
-   * it is down again or has been told all. Resolves once that was tried, and what
-   * comes of it is done.
+   * it is down again or has been told all. Unless it has `answered` just now, it
+   * has to answer a ping first: until it does, the other zones are to keep what
+   * they have. Resolves once that was tried, and what comes of it is done.
    */
-  private replay(name: string): Promise<void> | null {
+  private replay(name: string, answered: boolean): Promise<void> | null {
     const of = this.missed.of(name);
     if (of === undefined || of.keys.size === 0) return null;
     const tried = new Promise<void>((resolve) => of.waiting.push(resolve));
     this.leaveBehind(tried);
     if (!of.isTold) {
       of.isTold = true;
-      this.replaying(name, of);
+      this.replaying(name, of, answered);
     }
     return tried;
   }
@@ -1050,7 +1069,9 @@ export class ClusterTransport {
   private async replaying(
     name: string,
     of: NonNullable<ReturnType<Missed["of"]>>,
+    answered: boolean,
   ): Promise<void> {
+    let answers = answered;
     let waiting: (() => void)[] = [];
     let after: Promise<unknown>[] = [];
     const tried = () => {
@@ -1066,7 +1087,10 @@ export class ClusterTransport {
       const seat = this.servers.named(name);
       if (seat === undefined || !seat.member.isUp || this.servers.dead) break;
       // biome-ignore lint/performance/noAwaitInLoops: no more at once than the server takes
-      if (await this.tell(seat, true, after)) continue;
+      answers ||= await this.servers.isBack(seat);
+      if (answers)
+        answers = (await this.tell(seat, true, after)?.confirmed) ?? true;
+      if (answers) continue;
       tried();
       await new Promise<void>((resolve) => {
         const timer = setTimeout(resolve, REPLAY_GAP_MS);
@@ -1080,31 +1104,50 @@ export class ClusterTransport {
     tried();
   }
 
-  /** Tell `seat`, which is not used yet, all it has missed; whether that
-   * worked. */
+  /**
+   * Tell `seat`, which has answered a ping but is not used yet, what it has missed
+   * so far; whether that worked. What it misses meanwhile it is told last, without
+   * waiting for it, and it is to be used at once then: with a client that writes
+   * all the time there is always more.
+   */
   private async catchUp(seat: Seat): Promise<boolean> {
-    const after: Promise<unknown>[] = [];
-    while ((this.missed.of(seat.name)?.keys.size ?? 0) > 0)
+    const { name, member } = seat;
+    let left = this.missed.of(name)?.keys.size ?? 0;
+    while (left > 0) {
+      const telling = this.tell(seat, false, []);
+      if (telling === null) break;
+      left -= telling.taken;
       // biome-ignore lint/performance/noAwaitInLoops: no more at once than the server takes
-      if (!(await this.tell(seat, false, after))) return false;
-    this.missed.tidy(seat.name);
+      if (!(await telling.confirmed)) return false;
+    }
+    const last = this.tell(seat, true, []);
+    if (last === null) this.missed.tidy(name);
+    else
+      this.leaveBehind(
+        last.confirmed.then((isTold) => {
+          this.missed.tidy(name);
+          return isTold || !member.isUp ? null : this.replay(name, false);
+        }),
+      );
     return true;
   }
 
   /**
-   * Delete some of the keys `seat` has missed changes of; whether that worked. If
-   * it still had one, that was the old value, which another zone may have copied
-   * since, and so the key is deleted in every zone; the next read fills it again.
-   * (One that started empty had none, and nothing else is deleted.) `after` gets
-   * what is done then.
+   * Delete some of the keys `seat` has missed changes of; `null` if there are
+   * none. It may still have the old value, and another zone may have copied that,
+   * so they are deleted in every zone, all at once; the next read fills them
+   * again. Except where the value that was set has run out by now: the other zones
+   * have nothing to delete then. `after` gets what is done in those.
    */
-  private async tell(
+  private tell(
     seat: Seat,
     isUsed: boolean,
     after: Promise<unknown>[],
-  ): Promise<boolean> {
+  ): Telling | null {
     const { servers, changes, missed } = this;
     let keys = missed.take(seat.name);
+    const taken = keys.length;
+    if (taken === 0) return null;
     const zone = this.zone(seat.zone);
     if (zone !== undefined && zone.name === servers.home?.name) {
       // By now its changes are not copies.
@@ -1119,8 +1162,7 @@ export class ClusterTransport {
     }
     keys = keys.filter(({ key, miss }) => !changes.isReplaced(key, miss.since));
     const [one] = keys;
-    if (one === undefined) return true;
-    const since = changes.now;
+    if (one === undefined) return { taken, confirmed: Promise.resolve(true) };
     const names = keys.map(({ key }) => key);
     const frame = encodeBatchOf(names.map(encodeDelFrame));
     const send = () =>
@@ -1133,26 +1175,25 @@ export class ClusterTransport {
     const before = this.before(seat, names);
     const sent = before === null ? send() : before.then(send);
     this.inTurn(seat, names, sent);
-    let had: Reply[];
-    try {
-      had = decodeReplies((await sent).body);
-    } catch {
-      missed.putBack(seat.name, keys);
-      return false;
-    }
-    // An EXPIRE since then left the old value, and may keep it for long.
-    const old = keys.filter(
-      ({ key, miss }, i) =>
-        !(miss.isCopy || isMiss(had[i]) || changes.isReplaced(key, since)),
-    );
-    if (old.length > 0)
-      after.push(
-        ...this.delElsewhere(
-          seat.zone,
-          old.map(({ key }) => key),
-        ),
+    const now = performance.now();
+    for (const isCopy of [false, true]) {
+      const there = keys.filter(
+        ({ miss, until }) => miss.isCopy === isCopy && until > now,
       );
-    return true;
+      const gone = there.map(({ key }) => key);
+      after.push(...this.delElsewhere(seat.zone, gone, isCopy));
+    }
+    // Should this not get there, it is to be done again.
+    const since = changes.now;
+    const again = keys.map((k) => ({ ...k, miss: { ...k.miss, since } }));
+    const confirmed = sent.then(
+      () => true,
+      () => {
+        missed.putBack(seat.name, again);
+        return false;
+      },
+    );
+    return { taken, confirmed };
   }
 
   /** Have a request answered by the server of `zone` that has `key`, up or
@@ -1269,7 +1310,7 @@ export class ClusterTransport {
       console.warn(
         `oxicache: a write to ${seat.name} in zone ${seat.zone} was left out: too many are under way`,
       );
-      if (miss !== null) this.missedBy(seat, keys, miss);
+      if (miss !== null) this.missedBy(seat, items, miss);
       const e = new NotSentError(seat);
       return Promise.resolve({ reply: null, failure: { e } });
     }
@@ -1286,7 +1327,7 @@ export class ClusterTransport {
     // What is not a change is not missed.
     const landing =
       miss !== null
-        ? this.landed(sent, to, keys, miss)
+        ? this.landed(sent, to, items, miss)
         : sent.then(
             (reply): Landing => ({ reply, failure: null }),
             (e): Landing => ({ reply: null, failure: { e } }),
@@ -1375,8 +1416,7 @@ export class ClusterTransport {
         });
       } catch (e) {
         if (!wasMoved) {
-          const keys = changes().map(({ key }) => key);
-          this.failed(e, seat, keys, { isCopy: false, since });
+          this.failed(e, seat, changes(), { isCopy: false, since });
         }
         throw e;
       }
@@ -1531,7 +1571,7 @@ export class ClusterTransport {
     const out = items.map(answer);
     if (stale.length > 0 && zones.length > 1) {
       for (const key of stale) this.changed(key);
-      this.delElsewhere(home.name, stale);
+      this.delElsewhere(home.name, stale, true);
     }
     this.copy(found, now);
     const whole = out.filter((reply) => reply !== undefined);
@@ -1550,8 +1590,8 @@ export class ClusterTransport {
     miss: Miss | null,
   ): Promise<void> {
     if (miss !== null)
-      for (const [seat, key] of parcels.skipped)
-        this.missedBy(seat, [key], miss);
+      for (const [seat, item] of parcels.skipped)
+        this.missedBy(seat, [item], miss);
     const waits: Promise<void>[] = [];
     for (const parcel of parcels.all.values()) {
       const { seat, items } = parcel;
@@ -1630,12 +1670,7 @@ export class ClusterTransport {
         for (const { at } of items) replies.lost.add(at);
       const changes = items.filter(({ op }) => isToAll(op));
       if (miss !== null && changes.length > 0)
-        this.failed(
-          e,
-          seat,
-          changes.map((i) => i.key),
-          miss,
-        );
+        this.failed(e, seat, changes, miss);
       replies.fail(e);
     }
   }
@@ -1686,6 +1721,16 @@ export class ClusterTransport {
     );
     return true;
   }
+}
+
+/** The TTL in milliseconds of the value that a change sets its key to: 0 for one
+ * that has none, and for what sets no value. */
+function ttlOf(raw: Uint8Array): number {
+  const [op] = raw;
+  const isLease = op === Op.LeaseSet;
+  if (!isLease && op !== Op.SetEx && op !== Op.SetXf) return 0;
+  const view = new DataView(raw.buffer, raw.byteOffset);
+  return Number(view.getBigUint64(HEADER_LEN + (isLease ? U64 : 0), true));
 }
 
 /** A DEL of `key`, as an item. */

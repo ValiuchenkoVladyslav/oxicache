@@ -352,9 +352,15 @@ does; set the limit with `Tcp::silence` or `silenceMs`. The calls that find that
 that none goes there: a ping every `retry` finds out when it is back.
 
 **A server that comes back** is empty, or has missed changes if only the network was cut. A client remembers
-the keys of every write and delete that a server did not confirm, up to 32 MiB of them. Before it uses the
-server again it deletes them there, and in every zone if the server still had one, as that old value may have
-been copied. The next read fills them again.
+the keys of every write and delete that a server did not confirm, up to 32 MiB of them. Once the server
+answers again, the client deletes them in every zone at once, whether the server still had them or not, as an
+old value may have been copied. Only then it uses the server. The next read fills them again, so everything
+written while a server was down is read from the source once after it is back.
+
+- What was set with a TTL that has run out by then is not deleted in the other zones.
+- Counters, and locks taken with add, stay as they are at home. But if a client gives a lock back with `del`
+  while a server of another zone is down, and another client takes it before the server is back, that lock is
+  deleted too. The same goes for a counter that was set or deleted meanwhile.
 
 **Give entries a TTL** all the same. It is all that clears an old value when:
 

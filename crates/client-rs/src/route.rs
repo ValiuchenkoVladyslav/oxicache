@@ -20,7 +20,7 @@
 //!
 //! What a read finds in the other zone only is copied into the first, so that an
 //! empty server fills up again ([`Inner::copy`]). And what a server has missed is
-//! deleted there once it answers again ([`Inner::replay`]).
+//! deleted in every zone once it answers again ([`Inner::replay`]).
 //!
 //! What a request does not wait for is still queued before the caller goes on,
 //! so one caller's requests reach every zone in the order they were made. The
@@ -36,7 +36,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::{BufMut, Bytes, BytesMut};
 use oxicache_wire::{self as wire, Op, Status};
@@ -45,7 +45,7 @@ use tokio::task::JoinSet;
 
 use crate::cluster::{Confirm, Inner, Place, Seat, View, joined, unreachable as down};
 use crate::cmd::{Decode, Pending};
-use crate::missed::{Miss, Stamp};
+use crate::missed::{Chunk, Miss, Stamp};
 use crate::{Batch, Body, Cluster, Error, Moved, Outcome, Result, Started, ring};
 
 /// A status and body, as a server answers.
@@ -137,14 +137,26 @@ fn left(status: u8, ttl: &[u8]) -> u64 {
     }
 }
 
-/// The keys that a request writes or deletes.
-fn changed_keys(op: Op, body: &[u8]) -> Vec<&[u8]> {
+/// A key that is written or deleted, and the TTL in milliseconds of the value it
+/// is set to: 0 for one that has none, and for what sets no value.
+type Change<'a> = (&'a [u8], u64);
+
+fn change_of(op: u8, body: &[u8]) -> Change<'_> {
+    let ttl = match Op::from_u8(op) {
+        Some(Op::SetEx | Op::SetXf) => wire::any_set_body(op, body).map(|(.., ttl, _)| ttl),
+        _ => Ok(0),
+    };
+    (wire::key_of(op, body), ttl.unwrap_or(0))
+}
+
+/// What a request writes or deletes.
+fn changes_of(op: Op, body: &[u8]) -> Vec<Change<'_>> {
     if op != Op::Batch {
-        return vec![wire::key_of(op as u8, body)];
+        return vec![change_of(op as u8, body)];
     }
     let items = wire::frames(body).into_iter().flatten();
     let changes = items.filter(|&(op, _)| Op::from_u8(op).is_some_and(is_change));
-    changes.map(|(op, item)| wire::key_of(op, item)).collect()
+    changes.map(|(op, item)| change_of(op, item)).collect()
 }
 
 /// Every server that says it is in `zone` was refused.
@@ -392,6 +404,15 @@ fn key<'a>(op: Op, body: &'a [u8], via: &'a Via) -> &'a [u8] {
 /// What came of a request that is not sent again by whoever landed it.
 type Landing = std::result::Result<Result<Answer>, Moved>;
 
+/// What a server is being told that it missed.
+struct Telling {
+    seat: Arc<Seat>,
+    /// How many keys were taken off the list.
+    taken: usize,
+    /// The request, unless there was no need for one, and the keys in it.
+    sent: Option<(Post, Chunk)>,
+}
+
 impl Inner {
     /// Queue a request to the server of zone `at` that `key` is on, up or
     /// not; an error if the zone has none.
@@ -446,39 +467,54 @@ impl Inner {
         if let Ok(Err(e)) = &landed
             && is_missed(e)
         {
-            self.missed(&seat, &changed_keys(op, body), miss, ticket);
+            self.missed(&seat, &changes_of(op, body), miss, ticket);
         }
         landed
     }
 
-    /// `seat` did not confirm changes of `keys`. If it is up it is told at once,
-    /// which `ticket` is held for.
-    fn missed(self: &Arc<Self>, seat: &Seat, keys: &[&[u8]], miss: Miss, ticket: &Arc<Ticket>) {
-        for key in keys {
+    /// `seat` did not confirm `changes`. If it is up it is told at once, which
+    /// `ticket` is held for.
+    fn missed(
+        self: &Arc<Self>,
+        seat: &Seat,
+        changes: &[Change<'_>],
+        miss: Miss,
+        ticket: &Arc<Ticket>,
+    ) {
+        let now = Instant::now();
+        for &(key, ttl) in changes {
             // What came after it either got there or is on the list itself.
             if !self.changes.is_replaced(key, miss.since) {
-                self.missed.add(&seat.name, key, miss);
+                let until = now.checked_add(Duration::from_millis(ttl));
+                let until = until.filter(|_| ttl > 0);
+                self.missed.add(&seat.name, key, Miss { until, ..miss });
             }
         }
         if seat.node.is_up() {
-            self.replay(&seat.name, Some(ticket));
+            self.replay(&seat.name, false, ticket);
         }
     }
 
     /// The same for changes that were not sent and will not be: the server at the
     /// address may be another by now, and then the one that has the key now
     /// missed it as well.
-    fn unsent(self: &Arc<Self>, seat: &Seat, keys: &[&[u8]], miss: Miss, ticket: &Arc<Ticket>) {
-        self.missed(seat, keys, miss, ticket);
+    fn unsent(
+        self: &Arc<Self>,
+        seat: &Seat,
+        changes: &[Change<'_>],
+        miss: Miss,
+        ticket: &Arc<Ticket>,
+    ) {
+        self.missed(seat, changes, miss, ticket);
         let view = self.view();
         let Some(at) = view.zones.iter().position(|z| z.name == seat.zone) else {
             return;
         };
-        for key in keys {
-            if let Some((_, now)) = self.sends_to(&view, at, key)
+        for &change in changes {
+            if let Some((_, now)) = self.sends_to(&view, at, change.0)
                 && now.name != seat.name
             {
-                self.missed(now, &[key], miss, ticket);
+                self.missed(now, &[change], miss, ticket);
             }
         }
     }
@@ -499,7 +535,7 @@ impl Inner {
         let size = REQUEST_SIZE + body.len();
         let Some(held) = Behind::hold(ticket, seat, size, awaited) else {
             if let Some(miss) = miss {
-                self.missed(seat, &changed_keys(op, &body), miss, ticket);
+                self.missed(seat, &changes_of(op, &body), miss, ticket);
             }
             return None;
         };
@@ -524,7 +560,7 @@ impl Inner {
                 Err(_) => inner.note::<()>(&seat.node, &Err(Error::Closed)),
             }
             if let Some((body, miss)) = change {
-                let keys = || changed_keys(op, &body);
+                let keys = || changes_of(op, &body);
                 match &landed {
                     Ok(Err(e)) if is_missed(e) => {
                         inner.missed(&seat, &keys(), miss, &held.ticket);
@@ -552,37 +588,35 @@ impl Inner {
     }
 
     /// Delete `keys` in every zone but the one at `except`, in their turn, which
-    /// the caller has.
+    /// the caller has. If it is their `copies` that are to go, the home zone keeps
+    /// what it has.
     fn del_elsewhere(
         self: &Arc<Self>,
         view: &View,
         except: usize,
         keys: &[&[u8]],
+        copies: bool,
         ticket: &Arc<Ticket>,
     ) {
         let mut since = self.changes.now();
         for key in keys {
             since = self.changes.changed(key, true);
         }
-        for zone in (0..view.zones.len()).filter(|&zone| zone != except) {
-            // At home there are no copies.
-            let miss = Miss {
-                copy: zone != HOME,
-                since,
-            };
+        let zones = (0..view.zones.len()).filter(|&at| at != except && !(copies && at == HOME));
+        for zone in zones {
             let mut parcels = Parcels::default();
             for key in keys {
                 parcels.change(self, view, zone, (0, Op::Del as u8, key), false, false);
             }
-            self.leave_parcels(parcels, miss, ticket);
+            self.leave_parcels(parcels, Miss::new(copies, since), ticket);
         }
     }
 
     /// Send parcels of changes that nobody waits for, and remember what of them
     /// goes to no server.
     fn leave_parcels(self: &Arc<Self>, parcels: Parcels, miss: Miss, ticket: &Arc<Ticket>) {
-        for (seat, key) in parcels.skipped {
-            self.missed(&seat, &[&key], miss, ticket);
+        for (seat, key, ttl) in parcels.skipped {
+            self.missed(&seat, &[(&key, ttl)], miss, ticket);
         }
         for parcel in parcels.by.into_values() {
             let body = parcel.enc.finish().into();
@@ -592,13 +626,15 @@ impl Inner {
 
     /// Tell the server called `name` what it has missed, if there is anything, in
     /// a task of its own. It is over once the server is down again, or has been
-    /// told all; the tickets are held until it was tried.
-    pub(crate) fn replay(self: &Arc<Self>, name: &str, ticket: Option<&Arc<Ticket>>) {
-        let ticket = || ticket.map_or_else(|| Ticket::new(self), Arc::clone);
+    /// told all; the tickets are held until it was tried. Unless the server has
+    /// `answered` just now, it has to answer a ping first: until it does, the
+    /// other zones are to keep what they have.
+    pub(crate) fn replay(self: &Arc<Self>, name: &str, answered: bool, ticket: &Arc<Ticket>) {
         if !self.missed.begin(name, ticket) {
             return;
         }
         let (inner, name) = (Arc::downgrade(self), Box::<str>::from(name));
+        let mut answers = answered;
         tokio::spawn(async move {
             let mut tickets = Vec::new();
             loop {
@@ -612,17 +648,23 @@ impl Inner {
                     inner.missed.end(&name);
                     // Back at that very moment, it found this task still there.
                     if up().is_some() {
-                        inner.replay(&name, None);
+                        inner.replay(&name, true, &Ticket::new(&inner));
                     }
                     return;
                 };
                 let ticket = tickets.first().cloned();
                 let ticket = ticket.unwrap_or_else(|| Ticket::new(&inner));
-                match inner.tell(&seat, true, &ticket).await {
-                    None => return,
-                    Some(true) => continue,
-                    Some(false) => drop((inner, seat)),
+                answers = answers || inner.is_back(&seat).await;
+                if answers {
+                    let Some(telling) = inner.tell(&seat, true, &ticket) else {
+                        return;
+                    };
+                    answers = inner.told(telling, true).await;
                 }
+                if answers {
+                    continue;
+                }
+                drop((inner, seat));
                 tickets.clear();
                 drop(ticket);
                 tokio::time::sleep(REPLAY_GAP).await;
@@ -630,88 +672,123 @@ impl Inner {
         });
     }
 
-    /// Tell `seat`, which is not used yet, all it has missed; whether that worked.
-    pub(crate) async fn catch_up(self: &Arc<Self>, seat: &Arc<Seat>) -> bool {
-        let ticket = Ticket::new(self);
-        loop {
-            match self.tell(seat, false, &ticket).await {
-                None => return true,
-                Some(true) => {}
-                Some(false) => return false,
-            }
+    /// Whether `seat` answers a ping as the server it is.
+    async fn is_back(self: &Arc<Self>, seat: &Seat) -> bool {
+        let client = &seat.node.client;
+        let answer = client.ping().await;
+        self.note(&seat.node, &answer);
+        if client.who().is_some_and(|who| who.number != seat.who) {
+            self.settle().await;
+            return false;
         }
+        answer.is_ok()
     }
 
-    /// Delete some of the keys `seat` has missed changes of. If it still had one,
-    /// that was the old value, which another zone may have copied since, and so
-    /// the key is deleted in every zone; the next read fills it again. (One that
-    /// started empty had none, and nothing else is deleted.)
+    /// Tell `seat`, which has answered a ping, what it has missed so far, and
+    /// then have it used; whether that worked. What it misses meanwhile it is told
+    /// last, without waiting for it: with a client that writes all the time there
+    /// is always more.
+    pub(crate) async fn catch_up(self: &Arc<Self>, seat: &Arc<Seat>) -> bool {
+        let ticket = Ticket::new(self);
+        let mut left = self.missed.len(&seat.name);
+        while left > 0
+            && let Some(telling) = self.tell(seat, false, &ticket)
+        {
+            left = left.saturating_sub(telling.taken);
+            if !self.told(telling, false).await {
+                return false;
+            }
+        }
+        // Ahead of what it is asked once it is used.
+        let last = self.tell(seat, false, &ticket);
+        self.answered(&seat.node);
+        if let Some(last) = last
+            && !self.told(last, true).await
+            && seat.node.is_up()
+        {
+            self.replay(&seat.name, false, &ticket);
+        }
+        true
+    }
+
+    /// Delete some of the keys `seat` has missed changes of; `None` if there are
+    /// none. It may still have the old value, and another zone may have copied
+    /// that, so they are deleted in every zone, all at once; the next read fills
+    /// them again. Except where the value that was set has run out by now: the
+    /// other zones have nothing to delete then. What `seat` answers is for
+    /// [`told`](Self::told).
     ///
-    /// `None` if there are no such keys, or whether it worked. It is the task
-    /// of [`replay`](Self::replay) that asks, or else the server is not used yet.
-    async fn tell(
+    /// It is the task of [`replay`](Self::replay) that asks, or else the server is
+    /// not used yet.
+    fn tell(
         self: &Arc<Self>,
         seat: &Arc<Seat>,
         task: bool,
         ticket: &Arc<Ticket>,
-    ) -> Option<bool> {
+    ) -> Option<Telling> {
         let mut keys = self.missed.take(&seat.name, task)?;
+        let mut telling = Telling {
+            seat: seat.clone(),
+            taken: keys.len(),
+            sent: None,
+        };
         let view = self.view();
-        let Some(zone) = view.zones.iter().position(|z| z.name == seat.zone) else {
-            self.missed.put_back(&seat.name, keys);
-            return Some(false);
-        };
-        let (post, since) = {
-            let _turns = self.turns.of(keys.iter().map(|(key, _)| &**key));
-            if zone == HOME {
-                // By now its changes are not copies.
-                keys.retain(|(_, miss)| !miss.copy);
-                // What another server had while it stood in for this one.
-                let mut parcels = Parcels::default();
-                for (key, _) in &keys {
-                    if let Some((at, stood_in)) = self.stand_in(&view, seat, key) {
-                        parcels.put((zone, at), stood_in, (0, Op::Del as u8, key), false);
-                    }
+        let _turns = self.turns.of(keys.iter().map(|(key, _)| &**key));
+        let zone = view.zones.iter().position(|z| z.name == seat.zone);
+        if zone == Some(HOME) {
+            // By now its changes are not copies.
+            keys.retain(|(_, miss)| !miss.copy);
+            // What another server had while it stood in for this one.
+            let mut parcels = Parcels::default();
+            for (key, _) in &keys {
+                if let Some((at, stood_in)) = self.stand_in(&view, seat, key) {
+                    parcels.put((HOME, at), stood_in, (0, Op::Del as u8, key), false);
                 }
-                let since = self.changes.now();
-                self.leave_parcels(parcels, Miss { copy: false, since }, ticket);
             }
-            keys.retain(|(key, miss)| !self.changes.is_replaced(key, miss.since));
-            if keys.is_empty() {
-                return Some(true);
-            }
-            let mut dels = wire::BatchEncoder::default();
-            keys.iter().for_each(|(key, _)| dels.del(key));
-            let post = Post::new(seat, Op::Batch, dels.finish().into());
-            (post, self.changes.now())
+            self.leave_parcels(parcels, Miss::new(false, self.changes.now()), ticket);
+        }
+        keys.retain(|(key, miss)| !self.changes.is_replaced(key, miss.since));
+        if keys.is_empty() {
+            return Some(telling);
+        }
+        let mut dels = wire::BatchEncoder::default();
+        keys.iter().for_each(|(key, _)| dels.del(key));
+        let post = Post::new(seat, Op::Batch, dels.finish().into());
+        let now = Instant::now();
+        for copies in [false, true] {
+            let is_there = |miss: &Miss| miss.until.is_none_or(|until| until > now);
+            let keys = keys.iter();
+            let keys = keys.filter(|(_, miss)| miss.copy == copies && is_there(miss));
+            let keys: Vec<_> = keys.map(|(key, _)| &**key).collect();
+            self.del_elsewhere(&view, zone.unwrap_or(usize::MAX), &keys, copies, ticket);
+        }
+        // Should this not get there, it is to be done again.
+        let since = self.changes.now();
+        keys.iter_mut().for_each(|(_, miss)| miss.since = since);
+        telling.sent = Some((post, keys));
+        Some(telling)
+    }
+
+    /// Whether the server confirmed what it was told. If not, it goes back on the
+    /// list. One that is not `used` yet is not put back into use by its answer.
+    async fn told(self: &Arc<Self>, telling: Telling, used: bool) -> bool {
+        let Telling { seat, sent, .. } = telling;
+        let Some((post, keys)) = sent else {
+            return true;
         };
-        let landed = if task {
+        let landed = if used {
             post.land(self, true).await
         } else {
-            // Its answer is not to put it back into use yet.
             let client = &seat.node.client;
             client
                 .finish(post.started, Some(seat.who), Op::Batch, true)
                 .await
         };
-        let Ok(Ok((_, body))) = landed else {
+        let confirmed = matches!(landed, Ok(Ok(_)));
+        if !confirmed {
             self.missed.put_back(&seat.name, keys);
-            return Some(false);
-        };
-        let had = wire::frames(&body).into_iter().flatten();
-        let had = had.map(|(status, _)| status == Status::Ok as u8);
-        let old: Vec<_> = keys
-            .iter()
-            .zip(had)
-            .filter(|((_, miss), had)| *had && !miss.copy)
-            .map(|((key, _), _)| &**key)
-            .collect();
-        let _turns = self.turns.of(old.iter().copied());
-        let old = old.iter().copied();
-        // An EXPIRE since then left the old value, and may keep it for long.
-        let old = old.filter(|key| !self.changes.is_replaced(key, since));
-        self.del_elsewhere(&view, zone, &old.collect::<Vec<_>>(), ticket);
-        Some(true)
+        }
+        confirmed
     }
 
     async fn answer(self: &Arc<Self>, op: Op, body: Body, via: Via) -> Result<Answer> {
@@ -764,7 +841,7 @@ impl Inner {
                 // Behind every write that is ahead of the change at home.
                 let _turn = inner.turns.of(std::iter::once(&*del));
                 inner.filling.read().changed(&del);
-                inner.del_elsewhere(&view, HOME, &[&del], &ticket);
+                inner.del_elsewhere(&view, HOME, &[&del], true, &ticket);
             }
             drop(undecided);
             result
@@ -941,7 +1018,7 @@ impl Inner {
                 let _turn = self.turns.of(std::iter::once(&*key));
                 self.filling.read().asked(op, &key, &body);
                 since = self.changes.changed(&key, !is_touch(op));
-                let miss = Miss { copy: false, since };
+                let miss = Miss::new(false, since);
                 self.send_all(&view, (first, must), (op, &body), &key, miss, &ticket)?
             };
             let gone = |seat: &Arc<Seat>| view.zones.iter().all(|z| z.name != seat.zone);
@@ -949,7 +1026,7 @@ impl Inner {
                 return Err(Error::Closed);
             }
             owing.clear();
-            let (seat, miss) = (post.seat.clone(), Miss { copy: false, since });
+            let (seat, miss) = (post.seat.clone(), Miss::new(false, since));
             let landed = self.land_change(post, &body, miss, &ticket).await;
             sent.landed(first, seat, landed);
             let failed = sent.failed.is_some();
@@ -975,7 +1052,7 @@ impl Inner {
                 // Not sent, and a later write may be there by now: to be last in
                 // every zone or in none, it goes to all of them again.
                 owing = std::mem::take(&mut sent.owing);
-                self.follow(sent, &key, miss, &ticket);
+                self.follow(sent, op, &body, miss, &ticket);
                 continue;
             }
             let confirmed = self.confirmed(&view, |at| sent.confirmed().any(|c| c == at));
@@ -986,7 +1063,7 @@ impl Inner {
             } else {
                 first.cloned()
             };
-            self.follow(sent, &key, miss, &ticket);
+            self.follow(sent, op, &body, miss, &ticket);
             return match (error, answer) {
                 (Some(e), _) if failed || is_del && self.confirm.is_none() => Err(e),
                 (_, Some(answer)) => confirmed.map(|()| answer),
@@ -994,9 +1071,9 @@ impl Inner {
             };
         }
         // Whoever has the key there now missed it, and will not be sent it.
-        let miss = Miss { copy: false, since };
+        let miss = Miss::new(false, since);
         for seat in owing {
-            self.unsent(&seat, &[&key], miss, &ticket);
+            self.unsent(&seat, &[change_of(op as u8, &body)], miss, &ticket);
         }
         Err(Error::Closed)
     }
@@ -1032,7 +1109,7 @@ impl Inner {
                 skipped.retain(|seat| to.is_none_or(|to| !Arc::ptr_eq(seat, to)));
             }
             for seat in skipped {
-                self.missed(&seat, &[key], miss, ticket);
+                self.missed(&seat, &[change_of(op as u8, body)], miss, ticket);
             }
             match to {
                 Some(seat) if at == first => post = Some(Post::new(seat, op, body.clone())),
@@ -1055,17 +1132,24 @@ impl Inner {
 
     /// See to what nobody waits for any more. One that turns out not to have been
     /// sent is not sent again.
-    fn follow(self: &Arc<Self>, mut sent: Sent, key: &Body, miss: Miss, ticket: &Arc<Ticket>) {
+    fn follow(
+        self: &Arc<Self>,
+        mut sent: Sent,
+        op: Op,
+        body: &Body,
+        miss: Miss,
+        ticket: &Arc<Ticket>,
+    ) {
         // If it was not to be waited for, that is taken care of.
         if sent.waiting.is_empty() || !sent.is_awaited {
             return sent.tasks.detach_all();
         }
-        let (inner, key, ticket) = (Arc::downgrade(self), key.clone(), ticket.clone());
+        let (inner, body, ticket) = (Arc::downgrade(self), body.clone(), ticket.clone());
         tokio::spawn(async move {
             while sent.next().await {}
             if let Some(inner) = inner.upgrade() {
                 for seat in sent.owing {
-                    inner.unsent(&seat, &[&key], miss, &ticket);
+                    inner.unsent(&seat, &[change_of(op as u8, &body)], miss, &ticket);
                 }
             }
         });
@@ -1087,12 +1171,12 @@ impl Inner {
             self.changes.changed(key, !is_touch(op));
         }
         let since = self.changes.now();
-        let miss = Miss { copy: false, since };
+        let miss = Miss::new(false, since);
         let landed = Post::new(&seat, op, body.clone()).land(&self, true).await;
         let missed = match landed {
             Ok(Err(e)) if is_missed(&e) => {
                 let ticket = Ticket::new(&self);
-                self.missed(&seat, &changed_keys(op, &body), miss, &ticket);
+                self.missed(&seat, &changes_of(op, &body), miss, &ticket);
                 return Err(e);
             }
             Ok(result) => return result.and_then(read),
@@ -1105,7 +1189,7 @@ impl Inner {
             }
         };
         if missed.is_err() && !*waits.lock() {
-            self.unsent(&seat, &changed_keys(op, &body), miss, &Ticket::new(&self));
+            self.unsent(&seat, &changes_of(op, &body), miss, &Ticket::new(&self));
         }
         missed
     }
@@ -1147,6 +1231,7 @@ impl Inner {
         // Without the lease, and with the value as it is.
         let l = wire::lease_set_body(&body)?;
         let (op, plain) = plain_set(l.key, l.value, l.ttl_ms, l.early_ms);
+        let ttl = l.ttl_ms;
         let post = || {
             let since = self.changes.changed(&key, true);
             let post = self.post(&view, at, Op::LeaseSet, body.clone(), &via);
@@ -1164,8 +1249,8 @@ impl Inner {
                 && let Some((_, seat)) = inner.sends_to(&view, at, &key)
             {
                 // It may have been stored there, and only there.
-                let miss = Miss { copy: false, since };
-                inner.missed(seat, &[&key], miss, &ticket);
+                let miss = Miss::new(false, since);
+                inner.missed(seat, &[(&key, ttl)], miss, &ticket);
             }
             let taken = matches!(result, Ok((Status::Ok, _)));
             let mut sent = Sent {
@@ -1177,11 +1262,11 @@ impl Inner {
                 overtaken = false;
                 let since = inner.changes.changed(&key, true);
                 for at in (0..view.zones.len()).filter(|&other| other != at) {
-                    let miss = Miss { copy: false, since };
+                    let miss = Miss::new(false, since);
                     let mut skipped = Vec::new();
                     let place = inner.place(&view, at, &key, &mut skipped);
                     for seat in skipped {
-                        inner.missed(&seat, &[&key], miss, &ticket);
+                        inner.missed(&seat, &[(&key, ttl)], miss, &ticket);
                     }
                     let Some(place) = place else { continue };
                     if !place.is_own {
@@ -1353,7 +1438,7 @@ pub(crate) struct Tickets {
 pub(crate) struct Ticket(u64, watch::Sender<Tickets>);
 
 impl Ticket {
-    fn new(inner: &Inner) -> Arc<Self> {
+    pub(crate) fn new(inner: &Inner) -> Arc<Self> {
         let mut n = 0;
         inner.behind.send_modify(|t| {
             n = t.next;
@@ -1596,8 +1681,8 @@ struct Parcel {
 #[derive(Default)]
 struct Parcels {
     by: BTreeMap<(usize, usize), Parcel>,
-    /// The servers that are down, each with a key they miss a change of.
-    skipped: Vec<(Arc<Seat>, Box<[u8]>)>,
+    /// The servers that are down, each with a [`Change`] they miss.
+    skipped: Vec<(Arc<Seat>, Box<[u8]>, u64)>,
 }
 
 /// An item of a batch: its place there, op and body.
@@ -1647,7 +1732,7 @@ impl Parcels {
         awaited: bool,
         must: bool,
     ) -> Option<bool> {
-        let key = wire::key_of(item.1, item.2);
+        let (key, ttl) = change_of(item.1, item.2);
         let mut skipped = Vec::new();
         let mut to = inner.place(view, zone, key, &mut skipped);
         if to.is_none() && must {
@@ -1659,7 +1744,8 @@ impl Parcels {
         }
         let is_to = |seat: &Arc<Seat>| to.as_ref().is_some_and(|to| Arc::ptr_eq(to.seat, seat));
         let skipped = skipped.into_iter().filter(|seat| !is_to(seat));
-        self.skipped.extend(skipped.map(|seat| (seat, key.into())));
+        self.skipped
+            .extend(skipped.map(|seat| (seat, key.into(), ttl)));
         let to = to?;
         self.put((zone, to.at), to.seat, item, awaited);
         Some(to.is_own)
@@ -1964,7 +2050,7 @@ impl Inner {
             let _turns = self.turns.of(deleted.iter().copied());
             let fills = self.filling.read();
             deleted.iter().for_each(|key| fills.changed(key));
-            self.del_elsewhere(view, HOME, &deleted, ticket);
+            self.del_elsewhere(view, HOME, &deleted, true, ticket);
         }
         self.copy_all(view, &found, since, ticket);
         if lost {
@@ -2063,9 +2149,9 @@ impl Inner {
         since: Stamp,
         moves: usize,
     ) -> JoinSet<Vec<Landed>> {
-        let miss = Miss { copy: false, since };
-        for (seat, key) in parcels.skipped {
-            self.missed(&seat, &[&key], miss, &errand.ticket);
+        let miss = Miss::new(false, since);
+        for (seat, key, ttl) in parcels.skipped {
+            self.missed(&seat, &[(&key, ttl)], miss, &errand.ticket);
         }
         let mut tasks = JoinSet::new();
         for parcel in parcels.by.into_values() {
@@ -2112,7 +2198,7 @@ impl Inner {
                 return vec![(zone, items, result.map(|(_, body)| body))];
             }
             let Some(mut sent) = self.parcel_again(&name, &body, &items, &errand, moves) else {
-                self.unsent(&seat, &changed_keys(Op::Batch, &body), miss, ticket);
+                self.unsent(&seat, &changes_of(Op::Batch, &body), miss, ticket);
                 return vec![(zone, items, Err(Error::Closed))];
             };
             let mut landed = Vec::new();

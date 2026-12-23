@@ -32,7 +32,7 @@ import {
  * What a cluster does with a server it cannot reach: after `failures`
  * connection failures in a row, or one that was refused, the server is dropped,
  * and no request goes to it any more. It is sent a ping every `retryMs`, and
- * used again once it answers, after what it missed was deleted there. A failure
+ * used again once it answers, and what it missed was deleted there. A failure
  * is a lost connection or a failed connect attempt, however many calls it fails,
  * for a transport that counts them (`Transport.setbacks`, as `tcp` does); for
  * one that does not, each failed call is one.
@@ -441,10 +441,11 @@ export class Servers {
   /** Asked when a server is dropped: it may be elsewhere now. */
   private watcher: Watcher | null = null;
   /** Have a server that answers a ping, but is not used yet, told what it has
-   * missed; whether that worked. */
+   * missed, all but the last of it done; whether that worked. */
   onReturn: ((seat: Seat) => Promise<boolean>) | null = null;
-  /** The servers called `names` are used, some of them only now. */
-  onUse: ((names: readonly string[]) => void) | null = null;
+  /** The servers called `names` are used, some of them only now; whether they
+   * have answered just now. */
+  onUse: ((names: readonly string[], answered: boolean) => void) | null = null;
 
   constructor(
     servers: readonly Server[],
@@ -693,7 +694,7 @@ export class Servers {
   private answered(member: Member): void {
     if (!member.answered()) return;
     const seat = this.view.seats.find((s) => s.member === member);
-    if (seat !== undefined) this.onUse?.([seat.name]);
+    if (seat !== undefined) this.onUse?.([seat.name], true);
   }
 
   /**
@@ -727,28 +728,40 @@ export class Servers {
   async ping(): Promise<void> {
     if (this.dead) throw this.dead;
     const settled = await Promise.allSettled(
-      this.view.members.map(async (m) => {
-        try {
-          await m.ping();
-          this.answered(m);
-        } catch (e) {
-          if (e instanceof MovedError && this.failover !== null)
-            m.dropOut(this.failover);
-          else if (!unreachable(e)) this.answered(m);
-          else if (
-            m.newSetback(m.live()) &&
-            m.failed(this.failover, isRefused(e))
-          )
-            this.dropped();
-          throw e;
-        }
-      }),
+      this.view.members.map((m) => this.pingOne(m)),
     );
     // One of them may be another than it was, or have answered at last.
     await this.settle();
     for (const result of settled) {
       if (result.status === "rejected") throw result.reason;
     }
+  }
+
+  private async pingOne(m: Member): Promise<void> {
+    try {
+      await m.ping();
+      this.answered(m);
+    } catch (e) {
+      if (e instanceof MovedError && this.failover !== null)
+        m.dropOut(this.failover);
+      else if (!unreachable(e)) this.answered(m);
+      else if (m.newSetback(m.live()) && m.failed(this.failover, isRefused(e)))
+        this.dropped();
+      throw e;
+    }
+  }
+
+  /** Whether `seat`, which is used, answers a ping as the server it is. */
+  async isBack(seat: Seat): Promise<boolean> {
+    const { member } = seat;
+    try {
+      await this.pingOne(member);
+      if (member.who !== null && isSame(member.who, seat)) return true;
+    } catch (e) {
+      if (!(e instanceof MovedError)) return false;
+    }
+    await this.settle();
+    return false;
   }
 
   /** Have the servers follow what `watcher` finds. */
@@ -837,7 +850,11 @@ export class Servers {
     this.keep();
     // One that missed something may be at another address, or in the place it had
     // before.
-    this.onUse?.(seats.filter((s) => s.member.isUp).map((s) => s.name));
+    const used = seats.filter((s) => s.member.isUp);
+    this.onUse?.(
+      used.map((s) => s.name),
+      false,
+    );
   }
 
   /** Which of the members `all` is the server called `name`, or why none is. */

@@ -302,11 +302,16 @@ async fn a_dead_server_s_keys_are_read_by_the_other_zone_s_own_ring() {
         assert_eq!(held(&addrs[1..2], key).await, all(None, 1), "{key}");
     }
 
+    // Back, it has none of them, and neither has the other zone.
     let _back = serve_at(gone, "b");
     until(|| c.live().len() == 5).await;
+    c.flush().await;
     for key in &lost {
+        assert_eq!(held(&addrs, key).await, all(None, 5), "{key}");
+    }
+    for key in &kept {
         let got = c.get::<String>(key).await.unwrap();
-        assert_eq!(got.as_deref(), Some("2"), "{key}");
+        assert_eq!(got.as_deref(), Some("1"), "{key}");
     }
 }
 
@@ -403,9 +408,10 @@ async fn what_a_call_that_was_given_up_changed_is_remembered_too() {
     }
 }
 
-/// A server that has nothing left missed nothing: what the others have stays.
+/// What a server has missed is deleted in every zone, whether it still has it or
+/// not; but not what only the home zone decides.
 #[tokio::test]
-async fn an_empty_server_costs_the_others_nothing() {
+async fn an_empty_server_leaves_locks_and_counters_alone() {
     let (mut servers, addrs) = each(&["a", "b"]);
     let c = client(&addrs, "a").await;
     let gone = servers.remove(1).stop().await;
@@ -418,9 +424,107 @@ async fn an_empty_server_costs_the_others_nothing() {
     let _back = serve_at(gone, "b");
     until(|| c.live().len() == 2).await;
     c.flush().await;
-    assert_eq!(held(&addrs, "k").await, [Some("v".into()), None]);
+    assert_eq!(held(&addrs, "k").await, all(None, 2));
     assert_eq!(held(&addrs, "lock").await, [Some("me".into()), None]);
     assert_eq!(c.get::<i64>("n").await.unwrap(), Some(2));
+}
+
+/// The other zones do not wait for what the server that is back answers.
+#[tokio::test]
+async fn every_zone_is_told_at_once() {
+    let (_servers, addrs) = each(&["a", "b", "c"]);
+    let (via, set) = line(addrs[1]).await;
+    let via = slow(via, Duration::from_millis(300)).await;
+    let c = client(&[addrs[0], via, addrs[2]], "a").await;
+    set.send_replace(Line::Cut);
+    let _ = c.del("nothing").await;
+    until(|| c.live().len() == 2).await;
+    c.set("k", "v").await.unwrap();
+    c.flush().await;
+    let others = [addrs[0], addrs[2]];
+    assert_eq!(held(&others, "k").await, all(Some("v"), 2));
+    set.send_replace(Line::Up);
+    while held(&others, "k").await != all(None, 2) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // It is not used before it has answered.
+    assert_eq!(c.live().len(), 2);
+    until(|| c.live().len() == 3).await;
+}
+
+/// Where the value that was set has run out there is nothing to delete, and what
+/// is there by now is somebody else's.
+#[tokio::test]
+async fn what_has_run_out_is_not_deleted_elsewhere() {
+    let (_servers, addrs) = each(&["a", "b"]);
+    let (via, set) = line(addrs[1]).await;
+    let c = client(&[addrs[0], via], "a").await;
+    let keys = ["set", "early", "batch", "leased"];
+    for key in keys {
+        for of in ["short", "long"] {
+            let key = format!("{of}:{key}");
+            direct(addrs[1]).await.set(&key, "old").await.unwrap();
+        }
+    }
+    set.send_replace(Line::Cut);
+    let _ = c.del("nothing").await;
+    until(|| c.live().len() == 1).await;
+    let brief = Duration::from_millis(100);
+    for (of, ttl) in [("short", brief), ("long", HOUR)] {
+        let key = |key| format!("{of}:{key}");
+        c.set(&key("set"), "v").ex(ttl).await.unwrap();
+        let early = key("early");
+        let set = c.set(&early, "v").ex(ttl).early(ttl / 2);
+        set.await.unwrap();
+        let mut batch = Batch::new();
+        batch.set_ex(key("batch"), "v", ttl).unwrap();
+        c.batch(batch).await.unwrap();
+        let leased = key("leased");
+        match c.get::<String>(&leased).lease(HOUR).await.unwrap() {
+            Lease::Won(token) => {
+                let set = c.set(&leased, "v").ex(ttl).lease(token);
+                assert!(set.await.unwrap());
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    c.flush().await;
+    tokio::time::sleep(2 * brief).await;
+    for key in keys {
+        for of in ["short", "long"] {
+            let key = format!("{of}:{key}");
+            direct(addrs[0]).await.set(&key, "new").await.unwrap();
+        }
+    }
+    set.send_replace(Line::Up);
+    until(|| c.live().len() == 2).await;
+    c.flush().await;
+    for key in keys {
+        let short = held(&addrs, &format!("short:{key}")).await;
+        assert_eq!(short, [Some("new".into()), None], "{key}");
+        let long = held(&addrs, &format!("long:{key}")).await;
+        assert_eq!(long, all(None, 2), "{key}");
+    }
+}
+
+/// As long as the server does not answer, the other zones keep what they have,
+/// even if the client goes on using it.
+#[tokio::test]
+async fn nothing_is_deleted_before_the_server_answers() {
+    let (_servers, addrs) = each(&["a", "b"]);
+    let (via, set) = line(addrs[1]).await;
+    let to = Cluster::builder([addrs[0], via], |_, _| Tcp::new("t"));
+    let c = to.zone("a").failover(None).connect().await.unwrap();
+    set.send_replace(Line::Cut);
+    c.set("k", "v").await.unwrap();
+    c.flush().await;
+    // It is asked every second.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(held(&addrs, "k").await, [Some("v".into()), None]);
+    set.send_replace(Line::Up);
+    while held(&addrs, "k").await != all(None, 2) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 /// With one zone the neighbours stand in for a server, and neither its old
@@ -508,4 +612,37 @@ async fn a_change_can_wait_for_as_many_zones_as_are_asked_for() {
     let c = connect(Confirm::All).await.unwrap();
     let zones = missing(c.set("k", "7").await.unwrap_err());
     assert_eq!(zones, [gone.to_string()]);
+}
+
+/// Whoever writes all the time gets a server back all the same: there was always
+/// more that it had missed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_busy_client_gets_its_server_back() {
+    let (_servers, addrs) = each(&["a", "b"]);
+    let (via, set) = line(addrs[1]).await;
+    let c = client(&[addrs[0], via], "a").await;
+    set.send_replace(Line::Cut);
+    let _ = c.del("nothing").await;
+    until(|| c.live().len() == 1).await;
+    let writers: Vec<_> = (0..64)
+        .map(|w| {
+            let c = c.clone();
+            tokio::spawn(async move {
+                let mut i = 0;
+                loop {
+                    c.set(&format!("{w}:{i}"), "v").await.unwrap();
+                    i += 1;
+                }
+            })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    set.send_replace(Line::Up);
+    let start = Instant::now();
+    while c.live().len() < 2 && start.elapsed() < Duration::from_secs(5) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let took = start.elapsed();
+    writers.iter().for_each(|w| w.abort());
+    assert!(took < Duration::from_secs(2), "{took:?}");
 }

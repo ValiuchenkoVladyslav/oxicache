@@ -1,8 +1,9 @@
 /**
  * What servers have missed: the keys of sets, deletes, expires and persists
  * that one was not there for, or did not confirm. It may still hold the value
- * from before, so once it answers those keys are deleted there (`replay` in
- * `./route.ts`), and the next read fills them again.
+ * from before, and another zone may have copied that, so once it answers those
+ * keys are deleted in every zone (`replay` in `./route.ts`), and the next read
+ * fills them again.
  *
  * The list is in memory, once per key and server, and up to {@link MISSED_MAX}
  * large. What is past that, and what a client had when it ended, is left to the
@@ -77,8 +78,8 @@ export class Changes {
 
 /** How a server missed a key. */
 export interface Miss {
-  /** It was a copy that was to go, as the home zone changed the key: no other
-   * zone is to lose what it has. Else the old value may have been copied. */
+  /** It was a copy that was to go, as the home zone changed the key: that zone is
+   * not to lose what it has. */
   readonly isCopy: boolean;
   /** The number of the last change before it, or its own. */
   readonly since: number;
@@ -87,6 +88,10 @@ export interface Miss {
 export interface MissedKey {
   readonly key: Uint8Array;
   readonly miss: Miss;
+  /** When the value that was set has run out in the zones that have it, by
+   * `performance.now()`, or never: there is nothing to delete there from then
+   * on. */
+  readonly until: number;
 }
 
 /** What one server has missed. */
@@ -129,7 +134,12 @@ export class Missed {
   }
 
   /** `server` missed `key`. The last way it did is the one that counts. */
-  add(server: string, key: Uint8Array, miss: Miss): void {
+  add(
+    server: string,
+    key: Uint8Array,
+    miss: Miss,
+    until: number = Number.POSITIVE_INFINITY,
+  ): void {
     const name = tag(key);
     let of = this.servers.get(server);
     if (!of?.keys.has(name)) {
@@ -149,14 +159,14 @@ export class Missed {
       this.servers.set(server, of);
     }
     // A copy: the key may be part of a large batch.
-    of.keys.set(name, { key: key.slice(), miss });
+    of.keys.set(name, { key: key.slice(), miss, until });
   }
 
   /** Put back what could not be deleted after all, unless it was missed anew. */
   putBack(server: string, keys: readonly MissedKey[]): void {
-    for (const { key, miss } of keys)
+    for (const { key, miss, until } of keys)
       if (!this.servers.get(server)?.keys.has(tag(key)))
-        this.add(server, key, miss);
+        this.add(server, key, miss, until);
   }
 
   /** Take some off the list of `server`; none if nothing is left. */

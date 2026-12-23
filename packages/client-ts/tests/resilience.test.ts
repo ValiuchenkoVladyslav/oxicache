@@ -259,9 +259,9 @@ describe.each(["tcp", "http"] as const)("over %s", (kind: Kind) => {
       await taken(async () => expect(await set()).toBe(false)),
     ).toBeLessThan(250);
     // Longer than it takes for several pings to fail.
-    const start_ = performance.now();
+    const since = performance.now();
     let longest = 0;
-    while (performance.now() - start_ < 1500) {
+    while (performance.now() - since < 1500) {
       // biome-ignore lint/performance/noAwaitInLoops: one after another
       const ms = await taken(async () => {
         expect(await c.get("k")).toBe("v");
@@ -304,11 +304,14 @@ describe.each(["tcp", "http"] as const)("over %s", (kind: Kind) => {
       // biome-ignore lint/performance/noAwaitInLoops: one after another
       expect(await held([neighbour], key)).toEqual([null]);
     }
+    // Back, it has none of them, and neither has the other zone.
     await restart(dying);
     await until(() => c.live().length === 5);
-    for (const key of lost) {
+    await c.flush();
+    for (const key of keys) {
+      const is = lost.includes(key) ? null : "1";
       // biome-ignore lint/performance/noAwaitInLoops: one after another
-      expect(await c.get(key)).toBe("2");
+      expect([key, await c.get(key)]).toEqual([key, is]);
     }
   });
 
@@ -367,7 +370,7 @@ describe.each(["tcp", "http"] as const)("over %s", (kind: Kind) => {
     expect(await held([a, b], "untouched")).toEqual(["old", "old"]);
   });
 
-  test("an empty server costs the others nothing", async () => {
+  test("an empty server leaves locks and counters alone", async () => {
     const [a, b] = (await start("a", "b")) as [TestServer, TestServer];
     const c = await client([a, b], "a");
     await b.stop();
@@ -380,9 +383,73 @@ describe.each(["tcp", "http"] as const)("over %s", (kind: Kind) => {
     const back = await restart(b);
     await until(() => c.live().length === 2);
     await c.flush();
-    expect(await held([a, back], "k")).toEqual(["v", null]);
+    // What it missed is deleted in every zone, whether it still had it or not.
+    expect(await held([a, back], "k")).toEqual([null, null]);
     expect(await held([a, back], "lock")).toEqual(["me", null]);
     expect(await c.get("n")).toBe(2);
+  });
+
+  test("what has run out is not deleted elsewhere", async () => {
+    const [a, b] = (await start("a", "b")) as [TestServer, TestServer];
+    const [way, via] = await line(b);
+    const c = await client([a, via], "a");
+    const ways = ["set", "early", "batch", "leased"];
+    const keys = ways.flatMap((k) => [`short:${k}`, `long:${k}`]);
+    const [atA, atB] = [await connect(a), await connect(b)];
+    await Promise.all(keys.map((key) => atB.set(key, "old")));
+    way.set("cut");
+    await c.del("nothing").catch(() => undefined);
+    await until(() => c.live().length === 1);
+    const brief = 100;
+    const write = async (of: string, ttl: number) => {
+      await c.set(`${of}:set`, "v", { ttl });
+      await c.set(`${of}:early`, "v", { ttl, early: ttl / 2 });
+      await c.batch([op.set(`${of}:batch`, "v", { ttl })]);
+      const lease = await c.get(`${of}:leased`, { lease: HOUR });
+      if (lease.kind !== "won") throw new Error("nobody has it");
+      const { token } = lease;
+      expect(await c.set(`${of}:leased`, "v", { ttl, lease: token })).toBe(
+        true,
+      );
+    };
+    await write("short", brief);
+    await write("long", HOUR);
+    await c.flush();
+    await Bun.sleep(2 * brief);
+    // By somebody else.
+    await Promise.all(keys.map((key) => atA.set(key, "new")));
+    way.set("up");
+    await until(() => c.live().length === 2);
+    await c.flush();
+    for (const key of keys) {
+      const kept = key.startsWith("short") ? "new" : null;
+      // biome-ignore lint/performance/noAwaitInLoops: one after another
+      expect([key, ...(await held([a, b], key))]).toEqual([key, kept, null]);
+    }
+  });
+
+  test("a busy client gets its server back", async () => {
+    const [a, b] = (await start("a", "b")) as [TestServer, TestServer];
+    const [way, via] = await line(b);
+    const c = await client([a, via], "a");
+    way.set("cut");
+    await c.del("nothing").catch(() => undefined);
+    await until(() => c.live().length === 1);
+    let isBusy: boolean = true;
+    const writers = Array.from({ length: 64 }, async (_, w) => {
+      // biome-ignore lint/performance/noAwaitInLoops: one after another
+      for (let i = 0; isBusy; i++) await c.set(`${w}:${i}`, "v");
+    });
+    await Bun.sleep(200);
+    way.set("up");
+    const since = performance.now();
+    while (c.live().length < 2 && performance.now() - since < 4000)
+      // biome-ignore lint/performance/noAwaitInLoops: until then
+      await Bun.sleep(5);
+    const took = performance.now() - since;
+    isBusy = false;
+    await Promise.all(writers);
+    expect(took).toBeLessThan(2000);
   });
 
   test("the servers of one zone forget what they missed", async () => {
@@ -497,10 +564,10 @@ describe("the list of what servers missed", () => {
     const missed = new Missed(4000);
     const miss = { isCopy: false, since: 0 };
     missed.add("s", k, miss);
-    missed.add("s", k, { isCopy: true, since: 1 });
+    missed.add("s", k, { isCopy: true, since: 1 }, 7);
     // The last way it was missed is the one that counts.
     expect(missed.take("s")).toEqual([
-      { key: k, miss: { isCopy: true, since: 1 } },
+      { key: k, miss: { isCopy: true, since: 1 }, until: 7 },
     ]);
     missed.tidy("s");
     expect(missed.isEmpty).toBe(true);
@@ -517,8 +584,13 @@ describe("the list of what servers missed", () => {
     expect(taken).toBe(3);
     // There is room again.
     missed.add("s", k, miss);
-    missed.putBack("s", [{ key: k, miss: { isCopy: true, since: 1 } }]);
-    expect(missed.take("s")).toEqual([{ key: k, miss }]);
+    const later = { key: k, miss: { isCopy: true, since: 1 }, until: 7 };
+    missed.putBack("s", [later]);
+    expect(missed.take("s")).toEqual([
+      { key: k, miss, until: Number.POSITIVE_INFINITY },
+    ]);
+    missed.putBack("s", [later]);
+    expect(missed.take("s")).toEqual([later]);
     warn.mockRestore();
   });
 });
@@ -666,20 +738,44 @@ describe("with servers that fail at will", () => {
   });
 
   test("what a server missed is nothing to the one that takes its place", async () => {
+    // Before it is asked whether it is back, and after.
+    for (const when of [Op.Ping, Op.Batch]) {
+      const a = new Fake("a1", "a");
+      const b = new Fake("b1", "b");
+      // biome-ignore lint/performance/noAwaitInLoops: one after another
+      const c = await fakes({ a, b }, { zone: "a", failover: null });
+      b.fail = new ClosedError();
+      await c.set("k", 1);
+      await c.flush();
+      const real = b.request.bind(b);
+      b.request = (frame, to) => {
+        if (frame[0] === when) b.who = { ...b.who, name: "b2" };
+        return real(frame, to);
+      };
+      b.fail = null;
+      // Told what it missed, it says that it is another.
+      await until(() => c.live().includes("b2"));
+      expect(c.live()).toEqual(["a1", "b2"]);
+      await c.set("k", 2);
+      await c.flush();
+      expect(b.store.get("k")).toEqual(encodeValue(2));
+      c.close();
+    }
+  });
+
+  test("a copy that gets nowhere is no failure of the read", async () => {
     const a = new Fake("a1", "a");
     const b = new Fake("b1", "b");
-    const c = await fakes({ a, b }, { zone: "a", failover: null });
-    b.fail = new ClosedError();
-    await c.set("k", 1);
+    const c = await fakes({ a, b }, { zone: "b" });
+    a.store.set("k", encodeValue("v"));
+    const real = b.request.bind(b);
+    b.request = async (frame, to) => {
+      if (frame[0] === Op.Add) throw new DecodeError("not an answer");
+      return real(frame, to);
+    };
+    expect(await c.get("k")).toBe("v");
     await c.flush();
-    b.who = { ...b.who, name: "b2" };
-    b.fail = null;
-    // Told what it missed, it says that it is another.
-    await until(() => c.live().includes("b2"));
-    expect(c.live()).toEqual(["a1", "b2"]);
-    await c.set("k", 2);
-    await c.flush();
-    expect(b.store.get("k")).toEqual(encodeValue(2));
+    expect(b.store.has("k")).toBe(false);
     c.close();
   });
 
@@ -706,6 +802,75 @@ describe("with servers that fail at will", () => {
     } finally {
       timers.mockRestore();
     }
+    c.close();
+  });
+
+  test("every zone is told at once", async () => {
+    const a = new Fake("a1", "a");
+    const b = new Fake("b1", "b");
+    const d = new Fake("d1", "d");
+    const c = await fakes({ a, b, d }, { zone: "a" });
+    b.fail = new ClosedError();
+    await c.set("k", "v");
+    await c.flush();
+    expect(a.store.has("k") && d.store.has("k")).toBe(true);
+    const real = b.request.bind(b);
+    let answer: () => void = () => undefined;
+    const held = new Promise<void>((resolve) => {
+      answer = resolve;
+    });
+    b.request = async (frame, to) => {
+      if (frame[0] === Op.Batch) await held;
+      return real(frame, to);
+    };
+    b.fail = null;
+    // The others do not wait for what it answers.
+    await until(() => !a.store.has("k") && !d.store.has("k"));
+    expect(c.live()).toEqual(["a1", "d1"]);
+    answer();
+    await until(() => c.live().length === 3);
+    c.close();
+  });
+
+  test("nothing is deleted before the server answers", async () => {
+    const a = new Fake("a1", "a");
+    const b = new Fake("b1", "b");
+    const c = await fakes({ a, b }, { zone: "a", failover: null });
+    b.fail = new ClosedError();
+    await c.set("k", "v");
+    await c.flush();
+    // It is asked every second.
+    await Bun.sleep(1200);
+    expect(a.store.has("k")).toBe(true);
+    b.fail = null;
+    await until(() => !a.store.has("k"));
+    c.close();
+  });
+
+  test("what comes last is told again if it is lost", async () => {
+    const a = new Fake("a1", "a");
+    const b = new Fake("b1", "b");
+    const c = await fakes({ a, b }, { zone: "a" });
+    await c.set("late", "old");
+    await c.flush();
+    b.fail = new ClosedError();
+    await c.set("k", "v");
+    await c.flush();
+    const real = b.request.bind(b);
+    let told = 0;
+    b.request = async (frame, to) => {
+      if (frame[0] !== Op.Batch) return real(frame, to);
+      told++;
+      // Missed while it is told the rest, and so it is the last.
+      if (told === 1) await c.set("late", "new");
+      // No reason not to use it.
+      if (told === 2) throw new DecodeError("not an answer");
+      return real(frame, to);
+    };
+    b.fail = null;
+    await until(() => !b.store.has("late"));
+    expect(told).toBe(3);
+    expect(c.live()).toEqual(["a1", "b1"]);
     c.close();
   });
 
@@ -745,7 +910,8 @@ describe("with servers that fail at will", () => {
     let told = 0;
     b.request = async (frame, to) => {
       if (frame[0] === Op.Batch) told++;
-      if (isLost) throw new ClosedError();
+      // It answers a ping all the same.
+      if (isLost && frame[0] !== Op.Ping) throw new ClosedError();
       return real(frame, to);
     };
     await expect(c.del("k")).rejects.toBeInstanceOf(ClosedError);

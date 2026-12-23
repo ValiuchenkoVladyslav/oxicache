@@ -642,10 +642,12 @@ What keeps the zones alike when servers fail:
 - **Servers that are down** are sent a `PING` every so often and no request. A refused connection is enough
   to take one for down, other failures take several in a row.
 - **Missed changes.** For each server a client keeps the keys of the writes and deletes it did not confirm,
-  each key once and 32 MiB in all. Before it uses the server again it sends it a `DEL` for each, unless it
-  has changed the key again since. If the server still had one, that was an old value that another zone may
-  have copied, so the key is deleted in every zone. At home the server that stood in is sent the `DEL` too.
-  A server that is up but failed to confirm is told at once, and then every second.
+  each key once and 32 MiB in all. Once the server answers a `PING`, and before it is used again, the client
+  sends a `DEL` for each to every zone at once, unless it has changed the key again since: an old value may
+  have been copied. It does not wait for what the server says to them. Two kinds are left out elsewhere: a
+  value whose TTL has run out by then is deleted only at that server, and the `DEL` of a copy, after a change
+  that home decided, does not go home. At home the server that stood in is sent the `DEL` too. A server that is
+  up but failed to confirm is sent a `PING` at once, and then every second.
 - **Confirmation.** A client can be told how many zones have to confirm a write or delete. A server that
   stands in for the key's own does not count.
 

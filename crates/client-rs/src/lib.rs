@@ -73,9 +73,9 @@
 //!
 //! A server that cannot be reached is not asked for anything until a ping finds
 //! it back ([`Failover`]). Another zone answers for its keys, and what it missed
-//! is deleted from it before it is used again; see [`Cluster`]. The servers are a list, or what a DNS name answers
-//! ([`Cluster::discover`]): SRV records ([`Dns`], `srv` with the `dns`
-//! feature) or addresses.
+//! is deleted in every zone before it is used again; see [`Cluster`]. The servers
+//! are a list, or what a DNS name answers ([`Cluster::discover`]): SRV records
+//! ([`Dns`], `srv` with the `dns` feature) or addresses.
 //!
 //! [`Cluster::builder`] has the settings: those of the cluster are its
 //! methods, and those of each server's connection, such as [`Tls`] for one

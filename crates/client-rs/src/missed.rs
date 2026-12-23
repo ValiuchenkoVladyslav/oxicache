@@ -1,7 +1,8 @@
 //! What servers have missed: the keys of sets, deletes, expires and persists
 //! that one was not there for, or did not confirm. It may still hold the value
-//! from before, so once it answers those keys are deleted there
-//! (`Inner::replay` in `src/route.rs`), and the next read fills them again.
+//! from before, and another zone may have copied that, so once it answers those
+//! keys are deleted in every zone (`Inner::replay` in `src/route.rs`), and the
+//! next read fills them again.
 //!
 //! The list is in memory, once per key and server, and up to [`MISSED_MAX`]
 //! large. What is past that, and what a client had when it ended, is left to
@@ -12,6 +13,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
 
 use crate::ring;
 use crate::route::Ticket;
@@ -98,10 +100,23 @@ impl Changes {
 /// How a server missed a key.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Miss {
-    /// It was a copy that was to go, as the home zone changed the key: no other
-    /// zone is to lose what it has. Else the old value may have been copied.
+    /// It was a copy that was to go, as the home zone changed the key: that zone
+    /// is not to lose what it has.
     pub(crate) copy: bool,
     pub(crate) since: Stamp,
+    /// When the value that was set has run out in the zones that have it, if it
+    /// does: there is nothing to delete there from then on.
+    pub(crate) until: Option<Instant>,
+}
+
+impl Miss {
+    pub(crate) fn new(copy: bool, since: Stamp) -> Self {
+        Self {
+            copy,
+            since,
+            until: None,
+        }
+    }
 }
 
 /// The keys servers have missed, by the name of the server.
@@ -181,10 +196,15 @@ impl Missed {
         }
     }
 
+    /// How many keys `server` missed.
+    pub(crate) fn len(&self, server: &str) -> usize {
+        self.list().servers.get(server).map_or(0, |s| s.keys.len())
+    }
+
     /// Whether a task is to be started for what `server` missed: there is
     /// something, and none is at it. The one that is, or will be, holds `ticket`
     /// until it has tried.
-    pub(crate) fn begin(&self, server: &str, ticket: impl FnOnce() -> Arc<Ticket>) -> bool {
+    pub(crate) fn begin(&self, server: &str, ticket: &Arc<Ticket>) -> bool {
         let mut list = self.list();
         let Some(server) = list.servers.get_mut(server) else {
             return false;
@@ -192,7 +212,7 @@ impl Missed {
         if server.keys.is_empty() {
             return false;
         }
-        server.tickets.push(ticket());
+        server.tickets.push(ticket.clone());
         !std::mem::replace(&mut server.replaying, true)
     }
 
@@ -253,10 +273,7 @@ mod tests {
     use super::*;
 
     fn miss(changes: &Changes) -> Miss {
-        Miss {
-            copy: false,
-            since: changes.now(),
-        }
+        Miss::new(false, changes.now())
     }
 
     #[test]
