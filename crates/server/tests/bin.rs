@@ -657,6 +657,33 @@ fn the_open_file_limit_is_raised_to_what_max_conns_takes() {
     assert!(log.contains("limit on open files is too low"), "{log}");
 }
 
+/// A cap far past any number of connections means "as many as you can": the
+/// soft limit on open files goes up to the hard one, with a warning.
+#[test]
+fn an_endless_connection_cap_raises_the_open_file_limit() {
+    let max = usize::MAX.to_string();
+    let args = ["--token", "t", "--capacity", "1M", "--max-conns", &max];
+    let mut c = cmd(&args, &[("OXICACHE_TCP_ADDR", "127.0.0.1:0")]);
+    let l = libc::rlimit {
+        rlim_cur: 128,
+        rlim_max: 1024,
+    };
+    // SAFETY: setrlimit is async-signal-safe; `l` is the closure's own.
+    unsafe {
+        c.pre_exec(move || match libc::setrlimit(libc::RLIMIT_NOFILE, &l) {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        });
+    }
+    let r = start_cmd(c);
+    let limits = std::fs::read_to_string(format!("/proc/{}/limits", r.child.id())).unwrap();
+    let line = limits.lines().find(|l| l.starts_with("Max open files"));
+    let soft = line.unwrap().split_whitespace().nth(3).unwrap();
+    assert_eq!(soft, "1024");
+    let log = r.interrupt().1;
+    assert!(log.contains("limit on open files is too low"), "{log}");
+}
+
 const SERVER_PEM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/tls/server.pem");
 /// Another certificate for the same names, which vouches for itself.
 const RENEWED_PEM: &str = concat!(

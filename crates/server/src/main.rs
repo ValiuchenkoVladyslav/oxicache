@@ -207,7 +207,7 @@ const OTHER_FILES: u64 = 64;
 /// Raise the soft limit on open files, often 1024, to what `max_conns`
 /// connections take; warn if the hard limit is below that.
 fn raise_file_limit(max_conns: NonZeroUsize, workers: NonZeroUsize) {
-    let want = max_conns.get() as u64 + 2 * workers.get() as u64 + OTHER_FILES;
+    let want = (max_conns.get() as u64).saturating_add(2 * workers.get() as u64 + OTHER_FILES);
     let mut l = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
