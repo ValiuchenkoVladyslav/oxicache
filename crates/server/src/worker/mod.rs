@@ -120,6 +120,11 @@ const TLS_POOL: usize = 256 << 10;
 /// once its answers are out, so an idle one holds none; pooling them saves
 /// a 16 KiB allocation and free per send.
 const OUT_POOL: usize = 256 << 10;
+/// As above, but between two trims (see [`TRIM_EVERY`]): a buffer for each
+/// connection one batch of completions answers. The kernel hands out up to
+/// 40 receives in one go (Linux 6.18), and with fewer buffers the rest are
+/// allocated and freed, 16 KiB each, in every batch.
+const OUT_POOL_BUSY: usize = 1 << 20;
 /// Vectored sends' headers and slices ([`Gather`]) a worker keeps for the
 /// next ones, about 1 KiB each: as many as are in flight at once under a
 /// steady load of large answers.
@@ -1417,7 +1422,7 @@ impl Worker {
         }
         if let Some(b) = c.io.out.release() {
             let cap = b.capacity();
-            if cap <= BUF && self.out_pooled + cap <= OUT_POOL {
+            if cap <= BUF && self.out_pooled + cap <= OUT_POOL_BUSY {
                 self.out_pooled += cap;
                 self.out_pool.push(b);
             }
@@ -1513,6 +1518,11 @@ impl Worker {
         match self.trim_at {
             Some(t) if t <= self.now => {
                 self.bufs.trim();
+                while self.out_pooled > OUT_POOL
+                    && let Some(b) = self.out_pool.pop()
+                {
+                    self.out_pooled -= b.capacity();
+                }
                 let trimmed = oxicache_wire::io::trim_allocator();
                 // Chunks this worker cached may be in a span the slab is
                 // emptying, and an idle worker would keep them for good.
