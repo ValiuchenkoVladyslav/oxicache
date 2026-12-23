@@ -1565,6 +1565,13 @@ impl Drop for Fifo {
     }
 }
 
+/// How many places from a queue's front an entry's header is fetched, and at
+/// how many, with the header in to say where, the rest of what its eviction
+/// touches ([`Queues::pop_warm`]). A write evicts about one entry, and the
+/// writes of a run follow each other faster than memory answers.
+const WARM_HEADER: usize = 5;
+const WARM_VICTIM: usize = 2;
+
 /// Empty blocks a shard keeps for reuse.
 const SPARE_BLOCKS: usize = 4;
 /// Slots ahead of its place whose entry header a walk over a queue
@@ -1578,9 +1585,9 @@ struct Queues {
     /// instruction, wait for the line. So the write only asks for the line,
     /// and the next one, or the next hold of the mutex, stores into it
     /// first ([`settle`](Self::settle)). Until then the slot names the old
-    /// entry without owning a handle to it. What is left of the hold may
-    /// read it there for a hint (`Shard::warm_tails`), as the entry was
-    /// retired under the writer's own guard; no later hold sees it.
+    /// entry without owning a handle to it, and nothing reads it: a write
+    /// that leaves one evicted nothing, and the rest of its hold stays off
+    /// the queues.
     pending: Option<Entry>,
     /// Proof of exclusive index write access; lives inside the mutex.
     w: Writer,
@@ -1671,6 +1678,28 @@ impl Queues {
         self.fifo[queue as usize].pop_front(&mut self.spare)
     }
 
+    /// [`pop`](Self::pop), starting the misses of the evictions to come: the
+    /// header of an entry some places from the front, and for one nearer,
+    /// whose header is in by now, the buckets it is in and the rest of its
+    /// chunk, soon to hold a new entry. A pop brings one entry to each of the
+    /// two places, so each is fetched once at either. One that was hit twice
+    /// will most likely stay: it needs no more than its header.
+    #[inline]
+    fn pop_warm(&mut self, queue: u8, cx: &Cx) -> Option<Entry> {
+        let e = self.pop(queue);
+        let v = &self.fifo[queue as usize];
+        if let Some(e) = v.get(WARM_HEADER) {
+            e.prefetch_header();
+        }
+        if let Some(e) = v.get(WARM_VICTIM)
+            && e.flags().load(Relaxed) & REFERENCED == 0
+        {
+            cx.index.prefetch(e.hash(), cx.guard);
+            e.prefetch_chunk(1);
+        }
+        e
+    }
+
     #[inline]
     fn push(&mut self, queue: u8, e: Entry) {
         self.fifo[queue as usize].push_back(e, &mut self.spare);
@@ -1700,7 +1729,7 @@ impl Queues {
             if v.len() == 0 || v.get(0).is_some_and(|e| !e.expired(cx.ms)) {
                 return;
             }
-            if let Some(e) = self.pop(queue) {
+            if let Some(e) = self.pop_warm(queue, cx) {
                 self.drop_popped(e, None, cx);
                 self.expired += 1;
             }
@@ -1858,7 +1887,7 @@ impl Queues {
                 .expect("a live front")
                 .flags()
                 .load(Relaxed);
-            let e = self.pop(queue).expect("a live front");
+            let e = self.pop_warm(queue, cx).expect("a live front");
             let twice = f & REFERENCED != 0;
             if queue == FREQUENT && e.stage() & ADMITTED_ONCE != 0 {
                 self.judge(1, twice as u32);
@@ -2266,7 +2295,6 @@ impl Shard {
         let cx = self.cx(entry.deadline() != 0, now, guard);
         let mut q = self.q.lock();
         self.put(&mut q, entry, &cx);
-        self.warm_tails(&q, guard);
         self.take(&mut q)
     }
 
@@ -2286,12 +2314,6 @@ impl Shard {
         let mut q = self.q.lock();
         for e in entries {
             self.put(&mut q, e, &cx);
-            if q.evicted != 0 {
-                self.warm_evictions(&q, guard);
-            }
-        }
-        if q.evicted == 0 {
-            self.warm_tails(&q, guard);
         }
         self.take(&mut q)
     }
@@ -2318,40 +2340,6 @@ impl Shard {
             index: &self.index,
             guard,
             ms: if ttl || had_ttl { now() } else { 0 },
-        }
-    }
-
-    /// The next write's replacement reads the queue tails; start those
-    /// misses now, while this write's caller gets on with its work.
-    #[inline(always)]
-    fn warm_tails(&self, q: &Queues, guard: &Guard) {
-        // This hold evicted, so the next most likely will.
-        if q.evicted != 0 {
-            return self.warm_evictions(q, guard);
-        }
-        for v in &q.fifo {
-            for i in 0..2 {
-                if let Some(e) = v.get(i) {
-                    e.prefetch_header();
-                }
-            }
-        }
-    }
-
-    /// Start the misses of the next evictions, which take an entry out of
-    /// the index and free its chunk, soon to hold a new entry. A shard that
-    /// evicts loses about one entry a write, from the one tail or the other:
-    /// at each, the header of the third entry is fetched, and by the time
-    /// that entry is the second, the header is in to say where the rest is.
-    fn warm_evictions(&self, q: &Queues, guard: &Guard) {
-        for v in &q.fifo {
-            if let Some(e) = v.get(1) {
-                self.index.prefetch(e.hash(), guard);
-                e.prefetch_chunk(1);
-            }
-            if let Some(e) = v.get(2) {
-                e.prefetch_header();
-            }
         }
     }
 
@@ -2632,7 +2620,6 @@ impl Shard {
             return (false, Retired::default());
         }
         self.put(&mut q, entry, &cx);
-        self.warm_tails(&q, guard);
         (true, self.take(&mut q))
     }
 
@@ -2651,7 +2638,6 @@ impl Shard {
             return (false, Retired::default());
         }
         self.put(&mut q, entry, &cx);
-        self.warm_tails(&q, guard);
         (true, self.take(&mut q))
     }
 
