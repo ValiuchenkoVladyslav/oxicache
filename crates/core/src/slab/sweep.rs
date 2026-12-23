@@ -137,6 +137,7 @@ impl Sweep {
         for (a, len) in extents {
             pages.remove(a, len);
         }
+        pages.part(at);
         // Neither pool nor cold: nobody's but ours, so not under the lock.
         drop(pages);
         decommit(at, super::unit());

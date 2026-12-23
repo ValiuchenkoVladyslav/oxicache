@@ -55,7 +55,9 @@
 //! time ([`unit`]), lowest addresses first: a 2 MiB huge page (the arena is
 //! advised `MADV_HUGEPAGE`; glibc's heap left the dTLB missing about twice
 //! per looked-up key), which is never split, or, for a small cache, a span
-//! on small pages ([`use_small_units`]). No chunk crosses a unit's end.
+//! ([`use_small_units`]). No chunk crosses a unit's end. Spans become resident
+//! on small pages; where a huge page's worth of them is, the kernel is asked to
+//! make it one ([`join`]), until one of them goes back.
 //!
 //! Emptying a unit takes moving what lives in it. When the process is over
 //! what it may hold and cannot wait for that (the cache tells the slab its
@@ -134,11 +136,11 @@ pub(crate) fn unit() -> usize {
 }
 
 /// Have the arena take and give back memory a span at a time, on small
-/// pages, rather than a huge page at a time. For a small cache: with huge
-/// pages up to one of them is free at any time, and making room in the
-/// arena means emptying one, which is a large share of a cache of a few
-/// dozen MiB; and its page tables are small enough to stay in the CPU
-/// cache. Only before the arena's first use; later it does nothing.
+/// pages at first ([`join`]), rather than a huge page at a time. For a small
+/// cache: with huge pages as the unit up to one of them is free at any time,
+/// and making room in the arena means emptying one, which is a large share
+/// of a cache of a few dozen MiB. Only before the arena's first use; later
+/// it does nothing.
 pub(crate) fn use_small_units() {
     let pages = PAGES.lock();
     if pages.next == 0 {
@@ -325,6 +327,16 @@ struct Pages {
     /// The extents whose whole pages went back to the kernel while they
     /// wait in the pool ([`Pages::shed`]), by start, with those bytes.
     shed: BTreeMap<usize, usize>,
+    /// In a process with small units, the huge pages' worth of units,
+    /// by address, that are on a huge page all the same ([`join`]). None of
+    /// their pages has been given back.
+    joined: BTreeSet<usize>,
+    /// Which huge page's worth to look at next for that, counted from the
+    /// start of the arena: past the last tried, so that one the kernel
+    /// refuses (it holds a value on its way to a socket) does not keep the
+    /// others waiting.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    join_next: usize,
     /// An empty buffer that [`Pages::consolidate`] swaps for a class's
     /// list, so that it keeps its capacity.
     scratch: Vec<usize>,
@@ -497,6 +509,9 @@ impl Pages {
             len: 0,
             draining: Vec::new(),
             shed: BTreeMap::new(),
+            joined: BTreeSet::new(),
+            #[cfg(all(target_os = "linux", not(miri)))]
+            join_next: 0,
             scratch: Vec::new(),
         }
     }
@@ -661,6 +676,7 @@ impl Pages {
             }
         }
         for (a, from, n) in picked {
+            self.part(from);
             decommit(from, n);
             self.shed.insert(a, n);
         }
@@ -838,6 +854,7 @@ impl Pages {
         );
         for at in whole {
             self.remove(at, unit());
+            self.part(at);
             decommit(at, unit());
             unit_head(at).drain.store(false, Relaxed);
             self.cold.insert(at);
@@ -845,6 +862,73 @@ impl Pages {
         }
         self.draining
             .retain(|&(h, _)| unit_head(h).drain.load(Relaxed));
+    }
+
+    /// Pick up to `n` huge pages' worth of units to [`join`], none of whose
+    /// pages is, or is about to go, back with the kernel.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    fn joinable(&mut self, n: usize) -> Vec<usize> {
+        let (base, blocks) = (BASE.load(Relaxed), self.next / HUGE);
+        let mut picked = Vec::new();
+        for _ in 0..blocks {
+            if picked.len() == n {
+                break;
+            }
+            let at = base + self.join_next % blocks * HUGE;
+            self.join_next = self.join_next % blocks + 1;
+            let block = at..at + HUGE;
+            if self.joined.contains(&at)
+                || self.cold.range(block.clone()).next().is_some()
+                || self.shed.range(block.clone()).next().is_some()
+                || block
+                    .step_by(unit())
+                    .any(|u| unit_head(u).drain.load(Relaxed))
+            {
+                continue;
+            }
+            advise_huge(at, HUGE, true);
+            self.joined.insert(at);
+            picked.push(at);
+        }
+        picked
+    }
+
+    /// The page at `p` and others of its unit, all free, are about to go
+    /// back to the kernel ([`decommit`]): the units it was [`join`]ed with
+    /// are on small pages again.
+    ///
+    /// The huge page is split here, or nothing would be gained: with only a
+    /// part of it unmapped the kernel no longer counts that part as the
+    /// process's, but keeps the page whole until the machine runs short.
+    /// `MADV_FREE` of less than a huge page splits it at once (some 0.2 ms).
+    #[inline]
+    fn part(&mut self, p: usize) {
+        if !self.joined.is_empty() && self.unjoin(p) {
+            #[cfg(all(target_os = "linux", not(miri)))]
+            // SAFETY: a whole page of the slab's reservation, which nobody
+            // uses (the caller's contract): it may lose what it holds. A
+            // refusal leaves the split to the kernel.
+            unsafe {
+                libc::madvise(
+                    p as *mut libc::c_void,
+                    super::large::page(),
+                    libc::MADV_FREE,
+                );
+            }
+        }
+    }
+
+    /// The units around `p` are not, or not to stay, [`join`]ed: the kernel
+    /// is not to fill a hole among them to make a huge page of them. Whether
+    /// they were.
+    fn unjoin(&mut self, p: usize) -> bool {
+        let base = BASE.load(Relaxed);
+        let at = base + ((p - base) & !(HUGE - 1));
+        let was = self.joined.remove(&at);
+        if was {
+            advise_huge(at, HUGE, false);
+        }
+        was
     }
 
     /// Make the next region of the reservation usable; its units are
@@ -927,19 +1011,67 @@ fn commit(addr: usize, len: usize) {
         {
             std::alloc::handle_alloc_error(anon_layout(len));
         }
-        #[cfg(target_os = "linux")]
-        libc::madvise(
-            addr as *mut libc::c_void,
-            len,
-            if unit() == HUGE {
-                libc::MADV_HUGEPAGE
-            } else {
-                libc::MADV_NOHUGEPAGE
-            },
-        );
     }
+    #[cfg(all(target_os = "linux", not(miri)))]
+    advise_huge(addr, len, unit() == HUGE);
     #[cfg(any(not(unix), miri))]
     let _ = (addr, len);
+}
+
+/// Whether the kernel is to back `len` bytes at `addr`, of the arena, with
+/// huge pages.
+fn advise_huge(addr: usize, len: usize, yes: bool) {
+    #[cfg(all(target_os = "linux", not(miri)))]
+    // SAFETY: the range lies in the slab's reservation; what it holds stays
+    // as it is.
+    unsafe {
+        let advice = [libc::MADV_NOHUGEPAGE, libc::MADV_HUGEPAGE][usize::from(yes)];
+        libc::madvise(addr as *mut libc::c_void, len, advice);
+    }
+    #[cfg(not(all(target_os = "linux", not(miri))))]
+    let _ = (addr, len, yes);
+}
+
+/// Put units of a small cache ([`use_small_units`]) on huge pages where
+/// that costs no memory: 2 MiB of them, all taken. The kernel copies them
+/// into one huge page (`MADV_COLLAPSE`, since Linux 6.1). What the process
+/// holds grows only by pages of the pool that were never touched, which are
+/// counted as resident as it is and are few when this is called. A unit can
+/// still be given back alone: that splits the page again ([`Pages::part`]).
+///
+/// On small pages even a cache of 64 MiB has eight times the pages the
+/// CPU's second-level TLB holds, and nearly every key looked up is a walk:
+/// writes and warmed reads at 120 MiB took an eighth longer.
+///
+/// A few at a time: whoever touches one meanwhile waits for the copy, a
+/// fraction of a millisecond. The caller holds [`EVACUATIONS`], so that no
+/// unit goes back meanwhile. Pages of a free extent might ([`Pages::shed`]):
+/// that withdraws the advice first, without which the kernel refuses.
+#[cfg(all(target_os = "linux", not(miri)))]
+fn join(_: &mut Evacuations) {
+    /// Huge pages one call makes, at most.
+    const AT_ONCE: usize = 4;
+    /// Refusals in a row after which it is not tried again: the kernel is
+    /// too old, or has no huge page to give.
+    const REFUSALS: usize = 16;
+    static REFUSED: AtomicUsize = AtomicUsize::new(0);
+    if unit() == HUGE || REFUSED.load(Relaxed) >= REFUSALS {
+        return;
+    }
+    let picked = PAGES.lock().joinable(AT_ONCE);
+    for at in picked {
+        // SAFETY: the range lies in the slab's reservation; the kernel moves
+        // its bytes to other memory, and whoever reads or writes them
+        // meanwhile waits.
+        let r = unsafe { libc::madvise(at as *mut libc::c_void, HUGE, libc::MADV_COLLAPSE) };
+        if r == 0 {
+            REFUSED.store(0, Relaxed);
+        } else {
+            REFUSED.fetch_add(1, Relaxed);
+            // Not `part`: what is there is in use.
+            PAGES.lock().unjoin(at);
+        }
+    }
 }
 
 /// Hand `len` bytes at `addr`, free and unused, back to the kernel. They
@@ -1105,15 +1237,14 @@ pub fn map_anon(len: usize) -> NonNull<u8> {
 }
 
 /// [`map_anon`], on huge pages where that pays: `len` of at least one huge
-/// page in a process whose arena uses them ([`unit`]). The mapping then
-/// starts on a huge page boundary (the slack around it is unmapped again),
-/// so every whole huge page of it can be one, and is advised
-/// `MADV_HUGEPAGE`. For memory read at random addresses, as the index's
+/// page. The mapping then starts on a huge page boundary (the slack around
+/// it is unmapped again), so every whole huge page of it can be one, and is
+/// advised `MADV_HUGEPAGE`. For memory read at random addresses, as the index's
 /// buckets are: on small pages nearly every lookup misses the dTLB. Release
 /// with [`unmap`] and the same `len`.
 pub fn map_huge(len: usize) -> NonNull<u8> {
     #[cfg(all(target_os = "linux", not(miri)))]
-    if len >= HUGE && unit() == HUGE {
+    if len >= HUGE {
         let p = map_anon(len + HUGE).as_ptr() as usize;
         let start = p.next_multiple_of(HUGE);
         let head = start - p;
@@ -1884,7 +2015,8 @@ pub fn maintain(pressure: bool) {
     // unit), the free pages go back as they are: otherwise a cache that
     // has shrunk keeps every unit such an entry is in, resident and empty.
     let allowed = unit() + MAPPED.load(Relaxed) / 128;
-    if pool() <= allowed {
+    let settled = pool() <= allowed;
+    if settled {
         ev.pool_over_since = 0;
     } else if ev.pool_over_since == 0 {
         ev.pool_over_since = tick;
@@ -1900,6 +2032,12 @@ pub fn maintain(pressure: bool) {
         .collect();
     evacuate(&drained);
     ev.spans.extend(drained.into_iter().map(|s| (s, tick)));
+    // Not while units are on their way back to the kernel, which would split
+    // the page again.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    if settled && ev.spans.is_empty() {
+        join(&mut ev);
+    }
 }
 
 impl Pages {
