@@ -374,3 +374,48 @@ async fn lookups_end_with_the_cluster() {
     tokio::time::sleep(TICK * 5).await;
     assert_eq!(ns.asked(), asked);
 }
+
+/// The home zone is there as long as its servers are listed, also while they
+/// refuse the token: nothing is decided in the next one meanwhile.
+#[tokio::test]
+async fn a_server_that_refuses_the_token_keeps_its_zone() {
+    let in_zone = |addr, name, zone, token: &str| {
+        Served::bind_as(addr, name, zone, Options::new(token.as_bytes().to_vec()))
+    };
+    let home = in_zone(any(), "keeps-a", "a", "t");
+    let other = in_zone(any(), "keeps-b", "b", "t");
+    let ns = NameServer::of(&[&home, &other]).await;
+    let c = Cluster::discover(ns.dns().refresh(TICK), "t")
+        .await
+        .unwrap();
+    assert!(c.set("lock", 1).if_absent().await.unwrap());
+    let addr = home.stop().await;
+    let home = in_zone(addr, "keeps-a", "a", "another");
+    let refused = async || {
+        matches!(
+            c.set("other", 1).if_absent().await,
+            Err(Error::Status {
+                status: Status::Unauthorized,
+                ..
+            })
+        )
+    };
+    let start = std::time::Instant::now();
+    while !refused().await {
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+    // Replaced by now, more than once.
+    ns.asked_again(4).await;
+    assert_eq!(c.zones(), ["a", "b"]);
+    assert!(refused().await);
+    let copy = direct(other.addr()).await.get::<i32>("other").await;
+    assert_eq!(copy.unwrap(), None);
+    // And it is let back in once it takes the token.
+    let addr = home.stop().await;
+    let _home = in_zone(addr, "keeps-a", "a", "t");
+    let start = std::time::Instant::now();
+    while !matches!(c.set("other", 1).if_absent().await, Ok(true)) {
+        assert!(start.elapsed() < Duration::from_secs(20));
+        tokio::time::sleep(TICK).await;
+    }
+}

@@ -25,7 +25,7 @@ metadata:
   name: {{ $name }}
   labels:
     {{- include "oxicache.labels" $ | nindent 4 }}
-    oxicache/zone: {{ $slug }}
+    oxicache/zone: {{ $slug | quote }}
 spec:
   serviceName: {{ $fullname }}
   replicas: {{ $.Values.replicas }}
@@ -34,15 +34,15 @@ spec:
   selector:
     matchLabels:
       {{- include "oxicache.selector" $ | nindent 6 }}
-      oxicache/zone: {{ $slug }}
+      oxicache/zone: {{ $slug | quote }}
   template:
     metadata:
       labels:
         {{- include "oxicache.selector" $ | nindent 8 }}
-        oxicache/zone: {{ $slug }}
+        oxicache/zone: {{ $slug | quote }}
       annotations:
         {{- if not $.Values.token.existingSecret }}
-        checksum/token: {{ $.Values.token.value | sha256sum }}
+        checksum/token: {{ include "oxicache.token" $ | sha256sum }}
         {{- end }}
         {{- with $.Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
@@ -107,7 +107,7 @@ spec:
                   name: {{ include "oxicache.tokenSecret" $ }}
                   key: {{ $.Values.token.key }}
             - name: OXICACHE_CAPACITY
-              value: {{ $.Values.capacity | quote }}
+              value: {{ include "oxicache.capacity" $ | quote }}
             - name: OXICACHE_TCP_ADDR
               value: "{{ $.Values.listen }}:4433"
             {{- if $.Values.http.enabled }}

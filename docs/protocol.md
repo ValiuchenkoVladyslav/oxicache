@@ -590,7 +590,8 @@ its own fixture. Regenerate it with `UPDATE_RING_FIXTURE=1 cargo test -p oxicach
 Every zone holds a full copy of the keyspace, spread over the servers of that zone. This too is
 between clients: servers do not know of each other. The **own** zone of a client is the one it was
 told it is in, or else the fastest. The **home** zone is the same for every client: the one whose name
-sorts first (by bytes) of all that have a server, whether or not it is up.
+sorts first (by bytes) of all that have a server, whether or not it is up. A server that is down, or
+refuses the token, is still of the zone it last said. One that is no longer listed is of none.
 
 | op | where it goes |
 |---|---|
@@ -610,9 +611,17 @@ What makes this answer one client as a single server would:
 - **Deleted copies.** After a change at home, a `GET` elsewhere misses and falls back to the home zone.
   The copies are deleted as well when the answer was lost and the change may have been made.
 - **Misses that are not.** `EXPIRE` and `PERSIST` that find no key in the own zone take the answer of
-  the zone a `GET` would fall back to.
+  the zone a `GET` would fall back to. In a batch they wait for that zone in any case.
+- **Leased values.** The plain writes after a `LEASESET` go out later than it did, so they are left out
+  if the client has sent another write or delete for the key since. An `EXPIRE` or `PERSIST` that it has
+  sent since is sent again after them. The requests of *another* client may still be overtaken: a lease
+  guards one zone.
+- **Early refresh.** A `GET` that draws an early `NotFound` is a miss like any other, so the other zone
+  draws as well, and the caller is told to refresh only if both do. A `LEASEGET` draws once.
 - **Batches.** Items for one key keep their order. A batch in which an item depends on what comes of an
-  earlier one, such as a `GET` after an `INCR`, takes more than one round trip.
+  earlier one, such as a `GET` after an `INCR`, takes more than one round trip. What the caller asks
+  before such a batch is done may take effect in the middle of it. The Rust client sends nothing more of a
+  batch that is dropped; TypeScript cannot tell that a caller stopped waiting.
 
 The zone that gave a lease goes with the token: the shipped clients show it as one number, the server's
 token plus the ring hash of the zone's name shifted left by 64 bits.

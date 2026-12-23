@@ -41,6 +41,13 @@ _oxicache._tcp.cache-oxicache.prod.svc.cluster.local
 - **More zones.** A new zone starts empty and is filled by writes, and by leases on its misses. The home
   zone is the one that sorts first: adding one before it moves counters, locks and rate limits to it, and
   those start anew.
+- **A zone without pods.** One that has none left with an address (scaled to 0, or all of its nodes gone)
+  leaves DNS, and clients that follow DNS take it for removed after three lookups. If it was the home zone,
+  the next one is home until it is back. Pods that are down but still there keep it.
 - **Upgrades** restart one server in each zone at a time, but do all zones at once, so some keys are missed in
   every zone. `snapshot.enabled` keeps what the servers held.
+- **Snapshots later.** Kubernetes does not let `helm upgrade` change a StatefulSet's volumes. To change
+  `snapshot.enabled`, `size` or `storageClass` on a release, first delete its StatefulSets, and with them
+  the pods and what they hold in memory: `kubectl delete statefulset -l app.kubernetes.io/instance=cache`.
+  The upgrade makes them anew. A volume that is there already stays as it is.
 - **A new certificate** in the Secret is used after `kubectl rollout restart`.

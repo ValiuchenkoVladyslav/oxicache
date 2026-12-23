@@ -25,8 +25,8 @@ use tokio::time::Instant;
 use crate::cmd::{Bucket, Incr, TakeTokens};
 use crate::dns::{Answer, Dns, Members};
 use crate::ring::Ring;
-use crate::route::Via;
-use crate::{Addr, Body, Client, Error, Expiry, Get, Reply, Result, Set, Tcp, lz4, ttl_ms};
+use crate::route::{Filling, Via};
+use crate::{Addr, Body, Client, Error, Expiry, Get, Reply, Result, Set, Tcp, Who, lz4, ttl_ms};
 
 /// What a cluster does with a server it cannot reach, as memcached
 /// clients that eject hosts do: after `failures` connection failures in a
@@ -246,12 +246,12 @@ pub(crate) fn unreachable(e: &Error) -> bool {
 /// host and port.
 type Open = dyn Fn(&str, u16) -> Tcp + Send + Sync;
 
-/// The server at `addr`, not connected yet.
-fn node(open: &Open, addr: &Addr, news: &Arc<Notify>) -> Arc<Node> {
+/// The server at `addr`, not connected yet, and who it was if that is known.
+fn node(open: &Open, addr: &Addr, news: &Arc<Notify>, who: Option<Who>) -> Arc<Node> {
     let (host, port) = addr.host_port();
     Arc::new(Node {
         addr: addr.clone(),
-        client: Client::new(addr.clone(), open(&host, port), news.clone()),
+        client: Client::new(addr.clone(), open(&host, port), news.clone(), who),
         counted: AtomicU64::new(0),
         health: AtomicU64::new(HEALTHY),
         behind: AtomicUsize::new(0),
@@ -359,6 +359,7 @@ pub(crate) struct Inner {
     news: Arc<Notify>,
     /// How many requests are under way that no caller waits for.
     pub(crate) behind: watch::Sender<usize>,
+    pub(crate) filling: Filling,
 }
 
 impl Inner {
@@ -451,8 +452,18 @@ impl Inner {
     }
 
     /// Give every server that says who it is its place, by what they say now.
-    pub(crate) async fn settle(&self) {
-        self.replace(Vec::new(), &BTreeSet::new()).await;
+    ///
+    /// In a task of its own: a caller may stop being polled halfway, and must
+    /// not keep the others from it.
+    pub(crate) async fn settle(self: &Arc<Self>) {
+        let inner = self.clone();
+        let settling = async move { inner.replace(Vec::new(), &BTreeSet::new()).await };
+        // Cancelled only with the runtime, and then nobody is left to serve.
+        if let Err(e) = tokio::spawn(settling).await
+            && let Ok(panic) = e.try_into_panic()
+        {
+            std::panic::resume_unwind(panic);
+        }
     }
 
     /// Add the servers `joined` and take those at the addresses in `left` out;
@@ -633,7 +644,9 @@ const JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long a cluster of which no server answers takes to say so, unless they
 /// all fail before.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
-/// The longest wait [`keep`] is given: none a clock could not add.
+/// The shortest wait [`keep`] is given, for a policy that has none.
+const RETRY_MIN: Duration = Duration::from_millis(100);
+/// The longest: none a clock could not add.
 const RETRY_MAX: Duration = Duration::from_secs(365 * 24 * 3600);
 
 /// Look `dns` up again `refresh` after the last scheduled lookup, and
@@ -687,6 +700,7 @@ async fn watch(
                 continue;
             }
         };
+        let mut was = BTreeMap::new();
         // A refused token, say, kills a client for good, but the server may
         // be another by now: it leaves and joins anew.
         {
@@ -694,6 +708,11 @@ async fn watch(
             for node in &inner.view().nodes {
                 if node.client.is_dead() && change.left.insert(node.addr.clone()) {
                     change.joined.push(node.addr.clone());
+                    // Until it says otherwise it is who it was: its zone is
+                    // still there, and may be the home zone.
+                    if let Some(who) = node.client.who() {
+                        was.insert(node.addr.clone(), who);
+                    }
                 }
             }
         }
@@ -702,7 +721,7 @@ async fn watch(
         }
         let mut pings = JoinSet::new();
         for addr in &change.joined {
-            let node = node(&*open, addr, &news);
+            let node = node(&*open, addr, &news, was.remove(addr));
             pings.spawn(async move {
                 let up = there(&node).await;
                 #[cfg(feature = "tracing")]
@@ -760,7 +779,17 @@ async fn watch(
 /// [`incr`](Self::incr), [`decr`](Self::decr) and
 /// [`take_tokens`](Self::take_tokens). They fail while all of that zone is
 /// down. A client that starts then has not heard of the zone, and takes the
-/// next one for it until the first of its servers answers.
+/// next one for it until the first of its servers answers. So does one that
+/// follows DNS once that has not named any server of the zone for
+/// [`Dns::remove_after`] lookups: the zone is gone, not down.
+///
+/// A lease is one zone's, and so is what it promises. The value is stored in
+/// the others after that zone took it, and may get there after a delete another
+/// client made in between.
+///
+/// Each zone draws for itself whether a read refreshes a value early
+/// ([`Set::early`]), and a read is only told to if both it asks do. That comes
+/// later than with one zone, and more rarely; a [lease](Get::lease) asks one.
 ///
 /// Zones can drift apart: one that was unreachable has missed writes and
 /// deletes, and clients that write one key at the same moment may leave each
@@ -769,8 +798,8 @@ async fn watch(
 ///
 /// # Failures
 ///
-/// The [`Failover`] policy drops a server that cannot be reached (but not
-/// one that accepts and stays silent) and its keys move on to the other
+/// The [`Failover`] policy drops a server that cannot be reached or falls
+/// silent ([`Tcp::silence`]), and its keys move on to the other
 /// servers of its zone, where they start cold.
 ///
 /// A server that gives no name and zone, being older than this client, is
@@ -872,7 +901,7 @@ impl Builder {
         tokio::spawn(keep(
             Arc::downgrade(inner),
             inner.news.clone(),
-            retry.min(RETRY_MAX),
+            retry.clamp(RETRY_MIN, RETRY_MAX),
         ));
         if let Some((dns, answer)) = dns {
             tokio::spawn(watch(
@@ -891,7 +920,9 @@ impl Settings {
     /// The cluster of `servers`, at least one, with nothing connected yet.
     fn unopened(&self, servers: &[Addr]) -> Cluster {
         let news = Arc::default();
-        let nodes = servers.iter().map(|addr| node(&*self.open, addr, &news));
+        let nodes = servers
+            .iter()
+            .map(|addr| node(&*self.open, addr, &news, None));
         let from_env = || std::env::var("OXICACHE_ZONE").ok();
         let zone = self.zone.clone().or_else(from_env);
         let inner = Arc::new(Inner {
@@ -904,6 +935,7 @@ impl Settings {
             wake: Arc::default(),
             news,
             behind: watch::Sender::new(0),
+            filling: Filling::default(),
         });
         Cluster { inner }
     }
@@ -1544,7 +1576,7 @@ mod tests {
 
     fn node() -> Arc<Node> {
         let addr = Addr::parse("127.0.0.1:1").unwrap();
-        super::node(&|_, _| Tcp::new(""), &addr, &Arc::default())
+        super::node(&|_, _| Tcp::new(""), &addr, &Arc::default(), None)
     }
 
     /// A request refused before it is sent asked the server nothing, so it

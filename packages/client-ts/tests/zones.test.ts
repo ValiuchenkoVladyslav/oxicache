@@ -798,6 +798,89 @@ describe("what callers do not wait for", () => {
     c.close();
   });
 
+  test("is given up with the server it waits for", async () => {
+    const { o, c } = await two();
+    let asked = 0;
+    // As one that fell silent.
+    o.request = async () => {
+      asked++;
+      await Bun.sleep(50);
+      throw new Error("silent");
+    };
+    for (let i = 0; i < 20; i++) {
+      // biome-ignore lint/performance/noAwaitInLoops: one after another
+      await c.set("k", i);
+    }
+    await c.flush();
+    expect(asked).toBe(1);
+    c.close();
+  });
+
+  test("a lease set does not overtake what came after it", async () => {
+    const { h, o, c } = await two();
+    const gate = holding(h, (x) => x === Op.LeaseSet);
+    const after = async (key: string, next: () => Promise<unknown>) => {
+      const set = c.set(key, 1, { lease: 1n });
+      await until(() => gate.held() === 1);
+      await next();
+      gate.letGo();
+      expect(await set).toBe(true);
+      await c.flush();
+      return o.store.get(key);
+    };
+    const stored = encodeValue(1);
+    expect(await after("alone", async () => undefined)).toEqual(stored);
+    expect(await after("read", () => c.get("read"))).toEqual(stored);
+    expect(await after("del", () => c.del("del"))).toBeUndefined();
+    const batch = () => c.batch([op.del("batch")]);
+    expect(await after("batch", batch)).toBeUndefined();
+    const second = encodeValue(2);
+    expect(await after("set", () => c.set("set", 2))).toEqual(second);
+    c.close();
+  });
+
+  test("a lease set is copied if nothing replaced its value", async () => {
+    const { h, o, c } = await two();
+    const real = h.request.bind(h);
+    let sets = 0;
+    h.request = async (frame, to) => {
+      if (frame[0] !== Op.LeaseSet) return real(frame, to);
+      const isFirst = sets++ % 2 === 0;
+      const reply = isFirst
+        ? real(frame, to)
+        : { status: Status.NotFound, body: new Uint8Array(0) };
+      await Bun.sleep(20);
+      return reply;
+    };
+    const stored = encodeValue(1);
+    // Another one that is refused takes nothing from it.
+    const twice = [1, 2].map((n) => c.set("twice", n, { lease: 1n }));
+    expect(await Promise.all(twice)).toEqual([true, false]);
+    // Nor does an add that finds it there.
+    const add = c.set("add", 1, { lease: 1n });
+    expect(await c.add("add", 2)).toBe(false);
+    expect(await add).toBe(true);
+    sets = 0;
+    // What changes only its time goes after it.
+    o.store.set("touch", encodeValue(0));
+    const touched = c.set("touch", 1, { lease: 1n });
+    expect(await c.expire("touch", 5000)).toBe(true);
+    await touched;
+    await c.flush();
+    for (const { store } of [h, o])
+      for (const key of ["twice", "add", "touch"])
+        expect(store.get(key)).toEqual(stored);
+    expect(o.ttls.get("touch")).toBe(5000);
+    // What a change at home leaves is not written over.
+    sets = 0;
+    const gone = c.set("gone", 1, { lease: 1n });
+    await c.getdel("gone");
+    await gone;
+    await c.flush();
+    expect([h.store.has("gone"), o.store.has("gone")]).toEqual([false, false]);
+    c.close();
+  });
+
   test("a delete fails if a zone that is up does not confirm it", async () => {
     const { h, o, c } = await two();
     await c.batch([op.set("k", 1), op.set("j", 1)]);

@@ -1142,6 +1142,29 @@ async fn incr_and_decr_go_to_the_key_owner() {
     }
 }
 
+/// A call may be polled once and then left alone, as by a `select!` that goes
+/// on to something else, without holding up those made after it.
+#[tokio::test]
+async fn a_call_left_unpolled_holds_up_no_other() {
+    use std::future::IntoFuture;
+    let s = serve();
+    let c = Cluster::connect([s.addr()], "t").await.unwrap();
+    let addr = s.stop().await;
+    // For the client to have seen it go.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let _s = Served::bind(addr);
+    let mut left = std::pin::pin!(c.set("k", 1).into_future());
+    tokio::select! {
+        biased;
+        _ = &mut left => panic!("it takes a reconnect"),
+        () = std::future::ready(()) => {}
+    }
+    let next = tokio::time::timeout(Duration::from_secs(10), c.get::<i32>("k"));
+    // And it was sent, before the one after it.
+    assert_eq!(next.await.expect("held up").unwrap(), Some(1));
+    left.await.unwrap();
+}
+
 /// A server may be at a Unix socket's path, next to others over TCP; it is
 /// connected to again like them, and never without the TLS asked for.
 #[tokio::test]

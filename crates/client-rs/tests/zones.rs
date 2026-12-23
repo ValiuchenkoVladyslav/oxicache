@@ -5,6 +5,7 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
 use std::time::Duration;
@@ -235,6 +236,38 @@ async fn a_change_whose_answer_is_lost_leaves_no_stale_copy() {
         // It is let back in.
         c.ping().await.unwrap();
     }
+}
+
+/// And one in a batch of which another request failed first.
+#[tokio::test]
+async fn each_lost_change_of_a_batch_leaves_no_stale_copy() {
+    let home = hangs_up_on(Op::Incr, "home", "a").await;
+    let (gone, other) = (serve_as("gone", "a"), serve("b"));
+    let failover = Failover {
+        failures: NonZeroU32::new(5).unwrap(),
+        retry: HOUR,
+    };
+    let c = Cluster::builder([home, gone.addr(), other.addr()], |_, _| Tcp::new("t"))
+        .zone("b")
+        .failover(failover)
+        .connect()
+        .await
+        .unwrap();
+    let on = |name| {
+        let mut keys = (0..).map(|i| format!("k{i}"));
+        keys.find(|k| c.node_in("a", k).unwrap() == name).unwrap()
+    };
+    let (lost, unsent) = (on("home"), on("gone"));
+    put(other.addr(), &lost, 1).await;
+    // Refuses the connection long before the other one hangs up.
+    gone.stop().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut batch = Batch::new();
+    batch.incr(&unsent, 1);
+    batch.incr(&lost, 1);
+    c.batch(batch).await.unwrap_err();
+    c.flush().await;
+    assert_eq!(held(&[other.addr()], &lost).await, [None]);
 }
 
 #[tokio::test]
@@ -618,6 +651,7 @@ async fn hangs_up_on(op: Op, name: &'static str, zone: &'static str) -> SocketAd
                         Some(Op::Ping) => wire::encode_header(0, 0).to_vec(),
                         asked => {
                             assert!(asked == Some(op) || asked == Some(Op::Batch));
+                            tokio::time::sleep(Duration::from_millis(100)).await;
                             return;
                         }
                     };
@@ -664,4 +698,214 @@ async fn a_server_that_does_not_say_who_it_is_is_refused() {
     let new = serve("a");
     let c = Cluster::connect([old, new.addr(), bad], "t").await.unwrap();
     assert_eq!(c.live(), [&*new.name]);
+}
+
+/// A way to `to` on which every answer takes `delay`.
+async fn slow(to: SocketAddr, delay: Duration) -> SocketAddr {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (socket, _) = listener.accept().await.unwrap();
+            let server = tokio::net::TcpStream::connect(to).await.unwrap();
+            let (mut from_client, mut to_client) = socket.into_split();
+            let (mut from_server, mut to_server) = server.into_split();
+            tokio::spawn(async move { tokio::io::copy(&mut from_client, &mut to_server).await });
+            tokio::spawn(async move {
+                let mut buf = [0; 4096];
+                while let Ok(n @ 1..) = from_server.read(&mut buf).await {
+                    tokio::time::sleep(delay).await;
+                    if to_client.write_all(&buf[..n]).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// The other zones get the value of a lease set once it was taken, which is
+/// not to undo what the same client asked for in between.
+#[tokio::test]
+async fn a_lease_set_does_not_overtake_what_came_after_it() {
+    let (_servers, addrs) = each(&["a", "b"]);
+    let via = slow(addrs[0], Duration::from_millis(100)).await;
+    let c = client(&[via, addrs[1]], "a", HOUR).await;
+    let set = async |key: &str, token, given_up: bool| {
+        // Sent, and not answered yet.
+        let limit = Duration::from_millis(if given_up { 10 } else { 10_000 });
+        let set = c.set(key, 1i64).lease(token).into_future();
+        tokio::time::timeout(limit, set)
+            .await
+            .ok()
+            .map(Result::unwrap)
+    };
+    let sent = || tokio::time::sleep(Duration::from_millis(20));
+
+    assert_eq!(
+        set("alone", win(&c, "alone").await, false).await,
+        Some(true)
+    );
+    c.flush().await;
+    assert_eq!(held(&addrs, "alone").await, [Some(1); 2]);
+
+    // One that is refused takes nothing from the one before it.
+    let token = win(&c, "twice").await;
+    let (first, second) = tokio::join!(set("twice", token, false), async {
+        sent().await;
+        c.set("twice", 2i64).lease(token).await.unwrap()
+    });
+    assert_eq!((first, second), (Some(true), false));
+    // Nor does an add that finds the value there.
+    let token = win(&c, "add").await;
+    let (first, second) = tokio::join!(set("add", token, false), async {
+        sent().await;
+        c.set("add", 2i64).if_absent().await.unwrap()
+    });
+    assert_eq!((first, second), (Some(true), false));
+    // What changes only its time goes after it.
+    for in_batch in [false, true] {
+        put(addrs[1], "touch", 0).await;
+        let token = win(&c, "touch").await;
+        let (first, second) = tokio::join!(set("touch", token, false), async {
+            sent().await;
+            let mut batch = Batch::new();
+            let slot = batch.expire("touch", HOUR);
+            match in_batch {
+                true => c.batch(batch).await.unwrap().get(slot).unwrap(),
+                false => c.expire("touch", HOUR).await.unwrap(),
+            }
+        });
+        assert_eq!((first, second), (Some(true), true));
+        c.flush().await;
+        for key in ["twice", "add", "touch"] {
+            assert_eq!(held(&addrs, key).await, [Some(1); 2], "{key}");
+        }
+        for &addr in &addrs {
+            let ttl = direct(addr).await.ttl("touch").await.unwrap();
+            assert!(matches!(ttl, Some(Expiry::In(_))), "{ttl:?}");
+        }
+        c.del("touch").await.unwrap();
+    }
+
+    for given_up in [true, false] {
+        let del_token = win(&c, "del").await;
+        let batch_token = win(&c, "batch").await;
+        let set_token = win(&c, "set").await;
+        let (taken, deleted) = tokio::join!(set("del", del_token, given_up), async {
+            sent().await;
+            c.del("del").await.unwrap()
+        });
+        assert_eq!((taken, deleted), ((!given_up).then_some(true), true));
+        let (_, out) = tokio::join!(set("batch", batch_token, given_up), async {
+            sent().await;
+            let mut batch = Batch::new();
+            batch.del("batch");
+            c.batch(batch).await
+        });
+        out.unwrap();
+        tokio::join!(set("set", set_token, given_up), async {
+            sent().await;
+            c.set("set", 2i64).await.unwrap();
+        });
+        // What the lease set does last is not something to wait for.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        c.flush().await;
+        assert_eq!(held(&addrs, "del").await, [None; 2]);
+        assert_eq!(held(&addrs, "batch").await, [None; 2]);
+        assert_eq!(held(&addrs, "set").await, [Some(2); 2]);
+        c.del("set").await.unwrap();
+    }
+}
+
+/// Nor does one that is made on another thread, where it can come between any
+/// two steps of the delete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn a_delete_and_a_lease_set_at_once_leave_the_zones_alike() {
+    let (_servers, addrs) = each(&["a", "b"]);
+    let via = slow(addrs[0], Duration::from_millis(50)).await;
+    let c = client(&[via, addrs[1]], "a", HOUR).await;
+    let (a, b) = (direct(addrs[0]).await, direct(addrs[1]).await);
+    for i in 1..9u64 {
+        let token = win(&c, "k").await;
+        let other = c.clone();
+        let del = tokio::spawn(async move {
+            // It takes a while to put together.
+            let mut batch = Batch::new();
+            batch.del("k");
+            for j in 0..10_000 {
+                batch.del(format!("other:{j}"));
+            }
+            other.batch(batch).await.map(drop)
+        });
+        tokio::time::sleep(Duration::from_millis(i)).await;
+        c.set("k", 1i64).lease(token).await.unwrap();
+        del.await.unwrap().unwrap();
+        c.flush().await;
+        let left = b.get::<i64>("k").await.unwrap();
+        assert_eq!(left, a.get::<i64>("k").await.unwrap(), "{i}");
+        c.del("k").await.unwrap();
+    }
+}
+
+/// Nothing more of a batch is sent once its caller has gone on, and what was
+/// sent is ahead of what the caller asks then.
+#[tokio::test]
+async fn a_batch_given_up_does_not_undo_a_later_delete() {
+    let (_servers, addrs) = each(&["a", "b"]);
+    let via = slow(addrs[0], Duration::from_millis(100)).await;
+    let c = client(&[via, addrs[1]], "a", HOUR).await;
+    for wait in [0, 50] {
+        for read_first in [true, false] {
+            let mut batch = Batch::new();
+            if read_first {
+                batch.get::<i64>("k");
+            }
+            batch.set("k", 1i64).unwrap();
+            let limit = Duration::from_millis(wait);
+            let given_up = tokio::time::timeout(limit, c.batch(batch)).await;
+            given_up.unwrap_err();
+            c.del("k").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            c.flush().await;
+            assert_eq!(held(&addrs, "k").await, [None; 2]);
+        }
+    }
+}
+
+/// A call whose server turned out to be another finds out who has the key now,
+/// which others need too: they do not wait for this caller to go on.
+#[tokio::test]
+async fn a_moved_call_left_unpolled_holds_up_no_other() {
+    let one = serve_as("left-one", "a");
+    let two = serve_as("left-two", "a");
+    // It takes a while to say whether it is there.
+    let far = slow(two.addr(), Duration::from_millis(300)).await;
+    let c = client(&[one.addr(), far], "a", Duration::from_millis(200)).await;
+    let mut keys = (0..).map(|i| format!("k{i}"));
+    let key = keys.find(|k| c.node_for(k) == "left-one").unwrap();
+    let at = |addr, name| Served::bind_as(addr, name, "a", Options::new(b"t".to_vec()));
+    // Another server at that address, under a name that is taken.
+    let addr = one.stop().await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let twin = at(addr, "left-two");
+    let mut left = Box::pin(c.get::<i64>(&key).into_future());
+    tokio::select! {
+        r = &mut left => panic!("{r:?}"),
+        () = tokio::time::sleep(Duration::from_millis(100)) => {}
+    }
+    let addr = twin.stop().await;
+    let _one = at(addr, "left-one");
+    let start = std::time::Instant::now();
+    loop {
+        let next = tokio::time::timeout(Duration::from_secs(5), c.get::<i64>(&key)).await;
+        if next.expect("held up").is_ok() {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(15), "never recovered");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    drop(left);
 }
