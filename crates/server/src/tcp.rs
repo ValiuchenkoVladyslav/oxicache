@@ -1793,19 +1793,47 @@ fn taken(e: Option<EntryRef<'_>>, out: &mut FrameWriter) {
     }
 }
 
-/// Collect into `keys` the run of `op` items that `first` starts.
-#[inline]
-fn run<'a>(
-    keys: &mut Vec<&'a [u8]>,
-    op: u8,
-    first: &'a [u8],
-    items: &mut std::iter::Peekable<wire::Frames<'a>>,
-) {
-    keys.clear();
-    keys.reserve(items.len() + 1);
-    keys.push(first);
-    while let Some((_, k)) = items.next_if(|(o, _)| *o == op) {
-        keys.push(k);
+/// Room for the keys of a run in a batch: most runs are short, and are kept
+/// on the stack.
+struct Keys<'a> {
+    few: [&'a [u8]; WRITE_RUN],
+    many: Vec<&'a [u8]>,
+}
+
+impl<'a> Keys<'a> {
+    const fn new() -> Self {
+        Self {
+            few: [&[]; WRITE_RUN],
+            many: Vec::new(),
+        }
+    }
+
+    /// Those of the run of `op` items that `first` starts, taken off
+    /// `items`.
+    #[inline]
+    fn run(
+        &mut self,
+        op: u8,
+        first: &'a [u8],
+        items: &mut std::iter::Peekable<wire::Frames<'a>>,
+    ) -> &[&'a [u8]] {
+        self.few[0] = first;
+        let mut n = 1;
+        while let Some((_, k)) = items.next_if(|(o, _)| *o == op) {
+            if n == WRITE_RUN {
+                self.many.clear();
+                self.many.reserve(WRITE_RUN + 1 + items.len());
+                self.many.extend(self.few);
+                self.many.push(k);
+                self.many.extend(
+                    std::iter::from_fn(|| items.next_if(|(o, _)| *o == op)).map(|(_, k)| k),
+                );
+                return &self.many;
+            }
+            self.few[n] = k;
+            n += 1;
+        }
+        &self.few[..n]
     }
 }
 
@@ -1888,14 +1916,14 @@ fn batch_other<'a>(
     op: u8,
     first: &'a [u8],
     items: &mut std::iter::Peekable<wire::Frames<'a>>,
-    keys: &mut Vec<&'a [u8]>,
+    keys: &mut Keys<'a>,
     cache: &Cache,
     metrics: &Metrics,
     out: &mut FrameWriter,
     mark: Mark,
 ) {
     if op == Op::GetDel as u8 {
-        run(keys, op, first, items);
+        let keys = keys.run(op, first, items);
         return getdel_batched(keys, items.len(), cache, out, mark);
     }
     let mut some: [(u8, &[u8]); LOOKAHEAD] = [(op, first); LOOKAHEAD];
@@ -1909,17 +1937,17 @@ fn batch_other<'a>(
     // One pin for all: those the ops take themselves nest in it.
     let guard = epoch::pin();
     if n > 1 {
-        keys.clear();
-        let (mut reads, mut rewrites) = (0, 0);
+        let (mut m, mut reads, mut rewrites) = (0, 0, 0);
         for &(op, body) in &some[..n] {
             // The first may be an op that no batch takes, without a key.
             if let Some(k) = frame_key(op, body) {
-                reads |= u32::from(has(READ_OPS, op)) << keys.len();
-                rewrites |= u32::from(has(REWRITE_OPS, op)) << keys.len();
-                keys.push(k);
+                reads |= u32::from(has(READ_OPS, op)) << m;
+                rewrites |= u32::from(has(REWRITE_OPS, op)) << m;
+                keys.few[m] = k;
+                m += 1;
             }
         }
-        cache.prefetch(keys, reads, rewrites, &guard);
+        cache.prefetch(&keys.few[..m], reads, rewrites, &guard);
     }
     for (i, &(op, body)) in some[..n].iter().enumerate() {
         let room = room(out, mark, items.len() + n - i - 1);
@@ -1952,13 +1980,13 @@ fn batch(body: &[u8], cache: &Cache, metrics: &Metrics, out: &mut FrameWriter) {
     // Scratch for the runs below. Collecting a run first gives the cache call
     // an exact length; an unknown-length iterator makes the cache's own
     // scratch grow from a size hint of 1.
-    let mut keys: Vec<&[u8]> = Vec::new();
+    let mut keys = Keys::new();
     let mut entries: Vec<(&[u8], &[u8], Ttl)> = Vec::new();
     let mut items = items.peekable();
     while let Some((op, b)) = items.next() {
         match Op::from_u8(op) {
             Some(Op::Get) => {
-                run(&mut keys, op, b, &mut items);
+                let keys = keys.run(op, b, &mut items);
                 let later = items.len();
                 let at = out.point();
                 cache.get_many(keys.iter().copied(), |found| {
@@ -1970,7 +1998,12 @@ fn batch(body: &[u8], cache: &Cache, metrics: &Metrics, out: &mut FrameWriter) {
                             e.prefetch_rest();
                         }
                         match e {
-                            Some(e) => value(e, e.value(), out),
+                            Some(e) => match e.value() {
+                                Value::Bytes(v) if v.len() < COPY_VALUE_BELOW => {
+                                    out.frame_slice(Status::Ok as u8, v)
+                                }
+                                v => value(e, v, out),
+                            },
                             None => out.header(Status::NotFound as u8, 0),
                         }
                     }
@@ -2028,7 +2061,7 @@ fn batch(body: &[u8], cache: &Cache, metrics: &Metrics, out: &mut FrameWriter) {
                 }
             }
             Some(Op::Del) => {
-                run(&mut keys, op, b, &mut items);
+                let keys = keys.run(op, b, &mut items);
                 cache.del_many(keys.iter().copied(), |found| found_or_not(found, out));
             }
             _ => batch_other(op, b, &mut items, &mut keys, cache, metrics, out, mark),
