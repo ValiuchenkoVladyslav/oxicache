@@ -452,8 +452,18 @@ impl Inner {
     }
 
     /// Give every server that says who it is its place, by what they say now.
-    pub(crate) async fn settle(&self) {
-        self.replace(Vec::new(), &BTreeSet::new()).await;
+    ///
+    /// In a task of its own: a caller may stop being polled halfway, and must
+    /// not keep the others from it.
+    pub(crate) async fn settle(self: &Arc<Self>) {
+        let inner = self.clone();
+        let settling = async move { inner.replace(Vec::new(), &BTreeSet::new()).await };
+        // Cancelled only with the runtime, and then nobody is left to serve.
+        if let Err(e) = tokio::spawn(settling).await
+            && let Ok(panic) = e.try_into_panic()
+        {
+            std::panic::resume_unwind(panic);
+        }
     }
 
     /// Add the servers `joined` and take those at the addresses in `left` out;
@@ -634,7 +644,9 @@ const JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long a cluster of which no server answers takes to say so, unless they
 /// all fail before.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
-/// The longest wait [`keep`] is given: none a clock could not add.
+/// The shortest wait [`keep`] is given, for a policy that has none.
+const RETRY_MIN: Duration = Duration::from_millis(100);
+/// The longest: none a clock could not add.
 const RETRY_MAX: Duration = Duration::from_secs(365 * 24 * 3600);
 
 /// Look `dns` up again `refresh` after the last scheduled lookup, and
@@ -889,7 +901,7 @@ impl Builder {
         tokio::spawn(keep(
             Arc::downgrade(inner),
             inner.news.clone(),
-            retry.min(RETRY_MAX),
+            retry.clamp(RETRY_MIN, RETRY_MAX),
         ));
         if let Some((dns, answer)) = dns {
             tokio::spawn(watch(

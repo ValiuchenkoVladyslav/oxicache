@@ -1854,7 +1854,10 @@ async fn write_loop<W: AsyncWrite + Unpin>(
     let _gone = gone;
     write_requests(w, &mut rx, pending, keepalive, stop, lost).await;
     rx.close();
-    while let Ok((_, body, reply)) = rx.try_recv() {
+    // Not `try_recv`, which finds nothing while a request is being put there:
+    // left behind, it would be neither sent nor dropped, as its caller keeps the
+    // channel.
+    while let Some((_, body, reply)) = rx.recv().await {
         let _ = reply.send(Answered::Unsent(body));
     }
 }
@@ -2066,7 +2069,7 @@ async fn read_loop<R: AsyncRead + Unpin>(
     if let Some((reply, _)) = oldest {
         let _ = reply.send(Answered::Reply(Err(Error::Closed)));
     }
-    while let Ok((reply, _)) = pending.try_recv() {
+    while let Some((reply, _)) = pending.recv().await {
         let _ = reply.send(Answered::Reply(Err(Error::Closed)));
     }
 }
@@ -2116,6 +2119,45 @@ mod tests {
         // And a request sent after it stopped comes back from the channel.
         let (reply, _rx) = oneshot::channel();
         assert!(tx.send((Op::Set, Body::copy(b"late"), reply)).is_err());
+    }
+
+    /// And so does one that is being queued at that very moment. Its caller
+    /// keeps the channel, so one left in there would never be answered.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_request_queued_as_the_writer_stops_is_answered() {
+        for _ in 0..3000 {
+            let (tx, rx) = mpsc::unbounded_channel::<Request>();
+            let (pending, _) = mpsc::unbounded_channel::<Written>();
+            let (_stop_tx, stop) = oneshot::channel();
+            let (gone, _gone_rx) = oneshot::channel();
+            let callers: Vec<_> = (0..6)
+                .map(|_| {
+                    let tx = tx.clone();
+                    std::thread::spawn(move || {
+                        let mut replies = Vec::new();
+                        loop {
+                            let (reply, rx) = oneshot::channel();
+                            if tx.send((Op::Ping, Body::copy(b""), reply)).is_err() {
+                                return replies;
+                            }
+                            replies.push(rx);
+                        }
+                    })
+                })
+                .collect();
+            let lost = Loss {
+                why: Arc::new(OnceLock::new()),
+                setbacks: Arc::new(AtomicU64::new(0)),
+            };
+            let minute = Duration::from_secs(60);
+            write_loop(tokio::io::sink(), rx, pending, minute, stop, gone, lost).await;
+            for caller in callers {
+                for mut reply in caller.join().unwrap() {
+                    let answer = reply.try_recv();
+                    assert!(matches!(answer, Ok(Answered::Unsent(_))), "forgotten");
+                }
+            }
+        }
     }
 
     /// A sink that refuses every write, as a socket the network dropped.

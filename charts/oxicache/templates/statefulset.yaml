@@ -25,7 +25,7 @@ metadata:
   name: {{ $name }}
   labels:
     {{- include "oxicache.labels" $ | nindent 4 }}
-    oxicache/zone: {{ $slug }}
+    oxicache/zone: {{ $slug | quote }}
 spec:
   serviceName: {{ $fullname }}
   replicas: {{ $.Values.replicas }}
@@ -34,12 +34,12 @@ spec:
   selector:
     matchLabels:
       {{- include "oxicache.selector" $ | nindent 6 }}
-      oxicache/zone: {{ $slug }}
+      oxicache/zone: {{ $slug | quote }}
   template:
     metadata:
       labels:
         {{- include "oxicache.selector" $ | nindent 8 }}
-        oxicache/zone: {{ $slug }}
+        oxicache/zone: {{ $slug | quote }}
       annotations:
         {{- if not $.Values.token.existingSecret }}
         checksum/token: {{ include "oxicache.token" $ | sha256sum }}

@@ -98,6 +98,8 @@ jobs:
           printf 'capacity: 4294967296\ntoken: {value: "123456"}\n' |
             helm template cache charts/oxicache -f - | grep -F 'value: "4294967296"'
           helm template cache charts/oxicache --set token.value=123456 | grep -F 'token: "123456"'
+          test "$(helm template cache charts/oxicache --set token.value=ci --set 'zones={1}' |
+            grep -cF 'oxicache/zone: "1"')" = 3
 
   image:
     runs-on: ubuntu-latest

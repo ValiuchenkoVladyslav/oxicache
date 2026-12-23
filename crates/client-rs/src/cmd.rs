@@ -69,8 +69,7 @@
 //!
 //! TODO: once `impl_trait_in_assoc_type` is stable, make [`Pending`]
 //! `impl Future<Output = Result<T>> + Send + 'a` and drop the `Box::pin`s
-//! in `Cluster::send`; the boxes around `recover` in
-//! `Client::call` stay, since they keep the hot path's future small.
+//! in `Cluster::send`.
 
 use std::future::{Future, IntoFuture};
 use std::marker::PhantomData;

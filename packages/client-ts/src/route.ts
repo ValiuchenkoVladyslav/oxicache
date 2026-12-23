@@ -148,6 +148,18 @@ function isMiss(reply: Reply | undefined): boolean {
   return reply === undefined || reply.status === Status.NotFound;
 }
 
+/** A LEASESET under way. */
+interface Fill {
+  /** Whether the lease is of the home zone. */
+  readonly atHome: boolean;
+  /**
+   * What was asked for the key since: the EXPIRE or PERSIST that the other
+   * zones are to have after the value, or something that the value is not to be
+   * written over.
+   */
+  since: Uint8Array | "overtaken" | null;
+}
+
 /** One item of a batch. */
 interface Item {
   /** Its place among those sent together. */
@@ -261,11 +273,11 @@ export class ClusterTransport {
    */
   private readonly last = new Map<string, Promise<unknown>>();
   /**
-   * The lease sets under way, whose value is still to be written to the other
-   * zones, by key. What this client asks for the key meanwhile takes that away,
-   * since the value would overtake it there.
+   * The lease sets under way, by key and in order: their value is still to be
+   * written to the other zones, behind whatever this client asks for the key
+   * meanwhile, which it must not undo there.
    */
-  private readonly filling = new Map<string, symbol>();
+  private readonly filling = new Map<string, Fill[]>();
 
   constructor(private readonly servers: Servers) {}
 
@@ -356,7 +368,7 @@ export class ClusterTransport {
     // more: every `await` on the way is felt.
     if (this.servers.view.zones.length === 1 && op !== Op.LeaseGet)
       return this.send(own, key, frame, now);
-    this.overtake(op, key);
+    this.asked(op, key, frame);
     switch (kindOf(op)) {
       case "read":
         return this.read(own, op, key, frame);
@@ -474,6 +486,7 @@ export class ClusterTransport {
     const seat = this.servers.seat(home, key, now);
     const wasUp = isZoneUp(home, now);
     const tellOthers = () => {
+      this.changed(key);
       const others = this.others(home);
       if (others.length === 0) return;
       const del = encodeDelFrame(key);
@@ -505,28 +518,59 @@ export class ClusterTransport {
     if (from === undefined) return { status: Status.NotFound, body: EMPTY };
     if (this.servers.view.zones.length === 1)
       return this.send(from, key, frame);
-    const fill = Symbol();
+    const fill: Fill = {
+      atHome: from.name === this.servers.home?.name,
+      since: null,
+    };
     const name = tag("", key);
-    this.filling.set(name, fill);
-    let isLast: boolean;
+    const fills = this.filling.get(name) ?? [];
+    this.filling.set(name, fills);
+    fills.push(fill);
+    let isTaken = false;
+    let isLast = false;
     let reply: Reply;
     try {
       reply = await this.send(from, key, frame);
+      isTaken = reply.status === Status.Ok;
     } finally {
-      isLast = this.filling.get(name) === fill;
-      if (isLast) this.filling.delete(name);
+      const at = fills.indexOf(fill);
+      isLast = at >= 0 && fill.since !== "overtaken";
+      // One that was taken goes before all that were made earlier.
+      if (at >= 0) fills.splice(isTaken ? 0 : at, isTaken ? at + 1 : 1);
+      if (fills.length === 0 && this.filling.get(name) === fills)
+        this.filling.delete(name);
     }
-    if (reply.status === Status.Ok && isLast) {
+    if (isTaken && isLast) {
       const plain = plainSetFrame(frame);
-      for (const zone of this.others(from)) this.sendBehind(zone, key, plain);
+      for (const zone of this.others(from)) {
+        this.sendBehind(zone, key, plain);
+        if (fill.since instanceof Uint8Array)
+          this.sendBehind(zone, key, fill.since);
+      }
     }
     return reply;
   }
 
-  /** Before `op` is sent for `key`; see {@link filling}. */
-  private overtake(op: number, key: Uint8Array): void {
-    if (this.filling.size > 0 && kindOf(op) !== "read")
-      this.filling.delete(tag("", key));
+  /** `op` is being sent for `key`; see {@link filling}. */
+  private asked(op: number, key: Uint8Array, frame: Uint8Array): void {
+    if (this.filling.size === 0) return;
+    const kind = kindOf(op);
+    if (kind === "read") return;
+    for (const fill of this.filling.get(tag("", key)) ?? []) {
+      // In the zone of the lease it comes after the LEASESET, and whether it
+      // changed what that stored is known later.
+      if (fill.since === "overtaken" || (kind === "home" && fill.atHome))
+        continue;
+      const touches = op === Op.Expire || op === Op.Persist;
+      fill.since = touches ? frame : "overtaken";
+    }
+  }
+
+  /** `key` was changed in the home zone. */
+  private changed(key: Uint8Array): void {
+    if (this.filling.size === 0) return;
+    for (const fill of this.filling.get(tag("", key)) ?? [])
+      fill.since = "overtaken";
   }
 
   /** Have a request answered by the server of `zone` that has `key`, up or
@@ -673,7 +717,8 @@ export class ClusterTransport {
     const several = this.servers.view.zones.length > 1;
     const parcels = new Parcels(this.servers, now);
     for (const item of items) {
-      if (several) this.overtake(item.op, item.key);
+      // An item is what a request is.
+      if (several) this.asked(item.op, item.key, item.raw);
       switch (kindOf(item.op)) {
         case "read":
           parcels.add(own, item, true);
@@ -734,6 +779,7 @@ export class ClusterTransport {
           ) {
             // An item is what a request is.
             const raw = encodeDelFrame(key);
+            this.changed(key);
             for (const zone of elsewhere)
               stale.add(zone, { at, op: Op.Del, key, raw }, false);
           }

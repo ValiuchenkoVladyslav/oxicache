@@ -19,7 +19,7 @@
 //! What a request does not wait for is still queued before the caller goes on,
 //! so one caller's requests reach every zone in the order they were made. The
 //! writes after a `LEASESET` cannot be, and are left out if the caller went on
-//! to change the key.
+//! to change the key ([`Filling`]).
 //!
 //! The TypeScript client's `src/route.ts` does the same.
 
@@ -27,7 +27,8 @@ use std::cell::OnceCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
+use std::task::Poll;
 
 use bytes::{BufMut, Bytes, BytesMut};
 use oxicache_wire::{self as wire, Op, Status};
@@ -80,49 +81,121 @@ fn is_lost(e: &Error) -> bool {
     )
 }
 
-/// The LEASESETs under way, whose value is still to be written to the other
-/// zones: a number of its own for each, by key. What this client asks for the
-/// key meanwhile takes that away, since the value would overtake it there.
+/// The LEASESETs under way, by key: their value is still to be written to the
+/// other zones, behind whatever this client asks for the key meanwhile, which
+/// it must not undo there.
+///
+/// Held for reading while requests are queued to all their zones, and for
+/// writing while a LEASESET or what follows it is: each comes before the other
+/// in every zone, or after it.
 #[derive(Default)]
-pub(crate) struct Filling(Mutex<Fills>);
+pub(crate) struct Filling(RwLock<Fills>);
 
 #[derive(Default)]
 struct Fills {
     last: u64,
-    keys: HashMap<Box<[u8]>, u64>,
+    keys: HashMap<Box<[u8]>, Vec<Fill>>,
 }
 
-impl Filling {
-    fn lock(&self) -> MutexGuard<'_, Fills> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
+struct Fill {
+    /// Later ones have higher numbers.
+    n: u64,
+    /// Whether the lease is of the home zone.
+    at_home: bool,
+    since: Mutex<Since>,
+}
 
-    fn begin(&self, key: &[u8]) -> u64 {
-        let mut fills = self.lock();
-        fills.last += 1;
-        let n = fills.last;
-        fills.keys.insert(key.into(), n);
-        n
-    }
+/// What was asked for a key since its LEASESET.
+#[derive(Default)]
+enum Since {
+    #[default]
+    Nothing,
+    /// This EXPIRE or PERSIST, which the other zones are to have after the
+    /// value.
+    Touched(Op, Body),
+    /// Something that the value is not to be written over.
+    Overtaken,
+}
 
-    /// Before these keys are written to or deleted.
-    fn overtake<'a>(&self, keys: impl Iterator<Item = &'a [u8]>) {
-        let mut fills = self.lock();
-        for key in keys {
-            if fills.keys.is_empty() {
-                return;
+impl Fills {
+    /// `op` is being queued for `key`.
+    fn asked(&self, op: Op, key: &[u8], body: &[u8]) {
+        for fill in self.of(key) {
+            let mut since = fill.since();
+            match (kind(op as u8), &*since) {
+                (Kind::Read, _) | (_, Since::Overtaken) => {}
+                // In the zone of the lease it comes after the LEASESET, and
+                // whether it changed what that stored is known later.
+                (Kind::Home, _) if fill.at_home => {}
+                _ if matches!(op, Op::Expire | Op::Persist) => {
+                    *since = Since::Touched(op, Body::copy(body));
+                }
+                _ => *since = Since::Overtaken,
             }
-            fills.keys.remove(key);
         }
     }
 
-    /// Queue what `write` does, unless the key was asked for meanwhile. The
-    /// lock is held for that long, so that whoever comes next is behind it.
-    fn end(&self, key: &[u8], n: u64, write: impl FnOnce()) {
-        let mut fills = self.lock();
-        if fills.keys.get(key) == Some(&n) {
+    /// `key` was changed in the home zone.
+    fn changed(&self, key: &[u8]) {
+        for fill in self.of(key) {
+            *fill.since() = Since::Overtaken;
+        }
+    }
+
+    fn of(&self, key: &[u8]) -> impl Iterator<Item = &Fill> {
+        // Nearly always there are none at all.
+        let fills = (!self.keys.is_empty()).then(|| self.keys.get(key));
+        fills.flatten().into_iter().flatten()
+    }
+}
+
+impl Fill {
+    fn since(&self) -> MutexGuard<'_, Since> {
+        self.since.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Filling {
+    fn read(&self) -> RwLockReadGuard<'_, Fills> {
+        self.0.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Queue a LEASESET, which is what `post` does.
+    fn begin<T>(&self, key: &[u8], at_home: bool, post: impl FnOnce() -> T) -> (u64, T) {
+        let mut fills = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        fills.last += 1;
+        let n = fills.last;
+        fills.keys.entry(key.into()).or_default().push(Fill {
+            n,
+            at_home,
+            since: Mutex::default(),
+        });
+        (n, post())
+    }
+
+    /// It is answered: if it was `taken`, and unless something came after it,
+    /// queue the plain write that `write` does, and then what it is given.
+    fn end(&self, key: &[u8], n: u64, taken: bool, write: impl FnOnce(Option<(Op, Body)>)) {
+        let mut fills = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        let Some(of_key) = fills.keys.get_mut(key) else {
+            return;
+        };
+        let mut since = Since::Overtaken;
+        // One that was taken goes before all that were made earlier.
+        of_key.retain(|fill| {
+            if fill.n == n {
+                since = std::mem::take(&mut *fill.since());
+            }
+            fill.n > n || (!taken && fill.n < n)
+        });
+        if of_key.is_empty() {
             fills.keys.remove(key);
-            write();
+        }
+        match since {
+            _ if !taken => {}
+            Since::Nothing => write(None),
+            Since::Touched(op, body) => write(Some((op, body))),
+            Since::Overtaken => {}
         }
     }
 }
@@ -179,7 +252,7 @@ impl Inner {
 
     /// The answer to a request posted to `zone`. If another server is at the
     /// address by now it is posted anew, to whichever has the key.
-    async fn land(&self, zone: &str, post: Result<Post>, via: &Via) -> Result<Answer> {
+    async fn land(self: &Arc<Self>, zone: &str, post: Result<Post>, via: &Via) -> Result<Answer> {
         let mut post = post?;
         for _ in 0..MOVES {
             let op = post.op;
@@ -244,10 +317,6 @@ impl Inner {
         if view.zones.is_empty() {
             return Err(nobody());
         }
-        let kind = kind(op as u8);
-        if view.zones.len() > 1 && !matches!(kind, Kind::Read) && op != Op::LeaseSet {
-            self.filling.overtake(std::iter::once(key(op, &body, &via)));
-        }
         match op {
             Op::Get | Op::Ttl | Op::LeaseGet => self.read(&view, op, body, &via).await,
             Op::Set | Op::SetEx | Op::SetXf | Op::Expire | Op::Persist => {
@@ -269,7 +338,11 @@ impl Inner {
         // A bucket is nowhere else.
         let copies = op != Op::Take && !self.others(&view, HOME).is_empty();
         let del = copies.then(|| Body::copy(key(op, &body, &via)));
-        let post = self.post(&view, HOME, op, body, &via);
+        let post = {
+            let fills = self.filling.read();
+            fills.asked(op, key(op, &body, &via), &body);
+            self.post(&view, HOME, op, body, &via)
+        };
         let Some(del) = del else {
             return self.land(&view.zones[HOME].name, post, &via).await;
         };
@@ -282,6 +355,7 @@ impl Inner {
                 Err(e) => is_lost(e),
             };
             if changed {
+                inner.filling.read().changed(&del);
                 for at in inner.others(&view, HOME) {
                     inner.behind(&view, at, Op::Del, del.clone(), &Via::Key);
                 }
@@ -320,12 +394,14 @@ impl Inner {
 
     async fn write(self: &Arc<Self>, view: &View, op: Op, body: Body, via: &Via) -> Result<Answer> {
         let own = self.own(view);
-        let post = self.post(view, own, op, body.clone(), via);
-        let mut behind: Vec<_> = self
-            .others(view, own)
-            .into_iter()
-            .map(|at| (at, self.behind(view, at, op, body.clone(), via)))
-            .collect();
+        let (post, mut behind) = {
+            let fills = self.filling.read();
+            fills.asked(op, key(op, &body, via), &body);
+            let post = self.post(view, own, op, body.clone(), via);
+            let others = self.others(view, own).into_iter();
+            let behind = others.map(|at| (at, self.behind(view, at, op, body.clone(), via)));
+            (post, behind.collect::<Vec<_>>())
+        };
         let answer = self.land(&view.zones[own].name, post, via).await?;
         // The own zone does not have what a read would find in the other: a
         // counter, say, which only the home zone keeps.
@@ -346,10 +422,14 @@ impl Inner {
             zones.push(self.own(view));
         }
         let mut tasks = JoinSet::new();
-        for at in zones {
-            let post = self.post(view, at, Op::Del, body.clone(), via);
-            let (inner, zone, via) = (self.clone(), view.zones[at].name.clone(), via.clone());
-            tasks.spawn(async move { inner.land(&zone, post, &via).await });
+        {
+            let fills = self.filling.read();
+            fills.asked(Op::Del, key(Op::Del, &body, via), &body);
+            for at in zones {
+                let post = self.post(view, at, Op::Del, body.clone(), via);
+                let (inner, zone, via) = (self.clone(), view.zones[at].name.clone(), via.clone());
+                tasks.spawn(async move { inner.land(&zone, post, &via).await });
+            }
         }
         // Every one is waited for: the one that fails may not be the last to
         // delete it.
@@ -384,17 +464,20 @@ impl Inner {
         // Without the lease, and with the value as it is.
         let l = wire::lease_set_body(&body)?;
         let (op, plain) = plain_set(l.key, l.value, l.ttl_ms, l.early_ms);
-        let fill = self.filling.begin(l.key);
-        let post = self.post(&view, at, Op::LeaseSet, body, &via);
+        let post = || self.post(&view, at, Op::LeaseSet, body.clone(), &via);
+        let (fill, post) = self.filling.begin(l.key, at == HOME, post);
         // On its own, as above.
         let inner = self.clone();
         let all = tokio::spawn(async move {
             let result = inner.land(&view.zones[at].name, post, &via).await;
             let taken = matches!(result, Ok((Status::Ok, _)));
             let key = wire::key_of(op as u8, &plain);
-            inner.filling.end(key, fill, || {
-                for at in others.into_iter().filter(|_| taken) {
+            inner.filling.end(key, fill, taken, |after| {
+                for at in others {
                     inner.behind(&view, at, op, plain.clone(), &Via::Key);
+                    if let Some((op, body)) = &after {
+                        inner.behind(&view, at, *op, body.clone(), &Via::Key);
+                    }
                 }
             });
             result
@@ -566,9 +649,26 @@ impl Cluster {
             return inner.batch(&body).await;
         }
         // On its own: a caller that stops waiting must not leave copies of
-        // what it changed at home.
-        let inner = inner.clone();
-        joined(tokio::spawn(async move { inner.batch(&body).await }).await)
+        // what it changed at home. But first from here, for it to be queued
+        // before what the caller asks next.
+        let caller = Caller(Arc::new(Mutex::new(true)));
+        let (inner, waits) = (inner.clone(), caller.0.clone());
+        let mut work = Box::pin(async move { inner.staged(&body, &waits).await });
+        let begun = std::future::poll_fn(|cx| Poll::Ready(work.as_mut().poll(cx)));
+        match begun.await {
+            Poll::Ready(outcome) => outcome,
+            Poll::Pending => joined(tokio::spawn(work).await),
+        }
+    }
+}
+
+/// Whether a batch's caller still waits for it. One that does not may have gone
+/// on to ask something else, and nothing more of the batch is sent then.
+struct Caller(Arc<Mutex<bool>>);
+
+impl Drop for Caller {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = false;
     }
 }
 
@@ -642,6 +742,32 @@ impl Replies {
     fn at(&self, zone: usize, item: u32) -> Option<&(u8, Bytes)> {
         self.got[zone * self.items + item as usize].as_ref()
     }
+
+    /// Take in what comes of the parcels `sent`.
+    async fn collect(&mut self, mut sent: JoinSet<Vec<Landed>>) {
+        // Every server is waited for even after one fails: each is applying
+        // its share.
+        while let Some(landed) = sent.join_next().await {
+            for (zone, items, result) in joined(landed) {
+                let read = result.and_then(|body| {
+                    let n = items.len();
+                    let outcome = Outcome::of(body, n)?;
+                    for (&i, &(status, at, len)) in items.iter().zip(&outcome.index) {
+                        let (at, len) = (at as usize, len as usize);
+                        let body = outcome.body.slice(at..at + len);
+                        self.got[zone * self.items + i as usize] = Some((status, body));
+                    }
+                    Ok(())
+                });
+                if let Err(e) = read {
+                    if is_lost(&e) {
+                        self.lost.extend(&items);
+                    }
+                    self.failed.get_or_insert(e);
+                }
+            }
+        }
+    }
 }
 
 /// What an awaited parcel came to: its zone, its items, and their replies.
@@ -671,13 +797,19 @@ impl Inner {
 
     /// A batch in as many parcels as it takes.
     async fn batch(self: &Arc<Self>, body: &[u8]) -> Result<Outcome> {
+        self.staged(body, &Mutex::new(true)).await
+    }
+
+    /// The same, for as long as `waits` says that its caller does.
+    async fn staged(self: &Arc<Self>, body: &[u8], waits: &Mutex<bool>) -> Result<Outcome> {
         let items: Vec<(u8, &[u8])> = wire::frames(body)?.collect();
         let mut answers: Vec<(u8, Bytes)> = Vec::with_capacity(items.len());
         while answers.len() < items.len() {
             let start = answers.len();
             let view = self.view();
             let end = start + stage(&items[start..], view.zones.len() > 1);
-            self.stage(&view, &items[start..end], &mut answers).await?;
+            self.stage(&view, &items[start..end], waits, &mut answers)
+                .await?;
         }
         // Copied into one buffer the outcome indexes, so slots read as if one
         // server had answered.
@@ -706,6 +838,7 @@ impl Inner {
         self: &Arc<Self>,
         view: &View,
         items: &[(u8, &[u8])],
+        waits: &Mutex<bool>,
         answers: &mut Vec<(u8, Bytes)>,
     ) -> Result<()> {
         if view.zones.is_empty() {
@@ -714,11 +847,6 @@ impl Inner {
         let own = self.own(view);
         let other = self.other(view, own);
         let up = self.others(view, usize::MAX);
-        if view.zones.len() > 1 {
-            let writes = items.iter().filter(|i| !matches!(kind(i.0), Kind::Read));
-            let keys = writes.map(|&(op, item)| wire::key_of(op, item));
-            self.filling.overtake(keys);
-        }
         let all = || (0u32..).zip(items).map(|(i, &(op, item))| (i, op, item));
         let parcels = {
             let clock = OnceCell::new();
@@ -757,7 +885,20 @@ impl Inner {
             parcels
         };
         let mut replies = Replies::new(view, items.len());
-        self.deliver(view, parcels, &mut replies).await;
+        let sent = {
+            let waits = waits.lock().unwrap_or_else(PoisonError::into_inner);
+            if !*waits {
+                return Err(Error::Closed);
+            }
+            let fills = self.filling.read();
+            for (_, op, item) in all() {
+                if let Some(op) = Op::from_u8(op) {
+                    fills.asked(op, wire::key_of(op as u8, item), item);
+                }
+            }
+            self.dispatch(view, parcels)
+        };
+        replies.collect(sent).await;
 
         // Reads that found nothing in the own zone ask the other.
         let missed = |r: Option<&(u8, Bytes)>| r.is_none_or(|(s, _)| *s == Status::NotFound as u8);
@@ -770,7 +911,7 @@ impl Inner {
                 }
             }
             if !parcels.0.is_empty() {
-                self.deliver(view, parcels, &mut replies).await;
+                replies.collect(self.dispatch(view, parcels)).await;
             }
         }
 
@@ -808,6 +949,7 @@ impl Inner {
             };
             if matches!(kind(op), Kind::Home) && changed {
                 let key = wire::key_of(op, item);
+                self.filling.read().changed(key);
                 for &zone in up.iter().filter(|&&zone| zone != HOME) {
                     let del = (i, Op::Del as u8, key);
                     parcels.add(self, view, zone, del, false, &|| self.now());
@@ -818,7 +960,7 @@ impl Inner {
                 None => lost = true,
             }
         }
-        self.deliver(view, parcels, &mut replies).await;
+        replies.collect(self.dispatch(view, parcels)).await;
         if lost {
             answers.truncate(start);
             return Err(replies.failed.unwrap_or(Error::Closed));
@@ -826,8 +968,8 @@ impl Inner {
         Ok(())
     }
 
-    /// Send every parcel, and wait for those that are waited for.
-    async fn deliver(self: &Arc<Self>, view: &View, parcels: Parcels, replies: &mut Replies) {
+    /// Queue every parcel, and hand back those that are waited for.
+    fn dispatch(self: &Arc<Self>, view: &View, parcels: Parcels) -> JoinSet<Vec<Landed>> {
         let mut tasks = JoinSet::new();
         for (_, parcel) in parcels.0 {
             let Parcel {
@@ -847,28 +989,7 @@ impl Inner {
             let name = view.zones[zone].name.clone();
             tasks.spawn(async move { inner.land_parcel(name, zone, post, items, MOVES).await });
         }
-        // Every server is waited for even after one fails: each is applying
-        // its share.
-        while let Some(landed) = tasks.join_next().await {
-            for (zone, items, result) in joined(landed) {
-                let read = result.and_then(|body| {
-                    let n = items.len();
-                    let outcome = Outcome::of(body, n)?;
-                    for (&i, &(status, at, len)) in items.iter().zip(&outcome.index) {
-                        let (at, len) = (at as usize, len as usize);
-                        let body = outcome.body.slice(at..at + len);
-                        replies.got[zone * replies.items + i as usize] = Some((status, body));
-                    }
-                    Ok(())
-                });
-                if let Err(e) = read {
-                    if is_lost(&e) {
-                        replies.lost.extend(&items);
-                    }
-                    replies.failed.get_or_insert(e);
-                }
-            }
-        }
+        tasks
     }
 
     fn parcel_behind(self: &Arc<Self>, seat: &Arc<Seat>, body: Body) {
