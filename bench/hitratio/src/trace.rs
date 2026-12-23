@@ -1,5 +1,5 @@
-//! Replay of a production cache trace (`twitter`, `meta` or `wiki`; the
-//! formats are in [`crate::format`]) read from stdin, so a trace many
+//! Replay of a production cache trace (`twitter`, `meta`, `wiki` or `oracle`;
+//! the formats are in [`crate::format`]) read from stdin, so a trace many
 //! gigabytes long is never held in memory.
 //!
 //! Requests map onto the cache as a look-aside client would:
@@ -28,6 +28,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::BufRead;
 use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 
@@ -36,7 +37,7 @@ use crate::format::{Format, Kind};
 
 const CHUNK: usize = 64;
 
-struct Op {
+pub struct Op {
     kind: Kind,
     key: String,
     vsize: usize,
@@ -44,6 +45,19 @@ struct Op {
     fill: bool,
     /// Past the warm-up: counted.
     measured: bool,
+}
+
+impl Op {
+    /// A GET that is filled with `vsize` bytes if it misses.
+    pub fn read(key: String, vsize: usize) -> Self {
+        Self {
+            kind: Kind::Get,
+            key,
+            vsize,
+            fill: true,
+            measured: true,
+        }
+    }
 }
 
 /// The trace on stdin, its format read from `name` and, for the formats
@@ -133,7 +147,7 @@ impl LruBytes {
 
 /// Value bytes: `'v'` repeated, sliced to each request's size.
 #[derive(Default)]
-struct Values(String);
+pub struct Values(String);
 
 impl Values {
     fn reserve(&mut self, n: usize) {
@@ -189,7 +203,7 @@ fn runs(ops: &[Op]) -> Vec<Range<usize>> {
 
 impl Backend {
     /// Apply `ops` in order; `hit[i]` says whether GET `i` hit.
-    async fn trace_chunk(&mut self, ops: &[Op], vals: &mut Values) -> Vec<bool> {
+    pub async fn trace_chunk(&mut self, ops: &[Op], vals: &mut Values) -> Vec<bool> {
         vals.reserve(ops.iter().map(|o| o.vsize).max().unwrap_or(0));
         let vals = &*vals;
         let mut hit = vec![false; ops.len()];
@@ -274,6 +288,7 @@ impl Backend {
                 for r in runs(ops) {
                     let run = &ops[r.clone()];
                     sets.clear();
+                    let mut answers = 0;
                     if run[0].kind == Kind::Get {
                         let mut req = String::from("get");
                         for op in run {
@@ -287,23 +302,59 @@ impl Backend {
                             *h = found.contains(&op.key);
                             if !*h && op.fill {
                                 mc_set(&mut sets, &op.key, vals.raw(op.vsize));
+                                answers += 1;
                             }
                         }
                     } else {
+                        answers = run.len();
                         for op in run {
                             match op.kind {
                                 Kind::Set => mc_set(&mut sets, &op.key, vals.raw(op.vsize)),
                                 _ => {
                                     sets.extend_from_slice(b"delete ");
                                     sets.extend_from_slice(op.key.as_bytes());
-                                    sets.extend_from_slice(b" noreply\r\n");
+                                    sets.extend_from_slice(b"\r\n");
                                 }
                             }
                         }
                     }
-                    if !sets.is_empty() {
-                        s.get_mut().write_all(&sets).await.unwrap();
+                    s.get_mut().write_all(&sets).await.unwrap();
+                    read_written(s, answers).await;
+                }
+            }
+            Backend::Resp(s) => {
+                let mut req = Vec::new();
+                for r in runs(ops) {
+                    let run = &ops[r.clone()];
+                    req.clear();
+                    let mut answers = 0;
+                    if run[0].kind == Kind::Get {
+                        resp_head(&mut req, "MGET", run.len() + 1);
+                        for op in run {
+                            resp_bulk(&mut req, op.key.as_bytes());
+                        }
+                        s.get_mut().write_all(&req).await.unwrap();
+                        read_mget(s, &mut hit[r.clone()]).await;
+                        req.clear();
+                        for (op, h) in run.iter().zip(&hit[r]) {
+                            if !h && op.fill {
+                                resp_set(&mut req, &op.key, vals.raw(op.vsize));
+                                answers += 1;
+                            }
+                        }
+                    } else {
+                        for op in run {
+                            if op.kind == Kind::Set {
+                                resp_set(&mut req, &op.key, vals.raw(op.vsize));
+                            } else {
+                                resp_head(&mut req, "DEL", 2);
+                                resp_bulk(&mut req, op.key.as_bytes());
+                            }
+                        }
+                        answers = run.len();
                     }
+                    s.get_mut().write_all(&req).await.unwrap();
+                    read_written(s, answers).await;
                 }
             }
             Backend::Lru(_) => panic!("the trace replay takes `lrub <bytes>`, not `lru <items>`"),
@@ -313,9 +364,72 @@ impl Backend {
 }
 
 fn mc_set(buf: &mut Vec<u8>, key: &str, value: &str) {
-    buf.extend_from_slice(format!("set {key} 0 0 {} noreply\r\n", value.len()).as_bytes());
+    buf.extend_from_slice(format!("set {key} 0 0 {}\r\n", value.len()).as_bytes());
     buf.extend_from_slice(value.as_bytes());
     buf.extend_from_slice(b"\r\n");
+}
+
+/// Writes a server would not do.
+static REFUSED: AtomicU64 = AtomicU64::new(0);
+
+/// Read the one-line answers to `n` writes. Those that say no are counted:
+/// Pelikan refuses a SET when its eviction finds it no segment in time.
+async fn read_written(s: &mut tokio::io::BufReader<tokio::net::TcpStream>, n: usize) {
+    let mut line = String::new();
+    for _ in 0..n {
+        line.clear();
+        s.read_line(&mut line).await.unwrap();
+        match line.trim_end() {
+            "STORED" | "DELETED" | "NOT_FOUND" | "+OK" | ":0" | ":1" => {}
+            l if l.starts_with("SERVER_ERROR") || l.starts_with("-OOM") => {
+                REFUSED.fetch_add(1, Relaxed);
+            }
+            l => panic!("the answer to a write was `{l}`"),
+        }
+    }
+}
+
+/// Say how many writes were refused, if any.
+pub fn report_refused(name: &str) {
+    let n = REFUSED.load(Relaxed);
+    if n > 0 {
+        eprintln!("{name}: {n} writes refused");
+    }
+}
+
+fn resp_head(buf: &mut Vec<u8>, cmd: &str, args: usize) {
+    buf.extend_from_slice(format!("*{args}\r\n").as_bytes());
+    resp_bulk(buf, cmd.as_bytes());
+}
+
+fn resp_bulk(buf: &mut Vec<u8>, b: &[u8]) {
+    buf.extend_from_slice(format!("${}\r\n", b.len()).as_bytes());
+    buf.extend_from_slice(b);
+    buf.extend_from_slice(b"\r\n");
+}
+
+fn resp_set(buf: &mut Vec<u8>, key: &str, value: &str) {
+    resp_head(buf, "SET", 3);
+    resp_bulk(buf, key.as_bytes());
+    resp_bulk(buf, value.as_bytes());
+}
+
+/// Read an MGET's answer: which of its keys were found.
+async fn read_mget(s: &mut tokio::io::BufReader<tokio::net::TcpStream>, hit: &mut [bool]) {
+    let mut line = String::new();
+    s.read_line(&mut line).await.unwrap();
+    assert_eq!(line, format!("*{}\r\n", hit.len()));
+    let mut buf = Vec::new();
+    for h in hit {
+        line.clear();
+        s.read_line(&mut line).await.unwrap();
+        *h = line != "$-1\r\n";
+        if *h {
+            let len: usize = line[1..].trim_end().parse().expect("a bulk string");
+            buf.resize(len + 2, 0);
+            s.read_exact(&mut buf).await.unwrap();
+        }
+    }
 }
 
 /// Read a multiget's answer up to `END`: the keys that were found.
@@ -388,6 +502,7 @@ pub async fn replay(mut be: Backend, name: &str, format: &str, n: usize, warm: u
     let (format, mut lines) = open(format);
     let mut vals = Values::default();
     let mut tally = Tally::default();
+    let mut pace = crate::pace::Pace::from_env();
     let mut chunk: Vec<Op> = Vec::with_capacity(CHUNK);
     let mut seen = 0usize;
     let mut done = false;
@@ -422,7 +537,16 @@ pub async fn replay(mut be: Backend, name: &str, format: &str, n: usize, warm: u
                 });
             }
         }
+        if be.is_server() {
+            pace.before(chunk.len()).await;
+        }
         let hit = be.trace_chunk(&chunk, &mut vals).await;
+        let written = |(op, &hit): (&Op, &bool)| match op.kind {
+            Kind::Get if op.fill && !hit => op.vsize,
+            Kind::Set => op.vsize,
+            _ => 0,
+        };
+        pace.wrote(chunk.iter().zip(&hit).map(written).sum());
         for (op, h) in chunk.iter().zip(hit) {
             if !op.measured {
                 continue;
@@ -441,12 +565,7 @@ pub async fn replay(mut be: Backend, name: &str, format: &str, n: usize, warm: u
             }
         }
     }
-    // Drain memcached's noreply writes before exiting.
-    if let Backend::Mc(s) = &mut be {
-        s.get_mut().write_all(b"version\r\n").await.unwrap();
-        let mut l = String::new();
-        s.read_line(&mut l).await.unwrap();
-    }
+    report_refused(name);
     if seen < warm + n {
         eprintln!(
             "{name}: the trace ended after {seen} of {} requests",

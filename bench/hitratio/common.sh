@@ -60,7 +60,7 @@ trace_run() {
   local fmt=$1 file=$2; shift 2
   local sizes=${*:-64 256 1024} lines warm n shards mb bytes pids
   lines=$(zstd -dc "$file" | wc -l)
-  [ "$fmt" = twitter ] || lines=$((lines - 1)) # the header
+  [ "$fmt" = twitter ] || [ "$fmt" = oracle ] || lines=$((lines - 1)) # the header
   warm=${WARM:-$((lines / 5))}
   n=${REQUESTS:-$((lines - warm))}
   shards=$(nproc)

@@ -2,8 +2,8 @@
 # Usage: bench/hitratio/mem.sh [MiB] [value sizes...]   (from the repo root)
 # Fills oxicache and memcached, each given the same memory limit, with
 # unique keys until they evict, then reports resident items and process RSS
-# per item. Values are strings; oxicache stores them MessagePack-encoded (+1..5
-# bytes), memcached raw.
+# per item. Values take the same bytes in both: MessagePack strings of that
+# length in oxicache, raw in memcached.
 set -euo pipefail
 . bench/hitratio/common.sh
 MB=${1:-256}; shift || true

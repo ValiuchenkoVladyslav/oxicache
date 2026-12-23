@@ -11,5 +11,5 @@ publish = false
 oxicache-client = { path = "../../crates/client-rs" }
 # `hash-seed`: runs of the in-process engine repeat exactly.
 oxicache-core = { path = "../../crates/core", features = ["hash-seed"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
 rmp-serde = "1"

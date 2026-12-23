@@ -1,0 +1,16 @@
+Pelikan leaves Nagle's algorithm on, and has no setting for it. The answers
+to a pipeline that go out in two writes then wait for the client's delayed
+ACK, 40 ms, which is all a benchmark would measure. The other servers set
+TCP_NODELAY.
+--- a/src/net/src/listener.rs
++++ b/src/net/src/listener.rs
+@@ -55,7 +55,8 @@ impl Listener {
+     fn _accept(&self) -> Result<Stream> {
+         match &self.inner {
+             ListenerType::Plain(listener) => {
+-                let (stream, _addr) = listener.accept()?;
++                let (mut stream, _addr) = listener.accept()?;
++                stream.set_nodelay(true)?;
+                 Ok(Stream::from(stream))
+             }
+ 

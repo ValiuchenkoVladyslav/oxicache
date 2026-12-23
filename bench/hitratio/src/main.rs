@@ -1,10 +1,10 @@
 //! Look-aside hit-ratio benchmark: replays one deterministic key trace
-//! against oxicache (over TCP, or its engine in-process), memcached, or an
-//! exact LRU. Each request is a GET, and a miss is followed by a SET of that
-//! key. Over TCP, requests go in chunks of `CHUNK`: one batched GET, then
-//! SETs for the misses, so both servers see the same, slightly reordered,
-//! stream. In-process backends take the trace one request at a time, which
-//! the traces that read a key back right after writing it need.
+//! against oxicache (over TCP, or its engine in-process), any server that
+//! speaks memcached's text protocol or RESP, or an exact LRU. Each request is
+//! a GET, and a miss is followed by a SET of that key. Over TCP, requests go
+//! in batches of distinct keys, then the SETs for the misses, so every
+//! backend sees the trace in its exact order (see [`trace`]); [`pace`] holds
+//! the replay to a speed the server's own clocks can follow.
 //!
 //! `check` runs the in-process engine over every workload and fails if its
 //! hit ratio is lower than expected (see [`check`]).
@@ -14,10 +14,11 @@
 
 mod check;
 mod format;
+mod pace;
 mod trace;
 
 use std::collections::HashMap;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::BufReader;
 use tokio::net::TcpStream;
 
 const CHUNK: usize = 64;
@@ -215,7 +216,10 @@ fn key(id: u64) -> String {
 
 enum Backend {
     Oxi(oxicache_client::Cluster),
+    /// memcached's text protocol: memcached, Pogocache, Pelikan.
     Mc(BufReader<TcpStream>),
+    /// RESP: Valkey.
+    Resp(BufReader<TcpStream>),
     Lru(Lru),
     LruBytes(trace::LruBytes),
     Lib(oxicache_core::Cache),
@@ -247,8 +251,8 @@ impl Lru {
 }
 
 impl Backend {
-    /// GET each id; SET the misses. Returns the number of hits.
-    async fn chunk(&mut self, ids: &[u64], value: &str) -> usize {
+    /// GET each id, one at a time; SET the misses. Returns the number of hits.
+    fn chunk(&mut self, ids: &[u64], value: &str) -> usize {
         match self {
             Backend::Lru(l) => ids.iter().filter(|&&i| l.access(i)).count(),
             Backend::LruBytes(_) => panic!("`lrub` replays traces only (`trace`)"),
@@ -266,70 +270,14 @@ impl Backend {
                 }
                 hits
             }
-            Backend::Oxi(c) => {
-                let mut b = oxicache_client::Batch::new();
-                let slots: Vec<_> = ids.iter().map(|&i| b.get::<String>(key(i))).collect();
-                let out = c.batch(b).await.unwrap();
-                let mut miss = Vec::new();
-                for (s, &i) in slots.into_iter().zip(ids) {
-                    if out.get(s).unwrap().is_none() {
-                        miss.push(i);
-                    }
-                }
-                if !miss.is_empty() {
-                    let mut b = oxicache_client::Batch::new();
-                    for &i in &miss {
-                        b.set(key(i), value).unwrap();
-                    }
-                    c.batch(b).await.unwrap();
-                }
-                ids.len() - miss.len()
-            }
-            Backend::Mc(s) => {
-                let mut req = String::from("get");
-                for &i in ids {
-                    req.push(' ');
-                    req.push_str(&key(i));
-                }
-                req.push_str("\r\n");
-                s.get_mut().write_all(req.as_bytes()).await.unwrap();
-                let mut hit = std::collections::HashSet::new();
-                let mut line = String::new();
-                loop {
-                    line.clear();
-                    s.read_line(&mut line).await.unwrap();
-                    if line == "END\r\n" {
-                        break;
-                    }
-                    let mut p = line.split_whitespace();
-                    assert_eq!(p.next(), Some("VALUE"), "{line}");
-                    let k = p.next().unwrap().to_owned();
-                    let len: usize = p.nth(1).unwrap().parse().unwrap();
-                    let mut buf = vec![0; len + 2];
-                    s.read_exact(&mut buf).await.unwrap();
-                    hit.insert(k);
-                }
-                // A key repeated in one multiget is returned once per mention;
-                // count hits per request position.
-                let mut hits = 0;
-                let mut req = String::new();
-                for &i in ids {
-                    let k = key(i);
-                    if hit.contains(&k) {
-                        hits += 1;
-                    } else {
-                        req.push_str(&format!(
-                            "set {k} 0 0 {} noreply\r\n{value}\r\n",
-                            value.len()
-                        ));
-                    }
-                }
-                if !req.is_empty() {
-                    s.get_mut().write_all(req.as_bytes()).await.unwrap();
-                }
-                hits
+            Backend::Oxi(_) | Backend::Mc(_) | Backend::Resp(_) => {
+                unreachable!("servers are driven by `trace_chunk`")
             }
         }
+    }
+
+    fn is_server(&self) -> bool {
+        matches!(self, Backend::Oxi(_) | Backend::Mc(_) | Backend::Resp(_))
     }
 }
 
@@ -338,11 +286,15 @@ async fn main() {
     let a: Vec<String> = std::env::args().collect();
     if a.get(1).map(String::as_str) == Some("footprint") {
         let Some(format) = a.get(2) else {
-            eprintln!("usage: hitratio footprint <twitter|meta|wiki> [lines]");
+            eprintln!("usage: hitratio footprint <twitter|meta|wiki|oracle> [lines]");
             std::process::exit(2);
         };
         let limit = a.get(3).map_or(usize::MAX, |s| s.parse().unwrap());
         return trace::footprint(format, limit);
+    }
+    if a.get(1).map(String::as_str) == Some("from-oracle") {
+        let limit = a.get(2).map_or(usize::MAX, |s| s.parse().unwrap());
+        return format::from_oracle(limit);
     }
     if a.get(1).map(String::as_str) == Some("check") {
         let update = match a.get(2).map(String::as_str) {
@@ -357,7 +309,7 @@ async fn main() {
     }
     if a.len() < 5 {
         eprintln!(
-            "usage: hitratio <oxi|mc|lru|lrub|lib> <addr|items|bytes|bytes/shards> <workload|fill|twitter|meta|wiki> <requests> [warmup]\n       hitratio footprint <twitter|meta|wiki> [lines]   (trace on stdin)\n       hitratio check [update]"
+            "usage: hitratio <oxi|mc|resp|lru|lrub|lib> <addr|items|bytes|bytes/shards> <workload|fill|twitter|meta|wiki|oracle> <requests> [warmup]\n       hitratio footprint <twitter|meta|wiki|oracle> [lines]   (trace on stdin)\n       hitratio from-oracle [requests]   (libCacheSim's oracleGeneral on stdin, `oracle` on stdout)\n       hitratio check [update]"
         );
         std::process::exit(2);
     }
@@ -371,10 +323,15 @@ async fn main() {
                 .await
                 .unwrap(),
         ),
-        "mc" => {
+        "mc" | "resp" => {
             let s = TcpStream::connect(&a[2]).await.unwrap();
             s.set_nodelay(true).unwrap();
-            Backend::Mc(BufReader::with_capacity(1 << 20, s))
+            let s = BufReader::with_capacity(1 << 20, s);
+            if a[1] == "mc" {
+                Backend::Mc(s)
+            } else {
+                Backend::Resp(s)
+            }
         }
         "lru" => Backend::Lru(Lru {
             cap: a[2].parse().unwrap(),
@@ -404,19 +361,25 @@ async fn main() {
     };
     let t = std::time::Instant::now();
     let (mut hits, mut total) = (0usize, 0usize);
+    let mut vals = trace::Values::default();
+    let mut pace = pace::Pace::from_env();
     for (ci, c) in ids.chunks(CHUNK).enumerate() {
-        let h = be.chunk(c, &value).await;
+        let h = if be.is_server() {
+            let ops: Vec<_> = c.iter().map(|&i| trace::Op::read(key(i), vlen)).collect();
+            pace.before(ops.len()).await;
+            let hit = be.trace_chunk(&ops, &mut vals).await;
+            let h = hit.into_iter().filter(|&h| h).count();
+            pace.wrote((c.len() - h) * vlen);
+            h
+        } else {
+            be.chunk(c, &value)
+        };
         if ci * CHUNK >= warm {
             hits += h;
             total += c.len();
         }
     }
-    // Drain memcached's noreply SETs before exiting.
-    if let Backend::Mc(s) = &mut be {
-        s.get_mut().write_all(b"version\r\n").await.unwrap();
-        let mut l = String::new();
-        s.read_line(&mut l).await.unwrap();
-    }
+    trace::report_refused(&a[1]);
     println!(
         "{} {} miss_ratio={:.4} hits={} total={} secs={:.1}",
         a[1],
