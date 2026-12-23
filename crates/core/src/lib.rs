@@ -573,7 +573,7 @@ impl Cache {
         guard: &'g epoch::Guard,
     ) -> Leased<'g> {
         let (shard, hash) = self.locate(key);
-        let mut early = false;
+        let mut early = None;
         if let Some(e) = shard.get(hash, key, guard) {
             match e.lapse_by(|| self.now()) {
                 Lapse::Live => {
@@ -582,10 +582,10 @@ impl Cache {
                     return Leased::Hit(e);
                 }
                 Lapse::Expired => self.reap(shard, &e, guard),
-                Lapse::Early => early = true,
+                Lapse::Early => early = Some(e),
             }
         }
-        let r = shard.lease(hash, key, early, self.now(), lease_ms, guard);
+        let r = shard.lease(hash, key, early.as_deref(), self.now(), lease_ms, guard);
         let hit = r.is_ok();
         self.counters.gets(guard, hit as u64, !hit as u64);
         match r {
@@ -2513,6 +2513,27 @@ mod tests {
         let t = token.unwrap();
         assert_eq!(c.lease_set(t, b"e", b"new", 60_000), Ok(true));
         assert_eq!(lease(&c, b"e", 5_000).ok(), Some(b"new".to_vec()));
+    }
+
+    /// Readers that drew a refresh of the same entry, one of whom has stored
+    /// the new value before the other asks for the lease: that one reads it.
+    #[test]
+    fn a_refreshed_value_is_not_leased_for_the_draw_before() {
+        let c = one_shard(1 << 20);
+        c.set_ex(b"e", b"old", Ttl::with_early(60_000, 1_000))
+            .unwrap();
+        let guard = epoch::pin();
+        let (shard, hash) = c.locate(b"e");
+        let drew = shard.get(hash, b"e", &guard).unwrap();
+        let ask = || shard.lease(hash, b"e", Some(&drew), c.now(), 5_000, &guard);
+        let Err(lease::Grant::Won(t)) = ask() else {
+            panic!("no lease won");
+        };
+        assert_eq!(c.lease_set(t, b"e", b"new", 0), Ok(true));
+        match ask() {
+            Ok(e) => assert_eq!(e.value(), b"new"),
+            Err(g) => panic!("{g:?} for a value just stored"),
+        }
     }
 
     /// EXPIRE sets, replaces and (with 0) takes off a TTL, PERSIST takes it

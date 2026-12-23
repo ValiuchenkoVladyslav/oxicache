@@ -115,6 +115,8 @@ const HUGE: usize = 2 << 20;
 const REGION: usize = 8 << 20;
 const _: () = assert!(REGION.is_multiple_of(HUGE) && HUGE.is_multiple_of(SPAN));
 const _: () = assert!(MAX_SLAB <= SPAN);
+// A region's bitmaps are whole pages, of up to 64 KiB.
+const _: () = assert!((REGION / SPAN * WORDS * 8).is_multiple_of(64 << 10));
 /// Words of a span's bitmap of chunk starts.
 const WORDS: usize = SPAN / STEP / 64;
 
@@ -848,7 +850,7 @@ impl Pages {
             let (base, len) = reserve();
             let spans = len >> SPAN_SHIFT;
             let meta = map_anon(spans * std::mem::size_of::<Span>());
-            let bits = map_anon(spans * std::mem::size_of::<[AtomicU64; WORDS]>());
+            let bits = map_reserved(spans * std::mem::size_of::<[AtomicU64; WORDS]>());
             BASE.store(base, Relaxed);
             SPANS.store(meta.as_ptr() as usize, Relaxed);
             STARTS.store(bits.as_ptr() as usize, Relaxed);
@@ -861,6 +863,12 @@ impl Pages {
         let at = BASE.load(Relaxed) + self.next;
         self.next += REGION;
         commit(at, REGION);
+        // The bitmaps of its spans: usable no sooner, as for the largest
+        // reservation they are 4 GiB, more than some systems let a process
+        // have writable, used or not.
+        let bits = std::mem::size_of::<[AtomicU64; WORDS]>();
+        let first = STARTS.load(Relaxed) + span_of(at) * bits;
+        make_usable(first, (REGION >> SPAN_SHIFT) * bits);
         self.cold.extend((at..at + REGION).step_by(unit()));
     }
 }
@@ -931,6 +939,43 @@ fn commit(addr: usize, len: usize) {
                 libc::MADV_NOHUGEPAGE
             },
         );
+    }
+    #[cfg(any(not(unix), miri))]
+    let _ = (addr, len);
+}
+
+/// `len` bytes of zeroed memory, page-aligned, of which a range can be used
+/// once [`make_usable`] was called for it. For the life of the process.
+fn map_reserved(len: usize) -> NonNull<u8> {
+    #[cfg(all(unix, not(miri)))]
+    // SAFETY: a fresh inaccessible mapping; nothing refers to it.
+    unsafe {
+        let p = libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_NONE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        if p == libc::MAP_FAILED {
+            std::alloc::handle_alloc_error(anon_layout(len));
+        }
+        NonNull::new_unchecked(p.cast())
+    }
+    #[cfg(any(not(unix), miri))]
+    map_anon(len)
+}
+
+/// Make whole pages of a reservation readable and writable.
+fn make_usable(addr: usize, len: usize) {
+    #[cfg(all(unix, not(miri)))]
+    // SAFETY: the range lies in a reservation of the slab's, not in use yet.
+    unsafe {
+        let access = libc::PROT_READ | libc::PROT_WRITE;
+        if libc::mprotect(addr as *mut libc::c_void, len, access) != 0 {
+            std::alloc::handle_alloc_error(anon_layout(len));
+        }
     }
     #[cfg(any(not(unix), miri))]
     let _ = (addr, len);
@@ -1699,10 +1744,12 @@ pub fn maintain(pressure: bool) {
         if free == 0 || m.evac.load(Relaxed) {
             continue;
         }
-        if free == carved {
-            idle.push(s);
-        } else {
-            sparse.push((free as usize, (carved - free) as usize, s));
+        // Two loads: a chunk given back to the pool between them can leave
+        // more free than carved. The next tick sees the span as it is.
+        match carved.checked_sub(free) {
+            None => {}
+            Some(0) => idle.push(s),
+            Some(live) => sparse.push((free as usize, live as usize, s)),
         }
     }
     let mut starting = idle.clone();
@@ -1887,6 +1934,69 @@ mod tests {
             unmark(p, c);
             free(p, c);
         }
+    }
+
+    /// The reservation and what describes it take no writable memory before
+    /// it is used, which a system may give a process little of (`ulimit -d`,
+    /// `vm.overcommit_memory=2`).
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[test]
+    fn works_with_little_writable_memory() {
+        use std::os::unix::process::CommandExt;
+        let name = "slab::tests::chunks_are_aligned_distinct_and_writable";
+        let mut test = std::process::Command::new(std::env::current_exe().unwrap());
+        test.args(["--exact", name, "--test-threads=1"]);
+        let limit = libc::rlimit {
+            rlim_cur: 1 << 30,
+            rlim_max: 1 << 30,
+        };
+        // SAFETY: only makes a system call.
+        unsafe {
+            test.pre_exec(move || {
+                libc::setrlimit(libc::RLIMIT_DATA, &limit);
+                Ok(())
+            });
+        }
+        let out = test.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+
+    /// `maintain` looks at the spans' counts while others change them.
+    #[test]
+    fn maintain_takes_counts_that_do_not_match() {
+        let stop = AtomicBool::new(false);
+        let done = std::thread::scope(|sc| {
+            for t in 0..3 {
+                let stop = &stop;
+                sc.spawn(move || {
+                    let mut seed = t;
+                    let mut next = move || {
+                        seed = (seed * 6_364_136_223_846_793_005_u128 + 1) & u128::from(u64::MAX);
+                        (seed >> 33) as usize
+                    };
+                    let mut held = Vec::new();
+                    while !stop.load(Relaxed) {
+                        held.push(alloc(2100 + next() % 50_000).unwrap());
+                        if held.len() > 20 {
+                            let (p, c) = held.swap_remove(next() % held.len());
+                            free(p, c);
+                        }
+                    }
+                    for (p, c) in held {
+                        free(p, c);
+                    }
+                });
+            }
+            let start = std::time::Instant::now();
+            let done = std::panic::catch_unwind(|| {
+                while start.elapsed().as_secs() < 2 {
+                    maintain(true);
+                }
+            });
+            stop.store(true, Relaxed);
+            done
+        });
+        assert!(done.is_ok());
     }
 
     /// Chunks freed on other threads are reusable everywhere afterwards;

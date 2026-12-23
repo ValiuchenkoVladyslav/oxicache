@@ -515,11 +515,24 @@ impl Inserted {
 
 /// Single-writer token: constructed once per shard and kept inside the
 /// shard's mutex, so holding `&mut Writer` proves the mutex is held.
-pub struct Writer(());
+pub struct Writer {
+    /// Entries a [`rebuild`](Index::rebuild) found no place for: out of the
+    /// index, and for the caller to evict.
+    stranded: Vec<Entry>,
+}
 
 impl Writer {
     pub(super) fn new() -> Self {
-        Self(())
+        Self {
+            stranded: Vec::new(),
+        }
+    }
+
+    /// The next entry a resize pushed out of the index. To be asked for
+    /// after every insert, remove and [`Index::migrate_some`].
+    #[inline]
+    pub fn stranded(&mut self) -> Option<Entry> {
+        self.stranded.pop()
     }
 }
 
@@ -718,7 +731,7 @@ impl Index {
     }
 
     /// Insert or replace `entry`. See [`Inserted`] for what can come back.
-    pub fn insert(&self, _w: &mut Writer, hash: u64, entry: Entry, guard: &Guard) -> Inserted {
+    pub fn insert(&self, wr: &mut Writer, hash: u64, entry: Entry, guard: &Guard) -> Inserted {
         let tag = tag_of(hash);
         // A replacement takes the old entry's slot, in whichever table.
         if let Some((t, b, i, old)) = self.locate(hash, entry.key(), guard) {
@@ -734,10 +747,10 @@ impl Index {
             .load_old(guard)
             .and_then(|o| self.take_ghost(o, hash))
             .or_else(|| self.take_ghost(self.load(guard), hash));
-        self.step(MIGRATE_STEP, guard);
+        self.step(MIGRATE_STEP, wr, guard);
         let t = self.load(guard);
         if self.w.len.load(Relaxed) * 8 >= t.buckets.len() * SLOTS * MAX_LOAD_EIGHTHS {
-            self.grow(guard);
+            self.grow(wr, guard);
         }
         loop {
             // During a resize, entries of the key's tag still in its buckets
@@ -753,7 +766,7 @@ impl Index {
                 && o.holds_tag(hash)
                 && !self.move_buckets_of(o, hash)
             {
-                self.rebuild(guard);
+                self.rebuild(wr, guard);
             }
             let t = self.load(guard);
             if self.place(t, hash, new_word, true) {
@@ -776,15 +789,15 @@ impl Index {
                 // SAFETY: the old handle is no longer reachable from the table.
                 return Inserted::Displaced(unsafe { entry_from_word(old) });
             }
-            self.grow(guard);
+            self.grow(wr, guard);
         }
     }
 
     /// Remove `key`, returning its handle.
-    pub fn remove(&self, _w: &mut Writer, hash: u64, key: &[u8], guard: &Guard) -> Option<Entry> {
+    pub fn remove(&self, wr: &mut Writer, hash: u64, key: &[u8], guard: &Guard) -> Option<Entry> {
         let (t, b, i, w) = self.locate(hash, key, guard)?;
         let e = self.unlink(t, b, i, w, 0);
-        self.step(MIGRATE_STEP, guard);
+        self.step(MIGRATE_STEP, wr, guard);
         Some(e)
     }
 
@@ -794,7 +807,7 @@ impl Index {
     #[inline]
     pub fn remove_if(
         &self,
-        _w: &mut Writer,
+        wr: &mut Writer,
         hash: u64,
         key: &[u8],
         guard: &Guard,
@@ -807,7 +820,7 @@ impl Index {
             return Some(None);
         }
         let e = self.unlink(t, b, i, w, 0);
-        self.step(MIGRATE_STEP, guard);
+        self.step(MIGRATE_STEP, wr, guard);
         Some(Some(e))
     }
 
@@ -873,8 +886,8 @@ impl Index {
     /// is only read after growing would otherwise search two tables for
     /// good, as memcached's expansion thread prevents). Returns whether a
     /// resize is still under way.
-    pub fn migrate_some(&self, _w: &mut Writer, buckets: usize, guard: &Guard) -> bool {
-        self.step(buckets, guard);
+    pub fn migrate_some(&self, wr: &mut Writer, buckets: usize, guard: &Guard) -> bool {
+        self.step(buckets, wr, guard);
         self.migrating(guard)
     }
 
@@ -1044,9 +1057,9 @@ impl Index {
     /// shard's writers for as long as it takes to place every entry, a miss
     /// on each one's header: half a second at 7M entries. A resize already
     /// under way is finished first.
-    fn grow(&self, guard: &Guard) {
+    fn grow(&self, wr: &mut Writer, guard: &Guard) {
         if !self.migrate(usize::MAX, guard) {
-            return self.rebuild(guard);
+            return self.rebuild(wr, guard);
         }
         let old = self.r.table.load(Acquire);
         // SAFETY: valid under the guard; single writer.
@@ -1063,9 +1076,9 @@ impl Index {
     /// no place, [`rebuild`](Self::rebuild) at once: a resize left stuck
     /// would have every later write try that entry again, and every lookup
     /// search two tables, until the next growth.
-    fn step(&self, buckets: usize, guard: &Guard) {
+    fn step(&self, buckets: usize, wr: &mut Writer, guard: &Guard) {
         if !self.migrate(buckets, guard) {
-            self.rebuild(guard);
+            self.rebuild(wr, guard);
         }
     }
 
@@ -1142,8 +1155,11 @@ impl Index {
     /// Place every entry of both tables into one new table, twice the live
     /// one's size or more, all at once: for a resize whose entries do not
     /// fit the table it is moving them to, which colliding hashes can make.
+    /// Hashes that collide at every size would fit no table: an entry that
+    /// finds no place in one under half the load it grows at leaves the index
+    /// ([`Writer::stranded`]), as [`insert`](Self::insert) displaces one then.
     #[cold]
-    fn rebuild(&self, guard: &Guard) {
+    fn rebuild(&self, wr: &mut Writer, guard: &Guard) {
         let tables: Vec<&Table> = self.tables(guard).collect();
         // The pointers as stored, in the same order, for `Retired` (see
         // `migrate`).
@@ -1158,8 +1174,11 @@ impl Index {
                 .all(|(&t, &p)| std::ptr::eq(t, p))
         );
         let mut n = tables[0].buckets.len() * 2;
+        let len = self.w.len.load(Relaxed);
         'retry: loop {
             let mut fresh = Table::new(n);
+            let sparse = len * 2 * 8 < fresh.buckets.len() * SLOTS * MAX_LOAD_EIGHTHS;
+            let mut stranded = Vec::new();
             for t in &tables {
                 for (i, b) in t.buckets.iter().enumerate() {
                     t.prefetch_ahead(i);
@@ -1169,6 +1188,10 @@ impl Index {
                             // SAFETY: entry alive; we only read its hash.
                             let e = unsafe { entry_at(w) };
                             if !self.place(&fresh, e.hash(), w, false) {
+                                if sparse {
+                                    stranded.push(w);
+                                    continue;
+                                }
                                 // The handles placed so far still belong to
                                 // the old tables.
                                 *fresh.owns.get_mut() = false;
@@ -1186,6 +1209,11 @@ impl Index {
             });
             self.w.ghosts[0].store(0, Relaxed);
             self.w.ghosts[1].store(0, Relaxed);
+            bump(&self.w.len, -(stranded.len() as isize));
+            // SAFETY: in neither the new table nor, once retired, the old
+            // ones, which give up their handles below.
+            wr.stranded
+                .extend(stranded.into_iter().map(|w| unsafe { entry_from_word(w) }));
             for (t, p) in tables.into_iter().zip(stored) {
                 // Readers may still borrow it; its handles moved to `fresh`.
                 t.owns.store(false, Relaxed);
@@ -1307,6 +1335,59 @@ mod tests {
             });
             assert_eq!(b.matches(0), empty);
         }
+    }
+
+    /// Keys crafted to share buckets at every table size, written while a
+    /// resize is under way, do not grow the table without bound.
+    #[test]
+    fn colliding_groups_written_during_a_resize_stay_bounded() {
+        // Small pages for the tables, if nothing used the slab yet.
+        crate::slab::use_small_units();
+        let idx = Index::new();
+        let mut w = Writer::new();
+        let put = |w: &mut Writer, n: u64, hash: u64| {
+            let g = epoch::pin();
+            let e = Entry::new(&n.to_le_bytes(), b"", hash, 0);
+            match idx.insert(w, hash, e, &g) {
+                Inserted::New(_) => {}
+                Inserted::Replaced(o) | Inserted::Displaced(o) => retire(o, &g),
+            }
+            while let Some(o) = w.stranded() {
+                retire(o, &g);
+            }
+        };
+        let far = |tag: u64| (tag * 0x9E37_79B9) & 0xffff_ffff | 1;
+        // Tag `c` of home 0 lives in buckets 0 and `far(c)`; keys of home
+        // `far(c)` share the second with it at any size of the table.
+        let c = (2..).find(|&t| far(t) & 255 > 200).unwrap();
+        let mut n = 0;
+        for i in 0..16 {
+            n += 1;
+            put(&mut w, n, i << 48 | c << 32);
+        }
+        // Fill the table until a resize to 512 buckets starts.
+        while !idx.migrating(&epoch::pin()) || idx.load(&epoch::pin()).buckets.len() < 512 {
+            n += 1;
+            let hash = h(&n.to_le_bytes());
+            put(&mut w, n, hash);
+        }
+        // Two more groups fill those buckets of the new table.
+        for i in 0..200 {
+            n += 1;
+            let hash = if i % 2 == 0 {
+                0x101 << 32
+            } else {
+                0x202 << 32 | far(c)
+            };
+            put(&mut w, n, i << 48 | hash);
+        }
+        let g = epoch::pin();
+        let buckets = idx.load(&g).buckets.len();
+        assert!(
+            buckets <= 2048,
+            "{buckets} buckets for {} entries",
+            idx.len()
+        );
     }
 
     /// `claim` takes the first empty slot, else the oldest ghost (the

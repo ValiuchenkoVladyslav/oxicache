@@ -848,7 +848,7 @@ impl Cache {
         // clock would add the time the save took to every deadline.
         let now = self.now();
         let wall = wall_less(now);
-        #[cfg(test)]
+        #[cfg(all(test, not(miri)))]
         std::thread::sleep(tests::SAVE_TAKES.get());
         let (target, capacity) = self.shards.iter().fold((0, 0), |(t, c), s| {
             let q = s.q.lock();
@@ -1067,7 +1067,11 @@ impl Shard {
                 let Some(e) = fifo.pop_front(&mut q.spare) else {
                     continue;
                 };
-                e.set_slot((i << SLOT_BITS) / len);
+                // The middle of its share of the queue: loading into a smaller
+                // cache leaves out the shares that are mostly below its cut.
+                // By their starts, it would the first of every queue, which
+                // is all of a queue of one.
+                e.set_slot(((2 * i + 1) << SLOT_BITS) / (2 * len));
                 if e.class() == LARGE_CLASS {
                     out.put(&e);
                 } else {
@@ -1104,12 +1108,12 @@ impl Shard {
             let rank = e.slot();
             q.enqueue(e.queue(), e.clone(), cost);
             e.set_slot(rank);
-            let (old, new) = match self.index.insert(&mut q.w, e.hash(), e, guard) {
+            let (mut old, new) = match self.index.insert(&mut q.w, e.hash(), e, guard) {
                 Inserted::New(_) => (None, true),
                 Inserted::Displaced(old) => (Some(old), true),
                 Inserted::Replaced(old) => (Some(old), false),
             };
-            if let Some(old) = old {
+            while let Some(old) = old.take().or_else(|| q.w.stranded()) {
                 // Rare, so a walk will do: `old` has no slot to be found by
                 // yet.
                 let fifo = &q.fifo[old.queue() as usize];
