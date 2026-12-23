@@ -46,9 +46,10 @@ Each setting is a flag or an environment variable; the flag wins.
 | `--capacity` | `OXICACHE_CAPACITY` | `1G` | memory budget; `K`/`M`/`G` suffixes |
 | `--tcp-addr` | `OXICACHE_TCP_ADDR` | `0.0.0.0:4433` | TCP listener |
 | `--http-addr` | `OXICACHE_HTTP_ADDR` | off | HTTP listener: the API, `/metrics`, `/hotkeys`, `/health` |
-| `--tls-cert` | `OXICACHE_TLS_CERT` | off | PEM with certificate chain and key; both listeners then speak TLS |
+| `--unix-socket` | `OXICACHE_UNIX_SOCKET` | off | also listen on a Unix socket at this path |
+| `--tls-cert` | `OXICACHE_TLS_CERT` | off | PEM with certificate chain and key; the TCP and HTTP listeners then speak TLS |
 | `--snapshot` | `OXICACHE_SNAPSHOT` | off | keep the cache in this file across restarts |
-| `--max-conns` | `OXICACHE_MAX_CONNS` | `10000` | open connections, TCP and HTTP together |
+| `--max-conns` | `OXICACHE_MAX_CONNS` | `10000` | open connections, of all listeners together |
 | `--idle-timeout` | `OXICACHE_IDLE_TIMEOUT` | `300` | seconds until a silent connection is closed |
 
 `RUST_LOG=warn` and the like set the log level.
@@ -88,6 +89,14 @@ the `io_uring_*` calls works too. Outside a container, set
 `GLIBC_TUNABLES=glibc.malloc.tcache_count=1024`, as the image does, for less CPU under heavy
 eviction.
 
+### Unix socket
+
+A client on the server's machine costs 15 to 30 % less server CPU per request over a Unix socket
+than over loopback; from values of about 16 KB on, the same. Start the server with
+`--unix-socket /run/oxicache/sock` and give the Rust client or the CLI that path as the address.
+The token is still needed, TLS is not used, and the umask and the directory say who may connect.
+The TypeScript client cannot use it yet.
+
 ### Kubernetes
 
 `charts/oxicache` is a Helm chart: one StatefulSet per zone, and one headless Service for all of them.
@@ -103,7 +112,7 @@ See its [README](charts/oxicache/README.md).
 
 ### TLS
 
-With `--tls-cert` both listeners speak TLS 1.3, and clients say what to trust:
+With `--tls-cert` the TCP and HTTP listeners speak TLS 1.3, and clients say what to trust:
 
 - CLI: `--tls-ca ca.pem`
 - Rust: `Tcp::new(token).tls(Tls::trusting(ca_path)?)`
@@ -118,7 +127,9 @@ With `--snapshot` the cache is saved on SIGTERM or SIGINT and loaded at the next
 
 - Give the server time to save before it is killed (`docker stop -t`, `TimeoutStopSec`,
   `terminationGracePeriodSeconds`), or it starts empty.
-- Each server needs a file of its own, in a directory that exists and has room for the cache.
+- Each server needs a file of its own, in a directory that exists and has room for the cache. The
+  file is LZ4-compressed where that helps, but not on tmpfs. An older server cannot load it.
+- Saving and loading take a few MiB more memory than the capacity, on tmpfs with the file counted.
 - The file holds the cached data unencrypted.
 
 ## Rust client

@@ -91,7 +91,7 @@ pub use shard::gcra::{Bucket, MAX_BUCKETS, MAX_FILL_US, TakeError, Tokens};
 pub use shard::incr::IncrError;
 #[cfg(unix)]
 pub use shard::snapshot::{Loaded, Saved, Snapshot};
-pub use shard::{Entry, MAX_KEY, TooLarge, Vacant};
+pub use shard::{Entry, MAX_KEY, TooLarge, Vacant, Value};
 use shard::{Lapse, Retired, Shard, deadline};
 pub use slab::{Usage as SlabUsage, flush_thread_cache, usage as slab_usage};
 pub use table::EntryRef;
@@ -2004,7 +2004,7 @@ mod tests {
             |_| Verdict::Take,
             |t| {
                 got.push(match t {
-                    Taken::Value(e) => Some(u32::from_le_bytes(e.value().try_into().unwrap())),
+                    Taken::Value(e) => Some(u32::from_le_bytes((*e.value()).try_into().unwrap())),
                     _ => None,
                 })
             },
@@ -2287,7 +2287,7 @@ mod tests {
         c.set_ex(&longest, b"v", Ttl::with_early(60_000, 1_000))
             .unwrap();
         let e = c.get(&longest).unwrap();
-        assert_eq!((e.key(), e.value()), (&longest[..], &b"v"[..]));
+        assert_eq!((e.key(), &*e.value()), (&longest[..], &b"v"[..]));
         assert!(e.early() > 0);
     }
 
@@ -2704,7 +2704,7 @@ mod tests {
         v.extend(b"5");
         c.insert(v).unwrap();
         let e = c.get(b"k").unwrap();
-        assert_eq!((e.value(), e.key()), (&b"5"[..], &b"k"[..]));
+        assert_eq!((&*e.value(), e.key()), (&b"5"[..], &b"k"[..]));
         assert!(e.early() > 0 && e.deadline() > 0);
     }
 

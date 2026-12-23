@@ -1,6 +1,6 @@
 //! Saving to and loading from tmpfs, where the file is memory too, must not
-//! take the process and the file together past what the cache took: a server
-//! that is shutting down would be killed for it. Alone in its binary, as it
+//! take the process and the file together past the cache's capacity: a server
+//! would be killed for it. Alone in its binary, as it
 //! reads the process's resident memory.
 #![cfg(target_os = "linux")]
 
@@ -14,11 +14,9 @@ use oxicache_core::{Cache, Snapshot};
 
 const MIB: usize = 1 << 20;
 const CAPACITY: usize = 192 * MIB;
-/// What a save may add, for the units its threads have in hand.
-const SAVING: usize = 12 * MIB;
-/// What a load may end or peak above that: the indexes grow, and a table is
-/// freed only once its successor is filled.
-const LOADING: usize = 32 * MIB;
+/// What a save or a load may take over the capacity, for what its threads
+/// have in hand. It must not grow with the capacity.
+const OVER: usize = 8 * MIB;
 
 fn resident() -> usize {
     let s = std::fs::read_to_string("/proc/self/status").unwrap();
@@ -56,17 +54,31 @@ fn memory_stays_flat() {
     std::fs::create_dir(dir).unwrap();
     let path = dir.join("snapshot");
     let n = |n| NonZeroUsize::new(n).unwrap();
-    for len in [100, 3_000, 150_000, 5 * MIB] {
+    // Values that LZ4 cannot shrink: the file takes the most it can.
+    let mut x = 1u64;
+    let noise = std::iter::repeat_with(|| {
+        x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (x >> 56) as u8
+    });
+    let noise: Vec<u8> = noise.take(21 * MIB).collect();
+    // What is not the cache's.
+    let base = resident();
+    // The shortest have the largest index, next to their size.
+    for len in [9, 100, 3_000, 150_000, 5 * MIB] {
         let c = Cache::new(n(CAPACITY), n(4));
-        let value = vec![7u8; len];
-        for i in 0..CAPACITY / (len + 60) * 9 / 10 {
-            c.set(&i.to_be_bytes(), &value).unwrap();
+        for i in 0..CAPACITY / (len + 60) {
+            let at = i * len % (16 * MIB);
+            c.set(&i.to_be_bytes(), &noise[at..at + len]).unwrap();
         }
         let snapshot = Snapshot::hold(&path).unwrap().unwrap();
         let bytes =
             |m: std::io::Result<std::fs::Metadata>| m.map_or(0, |m| m.blocks() as usize * 512);
         let before = resident();
-        let expected = CAPACITY / 2..CAPACITY + SAVING;
+        // Sizes that fit their chunks badly take a little more than they
+        // are charged. A server lowers its budget by it, a test does not.
+        let full = (base + CAPACITY).max(before);
+        let limit = full + OVER;
+        let expected = base + CAPACITY / 2..base + CAPACITY + OVER;
         assert!(expected.contains(&before), "{len}: {before}");
         let tmp = dir.join("snapshot.tmp");
         let taken = || {
@@ -76,7 +88,7 @@ fn memory_stays_flat() {
         let most = peak(taken, || {
             c.save(&snapshot).unwrap();
         });
-        assert!(most < before + SAVING, "saving {len}: {before} to {most}");
+        assert!(most < limit, "saving {len}: {most} > {limit}");
 
         let file: File = snapshot.take().unwrap().unwrap();
         let same = file.try_clone().unwrap();
@@ -87,7 +99,9 @@ fn memory_stays_flat() {
                 c.load(file).unwrap();
             },
         );
-        assert!(most < before + LOADING, "loading {len}: {before} to {most}");
+        assert!(most < limit, "loading {len}: {most} > {limit}");
+        let after = resident();
+        assert!(after < full + OVER / 2, "loaded {len}: {after}");
         assert!(!c.is_empty());
         // Gives its memory back, so that the next starts from none.
         c.save(&snapshot).unwrap();

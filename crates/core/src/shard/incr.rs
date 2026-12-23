@@ -2,15 +2,37 @@
 //!
 //! A counter is an ordinary value, the MessagePack integer the clients store
 //! and read, whose first byte says that it is one. So nothing marks an entry
-//! as a counter, and one costs what a small value does.
+//! as a counter to a client, and any such value can be counted on from.
 //!
-//! An increment replaces the entry, as every write does: readers take no
-//! lock, so nothing they may be reading is changed under them.
+//! Readers take no lock, so a write replaces an entry rather than change
+//! what they may be reading. A counter is written over and over, so it is
+//! the exception: the first increment makes an entry that keeps the number
+//! in a word of its own ([`Entry::counter`]), the next ones store to that
+//! word, and a reader makes the MessagePack of what it loads. The entry is
+//! replaced when its number no longer fits the word, or when the MessagePack
+//! would take a smaller chunk, so a counter never costs more memory than the
+//! plain value.
 
 use super::{Entry, Guard, Retired, Shard, TooLarge, deadline};
 
-/// Bytes of the longest integer: its type, then 64 bits.
+/// Longest MessagePack of a counter: a type, then 64 bits.
 pub(crate) const MAX_VALUE: usize = 9;
+
+/// The MessagePack of what a [cell](Entry::cell) holds: at most a type, then
+/// 64 bits.
+#[derive(Clone, Copy)]
+pub struct Encoded {
+    pub(super) bytes: [u8; MAX_VALUE],
+    pub(super) len: u8,
+}
+
+impl std::ops::Deref for Encoded {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        &self.bytes[..usize::from(self.len)]
+    }
+}
 
 /// Why a key was not added to or subtracted from. It is left as it was.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -41,9 +63,8 @@ fn decode(value: &[u8]) -> Option<i64> {
     })
 }
 
-/// `n` in MessagePack's shortest form, as the clients write it: the first
-/// bytes of the array, and how many.
-fn encode(n: i64) -> ([u8; MAX_VALUE], usize) {
+/// `n` in MessagePack's shortest form, as the clients write it.
+pub(super) fn encode(n: i64) -> Encoded {
     let (tag, len) = match n {
         -32..=0x7f => (n as u8, 0),
         0x80..=0xff => (0xcc, 1),
@@ -55,10 +76,14 @@ fn encode(n: i64) -> ([u8; MAX_VALUE], usize) {
         -0x8000_0000..=-0x8001 => (0xd2, 4),
         _ => (0xd3, 8),
     };
-    let mut out = [0; MAX_VALUE];
-    out[0] = tag;
-    out[1..=len].copy_from_slice(&n.to_be_bytes()[8 - len..]);
-    (out, len + 1)
+    let mut bytes = [0; 9];
+    bytes[0] = tag;
+    // The number's last `len` bytes, then zeros.
+    bytes[1..].copy_from_slice(&((n as u64) << (64 - 8 * len.max(1))).to_be_bytes());
+    Encoded {
+        bytes,
+        len: len as u8 + 1,
+    }
 }
 
 /// [`i64::checked_add`] for an INCR, [`i64::checked_sub`] for a DECR.
@@ -66,9 +91,9 @@ pub(crate) type Apply = fn(i64, i64) -> Option<i64>;
 
 impl Shard {
     /// Replace the integer under `key` by what `apply` makes of it and `by`,
-    /// in one hold of the mutex: the result. A live entry keeps its deadline and its early refresh window; an
-    /// absent or expired one counts as 0, and the entry made for it gets a
-    /// TTL of `ttl_ms` (0 for none).
+    /// in one hold of the mutex: the result. A live entry keeps its deadline
+    /// and its early refresh window; an absent or expired one counts as 0,
+    /// and the entry made for it gets a TTL of `ttl_ms` (0 for none).
     pub fn incr(
         &self,
         hash: u64,
@@ -81,17 +106,24 @@ impl Shard {
         let mut q = self.q.lock();
         let now = now();
         let live = self.index.get(hash, key, guard);
-        let (old, deadline, early) = match live.filter(|e| !e.expired(now)) {
-            Some(e) => (
-                decode(e.value()).ok_or(IncrError::NotAnInteger)?,
-                e.deadline(),
-                e.early_code(),
-            ),
-            None => (0, deadline(ttl_ms, || now), 0),
+        let live = live.filter(|e| !e.expired(now));
+        let old = match &live {
+            Some(e) => match e.number() {
+                Some(n) => n,
+                None => decode(&e.value()).ok_or(IncrError::NotAnInteger)?,
+            },
+            None => 0,
         };
         let new = apply(old, by).ok_or(IncrError::Overflow)?;
-        let (value, len) = encode(new);
-        let entry = Entry::with_early(key, &value[..len], hash, deadline, early);
+        let (deadline, early) = match live {
+            Some(e) if e.set_cell(new, &encode(new)) => {
+                q.overwritten(hash, &e);
+                return Ok((new, Retired::default()));
+            }
+            Some(e) => (e.deadline(), e.early_code()),
+            None => (deadline(ttl_ms, || now), 0),
+        };
+        let entry = Entry::counter(key, new, hash, deadline, early);
         let cx = self.cx(deadline != 0, || now, guard);
         self.put(&mut q, entry, &cx);
         self.warm_tails(&q, guard);
@@ -135,10 +167,9 @@ mod tests {
             ),
             (i64::MIN, &[0xd3, 0x80, 0, 0, 0, 0, 0, 0, 0]),
         ] {
-            let (out, len) = encode(n);
-            assert_eq!(&out[..len], bytes, "{n}");
+            assert_eq!(*encode(n), *bytes, "{n}");
             assert_eq!(decode(bytes), Some(n));
-            assert_eq!(decode(&bytes[..len - 1]), None, "{n} cut short");
+            assert_eq!(decode(&bytes[..bytes.len() - 1]), None, "{n} cut short");
             assert_eq!(decode(&[bytes, &[0]].concat()), None, "{n} and more");
         }
         // Forms longer than need be are integers too.
@@ -233,6 +264,92 @@ mod tests {
         assert_eq!(c.incr(b"k", 1, 0), Ok(1));
         assert_eq!(c.lease_set(token, b"k", &[9], 0), Ok(false));
         assert_eq!(c.incr(b"k", 1, 0), Ok(2));
+    }
+
+    /// A counter never takes a larger chunk than its plain value would,
+    /// whatever its key's length and the numbers before; and one from 0 up
+    /// is changed where it is unless that takes another chunk.
+    #[test]
+    fn a_counter_takes_no_more_memory_than_a_plain_value() {
+        let (c, plain) = (Cache::for_tests(1 << 20, 1), Cache::for_tests(1 << 20, 1));
+        let steps = [
+            0,
+            1,
+            127,
+            128,
+            255,
+            256,
+            32_767,
+            32_768,
+            65_535,
+            65_536,
+            0x7fff_ffff,
+            0x8000_0000,
+            0xffff_ffff,
+            0x1_0000_0000,
+            i64::MAX,
+            5,
+            40_000,
+            5,
+            -1,
+            -32,
+            -33,
+            200,
+            -200,
+            -40_000,
+            i64::MIN,
+            -5,
+            0,
+        ];
+        let mut in_place = 0;
+        for klen in 1..=80 {
+            let key = vec![b'k'; klen];
+            let mut n = 0i64;
+            c.incr(&key, 0, 0).unwrap();
+            plain.set(&key, &encode(0)).unwrap();
+            for to in steps {
+                let old = c.get(&key).unwrap();
+                // In halves: from one end to the other is more than `i64`.
+                let half = to / 2 - n / 2;
+                c.incr(&key, half, 0).unwrap();
+                assert_eq!(c.incr(&key, to - (n + half), 0), Ok(to));
+                plain.set(&key, &encode(to)).unwrap();
+                let (now, want) = (c.get(&key).unwrap(), plain.get(&key).unwrap());
+                assert_eq!((now.key(), &*now.value()), (&key[..], &*encode(to)));
+                assert!(now.class() <= want.class(), "{to} after {n}, {klen}");
+                assert!(c.used_bytes() <= plain.used_bytes());
+                if n >= 0 && to >= 0 && old.class() == now.class() {
+                    assert!(Entry::ptr_eq(&old, &now), "{to} after {n}, {klen}");
+                    in_place += 1;
+                }
+                n = to;
+            }
+        }
+        assert!(in_place > 1_000, "{in_place}");
+        // A SET makes an ordinary entry again.
+        c.set(b"k", b"\xa15").unwrap();
+        assert_eq!(c.incr(b"k", 1, 0), Err(IncrError::NotAnInteger));
+    }
+
+    /// A reader sees a number that was there, never parts of two.
+    #[test]
+    fn a_reader_sees_whole_numbers() {
+        let c = Cache::for_tests(1 << 20, 1);
+        // Every byte changes on each step, and the length with it.
+        const A: i64 = 0x0102_0304_0506_0708;
+        c.incr(b"key", 5, 0).unwrap();
+        std::thread::scope(|s| {
+            let w = s.spawn(|| {
+                for _ in 0..20_000 {
+                    c.incr(b"key", A, 0).unwrap();
+                    c.decr(b"key", A, 0).unwrap();
+                }
+            });
+            while !w.is_finished() {
+                let n = decode(&c.get(b"key").unwrap().value());
+                assert!(n == Some(5) || n == Some(5 + A), "{n:?}");
+            }
+        });
     }
 
     #[test]

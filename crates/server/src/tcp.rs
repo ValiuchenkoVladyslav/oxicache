@@ -8,9 +8,13 @@
 //! else; the check is a single well-predicted branch per frame afterwards.
 
 use std::collections::VecDeque;
-use std::net::{SocketAddr, TcpListener};
+use std::io::ErrorKind;
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::num::NonZeroUsize;
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::FileTypeExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -28,7 +32,7 @@ use crate::metrics::Metrics;
 use crate::worker::{FrontId, NewConn, Next, Session, Waker, Warm, Workers};
 use oxicache_core::{
     Bucket, Cache, Entry, EntryRef, IncrError, Leased, TakeError, Taken, TooLarge, Ttl, Vacant,
-    Verdict, WRITE_RUN, epoch,
+    Value, Verdict, WRITE_RUN, epoch,
 };
 
 /// Largest request body accepted from an authenticated peer.
@@ -383,7 +387,9 @@ impl Shared {
 ///
 /// [`start`]: Server::start
 pub struct Server {
-    listener: TcpListener,
+    listener: Listener,
+    /// The file of a Unix socket, removed when the listener stops.
+    path: Option<PathBuf>,
     shared: Arc<Shared>,
     name: &'static str,
     session: fn(Slot, Instant) -> Box<dyn Session>,
@@ -394,6 +400,28 @@ impl Server {
     /// present `opts.token`.
     pub fn bind(addr: SocketAddr, cache: Arc<Cache>, opts: Options) -> Result<Self> {
         Self::bind_as(addr, cache, opts, "tcp", FramedConn::start)
+    }
+
+    /// Serve `cache` over the framed protocol on a Unix socket at `path`,
+    /// for clients on this machine: the server takes about a quarter less CPU
+    /// per request than over loopback. Peers must present `opts.token` here
+    /// too; `opts.tls` is not used. A socket left there by a server that was
+    /// killed is replaced, one that is served is not. Who may connect is up
+    /// to the file's mode, set by the umask, and its directory's.
+    pub fn bind_unix(path: &Path, cache: Arc<Cache>, opts: Options) -> Result<Self> {
+        opts.workers.check()?;
+        let shared = Shared::new(cache, opts.tls(None))?;
+        let listener = unix_listener(path).map_err(|source| Error::BindUnix {
+            path: path.into(),
+            source,
+        })?;
+        Ok(Self {
+            listener: Listener::Unix(listener),
+            path: Some(path.into()),
+            shared,
+            name: "unix",
+            session: FramedConn::start,
+        })
     }
 
     /// Bind `addr` serving `cache` over HTTP; requests must carry
@@ -415,15 +443,24 @@ impl Server {
         let shared = Shared::new(cache, opts)?;
         let listener = listener(addr).map_err(|source| Error::Bind { addr, source })?;
         Ok(Self {
-            listener,
+            listener: Listener::Tcp(listener),
+            path: None,
             shared,
             name,
             session,
         })
     }
 
+    /// The address bound.
+    ///
+    /// # Panics
+    ///
+    /// If it is a Unix socket's.
     pub fn local_addr(&self) -> SocketAddr {
-        self.listener.local_addr().expect("bound listener")
+        match &self.listener {
+            Listener::Tcp(l) => l.local_addr().expect("bound listener"),
+            Listener::Unix(_) => panic!("a unix socket has no socket address"),
+        }
     }
 
     /// Connections open under the shared limit.
@@ -441,7 +478,11 @@ impl Server {
     /// turn. Serves until the handle is shut down ([`Running::shutdown`])
     /// or dropped.
     pub fn start(self) -> Running {
-        info!(addr = %self.local_addr(), tls = self.is_tls(), "listening ({})", self.name);
+        let addr = match &self.path {
+            Some(path) => path.display().to_string(),
+            None => self.local_addr().to_string(),
+        };
+        info!(%addr, tls = self.is_tls(), "listening ({})", self.name);
         let acceptor = Acceptor {
             listener: self.listener.try_clone().expect("clone listener"),
             shared: self.shared.clone(),
@@ -497,10 +538,15 @@ impl Running {
         }
         let shared = &self.front.shared;
         shared.workers.unlisten(shared.id);
+        // Before the socket stops answering: from then on another server may
+        // take its place, and the file would be that one's.
+        if let Some(path) = &self.front.path {
+            let _ = std::fs::remove_file(path);
+        }
         // Refuse new connections from here on; those in the backlog are
         // reset when the listener closes.
         // SAFETY: plain syscall on a socket we own.
-        unsafe { libc::shutdown(self.front.listener.as_raw_fd(), libc::SHUT_RDWR) };
+        unsafe { libc::shutdown(self.front.listener.fd(), libc::SHUT_RDWR) };
     }
 }
 
@@ -528,6 +574,50 @@ fn wait_closed(shared: &Shared, timeout: Duration) {
 /// deadline. The kernel counts it in SYN-ACK retransmissions: 30 s is five,
 /// which a silent peer answers 31 s in.
 const DEFER_ACCEPT_SECS: libc::c_int = AUTH_TIMEOUT.as_secs() as libc::c_int;
+
+/// What connections are accepted from.
+enum Listener {
+    Tcp(TcpListener),
+    Unix(UnixListener),
+}
+
+impl Listener {
+    fn fd(&self) -> RawFd {
+        match self {
+            Self::Tcp(l) => l.as_raw_fd(),
+            Self::Unix(l) => l.as_raw_fd(),
+        }
+    }
+
+    fn try_clone(&self) -> std::io::Result<Self> {
+        Ok(match self {
+            Self::Tcp(l) => Self::Tcp(l.try_clone()?),
+            Self::Unix(l) => Self::Unix(l.try_clone()?),
+        })
+    }
+}
+
+/// A Unix socket listening at `path`, in place of one nobody serves any more.
+fn unix_listener(path: &Path) -> std::io::Result<UnixListener> {
+    let listener = match UnixListener::bind(path) {
+        Err(e) if e.kind() == ErrorKind::AddrInUse && is_stale(path) => {
+            std::fs::remove_file(path)?;
+            UnixListener::bind(path)?
+        }
+        l => l?,
+    };
+    // As for TCP. There is no `TCP_DEFER_ACCEPT` here: a silent peer holds a
+    // slot until its AUTH deadline.
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
+/// Whether `path` is a socket that refuses connections. Any other error may
+/// be a server that is busy, or that this one may not connect to.
+fn is_stale(path: &Path) -> bool {
+    let socket = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket());
+    socket && UnixStream::connect(path).is_err_and(|e| e.kind() == ErrorKind::ConnectionRefused)
+}
 
 /// A listening socket with `SO_REUSEADDR`, shared by both front ends.
 fn listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
@@ -567,7 +657,7 @@ fn listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
 pub(crate) struct Acceptor {
     /// A clone of the front end's socket, closed by the worker once it is
     /// done with it.
-    listener: TcpListener,
+    listener: Listener,
     shared: Arc<Shared>,
     session: fn(Slot, Instant) -> Box<dyn Session>,
     /// A slot taken for the next connection.
@@ -580,7 +670,7 @@ impl Acceptor {
     }
 
     pub fn fd(&self) -> RawFd {
-        self.listener.as_raw_fd()
+        self.listener.fd()
     }
 
     /// Take a slot under the limit for the next connection, unless one is
@@ -619,20 +709,34 @@ impl Acceptor {
     /// could not be set up, and `WouldBlock` if none is waiting. On an
     /// error the slot goes back.
     pub fn accept(&mut self) -> std::io::Result<Option<NewConn>> {
-        let (stream, remote) = self.listener.accept().inspect_err(|_| self.permit = None)?;
+        let accepted = match &self.listener {
+            Listener::Tcp(l) => l.accept().map(|(s, remote)| (s.into(), Some(remote))),
+            Listener::Unix(l) => l.accept().map(|(s, _)| (s.into(), None)),
+        };
+        let (fd, remote): (OwnedFd, Option<SocketAddr>) =
+            accepted.inspect_err(|_| self.permit = None)?;
         let permit = self.permit.take().expect("admitted before `accept`");
-        debug!(%remote, "connection open");
-        if let Err(e) = stream.set_nodelay(true) {
-            debug!(%remote, error = %e, "connection not served");
-            return Ok(None);
-        }
+        debug!(
+            remote = remote.map(tracing::field::display),
+            "connection open"
+        );
+        let fd = if remote.is_some() {
+            let stream = TcpStream::from(fd);
+            if let Err(e) = stream.set_nodelay(true) {
+                debug!(error = %e, "connection not served");
+                return Ok(None);
+            }
+            stream.into()
+        } else {
+            fd
+        };
         let shared = &self.shared;
         // Held until the connection is done, whatever the reason.
         let slot = permit.into_slot(shared.clone());
         // The handshake, and on TCP the AUTH, must be done by then.
         let first = Instant::now() + shared.auth_timeout;
         Ok(Some(NewConn {
-            fd: stream.into(),
+            fd,
             front: shared.id,
             tls: shared.tls.clone(),
             session: (self.session)(slot, first),
@@ -1130,14 +1234,13 @@ pub fn dispatch(
 ) {
     match Op::from_u8(op) {
         Some(Op::Get) => match cache.get_in(body, guard) {
-            Some(e) if e.value().len() > MAX_RESPONSE => out.frame(
-                Status::TooLarge as u8,
-                Bytes::from(format!(
-                    "response of {} bytes exceeds the limit",
-                    e.value().len()
-                )),
-            ),
-            Some(e) => value(&e, out),
+            Some(e) => match e.value() {
+                v if v.len() > MAX_RESPONSE => out.frame(
+                    Status::TooLarge as u8,
+                    Bytes::from(format!("response of {} bytes exceeds the limit", v.len())),
+                ),
+                v => value(&e, v, out),
+            },
             None => out.header(Status::NotFound as u8, 0),
         },
         Some(Op::Set | Op::SetEx | Op::SetXf) => match set_body(op, body) {
@@ -1213,13 +1316,12 @@ fn lease(
             });
         }
         match cache.lease_get_in(key, u64::from(ms), guard) {
-            Leased::Hit(e) if HEADER_LEN + e.value().len() <= room => value(&e, out),
-            Leased::Hit(e) => {
-                let l = e.value().len();
-                refuse(out, Status::TooLarge, room, || {
-                    format!("response of {l} bytes exceeds the limit")
-                })
-            }
+            Leased::Hit(e) => match e.value() {
+                v if HEADER_LEN + v.len() <= room => value(&e, v, out),
+                v => refuse(out, Status::TooLarge, room, || {
+                    format!("response of {} bytes exceeds the limit", v.len())
+                }),
+            },
             Leased::Won(token) => u64_answer(out, Status::Lease, token),
             Leased::Wait(ms) => {
                 out.header(Status::Retry as u8, 4);
@@ -1460,13 +1562,15 @@ fn gets_fitted(found: &[Option<EntryRef<'_>>], later: usize, out: &mut FrameWrit
     for (i, e) in found.iter().enumerate() {
         let room = room(out, mark, later + found.len() - i - 1);
         match e {
-            Some(e) if HEADER_LEN + e.value().len() <= room => value(e, out),
-            Some(e) => {
-                let l = e.value().len();
-                refuse(out, Status::TooLarge, room, || {
-                    format!("value of {l} bytes does not fit in the rest of the batch's response")
-                })
-            }
+            Some(e) => match e.value() {
+                v if HEADER_LEN + v.len() <= room => value(e, v, out),
+                v => refuse(out, Status::TooLarge, room, || {
+                    format!(
+                        "value of {} bytes does not fit in the rest of the batch's response",
+                        v.len()
+                    )
+                }),
+            },
             None => out.header(Status::NotFound as u8, 0),
         }
     }
@@ -1479,8 +1583,9 @@ fn gets_fitted(found: &[Option<EntryRef<'_>>], later: usize, out: &mut FrameWrit
 fn taken(e: Option<EntryRef<'_>>, out: &mut FrameWriter) {
     match e {
         Some(e) => {
-            debug_assert!(e.value().len() <= MAX_RESPONSE);
-            value(&e, out)
+            let v = e.value();
+            debug_assert!(v.len() <= MAX_RESPONSE);
+            value(&e, v, out)
         }
         None => out.header(Status::NotFound as u8, 0),
     }
@@ -1533,12 +1638,19 @@ fn stored(r: std::result::Result<(), TooLarge>, metrics: &Metrics, out: &mut Fra
 /// of the next one ([`Entry::prefetch_rest`]).
 const VALUES_AHEAD: usize = 4;
 
-/// An `Ok` frame carrying `e`'s value: copied while shorter than
+/// An `Ok` frame carrying `v`, the value of `e`: copied while shorter than
 /// [`COPY_VALUE_BELOW`], referenced from the cache entry (and read in place
-/// by `writev`) once it is not.
+/// by `writev`) once it is not. Read once by the caller, which has looked at
+/// its length: a counter's can be longer the next time.
 #[inline]
-fn value(e: &Entry, out: &mut FrameWriter) {
-    let v = e.value();
+fn value(e: &Entry, v: Value<'_>, out: &mut FrameWriter) {
+    let v = match v {
+        Value::Bytes(v) => v,
+        Value::Number(n) => {
+            out.header(Status::Ok as u8, n.len());
+            return out.put_slice(&n);
+        }
+    };
     out.header(Status::Ok as u8, v.len());
     if v.len() < COPY_VALUE_BELOW {
         out.put_slice(v);
@@ -1651,7 +1763,7 @@ fn batch(body: &[u8], cache: &Cache, metrics: &Metrics, out: &mut FrameWriter) {
                             e.prefetch_rest();
                         }
                         match e {
-                            Some(e) => value(e, out),
+                            Some(e) => value(e, e.value(), out),
                             None => out.header(Status::NotFound as u8, 0),
                         }
                     }
@@ -2467,6 +2579,70 @@ mod tests {
             .err()
             .expect("empty token");
         assert!(matches!(err, Error::EmptyToken), "{err}");
+    }
+
+    /// A Unix socket at `path`, on a cache of its own.
+    fn at(path: &Path) -> Result<Running> {
+        let cache = Arc::new(Cache::for_tests(16 << 20, 1));
+        Server::bind_unix(path, cache, opts()).map(Server::start)
+    }
+
+    /// The file of a Unix socket goes with its server. One that is left is
+    /// replaced; one in use, and what is not a socket, are not.
+    #[test]
+    fn a_unix_socket_takes_only_a_stale_place() {
+        let path = std::env::temp_dir().join(format!("oxicache-place-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        // As a killed server leaves it.
+        drop(UnixListener::bind(&path).unwrap());
+        assert!(path.exists());
+        let s = at(&path).unwrap();
+        let in_use = |e: Error| match e {
+            Error::BindUnix { path: p, source } => {
+                p == path && source.kind() == ErrorKind::AddrInUse
+            }
+            _ => false,
+        };
+        assert!(at(&path).err().is_some_and(in_use));
+        UnixStream::connect(&path).unwrap();
+        s.shutdown();
+        assert!(!path.exists());
+        std::fs::write(&path, b"my data").unwrap();
+        assert!(at(&path).err().is_some_and(in_use));
+        assert_eq!(std::fs::read(&path).unwrap(), b"my data");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// Requests are served though their client has hung up, which on a Unix
+    /// socket the poll reports at once, like a reset, with all of them unread.
+    #[test]
+    fn a_unix_client_may_write_and_leave() {
+        let path = std::env::temp_dir().join(format!("oxicache-leave-{}", std::process::id()));
+        let s = at(&path).unwrap();
+        let frame = |out: &mut Vec<u8>, op: Op, body: &[u8]| {
+            out.extend(wire::encode_header(op as u8, body.len()));
+            out.extend(body);
+        };
+        for i in 0..200 {
+            let mut bytes = Vec::new();
+            frame(&mut bytes, Op::Auth, b"t");
+            for j in 0..20 {
+                let key = format!("{i}/{j}");
+                frame(
+                    &mut bytes,
+                    Op::Set,
+                    &wire::encode_set(key.as_bytes(), &[7; 1000]),
+                );
+            }
+            let mut c = UnixStream::connect(&path).unwrap();
+            std::io::Write::write_all(&mut c, &bytes).unwrap();
+            drop(c);
+            let end = Instant::now() + Duration::from_secs(5);
+            while s.shared.cache.len() < (i + 1) * 20 || s.open_connections() > 0 {
+                assert!(Instant::now() < end, "{} stored", s.shared.cache.len());
+                std::thread::yield_now();
+            }
+        }
     }
 
     /// Dropping the handle closes the listener and every connection before

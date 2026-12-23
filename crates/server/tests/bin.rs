@@ -24,6 +24,7 @@ fn cmd(args: &[&str], env: &[(&str, &str)]) -> Command {
     c.args(args)
         .env_remove("OXICACHE_TCP_ADDR")
         .env_remove("OXICACHE_HTTP_ADDR")
+        .env_remove("OXICACHE_UNIX_SOCKET")
         .env_remove("OXICACHE_CAPACITY")
         .env_remove("OXICACHE_TOKEN")
         .env_remove("OXICACHE_IDLE_TIMEOUT")
@@ -256,7 +257,8 @@ fn a_snapshot_keeps_the_cache_across_a_restart() {
 
         // One that is damaged costs the entries, not the start.
         let whole = std::fs::read(&file).unwrap();
-        std::fs::write(&file, &whole[..whole.len() - 1]).unwrap();
+        // The file ends in padding up to a page, which nobody would miss.
+        std::fs::write(&file, &whole[..whole.len() - 4096]).unwrap();
         let r = start(&env);
         assert!(r.log.contains("only partly loaded"), "{}", r.log);
         drop(r);
@@ -271,6 +273,32 @@ fn a_snapshot_keeps_the_cache_across_a_restart() {
         assert_eq!(std::fs::read(&file).unwrap(), b"my data");
         std::fs::remove_dir_all(&dir).unwrap();
     }
+}
+
+/// `--unix-socket` is one more way to the same cache, open before the
+/// server says it listens, and gone with it.
+#[test]
+fn a_unix_socket_reaches_the_cache() {
+    let dir = scratch(env!("CARGO_TARGET_TMPDIR"), "unix");
+    let path = dir.join("sock");
+    let mut r = start(&[("OXICACHE_UNIX_SOCKET", path.to_str().unwrap())]);
+    r.log_until("listening (unix) addr=");
+    let mut s = std::os::unix::net::UnixStream::connect(&path).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let set = wire::encode_set(b"k", b"v");
+    assert_eq!(auth(&mut s, b"t").0, Status::Ok);
+    s.write_all(&wire::encode_header(Op::Set as u8, set.len()))
+        .unwrap();
+    s.write_all(&set).unwrap();
+    let mut hdr = [0u8; wire::HEADER_LEN];
+    s.read_exact(&mut hdr).unwrap();
+    assert_eq!(wire::decode_header(&hdr), (Status::Ok as u8, 0));
+    let (_conn, status, value) = get(r.addr, b"k");
+    assert_eq!((status, &value[..]), (Status::Ok, &b"v"[..]));
+    let (ok, log) = r.signal("TERM");
+    assert!(ok, "{log}");
+    assert!(!path.exists());
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// A server started before the one it replaces is done waits for it and
