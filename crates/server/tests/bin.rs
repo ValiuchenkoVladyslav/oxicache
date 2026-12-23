@@ -18,6 +18,7 @@ struct Running {
     log: String,
 }
 
+/// The server with `args` and `env`, in zone `a` unless they say otherwise.
 fn cmd(args: &[&str], env: &[(&str, &str)]) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_oxicache-server"));
     c.args(args)
@@ -29,6 +30,8 @@ fn cmd(args: &[&str], env: &[(&str, &str)]) -> Command {
         .env_remove("OXICACHE_MAX_CONNS")
         .env_remove("OXICACHE_TLS_CERT")
         .env_remove("OXICACHE_SNAPSHOT")
+        .env_remove("OXICACHE_NAME")
+        .env("OXICACHE_ZONE", "a")
         .env_remove("RUST_LOG")
         .envs(env.iter().copied())
         .stdout(Stdio::piped())
@@ -130,20 +133,35 @@ impl Running {
     }
 }
 
-/// AUTH with `token`, then GET `key`, on a fresh connection.
-fn get_as(addr: SocketAddr, token: &[u8], key: &[u8]) -> (TcpStream, Status, Vec<u8>) {
-    let mut s = TcpStream::connect(addr).unwrap();
-    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+/// AUTH with `token` on `s`: the status, and who the server says it is or why
+/// it refused.
+fn auth(s: &mut (impl Read + Write), token: &[u8]) -> (Status, Vec<u8>) {
     s.write_all(&wire::encode_header(Op::Auth as u8, token.len()))
         .unwrap();
     s.write_all(token).unwrap();
     let mut hdr = [0u8; wire::HEADER_LEN];
     s.read_exact(&mut hdr).unwrap();
     let (status, len) = wire::decode_header(&hdr);
-    if status != Status::Ok as u8 {
-        let mut out = vec![0u8; len];
-        s.read_exact(&mut out).unwrap();
-        return (s, Status::from_u8(status).unwrap(), out);
+    let mut body = vec![0u8; len];
+    s.read_exact(&mut body).unwrap();
+    (Status::from_u8(status).unwrap(), body)
+}
+
+/// Who the server at `addr` says it is.
+fn identity(addr: SocketAddr) -> wire::Identity {
+    let mut s = TcpStream::connect(addr).unwrap();
+    let (status, body) = auth(&mut s, b"t");
+    assert_eq!(status, Status::Ok);
+    wire::Identity::decode(&body).unwrap()
+}
+
+/// AUTH with `token`, then GET `key`, on a fresh connection.
+fn get_as(addr: SocketAddr, token: &[u8], key: &[u8]) -> (TcpStream, Status, Vec<u8>) {
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let (status, body) = auth(&mut s, token);
+    if status != Status::Ok {
+        return (s, status, body);
     }
     s.write_all(&wire::encode_header(Op::Get as u8, key.len()))
         .unwrap();
@@ -408,6 +426,45 @@ fn token_is_required_and_non_empty() {
     }
 }
 
+/// Told to every client that authenticates, and in the log.
+#[test]
+fn a_server_says_who_it_is() {
+    let mut host = [0u8; 256];
+    assert_eq!(
+        // SAFETY: the buffer is as long as it is said to be.
+        unsafe { libc::gethostname(host.as_mut_ptr().cast(), host.len()) },
+        0
+    );
+    let host = std::ffi::CStr::from_bytes_until_nul(&host).unwrap();
+    let r = start(&[("OXICACHE_CAPACITY", "1M"), ("OXICACHE_ZONE", "eu-1a")]);
+    let first = identity(r.addr);
+    assert_eq!(
+        (&*first.name, &*first.zone, &*first.version),
+        (host.to_str().unwrap(), "eu-1a", env!("CARGO_PKG_VERSION"))
+    );
+    assert_eq!(identity(r.addr), first, "the same for every connection");
+    let instance = format!("instance={:016x}", first.instance);
+    assert!(r.log.contains(&instance), "{}", r.log);
+
+    let named = &["--name", "cache-0", "--zone", "b"];
+    let r = start_with(
+        named,
+        &[("OXICACHE_CAPACITY", "1M"), ("OXICACHE_NAME", "x")],
+    );
+    let second = identity(r.addr);
+    assert_eq!((&*second.name, &*second.zone), ("cache-0", "b"));
+    assert_ne!(second.instance, first.instance, "of its own at each start");
+}
+
+#[test]
+fn the_zone_is_required() {
+    let mut c = cmd(&["--token", "t"], &[]);
+    let out = c.env_remove("OXICACHE_ZONE").output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("--zone"), "{err}");
+}
+
 #[test]
 fn rejects_bad_values_naming_the_flag() {
     let token = ("OXICACHE_TOKEN", "t");
@@ -424,6 +481,10 @@ fn rejects_bad_values_naming_the_flag() {
         ("idle-timeout", "1.5"),
         ("max-conns", "0"),
         ("max-conns", "-1"),
+        ("zone", ""),
+        ("zone", "a b"),
+        ("name", ""),
+        ("name", "a;b"),
     ] {
         // Flag and variable share one parser; the variable's path is the
         // one a container takes, and its error must still name the flag.
@@ -485,13 +546,8 @@ fn http_front_end_serves_alongside_tcp() {
     assert_eq!(http(h, "POST", "/set", Some("t0k"), &set), (200, vec![]));
     // The same cache is behind both front ends.
     let mut s = TcpStream::connect(r.addr).unwrap();
-    let auth = b"t0k";
-    s.write_all(&wire::encode_header(Op::Auth as u8, auth.len()))
-        .unwrap();
-    s.write_all(auth).unwrap();
+    assert_eq!(auth(&mut s, b"t0k").0, Status::Ok);
     let mut hdr = [0u8; wire::HEADER_LEN];
-    s.read_exact(&mut hdr).unwrap();
-    assert_eq!(wire::decode_header(&hdr).0, Status::Ok as u8);
     s.write_all(&wire::encode_header(Op::Get as u8, 1)).unwrap();
     s.write_all(b"k").unwrap();
     s.read_exact(&mut hdr).unwrap();
@@ -574,15 +630,22 @@ fn the_open_file_limit_is_raised_to_what_max_conns_takes() {
 }
 
 const SERVER_PEM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/tls/server.pem");
+/// Another certificate for the same names, which vouches for itself.
+const RENEWED_PEM: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../testdata/tls/renewed.pem"
+);
 const CA_PEM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/tls/ca.pem");
 
-/// A blocking TLS stream to `addr`, trusting the fixture CA.
+/// A blocking TLS stream to `addr`, trusting the fixtures.
 fn tls_connect(addr: SocketAddr) -> rustls::StreamOwned<rustls::ClientConnection, TcpStream> {
     use rustls_pki_types::pem::PemObject;
     let mut roots = rustls::RootCertStore::empty();
-    roots
-        .add(rustls_pki_types::CertificateDer::from_pem_file(CA_PEM).unwrap())
-        .unwrap();
+    for trusted in [CA_PEM, RENEWED_PEM] {
+        roots
+            .add(rustls_pki_types::CertificateDer::from_pem_file(trusted).unwrap())
+            .unwrap();
+    }
     #[allow(deprecated)] // ring: see server_config in src/tls.rs
     let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
         rustls::crypto::ring::default_provider(),
@@ -610,12 +673,8 @@ fn tls_cert_enables_tls_on_both_listeners() {
     ]);
     let h = r.http_addr();
     let mut s = tls_connect(r.addr);
-    s.write_all(&wire::encode_header(Op::Auth as u8, 1))
-        .unwrap();
-    s.write_all(b"t").unwrap();
+    assert_eq!(auth(&mut s, b"t").0, Status::Ok);
     let mut hdr = [0u8; wire::HEADER_LEN];
-    s.read_exact(&mut hdr).unwrap();
-    assert_eq!(wire::decode_header(&hdr), (Status::Ok as u8, 0));
     s.write_all(&wire::encode_header(Op::Ping as u8, 0))
         .unwrap();
     s.read_exact(&mut hdr).unwrap();
@@ -650,6 +709,57 @@ fn tls_cert_enables_tls_on_both_listeners() {
         "{log}"
     );
     assert!(log.contains("server.pem"), "{log}");
+}
+
+/// SIGHUP has new connections served the certificate now in the file, keeps
+/// the old one if that cannot be read, and never ends the server.
+#[test]
+fn sighup_reloads_the_certificate() {
+    let dir = scratch(env!("CARGO_TARGET_TMPDIR"), "sighup");
+    let pem = dir.join("server.pem");
+    std::fs::copy(SERVER_PEM, &pem).unwrap();
+    let mut r = start(&[
+        ("OXICACHE_CAPACITY", "1M"),
+        ("OXICACHE_TLS_CERT", pem.to_str().unwrap()),
+    ]);
+    let hangup = |r: &Running| {
+        let pid = r.child.id() as libc::pid_t;
+        // SAFETY: plain syscall, for a child not yet waited for.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGHUP) }, 0);
+    };
+    let served = |r: &Running| {
+        let mut s = tls_connect(r.addr);
+        assert_eq!(auth(&mut s, b"t").0, Status::Ok);
+        let cert = s.conn.peer_certificates().unwrap()[0].as_ref().to_vec();
+        (s, cert)
+    };
+    let (mut open, old) = served(&r);
+
+    std::fs::write(&pem, "not a certificate").unwrap();
+    hangup(&r);
+    r.log_until("keeping the old certificate");
+    assert_eq!(served(&r).1, old);
+
+    std::fs::copy(RENEWED_PEM, &pem).unwrap();
+    hangup(&r);
+    r.log_until("certificate reloaded");
+    assert_ne!(served(&r).1, old);
+    // One that was open is not disturbed.
+    open.write_all(&wire::encode_header(Op::Ping as u8, 0))
+        .unwrap();
+    let mut hdr = [0u8; wire::HEADER_LEN];
+    open.read_exact(&mut hdr).unwrap();
+    assert_eq!(wire::decode_header(&hdr), (Status::Ok as u8, 0));
+    drop(open);
+    let (ok, log) = r.interrupt();
+    assert!(ok, "{log}");
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    // Without TLS there is nothing to do, and it is no reason to stop.
+    let mut r = start(&[("OXICACHE_CAPACITY", "1M")]);
+    hangup(&r);
+    r.log_until("nothing to reload");
+    assert_eq!(get(r.addr, b"k").1, Status::NotFound);
 }
 
 #[test]

@@ -1,36 +1,38 @@
-//! A cluster of independent servers, the way a memcached client uses one:
-//! every key belongs to exactly one server, picked by consistent hashing
-//! (the ring in `src/ring.rs`), and the servers know nothing of each other.
-//! There is no replication and no data failover: a key that moves to
-//! another server is cold there.
+//! A cluster of independent servers, the way memcached clients use them: the
+//! client picks the server for every key by consistent hashing (the ring in
+//! `src/ring.rs`), and the servers know nothing of each other.
+//!
+//! Every server says what it is called and which zone it is in. The servers of
+//! one zone split the keys; each zone holds them all, so that when one cannot
+//! answer another can. Which zone a request goes to is in `src/route.rs`;
+//! here is who the servers are ([`View`]), how that is kept up to date
+//! ([`Inner::settle`]), and which of them are up ([`Failover`]).
 
-use std::cell::OnceCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
 use std::num::NonZeroU32;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, PoisonError, RwLock, Weak};
 use std::time::Duration;
 
-use bytes::{BufMut, Bytes, BytesMut};
 use oxicache_wire::{self as wire, Op, Status};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use tokio::sync::Notify;
+use tokio::sync::{Mutex, Notify, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-use crate::cmd::{Bucket, Decode, Incr, Pending, TakeTokens};
+use crate::cmd::{Bucket, Incr, TakeTokens};
 use crate::dns::{Answer, Dns, Members};
 use crate::ring::Ring;
-use crate::{
-    Addr, Batch, Body, Client, Error, Expiry, Get, Outcome, Reply, Result, Set, Tcp, lz4, ttl_ms,
-};
+use crate::route::Via;
+use crate::{Addr, Body, Client, Error, Expiry, Get, Reply, Result, Set, Tcp, lz4, ttl_ms};
 
 /// What a cluster does with a server it cannot reach, as memcached
 /// clients that eject hosts do: after `failures` connection failures in a
 /// row (refused, reset, closed) the server is dropped from the ring, so its
-/// keys go to the next server round, and `retry` later it is let back in.
+/// keys go to the other servers of its zone, and `retry` later it is let back
+/// in. When a zone has no server left, requests go to the other zones.
 /// One answer of any kind (a value, a miss, even a refusal) puts it back at
 /// once and clears the count.
 ///
@@ -71,13 +73,11 @@ impl Default for Failover {
     }
 }
 
-/// One server of a cluster: its client, and what the failure policy knows
-/// about it.
-struct Node {
-    /// The server's name on the ring.
-    name: Box<str>,
+/// The server at one address: its client, and what the failure policy knows
+/// about it. Who it is, it says itself ([`Client::who`]).
+pub(crate) struct Node {
     addr: Addr,
-    client: Client,
+    pub(crate) client: Client,
     /// The client's [`setbacks`](Client::setbacks) count as of the last
     /// failure counted, so that the other calls that failed with it are
     /// not counted again.
@@ -87,6 +87,9 @@ struct Node {
     /// word, so an answering call and a failing call cannot interleave into
     /// "dropped, with a clear count", which no later answer would clear.
     health: AtomicU64,
+    /// Bytes of the requests to it that nobody waits for; see
+    /// `src/route.rs`.
+    pub(crate) behind: AtomicUsize,
 }
 
 /// Bits of [`Node::health`] holding the retry deadline; the rest count the
@@ -122,7 +125,7 @@ impl Node {
     /// has a drop-out deadline at all: a healthy server's is 0, which no
     /// reading is below.
     #[inline]
-    fn is_up(&self, now: impl FnOnce() -> u64) -> bool {
+    pub(crate) fn is_up(&self, now: impl FnOnce() -> u64) -> bool {
         let d = deadline(self.health.load(Relaxed));
         d == 0 || d <= now()
     }
@@ -223,13 +226,15 @@ fn retry(policy: Failover) -> u64 {
 
 /// Whether an error says the server is not answering, as opposed to
 /// answering something the call did not want. A refused token counts: the
-/// client behind it is dead, so this server is out until it is replaced.
-fn unreachable(e: &Error) -> bool {
+/// client behind it is dead, so this server is out until it is replaced. So
+/// does one that does not say who it is.
+pub(crate) fn unreachable(e: &Error) -> bool {
     matches!(
         e,
         Error::Io(_)
             | Error::Closed
             | Error::InvalidStatus(_)
+            | Error::Identity(_)
             | Error::Status {
                 status: Status::Unauthorized,
                 ..
@@ -238,105 +243,205 @@ fn unreachable(e: &Error) -> bool {
 }
 
 /// What a [`Cluster::builder`] is given: how to connect to the server at a
-/// host and port, of this name.
-type Open = dyn Fn(&str, u16, &str) -> Tcp + Send + Sync;
+/// host and port.
+type Open = dyn Fn(&str, u16) -> Tcp + Send + Sync;
 
-/// The server `name` at `addr`, not connected yet.
-fn node(open: &Open, name: &str, addr: &Addr) -> Arc<Node> {
+/// The server at `addr`, not connected yet.
+fn node(open: &Open, addr: &Addr, news: &Arc<Notify>) -> Arc<Node> {
     let (host, port) = addr.host_port();
     Arc::new(Node {
-        name: name.into(),
         addr: addr.clone(),
-        client: Client::new(addr.clone(), open(&host, port, name)),
+        client: Client::new(addr.clone(), open(&host, port), news.clone()),
         counted: AtomicU64::new(0),
         health: AtomicU64::new(HEALTHY),
+        behind: AtomicUsize::new(0),
     })
 }
 
-/// A set of servers and the ring over them. Never changed, only replaced as
-/// a whole; a call keeps the servers it started with, and so their
-/// connections, until it is answered.
-struct View {
-    nodes: Box<[Arc<Node>]>,
+/// A server with a place on its zone's ring.
+pub(crate) struct Seat {
+    pub(crate) name: Box<str>,
+    pub(crate) zone: Box<str>,
+    /// The number the client gave who it is: what is sent to it goes to this
+    /// server, or nowhere ([`Client::start`]).
+    pub(crate) who: u64,
+    pub(crate) node: Arc<Node>,
+}
+
+/// The servers that split the keys of one copy, and the ring over them.
+pub(crate) struct Zone {
+    pub(crate) name: Box<str>,
+    /// Empty if every server that says it is in this zone was refused.
+    seats: Box<[Arc<Seat>]>,
     ring: Ring,
 }
 
-impl View {
-    fn new(nodes: Vec<Arc<Node>>) -> Self {
-        let names: Vec<&str> = nodes.iter().map(|n| &*n.name).collect();
-        let ring = Ring::new(&names);
-        Self {
-            nodes: nodes.into(),
-            ring,
-        }
+impl Zone {
+    pub(crate) fn is_up(&self, now: impl Fn() -> u64) -> bool {
+        self.seats.iter().any(|s| s.node.is_up(&now))
     }
 
-    /// Which server owns `key` right now. `now` is called only when a
-    /// server in the way has been dropped, so routing over healthy servers
-    /// never reads the clock.
-    fn index(&self, key: &[u8], now: &impl Fn() -> u64) -> usize {
-        if self.nodes.len() == 1 {
-            return 0;
-        }
-        self.ring.locate(key, |i| self.nodes[i].is_up(now))
+    /// The shortest any of its servers took to answer; see
+    /// [`Client::fastest`].
+    fn fastest(&self) -> u64 {
+        let took = self.seats.iter().map(|s| s.node.client.fastest());
+        took.min().unwrap_or(u64::MAX)
     }
 }
 
-struct Inner {
-    /// Replaced when discovery finds other servers; see [`View`].
+/// The servers of a cluster and their rings. Never changed, only replaced as
+/// a whole; a call keeps the servers it started with, and so their
+/// connections, until it is answered.
+pub(crate) struct View {
+    /// Every address there is, in the order given.
+    nodes: Box<[Arc<Node>]>,
+    /// Those of them that have a place on a ring, in the same order.
+    seats: Box<[Arc<Seat>]>,
+    /// Every zone a server says it is in, by name.
+    pub(crate) zones: Box<[Zone]>,
+}
+
+impl View {
+    fn new(nodes: Vec<Arc<Node>>, seats: Vec<Arc<Seat>>) -> Self {
+        // Those of servers that were refused as well: what the home zone is
+        // does not depend on who is in it.
+        let mut zones: BTreeMap<Box<str>, Vec<Arc<Seat>>> = nodes
+            .iter()
+            .filter_map(|n| Some((n.client.who()?.identity.zone.clone(), Vec::new())))
+            .collect();
+        for seat in &seats {
+            zones
+                .entry(seat.zone.clone())
+                .or_default()
+                .push(seat.clone());
+        }
+        let zone = |(name, seats): (Box<str>, Vec<Arc<Seat>>)| {
+            let names: Vec<&str> = seats.iter().map(|s| &*s.name).collect();
+            Zone {
+                name,
+                ring: Ring::new(&names),
+                seats: seats.into(),
+            }
+        };
+        Self {
+            zones: zones.into_iter().map(zone).collect(),
+            nodes: nodes.into(),
+            seats: seats.into(),
+        }
+    }
+
+    /// Whether some address has no place on a ring: it never answered, or it
+    /// was refused, or it is another of a server that has one.
+    fn has_spare(&self) -> bool {
+        self.seats.len() < self.nodes.len()
+    }
+}
+
+pub(crate) struct Inner {
+    /// Replaced by [`settle`](Self::settle), and by nothing else; see
+    /// [`View`].
     view: RwLock<Arc<View>>,
+    /// Held while the view is made anew: the names more than one server goes
+    /// by, and who they are.
+    refused: Mutex<BTreeMap<Box<str>, String>>,
     failover: Option<Failover>,
+    /// The zone to read from; the fastest if none was given.
+    zone: Option<Box<str>>,
     /// The longest encoded value stored as it is; [`lz4::OFF`] for any.
-    compress_above: usize,
+    pub(crate) compress_above: usize,
     /// What the retry deadline in [`Node::health`] counts milliseconds from.
     epoch: Instant,
     /// Told when a server is dropped, and when the cluster is: what
     /// [`watch`] waits on between lookups, if anything does.
     wake: Arc<Notify>,
+    /// Told when a server says it is another than before, or is dropped, and
+    /// when the cluster is: what [`keep`] waits on.
+    news: Arc<Notify>,
+    /// How many requests are under way that no caller waits for.
+    pub(crate) behind: watch::Sender<usize>,
 }
 
 impl Inner {
-    fn now(&self) -> u64 {
+    pub(crate) fn now(&self) -> u64 {
         self.epoch.elapsed().as_millis() as u64
     }
 
-    fn view(&self) -> Arc<View> {
-        self.view
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+    pub(crate) fn view(&self) -> Arc<View> {
+        self.with_view(Arc::clone)
     }
 
-    /// The server that owns `key` right now.
-    fn pick(&self, key: &[u8]) -> Arc<Node> {
-        let view = self.view.read().unwrap_or_else(PoisonError::into_inner);
-        self.pick_in(&view, key, &|| self.now()).1.clone()
+    pub(crate) fn with_view<T>(&self, f: impl FnOnce(&Arc<View>) -> T) -> T {
+        f(&self.view.read().unwrap_or_else(PoisonError::into_inner))
     }
 
-    /// The server of `view` that owns `key` right now, and its index.
-    fn pick_in<'a>(
+    /// The server of `zone` that has `key` right now, its place there, and
+    /// whether it is up; if the whole zone is down, the key's own server.
+    /// `None` if the zone has none. `now` is called only when a server in the
+    /// way has been dropped, so routing over healthy servers never reads the
+    /// clock.
+    pub(crate) fn seat<'a>(
         &self,
-        view: &'a View,
+        zone: &'a Zone,
         key: &[u8],
         now: &impl Fn() -> u64,
-    ) -> (usize, &'a Arc<Node>) {
+    ) -> Option<(usize, &'a Arc<Seat>, bool)> {
         loop {
-            let at = view.index(key, now);
-            let node = &view.nodes[at];
-            // Dropped just now: the key may have moved.
-            if !node.unreported(self) {
-                return (at, node);
+            let at = match zone.seats.len() {
+                0 => return None,
+                1 => 0,
+                _ => zone.ring.locate(key, |i| zone.seats[i].node.is_up(now)),
+            };
+            let seat = &zone.seats[at];
+            if !seat.node.unreported(self) {
+                return Some((at, seat, seat.node.is_up(now)));
             }
-            self.wake.notify_one();
+            // Dropped just now: the key may have moved.
+            self.dropped();
         }
     }
 
+    /// The zone to read from, and to have written before a write is done: the
+    /// one given or the fastest, or if that is down the one after it.
+    pub(crate) fn own(&self, view: &View) -> usize {
+        let zones = &view.zones;
+        if zones.len() == 1 {
+            return 0;
+        }
+        let given = |name: &str| zones.iter().position(|z| &*z.name == name);
+        let at = match self.zone.as_deref().and_then(given) {
+            Some(at) => at,
+            // Of those that are up; and before any was timed, the home zone.
+            None => {
+                let up = (0..zones.len()).filter(|&at| zones[at].is_up(|| self.now()));
+                up.min_by_key(|&at| zones[at].fastest()).unwrap_or(0)
+            }
+        };
+        if zones[at].is_up(|| self.now()) {
+            at
+        } else {
+            self.other(view, at).unwrap_or(at)
+        }
+    }
+
+    /// The zone to turn to when `own` does not have it: the first by name that
+    /// is up, which is the home zone unless that is the one.
+    pub(crate) fn other(&self, view: &View, own: usize) -> Option<usize> {
+        (0..view.zones.len()).find(|&at| at != own && view.zones[at].is_up(|| self.now()))
+    }
+
+    /// A server was dropped: DNS may know where it is now, and another
+    /// address of the same server may do.
+    fn dropped(&self) {
+        self.wake.notify_one();
+        self.news.notify_one();
+    }
+
     /// Feed one call's outcome to the failure policy.
-    fn note<T>(&self, node: &Node, result: &Result<T>) {
+    pub(crate) fn note<T>(&self, node: &Node, result: &Result<T>) {
         match result {
             Err(e) if unreachable(e) => {
                 if node.new_setback() && node.failed(self.failover, self.now()) {
-                    self.wake.notify_one();
+                    self.dropped();
                 }
             }
             // Refused here, unsent: it says nothing about the server.
@@ -345,36 +450,191 @@ impl Inner {
         }
     }
 
-    /// Put `joined` on the ring and take the servers named in `left` off
-    /// it; the others keep their connection and their health. One in both
-    /// is replaced: it moved, or its client was dead.
-    fn swap(&self, joined: Vec<Arc<Node>>, left: &BTreeSet<String>) {
-        // Only `watch` replaces the view, so it is still this one below.
-        let mut nodes: Vec<_> = self
-            .view()
-            .nodes
-            .iter()
-            .filter(|n| !left.contains(&*n.name))
-            .cloned()
-            .collect();
+    /// Give every server that says who it is its place, by what they say now.
+    pub(crate) async fn settle(&self) {
+        self.replace(Vec::new(), &BTreeSet::new()).await;
+    }
+
+    /// Add the servers `joined` and take those at the addresses in `left` out;
+    /// the others keep their connection and their health. Then
+    /// [`settle`](Self::settle).
+    ///
+    /// One name is one server. A name that comes from several addresses is one
+    /// server with as many addresses if the instance is the same, and one of
+    /// them is used. If it is not, all of them are asked anew: a server that
+    /// moved no longer answers at its old address. If more than one does, two
+    /// servers were given one name, and since no client could say which has
+    /// the keys, none of them is used until that changes.
+    async fn replace(&self, joined: Vec<Arc<Node>>, left: &BTreeSet<Addr>) {
+        // One at a time, and the view does not change meanwhile.
+        let mut refused = self.refused.lock().await;
+        let old = self.view();
+        let mut nodes: Vec<_> = old.nodes.to_vec();
+        nodes.retain(|n| !left.contains(&n.addr));
         nodes.extend(joined);
-        let view = Arc::new(View::new(nodes));
+
+        let mut named: BTreeMap<Box<str>, Vec<usize>> = BTreeMap::new();
+        for (at, node) in nodes.iter().enumerate() {
+            if let Some(who) = node.client.who() {
+                let name = who.identity.name.clone();
+                named.entry(name).or_default().push(at);
+            }
+        }
+        let mut seated = BTreeSet::new();
+        let mut now_refused = BTreeMap::new();
+        for (name, at) in named {
+            match self.choose(&old, &nodes, &name, &at).await {
+                Ok(at) => _ = seated.insert(at),
+                Err(who) => {
+                    if refused.get(&name) != Some(&who) {
+                        #[cfg(feature = "tracing")]
+                        tracing::error!("{who}");
+                    }
+                    now_refused.insert(name, who);
+                }
+            }
+        }
+        *refused = now_refused;
+
+        // Read again, together: one that became another meanwhile is news,
+        // and has this done over.
+        let mut names = BTreeSet::new();
+        let seats: Vec<_> = seated
+            .into_iter()
+            .filter_map(|at| {
+                let node = &nodes[at];
+                let who = node.client.who()?;
+                names.insert(who.identity.name.clone()).then(|| {
+                    Arc::new(Seat {
+                        name: who.identity.name.clone(),
+                        zone: who.identity.zone.clone(),
+                        who: who.number,
+                        node: node.clone(),
+                    })
+                })
+            })
+            .collect();
+        let view = Arc::new(View::new(nodes, seats));
         *self.view.write().unwrap_or_else(PoisonError::into_inner) = view;
     }
+
+    /// Which of the servers `at` is the one called `name`, or why none is.
+    async fn choose(
+        &self,
+        old: &View,
+        nodes: &[Arc<Node>],
+        name: &str,
+        at: &[usize],
+    ) -> std::result::Result<usize, String> {
+        let [first, _, ..] = *at else {
+            return Ok(at[0]);
+        };
+        // The one that has the place keeps it if nothing speaks against it.
+        let has_it = |&at: &usize| {
+            let mut seats = old.seats.iter();
+            seats.any(|s| &*s.name == name && Arc::ptr_eq(&s.node, &nodes[at]))
+        };
+        let instances = |at: &[usize]| -> BTreeSet<u64> {
+            let who = at.iter().filter_map(|&at| nodes[at].client.who());
+            who.map(|w| w.identity.instance).collect()
+        };
+        let mut at = at.to_vec();
+        if instances(&at).len() > 1 {
+            let mut asked = JoinSet::new();
+            for &at in &at {
+                let node = nodes[at].clone();
+                asked.spawn(async move { (at, there(&node).await) });
+            }
+            let mut up = Vec::new();
+            while let Some(answer) = asked.join_next().await {
+                let (at, answered) = joined(answer);
+                let who = nodes[at].client.who();
+                if answered && who.is_some_and(|w| &*w.identity.name == name) {
+                    up.push(at);
+                }
+            }
+            up.sort_unstable();
+            if instances(&up).len() > 1 {
+                let addrs: Vec<_> = up.iter().map(|&at| nodes[at].addr.to_string()).collect();
+                return Err(format!(
+                    "servers refused: those at {} are all named {name:?}",
+                    addrs.join(" and ")
+                ));
+            }
+            if !up.is_empty() {
+                at = up;
+            }
+        } else {
+            let now = self.now();
+            let up = at.iter().filter(|&&at| nodes[at].is_up(|| now));
+            let up: Vec<_> = up.copied().collect();
+            if !up.is_empty() {
+                at = up;
+            }
+        }
+        let kept = at.iter().copied().find(has_it);
+        Ok(kept.or(at.first().copied()).unwrap_or(first))
+    }
+}
+
+/// Whether a server answers a ping in reasonable time.
+async fn there(node: &Node) -> bool {
+    let ping = tokio::time::timeout(JOIN_TIMEOUT, node.client.ping()).await;
+    matches!(ping, Ok(Ok(())))
 }
 
 impl Drop for Inner {
     fn drop(&mut self) {
-        self.wake.notify_one();
+        self.dropped();
+    }
+}
+
+/// Keep the rings at what the servers say of themselves, and every `retry`
+/// ask those without a place on one: it may be up by now, or have a name of
+/// its own. Ends once the cluster is gone.
+async fn keep(inner: Weak<Inner>, news: Arc<Notify>, retry: Duration) {
+    let mut asked = Instant::now();
+    loop {
+        let due = {
+            let Some(inner) = inner.upgrade() else { return };
+            inner.with_view(|v| v.has_spare())
+        };
+        let ask = tokio::select! {
+            () = tokio::time::sleep_until(asked + retry), if due => true,
+            () = news.notified() => false,
+        };
+        let Some(inner) = inner.upgrade() else { return };
+        if ask {
+            let view = inner.view();
+            let mut pings = JoinSet::new();
+            for node in &view.nodes {
+                if !view.seats.iter().any(|s| Arc::ptr_eq(&s.node, node)) {
+                    let node = node.clone();
+                    pings.spawn(async move {
+                        if there(&node).await {
+                            node.answered();
+                        }
+                    });
+                }
+            }
+            while pings.join_next().await.is_some() {}
+            asked = Instant::now();
+        }
+        inner.settle().await;
     }
 }
 
 /// The least time between two lookups when failing servers ask for them;
 /// a second failure within it waits for its end.
 const LOOKUP_GAP: Duration = Duration::from_secs(5);
-/// How long a server that DNS added may take to answer a ping before it
-/// goes on the ring as one that is down.
+/// How long a server may take to answer a ping before the others go on
+/// without it: when a cluster connects, and when DNS adds one.
 const JOIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a cluster of which no server answers takes to say so, unless they
+/// all fail before.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+/// The longest wait [`keep`] is given: none a clock could not add.
+const RETRY_MAX: Duration = Duration::from_secs(365 * 24 * 3600);
 
 /// Look `dns` up again `refresh` after the last scheduled lookup, and
 /// sooner when a server is dropped, and keep the ring at what [`Members`]
@@ -386,6 +646,9 @@ async fn watch(
     open: Box<Open>,
     first: Answer,
 ) {
+    let Some(news) = inner.upgrade().map(|i| i.news.clone()) else {
+        return;
+    };
     let mut members = Members::new(&first.servers, dns.remove_after);
     let mut refresh = first.refresh;
     let mut last = Instant::now();
@@ -429,10 +692,8 @@ async fn watch(
         {
             let Some(inner) = inner.upgrade() else { return };
             for node in &inner.view().nodes {
-                if node.client.is_dead() && change.left.insert(node.name.to_string()) {
-                    change
-                        .joined
-                        .push((node.name.to_string(), node.addr.clone()));
+                if node.client.is_dead() && change.left.insert(node.addr.clone()) {
+                    change.joined.push(node.addr.clone());
                 }
             }
         }
@@ -440,14 +701,13 @@ async fn watch(
             continue;
         }
         let mut pings = JoinSet::new();
-        for (name, at) in &change.joined {
-            let node = node(&*open, name, at);
+        for addr in &change.joined {
+            let node = node(&*open, addr, &news);
             pings.spawn(async move {
-                let ping = tokio::time::timeout(JOIN_TIMEOUT, node.client.ping()).await;
-                let up = matches!(ping, Ok(Ok(())));
+                let up = there(&node).await;
                 #[cfg(feature = "tracing")]
                 if !up {
-                    tracing::warn!(server = %node.name, ?ping, "a server joins down");
+                    tracing::warn!(server = %node.addr, "a server joins down");
                 }
                 (node, up)
             });
@@ -457,52 +717,75 @@ async fn watch(
         for (node, _) in joined.iter().filter(|(_, up)| !up) {
             node.start_down(inner.failover, inner.now());
         }
-        inner.swap(joined.into_iter().map(|(n, _)| n).collect(), &change.left);
+        let nodes = joined.into_iter().map(|(n, _)| n).collect();
+        inner.replace(nodes, &change.left).await;
         #[cfg(feature = "tracing")]
         tracing::info!(joined = ?change.joined, left = ?change.left, "servers changed");
     }
 }
 
-/// One or more servers with the keyspace spread over them: each key goes to
-/// the server the ring gives it.
+/// One or more servers with the keyspace spread over them, in one or more
+/// zones that each hold all of it.
 ///
 /// Cheap to clone, shared by any number of tasks, one pipelined connection
 /// per server.
 ///
-/// A server is a name and an address, `("cache-0", "10.0.0.1:4433")`. The
-/// name places its keys on the ring, hashed as it is, case included; any
-/// text will do but the empty one. The address only says where this client
-/// connects. So every client of one cluster must be given the same names,
-/// or they will not agree on where a key lives, while each may reach the
-/// servers its own way: TypeScript ones over HTTP use another port, and
-/// clients elsewhere maybe other host names. [`discover`](Self::discover)
-/// takes the servers from DNS and follows it.
+/// It is given addresses, and the servers say the rest: each has a name, which
+/// places its keys on the ring of its zone, and a zone. So all clients agree on
+/// where a key lives however each of them reaches the servers, and one that
+/// moves to another address keeps its keys. [`discover`](Self::discover) takes
+/// the addresses from DNS and follows it.
 ///
 /// An address is a [`SocketAddr`](std::net::SocketAddr), `ip:port`, `[ipv6]:port` or `host:port`. A
 /// host name is looked up again on every reconnect, so a server that moves
 /// to a new address is followed.
 ///
 /// ```ignore
-/// let c = Cluster::connect([("a", "10.0.0.1:4433"), ("b", "cache-b:4433")], "s3cret").await?;
+/// let c = Cluster::connect(["10.0.0.1:4433", "cache-b:4433"], "s3cret").await?;
 /// c.set("user:7", &user).await?;
 /// let user = c.get::<User>("user:7").await?;
 /// ```
 ///
+/// # Zones
+///
+/// A client reads from its own zone ([`Builder::zone`]), and from one other if
+/// that misses or fails. A write goes to every zone and waits for the own one;
+/// [`flush`](Self::flush) waits for the rest. A [`del`](Self::del) waits for
+/// all of them and fails if one that is up does not confirm it.
+///
+/// What has to be decided in one place is decided in the *home* zone, the one
+/// whose name sorts first: [`Set::if_absent`], [`getdel`](Self::getdel),
+/// [`incr`](Self::incr), [`decr`](Self::decr) and
+/// [`take_tokens`](Self::take_tokens). They fail while all of that zone is
+/// down. A client that starts then has not heard of the zone, and takes the
+/// next one for it until the first of its servers answers.
+///
+/// Zones can drift apart: one that was unreachable has missed writes and
+/// deletes, and clients that write one key at the same moment may leave each
+/// zone with the value of another. Nothing repairs that, so give entries a
+/// TTL.
+///
+/// # Failures
+///
 /// The [`Failover`] policy drops a server that cannot be reached (but not
-/// one that accepts and stays silent) and its keys move on: the call that
-/// hits the failure gets the error, later ones go to
-/// the new server, where those keys start cold.
+/// one that accepts and stays silent) and its keys move on to the other
+/// servers of its zone, where they start cold.
+///
+/// A server that gives no name and zone, being older than this client, is
+/// refused, and so are two that go by one name: neither has a place in the
+/// cluster until that changes. (One server given under two addresses is
+/// fine; one of them is used.)
 #[derive(Clone)]
 pub struct Cluster {
-    inner: Arc<Inner>,
+    pub(crate) inner: Arc<Inner>,
 }
 
 /// Which servers a [`Cluster::builder`] connects to: made from a list of
-/// names and addresses, or from a [`Dns`].
+/// addresses, or from a [`Dns`].
 pub struct Servers(Source);
 
 enum Source {
-    Listed(Vec<(String, String)>),
+    Listed(Vec<String>),
     Dns(Dns),
 }
 
@@ -512,17 +795,14 @@ impl From<Dns> for Servers {
     }
 }
 
-impl<I, N, A> From<I> for Servers
+impl<I> From<I> for Servers
 where
-    I: IntoIterator<Item = (N, A)>,
-    N: Into<String>,
-    A: ToString,
+    I: IntoIterator,
+    I::Item: ToString,
 {
     fn from(servers: I) -> Self {
         let servers = servers.into_iter();
-        Self(Source::Listed(
-            servers.map(|(n, a)| (n.into(), a.to_string())).collect(),
-        ))
+        Self(Source::Listed(servers.map(|a| a.to_string()).collect()))
     }
 }
 
@@ -537,10 +817,20 @@ pub struct Builder {
 struct Settings {
     open: Box<Open>,
     failover: Option<Failover>,
+    zone: Option<String>,
     compress_above: usize,
 }
 
 impl Builder {
+    /// Read from the servers of `zone`, and wait for them when writing.
+    /// Without this it is what the environment variable `OXICACHE_ZONE` says,
+    /// and if that is not set or no server is in that zone, the zone that has
+    /// answered fastest so far.
+    pub fn zone(mut self, zone: impl Into<String>) -> Self {
+        self.settings.zone = Some(zone.into());
+        self
+    }
+
     /// What to do with a server that cannot be reached, instead of the
     /// default [`Failover`]. `None` keeps every server in the ring however
     /// it behaves: a key then always goes to its own server and a failure
@@ -566,103 +856,106 @@ impl Builder {
     /// what a [`Dns`] answers as [`Cluster::discover`] does.
     pub async fn connect(self) -> Result<Cluster> {
         let settings = self.settings;
-        let mut dns = match self.servers {
-            Source::Listed(servers) => {
-                let servers = listed(servers)?;
-                let cluster = settings.unopened(servers.iter().map(|(name, addr)| (name, addr)));
-                cluster.open().await?;
-                return Ok(cluster);
+        let (servers, dns) = match self.servers {
+            Source::Listed(servers) => (listed(&servers)?, None),
+            Source::Dns(mut dns) => {
+                let answer = dns.lookup().await?;
+                (answer.servers.clone(), Some((dns, answer)))
             }
-            Source::Dns(dns) => dns,
         };
-        let answer = dns.lookup().await?;
-        let cluster = settings.unopened(&answer.servers);
+        let cluster = settings.unopened(&servers);
         cluster.open().await?;
-        tokio::spawn(watch(
-            Arc::downgrade(&cluster.inner),
-            cluster.inner.wake.clone(),
-            dns,
-            settings.open,
-            answer,
+        let inner = &cluster.inner;
+        let retry = settings.failover.unwrap_or_default().retry;
+        tokio::spawn(keep(
+            Arc::downgrade(inner),
+            inner.news.clone(),
+            retry.min(RETRY_MAX),
         ));
+        if let Some((dns, answer)) = dns {
+            tokio::spawn(watch(
+                Arc::downgrade(inner),
+                inner.wake.clone(),
+                dns,
+                settings.open,
+                answer,
+            ));
+        }
         Ok(cluster)
     }
 }
 
 impl Settings {
     /// The cluster of `servers`, at least one, with nothing connected yet.
-    fn unopened<'a>(&self, servers: impl IntoIterator<Item = (&'a String, &'a Addr)>) -> Cluster {
-        let nodes = servers
-            .into_iter()
-            .map(|(name, addr)| node(&*self.open, name, addr))
-            .collect();
+    fn unopened(&self, servers: &[Addr]) -> Cluster {
+        let news = Arc::default();
+        let nodes = servers.iter().map(|addr| node(&*self.open, addr, &news));
+        let from_env = || std::env::var("OXICACHE_ZONE").ok();
+        let zone = self.zone.clone().or_else(from_env);
         let inner = Arc::new(Inner {
-            view: RwLock::new(Arc::new(View::new(nodes))),
+            view: RwLock::new(Arc::new(View::new(nodes.collect(), Vec::new()))),
+            refused: Mutex::default(),
             failover: self.failover,
+            zone: zone.filter(|z| !z.is_empty()).map(Into::into),
             compress_above: self.compress_above,
             epoch: Instant::now(),
             wake: Arc::default(),
+            news,
+            behind: watch::Sender::new(0),
         });
         Cluster { inner }
     }
 }
 
-/// The servers of a list, by name in the order given.
-fn listed(servers: Vec<(String, String)>) -> Result<Vec<(String, Addr)>> {
-    let servers = servers
-        .into_iter()
-        .map(|(name, addr)| match Addr::parse(&addr) {
-            Some(addr) if !name.is_empty() => Ok((name, addr)),
-            _ => Err(Error::Io(std::io::Error::new(
-                ErrorKind::InvalidInput,
-                format!("cluster server {name:?} at {addr:?}: not a name and a host:port"),
-            ))),
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let invalid = |e| Err(Error::Io(std::io::Error::new(ErrorKind::InvalidInput, e)));
-    if servers.is_empty() {
-        return invalid("a cluster needs at least one server");
+/// The addresses of a list, each once, in the order given.
+fn listed(servers: &[String]) -> Result<Vec<Addr>> {
+    let invalid = |e: String| Error::Io(std::io::Error::new(ErrorKind::InvalidInput, e));
+    let mut addrs = Vec::with_capacity(servers.len());
+    for server in servers {
+        let addr = Addr::parse(server)
+            .ok_or_else(|| invalid(format!("cluster server {server:?}: not a host:port")))?;
+        if !addrs.contains(&addr) {
+            addrs.push(addr);
+        }
     }
-    // Two servers with one name would sit on top of each other on the
-    // ring, and one server with two names would get two shares.
-    let names: BTreeSet<_> = servers.iter().map(|(name, _)| name).collect();
-    let addrs: BTreeSet<_> = servers.iter().map(|(_, addr)| addr).collect();
-    if names.len() != servers.len() || addrs.len() != servers.len() {
-        return invalid("duplicate server in a cluster");
+    if addrs.is_empty() {
+        return Err(invalid("a cluster needs at least one server".into()));
     }
-    Ok(servers)
+    Ok(addrs)
 }
 
 impl Cluster {
     /// A cluster with settings of its own. `servers` is a list as
     /// [`connect`](Self::connect) takes, or a [`Dns`] as
     /// [`discover`](Self::discover) does. `open` says how to connect to each
-    /// of them, given its host (IPv6 without brackets), port and name, so
+    /// of them, given its host (IPv6 without brackets) and port, so
     /// that each can have its own token or TLS; the rest are the builder's
     /// methods. It is asked again for a server that DNS adds.
     ///
     /// ```ignore
     /// let tls = Tls::trusting(Path::new("ca.pem"))?;
     /// let c = Cluster::builder(
-    ///     [("local", "127.0.0.1:4433"), ("far", "cache.example.com:4433")],
-    ///     move |_host, _port, name| match name {
-    ///         "local" => Tcp::new("s3cret"),
+    ///     ["127.0.0.1:4433", "cache.example.com:4433"],
+    ///     move |host, _port| match host {
+    ///         "127.0.0.1" => Tcp::new("s3cret"),
     ///         _ => Tcp::new("s3cret").tls(tls.clone()),
     ///     },
     /// )
+    /// .zone("eu-1a")
     /// .compress_above(4096)
     /// .connect()
     /// .await?;
     /// ```
     pub fn builder(
         servers: impl Into<Servers>,
-        open: impl Fn(&str, u16, &str) -> Tcp + Send + Sync + 'static,
+        open: impl Fn(&str, u16) -> Tcp + Send + Sync + 'static,
     ) -> Builder {
         Builder {
             servers: servers.into().0,
             settings: Settings {
                 open: Box::new(open),
                 failover: Some(Failover::default()),
+                zone: None,
                 compress_above: lz4::OFF,
             },
         }
@@ -671,27 +964,25 @@ impl Cluster {
     /// The builder for servers that differ in nothing.
     fn alike(servers: impl Into<Servers>, token: impl AsRef<[u8]>) -> Builder {
         let tcp = Tcp::new(token);
-        Self::builder(servers, move |_, _, _| tcp.clone())
+        Self::builder(servers, move |_, _| tcp.clone())
     }
 
-    /// Connect to every server and authenticate with `token`. Servers that
-    /// are down are dropped from the ring and retried by the [`Failover`]
-    /// policy, but a refused token (or a server that does not speak the
-    /// protocol) fails here, and so does having no server up at all. A
-    /// server that accepts but never answers holds this up; see
-    /// [`Failover`].
+    /// Connect to every server and authenticate with `token`. The others are
+    /// not held up for longer than 2 s by one that is down or late: it counts
+    /// as failed, and joins when it answers. But a refused token (or a server
+    /// that does not speak the protocol) fails here, and so does having no
+    /// server up at all, after 10 s at most.
     ///
-    /// An address that is not `host:port`, an empty name, the same name or
-    /// address twice, or no server at all is an [`Error::Io`] of kind
-    /// `InvalidInput`, before anything is connected.
+    /// An address that is not `host:port`, or no server at all, is an
+    /// [`Error::Io`] of kind `InvalidInput`, before anything is connected.
     pub async fn connect(
-        servers: impl IntoIterator<Item = (impl Into<String>, impl ToString)>,
+        servers: impl IntoIterator<Item = impl ToString>,
         token: impl AsRef<[u8]>,
     ) -> Result<Self> {
         Self::alike(servers, token).connect().await
     }
 
-    /// Connect to the servers `dns` names, as [`connect`](Self::connect)
+    /// Connect to the servers at the addresses `dns` finds, as [`connect`](Self::connect)
     /// does to a list, and follow it: the name is looked up again on a
     /// timer, and at once (but at most every 5 s) when a server is dropped,
     /// and the ring is replaced when the servers changed. Calls under way
@@ -731,17 +1022,35 @@ impl Cluster {
         view.nodes.iter().map(|n| n.client.reconnects()).sum()
     }
 
-    /// Connect every server at once. One that is already known to be down
-    /// starts out of the ring rather than costing the first keys that hash
-    /// to it a timeout.
+    /// Connect every server at once, and find out who they are. One that is
+    /// not up by then starts out of the ring rather than costing the first keys
+    /// that hash to it a timeout.
     async fn open(&self) -> Result<()> {
         let inner = &self.inner;
         let view = inner.view();
-        let mut tasks = ping_all(&view);
+        let mut tasks = JoinSet::new();
+        for (i, node) in view.nodes.iter().enumerate() {
+            let node = node.clone();
+            tasks.spawn(async move {
+                let result = node.client.ping().await;
+                if result.is_ok() {
+                    // Also when nobody waits for it any more.
+                    node.answered();
+                }
+                (i, result)
+            });
+        }
+        let start = Instant::now();
         let mut first: Option<Error> = None;
+        let mut waiting: BTreeSet<_> = (0..view.nodes.len()).collect();
         let mut up = 0;
-        while let Some(joined_result) = tasks.join_next().await {
-            let (i, result) = joined(joined_result);
+        while !waiting.is_empty() {
+            let until = start + if up > 0 { JOIN_TIMEOUT } else { OPEN_TIMEOUT };
+            let Ok(Some(result)) = tokio::time::timeout_at(until, tasks.join_next()).await else {
+                break;
+            };
+            let (i, result) = joined(result);
+            waiting.remove(&i);
             match result {
                 Ok(()) => up += 1,
                 // A token this server refuses is not weather: the cluster
@@ -755,60 +1064,82 @@ impl Cluster {
                 }
             }
         }
-        match first {
-            // Nothing to spread keys over is not a cluster; the caller
-            // hears why rather than getting one that fails every call.
-            Some(e) if up == 0 => Err(e),
-            _ => Ok(()),
+        if up == 0 {
+            // Nothing to spread keys over is not a cluster; the caller hears
+            // why rather than getting one that fails every call.
+            return Err(first.unwrap_or_else(|| {
+                Error::Io(std::io::Error::new(
+                    ErrorKind::TimedOut,
+                    format!("no server answered in {OPEN_TIMEOUT:?}"),
+                ))
+            }));
         }
+        for i in waiting {
+            view.nodes[i].start_down(inner.failover, inner.now());
+        }
+        // One may have answered just then.
+        while let Some(result) = tasks.try_join_next() {
+            if let (i, Ok(())) = joined(result) {
+                view.nodes[i].answered();
+            }
+        }
+        // They go on, and are news when they answer.
+        tasks.detach_all();
+        inner.settle().await;
+        if inner.with_view(|v| v.seats.is_empty()) {
+            let refused = inner.refused.lock().await;
+            let why: Vec<_> = refused.values().cloned().collect();
+            return Err(Error::Identity(why.join("; ")));
+        }
+        Ok(())
     }
 
-    /// Which server holds `key` right now, by name: its own,
-    /// or the one that took it over while that server is out of the ring.
+    /// Which server `key` is read from right now, by name: the one that has it
+    /// in the client's own zone, or the one that took it over while that
+    /// server is out of the ring. [`node_in`](Self::node_in) tells of the
+    /// other zones.
     pub fn node_for(&self, key: impl AsRef<[u8]>) -> String {
-        self.inner.pick(key.as_ref()).name.to_string()
+        let inner = &self.inner;
+        let view = inner.view();
+        let zone = view.zones.get(inner.own(&view));
+        let seat = zone.and_then(|z| inner.seat(z, key.as_ref(), &|| inner.now()));
+        seat.map_or_else(String::new, |(_, seat, _)| seat.name.to_string())
     }
 
-    /// The servers in the ring right now, named and ordered as they were
-    /// given (or found by [`discover`](Self::discover)); the ones dropped
+    /// Which server of `zone` has `key` right now, by name, as
+    /// [`node_for`](Self::node_for) tells for the client's own; `None` if there
+    /// is no such zone.
+    pub fn node_in(&self, zone: &str, key: impl AsRef<[u8]>) -> Option<String> {
+        let inner = &self.inner;
+        let view = inner.view();
+        let zone = view.zones.iter().find(|z| &*z.name == zone)?;
+        let (_, seat, _) = inner.seat(zone, key.as_ref(), &|| inner.now())?;
+        Some(seat.name.to_string())
+    }
+
+    /// The zones there are, by name; the first is the home zone.
+    pub fn zones(&self) -> Vec<String> {
+        let view = self.inner.view();
+        view.zones.iter().map(|z| z.name.to_string()).collect()
+    }
+
+    /// The servers in a ring right now, by name, in the order their addresses
+    /// were given (or found by [`discover`](Self::discover)); the ones dropped
     /// after failing are missing until they are retried.
     pub fn live(&self) -> Vec<String> {
         let now = self.inner.now();
         self.inner
             .view()
-            .nodes
+            .seats
             .iter()
-            .filter(|n| n.is_up(|| now))
-            .map(|n| n.name.to_string())
+            .filter(|s| s.node.is_up(|| now))
+            .map(|s| s.name.to_string())
             .collect()
     }
 
-    /// [`call`](Self::call), boxed: what an awaited builder runs.
-    pub(crate) fn send<'a, T: 'a>(
-        &'a self,
-        key: &[u8],
-        op: Op,
-        body: Body,
-        decode: Decode<T>,
-    ) -> Pending<'a, T> {
-        let node = self.inner.pick(key);
-        Box::pin(self.call(node, op, body, decode))
-    }
-
-    /// One request to `node`, its outcome fed to the failure policy.
-    async fn call<T>(&self, node: Arc<Node>, op: Op, body: Body, decode: Decode<T>) -> Result<T> {
-        let result = node
-            .client
-            .call(op, body)
-            .await
-            .and_then(|(status, body)| decode(status, body));
-        self.inner.note(&node, &result);
-        result
-    }
-
-    /// One request whose body is `key`, to the server that owns it.
+    /// One request whose body is `key`.
     async fn on_key<T: Reply>(&self, op: Op, key: &[u8]) -> Result<T> {
-        self.call(self.inner.pick(key), op, Body::copy(key), T::reply)
+        self.send(key, op, Body::copy(key), Via::Key, T::reply)
             .await
     }
 
@@ -830,7 +1161,9 @@ impl Cluster {
         Set::new(self, key, value)
     }
 
-    /// Remove `key`; whether there was anything to remove.
+    /// Remove `key` from every zone; whether there was anything to remove in
+    /// any. Waits for all that are up, and fails if one of them does not
+    /// confirm it: the value may still be there.
     pub async fn del(&self, key: impl AsRef<[u8]>) -> Result<bool> {
         self.on_key(Op::Del, key.as_ref()).await
     }
@@ -850,7 +1183,7 @@ impl Cluster {
     pub async fn expire(&self, key: impl AsRef<[u8]>, ttl: Duration) -> Result<bool> {
         let key = key.as_ref();
         let body = wire::encode_expire(key, ttl_ms(ttl)).into();
-        self.call(self.inner.pick(key), Op::Expire, body, bool::reply)
+        self.send(key, Op::Expire, body, Via::Key, bool::reply)
             .await
     }
 
@@ -905,7 +1238,7 @@ impl Cluster {
     /// bring the same ones. The look and the take are one step on the
     /// server, so of callers racing for a last token exactly one gets it.
     ///
-    /// With several buckets in a cluster of several servers, give a
+    /// With several buckets in a zone of several servers, give a
     /// [`route`](TakeTokens::route). Not re-issued if the connection is lost
     /// after it was sent, as it may have taken its tokens.
     ///
@@ -927,9 +1260,10 @@ impl Cluster {
         TakeTokens::new(self, buckets)
     }
 
-    /// How many servers the cluster has, dropped ones included.
-    pub(crate) fn servers(&self) -> usize {
-        self.inner.view().nodes.len()
+    /// How many servers the home zone has, dropped ones included.
+    pub(crate) fn home_servers(&self) -> usize {
+        let home = |v: &Arc<View>| v.zones.first().map_or(0, |z| z.seats.len());
+        self.inner.with_view(home)
     }
 
     /// Round-trip an empty request to every server, dropped ones included:
@@ -938,7 +1272,11 @@ impl Cluster {
     pub async fn ping(&self) -> Result<()> {
         let inner = &self.inner;
         let view = inner.view();
-        let mut tasks = ping_all(&view);
+        let mut tasks = JoinSet::new();
+        for (i, node) in view.nodes.iter().enumerate() {
+            let client = node.client.clone();
+            tasks.spawn(async move { (i, client.ping().await) });
+        }
         let mut first = None;
         while let Some(joined_result) = tasks.join_next().await {
             let (i, result) = joined(joined_result);
@@ -947,165 +1285,36 @@ impl Cluster {
                 first.get_or_insert(e);
             }
         }
+        // One of them may be another than it was, or have answered at last.
+        inner.settle().await;
         first.map_or(Ok(()), Err)
     }
-
-    /// Send every item of `batch` to the server that owns its key (one
-    /// request per server, all at once) and answer each slot in build order.
-    ///
-    /// Every server is waited for, and the call fails if any request does.
-    /// That is all-or-nothing about the servers, not the writes: those that
-    /// answered have applied their share. An empty batch asks nobody.
-    pub async fn batch(&self, batch: Batch) -> Result<Outcome> {
-        let n = batch.len();
-        if n > wire::MAX_ITEMS {
-            return Err(Error::TooManyItems(n));
-        }
-        let inner = &self.inner;
-        let view = inner.view();
-        let body = batch.finish(self.inner.compress_above)?;
-        // Where every item goes, before anything is re-encoded: a batch
-        // whose keys all land on one server is sent exactly as it was built.
-        // One clock reading serves the whole batch, taken only if some
-        // server is out of the ring; it lives in this block so that the
-        // cell (not `Sync`) is gone before the first await and the future
-        // stays `Send`.
-        let (route, split) = {
-            let clock = OnceCell::new();
-            let now = || *clock.get_or_init(|| inner.now());
-            let mut route: Vec<u32> = Vec::with_capacity(n);
-            let mut split = false;
-            for (op, item) in wire::frames(&body)? {
-                // An item that does not parse routes by its whole body, so
-                // that the server it lands on refuses it.
-                let key = wire::key_of(op, item);
-                let at = inner.pick_in(&view, key, &now).0 as u32;
-                split |= route.first().is_some_and(|&first| first != at);
-                route.push(at);
-            }
-            (route, split)
-        };
-        let Some(&only) = route.first() else {
-            return Ok(Outcome {
-                body: Bytes::new(),
-                index: Box::new([]),
-            });
-        };
-        if !split {
-            let node = &view.nodes[only as usize];
-            let result = node.client.batch_body(body, n).await;
-            inner.note(node, &result);
-            return result;
-        }
-        let mut groups: Box<[Option<Group>]> = view.nodes.iter().map(|_| None).collect();
-        for ((op, item), (i, &at)) in wire::frames(&body)?.zip(route.iter().enumerate()) {
-            let group = groups[at as usize].get_or_insert_default();
-            group.enc.push(op, item);
-            group.items.push(i as u32);
-        }
-        let mut tasks = JoinSet::new();
-        for (at, group) in groups.iter_mut().enumerate() {
-            let Some(group) = group.take() else { continue };
-            let client = view.nodes[at].client.clone();
-            let items = group.items;
-            let body = group.enc.finish();
-            tasks.spawn(async move { (at, items, client.call(Op::Batch, body).await) });
-        }
-        // Replies land out of order and are copied into one buffer the
-        // outcome indexes, so slots read as if one server had answered. Every
-        // server is waited for even after one fails: each is applying its
-        // share, and each outcome feeds the failure policy.
-        let mut index = vec![(Status::Ok as u8, 0u32, 0u32); n].into_boxed_slice();
-        let mut merged = BytesMut::new();
-        let mut failure = None;
-        while let Some(joined_result) = tasks.join_next().await {
-            let (at, items, result) = joined(joined_result);
-            let node = &view.nodes[at];
-            inner.note(node, &result);
-            if let Err(e) =
-                result.and_then(|(_, replies)| merge(&mut merged, &mut index, &items, replies))
-            {
-                failure.get_or_insert(e);
-            }
-        }
-        match failure {
-            Some(e) => Err(e),
-            None => Ok(Outcome {
-                body: merged.freeze(),
-                index,
-            }),
-        }
-    }
-}
-
-/// A ping to every server at once, each answer tagged with its node.
-fn ping_all(view: &View) -> JoinSet<(usize, Result<()>)> {
-    let mut tasks = JoinSet::new();
-    for (i, node) in view.nodes.iter().enumerate() {
-        let client = node.client.clone();
-        tasks.spawn(async move { (i, client.ping().await) });
-    }
-    tasks
-}
-
-/// Copy one server's replies into the merged body and record where each of
-/// them landed, under the batch positions in `items`.
-fn merge(
-    merged: &mut BytesMut,
-    index: &mut [(u8, u32, u32)],
-    items: &[u32],
-    replies: Bytes,
-) -> Result<()> {
-    // One server's answers are at most a frame, but several servers'
-    // together could pass what an offset into the merged buffer holds.
-    let total = merged.len() + replies.len();
-    if total > u32::MAX as usize {
-        return Err(Error::ResponseTooLarge(total));
-    }
-    merged.reserve(replies.len());
-    let replies = wire::frames(&replies)?;
-    if replies.len() != items.len() {
-        return Err(Error::Count {
-            expected: items.len(),
-            got: replies.len(),
-        });
-    }
-    for ((status, body), &i) in replies.zip(items.iter()) {
-        index[i as usize] = (status, merged.len() as u32, body.len() as u32);
-        merged.put_slice(body);
-    }
-    Ok(())
 }
 
 impl std::fmt::Debug for Cluster {
-    /// The servers, each with the shape it is in: `cache-0 up`, or
-    /// `down` for one the failure policy has dropped from the ring.
+    /// The servers, each with its zone and the shape it is in: `cache-0 (a)
+    /// up`, or `down` for one the failure policy has dropped from the ring.
+    /// One without a place there goes by its address, and is `down` or
+    /// `spare`.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let now = self.inner.now();
-        f.debug_list()
-            .entries(
-                self.inner
-                    .view()
-                    .nodes
-                    .iter()
-                    .map(|n| format!("{} {}", n.name, if n.is_up(|| now) { "up" } else { "down" })),
-            )
-            .finish()
+        let view = self.inner.view();
+        let shown = view.nodes.iter().map(|node| {
+            let up = node.is_up(|| now);
+            let seat = view.seats.iter().find(|s| Arc::ptr_eq(&s.node, node));
+            match seat {
+                Some(s) => format!("{} ({}) {}", s.name, s.zone, if up { "up" } else { "down" }),
+                None => format!("{} {}", node.addr, if up { "spare" } else { "down" }),
+            }
+        });
+        f.debug_list().entries(shown).finish()
     }
-}
-
-/// The share of a batch that goes to one server, and where in the batch
-/// its items came from.
-#[derive(Default)]
-struct Group {
-    enc: wire::BatchEncoder,
-    items: Vec<u32>,
 }
 
 /// What a fan-out task returned. A joined task was not aborted (dropping
 /// the set aborts the rest when a fan-out gives up early), so the only way
 /// one fails to return is a client panic, re-raised in the waiting caller.
-fn joined<T>(result: std::result::Result<T, tokio::task::JoinError>) -> T {
+pub(crate) fn joined<T>(result: std::result::Result<T, tokio::task::JoinError>) -> T {
     result.unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
 }
 
@@ -1118,78 +1327,147 @@ mod tests {
         let Source::Listed(servers) = builder.servers else {
             panic!("not a list")
         };
-        let servers = listed(servers)?;
-        let servers = servers.iter().map(|(name, addr)| (name, addr));
-        Ok(builder.settings.unopened(servers))
+        Ok(builder.settings.unopened(&listed(&servers)?))
     }
 
-    /// What each server is asked for: its own host, port and name.
+    /// The same, of servers that said they are these: a name, a zone and an
+    /// instance each.
+    async fn known(builder: Builder, who: &[(&str, &str, u64)]) -> Cluster {
+        let c = unopened(builder).unwrap();
+        for (node, &(name, zone, instance)) in c.inner.view().nodes.iter().zip(who) {
+            node.client.identify(name, zone, instance);
+        }
+        c.inner.settle().await;
+        c
+    }
+
+    /// What each server is asked for: its own host and port, once however
+    /// often it is listed.
     #[test]
     fn every_server_is_connected_to_its_own_way() {
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = asked.clone();
-        let servers = [
-            ("ip", "10.0.0.1:1"),
-            ("six", "[2001:db8::1]:2"),
-            ("dns", "cache-a:3"),
-        ];
-        let builder = Cluster::builder(servers, move |host, port, name| {
-            seen.lock().unwrap().push(format!("{name} {host} {port}"));
+        let servers = ["10.0.0.1:1", "[2001:db8::1]:2", "cache-a:3", "10.0.0.1:1"];
+        let builder = Cluster::builder(servers, move |host, port| {
+            seen.lock().unwrap().push(format!("{host} {port}"));
             Tcp::new("t")
         });
         unopened(builder).unwrap();
         let asked = asked.lock().unwrap();
-        assert_eq!(
-            *asked,
-            ["ip 10.0.0.1 1", "six 2001:db8::1 2", "dns cache-a 3"]
-        );
+        assert_eq!(*asked, ["10.0.0.1 1", "2001:db8::1 2", "cache-a 3"]);
     }
 
     /// The name places the keys, the address only says where to connect.
-    #[test]
-    fn a_named_server_keeps_its_keys_at_any_address() {
-        let c = |servers: [(&str, &str); 2]| unopened(Cluster::alike(servers, "t"));
-        let a = c([("Cache-0", "10.0.0.1:4433"), ("кеш", "10.0.0.2:4433")]).unwrap();
-        let b = c([("кеш", "b.example:443"), ("Cache-0", "a.example:80")]).unwrap();
-        assert_eq!(a.live(), ["Cache-0", "кеш"]);
-        assert_eq!(b.inner.view().nodes[0].addr.to_string(), "b.example:443");
+    #[tokio::test]
+    async fn a_server_keeps_its_keys_at_any_address() {
+        let c = |servers: [&str; 2]| Cluster::alike(servers, "t");
+        let (one, two) = (("Cache-0", "a", 1), ("cache/1", "a", 2));
+        let a = known(c(["10.0.0.1:4433", "10.0.0.2:4433"]), &[one, two]).await;
+        let b = known(c(["b.example:443", "a.example:80"]), &[two, one]).await;
+        assert_eq!(a.live(), ["Cache-0", "cache/1"]);
+        assert_eq!(b.live(), ["cache/1", "Cache-0"]);
         for i in 0..1000 {
             let key = format!("key:{i}");
             assert_eq!(a.node_for(&key), b.node_for(&key), "{key}");
         }
-        for bad in [
-            ("", "10.0.0.1:4433"),
-            ("a", "cache-a"),
-            ("a", "::1:4433"),
-            ("a", "[cache-a]:4433"),
-            ("a", "cache-a:65536"),
-            ("a", ":4433"),
-        ] {
+    }
+
+    #[test]
+    fn a_bad_address_or_none_at_all_is_an_error() {
+        let c = |servers: &[&str]| unopened(Cluster::alike(servers, "t"));
+        let bad = [
+            "cache-a",
+            "::1:4433",
+            "[cache-a]:4433",
+            "cache-a:65536",
+            ":4433",
+        ];
+        let lists = bad.map(|bad| vec![bad, "b:1"]);
+        for list in lists.into_iter().chain([vec![]]) {
             assert!(
-                matches!(c([bad, ("b", "b:1")]), Err(Error::Io(e)) if e.kind() == ErrorKind::InvalidInput),
-                "{bad:?}"
+                matches!(c(&list), Err(Error::Io(e)) if e.kind() == ErrorKind::InvalidInput),
+                "{list:?}"
             );
         }
     }
 
-    #[test]
-    fn a_server_listed_twice_or_none_at_all_is_an_error() {
-        let c = |servers: &[(&str, &str)]| {
-            let servers = servers.iter().copied();
-            unopened(Cluster::builder(servers, |_, _, _| Tcp::new("t")))
-        };
-        for bad in [
-            &[][..],
-            // One name for two servers.
-            &[("a", "10.0.0.1:4433"), ("a", "10.0.0.2:4433")],
-            // Two names for one.
-            &[("a", "10.0.0.1:4433"), ("b", "10.0.0.1:4433")],
-        ] {
-            assert!(
-                matches!(c(bad), Err(Error::Io(e)) if e.kind() == ErrorKind::InvalidInput),
-                "{bad:?}"
-            );
+    /// Each zone has a ring of its own over all the keys, the home zone is
+    /// the first by name, and the own zone the one that was asked for.
+    #[tokio::test]
+    async fn zones_are_sorted_by_name_and_each_has_every_key() {
+        let servers = ["x:1", "x:2", "x:3", "x:4"];
+        let who = [("1", "b", 1), ("2", "a", 2), ("3", "b", 3), ("4", "c", 4)];
+        let c = known(Cluster::alike(servers, "t").zone("b"), &who).await;
+        assert_eq!(c.zones(), ["a", "b", "c"]);
+        assert_eq!(c.home_servers(), 1);
+        for i in 0..100 {
+            let key = format!("key:{i}");
+            assert_eq!(c.node_in("a", &key).as_deref(), Some("2"));
+            assert_eq!(c.node_in("c", &key).as_deref(), Some("4"));
+            assert!(["1", "3"].contains(&&*c.node_for(&key)));
+            assert_eq!(c.node_in("b", &key), Some(c.node_for(&key)));
         }
+        assert_eq!(c.node_in("d", "k"), None);
+
+        let policy = Failover::default();
+        let view = c.inner.view();
+        let own = || (c.inner.own(&view), c.inner.other(&view, c.inner.own(&view)));
+        let drop_out = |at: usize| view.nodes[at].drop_out(policy, c.inner.now());
+        assert_eq!(own(), (1, Some(0)));
+        drop_out(1);
+        assert_eq!(own(), (1, Some(2)), "home is down: the next by name");
+        drop_out(0);
+        assert_eq!(own(), (1, Some(2)), "a server of the own zone is left");
+        drop_out(2);
+        assert_eq!(own(), (2, None), "only c is");
+        drop_out(3);
+        assert_eq!(own(), (1, None), "nothing is");
+    }
+
+    /// With no zone given it is the one that answered fastest so far, of those
+    /// that are up; the home zone before any did.
+    #[tokio::test]
+    async fn the_own_zone_is_the_fastest_if_none_is_given() {
+        let who = [("1", "b", 1), ("2", "a", 2), ("3", "c", 3)];
+        for given in ["", "nowhere"] {
+            let c = Cluster::alike(["x:1", "x:2", "x:3"], "t").zone(given);
+            let c = known(c, &who).await;
+            let view = c.inner.view();
+            let took = |at: usize, us| view.nodes[at].client.took(Duration::from_micros(us));
+            assert_eq!(c.node_for("k"), "2");
+            took(1, 300);
+            took(2, 200);
+            assert_eq!(c.node_for("k"), "3");
+            took(0, 100);
+            took(0, 900);
+            assert_eq!(c.node_for("k"), "1");
+            view.nodes[0].drop_out(Failover::default(), c.inner.now());
+            assert_eq!(c.node_for("k"), "3");
+        }
+    }
+
+    /// One server under two addresses is used once: under the one it had, or
+    /// the other while that is down.
+    #[tokio::test]
+    async fn one_server_at_two_addresses_is_one() {
+        let who = [("1", "a", 7), ("1", "a", 7), ("2", "a", 8)];
+        let c = known(Cluster::alike(["x:1", "x:2", "x:3"], "t"), &who).await;
+        let used = || {
+            let seats = &c.inner.view().seats;
+            seats
+                .iter()
+                .map(|s| s.node.addr.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(used(), ["x:1", "x:3"]);
+        assert_eq!(format!("{c:?}"), r#"["1 (a) up", "x:2 spare", "2 (a) up"]"#);
+        let first = c.inner.view().nodes[0].clone();
+        first.drop_out(Failover::default(), c.inner.now());
+        c.inner.settle().await;
+        assert_eq!(used(), ["x:2", "x:3"]);
+        first.answered();
+        c.inner.settle().await;
+        assert_eq!(used(), ["x:2", "x:3"], "it stays where it is");
     }
 
     /// Socket addresses are parsed once; host names are kept to be looked
@@ -1208,8 +1486,8 @@ mod tests {
     /// A cluster routes by its servers' names, so it lands every key of
     /// `testdata/ring.tsv` where the fixture (and so the TypeScript client)
     /// says, with and without a server down.
-    #[test]
-    fn a_cluster_routes_as_the_shared_fixture_says() {
+    #[tokio::test]
+    async fn a_cluster_routes_as_the_shared_fixture_says() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/ring.tsv");
         let fixture = std::fs::read_to_string(path).unwrap();
         let rows: Vec<Vec<&str>> = fixture
@@ -1229,11 +1507,9 @@ mod tests {
             retry: Duration::from_secs(3600),
         };
         let c = {
-            let servers = nodes
-                .iter()
-                .zip(1..)
-                .map(|(n, port)| (*n, format!("a:{port}")));
-            unopened(Cluster::alike(servers, "t").failover(policy)).unwrap()
+            let servers = (1..=nodes.len()).map(|port| format!("a:{port}"));
+            let who: Vec<_> = nodes.iter().zip(1..).map(|(n, i)| (*n, "a", i)).collect();
+            known(Cluster::alike(servers, "t").failover(policy), &who).await
         };
         assert_eq!(c.live(), nodes, "in order");
         let routes = field("route");
@@ -1252,21 +1528,16 @@ mod tests {
     /// Callers spawn these; a `!Sync` local held across an await would
     /// break that without failing anything else.
     #[allow(dead_code)]
-    fn futures_are_send(c: &Cluster, b: Batch) {
+    fn futures_are_send(c: &Cluster, b: crate::Batch) {
         fn send<T: Send>(_: T) {}
         send(c.batch(b));
         send(c.get::<u64>(b"k"));
         send(c.set(b"k", 1u64));
     }
 
-    fn node() -> Node {
-        Node {
-            name: "127.0.0.1:1".into(),
-            addr: Addr::parse("127.0.0.1:1").unwrap(),
-            client: Client::new(Addr::parse("127.0.0.1:1").unwrap(), Tcp::new("")),
-            counted: AtomicU64::new(0),
-            health: AtomicU64::new(HEALTHY),
-        }
+    fn node() -> Arc<Node> {
+        let addr = Addr::parse("127.0.0.1:1").unwrap();
+        super::node(&|_, _| Tcp::new(""), &addr, &Arc::default())
     }
 
     /// A request refused before it is sent asked the server nothing, so it
@@ -1274,7 +1545,8 @@ mod tests {
     #[tokio::test]
     async fn a_request_too_large_to_send_is_not_an_answer() {
         let policy = Failover::default();
-        let c = unopened(Cluster::alike([("a", "127.0.0.1:1")], "t").failover(policy)).unwrap();
+        let c = Cluster::alike(["127.0.0.1:1"], "t").failover(policy);
+        let c = known(c, &[("a", "a", 1)]).await;
         c.inner.view().nodes[0].drop_out(policy, c.inner.now());
         let key = vec![0; wire::MAX_FRAME + 1];
         let refused = c.del(&key).await;

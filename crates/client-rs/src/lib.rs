@@ -84,18 +84,18 @@
 
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 use std::time::Duration;
 
 use bytes::{BufMut, Bytes, BytesMut};
 use oxicache_wire::io::{BUF, FrameReader, FrameWriter};
-use oxicache_wire::{self as wire, MAX_FRAME, Op};
+use oxicache_wire::{self as wire, Identity, MAX_FRAME, Op};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex, OwnedMutexGuard, mpsc, oneshot};
+use tokio::sync::{Mutex, Notify, OwnedMutexGuard, mpsc, oneshot};
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
 use tokio_rustls::TlsConnector;
@@ -105,6 +105,7 @@ pub mod cmd;
 mod dns;
 mod lz4;
 mod ring;
+mod route;
 
 pub use cluster::{Builder, Cluster, Failover, Servers};
 pub use cmd::{Bucket, Get, Incr, Set, TakeTokens, Tokens};
@@ -144,9 +145,14 @@ pub enum Error {
     Count { expected: usize, got: usize },
     #[error("{0} items in one batch exceeds the limit of {limit}", limit = wire::MAX_ITEMS)]
     TooManyItems(usize),
+    /// A server was refused for who it says it is: it gives no name and zone
+    /// (its version is older than this client), or another one goes by the
+    /// same name.
+    #[error("{0}")]
+    Identity(String),
     /// Refused before sending: a take is one step on one server, and only a
     /// [`route`](TakeTokens::route) keeps its buckets together.
-    #[error("taking from {0} buckets at once in a cluster of several servers needs a route")]
+    #[error("taking from {0} buckets at once in a zone of several servers needs a route")]
     NoRoute(usize),
     #[error("reading {}: {source}", path.display())]
     Pem {
@@ -436,11 +442,14 @@ enum Failure {
     InvalidStatus(u8),
     /// The server sent a frame nobody asked for: matching can't be trusted.
     Desync,
+    /// The server takes the token but does not say who it is. It may be
+    /// replaced by one that does.
+    Identity(String),
 }
 
 impl Failure {
-    /// Every error AUTH can produce; decoding and counting never happen
-    /// on an empty reply, so those variants read as a hang-up.
+    /// Every error AUTH can produce; the others are of other requests, and
+    /// read as a hang-up.
     fn of(err: Error) -> Self {
         match err {
             Error::Io(e) => Self::Io(e.kind(), e.to_string()),
@@ -461,6 +470,7 @@ impl Failure {
             },
             Self::ResponseTooLarge(n) => Error::ResponseTooLarge(*n),
             Self::InvalidStatus(b) => Error::InvalidStatus(*b),
+            Self::Identity(why) => Error::Identity(why.clone()),
         }
     }
 
@@ -499,17 +509,27 @@ impl Loss {
 /// themselves, aborted when the connection is replaced or the client
 /// dropped.
 struct Conn {
-    tx: mpsc::Sender<Request>,
+    /// Unbounded, so that queueing a request never waits and requests go out
+    /// in the order they were made. Whoever makes one keeps its body in
+    /// memory until it is answered anyway.
+    tx: mpsc::UnboundedSender<Request>,
+    /// Which of the client's [`Who`]s answered AUTH.
+    who: AtomicU64,
     lost: Arc<OnceLock<Failure>>,
     writer: tokio::task::JoinHandle<()>,
     reader: tokio::task::JoinHandle<()>,
 }
 
 impl Conn {
-    /// Authenticate; the server may take as long as it likes to answer.
-    async fn auth(&self, token: &Token) -> std::result::Result<(), Failure> {
+    /// Authenticate, and learn who the server is; it may take as long as it
+    /// likes to answer.
+    async fn auth(&self, addr: &Addr, token: &Token) -> std::result::Result<Identity, Failure> {
         match self.send(Op::Auth, token.0.clone().into()).await {
-            Ok(_) => Ok(()),
+            Ok((_, body)) => Identity::decode(&body).map_err(|e| {
+                Failure::Identity(format!(
+                    "the server at {addr} was refused: {e}; is it older than this client?"
+                ))
+            }),
             // Hung up during AUTH: the reader knows whether the server
             // was speaking another protocol, which is as final as a refused
             // token.
@@ -549,7 +569,7 @@ impl Conn {
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
-        let (tx, rx) = mpsc::channel::<Request>(1024);
+        let (tx, rx) = mpsc::unbounded_channel::<Request>();
         let (pending_tx, pending_rx) = mpsc::unbounded_channel::<Answer>();
         let (stop_tx, stop_rx) = oneshot::channel();
         let (gone_tx, gone_rx) = oneshot::channel();
@@ -570,6 +590,7 @@ impl Conn {
         let reader = tokio::spawn(read_loop(r, pending_rx, stop_tx, gone_rx, loss));
         Arc::new(Self {
             tx,
+            who: AtomicU64::new(0),
             lost,
             writer,
             reader,
@@ -579,35 +600,42 @@ impl Conn {
     /// Queue one request and wait for its reply. `Closed` means this
     /// connection is gone, nothing else does.
     async fn send(&self, op: Op, body: Body) -> Result<(Status, Bytes)> {
-        self.try_send(op, body).await.unwrap_or(Err(Error::Closed))
+        match self.queue(op, body) {
+            Ok(reply) => answered(reply).await.unwrap_or(Err(Error::Closed)),
+            Err(_) => Err(Error::Closed),
+        }
     }
 
-    /// [`send`](Self::send), telling a request that never reached the
-    /// socket (`Unsent`, so re-issuing it cannot apply it twice) from one
-    /// that may have (`Closed`).
-    async fn try_send(
-        &self,
-        op: Op,
-        body: Body,
-    ) -> std::result::Result<Result<(Status, Bytes)>, Unsent> {
+    /// Queue one request, behind all that were queued before. Its body comes
+    /// back if the connection is gone.
+    fn queue(&self, op: Op, body: Body) -> std::result::Result<oneshot::Receiver<Answered>, Body> {
         let (reply, rx) = oneshot::channel();
-        if let Err(e) = self.tx.send((op, body, reply)).await {
-            return Err(Unsent(Some(e.0.1)));
-        }
-        // The reader answers every request handed to the socket, `Closed`
-        // if the connection went first; the writer hands back the ones it
-        // still held when it stopped, and a reply dropped unanswered was
-        // still queued in a writer that died.
-        match rx.await {
-            Ok(Answered::Reply(res)) => Ok(res),
-            Ok(Answered::Unsent(body)) => Err(Unsent(Some(body))),
-            Err(_) => Err(Unsent(None)),
+        match self.tx.send((op, body, reply)) {
+            Ok(()) => Ok(rx),
+            Err(e) => Err(e.0.1),
         }
     }
 
     /// Why this connection ended, if it has; `None` while it is live.
     fn lost(&self) -> Option<Failure> {
         self.lost.get().cloned()
+    }
+}
+
+/// Wait for the reply to a queued request, telling one that never reached the
+/// socket (`Unsent`, so re-issuing it cannot apply it twice) from one that
+/// may have (`Closed`).
+async fn answered(
+    reply: oneshot::Receiver<Answered>,
+) -> std::result::Result<Result<(Status, Bytes)>, Unsent> {
+    // The reader answers every request handed to the socket, `Closed` if the
+    // connection went first; the writer hands back the ones it still held
+    // when it stopped, and a reply dropped unanswered was still queued in a
+    // writer that died.
+    match reply.await {
+        Ok(Answered::Reply(res)) => Ok(res),
+        Ok(Answered::Unsent(body)) => Err(Unsent(Some(body))),
+        Err(_) => Err(Unsent(None)),
     }
 }
 
@@ -654,6 +682,62 @@ impl Backoff {
     }
 }
 
+/// Who the server at an address last said it is, numbered: a new number each
+/// time it is another name or zone, so that what was meant for one server is
+/// not sent to the next one at its address.
+#[derive(Clone)]
+pub(crate) struct Who {
+    pub(crate) number: u64,
+    pub(crate) identity: Arc<Identity>,
+}
+
+/// The requests waiting for a connection, in the order they were made: each
+/// waits for the one before it to have been queued, or to have given up.
+#[derive(Default)]
+struct Line {
+    waiting: AtomicUsize,
+    last: std::sync::Mutex<Option<oneshot::Receiver<()>>>,
+}
+
+/// A place in a [`Line`], given up when dropped.
+struct Turn {
+    client: Arc<Inner>,
+    /// Dropped with this, which lets the next one go.
+    _next: oneshot::Sender<()>,
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        self.client.line.waiting.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// A request [`Client::start`] took on.
+pub(crate) enum Started {
+    /// Queued on a connection; a read with a copy of its body, to be
+    /// repeated with.
+    Queued {
+        conn: Arc<Conn>,
+        reply: oneshot::Receiver<Answered>,
+        read: Option<Body>,
+    },
+    /// Waiting for a connection.
+    Waiting {
+        turn: Turn,
+        before: Option<oneshot::Receiver<()>>,
+        /// [`Inner::attempts`] when it started waiting.
+        seen: u64,
+        body: Body,
+    },
+    /// Not sent, as [`Moved`] says.
+    Moved(Body),
+    Failed(Error),
+}
+
+/// A request that was not sent, since the server at the address is not the
+/// one it was meant for any more: its body.
+pub(crate) struct Moved(pub(crate) Body);
+
 /// The connection supervisor. `link` is all the hot path touches (one read
 /// lock, one `Arc` clone); `slow` is taken only to reconnect, so concurrent
 /// callers that find the link down wait for the one attempt in progress.
@@ -677,6 +761,14 @@ struct Inner {
     /// may do better, and when that was (written first).
     failed: AtomicU64,
     failed_at: std::sync::Mutex<Instant>,
+    line: Line,
+    /// Who answered AUTH last; `None` before anyone did.
+    who: RwLock<Option<Who>>,
+    /// Told when that is someone new.
+    news: Arc<Notify>,
+    /// The shortest an AUTH or a ping took, in microseconds; `u64::MAX` if
+    /// none was answered yet.
+    fastest: AtomicU64,
 }
 
 impl Drop for Inner {
@@ -715,8 +807,10 @@ impl Inner {
     /// The attempt is a task of its own: calls may be given less time than
     /// it takes, and if it ended with the call that started it, none of them
     /// would ever see it through.
-    async fn recover(self: &Arc<Self>, failed: Option<&Arc<Conn>>) -> Result<Arc<Conn>> {
-        let seen = self.attempts.load(Ordering::Acquire);
+    ///
+    /// `seen` is the number of [`attempts`](Self::attempts) made when the
+    /// caller started waiting.
+    async fn recover(self: &Arc<Self>, failed: Option<&Arc<Conn>>, seen: u64) -> Result<Arc<Conn>> {
         let backoff = self.slow.clone().lock_owned().await;
         // Under `slow` the link is settled: the caller that got here first
         // has already replaced or condemned it, or failed trying.
@@ -752,7 +846,11 @@ impl Inner {
         let attempt = tokio::spawn(async move {
             let opened = match Conn::connect(&addr, &tcp, &setbacks).await {
                 Ok(conn) => tokio::select! {
-                    r = conn.auth(&tcp.token) => r.map(|()| conn),
+                    r = async {
+                        let start = Instant::now();
+                        let identity = conn.auth(&addr, &tcp.token).await?;
+                        Ok((identity, start.elapsed()))
+                    } => r.map(|r| (conn, r)),
                     // The server is silent and the caller gone: whoever is
                     // next in line starts over, with a new connection.
                     () = async {
@@ -774,7 +872,7 @@ impl Inner {
     fn settle(
         &self,
         mut backoff: OwnedMutexGuard<Backoff>,
-        outcome: std::result::Result<Arc<Conn>, Failure>,
+        outcome: std::result::Result<(Arc<Conn>, (Identity, Duration)), Failure>,
     ) -> Result<Arc<Conn>> {
         if let Err(failure) = &outcome {
             // Before `attempts`, so a caller that shares this outcome
@@ -790,15 +888,19 @@ impl Inner {
         }
         self.attempts.fetch_add(1, Ordering::Release);
         match outcome {
-            Ok(conn) => {
+            Ok((conn, (identity, took))) => {
+                self.answered_in(took);
+                #[cfg(feature = "tracing")]
+                let (name, zone) = (identity.name.clone(), identity.zone.clone());
+                conn.who.store(self.identified(identity), Ordering::Relaxed);
                 self.set_link(Link::Up(conn.clone()));
                 *backoff = Backoff::fresh();
                 let _before = self.connects.fetch_add(1, Ordering::Relaxed);
                 #[cfg(feature = "tracing")]
                 if _before == 0 {
-                    tracing::debug!(addr = %self.addr, "connected");
+                    tracing::debug!(addr = %self.addr, name, zone, "connected");
                 } else {
-                    tracing::info!(addr = %self.addr, "reconnected");
+                    tracing::info!(addr = %self.addr, name, zone, "reconnected");
                 }
                 Ok(conn)
             }
@@ -824,11 +926,38 @@ impl Inner {
     }
 }
 
+impl Inner {
+    /// Take in who the server says it is, and return its number.
+    fn identified(&self, identity: Identity) -> u64 {
+        let mut who = self.who.write().unwrap_or_else(PoisonError::into_inner);
+        let number = match &*who {
+            Some(w) if w.identity.name == identity.name && w.identity.zone == identity.zone => {
+                w.number
+            }
+            other => {
+                self.news.notify_one();
+                other.as_ref().map_or(1, |w| w.number + 1)
+            }
+        };
+        *who = Some(Who {
+            number,
+            identity: Arc::new(identity),
+        });
+        number
+    }
+
+    fn answered_in(&self, took: Duration) {
+        let micros = u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
+        self.fastest.fetch_min(micros, Ordering::Relaxed);
+    }
+}
+
 impl Client {
     /// A client that has not connected yet: the first call opens the
     /// connection and authenticates, exactly as a reconnect does, so a
-    /// server that is down when the cluster starts is one to retry.
-    pub(crate) fn new(addr: Addr, tcp: Tcp) -> Self {
+    /// server that is down when the cluster starts is one to retry. `news`
+    /// is told when another server than before answers at `addr`.
+    pub(crate) fn new(addr: Addr, tcp: Tcp, news: Arc<Notify>) -> Self {
         Self {
             inner: Arc::new(Inner {
                 addr,
@@ -841,8 +970,44 @@ impl Client {
                 setbacks: Arc::new(AtomicU64::new(0)),
                 failed: AtomicU64::new(0),
                 failed_at: std::sync::Mutex::new(Instant::now()),
+                line: Line::default(),
+                who: RwLock::new(None),
+                news,
+                fastest: AtomicU64::new(u64::MAX),
             }),
         }
+    }
+
+    /// Who the server last said it is; `None` if it never did.
+    pub(crate) fn who(&self) -> Option<Who> {
+        self.inner
+            .who
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Have the server say who it is without connecting to it.
+    #[cfg(test)]
+    pub(crate) fn identify(&self, name: &str, zone: &str, instance: u64) {
+        self.inner.identified(Identity {
+            name: name.into(),
+            zone: zone.into(),
+            instance,
+            version: "".into(),
+        });
+    }
+
+    /// Have it answered in that time.
+    #[cfg(test)]
+    pub(crate) fn took(&self, took: Duration) {
+        self.inner.answered_in(took);
+    }
+
+    /// The shortest an AUTH or a ping took, in microseconds; `u64::MAX` if
+    /// none was answered.
+    pub(crate) fn fastest(&self) -> u64 {
+        self.inner.fastest.load(Ordering::Relaxed)
     }
 
     /// How many times the connection has been re-established.
@@ -889,66 +1054,170 @@ impl Client {
         )
     }
 
-    /// One request, re-issued once if its connection is lost and it was
-    /// never written or is a read. A write or delete that may have reached
-    /// the server is not repeated, so its answer is never one its own first
-    /// copy caused. Only a read keeps a copy of its body for that (a key,
-    /// inline); an unsent request's body comes back from the connection.
-    pub(crate) async fn call(&self, op: Op, body: impl Into<Body>) -> Result<(Status, Bytes)> {
-        let body = body.into();
+    /// Take on one request for the server numbered `who`, or for whichever
+    /// is there. With a connection up it is queued before this returns, and
+    /// without one it is in line for the next, so requests reach the server in
+    /// the order they were started. [`finish`](Self::finish) sees it through.
+    pub(crate) fn start(&self, who: Option<u64>, op: Op, body: Body) -> Started {
         if body.len() > MAX_FRAME {
-            return Err(Error::RequestTooLarge(body.len()));
+            return Started::Failed(Error::RequestTooLarge(body.len()));
         }
         let inner = &self.inner;
-        // Reconnecting is boxed: it is rare, and its state (a connect, a
-        // TLS handshake) inline would make every call's future several
-        // times larger, too large for the allocator's per-thread cache
-        // once awaiting a request boxes it.
-        let conn = match inner.current()? {
-            Some(conn) => conn,
-            None => Box::pin(inner.recover(None)).await?,
+        // One that this caller started before may still be in line.
+        let conn = if inner.line.waiting.load(Ordering::Acquire) == 0 {
+            match inner.current() {
+                Ok(conn) => conn,
+                Err(e) => return Started::Failed(e),
+            }
+        } else {
+            None
         };
-        let read = matches!(op, Op::Get | Op::Ttl | Op::Ping).then(|| body.clone());
-        let again = match conn.try_send(op, body).await {
+        let body = match conn {
+            Some(conn) if who.is_some_and(|w| w != conn.who.load(Ordering::Relaxed)) => {
+                return Started::Moved(body);
+            }
+            Some(conn) => {
+                let read = is_read(op).then(|| body.clone());
+                match conn.queue(op, body) {
+                    Ok(reply) => return Started::Queued { conn, reply, read },
+                    Err(body) => body,
+                }
+            }
+            None => body,
+        };
+        let (next, after) = oneshot::channel();
+        inner.line.waiting.fetch_add(1, Ordering::AcqRel);
+        let before = inner
+            .line
+            .last
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .replace(after);
+        Started::Waiting {
+            turn: Turn {
+                client: inner.clone(),
+                _next: next,
+            },
+            before,
+            seen: inner.attempts.load(Ordering::Acquire),
+            body,
+        }
+    }
+
+    /// See a request that [`start`](Self::start) took on through.
+    ///
+    /// It is re-issued once if its connection is lost and it was never
+    /// written or is a read, unless `once`, for one that a later request may
+    /// have been made on the strength of. A write or delete that may have
+    /// reached the server is not repeated, so its answer is never one its own
+    /// first copy caused. Only a read keeps a copy of its body for that (a
+    /// key, inline); an unsent request's body comes back from the connection.
+    pub(crate) async fn finish(
+        &self,
+        started: Started,
+        who: Option<u64>,
+        op: Op,
+        once: bool,
+    ) -> std::result::Result<Result<(Status, Bytes)>, Moved> {
+        let (conn, reply, read) = match started {
+            Started::Queued { conn, reply, read } => (conn, reply, read),
+            Started::Moved(body) => return Err(Moved(body)),
+            Started::Failed(e) => return Ok(Err(e)),
+            waiting @ Started::Waiting { .. } => {
+                // Reconnecting is boxed: it is rare, and its state (a
+                // connect, a TLS handshake) inline would make every call's
+                // future several times larger, too large for the allocator's
+                // per-thread cache once awaiting a request boxes it.
+                match Box::pin(self.wait(waiting, who, op)).await {
+                    Ok(Ok(queued)) => queued,
+                    Ok(Err(e)) => return Ok(Err(e)),
+                    Err(moved) => return Err(moved),
+                }
+            }
+        };
+        let again = match answered(reply).await {
             Ok(Err(Error::Closed)) => read,
-            Ok(res) => return res,
-            Err(Unsent(again)) => again,
+            Ok(res) => return Ok(res),
+            Err(Unsent(again)) => again.filter(|_| !once),
         };
         let Some(body) = again else {
-            return Err(Error::Closed);
+            return Ok(Err(Error::Closed));
         };
+        let seen = self.inner.attempts.load(Ordering::Acquire);
+        let conn = match Box::pin(self.inner.recover(Some(&conn), seen)).await {
+            Ok(conn) => conn,
+            Err(e) => return Ok(Err(e)),
+        };
+        if who.is_some_and(|w| w != conn.who.load(Ordering::Relaxed)) {
+            return Err(Moved(body));
+        }
         // The last attempt: `send` answers an unsent request with `Closed`.
-        Box::pin(inner.recover(Some(&conn)))
-            .await?
-            .send(op, body)
-            .await
+        Ok(conn.send(op, body).await)
+    }
+
+    /// Wait in line for a connection, and queue the request on it.
+    #[allow(clippy::type_complexity)]
+    async fn wait(
+        &self,
+        waiting: Started,
+        who: Option<u64>,
+        op: Op,
+    ) -> std::result::Result<Result<(Arc<Conn>, oneshot::Receiver<Answered>, Option<Body>)>, Moved>
+    {
+        let Started::Waiting {
+            turn,
+            before,
+            seen,
+            body,
+        } = waiting
+        else {
+            unreachable!("only called for one that waits");
+        };
+        if let Some(before) = before {
+            // Closed when that one's turn is over, however it ended.
+            let _ = before.await;
+        }
+        let conn = match self.inner.current() {
+            Ok(Some(conn)) => conn,
+            Ok(None) => match self.inner.recover(None, seen).await {
+                Ok(conn) => conn,
+                Err(e) => return Ok(Err(e)),
+            },
+            Err(e) => return Ok(Err(e)),
+        };
+        if who.is_some_and(|w| w != conn.who.load(Ordering::Relaxed)) {
+            return Err(Moved(body));
+        }
+        let read = is_read(op).then(|| body.clone());
+        let queued = conn.queue(op, body);
+        drop(turn);
+        Ok(match queued {
+            Ok(reply) => Ok((conn, reply, read)),
+            // Lost as soon as it was there.
+            Err(_) => Err(Error::Closed),
+        })
     }
 
     /// Round-trip an empty request; resolves once the server has answered.
     pub(crate) async fn ping(&self) -> Result<()> {
-        self.call(Op::Ping, Body::copy(&[])).await?;
+        let started = self.start(None, Op::Ping, Body::copy(&[]));
+        let start = Instant::now();
+        let connects = self.inner.connects.load(Ordering::Relaxed);
+        match self.finish(started, None, Op::Ping, false).await {
+            Ok(answer) => answer?,
+            Err(Moved(_)) => unreachable!("meant for whoever is there"),
+        };
+        // One that had to connect first says nothing about the way there.
+        if self.inner.connects.load(Ordering::Relaxed) == connects {
+            self.inner.answered_in(start.elapsed());
+        }
         Ok(())
     }
+}
 
-    /// Send an encoded BATCH body of `n` items and index the replies: a
-    /// batch that goes to this server whole.
-    pub(crate) async fn batch_body(&self, body: Bytes, n: usize) -> Result<Outcome> {
-        let (_, body) = self.call(Op::Batch, body).await?;
-        let frames = wire::frames(&body)?;
-        if frames.len() != n {
-            return Err(Error::Count {
-                expected: n,
-                got: frames.len(),
-            });
-        }
-        // Offsets into the one response buffer: no allocation or refcount
-        // per item, only for the slots that are read.
-        let base = body.as_ptr() as usize;
-        let index = frames
-            .map(|(status, b)| (status, (b.as_ptr() as usize - base) as u32, b.len() as u32))
-            .collect();
-        Ok(Outcome { body, index })
-    }
+/// Whether a request changes nothing, so that repeating it is safe.
+fn is_read(op: Op) -> bool {
+    matches!(op, Op::Get | Op::Ttl | Op::Ping)
 }
 
 /// Items for one [`Cluster::batch`] call, in the order they are added.
@@ -1225,19 +1494,28 @@ pub enum Lease<V> {
 }
 
 /// The token of a lease [`Get::lease`] won, which
-/// [`Set::lease`] hands back to store the refill.
+/// [`Set::lease`] hands back to store the refill. It knows the zone that gave
+/// the lease, which is the one that can take it back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct LeaseToken(u64);
+pub struct LeaseToken {
+    token: u64,
+    /// The hash of the zone's name, as the ring takes it.
+    zone: u32,
+}
 
 impl LeaseToken {
-    /// The token as the wire carries it.
-    pub fn get(self) -> u64 {
-        self.0
+    /// The token as a number: what the wire carries in the low 64 bits, and
+    /// the zone above them. The TypeScript client's is the same.
+    pub fn get(self) -> u128 {
+        u128::from(self.token) | u128::from(self.zone) << 64
     }
 
-    /// A token from its wire form, as [`get`](Self::get) gave it.
-    pub fn new(token: u64) -> Self {
-        Self(token)
+    /// A token from its number, as [`get`](Self::get) gave it.
+    pub fn new(token: u128) -> Self {
+        Self {
+            token: token as u64,
+            zone: (token >> 64) as u32,
+        }
     }
 }
 
@@ -1245,7 +1523,13 @@ impl<V: DeserializeOwned> Lease<V> {
     fn reply(status: Status, body: Bytes) -> Result<Self> {
         match status {
             Status::Ok => Ok(Self::Hit(lz4::decode(&body)?)),
-            Status::Lease => Ok(Self::Won(LeaseToken(wire::lease_token(&body)?))),
+            // `route` put the zone behind the token the server gave.
+            Status::Lease => {
+                let (token, zone) = body.split_at(body.len().saturating_sub(size_of::<u32>()));
+                let zone = zone.try_into().map_or(0, u32::from_le_bytes);
+                let token = wire::lease_token(token)?;
+                Ok(Self::Won(LeaseToken { token, zone }))
+            }
             Status::Retry => Ok(Self::Wait(Duration::from_millis(u64::from(
                 wire::retry_ms(&body)?,
             )))),
@@ -1299,6 +1583,24 @@ pub struct Outcome {
 }
 
 impl Outcome {
+    /// Index the `n` replies in the body a BATCH was answered with.
+    fn of(body: Bytes, n: usize) -> Result<Self> {
+        let frames = wire::frames(&body)?;
+        if frames.len() != n {
+            return Err(Error::Count {
+                expected: n,
+                got: frames.len(),
+            });
+        }
+        // Offsets into the one response buffer: no allocation or refcount
+        // per item, only for the slots that are read.
+        let base = body.as_ptr() as usize;
+        let index = frames
+            .map(|(status, b)| (status, (b.as_ptr() as usize - base) as u32, b.len() as u32))
+            .collect();
+        Ok(Self { body, index })
+    }
+
     /// Answers, which is the batch's item count.
     pub fn len(&self) -> usize {
         self.index.len()
@@ -1419,7 +1721,7 @@ const YIELD_BELOW: usize = BUF / 4;
 /// without keeping a copy, and `gone` is dropped, which stops the reader.
 async fn write_loop<W: AsyncWrite + Unpin>(
     w: W,
-    mut rx: mpsc::Receiver<Request>,
+    mut rx: mpsc::UnboundedReceiver<Request>,
     pending: mpsc::UnboundedSender<Answer>,
     keepalive: Duration,
     stop: oneshot::Receiver<()>,
@@ -1439,7 +1741,7 @@ async fn write_loop<W: AsyncWrite + Unpin>(
 
 async fn write_requests<W: AsyncWrite + Unpin>(
     mut w: W,
-    rx: &mut mpsc::Receiver<Request>,
+    rx: &mut mpsc::UnboundedReceiver<Request>,
     pending: mpsc::UnboundedSender<Answer>,
     keepalive: Duration,
     mut stop: oneshot::Receiver<()>,
@@ -1623,7 +1925,7 @@ mod tests {
     /// reached the socket be re-issued without keeping a copy.
     #[tokio::test]
     async fn a_stopped_writer_hands_back_its_requests() {
-        let (tx, rx) = mpsc::channel::<Request>(8);
+        let (tx, rx) = mpsc::unbounded_channel::<Request>();
         // The reader is gone: the writer stops at the first request.
         let (pending, _) = mpsc::unbounded_channel::<Answer>();
         let (_stop_tx, stop) = oneshot::channel();
@@ -1631,7 +1933,7 @@ mod tests {
         let mut replies = Vec::new();
         for body in [Body::copy(b"key"), Body::from(Bytes::from(vec![7; 100]))] {
             let (reply, rx) = oneshot::channel();
-            tx.send((Op::Set, body, reply)).await.unwrap();
+            tx.send((Op::Set, body, reply)).unwrap();
             replies.push(rx);
         }
         let lost = Loss {
@@ -1658,11 +1960,7 @@ mod tests {
         assert_eq!(back, [b"key".to_vec(), vec![7; 100]]);
         // And a request sent after it stopped comes back from the channel.
         let (reply, _rx) = oneshot::channel();
-        assert!(
-            tx.send((Op::Set, Body::copy(b"late"), reply))
-                .await
-                .is_err()
-        );
+        assert!(tx.send((Op::Set, Body::copy(b"late"), reply)).is_err());
     }
 
     /// A sink that refuses every write, as a socket the network dropped.

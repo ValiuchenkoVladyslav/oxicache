@@ -36,6 +36,11 @@
 //! body.
 //! ```
 //!
+//! Every response says which server gave it, in
+//! `Oxicache-Server: name=<name>; zone=<zone>; instance=<16 hex digits>`, so
+//! that a client whose list of servers is out of date does not take another
+//! server's answer for the one it asked.
+//!
 //! Every request except `/health` must carry
 //! `Authorization: Bearer <token>`. HTTP/1.1 only, keep-alive on; there is
 //! no CORS handling.
@@ -165,6 +170,10 @@ impl h1::App for Api {
         };
         Response::new(code, body, false)
     }
+
+    fn headers(&self) -> &str {
+        &self.0.server_header
+    }
 }
 
 #[cfg(test)]
@@ -285,6 +294,48 @@ mod tests {
         assert_eq!(replies[2], (Status::NotFound as u8, Bytes::new()));
         let (st, body) = call(&mut c, "POST", "/del", &AUTH, b"k").await;
         assert_eq!((st, body.len()), (404, 0));
+    }
+
+    /// On every answer, whether the API or the HTTP server under it made it.
+    #[tokio::test]
+    async fn every_response_names_the_server() {
+        let opts = opts().identity("cache-0", "eu-1a");
+        let instance = opts.identity.instance;
+        let want =
+            format!("\r\noxicache-server: name=cache-0; zone=eu-1a; instance={instance:016x}\r\n");
+        let s = server_with(opts);
+        let auth = "authorization: Bearer s3cret\r\n";
+        for (status, req) in [
+            (
+                200,
+                format!("POST /ping HTTP/1.1\r\nhost: h\r\n{auth}connection: close\r\n\r\n"),
+            ),
+            (
+                404,
+                format!(
+                    "POST /get HTTP/1.1\r\nhost: h\r\n{auth}connection: close\r\ncontent-length: 1\r\n\r\nk"
+                ),
+            ),
+            (200, "GET /health HTTP/1.1\r\nhost: h\r\n\r\n".into()),
+            (401, "POST /ping HTTP/1.1\r\nhost: h\r\n\r\n".into()),
+            (404, "GET /nope HTTP/1.1\r\nhost: h\r\n\r\n".into()),
+            (405, "GET /get HTTP/1.1\r\nhost: h\r\n\r\n".into()),
+            (400, "GET /health HTTP/1.1\r\n\r\n".into()),
+            (
+                501,
+                "POST /ping HTTP/1.1\r\nhost: h\r\ntransfer-encoding: gzip\r\n\r\n".into(),
+            ),
+        ] {
+            let mut c = connect(&s).await;
+            c.write_all(req.as_bytes()).await.unwrap();
+            let mut raw = String::new();
+            c.read_to_string(&mut raw).await.unwrap();
+            assert!(
+                raw.starts_with(&format!("HTTP/1.1 {status} ")),
+                "{req}: {raw}"
+            );
+            assert_eq!(raw.matches(&want).count(), 1, "{req}: {raw}");
+        }
     }
 
     #[tokio::test]
@@ -590,11 +641,14 @@ mod tests {
         let mut head = [0; wire::HEADER_LEN];
         t.write_all(&frame(Op::Auth, b"s3cret")).await.unwrap();
         t.read_exact(&mut head).await.unwrap();
+        let mut identity = vec![0; wire::decode_header(&head).1];
+        t.read_exact(&mut identity).await.unwrap();
         // Sent again: answered, and still not a key.
         let two = [frame(Op::Auth, b"s3cret"), frame(Op::Del, b"\x01tcp")].concat();
         for _ in 0..3000 {
             t.write_all(&two).await.unwrap();
             t.read_exact(&mut head).await.unwrap();
+            t.read_exact(&mut identity).await.unwrap();
             t.read_exact(&mut head).await.unwrap();
         }
 
@@ -651,9 +705,10 @@ mod tests {
             .await
             .expect("closed after the answer")
             .unwrap();
-        assert_eq!(
-            String::from_utf8_lossy(&rest),
-            "HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+        let raw = String::from_utf8(rest).unwrap();
+        assert!(
+            raw.starts_with("HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n"),
+            "{raw}"
         );
         run.join().unwrap();
     }

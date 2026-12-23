@@ -1,0 +1,126 @@
+//! Servers for the tests of clusters: real ones that are called the same
+//! after a restart, and what a scripted one says of itself.
+#![allow(dead_code, reason = "no test file uses all of it")]
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
+
+use oxicache_client::{Cluster, Tcp};
+use oxicache_server::{Cache, Options, Running, Server};
+use oxicache_wire::{self as wire, Identity, Status};
+
+/// The name of the server at every address there was one at.
+static NAMES: LazyLock<Mutex<HashMap<SocketAddr, String>>> = LazyLock::new(Mutex::default);
+
+/// A running server; dropping it stops accepting and closes every
+/// connection it serves. The cache is small, so an oversized value is
+/// refused without allocating much.
+pub struct Served {
+    pub server: Running,
+    pub name: String,
+}
+
+pub fn any() -> SocketAddr {
+    "127.0.0.1:0".parse().unwrap()
+}
+
+impl Served {
+    pub fn bind(addr: SocketAddr) -> Self {
+        Self::bind_with(addr, "a", Options::new(b"t".to_vec()))
+    }
+
+    /// A server in `zone`: called as the one before it at `addr` was, or as
+    /// no other is.
+    pub fn bind_with(addr: SocketAddr, zone: &str, opts: Options) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let was = NAMES.lock().unwrap().get(&addr).cloned();
+        let name = was.unwrap_or_else(|| format!("s{}", NEXT.fetch_add(1, Relaxed)));
+        Self::bind_as(addr, &name, zone, opts)
+    }
+
+    pub fn bind_as(addr: SocketAddr, name: &str, zone: &str, opts: Options) -> Self {
+        let cache = Arc::new(Cache::new(
+            NonZeroUsize::new(1 << 20).unwrap(),
+            NonZeroUsize::new(1).unwrap(),
+        ));
+        let server = Server::bind(addr, cache, opts.identity(name, zone))
+            .unwrap()
+            .start();
+        let addr = server.local_addr();
+        NAMES.lock().unwrap().insert(addr, name.into());
+        let name = name.into();
+        Self { server, name }
+    }
+
+    pub fn addr(&self) -> SocketAddr {
+        self.server.local_addr()
+    }
+
+    /// Stop and release the address: the listener is gone when this
+    /// returns, so the address can be bound again.
+    pub async fn stop(self) -> SocketAddr {
+        let addr = self.addr();
+        tokio::task::spawn_blocking(move || drop(self))
+            .await
+            .unwrap();
+        addr
+    }
+}
+
+pub fn serve() -> Served {
+    Served::bind(any())
+}
+
+/// `n` servers and the addresses they listen on.
+pub fn servers(n: usize) -> (Vec<Served>, Vec<SocketAddr>) {
+    let servers: Vec<Served> = (0..n).map(|_| serve()).collect();
+    let addrs = servers.iter().map(Served::addr).collect();
+    (servers, addrs)
+}
+
+/// Where the server called `name` is, or was last.
+pub fn addr_of(name: &str) -> SocketAddr {
+    let names = NAMES.lock().unwrap();
+    let real = names.iter().find(|(_, n)| *n == name).map(|(a, _)| *a);
+    real.unwrap_or_else(|| name.parse().unwrap())
+}
+
+/// A cluster of only the server at `addr`, to look at what that one holds.
+pub async fn direct(addr: SocketAddr) -> Cluster {
+    Cluster::builder([addr], |_, _| Tcp::new("t"))
+        .connect()
+        .await
+        .unwrap()
+}
+
+/// The answer to AUTH of a scripted server at `addr`: it is called that.
+pub fn who(addr: SocketAddr) -> Vec<u8> {
+    who_is(&addr.to_string(), "a", 1)
+}
+
+pub fn who_is(name: &str, zone: &str, instance: u64) -> Vec<u8> {
+    let identity = Identity {
+        name: name.into(),
+        zone: zone.into(),
+        instance,
+        version: "0".into(),
+    };
+    let body = identity.encode();
+    let mut frame = wire::encode_header(Status::Ok as u8, body.len()).to_vec();
+    frame.extend_from_slice(&body);
+    frame
+}
+
+pub async fn until(mut done: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("never happened");
+}

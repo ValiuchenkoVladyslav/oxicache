@@ -1,4 +1,4 @@
-import type { Reply } from "./wire.js";
+import type { Identity, Reply, ServerId } from "./wire.js";
 import { Status } from "./wire.js";
 
 /**
@@ -49,6 +49,31 @@ export class ClosedError extends Error {
   }
 }
 
+/**
+ * A server was refused for who it is: it does not say, being older than this
+ * client; another one goes by the same name; or it is not the one it was
+ * listed as.
+ */
+export class IdentityError extends Error {
+  override name = "IdentityError";
+}
+
+/** The server at an address is `is`, and not the one a request was meant
+ * for. */
+export class MovedError extends IdentityError {
+  override name = "MovedError";
+  constructor(is: ServerId, meant: ServerId) {
+    super(
+      `the server refused is ${is.name} in zone ${is.zone}, not ${meant.name} in zone ${meant.zone}`,
+    );
+  }
+}
+
+/** Whether two are one server, as far as its keys go. */
+export function isSame(a: ServerId, b: ServerId): boolean {
+  return a.name === b.name && a.zone === b.zone;
+}
+
 /** LZ4 for values, as {@link Transport.compression} brings it. */
 export interface Compression {
   /** An encoded value compressed, or as it is if that is no smaller. */
@@ -69,8 +94,22 @@ export interface Transport {
    * with the response: its status (`Ok` or `NotFound`, for a LEASEGET
    * also `Lease` or `Retry`, for an ADD `Exists`: the answers) and body. A refusal rejects with `StatusError`, a dead transport with
    * `ClosedError`.
+   *
+   * With `to`, only that server may answer: if another one is at the address,
+   * it rejects with `MovedError`, before the request is sent if the transport
+   * knows by then. A server that does not say who it is rejects with
+   * `IdentityError`.
    */
-  request(frame: Uint8Array): Promise<Reply>;
+  request(frame: Uint8Array, to?: ServerId): Promise<Reply>;
+  /** Who the server said it is, the last time it did; `null` if it has not
+   * answered yet. */
+  readonly identity: Identity | null;
+  /**
+   * Optional: whether requests reach the server in the order they are made,
+   * as over one connection (`tcp`). Left out, one that has to come after
+   * another waits for its answer.
+   */
+  readonly ordered?: boolean;
   /** Round-trip an empty request; resolves once the server has answered. */
   ping(): Promise<void>;
   /** Whether requests can still be made. */

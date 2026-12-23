@@ -1,0 +1,667 @@
+//! A cluster of several zones over real servers: where every request goes,
+//! what a client sees while a server or a zone is down, and which servers are
+//! refused.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+use std::num::NonZeroU32;
+use std::time::Duration;
+
+use oxicache_client::{
+    Batch, Bucket, Cluster, Error, Expiry, Failover, Lease, LeaseToken, Tcp, Tokens,
+};
+use oxicache_server::Options;
+use oxicache_wire::{self as wire, Op};
+use tokio::net::TcpListener;
+
+use common::{Served, any, direct, until, who_is};
+
+const HOUR: Duration = Duration::from_secs(3600);
+
+fn serve(zone: &str) -> Served {
+    Served::bind_with(any(), zone, Options::new(b"t".to_vec()))
+}
+
+fn serve_as(name: &str, zone: &str) -> Served {
+    Served::bind_as(any(), name, zone, Options::new(b"t".to_vec()))
+}
+
+/// A server in each of `zones`.
+fn each(zones: &[&str]) -> (Vec<Served>, Vec<SocketAddr>) {
+    let servers: Vec<_> = zones.iter().map(|z| serve(z)).collect();
+    let addrs = servers.iter().map(Served::addr).collect();
+    (servers, addrs)
+}
+
+/// A client in `zone` that drops a server after one failure and tries it
+/// again after `retry`.
+async fn client(addrs: &[SocketAddr], zone: &str, retry: Duration) -> Cluster {
+    let failover = Failover {
+        failures: NonZeroU32::MIN,
+        retry,
+    };
+    Cluster::builder(addrs, |_, _| Tcp::new("t"))
+        .zone(zone)
+        .failover(failover)
+        .connect()
+        .await
+        .unwrap()
+}
+
+/// What each server holds under `key`, asked directly.
+async fn held(addrs: &[SocketAddr], key: &str) -> Vec<Option<i64>> {
+    let mut held = Vec::new();
+    for &addr in addrs {
+        held.push(direct(addr).await.get(key).await.unwrap());
+    }
+    held
+}
+
+async fn put(addr: SocketAddr, key: &str, value: i64) {
+    direct(addr).await.set(key, value).await.unwrap();
+}
+
+async fn win(c: &Cluster, key: &str) -> LeaseToken {
+    match c.get::<i64>(key).lease(HOUR).await.unwrap() {
+        Lease::Won(token) => token,
+        other => panic!("{key}: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn every_zone_has_a_copy_that_its_servers_split() {
+    let (servers, addrs) = each(&["a", "b", "a", "b"]);
+    let c = client(&addrs, "b", HOUR).await;
+    assert_eq!(c.zones(), ["a", "b"]);
+    let mut shares = BTreeMap::new();
+    for i in 0..60 {
+        let key = format!("key:{i}");
+        c.set(&key, i).await.unwrap();
+        c.flush().await;
+        let owners = ["a", "b"].map(|zone| c.node_in(zone, &key).unwrap());
+        assert_eq!(c.node_for(&key), owners[1]);
+        for (server, held) in servers.iter().zip(held(&addrs, &key).await) {
+            let owns = owners.contains(&server.name);
+            assert_eq!(held, owns.then_some(i), "{key} on {}", server.name);
+            *shares.entry(server.name.clone()).or_insert(0) += u32::from(owns);
+        }
+    }
+    assert!(shares.values().all(|&n| n > 5), "{shares:?}");
+}
+
+#[tokio::test]
+async fn a_read_asks_one_other_zone_on_a_miss() {
+    let (_servers, addrs) = each(&["a", "b", "c"]);
+    let [a, b, c] = addrs[..] else { panic!() };
+    let from = |zone| client(&addrs, zone, HOUR);
+    let (in_a, in_b, in_c) = (from("a").await, from("b").await, from("c").await);
+    for (at, seen_by) in [
+        (a, [true, true, true]),
+        // b is the next by name after a, and c is no one's.
+        (b, [true, true, false]),
+        (c, [false, false, true]),
+    ] {
+        let key = format!("at:{at}");
+        put(at, &key, 1).await;
+        for (client, seen) in [&in_a, &in_b, &in_c].into_iter().zip(seen_by) {
+            let want = seen.then_some(1);
+            assert_eq!(client.get::<i64>(&key).await.unwrap(), want, "{client:?}");
+            let ttl = client.ttl(&key).await.unwrap();
+            assert_eq!(ttl, seen.then_some(Expiry::Never), "{client:?}");
+            let mut batch = Batch::new();
+            let slot = batch.get::<i64>(&key);
+            let out = client.batch(batch).await.unwrap();
+            assert_eq!(out.get(slot).unwrap(), want, "{client:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn writes_and_deletes_reach_every_zone() {
+    let (_servers, addrs) = each(&["a", "b", "c"]);
+    let c = client(&addrs, "b", HOUR).await;
+    c.set("set", 1i64).await.unwrap();
+    c.set("ex", 2i64).ex(HOUR).await.unwrap();
+    let early = Duration::from_secs(60);
+    c.set("xf", 3i64).ex(HOUR).early(early).await.unwrap();
+    c.flush().await;
+    for (key, value) in [("set", 1), ("ex", 2), ("xf", 3)] {
+        assert_eq!(held(&addrs, key).await, [Some(value); 3], "{key}");
+    }
+    assert!(c.expire("set", HOUR).await.unwrap());
+    assert!(c.persist("ex").await.unwrap());
+    c.flush().await;
+    for &addr in &addrs {
+        let at = direct(addr).await;
+        let ttl = async |key| at.ttl(key).await.unwrap().unwrap();
+        assert!(matches!(ttl("set").await, Expiry::In(_)));
+        assert_eq!(ttl("ex").await, Expiry::Never);
+        assert!(matches!(ttl("xf").await, Expiry::In(_)));
+    }
+    // A del is done when all have confirmed it, and tells if any had it.
+    assert!(c.del("set").await.unwrap());
+    assert_eq!(held(&addrs, "set").await, [None; 3]);
+    put(addrs[2], "only c", 1).await;
+    assert!(c.del("only c").await.unwrap());
+    assert!(!c.del("only c").await.unwrap());
+}
+
+/// ADD, GETDEL, INCR and DECR are decided at home, whichever zone the client
+/// is in; other zones lose what copy they had, so that a read there comes back
+/// to the home zone.
+#[tokio::test]
+async fn what_the_home_zone_changes_is_deleted_elsewhere() {
+    let (_servers, addrs) = each(&["b", "a", "c"]);
+    for zone in ["a", "b", "c"] {
+        let c = client(&addrs, zone, HOUR).await;
+        let key = |name: &str| format!("{zone}:{name}");
+        let n = key("n");
+        c.set(&n, 5i64).await.unwrap();
+        assert_eq!(c.incr(&n, 2).await.unwrap(), 7);
+        assert_eq!(c.get::<i64>(&n).await.unwrap(), Some(7), "no stale copy");
+        c.flush().await;
+        assert_eq!(held(&addrs, &n).await, [None, Some(7), None]);
+        assert_eq!(c.decr(&n, 1).await.unwrap(), 6);
+        assert!(
+            c.expire(&n, HOUR).await.unwrap(),
+            "only the home zone has it"
+        );
+        assert!(matches!(c.ttl(&n).await.unwrap(), Some(Expiry::In(_))));
+        assert!(c.persist(&n).await.unwrap());
+
+        let n = key("add");
+        assert!(c.set(&n, 1i64).if_absent().await.unwrap());
+        c.set(&n, 2i64).await.unwrap();
+        assert!(!c.set(&n, 3i64).if_absent().await.unwrap());
+        c.flush().await;
+        assert_eq!(held(&addrs, &n).await, [Some(2); 3], "it changed nothing");
+        assert_eq!(c.getdel::<i64>(&n).await.unwrap(), Some(2));
+        assert_eq!(c.get::<i64>(&n).await.unwrap(), None);
+        assert_eq!(c.getdel::<i64>(&n).await.unwrap(), None);
+        // What only another zone still has is not there for these.
+        put(addrs[2], &n, 9).await;
+        assert!(c.set(&n, 4i64).if_absent().await.unwrap());
+        c.flush().await;
+        assert_eq!(held(&addrs, &n).await, [None, Some(4), None]);
+        // And one that changed nothing for being refused.
+        c.set(&n, "text").await.unwrap();
+        assert!(matches!(c.incr(&n, 1).await, Err(Error::Status { .. })));
+        assert_eq!(c.get::<String>(&n).await.unwrap().as_deref(), Some("text"));
+    }
+}
+
+/// A call that is given up on may be applied all the same, and then the copies
+/// go all the same.
+#[tokio::test]
+async fn a_change_no_one_waits_for_leaves_no_stale_copy() {
+    let (_servers, addrs) = each(&["a", "b"]);
+    let c = client(&addrs, "b", HOUR).await;
+    for in_batch in [false, true] {
+        c.set("n", 1i64).await.unwrap();
+        // Polled once, which sends it.
+        if in_batch {
+            let mut batch = Batch::new();
+            batch.incr("n", 1);
+            let _ = tokio::time::timeout(Duration::ZERO, c.batch(batch)).await;
+        } else {
+            let _ = tokio::time::timeout(Duration::ZERO, c.incr("n", 1)).await;
+        }
+        let start = std::time::Instant::now();
+        while held(&addrs, "n").await != [Some(2), None] {
+            assert!(start.elapsed() < Duration::from_secs(10));
+        }
+    }
+}
+
+/// So does one whose answer is lost with the connection.
+#[tokio::test]
+async fn a_change_whose_answer_is_lost_leaves_no_stale_copy() {
+    let home = hangs_up_on(Op::Incr, "home", "a").await;
+    let other = serve("b");
+    let c = client(&[home, other.addr()], "b", HOUR).await;
+    for in_batch in [false, true] {
+        put(other.addr(), "n", 1).await;
+        if in_batch {
+            let mut batch = Batch::new();
+            batch.incr("n", 1);
+            assert!(matches!(c.batch(batch).await, Err(Error::Closed)));
+        } else {
+            assert!(matches!(c.incr("n", 1).await, Err(Error::Closed)));
+        }
+        c.flush().await;
+        assert_eq!(held(&[other.addr()], "n").await, [None]);
+        // It is let back in.
+        c.ping().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn tokens_are_taken_at_home() {
+    let (_servers, addrs) = each(&["a", "b", "b"]);
+    let (in_a, in_b) = (
+        client(&addrs, "a", HOUR).await,
+        client(&addrs, "b", HOUR).await,
+    );
+    let buckets = [Bucket::new("one", 2, HOUR), Bucket::new("two", 9, HOUR)];
+    // One server at home: no route is needed, whatever the others have.
+    assert_eq!(
+        in_a.take_tokens(&buckets).await.unwrap().remaining(),
+        [1, 8]
+    );
+    assert_eq!(
+        in_b.take_tokens(&buckets).await.unwrap().remaining(),
+        [0, 7]
+    );
+    let refused = in_a.take_tokens(&buckets[..1]).await.unwrap();
+    assert!(matches!(refused, Tokens::Refused { refused_by: 0, .. }));
+    assert_eq!(held(&addrs[1..], "one").await, [None, None]);
+
+    let (_servers, addrs) = each(&["a", "b", "a"]);
+    let c = client(&addrs, "b", HOUR).await;
+    assert!(matches!(
+        c.take_tokens(&buckets).await,
+        Err(Error::NoRoute(2))
+    ));
+    assert!(c.take_tokens(&buckets).route("r").await.unwrap().allowed());
+}
+
+#[tokio::test]
+async fn a_lease_is_the_own_zone_s_and_its_value_every_zone_s() {
+    let (_servers, addrs) = each(&["a", "b"]);
+    let in_b = client(&addrs, "b", HOUR).await;
+    let in_a = client(&addrs, "a", HOUR).await;
+    let token = win(&in_b, "k").await;
+    let wait = in_b.get::<i64>("k").lease(HOUR).await.unwrap();
+    assert!(matches!(wait, Lease::Wait(_)), "{wait:?}");
+    // Every zone gives its own, and only takes that back.
+    let other = win(&in_a, "k").await;
+    assert_ne!(token, other);
+    assert!(in_a.set("k", 1i64).ex(HOUR).lease(token).await.unwrap());
+    in_a.flush().await;
+    assert_eq!(held(&addrs, "k").await, [Some(1), Some(1)]);
+    for &addr in &addrs {
+        let ttl = direct(addr).await.ttl("k").await.unwrap();
+        assert!(matches!(ttl, Some(Expiry::In(_))), "{ttl:?}");
+    }
+    // The plain write ended the lease given there.
+    assert!(!in_b.set("k", 2i64).lease(other).await.unwrap());
+    in_b.flush().await;
+    assert_eq!(held(&addrs, "k").await, [Some(1), Some(1)]);
+
+    // A token is its number, wherever that has been.
+    let token = win(&in_b, "again").await;
+    assert_eq!(LeaseToken::new(token.get()), token);
+    // A delete ends it.
+    in_b.del("again").await.unwrap();
+    assert!(!in_b.set("again", 1i64).lease(token).await.unwrap());
+    // One of a zone that there is not, and one that no client gave.
+    let gone = LeaseToken::new(7 | 7 << 64);
+    assert!(!in_b.set("again", 1i64).lease(gone).await.unwrap());
+    assert!(
+        !in_b
+            .set("again", 1i64)
+            .lease(LeaseToken::new(7))
+            .await
+            .unwrap()
+    );
+}
+
+/// Alone or in a batch, in one zone or three, from any of them: one client
+/// reads what it wrote, as from a single server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn many_zones_answer_one_client_as_one_server_does() {
+    let (_servers, addrs) = each(&["a", "b", "c", "b", "a"]);
+    let (_one, one) = each(&["a"]);
+    let alone = client(&one, "", HOUR).await;
+    let mut checks = tokio::task::JoinSet::new();
+    for (zone, seed) in [("a", 1), ("b", 2), ("c", 3), ("", 4)] {
+        let c = client(&addrs, zone, HOUR).await;
+        let alone = alone.clone();
+        checks.spawn(async move { compare(&c, &alone, zone, seed).await });
+    }
+    while let Some(check) = checks.join_next().await {
+        check.unwrap();
+    }
+}
+
+async fn compare(c: &Cluster, alone: &Cluster, zone: &str, seed: u64) {
+    let mut rng = seed;
+    let mut next = move |n: u64| {
+        rng = rng
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (rng >> 33) % n
+    };
+    for step in 0..1500 {
+        let ops: Vec<_> = (0..if next(3) == 0 { 1 + next(12) } else { 0 })
+            .map(|_| (next(9), format!("{zone}:{}", next(5)), next(100) as i64))
+            .collect();
+        if ops.is_empty() {
+            let (op, key, value) = (next(9), format!("{zone}:{}", next(5)), next(100) as i64);
+            let got = single(c, op, &key, value).await;
+            let want = single(alone, op, &key, value).await;
+            assert_eq!(got, want, "{zone:?} step {step}: op {op} of {key}");
+            continue;
+        }
+        let (got, want) = (batch(c, &ops).await, batch(alone, &ops).await);
+        assert_eq!(got, want, "{zone:?} step {step}: {ops:?}");
+    }
+}
+
+async fn single(c: &Cluster, op: u64, key: &str, value: i64) -> String {
+    match op {
+        0 => format!("{:?}", c.get::<i64>(key).await.unwrap()),
+        1 => format!("{:?}", c.set(key, value).await.unwrap()),
+        2 => format!("{:?}", c.set(key, value).if_absent().await.unwrap()),
+        3 => format!("{:?}", c.del(key).await.unwrap()),
+        4 => format!("{:?}", c.incr(key, value).await.unwrap()),
+        5 => format!("{:?}", c.getdel::<i64>(key).await.unwrap()),
+        6 => format!("{:?}", c.expire(key, HOUR).await.unwrap()),
+        7 => format!("{:?}", c.persist(key).await.unwrap()),
+        _ => match c.ttl(key).await.unwrap() {
+            Some(Expiry::In(_)) => "in".into(),
+            other => format!("{other:?}"),
+        },
+    }
+}
+
+/// How to read an answer out of a batch.
+type Show = Box<dyn Fn(&oxicache_client::Outcome) -> String + Send>;
+
+async fn batch(c: &Cluster, ops: &[(u64, String, i64)]) -> Vec<String> {
+    let mut b = Batch::new();
+    let mut slots: Vec<Show> = Vec::new();
+    macro_rules! slot {
+        ($slot:expr) => {{
+            let slot = $slot;
+            slots.push(Box::new(move |out| format!("{:?}", out.get(slot).unwrap())));
+        }};
+    }
+    for (op, key, value) in ops {
+        match op {
+            0 => slot!(b.get::<i64>(key)),
+            1 => slot!(b.set(key, value).unwrap()),
+            2 => slot!(b.add(key, value).unwrap()),
+            3 => slot!(b.del(key)),
+            4 => slot!(b.incr(key, *value)),
+            5 => slot!(b.getdel::<i64>(key)),
+            6 => slot!(b.expire(key, HOUR)),
+            7 => slot!(b.persist(key)),
+            _ => {
+                let slot = b.ttl(key);
+                slots.push(Box::new(move |out| match out.get(slot).unwrap() {
+                    Some(Expiry::In(_)) => "in".into(),
+                    other => format!("{other:?}"),
+                }));
+            }
+        }
+    }
+    let out = c.batch(b).await.unwrap();
+    slots.iter().map(|slot| slot(&out)).collect()
+}
+
+#[tokio::test]
+async fn a_server_s_keys_are_read_from_another_zone_while_it_is_down() {
+    let (mut servers, addrs) = each(&["b", "b", "a"]);
+    let c = client(&addrs, "b", Duration::from_millis(300)).await;
+    let dying = servers.remove(0);
+    let name = dying.name.clone();
+    let keys: Vec<_> = (0..40).map(|i| format!("key:{i}")).collect();
+    for key in &keys {
+        c.set(key, 1i64).await.unwrap();
+    }
+    c.flush().await;
+    assert!(keys.iter().any(|k| c.node_for(k) == name));
+    let addr = dying.stop().await;
+    // Not one read fails or misses, alone or in a batch.
+    let mut batch = Batch::new();
+    let slots: Vec<_> = keys.iter().map(|k| batch.get::<i64>(k)).collect();
+    let out = c.batch(batch).await.unwrap();
+    assert!(slots.iter().all(|&s| out.get(s).unwrap() == Some(1)));
+    for key in &keys {
+        assert_eq!(c.get::<i64>(key).await.unwrap(), Some(1), "{key}");
+    }
+    let other = servers[0].name.clone();
+    assert!(
+        keys.iter().all(|k| c.node_for(k) == other),
+        "its zone took over"
+    );
+    // Back, empty: still not one miss.
+    let _back = Served::bind_with(addr, "b", Options::new(b"t".to_vec()));
+    until(|| keys.iter().any(|k| c.node_for(k) == name)).await;
+    for key in &keys {
+        assert_eq!(c.get::<i64>(key).await.unwrap(), Some(1), "{key}");
+    }
+}
+
+#[tokio::test]
+async fn reads_and_writes_go_on_without_the_own_zone() {
+    let (mut servers, addrs) = each(&["a", "b", "c"]);
+    let c = client(&addrs, "b", HOUR).await;
+    c.set("k", 1i64).await.unwrap();
+    c.flush().await;
+    let _ = win(&c, "leased").await;
+    servers.remove(1).stop().await;
+    assert_eq!(c.get::<i64>("k").await.unwrap(), Some(1));
+    c.set("k", 2i64).await.unwrap();
+    c.flush().await;
+    assert_eq!(held(&[addrs[0], addrs[2]], "k").await, [Some(2); 2]);
+    assert_eq!(c.incr("k", 1).await.unwrap(), 3);
+    assert_eq!(c.get::<i64>("k").await.unwrap(), Some(3));
+    let token = win(&c, "leased").await;
+    assert!(c.set("leased", 1i64).lease(token).await.unwrap());
+    // Those that are up have confirmed it.
+    assert!(c.del("k").await.unwrap());
+    let mut batch = Batch::new();
+    let set = batch.set("x", 1i64).unwrap();
+    let (get, incr) = (batch.get::<i64>("x"), batch.incr("x", 1));
+    let out = c.batch(batch).await.unwrap();
+    out.get(set).unwrap();
+    assert_eq!(out.get(get).unwrap(), Some(1));
+    assert_eq!(out.get(incr).unwrap(), 2);
+}
+
+#[tokio::test]
+async fn what_is_decided_at_home_fails_without_it() {
+    let (mut servers, addrs) = each(&["a", "b"]);
+    let c = client(&addrs, "b", HOUR).await;
+    c.set("k", 1i64).await.unwrap();
+    c.flush().await;
+    let home = servers.remove(0).stop().await;
+    let bucket = [Bucket::new("bucket", 1, HOUR)];
+    c.incr("k", 1).await.unwrap_err();
+    c.decr("k", 1).await.unwrap_err();
+    c.getdel::<i64>("k").await.unwrap_err();
+    c.set("new", 1i64).if_absent().await.unwrap_err();
+    c.take_tokens(&bucket).await.unwrap_err();
+    let mut batch = Batch::new();
+    batch.incr("k", 1);
+    c.batch(batch).await.unwrap_err();
+    assert_eq!(c.zones(), ["a", "b"], "b is not home");
+    assert_eq!(c.get::<i64>("k").await.unwrap(), Some(1));
+    c.set("k", 2i64).await.unwrap();
+    assert!(c.expire("k", HOUR).await.unwrap());
+    let mut batch = Batch::new();
+    let get = batch.get::<i64>("k");
+    batch.set("other", 1i64).unwrap();
+    assert_eq!(c.batch(batch).await.unwrap().get(get).unwrap(), Some(2));
+
+    // It is back, without what it missed.
+    let _back = Served::bind_with(home, "a", Options::new(b"t".to_vec()));
+    assert_eq!(c.incr("k", 1).await.unwrap(), 1);
+}
+
+/// A zone that is down when a delete comes is found out by it.
+#[tokio::test]
+async fn a_del_fails_if_a_zone_that_is_up_does_not_confirm_it() {
+    let (mut servers, addrs) = each(&["a", "b"]);
+    for in_batch in [false, true] {
+        let c = client(&addrs[..], "a", HOUR).await;
+        c.set("k", 1i64).await.unwrap();
+        c.flush().await;
+        let gone = servers.remove(1).stop().await;
+        let del = async || {
+            if !in_batch {
+                return c.del("k").await;
+            }
+            let mut batch = Batch::new();
+            let slot = batch.del("k");
+            c.batch(batch).await?.get(slot)
+        };
+        del().await.unwrap_err();
+        assert_eq!(held(&addrs[..1], "k").await, [None], "but it was deleted");
+        // That zone is known to be down now.
+        assert!(!del().await.unwrap());
+        servers.push(Served::bind_with(gone, "b", Options::new(b"t".to_vec())));
+    }
+}
+
+/// A server that is not up when the client connects joins when it is, and
+/// takes the home zone with it.
+#[tokio::test]
+async fn a_late_server_joins_when_it_answers() {
+    let (mut servers, addrs) = each(&["a", "b"]);
+    let late = servers.remove(0).stop().await;
+    let c = client(&addrs, "b", Duration::from_millis(100)).await;
+    assert_eq!(c.zones(), ["b"]);
+    assert_eq!(c.incr("n", 1).await.unwrap(), 1);
+    let _late = Served::bind_with(late, "a", Options::new(b"t".to_vec()));
+    until(|| c.zones() == ["a", "b"]).await;
+    c.set("k", 1i64).await.unwrap();
+    c.flush().await;
+    assert_eq!(held(&addrs, "k").await, [Some(1); 2]);
+}
+
+/// A server that comes back as another is taken for what it is now, and is
+/// not sent what was meant for the one before it.
+#[tokio::test]
+async fn a_server_that_comes_back_in_another_zone_moves_there() {
+    let (mut servers, addrs) = each(&["a", "b", "b"]);
+    let c = client(&addrs, "b", Duration::from_millis(100)).await;
+    let moved = servers.remove(2);
+    let key = (0..1000)
+        .map(|i| format!("key:{i}"))
+        .find(|k| c.node_for(k) == moved.name)
+        .unwrap();
+    let (name, addr) = (moved.name.clone(), moved.stop().await);
+    let _back = Served::bind_with(addr, "c", Options::new(b"t".to_vec()));
+    // Its connection is gone; the call that opens the next finds out.
+    until(|| c.live().len() == 3).await;
+    while c.set(&key, 1i64).await.is_err() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    until(|| c.zones() == ["a", "b", "c"]).await;
+    assert_eq!(c.node_in("c", &key), Some(name));
+    assert_eq!(c.node_in("b", &key).as_ref(), Some(&servers[1].name));
+    c.set(&key, 2i64).await.unwrap();
+    c.flush().await;
+    assert_eq!(held(&addrs, &key).await, [Some(2); 3]);
+}
+
+#[tokio::test]
+async fn two_servers_of_one_name_are_refused() {
+    let (one, two) = (serve_as("twin", "a"), serve_as("twin", "b"));
+    let both = [one.addr(), two.addr()];
+    let err = Cluster::connect(both, "t").await.unwrap_err();
+    assert!(matches!(err, Error::Identity(_)), "{err:?}");
+    for what in ["twin", &both[0].to_string(), &both[1].to_string()] {
+        assert!(err.to_string().contains(what), "{err} without {what}");
+    }
+
+    // The others go on without them, in the zones they are in.
+    let other = serve("b");
+    let addrs = [both[0], both[1], other.addr()];
+    let c = client(&addrs, "a", Duration::from_millis(100)).await;
+    assert_eq!(c.live(), [&*other.name]);
+    assert_eq!(c.zones(), ["a", "b"]);
+    c.set("k", 1i64).await.unwrap();
+    assert_eq!(c.get::<i64>("k").await.unwrap(), Some(1));
+    let err = c.incr("k", 1).await.unwrap_err();
+    assert!(matches!(err, Error::Identity(_)), "{err:?}");
+    // And with one of them, once the other is gone.
+    two.stop().await;
+    until(|| c.live().len() == 2).await;
+    assert_eq!(c.live(), ["twin", &*other.name]);
+    assert_eq!(c.incr("k", 1).await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn one_server_at_two_addresses_is_connected_to_once_in_use() {
+    let server = serve("a");
+    let port = server.addr().port();
+    let addrs = [format!("127.0.0.1:{port}"), format!("localhost:{port}")];
+    let c = Cluster::connect(addrs, "t").await.unwrap();
+    assert_eq!(c.live(), [&*server.name]);
+    assert_eq!(c.incr("n", 1).await.unwrap(), 1);
+    let two = [Bucket::new("x", 1, HOUR), Bucket::new("y", 1, HOUR)];
+    assert!(c.take_tokens(&two).await.unwrap().allowed(), "it is one");
+}
+
+/// A server that answers AUTH and PING, and takes anything else for `op` and
+/// closes the connection when it comes, alone or in a batch.
+async fn hangs_up_on(op: Op, name: &'static str, zone: &'static str) -> SocketAddr {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut header = [0; wire::HEADER_LEN];
+                while socket.read_exact(&mut header).await.is_ok() {
+                    let (asked, len) = wire::decode_header(&header);
+                    socket.read_exact(&mut vec![0; len]).await.unwrap();
+                    let reply = match Op::from_u8(asked) {
+                        Some(Op::Auth) => who_is(name, zone, 1),
+                        Some(Op::Ping) => wire::encode_header(0, 0).to_vec(),
+                        asked => {
+                            assert!(asked == Some(op) || asked == Some(Op::Batch));
+                            return;
+                        }
+                    };
+                    socket.write_all(&reply).await.unwrap();
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// A server that answers every request with `auth`, as one does that takes
+/// the token.
+async fn answers(auth: Vec<u8>) -> SocketAddr {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let auth = auth.clone();
+            tokio::spawn(async move {
+                let mut buf = [0; 64];
+                while socket.read(&mut buf).await.is_ok_and(|n| n > 0) {
+                    let _ = socket.write_all(&auth).await;
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// Servers from before they had names answer AUTH with nothing.
+#[tokio::test]
+async fn a_server_that_does_not_say_who_it_is_is_refused() {
+    let old = answers(wire::encode_header(0, 0).to_vec()).await;
+    let err = Cluster::connect([old], "t").await.unwrap_err();
+    assert!(matches!(err, Error::Identity(_)), "{err:?}");
+    assert!(err.to_string().contains(&old.to_string()), "{err}");
+    let bad = answers(who_is("no spaces", "a", 1)).await;
+    let err = Cluster::connect([bad], "t").await.unwrap_err();
+    assert!(matches!(err, Error::Identity(_)), "{err:?}");
+
+    let new = serve("a");
+    let c = Cluster::connect([old, new.addr(), bad], "t").await.unwrap();
+    assert_eq!(c.live(), [&*new.name]);
+}

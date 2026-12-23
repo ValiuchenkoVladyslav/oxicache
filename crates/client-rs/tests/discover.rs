@@ -3,17 +3,21 @@
 //! port of its own.
 #![cfg(feature = "dns")]
 
+mod common;
+
 use std::net::SocketAddr;
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use oxicache_client::{Cluster, Dns, Error, Failover, Tcp};
-use oxicache_server::{Cache, Options, Running, Server};
+use oxicache_server::Options;
 use oxicache_wire::{self as wire, Op, Status};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::oneshot;
+
+use common::{Served, any, direct, serve, until};
 
 const NAME: &str = "_oxicache._tcp.cache.test";
 /// Longer than any test: only a failure makes for a lookup.
@@ -58,7 +62,7 @@ impl NameServer {
         server
     }
 
-    async fn of(servers: &[&Running]) -> Self {
+    async fn of(servers: &[&Served]) -> Self {
         Self::start(ports(servers)).await
     }
 
@@ -77,18 +81,12 @@ impl NameServer {
     }
 
     fn dns(&self) -> Dns {
-        // All on one host, so the port has to be in the name.
-        Dns::srv(NAME)
-            .nameserver(self.addr)
-            .name_by(|host, port| format!("{host}:{port}"))
+        Dns::srv(NAME).nameserver(self.addr)
     }
 }
 
-fn ports(servers: &[&Running]) -> Records {
-    Records::Ports(
-        servers.iter().map(|s| s.local_addr().port()).collect(),
-        3600,
-    )
+fn ports(servers: &[&Served]) -> Records {
+    Records::Ports(servers.iter().map(|s| s.addr().port()).collect(), 3600)
 }
 
 /// The response to `query`, which asks one question.
@@ -116,55 +114,27 @@ fn respond(query: &[u8], records: &Records) -> Vec<u8> {
     r
 }
 
-fn serve() -> Running {
-    serve_with("127.0.0.1:0", "t")
+fn serve_with(addr: SocketAddr, token: &str) -> Served {
+    Served::bind_with(addr, "a", Options::new(token.as_bytes().to_vec()))
 }
 
-fn serve_with(addr: &str, token: &str) -> Running {
-    let one = NonZeroUsize::new(1).unwrap();
-    let cache = Arc::new(Cache::new(NonZeroUsize::new(1 << 20).unwrap(), one));
-    let opts = Options::new(token.as_bytes().to_vec());
-    Server::bind(addr.parse().unwrap(), cache, opts)
-        .unwrap()
-        .start()
-}
-
-fn name(server: &Running) -> String {
-    format!("localhost:{}", server.local_addr().port())
-}
-
-fn names(servers: &[&Running]) -> Vec<String> {
-    let mut names: Vec<_> = servers.iter().map(|s| name(s)).collect();
+fn names(servers: &[&Served]) -> Vec<String> {
+    let mut names: Vec<_> = servers.iter().map(|s| s.name.clone()).collect();
     names.sort_unstable();
     names
 }
 
-/// Dropping a server joins its threads.
-async fn stop(server: Running) {
-    tokio::task::spawn_blocking(move || drop(server))
-        .await
-        .unwrap();
-}
-
-/// Wait until `server` is on `c`'s list as one that is down.
-async fn joined_down(c: &Cluster, server: &str) {
-    until(|| format!("{c:?}").contains(&format!("{server} down"))).await;
+/// Wait until the server at `addr` is on `c`'s list as one that is down, and
+/// never said who it is.
+async fn joined_down(c: &Cluster, addr: SocketAddr) {
+    let shown = format!("localhost:{} down", addr.port());
+    until(|| format!("{c:?}").contains(&shown)).await;
 }
 
 fn live(c: &Cluster) -> Vec<String> {
     let mut live = c.live();
     live.sort_unstable();
     live
-}
-
-async fn until(mut done: impl FnMut() -> bool) {
-    tokio::time::timeout(Duration::from_secs(20), async {
-        while !done() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("never happened");
 }
 
 fn key_on(c: &Cluster, name: &str) -> String {
@@ -183,11 +153,8 @@ async fn the_ring_follows_the_records() {
         .await
         .unwrap();
     assert_eq!(live(&cluster), names(&[&a, &b]));
-    // The ring is the one a client given the same names has.
-    let listed = {
-        let servers = [&a, &b].map(|s| (name(s), s.local_addr()));
-        Cluster::connect(servers, "t").await.unwrap()
-    };
+    // The ring is the one a client given the addresses has.
+    let listed = { Cluster::connect([a.addr(), b.addr()], "t").await.unwrap() };
     for i in 0..200 {
         let key = format!("key:{i}");
         assert_eq!(cluster.node_for(&key), listed.node_for(&key));
@@ -198,10 +165,10 @@ async fn the_ring_follows_the_records() {
     ns.set(ports(&[&a, &b, &c]));
     until(|| cluster.live().len() == 3).await;
     assert_eq!(live(&cluster), names(&[&a, &b, &c]));
-    let new = name(&c);
+    let new = &c.name;
     for i in 0..200 {
         let key = format!("key:{i}");
-        let want = (cluster.node_for(&key) != new).then_some(i);
+        let want = (cluster.node_for(&key) != *new).then_some(i);
         assert_eq!(cluster.get::<i32>(&key).await.unwrap(), want, "{key}");
     }
 
@@ -214,29 +181,34 @@ async fn the_ring_follows_the_records() {
     assert_eq!(cluster.get::<i32>("nothing").await.unwrap(), None);
 }
 
-/// A server that moved is followed, and stays itself by its name.
+/// A server that moved is followed, and keeps its keys by its name.
 #[tokio::test]
-async fn a_named_server_is_followed_to_another_address() {
-    let (a, b, c) = (serve(), serve(), serve());
+async fn a_server_is_followed_to_another_address() {
+    let named = |name: &str| {
+        let name = format!("{name}-that-moves");
+        Served::bind_as(any(), &name, "a", Options::new(b"t".to_vec()))
+    };
+    let (a, b, moved) = (named("a"), named("b"), named("a"));
     let ns = NameServer::of(&[&a, &b]).await;
-    let fixed = b.local_addr().port();
-    let name = move |_: &str, port| if port == fixed { "b" } else { "a" }.to_string();
-    let dns = ns.dns().refresh(TICK).name_by(name);
-    let cluster = Cluster::discover(dns, "t").await.unwrap();
-    assert_eq!(live(&cluster), ["a", "b"]);
-    let key = key_on(&cluster, "a");
-    cluster.set(&key, 1).await.unwrap();
-    ns.set(ports(&[&c, &b]));
-    // Cold there: it is another process.
-    while cluster.get::<i32>(&key).await.unwrap().is_some() {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    assert_eq!(cluster.node_for(&key), "a");
-    assert_eq!(live(&cluster), ["a", "b"]);
-    cluster.set(&key, 2).await.unwrap();
-    let direct = Cluster::connect([("a", c.local_addr())], "t")
+    let cluster = Cluster::discover(ns.dns().refresh(TICK), "t")
         .await
         .unwrap();
+    assert_eq!(live(&cluster), names(&[&a, &b]));
+    let key = key_on(&cluster, &a.name);
+    cluster.set(&key, 1).await.unwrap();
+    // The old one is gone before the records know.
+    let name = a.name.clone();
+    a.stop().await;
+    ns.set(ports(&[&moved, &b]));
+    // Cold there: it is another process.
+    until(|| format!("{cluster:?}").contains(&format!("\"{name} (a) up"))).await;
+    while cluster.get::<i32>(&key).await.is_err() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    until(|| cluster.live().len() == 2).await;
+    assert_eq!(cluster.node_for(&key), name);
+    cluster.set(&key, 2).await.unwrap();
+    let direct = direct(moved.addr()).await;
     assert_eq!(direct.get::<i32>(&key).await.unwrap(), Some(2));
 }
 
@@ -279,14 +251,14 @@ async fn a_failed_server_is_looked_up_at_once() {
         retry: NEVER,
     };
     let dns = ns.dns().refresh(Duration::MAX);
-    let cluster = Cluster::builder(dns, |_, _, _| Tcp::new("t"))
+    let cluster = Cluster::builder(dns, |_, _| Tcp::new("t"))
         .failover(failover)
         .connect()
         .await
         .unwrap();
-    let key = key_on(&cluster, &name(&a));
+    let key = key_on(&cluster, &a.name);
     ns.set(ports(&[&b, &c]));
-    stop(a).await;
+    a.stop().await;
     cluster.get::<u8>(&key).await.unwrap_err();
     until(|| cluster.live().len() == 2).await;
     assert_eq!(live(&cluster), names(&[&b, &c]));
@@ -295,7 +267,7 @@ async fn a_failed_server_is_looked_up_at_once() {
 #[tokio::test]
 async fn a_ttl_of_zero_is_not_a_busy_loop() {
     let a = serve();
-    let ns = NameServer::start(Records::Ports(vec![a.local_addr().port()], 0)).await;
+    let ns = NameServer::start(Records::Ports(vec![a.addr().port()], 0)).await;
     let _c = Cluster::discover(ns.dns(), "t").await.unwrap();
     let asked = ns.asked();
     tokio::time::sleep(Duration::from_secs(1)).await;
@@ -306,18 +278,18 @@ async fn a_ttl_of_zero_is_not_a_busy_loop() {
 /// still names: it is tried anew at every answer.
 #[tokio::test]
 async fn a_server_that_refused_the_token_is_let_in_once_it_takes_it() {
-    let (a, wrong) = (serve(), serve_with("127.0.0.1:0", "other"));
-    let addr = wrong.local_addr();
+    let (a, wrong) = (serve(), serve_with(any(), "other"));
+    let addr = wrong.addr();
     let ns = NameServer::of(&[&a]).await;
     let c = Cluster::discover(ns.dns().refresh(TICK), "t")
         .await
         .unwrap();
     let both = names(&[&a, &wrong]);
     ns.set(ports(&[&a, &wrong]));
-    let name = name(&wrong);
-    joined_down(&c, &name).await;
-    stop(wrong).await;
-    let _right = serve_with(&addr.to_string(), "t");
+    let name = wrong.name.clone();
+    joined_down(&c, addr).await;
+    wrong.stop().await;
+    let _right = serve_with(addr, "t");
     until(|| live(&c) == both).await;
     c.set(key_on(&c, &name), 1u8).await.unwrap();
 }
@@ -329,11 +301,10 @@ async fn a_server_that_joins_down_starts_out_of_the_ring() {
     let c = Cluster::discover(ns.dns().refresh(TICK), "t")
         .await
         .unwrap();
-    let down = name(&b);
     let records = ports(&[&a, &b]);
-    stop(b).await;
+    let down = b.stop().await;
     ns.set(records);
-    joined_down(&c, &down).await;
+    joined_down(&c, down).await;
     assert_eq!(live(&c), names(&[&a]));
 }
 
@@ -356,7 +327,10 @@ async fn slow_server(asked: oneshot::Sender<()>, go: oneshot::Receiver<()>) -> u
                     go.await.unwrap();
                 }
             }
-            let reply = wire::encode_header(status as u8, 0);
+            let reply = match op == Op::Auth as u8 {
+                true => common::who_is("slow", "a", 1),
+                false => wire::encode_header(status as u8, 0).to_vec(),
+            };
             socket.write_all(&reply).await.unwrap();
         }
     });
@@ -369,11 +343,11 @@ async fn a_call_under_way_finishes_on_a_server_that_left() {
     let (asked, was_asked) = oneshot::channel();
     let (let_go, go) = oneshot::channel();
     let slow = slow_server(asked, go).await;
-    let port = a.local_addr().port();
+    let port = a.addr().port();
     let ns = NameServer::start(Records::Ports(vec![port, slow], 3600)).await;
     let dns = ns.dns().refresh(TICK).remove_after(NonZeroU32::MIN);
     let c = Cluster::discover(dns, "t").await.unwrap();
-    let key = key_on(&c, &format!("localhost:{slow}"));
+    let key = key_on(&c, "slow");
     let call = tokio::spawn({
         let c = c.clone();
         async move { c.get::<u8>(&key).await }

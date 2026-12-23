@@ -12,7 +12,8 @@ An in-memory cache server in Rust, with clients for Rust and TypeScript.
 - **Counters.** Atomic increments and decrements of any integer value, at no extra memory.
 - **Rate limits.** GCRA token buckets, several in one atomic step, at the cost of a small entry each.
 - **TCP and HTTP.** HTTP is for edge runtimes and lambdas that only have `fetch`.
-- **Clusters.** Consistent hashing in the client, with failover and DNS discovery.
+- **Clusters.** Servers in a zone split the keys by consistent hashing, and each zone holds a full copy.
+  Clients route and fail over, with no proxy and no extra service.
 - **Ready to operate.** Token auth, TLS 1.3, Prometheus metrics, a hot-key report, and restarts
   that keep the cache.
 
@@ -21,7 +22,7 @@ An in-memory cache server in Rust, with clients for Rust and TypeScript.
 The server needs Linux with io_uring.
 
 ```sh
-OXICACHE_TOKEN=s3cret cargo run --release -p oxicache-server -- --capacity 1G
+OXICACHE_TOKEN=s3cret cargo run --release -p oxicache-server -- --zone a --capacity 1G
 ```
 
 Try it with the CLI:
@@ -40,6 +41,8 @@ Each setting is a flag or an environment variable; the flag wins.
 | flag | variable | default | meaning |
 |---|---|---|---|
 | `--token` | `OXICACHE_TOKEN` | required | the shared secret clients present |
+| `--zone` | `OXICACHE_ZONE` | required | the zone it is in, any label: [each zone holds a full copy](#clusters-and-zones) |
+| `--name` | `OXICACHE_NAME` | the hostname | what it is called; must be unique in the cluster |
 | `--capacity` | `OXICACHE_CAPACITY` | `1G` | memory budget; `K`/`M`/`G` suffixes |
 | `--tcp-addr` | `OXICACHE_TCP_ADDR` | `0.0.0.0:4433` | TCP listener |
 | `--http-addr` | `OXICACHE_HTTP_ADDR` | off | HTTP listener: the API, `/metrics`, `/hotkeys`, `/health` |
@@ -50,17 +53,53 @@ Each setting is a flag or an environment variable; the flag wins.
 
 `RUST_LOG=warn` and the like set the log level.
 
+### systemd
+
+The same unit does for every machine:
+
+```ini
+[Service]
+ExecStart=/usr/local/bin/oxicache-server --capacity 4G --snapshot /var/lib/oxicache/snapshot
+EnvironmentFile=/etc/oxicache/env
+Environment=GLIBC_TUNABLES=glibc.malloc.tcache_count=1024
+ExecReload=/bin/kill -HUP $MAINPID
+TimeoutStopSec=30
+StateDirectory=oxicache
+```
+
+```sh
+# /etc/oxicache/env
+OXICACHE_TOKEN=s3cret
+OXICACHE_ZONE=a
+```
+
 ### Container
 
 ```sh
 docker build -t oxicache .
-docker run --rm --network host --security-opt seccomp=unconfined -e OXICACHE_TOKEN=s3cret oxicache
+docker run --rm --network host --security-opt seccomp=unconfined \
+  -e OXICACHE_TOKEN=s3cret -e OXICACHE_ZONE=a -e OXICACHE_NAME=cache-0 oxicache
 ```
+
+Set the name, since a container's hostname can change when it is recreated, and its keys would move.
 
 Docker's default seccomp profile blocks io_uring, hence `seccomp=unconfined`; a profile that allows
 the `io_uring_*` calls works too. Outside a container, set
 `GLIBC_TUNABLES=glibc.malloc.tcache_count=1024`, as the image does, for less CPU under heavy
 eviction.
+
+### Kubernetes
+
+`charts/oxicache` is a Helm chart: one StatefulSet per zone, and one headless Service for all of them.
+Pod names become server names.
+
+```sh
+helm install cache charts/oxicache --set image.repository=registry.example.com/oxicache \
+  --set token.value=s3cret --set 'zones={eu-1a,eu-1b}' --set replicas=2 --set capacity=4G
+```
+
+Clients in the cluster look the servers up under one name, `_oxicache._tcp.cache-oxicache.<namespace>.svc.cluster.local`.
+See its [README](charts/oxicache/README.md).
 
 ### TLS
 
@@ -69,6 +108,9 @@ With `--tls-cert` both listeners speak TLS 1.3, and clients say what to trust:
 - CLI: `--tls-ca ca.pem`
 - Rust: `Tcp::new(token).tls(Tls::trusting(ca_path)?)`
 - TypeScript: `tcp({ ..., tls: true })` for the system's roots, or `tls: { ca }`
+
+On SIGHUP the server reads the certificate again, for new connections. If it cannot be read, the old
+one stays.
 
 ### Snapshots
 
@@ -84,7 +126,7 @@ With `--snapshot` the cache is saved on SIGTERM or SIGINT and loaded at the next
 Values are any `Serialize` / `DeserializeOwned` type.
 
 ```rust
-let cache = Cluster::connect([("cache-0", "127.0.0.1:4433")], "s3cret").await?;
+let cache = Cluster::connect(["127.0.0.1:4433"], "s3cret").await?;
 
 cache.set("user:7", User { id: 7, name: "alice".into() }).await?;
 cache.set("otp:7", 481_516).ex(Duration::from_secs(300)).await?;    // with a TTL
@@ -133,7 +175,7 @@ import { cluster, op } from "@oxicache/client";
 import { tcp } from "@oxicache/client/transport/tcp"; // or http from "@oxicache/client/transport/http"
 
 const cache = await cluster({
-  servers: [{ name: "cache-0", addr: "127.0.0.1:4433" }],
+  servers: ["127.0.0.1:4433"],
   open: (host, port) => tcp({ host, port, token: "s3cret" }),
 });
 
@@ -192,25 +234,39 @@ A bucket allows `capacity` requests at once, then one per refill. A missing buck
 there is nothing to set up, and it expires once it is full again.
 
 - Limits are not stored: every caller of a key should bring the same ones.
-- With several servers, a call with several buckets needs a `route`, any string: its buckets live on
-  the server that owns it. Give a key the same route everywhere. `del` and `ttl` do not find a routed
+- With several servers in a zone, a call with several buckets needs a `route`, any string: its buckets
+  live on the server that owns it. Give a key the same route everywhere. `del` and `ttl` do not find a routed
   bucket.
 - `del(key)` fills a bucket, `ttl(key)` is how long until it is full; do not use `expire` on one.
 - An evicted bucket starts full again. One in use, refusals included, is kept like any key being read.
 - A call whose connection was lost is not re-sent: decide whether to let the request through when the
   cache cannot be reached.
 
-## Clusters
+## Clusters and zones
 
-List more servers and each key goes to one of them. Every client must use the same server names;
-addresses may differ. Data is not replicated: a server that keeps failing is skipped until it is
-back, and its keys go to the others meanwhile.
+Every server has a name and a zone, and tells clients both. Clients need the addresses only.
+
+- **Within a zone**, servers split the keys. If one fails, the others in its zone take its keys.
+- **Each zone holds a full copy.** If a zone cannot answer, another one can.
+
+| servers | what you get |
+|---|---|
+| 1 in `a` | one node |
+| 3 in `a` | one copy, split three ways |
+| 1 in `a`, 1 in `b` | two copies |
+| 2 in `a`, 2 in `b` | two copies, each split two ways |
+
+Another server in a zone adds capacity. Another zone adds a copy, and one more write per `set`. Leave
+spare capacity in each zone: when a server fails, its hot keys go to the next one. Each client process
+opens one connection per server, in every zone, which counts towards `--max-conns`.
 
 ```rust
+// Cluster::connect(addresses, token) is the short form
 let cache = Cluster::builder(
-    [("cache-0", "10.0.0.1:4433"), ("cache-1", "10.0.0.2:4433")],
-    |_host, _port, _name| Tcp::new("s3cret"),
+    ["10.0.1.1:4433", "10.0.2.1:4433"],
+    |_host, _port| Tcp::new("s3cret"),
 )
+.zone("a") // the one this client is in; OXICACHE_ZONE by default
 .failover(Failover { failures: NonZeroU32::new(3).unwrap(), retry: Duration::from_secs(10) })
 .compress_above(4096) // LZ4 for larger values
 .connect()
@@ -219,18 +275,56 @@ let cache = Cluster::builder(
 
 ```ts
 const cache = await cluster({
-  servers: [
-    { name: "cache-0", addr: "10.0.0.1:4433" },
-    { name: "cache-1", addr: "10.0.0.2:4433" },
-  ],
+  servers: ["10.0.1.1:4433", "10.0.2.1:4433"],
   open: (host, port) => tcp({ host, port, token: "s3cret" }),
+  zone: "a", // the one this client is in; OXICACHE_ZONE by default
   failover: { failures: 3, retryMs: 10_000 },
   compressAbove: 4096, // LZ4 for larger values; the HTTP transport cannot read them
 });
 ```
 
-The servers can also come from DNS, looked up again on a timer. Use SRV records, which give each
-server a stable name (on Kubernetes: a headless Service with a named port over a StatefulSet):
+A client that is told no zone reads from the one that has answered fastest so far.
+
+### What goes where
+
+The *own* zone is the client's. The *home* zone is the one whose name sorts first, up or not, and is the
+same for every client.
+
+| operation | where it goes |
+|---|---|
+| `get`, `ttl` | own zone; on a miss or an error, one other zone |
+| `get` with a lease | own zone; another only on an error |
+| `set`, `expire`, `persist` | every zone; waits for the own one |
+| `del` | every zone; waits for all that are up, and fails if one does not confirm |
+| `set` with a lease | the zone that gave the lease, then the others |
+| add, `getdel`, `incr`, `decr` | home zone; if it changed the key, the other copies are deleted |
+| rate limits | home zone only |
+| a batch | each item as it would go alone |
+
+`cache.flush()` waits for what calls did not: the writes to the other zones.
+
+### When something fails
+
+- **One server:** its zone's other servers take its keys. Reads that miss there try another zone.
+- **A whole zone:** reads and writes use the remaining ones.
+- **The whole home zone:** add, `getdel`, counters and rate limits fail until it returns. A client
+  that *starts* while the whole home zone is down has never heard of it and takes the next zone for
+  home, until a server of it answers.
+
+Zones can drift apart. One that could not be reached misses writes and deletes, and may come back with
+old values. Nothing repairs that, so give entries a TTL. A client also leaves out writes to another zone
+that would put more than 64 MiB in line for one server.
+
+Servers are refused, and an error is logged or returned, when:
+
+- two go by the same name, though a server that moved may be at its old address and its new one;
+- one does not say what it is called, as versions from before names: upgrade servers and clients
+  together;
+- one given with a name and a zone turns out to be another.
+
+### DNS
+
+The addresses can also come from DNS, looked up again on a timer. One SRV name does for all zones:
 
 ```rust
 // needs the `dns` feature
@@ -244,6 +338,25 @@ const cache = await cluster({
   discover: dns({ srv: "_oxicache._tcp.cache.example.com" }),
   open: (host, port) => tcp({ host, port, token: "s3cret" }),
 });
+```
+
+### Edge runtimes
+
+Over HTTP the list has the names and zones too, since a client that lives for one request cannot ask
+every server first. Each response is checked against it.
+
+```ts
+import { http } from "@oxicache/client/transport/http";
+
+const cache = await cluster({
+  servers: [
+    { name: "cache-a-0", zone: "a", addr: "10.0.1.1:4434" },
+    { name: "cache-b-0", zone: "b", addr: "10.0.2.1:4434" },
+  ],
+  open: (host, port) => http({ host, port, token: "s3cret" }),
+});
+await cache.set("user:7", user);
+ctx.waitUntil(cache.flush()); // the runtime stops with the request
 ```
 
 ## Development

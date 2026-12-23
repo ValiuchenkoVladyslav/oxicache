@@ -61,7 +61,7 @@ describe("clients", () => {
   let none: Client;
   const open = (compressAbove?: number) =>
     cluster({
-      servers: [{ name: "a", addr: `127.0.0.1:${server.port}` }],
+      servers: [`127.0.0.1:${server.port}`],
       open: (host, port) => tcp({ host, port, token: "any" }),
       ...(compressAbove !== undefined && { compressAbove }),
     });
@@ -171,7 +171,7 @@ describe("clients", () => {
       const t = http({ ...server.http, token: "any" });
       await expect(
         cluster({
-          servers: [{ name: "a", addr: "a:1" }],
+          servers: ["a:1"],
           open: () => t,
           compressAbove: 100,
         }),

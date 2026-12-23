@@ -15,7 +15,8 @@
  * `BACKOFF_MAX_MS`; a connect that takes longer than `connectTimeoutMs` is a
  * failed attempt. A refused token or a server that does not speak the
  * protocol is permanent: every later call rejects with that error, as after
- * `close()`. Status and encoding errors fail only their call.
+ * `close()`. A server that does not say who it is, or is another than the one
+ * a call is for, is refused without being sent the call. Status and encoding errors fail only their call.
  */
 import { isIP, connect as netConnect, type Socket } from "node:net";
 import { checkServerIdentity, connect as tlsConnect } from "node:tls";
@@ -24,7 +25,10 @@ import { lz4 } from "../lz4.js";
 import {
   ClosedError,
   type Compression,
+  IdentityError,
   isAnswer,
+  isSame,
+  MovedError,
   StatusError,
   type TlsOptions,
   type Transport,
@@ -32,12 +36,15 @@ import {
 import {
   type Bin,
   DecodeError,
+  decodeIdentity,
   encodePingFrame,
   encodeRawFrame,
   FrameReader,
+  type Identity,
   KEEPALIVE_MS,
   Op,
   type Reply,
+  type ServerId,
   Status,
   toBytes,
 } from "../wire.js";
@@ -97,6 +104,8 @@ interface Pending {
    * for a heartbeat (nobody waits on it) or AUTH (it belongs to its link).
    */
   retry: boolean;
+  /** The server it is meant for, if not whichever is there. */
+  to?: ServerId | undefined;
 }
 
 const utf8 = new TextDecoder();
@@ -167,6 +176,18 @@ function open(
   });
 }
 
+/** Who the server at `addr` says it is in its answer to AUTH. */
+function known(body: Uint8Array, addr: string): Identity {
+  try {
+    return decodeIdentity(body);
+  } catch (e) {
+    throw new IdentityError(
+      `the server at ${addr} was refused, as it does not say who it is: is it older than this client?`,
+      { cause: e },
+    );
+  }
+}
+
 /** What {@link TcpOptions} come to: every default filled in. */
 interface Settings {
   host: string;
@@ -193,6 +214,8 @@ class Link {
   private keepalive: ReturnType<typeof setTimeout> | undefined;
   private lastWrite = 0;
   private socket!: Socket;
+  /** Who answered AUTH. */
+  identity!: Identity;
 
   // Explicit rather than a field initialiser: Bun's coverage counts a
   // synthesised constructor as a function it never sees run.
@@ -222,7 +245,8 @@ class Link {
     socket.on("close", gone);
     socket.on("end", gone);
     try {
-      await link.call(encodeRawFrame(Op.Auth, s.token), false);
+      const { body } = await link.call(encodeRawFrame(Op.Auth, s.token), false);
+      link.identity = known(body, joinAddr(host, port));
     } catch (e) {
       link.discard();
       throw e;
@@ -379,7 +403,8 @@ export class TcpTransport implements Transport {
   private link: Link | null = null;
   /** Set once, by `close()` or a fatal error; reported by every later call. */
   private dead: Error | null = null;
-  private attempt: Promise<void> | null = null;
+  /** The calls that wait for a connection. */
+  private readonly line: Pending[] = [];
   /** Ends the backoff wait early; set only while an attempt is in it. */
   private wake: (() => void) | null = null;
   /**
@@ -393,6 +418,9 @@ export class TcpTransport implements Transport {
   private notBefore = 0;
   private reconnected = 0;
   private setbackCount = 0;
+  private who: Identity | null = null;
+  /** One connection at a time, and what waits for the next is in line. */
+  readonly ordered = true;
   readonly compression: Compression = lz4;
 
   private constructor(private readonly settings: Settings) {}
@@ -422,12 +450,17 @@ export class TcpTransport implements Transport {
       connectTimeoutMs,
     });
     t.link = await t.open();
+    t.who = t.link.identity;
     return t;
   }
 
   /** Whether a connection is up right now; false while one is being re-established. */
   get isOpen(): boolean {
     return this.link !== null;
+  }
+
+  get identity(): Identity | null {
+    return this.who;
   }
 
   /** Whether the transport is closed or has failed for good: it will never
@@ -465,10 +498,10 @@ export class TcpTransport implements Transport {
     await this.request(encodePingFrame());
   }
 
-  request(frame: Uint8Array): Promise<Reply> {
+  request(frame: Uint8Array, to?: ServerId): Promise<Reply> {
     if (this.dead) return Promise.reject(this.dead);
     return new Promise((resolve, reject) => {
-      this.enqueue({ frame, resolve, reject, retry: true });
+      this.enqueue({ frame, resolve, reject, retry: true, to });
     });
   }
 
@@ -508,23 +541,33 @@ export class TcpTransport implements Transport {
     }
   }
 
-  /** The hot path is the `send`; everything else is a connection down. */
+  /**
+   * The hot path is the `send`; everything else is a connection down. While
+   * anyone is in line, whoever comes joins the end of it, so that requests go
+   * out in the order they were made.
+   */
   private enqueue(p: Pending): void {
     if (this.dead) p.reject(this.dead);
-    else if (this.link) this.link.send(p);
-    else
-      this.recover().then(
-        () => this.enqueue(p),
-        (e: Error) => p.reject(e),
-      );
+    else if (this.link !== null && this.line.length === 0) {
+      const { identity } = this.link;
+      if (p.to === undefined || isSame(identity, p.to)) this.link.send(p);
+      else p.reject(new MovedError(identity, p.to));
+    } else {
+      this.line.push(p);
+      if (this.line.length === 1) this.recover();
+    }
   }
 
-  /** The reconnect in progress, started if there is none. */
-  private recover(): Promise<void> {
-    this.attempt ??= this.reconnect().finally(() => {
-      this.attempt = null;
-    });
-    return this.attempt;
+  /** Reconnect for those in line, and let them go, or fail them all. */
+  private async recover(): Promise<void> {
+    try {
+      await this.reconnect();
+      // The line is empty now, so they go on, or whatever became of the
+      // transport by now is what becomes of them.
+      for (const p of this.line.splice(0)) this.enqueue(p);
+    } catch (e) {
+      for (const p of this.line.splice(0)) p.reject(e as Error);
+    }
   }
 
   private async reconnect(): Promise<void> {
@@ -557,6 +600,7 @@ export class TcpTransport implements Transport {
       throw this.dead;
     }
     this.link = link;
+    this.who = link.identity;
     this.backoffMs = BACKOFF_MIN_MS;
     this.reconnected++;
   }

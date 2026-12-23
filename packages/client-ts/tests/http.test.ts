@@ -2,6 +2,8 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import {
   ClosedError,
   HEADER_LEN,
+  IdentityError,
+  MovedError,
   Op,
   op,
   Status,
@@ -13,6 +15,10 @@ import { must } from "./must";
 import { over } from "./over";
 import { CA_PEM, SERVER_PEM, startServer, type TestServer } from "./server";
 
+/** What a server puts on every response. */
+const HEADERS = {
+  "oxicache-server": "name=n; zone=a; instance=00000000000000ff",
+};
 const AUTH_FRAME = new Uint8Array([Op.Auth, 0, 0, 0, 0]);
 
 describe("http transport e2e", () => {
@@ -191,7 +197,8 @@ describe("http transport e2e", () => {
     const e413 = await http({
       ...server.http,
       token: "any",
-      fetch: async () => new Response("too big", { status: 413 }),
+      fetch: async () =>
+        new Response("too big", { status: 413, headers: HEADERS }),
     })
       .request(bad)
       .catch((e) => e);
@@ -221,7 +228,7 @@ describe("http transport e2e", () => {
     // The ping a client opens with is answered.
     const pinged = (url: unknown) =>
       String(url).endsWith("/ping")
-        ? Promise.resolve(new Response())
+        ? Promise.resolve(new Response(null, { headers: HEADERS }))
         : undefined;
     // A fetch that ignores the abort signal, and one that honours it.
     let release: () => void = () => undefined;
@@ -233,7 +240,10 @@ describe("http transport e2e", () => {
         fetch: (url) =>
           pinged(url) ??
           new Promise((resolve) => {
-            release = () => resolve(new Response(new Uint8Array([0xc3])));
+            release = () =>
+              resolve(
+                new Response(new Uint8Array([0xc3]), { headers: HEADERS }),
+              );
           }),
       }),
     );
@@ -272,6 +282,47 @@ describe("http transport e2e", () => {
     expect(signals[0]).not.toBe(signals[1]);
   });
 
+  test("a server that does not say who it is, or is another, is refused", async () => {
+    let header: string | undefined = HEADERS["oxicache-server"];
+    const t = http({
+      host: "cache.example",
+      port: 80,
+      token: "t",
+      fetch: async () =>
+        new Response(null, {
+          headers: header === undefined ? {} : { "oxicache-server": header },
+        }),
+    });
+    const frame = new Uint8Array([Op.Ping, 0, 0, 0, 0]);
+    expect(t.identity).toBeNull();
+    await t.request(frame, { name: "n", zone: "a" });
+    expect(t.identity).toEqual({
+      name: "n",
+      zone: "a",
+      instance: "00000000000000ff",
+    });
+    for (const to of [
+      { name: "n", zone: "b" },
+      { name: "m", zone: "a" },
+    ]) {
+      // biome-ignore lint/performance/noAwaitInLoops: one refusal at a time
+      await expect(t.request(frame, to)).rejects.toBeInstanceOf(MovedError);
+    }
+    for (const bad of [
+      undefined,
+      "",
+      "name=n; zone=a",
+      "name=; zone=a; instance=00000000000000ff",
+      "name=n; zone=a b; instance=00000000000000ff",
+    ]) {
+      header = bad;
+      // biome-ignore lint/performance/noAwaitInLoops: one refusal at a time
+      const e = await t.request(frame).catch((x: unknown) => x);
+      expect(e).toBeInstanceOf(IdentityError);
+      expect(e).not.toBeInstanceOf(MovedError);
+    }
+  });
+
   test("a frame body is posted verbatim", async () => {
     let seen: { url: string; body: Uint8Array; headers: Headers } | undefined;
     const t = http({
@@ -284,7 +335,7 @@ describe("http transport e2e", () => {
           body: new Uint8Array(await new Request(url, init).arrayBuffer()),
           headers: new Headers(init?.headers),
         };
-        return new Response(new Uint8Array([0, 0, 0, 0]));
+        return new Response(new Uint8Array([0, 0, 0, 0]), { headers: HEADERS });
       },
     });
     const frame = new Uint8Array([Op.Del, 2, 0, 0, 0, 7, 8]);
@@ -333,7 +384,7 @@ describe("the global fetch", () => {
     globalThis.fetch = Object.assign(
       function (this: unknown) {
         receivers.push(this);
-        return Promise.resolve(new Response(null, { status: 200 }));
+        return Promise.resolve(new Response(null, { headers: HEADERS }));
       },
       { preconnect: real.preconnect },
     );
@@ -363,7 +414,7 @@ describe("a token outside ASCII", () => {
         token: TOKEN,
         fetch: async (_url, init) => {
           sent = (init.headers as Record<string, string>).authorization;
-          return new Response(null, { status: 200 });
+          return new Response(null, { headers: HEADERS });
         },
       }),
     );

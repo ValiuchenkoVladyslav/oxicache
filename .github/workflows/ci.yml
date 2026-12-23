@@ -92,7 +92,7 @@ jobs:
       # Docker's default seccomp profile refuses io_uring (README, Container).
       - run: |
           docker run -d --name oxicache --network host --security-opt seccomp=unconfined \
-            -e OXICACHE_TOKEN=ci -e OXICACHE_HTTP_ADDR=127.0.0.1:4434 oxicache
+            -e OXICACHE_TOKEN=ci -e OXICACHE_ZONE=a -e OXICACHE_HTTP_ADDR=127.0.0.1:4434 oxicache
           curl -fsS --retry 10 --retry-delay 1 --retry-connrefused http://127.0.0.1:4434/health
           docker stop -t 10 oxicache
           docker logs oxicache
