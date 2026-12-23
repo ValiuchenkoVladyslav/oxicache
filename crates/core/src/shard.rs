@@ -304,7 +304,7 @@ fn cost_of(klen: usize, vlen: usize) -> usize {
 /// A cached item: refcount, metadata, key and value live in one allocation
 /// so a hit touches one or two adjacent cache lines. Thin (one pointer) so
 /// an index slot can hold it, atomically refcounted. Key and value are
-/// immutable once built, but for the number in a [cell](Self::cell).
+/// immutable once built, but for the number in a cell (a counter's or a bucket's).
 pub struct Entry(NonNull<Header>);
 
 // SAFETY: the allocation is immutable after construction apart from atomics.

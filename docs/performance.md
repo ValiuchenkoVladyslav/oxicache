@@ -5025,3 +5025,138 @@ first byte; Bun's is faster there too, and gives that up.
 - A batch over several servers is split as before, about 15 % of the TypeScript client's CPU there.
 - Decoding objects is now mostly the library's own `doDecodeSync`.
 - Two workers contending for a shard, and aarch64, where `prefetch_addr` does nothing.
+
+## Round 55: what pogocache and pelikan do, and snapshots within the capacity (2026-12-23)
+
+Pogocache (C, one cache in a library, a server around it) and pelikan's segcache (Rust, segments
+by TTL) were read for what this engine and server lack. Before is 7af5488, on a 4-vCPU VM that
+moves wall time by ±20 % between runs. Each item was measured alone, in one process with a renamed
+copy of the engine before it where that was possible, builds alternating; those harnesses were not
+kept. Instructions are callgrind's over `bench/engine`.
+
+| from | here | kept |
+|---|---|---|
+| segcache loads a bucket into vectors whole | the index compared eight slots with SSE2, but loaded them one by one and shuffled them together | yes |
+| segcache changes a numeric item where it is | INCR, DECR and TAKE made an entry for each new number, and retired the old | yes |
+| pogocache writes LZ4 blocks to its save file | snapshots were as large as the entries | yes, on a disk |
+| pogocache listens on a Unix socket | TCP only | yes |
+| pogocache packs keys to 6 bits a character | keys are kept as they are | no |
+| pogocache has many times more shards than threads | one shard per CPU | no |
+| segcache reads a clock that something else keeps | a hit on an entry with a TTL reads the coarse clock | no |
+
+### A bucket in four loads
+
+`Bucket::matches` loads the 64 bytes with four `movdqa`, through `asm!`: a vector load of atomics
+has no other spelling, and each half of an aligned one is a load of its own. Elsewhere, and under
+Miri, the loop stays. `matches` alone, medians of 51, ns:
+
+| bucket in | before | after |
+|---|---|---|
+| L1 | 3.93 | 3.30 |
+| L2 | 4.54 | 4.02 |
+| DRAM | 32.8 | 22.6 |
+| L1, a slot of it stored just before | 4.09 | 5.99 |
+
+From DRAM more misses overlap, as fewer instructions stand between them. The last row is the
+price: a 16-byte load cannot be forwarded from an 8-byte store and waits for it. Instructions per
+operation: gets −10.5 %, notl −5.8 %, longttl −5.6 %, churn −6.0 %, mixed −5.4 %, resident −1.3 %.
+The scenarios' times moved by less than the spread.
+
+### Numbers changed in place
+
+The first INCR of a key makes an entry with the number in an aligned word after the key; later
+ones store to that word under the shard's lock. Readers, which take none, load it and encode it as
+MessagePack, so they see one number or the other. A bucket's deadline and what it was rounded up
+by are changed the same way. Nothing differs on the wire or in a snapshot. Medians of 21, ns:
+
+| | before | after | |
+|---|---|---|---|
+| INCR, one key | 126 | 41 | −67 % |
+| INCR, 1k keys | 90 | 32 | −64 % |
+| INCR, 1M keys | 580 | 322 | −44 % |
+| TAKE, one key | 220 | 154 | −30 % |
+| TAKE, 1k keys | 251 | 177 | −29 % |
+| TAKE, 1M keys | 684 | 409 | −40 % |
+| TAKE of four buckets | 743 | 401 | −46 % |
+| GET of a counter | 49 | 58 | +18 % |
+| GET of anything else | 55.8 | 55.8 | 7 more instructions, 3 % |
+
+Memory per counter with keys of 8-71 bytes: 80 → 87 bytes below 128, 82 → 87 at 16 bits, 84 → 87
+at 32, 88 → 87 at 64.
+
+### Snapshots: compressed, and within the capacity
+
+A chunk of the file is LZ4-compressed if that saves an eighth; after one that does not, seven are
+written as they are. LZ4 on 300-byte JSON values takes them to 44 %, at 0.5-0.8 GB/s a thread, and
+back at 3-5 GB/s.
+
+Memory was the second half. Saving and loading are held to the capacity and a few MiB, with the
+file counted when it is on tmpfs. They were not before this round: what was over, and what is done
+about each:
+
+| over | now |
+|---|---|
+| the indexes doubled with the cache almost full, old and new table in memory at once | the file tells the number of entries, and each index is made at the size it comes to |
+| 1 MiB of buffer per thread, twice that with compression | chunks of 256 KiB; the load asks the kernel to read ahead, or they cost 15-20 % of its time on a disk |
+| a page two chunks share is never punched out of a tmpfs file | chunks start on a page |
+| on tmpfs a slab unit is in memory twice while it is written | two threads save there |
+| sorting the queues takes up to 4 MiB a thread | two threads |
+| freed buffers stayed with the allocator | `heap::trim` after the read and at the end |
+
+MiB over the capacity at the peak, with the 8 threads of a larger machine; before → after:
+
+| values | tmpfs, 256 MiB: save | load | disk, 1 GiB: load |
+|---|---|---|---|
+| 9 B | −11 → −11 | +32 → −4 | +85 → −43 |
+| 300 B | 0 → 0 | +16 → +6 | +19 → +5 |
+| 3 KB | +11 → +5 | +15 → +6 | +21 → +13 |
+| 150 KB | +1 → 0 | +9 → +1 | +8 → +1 |
+
+Values of 3 KB take 4 MiB over the capacity at 256 MiB, and 9 at 1 GiB, before anything is saved:
+their chunks fit them badly. This is the engine alone; the server's crawler lowers the budget by
+that. The worst seen was 20 KB values, +8 on a save, 4 of them there before it.
+`tests/snapshot_memory.rs` now holds saves and loads of five sizes to 8 MiB over, and the engine
+before this round fails it.
+
+Time, 4 CPUs, seconds, 300-byte values:
+
+| | file | save | load |
+|---|---|---|---|
+| JSON, 250 MB/s disk (simulated), 512 MiB | 420 → 184 MB | 1.93 → 0.88 | 1.81 → 1.04 |
+| JSON, this VM's disk, about 1 GB/s, 768 MiB | −56 % | 0.50 → 0.54 | 0.77 → 0.66 |
+| random bytes, this VM's disk, 768 MiB | the same | 0.49 → 0.55 | 0.75 → 0.80 |
+| JSON, tmpfs, 1 GiB | the same | 0.41 → 0.39 | 0.95 → 0.91 |
+
+On tmpfs nothing is compressed: two threads took 1.1 s instead of 0.4 for it, and it frees no
+memory that counts. Files of the version before are loaded; servers from before this round refuse
+new ones.
+
+### A Unix socket
+
+`--unix-socket PATH` serves the framed protocol to clients on the same machine. GETs of 100k keys
+(20k of 16 KB), the server on CPU 0, the load on CPUs 1-3, medians of 4 alternating runs:
+
+| connections x pipelined | value | requests/s, TCP → Unix | | CPU per request | |
+|---|---|---|---|---|---|
+| 1 x 1 | 100 B | 29.6k → 35.2k | +19 % | 15.9 → 11.6 µs | −27 % |
+| 64 x 1 | 100 B | 132k → 175k | +33 % | 7.60 → 5.68 | −25 % |
+| 64 x 16 | 100 B | 1.67M → 2.30M | +37 % | 0.60 → 0.43 | −27 % |
+| 64 x 1 | 4 KB | 120k → 142k | +18 % | 8.20 → 6.91 | −16 % |
+| 16 x 4 | 16 KB | 178k → 173k | −3 % | 5.60 → 5.77 | +3 % |
+
+There is no `TCP_DEFER_ACCEPT` for it, so a silent peer holds a slot until its AUTH deadline.
+
+### Tried and dropped
+
+| tried | result |
+|---|---|
+| keys packed to 6 bits, as an upper bound: Twitter traces (1M requests) replayed with keys of the packed length, no time charged for packing | every key packed: miss ratio −0.6 points in one cell of twelve, at most −0.3 in the rest. Pogocache's alphabet leaves out `Q`, `Z` and `z`, and packs no key of three of the four traces (their keys are anonymised, so real ones may do better) |
+| 16 shards for 4 CPUs | four threads that do nothing but SET: 1.7 → 3.6 Mops/s, for up to 0.2 points of miss ratio (64 shards: 4.6, and 1.0). Through the server it is gone: pipelined batches of SETs 3.28M → 3.38M/s, in the spread, single SETs level, with more user CPU. An entry must also fit in a shard's share. `Cache::new` takes any number |
+| the clock read once a wake, as an upper bound: a clock that costs nothing | 32.4 → 29.5 ns for a hit in L2, level at 1M keys; half a percent of a pipelined request at most |
+
+### What is not covered
+
+- The TypeScript client cannot connect to a Unix socket.
+- The vector load is x86-64's; aarch64 keeps the loop, as it could not be measured here.
+- More shards on a machine with more CPUs than four, where writers meet more often.
+- Memory at 8 threads was measured on 4 CPUs.

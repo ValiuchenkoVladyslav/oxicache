@@ -354,7 +354,7 @@ impl Server {
     }
 
     /// Serve `cache` over the framed protocol on a Unix socket at `path`,
-    /// for clients on this machine: the kernel does about a fifth less work
+    /// for clients on this machine: the server takes about a quarter less CPU
     /// per request than over loopback. Peers must present `opts.token` here
     /// too; `opts.tls` is not used. A socket left there by a server that was
     /// killed is replaced, one that is served is not. Who may connect is up
