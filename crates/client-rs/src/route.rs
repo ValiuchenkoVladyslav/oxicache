@@ -307,8 +307,8 @@ impl Post {
 }
 
 /// What came of a request to `seat` that no caller waits for, once the failure
-/// policy was told, and whether another server is at the address by now. The
-/// next request to the server finds out where it went.
+/// policy was told, and whether another server is at the address by now. That is
+/// no failure: it is up, and dropped it would not get what is sent to it next.
 fn unawaited(
     inner: &Weak<Inner>,
     seat: &Seat,
@@ -317,7 +317,7 @@ fn unawaited(
     let who = || seat.node.client.who();
     let moved = landed.is_err() && who().is_none_or(|who| who.number != seat.who);
     let result = landed.unwrap_or(Err(Error::Closed));
-    if let Some(inner) = inner.upgrade() {
+    if !moved && let Some(inner) = inner.upgrade() {
         inner.note(&seat.node, &result);
     }
     (result, moved)

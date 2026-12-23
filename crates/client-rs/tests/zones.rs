@@ -307,14 +307,16 @@ async fn a_delete_of_a_copy_goes_to_the_server_that_is_there_now() {
     let a = serve("a");
     for in_batch in [false, true] {
         let b = serve_as("before", "b");
-        let c = client(&[a.addr(), b.addr()], "a", Duration::from_millis(1)).await;
+        // One failure drops a server for longer than this takes.
+        let retry = Duration::from_secs(60);
+        let c = client(&[a.addr(), b.addr()], "a", retry).await;
         c.set("n", 1i64).await.unwrap();
         c.flush().await;
         let addr = b.stop().await;
         let b = Served::bind_as(addr, "after", "b", Options::new(b"t".to_vec()));
         put(addr, "n", 1).await;
-        // Its connection is gone; the delete opens the next.
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        // The client has seen its connection go; the delete opens the next.
+        tokio::time::sleep(Duration::from_millis(200)).await;
         if in_batch {
             let mut batch = Batch::new();
             batch.incr("n", 1);
