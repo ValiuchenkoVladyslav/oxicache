@@ -267,6 +267,7 @@ impl Backend {
                     } else {
                         c.set(k.as_bytes(), &v).unwrap();
                     }
+                    trace::maint(c);
                 }
                 hits
             }
