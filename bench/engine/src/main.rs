@@ -32,6 +32,9 @@
 //!   as a receive from a socket leaves them.
 //! - `evictmany`: `bigevict` in runs of 16 through `Cache::set_many`, as the
 //!   server stores a pipeline of SETs.
+//! - `midwarm`, `midevict`: `bigwarm` over 500k keys, and `bigevict` over
+//!   1M, in 120 MiB, whose slab takes memory in small units: after enough
+//!   turns of the background thread to settle.
 //! - `drift`: evicting SETs in 64 MiB whose values are 20 to 420 bytes long,
 //!   then slowly up to 600 more and back, so that the slab has to turn chunks of
 //!   one size into another's; with the background thread's part (spans
@@ -160,9 +163,14 @@ fn run_biggets(c: &Cache, rng: &mut Rng, ops: u64) {
 /// Keys from `base` on, [`BATCH`] at a time, as the server serves a
 /// pipeline of GETs.
 #[inline(never)]
-fn run_bigwarm(c: &Cache, rng: &mut Rng, ops: u64, base: u64, out: &mut Vec<u8>) {
+fn run_bigwarm<const FROM: u64, const N: u64>(
+    c: &Cache,
+    rng: &mut Rng,
+    ops: u64,
+    out: &mut Vec<u8>,
+) {
     for _ in 0..ops / BATCH as u64 {
-        let ks: [[u8; 16]; BATCH] = std::array::from_fn(|_| key(base + rng.next() % BIG));
+        let ks: [[u8; 16]; BATCH] = std::array::from_fn(|_| key(FROM + rng.next() % N));
         let refs: [&[u8]; BATCH] = std::array::from_fn(|i| &ks[i][..]);
         let guard = epoch::pin();
         let mut warmed = Warmed::new();
@@ -222,6 +230,17 @@ fn run_evictmany(c: &Cache, rng: &mut Rng, ops: u64, val: &[u8]) {
 const TURN: u64 = 50_000;
 const SWING: u64 = 4_000_000;
 
+/// One turn of the background thread's work.
+fn turn(c: &Cache) {
+    c.rebalance();
+    c.relocate();
+    for _ in 0..3 {
+        epoch::pin().flush();
+    }
+    oxicache_core::flush_thread_cache();
+    c.settle();
+}
+
 #[inline(never)]
 fn run_drift(c: &Cache, rng: &mut Rng, at: &mut u64, ops: u64, val: &[u8]) {
     for _ in 0..ops {
@@ -232,13 +251,7 @@ fn run_drift(c: &Cache, rng: &mut Rng, at: &mut u64, ops: u64, val: &[u8]) {
         let _ = black_box(c.set_ex(&key(r % KEYS), &val[..len as usize], 0u64));
         *at += 1;
         if at.is_multiple_of(TURN) {
-            c.rebalance();
-            c.relocate();
-            for _ in 0..3 {
-                epoch::pin().flush();
-            }
-            oxicache_core::flush_thread_cache();
-            c.settle();
+            turn(c);
         }
     }
 }
@@ -470,8 +483,10 @@ fn scenario(name: &str) -> (Cache, u64, Slice) {
             fill(&c, BIG, 0);
             let run: Slice = match name {
                 "biggets" => Box::new(move |c, n| run_biggets(c, &mut rng, n)),
-                "bigwarm" => Box::new(move |c, n| run_bigwarm(c, &mut rng, n, 0, &mut out)),
-                "bigmiss" => Box::new(move |c, n| run_bigwarm(c, &mut rng, n, BIG, &mut out)),
+                "bigwarm" => Box::new(move |c, n| run_bigwarm::<0, BIG>(c, &mut rng, n, &mut out)),
+                "bigmiss" => {
+                    Box::new(move |c, n| run_bigwarm::<BIG, BIG>(c, &mut rng, n, &mut out))
+                }
                 "bigmany" => Box::new(move |c, n| run_bigmany::<BATCH>(c, &mut rng, n, &mut out)),
                 "bigbatch" => Box::new(move |c, n| run_bigmany::<512>(c, &mut rng, n, &mut out)),
                 _ => Box::new(move |c, n| run_bigsets(c, &mut rng, n, BIG, &val)),
@@ -512,6 +527,25 @@ fn scenario(name: &str) -> (Cache, u64, Slice) {
                 400_000,
                 Box::new(move |c, n| run_evictmany(c, &mut rng, n, &val)),
             )
+        }
+        "midwarm" | "midevict" => {
+            let c = Cache::for_tests(120 << 20, 1);
+            let evict = name == "midevict";
+            const WARM: u64 = 500_000;
+            let keys = if evict { 1_000_000 } else { WARM };
+            fill(&c, keys, 0);
+            for _ in 0..60 {
+                if evict {
+                    run_bigsets(&c, &mut rng, 50_000, keys, &val);
+                }
+                turn(&c);
+            }
+            let run: Slice = if evict {
+                Box::new(move |c, n| run_bigsets(c, &mut rng, n, keys, &val))
+            } else {
+                Box::new(move |c, n| run_bigwarm::<0, WARM>(c, &mut rng, n, &mut out))
+            };
+            (c, 1_000_000, run)
         }
         "drift" => {
             let c = Cache::for_tests(64 << 20, 1);
