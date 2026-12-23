@@ -848,7 +848,7 @@ impl Cache {
         // clock would add the time the save took to every deadline.
         let now = self.now();
         let wall = wall_less(now);
-        #[cfg(test)]
+        #[cfg(all(test, not(miri)))]
         std::thread::sleep(tests::SAVE_TAKES.get());
         let (target, capacity) = self.shards.iter().fold((0, 0), |(t, c), s| {
             let q = s.q.lock();
