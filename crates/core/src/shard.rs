@@ -63,7 +63,7 @@ use parking_lot::Mutex;
 use super::counters::add_unshared;
 use super::lease::{Grant, Leases};
 use super::table::{
-    Candidate, EntryRef, Index, Inserted, WARM_LINES, Writer, prefetch_addr, retire,
+    Candidate, EntryRef, Index, Inserted, WARM_LINES, Writer, prefetch_addr, retire_both,
 };
 use super::{Taken, Ttl, Verdict, early, large, mem, slab};
 
@@ -399,21 +399,29 @@ impl Clone for Entry {
 impl Drop for Entry {
     #[inline]
     fn drop(&mut self) {
-        if self.header().rc.fetch_sub(1, Release) != 1 {
-            return;
-        }
-        std::sync::atomic::fence(Acquire);
-        let (size, class) = (self.size(), self.class());
-        // SAFETY: last handle; nobody else can observe the allocation. The
-        // header has nothing to drop, and its count is zero, as the slab
-        // wants a free chunk's to be.
-        unsafe {
-            if class == LARGE_CLASS {
-                large::free(self.0.cast(), size);
-            } else {
-                slab::free(self.0.cast(), class);
-            }
-        }
+        // SAFETY: this handle is one count, and goes with it.
+        unsafe { self.release(1) };
+    }
+}
+
+/// The shard's two handles to one entry, the index's and its queue's, given
+/// up together: one count of two rather than two of one.
+pub(super) struct Both(std::mem::ManuallyDrop<Entry>);
+
+impl Both {
+    #[inline]
+    pub(super) fn new(a: Entry, b: Entry) -> Self {
+        debug_assert!(Entry::ptr_eq(&a, &b));
+        std::mem::forget(b);
+        Self(std::mem::ManuallyDrop::new(a))
+    }
+}
+
+impl Drop for Both {
+    #[inline]
+    fn drop(&mut self) {
+        // SAFETY: `new` was given two handles and dropped neither.
+        unsafe { self.0.release(2) };
     }
 }
 
@@ -794,6 +802,57 @@ impl Entry {
             (*std::ptr::addr_of!((*h).rc)).store(1, Relaxed);
             (Self(p), resident)
         }
+    }
+
+    /// Give up `n` handles, and free the entry if they were the last.
+    ///
+    /// If the count is `n`, no other handle is left, and none can appear:
+    /// one is only ever made from another (a reader that found the entry
+    /// under a pin makes its own from the index's, which is not given up
+    /// before that pin is over). So nobody can change the count any more, and
+    /// a load and a store do, as in libstdc++'s `shared_ptr`: a locked
+    /// instruction would wait for every store before it, and was most of
+    /// the time an entry took to free.
+    ///
+    /// # Safety
+    /// The caller owns `n` handles, and uses them no more.
+    #[inline(always)]
+    unsafe fn release(&self, n: u32) {
+        let rc = &self.header().rc;
+        // Acquire, with the release of the handles given up on other
+        // threads: what they did with the entry is over.
+        if rc.load(Acquire) == n {
+            rc.store(0, Relaxed);
+        } else if rc.fetch_sub(n, Release) == n {
+            std::sync::atomic::fence(Acquire);
+        } else {
+            return;
+        }
+        let (size, class) = (self.size(), self.class());
+        // SAFETY: last handle; nobody else can observe the allocation. The
+        // header has nothing to drop, and its count is zero, as the slab
+        // wants a free chunk's to be.
+        unsafe {
+            if class == LARGE_CLASS {
+                large::free(self.0.cast(), size);
+            } else {
+                slab::free(self.0.cast(), class);
+            }
+        }
+    }
+
+    /// A second handle to an entry, [`clone`](Clone::clone) for the one that
+    /// has the first alone: nobody else can change the count, so it takes no
+    /// locked instruction.
+    #[inline]
+    fn twin(&mut self) -> Self {
+        let rc = &self.header().rc;
+        // Acquire, as in `release`.
+        if rc.load(Acquire) != 1 {
+            return self.clone();
+        }
+        rc.store(2, Relaxed);
+        Self(self.0)
     }
 
     /// Where the value's bytes go; only for an entry no one else holds.
@@ -1537,10 +1596,11 @@ impl Queues {
     #[inline]
     fn drop_popped(&mut self, e: Entry, ghost: Option<u8>, cx: &Cx) {
         let index = cx.index;
-        if let Some(h) = index.remove_if_same(&mut self.w, e.hash(), &e, ghost, cx.guard) {
-            retire(h, cx.guard);
-        }
+        let h = index.remove_if_same(&mut self.w, e.hash(), &e, ghost, cx.guard);
         self.unqueue(&e);
+        if let Some(h) = h {
+            retire_both(Both::new(h, e), cx.guard);
+        }
     }
 
     /// `e`, the entry of `hash`, was given another value where it is: all
@@ -1601,10 +1661,10 @@ impl Queues {
         let queue = e.queue();
         let v = &mut self.fifo[queue as usize];
         let i = v.find(&e).expect("an entry in the index is in its queue");
-        drop(v.take(i));
+        let held = v.take(i).expect("just found there");
         let hole = (queue, v.popped + i as u64);
         self.unqueue(&e);
-        retire(e, guard);
+        retire_both(Both::new(e, held), guard);
         hole
     }
 
@@ -2117,7 +2177,7 @@ impl Shard {
 
     /// The body of [`store`](Self::store), under the mutex.
     #[inline(always)]
-    fn put(&self, q: &mut Queues, entry: Entry, cx: &Cx) {
+    fn put(&self, q: &mut Queues, mut entry: Entry, cx: &Cx) {
         let (hash, guard) = (entry.hash(), cx.guard);
         let cost = entry.cost();
         q.leases.cancel(hash);
@@ -2128,7 +2188,7 @@ impl Shard {
         // The new entry is not in any queue yet, so eviction cannot reach it.
         let mut to = RECENT;
         let mut hole = None;
-        match self.index.insert(&mut q.w, hash, entry.clone(), guard) {
+        match self.index.insert(&mut q.w, hash, entry.twin(), guard) {
             Inserted::New(ghost) => {
                 let len = self.index.len();
                 // Evicted not long ago and wanted again: it starts in
@@ -2584,22 +2644,20 @@ impl Shard {
         };
         // In the index, so built and published: everything in it is as the
         // writer left it.
-        let new = old.relocated();
+        let mut new = old.relocated();
         let queue = old.queue();
         let v = &mut q.fifo[queue as usize];
         let i = v.find(&old).expect("an entry in the index is in its queue");
-        let Inserted::Replaced(prev) = self.index.insert(&mut q.w, hash, new.clone(), guard) else {
+        let Inserted::Replaced(prev) = self.index.insert(&mut q.w, hash, new.twin(), guard) else {
             unreachable!("the key is in the index");
         };
         new.flags().store(prev.flags().load(Relaxed), Relaxed);
         // The copy's chunk may be of another size than the old one's.
         q.bytes[queue as usize] = q.bytes[queue as usize] + new.cost() - prev.cost();
         let v = &mut q.fifo[queue as usize];
-        let held = v.slot_mut(i).replace(new);
-        debug_assert!(held.as_ref().is_some_and(|h| Entry::ptr_eq(h, &prev)));
-        drop(held);
+        let held = v.slot_mut(i).replace(new).expect("just found there");
         let r = Retired::one(&prev);
-        retire(prev, guard);
+        retire_both(Both::new(prev, held), guard);
         r
     }
 }
@@ -2794,6 +2852,32 @@ mod tests {
             drop(e);
             assert_eq!(c.value(), &v[..]);
         }
+    }
+
+    /// The index's and the queue's handles, made and given up without a
+    /// locked instruction where they are the only ones, count like any.
+    #[test]
+    fn two_handles_given_up_at_once_leave_the_others() {
+        let rc = |e: &Entry| e.header().rc.load(Relaxed);
+        let mut e = Entry::new(b"k", b"v", 7, 0);
+        let other = e.twin();
+        assert!(Entry::ptr_eq(&e, &other));
+        assert_eq!(rc(&e), 2);
+        let reader = e.clone();
+        drop(Both::new(e, other));
+        assert_eq!((rc(&reader), &*reader.value()), (1, &b"v"[..]));
+
+        // With a handle elsewhere already.
+        let mut e = reader.clone();
+        let other = e.twin();
+        assert_eq!(rc(&reader), 3);
+        let read = std::thread::spawn(move || {
+            let v = reader.value().to_vec();
+            drop(reader);
+            v
+        });
+        drop(Both::new(e, other));
+        assert_eq!(read.join().unwrap(), b"v");
     }
 
     #[test]

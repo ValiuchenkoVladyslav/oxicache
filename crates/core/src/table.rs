@@ -46,7 +46,7 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering:
 
 use crate::epoch::Guard;
 
-use super::shard::Entry;
+use super::shard::{Both, Entry};
 
 const SLOTS: usize = 8;
 const MIN_BUCKETS: usize = 64;
@@ -1409,8 +1409,16 @@ pub(super) fn prefetch_addr(p: *const u8) {
 }
 
 /// Retire an entry handle: it is dropped once every current reader unpins.
+#[cfg(test)]
 pub fn retire(entry: Entry, guard: &Guard) {
     // SAFETY: the caller unlinked it; dropping a handle later is sound.
+    unsafe { guard.defer_drop(entry) }
+}
+
+/// [`retire`] for both of the shard's handles to an entry at once.
+#[inline]
+pub(super) fn retire_both(entry: Both, guard: &Guard) {
+    // SAFETY: as in `retire`.
     unsafe { guard.defer_drop(entry) }
 }
 
