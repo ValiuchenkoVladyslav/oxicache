@@ -57,7 +57,7 @@ use oxicache_wire::{HEADER_LEN, Op, Status};
 use crate::h1::{self, Answer, H1, Head, Method, Response, Verdict};
 use crate::hot;
 use crate::tcp::{self, MAX_FRAME, MAX_RESPONSE, Shared, Slot};
-use crate::worker::Session;
+use crate::worker::{Session, Warm};
 
 /// The same hard cap as AUTH on TCP (`first`), over the TLS handshake and
 /// the first request together: a peer that never authenticates does not
@@ -157,6 +157,10 @@ impl h1::App for Api {
 
     fn id(&self) -> u64 {
         self.0.id()
+    }
+
+    fn warm<'a>(&'a self, op: u8, body: &'a [u8], warm: &mut Warm<'a>) {
+        tcp::warm_op(op, body, &self.0.cache, warm)
     }
 
     fn headers(&self) -> &str {

@@ -870,8 +870,7 @@ impl Session for FramedConn {
         if !self.authed {
             return;
         }
-        let mut keys: [&[u8]; WARM_FRAMES] = [&[]; WARM_FRAMES];
-        let mut ops = [0; WARM_FRAMES];
+        let mut frames: [(u8, &[u8]); WARM_FRAMES] = [(0, &[]); WARM_FRAMES];
         let (mut at, mut n) = (0, 0);
         for i in 0..=WARM_FRAMES {
             let Ok(Some((op, body))) = split_frame(&input[at..], self.max_frame) else {
@@ -881,15 +880,11 @@ impl Session for FramedConn {
                 return;
             }
             at += HEADER_LEN + body.len();
-            if let Some(k) = frame_key(op, body) {
-                keys[n] = k;
-                ops[n] = op;
-                n += 1;
-            }
+            frames[n] = (op, body);
+            n += 1;
         }
-        for (k, op) in keys.iter().zip(ops).take(n) {
-            let rewrite = has(REWRITE_OPS | RUN_OPS, op);
-            warm.key(&self.slot.cache, k, has(READ_OPS, op), rewrite);
+        for &(op, body) in &frames[..n] {
+            warm_op(op, body, &self.slot.cache, warm);
         }
     }
 
@@ -978,6 +973,15 @@ pub(crate) fn sessions(
     (0..n)
         .map(|_| start(slot(), Instant::now() + AUTH_TIMEOUT))
         .collect()
+}
+
+/// Have the lookup of a request that is served alone warmed.
+#[inline]
+pub(crate) fn warm_op<'a>(op: u8, body: &'a [u8], cache: &'a Cache, warm: &mut Warm<'a>) {
+    if let Some(key) = frame_key(op, body) {
+        let rewrite = has(REWRITE_OPS | RUN_OPS, op);
+        warm.key(cache, key, has(READ_OPS, op), rewrite);
+    }
 }
 
 /// Frames [`prefetch_ahead`] looks at in one pass: a client's pipeline

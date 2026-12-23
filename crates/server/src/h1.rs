@@ -21,7 +21,7 @@ use oxicache_core::epoch::Guard;
 use oxicache_wire::io::FrameWriter;
 
 use crate::tcp::MAX_OUT;
-use crate::worker::{LINGER, Next, Session};
+use crate::worker::{LINGER, Next, Session, Warm};
 
 /// Largest request head (and chunked trailer section) accepted.
 const MAX_HEAD: usize = 16 << 10;
@@ -92,6 +92,9 @@ pub trait App {
     /// What tells this application from others whose [`head`](Self::head)
     /// may decide otherwise.
     fn id(&self) -> u64;
+    /// [`handle`](Self::handle) is about to be called with `body`: name the
+    /// cache keys it will look up.
+    fn warm<'a>(&'a self, _ctx: u8, _body: &'a [u8], _warm: &mut Warm<'a>) {}
 }
 
 /// Where the one answer of a request goes.
@@ -815,6 +818,22 @@ impl<A: App + Send> Session for H1<A> {
             Next::Read
         };
         (input.len() - rest.len(), next)
+    }
+
+    /// The keys of the first request, if its head is one seen before: found
+    /// again when it is served, but parsing it twice would cost more than
+    /// the misses it saves.
+    fn warm<'a>(&'a self, input: &'a [u8], warm: &mut Warm<'a>) {
+        if self.pending.is_some() || !self.luck.holds() {
+            return;
+        }
+        let found = HEADS.with_borrow_mut(|h| h.find(input, self.app.id()));
+        if let Some((n, p)) = found
+            && let Framing::Length(l) = p.framing
+            && let Some(body) = input[n..].get(..l)
+        {
+            self.app.warm(p.ctx, body, warm);
+        }
     }
 
     fn need(&self, _: &[u8]) -> Option<usize> {
