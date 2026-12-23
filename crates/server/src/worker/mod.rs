@@ -1077,12 +1077,19 @@ impl Worker {
             return self.close(c);
         }
         let n = res as usize;
+        // The peer reads: the wait for it to take the rest starts again.
+        // (The fixed cap on a peer that has not authenticated stays.)
+        if c.state == State::Open {
+            c.deadline =
+                c.io.session
+                    .flush_deadline(self.now, c.io.closing.is_some());
+        }
         if let Some(tls) = &mut c.tls {
             tls.advance(n);
             // The rest, or the next part of a large answer, in the same
             // buffer.
             if (!tls.rest().is_empty() || !c.io.out.is_empty()) && self.send(c) {
-                return;
+                return self.arm_timer(c);
             }
             if let Some(tls) = &mut c.tls {
                 let buf = tls.reclaim();
@@ -1092,7 +1099,7 @@ impl Worker {
             c.io.out.advance(n);
             if !c.io.out.is_empty() {
                 self.send(c);
-                return;
+                return self.arm_timer(c);
             }
         }
         self.drive(c, guard);

@@ -755,6 +755,88 @@ describe("what callers do not wait for", () => {
     c.close();
   });
 
+  test("leaves the zones alike when calls overlap", async () => {
+    const { h, o, c } = await two();
+    const request = h.request.bind(h);
+    // What is sent first arrives last, as may be over `fetch`.
+    let late = 0;
+    h.request = async (frame, to) => {
+      if (late > 0) await Bun.sleep(late--);
+      return request(frame, to);
+    };
+    const overlap = async (...calls: (() => Promise<unknown>)[]) => {
+      late = 10;
+      await Promise.all(calls.map((call) => call()));
+      late = 0;
+      await c.flush();
+      expect(o.store.get("k")).toEqual(h.store.get("k"));
+      return h.store.has("k") ? c.get<number>("k") : null;
+    };
+    const set = (n: number) => () => c.set("k", n);
+    const batch = (n: number) => () => c.batch([op.set("k", n), op.get("j")]);
+    const del = () => c.del("k");
+    expect(await overlap(set(1), set(2))).toBe(2);
+    expect(await overlap(batch(3), batch(4))).toBe(4);
+    expect(await overlap(set(5), batch(6), set(7))).toBe(7);
+    expect(await overlap(set(8), del)).toBe(null);
+    expect(await overlap(del, set(9))).toBe(9);
+    expect(await overlap(() => c.batch([op.del("k")]), set(10))).toBe(10);
+    c.close();
+  });
+
+  test("is waited for by flush when the call itself is not", async () => {
+    const { h, o, c } = await two();
+    const calls: [Op, () => Promise<unknown>][] = [
+      [Op.Incr, () => c.incr("n")],
+      [Op.LeaseSet, () => c.set("l", 1, { lease: BigInt(1) })],
+      [Op.Batch, () => c.batch([op.incr("n"), op.get("j")])],
+    ];
+    for (const [held, call] of calls) {
+      const gate = holding(h, (x) => x === held);
+      const before = o.ops.length;
+      const under = call();
+      let done = false;
+      const flushed = c.flush().then(() => {
+        done = true;
+      });
+      // biome-ignore lint/performance/noAwaitInLoops: one call at a time
+      await Bun.sleep(5);
+      expect(done).toBe(false);
+      await until(() => {
+        gate.letGo();
+        return done;
+      });
+      // The other zone was told.
+      expect(o.ops.length).toBeGreaterThan(before);
+      await Promise.all([under, flushed]);
+    }
+    c.close();
+  });
+
+  test("ends for flush though others go on writing", async () => {
+    const { o, c } = await two();
+    const request = o.request.bind(o);
+    o.request = async (frame, to) => {
+      await Bun.sleep(5);
+      return request(frame, to);
+    };
+    const stop = new AbortController();
+    const writer = (async () => {
+      for (let i = 0; !stop.signal.aborted; i++) {
+        // biome-ignore lint/performance/noAwaitInLoops: one after another
+        await c.set(`other${i}`, i);
+        await Bun.sleep(1);
+      }
+    })();
+    await Bun.sleep(10);
+    await c.set("mine", 1);
+    const flushed = c.flush().then(() => o.store.has("mine"));
+    expect(await Promise.race([flushed, Bun.sleep(1000)])).toBe(true);
+    stop.abort();
+    await writer;
+    c.close();
+  });
+
   test("goes straight on over a transport that keeps order", async () => {
     const { o, c } = await two();
     Object.assign(o, { ordered: true });

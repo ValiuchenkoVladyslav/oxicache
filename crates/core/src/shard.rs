@@ -681,7 +681,8 @@ impl Entry {
         let s = &e.header().state;
         s.store(s.load(Relaxed) | kind, Relaxed);
         e.cell(kind).expect("just made one").store(n);
-        debug_assert_eq!(Some(e.class() as usize), class);
+        // Or a longer chunk the thread had at hand (see `slab::alloc`).
+        debug_assert!(class.is_some_and(|c| c <= usize::from(e.class())));
         e
     }
 
@@ -1592,6 +1593,16 @@ impl Queues {
         hole
     }
 
+    /// Evict the entries an index resize had no place for: colliding hashes
+    /// only. After every index write that can move a resize along.
+    #[inline]
+    fn evict_stranded(&mut self, guard: &Guard) {
+        while let Some(e) = self.w.stranded() {
+            self.evicted += 1;
+            self.mark_dead(e, guard);
+        }
+    }
+
     /// CAR's replacement: make room by taking one entry out. The tail comes
     /// from RECENT while it holds its target or more, else from FREQUENT. A
     /// tail hit twice, or once while [`admit_once`](Self::admit_once),
@@ -2149,6 +2160,7 @@ impl Shard {
                 q.mark_dead(old, guard);
             }
         }
+        q.evict_stranded(guard);
         while q.used() + cost > q.capacity && q.replace(cx) {}
         // Only now: a purge above learns the soonest deadline anew from the
         // queues, which this entry is not in yet.
@@ -2190,6 +2202,7 @@ impl Shard {
             q.expired += 1;
         }
         q.mark_dead(e, guard);
+        q.evict_stranded(guard);
         q.maybe_compact();
         (found, self.take(&mut q))
     }
@@ -2217,6 +2230,7 @@ impl Shard {
         // SAFETY: `mark_dead` retires `e` under `guard`.
         let found = live.then(|| unsafe { EntryRef::unlinked(&e, guard) });
         q.mark_dead(e, guard);
+        q.evict_stranded(guard);
         q.maybe_compact();
         (found, self.take(&mut q))
     }
@@ -2277,6 +2291,7 @@ impl Shard {
                         }
                     };
                     q.mark_dead(e, guard);
+                    q.evict_stranded(guard);
                     t
                 }
             };
@@ -2311,6 +2326,7 @@ impl Shard {
                 q.expired += 1;
             }
             q.mark_dead(e, guard);
+            q.evict_stranded(guard);
             removed = true;
             found(live);
         }
@@ -2320,18 +2336,18 @@ impl Shard {
         self.take(&mut q)
     }
 
-    /// The lease side of a read of `key` that found no live entry, or (with
-    /// `early`) one it drew an early refresh on, at clock reading `now`. In
+    /// The lease side of a read of `key` that found no live entry, or only
+    /// `early`, one it drew an early refresh on, at clock reading `now`. In
     /// one hold of the mutex, so no write lands between the look and the
-    /// grant: a live entry found now (written since the read looked) is the
-    /// answer; for an early refresh, so is the entry while another reader
+    /// grant: a live entry other than `early` found now (written since the
+    /// read looked) is the answer; so is `early` itself while another reader
     /// holds the lease, since that one refreshes it. Otherwise a lease of
     /// `ms` is granted, unless one is out.
     pub fn lease<'g>(
         &self,
         hash: u64,
         key: &[u8],
-        early: bool,
+        early: Option<&Entry>,
         now: u64,
         ms: u64,
         guard: &'g Guard,
@@ -2340,7 +2356,7 @@ impl Shard {
         let capacity = q.capacity;
         let live = self.index.get(hash, key, guard).filter(|e| !e.expired(now));
         if let Some(e) = live {
-            if !early || q.leases.held(hash, key, now) {
+            if early.is_none_or(|old| !Entry::ptr_eq(old, &e)) || q.leases.held(hash, key, now) {
                 return Ok(e);
             }
             return match q.leases.grant(hash, key, now, ms, capacity) {
@@ -2551,7 +2567,11 @@ impl Shard {
     /// under way.
     pub fn migrate(&self, buckets: usize, guard: &Guard) -> bool {
         match self.q.try_lock() {
-            Some(mut q) => self.index.migrate_some(&mut q.w, buckets, guard),
+            Some(mut q) => {
+                let busy = self.index.migrate_some(&mut q.w, buckets, guard);
+                q.evict_stranded(guard);
+                busy
+            }
             None => self.index.migrating(guard),
         }
     }
@@ -3677,6 +3697,47 @@ mod tests {
         set(&s, 999, 100);
         assert!(del(&s, &key(999)));
         assert_eq!(s.stats.evictions.load(Relaxed), before);
+    }
+
+    /// Entries a resize has no place for, for colliding hashes, are evicted:
+    /// the queues and the budget forget them as the index does.
+    #[test]
+    fn entries_a_resize_strands_are_evicted() {
+        slab::use_small_units();
+        let s = Shard::new(1 << 24);
+        let g = epoch::pin();
+        let far = |tag: u64| (tag * 0x9E37_79B9) & 0xffff_ffff | 1;
+        let c = (2..).find(|&t| far(t) & 255 > 200).unwrap();
+        let mut hashes: Vec<u64> = (0..16).map(|i| i << 48 | c << 32).collect();
+        let hash = |n: u64| h(&n.to_le_bytes());
+        let put = |n: usize, hash| s.set(&n.to_le_bytes(), b"v", hash, 0, || 1, &g);
+        for (n, &h) in hashes.iter().enumerate() {
+            put(n, h);
+        }
+        // Until a resize to 512 buckets starts, by 1793 entries at the latest.
+        while s.len() < 1024 || !s.index_migrating(&g) {
+            let n = hashes.len();
+            hashes.push(hash(n as u64));
+            put(n, hashes[n]);
+        }
+        for i in 0..200 {
+            let tag = if i % 2 == 0 {
+                0x101 << 32
+            } else {
+                0x202 << 32 | far(c)
+            };
+            hashes.push(i << 48 | tag);
+            put(hashes.len() - 1, i << 48 | tag);
+        }
+        let evicted = s.stats.evictions.load(Relaxed) as usize;
+        assert!(evicted > 168, "{evicted}");
+        assert_eq!(s.len(), hashes.len() - evicted);
+        let left = |s: &Shard| s.q.lock().fifo.iter().map(Fifo::entries).sum::<usize>();
+        assert_eq!(left(&s), s.len());
+        for (n, &h) in hashes.iter().enumerate() {
+            s.getdel(h, &n.to_le_bytes(), || 1, &g);
+        }
+        assert_eq!((s.len(), left(&s), s.used_bytes()), (0, 0, 0));
     }
 
     /// Keys forced onto one hash, as a collision attack would: the shard

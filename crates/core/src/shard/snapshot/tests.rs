@@ -486,6 +486,30 @@ fn one_holder_at_a_time() {
     hold(&d);
 }
 
+/// A cache a little smaller loses what does not fit, not the first entry of
+/// every queue, which may be all there is.
+#[test]
+fn a_smaller_cache_keeps_what_fits() {
+    let _alone = TESTS.lock();
+    let d = Dir::new("smaller");
+    let c = Cache::for_tests(64 << 20, 1);
+    let value = vec![1; 31 << 20];
+    c.set(b"a", &value).unwrap();
+    c.set(b"b", &value).unwrap();
+    {
+        // One in each queue.
+        let mut q = c.shards[0].q.lock();
+        let e = q.pop(RECENT).unwrap();
+        q.promote(e);
+    }
+    c.save(&hold(&d)).unwrap();
+    let mut c = Cache::for_tests(60 << 20, 1);
+    let loaded = c.load(hold(&d).take().unwrap().unwrap()).unwrap();
+    assert_eq!((loaded.entries, loaded.left_out), (1, 1));
+    let q = c.shards[0].q.lock();
+    assert!(q.used() <= q.capacity);
+}
+
 /// Shards that are given more than they hold, as keys fall into others
 /// than they were saved from, keep the entries furthest from eviction.
 #[test]

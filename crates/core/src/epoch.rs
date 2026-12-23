@@ -405,7 +405,9 @@ fn set_shared_oldest(list: &[Bag]) {
 
 impl Drop for Local {
     fn drop(&mut self) {
-        debug_assert_eq!(self.pins.get(), 0, "a guard outlived its thread");
+        // Not only in debug builds: the guard points at this, and its slot
+        // is another thread's next. A panic here aborts the process.
+        assert_eq!(self.pins.get(), 0, "a guard outlived its thread");
         self.flush();
         let sealed = mem::take(self.sealed.get_mut());
         if !sealed.is_empty() {
@@ -683,6 +685,32 @@ mod tests {
         // Tests running alongside take slots too; without reuse this would
         // be 50 more.
         assert!(count() < before + 25, "slots of exited threads are reused");
+    }
+
+    /// A guard that a thread-local keeps past its thread's own state would
+    /// be dropped through a dangling pointer, and unpin the thread that has
+    /// the slot by then: the process ends instead, in every build.
+    #[cfg(all(unix, not(miri)))]
+    #[test]
+    fn a_guard_that_outlives_its_threads_state_aborts() {
+        use std::os::unix::process::ExitStatusExt;
+        thread_local! {
+            static KEPT: std::cell::RefCell<Option<Guard>> = const { std::cell::RefCell::new(None) };
+        }
+        const CHILD: &str = "OXICACHE_TEST_KEEP_A_GUARD";
+        if std::env::var_os(CHILD).is_some() {
+            // `KEPT` first, so that it is dropped after what `pin` makes.
+            let _ =
+                std::thread::spawn(|| KEPT.with(|k| drop(k.borrow_mut().replace(pin())))).join();
+            return;
+        }
+        let name = "epoch::tests::a_guard_that_outlives_its_threads_state_aborts";
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--test-threads=1"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.signal(), Some(libc::SIGABRT), "{out:?}");
     }
 
     /// Readers chase a pointer that a writer keeps replacing and retiring;

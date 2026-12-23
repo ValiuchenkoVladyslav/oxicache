@@ -24,7 +24,7 @@
 //! The TypeScript client's `src/route.ts` does the same.
 
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard};
@@ -90,6 +90,32 @@ fn is_lost(e: &Error) -> bool {
 /// in every zone, or after it.
 #[derive(Default)]
 pub(crate) struct Filling(RwLock<Fills>);
+
+/// Held while writes and deletes are queued to all their zones, so that of two
+/// for one key the same is last in every zone: a lock for each of 64 parts of
+/// the keys, as those of other keys need not wait. Taken before [`Filling`].
+pub(crate) struct Turns([Mutex<()>; 64]);
+
+impl Default for Turns {
+    fn default() -> Self {
+        Self(std::array::from_fn(|_| Mutex::default()))
+    }
+}
+
+impl Turns {
+    /// Every lock `keys` need, in one order for all callers.
+    fn of<'a>(&self, keys: impl Iterator<Item = &'a [u8]>) -> Vec<MutexGuard<'_, ()>> {
+        let parts = keys.fold(0u64, |parts, key| parts | 1 << (ring::hash(key) % 64));
+        let taken = self
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| parts >> i & 1 == 1);
+        taken
+            .map(|(_, turn)| turn.lock().unwrap_or_else(PoisonError::into_inner))
+            .collect()
+    }
+}
 
 #[derive(Default)]
 struct Fills {
@@ -279,13 +305,14 @@ impl Inner {
         op: Op,
         body: Body,
         via: &Via,
+        ticket: &Arc<Ticket>,
     ) -> Option<JoinHandle<Result<Answer>>> {
         let zone = &view.zones[at];
         let (_, seat, true) = self.seat(zone, key(op, &body, via), &|| self.now())? else {
             return None;
         };
         let size = REQUEST_SIZE + body.len();
-        let held = Behind::hold(self, seat, size)?;
+        let held = Behind::hold(ticket, seat, size)?;
         let post = Post::new(seat, op, body);
         // Not the cluster itself, which may be dropped before this ends.
         let inner = Arc::downgrade(self);
@@ -347,7 +374,7 @@ impl Inner {
             return self.land(&view.zones[HOME].name, post, &via).await;
         };
         // On its own: a caller that stops waiting must not leave the copies.
-        let inner = self.clone();
+        let (inner, ticket) = (self.clone(), Ticket::new(self));
         let all = tokio::spawn(async move {
             let result = inner.land(&view.zones[HOME].name, post, &via).await;
             let changed = match &result {
@@ -357,7 +384,7 @@ impl Inner {
             if changed {
                 inner.filling.read().changed(&del);
                 for at in inner.others(&view, HOME) {
-                    inner.behind(&view, at, Op::Del, del.clone(), &Via::Key);
+                    inner.behind(&view, at, Op::Del, del.clone(), &Via::Key, &ticket);
                 }
             }
             result
@@ -395,11 +422,14 @@ impl Inner {
     async fn write(self: &Arc<Self>, view: &View, op: Op, body: Body, via: &Via) -> Result<Answer> {
         let own = self.own(view);
         let (post, mut behind) = {
+            let _turn = self.turns.of(std::iter::once(key(op, &body, via)));
             let fills = self.filling.read();
             fills.asked(op, key(op, &body, via), &body);
             let post = self.post(view, own, op, body.clone(), via);
             let others = self.others(view, own).into_iter();
-            let behind = others.map(|at| (at, self.behind(view, at, op, body.clone(), via)));
+            let ticket = Ticket::new(self);
+            let behind =
+                others.map(|at| (at, self.behind(view, at, op, body.clone(), via, &ticket)));
             (post, behind.collect::<Vec<_>>())
         };
         let answer = self.land(&view.zones[own].name, post, via).await?;
@@ -423,6 +453,7 @@ impl Inner {
         }
         let mut tasks = JoinSet::new();
         {
+            let _turn = self.turns.of(std::iter::once(key(Op::Del, &body, via)));
             let fills = self.filling.read();
             fills.asked(Op::Del, key(Op::Del, &body, via), &body);
             for at in zones {
@@ -467,16 +498,16 @@ impl Inner {
         let post = || self.post(&view, at, Op::LeaseSet, body.clone(), &via);
         let (fill, post) = self.filling.begin(l.key, at == HOME, post);
         // On its own, as above.
-        let inner = self.clone();
+        let (inner, ticket) = (self.clone(), Ticket::new(self));
         let all = tokio::spawn(async move {
             let result = inner.land(&view.zones[at].name, post, &via).await;
             let taken = matches!(result, Ok((Status::Ok, _)));
             let key = wire::key_of(op as u8, &plain);
             inner.filling.end(key, fill, taken, |after| {
                 for at in others {
-                    inner.behind(&view, at, op, plain.clone(), &Via::Key);
+                    inner.behind(&view, at, op, plain.clone(), &Via::Key, &ticket);
                     if let Some((op, body)) = &after {
-                        inner.behind(&view, at, *op, body.clone(), &Via::Key);
+                        inner.behind(&view, at, *op, body.clone(), &Via::Key, &ticket);
                     }
                 }
             });
@@ -511,12 +542,41 @@ fn plain_set(key: &[u8], value: &[u8], ttl: u64, early: u32) -> (Op, Body) {
 struct Behind {
     seat: Arc<Seat>,
     size: usize,
-    count: tokio::sync::watch::Sender<usize>,
+    /// What `flush` waits for: its own, or that of the call it is of.
+    _ticket: Arc<Ticket>,
+}
+
+/// What is under way with nobody waiting for it, by number.
+#[derive(Default)]
+pub(crate) struct Tickets {
+    next: u64,
+    open: BTreeSet<u64>,
+}
+
+/// One number of [`Tickets`], under way until this is dropped.
+struct Ticket(u64, tokio::sync::watch::Sender<Tickets>);
+
+impl Ticket {
+    fn new(inner: &Inner) -> Arc<Self> {
+        let mut n = 0;
+        inner.behind.send_modify(|t| {
+            n = t.next;
+            t.next += 1;
+            t.open.insert(n);
+        });
+        Arc::new(Self(n, inner.behind.clone()))
+    }
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        self.1.send_modify(|t| _ = t.open.remove(&self.0));
+    }
 }
 
 impl Behind {
     /// `None` if the server has too much queued already.
-    fn hold(inner: &Inner, seat: &Arc<Seat>, size: usize) -> Option<Self> {
+    fn hold(ticket: &Arc<Ticket>, seat: &Arc<Seat>, size: usize) -> Option<Self> {
         let queued = &seat.node.behind;
         let before = queued.fetch_add(size, Relaxed);
         // One that is larger than the limit goes when nothing else is there.
@@ -526,11 +586,10 @@ impl Behind {
             tracing::warn!(server = %seat.name, zone = %seat.zone, "a write was left out: too many are queued");
             return None;
         }
-        inner.behind.send_modify(|n| *n += 1);
         Some(Self {
             seat: seat.clone(),
             size,
-            count: inner.behind.clone(),
+            _ticket: ticket.clone(),
         })
     }
 }
@@ -538,7 +597,6 @@ impl Behind {
 impl Drop for Behind {
     fn drop(&mut self) {
         self.seat.node.behind.fetch_sub(self.size, Relaxed);
-        self.count.send_modify(|n| *n -= 1);
     }
 }
 
@@ -595,12 +653,16 @@ impl Cluster {
     }
 
     /// Wait until every zone has answered the writes and deletes that calls
-    /// did not wait for: before a process that wrote something ends, say. A
-    /// zone that failed one has missed it all the same.
+    /// made so far did not wait for, those that were given up included: before
+    /// a process that wrote something ends, say. A zone that failed one has
+    /// missed it all the same.
     pub async fn flush(&self) {
         let mut behind = self.inner.behind.subscribe();
         // The sender is in `self`.
-        let _ = behind.wait_for(|n| *n == 0).await;
+        let next = behind.borrow().next;
+        let _ = behind
+            .wait_for(|t| t.open.first().is_none_or(|&n| n >= next))
+            .await;
     }
 
     /// Send every item of `batch` where it would go alone (one request per
@@ -653,7 +715,8 @@ impl Cluster {
         // before what the caller asks next.
         let caller = Caller(Arc::new(Mutex::new(true)));
         let (inner, waits) = (inner.clone(), caller.0.clone());
-        let mut work = Box::pin(async move { inner.staged(&body, &waits).await });
+        let ticket = Ticket::new(&inner);
+        let mut work = Box::pin(async move { inner.staged(&body, &waits, &ticket).await });
         let begun = std::future::poll_fn(|cx| Poll::Ready(work.as_mut().poll(cx)));
         match begun.await {
             Poll::Ready(outcome) => outcome,
@@ -797,18 +860,24 @@ impl Inner {
 
     /// A batch in as many parcels as it takes.
     async fn batch(self: &Arc<Self>, body: &[u8]) -> Result<Outcome> {
-        self.staged(body, &Mutex::new(true)).await
+        self.staged(body, &Mutex::new(true), &Ticket::new(self))
+            .await
     }
 
     /// The same, for as long as `waits` says that its caller does.
-    async fn staged(self: &Arc<Self>, body: &[u8], waits: &Mutex<bool>) -> Result<Outcome> {
+    async fn staged(
+        self: &Arc<Self>,
+        body: &[u8],
+        waits: &Mutex<bool>,
+        ticket: &Arc<Ticket>,
+    ) -> Result<Outcome> {
         let items: Vec<(u8, &[u8])> = wire::frames(body)?.collect();
         let mut answers: Vec<(u8, Bytes)> = Vec::with_capacity(items.len());
         while answers.len() < items.len() {
             let start = answers.len();
             let view = self.view();
             let end = start + stage(&items[start..], view.zones.len() > 1);
-            self.stage(&view, &items[start..end], waits, &mut answers)
+            self.stage(&view, &items[start..end], waits, ticket, &mut answers)
                 .await?;
         }
         // Copied into one buffer the outcome indexes, so slots read as if one
@@ -839,6 +908,7 @@ impl Inner {
         view: &View,
         items: &[(u8, &[u8])],
         waits: &Mutex<bool>,
+        ticket: &Arc<Ticket>,
         answers: &mut Vec<(u8, Bytes)>,
     ) -> Result<()> {
         if view.zones.is_empty() {
@@ -890,13 +960,20 @@ impl Inner {
             if !*waits {
                 return Err(Error::Closed);
             }
+            // With one zone there is no other to differ from.
+            let several = view.zones.len() > 1;
+            let writes =
+                all().filter(|&(_, op, _)| several && matches!(kind(op), Kind::Write | Kind::Del));
+            let _turns = self
+                .turns
+                .of(writes.map(|(_, op, item)| wire::key_of(op, item)));
             let fills = self.filling.read();
             for (_, op, item) in all() {
                 if let Some(op) = Op::from_u8(op) {
                     fills.asked(op, wire::key_of(op as u8, item), item);
                 }
             }
-            self.dispatch(view, parcels)
+            self.dispatch(view, parcels, ticket)
         };
         replies.collect(sent).await;
 
@@ -911,7 +988,7 @@ impl Inner {
                 }
             }
             if !parcels.0.is_empty() {
-                replies.collect(self.dispatch(view, parcels)).await;
+                replies.collect(self.dispatch(view, parcels, ticket)).await;
             }
         }
 
@@ -960,7 +1037,7 @@ impl Inner {
                 None => lost = true,
             }
         }
-        replies.collect(self.dispatch(view, parcels)).await;
+        replies.collect(self.dispatch(view, parcels, ticket)).await;
         if lost {
             answers.truncate(start);
             return Err(replies.failed.unwrap_or(Error::Closed));
@@ -969,7 +1046,12 @@ impl Inner {
     }
 
     /// Queue every parcel, and hand back those that are waited for.
-    fn dispatch(self: &Arc<Self>, view: &View, parcels: Parcels) -> JoinSet<Vec<Landed>> {
+    fn dispatch(
+        self: &Arc<Self>,
+        view: &View,
+        parcels: Parcels,
+        ticket: &Arc<Ticket>,
+    ) -> JoinSet<Vec<Landed>> {
         let mut tasks = JoinSet::new();
         for (_, parcel) in parcels.0 {
             let Parcel {
@@ -981,7 +1063,7 @@ impl Inner {
             } = parcel;
             let body = Body::from(enc.finish());
             if !awaited {
-                self.parcel_behind(&seat, body);
+                self.parcel_behind(&seat, body, ticket);
                 continue;
             }
             let post = Post::new(&seat, Op::Batch, body);
@@ -992,12 +1074,12 @@ impl Inner {
         tasks
     }
 
-    fn parcel_behind(self: &Arc<Self>, seat: &Arc<Seat>, body: Body) {
+    fn parcel_behind(self: &Arc<Self>, seat: &Arc<Seat>, body: Body, ticket: &Arc<Ticket>) {
         let now = self.now();
         if !seat.node.is_up(|| now) {
             return;
         }
-        let Some(held) = Behind::hold(self, seat, REQUEST_SIZE + body.len()) else {
+        let Some(held) = Behind::hold(ticket, seat, REQUEST_SIZE + body.len()) else {
             return;
         };
         let post = Post::new(seat, Op::Batch, body);

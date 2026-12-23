@@ -214,7 +214,8 @@ class HttpTransport implements Transport {
     let body: Uint8Array;
     // `fetch` rejects with the reason it is aborted for.
     const within = (bytes: number) => {
-      const ms = this.silenceMs + timeToSend(bytes);
+      // Past 2^31-1 `setTimeout` does not wait at all.
+      const ms = Math.min(this.silenceMs + timeToSend(bytes), 2147483647);
       return setTimeout(() => abort.abort(timedOut(this.base, ms)), ms);
     };
     let timer = within(frame.length);

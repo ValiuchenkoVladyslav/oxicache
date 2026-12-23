@@ -3037,6 +3037,35 @@ mod tests {
         assert!(n < 15 * big.len(), "reply was not cut short: {n} bytes");
     }
 
+    /// An answer that takes longer than the idle timeout to read is not cut
+    /// off while the peer keeps reading it, and keeps sending.
+    #[tokio::test]
+    async fn a_steady_reader_is_not_cut_at_the_timeout() {
+        const IDLE: Duration = Duration::from_millis(500);
+        let cache = Arc::new(Cache::for_tests(128 << 20, 1));
+        let s = serve(&cache, opts().idle_timeout(Some(IDLE)));
+        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
+        auth(&mut c).await;
+        let big = vec![7u8; 40 << 20];
+        cache.set(b"k", &big).unwrap();
+        send(&mut c, Op::Get, b"k").await;
+        let start = Instant::now();
+        let mut hdr = [0u8; wire::HEADER_LEN];
+        c.read_exact(&mut hdr).await.unwrap();
+        let mut part = vec![0u8; 1 << 20];
+        for i in 0..40 {
+            if let Err(e) = c.read_exact(&mut part).await {
+                panic!("cut after {i} of 40 MiB, {:?}: {e}", start.elapsed());
+            }
+            tokio::time::sleep(IDLE / 10).await;
+            send(&mut c, Op::Ping, b"").await;
+        }
+        assert!(start.elapsed() > 3 * IDLE);
+        for _ in 0..40 {
+            assert_eq!(reply(&mut c).await, (Status::Ok, vec![]));
+        }
+    }
+
     /// The reply flushed before a refusing close is under the idle timeout
     /// too: a peer that sends an oversized frame and stops reading does not
     /// keep the connection open.

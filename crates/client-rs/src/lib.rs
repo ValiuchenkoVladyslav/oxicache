@@ -313,7 +313,8 @@ impl Tcp {
     #[must_use]
     pub fn keepalive(mut self, interval: Duration) -> Self {
         assert!(!interval.is_zero(), "a zero keepalive would ping non-stop");
-        self.keepalive = interval;
+        // A year: one that no clock can add would be a panic.
+        self.keepalive = interval.min(Duration::from_secs(365 * 24 * 60 * 60));
         self
     }
 

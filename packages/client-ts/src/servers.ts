@@ -148,6 +148,7 @@ export class Member {
    * A transport that is dead for good would fail every call: it is replaced.
    */
   connect(): Promise<Transport> {
+    if (this.closed) return Promise.reject(new ClosedError());
     const t = this.transport;
     if (t !== null) {
       if (!isDead(t)) return Promise.resolve(t);
