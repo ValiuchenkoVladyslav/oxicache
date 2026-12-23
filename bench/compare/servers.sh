@@ -67,7 +67,7 @@ stop() {
 pelikan_config() {
   local bytes=$(($1 * 1048576)) port=$2 object=$(($3 + 10)) largest=$4 eviction power=10 segment
   while [ $(((9 << power) / 10 * object)) -lt $((bytes - (8 << power))) ]; do power=$((power + 1)); done
-  segment=$((largest < 200000 ? 262144 : 1048576))
+  segment=${PELIKAN_SEGMENT:-$((largest < 200000 ? 262144 : 1048576))}
   case $5 in merge) eviction=Merge ;; s3fifo) eviction=S3Fifo ;; *) return 2 ;; esac
   cat <<T
 [admin]

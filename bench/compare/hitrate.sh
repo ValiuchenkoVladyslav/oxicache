@@ -18,9 +18,9 @@
 # would not hold them), each held to RATE requests/s (40000): this measures
 # what is kept, not how fast, and some servers' eviction runs on clocks a
 # replay at full speed outruns (bench/hitratio/src/pace.rs). Valkey's go
-# after the others', VALKEY_LANES at a time (4): its I/O threads spin while
-# they wait, and starve each other when there are many. SERVERS_RUN picks the
-# servers.
+# after the others', VALKEY_LANES at a time (one less than there are CPUs): a
+# Valkey spins on a CPU of its own while it waits, and with one on each its
+# client hardly gets a turn. SERVERS_RUN picks the servers.
 set -euo pipefail
 . bench/compare/servers.sh
 usage() { sed -n '5,6s/^# *//p' "$0" >&2; exit 2; }
@@ -72,7 +72,7 @@ port=${PORT:-20000}
 # go <MiB>: run the jobs on stdin, everything of `one`'s but the port; none is
 # larger than <MiB>.
 go() {
-  local n jobs v=${VALKEY_LANES:-4}
+  local n jobs v=${VALKEY_LANES:-$(($(nproc) > 1 ? $(nproc) - 1 : 1))}
   n=${LANES:-$(lanes "$1")}
   jobs=$(awk -v p="$port" '{print p + NR, $0}')
   run() { xargs -r -P "$1" -L 1 bash -c 'one "$@"' _ | tee -a "$out"; }

@@ -5,7 +5,7 @@
 #   bench/compare/build.sh [server...]     default: all of them
 #
 # Everything goes to bench/compare/servers/ (ignored by git; SERVERS moves
-# it); what is already there at the pinned version is kept. Each server is
+# it); a checkout already at the pinned version is kept. Each server is
 # built as its own documentation says to. Needs git, a C compiler, make,
 # autoconf, libevent's headers, protoc (Pelikan) and Rust.
 set -euo pipefail
@@ -17,32 +17,32 @@ PELIKAN=cb2b7c0c4c5dc76f349736f1dfb20a8e5119dee8 # main, 2026-09-01; no release 
 
 mkdir -p "$D"
 
-# checkout <name> <url> <tag or commit>
+# checkout <name> <url> <tag or commit> [patch]
 checkout() {
   if [ "$(cat "$D/$1/.pinned" 2>/dev/null)" = "$3" ]; then return; fi
   rm -rf "${D:?}/$1"
   git init -q "$D/$1"
   git -C "$D/$1" fetch -q --depth 1 "$2" "$3"
   git -C "$D/$1" -c advice.detachedHead=false checkout -q FETCH_HEAD
+  if [ $# -gt 3 ]; then patch -d "$D/$1" -p1 <"$4"; fi
 }
 
 build() {
   case $1 in
   memcached)
     checkout memcached https://github.com/memcached/memcached "refs/tags/$MEMCACHED"
-    (cd "$D/memcached" && { [ -x configure ] || ./autogen.sh; } && ./configure && make -j)
+    (cd "$D/memcached" && { [ -x configure ] || ./autogen.sh; } && ./configure && make -j"$THREADS")
     echo "refs/tags/$MEMCACHED" >"$D/memcached/.pinned" ;;
   valkey)
     checkout valkey https://github.com/valkey-io/valkey "refs/tags/$VALKEY"
-    make -C "$D/valkey" -j
+    make -C "$D/valkey" -j"$THREADS"
     echo "refs/tags/$VALKEY" >"$D/valkey/.pinned" ;;
   pogocache)
     checkout pogocache https://github.com/tidwall/pogocache "refs/tags/$POGOCACHE"
     make -C "$D/pogocache"
     echo "refs/tags/$POGOCACHE" >"$D/pogocache/.pinned" ;;
   pelikan)
-    checkout pelikan https://github.com/pelikan-io/pelikan "$PELIKAN"
-    patch -d "$D/pelikan" -p1 <bench/compare/pelikan-nodelay.patch
+    checkout pelikan https://github.com/pelikan-io/pelikan "$PELIKAN" bench/compare/pelikan-nodelay.patch
     (cd "$D/pelikan" && cargo build --release --locked -p pelikan-segcache)
     echo "$PELIKAN" >"$D/pelikan/.pinned" ;;
   oxicache)

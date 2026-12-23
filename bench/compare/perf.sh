@@ -2,7 +2,7 @@
 # Throughput, CPU per request and latency of every server. Run from the repo
 # root, after build.sh, on a machine doing nothing else:
 #
-#   bench/compare/perf.sh <out> [rounds]      default: 5 rounds, about 3 min each
+#   bench/compare/perf.sh <out> [rounds]      default: 5 rounds, about 4 min each
 #
 # Every server gets as many threads as there are CPUs, and so does the one
 # load generator that drives them all (bench/compare/load): they share the
