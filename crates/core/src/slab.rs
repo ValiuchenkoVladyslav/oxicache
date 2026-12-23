@@ -77,6 +77,8 @@ use std::sync::atomic::{
 
 use parking_lot::Mutex;
 
+use super::mem;
+
 /// Largest chunk the slab serves.
 pub const MAX_SLAB: usize = 64 << 10;
 /// Granularity and alignment of chunks. 16 rather than 32: half the
@@ -1153,23 +1155,6 @@ fn anon_layout(len: usize) -> std::alloc::Layout {
     std::alloc::Layout::from_size_align(len, 4096).expect("mapping layout")
 }
 
-/// Hint the CPU to fetch the line at `p` and to own it, as for a store.
-#[inline(always)]
-fn prefetch_write(p: usize) {
-    // Written out because the compiler only makes it a `prefetchw` where it
-    // may assume the CPU has one (it does with `x86-64-v4` or a CPU named),
-    // and a prefetch for reading otherwise. A CPU without takes it for a
-    // no-op, as every one that runs 64-bit code does.
-    #[cfg(all(target_arch = "x86_64", not(miri)))]
-    // SAFETY: a prefetch is a hint: it neither faults nor changes memory,
-    // registers or flags.
-    unsafe {
-        std::arch::asm!("prefetchw [{}]", in(reg) p, options(nostack, preserves_flags, readonly));
-    }
-    #[cfg(not(all(target_arch = "x86_64", not(miri))))]
-    let _ = p;
-}
-
 /// Per-thread chunk caches: one list per class that has a magazine, and
 /// a few free chunks of the classes above [`MAGAZINE_MAX`] ([`Kept`]);
 /// drained to [`CENTRAL`] when the thread exits.
@@ -1223,10 +1208,10 @@ impl Magazine {
             // (`NT_MIN`), but for its first bytes.
             let size = if size > WARM_MAX { 1 } else { size };
             for at in (0..size).step_by(64) {
-                prefetch_write(p + at);
+                mem::prefetch_write((p + at) as *const u8);
             }
             // The line the last bytes are in, if the chunk starts mid-line.
-            prefetch_write(p + size - 1);
+            mem::prefetch_write((p + size - 1) as *const u8);
         }
     }
 

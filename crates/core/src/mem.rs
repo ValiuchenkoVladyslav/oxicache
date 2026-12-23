@@ -8,18 +8,29 @@
 //! loads that overlap in the middle do, whatever the length in the class:
 //! the way ARM's optimized routines and wyhash read their short inputs.
 
-/// Hint the CPU to fetch the line at `p` to be written. Written out: the
-/// compiler makes a `prefetchw` only for targets it is told have one. For
-/// CPUs with AVX, which all take it, if some as a no-op.
-#[cfg(target_arch = "x86_64")]
+/// Hint the CPU to fetch the line at `p` and to own it, as for a store.
 #[inline(always)]
 pub(super) fn prefetch_write(p: *const u8) {
-    #[cfg(not(miri))]
-    // SAFETY: a hint; it neither faults nor changes anything.
+    // Written out because the compiler only makes it a `prefetchw` where it
+    // may assume the CPU has one (it does with `x86-64-v4` or a CPU named),
+    // and a prefetch for reading otherwise. CPUs without it, Intel's before
+    // Broadwell, take it for a no-op.
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    // SAFETY: a prefetch is a hint: it neither faults nor changes memory,
+    // registers or flags.
     unsafe {
         std::arch::asm!("prefetchw [{}]", in(reg) p, options(nostack, preserves_flags, readonly));
     }
-    #[cfg(miri)]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    // SAFETY: as above.
+    unsafe {
+        std::arch::asm!(
+            "prfm pstl1keep, [{}]",
+            in(reg) p,
+            options(nostack, preserves_flags, readonly),
+        );
+    }
+    #[cfg(any(miri, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
     let _ = p;
 }
 
