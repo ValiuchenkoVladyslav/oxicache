@@ -65,6 +65,29 @@ impl Tls {
         }))
     }
 
+    /// Whether the peer's ClientHello is still to be answered: by far the most
+    /// expensive thing a connection can ask for, with a key agreement and a
+    /// signature.
+    pub(super) fn wants_hello(&self) -> bool {
+        self.conn.negotiated_key_exchange_group().is_none() && !self.failed
+    }
+
+    /// Keep `data` for [`take_held`](Self::take_held). `false` if there is
+    /// too much of it.
+    pub(super) fn hold(&mut self, data: &[u8]) -> bool {
+        let fits = self.pending.len() + data.len() <= MAX_PENDING;
+        if fits {
+            self.pending.extend_from_slice(data);
+        }
+        fits
+    }
+
+    /// All that is received but not taken by rustls yet, to be given to
+    /// [`read`](Self::read) (again).
+    pub(super) fn take_held(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.pending)
+    }
+
     /// Take received bytes, handing what they decrypt to, a record at a
     /// time, to `serve`. Returns whether the peer has closed its side, past
     /// which, as after an error, everything is dropped.

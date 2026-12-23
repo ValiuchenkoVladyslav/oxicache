@@ -49,7 +49,7 @@
 //! read or write its buffers.
 
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, VecDeque};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -82,6 +82,12 @@ use tls::Tls;
 const RECV_BUFS: u16 = 128;
 const RECV_BUF: usize = 32 << 10;
 const RECV_QUEUED: u16 = 16;
+/// A connection that always has more input takes all the buffers there are, and
+/// another waits for every such connection in turn. Once one has got none for
+/// [`DRY_MAX`], receives take one buffer each for this long: fair, but 17 % more
+/// CPU where all send values of 64 KiB.
+const SHARE_FOR: Duration = Duration::from_secs(1);
+const DRY_MAX: Duration = Duration::from_millis(50);
 /// How often idle provided buffers are given back (see [`BufRing::trim`]).
 const TRIM_EVERY: Duration = Duration::from_secs(1);
 /// Input kept while answers are being written is capped here: past it the
@@ -154,6 +160,10 @@ pub(crate) fn probe(f: impl FnOnce(&Probe)) {
 /// Timer heap entries kept past two per live connection before the heap
 /// is rebuilt; small in tests, so they rebuild it often.
 const TIMER_SLACK: usize = if cfg!(test) { 0 } else { 1024 };
+/// How long a worker answers ClientHellos before it goes back to its other
+/// connections. One takes 0.15 ms with an ECDSA key, 0.8 with an RSA key of 2048
+/// bits and 6 with one of 4096. Only one each time round cost 8 % more CPU.
+const HELLO_TIME: Duration = Duration::from_micros(500);
 /// Lingering close (HTTP): after the last response, input is read and
 /// dropped for up to this long, and until a read waits longer than
 /// `LINGER_READ`, so a client still sending a body it was refused gets the
@@ -189,6 +199,9 @@ enum Cmd {
     /// A slot under the connection limit, for this front end's listener,
     /// which was waiting for one.
     Admitted(FrontId, Permit),
+    /// Wait for connections on this front end's listener again (see
+    /// [`Worker::accept`]).
+    Resume(FrontId),
     Stop(FrontId),
     Abort(FrontId),
     Exit,
@@ -280,13 +293,13 @@ impl Workers {
     /// created, as `std::thread::spawn` does; a ring that cannot be set up
     /// is reported by [`check`](Self::check) instead.
     pub fn new() -> Self {
-        Self::with_recv_buf(RECV_BUF)
+        let threads = std::thread::available_parallelism().map_or(1, usize::from);
+        Self::with(threads, RECV_BUF)
     }
 
-    /// Workers whose provided buffers are `recv_buf` bytes (tests use small
-    /// ones, for many receives of little data).
-    pub fn with_recv_buf(recv_buf: usize) -> Self {
-        let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    /// `threads` workers whose provided buffers are `recv_buf` bytes (tests
+    /// use small ones, for many receives of little data).
+    pub fn with(threads: usize, recv_buf: usize) -> Self {
         let peers = Arc::new(Peers {
             mailboxes: (0..threads)
                 .map(|_| Arc::new(Mailbox::new().expect("create an eventfd")))
@@ -511,6 +524,10 @@ struct Conn {
     timer: Option<Instant>,
     /// Received input; driven once the batch of completions is handled.
     dirty: bool,
+    /// Since when its receives have found no buffer.
+    dry: Option<Instant>,
+    /// Its ClientHello waits in [`Worker::hellos`].
+    hello: bool,
 }
 
 /// The connections, by slot. A slot is reused only once every request of
@@ -587,6 +604,11 @@ struct Worker {
     exiting: bool,
     /// Connections that received input in this batch of completions.
     dirty: Vec<(u32, u32)>,
+    /// TLS connections whose ClientHello is received and waits to be
+    /// answered, for [`HELLO_TIME`] each time round and after everything else:
+    /// clients that all come back at once would otherwise have the others wait
+    /// until all of them are answered.
+    hellos: VecDeque<(u32, u32)>,
     /// Ciphertext buffers no send is using (see [`TLS_BUF`]), and their
     /// total capacity.
     tls_pool: Vec<Vec<u8>>,
@@ -601,6 +623,9 @@ struct Worker {
     gather_pool: Vec<Box<Gather>>,
     /// A receive found the ring empty in this batch of completions.
     starved: bool,
+    /// Until then a receive is armed for one buffer, not for as many as the
+    /// peer fills (see [`SHARE_FOR`]).
+    share_until: Instant,
     /// When the buffer ring is next trimmed; `None` while there is
     /// nothing to trim.
     trim_at: Option<Instant>,
@@ -624,12 +649,14 @@ impl Worker {
             now: Instant::now(),
             exiting: false,
             dirty: Vec::new(),
+            hellos: VecDeque::new(),
             tls_pool: Vec::new(),
             tls_pooled: 0,
             out_pool: Vec::new(),
             out_pooled: 0,
             gather_pool: Vec::new(),
             starved: false,
+            share_until: Instant::now(),
             trim_at: None,
         })
     }
@@ -647,6 +674,11 @@ impl Worker {
                 .chain(self.next_retry())
                 .min()
                 .map(|t| t.saturating_duration_since(self.now));
+            let wait = if self.hellos.is_empty() {
+                wait
+            } else {
+                Some(Duration::ZERO)
+            };
             self.bufs.refill();
             if let Err(e) = self.ring.submit_and_wait(wait) {
                 panic!("io_uring_enter: {e}");
@@ -669,6 +701,7 @@ impl Worker {
                 self.bufs.starved();
             }
             self.drive_dirty(&guard);
+            self.answer_hellos(&guard);
             drop(guard);
             self.expire();
             self.trim();
@@ -802,6 +835,7 @@ impl Worker {
                 Cmd::Listen(acceptor) => self.listen(acceptor),
                 Cmd::Unlisten(front, done) => self.stop_listening(front, done),
                 Cmd::Admitted(front, permit) => self.admitted(front, permit, guard),
+                Cmd::Resume(front) => self.resume_listening(front),
                 Cmd::Stop(front) => self.each(Some(front), |w, c| {
                     c.io.session.stop();
                     w.drive(c, guard);
@@ -867,6 +901,8 @@ impl Worker {
             deadline: None,
             timer: None,
             dirty: false,
+            dry: None,
+            hello: false,
         });
         let sqe = opcode::PollAdd::new(
             types::Fd(c.fd.as_raw_fd()),
@@ -888,13 +924,16 @@ impl Worker {
         }
         match cqe.result() {
             n if n > 0 => {
+                c.dry = None;
                 let bid = cqueue::buffer_select(cqe.flags())
                     .expect("a receive with data names its buffer");
                 // SAFETY: the kernel wrote `n` bytes to buffer `bid` and
                 // hands it to us until it is recycled below; nothing here
                 // keeps the slice past that.
                 let data = unsafe { &mut *self.bufs.take(bid, n as usize) };
-                self.input(c, data, guard);
+                if !self.hold_hello(c, data) {
+                    self.input(c, data, guard);
+                }
                 self.bufs.recycle(bid);
             }
             0 => c.eof = true,
@@ -905,6 +944,9 @@ impl Worker {
                 // batch. Behind a connection that never runs out of input,
                 // and takes all there are each time, it would never get one.
                 if !c.dirty {
+                    if self.now - *c.dry.get_or_insert(self.now) >= DRY_MAX {
+                        self.share_until = self.now + SHARE_FOR;
+                    }
                     self.bufs.refill();
                     return self.drive(c, guard);
                 }
@@ -1048,6 +1090,45 @@ impl Worker {
         self.dirty = dirty;
     }
 
+    /// Put `c` in line to have its ClientHello, `data` or a part of it,
+    /// answered (see [`Worker::hellos`]). `false` if it has none to answer, or
+    /// one of a size that is refused.
+    fn hold_hello(&mut self, c: &mut Conn, data: &[u8]) -> bool {
+        let held = match &mut c.tls {
+            Some(tls) if c.state == State::Open && tls.wants_hello() => tls.hold(data),
+            _ => false,
+        };
+        if held && !std::mem::replace(&mut c.hello, true) {
+            self.hellos.push_back((c.idx, c.generation));
+        }
+        held
+    }
+
+    /// Answer the ClientHellos first in line, of connections that are still
+    /// open.
+    fn answer_hellos(&mut self, guard: &Guard) {
+        if self.hellos.is_empty() {
+            return;
+        }
+        let end = Instant::now() + HELLO_TIME;
+        while let Some((idx, generation)) = self.hellos.pop_front() {
+            if self.conns.get_mut(idx, generation).is_none() {
+                continue;
+            }
+            let mut c = self.conns.take(idx);
+            c.hello = false;
+            if let Some(tls) = &mut c.tls {
+                let mut hello = tls.take_held();
+                self.input(&mut c, &mut hello, guard);
+                self.drive(&mut c, guard);
+            }
+            self.settle(c);
+            if Instant::now() >= end {
+                return;
+            }
+        }
+    }
+
     /// Hand received bytes to the connection.
     fn input(&mut self, c: &mut Conn, data: &mut [u8], guard: &Guard) {
         match c.state {
@@ -1164,9 +1245,16 @@ impl Worker {
             }
             (true, Recv::On) if direct.is_some() => self.cancel_recv(c),
             (true, Recv::Off) => {
-                let sqe = opcode::RecvMulti::new(types::Fd(c.fd.as_raw_fd()), self.bufs.group())
-                    .build()
-                    .user_data(user_data(RECV, c.idx, c.generation));
+                let fd = types::Fd(c.fd.as_raw_fd());
+                let sqe = if self.now < self.share_until {
+                    opcode::Recv::new(fd, std::ptr::null_mut(), 0)
+                        .buf_group(self.bufs.group())
+                        .build()
+                        .flags(squeue::Flags::BUFFER_SELECT)
+                } else {
+                    opcode::RecvMulti::new(fd, self.bufs.group()).build()
+                }
+                .user_data(user_data(RECV, c.idx, c.generation));
                 // SAFETY: the buffers are the ring's, which outlives every
                 // request (`run` unregisters it only when nothing is in
                 // flight); the fd is closed only once `ops` is zero.
@@ -1194,7 +1282,7 @@ impl Worker {
         if let Some(linger) = c.io.closing {
             return self.end(c, linger);
         }
-        if c.eof {
+        if c.eof && !c.hello {
             return self.end(c, c.io.session.lingers());
         }
         if c.io.idle() && c.io.session.idle_close() {

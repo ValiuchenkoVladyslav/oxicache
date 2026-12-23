@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 
 use bytes::{Buf, BytesMut};
-use io_uring::{IoUring, cqueue, squeue, types};
+use io_uring::{EnterFlags, IoUring, cqueue, squeue, types};
 
 /// Submission queue entries; a full queue is submitted as it goes, so this
 /// only bounds the batch. The completion queue gets [`CQ_PER_SQ`] times as
@@ -68,10 +68,20 @@ impl Ring {
     }
 
     /// Submit everything queued and wait for a completion, or until
-    /// `timeout` passes.
+    /// `timeout` passes; with none left, only take what is ready.
     pub fn submit_and_wait(&mut self, timeout: Option<Duration>) -> io::Result<()> {
         let res = match timeout {
             None => self.ring.submitter().submit_and_wait(1),
+            Some(Duration::ZERO) => {
+                let queued = self.ring.submission().len() as u32;
+                let events = EnterFlags::GETEVENTS.bits();
+                // SAFETY: what `push` was promised of each entry holds; there
+                // is no argument.
+                unsafe {
+                    let ring = self.ring.submitter();
+                    ring.enter::<libc::sigset_t>(queued, 0, events, None)
+                }
+            }
             Some(t) => {
                 let ts = types::Timespec::from(t);
                 let args = types::SubmitArgs::new().timespec(&ts);

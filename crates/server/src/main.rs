@@ -4,7 +4,7 @@
 //! A missing token or an unparsable value fails startup like a bind error
 //! does: the message on stderr and a non-zero exit.
 
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::net::SocketAddr;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
@@ -115,7 +115,8 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("Error: {e}");
+            // Not `eprintln!`, which panics where stderr is gone.
+            let _ = writeln!(std::io::stderr(), "Error: {e}");
             ExitCode::FAILURE
         }
     }

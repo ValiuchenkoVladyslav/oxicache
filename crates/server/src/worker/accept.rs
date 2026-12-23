@@ -96,6 +96,14 @@ impl Worker {
         }
     }
 
+    /// The worker is through with what there was to do when `front`'s
+    /// listener last accepted: wait for the next connection.
+    pub(super) fn resume_listening(&mut self, front: FrontId) {
+        if let Some(li) = self.listener_of(front) {
+            self.poll_listener(li);
+        }
+    }
+
     /// When a listener whose accept failed is next polled again.
     pub(super) fn next_retry(&self) -> Option<Instant> {
         self.listeners
@@ -144,6 +152,12 @@ impl Worker {
     /// slot of the connection limit taken first, and deal them out to the
     /// workers in turn; then poll for more. At the limit the listener waits
     /// for a slot (`Cmd::Admitted`), and peers wait in its backlog.
+    ///
+    /// That poll waits its turn behind the completions the kernel holds for
+    /// this worker, by way of the mailbox. The kernel hands over a few of them
+    /// at a time (20, Linux 6.13), and a listener with peers waiting is
+    /// ready at once: polled right away, it would bring in new connections
+    /// faster than those there are get served, for as long as peers come.
     fn accept(&mut self, li: usize, guard: &Guard) {
         for n in 0..ACCEPT_BATCH {
             let l = self.listeners[li].as_mut().expect("a listener");
@@ -173,7 +187,12 @@ impl Worker {
                 }
             }
         }
-        self.poll_listener(li);
+        let front = self.listeners[li]
+            .as_ref()
+            .expect("a listener")
+            .acceptor
+            .front();
+        self.mailbox.send(Cmd::Resume(front));
     }
 
     /// Serve `new` on the next worker in turn.
