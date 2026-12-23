@@ -333,6 +333,47 @@ fn a_snapshot_over_the_file_size_limit_is_an_error() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A server that may not start its threads (`--pids-limit`, `TasksMax=`, too few
+/// for its CPUs) does not start, and leaves the snapshot. One that may start no
+/// more by the time it stops has no need to.
+#[test]
+fn a_limit_on_threads_costs_no_snapshot() {
+    let dir = scratch(env!("CARGO_TARGET_TMPDIR"), "threads");
+    let file = dir.join("snapshot");
+    let env = [
+        ("OXICACHE_TCP_ADDR", "127.0.0.1:0"),
+        ("OXICACHE_HTTP_ADDR", "127.0.0.1:0"),
+        ("OXICACHE_TOKEN", "t"),
+        ("OXICACHE_CAPACITY", "1M"),
+        ("OXICACHE_SNAPSHOT", file.to_str().unwrap()),
+    ];
+    let mut r = start_cmd(cmd(&[], &env));
+    r.http_addr();
+    let none = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // Root is exempt from this one.
+    // SAFETY: a live rlimit, and no room for the old one.
+    let set = unsafe {
+        let pid = r.child.id() as libc::pid_t;
+        libc::prlimit(pid, libc::RLIMIT_NPROC, &none, std::ptr::null_mut())
+    };
+    assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+    let (ok, log) = r.signal("TERM");
+    assert!(ok && file.exists(), "{log}");
+
+    let mut c = cmd(&[], &env);
+    let calls = [libc::SYS_clone, libc::SYS_clone3];
+    refuse(&mut c, &calls, libc::EAGAIN);
+    let out = c.output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("starting a thread"), "{err}");
+    assert!(file.exists(), "the snapshot is lost");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// `--unix-socket` is one more way to the same cache, open before the
 /// server says it listens, and gone with it.
 #[test]
@@ -835,6 +876,76 @@ fn tls_cert_enables_tls_on_both_listeners() {
     assert!(log.contains("server.pem"), "{log}");
 }
 
+/// Have `calls` fail with `errno` in `c`, which ends after ten seconds: a
+/// server that starts all the same.
+fn refuse(c: &mut Command, calls: &[libc::c_long], errno: libc::c_int) {
+    let errno = libc::SECCOMP_RET_ERRNO | errno as u32;
+    let jump = (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16;
+    let ret = (libc::BPF_RET | libc::BPF_K) as u16;
+    // SAFETY: plain values. The first word a filter is given is the number of
+    // the call.
+    let mut filter = unsafe {
+        let mut f = vec![libc::BPF_STMT(
+            (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16,
+            0,
+        )];
+        for &call in calls {
+            f.push(libc::BPF_JUMP(jump, call as u32, 0, 1));
+            f.push(libc::BPF_STMT(ret, errno));
+        }
+        f.push(libc::BPF_STMT(ret, libc::SECCOMP_RET_ALLOW));
+        f
+    };
+    // SAFETY: the calls are async-signal-safe; the filter is the closure's own.
+    unsafe {
+        c.pre_exec(move || {
+            libc::alarm(10);
+            let prog = libc::sock_fprog {
+                len: filter.len() as u16,
+                filter: filter.as_mut_ptr(),
+            };
+            let mode = libc::SECCOMP_MODE_FILTER;
+            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                || libc::prctl(libc::PR_SET_SECCOMP, mode, &prog) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Rings that go over the limit on locked memory, which newer kernels count
+/// them towards, are not reported as a machine without memory.
+#[test]
+fn a_limit_on_locked_memory_is_named() {
+    let args = ["--token", "t", "--tcp-addr", "127.0.0.1:0"];
+    let mut c = cmd(&args, &[("OXICACHE_CAPACITY", "1M")]);
+    let none = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: the calls are async-signal-safe, and `none` the closure's own.
+    unsafe {
+        c.pre_exec(move || {
+            // Ends the server on a kernel that does not count them.
+            libc::alarm(3);
+            // Which root would be exempt by; nobody else has it to lose.
+            const CAP_IPC_LOCK: libc::c_ulong = 14;
+            libc::prctl(libc::PR_CAPBSET_DROP, CAP_IPC_LOCK, 0, 0, 0);
+            match libc::setrlimit(libc::RLIMIT_MEMLOCK, &none) {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            }
+        });
+    }
+    let out = c.output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    if let Some(code) = out.status.code() {
+        assert!(code == 1 && err.contains("limit on locked memory"), "{err}");
+    }
+}
+
 /// Without io_uring the server says so and does not start; it leaves the
 /// snapshot where it was. A seccomp profile may also block one of the calls
 /// only.
@@ -855,44 +966,7 @@ fn blocked_io_uring_fails_the_start() {
         libc::SYS_io_uring_enter,
     ] {
         let mut c = cmd(&[], &env);
-        let eperm = libc::SECCOMP_RET_ERRNO | libc::EPERM as u32;
-        // SAFETY: plain values. The first word a filter is given is the
-        // number of the call.
-        let mut filter = unsafe {
-            [
-                libc::BPF_STMT((libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16, 0),
-                libc::BPF_JUMP(
-                    (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16,
-                    call as u32,
-                    0,
-                    1,
-                ),
-                libc::BPF_STMT((libc::BPF_RET | libc::BPF_K) as u16, eperm),
-                libc::BPF_STMT(
-                    (libc::BPF_RET | libc::BPF_K) as u16,
-                    libc::SECCOMP_RET_ALLOW,
-                ),
-            ]
-        };
-        // SAFETY: both calls are async-signal-safe; the filter is the
-        // closure's own.
-        unsafe {
-            c.pre_exec(move || {
-                // Ends a server that starts all the same.
-                libc::alarm(10);
-                let prog = libc::sock_fprog {
-                    len: filter.len() as u16,
-                    filter: filter.as_mut_ptr(),
-                };
-                let mode = libc::SECCOMP_MODE_FILTER;
-                if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
-                    || libc::prctl(libc::PR_SET_SECCOMP, mode, &prog) != 0
-                {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        refuse(&mut c, &[call], libc::EPERM);
         let out = c.output().unwrap();
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(1), "{err}");

@@ -59,10 +59,11 @@
 //! ));
 //! // Reclaims expired entries, and keeps the entries' memory within the
 //! // capacity; without it the capacity bounds the entries alone.
-//! oxicache_core::spawn_crawler(&cache);
+//! oxicache_core::spawn_crawler(&cache)?;
 //!
 //! cache.set(b"key", b"value").unwrap();
 //! assert_eq!(cache.get(b"key").unwrap().value(), b"value");
+//! # Ok::<(), std::io::Error>(())
 //! ```
 
 mod clock;
@@ -270,6 +271,19 @@ pub struct Cache {
     /// Added to the clock, so tests can move time forward.
     #[cfg(any(test, feature = "test-util"))]
     skew: std::sync::atomic::AtomicU64,
+    /// Dropped last, once the entries are.
+    _emptied: Emptied,
+}
+
+/// Gives the slab's pages back when a cache is dropped: its crawler, which
+/// would, stops with it, and a cache made later would be charged for them.
+struct Emptied;
+
+impl Drop for Emptied {
+    fn drop(&mut self) {
+        slab::flush_thread_cache();
+        slab::maintain(false);
+    }
 }
 
 /// A point-in-time sum of the per-shard counters, plus the configured budget.
@@ -317,6 +331,7 @@ impl Cache {
             ),
             #[cfg(any(test, feature = "test-util"))]
             skew: Default::default(),
+            _emptied: Emptied,
         }
     }
 
@@ -1432,7 +1447,7 @@ impl Crawler {
 /// quarter of a second ([`Cache::rebalance`]), moves entries out of the
 /// slab spans that are being emptied ([`Cache::relocate`]), and finishes
 /// index resizes that writes have stopped moving ([`Cache::migrate`]).
-pub fn spawn_crawler(cache: &Arc<Cache>) -> std::thread::JoinHandle<()> {
+pub fn spawn_crawler(cache: &Arc<Cache>) -> std::io::Result<std::thread::JoinHandle<()>> {
     let weak = Arc::downgrade(cache);
     let mut crawler = cache.crawler();
     std::thread::Builder::new()
@@ -1466,7 +1481,6 @@ pub fn spawn_crawler(cache: &Arc<Cache>) -> std::thread::JoinHandle<()> {
                 std::thread::sleep(if busy { CRAWL_PAUSE } else { CRAWL_IDLE });
             }
         })
-        .expect("spawn the crawler thread")
 }
 
 /// Warm a run of at most [`WRITE_RUN`] writes, given each one's shard and
@@ -1558,6 +1572,7 @@ fn collect(guard: &epoch::Guard, retired: Retired) {
     if small >= FLUSH_SMALL || n >= FLUSH_ENTRIES || b >= FLUSH_BYTES {
         RETIRED.with(|r| r.set((0, 0, 0)));
         guard.flush();
+        slab::yield_thread_cache();
     }
 }
 
@@ -1800,6 +1815,105 @@ mod tests {
             for e in &held {
                 assert_eq!(e.value(), &value[..], "held entries stay readable");
             }
+        });
+    }
+
+    /// A dropped cache's memory goes back to the kernel, whatever the size
+    /// of its values.
+    #[test]
+    #[cfg_attr(miri, ignore = "slow: hundreds of thousands of entries")]
+    fn a_dropped_cache_leaves_no_memory_resident() {
+        alone("a_dropped_cache_leaves_no_memory_resident", || {
+            for len in [100usize, 3000] {
+                let c = Cache::for_tests(32 << 20, 4);
+                for i in 0..(16 << 20) / len {
+                    c.set(&i.to_be_bytes(), &vec![1u8; len]).unwrap();
+                }
+                assert!(slab::usage().mapped > 14 << 20);
+                drop(c);
+                let left = slab::usage().mapped;
+                assert!(left <= 4 << 20, "{left} bytes of {len} B values");
+            }
+        });
+    }
+
+    /// The slab does not keep the pool to itself while it gives back what a mass
+    /// delete left: a write that needs a chunk of it gets in between.
+    #[test]
+    #[cfg_attr(miri, ignore = "slow: hundreds of thousands of chunks")]
+    fn writes_get_in_while_emptied_spans_are_given_back() {
+        alone("writes_get_in_while_emptied_spans_are_given_back", || {
+            // It may all be done before this thread gets to look.
+            let got_in = (0..200).any(|_| {
+                let held: Vec<_> = (0..200_000).map(|_| slab::alloc(112).unwrap()).collect();
+                for (p, class) in held {
+                    slab::free(p, class);
+                }
+                slab::flush_thread_cache();
+                let full = slab::carved_with_the_pool();
+                std::thread::scope(|s| {
+                    let given_back = s.spawn(|| slab::maintain(false));
+                    let mut between = false;
+                    while !given_back.is_finished() {
+                        let carved = slab::carved_with_the_pool();
+                        between |= carved < full && carved > full / 8;
+                    }
+                    between
+                })
+            });
+            assert!(got_in);
+        });
+    }
+
+    /// Writers of values of every size keep the capacity in entries: the free
+    /// chunks each has cached, of sizes it seldom writes, do not stay in the
+    /// spans being emptied.
+    #[test]
+    #[cfg_attr(miri, ignore = "slow: gigabytes written")]
+    fn busy_writers_do_not_keep_spans_from_emptying() {
+        alone("busy_writers_do_not_keep_spans_from_emptying", || {
+            let c = Cache::for_tests(64 << 20, 4);
+            let value = vec![7u8; 60_000];
+            // Each write in turn on one of two threads, which only write.
+            let mut least = usize::MAX;
+            std::thread::scope(|s| {
+                let writers: Vec<_> = (0..2u64)
+                    .map(|w| {
+                        let (go, turns) = std::sync::mpsc::channel::<()>();
+                        let (done, dones) = std::sync::mpsc::channel();
+                        let (c, value) = (&c, &value);
+                        s.spawn(move || {
+                            let mut x = w;
+                            for () in turns {
+                                for _ in 0..60 {
+                                    x = x.wrapping_mul(6_364_136_223_846_793_005) + 1;
+                                    let len = 100 + (x >> 33) as usize % 59_900;
+                                    c.set(&(x << 1 | w).to_be_bytes(), &value[..len]).unwrap();
+                                }
+                                done.send(()).unwrap();
+                            }
+                        });
+                        (go, dones)
+                    })
+                    .collect();
+                for tick in 0..200 {
+                    for (go, dones) in &writers {
+                        go.send(()).unwrap();
+                        dones.recv().unwrap();
+                    }
+                    c.rebalance();
+                    for _ in 0..4 {
+                        c.relocate();
+                        epoch::pin().flush();
+                        slab::flush_thread_cache();
+                        c.settle();
+                    }
+                    if tick >= 40 {
+                        least = least.min(c.used_bytes() >> 20);
+                    }
+                }
+            });
+            assert!(least > 48, "{least} MiB of 64");
         });
     }
 
@@ -2908,7 +3022,7 @@ mod tests {
     fn spawned_crawler_reclaims_in_the_background() {
         alone("spawned_crawler_reclaims_in_the_background", || {
             let c = Arc::new(Cache::for_tests(64 << 20, 4));
-            let t = spawn_crawler(&c);
+            let t = spawn_crawler(&c).unwrap();
             for i in 0..100_000u32 {
                 c.set_ex(&i.to_le_bytes(), b"v", 50).unwrap();
             }

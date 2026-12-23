@@ -88,7 +88,9 @@ docker run --rm --network host --security-opt seccomp=unconfined \
 Set the name, since a container's hostname can change when it is recreated, and its keys would move.
 
 Docker's default seccomp profile blocks io_uring, hence `seccomp=unconfined`; a profile that allows
-the `io_uring_*` calls works too. Outside a container, set
+the `io_uring_*` calls works too. Newer kernels count io_uring's memory, about 40 KiB for each CPU of
+each server, towards what their user may lock unless that is root: where that comes to more than the
+usual 8 MiB, raise the limit (`--ulimit memlock=-1`, `LimitMEMLOCK=`). Outside a container, set
 `GLIBC_TUNABLES=glibc.malloc.tcache_count=1024`, as the image does, for less CPU under heavy
 eviction.
 
