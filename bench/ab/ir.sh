@@ -5,17 +5,19 @@
 #   bench/ab/ir.sh <dir A> <dir B> scenario...
 #
 # callgrind counts the measured loop only; a run is deterministic up to the
-# hash seed. ${LANES:-3} runs at once. valgrind has no AVX-512: a path taken
-# only on a CPU with it is not counted, and a build that requires it dies.
+# hash seed. BENCH=framesbench runs bench/frames (the server's side of it)
+# instead. ${LANES:-3} runs at once. valgrind has no AVX-512: a path taken only
+# on a CPU with it is not counted, and a build that requires it dies.
 set -euo pipefail
-A=$(realpath "${1:?dir A}")/target/release/enginebench
-B=$(realpath "${2:?dir B}")/target/release/enginebench
+export BENCH=${BENCH:-enginebench}
+A=$(realpath "${1:?dir A}")/target/release/$BENCH
+B=$(realpath "${2:?dir B}")/target/release/$BENCH
 shift 2
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 run() {
   valgrind --tool=callgrind --callgrind-out-file="$tmp/$2.$3" \
-    --toggle-collect='enginebench::run_*' "$1" "$3" 2>/dev/null >"$tmp/$2.$3.txt"
+    --toggle-collect="$BENCH::run_*" "$1" "$3" 2>/dev/null >"$tmp/$2.$3.txt"
   awk -v ops="$(sed -E 's/.*ops=([0-9]+).*/\1/' "$tmp/$2.$3.txt")" \
     '/^summary:/ { printf "%.1f\n", $2 / ops }' "$tmp/$2.$3" >"$tmp/$2.$3.ir"
 }

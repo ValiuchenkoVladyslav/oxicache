@@ -13,7 +13,8 @@ luck that a pair cannot cancel. Both run on CPU ${CPU:-2}.
 One line per scenario: the median ns/op of A and B, the median of the pairs'
 B/A - 1, its 95 % interval (bootstrap over restarts, then pairs), and the
 median of each restart. An interval across 0 means no difference was shown.
-A build against itself says what the machine can resolve.
+A build against itself says what the machine can resolve. BENCH=framesbench
+runs bench/frames instead (the server from input to answers).
 """
 import argparse, os, random, statistics as st, subprocess
 
@@ -30,7 +31,7 @@ cpu = os.environ.get("CPU", "2")
 
 class Build:
     def __init__(self, d, scenario):
-        exe = os.path.join(d, "target/release/enginebench")
+        exe = os.path.join(d, "target/release", os.environ.get("BENCH", "enginebench"))
         self.p = subprocess.Popen(
             ["taskset", "-c", cpu, exe, scenario, "serve"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)

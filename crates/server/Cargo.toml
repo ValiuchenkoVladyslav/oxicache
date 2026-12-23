@@ -34,5 +34,9 @@ oxicache-core = { workspace = true, features = ["test-util"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time"] }
 tokio-rustls.workspace = true
 
+[features]
+# `Fed`, a worker's loop without its ring, for `bench/frames`.
+bench = []
+
 [lints]
 workspace = true

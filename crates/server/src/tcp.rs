@@ -107,6 +107,11 @@ impl Options {
     /// it another. Starts the worker threads, one per CPU; if their rings
     /// cannot be set up (no io_uring), binding reports it.
     pub fn new(token: impl Into<Vec<u8>>) -> Self {
+        Self::on(Workers::new(), token)
+    }
+
+    /// [`new`](Self::new), served by `workers`.
+    fn on(workers: Workers, token: impl Into<Vec<u8>>) -> Self {
         let instance = instance();
         Self {
             token: token.into().into_boxed_slice(),
@@ -121,7 +126,7 @@ impl Options {
             tls: None,
             metrics: Arc::new(Metrics::new()),
             auth_timeout: AUTH_TIMEOUT,
-            workers: Workers::new(),
+            workers,
         }
     }
 
@@ -941,6 +946,29 @@ impl Session for FramedConn {
             d
         }
     }
+}
+
+/// `n` connections that no socket feeds, for [`Fed`](crate::Fed).
+#[cfg(feature = "bench")]
+pub(crate) fn sessions(
+    cache: Arc<Cache>,
+    token: &[u8],
+    n: usize,
+    http: bool,
+) -> Vec<Box<dyn Session>> {
+    let shared = Shared::new(cache, Options::on(Workers::none(), token)).expect("a token");
+    let start = if http {
+        crate::http::session
+    } else {
+        FramedConn::start
+    };
+    let slot = || {
+        let permit = shared.limit.acquire(|| unreachable!("a free slot"));
+        permit.expect("a free slot").into_slot(shared.clone())
+    };
+    (0..n)
+        .map(|_| start(slot(), Instant::now() + AUTH_TIMEOUT))
+        .collect()
 }
 
 /// Frames [`prefetch_ahead`] looks at in one pass: a client's pipeline

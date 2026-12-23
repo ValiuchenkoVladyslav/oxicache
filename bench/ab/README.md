@@ -12,6 +12,7 @@ bench/ab/traces.sh /tmp/ab/a /tmp/ab/b meta bench/hitratio/traces/meta-mc-1.1000
 bench/ab/server.sh /tmp/ab/a /tmp/ab/b    # server CPU per request, oxicache only
 bench/ab/ir.sh /tmp/ab/a /tmp/ab/b bigwarm bigevict       # instructions per op alone
 bench/ab/pairs.py /tmp/ab/a /tmp/ab/b bigwarm bigevict    # ns per op, in interleaved slices
+BENCH=framesbench bench/ab/ir.sh /tmp/ab/a /tmp/ab/b hot-get16 hot-http1   # and bench/frames: the server without its sockets
 (cd bench/compare/load && cargo build --release --locked)
 bench/ab/serve.py /tmp/ab/a /tmp/ab/b get-64x16           # the server, in interleaved slices
 ```
@@ -22,6 +23,7 @@ bench/ab/serve.py /tmp/ab/a /tmp/ab/b get-64x16           # the server, in inter
 | `engine.sh` | `bench/engine`'s six write-path scenarios: instructions per op from callgrind, then min / median ns per op of 21 pinned runs, builds alternating | ~10 min |
 | `ir.sh` | instructions per op of the scenarios named, runs in parallel | seconds |
 | `pairs.py` | wall time of `bench/engine`'s scenarios: both builds warmed up at once and timed in turn, a few milliseconds each. The median of the pairs' ratios and its 95 % interval | ~10 s per scenario |
+| `BENCH=framesbench` | the two above on `bench/frames`: a worker's loop fed requests by function call, from a received buffer to the answers, for GETs, SETs, batches and HTTP, pipelined and not. `framesbench <scenario> check` prints a checksum of every byte answered, which two builds must agree on | as above |
 | `serve.py` | both servers up at once, `bench/compare/load` driving them in turn for 0.2 s each: server CPU per request, requests per second and p99, as ratios within pairs with their intervals, and peak RSS | ~1 min per workload |
 | `matrix.sh` | the synthetic hit-ratio matrix of rounds 23-25: 12 traces, 9 sizes, 1/4/16 shards, 4M requests a cell, A then B on one CPU per cell, 3 lanes. Miss ratio and replay time | ~15 min on 4 CPUs |
 | `traces.sh` | a production trace in process, A, B and the byte LRU (TTLs ignored) | ~1 min per size for 10M rows |

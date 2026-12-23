@@ -1,0 +1,22 @@
+[package]
+name = "framesbench"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Standalone: not a member of the oxicache workspace.
+[workspace]
+
+[dependencies]
+# `hash-seed`: the same requests find the same buckets and evict the same
+# entries in every run, so two builds must give the same answers.
+oxicache-core = { path = "../../crates/core", features = ["hash-seed"] }
+oxicache-server = { path = "../../crates/server", features = ["bench"] }
+oxicache-wire = { path = "../../crates/wire" }
+bytes = "1"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = 1

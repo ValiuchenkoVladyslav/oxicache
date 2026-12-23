@@ -70,6 +70,8 @@ use crate::tcp::{Acceptor, Permit};
 use crate::uring::{BufRing, QUIET, Ring, quiet};
 
 mod accept;
+#[cfg(feature = "bench")]
+pub mod fed;
 mod session;
 mod tls;
 
@@ -330,6 +332,20 @@ impl Workers {
             .find_map(Result::err)
             .map(|e| (e.kind(), format!("setting up io_uring: {e}")));
         Self(Arc::new(Pool { peers, error }))
+    }
+
+    /// No threads, for connections that no socket feeds.
+    #[cfg(feature = "bench")]
+    pub fn none() -> Self {
+        Self(Arc::new(Pool {
+            peers: Arc::new(Peers {
+                mailboxes: Box::default(),
+                next: AtomicUsize::new(0),
+                #[cfg(test)]
+                probe: Arc::default(),
+            }),
+            error: None,
+        }))
     }
 
     /// How these workers have served, for the tests.
