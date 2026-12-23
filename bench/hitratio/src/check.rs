@@ -10,10 +10,6 @@
 //! whoever makes the change to judge and to write down (`update`), not for
 //! the check to let pass: an allowance wide enough for it was also wide
 //! enough for the admission policy to be undone unseen.
-//!
-//! Only what the background maintenance does depends on the machine, as it
-//! goes by the process's peak memory. Rows that have it may be off by a
-//! little ([`Row::slack`]).
 
 use std::fmt::Write as _;
 use std::process::Command;
@@ -33,22 +29,15 @@ struct Row {
     workload: String,
     /// Hit ratio in percent.
     expected: f64,
-    /// By how many points it may be off: 0 without maintenance.
-    slack: f64,
 }
 
 impl Row {
     fn parse(line: &str) -> Option<Self> {
         let mut f = line.split_whitespace();
-        let (size, workload) = (f.next()?, f.next()?);
         let row = Self {
-            size: size.into(),
-            workload: workload.into(),
+            size: f.next()?.into(),
+            workload: f.next()?.into(),
             expected: f.next()?.parse().ok()?,
-            slack: match workload.contains('@') {
-                true => f.next()?.parse().ok()?,
-                false => 0.0,
-            },
         };
         f.next().is_none().then_some(row)
     }
@@ -56,11 +45,7 @@ impl Row {
     /// The line of `expected.txt` for this row with a hit ratio of `got`.
     fn line(&self, got: f64) -> String {
         let (size, workload) = (&self.size, &self.workload);
-        let mut line = format!("{size:<10}  {workload:<10}  {got:.3}");
-        if self.slack > 0.0 {
-            write!(line, "  {:.2}", self.slack).unwrap();
-        }
-        line
+        format!("{size:<10}  {workload:<10}  {got:.3}")
     }
 
     /// The hit ratio with one hash seed, in percent. In a process of its
@@ -130,23 +115,23 @@ pub fn check(update: bool) -> bool {
     assert!(!rows.is_empty(), "{FILE}: nothing to check");
     let got = measure(&rows);
 
-    println!("hit ratio, %          workload  expected     got   change  allowed");
+    println!("hit ratio, %          workload  expected     got   change");
     let (mut low, mut high) = (0, 0);
     for (r, got) in rows.iter().zip(&got) {
         // To the three places the file has; `+ 0.0` turns -0 into 0.
         let change = ((got - r.expected) * 1e3).round() / 1e3 + 0.0;
-        let note = if change < -r.slack {
+        let note = if change < 0.0 {
             low += 1;
             "  LOWER"
-        } else if change > r.slack {
+        } else if change > 0.0 {
             high += 1;
             "  HIGHER"
         } else {
             ""
         };
         println!(
-            "{:<18}  {:>10}  {:>8.3}  {got:>6.3}  {change:>+7.3}  {:>7.2}{note}",
-            r.size, r.workload, r.expected, r.slack
+            "{:<18}  {:>10}  {:>8.3}  {got:>6.3}  {change:>+7.3}{note}",
+            r.size, r.workload, r.expected
         );
     }
     if update {
@@ -183,19 +168,10 @@ mod tests {
     fn rows_are_read_whole_or_not_at_all() {
         let r = Row::parse("28000000/1  zipf  80.450").unwrap();
         assert_eq!((&*r.size, &*r.workload), ("28000000/1", "zipf"));
-        assert_eq!((r.expected, r.slack), (80.45, 0.0));
-        let r = Row::parse("33554432/4  scan@10000  48.876  0.10").unwrap();
-        assert_eq!((r.expected, r.slack), (48.876, 0.1));
-        assert_eq!(r.line(48.8), "33554432/4  scan@10000  48.800  0.10");
-        // An allowance where nothing depends on the machine, or none where
-        // something does.
-        for bad in [
-            "a zipf 80.4 0.1",
-            "a scan@1 80.4",
-            "a b",
-            "a b c",
-            "a b@1 1 2 3",
-        ] {
+        assert_eq!(r.expected, 80.45);
+        let r = Row::parse(&r.line(80.5)).unwrap();
+        assert_eq!((&*r.workload, r.expected), ("zipf", 80.5));
+        for bad in ["28000000/1 zipf", "a b 1 2", "a b c"] {
             assert!(Row::parse(bad).is_none(), "{bad}");
         }
     }

@@ -6,11 +6,9 @@
 #
 # A workload with a number after an @ runs with the server's background
 # maintenance that many requests apart: what memory the slab holds idle is
-# then taken from the entries, as in a server. That goes by the process's peak
-# memory, which is not the same on every machine: these rows may be off by the
-# last column.
+# then taken from the entries, as in a server.
 #
-# bytes/shards  workload  hit ratio  allowed
+# bytes/shards  workload  hit ratio
 28000000/1  zipf        80.448
 28000000/1  onehit      40.550
 28000000/1  scan        45.016
@@ -37,7 +35,7 @@
 33554432/4  thrice      56.764
 33554432/4  turn        43.886
 33554432/4  busy        67.931
-33554432/4  scan@10000  48.876  0.10
-33554432/4  scan@50000  48.877  0.10
-33554432/4  zipf@50000  81.701  0.10
-33554432/4  turn@50000  43.830  0.10
+33554432/4  scan@10000  48.876
+33554432/4  scan@50000  48.877
+33554432/4  zipf@50000  81.701
+33554432/4  turn@50000  43.830

@@ -349,6 +349,9 @@ pub struct Cache {
     /// Added to the clock, so tests can move time forward.
     #[cfg(any(test, feature = "test-util"))]
     skew: std::sync::atomic::AtomicU64,
+    /// Made by [`with_hash_seed`](Self::with_hash_seed).
+    #[cfg(any(test, feature = "hash-seed"))]
+    repeats: bool,
 }
 
 /// A point-in-time sum of the per-shard counters, plus the configured budget.
@@ -397,6 +400,8 @@ impl Cache {
             ),
             #[cfg(any(test, feature = "test-util"))]
             skew: Default::default(),
+            #[cfg(any(test, feature = "hash-seed"))]
+            repeats: false,
         }
     }
 
@@ -410,7 +415,9 @@ impl Cache {
     }
 
     /// A cache whose key hashes follow from `seed`: given the same calls on
-    /// one thread, it evicts the same entries every time.
+    /// one thread, it evicts the same entries every time, on any machine. For
+    /// that [`rebalance`](Self::rebalance) leaves out the process's peak
+    /// memory, which is the kernel's to say.
     #[cfg(any(test, feature = "hash-seed"))]
     pub fn with_hash_seed(capacity: NonZeroUsize, shards: NonZeroUsize, seed: u64) -> Self {
         let mut state = seed;
@@ -422,7 +429,18 @@ impl Cache {
         let secrets = Box::leak(Box::new(std::array::from_fn(|_| next())));
         let mut cache = Self::new(capacity, shards);
         cache.hasher = KeyHash::custom(next(), secrets);
+        cache.repeats = true;
         cache
+    }
+
+    /// The process's [peak](heap::peak) since the last call, if it is to
+    /// count.
+    fn peak(&self) -> Option<usize> {
+        #[cfg(any(test, feature = "hash-seed"))]
+        if self.repeats {
+            return None;
+        }
+        heap::peak()
     }
 
     /// The clock reading deadlines are compared with.
@@ -1378,7 +1396,7 @@ impl Cache {
         // What the peak is over is kept back a quarter at a time: memory
         // the entries give up takes a few calls to leave the process, and
         // the whole excess each time would be kept back several times over.
-        if let Some(peak) = heap::peak() {
+        if let Some(peak) = self.peak() {
             let base = *self
                 .outside
                 .get_or_init(|| peak.saturating_sub(ours + self.loaded));

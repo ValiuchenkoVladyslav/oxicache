@@ -80,8 +80,8 @@ The engine's key hashes are seeded at random in production. Here they follow fro
 (1 unless set), so a `lib` run repeats exactly, to the hit, and any other number fails, a higher one
 too. A change of the hash or of the order of the slots moves most rows by up to 0.1 points, as another
 seed does, for no better or worse: `check update` writes that down, and the change shows in the diff.
-Only the rows with maintenance may be off, by 0.10 points: it goes by the process's peak memory, and
-GitHub's machines have given up to 0.04 less than the one the numbers are from.
+The maintenance leaves out the process's peak memory for a cache with a hash seed: that is the kernel's
+to say, and moved two rows by up to 0.11 points from one run to the next on GitHub's machines.
 
 A change that raises hit ratios should be committed with the updated file, so that they stay
 there; one that lowers them on purpose too, with the reason in its commit message. The check
