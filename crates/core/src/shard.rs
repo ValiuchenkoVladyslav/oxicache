@@ -53,7 +53,7 @@ use std::collections::VecDeque;
 use std::mem::MaybeUninit;
 use std::ptr::NonNull;
 use std::sync::atomic::{
-    AtomicBool, AtomicI64, AtomicU8, AtomicU16, AtomicU32, AtomicU64,
+    AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
 };
 
@@ -299,6 +299,46 @@ fn charge(size: usize, class: u16) -> usize {
 fn cost_of(klen: usize, vlen: usize) -> usize {
     let size = HEADER.saturating_add(klen).saturating_add(vlen);
     charge(size, slab::class_of(size).map_or(LARGE_CLASS, |c| c as u16))
+}
+
+/// Longest value of an entry with a [cell](Entry::cell): the widest word,
+/// and up to 7 bytes to align it.
+const MAX_CELL: usize = 15;
+
+/// The word a counter or a rate limit's bucket keeps its number in. Those
+/// narrower than 64 bits hold no number below 0.
+#[derive(Clone, Copy)]
+enum Cell<'a> {
+    U8(&'a AtomicU8),
+    U16(&'a AtomicU16),
+    U32(&'a AtomicU32),
+    U64(&'a AtomicU64),
+}
+
+impl Cell<'_> {
+    #[inline(always)]
+    fn load(self) -> i64 {
+        match self {
+            Self::U8(a) => a.load(Acquire).into(),
+            Self::U16(a) => a.load(Acquire).into(),
+            Self::U32(a) => a.load(Acquire).into(),
+            Self::U64(a) => a.load(Acquire) as i64,
+        }
+    }
+
+    /// `false`, with nothing changed, if `n` does not fit.
+    #[inline(always)]
+    fn store(self, n: i64) -> bool {
+        match self {
+            Self::U8(a) => u8::try_from(n).map(|n| a.store(n, Release)).is_ok(),
+            Self::U16(a) => u16::try_from(n).map(|n| a.store(n, Release)).is_ok(),
+            Self::U32(a) => u32::try_from(n).map(|n| a.store(n, Release)).is_ok(),
+            Self::U64(a) => {
+                a.store(n as u64, Release);
+                true
+            }
+        }
+    }
 }
 
 /// A cached item: refcount, metadata, key and value live in one allocation
@@ -589,70 +629,110 @@ impl Entry {
 
     /// An entry whose value is the integer `n`, in a [cell](Self::cell).
     pub(super) fn counter(key: &[u8], n: i64, hash: u64, deadline: u64, early: u8) -> Self {
-        Self::with_cell(key, n, hash, deadline, early, COUNTER)
+        Self::with_cell(key, (n, incr::encode(n)), hash, deadline, early, COUNTER)
     }
 
     /// An entry whose value is that of the rate limit bucket whose deadline
     /// is `above` microseconds late, in a [cell](Self::cell).
     pub(super) fn bucket(key: &[u8], above: u16, hash: u64, deadline: u64) -> Self {
-        Self::with_cell(key, i64::from(above), hash, deadline, 0, BUCKET)
+        let number = (i64::from(above), gcra::encode(above));
+        Self::with_cell(key, number, hash, deadline, 0, BUCKET)
     }
 
-    /// An entry of `kind` whose value is a number, kept as itself in an
-    /// aligned word after the key, so that the shard's writer can change it
-    /// where it is ([`set_cell`](Self::set_cell)) and a reader sees the old
-    /// number or the new. [`value`](Self::value) is its MessagePack, made on
-    /// reading.
-    fn with_cell(key: &[u8], n: i64, hash: u64, deadline: u64, early: u8, kind: u8) -> Self {
-        let pad = (HEADER + key.len()).next_multiple_of(8) - HEADER - key.len();
-        let mut bytes = [0; 7 + 8];
-        bytes[pad..pad + 8].copy_from_slice(&n.to_ne_bytes());
-        let e = Self::with_early(key, &bytes[..pad + 8], hash, deadline, early);
+    /// An entry of `kind` whose value is the number `n`, `plain` in
+    /// MessagePack. The number is kept in an aligned word after the key, so
+    /// that the shard's writer can change it where it is
+    /// ([`set_cell`](Self::set_cell)) and a reader sees the old number or the
+    /// new; [`value`](Self::value) makes the MessagePack on reading.
+    ///
+    /// The word is in the smallest chunk that has room for one of `n`, and
+    /// is the widest that fits there. That can be a smaller chunk than
+    /// `plain` would take. If it is a larger one, which only happens to
+    /// numbers below 0, this is an ordinary entry of `plain` instead.
+    fn with_cell(
+        key: &[u8],
+        (n, plain): (i64, incr::Encoded),
+        hash: u64,
+        deadline: u64,
+        early: u8,
+        kind: u8,
+    ) -> Self {
+        let at = HEADER + key.len();
+        let end = |w: usize| at.next_multiple_of(w) + w;
+        let narrowest = match n {
+            0..=0xff => 1,
+            0x100..=0xffff => 2,
+            0x1_0000..=0xffff_ffff => 4,
+            _ => 8,
+        };
+        let class = slab::class_of(end(narrowest));
+        let len = class
+            .filter(|&c| slab::class_of(at + plain.len()).is_some_and(|p| c <= p))
+            .and_then(|c| {
+                let mut widest = [8, 4, 2, 1].map(end).into_iter();
+                widest.find(|&end| end <= slab::class_size(c))
+            })
+            .map(|end| end - at);
+        let Some(len) = len else {
+            return Self::with_early(key, &plain, hash, deadline, early);
+        };
+        let e = Self::with_early(key, &[0; MAX_CELL][..len], hash, deadline, early);
         // Not published yet: this is the only handle.
         let s = &e.header().state;
         s.store(s.load(Relaxed) | kind, Relaxed);
+        e.cell(kind).expect("just made one").store(n);
+        debug_assert_eq!(Some(e.class() as usize), class);
         e
     }
 
     /// The number of an entry of one of these `kinds`, [`COUNTER`] and
     /// [`BUCKET`]; `None` for any other.
     #[inline(always)]
-    fn cell(&self, kinds: u8) -> Option<&AtomicI64> {
+    fn cell(&self, kinds: u8) -> Option<Cell<'_>> {
         if self.header().state.load(Relaxed) & kinds == 0 {
             return None;
         }
-        // SAFETY: the last 8 bytes of an entry of these kinds are its
-        // number, which `with_cell` put on a multiple of 8 from the chunk's
-        // start, itself on one of 16. They are written as an atomic from
-        // when the entry is published, and read as one but by the holder of
-        // the shard's mutex, which no write can race.
-        Some(unsafe {
-            &*self
-                .data()
-                .add(self.size() - HEADER - 8)
-                .cast::<AtomicI64>()
-        })
+        let (len, size) = (self.value_len(), self.size());
+        // SAFETY: an entry of these kinds ends with its number, a word that
+        // `with_cell` put on a multiple of its width from the chunk's start,
+        // itself on a multiple of 16. What is before it in the value is
+        // shorter than the word, so the value's length tells the width. It
+        // is written as an atomic of that width from when the entry is
+        // published, and read as one but by the holder of the shard's mutex,
+        // which no write can race.
+        unsafe {
+            let end = self.0.as_ptr().cast::<u8>().add(size);
+            Some(match len {
+                8.. => Cell::U64(&*end.sub(8).cast()),
+                4.. => Cell::U32(&*end.sub(4).cast()),
+                2.. => Cell::U16(&*end.sub(2).cast()),
+                _ => Cell::U8(&*end.sub(1).cast()),
+            })
+        }
     }
 
     /// The number a [counter](Self::counter) holds; `None` for any other
     /// entry.
     #[inline(always)]
     pub(super) fn number(&self) -> Option<i64> {
-        self.cell(COUNTER).map(|n| n.load(Acquire))
+        self.cell(COUNTER).map(|n| n.load())
     }
 
     /// The `above` of a [bucket](Self::bucket); `None` for any other entry.
     #[inline]
     pub(super) fn above(&self) -> Option<u16> {
-        self.cell(BUCKET).map(|n| n.load(Acquire) as u16)
+        self.cell(BUCKET).map(|n| n.load() as u16)
     }
 
-    /// Only for the shard's writer: change the number in the cell.
+    /// Only for the shard's writer: change the number in the cell to `n`,
+    /// which is `plain` in MessagePack. `false`, with nothing changed, if the
+    /// cell is too narrow, or if an entry of `plain` would be in a smaller
+    /// chunk than this one: it is to be replaced then.
     #[inline]
-    fn set_cell(&self, n: i64) {
-        self.cell(COUNTER | BUCKET)
-            .expect("an entry with a cell")
-            .store(n, Release);
+    fn set_cell(&self, n: i64, plain: &[u8]) -> bool {
+        let class = slab::class_of(HEADER + self.klen() + plain.len());
+        class.is_some_and(|c| usize::from(self.class()) <= c)
+            && self.cell(COUNTER | BUCKET).is_some_and(|c| c.store(n))
     }
 
     /// An entry whose value, `len` bytes, is not written yet: until it is,
@@ -765,7 +845,7 @@ impl Entry {
     #[inline]
     pub fn value(&self) -> Value<'_> {
         if let Some(n) = self.cell(COUNTER | BUCKET) {
-            let n = n.load(Acquire);
+            let n = n.load();
             return Value::Number(if self.cell(BUCKET).is_some() {
                 gcra::encode(n as u16)
             } else {

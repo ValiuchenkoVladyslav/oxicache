@@ -38,7 +38,7 @@ pub const MAX_FILL_US: u64 = MAX_DEADLINE.div_ceil(2) * 1000;
 /// type (0 is the TypeScript client's `bigint`). Two bytes follow.
 const MARK: [u8; 2] = [0xd5, 1];
 /// Bytes of a bucket's value.
-const VALUE: usize = MARK.len() + 2;
+pub(crate) const VALUE: usize = MARK.len() + 2;
 
 /// A bucket to take a token from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -197,9 +197,8 @@ pub(crate) fn take(
             match e {
                 // Never to a sooner deadline, so the bounds the purge and
                 // the crawler go by hold; one that had none is in none.
-                Some(e) if e.above().is_some() && e.deadline() != 0 => {
+                Some(e) if e.deadline() != 0 && e.set_cell(i64::from(above), &encode(above)) => {
                     debug_assert!(deadline >= e.deadline());
-                    e.set_cell(i64::from(above));
                     e.set_deadline(deadline);
                     q.overwritten(*hash, &e);
                 }

@@ -5127,22 +5127,38 @@ The scenarios' times moved by less than the spread.
 The first INCR of a key makes an entry with the number in an aligned word after the key; later
 ones store to that word under the shard's lock. Readers, which take none, load it and encode it as
 MessagePack, so they see one number or the other. A bucket's deadline and what it was rounded up
-by are changed the same way. Nothing differs on the wire or in a snapshot. Medians of 21, ns:
+by are changed the same way. Nothing differs on the wire or in a snapshot. Medians of 21, ns,
+against main (c24e6e1), the rest of this round included:
 
 | | before | after | |
 |---|---|---|---|
-| INCR, one key | 126 | 41 | −67 % |
-| INCR, 1k keys | 90 | 32 | −64 % |
-| INCR, 1M keys | 580 | 322 | −44 % |
-| TAKE, one key | 220 | 154 | −30 % |
-| TAKE, 1k keys | 251 | 177 | −29 % |
-| TAKE, 1M keys | 684 | 409 | −40 % |
-| TAKE of four buckets | 743 | 401 | −46 % |
-| GET of a counter | 49 | 58 | +18 % |
-| GET of anything else | 55.8 | 55.8 | 7 more instructions, 3 % |
+| INCR, one key | 91 | 35 | −62 % |
+| INCR, 1k keys | 90 | 36 | −60 % |
+| INCR, 1M keys | 542 | 267 | −51 % |
+| TAKE, one key | 162 | 116 | −28 % |
+| TAKE, 1k keys | 168 | 119 | −29 % |
+| TAKE, 1M keys | 670 | 441 | −34 % |
+| TAKE of four buckets | 566 | 311 | −45 % |
+| GET of a counter | 48 | 55 | +14 % |
+| GET of anything else | 57.7 | 55.3 | in the spread |
 
-Memory per counter with keys of 8-71 bytes: 80 → 87 bytes below 128, 82 → 87 at 16 bits, 84 → 87
-at 32, 88 → 87 at 64.
+It costs no memory. The word is 1, 2, 4 or 8 bytes wide: the widest that fits in the smallest chunk
+with room for the number, and never in a larger chunk than the MessagePack would take. The entry is
+replaced, as every one was before, when a number outgrows its word or its MessagePack would take a
+smaller chunk. From 0 up a word always fits; a number below 0 whose chunk has no room for 8 aligned
+bytes is an ordinary value, and as slow as before. Mean chunk with keys of 8-71 bytes, bytes:
+
+| number | before | after |
+|---|---|---|
+| 5, or −5 | 80 | 80 |
+| 200 | 81 | 80 |
+| 20 000 | 82 | 81 |
+| −20 000 | 82 | 82 |
+| 3 billion | 84 | 83 |
+| 2^40 | 88 | 87 |
+| a bucket | 83 | 80.7 |
+
+A word of 8 bytes for every number, tried first, took up to 7 bytes more.
 
 ### Snapshots: compressed, and within the capacity
 

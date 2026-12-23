@@ -8,19 +8,21 @@
 //! what they may be reading. A counter is written over and over, so it is
 //! the exception: the first increment makes an entry that keeps the number
 //! in a word of its own ([`Entry::counter`]), the next ones store to that
-//! word, and a reader makes the MessagePack of what it loads.
+//! word, and a reader makes the MessagePack of what it loads. The entry is
+//! replaced when its number no longer fits the word, or when the MessagePack
+//! would take a smaller chunk, so a counter never costs more memory than the
+//! plain value.
 
 use super::{Entry, Guard, Retired, Shard, TooLarge, deadline};
 
-/// Most bytes an entry with a [cell](Entry::cell) holds for its value: the
-/// number, and up to 7 to align it.
-pub(crate) const MAX_CELL: usize = 15;
+/// Longest MessagePack of a counter: a type, then 64 bits.
+pub(crate) const MAX_VALUE: usize = 9;
 
 /// The MessagePack of what a [cell](Entry::cell) holds: at most a type, then
 /// 64 bits.
 #[derive(Clone, Copy)]
 pub struct Encoded {
-    pub(super) bytes: [u8; 9],
+    pub(super) bytes: [u8; MAX_VALUE],
     pub(super) len: u8,
 }
 
@@ -105,23 +107,22 @@ impl Shard {
         let now = now();
         let live = self.index.get(hash, key, guard);
         let live = live.filter(|e| !e.expired(now));
-        if let Some(e) = &live
-            && let Some(old) = e.number()
-        {
-            let new = apply(old, by).ok_or(IncrError::Overflow)?;
-            e.set_cell(new);
-            q.overwritten(hash, e);
-            return Ok((new, Retired::default()));
-        }
-        let (old, deadline, early) = match live {
-            Some(e) => (
-                decode(&e.value()).ok_or(IncrError::NotAnInteger)?,
-                e.deadline(),
-                e.early_code(),
-            ),
-            None => (0, deadline(ttl_ms, || now), 0),
+        let old = match &live {
+            Some(e) => match e.number() {
+                Some(n) => n,
+                None => decode(&e.value()).ok_or(IncrError::NotAnInteger)?,
+            },
+            None => 0,
         };
         let new = apply(old, by).ok_or(IncrError::Overflow)?;
+        let (deadline, early) = match live {
+            Some(e) if e.set_cell(new, &encode(new)) => {
+                q.overwritten(hash, &e);
+                return Ok((new, Retired::default()));
+            }
+            Some(e) => (e.deadline(), e.early_code()),
+            None => (deadline(ttl_ms, || now), 0),
+        };
         let entry = Entry::counter(key, new, hash, deadline, early);
         let cx = self.cx(deadline != 0, || now, guard);
         self.put(&mut q, entry, &cx);
@@ -265,29 +266,66 @@ mod tests {
         assert_eq!(c.incr(b"k", 1, 0), Ok(2));
     }
 
-    /// From the second increment on a counter's entry stays where it is,
-    /// whatever its key's length and however long its value gets.
+    /// A counter never takes a larger chunk than its plain value would,
+    /// whatever its key's length and the numbers before; and one from 0 up
+    /// is changed where it is unless that takes another chunk.
     #[test]
-    fn a_counter_is_changed_in_place() {
-        let c = Cache::for_tests(1 << 20, 1);
-        for klen in 1..=40 {
+    fn a_counter_takes_no_more_memory_than_a_plain_value() {
+        let (c, plain) = (Cache::for_tests(1 << 20, 1), Cache::for_tests(1 << 20, 1));
+        let steps = [
+            0,
+            1,
+            127,
+            128,
+            255,
+            256,
+            32_767,
+            32_768,
+            65_535,
+            65_536,
+            0x7fff_ffff,
+            0x8000_0000,
+            0xffff_ffff,
+            0x1_0000_0000,
+            i64::MAX,
+            5,
+            40_000,
+            5,
+            -1,
+            -32,
+            -33,
+            200,
+            -200,
+            -40_000,
+            i64::MIN,
+            -5,
+            0,
+        ];
+        let mut in_place = 0;
+        for klen in 1..=80 {
             let key = vec![b'k'; klen];
-            assert_eq!(c.incr(&key, 1, 0), Ok(1));
-            let first = c.get(&key).unwrap();
-            let used = c.used_bytes();
-            for n in [127, 128, -1, 70_000, i64::MAX, i64::MIN, 0] {
-                let old = c.incr(&key, 0, 0).unwrap();
-                // Back to 0 in two steps: `i64::MIN` has no negative.
-                c.incr(&key, -(old / 2), 0).unwrap();
-                assert_eq!(c.incr(&key, -(old - old / 2), 0), Ok(0));
-                assert_eq!(c.incr(&key, n, 0), Ok(n));
-                let now = c.get(&key).unwrap();
-                assert!(Entry::ptr_eq(&first, &now));
-                assert_eq!(now.value(), *encode(n), "{n}");
-                assert_eq!(now.key(), key);
+            let mut n = 0i64;
+            c.incr(&key, 0, 0).unwrap();
+            plain.set(&key, &encode(0)).unwrap();
+            for to in steps {
+                let old = c.get(&key).unwrap();
+                // In halves: from one end to the other is more than `i64`.
+                let half = to / 2 - n / 2;
+                c.incr(&key, half, 0).unwrap();
+                assert_eq!(c.incr(&key, to - (n + half), 0), Ok(to));
+                plain.set(&key, &encode(to)).unwrap();
+                let (now, want) = (c.get(&key).unwrap(), plain.get(&key).unwrap());
+                assert_eq!((now.key(), &*now.value()), (&key[..], &*encode(to)));
+                assert!(now.class() <= want.class(), "{to} after {n}, {klen}");
+                assert!(c.used_bytes() <= plain.used_bytes());
+                if n >= 0 && to >= 0 && old.class() == now.class() {
+                    assert!(Entry::ptr_eq(&old, &now), "{to} after {n}, {klen}");
+                    in_place += 1;
+                }
+                n = to;
             }
-            assert_eq!(c.used_bytes(), used);
         }
+        assert!(in_place > 1_000, "{in_place}");
         // A SET makes an ordinary entry again.
         c.set(b"k", b"\xa15").unwrap();
         assert_eq!(c.incr(b"k", 1, 0), Err(IncrError::NotAnInteger));
