@@ -40,6 +40,11 @@
 //!   keys warmed with `Cache::prefetch`, then stored with `Cache::set_many`.
 //! - `evictpipe`: the same, half of them GETs: SETs next to each other are
 //!   stored together, one between GETs with `Cache::set_ex`.
+//! - `rare10`, `rare100`, `rare1000`: overwrites of 200k hot keys in a full
+//!   256 MiB, but one operation in so many is a SET of a new key, which
+//!   evicts: the time of those SETs alone, each the first eviction for a
+//!   while. `rareget100` and so on: GETs of the hot keys between them. With
+//!   `-all` behind the name, the time of all operations.
 //! - `varied`: 90 % GETs and 10 % SETs of 400k keys of 9 to 72 bytes with
 //!   values of 1 to 1000, warmed as in `bigwarm`: branches on lengths miss.
 //!
@@ -50,8 +55,10 @@
 //! Callgrind counts only the `run_*` functions
 //! (`--toggle-collect=enginebench::run_*`).
 use oxicache_core::{Cache, Warmed, epoch};
+use std::cell::Cell;
 use std::hint::black_box;
 use std::io::{BufRead, Write};
+use std::sync::atomic::{Ordering::SeqCst, fence};
 use std::time::Instant;
 
 const CAP: usize = 8 << 20;
@@ -274,6 +281,58 @@ fn run_pipe(c: &Cache, rng: &mut Rng, ops: u64, sets: u64, val: &[u8], out: &mut
     }
 }
 
+const HOT: u64 = 200_000;
+
+thread_local! {
+    /// What the operations timed one by one took, in ns, and how many they
+    /// were: a slice that has any is reported by them alone.
+    static LONE: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+}
+
+/// The time, with everything before it done and nothing after it begun.
+#[inline(always)]
+fn fenced() -> Instant {
+    fence(SeqCst);
+    let t = Instant::now();
+    fence(SeqCst);
+    t
+}
+
+/// One in `every` operations is a SET of a key not seen before.
+#[derive(Clone, Copy)]
+struct Rare {
+    every: u64,
+    gets: bool,
+    all: bool,
+}
+
+#[inline(never)]
+fn run_rare(c: &Cache, rng: &mut Rng, next: &mut u64, ops: u64, how: Rare, val: &[u8]) {
+    let (mut ns, mut n) = (0, 0);
+    for i in 0..ops {
+        if i % how.every != how.every - 1 {
+            let k = key(rng.next() % HOT);
+            if how.gets {
+                black_box(c.get(&k).map(|e| e.value().len()));
+            } else {
+                let _ = black_box(c.set_ex(&k, val, 0u64));
+            }
+            continue;
+        }
+        *next += 1;
+        let k = key(*next);
+        if how.all {
+            let _ = black_box(c.set_ex(&k, val, 0u64));
+        } else {
+            let t = fenced();
+            let _ = black_box(c.set_ex(&k, val, 0u64));
+            ns += fenced().duration_since(t).as_nanos() as u64;
+            n += 1;
+        }
+    }
+    LONE.set((ns, n));
+}
+
 const VARIED: u64 = 400_000;
 
 /// Key `i` of `varied`, 9 to 72 bytes: the number, and a prefix as an
@@ -475,6 +534,31 @@ fn scenario(name: &str) -> (Cache, u64, Slice) {
                 Box::new(move |c, n| run_pipe(c, &mut rng, n, sets, &val, &mut out)),
             )
         }
+        _ if name.starts_with("rare") => {
+            let (rest, all) = match name.strip_suffix("-all") {
+                Some(n) => (n, true),
+                None => (name, false),
+            };
+            let gets = rest.starts_with("rareget");
+            let every = rest.trim_start_matches(|c: char| !c.is_ascii_digit());
+            let every = every.parse().expect("one operation in how many");
+            let c = Cache::for_tests(256 << 20, 1);
+            let mut next = 1 << 40;
+            let warm = |every, gets| Rare {
+                every,
+                gets,
+                all: true,
+            };
+            fill(&c, HOT, 0);
+            run_rare(&c, &mut rng, &mut next, 4_000_000, warm(2, true), &val);
+            run_rare(&c, &mut rng, &mut next, 1_000_000, warm(every, gets), &val);
+            let how = Rare { every, gets, all };
+            (
+                c,
+                4_000_000,
+                Box::new(move |c, n| run_rare(c, &mut rng, &mut next, n, how, &val)),
+            )
+        }
         "varied" | "received" => {
             let received = name == "received";
             let c = Cache::for_tests(1 << 30, 1);
@@ -503,7 +587,11 @@ fn main() {
     let mut timed = |ops: u64| {
         let t0 = Instant::now();
         run(&c, ops);
-        t0.elapsed().as_nanos() as f64 / ops as f64
+        let all = t0.elapsed().as_nanos() as f64 / ops as f64;
+        match LONE.take() {
+            (_, 0) => all,
+            (ns, n) => ns as f64 / n as f64,
+        }
     };
     if args.get(2).is_some_and(|a| a == "serve") {
         println!("ready");
