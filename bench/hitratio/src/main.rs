@@ -367,7 +367,7 @@ async fn main() {
     let value = "v".repeat(vlen);
     let mut be = match a[1].as_str() {
         "oxi" => Backend::Oxi(
-            oxicache_client::Cluster::connect([("server", &a[2])], "t")
+            oxicache_client::Cluster::connect([&a[2]], "t")
                 .await
                 .unwrap(),
         ),

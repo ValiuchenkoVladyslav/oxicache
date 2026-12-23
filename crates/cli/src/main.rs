@@ -692,7 +692,7 @@ async fn connect(addr: &str, tls: Option<&Tls>, token: &[u8]) -> oxicache_client
     if let Some(tls) = tls {
         tcp = tcp.tls(tls.clone());
     }
-    let builder = Cluster::builder([("server", addr)], move |_, _, _| tcp.clone());
+    let builder = Cluster::builder([addr], move |_, _| tcp.clone());
     builder.connect().await
 }
 

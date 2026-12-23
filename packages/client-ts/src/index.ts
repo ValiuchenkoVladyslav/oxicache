@@ -32,15 +32,19 @@ export {
   type ClusterOptions,
   type ClusterServers,
   cluster,
-  DEFAULT_FAILOVER,
-  type Failover,
-  type OpenServer,
 } from "./cluster.js";
 export type { Discovery } from "./discovery.js";
 export {
+  DEFAULT_FAILOVER,
+  type Failover,
+  type OpenServer,
+} from "./servers.js";
+export {
   ClosedError,
   type Compression,
+  IdentityError,
   isAnswer,
+  MovedError,
   StatusError,
   type Transport,
 } from "./transport.js";
@@ -56,11 +60,13 @@ export {
   type Bin,
   DecodeError,
   HEADER_LEN,
+  type Identity,
   KEEPALIVE_MS,
   MAX_BUCKETS,
   MAX_FRAME,
   MAX_ITEMS,
   Op,
   type Reply,
+  type ServerId,
   Status,
 } from "./wire.js";

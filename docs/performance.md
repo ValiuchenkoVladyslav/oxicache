@@ -5026,7 +5026,67 @@ first byte; Bun's is faster there too, and gives that up.
 - Decoding objects is now mostly the library's own `doDecodeSync`.
 - Two workers contending for a shard, and aarch64, where `prefetch_addr` does nothing.
 
-## Round 55: what pogocache and pelikan do, and snapshots within the capacity (2026-12-23)
+## Round 55: what other drivers do on their sockets (2026-12-23)
+
+The published source of the Rust and Node drivers for Postgres, Redis, Kafka and others was read for
+how each one uses its socket, and what the clients here did not do already was measured. Two changes
+to the TypeScript client came of it, and none to the Rust client.
+
+Before is 7af5488, on a 4-vCPU VM: server on CPUs 0-1, client on 2-3, runs of 1 s, builds
+alternating, medians. Single runs of one build differ by up to 2x here, so rows of a few percent say
+nothing. No wire byte changes.
+
+### Read
+
+| idea | where | here |
+|---|---|---|
+| give way once before a small flush | scylla 1.10 (`WriteCoalescingDelay`) | had it, round 11 |
+| short bodies copied into one buffer, long ones by `writev` | async-nats 0.53 | had it, round 13 |
+| one task per connection for both directions | tokio-postgres 0.7, redis 1.8, async-nats, rustis 0.27 | tried, below |
+| requests taken from the queue many at a time | async-nats (`poll_recv_many`) | tried, below |
+| reply slots per connection instead of a oneshot per request | scylla (`StreamSlots`) | not tried |
+| flush in `process.nextTick` | postgres 4.3 | **taken** |
+| answers parsed as views of the socket's chunk | pg-protocol 1.16 | **taken** |
+| `onread`: one read buffer used again and again | postgres 4.3 | tried, below |
+| short ASCII strings by `String.fromCharCode`, `utf8Slice` | mysql2 3.27 | tried in round 54 |
+| `cork` around the writes of a tick | @redis/client 6.4, undici 8.14 | frames are joined into one write already |
+
+### TypeScript client
+
+| change | why |
+|---|---|
+| the flush runs in `process.nextTick`, not in a microtask | a microtask runs between those of the callers, so callers that come to their next call by a different number of awaits each got a write of their own. `nextTick` runs once no microtask is left |
+| the body of an answer whole in one chunk is a view of the chunk, not a copy | two typed arrays and an allocation less per answer |
+| a binary value is copied out when it is decoded | it was a view of the answer's body, and would now keep the whole chunk. In a batch it kept the whole answer before |
+
+8 connections x 16 calls in flight, 128-character strings, objects of seven fields, medians of 5
+(Node's SETs and 16 KiB GETs: of 8). In "uneven" every caller awaits up to three more times between
+its calls; its writes per call went from 0.250 to 0.062, one for all 16:
+
+| shape | Node 22.24 | | CPU | Bun 1.4.5 | | CPU |
+|---|---|---|---|---|---|---|
+| GET, string | 124k → 173k/s | +40 % | −32 % | 142k → 177k/s | +25 % | −19 % |
+| GET, string, uneven | 81k → 148k | +82 % | −46 % | 91k → 142k | +56 % | −35 % |
+| GET, object | 128k → 148k | +16 % | −15 % | 91k → 135k | +49 % | −24 % |
+| SET, string | 104k → 117k | +13 % | −12 % | 151k → 153k | level | −6 % |
+| 16-key batch, strings | 24.5k → 29.6k | +21 % | −18 % | 23.3k → 27.8k | +19 % | −17 % |
+| GET, 16 KiB string | 27.0k → 28.5k | +6 % | −7 % | 25.3k → 46.4k | +83 % | −43 % |
+
+### Tried and dropped
+
+| tried | result |
+|---|---|
+| TypeScript: `onread` with a 64 KiB buffer per connection, or one for all | Node: GETs of 16 KiB −12..−22 % CPU, but GETs of 128 B +14..+22 %. Bun: nothing that repeated. It also rules out the views above, since the buffer is written again |
+| Rust: one task for both directions of a connection | 20 pairs, median of the ratios: 8 x 16 +8 % req/s, 64 x 1 +16 %, **1 x 256 −24 %**. One connection then has one thread, and a cluster has one connection per server for all its callers. Worth another look if it ever has several |
+| Rust: `wake_by_ref` in place of `yield_now` before a small flush, which tokio holds back until the worker has polled its driver | +20 % in runs of 4, gone in runs of 20-22: 8 x 16, 64 x 1 and batches level, 1 x 256 −9 %, with twice the `sendto` per request (0.006 → 0.013) |
+| Rust: `recv_many` on top of that | level with it in 10 runs |
+
+### What is not covered
+
+- A real network: all of this is loopback, where a write saved is worth less than across a NIC.
+- TLS was tested, not timed.
+
+## Round 56: what pogocache and pelikan do, and snapshots within the capacity (2026-12-23)
 
 Pogocache (C, one cache in a library, a server around it) and pelikan's segcache (Rust, segments
 by TTL) were read for what this engine and server lack. Before is 7af5488, on a 4-vCPU VM that

@@ -1,8 +1,9 @@
 {
   "$schema": "https://biomejs.dev/schemas/2.6.11/schema.json",
 
+  // Helm's templates are not YAML until Helm has filled them in.
   "files": {
-    "includes": ["**"]
+    "includes": ["**", "!charts/*/templates"]
   },
 
   "vcs": {

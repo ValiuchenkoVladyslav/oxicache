@@ -449,7 +449,7 @@ async fn hot_names_the_hot_key() {
     assert!(out.status.success(), "{}", text(&out).1);
     assert!(text(&out).0.contains("no key stands out"), "{out:?}");
 
-    let c = oxicache_client::Cluster::connect([("server", tcp.local_addr())], "t")
+    let c = oxicache_client::Cluster::connect([tcp.local_addr()], "t")
         .await
         .unwrap();
     // One request a receive, and one receive in 128 sampled.
@@ -524,7 +524,7 @@ async fn a_failed_item_leaves_the_others_their_answers() {
     .start();
     let addr = server.local_addr().to_string();
     let env = [("OXICACHE_TOKEN", "t")];
-    let c = oxicache_client::Cluster::connect([("a", addr.clone())], "t")
+    let c = oxicache_client::Cluster::connect([addr.clone()], "t")
         .await
         .unwrap();
     // Two that do not fit one response.

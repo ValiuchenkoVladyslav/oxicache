@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use oxicache_core::epoch::Guard;
 use oxicache_wire::io::{FrameWriter, Mark, split_frame};
-use oxicache_wire::{self as wire, HEADER_LEN, Op, Status};
+use oxicache_wire::{self as wire, HEADER_LEN, Identity, Op, Status};
 use parking_lot::Mutex;
 use tracing::{debug, info, warn};
 
@@ -72,6 +72,8 @@ pub struct Options {
     /// its first request. Must not be empty: there is no unauthenticated
     /// mode.
     pub token: Box<[u8]>,
+    /// Who this server says it is, to every client of either front end.
+    pub identity: Identity,
     /// Close a connection that sends nothing for this long (on HTTP: a
     /// keep-alive connection that starts no request). `None` never closes.
     pub idle_timeout: Option<Duration>,
@@ -100,11 +102,20 @@ pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(3 * wire::KEEPALI
 pub const DEFAULT_MAX_CONNECTIONS: NonZeroUsize = NonZeroUsize::new(10_000).unwrap();
 
 impl Options {
-    /// [`DEFAULT_IDLE_TIMEOUT`] and [`DEFAULT_MAX_CONNECTIONS`]. Starts the worker threads, one per CPU; if
-    /// their rings cannot be set up (no io_uring), binding reports it.
+    /// [`DEFAULT_IDLE_TIMEOUT`] and [`DEFAULT_MAX_CONNECTIONS`], under a name
+    /// drawn at random in zone `a` until [`identity`](Self::identity) gives
+    /// it another. Starts the worker threads, one per CPU; if their rings
+    /// cannot be set up (no io_uring), binding reports it.
     pub fn new(token: impl Into<Vec<u8>>) -> Self {
+        let instance = instance();
         Self {
             token: token.into().into_boxed_slice(),
+            identity: Identity {
+                name: format!("server-{instance:016x}").into(),
+                zone: "a".into(),
+                instance,
+                version: env!("CARGO_PKG_VERSION").into(),
+            },
             idle_timeout: Some(DEFAULT_IDLE_TIMEOUT),
             limit: Arc::new(ConnLimit::new(DEFAULT_MAX_CONNECTIONS)),
             tls: None,
@@ -112,6 +123,14 @@ impl Options {
             auth_timeout: AUTH_TIMEOUT,
             workers: Workers::new(),
         }
+    }
+
+    /// Serve as `name` in `zone`. Binding refuses either if it is not a
+    /// label ([`wire::is_label`]).
+    pub fn identity(mut self, name: &str, zone: &str) -> Self {
+        self.identity.name = name.into();
+        self.identity.zone = zone.into();
+        self
     }
 
     pub fn idle_timeout(mut self, timeout: Option<Duration>) -> Self {
@@ -137,11 +156,22 @@ impl Options {
     }
 }
 
+/// An identifier no other start of a server has, but for a chance of one in
+/// 2^64.
+fn instance() -> u64 {
+    use std::hash::{BuildHasher, RandomState};
+    // Seeded by the system's randomness, once per thread and stepped on
+    // every use; the process and the time tell apart what a snapshot of a
+    // virtual machine would start twice.
+    RandomState::new().hash_one((std::process::id(), std::time::SystemTime::now()))
+}
+
 /// The token is a secret; a `{:?}` in a log must not print it.
 impl std::fmt::Debug for Options {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Options")
             .field("token", &"<redacted>")
+            .field("identity", &self.identity)
             .field("idle_timeout", &self.idle_timeout)
             .field("limit", &self.limit)
             .field("tls", &self.tls.is_some())
@@ -302,6 +332,10 @@ impl Drop for Slot {
 pub(crate) struct Shared {
     pub(crate) cache: Arc<Cache>,
     pub(crate) token: Box<[u8]>,
+    /// The server's [`Identity`], as AUTH is answered with it.
+    identity: Bytes,
+    /// And as the header line of every HTTP response, after a `\r\n`.
+    pub(crate) server_header: Box<str>,
     pub(crate) idle_timeout: Option<Duration>,
     pub(crate) limit: Arc<ConnLimit>,
     pub(crate) tls: Option<Arc<rustls::ServerConfig>>,
@@ -318,9 +352,24 @@ impl Shared {
         if opts.token.is_empty() {
             return Err(Error::EmptyToken);
         }
+        let Identity {
+            name,
+            zone,
+            instance,
+            ..
+        } = &opts.identity;
+        for label in [name, zone] {
+            if !wire::is_label(label) {
+                return Err(Error::Label(label.to_string()));
+            }
+        }
+        let server_header =
+            format!("\r\noxicache-server: name={name}; zone={zone}; instance={instance:016x}");
         Ok(Arc::new(Self {
             cache,
             token: opts.token,
+            identity: opts.identity.encode(),
+            server_header: server_header.into(),
             idle_timeout: opts.idle_timeout,
             limit: opts.limit,
             tls: opts.tls,
@@ -738,6 +787,7 @@ impl Session for FramedConn {
         let Shared {
             cache,
             token,
+            identity,
             metrics,
             ..
         } = &*self.slot;
@@ -765,13 +815,18 @@ impl Session for FramedConn {
                             out,
                         )
                         .unwrap_or_else(|| {
-                            dispatch(op, body, cache, metrics, out, guard);
+                            // Once is enough, but asking again is no error.
+                            if op == Op::Auth as u8 {
+                                out.frame(Status::Ok as u8, identity.clone());
+                            } else {
+                                dispatch(op, body, cache, metrics, out, guard);
+                            }
                             0
                         });
                     } else if op == Op::Auth as u8 && ct_eq(token, body) {
                         self.authed = true;
                         self.max_frame = MAX_FRAME;
-                        out.header(Status::Ok as u8, 0);
+                        out.frame(Status::Ok as u8, identity.clone());
                     } else {
                         metrics.auth_failures.fetch_add(1, Ordering::Relaxed);
                         out.frame(
@@ -2452,8 +2507,35 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
 
+    /// What [`opts`] has a server say it is.
+    fn who() -> Identity {
+        Identity {
+            name: "cache-0".into(),
+            zone: "eu-1a".into(),
+            instance: 7,
+            version: "1.2.3".into(),
+        }
+    }
+
     fn opts() -> Options {
-        Options::new(b"t".to_vec())
+        Options {
+            identity: who(),
+            ..Options::new(b"t".to_vec())
+        }
+    }
+
+    #[test]
+    fn a_name_or_zone_that_is_no_label_is_refused() {
+        for (name, zone) in [("", "a"), ("a b", "a"), ("a", ""), ("a", "x\r\ny")] {
+            let cache = Arc::new(Cache::for_tests(1 << 20, 1));
+            let opts = Options::new("t").identity(name, zone);
+            let refused = Server::bind("127.0.0.1:0".parse().unwrap(), cache, opts);
+            assert!(matches!(refused, Err(Error::Label(_))), "{name:?} {zone:?}");
+        }
+        assert_ne!(
+            Options::new("t").identity.instance,
+            Options::new("t").identity.instance
+        );
     }
 
     fn server() -> Running {
@@ -2781,8 +2863,11 @@ mod tests {
         assert_eq!(&rest[wire::HEADER_LEN..], b"auth required");
 
         let (mut req, mut want) = (Vec::new(), Vec::new());
-        frame(&mut req, Op::Auth as u8, b"t");
-        frame(&mut want, Status::Ok as u8, b"");
+        // Twice: the second is no error, and answered alike.
+        for _ in 0..2 {
+            frame(&mut req, Op::Auth as u8, b"t");
+            frame(&mut want, Status::Ok as u8, &who().encode());
+        }
         for i in 0..40u32 {
             let k = (i % 7).to_le_bytes();
             let v = i.to_le_bytes();
@@ -3041,7 +3126,7 @@ mod tests {
 
     async fn auth(c: &mut (impl AsyncReadExt + AsyncWriteExt + Unpin)) {
         send(c, Op::Auth, b"t").await;
-        assert_eq!(reply(c).await, (Status::Ok, vec![]));
+        assert_eq!(reply(c).await, (Status::Ok, who().encode().to_vec()));
     }
 
     /// Connections handed to the worker threads are counted under one
@@ -3297,9 +3382,7 @@ mod tests {
         // A TLS stream may keep the last records of a write until it is
         // flushed (see `FrameWriter::flush`).
         c.flush().await.unwrap();
-        let mut hdr = [0u8; wire::HEADER_LEN];
-        c.read_exact(&mut hdr).await.unwrap();
-        assert_eq!(wire::decode_header(&hdr).0, Status::Ok as u8);
+        assert_eq!(reply(&mut c).await.0, Status::Ok);
         send(&mut c, Op::Del, b"k").await;
         c.flush().await.unwrap();
         assert_eq!(reply(&mut c).await, (Status::NotFound, vec![]));
@@ -3315,11 +3398,7 @@ mod tests {
         c.flush().await.unwrap();
         assert_eq!(reply(&mut c).await, (Status::Ok, vec![]));
         for _ in 0..3 {
-            c.read_exact(&mut hdr).await.unwrap();
-            assert_eq!(wire::decode_header(&hdr), (Status::Ok as u8, big.len()));
-            let mut body = vec![0u8; big.len()];
-            c.read_exact(&mut body).await.unwrap();
-            assert!(body == big);
+            assert!(reply(&mut c).await == (Status::Ok, big.clone()));
         }
         // A plain-text peer is not a TLS client: closed without a reply.
         let mut plain = TcpStream::connect(addr).await.unwrap();
@@ -3376,12 +3455,10 @@ mod tests {
                 .unwrap();
             send(&mut c, Op::Auth, b"t").await;
             c.flush().await.unwrap();
-            let mut hdr = [0u8; wire::HEADER_LEN];
-            tokio::time::timeout(Duration::from_secs(2), c.read_exact(&mut hdr))
+            let answer = tokio::time::timeout(Duration::from_secs(2), reply(&mut c))
                 .await
-                .expect("answered")
-                .unwrap();
-            assert_eq!(wire::decode_header(&hdr), (Status::Ok as u8, 0));
+                .expect("answered");
+            assert_eq!(answer.0, Status::Ok);
         }
     }
 
@@ -3411,16 +3488,10 @@ mod tests {
         // Without it, the request's last records can stay in the client's
         // TLS stream when the socket is full, and the server waits for them.
         c.flush().await.unwrap();
-        let mut hdr = [0u8; wire::HEADER_LEN];
+        assert_eq!(reply(&mut c).await.0, Status::Ok);
+        assert_eq!(reply(&mut c).await, (Status::Ok, vec![]));
         for _ in 0..2 {
-            assert_eq!(reply(&mut c).await, (Status::Ok, vec![]));
-        }
-        for _ in 0..2 {
-            c.read_exact(&mut hdr).await.unwrap();
-            assert_eq!(wire::decode_header(&hdr), (Status::Ok as u8, big.len()));
-            let mut body = vec![0u8; big.len()];
-            c.read_exact(&mut body).await.unwrap();
-            assert!(body == big);
+            assert!(reply(&mut c).await == (Status::Ok, big.clone()));
         }
         let peak = workers.probe().tls_out_peak.load(Ordering::Relaxed);
         assert!(peak <= 64 << 10, "ciphertext buffer grew to {peak} bytes");

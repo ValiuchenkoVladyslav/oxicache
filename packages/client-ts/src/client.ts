@@ -5,7 +5,7 @@
  * one exchange. Values are MessagePack ({@link encodeValue}); keys are
  * strings (UTF-8) or bytes.
  */
-import type { ClusterTransport } from "./cluster.js";
+import type { ClusterTransport } from "./route.js";
 import { isAnswer, StatusError } from "./transport.js";
 import {
   decodeValue,
@@ -74,8 +74,8 @@ export interface Bucket<K extends Bin = Bin> {
 export interface TakeOptions {
   /**
    * Send the take to the server that owns this rather than to the one that
-   * owns the bucket's key: needed for several buckets in a cluster of several
-   * servers, as they are taken from in one step only on one server. The
+   * owns the bucket's key: needed for several buckets when the home zone has
+   * several servers, as they are taken from in one step only on one server. The
    * limit's name does. Every call that names a bucket must give the same
    * route, or finds another one, full; and calls by key, such as `del`, ask
    * the key's own server, so they do not find a routed bucket.
@@ -501,6 +501,8 @@ export class Client {
     }
     const r = await this.transport.request(
       encodeLeaseSetFrame(key, this.encode(value), lease, t, early),
+      // The zone that gave it.
+      Number(BigInt.asUintN(32, lease >> 64n)),
     );
     return r.status === Status.Ok;
   }
@@ -622,7 +624,10 @@ export class Client {
    * ones. The look and the take are one step on the server, so of callers
    * racing for a last token exactly one gets it.
    *
-   * With several buckets in a cluster of several servers, give a `route` (see
+   * Buckets are in the home zone alone (see {@link Client.zones}), so while
+   * that is down as a whole, takes fail.
+   *
+   * With several buckets in a zone of several servers, give a `route` (see
    * {@link TakeOptions}); it rejects without one. Not re-sent if the
    * connection is lost after it was written, as it may have taken its tokens.
    * A key that holds anything but a bucket rejects with a `StatusError`.
@@ -695,14 +700,36 @@ export class Client {
     await this.transport.request(encodePingFrame());
   }
 
-  /** Which server holds `key` right now, by name: its own, or its stand-in
-   * while that one is out of the ring. */
+  /**
+   * Wait until the zones that calls did not wait for have answered: a call
+   * waits for this client's own zone, and the others are told in the
+   * background. What failed there is not reported, here either. Where the
+   * runtime ends with the request, as at the edge, hand it to `waitUntil`.
+   */
+  flush(): Promise<void> {
+    return this.transport.flush();
+  }
+
+  /** Which server `key` is read from right now, by name: the one it belongs to
+   * in this client's own zone, or its stand-in while that one is dropped. */
   nodeFor(key: Bin): string {
     return this.transport.nodeFor(key);
   }
 
-  /** The names of the servers in the ring right now, in the order given or
-   * found; dropped ones are missing until retried. */
+  /** Which server holds the copy of `key` in `zone` right now, by name; `null`
+   * if there is none. */
+  nodeIn(zone: string, key: Bin): string | null {
+    return this.transport.nodeIn(zone, key);
+  }
+
+  /** The zones, sorted: the first is the home zone, where `add`, `getdel`,
+   * `incr`, `decr` and `takeTokens` are decided. */
+  zones(): string[] {
+    return this.transport.zones();
+  }
+
+  /** The names of the servers that are up, in the order given or found;
+   * dropped ones are missing until retried. */
   live(): string[] {
     return this.transport.live();
   }

@@ -7,7 +7,7 @@ export async function over(
 ): Promise<Client> {
   const t = await transport;
   return cluster({
-    servers: [{ name: "a", addr: "a:1" }],
+    servers: ["a:1"],
     open: () => t,
   });
 }

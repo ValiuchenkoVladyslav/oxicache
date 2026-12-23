@@ -6,15 +6,24 @@
 import { joinAddr } from "../addr.js";
 import {
   ClosedError,
+  IdentityError,
+  isSame,
+  MovedError,
+  SILENCE_MS,
   StatusError,
   type TlsOptions,
   type Transport,
+  timedOut,
+  timeToSend,
 } from "../transport.js";
 import {
   encodePingFrame,
   HEADER_LEN,
+  type Identity,
+  isLabel,
   Op,
   type Reply,
+  type ServerId,
   Status,
 } from "../wire.js";
 
@@ -33,6 +42,14 @@ export interface HttpOptions {
    * RangeError.
    */
   token: string;
+  /**
+   * Milliseconds the server may take to answer, or to go on with its answer,
+   * before the call fails with `ETIMEDOUT`: `fetch` waits minutes for a machine
+   * that is gone without a word. A large value is given a second more for each
+   * 128 KiB, both ways. The request may still have been applied. Must be
+   * positive; defaults to `SILENCE_MS` (5 s).
+   */
+  silenceMs?: number;
   /** `fetch` to use instead of the global one (custom agents, tests). */
   fetch?: Fetch;
   /**
@@ -107,9 +124,46 @@ function bearer(token: string): string {
   return `Bearer ${latin1}`;
 }
 
+/** The header every response of a server has. */
+const SERVER = "oxicache-server";
+const IDENTITY = /^name=([^;]*); zone=([^;]*); instance=([0-9a-f]{16})$/;
+
+/** Who a response says the server is; `null` if it does not. */
+function identityOf(res: Response): Identity | null {
+  const [, name, zone, instance] =
+    IDENTITY.exec(res.headers.get(SERVER) ?? "") ?? [];
+  return name !== undefined &&
+    zone !== undefined &&
+    instance !== undefined &&
+    isLabel(name) &&
+    isLabel(zone)
+    ? { name, zone, instance }
+    : null;
+}
+
+/** What a response says; an error of its own for one that no server gives. */
+function replyOf(res: Response, body: Uint8Array): Reply | StatusError {
+  // A LEASEGET's two other answers: the lease won, or a wait.
+  if (res.status === 202) return { status: Status.Lease, body };
+  if (res.status === 409) return { status: Status.Retry, body };
+  // An ADD's other answer: the key is cached.
+  if (res.status === 412) return { status: Status.Exists, body };
+  if (res.ok) return { status: Status.Ok, body };
+  // An empty 404 is the key's absence; an unknown path's 404 has a message.
+  if (res.status === 404 && body.length === 0)
+    return { status: Status.NotFound, body };
+  const status = STATUS[res.status];
+  const message = utf8.decode(body);
+  if (status === undefined)
+    throw new Error(`server returned HTTP ${res.status}: ${message}`);
+  return new StatusError(status, message);
+}
+
 class HttpTransport implements Transport {
+  private who: Identity | null = null;
   private readonly base: string;
   private readonly fetch: Fetch;
+  private readonly silenceMs: number;
   /** Built once and reused; `request` only swaps the body in. */
   private readonly init: RequestInit & { tls?: TlsOptions };
   private closed: ClosedError | null = null;
@@ -122,6 +176,12 @@ class HttpTransport implements Transport {
 
   constructor(opts: HttpOptions) {
     const addr = joinAddr(opts.host, opts.port);
+    this.silenceMs = opts.silenceMs ?? SILENCE_MS;
+    if (!(this.silenceMs > 0 && this.silenceMs <= 2147483647)) {
+      throw new RangeError(
+        `silenceMs must be in 1..2147483647, got ${this.silenceMs}`,
+      );
+    }
     this.base = `${opts.tls ? "https" : "http"}://${addr}`;
     // Called as a plain function: Workers and browsers refuse the global
     // `fetch` with another `this`, which a call through the field would be.
@@ -134,7 +194,7 @@ class HttpTransport implements Transport {
     };
   }
 
-  async request(frame: Uint8Array): Promise<Reply> {
+  async request(frame: Uint8Array, to?: ServerId): Promise<Reply> {
     if (this.closed) throw this.closed;
     // The token travels as a header, so an AUTH frame is a caller bug.
     const op = frame[0] as Op;
@@ -152,35 +212,46 @@ class HttpTransport implements Transport {
     this.inFlight.add(abort);
     let res: Response;
     let body: Uint8Array;
+    // `fetch` rejects with the reason it is aborted for.
+    const within = (bytes: number) => {
+      const ms = this.silenceMs + timeToSend(bytes);
+      return setTimeout(() => abort.abort(timedOut(this.base, ms)), ms);
+    };
+    let timer = within(frame.length);
     try {
       res = await this.fetch(this.base + PATH[op], this.init);
+      clearTimeout(timer);
+      timer = within(Number(res.headers.get("content-length")));
       body = new Uint8Array(await res.arrayBuffer());
     } catch (e) {
       if (this.closed) throw new ClosedError(e);
       throw e;
     } finally {
+      clearTimeout(timer);
       this.inFlight.delete(abort);
     }
     // Closed meanwhile, by a `fetch` that does not honour the signal.
     if (this.closed) throw this.closed;
-    // A LEASEGET's two other answers: the lease won, or a wait.
-    if (res.status === 202) return { status: Status.Lease, body };
-    if (res.status === 409) return { status: Status.Retry, body };
-    // An ADD's other answer: the key is cached.
-    if (res.status === 412) return { status: Status.Exists, body };
-    if (res.ok) return { status: Status.Ok, body };
-    // An empty 404 is the key's absence; an unknown path's 404 has a message.
-    if (res.status === 404 && body.length === 0)
-      return { status: Status.NotFound, body };
-    const status = STATUS[res.status];
-    const message = utf8.decode(body);
-    if (status === undefined)
-      throw new Error(`server returned HTTP ${res.status}: ${message}`);
-    throw new StatusError(status, message);
+    const reply = replyOf(res, body);
+    // An answer, or a refusal, of a server that may not be the one asked.
+    const who = identityOf(res);
+    if (who === null) {
+      throw new IdentityError(
+        `the server at ${this.base} was refused, as it does not say who it is: is it older than this client?`,
+      );
+    }
+    this.who = who;
+    if (to !== undefined && !isSame(who, to)) throw new MovedError(who, to);
+    if (reply instanceof StatusError) throw reply;
+    return reply;
   }
 
   async ping(): Promise<void> {
     await this.request(encodePingFrame());
+  }
+
+  get identity(): Identity | null {
+    return this.who;
   }
 
   get isOpen(): boolean {

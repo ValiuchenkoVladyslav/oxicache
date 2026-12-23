@@ -79,6 +79,9 @@ impl Response {
 pub trait App {
     fn head(&self, head: &Head<'_>) -> Verdict;
     fn handle(&self, ctx: u8, body: &[u8]) -> Response;
+    /// Header lines for every response, refusals made here included, each
+    /// starting with `\r\n`.
+    fn headers(&self) -> &str;
 }
 
 enum Framing {
@@ -128,7 +131,7 @@ struct Pending {
 
 /// Queue `res` on `out`: the head copied, the body by [`FrameWriter`]'s
 /// copy-or-reference rule.
-fn push(out: &mut FrameWriter, res: Response, r: Reply) {
+fn push(out: &mut FrameWriter, res: Response, r: Reply, headers: &str) {
     out.put_slice(status_line(res.status));
     out.put_slice(itoa::Buffer::new().format(res.body.len()).as_bytes());
     if !r.keep_alive {
@@ -136,6 +139,7 @@ fn push(out: &mut FrameWriter, res: Response, r: Reply) {
     } else if r.http10 {
         out.put_slice(b"\r\nconnection: keep-alive");
     }
+    out.put_slice(headers.as_bytes());
     out.put_slice(res.headers.as_bytes());
     out.put_slice(b"\r\n\r\n");
     if !r.head {
@@ -534,7 +538,7 @@ impl<A: App + Send> Session for H1<A> {
             }
             r.keep_alive &= !res.close && !self.stopping;
             close = !r.keep_alive;
-            push(out, res, r);
+            push(out, res, r, self.app.headers());
             answered = true;
         }
         // Only an authenticated head gets its body read.
@@ -626,6 +630,10 @@ mod tests {
                     ctx: p.len() as u8,
                 },
             }
+        }
+
+        fn headers(&self) -> &str {
+            ""
         }
 
         fn handle(&self, ctx: u8, body: &[u8]) -> Response {

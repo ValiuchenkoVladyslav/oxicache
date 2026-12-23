@@ -1,0 +1,16 @@
+{{- $name := include "oxicache.fullname" . }}
+{{ .Values.replicas }} server(s) in each of {{ len .Values.zones }} zone(s): {{ join ", " .Values.zones }}.
+
+Clients in the cluster find all of them under one name:
+
+  _oxicache._tcp.{{ $name }}.{{ .Release.Namespace }}.svc.cluster.local
+
+  Rust:        Cluster::discover(Dns::srv("..."), token)
+  TypeScript:  cluster({ discover: dns({ srv: "..." }), open: (host, port) => tcp({ host, port, token }) })
+
+A client reads from the zone in its OXICACHE_ZONE, or without one from the zone
+that answers it fastest.
+
+The token:
+
+  kubectl -n {{ .Release.Namespace }} get secret {{ include "oxicache.tokenSecret" . }} -o jsonpath='{.data.{{ .Values.token.key }}}' | base64 -d

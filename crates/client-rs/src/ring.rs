@@ -47,8 +47,8 @@ pub(crate) struct Ring {
 }
 
 impl Ring {
-    /// The ring `names` describe; `names` must not be empty and must have
-    /// no duplicates, which [`Cluster`](crate::Cluster) checks.
+    /// The ring `names` describe; `names` must have no duplicates, and to
+    /// [`locate`](Self::locate) anything not be empty, which [`Cluster`](crate::Cluster) checks.
     pub(crate) fn new(names: &[impl AsRef<str>]) -> Self {
         let mut points = Vec::with_capacity(names.len() * POINTS as usize);
         let mut point = Vec::new();

@@ -1,7 +1,7 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import {
   createServer,
-  type Socket as NetSocket,
+  Socket as NetSocket,
   connect as netConnect,
 } from "node:net";
 import type { Socket } from "bun";
@@ -9,13 +9,21 @@ import {
   ClosedError,
   cluster,
   DecodeError,
+  IdentityError,
+  MovedError,
   Op,
   op,
   Status,
   StatusError,
 } from "../src/index";
 import { tcp } from "../src/transport/tcp";
-import { type Frame, FrameReader } from "../src/wire";
+import {
+  encodeGetFrame,
+  encodeRawFrame,
+  encodeSetFrame,
+  type Frame,
+  FrameReader,
+} from "../src/wire";
 import { must, until } from "./must";
 import { over } from "./over";
 import {
@@ -38,6 +46,13 @@ function frame(status: number, body: number[] = []): Uint8Array {
 const ok = frame(Status.Ok);
 /** The TCP transport, for a process of its own to import. */
 const TCP_SRC = `${import.meta.dir}/../src/transport/tcp.ts`;
+/** An answer to AUTH: the server `n` of zone `a`. */
+const hello = frame(Status.Ok, [
+  ...[0, 0, 0, 0, 0, 0, 0, 0],
+  ...[1, 0, 0, 0, 0x6e, 1, 0, 0, 0, 0x61],
+]);
+/** What a server that has nothing to say answers `f`. */
+const nothing = (f: Frame) => (f.tag === Op.Auth ? hello : ok);
 /** The reply to a GET whose value is the MessagePack `1`. */
 const oneValue = frame(Status.Ok, [1]);
 
@@ -62,7 +77,7 @@ const ignore = () => {
 function goesDown() {
   return fakeServer(
     (s, _n, f) => {
-      if (f.tag === Op.Auth) s.write(ok);
+      if (f.tag === Op.Auth) s.write(hello);
       else s.end();
     },
     (s, n) => {
@@ -575,6 +590,43 @@ describe("tcp transport e2e", () => {
     c.close();
   });
 
+  test("calls made some microtasks apart go out in one write", async () => {
+    const c = await connect(server);
+    const write = spyOn(NetSocket.prototype, "write");
+    try {
+      // As callers do that one read has answered, each after awaits of its own.
+      const late = (i: number) => {
+        let before = Promise.resolve();
+        for (let k = 0; k < i; k++) before = before.then(ignore);
+        return before.then(() => c.get(`apart:${i}`));
+      };
+      await Promise.all(Array.from({ length: 16 }, (_, i) => late(i)));
+      expect(write).toHaveBeenCalledTimes(1);
+    } finally {
+      write.mockRestore();
+      c.close();
+    }
+  });
+
+  test("answers held are not changed by later reads", async () => {
+    const t = await dial(server);
+    const value = (i: number) => new Uint8Array(100 + i).fill(i);
+    await Promise.all(
+      Array.from({ length: 200 }, (_, i) =>
+        t.request(encodeSetFrame(`held:${i}`, value(i))),
+      ),
+    );
+    const held: Uint8Array[] = [];
+    for (let i = 0; i < 200; i += 20) {
+      const some = Array.from({ length: 20 }, (_, j) =>
+        t.request(encodeGetFrame(`held:${i + j}`)),
+      );
+      for (const r of await Promise.all(some)) held.push(r.body);
+    }
+    expect(held).toEqual(Array.from({ length: 200 }, (_, i) => value(i)));
+    t.close();
+  });
+
   test("pipelined concurrent calls share one connection", async () => {
     const c = await connect(server);
     await Promise.all(
@@ -659,10 +711,68 @@ describe("token auth", () => {
   });
 });
 
+describe("who the server is", () => {
+  test("one that does not say is refused", async () => {
+    const fake = fakeServer((s) => s.write(ok));
+    try {
+      const err = await dial(fake).catch((e) => e);
+      expect(err).toBeInstanceOf(IdentityError);
+      expect((err as Error).message).toContain("older than this client");
+    } finally {
+      fake.stop();
+    }
+  });
+
+  test("a call for another one is not sent, and goes in its turn", async () => {
+    // Each connection reaches another server: "a" plus the ordinal.
+    const seen: number[] = [];
+    const fake = fakeServer((s, n, f) => {
+      if (f.tag !== Op.Auth) {
+        seen.push(f.tag);
+        if (n === 0) s.end();
+        else s.write(ok);
+        return;
+      }
+      const who = hello.slice();
+      who[17] = 0x61 + n;
+      s.write(who);
+    });
+    try {
+      const t = await dial(fake);
+      expect(t.identity?.name).toBe("a");
+      const to = { name: "a", zone: "a" };
+      await expect(
+        t.request(encodeRawFrame(Op.Del, new Uint8Array(1)), to),
+      ).rejects.toBeInstanceOf(ClosedError);
+      const answers = await Promise.allSettled([
+        t.request(encodeRawFrame(Op.Set, new Uint8Array(1)), to),
+        t.request(encodeRawFrame(Op.Persist, new Uint8Array(1))),
+        t.request(encodeRawFrame(Op.Get, new Uint8Array(1)), {
+          name: "b",
+          zone: "a",
+        }),
+      ]);
+      expect(answers.map((a) => a.status)).toEqual([
+        "rejected",
+        "fulfilled",
+        "fulfilled",
+      ]);
+      expect((answers[0] as PromiseRejectedResult).reason).toBeInstanceOf(
+        MovedError,
+      );
+      expect(seen).toEqual([Op.Del, Op.Persist, Op.Get]);
+      expect(t.identity?.name).toBe("b");
+      t.close();
+    } finally {
+      fake.stop();
+    }
+  });
+});
+
 describe("desync is permanent", () => {
   test("unsolicited frame closes the connection", async () => {
     const fake = fakeServer((s, _n, f) => {
-      if (f.tag === Op.Auth) s.write(ok);
+      if (f.tag === Op.Auth) s.write(hello);
       // Reply to the request and send one stray frame in one write.
       else s.write(new Uint8Array([...ok, ...ok]));
     });
@@ -683,7 +793,7 @@ describe("desync is permanent", () => {
 
   test("an invalid status byte kills the transport", async () => {
     const fake = fakeServer((s, _n, f) => {
-      s.write(f.tag === Op.Auth ? ok : frame(9));
+      s.write(f.tag === Op.Auth ? hello : frame(9));
     });
     try {
       const t = await dial(fake);
@@ -731,7 +841,7 @@ describe("reconnect", () => {
   test("in-flight calls are retried once", async () => {
     // Connection 0 hangs up on the first GET; every later one answers it.
     const fake = fakeServer((s, n, f) => {
-      if (f.tag === Op.Auth) s.write(ok);
+      if (f.tag === Op.Auth) s.write(hello);
       else if (n === 0) s.end();
       else s.write(oneValue);
     });
@@ -751,7 +861,7 @@ describe("reconnect", () => {
   test("writes that may have been applied are not repeated", async () => {
     // Connection 0 hangs up on the first request; every later one answers.
     const fake = fakeServer((s, n, f) => {
-      if (f.tag === Op.Auth) s.write(ok);
+      if (f.tag === Op.Auth) s.write(hello);
       else if (n === 0) s.end();
       else s.write(oneValue);
     });
@@ -771,7 +881,7 @@ describe("reconnect", () => {
 
   test("a take that may have been applied is not repeated", async () => {
     const fake = fakeServer((s, _n, f) => {
-      if (f.tag === Op.Auth) s.write(ok);
+      if (f.tag === Op.Auth) s.write(hello);
       else s.end();
     });
     try {
@@ -788,7 +898,7 @@ describe("reconnect", () => {
   test("a retried call is not retried again", async () => {
     // Every connection hangs up on its first request.
     const fake = fakeServer((s, _n, f) => {
-      if (f.tag === Op.Auth) s.write(ok);
+      if (f.tag === Op.Auth) s.write(hello);
       else s.end();
     });
     try {
@@ -808,7 +918,7 @@ describe("reconnect", () => {
     const unauthorized = frame(Status.Unauthorized, [...Buffer.from("nope")]);
     const fake = fakeServer((s, n, f) => {
       if (n === 0) {
-        if (f.tag === Op.Auth) s.write(ok);
+        if (f.tag === Op.Auth) s.write(hello);
         else s.end();
       } else {
         s.write(unauthorized);
@@ -832,7 +942,7 @@ describe("reconnect", () => {
   test("status errors do not reconnect", async () => {
     let requests = 0;
     const fake = fakeServer((s, _n, f) => {
-      if (f.tag === Op.Auth) s.write(ok);
+      if (f.tag === Op.Auth) s.write(hello);
       else if (requests++ === 0)
         s.write(frame(Status.BadRequest, [...Buffer.from("bad")]));
       else s.write(oneValue);
@@ -857,10 +967,10 @@ describe("reconnect", () => {
     // to answer AUTH, so the transport can be closed while it waits.
     const fake = fakeServer((s, n, f) => {
       if (n === 0) {
-        if (f.tag === Op.Auth) s.write(ok);
+        if (f.tag === Op.Auth) s.write(hello);
         else s.end();
       } else {
-        setTimeout(() => s.write(ok), 100);
+        setTimeout(() => s.write(hello), 100);
       }
     });
     try {
@@ -886,7 +996,7 @@ describe("reconnect", () => {
     let closed = 0;
     const fake = fakeServer((s, n, f) => {
       if (n === 0) {
-        if (f.tag === Op.Auth) s.write(ok);
+        if (f.tag === Op.Auth) s.write(hello);
         else s.end();
       }
     });
@@ -907,12 +1017,65 @@ describe("reconnect", () => {
     }
   });
 
+  test("a connection that falls silent is lost", async () => {
+    // Connection 0 answers the first GET a byte at a time, slower than the
+    // limit, and nothing after that. Connection 1 is not even greeted.
+    let gets = 0;
+    const fake = fakeServer((s, n, f) => {
+      if (n > 0) return;
+      if (f.tag === Op.Auth) s.write(hello);
+      else if (f.tag === Op.Ping) s.write(nothing(f));
+      else if (f.tag === Op.Get && gets++ === 0) {
+        for (const [i, byte] of oneValue.entries())
+          setTimeout(() => s.write(new Uint8Array([byte])), 100 * (i + 1));
+      }
+    });
+    try {
+      const t = await dial(fake, { silenceMs: 200 });
+      const c = await over(t);
+      expect(await c.get<number>("slow")).toBe(1);
+      await Bun.sleep(500);
+      expect(t.reconnects).toBe(0); // nobody waited
+      const t0 = Date.now();
+      const [set, get] = await Promise.allSettled([c.set("k", 1), c.get("k")]);
+      // The write may have been applied; the read was sent again.
+      expect(set.status === "rejected" && set.reason).toBeInstanceOf(
+        ClosedError,
+      );
+      expect(get.status).toBe("rejected");
+      expect(fake.accepts).toBe(2);
+      const took = Date.now() - t0;
+      expect(took).toBeGreaterThanOrEqual(400);
+      expect(took).toBeLessThan(1600);
+      c.close();
+    } finally {
+      fake.stop();
+    }
+  });
+
+  test("a large request is given longer to be answered", async () => {
+    const fake = fakeServer((s, _n, f) => {
+      const late = f.tag === Op.Set ? 500 : 0;
+      setTimeout(() => s.write(f.tag === Op.Auth ? hello : nothing(f)), late);
+    });
+    try {
+      const t = await dial(fake, { silenceMs: 100 });
+      const c = await over(t);
+      await c.set("k", "v".repeat(256 * 1024)).catch(() => null);
+      expect(t.isOpen).toBe(true);
+      await expect(c.set("k", "v")).rejects.toBeInstanceOf(ClosedError);
+      c.close();
+    } finally {
+      fake.stop();
+    }
+  });
+
   test("a link authenticated just as close() comes is hung up", async () => {
     // Connection 1 answers AUTH late; close() runs in the same turn as that
     // answer, after AUTH has resolved but before the reconnect takes the link.
     const fake = fakeServer((s, n, f) => {
       if (n === 0 && f.tag !== Op.Auth) s.end();
-      else setTimeout(() => s.write(ok), n === 0 ? 0 : 50);
+      else setTimeout(() => s.write(nothing(f)), n === 0 ? 0 : 50);
     });
     try {
       const t = await dial(fake);
@@ -933,7 +1096,7 @@ describe("reconnect", () => {
   });
 
   test("failed reconnects back off", async () => {
-    const fake = fakeServer((s) => s.write(ok));
+    const fake = fakeServer((s, _n, f) => s.write(nothing(f)));
     const t = await dial(fake);
     const c = await over(t);
     fake.stop(); // hangs up and stops listening
@@ -953,7 +1116,7 @@ describe("reconnect", () => {
   });
 
   test("close during the backoff wait is final, at once", async () => {
-    const fake = fakeServer((s) => s.write(ok));
+    const fake = fakeServer((s, _n, f) => s.write(nothing(f)));
     const c = await connect(fake);
     fake.stop();
     // Three refusals put the next wait at 400 ms; close() ends it early.
@@ -1058,7 +1221,7 @@ describe("the process", () => {
     const sockets: NetSocket[] = [];
     const stuck = createServer({ allowHalfOpen: true }, (s) => {
       sockets.push(s);
-      s.on("data", () => s.write(ok));
+      s.once("data", () => s.write(hello));
       s.on("error", ignore);
     });
     await new Promise<void>((r) => stuck.listen(0, "127.0.0.1", r));
@@ -1124,12 +1287,11 @@ describe("setbacks", () => {
     // up on the first write; every later connection answers everything.
     const fake = fakeServer((s, n, f) => {
       if (n === 0 && f.tag !== Op.Auth && f.tag !== Op.Ping) s.end();
-      else s.write(ok);
+      else s.write(nothing(f));
     });
     try {
-      const name = `127.0.0.1:${fake.port}`;
       const c = await cluster({
-        servers: [{ name, addr: name }],
+        servers: [`127.0.0.1:${fake.port}`],
         open: (host, port) => tcp({ host, port, token: "any" }),
       });
       // Five writes fail with one blip: below the default two failures.
@@ -1137,11 +1299,11 @@ describe("setbacks", () => {
         Array.from({ length: 5 }, (_, i) => c.del(`k${i}`)),
       );
       expect(lost.every((r) => r.status === "rejected")).toBe(true);
-      expect(c.live()).toEqual([name]);
+      expect(c.live()).toEqual(["n"]);
       // The server was fine all along: the next call reconnects to it.
       await c.set("k", 1);
       expect(fake.accepts).toBe(2);
-      expect(c.live()).toEqual([name]);
+      expect(c.live()).toEqual(["n"]);
       c.close();
     } finally {
       fake.stop();
@@ -1155,12 +1317,12 @@ describe("a dead transport in a cluster", () => {
     // kills its transport; later connections answer as they should.
     const fake = fakeServer((s, n, f) => {
       if (n === 0 && f.tag === Op.Set) s.write(new Uint8Array([...ok, ...ok]));
-      else s.write(f.tag === Op.Get ? oneValue : ok);
+      else s.write(f.tag === Op.Get ? oneValue : nothing(f));
     });
     try {
       const transports: Awaited<ReturnType<typeof tcp>>[] = [];
       const c = await cluster({
-        servers: [{ name: "a", addr: `127.0.0.1:${fake.port}` }],
+        servers: [`127.0.0.1:${fake.port}`],
         open: async (host, port) => {
           const made = await tcp({ host, port, token: "any" });
           transports.push(made);
@@ -1193,7 +1355,7 @@ describe("keepalive", () => {
     }
   });
 
-  test("keepaliveMs and connectTimeoutMs must be positive", async () => {
+  test("keepaliveMs, connectTimeoutMs and silenceMs must be positive", async () => {
     await Promise.all(
       [0, -1, Number.NaN, Number.POSITIVE_INFINITY, 2147483648].flatMap(
         (ms) => [
@@ -1207,6 +1369,9 @@ describe("keepalive", () => {
               token: "any",
               connectTimeoutMs: ms,
             }),
+          ).rejects.toThrow(RangeError),
+          expect(
+            tcp({ host: "127.0.0.1", port: 1, token: "any", silenceMs: ms }),
           ).rejects.toThrow(RangeError),
         ],
       ),
@@ -1241,7 +1406,6 @@ describe("keepalive", () => {
   });
 
   test("PING frames are sent after keepaliveMs without a write", async () => {
-    const ok = new Uint8Array([0, 0, 0, 0, 0]);
     const ops: number[] = [];
     const fake = Bun.listen({
       hostname: "127.0.0.1",
@@ -1257,7 +1421,7 @@ describe("keepalive", () => {
               true,
             );
             buf = buf.subarray(5 + len);
-            s.write(ok);
+            s.write(ops.length === 1 ? hello : ok);
           }
         },
       },
@@ -1288,7 +1452,7 @@ describe("keepalive", () => {
     // Hang up on the first PING; answer everything after the reconnect.
     const fake = fakeServer((s, _n, f) => {
       if (f.tag === Op.Ping) s.end();
-      else s.write(f.tag === Op.Auth ? ok : oneValue);
+      else s.write(f.tag === Op.Auth ? hello : oneValue);
     });
     try {
       const t = await dial(fake, { keepaliveMs: 20 });

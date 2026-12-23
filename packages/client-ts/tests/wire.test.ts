@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import {
   DecodeError,
+  decodeIdentity,
   decodeIncr,
+  decodeLeaseToken,
   decodeReplies,
   decodeTake,
   decodeTtlMs,
@@ -13,6 +15,7 @@ import {
   encodeGetDelFrame,
   encodeGetFrame,
   encodeIncrFrame,
+  encodeLeaseSetFrame,
   encodePersistFrame,
   encodeRawFrame,
   encodeSetFrame,
@@ -478,6 +481,50 @@ describe("decode", () => {
   });
 });
 
+describe("identity", () => {
+  /** An answer to AUTH: `u64 instance`, name, zone, version. */
+  const body = (name: string, zone: string) =>
+    new Uint8Array([
+      ...[0xff, 1, 0, 0, 0, 0, 0, 0],
+      ...le32(name.length),
+      ...Buffer.from(name),
+      ...le32(zone.length),
+      ...Buffer.from(zone),
+      ...Buffer.from("1.2.3"),
+    ]);
+
+  test("is an instance, a name and a zone", () => {
+    expect(decodeIdentity(body("cache-0", "eu/a"))).toEqual({
+      name: "cache-0",
+      zone: "eu/a",
+      instance: "00000000000001ff",
+    });
+  });
+
+  test("is refused if it is none, cut short or not a label", () => {
+    for (const bad of [
+      new Uint8Array(0),
+      body("a", "b").subarray(0, 14),
+      body("", "b"),
+      body("a", "b c"),
+      body("a".repeat(256), "b"),
+    ]) {
+      expect(() => decodeIdentity(bad)).toThrow(DecodeError);
+    }
+  });
+
+  test("a lease token has its zone above the server's 64 bits", () => {
+    const token = new Uint8Array([...Array(8).fill(0xff), 2, 0, 0, 0]);
+    expect(decodeLeaseToken(token)).toBe((3n << 64n) - 1n);
+    expect(() => decodeLeaseToken(token.subarray(4))).toThrow(DecodeError);
+    // Which it is sent without.
+    const f = encodeLeaseSetFrame("k", new Uint8Array(0), 3n << 64n, 0, 0);
+    expect([...f.subarray(HEADER_LEN, HEADER_LEN + 8)]).toEqual(
+      Array(8).fill(0),
+    );
+  });
+});
+
 describe("FrameReader", () => {
   test("reassembles frames split across chunks", () => {
     const r = new FrameReader();
@@ -500,15 +547,19 @@ describe("FrameReader", () => {
     expect([...f.body]).toEqual([42]);
   });
 
-  test("a body is a copy, not a view of the socket's Buffer", () => {
+  test("a body whole in one chunk is a plain view of it, the rest are copies", () => {
     const r = new FrameReader();
-    const chunk = Buffer.from([0, ...le32(1), 42]);
+    const chunk = Buffer.from([0, ...le32(1), 42, 0, ...le32(2), 43]);
     r.push(chunk);
     const { body } = must(r.next());
     expect(Buffer.isBuffer(body)).toBe(false);
-    expect(body.buffer.byteLength).toBe(1);
-    chunk.fill(0);
     expect([...body]).toEqual([42]);
+    expect(body.buffer).toBe(chunk.buffer);
+    expect(r.next()).toBeNull();
+    r.push(Buffer.from([44]));
+    const split = must(r.next()).body;
+    expect([...split]).toEqual([43, 44]);
+    expect(split.buffer.byteLength).toBe(2);
   });
 
   test("grows past the initial buffer", () => {

@@ -82,6 +82,7 @@ use oxicache_wire::{self as wire, Op, Status};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use crate::route::Via;
 use crate::{
     Body, Cluster, Lease, LeaseToken, Reply, Result, encode_value, millis_u32, refused, ttl_ms,
 };
@@ -175,7 +176,7 @@ impl<'a, V: DeserializeOwned + 'a> IntoFuture for Get<'a, V> {
     fn into_future(self) -> Self::IntoFuture {
         let key = self.key.clone();
         self.cluster
-            .send(&key, Op::Get, self.key, Option::<V>::reply)
+            .send(&key, Op::Get, self.key, Via::Key, Option::<V>::reply)
     }
 }
 
@@ -185,8 +186,13 @@ impl<'a, V: DeserializeOwned + 'a> IntoFuture for Get<'a, V, Leased> {
 
     fn into_future(self) -> Self::IntoFuture {
         let body = wire::encode_lease_get(&self.key, self.lease.0);
-        self.cluster
-            .send(&self.key, Op::LeaseGet, body.into(), Lease::<V>::reply)
+        self.cluster.send(
+            &self.key,
+            Op::LeaseGet,
+            body.into(),
+            Via::Key,
+            Lease::<V>::reply,
+        )
     }
 }
 
@@ -305,6 +311,7 @@ impl<'a, K: AsRef<[u8]>, V: Serialize, E, L> Set<'a, K, V, E, L> {
     /// of exactly its size.
     fn send<T: 'a>(
         self,
+        via: Via,
         decode: Decode<T>,
         prefix: impl FnOnce(&mut BytesMut, &[u8], u64, u32) -> Op,
     ) -> Pending<'a, T> {
@@ -313,7 +320,7 @@ impl<'a, K: AsRef<[u8]>, V: Serialize, E, L> Set<'a, K, V, E, L> {
             prefix(buf, key, self.ttl, self.early)
         });
         match encoded {
-            Ok((op, body)) => self.cluster.send(key, op, body.into(), decode),
+            Ok((op, body)) => self.cluster.send(key, op, body.into(), via, decode),
             Err(e) => failed(e),
         }
     }
@@ -324,7 +331,7 @@ impl<'a, K: AsRef<[u8]>, V: Serialize, E> IntoFuture for Set<'a, K, V, E, IfAbse
     type IntoFuture = Pending<'a, bool>;
 
     fn into_future(self) -> Self::IntoFuture {
-        self.send(bool::reply, |buf, key, ttl, early| {
+        self.send(Via::Key, bool::reply, |buf, key, ttl, early| {
             wire::put_set_xf_key(buf, key, ttl, early);
             Op::Add
         })
@@ -339,6 +346,7 @@ impl<'a, K: AsRef<[u8]>, V: Serialize, E> IntoFuture for Set<'a, K, V, E, Unleas
     fn into_future(self) -> Self::IntoFuture {
         // A set's answer is that it was written, whatever its status.
         self.send(
+            Via::Key,
             |_, _| Ok(()),
             |buf, key, ttl, early| match (ttl, early) {
                 (0, _) => {
@@ -363,8 +371,8 @@ impl<'a, K: AsRef<[u8]>, V: Serialize, E> IntoFuture for Set<'a, K, V, E, LeaseT
     type IntoFuture = Pending<'a, bool>;
 
     fn into_future(self) -> Self::IntoFuture {
-        let token = self.lease.get();
-        self.send(bool::reply, |buf, key, ttl, early| {
+        let LeaseToken { token, zone } = self.lease;
+        self.send(Via::Lease(zone), bool::reply, |buf, key, ttl, early| {
             wire::put_lease_set_key(buf, key, token, ttl, early);
             Op::LeaseSet
         })
@@ -419,7 +427,7 @@ impl<'a, E> IntoFuture for Incr<'a, E> {
     fn into_future(self) -> Self::IntoFuture {
         let body = wire::encode_incr(&self.key, self.delta, self.ttl);
         self.cluster
-            .send(&self.key, self.op, body.into(), i64::reply)
+            .send(&self.key, self.op, body.into(), Via::Key, i64::reply)
     }
 }
 
@@ -512,7 +520,7 @@ impl<'a> TakeTokens<'a> {
 
     /// Send the take to the server that owns `route`, rather than the one
     /// that owns the bucket's key. Several buckets have to be on one server
-    /// to be taken from in one step, so a cluster of several servers needs
+    /// to be taken from in one step, so a zone of several servers needs
     /// this for more than one. The limit's name does: every call that names
     /// a bucket must give the same route, or finds another one, full.
     ///
@@ -530,9 +538,9 @@ impl<'a> IntoFuture for TakeTokens<'a> {
 
     fn into_future(self) -> Self::IntoFuture {
         let n = self.buckets.len();
-        // By how many servers there are, not by where the keys fall: that
+        // By how many servers the home zone has, not by where the keys fall: that
         // would refuse some users' calls and not others'.
-        if self.route.is_none() && n > 1 && self.cluster.servers() > 1 {
+        if self.route.is_none() && n > 1 && self.cluster.home_servers() > 1 {
             return failed(crate::Error::NoRoute(n));
         }
         let first = self.buckets.first().map_or(&[][..], |b| b.key);
@@ -541,12 +549,11 @@ impl<'a> IntoFuture for TakeTokens<'a> {
             capacity: b.capacity,
             refill_us: u64::try_from(b.refill_every.as_nanos().div_ceil(1000)).unwrap_or(u64::MAX),
         }));
-        let answer = self.cluster.send(
-            self.route.unwrap_or(first),
-            Op::Take,
-            body.into(),
-            Tokens::reply,
-        );
+        let key = self.route.unwrap_or(first);
+        let via = Via::Route(Body::copy(key));
+        let answer = self
+            .cluster
+            .send(key, Op::Take, body.into(), via, Tokens::reply);
         Box::pin(async move {
             let tokens = answer.await?;
             match tokens.remaining().len() {

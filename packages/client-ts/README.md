@@ -8,7 +8,7 @@ import { cluster } from "@oxicache/client";
 import { tcp } from "@oxicache/client/transport/tcp";
 
 const cache = await cluster({
-  servers: [{ name: "cache-0", addr: "127.0.0.1:4433" }],
+  servers: ["127.0.0.1:4433"], // every server, of every zone
   open: (host, port) => tcp({ host, port, token: "s3cret" }),
 });
 
@@ -17,5 +17,8 @@ const user = await cache.get<{ id: number; name: string }>("user:7"); // or null
 cache.close();
 ```
 
-Batches, leases, compression, clusters, DNS discovery and TLS are described in the
+Over HTTP the servers are given with their names and zones, as `{ name, zone, addr }`, and whatever a
+call did not wait for is handed to the runtime with `ctx.waitUntil(cache.flush())`.
+
+Batches, leases, compression, clusters, zones, DNS discovery and TLS are described in the
 [main README](https://github.com/ValiuchenkoVladyslav/oxicache#typescript-client).

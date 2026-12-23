@@ -1,0 +1,913 @@
+//! Where every request goes in a cluster of zones, each holding a copy:
+//!
+//! | op | where it goes |
+//! |---|---|
+//! | `GET`, `TTL` | own zone; on a miss or a failure, one other |
+//! | `LEASEGET` | own zone; another only on a failure |
+//! | `SET`, `SETEX`, `SETXF`, `EXPIRE`, `PERSIST` | every zone; waits for the own one |
+//! | `DEL` | every zone that is up; waits for all of them |
+//! | `LEASESET` | the zone that gave the lease, then as a plain write to the others |
+//! | `ADD`, `GETDEL`, `INCR`, `DECR` | the home zone; if that changed the key, a `DEL` to the others |
+//! | `TAKE` | the home zone |
+//! | `BATCH` | each item as it would go alone |
+//!
+//! The *own* zone is the one the client was given, or the fastest; the *home*
+//! zone the one whose name sorts first, up or not, so that every client has
+//! the same. The *other* zone of a read is the home one, or the next by name
+//! after it.
+//!
+//! What a request does not wait for is still queued before the caller goes on,
+//! so one caller's requests reach every zone in the order they were made.
+//!
+//! The TypeScript client's `src/route.ts` does the same.
+
+use std::cell::OnceCell;
+use std::collections::{BTreeMap, HashSet};
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
+
+use bytes::{BufMut, Bytes, BytesMut};
+use oxicache_wire::{self as wire, Op, Status};
+use tokio::task::{JoinHandle, JoinSet};
+
+use crate::cluster::{Inner, Seat, View, joined, unreachable as down};
+use crate::cmd::{Decode, Pending};
+use crate::{Batch, Body, Cluster, Error, Moved, Outcome, Result, Started, ring};
+
+/// A status and body, as a server answers.
+type Answer = (Status, Bytes);
+
+/// What places a request, when it is not the key in its body.
+#[derive(Clone)]
+pub(crate) enum Via {
+    Key,
+    /// A TAKE's route, or its first bucket's key.
+    Route(Body),
+    /// The zone that gave the lease, by the hash of its name.
+    Lease(u32),
+}
+
+/// How often a request looks for its server anew when another one answers at
+/// the address, before it is a failure.
+const MOVES: usize = 3;
+
+/// The most that is queued to one server with nobody waiting for it, in
+/// bytes. Past it, what a server that stopped answering is not told is a write
+/// its zone misses, as if it were down.
+const BEHIND_MAX: usize = 64 << 20;
+
+/// What a queued request takes besides its body, about.
+const REQUEST_SIZE: usize = 256;
+
+/// The hash a [`LeaseToken`](crate::LeaseToken) knows a zone by.
+fn zone_hash(name: &str) -> u32 {
+    ring::hash(name.as_bytes())
+}
+
+/// Whether what came of `op` leaves other zones with an old copy of the key:
+/// it changed it, or its answer was lost and it may have.
+fn outdates(op: Op, result: std::result::Result<Status, &Error>) -> bool {
+    matches!(op, Op::Add | Op::GetDel | Op::Incr | Op::Decr)
+        && matches!(result, Ok(Status::Ok) | Err(Error::Closed))
+}
+
+/// A request on its way to a server.
+struct Post {
+    seat: Arc<Seat>,
+    op: Op,
+    started: Started,
+}
+
+impl Post {
+    fn new(seat: &Arc<Seat>, op: Op, body: Body) -> Self {
+        let started = seat.node.client.start(Some(seat.who), op, body);
+        Self {
+            seat: seat.clone(),
+            op,
+            started,
+        }
+    }
+
+    /// See it through and tell the failure policy how it went.
+    async fn land(self, inner: &Inner, once: bool) -> std::result::Result<Result<Answer>, Moved> {
+        let Self { seat, op, started } = self;
+        let client = &seat.node.client;
+        let result = client.finish(started, Some(seat.who), op, once).await?;
+        inner.note(&seat.node, &result);
+        Ok(result)
+    }
+}
+
+/// The key that places a request.
+fn key<'a>(op: Op, body: &'a [u8], via: &'a Via) -> &'a [u8] {
+    match via {
+        Via::Route(route) => route,
+        Via::Key | Via::Lease(_) => wire::key_of(op as u8, body),
+    }
+}
+
+impl Inner {
+    /// Queue a request to the server of zone `at` that `key` is on, up or
+    /// not; an error if the zone has none.
+    fn post(&self, view: &View, at: usize, op: Op, body: Body, via: &Via) -> Result<Post> {
+        let zone = &view.zones[at];
+        let now = || self.now();
+        match self.seat(zone, key(op, &body, via), &now) {
+            Some((_, seat, _)) => Ok(Post::new(seat, op, body)),
+            None => Err(Error::Identity(format!(
+                "no server of zone {:?} can be used: they were refused",
+                zone.name
+            ))),
+        }
+    }
+
+    /// The answer to a request posted to `zone`. If another server is at the
+    /// address by now it is posted anew, to whichever has the key.
+    async fn land(&self, zone: &str, post: Result<Post>, via: &Via) -> Result<Answer> {
+        let mut post = post?;
+        for _ in 0..MOVES {
+            let op = post.op;
+            let body = match post.land(self, false).await {
+                Ok(result) => return result,
+                Err(Moved(body)) => body,
+            };
+            self.settle().await;
+            let view = self.view();
+            let Some(at) = view.zones.iter().position(|z| &*z.name == zone) else {
+                break;
+            };
+            post = self.post(&view, at, op, body, via)?;
+        }
+        Err(Error::Closed)
+    }
+
+    /// Have `op` done in zone `at` without waiting for it, unless the zone is
+    /// down, and hand back its answer.
+    fn behind(
+        self: &Arc<Self>,
+        view: &View,
+        at: usize,
+        op: Op,
+        body: Body,
+        via: &Via,
+    ) -> Option<JoinHandle<Result<Answer>>> {
+        let zone = &view.zones[at];
+        let (_, seat, true) = self.seat(zone, key(op, &body, via), &|| self.now())? else {
+            return None;
+        };
+        let size = REQUEST_SIZE + body.len();
+        let held = Behind::hold(self, seat, size)?;
+        let post = Post::new(seat, op, body);
+        // Not the cluster itself, which may be dropped before this ends.
+        let inner = Arc::downgrade(self);
+        Some(tokio::spawn(async move {
+            let Post { seat, op, started } = post;
+            let client = &seat.node.client;
+            // Once: a later write of this caller may have overtaken it.
+            let landed = client.finish(started, Some(seat.who), op, true).await;
+            // The next request to the server finds out where it went.
+            let result = landed.unwrap_or(Err(Error::Closed));
+            if let Some(inner) = inner.upgrade() {
+                inner.note(&seat.node, &result);
+            }
+            drop(held);
+            result
+        }))
+    }
+
+    /// Every zone that is up, but `except`.
+    fn others(&self, view: &View, except: usize) -> Vec<usize> {
+        let now = self.now();
+        (0..view.zones.len())
+            .filter(|&at| at != except && view.zones[at].is_up(|| now))
+            .collect()
+    }
+
+    async fn answer(self: &Arc<Self>, op: Op, body: Body, via: Via) -> Result<Answer> {
+        let view = self.view();
+        if view.zones.is_empty() {
+            return Err(nobody());
+        }
+        match op {
+            Op::Get | Op::Ttl | Op::LeaseGet => self.read(&view, op, body, &via).await,
+            Op::Set | Op::SetEx | Op::SetXf | Op::Expire | Op::Persist => {
+                self.write(&view, op, body, &via).await
+            }
+            Op::Del => self.del(&view, body, &via).await,
+            Op::LeaseSet => self.lease_set(view, body, via).await,
+            _ => self.at_home(view, op, body, via).await,
+        }
+    }
+
+    async fn at_home(
+        self: &Arc<Self>,
+        view: Arc<View>,
+        op: Op,
+        body: Body,
+        via: Via,
+    ) -> Result<Answer> {
+        // A bucket is nowhere else.
+        let copies = op != Op::Take && !self.others(&view, HOME).is_empty();
+        let del = copies.then(|| Body::copy(key(op, &body, &via)));
+        let post = self.post(&view, HOME, op, body, &via);
+        let Some(del) = del else {
+            return self.land(&view.zones[HOME].name, post, &via).await;
+        };
+        // On its own: a caller that stops waiting must not leave the copies.
+        let inner = self.clone();
+        let all = tokio::spawn(async move {
+            let result = inner.land(&view.zones[HOME].name, post, &via).await;
+            if outdates(op, result.as_ref().map(|(status, _)| *status)) {
+                for at in inner.others(&view, HOME) {
+                    inner.behind(&view, at, Op::Del, del.clone(), &Via::Key);
+                }
+            }
+            result
+        });
+        joined(all.await)
+    }
+
+    async fn read(self: &Arc<Self>, view: &View, op: Op, body: Body, via: &Via) -> Result<Answer> {
+        let own = self.own(view);
+        let mut from = own;
+        let post = self.post(view, own, op, body.clone(), via);
+        let mut answer = self.land(&view.zones[own].name, post, via).await;
+        let again = match &answer {
+            Err(e) => down(e),
+            Ok((status, _)) => *status == Status::NotFound && op != Op::LeaseGet,
+        };
+        if again && let Some(other) = self.other(view, own) {
+            let post = self.post(view, other, op, body, via);
+            let second = self.land(&view.zones[other].name, post, via).await;
+            // One that failed as well says nothing more than the first.
+            if second.is_ok() {
+                (from, answer) = (other, second);
+            }
+        }
+        let (status, mut body) = answer?;
+        if status == Status::Lease {
+            // Which zone it is from, for the LEASESET.
+            let mut token = BytesMut::from(body);
+            token.put_u32_le(zone_hash(&view.zones[from].name));
+            body = token.freeze();
+        }
+        Ok((status, body))
+    }
+
+    async fn write(self: &Arc<Self>, view: &View, op: Op, body: Body, via: &Via) -> Result<Answer> {
+        let own = self.own(view);
+        let post = self.post(view, own, op, body.clone(), via);
+        let mut behind: Vec<_> = self
+            .others(view, own)
+            .into_iter()
+            .map(|at| (at, self.behind(view, at, op, body.clone(), via)))
+            .collect();
+        let answer = self.land(&view.zones[own].name, post, via).await?;
+        // The own zone does not have what a read would find in the other: a
+        // counter, say, which only the home zone keeps.
+        if answer.0 == Status::NotFound
+            && let Some(other) = self.other(view, own)
+            && let Some(at) = behind.iter().position(|(at, _)| *at == other)
+            && let Some(second) = behind.swap_remove(at).1
+            && let Ok(second) = joined(second.await)
+        {
+            return Ok(second);
+        }
+        Ok(answer)
+    }
+
+    async fn del(self: &Arc<Self>, view: &View, body: Body, via: &Via) -> Result<Answer> {
+        let mut zones = self.others(view, usize::MAX);
+        if zones.is_empty() {
+            zones.push(self.own(view));
+        }
+        let mut tasks = JoinSet::new();
+        for at in zones {
+            let post = self.post(view, at, Op::Del, body.clone(), via);
+            let (inner, zone, via) = (self.clone(), view.zones[at].name.clone(), via.clone());
+            tasks.spawn(async move { inner.land(&zone, post, &via).await });
+        }
+        // Every one is waited for: the one that fails may not be the last to
+        // delete it.
+        let mut deleted = Ok((Status::NotFound, Bytes::new()));
+        while let Some(result) = tasks.join_next().await {
+            match (joined(result), &deleted) {
+                (Ok(answer), Ok((Status::NotFound, _))) => deleted = Ok(answer),
+                (Err(e), Ok(_)) => deleted = Err(e),
+                _ => {}
+            }
+        }
+        deleted
+    }
+
+    async fn lease_set(self: &Arc<Self>, view: Arc<View>, body: Body, via: Via) -> Result<Answer> {
+        let Via::Lease(hash) = via else {
+            unreachable!("a lease is stored by its token");
+        };
+        let given = |z: &crate::cluster::Zone| zone_hash(&z.name) == hash;
+        let at = match view.zones.iter().position(given) {
+            Some(at) => at,
+            // A token that was not a client's.
+            None if hash == 0 => self.own(&view),
+            // The zone is gone, and its leases with it.
+            None => return Ok((Status::NotFound, Bytes::new())),
+        };
+        let others = self.others(&view, at);
+        if others.is_empty() {
+            let post = self.post(&view, at, Op::LeaseSet, body, &via);
+            return self.land(&view.zones[at].name, post, &via).await;
+        }
+        // Without the lease, and with the value as it is.
+        let l = wire::lease_set_body(&body)?;
+        let (op, plain) = plain_set(l.key, l.value, l.ttl_ms, l.early_ms);
+        let post = self.post(&view, at, Op::LeaseSet, body, &via);
+        // On its own, as above.
+        let inner = self.clone();
+        let all = tokio::spawn(async move {
+            let result = inner.land(&view.zones[at].name, post, &via).await;
+            if matches!(result, Ok((Status::Ok, _))) {
+                for at in others {
+                    inner.behind(&view, at, op, plain.clone(), &Via::Key);
+                }
+            }
+            result
+        });
+        joined(all.await)
+    }
+}
+
+/// The zone whose name sorts first.
+const HOME: usize = 0;
+
+/// No server ever said who it is.
+fn nobody() -> Error {
+    Error::Identity("no server of the cluster has said who it is yet".into())
+}
+
+/// The SET, SETEX or SETXF that stores what a LEASESET did.
+fn plain_set(key: &[u8], value: &[u8], ttl: u64, early: u32) -> (Op, Body) {
+    match (ttl, early) {
+        (0, _) => (Op::Set, wire::encode_set(key, value).into()),
+        (ttl, 0) => (Op::SetEx, wire::encode_set_ex(key, value, ttl).into()),
+        (ttl, early) => (
+            Op::SetXf,
+            wire::encode_set_xf(key, value, ttl, early).into(),
+        ),
+    }
+}
+
+/// A request nobody waits for, counted against its server's share until it is
+/// done.
+struct Behind {
+    seat: Arc<Seat>,
+    size: usize,
+    count: tokio::sync::watch::Sender<usize>,
+}
+
+impl Behind {
+    /// `None` if the server has too much queued already.
+    fn hold(inner: &Inner, seat: &Arc<Seat>, size: usize) -> Option<Self> {
+        let queued = &seat.node.behind;
+        let before = queued.fetch_add(size, Relaxed);
+        // One that is larger than the limit goes when nothing else is there.
+        if before > 0 && before + size > BEHIND_MAX {
+            queued.fetch_sub(size, Relaxed);
+            #[cfg(feature = "tracing")]
+            tracing::warn!(server = %seat.name, zone = %seat.zone, "a write was left out: too many are queued");
+            return None;
+        }
+        inner.behind.send_modify(|n| *n += 1);
+        Some(Self {
+            seat: seat.clone(),
+            size,
+            count: inner.behind.clone(),
+        })
+    }
+}
+
+impl Drop for Behind {
+    fn drop(&mut self) {
+        self.seat.node.behind.fetch_sub(self.size, Relaxed);
+        self.count.send_modify(|n| *n -= 1);
+    }
+}
+
+impl Cluster {
+    /// One request, boxed: what an awaited builder runs. `key` is the one it
+    /// is about, or for a TAKE the one that places it.
+    pub(crate) fn send<'a, T: 'a>(
+        &'a self,
+        key: &[u8],
+        op: Op,
+        body: Body,
+        via: Via,
+        decode: Decode<T>,
+    ) -> Pending<'a, T> {
+        match self.only(key, op) {
+            Some(seat) => Box::pin(self.call(seat, op, body, via, decode)),
+            None => Box::pin(self.across(op, body, via, decode)),
+        }
+    }
+
+    /// The server a request goes to in a cluster of one zone, where that is
+    /// all there is to it. A lease has to know its zone even so.
+    fn only(&self, key: &[u8], op: Op) -> Option<Arc<Seat>> {
+        let inner = &self.inner;
+        inner.with_view(|view| match &*view.zones {
+            [zone] if !matches!(op, Op::LeaseGet | Op::LeaseSet) => {
+                let (_, seat, _) = inner.seat(zone, key, &|| inner.now())?;
+                Some(seat.clone())
+            }
+            _ => None,
+        })
+    }
+
+    async fn call<T>(
+        &self,
+        seat: Arc<Seat>,
+        op: Op,
+        body: Body,
+        via: Via,
+        decode: Decode<T>,
+    ) -> Result<T> {
+        match Post::new(&seat, op, body).land(&self.inner, false).await {
+            Ok(result) => result.and_then(|(status, body)| decode(status, body)),
+            Err(Moved(body)) => {
+                self.inner.settle().await;
+                Box::pin(self.across(op, body, via, decode)).await
+            }
+        }
+    }
+
+    async fn across<T>(&self, op: Op, body: Body, via: Via, decode: Decode<T>) -> Result<T> {
+        let (status, body) = self.inner.answer(op, body, via).await?;
+        decode(status, body)
+    }
+
+    /// Wait until every zone has answered the writes and deletes that calls
+    /// did not wait for: before a process that wrote something ends, say. A
+    /// zone that failed one has missed it all the same.
+    pub async fn flush(&self) {
+        let mut behind = self.inner.behind.subscribe();
+        // The sender is in `self`.
+        let _ = behind.wait_for(|n| *n == 0).await;
+    }
+
+    /// Send every item of `batch` where it would go alone (one request per
+    /// server, all at once) and answer each slot in build order.
+    ///
+    /// The call fails if any request does whose answer it needs: with one
+    /// zone, that of any server. That is all-or-nothing about the servers, not
+    /// the writes: those that answered have applied their share. An empty
+    /// batch asks nobody.
+    ///
+    /// Items for one key are applied in build order. With several zones an
+    /// item may have to wait for what came of an earlier one for the same key
+    /// (a get after an incr, say), which takes the batch another round trip.
+    pub async fn batch(&self, batch: Batch) -> Result<Outcome> {
+        let n = batch.len();
+        if n > wire::MAX_ITEMS {
+            return Err(Error::TooManyItems(n));
+        }
+        let inner = &self.inner;
+        let body = batch.finish(inner.compress_above)?;
+        if n == 0 {
+            return Ok(Outcome {
+                body: Bytes::new(),
+                index: Box::new([]),
+            });
+        }
+        let view = inner.view();
+        if view.zones.len() == 1 {
+            // Where every item goes, before anything is re-encoded: a batch
+            // whose keys all land on one server is sent exactly as it was
+            // built.
+            if let Some(seat) = inner.whole(&view, &body)? {
+                return match Post::new(&seat, Op::Batch, body.into())
+                    .land(inner, false)
+                    .await
+                {
+                    Ok(result) => Outcome::of(result?.1, n),
+                    Err(Moved(body)) => {
+                        inner.settle().await;
+                        Box::pin(inner.batch(&body)).await
+                    }
+                };
+            }
+        }
+        if view.zones.len() == 1 {
+            return inner.batch(&body).await;
+        }
+        // On its own: a caller that stops waiting must not leave copies of
+        // what it changed at home.
+        let inner = inner.clone();
+        joined(tokio::spawn(async move { inner.batch(&body).await }).await)
+    }
+}
+
+/// The share of a batch that goes to one server.
+struct Parcel {
+    zone: usize,
+    seat: Arc<Seat>,
+    enc: wire::BatchEncoder,
+    /// Where in the batch its items came from.
+    items: Vec<u32>,
+    /// Whether an answer in it is waited for.
+    awaited: bool,
+}
+
+/// The shares of a batch, by zone and server.
+#[derive(Default)]
+struct Parcels(BTreeMap<(usize, usize), Parcel>);
+
+impl Parcels {
+    /// Put item `i` in the parcel for the server of zone `zone` that has its
+    /// key. `false` if the zone has none.
+    fn add(
+        &mut self,
+        inner: &Inner,
+        view: &View,
+        zone: usize,
+        (i, op, item): (u32, u8, &[u8]),
+        awaited: bool,
+        now: &impl Fn() -> u64,
+    ) -> bool {
+        // An item that does not parse routes by its whole body, so that the
+        // server it lands on refuses it.
+        let key = wire::key_of(op, item);
+        let Some((at, seat, _)) = inner.seat(&view.zones[zone], key, now) else {
+            return false;
+        };
+        let parcel = self.0.entry((zone, at)).or_insert_with(|| Parcel {
+            zone,
+            seat: seat.clone(),
+            enc: wire::BatchEncoder::default(),
+            items: Vec::new(),
+            awaited: false,
+        });
+        parcel.enc.push(op, item);
+        parcel.items.push(i);
+        parcel.awaited |= awaited;
+        true
+    }
+}
+
+/// What came of the items of a batch in each zone they were sent to.
+struct Replies {
+    /// The items' replies from the first zone, then from the second, ...
+    got: Vec<Option<(u8, Bytes)>>,
+    items: usize,
+    failed: Option<Error>,
+}
+
+impl Replies {
+    fn new(view: &View, items: usize) -> Self {
+        Self {
+            got: vec![None; view.zones.len() * items],
+            items,
+            failed: None,
+        }
+    }
+
+    fn at(&self, zone: usize, item: u32) -> Option<&(u8, Bytes)> {
+        self.got[zone * self.items + item as usize].as_ref()
+    }
+}
+
+/// What an awaited parcel came to: its zone, its items, and their replies.
+type Landed = (usize, Vec<u32>, Result<Bytes>);
+
+impl Inner {
+    /// The one server of a cluster of one zone that has every key in `body`,
+    /// if there is one.
+    fn whole(&self, view: &View, body: &Bytes) -> Result<Option<Arc<Seat>>> {
+        // One clock reading serves the whole batch, taken only if some server
+        // is out of the ring.
+        let clock = OnceCell::new();
+        let now = || *clock.get_or_init(|| self.now());
+        let mut only: Option<(usize, &Arc<Seat>)> = None;
+        for (op, item) in wire::frames(body)? {
+            let Some((at, seat, _)) = self.seat(&view.zones[0], wire::key_of(op, item), &now)
+            else {
+                return Ok(None);
+            };
+            if only.is_some_and(|(first, _)| first != at) {
+                return Ok(None);
+            }
+            only = Some((at, seat));
+        }
+        Ok(only.map(|(_, seat)| seat.clone()))
+    }
+
+    /// A batch in as many parcels as it takes.
+    async fn batch(self: &Arc<Self>, body: &[u8]) -> Result<Outcome> {
+        let items: Vec<(u8, &[u8])> = wire::frames(body)?.collect();
+        let mut answers: Vec<(u8, Bytes)> = Vec::with_capacity(items.len());
+        while answers.len() < items.len() {
+            let start = answers.len();
+            let view = self.view();
+            let end = start + stage(&items[start..], view.zones.len() > 1);
+            self.stage(&view, &items[start..end], &mut answers).await?;
+        }
+        // Copied into one buffer the outcome indexes, so slots read as if one
+        // server had answered.
+        let total = answers.iter().map(|(_, b)| b.len()).sum();
+        if total > u32::MAX as usize {
+            return Err(Error::ResponseTooLarge(total));
+        }
+        let mut merged = BytesMut::with_capacity(total);
+        let index = answers
+            .iter()
+            .map(|(status, body)| {
+                let at = merged.len() as u32;
+                merged.put_slice(body);
+                (*status, at, body.len() as u32)
+            })
+            .collect();
+        Ok(Outcome {
+            body: merged.freeze(),
+            index,
+        })
+    }
+
+    /// Items of which none depends on what comes of another: they all go out
+    /// at once, and `answers` gets theirs.
+    async fn stage(
+        self: &Arc<Self>,
+        view: &View,
+        items: &[(u8, &[u8])],
+        answers: &mut Vec<(u8, Bytes)>,
+    ) -> Result<()> {
+        if view.zones.is_empty() {
+            return Err(nobody());
+        }
+        let own = self.own(view);
+        let other = self.other(view, own);
+        let up = self.others(view, usize::MAX);
+        let all = || (0u32..).zip(items).map(|(i, &(op, item))| (i, op, item));
+        let parcels = {
+            let clock = OnceCell::new();
+            let now = || *clock.get_or_init(|| self.now());
+            let mut parcels = Parcels::default();
+            for item in all() {
+                let mut to = |zone, awaited| {
+                    if parcels.add(self, view, zone, item, awaited, &now) {
+                        Ok(())
+                    } else {
+                        Err(Error::Identity(format!(
+                            "no server of zone {:?} can be used: they were refused",
+                            view.zones[zone].name
+                        )))
+                    }
+                };
+                match kind(item.1) {
+                    Kind::Read => to(own, true)?,
+                    Kind::Home => to(HOME, true)?,
+                    Kind::Write => {
+                        to(own, true)?;
+                        // EXPIRE and PERSIST may need what the other says.
+                        let asks = matches!(Op::from_u8(item.1), Some(Op::Expire | Op::Persist));
+                        for &zone in up.iter().filter(|&&zone| zone != own) {
+                            to(zone, asks && other == Some(zone))?;
+                        }
+                    }
+                    Kind::Del if up.is_empty() => to(own, true)?,
+                    Kind::Del => {
+                        for &zone in &up {
+                            to(zone, true)?;
+                        }
+                    }
+                }
+            }
+            parcels
+        };
+        let mut replies = Replies::new(view, items.len());
+        self.deliver(view, parcels, &mut replies).await;
+
+        // Reads that found nothing in the own zone ask the other.
+        let missed = |r: Option<&(u8, Bytes)>| r.is_none_or(|(s, _)| *s == Status::NotFound as u8);
+        if let Some(other) = other {
+            let mut parcels = Parcels::default();
+            let now = || self.now();
+            for item in all().filter(|item| matches!(kind(item.1), Kind::Read)) {
+                if missed(replies.at(own, item.0)) {
+                    parcels.add(self, view, other, item, true, &now);
+                }
+            }
+            if !parcels.0.is_empty() {
+                self.deliver(view, parcels, &mut replies).await;
+            }
+        }
+
+        // What changed at home is gone from the other zones.
+        let mut parcels = Parcels::default();
+        let start = answers.len();
+        let mut lost = false;
+        for (i, op, item) in all() {
+            let at = |zone: usize| replies.at(zone, i);
+            let first = |zones: &mut dyn Iterator<Item = usize>| {
+                let mut found = None;
+                for zone in zones {
+                    let reply = at(zone);
+                    if !missed(reply) {
+                        return reply;
+                    }
+                    found = found.or(reply);
+                }
+                found
+            };
+            let answer = match kind(op) {
+                Kind::Home => at(HOME),
+                Kind::Read => first(&mut std::iter::once(own).chain(other)),
+                // The own zone has to have it, whatever the others say.
+                Kind::Write => at(own).and_then(|_| first(&mut std::iter::once(own).chain(other))),
+                Kind::Del if up.is_empty() => at(own),
+                Kind::Del if up.iter().all(|&zone| at(zone).is_some()) => {
+                    first(&mut up.iter().copied())
+                }
+                Kind::Del => None,
+            };
+            let known = answer.and_then(|(status, _)| Status::from_u8(*status));
+            let result = match &replies.failed {
+                Some(e) if answer.is_none() => Err(e),
+                _ => Ok(known.unwrap_or(Status::NotFound)),
+            };
+            if let Some(op) = Op::from_u8(op)
+                && outdates(op, result)
+            {
+                let key = wire::key_of(op as u8, item);
+                for &zone in up.iter().filter(|&&zone| zone != HOME) {
+                    let del = (i, Op::Del as u8, key);
+                    parcels.add(self, view, zone, del, false, &|| self.now());
+                }
+            }
+            match answer {
+                Some(answer) => answers.push(answer.clone()),
+                None => lost = true,
+            }
+        }
+        self.deliver(view, parcels, &mut replies).await;
+        if lost {
+            answers.truncate(start);
+            return Err(replies.failed.unwrap_or(Error::Closed));
+        }
+        Ok(())
+    }
+
+    /// Send every parcel, and wait for those that are waited for.
+    async fn deliver(self: &Arc<Self>, view: &View, parcels: Parcels, replies: &mut Replies) {
+        let mut tasks = JoinSet::new();
+        for (_, parcel) in parcels.0 {
+            let Parcel {
+                zone,
+                seat,
+                enc,
+                items,
+                awaited,
+            } = parcel;
+            let body = Body::from(enc.finish());
+            if !awaited {
+                self.parcel_behind(&seat, body);
+                continue;
+            }
+            let post = Post::new(&seat, Op::Batch, body);
+            let inner = self.clone();
+            let name = view.zones[zone].name.clone();
+            tasks.spawn(async move { inner.land_parcel(name, zone, post, items, MOVES).await });
+        }
+        // Every server is waited for even after one fails: each is applying
+        // its share.
+        while let Some(landed) = tasks.join_next().await {
+            for (zone, items, result) in joined(landed) {
+                let read = result.and_then(|body| {
+                    let n = items.len();
+                    let outcome = Outcome::of(body, n)?;
+                    for (&i, &(status, at, len)) in items.iter().zip(&outcome.index) {
+                        let (at, len) = (at as usize, len as usize);
+                        let body = outcome.body.slice(at..at + len);
+                        replies.got[zone * replies.items + i as usize] = Some((status, body));
+                    }
+                    Ok(())
+                });
+                if let Err(e) = read {
+                    replies.failed.get_or_insert(e);
+                }
+            }
+        }
+    }
+
+    fn parcel_behind(self: &Arc<Self>, seat: &Arc<Seat>, body: Body) {
+        let now = self.now();
+        if !seat.node.is_up(|| now) {
+            return;
+        }
+        let Some(held) = Behind::hold(self, seat, REQUEST_SIZE + body.len()) else {
+            return;
+        };
+        let post = Post::new(seat, Op::Batch, body);
+        let inner = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let Post { seat, op, started } = post;
+            let client = &seat.node.client;
+            let landed = client.finish(started, Some(seat.who), op, true).await;
+            if let Some(inner) = inner.upgrade() {
+                inner.note(&seat.node, &landed.unwrap_or(Err(Error::Closed)));
+            }
+            drop(held);
+        });
+    }
+
+    /// The answer to a parcel; one whose server is another by now is split
+    /// anew over those of its zone.
+    fn land_parcel(
+        self: Arc<Self>,
+        name: Box<str>,
+        zone: usize,
+        post: Post,
+        items: Vec<u32>,
+        moves: usize,
+    ) -> Pin<Box<dyn Future<Output = Vec<Landed>> + Send>> {
+        // Boxed by type: it calls itself.
+        Box::pin(async move {
+            let body = match post.land(&self, false).await {
+                Ok(result) => return vec![(zone, items, result.map(|(_, body)| body))],
+                Err(Moved(body)) => body,
+            };
+            self.settle().await;
+            let mut landed = Vec::new();
+            let parcels = {
+                let view = self.view();
+                let at = view.zones.iter().position(|z| z.name == name);
+                let mut parcels = Parcels::default();
+                let mut placed = moves > 0;
+                if let (true, Some(at), Ok(frames)) = (placed, at, wire::frames(&body)) {
+                    for ((op, item), &i) in frames.zip(&items) {
+                        placed &=
+                            parcels.add(&self, &view, at, (i, op, item), true, &|| self.now());
+                    }
+                } else {
+                    placed = false;
+                }
+                if !placed {
+                    return vec![(zone, items, Err(Error::Closed))];
+                }
+                parcels
+            };
+            for (_, parcel) in parcels.0 {
+                let post = Post::new(&parcel.seat, Op::Batch, parcel.enc.finish().into());
+                let inner = self.clone();
+                let landing = inner.land_parcel(name.clone(), zone, post, parcel.items, moves - 1);
+                landed.extend(landing.await);
+            }
+            landed
+        })
+    }
+}
+
+/// How a batch item goes; see the module's table.
+#[derive(Clone, Copy)]
+enum Kind {
+    Read,
+    Write,
+    Del,
+    Home,
+}
+
+fn kind(op: u8) -> Kind {
+    match Op::from_u8(op) {
+        Some(Op::Set | Op::SetEx | Op::SetXf | Op::Expire | Op::Persist) => Kind::Write,
+        Some(Op::Del) => Kind::Del,
+        Some(Op::Add | Op::GetDel | Op::Incr | Op::Decr) => Kind::Home,
+        // A batch has no other items: see `Batch`.
+        _ => Kind::Read,
+    }
+}
+
+/// How many of `items` can go out at once, with several zones or one.
+///
+/// The items for one key are applied in order, which takes more than sending
+/// them in order when an item is not done with its first answer: a read that
+/// may go on to another zone must not find there what a later write put, and
+/// what follows a change at home must wait for the other zones to be told.
+fn stage(items: &[(u8, &[u8])], zones: bool) -> usize {
+    if !zones {
+        return items.len();
+    }
+    let (mut read, mut changed) = (HashSet::new(), HashSet::new());
+    for (i, &(op, item)) in items.iter().enumerate() {
+        let key = wire::key_of(op, item);
+        let kind = kind(op);
+        let at_home = matches!(kind, Kind::Home);
+        // Two in a row at home are in order there, and tell the others alike.
+        if changed.contains(key) && !at_home || read.contains(key) && !matches!(kind, Kind::Read) {
+            return i;
+        }
+        match kind {
+            Kind::Read => _ = read.insert(key),
+            Kind::Home => _ = changed.insert(key),
+            Kind::Write | Kind::Del => {}
+        }
+    }
+    items.len()
+}

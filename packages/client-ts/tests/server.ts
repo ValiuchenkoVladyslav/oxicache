@@ -90,6 +90,9 @@ function listening(
 }
 
 export interface TestServer {
+  /** What it is called, and the zone it is in. */
+  name: string;
+  zone: string;
   port: number;
   httpPort: number;
   /** Where the HTTP listener is, as `http()` takes it; `tls` when started
@@ -100,17 +103,22 @@ export interface TestServer {
   stop(): Promise<void>;
 }
 
+let started = 0;
+
 /**
  * Start a server on loopback ports of its own choosing (TCP and HTTP) and wait
  * until it is listening: a port picked here could be taken by the time the
  * server binds it. `env` adds to or overrides its `OXICACHE_*` defaults (token
- * `any`); `port` pins the TCP port, so a restart lands where a client expects.
+ * `any`, zone `a`, and a name no other has); `port` pins the TCP port, so a restart lands where a client expects.
  */
 export async function startServer(
   env: Record<string, string> = {},
   port = 0,
 ): Promise<TestServer> {
   await build();
+  started++;
+  const { OXICACHE_NAME: name = `s${started}`, OXICACHE_ZONE: zone = "a" } =
+    env;
   const proc = Bun.spawn([bin], {
     cwd: root,
     stdout: "pipe",
@@ -125,6 +133,8 @@ export async function startServer(
       OXICACHE_CAPACITY: "256M",
       OXICACHE_TOKEN: "any",
       ...env,
+      OXICACHE_NAME: name,
+      OXICACHE_ZONE: zone,
     },
   });
   const stop = async () => {
@@ -135,6 +145,8 @@ export async function startServer(
     const bound = await listening(proc.stdout);
     return {
       ...bound,
+      name,
+      zone,
       http: {
         host: "127.0.0.1",
         port: bound.httpPort,

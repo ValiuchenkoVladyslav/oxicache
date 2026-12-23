@@ -49,7 +49,7 @@ report() {
 
 oxi() {
   local conns=$1 pipe=$2 S
-  taskset -c "$SERVER_CPU" $OXI/oxicache-server --token t --tcp-addr 127.0.0.1:4433 \
+  OXICACHE_ZONE=a taskset -c "$SERVER_CPU" $OXI/oxicache-server --token t --tcp-addr 127.0.0.1:4433 \
     --capacity 2G >/dev/null 2>&1 & S=$!
   sleep 0.5
   on_load $OXI/oxicache-cli --token t bench --conns 64 --pipeline 16 --batch 16 \
