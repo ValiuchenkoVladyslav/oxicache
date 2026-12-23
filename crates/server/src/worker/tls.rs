@@ -67,9 +67,12 @@ impl Tls {
 
     /// Whether the peer's ClientHello is still to be answered: by far the most
     /// expensive thing a connection can ask for, with a key agreement and a
-    /// signature.
+    /// signature. A resumed session of TLS 1.2, which an embedder's
+    /// configuration may allow, is done without the former.
     pub(super) fn wants_hello(&self) -> bool {
-        self.conn.negotiated_key_exchange_group().is_none() && !self.failed
+        self.conn.is_handshaking()
+            && self.conn.negotiated_key_exchange_group().is_none()
+            && !self.failed
     }
 
     /// Keep `data` for [`take_held`](Self::take_held). `false` if there is

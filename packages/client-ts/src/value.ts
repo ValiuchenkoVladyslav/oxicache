@@ -84,8 +84,16 @@ codec.register({
  */
 interface EncoderInternals {
   encode(object: unknown): Uint8Array;
+  doEncode(object: unknown, depth: number): void;
   encodeObject(object: unknown, depth: number): void;
+  encodeMap(object: Record<string, unknown>, depth: number): void;
+  encodeString(object: string): void;
   encodeBigInt64(object: bigint): void;
+  writeU8(value: number): void;
+  writeU16(value: number): void;
+  writeU32(value: number): void;
+  bytes: Uint8Array;
+  pos: number;
 }
 interface DecoderInternals {
   decode(bytes: Uint8Array): unknown;
@@ -116,6 +124,43 @@ class ValueEncoder extends BaseEncoder {
       throw new RangeError("an invalid Date cannot be stored");
     } else {
       super.encodeObject(object, depth);
+    }
+  }
+  /**
+   * Without the properties that are `undefined`, as JSON does: an optional one
+   * that was not set would come back as `null`, which its type does not allow.
+   * The library's own option for that reads every property twice.
+   */
+  override encodeMap(object: Record<string, unknown>, depth: number): void {
+    const keys = Object.keys(object);
+    const head = this.pos;
+    let size = keys.length;
+    this.writeMapSize(size, size);
+    for (const key of keys) {
+      const value = object[key];
+      if (value === undefined) {
+        size--;
+      } else {
+        this.encodeString(key);
+        this.doEncode(value, depth + 1);
+      }
+    }
+    if (size === keys.length) return;
+    const end = this.pos;
+    this.pos = head;
+    this.writeMapSize(size, keys.length);
+    this.pos = end;
+  }
+  /** The head of a map of `size` entries, in the form that one of `room` takes. */
+  private writeMapSize(size: number, room: number): void {
+    if (room < 16) {
+      this.writeU8(0x80 + size);
+    } else if (room < 0x10000) {
+      this.writeU8(0xde);
+      this.writeU16(size);
+    } else {
+      this.writeU8(0xdf);
+      this.writeU32(size);
     }
   }
   clone(): ValueEncoder {
@@ -221,10 +266,18 @@ function propertyName(this: DecoderInternals, key: unknown): string | number {
   );
 }
 
+/** The largest buffer the encoder keeps for good, in bytes. */
+const ENCODER_KEPT = 8 << 20;
+/** After how many values that did not need it a larger one goes: one made anew
+ * for each of a row of large values costs more than all else about them. */
+const ENCODER_SPARED = 64;
+
 // Shared instances: the per-call `encode`/`decode` helpers build a fresh
 // Encoder (2 KiB buffer) or Decoder per value, costing more than small values
 // themselves. Reentrant use is safe: the library clones itself when re-entered.
-const encoder = new ValueEncoder({ extensionCodec: codec });
+let encoder = new ValueEncoder({ extensionCodec: codec });
+/** The values in a row that the large buffer of `encoder` was not needed for. */
+let spared = 0;
 const decoder = new ValueDecoder({
   extensionCodec: codec,
   mapKeyConverter: propertyName,
@@ -232,10 +285,18 @@ const decoder = new ValueDecoder({
 
 /**
  * Encode a value as MessagePack (plain, readable by any decoder; `bigint` as
- * int64/uint64 or via {@link BIGINT_EXT}).
+ * int64/uint64 or via {@link BIGINT_EXT}). A property that is `undefined` is
+ * left out.
  */
 export function encodeValue(value: unknown): Uint8Array {
-  return encoder.encode(value);
+  // One grown for a large value, up to twice its size, is not kept for good.
+  if (encoder.bytes.length > ENCODER_KEPT && ++spared > ENCODER_SPARED) {
+    encoder = new ValueEncoder({ extensionCodec: codec });
+    spared = 0;
+  }
+  const bytes = encoder.encode(value);
+  if (bytes.length > ENCODER_KEPT / 2) spared = 0;
+  return bytes;
 }
 
 /**

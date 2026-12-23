@@ -16,7 +16,7 @@ use clap::Parser;
 use clap::builder::NonEmptyStringValueParser;
 use oxicache_core::Snapshot;
 use oxicache_server::tls::Certificate;
-use oxicache_server::{Cache, Error, Options, Server};
+use oxicache_server::{Cache, Error, Options, Running, Server};
 use tracing::{error, info, warn};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -173,16 +173,19 @@ fn run() -> Result<()> {
     let cache = Arc::new(cache);
     // Reclaims expired entries nobody reads, and fits the entries' memory
     // into the capacity (`Cache::rebalance`).
-    oxicache_core::spawn_crawler(&cache);
+    let crawler = oxicache_core::spawn_crawler(&cache);
     // One `Options` for all listeners, so they share one connection budget.
     let opts = Options::new(args.token.clone())
         .identity(&name, &args.zone)
         .idle_timeout(Some(Duration::from_secs(args.idle_timeout.get())))
         .max_connections(args.max_conns)
         .tls(tls.as_ref().map(Certificate::config));
-    let served = serve(&args, shards, &cache, opts, tls.as_ref(), &signals);
-    // Also when a listener could not be bound: the file it was loaded from
-    // is gone.
+    let served = match crawler {
+        Ok(_) => serve(&args, shards, &cache, opts, tls.as_ref(), &signals),
+        Err(e) => Err(format!("starting a thread: {e}").into()),
+    };
+    // Also when a thread could not be started or a listener bound: the file
+    // it was loaded from is gone.
     let saved = snapshot.map_or(Ok(()), |s| save(cache, &s).map_err(failed));
     if served.is_err()
         && let Err(e) = &saved
@@ -274,8 +277,7 @@ fn serve(
         "cache ready"
     );
 
-    let server = server.start();
-    let others: Vec<_> = [http, unix]
+    let running = [Some(server), http, unix]
         .into_iter()
         .flatten()
         .map(Server::start)
@@ -288,13 +290,7 @@ fn serve(
         }
     };
     info!(signal, "shutting down");
-    // All drain at once, so that none waits for a slower one.
-    std::thread::scope(|s| {
-        for o in others {
-            s.spawn(|| o.shutdown());
-        }
-        server.shutdown();
-    });
+    Running::shutdown_all(running);
     Ok(())
 }
 

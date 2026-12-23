@@ -145,6 +145,20 @@ describe("tcp transport e2e", () => {
     await server.stop();
   });
 
+  test("a large answer does not leave its buffer with the connection", async () => {
+    const t = await dial(server, { silenceMs: 1000 });
+    const { link } = t as unknown as {
+      link: { reader: { buf: Uint8Array } };
+    };
+    const c = await over(t);
+    await c.set("large", new Uint8Array(20 << 20));
+    expect((await c.get<Uint8Array>("large"))?.length).toBe(20 << 20);
+    await until(() => link.reader.buf.length <= 256 << 10);
+    expect((await c.get<Uint8Array>("large"))?.length).toBe(20 << 20);
+    await c.del("large");
+    c.close();
+  });
+
   test("a miss is leased to one caller; a delete voids the refill", async () => {
     const c = await connect(server);
     const won = await c.get<number>("lease:k", { lease: 10_000 });

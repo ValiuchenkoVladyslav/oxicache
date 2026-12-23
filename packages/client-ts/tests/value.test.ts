@@ -124,6 +124,32 @@ describe("value codec", () => {
     expect(rt(new P(1, 2))).toEqual({ x: 1, y: 2 });
   });
 
+  test("a property that is undefined is left out", () => {
+    class User {
+      // Every instance has it, set or not.
+      nick?: string;
+      constructor(public id: number) {}
+    }
+    const back = rt(new User(7));
+    expect(back.nick).toBeUndefined();
+    expect(Object.keys(back)).toEqual(["id"]);
+    expect([...encodeValue({ a: undefined, b: { c: undefined } })]).toEqual([
+      0x81, 0xa1, 0x62, 0x80,
+    ]);
+    // In every form of a map's length, and with more behind it.
+    for (const n of [15, 16, 17, 0xffff, 0x10000]) {
+      const some = Array.from({ length: n }, (_, i) => [`k${i}`, i] as const);
+      const holes = Object.fromEntries(
+        some.map(([k, i]) => [k, i % 3 === 0 ? undefined : i]),
+      );
+      const filled = Object.fromEntries(some.filter(([, i]) => i % 3 !== 0));
+      expect(rt<unknown>([holes, "next"])).toEqual([filled, "next"]);
+      expect(Object.keys(rt(holes))).toEqual(Object.keys(filled));
+    }
+    // An array has a place for it.
+    expect(rt<unknown>([undefined, 1])).toEqual([null, 1]);
+  });
+
   test("bigints travel as a decimal-string extension of any size", () => {
     const huge = 2n ** 200n + 7n;
     expect(rt(huge)).toBe(huge);
@@ -219,6 +245,26 @@ describe("value codec", () => {
     expect([...encodeValue(new Uint8Array([1, 2]))]).toEqual([
       0xc4, 0x02, 0x01, 0x02,
     ]);
+  });
+
+  test("a large value does not leave its buffer behind", () => {
+    const held = () => {
+      Bun.gc(true);
+      return process.memoryUsage().arrayBuffers;
+    };
+    const small = () => {
+      for (let i = 0; i < 100; i++) expect(rt(i)).toBe(i);
+    };
+    encodeValue("x".repeat(64 << 20));
+    // Not at once, as the next may be large too.
+    expect(held()).toBeGreaterThan(64 << 20);
+    small();
+    expect(held()).toBeLessThan(64 << 20);
+    // Nor does one that is refused halfway.
+    const wrong = ["x".repeat(64 << 20), () => 1];
+    expect(() => encodeValue(wrong)).toThrow();
+    small();
+    expect(held()).toBeLessThan(64 << 20);
   });
 
   test("decoding garbage throws", () => {

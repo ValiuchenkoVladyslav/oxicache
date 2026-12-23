@@ -177,6 +177,15 @@ interface Fill {
   readonly undecided: Promise<unknown>[];
 }
 
+/** What the next request for some keys waits for. */
+interface Turn {
+  readonly done: Promise<unknown>;
+  /** The keys, by zone. */
+  readonly tags: string[];
+  /** It is done, and stays only until those that waited have been sent. */
+  isOver: boolean;
+}
+
 /** One item of a batch. */
 interface Item {
   /** Its place among those sent together. */
@@ -294,7 +303,7 @@ export class ClusterTransport {
    * those that do, what is being sent again since its server is another one by
    * now, which a later request would overtake.
    */
-  private readonly last = new Map<string, Promise<unknown>>();
+  private readonly last = new Map<string, Turn>();
   /**
    * The lease sets under way, by key and in order: their value is still to be
    * written to the other zones, behind whatever this client asks for the key
@@ -673,12 +682,8 @@ export class ClusterTransport {
     sent: Promise<unknown>,
   ): void {
     if (seat.member.ordered || keys.length === 0) return;
-    const done = settled(sent);
-    const tags = keys.map((k) => tag(seat.zone, k));
-    for (const t of tags) this.last.set(t, done);
-    done.then(() => {
-      for (const t of tags) if (this.last.get(t) === done) this.last.delete(t);
-    });
+    const turn = this.turn(seat, keys, sent);
+    turn.done.then(() => this.end(turn));
   }
 
   /** The next request for one of `keys` waits for `sent`, which is on its way
@@ -690,17 +695,29 @@ export class ClusterTransport {
     sent: Promise<unknown>,
   ): void {
     if (!seat.member.ordered) return;
-    const done = settled(sent);
-    const tags = keys.map((k) => tag(seat.zone, k));
-    for (const t of tags) this.last.set(t, done);
-    done.then(() => {
+    const turn = this.turn(seat, keys, sent);
+    turn.done.then(() => {
+      turn.isOver = true;
       // Not before those that waited have been sent, or one that comes now
       // would overtake them.
-      setTimeout(() => {
-        for (const t of tags)
-          if (this.last.get(t) === done) this.last.delete(t);
-      });
+      setTimeout(() => this.end(turn));
     });
+  }
+
+  private turn(
+    seat: Seat,
+    keys: readonly Uint8Array[],
+    sent: Promise<unknown>,
+  ): Turn {
+    const tags = keys.map((k) => tag(seat.zone, k));
+    const turn = { done: settled(sent), tags, isOver: false };
+    for (const t of tags) this.last.set(t, turn);
+    return turn;
+  }
+
+  private end(turn: Turn): void {
+    for (const t of turn.tags)
+      if (this.last.get(t) === turn) this.last.delete(t);
   }
 
   /** What was sent to `seat` for one of `keys` and has to be done first, if
@@ -710,8 +727,22 @@ export class ClusterTransport {
     keys: readonly Uint8Array[],
   ): Promise<unknown> | null {
     if (this.last.size === 0) return null;
-    const waits = keys.flatMap((k) => this.last.get(tag(seat.zone, k)) ?? []);
-    return waits.length === 0 ? null : Promise.all(waits);
+    const turns = keys.flatMap((k) => this.last.get(tag(seat.zone, k)) ?? []);
+    const [first] = turns;
+    if (first === undefined) return null;
+    const all = Promise.all(turns.map((turn) => turn.done));
+    // The other keys of a batch wait with the one that has to, and what comes
+    // next for them is not to go ahead of it.
+    if (turns.some((turn) => !turn.isOver)) this.hold(seat, keys, all);
+    // No turn of its own: a key that is asked for all the time would never get
+    // out of this.
+    else
+      for (const t of keys.map((k) => tag(seat.zone, k)))
+        if (!this.last.has(t)) {
+          this.last.set(t, first);
+          first.tags.push(t);
+        }
+    return all;
   }
 
   /** Send a request to the server of `zone` that has `key` without waiting for
@@ -810,8 +841,14 @@ export class ClusterTransport {
     const [only] = zones;
     if (only === undefined) throw nobody();
     const seat = only.seats[0];
-    if (zones.length === 1 && only.seats.length === 1 && seat !== undefined) {
-      // The only server there is gets it whole, with no key looked at.
+    if (
+      zones.length === 1 &&
+      only.seats.length === 1 &&
+      seat !== undefined &&
+      this.last.size === 0
+    ) {
+      // The only server there is gets it whole, with no key looked at, unless
+      // something else is to go first.
       return this.servers.call(seat, frame, (e) => {
         const items = itemsOf(body);
         const sent = this.servers.moved(seat, EMPTY).then((next) => {
@@ -982,6 +1019,7 @@ export class ClusterTransport {
     { zone, seat, items }: Parcel,
     replies: Replies,
     moves: number,
+    isStale = false,
   ): Promise<void> {
     const since = performance.now();
     const wasUp = isZoneUp(zone, since);
@@ -1008,7 +1046,7 @@ export class ClusterTransport {
       const frame = encodeBatchOf(items.map((i) => i.raw));
       const reply = await this.servers.call<null>(seat, frame, (e) => {
         if (moves === 0) throw e;
-        return this.anew(e, seat, items, replies, moves);
+        return this.anew(e, seat, items, replies, moves, isStale);
       });
       if (reply === null) return;
       const got = decodeReplies(reply.body);
@@ -1022,7 +1060,14 @@ export class ClusterTransport {
         replies.set(zone, item.at, got[i]!);
       }
     } catch (e) {
-      if (!(e instanceof MovedError) && isLost(e, seat, wasUp))
+      const isMoved = e instanceof MovedError;
+      // As in `follow`: once more, wherever that may be by now.
+      if (isStale && moves > 0 && !isMoved && unreachable(e)) {
+        if (this.servers.givenUp(seat, since) === null)
+          await this.split(zone.name, items, replies, 1, true);
+        return;
+      }
+      if (!isMoved && isLost(e, seat, wasUp))
         for (const { at } of items) replies.lost.add(at);
       replies.fail(e);
     }
@@ -1069,7 +1114,7 @@ export class ClusterTransport {
     for (const item of items) parcels.add(there, item, true);
     await Promise.all(
       [...parcels.all.values()].map((p) =>
-        this.landParcel(p, replies, moves - 1),
+        this.landParcel(p, replies, moves - 1, isStale),
       ),
     );
     return true;

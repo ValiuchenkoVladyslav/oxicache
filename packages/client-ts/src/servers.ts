@@ -126,7 +126,8 @@ export class Member {
 
   /** Who the server said it is, the last time it did. */
   private said: Identity | null = null;
-  /** The shortest a ping took, in milliseconds. */
+  /** The shortest a ping took, in milliseconds, or any request where there is
+   * no connection for one to wait in line on. */
   fastest = Number.POSITIVE_INFINITY;
   /** Bytes of the requests to it that nobody waits for. */
   behind = 0;
@@ -214,13 +215,24 @@ export class Member {
     const t = await this.connect();
     const start = performance.now();
     await t.ping();
-    this.fastest = Math.min(this.fastest, performance.now() - start);
+    this.took(performance.now() - start);
     const { given, addr } = this.server;
     const is = t.identity;
     if (is === null)
       throw new IdentityError(`the server at ${addr} does not say who it is`);
     if (given !== null && !isSame(is, given)) throw new MovedError(is, given);
     this.answered();
+  }
+
+  /**
+   * Have it ready for requests. One that is given with its name and zone has its
+   * place already, and where there is no connection to make (`http`) nothing is
+   * left to ask: a client that lives for one request would wait for servers it
+   * has no use for. Each answer says who it is from.
+   */
+  async ready(): Promise<void> {
+    const t = await this.connect();
+    if (this.server.given === null || t.ordered) await this.ping();
   }
 
   /** Whether it answers in {@link JOIN_TIMEOUT_MS}. */
@@ -238,6 +250,11 @@ export class Member {
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  /** It took `ms` to answer. */
+  took(ms: number): void {
+    if (ms < this.fastest) this.fastest = ms;
   }
 
   /** The server answered something: it is up and past failures are forgiven. */
@@ -443,7 +460,8 @@ export class Servers {
   }
 
   /**
-   * Connect to every server at once, and find out who they are. One that is not
+   * Connect to every server at once, and find out who they are, unless that is
+   * known and there is no connection ({@link Member.ready}). One that is not
    * up by then starts out of the ring rather than costing its first keys a
    * timeout, and has its place when it answers.
    */
@@ -462,7 +480,7 @@ export class Servers {
       };
       wait(OPEN_TIMEOUT_MS);
       for (const m of members) {
-        m.ping().then(
+        m.ready().then(
           () => {
             waiting.delete(m);
             if (done) {
@@ -591,7 +609,9 @@ export class Servers {
     member.begin();
     try {
       transport = member.live() ?? (await member.connect());
+      const start = transport.ordered ? 0 : performance.now();
       const reply = await transport.request(frame, seat);
+      if (!transport.ordered) member.took(performance.now() - start);
       member.answered();
       return reply;
     } catch (e) {

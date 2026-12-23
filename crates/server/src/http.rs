@@ -136,12 +136,14 @@ impl h1::App for Api {
                 ctx: op as u8,
             },
             None => {
-                let text = if h.path == "/hotkeys" {
-                    metrics.hot.render()
+                Verdict::Respond(if h.path == "/hotkeys" {
+                    Response::new(200, metrics.hot.render(), false)
                 } else {
-                    metrics.render(cache, limit)
-                };
-                Verdict::Respond(Response::new(200, Bytes::from(text), false))
+                    // Prometheus takes no answer that does not say its format,
+                    // from version 3 on.
+                    Response::new(200, metrics.render(cache, limit), false)
+                        .with_headers("\r\ncontent-type: text/plain; version=0.0.4")
+                })
             }
         }
     }
@@ -567,6 +569,24 @@ mod tests {
         // The scheme is case-insensitive.
         let lower = [("Authorization", "bearer s3cret")];
         assert_eq!(call(&mut c, "POST", "/get", &lower, keys).await.0, 404);
+    }
+
+    /// Without it Prometheus 3 does not read them.
+    #[tokio::test]
+    async fn metrics_say_their_format() {
+        let s = server();
+        let mut c = connect(&s).await;
+        c.write_all(
+            b"GET /metrics HTTP/1.1\r\nhost: h\r\nauthorization: Bearer s3cret\r\nconnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut raw = String::new();
+        c.read_to_string(&mut raw).await.unwrap();
+        let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+        let format = "\r\ncontent-type: text/plain; version=0.0.4";
+        assert!(head.contains(format), "{head}");
+        assert!(body.starts_with("# HELP "), "{body}");
     }
 
     #[tokio::test]
