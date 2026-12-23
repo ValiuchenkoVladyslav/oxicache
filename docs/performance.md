@@ -5531,12 +5531,24 @@ the cache was, 50.2 % at 40 MiB and 46.0 % at 80, now 50.1 and 53.5 %. Of the ga
 28 MB moves by more than 0.1, down 0.23, and is recorded so in `expected.txt`. An evicting SET takes
 1.6 % longer for it (0.6 to 2.9), a GET no longer. 40 bytes a shard, none an entry.
 
+It is not free where one hit was judged well before. Over 12 hash seeds 10 of the gate's 26 rows without
+maintenance are lower for it, 6 higher and 10 level. Two things cost them, told apart by turning the parts
+off one by one:
+
+- The trials. With them on and what they find ignored, `burst`, `queue` and `decay` lose the same: 0.011
+  to 0.041 points. A trial that fails has held a slot for a pass.
+- What they find, on `busy` at 28 MB: 0.23 points, where the trials alone cost nothing.
+
+Nothing else of this round moves a row: the gate's numbers before the change are the base's to the digit,
+and those after it are the last ones.
+
 The gate would have let the change be undone: its workloads lost at most 0.08 points, and a row could
 lose 0.10. Now every row has to be exact, in both directions; for that a cache with a hash seed leaves
-the process's peak memory out of its maintenance. And `thrice` is a workload that shows the change plainly, new keys that are read twice and one in
-ten of them once more much later: 56.8 % of hits at 32 MiB, 55.5 % without the change. It was picked for
-telling the two apart and says nothing of how much other traffic gains. With one key in seven coming
-back the change costs 0.4 points there.
+the process's peak memory out of its maintenance. And `thrice` is a workload that shows the change
+plainly, new keys that are read twice and one in ten of them once more much later: 56.8 % of hits at
+32 MiB, 55.5 % without the change (at 28 MB in one shard it differs too much from seed to seed to say).
+It was picked for telling the two apart and says nothing of how much other traffic gains. With one key
+in seven coming back the change costs 0.4 points there.
 
 ### Tried and dropped
 
@@ -5557,6 +5569,9 @@ back the change costs 0.4 points there.
 | `max(idle, grown)` in `rebalance`; giving back 1/16 a tick | `scan` missed 53.7 % in place of 55.0, `busy` 3.8 points more in the one pair run; nothing. The cause is dealt with above |
 | Emptying a span for 1/8 of what moves, 1/32 or 1/64 | `zipf` 0.06 points worse; no better than 1/16 |
 | Splitting huge pages before `shed` gives back parts of them (`MADV_COLD`) | about 14 of 1,350 MiB, within the scatter |
+| Trials of one-hit entries one in 128, of tails one in 32 | `burst` and `queue` lose nothing (0.02 less), the unseen traces gain the same +1.00; but Twitter's 14 at 16 MiB gains 0.33 less, and `lfu` in 1.4 MB loses 0.15 |
+| Both one in 128 | the unseen traces +1.01, `decay` −0.01 for −0.04; `busy` at 32 MiB −0.30, as a change is noticed later |
+| Tails one in 128 while the answer is clear, or has not changed for 128 trials | `decay` −0.02 for −0.04; `busy` at 32 MiB −0.6 to −0.8 |
 | Never admitting on one hit | Meta +2.6, Wikipedia's uploads −2.3, `lfu` −2.4, `loop` −2.5 |
 | A fixed RECENT of 10 % | Meta up to +2.7, `shift` −20, `turn` −15 |
 | Two to four ghosts a free slot, or older ghosts | +0.1 on real traces, `busy` −1.5 to −3.5 |
