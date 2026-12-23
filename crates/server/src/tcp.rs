@@ -1791,15 +1791,14 @@ const VALUES_AHEAD: usize = 4;
 /// its length: a counter's can be longer the next time.
 #[inline]
 fn value(e: &Entry, v: Value<'_>, out: &mut FrameWriter) {
-    let v = match v {
-        Value::Bytes(v) => v,
-        Value::Number(n) => {
-            out.header(Status::Ok as u8, n.len());
-            return out.put_slice(&n);
+    match v {
+        Value::Bytes(v) if v.len() < COPY_VALUE_BELOW => out.frame_slice(Status::Ok as u8, v),
+        Value::Bytes(v) => {
+            out.header(Status::Ok as u8, v.len());
+            value_bytes(e, v, out);
         }
-    };
-    out.header(Status::Ok as u8, v.len());
-    value_bytes(e, v, out)
+        Value::Number(n) => out.frame_slice(Status::Ok as u8, &n),
+    }
 }
 
 /// [`value`] without the frame's header: `v` are `e`'s bytes.

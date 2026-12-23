@@ -363,11 +363,13 @@ impl FrameWriter {
     /// grown, so the allocation stays small and warm.
     #[inline]
     pub fn put_slice(&mut self, b: &[u8]) {
-        if b.len() > self.chunk.capacity() - self.chunk.len() {
-            self.make_room(b.len());
-        }
-        self.chunk.put_slice(b);
-        self.len += b.len();
+        self.put_slices([b]);
+    }
+
+    /// Append a whole frame, its body by copy.
+    #[inline]
+    pub fn frame_slice(&mut self, tag: u8, body: &[u8]) {
+        self.put_slices([&encode_header(tag, body.len()), body]);
     }
 
     /// Append the bytes of `parts`, one after another, by copy: as
