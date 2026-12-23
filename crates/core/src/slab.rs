@@ -68,7 +68,7 @@
 #[cfg(unix)]
 pub(crate) mod sweep;
 
-use std::cell::RefCell;
+use std::cell::UnsafeCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ptr::NonNull;
 use std::sync::atomic::{
@@ -688,10 +688,11 @@ impl Pages {
         self.relist(base, base + SPAN);
     }
 
-    /// Carve up to `n` chunks of `class` into `out`, at least one: from the
+    /// Carve up to `n` chunks of `class`, at least one, and call `out` with
+    /// each: from the
     /// smallest extent that fits one, so that large extents stay whole, and
     /// from a unit not resident yet only if none does.
-    fn carve(&mut self, class: usize, n: usize, out: &mut Vec<usize>) {
+    fn carve(&mut self, class: usize, n: usize, mut out: impl FnMut(usize)) {
         let size = class_size(class);
         let mut left = n.max(1);
         loop {
@@ -701,7 +702,7 @@ impl Pages {
             // An extent may run on into a span that is evacuating.
             while left > 0 && a + len - at >= size && carvable(at) {
                 mark(at, class);
-                out.push(at);
+                out(at);
                 at += size;
                 left -= 1;
             }
@@ -1046,28 +1047,28 @@ fn carve(class: usize) -> (usize, usize) {
     if size > MAGAZINE_MAX {
         return pages.carve_large(size);
     }
-    let mut out = Vec::with_capacity(1);
-    pages.carve(class, 1, &mut out);
-    (out[0], class)
+    let mut chunk = 0;
+    pages.carve(class, 1, |p| chunk = p);
+    (chunk, class)
 }
 
-/// Move about `n` chunks of `class` into `into` (at least one): off its
-/// list, or carved if the list is empty.
-fn refill(class: usize, into: &mut Vec<usize>, n: usize) {
+/// Take up to `n` chunks of `class`, at least one, off its list, or carve
+/// them if the list is empty, and call `out` with each.
+fn refill(class: usize, n: usize, mut out: impl FnMut(usize)) {
     let size = class_size(class);
     {
         let mut c = CENTRAL[class].lock();
         if !c.free.is_empty() {
             for _ in 0..n {
                 match c.pop(size) {
-                    Some(p) => into.push(p),
+                    Some(p) => out(p),
                     None => break,
                 }
             }
             return;
         }
     }
-    PAGES.lock().carve(class, n, into);
+    PAGES.lock().carve(class, n, out);
 }
 
 /// `len` bytes of zeroed memory straight from the kernel, page-aligned and
@@ -1153,8 +1154,102 @@ fn anon_layout(len: usize) -> std::alloc::Layout {
 /// a few free chunks of the classes above [`MAGAZINE_MAX`] ([`Kept`]);
 /// drained to [`CENTRAL`] when the thread exits.
 struct Magazines {
-    small: [Vec<usize>; MAGAZINES],
+    small: [Magazine; MAGAZINES],
     large: Kept,
+}
+
+/// The free chunks of one class that a thread keeps: a stack, so that the
+/// chunk freed last, whose lines are the likeliest to be in the CPU's
+/// cache, is handed out first. An array of pointers rather than a list
+/// through the chunks, which would touch one more chunk each time.
+///
+/// Its length and room are kept beside the pointer, and the room is 0 until
+/// it has an array: taking a chunk or keeping one is one compare, and
+/// everything else is out of line ([`alloc_slow`], [`free_slow`]).
+struct Magazine {
+    /// `room` words, of which the first `len` are chunks; null while `room`
+    /// is 0.
+    chunks: *mut usize,
+    len: u32,
+    room: u32,
+}
+
+impl Magazine {
+    const EMPTY: Self = Self {
+        chunks: std::ptr::null_mut(),
+        len: 0,
+        room: 0,
+    };
+
+    #[inline(always)]
+    fn pop(&mut self) -> Option<usize> {
+        self.len = self.len.checked_sub(1)?;
+        // SAFETY: the first `len` words, this one among them until now, are
+        // chunks.
+        Some(unsafe { *self.chunks.add(self.len as usize) })
+    }
+
+    /// Keep `p`, unless there is no room.
+    #[inline(always)]
+    fn push(&mut self, p: usize) -> bool {
+        if self.len == self.room {
+            return false;
+        }
+        // SAFETY: `len` is below `room`, the array's length.
+        unsafe { *self.chunks.add(self.len as usize) = p };
+        self.len += 1;
+        true
+    }
+
+    /// Have an array, for the magazine of `class`: room for two batches.
+    fn open(&mut self, class: usize) {
+        if self.room == 0 {
+            let room = 2 * batch(class);
+            self.chunks = Box::into_raw(vec![0_usize; room].into_boxed_slice()).cast();
+            self.room = room as u32;
+        }
+    }
+
+    /// A batch of chunks of `class`, off its list or carved: one to hand
+    /// out, and the rest kept. The magazine is empty.
+    fn refill(&mut self, class: usize) -> usize {
+        self.open(class);
+        refill(class, batch(class), |p| {
+            let kept = self.push(p);
+            debug_assert!(kept, "a batch fits an empty magazine");
+        });
+        self.pop().expect("at least one")
+    }
+
+    /// Give all but the `keep` chunks freed last back to the list of
+    /// `class`.
+    fn flush(&mut self, class: usize, keep: usize) {
+        let out = (self.len as usize).saturating_sub(keep);
+        if out == 0 {
+            return;
+        }
+        // SAFETY: the first `len` words are initialised and the magazine's.
+        let chunks = unsafe { std::slice::from_raw_parts_mut(self.chunks, self.len as usize) };
+        let size = class_size(class);
+        {
+            let mut c = CENTRAL[class].lock();
+            for &p in &chunks[..out] {
+                c.push(p, size);
+            }
+        }
+        chunks.copy_within(out.., 0);
+        self.len -= out as u32;
+    }
+}
+
+impl Drop for Magazine {
+    fn drop(&mut self) {
+        if self.room > 0 {
+            let array = std::ptr::slice_from_raw_parts_mut(self.chunks, self.room as usize);
+            // SAFETY: made by `open` as a box of `room` words.
+            drop(unsafe { Box::from_raw(array) });
+        }
+    }
 }
 
 /// Free chunks above [`MAGAZINE_MAX`] that a thread keeps for its own next
@@ -1303,14 +1398,8 @@ pub(crate) fn keep_for(capacity: usize) {
 
 impl Magazines {
     fn flush(&mut self) {
-        for (class, v) in self.small.iter_mut().enumerate() {
-            if !v.is_empty() {
-                let size = class_size(class);
-                let mut c = CENTRAL[class].lock();
-                for p in v.drain(..) {
-                    c.push(p, size);
-                }
-            }
+        for (class, m) in self.small.iter_mut().enumerate() {
+            m.flush(class, 0);
         }
         self.large.spill(usize::MAX);
     }
@@ -1323,10 +1412,26 @@ impl Drop for Magazines {
 }
 
 thread_local! {
-    static MAG: RefCell<Magazines> = RefCell::new(Magazines {
-        small: std::array::from_fn(|_| Vec::new()),
-        large: Kept::new(),
-    });
+    static MAG: UnsafeCell<Magazines> = const {
+        UnsafeCell::new(Magazines {
+            small: [Magazine::EMPTY; MAGAZINES],
+            large: Kept::new(),
+        })
+    };
+}
+
+/// `f` with the calling thread's magazines; an error while the thread is
+/// tearing down its thread-locals (an epoch flush on exit frees through
+/// here): the lists serve it then.
+///
+/// `f` must not come back here. It has no way to but through this module:
+/// what it calls takes the slab's locks and the global allocator, neither
+/// of which uses the slab.
+#[inline(always)]
+fn with_mag<R>(f: impl FnOnce(&mut Magazines) -> R) -> Result<R, std::thread::AccessError> {
+    // SAFETY: only this thread reaches its magazines, and only here, never
+    // twice at a time (see above).
+    MAG.try_with(|m| f(unsafe { &mut *m.get() }))
 }
 
 /// A [`STEP`]-aligned chunk of at least `size` bytes and its class, which
@@ -1335,38 +1440,14 @@ thread_local! {
 #[inline]
 pub fn alloc(size: usize) -> Option<(NonNull<u8>, u16)> {
     let class = class_of(size)?;
-    let n = batch(class);
-    let (p, class) = loop {
-        let (p, class) = if n == 0 {
-            MAG.try_with(|m| m.borrow_mut().large.take(class, KEEP_BYTES.load(Relaxed)))
-                // The thread is tearing down its TLS, as below.
-                .unwrap_or_else(|_| take(class))
-        } else {
-            let p = MAG
-                .try_with(|m| {
-                    let mut m = m.borrow_mut();
-                    let v = &mut m.small[class];
-                    match v.pop() {
-                        Some(p) => p,
-                        None => {
-                            refill(class, v, n);
-                            v.pop().expect("refill returns at least one chunk")
-                        }
-                    }
-                })
-                // The thread is tearing down its TLS (an epoch flush on
-                // exit can allocate-free through here); go to the lists
-                // directly.
-                .unwrap_or_else(|_| take(class).0);
-            (p, class)
-        };
-        // A chunk cached, or popped, as its span began evacuating goes back
-        // rather than start an entry that would have to move.
-        if EVACUATING.load(Relaxed) != 0 && in_evacuating(p) {
-            CENTRAL[class].lock().push(p, class_size(class));
-            continue;
-        }
-        break (p, class);
+    let kept = if class < MAGAZINES {
+        with_mag(|m| m.small[class].pop()).ok().flatten()
+    } else {
+        None
+    };
+    let (p, class) = match kept {
+        Some(p) if EVACUATING.load(Relaxed) == 0 => (p, class),
+        kept => alloc_slow(kept, class),
     };
     debug_assert_eq!(p % STEP, 0);
     // SAFETY: chunk addresses lie in the slab's reservation, never null.
@@ -1376,12 +1457,35 @@ pub fn alloc(size: usize) -> Option<(NonNull<u8>, u16)> {
     ))
 }
 
+/// The rest of [`alloc`]: `kept` came out of the magazine while spans are
+/// evacuating, or is `None` if it was empty or the class has none.
+#[inline(never)]
+fn alloc_slow(mut kept: Option<usize>, class: usize) -> (usize, usize) {
+    loop {
+        let (p, class) = match kept.take() {
+            Some(p) => (p, class),
+            None => with_mag(|m| match m.small.get_mut(class) {
+                Some(m) => (m.pop().unwrap_or_else(|| m.refill(class)), class),
+                None => m.large.take(class, KEEP_BYTES.load(Relaxed)),
+            })
+            .unwrap_or_else(|_| take(class)),
+        };
+        // A chunk cached, or popped, as its span began evacuating goes back
+        // rather than start an entry that would have to move.
+        if EVACUATING.load(Relaxed) != 0 && in_evacuating(p) {
+            CENTRAL[class].lock().push(p, class_size(class));
+            continue;
+        }
+        return (p, class);
+    }
+}
+
 /// Give this thread's cached chunks back to their classes. A thread that
 /// frees chunks without allocating (the thread moving entries), or that
 /// went idle, would otherwise keep them for good, and a span with one of
 /// them cached can never be emptied.
 pub fn flush_thread_cache() {
-    let _ = MAG.try_with(|m| m.borrow_mut().flush());
+    let _ = with_mag(Magazines::flush);
 }
 
 /// A chunk for an entry of `size` bytes moving out of an evacuating span,
@@ -1415,37 +1519,32 @@ pub fn free(p: NonNull<u8>, class: u16) {
     debug_assert!(class < CLASSES);
     let p = p.as_ptr() as usize;
     debug_assert!(!in_use(p));
-    let n = batch(class);
-    if EVACUATING.load(Relaxed) != 0 && in_evacuating(p) {
-        CENTRAL[class].lock().push(p, class_size(class));
+    if class < MAGAZINES
+        && EVACUATING.load(Relaxed) == 0
+        && with_mag(|m| m.small[class].push(p)).unwrap_or(false)
+    {
         return;
     }
-    if n == 0 {
-        if MAG
-            .try_with(|m| {
-                m.borrow_mut()
-                    .large
-                    .keep(p, class, KEEP_BYTES.load(Relaxed))
-            })
-            .is_err()
-        {
-            CENTRAL[class].lock().push(p, class_size(class));
-        }
-        return;
-    }
-    let done = MAG.try_with(|m| {
-        let mut m = m.borrow_mut();
-        let v = &mut m.small[class];
-        v.push(p);
-        if v.len() > 2 * n {
-            let size = class_size(class);
-            let mut c = CENTRAL[class].lock();
-            for p in v.drain(n..) {
-                c.push(p, size);
+    free_slow(p, class);
+}
+
+/// The rest of [`free`]: spans are evacuating, or the magazine has no room
+/// for `p`, or the class has none.
+#[inline(never)]
+fn free_slow(p: usize, class: usize) {
+    let kept = !(EVACUATING.load(Relaxed) != 0 && in_evacuating(p))
+        && with_mag(|m| match m.small.get_mut(class) {
+            Some(m) => {
+                m.open(class);
+                if m.len == m.room {
+                    m.flush(class, batch(class));
+                }
+                m.push(p);
             }
-        }
-    });
-    if done.is_err() {
+            None => m.large.keep(p, class, KEEP_BYTES.load(Relaxed)),
+        })
+        .is_ok();
+    if !kept {
         CENTRAL[class].lock().push(p, class_size(class));
     }
 }
@@ -2037,7 +2136,7 @@ mod tests {
     fn extents_merge() {
         let (mut pages, huge) = private_page();
         let mut out = Vec::new();
-        pages.carve(class_of(64).unwrap(), 8, &mut out);
+        pages.carve(class_of(64).unwrap(), 8, |p| out.push(p));
         assert_eq!(out, (0..8).map(|i| huge + i * 64).collect::<Vec<_>>());
         assert_eq!(pages.len_at(huge + 512), Some(unit() - 512));
         pages.uncarve(out[1], 64);
