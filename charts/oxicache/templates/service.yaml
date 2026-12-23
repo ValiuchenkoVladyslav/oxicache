@@ -1,0 +1,23 @@
+# One for all zones, as clients take every server there is and are told by each
+# which zone it is in. Headless, for it to be a name of addresses and not one in
+# front of them.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "oxicache.fullname" . }}
+  labels: {{- include "oxicache.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  # Clients find out themselves who is up, and one that is starting is still a
+  # server of its zone.
+  publishNotReadyAddresses: true
+  selector: {{- include "oxicache.selector" . | nindent 4 }}
+  ports:
+    - name: oxicache
+      port: 4433
+      targetPort: oxicache
+    {{- if .Values.http.enabled }}
+    - name: http
+      port: 4434
+      targetPort: http
+    {{- end }}

@@ -1,6 +1,7 @@
 # oxicache server image; works with docker and podman:
 #   podman build -t oxicache .
-#   podman run --rm -e OXICACHE_TOKEN=s3cret -p 4433:4433 oxicache
+#   podman run --rm --security-opt seccomp=unconfined -p 4433:4433 \
+#     -e OXICACHE_TOKEN=s3cret -e OXICACHE_ZONE=a -e OXICACHE_NAME=cache-0 oxicache
 # Configure with OXICACHE_* environment variables or flags (`oxicache-server --help`).
 
 FROM docker.io/library/rust:1-trixie AS build

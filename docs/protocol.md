@@ -2,7 +2,7 @@
 
 Everything a third client needs: the frame format, the ops, the batch envelope, the
 connection lifecycle, the HTTP mapping, and the two conventions the shipped clients share on
-top of it (MessagePack values, the cluster ring).
+top of it (MessagePack values, the cluster ring and its zones).
 
 The reference implementation is `crates/wire` (`oxicache-wire`), shared by the server and the
 Rust client; `packages/client-ts/src/wire.ts` is the same protocol in TypeScript.
@@ -37,7 +37,7 @@ waits for `a`'s answer before it sends `b`.
 | 1 | GET | `key` | `Ok, value` \| `NotFound`, empty |
 | 2 | SET | `u32 klen, key, value` | `Ok`, empty \| `TooLarge` |
 | 3 | DEL | `key` | `Ok`, empty (deleted) \| `NotFound`, empty |
-| 4 | AUTH | `token` | `Ok`, empty \| `Unauthorized` |
+| 4 | AUTH | `token` | `Ok, u64 instance, u32 nlen, name, u32 zlen, zone, version` \| `Unauthorized` |
 | 5 | PING | ignored | `Ok`, empty |
 | 6 | BATCH | `u32 count, count × (u8 op, u32 len, body)` | `Ok, u32 count, count × (u8 status, u32 len, body)` |
 | 7 | SETEX | `u64 ttl_ms, u32 klen, key, value` | `Ok`, empty \| `TooLarge` |
@@ -269,13 +269,14 @@ Neither counts as a hit or a miss. `DEL` makes a bucket full, `TTL` says how lon
 `PERSIST` and `EXPIRE` set how full it is, which is seldom of use. Eviction makes a bucket full.
 
 All of a `TAKE`'s keys are asked of the server it is sent to. With several servers a client has to
-choose one for all of them; the shipped clients send a single bucket to its key's server, and several
-to the server of a route the caller names, refusing to send them without one.
+choose one for all of them; the shipped clients send a single bucket to its key's server in the home
+zone (see Zones), and several to the server of a route the caller names, refusing to send them
+without one if that zone has several servers.
 
 `TAKE` is not allowed in a batch. Clients do not re-send one that may have reached a server whose
 connection was then lost. A server that predates it answers it `UnknownOp`.
 
-`AUTH` sent by a connection that is already authenticated is a no-op that answers `Ok`. `PING`'s
+`AUTH` sent by a connection that is already authenticated is a no-op that answers as the first did. `PING`'s
 body is ignored rather than validated, so a later client can attach something to it.
 
 ### Statuses
@@ -339,6 +340,21 @@ anything else — `PING` included — is answered `Unauthorized` and the connect
 immediately after that reply is flushed. A wrong token is answered the same way: one attempt per
 connection. The token is compared in constant time (the length check does short-circuit; a
 token's length is not secret).
+
+The answer to a right token says who the server is:
+
+```
+identity := u64 instance, u32 nlen, name[nlen], u32 zlen, zone[zlen], version (the rest)
+```
+
+- `name` and `zone` are what the server was started with, each 1 to 255 ASCII letters, digits and
+  `. _ - : /`. They place its keys: see The cluster ring and Zones.
+- `instance` is a random number made at each start. The same name with the same instance is one
+  server reached at two addresses; with another instance it is another server, or one that restarted.
+- `version` is the server's, for people to read.
+
+A server from before names answers with an empty body. The shipped clients refuse such a server, since
+they could not tell which keys it has.
 
 Before `AUTH` succeeds, two limits apply that do not apply afterwards:
 
@@ -431,6 +447,17 @@ applies to `AUTH`. Before closing, the server reads and drops what the client st
 up to 5 s, so a client still sending a body it was refused gets the 401 or 413 rather than a
 reset. A 401 carries `WWW-Authenticate: Bearer` and a 405 `Allow`; a HEAD request, refusals included, gets
 the headers without the body.
+
+Every response, refusals and `/health` included, says who the server is, as the answer to `AUTH` does
+over TCP. `instance` is written in 16 hexadecimal digits:
+
+```
+oxicache-server: name=cache-0; zone=a; instance=5f1c09b2e44d7a10
+```
+
+A client over HTTP is given names and zones with the addresses, because it may live for one request
+only, and checks each response against them. When another server answered, the request has been
+applied there, but the shipped client does not take the answer, and stops using the address.
 
 Routing uses the path before the query; an absolute-form target (`http://host/path`) is routed
 by its path. HTTP/1.1 requests must carry exactly one `Host` (400 otherwise). `Expect: 100-continue` is
@@ -529,13 +556,14 @@ Keys are raw bytes on the wire; the clients accept a string (encoded UTF-8) or a
 
 ## The cluster ring
 
-A cluster is entirely client-side, and each key belongs to exactly one server. Every client of
-one cluster has to agree on the mapping, so the recipe is fixed:
+A cluster is entirely client-side. In each of its zones (below) a key belongs to exactly one server,
+by a ring of the servers of that zone alone. Every client of one cluster has to agree on the mapping,
+so the recipe is fixed:
 
 - a hash is **MurmurHash3's 32-bit x86 variant with seed 0** (matched against Murmur3's published
   test vectors, so it is anchored to the real function);
 - each server puts **512 points** on the ring, at `hash("<name>#<i>")` for `i` in `0..512`, where
-  `<name>` is the server's name as given and `<i>` is written in decimal. Ketama uses 160; over
+  `<name>` is what the server says it is called and `<i>` is written in decimal. Ketama uses 160; over
   3 to 16 servers and 100 000 keys, 160 leaves one server up to 16 % off its fair share while 512
   keeps every server within 9 %, for a ring that is still only 4 KiB per server;
 - points are sorted by hash, and of two points with the same hash only the one whose server name
@@ -545,22 +573,56 @@ one cluster has to agree on the mapping, so the recipe is fixed:
   has taken a server out of the ring, the key goes to the next point clockwise whose server is
   live.
 
-The **name** is the ring identity: any non-empty text, hashed as its UTF-8 bytes without any
-normalisation. Every client of a cluster has to call a server the same; its address only says where a
-client connects, so clients may reach it at different ones, such as its TCP and its HTTP port.
+The **name** is the ring identity, hashed as it is, without any normalisation. It comes from the
+server, so clients may reach one at different addresses, such as its TCP and its HTTP port, or a
+changed one, and still agree. Addresses that come from DNS say nothing about names.
 
-Servers that come from DNS are named by their host, without the port, unless the client is told
-otherwise. For an SRV record that is its target, in lowercase and without the trailing dot, since DNS
-ignores case and resolvers differ about the dot; for an address record it is the address, an IPv6 one
-as RFC 5952 writes it and without brackets.
+Two servers that say the same name with different instances cannot both be used, because clients
+could not agree on which has its keys. The shipped clients ask both again, as one of them may be what
+is left of a server that moved. If both answer they refuse both and log the addresses.
 
 `testdata/ring.tsv` pins both implementations to the same answers; a third client can use it as
 its own fixture. Regenerate it with `UPDATE_RING_FIXTURE=1 cargo test -p oxicache-client`.
 
+## Zones
+
+Every zone holds a full copy of the keyspace, spread over the servers of that zone. This too is
+between clients: servers do not know of each other. The **own** zone of a client is the one it was
+told it is in, or else the fastest. The **home** zone is the same for every client: the one whose name
+sorts first (by bytes) of all that have a server, whether or not it is up.
+
+| op | where it goes |
+|---|---|
+| `GET`, `TTL` | the own zone; on a miss or an error, one other: the home zone, or the next by name if the own one is home |
+| `LEASEGET` | the own zone; another only on an error |
+| `SET`, `SETEX`, `SETXF`, `EXPIRE`, `PERSIST` | every zone that is up; waits for the own one |
+| `DEL` | every zone that is up; waits for all of them, and fails if one does not confirm |
+| `LEASESET` | the zone that gave the lease; if accepted, a plain write to the others |
+| `ADD`, `GETDEL`, `INCR`, `DECR` | the home zone; if it changed the key, a `DEL` to the others |
+| `TAKE` | the home zone |
+| `BATCH` | each item as it would go alone |
+
+What makes this answer one client as a single server would:
+
+- **Order.** Requests that nobody waits for still go out before what the caller asks next, on the same
+  connection. Over HTTP, which has no order between requests, the next one for the key waits.
+- **Deleted copies.** After a change at home, a `GET` elsewhere misses and falls back to the home zone.
+  The copies are deleted as well when the answer was lost and the change may have been made.
+- **Misses that are not.** `EXPIRE` and `PERSIST` that find no key in the own zone take the answer of
+  the zone a `GET` would fall back to.
+- **Batches.** Items for one key keep their order. A batch in which an item depends on what comes of an
+  earlier one, such as a `GET` after an `INCR`, takes more than one round trip.
+
+The zone that gave a lease goes with the token: the shipped clients show it as one number, the server's
+token plus the ring hash of the zone's name shifted left by 64 bits.
+
+With one zone all of this comes to what the ring alone says.
+
 ## Writing a client
 
 1. Connect, send `AUTH` with the token, and expect `Ok` — within 30 s of the connection being
-   accepted, in a frame no larger than 4 KiB.
+   accepted, in a frame no larger than 4 KiB. The answer has the server's name and zone, which place
+   its keys.
 2. Write request frames as fast as you like; read responses in order and match them to requests
    by position.
 3. Treat `NotFound` as an answer. Treat statuses 1–4 as this call's own failure, and keep the
@@ -577,3 +639,6 @@ its own fixture. Regenerate it with `UPDATE_RING_FIXTURE=1 cargo test -p oxicach
    reached a server whose connection was then lost (see Leases, Add, Counters and Rate limits).
 9. Send a TTL as whole milliseconds rounded up, at least 1 for any TTL the caller gave — even
    0 — because on the wire 0 means the entry never expires. The shipped clients do.
+10. Give up a connection that brings nothing for some seconds while requests wait on it. A machine
+    that lost its power or its network does not hang up. The shipped clients take 5 s, and more for
+    a large request.

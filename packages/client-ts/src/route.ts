@@ -1,0 +1,793 @@
+/**
+ * Where every request goes in a cluster of zones, each holding a copy:
+ *
+ * | op | where it goes |
+ * |---|---|
+ * | `GET`, `TTL` | own zone; on a miss or a failure, one other |
+ * | `LEASEGET` | own zone; another only on a failure |
+ * | `SET`, `SETEX`, `SETXF`, `EXPIRE`, `PERSIST` | every zone; waits for the own one |
+ * | `DEL` | every zone that is up; waits for all of them |
+ * | `LEASESET` | the zone that gave the lease, then as a plain write to the others |
+ * | `ADD`, `GETDEL`, `INCR`, `DECR` | the home zone; if that changed the key, a `DEL` to the others |
+ * | `TAKE` | the home zone |
+ * | `BATCH` | each item as it would go alone |
+ *
+ * The *own* zone is the one the client was given, or the fastest; the *home*
+ * zone the one whose name sorts first, up or not, so that every client has the
+ * same. The *other* zone of a read is the home one, or the next by name after
+ * it.
+ *
+ * What a request does not wait for is still sent before what the caller asks
+ * next, so one caller's requests take effect in every zone in the order they
+ * were made.
+ *
+ * The Rust client's `src/route.rs` does the same.
+ */
+import { hash } from "./ring.js";
+import type { Seat, Servers, Zone } from "./servers.js";
+import { isZoneUp, MOVES, unreachable } from "./servers.js";
+import {
+  ClosedError,
+  type Compression,
+  IdentityError,
+  MovedError,
+} from "./transport.js";
+import {
+  type Bin,
+  DecodeError,
+  decodeReplies,
+  EMPTY,
+  encodeBatchOf,
+  encodeDelFrame,
+  encodeReplies,
+  HEADER_LEN,
+  leasePrefix,
+  loadU32,
+  Op,
+  plainSetFrame,
+  Reader,
+  type Reply,
+  Status,
+  setPrefix,
+  toBytes,
+} from "./wire.js";
+
+/** Bytes in the `u32` length that a SET body puts its key behind. */
+const U32 = 4;
+const U64 = 8;
+
+/**
+ * The most that is under way to one server with nobody waiting for it, in
+ * bytes. Past it, what a server that stopped answering is not told is a write
+ * its zone misses, as if it were down.
+ */
+const BEHIND_MAX = 64 << 20;
+
+/** What a request takes besides its frame, about. */
+const REQUEST_SIZE = 256;
+
+const utf8 = new TextEncoder();
+
+/**
+ * The key a request body is routed by: GET, DEL and GETDEL carry it alone, a
+ * SET puts it behind its `u32` length, a SETEX puts that behind its `u64` TTL, a
+ * SETXF behind a TTL and a `u32` window, as does an ADD; a LEASEGET puts it
+ * behind its `u32` lease, a LEASESET behind a token, a TTL, a window and its
+ * length; an EXPIRE behind its `u64` TTL, an INCR and a DECR behind a delta and
+ * a TTL, and PERSIST and TTL carry it alone. Not via `Reader`, so routing
+ * allocates nothing.
+ */
+function keyOf(op: number, body: Uint8Array): Uint8Array {
+  if (op === Op.LeaseGet) return body.subarray(leasePrefix(op));
+  if (op === Op.Expire) return body.subarray(U64);
+  if (op === Op.Incr || op === Op.Decr) return body.subarray(U64 + U64);
+  if (
+    op !== Op.Set &&
+    op !== Op.SetEx &&
+    op !== Op.SetXf &&
+    op !== Op.Add &&
+    op !== Op.LeaseSet
+  )
+    return body;
+  const s = op === Op.LeaseSet ? leasePrefix(op) : setPrefix(op);
+  const len = loadU32(body, s);
+  return body.subarray(s + U32, s + U32 + len);
+}
+
+/** How an op goes; see the table above. */
+type Kind = "read" | "write" | "del" | "home";
+
+function kindOf(op: number): Kind {
+  switch (op) {
+    case Op.Set:
+    case Op.SetEx:
+    case Op.SetXf:
+    case Op.Expire:
+    case Op.Persist:
+      return "write";
+    case Op.Del:
+      return "del";
+    case Op.Add:
+    case Op.GetDel:
+    case Op.Incr:
+    case Op.Decr:
+      return "home";
+    default:
+      return "read";
+  }
+}
+
+/** Whether what a request to `seat` asked for may have been done although it
+ * failed. `wasUp`, whether anyone thought the server was there. */
+function isLost(e: unknown, seat: Seat, wasUp: boolean): boolean {
+  if (e instanceof ClosedError || e instanceof DecodeError) return true;
+  // `tcp` says when it lost a request that was sent; a failed `fetch` may be
+  // anything.
+  return (
+    !seat.member.ordered &&
+    wasUp &&
+    unreachable(e) &&
+    !(e instanceof IdentityError)
+  );
+}
+
+/** The `u32` a lease token has for the zone that gave it. */
+function zoneHash(name: string): number {
+  return hash(utf8.encode(name));
+}
+
+/** The name of a key in one zone, for a map. */
+function tag(zone: string, key: Uint8Array): string {
+  let s = `${zone}\0`;
+  for (const b of key) s += String.fromCharCode(b);
+  return s;
+}
+
+function isMiss(reply: Reply | undefined): boolean {
+  return reply === undefined || reply.status === Status.NotFound;
+}
+
+/** One item of a batch. */
+interface Item {
+  /** Its place among those sent together. */
+  readonly at: number;
+  readonly op: number;
+  readonly key: Uint8Array;
+  /** As it is in the batch, op and length included. */
+  readonly raw: Uint8Array;
+}
+
+/** The items of a batch that go to one server. */
+interface Parcel {
+  readonly zone: Zone;
+  readonly seat: Seat;
+  readonly items: Item[];
+  /** Whether an answer in it is waited for. */
+  awaited: boolean;
+}
+
+/** The parcels of a batch, one per server. */
+class Parcels {
+  readonly all = new Map<Seat, Parcel>();
+
+  constructor(
+    private readonly servers: Servers,
+    // One clock reading routes them all, as in the Rust client.
+    private readonly now: number,
+  ) {}
+
+  add(zone: Zone, item: Item, awaited: boolean): void {
+    const seat = this.servers.seat(zone, item.key, this.now);
+    if (seat === null) throw noneLeft(zone);
+    let parcel = this.all.get(seat);
+    if (parcel === undefined) {
+      parcel = { zone, seat, items: [], awaited: false };
+      this.all.set(seat, parcel);
+    }
+    parcel.items.push(item);
+    parcel.awaited ||= awaited;
+  }
+}
+
+/** What came of the items of a batch in each zone they were sent to. */
+class Replies {
+  private readonly got = new Map<string, Reply[]>();
+  /** The items that failed somewhere after they may have been done there. */
+  readonly lost = new Set<number>();
+  failure: { e: unknown } | null = null;
+
+  at(zone: Zone, item: number): Reply | undefined {
+    return this.got.get(zone.name)?.[item];
+  }
+
+  set(zone: Zone, item: number, reply: Reply): void {
+    let got = this.got.get(zone.name);
+    if (got === undefined) {
+      got = [];
+      this.got.set(zone.name, got);
+    }
+    got[item] = reply;
+  }
+
+  fail(e: unknown): void {
+    this.failure ??= { e };
+  }
+}
+
+function noneLeft(zone: Zone): IdentityError {
+  return new IdentityError(
+    `no server of zone ${JSON.stringify(zone.name)} can be used: they were refused`,
+  );
+}
+
+/**
+ * How many of the items after `start` can go out at once, with several zones.
+ *
+ * The items for one key are applied in order, which takes more than sending
+ * them in order when an item is not done with its first answer: a read that may
+ * go on to another zone must not find there what a later write put, and what
+ * follows a change at home must wait for the other zones to be told.
+ */
+function stageEnd(items: readonly Item[], start: number): number {
+  const read = new Set<string>();
+  const changed = new Set<string>();
+  for (let i = start; i < items.length; i++) {
+    // biome-ignore lint/style/noNonNullAssertion: i < length
+    const { op, key } = items[i]!;
+    const kind = kindOf(op);
+    const k = tag("", key);
+    // Two in a row at home are in order there, and tell the others alike.
+    if (
+      (changed.has(k) && kind !== "home") ||
+      (read.has(k) && kind !== "read")
+    ) {
+      return i;
+    }
+    if (kind === "read") read.add(k);
+    if (kind === "home") changed.add(k);
+  }
+  return items.length;
+}
+
+/** Copies of the keyspace, one per zone, each spread over its servers: what a
+ * `Client` sends its requests to. */
+export class ClusterTransport {
+  /** Requests under way that no caller waits for. */
+  private readonly behind = new Set<Promise<unknown>>();
+  /**
+   * The last of those for each key and zone, over transports that do not keep
+   * requests in order: what the next one for the key waits for.
+   */
+  private readonly last = new Map<string, Promise<unknown>>();
+
+  constructor(private readonly servers: Servers) {}
+
+  get compression(): Compression | undefined {
+    return this.servers.compression;
+  }
+
+  /** Whether the cluster is usable; its servers come and go under it. */
+  get isOpen(): boolean {
+    return this.servers.dead === null;
+  }
+
+  close(): void {
+    this.servers.close();
+  }
+
+  nodeFor(key: Bin): string {
+    const now = performance.now();
+    const zone = this.servers.own(now);
+    return (zone && this.servers.seat(zone, toBytes(key), now)?.name) ?? "";
+  }
+
+  nodeIn(name: string, key: Bin): string | null {
+    const zone = this.servers.view.zones.find((z) => z.name === name);
+    if (zone === undefined) return null;
+    const seat = this.servers.seat(zone, toBytes(key), performance.now());
+    return seat?.name ?? null;
+  }
+
+  zones(): string[] {
+    return this.servers.view.zones.map((z) => z.name);
+  }
+
+  live(): string[] {
+    const now = performance.now();
+    const { seats } = this.servers.view;
+    return seats.filter((s) => s.member.isUp(now)).map((s) => s.name);
+  }
+
+  /** Wait until every zone has answered what calls did not wait for. */
+  async flush(): Promise<void> {
+    if (this.behind.size === 0) return;
+    await Promise.all(this.behind);
+    // More may have come meanwhile.
+    await this.flush();
+  }
+
+  /**
+   * Send a TAKE of `buckets` buckets, the first under `first`, to the server of
+   * the home zone that `route` belongs to, or without one to the bucket's own.
+   * Several buckets are taken from in one step only on one server, so without
+   * a route they are refused as soon as the zone has several servers, wherever
+   * the keys fall: going by that would refuse some callers and not others.
+   */
+  async take(
+    frame: Uint8Array,
+    buckets: number,
+    first: Bin,
+    route: Bin | undefined,
+  ): Promise<Reply> {
+    if (this.servers.dead) throw this.servers.dead;
+    const { home } = this.servers;
+    if (home === null) throw nobody();
+    if (route === undefined && buckets > 1 && home.seats.length > 1) {
+      throw new Error(
+        `taking from ${buckets} buckets at once in a zone of several servers needs a route`,
+      );
+    }
+    return this.send(home, toBytes(route ?? first), frame);
+  }
+
+  /** Send a request where its op and key belong; a batch is split and answered
+   * as one. A TAKE goes through {@link take}. `lease` is the zone's part of the
+   * token of a LEASESET. */
+  request(frame: Uint8Array, lease = 0): Promise<Reply> {
+    if (this.servers.dead) return Promise.reject(this.servers.dead);
+    const op = frame[0] as Op;
+    // A ping is for the cluster, not for one key: every server answers it,
+    // which is also how a dropped server is found to be back early.
+    if (op === Op.Ping) return this.ping();
+    if (op === Op.Batch) return this.batch(frame);
+    const now = performance.now();
+    const own = this.servers.own(now);
+    if (own === null) return Promise.reject(nobody());
+    const key = keyOf(op, frame.subarray(HEADER_LEN));
+    if (op === Op.LeaseSet) return this.leaseSet(own, key, frame, lease);
+    // With one zone there is nobody else to ask or to tell. Not worth a step
+    // more: every `await` on the way is felt.
+    if (this.servers.view.zones.length === 1 && op !== Op.LeaseGet)
+      return this.send(own, key, frame, now);
+    switch (kindOf(op)) {
+      case "read":
+        return this.read(own, op, key, frame);
+      case "write":
+        return this.write(own, key, frame);
+      case "del":
+        return this.del(own, key, frame);
+      case "home":
+        return this.atHome(own, key, frame);
+    }
+  }
+
+  private async ping(): Promise<Reply> {
+    await this.servers.ping();
+    return { status: Status.Ok, body: EMPTY };
+  }
+
+  /** The zone to turn to when `own` does not have it: the first by name that is
+   * up, which is the home zone unless that is the one. */
+  private other(own: Zone, now: number): Zone | undefined {
+    return this.servers.up(now).find((z) => z.name !== own.name);
+  }
+
+  private others(own: Zone): Zone[] {
+    if (this.servers.view.zones.length < 2) return [];
+    const up = this.servers.up(performance.now());
+    return up.filter((z) => z.name !== own.name);
+  }
+
+  private async read(
+    own: Zone,
+    op: number,
+    key: Uint8Array,
+    frame: Uint8Array,
+  ): Promise<Reply> {
+    let from = own;
+    let reply: Reply | undefined;
+    let failure: { e: unknown } | null = null;
+    try {
+      reply = await this.send(own, key, frame);
+    } catch (e) {
+      if (!unreachable(e)) throw e;
+      failure = { e };
+    }
+    if (reply === undefined || (isMiss(reply) && op !== Op.LeaseGet)) {
+      const other = this.other(own, performance.now());
+      if (other !== undefined) {
+        try {
+          reply = await this.send(other, key, frame);
+          from = other;
+          failure = null;
+        } catch {
+          // It says nothing more than what the own zone did.
+        }
+      }
+    }
+    if (failure !== null) throw failure.e;
+    const { status, body } = reply as Reply;
+    if (status !== Status.Lease) return { status, body };
+    // Which zone it is from, for the LEASESET.
+    const token = new Uint8Array(body.length + U32);
+    token.set(body);
+    new DataView(token.buffer).setUint32(
+      body.length,
+      zoneHash(from.name),
+      true,
+    );
+    return { status, body: token };
+  }
+
+  private async write(
+    own: Zone,
+    key: Uint8Array,
+    frame: Uint8Array,
+  ): Promise<Reply> {
+    const first = this.send(own, key, frame);
+    const behind = new Map<string, Promise<Reply | null>>();
+    for (const zone of this.others(own))
+      behind.set(zone.name, this.sendBehind(zone, key, frame));
+    const reply = await first;
+    if (!isMiss(reply)) return reply;
+    // The own zone does not have what a read would find in the other: a
+    // counter, say, which only the home zone keeps.
+    const other = this.other(own, performance.now());
+    return (await behind.get(other?.name ?? "")) ?? reply;
+  }
+
+  private async del(
+    own: Zone,
+    key: Uint8Array,
+    frame: Uint8Array,
+  ): Promise<Reply> {
+    const up = this.servers.up(performance.now());
+    const zones = up.length > 0 ? up : [own];
+    // Every one is waited for: the one that fails may not be the last to
+    // delete it.
+    const settled = await Promise.allSettled(
+      zones.map((zone) => this.send(zone, key, frame)),
+    );
+    let deleted: Reply | undefined;
+    for (const result of settled) {
+      if (result.status === "rejected") throw result.reason;
+      if (isMiss(deleted)) deleted = result.value;
+    }
+    return deleted as Reply;
+  }
+
+  private async atHome(
+    own: Zone,
+    key: Uint8Array,
+    frame: Uint8Array,
+  ): Promise<Reply> {
+    const home = this.servers.home ?? own;
+    const now = performance.now();
+    const seat = this.servers.seat(home, key, now);
+    const wasUp = isZoneUp(home, now);
+    const tellOthers = () => {
+      const others = this.others(home);
+      if (others.length === 0) return;
+      const del = encodeDelFrame(key);
+      for (const zone of others) this.sendBehind(zone, key, del);
+    };
+    try {
+      const reply = await this.send(home, key, frame);
+      if (reply.status === Status.Ok) tellOthers();
+      return reply;
+    } catch (e) {
+      // It may have been applied.
+      if (seat !== null && isLost(e, seat, wasUp)) tellOthers();
+      throw e;
+    }
+  }
+
+  private async leaseSet(
+    own: Zone,
+    key: Uint8Array,
+    frame: Uint8Array,
+    lease: number,
+  ): Promise<Reply> {
+    const { zones } = this.servers.view;
+    const from =
+      zones.find((z) => zoneHash(z.name) === lease) ??
+      // A token that was not a client's.
+      (lease === 0 ? own : undefined);
+    // The zone is gone, and its leases with it.
+    if (from === undefined) return { status: Status.NotFound, body: EMPTY };
+    const reply = await this.send(from, key, frame);
+    if (reply.status === Status.Ok) {
+      const others = this.others(from);
+      if (others.length > 0) {
+        const plain = plainSetFrame(frame);
+        for (const zone of others) this.sendBehind(zone, key, plain);
+      }
+    }
+    return reply;
+  }
+
+  /** Have a request answered by the server of `zone` that has `key`, up or
+   * not. */
+  private send(
+    zone: Zone,
+    key: Uint8Array,
+    frame: Uint8Array,
+    now = performance.now(),
+  ): Promise<Reply> {
+    const seat = this.servers.seat(zone, key, now);
+    if (seat === null) return Promise.reject(noneLeft(zone));
+    const before = this.before(seat, [key]);
+    return before === null
+      ? this.servers.call(seat, frame, key)
+      : before.then(() => this.servers.call(seat, frame, key));
+  }
+
+  /** What was sent to `seat` for one of `keys` and has to be done first, if
+   * anything: a transport that keeps requests in order sees to that itself. */
+  private before(
+    seat: Seat,
+    keys: readonly Uint8Array[],
+  ): Promise<unknown> | null {
+    if (this.last.size === 0) return null;
+    const waits = keys.flatMap((k) => this.last.get(tag(seat.zone, k)) ?? []);
+    return waits.length === 0 ? null : Promise.all(waits);
+  }
+
+  /** Send a request to the server of `zone` that has `key` without waiting for
+   * it, unless that is down; the answer, or `null` if there is none. */
+  private sendBehind(
+    zone: Zone,
+    key: Uint8Array,
+    frame: Uint8Array,
+  ): Promise<Reply | null> {
+    const now = performance.now();
+    const seat = this.servers.seat(zone, key, now);
+    if (seat === null || !seat.member.isUp(now)) return Promise.resolve(null);
+    return this.follow(seat, [key], frame);
+  }
+
+  private follow(
+    seat: Seat,
+    keys: readonly Uint8Array[],
+    frame: Uint8Array,
+  ): Promise<Reply | null> {
+    const { member } = seat;
+    const size = frame.length + REQUEST_SIZE;
+    // One that is larger than the limit goes when nothing else is there.
+    if (member.behind > 0 && member.behind + size > BEHIND_MAX) {
+      console.warn(
+        `oxicache: a write to ${seat.name} in zone ${seat.zone} was left out: too many are under way`,
+      );
+      return Promise.resolve(null);
+    }
+    member.behind += size;
+    const send = async () => {
+      try {
+        return await this.servers.call(seat, frame);
+      } catch (e) {
+        // For the next request to go where that server went.
+        // biome-ignore lint/style/noNonNullAssertion: there is a key at least
+        if (e instanceof MovedError) await this.servers.moved(seat, keys[0]!);
+        return null;
+      }
+    };
+    const before = this.before(seat, keys);
+    const done = before === null ? send() : before.then(send);
+    const tags = member.ordered ? [] : keys.map((k) => tag(seat.zone, k));
+    this.behind.add(done);
+    for (const t of tags) this.last.set(t, done);
+    done.then(() => {
+      member.behind -= size;
+      this.behind.delete(done);
+      for (const t of tags) if (this.last.get(t) === done) this.last.delete(t);
+    });
+    return done;
+  }
+
+  /**
+   * Send every item of a batch where it would go alone, one request per server
+   * and all at once, and put the answers back in order. The call fails if any
+   * request does whose answer it needs (with one zone, any), but that is not
+   * atomic: the servers that answered have applied their share.
+   */
+  private async batch(frame: Uint8Array): Promise<Reply> {
+    const body = frame.subarray(HEADER_LEN);
+    const r = new Reader(body);
+    const n = r.u32();
+    // An empty batch asks nobody anything.
+    if (n === 0) return { status: Status.Ok, body: encodeReplies([]) };
+    const { zones } = this.servers.view;
+    const [only] = zones;
+    if (only === undefined) throw nobody();
+    const seat = only.seats[0];
+    if (zones.length === 1 && only.seats.length === 1 && seat !== undefined) {
+      // The only server there is gets it whole, with no key looked at.
+      try {
+        return await this.servers.call(seat, frame);
+      } catch (e) {
+        if (!(e instanceof MovedError)) throw e;
+        const next = await this.servers.moved(seat, EMPTY);
+        if (next === null) throw e;
+      }
+    }
+    const items: Item[] = [];
+    for (let at = 0; at < n; at++) {
+      const start = r.pos;
+      const op = r.u8();
+      const item = r.blob();
+      const raw = body.subarray(start, r.pos);
+      items.push({ at, op, key: keyOf(op, item), raw });
+    }
+    r.finish();
+    const out: Reply[] = [];
+    while (out.length < n) {
+      const start = out.length;
+      const end =
+        this.servers.view.zones.length > 1 ? stageEnd(items, start) : n;
+      const stage = items
+        .slice(start, end)
+        .map((item, at) => (start === 0 ? item : { ...item, at }));
+      // biome-ignore lint/performance/noAwaitInLoops: one has to be done before the next
+      out.push(...(await this.stage(stage)));
+    }
+    return { status: Status.Ok, body: encodeReplies(out) };
+  }
+
+  /** Items of which none depends on what comes of another: they all go out at
+   * once. */
+  private async stage(items: readonly Item[]): Promise<Reply[]> {
+    const now = performance.now();
+    const own = this.servers.own(now);
+    const home = this.servers.home;
+    if (own === null || home === null) throw nobody();
+    const other = this.other(own, now);
+    const up = this.servers.up(now);
+    const dels = up.length > 0 ? up : [own];
+
+    const parcels = new Parcels(this.servers, now);
+    for (const item of items) {
+      switch (kindOf(item.op)) {
+        case "read":
+          parcels.add(own, item, true);
+          break;
+        case "home":
+          parcels.add(home, item, true);
+          break;
+        case "del":
+          for (const zone of dels) parcels.add(zone, item, true);
+          break;
+        case "write": {
+          parcels.add(own, item, true);
+          // These may need what the other says.
+          const asks = item.op === Op.Expire || item.op === Op.Persist;
+          for (const zone of up)
+            if (zone.name !== own.name)
+              parcels.add(zone, item, asks && zone.name === other?.name);
+          break;
+        }
+      }
+    }
+    const replies = new Replies();
+    await this.deliver(parcels, replies);
+
+    // Reads that found nothing in the own zone ask the other.
+    if (other !== undefined) {
+      const again = new Parcels(this.servers, performance.now());
+      for (const item of items)
+        if (kindOf(item.op) === "read" && isMiss(replies.at(own, item.at)))
+          again.add(other, item, true);
+      await this.deliver(again, replies);
+    }
+
+    // What changed at home, or may have, is gone from the other zones.
+    const elsewhere = up.filter((z) => z.name !== home.name);
+    const stale = new Parcels(this.servers, performance.now());
+    const first = (zones: readonly (Zone | undefined)[], at: number) => {
+      const found = zones.flatMap((z) => (z && replies.at(z, at)) ?? []);
+      return found.find((reply) => !isMiss(reply)) ?? found[0];
+    };
+    const answer = ({ op, key, at }: Item): Reply | undefined => {
+      switch (kindOf(op)) {
+        case "read":
+          return first([own, other], at);
+        case "write":
+          // The own zone has to have it, whatever the others say.
+          return replies.at(own, at) && first([own, other], at);
+        case "del":
+          return dels.every((z) => replies.at(z, at))
+            ? first(dels, at)
+            : undefined;
+        case "home": {
+          const reply = replies.at(home, at);
+          if (
+            reply === undefined
+              ? replies.lost.has(at)
+              : reply.status === Status.Ok
+          ) {
+            // An item is what a request is.
+            const raw = encodeDelFrame(key);
+            for (const zone of elsewhere)
+              stale.add(zone, { at, op: Op.Del, key, raw }, false);
+          }
+          return reply;
+        }
+      }
+    };
+    const out = items.map(answer);
+    await this.deliver(stale, replies);
+    const whole = out.filter((reply) => reply !== undefined);
+    if (whole.length < out.length)
+      throw replies.failure === null ? new ClosedError() : replies.failure.e;
+    return whole;
+  }
+
+  /** Send every parcel, and wait for those that are waited for. */
+  private async deliver(parcels: Parcels, replies: Replies): Promise<void> {
+    const now = performance.now();
+    const waits: Promise<void>[] = [];
+    for (const parcel of parcels.all.values()) {
+      const { seat, items } = parcel;
+      if (parcel.awaited) waits.push(this.landParcel(parcel, replies, MOVES));
+      else if (seat.member.isUp(now)) {
+        const keys = items.map((i) => i.key);
+        this.follow(seat, keys, encodeBatchOf(items.map((i) => i.raw)));
+      }
+    }
+    await Promise.all(waits);
+  }
+
+  /** The answers to a parcel; one whose server is another by now is split anew
+   * over those of its zone. Never rejects: `replies` has what failed. */
+  private async landParcel(
+    { zone, seat, items }: Parcel,
+    replies: Replies,
+    moves: number,
+  ): Promise<void> {
+    const wasUp = isZoneUp(zone, performance.now());
+    try {
+      const before = this.before(
+        seat,
+        items.map((i) => i.key),
+      );
+      if (before !== null) await before;
+      const frame = encodeBatchOf(items.map((i) => i.raw));
+      const { body } = await this.servers.call(seat, frame);
+      const got = decodeReplies(body);
+      if (got.length !== items.length) {
+        throw new DecodeError(
+          `server answered ${got.length} replies for ${items.length} ops`,
+        );
+      }
+      for (const [i, item] of items.entries()) {
+        // biome-ignore lint/style/noNonNullAssertion: as many replies as items
+        replies.set(zone, item.at, got[i]!);
+      }
+    } catch (e) {
+      if (!(e instanceof MovedError)) {
+        if (isLost(e, seat, wasUp))
+          for (const { at } of items) replies.lost.add(at);
+        replies.fail(e);
+        return;
+      }
+      // biome-ignore lint/style/noNonNullAssertion: a parcel has an item at least
+      const next = await this.servers.moved(seat, items[0]!.key);
+      const now = this.servers.view.zones.find((z) => z.name === zone.name);
+      if (next === null || now === undefined || moves === 0) {
+        replies.fail(e);
+        return;
+      }
+      const again = new Parcels(this.servers, performance.now());
+      for (const item of items) again.add(now, item, true);
+      await Promise.all(
+        [...again.all.values()].map((p) =>
+          this.landParcel(p, replies, moves - 1),
+        ),
+      );
+    }
+  }
+}
+
+/** No server ever said who it is. */
+function nobody(): IdentityError {
+  return new IdentityError("no server of the cluster can be used");
+}

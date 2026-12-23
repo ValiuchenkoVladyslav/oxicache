@@ -1,68 +1,20 @@
 //! A cluster over real servers: where keys land, what a batch split over
 //! several servers answers, and what happens when one of them stops.
 
+mod common;
+
 use std::net::SocketAddr;
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
 use oxicache_client::{
     Batch, Bucket, Builder, Cluster, Error, Expiry, Failover, ServerName, Tcp, Tls,
 };
-use oxicache_server::{Cache, Options, Running, Server};
+use oxicache_server::Options;
 use oxicache_wire::Status;
 
-/// A running server; dropping it stops accepting and closes every
-/// connection it serves. The cache is small, so an oversized value is
-/// refused without allocating much.
-struct Served {
-    server: Running,
-}
-
-impl Served {
-    fn bind(addr: SocketAddr) -> Self {
-        Self::bind_with(addr, Options::new(b"t".to_vec()))
-    }
-
-    fn bind_with(addr: SocketAddr, opts: Options) -> Self {
-        let cache = Arc::new(Cache::new(
-            NonZeroUsize::new(1 << 20).unwrap(),
-            NonZeroUsize::new(1).unwrap(),
-        ));
-        let server = Server::bind(addr, cache, opts).unwrap().start();
-        Self { server }
-    }
-
-    fn addr(&self) -> SocketAddr {
-        self.server.local_addr()
-    }
-
-    /// Stop and release the address: the listener is gone when this
-    /// returns, so the address can be bound again.
-    async fn stop(self) -> SocketAddr {
-        let addr = self.addr();
-        tokio::task::spawn_blocking(move || drop(self))
-            .await
-            .unwrap();
-        addr
-    }
-}
-
-fn serve() -> Served {
-    Served::bind("127.0.0.1:0".parse().unwrap())
-}
-
-/// `n` servers and the addresses they listen on.
-fn servers(n: usize) -> (Vec<Served>, Vec<SocketAddr>) {
-    let servers: Vec<Served> = (0..n).map(|_| serve()).collect();
-    let addrs = servers.iter().map(Served::addr).collect();
-    (servers, addrs)
-}
-
-/// Servers named by their addresses, so that a test can read them back.
-fn named(addrs: &[SocketAddr]) -> Vec<(String, SocketAddr)> {
-    addrs.iter().map(|a| (a.to_string(), *a)).collect()
-}
+use common::{Served, addr_of, any, direct, serve, servers, who};
 
 /// A cluster that drops a server after one failure and retries it after
 /// `retry`, so a test does not wait 30 s to see either.
@@ -76,21 +28,16 @@ async fn cluster(addrs: &[SocketAddr], retry: Duration) -> Cluster {
 
 /// The builder of servers that all take the token `t`.
 fn alike(addrs: &[SocketAddr]) -> Builder {
-    Cluster::builder(named(addrs), |_, _, _| Tcp::new("t"))
+    Cluster::builder(addrs, |_, _| Tcp::new("t"))
 }
 
 /// The same, over TLS.
 fn secure(addrs: &[SocketAddr], tls: Tls) -> Builder {
-    Cluster::builder(named(addrs), move |_, _, _| Tcp::new("t").tls(tls.clone()))
+    Cluster::builder(addrs, move |_, _| Tcp::new("t").tls(tls.clone()))
 }
 
-/// A cluster of only the server at `addr`, to look at what that one holds.
-async fn direct(addr: SocketAddr) -> Cluster {
-    Cluster::connect([("a", addr)], "t").await.unwrap()
-}
-
-/// [`Cluster::node_for`] and [`Cluster::live`] answer names, which are
-/// addresses here ([`named`]): read them back as such.
+/// [`Cluster::node_for`] and [`Cluster::live`] answer names: read them back
+/// as the addresses of the servers called that.
 trait Addrs {
     fn owner(&self, key: impl AsRef<[u8]>) -> SocketAddr;
     fn live_addrs(&self) -> Vec<SocketAddr>;
@@ -98,11 +45,11 @@ trait Addrs {
 
 impl Addrs for Cluster {
     fn owner(&self, key: impl AsRef<[u8]>) -> SocketAddr {
-        self.node_for(key).parse().unwrap()
+        addr_of(&self.node_for(key))
     }
 
     fn live_addrs(&self) -> Vec<SocketAddr> {
-        self.live().iter().map(|a| a.parse().unwrap()).collect()
+        self.live().iter().map(|n| addr_of(n)).collect()
     }
 }
 
@@ -444,7 +391,7 @@ async fn a_cluster_with_nothing_up_does_not_connect() {
     for s in servers {
         s.stop().await;
     }
-    let err = Cluster::connect(named(&addrs), "t").await.unwrap_err();
+    let err = Cluster::connect(&addrs, "t").await.unwrap_err();
     assert!(matches!(err, Error::Io(_) | Error::Closed), "{err}");
 }
 
@@ -453,7 +400,7 @@ async fn a_token_one_server_refuses_fails_the_cluster() {
     let good = serve();
     let picky = Served::bind("127.0.0.1:0".parse().unwrap());
     let addrs = vec![good.addr(), picky.addr()];
-    let err = Cluster::connect(named(&addrs), "wrong").await.unwrap_err();
+    let err = Cluster::connect(&addrs, "wrong").await.unwrap_err();
     assert!(
         matches!(
             err,
@@ -499,7 +446,7 @@ async fn calls_from_many_tasks_share_the_connections() {
 async fn the_default_policy_takes_two_failures() {
     let (mut servers, addrs) = servers(3);
     // `connect` is the default policy: two failures in a row, 30 s out.
-    let c = Cluster::connect(named(&addrs), "t").await.unwrap();
+    let c = Cluster::connect(&addrs, "t").await.unwrap();
     let dying = servers.remove(0);
     let key = key_on(&c, dying.addr());
     let gone = dying.stop().await;
@@ -584,7 +531,7 @@ async fn a_server_that_answers_a_batch_short_is_an_error() {
 #[tokio::test]
 async fn tls_spreads_keys_over_the_servers_too() {
     let servers: Vec<Served> = (0..3)
-        .map(|_| Served::bind_with("127.0.0.1:0".parse().unwrap(), tls_opts()))
+        .map(|_| Served::bind_with(any(), "a", tls_opts()))
         .collect();
     let addrs: Vec<SocketAddr> = servers.iter().map(Served::addr).collect();
     let c = secure(&addrs, trusting("127.0.0.1"))
@@ -623,21 +570,16 @@ async fn tls_spreads_keys_over_the_servers_too() {
 /// its own.
 #[tokio::test]
 async fn servers_differ_in_tls_and_token() {
-    let cache = || {
-        let size = NonZeroUsize::new(1 << 20).unwrap();
-        Arc::new(Cache::new(size, NonZeroUsize::MIN))
-    };
-    let any = "127.0.0.1:0".parse().unwrap();
-    let tls = Server::bind(any, cache(), tls_opts()).unwrap().start();
+    let tls = Served::bind_as(any(), "tls", "a", tls_opts());
     let plain = Options::new(b"other".to_vec());
-    let plain = Server::bind(any, cache(), plain).unwrap().start();
+    let plain = Served::bind_as(any(), "plain", "a", plain);
     let servers = [
-        ("tls", format!("localhost:{}", tls.local_addr().port())),
-        ("plain", plain.local_addr().to_string()),
+        format!("localhost:{}", tls.addr().port()),
+        plain.addr().to_string(),
     ];
     let ca = Tls::trusting(std::path::Path::new(CA_PEM)).unwrap();
-    let c = Cluster::builder(servers, move |_, _, name| match name {
-        "tls" => Tcp::new("t").tls(ca.clone()),
+    let c = Cluster::builder(servers, move |host, _| match host {
+        "localhost" => Tcp::new("t").tls(ca.clone()),
         _ => Tcp::new("other"),
     })
     .connect()
@@ -691,7 +633,8 @@ async fn miscounting_server() -> SocketAddr {
                     }
                     let reply = match oxicache_wire::Op::from_u8(op) {
                         Some(oxicache_wire::Op::Batch) => short_replies(&body),
-                        // AUTH, PING and anything else: a plain ok.
+                        Some(oxicache_wire::Op::Auth) => who(addr),
+                        // PING and anything else: a plain ok.
                         _ => oxicache_wire::encode_header(Status::Ok as u8, 0).to_vec(),
                     };
                     if socket.write_all(&reply).await.is_err() {
@@ -763,23 +706,14 @@ async fn set_ex_early_goes_to_the_key_owner() {
     assert_eq!(c.get::<u8>("single").await.unwrap(), Some(1));
 }
 
-/// A server that accepts connections but never answers does not fail, so
-/// the failover policy never drops it: `connect` and calls to its keys
-/// wait until the caller gives up, and one cut short by a timeout is not a
-/// failure either.
+/// A server that accepts connections but never answers fails its calls, and
+/// is dropped like one that refuses them: a machine that lost its power does
+/// not hang up. A cluster that connects goes on without it.
 #[tokio::test]
-async fn a_silent_server_is_never_dropped_and_its_calls_wait() {
-    let good = serve();
-    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let silent_addr = silent.local_addr().unwrap();
-    drop(silent);
-    let addrs = vec![good.addr(), silent_addr];
-    let retry = Duration::from_millis(100);
-    // Down at connect, so this cluster gets going without it.
-    let c = cluster(&addrs, retry).await;
-    assert_eq!(c.live_addrs(), [good.addr()]);
-
-    // Back, accepting and holding connections without a word.
+async fn a_silent_server_is_dropped() {
+    let (mut servers, addrs) = servers(2);
+    let silent_addr = servers.remove(1).stop().await;
+    // Accepting and holding connections without a word.
     let silent = tokio::net::TcpListener::bind(silent_addr).await.unwrap();
     let _held = tokio::spawn(async move {
         let mut held = Vec::new();
@@ -787,16 +721,90 @@ async fn a_silent_server_is_never_dropped_and_its_calls_wait() {
             held.push(silent.accept().await.unwrap().0);
         }
     });
-    let wait = Duration::from_millis(200);
-    let connect = Cluster::connect(named(&addrs), "t");
-    assert!(tokio::time::timeout(wait, connect).await.is_err());
+    let start = std::time::Instant::now();
+    let without = Cluster::connect(&addrs, "t").await.unwrap();
+    assert!(start.elapsed() >= Duration::from_secs(1), "it had its time");
+    assert_eq!(without.live_addrs(), [servers[0].addr()]);
+}
 
-    tokio::time::sleep(retry).await;
-    let key = key_on(&c, silent_addr);
-    for _ in 0..3 {
-        assert!(tokio::time::timeout(wait, c.get::<u8>(&key)).await.is_err());
-    }
-    assert_eq!(c.live_addrs(), addrs, "a silent server stays in the ring");
+/// A connection that falls silent is lost, and with it the calls that wait on
+/// it: a write fails, as it may have been applied, and a read goes on to where
+/// the key is next. Waiting for longer than that is no failure while the
+/// server says something, or when nobody waits.
+#[tokio::test]
+async fn a_connection_that_falls_silent_is_lost() {
+    use tokio::io::AsyncWriteExt;
+    let silence = Duration::from_millis(200);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut first, _) = listener.accept().await.unwrap();
+        // A GET is answered a byte at a time, slower than the limit.
+        loop {
+            let op = read_request(&mut first).await.unwrap();
+            if op == oxicache_wire::Op::Get as u8 {
+                break;
+            }
+            answer(&mut first, op).await.unwrap();
+        }
+        for byte in oxicache_wire::encode_header(Status::NotFound as u8, 0) {
+            tokio::time::sleep(silence / 2).await;
+            first.write_all(&[byte]).await.unwrap();
+        }
+        // Everything after that is read, and that is all.
+        while read_request(&mut first).await.is_some() {}
+        // The next connection is not even greeted.
+        let _second = listener.accept().await.unwrap();
+        std::future::pending::<()>().await
+    });
+    let c = Cluster::builder([addr], move |_, _| Tcp::new("t").silence(silence))
+        .failover(None)
+        .connect()
+        .await
+        .unwrap();
+    assert_eq!(c.get::<u8>("k").await.unwrap(), None, "slow, not silent");
+    tokio::time::sleep(silence * 3).await;
+    assert_eq!(c.reconnects(), 0, "nobody waited");
+
+    let start = std::time::Instant::now();
+    let (set, get) = tokio::join!(c.set("k", 1u8), c.get::<u8>("k"));
+    assert!(matches!(set, Err(Error::Closed)), "{set:?}");
+    // The read was sent again, to a connection as silent.
+    let Err(Error::Io(e)) = get else {
+        panic!("{get:?}")
+    };
+    assert_eq!(e.kind(), std::io::ErrorKind::TimedOut, "{e}");
+    let took = start.elapsed();
+    assert!(took >= silence * 2 && took < silence * 8, "{took:?}");
+}
+
+/// A large request has the time to get to the server.
+#[tokio::test]
+async fn a_large_request_is_given_longer() {
+    let silence = Duration::from_millis(100);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        while let Some(op) = read_request(&mut socket).await {
+            if op == oxicache_wire::Op::Set as u8 {
+                tokio::time::sleep(silence * 5).await;
+            }
+            answer(&mut socket, op).await.unwrap();
+        }
+    });
+    let c = Cluster::builder([addr], move |_, _| Tcp::new("t").silence(silence))
+        .connect()
+        .await
+        .unwrap();
+    c.set("k", "v".repeat(256 << 10)).await.unwrap();
+    assert!(c.set("k", "v").await.is_err(), "a small one is not");
+}
+
+#[test]
+#[should_panic(expected = "zero time")]
+fn no_silence_at_all_is_refused() {
+    let _ = Tcp::new("t").silence(Duration::ZERO);
 }
 
 /// Read one request, `None` once the client has gone.
@@ -810,13 +818,18 @@ async fn read_request(socket: &mut tokio::net::TcpStream) -> Option<u8> {
     Some(op)
 }
 
-/// Answer with an empty body: a miss to a GET, `Ok` to anything else.
+/// Answer as an empty server would that is called by its address: a miss to a
+/// GET, `Ok` to anything else.
 async fn answer(socket: &mut tokio::net::TcpStream, op: u8) -> std::io::Result<()> {
     use tokio::io::AsyncWriteExt;
     let status = match op == oxicache_wire::Op::Get as u8 {
         true => Status::NotFound,
         false => Status::Ok,
     };
+    if op == oxicache_wire::Op::Auth as u8 {
+        let who = who(socket.local_addr()?);
+        return socket.write_all(&who).await;
+    }
     let header = oxicache_wire::encode_header(status as u8, 0);
     socket.write_all(&header).await
 }
@@ -871,11 +884,11 @@ async fn a_reconnect_outlives_the_call_that_started_it() {
 /// call that waited for it had given up by then.
 #[tokio::test]
 async fn an_unreachable_host_is_dropped_by_calls_that_time_out() {
-    let good = serve();
-    let gone = serve().stop().await;
-    let addrs = vec![good.addr(), gone];
-    // Down at connect, so this cluster gets going without it.
+    let (mut servers, addrs) = servers(2);
     let c = cluster(&addrs, Duration::from_millis(100)).await;
+    let gone = servers.remove(1).stop().await;
+    let key = key_on(&c, gone);
+    c.get::<u8>(&key).await.unwrap_err();
     let socket = tokio::net::TcpSocket::new_v4().unwrap();
     socket.set_reuseaddr(true).unwrap();
     socket.bind(gone).unwrap();
@@ -887,7 +900,6 @@ async fn an_unreachable_host_is_dropped_by_calls_that_time_out() {
     }
     assert_eq!(c.live_addrs(), addrs, "tried again after the retry time");
 
-    let key = key_on(&c, gone);
     let start = std::time::Instant::now();
     while tokio::time::timeout(wait, c.get::<u8>(&key)).await.is_err() {
         assert!(start.elapsed() < Duration::from_secs(20), "never dropped");
@@ -941,7 +953,7 @@ async fn a_blocked_write_ends_with_its_connection() {
 /// has read two SETs, unanswered: the loss of one connection with two
 /// writes on it. The task lives until the test ends.
 async fn closes_after_two_sets() -> SocketAddr {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncReadExt;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -966,8 +978,7 @@ async fn closes_after_two_sets() -> SocketAddr {
                         }
                         continue;
                     }
-                    let ok = oxicache_wire::encode_header(Status::Ok as u8, 0);
-                    if socket.write_all(&ok).await.is_err() {
+                    if answer(&mut socket, op).await.is_err() {
                         return;
                     }
                 }
@@ -985,7 +996,7 @@ async fn one_lost_connection_is_one_failure() {
     let real = serve();
     let flaky = closes_after_two_sets().await;
     let addrs = vec![flaky, real.addr()];
-    let c = Cluster::connect(named(&addrs), "t").await.unwrap();
+    let c = Cluster::connect(&addrs, "t").await.unwrap();
     let keys: Vec<String> = (0..10_000)
         .map(|i| format!("key:{i}"))
         .filter(|k| c.owner(k) == flaky)
@@ -1039,17 +1050,14 @@ async fn leases_go_to_the_key_owner() {
 /// A host name is looked up when connecting; the server goes by its name.
 #[tokio::test]
 async fn a_server_at_a_host_name_is_looked_up() {
-    let (_servers, addrs) = servers(2);
-    let servers = [
-        ("Cache-0", format!("LocalHost:{}", addrs[0].port())),
-        ("Cache-1", addrs[1].to_string()),
+    let (servers, addrs) = servers(2);
+    let list = [
+        format!("LocalHost:{}", addrs[0].port()),
+        addrs[1].to_string(),
     ];
-    let c = Cluster::connect(servers, "t").await.unwrap();
-    assert_eq!(c.live(), ["Cache-0", "Cache-1"]);
-    let key = (0..10_000)
-        .map(|i| format!("key:{i}"))
-        .find(|k| c.node_for(k) == "Cache-0")
-        .unwrap();
+    let c = Cluster::connect(list, "t").await.unwrap();
+    assert_eq!(c.live(), [&*servers[0].name, &*servers[1].name]);
+    let key = key_on(&c, addrs[0]);
     c.set(&key, 7u8).await.unwrap();
     assert_eq!(c.get::<u8>(&key).await.unwrap(), Some(7));
     let direct = direct(addrs[0]).await;

@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import {
   DecodeError,
+  decodeIdentity,
   decodeIncr,
+  decodeLeaseToken,
   decodeReplies,
   decodeTake,
   decodeTtlMs,
@@ -13,6 +15,7 @@ import {
   encodeGetDelFrame,
   encodeGetFrame,
   encodeIncrFrame,
+  encodeLeaseSetFrame,
   encodePersistFrame,
   encodeRawFrame,
   encodeSetFrame,
@@ -474,6 +477,50 @@ describe("decode", () => {
     ).toThrow(NEEDED_100);
     expect(() => decodeReplies(new Uint8Array([...le32(0), 9]))).toThrow(
       TRAILING_1,
+    );
+  });
+});
+
+describe("identity", () => {
+  /** An answer to AUTH: `u64 instance`, name, zone, version. */
+  const body = (name: string, zone: string) =>
+    new Uint8Array([
+      ...[0xff, 1, 0, 0, 0, 0, 0, 0],
+      ...le32(name.length),
+      ...Buffer.from(name),
+      ...le32(zone.length),
+      ...Buffer.from(zone),
+      ...Buffer.from("1.2.3"),
+    ]);
+
+  test("is an instance, a name and a zone", () => {
+    expect(decodeIdentity(body("cache-0", "eu/a"))).toEqual({
+      name: "cache-0",
+      zone: "eu/a",
+      instance: "00000000000001ff",
+    });
+  });
+
+  test("is refused if it is none, cut short or not a label", () => {
+    for (const bad of [
+      new Uint8Array(0),
+      body("a", "b").subarray(0, 14),
+      body("", "b"),
+      body("a", "b c"),
+      body("a".repeat(256), "b"),
+    ]) {
+      expect(() => decodeIdentity(bad)).toThrow(DecodeError);
+    }
+  });
+
+  test("a lease token has its zone above the server's 64 bits", () => {
+    const token = new Uint8Array([...Array(8).fill(0xff), 2, 0, 0, 0]);
+    expect(decodeLeaseToken(token)).toBe((3n << 64n) - 1n);
+    expect(() => decodeLeaseToken(token.subarray(4))).toThrow(DecodeError);
+    // Which it is sent without.
+    const f = encodeLeaseSetFrame("k", new Uint8Array(0), 3n << 64n, 0, 0);
+    expect([...f.subarray(HEADER_LEN, HEADER_LEN + 8)]).toEqual(
+      Array(8).fill(0),
     );
   });
 });

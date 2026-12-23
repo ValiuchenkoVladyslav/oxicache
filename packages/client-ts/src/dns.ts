@@ -16,12 +16,11 @@ export type DnsName =
       /**
        * The name of SRV records, such as
        * `_oxicache._tcp.cache.prod.svc.cluster.local`: the one to use for a
-       * cluster. Each record names a host and a port, and the host is the
-       * server's name on the ring, so clients that look up another port of the
-       * same servers agree with this one, and a server that comes back on another
-       * address keeps its keys (on Kubernetes, a StatefulSet's pods behind a
-       * headless Service). Priorities and weights are ignored: every client
-       * has to put the same servers on its ring, each for an equal share.
+       * cluster. Each record names a host and a port; what the server there is
+       * called and which zone it is in, it says itself, so one name does for all
+       * zones (on Kubernetes, a headless Service over the pods of every zone).
+       * Priorities and weights are ignored: every client has to put the same
+       * servers on its rings, each for an equal share.
        */
       readonly srv: string;
       readonly host?: never;
@@ -31,8 +30,7 @@ export type DnsName =
       /**
        * A name whose addresses are the servers: its A records, or its AAAA
        * records if it has none, since a server with both would otherwise be
-       * two. A server is its address, so one that comes back on another is
-       * another server, with other keys: for a single server or a quick setup.
+       * connected to twice.
        */
       readonly host: string;
       /** The port of every server. */
@@ -41,18 +39,11 @@ export type DnsName =
     };
 
 export type DnsOptions = DnsName & {
-  /**
-   * The name on the ring of the server at `host` (a name in lowercase,
-   * without a trailing dot, or an IP address) and `port`, instead of just the host: for servers
-   * that share a host, or that other clients know by another host name. Two
-   * servers given one name are a failed lookup. The Rust client's `Dns::name_by`.
-   */
-  readonly nameBy?: (host: string, port: number) => string;
   /** Milliseconds between lookups; 30 s by default. */
   readonly refreshMs?: number;
   /**
    * Scheduled answers in a row that a server has to be missing from before it
-   * is taken off the ring; 3 by default. A lookup that failed is not an
+   * is taken for gone; 3 by default. A lookup that failed is not an
    * answer, and one made because a server failed does not count.
    */
   readonly removeAfter?: number;
@@ -83,11 +74,11 @@ async function addresses(r: Resolver, host: string): Promise<string[]> {
 }
 
 /**
- * The host an SRV record names, the one way every client writes it, since it is
- * what the server is called: DNS ignores case and may repeat the case of
- * whoever asked first, and resolvers differ about the trailing dot. The Rust
- * client's `host_name` does the same. IP addresses need no such care: both
- * clients' resolvers print them as RFC 5952 says.
+ * The host an SRV record names, written one way, so that one server is not
+ * taken for two: DNS ignores case and may repeat the case of whoever asked
+ * first, and resolvers differ about the trailing dot. The Rust client's
+ * `host_name` does the same. IP addresses need no such care: both clients'
+ * resolvers print them as RFC 5952 says.
  */
 function hostName(target: string): string {
   return target.replace(TRAILING_DOT, "").toLowerCase();
@@ -95,11 +86,6 @@ function hostName(target: string): string {
 
 /** The servers the records of a name list, for `cluster`'s `discover`. */
 export function dns(opts: DnsOptions): Discovery {
-  const { nameBy = (host: string) => host } = opts;
-  const named = (host: string, port: number) => ({
-    name: nameBy(host, port),
-    addr: joinAddr(host, port),
-  });
   return {
     refreshMs: opts.refreshMs ?? 30_000,
     removeAfter: opts.removeAfter ?? 3,
@@ -116,14 +102,14 @@ export function dns(opts: DnsOptions): Discovery {
       signal?.addEventListener("abort", () => resolver.cancel());
       if (opts.srv === undefined) {
         const found = await addresses(resolver, opts.host);
-        return found.map((a) => named(a, opts.port));
+        return found.map((a) => joinAddr(a, opts.port));
       }
       const records = await resolver.resolveSrv(opts.srv);
       return (
         records
           // A target of "." says that the service is not there (RFC 2782).
           .filter((r) => r.name !== "" && r.name !== ".")
-          .map((r) => named(hostName(r.name), r.port))
+          .map((r) => joinAddr(hostName(r.name), r.port))
       );
     },
   };

@@ -1,0 +1,180 @@
+{{- $fullname := include "oxicache.fullname" . }}
+{{- $slugs := dict }}
+{{- if not .Values.zones }}
+{{- fail "zones must name one zone at least" }}
+{{- end }}
+{{- range $z := .Values.zones }}
+{{- $zone := toString $z }}
+{{- if not (regexMatch "^[A-Za-z0-9._:/-]{1,255}$" $zone) }}
+{{- fail (printf "zone %q: a zone is 1 to 255 letters, digits and . _ - : /" $zone) }}
+{{- end }}
+{{- $slug := include "oxicache.zoneSlug" $zone }}
+{{- if hasKey $slugs $slug }}
+{{- fail (printf "zones %q and %q come to the same object name" (get $slugs $slug) $zone) }}
+{{- end }}
+{{- $_ := set $slugs $slug $zone }}
+{{- $name := printf "%s-%s" $fullname $slug }}
+{{- /* The pod's revision label adds 11 characters to it, of 63. */}}
+{{- if gt (len $name) 52 }}
+{{- fail (printf "%s is longer than the 52 characters a StatefulSet's name can have: use a shorter release name or zone" $name) }}
+{{- end }}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "oxicache.labels" $ | nindent 4 }}
+    oxicache/zone: {{ $slug }}
+spec:
+  serviceName: {{ $fullname }}
+  replicas: {{ $.Values.replicas }}
+  # Servers do not know of each other: none waits for another.
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      {{- include "oxicache.selector" $ | nindent 6 }}
+      oxicache/zone: {{ $slug }}
+  template:
+    metadata:
+      labels:
+        {{- include "oxicache.selector" $ | nindent 8 }}
+        oxicache/zone: {{ $slug }}
+      annotations:
+        {{- if not $.Values.token.existingSecret }}
+        checksum/token: {{ $.Values.token.value | sha256sum }}
+        {{- end }}
+        {{- with $.Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      {{- with $.Values.imagePullSecrets }}
+      imagePullSecrets: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: {{ $.Values.terminationGracePeriodSeconds }}
+      {{- if or $.Values.nodeSelector $.Values.zoneNodeLabel }}
+      nodeSelector:
+        {{- with $.Values.nodeSelector }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- with $.Values.zoneNodeLabel }}
+        {{ . }}: {{ $zone | quote }}
+        {{- end }}
+      {{- end }}
+      {{- with $.Values.tolerations }}
+      tolerations: {{- toYaml . | nindent 8 }}
+      {{- end }}
+      affinity:
+        {{- if $.Values.affinity }}
+        {{- toYaml $.Values.affinity | nindent 8 }}
+        {{- else }}
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels: {{- include "oxicache.selector" $ | nindent 20 }}
+        {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: {{- toYaml $.Values.seccompProfile | nindent 10 }}
+      containers:
+        - name: oxicache
+          image: "{{ $.Values.image.repository }}:{{ $.Values.image.tag | default $.Chart.AppVersion }}"
+          imagePullPolicy: {{ $.Values.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          env:
+            # A StatefulSet's pod is called the same wherever it is.
+            - name: OXICACHE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: OXICACHE_ZONE
+              value: {{ $zone | quote }}
+            - name: OXICACHE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "oxicache.tokenSecret" $ }}
+                  key: {{ $.Values.token.key }}
+            - name: OXICACHE_CAPACITY
+              value: {{ $.Values.capacity | quote }}
+            - name: OXICACHE_TCP_ADDR
+              value: "{{ $.Values.listen }}:4433"
+            {{- if $.Values.http.enabled }}
+            - name: OXICACHE_HTTP_ADDR
+              value: "{{ $.Values.listen }}:4434"
+            {{- end }}
+            {{- if $.Values.tls.existingSecret }}
+            - name: OXICACHE_TLS_CERT
+              value: /tls/{{ $.Values.tls.key }}
+            {{- end }}
+            {{- if $.Values.snapshot.enabled }}
+            - name: OXICACHE_SNAPSHOT
+              value: /data/snapshot
+            {{- end }}
+            - name: OXICACHE_MAX_CONNS
+              value: {{ $.Values.maxConns | int64 | quote }}
+            - name: OXICACHE_IDLE_TIMEOUT
+              value: {{ $.Values.idleTimeout | int64 | quote }}
+            - name: RUST_LOG
+              value: {{ $.Values.logLevel | quote }}
+            {{- with $.Values.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: oxicache
+              containerPort: 4433
+            {{- if $.Values.http.enabled }}
+            - name: http
+              containerPort: 4434
+            {{- end }}
+          # It listens once its snapshot is loaded.
+          readinessProbe:
+            tcpSocket:
+              port: oxicache
+            periodSeconds: 5
+          {{- with $.Values.resources }}
+          resources: {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- if or $.Values.snapshot.enabled $.Values.tls.existingSecret }}
+          volumeMounts:
+            {{- if $.Values.snapshot.enabled }}
+            - name: data
+              mountPath: /data
+            {{- end }}
+            {{- if $.Values.tls.existingSecret }}
+            - name: tls
+              mountPath: /tls
+              readOnly: true
+            {{- end }}
+          {{- end }}
+      {{- if $.Values.tls.existingSecret }}
+      volumes:
+        - name: tls
+          secret:
+            secretName: {{ $.Values.tls.existingSecret }}
+      {{- end }}
+  {{- if $.Values.snapshot.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- with $.Values.snapshot.storageClass }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ $.Values.snapshot.size }}
+  {{- end }}
+{{- end }}

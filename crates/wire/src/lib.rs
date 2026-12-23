@@ -7,7 +7,8 @@
 //! op 1 GET   key                          -> Ok, value | NotFound
 //! op 2 SET   u32 klen, key, value         -> Ok | TooLarge
 //! op 3 DEL   key                          -> Ok (deleted) | NotFound
-//! op 4 AUTH  token                        -> Ok | Unauthorized
+//! op 4 AUTH  token                        -> Ok, u64 instance, u32 nlen, name,
+//!                                            u32 zlen, zone, version | Unauthorized
 //! op 5 PING  (ignored)                    -> Ok
 //! op 6 BATCH u32 count, count × (u8 op, u32 len, body)
 //!            -> Ok, u32 count, count × (u8 status, u32 len, body)
@@ -28,6 +29,10 @@
 //! op 17 INCR i64 delta, u64 ttl_ms, key   -> Ok, i64 sum | TooLarge
 //! op 18 DECR i64 delta, u64 ttl_ms, key   -> Ok, i64 difference | TooLarge
 //! ```
+//!
+//! AUTH is answered with who the server is ([`Identity`]): the name that
+//! places its keys on the ring, the zone it keeps a copy for, and which run of
+//! the process it is.
 //!
 //! SETEX is SET with a time to live in milliseconds; 0 is none. SETXF is
 //! SETEX with probabilistic early refresh (XFetch) over a window of
@@ -215,6 +220,8 @@ pub enum DecodeError {
     TooMany(usize),
     #[error("{0} buckets: a take is from 1 to {MAX_BUCKETS}")]
     Buckets(usize),
+    #[error("the server does not say who it is")]
+    Anonymous,
 }
 
 type Result<T> = std::result::Result<T, DecodeError>;
@@ -230,6 +237,66 @@ pub const MAX_ITEMS: usize = 1 << 16;
 pub const MAX_BUCKETS: usize = 16;
 /// How long a client waits without a write before it pings the server.
 pub const KEEPALIVE: Duration = Duration::from_secs(100);
+
+/// The longest name or zone, in bytes.
+pub const MAX_LABEL: usize = 255;
+
+/// Whether `s` can be a server's name or zone: 1 to [`MAX_LABEL`] ASCII
+/// letters, digits, `.`, `_`, `-`, `:` and `/`, which stand in an HTTP header
+/// as they are.
+pub fn is_label(s: &str) -> bool {
+    (1..=MAX_LABEL).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-:/".contains(&b))
+}
+
+/// Who a server is, as it tells every client that authenticates.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Identity {
+    /// Places the server's keys on its zone's ring; unique in the cluster.
+    pub name: Box<str>,
+    /// The copy of the keyspace the server holds a part of.
+    pub zone: Box<str>,
+    /// Drawn at random when the process starts, so that one server at two
+    /// addresses can be told from two servers with one name.
+    pub instance: u64,
+    /// The server's version, for people to read.
+    pub version: Box<str>,
+}
+
+impl Identity {
+    /// The body AUTH is answered with.
+    pub fn encode(&self) -> Bytes {
+        let mut out = BytesMut::new();
+        out.put_u64_le(self.instance);
+        put_set_key(&mut out, self.name.as_bytes());
+        put_set_key(&mut out, self.zone.as_bytes());
+        out.put_slice(self.version.as_bytes());
+        out.freeze()
+    }
+
+    /// Read what [`encode`](Self::encode) wrote. A server from before there
+    /// were names answers AUTH with an empty body, which is
+    /// [`DecodeError::Anonymous`], as is a name or zone that is not one.
+    pub fn decode(body: &[u8]) -> Result<Self> {
+        if body.is_empty() {
+            return Err(DecodeError::Anonymous);
+        }
+        let label = |b: &[u8]| match std::str::from_utf8(b) {
+            Ok(s) if is_label(s) => Ok(Box::from(s)),
+            _ => Err(DecodeError::Anonymous),
+        };
+        let (instance, rest) = split_u64(body)?;
+        let (name, rest) = set_body(rest)?;
+        let (zone, version) = set_body(rest)?;
+        Ok(Self {
+            name: label(name)?,
+            zone: label(zone)?,
+            instance,
+            version: String::from_utf8_lossy(version).into(),
+        })
+    }
+}
 
 #[inline]
 fn split_count(body: &[u8]) -> Result<(usize, &[u8])> {
@@ -895,6 +962,40 @@ pub fn decode_replies(body: Bytes) -> Result<Box<[(u8, Bytes)]>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identity_round_trips_and_refuses_what_names_no_one() {
+        let id = Identity {
+            name: "cache-a-0".into(),
+            zone: "eu/1:a".into(),
+            instance: u64::MAX - 1,
+            version: "0.1.0".into(),
+        };
+        let body = id.encode();
+        assert_eq!(Identity::decode(&body), Ok(id.clone()));
+        assert_eq!(Identity::decode(b""), Err(DecodeError::Anonymous));
+        for cut in 1..body.len() - id.version.len() {
+            assert!(Identity::decode(&body[..cut]).is_err(), "{cut}");
+        }
+        for bad in ["", "a b", "a;b", "кеш", &"x".repeat(MAX_LABEL + 1)] {
+            for id in [
+                Identity {
+                    name: bad.into(),
+                    ..id.clone()
+                },
+                Identity {
+                    zone: bad.into(),
+                    ..id.clone()
+                },
+            ] {
+                assert_eq!(
+                    Identity::decode(&id.encode()),
+                    Err(DecodeError::Anonymous),
+                    "{id:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn header_roundtrip() {

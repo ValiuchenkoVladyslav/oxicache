@@ -33,7 +33,8 @@ WL=(
 one() {
   local v=$1 name=$2 cap=$3 keys=$4 w=$5 ttl=$6 c=$7 p=$8 bin srv b0 b1 r h q1 q2
   bin=${!v}
-  taskset -c "$SERVER_CPU" "$bin/oxicache-server" --token t --tcp-addr 127.0.0.1:4433 \
+  # The zone in the environment: a build from before zones ignores it.
+  OXICACHE_ZONE=a taskset -c "$SERVER_CPU" "$bin/oxicache-server" --token t --tcp-addr 127.0.0.1:4433 \
     --capacity "$cap" >/dev/null 2>&1 & srv=$!
   sleep 0.5
   local tt=() load=(taskset -c "$LOAD_CPUS" "$bin/oxicache-cli" --token t bench --batch 1
