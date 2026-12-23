@@ -1274,12 +1274,40 @@ const BLOCK: usize = 4096;
 /// A slot whose entry left the cache from the middle of the queue is
 /// emptied where it is (a hole), so the entry's memory is free at once and
 /// only the 8-byte slot waits for the front to reach it.
-type Block = Box<[MaybeUninit<Option<Entry>>]>;
-const _: () = assert!(std::mem::size_of::<Option<Entry>>() == 8);
+type Slot = MaybeUninit<Option<Entry>>;
+const _: () = assert!(std::mem::size_of::<Slot>() == 8);
 
-#[derive(Default)]
+/// [`BLOCK`] slots of a [`Fifo`], uninitialised as they come. By raw pointer
+/// and not a `Box`, which would claim the slots for itself alone each time
+/// it is moved, while the queue goes to its two end blocks by pointer.
+struct Block(NonNull<Slot>);
+
+// SAFETY: the block owns its slots, and what they hold (`Entry`) is `Send`.
+unsafe impl Send for Block {}
+
+impl Block {
+    fn new() -> Self {
+        let slots = Box::into_raw(Box::<[Option<Entry>]>::new_uninit_slice(BLOCK));
+        // SAFETY: from a `Box`, so not null.
+        Self(unsafe { NonNull::new_unchecked(slots.cast()) })
+    }
+}
+
+impl Drop for Block {
+    fn drop(&mut self) {
+        let slots = std::ptr::slice_from_raw_parts_mut(self.0.as_ptr(), BLOCK);
+        // SAFETY: from the `Box` of `BLOCK` slots in `new`, freed once. What
+        // the slots held was popped by the queue.
+        drop(unsafe { Box::from_raw(slots) });
+    }
+}
+
 struct Fifo {
     blocks: VecDeque<Block>,
+    /// The slots of the front and the back block, dangling while there is
+    /// none: nearly all a queue does is at its two ends.
+    first: NonNull<Slot>,
+    last: NonNull<Slot>,
     /// For each block, a bound on the deadlines of the entries put in it:
     /// the least `deadline - 1` (wrapping, so no deadline is `u64::MAX`)
     /// of any entry ever pushed or filled into it since it joined the
@@ -1300,10 +1328,43 @@ struct Fifo {
     popped: u64,
 }
 
+// SAFETY: `first` and `last` point into blocks the queue owns.
+unsafe impl Send for Fifo {}
+
+impl Default for Fifo {
+    fn default() -> Self {
+        Self {
+            blocks: VecDeque::new(),
+            first: NonNull::dangling(),
+            last: NonNull::dangling(),
+            soonest: VecDeque::new(),
+            front: 0,
+            back: 0,
+            len: 0,
+            holes: 0,
+            popped: 0,
+        }
+    }
+}
+
 impl Fifo {
     #[inline]
     fn len(&self) -> usize {
         self.len
+    }
+
+    /// Where slot `i` is, which must be below `len`.
+    #[inline(always)]
+    fn at(&self, i: usize) -> NonNull<Slot> {
+        debug_assert!(i < self.len);
+        let at = self.front + i;
+        let block = if at < BLOCK {
+            self.first
+        } else {
+            self.blocks[at / BLOCK].0
+        };
+        // SAFETY: a block has `BLOCK` slots.
+        unsafe { block.add(at % BLOCK) }
     }
 
     #[inline]
@@ -1317,17 +1378,17 @@ impl Fifo {
         if i >= self.len {
             return None;
         }
-        let at = self.front + i;
-        // SAFETY: the `len` slots from `front` on are initialised.
-        unsafe { self.blocks[at / BLOCK][at % BLOCK].assume_init_ref() }.as_ref()
+        // SAFETY: the `len` slots from `front` on are initialised, and only
+        // `&mut self` changes them.
+        unsafe { self.at(i).as_ref().assume_init_ref() }.as_ref()
     }
 
     #[inline]
     fn slot_mut(&mut self, i: usize) -> &mut Option<Entry> {
         assert!(i < self.len);
-        let at = self.front + i;
-        // SAFETY: the `len` slots from `front` on are initialised.
-        unsafe { self.blocks[at / BLOCK][at % BLOCK].assume_init_mut() }
+        // SAFETY: the `len` slots from `front` on are initialised, and
+        // `&mut self` is the only way to them.
+        unsafe { self.at(i).as_mut().assume_init_mut() }
     }
 
     /// The slot holding `e`, from the sequence number `e` keeps.
@@ -1353,8 +1414,8 @@ impl Fifo {
     #[inline]
     fn overwrite(&mut self, i: usize, e: Entry) {
         assert!(i < self.len);
-        let at = self.front + i;
-        self.blocks[at / BLOCK][at % BLOCK].write(Some(e));
+        // SAFETY: a slot of the queue, and `&mut self` the only way to it.
+        unsafe { self.at(i).as_mut() }.write(Some(e));
     }
 
     /// Empty slot `i`, leaving a hole.
@@ -1371,13 +1432,7 @@ impl Fifo {
     fn prefetch_slot(&self, e: &Entry) {
         let i = (e.slot().wrapping_sub(self.popped) & SLOT_MASK) as usize;
         if i < self.len {
-            let at = self.front + i;
-            prefetch_addr(
-                self.blocks[at / BLOCK]
-                    .as_ptr()
-                    .wrapping_add(at % BLOCK)
-                    .cast(),
-            );
+            prefetch_addr(self.at(i).as_ptr().cast());
         }
     }
 
@@ -1393,18 +1448,34 @@ impl Fifo {
 
     #[inline]
     fn push_back(&mut self, e: Entry, spare: &mut Vec<Block>) {
-        if self.blocks.is_empty() || self.back == BLOCK {
-            let b = spare.pop().unwrap_or_else(|| Box::new_uninit_slice(BLOCK));
-            self.blocks.push_back(b);
-            self.soonest.push_back(u64::MAX);
-            self.back = 0;
+        if self.back == BLOCK || self.blocks.is_empty() {
+            self.add_block(spare);
         }
-        let b = self.soonest.back_mut().unwrap();
-        *b = (*b).min(e.deadline().wrapping_sub(1));
+        let deadline = e.deadline();
+        if deadline != 0 {
+            let b = self.soonest.back_mut().unwrap();
+            *b = (*b).min(deadline - 1);
+        }
         e.set_slot(self.popped + self.len as u64);
-        self.blocks.back_mut().unwrap()[self.back].write(Some(e));
+        // SAFETY: `back` is below `BLOCK`, so a slot of the back block, free
+        // as the queue ends before it.
+        unsafe { self.last.add(self.back).as_mut() }.write(Some(e));
         self.back += 1;
         self.len += 1;
+    }
+
+    /// Append an empty block, for the next push.
+    #[cold]
+    #[inline(never)]
+    fn add_block(&mut self, spare: &mut Vec<Block>) {
+        let b = spare.pop().unwrap_or_else(Block::new);
+        self.last = b.0;
+        if self.blocks.is_empty() {
+            self.first = b.0;
+        }
+        self.blocks.push_back(b);
+        self.soonest.push_back(u64::MAX);
+        self.back = 0;
     }
 
     /// Pop the front slot: its entry, or `None` for a hole or an empty
@@ -1416,7 +1487,7 @@ impl Fifo {
         }
         // SAFETY: `len > 0`, so the front slot is initialised; advancing
         // `front` past it hands ownership to the caller.
-        let e = unsafe { self.blocks[0][self.front].assume_init_read() };
+        let e = unsafe { self.first.add(self.front).as_ref().assume_init_read() };
         self.holes -= usize::from(e.is_none());
         self.front += 1;
         self.len -= 1;
@@ -1427,15 +1498,24 @@ impl Fifo {
             self.back = 0;
             self.soonest[0] = u64::MAX;
         } else if self.front == BLOCK {
-            let b = self.blocks.pop_front().unwrap();
-            self.soonest.pop_front();
-            // Keep a few empty blocks for the next push; free the rest.
-            if spare.len() < SPARE_BLOCKS {
-                spare.push(b);
-            }
-            self.front = 0;
+            self.drop_block(spare);
         }
         e
+    }
+
+    /// Let go of the front block, whose slots are all popped, with another
+    /// behind it.
+    #[cold]
+    #[inline(never)]
+    fn drop_block(&mut self, spare: &mut Vec<Block>) {
+        let b = self.blocks.pop_front().unwrap();
+        self.soonest.pop_front();
+        // Keep a few empty blocks for the next push; free the rest.
+        if spare.len() < SPARE_BLOCKS {
+            spare.push(b);
+        }
+        self.first = self.blocks[0].0;
+        self.front = 0;
     }
 
     /// Whether an entry in the block of slot `i` may be expired at clock
