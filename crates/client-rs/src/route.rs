@@ -17,15 +17,17 @@
 //! after it.
 //!
 //! What a request does not wait for is still queued before the caller goes on,
-//! so one caller's requests reach every zone in the order they were made.
+//! so one caller's requests reach every zone in the order they were made. The
+//! writes after a `LEASESET` cannot be, and are left out if the caller went on
+//! to change the key.
 //!
 //! The TypeScript client's `src/route.ts` does the same.
 
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use bytes::{BufMut, Bytes, BytesMut};
 use oxicache_wire::{self as wire, Op, Status};
@@ -65,11 +67,64 @@ fn zone_hash(name: &str) -> u32 {
     ring::hash(name.as_bytes())
 }
 
-/// Whether what came of `op` leaves other zones with an old copy of the key:
-/// it changed it, or its answer was lost and it may have.
-fn outdates(op: Op, result: std::result::Result<Status, &Error>) -> bool {
-    matches!(op, Op::Add | Op::GetDel | Op::Incr | Op::Decr)
-        && matches!(result, Ok(Status::Ok) | Err(Error::Closed))
+/// Whether what a request asked for may have been done although it failed: its
+/// answer was lost, or was not one.
+fn is_lost(e: &Error) -> bool {
+    matches!(
+        e,
+        Error::Closed
+            | Error::InvalidStatus(_)
+            | Error::ResponseTooLarge(_)
+            | Error::Count { .. }
+            | Error::Decode(_)
+    )
+}
+
+/// The LEASESETs under way, whose value is still to be written to the other
+/// zones: a number of its own for each, by key. What this client asks for the
+/// key meanwhile takes that away, since the value would overtake it there.
+#[derive(Default)]
+pub(crate) struct Filling(Mutex<Fills>);
+
+#[derive(Default)]
+struct Fills {
+    last: u64,
+    keys: HashMap<Box<[u8]>, u64>,
+}
+
+impl Filling {
+    fn lock(&self) -> MutexGuard<'_, Fills> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn begin(&self, key: &[u8]) -> u64 {
+        let mut fills = self.lock();
+        fills.last += 1;
+        let n = fills.last;
+        fills.keys.insert(key.into(), n);
+        n
+    }
+
+    /// Before these keys are written to or deleted.
+    fn overtake<'a>(&self, keys: impl Iterator<Item = &'a [u8]>) {
+        let mut fills = self.lock();
+        for key in keys {
+            if fills.keys.is_empty() {
+                return;
+            }
+            fills.keys.remove(key);
+        }
+    }
+
+    /// Queue what `write` does, unless the key was asked for meanwhile. The
+    /// lock is held for that long, so that whoever comes next is behind it.
+    fn end(&self, key: &[u8], n: u64, write: impl FnOnce()) {
+        let mut fills = self.lock();
+        if fills.keys.get(key) == Some(&n) {
+            fills.keys.remove(key);
+            write();
+        }
+    }
 }
 
 /// A request on its way to a server.
@@ -189,6 +244,10 @@ impl Inner {
         if view.zones.is_empty() {
             return Err(nobody());
         }
+        let kind = kind(op as u8);
+        if view.zones.len() > 1 && !matches!(kind, Kind::Read) && op != Op::LeaseSet {
+            self.filling.overtake(std::iter::once(key(op, &body, &via)));
+        }
         match op {
             Op::Get | Op::Ttl | Op::LeaseGet => self.read(&view, op, body, &via).await,
             Op::Set | Op::SetEx | Op::SetXf | Op::Expire | Op::Persist => {
@@ -218,7 +277,11 @@ impl Inner {
         let inner = self.clone();
         let all = tokio::spawn(async move {
             let result = inner.land(&view.zones[HOME].name, post, &via).await;
-            if outdates(op, result.as_ref().map(|(status, _)| *status)) {
+            let changed = match &result {
+                Ok((status, _)) => *status == Status::Ok,
+                Err(e) => is_lost(e),
+            };
+            if changed {
                 for at in inner.others(&view, HOME) {
                     inner.behind(&view, at, Op::Del, del.clone(), &Via::Key);
                 }
@@ -321,16 +384,19 @@ impl Inner {
         // Without the lease, and with the value as it is.
         let l = wire::lease_set_body(&body)?;
         let (op, plain) = plain_set(l.key, l.value, l.ttl_ms, l.early_ms);
+        let fill = self.filling.begin(l.key);
         let post = self.post(&view, at, Op::LeaseSet, body, &via);
         // On its own, as above.
         let inner = self.clone();
         let all = tokio::spawn(async move {
             let result = inner.land(&view.zones[at].name, post, &via).await;
-            if matches!(result, Ok((Status::Ok, _))) {
-                for at in others {
+            let taken = matches!(result, Ok((Status::Ok, _)));
+            let key = wire::key_of(op as u8, &plain);
+            inner.filling.end(key, fill, || {
+                for at in others.into_iter().filter(|_| taken) {
                     inner.behind(&view, at, op, plain.clone(), &Via::Key);
                 }
-            }
+            });
             result
         });
         joined(all.await)
@@ -558,6 +624,8 @@ struct Replies {
     /// The items' replies from the first zone, then from the second, ...
     got: Vec<Option<(u8, Bytes)>>,
     items: usize,
+    /// The items that failed somewhere after they may have been done there.
+    lost: HashSet<u32>,
     failed: Option<Error>,
 }
 
@@ -566,6 +634,7 @@ impl Replies {
         Self {
             got: vec![None; view.zones.len() * items],
             items,
+            lost: HashSet::new(),
             failed: None,
         }
     }
@@ -645,6 +714,11 @@ impl Inner {
         let own = self.own(view);
         let other = self.other(view, own);
         let up = self.others(view, usize::MAX);
+        if view.zones.len() > 1 {
+            let writes = items.iter().filter(|i| !matches!(kind(i.0), Kind::Read));
+            let keys = writes.map(|&(op, item)| wire::key_of(op, item));
+            self.filling.overtake(keys);
+        }
         let all = || (0u32..).zip(items).map(|(i, &(op, item))| (i, op, item));
         let parcels = {
             let clock = OnceCell::new();
@@ -728,15 +802,12 @@ impl Inner {
                 }
                 Kind::Del => None,
             };
-            let known = answer.and_then(|(status, _)| Status::from_u8(*status));
-            let result = match &replies.failed {
-                Some(e) if answer.is_none() => Err(e),
-                _ => Ok(known.unwrap_or(Status::NotFound)),
+            let changed = match answer {
+                Some((status, _)) => *status == Status::Ok as u8,
+                None => replies.lost.contains(&i),
             };
-            if let Some(op) = Op::from_u8(op)
-                && outdates(op, result)
-            {
-                let key = wire::key_of(op as u8, item);
+            if matches!(kind(op), Kind::Home) && changed {
+                let key = wire::key_of(op, item);
                 for &zone in up.iter().filter(|&&zone| zone != HOME) {
                     let del = (i, Op::Del as u8, key);
                     parcels.add(self, view, zone, del, false, &|| self.now());
@@ -791,6 +862,9 @@ impl Inner {
                     Ok(())
                 });
                 if let Err(e) = read {
+                    if is_lost(&e) {
+                        replies.lost.extend(&items);
+                    }
                     replies.failed.get_or_insert(e);
                 }
             }

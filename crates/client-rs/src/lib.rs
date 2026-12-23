@@ -8,7 +8,7 @@
 //! there is no byte-level value API.
 //!
 //! ```ignore
-//! let c = Cluster::connect([("cache-0", "10.0.0.1:4433")], "s3cret").await?;
+//! let c = Cluster::connect(["10.0.0.1:4433"], "s3cret").await?;
 //! c.set("user:7", &user).await?;
 //! let user = c.get::<User>("user:7").await?;          // Option<User>
 //! let gone = c.del("user:7").await?;                  // bool
@@ -88,8 +88,8 @@
 
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock, PoisonError, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak};
 use std::time::Duration;
 
 use bytes::{BufMut, Bytes, BytesMut};
@@ -99,7 +99,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex, Notify, OwnedMutexGuard, mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
 use tokio_rustls::TlsConnector;
@@ -170,8 +170,7 @@ pub enum Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// How long each step of a connect may take: looking the host up, reaching
-/// an address, the TLS handshake. Also how long an AUTH that no answer came
-/// to is kept once the call that sent it has given up.
+/// an address, the TLS handshake.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long a connection that calls wait on may bring nothing, unless
@@ -697,9 +696,6 @@ enum Link {
 struct Backoff {
     delay: Duration,
     not_before: Instant,
-    /// What the last attempt failed with, for callers that were waiting on
-    /// it; `None` after a success.
-    last: Option<Failure>,
 }
 
 impl Backoff {
@@ -709,14 +705,12 @@ impl Backoff {
         Self {
             delay: BACKOFF_MIN,
             not_before: Instant::now(),
-            last: None,
         }
     }
 
-    fn failed(&mut self, setback: Failure) {
+    fn failed(&mut self) {
         self.not_before = Instant::now() + self.delay;
         self.delay = (self.delay * 2).min(BACKOFF_MAX);
-        self.last = Some(setback);
     }
 }
 
@@ -729,24 +723,84 @@ pub(crate) struct Who {
     pub(crate) identity: Arc<Identity>,
 }
 
-/// The requests waiting for a connection, in the order they were made: each
-/// waits for the one before it to have been queued, or to have given up.
-#[derive(Default)]
-struct Line {
-    waiting: AtomicUsize,
-    last: std::sync::Mutex<Option<oneshot::Receiver<()>>>,
+/// A request on a connection: that, where its answer comes, and a copy of the
+/// body of a read, to be repeated with.
+type Queued = (Arc<Conn>, oneshot::Receiver<Answered>, Option<Body>);
+
+/// What becomes of a request that waited for a connection.
+type Placed = std::result::Result<Result<Queued>, Moved>;
+
+/// A request that waits for a connection.
+struct Waiter {
+    who: Option<u64>,
+    op: Op,
+    body: Body,
+    /// Closed if the caller gave up.
+    placed: oneshot::Sender<Placed>,
 }
 
-/// A place in a [`Line`], given up when dropped.
+/// The requests waiting for a connection, in the order they were made. A task
+/// ([`reconnect`]) sees to them: a caller may stop being polled at any time
+/// without giving up, and must not hold up those behind it.
+#[derive(Default)]
+struct Line {
+    /// Whether there is such a task. While there is, whoever comes joins the
+    /// line. Changed under `waiting` only.
+    busy: AtomicBool,
+    waiting: Mutex<Vec<Waiter>>,
+}
+
+impl Line {
+    fn waiting(&self) -> MutexGuard<'_, Vec<Waiter>> {
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// See to every request that still has a caller, and let the next one start
+    /// a task.
+    fn end(&self, place: impl Fn(Waiter)) {
+        let mut waiting = self.waiting();
+        for waiter in waiting.drain(..).filter(|w| !w.placed.is_closed()) {
+            place(waiter);
+        }
+        // Last: until then nobody may go ahead of these.
+        self.busy.store(false, Ordering::Release);
+    }
+}
+
+/// The task's hold on the line. Dropped before it [`end`](Self::end)s, with the
+/// client or with the runtime, it fails who is there.
 struct Turn {
-    client: Arc<Inner>,
-    /// Dropped with this, which lets the next one go.
-    _next: oneshot::Sender<()>,
+    line: Arc<Line>,
+    over: bool,
+}
+
+impl Turn {
+    /// Queue every request on the connection there is now, or fail it.
+    fn end(mut self, settled: &std::result::Result<Arc<Conn>, Failure>) {
+        self.over = true;
+        self.line.end(|w| match settled {
+            Ok(conn) => w.queue(conn),
+            Err(failure) => _ = w.placed.send(Ok(Err(failure.error()))),
+        });
+    }
+
+    /// End it if nobody waits any more.
+    fn is_given_up(&mut self) -> bool {
+        let mut waiting = self.line.waiting();
+        waiting.retain(|w| !w.placed.is_closed());
+        if waiting.is_empty() {
+            self.line.busy.store(false, Ordering::Release);
+            self.over = true;
+        }
+        self.over
+    }
 }
 
 impl Drop for Turn {
     fn drop(&mut self) {
-        self.client.line.waiting.fetch_sub(1, Ordering::Release);
+        if !self.over {
+            self.line.end(drop);
+        }
     }
 }
 
@@ -760,13 +814,7 @@ pub(crate) enum Started {
         read: Option<Body>,
     },
     /// Waiting for a connection.
-    Waiting {
-        turn: Turn,
-        before: Option<oneshot::Receiver<()>>,
-        /// [`Inner::attempts`] when it started waiting.
-        seen: u64,
-        body: Body,
-    },
+    Waiting(oneshot::Receiver<Placed>),
     /// Not sent, as [`Moved`] says.
     Moved(Body),
     Failed(Error),
@@ -777,18 +825,17 @@ pub(crate) enum Started {
 pub(crate) struct Moved(pub(crate) Body);
 
 /// The connection supervisor. `link` is all the hot path touches (one read
-/// lock, one `Arc` clone); `slow` is taken only to reconnect, so concurrent
-/// callers that find the link down wait for the one attempt in progress.
+/// lock, one `Arc` clone); callers that find the link down wait in `line` for
+/// the one attempt in progress.
 struct Inner {
     addr: Addr,
     tcp: Tcp,
     link: RwLock<Link>,
-    slow: Arc<Mutex<Backoff>>,
-    /// The attempt last started, which ends with the client if not before.
-    attempt: std::sync::Mutex<Option<AbortHandle>>,
-    /// Bumped when an attempt ends, so a caller that queued on `slow`
-    /// meanwhile shares its outcome instead of making its own.
-    attempts: AtomicU64,
+    backoff: Mutex<Backoff>,
+    line: Arc<Line>,
+    /// The task last started for the line, which ends with the client if not
+    /// before.
+    attempt: Mutex<Option<AbortHandle>>,
     /// Connections opened, the first included.
     connects: AtomicU64,
     /// Connections lost plus connect attempts failed: what a
@@ -798,8 +845,7 @@ struct Inner {
     /// `setbacks` as of the last connect attempt that failed, if another
     /// may do better, and when that was (written first).
     failed: AtomicU64,
-    failed_at: std::sync::Mutex<Instant>,
-    line: Line,
+    failed_at: Mutex<Instant>,
     /// Who answered AUTH last; `None` before anyone did.
     who: RwLock<Option<Who>>,
     /// Told when that is someone new.
@@ -837,84 +883,72 @@ impl Inner {
         *self.link.write().unwrap_or_else(PoisonError::into_inner) = link;
     }
 
-    /// Get a live connection after `failed` (the one the caller was on, or
-    /// `None` if it found the link down) stopped answering: the one another
-    /// caller already opened, or a new one. Errors are the attempt's, and
-    /// a fatal one is remembered for every later call.
-    ///
-    /// The attempt is a task of its own: calls may be given less time than
-    /// it takes, and if it ended with the call that started it, none of them
-    /// would ever see it through.
-    ///
-    /// `seen` is the number of [`attempts`](Self::attempts) made when the
-    /// caller started waiting.
-    async fn recover(self: &Arc<Self>, failed: Option<&Arc<Conn>>, seen: u64) -> Result<Arc<Conn>> {
-        let backoff = self.slow.clone().lock_owned().await;
-        // Under `slow` the link is settled: the caller that got here first
-        // has already replaced or condemned it, or failed trying.
-        let settled = match &*self.link.read().unwrap_or_else(PoisonError::into_inner) {
-            Link::Up(c) => match (c.lost(), failed) {
-                (Some(f), _) => f.is_fatal().then_some(Err(f)),
-                // The writer saw the loss and nobody has recorded why yet.
-                (None, Some(f)) if Arc::ptr_eq(c, f) => None,
-                (None, _) => Some(Ok(c.clone())),
-            },
-            Link::Down => None,
-            Link::Dead(f) => Some(Err(f.clone())),
-        };
-        match settled {
-            Some(Ok(conn)) => return Ok(conn),
-            Some(Err(fatal)) => {
-                self.set_link(Link::Dead(fatal.clone()));
-                return Err(fatal.error());
-            }
-            None => self.set_link(Link::Down),
-        }
-        // An attempt ended while this caller was queued: its failure is
-        // this caller's too, rather than the start of a second one.
-        if self.attempts.load(Ordering::Acquire) != seen
-            && let Some(last) = &backoff.last
-        {
-            return Err(last.error());
-        }
-        tokio::time::sleep_until(backoff.not_before).await;
-        let (mut done, outcome) = oneshot::channel();
-        let inner = Arc::downgrade(self);
-        let (addr, tcp, setbacks) = (self.addr.clone(), self.tcp.clone(), self.setbacks.clone());
-        let attempt = tokio::spawn(async move {
-            let opened = match Conn::connect(&addr, &tcp, &setbacks).await {
-                Ok(conn) => tokio::select! {
-                    r = async {
-                        let start = Instant::now();
-                        let identity = conn.auth(&addr, &tcp.token).await?;
-                        Ok((identity, start.elapsed()))
-                    } => r.map(|r| (conn, r)),
-                    // The server is silent and the caller gone: whoever is
-                    // next in line starts over, with a new connection.
-                    () = async {
-                        done.closed().await;
-                        tokio::time::sleep(CONNECT_TIMEOUT).await;
-                    } => return,
-                },
-                Err(e) => Err(Failure::of(e)),
+    /// Have the next call reconnect, if that was on `conn`: it has ended, for a
+    /// reason that may be final.
+    fn forsake(&self, conn: &Arc<Conn>) {
+        let mut link = self.link.write().unwrap_or_else(PoisonError::into_inner);
+        if matches!(&*link, Link::Up(c) if Arc::ptr_eq(c, conn)) {
+            *link = match conn.lost() {
+                Some(f) if f.is_fatal() => Link::Dead(f),
+                _ => Link::Down,
             };
-            if let Some(inner) = inner.upgrade() {
-                let _ = done.send(inner.settle(backoff, opened));
-            }
-        });
-        *self.attempt.lock().unwrap_or_else(PoisonError::into_inner) = Some(attempt.abort_handle());
-        outcome.await.unwrap_or(Err(Error::Closed))
+        }
     }
 
-    /// Record how an attempt ended, and let the next caller in.
+    /// The connection there is, or why there never will be one; `None` if it
+    /// takes a reconnect.
+    fn settled(&self) -> Option<std::result::Result<Arc<Conn>, Failure>> {
+        let mut link = self.link.write().unwrap_or_else(PoisonError::into_inner);
+        if let Link::Up(conn) = &*link
+            && let Some(why) = conn.lost()
+        {
+            *link = if why.is_fatal() {
+                Link::Dead(why)
+            } else {
+                Link::Down
+            };
+        }
+        match &*link {
+            Link::Up(conn) => Some(Ok(conn.clone())),
+            Link::Down => None,
+            Link::Dead(why) => Some(Err(why.clone())),
+        }
+    }
+
+    /// Put a request in line for the next connection.
+    fn wait(self: &Arc<Self>, who: Option<u64>, op: Op, body: Body) -> oneshot::Receiver<Placed> {
+        let (placed, rx) = oneshot::channel();
+        let first = {
+            let mut waiting = self.line.waiting();
+            waiting.push(Waiter {
+                who,
+                op,
+                body,
+                placed,
+            });
+            !self.line.busy.swap(true, Ordering::AcqRel)
+        };
+        if first {
+            // With the line unlocked: a runtime that is shutting down drops the
+            // task at once, and that ends its turn.
+            let turn = Turn {
+                line: self.line.clone(),
+                over: false,
+            };
+            let mut attempt = self.attempt.lock().unwrap_or_else(PoisonError::into_inner);
+            let task = tokio::spawn(reconnect(Arc::downgrade(self), turn));
+            *attempt = Some(task.abort_handle());
+        }
+        rx
+    }
+
+    /// Record how an attempt ended.
     fn settle(
         &self,
-        mut backoff: OwnedMutexGuard<Backoff>,
         outcome: std::result::Result<(Arc<Conn>, (Identity, Duration)), Failure>,
-    ) -> Result<Arc<Conn>> {
+    ) -> std::result::Result<Arc<Conn>, Failure> {
+        let mut backoff = self.backoff.lock().unwrap_or_else(PoisonError::into_inner);
         if let Err(failure) = &outcome {
-            // Before `attempts`, so a caller that shares this outcome
-            // reads the count with it in.
             let setbacks = self.setbacks.fetch_add(1, Ordering::Release) + 1;
             if !failure.is_fatal() {
                 *self
@@ -924,7 +958,6 @@ impl Inner {
                 self.failed.store(setbacks, Ordering::Release);
             }
         }
-        self.attempts.fetch_add(1, Ordering::Release);
         match outcome {
             Ok((conn, (identity, took))) => {
                 self.answered_in(took);
@@ -943,24 +976,84 @@ impl Inner {
                 Ok(conn)
             }
             Err(failure) => {
-                let error = failure.error();
                 if failure.is_fatal() {
                     #[cfg(feature = "tracing")]
-                    tracing::error!(addr = %self.addr, %error, "client dead");
-                    self.set_link(Link::Dead(failure));
+                    tracing::error!(addr = %self.addr, error = %failure.error(), "client dead");
+                    self.set_link(Link::Dead(failure.clone()));
                 } else {
                     #[cfg(feature = "tracing")]
                     tracing::warn!(
                         addr = %self.addr,
-                        %error,
+                        error = %failure.error(),
                         retry_in = ?backoff.delay,
                         "connect failed"
                     );
-                    backoff.failed(failure);
+                    backoff.failed();
                 }
-                Err(error)
+                Err(failure)
             }
         }
+    }
+}
+
+/// Reconnect for those in line, and queue their requests, or fail them all with
+/// what the attempt failed with.
+async fn reconnect(inner: Weak<Inner>, mut turn: Turn) {
+    let not_before = {
+        let Some(inner) = inner.upgrade() else { return };
+        // Another task may have brought it back since, or found it dead.
+        if let Some(settled) = inner.settled() {
+            return turn.end(&settled);
+        }
+        let backoff = inner.backoff.lock();
+        backoff.unwrap_or_else(PoisonError::into_inner).not_before
+    };
+    tokio::time::sleep_until(not_before).await;
+    if turn.is_given_up() {
+        return;
+    }
+    // Without the client, which may be dropped meanwhile.
+    let (addr, tcp, setbacks) = {
+        let Some(inner) = inner.upgrade() else { return };
+        (
+            inner.addr.clone(),
+            inner.tcp.clone(),
+            inner.setbacks.clone(),
+        )
+    };
+    let opened = async {
+        let conn = Conn::connect(&addr, &tcp, &setbacks)
+            .await
+            .map_err(Failure::of)?;
+        let start = Instant::now();
+        let identity = conn.auth(&addr, &tcp.token).await?;
+        Ok((conn, (identity, start.elapsed())))
+    };
+    let opened = opened.await;
+    let Some(inner) = inner.upgrade() else { return };
+    turn.end(&inner.settle(opened));
+}
+
+impl Waiter {
+    /// Queue it on `conn`, if that is to whom it was meant for.
+    fn queue(self, conn: &Arc<Conn>) {
+        let Self {
+            who,
+            op,
+            body,
+            placed,
+        } = self;
+        let result = if who.is_some_and(|w| w != conn.who.load(Ordering::Relaxed)) {
+            Err(Moved(body))
+        } else {
+            let read = is_read(op).then(|| body.clone());
+            Ok(match conn.queue(op, body) {
+                Ok(reply) => Ok((conn.clone(), reply, read)),
+                // Lost as soon as it was there.
+                Err(_) => Err(Error::Closed),
+            })
+        };
+        let _ = placed.send(result);
     }
 }
 
@@ -994,22 +1087,22 @@ impl Client {
     /// A client that has not connected yet: the first call opens the
     /// connection and authenticates, exactly as a reconnect does, so a
     /// server that is down when the cluster starts is one to retry. `news`
-    /// is told when another server than before answers at `addr`.
-    pub(crate) fn new(addr: Addr, tcp: Tcp, news: Arc<Notify>) -> Self {
+    /// is told when another server than before answers at `addr`; `who` is the
+    /// one before, if a client of it was there.
+    pub(crate) fn new(addr: Addr, tcp: Tcp, news: Arc<Notify>, who: Option<Who>) -> Self {
         Self {
             inner: Arc::new(Inner {
                 addr,
                 tcp,
                 link: RwLock::new(Link::Down),
-                slow: Arc::new(Mutex::new(Backoff::fresh())),
-                attempt: std::sync::Mutex::new(None),
-                attempts: AtomicU64::new(0),
+                backoff: Mutex::new(Backoff::fresh()),
+                line: Arc::default(),
+                attempt: Mutex::new(None),
                 connects: AtomicU64::new(0),
                 setbacks: Arc::new(AtomicU64::new(0)),
                 failed: AtomicU64::new(0),
-                failed_at: std::sync::Mutex::new(Instant::now()),
-                line: Line::default(),
-                who: RwLock::new(None),
+                failed_at: Mutex::new(Instant::now()),
+                who: RwLock::new(who),
                 news,
                 fastest: AtomicU64::new(u64::MAX),
             }),
@@ -1102,7 +1195,7 @@ impl Client {
         }
         let inner = &self.inner;
         // One that this caller started before may still be in line.
-        let conn = if inner.line.waiting.load(Ordering::Acquire) == 0 {
+        let conn = if !inner.line.busy.load(Ordering::Acquire) {
             match inner.current() {
                 Ok(conn) => conn,
                 Err(e) => return Started::Failed(e),
@@ -1118,28 +1211,15 @@ impl Client {
                 let read = is_read(op).then(|| body.clone());
                 match conn.queue(op, body) {
                     Ok(reply) => return Started::Queued { conn, reply, read },
-                    Err(body) => body,
+                    Err(body) => {
+                        inner.forsake(&conn);
+                        body
+                    }
                 }
             }
             None => body,
         };
-        let (next, after) = oneshot::channel();
-        inner.line.waiting.fetch_add(1, Ordering::AcqRel);
-        let before = inner
-            .line
-            .last
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .replace(after);
-        Started::Waiting {
-            turn: Turn {
-                client: inner.clone(),
-                _next: next,
-            },
-            before,
-            seen: inner.attempts.load(Ordering::Acquire),
-            body,
-        }
+        Started::Waiting(inner.wait(who, op, body))
     }
 
     /// See a request that [`start`](Self::start) took on through.
@@ -1161,17 +1241,11 @@ impl Client {
             Started::Queued { conn, reply, read } => (conn, reply, read),
             Started::Moved(body) => return Err(Moved(body)),
             Started::Failed(e) => return Ok(Err(e)),
-            waiting @ Started::Waiting { .. } => {
-                // Reconnecting is boxed: it is rare, and its state (a
-                // connect, a TLS handshake) inline would make every call's
-                // future several times larger, too large for the allocator's
-                // per-thread cache once awaiting a request boxes it.
-                match Box::pin(self.wait(waiting, who, op)).await {
-                    Ok(Ok(queued)) => queued,
-                    Ok(Err(e)) => return Ok(Err(e)),
-                    Err(moved) => return Err(moved),
-                }
-            }
+            // Dropped unanswered with the task, and that with the client.
+            Started::Waiting(placed) => match placed.await.unwrap_or(Ok(Err(Error::Closed)))? {
+                Ok(queued) => queued,
+                Err(e) => return Ok(Err(e)),
+            },
         };
         let again = match answered(reply).await {
             Ok(Err(Error::Closed)) => read,
@@ -1181,59 +1255,19 @@ impl Client {
         let Some(body) = again else {
             return Ok(Err(Error::Closed));
         };
-        let seen = self.inner.attempts.load(Ordering::Acquire);
-        let conn = match Box::pin(self.inner.recover(Some(&conn), seen)).await {
-            Ok(conn) => conn,
-            Err(e) => return Ok(Err(e)),
-        };
-        if who.is_some_and(|w| w != conn.who.load(Ordering::Relaxed)) {
-            return Err(Moved(body));
-        }
-        // The last attempt: `send` answers an unsent request with `Closed`.
-        Ok(conn.send(op, body).await)
-    }
-
-    /// Wait in line for a connection, and queue the request on it.
-    #[allow(clippy::type_complexity)]
-    async fn wait(
-        &self,
-        waiting: Started,
-        who: Option<u64>,
-        op: Op,
-    ) -> std::result::Result<Result<(Arc<Conn>, oneshot::Receiver<Answered>, Option<Body>)>, Moved>
-    {
-        let Started::Waiting {
-            turn,
-            before,
-            seen,
-            body,
-        } = waiting
-        else {
-            unreachable!("only called for one that waits");
-        };
-        if let Some(before) = before {
-            // Closed when that one's turn is over, however it ended.
-            let _ = before.await;
-        }
-        let conn = match self.inner.current() {
-            Ok(Some(conn)) => conn,
-            Ok(None) => match self.inner.recover(None, seen).await {
-                Ok(conn) => conn,
+        self.inner.forsake(&conn);
+        // Held until it answers, whatever becomes of the link.
+        let (_conn, reply) = match self.start(who, op, body) {
+            Started::Queued { conn, reply, .. } => (conn, reply),
+            Started::Waiting(placed) => match placed.await.unwrap_or(Ok(Err(Error::Closed)))? {
+                Ok((conn, reply, _)) => (conn, reply),
                 Err(e) => return Ok(Err(e)),
             },
-            Err(e) => return Ok(Err(e)),
+            Started::Moved(body) => return Err(Moved(body)),
+            Started::Failed(e) => return Ok(Err(e)),
         };
-        if who.is_some_and(|w| w != conn.who.load(Ordering::Relaxed)) {
-            return Err(Moved(body));
-        }
-        let read = is_read(op).then(|| body.clone());
-        let queued = conn.queue(op, body);
-        drop(turn);
-        Ok(match queued {
-            Ok(reply) => Ok((conn, reply, read)),
-            // Lost as soon as it was there.
-            Err(_) => Err(Error::Closed),
-        })
+        // The last attempt: one that was not sent is `Closed` too.
+        Ok(answered(reply).await.unwrap_or(Err(Error::Closed)))
     }
 
     /// Round-trip an empty request; resolves once the server has answered.

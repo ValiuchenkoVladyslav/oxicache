@@ -303,13 +303,18 @@ same for every client.
 
 `cache.flush()` waits for what calls did not: the writes to the other zones.
 
+With several zones, `early` refreshes less often than with one: a `get` that is told to refresh in its own
+zone asks another first, which decides for itself. To have hot keys refreshed early, read them with a
+lease, which asks one zone only.
+
 ### When something fails
 
 - **One server:** its zone's other servers take its keys. Reads that miss there try another zone.
 - **A whole zone:** reads and writes use the remaining ones.
 - **The whole home zone:** add, `getdel`, counters and rate limits fail until it returns. A client
   that *starts* while the whole home zone is down has never heard of it and takes the next zone for
-  home, until a server of it answers.
+  home, until a server of it answers. So does one that follows DNS, once no server of the home zone was in
+  three answers in a row: list servers that are down for as long as they are to come back.
 
 A server that says nothing for 5 s while calls wait for it has failed too, as one that lost its power or
 its network does. Those calls wait that long, and so do those that try it again every `retry`. Set the
@@ -318,6 +323,10 @@ limit with `Tcp::silence` or `silenceMs`.
 Zones can drift apart. One that could not be reached misses writes and deletes, and may come back with
 old values. Nothing repairs that, so give entries a TTL. A client also leaves out writes to another zone
 that would put more than 64 MiB in line for one server.
+
+Two clients that change one key at once can leave each zone with the value of another. That goes for
+leases too: the value reaches the other zones a moment after the lease's own, where it may land after a
+delete that another client made in between.
 
 Servers are refused, and an error is logged or returned, when:
 

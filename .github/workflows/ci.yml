@@ -94,6 +94,10 @@ jobs:
           helm template cache charts/oxicache --set 'zones={a,eu/b}' --set token.existingSecret=t \
             --set tls.existingSecret=c --set http.enabled=true --set snapshot.enabled=true \
             --set zoneNodeLabel=topology.kubernetes.io/zone >/dev/null
+          # Numbers, which a values file makes floats of.
+          printf 'capacity: 4294967296\ntoken: {value: "123456"}\n' |
+            helm template cache charts/oxicache -f - | grep -F 'value: "4294967296"'
+          helm template cache charts/oxicache --set token.value=123456 | grep -F 'token: "123456"'
 
   image:
     runs-on: ubuntu-latest

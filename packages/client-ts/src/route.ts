@@ -19,7 +19,8 @@
  *
  * What a request does not wait for is still sent before what the caller asks
  * next, so one caller's requests take effect in every zone in the order they
- * were made.
+ * were made. The writes after a `LEASESET` cannot be, and are left out if the
+ * caller went on to change the key.
  *
  * The Rust client's `src/route.rs` does the same.
  */
@@ -259,6 +260,12 @@ export class ClusterTransport {
    * requests in order: what the next one for the key waits for.
    */
   private readonly last = new Map<string, Promise<unknown>>();
+  /**
+   * The lease sets under way, whose value is still to be written to the other
+   * zones, by key. What this client asks for the key meanwhile takes that away,
+   * since the value would overtake it there.
+   */
+  private readonly filling = new Map<string, symbol>();
 
   constructor(private readonly servers: Servers) {}
 
@@ -349,6 +356,7 @@ export class ClusterTransport {
     // more: every `await` on the way is felt.
     if (this.servers.view.zones.length === 1 && op !== Op.LeaseGet)
       return this.send(own, key, frame, now);
+    this.overtake(op, key);
     switch (kindOf(op)) {
       case "read":
         return this.read(own, op, key, frame);
@@ -495,15 +503,30 @@ export class ClusterTransport {
       (lease === 0 ? own : undefined);
     // The zone is gone, and its leases with it.
     if (from === undefined) return { status: Status.NotFound, body: EMPTY };
-    const reply = await this.send(from, key, frame);
-    if (reply.status === Status.Ok) {
-      const others = this.others(from);
-      if (others.length > 0) {
-        const plain = plainSetFrame(frame);
-        for (const zone of others) this.sendBehind(zone, key, plain);
-      }
+    if (this.servers.view.zones.length === 1)
+      return this.send(from, key, frame);
+    const fill = Symbol();
+    const name = tag("", key);
+    this.filling.set(name, fill);
+    let isLast: boolean;
+    let reply: Reply;
+    try {
+      reply = await this.send(from, key, frame);
+    } finally {
+      isLast = this.filling.get(name) === fill;
+      if (isLast) this.filling.delete(name);
+    }
+    if (reply.status === Status.Ok && isLast) {
+      const plain = plainSetFrame(frame);
+      for (const zone of this.others(from)) this.sendBehind(zone, key, plain);
     }
     return reply;
+  }
+
+  /** Before `op` is sent for `key`; see {@link filling}. */
+  private overtake(op: number, key: Uint8Array): void {
+    if (this.filling.size > 0 && kindOf(op) !== "read")
+      this.filling.delete(tag("", key));
   }
 
   /** Have a request answered by the server of `zone` that has `key`, up or
@@ -562,6 +585,9 @@ export class ClusterTransport {
     }
     member.behind += size;
     const send = async () => {
+      // It may have been dropped while this waited: every one behind it would
+      // wait as long again for nothing.
+      if (!member.isUp(performance.now())) return null;
       try {
         return await this.servers.call(seat, frame);
       } catch (e) {
@@ -644,8 +670,10 @@ export class ClusterTransport {
     const up = this.servers.up(now);
     const dels = up.length > 0 ? up : [own];
 
+    const several = this.servers.view.zones.length > 1;
     const parcels = new Parcels(this.servers, now);
     for (const item of items) {
+      if (several) this.overtake(item.op, item.key);
       switch (kindOf(item.op)) {
         case "read":
           parcels.add(own, item, true);

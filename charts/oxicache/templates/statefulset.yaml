@@ -42,7 +42,7 @@ spec:
         oxicache/zone: {{ $slug }}
       annotations:
         {{- if not $.Values.token.existingSecret }}
-        checksum/token: {{ $.Values.token.value | sha256sum }}
+        checksum/token: {{ include "oxicache.token" $ | sha256sum }}
         {{- end }}
         {{- with $.Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
@@ -107,7 +107,7 @@ spec:
                   name: {{ include "oxicache.tokenSecret" $ }}
                   key: {{ $.Values.token.key }}
             - name: OXICACHE_CAPACITY
-              value: {{ $.Values.capacity | quote }}
+              value: {{ include "oxicache.capacity" $ | quote }}
             - name: OXICACHE_TCP_ADDR
               value: "{{ $.Values.listen }}:4433"
             {{- if $.Values.http.enabled }}

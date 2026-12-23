@@ -153,7 +153,8 @@ impl<'a, V> Get<'a, V> {
     /// [`Set::lease`]; the others are told to [`Lease::Wait`] while it
     /// does, instead of all recomputing. A write or delete of the key in
     /// the meantime cancels the lease, and the refill with it, so a value
-    /// read before an invalidation cannot land after it. The lease lasts
+    /// read before an invalidation cannot land after it (in the zone the lease
+    /// is of; see [`Cluster`] on the others). The lease lasts
     /// `lease` (rounded up to whole milliseconds, at most an hour): a
     /// holder that never stores frees the key for the next reader then.
     ///

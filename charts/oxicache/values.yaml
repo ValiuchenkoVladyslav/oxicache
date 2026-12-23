@@ -13,7 +13,7 @@ zoneNodeLabel: ""
 # Servers in each zone, which split its keys.
 replicas: 1
 
-# Memory of each server, all of the process included: `512M`, `4G`.
+# Memory of each server, all of the process included: `512M`, `4G`, or bytes.
 capacity: 1G
 
 image:

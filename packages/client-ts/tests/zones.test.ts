@@ -798,6 +798,47 @@ describe("what callers do not wait for", () => {
     c.close();
   });
 
+  test("is given up with the server it waits for", async () => {
+    const { o, c } = await two();
+    let asked = 0;
+    // As one that fell silent.
+    o.request = async () => {
+      asked++;
+      await Bun.sleep(50);
+      throw new Error("silent");
+    };
+    for (let i = 0; i < 20; i++) {
+      // biome-ignore lint/performance/noAwaitInLoops: one after another
+      await c.set("k", i);
+    }
+    await c.flush();
+    expect(asked).toBe(1);
+    c.close();
+  });
+
+  test("a lease set does not overtake what came after it", async () => {
+    const { h, o, c } = await two();
+    const gate = holding(h, (x) => x === Op.LeaseSet);
+    const after = async (key: string, next: () => Promise<unknown>) => {
+      const set = c.set(key, 1, { lease: 1n });
+      await until(() => gate.held() === 1);
+      await next();
+      gate.letGo();
+      expect(await set).toBe(true);
+      await c.flush();
+      return o.store.get(key);
+    };
+    const stored = encodeValue(1);
+    expect(await after("alone", async () => undefined)).toEqual(stored);
+    expect(await after("read", () => c.get("read"))).toEqual(stored);
+    expect(await after("del", () => c.del("del"))).toBeUndefined();
+    const batch = () => c.batch([op.del("batch")]);
+    expect(await after("batch", batch)).toBeUndefined();
+    const second = encodeValue(2);
+    expect(await after("set", () => c.set("set", 2))).toEqual(second);
+    c.close();
+  });
+
   test("a delete fails if a zone that is up does not confirm it", async () => {
     const { h, o, c } = await two();
     await c.batch([op.set("k", 1), op.set("j", 1)]);

@@ -101,7 +101,8 @@ export class Fake implements Transport {
 
   /**
    * One GET, SET, SETEX, SETXF, ADD, DEL, EXPIRE, PERSIST or TTL, answered the
-   * way the protocol says (a TTL as it was written, not counted down).
+   * way the protocol says (a TTL as it was written, not counted down); and a
+   * LEASESET as if its token were good.
    */
   private item(op: number, body: Uint8Array): Reply {
     if (op === Op.Incr || op === Op.Decr) {
@@ -132,6 +133,14 @@ export class Fake implements Transport {
         return { status: Status.Exists, body: EMPTY };
       this.store.set(key, body.subarray(r.pos));
       this.ttls.set(key, ttl);
+      return { status: Status.Ok, body: EMPTY };
+    }
+    if (op === Op.LeaseSet) {
+      const r = new Reader(body);
+      // Its token, TTL and window.
+      for (let i = 0; i < 5; i++) r.u32();
+      const key = utf8.decode(r.blob());
+      this.store.set(key, body.subarray(r.pos));
       return { status: Status.Ok, body: EMPTY };
     }
     const key = utf8.decode(body);
