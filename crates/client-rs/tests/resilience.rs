@@ -174,6 +174,20 @@ async fn what_may_be_a_counter_is_not_copied() {
     c.flush().await;
     let in_b = direct(addrs[1]).await;
     assert_eq!(in_b.get::<i64>("n").await.unwrap(), None);
+
+    // Nor does the home zone get one back that would soon be gone, counted on or
+    // not: whoever has the lease stores it for good.
+    let c = client(&addrs, "a").await;
+    c.set("m", 100).await.unwrap();
+    c.flush().await;
+    direct(addrs[0]).await.del("m").await.unwrap();
+    assert_eq!(c.get::<i64>("m").await.unwrap(), Some(100));
+    let Lease::Won(token) = c.get::<i64>("m").lease(HOUR).await.unwrap() else {
+        panic!("the home zone has it");
+    };
+    assert!(c.set("m", 100).lease(token).await.unwrap());
+    assert_eq!(c.incr("m", 1).await.unwrap(), 101);
+    assert_eq!(c.ttl("m").await.unwrap(), Some(Expiry::Never));
 }
 
 /// A copy does not take the place of what was written while it was fetched.

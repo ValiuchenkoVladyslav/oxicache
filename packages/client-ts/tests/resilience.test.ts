@@ -19,7 +19,7 @@ import {
   Status,
   UnconfirmedError,
 } from "../src/index";
-import { Changes, MISSED_MAX, Missed } from "../src/missed";
+import { Changes, Missed } from "../src/missed";
 import { hash } from "../src/ring";
 import { http } from "../src/transport/http";
 import { tcp } from "../src/transport/tcp";
@@ -220,6 +220,21 @@ describe.each(["tcp", "http"] as const)("over %s", (kind: Kind) => {
     expect(await c.batch([op.get("n")])).toEqual([5]);
     await c.flush();
     expect(await held([b], "n")).toEqual([null]);
+
+    // Nor does the home zone get one back that would soon be gone, counted on or
+    // not: whoever has the lease stores it for good.
+    const home = await client([a, b], "a");
+    await home.set("m", 100);
+    await home.flush();
+    const direct = await connect(a);
+    await direct.del("m");
+    direct.close();
+    expect(await home.get("m")).toBe(100);
+    const lease = await home.get("m", { lease: HOUR });
+    if (lease.kind !== "won") throw new Error("the home zone has it");
+    expect(await home.set("m", 100, { lease: lease.token })).toBe(true);
+    expect(await home.incr("m")).toBe(101);
+    expect(await home.ttl("m")).toBe(Number.POSITIVE_INFINITY);
   });
 
   test("no request waits for a server that is known to hang", async () => {
@@ -479,7 +494,7 @@ describe("the list of what servers missed", () => {
 
   test("has a key once, and has a limit", () => {
     const warn = spyOn(console, "warn").mockImplementation(() => undefined);
-    const missed = new Missed();
+    const missed = new Missed(4000);
     const miss = { isCopy: false, since: 0 };
     missed.add("s", k, miss);
     missed.add("s", k, { isCopy: true, since: 1 });
@@ -490,7 +505,7 @@ describe("the list of what servers missed", () => {
     missed.tidy("s");
     expect(missed.isEmpty).toBe(true);
     const long = (i: number) => {
-      const key = new Uint8Array(MISSED_MAX / 4);
+      const key = new Uint8Array(1000);
       key[0] = i;
       return key;
     };

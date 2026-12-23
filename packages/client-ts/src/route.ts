@@ -649,6 +649,10 @@ export class ClusterTransport {
     ]);
     // If it is still there, this is the caller that is to refresh it.
     if (found === null || there?.status !== Status.NotFound) return null;
+    // A counter would go with the copy, so it is for the caller to store what the
+    // home zone has lost.
+    if (first.name === this.servers.home?.name && isInteger(found.value))
+      return null;
     const seat = this.servers.owner(first, key);
     const token = new DataView(lease.buffer, lease.byteOffset, lease.length);
     // Not in anyone's way: a write or delete since has ended the lease.

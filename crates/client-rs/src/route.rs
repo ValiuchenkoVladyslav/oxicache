@@ -845,6 +845,11 @@ impl Inner {
                 let (found, there) = tokio::join!(self.find(view, second, key), there);
                 let (value, ttl) =
                     found.filter(|_| there.is_ok_and(|(status, _)| status == Status::NotFound))?;
+                // A counter would go with the copy, so it is for the caller to
+                // store what the home zone has lost.
+                if first == HOME && is_integer(&value) {
+                    return None;
+                }
                 // Not in anyone's way: a write or delete since has ended the lease.
                 let copy = wire::encode_lease_set(key, &value, token, copy_ttl(ttl), 0);
                 let (_, seat) = self.owner(&view.zones[first], key)?;

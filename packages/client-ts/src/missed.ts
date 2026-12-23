@@ -110,6 +110,11 @@ export class Missed {
   // Explicit rather than inferred, as in `Member.closed`.
   private isFull: boolean = false;
 
+  constructor(
+    /** The most it takes, in bytes. */
+    private readonly max: number = MISSED_MAX,
+  ) {}
+
   get isEmpty(): boolean {
     return this.servers.size === 0;
   }
@@ -128,7 +133,7 @@ export class Missed {
     const name = tag(key);
     let of = this.servers.get(server);
     if (!of?.keys.has(name)) {
-      if (this.size + sizeOf(key) > MISSED_MAX) {
+      if (this.size + sizeOf(key) > this.max) {
         if (!this.isFull) {
           console.warn(
             `oxicache: ${server} missed more changes than can be remembered: the rest is left to its TTL`,
