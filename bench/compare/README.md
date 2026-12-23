@@ -149,6 +149,9 @@ Production traces, of the bytes asked for
   With the default 1 MiB segments it does better there at 32 MiB (58.5 % for 56.8 %), and S3-FIFO
   worse (59.1 % for 59.7 %).
 
+Round 57 of `docs/performance.md` has what these tables do not show: where each server is loose with
+its memory limit, TTLs and writes, and what the two limits on speed below do to the hit ratios.
+
 ### What is not covered
 
 - More CPUs, a network, and a generator on a machine of its own.

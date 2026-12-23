@@ -5236,3 +5236,101 @@ There is no `TCP_DEFER_ACCEPT` for it, so a silent peer holds a slot until its A
 - The vector load is x86-64's; aarch64 keeps the loop, as it could not be measured here.
 - More shards on a machine with more CPUs than four, where writers meet more often.
 - Memory at 8 threads was measured on 4 CPUs.
+
+## Round 57: where the others are loose, and where oxicache is (2026-12-23)
+
+`bench/compare` runs oxicache against memcached 1.6.47, Valkey 9.2.2, Pogocache 1.3.2 and Pelikan's
+Segcache server (`cb2b7c0`); its README has the tables of throughput and hit ratio. This is what
+those tables do not say by themselves: what each server does with its memory limit, its clocks and
+its writes, found while getting them to run alike. 4-vCPU VM, 4 threads each. Nothing in oxicache
+was changed.
+
+### The memory limit
+
+Peak resident memory, MiB. `evicting` is 4M keys of 256 B, 30 % SETs at full speed; Wikimedia's
+trace has values of 27 KB:
+
+| | limit | oxicache | memcached | Valkey LRU | Pogocache | Pelikan |
+|---|---|---|---|---|---|---|
+| `evicting` | 256 | 261 | 266 | 357 | **608** | **676** |
+| Wikimedia text-0 | 512 | 524 | 523 | 762 | 803 | 936 |
+| Wikimedia text-0 | 1024 | 1034 | 1036 | 1263 | 1393 | 1448 |
+
+- **Pogocache** compares its memory with the limit once a second, and evicts one entry for each it
+  adds while the last look was over. What it stores in a second that began under the limit, it
+  keeps. Its 29 % of GETs that hit in `evicting`, against 18 to 20 % for the rest, are those of a
+  larger cache. On Wikimedia its writes were even held back (`bench/hitratio/src/pace.rs`).
+- **Pelikan**'s limit is for its segments. Some 450 MiB of buffers for sessions come on top at 4
+  threads, and so does the hash table, whose size is fixed at start and set by hand.
+- **Valkey**'s is for what it allocates, not for what is resident.
+
+### Expiry
+
+How long a key could be read after a SET with a TTL, seconds, lowest and highest of 20 set at
+different moments of a second:
+
+| TTL | oxicache | Valkey | Pogocache | memcached | Pelikan |
+|---|---|---|---|---|---|
+| 1 s | 1.00–1.06 | 1.00–1.01 | 1.00–1.01 | 0.10–1.00 | **0.00–0.24** |
+| 2 s | 2.00–2.03 | 2.00–2.01 | 2.00–2.01 | 1.10–1.99 | **0.00–0.24** |
+| 5 s | 4.99–5.05 | 5.00–5.01 | 5.00 | 4.10–5.00 | **0.00–0.24** |
+| 10 s | 9.99–10.02 | 10.00 | 10.00–10.01 | 9.10–10.00 | 5.70–8.24 |
+| 20 s | 19.98–20.00 | 20.00–20.01 | 20.00 | 19.11–20.01 | 13.69–16.24 |
+
+- **Pelikan** keeps a TTL as one of 1024 buckets, rounded down: they are 8 s wide up to 2048 s, 128 s
+  up to 9 hours, and wider after that. A key with a TTL below 8 s is as good as not
+  stored.
+- **memcached** counts whole seconds, so an entry goes up to a second early.
+- oxicache was asked over HTTP here, which is part of its spread.
+
+### Eviction
+
+- **Valkey**'s LRU knows when a key was last used to the second, and its LFU forgets by the minute.
+  That is eviction only: its TTLs are exact. At full speed its LRU missed 25.4 % of `shift`, and
+  24.9 % at 25,000 requests/s.
+- **Pelikan** refuses a SET (`SERVER_ERROR`) when its eviction finds no segment to free: 190,000 to
+  480,000 in 5M requests on a trace of 60-byte objects. A client that takes a SET for done is wrong.
+
+### On the wire
+
+- **Pelikan** never sets `TCP_NODELAY`, and has no setting for it: a pipeline waits 40 ms at a time for
+  the client's delayed ACK. `bench/compare` patches that.
+- **Pogocache** answers `STORED` to a `noreply` SET. A client that reads no answer, as it should not,
+  takes that one for the next request's.
+- **Valkey** keeps a CPU busy when it has little to do. At 40,000 requests/s it took 43 µs of CPU a
+  request, the others 18 to 19.
+
+### oxicache
+
+- **Hits are lost at full speed.** On `scan` at 32 MiB it hits 47.8 % at 40,000 requests/s and 44.2 % at
+  the 130,000 to 144,000 one connection can ask for (means of 3 and 4 runs, which spread by 0.2 and
+  2 points). `zipf` and `shift` do not change. `rebalance` runs on a clock as well, every 250 ms, and
+  holds back room for what the peak since the last call was over; that this is the cause was not shown.
+- **Requests under way take from the entries**, as the capacity is for the process. `evicting`, 5 s,
+  one run each:
+
+  | connections | oxicache hits | peak MiB | memcached hits | peak | Pogocache hits | peak |
+  |---|---|---|---|---|---|---|
+  | 64 | 20.0 % | 263 | 17.5 % | 266 | 31.2 % | 666 |
+  | 1024 | 19.3 % | 265 | 17.5 % | 266 | 30.9 % | 680 |
+  | 3000 | 19.1 % | 261 | 17.5 % | 266 | 31.6 % | 692 |
+
+- **The 99th percentile of single GETs at full load was the worst of the five:** 6.2 ms, against 4.6 to
+  5.6. The median was the lowest, and at 40,000 requests/s it is level with the best.
+- **It keeps less of a set read in a cycle that does not fit** (`loop`, `turn`) than the better of
+  Pelikan's two policies, by 18 and 10 points, and memcached hits more often on two Meta traces.
+
+### What the published hit ratios are kind to
+
+- The replays run at 40,000 requests/s for the sake of Valkey's clock. That spares oxicache the loss on
+  `scan` above, and one connection asks for everything, so it never pays for many.
+- Pogocache's writes are held back so that it stays near its limit. Where it does so by itself, that
+  costs it hits: 0.2 to 0.6 points on `zipf` and `shift`, where without it Pogocache peaks at 33 to
+  34 MiB of 32 and oxicache at 37 to 38. On `scan` it is 1 point, for 51 MiB in place of 46. Its rank
+  in none of the three would change.
+
+### What is not covered
+
+- The other traces at full speed, and Pogocache's without its writes held back.
+- Many connections with large values under way.
+- Expiry under load, and how soon the memory of what expired is used again.
