@@ -5531,11 +5531,12 @@ the cache was, 50.2 % at 40 MiB and 46.0 % at 80, now 50.1 and 53.5 %. Of the ga
 28 MB moves by more than 0.1, down 0.23, and is recorded so in `expected.txt`. An evicting SET takes
 1.6 % longer for it (0.6 to 2.9), a GET no longer. 40 bytes a shard, none an entry.
 
-None of the gate's workloads would have shown the change being undone: at most 0.08 points, within what
-a row may lose. `thrice` is one that does, new keys that are read twice and one in ten of them once more
-much later: 56.8 % of hits at 32 MiB, 55.5 % without the change. It was picked for telling the two apart
-and says nothing of how much other traffic gains. With one key in seven coming back the change costs
-0.4 points there.
+The gate would have let the change be undone: its workloads lost at most 0.08 points, and a row could
+lose 0.10. Now a row without maintenance has to be exact, in both directions, and those with it within
+0.10. And `thrice` is a workload that shows the change plainly, new keys that are read twice and one in
+ten of them once more much later: 56.8 % of hits at 32 MiB, 55.5 % without the change. It was picked for
+telling the two apart and says nothing of how much other traffic gains. With one key in seven coming
+back the change costs 0.4 points there.
 
 ### Tried and dropped
 

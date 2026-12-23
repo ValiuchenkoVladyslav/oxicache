@@ -48,8 +48,9 @@ jobs:
       # in the package, whose bunfig.toml asks for full coverage
       - run: bun run --cwd packages/client-ts test
 
-  # Fails if the engine's hit ratio on any workload is lower than
-  # bench/hitratio/expected.txt says; the runs repeat exactly.
+  # Fails if the engine's hit ratio on any workload is not the one in
+  # bench/hitratio/expected.txt: the runs repeat exactly. For a change that is
+  # meant to move it: `cargo run --release -- check update` there.
   hitratio:
     runs-on: ubuntu-latest
     timeout-minutes: 20

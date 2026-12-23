@@ -7,7 +7,7 @@
 //! the replay to a speed the server's own clocks can follow.
 //!
 //! `check` runs the in-process engine over every workload and fails if its
-//! hit ratio is lower than expected (see [`check`]).
+//! hit ratio is not the expected one (see [`check`]).
 //!
 //! `twitter`, `meta` and `wiki` replay a production trace from stdin
 //! instead (see [`trace`] and [`format`]).

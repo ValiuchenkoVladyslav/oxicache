@@ -1,43 +1,43 @@
 # What `hitratio check` compares the engine with: hit ratio in percent, mean
 # of three hash seeds, 4M requests after 800k of warm-up, 200-byte values.
-# Written by `cargo run --release -- check update`; lower a number only for a
-# change that is worth the hits it costs, and say so in its commit.
-#
-# The last column is by how many points a row may be lower: 0.10, or about
-# what other seeds move it by where that is more. It is kept by `update`.
+# Written by `cargo run --release -- check update`. The runs repeat exactly, so
+# any other number fails the check, a higher one too: write it down with the
+# change that made it, and if it is lower say in the commit what it is worth.
 #
 # A workload with a number after an @ runs with the server's background
 # maintenance that many requests apart: what memory the slab holds idle is
-# then taken from the entries, as in a server.
+# then taken from the entries, as in a server. That goes by the process's peak
+# memory, which is not the same on every machine: these rows may be off by the
+# last column.
 #
 # bytes/shards  workload  hit ratio  allowed
-28000000/1  zipf      80.448  0.10
-28000000/1  onehit    40.550  0.10
-28000000/1  scan      45.016  0.10
-28000000/1  shift     75.457  0.10
-28000000/1  loop      45.019  0.10
-28000000/1  decay     57.560  0.10
-28000000/1  lfu       24.770  0.12
-28000000/1  burst     58.130  0.10
-28000000/1  burst2    68.286  0.10
-28000000/1  queue     58.130  0.10
-28000000/1  thrice    55.901  0.30
-28000000/1  turn      43.636  0.12
-28000000/1  busy      55.016  0.25
-33554432/4  zipf      81.810  0.10
-33554432/4  onehit    41.812  0.10
-33554432/4  scan      48.906  0.10
-33554432/4  shift     75.449  0.10
-33554432/4  loop      48.912  0.80
-33554432/4  decay     57.766  0.10
-33554432/4  lfu       26.928  0.25
-33554432/4  burst     59.299  0.10
-33554432/4  burst2    69.075  0.10
-33554432/4  queue     59.299  0.10
-33554432/4  thrice    56.764  0.15
-33554432/4  turn      43.886  0.10
-33554432/4  busy      67.931  0.10
-33554432/4  scan@10000  48.876  0.30
-33554432/4  scan@50000  48.877  0.30
-33554432/4  zipf@50000  81.701  0.30
-33554432/4  turn@50000  43.830  0.30
+28000000/1  zipf        80.448
+28000000/1  onehit      40.550
+28000000/1  scan        45.016
+28000000/1  shift       75.457
+28000000/1  loop        45.019
+28000000/1  decay       57.560
+28000000/1  lfu         24.770
+28000000/1  burst       58.130
+28000000/1  burst2      68.286
+28000000/1  queue       58.130
+28000000/1  thrice      55.901
+28000000/1  turn        43.636
+28000000/1  busy        55.016
+33554432/4  zipf        81.810
+33554432/4  onehit      41.812
+33554432/4  scan        48.906
+33554432/4  shift       75.449
+33554432/4  loop        48.912
+33554432/4  decay       57.766
+33554432/4  lfu         26.928
+33554432/4  burst       59.299
+33554432/4  burst2      69.075
+33554432/4  queue       59.299
+33554432/4  thrice      56.764
+33554432/4  turn        43.886
+33554432/4  busy        67.931
+33554432/4  scan@10000  48.876  0.10
+33554432/4  scan@50000  48.877  0.10
+33554432/4  zipf@50000  81.701  0.10
+33554432/4  turn@50000  43.830  0.10
