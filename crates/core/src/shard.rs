@@ -58,7 +58,7 @@ use std::sync::atomic::{
 };
 
 use crate::epoch::Guard;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 
 use super::counters::add_unshared;
 use super::lease::{Grant, Leases};
@@ -1349,13 +1349,9 @@ impl Fifo {
         (self.len <= 1 << SLOT_BITS).then_some(i)
     }
 
-    /// Put `e` in slot `i`, over the handle there, which the caller drops.
-    /// The slot is only written: it is a miss, anywhere in the queue, and
-    /// the write does not wait for it.
+    /// Put `e` in slot `i`, over the handle there, which is not dropped.
     #[inline]
     fn overwrite(&mut self, i: usize, e: Entry) {
-        self.lower(i, e.deadline());
-        e.set_slot(self.popped + i as u64);
         assert!(i < self.len);
         let at = self.front + i;
         self.blocks[at / BLOCK][at % BLOCK].write(Some(e));
@@ -1496,6 +1492,16 @@ const SPARE_BLOCKS: usize = 4;
 const AHEAD: usize = 8;
 
 struct Queues {
+    /// The entry the last write put in the place of another, whose queue
+    /// slot is not written yet. The slot is a miss, anywhere in the queue,
+    /// and a store to it would have the mutex's release, a locked
+    /// instruction, wait for the line. So the write only asks for the line,
+    /// and the next one, or the next hold of the mutex, stores into it
+    /// first ([`settle`](Self::settle)). Until then the slot names the old
+    /// entry without owning a handle to it. What is left of the hold may
+    /// read it there for a hint (`Shard::warm_tails`), as the entry was
+    /// retired under the writer's own guard; no later hold sees it.
+    pending: Option<Entry>,
     /// Proof of exclusive index write access; lives inside the mutex.
     w: Writer,
     /// RECENT and FREQUENT, indexed by [`RECENT`]/[`FREQUENT`]. The front
@@ -1565,6 +1571,16 @@ struct Cx<'a> {
 }
 
 impl Queues {
+    /// Write the slot of the [`pending`](Self::pending) entry.
+    #[inline]
+    fn settle(&mut self) {
+        if let Some(e) = self.pending.take() {
+            let fifo = &mut self.fifo[e.queue() as usize];
+            let i = (e.slot().wrapping_sub(fifo.popped) & SLOT_MASK) as usize;
+            fifo.overwrite(i, e);
+        }
+    }
+
     #[inline]
     fn used(&self) -> usize {
         self.bytes.iter().sum()
@@ -1701,13 +1717,18 @@ impl Queues {
         if new.deadline() != 0 {
             self.soonest = self.soonest.min(new.deadline());
         }
-        self.fifo[queue as usize].overwrite(i, new);
+        let fifo = &mut self.fifo[queue as usize];
+        fifo.lower(i, new.deadline());
+        new.set_slot(fifo.popped + i as u64);
+        fifo.prefetch_slot(&new);
+        debug_assert!(self.pending.is_none());
+        self.pending = Some(new);
         let bytes = &mut self.bytes[queue as usize];
         *bytes = *bytes - was + cost;
         old.set_queue(DEAD);
         self.released += Retired::one(&old);
-        // SAFETY: the slot held this second handle to `old`, and has just
-        // been written over without dropping it.
+        // SAFETY: the slot held this second handle to `old`, and is written
+        // over without dropping it.
         let held = unsafe { Entry::from_raw(old.as_ptr()) };
         retire_both(Both::new(old, held), guard);
     }
@@ -1993,6 +2014,40 @@ impl Queues {
     }
 }
 
+impl Drop for Queues {
+    fn drop(&mut self) {
+        self.settle();
+    }
+}
+
+/// The shard's mutex around its [`Queues`], which every way in hands out
+/// [settled](Queues::settle): a hold that did not start so could read a
+/// slot whose entry is freed.
+struct Locked(Mutex<Queues>);
+
+impl Locked {
+    #[inline]
+    fn lock(&self) -> MutexGuard<'_, Queues> {
+        let mut q = self.0.lock();
+        q.settle();
+        q
+    }
+
+    #[inline]
+    fn try_lock(&self) -> Option<MutexGuard<'_, Queues>> {
+        let mut q = self.0.try_lock()?;
+        q.settle();
+        Some(q)
+    }
+
+    #[cfg(unix)]
+    fn into_inner(self) -> Queues {
+        let mut q = self.0.into_inner();
+        q.settle();
+        q
+    }
+}
+
 /// Per-shard writer counters, summed by [`Cache::stats`](super::Cache::stats).
 /// On a line pair of their own (the alignment, inside the 128-aligned
 /// [`Shard`]). Readers count GETs and DELs on per-thread lines instead
@@ -2013,7 +2068,7 @@ pub(super) struct ShardStats {
 #[repr(C, align(128))]
 pub struct Shard {
     index: Index,
-    q: Mutex<Queues>,
+    q: Locked,
     /// Set by the first write with a deadline and never cleared: shards
     /// that never held one are not crawled.
     has_ttl: AtomicBool,
@@ -2038,7 +2093,8 @@ impl Shard {
     pub fn new(capacity: usize) -> Self {
         Self {
             index: Index::new(),
-            q: Mutex::new(Queues {
+            q: Locked(Mutex::new(Queues {
+                pending: None,
                 w: Writer::new(),
                 fifo: Default::default(),
                 spare: Vec::new(),
@@ -2061,7 +2117,7 @@ impl Shard {
                 leases: Leases::new(),
                 soonest: u64::MAX,
                 since_purge: 0,
-            }),
+            })),
             has_ttl: AtomicBool::new(false),
             stats: ShardStats::default(),
         }
@@ -2222,6 +2278,8 @@ impl Shard {
     /// The body of [`store`](Self::store), under the mutex.
     #[inline(always)]
     fn put(&self, q: &mut Queues, mut entry: Entry, cx: &Cx) {
+        // The write before this one may have been in the same hold.
+        q.settle();
         let (hash, guard) = (entry.hash(), cx.guard);
         let cost = entry.cost();
         q.leases.cancel(hash);
@@ -2882,6 +2940,47 @@ mod tests {
                 assert_eq!(state_of(&a, i), state_of(&b, i), "key {i}");
             }
         }
+    }
+
+    /// An overwrite leaves its queue slot for the next hold of the mutex to
+    /// write: whatever that hold is for, it finds the slot written, and a
+    /// shard dropped with one unwritten frees each entry once.
+    #[test]
+    fn an_overwrite_settles_its_slot_in_the_next_hold() {
+        let s = Shard::new(1 << 20);
+        for i in 0..100 {
+            set(&s, i, 50);
+        }
+        let unwritten = |s: &Shard| s.q.0.lock().pending.is_some();
+        for (n, i) in [0, 1, 50, 99].into_iter().enumerate() {
+            set(&s, i, 40 + n);
+            assert!(unwritten(&s), "left to the next hold");
+            assert_eq!(walk(&s.q.lock()), 100);
+            assert!(!unwritten(&s));
+            // The next hold removes, replaces or walks to that very entry.
+            set(&s, i, 60);
+            match n {
+                0 => assert!(del(&s, &key(i))),
+                1 => {
+                    let g = epoch::pin();
+                    assert!(s.expire(h(&key(i)), &key(i), 5, || 1, &g));
+                    assert_eq!(s.crawl(1000, 1000, &g).expired, 1);
+                }
+                2 => set(&s, i, 70),
+                _ => s.set_capacity(s.used_bytes() / 2),
+            }
+            set(&s, i, 50);
+            assert_eq!(walk(&s.q.lock()), s.len());
+        }
+        set(&s, 7, 1);
+        assert!(unwritten(&s) || s.len() < 100);
+        let kept = s
+            .get(h(&key(99)), &key(99), &epoch::pin())
+            .map(|e| (*e).clone());
+        set(&s, 99, 9);
+        assert!(unwritten(&s));
+        drop(s);
+        assert_eq!(kept.expect("resident").value().len(), 50);
     }
 
     #[test]
