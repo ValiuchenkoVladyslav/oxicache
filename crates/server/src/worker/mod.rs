@@ -576,6 +576,23 @@ impl Slab {
         self.free.push(idx);
     }
 
+    /// Fetch the connections `cqes` are for, and their sessions, all at
+    /// once: with many of them, each was last used many answers ago, and
+    /// the kernel has gone through a good part of the cache since.
+    fn prefetch(&self, cqes: &[cqueue::Entry]) {
+        let conns = || {
+            cqes.iter()
+                .filter(|c| c.user_data() & 0xff == RECV)
+                .filter_map(|c| self.peek((c.user_data() >> 8) as u32))
+        };
+        for c in conns() {
+            prefetch(c);
+        }
+        for c in conns() {
+            prefetch(&*c.io.session);
+        }
+    }
+
     /// The connection in slot `idx`, if it is not taken out.
     fn peek(&self, idx: u32) -> Option<&Conn> {
         self.slots.get(idx as usize)?.1.as_deref()
@@ -587,6 +604,21 @@ impl Slab {
             _ => None,
         }
     }
+}
+
+/// Fetch the cache lines of `p`.
+#[inline]
+fn prefetch<T: ?Sized>(p: &T) {
+    #[cfg(target_arch = "x86_64")]
+    for at in (0..size_of_val(p).next_multiple_of(64)).step_by(64) {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        let p = std::ptr::from_ref(p).cast::<i8>().wrapping_add(at);
+        // SAFETY: a hint: it never faults, and reads nothing into the
+        // program.
+        unsafe { _mm_prefetch::<_MM_HINT_T0>(p) };
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = p;
 }
 
 struct Worker {
@@ -686,6 +718,7 @@ impl Worker {
             // nothing in flight.
             self.sends_done(&cqes, sent_at, &guard);
             if cqes.len() > 1 {
+                self.conns.prefetch(&cqes);
                 self.warm(&cqes, &guard);
             }
             for c in cqes.drain(..) {
@@ -1057,8 +1090,8 @@ impl Worker {
     /// Cancel `c`'s request of this `kind`; its last completion says when it
     /// is over, and may be on its way already. By its user data, which the
     /// kernel finds it by: looking for every request of a socket goes
-    /// through those of all the others, three times (Linux 6.18), and took
-    /// a millisecond per connection closed with 10,000 open.
+    /// through those of all the others, up to three times (Linux 6.18), and
+    /// took 0.75 ms per connection closed with 6,000 open.
     fn cancel(&mut self, c: &Conn, kind: u64) {
         let sqe = opcode::AsyncCancel::new(user_data(kind, c.idx, c.generation))
             .build()
