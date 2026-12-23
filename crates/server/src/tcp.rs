@@ -1267,10 +1267,9 @@ pub fn dispatch(
     match Op::from_u8(op) {
         Some(Op::Get) => match cache.get_in(body, guard) {
             Some(e) => match e.value() {
-                v if v.len() > MAX_RESPONSE => out.frame(
-                    Status::TooLarge as u8,
-                    Bytes::from(format!("response of {} bytes exceeds the limit", v.len())),
-                ),
+                v if v.len() > MAX_RESPONSE => {
+                    out.frame(Status::TooLarge as u8, over_limit(v.len()).into())
+                }
                 v => value(&e, v, out),
             },
             None => out.header(Status::NotFound as u8, 0),
@@ -1308,6 +1307,12 @@ pub fn dispatch(
             Bytes::from(format!("unknown op {op}")),
         ),
     }
+}
+
+/// Why a value or a reply of `len` bytes is refused.
+#[cold]
+pub(crate) fn over_limit(len: usize) -> String {
+    format!("response of {len} bytes exceeds the limit")
 }
 
 /// Serve one GETDEL. Out of line, as [`getdel_run`] is, so that GETDEL's
@@ -1684,6 +1689,12 @@ fn value(e: &Entry, v: Value<'_>, out: &mut FrameWriter) {
         }
     };
     out.header(Status::Ok as u8, v.len());
+    value_bytes(e, v, out)
+}
+
+/// [`value`] without the frame's header: `v` are `e`'s bytes.
+#[inline(always)]
+pub(crate) fn value_bytes(e: &Entry, v: &[u8], out: &mut FrameWriter) {
     if v.len() < COPY_VALUE_BELOW {
         out.put_slice(v);
     } else {

@@ -10,6 +10,7 @@
 //! input to and writes the answers of; the worker also does the lingering
 //! close.
 
+use std::mem::MaybeUninit;
 use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes, BytesMut};
@@ -78,10 +79,29 @@ impl Response {
 
 pub trait App {
     fn head(&self, head: &Head<'_>) -> Verdict;
-    fn handle(&self, ctx: u8, body: &[u8]) -> Response;
+    /// Serve a request whose body is all here, and answer it with `answer`.
+    fn handle(&self, ctx: u8, body: &[u8], answer: Answer<'_>, guard: &Guard);
     /// Header lines for every response, refusals made here included, each
     /// starting with `\r\n`.
     fn headers(&self) -> &str;
+}
+
+/// Where the one answer of a request goes.
+pub struct Answer<'a> {
+    out: &'a mut FrameWriter,
+    reply: Reply,
+    headers: &'a str,
+}
+
+impl<'a> Answer<'a> {
+    /// Answer with `status` and a body of `len` bytes, which the caller
+    /// appends to the writer returned; `None` if this request's answer goes
+    /// without its body.
+    #[inline]
+    pub fn begin(self, status: u16, len: usize) -> Option<&'a mut FrameWriter> {
+        push_head(self.out, status, len, self.reply, [self.headers, ""]);
+        (!self.reply.head).then_some(self.out)
+    }
 }
 
 enum Framing {
@@ -132,19 +152,31 @@ struct Pending {
 /// Queue `res` on `out`: the head copied, the body by [`FrameWriter`]'s
 /// copy-or-reference rule.
 fn push(out: &mut FrameWriter, res: Response, r: Reply, headers: &str) {
-    out.put_slice(status_line(res.status));
-    out.put_slice(itoa::Buffer::new().format(res.body.len()).as_bytes());
-    if !r.keep_alive {
-        out.put_slice(b"\r\nconnection: close");
-    } else if r.http10 {
-        out.put_slice(b"\r\nconnection: keep-alive");
-    }
-    out.put_slice(headers.as_bytes());
-    out.put_slice(res.headers.as_bytes());
-    out.put_slice(b"\r\n\r\n");
+    push_head(out, res.status, res.body.len(), r, [headers, res.headers]);
     if !r.head {
         out.put_bytes(res.body);
     }
+}
+
+/// Queue the head of a response with a body of `len` bytes; `headers` are
+/// header lines, each starting with `\r\n`.
+#[inline]
+fn push_head(out: &mut FrameWriter, status: u16, len: usize, r: Reply, headers: [&str; 2]) {
+    let connection: &[u8] = if !r.keep_alive {
+        b"\r\nconnection: close"
+    } else if r.http10 {
+        b"\r\nconnection: keep-alive"
+    } else {
+        b""
+    };
+    out.put_slices([
+        status_line(status),
+        itoa::Buffer::new().format(len).as_bytes(),
+        connection,
+        headers[0].as_bytes(),
+        headers[1].as_bytes(),
+        b"\r\n\r\n",
+    ]);
 }
 
 /// The status line and the start of the `content-length` header.
@@ -301,10 +333,11 @@ enum Parsed {
     Respond(Response, Reply),
 }
 
+#[inline(never)]
 fn parse_head<A: App>(buf: &mut &[u8], app: &A) -> Parsed {
-    let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
-    let mut req = httparse::Request::new(&mut headers);
-    let parsed = req.parse(buf);
+    let mut headers = [const { MaybeUninit::uninit() }; MAX_HEADERS];
+    let mut req = httparse::Request::new(&mut []);
+    let parsed = req.parse_with_uninit_headers(buf, &mut headers);
     // Refusals of a HEAD request go without their body too.
     let head = req.method == Some("HEAD");
     let refuse = |res| Parsed::Respond(res, Reply::closing(head));
@@ -442,48 +475,83 @@ fn route_path(target: &str) -> &str {
     }
 }
 
-/// The response to the request at the head of `input`, with what the request
-/// asks of it; `None` until more input arrives.
+/// What [`next`] did.
+enum Step {
+    /// Nothing: more input is needed.
+    Need,
+    /// The application answered a whole request, on `out`.
+    Answered { keep_alive: bool },
+    /// The request is to be answered with this.
+    Respond(Response, Reply),
+}
+
+/// Serve the request at the head of `input`; `stopping` closes the
+/// connection after its answer.
+#[inline]
 fn next<A: App>(
     input: &mut &[u8],
     pending: &mut Option<Pending>,
     app: &A,
+    stopping: bool,
     out: &mut FrameWriter,
-) -> Option<(Response, Reply)> {
+    guard: &Guard,
+) -> Step {
+    let handle = |ctx, body: &[u8], mut reply: Reply, out: &mut FrameWriter| {
+        reply.keep_alive &= !stopping;
+        let headers = app.headers();
+        let answer = Answer {
+            out,
+            reply,
+            headers,
+        };
+        app.handle(ctx, body, answer, guard);
+        Step::Answered {
+            keep_alive: reply.keep_alive,
+        }
+    };
     let p = match pending {
         Some(p) => p,
-        // Skips zeroing the header array when there is nothing to parse.
-        None if input.is_empty() => return None,
+        None if input.is_empty() => return Step::Need,
         None => match parse_head(input, app) {
-            Parsed::Need => return None,
+            Parsed::Need => return Step::Need,
+            // Most requests arrive whole.
+            Parsed::Ready(Pending {
+                ctx,
+                framing: Framing::Length(l),
+                reply,
+                ..
+            }) if input.len() >= l => {
+                let body = &input[..l];
+                input.advance(l);
+                return handle(ctx, body, reply, out);
+            }
             Parsed::Ready(p) => pending.insert(p),
-            Parsed::Respond(res, r) => return Some((res, r)),
+            Parsed::Respond(res, r) => return Step::Respond(res, r),
         },
     };
-    let res = match &mut p.framing {
+    let step = match &mut p.framing {
         // The worker keeps what has arrived; `Session::need` tells it how
         // much more to expect.
         Framing::Length(l) if input.len() < *l => None,
         Framing::Length(l) => {
-            let res = app.handle(p.ctx, &input[..*l]);
+            let body = &input[..*l];
             input.advance(*l);
-            Some(res)
+            Some(handle(p.ctx, body, p.reply, out))
         }
         Framing::Chunked(c) => match decode_chunked(input, c) {
             Chunked::Need => None,
-            Chunked::Done => Some(app.handle(p.ctx, &c.body)),
-            Chunked::Bad(res) => return Some((res, Reply::closing(p.reply.head))),
+            Chunked::Done => Some(handle(p.ctx, &c.body, p.reply, out)),
+            Chunked::Bad(res) => return Step::Respond(res, Reply::closing(p.reply.head)),
         },
     };
-    let Some(res) = res else {
+    let Some(step) = step else {
         if std::mem::take(&mut p.expect_continue) {
             out.put_slice(CONTINUE);
         }
-        return None;
+        return Step::Need;
     };
-    let r = p.reply;
     *pending = None;
-    Some((res, r))
+    step
 }
 
 /// One HTTP/1.1 connection, serving `A`.
@@ -524,21 +592,29 @@ impl<A: App> H1<A> {
 impl<A: App + Send> Session for H1<A> {
     /// Answer the complete requests in `input`, up to [`MAX_OUT`] of
     /// responses at a time.
-    fn serve(&mut self, input: &[u8], out: &mut FrameWriter, _: &Guard) -> (usize, Next) {
+    fn serve(&mut self, input: &[u8], out: &mut FrameWriter, guard: &Guard) -> (usize, Next) {
         let mut rest = input;
         let (mut close, mut answered) = (false, false);
+        let stopping = self.stopping;
         while !close && out.len() < MAX_OUT {
-            let Some((res, mut r)) = next(&mut rest, &mut self.pending, &self.app, out) else {
-                break;
-            };
+            let pending = &mut self.pending;
             // What does not ask to close was answered to an authenticated
             // request, whose own `connection: close` does not count here.
-            if !res.close {
-                self.first = None;
+            match next(&mut rest, pending, &self.app, stopping, out, guard) {
+                Step::Need => break,
+                Step::Answered { keep_alive } => {
+                    self.first = None;
+                    close = !keep_alive;
+                }
+                Step::Respond(res, mut r) => {
+                    if !res.close {
+                        self.first = None;
+                    }
+                    r.keep_alive &= !res.close && !stopping;
+                    close = !r.keep_alive;
+                    push(out, res, r, self.app.headers());
+                }
             }
-            r.keep_alive &= !res.close && !self.stopping;
-            close = !r.keep_alive;
-            push(out, res, r, self.app.headers());
             answered = true;
         }
         // Only an authenticated head gets its body read.
@@ -636,10 +712,11 @@ mod tests {
             ""
         }
 
-        fn handle(&self, ctx: u8, body: &[u8]) -> Response {
-            let mut b = vec![ctx];
-            b.extend_from_slice(body);
-            Response::new(200, b, false)
+        fn handle(&self, ctx: u8, body: &[u8], answer: Answer<'_>, _: &Guard) {
+            if let Some(out) = answer.begin(200, 1 + body.len()) {
+                out.put_slice(&[ctx]);
+                out.put_slice(body);
+            }
         }
     }
 
