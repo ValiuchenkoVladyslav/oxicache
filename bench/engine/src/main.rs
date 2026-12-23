@@ -19,7 +19,7 @@
 //!
 //! - `biggets`: GETs one at a time.
 //! - `bigwarm`: GETs as the server serves a pipeline: 16 keys warmed with
-//!   `Cache::prefetch`, then looked up in turn under one pin, each value
+//!   `Cache::warm`, then looked up in turn under one pin, each value
 //!   copied out.
 //! - `bigmany`: the same keys through `Cache::get_many`.
 //! - `bigmiss`: GETs of absent keys, warmed as in `bigwarm`.
@@ -34,7 +34,7 @@
 //!
 //! Callgrind counts only the `run_*` functions
 //! (`--toggle-collect=enginebench::run_*`).
-use oxicache_core::{Cache, epoch};
+use oxicache_core::{Cache, Warmed, epoch};
 use std::hint::black_box;
 use std::io::{BufRead, Write};
 use std::time::Instant;
@@ -143,10 +143,12 @@ fn run_bigwarm(c: &Cache, rng: &mut Rng, ops: u64, base: u64, out: &mut Vec<u8>)
         let ks: [[u8; 16]; BATCH] = std::array::from_fn(|_| key(base + rng.next() % BIG));
         let refs: [&[u8]; BATCH] = std::array::from_fn(|i| &ks[i][..]);
         let guard = epoch::pin();
-        c.prefetch(&refs, u32::MAX, 0, &guard);
+        let mut warmed = Warmed::new();
+        c.warm(&refs, u32::MAX, 0, &guard, &mut warmed);
         out.clear();
         for k in refs {
-            if let Some(e) = c.get_in(k, &guard) {
+            let w = warmed.of(k).expect("a key warmed");
+            if let Some(e) = c.get_warm(w, &guard) {
                 out.extend_from_slice(&e.value());
             }
         }
@@ -204,11 +206,13 @@ fn run_varied(c: &Cache, rng: &mut Rng, ops: u64, out: &mut Vec<u8>, val: &[u8])
             reads |= u32::from(!(draws[i] >> 32).is_multiple_of(10)) << i;
         }
         let guard = epoch::pin();
-        c.prefetch(&refs, reads, 0, &guard);
+        let mut warmed = Warmed::new();
+        c.warm(&refs, reads, 0, &guard, &mut warmed);
         out.clear();
         for (i, k) in refs.iter().enumerate() {
             if reads >> i & 1 == 1 {
-                if let Some(e) = c.get_in(k, &guard) {
+                let w = warmed.of(k).expect("a key warmed");
+                if let Some(e) = c.get_warm(w, &guard) {
                     out.extend_from_slice(&e.value());
                 }
             } else {

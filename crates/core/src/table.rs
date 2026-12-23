@@ -321,14 +321,14 @@ impl Table {
     /// Prefetch the header and first value lines of every entry whose tag
     /// matches `hash`. Addresses come from the slot words alone, so value
     /// lines need not wait for the header's `len`, and a batch's misses are
-    /// all in flight at once. Returns the first match's word: most likely
-    /// the entry of the key with this hash, which has not been compared.
+    /// all in flight at once. Returns the first match's slot: most likely
+    /// that of the key with this hash, which has not been compared.
     ///
     /// The two buckets are compared as one: which of them holds the key is
     /// not to be guessed, and a mispredicted branch here would delay the
     /// prefetches of the keys after it.
     #[inline(always)]
-    fn prefetch_entries(&self, hash: u64) -> Option<u64> {
+    fn prefetch_entries(&self, hash: u64) -> Option<&AtomicU64> {
         let tag = tag_of(hash);
         let [b1, b2] = self.pair(hash);
         let mut m = Bucket::matches_either(self.bucket(b1), self.bucket(b2), tag);
@@ -337,11 +337,12 @@ impl Table {
             let i = m.trailing_zeros() as usize;
             m &= m - 1;
             let b = std::hint::select_unpredictable(i < SLOTS, b1, b2);
-            let w = self.bucket(b).slot(i % SLOTS).load(Acquire);
+            let s = self.bucket(b).slot(i % SLOTS);
+            let w = s.load(Relaxed);
             if w & MATCH != tag_bits(tag) {
                 continue;
             }
-            first = first.or(Some(w));
+            first = first.or(Some(s));
             let p = (w & PTR_MASK) as *const u8;
             for i in 0..WARM_LINES {
                 // Hints past a short entry's end are harmless.
@@ -583,6 +584,36 @@ struct ReadHot {
     moving: AtomicU64,
 }
 
+/// A slot that held an entry with a key's tag when the entry was
+/// prefetched: where that key's lookup most likely ends. The table it is in
+/// stays allocated as long as the guard lives, retired or not.
+#[derive(Clone, Copy)]
+pub struct Candidate<'g>(&'g AtomicU64);
+
+impl<'g> Candidate<'g> {
+    /// The entry in the slot now, if it has one.
+    #[inline(always)]
+    pub fn entry(self) -> Option<EntryRef<'g>> {
+        let w = self.0.load(Acquire);
+        is_live(w).then(|| EntryRef {
+            // SAFETY: a live entry's word, loaded under the guard.
+            inner: unsafe { entry_at(w) },
+            _guard: PhantomData,
+        })
+    }
+
+    /// The entry of `key`, if it is in the slot now: what
+    /// [`Index::get`] would find, without the search. A word in a slot is
+    /// an entry the index holds at that moment, in a table retired since
+    /// too: a resize empties every slot it moves an entry from, before
+    /// anything else can change that entry's place. `None` says nothing:
+    /// the entry may be in another slot.
+    #[inline(always)]
+    pub fn get(self, key: &[u8]) -> Option<EntryRef<'g>> {
+        self.entry().filter(|e| e.key() == key)
+    }
+}
+
 /// Written on every insert/remove; only the shard's single writer touches
 /// it, apart from `len` being read unlocked.
 #[repr(align(128))]
@@ -703,20 +734,17 @@ impl Index {
     }
 
     /// Prefetch the candidate entries for `hash` (buckets must be hot): the
-    /// first [`WARM_LINES`] of each. Returns one of them, whose header may
-    /// still be on its way: a guess at the entry a lookup will find, for
-    /// more hints (see [`Entry::prefetch_rest`]).
-    #[inline]
-    pub fn prefetch_entries<'g>(&self, hash: u64, guard: &'g Guard) -> Option<EntryRef<'g>> {
-        let mut w = self.load(guard).prefetch_entries(hash);
+    /// first [`WARM_LINES`] of each. Returns the slot of one of them, whose
+    /// header may still be on its way: a guess at where a lookup will find
+    /// its entry, for more hints (see [`Entry::prefetch_rest`]) and for the
+    /// lookup itself ([`Candidate::get`]).
+    #[inline(always)]
+    pub fn prefetch_entries<'g>(&self, hash: u64, guard: &'g Guard) -> Option<Candidate<'g>> {
+        let mut s = self.load(guard).prefetch_entries(hash);
         if let Some(o) = self.load_old(guard) {
-            w = o.prefetch_entries(hash).or(w);
+            s = o.prefetch_entries(hash).or(s);
         }
-        w.map(|w| EntryRef {
-            // SAFETY: a live entry's word, loaded under the guard.
-            inner: unsafe { entry_at(w) },
-            _guard: PhantomData,
-        })
+        s.map(Candidate)
     }
 
     /// Where `key` is, for the writer: the table holding it (the live one
@@ -1232,6 +1260,11 @@ impl Index {
             self.w.ghosts[0].store(0, Relaxed);
             self.w.ghosts[1].store(0, Relaxed);
             for (t, p) in tables.into_iter().zip(stored) {
+                // As `move_bucket` leaves the slots it moves: a word in a
+                // slot is an entry the index holds (see `Candidate::get`).
+                for s in t.buckets.iter().flat_map(|b| &b.0) {
+                    s.store(0, Release);
+                }
                 // Readers may still borrow it; its handles moved to `fresh`.
                 t.owns.store(false, Relaxed);
                 // SAFETY: unlinked above; dropping it later frees only the
@@ -1765,8 +1798,13 @@ mod tests {
         let (b, _, _) = o.find(hash, b"k1").unwrap();
         idx.w.cursor.store(b, Relaxed);
         let len = idx.len();
+        // A lookup is under way, begun before the rebuild.
+        let at = idx.prefetch_entries(hash, &g).expect("k1's slot");
+        assert!(at.get(b"k1").is_some());
         idx.insert(&mut w, h(b"unrelated"), e("unrelated", "v"), &g);
         assert!(!idx.migrating(&g), "rebuilt, not stuck");
+        // It does not end in a table that is no longer written to.
+        assert!(at.entry().is_none(), "k1 is still in the table left");
         assert_eq!(idx.len(), len + 1);
         assert!(idx.get(hash, b"k1", &g).is_some());
         for (k, _) in &held {

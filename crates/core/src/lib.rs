@@ -96,7 +96,7 @@ pub use shard::{Entry, MAX_KEY, TooLarge, Vacant, Value};
 use shard::{Lapse, Retired, Shard, deadline};
 pub use slab::{Usage as SlabUsage, flush_thread_cache, usage as slab_usage};
 pub use table::EntryRef;
-use table::WARM_LINES;
+use table::{Candidate, WARM_LINES};
 
 /// Seeded at random, so that nobody outside can choose keys that collide.
 #[cfg(not(any(test, feature = "hash-seed")))]
@@ -131,6 +131,62 @@ const SMALL_CACHE: usize = 128 << 20;
 /// The most keys one [`Cache::prefetch`] call takes, a bit of its `reads`
 /// each.
 pub const PREFETCH_MAX: usize = u32::BITS as usize;
+
+/// A key [`Cache::warm`] was given and what it learned of it: its hash, and
+/// the slot its entry is most likely in. [`Cache::get_warm`] reads that slot
+/// instead of hashing the key and searching the index again, as F14's
+/// `prehash` and the probe states of Velox's hash join carry a lookup from
+/// its prefetch to its end.
+#[derive(Clone, Copy)]
+pub struct Warm<'a> {
+    key: &'a [u8],
+    hash: u64,
+    at: Option<Candidate<'a>>,
+}
+
+/// Room for what one call of [`Cache::warm`] learns of its keys.
+pub struct Warmed<'a> {
+    /// The first `n` are written. The rest is left as it is: a caller with
+    /// two or three keys, or none, does not clear room for all.
+    keys: [MaybeUninit<Warm<'a>>; PREFETCH_MAX],
+    n: usize,
+    /// The first [`of`](Self::of) has not handed out.
+    next: usize,
+}
+
+impl<'a> Warmed<'a> {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            keys: [const { MaybeUninit::uninit() }; PREFETCH_MAX],
+            n: 0,
+            next: 0,
+        }
+    }
+
+    /// What was learned of `key`: the slice the last [`Cache::warm`] was
+    /// given, not an equal one. Keys are asked for in the order they were
+    /// given in, though some may be left out: `None` for one before the
+    /// last handed out.
+    #[inline]
+    pub fn of(&mut self, key: &[u8]) -> Option<&Warm<'a>> {
+        // SAFETY: the first `n` are written (see `keys`).
+        let keys: &[Warm<'a>] = unsafe { self.keys[..self.n].assume_init_ref() };
+        while let Some(w) = keys.get(self.next) {
+            self.next += 1;
+            if std::ptr::eq(w.key, key) {
+                return Some(w);
+            }
+        }
+        None
+    }
+}
+
+impl Default for Warmed<'_> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// Writes of a batch [`Cache::set_many`] and [`Cache::del_many`] take at a
 /// time, storing those of one shard in one hold of its mutex: enough that
@@ -383,10 +439,7 @@ impl Cache {
         let mut h = self.hasher.build_hasher();
         h.write(key);
         let hash = spread(h.finish(), key.len());
-        let idx = self.shard_index(hash);
-        debug_assert!(idx < self.shards.len());
-        // SAFETY: `shards.len() == 2^(64 - shift)`, so `hash >> shift` is below it.
-        (unsafe { self.shards.get_unchecked(idx) }, hash)
+        (self.shard_of(hash), hash)
     }
 
     /// Look up one key. The returned handle keeps the value alive.
@@ -414,7 +467,64 @@ impl Cache {
     #[inline]
     pub fn get_in<'g>(&'g self, key: &[u8], guard: &'g epoch::Guard) -> Option<EntryRef<'g>> {
         let (shard, hash) = self.locate(key);
-        let Some(e) = shard.get(hash, key, guard) else {
+        self.serve(shard, shard.get(hash, key, guard), guard)
+    }
+
+    /// [`get_in`](Self::get_in) of a key that [`warm`](Self::warm) was
+    /// given, under the same pin. Answers what `get_in` would at this
+    /// moment, the writes since included: the slot is read again, and if
+    /// the entry is no longer in it the index is searched.
+    #[inline]
+    pub fn get_warm<'g>(&'g self, w: &Warm<'g>, guard: &'g epoch::Guard) -> Option<EntryRef<'g>> {
+        debug_assert_eq!(w.hash, self.locate(w.key).1, "warmed by another cache");
+        let shard = self.shard_of(w.hash);
+        self.serve(shard, self.find_warm(shard, w, guard), guard)
+    }
+
+    /// The entry of a warmed key, of `shard`: from the slot it was seen in
+    /// if it still is there, else from the index.
+    #[inline(always)]
+    fn find_warm<'g>(
+        &self,
+        shard: &Shard,
+        w: &Warm<'g>,
+        guard: &'g epoch::Guard,
+    ) -> Option<EntryRef<'g>> {
+        match w.at.and_then(|at| at.get(w.key)) {
+            None => shard.get(w.hash, w.key, guard),
+            hit => hit,
+        }
+    }
+
+    /// The first step of a lookup made ahead: hash `key` and prefetch the
+    /// buckets it may be in.
+    #[inline(always)]
+    fn warm_buckets<'a>(&'a self, key: &'a [u8], guard: &'a epoch::Guard) -> Warm<'a> {
+        let (shard, hash) = self.locate(key);
+        shard.prefetch(hash, guard);
+        Warm {
+            key,
+            hash,
+            at: None,
+        }
+    }
+
+    /// The second, once the buckets are in: prefetch the entry.
+    #[inline(always)]
+    fn warm_entry<'a>(&'a self, w: &mut Warm<'a>, guard: &'a epoch::Guard) {
+        w.at = self.shard_of(w.hash).prefetch_entries(w.hash, guard);
+    }
+
+    /// The answer to a GET whose lookup in `shard` ended with `found`:
+    /// counted, touched, and not an entry that is due.
+    #[inline(always)]
+    fn serve<'g>(
+        &self,
+        shard: &Shard,
+        found: Option<EntryRef<'g>>,
+        guard: &epoch::Guard,
+    ) -> Option<EntryRef<'g>> {
+        let Some(e) = found else {
             self.counters.gets(guard, 0, 1);
             return None;
         };
@@ -445,66 +555,57 @@ impl Cache {
     /// keys are taken.
     #[inline]
     pub fn prefetch(&self, keys: &[&[u8]], reads: u32, rewrites: u32, guard: &epoch::Guard) {
-        // Neither array is cleared first: most calls use half of one or less.
-        let mut located = [const { MaybeUninit::uninit() }; PREFETCH_MAX];
-        let mut n = 0;
-        for (slot, k) in located.iter_mut().zip(keys) {
-            let (shard, hash) = self.locate(k);
-            shard.prefetch(hash, guard);
-            slot.write((shard, hash));
-            n += 1;
+        self.warm(keys, reads, rewrites, guard, &mut Warmed::new());
+    }
+
+    /// [`prefetch`](Self::prefetch), leaving in `warmed` what was learned of
+    /// each key for [`get_warm`](Self::get_warm).
+    #[inline]
+    pub fn warm<'a>(
+        &'a self,
+        keys: &[&'a [u8]],
+        reads: u32,
+        rewrites: u32,
+        guard: &'a epoch::Guard,
+        warmed: &mut Warmed<'a>,
+    ) {
+        (warmed.n, warmed.next) = (0, 0);
+        for (w, &key) in warmed.keys.iter_mut().zip(keys) {
+            w.write(self.warm_buckets(key, guard));
+            warmed.n += 1;
         }
         // SAFETY: the loop wrote the first `n`.
-        let located: &[(&Shard, u64)] = unsafe { located[..n].assume_init_ref() };
-        if rewrites != 0 {
-            return self.prefetch_rewrites(located, reads, rewrites, guard);
-        }
-        let mut read = [const { MaybeUninit::uninit() }; PREFETCH_MAX];
-        let mut r = 0;
-        for (i, (shard, hash)) in located.iter().enumerate() {
-            if let Some(e) = shard.prefetch_entries(*hash, guard) {
-                // Written either way and counted if it is to be read: not a
-                // branch on what the client sent.
-                read[r].write(e);
-                r += (reads >> i & 1) as usize;
-            }
+        let warm = unsafe { warmed.keys[..warmed.n].assume_init_mut() };
+        for w in &mut *warm {
+            self.warm_entry(w, guard);
         }
         // The headers are on their way together, and say how much further
         // each entry goes.
-        for e in &read[..r] {
-            // SAFETY: `r` counts the entries written in place, in order.
-            let e: &EntryRef<'_> = unsafe { e.assume_init_ref() };
-            e.prefetch_rest();
-        }
-    }
-
-    /// The rest of [`prefetch`](Self::prefetch), once the buckets are on
-    /// their way, for keys of which some are rewritten. Out of line: a pass
-    /// over GETs alone never comes here.
-    #[inline(never)]
-    fn prefetch_rewrites(
-        &self,
-        located: &[(&Shard, u64)],
-        reads: u32,
-        rewrites: u32,
-        guard: &epoch::Guard,
-    ) {
-        let mut found = [const { None }; PREFETCH_MAX];
-        let found = &mut found[..located.len()];
-        for (e, &(shard, hash)) in found.iter_mut().zip(located) {
-            *e = shard.prefetch_entries(hash, guard).map(|e| (shard, e));
-        }
-        for (i, f) in found.iter_mut().enumerate() {
-            if let Some((_, e)) = f
-                && reads >> i & 1 == 1
+        for (i, w) in warm.iter().enumerate() {
+            if reads >> i & 1 == 1
+                && let Some(e) = w.at.and_then(Candidate::entry)
             {
                 e.prefetch_rest();
             }
-            if rewrites >> i & 1 == 0 {
-                *f = None;
+        }
+        if rewrites != 0 {
+            self.warm_rewrites(warm, rewrites);
+        }
+    }
+
+    /// The rest of [`warm`](Self::warm) for keys of which some are
+    /// rewritten. Out of line: a pass over GETs alone never comes here.
+    #[inline(never)]
+    fn warm_rewrites(&self, warm: &[Warm<'_>], rewrites: u32) {
+        let mut found = [const { None }; PREFETCH_MAX];
+        for (i, (f, w)) in found.iter_mut().zip(warm).enumerate() {
+            if rewrites >> i & 1 == 1 {
+                *f =
+                    w.at.and_then(Candidate::entry)
+                        .map(|e| (self.shard_of(w.hash), e));
             }
         }
-        warm_slots(found);
+        warm_slots(&mut found[..warm.len()]);
     }
 
     /// Look up many keys and hand the resolved entries (in key order) to `f`.
@@ -1132,9 +1233,12 @@ impl Cache {
     }
 
     /// The shard `hash` belongs to.
-    #[inline]
+    #[inline(always)]
     fn shard_of(&self, hash: u64) -> &Shard {
-        &self.shards[self.shard_index(hash)]
+        let idx = self.shard_index(hash);
+        debug_assert!(idx < self.shards.len());
+        // SAFETY: `shards.len() == 2^(64 - shift)`, so `hash >> shift` is below it.
+        unsafe { self.shards.get_unchecked(idx) }
     }
 
     #[inline(always)]
@@ -1480,7 +1584,10 @@ fn warm_run<'a>(
     let mut old = [const { None }; WRITE_RUN];
     let mut n = 0;
     for (shard, hash) in run {
-        old[n] = shard.prefetch_entries(hash, guard).map(|e| (shard, e));
+        old[n] = shard
+            .prefetch_entries(hash, guard)
+            .and_then(Candidate::entry)
+            .map(|e| (shard, e));
         n += 1;
     }
     let old = &mut old[..n];
@@ -1942,6 +2049,58 @@ mod tests {
             }
             let want = lens.get(i).map(|&len| vec![k[0]; len]);
             assert_eq!(e.map(|e| e.value().to_vec()), want);
+        }
+    }
+
+    /// A key warmed and then written is answered as the write left it, under
+    /// the same pin: replaced, deleted, stored where there was none, or
+    /// moved to a larger table with its slot given to another.
+    #[test]
+    fn a_warmed_get_sees_the_writes_since() {
+        for grow in [0, 40, 3_000] {
+            let c = one_shard(4 << 20);
+            let keys: Vec<Vec<u8>> = (0..400u32)
+                .map(|i| format!("key{i}").into_bytes())
+                .collect();
+            for k in keys.iter().step_by(4).chain(keys.iter().skip(1).step_by(4)) {
+                c.set(k, b"old").unwrap();
+            }
+            let guard = epoch::pin();
+            for (r, run) in keys.chunks(PREFETCH_MAX).enumerate() {
+                let refs: Vec<&[u8]> = run.iter().map(|k| &k[..]).collect();
+                let mut warmed = Warmed::new();
+                c.warm(&refs, !0, 0, &guard, &mut warmed);
+                let mut want = Vec::new();
+                for (i, k) in refs.iter().enumerate() {
+                    // By fours: there and written, there, absent and
+                    // written, absent.
+                    let there = i % 4 < 2;
+                    want.push(match (i % 4 % 2, i / 4 % 2) {
+                        (0, 0) => {
+                            c.set(k, b"new").unwrap();
+                            Some(&b"new"[..])
+                        }
+                        (0, _) => {
+                            assert_eq!(c.del(k), there);
+                            None
+                        }
+                        _ => there.then_some(&b"old"[..]),
+                    });
+                }
+                for i in 0..grow {
+                    c.set(format!("more{r}-{i}").as_bytes(), b"x").unwrap();
+                }
+                for (i, k) in refs.iter().enumerate() {
+                    // Leaving some out: the rest are still found.
+                    if i % 5 == 4 {
+                        continue;
+                    }
+                    let w = warmed.of(k).expect("warmed");
+                    let e = c.get_warm(w, &guard).map(|e| e.value().to_vec());
+                    assert_eq!(e.as_deref(), want[i], "{i} of run {r}");
+                }
+                assert!(warmed.of(refs[0]).is_none(), "handed out in order");
+            }
         }
     }
 

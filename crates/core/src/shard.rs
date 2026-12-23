@@ -62,7 +62,9 @@ use parking_lot::Mutex;
 
 use super::counters::add_unshared;
 use super::lease::{Grant, Leases};
-use super::table::{EntryRef, Index, Inserted, WARM_LINES, Writer, prefetch_addr, retire};
+use super::table::{
+    Candidate, EntryRef, Index, Inserted, WARM_LINES, Writer, prefetch_addr, retire,
+};
 use super::{Taken, Ttl, Verdict, early, large, slab};
 
 /// Where RECENT's target starts, as a share of the shard's bytes. ARC
@@ -1952,8 +1954,8 @@ impl Shard {
         self.index.prefetch(hash, guard);
     }
 
-    #[inline]
-    pub fn prefetch_entries<'g>(&self, hash: u64, guard: &'g Guard) -> Option<EntryRef<'g>> {
+    #[inline(always)]
+    pub fn prefetch_entries<'g>(&self, hash: u64, guard: &'g Guard) -> Option<Candidate<'g>> {
         self.index.prefetch_entries(hash, guard)
     }
 
