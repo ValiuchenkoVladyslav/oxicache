@@ -32,7 +32,7 @@ use crate::metrics::Metrics;
 use crate::worker::{FrontId, NewConn, Next, Session, Waker, Warm, Workers};
 use oxicache_core::{
     Bucket, Cache, Entry, EntryRef, IncrError, Leased, TakeError, Taken, TooLarge, Ttl, Vacant,
-    Value, Verdict, WRITE_RUN, epoch,
+    Value, Verdict, WRITE_RUN, Warmed, epoch,
 };
 
 /// Largest request body accepted from an authenticated peer.
@@ -782,6 +782,32 @@ impl FramedConn {
         })
     }
 
+    /// Serve the first request, which must be an AUTH: how much of `input`
+    /// it took, and what is next if that is not to serve the rest.
+    #[cold]
+    fn authenticate(&mut self, input: &[u8], out: &mut FrameWriter) -> (usize, Option<Next>) {
+        let shared = &*self.slot;
+        let (op, body) = match split_frame(input, self.max_frame) {
+            Ok(Some(f)) => f,
+            Ok(None) => return (0, Some(Next::Read)),
+            Err(e) => {
+                out.frame(Status::TooLarge as u8, Bytes::from(e.to_string()));
+                return (0, Some(Next::Close));
+            }
+        };
+        let used = HEADER_LEN + body.len();
+        if op != Op::Auth as u8 || !ct_eq(&shared.token, body) {
+            shared.metrics.auth_failures.fetch_add(1, Ordering::Relaxed);
+            let why = Bytes::from_static(b"auth required");
+            out.frame(Status::Unauthorized as u8, why);
+            return (used, Some(Next::Close));
+        }
+        out.frame(Status::Ok as u8, shared.identity.clone());
+        self.authed = true;
+        self.max_frame = MAX_FRAME;
+        (used, None)
+    }
+
     /// The fixed AUTH deadline, then `now` plus the idle timeout.
     fn deadline(&self, now: Instant) -> Option<Instant> {
         if self.authed {
@@ -794,64 +820,44 @@ impl FramedConn {
 
 impl Session for FramedConn {
     fn serve(&mut self, input: &[u8], out: &mut FrameWriter, guard: &Guard) -> (usize, Next) {
-        let Shared {
-            cache,
-            token,
-            identity,
-            metrics,
-            ..
-        } = &*self.slot;
         let mut used = 0;
-        // End of the frames whose keys the last look-ahead warmed.
-        let mut warmed = 0;
+        if !self.authed {
+            match self.authenticate(input, out) {
+                (n, None) => used = n,
+                (n, Some(next)) => return (n, next),
+            }
+        }
+        let shared = &*self.slot;
+        let mut warmed = Warmed::new();
         let next = loop {
             if out.len() >= MAX_OUT {
                 break Next::Full;
             }
-            if self.authed && used >= warmed {
-                warmed = used + prefetch_ahead(&input[used..], self.max_frame, cache, guard);
-            }
-            match split_frame(&input[used..], self.max_frame) {
-                Ok(Some((op, body))) => {
-                    used += HEADER_LEN + body.len();
-                    if self.authed {
-                        used += writes(
-                            op,
-                            body,
-                            &input[used..],
-                            self.max_frame,
-                            cache,
-                            metrics,
-                            out,
-                        )
-                        .unwrap_or_else(|| {
-                            // Once is enough, but asking again is no error.
-                            if op == Op::Auth as u8 {
-                                out.frame(Status::Ok as u8, identity.clone());
-                            } else {
-                                dispatch(op, body, cache, metrics, out, guard);
-                            }
-                            0
-                        });
-                    } else if op == Op::Auth as u8 && ct_eq(token, body) {
-                        self.authed = true;
-                        self.max_frame = MAX_FRAME;
-                        out.frame(Status::Ok as u8, identity.clone());
-                    } else {
-                        metrics.auth_failures.fetch_add(1, Ordering::Relaxed);
-                        out.frame(
-                            Status::Unauthorized as u8,
-                            Bytes::from_static(b"auth required"),
-                        );
-                        break Next::Close;
-                    }
-                }
+            let rest = &input[used..];
+            let (op, body) = match split_frame(rest, self.max_frame) {
+                Ok(Some(f)) => f,
                 Ok(None) => break Next::Read,
                 Err(e) => {
                     out.frame(Status::TooLarge as u8, Bytes::from(e.to_string()));
                     break Next::Close;
                 }
-            }
+            };
+            let len = HEADER_LEN + body.len();
+            used += match split_frame(&rest[len..], self.max_frame) {
+                Ok(Some(_)) => {
+                    let w = Window::of(rest, self.max_frame);
+                    w.serve(rest, self.max_frame, shared, &mut warmed, out, guard)
+                }
+                // Alone: nothing for its misses to overlap with.
+                _ => {
+                    if op == Op::Get as u8 {
+                        got(shared.cache.get_in(body, guard), out);
+                    } else {
+                        single(op, body, shared, out, guard);
+                    }
+                    len
+                }
+            };
         };
         (used, next)
     }
@@ -865,7 +871,7 @@ impl Session for FramedConn {
     }
 
     /// The keys of the complete frames, if there are no more than
-    /// [`WARM_FRAMES`]: a deeper pipeline is [`prefetch_ahead`]'s.
+    /// [`WARM_FRAMES`]: a deeper pipeline is a [`Window`]'s.
     fn warm<'a>(&'a self, input: &'a [u8], warm: &mut Warm<'a>) {
         if !self.authed {
             return;
@@ -984,59 +990,148 @@ pub(crate) fn warm_op<'a>(op: u8, body: &'a [u8], cache: &'a Cache, warm: &mut W
     }
 }
 
-/// Frames [`prefetch_ahead`] looks at in one pass: a client's pipeline
-/// depth, about. Each pass warms its frames' lookups together, and the
-/// next pass runs once those are served, so the lines warmed are still in
-/// L1/L2 when they are read.
+/// Frames a [`Window`] holds: a client's pipeline depth, about. The lookups
+/// of one are warmed together, and the next is made once those are served,
+/// so the lines warmed are still in L1/L2 when they are read.
 const LOOKAHEAD: usize = 16;
 
-/// Walk the complete frames at the head of `input` (headers only, at most
-/// [`LOOKAHEAD`] of them) and warm the cache lookups of their keys, so the memory misses of pipelined requests overlap the way a
-/// BATCH's do instead of each stalling in turn. A hint only: answers are
-/// what they would be without it. Returns the bytes of the frames walked;
-/// with fewer than two complete frames nothing is prefetched, since a lone
-/// request has nothing to overlap with.
-#[inline]
-fn prefetch_ahead(input: &[u8], max_frame: usize, cache: &Cache, guard: &Guard) -> usize {
-    // The unpipelined case pays two header reads, nothing more.
-    let Some(h) = input.first_chunk::<HEADER_LEN>() else {
-        return 0;
-    };
-    let first = HEADER_LEN + wire::decode_header(h).1;
-    match input.get(first..).map(|rest| split_frame(rest, max_frame)) {
-        Some(Ok(Some(_))) => {}
-        Some(_) => return first,
-        None => return 0,
-    }
-    let mut keys: [&[u8]; LOOKAHEAD] = [&[]; LOOKAHEAD];
-    let mut ops = [0u8; LOOKAHEAD];
-    let (mut at, mut frames, mut n, mut reads) = (0, 0, 0, 0);
-    // A bit for each op seen: GETs and SETs alone, as most passes are, need
-    // no look at which of the frames rewrite.
-    let mut seen = 0u32;
-    while frames < LOOKAHEAD {
-        let Ok(Some((op, body))) = split_frame(&input[at..], max_frame) else {
-            break;
+/// The first complete frames of some input, two at least, taken apart once
+/// for all that is then done with them: a pass over all of them for each
+/// step, as a vector of a column store or of VPP's packet graph goes through
+/// one operator after another.
+struct Window<'a> {
+    /// The first `n` are frames.
+    ops: [u8; LOOKAHEAD],
+    bodies: [&'a [u8]; LOOKAHEAD],
+    n: usize,
+    /// All the frames go in one run of [`write_run`].
+    one_run: bool,
+}
+
+impl<'a> Window<'a> {
+    #[inline(always)]
+    fn of(input: &'a [u8], max_frame: usize) -> Self {
+        let mut w = Self {
+            ops: [0; LOOKAHEAD],
+            bodies: [&[]; LOOKAHEAD],
+            n: 0,
+            one_run: true,
         };
-        at += HEADER_LEN + body.len();
-        frames += 1;
-        if let Some(k) = frame_key(op, body) {
-            keys[n] = k;
-            ops[n] = op;
-            seen |= 1u32.wrapping_shl(u32::from(op));
-            reads |= u32::from(has(READ_OPS, op)) << n;
-            n += 1;
+        let mut rest = input;
+        while w.n < LOOKAHEAD
+            && let Ok(Some((op, body))) = split_frame(rest, max_frame)
+        {
+            rest = &rest[HEADER_LEN + body.len()..];
+            w.ops[w.n] = op;
+            w.bodies[w.n] = body;
+            w.n += 1;
+            w.one_run &= has(RUN_OPS, op) && same_run(w.ops[0], op);
         }
+        w
     }
-    if n > 0 {
+
+    /// Warm the cache lookups of the frames' keys, so that the memory misses
+    /// of pipelined requests overlap the way a BATCH's do instead of each
+    /// stalling in turn. A hint only: answers are what they would be without
+    /// it. What the lookups learned is left in `warmed`, for the GETs among
+    /// the frames to end them there.
+    #[inline(always)]
+    fn warm<'g>(&self, cache: &'g Cache, guard: &'g Guard, warmed: &mut Warmed<'g>)
+    where
+        'a: 'g,
+    {
+        let mut keys: [&[u8]; LOOKAHEAD] = [&[]; LOOKAHEAD];
+        let mut ops = [0u8; LOOKAHEAD];
+        let (mut n, mut reads) = (0, 0);
+        // A bit for each op seen: GETs and SETs alone, as most passes are,
+        // need no look at which of the frames rewrite.
+        let mut seen = 0u32;
+        for (&op, body) in self.ops.iter().zip(self.bodies).take(self.n) {
+            if let Some(k) = frame_key(op, body) {
+                keys[n] = k;
+                ops[n] = op;
+                seen |= 1u32.wrapping_shl(u32::from(op));
+                reads |= u32::from(has(READ_OPS, op)) << n;
+                n += 1;
+            }
+        }
         let rewrites = if seen & REWRITE_OPS == 0 {
             0
         } else {
             rewriting(&ops[..n])
         };
-        cache.prefetch(&keys[..n], reads, rewrites, guard);
+        cache.warm(&keys[..n], reads, rewrites, guard, warmed);
     }
-    at
+
+    /// Serve the frames, which `input` starts with, and those after them
+    /// that go on a run of writes, until the output is over [`MAX_OUT`].
+    /// Returns the bytes of `input` served.
+    #[inline(always)]
+    fn serve<'g>(
+        &self,
+        input: &[u8],
+        max_frame: usize,
+        shared: &'g Shared,
+        warmed: &mut Warmed<'g>,
+        out: &mut FrameWriter,
+        guard: &'g Guard,
+    ) -> usize
+    where
+        'a: 'g,
+    {
+        let Shared { cache, metrics, .. } = shared;
+        // A run of writes warms its own lookups.
+        if !self.one_run {
+            self.warm(cache, guard, warmed);
+        }
+        let ops = &self.ops[..self.n];
+        let bodies = &self.bodies[..self.n];
+        let (mut i, mut used) = (0, 0);
+        while i < ops.len() && out.len() < MAX_OUT {
+            let op = ops[i];
+            if op == Op::Get as u8 {
+                // Those in a row are counted together.
+                let mut reads = cache.reads(guard);
+                while i < ops.len() && ops[i] == op && out.len() < MAX_OUT {
+                    let key = bodies[i];
+                    match warmed.of(key) {
+                        Some(w) => got(reads.get(w), out),
+                        None => got(cache.get_in(key, guard), out),
+                    }
+                    used += HEADER_LEN + key.len();
+                    i += 1;
+                }
+                continue;
+            }
+            let body = bodies[i];
+            used += HEADER_LEN + body.len();
+            i += 1;
+            let rest = &input[used..];
+            match writes(op, body, rest, max_frame, cache, metrics, out) {
+                Some(more) => {
+                    let end = used + more;
+                    while i < ops.len() && used < end {
+                        used += HEADER_LEN + bodies[i].len();
+                        i += 1;
+                    }
+                    used = end;
+                }
+                None => single(op, body, shared, out, guard),
+            }
+        }
+        used
+    }
+}
+
+/// Serve a request, of an authenticated connection, that is in no run.
+#[inline]
+fn single(op: u8, body: &[u8], shared: &Shared, out: &mut FrameWriter, guard: &Guard) {
+    // Once is enough, but asking again is no error.
+    if op == Op::Auth as u8 {
+        out.frame(Status::Ok as u8, shared.identity.clone());
+    } else {
+        dispatch(op, body, &shared.cache, &shared.metrics, out, guard);
+    }
 }
 
 /// Which of `ops` are [`REWRITE_OPS`], a bit each.
@@ -1274,15 +1369,7 @@ pub fn dispatch(
     guard: &Guard,
 ) {
     match Op::from_u8(op) {
-        Some(Op::Get) => match cache.get_in(body, guard) {
-            Some(e) => match e.value() {
-                v if v.len() > MAX_RESPONSE => {
-                    out.frame(Status::TooLarge as u8, over_limit(v.len()).into())
-                }
-                v => value(&e, v, out),
-            },
-            None => out.header(Status::NotFound as u8, 0),
-        },
+        Some(Op::Get) => got(cache.get_in(body, guard), out),
         Some(Op::Set | Op::SetEx | Op::SetXf) => match set_body(op, body) {
             // The cache copies key and value into its own allocation, so the
             // request body is released as soon as this returns.
@@ -1315,6 +1402,20 @@ pub fn dispatch(
             Status::UnknownOp as u8,
             Bytes::from(format!("unknown op {op}")),
         ),
+    }
+}
+
+/// Answer a GET with what was found.
+#[inline(always)]
+fn got(found: Option<EntryRef<'_>>, out: &mut FrameWriter) {
+    match found {
+        Some(e) => match e.value() {
+            v if v.len() > MAX_RESPONSE => {
+                out.frame(Status::TooLarge as u8, over_limit(v.len()).into())
+            }
+            v => value(&e, v, out),
+        },
+        None => out.header(Status::NotFound as u8, 0),
     }
 }
 
@@ -3789,6 +3890,113 @@ mod tests {
         assert!(cache.get(b"a").is_none());
         assert_eq!(cache.get(b"b").unwrap().value().len(), 2 * tail, "kept");
         assert_eq!(cache.get(b"c").unwrap().value().len(), tail, "kept");
+    }
+
+    /// A connection past its AUTH.
+    fn authed(cache: &Arc<Cache>) -> FramedConn {
+        let shared = Shared::new(cache.clone(), opts()).unwrap();
+        let permit = shared.limit.acquire(|| unreachable!("a free slot"));
+        FramedConn {
+            slot: permit.unwrap().into_slot(shared.clone()),
+            authed: true,
+            max_frame: MAX_FRAME,
+            auth_deadline: Instant::now(),
+        }
+    }
+
+    /// Any frames that arrive together are answered as they are one by one,
+    /// whatever ops follow each other on whatever keys, and wherever the
+    /// input is cut; and no more of them are served than fit [`MAX_OUT`].
+    #[test]
+    fn frames_that_arrive_together_answer_as_alone() {
+        let mut x = 1u64;
+        let mut below = |n: usize| {
+            x = x
+                .wrapping_mul(0x5851_F42D_4C95_7F2D)
+                .wrapping_add(0x1405_7B7E_F767_814F);
+            (x >> 33) as usize % n
+        };
+        for round in 0..90 {
+            let caches = [0, 1].map(|_| Arc::new(Cache::for_tests(64 << 20, 2)));
+            // Rounds of GETs mostly, of writes mostly, and of all alike.
+            let bias = round % 3;
+            let big = if round % 10 == 9 { MAX_OUT / 5 } else { 2_000 };
+            let mut input = Vec::new();
+            let mut ends = Vec::new();
+            for i in 0..below(120) as i64 {
+                let key = format!("key{}", below(6));
+                let k = key.as_bytes();
+                let v = vec![i as u8; below(big)];
+                let (op, body) = match (bias, below(20)) {
+                    (0, 0..16) | (_, 0..4) => (Op::Get, k.to_vec()),
+                    (1, 4..14) | (_, 4..6) => (Op::Set, wire::encode_set(k, &v).to_vec()),
+                    (_, 6) => (Op::SetEx, wire::encode_set_ex(k, &v, 60_000).to_vec()),
+                    (_, 7) => (Op::Set, b"\xff".to_vec()),
+                    (_, 8..10) => (Op::Del, k.to_vec()),
+                    (_, 10..12) => (Op::GetDel, k.to_vec()),
+                    (_, 12) => (Op::Incr, wire::encode_incr(k, i, 0).to_vec()),
+                    (_, 13) => (Op::Expire, wire::encode_expire(k, 0).to_vec()),
+                    (_, 14) => (Op::Persist, k.to_vec()),
+                    (_, 15) => (Op::Ping, k.to_vec()),
+                    (_, 16) => (Op::Auth, k.to_vec()),
+                    (_, 17) => (Op::Get, Vec::new()),
+                    (_, 18) => (Op::Add, wire::encode_set_xf(k, &v, 0, 0).to_vec()),
+                    _ => (Op::Batch, b"\x01\0\0\0".to_vec()),
+                };
+                // Some with an op there is not.
+                let op = if below(50) == 0 { 200 } else { op as u8 };
+                frame(&mut input, op, &body);
+                ends.push(input.len());
+            }
+            if below(4) == 0 {
+                frame(&mut input, Op::Get as u8, &[0; 9]);
+                input.pop();
+            }
+
+            let guard = epoch::pin();
+            let answers = |out: &mut FrameWriter| {
+                let all: Vec<u8> = out.slices().flatten().copied().collect();
+                out.advance(out.len());
+                all
+            };
+            let mut out = FrameWriter::new();
+            let mut alone = authed(&caches[0]);
+            let mut want = Vec::new();
+            let mut start = 0;
+            for &end in &ends {
+                let served = alone.serve(&input[start..end], &mut out, &guard);
+                assert_eq!(served, (end - start, Next::Read));
+                want.push(answers(&mut out));
+                start = end;
+            }
+
+            let mut together = authed(&caches[1]);
+            let (mut at, mut arrived, mut served) = (0, 0, 0);
+            while arrived < input.len() {
+                arrived += 1 + below(2 * input.len()).min(input.len() - arrived - 1);
+                loop {
+                    let (n, next) = together.serve(&input[at..arrived], &mut out, &guard);
+                    at += n;
+                    let got = answers(&mut out);
+                    let first = served;
+                    while served < ends.len() && ends[served] <= at {
+                        served += 1;
+                    }
+                    assert!(
+                        got == want[first..served].concat(),
+                        "round {round}, from {first}"
+                    );
+                    // A run of SETs is let finish.
+                    let most = MAX_OUT + big + WRITE_RUN * HEADER_LEN;
+                    assert!(got.len() < most, "{} queued", got.len());
+                    match next {
+                        Next::Full => assert!(got.len() >= MAX_OUT),
+                        _ => break assert_eq!(next, Next::Read),
+                    }
+                }
+            }
+            assert_eq!(served, ends.len());
+        }
     }
 
     /// Pipelined GETDELs gathered into a run stop where the output reaches

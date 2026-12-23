@@ -486,6 +486,17 @@ impl Cache {
         self.serve(shard, self.find_warm(shard, w, guard), guard)
     }
 
+    /// To [`get_warm`](Self::get_warm) several keys, one after another.
+    #[inline(always)]
+    pub fn reads<'g>(&'g self, guard: &'g epoch::Guard) -> Reads<'g> {
+        Reads {
+            now: Now::new(self),
+            guard,
+            hits: 0,
+            misses: 0,
+        }
+    }
+
     /// The last step of a lookup in [`get_many`](Self::get_many): the entry
     /// `w`'s key is answered with, touched, and not one that is due.
     #[inline(always)]
@@ -1454,6 +1465,37 @@ impl Cache {
         Crawler {
             sched: vec![Sched::default(); self.shards.len()].into_boxed_slice(),
         }
+    }
+}
+
+/// GETs of warmed keys, one after another and with no write by the same
+/// caller between them: each is what [`Cache::get_warm`] would be, but the
+/// clock is read once for all, and they are counted together when this is
+/// dropped.
+pub struct Reads<'g> {
+    now: Now<'g>,
+    guard: &'g epoch::Guard,
+    hits: u64,
+    misses: u64,
+}
+
+impl<'g> Reads<'g> {
+    #[inline(always)]
+    pub fn get(&mut self, w: &Warm<'g>) -> Option<EntryRef<'g>> {
+        let cache = self.now.cache;
+        debug_assert_eq!(w.hash, cache.locate(w.key).1, "warmed by another cache");
+        let e = cache.end(w, &mut self.now, self.guard);
+        self.hits += u64::from(e.is_some());
+        self.misses += u64::from(e.is_none());
+        e
+    }
+}
+
+impl Drop for Reads<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        let counters = &self.now.cache.counters;
+        counters.gets(self.guard, self.hits, self.misses);
     }
 }
 
