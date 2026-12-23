@@ -3,8 +3,9 @@
 //! built on the `oxicache-client` library, and its stats from the HTTP
 //! listener's `/metrics`.
 
+use std::borrow::Cow;
 use std::fmt::Display;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -188,10 +189,31 @@ struct BenchOpts {
 /// an error.
 fn say(text: &str) -> Result<()> {
     let mut out = std::io::stdout().lock();
+    let text = match out.is_terminal() {
+        true => for_terminal(text),
+        false => text.into(),
+    };
     match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
         Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(e.into()),
         _ => Ok(()),
     }
+}
+
+/// `text` with its control characters escaped, but for line ends and tabs. What
+/// is cached may come from anyone, and could otherwise rewrite the screen.
+fn for_terminal(text: &str) -> Cow<'_, str> {
+    let acts = |c: char| c.is_control() && !matches!(c, '\n' | '\t');
+    if !text.contains(acts) {
+        return text.into();
+    }
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match acts(c) {
+            true => out.extend(c.escape_default()),
+            false => out.push(c),
+        }
+    }
+    out.into()
 }
 
 /// One `key: answer` line per key that got one, on stdout; the others' errors
@@ -877,6 +899,13 @@ async fn bench(addr: &str, tls: Option<Tls>, token: &[u8], opts: BenchOpts) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_terminal_is_shown_control_characters_and_not_told_them() {
+        let (line, title) = ("a\tb é\n", "\u{1b}]0;x\u{7}\r\u{9b}2J");
+        assert_eq!(for_terminal(line), line);
+        assert_eq!(for_terminal(title), r"\u{1b}]0;x\u{7}\r\u{9b}2J");
+    }
 
     /// Every key is `key_len` long, so the stride finds each one whole.
     #[test]
