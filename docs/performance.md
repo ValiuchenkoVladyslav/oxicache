@@ -5551,4 +5551,8 @@ RocksDB memory that is on its way back, as `rebalance` now does not.
   At 4 GiB and 0.9 to 1.9 million SETs a second of changing length it takes 26 to 48 % of a CPU, and
   took 25 to 45 % before.
 - The hit ratios in `bench/compare` and `bench/hitratio` were measured before this round.
+- Miri finds no undefined behaviour and no race in the engine's tests, and of 176 passes 115. 55 ran
+  into a limit of 2 to 3 minutes without a finding, among them those that move entries between spans:
+  small versions of two of these pass, a reader reading meanwhile. Six fail for what Miri is: too slow
+  for deadlines of a second, and without memory that is only reserved.
 - aarch64: it compiles, and prefetches now, but nothing was measured there. No real network card.
