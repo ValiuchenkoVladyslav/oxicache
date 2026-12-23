@@ -22,6 +22,11 @@
 //!   `relative_unix, hashed_path_query, [image_type,] response_size,
 //!   time_firstbyte`. Every request is a GET of the hashed URL with the
 //!   response's size. The hash is 32 bits, so a few objects share a key.
+//! - `oracle`: what [`from_oracle`] makes of libCacheSim's binary
+//!   `oracleGeneral` traces (`s3://cache-datasets`), which hold many public
+//!   traces, Twitter's among them: `object id,size` a line. They record no
+//!   operations, so every request is a GET, writes included, and no key, so
+//!   the id's decimal digits stand for it and are taken off the size.
 //!
 //! Keys longer than memcached's 250 bytes, keys with whitespace, and lines
 //! that do not parse are skipped (and counted).
@@ -65,6 +70,7 @@ pub enum Format {
     Twitter,
     Meta(MetaCols),
     Wiki { key: usize, size: usize },
+    Oracle,
 }
 
 /// Where a Meta release keeps each column.
@@ -78,7 +84,7 @@ pub struct MetaCols {
 }
 
 impl Format {
-    pub const NAMES: [&str; 3] = ["twitter", "meta", "wiki"];
+    pub const NAMES: [&str; 4] = ["twitter", "meta", "wiki", "oracle"];
 
     /// The format called `name`; for the formats with a header, `first` is
     /// that header. `Err` says what is wrong.
@@ -92,6 +98,7 @@ impl Format {
         };
         Ok(match name {
             "twitter" => Format::Twitter,
+            "oracle" => Format::Oracle,
             "meta" => Format::Meta(MetaCols {
                 key: col(',', "key")?,
                 op: col(',', "op")?,
@@ -116,12 +123,13 @@ impl Format {
             Format::Twitter => "twitter",
             Format::Meta(_) => "meta",
             Format::Wiki { .. } => "wiki",
+            Format::Oracle => "oracle",
         }
     }
 
     /// Whether the first line is a header, not a request.
     pub fn has_header(&self) -> bool {
-        !matches!(self, Format::Twitter)
+        !matches!(self, Format::Twitter | Format::Oracle)
     }
 
     /// The requests of one line; `None` for a line that is skipped.
@@ -129,6 +137,11 @@ impl Format {
         let req = match self {
             Format::Twitter => twitter(line)?,
             Format::Meta(c) => meta(c, line)?,
+            Format::Oracle => {
+                let (id, size) = line.split_once(',')?;
+                let size: usize = size.parse().ok()?;
+                Req::one(Kind::Get, id, size.saturating_sub(id.len()).max(1))
+            }
             Format::Wiki { key, size } => {
                 let f = fields::<8>(line.trim_end(), '\t')?;
                 Req::one(Kind::Get, f.get(*key)?, f.get(*size)?.parse().ok()?)
@@ -200,6 +213,32 @@ fn meta<'a>(c: &MetaCols, line: &'a str) -> Option<Req<'a>> {
         count,
         prod_hits,
     })
+}
+
+/// Turn libCacheSim's `oracleGeneral` on stdin into `oracle` on stdout, the
+/// first `limit` requests of it. A record is 24 packed little-endian bytes:
+/// `u32 time, u64 object id, u32 size, i64 next access`.
+pub fn from_oracle(limit: usize) {
+    use std::io::{BufReader, BufWriter, ErrorKind, Read, Write};
+    let mut input = BufReader::with_capacity(1 << 20, std::io::stdin().lock());
+    let mut out = BufWriter::with_capacity(1 << 20, std::io::stdout().lock());
+    let mut rec = [0u8; 24];
+    for _ in 0..limit {
+        match input.read_exact(&mut rec) {
+            Err(e) if e.kind() == ErrorKind::UnexpectedEof => break,
+            r => r.expect("reading the trace from stdin"),
+        }
+        let (id, size) = oracle_record(&rec);
+        writeln!(out, "{id},{size}").expect("writing the trace");
+    }
+    out.flush().expect("writing the trace");
+}
+
+fn oracle_record(rec: &[u8; 24]) -> (u64, u32) {
+    (
+        u64::from_le_bytes(rec[4..12].try_into().expect("8 bytes")),
+        u32::from_le_bytes(rec[12..16].try_into().expect("4 bytes")),
+    )
 }
 
 #[cfg(test)]
@@ -289,5 +328,18 @@ mod tests {
         );
         assert!(t.parse("0\t868289764\t-\t1.83E-4").is_none());
         assert!(t.has_header() && !Format::Twitter.has_header());
+    }
+
+    #[test]
+    fn parses_oracle() {
+        let mut rec = [0u8; 24];
+        rec[4..12].copy_from_slice(&1234u64.to_le_bytes());
+        rec[12..16].copy_from_slice(&300u32.to_le_bytes());
+        assert_eq!(oracle_record(&rec), (1234, 300));
+        let r = Format::Oracle.parse("1234,300").unwrap();
+        assert_eq!((r.kind, r.key.as_ref(), r.vsize), (Get, "1234", 296));
+        assert_eq!(Format::Oracle.parse("1234,2").unwrap().vsize, 1);
+        assert!(Format::Oracle.parse("1234").is_none());
+        assert!(!Format::Oracle.has_header());
     }
 }

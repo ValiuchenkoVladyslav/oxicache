@@ -1,5 +1,8 @@
 # hitratio
 
+Oxicache against Valkey, Pogocache and Pelikan as well is in [`bench/compare`](../compare/README.md),
+which replays through the program here.
+
 Benchmarks that compare oxicache with memcached: hit ratio on synthetic traces and on production traces from Twitter, Meta and Wikimedia, and memory per record.
 
 ## Hit ratio
@@ -33,9 +36,8 @@ The server also charges what its thread caches and free slab memory hold, so at 
 | `turn` | Zipf(0.99) over 1M keys for 300k requests, then a set of new keys read in a cycle eight times; the set is 4.5k, 18k, 52k, 90k then 216k keys |
 | `busy` | `turn`, with the Zipf requests going on while the set is read: one before each key of the cycle |
 
-`run.sh` runs the first four by default; name others after the request count. `burst` and `burst2`
-need the in-process backends (`lib`, `lru`), which replay the trace one request at a time: over
-TCP a read that follows its write within a chunk would be sent before it.
+`run.sh` runs the first four by default; name others after the request count. Over TCP the trace
+goes in batches that end where a key repeats, so a read that follows its write is sent after it.
 
 Miss ratio, 4M measured requests after warm-up. The oxicache columns are the engine in-process
 (`hitratio lib 28000000/1 <workload> 4000000`, and `33554432/4` for 32 MiB); memcached's are
@@ -122,6 +124,8 @@ How a trace is replayed (`src/trace.rs`; the three formats are read by `src/form
   servers' clocks cannot be matched.
 - Over TCP, requests go in batches of GETs of distinct keys (then their fills) or of writes,
   cut so that every backend applies the trace in its exact order.
+- `RATE=<requests/s>` holds the replay back, for servers whose eviction runs on a clock, and
+  `PACE_PID` with `PACE_LIMIT` for one that checks its memory limit on a timer (`src/pace.rs`).
 - Both servers get the same memory limit (`--capacity <MiB>M`, `-m <MiB>`); `run` prints the
   items each held and its RSS at the end, since the two count their limits differently
   (oxicache charges index and queue slots too, memcached only slab pages). The LRU line charges
@@ -143,9 +147,13 @@ How a trace is replayed (`src/trace.rs`; the three formats are read by `src/form
 key + largest recorded value) and the miss ratio of an infinite cache. Sizes of about 1 % and
 10 % of the footprint are the usual points of comparison.
 
-The three scripts share `fetch_prefix`, `find_trace` and `trace_run` from `common.sh`. The
-binary takes the format as its workload: `hitratio <backend> <size> twitter|meta|wiki <lines>
-[warm-up lines]` and `hitratio footprint twitter|meta|wiki`, with the trace on stdin.
+The scripts share `fetch_prefix`, `find_trace` and `trace_run` from `common.sh`. The
+binary takes the format as its workload: `hitratio <backend> <size> twitter|meta|wiki|oracle
+<lines> [warm-up lines]` and `hitratio footprint twitter|meta|wiki|oracle`, with the trace on stdin.
+
+CMU's mirror is not always up. `oracle.sh` takes the same clusters from libCacheSim's bucket, a
+tenth of their keys each, with the same `fetch`, `stat` and `run`. That format records no
+operations, so writes are replayed as GETs, and 64-bit ids instead of keys.
 
 ## Production traces (Meta)
 
