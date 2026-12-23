@@ -72,6 +72,16 @@ async fn ping_round_trips() {
     assert_eq!(client.get::<u8>("k").await.unwrap(), Some(1));
 }
 
+/// The longest keepalive there is means never, and breaks nothing.
+#[tokio::test]
+async fn a_keepalive_no_clock_can_add_is_never_due() {
+    let s = serve(Options::new(b"t".to_vec()));
+    let tcp = Tcp::new("t").keepalive(Duration::MAX);
+    let client = connect(s.local_addr(), tcp).await.unwrap();
+    client.set("k", 1).await.unwrap();
+    assert_eq!(client.get::<i32>("k").await.unwrap(), Some(1));
+}
+
 #[tokio::test]
 async fn keepalive_outlives_the_server_idle_timeout() {
     let idle = Duration::from_secs(1);

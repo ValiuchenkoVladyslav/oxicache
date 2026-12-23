@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::future::IntoFuture;
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
+use std::sync::Arc;
 use std::time::Duration;
 
 use oxicache_client::{
@@ -908,4 +909,74 @@ async fn a_moved_call_left_unpolled_holds_up_no_other() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     drop(left);
+}
+
+/// Two tasks that share a client write a key at once: whichever was last, it
+/// was last in every zone, as with a single server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writes_at_once_leave_the_zones_alike() {
+    let (_servers, addrs) = each(&["a", "b"]);
+    let c = client(&addrs, "a", HOUR).await;
+    let (a, b) = (direct(addrs[0]).await, direct(addrs[1]).await);
+    for i in 0..600 {
+        let key = format!("k{i}");
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let writers = [1i64, 2].map(|v| {
+            let (c, key, barrier) = (c.clone(), key.clone(), barrier.clone());
+            tokio::spawn(async move {
+                barrier.wait().await;
+                if i % 2 == 0 {
+                    return c.set(&key, v).await.unwrap();
+                }
+                let mut batch = Batch::new();
+                batch.set(&key, v).unwrap();
+                c.batch(batch).await.map(drop).unwrap();
+            })
+        });
+        for w in writers {
+            w.await.unwrap();
+        }
+        c.flush().await;
+        let (in_a, in_b) = (a.get::<i64>(&key).await, b.get::<i64>(&key).await);
+        assert_eq!(in_a.unwrap(), in_b.unwrap(), "{key}");
+    }
+}
+
+/// `flush` waits for what was behind when it was called, not for what others
+/// go on to write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn flush_ends_while_others_go_on_writing() {
+    let (a, b) = (serve("a"), serve("b"));
+    let far = slow(b.addr(), Duration::from_millis(5)).await;
+    let c = client(&[a.addr(), far], "a", HOUR).await;
+    let writer = tokio::spawn({
+        let c = c.clone();
+        async move {
+            loop {
+                c.set("other", 0).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    c.set("mine", 1).await.unwrap();
+    let flushed = tokio::time::timeout(Duration::from_secs(5), c.flush()).await;
+    assert_eq!(held(&[b.addr()], "mine").await, [Some(1)]);
+    writer.abort();
+    flushed.expect("still waits, though `mine` is in every zone");
+}
+
+/// `flush` waits for what calls that were given up still have to tell the other
+/// zones.
+#[tokio::test]
+async fn flush_waits_for_calls_given_up() {
+    let (a, b) = (serve("a"), serve("b"));
+    let far = slow(a.addr(), Duration::from_millis(100)).await;
+    let c = client(&[far, b.addr()], "b", HOUR).await;
+    c.set("n", 1).await.unwrap();
+    c.flush().await;
+    let call = tokio::time::timeout(Duration::from_millis(20), c.incr("n", 1).into_future());
+    call.await.unwrap_err();
+    c.flush().await;
+    assert_eq!(held(&[a.addr(), b.addr()], "n").await, [Some(2), None]);
 }

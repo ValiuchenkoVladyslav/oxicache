@@ -100,6 +100,9 @@ class ValueEncoder extends BaseEncoder {
     if (typeof object === "bigint" && asInt64(object)) {
       // 0xcf for one at or above 0, 0xd3 below; the buffer is grown first.
       this.encodeBigInt64(object);
+    } else if (object instanceof Date && Number.isNaN(object.getTime())) {
+      // The library would write it as 1970.
+      throw new RangeError("an invalid Date cannot be stored");
     } else {
       super.encodeObject(object, depth);
     }
@@ -117,6 +120,12 @@ class ValueEncoder extends BaseEncoder {
  */
 const NATIVE_STRING_MIN = 16;
 
+/**
+ * Strings longer than this, in bytes, the library decodes with a `TextDecoder`
+ * of its own, which drops a leading byte order mark: never left to it.
+ */
+const LIBRARY_LOOP_MAX = 200;
+
 /** Keeps a leading byte order mark, which is part of the string. */
 const strings = new TextDecoder("utf-8", { ignoreBOM: true });
 
@@ -124,17 +133,18 @@ class ValueDecoder extends BaseDecoder {
   override decodeUtf8String(byteLength: number, headerOffset: number): string {
     const start = this.pos + headerOffset;
     const end = start + byteLength;
+    const isLong = byteLength > LIBRARY_LOOP_MAX;
     if (
       byteLength > NATIVE_STRING_MIN &&
       end <= this.bytes.length &&
       // Text in another script starts with a byte above ASCII, and Node reads
       // that more slowly than the loop does.
-      (this.bytes[start] as number) < 0x80
+      (isLong || (this.bytes[start] as number) < 0x80)
     ) {
       const s = strings.decode(this.bytes.subarray(start, end));
       // A replacement character may stand for a lone surrogate, which the
       // library writes in short strings and its own loop reads back.
-      if (!s.includes("\ufffd")) {
+      if (isLong || !s.includes("\ufffd")) {
         this.pos = end;
         return s;
       }

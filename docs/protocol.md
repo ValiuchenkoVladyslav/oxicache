@@ -607,7 +607,8 @@ refuses the token, is still of the zone it last said. One that is no longer list
 What makes this answer one client as a single server would:
 
 - **Order.** Requests that nobody waits for still go out before what the caller asks next, on the same
-  connection. Over HTTP, which has no order between requests, the next one for the key waits.
+  connection. Over HTTP, which has no order between requests, the next one for the key waits. Of writes
+  and deletes of one key that overlap, the same is last in every zone.
 - **Deleted copies.** After a change at home, a `GET` elsewhere misses and falls back to the home zone.
   The copies are deleted as well when the answer was lost and the change may have been made.
 - **Misses that are not.** `EXPIRE` and `PERSIST` that find no key in the own zone take the answer of

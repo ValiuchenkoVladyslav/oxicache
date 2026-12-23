@@ -427,6 +427,26 @@ describe("a server that says nothing", () => {
     expect((err as { code?: string }).code).toBe("ETIMEDOUT");
   });
 
+  test("the longest silenceMs is a long time", async () => {
+    const t = http({
+      host: "h",
+      port: 1,
+      token: "t",
+      silenceMs: 2147483647,
+      fetch: async (_url, { signal }) => {
+        await Bun.sleep(50);
+        signal?.throwIfAborted();
+        return new Response(null, {
+          headers: {
+            "oxicache-server": "name=n; zone=a; instance=0000000000000001",
+          },
+        });
+      },
+    });
+    await t.ping();
+    t.close();
+  });
+
   test("silenceMs must be positive", () => {
     for (const silenceMs of [0, -1, Number.NaN, 2147483648]) {
       expect(() => http({ host: "h", port: 1, token: "t", silenceMs })).toThrow(

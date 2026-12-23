@@ -118,6 +118,17 @@ function kindOf(op: number): Kind {
   }
 }
 
+/** Whether every zone is told `op` as it is. */
+function isToAll(op: number): boolean {
+  const kind = kindOf(op);
+  return kind === "write" || kind === "del";
+}
+
+/** Resolves when `p` is done, whatever came of it. */
+function settled(p: Promise<unknown>): Promise<unknown> {
+  return p.catch(() => undefined);
+}
+
 /** Whether what a request to `seat` asked for may have been done although it
  * failed. `wasUp`, whether anyone thought the server was there. */
 function isLost(e: unknown, seat: Seat, wasUp: boolean): boolean {
@@ -267,9 +278,13 @@ function stageEnd(items: readonly Item[], start: number): number {
 export class ClusterTransport {
   /** Requests under way that no caller waits for. */
   private readonly behind = new Set<Promise<unknown>>();
+  /** Calls under way that may still have something to tell the other zones,
+   * whether or not anyone waits for them. */
+  private readonly calls = new Set<Promise<unknown>>();
   /**
-   * The last of those for each key and zone, over transports that do not keep
-   * requests in order: what the next one for the key waits for.
+   * The last write for each key and zone, over transports that do not keep
+   * requests in order: what the next request for the key waits for. Calls that
+   * overlap would otherwise leave each zone with the value of another.
    */
   private readonly last = new Map<string, Promise<unknown>>();
   /**
@@ -317,12 +332,21 @@ export class ClusterTransport {
     return seats.filter((s) => s.member.isUp(now)).map((s) => s.name);
   }
 
-  /** Wait until every zone has answered what calls did not wait for. */
+  /** Wait until every zone has answered what the calls made so far did not
+   * wait for. What comes meanwhile is not: it may never end. */
   async flush(): Promise<void> {
-    if (this.behind.size === 0) return;
+    // Once these are done, what they had to tell is among the others.
+    await Promise.all(this.calls);
     await Promise.all(this.behind);
-    // More may have come meanwhile.
-    await this.flush();
+  }
+
+  /** Have {@link flush} wait for `call`, and for what it leaves behind. */
+  private track(call: Promise<Reply>): Promise<Reply> {
+    if (this.servers.view.zones.length < 2) return call;
+    const done = settled(call);
+    this.calls.add(done);
+    done.then(() => this.calls.delete(done));
+    return call;
   }
 
   /**
@@ -358,12 +382,13 @@ export class ClusterTransport {
     // A ping is for the cluster, not for one key: every server answers it,
     // which is also how a dropped server is found to be back early.
     if (op === Op.Ping) return this.ping();
-    if (op === Op.Batch) return this.batch(frame);
+    if (op === Op.Batch) return this.track(this.batch(frame));
     const now = performance.now();
     const own = this.servers.own(now);
     if (own === null) return Promise.reject(nobody());
     const key = keyOf(op, frame.subarray(HEADER_LEN));
-    if (op === Op.LeaseSet) return this.leaseSet(own, key, frame, lease);
+    if (op === Op.LeaseSet)
+      return this.track(this.leaseSet(own, key, frame, lease));
     // With one zone there is nobody else to ask or to tell. Not worth a step
     // more: every `await` on the way is felt.
     if (this.servers.view.zones.length === 1 && op !== Op.LeaseGet)
@@ -377,7 +402,7 @@ export class ClusterTransport {
       case "del":
         return this.del(own, key, frame);
       case "home":
-        return this.atHome(own, key, frame);
+        return this.track(this.atHome(own, key, frame));
     }
   }
 
@@ -444,7 +469,7 @@ export class ClusterTransport {
     key: Uint8Array,
     frame: Uint8Array,
   ): Promise<Reply> {
-    const first = this.send(own, key, frame);
+    const first = this.sendInTurn(own, key, frame);
     const behind = new Map<string, Promise<Reply | null>>();
     for (const zone of this.others(own))
       behind.set(zone.name, this.sendBehind(zone, key, frame));
@@ -465,11 +490,11 @@ export class ClusterTransport {
     const zones = up.length > 0 ? up : [own];
     // Every one is waited for: the one that fails may not be the last to
     // delete it.
-    const settled = await Promise.allSettled(
-      zones.map((zone) => this.send(zone, key, frame)),
+    const results = await Promise.allSettled(
+      zones.map((zone) => this.sendInTurn(zone, key, frame)),
     );
     let deleted: Reply | undefined;
-    for (const result of settled) {
+    for (const result of results) {
       if (result.status === "rejected") throw result.reason;
       if (isMiss(deleted)) deleted = result.value;
     }
@@ -586,7 +611,40 @@ export class ClusterTransport {
     const before = this.before(seat, [key]);
     return before === null
       ? this.servers.call(seat, frame, key)
-      : before.then(() => this.servers.call(seat, frame, key));
+      : before.then(() => {
+          // It may be down by now, and another in its place.
+          const next = this.servers.seat(zone, key, performance.now());
+          return this.servers.call(next ?? seat, frame, key);
+        });
+  }
+
+  /** The same for a write, which the next request for the key comes after. */
+  private sendInTurn(
+    zone: Zone,
+    key: Uint8Array,
+    frame: Uint8Array,
+  ): Promise<Reply> {
+    const now = performance.now();
+    const seat = this.servers.seat(zone, key, now);
+    const sent = this.send(zone, key, frame, now);
+    if (seat !== null) this.inTurn(seat, [key], sent);
+    return sent;
+  }
+
+  /** The next request for one of `keys` to the zone of `seat` waits for `sent`,
+   * unless the transport sees to that itself. */
+  private inTurn(
+    seat: Seat,
+    keys: readonly Uint8Array[],
+    sent: Promise<unknown>,
+  ): void {
+    if (seat.member.ordered || keys.length === 0) return;
+    const done = settled(sent);
+    const tags = keys.map((k) => tag(seat.zone, k));
+    for (const t of tags) this.last.set(t, done);
+    done.then(() => {
+      for (const t of tags) if (this.last.get(t) === done) this.last.delete(t);
+    });
   }
 
   /** What was sent to `seat` for one of `keys` and has to be done first, if
@@ -643,13 +701,11 @@ export class ClusterTransport {
     };
     const before = this.before(seat, keys);
     const done = before === null ? send() : before.then(send);
-    const tags = member.ordered ? [] : keys.map((k) => tag(seat.zone, k));
+    this.inTurn(seat, keys, done);
     this.behind.add(done);
-    for (const t of tags) this.last.set(t, done);
     done.then(() => {
       member.behind -= size;
       this.behind.delete(done);
-      for (const t of tags) if (this.last.get(t) === done) this.last.delete(t);
     });
     return done;
   }
@@ -801,8 +857,18 @@ export class ClusterTransport {
     const waits: Promise<void>[] = [];
     for (const parcel of parcels.all.values()) {
       const { seat, items } = parcel;
-      if (parcel.awaited) waits.push(this.landParcel(parcel, replies, MOVES));
-      else if (seat.member.isUp(now)) {
+      if (parcel.awaited) {
+        const landed = this.landParcel(parcel, replies, MOVES);
+        waits.push(landed);
+        if (this.servers.view.zones.length > 1) {
+          const writes = items.filter(({ op }) => isToAll(op));
+          this.inTurn(
+            seat,
+            writes.map((i) => i.key),
+            landed,
+          );
+        }
+      } else if (seat.member.isUp(now)) {
         const keys = items.map((i) => i.key);
         this.follow(seat, keys, encodeBatchOf(items.map((i) => i.raw)));
       }
@@ -819,10 +885,14 @@ export class ClusterTransport {
   ): Promise<void> {
     const wasUp = isZoneUp(zone, performance.now());
     try {
-      const before = this.before(
-        seat,
-        items.map((i) => i.key),
-      );
+      // One that is sent anew has had its turn.
+      const before =
+        moves < MOVES
+          ? null
+          : this.before(
+              seat,
+              items.map((i) => i.key),
+            );
       if (before !== null) await before;
       const frame = encodeBatchOf(items.map((i) => i.raw));
       const { body } = await this.servers.call(seat, frame);
