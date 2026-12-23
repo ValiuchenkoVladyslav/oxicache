@@ -19,7 +19,7 @@ capacity: 1G
 image:
   # Built from the Dockerfile of the repository; there is no public one.
   repository: oxicache
-  # The chart's appVersion if empty.
+  # The chart's appVersion if empty. In quotes if it looks like a number.
   tag: ""
   pullPolicy: IfNotPresent
 imagePullSecrets: []
@@ -57,7 +57,8 @@ idleTimeout: 300
 
 # RUST_LOG.
 logLevel: info
-# More environment variables, as a container has them.
+# More environment variables, as a container has them; not the ones that the
+# values above set.
 extraEnv: []
 
 # A memory limit goes above `capacity`: the server keeps within that.

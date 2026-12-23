@@ -34,6 +34,9 @@ cargo run --release -p oxicache-cli -- get greeting
 cargo run --release -p oxicache-cli -- --help
 ```
 
+It talks to one server (`--addr`): in a [cluster](#clusters-and-zones) it finds, sets and deletes that
+server's share of the keys only, in that zone's copy.
+
 ## Settings
 
 Each setting is a flag or an environment variable; the flag wins.

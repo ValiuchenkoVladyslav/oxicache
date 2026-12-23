@@ -16,6 +16,7 @@ import {
   Status,
   StatusError,
 } from "../src/index";
+import type { TlsOptions } from "../src/transport";
 import { tcp } from "../src/transport/tcp";
 import {
   encodeGetFrame,
@@ -1507,6 +1508,53 @@ describe("tcp transport over tls", () => {
     });
     ip.close();
     await expect(dial(server)).rejects.toThrow(ClosedError);
+  });
+
+  /** How the server's side sees a connection end that it said nothing on. */
+  async function endOfSilence(to: number, tls: false | TlsOptions) {
+    const link: { isMute: boolean; end: string } = { isMute: false, end: "" };
+    const relay = createServer((s) => {
+      const up = netConnect({ host: "127.0.0.1", port: to });
+      s.on("data", (d) => link.isMute || up.write(d));
+      up.on("data", (d) => s.write(d)).on("error", ignore);
+      s.on("end", () => {
+        link.end = "closed";
+      });
+      s.on("error", (e: NodeJS.ErrnoException) => {
+        link.end = e.code ?? e.message;
+      }).on("close", () => up.destroy());
+    });
+    await new Promise<void>((r) => relay.listen(0, "127.0.0.1", r));
+    const { port } = relay.address() as { port: number };
+    const at = { host: "127.0.0.1", port, token: "any" };
+    const c = await over(await tcp({ ...at, tls, silenceMs: 100 }));
+    try {
+      await c.set("k", 1);
+      link.isMute = true;
+      await expect(c.set("k", 2)).rejects.toThrow(ClosedError);
+      await until(() => link.end !== "");
+      return link.end;
+    } finally {
+      c.close();
+      relay.close();
+    }
+  }
+
+  test("a silent connection is reset, so that nothing sent on it arrives late", async () => {
+    const plain = await startServer();
+    try {
+      expect(await endOfSilence(plain.port, false)).toBe("ECONNRESET");
+      expect(await endOfSilence(server.port, { ca: CA_PEM })).toBe(
+        "ECONNRESET",
+      );
+    } finally {
+      await plain.stop();
+    }
+  });
+
+  test("a CA that cannot be read fails the connect", async () => {
+    const ca = "-----BEGIN CERTIFICATE-----\nx";
+    await expect(dial(server, { tls: { ca } })).rejects.toThrow();
   });
 
   test("a connect that never completes times out, and the reconnect backs off", async () => {

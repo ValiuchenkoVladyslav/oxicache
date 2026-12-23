@@ -19,7 +19,9 @@
 //! What a request does not wait for is still queued before the caller goes on,
 //! so one caller's requests reach every zone in the order they were made. The
 //! writes after a `LEASESET` cannot be, and are left out if the caller went on
-//! to change the key ([`Filling`]).
+//! to change the key ([`Filling`]). Nor can a request that turns out not to have
+//! been sent: it is sent again only while its caller waits, and a write to every
+//! zone, for the same one to be last in each.
 //!
 //! The TypeScript client's `src/route.ts` does the same.
 
@@ -32,6 +34,7 @@ use std::task::Poll;
 
 use bytes::{BufMut, Bytes, BytesMut};
 use oxicache_wire::{self as wire, Op, Status};
+use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::cluster::{Inner, Seat, View, joined, unreachable as down};
@@ -129,6 +132,19 @@ struct Fill {
     /// Whether the lease is of the home zone.
     at_home: bool,
     since: Mutex<Since>,
+    /// How many [`Undecided`] there are of it.
+    undecided: watch::Sender<usize>,
+}
+
+/// A call made since a LEASESET that the home zone has yet to decide, if the
+/// lease is another zone's: whether it changes the key, [`Fills::changed`] is
+/// told before this is dropped.
+struct Undecided(watch::Sender<usize>);
+
+impl Drop for Undecided {
+    fn drop(&mut self) {
+        self.0.send_modify(|n| *n -= 1);
+    }
 }
 
 /// What was asked for a key since its LEASESET.
@@ -144,21 +160,28 @@ enum Since {
 }
 
 impl Fills {
-    /// `op` is being queued for `key`.
-    fn asked(&self, op: Op, key: &[u8], body: &[u8]) {
+    /// `op` is being queued for `key`. What is handed back is to be kept until
+    /// it is known whether that changed the key.
+    fn asked(&self, op: Op, key: &[u8], body: &[u8]) -> Vec<Undecided> {
+        let mut undecided = Vec::new();
         for fill in self.of(key) {
             let mut since = fill.since();
             match (kind(op as u8), &*since) {
                 (Kind::Read, _) | (_, Since::Overtaken) => {}
-                // In the zone of the lease it comes after the LEASESET, and
-                // whether it changed what that stored is known later.
+                // In the zone of the lease it comes after the LEASESET, and is
+                // answered after it.
                 (Kind::Home, _) if fill.at_home => {}
+                (Kind::Home, _) => {
+                    fill.undecided.send_modify(|n| *n += 1);
+                    undecided.push(Undecided(fill.undecided.clone()));
+                }
                 _ if matches!(op, Op::Expire | Op::Persist) => {
                     *since = Since::Touched(op, Body::copy(body));
                 }
                 _ => *since = Since::Overtaken,
             }
         }
+        undecided
     }
 
     /// `key` was changed in the home zone.
@@ -195,17 +218,30 @@ impl Filling {
             n,
             at_home,
             since: Mutex::default(),
+            undecided: watch::Sender::default(),
         });
         (n, post())
     }
 
     /// It is answered: if it was `taken`, and unless something came after it,
-    /// queue the plain write that `write` does, and then what it is given.
-    fn end(&self, key: &[u8], n: u64, taken: bool, write: impl FnOnce(Option<(Op, Body)>)) {
+    /// queue the plain write that `write` does, and then what it is given. If
+    /// calls that may have are undecided, their number, to try again at 0.
+    fn end(
+        &self,
+        key: &[u8],
+        n: u64,
+        taken: bool,
+        write: impl FnOnce(Option<(Op, Body)>),
+    ) -> Option<watch::Receiver<usize>> {
         let mut fills = self.0.write().unwrap_or_else(PoisonError::into_inner);
-        let Some(of_key) = fills.keys.get_mut(key) else {
-            return;
-        };
+        let of_key = fills.keys.get_mut(key)?;
+        if taken
+            && let Some(fill) = of_key.iter().find(|fill| fill.n == n)
+            && !matches!(*fill.since(), Since::Overtaken)
+            && *fill.undecided.borrow() > 0
+        {
+            return Some(fill.undecided.subscribe());
+        }
         let mut since = Since::Overtaken;
         // One that was taken goes before all that were made earlier.
         of_key.retain(|fill| {
@@ -223,6 +259,7 @@ impl Filling {
             Since::Touched(op, body) => write(Some((op, body))),
             Since::Overtaken => {}
         }
+        None
     }
 }
 
@@ -243,13 +280,27 @@ impl Post {
         }
     }
 
-    /// See it through and tell the failure policy how it went.
-    async fn land(self, inner: &Inner, once: bool) -> std::result::Result<Result<Answer>, Moved> {
+    /// See it through and tell the failure policy how it went. If it comes
+    /// back since another server is at the address, the view says so by then.
+    async fn land(
+        self,
+        inner: &Arc<Inner>,
+        once: bool,
+    ) -> std::result::Result<Result<Answer>, Moved> {
         let Self { seat, op, started } = self;
         let client = &seat.node.client;
-        let result = client.finish(started, Some(seat.who), op, once).await?;
-        inner.note(&seat.node, &result);
-        Ok(result)
+        match client.finish(started, Some(seat.who), op, once).await {
+            Ok(result) => {
+                inner.note(&seat.node, &result);
+                Ok(result)
+            }
+            Err(moved) => {
+                if client.who().is_none_or(|who| who.number != seat.who) {
+                    inner.settle().await;
+                }
+                Err(moved)
+            }
+        }
     }
 }
 
@@ -276,21 +327,31 @@ impl Inner {
         }
     }
 
-    /// The answer to a request posted to `zone`. If another server is at the
-    /// address by now it is posted anew, to whichever has the key.
-    async fn land(self: &Arc<Self>, zone: &str, post: Result<Post>, via: &Via) -> Result<Answer> {
+    /// The answer to a request posted to `zone`. One that was not sent, as its
+    /// connection was lost or another server is at the address by now, is
+    /// posted anew to whichever has the key, for as long as `caller` waits.
+    async fn land(
+        self: &Arc<Self>,
+        zone: &str,
+        post: Result<Post>,
+        via: &Via,
+        caller: &Waits,
+    ) -> Result<Answer> {
         let mut post = post?;
         for _ in 0..MOVES {
             let op = post.op;
-            let body = match post.land(self, false).await {
+            let body = match post.land(self, true).await {
                 Ok(result) => return result,
                 Err(Moved(body)) => body,
             };
-            self.settle().await;
             let view = self.view();
             let Some(at) = view.zones.iter().position(|z| &*z.name == zone) else {
                 break;
             };
+            let waits = caller.lock();
+            if !*waits {
+                break;
+            }
             post = self.post(&view, at, op, body, via)?;
         }
         Err(Error::Closed)
@@ -347,9 +408,9 @@ impl Inner {
         match op {
             Op::Get | Op::Ttl | Op::LeaseGet => self.read(&view, op, body, &via).await,
             Op::Set | Op::SetEx | Op::SetXf | Op::Expire | Op::Persist => {
-                self.write(&view, op, body, &via).await
+                self.write(view, op, body, &via).await
             }
-            Op::Del => self.del(&view, body, &via).await,
+            Op::Del => self.del(view, body, &via).await,
             Op::LeaseSet => self.lease_set(view, body, via).await,
             _ => self.at_home(view, op, body, via).await,
         }
@@ -362,31 +423,37 @@ impl Inner {
         body: Body,
         via: Via,
     ) -> Result<Answer> {
+        let del = Body::copy(key(op, &body, &via));
+        let (undecided, post) = {
+            let fills = self.filling.read();
+            let undecided = fills.asked(op, &del, &body);
+            (undecided, self.post(&view, HOME, op, body, &via))
+        };
         // A bucket is nowhere else.
         let copies = op != Op::Take && !self.others(&view, HOME).is_empty();
-        let del = copies.then(|| Body::copy(key(op, &body, &via)));
-        let post = {
-            let fills = self.filling.read();
-            fills.asked(op, key(op, &body, &via), &body);
-            self.post(&view, HOME, op, body, &via)
-        };
-        let Some(del) = del else {
-            return self.land(&view.zones[HOME].name, post, &via).await;
+        if !copies && undecided.is_empty() {
+            let zone = &view.zones[HOME].name;
+            return self.land(zone, post, &via, &Waits::default()).await;
         };
         // On its own: a caller that stops waiting must not leave the copies.
-        let (inner, ticket) = (self.clone(), Ticket::new(self));
+        let (inner, ticket, caller) = (self.clone(), Ticket::new(self), Caller::default());
+        let waits = caller.0.clone();
         let all = tokio::spawn(async move {
-            let result = inner.land(&view.zones[HOME].name, post, &via).await;
+            let zone = &view.zones[HOME].name;
+            let result = inner.land(zone, post, &via, &waits).await;
             let changed = match &result {
                 Ok((status, _)) => *status == Status::Ok,
                 Err(e) => is_lost(e),
             };
             if changed {
+                // Behind every write that is ahead of the change at home.
+                let _turn = inner.turns.of(std::iter::once(&*del));
                 inner.filling.read().changed(&del);
                 for at in inner.others(&view, HOME) {
                     inner.behind(&view, at, Op::Del, del.clone(), &Via::Key, &ticket);
                 }
             }
+            drop(undecided);
             result
         });
         joined(all.await)
@@ -395,15 +462,17 @@ impl Inner {
     async fn read(self: &Arc<Self>, view: &View, op: Op, body: Body, via: &Via) -> Result<Answer> {
         let own = self.own(view);
         let mut from = own;
+        let waits = Waits::default();
         let post = self.post(view, own, op, body.clone(), via);
-        let mut answer = self.land(&view.zones[own].name, post, via).await;
+        let mut answer = self.land(&view.zones[own].name, post, via, &waits).await;
         let again = match &answer {
             Err(e) => down(e),
             Ok((status, _)) => *status == Status::NotFound && op != Op::LeaseGet,
         };
         if again && let Some(other) = self.other(view, own) {
             let post = self.post(view, other, op, body, via);
-            let second = self.land(&view.zones[other].name, post, via).await;
+            let zone = &view.zones[other].name;
+            let second = self.land(zone, post, via, &waits).await;
             // One that failed as well says nothing more than the first.
             if second.is_ok() {
                 (from, answer) = (other, second);
@@ -419,60 +488,102 @@ impl Inner {
         Ok((status, body))
     }
 
-    async fn write(self: &Arc<Self>, view: &View, op: Op, body: Body, via: &Via) -> Result<Answer> {
-        let own = self.own(view);
-        let (post, mut behind) = {
-            let _turn = self.turns.of(std::iter::once(key(op, &body, via)));
-            let fills = self.filling.read();
-            fills.asked(op, key(op, &body, via), &body);
-            let post = self.post(view, own, op, body.clone(), via);
-            let others = self.others(view, own).into_iter();
-            let ticket = Ticket::new(self);
-            let behind =
-                others.map(|at| (at, self.behind(view, at, op, body.clone(), via, &ticket)));
-            (post, behind.collect::<Vec<_>>())
-        };
-        let answer = self.land(&view.zones[own].name, post, via).await?;
-        // The own zone does not have what a read would find in the other: a
-        // counter, say, which only the home zone keeps.
-        if answer.0 == Status::NotFound
-            && let Some(other) = self.other(view, own)
-            && let Some(at) = behind.iter().position(|(at, _)| *at == other)
-            && let Some(second) = behind.swap_remove(at).1
-            && let Ok(second) = joined(second.await)
-        {
-            return Ok(second);
+    async fn write(
+        self: &Arc<Self>,
+        mut view: Arc<View>,
+        op: Op,
+        body: Body,
+        via: &Via,
+    ) -> Result<Answer> {
+        for _ in 0..MOVES {
+            let own = self.own(&view);
+            let (post, mut behind) = {
+                let _turn = self.turns.of(std::iter::once(key(op, &body, via)));
+                let fills = self.filling.read();
+                fills.asked(op, key(op, &body, via), &body);
+                let post = self.post(&view, own, op, body.clone(), via)?;
+                let others = self.others(&view, own).into_iter();
+                let ticket = Ticket::new(self);
+                let behind =
+                    others.map(|at| (at, self.behind(&view, at, op, body.clone(), via, &ticket)));
+                (post, behind.collect::<Vec<_>>())
+            };
+            let Ok(answer) = post.land(self, true).await else {
+                // Not sent, and a later write may be there by now: to be last
+                // in every zone or in none, it goes to all of them again.
+                view = self.view();
+                continue;
+            };
+            let answer = answer?;
+            // The own zone does not have what a read would find in the other: a
+            // counter, say, which only the home zone keeps.
+            if answer.0 == Status::NotFound
+                && let Some(other) = self.other(&view, own)
+                && let Some(at) = behind.iter().position(|(at, _)| *at == other)
+                && let Some(second) = behind.swap_remove(at).1
+                && let Ok(second) = joined(second.await)
+            {
+                return Ok(second);
+            }
+            return Ok(answer);
         }
-        Ok(answer)
+        Err(Error::Closed)
     }
 
-    async fn del(self: &Arc<Self>, view: &View, body: Body, via: &Via) -> Result<Answer> {
-        let mut zones = self.others(view, usize::MAX);
-        if zones.is_empty() {
-            zones.push(self.own(view));
-        }
-        let mut tasks = JoinSet::new();
-        {
-            let _turn = self.turns.of(std::iter::once(key(Op::Del, &body, via)));
-            let fills = self.filling.read();
-            fills.asked(Op::Del, key(Op::Del, &body, via), &body);
-            for at in zones {
-                let post = self.post(view, at, Op::Del, body.clone(), via);
-                let (inner, zone, via) = (self.clone(), view.zones[at].name.clone(), via.clone());
-                tasks.spawn(async move { inner.land(&zone, post, &via).await });
+    async fn del(self: &Arc<Self>, mut view: Arc<View>, body: Body, via: &Via) -> Result<Answer> {
+        let mut deleted = (Status::NotFound, Bytes::new());
+        // The zones it was not sent to at first, which have to confirm it even
+        // if they are down by now.
+        let mut owing: Vec<Box<str>> = Vec::new();
+        for _ in 0..MOVES {
+            let mut zones = self.others(&view, usize::MAX);
+            for name in owing.drain(..) {
+                match view.zones.iter().position(|z| z.name == name) {
+                    Some(at) if zones.contains(&at) => {}
+                    Some(at) => zones.push(at),
+                    None => return Err(Error::Closed),
+                }
             }
-        }
-        // Every one is waited for: the one that fails may not be the last to
-        // delete it.
-        let mut deleted = Ok((Status::NotFound, Bytes::new()));
-        while let Some(result) = tasks.join_next().await {
-            match (joined(result), &deleted) {
-                (Ok(answer), Ok((Status::NotFound, _))) => deleted = Ok(answer),
-                (Err(e), Ok(_)) => deleted = Err(e),
-                _ => {}
+            if zones.is_empty() {
+                zones.push(self.own(&view));
             }
+            let mut tasks = JoinSet::new();
+            {
+                let _turn = self.turns.of(std::iter::once(key(Op::Del, &body, via)));
+                let fills = self.filling.read();
+                fills.asked(Op::Del, key(Op::Del, &body, via), &body);
+                for at in zones {
+                    let post = self.post(&view, at, Op::Del, body.clone(), via);
+                    let inner = self.clone();
+                    tasks.spawn(async move {
+                        match post {
+                            Ok(post) => (at, post.land(&inner, true).await),
+                            Err(e) => (at, Ok(Err(e))),
+                        }
+                    });
+                }
+            }
+            // Every one is waited for: the one that fails may not be the last
+            // to delete it.
+            let mut failed = None;
+            while let Some(result) = tasks.join_next().await {
+                match joined(result) {
+                    (_, Ok(Ok(answer))) if answer.0 == Status::NotFound => {}
+                    (_, Ok(Ok(answer))) => deleted = answer,
+                    (_, Ok(Err(e))) => _ = failed.get_or_insert(e),
+                    (at, Err(Moved(_))) => owing.push(view.zones[at].name.clone()),
+                }
+            }
+            if let Some(e) = failed {
+                return Err(e);
+            }
+            if owing.is_empty() {
+                return Ok(deleted);
+            }
+            // As in `write`.
+            view = self.view();
         }
-        deleted
+        Err(Error::Closed)
     }
 
     async fn lease_set(self: &Arc<Self>, view: Arc<View>, body: Body, via: Via) -> Result<Answer> {
@@ -490,7 +601,8 @@ impl Inner {
         let others = self.others(&view, at);
         if others.is_empty() {
             let post = self.post(&view, at, Op::LeaseSet, body, &via);
-            return self.land(&view.zones[at].name, post, &via).await;
+            let zone = &view.zones[at].name;
+            return self.land(zone, post, &via, &Waits::default()).await;
         }
         // Without the lease, and with the value as it is.
         let l = wire::lease_set_body(&body)?;
@@ -498,19 +610,24 @@ impl Inner {
         let post = || self.post(&view, at, Op::LeaseSet, body.clone(), &via);
         let (fill, post) = self.filling.begin(l.key, at == HOME, post);
         // On its own, as above.
-        let (inner, ticket) = (self.clone(), Ticket::new(self));
+        let (inner, ticket, caller) = (self.clone(), Ticket::new(self), Caller::default());
+        let waits = caller.0.clone();
         let all = tokio::spawn(async move {
-            let result = inner.land(&view.zones[at].name, post, &via).await;
+            let zone = &view.zones[at].name;
+            let result = inner.land(zone, post, &via, &waits).await;
             let taken = matches!(result, Ok((Status::Ok, _)));
             let key = wire::key_of(op as u8, &plain);
-            inner.filling.end(key, fill, taken, |after| {
-                for at in others {
+            let write = |after: Option<(Op, Body)>| {
+                for &at in &others {
                     inner.behind(&view, at, op, plain.clone(), &Via::Key, &ticket);
                     if let Some((op, body)) = &after {
                         inner.behind(&view, at, *op, body.clone(), &Via::Key, &ticket);
                     }
                 }
-            });
+            };
+            while let Some(mut undecided) = inner.filling.end(key, fill, taken, write) {
+                let _ = undecided.wait_for(|&n| n == 0).await;
+            }
             result
         });
         joined(all.await)
@@ -554,7 +671,7 @@ pub(crate) struct Tickets {
 }
 
 /// One number of [`Tickets`], under way until this is dropped.
-struct Ticket(u64, tokio::sync::watch::Sender<Tickets>);
+struct Ticket(u64, watch::Sender<Tickets>);
 
 impl Ticket {
     fn new(inner: &Inner) -> Arc<Self> {
@@ -640,10 +757,7 @@ impl Cluster {
     ) -> Result<T> {
         match Post::new(&seat, op, body).land(&self.inner, false).await {
             Ok(result) => result.and_then(|(status, body)| decode(status, body)),
-            Err(Moved(body)) => {
-                self.inner.settle().await;
-                Box::pin(self.across(op, body, via, decode)).await
-            }
+            Err(Moved(body)) => Box::pin(self.across(op, body, via, decode)).await,
         }
     }
 
@@ -700,10 +814,7 @@ impl Cluster {
                     .await
                 {
                     Ok(result) => Outcome::of(result?.1, n),
-                    Err(Moved(body)) => {
-                        inner.settle().await;
-                        Box::pin(inner.batch(&body)).await
-                    }
+                    Err(Moved(body)) => Box::pin(inner.batch(&body)).await,
                 };
             }
         }
@@ -713,7 +824,7 @@ impl Cluster {
         // On its own: a caller that stops waiting must not leave copies of
         // what it changed at home. But first from here, for it to be queued
         // before what the caller asks next.
-        let caller = Caller(Arc::new(Mutex::new(true)));
+        let caller = Caller::default();
         let (inner, waits) = (inner.clone(), caller.0.clone());
         let ticket = Ticket::new(&inner);
         let mut work = Box::pin(async move { inner.staged(&body, &waits, &ticket).await });
@@ -725,14 +836,42 @@ impl Cluster {
     }
 }
 
-/// Whether a batch's caller still waits for it. One that does not may have gone
-/// on to ask something else, and nothing more of the batch is sent then.
-struct Caller(Arc<Mutex<bool>>);
+/// Whether a call's caller still waits for it. One that does not may have gone
+/// on to ask something else, and nothing more of the call is sent then but what
+/// its changes at home take.
+struct Waits(Mutex<bool>);
+
+impl Default for Waits {
+    fn default() -> Self {
+        Self(Mutex::new(true))
+    }
+}
+
+impl Waits {
+    /// Held while something is queued: before what the caller asks next.
+    fn lock(&self) -> MutexGuard<'_, bool> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The caller's side of [`Waits`].
+#[derive(Default)]
+struct Caller(Arc<Waits>);
 
 impl Drop for Caller {
     fn drop(&mut self) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = false;
+        *self.0.lock() = false;
     }
+}
+
+/// What the requests of one stage of a batch have in common.
+struct Errand {
+    waits: Arc<Waits>,
+    ticket: Arc<Ticket>,
+    /// The items for a key that another one changes at home. Only their own
+    /// zones get them again if they were not sent: at home that would undo it.
+    settled: HashSet<u32>,
+    undecided: Mutex<Vec<Undecided>>,
 }
 
 /// The share of a batch that goes to one server.
@@ -860,15 +999,14 @@ impl Inner {
 
     /// A batch in as many parcels as it takes.
     async fn batch(self: &Arc<Self>, body: &[u8]) -> Result<Outcome> {
-        self.staged(body, &Mutex::new(true), &Ticket::new(self))
-            .await
+        self.staged(body, &Arc::default(), &Ticket::new(self)).await
     }
 
     /// The same, for as long as `waits` says that its caller does.
     async fn staged(
         self: &Arc<Self>,
         body: &[u8],
-        waits: &Mutex<bool>,
+        waits: &Arc<Waits>,
         ticket: &Arc<Ticket>,
     ) -> Result<Outcome> {
         let items: Vec<(u8, &[u8])> = wire::frames(body)?.collect();
@@ -907,7 +1045,7 @@ impl Inner {
         self: &Arc<Self>,
         view: &View,
         items: &[(u8, &[u8])],
-        waits: &Mutex<bool>,
+        waits: &Arc<Waits>,
         ticket: &Arc<Ticket>,
         answers: &mut Vec<(u8, Bytes)>,
     ) -> Result<()> {
@@ -954,28 +1092,19 @@ impl Inner {
             }
             parcels
         };
+        let mut at_home = HashSet::new();
+        let homes = all().filter(|&(_, op, _)| matches!(kind(op), Kind::Home));
+        at_home.extend(homes.map(|(_, op, item)| wire::key_of(op, item)));
+        let settled = all().filter(|(_, op, item)| at_home.contains(wire::key_of(*op, item)));
+        let errand = Arc::new(Errand {
+            waits: waits.clone(),
+            ticket: ticket.clone(),
+            settled: settled.map(|(i, ..)| i).collect(),
+            undecided: Mutex::default(),
+        });
         let mut replies = Replies::new(view, items.len());
-        let sent = {
-            let waits = waits.lock().unwrap_or_else(PoisonError::into_inner);
-            if !*waits {
-                return Err(Error::Closed);
-            }
-            // With one zone there is no other to differ from.
-            let several = view.zones.len() > 1;
-            let writes =
-                all().filter(|&(_, op, _)| several && matches!(kind(op), Kind::Write | Kind::Del));
-            let _turns = self
-                .turns
-                .of(writes.map(|(_, op, item)| wire::key_of(op, item)));
-            let fills = self.filling.read();
-            for (_, op, item) in all() {
-                if let Some(op) = Op::from_u8(op) {
-                    fills.asked(op, wire::key_of(op as u8, item), item);
-                }
-            }
-            self.dispatch(view, parcels, ticket)
-        };
-        replies.collect(sent).await;
+        let sent = self.queue(view, items, parcels, &errand, MOVES);
+        replies.collect(sent.ok_or(Error::Closed)?).await;
 
         // Reads that found nothing in the own zone ask the other.
         let missed = |r: Option<&(u8, Bytes)>| r.is_none_or(|(s, _)| *s == Status::NotFound as u8);
@@ -988,12 +1117,14 @@ impl Inner {
                 }
             }
             if !parcels.0.is_empty() {
-                replies.collect(self.dispatch(view, parcels, ticket)).await;
+                let sent = self.dispatch(view, parcels, &errand, MOVES);
+                replies.collect(sent).await;
             }
         }
 
         // What changed at home is gone from the other zones.
         let mut parcels = Parcels::default();
+        let mut deleted = Vec::new();
         let start = answers.len();
         let mut lost = false;
         for (i, op, item) in all() {
@@ -1026,7 +1157,7 @@ impl Inner {
             };
             if matches!(kind(op), Kind::Home) && changed {
                 let key = wire::key_of(op, item);
-                self.filling.read().changed(key);
+                deleted.push(key);
                 for &zone in up.iter().filter(|&&zone| zone != HOME) {
                     let del = (i, Op::Del as u8, key);
                     parcels.add(self, view, zone, del, false, &|| self.now());
@@ -1037,7 +1168,13 @@ impl Inner {
                 None => lost = true,
             }
         }
-        replies.collect(self.dispatch(view, parcels, ticket)).await;
+        if !deleted.is_empty() {
+            // As in `at_home`; nobody waits for these.
+            let _turns = self.turns.of(deleted.iter().copied());
+            let fills = self.filling.read();
+            deleted.iter().for_each(|key| fills.changed(key));
+            drop(self.dispatch(view, parcels, &errand, MOVES));
+        }
         if lost {
             answers.truncate(start);
             return Err(replies.failed.unwrap_or(Error::Closed));
@@ -1045,12 +1182,49 @@ impl Inner {
         Ok(())
     }
 
+    /// Queue the parcels that `items` were put in, in their turn; `None` if the
+    /// caller went on.
+    fn queue(
+        self: &Arc<Self>,
+        view: &View,
+        items: &[(u8, &[u8])],
+        parcels: Parcels,
+        errand: &Arc<Errand>,
+        moves: usize,
+    ) -> Option<JoinSet<Vec<Landed>>> {
+        let waits = errand.waits.lock();
+        if !*waits {
+            return None;
+        }
+        // With one zone there is no other to differ from.
+        let several = view.zones.len() > 1;
+        let changes = |op| several && matches!(kind(op), Kind::Write | Kind::Del);
+        let writes = items.iter().filter(|&&(op, _)| changes(op));
+        let _turns = self
+            .turns
+            .of(writes.map(|&(op, item)| wire::key_of(op, item)));
+        let fills = self.filling.read();
+        for &(op, item) in items {
+            if let Some(op) = Op::from_u8(op) {
+                let asked = fills.asked(op, wire::key_of(op as u8, item), item);
+                if !asked.is_empty() {
+                    let undecided = errand.undecided.lock();
+                    undecided
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .extend(asked);
+                }
+            }
+        }
+        Some(self.dispatch(view, parcels, errand, moves))
+    }
+
     /// Queue every parcel, and hand back those that are waited for.
     fn dispatch(
         self: &Arc<Self>,
         view: &View,
         parcels: Parcels,
-        ticket: &Arc<Ticket>,
+        errand: &Arc<Errand>,
+        moves: usize,
     ) -> JoinSet<Vec<Landed>> {
         let mut tasks = JoinSet::new();
         for (_, parcel) in parcels.0 {
@@ -1063,13 +1237,16 @@ impl Inner {
             } = parcel;
             let body = Body::from(enc.finish());
             if !awaited {
-                self.parcel_behind(&seat, body, ticket);
+                self.parcel_behind(&seat, body, &errand.ticket);
                 continue;
             }
             let post = Post::new(&seat, Op::Batch, body);
-            let inner = self.clone();
+            let (inner, errand) = (self.clone(), errand.clone());
             let name = view.zones[zone].name.clone();
-            tasks.spawn(async move { inner.land_parcel(name, zone, post, items, MOVES).await });
+            tasks.spawn(async move {
+                let landing = inner.land_parcel(name, zone, post, items, errand, moves);
+                landing.await
+            });
         }
         tasks
     }
@@ -1095,50 +1272,64 @@ impl Inner {
         });
     }
 
-    /// The answer to a parcel; one whose server is another by now is split
-    /// anew over those of its zone.
+    /// The answer to a parcel. One that was not sent, as its connection was lost
+    /// or its server is another by now, is split anew over those of its zone.
     fn land_parcel(
         self: Arc<Self>,
         name: Box<str>,
         zone: usize,
         post: Post,
         items: Vec<u32>,
+        errand: Arc<Errand>,
         moves: usize,
     ) -> Pin<Box<dyn Future<Output = Vec<Landed>> + Send>> {
         // Boxed by type: it calls itself.
         Box::pin(async move {
-            let body = match post.land(&self, false).await {
+            let body = match post.land(&self, true).await {
                 Ok(result) => return vec![(zone, items, result.map(|(_, body)| body))],
                 Err(Moved(body)) => body,
             };
-            self.settle().await;
-            let mut landed = Vec::new();
-            let parcels = {
-                let view = self.view();
-                let at = view.zones.iter().position(|z| z.name == name);
-                let mut parcels = Parcels::default();
-                let mut placed = moves > 0;
-                if let (true, Some(at), Ok(frames)) = (placed, at, wire::frames(&body)) {
-                    for ((op, item), &i) in frames.zip(&items) {
-                        placed &=
-                            parcels.add(&self, &view, at, (i, op, item), true, &|| self.now());
-                    }
-                } else {
-                    placed = false;
-                }
-                if !placed {
-                    return vec![(zone, items, Err(Error::Closed))];
-                }
-                parcels
+            let Some(mut sent) = self.parcel_again(&name, &body, &items, &errand, moves) else {
+                return vec![(zone, items, Err(Error::Closed))];
             };
-            for (_, parcel) in parcels.0 {
-                let post = Post::new(&parcel.seat, Op::Batch, parcel.enc.finish().into());
-                let inner = self.clone();
-                let landing = inner.land_parcel(name.clone(), zone, post, parcel.items, moves - 1);
-                landed.extend(landing.await);
+            let mut landed = Vec::new();
+            while let Some(more) = sent.join_next().await {
+                // The zones may be others by now, but not to who waits.
+                let more = joined(more).into_iter();
+                landed.extend(more.map(|(_, items, result)| (zone, items, result)));
             }
             landed
         })
+    }
+
+    /// Queue a parcel for the zone `name` that was not sent once more. Its
+    /// writes go to the other zones too, as those of [`write`](Self::write) do.
+    fn parcel_again(
+        self: &Arc<Self>,
+        name: &str,
+        body: &[u8],
+        items: &[u32],
+        errand: &Arc<Errand>,
+        moves: usize,
+    ) -> Option<JoinSet<Vec<Landed>>> {
+        let moves = moves.checked_sub(1)?;
+        let view = self.view();
+        let at = view.zones.iter().position(|z| &*z.name == name)?;
+        let others = self.others(&view, at);
+        let frames: Vec<_> = wire::frames(body).ok()?.collect();
+        let mut parcels = Parcels::default();
+        let now = || self.now();
+        for (&(op, item), &i) in frames.iter().zip(items) {
+            if !parcels.add(self, &view, at, (i, op, item), true, &now) {
+                return None;
+            }
+            if matches!(kind(op), Kind::Write | Kind::Del) && !errand.settled.contains(&i) {
+                for &zone in &others {
+                    parcels.add(self, &view, zone, (i, op, item), false, &now);
+                }
+            }
+        }
+        self.queue(&view, &frames, parcels, errand, moves)
     }
 }
 

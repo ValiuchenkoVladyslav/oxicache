@@ -413,6 +413,13 @@ describe("dns", () => {
     expect([d.refreshMs, d.removeAfter]).toEqual([30_000, 3]);
   });
 
+  test("an SRV target that cannot be a host does not cost the others", async () => {
+    const bad = ["\x03a b\0", "\x03a/b\0", "\x03a\xffb\0"];
+    ns.records.set(SRV, [...bad.map((target) => srv(1, target)), srv(2)]);
+    const d = dns({ srv: "_oxicache._tcp.x", nameservers: ns.nameservers });
+    expect(await d.lookup()).toEqual(["localhost:2"]);
+  });
+
   test("a host is its A records, or its AAAA records without any", async () => {
     const d = dns({ host: "x.test", port: 1, nameservers: ns.nameservers });
     const v6 = Buffer.from("20010db8000000000000000000000001", "hex");

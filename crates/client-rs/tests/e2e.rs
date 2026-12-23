@@ -834,8 +834,14 @@ async fn tls_refuses_an_untrusted_server() {
         .err()
         .unwrap();
     assert!(matches!(err, Error::Io(_)), "{err}");
-    let err = Tls::trusting(std::path::Path::new("/nonexistent/ca.pem")).unwrap_err();
-    assert!(matches!(err, Error::Pem { .. }), "{err}");
+    // Nor does a CA file that is not there, or that has no certificate in it.
+    for path in [
+        "/nonexistent/ca.pem",
+        concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"),
+    ] {
+        let err = Tls::trusting(std::path::Path::new(path)).unwrap_err();
+        assert!(matches!(err, Error::Pem { .. }), "{err}");
+    }
 }
 
 /// A value written with a TTL reads back until the TTL runs out and is

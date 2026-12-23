@@ -26,12 +26,17 @@ const HOST_PORT = /^(?:\[([^[\]]*:[^[\]]*)\]|([^:[\]]+)):([0-9]{1,5})$/;
 /** What would end the host early in a URL. */
 const NOT_IN_HOST = /[\s/?#@\\[\]]/;
 
+/** Whether `host` can be one. */
+export function isHost(host: string): boolean {
+  return host !== "" && !NOT_IN_HOST.test(host);
+}
+
 /**
  * `host:port`, with an IPv6 address (given without brackets) in them. Throws a
  * `RangeError` for what cannot be a host or a port, before anything connects.
  */
 export function joinAddr(host: string, port: number): string {
-  if (host === "" || NOT_IN_HOST.test(host)) {
+  if (!isHost(host)) {
     throw new RangeError(`not a host: ${JSON.stringify(host)}`);
   }
   if (!Number.isInteger(port) || port < 0 || port > 65535) {

@@ -169,6 +169,12 @@ interface Fill {
    * written over.
    */
   since: Uint8Array | "overtaken" | null;
+  /**
+   * Of a lease that is not of the home zone: the calls made since that the home
+   * zone has yet to decide. If they change nothing, the value is copied after
+   * all.
+   */
+  readonly undecided: Promise<unknown>[];
 }
 
 /** One item of a batch. */
@@ -241,6 +247,12 @@ class Replies {
 function noneLeft(zone: Zone): IdentityError {
   return new IdentityError(
     `no server of zone ${JSON.stringify(zone.name)} can be used: they were refused`,
+  );
+}
+
+function dropped(seat: Seat): Error {
+  return new Error(
+    `not sent to ${seat.name} in zone ${seat.zone}: it stopped answering`,
   );
 }
 
@@ -393,16 +405,20 @@ export class ClusterTransport {
     // more: every `await` on the way is felt.
     if (this.servers.view.zones.length === 1 && op !== Op.LeaseGet)
       return this.send(own, key, frame, now);
-    this.asked(op, key, frame);
-    switch (kindOf(op)) {
+    const kind = kindOf(op);
+    if (kind !== "home") this.asked(op, key, frame);
+    switch (kind) {
       case "read":
         return this.read(own, op, key, frame);
       case "write":
         return this.write(own, key, frame);
       case "del":
         return this.del(own, key, frame);
-      case "home":
-        return this.track(this.atHome(own, key, frame));
+      case "home": {
+        const call = this.track(this.atHome(own, key, frame));
+        this.deciding(key, call);
+        return call;
+      }
     }
   }
 
@@ -546,6 +562,7 @@ export class ClusterTransport {
     const fill: Fill = {
       atHome: from.name === this.servers.home?.name,
       since: null,
+      undecided: [],
     };
     const name = tag("", key);
     const fills = this.filling.get(name) ?? [];
@@ -555,8 +572,12 @@ export class ClusterTransport {
     let isLast = false;
     let reply: Reply;
     try {
-      reply = await this.send(from, key, frame);
+      // An EXPIRE that overtook it there would find nothing to expire.
+      reply = await this.sendInTurn(from, key, frame);
       isTaken = reply.status === Status.Ok;
+      while (isTaken && fill.since !== "overtaken" && fill.undecided.length > 0)
+        // biome-ignore lint/performance/noAwaitInLoops: more may come meanwhile
+        await Promise.all(fill.undecided.splice(0));
     } finally {
       const at = fills.indexOf(fill);
       isLast = at >= 0 && fill.since !== "overtaken";
@@ -576,19 +597,26 @@ export class ClusterTransport {
     return reply;
   }
 
-  /** `op` is being sent for `key`; see {@link filling}. */
+  /** `op`, which is not decided at home, is being sent for `key`; see
+   * {@link filling}. */
   private asked(op: number, key: Uint8Array, frame: Uint8Array): void {
     if (this.filling.size === 0) return;
-    const kind = kindOf(op);
-    if (kind === "read") return;
+    if (kindOf(op) === "read") return;
     for (const fill of this.filling.get(tag("", key)) ?? []) {
-      // In the zone of the lease it comes after the LEASESET, and whether it
-      // changed what that stored is known later.
-      if (fill.since === "overtaken" || (kind === "home" && fill.atHome))
-        continue;
+      if (fill.since === "overtaken") continue;
       const touches = op === Op.Expire || op === Op.Persist;
       fill.since = touches ? frame : "overtaken";
     }
+  }
+
+  /** `call` was sent to the home zone, which may change `key` or not:
+   * {@link changed} is told before it is done. */
+  private deciding(key: Uint8Array, call: Promise<unknown>): void {
+    if (this.filling.size === 0) return;
+    // In the zone of the lease it comes after the LEASESET, and is answered
+    // after it.
+    for (const fill of this.filling.get(tag("", key)) ?? [])
+      if (!fill.atHome) fill.undecided.push(settled(call));
   }
 
   /** `key` was changed in the home zone. */
@@ -613,8 +641,11 @@ export class ClusterTransport {
       ? this.servers.call(seat, frame, key)
       : before.then(() => {
           // It may be down by now, and another in its place.
-          const next = this.servers.seat(zone, key, performance.now());
-          return this.servers.call(next ?? seat, frame, key);
+          const later = performance.now();
+          const next = this.servers.seat(zone, key, later) ?? seat;
+          // Every one in line would wait as long again to find out the same.
+          if (!next.member.isUp(later)) throw dropped(next);
+          return this.servers.call(next, frame, key);
         });
   }
 
@@ -753,8 +784,11 @@ export class ClusterTransport {
       const stage = items
         .slice(start, end)
         .map((item, at) => (start === 0 ? item : { ...item, at }));
+      const answered = this.stage(stage);
+      for (const { op, key } of stage)
+        if (kindOf(op) === "home") this.deciding(key, answered);
       // biome-ignore lint/performance/noAwaitInLoops: one has to be done before the next
-      out.push(...(await this.stage(stage)));
+      out.push(...(await answered));
     }
     return { status: Status.Ok, body: encodeReplies(out) };
   }
@@ -774,7 +808,8 @@ export class ClusterTransport {
     const parcels = new Parcels(this.servers, now);
     for (const item of items) {
       // An item is what a request is.
-      if (several) this.asked(item.op, item.key, item.raw);
+      if (several && kindOf(item.op) !== "home")
+        this.asked(item.op, item.key, item.raw);
       switch (kindOf(item.op)) {
         case "read":
           parcels.add(own, item, true);
@@ -893,7 +928,14 @@ export class ClusterTransport {
               seat,
               items.map((i) => i.key),
             );
-      if (before !== null) await before;
+      if (before !== null) {
+        await before;
+        if (!seat.member.isUp(performance.now())) {
+          // Not sent, so nothing in it was done.
+          replies.fail(dropped(seat));
+          return;
+        }
+      }
       const frame = encodeBatchOf(items.map((i) => i.raw));
       const { body } = await this.servers.call(seat, frame);
       const got = decodeReplies(body);

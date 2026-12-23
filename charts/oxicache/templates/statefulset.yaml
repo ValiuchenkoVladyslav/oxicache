@@ -86,7 +86,7 @@ spec:
         seccompProfile: {{- toYaml $.Values.seccompProfile | nindent 10 }}
       containers:
         - name: oxicache
-          image: "{{ $.Values.image.repository }}:{{ $.Values.image.tag | default $.Chart.AppVersion }}"
+          image: {{ include "oxicache.image" $ | quote }}
           imagePullPolicy: {{ $.Values.image.pullPolicy }}
           securityContext:
             allowPrivilegeEscalation: false
@@ -128,8 +128,8 @@ spec:
               value: {{ $.Values.idleTimeout | int64 | quote }}
             - name: RUST_LOG
               value: {{ $.Values.logLevel | quote }}
-            {{- with $.Values.extraEnv }}
-            {{- toYaml . | nindent 12 }}
+            {{- if $.Values.extraEnv }}
+            {{- include "oxicache.extraEnv" $ | nindent 12 }}
             {{- end }}
           ports:
             - name: oxicache

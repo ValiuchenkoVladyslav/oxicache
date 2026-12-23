@@ -188,11 +188,16 @@ fn run() -> Result<()> {
 
 /// Log to stdout what `RUST_LOG` asks for, or from `info` up without it; in
 /// colour only on a terminal, so that log files and collectors get plain text.
+/// A line that cannot be written is lost: reported on stderr, as it would be by
+/// default, it would end the process where that is gone too (`2>&1 | tee`), and
+/// at shutdown the snapshot with it.
 fn init_logging() {
     let filter = tracing_subscriber::EnvFilter::builder()
         .with_default_directive(tracing::Level::INFO.into())
         .from_env_lossy();
-    let log = tracing_subscriber::fmt().with_env_filter(filter);
+    let log = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .log_internal_errors(false);
     if std::io::stdout().is_terminal() {
         log.init();
     } else {

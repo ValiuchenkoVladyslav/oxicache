@@ -1,4 +1,9 @@
-import { Decoder, Encoder, ExtensionCodec } from "@msgpack/msgpack";
+import {
+  Decoder,
+  Encoder,
+  ExtensionCodec,
+  DecodeError as MsgpackError,
+} from "@msgpack/msgpack";
 
 /** Leaf types a value may contain. */
 export type Primitive =
@@ -93,7 +98,9 @@ interface DecoderInternals {
 type Options = { extensionCodec: ExtensionCodec };
 
 const BaseEncoder = Encoder as unknown as new (o: Options) => EncoderInternals;
-const BaseDecoder = Decoder as unknown as new (o: Options) => DecoderInternals;
+const BaseDecoder = Decoder as unknown as new (
+  o: Options & { mapKeyConverter: (key: unknown) => string | number },
+) => DecoderInternals;
 
 class ValueEncoder extends BaseEncoder {
   override encodeObject(object: unknown, depth: number): void {
@@ -172,11 +179,27 @@ class ValueDecoder extends BaseDecoder {
   // from its own extension decoders, and ours never decodes a value.
 }
 
+/**
+ * What an object calls the entry of a map under `key`. The library's own takes
+ * strings and numbers alone, and an integer that is not a safe one, such as a
+ * `u64` of a Rust map, is a `bigint` here.
+ */
+function propertyName(key: unknown): string | number {
+  if (typeof key === "string" || typeof key === "number") return key;
+  if (typeof key === "bigint") return key.toString();
+  throw new MsgpackError(
+    `The type of key must be string or number but ${typeof key}`,
+  );
+}
+
 // Shared instances: the per-call `encode`/`decode` helpers build a fresh
 // Encoder (2 KiB buffer) or Decoder per value, costing more than small values
 // themselves. Reentrant use is safe: the library clones itself when re-entered.
 const encoder = new ValueEncoder({ extensionCodec: codec });
-const decoder = new ValueDecoder({ extensionCodec: codec });
+const decoder = new ValueDecoder({
+  extensionCodec: codec,
+  mapKeyConverter: propertyName,
+});
 
 /**
  * Encode a value as MessagePack (plain, readable by any decoder; `bigint` as

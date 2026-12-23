@@ -311,7 +311,7 @@ impl Cache {
             outside: std::sync::OnceLock::new(),
             loaded: 0,
             grown: Default::default(),
-            budget: AtomicUsize::new(capacity.get() - capacity.get() / 16),
+            budget: AtomicUsize::new(first_budget(capacity.get())),
             counters: Counters::new(
                 std::thread::available_parallelism().map_or(n, |p| p.get().max(n)),
             ),
@@ -1209,14 +1209,21 @@ impl Cache {
             (self.capacity / 128).max(1 << 20),
         );
         let fits = self.capacity.saturating_sub(over).max(self.capacity / 2);
-        // Down at once; up a step at a time, and only while the entries
-        // are at the budget. It starts a sixteenth short of the capacity:
-        // a cache's first evictions leave memory that is resident and
-        // nobody's until the slab has it back, and the first steps up are
-        // taken with that already counted.
+        // Down at once; up a step at a time, and past where it starts only
+        // while the entries are at the budget. It starts a sixteenth short
+        // of the capacity: a cache's first evictions leave memory that is
+        // resident and nobody's until the slab has it back, and the first
+        // steps up are taken with that already counted. Up to there it goes
+        // back whatever the entries come to: large ones may never fill a
+        // shard to its budget, or not fit it at all while it is low.
         let at_budget = used + was / 64 >= was;
-        let step = if at_budget { self.capacity / 64 } else { 0 };
-        let budget = fits.min(was + step);
+        let step = was + self.capacity / 64;
+        let up = if at_budget {
+            step
+        } else {
+            step.min(first_budget(self.capacity)).max(was)
+        };
+        let budget = fits.min(up);
         self.budget.store(budget, Relaxed);
         // A smaller budget is checked against before the shards shrink to
         // it, a larger one once they have grown to it.
@@ -1287,6 +1294,12 @@ impl Cache {
             sched: vec![Sched::default(); self.shards.len()].into_boxed_slice(),
         }
     }
+}
+
+/// What the entries of a new cache of `capacity` bytes may come to, as the
+/// first [`Cache::rebalance`] finds it.
+fn first_budget(capacity: usize) -> usize {
+    capacity - capacity / 16
 }
 
 /// The clock for one call: read when first needed, then reused, so a call
@@ -2762,6 +2775,32 @@ mod tests {
         assert!(c.set_many([(&b"big"[..], &big[..], 0u64)]).is_err());
         assert_eq!(c.len(), 1_000, "nothing evicted");
         assert!(c.set(b"small", &big[..budget / 2]).is_ok());
+    }
+
+    /// A budget that memory outside the entries once squeezed comes back for
+    /// entries so large that a few of them leave a shard short of it, and
+    /// for those that no longer fit a shard at all.
+    #[test]
+    fn a_squeezed_budget_comes_back_for_large_entries() {
+        alone("a_squeezed_budget_comes_back_for_large_entries", || {
+            let c = Cache::for_tests(64 << 20, 4);
+            let squeezed = 32 << 20;
+            c.budget.store(squeezed, Relaxed);
+            c.per_shard.store(squeezed / 4, Relaxed);
+            for s in c.shards.iter() {
+                s.set_capacity(squeezed / 4);
+            }
+            let (fits, whole) = (vec![1u8; 3 << 20], vec![1u8; 10 << 20]);
+            assert!(c.set(b"whole", &whole).is_err());
+            for i in 0..200u32 {
+                c.set(&i.to_be_bytes(), &fits).unwrap();
+                epoch::pin().flush();
+                c.rebalance();
+            }
+            let budget = c.budget.load(Relaxed);
+            assert!(budget > 56 << 20, "{budget} of {}", c.capacity);
+            c.set(b"whole", &whole).unwrap();
+        });
     }
 
     #[test]

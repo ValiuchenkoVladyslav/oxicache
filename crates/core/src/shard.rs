@@ -160,9 +160,9 @@ pub struct TooLarge {
 /// the cache flushes small retirements eagerly and batches large ones.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Retired {
-    /// Entries whose value is shorter than [`NT_MIN`].
+    /// Entries whose key and value are shorter than [`NT_MIN`].
     pub small: usize,
-    /// Entries with values of at least [`NT_MIN`], and their total cost.
+    /// The longer ones, and their total cost.
     pub large: usize,
     pub large_bytes: usize,
 }
@@ -170,7 +170,8 @@ pub struct Retired {
 impl Retired {
     #[inline]
     fn one(e: &Entry) -> Self {
-        if e.value_len() < NT_MIN {
+        // Not the value alone: a key can be megabytes.
+        if e.klen() + e.value_len() < NT_MIN {
             Self {
                 small: 1,
                 ..Self::default()
@@ -3753,6 +3754,22 @@ mod tests {
         assert!(s.len() <= 16, "{}", s.len());
         assert_eq!(s.stats.evictions.load(Relaxed), 1000 - s.len() as u64);
         assert_eq!(walk(&s.q.lock()), s.len());
+    }
+
+    /// What a retired entry holds until a flush counts its key too: a long
+    /// key with a short value is no small retirement.
+    #[test]
+    fn a_long_key_is_a_large_retirement() {
+        let s = Shard::new(16 << 20);
+        let g = epoch::pin();
+        let k = vec![b'k'; 2 << 20];
+        s.set(&k, b"v", h(&k), 0, || 1, &g);
+        let r = s.set(&k, b"w", h(&k), 0, || 1, &g);
+        assert_eq!((r.small, r.large), (0, 1));
+        assert!(r.large_bytes > k.len(), "{}", r.large_bytes);
+        s.set(b"k", b"v", h(b"k"), 0, || 1, &g);
+        let r = s.set(b"k", b"w", h(b"k"), 0, || 1, &g);
+        assert_eq!((r.small, r.large), (1, 0));
     }
 
     #[test]
