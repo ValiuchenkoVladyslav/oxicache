@@ -1384,6 +1384,19 @@ pub(super) fn prefetch_addr(p: *const u8) {
     unsafe {
         std::arch::x86_64::_mm_prefetch(p as *const i8, std::arch::x86_64::_MM_HINT_T0);
     }
+    // The intrinsic for it is not stable; Miri knows no assembly.
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    // SAFETY: as above: `prfm` is a hint, and one to an address that is not
+    // mapped does nothing.
+    unsafe {
+        std::arch::asm!(
+            "prfm pldl1keep, [{}]",
+            in(reg) p,
+            options(nostack, preserves_flags, readonly),
+        );
+    }
+    #[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", not(miri)))))]
+    let _ = p;
 }
 
 /// Retire an entry handle: it is dropped once every current reader unpins.
