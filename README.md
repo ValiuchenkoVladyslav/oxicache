@@ -438,5 +438,5 @@ bun test
 cargo test --workspace
 ```
 
-See also the [wire protocol](docs/protocol.md), to write another client, and the
-[performance notes](docs/performance.md).
+See also the [wire protocol](docs/protocol.md), to write another client, the
+[performance notes](docs/performance.md), and the [decisions](docs/adr) behind it.
