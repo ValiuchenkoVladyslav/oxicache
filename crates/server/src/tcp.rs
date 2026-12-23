@@ -1004,30 +1004,51 @@ struct Window<'a> {
     ops: [u8; LOOKAHEAD],
     bodies: [&'a [u8]; LOOKAHEAD],
     n: usize,
-    /// All the frames go in one run of [`write_run`].
-    one_run: bool,
+    kind: Kind,
+}
+
+/// What a [`Window`] holds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// GETs alone.
+    Gets,
+    /// Writes that all go in one run of [`write_run`].
+    Run,
+    Mixed,
 }
 
 impl<'a> Window<'a> {
     #[inline(always)]
     fn of(input: &'a [u8], max_frame: usize) -> Self {
-        let mut w = Self {
-            ops: [0; LOOKAHEAD],
-            bodies: [&[]; LOOKAHEAD],
-            n: 0,
-            one_run: true,
-        };
+        let mut ops = [0; LOOKAHEAD];
+        let mut bodies: [&[u8]; LOOKAHEAD] = [&[]; LOOKAHEAD];
+        let mut n = 0;
         let mut rest = input;
-        while w.n < LOOKAHEAD
-            && let Ok(Some((op, body))) = split_frame(rest, max_frame)
-        {
+        // The ops that are not a GET, and those not in a run with the first.
+        let (mut others, mut apart) = (0, false);
+        for (o, b) in ops.iter_mut().zip(&mut bodies) {
+            let Ok(Some((op, body))) = split_frame(rest, max_frame) else {
+                break;
+            };
             rest = &rest[HEADER_LEN + body.len()..];
-            w.ops[w.n] = op;
-            w.bodies[w.n] = body;
-            w.n += 1;
-            w.one_run &= has(RUN_OPS, op) && same_run(w.ops[0], op);
+            (*o, *b) = (op, body);
+            n += 1;
+            others |= op ^ Op::Get as u8;
+            apart |= !same_run(input[0], op);
         }
-        w
+        let kind = if others == 0 {
+            Kind::Gets
+        } else if !apart && has(RUN_OPS, input[0]) {
+            Kind::Run
+        } else {
+            Kind::Mixed
+        };
+        Self {
+            ops,
+            bodies,
+            n,
+            kind,
+        }
     }
 
     /// Warm the cache lookups of the frames' keys, so that the memory misses
@@ -1080,9 +1101,14 @@ impl<'a> Window<'a> {
         'a: 'g,
     {
         let Shared { cache, metrics, .. } = shared;
-        // A run of writes warms its own lookups.
-        if !self.one_run {
-            self.warm(cache, guard, warmed);
+        match self.kind {
+            Kind::Gets => {
+                cache.warm(&self.bodies[..self.n], !0, 0, guard, warmed);
+                return gets(cache, warmed.all(), out, guard);
+            }
+            // A run of writes warms its own lookups.
+            Kind::Run => {}
+            Kind::Mixed => self.warm(cache, guard, warmed),
         }
         let ops = &self.ops[..self.n];
         let bodies = &self.bodies[..self.n];
@@ -1121,6 +1147,27 @@ impl<'a> Window<'a> {
         }
         used
     }
+}
+
+/// Serve GETs of the keys warmed, until the output is over [`MAX_OUT`]; the
+/// first in any case. Returns how many bytes of input their frames took.
+#[inline(always)]
+fn gets<'g>(
+    cache: &'g Cache,
+    keys: &[oxicache_core::Warm<'g>],
+    out: &mut FrameWriter,
+    guard: &'g Guard,
+) -> usize {
+    let mut reads = cache.reads(guard);
+    let mut used = 0;
+    for w in keys {
+        got(reads.get(w), out);
+        used += HEADER_LEN + w.key().len();
+        if out.len() >= MAX_OUT {
+            break;
+        }
+    }
+    used
 }
 
 /// Serve a request, of an authenticated connection, that is in no run.
@@ -1410,12 +1457,20 @@ pub fn dispatch(
 fn got(found: Option<EntryRef<'_>>, out: &mut FrameWriter) {
     match found {
         Some(e) => match e.value() {
-            v if v.len() > MAX_RESPONSE => {
-                out.frame(Status::TooLarge as u8, over_limit(v.len()).into())
-            }
-            v => value(&e, v, out),
+            Value::Bytes(v) if v.len() < COPY_VALUE_BELOW => out.frame_slice(Status::Ok as u8, v),
+            v => got_other(&e, v, out),
         },
         None => out.header(Status::NotFound as u8, 0),
+    }
+}
+
+/// [`got`] a value that is a number or not short.
+#[inline(never)]
+fn got_other(e: &Entry, v: Value<'_>, out: &mut FrameWriter) {
+    if v.len() > MAX_RESPONSE {
+        out.frame(Status::TooLarge as u8, over_limit(v.len()).into())
+    } else {
+        value(e, v, out)
     }
 }
 

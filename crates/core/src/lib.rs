@@ -144,6 +144,13 @@ pub struct Warm<'a> {
     at: Option<Candidate<'a>>,
 }
 
+impl<'a> Warm<'a> {
+    #[inline]
+    pub fn key(&self) -> &'a [u8] {
+        self.key
+    }
+}
+
 /// Keys between one step of a lookup and the next in [`Cache::get_many`]:
 /// enough that memory has answered by then, few enough that what it
 /// answered is still in the L1 cache.
@@ -167,6 +174,13 @@ impl<'a> Warmed<'a> {
             n: 0,
             next: 0,
         }
+    }
+
+    /// What was learned of each key, in the order they were given.
+    #[inline]
+    pub fn all(&self) -> &[Warm<'a>] {
+        // SAFETY: the first `n` are written (see `keys`).
+        unsafe { self.keys[..self.n].assume_init_ref() }
     }
 
     /// What was learned of `key`: the slice the last [`Cache::warm`] was
@@ -472,7 +486,7 @@ impl Cache {
     #[inline]
     pub fn get_in<'g>(&'g self, key: &[u8], guard: &'g epoch::Guard) -> Option<EntryRef<'g>> {
         let (shard, hash) = self.locate(key);
-        self.serve(shard, shard.get(hash, key, guard), guard)
+        self.serve(hash, shard.get(hash, key, guard), guard)
     }
 
     /// [`get_in`](Self::get_in) of a key that [`warm`](Self::warm) was
@@ -482,8 +496,7 @@ impl Cache {
     #[inline]
     pub fn get_warm<'g>(&'g self, w: &Warm<'g>, guard: &'g epoch::Guard) -> Option<EntryRef<'g>> {
         debug_assert_eq!(w.hash, self.locate(w.key).1, "warmed by another cache");
-        let shard = self.shard_of(w.hash);
-        self.serve(shard, self.find_warm(shard, w, guard), guard)
+        self.serve(w.hash, self.find_warm(w, guard), guard)
     }
 
     /// To [`get_warm`](Self::get_warm) several keys, one after another.
@@ -506,12 +519,11 @@ impl Cache {
         now: &mut Now<'_>,
         guard: &'g epoch::Guard,
     ) -> Option<EntryRef<'g>> {
-        let shard = self.shard_of(w.hash);
-        let e = self.find_warm(shard, w, guard)?;
+        let e = self.find_warm(w, guard)?;
         match e.lapse_by(|| now.get()) {
             Lapse::Live => {}
             Lapse::Expired => {
-                self.reap(shard, &e, guard);
+                self.reap(self.shard_of(w.hash), &e, guard);
                 return None;
             }
             Lapse::Early => return None,
@@ -520,17 +532,12 @@ impl Cache {
         Some(e)
     }
 
-    /// The entry of a warmed key, of `shard`: from the slot it was seen in
-    /// if it still is there, else from the index.
+    /// The entry of a warmed key: from the slot it was seen in if it still
+    /// is there, else from the index.
     #[inline(always)]
-    fn find_warm<'g>(
-        &self,
-        shard: &Shard,
-        w: &Warm<'g>,
-        guard: &'g epoch::Guard,
-    ) -> Option<EntryRef<'g>> {
+    fn find_warm<'g>(&self, w: &Warm<'g>, guard: &'g epoch::Guard) -> Option<EntryRef<'g>> {
         match w.at.and_then(|at| at.get(w.key)) {
-            None => shard.get(w.hash, w.key, guard),
+            None => self.shard_of(w.hash).get(w.hash, w.key, guard),
             hit => hit,
         }
     }
@@ -554,12 +561,12 @@ impl Cache {
         w.at = self.shard_of(w.hash).prefetch_entries(w.hash, guard);
     }
 
-    /// The answer to a GET whose lookup in `shard` ended with `found`:
+    /// The answer to a GET of the key with `hash` whose lookup found `found`:
     /// counted, touched, and not an entry that is due.
     #[inline(always)]
     fn serve<'g>(
         &self,
-        shard: &Shard,
+        hash: u64,
         found: Option<EntryRef<'g>>,
         guard: &epoch::Guard,
     ) -> Option<EntryRef<'g>> {
@@ -571,7 +578,7 @@ impl Cache {
             Lapse::Live => {}
             lapse => {
                 if lapse == Lapse::Expired {
-                    self.reap(shard, &e, guard);
+                    self.reap(self.shard_of(hash), &e, guard);
                 }
                 self.counters.gets(guard, 0, 1);
                 return None;
