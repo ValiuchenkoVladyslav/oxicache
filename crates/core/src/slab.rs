@@ -90,6 +90,9 @@ pub const STEP: usize = 16;
 /// to [`STEP`] (and at times a little longer, see [`ABSORB`]).
 pub const CLASSES: usize = MAX_SLAB / STEP;
 const _: () = assert!(CLASSES < u16::MAX as usize, "u16::MAX is reserved");
+/// Longest chunk whose lines are all fetched ahead of its use
+/// ([`Magazine::warm_next`]).
+const WARM_MAX: usize = 1 << 10;
 /// A magazine refill moves about this many bytes of chunks, and a magazine
 /// holds up to twice that. Small: what the magazines hold is memory no
 /// entry uses, per class and per thread.
@@ -1150,6 +1153,23 @@ fn anon_layout(len: usize) -> std::alloc::Layout {
     std::alloc::Layout::from_size_align(len, 4096).expect("mapping layout")
 }
 
+/// Hint the CPU to fetch the line at `p` and to own it, as for a store.
+#[inline(always)]
+fn prefetch_write(p: usize) {
+    // Written out because the compiler only makes it a `prefetchw` where it
+    // may assume the CPU has one (it does with `x86-64-v4` or a CPU named),
+    // and a prefetch for reading otherwise. A CPU without takes it for a
+    // no-op, as every one that runs 64-bit code does.
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    // SAFETY: a prefetch is a hint: it neither faults nor changes memory,
+    // registers or flags.
+    unsafe {
+        std::arch::asm!("prefetchw [{}]", in(reg) p, options(nostack, preserves_flags, readonly));
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(miri))))]
+    let _ = p;
+}
+
 /// Per-thread chunk caches: one list per class that has a magazine, and
 /// a few free chunks of the classes above [`MAGAZINE_MAX`] ([`Kept`]);
 /// drained to [`CENTRAL`] when the thread exits.
@@ -1187,6 +1207,27 @@ impl Magazine {
         // SAFETY: the first `len` words, this one among them until now, are
         // chunks.
         Some(unsafe { *self.chunks.add(self.len as usize) })
+    }
+
+    /// Fetch the lines of the chunk that is next to go, `size` bytes, for
+    /// writing: by the time it is taken they are in, as tcmalloc does for
+    /// two lines. It was freed a while ago, a flush's worth of writes, and
+    /// the stores that fill it are otherwise waited for one miss after the
+    /// other by the next locked instruction, the shard's mutex.
+    #[inline(always)]
+    fn warm_next(&self, size: usize) {
+        if self.len > 0 {
+            // SAFETY: as in `pop`.
+            let p = unsafe { *self.chunks.add(self.len as usize - 1) };
+            // The value that fills a longer one is written past the caches
+            // (`NT_MIN`), but for its first bytes.
+            let size = if size > WARM_MAX { 1 } else { size };
+            for at in (0..size).step_by(64) {
+                prefetch_write(p + at);
+            }
+            // The line the last bytes are in, if the chunk starts mid-line.
+            prefetch_write(p + size - 1);
+        }
     }
 
     /// Keep `p`, unless there is no room.
@@ -1441,7 +1482,14 @@ fn with_mag<R>(f: impl FnOnce(&mut Magazines) -> R) -> Result<R, std::thread::Ac
 pub fn alloc(size: usize) -> Option<(NonNull<u8>, u16)> {
     let class = class_of(size)?;
     let kept = if class < MAGAZINES {
-        with_mag(|m| m.small[class].pop()).ok().flatten()
+        with_mag(|m| {
+            let m = &mut m.small[class];
+            let p = m.pop();
+            m.warm_next(class_size(class));
+            p
+        })
+        .ok()
+        .flatten()
     } else {
         None
     };
