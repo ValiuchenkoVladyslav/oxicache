@@ -1574,6 +1574,10 @@ impl Drop for Fifo {
 /// writes of a run follow each other faster than memory answers.
 const WARM_HEADER: usize = 5;
 const WARM_VICTIM: usize = 2;
+/// After this many writes that evicted nothing, what the last evictions
+/// fetched for the next ones may have left the CPU cache
+/// ([`Queues::keep_warm`]).
+const QUIET: u32 = 32;
 
 /// Empty blocks a shard keeps for reuse.
 const SPARE_BLOCKS: usize = 4;
@@ -1645,6 +1649,8 @@ struct Queues {
     /// by each write since. A lower bound only, as entries that leave by
     /// other ways do not raise it, so a purge it sets off may find nothing.
     soonest: u64,
+    /// Writes since something last left a queue at its front.
+    quiet: u32,
     /// Writes since the last purge, which pay for the next one's walk.
     since_purge: usize,
 }
@@ -1687,10 +1693,22 @@ impl Queues {
     /// chunk, soon to hold a new entry. A pop brings one entry to each of the
     /// two places, so each is fetched once at either. One that was hit twice
     /// will most likely stay: it needs no more than its header.
+    ///
+    /// After a [`QUIET`] while the next eviction will be as long in coming.
+    /// Then it is the new front that is prepared: its header is in, as
+    /// [`keep_warm`](Self::keep_warm) has seen to it.
     #[inline]
     fn pop_warm(&mut self, queue: u8, cx: &Cx) -> Option<Entry> {
         let e = self.pop(queue);
+        let quiet = std::mem::take(&mut self.quiet) > QUIET;
         let v = &self.fifo[queue as usize];
+        if quiet {
+            if let Some(e) = v.get(0) {
+                cx.index.prefetch(e.hash(), cx.guard);
+                e.prefetch_chunk(1);
+            }
+            return e;
+        }
         if let Some(e) = v.get(WARM_HEADER) {
             e.prefetch_header();
         }
@@ -1701,6 +1719,22 @@ impl Queues {
             e.prefetch_chunk(1);
         }
         e
+    }
+
+    /// For the end of a write: in a full shard where most writes evict
+    /// nothing, keep the headers of the next entries to leave in the CPU
+    /// cache. [`pop_warm`](Self::pop_warm) fetched them long ago.
+    #[inline]
+    fn keep_warm(&self) {
+        if self.quiet > QUIET && self.used() + self.capacity / 64 >= self.capacity {
+            for v in &self.fifo {
+                for i in 0..2 {
+                    if let Some(e) = v.get(i) {
+                        e.prefetch_header();
+                    }
+                }
+            }
+        }
     }
 
     #[inline]
@@ -2239,6 +2273,7 @@ impl Shard {
                 leases: Leases::new(),
                 soonest: u64::MAX,
                 since_purge: 0,
+                quiet: 0,
             })),
             has_ttl: AtomicBool::new(false),
             stats: ShardStats::default(),
@@ -2308,6 +2343,7 @@ impl Shard {
         let cx = self.cx(entry.deadline() != 0, now, guard);
         let mut q = self.q.lock();
         self.put(&mut q, entry, &cx);
+        q.keep_warm();
         self.take(&mut q)
     }
 
@@ -2328,6 +2364,7 @@ impl Shard {
         for e in entries {
             self.put(&mut q, e, &cx);
         }
+        q.keep_warm();
         self.take(&mut q)
     }
 
@@ -2365,6 +2402,7 @@ impl Shard {
         let cost = entry.cost();
         q.leases.cancel(hash);
         q.since_purge = q.since_purge.saturating_add(1);
+        q.quiet = q.quiet.saturating_add(1);
         // Replace first, releasing the old entry's budget before eviction:
         // overwriting a key at full capacity must not evict `cost` bytes of
         // neighbours on top of the entry it replaces.

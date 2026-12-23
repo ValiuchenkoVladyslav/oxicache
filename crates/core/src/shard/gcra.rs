@@ -219,6 +219,7 @@ pub(crate) fn take(
         for (i, q) in held.iter_mut().enumerate() {
             if let Some(q) = q {
                 let shard = buckets[i].0;
+                q.keep_warm();
                 retired += shard.take(q);
             }
         }

@@ -20,6 +20,10 @@ rm -rf "$wt/bench/hitratio/src" "$wt/bench/engine"
 cp -r "$root/bench/hitratio/src" "$root/bench/hitratio/Cargo.toml" "$wt/bench/hitratio/"
 mkdir -p "$wt/bench/engine"
 cp -r "$root/bench/engine/src" "$root/bench/engine/Cargo.toml" "$wt/bench/engine/"
+# The background thread's part between two ticks: revisions before round 58
+# have none.
+grep -q 'pub fn tidy' "$wt/crates/core/src/lib.rs" ||
+  sed -i '/^ *c\.tidy();$/d' "$wt"/bench/{engine,hitratio}/src/*.rs
 export CARGO_TARGET_DIR=$out/target
 (cd "$wt" && cargo build --release -q -p oxicache-server -p oxicache-cli)
 (cd "$wt/bench/hitratio" && cargo build --release -q)
