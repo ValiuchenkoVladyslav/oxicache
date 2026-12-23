@@ -144,6 +144,11 @@ pub struct Warm<'a> {
     at: Option<Candidate<'a>>,
 }
 
+/// Keys between one step of a lookup and the next in [`Cache::get_many`]:
+/// enough that memory has answered by then, few enough that what it
+/// answered is still in the L1 cache.
+const STAGE: usize = 16;
+
 /// Room for what one call of [`Cache::warm`] learns of its keys.
 pub struct Warmed<'a> {
     /// The first `n` are written. The rest is left as it is: a caller with
@@ -481,6 +486,29 @@ impl Cache {
         self.serve(shard, self.find_warm(shard, w, guard), guard)
     }
 
+    /// The last step of a lookup in [`get_many`](Self::get_many): the entry
+    /// `w`'s key is answered with, touched, and not one that is due.
+    #[inline(always)]
+    fn end<'g>(
+        &self,
+        w: &Warm<'g>,
+        now: &mut Now<'_>,
+        guard: &'g epoch::Guard,
+    ) -> Option<EntryRef<'g>> {
+        let shard = self.shard_of(w.hash);
+        let e = self.find_warm(shard, w, guard)?;
+        match e.lapse_by(|| now.get()) {
+            Lapse::Live => {}
+            Lapse::Expired => {
+                self.reap(shard, &e, guard);
+                return None;
+            }
+            Lapse::Early => return None,
+        }
+        e.touch();
+        Some(e)
+    }
+
     /// The entry of a warmed key, of `shard`: from the slot it was seen in
     /// if it still is there, else from the index.
     #[inline(always)]
@@ -609,55 +637,81 @@ impl Cache {
     }
 
     /// Look up many keys and hand the resolved entries (in key order) to `f`.
-    /// One epoch pin covers the batch; no refcounts are touched. Candidate
-    /// buckets for every key are prefetched first, then the entries, so the
-    /// memory accesses of independent keys overlap. The values are left to
-    /// `f`, which can fetch each a little ahead of reading it
+    /// One epoch pin covers the batch; no refcounts are touched. The values
+    /// are left to `f`, which can fetch each a little ahead of reading it
     /// ([`Entry::prefetch_rest`]): those of a large batch would push each
     /// other out of the cache if all were fetched here.
+    ///
+    /// A lookup is three steps, each reading what the one before it asked
+    /// memory for: hash the key and prefetch its buckets, compare them and
+    /// prefetch the entry, compare the key. The steps of different keys
+    /// overlap as in a pipeline ([`STAGE`] keys apart: Chen et al.'s
+    /// software-pipelined prefetching), so the misses of a batch of any
+    /// length overlap, and no more lines are in flight than the CPU's first
+    /// level cache holds.
     #[inline]
     pub fn get_many<'a, I, F, R>(&self, keys: I, f: F) -> R
     where
         I: IntoIterator<Item = &'a [u8]>,
         F: FnOnce(&[Option<EntryRef<'_>>]) -> R,
     {
+        /// The keys between their first step and their last.
+        const RING: usize = 2 * STAGE;
         let guard = epoch::pin();
         let keys = keys.into_iter();
-        let mut located: Vec<(&Shard, u64, &[u8])> = Vec::with_capacity(keys.size_hint().0);
-        for k in keys {
-            let (shard, hash) = self.locate(k);
-            shard.prefetch(hash, &guard);
-            located.push((shard, hash, k));
-        }
-        // Buckets are hot now; issue the entry prefetches for every key
-        // before any key's compare stalls on its entry header.
-        for (shard, hash, _) in &located {
-            shard.prefetch_entries(*hash, &guard);
-        }
-        let mut found: Vec<Option<EntryRef<'_>>> = Vec::with_capacity(located.len());
+        let mut ring = [const { MaybeUninit::<Warm<'_>>::uninit() }; RING];
+        let mut many: Vec<Option<EntryRef<'_>>> = Vec::new();
         // Tallied locally and added once per batch: a per-key increment on
         // the shared counter lines costs ~4 % server CPU on batch loads.
         let mut hits = 0;
         let mut now = Now::new(self);
-        for (shard, hash, k) in &located {
-            let e = shard
-                .get(*hash, k, &guard)
-                .filter(|e| match e.lapse_by(|| now.get()) {
-                    Lapse::Live => true,
-                    Lapse::Expired => {
-                        self.reap(shard, e, &guard);
-                        false
-                    }
-                    Lapse::Early => false,
-                });
-            if let Some(e) = &e {
-                hits += 1;
-                e.touch();
+        let mut end = |w| {
+            let e = self.end(&w, &mut now, &guard);
+            hits += u64::from(e.is_some());
+            e
+        };
+        let size = keys.size_hint().0;
+        let mut n = 0;
+        for key in keys {
+            if n >= RING {
+                if n == RING {
+                    many.reserve_exact(size);
+                }
+                // SAFETY: written `RING` keys ago.
+                many.push(end(unsafe { ring[n % RING].assume_init_read() }));
             }
-            found.push(e);
+            ring[n % RING].write(self.warm_buckets(key, &guard));
+            if n >= STAGE {
+                // SAFETY: written `STAGE` keys ago.
+                self.warm_entry(
+                    unsafe { ring[(n - STAGE) % RING].assume_init_mut() },
+                    &guard,
+                );
+            }
+            n += 1;
         }
-        self.counters.gets(&guard, hits, found.len() as u64 - hits);
-        f(&found)
+        for i in n.saturating_sub(STAGE)..n {
+            // SAFETY: the last `RING` keys, or all there were, are written.
+            self.warm_entry(unsafe { ring[i % RING].assume_init_mut() }, &guard);
+        }
+        let last = (n.saturating_sub(RING)..n).map(|i| {
+            // SAFETY: as above.
+            end(unsafe { ring[i % RING].assume_init_read() })
+        });
+        // Most batches are short, and allocate nothing.
+        let mut few = [const { MaybeUninit::uninit() }; RING];
+        let found = if n <= RING {
+            for (slot, e) in few.iter_mut().zip(last) {
+                slot.write(e);
+            }
+            // SAFETY: `last` had `n` entries.
+            unsafe { few[..n].assume_init_ref() }
+        } else {
+            many.extend(last);
+            &many[..]
+        };
+        self.counters.gets(&guard, hits, n as u64 - hits);
+        f(found)
     }
 
     /// GET with a lease on a miss (Facebook's memcache leases, NSDI 2013):
@@ -2101,6 +2155,36 @@ mod tests {
                 }
                 assert!(warmed.of(refs[0]).is_none(), "handed out in order");
             }
+        }
+    }
+
+    /// `get_many` of any length answers as so many `get`s, in order: across
+    /// the lengths where its steps start to overlap and to wrap around.
+    #[test]
+    fn get_many_of_any_length() {
+        let c = one_shard(1 << 20);
+        for i in (0..200u32).filter(|i| i % 3 != 0) {
+            let ttl = if i % 7 == 0 { 50 } else { 0 };
+            c.set_ex(&i.to_be_bytes(), &[i as u8; 5], ttl).unwrap();
+        }
+        c.advance(60);
+        let keys: Vec<[u8; 4]> = (0..200u32).map(|i| (i * 37 % 200).to_be_bytes()).collect();
+        for n in (0..=70).chain([128, 200]) {
+            let before = c.stats();
+            let got: Vec<Option<Vec<u8>>> = c.get_many(keys[..n].iter().map(|k| &k[..]), |es| {
+                es.iter()
+                    .map(|e| e.as_ref().map(|e| e.value().to_vec()))
+                    .collect()
+            });
+            let s = c.stats();
+            let hits = got.iter().flatten().count() as u64;
+            assert_eq!(s.get_hits - before.get_hits, hits);
+            assert_eq!(s.get_misses - before.get_misses, n as u64 - hits);
+            let want: Vec<Option<Vec<u8>>> = keys[..n]
+                .iter()
+                .map(|k| c.get(k).map(|e| e.value().to_vec()))
+                .collect();
+            assert_eq!(got, want, "{n} keys");
         }
     }
 

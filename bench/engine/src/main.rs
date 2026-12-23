@@ -22,6 +22,7 @@
 //!   `Cache::warm`, then looked up in turn under one pin, each value
 //!   copied out.
 //! - `bigmany`: the same keys through `Cache::get_many`.
+//! - `bigbatch`: 512 keys a call.
 //! - `bigmiss`: GETs of absent keys, warmed as in `bigwarm`.
 //! - `bigsets`: overwrites of the resident keys, no eviction.
 //! - `bigevict`: SETs of 4M keys in 256 MiB: most evict.
@@ -157,9 +158,9 @@ fn run_bigwarm(c: &Cache, rng: &mut Rng, ops: u64, base: u64, out: &mut Vec<u8>)
 }
 
 #[inline(never)]
-fn run_bigmany(c: &Cache, rng: &mut Rng, ops: u64, out: &mut Vec<u8>) {
-    for _ in 0..ops / BATCH as u64 {
-        let ks: [[u8; 16]; BATCH] = std::array::from_fn(|_| key(rng.next() % BIG));
+fn run_bigmany<const N: usize>(c: &Cache, rng: &mut Rng, ops: u64, out: &mut Vec<u8>) {
+    for _ in 0..ops.div_ceil(N as u64) {
+        let ks: [[u8; 16]; N] = std::array::from_fn(|_| key(rng.next() % BIG));
         out.clear();
         c.get_many(ks.iter().map(|k| &k[..]), |found| {
             for e in found.iter().flatten() {
@@ -269,14 +270,15 @@ fn scenario(name: &str) -> (Cache, u64, Slice) {
             fill(&c, 50_000, 3_600_000);
             (c, 1_000_000, Box::new(move |c, n| run_gets(c, &mut rng, n)))
         }
-        "biggets" | "bigwarm" | "bigmany" | "bigmiss" | "bigsets" => {
+        "biggets" | "bigwarm" | "bigmany" | "bigbatch" | "bigmiss" | "bigsets" => {
             let c = Cache::for_tests(1 << 30, 1);
             fill(&c, BIG, 0);
             let run: Slice = match name {
                 "biggets" => Box::new(move |c, n| run_biggets(c, &mut rng, n)),
                 "bigwarm" => Box::new(move |c, n| run_bigwarm(c, &mut rng, n, 0, &mut out)),
                 "bigmiss" => Box::new(move |c, n| run_bigwarm(c, &mut rng, n, BIG, &mut out)),
-                "bigmany" => Box::new(move |c, n| run_bigmany(c, &mut rng, n, &mut out)),
+                "bigmany" => Box::new(move |c, n| run_bigmany::<BATCH>(c, &mut rng, n, &mut out)),
+                "bigbatch" => Box::new(move |c, n| run_bigmany::<512>(c, &mut rng, n, &mut out)),
                 _ => Box::new(move |c, n| run_bigsets(c, &mut rng, n, BIG, &val)),
             };
             (c, 400_000, run)
