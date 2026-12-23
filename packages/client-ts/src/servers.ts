@@ -417,6 +417,11 @@ export class Servers {
   compression: Compression | undefined;
   /** Asked when a server is dropped: it may be elsewhere now. */
   private watcher: Watcher | null = null;
+  /** Told that a request for `key` to `seat` is on its way to another server
+   * of the zone, and when it is done. */
+  onMove:
+    | ((seat: Seat, key: Uint8Array, done: Promise<unknown>) => void)
+    | null = null;
 
   constructor(
     servers: readonly Server[],
@@ -569,15 +574,17 @@ export class Servers {
 
   /**
    * One request to one server, with its outcome fed to the failure policy. A
-   * `MovedError` is not one of it: with a `key` the request goes on to whichever
-   * server has that by now, `moves` times at most.
+   * `MovedError` is not one of it: given a key the request goes on to whichever
+   * server has that by now, `moves` times at most, and given a function that has
+   * it sent anew. Requests that come back together go on in their order, if that
+   * looks where to with {@link moved} and sends as soon as it knows.
    */
-  async call(
+  async call<T = never>(
     seat: Seat,
     frame: Uint8Array,
-    key?: Uint8Array,
+    anew: Uint8Array | ((e: MovedError) => Promise<T>),
     moves = MOVES,
-  ): Promise<Reply> {
+  ): Promise<Reply | T> {
     const { member } = seat;
     if (this.dead) throw this.dead;
     let transport: Transport | null = null;
@@ -589,10 +596,14 @@ export class Servers {
       return reply;
     } catch (e) {
       if (e instanceof MovedError) {
-        const next =
-          key === undefined || moves === 0 ? null : await this.moved(seat, key);
-        if (next === null) throw e;
-        return await this.call(next, frame, key, moves - 1);
+        if (typeof anew === "function") return await anew(e);
+        if (moves === 0) throw e;
+        const done = this.moved(seat, anew).then((next) => {
+          if (next === null) throw e;
+          return this.call(next, frame, anew, moves - 1);
+        });
+        this.onMove?.(seat, anew, done);
+        return await done;
       }
       if (isTimeout(e)) member.silent = { e, at: performance.now() };
       if (!unreachable(e)) member.answered();

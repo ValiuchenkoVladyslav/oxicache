@@ -307,17 +307,20 @@ impl Post {
 }
 
 /// What came of a request to `seat` that no caller waits for, once the failure
-/// policy was told. The next request to the server finds out where it went.
+/// policy was told, and whether another server is at the address by now. The
+/// next request to the server finds out where it went.
 fn unawaited(
     inner: &Weak<Inner>,
     seat: &Seat,
     landed: std::result::Result<Result<Answer>, Moved>,
-) -> Result<Answer> {
+) -> (Result<Answer>, bool) {
+    let who = || seat.node.client.who();
+    let moved = landed.is_err() && who().is_none_or(|who| who.number != seat.who);
     let result = landed.unwrap_or(Err(Error::Closed));
     if let Some(inner) = inner.upgrade() {
         inner.note(&seat.node, &result);
     }
-    result
+    (result, moved)
 }
 
 /// The key that places a request.
@@ -399,24 +402,39 @@ impl Inner {
             let client = &seat.node.client;
             // Once: a later write of this caller may have overtaken it.
             let landed = client.finish(started, Some(seat.who), op, true).await;
-            let result = unawaited(&inner, &seat, landed);
+            let (result, moved) = unawaited(&inner, &seat, landed);
             if let Some(key) = deleted
                 && result.as_ref().is_err_and(down)
                 && let Some(inner) = inner.upgrade()
             {
-                inner.del_again(&held, std::iter::once(&*key));
+                if moved {
+                    inner.settle().await;
+                }
+                inner.del_again(held, std::iter::once(&*key), moved, MOVES);
             }
-            drop(held);
             result
         }))
     }
 
     /// Delete the copies of `keys`, which were changed at home, once more: the
     /// request that was to do it in the zone of `lost` went with its connection.
+    /// Or it was not sent, as the server `moved`, which may happen `again` times
+    /// and once after a connection was lost.
     ///
     /// Unlike a write this may come after later ones. If it deletes a copy of
     /// those, that is a miss there, which the home zone answers.
-    fn del_again<'a>(self: &Arc<Self>, lost: &Behind, keys: impl Iterator<Item = &'a [u8]>) {
+    fn del_again<'a>(
+        self: &Arc<Self>,
+        lost: Behind,
+        keys: impl Iterator<Item = &'a [u8]>,
+        moved: bool,
+        again: usize,
+    ) {
+        let again = match (moved, again) {
+            (true, _) => again - 1,
+            (false, MOVES) => 1,
+            (false, _) => return,
+        };
         let view = self.view();
         let at = view.zones.iter().position(|z| z.name == lost.seat.zone);
         // By now it may be the home zone, whose own changes are not copies.
@@ -428,8 +446,11 @@ impl Inner {
             let del = (0, Op::Del as u8, key);
             parcels.add(self, &view, at, del, false, &|| self.now());
         }
+        // Its room is for those that take its place.
+        let ticket = lost.ticket.clone();
+        drop(lost);
         for parcel in parcels.0.into_values() {
-            self.parcel_behind(&parcel.seat, parcel.enc.finish(), &lost.ticket, false);
+            self.parcel_behind(&parcel.seat, parcel.enc.finish(), &ticket, again);
         }
     }
 
@@ -1224,7 +1245,7 @@ impl Inner {
             let fills = self.filling.read();
             deleted.iter().for_each(|key| fills.changed(key));
             for parcel in parcels.0.into_values() {
-                self.parcel_behind(&parcel.seat, parcel.enc.finish(), ticket, true);
+                self.parcel_behind(&parcel.seat, parcel.enc.finish(), ticket, MOVES);
             }
         }
         if lost {
@@ -1289,7 +1310,7 @@ impl Inner {
             } = parcel;
             let body = enc.finish();
             if !awaited {
-                self.parcel_behind(&seat, body, &errand.ticket, false);
+                self.parcel_behind(&seat, body, &errand.ticket, 0);
                 continue;
             }
             let post = Post::new(&seat, Op::Batch, body.into());
@@ -1310,7 +1331,7 @@ impl Inner {
         seat: &Arc<Seat>,
         body: Bytes,
         ticket: &Arc<Ticket>,
-        again: bool,
+        again: usize,
     ) {
         let now = self.now();
         if !seat.node.is_up(|| now) {
@@ -1319,22 +1340,24 @@ impl Inner {
         let Some(held) = Behind::hold(ticket, seat, REQUEST_SIZE + body.len()) else {
             return;
         };
-        let deleted = again.then(|| body.clone());
+        let deleted = (again > 0).then(|| body.clone());
         let post = Post::new(seat, Op::Batch, body.into());
         let inner = Arc::downgrade(self);
         tokio::spawn(async move {
             let Post { seat, op, started } = post;
             let client = &seat.node.client;
             let landed = client.finish(started, Some(seat.who), op, true).await;
-            let result = unawaited(&inner, &seat, landed);
+            let (result, moved) = unawaited(&inner, &seat, landed);
             if let Some(body) = deleted
                 && result.is_err_and(|e| down(&e))
                 && let Some(inner) = inner.upgrade()
                 && let Ok(items) = wire::frames(&body)
             {
-                inner.del_again(&held, items.map(|(_, key)| key));
+                if moved {
+                    inner.settle().await;
+                }
+                inner.del_again(held, items.map(|(_, key)| key), moved, again);
             }
-            drop(held);
         });
     }
 

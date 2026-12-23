@@ -611,7 +611,8 @@ What makes this answer one client as a single server would:
   and deletes of one key that overlap, the same is last in every zone.
 - **Deleted copies.** After a change at home, a `GET` elsewhere misses and falls back to the home zone.
   The copies are deleted as well when the answer was lost and the change may have been made. Such a
-  delete is sent once more if its connection was lost.
+  delete is sent once more if its connection was lost, and goes to the server that has the key now if
+  another one is at the address: it may have come back with copies of its own.
 - **Misses that are not.** `EXPIRE` and `PERSIST` that find no key in the own zone take the answer of
   the zone a `GET` would fall back to. In a batch they wait for that zone in any case.
 - **Leased values.** The plain writes after a `LEASESET` go out later than it did, so they are left out
