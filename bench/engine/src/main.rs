@@ -260,6 +260,7 @@ fn run_drift(c: &Cache, rng: &mut Rng, at: &mut u64, ops: u64, val: &[u8]) {
         let len = 20 + up + (r >> 40) % 400;
         let _ = black_box(c.set_ex(&key(r % KEYS), &val[..len as usize], 0u64));
         *at += 1;
+        c.tidy();
         if at.is_multiple_of(TURN) {
             turn(c);
         }

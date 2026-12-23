@@ -477,6 +477,7 @@ pub fn maint(c: &oxicache_core::Cache) {
         return;
     }
     let n = N.fetch_add(1, Relaxed) + 1;
+    c.tidy();
     // The server's thread fits memory to the capacity every quarter of a
     // second, and moves entries and gives memory back as it goes.
     if n.is_multiple_of(every) {

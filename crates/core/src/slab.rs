@@ -29,7 +29,8 @@
 //! - Up to [`MAGAZINE_MAX`], chunks are carved several at a time and only
 //!   their own class takes them again. When the mix of sizes moves, or
 //!   just drifts, those lists grow, and [`maintain`] turns them back into
-//!   pool by *evacuating* spans.
+//!   pool by *evacuating* spans; at once ([`trim`]) when the arena has to
+//!   grow while they are long.
 //!
 //! # Spans
 //!
@@ -41,7 +42,10 @@
 //! return to the pool as extents. [`maintain`] evacuates the spans with the
 //! most free chunk bytes for the bytes still live in them, and, when the
 //! pool holds much more than chunks are taking from it, the spans of the
-//! emptiest units (below), so that those can go back to the kernel.
+//! emptiest units (below), so that those can go back to the kernel. It does
+//! so a few at a time ([`MOVING_SHARE`]), and [`settle`] goes on with the
+//! next as soon as those are empty: the entries move into the holes of spans
+//! whose turn has not come, and take no new memory.
 //!
 //! Which chunks a span holds is read from a bitmap of chunk starts (a bit
 //! per [`STEP`]) and from the chunks themselves: the `u16` at [`CLASS_AT`]
@@ -337,6 +341,11 @@ struct Pages {
     /// others waiting.
     #[cfg(all(target_os = "linux", not(miri)))]
     join_next: usize,
+    /// One of the [`joined`](Self::joined) was split since [`maintain`] last
+    /// looked.
+    parted: bool,
+    /// The background thread, which [`Pages::ask_to_trim`] wakes.
+    keeper: Option<std::thread::Thread>,
     /// An empty buffer that [`Pages::consolidate`] swaps for a class's
     /// list, so that it keeps its capacity.
     scratch: Vec<usize>,
@@ -457,10 +466,13 @@ fn over_limit() -> Option<usize> {
 
 #[cold]
 fn relieve_now(over: usize) {
+    let mut pages = PAGES.lock();
     #[cfg(all(target_os = "linux", not(miri)))]
-    PAGES.lock().shed(over, false);
+    pages.shed(over, false);
     #[cfg(not(all(target_os = "linux", not(miri))))]
-    let _ = over;
+    let _ = (over, &mut pages);
+    // The pool may have little to give, and the lists a lot.
+    pages.ask_to_trim();
 }
 
 /// Spans evacuating now; the fast paths look for evacuating spans only
@@ -513,8 +525,10 @@ impl Pages {
             draining: Vec::new(),
             shed: BTreeMap::new(),
             joined: BTreeSet::new(),
+            parted: false,
             #[cfg(all(target_os = "linux", not(miri)))]
             join_next: 0,
+            keeper: None,
             scratch: Vec::new(),
         }
     }
@@ -833,6 +847,7 @@ impl Pages {
         }
         let at = self.cold.pop_first().expect("a fresh region has units");
         UNFIT.fetch_max(pool(), Relaxed);
+        self.ask_to_trim();
         MAPPED.fetch_add(unit(), Relaxed);
         self.insert(at, unit());
         // One more unit resident: if that is over the limit, the pages of
@@ -843,6 +858,20 @@ impl Pages {
             self.by_len.remove(unit(), at);
             self.shed(over, false);
             self.by_len.insert(unit(), at);
+        }
+    }
+
+    /// More memory is being taken: if plenty lies idle in the classes' lists
+    /// meanwhile, because what is freed is of other sizes than what is
+    /// stored, have the background thread turn that back into pool now
+    /// ([`trim`]) rather than at its next [`maintain`]. A quarter of a second
+    /// is long: at full speed a small cache is written anew in less.
+    fn ask_to_trim(&self) {
+        if FREE.load(Relaxed) > idle_allowed(MAPPED.load(Relaxed))
+            && !TRIM_DUE.swap(true, Relaxed)
+            && let Some(keeper) = &self.keeper
+        {
+            keeper.unpark();
         }
     }
 
@@ -908,6 +937,7 @@ impl Pages {
     #[inline]
     fn part(&mut self, p: usize) {
         if !self.joined.is_empty() && self.unjoin(p) {
+            self.parted = true;
             #[cfg(all(target_os = "linux", not(miri)))]
             // SAFETY: a whole page of the slab's reservation, which nobody
             // uses (the caller's contract): it may lose what it holds. A
@@ -1768,31 +1798,60 @@ const EVAC_TICKS: u64 = 16;
 /// free pages are given back without waiting for that: long enough for an
 /// emptying to have been given up (twice [`EVAC_TICKS`]) and tried again.
 const STUCK_TICKS: u64 = 4 * EVAC_TICKS;
-/// Bytes of live chunks one [`maintain`] sets moving, at most.
+/// Ticks without a [`join`]ed huge page being split before more are made.
+#[cfg(all(target_os = "linux", not(miri)))]
+const JOIN_AFTER: u64 = EVAC_TICKS;
+/// Bytes of live chunks set moving between one [`maintain`] or [`trim`] and
+/// the next, at most.
 const MOVE_PER_TICK: usize = 16 << 20;
+/// The share of what is resident that may be live in evacuating spans at a
+/// time (1/64, and a unit at least). An entry that moves takes up two chunks
+/// until its old one is freed, and the free chunks of an evacuating span are
+/// nobody's: with a few spans at a time the entries move into the holes of
+/// the others, and what those spans held is there for the next few. All at
+/// once, they left no holes to move into, and the copies took new memory.
+const MOVING_SHARE: usize = 64;
 /// Free chunks in the classes' lists are left alone up to this share of
 /// what is resident (1/64 under pressure, 1/8 otherwise), and evacuation
 /// brings them down to half of it.
 const FREE_SHARE: usize = 64;
 const FREE_SHARE_IDLE: usize = 8;
 /// A span is evacuated for its free chunks only if they come to at least
-/// this share of the bytes that have to move (1/8).
-const MIN_GAIN: usize = 8;
-/// The spans evacuating, each with the [`maintain`] tick it started at.
-/// Held by [`maintain`] and by [`with_evacuating`] for all of their work,
-/// so that no span is given back while its chunks are being looked at.
+/// this share of the bytes that have to move (1/16).
+const MIN_GAIN: usize = 16;
+/// A span being evacuated.
+struct Evacuation {
+    span: usize,
+    /// The [`maintain`] tick it started at.
+    since: u64,
+    /// The bytes that had to move.
+    live: usize,
+}
+
+/// The spans evacuating. Held by [`maintain`] and by [`with_evacuating`] for
+/// all of their work, so that no span is given back while its chunks are
+/// being looked at.
 struct Evacuations {
-    spans: Vec<(usize, u64)>,
+    spans: Vec<Evacuation>,
     tick: u64,
+    /// Bytes that may still be set moving before the next [`maintain`].
+    left: usize,
+    /// The classes' lists are being brought down to what is left alone.
+    trimming: bool,
     /// The tick since which the pool has held more than units are emptied
     /// for, or 0.
     pool_over_since: u64,
+    /// The tick a [`join`]ed huge page was last split at.
+    parted: u64,
 }
 
 static EVACUATIONS: Mutex<Evacuations> = Mutex::new(Evacuations {
     spans: Vec::new(),
     tick: 0,
+    left: 0,
+    trimming: false,
     pool_over_since: 0,
+    parted: 0,
 });
 
 /// The spans of the unit at `at`.
@@ -1894,26 +1953,31 @@ fn keep(s: usize) {
 }
 
 /// Give back to the pool the evacuating spans whose chunks are all free
-/// by now, without waiting for the next [`maintain`].
-pub(crate) fn settle() {
+/// by now, without waiting for the next [`maintain`], and start on the next.
+/// Returns whether there is a next.
+pub(crate) fn settle() -> bool {
     if EVACUATING.load(Relaxed) == 0 {
-        return;
+        return false;
     }
     let Some(mut ev) = EVACUATIONS.try_lock() else {
-        return;
+        return false;
     };
     let done: Vec<usize> = ev
         .spans
         .iter()
-        .map(|&(s, _)| s)
+        .map(|e| e.span)
         .filter(|&s| emptied(s))
         .collect();
-    if !done.is_empty() {
-        ev.spans.retain(|(s, _)| !done.contains(s));
-        release(&done);
-        // A unit that was being emptied may be free now.
-        PAGES.lock().cool();
+    if done.is_empty() {
+        return false;
     }
+    ev.spans.retain(|e| !done.contains(&e.span));
+    release(&done);
+    // A unit that was being emptied may be free now.
+    PAGES.lock().cool();
+    let before = ev.spans.len();
+    pick(&mut ev);
+    ev.spans.len() > before
 }
 
 /// Hand `f` the chunks of the evacuating spans that an entry may live in,
@@ -1925,8 +1989,8 @@ pub(crate) fn with_evacuating<R>(f: impl FnOnce(&[usize]) -> R) -> R {
     }
     let ev = EVACUATIONS.lock();
     let mut chunks = Vec::new();
-    for &(s, _) in &ev.spans {
-        each_chunk_in(s, |p| {
+    for e in &ev.spans {
+        each_chunk_in(e.span, |p| {
             if in_use(p) {
                 chunks.push(p);
             }
@@ -1937,82 +2001,40 @@ pub(crate) fn with_evacuating<R>(f: impl FnOnce(&[usize]) -> R) -> R {
 
 /// Every quarter of a second or so. Give back to the pool the spans whose
 /// chunks are all free, and the units wholly free to the kernel; and
-/// start evacuating the spans with the most free chunks for what has to
-/// move, while the classes' lists hold more than 1/[`FREE_SHARE`] of what
-/// is resident under `pressure` (the cache is full, so what the slab holds
-/// idle is taken from its entries) and 1/[`FREE_SHARE_IDLE`] otherwise;
-/// and the emptiest units, while the pool holds more than a unit
-/// and 1/128 of what is resident.
+/// start evacuating others ([`pick`]). `pressure`: the cache is full, so what
+/// the slab holds idle is taken from its entries.
 pub fn maintain(pressure: bool) {
     let Some(mut ev) = EVACUATIONS.try_lock() else {
         return;
     };
     ev.tick += 1;
+    PRESSURE.store(pressure, Relaxed);
+    ev.left = MOVE_PER_TICK;
     let tick = ev.tick;
     // Finished, and stuck, evacuations.
     let mut done = Vec::new();
-    ev.spans.retain(|&(s, since)| {
-        if emptied(s) {
-            done.push(s);
+    ev.spans.retain(|e| {
+        if emptied(e.span) {
+            done.push(e.span);
             false
-        } else if tick - since > EVAC_TICKS {
-            keep(s);
+        } else if tick - e.since > EVAC_TICKS {
+            keep(e.span);
             false
         } else {
             true
         }
     });
     release(&done);
+    // Spans whose chunks are all free are given back at once, unless a chunk
+    // of one was taken meanwhile: then that one moves.
     let spans = PAGES.lock().next >> SPAN_SHIFT;
-    // The spans whose chunks are all free, and (free, live, span) of the
-    // others with free chunks.
-    let (mut idle, mut sparse) = (Vec::new(), Vec::new());
-    for s in 0..spans {
-        let m = span(s);
-        let (carved, free) = (m.carved.load(Relaxed), m.free.load(Relaxed));
-        if free == 0 || m.evac.load(Relaxed) {
-            continue;
-        }
-        if free == carved {
-            idle.push(s);
-        } else {
-            sparse.push((free as usize, (carved - free) as usize, s));
-        }
-    }
-    let mut starting = idle.clone();
-    let mut moving = 0;
-    let resident = MAPPED.load(Relaxed);
-    let allowed = resident
-        / if pressure {
-            FREE_SHARE
-        } else {
-            FREE_SHARE_IDLE
-        };
-    let listed = FREE.load(Relaxed);
-    if listed > allowed {
-        // Most gained per byte moved first.
-        sparse.sort_unstable_by(|a, b| (b.0 * a.1).cmp(&(a.0 * b.1)));
-        let mut excess = listed - allowed / 2;
-        for &(free, live, s) in &sparse {
-            if excess == 0 || free * MIN_GAIN < live || moving + live > MOVE_PER_TICK {
-                break;
-            }
-            starting.push(s);
-            moving += live;
-            excess = excess.saturating_sub(free);
-        }
-    }
-    evacuate(&starting);
-    // A span that was all free is given back at once, unless a chunk of it
-    // was taken meanwhile: then that one moves.
+    let idle: Vec<usize> = (0..spans)
+        .filter(|&s| span(s).free.load(Relaxed) != 0 && !in_flight(s) && emptied(s))
+        .collect();
+    evacuate(&idle);
     let (idle, taken): (Vec<usize>, Vec<usize>) = idle.into_iter().partition(|&s| emptied(s));
     release(&idle);
-    ev.spans.extend(
-        taken
-            .iter()
-            .chain(&starting[idle.len() + taken.len()..])
-            .map(|&s| (s, tick)),
-    );
+    ev.start(taken);
     let mut pages = PAGES.lock();
     // What the large classes hold free in plenty goes back to the pool, so
     // that units nothing lives in show as free.
@@ -2035,29 +2057,131 @@ pub fn maintain(pressure: bool) {
         #[cfg(all(target_os = "linux", not(miri)))]
         pages.shed(pool() - allowed, true);
     }
-    let drained = pages.drain(tick, MOVE_PER_TICK.saturating_sub(moving));
+    pages.give_up_drains(tick);
+    if std::mem::take(&mut pages.parted) {
+        ev.parted = tick;
+    }
     drop(pages);
-    let drained: Vec<usize> = drained
-        .into_iter()
-        .filter(|&s| span(s).carved.load(Relaxed) != 0 && !span(s).evac.load(Relaxed))
-        .collect();
-    evacuate(&drained);
-    ev.spans.extend(drained.into_iter().map(|s| (s, tick)));
-    // Not while units are on their way back to the kernel, which would split
-    // the page again.
+    pick(&mut ev);
+    // Not while units are on their way back to the kernel, or were until just
+    // now, which would split the page again: with lengths that drift, every
+    // page made was split within a second, for a tenth of the CPU's time.
     #[cfg(all(target_os = "linux", not(miri)))]
-    if settled && ev.spans.is_empty() {
+    if settled && ev.spans.is_empty() && tick - ev.parted >= JOIN_AFTER {
         join(&mut ev);
     }
 }
 
+/// Whether span `s` is being evacuated.
+fn in_flight(s: usize) -> bool {
+    span(s).evac.load(Relaxed)
+}
+
+impl Evacuations {
+    /// Count `spans`, just put under [`evacuate`], as evacuating.
+    fn start(&mut self, spans: Vec<usize>) {
+        for s in spans {
+            let m = span(s);
+            let live = m.carved.load(Relaxed).saturating_sub(m.free.load(Relaxed)) as usize;
+            // A span nothing lives in is work too: whoever goes on until
+            // there is none left would never be done while others make more.
+            self.left = self.left.saturating_sub(live.max(SPAN / 16));
+            self.spans.push(Evacuation {
+                span: s,
+                since: self.tick,
+                live,
+            });
+        }
+    }
+}
+
+/// Set by [`maintain`]: the cache is full.
+static PRESSURE: AtomicBool = AtomicBool::new(false);
+
+/// How much may lie free in the classes' lists, with `resident` bytes in the
+/// arena: less once the cache is full, or the arena as large as it may be.
+fn idle_allowed(resident: usize) -> usize {
+    let full = PRESSURE.load(Relaxed) || resident >= LIMIT.load(Relaxed) / 8 * 7;
+    resident / if full { FREE_SHARE } else { FREE_SHARE_IDLE }
+}
+
+/// The background thread has been asked to [`trim`].
+static TRIM_DUE: AtomicBool = AtomicBool::new(false);
+
+/// Have the calling thread woken (as by `unpark`) when a [`trim`] is due.
+pub(crate) fn keep_awake() {
+    PAGES.lock().keeper = Some(std::thread::current());
+}
+
+/// Whether [`trim`] should be called without waiting for [`maintain`].
+#[inline]
+pub(crate) fn trim_due() -> bool {
+    TRIM_DUE.load(Relaxed)
+}
+
+/// Bring the classes' lists down now: start on what [`maintain`] would.
+pub(crate) fn trim() {
+    TRIM_DUE.store(false, Relaxed);
+    let Some(mut ev) = EVACUATIONS.try_lock() else {
+        return;
+    };
+    ev.left = MOVE_PER_TICK;
+    pick(&mut ev);
+}
+
+/// Start evacuating, a few at a time ([`MOVING_SHARE`]), the spans with the
+/// most free chunks for what has to move, while the classes' lists hold more
+/// than 1/[`FREE_SHARE`] of what is resident under pressure and
+/// 1/[`FREE_SHARE_IDLE`] otherwise; and the emptiest units, while the pool
+/// holds more than a unit and 1/128 of what is resident.
+fn pick(ev: &mut Evacuations) {
+    let resident = MAPPED.load(Relaxed);
+    let moving: usize = ev.spans.iter().map(|e| e.live).sum();
+    let mut room = (resident / MOVING_SHARE)
+        .max(unit())
+        .saturating_sub(moving)
+        .min(ev.left);
+    let (allowed, listed) = (idle_allowed(resident), FREE.load(Relaxed));
+    ev.trimming = listed > if ev.trimming { allowed / 2 } else { allowed };
+    if ev.trimming && room > 0 {
+        let spans = PAGES.lock().next >> SPAN_SHIFT;
+        // (free, live, span) of those with free chunks.
+        let mut sparse: Vec<(usize, usize, usize)> = (0..spans)
+            .filter(|&s| !in_flight(s))
+            .map(|s| {
+                let m = span(s);
+                let (carved, free) = (m.carved.load(Relaxed), m.free.load(Relaxed));
+                (free as usize, carved.saturating_sub(free) as usize, s)
+            })
+            .filter(|&(free, live, _)| free != 0 && free * MIN_GAIN >= live)
+            .collect();
+        // Most gained per byte moved first.
+        sparse.sort_unstable_by(|a, b| (b.0 * a.1).cmp(&(a.0 * b.1)));
+        let mut excess = listed - allowed / 2;
+        let mut starting = Vec::new();
+        for (free, live, s) in sparse {
+            if excess == 0 || live > room || starting.len() * (SPAN / 16) > ev.left {
+                break;
+            }
+            starting.push(s);
+            room -= live;
+            excess = excess.saturating_sub(free);
+        }
+        evacuate(&starting);
+        ev.start(starting);
+    }
+    let drained = PAGES.lock().drain(ev.tick, room);
+    let drained: Vec<usize> = drained
+        .into_iter()
+        .filter(|&s| span(s).carved.load(Relaxed) != 0 && !in_flight(s))
+        .collect();
+    evacuate(&drained);
+    ev.start(drained);
+}
+
 impl Pages {
-    /// Pick units to empty when the pool holds more than a unit
-    /// and 1/128 of what is resident: the least used first, while their
-    /// chunks come to at most `budget` bytes. Nothing more is carved in
-    /// them; returns their spans, for the caller to evacuate. Drains that
-    /// have not finished in a while are given up.
-    fn drain(&mut self, tick: u64, budget: usize) -> Vec<usize> {
+    /// Give up the drains that have not finished in a while.
+    fn give_up_drains(&mut self, tick: u64) {
         let mut given_up = Vec::new();
         self.draining.retain(|&(h, since)| {
             let on = tick - since <= 2 * EVAC_TICKS;
@@ -2070,6 +2194,13 @@ impl Pages {
         for h in given_up {
             self.relist(h, h + unit());
         }
+    }
+
+    /// Pick units to empty when the pool holds more than a unit
+    /// and 1/128 of what is resident: the least used first, while their
+    /// chunks come to at most `budget` bytes. Nothing more is carved in
+    /// them; returns their spans, for the caller to evacuate.
+    fn drain(&mut self, tick: u64, budget: usize) -> Vec<usize> {
         let resident = MAPPED.load(Relaxed);
         let allowed = unit() + resident / 128;
         let pool = pool();

@@ -1357,18 +1357,21 @@ impl Cache {
     ///
     /// First the slab gets to shrink what it holds idle (`slab::maintain`):
     /// it evacuates the spans with the most free chunks, harder while the
-    /// cache is full.
+    /// cache is full, and the entries in them move ([`relocate`](Self::relocate)).
     ///
     /// The slab is shared by the process, so this assumes one cache uses
     /// it; with more, each counts the others' entries as overhead (the
     /// budgets never shrink below half).
     pub fn rebalance(&self) {
         let n = self.shards.len();
-        let (used, live) = self.usage();
         let was = self.budget.load(Relaxed);
         // Full, or nearly: what the slab holds idle is the entries' loss.
-        let full = used + was / 16 >= was;
+        let full = self.usage().0 + was / 16 >= was;
         slab::maintain(full);
+        // What that set moving is done with before it is counted: memory on
+        // its way back is no reason to give up entries.
+        self.relocate();
+        let (used, live) = self.usage();
         // A little of what large entries leave stays resident for the next.
         large::set_warm_limit(large::in_use() / WARM_SHARE);
         let ours = slab::usage().mapped + large::in_use() + large::warm();
@@ -1446,7 +1449,44 @@ impl Cache {
     /// Move the entries still in evacuating slab spans out of them, so the
     /// spans can go back to the pool (`slab::maintain` picks them).
     /// Returns how many moved.
+    ///
+    /// The slab has a few spans emptied at a time, so this frees what has
+    /// moved, gives those spans back ([`settle`](Self::settle)) and goes on
+    /// with the next. A thread that is pinned meanwhile puts an end to that:
+    /// what it may be reading is freed by a later call.
     pub fn relocate(&self) -> usize {
+        let mut moved = 0;
+        loop {
+            let n = self.move_out();
+            moved += n;
+            if n > 0 {
+                // Retired in one epoch, freed two later.
+                for _ in 0..2 {
+                    epoch::pin().flush();
+                }
+                slab::flush_thread_cache();
+            }
+            if !slab::settle() {
+                return moved;
+            }
+        }
+    }
+
+    /// If the slab is taking more memory while much of what it has lies idle,
+    /// do something about it now ([`relocate`](Self::relocate)) rather than
+    /// at the next [`rebalance`](Self::rebalance). The background thread is
+    /// woken for it. Returns whether it was due.
+    pub fn tidy(&self) -> bool {
+        let due = slab::trim_due();
+        if due {
+            slab::trim();
+            self.relocate();
+        }
+        due
+    }
+
+    /// Move the entries out of the spans evacuating now.
+    fn move_out(&self) -> usize {
         slab::with_evacuating(|chunks| {
             let mut moved = 0;
             // A pin does not outlast a few hundred chunks: what moving
@@ -1454,7 +1494,17 @@ impl Cache {
             for chunks in chunks.chunks(256) {
                 let guard = epoch::pin();
                 let mut retired = Retired::default();
-                for &p in chunks {
+                for (i, &p) in chunks.iter().enumerate() {
+                    // Nothing of a chunk is in the CPU's cache: ask for the
+                    // header, and once it is there for what leads to it.
+                    if let Some(&next) = chunks.get(i + 8) {
+                        table::prefetch_addr(next as *const u8);
+                    }
+                    if let Some(&next) = chunks.get(i + 4) {
+                        // SAFETY: `next` starts a chunk of an evacuating span.
+                        let hash = unsafe { shard::Entry::hash_at(next) };
+                        self.shard_of(hash).prefetch(hash, &guard);
+                    }
                     // SAFETY: `p` starts a chunk of an evacuating span.
                     let hash = unsafe { shard::Entry::hash_at(p) };
                     let r = self.shard_of(hash).relocate(hash, p, &guard);
@@ -1649,8 +1699,9 @@ impl Crawler {
 ///
 /// The same thread fits the cache's memory into its capacity every
 /// quarter of a second ([`Cache::rebalance`]), moves entries out of the
-/// slab spans that are being emptied ([`Cache::relocate`]), and finishes
-/// index resizes that writes have stopped moving ([`Cache::migrate`]).
+/// slab spans that are being emptied ([`Cache::relocate`]), at once when the
+/// slab wakes it for that ([`Cache::tidy`]), and finishes index resizes that
+/// writes have stopped moving ([`Cache::migrate`]).
 pub fn spawn_crawler(cache: &Arc<Cache>) -> std::thread::JoinHandle<()> {
     let weak = Arc::downgrade(cache);
     let mut crawler = cache.crawler();
@@ -1658,6 +1709,7 @@ pub fn spawn_crawler(cache: &Arc<Cache>) -> std::thread::JoinHandle<()> {
         .name("oxicache-crawler".into())
         .spawn(move || {
             let mut tick = std::time::Instant::now();
+            slab::keep_awake();
             loop {
                 let busy = match weak.upgrade() {
                     Some(cache) => {
@@ -1682,7 +1734,15 @@ pub fn spawn_crawler(cache: &Arc<Cache>) -> std::thread::JoinHandle<()> {
                     }
                     None => return,
                 };
-                std::thread::sleep(if busy { CRAWL_PAUSE } else { CRAWL_IDLE });
+                // Woken early only to tidy up; the rest keeps its own pace.
+                let until = std::time::Instant::now() + if busy { CRAWL_PAUSE } else { CRAWL_IDLE };
+                while let Some(left) = until.checked_duration_since(std::time::Instant::now()) {
+                    std::thread::park_timeout(left);
+                    if slab::trim_due() {
+                        let Some(cache) = weak.upgrade() else { return };
+                        cache.tidy();
+                    }
+                }
             }
         })
         .expect("spawn the crawler thread")
@@ -1899,7 +1959,7 @@ mod tests {
     /// Delete nine entries in ten, then let the slab act while a reader
     /// checks the tenths that stay: they are moved out of the spans the
     /// slab evacuates, intact and readable all the while. Returns how many
-    /// moved.
+    /// are somewhere else than they were, whichever call moved them.
     fn thin_out_and_compact(len: usize, entries: u32) -> usize {
         let value = move |i: u32| -> Vec<u8> { (0..len as u32).map(|j| (i ^ j) as u8).collect() };
         let c = Arc::new(Cache::for_tests(256 << 20, 4));
@@ -1911,6 +1971,17 @@ mod tests {
                 assert!(c.del(&i.to_be_bytes()));
             }
         }
+        let places = || -> Vec<usize> {
+            (0..entries)
+                .step_by(10)
+                .map(|i| c.get(&i.to_be_bytes()).unwrap().value().as_ptr() as usize)
+                .collect()
+        };
+        let before = places();
+        let moved = || {
+            let now = places();
+            before.iter().zip(&now).filter(|(a, b)| a != b).count()
+        };
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let reader = {
             let (c, stop) = (c.clone(), stop.clone());
@@ -1925,14 +1996,13 @@ mod tests {
         };
         // Deleted entries are freed once the reader lets the epoch move on;
         // keep at it until the slab has acted.
-        let mut moved = 0;
         for _ in 0..500 {
             c.rebalance();
-            moved += c.relocate();
+            c.relocate();
             epoch::pin().flush();
             slab::flush_thread_cache();
             c.settle();
-            if moved > 0 && slab::usage().evacuating == 0 {
+            if slab::usage().evacuating == 0 && moved() > 0 {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -1946,7 +2016,7 @@ mod tests {
         let (used, live) = c.usage();
         assert_eq!(used, c.used_bytes());
         assert!(live < used);
-        moved
+        moved()
     }
 
     /// A large value that is announced and never sent holds addresses, not

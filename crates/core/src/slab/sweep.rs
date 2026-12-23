@@ -156,7 +156,11 @@ impl Drop for Sweep {
         let all = 0..PAGES.lock().next >> SPAN_SHIFT;
         self.ev.spans = all
             .filter(|&s| span(s).evac.load(Relaxed))
-            .map(|s| (s, tick))
+            .map(|s| Evacuation {
+                span: s,
+                since: tick,
+                live: 0,
+            })
             .collect();
     }
 }
