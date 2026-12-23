@@ -285,13 +285,31 @@ fn the_policy_comes_back() {
     assert!(kept(3 * quarter..N) > quarter * 9 / 10);
 }
 
+/// 200 bytes that LZ4 makes nothing of.
+fn noise(i: usize) -> Vec<u8> {
+    let mut x = i as u64 * 2 + 1;
+    let words = std::iter::repeat_with(|| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x.wrapping_mul(0x2545_f491_4f6c_dd1d).to_le_bytes()
+    });
+    words.take(25).flatten().collect()
+}
+
 #[test]
 fn a_damaged_file_loads_what_it_can() {
+    damaged(false, |_| vec![7; 200]);
+    damaged(true, noise);
+}
+
+/// A cache of these values, whose chunks are written `raw` or compressed.
+fn damaged(raw: bool, value: impl Fn(usize) -> Vec<u8>) {
     let _alone = TESTS.lock();
     let d = Dir::new("damaged");
     let c = Cache::for_tests(64 << 20, 2);
     for i in 0..20_000 {
-        c.set(&key(i), &[7; 200]).unwrap();
+        c.set(&key(i), &value(i)).unwrap();
     }
     c.save(&hold(&d)).unwrap();
     let whole = std::fs::read(d.file()).unwrap();
@@ -301,7 +319,7 @@ fn a_damaged_file_loads_what_it_can() {
         c.load(hold(&d).take().unwrap().unwrap()).unwrap_err();
         assert_eq!(!c.is_empty(), some, "{len}");
         for i in 0..20_000 {
-            assert!(c.get(&key(i)).is_none_or(|e| e.value() == [7; 200]));
+            assert!(c.get(&key(i)).is_none_or(|e| e.value() == value(i)));
         }
     }
     // Whatever is damaged, no wrong value is loaded, nor any of the chunk
@@ -311,11 +329,15 @@ fn a_damaged_file_loads_what_it_can() {
         let mut c = Cache::for_tests(64 << 20, 2);
         let r = c.load(hold(&d).take().unwrap().unwrap());
         for i in 0..20_000 {
-            assert!(c.get(&key(i)).is_none_or(|e| e.value() == [7; 200]));
+            assert!(c.get(&key(i)).is_none_or(|e| e.value() == value(i)));
         }
         (r, c.len())
     };
-    let len = |at: usize| u64::from_le_bytes(whole[at + CRC..][..8].try_into().unwrap()) as usize;
+    let len = |at: usize| {
+        let len = u64::from_le_bytes(whole[at + CRC..][..8].try_into().unwrap());
+        assert_eq!(len & PACKED == 0, raw);
+        (len & !PACKED) as usize
+    };
     let first = FILE_HEADER..FILE_HEADER + HEAD + len(FILE_HEADER);
     let records = first.start + HEAD;
     for at in [
@@ -355,6 +377,13 @@ fn a_damaged_file_loads_what_it_can() {
     let (r, len) = load(&twice);
     assert!(r.unwrap().damaged >= 1);
     assert!(len > 0);
+
+    // A file of the version before, which compressed nothing.
+    let mut old = whole;
+    old[..8].copy_from_slice(b"oxicach1");
+    let crc = crc32fast::hash(&old[..FILE_HEADER - CRC]);
+    old[FILE_HEADER - CRC..FILE_HEADER].copy_from_slice(&crc.to_le_bytes());
+    assert_eq!(load(&old).1, 20_000);
 }
 
 /// An entry with a chunk to itself is checked before it is stored too.

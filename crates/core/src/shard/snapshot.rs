@@ -21,6 +21,11 @@
 //! (see [`Record`]), the key and the value. One longer than [`CHUNK`] has a
 //! chunk to itself. All in little endian. A chunk that does not match its
 //! CRC is left out whole, before any of it is in the cache.
+//!
+//! A chunk of several records is LZ4-compressed if that makes it
+//! [enough](WORTH) smaller; its length then has [`PACKED`] set. Records of
+//! small values have a lot in common that no client could compress away one
+//! value at a time.
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, ErrorKind};
@@ -30,12 +35,16 @@ use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crc32fast::Hasher as Crc;
+use lz4_flex::block;
 
 use super::*;
 use crate::slab::sweep::Sweep;
 use crate::{Cache, TTL_BITS, clock, epoch, heap};
 
-const MAGIC: u64 = u64::from_le_bytes(*b"oxicach1");
+const MAGIC: u64 = u64::from_le_bytes(*b"oxicach2");
+/// What can be loaded: files from before chunks were compressed have none
+/// that is, and are otherwise the same.
+const MAGICS: [u64; 2] = [MAGIC, u64::from_le_bytes(*b"oxicach1")];
 /// Most bytes of records a chunk of several has, and what one read or
 /// write of a longer record moves.
 const CHUNK: usize = 1 << 20;
@@ -45,6 +54,14 @@ const HEAD: usize = CRC + 8;
 const CRC: usize = 4;
 /// Bytes of a record before its key.
 const RECORD: usize = 16;
+/// In a chunk's length: its records are compressed, and what they come to
+/// is not said, but is at most [`CHUNK`].
+const PACKED: u64 = 1 << 63;
+/// A chunk is written compressed if that saves one byte in this many.
+const WORTH: usize = 8;
+/// Chunks a thread writes as they are after one that was not worth
+/// compressing, before it tries again: the next are most likely alike.
+const RETRY: usize = 7;
 /// Threads that save or load, at most: each may have a slab unit and a
 /// chunk in memory twice.
 const MAX_THREADS: usize = 8;
@@ -118,7 +135,7 @@ impl FileHeader {
         file.read_exact_at(&mut b, 0)?;
         let word = |i: usize| u64::from_le_bytes(b[i * 8..][..8].try_into().unwrap());
         let (words, crc) = b.split_at(FILE_HEADER - CRC);
-        if word(0) != MAGIC || crc32fast::hash(words).to_le_bytes() != crc {
+        if !MAGICS.contains(&word(0)) || crc32fast::hash(words).to_le_bytes() != crc {
             return Err(malformed());
         }
         Ok(Self {
@@ -297,7 +314,7 @@ impl Snapshot {
         let mut magic = [0; 8];
         match file.read_exact_at(&mut magic, 0) {
             Err(e) if e.kind() != ErrorKind::UnexpectedEof => return Err(e),
-            _ if magic != MAGIC.to_le_bytes() => {
+            _ if !MAGICS.contains(&u64::from_le_bytes(magic)) => {
                 return Err(io::Error::new(ErrorKind::InvalidData, "not a snapshot"));
             }
             _ => {}
@@ -388,6 +405,10 @@ struct Out<'a> {
     to: &'a Target<'a>,
     /// The chunk being filled, its first [`HEAD`] bytes still to be set.
     buf: Vec<u8>,
+    /// Where a chunk is compressed to, its first [`HEAD`] bytes as `buf`'s.
+    packed: Vec<u8>,
+    /// Chunks yet to be written without trying (see [`RETRY`]).
+    skip: usize,
     entries: u64,
     cost: u64,
 }
@@ -397,6 +418,8 @@ impl<'a> Out<'a> {
         Self {
             to,
             buf: vec![0; HEAD],
+            packed: Vec::new(),
+            skip: 0,
             entries: 0,
             cost: 0,
         }
@@ -465,14 +488,37 @@ impl<'a> Out<'a> {
 
     fn flush(&mut self) {
         let len = self.buf.len() - HEAD;
-        if len > 0 {
-            self.buf[CRC..HEAD].copy_from_slice(&(len as u64).to_le_bytes());
-            let crc = crc32fast::hash(&self.buf[CRC..]);
-            self.buf[..CRC].copy_from_slice(&crc.to_le_bytes());
-            let at = self.to.place(self.buf.len());
-            self.to.write(&self.buf, at);
-            self.buf.truncate(HEAD);
+        if len == 0 {
+            return;
         }
+        let (chunk, len) = match self.pack() {
+            Some(n) => (&mut self.packed[..HEAD + n], n as u64 | PACKED),
+            None => (&mut self.buf[..], len as u64),
+        };
+        chunk[CRC..HEAD].copy_from_slice(&len.to_le_bytes());
+        let crc = crc32fast::hash(&chunk[CRC..]);
+        chunk[..CRC].copy_from_slice(&crc.to_le_bytes());
+        let at = self.to.place(chunk.len());
+        self.to.write(chunk, at);
+        self.buf.truncate(HEAD);
+    }
+
+    /// Compress the records in `buf` into `packed`: how many bytes they take
+    /// there, unless that is not worth it.
+    fn pack(&mut self) -> Option<usize> {
+        if self.skip > 0 {
+            self.skip -= 1;
+            return None;
+        }
+        let from = &self.buf[HEAD..];
+        self.packed
+            .resize(HEAD + block::get_maximum_output_size(CHUNK), 0);
+        let n = block::compress_into(from, &mut self.packed[HEAD..]).ok();
+        let n = n.filter(|n| *n <= from.len() - from.len() / WORTH);
+        if n.is_none() {
+            self.skip = RETRY;
+        }
+        n
     }
 
     /// Write what is left; the entries written and their cost.
@@ -486,8 +532,9 @@ impl<'a> Out<'a> {
 struct Chunk {
     /// Where its records start.
     from: u64,
-    /// Their length.
+    /// Their length in the file.
     len: usize,
+    packed: bool,
     /// What `sum`, now of the length alone, has to come to.
     crc: [u8; CRC],
     sum: Crc,
@@ -532,9 +579,11 @@ impl Source<'_> {
         let mut sum = Crc::new();
         sum.update(len);
         let len = u64::from_le_bytes(len.try_into().unwrap());
+        let (len, packed) = (len & !PACKED, len & PACKED != 0);
         let from = *at + HEAD as u64;
         // Without its length there is no telling where the next one is.
-        if len < RECORD as u64 || len > self.end.saturating_sub(from) {
+        let least = if packed { 1 } else { RECORD as u64 };
+        if len < least || len > self.end.saturating_sub(from) {
             return Err(malformed());
         }
         *at = from + len;
@@ -542,6 +591,7 @@ impl Source<'_> {
         Ok(Some(Chunk {
             from,
             len,
+            packed,
             crc,
             sum,
         }))
@@ -553,11 +603,16 @@ impl Source<'_> {
         &self,
         cache: &Cache,
         mut chunk: Chunk,
-        buf: &mut Vec<u8>,
+        [buf, unpacked]: &mut [Vec<u8>; 2],
         built: &mut [Vec<Entry>],
     ) -> io::Result<()> {
-        let Chunk { from, len, .. } = chunk;
+        let Chunk {
+            from, len, packed, ..
+        } = chunk;
         if len > CHUNK {
+            if packed {
+                return Err(malformed());
+            }
             return self.load_long(cache, chunk);
         }
         buf.resize(len, 0);
@@ -566,6 +621,11 @@ impl Source<'_> {
         chunk.sum.update(buf);
         chunk.check()?;
         let mut rest = &buf[..];
+        if packed {
+            unpacked.resize(CHUNK, 0);
+            let n = block::decompress_into(rest, unpacked).map_err(|_| malformed())?;
+            rest = &unpacked[..n];
+        }
         let mut entries = 0;
         while let Some((head, data)) = rest.split_first_chunk() {
             let r = Record::decode(head);
@@ -790,7 +850,7 @@ impl Cache {
         };
         let (n, cache) = (threads(self.capacity), &*self);
         let read = on_threads(n, || {
-            let mut buf = Vec::new();
+            let mut buf = [const { Vec::new() }; 2];
             let mut built: Vec<Vec<Entry>> = cache.shards.iter().map(|_| Vec::new()).collect();
             while let Some(chunk) = source.next()? {
                 match source.load(cache, chunk, &mut buf, &mut built) {

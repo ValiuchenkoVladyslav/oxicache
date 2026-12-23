@@ -76,7 +76,8 @@ With `--snapshot` the cache is saved on SIGTERM or SIGINT and loaded at the next
 
 - Give the server time to save before it is killed (`docker stop -t`, `TimeoutStopSec`,
   `terminationGracePeriodSeconds`), or it starts empty.
-- Each server needs a file of its own, in a directory that exists and has room for the cache.
+- Each server needs a file of its own, in a directory that exists and has room for the cache. The
+  file is LZ4-compressed where that helps; a server from before that cannot load it.
 - The file holds the cached data unencrypted.
 
 ## Rust client

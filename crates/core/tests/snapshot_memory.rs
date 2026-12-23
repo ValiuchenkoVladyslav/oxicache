@@ -56,17 +56,24 @@ fn memory_stays_flat() {
     std::fs::create_dir(dir).unwrap();
     let path = dir.join("snapshot");
     let n = |n| NonZeroUsize::new(n).unwrap();
+    // Values that LZ4 cannot shrink: the file takes the most it can.
+    let mut x = 1u64;
+    let noise = std::iter::repeat_with(|| {
+        x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (x >> 56) as u8
+    });
+    let noise: Vec<u8> = noise.take(21 * MIB).collect();
     for len in [100, 3_000, 150_000, 5 * MIB] {
         let c = Cache::new(n(CAPACITY), n(4));
-        let value = vec![7u8; len];
         for i in 0..CAPACITY / (len + 60) * 9 / 10 {
-            c.set(&i.to_be_bytes(), &value).unwrap();
+            let at = i * len % (16 * MIB);
+            c.set(&i.to_be_bytes(), &noise[at..at + len]).unwrap();
         }
         let snapshot = Snapshot::hold(&path).unwrap().unwrap();
         let bytes =
             |m: std::io::Result<std::fs::Metadata>| m.map_or(0, |m| m.blocks() as usize * 512);
         let before = resident();
-        let expected = CAPACITY / 2..CAPACITY + SAVING;
+        let expected = CAPACITY / 2..CAPACITY + SAVING + noise.len();
         assert!(expected.contains(&before), "{len}: {before}");
         let tmp = dir.join("snapshot.tmp");
         let taken = || {
