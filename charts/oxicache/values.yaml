@@ -46,7 +46,8 @@ http:
 # Keep the cache across restarts, in a volume for each server.
 snapshot:
   enabled: false
-  # Room for two copies of a full cache, as the new one is written beside the old.
+  # Room for a full cache and what the file system takes for itself. There is one
+  # file at most: a server removes the one it loads.
   size: 4Gi
   storageClass: ""
 

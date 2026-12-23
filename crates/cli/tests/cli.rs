@@ -650,3 +650,25 @@ async fn a_reader_that_hangs_up_is_not_an_error() {
     assert!(out.status.success(), "{:?}", out.status);
     assert_eq!(text(&out).1, "");
 }
+
+/// `oxicache-cli getdel .. 2>/full/disk`: an error line that cannot be written
+/// does not end the process before the other keys' answers are printed.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_error_that_cannot_be_written_costs_no_answer() {
+    let server = start(b"t").await;
+    let addr = server.local_addr().to_string();
+    let env = [("OXICACHE_TOKEN", "t"), ("OXICACHE_ADDR", &addr)];
+    let set = cli(&["set", "text", "x"], &env).await;
+    assert!(set.status.success(), "{}", text(&set).1);
+    let out = tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_oxicache-cli"))
+            .args(["--addr", &addr, "--token", "t", "incr", "n", "text"])
+            .stderr(std::fs::File::create("/dev/full").unwrap())
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(text(&out).0, "n: 1\n");
+    assert_eq!(out.status.code(), Some(1));
+}

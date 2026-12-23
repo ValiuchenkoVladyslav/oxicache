@@ -128,6 +128,18 @@ describe("ring", () => {
     }
   });
 
+  test("a point two names share goes to the shorter if it begins the other", () => {
+    const [short, long] = ["cache-1", "cache-110001"];
+    const shared = key(`${short}#162`);
+    expect(hash(key(`${long}#302`))).toBe(hash(shared));
+    for (const both of [
+      [short, long],
+      [long, short],
+    ]) {
+      expect(both[new Ring(both).locate(shared, () => true)]).toBe(short);
+    }
+  });
+
   test("one server owns everything", () => {
     const ring = new Ring(names(1));
     expect(ring.locate(key("anything"), () => true)).toBe(0);

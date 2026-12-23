@@ -189,13 +189,26 @@ struct BenchOpts {
 /// an error.
 fn say(text: &str) -> Result<()> {
     let mut out = std::io::stdout().lock();
-    let text = match out.is_terminal() {
-        true => for_terminal(text),
-        false => text.into(),
-    };
+    let text = shown(text, &out);
     match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
         Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(e.into()),
         _ => Ok(()),
+    }
+}
+
+/// Write an error's line to stderr. One that cannot be written is lost, where
+/// `eprintln!` would end the process, and with it the answers yet to be printed.
+fn complain(e: impl Display) {
+    let mut err = std::io::stderr().lock();
+    let line = format!("Error: {e}\n");
+    let _ = err.write_all(shown(&line, &err).as_bytes());
+}
+
+/// `text` as `out` is to be given it.
+fn shown<'a>(text: &'a str, out: &impl IsTerminal) -> Cow<'a, str> {
+    match out.is_terminal() {
+        true => for_terminal(text),
+        false => text.into(),
     }
 }
 
@@ -229,7 +242,7 @@ fn report<K: Display, T>(
         match answer {
             Ok(v) => out.push_str(&format!("{k}: {}\n", show(v))),
             Err(e) => {
-                eprintln!("Error: {k}: {e}");
+                complain(format_args!("{k}: {e}"));
                 failed += 1;
             }
         }
@@ -327,7 +340,7 @@ async fn main() -> ExitCode {
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("Error: {e}");
+            complain(e);
             ExitCode::FAILURE
         }
     }
