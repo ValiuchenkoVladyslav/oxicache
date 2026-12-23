@@ -26,7 +26,7 @@
  */
 import { hash } from "./ring.js";
 import type { Seat, Servers, Zone } from "./servers.js";
-import { isZoneUp, MOVES, unreachable } from "./servers.js";
+import { isZoneUp, MOVES, NotSentError, unreachable } from "./servers.js";
 import {
   ClosedError,
   type Compression,
@@ -118,6 +118,17 @@ function kindOf(op: number): Kind {
   }
 }
 
+/** Whether every zone is told `op` as it is. */
+function isToAll(op: number): boolean {
+  const kind = kindOf(op);
+  return kind === "write" || kind === "del";
+}
+
+/** Resolves when `p` is done, whatever came of it. */
+function settled(p: Promise<unknown>): Promise<unknown> {
+  return p.catch(() => undefined);
+}
+
 /** Whether what a request to `seat` asked for may have been done although it
  * failed. `wasUp`, whether anyone thought the server was there. */
 function isLost(e: unknown, seat: Seat, wasUp: boolean): boolean {
@@ -128,7 +139,7 @@ function isLost(e: unknown, seat: Seat, wasUp: boolean): boolean {
     !seat.member.ordered &&
     wasUp &&
     unreachable(e) &&
-    !(e instanceof IdentityError)
+    !(e instanceof IdentityError || e instanceof NotSentError)
   );
 }
 
@@ -158,6 +169,12 @@ interface Fill {
    * written over.
    */
   since: Uint8Array | "overtaken" | null;
+  /**
+   * Of a lease that is not of the home zone: the calls made since that the home
+   * zone has yet to decide. If they change nothing, the value is copied after
+   * all.
+   */
+  readonly undecided: Promise<unknown>[];
 }
 
 /** One item of a batch. */
@@ -267,9 +284,15 @@ function stageEnd(items: readonly Item[], start: number): number {
 export class ClusterTransport {
   /** Requests under way that no caller waits for. */
   private readonly behind = new Set<Promise<unknown>>();
+  /** Calls under way that may still have something to tell the other zones,
+   * whether or not anyone waits for them. */
+  private readonly calls = new Set<Promise<unknown>>();
   /**
-   * The last of those for each key and zone, over transports that do not keep
-   * requests in order: what the next one for the key waits for.
+   * The last write for each key and zone, over transports that do not keep
+   * requests in order: what the next request for the key waits for. Calls that
+   * overlap would otherwise leave each zone with the value of another. Over
+   * those that do, what is being sent again since its server is another one by
+   * now, which a later request would overtake.
    */
   private readonly last = new Map<string, Promise<unknown>>();
   /**
@@ -279,7 +302,9 @@ export class ClusterTransport {
    */
   private readonly filling = new Map<string, Fill[]>();
 
-  constructor(private readonly servers: Servers) {}
+  constructor(private readonly servers: Servers) {
+    servers.onMove = (seat, key, done) => this.hold(seat, [key], done);
+  }
 
   get compression(): Compression | undefined {
     return this.servers.compression;
@@ -317,12 +342,21 @@ export class ClusterTransport {
     return seats.filter((s) => s.member.isUp(now)).map((s) => s.name);
   }
 
-  /** Wait until every zone has answered what calls did not wait for. */
+  /** Wait until every zone has answered what the calls made so far did not
+   * wait for. What comes meanwhile is not: it may never end. */
   async flush(): Promise<void> {
-    if (this.behind.size === 0) return;
+    // Once these are done, what they had to tell is among the others.
+    await Promise.all(this.calls);
     await Promise.all(this.behind);
-    // More may have come meanwhile.
-    await this.flush();
+  }
+
+  /** Have {@link flush} wait for `call`, and for what it leaves behind. */
+  private track(call: Promise<Reply>): Promise<Reply> {
+    if (this.servers.view.zones.length < 2) return call;
+    const done = settled(call);
+    this.calls.add(done);
+    done.then(() => this.calls.delete(done));
+    return call;
   }
 
   /**
@@ -358,26 +392,31 @@ export class ClusterTransport {
     // A ping is for the cluster, not for one key: every server answers it,
     // which is also how a dropped server is found to be back early.
     if (op === Op.Ping) return this.ping();
-    if (op === Op.Batch) return this.batch(frame);
+    if (op === Op.Batch) return this.track(this.batch(frame));
     const now = performance.now();
     const own = this.servers.own(now);
     if (own === null) return Promise.reject(nobody());
     const key = keyOf(op, frame.subarray(HEADER_LEN));
-    if (op === Op.LeaseSet) return this.leaseSet(own, key, frame, lease);
+    if (op === Op.LeaseSet)
+      return this.track(this.leaseSet(own, key, frame, lease));
     // With one zone there is nobody else to ask or to tell. Not worth a step
     // more: every `await` on the way is felt.
     if (this.servers.view.zones.length === 1 && op !== Op.LeaseGet)
       return this.send(own, key, frame, now);
-    this.asked(op, key, frame);
-    switch (kindOf(op)) {
+    const kind = kindOf(op);
+    if (kind !== "home") this.asked(op, key, frame);
+    switch (kind) {
       case "read":
         return this.read(own, op, key, frame);
       case "write":
         return this.write(own, key, frame);
       case "del":
         return this.del(own, key, frame);
-      case "home":
-        return this.atHome(own, key, frame);
+      case "home": {
+        const call = this.track(this.atHome(own, key, frame));
+        this.deciding(key, call);
+        return call;
+      }
     }
   }
 
@@ -444,7 +483,7 @@ export class ClusterTransport {
     key: Uint8Array,
     frame: Uint8Array,
   ): Promise<Reply> {
-    const first = this.send(own, key, frame);
+    const first = this.sendInTurn(own, key, frame);
     const behind = new Map<string, Promise<Reply | null>>();
     for (const zone of this.others(own))
       behind.set(zone.name, this.sendBehind(zone, key, frame));
@@ -465,11 +504,11 @@ export class ClusterTransport {
     const zones = up.length > 0 ? up : [own];
     // Every one is waited for: the one that fails may not be the last to
     // delete it.
-    const settled = await Promise.allSettled(
-      zones.map((zone) => this.send(zone, key, frame)),
+    const results = await Promise.allSettled(
+      zones.map((zone) => this.sendInTurn(zone, key, frame)),
     );
     let deleted: Reply | undefined;
-    for (const result of settled) {
+    for (const result of results) {
       if (result.status === "rejected") throw result.reason;
       if (isMiss(deleted)) deleted = result.value;
     }
@@ -490,7 +529,7 @@ export class ClusterTransport {
       const others = this.others(home);
       if (others.length === 0) return;
       const del = encodeDelFrame(key);
-      for (const zone of others) this.sendBehind(zone, key, del);
+      for (const zone of others) this.sendBehind(zone, key, del, true);
     };
     try {
       const reply = await this.send(home, key, frame);
@@ -521,6 +560,7 @@ export class ClusterTransport {
     const fill: Fill = {
       atHome: from.name === this.servers.home?.name,
       since: null,
+      undecided: [],
     };
     const name = tag("", key);
     const fills = this.filling.get(name) ?? [];
@@ -530,8 +570,12 @@ export class ClusterTransport {
     let isLast = false;
     let reply: Reply;
     try {
-      reply = await this.send(from, key, frame);
+      // An EXPIRE that overtook it there would find nothing to expire.
+      reply = await this.sendInTurn(from, key, frame);
       isTaken = reply.status === Status.Ok;
+      while (isTaken && fill.since !== "overtaken" && fill.undecided.length > 0)
+        // biome-ignore lint/performance/noAwaitInLoops: more may come meanwhile
+        await Promise.all(fill.undecided.splice(0));
     } finally {
       const at = fills.indexOf(fill);
       isLast = at >= 0 && fill.since !== "overtaken";
@@ -551,19 +595,26 @@ export class ClusterTransport {
     return reply;
   }
 
-  /** `op` is being sent for `key`; see {@link filling}. */
+  /** `op`, which is not decided at home, is being sent for `key`; see
+   * {@link filling}. */
   private asked(op: number, key: Uint8Array, frame: Uint8Array): void {
     if (this.filling.size === 0) return;
-    const kind = kindOf(op);
-    if (kind === "read") return;
+    if (kindOf(op) === "read") return;
     for (const fill of this.filling.get(tag("", key)) ?? []) {
-      // In the zone of the lease it comes after the LEASESET, and whether it
-      // changed what that stored is known later.
-      if (fill.since === "overtaken" || (kind === "home" && fill.atHome))
-        continue;
+      if (fill.since === "overtaken") continue;
       const touches = op === Op.Expire || op === Op.Persist;
       fill.since = touches ? frame : "overtaken";
     }
+  }
+
+  /** `call` was sent to the home zone, which may change `key` or not:
+   * {@link changed} is told before it is done. */
+  private deciding(key: Uint8Array, call: Promise<unknown>): void {
+    if (this.filling.size === 0) return;
+    // In the zone of the lease it comes after the LEASESET, and is answered
+    // after it.
+    for (const fill of this.filling.get(tag("", key)) ?? [])
+      if (!fill.atHome) fill.undecided.push(settled(call));
   }
 
   /** `key` was changed in the home zone. */
@@ -571,6 +622,11 @@ export class ClusterTransport {
     if (this.filling.size === 0) return;
     for (const fill of this.filling.get(tag("", key)) ?? [])
       fill.since = "overtaken";
+  }
+
+  /** The zone called that, as it is by now. */
+  private zone(name: string): Zone | undefined {
+    return this.servers.view.zones.find((z) => z.name === name);
   }
 
   /** Have a request answered by the server of `zone` that has `key`, up or
@@ -586,7 +642,65 @@ export class ClusterTransport {
     const before = this.before(seat, [key]);
     return before === null
       ? this.servers.call(seat, frame, key)
-      : before.then(() => this.servers.call(seat, frame, key));
+      : before.then(() => {
+          // It may be down by now, and another in its place.
+          const there = this.zone(zone.name) ?? zone;
+          const next = this.servers.seat(there, key, performance.now()) ?? seat;
+          const failure = this.servers.givenUp(next, now);
+          if (failure !== null) throw failure;
+          return this.servers.call(next, frame, key);
+        });
+  }
+
+  /** The same for a write, which the next request for the key comes after. */
+  private sendInTurn(
+    zone: Zone,
+    key: Uint8Array,
+    frame: Uint8Array,
+  ): Promise<Reply> {
+    const now = performance.now();
+    const seat = this.servers.seat(zone, key, now);
+    const sent = this.send(zone, key, frame, now);
+    if (seat !== null) this.inTurn(seat, [key], sent);
+    return sent;
+  }
+
+  /** The next request for one of `keys` to the zone of `seat` waits for `sent`,
+   * unless the transport sees to that itself. */
+  private inTurn(
+    seat: Seat,
+    keys: readonly Uint8Array[],
+    sent: Promise<unknown>,
+  ): void {
+    if (seat.member.ordered || keys.length === 0) return;
+    const done = settled(sent);
+    const tags = keys.map((k) => tag(seat.zone, k));
+    for (const t of tags) this.last.set(t, done);
+    done.then(() => {
+      for (const t of tags) if (this.last.get(t) === done) this.last.delete(t);
+    });
+  }
+
+  /** The next request for one of `keys` waits for `sent`, which is on its way
+   * from `seat` to where they are now. Where requests have no order, it does so
+   * already. */
+  private hold(
+    seat: Seat,
+    keys: readonly Uint8Array[],
+    sent: Promise<unknown>,
+  ): void {
+    if (!seat.member.ordered) return;
+    const done = settled(sent);
+    const tags = keys.map((k) => tag(seat.zone, k));
+    for (const t of tags) this.last.set(t, done);
+    done.then(() => {
+      // Not before those that waited have been sent, or one that comes now
+      // would overtake them.
+      setTimeout(() => {
+        for (const t of tags)
+          if (this.last.get(t) === done) this.last.delete(t);
+      });
+    });
   }
 
   /** What was sent to `seat` for one of `keys` and has to be done first, if
@@ -606,19 +720,28 @@ export class ClusterTransport {
     zone: Zone,
     key: Uint8Array,
     frame: Uint8Array,
+    isStale = false,
   ): Promise<Reply | null> {
     const now = performance.now();
     const seat = this.servers.seat(zone, key, now);
     if (seat === null || !seat.member.isUp(now)) return Promise.resolve(null);
-    return this.follow(seat, [key], frame);
+    const item = { at: 0, op: frame[0] as Op, key, raw: frame };
+    return this.follow(seat, [item], frame, isStale);
   }
 
+  /**
+   * Send what nobody waits for. If it deletes copies that are stale since a
+   * change at home, once more if it is lost with its connection: a later write
+   * that it then comes after is a miss there, which the home zone answers.
+   */
   private follow(
     seat: Seat,
-    keys: readonly Uint8Array[],
+    items: readonly Item[],
     frame: Uint8Array,
+    isStale: boolean,
   ): Promise<Reply | null> {
     const { member } = seat;
+    const keys = items.map((i) => i.key);
     const size = frame.length + REQUEST_SIZE;
     // One that is larger than the limit goes when nothing else is there.
     if (member.behind > 0 && member.behind + size > BEHIND_MAX) {
@@ -628,28 +751,46 @@ export class ClusterTransport {
       return Promise.resolve(null);
     }
     member.behind += size;
-    const send = async () => {
-      // It may have been dropped while this waited: every one behind it would
-      // wait as long again for nothing.
-      if (!member.isUp(performance.now())) return null;
+    const since = performance.now();
+    // The only one there is goes where its server went by itself, unless that
+    // has to be looked at first.
+    const only = items.length === 1 && !isStale ? keys[0] : undefined;
+    const anew = (to: Seat) => (e: MovedError) =>
+      this.anew(e, to, items, new Replies(), MOVES, isStale);
+    const send = async (to: Seat, again: boolean): Promise<Reply | null> => {
+      if (this.servers.givenUp(to, since) !== null) return null;
       try {
-        return await this.servers.call(seat, frame);
+        return await this.servers.call(to, frame, only ?? anew(to));
       } catch (e) {
-        // For the next request to go where that server went.
-        // biome-ignore lint/style/noNonNullAssertion: there is a key at least
-        if (e instanceof MovedError) await this.servers.moved(seat, keys[0]!);
+        // By now it may be the home zone, whose own changes are not copies.
+        const isLost = unreachable(e) && !(e instanceof MovedError);
+        if (again && isLost && to.zone !== this.servers.home?.name)
+          return send(to, false);
         return null;
       }
     };
     const before = this.before(seat, keys);
-    const done = before === null ? send() : before.then(send);
-    const tags = member.ordered ? [] : keys.map((k) => tag(seat.zone, k));
+    const done =
+      before === null
+        ? send(seat, isStale)
+        : before.then(async () => {
+            // As in `landParcel`.
+            if (!member.ordered) return send(seat, isStale);
+            if (only === undefined) {
+              const replies = new Replies();
+              await this.split(seat.zone, items, replies, MOVES, isStale);
+              return null;
+            }
+            const there = this.zone(seat.zone);
+            const now = performance.now();
+            const next = there && this.servers.seat(there, only, now);
+            return send(next ?? seat, isStale);
+          });
+    this.inTurn(seat, keys, done);
     this.behind.add(done);
-    for (const t of tags) this.last.set(t, done);
     done.then(() => {
       member.behind -= size;
       this.behind.delete(done);
-      for (const t of tags) if (this.last.get(t) === done) this.last.delete(t);
     });
     return done;
   }
@@ -662,33 +803,35 @@ export class ClusterTransport {
    */
   private async batch(frame: Uint8Array): Promise<Reply> {
     const body = frame.subarray(HEADER_LEN);
-    const r = new Reader(body);
-    const n = r.u32();
     // An empty batch asks nobody anything.
-    if (n === 0) return { status: Status.Ok, body: encodeReplies([]) };
+    if (new Reader(body).u32() === 0)
+      return { status: Status.Ok, body: encodeReplies([]) };
     const { zones } = this.servers.view;
     const [only] = zones;
     if (only === undefined) throw nobody();
     const seat = only.seats[0];
     if (zones.length === 1 && only.seats.length === 1 && seat !== undefined) {
       // The only server there is gets it whole, with no key looked at.
-      try {
-        return await this.servers.call(seat, frame);
-      } catch (e) {
-        if (!(e instanceof MovedError)) throw e;
-        const next = await this.servers.moved(seat, EMPTY);
-        if (next === null) throw e;
-      }
+      return this.servers.call(seat, frame, (e) => {
+        const items = itemsOf(body);
+        const sent = this.servers.moved(seat, EMPTY).then((next) => {
+          if (next === null) throw e;
+          return this.stages(items, MOVES - 1);
+        });
+        this.hold(
+          seat,
+          items.map((i) => i.key),
+          sent,
+        );
+        return sent;
+      });
     }
-    const items: Item[] = [];
-    for (let at = 0; at < n; at++) {
-      const start = r.pos;
-      const op = r.u8();
-      const item = r.blob();
-      const raw = body.subarray(start, r.pos);
-      items.push({ at, op, key: keyOf(op, item), raw });
-    }
-    r.finish();
+    return this.stages(itemsOf(body), MOVES);
+  }
+
+  /** The items of a batch, those of one key in their order. */
+  private async stages(items: readonly Item[], moves: number): Promise<Reply> {
+    const n = items.length;
     const out: Reply[] = [];
     while (out.length < n) {
       const start = out.length;
@@ -697,15 +840,18 @@ export class ClusterTransport {
       const stage = items
         .slice(start, end)
         .map((item, at) => (start === 0 ? item : { ...item, at }));
+      const answered = this.stage(stage, moves);
+      for (const { op, key } of stage)
+        if (kindOf(op) === "home") this.deciding(key, answered);
       // biome-ignore lint/performance/noAwaitInLoops: one has to be done before the next
-      out.push(...(await this.stage(stage)));
+      out.push(...(await answered));
     }
     return { status: Status.Ok, body: encodeReplies(out) };
   }
 
   /** Items of which none depends on what comes of another: they all go out at
    * once. */
-  private async stage(items: readonly Item[]): Promise<Reply[]> {
+  private async stage(items: readonly Item[], moves: number): Promise<Reply[]> {
     const now = performance.now();
     const own = this.servers.own(now);
     const home = this.servers.home;
@@ -718,7 +864,8 @@ export class ClusterTransport {
     const parcels = new Parcels(this.servers, now);
     for (const item of items) {
       // An item is what a request is.
-      if (several) this.asked(item.op, item.key, item.raw);
+      if (several && kindOf(item.op) !== "home")
+        this.asked(item.op, item.key, item.raw);
       switch (kindOf(item.op)) {
         case "read":
           parcels.add(own, item, true);
@@ -741,7 +888,7 @@ export class ClusterTransport {
       }
     }
     const replies = new Replies();
-    await this.deliver(parcels, replies);
+    await this.deliver(parcels, replies, moves);
 
     // Reads that found nothing in the own zone ask the other.
     if (other !== undefined) {
@@ -749,7 +896,7 @@ export class ClusterTransport {
       for (const item of items)
         if (kindOf(item.op) === "read" && isMiss(replies.at(own, item.at)))
           again.add(other, item, true);
-      await this.deliver(again, replies);
+      await this.deliver(again, replies, moves);
     }
 
     // What changed at home, or may have, is gone from the other zones.
@@ -788,7 +935,7 @@ export class ClusterTransport {
       }
     };
     const out = items.map(answer);
-    await this.deliver(stale, replies);
+    await this.deliver(stale, replies, moves, true);
     const whole = out.filter((reply) => reply !== undefined);
     if (whole.length < out.length)
       throw replies.failure === null ? new ClosedError() : replies.failure.e;
@@ -796,15 +943,34 @@ export class ClusterTransport {
   }
 
   /** Send every parcel, and wait for those that are waited for. */
-  private async deliver(parcels: Parcels, replies: Replies): Promise<void> {
+  private async deliver(
+    parcels: Parcels,
+    replies: Replies,
+    moves: number,
+    isStale = false,
+  ): Promise<void> {
     const now = performance.now();
     const waits: Promise<void>[] = [];
     for (const parcel of parcels.all.values()) {
       const { seat, items } = parcel;
-      if (parcel.awaited) waits.push(this.landParcel(parcel, replies, MOVES));
-      else if (seat.member.isUp(now)) {
-        const keys = items.map((i) => i.key);
-        this.follow(seat, keys, encodeBatchOf(items.map((i) => i.raw)));
+      if (parcel.awaited) {
+        const landed = this.landParcel(parcel, replies, moves);
+        waits.push(landed);
+        if (this.servers.view.zones.length > 1) {
+          const writes = items.filter(({ op }) => isToAll(op));
+          this.inTurn(
+            seat,
+            writes.map((i) => i.key),
+            landed,
+          );
+        }
+      } else if (seat.member.isUp(now)) {
+        this.follow(
+          seat,
+          items,
+          encodeBatchOf(items.map((i) => i.raw)),
+          isStale,
+        );
       }
     }
     await Promise.all(waits);
@@ -817,16 +983,35 @@ export class ClusterTransport {
     replies: Replies,
     moves: number,
   ): Promise<void> {
-    const wasUp = isZoneUp(zone, performance.now());
+    const since = performance.now();
+    const wasUp = isZoneUp(zone, since);
     try {
-      const before = this.before(
-        seat,
-        items.map((i) => i.key),
-      );
-      if (before !== null) await before;
+      // One that is sent anew has had its turn.
+      const before =
+        moves < MOVES
+          ? null
+          : this.before(
+              seat,
+              items.map((i) => i.key),
+            );
+      if (before !== null) {
+        await before;
+        const failure = this.servers.givenUp(seat, since);
+        if (failure !== null) throw failure;
+        // It waited for one that was sent again: its server may be another too.
+        if (seat.member.ordered) {
+          const there = await this.split(zone.name, items, replies, moves);
+          if (!there) replies.fail(noneLeft(zone));
+          return;
+        }
+      }
       const frame = encodeBatchOf(items.map((i) => i.raw));
-      const { body } = await this.servers.call(seat, frame);
-      const got = decodeReplies(body);
+      const reply = await this.servers.call<null>(seat, frame, (e) => {
+        if (moves === 0) throw e;
+        return this.anew(e, seat, items, replies, moves);
+      });
+      if (reply === null) return;
+      const got = decodeReplies(reply.body);
       if (got.length !== items.length) {
         throw new DecodeError(
           `server answered ${got.length} replies for ${items.length} ops`,
@@ -837,28 +1022,73 @@ export class ClusterTransport {
         replies.set(zone, item.at, got[i]!);
       }
     } catch (e) {
-      if (!(e instanceof MovedError)) {
-        if (isLost(e, seat, wasUp))
-          for (const { at } of items) replies.lost.add(at);
-        replies.fail(e);
-        return;
-      }
-      // biome-ignore lint/style/noNonNullAssertion: a parcel has an item at least
-      const next = await this.servers.moved(seat, items[0]!.key);
-      const now = this.servers.view.zones.find((z) => z.name === zone.name);
-      if (next === null || now === undefined || moves === 0) {
-        replies.fail(e);
-        return;
-      }
-      const again = new Parcels(this.servers, performance.now());
-      for (const item of items) again.add(now, item, true);
-      await Promise.all(
-        [...again.all.values()].map((p) =>
-          this.landParcel(p, replies, moves - 1),
-        ),
-      );
+      if (!(e instanceof MovedError) && isLost(e, seat, wasUp))
+        for (const { at } of items) replies.lost.add(at);
+      replies.fail(e);
     }
   }
+
+  /** Send the items of a parcel again, whose server is another one by now;
+   * fails with `e`, which said so, if they have nowhere to go. */
+  private anew(
+    e: MovedError,
+    seat: Seat,
+    items: readonly Item[],
+    replies: Replies,
+    moves: number,
+    isStale = false,
+  ): Promise<null> {
+    const keys = items.map((i) => i.key);
+    // biome-ignore lint/style/noNonNullAssertion: a parcel has an item at least
+    const sent = this.servers.moved(seat, keys[0]!).then((next) => {
+      if (next === null) throw e;
+      const there = this.split(seat.zone, items, replies, moves, isStale);
+      return there.then((there) => {
+        if (!there) throw e;
+        return null;
+      });
+    });
+    this.hold(seat, keys, sent);
+    return sent;
+  }
+
+  /** Send `items` to the servers that `zone` has for them by now, ahead of what
+   * waits for them; `false` if it has none. */
+  private async split(
+    zone: string,
+    items: readonly Item[],
+    replies: Replies,
+    moves: number,
+    isStale = false,
+  ): Promise<boolean> {
+    // As in `follow`: what is the home zone by now has no copies.
+    if (isStale && zone === this.servers.home?.name) return false;
+    const there = this.zone(zone);
+    if (there === undefined || there.seats.length === 0) return false;
+    const parcels = new Parcels(this.servers, performance.now());
+    for (const item of items) parcels.add(there, item, true);
+    await Promise.all(
+      [...parcels.all.values()].map((p) =>
+        this.landParcel(p, replies, moves - 1),
+      ),
+    );
+    return true;
+  }
+}
+
+/** The items of a batch's body. */
+function itemsOf(body: Uint8Array): Item[] {
+  const r = new Reader(body);
+  const items: Item[] = [];
+  for (let at = 0, n = r.u32(); at < n; at++) {
+    const start = r.pos;
+    const op = r.u8();
+    const item = r.blob();
+    const raw = body.subarray(start, r.pos);
+    items.push({ at, op, key: keyOf(op, item), raw });
+  }
+  r.finish();
+  return items;
 }
 
 /** No server ever said who it is. */

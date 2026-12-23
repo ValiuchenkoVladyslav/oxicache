@@ -3,6 +3,7 @@
 use std::num::NonZeroUsize;
 use std::process::{Command, Output};
 use std::sync::Arc;
+use std::time::Duration;
 
 use oxicache_server::{Cache, Options, Running, Server};
 
@@ -492,6 +493,19 @@ async fn stats_over_tls() {
     assert!(text(&out).0.contains("items"), "{}", text(&out).0);
 }
 
+/// A server that accepts and then says nothing is not waited for for ever.
+#[tokio::test(flavor = "multi_thread")]
+async fn stats_gives_up_on_a_silent_server() {
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = silent.local_addr().unwrap().to_string();
+    let args = ["--token", "t", "stats", "--http-addr", &addr];
+    let out = tokio::time::timeout(Duration::from_secs(20), cli(&args, &[]))
+        .await
+        .expect("still waiting");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out).1.contains("no answer"), "{}", text(&out).1);
+}
+
 /// A bench with no connections, no pipeline or empty batches would run
 /// nothing and report a rate; each is refused up front, like `--keys 0`.
 #[tokio::test(flavor = "multi_thread")]
@@ -504,6 +518,59 @@ async fn bench_refuses_zero_sizes() {
         .await;
         assert!(!out.status.success(), "{flag} 0 was accepted");
         assert!(text(&out).1.contains(flag), "{flag}: {}", text(&out).1);
+    }
+}
+
+/// Sets that store nothing are not a rate, in batches as one by one.
+#[tokio::test(flavor = "multi_thread")]
+async fn bench_fails_when_its_sets_are_refused() {
+    let cache = Arc::new(Cache::new(
+        NonZeroUsize::new(64 << 10).unwrap(),
+        NonZeroUsize::MIN,
+    ));
+    let server = Server::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        cache,
+        Options::new(b"t".to_vec()),
+    )
+    .unwrap()
+    .start();
+    let addr = server.local_addr().to_string();
+    for batch in ["1", "2"] {
+        let args = [
+            "--addr",
+            &addr,
+            "--token",
+            "t",
+            "bench",
+            "--conns",
+            "1",
+            "--pipeline",
+            "1",
+            "--batch",
+            batch,
+            "--value-size",
+            "100000",
+            "--write-ratio",
+            "1",
+            "--seconds",
+            "1",
+        ];
+        let out = cli(&args, &[]).await;
+        let (stdout, stderr) = text(&out);
+        assert_eq!(out.status.code(), Some(1), "batch {batch}: {stdout}");
+        assert!(stderr.contains("TooLarge"), "batch {batch}: {stderr}");
+    }
+}
+
+/// `--write-ratio 10` for ten percent would write only.
+#[tokio::test(flavor = "multi_thread")]
+async fn bench_refuses_a_write_ratio_that_is_no_fraction() {
+    for ratio in ["10", "-0.1", "NaN", "x"] {
+        let flag = format!("--write-ratio={ratio}");
+        let args = ["--addr", "127.0.0.1:1", "--token", "t", "bench", &flag];
+        let (_, stderr) = text(&cli(&args, &[]).await);
+        assert!(stderr.contains("not a fraction"), "{ratio}: {stderr}");
     }
 }
 
@@ -582,4 +649,26 @@ async fn a_reader_that_hangs_up_is_not_an_error() {
     .unwrap();
     assert!(out.status.success(), "{:?}", out.status);
     assert_eq!(text(&out).1, "");
+}
+
+/// `oxicache-cli getdel .. 2>/full/disk`: an error line that cannot be written
+/// does not end the process before the other keys' answers are printed.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_error_that_cannot_be_written_costs_no_answer() {
+    let server = start(b"t").await;
+    let addr = server.local_addr().to_string();
+    let env = [("OXICACHE_TOKEN", "t"), ("OXICACHE_ADDR", &addr)];
+    let set = cli(&["set", "text", "x"], &env).await;
+    assert!(set.status.success(), "{}", text(&set).1);
+    let out = tokio::task::spawn_blocking(move || {
+        Command::new(env!("CARGO_BIN_EXE_oxicache-cli"))
+            .args(["--addr", &addr, "--token", "t", "incr", "n", "text"])
+            .stderr(std::fs::File::create("/dev/full").unwrap())
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(text(&out).0, "n: 1\n");
+    assert_eq!(out.status.code(), Some(1));
 }

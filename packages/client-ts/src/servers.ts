@@ -15,6 +15,7 @@ import {
   type Compression,
   IdentityError,
   isSame,
+  isTimeout,
   MovedError,
   StatusError,
   type Transport,
@@ -57,17 +58,34 @@ export interface Failover {
 /** Two failures in a row, back in after 30 s. */
 export const DEFAULT_FAILOVER: Failover = { failures: 2, retryMs: 30_000 };
 
+/**
+ * A transport that is being opened. One with a `close`, as that of `tcp`, is
+ * given up by it if the cluster is closed meanwhile; any other is closed once
+ * it is open, and may keep the process alive until then.
+ */
+export interface Opening extends Promise<Transport> {
+  close?(): void;
+}
+
 /** Opens the connection to one server of a cluster. */
-export type OpenServer = (
-  host: string,
-  port: number,
-) => Transport | Promise<Transport>;
+export type OpenServer = (host: string, port: number) => Transport | Opening;
 
 /** Whether an error says the server is not answering, rather than answering
  * something unwanted. A refused token counts: its transport is dead, until
  * the next call replaces it. */
 export function unreachable(e: unknown): boolean {
   return e instanceof StatusError ? e.status === Status.Unauthorized : true;
+}
+
+/** A request waited for another to the same server, which stopped answering
+ * meanwhile: every one in line would wait as long again to find out the same. */
+export class NotSentError extends Error {
+  constructor({ name, zone }: Seat, cause?: unknown) {
+    super(
+      `not sent to ${name} in zone ${zone}: it stopped answering`,
+      cause === undefined ? undefined : { cause },
+    );
+  }
 }
 
 /** Whether a transport has failed for good, by its own word or, for one that
@@ -82,6 +100,8 @@ export class Member {
   private opening: Promise<Transport> | null = null;
   /** Rejects the callers waiting on `opening`. */
   private giveUp: ((e: ClosedError) => void) | null = null;
+  /** What `openServer` returned, while it is waited for. */
+  private pending: { close?(): void } | null = null;
   // Explicit rather than inferred: `false` on its own narrows the field to
   // the literal type and reads as a condition that can never be true.
   private closed: boolean = false;
@@ -96,6 +116,9 @@ export class Member {
   /** `performance.now()` until which this server stays out of the ring: the
    * wall clock may be set back. */
   private downUntil = 0;
+  /** The last call that it left without an answer in time, and when; `null`
+   * once it answered one. */
+  silent: { readonly e: unknown; readonly at: number } | null = null;
   /** Requests under way. */
   private active = 0;
   /** Off the ring: closed once nothing is under way. */
@@ -111,6 +134,7 @@ export class Member {
   constructor(
     readonly server: Server,
     private readonly openServer: OpenServer,
+    private readonly onOpen: (transport: Transport) => void,
   ) {}
 
   /** Who the server is; `null` if it was not given and it never said. */
@@ -148,6 +172,7 @@ export class Member {
    * A transport that is dead for good would fail every call: it is replaced.
    */
   connect(): Promise<Transport> {
+    if (this.closed) return Promise.reject(new ClosedError());
     const t = this.transport;
     if (t !== null) {
       if (!isDead(t)) return Promise.resolve(t);
@@ -167,12 +192,17 @@ export class Member {
     const { host, port } = this.server;
     let transport: Transport;
     try {
-      transport = await this.openServer(host, port);
+      const opening = this.openServer(host, port);
+      this.pending = opening;
+      transport = await opening;
     } catch (e) {
       // One attempt, however many callers wait on it.
       this.retired++;
       throw e;
+    } finally {
+      this.pending = null;
     }
+    this.onOpen(transport);
     // Opened after the cluster was closed: nobody wants it.
     if (this.closed) transport.close();
     else this.transport = transport;
@@ -212,6 +242,7 @@ export class Member {
 
   /** The server answered something: it is up and past failures are forgiven. */
   answered(): void {
+    this.silent = null;
     // `downUntil` is only set together with `failures`.
     if (this.failures !== 0) {
       this.failures = 0;
@@ -300,6 +331,7 @@ export class Member {
   close(reason: ClosedError): void {
     this.closed = true;
     this.giveUp?.(reason);
+    this.pending?.close?.();
     this.transport?.close();
   }
 }
@@ -368,7 +400,6 @@ const RETRY_MAX_MS = 2 ** 31 - 1;
 
 export class Servers {
   view: View;
-  private readonly openServer: OpenServer;
   /** Members with a connection to close that are not in the view: joining it,
    * or gone from it with requests still under way. */
   private readonly outside = new Set<Member>();
@@ -386,21 +417,29 @@ export class Servers {
   compression: Compression | undefined;
   /** Asked when a server is dropped: it may be elsewhere now. */
   private watcher: Watcher | null = null;
+  /** Told that a request for `key` to `seat` is on its way to another server
+   * of the zone, and when it is done. */
+  onMove:
+    | ((seat: Seat, key: Uint8Array, done: Promise<unknown>) => void)
+    | null = null;
 
   constructor(
     servers: readonly Server[],
-    open: OpenServer,
+    private readonly openServer: OpenServer,
     private readonly failover: Failover | null,
     /** The zone to read from; the fastest if it is empty or there is none. */
     private readonly zone: string,
   ) {
-    this.openServer = async (host, port) => {
-      const transport = await open(host, port);
-      this.compression ??= transport.compression;
-      return transport;
-    };
-    const members = servers.map((s) => new Member(s, this.openServer));
-    this.view = viewOf(members, []);
+    this.view = viewOf(this.membersFor(servers), []);
+  }
+
+  private membersFor(servers: readonly Server[]): Member[] {
+    return servers.map(
+      (s) =>
+        new Member(s, this.openServer, (transport) => {
+          this.compression ??= transport.compression;
+        }),
+    );
   }
 
   /**
@@ -521,17 +560,31 @@ export class Servers {
     return this.view.zones.filter((z) => isZoneUp(z, now));
   }
 
+  /** What a request to `seat` that has been in line since `since` fails with
+   * instead of being sent, if it is not to be. */
+  givenUp(seat: Seat, since: number): NotSentError | null {
+    const { silent } = seat.member;
+    if (!seat.member.isUp(performance.now())) return new NotSentError(seat);
+    // A policy drops it soon enough, and until then it may answer again.
+    if (this.failover !== null) return null;
+    return silent !== null && silent.at >= since
+      ? new NotSentError(seat, silent.e)
+      : null;
+  }
+
   /**
    * One request to one server, with its outcome fed to the failure policy. A
-   * `MovedError` is not one of it: with a `key` the request goes on to whichever
-   * server has that by now, `moves` times at most.
+   * `MovedError` is not one of it: given a key the request goes on to whichever
+   * server has that by now, `moves` times at most, and given a function that has
+   * it sent anew. Requests that come back together go on in their order, if that
+   * looks where to with {@link moved} and sends as soon as it knows.
    */
-  async call(
+  async call<T = never>(
     seat: Seat,
     frame: Uint8Array,
-    key?: Uint8Array,
+    anew: Uint8Array | ((e: MovedError) => Promise<T>),
     moves = MOVES,
-  ): Promise<Reply> {
+  ): Promise<Reply | T> {
     const { member } = seat;
     if (this.dead) throw this.dead;
     let transport: Transport | null = null;
@@ -543,11 +596,16 @@ export class Servers {
       return reply;
     } catch (e) {
       if (e instanceof MovedError) {
-        const next =
-          key === undefined || moves === 0 ? null : await this.moved(seat, key);
-        if (next === null) throw e;
-        return await this.call(next, frame, key, moves - 1);
+        if (typeof anew === "function") return await anew(e);
+        if (moves === 0) throw e;
+        const done = this.moved(seat, anew).then((next) => {
+          if (next === null) throw e;
+          return this.call(next, frame, anew, moves - 1);
+        });
+        this.onMove?.(seat, anew, done);
+        return await done;
       }
+      if (isTimeout(e)) member.silent = { e, at: performance.now() };
       if (!unreachable(e)) member.answered();
       else if (member.newSetback(transport) && member.failed(this.failover))
         this.dropped();
@@ -639,7 +697,7 @@ export class Servers {
 
   private async replace({ joined, left }: Change): Promise<void> {
     if (this.dead) return;
-    const fresh = joined.map((s) => new Member(s, this.openServer));
+    const fresh = this.membersFor(joined);
     for (const m of fresh) this.outside.add(m);
     await Promise.all(
       fresh.map(async (m) => {

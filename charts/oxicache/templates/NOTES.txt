@@ -13,4 +13,4 @@ that answers it fastest.
 
 The token:
 
-  kubectl -n {{ .Release.Namespace }} get secret {{ include "oxicache.tokenSecret" . }} -o jsonpath='{.data.{{ .Values.token.key }}}' | base64 -d
+  kubectl -n {{ .Release.Namespace }} get secret {{ include "oxicache.tokenSecret" . }} -o jsonpath='{.data.{{ .Values.token.key | replace "." "\\." }}}' | base64 -d

@@ -3074,11 +3074,11 @@ and peaked up to 28 MiB over it (1,067 against 1,039 at 1 GiB). Two things made 
 
 Also:
 
-- **The budget goes down at once and up 1/64 of the capacity at a time**, only while the
-  entries are at it, and starts 1/16 short.
+- **The budget goes down at once and up 1/64 of the capacity at a time**, and starts 1/16 short:
+  up to there it goes back as soon as the memory allows, past it only while the entries are at it.
 - **Round 37's floor is gone** (twice a span per class in use, below which the capacity was not
   enforced: 28.6 MiB for Meta's sizes, so its 16 MiB row ran at 34 MiB resident, 41 at its peak).
-- **Entries retired with values of 1 KiB or more are handed to the collector every 128 KiB**, not
+- **Entries retired with 1 KiB or more of key and value are handed to the collector every 128 KiB**, not
   every 1 MiB: with four workers, megabytes of dead values were resident and uncharged.
 - **Round 37's eviction within the size class is removed.** With freed chunks back in the pool it
   changes nothing (in process, on and off: 0.2264 and 0.2246 at Meta 16 MiB, 0.1432 both at
@@ -5334,6 +5334,29 @@ different moments of a second:
 - The other traces at full speed, and Pogocache's without its writes held back.
 - Many connections with large values under way.
 - Expiry under load, and how soon the memory of what expired is used again.
+
+## An index that shrinks (2026-12-23)
+
+The index only ever grew. A cache full of small values that went on with large ones kept the index of the
+small ones for good, and `rebalance`, which takes what is resident outside the slab off the entries'
+budget, held that at its floor of half the capacity: the large ones got half of the cache, and at small
+sizes the process stayed over its capacity all the same. Now a table with room for sixteen times its
+entries is replaced by one with room for twice as many, by the steps it grows in, on the crawler's thread.
+Only a table that empties that far is touched, so no path of a request changes.
+
+8-byte values until the cache is full, then 20 KB ones from four connections at full speed for 12 to 14 s,
+one run each:
+
+| capacity | | peak MiB | at the end: resident | charged to entries |
+|---|---|---|---|---|
+| 128 MiB | before | 255 | 129-145 | 64 |
+| | after | 251 | 126-140 | 78-89 |
+| 512 MiB | before | 762 | 521 | 383 |
+| | after | 810 | 535 | 472 |
+
+The peak is as it was: the large values come faster than the memory of the small ones can go, and the
+index can shrink only once most of those are gone. At 1 GiB it was 1,382 MiB, and the process was back
+within its capacity after six seconds.
 
 ## Round 58: the same misses in databases, switches and compilers (2026-12-23)
 

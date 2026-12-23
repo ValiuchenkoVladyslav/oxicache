@@ -8,12 +8,13 @@
 //! else; the check is a single well-predicted branch per frame afterwards.
 
 use std::collections::VecDeque;
+use std::fs::{File, TryLockError};
 use std::io::ErrorKind;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::num::NonZeroUsize;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::FileTypeExt;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -399,7 +400,7 @@ impl Shared {
 pub struct Server {
     listener: Listener,
     /// The file of a Unix socket, removed when the listener stops.
-    path: Option<PathBuf>,
+    file: Option<SocketFile>,
     shared: Arc<Shared>,
     name: &'static str,
     session: fn(Slot, Instant) -> Box<dyn Session>,
@@ -421,13 +422,13 @@ impl Server {
     pub fn bind_unix(path: &Path, cache: Arc<Cache>, opts: Options) -> Result<Self> {
         opts.workers.check()?;
         let shared = Shared::new(cache, opts.tls(None))?;
-        let listener = unix_listener(path).map_err(|source| Error::BindUnix {
+        let (listener, file) = unix_listener(path).map_err(|source| Error::BindUnix {
             path: path.into(),
             source,
         })?;
         Ok(Self {
             listener: Listener::Unix(listener),
-            path: Some(path.into()),
+            file: Some(file),
             shared,
             name: "unix",
             session: FramedConn::start,
@@ -454,7 +455,7 @@ impl Server {
         let listener = listener(addr).map_err(|source| Error::Bind { addr, source })?;
         Ok(Self {
             listener: Listener::Tcp(listener),
-            path: None,
+            file: None,
             shared,
             name,
             session,
@@ -488,8 +489,8 @@ impl Server {
     /// turn. Serves until the handle is shut down ([`Running::shutdown`])
     /// or dropped.
     pub fn start(self) -> Running {
-        let addr = match &self.path {
-            Some(path) => path.display().to_string(),
+        let addr = match &self.file {
+            Some(file) => file.path.display().to_string(),
             None => self.local_addr().to_string(),
         };
         info!(%addr, tls = self.is_tls(), "listening ({})", self.name);
@@ -550,8 +551,8 @@ impl Running {
         shared.workers.unlisten(shared.id);
         // Before the socket stops answering: from then on another server may
         // take its place, and the file would be that one's.
-        if let Some(path) = &self.front.path {
-            let _ = std::fs::remove_file(path);
+        if let Some(file) = &self.front.file {
+            file.remove();
         }
         // Refuse new connections from here on; those in the backlog are
         // reset when the listener closes.
@@ -607,8 +608,48 @@ impl Listener {
     }
 }
 
+/// The file a Unix socket was bound at, told from one put in its place since
+/// by its inode, which the socket keeps from being used again.
+struct SocketFile {
+    path: PathBuf,
+    /// Device and inode.
+    id: (u64, u64),
+}
+
+impl SocketFile {
+    fn at(path: &Path) -> std::io::Result<Self> {
+        let m = std::fs::symlink_metadata(path)?;
+        Ok(Self {
+            path: path.into(),
+            id: (m.dev(), m.ino()),
+        })
+    }
+
+    /// Remove it, unless it is another server's by now.
+    fn remove(&self) {
+        if Self::at(&self.path).is_ok_and(|f| f.id == self.id) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Lock the directory of `path`, for servers that start at once to take turns.
+/// Another program's lock on it is waited for a second, no longer, and one that
+/// cannot be had is gone without.
+fn lock_dir(path: &Path) -> Option<File> {
+    let dir = File::open(Path::new(".").join(path.parent()?)).ok()?;
+    let end = Instant::now() + Duration::from_secs(1);
+    while matches!(dir.try_lock(), Err(TryLockError::WouldBlock)) && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    Some(dir)
+}
+
 /// A Unix socket listening at `path`, in place of one nobody serves any more.
-fn unix_listener(path: &Path) -> std::io::Result<UnixListener> {
+fn unix_listener(path: &Path) -> std::io::Result<(UnixListener, SocketFile)> {
+    // Else the socket another server has bound since it was found stale would
+    // be removed, or one it has bound but does not listen on yet found stale.
+    let _lock = lock_dir(path);
     let listener = match UnixListener::bind(path) {
         Err(e) if e.kind() == ErrorKind::AddrInUse && is_stale(path) => {
             std::fs::remove_file(path)?;
@@ -616,17 +657,25 @@ fn unix_listener(path: &Path) -> std::io::Result<UnixListener> {
         }
         l => l?,
     };
+    let file = SocketFile::at(path)?;
     // As for TCP. There is no `TCP_DEFER_ACCEPT` here: a silent peer holds a
     // slot until its AUTH deadline.
     listener.set_nonblocking(true)?;
-    Ok(listener)
+    Ok((listener, file))
 }
 
 /// Whether `path` is a socket that refuses connections. Any other error may
-/// be a server that is busy, or that this one may not connect to.
+/// be a server that is busy, or that this one may not connect to. Does not wait
+/// for one whose backlog is full, which could take for ever.
 fn is_stale(path: &Path) -> bool {
-    let socket = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket());
-    socket && UnixStream::connect(path).is_err_and(|e| e.kind() == ErrorKind::ConnectionRefused)
+    use socket2::{Domain, SockAddr, Socket, Type};
+    let connect = || {
+        let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+        socket.set_nonblocking(true)?;
+        socket.connect(&SockAddr::unix(path)?)
+    };
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket())
+        && connect().is_err_and(|e| e.kind() == ErrorKind::ConnectionRefused)
 }
 
 /// A listening socket with `SO_REUSEADDR`, shared by both front ends.
@@ -2743,6 +2792,7 @@ mod tests {
         assert!(cache.get(b"big").is_none());
     }
 
+    use std::os::unix::net::UnixStream;
     use std::thread::JoinHandle;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
@@ -2850,6 +2900,67 @@ mod tests {
         std::fs::write(&path, b"my data").unwrap();
         assert!(at(&path).err().is_some_and(in_use));
         assert_eq!(std::fs::read(&path).unwrap(), b"my data");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// Of servers that start at once on a stale socket one gets its place, and
+    /// is the one clients reach there.
+    #[test]
+    fn a_stale_unix_socket_goes_to_one_of_many_servers() {
+        let path = std::env::temp_dir().join(format!("oxicache-race-{}", std::process::id()));
+        for _ in 0..200 {
+            let _ = std::fs::remove_file(&path);
+            drop(UnixListener::bind(&path).unwrap());
+            let start = std::sync::Barrier::new(4);
+            let bind = || {
+                start.wait();
+                unix_listener(&path)
+            };
+            let bound: Vec<_> = std::thread::scope(|s| {
+                let threads = [(); 4].map(|()| s.spawn(bind));
+                threads.map(|t| t.join().unwrap()).into_iter().collect()
+            });
+            let mut won = bound.into_iter().filter_map(std::io::Result::ok);
+            let (listener, _) = won.next().expect("one server");
+            assert_eq!(won.count(), 0, "others that believe they have it");
+            UnixStream::connect(&path).unwrap();
+            listener.accept().expect("the client's connection");
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A server leaves a socket that has taken the place of its own.
+    #[test]
+    fn a_unix_socket_that_was_replaced_stays() {
+        let path = std::env::temp_dir().join(format!("oxicache-other-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let old = at(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let new = at(&path).unwrap();
+        old.shutdown();
+        UnixStream::connect(&path).expect("the new server's socket");
+        new.shutdown();
+        assert!(!path.exists());
+    }
+
+    /// A start does not wait for a server too busy to accept.
+    #[test]
+    fn a_unix_socket_with_a_full_backlog_is_in_use() {
+        use socket2::{Domain, SockAddr, Socket, Type};
+        let path = std::env::temp_dir().join(format!("oxicache-busy-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let addr = SockAddr::unix(&path).unwrap();
+        let socket = || Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+        let busy = socket();
+        busy.bind(&addr).unwrap();
+        busy.listen(0).unwrap();
+        let waiting = socket();
+        waiting.connect(&addr).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let at = path.clone();
+        std::thread::spawn(move || tx.send(unix_listener(&at).err().map(|e| e.kind())));
+        let refused = rx.recv_timeout(Duration::from_secs(5));
+        assert_eq!(refused, Ok(Some(ErrorKind::AddrInUse)));
         std::fs::remove_file(&path).unwrap();
     }
 
@@ -3277,6 +3388,35 @@ mod tests {
         assert!(n < 15 * big.len(), "reply was not cut short: {n} bytes");
     }
 
+    /// An answer that takes longer than the idle timeout to read is not cut
+    /// off while the peer keeps reading it, and keeps sending.
+    #[tokio::test]
+    async fn a_steady_reader_is_not_cut_at_the_timeout() {
+        const IDLE: Duration = Duration::from_millis(500);
+        let cache = Arc::new(Cache::for_tests(128 << 20, 1));
+        let s = serve(&cache, opts().idle_timeout(Some(IDLE)));
+        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
+        auth(&mut c).await;
+        let big = vec![7u8; 40 << 20];
+        cache.set(b"k", &big).unwrap();
+        send(&mut c, Op::Get, b"k").await;
+        let start = Instant::now();
+        let mut hdr = [0u8; wire::HEADER_LEN];
+        c.read_exact(&mut hdr).await.unwrap();
+        let mut part = vec![0u8; 1 << 20];
+        for i in 0..40 {
+            if let Err(e) = c.read_exact(&mut part).await {
+                panic!("cut after {i} of 40 MiB, {:?}: {e}", start.elapsed());
+            }
+            tokio::time::sleep(IDLE / 10).await;
+            send(&mut c, Op::Ping, b"").await;
+        }
+        assert!(start.elapsed() > 3 * IDLE);
+        for _ in 0..40 {
+            assert_eq!(reply(&mut c).await, (Status::Ok, vec![]));
+        }
+    }
+
     /// The reply flushed before a refusing close is under the idle timeout
     /// too: a peer that sends an oversized frame and stops reading does not
     /// keep the connection open.
@@ -3459,7 +3599,7 @@ mod tests {
     #[tokio::test]
     async fn a_reset_behind_queued_data_is_noticed() {
         let mut o = opts();
-        o.workers = Workers::with_recv_buf(512);
+        o.workers = Workers::with(4, 512);
         let workers = o.workers.clone();
         let s = server_with(o);
         let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
@@ -3478,6 +3618,190 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(s.open_connections(), 0, "the reset one is gone");
+    }
+
+    /// A connection that always has more input than its worker has buffers
+    /// for does not keep them from the worker's other connections.
+    #[tokio::test]
+    async fn a_connection_that_never_pauses_starves_no_other() {
+        let mut o = opts();
+        o.workers = Workers::with(4, 512);
+        let workers = o.workers.len();
+        let s = server_with(o);
+        let mut busy = TcpStream::connect(s.local_addr()).await.unwrap();
+        auth(&mut busy).await;
+        // Dealt out in turn: the last one is on the busy one's worker.
+        let mut others = Vec::new();
+        for _ in 0..workers {
+            let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
+            auth(&mut c).await;
+            others.push(c);
+        }
+        let c = others.last_mut().expect("a worker");
+        let busy = busy.into_std().unwrap();
+        busy.set_nonblocking(false).unwrap();
+        let (mut r, mut w) = (busy.try_clone().unwrap(), busy.try_clone().unwrap());
+        let reads = std::thread::spawn(move || std::io::copy(&mut r, &mut std::io::sink()));
+        let writes = std::thread::spawn(move || {
+            let pings = wire::encode_header(Op::Ping as u8, 0).repeat(200_000);
+            while std::io::Write::write_all(&mut w, &pings).is_ok() {}
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let served = tokio::time::timeout(Duration::from_secs(10), async {
+            for _ in 0..200 {
+                send(c, Op::Ping, b"").await;
+                assert_eq!(reply(c).await.0, Status::Ok);
+            }
+        })
+        .await;
+        busy.shutdown(std::net::Shutdown::Both).unwrap();
+        writes.join().unwrap();
+        let _ = reads.join().unwrap();
+        served.expect("the other connection is served too");
+    }
+
+    /// A server with one worker, and the options it has.
+    fn on_one_worker(tls: Option<Arc<rustls::ServerConfig>>) -> Running {
+        let mut o = opts().tls(tls);
+        o.workers = Workers::with(1, 32 << 10);
+        server_with(o)
+    }
+
+    /// Send `n` pings on `c`, each once the last is answered.
+    async fn pings(c: &mut (impl AsyncReadExt + AsyncWriteExt + Unpin), n: u32) {
+        for _ in 0..n {
+            send(c, Op::Ping, b"").await;
+            c.flush().await.unwrap();
+            assert_eq!(reply(c).await.0, Status::Ok);
+        }
+    }
+
+    /// Of several connections that never pause, each gets a buffer while another
+    /// waits for one, and not all the buffers there are.
+    #[tokio::test]
+    async fn many_connections_that_never_pause_share_the_buffers() {
+        use std::io::{Read, Write};
+        let s = on_one_worker(None);
+        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
+        auth(&mut c).await;
+        let answered = Arc::new(AtomicUsize::new(0));
+        let mut busy = Vec::new();
+        for _ in 0..12 {
+            let answered = answered.clone();
+            let mut b = std::net::TcpStream::connect(s.local_addr()).unwrap();
+            let (mut r, mut w) = (b.try_clone().unwrap(), b.try_clone().unwrap());
+            busy.push(std::thread::spawn(move || {
+                let mut sink = vec![0; 1 << 20];
+                while let Ok(n @ 1..) = r.read(&mut sink) {
+                    answered.fetch_add(n, Ordering::Relaxed);
+                }
+            }));
+            let mut auth = Vec::new();
+            frame(&mut auth, Op::Auth as u8, b"t");
+            b.write_all(&auth).unwrap();
+            busy.push(std::thread::spawn(move || {
+                let pings = wire::encode_header(Op::Ping as u8, 0).repeat(200_000);
+                while w.write_all(&pings).is_ok() {}
+            }));
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let before = answered.load(Ordering::Relaxed);
+        pings(&mut c, 20).await;
+        let n = answered.load(Ordering::Relaxed) - before;
+        drop(s);
+        for b in busy {
+            b.join().unwrap();
+        }
+        // 15 MB, and 140 before.
+        assert!(n < 60_000_000, "{n} bytes of answers to others meanwhile");
+    }
+
+    /// Peers that connect without end are taken in no faster than what they
+    /// ask for is done, so those that are served already do not wait for
+    /// them all.
+    #[tokio::test]
+    async fn a_flood_of_connections_starves_no_other() {
+        use std::io::{Read, Write};
+        let s = on_one_worker(None);
+        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
+        auth(&mut c).await;
+        let addr = s.local_addr();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let floods: Vec<_> = (0..4)
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let mut peers: Vec<_> = (0..200)
+                            .filter_map(|_| std::net::TcpStream::connect(addr).ok())
+                            .collect();
+                        for p in &mut peers {
+                            // Refused, as it comes before AUTH.
+                            let _ = p.write_all(&wire::encode_header(Op::Ping as u8, 0));
+                        }
+                        for p in &mut peers {
+                            let _ = p.read(&mut [0; 16]);
+                        }
+                    }
+                })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let served = tokio::time::timeout(Duration::from_secs(10), pings(&mut c, 50)).await;
+        stop.store(true, Ordering::Relaxed);
+        // Those still connected would wait for their turn as well.
+        drop(s);
+        for f in floods {
+            f.join().unwrap();
+        }
+        served.expect("the other connection is served too");
+    }
+
+    /// A client's first message of a TLS handshake.
+    fn client_hello() -> Vec<u8> {
+        let (connector, name) = crate::tls::testing::client();
+        let mut tls = rustls::ClientConnection::new(connector.config().clone(), name).unwrap();
+        let mut hello = Vec::new();
+        tls.write_tls(&mut hello).unwrap();
+        hello
+    }
+
+    /// Clients that all start a TLS handshake at once do not hold up one that
+    /// is connected already until they all have their answer.
+    #[tokio::test]
+    async fn a_burst_of_handshakes_is_answered_between_other_requests() {
+        use std::io::Write;
+        let s = on_one_worker(Some(crate::tls::testing::server()));
+        let (connector, name) = crate::tls::testing::client();
+        let tcp = TcpStream::connect(s.local_addr()).await.unwrap();
+        let mut c = connector.connect(name, tcp).await.unwrap();
+        auth(&mut c).await;
+        let hello = client_hello();
+        let peers: Vec<_> = (0..300)
+            .map(|_| {
+                let mut p = std::net::TcpStream::connect(s.local_addr()).unwrap();
+                // Its first byte has it accepted.
+                p.write_all(&hello[..1]).unwrap();
+                p.set_nonblocking(true).unwrap();
+                p
+            })
+            .collect();
+        while s.open_connections() <= peers.len() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        // The worker finds them all, and the ping behind them, at once.
+        s.shared.workers.pause(Duration::from_millis(300));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for mut p in &peers {
+            p.write_all(&hello[1..]).unwrap();
+        }
+        pings(&mut c, 1).await;
+        let answered = |p: &&std::net::TcpStream| p.peek(&mut [0]).is_ok();
+        let n = peers.iter().filter(answered).count();
+        assert!(n < peers.len() / 2, "{n} were answered first");
+        while peers.iter().filter(answered).count() < peers.len() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
     }
 
     /// The cap is fixed from accept; trickling bytes does not extend it,

@@ -19,7 +19,7 @@ capacity: 1G
 image:
   # Built from the Dockerfile of the repository; there is no public one.
   repository: oxicache
-  # The chart's appVersion if empty.
+  # The chart's appVersion if empty. In quotes if it looks like a number.
   tag: ""
   pullPolicy: IfNotPresent
 imagePullSecrets: []
@@ -46,7 +46,8 @@ http:
 # Keep the cache across restarts, in a volume for each server.
 snapshot:
   enabled: false
-  # Room for two copies of a full cache, as the new one is written beside the old.
+  # Room for a full cache and what the file system takes for itself. There is one
+  # file at most: a server removes the one it loads.
   size: 4Gi
   storageClass: ""
 
@@ -57,7 +58,8 @@ idleTimeout: 300
 
 # RUST_LOG.
 logLevel: info
-# More environment variables, as a container has them.
+# More environment variables, as a container has them; not the ones that the
+# values above set.
 extraEnv: []
 
 # A memory limit goes above `capacity`: the server keeps within that.

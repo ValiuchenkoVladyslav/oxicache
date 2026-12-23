@@ -359,6 +359,62 @@ async fn a_call_under_way_finishes_on_a_server_that_left() {
     assert_eq!(call.await.unwrap().unwrap(), None);
 }
 
+/// A server that reads nothing more once it has answered AUTH and a PING, and
+/// hangs up when told to.
+async fn stuck_server(hang_up: oneshot::Receiver<()>) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let auth = common::who_is("stuck", "a", 1);
+        for reply in [auth, wire::encode_header(Status::Ok as u8, 0).to_vec()] {
+            let mut header = [0u8; wire::HEADER_LEN];
+            socket.read_exact(&mut header).await.unwrap();
+            let (_, len) = wire::decode_header(&header);
+            socket.read_exact(&mut vec![0u8; len]).await.unwrap();
+            socket.write_all(&reply).await.unwrap();
+        }
+        hang_up.await.unwrap();
+    });
+    port
+}
+
+/// All the servers that ever said who they are may be gone from DNS, and those
+/// that took their place be down.
+#[tokio::test]
+async fn a_cluster_of_servers_that_never_answered_fails_calls() {
+    let (hang_up, told) = oneshot::channel();
+    let stuck = stuck_server(told).await;
+    let other = Served::bind_with(any(), "b", Options::new(b"t".to_vec()));
+    let both = vec![stuck, other.addr().port()];
+    let ns = NameServer::start(Records::Ports(both, 3600)).await;
+    let dns = ns.dns().refresh(TICK).remove_after(NonZeroU32::MIN);
+    let c = Cluster::builder(dns, |_, _| Tcp::new("t"))
+        .zone("a")
+        .connect()
+        .await
+        .unwrap();
+    // The first fills the way, so that the second is not sent.
+    let set = |key: &'static str, value: String| {
+        let c = c.clone();
+        tokio::spawn(async move { c.set(key, value).await })
+    };
+    let sent = set("big", "x".repeat(16 << 20));
+    tokio::time::sleep(TICK).await;
+    let unsent = set("k", "1".into());
+    tokio::time::sleep(TICK).await;
+    let down = serve().stop().await;
+    ns.set(Records::Ports(vec![down.port()], 3600));
+    until(|| c.zones().is_empty()).await;
+    hang_up.send(()).unwrap();
+    sent.await.unwrap().unwrap_err();
+    let err = unsent.await.unwrap().unwrap_err();
+    assert!(matches!(err, Error::Identity(_)), "{err:?}");
+    let err = c.get::<u8>("k").await.unwrap_err();
+    assert!(matches!(err, Error::Identity(_)), "{err:?}");
+    assert_eq!(c.node_for("k"), "");
+}
+
 #[tokio::test]
 async fn lookups_end_with_the_cluster() {
     let a = serve();

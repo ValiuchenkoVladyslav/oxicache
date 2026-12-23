@@ -208,6 +208,56 @@ fn the_time_a_save_takes_counts_against_ttls() {
     assert!(left <= 59_600, "{left}");
 }
 
+/// A wall clock an hour behind the one of the save: the hour is no longer to
+/// live for an entry, nor to refuse for a rate limit. The time of the file is
+/// asked only if there is none in it, as something may have touched it.
+#[test]
+fn a_wall_clock_set_back_extends_nothing() {
+    let _alone = TESTS.lock();
+    let d = Dir::new("set-back");
+    let c = Cache::for_tests(8 << 20, 1);
+    c.set_ex(b"k", b"v", 60_000).unwrap();
+    let bucket = [crate::Bucket {
+        key: b"b",
+        capacity: 1,
+        refill_us: 60_000_000,
+    }];
+    assert!(c.take_tokens(&bucket).unwrap().allowed());
+    c.save(&hold(&d)).unwrap();
+    let whole = std::fs::read(d.file()).unwrap();
+    let hour = Duration::from_secs(3_600);
+    for (ahead, stamped, touched) in [
+        (true, true, false),
+        (true, false, true),
+        (false, true, true),
+    ] {
+        std::fs::write(d.file(), &whole).unwrap();
+        let file = hold(&d).take().unwrap().unwrap();
+        if ahead {
+            // As a clock an hour ahead of this one would have left it.
+            let (mut header, _) = FileHeader::read(&file).unwrap();
+            header.wall += hour.as_millis() as i64;
+            file.write_all_at(&header.encode(), 0).unwrap();
+            let later = stamp(saved_at(&file) + hour.as_millis() as i64);
+            file.write_all_at(&later, FILE_HEADER as u64).unwrap();
+        }
+        if !stamped {
+            file.write_all_at(&[0; 8 + CRC], FILE_HEADER as u64)
+                .unwrap();
+        }
+        if touched {
+            file.set_modified(SystemTime::now() + hour).unwrap();
+        }
+        let mut c = Cache::for_tests(8 << 20, 1);
+        c.load(file).unwrap();
+        // The two clocks are read a moment apart, by the millisecond.
+        let left = c.ttl(b"k").unwrap().unwrap().get();
+        assert!((50_000..=60_100).contains(&left), "{left}");
+        let wait = c.take_tokens(&bucket).unwrap().retry_us;
+        assert!((50_000_000..=60_100_000).contains(&wait), "{wait}");
+    }
+}
+
 /// Such a directory takes the snapshot, but the names in it cannot be synced.
 #[test]
 fn a_directory_that_cannot_be_read_is_refused_at_once() {
@@ -424,6 +474,40 @@ fn damaged(raw: bool, value: impl Fn(usize) -> Vec<u8>) {
     }
 }
 
+/// A header and two chunks that say the file goes on to where no page ends
+/// any more. Only tmpfs has files long enough to hold the second.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_said_to_end_past_the_last_page() {
+    let path = format!("/dev/shm/oxicache-endless-{}", std::process::id());
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    std::fs::remove_file(&path).unwrap();
+    file.set_len(i64::MAX as u64).unwrap();
+    let header = FileHeader {
+        end: u64::MAX,
+        wall: 0,
+        cost: 0,
+        target: 0,
+        entries: 0,
+        chunk: 0,
+        page: 0,
+    };
+    file.write_all_at(&header.encode(), 0).unwrap();
+    let second = (1 << 63) - PAGE;
+    let first = second - PAGE - HEAD as u64;
+    for (at, len) in [(PAGE, first), (second, i64::MAX as u64)] {
+        let at = at + CRC as u64;
+        file.write_all_at(&len.to_le_bytes(), at).unwrap();
+    }
+    let loaded = Cache::for_tests(1 << 20, 1).load(file).unwrap();
+    assert_eq!((loaded.entries, loaded.damaged), (0, 2));
+}
+
 /// An entry with a chunk to itself is checked before it is stored too.
 #[test]
 fn a_damaged_long_value_is_left_out() {
@@ -484,6 +568,30 @@ fn one_holder_at_a_time() {
     assert_eq!(std::fs::read(first.partial()).unwrap(), b"being saved");
     drop(first);
     hold(&d);
+}
+
+/// A cache a little smaller loses what does not fit, not the first entry of
+/// every queue, which may be all there is.
+#[test]
+fn a_smaller_cache_keeps_what_fits() {
+    let _alone = TESTS.lock();
+    let d = Dir::new("smaller");
+    let c = Cache::for_tests(64 << 20, 1);
+    let value = vec![1; 31 << 20];
+    c.set(b"a", &value).unwrap();
+    c.set(b"b", &value).unwrap();
+    {
+        // One in each queue.
+        let mut q = c.shards[0].q.lock();
+        let e = q.pop(RECENT).unwrap();
+        q.promote(e);
+    }
+    c.save(&hold(&d)).unwrap();
+    let mut c = Cache::for_tests(60 << 20, 1);
+    let loaded = c.load(hold(&d).take().unwrap().unwrap()).unwrap();
+    assert_eq!((loaded.entries, loaded.left_out), (1, 1));
+    let q = c.shards[0].q.lock();
+    assert!(q.used() <= q.capacity);
 }
 
 /// Shards that are given more than they hold, as keys fall into others

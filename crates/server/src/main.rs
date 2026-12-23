@@ -4,7 +4,7 @@
 //! A missing token or an unparsable value fails startup like a bind error
 //! does: the message on stderr and a non-zero exit.
 
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::net::SocketAddr;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
@@ -115,7 +115,8 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("Error: {e}");
+            // Not `eprintln!`, which panics where stderr is gone.
+            let _ = writeln!(std::io::stderr(), "Error: {e}");
             ExitCode::FAILURE
         }
     }
@@ -129,6 +130,11 @@ fn run() -> Result<()> {
     // Before any thread starts, so every thread inherits the mask and the
     // signals stay pending for `sigwait` here.
     let signals = block_signals();
+    // A snapshot over the limit on file sizes (`ulimit -f`, `LimitFSIZE=`)
+    // is then a write that fails, as on a full disk, and not the end of the
+    // process with half a file left behind.
+    // SAFETY: a plain libc call; no handler is installed.
+    unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) };
     oxicache_wire::io::tune_allocator();
     init_logging();
 
@@ -188,11 +194,16 @@ fn run() -> Result<()> {
 
 /// Log to stdout what `RUST_LOG` asks for, or from `info` up without it; in
 /// colour only on a terminal, so that log files and collectors get plain text.
+/// A line that cannot be written is lost: reported on stderr, as it would be by
+/// default, it would end the process where that is gone too (`2>&1 | tee`), and
+/// at shutdown the snapshot with it.
 fn init_logging() {
     let filter = tracing_subscriber::EnvFilter::builder()
         .with_default_directive(tracing::Level::INFO.into())
         .from_env_lossy();
-    let log = tracing_subscriber::fmt().with_env_filter(filter);
+    let log = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .log_internal_errors(false);
     if std::io::stdout().is_terminal() {
         log.init();
     } else {
@@ -207,7 +218,7 @@ const OTHER_FILES: u64 = 64;
 /// Raise the soft limit on open files, often 1024, to what `max_conns`
 /// connections take; warn if the hard limit is below that.
 fn raise_file_limit(max_conns: NonZeroUsize, workers: NonZeroUsize) {
-    let want = max_conns.get() as u64 + 2 * workers.get() as u64 + OTHER_FILES;
+    let want = (max_conns.get() as u64).saturating_add(2 * workers.get() as u64 + OTHER_FILES);
     let mut l = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,

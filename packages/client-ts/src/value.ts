@@ -1,4 +1,9 @@
-import { Decoder, Encoder, ExtensionCodec } from "@msgpack/msgpack";
+import {
+  Decoder,
+  Encoder,
+  ExtensionCodec,
+  DecodeError as MsgpackError,
+} from "@msgpack/msgpack";
 
 /** Leaf types a value may contain. */
 export type Primitive =
@@ -86,6 +91,8 @@ interface DecoderInternals {
   decode(bytes: Uint8Array): unknown;
   decodeUtf8String(byteLength: number, headerOffset: number): string;
   decodeBinary(byteLength: number, headOffset: number): Uint8Array;
+  stateIsMapKey(): boolean;
+  stack: { top(): { map: object } };
   bytes: Uint8Array;
   view: DataView;
   pos: number;
@@ -93,13 +100,20 @@ interface DecoderInternals {
 type Options = { extensionCodec: ExtensionCodec };
 
 const BaseEncoder = Encoder as unknown as new (o: Options) => EncoderInternals;
-const BaseDecoder = Decoder as unknown as new (o: Options) => DecoderInternals;
+const BaseDecoder = Decoder as unknown as new (
+  o: Options & {
+    mapKeyConverter: (this: DecoderInternals, key: unknown) => string | number;
+  },
+) => DecoderInternals;
 
 class ValueEncoder extends BaseEncoder {
   override encodeObject(object: unknown, depth: number): void {
     if (typeof object === "bigint" && asInt64(object)) {
       // 0xcf for one at or above 0, 0xd3 below; the buffer is grown first.
       this.encodeBigInt64(object);
+    } else if (object instanceof Date && Number.isNaN(object.getTime())) {
+      // The library would write it as 1970.
+      throw new RangeError("an invalid Date cannot be stored");
     } else {
       super.encodeObject(object, depth);
     }
@@ -117,24 +131,42 @@ class ValueEncoder extends BaseEncoder {
  */
 const NATIVE_STRING_MIN = 16;
 
+/**
+ * Strings longer than this, in bytes, the library decodes with a `TextDecoder`
+ * of its own, which drops a leading byte order mark: never left to it.
+ */
+const LIBRARY_LOOP_MAX = 200;
+
 /** Keeps a leading byte order mark, which is part of the string. */
 const strings = new TextDecoder("utf-8", { ignoreBOM: true });
 
+const PROTO = "__proto__";
+/** What the decoder makes of that name as a key; see {@link propertyName}. */
+const PROTO_KEY = { name: PROTO };
+
 class ValueDecoder extends BaseDecoder {
+  // What it answers for a key goes to `propertyName` alone.
   override decodeUtf8String(byteLength: number, headerOffset: number): string {
+    if (byteLength === PROTO.length) {
+      const s = super.decodeUtf8String(byteLength, headerOffset);
+      return s === PROTO && this.stateIsMapKey()
+        ? (PROTO_KEY as unknown as string)
+        : s;
+    }
     const start = this.pos + headerOffset;
     const end = start + byteLength;
+    const isLong = byteLength > LIBRARY_LOOP_MAX;
     if (
       byteLength > NATIVE_STRING_MIN &&
       end <= this.bytes.length &&
       // Text in another script starts with a byte above ASCII, and Node reads
       // that more slowly than the loop does.
-      (this.bytes[start] as number) < 0x80
+      (isLong || (this.bytes[start] as number) < 0x80)
     ) {
       const s = strings.decode(this.bytes.subarray(start, end));
       // A replacement character may stand for a lone surrogate, which the
       // library writes in short strings and its own loop reads back.
-      if (!s.includes("\ufffd")) {
+      if (isLong || !s.includes("\ufffd")) {
         this.pos = end;
         return s;
       }
@@ -162,11 +194,41 @@ class ValueDecoder extends BaseDecoder {
   // from its own extension decoders, and ours never decodes a value.
 }
 
+/**
+ * What an object calls the entry of a map under `key`. The library's own takes
+ * strings and numbers alone, and an integer that is not a safe one, such as a
+ * `u64` of a Rust map, is a `bigint` here.
+ *
+ * The library refuses the key `__proto__`, since assigning it would set the
+ * object's prototype. An object can have it all the same, as `JSON.parse` shows,
+ * and one that was stored has to be read: made a property of its own first, it
+ * is one like any other.
+ */
+function propertyName(this: DecoderInternals, key: unknown): string | number {
+  if (typeof key === "string" || typeof key === "number") return key;
+  if (key === PROTO_KEY) {
+    Object.defineProperty(this.stack.top().map, PROTO, {
+      configurable: true,
+      enumerable: true,
+      value: undefined,
+      writable: true,
+    });
+    return PROTO;
+  }
+  if (typeof key === "bigint") return key.toString();
+  throw new MsgpackError(
+    `The type of key must be string or number but ${typeof key}`,
+  );
+}
+
 // Shared instances: the per-call `encode`/`decode` helpers build a fresh
 // Encoder (2 KiB buffer) or Decoder per value, costing more than small values
 // themselves. Reentrant use is safe: the library clones itself when re-entered.
 const encoder = new ValueEncoder({ extensionCodec: codec });
-const decoder = new ValueDecoder({ extensionCodec: codec });
+const decoder = new ValueDecoder({
+  extensionCodec: codec,
+  mapKeyConverter: propertyName,
+});
 
 /**
  * Encode a value as MessagePack (plain, readable by any decoder; `bigint` as

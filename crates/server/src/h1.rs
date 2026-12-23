@@ -34,6 +34,7 @@ const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Method {
     Get,
+    Head,
     Post,
     Other,
 }
@@ -518,6 +519,7 @@ fn parse_head<A: App>(buf: &mut &[u8], app: &A, keep: bool) -> Parsed {
     }
     let method = match req.method {
         Some("GET") => Method::Get,
+        Some("HEAD") => Method::Head,
         Some("POST") => Method::Post,
         _ => Method::Other,
     };

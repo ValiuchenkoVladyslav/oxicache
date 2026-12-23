@@ -6,6 +6,7 @@ mod common;
 use std::net::SocketAddr;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 
 use oxicache_client::{
@@ -776,6 +777,88 @@ async fn a_connection_that_falls_silent_is_lost() {
     assert_eq!(e.kind(), std::io::ErrorKind::TimedOut, "{e}");
     let took = start.elapsed();
     assert!(took >= silence * 2 && took < silence * 8, "{took:?}");
+}
+
+/// What was written to such a connection is not delivered once the network, or
+/// the server, is back: the caller has gone on to write something else.
+#[tokio::test]
+async fn a_write_that_failed_does_not_arrive_later() {
+    use tokio::io::AsyncReadExt;
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    // Most of what is sent waits at the client.
+    socket.set_recv_buffer_size(4096).unwrap();
+    socket.bind(any()).unwrap();
+    let listener = socket.listen(1).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stuck = tokio::spawn(async move {
+        let (mut stuck, _) = listener.accept().await.unwrap();
+        // AUTH and the ping of the connect.
+        for _ in 0..2 {
+            let op = read_request(&mut stuck).await.unwrap();
+            answer(&mut stuck, op).await.unwrap();
+        }
+        stuck
+    });
+    let silence = Duration::from_millis(200);
+    let c = Cluster::builder([addr], move |_, _| Tcp::new("t").silence(silence))
+        .connect()
+        .await
+        .unwrap();
+    let mut stuck = stuck.await.unwrap();
+    let before = "x".repeat(200_000);
+    let (first, second) = tokio::join!(c.set("k", &before), c.set("late", 1u8));
+    assert!(matches!(first, Err(Error::Closed)), "{first:?}");
+    assert!(matches!(second, Err(Error::Closed)), "{second:?}");
+    // The writer lets go of the socket when it is told.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut arrived = Vec::new();
+    let _ = stuck.read_to_end(&mut arrived).await;
+    assert!(!arrived.windows(4).any(|w| w == b"late"), "it was applied");
+}
+
+/// Over TLS too, where the socket is out of reach: the server is told that the
+/// connection was reset, not that it has ended.
+#[tokio::test]
+async fn a_silent_connection_over_tls_is_reset() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let server = Served::bind_with(any(), "a", tls_opts());
+    let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = relay.local_addr().unwrap();
+    let muted = Arc::new(AtomicBool::new(false));
+    let mute = muted.clone();
+    let end = tokio::spawn(async move {
+        let (mut client, _) = relay.accept().await.unwrap();
+        let mut up = tokio::net::TcpStream::connect(server.addr()).await.unwrap();
+        let (mut asked, mut answered) = ([0u8; 4096], [0u8; 4096]);
+        loop {
+            tokio::select! {
+                n = client.read(&mut asked) => match n {
+                    Ok(0) => return None,
+                    Ok(n) if !mute.load(Relaxed) => up.write_all(&asked[..n]).await.unwrap(),
+                    Ok(_) => {}
+                    Err(e) => return Some(e.kind()),
+                },
+                n = up.read(&mut answered) => {
+                    client.write_all(&answered[..n.unwrap()]).await.unwrap();
+                }
+            }
+        }
+    });
+    let tls = trusting("127.0.0.1");
+    let c = Cluster::builder([addr], move |_, _| {
+        Tcp::new("t")
+            .tls(tls.clone())
+            .silence(Duration::from_millis(200))
+    })
+    .connect()
+    .await
+    .unwrap();
+    c.set("k", 1u8).await.unwrap();
+    muted.store(true, Relaxed);
+    assert!(c.set("k", 2u8).await.is_err());
+    let end = tokio::time::timeout(Duration::from_secs(5), end).await;
+    let end = end.expect("the socket is closed").unwrap();
+    assert_eq!(end, Some(std::io::ErrorKind::ConnectionReset));
 }
 
 /// A large request has the time to get to the server.

@@ -313,7 +313,8 @@ impl Tcp {
     #[must_use]
     pub fn keepalive(mut self, interval: Duration) -> Self {
         assert!(!interval.is_zero(), "a zero keepalive would ping non-stop");
-        self.keepalive = interval;
+        // A year: one that no clock can add would be a panic.
+        self.keepalive = interval.min(Duration::from_secs(365 * 24 * 60 * 60));
         self
     }
 
@@ -348,8 +349,8 @@ pub struct Tls {
 }
 
 impl Tls {
-    /// Trust the CA certificates in the PEM file `ca`. TLS 1.3 only, like
-    /// the server.
+    /// Trust the CA certificates in the PEM file `ca`, one at least. TLS 1.3
+    /// only, like the server.
     pub fn trusting(ca: &Path) -> Result<Self> {
         use rustls_pki_types::CertificateDer;
         use rustls_pki_types::pem::PemObject;
@@ -360,6 +361,10 @@ impl Tls {
         let mut roots = rustls::RootCertStore::empty();
         for cert in CertificateDer::pem_file_iter(ca).map_err(read)? {
             roots.add(cert.map_err(read)?)?;
+        }
+        // Not left for the handshake, which would blame the server's certificate.
+        if roots.is_empty() {
+            return Err(read(rustls_pki_types::pem::Error::NoItemsFound));
         }
         // rustls 0.23.48 deprecates ring for lacking post-quantum key exchange;
         // kept until ring is replaced on purpose.
@@ -621,9 +626,13 @@ impl Conn {
             #[cfg(unix)]
             Socket::Unix(s) => {
                 let (r, w) = s.into_split();
-                return Ok(Self::spawn(r, w, tcp, setbacks.clone()));
+                return Ok(Self::spawn(r, w, None, tcp, setbacks.clone()));
             }
         };
+        let stream = stream.into_std()?;
+        // For `forget_unsent`, which is worth less than the connection.
+        let handle = stream.try_clone().ok();
+        let stream = TcpStream::from_std(stream)?;
 
         if let Some(tls) = &tcp.tls {
             let name = match &tls.server_name {
@@ -634,15 +643,21 @@ impl Conn {
             let tls = TlsConnector::from(tls.config.clone());
             let stream = in_time(tls.connect(name, stream)).await?;
             let (r, w) = tokio::io::split(stream);
-            Ok(Self::spawn(r, w, tcp, setbacks.clone()))
+            Ok(Self::spawn(r, w, handle, tcp, setbacks.clone()))
         } else {
             let (r, w) = stream.into_split();
-            Ok(Self::spawn(r, w, tcp, setbacks.clone()))
+            Ok(Self::spawn(r, w, handle, tcp, setbacks.clone()))
         }
     }
 
-    /// Start the I/O tasks on a connected stream.
-    fn spawn<R, W>(r: R, w: W, tcp: &Tcp, setbacks: Arc<AtomicU64>) -> Arc<Self>
+    /// Start the I/O tasks on a connected stream, that of the socket `handle`.
+    fn spawn<R, W>(
+        r: R,
+        w: W,
+        handle: Option<std::net::TcpStream>,
+        tcp: &Tcp,
+        setbacks: Arc<AtomicU64>,
+    ) -> Arc<Self>
     where
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
@@ -667,6 +682,7 @@ impl Conn {
         ));
         let reader = tokio::spawn(read_loop(
             r,
+            handle,
             pending_rx,
             tcp.silence,
             stop_tx,
@@ -869,7 +885,8 @@ pub(crate) enum Started {
 }
 
 /// A request that was not sent, since the server at the address is not the
-/// one it was meant for any more: its body.
+/// one it was meant for any more, or since its connection was lost and it was
+/// to be tried [once](Client::finish): its body.
 pub(crate) struct Moved(pub(crate) Body);
 
 /// The connection supervisor. `link` is all the hot path touches (one read
@@ -1273,8 +1290,8 @@ impl Client {
     /// See a request that [`start`](Self::start) took on through.
     ///
     /// It is re-issued once if its connection is lost and it was never
-    /// written or is a read, unless `once`, for one that a later request may
-    /// have been made on the strength of. A write or delete that may have
+    /// written or is a read. With `once` an unsent one is handed back instead, for
+    /// the caller to see whether a later request may overtake it. A write or delete that may have
     /// reached the server is not repeated, so its answer is never one its own
     /// first copy caused. Only a read keeps a copy of its body for that (a
     /// key, inline); an unsent request's body comes back from the connection.
@@ -1298,7 +1315,8 @@ impl Client {
         let again = match answered(reply).await {
             Ok(Err(Error::Closed)) => read,
             Ok(res) => return Ok(res),
-            Err(Unsent(again)) => again.filter(|_| !once),
+            Err(Unsent(Some(body))) if once => return Err(Moved(body)),
+            Err(Unsent(again)) => again,
         };
         let Some(body) = again else {
             return Ok(Err(Error::Closed));
@@ -1955,6 +1973,16 @@ async fn write_requests<W: AsyncWrite + Unpin>(
     }
 }
 
+/// Have the system drop what it has yet to deliver when the socket is closed.
+/// It would go on trying for minutes otherwise, and once the network is back
+/// the server would get writes that failed long ago, over the later ones it was
+/// sent on another connection.
+fn forget_unsent(handle: Option<std::net::TcpStream>) {
+    if let Some(Ok(socket)) = handle.map(TcpStream::from_std) {
+        let _ = socket.set_zero_linger();
+    }
+}
+
 /// Reads responses and hands each to the oldest pending caller, until the
 /// stream ends, brings nothing for `silence` while someone waits, or the
 /// writer stops (`writer_gone` resolves). Records why
@@ -1962,6 +1990,7 @@ async fn write_requests<W: AsyncWrite + Unpin>(
 /// that is what wakes the callers who then ask.
 async fn read_loop<R: AsyncRead + Unpin>(
     mut r: R,
+    handle: Option<std::net::TcpStream>,
     mut pending: mpsc::UnboundedReceiver<Written>,
     silence: Duration,
     stop: oneshot::Sender<()>,
@@ -2035,6 +2064,7 @@ async fn read_loop<R: AsyncRead + Unpin>(
                         let limit = silence + Duration::from_secs((sent / SLOWEST) as u64);
                         // It may have been sent right before the first look.
                         if look * (quiet - 1) >= limit {
+                            forget_unsent(handle);
                             break Failure::Io(
                                 std::io::ErrorKind::TimedOut,
                                 format!("the server said nothing for {limit:?}"),
@@ -2194,7 +2224,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_write_fails_the_call_though_the_peer_stays() {
         let (r, _peer) = tokio::io::duplex(64);
-        let conn = Conn::spawn(r, Broken, &Tcp::new("t"), Arc::new(AtomicU64::new(0)));
+        let conn = Conn::spawn(r, Broken, None, &Tcp::new("t"), Arc::new(AtomicU64::new(0)));
         let sent =
             tokio::time::timeout(Duration::from_secs(5), conn.send(Op::Ping, Body::copy(b"")))
                 .await

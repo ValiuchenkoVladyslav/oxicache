@@ -3,8 +3,9 @@
 //! built on the `oxicache-client` library, and its stats from the HTTP
 //! listener's `/metrics`.
 
+use std::borrow::Cow;
 use std::fmt::Display;
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -23,7 +24,8 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
 struct Args {
     /// Server address, `host:port`, or the absolute path of its Unix socket;
     /// with --tls-ca the host is also the name the server's certificate must
-    /// be issued for.
+    /// be issued for. Commands go to this one server: in a cluster it has its
+    /// share of the keys, and its zone's copy of them.
     #[arg(long, env = "OXICACHE_ADDR", default_value = "127.0.0.1:4433")]
     addr: String,
     /// Shared secret presented on every connection.
@@ -171,7 +173,7 @@ struct BenchOpts {
           value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
     keys: usize,
     /// Fraction of requests that are sets (rest are gets).
-    #[arg(long, default_value_t = 0.1)]
+    #[arg(long, default_value_t = 0.1, value_parser = parse_ratio)]
     write_ratio: f64,
     #[arg(long, default_value_t = 10)]
     seconds: u64,
@@ -187,10 +189,44 @@ struct BenchOpts {
 /// an error.
 fn say(text: &str) -> Result<()> {
     let mut out = std::io::stdout().lock();
+    let text = shown(text, &out);
     match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
         Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(e.into()),
         _ => Ok(()),
     }
+}
+
+/// Write an error's line to stderr. One that cannot be written is lost, where
+/// `eprintln!` would end the process, and with it the answers yet to be printed.
+fn complain(e: impl Display) {
+    let mut err = std::io::stderr().lock();
+    let line = format!("Error: {e}\n");
+    let _ = err.write_all(shown(&line, &err).as_bytes());
+}
+
+/// `text` as `out` is to be given it.
+fn shown<'a>(text: &'a str, out: &impl IsTerminal) -> Cow<'a, str> {
+    match out.is_terminal() {
+        true => for_terminal(text),
+        false => text.into(),
+    }
+}
+
+/// `text` with its control characters escaped, but for line ends and tabs. What
+/// is cached may come from anyone, and could otherwise rewrite the screen.
+fn for_terminal(text: &str) -> Cow<'_, str> {
+    let acts = |c: char| c.is_control() && !matches!(c, '\n' | '\t');
+    if !text.contains(acts) {
+        return text.into();
+    }
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match acts(c) {
+            true => out.extend(c.escape_default()),
+            false => out.push(c),
+        }
+    }
+    out.into()
 }
 
 /// One `key: answer` line per key that got one, on stdout; the others' errors
@@ -206,7 +242,7 @@ fn report<K: Display, T>(
         match answer {
             Ok(v) => out.push_str(&format!("{k}: {}\n", show(v))),
             Err(e) => {
-                eprintln!("Error: {k}: {e}");
+                complain(format_args!("{k}: {e}"));
                 failed += 1;
             }
         }
@@ -269,6 +305,14 @@ fn parse_duration(s: &str) -> std::result::Result<Duration, String> {
     Ok(Duration::from_millis(ms))
 }
 
+/// A fraction, from 0 to 1: a percentage would otherwise be all writes.
+fn parse_ratio(s: &str) -> std::result::Result<f64, String> {
+    match s.parse() {
+        Ok(r) if (0.0..=1.0).contains(&r) => Ok(r),
+        _ => Err("not a fraction from 0 to 1".into()),
+    }
+}
+
 /// Runs `one` for a single item, or puts every one in a batch with `add`:
 /// one round trip either way. An error of a single item, or of the batch as
 /// a whole, is the command's; items of a batch can fail one by one.
@@ -296,7 +340,7 @@ async fn main() -> ExitCode {
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("Error: {e}");
+            complain(e);
             ExitCode::FAILURE
         }
     }
@@ -536,9 +580,24 @@ fn tls_for(host: &str, ca: Option<&std::path::Path>) -> Result<Option<Tls>> {
 /// Largest report read; the real ones are a few KiB.
 const MAX_REPORT: usize = 1 << 20;
 
+/// How long a report may take: a server that accepts and says nothing would
+/// otherwise be waited for without end.
+const REPORT_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// `GET path` (`/metrics`, `/hotkeys`) from the HTTP listener at `addr`, its
 /// body as text.
 async fn fetch(
+    path: &str,
+    addr: &str,
+    ca: Option<&std::path::Path>,
+    token: &[u8],
+) -> Result<String> {
+    tokio::time::timeout(REPORT_TIMEOUT, report_at(path, addr, ca, token))
+        .await
+        .map_err(|_| format!("{addr}: no answer in {REPORT_TIMEOUT:?}"))?
+}
+
+async fn report_at(
     path: &str,
     addr: &str,
     ca: Option<&std::path::Path>,
@@ -743,7 +802,8 @@ async fn bench(addr: &str, tls: Option<Tls>, token: &[u8], opts: BenchOpts) -> R
     tokio::spawn({
         let stop = stop.clone();
         async move {
-            tokio::time::sleep_until((start + Duration::from_secs(seconds)).into()).await;
+            // Not `start` plus it: that overflows for a run without an end.
+            tokio::time::sleep(Duration::from_secs(seconds)).await;
             stop.store(true, Relaxed);
         }
     });
@@ -768,6 +828,7 @@ async fn bench(addr: &str, tls: Option<Tls>, token: &[u8], opts: BenchOpts) -> R
                 let read_bytes = batch * (key_len + 8);
                 let mut ks: Vec<&[u8]> = Vec::with_capacity(batch);
                 let mut slots = Vec::with_capacity(batch);
+                let mut stored = Vec::with_capacity(batch);
                 // Tallied per task and summed at the end: counters shared
                 // by every task would be lines the bench threads take turns
                 // writing, on every request. `gets` counts keys read: the
@@ -798,13 +859,19 @@ async fn bench(addr: &str, tls: Option<Tls>, token: &[u8], opts: BenchOpts) -> R
                         let mut b =
                             Batch::with_capacity(if write { write_bytes } else { read_bytes });
                         if write {
+                            stored.clear();
                             for k in &ks {
-                                match ttl {
+                                stored.push(match ttl {
                                     Some(ttl) => b.set_ex_early(k, value.as_str(), ttl, early)?,
                                     None => b.set(k, value.as_str())?,
-                                };
+                                });
                             }
-                            client.batch(b).await?;
+                            let out = client.batch(b).await?;
+                            // A refused item is an error, as it is alone, and
+                            // not a request to count.
+                            for &s in &stored {
+                                out.get(s)?;
+                            }
                         } else {
                             slots.clear();
                             for k in &ks {
@@ -845,6 +912,13 @@ async fn bench(addr: &str, tls: Option<Tls>, token: &[u8], opts: BenchOpts) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_terminal_is_shown_control_characters_and_not_told_them() {
+        let (line, title) = ("a\tb é\n", "\u{1b}]0;x\u{7}\r\u{9b}2J");
+        assert_eq!(for_terminal(line), line);
+        assert_eq!(for_terminal(title), r"\u{1b}]0;x\u{7}\r\u{9b}2J");
+    }
 
     /// Every key is `key_len` long, so the stride finds each one whole.
     #[test]

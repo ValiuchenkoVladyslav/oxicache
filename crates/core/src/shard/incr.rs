@@ -265,6 +265,25 @@ mod tests {
         assert_eq!(c.incr(b"k", 1, 0), Ok(2));
     }
 
+    /// A key long enough that its counter's chunk may come from freed memory
+    /// of a longer class.
+    #[test]
+    fn a_counter_of_a_long_key_counts() {
+        let c = Cache::for_tests(16 << 20, 1);
+        for i in 0..64u32 {
+            c.set(&i.to_le_bytes(), &[0; 9_100]).unwrap();
+        }
+        for i in 0..64u32 {
+            c.del(&i.to_le_bytes());
+        }
+        for _ in 0..8 {
+            epoch::pin().flush();
+        }
+        let key = [b'k'; 9_000];
+        assert_eq!(c.incr(&key, 1, 0), Ok(1));
+        assert_eq!(c.incr(&key, 1, 0), Ok(2));
+    }
+
     /// A counter never takes a larger chunk than its plain value would,
     /// whatever its key's length and the numbers before; and one from 0 up
     /// is changed where it is unless that takes another chunk.

@@ -7,13 +7,14 @@ mod common;
 use std::collections::BTreeMap;
 use std::future::IntoFuture;
 use std::net::SocketAddr;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
+use std::sync::Arc;
 use std::time::Duration;
 
 use oxicache_client::{
     Batch, Bucket, Cluster, Error, Expiry, Failover, Lease, LeaseToken, Tcp, Tokens,
 };
-use oxicache_server::Options;
+use oxicache_server::{Cache, Options, Server};
 use oxicache_wire::{self as wire, Op};
 use tokio::net::TcpListener;
 
@@ -235,6 +236,97 @@ async fn a_change_whose_answer_is_lost_leaves_no_stale_copy() {
         assert_eq!(held(&[other.addr()], "n").await, [None]);
         // It is let back in.
         c.ping().await.unwrap();
+    }
+}
+
+/// Nor does one whose deletes elsewhere are lost with a connection.
+#[tokio::test]
+async fn a_delete_of_a_copy_that_is_lost_is_repeated() {
+    let (a, b) = (serve("a"), serve("b"));
+    let (via, way) = gate(b.addr()).await;
+    let c = Cluster::builder([a.addr(), via], |_, _| Tcp::new("t"))
+        .zone("a")
+        .connect()
+        .await
+        .unwrap();
+    for in_batch in [false, true] {
+        c.set("n", 1i64).await.unwrap();
+        c.flush().await;
+        way.send_replace(Way::Stuck);
+        let taken = if in_batch {
+            let mut batch = Batch::new();
+            let slot = batch.getdel::<i64>("n");
+            c.batch(batch).await.unwrap().get(slot)
+        } else {
+            c.getdel::<i64>("n").await
+        };
+        assert_eq!(taken.unwrap(), Some(1));
+        way.send_replace(Way::Cut);
+        c.flush().await;
+        assert_eq!(held(&[a.addr(), b.addr()], "n").await, [None; 2]);
+    }
+}
+
+/// However much of what may be queued to a server the lost ones took.
+#[tokio::test]
+async fn many_deletes_of_copies_that_are_lost_are_repeated() {
+    let cache = || Cache::new(NonZeroUsize::new(256 << 20).unwrap(), NonZeroUsize::MIN);
+    let [a, b] = ["a", "b"].map(|zone| {
+        let opts = Options::new(b"t".to_vec()).identity(zone, zone);
+        Server::bind(any(), Arc::new(cache()), opts)
+            .unwrap()
+            .start()
+    });
+    let (via, way) = gate(b.local_addr()).await;
+    let c = Cluster::builder([a.local_addr(), via], |_, _| Tcp::new("t"))
+        .zone("a")
+        .connect()
+        .await
+        .unwrap();
+    // Over half of the limit.
+    let key = |i| format!("{i}:{}", "x".repeat(60_000));
+    let (mut set, mut take) = (Batch::new(), Batch::new());
+    for i in 0..600 {
+        set.set(key(i), 1i64).unwrap();
+        take.getdel::<i64>(key(i));
+    }
+    c.batch(set).await.unwrap();
+    c.flush().await;
+    let copy = || async { held(&[b.local_addr()], &key(0)).await };
+    assert_eq!(copy().await, [Some(1)]);
+    way.send_replace(Way::Stuck);
+    c.batch(take).await.unwrap();
+    way.send_replace(Way::Cut);
+    c.flush().await;
+    assert_eq!(copy().await, [None]);
+}
+
+/// Or whose server is another one by now, which has copies of its own.
+#[tokio::test]
+async fn a_delete_of_a_copy_goes_to_the_server_that_is_there_now() {
+    let a = serve("a");
+    for in_batch in [false, true] {
+        let b = serve_as("before", "b");
+        // One failure drops a server for longer than this takes.
+        let retry = Duration::from_secs(60);
+        let c = client(&[a.addr(), b.addr()], "a", retry).await;
+        c.set("n", 1i64).await.unwrap();
+        c.flush().await;
+        let addr = b.stop().await;
+        let b = Served::bind_as(addr, "after", "b", Options::new(b"t".to_vec()));
+        put(addr, "n", 1).await;
+        // The client has seen its connection go; the delete opens the next.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        if in_batch {
+            let mut batch = Batch::new();
+            batch.incr("n", 1);
+            c.batch(batch).await.unwrap();
+        } else {
+            c.incr("n", 1).await.unwrap();
+        }
+        c.flush().await;
+        assert_eq!(held(&[a.addr(), addr], "n").await, [Some(2), None]);
+        b.stop().await;
     }
 }
 
@@ -820,6 +912,69 @@ async fn a_lease_set_does_not_overtake_what_came_after_it() {
     }
 }
 
+/// A call at home meanwhile only keeps the value of another zone's lease from the
+/// others if it changed the key, which home takes a while to say.
+#[tokio::test]
+async fn a_lease_set_waits_for_what_home_decides() {
+    let (_servers, addrs) = each(&["a", "b"]);
+    let via = slow(addrs[0], Duration::from_millis(50)).await;
+    let c = client(&[via, addrs[1]], "b", HOUR).await;
+    let add = async |key: &str, in_batch: bool| {
+        if !in_batch {
+            return c.set(key, 2i64).if_absent().await.unwrap();
+        }
+        let mut batch = Batch::new();
+        let slot = batch.add(key, 2i64).unwrap();
+        c.batch(batch).await.unwrap().get(slot).unwrap()
+    };
+    for in_batch in [false, true] {
+        // Refused, and as well if nobody waits to hear it.
+        for given_up in [false, true] {
+            put(addrs[0], "k", 0).await;
+            let token = win(&c, "k").await;
+            let limit = if given_up { Duration::ZERO } else { HOUR };
+            let (set, added) = tokio::join!(
+                c.set("k", 1i64).lease(token).into_future(),
+                tokio::time::timeout(limit, add("k", in_batch))
+            );
+            assert!(set.unwrap());
+            assert_eq!(added.ok(), (!given_up).then_some(false));
+            c.flush().await;
+            assert_eq!(held(&addrs, "k").await, [Some(1); 2], "{given_up}");
+            c.del("k").await.unwrap();
+        }
+
+        // Taken: home has the last word.
+        let token = win(&c, "k").await;
+        let set = c.set("k", 1i64).lease(token).into_future();
+        let (set, added) = tokio::join!(set, add("k", in_batch));
+        assert_eq!((set.unwrap(), added), (true, true));
+        c.flush().await;
+        assert_eq!(held(&addrs, "k").await, [Some(2), None]);
+        c.del("k").await.unwrap();
+
+        // Refused, and written over by a later write.
+        put(addrs[0], "k", 0).await;
+        let token = win(&c, "k").await;
+        let set = c.set("k", 1i64).lease(token).into_future();
+        let (set, added, last) =
+            tokio::join!(set, add("k", in_batch), c.set("k", 3i64).into_future());
+        assert_eq!((set.unwrap(), added), (true, false));
+        last.unwrap();
+        c.flush().await;
+        assert_eq!(held(&addrs, "k").await, [Some(3); 2]);
+        c.del("k").await.unwrap();
+    }
+
+    // One that finds nothing to take.
+    let token = win(&c, "k").await;
+    let set = c.set("k", 1i64).lease(token).into_future();
+    let (set, taken) = tokio::join!(set, c.getdel::<i64>("k"));
+    assert_eq!((set.unwrap(), taken.unwrap()), (true, None));
+    c.flush().await;
+    assert_eq!(held(&addrs, "k").await, [Some(1); 2]);
+}
+
 /// Nor does one that is made on another thread, where it can come between any
 /// two steps of the delete.
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
@@ -875,6 +1030,121 @@ async fn a_batch_given_up_does_not_undo_a_later_delete() {
     }
 }
 
+/// How a [`gate`] is.
+#[derive(Clone, Copy, PartialEq)]
+enum Way {
+    Open,
+    Stuck,
+    Cut,
+}
+
+/// A way to `to` that lets nothing through any more once it is `Stuck`, and
+/// hangs up when it is `Cut` then. It is open again to who connects next.
+async fn gate(to: SocketAddr) -> (SocketAddr, tokio::sync::watch::Sender<Way>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let way = tokio::sync::watch::Sender::new(Way::Open);
+    let set = way.clone();
+    tokio::spawn(async move {
+        loop {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let mut server = tokio::net::TcpStream::connect(to).await.unwrap();
+            set.send_replace(Way::Open);
+            let mut way = set.subscribe();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut client, &mut server) => return,
+                    _ = way.wait_for(|w| *w != Way::Open) => {}
+                }
+                let _ = way.wait_for(|w| *w == Way::Cut).await;
+            });
+        }
+    });
+    (addr, way)
+}
+
+/// A request that its connection never sent is sent again on the next one: not
+/// behind what was asked later, if its caller gave up on it, and else such that
+/// the zones agree on which was last.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_request_sent_again_undoes_no_later_write() {
+    let (_servers, addrs) = each(&["a", "b"]);
+    for first in ["set", "batch", "getdel", "set and add"] {
+        let (via, way) = gate(addrs[0]).await;
+        let c = Cluster::builder([via, addrs[1]], |_, _| Tcp::new("t"))
+            .zone("a")
+            .connect()
+            .await
+            .unwrap();
+        c.set("k", 0i64).await.unwrap();
+        c.flush().await;
+        way.send_replace(Way::Stuck);
+        let spawn_set = |key: &'static str, value: String| {
+            let c = c.clone();
+            tokio::spawn(async move { c.set(key, value).await })
+        };
+        let sent = || tokio::time::sleep(Duration::from_millis(50));
+        // Fills the way, so that the rest stays with the client.
+        let stuck = spawn_set("big", "x".repeat(16 << 20));
+        sent().await;
+        let limit = Duration::from_millis(50);
+        let mut waits = None;
+        match first {
+            "set" => waits = Some(spawn_set("k", "1".into())),
+            "batch" => {
+                let mut batch = Batch::new();
+                batch.set("k", "1").unwrap();
+                let given_up = tokio::time::timeout(limit, c.batch(batch)).await;
+                given_up.map(drop).unwrap_err();
+            }
+            "getdel" => {
+                let given_up = tokio::time::timeout(limit, c.getdel::<i64>("k")).await;
+                given_up.map(drop).unwrap_err();
+            }
+            _ => {
+                let mut batch = Batch::new();
+                batch.set("k", "1").unwrap();
+                batch.add("k", "3").unwrap();
+                // Takes longer to be sent again than what comes after it.
+                for i in 0..20_000 {
+                    batch.del(format!("other:{i}"));
+                }
+                let c = c.clone();
+                let batch = async move { c.batch(batch).await.map(drop) };
+                waits = Some(tokio::spawn(batch));
+            }
+        }
+        sent().await;
+        let second = spawn_set("k", "2".into());
+        sent().await;
+        way.send_replace(Way::Cut);
+        stuck.await.unwrap().unwrap_err();
+        second.await.unwrap().unwrap();
+        let overlapped = waits.is_some();
+        if let Some(waits) = waits {
+            waits.await.unwrap().unwrap();
+        }
+        // What is still done of the first is not something to wait for.
+        sent().await;
+        c.flush().await;
+        let mut held = Vec::new();
+        for &addr in &addrs {
+            held.push(direct(addr).await.get::<String>("k").await.unwrap());
+        }
+        if overlapped {
+            // After a call at home there may be no other copy.
+            let alike = held[0] == held[1] || first == "set and add" && held[1].is_none();
+            assert!(held[0].is_some() && alike, "{first}: {held:?}");
+        } else {
+            // The other zone may have lost its copy, but has no other.
+            assert_eq!(held[0].as_deref(), Some("2"), "{first}");
+            assert_ne!(held[1].as_deref(), Some("1"), "{first}");
+            let got = c.get::<String>("k").await.unwrap();
+            assert_eq!(got.as_deref(), Some("2"), "{first}");
+        }
+    }
+}
+
 /// A call whose server turned out to be another finds out who has the key now,
 /// which others need too: they do not wait for this caller to go on.
 #[tokio::test]
@@ -908,4 +1178,112 @@ async fn a_moved_call_left_unpolled_holds_up_no_other() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     drop(left);
+}
+
+/// Two tasks that share a client write a key at once: whichever was last, it
+/// was last in every zone, as with a single server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writes_at_once_leave_the_zones_alike() {
+    let (_servers, addrs) = each(&["a", "b"]);
+    let c = client(&addrs, "a", HOUR).await;
+    let (a, b) = (direct(addrs[0]).await, direct(addrs[1]).await);
+    for i in 0..600 {
+        let key = format!("k{i}");
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let writers = [1i64, 2].map(|v| {
+            let (c, key, barrier) = (c.clone(), key.clone(), barrier.clone());
+            tokio::spawn(async move {
+                barrier.wait().await;
+                if i % 2 == 0 {
+                    return c.set(&key, v).await.unwrap();
+                }
+                let mut batch = Batch::new();
+                batch.set(&key, v).unwrap();
+                c.batch(batch).await.map(drop).unwrap();
+            })
+        });
+        for w in writers {
+            w.await.unwrap();
+        }
+        c.flush().await;
+        let (in_a, in_b) = (a.get::<i64>(&key).await, b.get::<i64>(&key).await);
+        assert_eq!(in_a.unwrap(), in_b.unwrap(), "{key}");
+    }
+}
+
+/// And one of them that is a change at home: what copies the other zones have
+/// then are not older than that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_and_a_change_at_home_at_once_leave_no_stale_copy() {
+    let zones: Vec<_> = (0..24).map(|i| format!("z{i:02}")).collect();
+    let (_servers, addrs) = each(&zones.iter().map(|z| &**z).collect::<Vec<_>>());
+    let c = client(&addrs, "z00", HOUR).await;
+    let (home, last) = (direct(addrs[0]).await, direct(addrs[23]).await);
+    for i in 0..500 {
+        let in_batch = i % 2 == 1;
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let set = {
+            let (c, barrier) = (c.clone(), barrier.clone());
+            tokio::spawn(async move {
+                barrier.wait().await;
+                let mut batch = Batch::new();
+                batch.set("n", 100i64).unwrap();
+                match in_batch {
+                    true => c.batch(batch).await.map(drop),
+                    false => c.set("n", 100i64).await,
+                }
+            })
+        };
+        barrier.wait().await;
+        let mut batch = Batch::new();
+        batch.incr("n", 1);
+        match in_batch {
+            true => drop(c.batch(batch).await.unwrap()),
+            false => drop(c.incr("n", 1).await.unwrap()),
+        }
+        set.await.unwrap().unwrap();
+        c.flush().await;
+        if let Some(copy) = last.get::<i64>("n").await.unwrap() {
+            assert_eq!(home.get("n").await.unwrap(), Some(copy), "{i}");
+        }
+    }
+}
+
+/// `flush` waits for what was behind when it was called, not for what others
+/// go on to write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn flush_ends_while_others_go_on_writing() {
+    let (a, b) = (serve("a"), serve("b"));
+    let far = slow(b.addr(), Duration::from_millis(5)).await;
+    let c = client(&[a.addr(), far], "a", HOUR).await;
+    let writer = tokio::spawn({
+        let c = c.clone();
+        async move {
+            loop {
+                c.set("other", 0).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    c.set("mine", 1).await.unwrap();
+    let flushed = tokio::time::timeout(Duration::from_secs(5), c.flush()).await;
+    assert_eq!(held(&[b.addr()], "mine").await, [Some(1)]);
+    writer.abort();
+    flushed.expect("still waits, though `mine` is in every zone");
+}
+
+/// `flush` waits for what calls that were given up still have to tell the other
+/// zones.
+#[tokio::test]
+async fn flush_waits_for_calls_given_up() {
+    let (a, b) = (serve("a"), serve("b"));
+    let far = slow(a.addr(), Duration::from_millis(100)).await;
+    let c = client(&[far, b.addr()], "b", HOUR).await;
+    c.set("n", 1).await.unwrap();
+    c.flush().await;
+    let call = tokio::time::timeout(Duration::from_millis(20), c.incr("n", 1).into_future());
+    call.await.unwrap_err();
+    c.flush().await;
+    assert_eq!(held(&[a.addr(), b.addr()], "n").await, [Some(2), None]);
 }

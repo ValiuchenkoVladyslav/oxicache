@@ -118,7 +118,8 @@ struct FileHeader {
     /// Where the last chunk ends.
     end: u64,
     /// Wall clock less the clock deadlines are kept on, in milliseconds: a
-    /// deadline means the same moment after a reboot, or on another host.
+    /// deadline means the same moment after a reboot, or on another host,
+    /// unless the wall clock was set back (see [`Cache::load`]).
     wall: i64,
     /// What the entries were charged.
     cost: u64,
@@ -138,6 +139,32 @@ struct FileHeader {
 const FILE_HEADER: usize = 6 * 8 + CRC;
 /// The same in the version before.
 const FILE_HEADER_1: usize = 5 * 8 + CRC;
+
+/// The wall clock at the save, in milliseconds, and its CRC. Behind the
+/// header in what is left of its page: servers from before it was there pass
+/// over it, and their files have none.
+fn stamp(saved: i64) -> [u8; 8 + CRC] {
+    let mut b = [0; 8 + CRC];
+    let (time, crc) = b.split_at_mut(8);
+    time.copy_from_slice(&saved.to_le_bytes());
+    crc.copy_from_slice(&crc32fast::hash(time).to_le_bytes());
+    b
+}
+
+/// When `file` was saved, by the wall clock of the server that did: in
+/// milliseconds, 0 if nothing tells.
+fn saved_at(file: &File) -> i64 {
+    let mut b = [0; 8 + CRC];
+    if file.read_exact_at(&mut b, FILE_HEADER as u64).is_ok() {
+        let saved = i64::from_le_bytes(b[..8].try_into().unwrap());
+        if b == stamp(saved) {
+            return saved;
+        }
+    }
+    // Near enough, unless something has touched it since.
+    let written = file.metadata().and_then(|m| m.modified());
+    written.map_or(0, millis)
+}
 
 impl FileHeader {
     fn encode(&self) -> [u8; FILE_HEADER] {
@@ -275,10 +302,10 @@ fn malformed() -> io::Error {
     io::Error::new(ErrorKind::InvalidData, "the snapshot is damaged")
 }
 
-/// The wall clock less a reading of the deadlines' clock.
-fn wall_less(now: u64) -> i64 {
-    let wall = SystemTime::now().duration_since(UNIX_EPOCH);
-    wall.map_or(0, |d| d.as_millis() as i64) - now as i64
+/// `t` in milliseconds since 1970.
+fn millis(t: SystemTime) -> i64 {
+    t.duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
 }
 
 fn threads(capacity: usize) -> usize {
@@ -745,7 +772,8 @@ impl Source<'_> {
     /// Where the page ends that a chunk's last record ends in at `to`: up to
     /// there the file is this chunk's.
     fn chunk_end(&self, to: u64) -> u64 {
-        to.next_multiple_of(self.page)
+        // A header can put the end where no page ends any more.
+        to.checked_next_multiple_of(self.page).unwrap_or(u64::MAX)
     }
 
     /// Give back the storage of the file's whole pages from `from` to `to`,
@@ -847,7 +875,7 @@ impl Cache {
         // Both clocks at once: read when the header is written, the wall
         // clock would add the time the save took to every deadline.
         let now = self.now();
-        let wall = wall_less(now);
+        let saved = millis(SystemTime::now());
         #[cfg(all(test, not(miri)))]
         std::thread::sleep(tests::SAVE_TAKES.get());
         let (target, capacity) = self.shards.iter().fold((0, 0), |(t, c), s| {
@@ -916,7 +944,7 @@ impl Cache {
         }
         let header = FileHeader {
             end,
-            wall,
+            wall: saved - now as i64,
             cost,
             target: (target << 16) / capacity.max(1),
             entries,
@@ -924,6 +952,7 @@ impl Cache {
             page: PAGE,
         };
         file.write_all_at(&header.encode(), 0)?;
+        file.write_all_at(&stamp(saved), FILE_HEADER as u64)?;
         // The last chunk's page, whole.
         file.set_len(end)?;
         Ok(Saved {
@@ -940,9 +969,10 @@ impl Cache {
     /// eviction, as a smaller cache does, and any too large for a shard.
     ///
     /// Entries are taken as they were written: those that have expired
-    /// since are loaded and go as expired entries do. Damaged parts of the
-    /// file are left out. On an error, which is where the rest of it cannot
-    /// be made out, the entries loaded before stay.
+    /// since are loaded and go as expired entries do. Where the wall clock is
+    /// behind the time of the save, no time counts as passed since.
+    /// Damaged parts of the file are left out. On an error, which is where
+    /// the rest of it cannot be made out, the entries loaded before stay.
     pub fn load(&mut self, file: File) -> io::Result<Loaded> {
         let (header, start) = FileHeader::read(&file)?;
         let over = header.cost.saturating_sub(self.capacity as u64);
@@ -962,6 +992,11 @@ impl Cache {
             }
         }
         read_ahead(&file);
+        // A clock behind the time of the save was set back since (or is a
+        // machine's that has no battery for it, just started). How long ago
+        // that was is unknown then, but no entry gets longer to live, nor a
+        // rate limit longer to refuse for, than it had left.
+        let wall = millis(SystemTime::now()).max(saved_at(&file));
         let source = Source {
             file: &file,
             at: Mutex::new(start),
@@ -969,7 +1004,7 @@ impl Cache {
             chunk: header.chunk,
             page: header.page,
             in_memory: in_memory(&file),
-            shift: header.wall.saturating_sub(wall_less(self.now())),
+            shift: header.wall.saturating_sub(wall - self.now() as i64),
             from_rank: from_rank as u64,
             entries: AtomicU64::new(0),
             damaged: AtomicU64::new(0),
@@ -1067,7 +1102,11 @@ impl Shard {
                 let Some(e) = fifo.pop_front(&mut q.spare) else {
                     continue;
                 };
-                e.set_slot((i << SLOT_BITS) / len);
+                // The middle of its share of the queue: loading into a smaller
+                // cache leaves out the shares that are mostly below its cut.
+                // By their starts, it would the first of every queue, which
+                // is all of a queue of one.
+                e.set_slot(((2 * i + 1) << SLOT_BITS) / (2 * len));
                 if e.class() == LARGE_CLASS {
                     out.put(&e);
                 } else {
@@ -1104,12 +1143,12 @@ impl Shard {
             let rank = e.slot();
             q.enqueue(e.queue(), e.clone(), cost);
             e.set_slot(rank);
-            let (old, new) = match self.index.insert(&mut q.w, e.hash(), e, guard) {
+            let (mut old, new) = match self.index.insert(&mut q.w, e.hash(), e, guard) {
                 Inserted::New(_) => (None, true),
                 Inserted::Displaced(old) => (Some(old), true),
                 Inserted::Replaced(old) => (Some(old), false),
             };
-            if let Some(old) = old {
+            while let Some(old) = old.take().or_else(|| q.w.stranded()) {
                 // Rare, so a walk will do: `old` has no slot to be found by
                 // yet.
                 let fifo = &q.fifo[old.queue() as usize];

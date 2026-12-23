@@ -61,6 +61,11 @@ const NONE: u64 = u64::MAX;
 /// grow without bound between flushes.
 const BAG_CAP: usize = 512;
 
+/// Emptied bags' vectors a thread keeps: what steady writes go round with.
+/// One write can seal thousands of bags (it reclaims a shard whose entries
+/// have all expired), whose vectors would be megabytes for good.
+const SPARE_BAGS: usize = 8;
+
 /// A thread with bags waiting tries to free them every this many outermost
 /// unpins, so one that stops flushing (it stopped writing) still frees
 /// them while it reads.
@@ -262,7 +267,8 @@ struct Local {
     open: UnsafeCell<Items>,
     /// Sealed by earlier flushes, oldest first.
     sealed: UnsafeCell<VecDeque<Bag>>,
-    /// Emptied bags' vectors, so a flush allocates nothing.
+    /// Emptied bags' vectors, so a flush allocates nothing: up to
+    /// [`SPARE_BAGS`].
     spare: UnsafeCell<Vec<Vec<Word>>>,
 }
 
@@ -419,7 +425,10 @@ impl Local {
         fence(Acquire);
         while sealed.front().is_some_and(|b| b.expired(global)) {
             let bag = sealed.pop_front().expect("checked above");
-            spare.push(bag.items.run());
+            let emptied = bag.items.run();
+            if spare.len() < SPARE_BAGS {
+                spare.push(emptied);
+            }
         }
         if shared != NONE && two_behind(shared, global) {
             collect_shared(global);
@@ -458,7 +467,9 @@ fn set_shared_oldest(list: &[Bag]) {
 
 impl Drop for Local {
     fn drop(&mut self) {
-        debug_assert_eq!(self.pins.get(), 0, "a guard outlived its thread");
+        // Not only in debug builds: the guard points at this, and its slot
+        // is another thread's next. A panic here aborts the process.
+        assert_eq!(self.pins.get(), 0, "a guard outlived its thread");
         self.flush();
         let sealed = mem::take(self.sealed.get_mut());
         if !sealed.is_empty() {
@@ -623,6 +634,28 @@ mod tests {
         assert!(two_behind(7, 9));
     }
 
+    /// A thread that once retired a great many values at a go does not keep
+    /// the vectors they waited in.
+    #[test]
+    fn a_burst_of_retirements_leaves_few_vectors() {
+        let n = 100 * BAG_CAP;
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let g = pin();
+        for _ in 0..n {
+            // SAFETY: nothing else has the value.
+            unsafe { g.defer_drop(Counted(dropped.clone())) };
+        }
+        drop(g);
+        while dropped.load(Relaxed) < n {
+            pin().flush();
+            std::thread::yield_now();
+        }
+        let g = pin();
+        // SAFETY: only this thread touches `spare`, and nothing does now.
+        let spare = unsafe { (*g.local().spare.get()).len() };
+        assert!(spare <= SPARE_BAGS, "{spare} vectors kept");
+    }
+
     #[test]
     fn nested_pins_write_the_slot_once() {
         let a = pin();
@@ -737,6 +770,32 @@ mod tests {
         // Tests running alongside take slots too; without reuse this would
         // be 50 more.
         assert!(count() < before + 25, "slots of exited threads are reused");
+    }
+
+    /// A guard that a thread-local keeps past its thread's own state would
+    /// be dropped through a dangling pointer, and unpin the thread that has
+    /// the slot by then: the process ends instead, in every build.
+    #[cfg(all(unix, not(miri)))]
+    #[test]
+    fn a_guard_that_outlives_its_threads_state_aborts() {
+        use std::os::unix::process::ExitStatusExt;
+        thread_local! {
+            static KEPT: std::cell::RefCell<Option<Guard>> = const { std::cell::RefCell::new(None) };
+        }
+        const CHILD: &str = "OXICACHE_TEST_KEEP_A_GUARD";
+        if std::env::var_os(CHILD).is_some() {
+            // `KEPT` first, so that it is dropped after what `pin` makes.
+            let _ =
+                std::thread::spawn(|| KEPT.with(|k| drop(k.borrow_mut().replace(pin())))).join();
+            return;
+        }
+        let name = "epoch::tests::a_guard_that_outlives_its_threads_state_aborts";
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--test-threads=1"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.signal(), Some(libc::SIGABRT), "{out:?}");
     }
 
     /// Readers chase a pointer that a writer keeps replacing and retiring;

@@ -6,6 +6,7 @@
 import { joinAddr } from "../addr.js";
 import {
   ClosedError,
+  deadline,
   IdentityError,
   isSame,
   MovedError,
@@ -214,20 +215,21 @@ class HttpTransport implements Transport {
     let body: Uint8Array;
     // `fetch` rejects with the reason it is aborted for.
     const within = (bytes: number) => {
-      const ms = this.silenceMs + timeToSend(bytes);
-      return setTimeout(() => abort.abort(timedOut(this.base, ms)), ms);
+      // Past 2^31-1 `setTimeout` does not wait at all.
+      const ms = Math.min(this.silenceMs + timeToSend(bytes), 2147483647);
+      return deadline(ms, () => abort.abort(timedOut(this.base, ms)));
     };
-    let timer = within(frame.length);
+    let callOff = within(frame.length);
     try {
       res = await this.fetch(this.base + PATH[op], this.init);
-      clearTimeout(timer);
-      timer = within(Number(res.headers.get("content-length")));
+      callOff();
+      callOff = within(Number(res.headers.get("content-length")));
       body = new Uint8Array(await res.arrayBuffer());
     } catch (e) {
       if (this.closed) throw new ClosedError(e);
       throw e;
     } finally {
-      clearTimeout(timer);
+      callOff();
       this.inFlight.delete(abort);
     }
     // Closed meanwhile, by a `fetch` that does not honour the signal.

@@ -5,6 +5,7 @@
  */
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import {
+  type BatchOp,
   type Bucket,
   type Client,
   ClosedError,
@@ -12,6 +13,7 @@ import {
   cluster,
   DEFAULT_FAILOVER,
   DecodeError,
+  type Opening,
   op,
   Status,
   StatusError,
@@ -497,6 +499,19 @@ describe("batches", () => {
     expect(servers.map((s) => s.seen)).toEqual([0, 1, 0]);
   });
 
+  test("the array of a batch may be reused before the answer is in", async () => {
+    const c = await over(new Fake());
+    await c.batch([op.set("a", 1), op.set("b", 2)]);
+    const ops: BatchOp[] = [op.get("a"), op.get("b")];
+    const first = c.batch(ops);
+    ops.splice(0, 2, op.del("x"), op.set("y", 1));
+    const second = c.batch(ops);
+    ops.length = 0;
+    expect(await first).toEqual([1, 2]);
+    expect(await second).toEqual([false, undefined]);
+    c.close();
+  });
+
   test("an empty batch asks nobody", async () => {
     const { fakes: servers, nodes } = fakes(2);
     const c = await cluster({ ...opts(nodes) });
@@ -713,6 +728,39 @@ describe("opening and closing", () => {
     expect(c.isOpen).toBe(false);
   });
 
+  test("nothing is connected to after close, even in the middle of a move", async () => {
+    let opened = 0;
+    let addrs = ["a:1"];
+    const c = await cluster({
+      discover: {
+        lookup: async () => addrs,
+        refreshMs: 5,
+        removeAfter: 1000,
+        onError: () => undefined,
+      },
+      // The server moves from `a` to `b`: one name, another instance.
+      open: (host) => {
+        opened++;
+        const f = new Fake("n");
+        f.who = { ...f.who, instance: host };
+        const ping = f.ping.bind(f);
+        // Closed while the cluster asks both who is still there.
+        f.ping = async () => {
+          await ping();
+          if (host === "b") await Bun.sleep(50);
+        };
+        return f;
+      },
+    });
+    addrs = ["a:1", "b:1"];
+    await until(() => opened === 2);
+    await Bun.sleep(5);
+    c.close();
+    const before = opened;
+    await Bun.sleep(200);
+    expect(opened).toBe(before);
+  });
+
   test("a connection that arrives after close is closed too, its callers rejected at close", async () => {
     const { fakes: servers, nodes } = fakes(3);
     let attempt = 0;
@@ -751,6 +799,22 @@ describe("opening and closing", () => {
     await Bun.sleep(0);
     expect(attempt).toBe(2);
     expect(must(servers[0]).isOpen).toBe(false);
+  });
+
+  test("a connection that can be given up is, at close", async () => {
+    let gaveUp = 0;
+    const refused = new Fake();
+    refused.fail = new StatusError(Status.Unauthorized, "no");
+    const opening: Opening = Object.assign(new Promise<Transport>(() => null), {
+      close: () => gaveUp++,
+    });
+    // One refuses the token, so the cluster does not wait for the other.
+    const failed = cluster({
+      servers: ["a:1", "b:1"],
+      open: (host) => (host === "a" ? refused : opening),
+    });
+    await expect(failed).rejects.toBe(refused.fail);
+    expect(gaveUp).toBe(1);
   });
 });
 

@@ -82,7 +82,13 @@ impl h1::App for Api {
         } = &*self.0;
         // `None` is a report, read with GET; every op is a POST.
         let op = match h.path {
-            "/health" => return Verdict::Respond(Response::new(200, Bytes::new(), true)),
+            // HEAD too: load balancers check with it.
+            "/health" => {
+                return Verdict::Respond(match h.method {
+                    Method::Get | Method::Head => Response::new(200, Bytes::new(), true),
+                    _ => Response::new(405, "use GET", true).with_headers("\r\nallow: GET, HEAD"),
+                });
+            }
             "/metrics" | "/hotkeys" => None,
             "/get" => Some(Op::Get),
             "/set" => Some(Op::Set),
@@ -394,6 +400,8 @@ mod tests {
                 ),
             ),
             (200, "GET /health HTTP/1.1\r\nhost: h\r\n\r\n".into()),
+            (200, "HEAD /health HTTP/1.1\r\nhost: h\r\n\r\n".into()),
+            (405, "POST /health HTTP/1.1\r\nhost: h\r\n\r\n".into()),
             (401, "POST /ping HTTP/1.1\r\nhost: h\r\n\r\n".into()),
             (404, "GET /nope HTTP/1.1\r\nhost: h\r\n\r\n".into()),
             (405, "GET /get HTTP/1.1\r\nhost: h\r\n\r\n".into()),

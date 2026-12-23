@@ -417,7 +417,7 @@ POST /incr   body: i64 delta, u64 ttl_ms, key -> 200, body: i64 sum
 POST /decr   body: i64 delta, u64 ttl_ms, key -> 200, body: i64 difference
 POST /batch  body: items                -> 200, body: replies
 POST /ping                              -> 200, empty
-GET  /health                            -> 200, no body; never needs a token
+GET  /health                            -> 200, no body; never needs a token; HEAD too
 GET  /metrics                           -> 200, body: Prometheus text metrics
 GET  /hotkeys                           -> 200, body: the hottest keys, as text
 ```
@@ -607,9 +607,12 @@ refuses the token, is still of the zone it last said. One that is no longer list
 What makes this answer one client as a single server would:
 
 - **Order.** Requests that nobody waits for still go out before what the caller asks next, on the same
-  connection. Over HTTP, which has no order between requests, the next one for the key waits.
+  connection. Over HTTP, which has no order between requests, the next one for the key waits. Of writes
+  and deletes of one key that overlap, the same is last in every zone.
 - **Deleted copies.** After a change at home, a `GET` elsewhere misses and falls back to the home zone.
-  The copies are deleted as well when the answer was lost and the change may have been made.
+  The copies are deleted as well when the answer was lost and the change may have been made. Such a
+  delete is sent once more if its connection was lost, and goes to the server that has the key now if
+  another one is at the address: it may have come back with copies of its own.
 - **Misses that are not.** `EXPIRE` and `PERSIST` that find no key in the own zone take the answer of
   the zone a `GET` would fall back to. In a batch they wait for that zone in any case.
 - **Leased values.** The plain writes after a `LEASESET` go out later than it did, so they are left out
@@ -651,4 +654,5 @@ With one zone all of this comes to what the ring alone says.
    0 — because on the wire 0 means the entry never expires. The shipped clients do.
 10. Give up a connection that brings nothing for some seconds while requests wait on it. A machine
     that lost its power or its network does not hang up. The shipped clients take 5 s, and more for
-    a large request.
+    a large request. Have the system forget what it has not delivered (`SO_LINGER` of 0) before you close
+    it: it goes on trying for minutes, and a write that failed would come after those made since.

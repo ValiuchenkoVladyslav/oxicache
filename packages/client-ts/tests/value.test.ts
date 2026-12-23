@@ -2,6 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { decode } from "@msgpack/msgpack";
 import { BIGINT_EXT, decodeValue, encodeValue } from "../src/value";
 
+const KEY = /type of key/;
+
 const rt = <T>(v: T): T => decodeValue<T>(encodeValue(v));
 
 describe("value codec", () => {
@@ -19,6 +21,21 @@ describe("value codec", () => {
     expect(rt(5n)).toBe(5n);
     expect(rt(2n ** 63n - 1n)).toBe(2n ** 63n - 1n);
     expect(rt(-(2n ** 63n))).toBe(-(2n ** 63n));
+  });
+
+  test("a long string keeps its byte order mark", () => {
+    const csv = `\ufeffid,name\n${"7,alice\n".repeat(100)}`;
+    // Compared as a boolean: a diff would not show what is missing.
+    expect(decodeValue<string>(encodeValue(csv)) === csv).toBe(true);
+    expect(decodeValue<unknown>(encodeValue({ [csv]: [csv] }))).toEqual({
+      [csv]: [csv],
+    });
+  });
+
+  test("an invalid date is refused, and does no harm to what comes next", () => {
+    expect(() => encodeValue({ at: new Date("garbage") })).toThrow(RangeError);
+    const at = new Date(1234);
+    expect(decodeValue<unknown>(encodeValue({ at }))).toEqual({ at });
   });
 
   test("strings of every length and script round-trip", () => {
@@ -161,6 +178,25 @@ describe("value codec", () => {
     expect(encodeValue(2n ** 53n - 1n)[1]).toBe(BIGINT_EXT);
     expect(encodeValue(2n ** 64n)[2]).toBe(BIGINT_EXT);
     expect(encodeValue(-(2n ** 63n) - 1n)[2]).toBe(BIGINT_EXT);
+  });
+
+  test("integer keys of any size, as of a Rust map, are property names", () => {
+    const max = [0xcf, 255, 255, 255, 255, 255, 255, 255, 255];
+    expect(
+      decodeValue<unknown>(new Uint8Array([0x82, 7, 1, ...max, 2])),
+    ).toEqual({ 7: 1, "18446744073709551615": 2 });
+    // One that no property can be called.
+    expect(() => decodeValue(new Uint8Array([0x81, 0xc3, 1]))).toThrow(KEY);
+  });
+
+  test("a key called __proto__ is a property like any other", () => {
+    const json =
+      '{"a":1,"__proto__":{"isAdmin":true,"__proto__":[2]},"b":"__proto__"}';
+    const back = rt(JSON.parse(json));
+    expect(JSON.stringify(back)).toBe(json);
+    expect(Object.getPrototypeOf(back)).toBe(Object.prototype);
+    expect(back.isAdmin).toBeUndefined();
+    expect(rt("__proto__")).toBe("__proto__");
   });
 
   test("an encode re-entered from a getter still writes int64", () => {

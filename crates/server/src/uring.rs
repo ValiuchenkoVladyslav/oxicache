@@ -39,6 +39,9 @@ impl Ring {
             .setup_submit_all()
             .setup_cqsize(SQ_ENTRIES * CQ_PER_SQ)
             .build(SQ_ENTRIES)?;
+        // Submits nothing: a seccomp profile that allows the setup but not
+        // `io_uring_enter` is found out now, not once the server has started.
+        ring.submit()?;
         Ok(Self { ring })
     }
 
@@ -64,10 +67,15 @@ impl Ring {
         }
     }
 
-    /// Submit everything queued and wait for `want` completions (none: only
-    /// take what is there), or until `timeout` passes. Deferred completion
-    /// work runs either way.
+    /// Submit everything queued and wait for `want` completions, or until
+    /// `timeout` passes. With none of either left, only take what is there.
+    /// Deferred completion work runs either way.
     pub fn submit_and_wait(&mut self, want: u32, timeout: Option<Duration>) -> io::Result<()> {
+        let want = if timeout == Some(Duration::ZERO) {
+            0
+        } else {
+            want
+        };
         let queued = self.ring.submission().len() as u32;
         let flags = EnterFlags::GETEVENTS.bits();
         let submitter = self.ring.submitter();

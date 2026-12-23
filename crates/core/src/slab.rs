@@ -126,6 +126,8 @@ const HUGE: usize = 2 << 20;
 const REGION: usize = 8 << 20;
 const _: () = assert!(REGION.is_multiple_of(HUGE) && HUGE.is_multiple_of(SPAN));
 const _: () = assert!(MAX_SLAB <= SPAN);
+// A region's bitmaps are whole pages, of up to 64 KiB.
+const _: () = assert!((REGION / SPAN * WORDS * 8).is_multiple_of(64 << 10));
 /// Words of a span's bitmap of chunk starts.
 const WORDS: usize = SPAN / STEP / 64;
 
@@ -972,7 +974,7 @@ impl Pages {
             let (base, len) = reserve();
             let spans = len >> SPAN_SHIFT;
             let meta = map_anon(spans * std::mem::size_of::<Span>());
-            let bits = map_anon(spans * std::mem::size_of::<[AtomicU64; WORDS]>());
+            let bits = map_reserved(spans * std::mem::size_of::<[AtomicU64; WORDS]>());
             BASE.store(base, Relaxed);
             SPANS.store(meta.as_ptr() as usize, Relaxed);
             STARTS.store(bits.as_ptr() as usize, Relaxed);
@@ -985,6 +987,12 @@ impl Pages {
         let at = BASE.load(Relaxed) + self.next;
         self.next += REGION;
         commit(at, REGION);
+        // The bitmaps of its spans: usable no sooner, as for the largest
+        // reservation they are 4 GiB, more than some systems let a process
+        // have writable, used or not.
+        let bits = std::mem::size_of::<[AtomicU64; WORDS]>();
+        let first = STARTS.load(Relaxed) + span_of(at) * bits;
+        make_usable(first, (REGION >> SPAN_SHIFT) * bits);
         self.cold.extend((at..at + REGION).step_by(unit()));
     }
 }
@@ -1106,6 +1114,43 @@ fn join(_: &mut Evacuations) {
             PAGES.lock().unjoin(at);
         }
     }
+}
+
+/// `len` bytes of zeroed memory, page-aligned, of which a range can be used
+/// once [`make_usable`] was called for it. For the life of the process.
+fn map_reserved(len: usize) -> NonNull<u8> {
+    #[cfg(all(unix, not(miri)))]
+    // SAFETY: a fresh inaccessible mapping; nothing refers to it.
+    unsafe {
+        let p = libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_NONE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        if p == libc::MAP_FAILED {
+            std::alloc::handle_alloc_error(anon_layout(len));
+        }
+        NonNull::new_unchecked(p.cast())
+    }
+    #[cfg(any(not(unix), miri))]
+    map_anon(len)
+}
+
+/// Make whole pages of a reservation readable and writable.
+fn make_usable(addr: usize, len: usize) {
+    #[cfg(all(unix, not(miri)))]
+    // SAFETY: the range lies in a reservation of the slab's, not in use yet.
+    unsafe {
+        let access = libc::PROT_READ | libc::PROT_WRITE;
+        if libc::mprotect(addr as *mut libc::c_void, len, access) != 0 {
+            std::alloc::handle_alloc_error(anon_layout(len));
+        }
+    }
+    #[cfg(any(not(unix), miri))]
+    let _ = (addr, len);
 }
 
 /// Hand `len` bytes at `addr`, free and unused, back to the kernel. They
@@ -1999,6 +2044,24 @@ pub(crate) fn with_evacuating<R>(f: impl FnOnce(&[usize]) -> R) -> R {
     f(&chunks)
 }
 
+/// Lists with room for up to this many chunks (32 KiB) keep it.
+const LIST_ROOM: usize = 4 << 10;
+
+/// Give up most of the room of the lists that are nearly empty, for the
+/// classes with a magazine: once every entry of a size has gone, a list has
+/// had up to a share of the capacity (8 bytes a chunk) in it. A longer
+/// chunk's list is little next to the chunk.
+fn trim_lists() {
+    for list in &CENTRAL[..MAGAZINES] {
+        let Class { free, parked } = &mut *list.lock();
+        for v in [free, parked] {
+            if v.capacity() > LIST_ROOM && v.len() < v.capacity() / 8 {
+                v.shrink_to((2 * v.len()).max(LIST_ROOM));
+            }
+        }
+    }
+}
+
 /// Every quarter of a second or so. Give back to the pool the spans whose
 /// chunks are all free, and the units wholly free to the kernel; and
 /// start evacuating others ([`pick`]). `pressure`: the cache is full, so what
@@ -2025,6 +2088,7 @@ pub fn maintain(pressure: bool) {
         }
     });
     release(&done);
+    trim_lists();
     // Spans whose chunks are all free are given back at once, unless a chunk
     // of one was taken meanwhile: then that one moves.
     let spans = PAGES.lock().next >> SPAN_SHIFT;
@@ -2240,6 +2304,7 @@ impl Pages {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use parking_lot::MutexGuard;
 
     /// Every size maps to the class whose chunk is that size rounded up to
     /// [`STEP`].
@@ -2298,6 +2363,96 @@ mod tests {
         for (p, c) in held {
             unmark(p, c);
             free(p, c);
+        }
+    }
+
+    /// The reservation and what describes it take no writable memory before
+    /// it is used, which a system may give a process little of (`ulimit -d`,
+    /// `vm.overcommit_memory=2`).
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[test]
+    fn works_with_little_writable_memory() {
+        use std::os::unix::process::CommandExt;
+        let name = "slab::tests::chunks_are_aligned_distinct_and_writable";
+        let mut test = std::process::Command::new(std::env::current_exe().unwrap());
+        test.args(["--exact", name, "--test-threads=1"]);
+        let limit = libc::rlimit {
+            rlim_cur: 1 << 30,
+            rlim_max: 1 << 30,
+        };
+        // SAFETY: only makes a system call.
+        unsafe {
+            test.pre_exec(move || {
+                libc::setrlimit(libc::RLIMIT_DATA, &limit);
+                Ok(())
+            });
+        }
+        let out = test.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+    }
+
+    /// `maintain` looks at the spans' counts while others change them.
+    #[test]
+    fn maintain_takes_counts_that_do_not_match() {
+        let stop = AtomicBool::new(false);
+        let done = std::thread::scope(|sc| {
+            for t in 0..3 {
+                let stop = &stop;
+                sc.spawn(move || {
+                    let mut seed = t;
+                    let mut next = move || {
+                        seed = (seed * 6_364_136_223_846_793_005_u128 + 1) & u128::from(u64::MAX);
+                        (seed >> 33) as usize
+                    };
+                    let mut held = Vec::new();
+                    while !stop.load(Relaxed) {
+                        held.push(alloc(2100 + next() % 50_000).unwrap());
+                        if held.len() > 20 {
+                            let (p, c) = held.swap_remove(next() % held.len());
+                            free(p, c);
+                        }
+                    }
+                    for (p, c) in held {
+                        free(p, c);
+                    }
+                });
+            }
+            let start = std::time::Instant::now();
+            let done = std::panic::catch_unwind(|| {
+                while start.elapsed().as_secs() < 2 {
+                    maintain(true);
+                }
+            });
+            stop.store(true, Relaxed);
+            done
+        });
+        assert!(done.is_ok());
+    }
+
+    /// A class whose chunks have all gone back to the pool does not keep
+    /// the lists they were on.
+    #[test]
+    fn emptied_lists_give_up_their_room() {
+        let size = 112;
+        let held: Vec<_> = (0..20 * LIST_ROOM).map(|_| alloc(size).unwrap()).collect();
+        for (p, c) in held {
+            free(p, c);
+        }
+        flush_thread_cache();
+        let class = class_of(size).unwrap();
+        // Other tests' chunks can keep a span or two, and one of them calls
+        // `maintain` all the time, which makes this one's calls do nothing.
+        let start = std::time::Instant::now();
+        loop {
+            maintain(true);
+            let list = CENTRAL[class].lock();
+            let room = list.free.capacity().max(list.parked.capacity());
+            drop(list);
+            if room <= 4 * LIST_ROOM {
+                break;
+            }
+            assert!(start.elapsed().as_secs() < 20, "room for {room} chunks");
+            std::thread::yield_now();
         }
     }
 
@@ -2423,8 +2578,11 @@ mod tests {
     }
 
     /// A pool of its own over one unit that nothing else uses: taken
-    /// from the slab's, where it was not resident, so not in its pool.
-    fn private_page() -> (Pages, usize) {
+    /// from the slab's, where it was not resident, so not in its pool. While
+    /// the lock it comes with is held, [`maintain`] does nothing: of a unit as
+    /// empty as this one it would have it that nothing more is carved there.
+    fn private_page() -> (Pages, usize, MutexGuard<'static, Evacuations>) {
+        let quiet = EVACUATIONS.lock();
         let mut shared = PAGES.lock();
         if shared.cold.is_empty() {
             shared.map_region();
@@ -2432,7 +2590,7 @@ mod tests {
         let huge = shared.cold.pop_last().unwrap();
         let mut pages = Pages::new();
         pages.insert(huge, unit());
-        (pages, huge)
+        (pages, huge, quiet)
     }
 
     /// Undo [`private_page`]: every chunk carved from it must be back.
@@ -2447,7 +2605,7 @@ mod tests {
     /// Free extents that touch merge.
     #[test]
     fn extents_merge() {
-        let (mut pages, huge) = private_page();
+        let (mut pages, huge, _quiet) = private_page();
         let mut out = Vec::new();
         pages.carve(class_of(64).unwrap(), 8, |p| out.push(p));
         assert_eq!(out, (0..8).map(|i| huge + i * 64).collect::<Vec<_>>());
@@ -2470,7 +2628,7 @@ mod tests {
     #[cfg(all(target_os = "linux", not(miri)))]
     #[test]
     fn free_extents_shed_their_pages() {
-        let (mut pages, huge) = private_page();
+        let (mut pages, huge, _quiet) = private_page();
         let (a, _) = pages.carve_large(4096);
         let (b, _) = pages.carve_large(32 << 10);
         let (c, _) = pages.carve_large(4096);
@@ -2500,7 +2658,7 @@ mod tests {
     /// than itself whole, and only its own length of a longer one.
     #[test]
     fn large_chunks_take_a_close_hole_whole() {
-        let (mut pages, huge) = private_page();
+        let (mut pages, huge, _quiet) = private_page();
         let (a, ca) = pages.carve_large(4096);
         let (b, cb) = pages.carve_large(8192);
         assert_eq!((a, class_size(ca)), (huge, 4096));

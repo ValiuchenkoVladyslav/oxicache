@@ -391,7 +391,7 @@ impl Cache {
             loaded: 0,
             grown: Default::default(),
             unfit: AtomicUsize::new(0),
-            budget: AtomicUsize::new(capacity.get() - capacity.get() / 16),
+            budget: AtomicUsize::new(first_budget(capacity.get())),
             counters: Counters::new(
                 std::thread::available_parallelism().map_or(n, |p| p.get().max(n)),
             ),
@@ -760,7 +760,7 @@ impl Cache {
         guard: &'g epoch::Guard,
     ) -> Leased<'g> {
         let (shard, hash) = self.locate(key);
-        let mut early = false;
+        let mut early = None;
         if let Some(e) = shard.get(hash, key, guard) {
             match e.lapse_by(|| self.now()) {
                 Lapse::Live => {
@@ -769,10 +769,10 @@ impl Cache {
                     return Leased::Hit(e);
                 }
                 Lapse::Expired => self.reap(shard, &e, guard),
-                Lapse::Early => early = true,
+                Lapse::Early => early = Some(e),
             }
         }
-        let r = shard.lease(hash, key, early, self.now(), lease_ms, guard);
+        let r = shard.lease(hash, key, early.as_deref(), self.now(), lease_ms, guard);
         let hit = r.is_ok();
         self.counters.gets(guard, hit as u64, !hit as u64);
         match r {
@@ -1413,14 +1413,21 @@ impl Cache {
             (self.capacity / 128).max(1 << 20),
         );
         let fits = self.capacity.saturating_sub(over).max(self.capacity / 2);
-        // Down at once; up a step at a time, and only while the entries
-        // are at the budget. It starts a sixteenth short of the capacity:
-        // a cache's first evictions leave memory that is resident and
-        // nobody's until the slab has it back, and the first steps up are
-        // taken with that already counted.
+        // Down at once; up a step at a time, and past where it starts only
+        // while the entries are at the budget. It starts a sixteenth short
+        // of the capacity: a cache's first evictions leave memory that is
+        // resident and nobody's until the slab has it back, and the first
+        // steps up are taken with that already counted. Up to there it goes
+        // back whatever the entries come to: large ones may never fill a
+        // shard to its budget, or not fit it at all while it is low.
         let at_budget = used + was / 64 >= was;
-        let step = if at_budget { self.capacity / 64 } else { 0 };
-        let budget = fits.min(was + step);
+        let step = was + self.capacity / 64;
+        let up = if at_budget {
+            step
+        } else {
+            step.min(first_budget(self.capacity)).max(was)
+        };
+        let budget = fits.min(up);
         self.budget.store(budget, Relaxed);
         // A smaller budget is checked against before the shards shrink to
         // it, a larger one once they have grown to it.
@@ -1569,6 +1576,12 @@ impl Drop for Reads<'_> {
         let counters = &self.now.cache.counters;
         counters.gets(self.guard, self.hits, self.misses);
     }
+}
+
+/// What the entries of a new cache of `capacity` bytes may come to, as the
+/// first [`Cache::rebalance`] finds it.
+fn first_budget(capacity: usize) -> usize {
+    capacity - capacity / 16
 }
 
 /// The clock for one call: read when first needed, then reused, so a call
@@ -2093,6 +2106,42 @@ mod tests {
                 assert_eq!(e.value(), &value[..], "held entries stay readable");
             }
         });
+    }
+
+    /// The index of a cache of small entries does not stay once large ones
+    /// have taken their place: they would be left half the capacity for good.
+    #[test]
+    #[cfg_attr(miri, ignore = "slow: hundreds of thousands of entries")]
+    fn large_entries_get_what_the_index_of_small_ones_took() {
+        alone(
+            "large_entries_get_what_the_index_of_small_ones_took",
+            || {
+                let c = Cache::for_tests(32 << 20, 4);
+                let tend = || {
+                    c.rebalance();
+                    c.relocate();
+                    while c.migrate() {}
+                    epoch::pin().flush();
+                    slab::flush_thread_cache();
+                    c.settle();
+                };
+                for i in 0..600_000u32 {
+                    c.set(&i.to_be_bytes(), b"12345678").unwrap();
+                    if i % 50_000 == 0 {
+                        tend();
+                    }
+                }
+                let value = vec![7u8; 20_000];
+                for i in 0..30_000u32 {
+                    c.set(&(!i).to_be_bytes(), &value).unwrap();
+                    if i % 200 == 0 {
+                        tend();
+                    }
+                }
+                let used = c.used_bytes() >> 20;
+                assert!(used > 23, "{used} MiB of 32");
+            },
+        );
     }
 
     /// Values of ~45 KiB, whose chunks go back to the slab's pool when
@@ -2902,6 +2951,27 @@ mod tests {
         assert_eq!(lease(&c, b"e", 5_000).ok(), Some(b"new".to_vec()));
     }
 
+    /// Readers that drew a refresh of the same entry, one of whom has stored
+    /// the new value before the other asks for the lease: that one reads it.
+    #[test]
+    fn a_refreshed_value_is_not_leased_for_the_draw_before() {
+        let c = one_shard(1 << 20);
+        c.set_ex(b"e", b"old", Ttl::with_early(60_000, 1_000))
+            .unwrap();
+        let guard = epoch::pin();
+        let (shard, hash) = c.locate(b"e");
+        let drew = shard.get(hash, b"e", &guard).unwrap();
+        let ask = || shard.lease(hash, b"e", Some(&drew), c.now(), 5_000, &guard);
+        let Err(lease::Grant::Won(t)) = ask() else {
+            panic!("no lease won");
+        };
+        assert_eq!(c.lease_set(t, b"e", b"new", 0), Ok(true));
+        match ask() {
+            Ok(e) => assert_eq!(e.value(), b"new"),
+            Err(g) => panic!("{g:?} for a value just stored"),
+        }
+    }
+
     /// EXPIRE sets, replaces and (with 0) takes off a TTL, PERSIST takes it
     /// off, TTL reads it back; none of them finds an absent or expired key.
     #[test]
@@ -3128,6 +3198,32 @@ mod tests {
         assert!(c.set_many([(&b"big"[..], &big[..], 0u64)]).is_err());
         assert_eq!(c.len(), 1_000, "nothing evicted");
         assert!(c.set(b"small", &big[..budget / 2]).is_ok());
+    }
+
+    /// A budget that memory outside the entries once squeezed comes back for
+    /// entries so large that a few of them leave a shard short of it, and
+    /// for those that no longer fit a shard at all.
+    #[test]
+    fn a_squeezed_budget_comes_back_for_large_entries() {
+        alone("a_squeezed_budget_comes_back_for_large_entries", || {
+            let c = Cache::for_tests(64 << 20, 4);
+            let squeezed = 32 << 20;
+            c.budget.store(squeezed, Relaxed);
+            c.per_shard.store(squeezed / 4, Relaxed);
+            for s in c.shards.iter() {
+                s.set_capacity(squeezed / 4);
+            }
+            let (fits, whole) = (vec![1u8; 3 << 20], vec![1u8; 10 << 20]);
+            assert!(c.set(b"whole", &whole).is_err());
+            for i in 0..200u32 {
+                c.set(&i.to_be_bytes(), &fits).unwrap();
+                epoch::pin().flush();
+                c.rebalance();
+            }
+            let budget = c.budget.load(Relaxed);
+            assert!(budget > 56 << 20, "{budget} of {}", c.capacity);
+            c.set(b"whole", &whole).unwrap();
+        });
     }
 
     #[test]

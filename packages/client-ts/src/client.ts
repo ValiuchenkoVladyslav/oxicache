@@ -678,18 +678,20 @@ export class Client {
     ops: O,
   ): Promise<BatchResults<O>> {
     const frame = encodeBatchFrame(this.compressed(ops));
+    // The caller may reuse the array before the answer is in.
+    const sent = ops.slice();
     // One pass over the response body, with no intermediate reply objects.
     const r = new Reader((await this.transport.request(frame)).body);
     const n = r.u32();
-    if (n !== ops.length) {
+    if (n !== sent.length) {
       throw new DecodeError(
-        `server answered ${n} replies for ${ops.length} ops`,
+        `server answered ${n} replies for ${sent.length} ops`,
       );
     }
     const out = new Array<unknown>(n);
     for (let i = 0; i < n; i++) {
-      // biome-ignore lint/style/noNonNullAssertion: i < n === ops.length
-      out[i] = this.result(ops[i]!, r.u8(), r.blob(), i);
+      // biome-ignore lint/style/noNonNullAssertion: i < n === sent.length
+      out[i] = this.result(sent[i]!, r.u8(), r.blob(), i);
     }
     r.finish();
     return out as BatchResults<O>;
@@ -703,7 +705,8 @@ export class Client {
   /**
    * Wait until the zones that calls did not wait for have answered: a call
    * waits for this client's own zone, and the others are told in the
-   * background. What failed there is not reported, here either. Where the
+   * background. Calls made after this one are not waited for. What failed
+   * there is not reported, here either. Where the
    * runtime ends with the request, as at the edge, hand it to `waitUntil`.
    */
   flush(): Promise<void> {

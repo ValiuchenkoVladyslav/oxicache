@@ -25,7 +25,7 @@ use tokio::time::Instant;
 use crate::cmd::{Bucket, Incr, TakeTokens};
 use crate::dns::{Answer, Dns, Members};
 use crate::ring::Ring;
-use crate::route::{Filling, Via};
+use crate::route::{Filling, Tickets, Turns, Via};
 use crate::{Addr, Body, Client, Error, Expiry, Get, Reply, Result, Set, Tcp, Who, lz4, ttl_ms};
 
 /// What a cluster does with a server it cannot reach, as memcached
@@ -358,8 +358,9 @@ pub(crate) struct Inner {
     /// when the cluster is: what [`keep`] waits on.
     news: Arc<Notify>,
     /// How many requests are under way that no caller waits for.
-    pub(crate) behind: watch::Sender<usize>,
+    pub(crate) behind: watch::Sender<Tickets>,
     pub(crate) filling: Filling,
+    pub(crate) turns: Turns,
 }
 
 impl Inner {
@@ -405,7 +406,7 @@ impl Inner {
     /// one given or the fastest, or if that is down the one after it.
     pub(crate) fn own(&self, view: &View) -> usize {
         let zones = &view.zones;
-        if zones.len() == 1 {
+        if zones.len() < 2 {
             return 0;
         }
         let given = |name: &str| zones.iter().position(|z| &*z.name == name);
@@ -934,8 +935,9 @@ impl Settings {
             epoch: Instant::now(),
             wake: Arc::default(),
             news,
-            behind: watch::Sender::new(0),
+            behind: watch::Sender::new(Tickets::default()),
             filling: Filling::default(),
+            turns: Turns::default(),
         });
         Cluster { inner }
     }

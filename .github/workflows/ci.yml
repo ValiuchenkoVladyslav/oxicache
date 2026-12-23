@@ -45,7 +45,8 @@ jobs:
       - run: bun run --cwd packages/client-ts check
       - run: bun run --cwd packages/client-ts build
       - run: bunx biome check
-      - run: bun test
+      # in the package, whose bunfig.toml asks for full coverage
+      - run: bun run --cwd packages/client-ts test
 
   # Fails if the engine's hit ratio on any workload is lower than
   # bench/hitratio/expected.txt says; the runs repeat exactly.
@@ -104,6 +105,16 @@ jobs:
           helm template cache charts/oxicache --set token.value=123456 | grep -F 'token: "123456"'
           test "$(helm template cache charts/oxicache --set token.value=ci --set 'zones={1}' |
             grep -cF 'oxicache/zone: "1"')" = 3
+          # Cut to 40 characters, a name does not end in a dash.
+          helm template "$(printf 'a%.0s' {1..38})--b" charts/oxicache --set token.value=ci |
+            grep -xE '  name: a{38}'
+          # What would come out as something else, or be lost in an upgrade.
+          for values in 'image: {tag: 1.10}' 'extraEnv: [{name: RUST_LOG, value: debug}]' \
+            'zones: [_]'; do
+            if echo "$values" | helm template cache charts/oxicache --set token.value=ci -f - >/dev/null; then
+              echo "accepted: $values"; exit 1
+            fi
+          done
 
   image:
     runs-on: ubuntu-latest

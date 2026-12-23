@@ -27,6 +27,7 @@ import { lz4 } from "../lz4.js";
 import {
   ClosedError,
   type Compression,
+  deadline,
   IdentityError,
   isAnswer,
   isSame,
@@ -131,6 +132,12 @@ const ignore = () => {
   // nothing to do
 };
 
+/** A connected socket, and the one that TCP is spoken on: itself without TLS. */
+interface Line {
+  socket: Socket;
+  raw: Socket;
+}
+
 /**
  * A connected socket: plain, or with the TLS handshake done and the
  * certificate checked. Rejects with the socket's error (`ECONNREFUSED`, a
@@ -144,10 +151,41 @@ function open(
   tls: TlsOptions | null,
   timeoutMs: number,
   track: (socket: Socket) => void,
-): Promise<Socket> {
+): Promise<Line> {
   return new Promise((resolve, reject) => {
-    let socket: Socket;
-    if (tls) {
+    const raw = netConnect({ host, port }, () => {
+      if (tls === null) return connected();
+      try {
+        secure(tls);
+      } catch (e) {
+        // A CA that cannot be read.
+        failed(e);
+        raw.destroy();
+      }
+    });
+    let socket = raw;
+    const callOff = deadline(timeoutMs, () => {
+      const err = new Error(
+        `connect to ${host}:${port} timed out after ${timeoutMs} ms`,
+      );
+      socket.destroy(Object.assign(err, { code: "ETIMEDOUT" }));
+    });
+    function connected() {
+      callOff();
+      resolve({ socket, raw });
+    }
+    // Until it is open the socket has no link to report to.
+    const failed = (err?: unknown) => {
+      callOff();
+      reject(err instanceof Error ? err : new ClosedError(err));
+    };
+    const watch = () => {
+      track(socket);
+      socket.once("error", failed);
+      socket.once("close", failed);
+    };
+    // On a socket of its own: Node resets no TLS socket (see `Link.look`).
+    function secure(tls: TlsOptions) {
       // SNI cannot carry an IP, so an IP name is only checked, not sent.
       const name = tls.serverName ?? host;
       // node:tls takes PEM as text or a Buffer, not a bare Uint8Array.
@@ -155,40 +193,19 @@ function open(
         typeof c === "string" ? c : Buffer.from(c);
       socket = tlsConnect(
         {
-          host,
-          port,
+          socket: raw,
           ...(tls.ca !== undefined && {
             ca: Array.isArray(tls.ca) ? tls.ca.map(pem) : pem(tls.ca),
           }),
           ...(!isIP(name) && { servername: name }),
           checkServerIdentity: (_host, cert) => checkServerIdentity(name, cert),
         },
-        () => connected(),
+        connected,
       );
-    } else {
-      socket = netConnect({ host, port }, () => connected());
+      watch();
     }
-    const timer = setTimeout(() => {
-      const err = new Error(
-        `connect to ${host}:${port} timed out after ${timeoutMs} ms`,
-      );
-      socket.destroy(Object.assign(err, { code: "ETIMEDOUT" }));
-    }, timeoutMs);
-    // The attempt's callers keep the process alive, not this timer.
-    timer.unref();
-    function connected() {
-      clearTimeout(timer);
-      resolve(socket);
-    }
-    track(socket);
-    socket.setNoDelay(true);
-    // Until it is open the socket has no link to report to.
-    const failed = (err?: unknown) => {
-      clearTimeout(timer);
-      reject(err instanceof Error ? err : new ClosedError(err));
-    };
-    socket.once("error", failed);
-    socket.once("close", failed);
+    raw.setNoDelay(true);
+    watch();
   });
 }
 
@@ -238,6 +255,7 @@ class Link {
   /** Looks in a row that found a call waiting and nothing read. */
   private quiet = 0;
   private socket!: Socket;
+  private raw!: Socket;
   /** Who answered AUTH. */
   identity!: Identity;
 
@@ -260,8 +278,10 @@ class Link {
   ): Promise<Link> {
     const link = new Link(owner, s);
     const { host, port, tls, connectTimeoutMs } = s;
-    const socket = await open(host, port, tls, connectTimeoutMs, track);
+    const line = await open(host, port, tls, connectTimeoutMs, track);
+    const { socket } = line;
     link.socket = socket;
+    link.raw = line.raw;
     socket.removeAllListeners("error").removeAllListeners("close");
     socket.on("data", (chunk: Uint8Array) => link.onData(chunk));
     // Any way the socket goes away ends with the same bookkeeping.
@@ -362,6 +382,10 @@ class Link {
         this.clock = this.look();
         return;
       }
+      // Reset, not closed: the kernel would go on sending what it still has
+      // for minutes, and a write that failed here would undo a later one once
+      // the network is back.
+      this.raw.resetAndDestroy();
       this.socket.destroy();
       this.lose(timedOut("the server", limit));
     }, ms);
@@ -468,9 +492,9 @@ export class TcpTransport implements Transport {
   /** Ends the backoff wait early; set only while an attempt is in it. */
   private wake: (() => void) | null = null;
   /**
-   * The socket a reconnect is opening, until it is authenticated or has
-   * failed; `close()` destroys it, which fails the attempt at once rather
-   * than after a connect or AUTH that may take as long as the server likes.
+   * The socket being opened, until it is authenticated or has failed;
+   * `close()` destroys it, which fails the attempt at once rather than after a
+   * connect or AUTH that may take as long as the server likes.
    */
   private connecting: Socket | null = null;
   private backoffMs = BACKOFF_MIN_MS;
@@ -485,7 +509,11 @@ export class TcpTransport implements Transport {
 
   private constructor(private readonly settings: Settings) {}
 
-  static async connect(opts: TcpOptions): Promise<TcpTransport> {
+  /** See {@link tcp}; `made` is handed the transport before it connects. */
+  static async connect(
+    opts: TcpOptions,
+    made: (t: TcpTransport) => void = ignore,
+  ): Promise<TcpTransport> {
     const keepaliveMs = opts.keepaliveMs ?? KEEPALIVE_MS;
     const connectTimeoutMs = opts.connectTimeoutMs ?? CONNECT_TIMEOUT_MS;
     const silenceMs = opts.silenceMs ?? SILENCE_MS;
@@ -512,8 +540,8 @@ export class TcpTransport implements Transport {
       connectTimeoutMs,
       silenceMs,
     });
-    t.link = await t.open();
-    t.who = t.link.identity;
+    made(t);
+    await t.open();
     return t;
   }
 
@@ -637,15 +665,10 @@ export class TcpTransport implements Transport {
     const wait = this.notBefore - performance.now();
     if (wait > 0) await this.backOff(wait);
     if (this.dead) throw this.dead;
-    let link: Link;
     try {
-      link = await this.open((s) => {
-        this.connecting = s;
-      });
+      await this.open();
     } catch (e) {
       this.setbackCount++;
-      // The socket destroyed by `close()`: the callers learn it is closed.
-      if (this.dead && e instanceof ClosedError) throw this.dead;
       // A refused token will be refused again; anything else is retried.
       if (e instanceof StatusError && e.status === Status.Unauthorized) {
         this.dead = e;
@@ -654,16 +677,7 @@ export class TcpTransport implements Transport {
         this.backoffMs = Math.min(this.backoffMs * 2, BACKOFF_MAX_MS);
       }
       throw e;
-    } finally {
-      this.connecting = null;
     }
-    if (this.dead) {
-      // Closed while connecting: nobody wants this link.
-      link.discard();
-      throw this.dead;
-    }
-    this.link = link;
-    this.who = link.identity;
     this.backoffMs = BACKOFF_MIN_MS;
     this.reconnected++;
   }
@@ -685,12 +699,40 @@ export class TcpTransport implements Transport {
     });
   }
 
-  private open(track: (socket: Socket) => void = ignore): Promise<Link> {
-    return Link.open(this, this.settings, track);
+  /** Connect, and have the new link for the current one. */
+  private async open(): Promise<void> {
+    let link: Link;
+    try {
+      link = await Link.open(this, this.settings, (s) => {
+        this.connecting = s;
+      });
+    } catch (e) {
+      // The socket destroyed by `close()`: the callers learn it is closed.
+      throw this.dead && e instanceof ClosedError ? this.dead : e;
+    } finally {
+      this.connecting = null;
+    }
+    if (this.dead) {
+      // Closed while connecting: nobody wants this link.
+      link.discard();
+      throw this.dead;
+    }
+    this.link = link;
+    this.who = link.identity;
   }
 }
 
-/** Open a connection to the server's TCP listener; resolves once it is authenticated. */
-export function tcp(opts: TcpOptions): Promise<TcpTransport> {
-  return TcpTransport.connect(opts);
+/**
+ * Open a connection to the server's TCP listener; resolves once it is
+ * authenticated. `close()` on what this returns gives that up, and it rejects
+ * with `ClosedError`: a cluster that is closed meanwhile does so.
+ */
+export function tcp(
+  opts: TcpOptions,
+): Promise<TcpTransport> & { close(): void } {
+  let transport: TcpTransport | undefined;
+  const opening = TcpTransport.connect(opts, (t) => {
+    transport = t;
+  });
+  return Object.assign(opening, { close: () => transport?.close() });
 }
