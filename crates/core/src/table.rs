@@ -373,23 +373,32 @@ impl Table {
     #[inline]
     fn find(&self, hash: u64, key: &[u8]) -> Option<(usize, usize, u64)> {
         let tag = tag_of(hash);
-        for b in self.pair(hash) {
-            let bucket = self.bucket(b);
-            let mut m = bucket.matches(tag);
-            while m != 0 {
-                let i = m.trailing_zeros() as usize / 2;
-                m &= m - 1;
-                // The candidate may be a ghost, or have changed since; only
-                // this load's word is dereferenced.
-                let w = bucket.slot(i).load(Acquire);
-                if w & MATCH != tag_bits(tag) {
-                    continue;
-                }
-                // SAFETY: a word that matched is a live entry under the guard.
-                let e = unsafe { entry_at(w) };
-                if e.key() == key {
-                    return Some((b, i, w));
-                }
+        let [b1, b2] = self.pair(hash);
+        self.find_in(b1, tag, key)
+            .or_else(|| self.find_in(b2, tag, key))
+    }
+
+    /// [`find`](Self::find) in bucket `b`, for a key with the tag `tag`.
+    /// Inlined twice: as a loop over the two buckets, which the compiler
+    /// no longer unrolls with the keys compared inline, a GET past the
+    /// caches keeps its bucket on the stack and takes 2 % longer.
+    #[inline(always)]
+    fn find_in(&self, b: usize, tag: u16, key: &[u8]) -> Option<(usize, usize, u64)> {
+        let bucket = self.bucket(b);
+        let mut m = bucket.matches(tag);
+        while m != 0 {
+            let i = m.trailing_zeros() as usize / 2;
+            m &= m - 1;
+            // The candidate may be a ghost, or have changed since; only
+            // this load's word is dereferenced.
+            let w = bucket.slot(i).load(Acquire);
+            if w & MATCH != tag_bits(tag) {
+                continue;
+            }
+            // SAFETY: a word that matched is a live entry under the guard.
+            let e = unsafe { entry_at(w) };
+            if e.has_key(key) {
+                return Some((b, i, w));
             }
         }
         None
@@ -434,7 +443,7 @@ impl Table {
                 // SAFETY: a tagged word that is no ghost is a live entry,
                 // and only the caller changes slots.
                 let e = unsafe { entry_at(w) };
-                if e.key() == key {
+                if e.has_key(key) {
                     return Search::Entry(b, i, w);
                 }
             }
@@ -675,7 +684,7 @@ impl<'g> Candidate<'g> {
     /// the entry may be in another slot.
     #[inline(always)]
     pub fn get(self, key: &[u8]) -> Option<EntryRef<'g>> {
-        self.entry().filter(|e| e.key() == key)
+        self.entry().filter(|e| e.has_key(key))
     }
 }
 

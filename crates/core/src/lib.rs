@@ -72,6 +72,7 @@ pub mod epoch;
 mod heap;
 mod large;
 mod lease;
+mod mem;
 mod shard;
 mod slab;
 mod table;

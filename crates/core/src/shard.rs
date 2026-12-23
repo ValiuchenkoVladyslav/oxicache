@@ -65,7 +65,7 @@ use super::lease::{Grant, Leases};
 use super::table::{
     Candidate, EntryRef, Index, Inserted, WARM_LINES, Writer, prefetch_addr, retire,
 };
-use super::{Taken, Ttl, Verdict, early, large, slab};
+use super::{Taken, Ttl, Verdict, early, large, mem, slab};
 
 /// Where RECENT's target starts, as a share of the shard's bytes. ARC
 /// starts at none; from the middle the target reaches either extreme in
@@ -840,6 +840,13 @@ impl Entry {
     pub fn key(&self) -> &[u8] {
         // SAFETY: `klen` initialised key bytes follow the header.
         unsafe { std::slice::from_raw_parts(self.data(), self.klen()) }
+    }
+
+    /// Whether the entry is `key`'s.
+    #[inline(always)]
+    pub(super) fn has_key(&self, key: &[u8]) -> bool {
+        // SAFETY: as long as `key`, by the first half of the test.
+        self.klen() == key.len() && unsafe { mem::eq(self.data(), key) }
     }
 
     /// The value. That of a counter or a bucket is its number at this
