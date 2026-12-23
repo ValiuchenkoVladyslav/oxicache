@@ -24,17 +24,21 @@ use tokio::time::Instant;
 
 use crate::cmd::{Bucket, Incr, TakeTokens};
 use crate::dns::{Answer, Dns, Members};
+use crate::missed::{Changes, Missed};
 use crate::ring::Ring;
-use crate::route::{Filling, Tickets, Turns, Via};
+use crate::route::{Filling, HOME, Tickets, Turns, Via};
 use crate::{Addr, Body, Client, Error, Expiry, Get, Reply, Result, Set, Tcp, Who, lz4, ttl_ms};
 
-/// What a cluster does with a server it cannot reach, as memcached
-/// clients that eject hosts do: after `failures` connection failures in a
-/// row (refused, reset, closed) the server is dropped from the ring, so its
-/// keys go to the other servers of its zone, and `retry` later it is let back
-/// in. When a zone has no server left, requests go to the other zones.
-/// One answer of any kind (a value, a miss, even a refusal) puts it back at
-/// once and clears the count.
+/// What a cluster does with a server it cannot reach: it is dropped after
+/// `failures` connection failures in a row (reset, closed, timed out), or at
+/// once if it refuses the connection, as nothing listens there then. No request
+/// goes to it from then on. It is sent a ping every `retry`, and one answer of
+/// any kind (a value, a miss, even a refusal) puts it back and clears the count.
+///
+/// Meanwhile its keys are read from another zone, and what is written is
+/// remembered, to be deleted from it when it is back; see [`Cluster`]. In the
+/// home zone, or if there is only one, the other servers of the zone take its
+/// keys over, as memcached clients that eject hosts have them do.
 ///
 /// A failure is a connection that was lost or a connect attempt that
 /// failed, not a call: the calls one lost connection fails together are
@@ -48,23 +52,18 @@ use crate::{Addr, Body, Client, Error, Expiry, Get, Reply, Result, Set, Tcp, Who
 /// Bound one with `tokio::time::timeout`, which leaves the connection in step
 /// (a dropped call's answer is read and discarded) and is not a failure: the
 /// server stays in the ring. A write cut short so may still be applied.
-///
-/// Dropping a server moves its keys, and moves them back when it returns,
-/// so a value written while it was out is not the one a later read finds:
-/// an entry can go stale across an outage, the same trade memcached makes.
-/// [`Builder::failover`] takes `None` for clusters that would rather
-/// see the error than the stale value.
 #[derive(Clone, Copy, Debug)]
 pub struct Failover {
-    /// Connection failures in a row before the server is dropped. Counts
-    /// above 65 535 are taken as 65 535, the most the cluster keeps.
+    /// Connection failures in a row before the server is dropped; a refused
+    /// connection is enough by itself. Counts above 65 535 are taken as 65 535,
+    /// the most the cluster keeps.
     pub failures: NonZeroU32,
-    /// How long a dropped server stays out of the ring.
+    /// How long after a dropped server was last tried it is sent a ping.
     pub retry: Duration,
 }
 
 impl Default for Failover {
-    /// Two failures in a row, back in after 30 s.
+    /// Two failures in a row, and a ping every 30 s.
     fn default() -> Self {
         Self {
             failures: NonZeroU32::new(2).expect("2 is not zero"),
@@ -83,7 +82,7 @@ pub(crate) struct Node {
     /// not counted again.
     counted: AtomicU64,
     /// Failures since the last answer and, when the server is dropped, the
-    /// millisecond after the cluster's epoch it may be tried again. One
+    /// millisecond after the cluster's epoch it is to be sent a ping. One
     /// word, so an answering call and a failing call cannot interleave into
     /// "dropped, with a clear count", which no later answer would clear.
     health: AtomicU64,
@@ -92,7 +91,7 @@ pub(crate) struct Node {
     pub(crate) behind: AtomicUsize,
 }
 
-/// Bits of [`Node::health`] holding the retry deadline; the rest count the
+/// Bits of [`Node::health`] holding when the next ping is due; the rest count the
 /// failures. 2^48 ms is 8900 years of uptime, and a count is only ever
 /// compared with a limit, so both saturate rather than wrap.
 const DEADLINE_BITS: u32 = 48;
@@ -121,41 +120,55 @@ fn deadline(health: u64) -> u64 {
 }
 
 impl Node {
-    /// Whether the server is in the ring, reading the clock only if it
-    /// has a drop-out deadline at all: a healthy server's is 0, which no
-    /// reading is below.
+    /// Whether the server is used: it was not dropped, or has answered since.
     #[inline]
-    pub(crate) fn is_up(&self, now: impl FnOnce() -> u64) -> bool {
-        let d = deadline(self.health.load(Relaxed));
-        d == 0 || d <= now()
+    pub(crate) fn is_up(&self) -> bool {
+        deadline(self.health.load(Relaxed)) == 0
     }
 
     /// The server answered, whatever it answered: it is up, and whatever
-    /// it failed with before does not count any more.
-    fn answered(&self) {
+    /// it failed with before does not count any more. Whether it was down.
+    fn answered(&self) -> bool {
         // Store only when there is something to clear, so the common path
         // does not write a line every other caller reads.
+        let mut was_down = false;
         if self.health.load(Relaxed) != HEALTHY {
-            self.health.store(HEALTHY, Relaxed);
+            was_down = deadline(self.health.swap(HEALTHY, Relaxed)) != 0;
         }
         let failed = self.client.failed();
         if self.counted.load(Relaxed) < failed {
             self.counted.fetch_max(failed, Relaxed);
         }
+        was_down
+    }
+
+    /// When the server is to be sent a ping, in milliseconds; `None` if it is
+    /// up.
+    fn due(&self) -> Option<u64> {
+        Some(deadline(self.health.load(Relaxed))).filter(|&d| d != 0)
+    }
+
+    /// It is being sent a ping, and the next one is due at `next` unless it
+    /// answers.
+    fn pinged(&self, next: u64) {
+        let _ = self.health.fetch_update(Relaxed, Relaxed, |seen| {
+            (deadline(seen) != 0).then(|| health(failures(seen), next))
+        });
     }
 
     /// Count a connect attempt that failed after every call waiting for it
     /// had given up, so that none of them reported it: as of when it did, so
-    /// that one long past does not drop a server that may be back. Whether
-    /// that is one to look for elsewhere, as for [`failed`](Self::failed).
+    /// that a server that may be back is sent a ping at once. Whether that is
+    /// one to look for elsewhere, as for [`failed`](Self::failed).
     fn unreported(&self, inner: &Inner) -> bool {
         let failed = self.client.failed();
         if self.counted.load(Relaxed) >= failed || self.counted.fetch_max(failed, Relaxed) >= failed
         {
             return false;
         }
-        let at = self.client.failed_at().duration_since(inner.epoch);
-        self.failed(inner.failover, at.as_millis() as u64)
+        let (at, refused) = self.client.failed_at();
+        let at = at.duration_since(inner.epoch).as_millis() as u64;
+        self.failed(inner.failover, refused, at)
     }
 
     /// Whether a call that failed for want of a connection failed with a
@@ -171,19 +184,16 @@ impl Node {
         self.counted.fetch_max(seen, Relaxed) < seen
     }
 
-    /// One connection failure; drops the server once they add up. Whether
-    /// the server is one to look for elsewhere: it was dropped, or there is
-    /// no policy that ever would.
-    fn failed(&self, failover: Option<Failover>, now: u64) -> bool {
+    /// One connection failure; drops the server once they add up, or if the
+    /// connection was `refused`. Whether the server is one to look for
+    /// elsewhere: it was dropped, or there is no policy that ever would.
+    fn failed(&self, failover: Option<Failover>, refused: bool, now: u64) -> bool {
         let mut seen = self.health.load(Relaxed);
         loop {
             let failures = failures(seen) + 1;
             let (deadline, gone) = match failover {
-                Some(policy) if failures >= limit(policy) => {
-                    (now.saturating_add(retry(policy)), true)
-                }
-                // Below the limit the server stays where it is, in the ring
-                // or in a drop-out window it is already serving.
+                Some(policy) if refused || failures >= limit(policy) => (due(policy, now), true),
+                // Below the limit the server stays as it is, up or down.
                 _ => (deadline(seen), failover.is_none()),
             };
             match self.health.compare_exchange_weak(
@@ -210,18 +220,22 @@ impl Node {
         }
     }
 
-    /// Out of the ring for a whole retry window, with the count at the
-    /// limit so that one failure after it re-drops the server.
+    /// Not used until it answers.
     fn drop_out(&self, policy: Failover, now: u64) {
-        self.health.store(
-            health(limit(policy), now.saturating_add(retry(policy))),
-            Relaxed,
-        );
+        self.health
+            .store(health(limit(policy), due(policy, now)), Relaxed);
     }
 }
 
-fn retry(policy: Failover) -> u64 {
-    u64::try_from(policy.retry.as_millis()).unwrap_or(u64::MAX)
+/// When a server that is dropped `now` is to be sent a ping.
+fn due(policy: Failover, now: u64) -> u64 {
+    let retry = u64::try_from(policy.retry.as_millis()).unwrap_or(u64::MAX);
+    now.saturating_add(retry).max(1)
+}
+
+/// Whether nothing listens where the server is said to be.
+fn is_refused(e: &Error) -> bool {
+    matches!(e, Error::Io(e) if e.kind() == ErrorKind::ConnectionRefused)
 }
 
 /// Whether an error says the server is not answering, as opposed to
@@ -277,8 +291,18 @@ pub(crate) struct Zone {
 }
 
 impl Zone {
-    pub(crate) fn is_up(&self, now: impl Fn() -> u64) -> bool {
-        self.seats.iter().any(|s| s.node.is_up(&now))
+    pub(crate) fn is_up(&self) -> bool {
+        self.seats.iter().any(|s| s.node.is_up())
+    }
+
+    /// Which of the servers `live` takes has `key`: the first on the ring, or
+    /// if it takes none, the key's own. `None` if there are none at all.
+    fn locate(&self, key: &[u8], live: impl FnMut(usize) -> bool) -> Option<usize> {
+        match self.seats.len() {
+            0 => None,
+            1 => Some(0),
+            _ => Some(self.ring.locate(key, live)),
+        }
     }
 
     /// The shortest any of its servers took to answer; see
@@ -330,10 +354,21 @@ impl View {
         }
     }
 
-    /// Whether some address has no place on a ring: it never answered, or it
-    /// was refused, or it is another of a server that has one.
-    fn has_spare(&self) -> bool {
-        self.seats.len() < self.nodes.len()
+    /// The place `node` has on a ring. It has none if it never answered, or was
+    /// refused, or is another address of a server that has one.
+    fn seat_of(&self, node: &Node) -> Option<&Arc<Seat>> {
+        self.seats.iter().find(|s| std::ptr::eq(&*s.node, node))
+    }
+
+    /// The server called `name`.
+    pub(crate) fn named(&self, name: &str) -> Option<&Arc<Seat>> {
+        self.seats.iter().find(|s| &*s.name == name)
+    }
+
+    /// The addresses at which nobody ever said who they are.
+    pub(crate) fn unknown(&self) -> impl Iterator<Item = &Addr> {
+        let nodes = self.nodes.iter().filter(|n| n.client.who().is_none());
+        nodes.map(|n| &n.addr)
     }
 }
 
@@ -351,6 +386,8 @@ pub(crate) struct Inner {
     pub(crate) compress_above: usize,
     /// What the retry deadline in [`Node::health`] counts milliseconds from.
     epoch: Instant,
+    /// How many zones a write or delete is to be confirmed by, if that was said.
+    pub(crate) confirm: Option<Confirm>,
     /// Told when a server is dropped, and when the cluster is: what
     /// [`watch`] waits on between lookups, if anything does.
     wake: Arc<Notify>,
@@ -361,11 +398,28 @@ pub(crate) struct Inner {
     pub(crate) behind: watch::Sender<Tickets>,
     pub(crate) filling: Filling,
     pub(crate) turns: Turns,
+    pub(crate) changes: Changes,
+    pub(crate) missed: Missed,
+}
+
+/// Where a request for a key goes in a zone.
+pub(crate) struct Place<'a> {
+    /// Its place in the zone.
+    pub(crate) at: usize,
+    pub(crate) seat: &'a Arc<Seat>,
+    /// Whether that is the key's own server, and not one that stands in for it.
+    pub(crate) is_own: bool,
 }
 
 impl Inner {
-    pub(crate) fn now(&self) -> u64 {
+    fn now(&self) -> u64 {
         self.epoch.elapsed().as_millis() as u64
+    }
+
+    /// The moment [`now`](Self::now) says `ms`, or as late as a clock can.
+    fn at(&self, ms: u64) -> Instant {
+        let after = Duration::from_millis(ms).min(RETRY_MAX);
+        self.epoch + after
     }
 
     pub(crate) fn view(&self) -> Arc<View> {
@@ -376,59 +430,143 @@ impl Inner {
         f(&self.view.read().unwrap_or_else(PoisonError::into_inner))
     }
 
-    /// The server of `zone` that has `key` right now, its place there, and
-    /// whether it is up; if the whole zone is down, the key's own server.
-    /// `None` if the zone has none. `now` is called only when a server in the
-    /// way has been dropped, so routing over healthy servers never reads the
-    /// clock.
-    pub(crate) fn seat<'a>(
-        &self,
-        zone: &'a Zone,
-        key: &[u8],
-        now: &impl Fn() -> u64,
-    ) -> Option<(usize, &'a Arc<Seat>, bool)> {
+    /// The server `key` belongs to in `zone`, up or not, and its place there.
+    /// `None` if the zone has none.
+    pub(crate) fn owner<'a>(&self, zone: &'a Zone, key: &[u8]) -> Option<(usize, &'a Arc<Seat>)> {
+        let at = zone.locate(key, |_| true)?;
+        if zone.seats[at].node.unreported(self) {
+            self.dropped();
+        }
+        Some((at, &zone.seats[at]))
+    }
+
+    /// The server that has `key` right now in the home zone (or the only one),
+    /// where the others take over the keys of one that is down; if all are, the
+    /// key's own.
+    pub(crate) fn seat<'a>(&self, zone: &'a Zone, key: &[u8]) -> Option<(usize, &'a Arc<Seat>)> {
         loop {
-            let at = match zone.seats.len() {
-                0 => return None,
-                1 => 0,
-                _ => zone.ring.locate(key, |i| zone.seats[i].node.is_up(now)),
-            };
+            let at = zone.locate(key, |i| zone.seats[i].node.is_up())?;
             let seat = &zone.seats[at];
             if !seat.node.unreported(self) {
-                return Some((at, seat, seat.node.is_up(now)));
+                return Some((at, seat));
             }
             // Dropped just now: the key may have moved.
             self.dropped();
         }
     }
 
-    /// The zone to read from, and to have written before a write is done: the
-    /// one given or the fastest, or if that is down the one after it.
+    /// The server a request for `key` goes to in zone `at`: [`seat`](Self::seat)
+    /// of the home zone, and the [`owner`](Self::owner), up or not, in the others.
+    pub(crate) fn sends_to<'a>(
+        &self,
+        view: &'a View,
+        at: usize,
+        key: &[u8],
+    ) -> Option<(usize, &'a Arc<Seat>)> {
+        match at {
+            HOME => self.seat(&view.zones[at], key),
+            _ => self.owner(&view.zones[at], key),
+        }
+    }
+
+    /// Where a change of `key` goes in zone `at`: to its own server, or in the
+    /// home zone to the one that stands in for it. `None` if that is down. Those
+    /// that will miss it are added to `skipped`.
+    pub(crate) fn place<'a>(
+        &self,
+        view: &'a View,
+        at: usize,
+        key: &[u8],
+        skipped: &mut Vec<Arc<Seat>>,
+    ) -> Option<Place<'a>> {
+        let zone = &view.zones[at];
+        let (own, seat) = self.owner(zone, key)?;
+        if seat.node.is_up() {
+            return Some(Place {
+                at: own,
+                seat,
+                is_own: true,
+            });
+        }
+        if at != HOME || !zone.is_up() {
+            skipped.push(seat.clone());
+            return None;
+        }
+        let (at, seat) = self.seat(zone, key)?;
+        // From the first on the ring to that one.
+        let start = skipped.len();
+        zone.locate(key, |i| {
+            let seat = &zone.seats[i];
+            if i != at && !skipped[start..].iter().any(|s| Arc::ptr_eq(s, seat)) {
+                skipped.push(seat.clone());
+            }
+            i == at
+        });
+        Some(Place {
+            at,
+            seat,
+            is_own: false,
+        })
+    }
+
+    /// The server that stood in for `down` at home while `key` could not go there,
+    /// and its place.
+    pub(crate) fn stand_in<'a>(
+        &self,
+        view: &'a View,
+        down: &Seat,
+        key: &[u8],
+    ) -> Option<(usize, &'a Arc<Seat>)> {
+        let zone = view.zones.get(HOME)?;
+        let is_other = |i: usize| zone.seats[i].name != down.name && zone.seats[i].node.is_up();
+        let at = zone.locate(key, is_other).filter(|&at| is_other(at))?;
+        Some((at, &zone.seats[at]))
+    }
+
+    /// The zone to read from, up or not: the one given, or the fastest that is
+    /// up.
     pub(crate) fn own(&self, view: &View) -> usize {
         let zones = &view.zones;
         if zones.len() < 2 {
             return 0;
         }
         let given = |name: &str| zones.iter().position(|z| &*z.name == name);
-        let at = match self.zone.as_deref().and_then(given) {
-            Some(at) => at,
-            // Of those that are up; and before any was timed, the home zone.
-            None => {
-                let up = (0..zones.len()).filter(|&at| zones[at].is_up(|| self.now()));
-                up.min_by_key(|&at| zones[at].fastest()).unwrap_or(0)
-            }
-        };
-        if zones[at].is_up(|| self.now()) {
-            at
-        } else {
-            self.other(view, at).unwrap_or(at)
-        }
+        // Before any was timed, the home zone.
+        self.zone.as_deref().and_then(given).unwrap_or_else(|| {
+            let up = (0..zones.len()).filter(|&at| zones[at].is_up());
+            up.min_by_key(|&at| zones[at].fastest()).unwrap_or(HOME)
+        })
     }
 
-    /// The zone to turn to when `own` does not have it: the first by name that
-    /// is up, which is the home zone unless that is the one.
-    pub(crate) fn other(&self, view: &View, own: usize) -> Option<usize> {
-        (0..view.zones.len()).find(|&at| at != own && view.zones[at].is_up(|| self.now()))
+    /// The zones `key` is read from by a client whose own one is `own`: the
+    /// first, which a write waits for as well, and the one to turn to if that
+    /// does not have it.
+    ///
+    /// The first is the own zone, or if the key's server there is down, the first
+    /// by name where it is up. The second is the home zone, as what is counted or
+    /// locked there is nowhere else; if that is the first or down, the next by
+    /// name where the key's server is up. No neighbour of a server that is down
+    /// is asked but in the home zone, as it would have nothing.
+    pub(crate) fn reads(&self, view: &View, own: usize, key: &[u8]) -> (usize, Option<usize>) {
+        let zones = &view.zones;
+        if zones.len() < 2 {
+            return (0, None);
+        }
+        let has = |at: usize| {
+            let owner = self.owner(&zones[at], key);
+            owner.is_some_and(|(_, seat)| seat.node.is_up())
+        };
+        let next = |not: usize| (0..zones.len()).find(|&at| at != not && has(at));
+        let first = match has(own) {
+            true => own,
+            false => next(own).unwrap_or(if zones[HOME].is_up() { HOME } else { own }),
+        };
+        let second = if first != HOME && zones[HOME].is_up() {
+            Some(HOME)
+        } else {
+            next(first)
+        };
+        (first, second)
     }
 
     /// A server was dropped: DNS may know where it is now, and another
@@ -439,16 +577,25 @@ impl Inner {
     }
 
     /// Feed one call's outcome to the failure policy.
-    pub(crate) fn note<T>(&self, node: &Node, result: &Result<T>) {
+    pub(crate) fn note<T>(self: &Arc<Self>, node: &Node, result: &Result<T>) {
         match result {
             Err(e) if unreachable(e) => {
-                if node.new_setback() && node.failed(self.failover, self.now()) {
+                if node.new_setback() && node.failed(self.failover, is_refused(e), self.now()) {
                     self.dropped();
                 }
             }
             // Refused here, unsent: it says nothing about the server.
             Err(Error::RequestTooLarge(_)) => {}
-            _ => node.answered(),
+            _ => self.answered(node),
+        }
+    }
+
+    /// `node` answered. If it was down, it is told what it has missed.
+    fn answered(self: &Arc<Self>, node: &Node) {
+        if node.answered()
+            && let Some(seat) = self.with_view(|v| v.seat_of(node).cloned())
+        {
+            self.replay(&seat.name, None);
         }
     }
 
@@ -477,7 +624,7 @@ impl Inner {
     /// moved no longer answers at its old address. If more than one does, two
     /// servers were given one name, and since no client could say which has
     /// the keys, none of them is used until that changes.
-    async fn replace(&self, joined: Vec<Arc<Node>>, left: &BTreeSet<Addr>) {
+    async fn replace(self: &Arc<Self>, joined: Vec<Arc<Node>>, left: &BTreeSet<Addr>) {
         // One at a time, and the view does not change meanwhile.
         let mut refused = self.refused.lock().await;
         let old = self.view();
@@ -527,7 +674,14 @@ impl Inner {
             })
             .collect();
         let view = Arc::new(View::new(nodes, seats));
-        *self.view.write().unwrap_or_else(PoisonError::into_inner) = view;
+        *self.view.write().unwrap_or_else(PoisonError::into_inner) = view.clone();
+        // One that missed something may be at another address, or in the place it
+        // had before.
+        for name in self.missed.servers() {
+            if view.named(&name).is_some_and(|seat| seat.node.is_up()) {
+                self.replay(&name, None);
+            }
+        }
     }
 
     /// Which of the servers `at` is the one called `name`, or why none is.
@@ -577,8 +731,7 @@ impl Inner {
                 at = up;
             }
         } else {
-            let now = self.now();
-            let up = at.iter().filter(|&&at| nodes[at].is_up(|| now));
+            let up = at.iter().filter(|&&at| nodes[at].is_up());
             let up: Vec<_> = up.copied().collect();
             if !up.is_empty() {
                 at = up;
@@ -601,39 +754,70 @@ impl Drop for Inner {
     }
 }
 
-/// Keep the rings at what the servers say of themselves, and every `retry`
-/// ask those without a place on one: it may be up by now, or have a name of
-/// its own. Ends once the cluster is gone.
+/// Keep the rings at what the servers say of themselves, and send a ping to
+/// those that are not used, every `retry`: one that is down may be up by now,
+/// and one without a place on a ring may have a name of its own. Ends once the
+/// cluster is gone.
 async fn keep(inner: Weak<Inner>, news: Arc<Notify>, retry: Duration) {
     let mut asked = Instant::now();
+    let mut pings = JoinSet::new();
     loop {
         let due = {
             let Some(inner) = inner.upgrade() else { return };
-            inner.with_view(|v| v.has_spare())
-        };
-        let ask = tokio::select! {
-            () = tokio::time::sleep_until(asked + retry), if due => true,
-            () = news.notified() => false,
-        };
-        let Some(inner) = inner.upgrade() else { return };
-        if ask {
             let view = inner.view();
-            let mut pings = JoinSet::new();
-            for node in &view.nodes {
-                if !view.seats.iter().any(|s| Arc::ptr_eq(&s.node, node)) {
-                    let node = node.clone();
-                    pings.spawn(async move {
-                        if there(&node).await {
-                            node.answered();
-                        }
-                    });
+            let nodes = view.nodes.iter();
+            let due = nodes.filter_map(|node| match node.due() {
+                Some(due) => Some(inner.at(due)),
+                None => view.seat_of(node).is_none().then(|| asked + retry),
+            });
+            due.min()
+        };
+        tokio::select! {
+            () = tokio::time::sleep_until(due.unwrap_or(asked)), if due.is_some() && pings.is_empty() => {
+                let Some(inner) = inner.upgrade() else { return };
+                let (view, now) = (inner.view(), inner.now());
+                for node in &view.nodes {
+                    let is_due = match node.due() {
+                        Some(due) => due <= now,
+                        None => view.seat_of(node).is_none(),
+                    };
+                    if is_due {
+                        node.pinged(now + retry.as_millis() as u64);
+                        pings.spawn(returned(inner.clone(), node.clone()));
+                    }
                 }
-            }
-            while pings.join_next().await.is_some() {}
-            asked = Instant::now();
+                asked = Instant::now();
+            },
+            Some(answer) = pings.join_next(), if !pings.is_empty() => {
+                if joined(answer) {
+                    let Some(inner) = inner.upgrade() else { return };
+                    inner.settle().await;
+                }
+            },
+            () = news.notified() => {
+                let Some(inner) = inner.upgrade() else { return };
+                inner.settle().await;
+            },
         }
-        inner.settle().await;
     }
+}
+
+/// Whether `node`, which is not used, answers a ping. What it has missed is
+/// deleted there before it is used again, for nobody to read it.
+async fn returned(inner: Arc<Inner>, node: Arc<Node>) -> bool {
+    if !there(&node).await {
+        return false;
+    }
+    // If it is another server by now, that one missed something else.
+    let seat = inner.with_view(|v| v.seat_of(&node).cloned());
+    if let Some(seat) = seat
+        && node.client.who().is_some_and(|who| who.number == seat.who)
+        && !inner.catch_up(&seat).await
+    {
+        return false;
+    }
+    inner.answered(&node);
+    true
 }
 
 /// The least time between two lookups when failing servers ask for them;
@@ -851,6 +1035,18 @@ struct Settings {
     failover: Option<Failover>,
     zone: Option<String>,
     compress_above: usize,
+    confirm: Option<Confirm>,
+}
+
+/// How many zones confirm a write or delete before it is done; see
+/// [`Builder::confirm`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Confirm {
+    /// At least this many, the client's own one among them. More than there are
+    /// never do.
+    Zones(usize),
+    /// Every zone there is.
+    All,
 }
 
 impl Builder {
@@ -881,6 +1077,27 @@ impl Builder {
     /// the value for a miss.
     pub fn compress_above(mut self, bytes: usize) -> Self {
         self.settings.compress_above = bytes;
+        self
+    }
+
+    /// Have every write and delete wait until that many zones have confirmed it,
+    /// and fail with [`Error::Unconfirmed`] if they do not: the zones that did
+    /// have it all the same, and the app can ask again. That is for a process
+    /// that may end before what a zone missed can be made up for, such as a
+    /// Lambda; see [`Cluster`].
+    ///
+    /// Without this a write waits for the zone it will be read from, and a delete
+    /// for every zone that is up.
+    ///
+    /// It is about [`set`](Cluster::set) (with a lease as well),
+    /// [`del`](Cluster::del), [`expire`](Cluster::expire) and
+    /// [`persist`](Cluster::persist), alone or in a batch. What is decided in
+    /// the home zone has happened once that says so, and asking again would do it
+    /// twice. A zone counts if the key's own server there has confirmed, and not
+    /// one that stands in for it. With [`Confirm::All`] an address that never
+    /// said which zone it is in counts as one that has not.
+    pub fn confirm(mut self, zones: Confirm) -> Self {
+        self.settings.confirm = Some(zones);
         self
     }
 
@@ -932,12 +1149,15 @@ impl Settings {
             failover: self.failover,
             zone: zone.filter(|z| !z.is_empty()).map(Into::into),
             compress_above: self.compress_above,
+            confirm: self.confirm,
             epoch: Instant::now(),
             wake: Arc::default(),
             news,
             behind: watch::Sender::new(Tickets::default()),
             filling: Filling::default(),
             turns: Turns::default(),
+            changes: Changes::default(),
+            missed: Missed::default(),
         });
         Cluster { inner }
     }
@@ -996,6 +1216,7 @@ impl Cluster {
                 failover: Some(Failover::default()),
                 zone: None,
                 compress_above: lz4::OFF,
+                confirm: None,
             },
         }
     }
@@ -1134,25 +1355,28 @@ impl Cluster {
     }
 
     /// Which server `key` is read from right now, by name: the one that has it
-    /// in the client's own zone, or the one that took it over while that
-    /// server is out of the ring. [`node_in`](Self::node_in) tells of the
-    /// other zones.
+    /// in the client's own zone, or while that is down in another.
+    /// [`node_in`](Self::node_in) tells of the other zones.
     pub fn node_for(&self, key: impl AsRef<[u8]>) -> String {
         let inner = &self.inner;
         let view = inner.view();
-        let zone = view.zones.get(inner.own(&view));
-        let seat = zone.and_then(|z| inner.seat(z, key.as_ref(), &|| inner.now()));
-        seat.map_or_else(String::new, |(_, seat, _)| seat.name.to_string())
+        if view.zones.is_empty() {
+            return String::new();
+        }
+        let (first, _) = inner.reads(&view, inner.own(&view), key.as_ref());
+        let seat = inner.sends_to(&view, first, key.as_ref());
+        seat.map_or_else(String::new, |(_, seat)| seat.name.to_string())
     }
 
     /// Which server of `zone` has `key` right now, by name, as
     /// [`node_for`](Self::node_for) tells for the client's own; `None` if there
-    /// is no such zone.
+    /// is no such zone. In the home zone, or if it is the only one, that may be
+    /// one that stands in for a server that is down.
     pub fn node_in(&self, zone: &str, key: impl AsRef<[u8]>) -> Option<String> {
         let inner = &self.inner;
         let view = inner.view();
-        let zone = view.zones.iter().find(|z| &*z.name == zone)?;
-        let (_, seat, _) = inner.seat(zone, key.as_ref(), &|| inner.now())?;
+        let at = view.zones.iter().position(|z| &*z.name == zone)?;
+        let (_, seat) = inner.sends_to(&view, at, key.as_ref())?;
         Some(seat.name.to_string())
     }
 
@@ -1164,14 +1388,13 @@ impl Cluster {
 
     /// The servers in a ring right now, by name, in the order their addresses
     /// were given (or found by [`discover`](Self::discover)); the ones dropped
-    /// after failing are missing until they are retried.
+    /// after failing are missing until they answer.
     pub fn live(&self) -> Vec<String> {
-        let now = self.inner.now();
         self.inner
             .view()
             .seats
             .iter()
-            .filter(|s| s.node.is_up(|| now))
+            .filter(|s| s.node.is_up())
             .map(|s| s.name.to_string())
             .collect()
     }
@@ -1306,7 +1529,7 @@ impl Cluster {
     }
 
     /// Round-trip an empty request to every server, dropped ones included:
-    /// the way to find out a server is back before its retry is due. Waits
+    /// the way to find out a server is back before it is sent a ping. Waits
     /// for every server; the first failure to come back is the error.
     pub async fn ping(&self) -> Result<()> {
         let inner = &self.inner;
@@ -1336,12 +1559,10 @@ impl std::fmt::Debug for Cluster {
     /// One without a place there goes by its address, and is `down` or
     /// `spare`.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let now = self.inner.now();
         let view = self.inner.view();
         let shown = view.nodes.iter().map(|node| {
-            let up = node.is_up(|| now);
-            let seat = view.seats.iter().find(|s| Arc::ptr_eq(&s.node, node));
-            match seat {
+            let up = node.is_up();
+            match view.seat_of(node) {
                 Some(s) => format!("{} ({}) {}", s.name, s.zone, if up { "up" } else { "down" }),
                 None => format!("{} {}", node.addr, if up { "spare" } else { "down" }),
             }
@@ -1360,6 +1581,45 @@ pub(crate) fn joined<T>(result: std::result::Result<T, tokio::task::JoinError>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// At home the neighbours of a server that is down take its keys over, and
+    /// what the other zones have is still read first.
+    #[tokio::test]
+    async fn only_at_home_do_others_stand_in() {
+        let who = [("1", "a", 1), ("2", "a", 2), ("3", "b", 3), ("4", "b", 4)];
+        let c = known(Cluster::alike(["x:1", "x:2", "x:3", "x:4"], "t"), &who).await;
+        let view = c.inner.view();
+        let mut keys = (0..).map(|i| format!("key:{i}"));
+        let key = keys.find(|k| c.node_in("a", k).unwrap() == "1").unwrap();
+        let places = || {
+            let mut skipped = Vec::new();
+            let places = [0, 1].map(|zone| {
+                let place = c.inner.place(&view, zone, key.as_bytes(), &mut skipped);
+                place.map(|p| (&*p.seat.name, p.is_own))
+            });
+            let skipped: Vec<_> = skipped.iter().map(|s| s.name.to_string()).collect();
+            (places, skipped)
+        };
+        let there = c.node_in("b", &key).unwrap();
+        let at = there.parse::<usize>().unwrap() - 1;
+        let drop_out = |at: usize| view.nodes[at].drop_out(Failover::default(), c.inner.now());
+        assert_eq!(
+            places(),
+            ([Some(("1", true)), Some((&*there, true))], vec![])
+        );
+        drop_out(0);
+        assert_eq!(c.inner.reads(&view, 0, key.as_bytes()), (1, Some(0)));
+        let stands_in = Some(("2", false));
+        assert_eq!(
+            places(),
+            ([stands_in, Some((&*there, true))], vec!["1".into()])
+        );
+        drop_out(at);
+        assert_eq!(c.inner.reads(&view, 0, key.as_bytes()), (0, None));
+        assert_eq!(places(), ([stands_in, None], vec!["1".into(), there]));
+        drop_out(1);
+        assert_eq!(places().0, [None, None]);
+    }
 
     /// The cluster [`Builder::connect`] makes of a list, not connected.
     fn unopened(builder: Builder) -> Result<Cluster> {
@@ -1450,17 +1710,29 @@ mod tests {
 
         let policy = Failover::default();
         let view = c.inner.view();
-        let own = || (c.inner.own(&view), c.inner.other(&view, c.inner.own(&view)));
+        let keys = (0..100).map(|i| format!("key:{i}"));
+        let (on_1, on_3): (Vec<_>, Vec<_>) =
+            keys.partition(|k| c.node_in("b", k).as_deref() == Some("1"));
+        let reads = |keys: &[String]| {
+            let reads = |k: &String| c.inner.reads(&view, c.inner.own(&view), k.as_bytes());
+            let all: BTreeSet<_> = keys.iter().map(reads).collect();
+            assert_eq!(all.len(), 1, "{all:?}");
+            all.into_iter().next().unwrap()
+        };
         let drop_out = |at: usize| view.nodes[at].drop_out(policy, c.inner.now());
-        assert_eq!(own(), (1, Some(0)));
-        drop_out(1);
-        assert_eq!(own(), (1, Some(2)), "home is down: the next by name");
+        assert_eq!((reads(&on_1), reads(&on_3)), ((1, Some(0)), (1, Some(0))));
         drop_out(0);
-        assert_eq!(own(), (1, Some(2)), "a server of the own zone is left");
-        drop_out(2);
-        assert_eq!(own(), (2, None), "only c is");
+        assert_eq!(reads(&on_1), (0, Some(2)), "home has them, no neighbour");
+        assert_eq!(reads(&on_3), (1, Some(0)), "the other server is up");
+        assert_eq!(c.node_for(&on_1[0]), "2");
+        drop_out(1);
+        assert_eq!(reads(&on_1), (2, None), "home is down: the next by name");
+        assert_eq!(reads(&on_3), (1, Some(2)));
         drop_out(3);
-        assert_eq!(own(), (1, None), "nothing is");
+        assert_eq!(reads(&on_1), (1, None), "nobody has them");
+        assert_eq!(reads(&on_3), (1, None));
+        drop_out(2);
+        assert_eq!(reads(&on_3), (1, None), "nothing is up");
     }
 
     /// With no zone given it is the one that answered fastest so far, of those
@@ -1595,6 +1867,26 @@ mod tests {
         assert!(c.live().is_empty(), "still dropped");
     }
 
+    /// A server that is down stays so until it answers; until then it is due a
+    /// ping every so often.
+    #[test]
+    fn a_dropped_server_is_back_when_it_answers() {
+        let policy = Failover::default();
+        let n = node();
+        assert_eq!((n.is_up(), n.due()), (true, None));
+        n.failed(Some(policy), false, 1);
+        assert!(n.is_up(), "it takes two");
+        assert!(!n.answered(), "it was not down");
+        n.failed(Some(policy), true, 1);
+        assert!(!n.is_up(), "but one if it is refused");
+        assert_eq!(n.due(), Some(30_001));
+        n.pinged(60_001);
+        assert_eq!((n.is_up(), n.due()), (false, Some(60_001)));
+        assert!(n.answered());
+        n.pinged(90_001);
+        assert_eq!((n.is_up(), n.due()), (true, None), "it overtook the ping");
+    }
+
     /// A limit past what the count holds is the most it holds, not a
     /// count that never gets there.
     #[test]
@@ -1605,10 +1897,10 @@ mod tests {
         };
         let n = node();
         n.health.store(health(FAILURES_MAX - 2, 0), Relaxed);
-        n.failed(Some(policy), 1);
-        assert!(n.is_up(|| 1), "one short of the limit");
-        n.failed(Some(policy), 1);
-        assert!(!n.is_up(|| 1), "at the count's limit");
+        n.failed(Some(policy), false, 1);
+        assert!(n.is_up(), "one short of the limit");
+        n.failed(Some(policy), false, 1);
+        assert!(!n.is_up(), "at the count's limit");
         n.drop_out(policy, 1);
         assert_eq!(failures(n.health.load(Relaxed)), FAILURES_MAX);
     }

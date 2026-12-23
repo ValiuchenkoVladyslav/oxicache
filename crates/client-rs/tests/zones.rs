@@ -18,7 +18,7 @@ use oxicache_server::{Cache, Options, Server};
 use oxicache_wire::{self as wire, Op};
 use tokio::net::TcpListener;
 
-use common::{Served, any, direct, until, who_is};
+use common::{Served, any, direct, slow, until, who_is};
 
 const HOUR: Duration = Duration::from_secs(3600);
 
@@ -548,11 +548,15 @@ async fn a_server_s_keys_are_read_from_another_zone_while_it_is_down() {
     for key in &keys {
         assert_eq!(c.get::<i64>(key).await.unwrap(), Some(1), "{key}");
     }
-    let other = servers[0].name.clone();
-    assert!(
-        keys.iter().all(|k| c.node_for(k) == other),
-        "its zone took over"
-    );
+    let (neighbour, home) = (servers[0].name.clone(), servers[1].name.clone());
+    let read_from: Vec<_> = keys.iter().map(|k| c.node_for(k)).collect();
+    assert!(read_from.contains(&home), "{read_from:?}");
+    assert!(read_from.contains(&neighbour), "{read_from:?}");
+    for (key, from) in keys.iter().zip(&read_from) {
+        let there = direct(servers[0].addr()).await;
+        let has = there.get::<i64>(key).await.unwrap().is_some();
+        assert_eq!(has, *from == neighbour, "no neighbour takes {key} over");
+    }
     // Back, empty: still not one miss.
     let _back = Served::bind_with(addr, "b", Options::new(b"t".to_vec()));
     until(|| keys.iter().any(|k| c.node_for(k) == name)).await;
@@ -653,7 +657,8 @@ async fn a_late_server_joins_when_it_answers() {
     assert_eq!(c.zones(), ["b"]);
     assert_eq!(c.incr("n", 1).await.unwrap(), 1);
     let _late = Served::bind_with(late, "a", Options::new(b"t".to_vec()));
-    until(|| c.zones() == ["a", "b"]).await;
+    until(|| c.live().len() == 2).await;
+    assert_eq!(c.zones(), ["a", "b"]);
     c.set("k", 1i64).await.unwrap();
     c.flush().await;
     assert_eq!(held(&addrs, "k").await, [Some(1); 2]);
@@ -792,32 +797,6 @@ async fn a_server_that_does_not_say_who_it_is_is_refused() {
     assert_eq!(c.live(), [&*new.name]);
 }
 
-/// A way to `to` on which every answer takes `delay`.
-async fn slow(to: SocketAddr, delay: Duration) -> SocketAddr {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        loop {
-            let (socket, _) = listener.accept().await.unwrap();
-            let server = tokio::net::TcpStream::connect(to).await.unwrap();
-            let (mut from_client, mut to_client) = socket.into_split();
-            let (mut from_server, mut to_server) = server.into_split();
-            tokio::spawn(async move { tokio::io::copy(&mut from_client, &mut to_server).await });
-            tokio::spawn(async move {
-                let mut buf = [0; 4096];
-                while let Ok(n @ 1..) = from_server.read(&mut buf).await {
-                    tokio::time::sleep(delay).await;
-                    if to_client.write_all(&buf[..n]).await.is_err() {
-                        return;
-                    }
-                }
-            });
-        }
-    });
-    addr
-}
-
 /// The other zones get the value of a lease set once it was taken, which is
 /// not to undo what the same client asked for in between.
 #[tokio::test]
@@ -859,8 +838,8 @@ async fn a_lease_set_does_not_overtake_what_came_after_it() {
     assert_eq!((first, second), (Some(true), false));
     // What changes only its time goes after it.
     for in_batch in [false, true] {
-        put(addrs[1], "touch", 0).await;
         let token = win(&c, "touch").await;
+        put(addrs[1], "touch", 0).await;
         let (first, second) = tokio::join!(set("touch", token, false), async {
             sent().await;
             let mut batch = Batch::new();
@@ -930,8 +909,8 @@ async fn a_lease_set_waits_for_what_home_decides() {
     for in_batch in [false, true] {
         // Refused, and as well if nobody waits to hear it.
         for given_up in [false, true] {
-            put(addrs[0], "k", 0).await;
             let token = win(&c, "k").await;
+            put(addrs[0], "k", 0).await;
             let limit = if given_up { Duration::ZERO } else { HOUR };
             let (set, added) = tokio::join!(
                 c.set("k", 1i64).lease(token).into_future(),
@@ -954,8 +933,8 @@ async fn a_lease_set_waits_for_what_home_decides() {
         c.del("k").await.unwrap();
 
         // Refused, and written over by a later write.
-        put(addrs[0], "k", 0).await;
         let token = win(&c, "k").await;
+        put(addrs[0], "k", 0).await;
         let set = c.set("k", 1i64).lease(token).into_future();
         let (set, added, last) =
             tokio::join!(set, add("k", in_batch), c.set("k", 3i64).into_future());
