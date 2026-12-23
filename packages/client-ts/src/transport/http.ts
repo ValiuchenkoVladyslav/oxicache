@@ -9,9 +9,12 @@ import {
   IdentityError,
   isSame,
   MovedError,
+  SILENCE_MS,
   StatusError,
   type TlsOptions,
   type Transport,
+  timedOut,
+  timeToSend,
 } from "../transport.js";
 import {
   encodePingFrame,
@@ -39,6 +42,14 @@ export interface HttpOptions {
    * RangeError.
    */
   token: string;
+  /**
+   * Milliseconds the server may take to answer, or to go on with its answer,
+   * before the call fails with `ETIMEDOUT`: `fetch` waits minutes for a machine
+   * that is gone without a word. A large value is given a second more for each
+   * 128 KiB, both ways. The request may still have been applied. Must be
+   * positive; defaults to `SILENCE_MS` (5 s).
+   */
+  silenceMs?: number;
   /** `fetch` to use instead of the global one (custom agents, tests). */
   fetch?: Fetch;
   /**
@@ -152,6 +163,7 @@ class HttpTransport implements Transport {
   private who: Identity | null = null;
   private readonly base: string;
   private readonly fetch: Fetch;
+  private readonly silenceMs: number;
   /** Built once and reused; `request` only swaps the body in. */
   private readonly init: RequestInit & { tls?: TlsOptions };
   private closed: ClosedError | null = null;
@@ -164,6 +176,12 @@ class HttpTransport implements Transport {
 
   constructor(opts: HttpOptions) {
     const addr = joinAddr(opts.host, opts.port);
+    this.silenceMs = opts.silenceMs ?? SILENCE_MS;
+    if (!(this.silenceMs > 0 && this.silenceMs <= 2147483647)) {
+      throw new RangeError(
+        `silenceMs must be in 1..2147483647, got ${this.silenceMs}`,
+      );
+    }
     this.base = `${opts.tls ? "https" : "http"}://${addr}`;
     // Called as a plain function: Workers and browsers refuse the global
     // `fetch` with another `this`, which a call through the field would be.
@@ -194,13 +212,22 @@ class HttpTransport implements Transport {
     this.inFlight.add(abort);
     let res: Response;
     let body: Uint8Array;
+    // `fetch` rejects with the reason it is aborted for.
+    const within = (bytes: number) => {
+      const ms = this.silenceMs + timeToSend(bytes);
+      return setTimeout(() => abort.abort(timedOut(this.base, ms)), ms);
+    };
+    let timer = within(frame.length);
     try {
       res = await this.fetch(this.base + PATH[op], this.init);
+      clearTimeout(timer);
+      timer = within(Number(res.headers.get("content-length")));
       body = new Uint8Array(await res.arrayBuffer());
     } catch (e) {
       if (this.closed) throw new ClosedError(e);
       throw e;
     } finally {
+      clearTimeout(timer);
       this.inFlight.delete(abort);
     }
     // Closed meanwhile, by a `fetch` that does not honour the signal.

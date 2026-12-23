@@ -38,10 +38,11 @@ import {
  * (`Transport.setbacks`, as `tcp` does); for one that does not, each failed
  * call is one.
  *
- * There are no request timeouts: a server that accepts connections but never
- * answers fails nothing, so it is never dropped, and its calls wait for as long
- * as the connection stays open, which can be forever. Racing a call against a timer abandons it, but its request is
- * still out and may still be applied, and the server stays in the ring.
+ * A server that calls wait on and that says nothing for the transport's
+ * `silenceMs` (5 s) has failed too: a machine that lost its power or its
+ * network does not hang up. Racing a call against a timer of your own abandons
+ * it, but its request is still out and may still be applied, and the server
+ * stays in the ring.
  *
  * Keys move back when the server returns, so an entry can go stale across an
  * outage, as with memcached. Pass `failover: null` to see the error instead.
@@ -350,6 +351,10 @@ function fastest(zone: Zone): number {
   return Math.min(...zone.seats.map((s) => s.member.fastest));
 }
 
+/** How often a request looks for its server anew when another one is at the
+ * address, before it is a failure. */
+export const MOVES = 3;
+
 /** How long a server may take to answer a ping before the others go on without
  * it: when a cluster connects, and when discovery adds one. */
 const JOIN_TIMEOUT_MS = 2_000;
@@ -516,9 +521,17 @@ export class Servers {
     return this.view.zones.filter((z) => isZoneUp(z, now));
   }
 
-  /** One request to one server, with its outcome fed to the failure policy. A
-   * `MovedError` is not one of it: see {@link moved}. */
-  async call(seat: Seat, frame: Uint8Array): Promise<Reply> {
+  /**
+   * One request to one server, with its outcome fed to the failure policy. A
+   * `MovedError` is not one of it: with a `key` the request goes on to whichever
+   * server has that by now, `moves` times at most.
+   */
+  async call(
+    seat: Seat,
+    frame: Uint8Array,
+    key?: Uint8Array,
+    moves = MOVES,
+  ): Promise<Reply> {
     const { member } = seat;
     if (this.dead) throw this.dead;
     let transport: Transport | null = null;
@@ -529,7 +542,12 @@ export class Servers {
       member.answered();
       return reply;
     } catch (e) {
-      if (e instanceof MovedError) throw e;
+      if (e instanceof MovedError) {
+        const next =
+          key === undefined || moves === 0 ? null : await this.moved(seat, key);
+        if (next === null) throw e;
+        return await this.call(next, frame, key, moves - 1);
+      }
       if (!unreachable(e)) member.answered();
       else if (member.newSetback(transport) && member.failed(this.failover))
         this.dropped();

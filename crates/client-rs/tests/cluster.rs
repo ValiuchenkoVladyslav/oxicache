@@ -706,21 +706,14 @@ async fn set_ex_early_goes_to_the_key_owner() {
     assert_eq!(c.get::<u8>("single").await.unwrap(), Some(1));
 }
 
-/// A server that accepts connections but never answers does not fail, so
-/// the failover policy never drops it: calls to its keys wait until the caller
-/// gives up, and one cut short by a timeout is not a failure either. A cluster
-/// that connects goes on without it, though.
+/// A server that accepts connections but never answers fails its calls, and
+/// is dropped like one that refuses them: a machine that lost its power does
+/// not hang up. A cluster that connects goes on without it.
 #[tokio::test]
-async fn a_silent_server_is_never_dropped_and_its_calls_wait() {
+async fn a_silent_server_is_dropped() {
     let (mut servers, addrs) = servers(2);
-    let retry = Duration::from_millis(100);
-    let c = cluster(&addrs, retry).await;
     let silent_addr = servers.remove(1).stop().await;
-    let key = key_on(&c, silent_addr);
-    c.get::<u8>(&key).await.unwrap_err();
-    assert_eq!(c.live_addrs(), [servers[0].addr()]);
-
-    // Back, accepting and holding connections without a word.
+    // Accepting and holding connections without a word.
     let silent = tokio::net::TcpListener::bind(silent_addr).await.unwrap();
     let _held = tokio::spawn(async move {
         let mut held = Vec::new();
@@ -732,13 +725,86 @@ async fn a_silent_server_is_never_dropped_and_its_calls_wait() {
     let without = Cluster::connect(&addrs, "t").await.unwrap();
     assert!(start.elapsed() >= Duration::from_secs(1), "it had its time");
     assert_eq!(without.live_addrs(), [servers[0].addr()]);
+}
 
-    let wait = Duration::from_millis(200);
-    assert_eq!(c.owner(&key), silent_addr, "tried again");
-    for _ in 0..3 {
-        assert!(tokio::time::timeout(wait, c.get::<u8>(&key)).await.is_err());
-    }
-    assert_eq!(c.live_addrs(), addrs, "a silent server stays in the ring");
+/// A connection that falls silent is lost, and with it the calls that wait on
+/// it: a write fails, as it may have been applied, and a read goes on to where
+/// the key is next. Waiting for longer than that is no failure while the
+/// server says something, or when nobody waits.
+#[tokio::test]
+async fn a_connection_that_falls_silent_is_lost() {
+    use tokio::io::AsyncWriteExt;
+    let silence = Duration::from_millis(200);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut first, _) = listener.accept().await.unwrap();
+        // A GET is answered a byte at a time, slower than the limit.
+        loop {
+            let op = read_request(&mut first).await.unwrap();
+            if op == oxicache_wire::Op::Get as u8 {
+                break;
+            }
+            answer(&mut first, op).await.unwrap();
+        }
+        for byte in oxicache_wire::encode_header(Status::NotFound as u8, 0) {
+            tokio::time::sleep(silence / 2).await;
+            first.write_all(&[byte]).await.unwrap();
+        }
+        // Everything after that is read, and that is all.
+        while read_request(&mut first).await.is_some() {}
+        // The next connection is not even greeted.
+        let _second = listener.accept().await.unwrap();
+        std::future::pending::<()>().await
+    });
+    let c = Cluster::builder([addr], move |_, _| Tcp::new("t").silence(silence))
+        .failover(None)
+        .connect()
+        .await
+        .unwrap();
+    assert_eq!(c.get::<u8>("k").await.unwrap(), None, "slow, not silent");
+    tokio::time::sleep(silence * 3).await;
+    assert_eq!(c.reconnects(), 0, "nobody waited");
+
+    let start = std::time::Instant::now();
+    let (set, get) = tokio::join!(c.set("k", 1u8), c.get::<u8>("k"));
+    assert!(matches!(set, Err(Error::Closed)), "{set:?}");
+    // The read was sent again, to a connection as silent.
+    let Err(Error::Io(e)) = get else {
+        panic!("{get:?}")
+    };
+    assert_eq!(e.kind(), std::io::ErrorKind::TimedOut, "{e}");
+    let took = start.elapsed();
+    assert!(took >= silence * 2 && took < silence * 8, "{took:?}");
+}
+
+/// A large request has the time to get to the server.
+#[tokio::test]
+async fn a_large_request_is_given_longer() {
+    let silence = Duration::from_millis(100);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        while let Some(op) = read_request(&mut socket).await {
+            if op == oxicache_wire::Op::Set as u8 {
+                tokio::time::sleep(silence * 5).await;
+            }
+            answer(&mut socket, op).await.unwrap();
+        }
+    });
+    let c = Cluster::builder([addr], move |_, _| Tcp::new("t").silence(silence))
+        .connect()
+        .await
+        .unwrap();
+    c.set("k", "v".repeat(256 << 10)).await.unwrap();
+    assert!(c.set("k", "v").await.is_err(), "a small one is not");
+}
+
+#[test]
+#[should_panic(expected = "zero time")]
+fn no_silence_at_all_is_refused() {
+    let _ = Tcp::new("t").silence(Duration::ZERO);
 }
 
 /// Read one request, `None` once the client has gone.

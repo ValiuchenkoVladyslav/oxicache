@@ -639,3 +639,6 @@ With one zone all of this comes to what the ring alone says.
    reached a server whose connection was then lost (see Leases, Add, Counters and Rate limits).
 9. Send a TTL as whole milliseconds rounded up, at least 1 for any TTL the caller gave — even
    0 — because on the wire 0 means the entry never expires. The shipped clients do.
+10. Give up a connection that brings nothing for some seconds while requests wait on it. A machine
+    that lost its power or its network does not hang up. The shipped clients take 5 s, and more for
+    a large request.

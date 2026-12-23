@@ -974,6 +974,59 @@ describe("reconnect", () => {
     }
   });
 
+  test("a connection that falls silent is lost", async () => {
+    // Connection 0 answers the first GET a byte at a time, slower than the
+    // limit, and nothing after that. Connection 1 is not even greeted.
+    let gets = 0;
+    const fake = fakeServer((s, n, f) => {
+      if (n > 0) return;
+      if (f.tag === Op.Auth) s.write(hello);
+      else if (f.tag === Op.Ping) s.write(nothing(f));
+      else if (f.tag === Op.Get && gets++ === 0) {
+        for (const [i, byte] of oneValue.entries())
+          setTimeout(() => s.write(new Uint8Array([byte])), 100 * (i + 1));
+      }
+    });
+    try {
+      const t = await dial(fake, { silenceMs: 200 });
+      const c = await over(t);
+      expect(await c.get<number>("slow")).toBe(1);
+      await Bun.sleep(500);
+      expect(t.reconnects).toBe(0); // nobody waited
+      const t0 = Date.now();
+      const [set, get] = await Promise.allSettled([c.set("k", 1), c.get("k")]);
+      // The write may have been applied; the read was sent again.
+      expect(set.status === "rejected" && set.reason).toBeInstanceOf(
+        ClosedError,
+      );
+      expect(get.status).toBe("rejected");
+      expect(fake.accepts).toBe(2);
+      const took = Date.now() - t0;
+      expect(took).toBeGreaterThanOrEqual(400);
+      expect(took).toBeLessThan(1600);
+      c.close();
+    } finally {
+      fake.stop();
+    }
+  });
+
+  test("a large request is given longer to be answered", async () => {
+    const fake = fakeServer((s, _n, f) => {
+      const late = f.tag === Op.Set ? 500 : 0;
+      setTimeout(() => s.write(f.tag === Op.Auth ? hello : nothing(f)), late);
+    });
+    try {
+      const t = await dial(fake, { silenceMs: 100 });
+      const c = await over(t);
+      await c.set("k", "v".repeat(256 * 1024)).catch(() => null);
+      expect(t.isOpen).toBe(true);
+      await expect(c.set("k", "v")).rejects.toBeInstanceOf(ClosedError);
+      c.close();
+    } finally {
+      fake.stop();
+    }
+  });
+
   test("a link authenticated just as close() comes is hung up", async () => {
     // Connection 1 answers AUTH late; close() runs in the same turn as that
     // answer, after AUTH has resolved but before the reconnect takes the link.
@@ -1259,7 +1312,7 @@ describe("keepalive", () => {
     }
   });
 
-  test("keepaliveMs and connectTimeoutMs must be positive", async () => {
+  test("keepaliveMs, connectTimeoutMs and silenceMs must be positive", async () => {
     await Promise.all(
       [0, -1, Number.NaN, Number.POSITIVE_INFINITY, 2147483648].flatMap(
         (ms) => [
@@ -1273,6 +1326,9 @@ describe("keepalive", () => {
               token: "any",
               connectTimeoutMs: ms,
             }),
+          ).rejects.toThrow(RangeError),
+          expect(
+            tcp({ host: "127.0.0.1", port: 1, token: "any", silenceMs: ms }),
           ).rejects.toThrow(RangeError),
         ],
       ),

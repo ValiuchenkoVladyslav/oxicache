@@ -139,3 +139,23 @@ export interface Transport {
   /** Release the transport; in-flight and later requests reject with `ClosedError`. */
   close(): void;
 }
+
+/**
+ * How long a transport waits by default for a server that says nothing, before
+ * it takes it for gone.
+ */
+export const SILENCE_MS = 5_000;
+
+/** The slowest link a request is given the time for, in bytes a second. */
+const SLOWEST = 128 * 1024;
+
+/** How long `bytes` may take on their way, in milliseconds. */
+export function timeToSend(bytes: number): number {
+  return (bytes / SLOWEST) * 1_000;
+}
+
+/** What `who` fails with that took more than `ms`. */
+export function timedOut(who: string, ms: number): Error {
+  const err = new Error(`${who} said nothing for ${Math.round(ms)} ms`);
+  return Object.assign(err, { code: "ETIMEDOUT" });
+}

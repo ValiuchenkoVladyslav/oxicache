@@ -42,11 +42,11 @@ use crate::{Addr, Body, Client, Error, Expiry, Get, Reply, Result, Set, Tcp, lz4
 /// reach the server (for each address it has, and for the TLS handshake),
 /// and it is a failure even if the calls that waited for it gave up sooner.
 ///
-/// There are no request timeouts: a server that accepts connections but
-/// never answers fails nothing, so it is never dropped, and its calls wait
-/// for as long as the connection stays open, which can be forever. Bound
-/// calls with `tokio::time::timeout`, which leaves the connection in step (a dropped
-/// call's answer is read and discarded) but is not a failure either: the
+/// A connection that calls wait on and that brings nothing for
+/// [`Tcp::silence`], 5 s by default, is lost too: a machine that lost its
+/// power or its network does not hang up. A single call has no timeout.
+/// Bound one with `tokio::time::timeout`, which leaves the connection in step
+/// (a dropped call's answer is read and discarded) and is not a failure: the
 /// server stays in the ring. A write cut short so may still be applied.
 ///
 /// Dropping a server moves its keys, and moves them back when it returns,

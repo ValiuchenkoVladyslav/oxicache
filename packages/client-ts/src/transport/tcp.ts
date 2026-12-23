@@ -3,7 +3,9 @@
  * socket, requests pipelined onto it. Calls issued in the same tick go out in
  * one write; responses are matched to callers in order. After `keepaliveMs`
  * without a write the transport pings, so the server's idle timeout never
- * closes it.
+ * closes it. A connection that calls wait on and that brings nothing for
+ * `silenceMs` is taken for lost: a machine that lost its power or its network
+ * does not hang up.
  *
  * A lost connection is reconnected lazily by the next call, which
  * re-authenticates and re-issues the in-flight calls once: every call not yet
@@ -29,9 +31,12 @@ import {
   isAnswer,
   isSame,
   MovedError,
+  SILENCE_MS,
   StatusError,
   type TlsOptions,
   type Transport,
+  timedOut,
+  timeToSend,
 } from "../transport.js";
 import {
   type Bin,
@@ -69,11 +74,19 @@ export interface TcpOptions {
    * Milliseconds the TCP connect (and TLS handshake) may take before the
    * attempt fails with `ETIMEDOUT`, so a host that drops packets fails the
    * call rather than holding it forever. A timed-out reconnect backs off like
-   * any other failed attempt. AUTH is not under it: a server that accepts and
-   * then stays silent is waited on, like any call. Must be positive; defaults
-   * to `CONNECT_TIMEOUT_MS` (5 s).
+   * any other failed attempt. AUTH is not under it, but under `silenceMs`,
+   * like any call. Must be positive; defaults to `CONNECT_TIMEOUT_MS` (5 s).
    */
   connectTimeoutMs?: number;
+  /**
+   * Take the connection for lost when calls wait on it and it brings nothing
+   * for this many milliseconds, so that the calls to a server that is gone
+   * without a word fail and go elsewhere. A large request is given a second
+   * more for each 128 KiB, to get there on a slow link. Not a timeout for
+   * calls: one answered late because others are answered before it is not cut
+   * short. Must be positive; defaults to `SILENCE_MS` (5 s).
+   */
+  silenceMs?: number;
   /**
    * Speak TLS, for a server started with `OXICACHE_TLS_CERT`. `true` trusts
    * the system roots and checks the certificate against `host`; an object
@@ -85,6 +98,9 @@ export interface TcpOptions {
 
 /** How long a connect (and TLS handshake) may take by default. */
 export const CONNECT_TIMEOUT_MS = 5_000;
+
+/** How often in `silenceMs` a link looks whether it heard anything. */
+const LOOKS = 4;
 
 /** Wait before the second reconnect attempt in a row; the first is immediate. */
 export const BACKOFF_MIN_MS = 100;
@@ -196,6 +212,7 @@ interface Settings {
   token: Uint8Array;
   keepaliveMs: number;
   connectTimeoutMs: number;
+  silenceMs: number;
 }
 
 /**
@@ -213,6 +230,13 @@ class Link {
   private readonly keepaliveMs: number;
   private keepalive: ReturnType<typeof setTimeout> | undefined;
   private lastWrite = 0;
+  private readonly silenceMs: number;
+  /** Runs while a call waits. */
+  private clock: ReturnType<typeof setTimeout> | undefined;
+  /** Whether anything was read since the clock was last looked at. */
+  private heard: boolean = false;
+  /** Looks in a row that found a call waiting and nothing read. */
+  private quiet = 0;
   private socket!: Socket;
   /** Who answered AUTH. */
   identity!: Identity;
@@ -221,10 +245,11 @@ class Link {
   // synthesised constructor as a function it never sees run.
   private constructor(
     private readonly owner: TcpTransport,
-    keepaliveMs: number,
+    s: Settings,
   ) {
     this.reader = new FrameReader();
-    this.keepaliveMs = keepaliveMs;
+    this.keepaliveMs = s.keepaliveMs;
+    this.silenceMs = s.silenceMs;
   }
 
   /** Connect and authenticate; the link is usable when this resolves. */
@@ -233,7 +258,7 @@ class Link {
     s: Settings,
     track: (socket: Socket) => void,
   ): Promise<Link> {
-    const link = new Link(owner, s.keepaliveMs);
+    const link = new Link(owner, s);
     const { host, port, tls, connectTimeoutMs } = s;
     const socket = await open(host, port, tls, connectTimeoutMs, track);
     link.socket = socket;
@@ -308,6 +333,33 @@ class Link {
     this.outboxBytes = 0;
     this.socket.write(data);
     this.armKeepalive();
+    this.clock ??= this.look();
+  }
+
+  /**
+   * Look in a while whether the oldest call was left without a sign of life.
+   * One timer that runs on while calls wait, instead of one for each. What
+   * was sent right before the first look is given one look more.
+   */
+  private look(): ReturnType<typeof setTimeout> {
+    const ms = Math.max(1, Math.ceil(this.silenceMs / LOOKS));
+    return setTimeout(() => {
+      const oldest = this.pending[this.head];
+      if (oldest === undefined) {
+        this.clock = undefined;
+        this.quiet = 0;
+        return;
+      }
+      this.quiet = this.heard ? 0 : this.quiet + 1;
+      this.heard = false;
+      const limit = this.silenceMs + timeToSend(oldest.frame.length);
+      if ((this.quiet - 1) * ms < limit) {
+        this.clock = this.look();
+        return;
+      }
+      this.socket.destroy();
+      this.lose(timedOut("the server", limit));
+    }, ms);
   }
 
   /**
@@ -337,6 +389,7 @@ class Link {
 
   private onData(chunk: Uint8Array): void {
     if (this.lost) return;
+    this.heard = true;
     this.reader.push(chunk);
     try {
       for (let f = this.reader.next(); f !== null; f = this.reader.next()) {
@@ -384,6 +437,8 @@ class Link {
     this.lost = new ClosedError(err);
     clearTimeout(this.keepalive);
     this.keepalive = undefined;
+    clearTimeout(this.clock);
+    this.clock = undefined;
     const waiting = this.pending.slice(this.head);
     // The outbox holds the newest calls' frames, never written.
     const written = waiting.length - this.outbox.length;
@@ -428,11 +483,13 @@ export class TcpTransport implements Transport {
   static async connect(opts: TcpOptions): Promise<TcpTransport> {
     const keepaliveMs = opts.keepaliveMs ?? KEEPALIVE_MS;
     const connectTimeoutMs = opts.connectTimeoutMs ?? CONNECT_TIMEOUT_MS;
+    const silenceMs = opts.silenceMs ?? SILENCE_MS;
     // setTimeout clamps anything above 2^31-1 to 1 ms: a ping storm, or no
     // time to connect at all.
     for (const [name, ms] of [
       ["keepaliveMs", keepaliveMs],
       ["connectTimeoutMs", connectTimeoutMs],
+      ["silenceMs", silenceMs],
     ] as const) {
       if (!(ms > 0 && ms <= 2147483647)) {
         throw new RangeError(`${name} must be in 1..2147483647, got ${ms}`);
@@ -448,6 +505,7 @@ export class TcpTransport implements Transport {
       token: toBytes(opts.token),
       keepaliveMs,
       connectTimeoutMs,
+      silenceMs,
     });
     t.link = await t.open();
     t.who = t.link.identity;

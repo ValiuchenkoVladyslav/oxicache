@@ -25,7 +25,7 @@
  */
 import { hash } from "./ring.js";
 import type { Seat, Servers, Zone } from "./servers.js";
-import { isZoneUp, unreachable } from "./servers.js";
+import { isZoneUp, MOVES, unreachable } from "./servers.js";
 import {
   ClosedError,
   type Compression,
@@ -55,10 +55,6 @@ import {
 /** Bytes in the `u32` length that a SET body puts its key behind. */
 const U32 = 4;
 const U64 = 8;
-
-/** How often a request looks for its server anew when another one is at the
- * address, before it is a failure. */
-const MOVES = 3;
 
 /**
  * The most that is under way to one server with nobody waiting for it, in
@@ -337,20 +333,22 @@ export class ClusterTransport {
   /** Send a request where its op and key belong; a batch is split and answered
    * as one. A TAKE goes through {@link take}. `lease` is the zone's part of the
    * token of a LEASESET. */
-  async request(frame: Uint8Array, lease = 0): Promise<Reply> {
-    if (this.servers.dead) throw this.servers.dead;
+  request(frame: Uint8Array, lease = 0): Promise<Reply> {
+    if (this.servers.dead) return Promise.reject(this.servers.dead);
     const op = frame[0] as Op;
     // A ping is for the cluster, not for one key: every server answers it,
     // which is also how a dropped server is found to be back early.
-    if (op === Op.Ping) {
-      await this.servers.ping();
-      return { status: Status.Ok, body: EMPTY };
-    }
+    if (op === Op.Ping) return this.ping();
     if (op === Op.Batch) return this.batch(frame);
-    const own = this.servers.own(performance.now());
-    if (own === null) throw nobody();
+    const now = performance.now();
+    const own = this.servers.own(now);
+    if (own === null) return Promise.reject(nobody());
     const key = keyOf(op, frame.subarray(HEADER_LEN));
     if (op === Op.LeaseSet) return this.leaseSet(own, key, frame, lease);
+    // With one zone there is nobody else to ask or to tell. Not worth a step
+    // more: every `await` on the way is felt.
+    if (this.servers.view.zones.length === 1 && op !== Op.LeaseGet)
+      return this.send(own, key, frame, now);
     switch (kindOf(op)) {
       case "read":
         return this.read(own, op, key, frame);
@@ -361,6 +359,11 @@ export class ClusterTransport {
       case "home":
         return this.atHome(own, key, frame);
     }
+  }
+
+  private async ping(): Promise<Reply> {
+    await this.servers.ping();
+    return { status: Status.Ok, body: EMPTY };
   }
 
   /** The zone to turn to when `own` does not have it: the first by name that is
@@ -505,31 +508,18 @@ export class ClusterTransport {
 
   /** Have a request answered by the server of `zone` that has `key`, up or
    * not. */
-  private send(zone: Zone, key: Uint8Array, frame: Uint8Array): Promise<Reply> {
-    const seat = this.servers.seat(zone, key, performance.now());
+  private send(
+    zone: Zone,
+    key: Uint8Array,
+    frame: Uint8Array,
+    now = performance.now(),
+  ): Promise<Reply> {
+    const seat = this.servers.seat(zone, key, now);
     if (seat === null) return Promise.reject(noneLeft(zone));
     const before = this.before(seat, [key]);
     return before === null
-      ? this.land(seat, key, frame)
-      : before.then(() => this.land(seat, key, frame));
-  }
-
-  /** Have it answered by `seat`, or by whichever has the key if that turns out
-   * to be another server by now: `moves` times at most. */
-  private async land(
-    seat: Seat,
-    key: Uint8Array,
-    frame: Uint8Array,
-    moves = MOVES,
-  ): Promise<Reply> {
-    try {
-      return await this.servers.call(seat, frame);
-    } catch (e) {
-      if (!(e instanceof MovedError)) throw e;
-      const next = await this.servers.moved(seat, key);
-      if (next === null || moves === 0) throw e;
-      return this.land(next, key, frame, moves - 1);
-    }
+      ? this.servers.call(seat, frame, key)
+      : before.then(() => this.servers.call(seat, frame, key));
   }
 
   /** What was sent to `seat` for one of `keys` and has to be done first, if

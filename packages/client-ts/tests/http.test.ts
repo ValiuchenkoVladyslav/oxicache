@@ -11,6 +11,7 @@ import {
 } from "../src/index";
 import { http } from "../src/transport/http";
 import { tcp } from "../src/transport/tcp";
+import { encodeRawFrame } from "../src/wire";
 import { must } from "./must";
 import { over } from "./over";
 import { CA_PEM, SERVER_PEM, startServer, type TestServer } from "./server";
@@ -374,6 +375,64 @@ describe("http token auth", () => {
     await ok.set("a", 1);
     expect(await ok.get<number>("a")).toBe(1);
     ok.close();
+  });
+});
+
+describe("a server that says nothing", () => {
+  const who = {
+    "oxicache-server": "name=a; zone=a; instance=0000000000000001",
+  };
+  /** Answers what is not a GET, and a GET as `get` does. */
+  async function against(get: () => Promise<Response>) {
+    const mute = Bun.serve({
+      port: 0,
+      idleTimeout: 0,
+      fetch: (r) =>
+        r.url.endsWith("/get") ? get() : new Response("", { headers: who }),
+    });
+    const t = http({
+      host: "127.0.0.1",
+      port: must(mute.port),
+      token: "t",
+      silenceMs: 100,
+    });
+    const t0 = performance.now();
+    const err = await t
+      .request(encodeRawFrame(Op.Get, new Uint8Array([1])))
+      .then(
+        () => null,
+        (e: unknown) => e,
+      );
+    const took = performance.now() - t0;
+    await t.ping(); // the transport goes on
+    t.close();
+    mute.stop(true);
+    return { err, took };
+  }
+
+  test("fails the call in time", async () => {
+    const { err, took } = await against(() => new Promise(() => null));
+    expect((err as { code?: string }).code).toBe("ETIMEDOUT");
+    expect(took).toBeGreaterThanOrEqual(95);
+    expect(took).toBeLessThan(1000);
+  });
+
+  test("fails it in the middle of an answer too", async () => {
+    const { err } = await against(async () => {
+      const body = new ReadableStream({
+        start: (c) => c.enqueue(new Uint8Array([1])),
+      });
+      return new Response(body, { headers: who });
+    });
+    expect((err as { code?: string }).code).toBe("ETIMEDOUT");
+  });
+
+  test("silenceMs must be positive", () => {
+    for (const silenceMs of [0, -1, Number.NaN, 2147483648]) {
+      expect(() => http({ host: "h", port: 1, token: "t", silenceMs })).toThrow(
+        RangeError,
+      );
+    }
   });
 });
 

@@ -54,6 +54,10 @@
 //! default), so a client that has sent nothing for
 //! [`KEEPALIVE`](oxicache_wire::KEEPALIVE) (100 s) pings on its own.
 //!
+//! A connection that calls wait on and that brings nothing for 5 s
+//! ([`Tcp::silence`]) is taken for lost: a machine that lost its power or its
+//! network does not hang up.
+//!
 //! A lost connection (server idle timeout or restart, or the network) is
 //! reconnected lazily by the next call, which re-authenticates and re-issues
 //! the in-flight calls once: every call not yet written, and the reads (get,
@@ -170,6 +174,13 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// to is kept once the call that sent it has given up.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long a connection that calls wait on may bring nothing, unless
+/// [`Tcp::silence`] says otherwise.
+const SILENCE: Duration = Duration::from_secs(5);
+
+/// The slowest link a request is given the time for, in bytes a second.
+const SLOWEST: usize = 128 << 10;
+
 /// `step` of a connect, held to [`CONNECT_TIMEOUT`].
 async fn in_time<T>(step: impl Future<Output = std::io::Result<T>>) -> std::io::Result<T> {
     tokio::time::timeout(CONNECT_TIMEOUT, step)
@@ -200,6 +211,9 @@ type Answer = oneshot::Sender<Answered>;
 /// came back (it does unless the writer died outright).
 struct Unsent(Option<Body>);
 type Request = (Op, Body, Answer);
+/// What the writer tells the reader it wrote: whom to answer, and how long
+/// the body was.
+type Written = (Answer, usize);
 
 thread_local! {
     /// Where [`Cluster::set`] serialises a body before copying it out.
@@ -261,6 +275,7 @@ pub struct Tcp {
     token: Token,
     tls: Option<Tls>,
     keepalive: Duration,
+    silence: Duration,
 }
 
 /// The shared secret, kept out of debug output.
@@ -280,6 +295,7 @@ impl Tcp {
             token: Token(Bytes::copy_from_slice(token.as_ref())),
             tls: None,
             keepalive: wire::KEEPALIVE,
+            silence: SILENCE,
         }
     }
 
@@ -299,6 +315,23 @@ impl Tcp {
     pub fn keepalive(mut self, interval: Duration) -> Self {
         assert!(!interval.is_zero(), "a zero keepalive would ping non-stop");
         self.keepalive = interval;
+        self
+    }
+
+    /// Take the connection for lost when calls wait on it and it brings
+    /// nothing for this long (5 s by default), so that the calls to a server
+    /// that is gone without a word fail and go elsewhere. A large request is
+    /// given a second more for each 128 KiB, to get there on a slow link.
+    ///
+    /// This is not a timeout for calls: one that is answered late because
+    /// others are answered before it is not cut short.
+    ///
+    /// Panics if `limit` is zero, which would give no server the time to
+    /// answer.
+    #[must_use]
+    pub fn silence(mut self, limit: Duration) -> Self {
+        assert!(!limit.is_zero(), "no server answers in zero time");
+        self.silence = limit;
         self
     }
 }
@@ -521,8 +554,7 @@ struct Conn {
 }
 
 impl Conn {
-    /// Authenticate, and learn who the server is; it may take as long as it
-    /// likes to answer.
+    /// Authenticate, and learn who the server is.
     async fn auth(&self, addr: &Addr, token: &Token) -> std::result::Result<Identity, Failure> {
         match self.send(Op::Auth, token.0.clone().into()).await {
             Ok((_, body)) => Identity::decode(&body).map_err(|e| {
@@ -546,7 +578,6 @@ impl Conn {
         let stream = addr.connect().await?;
         stream.set_nodelay(true)?;
 
-        let keepalive = tcp.keepalive;
         if let Some(tls) = &tcp.tls {
             let name = match &tls.server_name {
                 Some(name) => name.clone(),
@@ -556,21 +587,21 @@ impl Conn {
             let tls = TlsConnector::from(tls.config.clone());
             let stream = in_time(tls.connect(name, stream)).await?;
             let (r, w) = tokio::io::split(stream);
-            Ok(Self::spawn(r, w, keepalive, setbacks.clone()))
+            Ok(Self::spawn(r, w, tcp, setbacks.clone()))
         } else {
             let (r, w) = stream.into_split();
-            Ok(Self::spawn(r, w, keepalive, setbacks.clone()))
+            Ok(Self::spawn(r, w, tcp, setbacks.clone()))
         }
     }
 
     /// Start the I/O tasks on a connected stream.
-    fn spawn<R, W>(r: R, w: W, keepalive: Duration, setbacks: Arc<AtomicU64>) -> Arc<Self>
+    fn spawn<R, W>(r: R, w: W, tcp: &Tcp, setbacks: Arc<AtomicU64>) -> Arc<Self>
     where
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
         let (tx, rx) = mpsc::unbounded_channel::<Request>();
-        let (pending_tx, pending_rx) = mpsc::unbounded_channel::<Answer>();
+        let (pending_tx, pending_rx) = mpsc::unbounded_channel::<Written>();
         let (stop_tx, stop_rx) = oneshot::channel();
         let (gone_tx, gone_rx) = oneshot::channel();
         let lost = Arc::new(OnceLock::new());
@@ -582,12 +613,19 @@ impl Conn {
             w,
             rx,
             pending_tx,
-            keepalive,
+            tcp.keepalive,
             stop_rx,
             gone_tx,
             loss.clone(),
         ));
-        let reader = tokio::spawn(read_loop(r, pending_rx, stop_tx, gone_rx, loss));
+        let reader = tokio::spawn(read_loop(
+            r,
+            pending_rx,
+            tcp.silence,
+            stop_tx,
+            gone_rx,
+            loss,
+        ));
         Arc::new(Self {
             tx,
             who: AtomicU64::new(0),
@@ -1722,7 +1760,7 @@ const YIELD_BELOW: usize = BUF / 4;
 async fn write_loop<W: AsyncWrite + Unpin>(
     w: W,
     mut rx: mpsc::UnboundedReceiver<Request>,
-    pending: mpsc::UnboundedSender<Answer>,
+    pending: mpsc::UnboundedSender<Written>,
     keepalive: Duration,
     stop: oneshot::Receiver<()>,
     gone: oneshot::Sender<()>,
@@ -1742,7 +1780,7 @@ async fn write_loop<W: AsyncWrite + Unpin>(
 async fn write_requests<W: AsyncWrite + Unpin>(
     mut w: W,
     rx: &mut mpsc::UnboundedReceiver<Request>,
-    pending: mpsc::UnboundedSender<Answer>,
+    pending: mpsc::UnboundedSender<Written>,
     keepalive: Duration,
     mut stop: oneshot::Receiver<()>,
     lost: Loss,
@@ -1767,8 +1805,8 @@ async fn write_requests<W: AsyncWrite + Unpin>(
                 let (mut yielded, mut queued) = (false, 0);
                 loop {
                     let (op, body, reply) = msg;
-                    if let Err(e) = pending.send(reply) {
-                        let _ = e.0.send(Answered::Unsent(body));
+                    if let Err(e) = pending.send((reply, body.len())) {
+                        let _ = e.0.0.send(Answered::Unsent(body));
                         return;
                     }
                     queued += body.len();
@@ -1805,7 +1843,7 @@ async fn write_requests<W: AsyncWrite + Unpin>(
                 // request, so the reader matches it; nobody waits on the
                 // receiver, and a send to it fails silently.
                 let (reply, _discard) = oneshot::channel();
-                if pending.send(reply).is_err() {
+                if pending.send((reply, 0)).is_err() {
                     return;
                 }
                 out.frame(Op::Ping as u8, Bytes::new());
@@ -1833,12 +1871,14 @@ async fn write_requests<W: AsyncWrite + Unpin>(
 }
 
 /// Reads responses and hands each to the oldest pending caller, until the
-/// stream ends or the writer stops (`writer_gone` resolves). Records why
+/// stream ends, brings nothing for `silence` while someone waits, or the
+/// writer stops (`writer_gone` resolves). Records why
 /// it stopped before it returns, because returning drops `pending` and
 /// that is what wakes the callers who then ask.
 async fn read_loop<R: AsyncRead + Unpin>(
     mut r: R,
-    mut pending: mpsc::UnboundedReceiver<Answer>,
+    mut pending: mpsc::UnboundedReceiver<Written>,
+    silence: Duration,
     stop: oneshot::Sender<()>,
     mut writer_gone: oneshot::Receiver<()>,
     lost: Loss,
@@ -1849,6 +1889,16 @@ async fn read_loop<R: AsyncRead + Unpin>(
     // The caller whose response ended the connection, answered with why
     // only once the loss is recorded, like every other caller it fails.
     let mut last: Option<(Answer, Error)> = None;
+    // The clock is looked at a few times in `silence` rather than set again
+    // for every answer. `quiet` counts the looks in a row that found someone
+    // waiting and nothing read.
+    let look = (silence / 4).max(Duration::from_millis(1));
+    let clock = tokio::time::sleep(look);
+    tokio::pin!(clock);
+    let (mut heard, mut quiet) = (false, 0);
+    // The oldest caller, once it was taken off `pending` to see how much it
+    // sent.
+    let mut oldest: Option<Written> = None;
     let why = loop {
         let stop = loop {
             match reader.next_buffered_owned() {
@@ -1856,7 +1906,7 @@ async fn read_loop<R: AsyncRead + Unpin>(
                     // The writer queues a reply before it sends the request,
                     // so a response with no reply waiting is unsolicited: the
                     // stream is desynchronised and matching can't be trusted.
-                    let Ok(reply) = pending.try_recv() else {
+                    let Some((reply, _)) = oldest.take().or_else(|| pending.try_recv().ok()) else {
                         break Some(Failure::Desync);
                     };
                     let res = match Status::from_u8(status) {
@@ -1875,10 +1925,10 @@ async fn read_loop<R: AsyncRead + Unpin>(
                     // stream is desynchronised past this point, so stop. The
                     // fault is the client's limit, not the protocol, so the
                     // next call may reconnect.
-                    last = pending
-                        .try_recv()
-                        .ok()
-                        .map(|reply| (reply, Error::ResponseTooLarge(n)));
+                    last = oldest
+                        .take()
+                        .or_else(|| pending.try_recv().ok())
+                        .map(|(reply, _)| (reply, Error::ResponseTooLarge(n)));
                     break Some(Failure::Closed);
                 }
             }
@@ -1891,7 +1941,27 @@ async fn read_loop<R: AsyncRead + Unpin>(
             filled = reader.fill(&mut r) => filled,
             // A writer that stopped (a failed write) has already said why.
             _ = &mut writer_gone => break Failure::Closed,
+            () = clock.as_mut() => {
+                clock.as_mut().reset(Instant::now() + look);
+                oldest = oldest.or_else(|| pending.try_recv().ok());
+                match &oldest {
+                    Some((_, sent)) if !heard => {
+                        quiet += 1;
+                        let limit = silence + Duration::from_secs((sent / SLOWEST) as u64);
+                        // It may have been sent right before the first look.
+                        if look * (quiet - 1) >= limit {
+                            break Failure::Io(
+                                std::io::ErrorKind::TimedOut,
+                                format!("the server said nothing for {limit:?}"),
+                            );
+                        }
+                    }
+                    _ => (heard, quiet) = (false, 0),
+                }
+                continue;
+            }
         };
+        heard = true;
         match filled {
             Ok(true) => {}
             _ => break Failure::Closed,
@@ -1911,7 +1981,10 @@ async fn read_loop<R: AsyncRead + Unpin>(
     // knows it may have been applied. Closing first means the writer queues
     // nothing more: what it still holds is dropped unwritten.
     pending.close();
-    while let Ok(reply) = pending.try_recv() {
+    if let Some((reply, _)) = oldest {
+        let _ = reply.send(Answered::Reply(Err(Error::Closed)));
+    }
+    while let Ok((reply, _)) = pending.try_recv() {
         let _ = reply.send(Answered::Reply(Err(Error::Closed)));
     }
 }
@@ -1927,7 +2000,7 @@ mod tests {
     async fn a_stopped_writer_hands_back_its_requests() {
         let (tx, rx) = mpsc::unbounded_channel::<Request>();
         // The reader is gone: the writer stops at the first request.
-        let (pending, _) = mpsc::unbounded_channel::<Answer>();
+        let (pending, _) = mpsc::unbounded_channel::<Written>();
         let (_stop_tx, stop) = oneshot::channel();
         let (gone, _gone_rx) = oneshot::channel();
         let mut replies = Vec::new();
@@ -1997,12 +2070,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_write_fails_the_call_though_the_peer_stays() {
         let (r, _peer) = tokio::io::duplex(64);
-        let conn = Conn::spawn(
-            r,
-            Broken,
-            Duration::from_secs(60),
-            Arc::new(AtomicU64::new(0)),
-        );
+        let conn = Conn::spawn(r, Broken, &Tcp::new("t"), Arc::new(AtomicU64::new(0)));
         let sent =
             tokio::time::timeout(Duration::from_secs(5), conn.send(Op::Ping, Body::copy(b"")))
                 .await
