@@ -6,6 +6,10 @@
 # The last column is by how many points a row may be lower: 0.10, or about
 # what other seeds move it by where that is more. It is kept by `update`.
 #
+# A workload with a number after an @ runs with the server's background
+# maintenance that many requests apart: what memory the slab holds idle is
+# then taken from the entries, as in a server.
+#
 # bytes/shards  workload  hit ratio  allowed
 28000000/1  zipf      80.448  0.10
 28000000/1  onehit    40.550  0.10
@@ -31,3 +35,7 @@
 33554432/4  queue     59.299  0.10
 33554432/4  turn      43.886  0.10
 33554432/4  busy      67.931  0.10
+33554432/4  scan@10000  48.876  0.30
+33554432/4  scan@50000  48.877  0.30
+33554432/4  zipf@50000  81.701  0.30
+33554432/4  turn@50000  43.830  0.30

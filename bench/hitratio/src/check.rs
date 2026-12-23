@@ -21,6 +21,8 @@ const SEEDS: usize = 3;
 struct Row {
     /// Capacity in bytes / shards, as `hitratio lib` takes it.
     size: String,
+    /// The workload, and after an `@` how many requests apart the server's
+    /// background maintenance runs (`MAINT`); without one it does not.
     workload: String,
     /// Hit ratio in percent, and by how many points it may be lower.
     expected: f64,
@@ -42,8 +44,13 @@ impl Row {
     /// The hit ratio with one hash seed, in percent. In a process of its
     /// own: the slab is the process's, and caches side by side share it.
     fn run(&self, seed: usize) -> f64 {
+        let (workload, maint) = self
+            .workload
+            .split_once('@')
+            .unwrap_or((&self.workload, "0"));
         let out = Command::new(std::env::current_exe().unwrap())
-            .args(["lib", &self.size, &self.workload, REQUESTS])
+            .args(["lib", &self.size, workload, REQUESTS])
+            .env("MAINT", maint)
             .env_remove("VALUE_LEN")
             .env("HASH_SEED", seed.to_string())
             .output()
