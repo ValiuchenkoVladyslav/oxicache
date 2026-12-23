@@ -30,6 +30,12 @@
 //!   SETs of values that long, of twice the keys that fit in 512 MiB.
 //! - `received`: `varied` with its keys written well before they are read,
 //!   as a receive from a socket leaves them.
+//! - `evictmany`: `bigevict` in runs of 16 through `Cache::set_many`, as the
+//!   server stores a pipeline of SETs.
+//! - `drift`: evicting SETs in 64 MiB whose values are 20 to 420 bytes long,
+//!   then slowly up to 600 more and back, so that the slab has to turn chunks of
+//!   one size into another's; with the background thread's part (spans
+//!   emptied, entries moved) in the time measured, every 50k writes.
 //! - `varied`: 90 % GETs and 10 % SETs of 400k keys of 9 to 72 bytes with
 //!   values of 1 to 1000, warmed as in `bigwarm`: branches on lengths miss.
 //!
@@ -189,6 +195,40 @@ fn run_values(c: &Cache, rng: &mut Rng, ops: u64, keys: u64, val: &[u8], len: us
     for i in 0..ops {
         let from = (i as usize * 4133) % (val.len() - len);
         let _ = black_box(c.set_ex(&key(rng.next() % keys), &val[from..from + len], 0u64));
+    }
+}
+
+#[inline(never)]
+fn run_evictmany(c: &Cache, rng: &mut Rng, ops: u64, val: &[u8]) {
+    for _ in 0..ops / BATCH as u64 {
+        let ks: [[u8; 16]; BATCH] = std::array::from_fn(|_| key(rng.next() % (2 * BIG)));
+        let _ = black_box(c.set_many(ks.iter().map(|k| (&k[..], val, 0u64))));
+    }
+}
+
+/// Writes between two turns of the background thread's work in `drift`, and
+/// writes for the lengths to go up and back down.
+const TURN: u64 = 50_000;
+const SWING: u64 = 4_000_000;
+
+#[inline(never)]
+fn run_drift(c: &Cache, rng: &mut Rng, at: &mut u64, ops: u64, val: &[u8]) {
+    for _ in 0..ops {
+        let phase = *at % SWING;
+        let up = phase.min(SWING - phase) * 600 / (SWING / 2);
+        let r = rng.next();
+        let len = 20 + up + (r >> 40) % 400;
+        let _ = black_box(c.set_ex(&key(r % KEYS), &val[..len as usize], 0u64));
+        *at += 1;
+        if at.is_multiple_of(TURN) {
+            c.rebalance();
+            c.relocate();
+            for _ in 0..3 {
+                epoch::pin().flush();
+            }
+            oxicache_core::flush_thread_cache();
+            c.settle();
+        }
     }
 }
 
@@ -362,6 +402,26 @@ fn scenario(name: &str) -> (Cache, u64, Slice) {
             let mut run = move |c: &Cache, n| run_values(c, &mut rng, n, keys, &val, len);
             run(&c, 3 * keys / 2);
             (c, 100_000, Box::new(run))
+        }
+        "evictmany" => {
+            let c = Cache::for_tests(256 << 20, 1);
+            run_bigsets(&c, &mut rng, 3_000_000, 2 * BIG, &val);
+            (
+                c,
+                400_000,
+                Box::new(move |c, n| run_evictmany(c, &mut rng, n, &val)),
+            )
+        }
+        "drift" => {
+            let c = Cache::for_tests(64 << 20, 1);
+            let val = vec![7u8; 1100];
+            let mut at = 0;
+            run_drift(&c, &mut rng, &mut at, 2 * SWING, &val);
+            (
+                c,
+                4_000_000,
+                Box::new(move |c, n| run_drift(c, &mut rng, &mut at, n, &val)),
+            )
         }
         "varied" | "received" => {
             let received = name == "received";
