@@ -14,10 +14,29 @@
 //! - `resident`: 1M overwrites of 20k resident keys, 1 h TTL: no eviction.
 //! - `gets`: 1M GETs over 50k resident keys.
 //!
+//! And past the caches, where a lookup is its memory misses (2M resident
+//! keys in 1 GiB, about 300 MB of entries; 400k measured operations):
+//!
+//! - `biggets`: GETs one at a time.
+//! - `bigwarm`: GETs as the server serves a pipeline: 16 keys warmed with
+//!   `Cache::prefetch`, then looked up in turn under one pin, each value
+//!   copied out.
+//! - `bigmany`: the same keys through `Cache::get_many`.
+//! - `bigmiss`: GETs of absent keys, warmed as in `bigwarm`.
+//! - `bigsets`: overwrites of the resident keys, no eviction.
+//! - `bigevict`: SETs of 4M keys in 256 MiB: most evict.
+//! - `varied`: 90 % GETs and 10 % SETs of 400k keys of 9 to 72 bytes with
+//!   values of 1 to 1000, warmed as in `bigwarm`: branches on lengths miss.
+//!
+//! `enginebench <scenario> serve` warms up, then runs a slice of the
+//! scenario for every line on stdin (the number of operations) and answers
+//! with its ns/op: `bench/ab/pairs.py` alternates two builds that way.
+//!
 //! Callgrind counts only the `run_*` functions
 //! (`--toggle-collect=enginebench::run_*`).
-use oxicache_core::Cache;
+use oxicache_core::{Cache, epoch};
 use std::hint::black_box;
+use std::io::{BufRead, Write};
 use std::time::Instant;
 
 const CAP: usize = 8 << 20;
@@ -104,51 +123,215 @@ fn run_gets(c: &Cache, rng: &mut Rng, ops: u64) {
     }
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    let scenario = args[1].as_str();
-    let val = vec![7u8; 100];
-    let c = Cache::for_tests(CAP, 1);
-    let mut rng = Rng(0x9e3779b97f4a7c15);
-    let (ops, t0, before) = match scenario {
-        "notl" | "longttl" | "churn" | "mixed" => {
-            let mode = match scenario {
-                "notl" => Mode::NoTtl,
-                "longttl" => Mode::LongTtl,
-                "churn" => Mode::Churn,
-                _ => Mode::Mixed,
-            };
-            // Warm up: fill and reach a steady state of evictions.
-            warm_up(&c, mode, &mut rng, &val);
-            let s = c.stats();
-            let t0 = Instant::now();
-            run_sets(&c, mode, &mut rng, OPS, &val);
-            (OPS, t0, s)
-        }
-        "resident" => {
-            for i in 0..20_000 {
-                c.set_ex(&key(i), &val, 3_600_000u64).unwrap();
+const BIG: u64 = 2_000_000;
+const BATCH: usize = 16;
+
+#[inline(never)]
+fn run_biggets(c: &Cache, rng: &mut Rng, ops: u64) {
+    for _ in 0..ops {
+        let k = key(rng.next() % BIG);
+        let guard = epoch::pin();
+        black_box(c.get_in(&k, &guard).map(|e| e.value()[0]));
+    }
+}
+
+/// Keys from `base` on, [`BATCH`] at a time, as the server serves a
+/// pipeline of GETs.
+#[inline(never)]
+fn run_bigwarm(c: &Cache, rng: &mut Rng, ops: u64, base: u64, out: &mut Vec<u8>) {
+    for _ in 0..ops / BATCH as u64 {
+        let ks: [[u8; 16]; BATCH] = std::array::from_fn(|_| key(base + rng.next() % BIG));
+        let refs: [&[u8]; BATCH] = std::array::from_fn(|i| &ks[i][..]);
+        let guard = epoch::pin();
+        c.prefetch(&refs, u32::MAX, 0, &guard);
+        out.clear();
+        for k in refs {
+            if let Some(e) = c.get_in(k, &guard) {
+                out.extend_from_slice(&e.value());
             }
-            let s = c.stats();
-            let t0 = Instant::now();
-            run_resident(&c, &mut rng, 1_000_000, &val);
-            (1_000_000, t0, s)
+        }
+        black_box(&out);
+    }
+}
+
+#[inline(never)]
+fn run_bigmany(c: &Cache, rng: &mut Rng, ops: u64, out: &mut Vec<u8>) {
+    for _ in 0..ops / BATCH as u64 {
+        let ks: [[u8; 16]; BATCH] = std::array::from_fn(|_| key(rng.next() % BIG));
+        out.clear();
+        c.get_many(ks.iter().map(|k| &k[..]), |found| {
+            for e in found.iter().flatten() {
+                out.extend_from_slice(&e.value());
+            }
+        });
+        black_box(&out);
+    }
+}
+
+#[inline(never)]
+fn run_bigsets(c: &Cache, rng: &mut Rng, ops: u64, keys: u64, val: &[u8]) {
+    for _ in 0..ops {
+        let _ = black_box(c.set_ex(&key(rng.next() % keys), val, 0u64));
+    }
+}
+
+const VARIED: u64 = 400_000;
+
+/// Key `i` of `varied`, 9 to 72 bytes: the number, and a prefix as an
+/// application's keys have.
+fn varied_key(i: u64, buf: &mut [u8; 72]) -> &[u8] {
+    let len = 9 + (i.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize;
+    buf[..len - 8].fill(b'p');
+    buf[len - 8..len].copy_from_slice(&i.to_le_bytes());
+    &buf[..len]
+}
+
+/// The length of its value: small ones are the more common.
+fn varied_len(i: u64) -> usize {
+    let r = i.wrapping_mul(0xd134_2543_de82_ef95) >> 40;
+    1 + (r % 1000 * (r / 1000 % 1000) / 1000) as usize
+}
+
+#[inline(never)]
+fn run_varied(c: &Cache, rng: &mut Rng, ops: u64, out: &mut Vec<u8>, val: &[u8]) {
+    for _ in 0..ops / BATCH as u64 {
+        let draws: [u64; BATCH] = std::array::from_fn(|_| rng.next());
+        let mut bufs = [[0u8; 72]; BATCH];
+        let mut refs: [&[u8]; BATCH] = [&[]; BATCH];
+        let mut reads = 0u32;
+        for (i, b) in bufs.iter_mut().enumerate() {
+            refs[i] = varied_key(draws[i] % VARIED, b);
+            reads |= u32::from(!(draws[i] >> 32).is_multiple_of(10)) << i;
+        }
+        let guard = epoch::pin();
+        c.prefetch(&refs, reads, 0, &guard);
+        out.clear();
+        for (i, k) in refs.iter().enumerate() {
+            if reads >> i & 1 == 1 {
+                if let Some(e) = c.get_in(k, &guard) {
+                    out.extend_from_slice(&e.value());
+                }
+            } else {
+                let _ = black_box(c.set_ex(k, &val[..varied_len(draws[i] % VARIED)], 0u64));
+            }
+        }
+        black_box(&out);
+    }
+}
+
+type Slice = Box<dyn FnMut(&Cache, u64)>;
+
+/// A scenario warmed up: its cache, the operations it measures by default,
+/// and what runs some of them.
+fn scenario(name: &str) -> (Cache, u64, Slice) {
+    let val = vec![7u8; 100];
+    let mut rng = Rng(0x9e3779b97f4a7c15);
+    let mut out = Vec::with_capacity(1 << 16);
+    let small = || Cache::for_tests(CAP, 1);
+    let mode = match name {
+        "notl" => Some(Mode::NoTtl),
+        "longttl" => Some(Mode::LongTtl),
+        "churn" => Some(Mode::Churn),
+        "mixed" => Some(Mode::Mixed),
+        _ => None,
+    };
+    if let Some(mode) = mode {
+        // Warm up: fill and reach a steady state of evictions.
+        let c = small();
+        warm_up(&c, mode, &mut rng, &val);
+        return (
+            c,
+            OPS,
+            Box::new(move |c, n| run_sets(c, mode, &mut rng, n, &val)),
+        );
+    }
+    let fill = |c: &Cache, keys: u64, ttl: u64| {
+        for i in 0..keys {
+            c.set_ex(&key(i), &val, ttl).unwrap();
+        }
+    };
+    match name {
+        "resident" => {
+            let c = small();
+            fill(&c, 20_000, 3_600_000);
+            (
+                c,
+                1_000_000,
+                Box::new(move |c, n| run_resident(c, &mut rng, n, &val)),
+            )
         }
         "gets" => {
-            for i in 0..50_000 {
-                c.set_ex(&key(i), &val, 3_600_000u64).unwrap();
+            let c = small();
+            fill(&c, 50_000, 3_600_000);
+            (c, 1_000_000, Box::new(move |c, n| run_gets(c, &mut rng, n)))
+        }
+        "biggets" | "bigwarm" | "bigmany" | "bigmiss" | "bigsets" => {
+            let c = Cache::for_tests(1 << 30, 1);
+            fill(&c, BIG, 0);
+            let run: Slice = match name {
+                "biggets" => Box::new(move |c, n| run_biggets(c, &mut rng, n)),
+                "bigwarm" => Box::new(move |c, n| run_bigwarm(c, &mut rng, n, 0, &mut out)),
+                "bigmiss" => Box::new(move |c, n| run_bigwarm(c, &mut rng, n, BIG, &mut out)),
+                "bigmany" => Box::new(move |c, n| run_bigmany(c, &mut rng, n, &mut out)),
+                _ => Box::new(move |c, n| run_bigsets(c, &mut rng, n, BIG, &val)),
+            };
+            (c, 400_000, run)
+        }
+        "bigevict" => {
+            let c = Cache::for_tests(256 << 20, 1);
+            run_bigsets(&c, &mut rng, 3_000_000, 2 * BIG, &val);
+            (
+                c,
+                400_000,
+                Box::new(move |c, n| run_bigsets(c, &mut rng, n, 2 * BIG, &val)),
+            )
+        }
+        "varied" => {
+            let c = Cache::for_tests(1 << 30, 1);
+            let val = vec![7u8; 1001];
+            for i in 0..VARIED {
+                c.set_ex(varied_key(i, &mut [0; 72]), &val[..varied_len(i)], 0u64)
+                    .unwrap();
             }
-            let s = c.stats();
-            let t0 = Instant::now();
-            run_gets(&c, &mut rng, 1_000_000);
-            (1_000_000, t0, s)
+            (
+                c,
+                400_000,
+                Box::new(move |c, n| run_varied(c, &mut rng, n, &mut out, &val)),
+            )
         }
         _ => panic!("scenario"),
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let name = args[1].as_str();
+    let (c, ops, mut run) = scenario(name);
+    let mut timed = |ops: u64| {
+        let t0 = Instant::now();
+        run(&c, ops);
+        t0.elapsed().as_nanos() as f64 / ops as f64
     };
-    let ns = t0.elapsed().as_nanos() as f64 / ops as f64;
+    if args.get(2).is_some_and(|a| a == "serve") {
+        println!("ready");
+        for line in std::io::stdin().lock().lines() {
+            let ops: u64 = line
+                .unwrap()
+                .trim()
+                .parse()
+                .expect("a number of operations");
+            // The other build ran since: refill the caches first.
+            timed(ops / 8);
+            println!("{:.3}", timed(ops));
+            std::io::stdout().flush().unwrap();
+        }
+        return;
+    }
+    let before = c.stats();
+    let ns = timed(ops);
     let s = c.stats();
     println!(
-        "{scenario}\tns/op={ns:.1}\tops={ops}\tevictions={}\texpired={}\titems={}\tused={}",
+        "{name}\tns/op={ns:.1}\tops={ops}\tevictions={}\texpired={}\titems={}\tused={}",
         s.evictions - before.evictions,
         s.expired - before.expired,
         s.items,
