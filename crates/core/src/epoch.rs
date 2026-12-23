@@ -61,10 +61,11 @@ const NONE: u64 = u64::MAX;
 /// grow without bound between flushes.
 const BAG_CAP: usize = 512;
 
-/// Emptied bags' vectors a thread keeps: what steady writes go round with.
+/// Emptied bags' vectors a thread keeps, of 4 KiB each: what steady writes go
+/// round with. With 8, batches of evicting SETs took 5 % longer.
 /// One write can seal thousands of bags (it reclaims a shard whose entries
 /// have all expired), whose vectors would be megabytes for good.
-const SPARE_BAGS: usize = 8;
+const SPARE_BAGS: usize = 32;
 
 /// A thread with bags waiting tries to free them every this many outermost
 /// unpins, so one that stops flushing (it stopped writing) still frees
