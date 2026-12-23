@@ -548,11 +548,12 @@ a Rust client read a value a TypeScript client wrote:
 - Rust encodes with `rmp-serde` in named mode (`write_named`), so structs are maps keyed by
   field name rather than positional arrays. A `Vec<u8>` is a MessagePack array; wrap it in
   `serde_bytes` for a `bin`;
-- TypeScript encodes with `@msgpack/msgpack`. A `bigint` within 64 bits that is not a safe
-  integer is written as msgpack's own int64/uint64, which `rmp-serde` reads as `i64`/`u64`. Any
-  other `bigint` (a safe integer, or one past 64 bits) goes through **extension type 0** holding
-  the number's decimal string, so it comes back as a `bigint`. On decode, an int64/uint64 is a
-  `number` when it is a safe integer and an exact `bigint` otherwise, never a rounded number.
+- TypeScript encodes with `@msgpack/msgpack`. A property that is `undefined` is left out, as by JSON.
+  A `bigint` within 64 bits that is not a safe integer is written as msgpack's own int64/uint64,
+  which `rmp-serde` reads as `i64`/`u64`. Any other `bigint` (a safe integer, or one past 64 bits)
+  goes through **extension type 0** holding the number's decimal string, so it comes back as a
+  `bigint`. On decode, an int64/uint64 is a `number` when it is a safe integer and an exact `bigint`
+  otherwise, never a rounded number.
 
 Keys are raw bytes on the wire; the clients accept a string (encoded UTF-8) or a byte array.
 

@@ -474,6 +474,21 @@ class World {
   }
 }
 
+/** Have a fake do at once what it is asked to, and answer once it is told to:
+ * by the first of these for the first request, and so on. */
+function answering(fake: Fake): (() => void)[] {
+  const answers: (() => void)[] = [];
+  const real = fake.request.bind(fake);
+  fake.request = async (frame, to) => {
+    const reply = await real(frame, to);
+    await new Promise<void>((done) => {
+      answers.push(done);
+    });
+    return reply;
+  };
+  return answers;
+}
+
 /** A fake that answers what `hold` says to only once it is let go. */
 function holding(
   fake: Fake,
@@ -1027,6 +1042,43 @@ describe("what callers do not wait for", () => {
     c.close();
   });
 
+  test.each([1, 2])(
+    "nor do later ones overtake what waits for it, in %d zones",
+    async (zones) => {
+      const w = new World();
+      const fakes = ["a", "b"]
+        .slice(0, zones)
+        .map((z) => w.add(`${z}:1`, z, z));
+      for (const fake of fakes) Object.assign(fake, { ordered: true });
+      const [h] = fakes as [Fake];
+      const c = await w.cluster({ zone: "a" });
+      const answers = answering(h);
+      h.who = { ...h.who, name: "new" };
+      const calls: Promise<unknown>[] = [c.set("k", 1), c.set("j", 1)];
+      await until(() => answers.length === 2);
+      // Both are sent again and not answered: these wait, the batch for longer
+      // than what comes after it, and the last is not to go ahead of any.
+      calls.push(
+        c.batch([op.set("k", 2), op.set("j", 2)]),
+        c.set("k", 3),
+        c.set("j", 3),
+        c.batch([op.set("j", 4)]),
+      );
+      must(answers.shift())();
+      await Bun.sleep(5);
+      must(answers.shift())();
+      const rest = setInterval(() => answers.shift()?.(), 1);
+      await Promise.all(calls);
+      await c.flush();
+      clearInterval(rest);
+      for (const fake of fakes) {
+        expect(fake.store.get("k")).toEqual(encodeValue(3));
+        expect(fake.store.get("j")).toEqual(encodeValue(4));
+      }
+      c.close();
+    },
+  );
+
   test("deletes no copy for a change that was not sent", async () => {
     const { h, o, c } = await two();
     h.request = async () => {
@@ -1320,6 +1372,32 @@ describe("batches over servers that move", () => {
       else await c.batch(keys.map((k) => op.set(k, 1)));
       await c.flush();
       expect(other.store.size).toBe(n);
+      c.close();
+    },
+  );
+
+  test.each([1, 2])(
+    "deletes of copies that moved and were lost are repeated, %d at once",
+    async (n) => {
+      const w = new World();
+      w.add("a:1", "n1");
+      const other = w.add("b:1", "n2", "b");
+      const failover = { failures: 3, retryMs: NEVER };
+      const c = await w.cluster({ zone: "a", failover });
+      const keys = Array.from({ length: n }, (_, i) => `k${i}`);
+      for (const key of keys) other.store.set(key, encodeValue(1));
+      other.who = { name: "n3", zone: "b", instance: "1" };
+      const real = other.request.bind(other);
+      let lost = 0;
+      other.request = (frame, to) =>
+        to?.name === "n3" && lost++ === 0
+          ? Promise.reject(new ClosedError())
+          : real(frame, to);
+      if (n === 1) await c.incr(must(keys[0]));
+      else await c.batch(keys.map((k) => op.incr(k)));
+      await c.flush();
+      expect(lost).toBe(2);
+      expect(other.store.size).toBe(0);
       c.close();
     },
   );

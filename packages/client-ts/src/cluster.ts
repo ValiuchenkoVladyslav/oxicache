@@ -28,10 +28,9 @@ export type ClusterServers =
        * brackets; anything else throws a `RangeError`. What each is called and
        * which zone it is in, it says itself when connected to.
        *
-       * Over `http` they are given with the address, as `{ name, zone, addr }`:
-       * a client that lives for one request cannot ask them all first. A server
-       * that turns out to be another one is not used, and its keys go to the
-       * others of the zone.
+       * Over `http` they are given with the address, as `{ name, zone, addr }`.
+       * A server that turns out to be another one is not used, and its keys go
+       * to the others of the zone.
        */
       readonly servers: readonly string[] | readonly NodeAddr[];
       readonly discover?: never;

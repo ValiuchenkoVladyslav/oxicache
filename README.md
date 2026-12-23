@@ -371,8 +371,8 @@ const cache = await cluster({
 
 ### Edge runtimes
 
-Over HTTP the list has the names and zones too, since a client that lives for one request cannot ask
-every server first. Each response is checked against it.
+Over HTTP the list has the names and zones too, and each response is checked against it. `cluster()`
+pings every server first, and waits up to 2 s for one that is silent.
 
 ```ts
 import { http } from "@oxicache/client/transport/http";

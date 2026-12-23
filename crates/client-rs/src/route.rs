@@ -432,7 +432,7 @@ impl Inner {
     ) {
         let again = match (moved, again) {
             (true, _) => again - 1,
-            (false, MOVES) => 1,
+            (false, 2..) => 1,
             (false, _) => return,
         };
         let view = self.view();
@@ -518,7 +518,7 @@ impl Inner {
             drop(undecided);
             result
         });
-        joined(all.await)
+        joined(all.await)?
     }
 
     async fn read(self: &Arc<Self>, view: &View, op: Op, body: Body, via: &Via) -> Result<Answer> {
@@ -587,7 +587,7 @@ impl Inner {
                 && let Some(other) = self.other(&view, own)
                 && let Some(at) = behind.iter().position(|(at, _)| *at == other)
                 && let Some(second) = behind.swap_remove(at).1
-                && let Ok(second) = joined(second.await)
+                && let Ok(Ok(second)) = joined(second.await)
             {
                 return Ok(second);
             }
@@ -633,7 +633,7 @@ impl Inner {
             // to delete it.
             let mut failed = None;
             while let Some(result) = tasks.join_next().await {
-                match joined(result) {
+                match joined(result)? {
                     (_, Ok(Ok(answer))) if answer.0 == Status::NotFound => {}
                     (_, Ok(Ok(answer))) => deleted = answer,
                     (_, Ok(Err(e))) => _ = failed.get_or_insert(e),
@@ -696,7 +696,7 @@ impl Inner {
             }
             result
         });
-        joined(all.await)
+        joined(all.await)?
     }
 }
 
@@ -833,9 +833,10 @@ impl Cluster {
     }
 
     /// Wait until every zone has answered the writes and deletes that calls
-    /// made so far did not wait for, those that were given up included: before
-    /// a process that wrote something ends, say. A zone that failed one has
-    /// missed it all the same.
+    /// made so far did not wait for: before a process that wrote something
+    /// ends, say. A zone that failed one has missed it all the same. Those of
+    /// a call that was given up are included, but not what that waited for
+    /// itself, such as a set in the client's own zone.
     pub async fn flush(&self) {
         let mut behind = self.inner.behind.subscribe();
         // The sender is in `self`.
@@ -897,7 +898,7 @@ impl Cluster {
         let begun = std::future::poll_fn(|cx| Poll::Ready(work.as_mut().poll(cx)));
         match begun.await {
             Poll::Ready(outcome) => outcome,
-            Poll::Pending => joined(tokio::spawn(work).await),
+            Poll::Pending => joined(tokio::spawn(work).await)?,
         }
     }
 }
@@ -1019,7 +1020,14 @@ impl Replies {
         // Every server is waited for even after one fails: each is applying
         // its share.
         while let Some(landed) = sent.join_next().await {
-            for (zone, items, result) in joined(landed) {
+            let landed = match joined(landed) {
+                Ok(landed) => landed,
+                Err(e) => {
+                    self.failed.get_or_insert(e);
+                    continue;
+                }
+            };
+            for (zone, items, result) in landed {
                 let read = result.and_then(|body| {
                     let n = items.len();
                     let outcome = Outcome::of(body, n)?;
@@ -1384,7 +1392,7 @@ impl Inner {
             let mut landed = Vec::new();
             while let Some(more) = sent.join_next().await {
                 // The zones may be others by now, but not to who waits.
-                let more = joined(more).into_iter();
+                let more = joined(more).into_iter().flatten();
                 landed.extend(more.map(|(_, items, result)| (zone, items, result)));
             }
             landed
