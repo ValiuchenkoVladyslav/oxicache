@@ -956,7 +956,11 @@ pub(crate) fn sessions(
     n: usize,
     http: bool,
 ) -> Vec<Box<dyn Session>> {
-    let shared = Shared::new(cache, Options::on(Workers::none(), token)).expect("a token");
+    let mut opts = Options::on(Workers::none(), token);
+    // The same in every run, as its answers are to be.
+    opts.identity.instance = 1;
+    opts.identity.name = "bench".into();
+    let shared = Shared::new(cache, opts).expect("a token");
     let start = if http {
         crate::http::session
     } else {

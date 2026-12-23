@@ -21,6 +21,8 @@
 //! - `batch16`: 4 pipelined BATCHes of 16 GETs a receive.
 //! - `len16`: as `get16`, values of 1 to 1000 bytes and keys of 9 to 72.
 //! - `http1`: one HTTP GET a receive, of 32 connections a turn.
+//! - `httpid1`: as `http1`, with a trace id in the head, new in each request.
+//! - `httpset1`: one HTTP SET a receive, of 32 connections a turn.
 //! - `http16`: 16 pipelined HTTP GETs a receive.
 //!
 //! `framesbench <scenario> serve` runs a slice of the scenario for every
@@ -28,7 +30,7 @@
 //! request, for `bench/ab/pairs.py`. `framesbench <scenario> check` prints a
 //! checksum of every byte answered: two builds must agree.
 //!
-//! Callgrind counts only `run_turns`
+//! Callgrind counts only `run_turn`
 //! (`--toggle-collect=framesbench::run_*`).
 use std::hint::black_box;
 use std::io::{BufRead, Write};
@@ -103,17 +105,18 @@ fn frame(out: &mut Vec<u8>, op: Op, body: &[u8]) {
     out.extend_from_slice(body);
 }
 
-/// A GET as undici, the client of Node.js, sends it.
-fn http_get(out: &mut Vec<u8>, key: &[u8]) {
+/// A request as undici, the client of Node.js, sends it; `more` are header
+/// lines of the application's.
+fn http(out: &mut Vec<u8>, path: &str, more: &str, body: &[u8]) {
     let head = format!(
-        "POST /get HTTP/1.1\r\nhost: 127.0.0.1:4401\r\nconnection: keep-alive\r\n\
+        "POST {path} HTTP/1.1\r\nhost: 127.0.0.1:4401\r\nconnection: keep-alive\r\n\
          authorization: Bearer s3cret\r\ncontent-type: application/octet-stream\r\n\
          accept: */*\r\naccept-language: *\r\nsec-fetch-mode: cors\r\nuser-agent: node\r\n\
-         accept-encoding: gzip, deflate\r\ncontent-length: {}\r\n\r\n",
-        key.len()
+         accept-encoding: gzip, deflate\r\n{more}content-length: {}\r\n\r\n",
+        body.len()
     );
     out.extend_from_slice(head.as_bytes());
-    out.extend_from_slice(key);
+    out.extend_from_slice(body);
 }
 
 fn scenario(name: &str, requests: u64) -> Scenario {
@@ -131,11 +134,12 @@ fn scenario(name: &str, requests: u64) -> Scenario {
         "set1" => (32, 1, 100),
         "evict16" => (16, 16, 50),
         "batch16" => (16, 4, 0),
-        "http1" => (32, 1, 0),
+        "http1" | "httpid1" => (32, 1, 0),
+        "httpset1" => (32, 1, 100),
         "http16" => (16, 16, 0),
         _ => panic!("no scenario {name}"),
     };
-    let http = name.starts_with("http");
+    let over_http = name.starts_with("http");
     let varied = name == "len16";
     let (capacity, shards, keys) = match (name, hot) {
         ("evict16", _) => (64 << 20, 1, 2_000_000),
@@ -161,9 +165,7 @@ fn scenario(name: &str, requests: u64) -> Scenario {
         for _ in 0..frames {
             let r = rng.next();
             let i = base + r % keys;
-            if http {
-                http_get(&mut bytes, &key(i, varied));
-            } else if items > 1 {
+            if items > 1 {
                 let mut b = wire::BatchEncoder::new();
                 for _ in 0..items {
                     b.get(&key(rng.next() % keys, varied));
@@ -172,7 +174,15 @@ fn scenario(name: &str, requests: u64) -> Scenario {
             } else if (r >> 32) % 100 < sets {
                 set.clear();
                 wire::put_set(&mut set, &key(i, varied), &val[..len(i, varied)]);
-                frame(&mut bytes, Op::Set, &set);
+                if over_http {
+                    http(&mut bytes, "/set", "", &set);
+                } else {
+                    frame(&mut bytes, Op::Set, &set);
+                }
+            } else if over_http {
+                let id = format!("traceparent: 00-{:032x}-{r:016x}-01\r\n", !r);
+                let more = if name == "httpid1" { &id } else { "" };
+                http(&mut bytes, "/get", more, &key(i, varied));
             } else {
                 frame(&mut bytes, Op::Get, &key(i, varied));
             }
@@ -180,8 +190,8 @@ fn scenario(name: &str, requests: u64) -> Scenario {
         ends.push(bytes.len());
     }
 
-    let mut fed = Fed::new(cache, TOKEN, conns, http);
-    if !http {
+    let mut fed = Fed::new(cache, TOKEN, conns, over_http);
+    if !over_http {
         let mut auth = Vec::new();
         frame(&mut auth, Op::Auth, TOKEN);
         fed.turn(&vec![&auth[..]; conns], &mut |_, _| {});
