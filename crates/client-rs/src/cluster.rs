@@ -958,6 +958,12 @@ async fn watch(
 /// that misses or fails. A write goes to every zone and waits for the own one;
 /// [`flush`](Self::flush) waits for the rest. A [`del`](Self::del) waits for
 /// all of them and fails if one that is up does not confirm it.
+/// [`Builder::confirm`] has both wait for as many zones as it says.
+///
+/// What a read finds in the other zone only it copies into the first, if nothing
+/// is there by then, for a minute at most and no longer than the original has.
+/// So a server that starts empty fills up again without the source being asked.
+/// Integers are not copied, as they may be counters.
 ///
 /// What has to be decided in one place is decided in the *home* zone, the one
 /// whose name sorts first: [`Set::if_absent`], [`getdel`](Self::getdel),
@@ -976,16 +982,22 @@ async fn watch(
 /// ([`Set::early`]), and a read is only told to if both it asks do. That comes
 /// later than with one zone, and more rarely; a [lease](Get::lease) asks one.
 ///
-/// Zones can drift apart: one that was unreachable has missed writes and
-/// deletes, and clients that write one key at the same moment may leave each
-/// zone with the value of another. Nothing repairs that, so give entries a
-/// TTL.
+/// Clients that write one key at the same moment may leave each zone with the
+/// value of another. Nothing repairs that, so give entries a TTL.
 ///
 /// # Failures
 ///
 /// The [`Failover`] policy drops a server that cannot be reached or falls
-/// silent ([`Tcp::silence`]), and its keys move on to the other
-/// servers of its zone, where they start cold.
+/// silent ([`Tcp::silence`]). Its keys are read from the first zone by name where
+/// their server is up. In the home zone, or if there is only one, they move on to
+/// the other servers of the zone, where they start cold.
+///
+/// The client remembers the keys of the writes and deletes a server did not
+/// confirm, up to 32 MiB of them. Once the server answers again, and before it is
+/// used, they are deleted there, and in every zone if it still had one: another
+/// client may have copied the old value. The next read fills them again. What does
+/// not fit, or was remembered by a process that has ended, is left to its TTL. A
+/// process that ends soon can ask for confirmation instead ([`Builder::confirm`]).
 ///
 /// A server that gives no name and zone, being older than this client, is
 /// refused, and so are two that go by one name: neither has a place in the

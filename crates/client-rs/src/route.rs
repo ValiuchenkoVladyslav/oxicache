@@ -708,7 +708,8 @@ impl Inner {
             .collect();
         let _turns = self.turns.of(old.iter().copied());
         let old = old.iter().copied();
-        let old = old.filter(|key| self.changes.is_same(key, since));
+        // An EXPIRE since then left the old value, and may keep it for long.
+        let old = old.filter(|key| !self.changes.is_replaced(key, since));
         self.del_elsewhere(&view, zone, &old.collect::<Vec<_>>(), ticket);
         Some(true)
     }
@@ -1133,6 +1134,11 @@ impl Inner {
             // The zone is gone, and its leases with it.
             None => return Ok((Status::NotFound, Bytes::new())),
         };
+        let owner = self.sends_to(&view, at, &key);
+        if at != HOME && owner.is_some_and(|(_, seat)| !seat.node.is_up()) {
+            // So is its server, and nobody is to wait for that.
+            return Ok((Status::NotFound, Bytes::new()));
+        }
         // Without the lease, and with the value as it is.
         let l = wire::lease_set_body(&body)?;
         let (op, plain) = plain_set(l.key, l.value, l.ttl_ms, l.early_ms);
@@ -1460,8 +1466,10 @@ impl Cluster {
 
     /// Wait until every zone has answered the writes and deletes that calls
     /// made so far did not wait for, those that were given up included: before
-    /// a process that wrote something ends, say. A zone that failed one has
-    /// missed it all the same.
+    /// a process that wrote something ends, say. A server that failed one was
+    /// told once more by then, if it is up. If it is not, the client goes on
+    /// remembering it; a process that ends can ask for confirmation instead
+    /// ([`Builder::confirm`](crate::Builder::confirm)).
     pub async fn flush(&self) {
         let mut behind = self.inner.behind.subscribe();
         // The sender is in `self`.

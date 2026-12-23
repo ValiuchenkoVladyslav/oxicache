@@ -413,6 +413,9 @@ export class Client {
    * meantime cancels the lease, and the refill with it, so a value read
    * before an invalidation cannot land after it. The lease lasts `lease`
    * milliseconds (rounded up, at most an hour on the server).
+   *
+   * Of several zones the client's own gives the lease. If another still has the
+   * value, the answer is that `hit`, and no lease.
    */
   get<T = Value>(
     key: Bin,
@@ -706,7 +709,8 @@ export class Client {
    * Wait until the zones that calls did not wait for have answered: a call
    * waits for this client's own zone, and the others are told in the
    * background. Calls made after this one are not waited for. What failed
-   * there is not reported, here either. Where the
+   * there is not reported, here either: it is remembered and repeated, by a
+   * client that is there long enough (see `ClusterOptions.confirm`). Where the
    * runtime ends with the request, as at the edge, hand it to `waitUntil`.
    */
   flush(): Promise<void> {

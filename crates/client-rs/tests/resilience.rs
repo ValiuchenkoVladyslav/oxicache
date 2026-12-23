@@ -224,9 +224,16 @@ async fn no_request_waits_for_a_server_that_is_known_to_hang() {
     let c = client(&[addrs[0], via], "b").await;
     c.set("k", "v").await.unwrap();
     c.flush().await;
+    let Lease::Won(token) = c.get::<String>("leased").lease(HOUR).await.unwrap() else {
+        panic!("nobody has it");
+    };
     set.send_replace(Line::Hung);
     assert_eq!(c.get::<String>("k").await.unwrap().as_deref(), Some("v"));
     assert_eq!(c.live(), [&*servers[0].name]);
+    // Its lease is as good as gone.
+    let asked = Instant::now();
+    assert!(!c.set("leased", "v").lease(token).await.unwrap());
+    assert!(asked.elapsed() < Duration::from_millis(250));
 
     // Longer than it takes for several pings to fail.
     let start = Instant::now();

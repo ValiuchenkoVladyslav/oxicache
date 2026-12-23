@@ -48,6 +48,7 @@ export {
   MovedError,
   StatusError,
   type Transport,
+  UnconfirmedError,
 } from "./transport.js";
 export {
   BIGINT_EXT,

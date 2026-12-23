@@ -170,8 +170,12 @@ describe.each(["tcp", "http"] as const)("zones over %s", (kind) => {
     expect(
       await b.batch([op.get("r:a"), op.get("r:b"), op.get("r:c")]),
     ).toEqual([1, 2, null]);
-    // A lease is for the own zone's miss.
-    const lease = await b.get("r:a", { lease: 1000 });
+    // A lease is for what neither has.
+    expect(await b.get("r:a", { lease: 1000 })).toEqual({
+      kind: "hit",
+      value: 1,
+    });
+    const lease = await b.get("r:none", { lease: 1000 });
     expect(lease.kind).toBe("won");
   });
 
@@ -384,8 +388,9 @@ describe.each(["tcp", "http"] as const)("failover over %s", (kind) => {
     // Not one read fails.
     expect(await c.get(key)).toBe(1);
     expect(c.live()).toEqual([must(second).name, must(servers[2]).name]);
-    // The zone's other server has the key now, and misses it.
-    expect(c.nodeFor(key)).toBe(must(second).name);
+    // It is read from the other zone, and not from the one next to it.
+    expect(c.nodeFor(key)).toBe(must(servers[2]).name);
+    expect(c.nodeIn("a", key)).toBe(must(second).name);
     expect(await c.get(key)).toBe(1);
     expect(await c.ttl(key)).toBe(Number.POSITIVE_INFINITY);
     await c.set(key, 2);
@@ -942,7 +947,8 @@ describe("what callers do not wait for", () => {
       ]);
     h.request = falling;
     const [first, ...rest] = await Promise.allSettled(calls());
-    expect(asked).toBe(1);
+    // The second is one that says what it missed, which is not over yet.
+    expect(asked).toBe(2);
     const { reason } = first as PromiseRejectedResult;
     expect(reason.code).toBe("ETIMEDOUT");
     for (const result of rest) {
@@ -951,6 +957,7 @@ describe("what callers do not wait for", () => {
       expect(late.cause).toBe(reason);
     }
     // One made after that finds out for itself.
+    await c.flush();
     isSilent = false;
     await Promise.all(calls());
     await c.flush();
@@ -961,11 +968,12 @@ describe("what callers do not wait for", () => {
     o.request = falling;
     await Promise.allSettled(calls());
     await c.flush();
-    expect(asked).toBe(2);
+    // One each, and one that says what they missed.
+    expect(asked).toBe(4);
     c.close();
   });
 
-  test("a delete of a stale copy that is lost is sent once more", async () => {
+  test("a delete of a stale copy that is lost is repeated", async () => {
     const { o, c } = await two({ failover: { failures: 3, retryMs: NEVER } });
     const real = o.request.bind(o);
     let left = 0;
@@ -979,7 +987,7 @@ describe("what callers do not wait for", () => {
     for (const [take, lost, held] of [
       [getdel, 1, undefined],
       [batch, 1, undefined],
-      // Not for as long as it takes.
+      // Flush waits for one more, and not for as long as it takes.
       [getdel, 2, encodeValue(1)],
     ] as const) {
       // biome-ignore lint/performance/noAwaitInLoops: one after another
@@ -990,6 +998,7 @@ describe("what callers do not wait for", () => {
       await c.flush();
       expect(o.store.get("k")).toEqual(held);
     }
+    await until(() => !o.store.has("k"));
     c.close();
   });
 

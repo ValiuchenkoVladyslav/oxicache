@@ -71,8 +71,9 @@
 //! that server fails with that error (until discovery replaces it). Status, encoding and decoding
 //! errors are the call's alone; the connection stays.
 //!
-//! A server that cannot be reached is dropped from the ring until it is back
-//! ([`Failover`]). The servers are a list, or what a DNS name answers
+//! A server that cannot be reached is not asked for anything until a ping finds
+//! it back ([`Failover`]). Another zone answers for its keys, and what it missed
+//! is deleted from it before it is used again; see [`Cluster`]. The servers are a list, or what a DNS name answers
 //! ([`Cluster::discover`]): SRV records ([`Dns`], `srv` with the `dns`
 //! feature) or addresses.
 //!

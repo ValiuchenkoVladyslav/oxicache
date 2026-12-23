@@ -30,8 +30,7 @@ export type ClusterServers =
        *
        * Over `http` they are given with the address, as `{ name, zone, addr }`:
        * a client that lives for one request cannot ask them all first. A server
-       * that turns out to be another one is not used, and its keys go to the
-       * others of the zone.
+       * that turns out to be another one is not used, as if it were down.
        */
       readonly servers: readonly string[] | readonly NodeAddr[];
       readonly discover?: never;
@@ -84,6 +83,21 @@ export type ClusterOptions = ClusterServers & {
   readonly zone?: string;
   /** How a server that cannot be reached is treated; `null` never drops one. */
   readonly failover?: Failover | null;
+  /**
+   * How many zones have to confirm a `set`, `del`, `expire` or `persist`, alone
+   * or in a batch, before it is done: at least that many, the one this client
+   * reads from among them, or `"all"`. If fewer do it fails with an
+   * `UnconfirmedError`, and the application can repeat it.
+   *
+   * Left out, a write waits for one zone and a `del` for all that are up. What
+   * the others miss this client remembers and deletes there once they answer
+   * again, which takes a process that is still there by then: one that ends
+   * after each request, as in a Lambda, should ask for `"all"`.
+   *
+   * More zones than there are never confirm it. What only the home zone decides
+   * (`incr`, `getdel`, `ifAbsent`, `take`) is not affected.
+   */
+  readonly confirm?: number | "all";
   /**
    * Store values whose MessagePack is longer than this many bytes
    * LZ4-compressed, if that makes them smaller. Left out, none are. Reading
@@ -170,6 +184,16 @@ export async function cluster(opts: ClusterOptions): Promise<Client> {
       );
     }
   }
+  const { confirm = null } = opts;
+  if (
+    confirm !== null &&
+    confirm !== "all" &&
+    !(Number.isInteger(confirm) && confirm >= 1)
+  ) {
+    throw new RangeError(
+      `confirm must be a whole number of zones of at least 1 or "all", got ${confirm}`,
+    );
+  }
   const { discover = null } = opts;
   if (discover !== null) checkDiscovery(discover);
   const servers =
@@ -183,7 +207,7 @@ export async function cluster(opts: ClusterOptions): Promise<Client> {
     const watcher = new Watcher(discover, servers, (c) => cache.change(c));
     cache.watch(watcher);
   }
-  const transport = new ClusterTransport(cache);
+  const transport = new ClusterTransport(cache, confirm);
   if (opts.compressAbove !== undefined && transport.compression === undefined) {
     transport.close();
     throw new Error(
