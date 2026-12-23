@@ -4,7 +4,7 @@
  * Edge runtimes have no DNS to ask, so this is an entry point of its own.
  */
 import { Resolver } from "node:dns/promises";
-import { joinAddr } from "./addr.js";
+import { isHost, joinAddr } from "./addr.js";
 import type { Discovery } from "./discovery.js";
 
 /**
@@ -105,12 +105,13 @@ export function dns(opts: DnsOptions): Discovery {
         return found.map((a) => joinAddr(a, opts.port));
       }
       const records = await resolver.resolveSrv(opts.srv);
-      return (
-        records
-          // A target of "." says that the service is not there (RFC 2782).
-          .filter((r) => r.name !== "" && r.name !== ".")
-          .map((r) => joinAddr(hostName(r.name), r.port))
-      );
+      return records.flatMap(({ name, port }) => {
+        // A target of "." says that the service is not there (RFC 2782). One
+        // that cannot be a host is no server either, and does not cost the
+        // others.
+        const host = hostName(name);
+        return isHost(host) ? [joinAddr(host, port)] : [];
+      });
     },
   };
 }
