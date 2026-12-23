@@ -417,6 +417,9 @@ static FREE_LARGE: AtomicUsize = AtomicUsize::new(0);
 /// Bytes of the pool that are not resident: pages of free extents given
 /// back to the kernel under pressure ([`Pages::shed`]).
 static SHED: AtomicUsize = AtomicUsize::new(0);
+/// The most the pool held when it could not serve a chunk and another unit
+/// was made resident, since it was last asked ([`unfit`]); 0 if none was.
+static UNFIT: AtomicUsize = AtomicUsize::new(0);
 /// What the slab's resident memory and the large entries' may come to
 /// together, and by how much they may pass it before free extents' pages
 /// are given back ([`relieve`]). Set by the cache.
@@ -829,6 +832,7 @@ impl Pages {
             self.map_region();
         }
         let at = self.cold.pop_first().expect("a fresh region has units");
+        UNFIT.fetch_max(pool(), Relaxed);
         MAPPED.fetch_add(unit(), Relaxed);
         self.insert(at, unit());
         // One more unit resident: if that is over the limit, the pages of
@@ -1737,6 +1741,13 @@ pub struct Usage {
 #[inline]
 fn pool() -> usize {
     (POOL.load(Relaxed) + FREE_LARGE.load(Relaxed)).saturating_sub(SHED.load(Relaxed))
+}
+
+/// How much of the pool was of no use to the chunk that made the arena grow,
+/// at the most, since the last call: what the pool holds beyond that will
+/// serve chunks before more memory is taken. `None` if it did not grow.
+pub(crate) fn unfit() -> Option<usize> {
+    Some(UNFIT.swap(0, Relaxed)).filter(|&n| n != 0)
 }
 
 pub fn usage() -> Usage {

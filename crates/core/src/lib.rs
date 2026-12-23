@@ -342,6 +342,8 @@ pub struct Cache {
     /// What is kept back from the budget because the process's peaks were
     /// over what it may come to.
     grown: AtomicUsize,
+    /// What the slab's pool held when it last had to grow all the same.
+    unfit: AtomicUsize,
     /// The shards' budgets, summed, as the last `rebalance` left them.
     budget: AtomicUsize,
     /// Added to the clock, so tests can move time forward.
@@ -388,6 +390,7 @@ impl Cache {
             outside: std::sync::OnceLock::new(),
             loaded: 0,
             grown: Default::default(),
+            unfit: AtomicUsize::new(0),
             budget: AtomicUsize::new(capacity.get() - capacity.get() / 16),
             counters: Counters::new(
                 std::thread::available_parallelism().map_or(n, |p| p.get().max(n)),
@@ -1329,10 +1332,11 @@ impl Cache {
     /// or, beyond the slab, whole pages, plus their slots. What is resident
     /// besides is taken off the shards' budgets here:
     ///
-    /// - of the entries' memory, what holds no entry: the slab's pool,
-    ///   chunks free in a size class's list or in a thread's cache, chunks
-    ///   and pages retired but not freed yet, the pages kept warm for the
-    ///   next large entries;
+    /// - of the entries' memory, what holds no entry and cannot take the
+    ///   next one either: chunks free in a size class's list or in a
+    ///   thread's cache, chunks and pages retired but not freed yet, the
+    ///   pages kept warm for the next large entries, and as much of the
+    ///   slab's pool as was left when it last could not serve a chunk;
     /// - what the process's peak since the last call (the kernel's own
     ///   mark, `VmHWM`, reset at each call, so nothing in between is
     ///   missed) is over the capacity, what the program was at the first
@@ -1385,7 +1389,17 @@ impl Cache {
             self.grown.store(kept.min(self.capacity / 2), Relaxed);
         }
         let grown = self.grown.load(Relaxed);
-        let over = ours.saturating_sub(live) + grown;
+        // The pool is there for the next entries, whatever their size, but
+        // for what is in pieces too short for them: as much as it held when
+        // it last had to grow. To count all of it would be to count twice
+        // what the entries just gave up: once as theirs, which they may not
+        // have back, and again as overhead, for which they give up more.
+        if let Some(unfit) = slab::unfit() {
+            self.unfit.store(unfit, Relaxed);
+        }
+        let pool = slab::usage().pool;
+        let useful = pool.saturating_sub(self.unfit.load(Relaxed));
+        let over = ours.saturating_sub(live + useful) + grown;
         // What the entries' memory may come to at any moment: past it (by
         // more than what comes and goes between two calls), the slab gives
         // free pages back at once rather than wait for a unit to empty.
