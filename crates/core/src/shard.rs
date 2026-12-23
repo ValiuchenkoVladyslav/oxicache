@@ -1339,6 +1339,28 @@ impl Fifo {
             .find(|&i| self.get(i).is_some_and(|x| Entry::ptr_eq(x, e)))
     }
 
+    /// The slot holding `e`, an entry in this queue, told without reading
+    /// it: `None` if the queue is so long that `e`'s sequence number names
+    /// several, which only [`find`](Self::find) tells apart.
+    #[inline]
+    fn slot_of(&self, e: &Entry) -> Option<usize> {
+        let i = (e.slot().wrapping_sub(self.popped) & SLOT_MASK) as usize;
+        debug_assert!(self.len > 1 << SLOT_BITS || self.find(e) == Some(i));
+        (self.len <= 1 << SLOT_BITS).then_some(i)
+    }
+
+    /// Put `e` in slot `i`, over the handle there, which the caller drops.
+    /// The slot is only written: it is a miss, anywhere in the queue, and
+    /// the write does not wait for it.
+    #[inline]
+    fn overwrite(&mut self, i: usize, e: Entry) {
+        self.lower(i, e.deadline());
+        e.set_slot(self.popped + i as u64);
+        assert!(i < self.len);
+        let at = self.front + i;
+        self.blocks[at / BLOCK][at % BLOCK].write(Some(e));
+    }
+
     /// Empty slot `i`, leaving a hole.
     #[inline]
     fn take(&mut self, i: usize) -> Option<Entry> {
@@ -1666,6 +1688,28 @@ impl Queues {
         self.unqueue(&e);
         retire_both(Both::new(e, held), guard);
         hole
+    }
+
+    /// Put `new`, whose cost is `cost`, in slot `i` of its queue in place of
+    /// `old`, an entry the index let go of that was charged `was`: what
+    /// [`mark_dead`](Self::mark_dead) and then [`Fifo::fill`] would do, for
+    /// an overwrite that needs no room made.
+    #[inline]
+    fn swap(&mut self, i: usize, old: Entry, was: usize, new: Entry, cost: usize, guard: &Guard) {
+        let queue = old.queue();
+        new.set_queue(queue);
+        if new.deadline() != 0 {
+            self.soonest = self.soonest.min(new.deadline());
+        }
+        self.fifo[queue as usize].overwrite(i, new);
+        let bytes = &mut self.bytes[queue as usize];
+        *bytes = *bytes - was + cost;
+        old.set_queue(DEAD);
+        self.released += Retired::one(&old);
+        // SAFETY: the slot held this second handle to `old`, and has just
+        // been written over without dropping it.
+        let held = unsafe { Entry::from_raw(old.as_ptr()) };
+        retire_both(Both::new(old, held), guard);
     }
 
     /// CAR's replacement: make room by taking one entry out. The tail comes
@@ -2214,6 +2258,16 @@ impl Shard {
                 entry.flags().store(old.flags().load(Relaxed), Relaxed);
                 entry.set_stage(old.stage());
                 entry.touch();
+                // Its chunk is soon a new entry's, whose bytes would wait
+                // for these lines.
+                old.prefetch_chunk(1);
+                let was = old.cost();
+                if q.used() - was + cost <= q.capacity
+                    && let Some(i) = q.fifo[old.queue() as usize].slot_of(&old)
+                {
+                    q.swap(i, old, was, entry, cost, guard);
+                    return;
+                }
                 let (queue, seq) = q.mark_dead(old, guard);
                 to = queue;
                 hole = Some(seq);
