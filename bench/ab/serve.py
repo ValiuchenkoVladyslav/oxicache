@@ -22,6 +22,7 @@ import argparse, atexit, os, random, re, statistics as st, subprocess, time
 WL = {
     "get-64x16": ("2G", "--keys 400000 --conns 64 --pipeline 16"),
     "get-256x1": ("2G", "--keys 400000 --conns 256"),
+    "get-1x1": ("2G", "--keys 400000 --conns 1"),
     "get-16x1": ("2G", "--keys 400000 --conns 16"),
     "get4k-64x4": ("2G", "--keys 200000 --value 4096 --conns 64 --pipeline 4"),
     "get64k-16x1": ("2G", "--keys 10000 --value 65000 --conns 16"),

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 
 use bytes::{Buf, BytesMut};
-use io_uring::{IoUring, cqueue, squeue, types};
+use io_uring::{EnterFlags, IoUring, cqueue, squeue, types};
 
 /// Submission queue entries; a full queue is submitted as it goes, so this
 /// only bounds the batch. The completion queue gets [`CQ_PER_SQ`] times as
@@ -64,16 +64,23 @@ impl Ring {
         }
     }
 
-    /// Submit everything queued and wait for a completion, or until
-    /// `timeout` passes.
-    pub fn submit_and_wait(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+    /// Submit everything queued and wait for `want` completions (none: only
+    /// take what is there), or until `timeout` passes. Deferred completion
+    /// work runs either way.
+    pub fn submit_and_wait(&mut self, want: u32, timeout: Option<Duration>) -> io::Result<()> {
+        let queued = self.ring.submission().len() as u32;
+        let flags = EnterFlags::GETEVENTS.bits();
+        let submitter = self.ring.submitter();
         let res = match timeout {
-            None => self.ring.submitter().submit_and_wait(1),
-            Some(t) => {
+            Some(t) if want > 0 => {
                 let ts = types::Timespec::from(t);
                 let args = types::SubmitArgs::new().timespec(&ts);
-                self.ring.submitter().submit_with_args(1, &args)
+                submitter.submit_with_args(want as usize, &args)
             }
+            // SAFETY: that many entries are queued, and no argument goes
+            // with these flags. Not the crate's `submit_and_wait`: for no
+            // completions it would leave the deferred work undone.
+            _ => unsafe { submitter.enter::<libc::sigset_t>(queued, want, flags, None) },
         };
         match res {
             Err(e) if !retryable(&e) => Err(e),
@@ -83,10 +90,41 @@ impl Ring {
 
     /// Move every completion posted so far into `out`, so the queue is
     /// released before they are handled (which pushes new submissions).
+    /// Those that did not fit the queue too, which the kernel keeps on a
+    /// list until it is entered again: [`sends_done`](Self::sends_done)
+    /// must not miss one.
     pub fn completions(&mut self, out: &mut Vec<cqueue::Entry>) {
-        out.extend(self.ring.completion());
+        loop {
+            out.extend(self.ring.completion());
+            if !self.ring.submission().cq_overflow() {
+                return;
+            }
+            if let Err(e) = self.ring.submit() {
+                assert!(retryable(&e), "io_uring_enter: {e}");
+            }
+        }
+    }
+
+    /// Whether the kernel has taken every entry queued so far. A
+    /// [`quiet`] send among them is then over: out, or a completion of it
+    /// posted that says how much is.
+    pub fn sends_done(&mut self) -> bool {
+        self.ring.submission().is_empty()
     }
 }
+
+/// `sqe`, posting a completion only if it fails.
+pub(crate) fn quiet(sqe: squeue::Entry) -> squeue::Entry {
+    sqe.flags(squeue::Flags::SKIP_SUCCESS)
+}
+
+/// `MSG_*` flags that make a [`quiet`] send end in the `io_uring_enter`
+/// that submits it, and never later (`DONTWAIT`), and fail unless it sends
+/// everything (`WAITALL`): its completion then has the bytes it did send,
+/// `EAGAIN` for none, or its error. No news once the kernel is back from
+/// that call means it is done, and the bytes it read are the caller's
+/// again.
+pub(crate) const QUIET: i32 = libc::MSG_DONTWAIT | libc::MSG_WAITALL;
 
 /// What `io_uring_enter` may fail with that only means "look again": the
 /// wait timed out, a signal came, or completions are waiting to be reaped.
@@ -613,6 +651,48 @@ mod tests {
         b.consume(100, 32 << 10);
         assert!(b.is_empty());
         assert_eq!(b.spare(), 0, "freed once empty");
+    }
+
+    /// What the worker relies on: a quiet send is over once the call that
+    /// submits it returns, and posts a completion then only if some of it
+    /// was not sent.
+    #[test]
+    fn quiet_sends_end_as_they_are_submitted() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+
+        let mut ring = Ring::new().unwrap();
+        let (a, b) = UnixStream::pair().unwrap();
+        b.set_nonblocking(true).unwrap();
+        let data = vec![7u8; 8 << 20];
+        let mut send = |len: usize| {
+            let sqe =
+                io_uring::opcode::Send::new(types::Fd(a.as_raw_fd()), data.as_ptr(), len as u32)
+                    .flags(libc::MSG_NOSIGNAL | QUIET)
+                    .build();
+            let mut cqes = Vec::new();
+            // SAFETY: the send is over before `data` and `a` go, which is
+            // what this tests.
+            unsafe { ring.push(&quiet(sqe)) };
+            assert!(!ring.sends_done());
+            ring.submit_and_wait(0, None).unwrap();
+            ring.completions(&mut cqes);
+            assert!(ring.sends_done());
+            cqes.iter().map(|c| c.result()).collect::<Vec<_>>()
+        };
+        assert_eq!(send(1000), [], "sent whole");
+        let short = send(data.len());
+        assert!(matches!(short[..], [n] if n > 0 && (n as usize) < data.len()));
+        assert_eq!(send(data.len()), [-libc::EAGAIN], "no room");
+
+        let mut got = 0;
+        let mut buf = vec![0; 1 << 20];
+        while let Ok(n) = io::Read::read(&mut &b, &mut buf) {
+            got += n;
+        }
+        assert_eq!(got, 1000 + short[0] as usize);
+        drop(b);
+        assert_eq!(send(1000), [-libc::EPIPE]);
     }
 
     /// Buffers taken in a burst stay resident through one trim and are

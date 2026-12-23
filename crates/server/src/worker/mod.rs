@@ -26,6 +26,9 @@
 //!   is done: pipelined requests cost one send each way.
 //! - Every submission made while handling one batch of completions goes to
 //!   the kernel with the one `io_uring_enter` that waits for the next batch.
+//!   A send that fits the socket's buffer, as nearly all do, is over with
+//!   that call and posts no completion, which would end the wait
+//!   ([`quiet`]); [`Worker::sends_done`] follows it up with the next batch.
 //! - Deadlines are kept per connection and checked against one timer heap
 //!   per worker, which holds at most one entry per connection: a request
 //!   that moves a deadline later costs a store, not a timer.
@@ -64,7 +67,7 @@ use parking_lot::Mutex;
 use tracing::debug;
 
 use crate::tcp::{Acceptor, Permit};
-use crate::uring::{BufRing, Ring};
+use crate::uring::{BufRing, QUIET, Ring, quiet};
 
 mod accept;
 mod session;
@@ -419,6 +422,8 @@ const DIRECT: u64 = 5;
 const LISTEN: u64 = 6;
 /// The cancel of a listener's poll.
 const UNLISTEN: u64 = 7;
+/// A quiet send that did not send everything (see [`quiet`]).
+const SHORT: u64 = 8;
 
 fn user_data(kind: u64, idx: u32, generation: u32) -> u64 {
     kind | u64::from(idx) << 8 | u64::from(generation & 0xff_ffff) << 40
@@ -464,18 +469,21 @@ impl Gather {
         Box::new(unsafe { std::mem::zeroed() })
     }
 
-    /// Point the header at `slices`, as many as fit.
-    fn fill<'a>(&mut self, slices: impl Iterator<Item = &'a [u8]>) {
-        let mut n = 0;
+    /// Point the header at `slices`, as many as fit; returns their length
+    /// together.
+    fn fill<'a>(&mut self, slices: impl Iterator<Item = &'a [u8]>) -> usize {
+        let (mut n, mut len) = (0, 0);
         for (v, s) in self.iov.iter_mut().zip(slices) {
             *v = libc::iovec {
                 iov_base: s.as_ptr().cast_mut().cast(),
                 iov_len: s.len(),
             };
             n += 1;
+            len += s.len();
         }
         self.msg.msg_iov = self.iov.as_mut_ptr();
         self.msg.msg_iovlen = n;
+        len
     }
 }
 
@@ -488,6 +496,13 @@ struct Conn {
     tls: Option<Box<Tls>>,
     io: Io,
     sending: bool,
+    /// The length of the send in flight if it is a [`quiet`] one, else
+    /// zero: it is done once it is submitted, unless a completion says
+    /// otherwise.
+    quiet: usize,
+    /// There is something to do once that send is done, whether the peer
+    /// sends more or not.
+    waits: bool,
     /// The vectored send in flight, if it is one, from the worker's pool.
     gather: Option<Box<Gather>>,
     recv: Recv,
@@ -587,6 +602,11 @@ struct Worker {
     exiting: bool,
     /// Connections that received input in this batch of completions.
     dirty: Vec<(u32, u32)>,
+    /// Connections with a [`quiet`] send in flight, each once.
+    sent: Vec<(u32, u32)>,
+    /// One of them [waits](Conn::waits) for its send: look again as soon
+    /// as it is submitted.
+    hurry: bool,
     /// Ciphertext buffers no send is using (see [`TLS_BUF`]), and their
     /// total capacity.
     tls_pool: Vec<Vec<u8>>,
@@ -624,6 +644,8 @@ impl Worker {
             now: Instant::now(),
             exiting: false,
             dirty: Vec::new(),
+            sent: Vec::new(),
+            hurry: false,
             tls_pool: Vec::new(),
             tls_pooled: 0,
             out_pool: Vec::new(),
@@ -648,12 +670,16 @@ impl Worker {
                 .min()
                 .map(|t| t.saturating_duration_since(self.now));
             self.bufs.refill();
-            if let Err(e) = self.ring.submit_and_wait(wait) {
+            let want = u32::from(!std::mem::take(&mut self.hurry));
+            if let Err(e) = self.ring.submit_and_wait(want, wait) {
                 panic!("io_uring_enter: {e}");
             }
-            self.now = Instant::now();
+            let sent_at = std::mem::replace(&mut self.now, Instant::now());
             self.ring.completions(&mut cqes);
             let guard = epoch::pin();
+            // First: `warm`, and the receives, find their connections with
+            // nothing in flight.
+            self.sends_done(&cqes, sent_at, &guard);
             if cqes.len() > 1 {
                 self.warm(&cqes, &guard);
             }
@@ -749,6 +775,7 @@ impl Worker {
             RECV => self.on_recv(&mut conn, &c, guard),
             DIRECT => self.on_direct(&mut conn, c.result(), guard),
             SEND => self.on_send(&mut conn, c.result(), guard),
+            SHORT => self.on_short(&mut conn, c.result(), guard),
             WATCH => self.on_watch(&mut conn, c.result()),
             _ => {
                 debug_assert_eq!(kind, CANCEL);
@@ -856,6 +883,8 @@ impl Worker {
             tls,
             io: Io::new(new.session),
             sending: false,
+            quiet: 0,
+            waits: false,
             gather: None,
             recv: Recv::Off,
             sticky: 0,
@@ -1066,6 +1095,99 @@ impl Worker {
         }
     }
 
+    /// The [`quiet`] sends made with the last submission are done, except
+    /// those that `cqes` has a completion of, which follow as that is
+    /// handled. They were made at `sent_at`, or just after.
+    fn sends_done(&mut self, cqes: &[cqueue::Entry], sent_at: Instant, guard: &Guard) {
+        if self.sent.is_empty() {
+            return;
+        }
+        if !self.ring.sends_done() {
+            self.hurry = true;
+            return;
+        }
+        for cqe in cqes.iter().filter(|c| c.user_data() & 0xff == SHORT) {
+            let idx = (cqe.user_data() >> 8) as u32;
+            if let Some(c) = &mut self.conns.slots[idx as usize].1 {
+                c.quiet = 0;
+            }
+        }
+        // What this sends in turn is queued behind them, for next time.
+        let n = self.sent.len();
+        for i in 0..n {
+            let (idx, generation) = self.sent[i];
+            if let Some(c) = self.conns.get_mut(idx, generation)
+                && c.quiet > 0
+            {
+                let mut c = self.conns.take(idx);
+                self.on_sent(&mut c, sent_at, guard);
+                self.settle(c);
+            }
+        }
+        self.sent.drain(..n);
+    }
+
+    /// The [`quiet`] send in flight sent everything.
+    fn on_sent(&mut self, c: &mut Conn, sent_at: Instant, guard: &Guard) {
+        let n = std::mem::take(&mut c.quiet);
+        if c.waits || c.state != State::Open {
+            return self.on_send(c, n as i32, guard);
+        }
+        // What `drive` would come to: nothing is left to send, nothing was
+        // held back meanwhile, and the receive is armed.
+        c.sending = false;
+        self.done(c);
+        match &mut c.tls {
+            Some(tls) => {
+                let buf = tls.reclaim();
+                self.give_back(buf);
+            }
+            None => c.io.out.advance(n),
+        }
+        c.io.hold = false;
+        self.reclaim_out(c);
+        // From when it was sent, not from now, which may be when the wait
+        // for the next request timed out.
+        c.deadline = c.io.session.read_deadline(sent_at);
+        self.arm_timer(c);
+    }
+
+    /// The [`quiet`] send in flight sent only `res` bytes, or failed.
+    fn on_short(&mut self, c: &mut Conn, res: i32, guard: &Guard) {
+        if c.quiet > 0 {
+            // `sends_done` did not look at this batch, and must not take
+            // what follows for this send.
+            c.quiet = 0;
+            self.sent.retain(|&(idx, _)| idx != c.idx);
+        }
+        if c.state != State::Dead {
+            // The rest goes out with a send that waits for room.
+            self.flush_by(c);
+            self.arm_timer(c);
+        }
+        self.on_send(c, if res == -libc::EAGAIN { 0 } else { res }, guard);
+    }
+
+    /// Bound the write of what is queued.
+    fn flush_by(&self, c: &mut Conn) {
+        let closing = c.io.closing.is_some();
+        c.deadline = c.io.session.flush_deadline(self.now, closing);
+    }
+
+    /// Whether there is anything to do for `c` once its send is done other
+    /// than to serve what the peer sends next.
+    fn waits(c: &Conn) -> bool {
+        // A part is encrypted, or as many pieces as a vectored send takes
+        // are gathered: more is to be sent.
+        let more = c.io.out.len() > if c.tls.is_some() { 0 } else { c.quiet };
+        more || !c.io.idle()
+            || c.io.closing.is_some()
+            || c.eof
+            || c.state != State::Open
+            || c.recv != Recv::On
+            || c.io.session.idle_close()
+    }
+
     fn on_send(&mut self, c: &mut Conn, res: i32, guard: &Guard) {
         c.sending = false;
         self.done(c);
@@ -1159,6 +1281,10 @@ impl Worker {
             (false, Recv::On | Recv::Direct) => self.cancel_recv(c),
             _ => {}
         }
+        if c.quiet > 0 {
+            c.waits = Self::waits(c);
+            self.hurry |= c.waits;
+        }
         self.arm_timer(c);
     }
 
@@ -1170,9 +1296,7 @@ impl Worker {
             c.io.serve_kept(guard);
         }
         if self.send(c) {
-            let closing = c.io.closing.is_some();
-            c.deadline = c.io.session.flush_deadline(self.now, closing);
-            return;
+            return self.flush_by(c);
         }
         if let Some(linger) = c.io.closing {
             return self.end(c, linger);
@@ -1192,6 +1316,10 @@ impl Worker {
     fn send(&mut self, c: &mut Conn) -> bool {
         debug_assert!(!c.sending);
         let fd = types::Fd(c.fd.as_raw_fd());
+        // The rest of an answer that did not go out at once waits for room.
+        let first = !c.io.hold;
+        let flags = libc::MSG_NOSIGNAL | if first { QUIET } else { 0 };
+        let len;
         let sqe = if let Some(tls) = &mut c.tls {
             if tls.rest().is_empty() {
                 if tls.wants_buffer()
@@ -1208,8 +1336,9 @@ impl Worker {
                 }
             }
             let rest = tls.rest();
-            opcode::Send::new(fd, rest.as_ptr(), rest.len() as u32)
-                .flags(libc::MSG_NOSIGNAL)
+            len = rest.len();
+            opcode::Send::new(fd, rest.as_ptr(), len as u32)
+                .flags(flags)
                 .build()
         } else {
             if c.io.out.is_empty() {
@@ -1217,16 +1346,19 @@ impl Worker {
             }
             let mut slices = c.io.out.slices();
             match (slices.next(), slices.next()) {
-                (Some(one), None) => opcode::Send::new(fd, one.as_ptr(), one.len() as u32)
-                    .flags(libc::MSG_NOSIGNAL)
-                    .build(),
+                (Some(one), None) => {
+                    len = one.len();
+                    opcode::Send::new(fd, one.as_ptr(), len as u32)
+                        .flags(flags)
+                        .build()
+                }
                 _ => {
                     let g = c
                         .gather
                         .get_or_insert_with(|| self.gather_pool.pop().unwrap_or_else(Gather::new));
-                    g.fill(c.io.out.slices());
+                    len = g.fill(c.io.out.slices());
                     opcode::SendMsg::new(fd, &raw const g.msg)
-                        .flags(libc::MSG_NOSIGNAL as u32)
+                        .flags(flags as u32)
                         .build()
                 }
             }
@@ -1235,7 +1367,16 @@ impl Worker {
         // through `gather`, all owned by the boxed connection, which is
         // neither freed nor written to (`sending` holds back everything that
         // would) until the send's completion is reaped.
-        unsafe { self.push(c, &sqe.user_data(user_data(SEND, c.idx, c.generation))) };
+        unsafe {
+            if first {
+                let sqe = quiet(sqe).user_data(user_data(SHORT, c.idx, c.generation));
+                self.push(c, &sqe);
+                self.sent.push((c.idx, c.generation));
+                c.quiet = len;
+            } else {
+                self.push(c, &sqe.user_data(user_data(SEND, c.idx, c.generation)));
+            }
+        }
         c.sending = true;
         // Input that arrives meanwhile is kept, and served once this is out.
         c.io.hold = true;
@@ -1380,6 +1521,11 @@ impl Worker {
             }
             None if self.bufs.busy() => self.trim_at = Some(self.now + TRIM_EVERY),
             _ => {}
+        }
+        // What the last sends read is given back when the worker wakes:
+        // have it do so, even if nothing more comes.
+        if !self.sent.is_empty() {
+            self.trim_at.get_or_insert(self.now + TRIM_EVERY);
         }
     }
 
