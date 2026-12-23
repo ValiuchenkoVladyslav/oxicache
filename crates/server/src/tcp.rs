@@ -12,8 +12,8 @@ use std::io::ErrorKind;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::num::NonZeroUsize;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::FileTypeExt;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -389,7 +389,7 @@ impl Shared {
 pub struct Server {
     listener: Listener,
     /// The file of a Unix socket, removed when the listener stops.
-    path: Option<PathBuf>,
+    file: Option<SocketFile>,
     shared: Arc<Shared>,
     name: &'static str,
     session: fn(Slot, Instant) -> Box<dyn Session>,
@@ -411,13 +411,13 @@ impl Server {
     pub fn bind_unix(path: &Path, cache: Arc<Cache>, opts: Options) -> Result<Self> {
         opts.workers.check()?;
         let shared = Shared::new(cache, opts.tls(None))?;
-        let listener = unix_listener(path).map_err(|source| Error::BindUnix {
+        let (listener, file) = unix_listener(path).map_err(|source| Error::BindUnix {
             path: path.into(),
             source,
         })?;
         Ok(Self {
             listener: Listener::Unix(listener),
-            path: Some(path.into()),
+            file: Some(file),
             shared,
             name: "unix",
             session: FramedConn::start,
@@ -444,7 +444,7 @@ impl Server {
         let listener = listener(addr).map_err(|source| Error::Bind { addr, source })?;
         Ok(Self {
             listener: Listener::Tcp(listener),
-            path: None,
+            file: None,
             shared,
             name,
             session,
@@ -478,8 +478,8 @@ impl Server {
     /// turn. Serves until the handle is shut down ([`Running::shutdown`])
     /// or dropped.
     pub fn start(self) -> Running {
-        let addr = match &self.path {
-            Some(path) => path.display().to_string(),
+        let addr = match &self.file {
+            Some(file) => file.path.display().to_string(),
             None => self.local_addr().to_string(),
         };
         info!(%addr, tls = self.is_tls(), "listening ({})", self.name);
@@ -540,8 +540,8 @@ impl Running {
         shared.workers.unlisten(shared.id);
         // Before the socket stops answering: from then on another server may
         // take its place, and the file would be that one's.
-        if let Some(path) = &self.front.path {
-            let _ = std::fs::remove_file(path);
+        if let Some(file) = &self.front.file {
+            file.remove();
         }
         // Refuse new connections from here on; those in the backlog are
         // reset when the listener closes.
@@ -597,8 +597,33 @@ impl Listener {
     }
 }
 
+/// The file a Unix socket was bound at, told from one put in its place since
+/// by its inode, which the socket keeps from being used again.
+struct SocketFile {
+    path: PathBuf,
+    /// Device and inode.
+    id: (u64, u64),
+}
+
+impl SocketFile {
+    fn at(path: &Path) -> std::io::Result<Self> {
+        let m = std::fs::symlink_metadata(path)?;
+        Ok(Self {
+            path: path.into(),
+            id: (m.dev(), m.ino()),
+        })
+    }
+
+    /// Remove it, unless it is another server's by now.
+    fn remove(&self) {
+        if Self::at(&self.path).is_ok_and(|f| f.id == self.id) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// A Unix socket listening at `path`, in place of one nobody serves any more.
-fn unix_listener(path: &Path) -> std::io::Result<UnixListener> {
+fn unix_listener(path: &Path) -> std::io::Result<(UnixListener, SocketFile)> {
     let listener = match UnixListener::bind(path) {
         Err(e) if e.kind() == ErrorKind::AddrInUse && is_stale(path) => {
             std::fs::remove_file(path)?;
@@ -606,17 +631,25 @@ fn unix_listener(path: &Path) -> std::io::Result<UnixListener> {
         }
         l => l?,
     };
+    let file = SocketFile::at(path)?;
     // As for TCP. There is no `TCP_DEFER_ACCEPT` here: a silent peer holds a
     // slot until its AUTH deadline.
     listener.set_nonblocking(true)?;
-    Ok(listener)
+    Ok((listener, file))
 }
 
 /// Whether `path` is a socket that refuses connections. Any other error may
-/// be a server that is busy, or that this one may not connect to.
+/// be a server that is busy, or that this one may not connect to. Does not wait
+/// for one whose backlog is full, which could take for ever.
 fn is_stale(path: &Path) -> bool {
-    let socket = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket());
-    socket && UnixStream::connect(path).is_err_and(|e| e.kind() == ErrorKind::ConnectionRefused)
+    use socket2::{Domain, SockAddr, Socket, Type};
+    let connect = || {
+        let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+        socket.set_nonblocking(true)?;
+        socket.connect(&SockAddr::unix(path)?)
+    };
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket())
+        && connect().is_err_and(|e| e.kind() == ErrorKind::ConnectionRefused)
 }
 
 /// A listening socket with `SO_REUSEADDR`, shared by both front ends.
@@ -2503,6 +2536,7 @@ mod tests {
         assert!(cache.get(b"big").is_none());
     }
 
+    use std::os::unix::net::UnixStream;
     use std::thread::JoinHandle;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
@@ -2610,6 +2644,41 @@ mod tests {
         std::fs::write(&path, b"my data").unwrap();
         assert!(at(&path).err().is_some_and(in_use));
         assert_eq!(std::fs::read(&path).unwrap(), b"my data");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A server leaves a socket that has taken the place of its own.
+    #[test]
+    fn a_unix_socket_that_was_replaced_stays() {
+        let path = std::env::temp_dir().join(format!("oxicache-other-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let old = at(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let new = at(&path).unwrap();
+        old.shutdown();
+        UnixStream::connect(&path).expect("the new server's socket");
+        new.shutdown();
+        assert!(!path.exists());
+    }
+
+    /// A start does not wait for a server too busy to accept.
+    #[test]
+    fn a_unix_socket_with_a_full_backlog_is_in_use() {
+        use socket2::{Domain, SockAddr, Socket, Type};
+        let path = std::env::temp_dir().join(format!("oxicache-busy-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let addr = SockAddr::unix(&path).unwrap();
+        let socket = || Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+        let busy = socket();
+        busy.bind(&addr).unwrap();
+        busy.listen(0).unwrap();
+        let waiting = socket();
+        waiting.connect(&addr).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let at = path.clone();
+        std::thread::spawn(move || tx.send(unix_listener(&at).err().map(|e| e.kind())));
+        let refused = rx.recv_timeout(Duration::from_secs(5));
+        assert_eq!(refused, Ok(Some(ErrorKind::AddrInUse)));
         std::fs::remove_file(&path).unwrap();
     }
 

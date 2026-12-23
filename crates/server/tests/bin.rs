@@ -275,6 +275,29 @@ fn a_snapshot_keeps_the_cache_across_a_restart() {
     }
 }
 
+/// With nobody left to read its output, as after a Ctrl-C of
+/// `oxicache-server 2>&1 | tee log`, the server still saves its cache.
+#[test]
+fn a_log_nobody_reads_does_not_cost_the_snapshot() {
+    let dir = scratch(env!("CARGO_TARGET_TMPDIR"), "broken-pipe");
+    let file = dir.join("snapshot");
+    let mut child = cmd(
+        &["--token", "t", "--tcp-addr", "127.0.0.1:0"],
+        &[("OXICACHE_SNAPSHOT", file.to_str().unwrap())],
+    )
+    .spawn()
+    .unwrap();
+    let mut log = BufReader::new(child.stdout.take().unwrap()).lines();
+    assert!(log.any(|l| l.unwrap().contains("listening (tcp)")));
+    drop(log);
+    drop(child.stderr.take());
+    let id = child.id().to_string();
+    assert!(Command::new("kill").arg(id).status().unwrap().success());
+    let status = child.wait().unwrap();
+    assert!(status.success() && file.exists(), "{status}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// `--unix-socket` is one more way to the same cache, open before the
 /// server says it listens, and gone with it.
 #[test]
