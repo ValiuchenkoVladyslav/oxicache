@@ -65,7 +65,9 @@ struct Opts {
     fill: bool,
 }
 
-/// Draws made ahead, so that a draw costs the same whatever the curve.
+/// Zipf draws are made ahead: finding one's rank is slow. A run may go round
+/// them more than once, which a cache that does not hold every key would see
+/// as popularity, so uniform keys are drawn as they are asked for.
 const DRAWS: usize = 1 << 22;
 const KEY_LEN: usize = 14;
 
@@ -81,15 +83,15 @@ impl Rng {
         self.0 ^= self.0 << 17;
         self.0
     }
+
+    /// One of `n`, each as likely.
+    fn below(&mut self, n: usize) -> u32 {
+        (((self.next() >> 32) * n as u64) >> 32) as u32
+    }
 }
 
 fn draws(o: &Opts) -> Vec<u32> {
     let mut r = Rng(0x9E37_79B9_7F4A_7C15);
-    if o.zipf == 0.0 {
-        return (0..DRAWS)
-            .map(|_| (((r.next() >> 32) * o.keys as u64) >> 32) as u32)
-            .collect();
-    }
     let mut cdf = Vec::with_capacity(o.keys);
     let mut sum = 0.0;
     for i in 1..=o.keys {
@@ -205,10 +207,16 @@ impl Conn {
     /// Queue one request.
     fn ask(&mut self, sh: &Shared, rng: &mut Rng, when: Instant) {
         let o = sh.o;
-        let write = o.writes > 0 && (((rng.next() >> 32) * 100) >> 32) < u64::from(o.writes);
+        let write = o.writes > 0 && rng.below(100) < o.writes;
         let at = self.at;
         self.at += if write { 1 } else { o.batch };
-        let draw = |i: usize| sh.key(sh.draws[(at + i) % DRAWS]);
+        let mut draw = |i: usize| {
+            sh.key(if o.zipf == 0.0 {
+                rng.below(o.keys)
+            } else {
+                sh.draws[(at + i) % DRAWS]
+            })
+        };
         if write {
             o.proto.set(&mut self.out, draw(0), &sh.value);
         } else {
@@ -431,7 +439,11 @@ fn main() {
         keys: (0..o.keys)
             .flat_map(|i| format!("bench:{i:08}").into_bytes())
             .collect(),
-        draws: if o.fill { Vec::new() } else { draws(o) },
+        draws: if o.fill || o.zipf == 0.0 {
+            Vec::new()
+        } else {
+            draws(o)
+        },
         value: vec![b'x'; o.value],
         phase: AtomicU8::new(WARM),
     };
