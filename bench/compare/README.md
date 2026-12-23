@@ -26,7 +26,8 @@ bench/compare/summary.py hitrate hit.txt
 
 Measured 2026-12-23 on a 4-vCPU virtual machine (Xeon at 2.1 GHz, 16 GB, Linux 6.18), 4 threads
 for each server. It is a small shared machine: compare the columns with each other, not with
-other pages. memcached 1.6.47, Valkey 9.2.2, Pogocache 1.3.2, Pelikan `cb2b7c0`.
+other pages. memcached 1.6.47, Valkey 9.2.2, Pogocache 1.3.2, Pelikan `cb2b7c0`,
+oxicache at 7af5488: before round 56 of `docs/performance.md`, and before zones.
 
 ### Load
 
@@ -76,7 +77,8 @@ Peak resident memory, MiB: 400k values of 256 B, of 1 KiB, and `evicting` with a
 | evicting | **261** | 266 | 357 | 608 | 676 |
 
 - oxicache answers the most and spends the least CPU in every shape at full load. Pogocache is next,
-  at 1.1 to 2.6 times its CPU per request.
+  at 1.1 to 2.6 times its CPU per request. With one request at a time the two are close, and their
+  rounds overlap: in a single round after 7af5488 Pogocache was ahead in `set10-single`.
 - At a rate all of them can carry there is little between four of the five: Pogocache's median CPU
   was the lowest. Single requests at full load are oxicache's weak spot: the lowest median latency,
   and the highest 99th percentile (6.2 ms against 4.6 to 5.6 ms for `get-single`).

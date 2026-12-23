@@ -22,7 +22,7 @@ start() {
   case $server in
   oxicache)
     proto=oxi
-    ${OXI_BIN:-target/release/oxicache-server} --token t --tcp-addr "127.0.0.1:$port" \
+    ${OXI_BIN:-target/release/oxicache-server} --token t --zone a --tcp-addr "127.0.0.1:$port" \
       --capacity "${mb}M" >"$log" 2>&1 & ;;
   memcached)
     "$D/memcached/memcached" -u root -l 127.0.0.1 -p "$port" -m "$mb" -t "$THREADS" \

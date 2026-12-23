@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 use bytes::{Buf, BytesMut};
 use clap::Parser;
 use hdrhistogram::Histogram;
+use oxicache_wire::Status;
 use proto::{Proto, Stop};
 
 #[derive(Parser, Clone)]
@@ -190,7 +191,10 @@ impl Conn {
             s.write_all(&out).unwrap();
             let mut b = [0; oxicache_wire::HEADER_LEN];
             s.read_exact(&mut b).unwrap();
-            assert_eq!(b, [0; 5], "the server refused the token");
+            let (status, len) = oxicache_wire::decode_header(&b);
+            assert_eq!(status, Status::Ok as u8, "the server refused the token");
+            // Who the server is.
+            s.read_exact(&mut vec![0; len]).unwrap();
         }
         out.clear();
         s.set_nonblocking(true).unwrap();
