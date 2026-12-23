@@ -51,6 +51,16 @@
 //! - `varied`: 90 % GETs and 10 % SETs of 400k keys of 9 to 72 bytes with
 //!   values of 1 to 1000, warmed as in `bigwarm`: branches on lengths miss.
 //!
+//! And threads that share a cache of 4 shards and 256 MiB, 2M keys resident
+//! or 4M in turn, [`THREADS`] of them (`$THREADS`), each doing its share of
+//! the operations; the time is that of one operation of one thread. They need
+//! as many CPUs: `CPU=0-2 iso machine bench/ab/pairs.py -m 30 ...`.
+//!
+//! - `mtevict`: SETs, most of which evict.
+//! - `mtruns`: the same, 16 at a time through `Cache::set_many`.
+//! - `mthot`: overwrites of 20k keys in one shard: all wait for one mutex.
+//! - `mtgets`: single GETs, but the last thread SETs.
+//!
 //! `enginebench <scenario> serve` warms up, then runs a slice of the
 //! scenario for every line on stdin (the number of operations) and answers
 //! with its ns/op: `bench/ab/pairs.py` alternates two builds that way.
@@ -434,9 +444,69 @@ fn run_received(c: &Cache, rng: &mut Rng, ops: u64, out: &mut Vec<u8>, val: &[u8
 
 type Slice = Box<dyn FnMut(&Cache, u64)>;
 
+/// Threads of the `mt*` scenarios.
+const THREADS: u64 = 3;
+
+fn mt_ops(c: &Cache, name: &str, last: bool, rng: &mut Rng, ops: u64, val: &[u8]) {
+    match name {
+        "mtgets" if !last => run_biggets(c, rng, ops),
+        // Done before the GETs are, whose time this is.
+        "mtgets" => run_bigsets(c, rng, ops / 5, BIG / 2, val),
+        "mthot" => run_bigsets(c, rng, ops, 20_000, val),
+        "mtevict" => run_bigsets(c, rng, ops, 2 * BIG, val),
+        _ => {
+            for _ in 0..ops / BATCH as u64 {
+                let ks: [[u8; 16]; BATCH] = std::array::from_fn(|_| key(rng.next() % (2 * BIG)));
+                let _ = black_box(c.set_many(ks.iter().map(|k| (&k[..], val, 0u64))));
+            }
+        }
+    }
+}
+
+/// A `mt*` scenario: its threads wait for a number of operations each, do
+/// them at the same time, and say when they are done.
+fn threads(name: &'static str) -> (Cache, u64, Slice) {
+    use std::sync::mpsc::channel;
+    let shards = if name == "mthot" { 1 } else { 4 };
+    let c: &'static Cache = Box::leak(Box::new(Cache::for_tests(256 << 20, shards)));
+    let val = vec![7u8; 100];
+    let mut rng = Rng(0x9e3779b97f4a7c15);
+    match name {
+        "mthot" => run_bigsets(c, &mut rng, 200_000, 20_000, &val),
+        "mtgets" => (0..BIG / 2).for_each(|i| c.set_ex(&key(i), &val, 0u64).unwrap()),
+        _ => run_bigsets(c, &mut rng, 3_000_000, 2 * BIG, &val),
+    }
+    let n = std::env::var("THREADS").map_or(THREADS, |t| t.parse().expect("a number"));
+    let (done_tx, done) = channel();
+    let go: Vec<_> = (0..n)
+        .map(|i| {
+            let (tx, rx) = channel::<u64>();
+            let (done, val) = (done_tx.clone(), val.clone());
+            let mut rng = Rng(rng.next() | 1);
+            std::thread::spawn(move || {
+                for ops in rx {
+                    mt_ops(c, name, i + 1 == n, &mut rng, ops, &val);
+                    done.send(()).unwrap();
+                }
+            });
+            tx
+        })
+        .collect();
+    let run = move |_: &Cache, ops: u64| {
+        go.iter().for_each(|tx| tx.send(ops).unwrap());
+        go.iter().for_each(|_| done.recv().unwrap());
+    };
+    (Cache::for_tests(1 << 20, 1), 1_000_000, Box::new(run))
+}
+
 /// A scenario warmed up: its cache, the operations it measures by default,
 /// and what runs some of them.
 fn scenario(name: &str) -> (Cache, u64, Slice) {
+    for mt in ["mtevict", "mtruns", "mthot", "mtgets"] {
+        if name == mt {
+            return threads(mt);
+        }
+    }
     let val = vec![7u8; 100];
     let mut rng = Rng(0x9e3779b97f4a7c15);
     let mut out = Vec::with_capacity(1 << 16);
