@@ -78,6 +78,7 @@ mod table;
 
 use std::cell::Cell;
 use std::hash::{BuildHasher, Hasher};
+use std::mem::MaybeUninit;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -444,26 +445,35 @@ impl Cache {
     /// keys are taken.
     #[inline]
     pub fn prefetch(&self, keys: &[&[u8]], reads: u32, rewrites: u32, guard: &epoch::Guard) {
-        let n = keys.len().min(PREFETCH_MAX);
-        let mut located = [(&self.shards[0], 0u64); PREFETCH_MAX];
-        for (slot, k) in located.iter_mut().zip(&keys[..n]) {
+        // Neither array is cleared first: most calls use half of one or less.
+        let mut located = [const { MaybeUninit::uninit() }; PREFETCH_MAX];
+        let mut n = 0;
+        for (slot, k) in located.iter_mut().zip(keys) {
             let (shard, hash) = self.locate(k);
             shard.prefetch(hash, guard);
-            *slot = (shard, hash);
+            slot.write((shard, hash));
+            n += 1;
         }
+        // SAFETY: the loop wrote the first `n`.
+        let located: &[(&Shard, u64)] = unsafe { located[..n].assume_init_ref() };
         if rewrites != 0 {
-            return self.prefetch_rewrites(&located[..n], reads, rewrites, guard);
+            return self.prefetch_rewrites(located, reads, rewrites, guard);
         }
-        let mut read = [const { None }; PREFETCH_MAX];
-        for (i, (shard, hash)) in located[..n].iter().enumerate() {
-            let e = shard.prefetch_entries(*hash, guard);
-            if reads >> i & 1 == 1 {
-                read[i] = e;
+        let mut read = [const { MaybeUninit::uninit() }; PREFETCH_MAX];
+        let mut r = 0;
+        for (i, (shard, hash)) in located.iter().enumerate() {
+            if let Some(e) = shard.prefetch_entries(*hash, guard) {
+                // Written either way and counted if it is to be read: not a
+                // branch on what the client sent.
+                read[r].write(e);
+                r += (reads >> i & 1) as usize;
             }
         }
         // The headers are on their way together, and say how much further
         // each entry goes.
-        for e in read[..n].iter().flatten() {
+        for e in &read[..r] {
+            // SAFETY: `r` counts the entries written in place, in order.
+            let e: &EntryRef<'_> = unsafe { e.assume_init_ref() };
             e.prefetch_rest();
         }
     }

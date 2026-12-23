@@ -116,6 +116,30 @@ impl Bucket {
         }
     }
 
+    /// [`matches`](Self::matches) of two buckets in one mask with a bit per
+    /// slot: bit `i` for slot `i` of `a`, bit `SLOTS + i` for that of `b`.
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[inline(always)]
+    fn matches_either(a: &Self, b: &Self, tag: u16) -> u32 {
+        use std::arch::x86_64::*;
+        // SAFETY: SSE2 is part of the x86_64 baseline.
+        unsafe {
+            let tag = _mm_set1_epi16(tag as i16);
+            let (a, b) = (
+                _mm_cmpeq_epi16(a.tags(), tag),
+                _mm_cmpeq_epi16(b.tags(), tag),
+            );
+            _mm_movemask_epi8(_mm_packs_epi16(a, b)) as u32
+        }
+    }
+
+    #[cfg(any(not(target_arch = "x86_64"), miri))]
+    #[inline(always)]
+    fn matches_either(a: &Self, b: &Self, tag: u16) -> u32 {
+        let has = |b: &Self, i| (tag_of_word(b.slot(i).load(Relaxed)) == tag) as u32;
+        (0..SLOTS).fold(0, |m, i| m | has(a, i) << i | has(b, i) << (SLOTS + i))
+    }
+
     /// The tags of the eight slots, that of slot `i` in lane `i`.
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     #[inline(always)]
@@ -299,26 +323,29 @@ impl Table {
     /// lines need not wait for the header's `len`, and a batch's misses are
     /// all in flight at once. Returns the first match's word: most likely
     /// the entry of the key with this hash, which has not been compared.
-    #[inline]
+    ///
+    /// The two buckets are compared as one: which of them holds the key is
+    /// not to be guessed, and a mispredicted branch here would delay the
+    /// prefetches of the keys after it.
+    #[inline(always)]
     fn prefetch_entries(&self, hash: u64) -> Option<u64> {
         let tag = tag_of(hash);
+        let [b1, b2] = self.pair(hash);
+        let mut m = Bucket::matches_either(self.bucket(b1), self.bucket(b2), tag);
         let mut first = None;
-        for b in self.pair(hash) {
-            let bucket = self.bucket(b);
-            let mut m = bucket.matches(tag);
-            while m != 0 {
-                let i = m.trailing_zeros() as usize / 2;
-                m &= m - 1;
-                let w = bucket.slot(i).load(Acquire);
-                if w & MATCH != tag_bits(tag) {
-                    continue;
-                }
-                first = first.or(Some(w));
-                let p = (w & PTR_MASK) as *const u8;
-                for i in 0..WARM_LINES {
-                    // Hints past a short entry's end are harmless.
-                    prefetch_addr(p.wrapping_add(i * 64));
-                }
+        while m != 0 {
+            let i = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let b = std::hint::select_unpredictable(i < SLOTS, b1, b2);
+            let w = self.bucket(b).slot(i % SLOTS).load(Acquire);
+            if w & MATCH != tag_bits(tag) {
+                continue;
+            }
+            first = first.or(Some(w));
+            let p = (w & PTR_MASK) as *const u8;
+            for i in 0..WARM_LINES {
+                // Hints past a short entry's end are harmless.
+                prefetch_addr(p.wrapping_add(i * 64));
             }
         }
         first
@@ -1308,6 +1335,7 @@ mod tests {
             ghost_word(want_tag, 0, 0),
         ];
         let mut seed = 1;
+        let mut last = Bucket([const { AtomicU64::new(0) }; SLOTS]);
         for _ in 0..10_000 {
             let b = Bucket(std::array::from_fn(|_| {
                 seed = next_seed(seed);
@@ -1323,6 +1351,13 @@ mod tests {
             }
             // `claim` reads the empty slots as those with the tag 0.
             assert_eq!(b.matches(0), slots(&|w| w == 0));
+            // A mask of two buckets has a bit a slot, the first's lower.
+            let dense = |m: u32| (0..SLOTS).fold(0, |d, i| d | (m >> (2 * i) & 1) << i);
+            assert_eq!(
+                Bucket::matches_either(&b, &last, want_tag),
+                dense(b.matches(want_tag)) | dense(last.matches(want_tag)) << SLOTS
+            );
+            last = b;
         }
     }
 
