@@ -664,6 +664,9 @@ describe("who the servers are", () => {
       { name: "n3", zone: "b", addr: "b:1" },
     ];
     const c = await w.cluster({ servers, zone: "a" });
+    // Nobody was asked. The first request that is for it finds out.
+    expect(c.live()).toEqual(["n1", "n2", "n3"]);
+    await c.set(keyOn(c, "n1"), 1);
     expect(c.live()).toEqual(["n2", "n3"]);
     other.who = { name: "n1", zone: "a", instance: "1" };
     await c.ping();
@@ -685,6 +688,67 @@ describe("who the servers are", () => {
     await expect(stays.ping()).rejects.toBeInstanceOf(MovedError);
     await expect(stays.batch([op.get(key)])).rejects.toBeInstanceOf(MovedError);
     stays.close();
+  });
+
+  test("those given are not asked before there is a request", async () => {
+    const w = new World();
+    const fakes = [w.add("a:1", "a1"), w.add("a:2", "a2"), w.add("b:1", "b1")];
+    const servers = fakes.map((f, i) => ({
+      name: f.who.name,
+      zone: "a",
+      addr: must([...w.fakes.keys()][i]),
+    }));
+    const asked: string[] = [];
+    for (const f of fakes) {
+      const real = f.request.bind(f);
+      f.request = (frame, to) => {
+        asked.push(f.who.name);
+        return real(frame, to);
+      };
+      f.ping = () => {
+        asked.push(f.who.name);
+        // Nor does one that says nothing hold up the others.
+        return new Promise(() => undefined);
+      };
+    }
+    const c = await w.cluster({ servers });
+    expect(asked).toEqual([]);
+    await c.set(keyOn(c, "a2"), 1);
+    expect(asked).toEqual(["a2"]);
+    c.close();
+    // Where there is a connection to make, they are.
+    for (const f of fakes) {
+      Object.assign(f, { ordered: true, isOpen: true });
+      f.ping = async () => {
+        asked.push(f.who.name);
+      };
+    }
+    asked.length = 0;
+    (await w.cluster({ servers })).close();
+    expect(asked).toEqual(["a1", "a2", "b1"]);
+  });
+
+  test("the fastest zone is found by requests if nobody was asked", async () => {
+    const w = new World();
+    const slow = w.add("a:1", "a1");
+    w.add("b:1", "b1", "b");
+    const real = slow.request.bind(slow);
+    slow.request = async (frame, to) => {
+      await Bun.sleep(50);
+      return real(frame, to);
+    };
+    const c = await w.cluster({
+      servers: [
+        { name: "a1", zone: "a", addr: "a:1" },
+        { name: "b1", zone: "b", addr: "b:1" },
+      ],
+      zone: "",
+    });
+    expect(c.nodeFor("k")).toBe("a1");
+    await c.set("k", 1);
+    await c.flush();
+    expect(c.nodeFor("k")).toBe("b1");
+    c.close();
   });
 
   test("a transport that never says who it reached is refused", async () => {

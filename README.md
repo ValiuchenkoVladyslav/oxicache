@@ -371,8 +371,10 @@ const cache = await cluster({
 
 ### Edge runtimes
 
-Over HTTP the list has the names and zones too, and each response is checked against it. `cluster()`
-pings every server first, and waits up to 2 s for one that is silent.
+Over HTTP the list has the names and zones too, since a client that lives for one request cannot ask
+every server first. `cluster()` makes no request then. Each response is checked against the list, and a
+wrong token fails the first call. A server that is silent holds up only the calls that go to it, for 5 s
+each before another zone is read: `http({ …, silenceMs: 500 })` makes that shorter.
 
 ```ts
 import { http } from "@oxicache/client/transport/http";
