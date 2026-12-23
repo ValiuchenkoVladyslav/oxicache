@@ -44,7 +44,7 @@ use std::num::NonZeroU64;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering::*, fence};
 
-use crate::epoch::Guard;
+use crate::epoch::{Guard, Retire};
 
 use super::shard::{Both, Entry};
 
@@ -1351,6 +1351,8 @@ struct Retired(*mut Table);
 // SAFETY: a `Table` is `Send`, and this is the last handle to it.
 unsafe impl Send for Retired {}
 
+impl Retire for Retired {}
+
 impl Drop for Retired {
     fn drop(&mut self) {
         // SAFETY: from `Box::into_raw`; the collector drops this
@@ -1414,6 +1416,9 @@ pub fn retire(entry: Entry, guard: &Guard) {
     // SAFETY: the caller unlinked it; dropping a handle later is sound.
     unsafe { guard.defer_drop(entry) }
 }
+
+impl Retire for Entry {}
+impl Retire for Both {}
 
 /// [`retire`] for both of the shard's handles to an entry at once.
 #[inline]
