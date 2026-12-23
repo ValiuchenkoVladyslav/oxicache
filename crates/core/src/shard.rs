@@ -17,10 +17,8 @@
 //! - Two hits move an entry to FREQUENT. Hits in the first [`YOUTH`] writes
 //!   after the entry's own count as one between them, so a key read back
 //!   by the request that wrote it has one hit however often that happens.
-//! - One hit moves it while that has been paying off: while such entries
-//!   are hit in FREQUENT about as often as the ones FREQUENT would evict to
-//!   make room for them, which a few of either kind are kept to find out
-//!   ([`Queues::compare`]). Until that is known, while at least one in
+//! - One hit moves it while that has been paying off: the shard tallies
+//!   what became of one-hit entries, and admits them while at least one in
 //!   [`ONCE_ODDS`] proves wanted ([`Queues::judge`]).
 //! - A working set of new keys read in a cycle longer than a ghost lasts is
 //!   found by remembering a few of the keys RECENT evicts, by hash
@@ -93,22 +91,12 @@ const PURGE_RATIO: usize = 4;
 /// birth, and the entry it ends on must still be in the CPU cache.
 const YOUTH: usize = 64;
 /// One-hit entries move to FREQUENT while at least one in this many is
-/// wanted again, as long as there is nothing to compare them with
-/// ([`Queues::compare`]). Low, because the others only hold a FREQUENT slot
-/// for one pass (round 23).
+/// wanted again. Low, because the others only hold a FREQUENT slot for one
+/// pass (round 23).
 const ONCE_ODDS: u32 = 17;
 /// The tally of one-hit entries at which a decision is taken; each
 /// decision halves the tallies.
 const JUDGE_AT: u32 = 256;
-/// Entries put in FREQUENT between two trials of a kind, and the trials of
-/// each kind it takes to compare them ([`Queues::compare`]). Every trial
-/// that fails has held a slot for a pass, so they are few.
-const TRIAL_GAP: u64 = 32;
-const TRIALS: u32 = 32;
-/// The share of the shard, one in this many, that FREQUENT has to hold for
-/// its trials to count. In a shorter queue hardly any entry is hit within a
-/// pass, whatever it is worth.
-const TRIAL_SHARE: usize = 8;
 /// Keys evicted from RECENT that the shard remembers at a time (see
 /// [`Queues::witness_return`]), and how many must come back from the same
 /// distance, one after the other, before that distance is taken for the
@@ -133,11 +121,8 @@ const HALF: u8 = 2;
 const YOUNG: u8 = 4;
 /// Moved to FREQUENT on one hit, and not seen at its tail since.
 const ADMITTED_ONCE: u8 = 8;
-/// Left at FREQUENT's tail without a hit, and given another pass to see
-/// whether it gets one ([`Queues::compare`]).
-const SPARED: u8 = 64;
 /// The bits of [`Entry::stage`].
-const STAGE: u8 = YOUNG | ADMITTED_ONCE | SPARED;
+const STAGE: u8 = YOUNG | ADMITTED_ONCE;
 /// The entry is a counter ([`Entry::counter`]): set when it is built and
 /// never changed.
 const COUNTER: u8 = 16;
@@ -234,8 +219,8 @@ struct Header {
     /// [`REFERENCED`] and [`HALF`].
     flags: AtomicU8,
     /// What only the writer changes, under the mutex: the queue in the low
-    /// two bits ([`RECENT`], [`FREQUENT`] or [`DEAD`]), and [`YOUNG`],
-    /// [`ADMITTED_ONCE`] and [`SPARED`]; and [`COUNTER`] or [`BUCKET`], which never change. Apart from `flags` so that a reader's store of a
+    /// two bits ([`RECENT`], [`FREQUENT`] or [`DEAD`]), and [`YOUNG`] and
+    /// [`ADMITTED_ONCE`]; and [`COUNTER`] or [`BUCKET`], which never change. Apart from `flags` so that a reader's store of a
     /// hit can never put back a bit the writer has just cleared.
     state: AtomicU8,
     /// Slab class of the allocation, which is its size, or [`LARGE_CLASS`]
@@ -1164,7 +1149,7 @@ impl Entry {
         &self.header().flags
     }
 
-    /// [`YOUNG`], [`ADMITTED_ONCE`] and [`SPARED`].
+    /// [`YOUNG`] and [`ADMITTED_ONCE`].
     #[inline]
     fn stage(&self) -> u8 {
         self.header().state.load(Relaxed) & STAGE
@@ -1388,12 +1373,6 @@ impl Fifo {
     #[inline]
     fn entries(&self) -> usize {
         self.len - self.holes
-    }
-
-    /// Slots ever pushed, those moved by a compaction counted again.
-    #[inline]
-    fn pushed(&self) -> u64 {
-        self.popped + self.len as u64
     }
 
     /// The entry in slot `i`; `None` for a hole or past the end.
@@ -1628,8 +1607,7 @@ struct Queues {
     /// ghost hits ([`Queues::adapt`]).
     target: usize,
     /// Whether an entry with one hit moves to FREQUENT, as two always do.
-    /// Decided from the tallies below by [`compare`](Self::compare), or by
-    /// [`judge`](Self::judge) while that has nothing to go by.
+    /// Decided by [`judge`](Self::judge) from the tallies below.
     admit_once: bool,
     /// One-hit entries whose outcome is known: evicted from RECENT, or
     /// seen at FREQUENT's tail after moving there.
@@ -1637,16 +1615,6 @@ struct Queues {
     /// Those that were wanted again: written again while their ghost
     /// lasted, or hit again in FREQUENT.
     once_wanted: u32,
-    /// Entries seen at FREQUENT's tail after a pass that began with one hit
-    /// in RECENT ([`ADMITTED_ONCE`]) and after one that began with none in
-    /// FREQUENT ([`SPARED`]), each with how many were hit during it.
-    passes: [(u32, u32); 2],
-    /// How far `recent_evictions` may go before the last comparison of the
-    /// two is out of date.
-    compared_until: u64,
-    /// How many entries FREQUENT has to have been given
-    /// ([`Fifo::pushed`]) for the next trial of each kind.
-    next_trial: [u64; 2],
     recent_evictions: u64,
     /// Keys RECENT evicted that are remembered, by hash, each with
     /// `recent_evictions` at its eviction (0 for none); and the count at
@@ -1892,8 +1860,7 @@ impl Queues {
     /// tail hit twice, or once while [`admit_once`](Self::admit_once),
     /// moves to the back of FREQUENT; the first tail that does not is
     /// evicted, leaving a ghost. In FREQUENT an entry starts each pass one
-    /// hit short, so one more keeps it. A few tails that would leave move to
-    /// the back all the same, as [trials](Self::compare). Expired entries are reclaimed
+    /// hit short, so one more keeps it. Expired entries are reclaimed
     /// before a live one is evicted, at either tail or, by a
     /// [purge](Self::purge), anywhere, and then count as the room made.
     /// Returns whether anything was taken out.
@@ -1935,30 +1902,14 @@ impl Queues {
                 .load(Relaxed);
             let e = self.pop_warm(queue, cx).expect("a live front");
             let twice = f & REFERENCED != 0;
-            let once = queue == RECENT && !twice && f & HALF != 0;
-            let stage = e.stage();
-            if queue == FREQUENT && stage & (ADMITTED_ONCE | SPARED) != 0 {
-                if stage & ADMITTED_ONCE != 0 {
-                    self.judge(1, twice as u32);
-                }
-                self.compare(stage & SPARED != 0, twice, cx.index.len());
+            if queue == FREQUENT && e.stage() & ADMITTED_ONCE != 0 {
+                self.judge(1, twice as u32);
             }
-            // Spared once only, or the few would be the same ones for good.
-            let spared = queue == FREQUENT && !twice && stage & SPARED == 0;
-            if swept < SWEEP_MAX
-                && (twice
-                    || once && (self.admit_once || self.trial_due(false))
-                    || spared && self.trial_due(true))
-            {
+            let once = queue == RECENT && !twice && f & HALF != 0;
+            if swept < SWEEP_MAX && (twice || (once && self.admit_once)) {
                 swept += 1;
                 e.flags().store(HALF, Relaxed);
-                e.set_stage(if once {
-                    ADMITTED_ONCE
-                } else if twice {
-                    0
-                } else {
-                    SPARED
-                });
+                e.set_stage(if once { ADMITTED_ONCE } else { 0 });
                 self.promote(e);
             } else {
                 self.evict(queue, e, f, cx);
@@ -2060,58 +2011,9 @@ impl Queues {
         self.evicted += 1;
     }
 
-    /// Whether it is time for another trial of a kind of entry that would
-    /// be evicted otherwise: one hit once in RECENT, or one `spared` in
-    /// FREQUENT. If so, this is it.
-    #[inline]
-    fn trial_due(&mut self, spared: bool) -> bool {
-        let pushed = self.fifo[FREQUENT as usize].pushed();
-        let next = &mut self.next_trial[spared as usize];
-        let due = pushed >= *next;
-        if due {
-            *next = pushed + TRIAL_GAP;
-        }
-        due
-    }
-
-    /// An entry that began its pass through FREQUENT with one hit in
-    /// RECENT, or was `spared` at the tail before, is back at the tail: was
-    /// it `hit`? Admitting a one-hit entry costs the entry at FREQUENT's
-    /// tail its place, so it is worth it if in one pass such entries are
-    /// hit as often as spared tails are. No fixed odds can tell, as what a
-    /// place in FREQUENT is worth differs from workload to workload. Four
-    /// fifths as often will do, so that two kinds that are alike do not
-    /// make the decision flap.
-    ///
-    /// A FREQUENT too small to tell ([`TRIAL_SHARE`]) leaves the decision
-    /// to [`judge`](Self::judge), and so does one whose tail has not moved
-    /// for a while: the comparison holds for the evictions from RECENT that
-    /// half of the shard's `len` entries make.
-    fn compare(&mut self, spared: bool, hit: bool, len: usize) {
-        let (seen, hits) = &mut self.passes[spared as usize];
-        *seen += 1;
-        *hits += hit as u32;
-        if *seen >= JUDGE_AT {
-            *seen /= 2;
-            *hits /= 2;
-        }
-        let [(once, once_hit), (spared, spared_hit)] = self.passes;
-        if once.min(spared) >= TRIALS && self.trials_count() {
-            self.compared_until = self.recent_evictions + len as u64 / 2;
-            self.admit_once = 5 * once_hit * spared >= 4 * spared_hit * once;
-        }
-    }
-
-    /// Whether FREQUENT is long enough for its trials to say something.
-    #[inline]
-    fn trials_count(&self) -> bool {
-        self.bytes[FREQUENT as usize] >= self.capacity / TRIAL_SHARE
-    }
-
     /// Tally the outcome of one-hit entries, and when [`JUDGE_AT`] are
-    /// on it decide whether the next ones move to FREQUENT, unless
-    /// [`compare`](Self::compare) can. Halving the tallies then makes the
-    /// score a moving one.
+    /// on it decide whether the next ones move to FREQUENT. Halving the
+    /// tallies then makes the score a moving one.
     ///
     /// The score leans against in one case: an entry moved to an empty
     /// FREQUENT is the next to leave it, with no time to be hit. Leaving
@@ -2120,9 +2022,7 @@ impl Queues {
         self.once_seen += seen;
         self.once_wanted += wanted;
         if self.once_seen >= JUDGE_AT {
-            if self.recent_evictions >= self.compared_until || !self.trials_count() {
-                self.admit_once = self.once_wanted * ONCE_ODDS >= self.once_seen;
-            }
+            self.admit_once = self.once_wanted * ONCE_ODDS >= self.once_seen;
             self.once_seen /= 2;
             self.once_wanted /= 2;
         }
@@ -2130,10 +2030,8 @@ impl Queues {
 
     /// A key evicted from `from` was written again while its ghost lasted:
     /// that queue was too small for it. Move RECENT's target towards it, by
-    /// `cost` times ARC's step (the ratio of the two ghost populations, so
-    /// the scarcer kind of evidence weighs more). The cost is the mean of
-    /// the shard's entries, not the new one's own: one key back is one miss,
-    /// however large, and a few large ones would drown out all the others.
+    /// the new entry's `cost` times ARC's step (the ratio of the two ghost
+    /// populations, so the scarcer kind of evidence weighs more).
     fn adapt(&mut self, from_frequent: bool, cost: usize, ghosts: [usize; 2]) {
         let [recent, frequent] = ghosts;
         if from_frequent {
@@ -2328,9 +2226,6 @@ impl Shard {
                 admit_once: false,
                 once_seen: 0,
                 once_wanted: 0,
-                passes: [(0, 0); 2],
-                compared_until: 0,
-                next_trial: [TRIAL_GAP; 2],
                 recent_evictions: 0,
                 witness: [(0, 0); WITNESSES],
                 witness_at: WITNESS_GAP,
@@ -2490,8 +2385,7 @@ impl Shard {
                     if g.note() & HIT_ONCE != 0 {
                         q.judge(0, 1);
                     }
-                    let mean = (q.used() + cost) / len;
-                    q.adapt(g.note() & FROM_FREQUENT != 0, mean, self.index.ghosts());
+                    q.adapt(g.note() & FROM_FREQUENT != 0, cost, self.index.ghosts());
                 }
                 if let Some(i) = q.witness.iter().position(|w| w.0 == hash) {
                     q.witness_return(i, cost, len);
@@ -3644,86 +3538,12 @@ mod tests {
         let moved =
             |from: usize| (from..from + 1500).filter(|&k| queue_of(&s, k) == Some(FREQUENT));
         assert!(moved(0).count() > 0);
-        // Or were not hit there, and spared.
-        let stages = [HALF | ADMITTED_ONCE, HALF | SPARED];
-        assert!(moved(0).all(|k| stages.contains(&state_of(&s, k))));
-        assert!(moved(0).any(|k| state_of(&s, k) == stages[0]));
+        assert!(moved(0).all(|k| state_of(&s, k) == HALF | ADMITTED_ONCE));
         for k in 2200..40_000 {
             write_then_read(&s, &mut written, k);
         }
         assert!(!s.q.lock().admit_once);
-        // One in so many still goes, to notice when it would pay again.
-        assert!(moved(38_000).count() <= 1500 / TRIAL_GAP as usize + 1);
-    }
-
-    /// One-hit entries are admitted while they do as well in FREQUENT as
-    /// the tails it would evict for them, give or take a fifth; the
-    /// fixed odds decide while there is no recent comparison, or one made
-    /// in a FREQUENT too short to tell.
-    #[test]
-    fn one_hit_entries_are_compared_with_spared_tails() {
-        let (cap, len) = (1 << 20, 1000);
-        let s = Shard::new(cap);
-        let mut q = s.q.lock();
-        q.bytes[FREQUENT as usize] = cap / 2;
-        // Both kinds hit `once` and `spared` times in 100.
-        let round = |q: &mut Queues, once: u32, spared: u32| {
-            for i in 0..1000 {
-                q.compare(false, i % 100 < once, len);
-                q.compare(true, i % 100 < spared, len);
-            }
-            q.admit_once
-        };
-        assert!(round(&mut q, 50, 50));
-        assert!(!round(&mut q, 10, 20), "above the odds, but worse");
-        assert!(round(&mut q, 2, 1), "below the odds, but better");
-        assert!(round(&mut q, 45, 50));
-        // The odds have no say now.
-        q.judge(2 * JUDGE_AT, 0);
-        assert!(q.admit_once);
-        // Until RECENT has turned over without news from FREQUENT.
-        q.recent_evictions += len as u64 / 2;
-        q.judge(2 * JUDGE_AT, 0);
-        assert!(!q.admit_once);
-        // Nor when FREQUENT is short, whatever is seen there.
-        q.bytes[FREQUENT as usize] = cap / TRIAL_SHARE - 1;
-        assert!(!round(&mut q, 50, 10));
-        q.bytes[FREQUENT as usize] = 0;
-    }
-
-    /// One tail in so many that nobody hit is kept for another pass, once,
-    /// and says how such entries do.
-    #[test]
-    fn a_few_unhit_tails_are_spared() {
-        let n = 1000;
-        let s = Shard::new(n * cost_of(10, 100));
-        for i in 0..n {
-            set(&s, i, 100);
-        }
-        for i in 0..n - YOUTH {
-            hit(&s, i);
-            hit(&s, i);
-        }
-        // They move to FREQUENT, and are not hit again there.
-        for i in n..n + YOUTH {
-            set(&s, i, 100);
-        }
-        s.q.lock().target = n * cost_of(10, 100);
-        let spared = |s: &Shard| {
-            (0..n)
-                .filter(|&i| queue_of(s, i) == Some(FREQUENT))
-                .filter(|&i| state_of(s, i) & SPARED != 0)
-                .count()
-        };
-        let mut most = 0;
-        for i in 2 * n..4 * n {
-            set(&s, i, 100);
-            most = most.max(spared(&s));
-        }
-        assert!((1..=n / TRIAL_GAP as usize + 1).contains(&most), "{most}");
-        let q = s.q.lock();
-        assert!(q.passes[1].0 > 0, "seen again");
-        assert_eq!(q.passes[1].1, 0);
+        assert_eq!(moved(38_000).count(), 0);
     }
 
     /// A shard of 100 entries, all new and in RECENT, then ten more
