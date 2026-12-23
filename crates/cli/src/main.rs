@@ -5,7 +5,6 @@
 
 use std::fmt::Display;
 use std::io::Write;
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -22,8 +21,9 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
 #[derive(Parser)]
 #[command(version)]
 struct Args {
-    /// Server address, `host:port`; with --tls-ca the host is also the name
-    /// the server's certificate must be issued for.
+    /// Server address, `host:port`, or the absolute path of its Unix socket;
+    /// with --tls-ca the host is also the name the server's certificate must
+    /// be issued for.
     #[arg(long, env = "OXICACHE_ADDR", default_value = "127.0.0.1:4433")]
     addr: String,
     /// Shared secret presented on every connection.
@@ -314,10 +314,15 @@ async fn run() -> Result<()> {
         let text = fetch("/hotkeys", http_addr, args.tls_ca.as_deref(), token).await?;
         return say(&if *raw { text } else { format_hot(&text) });
     }
+    let socket = args.addr.starts_with('/');
     let (host, _) = args
         .addr
         .rsplit_once(':')
-        .ok_or("--addr must be host:port")?;
+        .or(socket.then_some(("", "")))
+        .ok_or("--addr must be host:port or the path of a unix socket")?;
+    if socket && args.tls_ca.is_some() {
+        return Err("--tls-ca: a unix socket is served without TLS".into());
+    }
     if let Cmd::Set { kv, .. } | Cmd::Add { kv, .. } = &args.cmd
         && kv.len() % 2 != 0
     {
@@ -325,14 +330,19 @@ async fn run() -> Result<()> {
     }
     // `localhost` may resolve to ::1 before 127.0.0.1; the first address
     // that accepts is the server's, for every connection from here on.
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host(&args.addr).await?.collect();
+    let addrs: Vec<String> = if socket {
+        vec![args.addr.clone()]
+    } else {
+        let found = tokio::net::lookup_host(&args.addr).await?;
+        found.map(|a| a.to_string()).collect()
+    };
     if addrs.is_empty() {
         return Err(format!("{}: no address", args.addr).into());
     }
     let tls = tls_for(host, args.tls_ca.as_deref())?;
     let mut last = None;
     let mut connected = None;
-    for &a in &addrs {
+    for a in &addrs {
         match connect(a, tls.as_ref(), token).await {
             Ok(c) => {
                 connected = Some((a, c));
@@ -677,16 +687,12 @@ fn bytes(b: u64) -> String {
 }
 
 /// A connection to the server at `addr`: a cluster of one.
-async fn connect(
-    addr: SocketAddr,
-    tls: Option<&Tls>,
-    token: &[u8],
-) -> oxicache_client::Result<Cluster> {
+async fn connect(addr: &str, tls: Option<&Tls>, token: &[u8]) -> oxicache_client::Result<Cluster> {
     let mut tcp = Tcp::new(token);
     if let Some(tls) = tls {
         tcp = tcp.tls(tls.clone());
     }
-    let builder = Cluster::builder([("server", addr)], move |_, _, _| tcp.clone());
+    let builder = Cluster::builder([addr], move |_, _| tcp.clone());
     builder.connect().await
 }
 
@@ -707,7 +713,7 @@ fn key_width(keyspace: usize) -> usize {
     keyspace.saturating_sub(1).to_string().len().max(8)
 }
 
-async fn bench(addr: SocketAddr, tls: Option<Tls>, token: &[u8], opts: BenchOpts) -> Result<()> {
+async fn bench(addr: &str, tls: Option<Tls>, token: &[u8], opts: BenchOpts) -> Result<()> {
     let BenchOpts {
         conns,
         pipeline,

@@ -27,9 +27,8 @@ async fn connect(
     servers: impl IntoIterator<Item = &(Running, Arc<Cache>)>,
     above: Option<usize>,
 ) -> Cluster {
-    let named = |(s, _): &(Running, _)| (s.local_addr().to_string(), s.local_addr());
-    let servers = servers.into_iter().map(named);
-    let mut builder = Cluster::builder(servers, |_, _, _| Tcp::new("t"));
+    let servers = servers.into_iter().map(|(s, _)| s.local_addr());
+    let mut builder = Cluster::builder(servers, |_, _| Tcp::new("t"));
     if let Some(bytes) = above {
         builder = builder.compress_above(bytes);
     }
@@ -134,13 +133,13 @@ async fn batches_are_compressed_by_the_client_that_sends_them() {
 #[tokio::test]
 async fn every_server_of_a_cluster_gets_compressed_values() {
     let servers = [serve(), serve()];
-    let addrs = servers.each_ref().map(|(s, _)| s.local_addr());
     let plain = connect(&servers, None).await;
     let c = connect(&servers, Some(100)).await;
     let value = text(1000);
     let is_packed = |key: &str| {
         let owner = c.node_for(key);
-        let at = addrs.iter().position(|a| a.to_string() == owner).unwrap();
+        // In the order they were given.
+        let at = c.live().iter().position(|n| *n == owner).unwrap();
         packed(&servers[at].1, key)
     };
     c.set("k", &value).await.unwrap();

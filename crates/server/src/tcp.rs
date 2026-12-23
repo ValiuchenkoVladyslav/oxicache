@@ -8,9 +8,13 @@
 //! else; the check is a single well-predicted branch per frame afterwards.
 
 use std::collections::VecDeque;
-use std::net::{SocketAddr, TcpListener};
+use std::io::ErrorKind;
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::num::NonZeroUsize;
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::FileTypeExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -18,7 +22,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use oxicache_core::epoch::Guard;
 use oxicache_wire::io::{FrameWriter, Mark, split_frame};
-use oxicache_wire::{self as wire, HEADER_LEN, Op, Status};
+use oxicache_wire::{self as wire, HEADER_LEN, Identity, Op, Status};
 use parking_lot::Mutex;
 use tracing::{debug, info, warn};
 
@@ -28,7 +32,7 @@ use crate::metrics::Metrics;
 use crate::worker::{FrontId, NewConn, Next, Session, Waker, Warm, Workers};
 use oxicache_core::{
     Bucket, Cache, Entry, EntryRef, IncrError, Leased, TakeError, Taken, TooLarge, Ttl, Vacant,
-    Verdict, WRITE_RUN, epoch,
+    Value, Verdict, WRITE_RUN, epoch,
 };
 
 /// Largest request body accepted from an authenticated peer.
@@ -68,6 +72,8 @@ pub struct Options {
     /// its first request. Must not be empty: there is no unauthenticated
     /// mode.
     pub token: Box<[u8]>,
+    /// Who this server says it is, to every client of either front end.
+    pub identity: Identity,
     /// Close a connection that sends nothing for this long (on HTTP: a
     /// keep-alive connection that starts no request). `None` never closes.
     pub idle_timeout: Option<Duration>,
@@ -96,11 +102,20 @@ pub const DEFAULT_IDLE_TIMEOUT: Duration = Duration::from_secs(3 * wire::KEEPALI
 pub const DEFAULT_MAX_CONNECTIONS: NonZeroUsize = NonZeroUsize::new(10_000).unwrap();
 
 impl Options {
-    /// [`DEFAULT_IDLE_TIMEOUT`] and [`DEFAULT_MAX_CONNECTIONS`]. Starts the worker threads, one per CPU; if
-    /// their rings cannot be set up (no io_uring), binding reports it.
+    /// [`DEFAULT_IDLE_TIMEOUT`] and [`DEFAULT_MAX_CONNECTIONS`], under a name
+    /// drawn at random in zone `a` until [`identity`](Self::identity) gives
+    /// it another. Starts the worker threads, one per CPU; if their rings
+    /// cannot be set up (no io_uring), binding reports it.
     pub fn new(token: impl Into<Vec<u8>>) -> Self {
+        let instance = instance();
         Self {
             token: token.into().into_boxed_slice(),
+            identity: Identity {
+                name: format!("server-{instance:016x}").into(),
+                zone: "a".into(),
+                instance,
+                version: env!("CARGO_PKG_VERSION").into(),
+            },
             idle_timeout: Some(DEFAULT_IDLE_TIMEOUT),
             limit: Arc::new(ConnLimit::new(DEFAULT_MAX_CONNECTIONS)),
             tls: None,
@@ -108,6 +123,14 @@ impl Options {
             auth_timeout: AUTH_TIMEOUT,
             workers: Workers::new(),
         }
+    }
+
+    /// Serve as `name` in `zone`. Binding refuses either if it is not a
+    /// label ([`wire::is_label`]).
+    pub fn identity(mut self, name: &str, zone: &str) -> Self {
+        self.identity.name = name.into();
+        self.identity.zone = zone.into();
+        self
     }
 
     pub fn idle_timeout(mut self, timeout: Option<Duration>) -> Self {
@@ -133,11 +156,22 @@ impl Options {
     }
 }
 
+/// An identifier no other start of a server has, but for a chance of one in
+/// 2^64.
+fn instance() -> u64 {
+    use std::hash::{BuildHasher, RandomState};
+    // Seeded by the system's randomness, once per thread and stepped on
+    // every use; the process and the time tell apart what a snapshot of a
+    // virtual machine would start twice.
+    RandomState::new().hash_one((std::process::id(), std::time::SystemTime::now()))
+}
+
 /// The token is a secret; a `{:?}` in a log must not print it.
 impl std::fmt::Debug for Options {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Options")
             .field("token", &"<redacted>")
+            .field("identity", &self.identity)
             .field("idle_timeout", &self.idle_timeout)
             .field("limit", &self.limit)
             .field("tls", &self.tls.is_some())
@@ -298,6 +332,10 @@ impl Drop for Slot {
 pub(crate) struct Shared {
     pub(crate) cache: Arc<Cache>,
     pub(crate) token: Box<[u8]>,
+    /// The server's [`Identity`], as AUTH is answered with it.
+    identity: Bytes,
+    /// And as the header line of every HTTP response, after a `\r\n`.
+    pub(crate) server_header: Box<str>,
     pub(crate) idle_timeout: Option<Duration>,
     pub(crate) limit: Arc<ConnLimit>,
     pub(crate) tls: Option<Arc<rustls::ServerConfig>>,
@@ -314,9 +352,24 @@ impl Shared {
         if opts.token.is_empty() {
             return Err(Error::EmptyToken);
         }
+        let Identity {
+            name,
+            zone,
+            instance,
+            ..
+        } = &opts.identity;
+        for label in [name, zone] {
+            if !wire::is_label(label) {
+                return Err(Error::Label(label.to_string()));
+            }
+        }
+        let server_header =
+            format!("\r\noxicache-server: name={name}; zone={zone}; instance={instance:016x}");
         Ok(Arc::new(Self {
             cache,
             token: opts.token,
+            identity: opts.identity.encode(),
+            server_header: server_header.into(),
             idle_timeout: opts.idle_timeout,
             limit: opts.limit,
             tls: opts.tls,
@@ -334,7 +387,9 @@ impl Shared {
 ///
 /// [`start`]: Server::start
 pub struct Server {
-    listener: TcpListener,
+    listener: Listener,
+    /// The file of a Unix socket, removed when the listener stops.
+    path: Option<PathBuf>,
     shared: Arc<Shared>,
     name: &'static str,
     session: fn(Slot, Instant) -> Box<dyn Session>,
@@ -345,6 +400,28 @@ impl Server {
     /// present `opts.token`.
     pub fn bind(addr: SocketAddr, cache: Arc<Cache>, opts: Options) -> Result<Self> {
         Self::bind_as(addr, cache, opts, "tcp", FramedConn::start)
+    }
+
+    /// Serve `cache` over the framed protocol on a Unix socket at `path`,
+    /// for clients on this machine: the server takes about a quarter less CPU
+    /// per request than over loopback. Peers must present `opts.token` here
+    /// too; `opts.tls` is not used. A socket left there by a server that was
+    /// killed is replaced, one that is served is not. Who may connect is up
+    /// to the file's mode, set by the umask, and its directory's.
+    pub fn bind_unix(path: &Path, cache: Arc<Cache>, opts: Options) -> Result<Self> {
+        opts.workers.check()?;
+        let shared = Shared::new(cache, opts.tls(None))?;
+        let listener = unix_listener(path).map_err(|source| Error::BindUnix {
+            path: path.into(),
+            source,
+        })?;
+        Ok(Self {
+            listener: Listener::Unix(listener),
+            path: Some(path.into()),
+            shared,
+            name: "unix",
+            session: FramedConn::start,
+        })
     }
 
     /// Bind `addr` serving `cache` over HTTP; requests must carry
@@ -366,15 +443,24 @@ impl Server {
         let shared = Shared::new(cache, opts)?;
         let listener = listener(addr).map_err(|source| Error::Bind { addr, source })?;
         Ok(Self {
-            listener,
+            listener: Listener::Tcp(listener),
+            path: None,
             shared,
             name,
             session,
         })
     }
 
+    /// The address bound.
+    ///
+    /// # Panics
+    ///
+    /// If it is a Unix socket's.
     pub fn local_addr(&self) -> SocketAddr {
-        self.listener.local_addr().expect("bound listener")
+        match &self.listener {
+            Listener::Tcp(l) => l.local_addr().expect("bound listener"),
+            Listener::Unix(_) => panic!("a unix socket has no socket address"),
+        }
     }
 
     /// Connections open under the shared limit.
@@ -392,7 +478,11 @@ impl Server {
     /// turn. Serves until the handle is shut down ([`Running::shutdown`])
     /// or dropped.
     pub fn start(self) -> Running {
-        info!(addr = %self.local_addr(), tls = self.is_tls(), "listening ({})", self.name);
+        let addr = match &self.path {
+            Some(path) => path.display().to_string(),
+            None => self.local_addr().to_string(),
+        };
+        info!(%addr, tls = self.is_tls(), "listening ({})", self.name);
         let acceptor = Acceptor {
             listener: self.listener.try_clone().expect("clone listener"),
             shared: self.shared.clone(),
@@ -448,10 +538,15 @@ impl Running {
         }
         let shared = &self.front.shared;
         shared.workers.unlisten(shared.id);
+        // Before the socket stops answering: from then on another server may
+        // take its place, and the file would be that one's.
+        if let Some(path) = &self.front.path {
+            let _ = std::fs::remove_file(path);
+        }
         // Refuse new connections from here on; those in the backlog are
         // reset when the listener closes.
         // SAFETY: plain syscall on a socket we own.
-        unsafe { libc::shutdown(self.front.listener.as_raw_fd(), libc::SHUT_RDWR) };
+        unsafe { libc::shutdown(self.front.listener.fd(), libc::SHUT_RDWR) };
     }
 }
 
@@ -479,6 +574,50 @@ fn wait_closed(shared: &Shared, timeout: Duration) {
 /// deadline. The kernel counts it in SYN-ACK retransmissions: 30 s is five,
 /// which a silent peer answers 31 s in.
 const DEFER_ACCEPT_SECS: libc::c_int = AUTH_TIMEOUT.as_secs() as libc::c_int;
+
+/// What connections are accepted from.
+enum Listener {
+    Tcp(TcpListener),
+    Unix(UnixListener),
+}
+
+impl Listener {
+    fn fd(&self) -> RawFd {
+        match self {
+            Self::Tcp(l) => l.as_raw_fd(),
+            Self::Unix(l) => l.as_raw_fd(),
+        }
+    }
+
+    fn try_clone(&self) -> std::io::Result<Self> {
+        Ok(match self {
+            Self::Tcp(l) => Self::Tcp(l.try_clone()?),
+            Self::Unix(l) => Self::Unix(l.try_clone()?),
+        })
+    }
+}
+
+/// A Unix socket listening at `path`, in place of one nobody serves any more.
+fn unix_listener(path: &Path) -> std::io::Result<UnixListener> {
+    let listener = match UnixListener::bind(path) {
+        Err(e) if e.kind() == ErrorKind::AddrInUse && is_stale(path) => {
+            std::fs::remove_file(path)?;
+            UnixListener::bind(path)?
+        }
+        l => l?,
+    };
+    // As for TCP. There is no `TCP_DEFER_ACCEPT` here: a silent peer holds a
+    // slot until its AUTH deadline.
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
+/// Whether `path` is a socket that refuses connections. Any other error may
+/// be a server that is busy, or that this one may not connect to.
+fn is_stale(path: &Path) -> bool {
+    let socket = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket());
+    socket && UnixStream::connect(path).is_err_and(|e| e.kind() == ErrorKind::ConnectionRefused)
+}
 
 /// A listening socket with `SO_REUSEADDR`, shared by both front ends.
 fn listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
@@ -518,7 +657,7 @@ fn listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
 pub(crate) struct Acceptor {
     /// A clone of the front end's socket, closed by the worker once it is
     /// done with it.
-    listener: TcpListener,
+    listener: Listener,
     shared: Arc<Shared>,
     session: fn(Slot, Instant) -> Box<dyn Session>,
     /// A slot taken for the next connection.
@@ -531,7 +670,7 @@ impl Acceptor {
     }
 
     pub fn fd(&self) -> RawFd {
-        self.listener.as_raw_fd()
+        self.listener.fd()
     }
 
     /// Take a slot under the limit for the next connection, unless one is
@@ -570,20 +709,34 @@ impl Acceptor {
     /// could not be set up, and `WouldBlock` if none is waiting. On an
     /// error the slot goes back.
     pub fn accept(&mut self) -> std::io::Result<Option<NewConn>> {
-        let (stream, remote) = self.listener.accept().inspect_err(|_| self.permit = None)?;
+        let accepted = match &self.listener {
+            Listener::Tcp(l) => l.accept().map(|(s, remote)| (s.into(), Some(remote))),
+            Listener::Unix(l) => l.accept().map(|(s, _)| (s.into(), None)),
+        };
+        let (fd, remote): (OwnedFd, Option<SocketAddr>) =
+            accepted.inspect_err(|_| self.permit = None)?;
         let permit = self.permit.take().expect("admitted before `accept`");
-        debug!(%remote, "connection open");
-        if let Err(e) = stream.set_nodelay(true) {
-            debug!(%remote, error = %e, "connection not served");
-            return Ok(None);
-        }
+        debug!(
+            remote = remote.map(tracing::field::display),
+            "connection open"
+        );
+        let fd = if remote.is_some() {
+            let stream = TcpStream::from(fd);
+            if let Err(e) = stream.set_nodelay(true) {
+                debug!(error = %e, "connection not served");
+                return Ok(None);
+            }
+            stream.into()
+        } else {
+            fd
+        };
         let shared = &self.shared;
         // Held until the connection is done, whatever the reason.
         let slot = permit.into_slot(shared.clone());
         // The handshake, and on TCP the AUTH, must be done by then.
         let first = Instant::now() + shared.auth_timeout;
         Ok(Some(NewConn {
-            fd: stream.into(),
+            fd,
             front: shared.id,
             tls: shared.tls.clone(),
             session: (self.session)(slot, first),
@@ -634,6 +787,7 @@ impl Session for FramedConn {
         let Shared {
             cache,
             token,
+            identity,
             metrics,
             ..
         } = &*self.slot;
@@ -661,13 +815,18 @@ impl Session for FramedConn {
                             out,
                         )
                         .unwrap_or_else(|| {
-                            dispatch(op, body, cache, metrics, out, guard);
+                            // Once is enough, but asking again is no error.
+                            if op == Op::Auth as u8 {
+                                out.frame(Status::Ok as u8, identity.clone());
+                            } else {
+                                dispatch(op, body, cache, metrics, out, guard);
+                            }
                             0
                         });
                     } else if op == Op::Auth as u8 && ct_eq(token, body) {
                         self.authed = true;
                         self.max_frame = MAX_FRAME;
-                        out.header(Status::Ok as u8, 0);
+                        out.frame(Status::Ok as u8, identity.clone());
                     } else {
                         metrics.auth_failures.fetch_add(1, Ordering::Relaxed);
                         out.frame(
@@ -1075,14 +1234,13 @@ pub fn dispatch(
 ) {
     match Op::from_u8(op) {
         Some(Op::Get) => match cache.get_in(body, guard) {
-            Some(e) if e.value().len() > MAX_RESPONSE => out.frame(
-                Status::TooLarge as u8,
-                Bytes::from(format!(
-                    "response of {} bytes exceeds the limit",
-                    e.value().len()
-                )),
-            ),
-            Some(e) => value(&e, out),
+            Some(e) => match e.value() {
+                v if v.len() > MAX_RESPONSE => out.frame(
+                    Status::TooLarge as u8,
+                    Bytes::from(format!("response of {} bytes exceeds the limit", v.len())),
+                ),
+                v => value(&e, v, out),
+            },
             None => out.header(Status::NotFound as u8, 0),
         },
         Some(Op::Set | Op::SetEx | Op::SetXf) => match set_body(op, body) {
@@ -1158,13 +1316,12 @@ fn lease(
             });
         }
         match cache.lease_get_in(key, u64::from(ms), guard) {
-            Leased::Hit(e) if HEADER_LEN + e.value().len() <= room => value(&e, out),
-            Leased::Hit(e) => {
-                let l = e.value().len();
-                refuse(out, Status::TooLarge, room, || {
-                    format!("response of {l} bytes exceeds the limit")
-                })
-            }
+            Leased::Hit(e) => match e.value() {
+                v if HEADER_LEN + v.len() <= room => value(&e, v, out),
+                v => refuse(out, Status::TooLarge, room, || {
+                    format!("response of {} bytes exceeds the limit", v.len())
+                }),
+            },
             Leased::Won(token) => u64_answer(out, Status::Lease, token),
             Leased::Wait(ms) => {
                 out.header(Status::Retry as u8, 4);
@@ -1405,13 +1562,15 @@ fn gets_fitted(found: &[Option<EntryRef<'_>>], later: usize, out: &mut FrameWrit
     for (i, e) in found.iter().enumerate() {
         let room = room(out, mark, later + found.len() - i - 1);
         match e {
-            Some(e) if HEADER_LEN + e.value().len() <= room => value(e, out),
-            Some(e) => {
-                let l = e.value().len();
-                refuse(out, Status::TooLarge, room, || {
-                    format!("value of {l} bytes does not fit in the rest of the batch's response")
-                })
-            }
+            Some(e) => match e.value() {
+                v if HEADER_LEN + v.len() <= room => value(e, v, out),
+                v => refuse(out, Status::TooLarge, room, || {
+                    format!(
+                        "value of {} bytes does not fit in the rest of the batch's response",
+                        v.len()
+                    )
+                }),
+            },
             None => out.header(Status::NotFound as u8, 0),
         }
     }
@@ -1424,8 +1583,9 @@ fn gets_fitted(found: &[Option<EntryRef<'_>>], later: usize, out: &mut FrameWrit
 fn taken(e: Option<EntryRef<'_>>, out: &mut FrameWriter) {
     match e {
         Some(e) => {
-            debug_assert!(e.value().len() <= MAX_RESPONSE);
-            value(&e, out)
+            let v = e.value();
+            debug_assert!(v.len() <= MAX_RESPONSE);
+            value(&e, v, out)
         }
         None => out.header(Status::NotFound as u8, 0),
     }
@@ -1478,12 +1638,19 @@ fn stored(r: std::result::Result<(), TooLarge>, metrics: &Metrics, out: &mut Fra
 /// of the next one ([`Entry::prefetch_rest`]).
 const VALUES_AHEAD: usize = 4;
 
-/// An `Ok` frame carrying `e`'s value: copied while shorter than
+/// An `Ok` frame carrying `v`, the value of `e`: copied while shorter than
 /// [`COPY_VALUE_BELOW`], referenced from the cache entry (and read in place
-/// by `writev`) once it is not.
+/// by `writev`) once it is not. Read once by the caller, which has looked at
+/// its length: a counter's can be longer the next time.
 #[inline]
-fn value(e: &Entry, out: &mut FrameWriter) {
-    let v = e.value();
+fn value(e: &Entry, v: Value<'_>, out: &mut FrameWriter) {
+    let v = match v {
+        Value::Bytes(v) => v,
+        Value::Number(n) => {
+            out.header(Status::Ok as u8, n.len());
+            return out.put_slice(&n);
+        }
+    };
     out.header(Status::Ok as u8, v.len());
     if v.len() < COPY_VALUE_BELOW {
         out.put_slice(v);
@@ -1596,7 +1763,7 @@ fn batch(body: &[u8], cache: &Cache, metrics: &Metrics, out: &mut FrameWriter) {
                             e.prefetch_rest();
                         }
                         match e {
-                            Some(e) => value(e, out),
+                            Some(e) => value(e, e.value(), out),
                             None => out.header(Status::NotFound as u8, 0),
                         }
                     }
@@ -2340,8 +2507,35 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpStream;
 
+    /// What [`opts`] has a server say it is.
+    fn who() -> Identity {
+        Identity {
+            name: "cache-0".into(),
+            zone: "eu-1a".into(),
+            instance: 7,
+            version: "1.2.3".into(),
+        }
+    }
+
     fn opts() -> Options {
-        Options::new(b"t".to_vec())
+        Options {
+            identity: who(),
+            ..Options::new(b"t".to_vec())
+        }
+    }
+
+    #[test]
+    fn a_name_or_zone_that_is_no_label_is_refused() {
+        for (name, zone) in [("", "a"), ("a b", "a"), ("a", ""), ("a", "x\r\ny")] {
+            let cache = Arc::new(Cache::for_tests(1 << 20, 1));
+            let opts = Options::new("t").identity(name, zone);
+            let refused = Server::bind("127.0.0.1:0".parse().unwrap(), cache, opts);
+            assert!(matches!(refused, Err(Error::Label(_))), "{name:?} {zone:?}");
+        }
+        assert_ne!(
+            Options::new("t").identity.instance,
+            Options::new("t").identity.instance
+        );
     }
 
     fn server() -> Running {
@@ -2385,6 +2579,70 @@ mod tests {
             .err()
             .expect("empty token");
         assert!(matches!(err, Error::EmptyToken), "{err}");
+    }
+
+    /// A Unix socket at `path`, on a cache of its own.
+    fn at(path: &Path) -> Result<Running> {
+        let cache = Arc::new(Cache::for_tests(16 << 20, 1));
+        Server::bind_unix(path, cache, opts()).map(Server::start)
+    }
+
+    /// The file of a Unix socket goes with its server. One that is left is
+    /// replaced; one in use, and what is not a socket, are not.
+    #[test]
+    fn a_unix_socket_takes_only_a_stale_place() {
+        let path = std::env::temp_dir().join(format!("oxicache-place-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        // As a killed server leaves it.
+        drop(UnixListener::bind(&path).unwrap());
+        assert!(path.exists());
+        let s = at(&path).unwrap();
+        let in_use = |e: Error| match e {
+            Error::BindUnix { path: p, source } => {
+                p == path && source.kind() == ErrorKind::AddrInUse
+            }
+            _ => false,
+        };
+        assert!(at(&path).err().is_some_and(in_use));
+        UnixStream::connect(&path).unwrap();
+        s.shutdown();
+        assert!(!path.exists());
+        std::fs::write(&path, b"my data").unwrap();
+        assert!(at(&path).err().is_some_and(in_use));
+        assert_eq!(std::fs::read(&path).unwrap(), b"my data");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// Requests are served though their client has hung up, which on a Unix
+    /// socket the poll reports at once, like a reset, with all of them unread.
+    #[test]
+    fn a_unix_client_may_write_and_leave() {
+        let path = std::env::temp_dir().join(format!("oxicache-leave-{}", std::process::id()));
+        let s = at(&path).unwrap();
+        let frame = |out: &mut Vec<u8>, op: Op, body: &[u8]| {
+            out.extend(wire::encode_header(op as u8, body.len()));
+            out.extend(body);
+        };
+        for i in 0..200 {
+            let mut bytes = Vec::new();
+            frame(&mut bytes, Op::Auth, b"t");
+            for j in 0..20 {
+                let key = format!("{i}/{j}");
+                frame(
+                    &mut bytes,
+                    Op::Set,
+                    &wire::encode_set(key.as_bytes(), &[7; 1000]),
+                );
+            }
+            let mut c = UnixStream::connect(&path).unwrap();
+            std::io::Write::write_all(&mut c, &bytes).unwrap();
+            drop(c);
+            let end = Instant::now() + Duration::from_secs(5);
+            while s.shared.cache.len() < (i + 1) * 20 || s.open_connections() > 0 {
+                assert!(Instant::now() < end, "{} stored", s.shared.cache.len());
+                std::thread::yield_now();
+            }
+        }
     }
 
     /// Dropping the handle closes the listener and every connection before
@@ -2605,8 +2863,11 @@ mod tests {
         assert_eq!(&rest[wire::HEADER_LEN..], b"auth required");
 
         let (mut req, mut want) = (Vec::new(), Vec::new());
-        frame(&mut req, Op::Auth as u8, b"t");
-        frame(&mut want, Status::Ok as u8, b"");
+        // Twice: the second is no error, and answered alike.
+        for _ in 0..2 {
+            frame(&mut req, Op::Auth as u8, b"t");
+            frame(&mut want, Status::Ok as u8, &who().encode());
+        }
         for i in 0..40u32 {
             let k = (i % 7).to_le_bytes();
             let v = i.to_le_bytes();
@@ -2865,7 +3126,7 @@ mod tests {
 
     async fn auth(c: &mut (impl AsyncReadExt + AsyncWriteExt + Unpin)) {
         send(c, Op::Auth, b"t").await;
-        assert_eq!(reply(c).await, (Status::Ok, vec![]));
+        assert_eq!(reply(c).await, (Status::Ok, who().encode().to_vec()));
     }
 
     /// Connections handed to the worker threads are counted under one
@@ -3121,9 +3382,7 @@ mod tests {
         // A TLS stream may keep the last records of a write until it is
         // flushed (see `FrameWriter::flush`).
         c.flush().await.unwrap();
-        let mut hdr = [0u8; wire::HEADER_LEN];
-        c.read_exact(&mut hdr).await.unwrap();
-        assert_eq!(wire::decode_header(&hdr).0, Status::Ok as u8);
+        assert_eq!(reply(&mut c).await.0, Status::Ok);
         send(&mut c, Op::Del, b"k").await;
         c.flush().await.unwrap();
         assert_eq!(reply(&mut c).await, (Status::NotFound, vec![]));
@@ -3139,11 +3398,7 @@ mod tests {
         c.flush().await.unwrap();
         assert_eq!(reply(&mut c).await, (Status::Ok, vec![]));
         for _ in 0..3 {
-            c.read_exact(&mut hdr).await.unwrap();
-            assert_eq!(wire::decode_header(&hdr), (Status::Ok as u8, big.len()));
-            let mut body = vec![0u8; big.len()];
-            c.read_exact(&mut body).await.unwrap();
-            assert!(body == big);
+            assert!(reply(&mut c).await == (Status::Ok, big.clone()));
         }
         // A plain-text peer is not a TLS client: closed without a reply.
         let mut plain = TcpStream::connect(addr).await.unwrap();
@@ -3200,12 +3455,10 @@ mod tests {
                 .unwrap();
             send(&mut c, Op::Auth, b"t").await;
             c.flush().await.unwrap();
-            let mut hdr = [0u8; wire::HEADER_LEN];
-            tokio::time::timeout(Duration::from_secs(2), c.read_exact(&mut hdr))
+            let answer = tokio::time::timeout(Duration::from_secs(2), reply(&mut c))
                 .await
-                .expect("answered")
-                .unwrap();
-            assert_eq!(wire::decode_header(&hdr), (Status::Ok as u8, 0));
+                .expect("answered");
+            assert_eq!(answer.0, Status::Ok);
         }
     }
 
@@ -3235,16 +3488,10 @@ mod tests {
         // Without it, the request's last records can stay in the client's
         // TLS stream when the socket is full, and the server waits for them.
         c.flush().await.unwrap();
-        let mut hdr = [0u8; wire::HEADER_LEN];
+        assert_eq!(reply(&mut c).await.0, Status::Ok);
+        assert_eq!(reply(&mut c).await, (Status::Ok, vec![]));
         for _ in 0..2 {
-            assert_eq!(reply(&mut c).await, (Status::Ok, vec![]));
-        }
-        for _ in 0..2 {
-            c.read_exact(&mut hdr).await.unwrap();
-            assert_eq!(wire::decode_header(&hdr), (Status::Ok as u8, big.len()));
-            let mut body = vec![0u8; big.len()];
-            c.read_exact(&mut body).await.unwrap();
-            assert!(body == big);
+            assert!(reply(&mut c).await == (Status::Ok, big.clone()));
         }
         let peak = workers.probe().tls_out_peak.load(Ordering::Relaxed);
         assert!(peak <= 64 << 10, "ciphertext buffer grew to {peak} bytes");

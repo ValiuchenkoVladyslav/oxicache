@@ -148,6 +148,7 @@ version = "0.1.0"
 dependencies = [
  "crc32fast",
  "libc",
+ "lz4_flex",
  "parking_lot",
  "rapidhash",
  "thiserror",

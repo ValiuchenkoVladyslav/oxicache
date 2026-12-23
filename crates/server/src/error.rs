@@ -8,10 +8,20 @@ pub enum Error {
         addr: SocketAddr,
         source: std::io::Error,
     },
+    #[error("binding {}: {source}", path.display())]
+    BindUnix {
+        path: PathBuf,
+        source: std::io::Error,
+    },
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
     #[error("the token must not be empty")]
     EmptyToken,
+    #[error(
+        "{0:?} is not a name or zone: 1 to {max} letters, digits, '.', '_', '-', ':' and '/'",
+        max = oxicache_wire::MAX_LABEL
+    )]
+    Label(String),
     #[error("reading {}: {source}", path.display())]
     Pem {
         path: PathBuf,

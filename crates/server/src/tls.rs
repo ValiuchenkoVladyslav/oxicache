@@ -1,39 +1,98 @@
 //! TLS for both front ends: one PEM file holding the server's certificate
-//! chain and its private key, turned into the [`rustls::ServerConfig`] that
-//! [`Options::tls`](crate::Options::tls) takes. Clients are not asked for a
-//! certificate; the token is what authenticates them.
+//! chain and its private key ([`Certificate`]), turned into the
+//! [`rustls::ServerConfig`] that [`Options::tls`](crate::Options::tls) takes.
+//! Clients are not asked for a certificate; the token is what authenticates
+//! them.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use parking_lot::RwLock;
 use rustls::ServerConfig;
+use rustls::crypto::CryptoProvider;
+use rustls::server::{ClientHello, ResolvesServerCert};
+use rustls::sign::CertifiedKey;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 
 use crate::error::{Error, Result};
 
-/// Read `pem` — the certificate chain (leaf first) and the private key, in
-/// one file — into a server configuration. Only TLS 1.3 with rustls's
-/// default cipher suites is offered.
-pub fn server_config(pem: &Path) -> Result<Arc<ServerConfig>> {
-    let read = |source| Error::Pem {
+// rustls 0.23.48 deprecates ring for lacking post-quantum key exchange;
+// kept until ring is replaced on purpose.
+#[allow(deprecated)]
+fn provider() -> CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
+/// A certificate chain and private key read from a PEM file, which can be
+/// read again while connections are served: a renewed certificate is used by
+/// every handshake from then on, and connections that are open stay.
+#[derive(Clone, Debug)]
+pub struct Certificate {
+    pem: PathBuf,
+    current: Arc<Current>,
+    config: Arc<ServerConfig>,
+}
+
+/// What handshakes are answered with.
+#[derive(Debug)]
+struct Current(RwLock<Arc<CertifiedKey>>);
+
+impl ResolvesServerCert for Current {
+    fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        Some(self.0.read().clone())
+    }
+}
+
+impl Certificate {
+    /// Read `pem`: the certificate chain (leaf first) and the private key, in
+    /// one file.
+    pub fn load(pem: &Path) -> Result<Self> {
+        let current = Arc::new(Current(RwLock::new(read(pem)?)));
+        let config = ServerConfig::builder_with_provider(Arc::new(provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .with_no_client_auth()
+            .with_cert_resolver(current.clone());
+        Ok(Self {
+            pem: pem.to_path_buf(),
+            current,
+            config: Arc::new(config),
+        })
+    }
+
+    /// The configuration that serves it, now and after a
+    /// [`reload`](Self::reload). Only TLS 1.3 with rustls's default cipher
+    /// suites is offered.
+    pub fn config(&self) -> Arc<ServerConfig> {
+        self.config.clone()
+    }
+
+    /// Read the file again. One that cannot be used changes nothing.
+    pub fn reload(&self) -> Result<()> {
+        let new = read(&self.pem)?;
+        *self.current.0.write() = new;
+        Ok(())
+    }
+}
+
+/// The certificate in `pem` and the key it was issued for.
+fn read(pem: &Path) -> Result<Arc<CertifiedKey>> {
+    let failed = |source| Error::Pem {
         path: pem.to_path_buf(),
         source,
     };
-    let bytes = std::fs::read(pem).map_err(|e| read(rustls_pki_types::pem::Error::Io(e)))?;
+    let bytes = std::fs::read(pem).map_err(|e| failed(rustls_pki_types::pem::Error::Io(e)))?;
     let chain = CertificateDer::pem_slice_iter(&bytes)
         .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(read)?;
-    let key = PrivateKeyDer::from_pem_slice(&bytes).map_err(read)?;
-    // rustls 0.23.48 deprecates ring for lacking post-quantum key exchange;
-    // kept until ring is replaced on purpose.
-    #[allow(deprecated)]
-    let config =
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_protocol_versions(&[&rustls::version::TLS13])?
-            .with_no_client_auth()
-            .with_single_cert(chain, key)?;
-    Ok(Arc::new(config))
+        .map_err(failed)?;
+    let key = PrivateKeyDer::from_pem_slice(&bytes).map_err(failed)?;
+    Ok(Arc::new(CertifiedKey::from_der(chain, key, &provider())?))
+}
+
+/// The configuration of [`Certificate::load`], for a certificate that is not
+/// going to change.
+pub fn server_config(pem: &Path) -> Result<Arc<ServerConfig>> {
+    Ok(Certificate::load(pem)?.config())
 }
 
 /// The fixtures in `testdata/tls`: a CA and a leaf it issued for
@@ -61,7 +120,7 @@ pub(crate) mod testing {
         roots
             .add(CertificateDer::from_pem_file(CA_PEM).unwrap())
             .unwrap();
-        #[allow(deprecated)] // ring: see server_config
+        #[allow(deprecated)] // ring: see `provider`
         let config =
             ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
                 .with_safe_default_protocol_versions()

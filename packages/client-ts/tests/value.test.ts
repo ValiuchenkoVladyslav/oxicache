@@ -57,6 +57,13 @@ describe("value codec", () => {
 
   test("binary is preserved byte for byte", () => {
     const b = new Uint8Array([0, 1, 2, 255, 128]);
+    // A copy: what it is decoded from may be a view of a socket's chunk.
+    const from = Buffer.from(encodeValue(b));
+    const own = decodeValue<Uint8Array>(from);
+    from.fill(0);
+    expect(Buffer.isBuffer(own)).toBe(false);
+    expect(own.buffer.byteLength).toBe(b.length);
+    expect(own).toEqual(b);
     const got = rt(b);
     expect(got).toBeInstanceOf(Uint8Array);
     expect([...got]).toEqual([...b]);

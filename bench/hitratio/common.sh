@@ -7,7 +7,7 @@ S=${OXI_BIN:-target/release/oxicache-server}
 
 # start_servers <oxicache capacity> <memcached MiB>: sets $op and $mp.
 start_servers() {
-  OXICACHE_TOKEN=t OXICACHE_TCP_ADDR=127.0.0.1:4433 OXICACHE_HTTP_ADDR=127.0.0.1:4434 \
+  OXICACHE_TOKEN=t OXICACHE_ZONE=a OXICACHE_TCP_ADDR=127.0.0.1:4433 OXICACHE_HTTP_ADDR=127.0.0.1:4434 \
     OXICACHE_CAPACITY=$1 $S >/dev/null 2>&1 & op=$!
   # shellcheck disable=SC2086  # MC_OPTS is a list of flags, split on purpose
   memcached -u root -l 127.0.0.1 -p 11211 -m "$2" -t 4 ${MC_OPTS:-} & mp=$!

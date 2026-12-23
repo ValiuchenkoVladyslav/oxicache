@@ -103,31 +103,53 @@ impl Bucket {
     /// and a scalar compare per slot puts ~75 instructions per bucket
     /// between one lookup's loads and the next's. With SSE2 a single-thread
     /// miss takes 97 ns instead of 147.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
     #[inline(always)]
     fn matches(&self, want: u64) -> u32 {
         use std::arch::x86_64::*;
-        let w: [u64; SLOTS] = std::array::from_fn(|i| self.slot(i).load(Relaxed));
         // SAFETY: SSE2 is part of the x86_64 baseline.
         unsafe {
             let mask = _mm_set1_epi64x(MATCH as i64);
             let want = _mm_set1_epi64x(want as i64);
             // Equal 32-bit halves of each pair of words, as all-ones lanes.
-            let eq = |a: u64, b: u64| {
-                _mm_cmpeq_epi32(
-                    _mm_and_si128(_mm_set_epi64x(b as i64, a as i64), mask),
-                    want,
-                )
-            };
-            let lo = _mm_packs_epi32(eq(w[0], w[1]), eq(w[2], w[3]));
-            let hi = _mm_packs_epi32(eq(w[4], w[5]), eq(w[6], w[7]));
+            let eq = |w| _mm_cmpeq_epi32(_mm_and_si128(w, mask), want);
+            let lo = _mm_packs_epi32(eq(self.pair::<0>()), eq(self.pair::<1>()));
+            let hi = _mm_packs_epi32(eq(self.pair::<2>()), eq(self.pair::<3>()));
             // Bits 2i and 2i+1: the low and high halves of slot i.
             let halves = _mm_movemask_epi8(_mm_packs_epi16(lo, hi)) as u32;
             halves & (halves >> 1) & 0x5555
         }
     }
 
-    #[cfg(not(target_arch = "x86_64"))]
+    /// Slots `2 * I` and `2 * I + 1`, read relaxed by one instruction.
+    ///
+    /// Rust has no vector atomics, and two `AtomicU64` loads are put back
+    /// together by a shuffle, which made the loads most of what
+    /// [`matches`](Self::matches) cost. What an `asm!` block does is what the
+    /// machine does: `movdqa` reads each aligned 8-byte half in one piece,
+    /// so this is two relaxed loads. The one case it is slower in is a slot
+    /// stored a few instructions earlier, whose store cannot be forwarded to
+    /// a wider load.
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[inline(always)]
+    fn pair<const I: usize>(&self) -> std::arch::x86_64::__m128i {
+        const { assert!(I < SLOTS / 2) };
+        let v;
+        // SAFETY: `I < SLOTS / 2` (asserted), so the 16 bytes are inside the
+        // bucket, which is 64-byte aligned, and they are only read.
+        unsafe {
+            std::arch::asm!(
+                "movdqa {v}, xmmword ptr [{b} + {o}]",
+                v = lateout(xmm_reg) v,
+                b = in(reg) self,
+                o = const I * 16,
+                options(readonly, nostack, preserves_flags),
+            );
+        }
+        v
+    }
+
+    #[cfg(any(not(target_arch = "x86_64"), miri))]
     #[inline(always)]
     fn matches(&self, want: u64) -> u32 {
         let mut m = 0;
@@ -572,9 +594,16 @@ impl Deref for EntryRef<'_> {
 
 impl Index {
     pub fn new() -> Self {
+        Self::with_room(0)
+    }
+
+    /// An index that takes `entries` without growing: while it does, the
+    /// table it outgrew is in memory as well.
+    pub fn with_room(entries: usize) -> Self {
+        let buckets = entries * 8 / MAX_LOAD_EIGHTHS / SLOTS + 1;
         Self {
             r: ReadHot {
-                table: AtomicPtr::new(Box::into_raw(Box::new(Table::new(MIN_BUCKETS)))),
+                table: AtomicPtr::new(Box::into_raw(Box::new(Table::new(buckets)))),
                 old: AtomicPtr::new(std::ptr::null_mut()),
                 moving: AtomicU64::new(0),
             },

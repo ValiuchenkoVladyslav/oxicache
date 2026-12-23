@@ -1,9 +1,11 @@
 /**
  * TCP transport on `node:net` (`node:tls` with `tls`), for Node and Bun: one
- * socket, requests pipelined onto it. Calls issued in the same tick go out in
- * one write; responses are matched to callers in order. After `keepaliveMs`
- * without a write the transport pings, so the server's idle timeout never
- * closes it.
+ * socket, requests pipelined onto it. Calls issued in the same tick, or in the
+ * microtasks after it, go out in one write; responses are matched to callers
+ * in order. After `keepaliveMs` without a write the transport pings, so the
+ * server's idle timeout never closes it. A connection that calls wait on and that brings
+ * nothing for `silenceMs` is taken for lost: a machine that lost its power or
+ * its network does not hang up.
  *
  * A lost connection is reconnected lazily by the next call, which
  * re-authenticates and re-issues the in-flight calls once: every call not yet
@@ -15,7 +17,8 @@
  * `BACKOFF_MAX_MS`; a connect that takes longer than `connectTimeoutMs` is a
  * failed attempt. A refused token or a server that does not speak the
  * protocol is permanent: every later call rejects with that error, as after
- * `close()`. Status and encoding errors fail only their call.
+ * `close()`. A server that does not say who it is, or is another than the one
+ * a call is for, is refused without being sent the call. Status and encoding errors fail only their call.
  */
 import { isIP, connect as netConnect, type Socket } from "node:net";
 import { checkServerIdentity, connect as tlsConnect } from "node:tls";
@@ -24,20 +27,29 @@ import { lz4 } from "../lz4.js";
 import {
   ClosedError,
   type Compression,
+  IdentityError,
   isAnswer,
+  isSame,
+  MovedError,
+  SILENCE_MS,
   StatusError,
   type TlsOptions,
   type Transport,
+  timedOut,
+  timeToSend,
 } from "../transport.js";
 import {
   type Bin,
   DecodeError,
+  decodeIdentity,
   encodePingFrame,
   encodeRawFrame,
   FrameReader,
+  type Identity,
   KEEPALIVE_MS,
   Op,
   type Reply,
+  type ServerId,
   Status,
   toBytes,
 } from "../wire.js";
@@ -62,11 +74,19 @@ export interface TcpOptions {
    * Milliseconds the TCP connect (and TLS handshake) may take before the
    * attempt fails with `ETIMEDOUT`, so a host that drops packets fails the
    * call rather than holding it forever. A timed-out reconnect backs off like
-   * any other failed attempt. AUTH is not under it: a server that accepts and
-   * then stays silent is waited on, like any call. Must be positive; defaults
-   * to `CONNECT_TIMEOUT_MS` (5 s).
+   * any other failed attempt. AUTH is not under it, but under `silenceMs`,
+   * like any call. Must be positive; defaults to `CONNECT_TIMEOUT_MS` (5 s).
    */
   connectTimeoutMs?: number;
+  /**
+   * Take the connection for lost when calls wait on it and it brings nothing
+   * for this many milliseconds, so that the calls to a server that is gone
+   * without a word fail and go elsewhere. A large request is given a second
+   * more for each 128 KiB, to get there on a slow link. Not a timeout for
+   * calls: one answered late because others are answered before it is not cut
+   * short. Must be positive; defaults to `SILENCE_MS` (5 s).
+   */
+  silenceMs?: number;
   /**
    * Speak TLS, for a server started with `OXICACHE_TLS_CERT`. `true` trusts
    * the system roots and checks the certificate against `host`; an object
@@ -78,6 +98,9 @@ export interface TcpOptions {
 
 /** How long a connect (and TLS handshake) may take by default. */
 export const CONNECT_TIMEOUT_MS = 5_000;
+
+/** How often in `silenceMs` a link looks whether it heard anything. */
+const LOOKS = 4;
 
 /** Wait before the second reconnect attempt in a row; the first is immediate. */
 export const BACKOFF_MIN_MS = 100;
@@ -97,6 +120,8 @@ interface Pending {
    * for a heartbeat (nobody waits on it) or AUTH (it belongs to its link).
    */
   retry: boolean;
+  /** The server it is meant for, if not whichever is there. */
+  to?: ServerId | undefined;
 }
 
 const utf8 = new TextDecoder();
@@ -167,6 +192,18 @@ function open(
   });
 }
 
+/** Who the server at `addr` says it is in its answer to AUTH. */
+function known(body: Uint8Array, addr: string): Identity {
+  try {
+    return decodeIdentity(body);
+  } catch (e) {
+    throw new IdentityError(
+      `the server at ${addr} was refused, as it does not say who it is: is it older than this client?`,
+      { cause: e },
+    );
+  }
+}
+
 /** What {@link TcpOptions} come to: every default filled in. */
 interface Settings {
   host: string;
@@ -175,6 +212,7 @@ interface Settings {
   token: Uint8Array;
   keepaliveMs: number;
   connectTimeoutMs: number;
+  silenceMs: number;
 }
 
 /**
@@ -192,16 +230,26 @@ class Link {
   private readonly keepaliveMs: number;
   private keepalive: ReturnType<typeof setTimeout> | undefined;
   private lastWrite = 0;
+  private readonly silenceMs: number;
+  /** Runs while a call waits. */
+  private clock: ReturnType<typeof setTimeout> | undefined;
+  /** Whether anything was read since the clock was last looked at. */
+  private heard: boolean = false;
+  /** Looks in a row that found a call waiting and nothing read. */
+  private quiet = 0;
   private socket!: Socket;
+  /** Who answered AUTH. */
+  identity!: Identity;
 
   // Explicit rather than a field initialiser: Bun's coverage counts a
   // synthesised constructor as a function it never sees run.
   private constructor(
     private readonly owner: TcpTransport,
-    keepaliveMs: number,
+    s: Settings,
   ) {
     this.reader = new FrameReader();
-    this.keepaliveMs = keepaliveMs;
+    this.keepaliveMs = s.keepaliveMs;
+    this.silenceMs = s.silenceMs;
   }
 
   /** Connect and authenticate; the link is usable when this resolves. */
@@ -210,7 +258,7 @@ class Link {
     s: Settings,
     track: (socket: Socket) => void,
   ): Promise<Link> {
-    const link = new Link(owner, s.keepaliveMs);
+    const link = new Link(owner, s);
     const { host, port, tls, connectTimeoutMs } = s;
     const socket = await open(host, port, tls, connectTimeoutMs, track);
     link.socket = socket;
@@ -222,7 +270,8 @@ class Link {
     socket.on("close", gone);
     socket.on("end", gone);
     try {
-      await link.call(encodeRawFrame(Op.Auth, s.token), false);
+      const { body } = await link.call(encodeRawFrame(Op.Auth, s.token), false);
+      link.identity = known(body, joinAddr(host, port));
     } catch (e) {
       link.discard();
       throw e;
@@ -237,13 +286,18 @@ class Link {
     });
   }
 
+  /**
+   * `nextTick` runs once no microtask is left, so one write carries every
+   * call the last read led to, however many awaits its caller goes through
+   * first. A microtask of its own would run between them.
+   */
   send(p: Pending): void {
     this.pending.push(p);
     this.outbox.push(p.frame);
     this.outboxBytes += p.frame.length;
     if (!this.flushScheduled) {
       this.flushScheduled = true;
-      queueMicrotask(() => {
+      process.nextTick(() => {
         this.flushScheduled = false;
         this.flush();
       });
@@ -284,6 +338,33 @@ class Link {
     this.outboxBytes = 0;
     this.socket.write(data);
     this.armKeepalive();
+    this.clock ??= this.look();
+  }
+
+  /**
+   * Look in a while whether the oldest call was left without a sign of life.
+   * One timer that runs on while calls wait, instead of one for each. What
+   * was sent right before the first look is given one look more.
+   */
+  private look(): ReturnType<typeof setTimeout> {
+    const ms = Math.max(1, Math.ceil(this.silenceMs / LOOKS));
+    return setTimeout(() => {
+      const oldest = this.pending[this.head];
+      if (oldest === undefined) {
+        this.clock = undefined;
+        this.quiet = 0;
+        return;
+      }
+      this.quiet = this.heard ? 0 : this.quiet + 1;
+      this.heard = false;
+      const limit = this.silenceMs + timeToSend(oldest.frame.length);
+      if ((this.quiet - 1) * ms < limit) {
+        this.clock = this.look();
+        return;
+      }
+      this.socket.destroy();
+      this.lose(timedOut("the server", limit));
+    }, ms);
   }
 
   /**
@@ -313,6 +394,7 @@ class Link {
 
   private onData(chunk: Uint8Array): void {
     if (this.lost) return;
+    this.heard = true;
     this.reader.push(chunk);
     try {
       for (let f = this.reader.next(); f !== null; f = this.reader.next()) {
@@ -360,6 +442,8 @@ class Link {
     this.lost = new ClosedError(err);
     clearTimeout(this.keepalive);
     this.keepalive = undefined;
+    clearTimeout(this.clock);
+    this.clock = undefined;
     const waiting = this.pending.slice(this.head);
     // The outbox holds the newest calls' frames, never written.
     const written = waiting.length - this.outbox.length;
@@ -379,7 +463,8 @@ export class TcpTransport implements Transport {
   private link: Link | null = null;
   /** Set once, by `close()` or a fatal error; reported by every later call. */
   private dead: Error | null = null;
-  private attempt: Promise<void> | null = null;
+  /** The calls that wait for a connection. */
+  private readonly line: Pending[] = [];
   /** Ends the backoff wait early; set only while an attempt is in it. */
   private wake: (() => void) | null = null;
   /**
@@ -393,6 +478,9 @@ export class TcpTransport implements Transport {
   private notBefore = 0;
   private reconnected = 0;
   private setbackCount = 0;
+  private who: Identity | null = null;
+  /** One connection at a time, and what waits for the next is in line. */
+  readonly ordered = true;
   readonly compression: Compression = lz4;
 
   private constructor(private readonly settings: Settings) {}
@@ -400,11 +488,13 @@ export class TcpTransport implements Transport {
   static async connect(opts: TcpOptions): Promise<TcpTransport> {
     const keepaliveMs = opts.keepaliveMs ?? KEEPALIVE_MS;
     const connectTimeoutMs = opts.connectTimeoutMs ?? CONNECT_TIMEOUT_MS;
+    const silenceMs = opts.silenceMs ?? SILENCE_MS;
     // setTimeout clamps anything above 2^31-1 to 1 ms: a ping storm, or no
     // time to connect at all.
     for (const [name, ms] of [
       ["keepaliveMs", keepaliveMs],
       ["connectTimeoutMs", connectTimeoutMs],
+      ["silenceMs", silenceMs],
     ] as const) {
       if (!(ms > 0 && ms <= 2147483647)) {
         throw new RangeError(`${name} must be in 1..2147483647, got ${ms}`);
@@ -420,14 +510,20 @@ export class TcpTransport implements Transport {
       token: toBytes(opts.token),
       keepaliveMs,
       connectTimeoutMs,
+      silenceMs,
     });
     t.link = await t.open();
+    t.who = t.link.identity;
     return t;
   }
 
   /** Whether a connection is up right now; false while one is being re-established. */
   get isOpen(): boolean {
     return this.link !== null;
+  }
+
+  get identity(): Identity | null {
+    return this.who;
   }
 
   /** Whether the transport is closed or has failed for good: it will never
@@ -465,10 +561,10 @@ export class TcpTransport implements Transport {
     await this.request(encodePingFrame());
   }
 
-  request(frame: Uint8Array): Promise<Reply> {
+  request(frame: Uint8Array, to?: ServerId): Promise<Reply> {
     if (this.dead) return Promise.reject(this.dead);
     return new Promise((resolve, reject) => {
-      this.enqueue({ frame, resolve, reject, retry: true });
+      this.enqueue({ frame, resolve, reject, retry: true, to });
     });
   }
 
@@ -508,23 +604,33 @@ export class TcpTransport implements Transport {
     }
   }
 
-  /** The hot path is the `send`; everything else is a connection down. */
+  /**
+   * The hot path is the `send`; everything else is a connection down. While
+   * anyone is in line, whoever comes joins the end of it, so that requests go
+   * out in the order they were made.
+   */
   private enqueue(p: Pending): void {
     if (this.dead) p.reject(this.dead);
-    else if (this.link) this.link.send(p);
-    else
-      this.recover().then(
-        () => this.enqueue(p),
-        (e: Error) => p.reject(e),
-      );
+    else if (this.link !== null && this.line.length === 0) {
+      const { identity } = this.link;
+      if (p.to === undefined || isSame(identity, p.to)) this.link.send(p);
+      else p.reject(new MovedError(identity, p.to));
+    } else {
+      this.line.push(p);
+      if (this.line.length === 1) this.recover();
+    }
   }
 
-  /** The reconnect in progress, started if there is none. */
-  private recover(): Promise<void> {
-    this.attempt ??= this.reconnect().finally(() => {
-      this.attempt = null;
-    });
-    return this.attempt;
+  /** Reconnect for those in line, and let them go, or fail them all. */
+  private async recover(): Promise<void> {
+    try {
+      await this.reconnect();
+      // The line is empty now, so they go on, or whatever became of the
+      // transport by now is what becomes of them.
+      for (const p of this.line.splice(0)) this.enqueue(p);
+    } catch (e) {
+      for (const p of this.line.splice(0)) p.reject(e as Error);
+    }
   }
 
   private async reconnect(): Promise<void> {
@@ -557,6 +663,7 @@ export class TcpTransport implements Transport {
       throw this.dead;
     }
     this.link = link;
+    this.who = link.identity;
     this.backoffMs = BACKOFF_MIN_MS;
     this.reconnected++;
   }

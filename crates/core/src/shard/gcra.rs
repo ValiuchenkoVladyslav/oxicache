@@ -16,11 +16,15 @@
 //! as a MessagePack extension of a type of its own, which is what tells a
 //! bucket from a value some client stored.
 //!
-//! A take replaces the entry, as every write does: readers take no lock, so
-//! nothing they may be reading is changed under them.
+//! The first take of a bucket makes its entry, the next ones change the two
+//! numbers where they are, as an increment does a counter's (see
+//! [`incr`](super::incr)). A reader without the mutex may so pair one's new
+//! value with the other's old one. Only a snapshot looks at both, and a
+//! bucket it catches in between is off by less than a millisecond.
 
 use parking_lot::MutexGuard;
 
+use super::incr::Encoded;
 use super::{Entry, Guard, MAX_DEADLINE, Queues, Retired, Shard, TooLarge};
 
 /// Most buckets one [`Cache::take_tokens`](crate::Cache::take_tokens) takes from.
@@ -94,20 +98,35 @@ pub enum TakeError {
     TooLarge(#[from] TooLarge),
 }
 
+/// A bucket's value: its mark, and how late its deadline is.
+pub(super) fn encode(above: u16) -> Encoded {
+    let mut bytes = [0; 9];
+    bytes[..2].copy_from_slice(&MARK);
+    bytes[2..VALUE].copy_from_slice(&above.to_le_bytes());
+    let len = VALUE as u8;
+    Encoded { bytes, len }
+}
+
 /// The TAT of the bucket `e` is, in microseconds; `None` if it is not one.
 /// One whose TTL was taken off has none to tell, so it reads as full.
 fn tat_of(e: &Entry) -> Option<u64> {
-    let [a, b, lo, hi] = *<&[u8; VALUE]>::try_from(e.value()).ok()?;
-    ([a, b] == MARK)
-        .then(|| (e.deadline() * 1000).saturating_sub(u64::from(u16::from_le_bytes([lo, hi]))))
+    let above = match e.above() {
+        Some(above) => above,
+        // From a snapshot, a bucket is an ordinary entry until it is taken
+        // from.
+        None => match *<&[u8; VALUE]>::try_from(&*e.value()).ok()? {
+            [a, b, lo, hi] if [a, b] == MARK => u16::from_le_bytes([lo, hi]),
+            _ => return None,
+        },
+    };
+    Some((e.deadline() * 1000).saturating_sub(u64::from(above)))
 }
 
-/// The bucket under `key` with this TAT.
-fn entry(key: &[u8], hash: u64, tat: u64) -> Entry {
+/// What a bucket with this TAT keeps: its deadline, and how many
+/// microseconds late that is.
+fn split(tat: u64) -> (u64, u16) {
     let deadline = tat.div_ceil(1000).min(MAX_DEADLINE);
-    let early = (deadline * 1000).saturating_sub(tat) as u16;
-    let [lo, hi] = early.to_le_bytes();
-    Entry::with_early(key, &[MARK[0], MARK[1], lo, hi], hash, deadline, 0)
+    (deadline, (deadline * 1000).saturating_sub(tat) as u16)
 }
 
 /// Take a token from every one of `buckets` (each with its shard and hash),
@@ -150,11 +169,14 @@ pub(crate) fn take(
         remaining: [0; MAX_BUCKETS],
         len: n,
     };
+    // The buckets there are.
+    let mut live = [const { None }; MAX_BUCKETS];
     for (i, (shard, hash, b)) in buckets.iter().enumerate() {
         if let Some(e) = shard.index.get(*hash, b.key, guard)
             && !e.expired(ms)
         {
             tats[i] = tat_of(&e).ok_or(TakeError::NotABucket(i))?.max(now);
+            live[i] = Some(e);
         }
         let fill = b.fill_us().ok_or(TakeError::Limit(i))?;
         let wait = (tats[i] + b.refill_us).saturating_sub(now + fill);
@@ -166,12 +188,26 @@ pub(crate) fn take(
 
     let mut retired = Retired::default();
     for (i, (shard, hash, b)) in buckets.iter().enumerate() {
+        // Making room for a bucket before this one may have evicted it.
+        let e = live[i].take().filter(|e| e.live());
         if tokens.allowed() {
             tats[i] += b.refill_us;
             let q = held[at[i]].as_mut().expect("its shard was locked above");
-            let cx = shard.cx(true, || ms, guard);
-            shard.put(q, entry(b.key, *hash, tats[i]), &cx);
-        } else if let Some(e) = shard.index.get(*hash, b.key, guard) {
+            let (deadline, above) = split(tats[i]);
+            match e {
+                // Never to a sooner deadline, so the bounds the purge and
+                // the crawler go by hold; one that had none is in none.
+                Some(e) if e.deadline() != 0 && e.set_cell(i64::from(above), &encode(above)) => {
+                    debug_assert!(deadline >= e.deadline());
+                    e.set_deadline(deadline);
+                    q.overwritten(*hash, &e);
+                }
+                _ => {
+                    let cx = shard.cx(true, || ms, guard);
+                    shard.put(q, Entry::bucket(b.key, above, *hash, deadline), &cx);
+                }
+            }
+        } else if let Some(e) = e {
             // A bucket that keeps refusing is in use: evicted, it would be
             // full again.
             e.touch();
@@ -447,6 +483,52 @@ mod tests {
         }
         assert!(c.used_bytes() <= 256 << 10);
         assert!(c.stats().evictions > 0);
+    }
+
+    /// From the second take on a bucket's entry stays where it is, and is
+    /// read as the value a new one would have.
+    #[test]
+    fn a_bucket_is_changed_in_place() {
+        let c = Cache::for_tests(1 << 20, 1);
+        let t = c.now_us();
+        let b = [bucket(b"k", 100, 1_234_567)];
+        c.take_tokens_at(&b, t).unwrap();
+        let first = c.get(b"k").unwrap();
+        for n in 2..=100 {
+            assert_eq!(c.take_tokens_at(&b, t).unwrap().remaining(), [100 - n]);
+            let e = c.get(b"k").unwrap();
+            assert!(Entry::ptr_eq(&first, &e));
+            let (deadline, above) = split(t + u64::from(n) * 1_234_567);
+            assert_eq!(e.deadline(), deadline);
+            assert_eq!(e.value(), *encode(above));
+        }
+        assert_eq!(c.incr(b"k", 1, 0), Err(crate::IncrError::NotAnInteger));
+        // Without a TTL it is full, and the next take gives it one that ends.
+        assert!(c.persist(b"k"));
+        assert_eq!(c.take_tokens_at(&b, t).unwrap().remaining(), [99]);
+        c.advance(1_300);
+        c.set_ex(b"other", b"v", 60_000).unwrap();
+        assert!(c.get(b"k").is_none());
+    }
+
+    /// Buckets of one take that evict each other: every take counts.
+    #[test]
+    fn a_take_that_evicts_its_own_buckets() {
+        let key = |i: u8| [i; 100];
+        // Room for about 12 of them.
+        let c = Cache::for_tests(12 * 176, 1);
+        let t = c.now_us();
+        for round in 0..200u8 {
+            let keys: [_; 16] =
+                std::array::from_fn(|i| key(round.wrapping_mul(7).wrapping_sub(i as u8)));
+            let take = keys.each_ref().map(|k| bucket(k, 1_000, S));
+            let r = c.take_tokens_at(&take, t).unwrap();
+            // New ones first, whose room was made of the old ones after them.
+            // The last is there, with what the take said it has.
+            let left = c.take_tokens_at(&take[15..], t).unwrap().remaining()[0];
+            assert_eq!(left, r.remaining()[15] - 1);
+            assert!(c.used_bytes() <= 12 * 176);
+        }
     }
 
     /// A take is a write: the lease on its key goes, and an expired reading

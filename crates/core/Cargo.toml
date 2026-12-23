@@ -10,6 +10,7 @@ description = "In-memory sharded cache engine with adaptive eviction (CAR) and T
 
 [dependencies]
 crc32fast = "1.5"
+lz4_flex.workspace = true
 thiserror.workspace = true
 rapidhash = { version = "4.5", default-features = false, features = ["std"] }
 parking_lot.workspace = true

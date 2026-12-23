@@ -1,23 +1,23 @@
 /** Servers' addresses, `host:port`: read, written and checked. */
+import { isLabel, type ServerId } from "./wire.js";
 
 /**
- * A server of a cluster. The name alone places its keys, so every client of the
- * cluster has to use the same one; the address is where this client connects,
- * and may differ between them (the TCP and the HTTP port, an internal and a
- * public host name).
+ * A server of a cluster whose name and zone are given with its address. They
+ * have to be what the server itself says they are.
  */
-export interface NodeAddr {
-  /** Hashed as it is, case included; any text but the empty one. */
-  readonly name: string;
+export interface NodeAddr extends ServerId {
   /** `host:port`: `10.0.0.1:4433`, `[::1]:4433`, `cache-a:4433`. */
   readonly addr: string;
 }
 
-/** A {@link NodeAddr} that was checked, with the host (IPv6 without brackets)
- * and port to connect to. */
-export interface Server extends NodeAddr {
+/** An address that was checked, with the host (IPv6 without brackets) and port
+ * to connect to. */
+export interface Server {
+  readonly addr: string;
   readonly host: string;
   readonly port: number;
+  /** Who it has to be, if that was given. */
+  readonly given: ServerId | null;
 }
 
 /** An IPv6 address in brackets or a host without colons, and a port. */
@@ -40,14 +40,10 @@ export function joinAddr(host: string, port: number): string {
   return host.includes(":") ? `[${host}]:${port}` : `${host}:${port}`;
 }
 
-/** Check a server; a `RangeError` for an address or a name that is refused. */
-export function toServer({ name, addr }: NodeAddr): Server {
-  // Encoding would turn a lone surrogate into U+FFFD, and so two names into one.
-  if (name === "" || !name.isWellFormed()) {
-    throw new RangeError(
-      `cluster server ${JSON.stringify(addr)}: its name is empty or not well-formed`,
-    );
-  }
+/** Check a server; a `RangeError` for an address, a name or a zone that cannot
+ * be one. */
+export function toServer(node: string | NodeAddr): Server {
+  const addr = typeof node === "string" ? node : node.addr;
   const [, v6, other, digits] = HOST_PORT.exec(addr) ?? [];
   const host = v6 ?? other;
   if (host === undefined) {
@@ -56,5 +52,17 @@ export function toServer({ name, addr }: NodeAddr): Server {
     );
   }
   const port = Number(digits);
-  return { name, addr: joinAddr(host, port), host, port };
+  let given: ServerId | null = null;
+  if (typeof node !== "string") {
+    const { name, zone } = node;
+    for (const label of [name, zone]) {
+      if (!isLabel(label)) {
+        throw new RangeError(
+          `cluster server ${JSON.stringify(addr)}: ${JSON.stringify(label)} is not a name or a zone, which are 1 to 255 letters, digits and . _ - : /`,
+        );
+      }
+    }
+    given = { name, zone };
+  }
+  return { addr: joinAddr(host, port), host, port, given };
 }

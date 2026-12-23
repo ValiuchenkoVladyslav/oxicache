@@ -1,4 +1,6 @@
 use std::future::Future;
+mod common;
+
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -51,7 +53,7 @@ fn serve(opts: Options) -> Served {
 
 /// A cluster of the one server at `addr`.
 async fn connect(addr: SocketAddr, tcp: Tcp) -> Result<Cluster> {
-    let builder = Cluster::builder([("a", addr)], move |_, _, _| tcp.clone());
+    let builder = Cluster::builder([addr], move |_, _| tcp.clone());
     builder.connect().await
 }
 
@@ -167,7 +169,9 @@ async fn bad_frame_reports_status() {
     raw.write_all(b"t").await.unwrap();
     let mut hdr = [0u8; 5];
     raw.read_exact(&mut hdr).await.unwrap();
-    assert_eq!(oxicache_wire::decode_header(&hdr).0, Status::Ok as u8);
+    let (status, len) = oxicache_wire::decode_header(&hdr);
+    assert_eq!(status, Status::Ok as u8);
+    raw.read_exact(&mut vec![0; len]).await.unwrap();
     raw.write_all(&oxicache_wire::encode_header(42, 0))
         .await
         .unwrap();
@@ -283,7 +287,7 @@ async fn accept(s: &mut tokio::net::TcpStream, n: usize) {
     use tokio::io::AsyncWriteExt;
     let (op, _) = read_frame(s).await;
     assert_eq!(op, oxicache_wire::Op::Auth as u8);
-    s.write_all(&oxicache_wire::encode_header(0, 0))
+    s.write_all(&common::who(s.local_addr().unwrap()))
         .await
         .unwrap();
     s.flush().await.unwrap();
@@ -564,9 +568,8 @@ async fn a_desync_during_reconnect_auth_is_permanent() {
         // waiting for it. Sent apart, the retried GET could be queued in
         // between and take the reply instead, a shift that ordered matching
         // cannot detect.
-        s.write_all(&[frame(0, b""), frame(0, b"")].concat())
-            .await
-            .unwrap();
+        let who = common::who(s.local_addr().unwrap());
+        s.write_all(&[&*who, &who].concat()).await.unwrap();
         s.flush().await.unwrap();
         std::future::pending::<()>().await;
     })

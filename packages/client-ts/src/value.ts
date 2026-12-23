@@ -85,6 +85,7 @@ interface EncoderInternals {
 interface DecoderInternals {
   decode(bytes: Uint8Array): unknown;
   decodeUtf8String(byteLength: number, headerOffset: number): string;
+  decodeBinary(byteLength: number, headOffset: number): Uint8Array;
   bytes: Uint8Array;
   view: DataView;
   pos: number;
@@ -139,6 +140,13 @@ class ValueDecoder extends BaseDecoder {
       }
     }
     return super.decodeUtf8String(byteLength, headerOffset);
+  }
+  /**
+   * Copied out, where the library answers a view: an answer is a view of the
+   * socket's chunk itself, and a value the caller keeps would keep all of it.
+   */
+  override decodeBinary(byteLength: number, headOffset: number): Uint8Array {
+    return new Uint8Array(super.decodeBinary(byteLength, headOffset));
   }
   readU64(): number | bigint {
     const v = this.view.getBigUint64(this.pos);

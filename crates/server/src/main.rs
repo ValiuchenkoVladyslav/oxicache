@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 use clap::Parser;
 use clap::builder::NonEmptyStringValueParser;
 use oxicache_core::Snapshot;
-use oxicache_server::{Cache, Options, Server};
+use oxicache_server::tls::Certificate;
+use oxicache_server::{Cache, Error, Options, Server};
 use tracing::{error, info, warn};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -31,21 +32,35 @@ struct Config {
     /// Also serve the HTTP API (same protocol, plus /health) on this address.
     #[arg(long, env = "OXICACHE_HTTP_ADDR")]
     http_addr: Option<SocketAddr>,
+    /// Also serve the TCP protocol on a Unix socket at this path, for clients
+    /// on this machine: less CPU per request. Without TLS; the token is
+    /// needed as well, and the umask says who may connect.
+    #[arg(long, env = "OXICACHE_UNIX_SOCKET", value_name = "PATH")]
+    unix_socket: Option<PathBuf>,
     /// Memory budget for cached entries; K, M and G suffixes.
     #[arg(long, env = "OXICACHE_CAPACITY", default_value = "1G", value_parser = parse_size)]
     capacity: NonZeroUsize,
     /// Shared secret every client must present; must not be empty.
     #[arg(long, env = "OXICACHE_TOKEN", hide_env_values = true, value_parser = NonEmptyStringValueParser::new())]
     token: String,
+    /// Which copy of the keyspace this server holds a part of: servers in one
+    /// zone split the keys, and every zone holds them all. Any label, such as
+    /// a data center's. Never detected, as a new zone is another full copy.
+    #[arg(long, env = "OXICACHE_ZONE", value_parser = label)]
+    zone: String,
+    /// What this server is called, which places its keys: unique in the
+    /// cluster, and the same after a restart [default: the hostname].
+    #[arg(long, env = "OXICACHE_NAME", value_parser = label)]
+    name: Option<String>,
     /// Close a connection that sends nothing for this many seconds.
     #[arg(long, env = "OXICACHE_IDLE_TIMEOUT",
           default_value_t = NonZeroU64::new(oxicache_server::DEFAULT_IDLE_TIMEOUT.as_secs()).unwrap())]
     idle_timeout: NonZeroU64,
-    /// At most this many open connections, TCP and HTTP together.
+    /// At most this many open connections, of all listeners together.
     #[arg(long, env = "OXICACHE_MAX_CONNS", default_value_t = oxicache_server::DEFAULT_MAX_CONNECTIONS)]
     max_conns: NonZeroUsize,
-    /// PEM file with the certificate chain and private key; when set, both
-    /// listeners speak TLS.
+    /// PEM file with the certificate chain and private key; when set, the TCP
+    /// and HTTP listeners speak TLS. Read again on SIGHUP.
     #[arg(long, env = "OXICACHE_TLS_CERT", value_name = "PEM")]
     tls_cert: Option<PathBuf>,
     /// Keep the cache across restarts: written to this file on SIGTERM or
@@ -73,6 +88,28 @@ fn parse_size(s: &str) -> Result<NonZeroUsize> {
     NonZeroUsize::new(n).ok_or_else(|| "the capacity must not be zero".into())
 }
 
+/// A name or zone, refused here rather than when the listeners are bound: by
+/// then the snapshot is loaded.
+fn label(s: &str) -> std::result::Result<String, Error> {
+    if oxicache_wire::is_label(s) {
+        Ok(s.into())
+    } else {
+        Err(Error::Label(s.into()))
+    }
+}
+
+/// The hostname, as this server's name.
+fn hostname() -> Result<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: `buf` is live and as long as it says, with a byte to spare for
+    // the terminator that a name cut short goes without.
+    if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len() - 1) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    Ok(label(&String::from_utf8_lossy(&buf[..len]))?)
+}
+
 fn main() -> ExitCode {
     // Not returned from here, which would print it as `Debug` does.
     match run() {
@@ -86,27 +123,25 @@ fn main() -> ExitCode {
 
 /// The listeners are served, and their connections accepted and served,
 /// on the worker threads `Options` starts, one per CPU. The main thread
-/// waits for a signal, then shuts both listeners down. The snapshot, if
+/// waits for a signal, then shuts the listeners down. The snapshot, if
 /// there is to be one, is loaded before any of that and saved after it.
 fn run() -> Result<()> {
     // Before any thread starts, so every thread inherits the mask and the
     // signals stay pending for `sigwait` here.
-    let signals = block_shutdown_signals();
+    let signals = block_signals();
     oxicache_wire::io::tune_allocator();
     init_logging();
 
     let args = Config::parse();
+    let name = match &args.name {
+        Some(name) => name.clone(),
+        None => hostname().map_err(|e| format!("the hostname: {e}; give a --name"))?,
+    };
 
     // One shard per CPU, so writers on different cores rarely share a lock.
     let shards = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
     raise_file_limit(args.max_conns, shards);
     let mut cache = Cache::new(args.capacity, shards);
-    let tls = args
-        .tls_cert
-        .as_deref()
-        .map(oxicache_server::tls::server_config)
-        .transpose()
-        .map_err(|e| format!("--tls-cert: {e}"))?;
     let failed = |e: std::io::Error| {
         let path = args.snapshot.as_deref().unwrap_or(Path::new(""));
         format!("--snapshot: {}: {e}", path.display())
@@ -118,6 +153,14 @@ fn run() -> Result<()> {
         },
         None => None,
     };
+    // Read after that wait, which a SIGHUP does not end, and before the
+    // snapshot file is taken, so that a bad one costs nothing.
+    let tls = args
+        .tls_cert
+        .as_deref()
+        .map(Certificate::load)
+        .transpose()
+        .map_err(|e| format!("--tls-cert: {e}"))?;
     if let Some(s) = &snapshot {
         load(&mut cache, s).map_err(failed)?;
     }
@@ -125,12 +168,13 @@ fn run() -> Result<()> {
     // Reclaims expired entries nobody reads, and fits the entries' memory
     // into the capacity (`Cache::rebalance`).
     oxicache_core::spawn_crawler(&cache);
-    // One `Options` for both listeners, so they share one connection budget.
+    // One `Options` for all listeners, so they share one connection budget.
     let opts = Options::new(args.token.clone())
+        .identity(&name, &args.zone)
         .idle_timeout(Some(Duration::from_secs(args.idle_timeout.get())))
         .max_connections(args.max_conns)
-        .tls(tls);
-    let served = serve(&args, shards, &cache, opts, &signals);
+        .tls(tls.as_ref().map(Certificate::config));
+    let served = serve(&args, shards, &cache, opts, tls.as_ref(), &signals);
     // Also when a listener could not be bound: the file it was loaded from
     // is gone.
     let saved = snapshot.map_or(Ok(()), |s| save(cache, &s).map_err(failed));
@@ -190,15 +234,25 @@ fn serve(
     shards: NonZeroUsize,
     cache: &Arc<Cache>,
     opts: Options,
+    tls: Option<&Certificate>,
     signals: &libc::sigset_t,
 ) -> Result<()> {
+    let identity = opts.identity.clone();
     let server = Server::bind(args.tcp_addr, cache.clone(), opts.clone())?;
     let http = args
         .http_addr
-        .map(|a| Server::bind_http(a, cache.clone(), opts))
+        .map(|a| Server::bind_http(a, cache.clone(), opts.clone()))
+        .transpose()?;
+    let unix = args
+        .unix_socket
+        .as_deref()
+        .map(|p| Server::bind_unix(p, cache.clone(), opts))
         .transpose()?;
 
     info!(
+        name = &*identity.name,
+        zone = &*identity.zone,
+        instance = format_args!("{:016x}", identity.instance),
         addr = %server.local_addr(),
         http = http.as_ref().map(|h| h.local_addr().to_string()),
         capacity = args.capacity,
@@ -210,17 +264,37 @@ fn serve(
     );
 
     let server = server.start();
-    let http = http.map(Server::start);
-    let signal = wait_for(signals);
+    let others: Vec<_> = [http, unix]
+        .into_iter()
+        .flatten()
+        .map(Server::start)
+        .collect();
+    let signal = loop {
+        match wait_for(signals) {
+            libc::SIGHUP => reload(tls),
+            libc::SIGTERM => break "SIGTERM",
+            _ => break "SIGINT",
+        }
+    };
     info!(signal, "shutting down");
-    // Both drain at once, so the slower does not wait for the faster.
+    // All drain at once, so that none waits for a slower one.
     std::thread::scope(|s| {
-        if let Some(h) = http {
-            s.spawn(|| h.shutdown());
+        for o in others {
+            s.spawn(|| o.shutdown());
         }
         server.shutdown();
     });
     Ok(())
+}
+
+/// SIGHUP: read the certificate again. One that cannot be used leaves the
+/// old one in place, since a server that stops over it helps nobody.
+fn reload(tls: Option<&Certificate>) {
+    match tls.map(Certificate::reload) {
+        Some(Ok(())) => info!("SIGHUP: certificate reloaded"),
+        Some(Err(e)) => error!("SIGHUP: keeping the old certificate: --tls-cert: {e}"),
+        None => info!("SIGHUP: nothing to reload without --tls-cert"),
+    }
 }
 
 /// Hold `path` for this server's snapshot, once a server that is using it,
@@ -241,7 +315,9 @@ fn hold(path: &Path, signals: &libc::sigset_t) -> std::io::Result<Option<Snapsho
             tv_nsec: 50_000_000,
         };
         // SAFETY: an initialised set and a live timespec; no info wanted.
-        if unsafe { libc::sigtimedwait(signals, std::ptr::null_mut(), &wait) } > 0 {
+        let signal = unsafe { libc::sigtimedwait(signals, std::ptr::null_mut(), &wait) };
+        // SIGHUP asks for the certificate to be read, which is yet to come.
+        if signal > 0 && signal != libc::SIGHUP {
             return Ok(None);
         }
     }
@@ -306,28 +382,25 @@ fn save(mut cache: Arc<Cache>, snapshot: &Snapshot) -> std::io::Result<()> {
     Ok(())
 }
 
-/// SIGINT, and SIGTERM since that is what init systems and orchestrators
-/// send, blocked in the calling thread (and every thread it starts after).
-fn block_shutdown_signals() -> libc::sigset_t {
+/// SIGINT, SIGTERM since that is what init systems and orchestrators send,
+/// and SIGHUP, which reloads the certificate, blocked in the calling thread (and every thread it starts after).
+fn block_signals() -> libc::sigset_t {
     // SAFETY: plain libc calls on a local signal set.
     unsafe {
         let mut set = std::mem::zeroed();
         libc::sigemptyset(&mut set);
         libc::sigaddset(&mut set, libc::SIGINT);
         libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::sigaddset(&mut set, libc::SIGHUP);
         libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
         set
     }
 }
 
-/// Wait for one of the blocked `signals`; returns its name.
-fn wait_for(signals: &libc::sigset_t) -> &'static str {
+/// Wait for one of the blocked `signals`.
+fn wait_for(signals: &libc::sigset_t) -> libc::c_int {
     let mut sig = 0;
     // SAFETY: `signals` is an initialised set, `sig` a live int.
     while unsafe { libc::sigwait(signals, &mut sig) } != 0 {}
-    if sig == libc::SIGTERM {
-        "SIGTERM"
-    } else {
-        "SIGINT"
-    }
+    sig
 }

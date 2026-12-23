@@ -12,7 +12,6 @@ import {
   cluster,
   DEFAULT_FAILOVER,
   DecodeError,
-  type NodeAddr,
   op,
   Status,
   StatusError,
@@ -20,16 +19,9 @@ import {
 } from "../src/index";
 import { http } from "../src/transport/http";
 import { tcp } from "../src/transport/tcp";
-import {
-  decodeIncr,
-  encodeRawFrame,
-  encodeReplies,
-  HEADER_LEN,
-  Op,
-  Reader,
-  type Reply,
-} from "../src/wire";
-import { keyOn, must } from "./must";
+import { HEADER_LEN } from "../src/wire";
+import { Fake } from "./fake";
+import { keyOn, must, until } from "./must";
 import { over } from "./over";
 import {
   CA_PEM,
@@ -39,20 +31,6 @@ import {
   type TestServer,
 } from "./server";
 
-const EMPTY = new Uint8Array(0);
-const utf8 = new TextDecoder();
-
-/** A `u64` read off a body, exact below 2^53. */
-function readU64(r: Reader): number {
-  return r.u32() + r.u32() * 2 ** 32;
-}
-
-/** A body that is `n` as a `u64`. */
-function u64Body(n: number): Uint8Array {
-  const b = new Uint8Array(8);
-  new DataView(b.buffer).setBigUint64(0, BigInt(n), true);
-  return b;
-}
 const REPLIES = /replies/;
 const AT_LEAST_ONE = /at least one/;
 const DUPLICATE = /duplicate/;
@@ -60,123 +38,19 @@ const REFUSED = /refused/;
 const AT_LEAST_ONE_FAILURE = /failover.failures/;
 const NOT_NEGATIVE = /failover.retryMs/;
 
-/**
- * A server in a Map: it answers frames exactly as the real one does, so a
- * `Client` over a cluster of these exercises every step but the socket.
- */
-class Fake implements Transport {
-  readonly store = new Map<string, Uint8Array>();
-  /** The TTL each key was last written with; 0 for none. */
-  readonly ttls = new Map<string, number>();
-  /** SETXF windows by whole body; only their count is checked. */
-  readonly windows = new Map<string, number>();
-  /** The counters of INCRs and DECRs, apart from `store`. */
-  readonly counters = new Map<string, number>();
-  /** Requests answered, so a test can see which server a call reached. */
-  seen = 0;
-  /** While set, every request fails with it. */
-  fail: Error | null = null;
-  /** Answer a batch with one reply too few: a server that miscounts. */
-  miscount: boolean = false;
-  isOpen = true;
-
-  close(): void {
-    this.isOpen = false;
-  }
-
-  async ping(): Promise<void> {
-    await this.request(encodeRawFrame(Op.Ping, EMPTY));
-  }
-
-  request(frame: Uint8Array): Promise<Reply> {
-    if (this.fail !== null) return Promise.reject(this.fail);
-    this.seen++;
-    const op = frame[0] as Op;
-    const body = frame.subarray(HEADER_LEN);
-    if (op === Op.Batch) {
-      const r = new Reader(body);
-      const n = r.u32();
-      const replies: Reply[] = [];
-      for (let i = 0; i < n; i++) replies.push(this.item(r.u8(), r.blob()));
-      r.finish();
-      if (this.miscount) replies.pop();
-      return Promise.resolve({
-        status: Status.Ok,
-        body: encodeReplies(replies),
-      });
-    }
-    if (op === Op.Ping)
-      return Promise.resolve({ status: Status.Ok, body: EMPTY });
-    return Promise.resolve(this.item(op, body));
-  }
-
-  /**
-   * One GET, SET, SETEX, SETXF, ADD, DEL, EXPIRE, PERSIST or TTL, answered the
-   * way the protocol says (a TTL as it was written, not counted down).
-   */
-  private item(op: number, body: Uint8Array): Reply {
-    if (op === Op.Incr || op === Op.Decr) {
-      const key = utf8.decode(body.subarray(16));
-      const delta = decodeIncr(body.subarray(0, 8));
-      const n =
-        (this.counters.get(key) ?? 0) + (op === Op.Incr ? delta : -delta);
-      this.counters.set(key, n);
-      return { status: Status.Ok, body: u64Body(n) };
-    }
-    if (op === Op.Expire || op === Op.Persist || op === Op.Ttl) {
-      const at = op === Op.Expire ? 8 : 0;
-      const key = utf8.decode(body.subarray(at));
-      if (!this.store.has(key)) return { status: Status.NotFound, body: EMPTY };
-      if (op === Op.Ttl) {
-        return { status: Status.Ok, body: u64Body(this.ttls.get(key) ?? 0) };
-      }
-      this.ttls.set(key, op === Op.Expire ? readU64(new Reader(body)) : 0);
-      return { status: Status.Ok, body: EMPTY };
-    }
-    if (op === Op.Set || op === Op.SetEx || op === Op.SetXf || op === Op.Add) {
-      const r = new Reader(body);
-      const ttl = op !== Op.Set ? readU64(r) : 0;
-      if (op === Op.SetXf) this.windows.set(utf8.decode(body), r.u32());
-      if (op === Op.Add) r.u32();
-      const key = utf8.decode(r.blob());
-      if (op === Op.Add && this.store.has(key))
-        return { status: Status.Exists, body: EMPTY };
-      this.store.set(key, body.subarray(r.pos));
-      this.ttls.set(key, ttl);
-      return { status: Status.Ok, body: EMPTY };
-    }
-    const key = utf8.decode(body);
-    const value = this.store.get(key);
-    if (op === Op.Del) {
-      return {
-        status: this.store.delete(key) ? Status.Ok : Status.NotFound,
-        body: EMPTY,
-      };
-    }
-    return value === undefined
-      ? { status: Status.NotFound, body: EMPTY }
-      : { status: Status.Ok, body: value };
-  }
-}
-
 /** A server of a test cluster: its `host:port` (its name too), and how to open it. */
 interface Node {
   name: string;
   open(): Transport | Promise<Transport>;
 }
 
-/** The server at `addr`, named by it. */
-function at(addr: string): NodeAddr {
-  return { name: addr, addr };
-}
-
-/** The cluster options for `nodes`: their names, and an `open` that finds
+/** The cluster options for `nodes`: their addresses, and an `open` that finds
  * the node a `host` and `port` belong to. */
 function opts(
   nodes: Node[],
-): Pick<ClusterOptions, "open"> & { servers: NodeAddr[] } {
+): Pick<ClusterOptions, "open"> & { servers: string[] } {
   return {
-    servers: nodes.map((n) => at(n.name)),
+    servers: nodes.map((n) => n.name),
     open: (host, port) => {
       const name = host.includes(":") ? `[${host}]:${port}` : `${host}:${port}`;
       return must(nodes.find((n) => n.name === name)).open();
@@ -186,7 +60,10 @@ function opts(
 
 /** `n` fake servers under the names a cluster knows them by. */
 function fakes(n: number): { fakes: Fake[]; nodes: Node[] } {
-  const made = Array.from({ length: n }, () => new Fake());
+  const made = Array.from(
+    { length: n },
+    (_, i) => new Fake(`10.0.0.${i}:4433`),
+  );
   return {
     fakes: made,
     nodes: made.map((f, i) => ({ name: `10.0.0.${i}:4433`, open: () => f })),
@@ -510,7 +387,7 @@ describe("failover", () => {
     const reopens: Node = {
       name: "10.0.0.0:4433",
       open: () => {
-        const f = new Fake();
+        const f = new Fake("10.0.0.0:4433");
         for (const [k, v] of opened.at(-1)?.store ?? []) f.store.set(k, v);
         opened.push(f);
         return f;
@@ -692,44 +569,60 @@ describe("batches", () => {
 });
 
 describe("opening and closing", () => {
-  test("a cluster needs at least one server, named once", async () => {
+  test("a cluster needs at least one server, and takes each once", async () => {
     expect(cluster({ ...opts([]) })).rejects.toThrow(AT_LEAST_ONE);
-    const twice = { name: "10.0.0.0:4433", open: () => new Fake() };
-    expect(cluster({ ...opts([twice, twice]) })).rejects.toThrow(DUPLICATE);
+    let opened = 0;
+    const open = () => {
+      opened++;
+      return new Fake("n");
+    };
+    const c = await cluster({ servers: ["a:1", "a:1"], open });
+    expect(opened).toBe(1);
+    expect(c.live()).toEqual(["n"]);
   });
 
   test("a server goes by its name, wherever it is", async () => {
     const dialed: string[] = [];
-    const open = (host: string, port: number, name: string) => {
-      dialed.push(`${name} ${host} ${port}`);
-      return new Fake();
+    const names = new Map([
+      ["::1", "Cache-0"],
+      ["cache-1", "b"],
+    ]);
+    const open = (host: string, port: number) => {
+      dialed.push(`${host} ${port}`);
+      return new Fake(names.get(host));
     };
-    const c = await cluster({
+    const c = await cluster({ servers: ["[::1]:1", "cache-1:2"], open });
+    expect(dialed).toEqual(["::1 1", "cache-1 2"]);
+    expect(c.live()).toEqual(["Cache-0", "b"]);
+    const zone = "a";
+    // The same servers, their names given.
+    const given = await cluster({
       servers: [
-        { name: "Cache-0", addr: "[::1]:1" },
-        { name: "b", addr: "cache-1:2" },
+        { name: "Cache-0", zone, addr: "[::1]:1" },
+        { name: "b", zone, addr: "cache-1:2" },
       ],
       open,
     });
-    expect(dialed).toEqual(["Cache-0 ::1 1", "b cache-1 2"]);
-    expect(c.live()).toEqual(["Cache-0", "b"]);
-    for (const servers of [
-      [{ name: "", addr: "a:1" }],
-      [{ name: "\ud800", addr: "a:1" }],
-      ...["n0", ":1", "::1:4433", "http://cache:80", "a:65536", "[a]:1"].map(
-        (bad) => [at(bad)],
-      ),
+    expect(given.nodeFor("k")).toBe(c.nodeFor("k"));
+    for (const node of [
+      ...["n0", ":1", "::1:4433", "http://cache:80", "a:65536", "[a]:1"],
+      { name: "", zone, addr: "a:1" },
+      { name: "a", zone: "", addr: "a:1" },
+      { name: "a b", zone, addr: "a:1" },
+      { name: "a".repeat(256), zone, addr: "a:1" },
+      { name: "a", zone, addr: "a" },
     ]) {
+      const servers = [node] as string[];
       expect(cluster({ servers, open })).rejects.toThrow(RangeError);
     }
     for (const servers of [
       [
-        { name: "a", addr: "a:1" },
-        { name: "a", addr: "b:1" },
+        { name: "a", zone, addr: "a:1" },
+        { name: "a", zone: "b", addr: "b:1" },
       ],
       [
-        { name: "a", addr: "a:1" },
-        { name: "b", addr: "a:1" },
+        { name: "a", zone, addr: "a:1" },
+        { name: "b", zone, addr: "a:1" },
       ],
     ]) {
       expect(cluster({ servers, open })).rejects.toThrow(DUPLICATE);
@@ -766,7 +659,7 @@ describe("opening and closing", () => {
     });
     expect(c.live()).toEqual(["10.0.0.1:4433", "10.0.0.2:4433"]);
     // Once the retry is due it is opened again, and stays once it answers.
-    await Bun.sleep(quick.retryMs + 10);
+    await until(() => c.live().length === 3);
     const key = keyOn(c, "10.0.0.0:4433");
     await c.set(key, 1);
     expect(opens).toBe(2);
@@ -837,8 +730,14 @@ describe("opening and closing", () => {
         });
       },
     };
+    // Given its name, it has its keys though it was never heard of.
     const c = await cluster({
       ...opts([slow, ...nodes.slice(1)]),
+      servers: [slow, ...nodes.slice(1)].map(({ name }) => ({
+        name,
+        zone: "a",
+        addr: name,
+      })),
       failover: quick,
     });
     await Bun.sleep(quick.retryMs + 10);
@@ -868,7 +767,7 @@ describe("over the http transport", () => {
 
   test("keys spread over servers reached by fetch", async () => {
     const c = await cluster({
-      servers: servers.map((s) => at(`127.0.0.1:${s.httpPort}`)),
+      servers: servers.map((s) => `127.0.0.1:${s.httpPort}`),
       open: (host, port) => http({ host, port, token: "any" }),
     });
     const keys = Array.from({ length: 40 }, (_, i) => `http:${i}`);
@@ -883,18 +782,16 @@ describe("over the http transport", () => {
   test("shares a ring with TCP clients", async () => {
     const [a, b] = await Promise.all([
       cluster({
-        servers: servers.map((s, i) => ({
-          name: `cache-${i}`,
-          addr: `127.0.0.1:${s.port}`,
-        })),
+        servers: servers.map((s) => `127.0.0.1:${s.port}`),
         open: (host, port) => tcp({ host, port, token: "any" }),
       }),
       cluster({
         // Another port, another host name and another order.
         servers: servers
-          .map((s, i) => ({
-            name: `cache-${i}`,
-            addr: `localhost:${s.httpPort}`,
+          .map(({ name, zone, httpPort }) => ({
+            name,
+            zone,
+            addr: `localhost:${httpPort}`,
           }))
           .reverse(),
         open: (host, port) => http({ host, port, token: "any" }),
@@ -934,15 +831,15 @@ describe("over the http transport", () => {
     const open = (host: string, port: number) =>
       http({ host, port, token: "any" });
     const c = await cluster({
-      servers: [at(up), at(dead)],
+      servers: [up, dead],
       open,
       failover: quick,
     });
-    expect(c.live()).toEqual([up]);
+    expect(c.live()).toEqual([must(servers[0]).name]);
     c.close();
     // With none of them listening there is no cluster at all.
     expect(
-      cluster({ servers: [at(dead), at(`127.0.0.1:${freePort()}`)], open }),
+      cluster({ servers: [dead, `127.0.0.1:${freePort()}`], open }),
     ).rejects.toThrow();
   });
 });
@@ -955,16 +852,13 @@ describe("servers of different kinds", () => {
     ]);
     try {
       const c = await cluster({
-        servers: [
-          { name: "tls", addr: `localhost:${tls.port}` },
-          { name: "plain", addr: `127.0.0.1:${plain.port}` },
-        ],
-        open: (host, port, name) =>
-          name === "tls"
+        servers: [`localhost:${tls.port}`, `127.0.0.1:${plain.port}`],
+        open: (host, port) =>
+          host === "localhost"
             ? tcp({ host, port, token: "any", tls: { ca: CA_PEM } })
             : tcp({ host, port, token: "other" }),
       });
-      expect(c.live()).toEqual(["tls", "plain"]);
+      expect(c.live()).toEqual([tls.name, plain.name]);
       const keys = Array.from({ length: 60 }, (_, i) => `mixed:${i}`);
       expect(new Set(keys.map((k) => c.nodeFor(k))).size).toBe(2);
       await c.batch(keys.map((k, i) => op.set(k, i)));
@@ -985,7 +879,7 @@ describe("over real servers", () => {
   beforeAll(async () => {
     servers = await Promise.all([startServer(), startServer(), startServer()]);
     c = await cluster({
-      servers: servers.map((s) => at(`127.0.0.1:${s.port}`)),
+      servers: servers.map((s) => `127.0.0.1:${s.port}`),
       open: (host, port) => tcp({ host, port, token: "any" }),
       failover: { failures: 1, retryMs: 200 },
     });
@@ -1011,7 +905,7 @@ describe("over real servers", () => {
       const owner = c.nodeFor(key);
       for (const [j, s] of servers.entries()) {
         const got = must(held[j])[i];
-        expect(got).toBe(`127.0.0.1:${s.port}` === owner ? i : (null as never));
+        expect(got).toBe(s.name === owner ? i : (null as never));
       }
     }
     for (const d of direct) d.close();
@@ -1027,7 +921,7 @@ describe("over real servers", () => {
 
   test("a killed server's keys move, and move back when it returns", async () => {
     const dying = must(servers[0]);
-    const name = `127.0.0.1:${dying.port}`;
+    const { name } = dying;
     const key = keyOn(c, name);
     await c.set(key, 1);
     await dying.stop();
@@ -1039,7 +933,7 @@ describe("over real servers", () => {
     expect(await c.get<number>(key)).toBe(2);
 
     // Back on the same port: after the retry window the key is its own again.
-    servers[0] = await startServer({}, dying.port);
+    servers[0] = await startServer({ OXICACHE_NAME: name }, dying.port);
     await Bun.sleep(250);
     expect(c.nodeFor(key)).toBe(name);
     expect(await c.get(key)).toBeNull();
