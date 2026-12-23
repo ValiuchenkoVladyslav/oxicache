@@ -5334,3 +5334,221 @@ different moments of a second:
 - The other traces at full speed, and Pogocache's without its writes held back.
 - Many connections with large values under way.
 - Expiry under load, and how soon the memory of what expired is used again.
+
+## Round 58: the same misses in databases, switches and compilers (2026-12-23)
+
+Earlier rounds compared oxicache with other caches. This one looked for its inner loops in
+programs with another purpose: hash joins, packet forwarding, garbage collectors, page reclaim,
+branch predictors, biased locks. Base `66a5c09`, 4-vCPU VM (Sapphire or Emerald Rapids at 2.1 GHz,
+2 MiB L2, 260 MiB L3 shared with others, Linux 6.18), no PMU. Single-threaded times are from
+`bench/ab/pairs.py`, the server's from `bench/ab/serve.py`; both give the median of paired slices
+and its 95 % interval, and one that crosses 0 shows no difference.
+
+### Result
+
+The whole round against the base. The engine, ns per operation, 6 restarts:
+
+| scenario | before | after | | 95 % |
+|---|---|---|---|---|
+| `biggets`, one GET at a time, 2M keys | 165 | 122 | −26.2 % | −26.9 to −25.7 |
+| `bigwarm`, GETs as the server warms them | 80 | 63 | −20.8 % | −22.1 to −19.9 |
+| `bigmany`, batches | 63 | 56 | −9.9 % | −10.3 to −9.1 |
+| `bigmiss`, GETs of keys that are not there | 38 | 35 | −7.9 % | −9.7 to −6.2 |
+| `gets`, 8 MiB | 62 | 54 | −12.1 % | −16.6 to −7.7 |
+| `varied`, 10 % SETs, lengths that vary | 149 | 103 | −30.9 % | −31.6 to −29.9 |
+| `bigsets`, overwrites, 2M keys | 477 | 306 | −35.8 % | −36.1 to −35.5 |
+| `bigevict`, evicting SETs, 256 MiB | 414 | 306 | −25.8 % | −26.4 to −25.3 |
+| `notl`, evicting SETs, 8 MiB | 195 | 145 | −26.3 % | −26.8 to −25.7 |
+| `resident`, overwrites, 8 MiB | 157 | 116 | −24.7 % | −26.3 to −23.3 |
+
+Hours earlier, with a busier machine around it and all but the last of the memory work in, single GETs
+took 329 and 198 ns, −39.6 %: the more a miss costs, the more is saved.
+
+The server saturated, 5 restarts:
+
+| workload | workers | CPU per request | requests/s | p99 | peak RSS, MiB |
+|---|---|---|---|---|---|
+| 50 % SETs, evicting, 64 x 16 | 1 | −4.9 % (−11.5 to −0.9) | +4.5 % (−0.1 to +12.7) | −4.2 % (−13.4 to +2.8) | 69 → 69 |
+| | 2 | −11.2 % (−13.3 to −9.6) | +12.3 % (+10.8 to +15.2) | −10.7 % (−15.2 to −1.2) | 70 → 70 |
+| SETs, 64 x 16 | 1 | −5.6 % (−11.9 to −1.4) | +5.3 % (+0.8 to +12.8) | −2.9 % (−14.1 to +3.0) | 131 → 131 |
+| | 2 | −8.8 % (−10.3 to −7.0) | +8.0 % (+5.8 to +10.3) | −9.4 % (−14.8 to −3.1) | 141 → 138 |
+| GETs, 64 x 16 | 1 | −2.8 % (−8.3 to −1.2) | +3.2 % (+1.4 to +8.9) | −6.9 % (−10.4 to −0.5) | 129 → 129 |
+| | 2 | −6.0 % (−10.6 to −1.0) | +4.1 % (−0.1 to +11.6) | +17.4 % (−5.2 to +169.4) | 129 → 129 |
+| 10 % SETs, 256 x 1 | 1 | −2.7 % (−7.8 to +5.5) | +2.0 % (−4.9 to +8.9) | −6.6 % (−14.7 to +11.3) | 129 → 129 |
+| | 2 | +0.2 % (−2.6 to +3.8) | +2.0 % (−6.8 to +9.5) | +0.6 % (−0.9 to +2.8) | 132 → 132 |
+
+The p99 of GETs with two workers says how the load generator, which is as busy, takes its answers. At
+a fixed rate (100,000 a second and worker, 56 pairs) no difference was shown in p50, p99 or p99.9.
+
+Over loopback the kernel is most of a GET, so what the engine saves hardly shows there.
+
+### Lookups
+
+| change | where it is done too | result |
+|---|---|---|
+| The tags of both buckets are compared in one SSE2 register, without a branch between them | DPDK's `rte_cuckoo_hash`, folly's F14, Velox | single GETs −37 % at the time; an instruction less between a miss and the next lookup's |
+| The server's warm-up hands what it found to the lookup (`Cache::warm`, `get_warm`), which then does not search again | group prefetching for hash joins (Chen et al., 2004), VPP, DuckDB | `bigwarm` −20 % |
+| `get_many` is a pipeline of steps, not a pass ahead of a loop | the same | batches of 512 −28 %, of 16 −12 % |
+| An insert searches its buckets once; a removal compares addresses, not keys | | `bigevict` −1.9 % |
+| Keys are compared inline with loads that overlap, not by `memcmp` | Arm's optimized-routines, ClickHouse's `memequalWide` | GETs −18 % instructions, about −1 % time |
+
+### Writes
+
+An overwrite spent 27 % of its time on the lock of the shard's mutex, with nobody else there. A
+locked instruction waits until the stores before it are done, and those went to a chunk that was not
+in the CPU cache. Most of what follows takes such a wait away.
+
+| change | where it is done too | result |
+|---|---|---|
+| An entry's two handles are taken and dropped at once, with plain stores while nobody else has one | libstdc++'s `shared_ptr` | overwrites −6.6 to −11.8 %, evicting SETs −3.7 to −5.0 % |
+| An overwrite takes its queue slot over without reading it | | `bigsets` −13.4 % |
+| It asks for the slot's line and leaves the store to the next hold of the mutex (`Queues::pending`) | the prefetch queue of OCaml 5's marking | `bigsets` −23.0 %, `bigevict` −7.9 % |
+| A queue's two ends are reached by pointer | | `notl` −8.4 % |
+| Each entry that leaves a queue fetches the header of the one 5 places back and what evicting the one 2 back touches | OCaml, Linux's page reclaim, LeanStore | batches of evicting SETs −11.9 % |
+| The slab's next free chunk is fetched for writing | tcmalloc's `PrefetchNextObject` | overwrites −2.7 to −6.1 %, evicting −3.6 to −4.5 % |
+| A thread's stock of chunks is a pointer, a length and what is left: one compare | jemalloc's bins | `notl` −3.2 % |
+| A long value's last line is fetched for writing before it is streamed | | SETs of 1 to 16 KiB −2.8 to −6.3 % |
+| A bag of retired entries holds one type, a word each | | a third of the memory, time level |
+
+**The first eviction after a while.** Warming per eviction leaves a shard that seldom evicts without a
+head start; the base fetched the tails after every write. `rare10` to `rare10000` time the one
+evicting SET among so many overwrites:
+
+| evictions | that SET | | all operations |
+|---|---|---|---|
+| 1 in 10 | 443 → 448 ns | +1.8 % (−0.3 to +3.5) | |
+| 1 in 100 | 622 → 616 ns | +0.2 % (−1.9 to +2.3) | −0.8 % (−1.6 to +0.5) |
+| 1 in 1000 | 634 → 690 ns | +7.4 % (+4.7 to +9.0) | |
+| 1 in 10,000 | 1,075 → 1,181 ns | +8.7 % (+2.4 to +18.8) | −1.9 % (−3.1 to −0.7) |
+
+It is left at that: the two ways to win it back cost batches of evicting SETs more (below).
+
+### Connections and frames
+
+| change | result |
+|---|---|
+| A send that is taken whole completes without a completion (`CQE_SKIP_SUCCESS`, `MSG_WAITALL`) | one connection: one `io_uring_enter` a request, not two, −3.5 to −4.2 % CPU; 16 connections unpipelined +1.0 to +1.4 % |
+| Send buffers up to 1 MiB in all stay with a busy worker, trimmed each second | GETs of 4 KiB −6.1 % |
+| A connection's requests are cancelled by their user data | closing one with 6,000 idle: 819 → 51 µs |
+| The connections of a batch of completions are fetched ahead | 256 x 1: user time −7 to −12 %, total within noise |
+| Runs of GETs have a loop of their own; keys go through on the stack | in process, a frame of 16 GETs −24 %, 16 SETs −10 %, a batch of 16 −7.8 % |
+| HTTP answers are written into the connection's buffer | with the next row, GET −78 %, SET −54 % in process |
+| A head like the last one on that worker is told by comparing bytes, and only what differs is parsed (`Template`) | as inline caches of JavaScript engines and market data feeds do |
+| HTTP requests of several connections are warmed together | was missing since round 51. A GET that is in the CPU cache as it is takes 48 ns more |
+
+### Memory
+
+A cache below 128 MiB takes memory 256 KiB at a time, as more entries fit (round 38), and sat on
+4 KiB pages for it. The background thread now has the kernel make a huge page of every 2 MiB that is
+all in use (`MADV_COLLAPSE`, Linux 6.1), and splits it again when a part goes back. At 120 MiB
+evicting SETs take 11.3 % less time (8.8 to 14.5) and warmed GETs 11.0 % (9.1 to 12.1), for 125.7 MB
+resident in place of 125.4; on the whole server no difference was found.
+
+**Lengths that change.** What is freed at one length lies in a list that no other length can use. Until
+now only the background thread's tick, every 250 ms, turned such lists back into memory for all, and
+then up to 53 spans of 256 KiB at once. That left no holes for the entries to move into, so their
+copies took new memory; `rebalance` charged the entries for all of it, and for the pool that they had
+just filled once more. A cache whose lengths drift lost a quarter of its capacity that way, and `scan`
+at full speed four points. Now
+
+- at most 1/64 of what is resident moves at a time, and the next spans follow at once;
+- the slab wakes the background thread when it has to grow while its lists are long;
+- the budget is computed after the moving, and counts of the pool only what was in it when it last
+  could not serve a chunk;
+- a span is emptied when that frees 1/16 of what has to move (it was 1/8);
+- a huge page is made only after 4 s in which none was split, 5.5 % less time where lengths drift.
+
+| cache | misses | in use, MiB | resident at most, MiB |
+|---|---|---|---|
+| `scan`, 32 MiB, 4 shards, a tick every 50,000 requests | 55.0 → 51.1 % | 27.8 → 31.7 | 36.7 → 33.4 |
+| the same, every 10,000 | 51.2 → 51.1 % | 31.5 → 31.9 | 35.5 → 33.5 |
+| `turn`, the same, every 50,000 | 56.3 → 56.2 % | 30.1 → 31.1 | 41.4 → 31.7 |
+| `scan` on the server, 32 MiB | 52.1 to 55.1 → 51.2 % | 22 to 24 → 30.7 | 44 to 48 → 34 |
+| `drift`, 256 MiB | | 192 (128 at worst) → 242 (235) | 277 → 261 |
+
+`drift` itself takes 8 % longer (4.9 to 9.9), and so does the old code with a cache as full: it is the
+price of 26 % more in the cache, not of the moving. The mean resident size rises with it, 232 to
+258 MiB.
+
+Moving a little at a time also ends the stalls. A 64 MiB server, half SETs at a fixed rate, lengths
+going from 256 to 860 bytes and back in steps of 1.2 s; medians of the slices:
+
+| | p99 | p99.9 | worst p99 of a slice |
+|---|---|---|---|
+| 1 worker, 100,000 requests/s | 4.7 → 1.3 ms | 9.8 → 3.0 ms | 18.0 → 2.8 ms |
+| 2 workers, 200,000 requests/s, 4 runs | 3.8 to 6.0 → 0.8 to 2.8 ms | 8.4 to 10.9 → 2.8 to 5.1 ms | 8 to 16 → 2 to 38 ms |
+| 1 worker, one length | 0.53 → 0.35 ms | 2.4 → 2.0 ms | 4.5 → 1.9 ms |
+
+With two workers three of the four runs had one bad slice in the new build, 21 to 38 ms, and the fourth
+none. In the one run of the three that recorded it, the hypervisor had taken 60 ms of the CPUs' time
+during that slice, more than in any other.
+
+### Hit ratio: what one hit is worth
+
+An entry hit once moved to FREQUENT while one in 17 such entries proved wanted, whatever else the
+slot was good for. It is now worth what a slot in FREQUENT is worth: one promotion in 32 is a trial,
+of a one-hit entry or of an unhit tail that gets another pass, and one hit is enough while the first
+kind is hit at least four fifths as often as the second. Caches in CPUs settle such questions the
+same way, with a few sets that try the other policy (set dueling, DRRIP) or by learning which
+insertions pay (SHiP). And a ghost hit moves RECENT's target by the mean cost of an entry, no longer
+by that of the one that came back.
+
+Points of hit ratio against the base, in process:
+
+| traces | cells | mean | worst | best |
+|---|---|---|---|---|
+| 19 the change was made with (Meta, Twitter, Wikipedia, CloudPhysics) | 53 | +0.59 | −0.19 | +3.94 |
+| 18 it had not seen: Meta | 12 | +1.31 | +0.13 | +3.46 |
+| 18 it had not seen: Twitter | 24 | +0.80 | −0.25 | +7.44 |
+| `matrix.sh`, synthetic | 324 | 0.00 | −0.42 | +0.57 |
+
+The median of the unseen ones is +0.25, and 23 of the 36 gain more than 0.02 points, 3 lose as much. The
+best, Twitter's cluster 50 at 64 MiB, is no accident of one size: the base hit less there the larger
+the cache was, 50.2 % at 40 MiB and 46.0 % at 80, now 50.1 and 53.5 %. Of the gate's rows only `busy` at
+28 MB moves by more than 0.1, down 0.23, and is recorded so in `expected.txt`. An evicting SET takes
+1.6 % longer for it (0.6 to 2.9), a GET no longer. 40 bytes a shard, none an entry.
+
+### Tried and dropped
+
+| tried | result |
+|---|---|
+| AVX-512 for two buckets at once | slower than SSE2 on both |
+| Hash and key compare with AVX-512 and VAES | single GETs +75 %: a 64-byte load right after the key was written waits for the stores |
+| Building for `x86-64-v3` or `-v4` | nothing by itself |
+| A lookup that ends at the home bucket if nothing overflowed from it, counted in spare bits | at half load warmed GETs −5 %, but `varied` +3.1 %, `notl` +2.4 %; at 85 % load misses +43 % without a second switch |
+| **Pins without a barrier**: a slot stays set after an unpin and is taken back as a biased lock is, with `membarrier` | single GETs −4 to −25 %, the server nothing, as it pins once a batch. The review found a race: a flusher that slept between its barrier and its look at the slots could clear one another thread had meanwhile pinned at a newer epoch. Not worth its risk |
+| A shard mutex that spins 100 to 1,000 times | up to −15 % with 3 threads, up to +20 % with 6 on 3 CPUs |
+| Fetching the queues' front headers before the lookup of a write to a full shard, for the first eviction after a while | 1 in 1000: +2.5 % instead of +7.4 %; but batches of evicting SETs +1.1 % (0.8 to 1.5) |
+| The same only after a write that evicted nothing | no gain shown, and the batches +1.2 % (0.3 to 1.6) |
+| Warming victims at 1/0, 3/1, 8/4 or 12/6 places | the first worse, the others as 5/2 |
+| `prefetchw` for a victim's slot, header and chunk | not settled: level in the engine, −7 % (−23 to +10) on the server |
+| Units of 2 MiB for caches from 32 MiB | faster, but round 38 found that fewer entries fit |
+| Registered files, a registered ring, staggered receive buffers | nothing shown; send zero-copy, NAPI and bundles were not tried on loopback |
+| `max(idle, grown)` in `rebalance`; giving back 1/16 a tick | `scan` missed 53.7 % in place of 55.0, `busy` 3.8 points more in the one pair run; nothing. The cause is dealt with above |
+| Emptying a span for 1/8 of what moves, 1/32 or 1/64 | `zipf` 0.06 points worse; no better than 1/16 |
+| Splitting huge pages before `shed` gives back parts of them (`MADV_COLD`) | about 14 of 1,350 MiB, within the scatter |
+| Never admitting on one hit | Meta +2.6, Wikipedia's uploads −2.3, `lfu` −2.4, `loop` −2.5 |
+| A fixed RECENT of 10 % | Meta up to +2.7, `shift` −20, `turn` −15 |
+| Two to four ghosts a free slot, or older ghosts | +0.1 on real traces, `busy` −1.5 to −3.5 |
+
+### Read
+
+DPDK, folly, Velox, DuckDB, VPP, ClickHouse, Arm's optimized-routines, tcmalloc, jemalloc, SLUB's
+sheaves, OCaml 5's `major_gc.c`, Linux's `vmscan.c`, `memcontrol.c` and `io_uring`, LeanStore, upb,
+liburing's `proxy.c`, Go's `mgcpacer.go`, RocksDB's write buffer manager, HotSpot's biased locks,
+folly's asymmetric fences, liburcu, DRRIP and SHiP. OCaml puts what it is about to mark through a
+short queue, so that it has arrived by the time it is needed; the slot written by the next hold and
+the warming per eviction are both made after that. Go does not count its free heap as overhead, nor
+RocksDB memory that is on its way back, as `rebalance` now does not.
+
+### What is not covered
+
+- `Pages::shed` gives back parts of huge pages: RSS falls at once, the machine's free memory only when
+  it runs short. On a 2 GiB server whose values grow from 500 bytes to 200 KB the gap was 104 to
+  211 MiB, and is 26 with what moves above (one run).
+- On that server the peak still passes the capacity for a moment, 2,452 MiB (2,550 before).
+- Caches beyond 4 GiB: each time the background thread is woken it looks at every span, 4,096 a GiB.
+  At 4 GiB and 0.9 to 1.9 million SETs a second of changing length it takes 26 to 48 % of a CPU, and
+  took 25 to 45 % before.
+- The hit ratios in `bench/compare` and `bench/hitratio` were measured before this round.
+- aarch64: it compiles, and prefetches now, but nothing was measured there. No real network card.
