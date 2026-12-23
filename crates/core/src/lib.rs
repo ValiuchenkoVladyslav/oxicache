@@ -667,7 +667,7 @@ impl Cache {
     /// A lookup is three steps, each reading what the one before it asked
     /// memory for: hash the key and prefetch its buckets, compare them and
     /// prefetch the entry, compare the key. The steps of different keys
-    /// overlap as in a pipeline ([`STAGE`] keys apart: Chen et al.'s
+    /// overlap as in a pipeline (`STAGE` keys apart: Chen et al.'s
     /// software-pipelined prefetching), so the misses of a batch of any
     /// length overlap, and no more lines are in flight than the CPU's first
     /// level cache holds.
