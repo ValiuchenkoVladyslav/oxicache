@@ -5457,18 +5457,22 @@ in the CPU cache. Most of what follows takes such a wait away.
 | A bag of retired entries holds one type, a word each | | a third of the memory, time level |
 
 **The first eviction after a while.** Warming per eviction left a shard that seldom evicts without a head
-start; the base fetched the tails after every write. `rare1000` and `rare10000` time the one evicting SET
-among so many overwrites, against main (`5eddeef`):
+start; the base fetched the tails after every write. `rare100` to `rare10000` time the one evicting SET
+among so many overwrites, against main (`139b121`), 10 to 12 restarts:
 
-| evictions | that SET, warming per eviction only | as it is now | all operations |
-|---|---|---|---|
-| 1 in 1000 | −9.5 % (−12.7 to −7.3) | −11.6 % (−18.8 to −9.1) | −33 % |
-| 1 in 10,000 | +16.3 % (+6.9 to +24.3) | +1.8 % (−2.0 to +6.7) | −33 % |
+| evictions | that SET, with the tails' headers kept warm | as it is now |
+|---|---|---|
+| 1 in 100 | −17.8 % (−20.1 to −15.5) | −34.2 % (−35.6 to −33.1) |
+| 1 in 1000 | −13.4 % (−16.5 to −7.9) | −38.2 % (−41.9 to −35.9) |
+| 1 in 10,000 | +11.3 % (+5.9 to +16.4) | −14.0 % (−20.7 to −5.8), before −19.6 % (−23.7 to −12.0) |
 
-After 32 writes that evicted nothing, a write to a full shard keeps the headers of the next two of each
-queue in the CPU cache (`Queues::keep_warm`), and the eviction that ends the quiet prepares the new front.
-Taking the warming per eviction out instead is no better for that SET (−3.9, −3.9 and −0.3 % for this in
-three runs), and batches of evicting SETs are 13 % faster with it.
+Neither the victim's buckets and chunk nor the code, kept warm for a test, changed that. A time stamp
+moved from one point of the SET to the next in turn, one in each, showed where it waits: 200 to 290 ns, on
+main too, in the push of the new entry. It ends the youth of the entry 64 places back, whose slot and
+header are two misses, one after the other, and writes a slot whose line is long gone as well. So after 32
+writes that evicted nothing, one write in eight to a full shard now fetches these and the next victim
+(`Queues::keep_warm`). The quiet writes take as long as without (−1.7 %, −4.0 to +1.9), and so do
+batches of evicting SETs (+1.0 %, −1.0 to +1.8).
 
 ### Connections and frames
 
@@ -5532,13 +5536,17 @@ during that slice, more than in any other.
 ### Hit ratio
 
 The policy decides as before: without maintenance all 104 cells of 13 workloads at four sizes are the
-same as main's (`5eddeef`), to the hit. What is gained comes from the memory above. With the server's
-maintenance every 10,000 or 50,000 requests, at 8, 32 and 128 MiB, 78 cells gain 0.47 points on average
-over three seeds, most `scan` and `loop` at 32 MiB (+3.9) and the smallest cache (up to +2.2). Five were
-0.02 to 0.07 lower; with 14 other seeds one of them still is, `turn` at 32 MiB, every 10,000, by 0.038
-(± 0.014), two are higher and two undecided. `shift` at 32 MiB, every 50,000, is 0.003 lower with each
-seed. Main's process has 5 MiB more resident at its peak in that `turn` (76.4 and 71.3), which
-may be why.
+same as main's (`139b121`), to the hit. What is gained comes from the memory above. With the server's
+maintenance every 10,000 or 50,000 requests, at 8, 32 and 128 MiB, 78 cells gain 0.42 points on average
+over three seeds, most `scan` and `loop` at 32 MiB (+2.8 and +2.4) and the smallest cache (up to +1.9).
+
+Seven were lower, by 0.0004 to 0.041. With 14 other seeds six of them were run again: two are higher, one
+is undecided, and three still are lower, all at 32 MiB: `turn` by 0.046 (± 0.016) and `decay` by 0.013
+(± 0.012), both every 10,000 requests, and `shift` every 50,000 by 0.003. There the cache holds more than
+main's, 32.0 MiB for 31.4 in `decay`. The policy is not at its best at a constant size: main without
+maintenance, with all of 32 MiB, has 0.014 less in `decay` than with a budget that maintenance moves up
+and down, and 0.005 less in `shift`. That is what this cache now has, within 0.002. In `turn` it does not
+explain all.
 
 **One hit against a spared tail, taken out again.** An entry hit once moves to FREQUENT while one in 17
 such entries proves wanted. For a while this round compared them with what they push out instead: one
