@@ -17,7 +17,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::oneshot;
 
-use common::{Served, any, direct, serve, until};
+use common::{Line, Served, any, direct, line, serve, slow, until};
 
 const NAME: &str = "_oxicache._tcp.cache.test";
 /// Longer than any test: only a failure makes for a lookup.
@@ -474,4 +474,43 @@ async fn a_server_that_refuses_the_token_keeps_its_zone() {
         assert!(start.elapsed() < Duration::from_secs(20));
         tokio::time::sleep(TICK).await;
     }
+}
+
+/// A server that was off the records while keys changed was used as soon as it was
+/// back, and gave out what it had kept.
+#[tokio::test]
+async fn a_server_that_joins_again_is_told_before_it_is_used() {
+    let bind = |zone| Served::bind_with(any(), zone, Options::new(b"t".to_vec()));
+    let (a, b) = (bind("a"), bind("b"));
+    let (via, set) = line(b.addr()).await;
+    let via = slow(via, Duration::from_millis(200)).await;
+    let records = |ports: &[u16]| Records::Ports(ports.to_vec(), 3600);
+    let ns = NameServer::start(records(&[a.addr().port(), via.port()])).await;
+    let dns = ns.dns().refresh(TICK).remove_after(NonZeroU32::MIN);
+    let c = Cluster::builder(dns, |_, _| Tcp::new("t"))
+        .zone("b")
+        .failover(Failover {
+            failures: NonZeroU32::MIN,
+            retry: NEVER,
+        })
+        .connect()
+        .await
+        .unwrap();
+    c.set("k", "old").await.unwrap();
+    c.flush().await;
+    set.send_replace(Line::Cut);
+    while c.live().len() > 1 {
+        let _ = c.get::<String>("nothing").await;
+    }
+    c.del("k").await.unwrap();
+    ns.set(records(&[a.addr().port()]));
+    until(|| !format!("{c:?}").contains(&b.name)).await;
+
+    set.send_replace(Line::Up);
+    ns.set(records(&[a.addr().port(), via.port()]));
+    // At the first moment it is used.
+    while c.live().len() < 2 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(c.get::<String>("k").await.unwrap(), None);
 }

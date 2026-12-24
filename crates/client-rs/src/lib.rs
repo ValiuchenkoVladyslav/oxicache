@@ -562,6 +562,10 @@ impl Failure {
         matches!(self, Self::Io(std::io::ErrorKind::ConnectionRefused, _))
     }
 
+    fn is_timeout(&self) -> bool {
+        matches!(self, Self::Io(std::io::ErrorKind::TimedOut, _))
+    }
+
     /// Whether no reconnect can fix it: once seen, the client is dead and
     /// every call fails with it.
     fn is_fatal(&self) -> bool {
@@ -1307,11 +1311,13 @@ impl Client {
     /// See a request that [`start`](Self::start) took on through.
     ///
     /// It is re-issued once if its connection is lost and it was never
-    /// written or is a read. With `once` an unsent one is handed back instead, for
-    /// the caller to see whether a later request may overtake it. A write or delete that may have
-    /// reached the server is not repeated, so its answer is never one its own
-    /// first copy caused. Only a read keeps a copy of its body for that (a
-    /// key, inline); an unsent request's body comes back from the connection.
+    /// written or is a read. With `once` an unsent one is handed back instead,
+    /// for the caller to see whether a later request may overtake it, and a
+    /// read is not repeated if the connection fell silent. A write or delete
+    /// that may have reached the server is not repeated, so its answer is never
+    /// one its own first copy caused. Only a read keeps a copy of its body for
+    /// that (a key, inline); an unsent request's body comes back from the
+    /// connection.
     pub(crate) async fn finish(
         &self,
         started: Started,
@@ -1330,6 +1336,9 @@ impl Client {
             },
         };
         let again = match answered(reply).await {
+            // One that said nothing for so long is not waited for twice if
+            // there may be others to ask.
+            Ok(Err(Error::Closed)) if once && conn.lost().is_some_and(|f| f.is_timeout()) => None,
             Ok(Err(Error::Closed)) => read,
             Ok(res) => return Ok(res),
             Err(Unsent(Some(body))) if once => return Err(Moved(body)),

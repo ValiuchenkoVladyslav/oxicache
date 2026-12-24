@@ -195,7 +195,15 @@ class HttpTransport implements Transport {
     };
   }
 
-  async request(frame: Uint8Array, to?: ServerId): Promise<Reply> {
+  request(frame: Uint8Array, to?: ServerId): Promise<Reply> {
+    return this.send(frame, to, this.silenceMs);
+  }
+
+  private async send(
+    frame: Uint8Array,
+    to: ServerId | undefined,
+    silenceMs: number,
+  ): Promise<Reply> {
     if (this.closed) throw this.closed;
     // The token travels as a header, so an AUTH frame is a caller bug.
     const op = frame[0] as Op;
@@ -216,7 +224,7 @@ class HttpTransport implements Transport {
     // `fetch` rejects with the reason it is aborted for.
     const within = (bytes: number) => {
       // Past 2^31-1 `setTimeout` does not wait at all.
-      const ms = Math.min(this.silenceMs + timeToSend(bytes), 2147483647);
+      const ms = Math.min(silenceMs + timeToSend(bytes), 2147483647);
       return deadline(ms, () => abort.abort(timedOut(this.base, ms)));
     };
     let callOff = within(frame.length);
@@ -248,8 +256,9 @@ class HttpTransport implements Transport {
     return reply;
   }
 
-  async ping(): Promise<void> {
-    await this.request(encodePingFrame());
+  async ping(ms = this.silenceMs): Promise<void> {
+    const silenceMs = Math.min(ms, this.silenceMs);
+    await this.send(encodePingFrame(), undefined, silenceMs);
   }
 
   get identity(): Identity | null {

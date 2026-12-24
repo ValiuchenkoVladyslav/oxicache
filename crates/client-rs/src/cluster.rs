@@ -275,6 +275,8 @@ fn node(open: &Open, addr: &Addr, news: &Arc<Notify>, who: Option<Who>) -> Arc<N
 /// A server with a place on its zone's ring.
 pub(crate) struct Seat {
     pub(crate) name: Box<str>,
+    /// Which it is of those a change was sent to: see [`Changes`].
+    pub(crate) bit: u32,
     pub(crate) zone: Box<str>,
     /// The number the client gave who it is: what is sent to it goes to this
     /// server, or nowhere ([`Client::start`]).
@@ -510,17 +512,45 @@ impl Inner {
     }
 
     /// The server that stood in for `down` at home while `key` could not go there,
-    /// and its place.
+    /// if any did, and its place: the first that `has` it, as far as is known. Those
+    /// that are down by now, but may have, are added to `skipped`.
     pub(crate) fn stand_in<'a>(
         &self,
         view: &'a View,
         down: &Seat,
         key: &[u8],
+        has: impl Fn(&Seat) -> bool,
+        skipped: &mut Vec<Arc<Seat>>,
     ) -> Option<(usize, &'a Arc<Seat>)> {
         let zone = view.zones.get(HOME)?;
-        let is_other = |i: usize| zone.seats[i].name != down.name && zone.seats[i].node.is_up();
-        let at = zone.locate(key, is_other).filter(|&at| is_other(at))?;
+        let is_it = |seat: &Seat| seat.name != down.name && seat.node.is_up() && has(seat);
+        let start = skipped.len();
+        let at = zone.locate(key, |i| {
+            let seat = &zone.seats[i];
+            let is_new = !skipped[start..].iter().any(|s| Arc::ptr_eq(s, seat));
+            if seat.name != down.name && !seat.node.is_up() && is_new {
+                skipped.push(seat.clone());
+            }
+            is_it(seat)
+        });
+        let at = at.filter(|&at| is_it(&zone.seats[at]))?;
         Some((at, &zone.seats[at]))
+    }
+
+    /// The servers of the zone of `seat` that `key` would go to before it.
+    pub(crate) fn passed(&self, view: &View, seat: &Seat, key: &[u8]) -> Vec<Arc<Seat>> {
+        let mut passed: Vec<Arc<Seat>> = Vec::new();
+        if let Some(zone) = view.zones.iter().find(|z| z.name == seat.zone) {
+            zone.locate(key, |i| {
+                let other = &zone.seats[i];
+                let is_it = other.name == seat.name;
+                if !is_it && !passed.iter().any(|s| Arc::ptr_eq(s, other)) {
+                    passed.push(other.clone());
+                }
+                is_it
+            });
+        }
+        passed
     }
 
     /// The zone to read from, up or not: the one given, or the fastest that is
@@ -590,10 +620,20 @@ impl Inner {
         }
     }
 
-    /// `node` answered. If it was down, it is told what it has missed.
+    /// `node` answered. If it was down, it is told what it has missed, ahead of
+    /// what it is asked once it is used.
     pub(crate) fn answered(self: &Arc<Self>, node: &Node) {
+        // If it is another server by now, that one missed something else.
+        let is_it = |seat: &Arc<Seat>| node.client.who().is_some_and(|w| w.number == seat.who);
+        let seat = || self.with_view(|v| v.seat_of(node).cloned().filter(is_it));
+        if !node.is_up()
+            && let Some(seat) = seat()
+        {
+            self.tell_all(&seat);
+        }
+        // What it missed since, or if it was dropped just now, nobody else tells.
         if node.answered()
-            && let Some(seat) = self.with_view(|v| v.seat_of(node).cloned())
+            && let Some(seat) = seat()
         {
             self.replay(&seat.name, true, &Ticket::new(self));
         }
@@ -666,6 +706,7 @@ impl Inner {
                 names.insert(who.identity.name.clone()).then(|| {
                     Arc::new(Seat {
                         name: who.identity.name.clone(),
+                        bit: self.changes.bit(&who.identity.name),
                         zone: who.identity.zone.clone(),
                         who: who.number,
                         node: node.clone(),
@@ -674,6 +715,14 @@ impl Inner {
             })
             .collect();
         let view = Arc::new(View::new(nodes, seats));
+        // One that has just joined answered then, but was not told what it had
+        // missed if it was here before.
+        let is_new = |seat: &&Arc<Seat>| !old.nodes.iter().any(|n| Arc::ptr_eq(n, &seat.node));
+        for seat in view.seats.iter().filter(is_new) {
+            if seat.node.is_up() {
+                self.tell_all(seat);
+            }
+        }
         *self.view.write().unwrap_or_else(PoisonError::into_inner) = view.clone();
         // One that missed something may be at another address, or in the place it
         // had before.
@@ -1101,9 +1150,10 @@ impl Builder {
 
     /// Have every write and delete wait until that many zones have confirmed it,
     /// and fail with [`Error::Unconfirmed`] if they do not: the zones that did
-    /// have it all the same, and the app can ask again. That is for a process
-    /// that may end before what a zone missed can be made up for, such as a
-    /// Lambda; see [`Cluster`].
+    /// have it all the same, and the app can ask again. If the zone the client
+    /// reads from is what failed, the error is the one it failed with. This is
+    /// for a process that may end before what a zone missed can be made up for,
+    /// such as a Lambda; see [`Cluster`].
     ///
     /// Without this a write waits for the zone it will be read from, and a delete
     /// for every zone that is up.

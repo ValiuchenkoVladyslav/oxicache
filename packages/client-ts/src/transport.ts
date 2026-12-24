@@ -115,8 +115,11 @@ export interface Transport {
    * it rejects with `MovedError`, before the request is sent if the transport
    * knows by then. A server that does not say who it is rejects with
    * `IdentityError`.
+   *
+   * With `once`, a read is not sent again after its server said nothing for too
+   * long: there may be others to ask.
    */
-  request(frame: Uint8Array, to?: ServerId): Promise<Reply>;
+  request(frame: Uint8Array, to?: ServerId, once?: boolean): Promise<Reply>;
   /** Who the server said it is, the last time it did; `null` if it has not
    * answered yet. */
   readonly identity: Identity | null;
@@ -126,8 +129,12 @@ export interface Transport {
    * another waits for its answer.
    */
   readonly ordered?: boolean;
-  /** Round-trip an empty request; resolves once the server has answered. */
-  ping(): Promise<void>;
+  /**
+   * Round-trip an empty request; resolves once the server has answered. Nobody
+   * waits longer than `ms` for it, if given: a transport where each request is
+   * its own (`http`) should give it up then.
+   */
+  ping(ms?: number): Promise<void>;
   /** Whether requests can still be made. */
   readonly isOpen: boolean;
   /**

@@ -88,7 +88,8 @@ export type ClusterOptions = ClusterServers & {
    * How many zones have to confirm a `set`, `del`, `expire` or `persist`, alone
    * or in a batch, before it is done: at least that many, the one this client
    * reads from among them, or `"all"`. If fewer do it fails with an
-   * `UnconfirmedError`, and the application can repeat it.
+   * `UnconfirmedError`, or if the one it reads from failed, with the error of
+   * that. The application can repeat it.
    *
    * Left out, a write waits for one zone and a `del` for all that are up. What
    * the others miss this client remembers and deletes there once they answer

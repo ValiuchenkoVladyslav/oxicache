@@ -610,6 +610,9 @@ describe("who the servers are", () => {
     expect(await c.get("k")).toBe(1);
     await expect(c.incr("k")).rejects.toBeInstanceOf(IdentityError);
     await expect(c.batch([op.incr("k")])).rejects.toBeInstanceOf(IdentityError);
+    await expect(
+      c.takeTokens([{ key: "t", capacity: 1, refillEveryMs: 1000 }]),
+    ).rejects.toBeInstanceOf(IdentityError);
     second.who = { name: "o", zone: "b", instance: "2" };
     await until(() => c.live().length === 3);
     expect(c.nodeIn("a", "k")).toBe("n");

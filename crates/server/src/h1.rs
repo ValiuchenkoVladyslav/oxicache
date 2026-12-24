@@ -1600,4 +1600,79 @@ mod tests {
         );
         assert_eq!(out.matches("connection: close").count(), 1);
     }
+
+    /// The `close_notify` after the last answer finds no room if a peer that
+    /// does not read has let that answer fill the socket: the wait for it
+    /// ends all the same.
+    #[test]
+    fn a_close_notify_without_room_is_bounded() {
+        use std::io::{Read, Write};
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+
+        /// Wait until there is more than `before` to read, and say how much;
+        /// `None` if no more comes.
+        fn unread(c: &UnixStream, before: libc::c_int) -> Option<libc::c_int> {
+            let mut n = 0;
+            (0..1000).find_map(|_| {
+                std::thread::sleep(Duration::from_millis(1));
+                // SAFETY: writes to a live `c_int`.
+                unsafe { libc::ioctl(c.as_raw_fd(), libc::FIONREAD, &raw mut n) };
+                (n > before).then_some(n)
+            })
+        }
+
+        // A connection closed after `n` answers that nobody reads; `None` if
+        // there is no room for so many.
+        let closed_after = |n: usize| {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let server_end = socket2::SockRef::from(&server);
+            server_end.set_send_buffer_size(4 << 10).unwrap();
+            WORKERS.adopt(NewConn {
+                fd: server.into(),
+                front: front_id(),
+                tls: Some(crate::tls::testing::server()),
+                session: Box::new(H1::new(
+                    Echo,
+                    None,
+                    Instant::now() + Duration::from_secs(3600),
+                )),
+            });
+            let (connector, name) = crate::tls::testing::client();
+            let config = connector.config().clone();
+            let mut tls = rustls::ClientConnection::new(config, name).unwrap();
+            let mut c = rustls::Stream::new(&mut tls, &mut client);
+            let early = b"GET /early HTTP/1.1\r\nhost: x\r\n\r\n";
+            // Read with the session tickets, which come before it.
+            c.write_all(early).unwrap();
+            let want = b"HTTP/1.1 404 Not Found\r\ncontent-length: 5\r\n\r\nearly";
+            let mut answer = [0; 50];
+            c.read_exact(&mut answer).unwrap();
+            assert_eq!(&answer, want);
+            let mut have = 0;
+            for _ in 0..n {
+                c.write_all(early).unwrap();
+                have = unread(c.sock, have)?;
+            }
+            c.write_all(b"GET /close HTTP/1.1\r\nhost: x\r\n\r\n")
+                .unwrap();
+            Some(client)
+        };
+        // For one of them the last answer is the one that fills the socket.
+        let conns: Vec<_> = (0..1000).map_while(closed_after).collect();
+        assert!(conns.len() > 1);
+        let end = Instant::now() + 4 * LINGER;
+        for (n, c) in conns.iter().enumerate() {
+            let mut fd = libc::pollfd {
+                fd: c.as_raw_fd(),
+                events: 0,
+                revents: 0,
+            };
+            let left = end.saturating_duration_since(Instant::now()).as_millis();
+            // SAFETY: one live `pollfd`.
+            let ready = unsafe { libc::poll(&mut fd, 1, left as libc::c_int) };
+            assert_eq!(ready, 1, "still open after {n} answers");
+            assert_ne!(fd.revents & libc::POLLHUP, 0);
+        }
+    }
 }
