@@ -224,11 +224,11 @@ export class Member {
   }
 
   /** Have the server answer, and be the one it was given as. That alone does not
-   * have it used: see {@link answered}. */
-  async ping(): Promise<void> {
+   * have it used: see {@link answered}. It may be given up after `ms`. */
+  async ping(ms?: number): Promise<void> {
     const t = await this.connect();
     const start = performance.now();
-    await t.ping();
+    await t.ping(ms);
     this.took(performance.now() - start);
     const { given, addr } = this.server;
     const is = t.identity;
@@ -254,7 +254,7 @@ export class Member {
     const late = new Promise<false>((resolve) => {
       timer = setTimeout(() => resolve(false), JOIN_TIMEOUT_MS);
     });
-    const answered = this.ping().then(
+    const answered = this.ping(JOIN_TIMEOUT_MS).then(
       () => true,
       () => false,
     );
@@ -270,14 +270,11 @@ export class Member {
     if (ms < this.fastest) this.fastest = ms;
   }
 
-  /** The server answered something: it is up and past failures are forgiven.
-   * Whether it was down. */
-  answered(): boolean {
+  /** The server answered something: it is up and past failures are forgiven. */
+  answered(): void {
     this.silent = null;
     this.failures = 0;
-    const wasUp = this.isUp;
     this.isUp = true;
-    return !wasUp;
   }
 
   /** Drop a dead transport, keeping its setbacks counted, so that the next
@@ -458,11 +455,14 @@ export class Servers {
   /** Asked when a server is dropped: it may be elsewhere now. */
   private watcher: Watcher | null = null;
   /** Have a server that answers a ping, but is not used yet, told what it has
-   * missed, all but the last of it done; whether that worked. */
+   * missed so far; whether that worked. */
   onReturn: ((seat: Seat) => Promise<boolean>) | null = null;
-  /** The servers called `names` are used, some of them only now; whether they
-   * have answered just now. */
-  onUse: ((names: readonly string[], answered: boolean) => void) | null = null;
+  /** A server has answered and is about to be used: what it is told at once goes
+   * ahead of what it is asked then. */
+  onAnswer: ((seat: Seat) => void) | null = null;
+  /** The servers called `names` are used, some of them perhaps at another
+   * address. */
+  onUse: ((names: readonly string[]) => void) | null = null;
 
   constructor(
     servers: readonly Server[],
@@ -589,12 +589,34 @@ export class Servers {
   }
 
   /** The server that stood in for the one called `name` at home while `key` could
-   * not go there, if any did. */
-  standIn(name: string, key: Uint8Array): Seat | null {
+   * not go there, if any did: the first that `has` it, as far as is known. And
+   * those that are down by now, but may have. */
+  standIn(
+    name: string,
+    key: Uint8Array,
+    has: (seat: Seat) => boolean,
+  ): Omit<Place, "isOwn"> {
     const { home } = this;
-    const isOther = (s: Seat) => s.name !== name && s.member.isUp;
+    const skipped = new Set<Seat>();
+    const isOther = (s: Seat) => {
+      if (s.name !== name && !s.member.isUp) skipped.add(s);
+      return s.name !== name && s.member.isUp && has(s);
+    };
     const seat = home && locate(home, key, isOther);
-    return seat !== null && isOther(seat) ? seat : null;
+    const isThere = seat !== null && isOther(seat);
+    return { seat: isThere ? seat : null, skipped: [...skipped] };
+  }
+
+  /** The servers of the zone of `seat` that `key` would go to before it. */
+  passed(seat: Seat, key: Uint8Array): Seat[] {
+    const zone = this.view.zones.find((z) => z.name === seat.zone);
+    const passed = new Set<Seat>();
+    const isIt = (s: Seat) => {
+      if (s.name !== seat.name) passed.add(s);
+      return s.name === seat.name;
+    };
+    if (zone !== undefined) locate(zone, key, isIt);
+    return [...passed];
   }
 
   /** The zone to read from, up or not: the one given, or the fastest that is
@@ -679,7 +701,8 @@ export class Servers {
     try {
       transport = member.live() ?? (await member.connect());
       const start = transport.ordered ? 0 : performance.now();
-      const reply = await transport.request(frame, seat);
+      const once = this.view.zones.length > 1;
+      const reply = await transport.request(frame, seat, once);
       if (!transport.ordered) member.took(performance.now() - start);
       this.answered(member);
       return reply;
@@ -704,17 +727,27 @@ export class Servers {
     const { member } = seat;
     member.begin();
     try {
-      return await (await member.connect()).request(frame, seat);
+      const transport = member.live() ?? (await member.connect());
+      return await transport.request(frame, seat);
     } finally {
       member.end();
     }
   }
 
-  /** `member` answered. If it was down, it is told what it has missed. */
+  /** `member` answered. If it was down, it is told what it has missed, unless it
+   * is another server by now. */
   private answered(member: Member): void {
-    if (!member.answered()) return;
-    const seat = this.view.seats.find((s) => s.member === member);
-    if (seat !== undefined) this.onUse?.([seat.name], true);
+    const seat = member.isUp ? undefined : this.seatOf(member);
+    if (seat !== undefined) this.onAnswer?.(seat);
+    member.answered();
+  }
+
+  /** The place of `member`, if it is still the server that has it. */
+  private seatOf(member: Member): Seat | undefined {
+    const { who } = member;
+    return this.view.seats.find(
+      (s) => s.member === member && who !== null && isSame(who, s),
+    );
   }
 
   /**
@@ -868,13 +901,12 @@ export class Servers {
       });
     }
     this.keep();
+    const used = seats.filter((s) => s.member.isUp);
+    // One that has joined has answered, and may have been here before.
+    for (const s of used) if (fresh.includes(s.member)) this.onAnswer?.(s);
     // One that missed something may be at another address, or in the place it had
     // before.
-    const used = seats.filter((s) => s.member.isUp);
-    this.onUse?.(
-      used.map((s) => s.name),
-      false,
-    );
+    this.onUse?.(used.map((s) => s.name));
   }
 
   /** Which of the members `all` is the server called `name`, or why none is. */
@@ -951,7 +983,10 @@ export class Servers {
       m.askAt = now + Math.max(this.retryMs, 2 * JOIN_TIMEOUT_MS);
       this.returned(m).then(async (isBack) => {
         if (isBack) return this.settle();
-        m.askAt = now + this.retryMs;
+        // With a moment between two: nothing under way then keeps a process that
+        // is done from ending.
+        const soon = performance.now() + RETRY_MIN_MS;
+        m.askAt = Math.max(now + this.retryMs, soon);
         this.keep();
       });
     }
@@ -963,9 +998,9 @@ export class Servers {
   private async returned(m: Member): Promise<boolean> {
     if (!(await m.isThere())) return false;
     // If it is another server by now, that one missed something else.
-    const seat = this.view.seats.find((s) => s.member === m);
-    if (seat !== undefined && m.who !== null && isSame(m.who, seat))
-      if ((await this.onReturn?.(seat)) === false) return false;
+    const seat = this.seatOf(m);
+    if (seat !== undefined && (await this.onReturn?.(seat)) === false)
+      return false;
     this.answered(m);
     return true;
   }

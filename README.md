@@ -307,7 +307,8 @@ A client that is told no zone reads from the one that has answered fastest so fa
 
 `confirm` is how many zones have to confirm a `set`, `del`, `expire` or `persist`: a number, or all of them
 (`.confirm(Confirm::All)`, `confirm: "all"`). If fewer do, the call fails with `Error::Unconfirmed` or an
-`UnconfirmedError` that names the zones that are missing, and can be repeated. Ask for all in a process
+`UnconfirmedError` that names the zones that are missing, and can be repeated. If the zone the client reads
+from is what failed, the error is that server's own, such as a lost connection. Ask for all in a process
 that ends with the request, as in a Lambda: it is not there later to
 [make up for what a server missed](#when-something-fails). While a zone is down every such call fails.
 
@@ -350,8 +351,10 @@ lease, which asks one zone only.
 
 A server is taken for down at once if it refuses the connection, and else after `failures` in a row. One
 that says nothing for 5 s while calls wait for it has failed too, as one that lost its power or its network
-does; set the limit with `Tcp::silence` or `silenceMs`. The calls that find that out wait that long. After
-that none goes there: a ping every `retry` finds out when it is back.
+does; set the limit with `Tcp::silence` or `silenceMs`. The calls that find that out wait that long;
+with one zone a read is sent once more over TCP, to the same server, and can wait twice as long or more.
+After that none goes there, unless no other server can take it, as with a counter while the whole home zone
+hangs: each of those waits as long. A ping every `retry` finds out when the server is back.
 
 **A server that comes back** is empty, or has missed changes if only the network was cut. A client remembers
 the keys of every write and delete that a server did not confirm, up to 32 MiB of them. Once the server

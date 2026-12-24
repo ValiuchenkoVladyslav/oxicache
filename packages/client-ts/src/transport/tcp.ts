@@ -31,6 +31,7 @@ import {
   IdentityError,
   isAnswer,
   isSame,
+  isTimeout,
   MovedError,
   SILENCE_MS,
   StatusError,
@@ -123,6 +124,8 @@ interface Pending {
   retry: boolean;
   /** The server it is meant for, if not whichever is there. */
   to?: ServerId | undefined;
+  /** Whether it is not to wait a second time for a server that says nothing. */
+  once?: boolean;
 }
 
 const utf8 = new TextDecoder();
@@ -374,12 +377,15 @@ class Link {
       const oldest = this.pending[this.head];
       if (oldest === undefined) {
         this.clock = undefined;
+        this.heard = false;
         this.quiet = 0;
         return;
       }
       this.quiet = this.heard ? 0 : this.quiet + 1;
       this.heard = false;
-      const limit = this.silenceMs + timeToSend(oldest.frame.length);
+      // In whole seconds: a fraction would cost one look more.
+      const more = Math.floor(timeToSend(oldest.frame.length) / 1_000) * 1_000;
+      const limit = this.silenceMs + more;
       if ((this.quiet - 1) * ms < limit) {
         this.clock = this.look();
         return;
@@ -591,10 +597,10 @@ export class TcpTransport implements Transport {
     await this.request(encodePingFrame());
   }
 
-  request(frame: Uint8Array, to?: ServerId): Promise<Reply> {
+  request(frame: Uint8Array, to?: ServerId, once = false): Promise<Reply> {
     if (this.dead) return Promise.reject(this.dead);
     return new Promise((resolve, reject) => {
-      this.enqueue({ frame, resolve, reject, retry: true, to });
+      this.enqueue({ frame, resolve, reject, retry: true, to, once });
     });
   }
 
@@ -620,12 +626,12 @@ export class TcpTransport implements Transport {
       this.link = null;
       this.setbackCount++;
     }
+    const isSilent = isTimeout(err.cause);
     for (const [i, p] of waiting.entries()) {
       const op = p.frame[0];
-      if (
-        p.retry &&
-        (i >= written || op === Op.Get || op === Op.Ttl || op === Op.Ping)
-      ) {
+      const isRead = op === Op.Get || op === Op.Ttl || op === Op.Ping;
+      const isAgain = isRead && !(isSilent && p.once);
+      if (p.retry && (i >= written || isAgain)) {
         p.retry = false;
         this.enqueue(p);
       } else {

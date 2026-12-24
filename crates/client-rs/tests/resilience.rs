@@ -9,10 +9,9 @@ use std::time::{Duration, Instant};
 
 use oxicache_client::{Batch, Cluster, Confirm, Error, Expiry, Failover, Lease, Tcp};
 use oxicache_server::Options;
-use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
-use common::{Served, any, direct, slow, until};
+use common::{Line, Served, any, direct, line, slow, until};
 
 const HOUR: Duration = Duration::from_secs(3600);
 const MINUTE: Duration = Duration::from_secs(60);
@@ -59,43 +58,6 @@ async fn held(addrs: &[SocketAddr], key: &str) -> Vec<Option<String>> {
 
 fn all(value: Option<&str>, n: usize) -> Vec<Option<String>> {
     vec![value.map(Into::into); n]
-}
-
-/// A way to a server.
-#[derive(Clone, Copy, PartialEq)]
-enum Line {
-    Up,
-    /// Connections are taken, and nothing comes of them.
-    Hung,
-    /// Every connection is closed at once.
-    Cut,
-}
-
-/// A way to `to`, and what sets how it is.
-async fn line(to: SocketAddr) -> (SocketAddr, watch::Sender<Line>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let set = watch::Sender::new(Line::Up);
-    let line = set.subscribe();
-    tokio::spawn(async move {
-        loop {
-            let (mut client, _) = listener.accept().await.unwrap();
-            let mut line = line.clone();
-            tokio::spawn(async move {
-                let was = *line.borrow_and_update();
-                if was == Line::Up {
-                    let mut server = TcpStream::connect(to).await.unwrap();
-                    tokio::select! {
-                        _ = tokio::io::copy_bidirectional(&mut client, &mut server) => return,
-                        _ = line.wait_for(|&l| l != Line::Up) => {}
-                    }
-                }
-                // Not one that hung goes on later.
-                let _ = line.wait_for(|&l| l != Line::Hung).await;
-            });
-        }
-    });
-    (addr, set)
 }
 
 /// How long the server at `addr` keeps `key`.
@@ -645,4 +607,530 @@ async fn a_busy_client_gets_its_server_back() {
     let took = start.elapsed();
     writers.iter().for_each(|w| w.abort());
     assert!(took < Duration::from_secs(2), "{took:?}");
+}
+
+/// The servers at `addrs`, each behind a way of its own.
+async fn lines(addrs: &[SocketAddr]) -> (Vec<SocketAddr>, Vec<watch::Sender<Line>>) {
+    let (mut vias, mut sets) = (Vec::new(), Vec::new());
+    for &addr in addrs {
+        let (via, set) = line(addr).await;
+        vias.push(via);
+        sets.push(set);
+    }
+    (vias, sets)
+}
+
+/// Ask for one key after the other until only `n` servers are used.
+async fn find_out(c: &Cluster, n: usize) {
+    let mut keys = (0..1000).map(|i| format!("nothing:{i}"));
+    while c.live().len() != n {
+        let key = keys.next().expect("they are asked");
+        let _ = c.get::<String>(key).await;
+    }
+}
+
+/// A key whose server is the one called `name`.
+fn key_of(c: &Cluster, name: &str) -> String {
+    let mut keys = (0..).map(|i| format!("key:{i}"));
+    keys.find(|k| c.node_for(k) == name).unwrap()
+}
+
+/// The first of two servers to come back was told of a delete, and with that it
+/// passed for done: the other one kept the old value, and gave it out.
+#[tokio::test]
+async fn a_delete_reaches_each_of_two_servers_that_missed_it() {
+    let (servers, addrs) = each(&["a", "a", "a"]);
+    let (vias, sets) = lines(&addrs).await;
+    let c = client(&vias, "a").await;
+    sets[0].send_replace(Line::Cut);
+    find_out(&c, 2).await;
+    let keys = (0..300).map(|i| format!("key:{i}"));
+    let of_second: Vec<_> = keys.filter(|k| c.node_for(k) == servers[1].name).collect();
+    sets[0].send_replace(Line::Up);
+    until(|| c.live().len() == 3).await;
+    // The second stands in for the first with it.
+    let key = of_second.iter().find(|k| c.node_for(k) == servers[0].name);
+    let key = key.unwrap();
+
+    for (first, last) in [(1, 0), (0, 1)] {
+        for &addr in &addrs[..2] {
+            direct(addr).await.set(key, "old").await.unwrap();
+        }
+        sets[0].send_replace(Line::Cut);
+        sets[1].send_replace(Line::Cut);
+        find_out(&c, 1).await;
+        c.del(key).await.unwrap();
+        for (back, live) in [(first, 2), (last, 3)] {
+            sets[back].send_replace(Line::Up);
+            until(|| c.live().len() == live).await;
+            c.flush().await;
+        }
+        assert_eq!(held(&addrs, key).await, all(None, 3), "{first} first");
+    }
+}
+
+/// What a neighbour did with a key passed for something its own server had seen.
+#[tokio::test]
+async fn a_server_forgets_what_its_neighbour_changed() {
+    let (servers, addrs) = each(&["a", "a", "b"]);
+    let (via, set) = line(addrs[0]).await;
+    let c = client(&[via, addrs[1], addrs[2]], "a").await;
+    let key = &key_of(&c, &servers[0].name);
+    for change in ["count", "take", "lock"] {
+        direct(addrs[0]).await.set(key, "old").await.unwrap();
+        set.send_replace(Line::Cut);
+        find_out(&c, 2).await;
+        c.set(key, 100).await.unwrap();
+        match change {
+            "count" => assert_eq!(c.incr(key, 1).await.unwrap(), 101),
+            "take" => assert_eq!(c.getdel::<i64>(key).await.unwrap(), Some(100)),
+            _ => {
+                c.del(key).await.unwrap();
+                assert!(c.set(key, 7).if_absent().await.unwrap());
+            }
+        }
+        set.send_replace(Line::Up);
+        until(|| c.live().len() == 3).await;
+        c.flush().await;
+        assert_eq!(held(&addrs, key).await, all(None, 3), "{change}");
+    }
+}
+
+/// A server was told the last it had missed in one batch, and used with whatever
+/// did not fit into that.
+#[tokio::test]
+async fn a_server_is_told_all_it_has_missed_before_it_is_used() {
+    const KEYS: usize = 9000;
+    let (_servers, addrs) = each(&["a", "b"]);
+    let (via, set) = line(addrs[1]).await;
+    let via = slow(via, Duration::from_millis(500)).await;
+    let failover = Failover {
+        failures: NonZeroU32::MIN,
+        retry: RETRY,
+    };
+    let tcp = |_: &str, _| Tcp::new("t").silence(Duration::from_millis(2500));
+    let c = Cluster::builder([addrs[0], via], tcp)
+        .zone("b")
+        .failover(failover)
+        .connect()
+        .await
+        .unwrap();
+    let mut old = Batch::new();
+    for i in 0..KEYS {
+        old.set(i.to_string(), 1).unwrap();
+    }
+    let (in_a, in_b) = (direct(addrs[0]).await, direct(addrs[1]).await);
+    in_b.batch(old).await.unwrap();
+    set.send_replace(Line::Cut);
+    find_out(&c, 1).await;
+    c.set("first", 1).await.unwrap();
+    set.send_replace(Line::Up);
+    // Being told of that one it misses more.
+    while in_a.get::<i64>("first").await.unwrap().is_some() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let mut gone = Batch::new();
+    for i in 0..KEYS {
+        gone.del(i.to_string());
+    }
+    c.batch(gone).await.unwrap();
+    until(|| c.live().len() == 2).await;
+    let mut read = Batch::new();
+    let slots: Vec<_> = (0..KEYS).map(|i| read.get::<i64>(i.to_string())).collect();
+    let out = c.batch(read).await.unwrap();
+    let back = slots.iter().filter(|&&s| out.get(s).unwrap().is_some());
+    assert_eq!(back.count(), 0);
+}
+
+/// With every server down a read goes to one that may be back, and has not been
+/// told anything yet.
+#[tokio::test]
+async fn a_server_that_is_asked_while_it_is_down_is_told_first() {
+    let (_servers, addrs) = each(&["a", "b"]);
+    let (vias, sets) = lines(&addrs).await;
+    // No ping during the test.
+    let c = builder(&vias, "b", MINUTE).connect().await.unwrap();
+    for batch in [false, true] {
+        direct(addrs[1]).await.set("k", "old").await.unwrap();
+        sets[1].send_replace(Line::Cut);
+        find_out(&c, 1).await;
+        c.del("k").await.unwrap();
+        sets[0].send_replace(Line::Cut);
+        find_out(&c, 0).await;
+        sets[1].send_replace(Line::Up);
+        let got = if batch {
+            let mut read = Batch::new();
+            let slot = read.get::<String>("k");
+            c.batch(read).await.unwrap().get(slot).unwrap()
+        } else {
+            c.get::<String>("k").await.unwrap()
+        };
+        assert_eq!(got, None, "in a batch: {batch}");
+        sets[0].send_replace(Line::Up);
+        c.ping().await.unwrap();
+        c.flush().await;
+    }
+}
+
+/// A read that found out about a server that hangs asked it a second time, and
+/// waited for that too.
+#[tokio::test]
+async fn a_read_waits_once_for_a_server_that_hangs() {
+    let (_servers, addrs) = each(&["a", "b"]);
+    let (via, set) = line(addrs[1]).await;
+    let silence = Duration::from_secs(2);
+    let tcp = move |_: &str, _| Tcp::new("t").silence(silence);
+    // One failure is not enough for it to be down.
+    let c = Cluster::builder([addrs[0], via], tcp)
+        .zone("b")
+        .connect()
+        .await
+        .unwrap();
+    c.set("k", "v").await.unwrap();
+    c.flush().await;
+    set.send_replace(Line::Hung);
+    let asked = Instant::now();
+    assert_eq!(c.get::<String>("k").await.unwrap().as_deref(), Some("v"));
+    let took = asked.elapsed();
+    assert!(took >= silence / 2, "it did not hang: {took:?}");
+    assert!(took < silence * 2, "{took:?}");
+}
+
+/// Two calls that failed one after the other: the second passed for one that
+/// had replaced what the first was to delete.
+#[tokio::test]
+async fn a_delete_is_remembered_after_another_change_that_failed() {
+    for batch in [false, true] {
+        let (_servers, addrs) = each(&["a", "b"]);
+        let (via, set) = line(addrs[0]).await;
+        let c = Cluster::builder([via, addrs[1]], |_, _| Tcp::new("t"))
+            .zone("a")
+            .failover(None)
+            .connect()
+            .await
+            .unwrap();
+        c.set("k", "old").await.unwrap();
+        c.flush().await;
+        set.send_replace(Line::Cut);
+        c.del("k").await.unwrap_err();
+        if batch {
+            let mut take = Batch::new();
+            take.getdel::<String>("k");
+            c.batch(take).await.unwrap_err();
+        } else {
+            c.set("k", "lock").if_absent().await.unwrap_err();
+        }
+        set.send_replace(Line::Up);
+        let start = Instant::now();
+        while held(&addrs, "k").await != all(None, 2) {
+            assert!(start.elapsed() < Duration::from_secs(10), "{batch}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+/// A neighbour that had stood in for a server, and was down itself when that one
+/// came back, kept what it had written in its place for the next time.
+#[tokio::test]
+async fn a_neighbour_that_goes_down_too_forgets_what_it_stood_in_with() {
+    let (servers, addrs) = each(&["a", "a"]);
+    let (vias, sets) = lines(&addrs).await;
+    let c = client(&vias, "a").await;
+    let key = &key_of(&c, &servers[0].name);
+    sets[0].send_replace(Line::Cut);
+    find_out(&c, 1).await;
+    c.set(key, "old").await.unwrap();
+    sets[1].send_replace(Line::Cut);
+    find_out(&c, 0).await;
+    for (back, live) in [(0, 1), (1, 2)] {
+        sets[back].send_replace(Line::Up);
+        until(|| c.live().len() == live).await;
+        c.flush().await;
+    }
+    assert_eq!(held(&addrs, key).await, all(None, 2));
+}
+
+/// A key that goes to these servers of zone `a`, each while those before it are
+/// down.
+async fn key_over(names: &[&str]) -> String {
+    let mut keys: Vec<_> = (0..10_000).map(|i| format!("key:{i}")).collect();
+    for i in 0..names.len() {
+        let bind = |name: &&str| Served::bind_as(any(), name, "a", Options::new(b"t".to_vec()));
+        let left: Vec<_> = names[i..].iter().map(bind).collect();
+        let addrs: Vec<_> = left.iter().map(Served::addr).collect();
+        let c = client(&addrs, "a").await;
+        keys.retain(|k| c.node_for(k) == names[i]);
+    }
+    keys.swap_remove(0)
+}
+
+/// The names of `servers`.
+fn names(servers: &[Served]) -> Vec<&str> {
+    servers.iter().map(|s| &*s.name).collect()
+}
+
+/// A server that was asked while it was down made up for what it had missed, and
+/// with that nobody told the one that had stood in for it.
+#[tokio::test]
+async fn a_server_that_is_told_first_is_not_the_only_one() {
+    let (servers, addrs) = each(&["a", "a"]);
+    let (vias, sets) = lines(&addrs).await;
+    let key = &key_over(&names(&servers)).await;
+    for batch in [false, true] {
+        // No ping during the test.
+        let c = builder(&vias, "a", MINUTE).connect().await.unwrap();
+        sets[0].send_replace(Line::Cut);
+        find_out(&c, 1).await;
+        c.set(key, "old").await.unwrap();
+        sets[1].send_replace(Line::Cut);
+        find_out(&c, 0).await;
+        sets[0].send_replace(Line::Up);
+        if batch {
+            let mut write = Batch::new();
+            write.set(key, "new").unwrap();
+            c.batch(write).await.unwrap();
+        } else {
+            c.set(key, "new").await.unwrap();
+        }
+        sets[1].send_replace(Line::Up);
+        c.ping().await.unwrap();
+        c.flush().await;
+        let want = [Some("new".into()), None];
+        assert_eq!(held(&addrs, key).await, want, "in a batch: {batch}");
+    }
+}
+
+/// What another client has put there since is not what was missed.
+#[tokio::test]
+async fn what_a_server_was_told_first_it_is_not_told_again() {
+    let (_servers, addrs) = each(&["a"]);
+    let (via, set) = line(addrs[0]).await;
+    let via = slow(via, Duration::from_millis(300)).await;
+    let c = builder(&[via], "a", MINUTE).connect().await.unwrap();
+    let other = direct(addrs[0]).await;
+    for batch in [false, true] {
+        other.set("k", "old").await.unwrap();
+        set.send_replace(Line::Cut);
+        find_out(&c, 0).await;
+        c.del("k").await.unwrap_err();
+        set.send_replace(Line::Up);
+        let take = tokio::spawn({
+            let c = c.clone();
+            async move {
+                if batch {
+                    let mut take = Batch::new();
+                    let slot = take.getdel::<String>("k");
+                    c.batch(take).await.unwrap().get(slot).unwrap()
+                } else {
+                    c.getdel::<String>("k").await.unwrap()
+                }
+            }
+        });
+        while other.get::<String>("k").await.unwrap().is_some() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // It is done, and its answer is on its way.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        other.set("k", "other").await.unwrap();
+        assert_eq!(take.await.unwrap(), None);
+        c.ping().await.unwrap();
+        c.flush().await;
+        let left = held(&addrs, "k").await;
+        assert_eq!(left, all(Some("other"), 1), "in a batch: {batch}");
+    }
+}
+
+/// With as many confirmations as asked for, a delete did not wait for the zone that
+/// alone had the key, and said there was none.
+#[tokio::test]
+async fn a_delete_finds_what_only_the_home_zone_has() {
+    let (_servers, addrs) = each(&["a", "b", "c"]);
+    let home = slow(addrs[0], Duration::from_millis(200)).await;
+    let c = builder(&[home, addrs[1], addrs[2]], "b", RETRY)
+        .confirm(Confirm::Zones(1))
+        .connect()
+        .await
+        .unwrap();
+    c.incr("n", 1).await.unwrap();
+    assert!(c.del("n").await.unwrap());
+    assert!(!c.del("n").await.unwrap());
+}
+
+/// With one zone nobody noted that the key's own server had missed what was stored
+/// with a lease of its neighbour; nor, if it was back by then, that the neighbour
+/// kept it.
+#[tokio::test]
+async fn a_lease_of_a_neighbour_is_missed_by_the_key_s_own_server() {
+    let (servers, addrs) = each(&["a", "a"]);
+    let (first, set) = line(addrs[0]).await;
+    let second = slow(addrs[1], Duration::from_millis(300)).await;
+    let key = &key_over(&names(&servers)).await;
+    let c = client(&[first, second], "a").await;
+    for back in [false, true] {
+        direct(addrs[0]).await.set(key, "old").await.unwrap();
+        set.send_replace(Line::Cut);
+        find_out(&c, 1).await;
+        let Lease::Won(token) = c.get::<String>(key).lease(HOUR).await.unwrap() else {
+            panic!("nobody has it");
+        };
+        let taken = if back {
+            let key_there = key.clone();
+            let (c, key) = (c.clone(), key.clone());
+            let store = tokio::spawn(async move { c.set(&key, "new").lease(token).await.unwrap() });
+            while held(&addrs[1..], &key_there).await != all(Some("new"), 1) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            store
+        } else {
+            tokio::spawn(std::future::ready(
+                c.set(key, "new").lease(token).await.unwrap(),
+            ))
+        };
+        set.send_replace(Line::Up);
+        until(|| c.live().len() == 2).await;
+        assert!(taken.await.unwrap());
+        c.flush().await;
+        until(|| c.live().len() == 2).await;
+        c.flush().await;
+        assert_eq!(held(&addrs, key).await, all(None, 2), "back: {back}");
+    }
+}
+
+/// A copy had all the time the original had when its server was asked, however long
+/// the answer took.
+#[tokio::test]
+async fn a_copy_does_not_outlive_the_original() {
+    let (_servers, addrs) = each(&["a", "b"]);
+    let via = slow(addrs[0], Duration::from_millis(400)).await;
+    let c = client(&[via, addrs[1]], "b").await;
+    let keys = ["one", "leased", "batch"];
+    let original = direct(addrs[0]).await;
+    for key in keys {
+        let set = original.set(key, "v").ex(Duration::from_secs(20));
+        set.await.unwrap();
+        match key {
+            "one" => _ = c.get::<String>(key).await.unwrap(),
+            "leased" => _ = c.get::<String>(key).lease(HOUR).await.unwrap(),
+            _ => {
+                let mut read = Batch::new();
+                read.get::<String>(key);
+                c.batch(read).await.unwrap();
+            }
+        }
+        c.flush().await;
+        let mut left = Vec::new();
+        for &addr in &addrs {
+            match ttl(addr, key).await {
+                Some(Expiry::In(ttl)) => left.push(ttl),
+                other => panic!("{key}: {other:?}"),
+            }
+        }
+        // The copy is looked at last, and what is left is in milliseconds.
+        let most = left[0] + Duration::from_millis(2);
+        assert!(left[1] <= most, "{key}: {left:?}");
+    }
+}
+
+#[tokio::test]
+async fn flush_waits_until_a_server_that_is_back_was_told() {
+    let (_servers, addrs) = each(&["a", "b"]);
+    let (via, set) = line(addrs[1]).await;
+    let via = slow(via, Duration::from_millis(300)).await;
+    let c = client(&[addrs[0], via], "a").await;
+    direct(addrs[1]).await.set("k", "old").await.unwrap();
+    set.send_replace(Line::Cut);
+    c.set("k", "new").await.unwrap();
+    c.flush().await;
+    until(|| c.live().len() == 1).await;
+    set.send_replace(Line::Up);
+    // It has done it, and its answer is on its way.
+    while held(&addrs[1..], "k").await != all(None, 1) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(c.live().len(), 1, "not in time");
+    c.flush().await;
+    assert_eq!(c.live().len(), 2);
+}
+
+/// A server that stood in for another kept what it had, as the delete for it was
+/// lost while something newer went to that other: that passed for the last word at
+/// both.
+#[tokio::test]
+async fn what_is_set_meanwhile_does_not_undo_a_delete_that_is_lost() {
+    let (servers, addrs) = each(&["a", "a"]);
+    let (vias, sets) = lines(&addrs).await;
+    let key = &key_over(&names(&servers)).await;
+    for (own, lost) in [(false, Line::Hung), (false, Line::Cut), (true, Line::Hung)] {
+        let c = client(&vias, "a").await;
+        sets[0].send_replace(Line::Cut);
+        find_out(&c, 1).await;
+        c.set(key, "old").await.unwrap();
+        sets[1].send_replace(lost);
+        let del = own.then(|| {
+            let (c, key) = (c.clone(), key.clone());
+            tokio::spawn(async move { c.del(&key).await })
+        });
+        tokio::task::yield_now().await;
+        sets[0].send_replace(Line::Up);
+        until(|| c.live().contains(&servers[0].name)).await;
+        c.set(key, "new").await.unwrap();
+        if let Some(del) = del {
+            del.await.unwrap().unwrap_err();
+        }
+        c.flush().await;
+        sets[1].send_replace(Line::Up);
+        until(|| c.live().len() == 2).await;
+        c.flush().await;
+        let left = held(&addrs[1..], key).await;
+        assert_eq!(left, all(None, 1), "its own: {own}");
+        assert_eq!(c.get::<String>(key).await.unwrap().as_deref(), Some("new"));
+    }
+}
+
+/// A server that stood in for two, whichever of them is back first; and what that
+/// one was given since is not deleted with what the other missed.
+#[tokio::test]
+async fn a_neighbour_that_stood_in_for_two_forgets_it() {
+    let (servers, addrs) = each(&["a", "a", "a"]);
+    let (vias, sets) = lines(&addrs).await;
+    let key = &key_over(&names(&servers)).await;
+    let c = client(&vias, "a").await;
+    for (first, last) in [(0, 1), (1, 0)] {
+        sets[0].send_replace(Line::Cut);
+        sets[1].send_replace(Line::Cut);
+        find_out(&c, 1).await;
+        c.set(key, "old").await.unwrap();
+        assert_eq!(held(&addrs[2..], key).await, all(Some("old"), 1));
+        sets[first].send_replace(Line::Up);
+        until(|| c.live().len() == 2).await;
+        c.set(key, "new").await.unwrap();
+        sets[last].send_replace(Line::Up);
+        until(|| c.live().len() == 3).await;
+        c.flush().await;
+        let kept = (first == 0).then(|| "new".into());
+        assert_eq!(held(&addrs, key).await, [kept, None, None], "{first} first");
+        c.del(key).await.unwrap();
+    }
+}
+
+/// Another server at the address has missed nothing of what the one before did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn another_server_at_the_address_is_no_reason_to_delete_anything() {
+    for retry in [RETRY, MINUTE].repeat(10) {
+        let (mut servers, addrs) = each(&["a", "b"]);
+        let c = builder(&addrs, "a", retry).connect().await.unwrap();
+        let gone = servers.remove(1).stop().await;
+        find_out(&c, 1).await;
+        c.set("k", "v").await.unwrap();
+        let name = format!("{}-other", servers[0].name);
+        let _other = Served::bind_as(gone, &name, "b", Options::new(b"t".to_vec()));
+        until(|| {
+            let asks = c.clone();
+            tokio::spawn(async move { asks.ping().await });
+            c.live().contains(&name)
+        })
+        .await;
+        c.flush().await;
+        assert_eq!(held(&addrs[..1], "k").await, all(Some("v"), 1));
+    }
 }

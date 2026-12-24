@@ -12,6 +12,7 @@ use std::time::Duration;
 use oxicache_client::{Cluster, Tcp};
 use oxicache_server::{Cache, Options, Running, Server};
 use oxicache_wire::{self as wire, Identity, Status};
+use tokio::sync::watch;
 
 /// The name of the server at every address there was one at.
 static NAMES: LazyLock<Mutex<HashMap<SocketAddr, String>>> = LazyLock::new(Mutex::default);
@@ -149,4 +150,42 @@ pub async fn slow(to: SocketAddr, delay: Duration) -> SocketAddr {
         }
     });
     addr
+}
+
+/// A way to a server.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Line {
+    Up,
+    /// Connections are taken, and nothing comes of them.
+    Hung,
+    /// Every connection is closed at once.
+    Cut,
+}
+
+/// A way to `to`, and what sets how it is.
+pub async fn line(to: SocketAddr) -> (SocketAddr, watch::Sender<Line>) {
+    use tokio::net::{TcpListener, TcpStream};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let set = watch::Sender::new(Line::Up);
+    let line = set.subscribe();
+    tokio::spawn(async move {
+        loop {
+            let (mut client, _) = listener.accept().await.unwrap();
+            let mut line = line.clone();
+            tokio::spawn(async move {
+                let was = *line.borrow_and_update();
+                if was == Line::Up {
+                    let mut server = TcpStream::connect(to).await.unwrap();
+                    tokio::select! {
+                        _ = tokio::io::copy_bidirectional(&mut client, &mut server) => return,
+                        _ = line.wait_for(|&l| l != Line::Up) => {}
+                    }
+                }
+                // Not one that hung goes on later.
+                let _ = line.wait_for(|&l| l != Line::Hung).await;
+            });
+        }
+    });
+    (addr, set)
 }

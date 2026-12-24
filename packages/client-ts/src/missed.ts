@@ -27,6 +27,10 @@ const CHUNK_SIZE = 1 << 20;
  * gives it. */
 const PLACES = 1024;
 
+/** The servers of {@link Changes} that have a bit each, and all there are. */
+const BITS = 31;
+const EVERY = 0xffffffff;
+
 /** The name of a key, for a map. */
 export function tag(key: Uint8Array): string {
   let s = "";
@@ -45,15 +49,52 @@ export class Changes {
   private readonly hashes = new Uint32Array(PLACES);
   private readonly numbers = new Float64Array(PLACES);
   private readonly replaced = new Uint8Array(PLACES);
+  /** The servers that were told of each, a bit for one. A list of them for every
+   * write made it 10 % slower. */
+  private readonly told = new Uint32Array(PLACES);
+  private readonly bits = new Map<string, number>();
 
-  /** `key` is being changed: `isReplaced` if nothing is left of its old value.
-   * Its number. */
+  /** `key` is being changed, at every server: `isReplaced` if nothing is left of
+   * its old value. Its number. */
   changed(key: Uint8Array, isReplaced: boolean): number {
+    return this.change(key, isReplaced, EVERY);
+  }
+
+  /** The same, but only at the one called `server`, if any, and those that it
+   * {@link goesTo}. */
+  changedAt(
+    server: string | null,
+    key: Uint8Array,
+    isReplaced: boolean,
+  ): number {
+    return this.change(key, isReplaced, server === null ? 0 : this.bit(server));
+  }
+
+  /** The change of `key` with that `number` goes to `server` too. */
+  goesTo(server: string, key: Uint8Array, number: number): void {
+    const at = hash(key) % PLACES;
+    if (this.numbers[at] === number)
+      this.told[at] = (this.told[at] as number) | this.bit(server);
+  }
+
+  /** The bit of `server`; 0 if there are too many, and then what it missed is
+   * deleted once more than it has to be. */
+  private bit(server: string): number {
+    let bit = this.bits.get(server);
+    if (bit === undefined) {
+      bit = this.bits.size < BITS ? 1 << this.bits.size : 0;
+      this.bits.set(server, bit);
+    }
+    return bit;
+  }
+
+  private change(key: Uint8Array, isReplaced: boolean, told: number): number {
     const h = hash(key);
     const at = h % PLACES;
     this.hashes[at] = h;
     this.numbers[at] = ++this.now;
     this.replaced[at] = Number(isReplaced);
+    this.told[at] = told;
     return this.now;
   }
 
@@ -63,15 +104,18 @@ export class Changes {
     return (this.numbers[hash(key) % PLACES] as number) <= since;
   }
 
-  /** Whether `key` was surely set or deleted since. (`false` as well if another
-   * took its place after it.) */
-  isReplaced(key: Uint8Array, since: number): boolean {
+  /** Whether `key` was surely set or deleted since at `server`: what that missed
+   * before has nothing to say any more. (`false` as well if another took its place
+   * after it.) */
+  isReplaced(key: Uint8Array, since: number, server: string): boolean {
     const h = hash(key);
     const at = h % PLACES;
     return (
       (this.numbers[at] as number) > since &&
       this.hashes[at] === h &&
-      this.replaced[at] === 1
+      this.replaced[at] === 1 &&
+      (this.told[at] === EVERY ||
+        ((this.told[at] as number) & this.bit(server)) !== 0)
     );
   }
 }
@@ -116,6 +160,9 @@ export class Missed {
   private isFull: boolean = false;
 
   constructor(
+    /** Whether the server called that is there, up or not. For want of room those
+     * that are not any more are forgotten: they may never come back. */
+    private readonly isHere: (server: string) => boolean = () => true,
     /** The most it takes, in bytes. */
     private readonly max: number = MISSED_MAX,
   ) {}
@@ -129,11 +176,17 @@ export class Missed {
     return [...this.servers.keys()];
   }
 
+  /** What `server` missed of `key`, if anything. */
+  get(server: string, key: Uint8Array): MissedKey | undefined {
+    return this.servers.get(server)?.keys.get(tag(key));
+  }
+
   of(server: string): Of | undefined {
     return this.servers.get(server);
   }
 
-  /** `server` missed `key`. The last way it did is the one that counts. */
+  /** `server` missed `key`. The last change is the one that counts, whichever
+   * failed first. */
   add(
     server: string,
     key: Uint8Array,
@@ -142,7 +195,11 @@ export class Missed {
   ): void {
     const name = tag(key);
     let of = this.servers.get(server);
-    if (!of?.keys.has(name)) {
+    const known = of?.keys.get(name);
+    if (known !== undefined) {
+      if (known.miss.since > miss.since) return;
+    } else {
+      if (this.size + sizeOf(key) > this.max) this.makeRoom();
       if (this.size + sizeOf(key) > this.max) {
         if (!this.isFull) {
           console.warn(
@@ -162,6 +219,14 @@ export class Missed {
     of.keys.set(name, { key: key.slice(), miss, until });
   }
 
+  private makeRoom(): void {
+    for (const [server, of] of this.servers) {
+      if (of.isTold || this.isHere(server)) continue;
+      for (const { key } of of.keys.values()) this.size -= sizeOf(key);
+      this.servers.delete(server);
+    }
+  }
+
   /** Put back what could not be deleted after all, unless it was missed anew. */
   putBack(server: string, keys: readonly MissedKey[]): void {
     for (const { key, miss, until } of keys)
@@ -174,15 +239,20 @@ export class Missed {
     const of = this.servers.get(server);
     const taken: MissedKey[] = [];
     let bytes = 0;
-    for (const [name, missed] of of?.keys ?? []) {
+    for (const missed of of?.keys.values() ?? []) {
       if (taken.length === CHUNK_KEYS || bytes >= CHUNK_SIZE) break;
-      of?.keys.delete(name);
       taken.push(missed);
       bytes += missed.key.length;
-      this.size -= sizeOf(missed.key);
-      this.isFull = false;
+      this.drop(server, missed.key);
     }
     return taken;
+  }
+
+  /** Take `key` off the list of `server`, if it is on it. */
+  drop(server: string, key: Uint8Array): void {
+    if (!this.servers.get(server)?.keys.delete(tag(key))) return;
+    this.size -= sizeOf(key);
+    this.isFull = false;
   }
 
   /** Forget `server` if it missed nothing any more and is not being told. */

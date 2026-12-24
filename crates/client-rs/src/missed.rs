@@ -11,7 +11,7 @@
 //! The TypeScript client's `src/missed.ts` does the same.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -32,6 +32,14 @@ const CHUNK_SIZE: usize = 1 << 20;
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Stamp(u32);
 
+impl Stamp {
+    /// Whether that was after `other`.
+    fn is_after(self, other: Self) -> bool {
+        let after = self.0.wrapping_sub(other.0) & NUMBERS;
+        after != 0 && after <= NUMBERS / 2
+    }
+}
+
 /// The numbers changes have: 31 bits, and then from 0 again.
 const NUMBERS: u32 = u32::MAX >> 1;
 /// How many of the last changes are kept, each at the place its key's hash
@@ -43,16 +51,29 @@ const PLACES: usize = 1024;
 /// undo what was asked since.
 pub(crate) struct Changes {
     last: AtomicU32,
-    /// The hash of the key above its number, and in the lowest bit whether that
-    /// replaced the value. 0 for none.
-    places: Box<[AtomicU64]>,
+    places: Box<[Mutex<Option<Change>>]>,
+    /// The bit each server has in what a change was sent to: a list of names for
+    /// every write would be felt.
+    bits: Mutex<HashMap<Box<str>, u32>>,
+}
+
+/// The last change at one place.
+#[derive(Clone, Copy)]
+struct Change {
+    hash: u32,
+    number: Stamp,
+    /// Whether that replaced the value.
+    replaced: bool,
+    /// The bits of the servers it was sent to.
+    told: u32,
 }
 
 impl Default for Changes {
     fn default() -> Self {
         Self {
             last: AtomicU32::new(0),
-            places: (0..PLACES).map(|_| AtomicU64::new(0)).collect(),
+            places: (0..PLACES).map(|_| Mutex::default()).collect(),
+            bits: Mutex::default(),
         }
     }
 }
@@ -62,38 +83,62 @@ impl Changes {
         Stamp(self.last.load(Relaxed) & NUMBERS)
     }
 
-    /// `key` is being changed: `replaced` if nothing is left of its old value.
-    pub(crate) fn changed(&self, key: &[u8], replaced: bool) -> Stamp {
-        let number = self.last.fetch_add(1, Relaxed).wrapping_add(1) & NUMBERS;
-        let hash = ring::hash(key);
-        let change = u64::from(hash) << 32 | u64::from(number) << 1 | u64::from(replaced);
-        self.places[hash as usize % PLACES].store(change, Relaxed);
-        Stamp(number)
+    /// The bit of `server`, up to 32 of them. Those after them have none, and what
+    /// they missed is deleted once more than it has to be.
+    pub(crate) fn bit(&self, server: &str) -> u32 {
+        let mut bits = self.bits.lock().unwrap_or_else(PoisonError::into_inner);
+        let next = 1u32.checked_shl(bits.len() as u32).unwrap_or(0);
+        *bits.entry(server.into()).or_insert(next)
     }
 
-    /// The last change at the place of `key`: whether it is one of that key,
-    /// whether it came after `since`, and whether it replaced the value.
-    fn at(&self, key: &[u8], since: Stamp) -> (bool, bool, bool) {
+    /// The hash of `key`, and what is at its place.
+    fn at(&self, key: &[u8]) -> (u32, MutexGuard<'_, Option<Change>>) {
         let hash = ring::hash(key);
-        let change = self.places[hash as usize % PLACES].load(Relaxed);
-        let after = (change as u32 >> 1).wrapping_sub(since.0) & NUMBERS;
-        (
-            (change >> 32) as u32 == hash,
-            change != 0 && after != 0 && after <= NUMBERS / 2,
-            change & 1 == 1,
-        )
+        let place = &self.places[hash as usize % PLACES];
+        (hash, place.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// `key` is being changed: `replaced` if nothing is left of its old value
+    /// at the servers it is sent to: those `told`, by their bits, and
+    /// [more](Self::told).
+    pub(crate) fn changed(&self, key: &[u8], replaced: bool, told: u32) -> Stamp {
+        let (hash, mut place) = self.at(key);
+        let number = Stamp(self.last.fetch_add(1, Relaxed).wrapping_add(1) & NUMBERS);
+        *place = Some(Change {
+            hash,
+            number,
+            replaced,
+            told,
+        });
+        number
+    }
+
+    /// The last change of `key` up to `since` is being sent to the server with that
+    /// `bit`.
+    pub(crate) fn told(&self, key: &[u8], since: Stamp, bit: u32) {
+        let (hash, mut place) = self.at(key);
+        let change = place.as_mut();
+        if let Some(change) = change.filter(|c| c.hash == hash && !c.number.is_after(since)) {
+            change.told |= bit;
+        }
     }
 
     /// Whether `key` was surely not changed since. (`false` as well if another
     /// at its place was.)
     pub(crate) fn is_same(&self, key: &[u8], since: Stamp) -> bool {
-        !self.at(key, since).1
+        let (_, place) = self.at(key);
+        place.as_ref().is_none_or(|c| !c.number.is_after(since))
     }
 
-    /// Whether `key` was surely set or deleted since. (`false` as well if
-    /// another took its place after it.)
-    pub(crate) fn is_replaced(&self, key: &[u8], since: Stamp) -> bool {
-        self.at(key, since) == (true, true, true)
+    /// Whether `key` was surely set or deleted since at the server with
+    /// that `bit`: what that missed before has nothing to say any more. (`false` as
+    /// well if another took its place after it.)
+    pub(crate) fn is_replaced(&self, key: &[u8], since: Stamp, bit: u32) -> bool {
+        let (hash, place) = self.at(key);
+        place.as_ref().is_some_and(|c| {
+            let is_later = c.hash == hash && c.number.is_after(since);
+            is_later && c.replaced && c.told & bit != 0
+        })
     }
 }
 
@@ -152,8 +197,10 @@ impl Missed {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// `server` missed `key`. The last way it did is the one that counts.
-    pub(crate) fn add(&self, server: &str, key: &[u8], miss: Miss) {
+    /// `server` missed `key`. The last change is the one that counts, whichever
+    /// failed first. For want of room those that are not `here` any more are
+    /// forgotten: they may never come back.
+    pub(crate) fn add(&self, server: &str, key: &[u8], miss: Miss, here: impl Fn(&str) -> bool) {
         let mut list = self.list();
         let list = &mut *list;
         if let Some(known) = list
@@ -161,8 +208,18 @@ impl Missed {
             .get_mut(server)
             .and_then(|s| s.keys.get_mut(key))
         {
-            *known = miss;
+            if !known.since.is_after(miss.since) {
+                *known = miss;
+            }
             return;
+        }
+        if list.size + size(key) > MISSED_MAX {
+            let gone = list
+                .servers
+                .extract_if(|name, of| !of.replaying && !here(name));
+            for key in gone.flat_map(|(_, of)| of.keys.into_keys()) {
+                list.size -= size(&key);
+            }
         }
         if list.size + size(key) > MISSED_MAX {
             if !std::mem::replace(&mut list.full, true) {
@@ -183,17 +240,25 @@ impl Missed {
     }
 
     /// Put back what could not be deleted after all, unless it was missed anew.
-    pub(crate) fn put_back(&self, server: &str, keys: Chunk) {
+    pub(crate) fn put_back(&self, server: &str, keys: Chunk, here: impl Fn(&str) -> bool) {
         for (key, miss) in keys {
-            let known = {
-                let list = self.list();
-                let server = list.servers.get(server);
-                server.is_some_and(|s| s.keys.contains_key(&key))
-            };
-            if !known {
-                self.add(server, &key, miss);
-            }
+            self.add(server, &key, miss, &here);
         }
+    }
+
+    /// Whether `server` missed `key`.
+    pub(crate) fn has(&self, server: &str, key: &[u8]) -> bool {
+        let list = self.list();
+        let server = list.servers.get(server);
+        server.is_some_and(|s| s.keys.contains_key(key))
+    }
+
+    /// Take `key` off the list of `server`, if it is on it.
+    pub(crate) fn forget(&self, server: &str, key: &[u8]) -> Option<Miss> {
+        let mut list = self.list();
+        let miss = list.servers.get_mut(server)?.keys.remove(key)?;
+        list.size -= size(key);
+        Some(miss)
     }
 
     /// How many keys `server` missed.
@@ -240,16 +305,13 @@ impl Missed {
             }
         }
         list.full &= keys.is_empty();
-        if !keys.is_empty() {
-            return Some(keys);
-        }
-        if task {
+        if task && keys.is_empty() {
             of.replaying = false;
         }
-        if !of.replaying {
+        if of.keys.is_empty() && !of.replaying {
             list.servers.remove(server);
         }
-        None
+        (!keys.is_empty()).then_some(keys)
     }
 
     /// The task from [`begin`](Self::begin) gives up on what is left.
@@ -279,33 +341,53 @@ mod tests {
     #[test]
     fn a_change_is_told_from_those_before_and_after_it() {
         let changes = Changes::default();
+        let (server, other) = (changes.bit("s"), changes.bit("other"));
+        let change = |replaced| {
+            let number = changes.changed(b"k", replaced, 0);
+            changes.told(b"k", number, server);
+            number
+        };
         let start = changes.now();
         assert!(changes.is_same(b"k", start));
-        let set = changes.changed(b"k", true);
+        let set = change(true);
         assert!(!changes.is_same(b"k", start));
-        assert!(changes.is_replaced(b"k", start));
-        assert!(changes.is_same(b"k", set) && !changes.is_replaced(b"k", set));
+        assert!(changes.is_replaced(b"k", start, server));
+        assert!(changes.is_same(b"k", set) && !changes.is_replaced(b"k", set, server));
+        // One that was not told has missed it, though another was.
+        assert!(!changes.is_replaced(b"k", start, other));
         // An expire leaves the value.
-        changes.changed(b"k", false);
-        assert!(!changes.is_same(b"k", set) && !changes.is_replaced(b"k", set));
+        change(false);
+        assert!(!changes.is_same(b"k", set) && !changes.is_replaced(b"k", set, server));
         // Another key at the same place leaves it open what became of this one.
         let place = |key: &str| ring::hash(key.as_bytes()) as usize % PLACES;
         let mut keys = (0..).map(|i| format!("k{i}"));
-        let other = keys.find(|k| place(k) == place("k")).unwrap();
+        let same = keys.find(|key| place(key) == place("k")).unwrap();
         let before = changes.now();
-        changes.changed(b"k", true);
-        changes.changed(other.as_bytes(), true);
-        assert!(!changes.is_same(b"k", before) && !changes.is_replaced(b"k", before));
+        let last = change(true);
+        changes.changed(same.as_bytes(), true, 0);
+        changes.told(b"k", last, server);
+        assert!(!changes.is_same(b"k", before) && !changes.is_replaced(b"k", before, server));
+    }
+
+    #[test]
+    fn with_very_many_servers_none_passes_for_another() {
+        let changes = Changes::default();
+        let bits: Vec<_> = (0..100).map(|i| changes.bit(&format!("s{i}"))).collect();
+        assert_eq!(bits.iter().map(|b| b.count_ones()).sum::<u32>(), 32);
+        assert_eq!(bits.iter().fold(0, |all, bit| all | bit), u32::MAX);
+        assert_eq!(changes.bit("s7"), bits[7]);
     }
 
     #[test]
     fn the_numbers_of_changes_go_round() {
         let changes = Changes::default();
+        let server = changes.bit("s");
         changes.last.store(NUMBERS - 1, Relaxed);
-        let before = changes.changed(b"k", true);
-        let after = changes.changed(b"k", true);
+        let before = changes.changed(b"k", true, 0);
+        let after = changes.changed(b"k", true, 0);
+        changes.told(b"k", after, server);
         assert_eq!((before.0, after.0), (NUMBERS, 0));
-        assert!(changes.is_replaced(b"k", before));
+        assert!(changes.is_replaced(b"k", before, server));
         assert!(changes.is_same(b"k", after));
     }
 
@@ -313,16 +395,20 @@ mod tests {
     fn a_key_is_on_the_list_once() {
         let (missed, changes) = (Missed::default(), Changes::default());
         for _ in 0..3 {
-            missed.add("s", b"k", miss(&changes));
+            missed.add("s", b"k", miss(&changes), |_| true);
         }
-        missed.add("t", b"k", miss(&changes));
+        missed.add("t", b"k", miss(&changes), |_| true);
         assert_eq!(missed.list().size, 2 * size(b"k"));
         let chunk = missed.take("s", false).unwrap();
         assert_eq!(chunk.len(), 1);
         assert!(missed.take("s", false).is_none());
         assert_eq!(missed.servers(), ["t".into()]);
-        missed.put_back("s", chunk);
-        assert_eq!(missed.take("s", false).unwrap().len(), 1);
+        // One that was made earlier and failed later.
+        let last = changes.changed(b"k", true, 0);
+        missed.add("s", b"k", Miss::new(true, last), |_| true);
+        missed.put_back("s", chunk, |_| true);
+        let chunk = missed.take("s", false).unwrap();
+        assert!(chunk.len() == 1 && chunk[0].1.copy);
     }
 
     #[test]
@@ -330,7 +416,7 @@ mod tests {
         let (missed, changes) = (Missed::default(), Changes::default());
         let long = vec![b'x'; MISSED_MAX / 4];
         for i in 0..9 {
-            missed.add("s", &[&long[..], &[i]].concat(), miss(&changes));
+            missed.add("s", &[&long[..], &[i]].concat(), miss(&changes), |_| true);
         }
         let list = |f: fn(&List) -> usize| f(&missed.list());
         assert_eq!(list(|l| l.servers["s"].keys.len()), 3);
@@ -341,7 +427,21 @@ mod tests {
             taken += chunk.len();
         }
         assert_eq!((taken, list(|l| l.size)), (3, 0));
-        missed.add("s", b"k", miss(&changes));
+        missed.add("s", b"k", miss(&changes), |_| true);
         assert_eq!(list(|l| l.servers["s"].keys.len()), 1);
+    }
+
+    /// The keys of servers that never came back took all the room for good.
+    #[test]
+    fn a_server_that_is_gone_makes_room() {
+        let (missed, changes) = (Missed::default(), Changes::default());
+        let long = vec![b'x'; MISSED_MAX / 4];
+        let key = |i: u8| [&long[..], &[i]].concat();
+        for (i, server) in ["here", "gone", "gone"].iter().enumerate() {
+            missed.add(server, &key(i as u8), miss(&changes), |_| true);
+        }
+        missed.add("here", &key(3), miss(&changes), |name| name != "gone");
+        assert_eq!((missed.len("here"), missed.len("gone")), (2, 0));
+        assert_eq!(missed.list().size, 2 * size(&key(0)));
     }
 }
