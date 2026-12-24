@@ -35,14 +35,18 @@ _oxicache._tcp.cache-oxicache.prod.svc.cluster.local
   `seccompProfile` a `Localhost` profile that allows the io_uring calls there. Some managed nodes switch
   io_uring off in the kernel, and there the server does not start.
 - **Memory.** `capacity` bounds the whole process at every moment, whatever is written: under the worst
-  traffic of `bench/compare/hard.sh`, servers of 128 MiB, 512 MiB and 1 GiB peaked at 7, 6 and 14 MiB
+  traffic of `bench/compare/hard.sh`, servers of 128 MiB, 512 MiB and 1 GiB peaked at 7, 10 and 14 MiB
   above it, 4 of them the program itself. Put `resources.limits.memory` 32 MiB and a sixteenth above it.
   Only what clients leave unfinished can take more: values sent in part and answers nobody reads are kept
   until the connection ends, and once they come to nearly all of the `capacity`, they go over it.
 - **More servers.** `replicas` can change at any time, unless there is a snapshot. A key that moves to
   another server is read from another zone if that has it. All zones change at once, so some keys move in
   every one and are missed. To miss none, change one zone at a time with `kubectl scale`, refill in
-  between, and then `helm upgrade`.
+  between, and then `helm upgrade`. After that, Helm 4 refuses another number of `replicas` unless you add
+  `--force-conflicts`.
+- **Fewer servers.** Before you take away servers that you have added, wait for about as long as your
+  entries live. The other servers still have what they held before, and would be asked for those keys
+  again: clients would read old values.
 - **More zones.** A new zone starts empty. It is filled by writes, and by reads, which copy what they miss
   from another zone. The home zone is the one that sorts first: adding one before it moves counters, locks
   and rate limits to it, and those start anew.
@@ -52,9 +56,9 @@ _oxicache._tcp.cache-oxicache.prod.svc.cluster.local
 - **Snapshots** are for a single server, and the chart refuses `snapshot.enabled` with more: one of several
   would come back with keys that were deleted while it was away. Kubernetes does not let `helm upgrade`
   change a StatefulSet's volumes. To change `snapshot.enabled`, `size` or `storageClass` on a release,
-  first delete its StatefulSets, and with them the pods and what they hold in memory: `kubectl delete
-  statefulset -l app.kubernetes.io/instance=cache`. The upgrade makes them anew. A volume that is there
-  already stays as it is.
+  first delete its StatefulSets, and with them the pods, the volume and the cache: `kubectl delete
+  statefulset -l app.kubernetes.io/instance=cache`. The upgrade makes them anew. `helm uninstall` deletes
+  the volume too, so that no later release starts with an old cache.
 - **A new certificate** in the Secret is used once the pods are replaced, as in an upgrade.
 
 ## Upgrades
@@ -86,8 +90,13 @@ A server that restarts is empty, and what it held is only in the other zones. So
    zone stays for a minute at most, and only what was written since is there to stay. What the first zone
    does not hold by then is lost with the second.
 
-The servers of the home zone take counters, locks and rate limits with them, which start anew. A new token
-or anything else that changes the pods goes the same way.
+The servers of the home zone take counters, locks and rate limits with them, which start anew. Anything
+else that changes the pods goes the same way, but for the token.
 
-With one zone Kubernetes restarts the servers one after another by itself, and each loses its keys. If the
-source cannot take that, set `updateStrategy=OnDelete` and pace it as above.
+**A new token** does not go zone by zone: a client has one token, and does not start while any server refuses
+it. Upgrade the release, delete all of its pods at once, and restart the clients with the new token. Until
+then their calls fail, and the cache starts empty.
+
+With one zone Kubernetes restarts the servers one after another by itself, and each loses its keys. It waits
+40 s after each, for clients to find that it is back. If the source cannot take that, set
+`updateStrategy=OnDelete` and pace it as above.

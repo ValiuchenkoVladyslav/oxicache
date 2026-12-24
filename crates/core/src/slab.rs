@@ -39,7 +39,9 @@
 //! (they are *parked*), nothing is carved in it, and the cache moves the
 //! entries still in it into other chunks ([`with_evacuating`], and the
 //! shard's `relocate`). Once every chunk of the span is back, they all
-//! return to the pool as extents. [`maintain`] evacuates the spans with the
+//! return to the pool as extents. If a few do not come back, because
+//! someone holds their entries, the others return to it all the same
+//! ([`give_up`]). [`maintain`] evacuates the spans with the
 //! most free chunk bytes for the bytes still live in them, and, when the
 //! pool holds much more than chunks are taking from it, the spans of the
 //! emptiest units (below), so that those can go back to the kernel. It does
@@ -215,6 +217,9 @@ struct Span {
     carved: AtomicU32,
     /// Of those, the bytes in class lists, parked ones included.
     free: AtomicU32,
+    /// The [`maintain`] tick until which its unit is not emptied: the span
+    /// could not be ([`give_up`]).
+    rests: AtomicU32,
 }
 
 /// The reserved address space's start, its [`Span`]s and their bitmaps of
@@ -1955,8 +1960,13 @@ pub fn usage() -> Usage {
 
 /// Ticks of [`maintain`] an evacuation may take before it is given up
 /// (its last chunks are cached by an idle thread, or belong to entries the
-/// caller cannot move).
+/// caller cannot move). Only where all of a unit is being emptied: a span
+/// alone is given up once its entries have moved, as what is free of it then
+/// serves as well with the few chunks that stay.
 const EVAC_TICKS: u64 = 16;
+/// Ticks before a unit with a span that could not be emptied is tried again.
+/// Such units hold the least, and would be the first to be picked each time.
+const REST_TICKS: u64 = 64;
 /// Ticks the pool may stay over what units are emptied for before its
 /// free pages are given back without waiting for that: long enough for an
 /// emptying to have been given up (twice [`EVAC_TICKS`]) and tried again.
@@ -1990,6 +2000,8 @@ struct Evacuation {
     span: usize,
     /// The [`maintain`] tick it started at.
     since: u64,
+    /// The entries in it have been moved out since, but for those held.
+    tried: bool,
 }
 
 /// The spans evacuating. Held by [`maintain`] and by [`with_evacuating`] for
@@ -2124,9 +2136,14 @@ fn release(spans: &[usize]) {
     }
 }
 
-/// Stop evacuating span `s`, which keeps its entries: its parked chunks go
-/// back on their lists.
-fn keep(s: usize) {
+/// Chunks that go to the pool in one hold of its lock: some 20 us.
+const GIVE_UP_CHUNK: usize = 64;
+
+/// Stop evacuating span `s`, though not every chunk of it is back: an entry
+/// in it is held, or a thread has a chunk cached. The parked ones are no
+/// longer, and go to the pool: back on their lists they would make the span the
+/// first to be evacuated again, all of it but those few chunks parked for good.
+fn give_up(s: usize) {
     span(s).evac.store(false, Relaxed);
     EVACUATING.fetch_sub(1, Relaxed);
     for class in classes_in(&[s]) {
@@ -2138,10 +2155,14 @@ fn keep(s: usize) {
             }
             stays
         });
-        let mut c = CENTRAL[class].lock();
-        for p in ours {
-            c.free.push(p);
-            count_listed(class_size(class));
+        let size = class_size(class);
+        for ours in ours.chunks(GIVE_UP_CHUNK) {
+            let mut pages = PAGES.lock();
+            for &p in ours {
+                pages.uncarve(p, size);
+            }
+            let bytes = ours.len() * size;
+            span(s).free.fetch_sub(bytes as u32, Relaxed);
         }
     }
     PAGES.lock().relist_span(s);
@@ -2182,7 +2203,7 @@ pub(crate) fn with_evacuating<R>(f: impl FnOnce(&[usize]) -> R) -> R {
     if EVACUATING.load(Relaxed) == 0 {
         return f(&[]);
     }
-    let ev = EVACUATIONS.lock();
+    let mut ev = EVACUATIONS.lock();
     let mut chunks = Vec::new();
     for e in &ev.spans {
         each_chunk_in(e.span, |p| {
@@ -2191,7 +2212,11 @@ pub(crate) fn with_evacuating<R>(f: impl FnOnce(&[usize]) -> R) -> R {
             }
         });
     }
-    f(&chunks)
+    let r = f(&chunks);
+    for e in &mut ev.spans {
+        e.tried = true;
+    }
+    r
 }
 
 /// Lists with room for up to this many chunks (4 KiB) keep it. There are two for
@@ -2238,8 +2263,10 @@ pub fn maintain(pressure: bool) {
         if emptied(e.span) {
             done.push(e.span);
             false
-        } else if tick - e.since > EVAC_TICKS {
-            keep(e.span);
+        } else if e.tried && !in_draining(e.span) || tick - e.since > EVAC_TICKS {
+            give_up(e.span);
+            let until = (tick + REST_TICKS) as u32;
+            span(e.span).rests.store(until, Relaxed);
             false
         } else {
             true
@@ -2294,6 +2321,16 @@ pub fn maintain(pressure: bool) {
     }
 }
 
+/// Whether the unit span `s` is in is being emptied.
+fn in_draining(s: usize) -> bool {
+    unit_head(span_base(s)).drain.load(Relaxed)
+}
+
+/// Whether span `s` could not be emptied a short while before `tick`.
+fn resting(s: usize, tick: u64) -> bool {
+    u64::from(span(s).rests.load(Relaxed)) > tick
+}
+
 /// Whether span `s` is being evacuated.
 fn in_flight(s: usize) -> bool {
     span(s).evac.load(Relaxed)
@@ -2309,6 +2346,7 @@ impl Evacuations {
             self.spans.push(Evacuation {
                 span: s,
                 since: self.tick,
+                tried: false,
             });
         }
     }
@@ -2422,70 +2460,10 @@ pub(crate) fn finish() {
     let spans: Vec<usize> = ev.spans.drain(..).map(|e| e.span).collect();
     let (done, stuck): (Vec<usize>, Vec<usize>) = spans.into_iter().partition(|&s| emptied(s));
     release(&done);
-    if !stuck.is_empty() {
-        part_release(&stuck);
-    }
+    stuck.into_iter().for_each(give_up);
     let mut pages = PAGES.lock();
     pages.cool();
     pages.give_up_drains(u64::MAX);
-}
-
-/// Give the parked chunks of the evacuating `spans` back to the pool, and stop
-/// evacuating these: their other chunks stay.
-fn part_release(spans: &[usize]) {
-    let mut leaving = spans.to_vec();
-    leaving.sort_unstable();
-    // As in `release`.
-    drop(PAGES.lock());
-    let mut chunks: Vec<(usize, usize)> = Vec::new();
-    for class in classes_in(spans) {
-        unpark(class, |p| {
-            let stays = leaving.binary_search(&span_of(p)).is_err();
-            if !stays {
-                chunks.push((p, class_size(class)));
-            }
-            stays
-        });
-    }
-    chunks.sort_unstable();
-    // A lock for as many chunks as a span has of the shortest worth it: a
-    // write that has to carve waits meanwhile.
-    for chunks in chunks.chunks(256) {
-        let mut pages = PAGES.lock();
-        for run in chunks.chunk_by(|a, b| a.0 + a.1 == b.0 && span_of(a.0) == span_of(b.0)) {
-            let len: usize = run.iter().map(|&(_, size)| size).sum();
-            for &(p, _) in run {
-                let (word, bit) = start_bit(p);
-                word.store(word.load(Relaxed) & !bit, Relaxed);
-            }
-            let s = span(span_of(run[0].0));
-            s.carved.store(s.carved.load(Relaxed) - len as u32, Relaxed);
-            s.free.fetch_sub(len as u32, Relaxed);
-            CARVED.fetch_sub(len, Relaxed);
-            pages.insert(run[0].0, len);
-        }
-    }
-    for &s in spans {
-        span(s).evac.store(false, Relaxed);
-        EVACUATING.fetch_sub(1, Relaxed);
-        // A chunk that came back since is parked, and would stay so.
-        for class in classes_in(&[s]) {
-            let mut ours = Vec::new();
-            unpark(class, |p| {
-                let stays = span_of(p) != s;
-                if !stays {
-                    ours.push(p);
-                }
-                stays
-            });
-            let mut c = CENTRAL[class].lock();
-            for p in ours {
-                c.free.push(p);
-                count_listed(class_size(class));
-            }
-        }
-        PAGES.lock().relist_span(s);
-    }
 }
 
 /// Start evacuating, a few at a time ([`MOVING_SHARE`]), the spans with the
@@ -2546,7 +2524,8 @@ impl Pages {
     fn give_up_drains(&mut self, tick: u64) {
         let mut given_up = Vec::new();
         self.draining.retain(|&(h, since)| {
-            let on = tick.saturating_sub(since) <= 2 * EVAC_TICKS;
+            let on = tick.saturating_sub(since) <= 2 * EVAC_TICKS
+                && !spans_of(h).any(|s| resting(s, tick));
             if !on {
                 unit_head(h).drain.store(false, Relaxed);
                 given_up.push(h);
@@ -2614,7 +2593,10 @@ impl Pages {
         let base = BASE.load(Relaxed);
         let mut units = Vec::new();
         for h in (base..base + self.next).step_by(unit()) {
-            if self.cold.contains(&h) || unit_head(h).drain.load(Relaxed) {
+            if self.cold.contains(&h)
+                || unit_head(h).drain.load(Relaxed)
+                || spans_of(h).any(|s| resting(s, tick))
+            {
                 continue;
             }
             let used: usize = spans_of(h)

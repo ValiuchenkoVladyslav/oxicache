@@ -6,6 +6,8 @@ import { over } from "./over";
 
 const root = resolve(import.meta.dir, "../../..");
 const bin = resolve(root, "target/debug/oxicache-server");
+/** The command line client. */
+export const CLI = resolve(root, "target/debug/oxicache-cli");
 /** The fixture leaf certificate + key (`localhost`, `127.0.0.1`, `::1`). */
 export const SERVER_PEM = resolve(root, "testdata/tls/server.pem");
 /** The fixture CA that issued it, as PEM text for a client to trust. */
@@ -13,25 +15,17 @@ export const CA_PEM = await Bun.file(
   resolve(root, "testdata/tls/ca.pem"),
 ).text();
 
-let built: Promise<void> | undefined;
+// Here and not in a hook, which has 5 s: a build can take longer.
+const build = Bun.spawn(
+  ["cargo", "build", "-p", "oxicache-server", "-p", "oxicache-cli"],
+  { cwd: root, stdout: "inherit", stderr: "inherit" },
+);
+if ((await build.exited) !== 0) throw new Error("cargo build failed");
 
 /** Bun insists on a `data` handler even for sockets that never receive. */
 const ignore = () => {
   // nothing to read
 };
-
-/** Build the server once per test process. */
-function build(): Promise<void> {
-  built ??= (async () => {
-    const p = Bun.spawn(["cargo", "build", "-p", "oxicache-server"], {
-      cwd: root,
-      stdout: "inherit",
-      stderr: "inherit",
-    });
-    if ((await p.exited) !== 0) throw new Error("cargo build failed");
-  })();
-  return built;
-}
 
 /** A loopback port that was free a moment ago: for one nobody listens on. */
 export function freePort(): number {
@@ -115,7 +109,6 @@ export async function startServer(
   env: Record<string, string> = {},
   port = 0,
 ): Promise<TestServer> {
-  await build();
   started++;
   const { OXICACHE_NAME: name = `s${started}`, OXICACHE_ZONE: zone = "a" } =
     env;

@@ -5207,8 +5207,7 @@ Time, 4 CPUs, seconds, 300-byte values:
 | JSON, tmpfs, 1 GiB | the same | 0.41 → 0.39 | 0.95 → 0.91 |
 
 On tmpfs nothing is compressed: two threads took 1.1 s instead of 0.4 for it, and it frees no
-memory that counts. Files of the version before are loaded; servers from before this round refuse
-new ones.
+memory that counts.
 
 ### A Unix socket
 
@@ -5678,7 +5677,7 @@ of 128 MiB 53 and 77 %; of 32 MiB 50 % both times, since there the rest is too m
 `bench/compare/hard.sh` (its README has the patterns) sends the worst traffic we could think of and reads the
 server's memory every millisecond. A server of 128 MiB passed its capacity in 9 of 11 patterns, by up to 109 MiB:
 the budget was fitted every quarter of a second, and what was written in between had no limit. Now it peaks at
-no more than 7 MiB above it, of which 4 are the program (512 MiB: 6, 1 GiB: 14).
+no more than 7 MiB above it, of which 4 are the program (512 MiB: 10, 1 GiB: 14).
 
 **How.** What the slab and the large entries hold is counted as they take it, and compared with what the capacity
 leaves them; everything else is read from the kernel, every 2 ms while there is work. Past it, whoever writes next
@@ -5698,7 +5697,7 @@ from there the ceiling gives way. Such a server comes to 203 MiB and serves 430,
 390,000). A value is accepted if it fits half the capacity's share of a shard, however little the budget is.
 
 **A bug that was there before.** With a few entries left, in units a resting thread keeps from being emptied, the
-background thread moved those entries from one new unit to the next, up to a thousand times in a row: 136 MB of
+background thread moved those entries from one new unit to the next, up to a thousand times in a row: 72 MB of
 copies for four entries of 1 KB (`crates/core/tests/stragglers.rs`), now 6 KB.
 
 ### What it costs

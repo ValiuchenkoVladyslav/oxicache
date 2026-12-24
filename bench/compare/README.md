@@ -204,7 +204,7 @@ peak in MiB, and GETs that hit:
 - It refused 25,000 writes a run ("out of memory"), most of them in `rude` and `stuck`. That
   is why it hits more there: what stays is small. oxicache refuses none, and entries make room for what clients
   have under way.
-- 512 MiB peaked at 518 and 1 GiB at 1,038, with fewer writes for their size.
+- 512 MiB peaked at 522 and 1 GiB at 1,038, with fewer writes for their size.
 - One number to know: unfinished values and unread answers cannot be evicted. 200 clients that stop at 900 KB of a
   1 MB value take 172 MiB, and a server of 128 MiB came to 203 (258 before). It goes on serving meanwhile.
 
