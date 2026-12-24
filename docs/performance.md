@@ -5408,25 +5408,35 @@ The server saturated, 5 restarts:
 | 10 % SETs, 256 x 1 | 1 | −2.7 % (−7.8 to +5.5) | +2.0 % (−4.9 to +8.9) | −6.6 % (−14.7 to +11.3) | 129 → 129 |
 | | 2 | +0.2 % (−2.6 to +3.8) | +2.0 % (−6.8 to +9.5) | +0.6 % (−0.9 to +2.8) | 132 → 132 |
 
-The p99 of GETs with two workers says how the load generator, which is as busy, takes its answers. At
+The p99 of GETs with two workers is the load generator's: it ran three threads on the two CPUs left, and
+one that waits for a CPU answers a slice of the scheduler late, 4 ms. Against main that gave 2.1 and
+4.1 ms; with a thread for each CPU, as `serve.py` now starts them, 268 and 271 µs (−2.0 to +5.6 %). At
 a fixed rate (100,000 a second and worker, 56 pairs) no difference was shown in p50, p99 or p99.9.
 
 Over loopback the kernel is most of a GET, so what the engine saves hardly shows there.
 
-Main moved on during the round (#78 to #81), so the end was measured against it too (`5eddeef`), in 30
-scenarios. 29 take less time: `bigevict` −27.0 %, `evictbatch` −21.0, `evictpipe` −11.1, `notl` −29.9,
-`resident` −30.9, `gets` −13.7, `biggets` −25.1, `bigwarm` −20.5, `bigmany` −7.4, `bigmiss` −7.4,
-`bigsets` −34.9, `varied` −28.1, `drift` −16.5, values of 512 bytes to 16 KiB −35.2 to −7.3. `rare10000`
-shows no difference (below). CPU per request of the server, one worker, 5 to 8 restarts:
+Main moved on during the round (#78 to #81 and #83), so the end was measured against it too (`139b121`).
+The engine, time per operation, in 30 scenarios, all of them faster: `bigevict` −26.0 %, `evictbatch`
+−20.1, `evictpipe` −11.6, `notl` −28.4, `resident` −26.9, `gets` −14.0, `biggets` −24 to −38, `bigwarm` −20.1,
+`bigmany` −7.9, `bigmiss` −8.3, `bigsets` −34.9, `varied` −28.5, `drift` −18.8, values of 512 bytes to
+16 KiB −31.5 to −9.8, a lone eviction −10 to −38 (below). CPU per request of the server, 6 to 10 restarts:
 
-| workload | | workload | |
-|---|---|---|---|
-| GETs, 1 x 1 | −5.0 % (−7.8 to −2.2) | GETs, 64 x 16 | −3.5 % (−4.9 to −0.6) |
-| GETs, 16 x 1 | −6.0 % (−8.3 to +4.4) | 10 % SETs, 64 x 16 | −6.1 % (−8.4 to −4.5) |
-| GETs, 256 x 1 | −0.2 % (−3.1 to +3.6) | SETs, 64 x 16 | −7.4 % (−9.6 to −3.3) |
-| 10 % SETs, 256 x 1 | −2.0 % (−9.1 to +5.2) | 50 % SETs, evicting, 64 x 16 | −3.6 % (−6.6 to −1.7) |
-| 50 % SETs, evicting, 256 x 1 | −3.1 % (−5.6 to −0.3) | batches of 16, 16 x 4 | −3.1 % (−4.6 to −1.8) |
-| GETs of 4 KiB, 64 x 4 | −3.4 % (−5.3 to −1.7) | GETs of 64 KiB, 16 x 1 | −0.6 % (−2.3 to +1.0) |
+| workload | 1 worker | 2 workers |
+|---|---|---|
+| SETs, 64 x 16 | −9.9 % (−14.9 to −4.8) | −11.1 % (−12.9 to −9.8) |
+| 50 % SETs, evicting, 64 x 16 | −7.8 % (−11.3 to −3.9) | −11.8 % (−13.9 to −8.5) |
+| 10 % SETs, 64 x 16 | −4.6 % (−9.1 to +0.2) | |
+| GETs, 64 x 16 | −1.9 % (−5.7 to +4.2) | −4.0 % (−10.9 to +1.4) |
+| GETs, 1 x 1 | −4.5 % (−8.4 to −2.4) | |
+| GETs, 16 x 1 | −4.4 % (−6.0 to −2.2) | −4.2 % (−11.2 to +6.4) |
+| GETs, 256 x 1 | +1.2 % (−4.4 to +4.8) | |
+| 10 % SETs, 256 x 1 | −0.4 % (−6.5 to +3.4) | −1.2 % (−4.4 to +2.8) |
+| 50 % SETs, evicting, 256 x 1 | −0.2 % (−4.2 to +3.5) | |
+| GETs of 4 KiB, 64 x 4 | −1.2 % (−2.8 to +0.3) | |
+| GETs of 64 KiB, 16 x 1 | −2.4 % (−3.8 to −0.3) | |
+| batches of 16, 16 x 4 | −1.8 % (−5.5 to +0.6) | |
+
+No p99 is shown to be higher, and peak RSS is the same within 2 MiB.
 
 ### Lookups
 
@@ -5464,7 +5474,7 @@ among so many overwrites, against main (`139b121`), 10 to 12 restarts:
 |---|---|---|
 | 1 in 100 | −17.8 % (−20.1 to −15.5) | −34.2 % (−35.6 to −33.1) |
 | 1 in 1000 | −13.4 % (−16.5 to −7.9) | −38.2 % (−41.9 to −35.9) |
-| 1 in 10,000 | +11.3 % (+5.9 to +16.4) | −14.0 % (−20.7 to −5.8), before −19.6 % (−23.7 to −12.0) |
+| 1 in 10,000 | +11.3 % (+5.9 to +16.4) | seven runs, −20 to −2 %; the last −10.1 % (−15.7 to −3.1) |
 
 Neither the victim's buckets and chunk nor the code, kept warm for a test, changed that. A time stamp
 moved from one point of the SET to the next in turn, one in each, showed where it waits: 200 to 290 ns, on
@@ -5517,7 +5527,7 @@ at full speed four points. Now
 | `scan` on the server, 32 MiB | 52.1 to 55.1 → 51.2 % | 22 to 24 → 30.7 | 44 to 48 → 34 |
 | `drift`, 256 MiB | | 192 (128 at worst) → 242 (235) | 277 → 261 |
 
-`drift` itself takes 16.5 % less time than on main (14.8 to 18.1), with 26 % more in the cache. The mean
+`drift` itself takes 18.8 % less time than on main (11.7 to 23.4), with 26 % more in the cache. The mean
 resident size rises with that, 232 to 258 MiB.
 
 Moving a little at a time also ends the stalls. A 64 MiB server, half SETs at a fixed rate, lengths
