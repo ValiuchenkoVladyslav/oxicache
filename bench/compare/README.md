@@ -11,6 +11,8 @@ bench/hitratio/meta.sh fetch mc-1 3000000
 bench/compare/hitrate.sh hit.txt trace meta bench/hitratio/traces/meta-mc-1.3000000.zst 64 256
 bench/compare/summary.py perf perf.txt                      # Markdown tables
 bench/compare/summary.py hitrate hit.txt
+bench/compare/hard.sh hard.txt                              # oxicache and memcached, 4 min
+bench/compare/summary.py hard hard.txt
 ```
 
 | file | what |
@@ -19,6 +21,7 @@ bench/compare/summary.py hitrate hit.txt
 | `servers.sh` | how each server is started: the one place to look for a setting |
 | `load/` | the load generator: one program for all three protocols |
 | `perf.sh` | nine shapes of load per server, a different server first each round |
+| `hard.sh` | the [worst traffic there is](#hard-mode), with memory and CPU time watched: a test as well |
 | `hitrate.sh` | replays through `bench/hitratio`, which has the traces and their formats |
 | `pelikan-nodelay.patch` | the one change made to any of them (see below) |
 
@@ -151,6 +154,59 @@ Production traces, of the bytes asked for
 
 Round 57 of `docs/performance.md` has what these tables do not show: where each server is loose with
 its memory limit, TTLs and writes, and what the two limits on speed below do to the hit ratios.
+
+### Hard mode
+
+`hard.sh` sends the worst traffic we could think of, with values of random lengths up to 1 MB, to one server
+that stays up for all of it. It is a test as well: every answer is checked, the server's memory is read every
+millisecond, and the exit status is 1 if oxicache fails at anything. The patterns:
+
+| | |
+|---|---|
+| `sizes` | lengths from 1 byte to 1 MB, all orders of magnitude alike |
+| `flip` | all values tiny, then all of them large, and back, six times |
+| `drift` | lengths creep up and down: no hole fits what comes next |
+| `holes` | 15 of 16 entries are deleted, and the next are of another length |
+| `expire` | everything expires at once, and nobody asks for it |
+| `hot` | everybody writes and reads the same four keys |
+| `scan` | a cycle a quarter longer than the cache |
+| `once` | nothing is ever asked for again |
+| `rude` | clients that send half a value, do not read their answers, or hang up |
+| `stuck` | unfinished values that would come to half the limit |
+| `storm` | several of these at once |
+
+A server fails if an answer is wrong; if its memory passes the limit, what it took to start and 4 MiB (or 1/64)
+at any moment; if it takes CPU time with nothing to do; if a client that asks for little waits over 500 ms; if it
+keeps more and more once everything is deleted; or if it ends up holding a tenth (and 16 MiB) less than when it
+was new.
+
+Measured 2026-12-24 with 128 MiB, 64 connections and two rounds; three runs of oxicache, four of memcached and one
+of oxicache before this test, which it did not pass (the end of `docs/performance.md` has what changed). Highest
+peak in MiB, and GETs that hit:
+
+| | oxicache | before | memcached | oxicache | before | memcached |
+|---|---|---|---|---|---|---|
+| `sizes` | 133 | 173 | 161 | 23% | 21% | 54% |
+| `flip` | 133 | 237 | 161 | 31% | 31% | 16% |
+| `drift` | 134 | 180 | 142 | 36% | 35% | 31% |
+| `holes` | 135 | 185 | 142 | 55% | 37% | 33% |
+| `expire` | 133 | 157 | 142 | – | – | – |
+| `hot` | 58 | 67 | 142 | 100% | 100% | 100% |
+| `scan` | 134 | 154 | 142 | 30% | 53% | 2% |
+| `once` | 133 | 108 | 142 | – | – | – |
+| `rude` | 133 | 211 | 143 | 13% | 80% | 82% |
+| `stuck` | 133 | 201 | 143 | 26% | 88% | 79% |
+| `storm` | 132 | 150 | 143 | 37% | 30% | 87% |
+
+- memcached never gives memory back, so what `sizes` took shows in all rows after it. Its index and its buffers
+  for connections are not in its limit. It ended up with room for 58 MiB of 1 KB values, of 104 when it was new:
+  memory stays with the sizes it was first used for.
+- It refused 25,000 writes a run ("out of memory"), most of them in `rude` and `stuck`. That
+  is why it hits more there: what stays is small. oxicache refuses none, and entries make room for what clients
+  have under way.
+- 512 MiB peaked at 518 and 1 GiB at 1,038, with fewer writes for their size.
+- One number to know: unfinished values and unread answers cannot be evicted. 200 clients that stop at 900 KB of a
+  1 MB value take 172 MiB, and a server of 128 MiB came to 203 (258 before). It goes on serving meanwhile.
 
 ### What is not covered
 

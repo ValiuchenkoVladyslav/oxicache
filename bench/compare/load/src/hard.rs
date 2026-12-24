@@ -5,11 +5,13 @@
 //! its keys, so a GET must answer with exactly that or a miss. Not something
 //! older, cut short, of another key, deleted or expired.
 //!
-//! A run is `--rounds` times the same patterns. After each one the server is
-//! left alone until it is back within its limit, then everything is deleted.
+//! A run is `--rounds` times the same patterns. The server may not pass its
+//! limit by more than a few MiB at any moment of them ([`Verdict`]). After each
+//! one it is left alone, until it is back within if it was not, then everything
+//! is deleted.
 //! What it keeps of that may not grow from round to round, and at the end it
-//! must hold as much as when it was new: a server that stays within its limit
-//! by holding less and less leaks as well.
+//! must hold about as much as when it was new: a server that stays within its
+//! limit by holding less and less leaks as well.
 //!
 //! Prints a line per pattern and round, and one that starts with FAIL for each
 //! thing that was not as it should be ([`Verdict`]); the exit status is 1 then.
@@ -62,6 +64,9 @@ const MAX: usize = 1_000_000;
 const NOISE: usize = 4 << 20;
 /// How long a server gets to be back within its limit.
 const PATIENCE: Duration = Duration::from_secs(6);
+/// How long the longest request of a client that asks for little may take, in
+/// ms: nothing it asks for is much, whatever the others do.
+const WAIT: f64 = 500.0;
 /// A server that says nothing for this long has failed.
 const SILENCE: Duration = Duration::from_secs(10);
 
@@ -374,8 +379,8 @@ struct Suite<'a> {
     clients: Vec<Client<'a>>,
 }
 
-const PATTERNS: [&str; 10] = [
-    "sizes", "flip", "drift", "holes", "expire", "hot", "scan", "once", "rude", "storm",
+const PATTERNS: [&str; 11] = [
+    "sizes", "flip", "drift", "holes", "expire", "hot", "scan", "once", "rude", "stuck", "storm",
 ];
 
 impl Suite<'_> {
@@ -390,6 +395,7 @@ impl Suite<'_> {
             "scan" => self.scan(),
             "once" => self.once(),
             "rude" => self.rude(),
+            "stuck" => self.stuck(),
             "storm" => self.storm(),
             _ => panic!("no pattern {pattern}"),
         }
@@ -560,9 +566,48 @@ impl Suite<'_> {
     /// hang up in the middle of a request, again and again.
     fn rude(&mut self) {
         let (o, noise) = (self.o, self.noise);
+        let n = 2 * self.clients.len();
+        self.beside(|| {
+            std::thread::scope(|s| {
+                for t in 0..n {
+                    s.spawn(move || misbehave(o, noise, t));
+                }
+            });
+        });
+        self.never_came(100, n);
+    }
+
+    /// Clients stop near the end of a megabyte each and stay like that, as many
+    /// as make half the limit of what they announced. (A server that refuses
+    /// nobody has to go over its limit if they come to more than all of it.)
+    fn stuck(&mut self) {
+        let (o, noise) = (self.o, self.noise);
+        let sent = MAX / 10 * 9;
+        let n = ((o.limit << 20) / 2 / MAX).min(800);
+        self.beside(|| {
+            let mut out = BytesMut::new();
+            let all: Vec<_> = (0..n)
+                .map(|i| {
+                    let mut s = connect(o.proto, o.addr);
+                    let (k, len) = key(1 << 60 | u64::from(SHARED | (1000 + i as u32)));
+                    out.clear();
+                    o.proto.set(&mut out, &k[..len], &noise[..MAX], 0);
+                    // A server may refuse it and hang up.
+                    let _ = s.write_all(&out[..sent]);
+                    s
+                })
+                .collect();
+            sleep(Duration::from_secs_f64(1.5 * o.scale));
+            drop(all);
+        });
+        self.never_came(1000, n);
+    }
+
+    /// Everybody reads and writes what does not all fit, for as long as `f`
+    /// takes.
+    fn beside(&mut self, f: impl FnOnce()) {
         let done = AtomicBool::new(false);
         let keys = self.fit(4000);
-        let n = 2 * self.clients.len();
         std::thread::scope(|s| {
             for c in &mut self.clients {
                 let done = &done;
@@ -571,8 +616,8 @@ impl Suite<'_> {
                         c.run(|r, i| {
                             let k = r.below(keys);
                             (i < 200).then(|| match r.below(100) {
-                                // What the others ask for and do not read is
-                                // replaced meanwhile.
+                                // What `rude`'s others ask for and do not read
+                                // is replaced meanwhile.
                                 0 => Op::Set(SHARED | r.below(8), MAX, 0),
                                 1..50 => Op::Set(k, log(r, 1, 16 << 10), 0),
                                 _ => Op::Get(k),
@@ -581,18 +626,17 @@ impl Suite<'_> {
                     }
                 });
             }
-            let rude: Vec<_> = (0..n)
-                .map(|t| s.spawn(move || misbehave(o, noise, t)))
-                .collect();
-            for t in rude {
-                t.join().unwrap();
-            }
+            f();
             done.store(true, Relaxed);
         });
-        // Of what never came whole nothing may be there.
+    }
+
+    /// Of `n` values that did not come whole, from this shared key on, nothing
+    /// may be there.
+    fn never_came(&mut self, first: u32, n: usize) {
         let c = &mut self.clients[0];
         let before = c.t.hits;
-        c.run(|_, i| (i < n).then(|| Op::Get(SHARED | (100 + i as u32))));
+        c.run(|_, i| (i < n).then(|| Op::Get(SHARED | (first + i as u32))));
         c.t.wrong += c.t.hits - before;
     }
 
@@ -705,7 +749,7 @@ impl Seen {
     fn watch(&self, pid: u32) {
         while !self.done.load(Relaxed) {
             self.rss.lock().unwrap().push(resident(pid));
-            sleep(Duration::from_millis(5));
+            sleep(Duration::from_millis(1));
         }
     }
 
@@ -772,8 +816,8 @@ struct Rest {
     idle: f64,
 }
 
-/// What a server must keep to. The limits on memory are oxicache's own
-/// promises: the README's, and those under Memory in the chart's.
+/// What a server must keep to. The limit on memory is oxicache's own promise
+/// (under Memory in the chart's README).
 struct Verdict {
     /// MiB it had when it started.
     base: f64,
@@ -782,10 +826,10 @@ struct Verdict {
 }
 
 impl Verdict {
-    /// MiB a server is back within once it is left alone: its limit, what it
-    /// took to start, and a tenth, as memcached's index is not in its limit.
+    /// MiB a server may have at any moment, under load as at rest: its limit,
+    /// what it took to start, and a few more.
     fn within(&self) -> f64 {
-        self.base + 1.1 * self.limit
+        self.base + self.limit + (self.limit / 64.0).max(4.0)
     }
 
     fn fail(&mut self, what: std::fmt::Arguments) {
@@ -795,19 +839,22 @@ impl Verdict {
 
     /// `full` is how it came to rest after the load, `empty` once everything
     /// was deleted.
-    fn pattern(&mut self, name: &str, t: &Tally, peak: f64, full: &Rest, empty: &Rest) {
+    /// `wait` is the longest a client that asks for little had to, in ms.
+    fn pattern(&mut self, name: &str, t: &Tally, wait: f64, peak: f64, full: &Rest, empty: &Rest) {
         if t.wrong > 0 {
             self.fail(format_args!("{name}: {} answers were wrong", t.wrong));
         }
-        // A machine is to have twice the limit for a server whose values may
-        // turn from small to large all at once.
-        let most = self.base + 2.0 * self.limit;
-        if peak > most {
+        if wait > WAIT {
             self.fail(format_args!(
-                "{name}: {peak:.0} MiB at its peak, over {most:.0}"
+                "{name}: a small request took {wait:.0} ms, over {WAIT:.0}"
             ));
         }
         let within = self.within();
+        if peak > within {
+            self.fail(format_args!(
+                "{name}: {peak:.0} MiB at its peak, over {within:.0}"
+            ));
+        }
         if full.rss > within {
             self.fail(format_args!(
                 "{name}: {:.0} MiB {:.0} s after the load, not back within {within:.0}",
@@ -837,7 +884,10 @@ impl Verdict {
                 "leak: with nothing in it, it kept {grown:.0} MiB more in the last round than in the first"
             ));
         }
-        if old < 0.9 * new {
+        // Not all of it: what its threads and connections keep once they have
+        // been busy is in its limit too. That is some MiB, however large the
+        // cache (oxicache loses 7 to 12, most of it in holes in glibc's heap).
+        if new - old > (new / 10.0).max(16.0) {
             self.fail(format_args!(
                 "wear: it holds {old:.0} MiB of values, and held {new:.0} when it was new"
             ));
@@ -914,7 +964,7 @@ fn main() {
                     empty.rss,
                     empty.idle,
                 );
-                verdict.pattern(name, &t, peak, &full, &empty);
+                verdict.pattern(name, &t, q(1.0), peak, &full, &empty);
                 left.push(empty.rss);
             }
             kept.push(left);
@@ -1034,7 +1084,7 @@ mod tests {
             limit: 128.0,
             failed: false,
         };
-        let failed = |wrong, peak, rss, idle| {
+        let failed = |wrong, wait, peak, rss, idle| {
             let mut v = new();
             let t = Tally {
                 wrong,
@@ -1045,21 +1095,22 @@ mod tests {
                 rss,
                 idle,
             };
-            v.pattern("p", &t, peak, &rest, &rest);
+            v.pattern("p", &t, wait, peak, &rest, &rest);
             v.failed
         };
-        assert!(!failed(0, 259.0, 144.0, 0.01));
-        assert!(failed(1, 259.0, 144.0, 0.01));
-        assert!(failed(0, 261.0, 144.0, 0.01));
-        assert!(failed(0, 259.0, 146.0, 0.01));
-        assert!(failed(0, 259.0, 144.0, 0.5));
+        assert!(!failed(0, 400.0, 135.0, 135.0, 0.01));
+        assert!(failed(1, 400.0, 135.0, 135.0, 0.01));
+        assert!(failed(0, 600.0, 135.0, 135.0, 0.01));
+        assert!(failed(0, 400.0, 137.0, 135.0, 0.01));
+        assert!(failed(0, 400.0, 135.0, 137.0, 0.01));
+        assert!(failed(0, 400.0, 135.0, 135.0, 0.5));
         let failed = |last: [f64; 3], old| {
             let mut v = new();
             v.end(&[vec![20.0, 25.0, 30.0], last.to_vec()], 100.0, old);
             v.failed
         };
-        assert!(!failed([21.0, 60.0, 29.0], 91.0));
-        assert!(failed([40.0, 45.0, 50.0], 91.0));
-        assert!(failed([21.0, 25.0, 29.0], 89.0));
+        assert!(!failed([21.0, 60.0, 29.0], 85.0));
+        assert!(failed([40.0, 45.0, 50.0], 85.0));
+        assert!(failed([21.0, 25.0, 29.0], 83.0));
     }
 }

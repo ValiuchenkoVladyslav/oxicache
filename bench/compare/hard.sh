@@ -3,7 +3,7 @@
 # their memory and CPU time watched. Run from the repo root, after
 # `bench/compare/build.sh memcached oxicache`, on a machine doing nothing else:
 #
-#   bench/compare/hard.sh <out> [rounds] [pattern...]     default: 2 rounds of all, 3 min
+#   bench/compare/hard.sh <out> [rounds] [pattern...]     default: 2 rounds of all, 4 min
 #
 # One server at a time gets every pattern of bench/compare/load/src/hard.rs in
 # turn, and then all of them again, without a restart. Lines are appended to
