@@ -33,6 +33,7 @@ oxicache-core = { workspace = true, features = ["test-util"] }
 # Test clients only: the server itself runs no async runtime.
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time"] }
 tokio-rustls.workspace = true
+rustls = { workspace = true, features = ["tls12"] }
 
 [features]
 # `Fed`, a worker's loop without its ring, for `bench/frames`.

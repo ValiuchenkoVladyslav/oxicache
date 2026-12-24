@@ -60,6 +60,11 @@ const MAX_LOAD_EIGHTHS: usize = 7;
 /// with room for twice as many or a little more: it takes that many inserts to
 /// grow again, or half of them to leave to shrink again.
 const SPARSE: usize = 16;
+/// But not to less than one part in this many: an emptied table goes in more
+/// than one resize. A tiny table that fills again at once would have to grow
+/// before the one it replaced is moved, and one insert would do all that is
+/// left, which is what [`MIGRATE_STEP`] spares it in growing.
+const SHRINK_MAX: usize = 8;
 const MAX_KICKS: usize = 256;
 const PTR_BITS: u32 = 48;
 const PTR_MASK: u64 = (1 << PTR_BITS) - 1;
@@ -1077,7 +1082,7 @@ impl Index {
         if self.migrating(guard) || has < buckets_for(len * SPARSE).max(MIN_BUCKETS * SPARSE) {
             return false;
         }
-        self.replace(buckets_for(len * 2));
+        self.replace(buckets_for(len * 2).max(has / SHRINK_MAX));
         true
     }
 
@@ -1847,6 +1852,42 @@ mod tests {
                 assert!(small < n / SLOTS);
             },
         );
+    }
+
+    /// Entries that come back while the table shrinks, which nothing but they
+    /// move along: none of them has the whole of it to do.
+    #[test]
+    #[cfg_attr(miri, ignore = "slow: hundreds of thousands of entries")]
+    fn entries_that_come_back_share_the_work_of_shrinking() {
+        let (idx, w) = (Index::new(), &mut Writer::new());
+        let k = |i: usize| format!("k{i}");
+        let put = |w: &mut _, i| {
+            let g = epoch::pin();
+            idx.insert(w, h(k(i).as_bytes()), e(&k(i), "x"), &g);
+        };
+        let n = 100_000;
+        (0..n).for_each(|i| put(w, i));
+        while idx.migrate_some(w, 64, &epoch::pin()) {}
+        let full = idx.load(&epoch::pin()).buckets.len();
+        for i in 0..n {
+            let g = epoch::pin();
+            let old = idx.remove(w, h(k(i).as_bytes()), k(i).as_bytes(), &g);
+            retire(old.unwrap(), &g);
+        }
+        assert!(idx.shrink(w, &epoch::pin()));
+        let left = || idx.load_old(&epoch::pin()).map(|o| o.buckets.len());
+        for i in 0.. {
+            let (from, was) = (idx.w.cursor.load(Relaxed), left());
+            put(w, i);
+            let moved = match left() == was {
+                true => idx.w.cursor.load(Relaxed) - from,
+                false => full - from,
+            };
+            assert!(moved <= MIGRATE_STEP, "{moved} of {full} by one");
+            if !idx.migrating(&epoch::pin()) {
+                break;
+            }
+        }
     }
 
     /// Keys with one and the same 64-bit hash (what an attacker who knew the

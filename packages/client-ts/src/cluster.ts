@@ -29,9 +29,9 @@ export type ClusterServers =
        * which zone it is in, it says itself when connected to.
        *
        * Over `http` they are given with the address, as `{ name, zone, addr }`:
-       * a client that lives for one request cannot ask them all first. A server
-       * that turns out to be another one is not used, and its keys go to the
-       * others of the zone.
+       * a client that lives for one request cannot ask them all first, and does
+       * not. A server that turns out to be another one is not used, and its keys
+       * go to the others of the zone.
        */
       readonly servers: readonly string[] | readonly NodeAddr[];
       readonly discover?: never;
@@ -146,6 +146,10 @@ function zoneOfEnvironment(): string {
  * {@link Failover} policy and joins when it answers. A refused token (or
  * anything else a server answers the handshake with) rejects here, and so does
  * having no server up at all.
+ *
+ * Over `http`, servers given with their names and zones are not asked anything
+ * here: this makes no request, and what is wrong with one of them, its token
+ * included, is for the first call that goes to it to find out.
  */
 export async function cluster(opts: ClusterOptions): Promise<Client> {
   // Not for an explicit `null`, which turns dropping servers off.

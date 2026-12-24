@@ -285,8 +285,8 @@ pub(crate) struct Workers(Arc<Pool>);
 
 struct Pool {
     peers: Arc<Peers>,
-    /// Why a worker could not start (no io_uring, say), reported by the
-    /// first `bind`.
+    /// Why a worker could not start (no io_uring, or no more threads), reported
+    /// by the first `bind`.
     error: Option<(io::ErrorKind, String)>,
 }
 
@@ -299,9 +299,8 @@ struct Peers {
 }
 
 impl Workers {
-    /// One thread per CPU. Panics if a thread or an eventfd cannot be
-    /// created, as `std::thread::spawn` does; a ring that cannot be set up
-    /// is reported by [`check`](Self::check) instead.
+    /// One thread per CPU. One that cannot be started is reported by
+    /// [`check`](Self::check).
     pub fn new() -> Self {
         let threads = std::thread::available_parallelism().map_or(1, usize::from);
         Self::with(threads, RECV_BUF)
@@ -310,18 +309,22 @@ impl Workers {
     /// `threads` workers whose provided buffers are `recv_buf` bytes (tests
     /// use small ones, for many receives of little data).
     pub fn with(threads: usize, recv_buf: usize) -> Self {
+        let failed = |what: &str, e: io::Error| (e.kind(), format!("{what}: {e}"));
+        let mailboxes: io::Result<_> = (0..threads).map(|_| Mailbox::new().map(Arc::new)).collect();
+        let (mailboxes, mut error) = match mailboxes {
+            Ok(m) => (m, None),
+            Err(e) => (Box::default(), Some(failed("creating an eventfd", e))),
+        };
         let peers = Arc::new(Peers {
-            mailboxes: (0..threads)
-                .map(|_| Arc::new(Mailbox::new().expect("create an eventfd")))
-                .collect(),
+            mailboxes,
             next: AtomicUsize::new(0),
             #[cfg(test)]
             probe: Arc::default(),
         });
         let (tx, rx) = mpsc::channel();
-        for i in 0..threads {
+        for i in 0..peers.mailboxes.len() {
             let (peers, tx) = (peers.clone(), tx.clone());
-            std::thread::Builder::new()
+            let started = std::thread::Builder::new()
                 .name(format!("oxicache-io-{i}"))
                 .spawn(move || {
                     #[cfg(test)]
@@ -336,14 +339,25 @@ impl Workers {
                             let _ = tx.send(Err(e));
                         }
                     }
-                })
-                .expect("spawn a worker thread");
+                });
+            if let Err(e) = started {
+                error = Some(failed("starting a thread", e));
+                break;
+            }
         }
         drop(tx);
-        let error = rx
-            .iter()
-            .find_map(Result::err)
-            .map(|e| (e.kind(), format!("setting up io_uring: {e}")));
+        // Newer kernels count the rings of a process without CAP_IPC_LOCK as
+        // locked memory, and over the limit on that say there is none left.
+        let error = error.or_else(|| {
+            let e = rx.iter().find_map(Result::err)?;
+            let what = match e.kind() {
+                io::ErrorKind::OutOfMemory => {
+                    "setting up io_uring, for which the limit on locked memory may be too low"
+                }
+                _ => "setting up io_uring",
+            };
+            Some(failed(what, e))
+        });
         Self(Arc::new(Pool { peers, error }))
     }
 

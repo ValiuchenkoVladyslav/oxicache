@@ -4064,7 +4064,10 @@ the capacity below 128 MiB (`slab::keep_for`, from `Cache::new`): what is kept i
 no entry holds, which the cache charges against its budget as it does everything resident (round
 38), so it bounds the process as before and costs a small cache little. Like the magazines, kept
 chunks are not in any list's count: a span holding one cannot be released until the thread
-flushes, which workers do every second and the crawler every pass.
+flushes, which workers do every second and the crawler every pass. A thread that writes also
+flushes once evacuations have begun: without that, an embedded cache of 256 MiB written values of
+100 B to 60 KB at 30 MB/s by two threads that never flushed held 127 MiB of entries in up to
+446 MiB resident for its first 20 seconds (249 in 262 with it, for 2.5 instructions a write).
 
 A first version kept chunks one at a time (up to 128 KiB, without refills or spills by the half).
 In process it halved the time per write at four threads, and in the server it changed nothing:
@@ -5344,6 +5347,11 @@ sizes the process stayed over its capacity all the same. Now a table with room f
 entries is replaced by one with room for twice as many, by the steps it grows in, on the crawler's thread.
 Only a table that empties that far is touched, so no path of a request changes.
 
+But to no less than an eighth of its size at a time. An emptied table that went to the smallest at once was
+outgrown by the next 448 inserts, and the one after them had all that was left of the old table to move with
+the shard locked. 20 million 8-byte values set in 4 shards and deleted, then 200,000 set again with no
+crawler, three runs each: the longest set took 16 to 21 ms, one such in each shard, and 0.6 to 2.6 ms since.
+
 8-byte values until the cache is full, then 20 KB ones from four connections at full speed for 12 to 14 s,
 one run each:
 
@@ -5606,3 +5614,21 @@ RocksDB memory that is on its way back, as `rebalance` now does not.
   small versions of two of these pass, a reader reading meanwhile. Six fail for what Miri is: too slow
   for deadlines of a second, and without memory that is only reserved.
 - aarch64: it compiles, and prefetches now, but nothing was measured there. No real network card.
+
+## A mass delete holds up no write (2026-12-23)
+
+`slab::maintain` gave back the spans that a mass delete had emptied with the pool locked for all of them, a
+chunk at a time, and every write that had to carve one waited. Now each span is given back in a hold of its
+own, as the few stretches of memory its chunks make up, which is less work as well. The long lists of free
+chunks are looked through outside their lock, or 4,096 at a time.
+
+20 million 8-byte values in 64 shards deleted by one thread, while one writes values of up to 4 KB and
+another 8-byte ones, with the crawler running, three runs each on four CPUs:
+
+| | longest writes of up to 4 KB, ms | of 8 bytes |
+|---|---|---|
+| before | 418 to 630, then 383 to 469 | 43 to 103 |
+| after | 34 to 55, then 13 to 15 | 34 to 55, then 14 to 16 |
+
+The longest there is now is a shard's queue being compacted, which happens once more than half of it is
+holes and is done in one hold of the shard's lock: about 10 ms for the 150,000 entries left in each here.

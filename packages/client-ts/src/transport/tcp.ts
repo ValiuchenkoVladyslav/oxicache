@@ -369,6 +369,8 @@ class Link {
   private look(): ReturnType<typeof setTimeout> {
     const ms = Math.max(1, Math.ceil(this.silenceMs / LOOKS));
     return setTimeout(() => {
+      // Not after every large answer, as the next one may be large too.
+      this.reader.trim();
       const oldest = this.pending[this.head];
       if (oldest === undefined) {
         this.clock = undefined;

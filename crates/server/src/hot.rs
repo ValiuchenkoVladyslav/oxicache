@@ -299,12 +299,12 @@ impl HotKeys {
         keys.sort_unstable_by(|(_, a), (_, b)| (b.requests, &a.key).cmp(&(a.requests, &b.key)));
         keys.truncate(TOP);
 
-        let secs = now.saturating_duration_since(start).as_secs().max(1);
-        let rate = |sampled: u64| sampled.saturating_mul(u64::from(EVERY)) / secs;
+        let secs = now.saturating_duration_since(start).as_secs_f64().max(1.0);
+        let rate = |sampled: u64| (sampled as f64 * f64::from(EVERY) / secs) as u64;
         let mut out = String::with_capacity(4 << 10);
         let _ = writeln!(
             out,
-            "# {samples} samples over {secs} s, about {} requests/s",
+            "# {samples} samples over {secs:.0} s, about {} requests/s",
             rate(requests)
         );
         out.push_str("# share_percent\trequests_per_second\tsamples\tkey_bytes\tkey\n");
@@ -362,6 +362,22 @@ mod tests {
         );
         let w = h.windows.lock();
         assert_eq!(w[0].as_ref().unwrap().counters.len(), KEYS);
+    }
+
+    /// Just short of two seconds are not one, which would double the rate.
+    #[test]
+    fn a_rate_is_over_all_of_the_time() {
+        let h = HotKeys::default();
+        let now = Instant::now();
+        for _ in 0..19 {
+            h.add(b"k", 1, now);
+        }
+        let text = h.render_at(now + Duration::from_millis(1900));
+        assert!(
+            text.starts_with("# 19 samples over 2 s, about 1280 requests/s\n"),
+            "{text}"
+        );
+        assert_eq!(rows(&text)[0][1], "1280", "{text}");
     }
 
     #[test]
