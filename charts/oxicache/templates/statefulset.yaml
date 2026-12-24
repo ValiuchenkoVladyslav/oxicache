@@ -43,9 +43,6 @@ spec:
   podManagementPolicy: Parallel
   updateStrategy:
     type: {{ $strategy }}
-    # Kubernetes fills this in for a RollingUpdate, and refuses an OnDelete that
-    # leaves it there.
-    rollingUpdate: {{ ternary "{ partition: 0 }" "null" (eq $strategy "RollingUpdate") }}
   selector:
     matchLabels:
       {{- include "oxicache.selector" $ | nindent 6 }}

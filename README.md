@@ -136,7 +136,8 @@ Helm chart checks this.
 - Give the server time to save before it is killed (`docker stop -t`, `TimeoutStopSec`,
   `terminationGracePeriodSeconds`), or it starts empty.
 - The file needs a directory that exists and has room for the cache; in the systemd unit,
-  `StateDirectory=oxicache` makes one for `--snapshot /var/lib/oxicache/snapshot`. The file is LZ4-compressed where that helps, but not on tmpfs. An older server cannot load it.
+  `StateDirectory=oxicache` makes one for `--snapshot /var/lib/oxicache/snapshot`.
+  The file is LZ4-compressed where that helps, but not on tmpfs.
 - Saving and loading take a few MiB more memory than the capacity, on tmpfs with the file counted.
 - The file holds the cached data unencrypted.
 
@@ -391,8 +392,7 @@ delete that another client made in between.
 Servers are refused, and an error is logged or returned, when:
 
 - two go by the same name, though a server that moved may be at its old address and its new one;
-- one does not say what it is called, as versions from before names: upgrade servers and clients
-  together;
+- one does not say what it is called;
 - one given with a name and a zone turns out to be another.
 
 ### DNS

@@ -1055,10 +1055,9 @@ async fn watch(
 /// TTL. A process that ends soon can ask for confirmation instead
 /// ([`Builder::confirm`]).
 ///
-/// A server that gives no name and zone, being older than this client, is
-/// refused, and so are two that go by one name: neither has a place in the
-/// cluster until that changes. (One server given under two addresses is
-/// fine; one of them is used.)
+/// A server that gives no name and zone is refused, and so are two that go by
+/// one name: neither has a place in the cluster until that changes. (One server
+/// given under two addresses is fine; one of them is used.)
 #[derive(Clone)]
 pub struct Cluster {
     pub(crate) inner: Arc<Inner>,

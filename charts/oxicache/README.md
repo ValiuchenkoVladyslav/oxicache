@@ -53,8 +53,7 @@ _oxicache._tcp.cache-oxicache.prod.svc.cluster.local
   change a StatefulSet's volumes. To change `snapshot.enabled`, `size` or `storageClass` on a release,
   first delete its StatefulSets, and with them the pods and what they hold in memory: `kubectl delete
   statefulset -l app.kubernetes.io/instance=cache`. The upgrade makes them anew. A volume that is there
-  already stays as it is. To turn off the snapshots of a release with several zones, which charts before
-  this one allowed, add `--cascade=orphan`: the pods stay, and are replaced as in any upgrade.
+  already stays as it is.
 - **A new certificate** in the Secret is used once the pods are replaced, as in an upgrade.
 
 ## Upgrades
@@ -67,9 +66,6 @@ A server that restarts is empty, and what it held is only in the other zones. So
    ```sh
    helm upgrade cache charts/oxicache --reuse-values --set image.tag=0.2.0
    ```
-
-   Add `--server-side=false` once if Helm 4 installed the release from a chart that did not go zone by zone:
-   Kubernetes refuses the change otherwise.
 
 2. Replace a few servers of one zone, and wait until they are ready.
 

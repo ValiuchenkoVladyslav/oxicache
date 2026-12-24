@@ -156,7 +156,7 @@ fn deadlines_hold_and_the_expired_are_not_saved() {
     let mut c = Cache::for_tests(8 << 20, 2);
     c.advance(100_000);
     let file = hold(&d).take().unwrap().unwrap();
-    let (mut header, _) = FileHeader::read(&file).unwrap();
+    let mut header = FileHeader::read(&file).unwrap();
     header.wall -= 200_000;
     file.write_all_at(&header.encode(), 0).unwrap();
     c.load(file).unwrap();
@@ -209,8 +209,7 @@ fn the_time_a_save_takes_counts_against_ttls() {
 }
 
 /// A wall clock an hour behind the one of the save: the hour is no longer to
-/// live for an entry, nor to refuse for a rate limit. The time of the file is
-/// asked only if there is none in it, as something may have touched it.
+/// live for an entry, nor to refuse for a rate limit.
 #[test]
 fn a_wall_clock_set_back_extends_nothing() {
     let _alone = TESTS.lock();
@@ -226,27 +225,16 @@ fn a_wall_clock_set_back_extends_nothing() {
     c.save(&hold(&d)).unwrap();
     let whole = std::fs::read(d.file()).unwrap();
     let hour = Duration::from_secs(3_600);
-    for (ahead, stamped, touched) in [
-        (true, true, false),
-        (true, false, true),
-        (false, true, true),
-    ] {
+    for ahead in [true, false] {
         std::fs::write(d.file(), &whole).unwrap();
         let file = hold(&d).take().unwrap().unwrap();
         if ahead {
             // As a clock an hour ahead of this one would have left it.
-            let (mut header, _) = FileHeader::read(&file).unwrap();
+            let mut header = FileHeader::read(&file).unwrap();
             header.wall += hour.as_millis() as i64;
             file.write_all_at(&header.encode(), 0).unwrap();
-            let later = stamp(saved_at(&file) + hour.as_millis() as i64);
+            let later = stamp(saved_at(&file).unwrap() + hour.as_millis() as i64);
             file.write_all_at(&later, FILE_HEADER as u64).unwrap();
-        }
-        if !stamped {
-            file.write_all_at(&[0; 8 + CRC], FILE_HEADER as u64)
-                .unwrap();
-        }
-        if touched {
-            file.set_modified(SystemTime::now() + hour).unwrap();
         }
         let mut c = Cache::for_tests(8 << 20, 1);
         c.load(file).unwrap();
@@ -353,37 +341,6 @@ fn a_damaged_file_loads_what_it_can() {
     damaged(true, noise);
 }
 
-/// `whole`, a file with no chunk compressed, as the version before would
-/// have written it: with chunks of up to 1 MiB, and less of a header.
-fn version_1(whole: &[u8]) -> Vec<u8> {
-    let mut chunks = vec![Vec::new()];
-    let mut at = PAGE as usize;
-    while at < whole.len() {
-        let len = u64::from_le_bytes(whole[at + CRC..][..8].try_into().unwrap());
-        let records = &whole[at + HEAD..][..len as usize];
-        at = (at + HEAD + len as usize).next_multiple_of(PAGE as usize);
-        if chunks.last().unwrap().len() + records.len() > CHUNK_1 {
-            chunks.push(Vec::new());
-        }
-        chunks.last_mut().unwrap().extend_from_slice(records);
-    }
-    assert!(chunks[0].len() > CHUNK);
-    let mut old = whole[..FILE_HEADER_1].to_vec();
-    for records in chunks {
-        let len = (records.len() as u64).to_le_bytes();
-        let crc = crc32fast::hash(&[&len, &records[..]].concat());
-        old.extend_from_slice(&crc.to_le_bytes());
-        old.extend_from_slice(&len);
-        old.extend_from_slice(&records);
-    }
-    let end = old.len() as u64;
-    old[..8].copy_from_slice(b"oxicach1");
-    old[8..16].copy_from_slice(&end.to_le_bytes());
-    let crc = crc32fast::hash(&old[..FILE_HEADER_1 - CRC]);
-    old[FILE_HEADER_1 - CRC..FILE_HEADER_1].copy_from_slice(&crc.to_le_bytes());
-    old
-}
-
 /// A cache of these values, whose chunks are written `raw` or compressed.
 fn damaged(raw: bool, value: impl Fn(usize) -> Vec<u8>) {
     let _alone = TESTS.lock();
@@ -444,7 +401,7 @@ fn damaged(raw: bool, value: impl Fn(usize) -> Vec<u8>) {
     }
     // Without the header nothing can be told; without a chunk's length,
     // nothing after it.
-    for at in [9, 17, FILE_HEADER - 1, first.start + CRC + 6] {
+    for at in [9, 17, FILE_HEADER - 1, FILE_HEADER, first.start + CRC + 6] {
         let mut bad = whole.clone();
         bad[at] ^= 0x10;
         load(&bad).0.unwrap_err();
@@ -461,17 +418,11 @@ fn damaged(raw: bool, value: impl Fn(usize) -> Vec<u8>) {
         cost: 0,
         target: u64::MAX,
         entries: u64::MAX,
-        chunk: 0,
-        page: 0,
     };
     twice[..FILE_HEADER].copy_from_slice(&header.encode());
     let (r, len) = load(&twice);
     assert!(r.unwrap().damaged >= 1);
     assert!(len > 0);
-
-    if raw {
-        assert_eq!(load(&version_1(&whole)).1, 20_000);
-    }
 }
 
 /// A header and two chunks that say the file goes on to where no page ends
@@ -494,10 +445,9 @@ fn a_file_said_to_end_past_the_last_page() {
         cost: 0,
         target: 0,
         entries: 0,
-        chunk: 0,
-        page: 0,
     };
     file.write_all_at(&header.encode(), 0).unwrap();
+    file.write_all_at(&stamp(0), FILE_HEADER as u64).unwrap();
     let second = (1 << 63) - PAGE;
     let first = second - PAGE - HEAD as u64;
     for (at, len) in [(PAGE, first), (second, i64::MAX as u64)] {

@@ -46,10 +46,6 @@ use crate::slab::sweep::Sweep;
 use crate::{Cache, TTL_BITS, clock, epoch, heap};
 
 const MAGIC: u64 = u64::from_le_bytes(*b"oxicach2");
-/// Of files of the version before, which can still be loaded: their header
-/// does not tell the number of entries, chunks follow one another without a
-/// gap, and none is compressed.
-const MAGIC_1: u64 = u64::from_le_bytes(*b"oxicach1");
 /// Most bytes of records a chunk of several has, and what one read or
 /// write of a longer record moves. Each thread that saves or loads has two
 /// of them in memory besides the cache, so they are small.
@@ -58,8 +54,6 @@ const CHUNK: usize = 256 << 10;
 /// back once all of it is read, and one that two chunks share never would
 /// be.
 const PAGE: u64 = 4096;
-/// What [`CHUNK`] was in files of the version before.
-const CHUNK_1: usize = 1 << 20;
 /// Bytes before a chunk's records: the CRC of all after it, and their
 /// length.
 const HEAD: usize = CRC + 8;
@@ -109,7 +103,7 @@ pub struct Loaded {
     pub entries: usize,
     /// Entries in the file that there was no room for.
     pub left_out: usize,
-    /// Parts of the file, of 1 MiB or one larger entry, that were damaged,
+    /// Parts of the file, of 256 KiB or one larger entry, that were damaged,
     /// and whose entries were left out besides.
     pub damaged: usize,
 }
@@ -126,23 +120,15 @@ struct FileHeader {
     /// RECENT's target, in 65536ths of the capacity: what the policy had
     /// learned, without which it would evict the wrong queue at first.
     target: u64,
-    /// How many entries there are. Unknown, 0, in a file of the version
-    /// before.
+    /// How many entries there are.
     entries: u64,
-    /// Most bytes a chunk of several records has, and what chunks start on
-    /// a multiple of. Told by the version.
-    chunk: usize,
-    page: u64,
 }
 
 /// The magic number, the fields, and the CRC of both.
 const FILE_HEADER: usize = 6 * 8 + CRC;
-/// The same in the version before.
-const FILE_HEADER_1: usize = 5 * 8 + CRC;
 
-/// The wall clock at the save, in milliseconds, and its CRC. Behind the
-/// header in what is left of its page: servers from before it was there pass
-/// over it, and their files have none.
+/// The wall clock at the save, in milliseconds, and its CRC: behind the
+/// header, in what is left of its page.
 fn stamp(saved: i64) -> [u8; 8 + CRC] {
     let mut b = [0; 8 + CRC];
     let (time, crc) = b.split_at_mut(8);
@@ -152,18 +138,16 @@ fn stamp(saved: i64) -> [u8; 8 + CRC] {
 }
 
 /// When `file` was saved, by the wall clock of the server that did: in
-/// milliseconds, 0 if nothing tells.
-fn saved_at(file: &File) -> i64 {
+/// milliseconds.
+fn saved_at(file: &File) -> io::Result<i64> {
     let mut b = [0; 8 + CRC];
-    if file.read_exact_at(&mut b, FILE_HEADER as u64).is_ok() {
-        let saved = i64::from_le_bytes(b[..8].try_into().unwrap());
-        if b == stamp(saved) {
-            return saved;
-        }
+    file.read_exact_at(&mut b, FILE_HEADER as u64)?;
+    let saved = i64::from_le_bytes(b[..8].try_into().unwrap());
+    if b == stamp(saved) {
+        Ok(saved)
+    } else {
+        Err(malformed())
     }
-    // Near enough, unless something has touched it since.
-    let written = file.metadata().and_then(|m| m.modified());
-    written.map_or(0, millis)
 }
 
 impl FileHeader {
@@ -185,35 +169,21 @@ impl FileHeader {
         b
     }
 
-    /// The header, and where the chunks start.
-    fn read(file: &File) -> io::Result<(Self, u64)> {
+    fn read(file: &File) -> io::Result<Self> {
         let mut b = [0; FILE_HEADER];
-        file.read_exact_at(&mut b[..FILE_HEADER_1], 0)?;
-        let word = |b: &[u8], i: usize| u64::from_le_bytes(b[i * 8..][..8].try_into().unwrap());
-        let (len, chunk, page) = match word(&b, 0) {
-            MAGIC => (FILE_HEADER, CHUNK, PAGE),
-            MAGIC_1 => (FILE_HEADER_1, CHUNK_1, 1),
-            _ => return Err(malformed()),
-        };
-        file.read_exact_at(&mut b[..len], 0)?;
-        let (words, crc) = b[..len].split_at(len - CRC);
-        if crc32fast::hash(words).to_le_bytes() != crc {
+        file.read_exact_at(&mut b, 0)?;
+        let (words, crc) = b.split_at(FILE_HEADER - CRC);
+        let word = |i: usize| u64::from_le_bytes(words[i * 8..][..8].try_into().unwrap());
+        if word(0) != MAGIC || crc32fast::hash(words).to_le_bytes() != crc {
             return Err(malformed());
         }
-        let header = Self {
-            end: word(words, 1),
-            wall: word(words, 2) as i64,
-            cost: word(words, 3),
-            target: word(words, 4),
-            entries: if len == FILE_HEADER {
-                word(words, 5)
-            } else {
-                0
-            },
-            chunk,
-            page,
-        };
-        Ok((header, (len as u64).next_multiple_of(page)))
+        Ok(Self {
+            end: word(1),
+            wall: word(2) as i64,
+            cost: word(3),
+            target: word(4),
+            entries: word(5),
+        })
     }
 }
 
@@ -423,7 +393,7 @@ impl Snapshot {
         let mut magic = [0; 8];
         match file.read_exact_at(&mut magic, 0) {
             Err(e) if e.kind() != ErrorKind::UnexpectedEof => return Err(e),
-            _ if ![MAGIC, MAGIC_1].contains(&u64::from_le_bytes(magic)) => {
+            _ if u64::from_le_bytes(magic) != MAGIC => {
                 return Err(io::Error::new(ErrorKind::InvalidData, "not a snapshot"));
             }
             _ => {}
@@ -669,9 +639,6 @@ struct Source<'a> {
     file: &'a File,
     at: Mutex<u64>,
     end: u64,
-    /// See [`FileHeader`].
-    chunk: usize,
-    page: u64,
     /// See [`in_memory`].
     in_memory: bool,
     /// See [`Record::deadline`].
@@ -727,7 +694,7 @@ impl Source<'_> {
         let Chunk {
             from, len, packed, ..
         } = chunk;
-        if len > self.chunk {
+        if len > CHUNK {
             if packed {
                 return Err(malformed());
             }
@@ -740,7 +707,7 @@ impl Source<'_> {
         chunk.check()?;
         let mut rest = &buf[..];
         if packed {
-            unpacked.resize(self.chunk, 0);
+            unpacked.resize(CHUNK, 0);
             let n = block::decompress_into(rest, unpacked).map_err(|_| malformed())?;
             rest = &unpacked[..n];
         }
@@ -766,7 +733,7 @@ impl Source<'_> {
         self.entries.fetch_add(entries, Relaxed);
         // Each chunk from another shard on, so that the threads, which read
         // one after the other, seldom want the same one.
-        let first = from as usize / self.chunk % built.len();
+        let first = from as usize / CHUNK % built.len();
         let mut whole = rest.is_empty();
         let guard = epoch::pin();
         for i in (first..built.len()).chain(0..first) {
@@ -779,7 +746,7 @@ impl Source<'_> {
     /// there the file is this chunk's.
     fn chunk_end(&self, to: u64) -> u64 {
         // A header can put the end where no page ends any more.
-        to.checked_next_multiple_of(self.page).unwrap_or(u64::MAX)
+        to.checked_next_multiple_of(PAGE).unwrap_or(u64::MAX)
     }
 
     /// Give back the storage of the file's whole pages from `from` to `to`,
@@ -954,8 +921,6 @@ impl Cache {
             cost,
             target: (target << 16) / capacity.max(1),
             entries,
-            chunk: CHUNK,
-            page: PAGE,
         };
         file.write_all_at(&header.encode(), 0)?;
         file.write_all_at(&stamp(saved), FILE_HEADER as u64)?;
@@ -980,7 +945,8 @@ impl Cache {
     /// Damaged parts of the file are left out. On an error, which is where
     /// the rest of it cannot be made out, the entries loaded before stay.
     pub fn load(&mut self, file: File) -> io::Result<Loaded> {
-        let (header, start) = FileHeader::read(&file)?;
+        let header = FileHeader::read(&file)?;
+        let saved = saved_at(&file)?;
         let over = header.cost.saturating_sub(self.capacity as u64);
         let from_rank = (u128::from(over) << SLOT_BITS) / u128::from(header.cost.max(1));
         // The indexes at the size they come to: the last time they doubled
@@ -1002,13 +968,11 @@ impl Cache {
         // machine's that has no battery for it, just started). How long ago
         // that was is unknown then, but no entry gets longer to live, nor a
         // rate limit longer to refuse for, than it had left.
-        let wall = millis(SystemTime::now()).max(saved_at(&file));
+        let wall = millis(SystemTime::now()).max(saved);
         let source = Source {
             file: &file,
-            at: Mutex::new(start),
+            at: Mutex::new(PAGE),
             end: header.end,
-            chunk: header.chunk,
-            page: header.page,
             in_memory: in_memory(&file),
             shift: header.wall.saturating_sub(wall - self.now() as i64),
             from_rank: from_rank as u64,

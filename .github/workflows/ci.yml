@@ -105,9 +105,6 @@ jobs:
           # Several zones are upgraded one by one; a single one by Kubernetes.
           test "$(helm template cache charts/oxicache --set token.value=ci --set 'zones={a,b}' |
             grep -c 'type: OnDelete')" = 2
-          # Else Kubernetes refuses to upgrade one that was a RollingUpdate.
-          test "$(helm template cache charts/oxicache --set token.value=ci --set 'zones={a,b}' |
-            grep -c 'rollingUpdate: null')" = 2
           helm template cache charts/oxicache --set token.value=ci | grep 'type: RollingUpdate'
           helm template cache charts/oxicache --set token.value=ci --is-upgrade --set 'zones={a,eu/b}' \
             --set updateStrategy=RollingUpdate | grep 'type: RollingUpdate'
