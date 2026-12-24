@@ -12,8 +12,6 @@
 //! at both ends of the measured window, by this process, so that they cover
 //! the same requests as the count.
 
-mod proto;
-
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::fd::AsRawFd;
@@ -23,8 +21,9 @@ use std::time::{Duration, Instant};
 use bytes::{Buf, BytesMut};
 use clap::Parser;
 use hdrhistogram::Histogram;
+use load::proto::{self, Proto, Stop};
+use load::{Rng, cpu, memory, ran};
 use oxicache_wire::Status;
-use proto::{Proto, Stop};
 
 #[derive(Parser, Clone)]
 struct Opts {
@@ -78,21 +77,6 @@ const KEY_LEN: usize = 14;
 const WARM: u8 = 0;
 const MEASURE: u8 = 1;
 const STOP: u8 = 2;
-
-struct Rng(u64);
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-
-    /// One of `n`, each as likely.
-    fn below(&mut self, n: usize) -> u32 {
-        (((self.next() >> 32) * n as u64) >> 32) as u32
-    }
-}
 
 fn draws(o: &Opts) -> Vec<u32> {
     let mut r = Rng(0x9E37_79B9_7F4A_7C15);
@@ -225,7 +209,7 @@ impl Conn {
             })
         };
         if write {
-            o.proto.set(&mut self.out, draw(0), &sh.value);
+            o.proto.set(&mut self.out, draw(0), &sh.value, 0);
         } else {
             o.proto.get(&mut self.out, (0..o.batch).map(draw));
         }
@@ -386,7 +370,7 @@ fn fill(sh: &Shared) {
     let now = Instant::now();
     for from in (0..o.keys).step_by(64) {
         for i in from..(from + 64).min(o.keys) {
-            o.proto.set(&mut c.out, sh.key(i as u32), &sh.value);
+            o.proto.set(&mut c.out, sh.key(i as u32), &sh.value, 0);
             c.sent.push_back((true, now));
         }
         c.s.write_all(&c.out).unwrap();
@@ -407,45 +391,6 @@ fn fill(sh: &Shared) {
             }
         }
     }
-}
-
-/// Clock ticks of CPU: the server's own (user, system), and what the whole
-/// machine was busy.
-fn cpu(pid: u32) -> [u64; 3] {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).expect("the server runs");
-    // The name, in parentheses, may hold spaces.
-    let f: Vec<&str> = stat[stat.rfind(')').unwrap() + 2..].split(' ').collect();
-    let all = std::fs::read_to_string("/proc/stat").unwrap();
-    let all: Vec<u64> = all
-        .lines()
-        .next()
-        .unwrap()
-        .split_whitespace()
-        .skip(1)
-        .map(|n| n.parse().unwrap())
-        .collect();
-    // user nice system idle iowait irq softirq steal
-    let busy = all[0] + all[1] + all[2] + all[5] + all[6];
-    [f[11].parse().unwrap(), f[12].parse().unwrap(), busy]
-}
-
-/// Nanoseconds the server's threads have run, user and system: finer than
-/// [`cpu`]'s ticks, for short runs.
-fn ran(pid: u32) -> u64 {
-    std::fs::read_dir(format!("/proc/{pid}/task"))
-        .expect("the server runs")
-        .filter_map(|t| std::fs::read_to_string(t.ok()?.path().join("schedstat")).ok())
-        .map(|s| s.split(' ').next().unwrap().parse::<u64>().unwrap())
-        .sum()
-}
-
-/// `VmRSS` and `VmHWM`, in MiB.
-fn memory(pid: u32) -> [f64; 2] {
-    let s = std::fs::read_to_string(format!("/proc/{pid}/status")).expect("the server runs");
-    ["VmRSS:", "VmHWM:"].map(|name| {
-        let l = s.lines().find(|l| l.starts_with(name)).unwrap();
-        l.split_whitespace().nth(1).unwrap().parse::<f64>().unwrap() / 1024.0
-    })
 }
 
 fn main() {

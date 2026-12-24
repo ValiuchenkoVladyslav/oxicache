@@ -46,6 +46,14 @@ pub fn set_warm_limit(limit: usize) {
     }
 }
 
+/// Give up to `want` bytes of the pages kept resident back to the kernel now.
+pub(crate) fn give_back(want: usize) {
+    let warm = WARM.load(Relaxed);
+    if warm > 0 {
+        imp::trim(warm.saturating_sub(want));
+    }
+}
+
 /// The kernel's page size: large entries are rounded up to it, and the
 /// slab gives free memory back in whole pages.
 #[inline]
@@ -283,8 +291,8 @@ mod imp {
                 break;
             };
             arena.warm.remove(at, len);
-            WARM.fetch_sub(len, Relaxed);
             discard(at, len);
+            WARM.fetch_sub(len, Relaxed);
             arena.cold.insert(at, len);
         }
     }
@@ -331,6 +339,7 @@ pub fn reserve(size: usize) -> (NonNull<u8>, usize) {
     let (p, resident) = imp::alloc(len);
     let done = if resident { len } else { 0 };
     IN_USE.fetch_add(done, Relaxed);
+    super::slab::grew();
     // SAFETY: `imp::alloc` returns usable memory or aborts.
     (unsafe { NonNull::new_unchecked(p) }, done)
 }
@@ -343,9 +352,12 @@ pub fn commit(p: NonNull<u8>, size: usize, done: usize, upto: usize) -> usize {
     if to <= done {
         return done;
     }
+    // Counted before the pages are there, and in `free` until they are gone:
+    // whoever looks meanwhile is to find too much, not too little.
+    IN_USE.fetch_add(to - done, Relaxed);
+    super::slab::grew();
     // SAFETY: `done..to` lies within the entry's pages.
     imp::populate(unsafe { p.as_ptr().add(done) }, to - done);
-    IN_USE.fetch_add(to - done, Relaxed);
     to
 }
 
@@ -386,9 +398,9 @@ pub fn alloc(size: usize) -> NonNull<u8> {
 /// may use the memory afterwards.
 pub unsafe fn free(p: NonNull<u8>, size: usize) {
     let len = round(size);
-    IN_USE.fetch_sub(len, Relaxed);
     // SAFETY: the caller's contract.
     unsafe { imp::free(p.as_ptr(), len, true) }
+    IN_USE.fetch_sub(len, Relaxed);
 }
 
 /// Return memory from [`reserve`] of which only `done` bytes were
@@ -397,9 +409,9 @@ pub unsafe fn free(p: NonNull<u8>, size: usize) {
 /// # Safety
 /// As for [`free`].
 pub unsafe fn free_reserved(p: NonNull<u8>, size: usize, done: usize) {
-    IN_USE.fetch_sub(done, Relaxed);
     // SAFETY: the caller's contract.
     unsafe { imp::free(p.as_ptr(), round(size), done == round(size)) }
+    IN_USE.fetch_sub(done, Relaxed);
 }
 
 #[cfg(test)]

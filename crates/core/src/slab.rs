@@ -459,6 +459,69 @@ static LIMIT_SLACK: AtomicUsize = AtomicUsize::new(0);
 /// Pages of a free extent worth a call to give back, at least.
 const SHED_PAGES: usize = 2;
 
+/// What the slab's resident memory and the large entries' may come to
+/// together before those who take more have to make room for it, and whether
+/// they passed it ([`pressed`]). Unlike [`LIMIT`], which the slab keeps to
+/// with what it has free, this takes the cache's help: it is set only where
+/// somebody does what that asks for ([`Cache::make_room`](crate::Cache::make_room)).
+static CEILING: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+/// On a line of its own: every write reads it, and it seldom changes.
+#[repr(align(128))]
+struct Pressed(AtomicBool);
+static PRESSED: Pressed = Pressed(AtomicBool::new(false));
+
+/// The slab's resident memory and the large entries', with what either keeps
+/// free.
+#[inline]
+pub(crate) fn held() -> usize {
+    (MAPPED.load(Relaxed) + super::large::in_use() + super::large::warm())
+        .saturating_sub(SHED.load(Relaxed))
+}
+
+/// What [`held`] may come to; `usize::MAX` if nobody has set it.
+pub(crate) fn ceiling() -> usize {
+    CEILING.load(Relaxed)
+}
+
+/// Set the ceiling on [`held`] and look whether it is passed.
+pub(crate) fn set_ceiling(bytes: usize) {
+    CEILING.store(bytes, Relaxed);
+    if bytes == usize::MAX {
+        PRESSED.0.store(false, Relaxed);
+    }
+    grew();
+}
+
+/// `bytes` more are resident that [`held`] does not count: until the next
+/// [`set_ceiling`], there is less room for what it does.
+pub(crate) fn grew_outside(bytes: usize) {
+    let ceiling = CEILING.load(Relaxed);
+    if ceiling != usize::MAX {
+        CEILING.store(ceiling.saturating_sub(bytes), Relaxed);
+        grew();
+    }
+}
+
+/// Called where [`held`] has grown.
+#[inline]
+pub(crate) fn grew() {
+    if held() > CEILING.load(Relaxed) {
+        PRESSED.0.store(true, Relaxed);
+    }
+}
+
+/// Whether the ceiling was passed and room has not been made since.
+#[inline(always)]
+pub(crate) fn pressed() -> bool {
+    PRESSED.0.load(Relaxed)
+}
+
+/// Room has been made.
+pub(crate) fn eased() {
+    PRESSED.0.store(false, Relaxed);
+}
+
 /// Tell the slab what its resident memory and the large entries' may come
 /// to together, and by how much they may pass it.
 pub(crate) fn set_limit(limit: usize, slack: usize) {
@@ -480,9 +543,7 @@ pub(crate) fn relieve() {
 /// their limit, if by more than its slack.
 #[inline]
 fn over_limit() -> Option<usize> {
-    let limit = LIMIT.load(Relaxed);
-    let held = (MAPPED.load(Relaxed) + super::large::in_use() + super::large::warm())
-        .saturating_sub(SHED.load(Relaxed));
+    let (limit, held) = (LIMIT.load(Relaxed), held());
     (held > limit.saturating_add(LIMIT_SLACK.load(Relaxed))).then(|| held - limit)
 }
 
@@ -503,6 +564,11 @@ static EVACUATING: AtomicUsize = AtomicUsize::new(0);
 /// Times evacuations were begun: a thread that finds it changed gives its
 /// cached chunks back ([`yield_thread_cache`]).
 static BEGUN: AtomicUsize = AtomicUsize::new(0);
+/// Bytes of entries that may still be moved, while room is being made
+/// ([`clear`]); no limit otherwise.
+static MOVES: AtomicUsize = AtomicUsize::new(usize::MAX);
+/// Whether entries nobody reads are to go meanwhile rather than move.
+static EVICTS: AtomicBool = AtomicBool::new(false);
 /// Bytes of chunks entries were moved into, in all.
 static MOVED: AtomicUsize = AtomicUsize::new(0);
 /// The free memory at `a` becomes a chunk of `class`.
@@ -619,6 +685,7 @@ impl Pages {
             && let Some(n) = self.shed.remove(&a)
         {
             SHED.fetch_sub(n, Relaxed);
+            grew();
         }
     }
 
@@ -899,6 +966,7 @@ impl Pages {
             self.shed(over, false);
             self.by_len.insert(unit(), at);
         }
+        grew();
     }
 
     /// More memory is being taken: if plenty lies idle in the classes' lists
@@ -1924,6 +1992,9 @@ const FREE_SHARE_IDLE: usize = 8;
 /// A span is evacuated for its free chunks only if they come to at least
 /// this share of the bytes that have to move (1/16).
 const MIN_GAIN: usize = 16;
+/// [`clear`] has a unit's entries moved for its free chunks only if those come
+/// to at least this share of the bytes that have to move (1/2).
+const CLEAR_GAIN: usize = 2;
 /// A span being evacuated.
 struct Evacuation {
     span: usize,
@@ -2148,8 +2219,9 @@ pub(crate) fn with_evacuating<R>(f: impl FnOnce(&[usize]) -> R) -> R {
     r
 }
 
-/// Lists with room for up to this many chunks (32 KiB) keep it.
-const LIST_ROOM: usize = 4 << 10;
+/// Lists with room for up to this many chunks (4 KiB) keep it. There are two for
+/// each class with a magazine, and values of all lengths use them all.
+const LIST_ROOM: usize = 512;
 
 /// Give up most of the room of the lists that are nearly empty, for the
 /// classes with a magazine: once every entry of a size has gone, a list has
@@ -2314,6 +2386,86 @@ pub(crate) fn trim() {
     pick(&mut ev);
 }
 
+/// Give memory that is free back to the kernel now, whatever that costs those
+/// who will want it again: units that are wholly free, and the pages of the
+/// pool's other extents, until about `want` bytes have gone. Returns how many
+/// did.
+pub(crate) fn give_back(want: usize) -> usize {
+    let before = held();
+    let mut pages = PAGES.lock();
+    pages.consolidate();
+    pages.cool();
+    let gone = before.saturating_sub(held());
+    #[cfg(all(target_os = "linux", not(miri)))]
+    if gone < want {
+        pages.shed(want - gone, false);
+    }
+    before.saturating_sub(held())
+}
+
+/// Have whole units emptied until about `want` bytes will come free, those
+/// first that have the least living in them for what that gains, and return how
+/// much it will be. What lives in them is moved into free chunks elsewhere, at
+/// most `most` bytes of it: a copy may need memory that is not resident yet,
+/// before the original's is back. That gains what is free in these units, and
+/// is only done where it is a good part of them ([`CLEAR_GAIN`]). With `evict`
+/// the cache lets go of what nobody reads in them instead, and of everything
+/// once `most` have moved ([`may_move`]), and all of it counts.
+///
+/// The caller goes on with moving, and then [`finish`]es. Unlike [`maintain`]
+/// and [`trim`], this waits for whoever is at it already, and takes as many
+/// units at once as it needs.
+pub(crate) fn clear(want: usize, evict: bool, most: usize) -> usize {
+    let mut ev = EVACUATIONS.lock();
+    MOVES.store(most, Relaxed);
+    EVICTS.store(evict, Relaxed);
+    let (gain, spans) = PAGES.lock().empty(ev.tick, want, evict, most);
+    let spans: Vec<usize> = spans
+        .into_iter()
+        .filter(|&s| span(s).carved.load(Relaxed) != 0 && !in_flight(s))
+        .collect();
+    evacuate(&spans);
+    ev.start(spans);
+    gain
+}
+
+/// Whether an entry of `size` bytes in an evacuating span may move. It always
+/// may unless [room is being made](clear). Then it has to go if it is `cold`, one
+/// nobody reads, and entries are to go, as they are if its shard is `over` its
+/// budget; or if there is no memory for a copy.
+pub(crate) fn may_move(size: usize, cold: bool, over: bool) -> bool {
+    if MOVES.load(Relaxed) == usize::MAX {
+        return true;
+    }
+    if cold && (over || EVICTS.load(Relaxed)) {
+        return false;
+    }
+    MOVES
+        .try_update(Relaxed, Relaxed, |left| match left {
+            usize::MAX => Some(left),
+            _ => left.checked_sub(size),
+        })
+        .is_ok()
+}
+
+/// Be done with the spans that are evacuating, for whoever cannot wait until
+/// the last of their chunks are back: another thread may have those cached, or
+/// an answer that is being sent may hold them. What is free of these spans goes
+/// to the pool, for chunks of any class or [the kernel](give_back), and the
+/// rest stays in use.
+pub(crate) fn finish() {
+    let mut ev = EVACUATIONS.lock();
+    MOVES.store(usize::MAX, Relaxed);
+    EVICTS.store(false, Relaxed);
+    let spans: Vec<usize> = ev.spans.drain(..).map(|e| e.span).collect();
+    let (done, stuck): (Vec<usize>, Vec<usize>) = spans.into_iter().partition(|&s| emptied(s));
+    release(&done);
+    stuck.into_iter().for_each(give_up);
+    let mut pages = PAGES.lock();
+    pages.cool();
+    pages.give_up_drains(u64::MAX);
+}
+
 /// Start evacuating, a few at a time ([`MOVING_SHARE`]), the spans with the
 /// most free chunks for what has to move, while the classes' lists hold more
 /// than 1/[`FREE_SHARE`] of what is resident under pressure and
@@ -2372,7 +2524,8 @@ impl Pages {
     fn give_up_drains(&mut self, tick: u64) {
         let mut given_up = Vec::new();
         self.draining.retain(|&(h, since)| {
-            let on = tick - since <= 2 * EVAC_TICKS && !spans_of(h).any(|s| resting(s, tick));
+            let on = tick.saturating_sub(since) <= 2 * EVAC_TICKS
+                && !spans_of(h).any(|s| resting(s, tick));
             if !on {
                 unit_head(h).drain.store(false, Relaxed);
                 given_up.push(h);
@@ -2384,15 +2537,56 @@ impl Pages {
         }
     }
 
+    /// Pick the units [`clear`] has emptied, and carve nothing more in them.
+    /// Returns what that gains, and their spans.
+    fn empty(&mut self, tick: u64, want: usize, evict: bool, most: usize) -> (usize, Vec<usize>) {
+        let base = BASE.load(Relaxed);
+        // (gain, live, unit)
+        let mut units: Vec<(usize, usize, usize)> = (base..base + self.next)
+            .step_by(unit())
+            .filter(|&h| !self.cold.contains(&h) && !unit_head(h).drain.load(Relaxed))
+            .map(|h| {
+                let (live, free) = spans_of(h).fold((0, 0), |(live, free), s| {
+                    let f = span(s).free.load(Relaxed) as usize;
+                    (live + live_in(s), free + f)
+                });
+                // Not what the pool has of it: that is free as it is, and it
+                // would be the unit filled last that is emptied into the next.
+                (free + if evict { live } else { 0 }, live, h)
+            })
+            .filter(|&(gain, live, _)| gain != 0 && gain * CLEAR_GAIN >= live)
+            .collect();
+        units.sort_unstable_by(|a, b| (a.1 * b.0).cmp(&(b.1 * a.0)));
+        let (mut gained, mut moving, mut spans) = (0, 0, Vec::new());
+        for (gain, live, h) in units {
+            moving += live;
+            if gained >= want || (!evict && moving > most) {
+                break;
+            }
+            gained += gain;
+            unit_head(h).drain.store(true, Relaxed);
+            self.draining.push((h, tick));
+            self.relist(h, h + unit());
+            spans.extend(spans_of(h));
+        }
+        (gained, spans)
+    }
+
     /// Pick units to empty when the pool holds more than a unit
     /// and 1/128 of what is resident: the least used first, while their
-    /// chunks come to at most `budget` bytes. Nothing more is carved in
-    /// them; returns their spans, for the caller to evacuate.
+    /// chunks come to at most `budget` bytes and fit what the others have
+    /// free. Nothing more is carved in them; returns their spans, for the
+    /// caller to evacuate.
+    ///
+    /// What the pool has in units that are being emptied already does not
+    /// count: it is going, unless something keeps it, and nothing can move
+    /// there. With it counted, one entry next to a few such units went from one
+    /// new unit to the next, a thousand times in a row, each time emptying the
+    /// last.
     fn drain(&mut self, tick: u64, budget: usize) -> Vec<usize> {
         let resident = MAPPED.load(Relaxed);
         let allowed = unit() + resident / 128;
-        let pool = pool();
-        if pool <= allowed {
+        if pool() <= allowed {
             return Vec::new();
         }
         // Chunk bytes of every resident unit that is not draining.
@@ -2411,13 +2605,15 @@ impl Pages {
             units.push((used, h));
         }
         units.sort_unstable();
-        let mut want = (pool - allowed).div_ceil(unit());
+        let mut open: usize = units.iter().map(|&(used, _)| unit() - used).sum();
+        let mut want = open.min(pool()).saturating_sub(allowed).div_ceil(unit());
         let (mut moving, mut spans) = (0, Vec::new());
         for (used, h) in units {
-            if want == 0 || moving + used > budget {
+            moving += used;
+            open -= unit() - used;
+            if want == 0 || moving > budget || moving > open {
                 break;
             }
-            moving += used;
             want -= 1;
             unit_head(h).drain.store(true, Relaxed);
             self.draining.push((h, tick));

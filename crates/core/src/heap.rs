@@ -23,6 +23,24 @@ pub(crate) fn peak() -> Option<usize> {
     None
 }
 
+/// The bytes the process has resident now. About a microsecond.
+pub(crate) fn resident() -> Option<usize> {
+    #[cfg(all(target_os = "linux", not(miri)))]
+    {
+        use std::os::unix::fs::FileExt;
+        use std::sync::OnceLock;
+        static STATM: OnceLock<Option<std::fs::File>> = OnceLock::new();
+        let file = STATM.get_or_init(|| std::fs::File::open("/proc/self/statm").ok());
+        let mut text = [0; 128];
+        let n = file.as_ref()?.read_at(&mut text, 0).ok()?;
+        let pages = std::str::from_utf8(&text[..n]).ok()?;
+        let pages: usize = pages.split_whitespace().nth(1)?.parse().ok()?;
+        Some(pages * crate::large::page())
+    }
+    #[cfg(not(all(target_os = "linux", not(miri))))]
+    None
+}
+
 /// Give the allocator's free pages back to the kernel. No-op but on glibc.
 #[cfg(unix)]
 pub(crate) fn trim() {

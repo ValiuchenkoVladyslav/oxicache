@@ -41,7 +41,9 @@
 //! its index and queue slots, and [`Cache::rebalance`] (run by the same
 //! thread) takes off the capacity whatever else is resident: chunks free in
 //! the slab, memory retired and not freed yet, and what the rest of the
-//! process has grown by, so that the process stays within the capacity.
+//! process has grown by, so that the process stays within the capacity. In
+//! between, whoever takes memory past it first waits for as much to be freed
+//! ([`make_room`]), so it is over by a few MiB at most.
 //! The slab moves entries out of the spans it empties, so memory freed in
 //! one size class serves the others (see `slab`), and entries beyond the
 //! slab hold whole pages of their own and nothing around them (`large`).
@@ -82,14 +84,15 @@ use std::cell::Cell;
 use std::hash::{BuildHasher, Hasher};
 use std::mem::MaybeUninit;
 use std::num::{NonZeroU64, NonZeroUsize};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use std::time::Duration;
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 
 use counters::Counters;
 pub use early::MAX_WINDOW_MS;
 pub use large::in_use as large_bytes;
 pub use lease::MAX_LEASE_MS;
+use parking_lot::Mutex;
 pub use shard::gcra::{Bucket, MAX_BUCKETS, MAX_FILL_US, TakeError, Tokens};
 pub use shard::incr::IncrError;
 #[cfg(unix)]
@@ -327,10 +330,12 @@ pub struct Cache {
     shift: u32,
     hasher: KeyHash,
     capacity: usize,
-    /// Each shard's byte budget, as the last [`rebalance`](Self::rebalance)
-    /// left it: what an entry must fit in, or storing it would evict the
-    /// whole shard and still leave it over. Kept here so the fit check reads
-    /// no shard's lines, which their writers keep modified.
+    /// What an entry must fit in: each shard's byte budget, or storing it
+    /// would evict the whole shard and still leave it over. But no less than
+    /// a shard's part of half the capacity: a budget is only below that while
+    /// [room is made](Self::make_room) for something else, and what a cache
+    /// takes is not to depend on that. Kept here so the fit check reads no
+    /// shard's lines, which their writers keep modified.
     per_shard: AtomicUsize,
     /// GET and DEL counts, on a line per thread rather than per shard.
     counters: Counters,
@@ -347,6 +352,23 @@ pub struct Cache {
     unfit: AtomicUsize,
     /// The shards' budgets, summed, as the last `rebalance` left them.
     budget: AtomicUsize,
+    /// What the process may hold, all told: the capacity, and what the
+    /// program took at the start. Known once this cache is
+    /// [kept](spawn_crawler).
+    ceiling: AtomicUsize,
+    /// By how much it may be over until the next rebalance, since there was no
+    /// way to [make room](Self::make_room): what is in the way is not the
+    /// entries'.
+    yielded: AtomicUsize,
+    /// How much the next [`rebalance`](Self::rebalance) may raise the budget by
+    /// at least, if there is a ceiling. Set back whenever
+    /// [room is made](Self::make_room) at the budget's cost.
+    step: AtomicUsize,
+    /// How often room had to be made since the last rebalance.
+    rooms: AtomicUsize,
+    /// Held by the one thread that [makes room](Self::make_room); the others
+    /// that have to wait for it here.
+    clearing: Mutex<()>,
     /// Added to the clock, so tests can move time forward.
     #[cfg(any(test, feature = "test-util"))]
     skew: std::sync::atomic::AtomicU64,
@@ -409,6 +431,11 @@ impl Cache {
             grown: Default::default(),
             unfit: AtomicUsize::new(0),
             budget: AtomicUsize::new(first_budget(capacity.get())),
+            ceiling: AtomicUsize::new(usize::MAX),
+            yielded: AtomicUsize::new(0),
+            step: AtomicUsize::new(capacity.get() / STEP_SHARE),
+            rooms: AtomicUsize::new(0),
+            clearing: Mutex::new(()),
             counters: Counters::new(
                 std::thread::available_parallelism().map_or(n, |p| p.get().max(n)),
             ),
@@ -1006,6 +1033,7 @@ impl Cache {
     #[inline]
     pub fn set_ex(&self, key: &[u8], value: &[u8], ttl: impl Into<Ttl>) -> Result<(), TooLarge> {
         // Not `set_many` of one: its scratch is a heap allocation per write.
+        self.ease();
         let guard = epoch::pin();
         let mut now = Now::new(self);
         let (shard, entry) = self.prepare(
@@ -1026,6 +1054,7 @@ impl Cache {
     /// [`set_ex`](Self::set_ex) would store it, the TTL counting from then.
     /// It counts towards no budget until it is stored.
     pub fn vacant(&self, key: &[u8], len: usize, ttl: impl Into<Ttl>) -> Result<Vacant, TooLarge> {
+        self.ease();
         shard::check_fits(key, len, self.per_shard.load(Relaxed))?;
         Ok(Vacant::new(key, len, ttl.into()))
     }
@@ -1080,6 +1109,7 @@ impl Cache {
             shard::check_fits(k, v.len(), capacity)?;
         }
         let mut entries = entries.peekable();
+        self.ease();
         let guard = epoch::pin();
         let mut now = Now::new(self);
         let mut retired = Retired::default();
@@ -1113,6 +1143,15 @@ impl Cache {
         }
         collect(&guard, retired);
         Ok(())
+    }
+
+    /// [Make room](Self::make_room) before a write if it is due, and this
+    /// thread is not pinned.
+    #[inline(always)]
+    fn ease(&self) {
+        if slab::pressed() {
+            make_room();
+        }
     }
 
     /// Check that `key` and `value` fit their shard, prefetch its bucket,
@@ -1372,17 +1411,17 @@ impl Cache {
     ///   slab's pool as was left when it last could not serve a chunk;
     /// - what the process's peak since the last call (the kernel's own
     ///   mark, `VmHWM`, reset at each call, so nothing in between is
-    ///   missed) is over the capacity, what the program was at the first
-    ///   call and a fixed 2 MiB: a quarter of it each time, let go again an
-    ///   eighth of the room at a time once the peaks are under. That is
-    ///   room for the buffers of requests under way, as much as they turn
-    ///   out to need.
+    ///   missed) is over the capacity and what the program was at the first
+    ///   call: a quarter of it each time, let go again an eighth of the room
+    ///   at a time once the peaks are under. That is room for the buffers of
+    ///   requests under way, as much as they turn out to need. A little more
+    ///   of it, too, each time room had to be made since the last call.
     ///
-    /// So the process settles within the capacity, what the program takes
-    /// when it starts, and those 2 MiB: it is not killed for memory because
-    /// its cache was given what the machine had left. What grows faster
-    /// than a call follows the last can still pass that for a moment; the
-    /// slab is told the limit and gives free pages back the moment the
+    /// So the process settles within the capacity and what the program takes
+    /// when it starts: it is not killed for memory because its cache was
+    /// given what the machine had left. What grows faster than a call follows
+    /// the last is held to that by those who write ([`make_room`]), and the
+    /// slab is told the limit too and gives free pages back the moment the
     /// entries' memory passes it (`slab::relieve`).
     ///
     /// Resetting `VmHWM` means it no longer shows the process's peak since
@@ -1394,9 +1433,12 @@ impl Cache {
     ///
     /// The slab is shared by the process, so this assumes one cache uses
     /// it; with more, each counts the others' entries as overhead (the
-    /// budgets never shrink below half).
+    /// budgets then never shrink below half), and nobody makes room.
     pub fn rebalance(&self) {
-        let n = self.shards.len();
+        // What was in the way of making room may have gone by now, and the rest
+        // of the program has grown or shrunk.
+        self.yielded.store(0, Relaxed);
+        self.measure();
         let was = self.budget.load(Relaxed);
         // Full, or nearly: what the slab holds idle is the entries' loss.
         let full = self.usage().0 + was / 16 >= was;
@@ -1412,15 +1454,25 @@ impl Cache {
         // the entries give up takes a few calls to leave the process, and
         // the whole excess each time would be kept back several times over.
         if let Some(peak) = self.peak() {
-            let base = *self
-                .outside
-                .get_or_init(|| peak.saturating_sub(ours + self.loaded));
-            let limit = self.capacity + base + OUTSIDE_FREE;
+            let limit = self.capacity + self.base(peak, ours);
             let kept = self.grown.load(Relaxed);
+            // That room had to be made at all is a peak too, one cut off: what
+            // comes and goes between two calls (values on their way in, say)
+            // has to fit under the ceiling, or it is made again and again. Up
+            // to a point: past it that is not what is in the way.
+            let cut = self.rooms.swap(0, Relaxed) > 0;
+            if cut {
+                // The allocator's free pages are nobody's, too.
+                heap::trim();
+            }
             let kept = if peak > limit {
                 kept + (peak - limit) / 4
-            } else {
+            } else if !cut {
                 kept.saturating_sub((limit - peak) / 8)
+            } else if kept < self.capacity / CUT_SHARE {
+                kept + self.spare() / 4
+            } else {
+                kept
             };
             self.grown.store(kept.min(self.capacity / 2), Relaxed);
         }
@@ -1446,6 +1498,7 @@ impl Cache {
             (self.capacity / 128).max(1 << 20),
         );
         let fits = self.capacity.saturating_sub(over).max(self.capacity / 2);
+        let fits = fits.min(self.fits().max(self.least()));
         // Down at once; up a step at a time, and past where it starts only
         // while the entries are at the budget. It starts a sixteenth short
         // of the capacity: a cache's first evictions leave memory that is
@@ -1454,21 +1507,242 @@ impl Cache {
         // back whatever the entries come to: large ones may never fill a
         // shard to its budget, or not fit it at all while it is low.
         let at_budget = used + was / 64 >= was;
-        let step = was + self.capacity / 64;
+        // Under a ceiling it is also lowered for what takes the entries' place
+        // for a moment only, and gives it back sooner than it could be refilled
+        // like that. So the steps grow there while no room has to be made, and
+        // are half of what is missing if that is more.
+        let step = match slab::ceiling() {
+            usize::MAX => self.capacity / STEP_SHARE,
+            _ => {
+                let step = self.step.load(Relaxed);
+                let next = (2 * step).min(self.capacity / STEP_MAX_SHARE);
+                self.step.store(next, Relaxed);
+                step.max(fits.saturating_sub(was) / 2)
+            }
+        };
+        let step = was + step;
         let up = if at_budget {
             step
         } else {
             step.min(first_budget(self.capacity)).max(was)
         };
-        let budget = fits.min(up);
+        self.set_budget(fits.min(up));
+    }
+
+    /// What the program takes itself, of which `resident` bytes were all it had
+    /// when this was first asked, `ours` of them the entries'.
+    fn base(&self, resident: usize, ours: usize) -> usize {
+        *self
+            .outside
+            .get_or_init(|| resident.saturating_sub(ours + self.loaded))
+    }
+
+    /// From now on, keep the process under a ceiling too, between one
+    /// [`rebalance`](Self::rebalance) and the next: whoever takes it over has
+    /// to [make room](Self::make_room). Only one cache can: with a second one
+    /// there is no telling whose entries are to go, and neither does.
+    fn keep(self: &Arc<Self>) {
+        let mut kept = KEPT.lock();
+        if let Some(other) = kept.upgrade()
+            && !Arc::ptr_eq(&other, self)
+        {
+            other.ceiling.store(usize::MAX, Relaxed);
+            slab::set_ceiling(usize::MAX);
+            return;
+        }
+        *kept = Arc::downgrade(self);
+        #[cfg(any(test, feature = "hash-seed"))]
+        if self.repeats {
+            return;
+        }
+        if let Some(resident) = heap::resident() {
+            let base = self.base(resident, slab::held());
+            self.ceiling.store(self.capacity + base, Relaxed);
+            self.measure();
+        }
+    }
+
+    /// Take the process's resident memory as it is now for what the slab and
+    /// the large entries are left of the ceiling, and return by how much it is
+    /// over (negative while it is under).
+    fn measure(&self) -> Option<isize> {
+        let ceiling = self.ceiling.load(Relaxed);
+        if ceiling == usize::MAX {
+            return None;
+        }
+        let ceiling = ceiling + self.yielded.load(Relaxed);
+        let held = slab::held();
+        let resident = heap::resident()?;
+        slab::set_ceiling(ceiling.saturating_sub(resident.saturating_sub(held)));
+        Some(resident as isize - ceiling as isize)
+    }
+
+    /// Bring the process back under its ceiling, with some room to spare, and
+    /// return once it is: what is free goes back to the kernel, units with
+    /// little in them are emptied, and if that is not enough the budget gives
+    /// way and entries are evicted now. One thread does the work and the
+    /// others wait for it, so that nobody takes memory faster than it is
+    /// freed.
+    ///
+    /// What clients have the server hold for them (values that have arrived in
+    /// part, answers they do not read) may come to more than there is to free.
+    /// The entries give way down to a [share](LEAST_SHARE) of the capacity, and
+    /// from there on the ceiling does, until the next
+    /// [`rebalance`](Self::rebalance): nobody is to wait for what will not
+    /// happen. So it does if there is no room after [`ROOM_PATIENCE`], as when
+    /// somebody stays pinned.
+    ///
+    /// Must not be called while pinned.
+    #[cold]
+    #[inline(never)]
+    fn make_room(&self) {
+        let end = Instant::now() + ROOM_PATIENCE;
+        let spare = self.spare() as isize;
+        slab::flush_thread_cache();
+        // Over the ceiling, and by how much more than the room to spare.
+        let short = || {
+            let over = self.measure()? + spare;
+            (over > 0).then_some(over as usize)
+        };
+        // What was missing before the last round, what that round was to bring,
+        // and how many in a row have not brought half of it.
+        let (mut last, mut due, mut tries) = (0usize, 0, 0);
+        loop {
+            epoch::drain(end);
+            if short().is_none() {
+                break;
+            }
+            let _alone = self.clearing.lock();
+            let Some(want) = short() else {
+                break;
+            };
+            self.rooms.fetch_add(1, Relaxed);
+            large::give_back(want);
+            if slab::give_back(want) >= want {
+                continue;
+            }
+            let Some(want) = short() else {
+                break;
+            };
+            tries = match last.saturating_sub(want) < due / 2 {
+                true => tries + 1,
+                false => 0,
+            };
+            // With nothing left to free, by as much as there should be to spare.
+            // If it only takes long, by no more than it is over already.
+            let spent = tries > 0 && self.usage().0 <= self.least();
+            if spent || Instant::now() >= end {
+                let kept = if spent { 0 } else { spare as usize };
+                self.yielded.fetch_add(want.saturating_sub(kept), Relaxed);
+                self.measure();
+                break;
+            }
+            last = want;
+            due = self.clear(want, tries);
+            epoch::drain(end);
+            slab::flush_thread_cache();
+            slab::finish();
+        }
+        slab::eased();
+    }
+
+    /// Have up to `want` bytes of the entries' memory come free, and return about
+    /// how much that is. `tries` times before it has not brought what it said.
+    fn clear(&self, want: usize, tries: usize) -> usize {
+        // Nothing of what is being moved for other reasons: this is to be short.
+        slab::finish();
+        let most = (self.capacity / MOVES_SHARE).clamp(slab::unit(), 2 * slab::unit());
+        // A few units at a time: what is noted about every chunk in them comes
+        // to a sixth of theirs if the entries are tiny, and is on top of it all.
+        let want = want.min(2 * slab::unit());
+        // Room is made by moving entries while much lies free among them. For
+        // the rest entries have to go.
+        let moved = match tries {
+            0 => slab::clear(want, false, most),
+            _ => 0,
+        };
+        let evict = want.saturating_sub(moved);
+        let evict = evict.min(self.usage().0.saturating_sub(self.least()));
+        if evict > 0 {
+            // The budget was too much, or what goes would be back at once.
+            let fits = self.fits().saturating_sub(self.spare());
+            if fits < self.budget.load(Relaxed) {
+                self.set_budget(fits.max(self.least()));
+                self.step.store(self.capacity / STEP_SHARE, Relaxed);
+            }
+            // Large entries leave no holes: those next in turn go. Of small ones
+            // those go that are in the units picked, or most of what is evicted
+            // would only make room in units that stay.
+            let in_turn = large::in_use() > slab::usage().mapped;
+            if in_turn == tries.is_multiple_of(2) {
+                self.shrink(evict);
+            } else {
+                slab::clear(evict, true, most);
+            }
+        }
+        // Once, not `relocate`, which goes on with whatever else is worth it:
+        // others wait for this.
+        self.move_out(|| false);
+        want
+    }
+
+    /// What may be charged to the entries with the process under its ceiling,
+    /// given what everything else takes now: memory that is in use and not
+    /// theirs (values on their way in, and those that have left the cache and
+    /// are still being sent, for as long as the client takes to read them), and
+    /// what lies free among them. Of that only a usual share counts
+    /// ([`IDLE_SHARE`]): if it is more, entries have just left, and it is on its
+    /// way back. Less what [`rebalance`](Self::rebalance) has found to be needed
+    /// for what comes and goes.
+    fn fits(&self) -> usize {
+        let ceiling = slab::ceiling();
+        if ceiling == usize::MAX {
+            return ceiling;
+        }
+        let (used, live) = self.usage();
+        let (held, slab) = (slab::held(), slab::usage());
+        let idle = (slab.free + slab.pool + large::warm()).min(held);
+        let others = (held - idle).saturating_sub(live);
+        let idle = idle.min(held / IDLE_SHARE);
+        (ceiling + (used - live)).saturating_sub(others + idle + self.grown.load(Relaxed))
+    }
+
+    /// What making room leaves the entries, whatever it is made for.
+    fn least(&self) -> usize {
+        self.capacity / LEAST_SHARE
+    }
+
+    /// The room that [`make_room`](Self::make_room) leaves under the ceiling.
+    fn spare(&self) -> usize {
+        (self.capacity / 64).clamp(1 << 20, 8 << 20)
+    }
+
+    /// Evict about `bytes` of the entries that are next in turn.
+    fn shrink(&self, bytes: usize) {
+        for s in &self.shards {
+            let to = s.usage().0.saturating_sub(bytes / self.shards.len());
+            let mut more = true;
+            while more {
+                let guard = epoch::pin();
+                let retired;
+                (retired, more) = s.shrink(to, SHRINK_CHUNK, || self.now(), &guard);
+                collect(&guard, retired);
+            }
+        }
+    }
+
+    /// Have the shards share `budget`.
+    fn set_budget(&self, budget: usize) {
+        let n = self.shards.len();
         self.budget.store(budget, Relaxed);
+        let fits = budget.max(self.capacity / 2) / n;
         // A smaller budget is checked against before the shards shrink to
         // it, a larger one once they have grown to it.
-        self.per_shard.fetch_min(budget / n, Relaxed);
+        self.per_shard.fetch_min(fits, Relaxed);
         for s in self.shards.iter() {
             s.set_capacity(budget / n);
         }
-        self.per_shard.store(budget / n, Relaxed);
+        self.per_shard.store(fits, Relaxed);
     }
 
     /// The bytes charged to the shards' entries, and those of their own
@@ -1497,7 +1771,9 @@ impl Cache {
     pub fn relocate(&self) -> usize {
         let mut moved = 0;
         loop {
-            let n = self.move_out();
+            // Copies take memory before the originals give theirs back: not
+            // while there is none.
+            let n = self.move_out(slab::pressed);
             moved += n;
             if n > 0 {
                 // Retired in one epoch, freed two later.
@@ -1506,7 +1782,7 @@ impl Cache {
                 }
                 slab::flush_thread_cache();
             }
-            if !slab::settle() {
+            if slab::pressed() || !slab::settle() {
                 return moved;
             }
         }
@@ -1525,13 +1801,16 @@ impl Cache {
         due
     }
 
-    /// Move the entries out of the spans evacuating now.
-    fn move_out(&self) -> usize {
+    /// Move the entries out of the spans evacuating now, until `stop` says so.
+    fn move_out(&self, stop: impl Fn() -> bool) -> usize {
         slab::with_evacuating(|chunks| {
             let mut moved = 0;
             // A pin does not outlast a few hundred chunks: what moving
             // them retires is freed, and their spans emptied, as it goes.
             for chunks in chunks.chunks(256) {
+                if stop() {
+                    break;
+                }
                 let guard = epoch::pin();
                 let mut retired = Retired::default();
                 for (i, &p) in chunks.iter().enumerate() {
@@ -1664,13 +1943,67 @@ const CRAWL_IDLE: Duration = Duration::from_millis(100);
 /// How often the crawler thread fits the slab into the budget
 /// ([`Cache::rebalance`]).
 const REBALANCE_EVERY: Duration = Duration::from_millis(250);
-/// What the process may come to at its peaks beyond the capacity and what
-/// the program takes when it starts, before the budget gives way.
-const OUTSIDE_FREE: usize = 2 << 20;
 /// The share of the large entries' bytes that may stay resident after
 /// their entries are gone, for the large entries that follow (1/64): what
 /// that saves in page faults costs that much of the capacity.
 const WARM_SHARE: usize = 64;
+
+/// How long one write may be held up to make room for it, at most.
+const ROOM_PATIENCE: Duration = Duration::from_millis(50);
+/// The share of the entries' memory that may lie free among them as a matter of
+/// course (1/8).
+const IDLE_SHARE: usize = 8;
+/// The share of the capacity that may be kept free for what comes and goes
+/// (1/16).
+const CUT_SHARE: usize = 16;
+/// What making room leaves the entries of the capacity at least (1/64).
+const LEAST_SHARE: usize = 64;
+/// The share of the capacity that may be moved in one go to make room (1/64),
+/// but no more than two units: up to that much more is resident meanwhile.
+const MOVES_SHARE: usize = 64;
+/// The share of the capacity the budget goes up by in one step (1/64), and the
+/// most that comes to as the steps grow (1/8).
+const STEP_SHARE: usize = 64;
+const STEP_MAX_SHARE: usize = 8;
+/// Entries evicted in one hold of a shard's mutex to make room.
+const SHRINK_CHUNK: usize = 256;
+
+/// The cache whose memory is kept under the ceiling: the last one that
+/// [`spawn_crawler`] was given.
+static KEPT: Mutex<Weak<Cache>> = Mutex::new(Weak::new());
+
+/// Look at how much memory the process has resident, and note if that is over
+/// what the [kept](spawn_crawler) cache's capacity allows, for [`pressed`] to
+/// tell. A microsecond or two: for a server to call every few milliseconds
+/// while it is busy, since its own buffers are not counted as they grow.
+pub fn measure() {
+    let kept = KEPT.lock().upgrade();
+    if let Some(cache) = kept {
+        cache.measure();
+    }
+}
+
+/// Whether the process has more memory resident than the kept cache's capacity
+/// allows, and [`make_room`] is due. One load of a flag.
+#[inline(always)]
+pub fn pressed() -> bool {
+    slab::pressed()
+}
+
+/// Bring the process back under what the [kept](spawn_crawler) cache's
+/// capacity allows, and return once it is. For a thread that serves many
+/// requests under one [pin](epoch::pin), which must let go of it first: the
+/// cache's own calls do this for a thread that is not pinned.
+pub fn make_room() {
+    if epoch::pinned() {
+        return;
+    }
+    let kept = KEPT.lock().upgrade();
+    match kept {
+        Some(cache) => cache.make_room(),
+        None => slab::set_ceiling(usize::MAX),
+    }
+}
 
 /// The schedule of the background walk that reclaims expired entries
 /// nobody reads (see [`spawn_crawler`]). How often a shard is walked
@@ -1750,23 +2083,34 @@ impl Crawler {
 /// slab wakes it for that ([`Cache::tidy`]), and finishes index resizes and the
 /// closing of queues' holes that writes have stopped moving
 /// ([`Cache::migrate`]).
+///
+/// From here on the process is also kept within the capacity between those
+/// quarters of a second: what `cache` writes waits, if need be, for room to be
+/// made ([`make_room`]). That is for the only cache of a process: once there is
+/// a second one with a crawler, neither does it.
 pub fn spawn_crawler(cache: &Arc<Cache>) -> std::io::Result<std::thread::JoinHandle<()>> {
     let weak = Arc::downgrade(cache);
+    cache.keep();
     let mut crawler = cache.crawler();
     std::thread::Builder::new()
         .name("oxicache-crawler".into())
         .spawn(move || {
-            let mut tick = std::time::Instant::now();
+            let mut tick = Instant::now();
             slab::keep_awake();
             loop {
                 let busy = match weak.upgrade() {
                     Some(cache) => {
                         if tick.elapsed() >= REBALANCE_EVERY {
-                            tick = std::time::Instant::now();
+                            tick = Instant::now();
                             cache.rebalance();
                         }
+                        // Those who write see to it themselves, but what else
+                        // grows may go on when nobody does.
+                        if slab::pressed() {
+                            cache.make_room();
+                        }
                         cache.relocate();
-                        let start = std::time::Instant::now();
+                        let start = Instant::now();
                         let busy = loop {
                             let busy = cache.migrate() | crawler.step(&cache);
                             if !busy || start.elapsed() >= CRAWL_BUDGET {
@@ -1783,8 +2127,8 @@ pub fn spawn_crawler(cache: &Arc<Cache>) -> std::io::Result<std::thread::JoinHan
                     None => return,
                 };
                 // Woken early only to tidy up; the rest keeps its own pace.
-                let until = std::time::Instant::now() + if busy { CRAWL_PAUSE } else { CRAWL_IDLE };
-                while let Some(left) = until.checked_duration_since(std::time::Instant::now()) {
+                let until = Instant::now() + if busy { CRAWL_PAUSE } else { CRAWL_IDLE };
+                while let Some(left) = until.checked_duration_since(Instant::now()) {
                     std::thread::park_timeout(left);
                     if slab::trim_due() {
                         let Some(cache) = weak.upgrade() else { return };
@@ -2067,6 +2411,37 @@ mod tests {
         moved()
     }
 
+    /// The budget goes below half the capacity only to make room for something
+    /// else: what the cache takes, and gives back, stays as it was.
+    #[test]
+    fn a_small_budget_refuses_nothing_that_fits_the_capacity() {
+        let c = Cache::for_tests(32 << 20, 4);
+        let large = vec![7u8; 3 << 20];
+        c.set_budget(c.least());
+        c.set(b"large", &large).unwrap();
+        assert_eq!(c.get(b"large").unwrap().value(), &large[..]);
+        c.insert(c.vacant(b"vacant", 0, 0).unwrap()).unwrap();
+        c.vacant(b"parts", large.len(), 0).unwrap();
+        assert!(c.set(b"too large", &vec![0; 5 << 20]).is_err());
+    }
+
+    /// Evicted in turn, down to what each shard may keep and not further.
+    #[test]
+    fn shrink_evicts_what_it_is_told_to() {
+        let c = Cache::for_tests(64 << 20, 4);
+        for i in 0..100_000u32 {
+            c.set(&i.to_le_bytes(), &[1; 100]).unwrap();
+        }
+        let before = c.used_bytes();
+        c.shrink(before / 4);
+        let left = c.used_bytes();
+        let quarter = before / 4;
+        assert!(left.abs_diff(before - quarter) < 4096, "{before} to {left}");
+        c.shrink(usize::MAX);
+        assert_eq!(c.used_bytes(), 0);
+        assert!(c.is_empty());
+    }
+
     /// A large value that is announced and never sent holds addresses, not
     /// memory; its pages come as its bytes do, and it reads back whole.
     #[test]
@@ -2086,10 +2461,14 @@ mod tests {
         v.extend(&value[..10]);
         while v.remaining() > 0 {
             let at = value.len() - v.remaining();
-            let n = v.remaining().min(70_001);
+            let (p, room) = v.spare();
+            assert!((1..=v.remaining()).contains(&room));
+            // No more than has its memory, which is counted.
+            assert!(room <= at.max(64 << 10) + large::page(), "{room} at {at}");
+            let n = room.min(70_001);
             // SAFETY: `n` bytes of the value are written where it says.
             unsafe {
-                std::ptr::copy_nonoverlapping(value[at..].as_ptr(), v.spare_ptr(), n);
+                std::ptr::copy_nonoverlapping(value[at..].as_ptr(), p, n);
                 v.added(n);
             }
         }
@@ -3504,8 +3883,8 @@ mod tests {
             for i in 0..100_000u32 {
                 c.set_ex(&i.to_le_bytes(), b"v", 50).unwrap();
             }
-            let end = std::time::Instant::now() + Duration::from_secs(20);
-            while !c.is_empty() && std::time::Instant::now() < end {
+            let end = Instant::now() + Duration::from_secs(20);
+            while !c.is_empty() && Instant::now() < end {
                 std::thread::sleep(Duration::from_millis(20));
             }
             assert!(c.is_empty(), "{} left", c.len());

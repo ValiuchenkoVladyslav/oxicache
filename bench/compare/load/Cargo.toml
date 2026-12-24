@@ -7,6 +7,14 @@ publish = false
 # Standalone: not a member of the oxicache workspace.
 [workspace]
 
+[[bin]]
+name = "load"
+path = "src/main.rs"
+
+[[bin]]
+name = "hard"
+path = "src/hard.rs"
+
 [dependencies]
 oxicache-wire = { path = "../../../crates/wire" }
 bytes = "1"

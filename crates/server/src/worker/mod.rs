@@ -55,7 +55,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -87,12 +87,20 @@ use tls::Tls;
 const RECV_BUFS: u16 = 128;
 const RECV_BUF: usize = 32 << 10;
 const RECV_QUEUED: u16 = 16;
+/// All the workers' provided buffers together come to at most this share of
+/// the cache's capacity (1/32), but for the first [`RECV_QUEUED`] of each: they
+/// stay resident while the workers are busy, and the entries make room for
+/// them.
+const RECV_SHARE: usize = 32;
 /// A connection that always has more input takes all the buffers there are, and
 /// another waits for every such connection in turn. Once one has got none for
 /// [`DRY_MAX`], receives take one buffer each for this long: fair, but 17 % more
 /// CPU where all send values of 64 KiB.
 const SHARE_FOR: Duration = Duration::from_secs(1);
 const DRY_MAX: Duration = Duration::from_millis(50);
+/// How often a busy worker has the process's memory looked at
+/// ([`oxicache_core::measure`]).
+const MEASURE_EVERY: Duration = Duration::from_millis(2);
 /// How often idle provided buffers are given back (see [`BufRing::trim`]).
 const TRIM_EVERY: Duration = Duration::from_secs(1);
 /// Input kept while answers are being written is capped here: past it the
@@ -294,6 +302,8 @@ struct Pool {
 struct Peers {
     mailboxes: Box<[Arc<Mailbox>]>,
     next: AtomicUsize,
+    /// How many provided buffers each may keep queued ([`RECV_SHARE`]).
+    recv_bufs: AtomicU16,
     #[cfg(test)]
     probe: Arc<Probe>,
 }
@@ -318,6 +328,7 @@ impl Workers {
         let peers = Arc::new(Peers {
             mailboxes,
             next: AtomicUsize::new(0),
+            recv_bufs: AtomicU16::new(RECV_BUFS),
             #[cfg(test)]
             probe: Arc::default(),
         });
@@ -368,6 +379,7 @@ impl Workers {
             peers: Arc::new(Peers {
                 mailboxes: Box::default(),
                 next: AtomicUsize::new(0),
+                recv_bufs: AtomicU16::new(RECV_BUFS),
                 #[cfg(test)]
                 probe: Arc::default(),
             }),
@@ -391,6 +403,15 @@ impl Workers {
 
     pub fn len(&self) -> usize {
         self.mailboxes().len()
+    }
+
+    /// Have the workers' buffers be in proportion to a cache of `capacity`
+    /// bytes, which they are about to serve.
+    pub fn size_for(&self, capacity: usize) {
+        let each = capacity / RECV_SHARE / self.len().max(1) / RECV_BUF;
+        let each = u16::try_from(each).unwrap_or(RECV_BUFS);
+        let bufs = &self.0.peers.recv_bufs;
+        bufs.store(each.clamp(RECV_QUEUED, RECV_BUFS), Ordering::Relaxed);
     }
 
     fn mailboxes(&self) -> &[Arc<Mailbox>] {
@@ -716,6 +737,20 @@ struct Worker {
     /// When the buffer ring is next trimmed; `None` while there is
     /// nothing to trim.
     trim_at: Option<Instant>,
+    /// When the process's memory is next looked at (see [`MEASURE_EVERY`]).
+    measure_at: Instant,
+}
+
+/// If the process has come to more memory than it may hold, make room before
+/// anything else is served: whoever takes memory waits for it to be freed. In
+/// the middle of a batch too, as one can bring megabytes, which is why the pin
+/// is let go of meanwhile: under it nothing of what the batch replaced could be
+/// freed.
+#[inline]
+fn make_room(guard: &mut Guard) {
+    if oxicache_core::pressed() {
+        guard.unpinned(oxicache_core::make_room);
+    }
 }
 
 impl Worker {
@@ -747,6 +782,7 @@ impl Worker {
             starved: false,
             share_until: Instant::now(),
             trim_at: None,
+            measure_at: Instant::now(),
         })
     }
 
@@ -775,7 +811,11 @@ impl Worker {
             }
             let sent_at = std::mem::replace(&mut self.now, Instant::now());
             self.ring.completions(&mut cqes);
-            let guard = epoch::pin();
+            if self.now >= self.measure_at {
+                self.measure_at = self.now + MEASURE_EVERY;
+                oxicache_core::measure();
+            }
+            let mut guard = epoch::pin();
             // First: `warm`, and the receives, find their connections with
             // nothing in flight.
             self.sends_done(&cqes, sent_at, &guard);
@@ -785,6 +825,7 @@ impl Worker {
             }
             for c in cqes.drain(..) {
                 self.complete(c, &guard);
+                make_room(&mut guard);
             }
             // More buffers queued only if the receives that found none were
             // competing with many others for them: one connection sending a
@@ -792,9 +833,10 @@ impl Worker {
             if std::mem::take(&mut self.starved)
                 && self.dirty.len() * 2 >= usize::from(self.bufs.target())
             {
-                self.bufs.starved();
+                self.bufs
+                    .starved(self.peers.recv_bufs.load(Ordering::Relaxed));
             }
-            self.drive_dirty(&guard);
+            self.drive_dirty(&mut guard);
             self.answer_hellos(&guard);
             drop(guard);
             self.expire();
@@ -1084,7 +1126,7 @@ impl Worker {
     /// of the rest in one step, so the tail is not copied again.
     fn recv_direct(&mut self, c: &mut Conn, room: usize) {
         let (ptr, room) = match &mut c.io.value {
-            Some(v) => (v.spare_ptr(), room.min(v.remaining())),
+            Some(v) => v.spare(),
             None => {
                 let acc = &mut c.io.acc;
                 acc.reserve(room.min(acc.len().max(RECV_BUF)));
@@ -1182,7 +1224,7 @@ impl Worker {
         unsafe { self.ring.push(&quiet(sqe)) };
     }
 
-    fn drive_dirty(&mut self, guard: &Guard) {
+    fn drive_dirty(&mut self, guard: &mut Guard) {
         // Emptied and put back, to keep its allocation: this runs for every
         // batch of completions, and nothing below marks a connection dirty.
         let mut dirty = std::mem::take(&mut self.dirty);
@@ -1194,6 +1236,7 @@ impl Worker {
             c.dirty = false;
             self.drive(&mut c, guard);
             self.settle(c);
+            make_room(guard);
         }
         debug_assert!(self.dirty.is_empty());
         self.dirty = dirty;
@@ -1748,6 +1791,27 @@ impl Worker {
                 }
                 None => {}
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A small cache's workers keep few buffers, and no cache's fewer than they
+    /// start with or more than there are.
+    #[test]
+    fn buffers_are_in_proportion_to_the_cache() {
+        let w = Workers::with(4, RECV_BUF);
+        for (mib, each) in [
+            (16, RECV_QUEUED),
+            (128, 32),
+            (256, 64),
+            (16 << 10, RECV_BUFS),
+        ] {
+            w.size_for(mib << 20);
+            assert_eq!(w.0.peers.recv_bufs.load(Ordering::Relaxed), each, "{mib}");
         }
     }
 }

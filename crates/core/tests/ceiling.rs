@@ -1,0 +1,107 @@
+//! The process of a cache with its background thread stays within the capacity,
+//! but for a few MiB, at every moment and whatever is written; and it goes on if
+//! that cannot be. Alone in its binary: the memory is the process's.
+#![cfg(target_os = "linux")]
+
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+
+use oxicache_core::{Cache, spawn_crawler};
+
+const MIB: usize = 1 << 20;
+const CAPACITY: usize = 96 * MIB;
+const WRITERS: usize = 4;
+/// What may come on top: each writer may have a value under way when the ceiling
+/// is reached, and there are the threads themselves.
+const FEW: usize = (WRITERS + 4) * MIB;
+
+fn resident() -> usize {
+    let statm = std::fs::read_to_string("/proc/self/statm").unwrap();
+    let pages: usize = statm.split_whitespace().nth(1).unwrap().parse().unwrap();
+    // SAFETY: takes no pointers.
+    pages * unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize
+}
+
+/// Each thread writes the cache anew a few times, with values that are all tiny
+/// and then all large, and back.
+fn flip(c: &Cache, value: &[u8]) {
+    std::thread::scope(|s| {
+        for t in 0..WRITERS as u64 {
+            s.spawn(move || {
+                let mut x = t + 1;
+                for (writes, lo, hi) in [
+                    (100_000, 1, 32),
+                    (300, 64 << 10, MIB),
+                    (20_000, 500, 5000),
+                    (300, 64 << 10, MIB),
+                    (100_000, 1, 32),
+                ] {
+                    for _ in 0..writes {
+                        x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                        let len = lo + (x >> 40) as usize % (hi - lo);
+                        c.set(&(x >> 44).to_be_bytes(), &value[..len]).unwrap();
+                    }
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn the_process_stays_within_the_capacity() {
+    let n = |n| NonZeroUsize::new(n).unwrap();
+    let value = vec![7u8; MIB];
+    let base = resident();
+    let c = Arc::new(Cache::new(n(CAPACITY), n(4)));
+    let crawler = spawn_crawler(&c).unwrap();
+
+    let (peak, done) = (AtomicUsize::new(0), AtomicBool::new(false));
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while !done.load(Relaxed) {
+                peak.fetch_max(resident(), Relaxed);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        flip(&c, &value);
+        done.store(true, Relaxed);
+    });
+    let peak = peak.into_inner() - base;
+    assert!(peak > CAPACITY / 2, "it was not full: {peak}");
+    assert!(peak <= CAPACITY + FEW, "{peak} bytes at its peak");
+
+    // Something else takes more than all of it: the entries give way, and then
+    // writes do not wait for what cannot be, nor are they refused.
+    let other = vec![1u8; CAPACITY / 4 * 5];
+    std::thread::sleep(Duration::from_millis(600));
+    let start = Instant::now();
+    for i in 0..5000u64 {
+        c.set(&i.to_be_bytes(), &value[..100]).unwrap();
+    }
+    c.set(b"large", &value).unwrap();
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        start.elapsed()
+    );
+    assert!(c.used_bytes() < CAPACITY / 8, "{}", c.used_bytes());
+
+    // And they have it back once that is gone.
+    assert_eq!(std::hint::black_box(&other)[MIB], 1);
+    drop(other);
+    let start = Instant::now();
+    let mut i = 0u64;
+    while c.used_bytes() < CAPACITY / 4 * 3 {
+        c.set(&i.to_be_bytes(), &value[..1000]).unwrap();
+        i += 1;
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "{}",
+            c.used_bytes()
+        );
+    }
+    drop(c);
+    crawler.join().unwrap();
+}
