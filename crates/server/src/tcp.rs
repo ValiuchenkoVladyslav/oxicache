@@ -388,7 +388,7 @@ impl Shared {
 ///
 /// [`start`]: Server::start
 pub struct Server {
-    listener: Listener,
+    listener: Arc<Listener>,
     /// The file of a Unix socket, removed when the listener stops.
     file: Option<SocketFile>,
     shared: Arc<Shared>,
@@ -417,7 +417,7 @@ impl Server {
             source,
         })?;
         Ok(Self {
-            listener: Listener::Unix(listener),
+            listener: Arc::new(Listener::Unix(listener)),
             file: Some(file),
             shared,
             name: "unix",
@@ -444,7 +444,7 @@ impl Server {
         let shared = Shared::new(cache, opts)?;
         let listener = listener(addr).map_err(|source| Error::Bind { addr, source })?;
         Ok(Self {
-            listener: Listener::Tcp(listener),
+            listener: Arc::new(Listener::Tcp(listener)),
             file: None,
             shared,
             name,
@@ -458,7 +458,7 @@ impl Server {
     ///
     /// If it is a Unix socket's.
     pub fn local_addr(&self) -> SocketAddr {
-        match &self.listener {
+        match &*self.listener {
             Listener::Tcp(l) => l.local_addr().expect("bound listener"),
             Listener::Unix(_) => panic!("a unix socket has no socket address"),
         }
@@ -485,7 +485,7 @@ impl Server {
         };
         info!(%addr, tls = self.is_tls(), "listening ({})", self.name);
         let acceptor = Acceptor {
-            listener: self.listener.try_clone().expect("clone listener"),
+            listener: self.listener.clone(),
             shared: self.shared.clone(),
             session: self.session,
             permit: None,
@@ -520,16 +520,26 @@ impl Running {
     /// closes them after the request in progress; framed connections are
     /// left to finish), give them two seconds (`DRAIN_TIMEOUT`) to close,
     /// then close the rest.
-    pub fn shutdown(mut self) {
-        self.stop_accepting();
-        let shared = &self.front.shared;
-        let open = shared.conns.load(Ordering::Acquire);
-        if open == 0 {
-            return;
+    pub fn shutdown(self) {
+        Self::shutdown_all(vec![self]);
+    }
+
+    /// [`shutdown`](Self::shutdown) of several, which drain at once, so that
+    /// none waits for a slower one.
+    pub fn shutdown_all(mut servers: Vec<Self>) {
+        for s in &mut servers {
+            s.stop_accepting();
+            let shared = &s.front.shared;
+            let open = shared.conns.load(Ordering::Acquire);
+            if open > 0 {
+                info!(open, front = s.front.name, "draining connections");
+                shared.workers.stop(shared.id);
+            }
         }
-        info!(open, front = self.front.name, "draining connections");
-        shared.workers.stop(shared.id);
-        wait_closed(shared, DRAIN_TIMEOUT);
+        let end = Instant::now() + DRAIN_TIMEOUT;
+        for s in &servers {
+            wait_closed(&s.front.shared, end);
+        }
         // Dropping closes what is left.
     }
 
@@ -557,14 +567,13 @@ impl Drop for Running {
         let shared = &self.front.shared;
         if shared.conns.load(Ordering::Acquire) > 0 {
             shared.workers.abort(shared.id);
-            wait_closed(shared, Duration::from_secs(5));
+            wait_closed(shared, Instant::now() + Duration::from_secs(5));
         }
     }
 }
 
-/// Wait until every connection of `shared` is closed, or `timeout`.
-fn wait_closed(shared: &Shared, timeout: Duration) {
-    let end = Instant::now() + timeout;
+/// Wait until every connection of `shared` is closed, or `end`.
+fn wait_closed(shared: &Shared, end: Instant) {
     while shared.conns.load(Ordering::Acquire) > 0 && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -588,13 +597,6 @@ impl Listener {
             Self::Tcp(l) => l.as_raw_fd(),
             Self::Unix(l) => l.as_raw_fd(),
         }
-    }
-
-    fn try_clone(&self) -> std::io::Result<Self> {
-        Ok(match self {
-            Self::Tcp(l) => Self::Tcp(l.try_clone()?),
-            Self::Unix(l) => Self::Unix(l.try_clone()?),
-        })
     }
 }
 
@@ -704,9 +706,9 @@ fn listener(addr: SocketAddr) -> std::io::Result<TcpListener> {
 /// connection is admitted under the shared limit and served with a session
 /// of the front end's protocol.
 pub(crate) struct Acceptor {
-    /// A clone of the front end's socket, closed by the worker once it is
-    /// done with it.
-    listener: Listener,
+    /// The front end's socket, let go of by the worker once it is done with
+    /// it.
+    listener: Arc<Listener>,
     shared: Arc<Shared>,
     session: fn(Slot, Instant) -> Box<dyn Session>,
     /// A slot taken for the next connection.
@@ -758,7 +760,7 @@ impl Acceptor {
     /// could not be set up, and `WouldBlock` if none is waiting. On an
     /// error the slot goes back.
     pub fn accept(&mut self) -> std::io::Result<Option<NewConn>> {
-        let accepted = match &self.listener {
+        let accepted = match &*self.listener {
             Listener::Tcp(l) => l.accept().map(|(s, remote)| (s.into(), Some(remote))),
             Listener::Unix(l) => l.accept().map(|(s, _)| (s.into(), None)),
         };
@@ -3561,6 +3563,54 @@ mod tests {
         assert!(n < peers.len() / 2, "{n} were answered first");
         while peers.iter().filter(answered).count() < peers.len() {
             tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    /// A TLS 1.2 session that is resumed never agrees on a key exchange. What
+    /// comes over it is still a request and no handshake, also while a large
+    /// answer is written.
+    #[tokio::test]
+    async fn a_resumed_session_without_a_key_exchange_is_served() {
+        let tls12 = [&rustls::version::TLS12];
+        #[allow(deprecated)] // ring: see `tls::provider`
+        let ring = Arc::new(rustls::crypto::ring::default_provider());
+        let cert = crate::tls::testing::server().cert_resolver.clone();
+        let server = rustls::ServerConfig::builder_with_provider(ring)
+            .with_protocol_versions(&tls12)
+            .unwrap()
+            .with_no_client_auth()
+            .with_cert_resolver(cert);
+        let s = on_one_worker(Some(Arc::new(server)));
+        let (connector, name) = crate::tls::testing::client();
+        let value = vec![7; 256 << 10];
+        for resumed in [false, true] {
+            let tcp = TcpStream::connect(s.local_addr()).await.unwrap();
+            let mut c = connector.connect(name.clone(), tcp).await.unwrap();
+            let kind = c.get_ref().1.handshake_kind();
+            let is = kind == Some(rustls::HandshakeKind::Resumed);
+            assert_eq!(is, resumed, "{kind:?}");
+            auth(&mut c).await;
+            send(&mut c, Op::Set, &wire::encode_set(b"k", &value)).await;
+            assert_eq!(reply(&mut c).await.0, Status::Ok);
+            for _ in 0..64 {
+                send(&mut c, Op::Get, b"k").await;
+            }
+            c.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            // The worker finds the ping, and behind it that the peer took a
+            // part of the answers, at once.
+            s.shared.workers.pause(Duration::from_millis(300));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            send(&mut c, Op::Ping, b"").await;
+            c.flush().await.unwrap();
+            let answers = async {
+                for _ in 0..64 {
+                    assert_eq!(reply(&mut c).await, (Status::Ok, value.clone()));
+                }
+                assert_eq!(reply(&mut c).await.0, Status::Ok);
+            };
+            let answered = tokio::time::timeout(Duration::from_secs(20), answers).await;
+            answered.unwrap_or_else(|_| panic!("resumed: {resumed}"));
         }
     }
 

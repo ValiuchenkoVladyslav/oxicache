@@ -75,7 +75,7 @@ use std::sync::atomic::{
     AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed,
 };
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 
 /// Largest chunk the slab serves.
 pub const MAX_SLAB: usize = 64 << 10;
@@ -286,19 +286,34 @@ fn each_chunk_in(s: usize, mut f: impl FnMut(usize)) {
     }
 }
 
-/// The chunks that start in span `s`, with their classes.
-fn chunks_in(s: usize) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
-    each_chunk_in(s, |p| out.push((p, class_at(p))));
-    out
+/// The classes of the chunks that start in `spans`, each once.
+fn classes_in(spans: &[usize]) -> Vec<usize> {
+    let mut classes = BTreeSet::new();
+    let mut last = usize::MAX;
+    for &s in spans {
+        each_chunk_in(s, |p| {
+            let class = class_at(p);
+            if class != last {
+                classes.insert(class);
+                last = class;
+            }
+        });
+    }
+    classes.into_iter().collect()
 }
 
-/// The classes among `chunks`, each once.
-fn classes_of(chunks: &[(usize, usize)]) -> Vec<usize> {
-    let mut classes: Vec<usize> = chunks.iter().map(|&(_, c)| c).collect();
-    classes.sort_unstable();
-    classes.dedup();
-    classes
+/// The memory of the chunks that start in span `s`, as the start and length
+/// of each stretch without a gap.
+fn runs_in(s: usize) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    each_chunk_in(s, |p| {
+        let size = class_size(class_at(p));
+        match runs.last_mut() {
+            Some((a, len)) if *a + *len == p => *len += size,
+            _ => runs.push((p, size)),
+        }
+    });
+    runs
 }
 
 /// The pool: free extents of the units that are resident, and the
@@ -448,6 +463,9 @@ fn relieve_now(over: usize) {
 /// Spans evacuating now; the fast paths look for evacuating spans only
 /// while this is not zero.
 static EVACUATING: AtomicUsize = AtomicUsize::new(0);
+/// Times evacuations were begun: a thread that finds it changed gives its
+/// cached chunks back ([`yield_thread_cache`]).
+static BEGUN: AtomicUsize = AtomicUsize::new(0);
 /// Bytes of chunks entries were moved into, in all.
 static MOVED: AtomicUsize = AtomicUsize::new(0);
 /// The free memory at `a` becomes a chunk of `class`.
@@ -800,6 +818,21 @@ impl Pages {
         carved.store(carved.load(Relaxed) - size as u32, Relaxed);
         CARVED.fetch_sub(size, Relaxed);
         POOL.fetch_add(size, Relaxed);
+    }
+
+    /// The chunks that start in span `s`, which are all free and in no list,
+    /// are chunks no more. `runs` is their memory ([`runs_in`]).
+    fn uncarve_span(&mut self, s: usize, runs: &[(usize, usize)]) {
+        for word in starts(s) {
+            word.store(0, Relaxed);
+        }
+        let bytes: usize = runs.iter().map(|&(_, len)| len).sum();
+        debug_assert_eq!(span(s).carved.load(Relaxed) as usize, bytes);
+        span(s).carved.store(0, Relaxed);
+        CARVED.fetch_sub(bytes, Relaxed);
+        for &(a, len) in runs {
+            self.insert(a, len);
+        }
     }
 
     /// Make one more unit resident: the lowest that is not, from a
@@ -1200,6 +1233,8 @@ fn anon_layout(len: usize) -> std::alloc::Layout {
 struct Magazines {
     small: [Vec<usize>; MAGAZINES],
     large: Kept,
+    /// [`BEGUN`] when [`yield_thread_cache`] last emptied it.
+    begun: usize,
 }
 
 /// Free chunks above [`MAGAZINE_MAX`] that a thread keeps for its own next
@@ -1371,6 +1406,7 @@ thread_local! {
     static MAG: RefCell<Magazines> = RefCell::new(Magazines {
         small: std::array::from_fn(|_| Vec::new()),
         large: Kept::new(),
+        begun: 0,
     });
 }
 
@@ -1427,6 +1463,21 @@ pub fn alloc(size: usize) -> Option<(NonNull<u8>, u16)> {
 /// them cached can never be emptied.
 pub fn flush_thread_cache() {
     let _ = MAG.try_with(|m| m.borrow_mut().flush());
+}
+
+/// [`flush_thread_cache`] if evacuations have begun since this thread last
+/// did, a few times a second at most: chunks of sizes a writer seldom writes
+/// stay cached however busy it is, and would keep their spans from emptying.
+#[inline]
+pub(crate) fn yield_thread_cache() {
+    let begun = BEGUN.load(Relaxed);
+    let _ = MAG.try_with(|m| {
+        let mut m = m.borrow_mut();
+        if m.begun != begun {
+            m.begun = begun;
+            m.flush();
+        }
+    });
 }
 
 /// A chunk for an entry of `size` bytes moving out of an evacuating span,
@@ -1585,6 +1636,10 @@ fn stop_carving(spans: &[usize]) {
     }
 }
 
+/// Chunks of a list that are looked at before its lock is let go of. A list has
+/// millions after a mass delete, and each write of its size may need it.
+const WALK: usize = 4 << 10;
+
 /// Start evacuating `spans`: nothing more is carved in them, and their
 /// free chunks leave their lists. All at once, so that each list is walked
 /// once however many spans there are.
@@ -1593,19 +1648,41 @@ fn evacuate(spans: &[usize]) {
         return;
     }
     stop_carving(spans);
-    let chunks: Vec<(usize, usize)> = spans.iter().flat_map(|&s| chunks_in(s)).collect();
-    for class in classes_of(&chunks) {
+    BEGUN.fetch_add(1, Relaxed);
+    for class in classes_in(spans) {
         let size = class_size(class);
-        let Class { free, parked } = &mut *CENTRAL[class].lock();
-        free.retain(|&p| {
-            let ours = in_evacuating(p);
-            if ours {
-                parked.push(p);
-                listed(size).fetch_sub(size, Relaxed);
+        // From the top down: what fills the place of one that leaves, and what
+        // comes and goes while the list is not locked, is above `at` and has
+        // been looked at, or came since the flags are up.
+        let mut at = usize::MAX;
+        while at > 0 {
+            let mut list = CENTRAL[class].lock();
+            let Class { free, parked } = &mut *list;
+            at = at.min(free.len());
+            let from = at.saturating_sub(WALK);
+            let had = parked.len();
+            for i in (from..at).rev() {
+                if in_evacuating(free[i]) {
+                    parked.push(free.swap_remove(i));
+                }
             }
-            !ours
-        });
+            listed(size).fetch_sub((parked.len() - had) * size, Relaxed);
+            at = from;
+            // Or this would have it again before one that waits wakes up.
+            MutexGuard::unlock_fair(list);
+        }
     }
+}
+
+/// Take the parked chunks of `class` that `stays` does not want off their list,
+/// which is not locked for as long as it is long. Only one may do this at a
+/// time: whoever holds [`EVACUATIONS`].
+fn unpark(class: usize, mut stays: impl FnMut(usize) -> bool) {
+    let mut parked = std::mem::take(&mut CENTRAL[class].lock().parked);
+    parked.retain(|&p| stays(p));
+    let mut c = CENTRAL[class].lock();
+    parked.append(&mut c.parked);
+    c.parked = parked;
 }
 
 /// Whether every chunk of evacuating span `s` is back, parked.
@@ -1614,32 +1691,28 @@ fn emptied(s: usize) -> bool {
 }
 
 /// Give the chunks of the evacuating `spans`, all parked, back to the
-/// pool.
+/// pool: a span at a time, since a write that has to carve waits meanwhile.
 fn release(spans: &[usize]) {
     if spans.is_empty() {
         return;
     }
     let mut leaving = spans.to_vec();
     leaving.sort_unstable();
-    // Under the pool's lock, which keeps `consolidate` out of the lists.
-    let mut pages = PAGES.lock();
-    let chunks: Vec<(usize, usize)> = spans.iter().flat_map(|&s| chunks_in(s)).collect();
-    for class in classes_of(&chunks) {
-        CENTRAL[class]
-            .lock()
-            .parked
-            .retain(|&p| leaving.binary_search(&span_of(p)).is_err());
+    // `consolidate`, which has the pool locked, may have a list in its hands
+    // that `evacuate` did not get to see. What it finds of these spans is
+    // parked once it is done, and it finds no more.
+    drop(PAGES.lock());
+    for class in classes_in(spans) {
+        unpark(class, |p| leaving.binary_search(&span_of(p)).is_err());
     }
     for &s in spans {
+        // Nobody has a chunk of the span any more, and none is carved in it.
+        let runs = runs_in(s);
+        let mut pages = PAGES.lock();
         span(s).free.store(0, Relaxed);
         span(s).evac.store(false, Relaxed);
-    }
-    EVACUATING.fetch_sub(spans.len(), Relaxed);
-    for (p, class) in chunks {
-        pages.uncarve(p, class_size(class));
-    }
-    for &s in spans {
-        debug_assert_eq!(span(s).carved.load(Relaxed), 0);
+        EVACUATING.fetch_sub(1, Relaxed);
+        pages.uncarve_span(s, &runs);
         pages.relist_span(s);
     }
 }
@@ -1649,17 +1722,20 @@ fn release(spans: &[usize]) {
 fn keep(s: usize) {
     span(s).evac.store(false, Relaxed);
     EVACUATING.fetch_sub(1, Relaxed);
-    for class in classes_of(&chunks_in(s)) {
-        let size = class_size(class);
-        let Class { free, parked } = &mut *CENTRAL[class].lock();
-        parked.retain(|&p| {
-            let ours = span_of(p) == s;
-            if ours {
-                free.push(p);
-                count_listed(size);
+    for class in classes_in(&[s]) {
+        let mut ours = Vec::new();
+        unpark(class, |p| {
+            let stays = span_of(p) != s;
+            if !stays {
+                ours.push(p);
             }
-            !ours
+            stays
         });
+        let mut c = CENTRAL[class].lock();
+        for p in ours {
+            c.free.push(p);
+            count_listed(class_size(class));
+        }
     }
     PAGES.lock().relist_span(s);
 }
@@ -1722,6 +1798,13 @@ fn trim_lists() {
             }
         }
     }
+}
+
+/// Bytes in chunks, as a write that has to carve one finds them.
+#[cfg(test)]
+pub(crate) fn carved_with_the_pool() -> usize {
+    let _pages = PAGES.lock();
+    CARVED.load(Relaxed)
 }
 
 /// Every quarter of a second or so. Give back to the pool the spans whose
@@ -1894,7 +1977,6 @@ impl Pages {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use parking_lot::MutexGuard;
 
     /// Every size maps to the class whose chunk is that size rounded up to
     /// [`STEP`].

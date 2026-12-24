@@ -850,6 +850,9 @@ export function encodePingFrame(): Uint8Array {
   return encodeRawFrame(Op.Ping, EMPTY);
 }
 
+/** What a reader's buffer starts with, in bytes. */
+const BUF = 64 << 10;
+
 export interface Frame {
   tag: number;
   body: Uint8Array;
@@ -862,7 +865,7 @@ export interface Frame {
  * should copy it: it keeps the whole chunk.
  */
 export class FrameReader {
-  private buf = new Uint8Array(64 << 10);
+  private buf = new Uint8Array(BUF);
   private start = 0;
   private end = 0;
   /**
@@ -887,6 +890,15 @@ export class FrameReader {
       return;
     }
     this.copyIn(chunk);
+  }
+
+  /**
+   * Let go of a buffer that grew for a large frame, once that is out of it: the
+   * connection would hold on to it for good.
+   */
+  trim(): void {
+    if (this.start === this.end && this.buf.length > 4 * BUF)
+      this.buf = new Uint8Array(BUF);
   }
 
   private copyIn(chunk: Uint8Array): void {

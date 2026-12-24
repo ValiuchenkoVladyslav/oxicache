@@ -435,7 +435,7 @@ GET  /hotkeys                           -> 200, body: the hottest keys, as text
 
 An unknown path is 404 with a message (a missing key is 404 with no body), and the wrong method
 on a known path is 405. No content type is
-declared on either side; neither reads one.
+declared on either side but for `/metrics`; neither reads one.
 
 There is no `AUTH` op here. Every request except `/health` carries `Authorization: Bearer
 <token>`, checked the same way per request. Every response sent before the token has been
@@ -476,7 +476,8 @@ serve one cache. There is no CORS handling; put a reverse proxy in front for tha
 
 ### Metrics
 
-`GET /metrics` is authenticated and answers in the Prometheus text exposition format. Only the
+`GET /metrics` is authenticated and answers in the Prometheus text exposition format, under its
+content type (`text/plain; version=0.0.4`), without which Prometheus 3 takes no answer. Only the
 HTTP listener serves it, so a TCP-only deployment sets `OXICACHE_HTTP_ADDR` (on localhost or a
 private interface, say) to be scrapeable.
 
@@ -547,11 +548,12 @@ a Rust client read a value a TypeScript client wrote:
 - Rust encodes with `rmp-serde` in named mode (`write_named`), so structs are maps keyed by
   field name rather than positional arrays. A `Vec<u8>` is a MessagePack array; wrap it in
   `serde_bytes` for a `bin`;
-- TypeScript encodes with `@msgpack/msgpack`. A `bigint` within 64 bits that is not a safe
-  integer is written as msgpack's own int64/uint64, which `rmp-serde` reads as `i64`/`u64`. Any
-  other `bigint` (a safe integer, or one past 64 bits) goes through **extension type 0** holding
-  the number's decimal string, so it comes back as a `bigint`. On decode, an int64/uint64 is a
-  `number` when it is a safe integer and an exact `bigint` otherwise, never a rounded number.
+- TypeScript encodes with `@msgpack/msgpack`. A property that is `undefined` is left out, as by JSON.
+  A `bigint` within 64 bits that is not a safe integer is written as msgpack's own int64/uint64,
+  which `rmp-serde` reads as `i64`/`u64`. Any other `bigint` (a safe integer, or one past 64 bits)
+  goes through **extension type 0** holding the number's decimal string, so it comes back as a
+  `bigint`. On decode, an int64/uint64 is a `number` when it is a safe integer and an exact `bigint`
+  otherwise, never a rounded number.
 
 Keys are raw bytes on the wire; the clients accept a string (encoded UTF-8) or a byte array.
 

@@ -846,7 +846,7 @@ impl Inner {
             drop(undecided);
             result
         });
-        joined(all.await)
+        joined(all.await)?
     }
 
     async fn read(self: &Arc<Self>, view: &View, op: Op, body: Body, via: &Via) -> Result<Answer> {
@@ -1301,7 +1301,7 @@ impl Inner {
             inner.confirmed(&view, confirmed)?;
             result
         });
-        joined(all.await)
+        joined(all.await)?
     }
 }
 
@@ -1336,9 +1336,13 @@ impl Sent {
         let Some(landed) = self.tasks.join_next().await else {
             return false;
         };
-        let (at, seat, landing) = joined(landed);
-        self.waiting.retain(|&waiting| waiting != at);
-        self.landed(at, seat, landing);
+        match joined(landed) {
+            Ok((at, seat, landing)) => {
+                self.waiting.retain(|&waiting| waiting != at);
+                self.landed(at, seat, landing);
+            }
+            Err(e) => _ = self.failed.get_or_insert(e),
+        }
         true
     }
 
@@ -1555,11 +1559,12 @@ impl Cluster {
     }
 
     /// Wait until every zone has answered the writes and deletes that calls
-    /// made so far did not wait for, those that were given up included: before
-    /// a process that wrote something ends, say. A server that failed one was
-    /// told once more by then, if it is up. If it is not, the client goes on
-    /// remembering it; a process that ends can ask for confirmation instead
-    /// ([`Builder::confirm`](crate::Builder::confirm)).
+    /// made so far did not wait for: before a process that wrote something ends,
+    /// say. A server that failed one was told once more by then, if it is up. If
+    /// it is not, the client goes on remembering it; a process that ends can ask
+    /// for confirmation instead ([`Builder::confirm`](crate::Builder::confirm)).
+    /// Calls that were given up are included, but with one zone not what they
+    /// waited for themselves, such as a set.
     pub async fn flush(&self) {
         let mut behind = self.inner.behind.subscribe();
         // The sender is in `self`.
@@ -1620,7 +1625,7 @@ impl Cluster {
         let begun = std::future::poll_fn(|cx| Poll::Ready(work.as_mut().poll(cx)));
         match begun.await {
             Poll::Ready(outcome) => outcome,
-            Poll::Pending => joined(tokio::spawn(work).await),
+            Poll::Pending => joined(tokio::spawn(work).await)?,
         }
     }
 }
@@ -1789,7 +1794,14 @@ impl Replies {
         // Every server is waited for even after one fails: each is applying
         // its share.
         while let Some(landed) = sent.join_next().await {
-            for (zone, items, result) in joined(landed) {
+            let landed = match joined(landed) {
+                Ok(landed) => landed,
+                Err(e) => {
+                    self.failed.get_or_insert(e);
+                    continue;
+                }
+            };
+            for (zone, items, result) in landed {
                 let read = result.and_then(|body| {
                     let n = items.len();
                     let outcome = Outcome::of(body, n)?;
@@ -2204,7 +2216,7 @@ impl Inner {
             let mut landed = Vec::new();
             while let Some(more) = sent.join_next().await {
                 // The zones may be others by now, but not to who waits.
-                let more = joined(more).into_iter();
+                let more = joined(more).into_iter().flatten();
                 landed.extend(more.map(|(_, items, result)| (zone, items, result)));
             }
             landed

@@ -346,10 +346,16 @@ fn in_memory(file: &File) -> bool {
     }
 }
 
-/// Run `work` on `n` threads and return what each did.
+/// Run `work` on `n` threads and return what each did. They share what there is
+/// to do, so where the system lets no more be started it is done by those there
+/// are, or by this one.
 fn on_threads<R: Send>(n: usize, work: impl Fn() -> R + Sync) -> Vec<R> {
     std::thread::scope(|s| {
-        let running: Vec<_> = (0..n).map(|_| s.spawn(&work)).collect();
+        let start = |_| std::thread::Builder::new().spawn_scoped(s, &work).ok();
+        let running: Vec<_> = (0..n).map_while(start).collect();
+        if running.is_empty() {
+            return vec![work()];
+        }
         running
             .into_iter()
             .map(|t| t.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))

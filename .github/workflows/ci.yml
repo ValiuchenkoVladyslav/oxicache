@@ -114,6 +114,8 @@ jobs:
           # Cut to 40 characters, a name does not end in a dash.
           helm template "$(printf 'a%.0s' {1..38})--b" charts/oxicache --set token.value=ci |
             grep -xE '  name: a{38}'
+          # A Service's name has no dots, which a release's may.
+          helm template my.cache charts/oxicache --set token.value=ci | grep -xF '  name: my-cache-oxicache'
           # What would come out as something else, or be lost in an upgrade.
           for values in 'image: {tag: 1.10}' 'extraEnv: [{name: RUST_LOG, value: debug}]' \
             'zones: [_]' 'updateStrategy: Recreate' \

@@ -713,7 +713,9 @@ impl Inner {
             }
             let mut up = Vec::new();
             while let Some(answer) = asked.join_next().await {
-                let (at, answered) = joined(answer);
+                let Ok((at, answered)) = joined(answer) else {
+                    continue;
+                };
                 let who = nodes[at].client.who();
                 if answered && who.is_some_and(|w| &*w.identity.name == name) {
                     up.push(at);
@@ -789,7 +791,7 @@ async fn keep(inner: Weak<Inner>, news: Arc<Notify>, retry: Duration) {
                 asked = Instant::now();
             },
             Some(answer) = pings.join_next(), if !pings.is_empty() => {
-                if joined(answer) {
+                if joined(answer).unwrap_or(false) {
                     let Some(inner) = inner.upgrade() else { return };
                     inner.settle().await;
                 }
@@ -1326,7 +1328,7 @@ impl Cluster {
             let Ok(Some(result)) = tokio::time::timeout_at(until, tasks.join_next()).await else {
                 break;
             };
-            let (i, result) = joined(result);
+            let (i, result) = joined(result)?;
             waiting.remove(&i);
             match result {
                 Ok(()) => up += 1,
@@ -1356,7 +1358,7 @@ impl Cluster {
         }
         // One may have answered just then.
         while let Some(result) = tasks.try_join_next() {
-            if let (i, Ok(())) = joined(result) {
+            if let Ok((i, Ok(()))) = joined(result) {
                 view.nodes[i].answered();
             }
         }
@@ -1558,7 +1560,7 @@ impl Cluster {
         }
         let mut first = None;
         while let Some(joined_result) = tasks.join_next().await {
-            let (i, result) = joined(joined_result);
+            let (i, result) = joined(joined_result)?;
             inner.note(&view.nodes[i], &result);
             if let Err(e) = result {
                 first.get_or_insert(e);
@@ -1589,10 +1591,14 @@ impl std::fmt::Debug for Cluster {
 }
 
 /// What a fan-out task returned. A joined task was not aborted (dropping
-/// the set aborts the rest when a fan-out gives up early), so the only way
-/// one fails to return is a client panic, re-raised in the waiting caller.
-pub(crate) fn joined<T>(result: std::result::Result<T, tokio::task::JoinError>) -> T {
-    result.unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
+/// the set aborts the rest when a fan-out gives up early), so one fails to
+/// return by a client panic, re-raised in the waiting caller, or as its runtime
+/// is shutting down, and the connections with it.
+pub(crate) fn joined<T>(result: std::result::Result<T, tokio::task::JoinError>) -> Result<T> {
+    result.map_err(|e| match e.try_into_panic() {
+        Ok(panic) => std::panic::resume_unwind(panic),
+        Err(_) => Error::Closed,
+    })
 }
 
 #[cfg(test)]

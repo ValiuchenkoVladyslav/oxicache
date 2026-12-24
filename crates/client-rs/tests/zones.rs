@@ -330,6 +330,56 @@ async fn a_delete_of_a_copy_goes_to_the_server_that_is_there_now() {
     }
 }
 
+/// Nor is it given up on when the connection to that one is lost.
+#[tokio::test]
+async fn a_delete_of_a_copy_that_moved_and_was_lost_is_repeated() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let a = serve("a");
+    let b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = b.local_addr().unwrap();
+    let gone = tokio::sync::watch::Sender::new(false);
+    let deletes = tokio::sync::watch::Sender::new(0);
+    let (is_gone, count) = (gone.subscribe(), deletes.clone());
+    tokio::spawn(async move {
+        // The first to be connected to is replaced, and the one there then
+        // hangs up on every delete.
+        for name in ["before"].into_iter().chain(std::iter::repeat("after")) {
+            let (mut socket, _) = b.accept().await.unwrap();
+            let (mut is_gone, count) = (is_gone.clone(), count.clone());
+            let answers = async move {
+                let mut header = [0; wire::HEADER_LEN];
+                while socket.read_exact(&mut header).await.is_ok() {
+                    let (asked, len) = wire::decode_header(&header);
+                    socket.read_exact(&mut vec![0; len]).await.unwrap();
+                    let reply = match Op::from_u8(asked) {
+                        Some(Op::Auth) => who_is(name, "b", 1),
+                        Some(Op::Ping) => wire::encode_header(0, 0).to_vec(),
+                        _ => return count.send_modify(|n| *n += 1),
+                    };
+                    socket.write_all(&reply).await.unwrap();
+                }
+            };
+            tokio::spawn(async move {
+                tokio::select! {
+                    () = answers => {}
+                    _ = is_gone.wait_for(|gone| *gone && name == "before") => {}
+                }
+            });
+        }
+    });
+    let c = Cluster::builder([a.addr(), addr], |_, _| Tcp::new("t"))
+        .zone("a")
+        .connect()
+        .await
+        .unwrap();
+    gone.send_replace(true);
+    // As above.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    c.incr("n", 1).await.unwrap();
+    // It is told again until it confirms.
+    until(|| *deletes.borrow() >= 2).await;
+}
+
 /// And one in a batch of which another request failed first.
 #[tokio::test]
 async fn each_lost_change_of_a_batch_leaves_no_stale_copy() {
@@ -1265,4 +1315,28 @@ async fn flush_waits_for_calls_given_up() {
     call.await.unwrap_err();
     c.flush().await;
     assert_eq!(held(&[a.addr(), b.addr()], "n").await, [Some(2), None]);
+}
+
+/// A call whose runtime shuts down under it fails, and does not panic: the
+/// process of an application that aborts on one would end so whenever it ends
+/// with calls under way.
+#[test]
+fn a_runtime_that_shuts_down_fails_calls_without_a_panic() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let (_servers, addrs) = each(&["a", "b"]);
+    let c = runtime.block_on(client(&addrs, "a", HOUR));
+    let token = runtime.block_on(win(&c, "l"));
+    // What a call finds that is polled last thing.
+    let handle = runtime.handle().clone();
+    drop(runtime);
+    handle.block_on(async {
+        let mut batch = Batch::new();
+        batch.incr("n", 1);
+        assert!(matches!(c.batch(batch).await, Err(Error::Closed)));
+        assert!(matches!(c.incr("n", 1).await, Err(Error::Closed)));
+        assert!(matches!(c.del("n").await, Err(Error::Closed)));
+        let stored = c.set("l", 1).lease(token).await;
+        assert!(matches!(stored, Err(Error::Closed)));
+        assert!(matches!(c.ping().await, Err(Error::Closed)));
+    });
 }
