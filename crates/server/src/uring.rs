@@ -516,9 +516,10 @@ impl BufRing {
         self.free.push(bid);
     }
 
-    /// Receives found the ring empty: keep more queued from now on.
-    pub fn starved(&mut self) {
-        self.target = (self.target * 2).min(self.mask + 1);
+    /// Receives found the ring empty: keep more queued from now on, up to
+    /// `most`.
+    pub fn starved(&mut self, most: u16) {
+        self.target = (self.target * 2).min(most.min(self.mask + 1));
         self.grew = true;
     }
 
@@ -711,7 +712,7 @@ mod tests {
         let ring = Ring::new().unwrap();
         let mut bufs = BufRing::new(&ring, 0, 8, 4096, 2).unwrap();
         assert!(!bufs.busy());
-        bufs.starved();
+        bufs.starved(u16::MAX);
         // As the kernel would: fill the two queued buffers, which are then
         // read and recycled.
         for bid in [0, 1] {

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Markdown tables of what perf.sh or hitrate.sh wrote.
+"""Markdown tables of what perf.sh, hitrate.sh or hard.sh wrote.
 
     bench/compare/summary.py perf <file>
     bench/compare/summary.py hitrate <file>
+    bench/compare/summary.py hard <file>
 """
 
 import statistics
@@ -123,8 +124,51 @@ def hitrate(lines):
     table("Peak memory of the server, MiB", servers - {"lru"}, rows("peak", "{:.0f}".format), min)
 
 
+def hard(lines):
+    runs = defaultdict(lambda: defaultdict(list))
+    ends, fails, servers = defaultdict(list), [], set()
+    for line in lines:
+        what, server, *rest = line.split()
+        servers.add(server)
+        if what == "FAIL":
+            fails.append((server, " ".join(rest)))
+        elif what == "end":
+            ends[server].append(fields(rest))
+        else:
+            runs[what][server].append(fields(rest))
+
+    def rows(key, text, of=statistics.median):
+        return [
+            (what, {s: (v := of([f[key] for f in fs]), text(v)) for s, fs in by.items()})
+            for what, by in runs.items()
+        ]
+
+    def end(label, text):
+        return (label, {s: (0, text(fs[-1])) for s, fs in ends.items()})
+
+    table("Requests per second", servers, rows("rps", lambda v: f"{v / 1e3:.0f}k"), max)
+    table("Server CPU per request, µs", servers, rows("us", "{:.2f}".format), min)
+    table("Longest wait of a client that asks for little, ms", servers, rows("max", "{:.0f}".format, max), min)
+    table("Peak memory, MiB", servers, rows("peak", "{:.0f}".format, max), min)
+    table("Memory once left alone, MiB", servers, rows("after", "{:.0f}".format, max), min)
+    table("Memory with everything deleted, MiB", servers, rows("kept", "{:.0f}".format, max), min)
+    table("GETs that hit", servers, rows("hits", "{:.1%}".format))
+    table("SETs refused", servers, rows("refused", "{:.0f}".format, sum))
+    if ends:
+        table("From the start to the end, MiB", servers, [
+            end("held when new", lambda f: f"{f['new']:.0f}"),
+            end("held after it all", lambda f: f"{f['old']:.0f}"),
+            end("kept more when empty, last round against first", lambda f: f"{f['grown']:+.0f}"),
+        ])
+    print("\nFailures\n")
+    for server, what in fails:
+        print(f"- {NAMES[server]}: {what}")
+    if not fails:
+        print("None.")
+
+
 if __name__ == "__main__":
-    if len(sys.argv) != 3 or sys.argv[1] not in ("perf", "hitrate"):
+    if len(sys.argv) != 3 or sys.argv[1] not in ("perf", "hitrate", "hard"):
         sys.exit(__doc__)
     with open(sys.argv[2]) as f:
-        {"perf": perf, "hitrate": hitrate}[sys.argv[1]](f.read().splitlines())
+        {"perf": perf, "hitrate": hitrate, "hard": hard}[sys.argv[1]](f.read().splitlines())

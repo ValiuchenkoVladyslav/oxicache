@@ -246,7 +246,9 @@ impl Buckets {
         // alignment. Huge pages once the table is large enough: lookups
         // land on random buckets, and on small pages each one past the
         // first few MiB is a dTLB miss and a page walk.
-        let ptr = super::slab::map_huge(len * std::mem::size_of::<Bucket>()).cast();
+        let bytes = len * std::mem::size_of::<Bucket>();
+        let ptr = super::slab::map_huge(bytes).cast();
+        super::slab::grew_outside(bytes);
         Self { ptr, len }
     }
 }

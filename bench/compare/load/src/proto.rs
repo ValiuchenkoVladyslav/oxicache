@@ -130,8 +130,17 @@ impl Proto {
         }
     }
 
-    pub fn set(self, out: &mut BytesMut, key: &[u8], value: &[u8]) {
+    /// A SET that expires after `ttl` seconds; 0 is never.
+    pub fn set(self, out: &mut BytesMut, key: &[u8], value: &[u8], ttl: u32) {
         match self {
+            Proto::Oxi if ttl > 0 => {
+                out.put_slice(&encode_header(
+                    Op::SetEx as u8,
+                    oxicache_wire::set_ex_size(key, value),
+                ));
+                oxicache_wire::put_set_ex_key(out, key, u64::from(ttl) * 1000);
+                out.put_slice(value);
+            }
             Proto::Oxi => {
                 out.put_slice(&encode_header(
                     Op::Set as u8,
@@ -142,16 +151,43 @@ impl Proto {
             Proto::Mc => {
                 out.put_slice(b"set ");
                 out.put_slice(key);
-                out.put_slice(b" 0 0 ");
+                out.put_slice(b" 0 ");
+                decimal(out, ttl as usize);
+                out.put_u8(b' ');
                 decimal(out, value.len());
                 out.put_slice(b"\r\n");
                 out.put_slice(value);
                 out.put_slice(b"\r\n");
             }
             Proto::Resp => {
-                out.put_slice(b"*3\r\n$3\r\nSET\r\n");
+                out.put_slice(if ttl > 0 { b"*5" } else { b"*3" });
+                out.put_slice(b"\r\n$3\r\nSET\r\n");
                 bulk(out, key);
                 bulk(out, value);
+                if ttl > 0 {
+                    let mut secs = BytesMut::new();
+                    decimal(&mut secs, ttl as usize);
+                    bulk(out, b"EX");
+                    bulk(out, &secs);
+                }
+            }
+        }
+    }
+
+    pub fn del(self, out: &mut BytesMut, key: &[u8]) {
+        match self {
+            Proto::Oxi => {
+                out.put_slice(&encode_header(Op::Del as u8, key.len()));
+                out.put_slice(key);
+            }
+            Proto::Mc => {
+                out.put_slice(b"delete ");
+                out.put_slice(key);
+                out.put_slice(b"\r\n");
+            }
+            Proto::Resp => {
+                out.put_slice(b"*2\r\n$3\r\nDEL\r\n");
+                bulk(out, key);
             }
         }
     }
@@ -165,6 +201,34 @@ impl Proto {
             Proto::Mc => mc_get(b),
             Proto::Resp if write => written(b, b"+OK", b"-OOM"),
             Proto::Resp => resp_get(b, keys),
+        }
+    }
+
+    /// The answer at the start of `b` to a DEL; a hit is a key it removed.
+    pub fn deleted(self, b: &[u8]) -> Result<Answer, Stop> {
+        let (yes, no): (&[u8], &[u8]) = match self {
+            Proto::Oxi => return oxi(b, false, 1),
+            Proto::Mc => (b"DELETED", b"NOT_FOUND"),
+            Proto::Resp => (b":1", b":0"),
+        };
+        let l = line(b)?;
+        if l != yes && l != no {
+            return Err(bad(l));
+        }
+        Ok(Answer {
+            len: l.len() + 2,
+            hits: u32::from(l == yes),
+            refused: false,
+        })
+    }
+
+    /// The value in `b`, the whole answer to a GET of one key that hit.
+    pub fn value(self, b: &[u8]) -> &[u8] {
+        let first = || b.iter().position(|&c| c == b'\n').expect("a line") + 1;
+        match self {
+            Proto::Oxi => &b[HEADER_LEN..],
+            Proto::Mc => &b[first()..b.len() - b"\r\nEND\r\n".len()],
+            Proto::Resp => &b[first()..b.len() - b"\r\n".len()],
         }
     }
 }
@@ -332,8 +396,51 @@ mod tests {
             enc(Proto::Oxi, &[b"a", b"b"]),
             b"\x06\x10\0\0\0\x02\0\0\0\x01\x01\0\0\0a\x01\x01\0\0\0b"
         );
-        let mut b = BytesMut::new();
-        Proto::Mc.set(&mut b, b"k", b"0123456789");
-        assert_eq!(&b[..], b"set k 0 0 10\r\n0123456789\r\n");
+        let set = |p: Proto, ttl| {
+            let mut b = BytesMut::new();
+            p.set(&mut b, b"k", b"0123456789", ttl);
+            b.to_vec()
+        };
+        assert_eq!(set(Proto::Mc, 0), b"set k 0 0 10\r\n0123456789\r\n");
+        assert_eq!(set(Proto::Mc, 60), b"set k 0 60 10\r\n0123456789\r\n");
+        assert_eq!(
+            set(Proto::Resp, 60),
+            b"*5\r\n$3\r\nSET\r\n$1\r\nk\r\n$10\r\n0123456789\r\n$2\r\nEX\r\n$2\r\n60\r\n"
+        );
+        assert_eq!(
+            set(Proto::Oxi, 1)[HEADER_LEN..],
+            oxicache_wire::encode_set_ex(b"k", b"0123456789", 1000)
+        );
+        let del = |p: Proto| {
+            let mut b = BytesMut::new();
+            p.del(&mut b, b"k");
+            b.to_vec()
+        };
+        assert_eq!(del(Proto::Oxi), b"\x03\x01\0\0\0k");
+        assert_eq!(del(Proto::Mc), b"delete k\r\n");
+        assert_eq!(del(Proto::Resp), b"*2\r\n$3\r\nDEL\r\n$1\r\nk\r\n");
+    }
+
+    #[test]
+    fn values_and_deletes() {
+        let get = |p: Proto, b: &[u8]| {
+            let a = p.answer(b, false, 1).unwrap();
+            assert_eq!((a.len, a.hits), (b.len(), 1));
+            p.value(b).to_vec()
+        };
+        assert_eq!(get(Proto::Mc, b"VALUE a 0 3\r\nx\ny\r\nEND\r\n"), b"x\ny");
+        assert_eq!(get(Proto::Resp, b"$3\r\nx\ny\r\n"), b"x\ny");
+        assert_eq!(get(Proto::Oxi, b"\x00\x03\0\0\0x\ny"), b"x\ny");
+        for (p, yes, no) in [
+            (Proto::Oxi, &b"\0\0\0\0\0"[..], &b"\x05\0\0\0\0"[..]),
+            (Proto::Mc, b"DELETED\r\n", b"NOT_FOUND\r\n"),
+            (Proto::Resp, b":1\r\n", b":0\r\n"),
+        ] {
+            assert_eq!(p.deleted(yes).unwrap().hits, 1);
+            assert_eq!(p.deleted(no).unwrap().hits, 0);
+            assert_eq!(p.deleted(&yes[..yes.len() - 1]), Err(Stop::More));
+            assert_eq!(p.deleted(no).unwrap().len, no.len());
+        }
+        assert!(matches!(Proto::Mc.deleted(b"ERROR\r\n"), Err(Stop::Bad(_))));
     }
 }

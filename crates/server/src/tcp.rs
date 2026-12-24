@@ -375,6 +375,7 @@ impl Shared {
                 return Err(Error::Label(label.to_string()));
             }
         }
+        opts.workers.size_for(cache.stats().capacity);
         let server_header =
             format!("\r\noxicache-server: name={name}; zone={zone}; instance={instance:016x}");
         Ok(Arc::new(Self {
