@@ -3,6 +3,13 @@
 {{- if not .Values.zones }}
 {{- fail "zones must name one zone at least" }}
 {{- end }}
+{{- $strategy := .Values.updateStrategy | default (ternary "OnDelete" "RollingUpdate" (gt (len .Values.zones) 1)) }}
+{{- if not (has $strategy (list "OnDelete" "RollingUpdate")) }}
+{{- fail (printf "updateStrategy %q: it is OnDelete, RollingUpdate or empty" $strategy) }}
+{{- end }}
+{{- if and .Values.snapshot.enabled (gt (mul (len .Values.zones) (int .Values.replicas)) 1) }}
+{{- fail "snapshot.enabled is for a single server: one of several would come back with keys that were deleted while it was away" }}
+{{- end }}
 {{- range $z := .Values.zones }}
 {{- $zone := toString $z }}
 {{- if not (regexMatch "^[A-Za-z0-9._:/-]{1,255}$" $zone) }}
@@ -34,6 +41,8 @@ spec:
   replicas: {{ $.Values.replicas }}
   # Servers do not know of each other: none waits for another.
   podManagementPolicy: Parallel
+  updateStrategy:
+    type: {{ $strategy }}
   selector:
     matchLabels:
       {{- include "oxicache.selector" $ | nindent 6 }}

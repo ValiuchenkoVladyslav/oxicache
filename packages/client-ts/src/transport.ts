@@ -69,6 +69,22 @@ export class MovedError extends IdentityError {
   }
 }
 
+/**
+ * Fewer zones confirmed a write or delete than `ClusterOptions.confirm` asks
+ * for. It is done in those that did, and will be repeated in the others only if
+ * this client is there long enough; doing it again is safe.
+ */
+export class UnconfirmedError extends Error {
+  override name = "UnconfirmedError";
+  constructor(
+    /** The zones that did not confirm it, and the addresses of servers that
+     * never said which zone they are in. */
+    readonly zones: readonly string[],
+  ) {
+    super(`not confirmed by ${zones.join(", ") || "enough zones"}`);
+  }
+}
+
 /** Whether two are one server, as far as its keys go. */
 export function isSame(a: ServerId, b: ServerId): boolean {
   return a.name === b.name && a.zone === b.zone;

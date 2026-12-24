@@ -71,10 +71,11 @@
 //! that server fails with that error (until discovery replaces it). Status, encoding and decoding
 //! errors are the call's alone; the connection stays.
 //!
-//! A server that cannot be reached is dropped from the ring until it is back
-//! ([`Failover`]). The servers are a list, or what a DNS name answers
-//! ([`Cluster::discover`]): SRV records ([`Dns`], `srv` with the `dns`
-//! feature) or addresses.
+//! A server that cannot be reached is not asked for anything until a ping finds
+//! it back ([`Failover`]). Another zone answers for its keys, and what it missed
+//! is deleted in every zone before it is used again; see [`Cluster`]. The servers
+//! are a list, or what a DNS name answers ([`Cluster::discover`]): SRV records
+//! ([`Dns`], `srv` with the `dns` feature) or addresses.
 //!
 //! [`Cluster::builder`] has the settings: those of the cluster are its
 //! methods, and those of each server's connection, such as [`Tls`] for one
@@ -108,10 +109,11 @@ mod cluster;
 pub mod cmd;
 mod dns;
 mod lz4;
+mod missed;
 mod ring;
 mod route;
 
-pub use cluster::{Builder, Cluster, Failover, Servers};
+pub use cluster::{Builder, Cluster, Confirm, Failover, Servers};
 pub use cmd::{Bucket, Get, Incr, Set, TakeTokens, Tokens};
 pub use dns::Dns;
 pub use oxicache_wire::{DecodeError, Status};
@@ -158,6 +160,14 @@ pub enum Error {
     /// [`route`](TakeTokens::route) keeps its buckets together.
     #[error("taking from {0} buckets at once in a zone of several servers needs a route")]
     NoRoute(usize),
+    /// Fewer zones than [`Builder::confirm`] asks for have confirmed a write or
+    /// delete. It was made in those that did, and can be asked for again.
+    #[error("not confirmed by {}", .0.join(", "))]
+    Unconfirmed(
+        /// The zones that did not confirm it, by name, and the address of any
+        /// server that never said which zone it is in.
+        Vec<String>,
+    ),
     #[error("reading {}: {source}", path.display())]
     Pem {
         path: std::path::PathBuf,
@@ -547,6 +557,11 @@ impl Failure {
         }
     }
 
+    /// Whether nothing listens at the address.
+    fn is_refused(&self) -> bool {
+        matches!(self, Self::Io(std::io::ErrorKind::ConnectionRefused, _))
+    }
+
     /// Whether no reconnect can fix it: once seen, the client is dead and
     /// every call fails with it.
     fn is_fatal(&self) -> bool {
@@ -908,9 +923,10 @@ struct Inner {
     /// connection fails are one failure, not one each.
     setbacks: Arc<AtomicU64>,
     /// `setbacks` as of the last connect attempt that failed, if another
-    /// may do better, and when that was (written first).
+    /// may do better; and when that was, and whether the connection was refused
+    /// (written first).
     failed: AtomicU64,
-    failed_at: Mutex<Instant>,
+    failed_at: Mutex<(Instant, bool)>,
     /// Who answered AUTH last; `None` before anyone did.
     who: RwLock<Option<Who>>,
     /// Told when that is someone new.
@@ -1019,7 +1035,8 @@ impl Inner {
                 *self
                     .failed_at
                     .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = Instant::now();
+                    .unwrap_or_else(PoisonError::into_inner) =
+                    (Instant::now(), failure.is_refused());
                 self.failed.store(setbacks, Ordering::Release);
             }
         }
@@ -1166,7 +1183,7 @@ impl Client {
                 connects: AtomicU64::new(0),
                 setbacks: Arc::new(AtomicU64::new(0)),
                 failed: AtomicU64::new(0),
-                failed_at: Mutex::new(Instant::now()),
+                failed_at: Mutex::new((Instant::now(), false)),
                 who: RwLock::new(who),
                 news,
                 fastest: AtomicU64::new(u64::MAX),
@@ -1228,8 +1245,8 @@ impl Client {
         self.inner.failed.load(Ordering::Acquire)
     }
 
-    /// When that was.
-    pub(crate) fn failed_at(&self) -> Instant {
+    /// When that was, and whether the connection was refused.
+    pub(crate) fn failed_at(&self) -> (Instant, bool) {
         *self
             .inner
             .failed_at
