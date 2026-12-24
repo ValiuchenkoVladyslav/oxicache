@@ -67,7 +67,8 @@
 //! what it may hold and cannot wait for that (the cache tells the slab its
 //! limit, [`set_limit`]), the whole pages inside free extents go back to
 //! the kernel at once ([`relieve`]); that splits huge pages, so it is only
-//! done past the limit and a margin.
+//! done past the limit and a margin. In small units [`maintain`] does it too,
+//! whenever the pool holds more than units are emptied for.
 //!
 //! Sizes above [`MAX_SLAB`] are not served; those go to [`large`](super::large).
 
@@ -451,7 +452,8 @@ static UNFIT: AtomicUsize = AtomicUsize::new(0);
 /// are given back ([`relieve`]). Set by the cache.
 static LIMIT: AtomicUsize = AtomicUsize::new(usize::MAX);
 static LIMIT_SLACK: AtomicUsize = AtomicUsize::new(0);
-/// Pages of a free extent worth a call to give back, at least.
+/// Pages of a free extent worth a call to give back, at least, where that may
+/// split a huge page or is done while a write waits.
 const SHED_PAGES: usize = 2;
 
 /// Tell the slab what its resident memory and the large entries' may come
@@ -683,11 +685,16 @@ impl Pages {
     ///
     /// With `any`, the extents nothing can be carved from are taken too
     /// (those of spans being evacuated and of units being emptied), in
-    /// address order: for memory that has stayed free because its unit
-    /// cannot be emptied.
+    /// address order, and in small units single pages as well: for memory
+    /// that has stayed free because its unit cannot be emptied, or is not
+    /// worth it.
     fn shed(&mut self, want: usize, any: bool) -> usize {
         let page = super::large::page();
-        let least = SHED_PAGES * page;
+        let least = if any && unit() != HUGE {
+            page
+        } else {
+            SHED_PAGES * page
+        };
         let mut gone = 0;
         let mut picked = Vec::new();
         let mut pick = |a: usize, len: usize, shed: &BTreeMap<usize, usize>| {
@@ -1907,13 +1914,20 @@ const MOVE_PER_TICK: usize = 16 << 20;
 /// once, they left no holes to move into, and the copies took new memory.
 const MOVING_SHARE: usize = 64;
 /// Free chunks in the classes' lists are left alone up to this share of
-/// what is resident (1/64 under pressure, 1/8 otherwise), and evacuation
-/// brings them down to half of it.
-const FREE_SHARE: usize = 64;
+/// what is resident (1/256 under pressure, 1/8 otherwise), and evacuation
+/// brings them down to half of it, or to where [`MIN_GAIN`] ends it.
+const FREE_SHARE: usize = 256;
 const FREE_SHARE_IDLE: usize = 8;
 /// A span is evacuated for its free chunks only if they come to at least
 /// this share of the bytes that have to move (1/16).
 const MIN_GAIN: usize = 16;
+/// The same for those [`maintain`] starts with (1/32). A mix of sizes
+/// written at random leaves a few free chunks in every span alike: with 1/16
+/// none was worth it while a fiftieth of the capacity lay free. Those that
+/// follow before the next turn need more: while the sizes drift there are
+/// always some, and moving entries for so little took a fifth of the time of
+/// writes at full speed.
+const MIN_GAIN_TURN: usize = 32;
 /// A span being evacuated.
 struct Evacuation {
     span: usize,
@@ -2100,7 +2114,7 @@ pub(crate) fn settle() -> bool {
     // A unit that was being emptied may be free now.
     PAGES.lock().cool();
     let before = ev.spans.len();
-    pick(&mut ev);
+    pick(&mut ev, MIN_GAIN);
     ev.spans.len() > before
 }
 
@@ -2197,22 +2211,30 @@ pub fn maintain(pressure: bool) {
     // entry somebody holds cannot be moved, and one is enough to keep a
     // unit), the free pages go back as they are: otherwise a cache that
     // has shrunk keeps every unit such an entry is in, resident and empty.
+    //
+    // Small units do not wait for that. Few of them are on a huge page, which
+    // emptying one splits as well, and it may bring nothing: values just over
+    // a fifth of a unit leave nearly another fifth free behind the last chunk
+    // of each, and as much again wherever they are moved to.
     let allowed = unit() + MAPPED.load(Relaxed) / 128;
     let settled = pool() <= allowed;
     if settled {
         ev.pool_over_since = 0;
-    } else if ev.pool_over_since == 0 {
-        ev.pool_over_since = tick;
-    } else if tick - ev.pool_over_since > STUCK_TICKS {
+    } else {
+        if ev.pool_over_since == 0 {
+            ev.pool_over_since = tick;
+        }
         #[cfg(all(target_os = "linux", not(miri)))]
-        pages.shed(pool() - allowed, true);
+        if unit() != HUGE || tick - ev.pool_over_since > STUCK_TICKS {
+            pages.shed(pool() - allowed, true);
+        }
     }
     pages.give_up_drains(tick);
     if std::mem::take(&mut pages.parted) {
         ev.parted = tick;
     }
     drop(pages);
-    pick(&mut ev);
+    pick(&mut ev, MIN_GAIN_TURN);
     // Not while units are on their way back to the kernel, or were until just
     // now, which would split the page again: with lengths that drift, every
     // page made was split within a second, for a tenth of the CPU's time.
@@ -2273,15 +2295,15 @@ pub(crate) fn trim() {
         return;
     };
     ev.left = MOVE_PER_TICK;
-    pick(&mut ev);
+    pick(&mut ev, MIN_GAIN);
 }
 
 /// Start evacuating, a few at a time ([`MOVING_SHARE`]), the spans with the
-/// most free chunks for what has to move, while the classes' lists hold more
-/// than 1/[`FREE_SHARE`] of what is resident under pressure and
-/// 1/[`FREE_SHARE_IDLE`] otherwise; and the emptiest units, while the pool
-/// holds more than a unit and 1/128 of what is resident.
-fn pick(ev: &mut Evacuations) {
+/// most free chunks for what has to move, from 1/`min_gain` of it on, while
+/// the classes' lists hold more than 1/[`FREE_SHARE`] of what is resident
+/// under pressure and 1/[`FREE_SHARE_IDLE`] otherwise; and the emptiest
+/// units, while the pool holds more than a unit and 1/128 of what is resident.
+fn pick(ev: &mut Evacuations, min_gain: usize) {
     let resident = MAPPED.load(Relaxed);
     // What still is: a chunk that a thread at rest has cached, or that
     // somebody holds, keeps its span here for a while, and is all of it that
@@ -2303,7 +2325,7 @@ fn pick(ev: &mut Evacuations) {
                 let (carved, free) = (m.carved.load(Relaxed), m.free.load(Relaxed));
                 (free as usize, carved.saturating_sub(free) as usize, s)
             })
-            .filter(|&(free, live, _)| free != 0 && free * MIN_GAIN >= live)
+            .filter(|&(free, live, _)| free != 0 && free * min_gain >= live)
             .collect();
         // Most gained per byte moved first.
         sparse.sort_unstable_by(|a, b| (b.0 * a.1).cmp(&(a.0 * b.1)));

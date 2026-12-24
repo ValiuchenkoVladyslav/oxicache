@@ -2314,6 +2314,60 @@ mod tests {
         );
     }
 
+    /// Write random ones of `keys` keys to a cache of 32 MiB, with values as
+    /// long as `len` says for a random number, until it has been written anew
+    /// a few times. Returns the least of the capacity its entries came to
+    /// once it was full, in thousandths, and the MiB of them that were moved.
+    fn fill(keys: u64, len: impl Fn(u64) -> usize) -> (usize, usize) {
+        let c = Cache::for_tests(32 << 20, 4);
+        let value = [7u8; slab::MAX_SLAB];
+        let (mut x, mut least) = (1u64, usize::MAX);
+        let writes = keys * 3;
+        for i in 1..=writes {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let _ = c.set(&((x >> 32) % keys).to_be_bytes(), &value[..len(x >> 40)]);
+            c.tidy();
+            if i % (keys / 64) == 0 {
+                c.rebalance();
+                c.relocate();
+                epoch::pin().flush();
+                slab::flush_thread_cache();
+                c.settle();
+                if i > writes / 2 {
+                    least = least.min(c.used_bytes());
+                }
+            }
+        }
+        (least * 1000 / (32 << 20), slab::usage().moved >> 20)
+    }
+
+    /// Four chunks of these fit a small cache's unit, and a fifth of it is
+    /// left behind them. That goes back to the kernel, for more units: moving
+    /// the entries to other units leaves as much behind there.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[test]
+    fn what_is_left_at_the_end_of_units_goes_to_other_entries() {
+        alone(
+            "what_is_left_at_the_end_of_units_goes_to_other_entries",
+            || {
+                let (used, moved) = fill(1_200, |_| 53_000);
+                assert!(used > 960, "{used} thousandths of the capacity");
+                assert!(moved < 32, "{moved} MiB moved");
+            },
+        );
+    }
+
+    /// The free chunks of a mix of sizes are spread over all spans alike, a
+    /// few in each, and are collected even so.
+    #[test]
+    #[cfg_attr(miri, ignore = "slow: hundreds of thousands of entries")]
+    fn free_chunks_of_many_sizes_are_collected() {
+        alone("free_chunks_of_many_sizes_are_collected", || {
+            let (used, _) = fill(100_000, |x| 1 + x as usize % 1_000);
+            assert!(used > 970, "{used} thousandths of the capacity");
+        });
+    }
+
     /// Values of ~45 KiB, whose chunks go back to the slab's pool when
     /// freed: the pool then holds far more than chunks take from it, and
     /// the emptiest of the slab's units are evacuated.

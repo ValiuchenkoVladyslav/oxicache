@@ -5672,3 +5672,66 @@ spans stopped all others, and free chunks of sizes no longer written piled up at
 counts for what is still in it. Values of drifting sizes, 200,000 operations a second, beside six threads that
 wrote once and then rest: the entries had 60 % of a 120 MiB capacity on average before and 74 to 86 % after,
 of 128 MiB 53 and 77 %; of 32 MiB 50 % both times, since there the rest is too much of all there is.
+
+## Free memory in the slab that no entry could use (2026-12-24)
+
+Where every resident byte of a full cache is was measured for some twenty mixes of value lengths, at 32,
+100 and 256 MiB: entries, rounding, free chunks in the classes' lists, the pool. Two kinds of it stayed
+free for good.
+
+**The end of a unit.** No chunk crosses a unit's end, and under 128 MiB a unit is 256 KiB. Four chunks of
+53,000-byte values fit one, and 19 % of it is left. The slab took that for units worth emptying and moved
+the entries on, where they left as much: 1 GiB of moves in a cache of 32 MiB, without an end, and the
+memory went back only after 16 s. Now small units give the free pages of the pool back in the
+turn they are found, single pages too, once the pool holds more than a unit and 1/128 of what is resident.
+
+**A few free chunks in every span.** With any mix of small sizes the lists held 1.5 to 2.2 % of the
+capacity. They were to be brought under 1/64, by emptying spans that gain 1/16 of what has to move. But
+these chunks are spread over all spans alike, and no span came to 1/16. Now the lists may hold 1/256, and
+the spans a turn of the background thread starts with need to gain 1/32.
+
+What the entries are charged, % of the capacity, writes of random keys in one thread, a turn of the
+background thread's work every sixteenth of the cache:
+
+| values | 32 MiB, before → after | 100 MiB | 256 MiB |
+|---|---|---|---|
+| 53,000 B | 80.4 → 97.5 | 98.6 → 98.7 | – |
+| 45,000 B | 84.9 → 97.8 | – | – |
+| 33,000 B | 90.0 → 98.2 | – | – |
+| 17,000 B | 97.3 → 98.8 | 97.4 → 99.0 | – |
+| 9,000 B | 96.8 → 98.8 | 97.3 → 99.0 | – |
+| 1 to 1,000 B | 97.3 → 98.9 | 97.9 → 99.1 | 98.4 → 99.1 |
+| around 400 B, as JSON | 97.8 → 99.0 | 98.2 → 99.2 | 98.1 → 99.3 |
+| 10 B to 4 KB | 97.9 → 98.7 | 97.6 → 99.2 | 98.1 → 99.6 |
+| 100 to 800 B, drifting | 98.3 → 98.9 | 98.3 → 99.3 | 98.7 → 99.4 |
+| 10 B to 60 KB | 97.3 → 98.5 | – | – |
+| 16 to 65 KB | 97.1 → 97.6 | – | – |
+| 2 to 16 KB | 98.1 → 97.9 | – | – |
+| 3 to 13 KB, drifting | 97.9 → 97.9 | – | – |
+
+In real time, with the background thread, entries held: +6.2 % of 53,000 B at 32 MiB (1,000 writes a
+second; the process's CPU 4 → 1 %), +2.9 % of 17,000 B (3,000 a second; 5 → 1 %), and at 60,000 a second in
+100 MiB +1.4 % of 1 to 1,000 B, +1.2 % as JSON. Resident memory stayed within 0.4 % of the capacity of what
+it was, but for the first two, where it was lower before: 96.6 → 102.4 and 100.8 → 103.4 % of 32 MiB, within the
+2 MiB a process is allowed besides.
+
+Time per operation, `bench/ab/pairs.py`: `bigevict` 0.0 % (−0.9..+0.9), `midevict` +0.1 % (−1.3..+1.7),
+`varied` −0.9 % (−2.2..+0.6), `evict4k` −0.3 % (−0.7..+0.2). `drift`, whose time has the background work in
+it, eight times as often as a server does it: +1.1 % (−1.0..+3.7) and +3.5 % (+0.2..+5.4).
+
+The hit-ratio gate: 19 rows higher, by up to 0.56 points, and 6 lower. `busy` at 8 MB is the one that shows,
+−0.196, and is luck: over 12 hash seeds it is 44.636 before and 44.649 after, with 0.4 points between one
+seed and another. `thrice` there is −0.033 (−0.030 over 12 seeds; +0.015 ± 0.017 over nine other sizes and
+paces). The others are within 0.016. At 128 MiB `burst`, `burst2`, `queue` and `thrice` depend on when the
+budget moves: in the middle of a run RECENT's target falls to nothing, at another moment for each change.
+Over six sizes and paces there the last three are +0.13 ± 0.06, +0.47 ± 0.04 and +0.21 ± 0.03.
+
+| tried | result |
+|---|---|
+| emptying a unit only if the pool has room for its entries elsewhere | needless once the pages go back at once, and lengths that drift slowly (3 to 13 KB) fell from 98 to 90 %: no hole fits the next length up until units are emptied |
+| 1/128 for the lists, 1/32 for every span | as full as 1/256, but `queue` at 128 MiB 0.19 and `thrice` 0.37 points lower at 4M requests (`queue` 0.12 higher at 16M) |
+| 1/32 for every span, not only a turn's first | 0.1 to 0.4 points fuller, `drift` 26 % slower |
+| a smaller share for the lists, 1/16 for the spans | the lists stay as long: no span is worth emptying |
+
+Not covered: a value just over a fifth of 2 MiB does not exist in the slab, so units of 2 MiB leave 3 % at
+the worst, and still wait 16 s. Index and queue slots stay charged at a flat 24 bytes (round 52).
