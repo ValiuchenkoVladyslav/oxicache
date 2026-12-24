@@ -1026,7 +1026,8 @@ async fn a_lease_of_a_neighbour_is_missed_by_the_key_s_own_server() {
 #[tokio::test]
 async fn a_copy_does_not_outlive_the_original() {
     let (_servers, addrs) = each(&["a", "b"]);
-    let via = slow(addrs[0], Duration::from_millis(400)).await;
+    let delay = Duration::from_millis(400);
+    let via = slow(addrs[0], delay).await;
     let c = client(&[via, addrs[1]], "b").await;
     let keys = ["one", "leased", "batch"];
     let original = direct(addrs[0]).await;
@@ -1050,9 +1051,10 @@ async fn a_copy_does_not_outlive_the_original() {
                 other => panic!("{key}: {other:?}"),
             }
         }
-        // The copy is looked at last, and what is left is in milliseconds.
-        let most = left[0] + Duration::from_millis(2);
-        assert!(left[1] <= most, "{key}: {left:?}");
+        // Counted from the answer on, it would have all of `delay` more. Some
+        // milliseconds more it may have: the servers' clock is up to a tick behind,
+        // and nobody knows how long the copy itself is on its way.
+        assert!(left[1] < left[0] + delay / 2, "{key}: {left:?}");
     }
 }
 

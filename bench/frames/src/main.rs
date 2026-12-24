@@ -20,6 +20,8 @@
 //! - `evict16`: half SETs, half GETs, of 2M keys in 64 MiB, one shard.
 //! - `batch16`: 4 pipelined BATCHes of 16 GETs a receive.
 //! - `len16`: as `get16`, values of 1 to 1000 bytes and keys of 9 to 72.
+//! - `short16`, `shortset16`: as `get16` and `set16`, values of 1 to 64
+//!   bytes.
 //! - `http1`: one HTTP GET a receive, of 32 connections a turn.
 //! - `httpid1`: as `http1`, with a trace id in the head, new in each request.
 //! - `httpset1`: one HTTP SET a receive, of 32 connections a turn.
@@ -80,9 +82,20 @@ const REQUESTS: u64 = 1 << 19;
 /// And of the other modes, which go through them once.
 const FEW: u64 = 1 << 15;
 
-/// Key `i`: 16 bytes, or for `varied` 9 to 72.
-fn key(i: u64, varied: bool) -> Vec<u8> {
-    let mut k = if varied {
+/// How long keys and values are.
+#[derive(Clone, Copy, PartialEq)]
+enum Lengths {
+    /// 16 bytes and 256.
+    Same,
+    /// 9 to 72 bytes and 1 to 1000, small ones the more common.
+    Varied,
+    /// 16 bytes and 1 to 64.
+    Short,
+}
+
+/// Key `i`.
+fn key(i: u64, lengths: Lengths) -> Vec<u8> {
+    let mut k = if lengths == Lengths::Varied {
         vec![b'p'; 1 + (i.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) as usize]
     } else {
         b"bench:ab".to_vec()
@@ -91,13 +104,14 @@ fn key(i: u64, varied: bool) -> Vec<u8> {
     k
 }
 
-/// The length of its value; for `varied`, small ones are the more common.
-fn len(i: u64, varied: bool) -> usize {
-    if !varied {
-        return 256;
-    }
+/// The length of its value.
+fn len(i: u64, lengths: Lengths) -> usize {
     let r = i.wrapping_mul(0xd134_2543_de82_ef95) >> 40;
-    1 + (r % 1000 * (r / 1000 % 1000) / 1000) as usize
+    match lengths {
+        Lengths::Same => 256,
+        Lengths::Varied => 1 + (r % 1000 * (r / 1000 % 1000) / 1000) as usize,
+        Lengths::Short => 1 + (r % 64) as usize,
+    }
 }
 
 fn frame(out: &mut Vec<u8>, op: Op, body: &[u8]) {
@@ -126,11 +140,11 @@ fn scenario(name: &str, requests: u64) -> Scenario {
     };
     // Connections a turn, frames a receive, SETs in 100.
     let (conns, frames, sets) = match name {
-        "get16" | "miss16" | "len16" => (16, 16, 0),
+        "get16" | "miss16" | "len16" | "short16" => (16, 16, 0),
         "get1" => (32, 1, 0),
         "lone" => (1, 1, 0),
         "mix16" => (16, 16, 10),
-        "set16" => (16, 16, 100),
+        "set16" | "shortset16" => (16, 16, 100),
         "set1" => (32, 1, 100),
         "evict16" => (16, 16, 50),
         "batch16" => (16, 4, 0),
@@ -140,7 +154,11 @@ fn scenario(name: &str, requests: u64) -> Scenario {
         _ => panic!("no scenario {name}"),
     };
     let over_http = name.starts_with("http");
-    let varied = name == "len16";
+    let lengths = match name {
+        "len16" => Lengths::Varied,
+        "short16" | "shortset16" => Lengths::Short,
+        _ => Lengths::Same,
+    };
     let (capacity, shards, keys) = match (name, hot) {
         ("evict16", _) => (64 << 20, 1, 2_000_000),
         (_, true) => (64 << 20, 4, 2_000),
@@ -151,7 +169,7 @@ fn scenario(name: &str, requests: u64) -> Scenario {
     let val = vec![b'x'; 1024];
     for i in 0..keys {
         cache
-            .set(&key(i, varied), &val[..len(i, varied)])
+            .set(&key(i, lengths), &val[..len(i, lengths)])
             .expect("it fits");
     }
 
@@ -168,12 +186,12 @@ fn scenario(name: &str, requests: u64) -> Scenario {
             if items > 1 {
                 let mut b = wire::BatchEncoder::new();
                 for _ in 0..items {
-                    b.get(&key(rng.next() % keys, varied));
+                    b.get(&key(rng.next() % keys, lengths));
                 }
                 frame(&mut bytes, Op::Batch, &b.finish());
             } else if (r >> 32) % 100 < sets {
                 set.clear();
-                wire::put_set(&mut set, &key(i, varied), &val[..len(i, varied)]);
+                wire::put_set(&mut set, &key(i, lengths), &val[..len(i, lengths)]);
                 if over_http {
                     http(&mut bytes, "/set", "", &set);
                 } else {
@@ -182,9 +200,9 @@ fn scenario(name: &str, requests: u64) -> Scenario {
             } else if over_http {
                 let id = format!("traceparent: 00-{:032x}-{r:016x}-01\r\n", !r);
                 let more = if name == "httpid1" { &id } else { "" };
-                http(&mut bytes, "/get", more, &key(i, varied));
+                http(&mut bytes, "/get", more, &key(i, lengths));
             } else {
-                frame(&mut bytes, Op::Get, &key(i, varied));
+                frame(&mut bytes, Op::Get, &key(i, lengths));
             }
         }
         ends.push(bytes.len());

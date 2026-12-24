@@ -123,10 +123,12 @@ impl Sweep {
             for w in starts(s) {
                 w.store(0, Relaxed);
             }
-            CARVED.fetch_sub(m.carved.swap(0, Relaxed) as usize, Relaxed);
+            COUNTS
+                .carved
+                .fetch_sub(m.carved.swap(0, Relaxed) as usize, Relaxed);
             m.free.store(0, Relaxed);
             if m.evac.swap(false, Relaxed) {
-                EVACUATING.fetch_sub(1, Relaxed);
+                SLAB.evacuating.fetch_sub(1, Relaxed);
             }
         }
         let extents: Vec<(usize, usize)> = pages
@@ -145,7 +147,7 @@ impl Sweep {
         pages.draining.retain(|&(h, _)| h != at);
         unit_head(at).drain.store(false, Relaxed);
         pages.cold.insert(at);
-        MAPPED.fetch_sub(super::unit(), Relaxed);
+        COUNTS.mapped.fetch_sub(super::unit(), Relaxed);
     }
 }
 

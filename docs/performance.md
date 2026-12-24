@@ -5728,3 +5728,136 @@ Before and after, medians of 5 runs, four threads and 64 connections or fewer.
   14 % longer, and 200 KB values 6 to 8 %.
 - More room for entries whatever clients hold (1/8 of the capacity rather than 1/64): `rude` peaked at 145 MiB.
 - Moving entries rather than evicting them for as long as anything is free: copies took up to 11 MiB themselves.
+
+## Round 59: what the CPU guesses wrong, and whose line it writes (2026-12-24)
+
+A search for what is left on the hottest paths of GETs and SETs at the level of the CPU: bounds checks,
+vector compares, copies past the cache, lines that several CPUs write. What a cache has many of was not
+to grow for it; only globals were given lines of their own. Base `2b4ca2f`, 4-vCPU VM (2.1 GHz, Linux
+6.18, AVX-512), no PMU. Times are from `bench/ab/pairs.py`, medians of paired slices with their 95 %
+interval, 6 restarts; one that crosses 0 shows no difference.
+
+Few instructions were left to save. What a run of 16 requests still waited for were branches that the CPU
+cannot learn: which shard a key is in, which of a bucket's slots has it, where in a line an entry begins,
+whether a request is a GET or a SET. `callgrind --branch-sim=yes` finds them by source line without a PMU.
+Each is now a mask, a maximum, or a loop whose length goes by something that stays the same. Of what
+callgrind's simple predictor gets wrong for each request a quarter is gone: 1.8 → 1.3 in `hot-get16`,
+7.0 → 5.3 in `hot-set16`, 7.5 → 5.5 in `evict16`.
+
+### Result
+
+In process, ns per operation. `hot-` is a set small enough for the CPU cache, the others are not; a number
+at the end is the requests in a frame run (`bench/frames`):
+
+| scenario | before | after | | 95 % |
+|---|---|---|---|---|
+| `hot-get16` | 52.2 | 41.5 | −20.5 % | −20.8 to −20.2 |
+| `hot-set16` | 202.0 | 155.7 | −22.9 % | −23.4 to −22.5 |
+| `hot-mix16` | 75.3 | 64.0 | −15.1 % | −15.5 to −14.7 |
+| `hot-shortset16`, values of 16 bytes | 166.5 | 120.2 | −27.6 % | −28.0 to −27.0 |
+| `hot-short16` | 47.6 | 45.2 | −5.2 % | −5.8 to −4.9 |
+| `hot-get1` | 109.2 | 102.0 | −6.6 % | −8.0 to −5.0 |
+| `hot-set1` | 237.3 | 203.9 | −14.0 % | −14.9 to −13.5 |
+| `get16` | 78.2 | 74.2 | −5.9 % | −6.6 to −4.0 |
+| `set16` | 243.6 | 204.3 | −16.0 % | −16.3 to −15.5 |
+| `shortset16` | 191.7 | 154.9 | −19.2 % | −19.4 to −19.0 |
+| `mix16` | 103.5 | 96.5 | −6.2 % | −7.1 to −5.5 |
+| `evict16` | 225.8 | 203.0 | −10.0 % | −11.1 to −9.3 |
+| `set1` | 259.9 | 232.6 | −10.5 % | −11.1 to −9.7 |
+| `get1` | 137.6 | 134.9 | −1.8 % | −2.4 to +0.1 |
+| `batch16` | 94.4 | 90.9 | −2.5 % | −3.8 to −1.7 |
+| `len16` | 103.0 | 100.8 | −2.1 % | −2.9 to −1.4 |
+| `miss16` | 36.8 | 35.6 | −6.6 % | −10.8 to +0.3 |
+| `http16` | 406.7 | 402.4 | −1.2 % | −1.8 to −0.7 |
+
+The engine alone (`bench/engine`), and with three threads:
+
+| scenario | before | after | | 95 % |
+|---|---|---|---|---|
+| `biggets` | 134.7 | 120.2 | −9.1 % | −10.2 to −5.6 |
+| `evictbatch` | 315.9 | 299.6 | −5.7 % | −6.2 to −5.4 |
+| `evict16k` | 1335 | 1237 | −4.7 % | −6.2 to −3.6 |
+| `notl` | 244.8 | 238.3 | −3.7 % | −5.5 to −2.0 |
+| `bigsets` | 319.9 | 299.6 | −3.1 % | −3.8 to −2.2 |
+| `evictmany` | 195.5 | 191.4 | −2.3 % | −2.8 to −1.5 |
+| `varied` | 119.5 | 118.5 | −1.3 % | −1.7 to −0.6 |
+| `gets` | 100.7 | 100.3 | +0.2 % | −5.4 to +4.3 |
+| `evict2k` | 502.4 | 510.0 | −0.3 % | −1.0 to +0.5 |
+| `mtruns` | 880 | 824 | −9.1 % | −13.4 to −5.3 |
+| `mthot` | 1088 | 1019 | −5.2 % | −8.5 to −1.3 |
+| `mtevict` | 1217 | 1116 | −6.1 % | −15.1 to +4.1 |
+| `mtgets` | 94.9 | 89.2 | −2.2 % | −8.8 to +1.7 |
+
+**The whole server.** Over loopback most of a request is the kernel's, and little of this shows. Saturated,
+one worker, 6 restarts, `bench/ab/serve.py`:
+
+| workload | CPU per request, ns | | requests/s |
+|---|---|---|---|
+| 50 % SETs, evicting, 64 x 16 | 832 → 815 | −2.8 % (−4.9 to −0.4) | +2.4 % (+0.6 to +4.3) |
+| SETs, 64 x 16 | 817 → 811 | −1.0 % (−3.3 to +0.6) | +1.0 % (−0.5 to +3.2) |
+| GETs, 64 x 16 | 643 → 636 | −0.6 % (−2.1 to +0.9) | +0.9 % (−0.7 to +2.0) |
+| 10 % SETs, 64 x 16 | 690 → 691 | −1.3 % (−4.0 to +1.0) | +1.7 % (−1.0 to +4.4) |
+| batches of 16, 16 x 4 | 5505 → 5421 | −1.6 % (−4.3 to +0.4) | +1.9 % (−0.6 to +5.5) |
+| GETs, 256 x 1 | 8732 → 8390 | −6.5 % (−15.0 to +2.6) | +7.1 % (−5.3 to +19.5) |
+| GETs, 1 x 1 | 24563 → 24811 | −0.5 % (−1.6 to +1.2) | −0.1 % (−1.3 to +0.6) |
+
+Only the first is shown to be faster. No p99 is shown to be higher, and peak RSS is the same. The time that
+the server spends in its own code, apart from the kernel's, went for SETs from 373 to 345 ns (−8.8 %, −13.5 to
+−0.9, 40 pairs), of 881 in all; for GETs from 135 to 128 of 746 (−2.3 %, −12.8 to +5.6).
+
+The policy is the same to the hit: the gate of `bench/hitratio` passes unchanged, and so do the checksums of
+all answers in `framesbench <scenario> check`.
+
+### Branches
+
+| change | result |
+|---|---|
+| A run's keys are grouped by shard with one vector compare of their shards' numbers and a bit mask of who is left (`run.rs`), not a scan with a branch on each | `hot-set16` −10.3 %, `hot-shortset16` −14.0 %, `set16` −6.7 % |
+| An entry's lines are prefetched in steps from where it starts, not from where its first line does: how many steps goes by its size alone | `hot-get16` −13.4 %, `hot-set16` −2.4 % |
+| A SET in a run does not prefetch the chunk it replaces, whose lines the run has asked for already | `hot-set16` −5.0 %, `set16` −4.8 % |
+| `check_fits` lets what is far from every limit pass without its exact cost | `hot-shortset16` −2.4 %, `hot-set16` −1.4 % |
+| Whether a request among others is a GET or a SET picks where its key is, by a conditional move, and the reads of a run are the bits of a mask | `evict16` −3.1 %, `hot-mix16` −1.3 % |
+| The oldest ghost of a bucket is the maximum of one packed number, age above place: of two, the compiler makes a branch. The writer's search compares both buckets at once, as the readers' does since round 58 | `evict16` −1.3 %, `evictbatch` −1.0 % |
+
+### Lines
+
+| change | result |
+|---|---|
+| The slab's globals lie by who writes them: what is settled at the start, the counts and the lists of free memory have 128 bytes or more each (`Apart`). A magazine that is refilled or spilled takes its chunks span by span, and updates a span's count once | `hot-set16` −2.9 %, `evict16` −2.1 % |
+| A shard's fields are in the order writes need them: an overwrite takes the two after the mutex and one of its queue's, what only evicting needs comes behind. 1,024 bytes as before, held by assertions | `mtevict` −4.1 to −4.7 %, `mtruns` −4.2 %; with one thread `evictbatch` +1.2 %, `hot-batch16` +1.9 % |
+| To get there: a lease table is one pointer until there is a lease (56 → 8 bytes); a queue's block keeps its own bound on deadlines, not a second `VecDeque` | |
+| `has_ttl`, which every write reads before it takes the mutex, lies on the line that readers share | in the rows above |
+
+### Bounds checks and instructions
+
+A bounds check never fails, so it is predicted and costs little. What went:
+
+| change | result |
+|---|---|
+| A shard's number is the high half of the hash's product with their count, below it whatever the hash, not a shift with one shard as a case of its own; the loop that prefetches an entry's lines is not unrolled for eight at a time, when it takes two or three | `hot-get1` −4.9 %, `hot-get16` −3.1 %, `get16` −2.4 %, `hot-set16` −2.3 % |
+| The parts of an answer are copied after one look at the room; a run's kind and its hits are counted with fewer steps | `hot-get16` −3.5 %, `hot-short16` −3.7 %, `hot-mix16` −1.5 %; `hot-set16` +0.4 % |
+| A queue's block is found without a check | not measured alone |
+
+### Tried and dropped
+
+| tried | result |
+|---|---|
+| Nightly, the same code | level everywhere; what would have been of use (`select_unpredictable`, `as_chunks`) is stable |
+| Copies past the cache with AVX-512 from 1 KiB | `evict16k` +2.4 %, the rest level. The 256-bit ones, from 1 KiB as before, stay |
+| Short copies with a masked AVX-512 load and store | SETs +4 %, `hot-get16` +13 % |
+| Short copies inline, with loads that overlap | nothing |
+| Compare the ops of a frame run as one 16-byte word | `hot-set16` +1.7 %: a wide load right after narrow stores waits for them |
+| Prefetch four or two lines a step, clamped to the entry | `hot-len16` −1 to −4 %, but `hot-get16` +3.7 and +1 %, `get16` +2.9 % |
+| No prefetch of the tails of the entries a run replaces | `hot-set16` −2.8 %, `set16` +12.7 % |
+| A shard of 768 bytes | two instructions more for each GET to find it |
+| Unlock the shard's mutex with a plain store | −0.8 % at best, `evictbatch` +0.7 % |
+| Each size class's lock on a line of its own | `mtsizes` +0.8 %, `mtruns` +0.6 %, neither shown |
+
+### What is not covered
+
+- The slots of the epoch share a line with the counts of large memory, which only entries over 64 KiB write.
+  No scenario shows it.
+- aarch64: nothing was run or measured there, and `run.rs` compares one shard at a time. No real network card.
+- Miri finds no undefined behaviour in 18 of the engine's tests that go through what changed, among them the
+  vector compare of `run.rs`, the packed maximum of ghosts and the closing of a queue's holes. Four more ran
+  into a limit of 2.5 minutes or longer without a finding. The rest were not tried this time.

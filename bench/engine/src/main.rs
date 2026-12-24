@@ -58,6 +58,8 @@
 //!
 //! - `mtevict`: SETs, most of which evict.
 //! - `mtruns`: the same, 16 at a time through `Cache::set_many`.
+//! - `mtsizes`: as `mtruns`, the values of each thread 16 bytes longer than
+//!   those of the one before it: a size class each, side by side.
 //! - `mthot`: overwrites of 20k keys in one shard: all wait for one mutex.
 //! - `mtgets`: single GETs, but the last thread SETs.
 //!
@@ -477,7 +479,10 @@ fn threads(name: &'static str) -> (Cache, u64, Slice) {
     let go: Vec<_> = (0..n)
         .map(|i| {
             let (tx, rx) = channel::<u64>();
-            let (done, val) = (done_tx.clone(), val.clone());
+            let (done, mut val) = (done_tx.clone(), val.clone());
+            if name == "mtsizes" {
+                val.resize(val.len() + 16 * i as usize, 7);
+            }
             let mut rng = Rng(rng.next() | 1);
             std::thread::spawn(move || {
                 for ops in rx {
@@ -498,7 +503,7 @@ fn threads(name: &'static str) -> (Cache, u64, Slice) {
 /// A scenario warmed up: its cache, the operations it measures by default,
 /// and what runs some of them.
 fn scenario(name: &str) -> (Cache, u64, Slice) {
-    for mt in ["mtevict", "mtruns", "mthot", "mtgets"] {
+    for mt in ["mtevict", "mtruns", "mtsizes", "mthot", "mtgets"] {
         if name == mt {
             return threads(mt);
         }

@@ -85,7 +85,7 @@ use std::sync::atomic::{
 
 use parking_lot::{Mutex, MutexGuard};
 
-use super::mem;
+use super::mem::{self, Apart};
 
 /// Largest chunk the slab serves.
 pub const MAX_SLAB: usize = 64 << 10;
@@ -133,14 +133,53 @@ const _: () = assert!((REGION / SPAN * WORDS * 8).is_multiple_of(64 << 10));
 /// Words of a span's bitmap of chunk starts.
 const WORDS: usize = SPAN / STEP / 64;
 
-/// What the arena takes from the kernel and gives back to it at a time: a
-/// huge page, or a span in a process that asked for small units.
-static UNIT: AtomicUsize = AtomicUsize::new(HUGE);
+/// What every allocation and every free reads and next to nothing changes:
+/// on lines of its own, or a counter beside it, changed by every flush,
+/// would take it out of the other CPUs' caches each time.
+struct Settled {
+    /// What the arena takes from the kernel and gives back to it at a time:
+    /// a huge page, or a span in a process that asked for small units.
+    unit: AtomicUsize,
+    /// The reserved address space's start, its [`Span`]s and their bitmaps
+    /// of chunk starts. Set once, under [`PAGES`], before any chunk is
+    /// handed out.
+    base: AtomicUsize,
+    spans: AtomicUsize,
+    starts: AtomicUsize,
+    /// Spans evacuating now; the fast paths look for evacuating spans only
+    /// while this is not zero.
+    evacuating: AtomicUsize,
+    /// Times evacuations were begun: a thread that finds it changed gives
+    /// its cached chunks back ([`yield_thread_cache`]).
+    begun: AtomicUsize,
+    /// What a thread may keep of the chunks above [`MAGAZINE_MAX`]
+    /// ([`Kept`]), in bytes ([`keep_for`]). 128 KiB is what a writer retires
+    /// of large values between two flushes (`FLUSH_BYTES` in the crate
+    /// root), and so about what one flush frees at a time.
+    keep: AtomicUsize,
+    /// What the slab's resident memory and the large entries' may come to
+    /// together, and by how much they may pass it before free extents' pages
+    /// are given back ([`relieve`]). Set by the cache.
+    limit: AtomicUsize,
+    slack: AtomicUsize,
+}
+
+static SLAB: Apart<Settled> = Apart(Settled {
+    unit: AtomicUsize::new(HUGE),
+    base: AtomicUsize::new(0),
+    spans: AtomicUsize::new(0),
+    starts: AtomicUsize::new(0),
+    evacuating: AtomicUsize::new(0),
+    begun: AtomicUsize::new(0),
+    keep: AtomicUsize::new(KEEP_MAX),
+    limit: AtomicUsize::new(usize::MAX),
+    slack: AtomicUsize::new(0),
+});
 
 /// The unit of memory the arena makes resident and gives back.
 #[inline]
 pub(crate) fn unit() -> usize {
-    UNIT.load(Relaxed)
+    SLAB.unit.load(Relaxed)
 }
 
 /// Have the arena take and give back memory a span at a time, on small
@@ -152,7 +191,7 @@ pub(crate) fn unit() -> usize {
 pub(crate) fn use_small_units() {
     let pages = PAGES.lock();
     if pages.next == 0 {
-        UNIT.store(SPAN, Relaxed);
+        SLAB.unit.store(SPAN, Relaxed);
     }
 }
 
@@ -170,11 +209,12 @@ pub fn class_of(size: usize) -> Option<usize> {
     debug_assert!(size > 0);
     // A chunk holds the class and the count the slab reads (`CLASS_AT`,
     // `RC_AT`) whatever its use, so none is shorter than `MIN_CHUNK`.
-    (size <= MAX_SLAB).then(|| size.max(MIN_CHUNK).div_ceil(STEP) - 1)
+    // As `div_ceil(STEP) - 1` would, for a size over 0.
+    (size <= MAX_SLAB).then(|| (size.max(MIN_CHUNK) - 1) / STEP)
 }
 
 /// The shortest chunk: room for the class at [`CLASS_AT`].
-const MIN_CHUNK: usize = 32;
+pub(super) const MIN_CHUNK: usize = 32;
 const _: () = assert!(CLASS_AT + 2 <= MIN_CHUNK);
 
 /// Chunk size of `class`.
@@ -222,25 +262,19 @@ struct Span {
     rests: AtomicU32,
 }
 
-/// The reserved address space's start, its [`Span`]s and their bitmaps of
-/// chunk starts. Set once, under [`PAGES`], before any chunk is handed out.
-static BASE: AtomicUsize = AtomicUsize::new(0);
-static SPANS: AtomicUsize = AtomicUsize::new(0);
-static STARTS: AtomicUsize = AtomicUsize::new(0);
-
 #[inline]
 fn span_of(p: usize) -> usize {
-    (p - BASE.load(Relaxed)) >> SPAN_SHIFT
+    (p - SLAB.base.load(Relaxed)) >> SPAN_SHIFT
 }
 
 #[inline]
 fn span_base(s: usize) -> usize {
-    BASE.load(Relaxed) + (s << SPAN_SHIFT)
+    SLAB.base.load(Relaxed) + (s << SPAN_SHIFT)
 }
 
 #[inline]
 fn span(s: usize) -> &'static Span {
-    let m = SPANS.load(Relaxed) as *const Span;
+    let m = SLAB.spans.load(Relaxed) as *const Span;
     debug_assert!(!m.is_null());
     // SAFETY: `s` lies in the reservation, whose metadata array (zeroed
     // memory, a valid `Span` each) lives for the rest of the process.
@@ -249,7 +283,7 @@ fn span(s: usize) -> &'static Span {
 
 #[inline]
 fn starts(s: usize) -> &'static [AtomicU64; WORDS] {
-    let m = STARTS.load(Relaxed) as *const [AtomicU64; WORDS];
+    let m = SLAB.starts.load(Relaxed) as *const [AtomicU64; WORDS];
     // SAFETY: as for `span`.
     unsafe { &*m.add(s) }
 }
@@ -257,7 +291,7 @@ fn starts(s: usize) -> &'static [AtomicU64; WORDS] {
 /// The start of the unit holding `p`.
 #[inline]
 fn unit_start(p: usize) -> usize {
-    let base = BASE.load(Relaxed);
+    let base = SLAB.base.load(Relaxed);
     base + ((p - base) & !(unit() - 1))
 }
 
@@ -389,7 +423,7 @@ const _: () = assert!(HUGE / STEP < 1 << (64 - LEN_SHIFT));
 impl Lengths {
     #[inline]
     fn key(len: usize, a: usize) -> u64 {
-        let at = (a - BASE.load(Relaxed)) / STEP;
+        let at = (a - SLAB.base.load(Relaxed)) / STEP;
         debug_assert!(at < 1 << LEN_SHIFT && len / STEP < 1 << (64 - LEN_SHIFT));
         ((len / STEP) as u64) << LEN_SHIFT | at as u64
     }
@@ -398,7 +432,7 @@ impl Lengths {
     fn unkey(k: u64) -> (usize, usize) {
         let len = (k >> LEN_SHIFT) as usize * STEP;
         let at = (k & ((1 << LEN_SHIFT) - 1)) as usize * STEP;
-        (len, BASE.load(Relaxed) + at)
+        (len, SLAB.base.load(Relaxed) + at)
     }
 
     #[inline]
@@ -436,47 +470,57 @@ impl Lengths {
     }
 }
 
-/// Bytes of resident units, of free extents in them, of carved chunks
-/// and of the chunks in class lists that are not parked.
-static MAPPED: AtomicUsize = AtomicUsize::new(0);
-static POOL: AtomicUsize = AtomicUsize::new(0);
-static CARVED: AtomicUsize = AtomicUsize::new(0);
-static FREE: AtomicUsize = AtomicUsize::new(0);
-/// Of those, the bytes in classes without a magazine, which go back to the
-/// pool when it cannot serve a chunk ([`Pages::consolidate`]).
-static FREE_LARGE: AtomicUsize = AtomicUsize::new(0);
-/// Bytes of the pool that are not resident: pages of free extents given
-/// back to the kernel under pressure ([`Pages::shed`]).
-static SHED: AtomicUsize = AtomicUsize::new(0);
-/// The most the pool held when it could not serve a chunk and another unit
-/// was made resident, since it was last asked ([`unfit`]); 0 if none was.
-static UNFIT: AtomicUsize = AtomicUsize::new(0);
-/// What the slab's resident memory and the large entries' may come to
-/// together, and by how much they may pass it before free extents' pages
-/// are given back ([`relieve`]). Set by the cache.
-static LIMIT: AtomicUsize = AtomicUsize::new(usize::MAX);
-static LIMIT_SLACK: AtomicUsize = AtomicUsize::new(0);
+/// What changes with [`PAGES`] held, as chunks are carved and merged.
+struct Counts {
+    /// Bytes of resident units, of free extents in them and of carved
+    /// chunks.
+    mapped: AtomicUsize,
+    pool: AtomicUsize,
+    carved: AtomicUsize,
+    /// Bytes of the pool that are not resident: pages of free extents given
+    /// back to the kernel under pressure ([`Pages::shed`]).
+    shed: AtomicUsize,
+    /// The most the pool held when it could not serve a chunk and another
+    /// unit was made resident, since it was last asked ([`unfit`]); 0 if
+    /// none was.
+    unfit: AtomicUsize,
+}
+
+static COUNTS: Apart<Counts> = Apart(Counts {
+    mapped: AtomicUsize::new(0),
+    pool: AtomicUsize::new(0),
+    carved: AtomicUsize::new(0),
+    shed: AtomicUsize::new(0),
+    unfit: AtomicUsize::new(0),
+});
+
+/// Bytes of the chunks in the lists of the classes with a magazine that are
+/// not parked. Threads whose classes, and so whose locks, differ all change
+/// this one, so it is changed once for all the chunks a lock is taken for.
+static FREE: Apart<AtomicUsize> = Apart(AtomicUsize::new(0));
+/// And of those of the classes without, which go back to the pool when it
+/// cannot serve a chunk ([`Pages::consolidate`]).
+static FREE_LARGE: Apart<AtomicUsize> = Apart(AtomicUsize::new(0));
 /// Pages of a free extent worth a call to give back, at least.
 const SHED_PAGES: usize = 2;
 
 /// What the slab's resident memory and the large entries' may come to
 /// together before those who take more have to make room for it, and whether
-/// they passed it ([`pressed`]). Unlike [`LIMIT`], which the slab keeps to
-/// with what it has free, this takes the cache's help: it is set only where
-/// somebody does what that asks for ([`Cache::make_room`](crate::Cache::make_room)).
+/// they passed it ([`pressed`]). Unlike [the limit](Settled), which the slab
+/// keeps to with what it has free, this takes the cache's help: it is set only
+/// where somebody does what that asks for
+/// ([`Cache::make_room`](crate::Cache::make_room)).
 static CEILING: AtomicUsize = AtomicUsize::new(usize::MAX);
 
-/// On a line of its own: every write reads it, and it seldom changes.
-#[repr(align(128))]
-struct Pressed(AtomicBool);
-static PRESSED: Pressed = Pressed(AtomicBool::new(false));
+/// Every write reads it, and it seldom changes.
+static PRESSED: Apart<AtomicBool> = Apart(AtomicBool::new(false));
 
 /// The slab's resident memory and the large entries', with what either keeps
 /// free.
 #[inline]
 pub(crate) fn held() -> usize {
-    (MAPPED.load(Relaxed) + super::large::in_use() + super::large::warm())
-        .saturating_sub(SHED.load(Relaxed))
+    (COUNTS.mapped.load(Relaxed) + super::large::in_use() + super::large::warm())
+        .saturating_sub(COUNTS.shed.load(Relaxed))
 }
 
 /// What [`held`] may come to; `usize::MAX` if nobody has set it.
@@ -488,7 +532,7 @@ pub(crate) fn ceiling() -> usize {
 pub(crate) fn set_ceiling(bytes: usize) {
     CEILING.store(bytes, Relaxed);
     if bytes == usize::MAX {
-        PRESSED.0.store(false, Relaxed);
+        PRESSED.store(false, Relaxed);
     }
     grew();
 }
@@ -507,26 +551,26 @@ pub(crate) fn grew_outside(bytes: usize) {
 #[inline]
 pub(crate) fn grew() {
     if held() > CEILING.load(Relaxed) {
-        PRESSED.0.store(true, Relaxed);
+        PRESSED.store(true, Relaxed);
     }
 }
 
 /// Whether the ceiling was passed and room has not been made since.
 #[inline(always)]
 pub(crate) fn pressed() -> bool {
-    PRESSED.0.load(Relaxed)
+    PRESSED.load(Relaxed)
 }
 
 /// Room has been made.
 pub(crate) fn eased() {
-    PRESSED.0.store(false, Relaxed);
+    PRESSED.store(false, Relaxed);
 }
 
 /// Tell the slab what its resident memory and the large entries' may come
 /// to together, and by how much they may pass it.
 pub(crate) fn set_limit(limit: usize, slack: usize) {
-    LIMIT.store(limit, Relaxed);
-    LIMIT_SLACK.store(slack, Relaxed);
+    SLAB.limit.store(limit, Relaxed);
+    SLAB.slack.store(slack, Relaxed);
 }
 
 /// If the slab's resident memory and the large entries' are over their
@@ -543,8 +587,8 @@ pub(crate) fn relieve() {
 /// their limit, if by more than its slack.
 #[inline]
 fn over_limit() -> Option<usize> {
-    let (limit, held) = (LIMIT.load(Relaxed), held());
-    (held > limit.saturating_add(LIMIT_SLACK.load(Relaxed))).then(|| held - limit)
+    let (limit, held) = (SLAB.limit.load(Relaxed), held());
+    (held > limit.saturating_add(SLAB.slack.load(Relaxed))).then(|| held - limit)
 }
 
 #[cold]
@@ -558,12 +602,6 @@ fn relieve_now(over: usize) {
     pages.ask_to_trim();
 }
 
-/// Spans evacuating now; the fast paths look for evacuating spans only
-/// while this is not zero.
-static EVACUATING: AtomicUsize = AtomicUsize::new(0);
-/// Times evacuations were begun: a thread that finds it changed gives its
-/// cached chunks back ([`yield_thread_cache`]).
-static BEGUN: AtomicUsize = AtomicUsize::new(0);
 /// Bytes of entries that may still be moved, while room is being made
 /// ([`clear`]); no limit otherwise.
 static MOVES: AtomicUsize = AtomicUsize::new(usize::MAX);
@@ -632,7 +670,7 @@ impl Pages {
     /// those to a chunk or the bitmap of chunk starts seldom hit the cache.
     fn insert(&mut self, a: usize, len: usize) {
         self.place(a, len);
-        POOL.fetch_add(len, Relaxed);
+        COUNTS.pool.fetch_add(len, Relaxed);
     }
 
     /// [`insert`](Self::insert) but for the pool's count.
@@ -684,7 +722,7 @@ impl Pages {
         if !self.shed.is_empty()
             && let Some(n) = self.shed.remove(&a)
         {
-            SHED.fetch_sub(n, Relaxed);
+            COUNTS.shed.fetch_sub(n, Relaxed);
             grew();
         }
     }
@@ -722,14 +760,14 @@ impl Pages {
                 self.by_len.insert(len - cut, a + cut);
             }
         }
-        POOL.fetch_sub(cut, Relaxed);
+        COUNTS.pool.fetch_sub(cut, Relaxed);
     }
 
     /// Take the extent of `len` bytes at `a` out of the pool.
     #[inline]
     fn remove(&mut self, a: usize, len: usize) {
         self.unlink(a, len);
-        POOL.fetch_sub(len, Relaxed);
+        COUNTS.pool.fetch_sub(len, Relaxed);
     }
 
     /// The smallest extent chunks may be carved from that has `size`
@@ -789,7 +827,7 @@ impl Pages {
             decommit(from, n);
             self.shed.insert(a, n);
         }
-        SHED.fetch_add(gone, Relaxed);
+        COUNTS.shed.fetch_add(gone, Relaxed);
         gone
     }
 
@@ -837,7 +875,7 @@ impl Pages {
                 left -= 1;
             }
             self.cut_front(a, len, at - a);
-            CARVED.fetch_add(at - a, Relaxed);
+            COUNTS.carved.fetch_add(at - a, Relaxed);
             if left < before {
                 return;
             }
@@ -863,7 +901,7 @@ impl Pages {
             let class = chunk / STEP - 1;
             mark(a, class);
             self.cut_front(a, len, chunk);
-            CARVED.fetch_add(chunk, Relaxed);
+            COUNTS.carved.fetch_add(chunk, Relaxed);
             return (a, class);
         }
     }
@@ -927,8 +965,8 @@ impl Pages {
         word.store(w & !bit, Relaxed);
         let carved = &span(span_of(p)).carved;
         carved.store(carved.load(Relaxed) - size as u32, Relaxed);
-        CARVED.fetch_sub(size, Relaxed);
-        POOL.fetch_add(size, Relaxed);
+        COUNTS.carved.fetch_sub(size, Relaxed);
+        COUNTS.pool.fetch_add(size, Relaxed);
     }
 
     /// The chunks that start in span `s`, which are all free and in no list,
@@ -940,7 +978,7 @@ impl Pages {
         let bytes: usize = runs.iter().map(|&(_, len)| len).sum();
         debug_assert_eq!(span(s).carved.load(Relaxed) as usize, bytes);
         span(s).carved.store(0, Relaxed);
-        CARVED.fetch_sub(bytes, Relaxed);
+        COUNTS.carved.fetch_sub(bytes, Relaxed);
         for &(a, len) in runs {
             self.insert(a, len);
         }
@@ -953,9 +991,9 @@ impl Pages {
             self.map_region();
         }
         let at = self.cold.pop_first().expect("a fresh region has units");
-        UNFIT.fetch_max(pool(), Relaxed);
+        COUNTS.unfit.fetch_max(pool(), Relaxed);
         self.ask_to_trim();
-        MAPPED.fetch_add(unit(), Relaxed);
+        COUNTS.mapped.fetch_add(unit(), Relaxed);
         self.insert(at, unit());
         // One more unit resident: if that is over the limit, the pages of
         // other free extents go back.
@@ -975,7 +1013,7 @@ impl Pages {
     /// ([`trim`]) rather than at its next [`maintain`]. A quarter of a second
     /// is long: at full speed a small cache is written anew in less.
     fn ask_to_trim(&self) {
-        if FREE.load(Relaxed) > idle_allowed(MAPPED.load(Relaxed))
+        if FREE.load(Relaxed) > idle_allowed(COUNTS.mapped.load(Relaxed))
             && !TRIM_DUE.swap(true, Relaxed)
             && let Some(keeper) = &self.keeper
         {
@@ -999,7 +1037,7 @@ impl Pages {
             decommit(at, unit());
             unit_head(at).drain.store(false, Relaxed);
             self.cold.insert(at);
-            MAPPED.fetch_sub(unit(), Relaxed);
+            COUNTS.mapped.fetch_sub(unit(), Relaxed);
         }
         self.draining
             .retain(|&(h, _)| unit_head(h).drain.load(Relaxed));
@@ -1009,7 +1047,7 @@ impl Pages {
     /// pages is, or is about to go, back with the kernel.
     #[cfg(all(target_os = "linux", not(miri)))]
     fn joinable(&mut self, n: usize) -> Vec<usize> {
-        let (base, blocks) = (BASE.load(Relaxed), self.next / HUGE);
+        let (base, blocks) = (SLAB.base.load(Relaxed), self.next / HUGE);
         let mut picked = Vec::new();
         for _ in 0..blocks {
             if picked.len() == n {
@@ -1064,7 +1102,7 @@ impl Pages {
     /// is not to fill a hole among them to make a huge page of them. Whether
     /// they were.
     fn unjoin(&mut self, p: usize) -> bool {
-        let base = BASE.load(Relaxed);
+        let base = SLAB.base.load(Relaxed);
         let at = base + ((p - base) & !(HUGE - 1));
         let was = self.joined.remove(&at);
         if was {
@@ -1081,23 +1119,23 @@ impl Pages {
             let spans = len >> SPAN_SHIFT;
             let meta = map_anon(spans * std::mem::size_of::<Span>());
             let bits = map_reserved(spans * std::mem::size_of::<[AtomicU64; WORDS]>());
-            BASE.store(base, Relaxed);
-            SPANS.store(meta.as_ptr() as usize, Relaxed);
-            STARTS.store(bits.as_ptr() as usize, Relaxed);
+            SLAB.base.store(base, Relaxed);
+            SLAB.spans.store(meta.as_ptr() as usize, Relaxed);
+            SLAB.starts.store(bits.as_ptr() as usize, Relaxed);
             self.len = len;
         }
         assert!(
             self.next + REGION <= self.len,
             "the slab's address space is used up"
         );
-        let at = BASE.load(Relaxed) + self.next;
+        let at = SLAB.base.load(Relaxed) + self.next;
         self.next += REGION;
         commit(at, REGION);
         // The bitmaps of its spans: usable no sooner, as for the largest
         // reservation they are 4 GiB, more than some systems let a process
         // have writable, used or not.
         let bits = std::mem::size_of::<[AtomicU64; WORDS]>();
-        let first = STARTS.load(Relaxed) + span_of(at) * bits;
+        let first = SLAB.starts.load(Relaxed) + span_of(at) * bits;
         make_usable(first, (REGION >> SPAN_SHIFT) * bits);
         self.cold.extend((at..at + REGION).step_by(unit()));
     }
@@ -1291,22 +1329,108 @@ impl Class {
     /// Take a free chunk off the list.
     #[inline]
     fn pop(&mut self, size: usize) -> Option<usize> {
-        let p = self.free.pop()?;
-        span(span_of(p)).free.fetch_sub(size as u32, Relaxed);
-        listed(size).fetch_sub(size, Relaxed);
-        Some(p)
+        let mut chunk = None;
+        self.pop_many(1, size, |p| chunk = Some(p));
+        chunk
+    }
+
+    /// Take up to `n` free chunks off the list, the last to come first, and
+    /// call `out` with each. Returns how many there were.
+    ///
+    /// The counts change once for all of them, or for each run of chunks of
+    /// one span: a locked instruction per chunk and count was most of what a
+    /// refill cost. They may lag as long as the class is locked: whoever
+    /// goes by a span's count takes that lock after it has stopped the span
+    /// from being used ([`evacuate`]).
+    #[inline]
+    fn pop_many(&mut self, n: usize, size: usize, mut out: impl FnMut(usize)) -> usize {
+        let left = self.free.len().saturating_sub(n);
+        let taken = self.free.len() - left;
+        if taken == 0 {
+            return 0;
+        }
+        let mut run = Run::new(size);
+        for &p in self.free[left..].iter().rev() {
+            run.add(p, |s, bytes| {
+                s.free.fetch_sub(bytes, Relaxed);
+            });
+            out(p);
+        }
+        run.end(|s, bytes| {
+            s.free.fetch_sub(bytes, Relaxed);
+        });
+        self.free.truncate(left);
+        listed(size).fetch_sub(taken * size, Relaxed);
+        taken
+    }
+
+    /// Take back `chunks` of this class, counted as in
+    /// [`pop_many`](Self::pop_many).
+    #[inline]
+    fn push_many(&mut self, chunks: impl Iterator<Item = usize>, size: usize) {
+        let had = self.free.len();
+        let mut run = Run::new(size);
+        for p in chunks {
+            run.add(p, |s, bytes| {
+                s.free.fetch_add(bytes, Relaxed);
+            });
+            if in_evacuating(p) {
+                self.parked.push(p);
+            } else {
+                self.free.push(p);
+            }
+        }
+        run.end(|s, bytes| {
+            s.free.fetch_add(bytes, Relaxed);
+        });
+        let listed = self.free.len() - had;
+        if listed > 0 {
+            count_listed(listed, size);
+        }
     }
 
     /// Take back a chunk of this class.
     #[inline]
     fn push(&mut self, p: usize, size: usize) {
-        let s = span(span_of(p));
-        s.free.fetch_add(size as u32, Relaxed);
-        if s.evac.load(Relaxed) {
-            self.parked.push(p);
-        } else {
-            self.free.push(p);
-            count_listed(size);
+        self.push_many(std::iter::once(p), size);
+    }
+}
+
+/// Chunks of `size` bytes that follow each other in one span, for its count
+/// of free bytes to change once.
+struct Run {
+    size: u32,
+    span: usize,
+    bytes: u32,
+}
+
+impl Run {
+    #[inline(always)]
+    fn new(size: usize) -> Self {
+        Self {
+            size: size as u32,
+            span: 0,
+            bytes: 0,
+        }
+    }
+
+    /// Chunk `p` comes next: `count` what came before it if that is of
+    /// another span.
+    #[inline(always)]
+    fn add(&mut self, p: usize, count: impl FnOnce(&Span, u32)) {
+        let s = span_of(p);
+        if s != self.span {
+            self.end(count);
+            self.span = s;
+            self.bytes = 0;
+        }
+        self.bytes += self.size;
+    }
+
+    #[inline(always)]
+    fn end(&self, count: impl FnOnce(&Span, u32)) {
+        if self.bytes != 0 {
+            count(span(self.span), self.bytes);
         }
     }
 }
@@ -1316,11 +1440,11 @@ impl Class {
 /// the pool's lock held, by [`Pages::consolidate`], which then looks.
 static LISTED: [AtomicU64; CLASSES / 64] = [const { AtomicU64::new(0) }; CLASSES / 64];
 
-/// Count a chunk of `size` bytes that has just gone on its class's list
-/// (not parked).
+/// Count `n` chunks of `size` bytes that have just gone on their class's
+/// list (not parked).
 #[inline]
-fn count_listed(size: usize) {
-    listed(size).fetch_add(size, Relaxed);
+fn count_listed(n: usize, size: usize) {
+    listed(size).fetch_add(n * size, Relaxed);
     if size > MAGAZINE_MAX {
         let class = size / STEP - 1;
         let (word, bit) = (&LISTED[class / 64], 1 << (class % 64));
@@ -1377,20 +1501,12 @@ fn carve(class: usize) -> (usize, usize) {
 /// Take up to `n` chunks of `class`, at least one, off its list, or carve
 /// them if the list is empty, and call `out` with each.
 fn refill(class: usize, n: usize, mut out: impl FnMut(usize)) {
-    let size = class_size(class);
-    {
-        let mut c = CENTRAL[class].lock();
-        if !c.free.is_empty() {
-            for _ in 0..n {
-                match c.pop(size) {
-                    Some(p) => out(p),
-                    None => break,
-                }
-            }
-            return;
-        }
+    let taken = CENTRAL[class]
+        .lock()
+        .pop_many(n, class_size(class), &mut out);
+    if taken == 0 {
+        PAGES.lock().carve(class, n, out);
     }
-    PAGES.lock().carve(class, n, out);
 }
 
 /// `len` bytes of zeroed memory straight from the kernel, page-aligned and
@@ -1477,7 +1593,7 @@ fn anon_layout(len: usize) -> std::alloc::Layout {
 struct Magazines {
     small: [Magazine; MAGAZINES],
     large: Kept,
-    /// [`BEGUN`] when [`yield_thread_cache`] last emptied it.
+    /// [`Settled::begun`] when [`yield_thread_cache`] last emptied it.
     begun: usize,
 }
 
@@ -1575,12 +1691,9 @@ impl Magazine {
         // SAFETY: the first `len` words are initialised and the magazine's.
         let chunks = unsafe { std::slice::from_raw_parts_mut(self.chunks, self.len as usize) };
         let size = class_size(class);
-        {
-            let mut c = CENTRAL[class].lock();
-            for &p in &chunks[..out] {
-                c.push(p, size);
-            }
-        }
+        CENTRAL[class]
+            .lock()
+            .push_many(chunks[..out].iter().copied(), size);
         chunks.copy_within(out.., 0);
         self.len -= out as u32;
     }
@@ -1597,7 +1710,7 @@ impl Drop for Magazine {
 }
 
 /// Free chunks above [`MAGAZINE_MAX`] that a thread keeps for its own next
-/// allocations, at most [`KEEP_CHUNKS`] of them and [`KEEP_BYTES`] in all:
+/// allocations, at most [`KEEP_CHUNKS`] of them and [`Settled::keep`] in all:
 /// a magazine bounded in bytes rather than one per class, since these
 /// classes are many and their chunks long. A writer frees about as many
 /// chunks as it allocates (what it replaced or evicted, when its epoch
@@ -1627,7 +1740,7 @@ impl Kept {
     /// A chunk for `class` and its class: a kept one of its own class or
     /// the shortest up to [`slack`] longer, as a carved chunk may be; else
     /// off the class's list, with up to half of what may be kept of the
-    /// chunks behind it; else carved. `limit` is [`KEEP_BYTES`].
+    /// chunks behind it; else carved. `limit` is [`Settled::keep`].
     #[inline]
     fn take(&mut self, class: usize, limit: usize) -> (usize, usize) {
         let size = class_size(class);
@@ -1664,13 +1777,16 @@ impl Kept {
         let more = (room / size).min((KEEP_CHUNKS - self.chunks.len()) / 2);
         let again = std::mem::replace(&mut self.last, class as u16) == class as u16;
         if is_listed(class) {
-            let mut c = CENTRAL[class].lock();
-            if let Some(p) = c.pop(size) {
-                for _ in 0..more {
-                    let Some(q) = c.pop(size) else { break };
-                    self.chunks.push((q, class as u16));
+            let mut first = None;
+            CENTRAL[class].lock().pop_many(1 + more, size, |p| {
+                if first.is_none() {
+                    first = Some(p);
+                } else {
+                    self.chunks.push((p, class as u16));
                     self.bytes += size;
                 }
+            });
+            if let Some(p) = first {
                 return (p, class);
             }
         }
@@ -1715,20 +1831,16 @@ impl Kept {
             let class = run[0].1 as usize;
             let size = class_size(class);
             self.bytes -= size * run.len();
-            let mut c = CENTRAL[class].lock();
-            for &(p, _) in run {
-                c.push(p, size);
-            }
+            CENTRAL[class]
+                .lock()
+                .push_many(run.iter().map(|&(p, _)| p), size);
         }
         self.chunks.drain(..n);
     }
 }
 
-/// What a thread may keep of the chunks above [`MAGAZINE_MAX`] ([`Kept`]),
-/// in bytes ([`keep_for`]) and in chunks. 128 KiB is what a writer retires
-/// of large values between two flushes (`FLUSH_BYTES` in the crate root),
-/// and so about what one flush frees at a time.
-static KEEP_BYTES: AtomicUsize = AtomicUsize::new(KEEP_MAX);
+/// The most a thread keeps of the chunks above [`MAGAZINE_MAX`] ([`Kept`]),
+/// in bytes ([`Settled::keep`]) and in chunks.
 const KEEP_MAX: usize = 128 << 10;
 const KEEP_CHUNKS: usize = 32;
 
@@ -1737,7 +1849,7 @@ const KEEP_CHUNKS: usize = 32;
 /// memory no entry holds, which the cache takes off its entries' budget,
 /// so a small cache keeps less.
 pub(crate) fn keep_for(capacity: usize) {
-    KEEP_BYTES.store((capacity / 1024).min(KEEP_MAX), Relaxed);
+    SLAB.keep.store((capacity / 1024).min(KEEP_MAX), Relaxed);
 }
 
 impl Magazines {
@@ -1798,7 +1910,7 @@ pub fn alloc(size: usize) -> Option<(NonNull<u8>, u16)> {
         None
     };
     let (p, class) = match kept {
-        Some(p) if EVACUATING.load(Relaxed) == 0 => (p, class),
+        Some(p) if SLAB.evacuating.load(Relaxed) == 0 => (p, class),
         kept => alloc_slow(kept, class),
     };
     debug_assert_eq!(p % STEP, 0);
@@ -1818,13 +1930,13 @@ fn alloc_slow(mut kept: Option<usize>, class: usize) -> (usize, usize) {
             Some(p) => (p, class),
             None => with_mag(|m| match m.small.get_mut(class) {
                 Some(m) => (m.pop().unwrap_or_else(|| m.refill(class)), class),
-                None => m.large.take(class, KEEP_BYTES.load(Relaxed)),
+                None => m.large.take(class, SLAB.keep.load(Relaxed)),
             })
             .unwrap_or_else(|_| take(class)),
         };
         // A chunk cached, or popped, as its span began evacuating goes back
         // rather than start an entry that would have to move.
-        if EVACUATING.load(Relaxed) != 0 && in_evacuating(p) {
+        if SLAB.evacuating.load(Relaxed) != 0 && in_evacuating(p) {
             CENTRAL[class].lock().push(p, class_size(class));
             continue;
         }
@@ -1845,7 +1957,7 @@ pub fn flush_thread_cache() {
 /// is, and would keep their spans from emptying.
 #[inline]
 pub(crate) fn yield_thread_cache() {
-    let begun = BEGUN.load(Relaxed);
+    let begun = SLAB.begun.load(Relaxed);
     let _ = with_mag(|m| {
         if m.begun != begun {
             m.begun = begun;
@@ -1886,7 +1998,7 @@ pub fn free(p: NonNull<u8>, class: u16) {
     let p = p.as_ptr() as usize;
     debug_assert!(!in_use(p));
     if class < MAGAZINES
-        && EVACUATING.load(Relaxed) == 0
+        && SLAB.evacuating.load(Relaxed) == 0
         && with_mag(|m| m.small[class].push(p)).unwrap_or(false)
     {
         return;
@@ -1898,7 +2010,7 @@ pub fn free(p: NonNull<u8>, class: u16) {
 /// for `p`, or the class has none.
 #[inline(never)]
 fn free_slow(p: usize, class: usize) {
-    let kept = !(EVACUATING.load(Relaxed) != 0 && in_evacuating(p))
+    let kept = !(SLAB.evacuating.load(Relaxed) != 0 && in_evacuating(p))
         && with_mag(|m| match m.small.get_mut(class) {
             Some(m) => {
                 m.open(class);
@@ -1907,7 +2019,7 @@ fn free_slow(p: usize, class: usize) {
                 }
                 m.push(p);
             }
-            None => m.large.keep(p, class, KEEP_BYTES.load(Relaxed)),
+            None => m.large.keep(p, class, SLAB.keep.load(Relaxed)),
         })
         .is_ok();
     if !kept {
@@ -1938,22 +2050,25 @@ pub struct Usage {
 /// ([`Usage::pool`]).
 #[inline]
 fn pool() -> usize {
-    (POOL.load(Relaxed) + FREE_LARGE.load(Relaxed)).saturating_sub(SHED.load(Relaxed))
+    (COUNTS.pool.load(Relaxed) + FREE_LARGE.load(Relaxed)).saturating_sub(COUNTS.shed.load(Relaxed))
 }
 
 /// How much of the pool was of no use to the chunk that made the arena grow,
 /// at the most, since the last call: what the pool holds beyond that will
 /// serve chunks before more memory is taken. `None` if it did not grow.
 pub(crate) fn unfit() -> Option<usize> {
-    Some(UNFIT.swap(0, Relaxed)).filter(|&n| n != 0)
+    Some(COUNTS.unfit.swap(0, Relaxed)).filter(|&n| n != 0)
 }
 
 pub fn usage() -> Usage {
     Usage {
-        mapped: MAPPED.load(Relaxed).saturating_sub(SHED.load(Relaxed)),
+        mapped: COUNTS
+            .mapped
+            .load(Relaxed)
+            .saturating_sub(COUNTS.shed.load(Relaxed)),
         pool: pool(),
         free: FREE.load(Relaxed),
-        evacuating: EVACUATING.load(Relaxed),
+        evacuating: SLAB.evacuating.load(Relaxed),
         moved: MOVED.load(Relaxed),
     }
 }
@@ -2042,7 +2157,7 @@ fn stop_carving(spans: &[usize]) {
     for &s in spans {
         span(s).evac.store(true, Relaxed);
     }
-    EVACUATING.fetch_add(spans.len(), Relaxed);
+    SLAB.evacuating.fetch_add(spans.len(), Relaxed);
     let mut pages = PAGES.lock();
     for &s in spans {
         pages.relist_span(s);
@@ -2061,7 +2176,7 @@ fn evacuate(spans: &[usize]) {
         return;
     }
     stop_carving(spans);
-    BEGUN.fetch_add(1, Relaxed);
+    SLAB.begun.fetch_add(1, Relaxed);
     for class in classes_in(spans) {
         let size = class_size(class);
         // From the top down: what fills the place of one that leaves, and what
@@ -2130,7 +2245,7 @@ fn release(spans: &[usize]) {
         let mut pages = PAGES.lock();
         span(s).free.store(0, Relaxed);
         span(s).evac.store(false, Relaxed);
-        EVACUATING.fetch_sub(1, Relaxed);
+        SLAB.evacuating.fetch_sub(1, Relaxed);
         pages.uncarve_span(s, &runs);
         pages.relist_span(s);
     }
@@ -2145,7 +2260,7 @@ const GIVE_UP_CHUNK: usize = 64;
 /// first to be evacuated again, all of it but those few chunks parked for good.
 fn give_up(s: usize) {
     span(s).evac.store(false, Relaxed);
-    EVACUATING.fetch_sub(1, Relaxed);
+    SLAB.evacuating.fetch_sub(1, Relaxed);
     for class in classes_in(&[s]) {
         let mut ours = Vec::new();
         unpark(class, |p| {
@@ -2172,7 +2287,7 @@ fn give_up(s: usize) {
 /// by now, without waiting for the next [`maintain`], and start on the next.
 /// Returns whether there is a next.
 pub(crate) fn settle() -> bool {
-    if EVACUATING.load(Relaxed) == 0 {
+    if SLAB.evacuating.load(Relaxed) == 0 {
         return false;
     }
     let Some(mut ev) = EVACUATIONS.try_lock() else {
@@ -2200,7 +2315,7 @@ pub(crate) fn settle() -> bool {
 /// for the cache to move those entries out. No span is given back to the
 /// pool while `f` runs.
 pub(crate) fn with_evacuating<R>(f: impl FnOnce(&[usize]) -> R) -> R {
-    if EVACUATING.load(Relaxed) == 0 {
+    if SLAB.evacuating.load(Relaxed) == 0 {
         return f(&[]);
     }
     let mut ev = EVACUATIONS.lock();
@@ -2242,7 +2357,7 @@ fn trim_lists() {
 #[cfg(test)]
 pub(crate) fn carved_with_the_pool() -> usize {
     let _pages = PAGES.lock();
-    CARVED.load(Relaxed)
+    COUNTS.carved.load(Relaxed)
 }
 
 /// Every quarter of a second or so. Give back to the pool the spans whose
@@ -2296,7 +2411,7 @@ pub fn maintain(pressure: bool) {
     // entry somebody holds cannot be moved, and one is enough to keep a
     // unit), the free pages go back as they are: otherwise a cache that
     // has shrunk keeps every unit such an entry is in, resident and empty.
-    let allowed = unit() + MAPPED.load(Relaxed) / 128;
+    let allowed = unit() + COUNTS.mapped.load(Relaxed) / 128;
     let settled = pool() <= allowed;
     if settled {
         ev.pool_over_since = 0;
@@ -2358,7 +2473,7 @@ static PRESSURE: AtomicBool = AtomicBool::new(false);
 /// How much may lie free in the classes' lists, with `resident` bytes in the
 /// arena: less once the cache is full, or the arena as large as it may be.
 fn idle_allowed(resident: usize) -> usize {
-    let full = PRESSURE.load(Relaxed) || resident >= LIMIT.load(Relaxed) / 8 * 7;
+    let full = PRESSURE.load(Relaxed) || resident >= SLAB.limit.load(Relaxed) / 8 * 7;
     resident / if full { FREE_SHARE } else { FREE_SHARE_IDLE }
 }
 
@@ -2472,7 +2587,7 @@ pub(crate) fn finish() {
 /// 1/[`FREE_SHARE_IDLE`] otherwise; and the emptiest units, while the pool
 /// holds more than a unit and 1/128 of what is resident.
 fn pick(ev: &mut Evacuations) {
-    let resident = MAPPED.load(Relaxed);
+    let resident = COUNTS.mapped.load(Relaxed);
     // What still is: a chunk that a thread at rest has cached, or that
     // somebody holds, keeps its span here for a while, and is all of it that
     // counts, or the other spans would wait as long.
@@ -2540,7 +2655,7 @@ impl Pages {
     /// Pick the units [`clear`] has emptied, and carve nothing more in them.
     /// Returns what that gains, and their spans.
     fn empty(&mut self, tick: u64, want: usize, evict: bool, most: usize) -> (usize, Vec<usize>) {
-        let base = BASE.load(Relaxed);
+        let base = SLAB.base.load(Relaxed);
         // (gain, live, unit)
         let mut units: Vec<(usize, usize, usize)> = (base..base + self.next)
             .step_by(unit())
@@ -2584,13 +2699,13 @@ impl Pages {
     /// new unit to the next, a thousand times in a row, each time emptying the
     /// last.
     fn drain(&mut self, tick: u64, budget: usize) -> Vec<usize> {
-        let resident = MAPPED.load(Relaxed);
+        let resident = COUNTS.mapped.load(Relaxed);
         let allowed = unit() + resident / 128;
         if pool() <= allowed {
             return Vec::new();
         }
         // Chunk bytes of every resident unit that is not draining.
-        let base = BASE.load(Relaxed);
+        let base = SLAB.base.load(Relaxed);
         let mut units = Vec::new();
         for h in (base..base + self.next).step_by(unit()) {
             if self.cold.contains(&h)
@@ -2920,7 +3035,7 @@ mod tests {
         assert_eq!(pages.len_at(huge), Some(unit()), "all merged again");
         assert!(pages.by_len.contains(unit(), huge));
         pages.by_addr.clear();
-        POOL.fetch_sub(unit(), Relaxed);
+        COUNTS.pool.fetch_sub(unit(), Relaxed);
         PAGES.lock().cold.insert(huge);
     }
 

@@ -9,6 +9,7 @@
 
 use std::collections::VecDeque;
 use std::fs::{File, TryLockError};
+use std::hint::select_unpredictable;
 use std::io::ErrorKind;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::num::NonZeroUsize;
@@ -1076,8 +1077,8 @@ impl<'a> Window<'a> {
         let mut bodies: [&[u8]; LOOKAHEAD] = [&[]; LOOKAHEAD];
         let mut n = 0;
         let mut rest = input;
-        // The ops that are not a GET, and those not in a run with the first.
-        let (mut others, mut apart) = (0, false);
+        // What the ops have that a GET has not.
+        let mut others = 0;
         for (o, b) in ops.iter_mut().zip(&mut bodies) {
             let Ok(Some((op, body))) = split_frame(rest, max_frame) else {
                 break;
@@ -1086,11 +1087,10 @@ impl<'a> Window<'a> {
             (*o, *b) = (op, body);
             n += 1;
             others |= op ^ Op::Get as u8;
-            apart |= !same_run(input[0], op);
         }
         let kind = if others == 0 {
             Kind::Gets
-        } else if !apart && has(RUN_OPS, input[0]) {
+        } else if has(RUN_OPS, ops[0]) && ops[..n].iter().all(|&op| same_run(ops[0], op)) {
             Kind::Run
         } else {
             Kind::Mixed
@@ -1120,7 +1120,7 @@ impl<'a> Window<'a> {
         // need no look at which of the frames rewrite.
         let mut seen = 0u32;
         for (&op, body) in self.ops.iter().zip(self.bodies).take(self.n) {
-            if let Some(k) = frame_key(op, body) {
+            if let Some(k) = mixed_key(op, body) {
                 keys[n] = k;
                 ops[n] = op;
                 seen |= 1u32.wrapping_shl(u32::from(op));
@@ -1317,6 +1317,22 @@ fn frame_key(op: u8, body: &[u8]) -> Option<&[u8]> {
     } else {
         None
     }
+}
+
+/// [`frame_key`] of a frame among others. GETs and SETs, most of those, come
+/// in no order the CPU could learn: which of the two it is picks where the
+/// key is, not a branch.
+#[inline(always)]
+fn mixed_key(op: u8, body: &[u8]) -> Option<&[u8]> {
+    let set = op == Op::Set as u8;
+    if (set | (op == Op::Get as u8))
+        && let Some(&klen) = body.first_chunk()
+    {
+        let klen = u32::from_le_bytes(klen) as usize;
+        let (at, len) = select_unpredictable(set, (size_of::<u32>(), klen), (0, body.len()));
+        return body.get(at..)?.get(..len);
+    }
+    frame_key(op, body)
 }
 
 /// Serve a run of pipelined SETs (and SETEXs and SETXFs), of DELs or of

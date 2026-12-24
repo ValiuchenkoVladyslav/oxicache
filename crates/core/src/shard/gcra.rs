@@ -204,7 +204,7 @@ pub(crate) fn take(
                 }
                 _ => {
                     let cx = shard.cx(true, || ms, guard);
-                    shard.put(q, Entry::bucket(b.key, above, *hash, deadline), &cx);
+                    shard.put::<false>(q, Entry::bucket(b.key, above, *hash, deadline), &cx);
                 }
             }
         } else if let Some(e) = e {

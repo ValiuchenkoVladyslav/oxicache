@@ -377,15 +377,20 @@ impl FrameWriter {
     /// room there is.
     #[inline]
     pub fn put_slices<const N: usize>(&mut self, parts: [&[u8]; N]) {
-        let n = parts.iter().map(|p| p.len()).sum::<usize>();
+        // Saturating: no sum may pass for less than the parts come to, which
+        // the copy below goes by. No room can be made for that much.
+        let n = parts.iter().fold(0usize, |n, p| n.saturating_add(p.len()));
         if n > self.chunk.capacity() - self.chunk.len() {
             self.make_room(n);
         }
-        let mut room = self.chunk.spare_capacity_mut();
+        let mut to = self.chunk.spare_capacity_mut().as_mut_ptr().cast::<u8>();
         for p in parts {
-            let (to, rest) = room.split_at_mut(p.len());
-            to.write_copy_of_slice(p);
-            room = rest;
+            // SAFETY: the parts come to `n` bytes, which there is room for:
+            // looked at above, or made. Nobody else has that memory.
+            unsafe {
+                std::ptr::copy_nonoverlapping(p.as_ptr(), to, p.len());
+                to = to.add(p.len());
+            }
         }
         // SAFETY: `n` more bytes were just written.
         unsafe { self.chunk.set_len(self.chunk.len() + n) };

@@ -8,6 +8,22 @@
 //! loads that overlap in the middle do, whatever the length in the class:
 //! the way ARM's optimized routines and wyhash read their short inputs.
 
+/// A global on cache lines of its own: what one thread writes to a line
+/// takes all of it out of the other CPUs' caches, whatever else is there.
+/// 128 bytes, since Intel's prefetcher fetches lines in pairs. For the few
+/// globals there are, not for what a cache has many of.
+#[repr(align(128))]
+pub(super) struct Apart<T>(pub T);
+
+impl<T> std::ops::Deref for Apart<T> {
+    type Target = T;
+
+    #[inline(always)]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
 /// Hint the CPU to fetch the line at `p` and to own it, as for a store.
 #[inline(always)]
 pub(super) fn prefetch_write(p: *const u8) {
@@ -32,6 +48,31 @@ pub(super) fn prefetch_write(p: *const u8) {
     }
     #[cfg(any(miri, not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
     let _ = p;
+}
+
+/// Hint the CPU to fetch the lines of `p` that bytes `at`, `at + 64` and so
+/// on up to `end` are in.
+///
+/// Most often two or three. As a range of steps the compiler counts them up
+/// front, to do eight at a time, which costs more than they do; it leaves a
+/// loop around assembly as it is.
+#[inline(always)]
+pub(super) fn prefetch_run(p: *const u8, mut at: usize, end: usize) {
+    while at < end {
+        #[cfg(all(target_arch = "x86_64", not(miri)))]
+        // SAFETY: as in `prefetch_write`.
+        unsafe {
+            std::arch::asm!(
+                "prefetcht0 [{} + {}]",
+                in(reg) p,
+                in(reg) at,
+                options(nostack, preserves_flags, readonly),
+            );
+        }
+        #[cfg(not(all(target_arch = "x86_64", not(miri))))]
+        super::table::prefetch_addr(p.wrapping_add(at));
+        at += 64;
+    }
 }
 
 /// Where four 16-byte runs begin that cover `len` bytes, 17 to 64: one at
