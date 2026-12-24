@@ -3470,7 +3470,9 @@ mod tests {
                 c.set_ex(&i.to_le_bytes(), b"v", 50).unwrap();
             }
             let end = std::time::Instant::now() + Duration::from_secs(20);
-            while !c.is_empty() && std::time::Instant::now() < end {
+            // Not until the cache is empty: the last hold of a mutex is counted
+            // when it ends, which is after its last entry has left.
+            while c.stats().expired < 100_000 && std::time::Instant::now() < end {
                 std::thread::sleep(Duration::from_millis(20));
             }
             assert!(c.is_empty(), "{} left", c.len());
