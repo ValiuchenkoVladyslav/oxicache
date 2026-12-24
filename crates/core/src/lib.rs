@@ -1674,7 +1674,7 @@ impl Cache {
             // those go that are in the units picked, or most of what is evicted
             // would only make room in units that stay.
             let in_turn = large::in_use() > slab::usage().mapped;
-            if in_turn == (tries % 2 == 0) {
+            if in_turn == tries.is_multiple_of(2) {
                 self.shrink(evict);
             } else {
                 slab::clear(evict, true, most);
