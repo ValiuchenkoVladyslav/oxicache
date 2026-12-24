@@ -102,10 +102,15 @@ jobs:
             --set zoneNodeLabel=topology.kubernetes.io/zone >/dev/null
           helm template cache charts/oxicache --set token.value=ci --set snapshot.enabled=true |
             grep -F 'value: /data/snapshot'
+          # A volume left behind would bring an old cache back later.
+          helm template cache charts/oxicache --set token.value=ci --set snapshot.enabled=true |
+            grep -F 'whenDeleted: Delete'
           # Several zones are upgraded one by one; a single one by Kubernetes.
           test "$(helm template cache charts/oxicache --set token.value=ci --set 'zones={a,b}' |
             grep -c 'type: OnDelete')" = 2
           helm template cache charts/oxicache --set token.value=ci | grep 'type: RollingUpdate'
+          # The next server is not restarted before clients use the last one again.
+          helm template cache charts/oxicache --set token.value=ci --set replicas=2 | grep 'minReadySeconds: 40'
           helm template cache charts/oxicache --set token.value=ci --is-upgrade --set 'zones={a,eu/b}' \
             --set updateStrategy=RollingUpdate | grep 'type: RollingUpdate'
           # Numbers, which a values file makes floats of.

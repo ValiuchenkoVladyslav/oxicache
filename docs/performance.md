@@ -5207,8 +5207,7 @@ Time, 4 CPUs, seconds, 300-byte values:
 | JSON, tmpfs, 1 GiB | the same | 0.41 → 0.39 | 0.95 → 0.91 |
 
 On tmpfs nothing is compressed: two threads took 1.1 s instead of 0.4 for it, and it frees no
-memory that counts. Files of the version before are loaded; servers from before this round refuse
-new ones.
+memory that counts.
 
 ### A Unix socket
 

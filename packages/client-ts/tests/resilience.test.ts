@@ -971,6 +971,31 @@ describe("with servers that fail at will", () => {
     c.close();
   });
 
+  test("one that is used before it was told is told again", async () => {
+    const a = new Fake("a1", "a");
+    const c = await fakes({ a }, { zone: "a" });
+    await c.set("k", "old");
+    a.fail = new ClosedError();
+    await expect(c.set("k", "new")).rejects.toThrow(ClosedError);
+    expect(c.live()).toEqual([]);
+    const real = a.request.bind(a);
+    let lose: (() => void) | null = null;
+    a.request = (frame, to) =>
+      frame[0] === Op.Batch && lose === null
+        ? new Promise((_, reject) => {
+            lose = () => reject(new ClosedError());
+          })
+        : real(frame, to);
+    a.fail = null;
+    await until(() => lose !== null);
+    // The answer to something else.
+    expect(await c.get("other")).toBeNull();
+    expect(c.live()).toEqual(["a1"]);
+    must(lose as (() => void) | null)();
+    await until(() => !a.store.has("k"));
+    c.close();
+  });
+
   test("is not used before it was told what it missed", async () => {
     const a = new Fake("a1", "a");
     const b = new Fake("b1", "b");
@@ -1473,6 +1498,36 @@ describe("with servers that fail at will", () => {
     c.close();
   });
 
+  test("what fails on the way to where a server was it is told where it is", async () => {
+    const zones = { old: new Fake("a1", "a"), new: new Fake("a1", "a") };
+    let found = ["old:1"];
+    const c = await cluster({
+      discover: {
+        lookup: async () => found,
+        refreshMs: 20,
+        removeAfter: 1,
+        onError: () => undefined,
+      },
+      open: async (host: string) => zones[host as "old" | "new"],
+      failover: { failures: 1, retryMs: NEVER },
+    } as unknown as ClusterOptions);
+    const held = hold(zones.old, Op.Set);
+    const set = c.set("k", "new");
+    await until(() => held.asked > 0);
+    zones.new.store.set("k", encodeValue("old"));
+    found = ["new:1"];
+    await until(() => zones.new.seen > 0);
+    // It is used, as the other was.
+    while (!zones.new.ops.includes(Op.Get))
+      // biome-ignore lint/performance/noAwaitInLoops: one after another
+      await c.get("other");
+    zones.old.fail = new ClosedError();
+    held.go();
+    await expect(set).rejects.toThrow(ClosedError);
+    await until(() => !zones.new.store.has("k"));
+    c.close();
+  });
+
   test("what a server missed that is gone makes room", async () => {
     const zones = { a: new Fake("a1", "a"), b: new Fake("b1", "b") };
     let found = ["a:1", "b:1"];
@@ -1671,6 +1726,27 @@ describe("with servers that fail at will", () => {
     await until(() => c.live().length === 2);
     await c.flush();
     expect(has(a2, k)).toBeNull();
+    c.close();
+  });
+
+  test("a stand-in that is down too misses what comes next", async () => {
+    const a1 = new Fake("a1", "a");
+    const a2 = new Fake("a2", "a");
+    const b1 = new Fake("b1", "b");
+    const c = await fakes({ a1, a2, b1 }, { zone: "a" });
+    const [k, j] = [keyOn(c, "a1"), keyOn(c, "a2")];
+    a1.fail = new ClosedError();
+    await c.get(k);
+    await c.set(k, "old");
+    await c.flush();
+    expect([has(a2, k), has(b1, k)]).toEqual(["old", "old"]);
+    a2.fail = new ClosedError();
+    await c.get(j);
+    expect(c.live()).toEqual(["b1"]);
+    expect(await c.del(k)).toBe(true);
+    a2.fail = null;
+    await until(() => c.live().includes("a2"));
+    expect(await c.get(k)).toBeNull();
     c.close();
   });
 

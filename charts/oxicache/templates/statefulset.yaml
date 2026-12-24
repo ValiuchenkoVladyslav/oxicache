@@ -43,6 +43,11 @@ spec:
   podManagementPolicy: Parallel
   updateStrategy:
     type: {{ $strategy }}
+  {{- if and (eq $strategy "RollingUpdate") (gt (int $.Values.replicas) 1) }}
+  # Clients try a server that was away again after 30 s by default. Without this
+  # the last one is restarted while they still do without all the others.
+  minReadySeconds: 40
+  {{- end }}
   selector:
     matchLabels:
       {{- include "oxicache.selector" $ | nindent 6 }}
@@ -177,6 +182,10 @@ spec:
             secretName: {{ $.Values.tls.existingSecret }}
       {{- end }}
   {{- if $.Values.snapshot.enabled }}
+  # A volume that outlived this would bring back, with the next one of its name,
+  # what clients have deleted since.
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: Delete
   volumeClaimTemplates:
     - metadata:
         name: data

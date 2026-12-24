@@ -8,7 +8,6 @@ import {
   spyOn,
   test,
 } from "bun:test";
-import { resolve } from "node:path";
 import {
   type Client,
   cluster,
@@ -22,10 +21,9 @@ import { tcp } from "../src/transport/tcp";
 import { decodeValue, LZ4_MARK } from "../src/value";
 import { encodeGetFrame, MAX_FRAME } from "../src/wire";
 import { over } from "./over";
-import { startServer, type TestServer } from "./server";
+import { CLI, startServer, type TestServer } from "./server";
 
 const COMPRESS_ABOVE = /compressAbove/;
-const root = resolve(import.meta.dir, "../../..");
 const text = "oxicache ".repeat(200);
 
 describe("codec", () => {
@@ -138,20 +136,16 @@ describe("clients", () => {
 
   test("in Rust read them", async () => {
     await low.set("rust", text);
-    const cli = Bun.spawn(
-      ["cargo", "run", "-q", "-p", "oxicache-cli", "--", "get", "rust"],
-      {
-        cwd: root,
-        stderr: "inherit",
-        env: {
-          ...process.env,
-          OXICACHE_ADDR: `127.0.0.1:${server.port}`,
-          OXICACHE_TOKEN: "any",
-        },
+    const cli = Bun.spawn([CLI, "get", "rust"], {
+      stderr: "inherit",
+      env: {
+        ...process.env,
+        OXICACHE_ADDR: `127.0.0.1:${server.port}`,
+        OXICACHE_TOKEN: "any",
       },
-    );
+    });
     expect(await new Response(cli.stdout).text()).toContain(text);
-  }, 120_000);
+  });
 
   test("refuse a threshold that is not a size", () => {
     expect(open(-1)).rejects.toThrow(COMPRESS_ABOVE);

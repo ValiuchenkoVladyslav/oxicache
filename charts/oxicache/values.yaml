@@ -46,13 +46,15 @@ http:
 # How an upgrade replaces the servers. With `OnDelete` each goes on until you
 # delete its pod, so that you can go zone by zone: see "Upgrades" in the README.
 # With `RollingUpdate` Kubernetes restarts them all by itself, one after another
-# in each zone and every zone at once, and keys are lost with all their copies.
+# in each zone, 40 s apart, and every zone at once, and keys are lost with all
+# their copies.
 # Left empty it is `OnDelete` with several zones and `RollingUpdate` with one.
 updateStrategy: ""
 
 # Keep the cache across restarts, in a volume. For a single server alone, one
 # zone and one replica: with others, clients go on changing keys while it is
-# away, and it would come back with what they have deleted.
+# away, and it would come back with what they have deleted. The volume is deleted
+# with the StatefulSet.
 snapshot:
   enabled: false
   # Room for a full cache and what the file system takes for itself. There is one
@@ -83,7 +85,8 @@ terminationGracePeriodSeconds: 60
 seccompProfile:
   type: Unconfined
 
-# At most one server is taken down at a time by drains.
+# At most one server is taken down at a time by drains. The next one may go once
+# that is back, empty as it is: pace the drains as you would an upgrade.
 podDisruptionBudget:
   enabled: true
 

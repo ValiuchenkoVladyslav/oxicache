@@ -65,8 +65,8 @@
 //! scenario for every line on stdin (the number of operations) and answers
 //! with its ns/op: `bench/ab/pairs.py` alternates two builds that way.
 //!
-//! Callgrind counts only the `run_*` functions
-//! (`--toggle-collect=enginebench::run_*`).
+//! Callgrind counts only the `run_*` functions, once warmed up
+//! (`--toggle-collect=enginebench::run_* --zero-before=enginebench::measured`).
 use oxicache_core::{Cache, Warmed, epoch};
 use std::cell::Cell;
 use std::hint::black_box;
@@ -455,12 +455,7 @@ fn mt_ops(c: &Cache, name: &str, last: bool, rng: &mut Rng, ops: u64, val: &[u8]
         "mtgets" => run_bigsets(c, rng, ops / 5, BIG / 2, val),
         "mthot" => run_bigsets(c, rng, ops, 20_000, val),
         "mtevict" => run_bigsets(c, rng, ops, 2 * BIG, val),
-        _ => {
-            for _ in 0..ops / BATCH as u64 {
-                let ks: [[u8; 16]; BATCH] = std::array::from_fn(|_| key(rng.next() % (2 * BIG)));
-                let _ = black_box(c.set_many(ks.iter().map(|k| (&k[..], val, 0u64))));
-            }
-        }
+        _ => run_evictmany(c, rng, ops, val),
     }
 }
 
@@ -691,7 +686,7 @@ fn main() {
     let (c, ops, mut run) = scenario(name);
     let mut timed = |ops: u64| {
         let t0 = Instant::now();
-        run(&c, ops);
+        measured(&c, ops, &mut run);
         let all = t0.elapsed().as_nanos() as f64 / ops as f64;
         match LONE.take() {
             (_, 0) => all,
@@ -723,6 +718,13 @@ fn main() {
         s.items,
         s.used_bytes
     );
+}
+
+/// Callgrind's counts start over here: many scenarios warm up with the
+/// `run_*` functions they are measured by.
+#[inline(never)]
+fn measured(c: &Cache, ops: u64, run: &mut Slice) {
+    run(c, ops)
 }
 
 #[inline(never)]

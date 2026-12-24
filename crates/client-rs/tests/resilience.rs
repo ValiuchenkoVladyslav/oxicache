@@ -9,9 +9,12 @@ use std::time::{Duration, Instant};
 
 use oxicache_client::{Batch, Cluster, Confirm, Error, Expiry, Failover, Lease, Tcp};
 use oxicache_server::Options;
-use tokio::sync::watch;
+use oxicache_wire::{self as wire, Op, Status};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Notify, watch};
 
-use common::{Line, Served, any, direct, line, slow, until};
+use common::{Line, Served, any, direct, line, slow, until, who_is};
 
 const HOUR: Duration = Duration::from_secs(3600);
 const MINUTE: Duration = Duration::from_secs(60);
@@ -850,6 +853,28 @@ async fn a_neighbour_that_goes_down_too_forgets_what_it_stood_in_with() {
     assert_eq!(held(&addrs, key).await, all(None, 2));
 }
 
+/// A neighbour that had stood in for a server was down as well when the key was
+/// deleted, came back first, and gave out what it had: only the key's own server
+/// was known to have missed the delete.
+#[tokio::test]
+async fn a_neighbour_that_is_down_too_misses_what_comes_next() {
+    let (servers, addrs) = each(&["a", "a", "b"]);
+    let (vias, sets) = lines(&addrs).await;
+    let c = client(&vias, "a").await;
+    let key = &key_of(&c, &servers[0].name);
+    sets[0].send_replace(Line::Cut);
+    find_out(&c, 2).await;
+    c.set(key, "old").await.unwrap();
+    c.flush().await;
+    assert_eq!(held(&addrs[1..], key).await, all(Some("old"), 2));
+    sets[1].send_replace(Line::Cut);
+    find_out(&c, 1).await;
+    assert!(c.del(key).await.unwrap());
+    sets[1].send_replace(Line::Up);
+    until(|| c.live().len() == 2).await;
+    assert_eq!(c.get::<String>(key).await.unwrap(), None);
+}
+
 /// A key that goes to these servers of zone `a`, each while those before it are
 /// down.
 async fn key_over(names: &[&str]) -> String {
@@ -1132,5 +1157,74 @@ async fn another_server_at_the_address_is_no_reason_to_delete_anything() {
         .await;
         c.flush().await;
         assert_eq!(held(&addrs[..1], "k").await, all(Some("v"), 1));
+    }
+}
+
+/// What a scripted server is asked next.
+async fn asked(socket: &mut TcpStream) -> Option<Op> {
+    let mut header = [0; wire::HEADER_LEN];
+    socket.read_exact(&mut header).await.ok()?;
+    let (op, len) = wire::decode_header(&header);
+    socket.read_exact(&mut vec![0; len]).await.ok()?;
+    Op::from_u8(op)
+}
+
+async fn answer(socket: &mut TcpStream, op: Op) {
+    let frame = match op {
+        Op::Auth => who_is("a-0", "a", 1),
+        Op::Get => wire::encode_header(Status::NotFound as u8, 0).to_vec(),
+        _ => wire::encode_header(Status::Ok as u8, 0).to_vec(),
+    };
+    socket.write_all(&frame).await.unwrap();
+}
+
+/// The answer to something else put a server back into use while it was told what
+/// it had missed. That was lost, and nobody told it again: it kept its old values
+/// for good.
+#[tokio::test]
+async fn a_server_that_is_used_before_it_was_told_is_told_again() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (pinged, close, told) = (Notify::new(), Notify::new(), Notify::new());
+    let server = async {
+        // Gone with the first write.
+        let (mut socket, _) = listener.accept().await.unwrap();
+        while let Some(op) = asked(&mut socket).await.filter(|&op| op != Op::Set) {
+            answer(&mut socket, op).await;
+        }
+        drop(socket);
+        let (mut socket, _) = listener.accept().await.unwrap();
+        assert_eq!(asked(&mut socket).await, Some(Op::Auth));
+        answer(&mut socket, Op::Auth).await;
+        assert_eq!(asked(&mut socket).await, Some(Op::Ping));
+        pinged.notify_one();
+        assert_eq!(asked(&mut socket).await, Some(Op::Get));
+        answer(&mut socket, Op::Ping).await;
+        // What it has missed, which is lost.
+        assert_eq!(asked(&mut socket).await, Some(Op::Batch));
+        answer(&mut socket, Op::Get).await;
+        close.notified().await;
+        drop(socket);
+        let (mut socket, _) = listener.accept().await.unwrap();
+        while let Some(op) = asked(&mut socket).await.filter(|&op| op != Op::Batch) {
+            answer(&mut socket, op).await;
+        }
+        told.notify_one();
+        std::future::pending::<()>().await;
+    };
+    let test = async {
+        let c = client(&[addr], "a").await;
+        c.set("k", "new").await.unwrap_err();
+        assert!(c.live().is_empty());
+        pinged.notified().await;
+        assert_eq!(c.get::<String>("other").await.unwrap(), None);
+        assert_eq!(c.live(), ["a-0"]);
+        close.notify_one();
+        let told = tokio::time::timeout(Duration::from_secs(10), told.notified());
+        told.await.expect("nobody tells it again");
+    };
+    tokio::select! {
+        () = server => {}
+        () = test => {}
     }
 }
