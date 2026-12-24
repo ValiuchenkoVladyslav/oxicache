@@ -66,9 +66,9 @@ to 25. On `turn` the exact LRU is ahead of it at this size.
 ## The check CI runs
 
 `hitratio check` replays all thirteen workloads against the in-process engine at both sizes of the
-table above (4M requests each, the mean of three hash seeds), three of them with the server's
-background maintenance as well, and fails if a hit ratio is not the one in `expected.txt`. It needs
-no memcached and takes half a minute on four cores:
+table above (4M requests each, the mean of three hash seeds), and with the server's background
+maintenance at 8 MB and 128 MiB, three of them at 32 MiB too, and fails if a hit ratio is not the one in
+`expected.txt`. It needs no memcached and takes a minute on four cores:
 
 ```sh
 cd bench/hitratio
@@ -85,8 +85,9 @@ to say, and moved two rows by up to 0.11 points from one run to the next on GitH
 
 A change that raises hit ratios should be committed with the updated file, so that they stay
 there. One that lowers a row is not taken, whatever it wins elsewhere. The check
-sees the eviction policy and what an entry is charged. It does not see what the server's
-background thread takes off the budget, which follows the process's memory and does not repeat.
+sees the eviction policy, what an entry is charged, and in the rows with an `@` what the background
+thread takes off the budget for memory that the slab holds idle, but not what it takes off for the
+process's peak.
 
 ## Production traces (Twitter)
 

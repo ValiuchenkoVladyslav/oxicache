@@ -5547,7 +5547,7 @@ during that slice, more than in any other.
 
 The policy decides as before: without maintenance all 104 cells of 13 workloads at four sizes are the
 same as main's (`139b121`), to the hit. What is gained comes from the memory above. With the server's
-maintenance every 10,000 or 50,000 requests, at 8, 32 and 128 MiB, 78 cells gain 0.42 points on average
+maintenance every 10,000 or 50,000 requests, at 8 MB, 32 and 128 MiB, 78 cells gain 0.42 points on average
 over three seeds, most `scan` and `loop` at 32 MiB (+2.8 and +2.4) and the smallest cache (up to +1.9).
 
 Seven were lower, by 0.0004 to 0.041. With 14 other seeds six of them were run again: two are higher, one
@@ -5584,7 +5584,8 @@ Making the trials rarer moved the loss:
 out within it. Any other number fails now, in both directions; for that a cache with a hash seed leaves
 the process's peak memory out of its maintenance. `thrice` is new, the pattern the traces above gain by:
 keys that are read twice, and one in ten of them once more much later. 55.5 % of hits at 32 MiB, and 56.8
-with the policy that went.
+with the policy that went. What the memory above gains is held by 30 rows with maintenance: four at 32 MiB,
+and every workload at 8 MB and at 128 MiB. Main is lower in 28 of them and level in two.
 
 ### Tried and dropped
 
