@@ -2278,6 +2278,41 @@ mod tests {
         });
     }
 
+    /// Nor does it cost more than what is held, while lengths drift and spans
+    /// are emptied all the time.
+    #[test]
+    #[cfg_attr(miri, ignore = "slow: millions of entries")]
+    fn held_entries_do_not_take_their_spans_along() {
+        alone("held_entries_do_not_take_their_spans_along", || {
+            const CAPACITY: usize = 64 << 20;
+            let c = Cache::for_tests(CAPACITY, 1);
+            let value = [7; 2000];
+            let (mut held, mut used, mut looks) = (Vec::new(), 0, 0);
+            for i in 0..700_000_u32 {
+                let len = 60 + (i / 1000) as usize % 1000 + i as usize % 397;
+                c.set(&i.to_be_bytes(), &value[..len]).unwrap();
+                if i > 150_000 && i % 500 == 0 && held.len() < 200 {
+                    held.extend(c.get(&i.to_be_bytes()));
+                }
+                c.tidy();
+                if i % 20_000 == 0 {
+                    c.rebalance();
+                    epoch::pin().flush();
+                    slab::flush_thread_cache();
+                    c.settle();
+                    if i > 400_000 {
+                        used += c.used_bytes();
+                        looks += 1;
+                    }
+                }
+            }
+            assert_eq!(held.len(), 200);
+            let used = used / looks;
+            // Half is as far as the budget goes down.
+            assert!(used > CAPACITY / 8 * 5, "{used} bytes in use");
+        });
+    }
+
     /// The index of a cache of small entries does not stay once large ones
     /// have taken their place: they would be left half the capacity for good.
     #[test]
