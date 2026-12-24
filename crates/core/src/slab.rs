@@ -207,11 +207,12 @@ pub fn class_of(size: usize) -> Option<usize> {
     debug_assert!(size > 0);
     // A chunk holds the class and the count the slab reads (`CLASS_AT`,
     // `RC_AT`) whatever its use, so none is shorter than `MIN_CHUNK`.
-    (size <= MAX_SLAB).then(|| size.max(MIN_CHUNK).div_ceil(STEP) - 1)
+    // As `div_ceil(STEP) - 1` would, for a size over 0.
+    (size <= MAX_SLAB).then(|| (size.max(MIN_CHUNK) - 1) / STEP)
 }
 
 /// The shortest chunk: room for the class at [`CLASS_AT`].
-const MIN_CHUNK: usize = 32;
+pub(super) const MIN_CHUNK: usize = 32;
 const _: () = assert!(CLASS_AT + 2 <= MIN_CHUNK);
 
 /// Chunk size of `class`.

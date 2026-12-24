@@ -599,8 +599,25 @@ impl std::fmt::Debug for Vacant {
 /// resident in a shard of `capacity` bytes. The header holds the value's
 /// length as `u32` and the key's in [`KEY_BITS`], so no shard takes an
 /// entry costlier than a 4 GiB value, nor a key over [`MAX_KEY`] bytes.
-#[inline]
+#[inline(always)]
 pub fn check_fits(key: &[u8], len: usize, capacity: usize) -> Result<(), TooLarge> {
+    // Most are far from any limit, which takes no exact cost to see: a chunk
+    // is less than `STEP` longer than what is in it, or than the shortest.
+    const { assert!(slab::MAX_SLAB <= MAX_KEY && slab::MAX_SLAB <= u32::MAX as usize) };
+    let size = key.len().saturating_add(len);
+    if size <= slab::MAX_SLAB - HEADER && size + SLACK <= capacity {
+        return Ok(());
+    }
+    check_cost(key, len, capacity)
+}
+
+/// More than an entry in the slab is charged over its key and its value.
+const SLACK: usize = HEADER + slab::MIN_CHUNK + slab::STEP + SLOT_OVERHEAD;
+
+/// [`check_fits`] by what the entry would cost.
+#[cold]
+#[inline(never)]
+fn check_cost(key: &[u8], len: usize, capacity: usize) -> Result<(), TooLarge> {
     // Not `cost_of` a `u32::MAX` value: that is rounded up to a page, and
     // so is the cost of a value a little longer.
     let capacity = capacity.min(HEADER + u32::MAX as usize + SLOT_OVERHEAD);
@@ -983,7 +1000,11 @@ impl Entry {
     fn prefetch_from(&self, line: usize) {
         let size = self.size();
         let p = self.0.as_ptr() as *const u8;
-        mem::prefetch_run(p, line * 64 - p.addr() % 64, size);
+        // In steps from where the entry starts, not from where that line
+        // does: how many there are then goes by its size alone, which the
+        // CPU predicts, and not by where in a line it is, which it cannot.
+        mem::prefetch_run(p, line * 64, size);
+        prefetch_addr(p.wrapping_add(size - 1));
     }
 
     /// The deadline, 0 for none.
@@ -2464,16 +2485,17 @@ impl Shard {
     pub fn store(&self, entry: Entry, now: impl FnOnce() -> u64, guard: &Guard) -> Retired {
         let cx = self.cx(entry.deadline() != 0, now, guard);
         let mut q = self.q.lock();
-        self.put(&mut q, entry, &cx);
+        self.put::<false>(&mut q, entry, &cx);
         q.keep_warm(&self.index, guard);
         self.take(&mut q)
     }
 
     /// [`store`](Self::store) of each of `entries` in turn, in one hold of
     /// the mutex: each is stored, replaces and evicts exactly as it would
-    /// alone. `ttl` says whether any has a deadline. Keep runs short (see
-    /// `Cache::set_many`): every other writer of the shard waits for all of
-    /// it.
+    /// alone. `ttl` says whether any has a deadline. The caller has asked for
+    /// the entries they will most likely replace, all their lines, as
+    /// `Cache::set_many` does. Keep runs short: every other writer of the
+    /// shard waits for all of it.
     pub fn store_many(
         &self,
         entries: impl IntoIterator<Item = Entry>,
@@ -2484,7 +2506,7 @@ impl Shard {
         let cx = self.cx(ttl, now, guard);
         let mut q = self.q.lock();
         for e in entries {
-            self.put(&mut q, e, &cx);
+            self.put::<true>(&mut q, e, &cx);
         }
         q.keep_warm(&self.index, guard);
         self.take(&mut q)
@@ -2505,9 +2527,10 @@ impl Shard {
         }
     }
 
-    /// The body of [`store`](Self::store), under the mutex.
+    /// The body of [`store`](Self::store), under the mutex. `WARM`: the
+    /// lines of the entry it will most likely replace are on their way.
     #[inline(always)]
-    fn put(&self, q: &mut Queues, mut entry: Entry, cx: &Cx) {
+    fn put<const WARM: bool>(&self, q: &mut Queues, mut entry: Entry, cx: &Cx) {
         // The write before this one may have been in the same hold.
         q.settle();
         let (hash, guard) = (entry.hash(), cx.guard);
@@ -2549,7 +2572,9 @@ impl Shard {
                 entry.touch();
                 // Its chunk is soon a new entry's, whose bytes would wait
                 // for these lines.
-                old.prefetch_chunk(1);
+                if !WARM {
+                    old.prefetch_chunk(1);
+                }
                 let was = old.cost();
                 if q.used() - was + cost <= q.capacity
                     && let Some(i) = q.fifo[old.queue() as usize].slot_of(&old)
@@ -2787,7 +2812,7 @@ impl Shard {
             drop(q);
             return (false, Retired::default());
         }
-        self.put(&mut q, entry, &cx);
+        self.put::<false>(&mut q, entry, &cx);
         (true, self.take(&mut q))
     }
 
@@ -2805,7 +2830,7 @@ impl Shard {
             drop(q);
             return (false, Retired::default());
         }
-        self.put(&mut q, entry, &cx);
+        self.put::<false>(&mut q, entry, &cx);
         (true, self.take(&mut q))
     }
 
@@ -4353,6 +4378,25 @@ mod tests {
         s.set(b"k", b"v", h(b"k"), 0, || 1, &g);
         let r = s.set(b"k", b"w", h(b"k"), 0, || 1, &g);
         assert_eq!((r.small, r.large), (1, 0));
+    }
+
+    /// The short way out of [`check_fits`] lets nothing pass that its exact
+    /// cost would not, right at every limit there is.
+    #[test]
+    fn check_fits_goes_by_the_exact_cost() {
+        let key = vec![0; 300];
+        for klen in [0, 1, 7, 8, 16, 299, 300] {
+            let key = &key[..klen];
+            let whole = slab::MAX_SLAB - HEADER - klen;
+            for len in (0..100).chain(whole - 20..whole + 20) {
+                let cost = cost_of(klen, len);
+                for capacity in cost.saturating_sub(100)..cost + 100 {
+                    let exact = check_cost(key, len, capacity);
+                    assert_eq!(exact.is_ok(), cost <= capacity);
+                    assert_eq!(check_fits(key, len, capacity).is_ok(), exact.is_ok());
+                }
+            }
+        }
     }
 
     #[test]

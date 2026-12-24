@@ -74,6 +74,7 @@ mod heap;
 mod large;
 mod lease;
 mod mem;
+mod run;
 mod shard;
 mod slab;
 mod table;
@@ -90,6 +91,7 @@ use counters::Counters;
 pub use early::MAX_WINDOW_MS;
 pub use large::in_use as large_bytes;
 pub use lease::MAX_LEASE_MS;
+use run::{Keys, Shards};
 pub use shard::gcra::{Bucket, MAX_BUCKETS, MAX_FILL_US, TakeError, Tokens};
 pub use shard::incr::IncrError;
 #[cfg(unix)]
@@ -664,11 +666,10 @@ impl Cache {
             self.warm_entry(w, guard);
         }
         // The headers are on their way together, and say how much further
-        // each entry goes.
-        for (i, w) in warm.iter().enumerate() {
-            if reads >> i & 1 == 1
-                && let Some(e) = w.at.and_then(Candidate::entry)
-            {
+        // each entry goes. By the bits of `reads`, not a branch on each:
+        // GETs and SETs come in no order the CPU could learn.
+        for i in Keys::first(n).and(reads) {
+            if let Some(e) = warm[i].at.and_then(Candidate::entry) {
                 e.prefetch_rest();
             }
         }
@@ -681,15 +682,59 @@ impl Cache {
     /// rewritten. Out of line: a pass over GETs alone never comes here.
     #[inline(never)]
     fn warm_rewrites(&self, warm: &[Warm<'_>], rewrites: u32) {
-        let mut found = [const { None }; PREFETCH_MAX];
-        for (i, (f, w)) in found.iter_mut().zip(warm).enumerate() {
+        let mut at = Shards::new();
+        let mut old = [const { None }; PREFETCH_MAX];
+        let mut found = 0;
+        for (i, (o, w)) in old.iter_mut().zip(warm).enumerate() {
             if rewrites >> i & 1 == 1 {
-                *f =
-                    w.at.and_then(Candidate::entry)
-                        .map(|e| (self.shard_of(w.hash), e));
+                at.set(i, self.shard_index(w.hash));
+                *o = w.at.and_then(Candidate::entry);
+                found |= u32::from(o.is_some()) << i;
             }
         }
-        warm_slots(&mut found[..warm.len()]);
+        self.warm_slots(&at, Keys::of(found), &mut old);
+    }
+
+    /// Start the misses of a run of writes, on keys of these hashes, which
+    /// are in the shards `at` and whose buckets are prefetched already: the
+    /// entries they will most likely replace or remove, with `rest` for
+    /// their lines past the first few, and the slots those hold in the
+    /// queues ([`Shard::warm_slots`]). Done for all shards before the first
+    /// write, so the misses of the whole run overlap.
+    #[inline(always)]
+    fn warm_run(
+        &self,
+        at: &Shards,
+        hashes: impl Iterator<Item = u64>,
+        rest: impl Fn(&Entry),
+        guard: &epoch::Guard,
+    ) {
+        let mut old = [const { None }; WRITE_RUN];
+        let (mut n, mut found) = (0, 0);
+        for (o, hash) in old.iter_mut().zip(hashes) {
+            let shard = &self.shards[at.of(n)];
+            *o = shard
+                .prefetch_entries(hash, guard)
+                .and_then(Candidate::entry);
+            found |= u32::from(o.is_some()) << n;
+            n += 1;
+        }
+        for e in old[..n].iter().flatten() {
+            rest(e);
+        }
+        // A run of one has nothing to overlap with.
+        if n > 1 {
+            self.warm_slots(at, Keys::of(found), &mut old);
+        }
+    }
+
+    /// [`Shard::warm_slots`] of the entries `found` in `old`, which are in
+    /// the shards `at`, those of one shard in one call. Takes them out.
+    #[inline]
+    fn warm_slots(&self, at: &Shards, mut found: Keys, old: &mut [Option<EntryRef<'_>>; run::MAX]) {
+        while let Some((shard, same)) = at.take(&mut found) {
+            self.shards[shard].warm_slots(same.filter_map(|i| old[i].take()));
+        }
     }
 
     /// Look up many keys and hand the resolved entries (in key order) to `f`.
@@ -1085,31 +1130,27 @@ impl Cache {
         let mut now = Now::new(self);
         let mut retired = Retired::default();
         while entries.peek().is_some() {
-            let mut run: [Option<(&Shard, Entry)>; WRITE_RUN] = [const { None }; WRITE_RUN];
+            let mut run = [const { None }; WRITE_RUN];
+            let mut at = Shards::new();
             let (mut n, mut ttl) = (0, false);
             for (k, v, t) in entries.by_ref().take(WRITE_RUN) {
                 let t = t.into();
-                run[n] = Some(self.prepare(k, v, t, capacity, &mut now, &guard)?);
+                let (_, entry) = self.prepare(k, v, t, capacity, &mut now, &guard)?;
+                at.set(n, self.shard_index(entry.hash()));
+                run[n] = Some(entry);
                 ttl |= t.is_some();
                 n += 1;
             }
-            warm_run(
-                run[..n]
-                    .iter()
-                    .flatten()
-                    .map(|(shard, e)| (*shard, e.hash())),
+            self.warm_run(
+                &at,
+                run[..n].iter().flatten().map(Entry::hash),
                 |e| e.prefetch_chunk(WARM_LINES),
                 &guard,
             );
-            for i in 0..n {
-                let Some((shard, _)) = run[i] else {
-                    continue;
-                };
-                let same = run[i..n]
-                    .iter_mut()
-                    .filter(|s| s.as_ref().is_some_and(|(o, _)| std::ptr::eq(*o, shard)))
-                    .filter_map(|s| s.take().map(|(_, e)| e));
-                retired += shard.store_many(same, ttl, || now.get(), &guard);
+            let mut left = Keys::first(n);
+            while let Some((shard, same)) = at.take(&mut left) {
+                let same = same.filter_map(|i| run[i].take());
+                retired += self.shards[shard].store_many(same, ttl, || now.get(), &guard);
             }
         }
         collect(&guard, retired);
@@ -1197,30 +1238,24 @@ impl Cache {
         let mut retired = Retired::default();
         let mut now = Now::new(self);
         while keys.peek().is_some() {
-            let first = &self.shards[0];
-            let mut run: [(&Shard, u64, &[u8]); WRITE_RUN] = [(first, 0, &[]); WRITE_RUN];
-            let mut n = 0;
-            for k in keys.by_ref().take(WRITE_RUN) {
-                let (shard, hash) = self.locate(k);
-                shard.prefetch(hash, &guard);
-                run[n] = (shard, hash, k);
-                n += 1;
-            }
-            warm_run(
-                run[..n].iter().map(|r| (r.0, r.1)),
+            let mut run: [(u64, &[u8]); WRITE_RUN] = [(0, &[]); WRITE_RUN];
+            let (at, n) = self.locate_run(&mut run, &mut keys, &guard);
+            self.warm_run(
+                &at,
+                run[..n].iter().map(|r| r.0),
                 Entry::prefetch_rest,
                 &guard,
             );
             let mut found: [Option<Taken<'_>>; WRITE_RUN] = [const { None }; WRITE_RUN];
             let (mut got, mut stop, mut i) = (0, false, 0);
             while i < n && !stop {
-                let shard = run[i].0;
+                let shard = at.of(i);
                 let mut j = i + 1;
-                while j < n && std::ptr::eq(run[j].0, shard) {
+                while j < n && at.of(j) == shard {
                     j += 1;
                 }
-                let (r, stopped) = shard.getdel_while(
-                    run[i..j].iter().map(|&(_, h, k)| (h, k)),
+                let (r, stopped) = self.shards[shard].getdel_while(
+                    run[i..j].iter().copied(),
                     || now.get(),
                     &guard,
                     &mut decide,
@@ -1266,51 +1301,50 @@ impl Cache {
         let mut retired = Retired::default();
         let mut now = Now::new(self);
         while keys.peek().is_some() {
-            let mut run: [(Option<&Shard>, u64, &[u8]); WRITE_RUN] = [(None, 0, &[]); WRITE_RUN];
-            let mut n = 0;
-            for k in keys.by_ref().take(WRITE_RUN) {
-                let (shard, hash) = self.locate(k);
-                shard.prefetch(hash, &guard);
-                run[n] = (Some(shard), hash, k);
-                n += 1;
-            }
-            warm_run(
-                run[..n].iter().filter_map(|r| Some((r.0?, r.1))),
-                |_| (),
-                &guard,
-            );
-            let mut found = [false; WRITE_RUN];
-            for i in 0..n {
-                let Some(shard) = run[i].0 else {
-                    continue;
-                };
-                // This shard's keys from here on, by position.
-                let (mut at, mut m) = ([0u8; WRITE_RUN], 0);
-                for (j, r) in run.iter_mut().enumerate().take(n).skip(i) {
-                    if r.0.is_some_and(|o| std::ptr::eq(o, shard)) {
-                        r.0 = None;
-                        at[m] = j as u8;
-                        m += 1;
-                    }
-                }
-                let mut next = at[..m].iter();
-                retired += shard.del_many(
-                    at[..m]
-                        .iter()
-                        .map(|&j| (run[j as usize].1, run[j as usize].2)),
+            let mut run: [(u64, &[u8]); WRITE_RUN] = [(0, &[]); WRITE_RUN];
+            let (at, n) = self.locate_run(&mut run, &mut keys, &guard);
+            self.warm_run(&at, run[..n].iter().map(|r| r.0), |_| (), &guard);
+            let mut found = 0u32;
+            let mut left = Keys::first(n);
+            while let Some((shard, same)) = at.take(&mut left) {
+                let mut next = same.clone();
+                retired += self.shards[shard].del_many(
+                    same.map(|i| run[i]),
                     || now.get(),
                     &guard,
-                    |hit| found[usize::from(*next.next().unwrap())] = hit,
+                    |hit| found |= u32::from(hit) << next.next().unwrap(),
                 );
             }
-            for &hit in &found[..n] {
-                hits += u64::from(hit);
-                f(hit);
+            hits += u64::from(found.count_ones());
+            for i in 0..n {
+                f(found >> i & 1 == 1);
             }
             total += n as u64;
         }
         self.counters.dels(&guard, hits, total - hits);
         collect(&guard, retired);
+    }
+
+    /// Take the next keys of `keys` into `run` with their hashes, and
+    /// prefetch their buckets: the shards they are in, and how many.
+    #[inline(always)]
+    fn locate_run<'k>(
+        &self,
+        run: &mut [(u64, &'k [u8]); WRITE_RUN],
+        keys: &mut impl Iterator<Item = &'k [u8]>,
+        guard: &epoch::Guard,
+    ) -> (Shards, usize) {
+        let mut at = Shards::new();
+        let mut n = 0;
+        // `run` first: a key taken off `keys` has a place in it.
+        for (r, k) in run.iter_mut().zip(keys) {
+            let (shard, hash) = self.locate(k);
+            shard.prefetch(hash, guard);
+            at.set(n, self.shard_index(hash));
+            *r = (hash, k);
+            n += 1;
+        }
+        (at, n)
     }
 
     pub fn len(&self) -> usize {
@@ -1794,52 +1828,6 @@ pub fn spawn_crawler(cache: &Arc<Cache>) -> std::io::Result<std::thread::JoinHan
                 }
             }
         })
-}
-
-/// Warm a run of at most [`WRITE_RUN`] writes, given each one's shard and
-/// hash, whose buckets are prefetched already: the entries they will most
-/// likely replace or remove, with `rest` for their lines past the first few,
-/// and the slots those hold in the queues ([`Shard::warm_slots`]). Done for
-/// all shards before the first write, so the misses of the whole run overlap.
-#[inline]
-fn warm_run<'a>(
-    run: impl Iterator<Item = (&'a Shard, u64)>,
-    rest: impl Fn(&Entry),
-    guard: &'a epoch::Guard,
-) {
-    let mut old = [const { None }; WRITE_RUN];
-    let mut n = 0;
-    for (shard, hash) in run {
-        old[n] = shard
-            .prefetch_entries(hash, guard)
-            .and_then(Candidate::entry)
-            .map(|e| (shard, e));
-        n += 1;
-    }
-    let old = &mut old[..n];
-    for (_, e) in old.iter().flatten() {
-        rest(e);
-    }
-    // A run of one has nothing to overlap with.
-    if n > 1 {
-        warm_slots(old);
-    }
-}
-
-/// [`Shard::warm_slots`] of all the entries in `old`, those of one shard in
-/// one call. Leaves it empty.
-#[inline]
-fn warm_slots(old: &mut [Option<(&Shard, EntryRef<'_>)>]) {
-    for i in 0..old.len() {
-        let Some((shard, _)) = old[i] else {
-            continue;
-        };
-        shard.warm_slots(
-            old[i..]
-                .iter_mut()
-                .filter_map(|o| o.take_if(|(s, _)| std::ptr::eq(*s, shard)).map(|(_, e)| e)),
-        );
-    }
 }
 
 /// Large entries a thread may retire between flushes; under the

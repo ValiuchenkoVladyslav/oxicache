@@ -377,7 +377,9 @@ impl FrameWriter {
     /// room there is.
     #[inline]
     pub fn put_slices<const N: usize>(&mut self, parts: [&[u8]; N]) {
-        let n = parts.iter().map(|p| p.len()).sum::<usize>();
+        // Saturating: no sum may pass for less than the parts come to, which
+        // the copy below goes by. No room can be made for that much.
+        let n = parts.iter().fold(0usize, |n, p| n.saturating_add(p.len()));
         if n > self.chunk.capacity() - self.chunk.len() {
             self.make_room(n);
         }

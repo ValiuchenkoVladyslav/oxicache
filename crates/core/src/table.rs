@@ -42,6 +42,7 @@
 //! full of small values that goes on with large ones would otherwise keep, for
 //! good, the memory of an index for all of the small ones.
 
+use std::hint::select_unpredictable;
 use std::marker::PhantomData;
 use std::mem::ManuallyDrop;
 use std::num::NonZeroU64;
@@ -349,7 +350,7 @@ impl Table {
         while m != 0 {
             let i = m.trailing_zeros() as usize;
             m &= m - 1;
-            let b = std::hint::select_unpredictable(i < SLOTS, b1, b2);
+            let b = select_unpredictable(i < SLOTS, b1, b2);
             let s = self.bucket(b).slot(i % SLOTS);
             let w = s.load(Relaxed);
             if w & MATCH != tag_bits(tag) {
@@ -468,15 +469,15 @@ impl Table {
     /// writer. Reads no entry.
     #[inline(always)]
     fn find_word(&self, hash: u64, want: u64) -> Option<Slot> {
-        for b in self.pair(hash) {
-            let bucket = self.bucket(b);
-            let mut m = bucket.matches(tag_of_word(want));
-            while m != 0 {
-                let i = m.trailing_zeros() as usize / 2;
-                m &= m - 1;
-                if bucket.slot(i).load(Relaxed) == want {
-                    return Some((b, i));
-                }
+        let [b1, b2] = self.pair(hash);
+        // As one, as in `prefetch_entries`: either is as likely to have it.
+        let mut m = Bucket::matches_either(self.bucket(b1), self.bucket(b2), tag_of_word(want));
+        while m != 0 {
+            let i = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let (b, i) = (select_unpredictable(i < SLOTS, b1, b2), i % SLOTS);
+            if self.bucket(b).slot(i).load(Relaxed) == want {
+                return Some((b, i));
             }
         }
         None
@@ -1148,18 +1149,20 @@ impl Index {
         // zeroed for words that are not ghosts, so a bucket with no ghost
         // ends at 0. Without the `Option` a loop over the ghosts alone
         // carries, a bucket of ghosts takes half the time.
+        //
+        // The slot goes below its age, the first one highest, for the maximum
+        // to be of one number: of two, the compiler makes it a branch.
         let now = self.w.ghost_seq.load(Relaxed);
-        let (mut oldest, mut most) = (0, 0);
+        let mut most = 0;
         for (i, s) in b.0.iter().enumerate() {
             let w = s.load(Relaxed);
             let age = (age_of(w, now) + 1) & (w & GHOST).wrapping_neg();
-            if age > most {
-                (oldest, most) = (i, age);
-            }
+            most = most.max(age * SLOTS as u64 + (SLOTS - 1 - i) as u64);
         }
-        if most == 0 {
+        if most < SLOTS as u64 {
             return None;
         }
+        let oldest = SLOTS - 1 - most as usize % SLOTS;
         self.forget(b.slot(oldest).load(Relaxed));
         Some(oldest)
     }
