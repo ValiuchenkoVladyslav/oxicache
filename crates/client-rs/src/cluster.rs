@@ -151,7 +151,7 @@ impl Node {
     /// It is being sent a ping, and the next one is due at `next` unless it
     /// answers.
     fn pinged(&self, next: u64) {
-        let _ = self.health.fetch_update(Relaxed, Relaxed, |seen| {
+        let _ = self.health.try_update(Relaxed, Relaxed, |seen| {
             (deadline(seen) != 0).then(|| health(failures(seen), next))
         });
     }
