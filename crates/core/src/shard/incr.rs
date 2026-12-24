@@ -126,7 +126,7 @@ impl Shard {
         let entry = Entry::counter(key, new, hash, deadline, early);
         let cx = self.cx(deadline != 0, || now, guard);
         self.put(&mut q, entry, &cx);
-        q.keep_warm();
+        q.keep_warm(&self.index, guard);
         Ok((new, self.take(&mut q)))
     }
 }

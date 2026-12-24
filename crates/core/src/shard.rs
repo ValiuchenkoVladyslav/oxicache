@@ -1467,6 +1467,15 @@ impl Fifo {
         self.len += 1;
     }
 
+    /// Fetch the line of the slot that the next push fills.
+    #[inline]
+    fn warm_back(&self) {
+        if self.back < BLOCK && !self.blocks.is_empty() {
+            // SAFETY: a slot of the back block, as in `push_back`.
+            mem::prefetch_write(unsafe { self.last.add(self.back) }.as_ptr().cast());
+        }
+    }
+
     /// Append an empty block, for the next push.
     #[cold]
     #[inline(never)]
@@ -1722,18 +1731,37 @@ impl Queues {
     }
 
     /// For the end of a write: in a full shard where most writes evict
-    /// nothing, keep the headers of the next entries to leave in the CPU
-    /// cache. [`pop_warm`](Self::pop_warm) fetched them long ago.
+    /// nothing, keep in the CPU cache what the next one that does will touch:
+    /// [`pop_warm`](Self::pop_warm) fetched it long ago. One write in eight
+    /// is enough for it to stay.
     #[inline]
-    fn keep_warm(&self) {
-        if self.quiet > QUIET && self.used() + self.capacity / 64 >= self.capacity {
-            for v in &self.fifo {
-                for i in 0..2 {
-                    if let Some(e) = v.get(i) {
-                        e.prefetch_header();
-                    }
-                }
+    fn keep_warm(&self, index: &Index, guard: &Guard) {
+        if self.quiet > QUIET
+            && self.quiet % 8 == 7
+            && self.used() + self.capacity / 64 >= self.capacity
+        {
+            self.warm_ends(index, guard);
+        }
+    }
+
+    /// Fetch the first entry of either queue with its buckets, the header of
+    /// the second, the slot that a push fills, and the entry whose youth that
+    /// ends ([`end_youth`](Self::end_youth)).
+    #[inline(never)]
+    fn warm_ends(&self, index: &Index, guard: &Guard) {
+        for v in &self.fifo {
+            if let Some(e) = v.get(0) {
+                index.prefetch(e.hash(), guard);
+                e.prefetch_chunk(1);
             }
+            if let Some(e) = v.get(1) {
+                e.prefetch_header();
+            }
+            v.warm_back();
+        }
+        let recent = &self.fifo[RECENT as usize];
+        if let Some(e) = recent.get(recent.len().saturating_sub(self.young)) {
+            e.prefetch_header();
         }
     }
 
@@ -2343,7 +2371,7 @@ impl Shard {
         let cx = self.cx(entry.deadline() != 0, now, guard);
         let mut q = self.q.lock();
         self.put(&mut q, entry, &cx);
-        q.keep_warm();
+        q.keep_warm(&self.index, guard);
         self.take(&mut q)
     }
 
@@ -2364,7 +2392,7 @@ impl Shard {
         for e in entries {
             self.put(&mut q, e, &cx);
         }
-        q.keep_warm();
+        q.keep_warm(&self.index, guard);
         self.take(&mut q)
     }
 
