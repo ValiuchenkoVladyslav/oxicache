@@ -18,7 +18,8 @@ cache.close();
 ```
 
 Over HTTP the servers are given with their names and zones, as `{ name, zone, addr }`, and whatever a
-call did not wait for is handed to the runtime with `ctx.waitUntil(cache.flush())`.
+call did not wait for is handed to the runtime with `ctx.waitUntil(cache.flush())`. With `confirm: "all"`
+a write or delete that a zone did not confirm fails with an `UnconfirmedError` instead of going unnoticed.
 
 Batches, leases, compression, clusters, zones, DNS discovery and TLS are described in the
 [main README](https://github.com/ValiuchenkoVladyslav/oxicache#typescript-client).

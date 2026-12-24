@@ -1,5 +1,5 @@
-import { describe, expect, test } from "bun:test";
-import { decode } from "@msgpack/msgpack";
+import { describe, expect, spyOn, test } from "bun:test";
+import { decode, Encoder } from "@msgpack/msgpack";
 import { BIGINT_EXT, decodeValue, encodeValue } from "../src/value";
 
 const KEY = /type of key/;
@@ -248,9 +248,14 @@ describe("value codec", () => {
   });
 
   test("a large value does not leave its buffer behind", () => {
+    // Asked of the encoder in use, and not of the garbage collector: that may
+    // take what is left on the stack for a use of the one that was let go.
     const held = () => {
-      Bun.gc(true);
-      return process.memoryUsage().arrayBuffers;
+      const encode = spyOn(Encoder.prototype, "encode");
+      encodeValue(1);
+      const [encoder] = encode.mock.contexts;
+      encode.mockRestore();
+      return (encoder as unknown as { bytes: Uint8Array }).bytes.length;
     };
     const small = () => {
       for (let i = 0; i < 100; i++) expect(rt(i)).toBe(i);
@@ -259,12 +264,13 @@ describe("value codec", () => {
     // Not at once, as the next may be large too.
     expect(held()).toBeGreaterThan(64 << 20);
     small();
-    expect(held()).toBeLessThan(64 << 20);
+    expect(held()).toBeLessThan(1 << 20);
     // Nor does one that is refused halfway.
     const wrong = ["x".repeat(64 << 20), () => 1];
     expect(() => encodeValue(wrong)).toThrow();
+    expect(held()).toBeGreaterThan(64 << 20);
     small();
-    expect(held()).toBeLessThan(64 << 20);
+    expect(held()).toBeLessThan(1 << 20);
   });
 
   test("decoding garbage throws", () => {

@@ -76,7 +76,7 @@ impl Ring {
     /// own hash that `live` accepts. With every server refused (the whole
     /// cluster down), the key's own server, since trying it is what finds
     /// out it is back.
-    pub(crate) fn locate(&self, key: &[u8], live: impl Fn(usize) -> bool) -> usize {
+    pub(crate) fn locate(&self, key: &[u8], mut live: impl FnMut(usize) -> bool) -> usize {
         let n = self.points.len();
         let h = hash(key);
         let start = self.points.partition_point(|p| p.0 < h) % n;

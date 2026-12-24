@@ -29,15 +29,17 @@ import {
 } from "./wire.js";
 
 /**
- * What a cluster does with a server it cannot reach, like memcached's host
- * ejection: after `failures` connection failures in a row the server is
- * dropped from the ring (its keys go to the other servers of its zone) and let
- * back in `retryMs` later; when a zone has no server left, requests go to the
- * other zones. Any answer, even a refusal, puts it back at once and
- * clears the count. A failure is a lost connection or a failed connect
- * attempt, however many calls it fails, for a transport that counts them
- * (`Transport.setbacks`, as `tcp` does); for one that does not, each failed
- * call is one.
+ * What a cluster does with a server it cannot reach: after `failures`
+ * connection failures in a row, or one that was refused, the server is dropped,
+ * and no request goes to it any more. It is sent a ping every `retryMs`, and
+ * used again once it answers, and what it missed was deleted there. A failure
+ * is a lost connection or a failed connect attempt, however many calls it fails,
+ * for a transport that counts them (`Transport.setbacks`, as `tcp` does); for
+ * one that does not, each failed call is one.
+ *
+ * Meanwhile its keys are read from another zone, by that zone's own ring. In the
+ * home zone, or if there is only one, the other servers of the zone take its
+ * keys over, as memcached clients that eject hosts have them do.
  *
  * A server that calls wait on and that says nothing for the transport's
  * `silenceMs` (5 s) has failed too: a machine that lost its power or its
@@ -45,17 +47,18 @@ import {
  * it, but its request is still out and may still be applied, and the server
  * stays in the ring.
  *
- * Keys move back when the server returns, so an entry can go stale across an
- * outage, as with memcached. Pass `failover: null` to see the error instead.
+ * Pass `failover: null` to never drop a server, and see the error instead.
  */
 export interface Failover {
-  /** Connection failures in a row before the server is dropped. */
+  /** Connection failures in a row before the server is dropped; a refused
+   * connection is enough by itself. */
   readonly failures: number;
-  /** Milliseconds a dropped server stays out of the ring. */
+  /** How long after a dropped server was last tried it is sent a ping, in
+   * milliseconds. */
   readonly retryMs: number;
 }
 
-/** Two failures in a row, back in after 30 s. */
+/** Two failures in a row, and a ping every 30 s. */
 export const DEFAULT_FAILOVER: Failover = { failures: 2, retryMs: 30_000 };
 
 /**
@@ -75,6 +78,18 @@ export type OpenServer = (host: string, port: number) => Transport | Opening;
  * the next call replaces it. */
 export function unreachable(e: unknown): boolean {
   return e instanceof StatusError ? e.status === Status.Unauthorized : true;
+}
+
+/** Whether nothing listens where the server is said to be. */
+function isRefused(e: unknown): boolean {
+  const { code, cause } = (e ?? {}) as { code?: unknown; cause?: unknown };
+  return (
+    code === "ECONNREFUSED" ||
+    // Bun's `fetch`.
+    code === "ConnectionRefused" ||
+    // Node's has it one level down.
+    (cause as { code?: unknown } | undefined)?.code === "ECONNREFUSED"
+  );
 }
 
 /** A request waited for another to the same server, which stopped answering
@@ -113,9 +128,11 @@ export class Member {
   /** The setbacks count as of the last failure counted, so that the other
    * calls that failed with it are not counted again. */
   private counted = 0;
-  /** `performance.now()` until which this server stays out of the ring: the
-   * wall clock may be set back. */
-  private downUntil = 0;
+  /** Whether the server is used: it was not dropped, or has answered since. */
+  isUp: boolean = true;
+  /** While it is not used: when it is to be sent a ping, by `performance.now()`,
+   * as the wall clock may be set back. */
+  askAt = 0;
   /** The last call that it left without an answer in time, and when; `null`
    * once it answered one. */
   silent: { readonly e: unknown; readonly at: number } | null = null;
@@ -152,10 +169,6 @@ export class Member {
    * may not. */
   get ordered(): boolean {
     return this.transport?.ordered ?? false;
-  }
-
-  isUp(now: number): boolean {
-    return this.downUntil <= now;
   }
 
   /** The connection, if there is one that has not failed for good. */
@@ -210,7 +223,8 @@ export class Member {
     return transport;
   }
 
-  /** Have the server answer, and be the one it was given as. */
+  /** Have the server answer, and be the one it was given as. That alone does not
+   * have it used: see {@link answered}. */
   async ping(): Promise<void> {
     const t = await this.connect();
     const start = performance.now();
@@ -221,7 +235,6 @@ export class Member {
     if (is === null)
       throw new IdentityError(`the server at ${addr} does not say who it is`);
     if (given !== null && !isSame(is, given)) throw new MovedError(is, given);
-    this.answered();
   }
 
   /**
@@ -257,14 +270,14 @@ export class Member {
     if (ms < this.fastest) this.fastest = ms;
   }
 
-  /** The server answered something: it is up and past failures are forgiven. */
-  answered(): void {
+  /** The server answered something: it is up and past failures are forgiven.
+   * Whether it was down. */
+  answered(): boolean {
     this.silent = null;
-    // `downUntil` is only set together with `failures`.
-    if (this.failures !== 0) {
-      this.failures = 0;
-      this.downUntil = 0;
-    }
+    this.failures = 0;
+    const wasUp = this.isUp;
+    this.isUp = true;
+    return !wasUp;
   }
 
   /** Drop a dead transport, keeping its setbacks counted, so that the next
@@ -302,8 +315,8 @@ export class Member {
     return true;
   }
 
-  /** The server was down when it was first tried: it starts out of the ring
-   * rather than costing the first keys that hash to it a failure. */
+  /** The server was down when it was first tried: it starts dropped rather than
+   * costing the first keys that hash to it a failure. */
   startDown(policy: Failover | null): void {
     // What failed so far is behind the drop: a later call that shares that
     // attempt's outcome is not news.
@@ -311,22 +324,21 @@ export class Member {
     if (policy !== null) this.dropOut(policy);
   }
 
-  /** One connection failure; drops the server once they add up. Whether the
-   * server is one to look for elsewhere: it was dropped, or there is no policy
-   * that ever would. */
-  failed(policy: Failover | null): boolean {
+  /** One connection failure; drops the server once they add up, or if the
+   * connection was `refused`. Whether the server is one to look for elsewhere:
+   * it was dropped, or there is no policy that ever would. */
+  failed(policy: Failover | null, refused: boolean): boolean {
     this.failures++;
     if (policy === null) return true;
-    if (this.failures < policy.failures) return false;
+    if (this.failures < policy.failures && !refused) return false;
     this.dropOut(policy);
     return true;
   }
 
-  /** Out of the ring for a retry window, with the count at the limit so one
-   * more failure re-drops the server. */
+  /** Not used until it answers. */
   dropOut(policy: Failover): void {
-    this.failures = policy.failures;
-    this.downUntil = performance.now() + policy.retryMs;
+    this.isUp = false;
+    this.askAt = performance.now() + policy.retryMs;
   }
 
   /** A request starts; every one is matched by an {@link end}. */
@@ -392,8 +404,18 @@ function viewOf(members: readonly Member[], seats: readonly Seat[]): View {
   return { members, seats, zones };
 }
 
-export function isZoneUp(zone: Zone, now: number): boolean {
-  return zone.seats.some((s) => s.member.isUp(now));
+export function isZoneUp(zone: Zone): boolean {
+  return zone.seats.some((s) => s.member.isUp);
+}
+
+/** Where a change of a key goes in a zone. */
+export interface Place {
+  /** `null` if the server is down, and in the home zone all of them. */
+  readonly seat: Seat | null;
+  /** Whether that is the key's own server, and not one that stands in for it. */
+  readonly isOwn: boolean;
+  /** Those that will miss it. */
+  readonly skipped: readonly Seat[];
 }
 
 function fastest(zone: Zone): number {
@@ -410,7 +432,7 @@ const JOIN_TIMEOUT_MS = 2_000;
 /** How long a cluster of which no server answers takes to say so, unless they
  * all fail before. */
 const OPEN_TIMEOUT_MS = 10_000;
-/** The least and the most time between two pings of a server without a place:
+/** The least and the most time between two pings of a server that is not used:
  * `setTimeout` does not wait longer. */
 const RETRY_MIN_MS = 100;
 const RETRY_MAX_MS = 2 ** 31 - 1;
@@ -424,9 +446,10 @@ export class Servers {
   private queue: Promise<void> = Promise.resolve();
   /** The names that more than one server goes by, and who they are. */
   private refused = new Map<string, string>();
-  /** Runs while a server has no place on a ring: it may be up by now, or have
-   * a name of its own. */
+  /** Runs while a server is not used, until {@link nextPing}: it may be up by
+   * now, or have a name of its own. */
   private timer: ReturnType<typeof setTimeout> | undefined;
+  private nextPing = Number.POSITIVE_INFINITY;
   /** Set once closed. */
   dead: ClosedError | null = null;
   /** That of the first transport to open with one: it is the same codec in
@@ -434,11 +457,12 @@ export class Servers {
   compression: Compression | undefined;
   /** Asked when a server is dropped: it may be elsewhere now. */
   private watcher: Watcher | null = null;
-  /** Told that a request for `key` to `seat` is on its way to another server
-   * of the zone, and when it is done. */
-  onMove:
-    | ((seat: Seat, key: Uint8Array, done: Promise<unknown>) => void)
-    | null = null;
+  /** Have a server that answers a ping, but is not used yet, told what it has
+   * missed, all but the last of it done; whether that worked. */
+  onReturn: ((seat: Seat) => Promise<boolean>) | null = null;
+  /** The servers called `names` are used, some of them only now; whether they
+   * have answered just now. */
+  onUse: ((names: readonly string[], answered: boolean) => void) | null = null;
 
   constructor(
     servers: readonly Server[],
@@ -484,6 +508,7 @@ export class Servers {
           () => {
             waiting.delete(m);
             if (done) {
+              this.answered(m);
               this.settle();
               return;
             }
@@ -529,43 +554,83 @@ export class Servers {
     }
   }
 
-  /**
-   * The server of `zone` that has `key` at `now`; if the whole zone is down, the
-   * key's own, because trying it is what finds out it is back. `null` if every
-   * server of the zone was refused. A batch passes one reading for all its
-   * items, so a retry deadline passing mid-batch cannot send two items with one
-   * key to two servers.
-   */
-  seat(zone: Zone, key: Uint8Array, now: number): Seat | null {
-    const { seats } = zone;
-    if (seats.length < 2) return seats[0] ?? null;
-    const at = zone.ring.locate(
-      key,
-      // biome-ignore lint/style/noNonNullAssertion: the ring holds one point set per seat
-      (i) => seats[i]!.member.isUp(now),
-    );
-    // biome-ignore lint/style/noNonNullAssertion: an index the ring took from `seats`
-    return seats[at]!;
+  /** The server that `key` belongs to in `zone`, up or not; `null` if every
+   * server of the zone was refused. */
+  owner(zone: Zone, key: Uint8Array): Seat | null {
+    return locate(zone, key, () => true);
   }
 
   /**
-   * The zone to read from, and to have written before a write is done: the one
-   * given or the fastest, or if that is down the one after it.
+   * The server a request for `key` goes to in `zone`: its {@link owner}, up or
+   * not. But in the home zone, or if it is the only one, the others take over
+   * the keys of one that is down; if all are, it is the owner again.
    */
-  own(now: number): Zone | null {
+  sendsTo(zone: Zone, key: Uint8Array): Seat | null {
+    return zone.name === this.home?.name
+      ? locate(zone, key, ({ member }) => member.isUp)
+      : this.owner(zone, key);
+  }
+
+  /** Where a change of `key` goes in `zone`: as {@link sendsTo}, unless that is
+   * down. */
+  place(zone: Zone, key: Uint8Array): Place {
+    const own = this.owner(zone, key);
+    if (own === null || own.member.isUp)
+      return { seat: own, isOwn: true, skipped: [] };
+    if (zone.name !== this.home?.name || !isZoneUp(zone))
+      return { seat: null, isOwn: false, skipped: [own] };
+    // Every one on the ring before the one that is up misses it.
+    const skipped = new Set<Seat>();
+    const seat = locate(zone, key, (s) => {
+      if (!s.member.isUp) skipped.add(s);
+      return s.member.isUp;
+    });
+    return { seat, isOwn: false, skipped: [...skipped] };
+  }
+
+  /** The server that stood in for the one called `name` at home while `key` could
+   * not go there, if any did. */
+  standIn(name: string, key: Uint8Array): Seat | null {
+    const { home } = this;
+    const isOther = (s: Seat) => s.name !== name && s.member.isUp;
+    const seat = home && locate(home, key, isOther);
+    return seat !== null && isOther(seat) ? seat : null;
+  }
+
+  /** The zone to read from, up or not: the one given, or the fastest that is
+   * up. `null` if there is none. */
+  own(): Zone | null {
     const { zones } = this.view;
-    if (zones.length < 2) return zones[0] ?? null;
-    const up = this.up(now);
     const given = zones.find((z) => z.name === this.zone);
-    if (given !== undefined)
-      return up.includes(given) ? given : (up[0] ?? given);
+    if (given !== undefined || zones.length < 2) return given ?? this.home;
+    let best: Zone | null = null;
     // The first of the fastest: the home zone, before any was timed.
-    return (
-      up.reduce<Zone | null>(
-        (best, z) => (best !== null && fastest(best) <= fastest(z) ? best : z),
-        null,
-      ) ?? this.home
-    );
+    for (const z of zones)
+      if (isZoneUp(z) && (best === null || fastest(z) < fastest(best)))
+        best = z;
+    return best ?? this.home;
+  }
+
+  /**
+   * The zones `key` is read from by a client whose own one is `own`: the first,
+   * which a write waits for as well, and the one to turn to if that does not
+   * have it.
+   *
+   * The first is the own zone, or if the key's server there is down, the first
+   * by name where it is up. The second is the home zone, as what is counted or
+   * locked there is nowhere else; if that is the first or down, the next by name
+   * where the key's server is up. No neighbour of a server that is down is asked
+   * but in the home zone, as it would have nothing.
+   */
+  reads(own: Zone, key: Uint8Array): readonly [Zone, Zone | null] {
+    const { zones } = this.view;
+    const home = this.home ?? own;
+    if (zones.length < 2) return [own, null];
+    const has = (z: Zone) => this.owner(z, key)?.member.isUp === true;
+    const next = (not: Zone) => zones.find((z) => z !== not && has(z)) ?? null;
+    const first = has(own) ? own : (next(own) ?? (isZoneUp(home) ? home : own));
+    const second = first !== home && isZoneUp(home) ? home : next(first);
+    return [first, second];
   }
 
   /** The zone whose name sorts first, up or not. */
@@ -573,16 +638,22 @@ export class Servers {
     return this.view.zones[0] ?? null;
   }
 
-  /** The zones that are up, by name. */
-  up(now: number): Zone[] {
-    return this.view.zones.filter((z) => isZoneUp(z, now));
+  /** The server called `name`, if it has a place. */
+  named(name: string): Seat | undefined {
+    return this.view.seats.find((s) => s.name === name);
+  }
+
+  /** The addresses of the servers that never said who they are. */
+  unknown(): string[] {
+    const { members } = this.view;
+    return members.filter((m) => m.who === null).map((m) => m.server.addr);
   }
 
   /** What a request to `seat` that has been in line since `since` fails with
    * instead of being sent, if it is not to be. */
   givenUp(seat: Seat, since: number): NotSentError | null {
     const { silent } = seat.member;
-    if (!seat.member.isUp(performance.now())) return new NotSentError(seat);
+    if (!seat.member.isUp) return new NotSentError(seat);
     // A policy drops it soon enough, and until then it may answer again.
     if (this.failover !== null) return null;
     return silent !== null && silent.at >= since
@@ -592,16 +663,14 @@ export class Servers {
 
   /**
    * One request to one server, with its outcome fed to the failure policy. A
-   * `MovedError` is not one of it: given a key the request goes on to whichever
-   * server has that by now, `moves` times at most, and given a function that has
-   * it sent anew. Requests that come back together go on in their order, if that
-   * looks where to with {@link moved} and sends as soon as it knows.
+   * `MovedError` is not one of it: `anew` is to send the request anew. Requests
+   * that come back together go on in their order, if that looks where to with
+   * {@link moved} and sends as soon as it knows.
    */
-  async call<T = never>(
+  async call<T>(
     seat: Seat,
     frame: Uint8Array,
-    anew: Uint8Array | ((e: MovedError) => Promise<T>),
-    moves = MOVES,
+    anew: (e: MovedError) => Promise<T>,
   ): Promise<Reply | T> {
     const { member } = seat;
     if (this.dead) throw this.dead;
@@ -612,27 +681,40 @@ export class Servers {
       const start = transport.ordered ? 0 : performance.now();
       const reply = await transport.request(frame, seat);
       if (!transport.ordered) member.took(performance.now() - start);
-      member.answered();
+      this.answered(member);
       return reply;
     } catch (e) {
-      if (e instanceof MovedError) {
-        if (typeof anew === "function") return await anew(e);
-        if (moves === 0) throw e;
-        const done = this.moved(seat, anew).then((next) => {
-          if (next === null) throw e;
-          return this.call(next, frame, anew, moves - 1);
-        });
-        this.onMove?.(seat, anew, done);
-        return await done;
-      }
+      if (e instanceof MovedError) return await anew(e);
       if (isTimeout(e)) member.silent = { e, at: performance.now() };
-      if (!unreachable(e)) member.answered();
-      else if (member.newSetback(transport) && member.failed(this.failover))
+      if (!unreachable(e)) this.answered(member);
+      else if (
+        member.newSetback(transport) &&
+        member.failed(this.failover, isRefused(e))
+      )
         this.dropped();
       throw e;
     } finally {
       member.end();
     }
+  }
+
+  /** A request to a server that is not used yet, which its answer does not
+   * change. */
+  async callUnused(seat: Seat, frame: Uint8Array): Promise<Reply> {
+    const { member } = seat;
+    member.begin();
+    try {
+      return await (await member.connect()).request(frame, seat);
+    } finally {
+      member.end();
+    }
+  }
+
+  /** `member` answered. If it was down, it is told what it has missed. */
+  private answered(member: Member): void {
+    if (!member.answered()) return;
+    const seat = this.view.seats.find((s) => s.member === member);
+    if (seat !== undefined) this.onUse?.([seat.name], true);
   }
 
   /**
@@ -650,43 +732,56 @@ export class Servers {
       await this.settle();
     }
     const now = this.view.zones.find((z) => z.name === zone);
-    const next = now && this.seat(now, key, performance.now());
+    const next = now && this.sendsTo(now, key);
     if (!next || (next.member === member && isSame(next, seat))) return null;
     return next;
   }
 
   private dropped(): void {
     this.watcher?.hurry();
+    this.keep();
     // Another address of the same server may do.
-    if (this.hasSpare()) this.settle();
-  }
-
-  private hasSpare(): boolean {
-    return this.view.seats.length < this.view.members.length;
+    if (this.view.seats.length < this.view.members.length) this.settle();
   }
 
   /** Ping every server, dropped ones included. */
   async ping(): Promise<void> {
     if (this.dead) throw this.dead;
     const settled = await Promise.allSettled(
-      this.view.members.map(async (m) => {
-        try {
-          await m.ping();
-        } catch (e) {
-          if (e instanceof MovedError && this.failover !== null)
-            m.dropOut(this.failover);
-          else if (!unreachable(e)) m.answered();
-          else if (m.newSetback(m.live()) && m.failed(this.failover))
-            this.dropped();
-          throw e;
-        }
-      }),
+      this.view.members.map((m) => this.pingOne(m)),
     );
     // One of them may be another than it was, or have answered at last.
     await this.settle();
     for (const result of settled) {
       if (result.status === "rejected") throw result.reason;
     }
+  }
+
+  private async pingOne(m: Member): Promise<void> {
+    try {
+      await m.ping();
+      this.answered(m);
+    } catch (e) {
+      if (e instanceof MovedError && this.failover !== null)
+        m.dropOut(this.failover);
+      else if (!unreachable(e)) this.answered(m);
+      else if (m.newSetback(m.live()) && m.failed(this.failover, isRefused(e)))
+        this.dropped();
+      throw e;
+    }
+  }
+
+  /** Whether `seat`, which is used, answers a ping as the server it is. */
+  async isBack(seat: Seat): Promise<boolean> {
+    const { member } = seat;
+    try {
+      await this.pingOne(member);
+      if (member.who !== null && isSame(member.who, seat)) return true;
+    } catch (e) {
+      if (!(e instanceof MovedError)) return false;
+    }
+    await this.settle();
+    return false;
   }
 
   /** Have the servers follow what `watcher` finds. */
@@ -773,6 +868,13 @@ export class Servers {
       });
     }
     this.keep();
+    // One that missed something may be at another address, or in the place it had
+    // before.
+    const used = seats.filter((s) => s.member.isUp);
+    this.onUse?.(
+      used.map((s) => s.name),
+      false,
+    );
   }
 
   /** Which of the members `all` is the server called `name`, or why none is. */
@@ -788,8 +890,7 @@ export class Servers {
         }
         if (up.length > 0) left = up;
       } else {
-        const now = performance.now();
-        const up = all.filter((m) => m.isUp(now));
+        const up = all.filter((m) => m.isUp);
         if (up.length > 0) left = up;
       }
     }
@@ -799,25 +900,74 @@ export class Servers {
     return left.find((m) => m === has) ?? left[0]!;
   }
 
-  /** Ask those without a place again later, if there are any. */
+  /** Those that are not used: down, or without a place on a ring. */
+  private unused(): Member[] {
+    const { members, seats } = this.view;
+    const seated = new Set(seats.map((s) => s.member));
+    return members.filter((m) => !m.isUp || !seated.has(m));
+  }
+
+  private get retryMs(): number {
+    return Math.max((this.failover ?? DEFAULT_FAILOVER).retryMs, RETRY_MIN_MS);
+  }
+
+  /** Set the timer for the next ping of one that is not used, if there are
+   * any. */
   private keep(): void {
-    if (this.timer !== undefined || !this.hasSpare()) return;
-    const { retryMs } = this.failover ?? DEFAULT_FAILOVER;
-    this.timer = setTimeout(
-      async () => {
-        const { members, seats } = this.view;
-        const seated = new Set(seats.map((s) => s.member));
-        await Promise.all(
-          members.filter((m) => !seated.has(m)).map((m) => m.isThere()),
-        );
-        this.timer = undefined;
-        await this.settle();
-      },
-      Math.min(Math.max(retryMs, RETRY_MIN_MS), RETRY_MAX_MS),
-    );
+    clearTimeout(this.timer);
+    this.nextPing = Number.POSITIVE_INFINITY;
+    if (this.dead) return;
+    const now = performance.now();
+    for (const m of this.unused()) {
+      // It is up, and was not waited for until now.
+      if (m.isUp && m.askAt <= now) m.askAt = now + this.retryMs;
+      this.nextPing = Math.min(this.nextPing, m.askAt);
+    }
+    if (this.nextPing === Number.POSITIVE_INFINITY) return;
+    const ms = Math.min(Math.max(this.nextPing - now, 0), RETRY_MAX_MS);
+    this.timer = setTimeout(() => this.ask(), ms);
     // No reason for the process to stay. Where timers are numbers there is no
     // process to keep.
     (this.timer as { unref?: () => void }).unref?.();
+  }
+
+  /** A request is made: send the pings that are due by now, as some runtimes
+   * have no timers between requests. */
+  wake(): void {
+    if (
+      this.nextPing < Number.POSITIVE_INFINITY &&
+      this.nextPing <= performance.now()
+    )
+      this.ask();
+  }
+
+  /** Send a ping to those that are not used and due one. */
+  private ask(): void {
+    const now = performance.now();
+    const due = this.unused().filter((m) => m.askAt <= now);
+    for (const m of due) {
+      // Not again before this one is over, nor never if it is cut short with
+      // the request that sent it.
+      m.askAt = now + Math.max(this.retryMs, 2 * JOIN_TIMEOUT_MS);
+      this.returned(m).then(async (isBack) => {
+        if (isBack) return this.settle();
+        m.askAt = now + this.retryMs;
+        this.keep();
+      });
+    }
+    this.keep();
+  }
+
+  /** Whether `m`, which is not used, answers a ping. What it has missed is
+   * deleted there before it is used again, for nobody to read it. */
+  private async returned(m: Member): Promise<boolean> {
+    if (!(await m.isThere())) return false;
+    // If it is another server by now, that one missed something else.
+    const seat = this.view.seats.find((s) => s.member === m);
+    if (seat !== undefined && m.who !== null && isSame(m.who, seat))
+      if ((await this.onReturn?.(seat)) === false) return false;
+    this.answered(m);
+    return true;
   }
 
   close(): void {
@@ -826,6 +976,18 @@ export class Servers {
     clearTimeout(this.timer);
     for (const m of [...this.view.members, ...this.outside]) m.close(this.dead);
   }
+}
+
+/** The first server on the ring of `zone` from `key` on that `takes` it, or the
+ * key's own if none does. */
+function locate(
+  { seats, ring }: Zone,
+  key: Uint8Array,
+  takes: (seat: Seat) => boolean,
+): Seat | null {
+  if (seats.length < 2) return seats[0] ?? null;
+  // biome-ignore lint/style/noNonNullAssertion: the ring holds one point set per seat
+  return seats[ring.locate(key, (i) => takes(seats[i]!))]!;
 }
 
 /** How many servers the members are, by what they said last. */

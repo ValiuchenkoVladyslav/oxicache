@@ -443,19 +443,41 @@ async fn calls_from_many_tasks_share_the_connections() {
     }
 }
 
+/// `connect` has the default policy: two lost connections in a row, but nothing
+/// listens where one is refused.
 #[tokio::test]
-async fn the_default_policy_takes_two_failures() {
-    let (mut servers, addrs) = servers(3);
-    // `connect` is the default policy: two failures in a row, 30 s out.
-    let c = Cluster::connect(&addrs, "t").await.unwrap();
+async fn the_default_policy_takes_two_failures_or_one_refusal() {
+    let (mut servers, addrs) = servers(2);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hangs_up = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                while let Some(op) = read_request(&mut socket).await {
+                    if op == oxicache_wire::Op::Incr as u8 || answer(&mut socket, op).await.is_err()
+                    {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    let all = [addrs[0], addrs[1], hangs_up];
+    let c = Cluster::connect(all, "t").await.unwrap();
+    let key = key_on(&c, hangs_up);
+    c.incr(&key, 1).await.unwrap_err();
+    assert_eq!(c.live_addrs(), all, "one failure is not enough");
+    assert_eq!(c.owner(&key), hangs_up);
+    c.incr(&key, 1).await.unwrap_err();
+    assert_eq!(c.live_addrs(), addrs, "the second drops it");
+    assert_ne!(c.owner(&key), hangs_up);
+
     let dying = servers.remove(0);
     let key = key_on(&c, dying.addr());
     let gone = dying.stop().await;
     c.get::<u8>(&key).await.unwrap_err();
-    assert_eq!(c.live_addrs(), addrs, "one failure is not enough");
-    assert_eq!(c.owner(&key), gone);
-    c.get::<u8>(&key).await.unwrap_err();
-    assert_eq!(c.live_addrs(), addrs[1..], "the second drops it");
+    assert_eq!(c.live_addrs(), addrs[1..]);
     assert_ne!(c.owner(&key), gone);
 }
 
@@ -472,7 +494,7 @@ async fn a_ping_finds_a_dropped_server_before_its_retry_is_due() {
 
     let back = Served::bind(gone);
     assert_eq!(back.addr(), gone);
-    // Still out: the window has 300 s to run and nothing has asked.
+    // Still out: the next ping is due in 300 s and nothing has asked.
     assert_ne!(c.owner(&key), gone);
     c.ping().await.unwrap();
     assert_eq!(c.live_addrs(), addrs, "the answer to the ping put it back");
@@ -968,10 +990,9 @@ async fn a_reconnect_outlives_the_call_that_started_it() {
 #[tokio::test]
 async fn an_unreachable_host_is_dropped_by_calls_that_time_out() {
     let (mut servers, addrs) = servers(2);
-    let c = cluster(&addrs, Duration::from_millis(100)).await;
+    let c = cluster(&addrs, Duration::from_secs(300)).await;
     let gone = servers.remove(1).stop().await;
     let key = key_on(&c, gone);
-    c.get::<u8>(&key).await.unwrap_err();
     let socket = tokio::net::TcpSocket::new_v4().unwrap();
     socket.set_reuseaddr(true).unwrap();
     socket.bind(gone).unwrap();
@@ -981,7 +1002,7 @@ async fn an_unreachable_host_is_dropped_by_calls_that_time_out() {
     while let Ok(Ok(s)) = tokio::time::timeout(wait, tokio::net::TcpStream::connect(gone)).await {
         backlog.push(s);
     }
-    assert_eq!(c.live_addrs(), addrs, "tried again after the retry time");
+    assert_eq!(c.live_addrs(), addrs, "nobody has asked it yet");
 
     let start = std::time::Instant::now();
     while tokio::time::timeout(wait, c.get::<u8>(&key)).await.is_err() {

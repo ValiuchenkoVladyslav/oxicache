@@ -157,6 +157,9 @@ impl<'a, V> Get<'a, V> {
     /// `lease` (rounded up to whole milliseconds, at most an hour): a
     /// holder that never stores frees the key for the next reader then.
     ///
+    /// Of several zones the client's own gives the lease. If another still has
+    /// the value, the caller gets that as [`Lease::Hit`] and no lease.
+    ///
     /// Not re-issued if the connection is lost after it was sent: a second
     /// copy would find the first one's lease and wait it out.
     pub fn lease(self, lease: Duration) -> Get<'a, V, Leased> {

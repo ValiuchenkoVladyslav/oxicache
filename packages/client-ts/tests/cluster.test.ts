@@ -520,41 +520,6 @@ describe("batches", () => {
     expect(servers.map((s) => s.seen)).toEqual([0, 0]);
   });
 
-  test("one clock reading routes a whole batch, so one key has one server", async () => {
-    const { fakes: servers, nodes } = fakes(2);
-    const c = await cluster({
-      ...opts(nodes),
-      failover: { failures: 1, retryMs: 1000 },
-    });
-    const key = keyOn(c, "10.0.0.0:4433");
-    // The clock stands still while the server is dropped, so its retry
-    // deadline is exactly 1000 ms after `start`, however slow the runner.
-    const realNow = performance.now;
-    const start = realNow.call(performance);
-    let now = start;
-    performance.now = () => now;
-    try {
-      must(servers[0]).fail = new ClosedError();
-      expect(c.get(key)).rejects.toBeInstanceOf(ClosedError);
-      await Bun.sleep(0);
-      must(servers[0]).fail = null;
-      expect(c.live()).toEqual(["10.0.0.1:4433"]);
-      counted(servers);
-      // Then it ticks a millisecond per reading, starting one short of the
-      // retry deadline: read per item, the deadline would pass between the
-      // SET and the GET and send them to different servers.
-      now = start + 999;
-      performance.now = () => now++;
-      expect(await c.batch([op.set(key, 1), op.get<number>(key)])).toEqual([
-        undefined,
-        1,
-      ]);
-    } finally {
-      performance.now = realNow;
-    }
-    expect(servers.map((s) => s.seen)).toEqual([0, 1]);
-  });
-
   test("a batch fails as a whole when one of its servers does", async () => {
     const { servers, c } = await open({ failover: quick });
     const keys = Array.from({ length: 30 }, (_, i) => `item:${i}`);
@@ -788,13 +753,20 @@ describe("opening and closing", () => {
       })),
       failover: quick,
     });
-    await Bun.sleep(quick.retryMs + 10);
-    const key = keyOn(c, "10.0.0.0:4433");
-    const pending = c.get(key);
+    const key = keyOn(c, "10.0.0.1:4433");
+    // Nobody asks for it: a ping is what tries it again.
+    await until(() => attempt === 2);
+    expect(await c.get(key)).toBeNull();
+    // With no other left a request does wait for it.
+    for (const s of servers) s.fail = new ClosedError();
+    c.ping().catch(() => undefined);
+    await until(() => c.live().length === 0);
+    const all = Array.from({ length: 100 }, (_, i) => c.get(`k${i}`));
+    const results = Promise.allSettled(all);
     await Bun.sleep(0);
     c.close();
     // Rejected at close, not left waiting on a server that may never answer.
-    await expect(pending).rejects.toBeInstanceOf(ClosedError);
+    for (const { status } of await results) expect(status).toBe("rejected");
     must(gate.arrive)();
     await Bun.sleep(0);
     expect(attempt).toBe(2);
