@@ -59,12 +59,14 @@ use std::sync::atomic::{
 
 use crate::epoch::Guard;
 use crate::heap;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 
 use super::counters::add_unshared;
 use super::lease::{Grant, Leases};
-use super::table::{EntryRef, Index, Inserted, WARM_LINES, Writer, prefetch_addr, retire};
-use super::{Taken, Ttl, Verdict, early, large, slab};
+use super::table::{
+    Candidate, EntryRef, Index, Inserted, WARM_LINES, Writer, prefetch_addr, retire_both,
+};
+use super::{Taken, Ttl, Verdict, early, large, mem, slab};
 
 /// Where RECENT's target starts, as a share of the shard's bytes. ARC
 /// starts at none; from the middle the target reaches either extreme in
@@ -399,21 +401,29 @@ impl Clone for Entry {
 impl Drop for Entry {
     #[inline]
     fn drop(&mut self) {
-        if self.header().rc.fetch_sub(1, Release) != 1 {
-            return;
-        }
-        std::sync::atomic::fence(Acquire);
-        let (size, class) = (self.size(), self.class());
-        // SAFETY: last handle; nobody else can observe the allocation. The
-        // header has nothing to drop, and its count is zero, as the slab
-        // wants a free chunk's to be.
-        unsafe {
-            if class == LARGE_CLASS {
-                large::free(self.0.cast(), size);
-            } else {
-                slab::free(self.0.cast(), class);
-            }
-        }
+        // SAFETY: this handle is one count, and goes with it.
+        unsafe { self.release(1) };
+    }
+}
+
+/// The shard's two handles to one entry, the index's and its queue's, given
+/// up together: one count of two rather than two of one.
+pub(super) struct Both(std::mem::ManuallyDrop<Entry>);
+
+impl Both {
+    #[inline]
+    pub(super) fn new(a: Entry, b: Entry) -> Self {
+        debug_assert!(Entry::ptr_eq(&a, &b));
+        std::mem::forget(b);
+        Self(std::mem::ManuallyDrop::new(a))
+    }
+}
+
+impl Drop for Both {
+    #[inline]
+    fn drop(&mut self) {
+        // SAFETY: `new` was given two handles and dropped neither.
+        unsafe { self.0.release(2) };
     }
 }
 
@@ -797,6 +807,57 @@ impl Entry {
         }
     }
 
+    /// Give up `n` handles, and free the entry if they were the last.
+    ///
+    /// If the count is `n`, no other handle is left, and none can appear:
+    /// one is only ever made from another (a reader that found the entry
+    /// under a pin makes its own from the index's, which is not given up
+    /// before that pin is over). So nobody can change the count any more, and
+    /// a load and a store do, as in libstdc++'s `shared_ptr`: a locked
+    /// instruction would wait for every store before it, and was most of
+    /// the time an entry took to free.
+    ///
+    /// # Safety
+    /// The caller owns `n` handles, and uses them no more.
+    #[inline(always)]
+    unsafe fn release(&self, n: u32) {
+        let rc = &self.header().rc;
+        // Acquire, with the release of the handles given up on other
+        // threads: what they did with the entry is over.
+        if rc.load(Acquire) == n {
+            rc.store(0, Relaxed);
+        } else if rc.fetch_sub(n, Release) == n {
+            std::sync::atomic::fence(Acquire);
+        } else {
+            return;
+        }
+        let (size, class) = (self.size(), self.class());
+        // SAFETY: last handle; nobody else can observe the allocation. The
+        // header has nothing to drop, and its count is zero, as the slab
+        // wants a free chunk's to be.
+        unsafe {
+            if class == LARGE_CLASS {
+                large::free(self.0.cast(), size);
+            } else {
+                slab::free(self.0.cast(), class);
+            }
+        }
+    }
+
+    /// A second handle to an entry, [`clone`](Clone::clone) for the one that
+    /// has the first alone: nobody else can change the count, so it takes no
+    /// locked instruction.
+    #[inline]
+    fn twin(&mut self) -> Self {
+        let rc = &self.header().rc;
+        // Acquire, as in `release`.
+        if rc.load(Acquire) != 1 {
+            return self.clone();
+        }
+        rc.store(2, Relaxed);
+        Self(self.0)
+    }
+
     /// Where the value's bytes go; only for an entry no one else holds.
     fn value_ptr(&self) -> *mut u8 {
         // SAFETY: the value follows the header and the key.
@@ -841,6 +902,13 @@ impl Entry {
     pub fn key(&self) -> &[u8] {
         // SAFETY: `klen` initialised key bytes follow the header.
         unsafe { std::slice::from_raw_parts(self.data(), self.klen()) }
+    }
+
+    /// Whether the entry is `key`'s.
+    #[inline(always)]
+    pub(super) fn has_key(&self, key: &[u8]) -> bool {
+        // SAFETY: as long as `key`, by the first half of the test.
+        self.klen() == key.len() && unsafe { mem::eq(self.data(), key) }
     }
 
     /// The value. That of a counter or a bucket is its number at this
@@ -1171,10 +1239,18 @@ unsafe fn copy_nontemporal(dst: *mut u8, src: &[u8]) {
     const LINE: usize = 64;
     let head = dst.align_offset(LINE).min(src.len());
     let body = (src.len() - head) / LINE * LINE;
+    let done = head + body;
     // SAFETY: `head + body <= src.len()`, so every access stays within the
     // caller's `src.len()` bytes; unaligned loads, and `d + i` is 64-aligned
     // for the streaming stores.
     unsafe {
+        // The line the value ends in part of is stored to like any other,
+        // once the others are streamed: a store that would wait for memory,
+        // and the write's next ones behind it. Asked for now, the line is
+        // here by then (3-6 % of an evicting write of 1-16 KiB).
+        if done < src.len() {
+            mem::prefetch_write(dst.add(done));
+        }
         std::ptr::copy_nonoverlapping(src.as_ptr(), dst, head);
         let (s, d) = (src.as_ptr().add(head), dst.add(head));
         let mut i = 0;
@@ -1184,7 +1260,6 @@ unsafe fn copy_nontemporal(dst: *mut u8, src: &[u8]) {
             i += V;
         }
         _mm_sfence();
-        let done = head + body;
         std::ptr::copy_nonoverlapping(src.as_ptr().add(done), dst.add(done), src.len() - done);
     }
 }
@@ -1202,12 +1277,40 @@ const BLOCK: usize = 4096;
 /// A slot whose entry left the cache from the middle of the queue is
 /// emptied where it is (a hole), so the entry's memory is free at once and
 /// only the 8-byte slot waits for the front to reach it.
-type Block = Box<[MaybeUninit<Option<Entry>>]>;
-const _: () = assert!(std::mem::size_of::<Option<Entry>>() == 8);
+type Slot = MaybeUninit<Option<Entry>>;
+const _: () = assert!(std::mem::size_of::<Slot>() == 8);
 
-#[derive(Default)]
+/// [`BLOCK`] slots of a [`Fifo`], uninitialised as they come. By raw pointer
+/// and not a `Box`, which would claim the slots for itself alone each time
+/// it is moved, while the queue goes to its two end blocks by pointer.
+struct Block(NonNull<Slot>);
+
+// SAFETY: the block owns its slots, and what they hold (`Entry`) is `Send`.
+unsafe impl Send for Block {}
+
+impl Block {
+    fn new() -> Self {
+        let slots = Box::into_raw(Box::<[Option<Entry>]>::new_uninit_slice(BLOCK));
+        // SAFETY: from a `Box`, so not null.
+        Self(unsafe { NonNull::new_unchecked(slots.cast()) })
+    }
+}
+
+impl Drop for Block {
+    fn drop(&mut self) {
+        let slots = std::ptr::slice_from_raw_parts_mut(self.0.as_ptr(), BLOCK);
+        // SAFETY: from the `Box` of `BLOCK` slots in `new`, freed once. What
+        // the slots held was popped by the queue.
+        drop(unsafe { Box::from_raw(slots) });
+    }
+}
+
 struct Fifo {
     blocks: VecDeque<Block>,
+    /// The slots of the front and the back block, dangling while there is
+    /// none: nearly all a queue does is at its two ends.
+    first: NonNull<Slot>,
+    last: NonNull<Slot>,
     /// For each block, a bound on the deadlines of the entries put in it:
     /// the least `deadline - 1` (wrapping, so no deadline is `u64::MAX`)
     /// of any entry ever pushed or filled into it since it joined the
@@ -1228,10 +1331,43 @@ struct Fifo {
     popped: u64,
 }
 
+// SAFETY: `first` and `last` point into blocks the queue owns.
+unsafe impl Send for Fifo {}
+
+impl Default for Fifo {
+    fn default() -> Self {
+        Self {
+            blocks: VecDeque::new(),
+            first: NonNull::dangling(),
+            last: NonNull::dangling(),
+            soonest: VecDeque::new(),
+            front: 0,
+            back: 0,
+            len: 0,
+            holes: 0,
+            popped: 0,
+        }
+    }
+}
+
 impl Fifo {
     #[inline]
     fn len(&self) -> usize {
         self.len
+    }
+
+    /// Where slot `i` is, which must be below `len`.
+    #[inline(always)]
+    fn at(&self, i: usize) -> NonNull<Slot> {
+        debug_assert!(i < self.len);
+        let at = self.front + i;
+        let block = if at < BLOCK {
+            self.first
+        } else {
+            self.blocks[at / BLOCK].0
+        };
+        // SAFETY: a block has `BLOCK` slots.
+        unsafe { block.add(at % BLOCK) }
     }
 
     #[inline]
@@ -1245,17 +1381,17 @@ impl Fifo {
         if i >= self.len {
             return None;
         }
-        let at = self.front + i;
-        // SAFETY: the `len` slots from `front` on are initialised.
-        unsafe { self.blocks[at / BLOCK][at % BLOCK].assume_init_ref() }.as_ref()
+        // SAFETY: the `len` slots from `front` on are initialised, and only
+        // `&mut self` changes them.
+        unsafe { self.at(i).as_ref().assume_init_ref() }.as_ref()
     }
 
     #[inline]
     fn slot_mut(&mut self, i: usize) -> &mut Option<Entry> {
         assert!(i < self.len);
-        let at = self.front + i;
-        // SAFETY: the `len` slots from `front` on are initialised.
-        unsafe { self.blocks[at / BLOCK][at % BLOCK].assume_init_mut() }
+        // SAFETY: the `len` slots from `front` on are initialised, and
+        // `&mut self` is the only way to them.
+        unsafe { self.at(i).as_mut().assume_init_mut() }
     }
 
     /// The slot holding `e`, from the sequence number `e` keeps.
@@ -1265,6 +1401,24 @@ impl Fifo {
         (first as usize..self.len)
             .step_by(1 << SLOT_BITS)
             .find(|&i| self.get(i).is_some_and(|x| Entry::ptr_eq(x, e)))
+    }
+
+    /// The slot holding `e`, an entry in this queue, told without reading
+    /// it: `None` if the queue is so long that `e`'s sequence number names
+    /// several, which only [`find`](Self::find) tells apart.
+    #[inline]
+    fn slot_of(&self, e: &Entry) -> Option<usize> {
+        let i = (e.slot().wrapping_sub(self.popped) & SLOT_MASK) as usize;
+        debug_assert!(self.len > 1 << SLOT_BITS || self.find(e) == Some(i));
+        (self.len <= 1 << SLOT_BITS).then_some(i)
+    }
+
+    /// Put `e` in slot `i`, over the handle there, which is not dropped.
+    #[inline]
+    fn overwrite(&mut self, i: usize, e: Entry) {
+        assert!(i < self.len);
+        // SAFETY: a slot of the queue, and `&mut self` the only way to it.
+        unsafe { self.at(i).as_mut() }.write(Some(e));
     }
 
     /// Empty slot `i`, leaving a hole.
@@ -1281,13 +1435,7 @@ impl Fifo {
     fn prefetch_slot(&self, e: &Entry) {
         let i = (e.slot().wrapping_sub(self.popped) & SLOT_MASK) as usize;
         if i < self.len {
-            let at = self.front + i;
-            prefetch_addr(
-                self.blocks[at / BLOCK]
-                    .as_ptr()
-                    .wrapping_add(at % BLOCK)
-                    .cast(),
-            );
+            prefetch_addr(self.at(i).as_ptr().cast());
         }
     }
 
@@ -1303,18 +1451,43 @@ impl Fifo {
 
     #[inline]
     fn push_back(&mut self, e: Entry, spare: &mut Vec<Block>) {
-        if self.blocks.is_empty() || self.back == BLOCK {
-            let b = spare.pop().unwrap_or_else(|| Box::new_uninit_slice(BLOCK));
-            self.blocks.push_back(b);
-            self.soonest.push_back(u64::MAX);
-            self.back = 0;
+        if self.back == BLOCK || self.blocks.is_empty() {
+            self.add_block(spare);
         }
-        let b = self.soonest.back_mut().unwrap();
-        *b = (*b).min(e.deadline().wrapping_sub(1));
+        let deadline = e.deadline();
+        if deadline != 0 {
+            let b = self.soonest.back_mut().unwrap();
+            *b = (*b).min(deadline - 1);
+        }
         e.set_slot(self.popped + self.len as u64);
-        self.blocks.back_mut().unwrap()[self.back].write(Some(e));
+        // SAFETY: `back` is below `BLOCK`, so a slot of the back block, free
+        // as the queue ends before it.
+        unsafe { self.last.add(self.back).as_mut() }.write(Some(e));
         self.back += 1;
         self.len += 1;
+    }
+
+    /// Fetch the line of the slot that the next push fills.
+    #[inline]
+    fn warm_back(&self) {
+        if self.back < BLOCK && !self.blocks.is_empty() {
+            // SAFETY: a slot of the back block, as in `push_back`.
+            mem::prefetch_write(unsafe { self.last.add(self.back) }.as_ptr().cast());
+        }
+    }
+
+    /// Append an empty block, for the next push.
+    #[cold]
+    #[inline(never)]
+    fn add_block(&mut self, spare: &mut Vec<Block>) {
+        let b = spare.pop().unwrap_or_else(Block::new);
+        self.last = b.0;
+        if self.blocks.is_empty() {
+            self.first = b.0;
+        }
+        self.blocks.push_back(b);
+        self.soonest.push_back(u64::MAX);
+        self.back = 0;
     }
 
     /// Pop the front slot: its entry, or `None` for a hole or an empty
@@ -1326,7 +1499,7 @@ impl Fifo {
         }
         // SAFETY: `len > 0`, so the front slot is initialised; advancing
         // `front` past it hands ownership to the caller.
-        let e = unsafe { self.blocks[0][self.front].assume_init_read() };
+        let e = unsafe { self.first.add(self.front).as_ref().assume_init_read() };
         self.holes -= usize::from(e.is_none());
         self.front += 1;
         self.len -= 1;
@@ -1337,15 +1510,24 @@ impl Fifo {
             self.back = 0;
             self.soonest[0] = u64::MAX;
         } else if self.front == BLOCK {
-            let b = self.blocks.pop_front().unwrap();
-            self.soonest.pop_front();
-            // Keep a few empty blocks for the next push; free the rest.
-            if spare.len() < SPARE_BLOCKS {
-                spare.push(b);
-            }
-            self.front = 0;
+            self.drop_block(spare);
         }
         e
+    }
+
+    /// Let go of the front block, whose slots are all popped, with another
+    /// behind it.
+    #[cold]
+    #[inline(never)]
+    fn drop_block(&mut self, spare: &mut Vec<Block>) {
+        let b = self.blocks.pop_front().unwrap();
+        self.soonest.pop_front();
+        // Keep a few empty blocks for the next push; free the rest.
+        if spare.len() < SPARE_BLOCKS {
+            spare.push(b);
+        }
+        self.first = self.blocks[0].0;
+        self.front = 0;
     }
 
     /// Whether an entry in the block of slot `i` may be expired at clock
@@ -1395,6 +1577,17 @@ impl Drop for Fifo {
     }
 }
 
+/// How many places from a queue's front an entry's header is fetched, and at
+/// how many, with the header in to say where, the rest of what its eviction
+/// touches ([`Queues::pop_warm`]). A write evicts about one entry, and the
+/// writes of a run follow each other faster than memory answers.
+const WARM_HEADER: usize = 5;
+const WARM_VICTIM: usize = 2;
+/// After this many writes that evicted nothing, what the last evictions
+/// fetched for the next ones may have left the CPU cache
+/// ([`Queues::keep_warm`]).
+const QUIET: u32 = 32;
+
 /// Empty blocks a shard keeps for reuse.
 const SPARE_BLOCKS: usize = 4;
 /// Slots ahead of its place whose entry header a walk over a queue
@@ -1402,6 +1595,16 @@ const SPARE_BLOCKS: usize = 4;
 const AHEAD: usize = 8;
 
 struct Queues {
+    /// The entry the last write put in the place of another, whose queue
+    /// slot is not written yet. The slot is a miss, anywhere in the queue,
+    /// and a store to it would have the mutex's release, a locked
+    /// instruction, wait for the line. So the write only asks for the line,
+    /// and the next one, or the next hold of the mutex, stores into it
+    /// first ([`settle`](Self::settle)). Until then the slot names the old
+    /// entry without owning a handle to it, and nothing reads it: a write
+    /// that leaves one evicted nothing, and the rest of its hold stays off
+    /// the queues.
+    pending: Option<Entry>,
     /// Proof of exclusive index write access; lives inside the mutex.
     w: Writer,
     /// RECENT and FREQUENT, indexed by [`RECENT`]/[`FREQUENT`]. The front
@@ -1455,6 +1658,8 @@ struct Queues {
     /// by each write since. A lower bound only, as entries that leave by
     /// other ways do not raise it, so a purge it sets off may find nothing.
     soonest: u64,
+    /// Writes since something last left a queue at its front.
+    quiet: u32,
     /// Writes since the last purge, which pay for the next one's walk.
     since_purge: usize,
 }
@@ -1471,6 +1676,16 @@ struct Cx<'a> {
 }
 
 impl Queues {
+    /// Write the slot of the [`pending`](Self::pending) entry.
+    #[inline]
+    fn settle(&mut self) {
+        if let Some(e) = self.pending.take() {
+            let fifo = &mut self.fifo[e.queue() as usize];
+            let i = (e.slot().wrapping_sub(fifo.popped) & SLOT_MASK) as usize;
+            fifo.overwrite(i, e);
+        }
+    }
+
     #[inline]
     fn used(&self) -> usize {
         self.bytes.iter().sum()
@@ -1479,6 +1694,75 @@ impl Queues {
     #[inline]
     fn pop(&mut self, queue: u8) -> Option<Entry> {
         self.fifo[queue as usize].pop_front(&mut self.spare)
+    }
+
+    /// [`pop`](Self::pop), starting the misses of the evictions to come: the
+    /// header of an entry some places from the front, and for one nearer,
+    /// whose header is in by now, the buckets it is in and the rest of its
+    /// chunk, soon to hold a new entry. A pop brings one entry to each of the
+    /// two places, so each is fetched once at either. One that was hit twice
+    /// will most likely stay: it needs no more than its header.
+    ///
+    /// After a [`QUIET`] while the next eviction will be as long in coming.
+    /// Then it is the new front that is prepared: its header is in, as
+    /// [`keep_warm`](Self::keep_warm) has seen to it.
+    #[inline]
+    fn pop_warm(&mut self, queue: u8, cx: &Cx) -> Option<Entry> {
+        let e = self.pop(queue);
+        let quiet = std::mem::take(&mut self.quiet) > QUIET;
+        let v = &self.fifo[queue as usize];
+        if quiet {
+            if let Some(e) = v.get(0) {
+                cx.index.prefetch(e.hash(), cx.guard);
+                e.prefetch_chunk(1);
+            }
+            return e;
+        }
+        if let Some(e) = v.get(WARM_HEADER) {
+            e.prefetch_header();
+        }
+        if let Some(e) = v.get(WARM_VICTIM)
+            && e.flags().load(Relaxed) & REFERENCED == 0
+        {
+            cx.index.prefetch(e.hash(), cx.guard);
+            e.prefetch_chunk(1);
+        }
+        e
+    }
+
+    /// For the end of a write: in a full shard where most writes evict
+    /// nothing, keep in the CPU cache what the next one that does will touch:
+    /// [`pop_warm`](Self::pop_warm) fetched it long ago. One write in eight
+    /// is enough for it to stay.
+    #[inline]
+    fn keep_warm(&self, index: &Index, guard: &Guard) {
+        if self.quiet > QUIET
+            && self.quiet % 8 == 7
+            && self.used() + self.capacity / 64 >= self.capacity
+        {
+            self.warm_ends(index, guard);
+        }
+    }
+
+    /// Fetch the first entry of either queue with its buckets, the header of
+    /// the second, the slot that a push fills, and the entry whose youth that
+    /// ends ([`end_youth`](Self::end_youth)).
+    #[inline(never)]
+    fn warm_ends(&self, index: &Index, guard: &Guard) {
+        for v in &self.fifo {
+            if let Some(e) = v.get(0) {
+                index.prefetch(e.hash(), guard);
+                e.prefetch_chunk(1);
+            }
+            if let Some(e) = v.get(1) {
+                e.prefetch_header();
+            }
+            v.warm_back();
+        }
+        let recent = &self.fifo[RECENT as usize];
+        if let Some(e) = recent.get(recent.len().saturating_sub(self.young)) {
+            e.prefetch_header();
+        }
     }
 
     #[inline]
@@ -1510,7 +1794,7 @@ impl Queues {
             if v.len() == 0 || v.get(0).is_some_and(|e| !e.expired(cx.ms)) {
                 return;
             }
-            if let Some(e) = self.pop(queue) {
+            if let Some(e) = self.pop_warm(queue, cx) {
                 self.drop_popped(e, None, cx);
                 self.expired += 1;
             }
@@ -1524,10 +1808,11 @@ impl Queues {
     #[inline]
     fn drop_popped(&mut self, e: Entry, ghost: Option<u8>, cx: &Cx) {
         let index = cx.index;
-        if let Some(h) = index.remove_if_same(&mut self.w, e.hash(), &e, ghost, cx.guard) {
-            retire(h, cx.guard);
-        }
+        let h = index.remove_if_same(&mut self.w, e.hash(), &e, ghost, cx.guard);
         self.unqueue(&e);
+        if let Some(h) = h {
+            retire_both(Both::new(h, e), cx.guard);
+        }
     }
 
     /// `e`, the entry of `hash`, was given another value where it is: all
@@ -1588,11 +1873,38 @@ impl Queues {
         let queue = e.queue();
         let v = &mut self.fifo[queue as usize];
         let i = v.find(&e).expect("an entry in the index is in its queue");
-        drop(v.take(i));
+        let held = v.take(i).expect("just found there");
         let hole = (queue, v.popped + i as u64);
         self.unqueue(&e);
-        retire(e, guard);
+        retire_both(Both::new(e, held), guard);
         hole
+    }
+
+    /// Put `new`, whose cost is `cost`, in slot `i` of its queue in place of
+    /// `old`, an entry the index let go of that was charged `was`: what
+    /// [`mark_dead`](Self::mark_dead) and then [`Fifo::fill`] would do, for
+    /// an overwrite that needs no room made.
+    #[inline]
+    fn swap(&mut self, i: usize, old: Entry, was: usize, new: Entry, cost: usize, guard: &Guard) {
+        let queue = old.queue();
+        new.set_queue(queue);
+        if new.deadline() != 0 {
+            self.soonest = self.soonest.min(new.deadline());
+        }
+        let fifo = &mut self.fifo[queue as usize];
+        fifo.lower(i, new.deadline());
+        new.set_slot(fifo.popped + i as u64);
+        fifo.prefetch_slot(&new);
+        debug_assert!(self.pending.is_none());
+        self.pending = Some(new);
+        let bytes = &mut self.bytes[queue as usize];
+        *bytes = *bytes - was + cost;
+        old.set_queue(DEAD);
+        self.released += Retired::one(&old);
+        // SAFETY: the slot held this second handle to `old`, and is written
+        // over without dropping it.
+        let held = unsafe { Entry::from_raw(old.as_ptr()) };
+        retire_both(Both::new(old, held), guard);
     }
 
     /// Evict the entries an index resize had no place for: colliding hashes
@@ -1650,7 +1962,7 @@ impl Queues {
                 .expect("a live front")
                 .flags()
                 .load(Relaxed);
-            let e = self.pop(queue).expect("a live front");
+            let e = self.pop_warm(queue, cx).expect("a live front");
             let twice = f & REFERENCED != 0;
             if queue == FREQUENT && e.stage() & ADMITTED_ONCE != 0 {
                 self.judge(1, twice as u32);
@@ -1886,6 +2198,40 @@ impl Queues {
     }
 }
 
+impl Drop for Queues {
+    fn drop(&mut self) {
+        self.settle();
+    }
+}
+
+/// The shard's mutex around its [`Queues`], which every way in hands out
+/// [settled](Queues::settle): a hold that did not start so could read a
+/// slot whose entry is freed.
+struct Locked(Mutex<Queues>);
+
+impl Locked {
+    #[inline]
+    fn lock(&self) -> MutexGuard<'_, Queues> {
+        let mut q = self.0.lock();
+        q.settle();
+        q
+    }
+
+    #[inline]
+    fn try_lock(&self) -> Option<MutexGuard<'_, Queues>> {
+        let mut q = self.0.try_lock()?;
+        q.settle();
+        Some(q)
+    }
+
+    #[cfg(unix)]
+    fn into_inner(self) -> Queues {
+        let mut q = self.0.into_inner();
+        q.settle();
+        q
+    }
+}
+
 /// Per-shard writer counters, summed by [`Cache::stats`](super::Cache::stats).
 /// On a line pair of their own (the alignment, inside the 128-aligned
 /// [`Shard`]). Readers count GETs and DELs on per-thread lines instead
@@ -1906,7 +2252,7 @@ pub(super) struct ShardStats {
 #[repr(C, align(128))]
 pub struct Shard {
     index: Index,
-    q: Mutex<Queues>,
+    q: Locked,
     /// Set by the first write with a deadline and never cleared: shards
     /// that never held one are not crawled.
     has_ttl: AtomicBool,
@@ -1931,7 +2277,8 @@ impl Shard {
     pub fn new(capacity: usize) -> Self {
         Self {
             index: Index::new(),
-            q: Mutex::new(Queues {
+            q: Locked(Mutex::new(Queues {
+                pending: None,
                 w: Writer::new(),
                 fifo: Default::default(),
                 spare: Vec::new(),
@@ -1954,7 +2301,8 @@ impl Shard {
                 leases: Leases::new(),
                 soonest: u64::MAX,
                 since_purge: 0,
-            }),
+                quiet: 0,
+            })),
             has_ttl: AtomicBool::new(false),
             stats: ShardStats::default(),
         }
@@ -1965,8 +2313,8 @@ impl Shard {
         self.index.prefetch(hash, guard);
     }
 
-    #[inline]
-    pub fn prefetch_entries<'g>(&self, hash: u64, guard: &'g Guard) -> Option<EntryRef<'g>> {
+    #[inline(always)]
+    pub fn prefetch_entries<'g>(&self, hash: u64, guard: &'g Guard) -> Option<Candidate<'g>> {
         self.index.prefetch_entries(hash, guard)
     }
 
@@ -2023,7 +2371,7 @@ impl Shard {
         let cx = self.cx(entry.deadline() != 0, now, guard);
         let mut q = self.q.lock();
         self.put(&mut q, entry, &cx);
-        self.warm_tails(&q, guard);
+        q.keep_warm(&self.index, guard);
         self.take(&mut q)
     }
 
@@ -2043,13 +2391,8 @@ impl Shard {
         let mut q = self.q.lock();
         for e in entries {
             self.put(&mut q, e, &cx);
-            if q.evicted != 0 {
-                self.warm_evictions(&q, guard);
-            }
         }
-        if q.evicted == 0 {
-            self.warm_tails(&q, guard);
-        }
+        q.keep_warm(&self.index, guard);
         self.take(&mut q)
     }
 
@@ -2078,54 +2421,23 @@ impl Shard {
         }
     }
 
-    /// The next write's replacement reads the queue tails; start those
-    /// misses now, while this write's caller gets on with its work.
-    #[inline(always)]
-    fn warm_tails(&self, q: &Queues, guard: &Guard) {
-        // This hold evicted, so the next most likely will.
-        if q.evicted != 0 {
-            return self.warm_evictions(q, guard);
-        }
-        for v in &q.fifo {
-            for i in 0..2 {
-                if let Some(e) = v.get(i) {
-                    e.prefetch_header();
-                }
-            }
-        }
-    }
-
-    /// Start the misses of the next evictions, which take an entry out of
-    /// the index and free its chunk, soon to hold a new entry. A shard that
-    /// evicts loses about one entry a write, from the one tail or the other:
-    /// at each, the header of the third entry is fetched, and by the time
-    /// that entry is the second, the header is in to say where the rest is.
-    fn warm_evictions(&self, q: &Queues, guard: &Guard) {
-        for v in &q.fifo {
-            if let Some(e) = v.get(1) {
-                self.index.prefetch(e.hash(), guard);
-                e.prefetch_chunk(1);
-            }
-            if let Some(e) = v.get(2) {
-                e.prefetch_header();
-            }
-        }
-    }
-
     /// The body of [`store`](Self::store), under the mutex.
     #[inline(always)]
-    fn put(&self, q: &mut Queues, entry: Entry, cx: &Cx) {
+    fn put(&self, q: &mut Queues, mut entry: Entry, cx: &Cx) {
+        // The write before this one may have been in the same hold.
+        q.settle();
         let (hash, guard) = (entry.hash(), cx.guard);
         let cost = entry.cost();
         q.leases.cancel(hash);
         q.since_purge = q.since_purge.saturating_add(1);
+        q.quiet = q.quiet.saturating_add(1);
         // Replace first, releasing the old entry's budget before eviction:
         // overwriting a key at full capacity must not evict `cost` bytes of
         // neighbours on top of the entry it replaces.
         // The new entry is not in any queue yet, so eviction cannot reach it.
         let mut to = RECENT;
         let mut hole = None;
-        match self.index.insert(&mut q.w, hash, entry.clone(), guard) {
+        match self.index.insert(&mut q.w, hash, entry.twin(), guard) {
             Inserted::New(ghost) => {
                 let len = self.index.len();
                 // Evicted not long ago and wanted again: it starts in
@@ -2151,6 +2463,16 @@ impl Shard {
                 entry.flags().store(old.flags().load(Relaxed), Relaxed);
                 entry.set_stage(old.stage());
                 entry.touch();
+                // Its chunk is soon a new entry's, whose bytes would wait
+                // for these lines.
+                old.prefetch_chunk(1);
+                let was = old.cost();
+                if q.used() - was + cost <= q.capacity
+                    && let Some(i) = q.fifo[old.queue() as usize].slot_of(&old)
+                {
+                    q.swap(i, old, was, entry, cost, guard);
+                    return;
+                }
                 let (queue, seq) = q.mark_dead(old, guard);
                 to = queue;
                 hole = Some(seq);
@@ -2382,7 +2704,6 @@ impl Shard {
             return (false, Retired::default());
         }
         self.put(&mut q, entry, &cx);
-        self.warm_tails(&q, guard);
         (true, self.take(&mut q))
     }
 
@@ -2401,7 +2722,6 @@ impl Shard {
             return (false, Retired::default());
         }
         self.put(&mut q, entry, &cx);
-        self.warm_tails(&q, guard);
         (true, self.take(&mut q))
     }
 
@@ -2596,22 +2916,20 @@ impl Shard {
         };
         // In the index, so built and published: everything in it is as the
         // writer left it.
-        let new = old.relocated();
+        let mut new = old.relocated();
         let queue = old.queue();
         let v = &mut q.fifo[queue as usize];
         let i = v.find(&old).expect("an entry in the index is in its queue");
-        let Inserted::Replaced(prev) = self.index.insert(&mut q.w, hash, new.clone(), guard) else {
+        let Inserted::Replaced(prev) = self.index.insert(&mut q.w, hash, new.twin(), guard) else {
             unreachable!("the key is in the index");
         };
         new.flags().store(prev.flags().load(Relaxed), Relaxed);
         // The copy's chunk may be of another size than the old one's.
         q.bytes[queue as usize] = q.bytes[queue as usize] + new.cost() - prev.cost();
         let v = &mut q.fifo[queue as usize];
-        let held = v.slot_mut(i).replace(new);
-        debug_assert!(held.as_ref().is_some_and(|h| Entry::ptr_eq(h, &prev)));
-        drop(held);
+        let held = v.slot_mut(i).replace(new).expect("just found there");
         let r = Retired::one(&prev);
-        retire(prev, guard);
+        retire_both(Both::new(prev, held), guard);
         r
     }
 }
@@ -2784,6 +3102,47 @@ mod tests {
         }
     }
 
+    /// An overwrite leaves its queue slot for the next hold of the mutex to
+    /// write: whatever that hold is for, it finds the slot written, and a
+    /// shard dropped with one unwritten frees each entry once.
+    #[test]
+    fn an_overwrite_settles_its_slot_in_the_next_hold() {
+        let s = Shard::new(1 << 20);
+        for i in 0..100 {
+            set(&s, i, 50);
+        }
+        let unwritten = |s: &Shard| s.q.0.lock().pending.is_some();
+        for (n, i) in [0, 1, 50, 99].into_iter().enumerate() {
+            set(&s, i, 40 + n);
+            assert!(unwritten(&s), "left to the next hold");
+            assert_eq!(walk(&s.q.lock()), 100);
+            assert!(!unwritten(&s));
+            // The next hold removes, replaces or walks to that very entry.
+            set(&s, i, 60);
+            match n {
+                0 => assert!(del(&s, &key(i))),
+                1 => {
+                    let g = epoch::pin();
+                    assert!(s.expire(h(&key(i)), &key(i), 5, || 1, &g));
+                    assert_eq!(s.crawl(1000, 1000, &g).expired, 1);
+                }
+                2 => set(&s, i, 70),
+                _ => s.set_capacity(s.used_bytes() / 2),
+            }
+            set(&s, i, 50);
+            assert_eq!(walk(&s.q.lock()), s.len());
+        }
+        set(&s, 7, 1);
+        assert!(unwritten(&s) || s.len() < 100);
+        let kept = s
+            .get(h(&key(99)), &key(99), &epoch::pin())
+            .map(|e| (*e).clone());
+        set(&s, 99, 9);
+        assert!(unwritten(&s));
+        drop(s);
+        assert_eq!(kept.expect("resident").value().len(), 50);
+    }
+
     #[test]
     fn entry_layout_and_copies() {
         for len in [
@@ -2806,6 +3165,32 @@ mod tests {
             drop(e);
             assert_eq!(c.value(), &v[..]);
         }
+    }
+
+    /// The index's and the queue's handles, made and given up without a
+    /// locked instruction where they are the only ones, count like any.
+    #[test]
+    fn two_handles_given_up_at_once_leave_the_others() {
+        let rc = |e: &Entry| e.header().rc.load(Relaxed);
+        let mut e = Entry::new(b"k", b"v", 7, 0);
+        let other = e.twin();
+        assert!(Entry::ptr_eq(&e, &other));
+        assert_eq!(rc(&e), 2);
+        let reader = e.clone();
+        drop(Both::new(e, other));
+        assert_eq!((rc(&reader), &*reader.value()), (1, &b"v"[..]));
+
+        // With a handle elsewhere already.
+        let mut e = reader.clone();
+        let other = e.twin();
+        assert_eq!(rc(&reader), 3);
+        let read = std::thread::spawn(move || {
+            let v = reader.value().to_vec();
+            drop(reader);
+            v
+        });
+        drop(Both::new(e, other));
+        assert_eq!(read.join().unwrap(), b"v");
     }
 
     #[test]

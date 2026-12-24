@@ -61,10 +61,11 @@ const NONE: u64 = u64::MAX;
 /// grow without bound between flushes.
 const BAG_CAP: usize = 512;
 
-/// Emptied bags' vectors a thread keeps: what steady writes go round with.
+/// Emptied bags' vectors a thread keeps, of 4 KiB each: what steady writes go
+/// round with. With 8, batches of evicting SETs took 5 % longer.
 /// One write can seal thousands of bags (it reclaims a shard whose entries
 /// have all expired), whose vectors would be megabytes for good.
-const SPARE_BAGS: usize = 8;
+const SPARE_BAGS: usize = 32;
 
 /// A thread with bags waiting tries to free them every this many outermost
 /// unpins, so one that stops flushing (it stopped writing) still frees
@@ -149,53 +150,88 @@ fn try_advance(e: u64) -> u64 {
     }
 }
 
-/// A value to drop later: up to two words, kept inline, with the function
-/// that drops it. No allocation per retirement.
-struct Deferred {
-    data: MaybeUninit<[usize; 2]>,
-    drop: unsafe fn(*mut [usize; 2]),
+/// What can be retired: a handle of one word. (Fetching the chunks of the
+/// next few ahead of their drops was tried and gained nothing.)
+pub(crate) trait Retire: Send + 'static {}
+
+/// A retired value, of the type its [`Items`] knows. A pointer rather than
+/// an integer, so that a handle keeps the provenance of what it points to.
+type Word = MaybeUninit<*mut ()>;
+
+/// Values of one type, dropped in one loop by its own code: a word each, and
+/// no call through a pointer per value.
+struct Items {
+    words: Vec<Word>,
+    /// [`drop_all`] of the type of all of `words`.
+    drop: unsafe fn(&mut [Word]),
 }
 
-// SAFETY: built only from `T: Send` values (see `Deferred::new`).
-unsafe impl Send for Deferred {}
+// SAFETY: holds only `Retire` values, which are `Send`.
+unsafe impl Send for Items {}
 
-impl Deferred {
-    #[inline]
-    fn new<T: Send + 'static>(value: T) -> Self {
-        const {
-            assert!(mem::size_of::<T>() <= mem::size_of::<[usize; 2]>());
-            assert!(mem::align_of::<T>() <= mem::align_of::<[usize; 2]>());
-        }
-        unsafe fn drop_as<T>(p: *mut [usize; 2]) {
-            // SAFETY: `p` holds a `T` written by `new`, dropped once.
-            unsafe { ptr::drop_in_place(p.cast::<T>()) }
-        }
-        let mut data = MaybeUninit::<[usize; 2]>::uninit();
-        // SAFETY: size and alignment checked above.
-        unsafe { data.as_mut_ptr().cast::<T>().write(value) };
+/// Drop the `T`s in `words`.
+///
+/// # Safety
+/// Each word must hold a `T` written by [`word_of`], and none is used again.
+unsafe fn drop_all<T: Retire>(words: &mut [Word]) {
+    let items = ptr::slice_from_raw_parts_mut(words.as_mut_ptr().cast::<T>(), words.len());
+    // SAFETY: the caller's contract; `word_of` checks size and alignment.
+    unsafe { ptr::drop_in_place(items) };
+}
+
+#[inline(always)]
+fn word_of<T: Retire>(value: T) -> Word {
+    const {
+        assert!(mem::size_of::<T>() == mem::size_of::<Word>());
+        assert!(mem::align_of::<T>() <= mem::align_of::<Word>());
+    }
+    let mut w = Word::uninit();
+    // SAFETY: size and alignment checked above.
+    unsafe { w.as_mut_ptr().cast::<T>().write(value) };
+    w
+}
+
+impl Items {
+    const fn new() -> Self {
+        /// Of no values.
+        unsafe fn none(_: &mut [Word]) {}
         Self {
-            data,
-            drop: drop_as::<T>,
+            words: Vec::new(),
+            drop: none,
         }
     }
 
-    #[inline]
-    fn run(mut self) {
-        // SAFETY: `data` holds the value `drop` expects; `self` is consumed.
-        unsafe { (self.drop)(self.data.as_mut_ptr()) }
+    fn one<T: Retire>(value: T) -> Self {
+        Self {
+            words: vec![word_of(value)],
+            drop: drop_all::<T>,
+        }
+    }
+
+    /// Drop every value, and hand back the vector for reuse.
+    fn run(mut self) -> Vec<Word> {
+        let n = self.words.len();
+        // SAFETY: the length is taken off first, so each value is dropped
+        // once, here, even if one's drop panics. All are of the type `drop`
+        // is for.
+        unsafe {
+            self.words.set_len(0);
+            (self.drop)(std::slice::from_raw_parts_mut(self.words.as_mut_ptr(), n));
+        }
+        self.words
     }
 }
 
 /// Values retired up to the epoch the bag was sealed with.
 struct Bag {
     epoch: u64,
-    items: Vec<Deferred>,
+    items: Items,
 }
 
 impl Bag {
     /// Seal `items` with the current epoch. The unlinks of everything in
     /// the bag come before the epoch read.
-    fn seal_now(items: Vec<Deferred>) -> Self {
+    fn seal_now(items: Items) -> Self {
         fence(SeqCst);
         Self {
             epoch: EPOCH.0.load(Relaxed),
@@ -206,13 +242,6 @@ impl Bag {
     #[inline]
     fn expired(&self, global: u64) -> bool {
         two_behind(self.epoch, global)
-    }
-
-    /// Drop every item, keeping the vector for reuse.
-    fn run(&mut self) {
-        for d in self.items.drain(..) {
-            d.run();
-        }
     }
 }
 
@@ -236,12 +265,12 @@ struct Local {
     /// Outermost unpins, counted to collect every [`UNPIN_COLLECT`].
     unpins: Cell<u32>,
     /// Retired since the last flush.
-    open: UnsafeCell<Vec<Deferred>>,
+    open: UnsafeCell<Items>,
     /// Sealed by earlier flushes, oldest first.
     sealed: UnsafeCell<VecDeque<Bag>>,
     /// Emptied bags' vectors, so a flush allocates nothing: up to
     /// [`SPARE_BAGS`].
-    spare: UnsafeCell<Vec<Vec<Deferred>>>,
+    spare: UnsafeCell<Vec<Vec<Word>>>,
 }
 
 impl Local {
@@ -250,7 +279,7 @@ impl Local {
             slot: Slot::acquire(),
             pins: Cell::new(0),
             unpins: Cell::new(0),
-            open: UnsafeCell::new(Vec::new()),
+            open: UnsafeCell::new(Items::new()),
             sealed: UnsafeCell::new(VecDeque::new()),
             spare: UnsafeCell::new(Vec::new()),
         }
@@ -311,31 +340,54 @@ impl Local {
     }
 
     #[inline]
-    fn defer(&self, d: Deferred) {
+    fn defer<T: Retire>(&self, value: T) {
         // SAFETY: only this thread touches `open`, and never re-entrantly:
-        // `Deferred::new` runs no user code.
+        // nothing here runs a value's code.
         let open = unsafe { &mut *self.open.get() };
-        open.push(d);
-        if open.len() >= BAG_CAP {
-            self.seal_full();
+        if open.drop as *const () != drop_all::<T> as *const () {
+            self.open_for(drop_all::<T>);
+        }
+        // SAFETY: as above; `open_for` is done with it.
+        let open = unsafe { &mut *self.open.get() };
+        open.words.push(word_of(value));
+        if open.words.len() >= BAG_CAP {
+            self.seal_open();
         }
     }
 
-    /// Seal a full open bag without freeing anything: the caller may hold
+    /// Have the open bag take values that `drop` is for. Its own are sealed
+    /// first: a bag holds one type. The cache retires all but one of its
+    /// kinds of value one way, and that one as shared.
+    #[cold]
+    #[inline(never)]
+    fn open_for(&self, drop: unsafe fn(&mut [Word])) {
+        // SAFETY: only this thread touches `open`.
+        if unsafe { !(*self.open.get()).words.is_empty() } {
+            self.seal_open();
+        }
+        // SAFETY: as above.
+        unsafe { (*self.open.get()).drop = drop };
+    }
+
+    /// Seal the open bag without freeing anything: the caller may hold
     /// a shard's lock.
     #[cold]
     #[inline(never)]
-    fn seal_full(&self) {
+    fn seal_open(&self) {
+        // SAFETY: only this thread touches it.
+        let sealed = unsafe { &mut *self.sealed.get() };
+        sealed.push_back(Bag::seal_now(self.take_open()));
+    }
+
+    /// The open bag's values; it goes on empty, for the same type.
+    #[inline]
+    fn take_open(&self) -> Items {
         // SAFETY: only this thread touches these.
-        let (open, sealed, spare) = unsafe {
-            (
-                &mut *self.open.get(),
-                &mut *self.sealed.get(),
-                &mut *self.spare.get(),
-            )
-        };
-        let items = mem::replace(open, spare.pop().unwrap_or_default());
-        sealed.push_back(Bag::seal_now(items));
+        let (open, spare) = unsafe { (&mut *self.open.get(), &mut *self.spare.get()) };
+        Items {
+            words: mem::replace(&mut open.words, spare.pop().unwrap_or_default()),
+            drop: open.drop,
+        }
     }
 
     /// Seal the open bag, move the epoch on if possible, and drop every
@@ -351,7 +403,7 @@ impl Local {
             )
         };
         let shared = SHARED_OLDEST.load(Relaxed);
-        if open.is_empty() && sealed.is_empty() && shared == NONE {
+        if open.words.is_empty() && sealed.is_empty() && shared == NONE {
             return;
         }
         // The epoch to move on from is read before the fence, for
@@ -360,8 +412,11 @@ impl Local {
         let seen = EPOCH.0.load(Relaxed);
         fence(SeqCst);
         let e = EPOCH.0.load(Relaxed);
-        if !open.is_empty() {
-            let items = mem::replace(open, spare.pop().unwrap_or_default());
+        if !open.words.is_empty() {
+            let items = Items {
+                words: mem::replace(&mut open.words, spare.pop().unwrap_or_default()),
+                drop: open.drop,
+            };
             sealed.push_back(Bag { epoch: e, items });
         }
         let global = try_advance(seen);
@@ -370,10 +425,10 @@ impl Local {
         // happen before what this frees.
         fence(Acquire);
         while sealed.front().is_some_and(|b| b.expired(global)) {
-            let mut bag = sealed.pop_front().expect("checked above");
-            bag.run();
+            let bag = sealed.pop_front().expect("checked above");
+            let emptied = bag.items.run();
             if spare.len() < SPARE_BAGS {
-                spare.push(bag.items);
+                spare.push(emptied);
             }
         }
         if shared != NONE && two_behind(shared, global) {
@@ -393,8 +448,8 @@ fn collect_shared(global: u64) {
         set_shared_oldest(&o);
         ready
     };
-    for mut b in ready {
-        b.run();
+    for b in ready {
+        b.items.run();
     }
 }
 
@@ -481,8 +536,8 @@ impl Guard {
     /// Whatever `value` owns must already be unreachable to any thread
     /// that pins from now on.
     #[inline]
-    pub(crate) unsafe fn defer_drop<T: Send + 'static>(&self, value: T) {
-        self.local().defer(Deferred::new(value));
+    pub(crate) unsafe fn defer_drop<T: Retire>(&self, value: T) {
+        self.local().defer(value);
     }
 
     /// [`defer_drop`](Self::defer_drop) for a large value retired rarely
@@ -492,8 +547,8 @@ impl Guard {
     /// # Safety
     /// As for [`defer_drop`](Self::defer_drop).
     #[cold]
-    pub(crate) unsafe fn defer_drop_shared<T: Send + 'static>(&self, value: T) {
-        push_shared([Bag::seal_now(vec![Deferred::new(value)])]);
+    pub(crate) unsafe fn defer_drop_shared<T: Retire>(&self, value: T) {
+        push_shared([Bag::seal_now(Items::one(value))]);
     }
 
     /// A number that no guard on another thread has while this one lives:
@@ -533,6 +588,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     struct Counted(Arc<AtomicUsize>);
+    impl Retire for Counted {}
     impl Drop for Counted {
         fn drop(&mut self) {
             self.0.fetch_add(1, Relaxed);
@@ -569,7 +625,7 @@ mod tests {
     fn a_bag_newer_than_the_global_epoch_is_not_expired() {
         let bag = |epoch| Bag {
             epoch,
-            items: Vec::new(),
+            items: Items::new(),
         };
         assert!(!bag(8).expired(7));
         assert!(!bag(8).expired(8));
@@ -751,6 +807,7 @@ mod tests {
         struct Boxed(*mut AtomicU64);
         // SAFETY: the pointee is an atomic, owned by whichever thread drops this.
         unsafe impl Send for Boxed {}
+        impl Retire for Boxed {}
         impl Drop for Boxed {
             fn drop(&mut self) {
                 // SAFETY: from `Box::into_raw`, and dropped once.

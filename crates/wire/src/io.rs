@@ -363,19 +363,44 @@ impl FrameWriter {
     /// grown, so the allocation stays small and warm.
     #[inline]
     pub fn put_slice(&mut self, b: &[u8]) {
-        if b.len() > self.chunk.capacity() - self.chunk.len() {
-            self.make_room(b.len());
+        self.put_slices([b]);
+    }
+
+    /// Append a whole frame, its body by copy.
+    #[inline]
+    pub fn frame_slice(&mut self, tag: u8, body: &[u8]) {
+        self.put_slices([&encode_header(tag, body.len()), body]);
+    }
+
+    /// Append the bytes of `parts`, one after another, by copy: as
+    /// [`put_slice`](Self::put_slice) of them joined, with one look at the
+    /// room there is.
+    #[inline]
+    pub fn put_slices<const N: usize>(&mut self, parts: [&[u8]; N]) {
+        let n = parts.iter().map(|p| p.len()).sum::<usize>();
+        if n > self.chunk.capacity() - self.chunk.len() {
+            self.make_room(n);
         }
-        self.chunk.put_slice(b);
-        self.len += b.len();
+        let mut room = self.chunk.spare_capacity_mut();
+        for p in parts {
+            let (to, rest) = room.split_at_mut(p.len());
+            to.write_copy_of_slice(p);
+            room = rest;
+        }
+        // SAFETY: `n` more bytes were just written.
+        unsafe { self.chunk.set_len(self.chunk.len() + n) };
+        self.len += n;
     }
 
     /// `n` more bytes do not fit the chunk: spill it if they would take it
     /// past [`BUF`], else grow it (from nothing, to the writer's capacity).
+    /// They fit after it.
     #[cold]
     fn make_room(&mut self, n: usize) {
         if self.chunk.len() + n > BUF && !self.chunk.is_empty() {
             self.spill();
+            // More than `BUF` at once, which `spill` leaves room for.
+            self.chunk.reserve(n);
         } else {
             self.chunk.reserve(n.max(self.cap));
         }
@@ -949,6 +974,23 @@ mod tests {
         }
         assert_eq!(split_frame(&raw, 4), Ok(Some((3, &b"body"[..]))));
         assert_eq!(split_frame(&raw[..HEADER_LEN], 3), Err(FrameTooLarge(4)));
+    }
+
+    /// `put_slices` writes what one `put_slice` of all its parts would,
+    /// however little room the chunk has left.
+    #[test]
+    fn put_slices_joins_its_parts() {
+        let part = |b: u8, n: usize| vec![b; n];
+        for sizes in [[0, 0, 0], [1, 0, 2], [15, 1, 0], [9, 9, 9], [BUF, 1, 40]] {
+            let (mut w, mut want) = (FrameWriter::with_capacity(16, 16), Vec::new());
+            for round in 0..5 {
+                let parts = [0, 1, 2].map(|i| part(b'a' + round * 3 + i as u8, sizes[i]));
+                w.put_slices([&parts[0], &parts[1], &parts[2]]);
+                want.extend(parts.concat());
+                assert_eq!(w.len(), want.len());
+            }
+            assert_eq!(w.slices().flatten().copied().collect::<Vec<_>>(), want);
+        }
     }
 
     /// What `slices` hands out, `advance` takes back, piece by piece and

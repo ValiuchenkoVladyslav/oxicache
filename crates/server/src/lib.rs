@@ -21,3 +21,6 @@ pub use error::{Error, Result};
 pub use metrics::Metrics;
 pub use oxicache_core::{Cache, Stats};
 pub use tcp::{ConnLimit, DEFAULT_IDLE_TIMEOUT, DEFAULT_MAX_CONNECTIONS, Options, Running, Server};
+#[cfg(feature = "bench")]
+#[doc(hidden)]
+pub use worker::fed::Fed;

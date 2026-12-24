@@ -35,5 +35,9 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "tim
 tokio-rustls.workspace = true
 rustls = { workspace = true, features = ["tls12"] }
 
+[features]
+# `Fed`, a worker's loop without its ring, for `bench/frames`.
+bench = []
+
 [lints]
 workspace = true

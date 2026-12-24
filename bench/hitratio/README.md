@@ -33,6 +33,7 @@ The server also charges what its thread caches and free slab memory hold, so at 
 | `lfu` | Zipf(0.7) over 5M keys |
 | `burst`, `burst2` | a new key or a Zipf(0.9) key with equal odds, as in `onehit`, and every new key is read back once / twice and never again, 2-9 / 2-18 requests after its write; new keys are 33 % / 25 % of requests |
 | `queue` | the same, with every new key read once more, 500-5000 requests after its write |
+| `thrice` | `queue`, with one new key in ten read again, 50k-400k requests after its write |
 | `turn` | Zipf(0.99) over 1M keys for 300k requests, then a set of new keys read in a cycle eight times; the set is 4.5k, 18k, 52k, 90k then 216k keys |
 | `busy` | `turn`, with the Zipf requests going on while the set is read: one before each key of the cycle |
 
@@ -64,10 +65,10 @@ to 25. On `turn` the exact LRU is ahead of it at this size.
 
 ## The check CI runs
 
-`hitratio check` replays all twelve workloads against the in-process engine at both sizes of the
-table above (4M requests each, the mean of three hash seeds) and fails if one hits less than
-`expected.txt` says, by more than the row allows. It needs no memcached and takes half a minute
-on four cores:
+`hitratio check` replays all thirteen workloads against the in-process engine at both sizes of the
+table above (4M requests each, the mean of three hash seeds), and with the server's background
+maintenance at 8 MB and 128 MiB, three of them at 32 MiB too, and fails if a hit ratio is not the one in
+`expected.txt`. It needs no memcached and takes a minute on four cores:
 
 ```sh
 cd bench/hitratio
@@ -76,14 +77,17 @@ cargo run --release -- check update   # write what was measured to expected.txt
 ```
 
 The engine's key hashes are seeded at random in production. Here they follow from `HASH_SEED`
-(1 unless set), so a `lib` run repeats exactly, to the hit. What a row may lose is about what
-another seed moves it by: 0.10 points for most. For scale, charging 8 more bytes per 200-byte
-entry fails 7 of the 24 rows, and an engine that forgets its ghosts 21.
+(1 unless set), so a `lib` run repeats exactly, to the hit, and any other number fails, a higher one
+too. A change of the hash or of the order of the slots moves most rows by up to 0.1 points, as another
+seed does, for no better or worse: `check update` writes that down, and the change shows in the diff.
+The maintenance leaves out the process's peak memory for a cache with a hash seed: that is the kernel's
+to say, and moved two rows by up to 0.11 points from one run to the next on GitHub's machines.
 
 A change that raises hit ratios should be committed with the updated file, so that they stay
-there; one that lowers them on purpose too, with the reason in its commit message. The check
-sees the eviction policy and what an entry is charged. It does not see what the server's
-background thread takes off the budget, which follows the process's memory and does not repeat.
+there. One that lowers a row is not taken, whatever it wins elsewhere. The check
+sees the eviction policy, what an entry is charged, and in the rows with an `@` what the background
+thread takes off the budget for memory that the slab holds idle, but not what it takes off for the
+process's peak.
 
 ## Production traces (Twitter)
 

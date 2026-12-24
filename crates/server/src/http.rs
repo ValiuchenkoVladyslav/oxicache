@@ -45,16 +45,19 @@
 //! `Authorization: Bearer <token>`. HTTP/1.1 only, keep-alive on; there is
 //! no CORS handling.
 
+use std::cell::RefCell;
 use std::time::Instant;
 
 use bytes::Bytes;
-use oxicache_wire::io::FrameWriter;
-use oxicache_wire::{self as wire, Op, Status};
+use oxicache_core::Value;
+use oxicache_core::epoch::Guard;
+use oxicache_wire::io::{FrameWriter, INLINE_BODY};
+use oxicache_wire::{HEADER_LEN, Op, Status};
 
-use crate::h1::{self, H1, Head, Method, Response, Verdict};
+use crate::h1::{self, Answer, H1, Head, Method, Response, Verdict};
 use crate::hot;
-use crate::tcp::{self, MAX_FRAME, Shared, Slot};
-use crate::worker::Session;
+use crate::tcp::{self, MAX_FRAME, MAX_RESPONSE, Shared, Slot};
+use crate::worker::{Session, Warm};
 
 /// The same hard cap as AUTH on TCP (`first`), over the TLS handshake and
 /// the first request together: a peer that never authenticates does not
@@ -148,39 +151,112 @@ impl h1::App for Api {
         }
     }
 
-    fn handle(&self, op: u8, body: &[u8]) -> Response {
+    #[inline]
+    fn handle(&self, op: u8, body: &[u8], answer: Answer<'_>, guard: &Guard) {
         if hot::due() {
             self.0.metrics.hot.sample_request(op, body);
         }
-        // One frame, handed over and dropped: no full-size buffer, and the
-        // frame header stripped without copying the body.
-        let mut out = FrameWriter::with_capacity(256, wire::io::INLINE_BODY);
-        tcp::dispatch(
-            op,
-            body,
-            &self.0.cache,
-            &self.0.metrics,
-            &mut out,
-            &oxicache_core::epoch::pin(),
-        );
-        let (status, body) = out.take_frame();
-        let code = match Status::from_u8(status) {
-            Some(Status::Ok) => 200,
-            Some(Status::NotFound) => 404,
-            Some(Status::Lease) => 202,
-            Some(Status::Retry) => 409,
-            Some(Status::Exists) => 412,
-            Some(Status::BadRequest) => 400,
-            Some(Status::TooLarge) => 413,
-            Some(Status::Unauthorized) => 401,
-            // The path already selected a known op, so this cannot happen.
-            Some(Status::UnknownOp) | None => 500,
-        };
-        Response::new(code, body, false)
+        if op == Op::Get as u8 {
+            self.get(body, answer, guard)
+        } else {
+            self.other(op, body, answer, guard)
+        }
+    }
+
+    fn id(&self) -> u64 {
+        self.0.id()
+    }
+
+    fn warm<'a>(&'a self, op: u8, body: &'a [u8], warm: &mut Warm<'a>) {
+        tcp::warm_op(op, body, &self.0.cache, warm)
     }
 
     fn headers(&self) -> &str {
         &self.0.server_header
+    }
+}
+
+/// The capacity [`ANSWER`]'s buffer starts with.
+const FRAME: usize = 256;
+
+thread_local! {
+    /// Where answers other than a GET's are made. One that is not short
+    /// leaves with the buffer, so that this keeps little.
+    static ANSWER: RefCell<FrameWriter> =
+        RefCell::new(FrameWriter::unallocated(FRAME, INLINE_BODY));
+}
+
+impl Api {
+    /// Serve a GET as [`tcp::dispatch`] would, its value going straight to
+    /// where it is sent from.
+    #[inline]
+    fn get(&self, key: &[u8], answer: Answer<'_>, guard: &Guard) {
+        let Some(e) = self.0.cache.get_in(key, guard) else {
+            answer.begin(404, 0);
+            return;
+        };
+        match e.value() {
+            Value::Bytes(v) if v.len() <= MAX_RESPONSE => {
+                if let Some(out) = answer.begin(200, v.len()) {
+                    tcp::value_bytes(&e, v, out);
+                }
+            }
+            Value::Number(n) => {
+                if let Some(out) = answer.begin(200, n.len()) {
+                    out.put_slice(&n);
+                }
+            }
+            Value::Bytes(v) => {
+                let msg = tcp::over_limit(v.len());
+                if let Some(out) = answer.begin(413, msg.len()) {
+                    out.put_slice(msg.as_bytes());
+                }
+            }
+        }
+    }
+
+    /// Serve any other op: its frame made first, since the length of its
+    /// body goes before it.
+    #[inline(never)]
+    fn other(&self, op: u8, body: &[u8], answer: Answer<'_>, guard: &Guard) {
+        ANSWER.with_borrow_mut(|frame| {
+            tcp::dispatch(op, body, &self.0.cache, &self.0.metrics, frame, guard);
+            let mut slices = frame.slices();
+            let first = slices.next().expect("a frame");
+            if slices.next().is_none() && first.len() < INLINE_BODY {
+                if let Some(out) = answer.begin(code(first[0]), first.len() - HEADER_LEN) {
+                    out.put_slice(&first[HEADER_LEN..]);
+                }
+                drop(slices);
+                frame.advance(frame.len());
+            } else {
+                // Handed over, not copied, the frame's header stripped.
+                drop(slices);
+                let (status, body) = frame.take_frame();
+                if let Some(out) = answer.begin(code(status), body.len()) {
+                    out.put_bytes(body);
+                }
+                // What is left of its buffer is shared with the body.
+                *frame = FrameWriter::unallocated(FRAME, INLINE_BODY);
+            }
+        });
+    }
+}
+
+/// The HTTP status of a frame's.
+#[inline]
+fn code(status: u8) -> u16 {
+    match Status::from_u8(status) {
+        Some(Status::Ok) => 200,
+        Some(Status::NotFound) => 404,
+        Some(Status::Lease) => 202,
+        Some(Status::Retry) => 409,
+        Some(Status::Exists) => 412,
+        Some(Status::BadRequest) => 400,
+        Some(Status::TooLarge) => 413,
+        Some(Status::Unauthorized) => 401,
+        // The path already selected a known op, so this cannot happen.
+        Some(Status::UnknownOp) | None => 500,
     }
 }
 
@@ -191,6 +267,7 @@ mod tests {
     use std::time::Duration;
 
     use oxicache_core::Cache;
+    use oxicache_wire as wire;
 
     use super::*;
     use crate::tcp::{Options, Running, Server};

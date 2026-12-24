@@ -73,12 +73,14 @@ pub mod epoch;
 mod heap;
 mod large;
 mod lease;
+mod mem;
 mod shard;
 mod slab;
 mod table;
 
 use std::cell::Cell;
 use std::hash::{BuildHasher, Hasher};
+use std::mem::MaybeUninit;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -96,7 +98,7 @@ pub use shard::{Entry, MAX_KEY, TooLarge, Vacant, Value};
 use shard::{Lapse, Retired, Shard, deadline};
 pub use slab::{Usage as SlabUsage, flush_thread_cache, usage as slab_usage};
 pub use table::EntryRef;
-use table::WARM_LINES;
+use table::{Candidate, WARM_LINES};
 
 /// Seeded at random, so that nobody outside can choose keys that collide.
 #[cfg(not(any(test, feature = "hash-seed")))]
@@ -131,6 +133,81 @@ const SMALL_CACHE: usize = 128 << 20;
 /// The most keys one [`Cache::prefetch`] call takes, a bit of its `reads`
 /// each.
 pub const PREFETCH_MAX: usize = u32::BITS as usize;
+
+/// A key [`Cache::warm`] was given and what it learned of it: its hash, and
+/// the slot its entry is most likely in. [`Cache::get_warm`] reads that slot
+/// instead of hashing the key and searching the index again, as F14's
+/// `prehash` and the probe states of Velox's hash join carry a lookup from
+/// its prefetch to its end.
+#[derive(Clone, Copy)]
+pub struct Warm<'a> {
+    key: &'a [u8],
+    hash: u64,
+    at: Option<Candidate<'a>>,
+}
+
+impl<'a> Warm<'a> {
+    #[inline]
+    pub fn key(&self) -> &'a [u8] {
+        self.key
+    }
+}
+
+/// Keys between one step of a lookup and the next in [`Cache::get_many`]:
+/// enough that memory has answered by then, few enough that what it
+/// answered is still in the L1 cache.
+const STAGE: usize = 16;
+
+/// Room for what one call of [`Cache::warm`] learns of its keys.
+pub struct Warmed<'a> {
+    /// The first `n` are written. The rest is left as it is: a caller with
+    /// two or three keys, or none, does not clear room for all.
+    keys: [MaybeUninit<Warm<'a>>; PREFETCH_MAX],
+    n: usize,
+    /// The first [`of`](Self::of) has not handed out.
+    next: usize,
+}
+
+impl<'a> Warmed<'a> {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            keys: [const { MaybeUninit::uninit() }; PREFETCH_MAX],
+            n: 0,
+            next: 0,
+        }
+    }
+
+    /// What was learned of each key, in the order they were given.
+    #[inline]
+    pub fn all(&self) -> &[Warm<'a>] {
+        // SAFETY: the first `n` are written (see `keys`).
+        unsafe { self.keys[..self.n].assume_init_ref() }
+    }
+
+    /// What was learned of `key`: the slice the last [`Cache::warm`] was
+    /// given, not an equal one. Keys are asked for in the order they were
+    /// given in, though some may be left out: `None` for one before the
+    /// last handed out.
+    #[inline]
+    pub fn of(&mut self, key: &[u8]) -> Option<&Warm<'a>> {
+        // SAFETY: the first `n` are written (see `keys`).
+        let keys: &[Warm<'a>] = unsafe { self.keys[..self.n].assume_init_ref() };
+        while let Some(w) = keys.get(self.next) {
+            self.next += 1;
+            if std::ptr::eq(w.key, key) {
+                return Some(w);
+            }
+        }
+        None
+    }
+}
+
+impl Default for Warmed<'_> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// Writes of a batch [`Cache::set_many`] and [`Cache::del_many`] take at a
 /// time, storing those of one shard in one hold of its mutex: enough that
@@ -266,11 +343,16 @@ pub struct Cache {
     /// What is kept back from the budget because the process's peaks were
     /// over what it may come to.
     grown: AtomicUsize,
+    /// What the slab's pool held when it last had to grow all the same.
+    unfit: AtomicUsize,
     /// The shards' budgets, summed, as the last `rebalance` left them.
     budget: AtomicUsize,
     /// Added to the clock, so tests can move time forward.
     #[cfg(any(test, feature = "test-util"))]
     skew: std::sync::atomic::AtomicU64,
+    /// Made by [`with_hash_seed`](Self::with_hash_seed).
+    #[cfg(any(test, feature = "hash-seed"))]
+    repeats: bool,
     /// Dropped last, once the entries are.
     _emptied: Emptied,
 }
@@ -325,12 +407,15 @@ impl Cache {
             outside: std::sync::OnceLock::new(),
             loaded: 0,
             grown: Default::default(),
+            unfit: AtomicUsize::new(0),
             budget: AtomicUsize::new(first_budget(capacity.get())),
             counters: Counters::new(
                 std::thread::available_parallelism().map_or(n, |p| p.get().max(n)),
             ),
             #[cfg(any(test, feature = "test-util"))]
             skew: Default::default(),
+            #[cfg(any(test, feature = "hash-seed"))]
+            repeats: false,
             _emptied: Emptied,
         }
     }
@@ -345,7 +430,9 @@ impl Cache {
     }
 
     /// A cache whose key hashes follow from `seed`: given the same calls on
-    /// one thread, it evicts the same entries every time.
+    /// one thread, it evicts the same entries every time, on any machine. For
+    /// that [`rebalance`](Self::rebalance) leaves out the process's peak
+    /// memory, which is the kernel's to say.
     #[cfg(any(test, feature = "hash-seed"))]
     pub fn with_hash_seed(capacity: NonZeroUsize, shards: NonZeroUsize, seed: u64) -> Self {
         let mut state = seed;
@@ -357,7 +444,18 @@ impl Cache {
         let secrets = Box::leak(Box::new(std::array::from_fn(|_| next())));
         let mut cache = Self::new(capacity, shards);
         cache.hasher = KeyHash::custom(next(), secrets);
+        cache.repeats = true;
         cache
+    }
+
+    /// The process's [peak](heap::peak) since the last call, if it is to
+    /// count.
+    fn peak(&self) -> Option<usize> {
+        #[cfg(any(test, feature = "hash-seed"))]
+        if self.repeats {
+            return None;
+        }
+        heap::peak()
     }
 
     /// The clock reading deadlines are compared with.
@@ -397,10 +495,7 @@ impl Cache {
         let mut h = self.hasher.build_hasher();
         h.write(key);
         let hash = spread(h.finish(), key.len());
-        let idx = self.shard_index(hash);
-        debug_assert!(idx < self.shards.len());
-        // SAFETY: `shards.len() == 2^(64 - shift)`, so `hash >> shift` is below it.
-        (unsafe { self.shards.get_unchecked(idx) }, hash)
+        (self.shard_of(hash), hash)
     }
 
     /// Look up one key. The returned handle keeps the value alive.
@@ -428,7 +523,91 @@ impl Cache {
     #[inline]
     pub fn get_in<'g>(&'g self, key: &[u8], guard: &'g epoch::Guard) -> Option<EntryRef<'g>> {
         let (shard, hash) = self.locate(key);
-        let Some(e) = shard.get(hash, key, guard) else {
+        self.serve(hash, shard.get(hash, key, guard), guard)
+    }
+
+    /// [`get_in`](Self::get_in) of a key that [`warm`](Self::warm) was
+    /// given, under the same pin. Answers what `get_in` would at this
+    /// moment, the writes since included: the slot is read again, and if
+    /// the entry is no longer in it the index is searched.
+    #[inline]
+    pub fn get_warm<'g>(&'g self, w: &Warm<'g>, guard: &'g epoch::Guard) -> Option<EntryRef<'g>> {
+        debug_assert_eq!(w.hash, self.locate(w.key).1, "warmed by another cache");
+        self.serve(w.hash, self.find_warm(w, guard), guard)
+    }
+
+    /// To [`get_warm`](Self::get_warm) several keys, one after another.
+    #[inline(always)]
+    pub fn reads<'g>(&'g self, guard: &'g epoch::Guard) -> Reads<'g> {
+        Reads {
+            now: Now::new(self),
+            guard,
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    /// The last step of a lookup in [`get_many`](Self::get_many): the entry
+    /// `w`'s key is answered with, touched, and not one that is due.
+    #[inline(always)]
+    fn end<'g>(
+        &self,
+        w: &Warm<'g>,
+        now: &mut Now<'_>,
+        guard: &'g epoch::Guard,
+    ) -> Option<EntryRef<'g>> {
+        let e = self.find_warm(w, guard)?;
+        match e.lapse_by(|| now.get()) {
+            Lapse::Live => {}
+            Lapse::Expired => {
+                self.reap(self.shard_of(w.hash), &e, guard);
+                return None;
+            }
+            Lapse::Early => return None,
+        }
+        e.touch();
+        Some(e)
+    }
+
+    /// The entry of a warmed key: from the slot it was seen in if it still
+    /// is there, else from the index.
+    #[inline(always)]
+    fn find_warm<'g>(&self, w: &Warm<'g>, guard: &'g epoch::Guard) -> Option<EntryRef<'g>> {
+        match w.at.and_then(|at| at.get(w.key)) {
+            None => self.shard_of(w.hash).get(w.hash, w.key, guard),
+            hit => hit,
+        }
+    }
+
+    /// The first step of a lookup made ahead: hash `key` and prefetch the
+    /// buckets it may be in.
+    #[inline(always)]
+    fn warm_buckets<'a>(&'a self, key: &'a [u8], guard: &'a epoch::Guard) -> Warm<'a> {
+        let (shard, hash) = self.locate(key);
+        shard.prefetch(hash, guard);
+        Warm {
+            key,
+            hash,
+            at: None,
+        }
+    }
+
+    /// The second, once the buckets are in: prefetch the entry.
+    #[inline(always)]
+    fn warm_entry<'a>(&'a self, w: &mut Warm<'a>, guard: &'a epoch::Guard) {
+        w.at = self.shard_of(w.hash).prefetch_entries(w.hash, guard);
+    }
+
+    /// The answer to a GET of the key with `hash` whose lookup found `found`:
+    /// counted, touched, and not an entry that is due.
+    #[inline(always)]
+    fn serve<'g>(
+        &self,
+        hash: u64,
+        found: Option<EntryRef<'g>>,
+        guard: &epoch::Guard,
+    ) -> Option<EntryRef<'g>> {
+        let Some(e) = found else {
             self.counters.gets(guard, 0, 1);
             return None;
         };
@@ -436,7 +615,7 @@ impl Cache {
             Lapse::Live => {}
             lapse => {
                 if lapse == Lapse::Expired {
-                    self.reap(shard, &e, guard);
+                    self.reap(self.shard_of(hash), &e, guard);
                 }
                 self.counters.gets(guard, 0, 1);
                 return None;
@@ -459,109 +638,135 @@ impl Cache {
     /// keys are taken.
     #[inline]
     pub fn prefetch(&self, keys: &[&[u8]], reads: u32, rewrites: u32, guard: &epoch::Guard) {
-        let n = keys.len().min(PREFETCH_MAX);
-        let mut located = [(&self.shards[0], 0u64); PREFETCH_MAX];
-        for (slot, k) in located.iter_mut().zip(&keys[..n]) {
-            let (shard, hash) = self.locate(k);
-            shard.prefetch(hash, guard);
-            *slot = (shard, hash);
+        self.warm(keys, reads, rewrites, guard, &mut Warmed::new());
+    }
+
+    /// [`prefetch`](Self::prefetch), leaving in `warmed` what was learned of
+    /// each key for [`get_warm`](Self::get_warm).
+    #[inline]
+    pub fn warm<'a>(
+        &'a self,
+        keys: &[&'a [u8]],
+        reads: u32,
+        rewrites: u32,
+        guard: &'a epoch::Guard,
+        warmed: &mut Warmed<'a>,
+    ) {
+        (warmed.n, warmed.next) = (0, 0);
+        for (w, &key) in warmed.keys.iter_mut().zip(keys) {
+            w.write(self.warm_buckets(key, guard));
+            warmed.n += 1;
         }
-        if rewrites != 0 {
-            return self.prefetch_rewrites(&located[..n], reads, rewrites, guard);
-        }
-        let mut read = [const { None }; PREFETCH_MAX];
-        for (i, (shard, hash)) in located[..n].iter().enumerate() {
-            let e = shard.prefetch_entries(*hash, guard);
-            if reads >> i & 1 == 1 {
-                read[i] = e;
-            }
+        // SAFETY: the loop wrote the first `n`.
+        let warm = unsafe { warmed.keys[..warmed.n].assume_init_mut() };
+        for w in &mut *warm {
+            self.warm_entry(w, guard);
         }
         // The headers are on their way together, and say how much further
         // each entry goes.
-        for e in read[..n].iter().flatten() {
-            e.prefetch_rest();
-        }
-    }
-
-    /// The rest of [`prefetch`](Self::prefetch), once the buckets are on
-    /// their way, for keys of which some are rewritten. Out of line: a pass
-    /// over GETs alone never comes here.
-    #[inline(never)]
-    fn prefetch_rewrites(
-        &self,
-        located: &[(&Shard, u64)],
-        reads: u32,
-        rewrites: u32,
-        guard: &epoch::Guard,
-    ) {
-        let mut found = [const { None }; PREFETCH_MAX];
-        let found = &mut found[..located.len()];
-        for (e, &(shard, hash)) in found.iter_mut().zip(located) {
-            *e = shard.prefetch_entries(hash, guard).map(|e| (shard, e));
-        }
-        for (i, f) in found.iter_mut().enumerate() {
-            if let Some((_, e)) = f
-                && reads >> i & 1 == 1
+        for (i, w) in warm.iter().enumerate() {
+            if reads >> i & 1 == 1
+                && let Some(e) = w.at.and_then(Candidate::entry)
             {
                 e.prefetch_rest();
             }
-            if rewrites >> i & 1 == 0 {
-                *f = None;
+        }
+        if rewrites != 0 {
+            self.warm_rewrites(warm, rewrites);
+        }
+    }
+
+    /// The rest of [`warm`](Self::warm) for keys of which some are
+    /// rewritten. Out of line: a pass over GETs alone never comes here.
+    #[inline(never)]
+    fn warm_rewrites(&self, warm: &[Warm<'_>], rewrites: u32) {
+        let mut found = [const { None }; PREFETCH_MAX];
+        for (i, (f, w)) in found.iter_mut().zip(warm).enumerate() {
+            if rewrites >> i & 1 == 1 {
+                *f =
+                    w.at.and_then(Candidate::entry)
+                        .map(|e| (self.shard_of(w.hash), e));
             }
         }
-        warm_slots(found);
+        warm_slots(&mut found[..warm.len()]);
     }
 
     /// Look up many keys and hand the resolved entries (in key order) to `f`.
-    /// One epoch pin covers the batch; no refcounts are touched. Candidate
-    /// buckets for every key are prefetched first, then the entries, so the
-    /// memory accesses of independent keys overlap. The values are left to
-    /// `f`, which can fetch each a little ahead of reading it
+    /// One epoch pin covers the batch; no refcounts are touched. The values
+    /// are left to `f`, which can fetch each a little ahead of reading it
     /// ([`Entry::prefetch_rest`]): those of a large batch would push each
     /// other out of the cache if all were fetched here.
+    ///
+    /// A lookup is three steps, each reading what the one before it asked
+    /// memory for: hash the key and prefetch its buckets, compare them and
+    /// prefetch the entry, compare the key. The steps of different keys
+    /// overlap as in a pipeline (`STAGE` keys apart: Chen et al.'s
+    /// software-pipelined prefetching), so the misses of a batch of any
+    /// length overlap, and no more lines are in flight than the CPU's first
+    /// level cache holds.
     #[inline]
     pub fn get_many<'a, I, F, R>(&self, keys: I, f: F) -> R
     where
         I: IntoIterator<Item = &'a [u8]>,
         F: FnOnce(&[Option<EntryRef<'_>>]) -> R,
     {
+        /// The keys between their first step and their last.
+        const RING: usize = 2 * STAGE;
         let guard = epoch::pin();
         let keys = keys.into_iter();
-        let mut located: Vec<(&Shard, u64, &[u8])> = Vec::with_capacity(keys.size_hint().0);
-        for k in keys {
-            let (shard, hash) = self.locate(k);
-            shard.prefetch(hash, &guard);
-            located.push((shard, hash, k));
-        }
-        // Buckets are hot now; issue the entry prefetches for every key
-        // before any key's compare stalls on its entry header.
-        for (shard, hash, _) in &located {
-            shard.prefetch_entries(*hash, &guard);
-        }
-        let mut found: Vec<Option<EntryRef<'_>>> = Vec::with_capacity(located.len());
+        let mut ring = [const { MaybeUninit::<Warm<'_>>::uninit() }; RING];
+        let mut many: Vec<Option<EntryRef<'_>>> = Vec::new();
         // Tallied locally and added once per batch: a per-key increment on
         // the shared counter lines costs ~4 % server CPU on batch loads.
         let mut hits = 0;
         let mut now = Now::new(self);
-        for (shard, hash, k) in &located {
-            let e = shard
-                .get(*hash, k, &guard)
-                .filter(|e| match e.lapse_by(|| now.get()) {
-                    Lapse::Live => true,
-                    Lapse::Expired => {
-                        self.reap(shard, e, &guard);
-                        false
-                    }
-                    Lapse::Early => false,
-                });
-            if let Some(e) = &e {
-                hits += 1;
-                e.touch();
+        let mut end = |w| {
+            let e = self.end(&w, &mut now, &guard);
+            hits += u64::from(e.is_some());
+            e
+        };
+        let size = keys.size_hint().0;
+        let mut n = 0;
+        for key in keys {
+            if n >= RING {
+                if n == RING {
+                    many.reserve_exact(size);
+                }
+                // SAFETY: written `RING` keys ago.
+                many.push(end(unsafe { ring[n % RING].assume_init_read() }));
             }
-            found.push(e);
+            ring[n % RING].write(self.warm_buckets(key, &guard));
+            if n >= STAGE {
+                // SAFETY: written `STAGE` keys ago.
+                self.warm_entry(
+                    unsafe { ring[(n - STAGE) % RING].assume_init_mut() },
+                    &guard,
+                );
+            }
+            n += 1;
         }
-        self.counters.gets(&guard, hits, found.len() as u64 - hits);
-        f(&found)
+        for i in n.saturating_sub(STAGE)..n {
+            // SAFETY: the last `RING` keys, or all there were, are written.
+            self.warm_entry(unsafe { ring[i % RING].assume_init_mut() }, &guard);
+        }
+        let last = (n.saturating_sub(RING)..n).map(|i| {
+            // SAFETY: as above.
+            end(unsafe { ring[i % RING].assume_init_read() })
+        });
+        // Most batches are short, and allocate nothing.
+        let mut few = [const { MaybeUninit::uninit() }; RING];
+        let found = if n <= RING {
+            for (slot, e) in few.iter_mut().zip(last) {
+                slot.write(e);
+            }
+            // SAFETY: `last` had `n` entries.
+            unsafe { few[..n].assume_init_ref() }
+        } else {
+            many.extend(last);
+            &many[..]
+        };
+        self.counters.gets(&guard, hits, n as u64 - hits);
+        f(found)
     }
 
     /// GET with a lease on a miss (Facebook's memcache leases, NSDI 2013):
@@ -1137,9 +1342,12 @@ impl Cache {
     }
 
     /// The shard `hash` belongs to.
-    #[inline]
+    #[inline(always)]
     fn shard_of(&self, hash: u64) -> &Shard {
-        &self.shards[self.shard_index(hash)]
+        let idx = self.shard_index(hash);
+        debug_assert!(idx < self.shards.len());
+        // SAFETY: `shards.len() == 2^(64 - shift)`, so `hash >> shift` is below it.
+        unsafe { self.shards.get_unchecked(idx) }
     }
 
     #[inline(always)]
@@ -1157,10 +1365,11 @@ impl Cache {
     /// or, beyond the slab, whole pages, plus their slots. What is resident
     /// besides is taken off the shards' budgets here:
     ///
-    /// - of the entries' memory, what holds no entry: the slab's pool,
-    ///   chunks free in a size class's list or in a thread's cache, chunks
-    ///   and pages retired but not freed yet, the pages kept warm for the
-    ///   next large entries;
+    /// - of the entries' memory, what holds no entry and cannot take the
+    ///   next one either: chunks free in a size class's list or in a
+    ///   thread's cache, chunks and pages retired but not freed yet, the
+    ///   pages kept warm for the next large entries, and as much of the
+    ///   slab's pool as was left when it last could not serve a chunk;
     /// - what the process's peak since the last call (the kernel's own
     ///   mark, `VmHWM`, reset at each call, so nothing in between is
     ///   missed) is over the capacity, what the program was at the first
@@ -1181,25 +1390,28 @@ impl Cache {
     ///
     /// First the slab gets to shrink what it holds idle (`slab::maintain`):
     /// it evacuates the spans with the most free chunks, harder while the
-    /// cache is full.
+    /// cache is full, and the entries in them move ([`relocate`](Self::relocate)).
     ///
     /// The slab is shared by the process, so this assumes one cache uses
     /// it; with more, each counts the others' entries as overhead (the
     /// budgets never shrink below half).
     pub fn rebalance(&self) {
         let n = self.shards.len();
-        let (used, live) = self.usage();
         let was = self.budget.load(Relaxed);
         // Full, or nearly: what the slab holds idle is the entries' loss.
-        let full = used + was / 16 >= was;
+        let full = self.usage().0 + was / 16 >= was;
         slab::maintain(full);
+        // What that set moving is done with before it is counted: memory on
+        // its way back is no reason to give up entries.
+        self.relocate();
+        let (used, live) = self.usage();
         // A little of what large entries leave stays resident for the next.
         large::set_warm_limit(large::in_use() / WARM_SHARE);
         let ours = slab::usage().mapped + large::in_use() + large::warm();
         // What the peak is over is kept back a quarter at a time: memory
         // the entries give up takes a few calls to leave the process, and
         // the whole excess each time would be kept back several times over.
-        if let Some(peak) = heap::peak() {
+        if let Some(peak) = self.peak() {
             let base = *self
                 .outside
                 .get_or_init(|| peak.saturating_sub(ours + self.loaded));
@@ -1213,7 +1425,17 @@ impl Cache {
             self.grown.store(kept.min(self.capacity / 2), Relaxed);
         }
         let grown = self.grown.load(Relaxed);
-        let over = ours.saturating_sub(live) + grown;
+        // The pool is there for the next entries, whatever their size, but
+        // for what is in pieces too short for them: as much as it held when
+        // it last had to grow. To count all of it would be to count twice
+        // what the entries just gave up: once as theirs, which they may not
+        // have back, and again as overhead, for which they give up more.
+        if let Some(unfit) = slab::unfit() {
+            self.unfit.store(unfit, Relaxed);
+        }
+        let pool = slab::usage().pool;
+        let useful = pool.saturating_sub(self.unfit.load(Relaxed));
+        let over = ours.saturating_sub(live + useful) + grown;
         // What the entries' memory may come to at any moment: past it (by
         // more than what comes and goes between two calls), the slab gives
         // free pages back at once rather than wait for a unit to empty.
@@ -1267,7 +1489,44 @@ impl Cache {
     /// Move the entries still in evacuating slab spans out of them, so the
     /// spans can go back to the pool (`slab::maintain` picks them).
     /// Returns how many moved.
+    ///
+    /// The slab has a few spans emptied at a time, so this frees what has
+    /// moved, gives those spans back ([`settle`](Self::settle)) and goes on
+    /// with the next. A thread that is pinned meanwhile puts an end to that:
+    /// what it may be reading is freed by a later call.
     pub fn relocate(&self) -> usize {
+        let mut moved = 0;
+        loop {
+            let n = self.move_out();
+            moved += n;
+            if n > 0 {
+                // Retired in one epoch, freed two later.
+                for _ in 0..2 {
+                    epoch::pin().flush();
+                }
+                slab::flush_thread_cache();
+            }
+            if !slab::settle() {
+                return moved;
+            }
+        }
+    }
+
+    /// If the slab is taking more memory while much of what it has lies idle,
+    /// do something about it now ([`relocate`](Self::relocate)) rather than
+    /// at the next [`rebalance`](Self::rebalance). The background thread is
+    /// woken for it. Returns whether it was due.
+    pub fn tidy(&self) -> bool {
+        let due = slab::trim_due();
+        if due {
+            slab::trim();
+            self.relocate();
+        }
+        due
+    }
+
+    /// Move the entries out of the spans evacuating now.
+    fn move_out(&self) -> usize {
         slab::with_evacuating(|chunks| {
             let mut moved = 0;
             // A pin does not outlast a few hundred chunks: what moving
@@ -1275,7 +1534,17 @@ impl Cache {
             for chunks in chunks.chunks(256) {
                 let guard = epoch::pin();
                 let mut retired = Retired::default();
-                for &p in chunks {
+                for (i, &p) in chunks.iter().enumerate() {
+                    // Nothing of a chunk is in the CPU's cache: ask for the
+                    // header, and once it is there for what leads to it.
+                    if let Some(&next) = chunks.get(i + 8) {
+                        table::prefetch_addr(next as *const u8);
+                    }
+                    if let Some(&next) = chunks.get(i + 4) {
+                        // SAFETY: `next` starts a chunk of an evacuating span.
+                        let hash = unsafe { shard::Entry::hash_at(next) };
+                        self.shard_of(hash).prefetch(hash, &guard);
+                    }
                     // SAFETY: `p` starts a chunk of an evacuating span.
                     let hash = unsafe { shard::Entry::hash_at(p) };
                     let r = self.shard_of(hash).relocate(hash, p, &guard);
@@ -1308,6 +1577,37 @@ impl Cache {
         Crawler {
             sched: vec![Sched::default(); self.shards.len()].into_boxed_slice(),
         }
+    }
+}
+
+/// GETs of warmed keys, one after another and with no write by the same
+/// caller between them: each is what [`Cache::get_warm`] would be, but the
+/// clock is read once for all, and they are counted together when this is
+/// dropped.
+pub struct Reads<'g> {
+    now: Now<'g>,
+    guard: &'g epoch::Guard,
+    hits: u64,
+    misses: u64,
+}
+
+impl<'g> Reads<'g> {
+    #[inline(always)]
+    pub fn get(&mut self, w: &Warm<'g>) -> Option<EntryRef<'g>> {
+        let cache = self.now.cache;
+        debug_assert_eq!(w.hash, cache.locate(w.key).1, "warmed by another cache");
+        let e = cache.end(w, &mut self.now, self.guard);
+        self.hits += u64::from(e.is_some());
+        self.misses += u64::from(e.is_none());
+        e
+    }
+}
+
+impl Drop for Reads<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        let counters = &self.now.cache.counters;
+        counters.gets(self.guard, self.hits, self.misses);
     }
 }
 
@@ -1445,8 +1745,9 @@ impl Crawler {
 ///
 /// The same thread fits the cache's memory into its capacity every
 /// quarter of a second ([`Cache::rebalance`]), moves entries out of the
-/// slab spans that are being emptied ([`Cache::relocate`]), and finishes
-/// index resizes that writes have stopped moving ([`Cache::migrate`]).
+/// slab spans that are being emptied ([`Cache::relocate`]), at once when the
+/// slab wakes it for that ([`Cache::tidy`]), and finishes index resizes that
+/// writes have stopped moving ([`Cache::migrate`]).
 pub fn spawn_crawler(cache: &Arc<Cache>) -> std::io::Result<std::thread::JoinHandle<()>> {
     let weak = Arc::downgrade(cache);
     let mut crawler = cache.crawler();
@@ -1454,6 +1755,7 @@ pub fn spawn_crawler(cache: &Arc<Cache>) -> std::io::Result<std::thread::JoinHan
         .name("oxicache-crawler".into())
         .spawn(move || {
             let mut tick = std::time::Instant::now();
+            slab::keep_awake();
             loop {
                 let busy = match weak.upgrade() {
                     Some(cache) => {
@@ -1478,7 +1780,15 @@ pub fn spawn_crawler(cache: &Arc<Cache>) -> std::io::Result<std::thread::JoinHan
                     }
                     None => return,
                 };
-                std::thread::sleep(if busy { CRAWL_PAUSE } else { CRAWL_IDLE });
+                // Woken early only to tidy up; the rest keeps its own pace.
+                let until = std::time::Instant::now() + if busy { CRAWL_PAUSE } else { CRAWL_IDLE };
+                while let Some(left) = until.checked_duration_since(std::time::Instant::now()) {
+                    std::thread::park_timeout(left);
+                    if slab::trim_due() {
+                        let Some(cache) = weak.upgrade() else { return };
+                        cache.tidy();
+                    }
+                }
             }
         })
 }
@@ -1497,7 +1807,10 @@ fn warm_run<'a>(
     let mut old = [const { None }; WRITE_RUN];
     let mut n = 0;
     for (shard, hash) in run {
-        old[n] = shard.prefetch_entries(hash, guard).map(|e| (shard, e));
+        old[n] = shard
+            .prefetch_entries(hash, guard)
+            .and_then(Candidate::entry)
+            .map(|e| (shard, e));
         n += 1;
     }
     let old = &mut old[..n];
@@ -1692,7 +2005,7 @@ mod tests {
     /// Delete nine entries in ten, then let the slab act while a reader
     /// checks the tenths that stay: they are moved out of the spans the
     /// slab evacuates, intact and readable all the while. Returns how many
-    /// moved.
+    /// are somewhere else than they were, whichever call moved them.
     fn thin_out_and_compact(len: usize, entries: u32) -> usize {
         let value = move |i: u32| -> Vec<u8> { (0..len as u32).map(|j| (i ^ j) as u8).collect() };
         let c = Arc::new(Cache::for_tests(256 << 20, 4));
@@ -1704,6 +2017,17 @@ mod tests {
                 assert!(c.del(&i.to_be_bytes()));
             }
         }
+        let places = || -> Vec<usize> {
+            (0..entries)
+                .step_by(10)
+                .map(|i| c.get(&i.to_be_bytes()).unwrap().value().as_ptr() as usize)
+                .collect()
+        };
+        let before = places();
+        let moved = || {
+            let now = places();
+            before.iter().zip(&now).filter(|(a, b)| a != b).count()
+        };
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let reader = {
             let (c, stop) = (c.clone(), stop.clone());
@@ -1718,14 +2042,13 @@ mod tests {
         };
         // Deleted entries are freed once the reader lets the epoch move on;
         // keep at it until the slab has acted.
-        let mut moved = 0;
         for _ in 0..500 {
             c.rebalance();
-            moved += c.relocate();
+            c.relocate();
             epoch::pin().flush();
             slab::flush_thread_cache();
             c.settle();
-            if moved > 0 && slab::usage().evacuating == 0 {
+            if slab::usage().evacuating == 0 && moved() > 0 {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -1739,7 +2062,7 @@ mod tests {
         let (used, live) = c.usage();
         assert_eq!(used, c.used_bytes());
         assert!(live < used);
-        moved
+        moved()
     }
 
     /// A large value that is announced and never sent holds addresses, not
@@ -2095,6 +2418,88 @@ mod tests {
             }
             let want = lens.get(i).map(|&len| vec![k[0]; len]);
             assert_eq!(e.map(|e| e.value().to_vec()), want);
+        }
+    }
+
+    /// A key warmed and then written is answered as the write left it, under
+    /// the same pin: replaced, deleted, stored where there was none, or
+    /// moved to a larger table with its slot given to another.
+    #[test]
+    fn a_warmed_get_sees_the_writes_since() {
+        for grow in [0, 40, 3_000] {
+            let c = one_shard(4 << 20);
+            let keys: Vec<Vec<u8>> = (0..400u32)
+                .map(|i| format!("key{i}").into_bytes())
+                .collect();
+            for k in keys.iter().step_by(4).chain(keys.iter().skip(1).step_by(4)) {
+                c.set(k, b"old").unwrap();
+            }
+            let guard = epoch::pin();
+            for (r, run) in keys.chunks(PREFETCH_MAX).enumerate() {
+                let refs: Vec<&[u8]> = run.iter().map(|k| &k[..]).collect();
+                let mut warmed = Warmed::new();
+                c.warm(&refs, !0, 0, &guard, &mut warmed);
+                let mut want = Vec::new();
+                for (i, k) in refs.iter().enumerate() {
+                    // By fours: there and written, there, absent and
+                    // written, absent.
+                    let there = i % 4 < 2;
+                    want.push(match (i % 4 % 2, i / 4 % 2) {
+                        (0, 0) => {
+                            c.set(k, b"new").unwrap();
+                            Some(&b"new"[..])
+                        }
+                        (0, _) => {
+                            assert_eq!(c.del(k), there);
+                            None
+                        }
+                        _ => there.then_some(&b"old"[..]),
+                    });
+                }
+                for i in 0..grow {
+                    c.set(format!("more{r}-{i}").as_bytes(), b"x").unwrap();
+                }
+                for (i, k) in refs.iter().enumerate() {
+                    // Leaving some out: the rest are still found.
+                    if i % 5 == 4 {
+                        continue;
+                    }
+                    let w = warmed.of(k).expect("warmed");
+                    let e = c.get_warm(w, &guard).map(|e| e.value().to_vec());
+                    assert_eq!(e.as_deref(), want[i], "{i} of run {r}");
+                }
+                assert!(warmed.of(refs[0]).is_none(), "handed out in order");
+            }
+        }
+    }
+
+    /// `get_many` of any length answers as so many `get`s, in order: across
+    /// the lengths where its steps start to overlap and to wrap around.
+    #[test]
+    fn get_many_of_any_length() {
+        let c = one_shard(1 << 20);
+        for i in (0..200u32).filter(|i| i % 3 != 0) {
+            let ttl = if i % 7 == 0 { 50 } else { 0 };
+            c.set_ex(&i.to_be_bytes(), &[i as u8; 5], ttl).unwrap();
+        }
+        c.advance(60);
+        let keys: Vec<[u8; 4]> = (0..200u32).map(|i| (i * 37 % 200).to_be_bytes()).collect();
+        for n in (0..=70).chain([128, 200]) {
+            let before = c.stats();
+            let got: Vec<Option<Vec<u8>>> = c.get_many(keys[..n].iter().map(|k| &k[..]), |es| {
+                es.iter()
+                    .map(|e| e.as_ref().map(|e| e.value().to_vec()))
+                    .collect()
+            });
+            let s = c.stats();
+            let hits = got.iter().flatten().count() as u64;
+            assert_eq!(s.get_hits - before.get_hits, hits);
+            assert_eq!(s.get_misses - before.get_misses, n as u64 - hits);
+            let want: Vec<Option<Vec<u8>>> = keys[..n]
+                .iter()
+                .map(|k| c.get(k).map(|e| e.value().to_vec()))
+                .collect();
+            assert_eq!(got, want, "{n} keys");
         }
     }
 

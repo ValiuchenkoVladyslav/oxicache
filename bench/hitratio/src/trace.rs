@@ -464,8 +464,10 @@ struct Tally {
 }
 
 /// With `MAINT=<n>`, run the server's background maintenance every `n`
-/// requests of the in-process replay.
-fn maint(c: &oxicache_core::Cache) {
+/// requests of the in-process replay. The server's runs on time, so `n` is
+/// a quarter of a second's requests: 10000 is a server at 40k requests a
+/// second, and one at full speed sees many times that.
+pub fn maint(c: &oxicache_core::Cache) {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
     static EVERY: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     static N: AtomicUsize = AtomicUsize::new(0);
@@ -475,6 +477,7 @@ fn maint(c: &oxicache_core::Cache) {
         return;
     }
     let n = N.fetch_add(1, Relaxed) + 1;
+    c.tidy();
     // The server's thread fits memory to the capacity every quarter of a
     // second, and moves entries and gives memory back as it goes.
     if n.is_multiple_of(every) {

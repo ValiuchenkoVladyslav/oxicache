@@ -48,9 +48,9 @@ use std::num::NonZeroU64;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering::*, fence};
 
-use crate::epoch::Guard;
+use crate::epoch::{Guard, Retire};
 
-use super::shard::Entry;
+use super::shard::{Both, Entry};
 
 const SLOTS: usize = 8;
 const MIN_BUCKETS: usize = 64;
@@ -108,29 +108,70 @@ const _: () = assert!(
 struct Bucket([AtomicU64; SLOTS]);
 
 impl Bucket {
-    /// The slots whose word equals `want` under [`MATCH`], as bit `2 * i`
-    /// for slot `i`. The words are read relaxed, so a match is a candidate:
-    /// the caller reloads the slot with `Acquire` before dereferencing it.
+    /// The slots whose word has the tag `tag`, live or a ghost (0: the empty
+    /// slots, as no key's tag is 0), as bit `2 * i` for slot `i`. The words
+    /// are read relaxed, so a match is a candidate: the caller reloads the
+    /// slot, which also tells a ghost from an entry (see [`MATCH`]).
     ///
-    /// On x86_64 the 8 compares are 4 SSE2 ones: a miss reads two buckets,
-    /// and a scalar compare per slot puts ~75 instructions per bucket
-    /// between one lookup's loads and the next's. With SSE2 a single-thread
-    /// miss takes 97 ns instead of 147.
+    /// On x86_64 the eight tags are gathered into one SSE2 register and
+    /// compared at once, as DPDK's `rte_hash` compares the signatures it
+    /// keeps side by side: half the instructions of comparing whole words,
+    /// and a miss, which reads two buckets, fits more lookups in the CPU's
+    /// window.
     #[cfg(all(target_arch = "x86_64", not(miri)))]
     #[inline(always)]
-    fn matches(&self, want: u64) -> u32 {
+    fn matches(&self, tag: u16) -> u32 {
         use std::arch::x86_64::*;
         // SAFETY: SSE2 is part of the x86_64 baseline.
         unsafe {
-            let mask = _mm_set1_epi64x(MATCH as i64);
-            let want = _mm_set1_epi64x(want as i64);
-            // Equal 32-bit halves of each pair of words, as all-ones lanes.
-            let eq = |w| _mm_cmpeq_epi32(_mm_and_si128(w, mask), want);
-            let lo = _mm_packs_epi32(eq(self.pair::<0>()), eq(self.pair::<1>()));
-            let hi = _mm_packs_epi32(eq(self.pair::<2>()), eq(self.pair::<3>()));
-            // Bits 2i and 2i+1: the low and high halves of slot i.
-            let halves = _mm_movemask_epi8(_mm_packs_epi16(lo, hi)) as u32;
-            halves & (halves >> 1) & 0x5555
+            let eq = _mm_cmpeq_epi16(self.tags(), _mm_set1_epi16(tag as i16));
+            _mm_movemask_epi8(eq) as u32 & 0x5555
+        }
+    }
+
+    /// [`matches`](Self::matches) of two buckets in one mask with a bit per
+    /// slot: bit `i` for slot `i` of `a`, bit `SLOTS + i` for that of `b`.
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[inline(always)]
+    fn matches_either(a: &Self, b: &Self, tag: u16) -> u32 {
+        use std::arch::x86_64::*;
+        // SAFETY: SSE2 is part of the x86_64 baseline.
+        unsafe {
+            let tag = _mm_set1_epi16(tag as i16);
+            let (a, b) = (
+                _mm_cmpeq_epi16(a.tags(), tag),
+                _mm_cmpeq_epi16(b.tags(), tag),
+            );
+            _mm_movemask_epi8(_mm_packs_epi16(a, b)) as u32
+        }
+    }
+
+    #[cfg(any(not(target_arch = "x86_64"), miri))]
+    #[inline(always)]
+    fn matches_either(a: &Self, b: &Self, tag: u16) -> u32 {
+        let has = |b: &Self, i| (tag_of_word(b.slot(i).load(Relaxed)) == tag) as u32;
+        (0..SLOTS).fold(0, |m, i| m | has(a, i) << i | has(b, i) << (SLOTS + i))
+    }
+
+    /// The tags of the eight slots, that of slot `i` in lane `i`.
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[inline(always)]
+    fn tags(&self) -> std::arch::x86_64::__m128i {
+        use std::arch::x86_64::*;
+        // SAFETY: SSE2 is part of the x86_64 baseline.
+        unsafe {
+            // The high halves of four words, each shifted down to its tag.
+            // The shift keeps the sign, so that the pack, which saturates
+            // signed, keeps every tag as it is.
+            let four = |a, b| {
+                let high =
+                    _mm_shuffle_ps::<0b11_01_11_01>(_mm_castsi128_ps(a), _mm_castsi128_ps(b));
+                _mm_srai_epi32::<16>(_mm_castps_si128(high))
+            };
+            _mm_packs_epi32(
+                four(self.pair::<0>(), self.pair::<1>()),
+                four(self.pair::<2>(), self.pair::<3>()),
+            )
         }
     }
 
@@ -164,10 +205,10 @@ impl Bucket {
 
     #[cfg(any(not(target_arch = "x86_64"), miri))]
     #[inline(always)]
-    fn matches(&self, want: u64) -> u32 {
+    fn matches(&self, tag: u16) -> u32 {
         let mut m = 0;
         for i in 0..SLOTS {
-            m |= ((self.slot(i).load(Relaxed) & MATCH == want) as u32) << (2 * i);
+            m |= ((tag_of_word(self.slot(i).load(Relaxed)) == tag) as u32) << (2 * i);
         }
         m
     }
@@ -281,40 +322,44 @@ impl Table {
         [b1, self.alt(b1, tag_of(hash))]
     }
 
-    /// Whether either candidate bucket of `hash` holds an entry with its
-    /// tag.
+    /// Whether either candidate bucket of `hash` holds its tag, an entry's
+    /// or a ghost's.
     #[inline]
     fn holds_tag(&self, hash: u64) -> bool {
-        let want = tag_bits(tag_of(hash));
+        let tag = tag_of(hash);
         let [b1, b2] = self.pair(hash);
-        self.bucket(b1).matches(want) | self.bucket(b2).matches(want) != 0
+        self.bucket(b1).matches(tag) | self.bucket(b2).matches(tag) != 0
     }
 
     /// Prefetch the header and first value lines of every entry whose tag
     /// matches `hash`. Addresses come from the slot words alone, so value
     /// lines need not wait for the header's `len`, and a batch's misses are
-    /// all in flight at once. Returns the first match's word: most likely
-    /// the entry of the key with this hash, which has not been compared.
-    #[inline]
-    fn prefetch_entries(&self, hash: u64) -> Option<u64> {
-        let want = tag_bits(tag_of(hash));
+    /// all in flight at once. Returns the first match's slot: most likely
+    /// that of the key with this hash, which has not been compared.
+    ///
+    /// The two buckets are compared as one: which of them holds the key is
+    /// not to be guessed, and a mispredicted branch here would delay the
+    /// prefetches of the keys after it.
+    #[inline(always)]
+    fn prefetch_entries(&self, hash: u64) -> Option<&AtomicU64> {
+        let tag = tag_of(hash);
+        let [b1, b2] = self.pair(hash);
+        let mut m = Bucket::matches_either(self.bucket(b1), self.bucket(b2), tag);
         let mut first = None;
-        for b in self.pair(hash) {
-            let bucket = self.bucket(b);
-            let mut m = bucket.matches(want);
-            while m != 0 {
-                let i = m.trailing_zeros() as usize / 2;
-                m &= m - 1;
-                // A word changed since `matches` only wastes the hints.
-                let w = bucket.slot(i).load(Acquire);
-                if first.is_none() && w & MATCH == want {
-                    first = Some(w);
-                }
-                let p = (w & PTR_MASK) as *const u8;
-                for i in 0..WARM_LINES {
-                    // Hints past a short entry's end are harmless.
-                    prefetch_addr(p.wrapping_add(i * 64));
-                }
+        while m != 0 {
+            let i = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let b = std::hint::select_unpredictable(i < SLOTS, b1, b2);
+            let s = self.bucket(b).slot(i % SLOTS);
+            let w = s.load(Relaxed);
+            if w & MATCH != tag_bits(tag) {
+                continue;
+            }
+            first = first.or(Some(s));
+            let p = (w & PTR_MASK) as *const u8;
+            for i in 0..WARM_LINES {
+                // Hints past a short entry's end are harmless.
+                prefetch_addr(p.wrapping_add(i * 64));
             }
         }
         first
@@ -340,23 +385,97 @@ impl Table {
     /// instead of 99.
     #[inline]
     fn find(&self, hash: u64, key: &[u8]) -> Option<(usize, usize, u64)> {
-        let want = tag_bits(tag_of(hash));
+        let tag = tag_of(hash);
+        let [b1, b2] = self.pair(hash);
+        self.find_in(b1, tag, key)
+            .or_else(|| self.find_in(b2, tag, key))
+    }
+
+    /// [`find`](Self::find) in bucket `b`, for a key with the tag `tag`.
+    /// Inlined twice: as a loop over the two buckets, which the compiler
+    /// no longer unrolls with the keys compared inline, a GET past the
+    /// caches keeps its bucket on the stack and takes 2 % longer.
+    #[inline(always)]
+    fn find_in(&self, b: usize, tag: u16, key: &[u8]) -> Option<(usize, usize, u64)> {
+        let bucket = self.bucket(b);
+        let mut m = bucket.matches(tag);
+        while m != 0 {
+            let i = m.trailing_zeros() as usize / 2;
+            m &= m - 1;
+            // The candidate may be a ghost, or have changed since; only
+            // this load's word is dereferenced.
+            let w = bucket.slot(i).load(Acquire);
+            if w & MATCH != tag_bits(tag) {
+                continue;
+            }
+            // SAFETY: a word that matched is a live entry under the guard.
+            let e = unsafe { entry_at(w) };
+            if e.has_key(key) {
+                return Some((b, i, w));
+            }
+        }
+        None
+    }
+}
+
+/// What [`Table::search`] found of a key.
+enum Search {
+    /// Its entry's slot, and the word there.
+    Entry(usize, usize, u64),
+    /// No entry, but a ghost with its tag.
+    Ghost(usize, usize),
+    Nothing,
+}
+
+impl Table {
+    /// [`find`](Self::find) for the shard's writer, about to insert: one
+    /// look at the two buckets tells the entry to replace, or else the first
+    /// ghost with the key's tag, which only it can change meanwhile.
+    ///
+    /// The buckets are compared one after the other: they may be on their
+    /// way still, and while a mask of both ([`Bucket::matches_either`])
+    /// waits for both, a predicted branch goes on with the home bucket's
+    /// entry. Overwrites past the caches took 6 % longer with one mask.
+    #[inline(always)]
+    fn search(&self, hash: u64, key: &[u8]) -> Search {
+        let tag = tag_of(hash);
+        let mut ghost = Search::Nothing;
         for b in self.pair(hash) {
             let bucket = self.bucket(b);
-            let mut m = bucket.matches(want);
+            let mut m = bucket.matches(tag);
             while m != 0 {
                 let i = m.trailing_zeros() as usize / 2;
                 m &= m - 1;
-                // The candidate may have changed since; only this load's
-                // word is dereferenced.
                 let w = bucket.slot(i).load(Acquire);
-                if w & MATCH != want {
+                if w & GHOST != 0 {
+                    if matches!(ghost, Search::Nothing) {
+                        ghost = Search::Ghost(b, i);
+                    }
                     continue;
                 }
-                // SAFETY: a word that matched is a live entry under the guard.
+                // SAFETY: a tagged word that is no ghost is a live entry,
+                // and only the caller changes slots.
                 let e = unsafe { entry_at(w) };
-                if e.key() == key {
-                    return Some((b, i, w));
+                if e.has_key(key) {
+                    return Search::Entry(b, i, w);
+                }
+            }
+        }
+        ghost
+    }
+
+    /// Where the word `want` is, that of an entry of `hash`: for the shard's
+    /// writer. Reads no entry.
+    #[inline(always)]
+    fn find_word(&self, hash: u64, want: u64) -> Option<Slot> {
+        for b in self.pair(hash) {
+            let bucket = self.bucket(b);
+            let mut m = bucket.matches(tag_of_word(want));
+            while m != 0 {
+                let i = m.trailing_zeros() as usize / 2;
+                m &= m - 1;
+                if bucket.slot(i).load(Relaxed) == want {
+                    return Some((b, i));
                 }
             }
         }
@@ -565,6 +684,36 @@ struct ReadHot {
     moving: AtomicU64,
 }
 
+/// A slot that held an entry with a key's tag when the entry was
+/// prefetched: where that key's lookup most likely ends. The table it is in
+/// stays allocated as long as the guard lives, retired or not.
+#[derive(Clone, Copy)]
+pub struct Candidate<'g>(&'g AtomicU64);
+
+impl<'g> Candidate<'g> {
+    /// The entry in the slot now, if it has one.
+    #[inline(always)]
+    pub fn entry(self) -> Option<EntryRef<'g>> {
+        let w = self.0.load(Acquire);
+        is_live(w).then(|| EntryRef {
+            // SAFETY: a live entry's word, loaded under the guard.
+            inner: unsafe { entry_at(w) },
+            _guard: PhantomData,
+        })
+    }
+
+    /// The entry of `key`, if it is in the slot now: what
+    /// [`Index::get`] would find, without the search. A word in a slot is
+    /// an entry the index holds at that moment, in a table retired since
+    /// too: a resize empties every slot it moves an entry from, before
+    /// anything else can change that entry's place. `None` says nothing:
+    /// the entry may be in another slot.
+    #[inline(always)]
+    pub fn get(self, key: &[u8]) -> Option<EntryRef<'g>> {
+        self.entry().filter(|e| e.has_key(key))
+    }
+}
+
 /// Written on every insert/remove; only the shard's single writer touches
 /// it, apart from `len` being read unlocked.
 #[repr(align(128))]
@@ -691,20 +840,17 @@ impl Index {
     }
 
     /// Prefetch the candidate entries for `hash` (buckets must be hot): the
-    /// first [`WARM_LINES`] of each. Returns one of them, whose header may
-    /// still be on its way: a guess at the entry a lookup will find, for
-    /// more hints (see [`Entry::prefetch_rest`]).
-    #[inline]
-    pub fn prefetch_entries<'g>(&self, hash: u64, guard: &'g Guard) -> Option<EntryRef<'g>> {
-        let mut w = self.load(guard).prefetch_entries(hash);
+    /// first [`WARM_LINES`] of each. Returns the slot of one of them, whose
+    /// header may still be on its way: a guess at where a lookup will find
+    /// its entry, for more hints (see [`Entry::prefetch_rest`]) and for the
+    /// lookup itself ([`Candidate::get`]).
+    #[inline(always)]
+    pub fn prefetch_entries<'g>(&self, hash: u64, guard: &'g Guard) -> Option<Candidate<'g>> {
+        let mut s = self.load(guard).prefetch_entries(hash);
         if let Some(o) = self.load_old(guard) {
-            w = o.prefetch_entries(hash).or(w);
+            s = o.prefetch_entries(hash).or(s);
         }
-        w.map(|w| EntryRef {
-            // SAFETY: a live entry's word, loaded under the guard.
-            inner: unsafe { entry_at(w) },
-            _guard: PhantomData,
-        })
+        s.map(Candidate)
     }
 
     /// Where `key` is, for the writer: the table holding it (the live one
@@ -752,20 +898,34 @@ impl Index {
     /// Insert or replace `entry`. See [`Inserted`] for what can come back.
     pub fn insert(&self, wr: &mut Writer, hash: u64, entry: Entry, guard: &Guard) -> Inserted {
         let tag = tag_of(hash);
-        // A replacement takes the old entry's slot, in whichever table.
-        if let Some((t, b, i, old)) = self.locate(hash, entry.key(), guard) {
-            t.bucket(b)
-                .slot(i)
-                .store(word(tag, entry.into_raw()), Release);
-            // SAFETY: the old handle is no longer reachable from the table.
-            return Inserted::Replaced(unsafe { entry_from_word(old) });
+        let mut ghost = None;
+        for t in self.tables(guard) {
+            match t.search(hash, entry.key()) {
+                // A replacement takes the old entry's slot, in whichever
+                // table.
+                Search::Entry(b, i, old) => {
+                    t.bucket(b)
+                        .slot(i)
+                        .store(word(tag, entry.into_raw()), Release);
+                    // SAFETY: the old handle is no longer reachable from the
+                    // table.
+                    return Inserted::Replaced(unsafe { entry_from_word(old) });
+                }
+                // During a resize the key's ghost may still be in the
+                // outgrown table: that one goes before the live one's.
+                Search::Ghost(b, i) => ghost = Some(t.bucket(b).slot(i)),
+                Search::Nothing => {}
+            }
         }
         let new_word = word(tag, entry.into_raw());
-        // During a resize the key's ghost may still be in the outgrown table.
-        let ghost = self
-            .load_old(guard)
-            .and_then(|o| self.take_ghost(o, hash))
-            .or_else(|| self.take_ghost(self.load(guard), hash));
+        // Only the tag was compared, so about one new key in ten thousand
+        // finds another key's ghost.
+        let ghost = ghost.map(|s| {
+            let w = s.load(Relaxed);
+            s.store(0, Release);
+            self.forget(w);
+            Ghost::new(note_of(w), age_of(w, self.w.ghost_seq.load(Relaxed)))
+        });
         self.step(MIGRATE_STEP, wr, guard);
         let t = self.load(guard);
         if self.w.len.load(Relaxed) * 8 >= t.buckets.len() * SLOTS * MAX_LOAD_EIGHTHS {
@@ -855,10 +1015,13 @@ impl Index {
         ghost: Option<u8>,
         guard: &Guard,
     ) -> Option<Entry> {
-        let (t, b, i, w) = self.locate(hash, entry.key(), guard)?;
-        if (w & PTR_MASK) != entry.as_ptr() as u64 {
-            return None;
-        }
+        // By its address, not its key, so no entry is read. The caller's
+        // handle keeps the address from being given to another entry, and an
+        // entry that was replaced is in no slot.
+        let w = word(tag_of(hash), entry.as_ptr());
+        let (t, (b, i)) = self
+            .tables(guard)
+            .find_map(|t| Some((t, t.find_word(hash, w)?)))?;
         let left = ghost.map_or(0, |note| {
             let seq = self.w.ghost_seq.load(Relaxed);
             self.w.ghost_seq.store(seq.wrapping_add(1), Relaxed);
@@ -942,28 +1105,6 @@ impl Index {
         unsafe { entry_from_word(w) }
     }
 
-    /// Consume the ghost with `hash`'s tag in its candidate buckets, if one
-    /// is there. Only the tag is compared, so about one new key in ten
-    /// thousand finds another key's ghost.
-    fn take_ghost(&self, t: &Table, hash: u64) -> Option<Ghost> {
-        let want = tag_bits(tag_of(hash)) | GHOST;
-        for b in t.pair(hash) {
-            let bucket = t.bucket(b);
-            let m = bucket.matches(want);
-            if m != 0 {
-                // Slots are written only by the shard's writer, which is the
-                // caller: the word `matches` saw is still there.
-                let s = bucket.slot(m.trailing_zeros() as usize / 2);
-                let w = s.load(Relaxed);
-                s.store(0, Release);
-                self.forget(w);
-                let now = self.w.ghost_seq.load(Relaxed);
-                return Some(Ghost::new(note_of(w), age_of(w, now)));
-            }
-        }
-        None
-    }
-
     /// Count a ghost that is leaving the table.
     #[inline]
     fn forget(&self, ghost: u64) {
@@ -975,9 +1116,8 @@ impl Index {
     /// branches on what a slot holds, which on the random buckets inserts
     /// land in the predictor cannot guess.
     ///
-    /// Empty slots are the words that are 0 under [`MATCH`]: tags are never
-    /// zero, so only an empty word has neither a tag nor the ghost bit. One
-    /// [`matches`](Bucket::matches) finds the first one.
+    /// Empty slots are the words with the tag 0, which no entry and no ghost
+    /// has. One [`matches`](Bucket::matches) finds the first one.
     fn claim(&self, b: &Bucket) -> Option<usize> {
         let empty = b.matches(0);
         if empty != 0 {
@@ -1251,6 +1391,11 @@ impl Index {
             wr.stranded
                 .extend(stranded.into_iter().map(|w| unsafe { entry_from_word(w) }));
             for (t, p) in tables.into_iter().zip(stored) {
+                // As `move_bucket` leaves the slots it moves: a word in a
+                // slot is an entry the index holds (see `Candidate::get`).
+                for s in t.buckets.iter().flat_map(|b| &b.0) {
+                    s.store(0, Release);
+                }
                 // Readers may still borrow it; its handles moved to `fresh`.
                 t.owns.store(false, Relaxed);
                 // SAFETY: unlinked above; dropping it later frees only the
@@ -1269,6 +1414,8 @@ struct Retired(*mut Table);
 
 // SAFETY: a `Table` is `Send`, and this is the last handle to it.
 unsafe impl Send for Retired {}
+
+impl Retire for Retired {}
 
 impl Drop for Retired {
     fn drop(&mut self) {
@@ -1312,11 +1459,35 @@ pub(super) fn prefetch_addr(p: *const u8) {
     unsafe {
         std::arch::x86_64::_mm_prefetch(p as *const i8, std::arch::x86_64::_MM_HINT_T0);
     }
+    // The intrinsic for it is not stable; Miri knows no assembly.
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    // SAFETY: as above: `prfm` is a hint, and one to an address that is not
+    // mapped does nothing.
+    unsafe {
+        std::arch::asm!(
+            "prfm pldl1keep, [{}]",
+            in(reg) p,
+            options(nostack, preserves_flags, readonly),
+        );
+    }
+    #[cfg(not(any(target_arch = "x86_64", all(target_arch = "aarch64", not(miri)))))]
+    let _ = p;
 }
 
 /// Retire an entry handle: it is dropped once every current reader unpins.
+#[cfg(test)]
 pub fn retire(entry: Entry, guard: &Guard) {
     // SAFETY: the caller unlinked it; dropping a handle later is sound.
+    unsafe { guard.defer_drop(entry) }
+}
+
+impl Retire for Entry {}
+impl Retire for Both {}
+
+/// [`retire`] for both of the shard's handles to an entry at once.
+#[inline]
+pub(super) fn retire_both(entry: Both, guard: &Guard) {
+    // SAFETY: as in `retire`.
     unsafe { guard.defer_drop(entry) }
 }
 
@@ -1336,14 +1507,13 @@ mod tests {
         Entry::new(k.as_bytes(), v.as_bytes(), h(k.as_bytes()), 0)
     }
 
-    /// `matches` agrees with a compare per slot over every slot position
-    /// and words that differ from the wanted one in each half: other tags,
-    /// a tag one bit off, the tag's ghost, empty slots.
+    /// `matches` agrees with a compare per slot over every slot position,
+    /// for tags with either sign and one bit apart, entries and ghosts, and
+    /// empty slots.
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn bucket_matches_is_a_compare_per_slot() {
         let want_tag = 0x8001;
-        let want = tag_bits(want_tag);
         let kinds = [
             0,
             word(want_tag, 0x7f00_0000_1000 as *const _),
@@ -1355,21 +1525,29 @@ mod tests {
             ghost_word(want_tag, 0, 0),
         ];
         let mut seed = 1;
+        let mut last = Bucket([const { AtomicU64::new(0) }; SLOTS]);
         for _ in 0..10_000 {
             let b = Bucket(std::array::from_fn(|_| {
                 seed = next_seed(seed);
                 AtomicU64::new(kinds[(seed >> 40) % kinds.len()])
             }));
-            let mut expect = 0;
-            for i in 0..SLOTS {
-                expect |= ((b.slot(i).load(Relaxed) & MATCH == want) as u32) << (2 * i);
+            let slots = |is: &dyn Fn(u64) -> bool| {
+                (0..SLOTS).fold(0, |m, i| {
+                    m | (is(b.slot(i).load(Relaxed)) as u32) << (2 * i)
+                })
+            };
+            for tag in [want_tag, want_tag ^ 1, want_tag ^ 0x8000, 0xffff, 0x7fff] {
+                assert_eq!(b.matches(tag), slots(&|w| tag_of_word(w) == tag));
             }
-            assert_eq!(b.matches(want), expect);
-            // `claim` reads the empty slots as the words 0 under `MATCH`.
-            let empty = (0..SLOTS).fold(0, |m, i| {
-                m | ((b.slot(i).load(Relaxed) == 0) as u32) << (2 * i)
-            });
-            assert_eq!(b.matches(0), empty);
+            // `claim` reads the empty slots as those with the tag 0.
+            assert_eq!(b.matches(0), slots(&|w| w == 0));
+            // A mask of two buckets has a bit a slot, the first's lower.
+            let dense = |m: u32| (0..SLOTS).fold(0, |d, i| d | (m >> (2 * i) & 1) << i);
+            assert_eq!(
+                Bucket::matches_either(&b, &last, want_tag),
+                dense(b.matches(want_tag)) | dense(last.matches(want_tag)) << SLOTS
+            );
+            last = b;
         }
     }
 
@@ -1915,8 +2093,13 @@ mod tests {
         let (b, _, _) = o.find(hash, b"k1").unwrap();
         idx.w.cursor.store(b, Relaxed);
         let len = idx.len();
+        // A lookup is under way, begun before the rebuild.
+        let at = idx.prefetch_entries(hash, &g).expect("k1's slot");
+        assert!(at.get(b"k1").is_some());
         idx.insert(&mut w, h(b"unrelated"), e("unrelated", "v"), &g);
         assert!(!idx.migrating(&g), "rebuilt, not stuck");
+        // It does not end in a table that is no longer written to.
+        assert!(at.entry().is_none(), "k1 is still in the table left");
         assert_eq!(idx.len(), len + 1);
         assert!(idx.get(hash, b"k1", &g).is_some());
         for (k, _) in &held {

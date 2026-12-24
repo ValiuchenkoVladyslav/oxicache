@@ -224,6 +224,9 @@ impl Io {
                 }
                 data = &data[n..];
                 if self.next(next) {
+                    if data.is_empty() {
+                        return;
+                    }
                     // What is left is the start of a request.
                     self.keep(data);
                     return self.start_value();

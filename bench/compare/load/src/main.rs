@@ -61,6 +61,9 @@ struct Opts {
     warmup: f64,
     #[arg(long, default_value_t = 4.0)]
     secs: f64,
+    /// What the keys drawn go by: two runs of one seed ask for the same.
+    #[arg(long, default_value_t = 0)]
+    seed: u64,
     /// Store every key once, in order, and exit.
     #[arg(long)]
     fill: bool,
@@ -287,10 +290,11 @@ fn worker(sh: &Shared, thread: usize) -> Tally {
     let ep = Epoll::new();
     // SAFETY: takes no pointers. Timeouts to the microsecond, not to 50.
     unsafe { libc::prctl(libc::PR_SET_TIMERSLACK, 1000) };
-    let mut rng = Rng(0xD1B5_4A32_D192_ED03 ^ (thread as u64 + 1));
+    let seed = o.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mut rng = Rng(0xD1B5_4A32_D192_ED03 ^ (thread as u64 + 1) ^ seed);
     let mut conns: Vec<Conn> = (thread..o.conns)
         .step_by(o.threads)
-        .map(|c| Conn::open(o, c * 1_000_003 % DRAWS))
+        .map(|c| Conn::open(o, (c * 1_000_003 + (seed >> 40) as usize) % DRAWS))
         .collect();
     for (i, c) in conns.iter().enumerate() {
         ep.set(libc::EPOLL_CTL_ADD, c.s.as_raw_fd(), i, false);
@@ -425,6 +429,16 @@ fn cpu(pid: u32) -> [u64; 3] {
     [f[11].parse().unwrap(), f[12].parse().unwrap(), busy]
 }
 
+/// Nanoseconds the server's threads have run, user and system: finer than
+/// [`cpu`]'s ticks, for short runs.
+fn ran(pid: u32) -> u64 {
+    std::fs::read_dir(format!("/proc/{pid}/task"))
+        .expect("the server runs")
+        .filter_map(|t| std::fs::read_to_string(t.ok()?.path().join("schedstat")).ok())
+        .map(|s| s.split(' ').next().unwrap().parse::<u64>().unwrap())
+        .sum()
+}
+
 /// `VmRSS` and `VmHWM`, in MiB.
 fn memory(pid: u32) -> [f64; 2] {
     let s = std::fs::read_to_string(format!("/proc/{pid}/status")).expect("the server runs");
@@ -454,7 +468,7 @@ fn main() {
     if o.fill {
         return fill(&sh);
     }
-    let (tallies, secs, used) = std::thread::scope(|s| {
+    let (tallies, secs, used, ran) = std::thread::scope(|s| {
         let sh = &sh;
         // If one panics, so does the program: a server that refuses or
         // drops requests has no result.
@@ -467,13 +481,14 @@ fn main() {
             })
             .collect();
         std::thread::sleep(Duration::from_secs_f64(o.warmup));
-        let (start, before) = (Instant::now(), cpu(o.pid));
+        let (start, before, ran_before) = (Instant::now(), cpu(o.pid), ran(o.pid));
         sh.phase.store(MEASURE, Relaxed);
         std::thread::sleep(Duration::from_secs_f64(o.secs));
         sh.phase.store(STOP, Relaxed);
         let (secs, after) = (start.elapsed().as_secs_f64(), cpu(o.pid));
+        let ran = ran(o.pid) - ran_before;
         let tallies: Vec<Tally> = threads.into_iter().map(|t| t.join().unwrap()).collect();
-        (tallies, secs, [0, 1, 2].map(|i| after[i] - before[i]))
+        (tallies, secs, [0, 1, 2].map(|i| after[i] - before[i]), ran)
     });
     let mut lat = Histogram::<u64>::new_with_bounds(1, 60_000_000_000, 3).unwrap();
     let (mut reqs, mut gets, mut hits, mut refused) = (0, 0, 0, 0);
@@ -488,7 +503,7 @@ fn main() {
     let q = |p: f64| lat.value_at_quantile(p) as f64 / 1000.0;
     let [rss, peak] = memory(o.pid);
     println!(
-        "rps={:.0} server_us={:.3} user_us={:.3} sys_us={:.3} machine_us={:.3} cores={:.2} busy={:.2} p50={:.1} p99={:.1} p999={:.1} hits={:.4} refused={refused} rss={rss:.0} peak={peak:.0}",
+        "rps={:.0} server_us={:.3} user_us={:.3} sys_us={:.3} machine_us={:.3} cores={:.2} busy={:.2} p50={:.1} p99={:.1} p999={:.1} hits={:.4} refused={refused} rss={rss:.0} peak={peak:.0} ran_ns={:.1}",
         reqs as f64 / secs,
         us(used[0] + used[1]),
         us(used[0]),
@@ -500,5 +515,6 @@ fn main() {
         q(0.99),
         q(0.999),
         hits as f64 / (gets as f64).max(1.0),
+        ran as f64 / reqs as f64,
     );
 }
