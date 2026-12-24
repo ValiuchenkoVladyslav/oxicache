@@ -512,6 +512,32 @@ fn pin_late() -> Guard {
     Guard { local, owned: true }
 }
 
+/// Whether this thread is pinned.
+pub(crate) fn pinned() -> bool {
+    LOCAL.try_with(|l| l.pins.get() != 0).unwrap_or(true)
+}
+
+/// Free all that this thread has retired, waiting for the threads pinned now
+/// to be done, but no longer than until `end`. Not while this thread is pinned
+/// itself, which would only wait for that. Returns whether nothing is left.
+pub(crate) fn drain(end: std::time::Instant) -> bool {
+    debug_assert!(!pinned());
+    loop {
+        let left = LOCAL.try_with(|l| {
+            l.flush();
+            // SAFETY: only this thread touches these.
+            unsafe { !(*l.open.get()).words.is_empty() || !(*l.sealed.get()).is_empty() }
+        });
+        if !left.unwrap_or(false) {
+            return true;
+        }
+        if std::time::Instant::now() >= end {
+            return false;
+        }
+        std::thread::yield_now();
+    }
+}
+
 /// A pinned thread: shared pointers loaded while it lives stay valid until
 /// it drops.
 pub struct Guard {
@@ -562,6 +588,23 @@ impl Guard {
         self.local().slot.index
     }
 
+    /// Call `f` with this pin let go of, and pin again after it: what was
+    /// borrowed under the pin, which `&mut self` says nothing is, may be freed
+    /// meanwhile.
+    pub fn unpinned<R>(&mut self, f: impl FnOnce() -> R) -> R {
+        /// Pins again even if `f` panics: the guard's drop unpins.
+        struct Repin<'a>(&'a Local);
+        impl Drop for Repin<'_> {
+            fn drop(&mut self) {
+                self.0.pin();
+            }
+        }
+        let local = self.local();
+        local.unpin();
+        let _repin = Repin(local);
+        f()
+    }
+
     /// Hand what this thread retired to the collector: free what is old
     /// enough, and try to move the epoch on so the rest will be.
     #[inline]
@@ -593,6 +636,45 @@ mod tests {
         fn drop(&mut self) {
             self.0.fetch_add(1, Relaxed);
         }
+    }
+
+    /// A thread that lets go of its pin has all that it retired freed by
+    /// [`drain`], and is pinned again after it, which `drain` waits for in
+    /// others for no longer than it is told.
+    #[test]
+    fn unpinned_it_can_free_what_it_retired() {
+        let freed = Arc::new(AtomicUsize::new(0));
+        let soon = || std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut g = pin();
+        for _ in 0..1000 {
+            // SAFETY: never shared.
+            unsafe { g.defer_drop(Counted(freed.clone())) };
+        }
+        assert!(pinned());
+        g.unpinned(|| {
+            assert!(!pinned());
+            assert!(drain(soon()));
+        });
+        assert_eq!(freed.load(Relaxed), 1000);
+        assert!(pinned());
+        drop(g);
+        assert!(!pinned());
+
+        let (is, over) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let _g = pin();
+                is.wait();
+                over.wait();
+            });
+            is.wait();
+            // SAFETY: as above.
+            unsafe { pin().defer_drop(Counted(freed.clone())) };
+            assert!(!drain(std::time::Instant::now()));
+            over.wait();
+        });
+        assert!(drain(soon()));
+        assert_eq!(freed.load(Relaxed), 1001);
     }
 
     /// Threads alive at once never share a participant number, and a

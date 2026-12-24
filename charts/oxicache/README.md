@@ -34,10 +34,11 @@ _oxicache._tcp.cache-oxicache.prod.svc.cluster.local
   A namespace that enforces the `baseline` or `restricted` Pod Security Standard does not take them; give
   `seccompProfile` a `Localhost` profile that allows the io_uring calls there. Some managed nodes switch
   io_uring off in the kernel, and there the server does not start.
-- **Memory.** `capacity` bounds the whole process, but not at every moment. Put `resources.limits.memory`
-  some way above it, and at twice it where values may turn from small to large all at once: with a full
-  cache of 8-byte values and then 20 KB ones as fast as they could be sent, servers of 128 MiB to 1 GiB
-  peaked at 1.4 to 2 times their `capacity`, and were back within it after two to six seconds.
+- **Memory.** `capacity` bounds the whole process at every moment, whatever is written: under the worst
+  traffic of `bench/compare/hard.sh`, servers of 128 MiB, 512 MiB and 1 GiB peaked at 7, 6 and 14 MiB
+  above it, 4 of them the program itself. Put `resources.limits.memory` 32 MiB and a sixteenth above it.
+  Only what clients leave unfinished can take more: values sent in part and answers nobody reads are kept
+  until the connection ends, and once they come to nearly all of the `capacity`, they go over it.
 - **More servers.** `replicas` can change at any time, unless there is a snapshot. A key that moves to
   another server is read from another zone if that has it. All zones change at once, so some keys move in
   every one and are missed. To miss none, change one zone at a time with `kubectl scale`, refill in

@@ -5672,3 +5672,60 @@ spans stopped all others, and free chunks of sizes no longer written piled up at
 counts for what is still in it. Values of drifting sizes, 200,000 operations a second, beside six threads that
 wrote once and then rest: the entries had 60 % of a 120 MiB capacity on average before and 74 to 86 % after,
 of 128 MiB 53 and 77 %; of 32 MiB 50 % both times, since there the rest is too much of all there is.
+
+## The capacity holds at every moment (2026-12-24)
+
+`bench/compare/hard.sh` (its README has the patterns) sends the worst traffic we could think of and reads the
+server's memory every millisecond. A server of 128 MiB passed its capacity in 9 of 11 patterns, by up to 109 MiB:
+the budget was fitted every quarter of a second, and what was written in between had no limit. Now it peaks at
+no more than 7 MiB above it, of which 4 are the program (512 MiB: 6, 1 GiB: 14).
+
+**How.** What the slab and the large entries hold is counted as they take it, and compared with what the capacity
+leaves them; everything else is read from the kernel, every 2 ms while there is work. Past it, whoever writes next
+makes room first and the others wait: free pages go back, units with little in them are emptied, and then entries
+are evicted (`Cache::make_room`). It works in rounds of a few MiB, since a copy takes memory before the original
+gives it back. Two things settle how often that happens: the budget follows what fits, and keeps a little more free
+each time room had to be made.
+
+**Memory nobody counted.** A large value was received into all of its remaining length, though only the next 64 KiB
+of it were counted: 5 to 13 MiB with 64 connections. Now a receive gets what is counted, and that grows with
+what has come. Receive buffers are at most 1/32 of the capacity.
+
+**Nothing to evict.** What clients have under way is not the cache's to drop. The first version waited 50 ms for
+room at every write even if there was none to be had: with 200 clients that stopped in the middle of a 1 MB value,
+a 128 MiB server did 141 requests a second instead of 390,000. Entries now go down to 1/64 of the capacity, and
+from there the ceiling gives way. Such a server comes to 203 MiB and serves 430,000 (before all this, 258 and
+390,000). A value is accepted if it fits half the capacity's share of a shard, however little the budget is.
+
+**A bug that was there before.** With a few entries left, in units a resting thread keeps from being emptied, the
+background thread moved those entries from one new unit to the next, up to a thousand times in a row: 136 MB of
+copies for four entries of 1 KB (`crates/core/tests/stragglers.rs`), now 6 KB.
+
+### What it costs
+
+Before and after, medians of 5 runs, four threads and 64 connections or fewer.
+
+| | before | after |
+|---|---|---|
+| GETs, requests/s | 4.14M | 4.17M |
+| 30 % SETs, all fits | 2.97M | 3.15M |
+| 30 % SETs, evicting | 2.69M | 2.80M |
+| SETs only, evicting | 1.68M | 1.77M |
+| 200 KB values, full cache | 47.8k | 48.6k |
+| 1 MB values, full cache | 11.4k | 11.5k |
+
+- The six rows are level, which is all that five runs on a small shared machine can say.
+- Under the hard patterns a request takes more CPU: 20 to 29 % in `scan`, `drift` and `expire` (0.97 µs for 0.81,
+  3.36 for 2.65, 2.69 for 2.08), 5 to 19 % in the others, and 6 % less in `storm`.
+- A full cache of 200 KB values holds 2 % less, and 47.4 % of its GETs hit for 49.1 %.
+- `rude` and `stuck` hit 13 and 26 % for 80 and 88 %: what clients hold there used to come on top of the capacity.
+- The longest wait of a small request was 145 ms, in `flip`, when a cache full of tiny values has to go for large
+  ones all at once; 50 ms before.
+
+### Tried and dropped
+
+- One arena of glibc's for all threads, or two. After all of the patterns a 128 MiB server holds 7 to 12 MiB less
+  than a new one, most of it in holes in the arenas; with one it loses 1. But writes that all evict took 11 to
+  14 % longer, and 200 KB values 6 to 8 %.
+- More room for entries whatever clients hold (1/8 of the capacity rather than 1/64): `rude` peaked at 145 MiB.
+- Moving entries rather than evicting them for as long as anything is free: copies took up to 11 MiB themselves.

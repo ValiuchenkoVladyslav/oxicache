@@ -461,8 +461,9 @@ pub struct Vacant {
 }
 
 /// Bytes of a [`Vacant`]'s value whose pages are asked for ahead of the
-/// writer, at most: about one receive.
+/// writer: at first, and at most. In between, as many as have come already.
 const VACANT_AHEAD: usize = 64 << 10;
+const VACANT_AHEAD_MAX: usize = 256 << 10;
 
 impl Vacant {
     /// Its hash is set when it is [finished](Self::finish), by the cache
@@ -524,27 +525,35 @@ impl Vacant {
         self.filled += data.len();
     }
 
-    /// Where the next byte of the value goes, for a writer of up to
-    /// [`remaining`](Self::remaining) bytes; it does not move until the
-    /// `Vacant` is dropped or inserted.
-    pub fn spare_ptr(&mut self) -> *mut u8 {
-        // The pages the next receive is likely to fill, in one call.
-        self.commit(self.filled + self.remaining().min(VACANT_AHEAD));
+    /// Where the next bytes of the value go, and how many the writer may put
+    /// there: at least one, if any [remain](Self::remaining). It does not move
+    /// until the `Vacant` is dropped or inserted.
+    ///
+    /// That is not all that remain of a large value, only those whose memory is
+    /// there and counted. The kernel, given the rest to receive into, would
+    /// make it resident behind the cache's back: with many clients at it, as
+    /// much as all of their values together.
+    pub fn spare(&mut self) -> (*mut u8, usize) {
+        let ahead = self.filled.clamp(VACANT_AHEAD, VACANT_AHEAD_MAX);
+        self.commit(self.filled + self.remaining().min(ahead));
+        let room = match self.entry.class() {
+            LARGE_CLASS => self.resident - HEADER - self.entry.klen() - self.filled,
+            _ => usize::MAX,
+        };
+        let room = room.min(self.remaining());
         // SAFETY: `filled` is at most the value's length.
-        unsafe { self.entry.value_ptr().add(self.filled) }
+        (unsafe { self.entry.value_ptr().add(self.filled) }, room)
     }
 
     /// Count `n` more bytes of the value as written.
     ///
     /// # Safety
     ///
-    /// The `n` bytes at [`spare_ptr`](Self::spare_ptr) must have been
-    /// written, and `n` must be at most [`remaining`](Self::remaining).
+    /// The `n` bytes at [`spare`](Self::spare) must have been written, and
+    /// `n` must be at most what it said may be.
     pub unsafe fn added(&mut self, n: usize) {
         debug_assert!(n <= self.remaining());
         self.filled += n;
-        // Counted, if the writer went past what was asked for ahead.
-        self.commit(self.filled);
     }
 
     /// The entry, with `hash`, the storing cache's hash of its key, and
@@ -2906,6 +2915,30 @@ impl Shard {
         q.target = q.target.min(capacity);
     }
 
+    /// Evict in turn until no more than `to` bytes are charged, `most` entries
+    /// at the most. Returns what was retired, and whether there is more to go.
+    pub fn shrink(
+        &self,
+        to: usize,
+        most: usize,
+        now: impl FnOnce() -> u64,
+        guard: &Guard,
+    ) -> (Retired, bool) {
+        let cx = self.cx(false, now, guard);
+        let mut q = self.q.lock();
+        let mut n = 0;
+        while q.used() > to {
+            if n == most {
+                return (self.take(&mut q), true);
+            }
+            n += 1;
+            if !q.replace(&cx) {
+                break;
+            }
+        }
+        (self.take(&mut q), false)
+    }
+
     /// Whether the index is part way through a resize.
     #[cfg(test)]
     pub fn index_migrating(&self, guard: &Guard) -> bool {
@@ -2939,15 +2972,35 @@ impl Shard {
     /// a chunk outside the evacuating spans. The index and its queue slot
     /// then hold the copy, and the old chunk is freed once readers are
     /// done with it. Returns what was retired: the old entry.
+    ///
+    /// While room is being made and the shard is over its budget, an entry
+    /// nobody has read since it was last looked at is evicted instead. That is
+    /// out of its turn, but one has to go in any case, and this one's going
+    /// frees the span it is in, where that of the next in turn would leave a
+    /// hole somewhere else. And so is any entry if there is no room for a copy
+    /// ([`slab::may_move`]).
     pub fn relocate(&self, hash: u64, p: usize, guard: &Guard) -> Retired {
         let mut q = self.q.lock();
         let Some(old) = self.index.find_ptr(&mut q.w, hash, p, guard) else {
             return Retired::default();
         };
+        let queue = old.queue();
+        let read = REFERENCED | if queue == RECENT { HALF } else { 0 };
+        let cold = old.flags().load(Relaxed) & read == 0;
+        if !slab::may_move(old.size(), cold, q.used() > q.capacity) {
+            let note = if queue == FREQUENT { FROM_FREQUENT } else { 0 };
+            let e = self
+                .index
+                .remove_if_same(&mut q.w, hash, &old, Some(note), guard)
+                .expect("just found there");
+            q.evicted += 1;
+            q.mark_dead(e, guard);
+            q.maybe_compact();
+            return self.take(&mut q);
+        }
         // In the index, so built and published: everything in it is as the
         // writer left it.
         let mut new = old.relocated();
-        let queue = old.queue();
         let v = &mut q.fifo[queue as usize];
         let i = v.find(&old).expect("an entry in the index is in its queue");
         let Inserted::Replaced(prev) = self.index.insert(&mut q.w, hash, new.twin(), guard) else {
@@ -3031,6 +3084,28 @@ mod tests {
             );
         }
         live
+    }
+
+    /// An entry in the way of emptying a span moves, and keeps its place: also
+    /// one nobody has read in a shard over its budget, unless room is being
+    /// made (`tests/ceiling.rs`).
+    #[test]
+    fn entries_in_the_way_move() {
+        let s = Shard::new(1 << 20);
+        (0..100).for_each(|i| set(&s, i, 100));
+        (0..50).for_each(|i| assert!(hit(&s, i)));
+        s.set_capacity(s.usage().0 / 2);
+        let g = epoch::pin();
+        for i in 0..100 {
+            let (k, hash) = (key(i), h(&key(i)));
+            let at = |s: &Shard| s.get(hash, &k, &g).expect("resident").as_ptr() as usize;
+            let (before, was) = (at(&s), state_of(&s, i));
+            let r = s.relocate(hash, before, &g);
+            assert_eq!((r.small, r.large), (1, 0));
+            assert_ne!(at(&s), before);
+            assert_eq!(state_of(&s, i), was);
+        }
+        assert_eq!(walk(&s.q.lock()), 100);
     }
 
     /// Writes and deletes made a run at a time in one hold of the mutex
