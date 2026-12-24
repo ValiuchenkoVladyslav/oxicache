@@ -323,8 +323,8 @@ impl From<u64> for Ttl {
 }
 
 pub struct Cache {
+    /// A power of two of them.
     shards: Box<[Shard]>,
-    shift: u32,
     hasher: KeyHash,
     capacity: usize,
     /// Each shard's byte budget, as the last [`rebalance`](Self::rebalance)
@@ -400,7 +400,6 @@ impl Cache {
         slab::keep_for(capacity.get());
         Self {
             shards: (0..n).map(|_| Shard::new(per)).collect(),
-            shift: 64 - n.trailing_zeros(),
             hasher: KeyHash::default(),
             capacity: capacity.get(),
             per_shard: AtomicUsize::new(per),
@@ -542,8 +541,8 @@ impl Cache {
         Reads {
             now: Now::new(self),
             guard,
+            asked: 0,
             hits: 0,
-            misses: 0,
         }
     }
 
@@ -653,12 +652,14 @@ impl Cache {
         warmed: &mut Warmed<'a>,
     ) {
         (warmed.n, warmed.next) = (0, 0);
+        let mut n = 0;
         for (w, &key) in warmed.keys.iter_mut().zip(keys) {
             w.write(self.warm_buckets(key, guard));
-            warmed.n += 1;
+            n += 1;
         }
+        warmed.n = n;
         // SAFETY: the loop wrote the first `n`.
-        let warm = unsafe { warmed.keys[..warmed.n].assume_init_mut() };
+        let warm = unsafe { warmed.keys[..n].assume_init_mut() };
         for w in &mut *warm {
             self.warm_entry(w, guard);
         }
@@ -1346,17 +1347,17 @@ impl Cache {
     fn shard_of(&self, hash: u64) -> &Shard {
         let idx = self.shard_index(hash);
         debug_assert!(idx < self.shards.len());
-        // SAFETY: `shards.len() == 2^(64 - shift)`, so `hash >> shift` is below it.
+        // SAFETY: a number below the length, whatever the hash.
         unsafe { self.shards.get_unchecked(idx) }
     }
 
+    /// The top bits of `hash`, as many as number the shards: the high half of
+    /// its product with their count, a power of two. A shift by what is left
+    /// of 64 bits is two instructions more, one shard being a case of its own
+    /// (a shift by all 64), and every key is looked up here twice or more.
     #[inline(always)]
     fn shard_index(&self, hash: u64) -> usize {
-        if self.shift == 64 {
-            0
-        } else {
-            (hash >> self.shift) as usize
-        }
+        ((u128::from(hash) * self.shards.len() as u128) >> 64) as usize
     }
 
     /// Fit the process's memory into the capacity.
@@ -1588,8 +1589,8 @@ impl Cache {
 pub struct Reads<'g> {
     now: Now<'g>,
     guard: &'g epoch::Guard,
+    asked: u64,
     hits: u64,
-    misses: u64,
 }
 
 impl<'g> Reads<'g> {
@@ -1598,8 +1599,8 @@ impl<'g> Reads<'g> {
         let cache = self.now.cache;
         debug_assert_eq!(w.hash, cache.locate(w.key).1, "warmed by another cache");
         let e = cache.end(w, &mut self.now, self.guard);
+        self.asked += 1;
         self.hits += u64::from(e.is_some());
-        self.misses += u64::from(e.is_none());
         e
     }
 }
@@ -1608,7 +1609,7 @@ impl Drop for Reads<'_> {
     #[inline(always)]
     fn drop(&mut self) {
         let counters = &self.now.cache.counters;
-        counters.gets(self.guard, self.hits, self.misses);
+        counters.gets(self.guard, self.hits, self.asked - self.hits);
     }
 }
 

@@ -50,6 +50,31 @@ pub(super) fn prefetch_write(p: *const u8) {
     let _ = p;
 }
 
+/// Hint the CPU to fetch the lines of `p` that bytes `at`, `at + 64` and so
+/// on up to `end` are in.
+///
+/// Most often two or three. As a range of steps the compiler counts them up
+/// front, to do eight at a time, which costs more than they do; it leaves a
+/// loop around assembly as it is.
+#[inline(always)]
+pub(super) fn prefetch_run(p: *const u8, mut at: usize, end: usize) {
+    while at < end {
+        #[cfg(all(target_arch = "x86_64", not(miri)))]
+        // SAFETY: as in `prefetch_write`.
+        unsafe {
+            std::arch::asm!(
+                "prefetcht0 [{} + {}]",
+                in(reg) p,
+                in(reg) at,
+                options(nostack, preserves_flags, readonly),
+            );
+        }
+        #[cfg(not(all(target_arch = "x86_64", not(miri))))]
+        super::table::prefetch_addr(p.wrapping_add(at));
+        at += 64;
+    }
+}
+
 /// Where four 16-byte runs begin that cover `len` bytes, 17 to 64: one at
 /// each end, and up to 32 bytes the other two repeat them.
 #[inline(always)]

@@ -983,9 +983,7 @@ impl Entry {
     fn prefetch_from(&self, line: usize) {
         let size = self.size();
         let p = self.0.as_ptr() as *const u8;
-        for at in (line * 64 - p.addr() % 64..size).step_by(64) {
-            prefetch_addr(p.wrapping_add(at));
-        }
+        mem::prefetch_run(p, line * 64 - p.addr() % 64, size);
     }
 
     /// The deadline, 0 for none.

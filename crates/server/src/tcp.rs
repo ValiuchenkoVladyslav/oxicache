@@ -1075,8 +1075,8 @@ impl<'a> Window<'a> {
         let mut bodies: [&[u8]; LOOKAHEAD] = [&[]; LOOKAHEAD];
         let mut n = 0;
         let mut rest = input;
-        // The ops that are not a GET, and those not in a run with the first.
-        let (mut others, mut apart) = (0, false);
+        // What the ops have that a GET has not.
+        let mut others = 0;
         for (o, b) in ops.iter_mut().zip(&mut bodies) {
             let Ok(Some((op, body))) = split_frame(rest, max_frame) else {
                 break;
@@ -1085,11 +1085,10 @@ impl<'a> Window<'a> {
             (*o, *b) = (op, body);
             n += 1;
             others |= op ^ Op::Get as u8;
-            apart |= !same_run(input[0], op);
         }
         let kind = if others == 0 {
             Kind::Gets
-        } else if !apart && has(RUN_OPS, input[0]) {
+        } else if has(RUN_OPS, ops[0]) && ops[..n].iter().all(|&op| same_run(ops[0], op)) {
             Kind::Run
         } else {
             Kind::Mixed
