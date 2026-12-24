@@ -19,7 +19,7 @@ bench/ab/serve.py /tmp/ab/a /tmp/ab/b get-64x16           # the server, in inter
 
 | script | what | time |
 |---|---|---|
-| `build.sh <rev> <dir>` | checks `<rev>` out in `<dir>/src` and builds server, CLI, `bench/hitratio` and `bench/engine` into `<dir>/target`. The harnesses are this checkout's, so two builds differ only in the code under test | 2-3 min |
+| `build.sh <rev> <dir>` | checks `<rev>` out in `<dir>/src` and builds server, CLI, `bench/hitratio` and `bench/engine` into `<dir>/target`. The harnesses are this checkout's, so two builds differ only in the code under test. `bench/engine` needs `Cache::warm`, which revisions before round 58 lack: there the script stops after the others | 2-3 min |
 | `engine.sh` | `bench/engine`'s six write-path scenarios: instructions per op from callgrind, then min / median ns per op of 21 pinned runs, builds alternating | ~10 min |
 | `ir.sh` | instructions per op of the scenarios named, runs in parallel | seconds |
 | `pairs.py` | wall time of `bench/engine`'s scenarios: both builds warmed up at once and timed in turn, a few milliseconds each. The median of the pairs' ratios and its 95 % interval | ~10 s per scenario |

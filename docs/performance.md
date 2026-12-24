@@ -5405,6 +5405,21 @@ a fixed rate (100,000 a second and worker, 56 pairs) no difference was shown in 
 
 Over loopback the kernel is most of a GET, so what the engine saves hardly shows there.
 
+Main moved on during the round (#78 to #81), so the end was measured against it too (`5eddeef`), in 30
+scenarios. 29 take less time: `bigevict` −27.0 %, `evictbatch` −21.0, `evictpipe` −11.1, `notl` −29.9,
+`resident` −30.9, `gets` −13.7, `biggets` −25.1, `bigwarm` −20.5, `bigmany` −7.4, `bigmiss` −7.4,
+`bigsets` −34.9, `varied` −28.1, `drift` −16.5, values of 512 bytes to 16 KiB −35.2 to −7.3. `rare10000`
+shows no difference (below). CPU per request of the server, one worker, 5 to 8 restarts:
+
+| workload | | workload | |
+|---|---|---|---|
+| GETs, 1 x 1 | −5.0 % (−7.8 to −2.2) | GETs, 64 x 16 | −3.5 % (−4.9 to −0.6) |
+| GETs, 16 x 1 | −6.0 % (−8.3 to +4.4) | 10 % SETs, 64 x 16 | −6.1 % (−8.4 to −4.5) |
+| GETs, 256 x 1 | −0.2 % (−3.1 to +3.6) | SETs, 64 x 16 | −7.4 % (−9.6 to −3.3) |
+| 10 % SETs, 256 x 1 | −2.0 % (−9.1 to +5.2) | 50 % SETs, evicting, 64 x 16 | −3.6 % (−6.6 to −1.7) |
+| 50 % SETs, evicting, 256 x 1 | −3.1 % (−5.6 to −0.3) | batches of 16, 16 x 4 | −3.1 % (−4.6 to −1.8) |
+| GETs of 4 KiB, 64 x 4 | −3.4 % (−5.3 to −1.7) | GETs of 64 KiB, 16 x 1 | −0.6 % (−2.3 to +1.0) |
+
 ### Lookups
 
 | change | where it is done too | result |
@@ -5433,18 +5448,19 @@ in the CPU cache. Most of what follows takes such a wait away.
 | A long value's last line is fetched for writing before it is streamed | | SETs of 1 to 16 KiB −2.8 to −6.3 % |
 | A bag of retired entries holds one type, a word each | | a third of the memory, time level |
 
-**The first eviction after a while.** Warming per eviction leaves a shard that seldom evicts without a
-head start; the base fetched the tails after every write. `rare10` to `rare10000` time the one
-evicting SET among so many overwrites:
+**The first eviction after a while.** Warming per eviction left a shard that seldom evicts without a head
+start; the base fetched the tails after every write. `rare1000` and `rare10000` time the one evicting SET
+among so many overwrites, against main (`5eddeef`):
 
-| evictions | that SET | | all operations |
+| evictions | that SET, warming per eviction only | as it is now | all operations |
 |---|---|---|---|
-| 1 in 10 | 443 → 448 ns | +1.8 % (−0.3 to +3.5) | |
-| 1 in 100 | 622 → 616 ns | +0.2 % (−1.9 to +2.3) | −0.8 % (−1.6 to +0.5) |
-| 1 in 1000 | 634 → 690 ns | +7.4 % (+4.7 to +9.0) | |
-| 1 in 10,000 | 1,075 → 1,181 ns | +8.7 % (+2.4 to +18.8) | −1.9 % (−3.1 to −0.7) |
+| 1 in 1000 | −9.5 % (−12.7 to −7.3) | −11.6 % (−18.8 to −9.1) | −33 % |
+| 1 in 10,000 | +16.3 % (+6.9 to +24.3) | +1.8 % (−2.0 to +6.7) | −33 % |
 
-It is left at that: the two ways to win it back cost batches of evicting SETs more (below).
+After 32 writes that evicted nothing, a write to a full shard keeps the headers of the next two of each
+queue in the CPU cache (`Queues::keep_warm`), and the eviction that ends the quiet prepares the new front.
+Taking the warming per eviction out instead is no better for that SET (−3.9, −3.9 and −0.3 % for this in
+three runs), and batches of evicting SETs are 13 % faster with it.
 
 ### Connections and frames
 
@@ -5489,9 +5505,8 @@ at full speed four points. Now
 | `scan` on the server, 32 MiB | 52.1 to 55.1 → 51.2 % | 22 to 24 → 30.7 | 44 to 48 → 34 |
 | `drift`, 256 MiB | | 192 (128 at worst) → 242 (235) | 277 → 261 |
 
-`drift` itself takes 8 % longer (4.9 to 9.9), and so does the old code with a cache as full: it is the
-price of 26 % more in the cache, not of the moving. The mean resident size rises with it, 232 to
-258 MiB.
+`drift` itself takes 16.5 % less time than on main (14.8 to 18.1), with 26 % more in the cache. The mean
+resident size rises with that, 232 to 258 MiB.
 
 Moving a little at a time also ends the stalls. A 64 MiB server, half SETs at a fixed rate, lengths
 going from 256 to 860 bytes and back in steps of 1.2 s; medians of the slices:
@@ -5506,53 +5521,44 @@ With two workers three of the four runs had one bad slice in the new build, 21 t
 none. In the one run of the three that recorded it, the hypervisor had taken 60 ms of the CPUs' time
 during that slice, more than in any other.
 
-### Hit ratio: what one hit is worth
+### Hit ratio
 
-An entry hit once moved to FREQUENT while one in 17 such entries proved wanted, whatever else the
-slot was good for. It is now worth what a slot in FREQUENT is worth: one promotion in 32 is a trial,
-of a one-hit entry or of an unhit tail that gets another pass, and one hit is enough while the first
-kind is hit at least four fifths as often as the second. Caches in CPUs settle such questions the
-same way, with a few sets that try the other policy (set dueling, DRRIP) or by learning which
-insertions pay (SHiP). And a ghost hit moves RECENT's target by the mean cost of an entry, no longer
-by that of the one that came back.
+The policy decides as before: without maintenance all 104 cells of 13 workloads at four sizes are the
+same as main's (`5eddeef`), to the hit. What is gained comes from the memory above. With the server's
+maintenance every 10,000 or 50,000 requests, at 8, 32 and 128 MiB, 78 cells gain 0.47 points on average
+over three seeds, most `scan` and `loop` at 32 MiB (+3.9) and the smallest cache (up to +2.2). Five were
+0.02 to 0.07 lower; with 14 other seeds one of them still is, `turn` at 32 MiB, every 10,000, by 0.038
+(± 0.014), two are higher and two undecided. `shift` at 32 MiB, every 50,000, is 0.003 lower with each
+seed. Main's process has 5 MiB more resident at its peak in that `turn` (76.4 and 71.3), which
+may be why.
 
-Points of hit ratio against the base, in process:
+**One hit against a spared tail, taken out again.** An entry hit once moves to FREQUENT while one in 17
+such entries proves wanted. For a while this round compared them with what they push out instead: one
+promotion in 32 was a trial, of a one-hit entry or of an unhit tail given another pass, as caches in CPUs
+settle such questions with a few sets that try the other policy (set dueling, DRRIP; SHiP learns which
+insertions pay). Points of hit ratio, recordings replayed in process at two sizes, without TTLs:
 
-| traces | cells | mean | worst | best |
-|---|---|---|---|---|
-| 19 the change was made with (Meta, Twitter, Wikipedia, CloudPhysics) | 53 | +0.59 | −0.19 | +3.94 |
-| 6 other parts of the same Meta datasets | 12 | +1.31 | +0.13 | +3.46 |
-| 12 Twitter clusters it had not seen | 24 | +0.80 | −0.25 | +7.44 |
-| `matrix.sh`, synthetic | 324 | 0.00 | −0.42 | +0.57 |
+| traces | cells | mean | median | worst | best |
+|---|---|---|---|---|---|
+| Meta, other parts of the datasets it was tuned on | 12 | +1.34 | +1.24 | +0.12 | +3.62 |
+| 12 Twitter clusters it had not seen | 24 | +0.83 | 0.00 | −0.26 | +7.44 |
 
-The median of the last two is +0.25, and 23 of the 36 gain more than 0.02 points, 3 lose as much. Only the
-Twitter clusters are evidence of other traffic: their median is 0, 10 of the 24 cells gain more than 0.05
-points and 2 lose as much, and without the best cell the mean is +0.54. Those two rows are recordings
-replayed in process, 6 to 7.2M requests or lines of each, at two sizes, without TTLs; Twitter's are the
-`sample10` files, in which every request counts as a read. The best, Twitter's cluster 50 at 64 MiB, is
-no accident of one size: the base hit less there the larger the cache was, 50.2 % at 40 MiB and 46.0 %
-at 80, now 50.1 and 53.5 %. Of the gate's rows only `busy` at 28 MB moves by more than 0.1, down 0.23,
-and is recorded so in `expected.txt`. An evicting SET takes 1.6 % longer for it (0.6 to 2.9), a GET no
-longer. 40 bytes a shard, none an entry.
+But over 12 hash seeds it lowered 10 of the gate's 26 rows without maintenance: `burst`, `queue` and
+`decay` by 0.011 to 0.041 points, which the trials cost whatever they find, and `busy` at 28 MB by 0.23,
+where what they found was wrong. A change of the hit ratio has to win without losing elsewhere, so it went.
+Making the trials rarer moved the loss:
 
-It is not free where one hit was judged well before. Over 12 hash seeds 10 of the gate's 26 rows without
-maintenance are lower for it, 6 higher and 10 level. Two things cost them, told apart by turning the parts
-off one by one:
+| trials | result |
+|---|---|
+| of one-hit entries one in 128, of tails one in 32 | `burst` and `queue` lose nothing; Twitter's 14 at 16 MiB gains 0.33 less, `lfu` in 1.4 MB loses 0.15 |
+| both one in 128 | `decay` −0.01 for −0.04; `busy` at 32 MiB −0.30, as a change is noticed later |
+| of tails one in 128 while the answer is clear, or has not changed for 128 trials | `decay` −0.02; `busy` at 32 MiB −0.6 to −0.8 |
 
-- The trials. With them on and what they find ignored, `burst`, `queue` and `decay` lose the same: 0.011
-  to 0.041 points. A trial that fails has held a slot for a pass.
-- What they find, on `busy` at 28 MB: 0.23 points, where the trials alone cost nothing.
-
-Nothing else of this round moves a row: the gate's numbers before the change are the base's to the digit,
-and those after it are the last ones.
-
-The gate would have let the change be undone: its workloads lost at most 0.08 points, and a row could
-lose 0.10. Now every row has to be exact, in both directions; for that a cache with a hash seed leaves
-the process's peak memory out of its maintenance. And `thrice` is a workload that shows the change
-plainly, new keys that are read twice and one in ten of them once more much later: 56.8 % of hits at
-32 MiB, 55.5 % without the change (at 28 MB in one shard it differs too much from seed to seed to say).
-It was picked for telling the two apart and says nothing of how much other traffic gains. With one key
-in seven coming back the change costs 0.4 points there.
+**The gate is exact now.** A row could lose 0.10 points unseen, and that policy could be put in or taken
+out within it. Any other number fails now, in both directions; for that a cache with a hash seed leaves
+the process's peak memory out of its maintenance. `thrice` is new, the pattern the traces above gain by:
+keys that are read twice, and one in ten of them once more much later. 55.5 % of hits at 32 MiB, and 56.8
+with the policy that went.
 
 ### Tried and dropped
 
@@ -5564,8 +5570,6 @@ in seven coming back the change costs 0.4 points there.
 | A lookup that ends at the home bucket if nothing overflowed from it, counted in spare bits | at half load warmed GETs −5 %, but `varied` +3.1 %, `notl` +2.4 %; at 85 % load misses +43 % without a second switch |
 | **Pins without a barrier**: a slot stays set after an unpin and is taken back as a biased lock is, with `membarrier` | single GETs −4 to −25 %, the server nothing, as it pins once a batch. The review found a race: a flusher that slept between its barrier and its look at the slots could clear one another thread had meanwhile pinned at a newer epoch. Not worth its risk |
 | A shard mutex that spins 100 to 1,000 times | up to −15 % with 3 threads, up to +20 % with 6 on 3 CPUs |
-| Fetching the queues' front headers before the lookup of a write to a full shard, for the first eviction after a while | 1 in 1000: +2.5 % instead of +7.4 %; but batches of evicting SETs +1.1 % (0.8 to 1.5) |
-| The same only after a write that evicted nothing | no gain shown, and the batches +1.2 % (0.3 to 1.6) |
 | Warming victims at 1/0, 3/1, 8/4 or 12/6 places | the first worse, the others as 5/2 |
 | `prefetchw` for a victim's slot, header and chunk | not settled: level in the engine, −7 % (−23 to +10) on the server |
 | Units of 2 MiB for caches from 32 MiB | faster, but round 38 found that fewer entries fit |
@@ -5573,9 +5577,6 @@ in seven coming back the change costs 0.4 points there.
 | `max(idle, grown)` in `rebalance`; giving back 1/16 a tick | `scan` missed 53.7 % in place of 55.0, `busy` 3.8 points more in the one pair run; nothing. The cause is dealt with above |
 | Emptying a span for 1/8 of what moves, 1/32 or 1/64 | `zipf` 0.06 points worse; no better than 1/16 |
 | Splitting huge pages before `shed` gives back parts of them (`MADV_COLD`) | about 14 of 1,350 MiB, within the scatter |
-| Trials of one-hit entries one in 128, of tails one in 32 | `burst` and `queue` lose nothing (0.02 less), the unseen traces gain the same +1.00; but Twitter's 14 at 16 MiB gains 0.33 less, and `lfu` in 1.4 MB loses 0.15 |
-| Both one in 128 | the unseen traces +1.01, `decay` −0.01 for −0.04; `busy` at 32 MiB −0.30, as a change is noticed later |
-| Tails one in 128 while the answer is clear, or has not changed for 128 trials | `decay` −0.02 for −0.04; `busy` at 32 MiB −0.6 to −0.8 |
 | Never admitting on one hit | Meta +2.6, Wikipedia's uploads −2.3, `lfu` −2.4, `loop` −2.5 |
 | A fixed RECENT of 10 % | Meta up to +2.7, `shift` −20, `turn` −15 |
 | Two to four ghosts a free slot, or older ghosts | +0.1 on real traces, `busy` −1.5 to −3.5 |

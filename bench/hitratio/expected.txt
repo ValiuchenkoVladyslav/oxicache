@@ -2,7 +2,7 @@
 # of three hash seeds, 4M requests after 800k of warm-up, 200-byte values.
 # Written by `cargo run --release -- check update`. The runs repeat exactly, so
 # any other number fails the check, a higher one too: write it down with the
-# change that made it, and if it is lower say in the commit what it is worth.
+# change that made it. A change that lowers a row is not taken.
 #
 # A workload with a number after an @ runs with the server's background
 # maintenance that many requests apart: what memory the slab holds idle is

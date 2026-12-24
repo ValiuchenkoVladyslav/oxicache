@@ -9,7 +9,7 @@
 //! of the slots) moves them by a little, as another seed does. That is for
 //! whoever makes the change to judge and to write down (`update`), not for
 //! the check to let pass: an allowance wide enough for it was also wide
-//! enough for the admission policy to be undone unseen.
+//! enough for another admission policy to go in or out unseen.
 
 use std::fmt::Write as _;
 use std::process::Command;

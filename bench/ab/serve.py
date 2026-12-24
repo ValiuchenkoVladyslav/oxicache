@@ -45,6 +45,9 @@ ap.add_argument("-s", "--secs", type=float, default=0.2)
 o = ap.parse_args()
 server_cpus, load_cpus = os.environ.get("SERVER_CPUS", "0"), os.environ.get("LOAD_CPUS", "1-3")
 LOAD = os.environ.get("LOAD", "bench/compare/load/target/release/load")
+# One a CPU: a thread that has to share its CPU answers late by a whole slice
+# of the scheduler, 4 ms, and that is then the p99.
+load_threads = sum(int(c.split("-")[-1]) - int(c.split("-")[0]) + 1 for c in load_cpus.split(","))
 
 
 class Server:
@@ -59,7 +62,7 @@ class Server:
     def load(self, opts, *more):
         out = subprocess.run(
             ["taskset", "-c", load_cpus, LOAD, "oxi", self.addr, "--pid", str(self.p.pid),
-             "--threads", "3", *opts.split(), *map(str, more)],
+             "--threads", str(load_threads), *opts.split(), *map(str, more)],
             check=True, capture_output=True, text=True).stdout
         return {k: float(v) for k, v in (f.split("=") for f in out.split())}
 

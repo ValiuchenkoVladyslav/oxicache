@@ -84,7 +84,7 @@ The maintenance leaves out the process's peak memory for a cache with a hash see
 to say, and moved two rows by up to 0.11 points from one run to the next on GitHub's machines.
 
 A change that raises hit ratios should be committed with the updated file, so that they stay
-there; one that lowers them on purpose too, with the reason in its commit message. The check
+there. One that lowers a row is not taken, whatever it wins elsewhere. The check
 sees the eviction policy and what an entry is charged. It does not see what the server's
 background thread takes off the budget, which follows the process's memory and does not repeat.
 
