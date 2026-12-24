@@ -19,7 +19,8 @@ for s in $SC; do
   for v in A B; do
     bin=${!v}
     valgrind --tool=callgrind --callgrind-out-file="$tmp/$v.out" \
-      --toggle-collect='enginebench::run_*' "$bin" "$s" >"$tmp/$v.txt" 2>/dev/null
+      --toggle-collect='enginebench::run_*' --zero-before=enginebench::measured \
+      "$bin" "$s" >"$tmp/$v.txt" 2>/dev/null
   done
   awk -v s="$s" -v ta="$tmp/A.txt" -v tb="$tmp/B.txt" '
     function kv(f, k,   l, n, i, a) { getline l < f; close(f); n = split(l, a, "\t")
