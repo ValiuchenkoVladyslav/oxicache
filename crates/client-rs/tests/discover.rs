@@ -514,3 +514,46 @@ async fn a_server_that_joins_again_is_told_before_it_is_used() {
     }
     assert_eq!(c.get::<String>("k").await.unwrap(), None);
 }
+
+/// A write that failed on the way to the address where a server was is one that
+/// it missed: only the one at that address was looked at, and that is down for good.
+#[tokio::test]
+async fn a_server_is_told_at_its_new_address_what_was_lost_at_the_old() {
+    let a = serve();
+    let (old, set) = line(a.addr()).await;
+    let (new, _set) = line(a.addr()).await;
+    let ns = NameServer::start(Records::Ports(vec![old.port()], 3600)).await;
+    let dns = ns.dns().refresh(TICK).remove_after(NonZeroU32::MIN);
+    let c = Cluster::builder(dns, |_, _| Tcp::new("t"))
+        .failover(Failover {
+            failures: NonZeroU32::MIN,
+            retry: NEVER,
+        })
+        .connect()
+        .await
+        .unwrap();
+    c.set("k", "old").await.unwrap();
+    set.send_replace(Line::Hung);
+    // Its caller is slow to find out what comes of it.
+    let mut write = std::pin::pin!(async { c.set("k", "new").await });
+    let waited = tokio::time::timeout(TICK, &mut write).await;
+    waited.unwrap_err();
+    let mut lost = std::pin::pin!(async { c.set("other", 1).await });
+    let waited = tokio::time::timeout(TICK, &mut lost).await;
+    waited.unwrap_err();
+    ns.set(Records::Ports(vec![new.port()], 3600));
+    // The old way leads nowhere.
+    let get = || tokio::time::timeout(TICK, c.get::<String>("nothing"));
+    while !matches!(get().await, Ok(Ok(None))) {}
+    set.send_replace(Line::Cut);
+    lost.await.unwrap_err();
+    let direct = direct(a.addr()).await;
+    // By now what is known to be missed was told.
+    tokio::time::sleep(TICK * 3).await;
+    write.await.unwrap_err();
+    let start = std::time::Instant::now();
+    while direct.get::<String>("k").await.unwrap().is_some() {
+        assert!(start.elapsed() < Duration::from_secs(10), "it is not told");
+        tokio::time::sleep(TICK).await;
+    }
+}
