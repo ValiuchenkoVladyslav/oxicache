@@ -32,7 +32,7 @@
 //! knows its queue slot: removing one empties the slot, so its memory is
 //! free as soon as readers are done with it, and an overwrite puts the new
 //! entry in the old one's slot. A queue is compacted only when deletes
-//! have left most of its slots empty.
+//! have left most of its slots empty, and then a few hundred slots at a time.
 //!
 //! An entry may carry a deadline (milliseconds on the
 //! [`clock`](super::clock), in its header, which is 32 bytes with or
@@ -1329,6 +1329,10 @@ struct Fifo {
     /// as `popped + i` survives pops (see [`Queues::crawl`] and
     /// [`Entry::slot`]).
     popped: u64,
+    /// While the queue is being compacted ([`close_holes`](Self::close_holes)):
+    /// the holes gathered so far, one run of them, as the sequence numbers it
+    /// begins at and ends before. The slots ahead of it are yet to be seen.
+    gap: Option<(u64, u64)>,
 }
 
 // SAFETY: `first` and `last` point into blocks the queue owns.
@@ -1346,6 +1350,7 @@ impl Default for Fifo {
             len: 0,
             holes: 0,
             popped: 0,
+            gap: None,
         }
     }
 }
@@ -1530,6 +1535,50 @@ impl Fifo {
         self.front = 0;
     }
 
+    /// Go on closing the queue's holes, or begin to, `n` slots further from its
+    /// back: each entry moves up to the one behind it, so their order stays
+    /// and the holes gather ahead of them, until they are at the front and are
+    /// popped. Returns whether there is more to do.
+    #[cold]
+    fn close_holes(&mut self, n: usize, spare: &mut Vec<Block>) -> bool {
+        let end = self.popped + self.len as u64;
+        let (mut from, mut to) = self.gap.take().unwrap_or((end, end));
+        for _ in 0..n {
+            if from <= self.popped {
+                break;
+            }
+            from -= 1;
+            let i = (from - self.popped) as usize;
+            if let Some(e) = i.checked_sub(AHEAD).and_then(|i| self.get(i)) {
+                e.prefetch_header();
+            }
+            if self.get(i).is_none() {
+                continue;
+            }
+            to -= 1;
+            if to != from {
+                let e = self.slot_mut(i).take().expect("just seen there");
+                let to_slot = (to - self.popped) as usize;
+                self.lower(to_slot, e.deadline());
+                e.set_slot(to);
+                // A hole until now, and there is one more where `e` was.
+                self.overwrite(to_slot, e);
+            }
+        }
+        if from <= self.popped {
+            // Popping a hole reads its slot and nothing else.
+            for _ in 0..16 * n {
+                if self.popped >= to {
+                    return false;
+                }
+                let hole = self.pop_front(spare);
+                debug_assert!(hole.is_none());
+            }
+        }
+        self.gap = Some((from, to));
+        true
+    }
+
     /// Whether an entry in the block of slot `i` may be expired at clock
     /// reading `ms`, and the slot that block ends before (at most `len`).
     #[inline]
@@ -1587,6 +1636,11 @@ const WARM_VICTIM: usize = 2;
 /// fetched for the next ones may have left the CPU cache
 /// ([`Queues::keep_warm`]).
 const QUIET: u32 = 32;
+
+/// Slots of a queue looked at in one hold of the mutex to close its holes:
+/// some 5 us. All of a queue at once held up the shard's other writers for
+/// 10 ms per 150,000 entries.
+const CLOSE_CHUNK: usize = 256;
 
 /// Empty blocks a shard keeps for reuse.
 const SPARE_BLOCKS: usize = 4;
@@ -1648,7 +1702,7 @@ struct Queues {
     expired: u64,
     /// Where the crawler resumes: a queue and a sequence number in it
     /// (`popped` plus the position), so slots leaving the front do not move
-    /// it past ones it has not seen; compaction renumbers it.
+    /// it past ones it has not seen.
     crawl: (u8, u64),
     /// Leases out on this shard's keys; every write and delete here
     /// cancels its key's.
@@ -2154,47 +2208,21 @@ impl Queues {
         }
     }
 
-    /// Close the holes of a queue once they are most of its slots. Deletes
-    /// and expiries leave holes (overwrites reuse theirs), and a queue whose
-    /// front is not moving would otherwise keep them for good.
+    /// Close the holes of a queue once they are most of its slots, a
+    /// [`CLOSE_CHUNK`] at each call. Deletes and expiries leave holes
+    /// (overwrites reuse theirs), and a queue whose front is not moving would
+    /// otherwise keep them for good. Entries only move towards the back, so
+    /// neither the crawler nor [`end_youth`](Self::end_youth) passes one over.
+    /// Returns whether there is more to do.
     #[inline]
-    fn maybe_compact(&mut self) {
-        for queue in [RECENT, FREQUENT] {
-            let v = &self.fifo[queue as usize];
-            if v.holes > v.len / 2 {
-                self.compact(queue);
+    fn maybe_compact(&mut self) -> bool {
+        let mut more = false;
+        for v in &mut self.fifo {
+            if v.gap.is_some() || v.holes > v.len / 2 {
+                more |= v.close_holes(CLOSE_CHUNK, &mut self.spare);
             }
         }
-    }
-
-    /// Re-append the entries of `queue` in one walk, in order, so its
-    /// blocks are full again.
-    #[cold]
-    fn compact(&mut self, queue: u8) {
-        let Queues {
-            fifo, spare, crawl, ..
-        } = self;
-        let v = &mut fifo[queue as usize];
-        // A crawler position in this queue is renumbered to count only the
-        // entries ahead of it.
-        let ahead = if crawl.0 == queue {
-            crawl.1.saturating_sub(v.popped) as usize
-        } else {
-            0
-        };
-        let mut kept = 0;
-        for i in 0..v.len() {
-            if let Some(e) = v.get(AHEAD) {
-                e.prefetch_header();
-            }
-            if let Some(e) = v.pop_front(spare) {
-                kept += usize::from(i < ahead);
-                v.push_back(e, spare);
-            }
-        }
-        if crawl.0 == queue {
-            crawl.1 = v.popped + kept as u64;
-        }
+        more
     }
 }
 
@@ -2885,20 +2913,22 @@ impl Shard {
     }
 
     /// Move `buckets` buckets of an index resize along, or start one if the
-    /// index is far too large by now, if the mutex is free: for the background
-    /// thread. Returns whether a resize is still under way.
+    /// index is far too large by now, and go on closing the holes of the
+    /// queues, if the mutex is free: for the background thread. Returns
+    /// whether either is still under way.
     pub fn migrate(&self, buckets: usize, guard: &Guard) -> bool {
         match self.q.try_lock() {
             Some(mut q) => {
                 let busy = self.index.migrate_some(&mut q.w, buckets, guard);
                 q.evict_stranded(guard);
                 let shrinks = self.index.shrink(&mut q.w, guard);
+                let holes = q.maybe_compact();
                 drop(q);
                 if shrinks {
                     // The queues have shed as much, which the allocator keeps.
                     heap::trim();
                 }
-                busy || shrinks
+                busy || shrinks || holes
             }
             None => self.index.migrating(guard),
         }
@@ -4050,6 +4080,110 @@ mod tests {
         assert_eq!(s.used_bytes(), 0);
         let q = s.q.lock();
         assert_eq!(q.fifo.iter().map(Fifo::entries).sum::<usize>(), 0);
+    }
+
+    /// The holes a mass delete leaves are closed a few hundred slots at a
+    /// time, not with the mutex held for the whole queue, and by the background
+    /// thread if no more deletes come.
+    #[test]
+    fn holes_are_closed_a_little_at_a_time() {
+        const N: usize = if cfg!(miri) { 3_000 } else { 100_000 };
+        let s = Shard::new(1 << 30);
+        for i in 0..N {
+            set(&s, i, 10);
+        }
+        let slots = |s: &Shard| s.q.lock().slots();
+        assert_eq!(slots(&s), N);
+        let mut gone = (0..N).filter(|i| i % 5 != 0);
+        while s.q.lock().fifo[RECENT as usize].gap.is_none() {
+            assert!(del(&s, &key(gone.next().expect("one to delete"))));
+        }
+        let g = epoch::pin();
+        while s.migrate(1000, &g) {}
+        assert!(slots(&s) <= N / 2 + 1, "{} slots", slots(&s));
+        let (mut before, mut most) = (slots(&s), 0);
+        for i in gone {
+            assert!(del(&s, &key(i)));
+            let now = slots(&s);
+            most = most.max(before - now);
+            before = now;
+        }
+        assert!(most <= 20 * CLOSE_CHUNK, "{most} slots in one hold");
+        assert!(before <= 2 * N / 5 + 1, "{before} slots");
+        // The rest are there, in the order they came.
+        let q = s.q.lock();
+        assert_eq!(walk(&q), N / 5);
+        let left: Vec<Vec<u8>> = q.fifo[RECENT as usize]
+            .iter()
+            .map(|e| e.key().to_vec())
+            .collect();
+        let want: Vec<_> = (0..N).step_by(5).map(key).collect();
+        assert!(left == want, "in another order");
+    }
+
+    /// Closing holes a few slots at a time, between pushes, pops, deletes and
+    /// overwrites, keeps the order of the entries, the slot each one knows,
+    /// and the bounds on their deadlines.
+    #[test]
+    fn a_queue_that_closes_its_holes_keeps_its_order() {
+        let (mut fifo, mut spare) = (Fifo::default(), Vec::new());
+        // The entries' hashes, which are their numbers.
+        let mut want: VecDeque<u64> = VecDeque::new();
+        let mut x = 7u64;
+        let mut rand = move |n: usize| {
+            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (x >> 33) as usize % n
+        };
+        let rounds = if cfg!(miri) { 6_000 } else { 200_000 };
+        let (mut next, mut closed) = (0, 0);
+        for round in 0..rounds {
+            // Grows by several blocks, then shrinks, by turns.
+            let growing = round / (rounds / 10) % 2 == 0;
+            match rand(10) {
+                0..7 if growing => {
+                    let deadline = if rand(500) == 0 { 1 + rand(1000) } else { 0 };
+                    let e = Entry::new(b"k", b"v", next, deadline as u64);
+                    fifo.push_back(e, &mut spare);
+                    want.push_back(next);
+                    next += 1;
+                }
+                7 => {
+                    while fifo.len() > 0 && fifo.get(0).is_none() {
+                        fifo.pop_front(&mut spare);
+                    }
+                    let e = fifo.pop_front(&mut spare);
+                    assert_eq!(e.map(|e| e.hash()), want.pop_front());
+                }
+                0..9 if !want.is_empty() => {
+                    // The entry at some slot, or the next after it.
+                    let from = rand(fifo.len());
+                    let i = (from..fifo.len()).find(|&i| fifo.get(i).is_some());
+                    let Some(i) = i else { continue };
+                    let e = fifo.take(i).expect("just seen there");
+                    if rand(4) == 0 {
+                        fifo.fill(i, e);
+                    } else {
+                        let at = want.binary_search(&e.hash()).expect("pushed");
+                        want.remove(at);
+                    }
+                }
+                _ => {
+                    if fifo.gap.is_some() || fifo.holes > fifo.len / 2 {
+                        closed += u32::from(!fifo.close_holes(1 + rand(40), &mut spare));
+                    }
+                }
+            }
+            if round % 256 == 0 {
+                assert!(fifo.iter().map(|e| e.hash()).eq(want.iter().copied()));
+                assert_eq!(fifo.entries(), want.len());
+                for (i, e) in (0..fifo.len()).filter_map(|i| Some((i, fifo.get(i)?))) {
+                    assert_eq!(fifo.slot_of(e), Some(i));
+                    let bound = fifo.soonest[(fifo.front + i) / BLOCK];
+                    assert!(bound <= e.deadline().wrapping_sub(1));
+                }
+            }
+        }
+        assert!(closed > 3, "{closed} times");
     }
 
     #[test]

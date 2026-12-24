@@ -1558,11 +1558,12 @@ impl Cache {
         })
     }
 
-    /// Move every shard's index resize along by a few hundred buckets, in
-    /// one short hold of its mutex each, skipping a shard whose mutex is
-    /// taken. Returns whether a resize is still under way somewhere. Writes
-    /// move a resize along themselves; this finishes one that writes have
-    /// stopped moving.
+    /// Move every shard's index resize along by a few hundred buckets, and
+    /// the closing of the holes in its queues by as many slots, in one short
+    /// hold of its mutex each, skipping a shard whose mutex is taken. Returns
+    /// whether either is still under way somewhere. Writes move a resize along
+    /// themselves, and deletes the holes; this finishes what they have stopped
+    /// moving.
     pub fn migrate(&self) -> bool {
         let guard = epoch::pin();
         let mut busy = false;
@@ -1746,8 +1747,9 @@ impl Crawler {
 /// The same thread fits the cache's memory into its capacity every
 /// quarter of a second ([`Cache::rebalance`]), moves entries out of the
 /// slab spans that are being emptied ([`Cache::relocate`]), at once when the
-/// slab wakes it for that ([`Cache::tidy`]), and finishes index resizes that
-/// writes have stopped moving ([`Cache::migrate`]).
+/// slab wakes it for that ([`Cache::tidy`]), and finishes index resizes and the
+/// closing of queues' holes that writes have stopped moving
+/// ([`Cache::migrate`]).
 pub fn spawn_crawler(cache: &Arc<Cache>) -> std::io::Result<std::thread::JoinHandle<()>> {
     let weak = Arc::downgrade(cache);
     let mut crawler = cache.crawler();
@@ -2237,6 +2239,42 @@ mod tests {
                 }
             });
             assert!(least > 48, "{least} MiB of 64");
+        });
+    }
+
+    /// A span that somebody holds a chunk of, and so cannot be emptied yet,
+    /// does not keep the others waiting for as long as it is tried.
+    #[test]
+    #[cfg_attr(miri, ignore = "slow: hundreds of thousands of entries")]
+    fn a_held_entry_does_not_hold_up_the_other_spans() {
+        alone("a_held_entry_does_not_hold_up_the_other_spans", || {
+            let c = Cache::for_tests(64 << 20, 4);
+            let n = 120_000u32;
+            for i in 0..n {
+                c.set(&i.to_be_bytes(), &[7; 300]).unwrap();
+            }
+            // One in every span, or nearly, and half of the rest gone.
+            let held: Vec<Entry> = (0..n)
+                .step_by(500)
+                .filter_map(|i| c.getdel(&i.to_be_bytes()))
+                .collect();
+            for i in (0..n).step_by(2) {
+                c.del(&i.to_be_bytes());
+            }
+            slab::flush_thread_cache();
+            let full = slab::usage().mapped;
+            // Four seconds of the background thread's are no more than one try.
+            for _ in 0..16 {
+                c.rebalance();
+                for _ in 0..3 {
+                    epoch::pin().flush();
+                }
+                slab::flush_thread_cache();
+                c.settle();
+            }
+            let left = slab::usage();
+            assert!(left.free < full / 5, "{full} held, then {left:?}");
+            assert_eq!(held.len(), 240);
         });
     }
 

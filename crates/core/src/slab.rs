@@ -1919,8 +1919,6 @@ struct Evacuation {
     span: usize,
     /// The [`maintain`] tick it started at.
     since: u64,
-    /// The bytes that had to move.
-    live: usize,
 }
 
 /// The spans evacuating. Held by [`maintain`] and by [`with_evacuating`] for
@@ -2020,6 +2018,12 @@ fn unpark(class: usize, mut stays: impl FnMut(usize) -> bool) {
 /// Whether every chunk of evacuating span `s` is back, parked.
 fn emptied(s: usize) -> bool {
     span(s).free.load(Relaxed) == span(s).carved.load(Relaxed)
+}
+
+/// Bytes of the chunks of span `s` that are not back.
+fn live_in(s: usize) -> usize {
+    let (carved, free) = (&span(s).carved, &span(s).free);
+    carved.load(Relaxed).saturating_sub(free.load(Relaxed)) as usize
 }
 
 /// Give the chunks of the evacuating `spans`, all parked, back to the
@@ -2227,15 +2231,12 @@ impl Evacuations {
     /// Count `spans`, just put under [`evacuate`], as evacuating.
     fn start(&mut self, spans: Vec<usize>) {
         for s in spans {
-            let m = span(s);
-            let live = m.carved.load(Relaxed).saturating_sub(m.free.load(Relaxed)) as usize;
             // A span nothing lives in is work too: whoever goes on until
             // there is none left would never be done while others make more.
-            self.left = self.left.saturating_sub(live.max(SPAN / 16));
+            self.left = self.left.saturating_sub(live_in(s).max(SPAN / 16));
             self.spans.push(Evacuation {
                 span: s,
                 since: self.tick,
-                live,
             });
         }
     }
@@ -2282,7 +2283,10 @@ pub(crate) fn trim() {
 /// holds more than a unit and 1/128 of what is resident.
 fn pick(ev: &mut Evacuations) {
     let resident = MAPPED.load(Relaxed);
-    let moving: usize = ev.spans.iter().map(|e| e.live).sum();
+    // What still is: a chunk that a thread at rest has cached, or that
+    // somebody holds, keeps its span here for a while, and is all of it that
+    // counts, or the other spans would wait as long.
+    let moving: usize = ev.spans.iter().map(|e| live_in(e.span)).sum();
     let mut room = (resident / MOVING_SHARE)
         .max(unit())
         .saturating_sub(moving)

@@ -5649,5 +5649,26 @@ another 8-byte ones, with the crawler running, three runs each on four CPUs:
 | before | 418 to 630, then 383 to 469 | 43 to 103 |
 | after | 34 to 55, then 13 to 15 | 34 to 55, then 14 to 16 |
 
-The longest there is now is a shard's queue being compacted, which happens once more than half of it is
-holes and is done in one hold of the shard's lock: about 10 ms for the 150,000 entries left in each here.
+What was the longest then, a shard's queue being compacted in one hold of its lock once more than half of it
+is holes (about 10 ms for the 150,000 entries left in each here), is done 256 slots at a time since: each delete
+closes that many, and the background thread what is left. Entries move towards the back of the queue, not off
+its front and on again, so they keep their order while others are pushed and popped. The same run, both kinds
+of write together, three times each; and one shard's entries deleted in random order by a single thread:
+
+| | in one hold | 256 slots at a time |
+|---|---|---|
+| writes that took over 2 ms | 261 to 283 | 34 to 139 |
+| longest write, ms | 16 to 40 | 6 to 13 |
+| longest delete of 3 million, ms | 61 to 64 | 1.4 to 2.2 |
+| ns a delete, of 3 million | 396 to 457 | 405 to 417 |
+| ns a delete, of 300,000 | 256 to 281 | 280 to 291 (once 578) |
+
+## A span that cannot be emptied yet does not hold up the others (2026-12-24)
+
+What is being moved out of spans at a time is limited to 1/64 of what is resident. A span counted for what had
+to move when its turn began, for as long as it lasted: up to 16 turns of the background thread, 4 s, if one
+chunk of it could not come back, because a thread at rest had it cached or somebody held the entry. A few such
+spans stopped all others, and free chunks of sizes no longer written piled up at the entries' cost. Now a span
+counts for what is still in it. Values of drifting sizes, 200,000 operations a second, beside six threads that
+wrote once and then rest: the entries had 60 % of a 120 MiB capacity on average before and 74 to 86 % after,
+of 128 MiB 53 and 77 %; of 32 MiB 50 % both times, since there the rest is too much of all there is.

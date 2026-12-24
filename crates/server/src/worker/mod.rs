@@ -1331,11 +1331,8 @@ impl Worker {
             c.quiet = 0;
             self.sent.retain(|&(idx, _)| idx != c.idx);
         }
-        if c.state != State::Dead {
-            // The rest goes out with a send that waits for room.
-            self.flush_by(c);
-            self.arm_timer(c);
-        }
+        // The rest goes out with a send that waits for room, by the deadline
+        // `on_send` sets, or the one a `close_notify` has.
         self.on_send(c, if res == -libc::EAGAIN { 0 } else { res }, guard);
     }
 
@@ -1706,8 +1703,12 @@ impl Worker {
                     self.out_pooled -= b.capacity();
                 }
                 let trimmed = oxicache_wire::io::trim_allocator();
-                // Chunks this worker cached may be in a span the slab is
-                // emptying, and an idle worker would keep them for good.
+                // Chunks this worker cached, or retired last, may be in a span
+                // the slab is emptying, and an idle worker would keep them for
+                // good. What a flush seals is freed two epochs on.
+                for _ in 0..3 {
+                    epoch::pin().flush();
+                }
                 oxicache_core::flush_thread_cache();
                 self.trim_at = (self.bufs.busy() || !trimmed).then(|| self.now + TRIM_EVERY);
             }
