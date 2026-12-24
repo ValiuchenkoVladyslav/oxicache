@@ -525,8 +525,8 @@ impl Inner {
         landed
     }
 
-    /// `seat` did not confirm `changes`. If it is up it is told at once, which
-    /// `ticket` is held for.
+    /// `seat` did not confirm `changes`. If the server is up, at whatever address
+    /// by now, it is told at once, which `ticket` is held for.
     fn missed(
         self: &Arc<Self>,
         seat: &Seat,
@@ -544,9 +544,7 @@ impl Inner {
                 self.missed.add(&seat.name, key, miss, here);
             }
         }
-        if seat.node.is_up() {
-            self.replay(&seat.name, false, ticket);
-        }
+        self.replay(&seat.name, false, ticket);
     }
 
     /// The same for changes that were not sent and will not be: the server at the
@@ -715,13 +713,14 @@ impl Inner {
         }
     }
 
-    /// Tell the server called `name` what it has missed, if there is anything, in
-    /// a task of its own. It is over once the server is down again, or has been
-    /// told all; the tickets are held until it was tried. Unless the server has
-    /// `answered` just now, it has to answer a ping first: until it does, the
-    /// other zones are to keep what they have.
+    /// Tell the server called `name` what it has missed, if there is anything and
+    /// it is up, wherever that is by now, in a task of its own. It is over once the
+    /// server is down again, or has been told all; the tickets are held until it was
+    /// tried. Unless the server has `answered` just now, it has to answer a ping
+    /// first: until it does, the other zones are to keep what they have.
     pub(crate) fn replay(self: &Arc<Self>, name: &str, answered: bool, ticket: &Arc<Ticket>) {
-        if !self.missed.begin(name, ticket) {
+        let is_up = self.with_view(|v| v.named(name).is_some_and(|seat| seat.node.is_up()));
+        if !is_up || !self.missed.begin(name, ticket) {
             return;
         }
         let (inner, name) = (Arc::downgrade(self), Box::<str>::from(name));
@@ -787,6 +786,8 @@ impl Inner {
         {
             left = left.saturating_sub(telling.taken);
             if !self.told(telling, false).await {
+                // Used all the same, if it has answered something else meanwhile.
+                self.replay(&seat.name, false, &ticket);
                 return false;
             }
         }
@@ -809,7 +810,7 @@ impl Inner {
             left = left.saturating_sub(telling.taken);
             let (inner, seat, ticket) = (self.clone(), seat.clone(), ticket.clone());
             tokio::spawn(async move {
-                if !inner.told(telling, true).await && seat.node.is_up() {
+                if !inner.told(telling, true).await {
                     inner.replay(&seat.name, false, &ticket);
                 }
             });
@@ -1300,16 +1301,11 @@ impl Inner {
         let mut post = None;
         for at in 0..view.zones.len() {
             let mut skipped = Vec::new();
-            let mut to = None;
-            if let Some(place) = self.place(view, at, key, &mut skipped) {
-                if !place.is_own {
-                    sent.stands_in = Some(at);
-                }
-                to = Some(place.seat);
-            } else if must(at) {
-                to = self.sends_to(view, at, key).map(|(_, seat)| seat);
-                skipped.retain(|seat| to.is_none_or(|to| !Arc::ptr_eq(seat, to)));
+            let place = self.place(view, at, key, must(at), &mut skipped);
+            if place.as_ref().is_some_and(|place| !place.is_own) {
+                sent.stands_in = Some(at);
             }
+            let to = place.map(|place| place.seat);
             for seat in skipped {
                 self.missed(&seat, &[change_of(op as u8, body)], miss, ticket);
             }
@@ -1477,7 +1473,7 @@ impl Inner {
                 for at in (0..view.zones.len()).filter(|&other| other != at) {
                     let miss = Miss::new(false, since);
                     let mut skipped = Vec::new();
-                    let place = inner.place(&view, at, &key, &mut skipped);
+                    let place = inner.place(&view, at, &key, false, &mut skipped);
                     for seat in skipped {
                         inner.missed(&seat, &[(&key, ttl)], miss, &ticket);
                     }
@@ -1963,18 +1959,9 @@ impl Parcels {
     ) -> Option<Place<'a>> {
         let (key, ttl) = change_of(item.1, item.2);
         let mut skipped = Vec::new();
-        let mut to = inner.place(view, zone, key, &mut skipped);
-        if to.is_none() && must {
-            to = inner.sends_to(view, zone, key).map(|(at, seat)| Place {
-                at,
-                seat,
-                is_own: true,
-            });
-        }
-        let is_to = |seat: &Arc<Seat>| to.as_ref().is_some_and(|to| Arc::ptr_eq(to.seat, seat));
-        let skipped = skipped.into_iter().filter(|seat| !is_to(seat));
-        self.skipped
-            .extend(skipped.map(|seat| (seat, key.into(), ttl)));
+        let to = inner.place(view, zone, key, must, &mut skipped);
+        let skipped = skipped.into_iter().map(|seat| (seat, key.into(), ttl));
+        self.skipped.extend(skipped);
         let to = to?;
         self.put((zone, to.at), to.seat, item, awaited);
         let i = item.0 as usize;

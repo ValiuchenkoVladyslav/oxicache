@@ -25,7 +25,7 @@ bench/ab/serve.py /tmp/ab/a /tmp/ab/b get-64x16           # the server, in inter
 | `pairs.py` | wall time of `bench/engine`'s scenarios: both builds warmed up at once and timed in turn, a few milliseconds each. The median of the pairs' ratios and its 95 % interval | ~10 s per scenario |
 | `BENCH=framesbench` | the two above on `bench/frames`: a worker's loop fed requests by function call, from a received buffer to the answers, for GETs, SETs, batches and HTTP, pipelined and not. `framesbench <scenario> check` prints a checksum of every byte answered, which two builds must agree on | as above |
 | `serve.py` | both servers up at once, `bench/compare/load` driving them in turn for 0.2 s each: server CPU per request, requests per second and p99, as ratios within pairs with their intervals, and peak RSS | ~1 min per workload |
-| `matrix.sh` | the synthetic hit-ratio matrix of rounds 23-25: 12 traces, 9 sizes, 1/4/16 shards, 4M requests a cell, A then B on one CPU per cell, 3 lanes. Miss ratio and replay time | ~15 min on 4 CPUs |
+| `matrix.sh` | the synthetic hit-ratio matrix of rounds 23-25: 13 traces, 9 sizes, 1/4/16 shards, 4M requests a cell, A then B on one CPU per cell, 3 lanes. Miss ratio and replay time | ~15 min on 4 CPUs |
 | `traces.sh` | a production trace in process, A, B and the byte LRU (TTLs ignored) | ~1 min per size for 10M rows |
 | `server.sh` | `bench/memtier/compare.sh`'s oxicache side (no memcached): reads, mixes, evicting writes with and without TTLs, server pinned to one CPU | ~4 min per round |
 

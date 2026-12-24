@@ -161,6 +161,7 @@ impl Drop for Sweep {
             .map(|s| Evacuation {
                 span: s,
                 since: tick,
+                tried: false,
             })
             .collect();
     }

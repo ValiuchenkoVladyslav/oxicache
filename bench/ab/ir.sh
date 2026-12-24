@@ -17,7 +17,8 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 run() {
   valgrind --tool=callgrind --callgrind-out-file="$tmp/$2.$3" \
-    --toggle-collect="$BENCH::run_*" "$1" "$3" 2>/dev/null >"$tmp/$2.$3.txt"
+    --toggle-collect="$BENCH::run_*" --zero-before="$BENCH::measured" \
+    "$1" "$3" 2>/dev/null >"$tmp/$2.$3.txt"
   awk -v ops="$(sed -E 's/.*ops=([0-9]+).*/\1/' "$tmp/$2.$3.txt")" \
     '/^summary:/ { printf "%.1f\n", $2 / ops }' "$tmp/$2.$3" >"$tmp/$2.$3.ir"
 }

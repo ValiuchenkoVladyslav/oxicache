@@ -472,26 +472,40 @@ impl Inner {
     }
 
     /// Where a change of `key` goes in zone `at`: to its own server, or in the
-    /// home zone to the one that stands in for it. `None` if that is down. Those
-    /// that will miss it are added to `skipped`.
+    /// home zone to the one that stands in for it. `None` if that is down, unless
+    /// it `must` go there. Those that will miss it are added to `skipped`.
     pub(crate) fn place<'a>(
         &self,
         view: &'a View,
         at: usize,
         key: &[u8],
+        must: bool,
         skipped: &mut Vec<Arc<Seat>>,
     ) -> Option<Place<'a>> {
         let zone = &view.zones[at];
         let (own, seat) = self.owner(zone, key)?;
-        if seat.node.is_up() {
+        let is_taken_over = || at == HOME && zone.is_up();
+        if seat.node.is_up() || must && !is_taken_over() {
             return Some(Place {
                 at: own,
                 seat,
                 is_own: true,
             });
         }
-        if at != HOME || !zone.is_up() {
+        if !is_taken_over() {
+            let start = skipped.len();
             skipped.push(seat.clone());
+            // If it missed the key before, another at home may have stood in for it
+            // before that went down too, and misses this as well.
+            let mut missed = at == HOME && self.missed.has(&seat.name, key);
+            zone.locate(key, |i| {
+                let seat = &zone.seats[i];
+                if missed && !skipped[start..].iter().any(|s| Arc::ptr_eq(s, seat)) {
+                    skipped.push(seat.clone());
+                    missed = self.missed.has(&seat.name, key);
+                }
+                !missed || skipped.len() - start == zone.seats.len()
+            });
             return None;
         }
         let (at, seat) = self.seat(zone, key)?;
@@ -727,9 +741,7 @@ impl Inner {
         // One that missed something may be at another address, or in the place it
         // had before.
         for name in self.missed.servers() {
-            if view.named(&name).is_some_and(|seat| seat.node.is_up()) {
-                self.replay(&name, false, &Ticket::new(self));
-            }
+            self.replay(&name, false, &Ticket::new(self));
         }
     }
 
@@ -1666,7 +1678,9 @@ mod tests {
         let places = || {
             let mut skipped = Vec::new();
             let places = [0, 1].map(|zone| {
-                let place = c.inner.place(&view, zone, key.as_bytes(), &mut skipped);
+                let place = c
+                    .inner
+                    .place(&view, zone, key.as_bytes(), false, &mut skipped);
                 place.map(|p| (&*p.seat.name, p.is_own))
             });
             let skipped: Vec<_> = skipped.iter().map(|s| s.name.to_string()).collect();

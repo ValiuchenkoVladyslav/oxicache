@@ -32,7 +32,7 @@
  */
 import { Changes, type Miss, Missed, type MissedKey, tag } from "./missed.js";
 import { hash } from "./ring.js";
-import type { Seat, Servers, Zone } from "./servers.js";
+import type { Place, Seat, Servers, Zone } from "./servers.js";
 import { isZoneUp, MOVES, NotSentError, unreachable } from "./servers.js";
 import {
   ClosedError,
@@ -338,21 +338,13 @@ class Parcels {
   }
 
   /** Add a change, whether it is waited for or not; if the server is down only
-   * when it `must` go there. Where it goes, if anywhere, and whether that is the
-   * key's own server. */
-  change(
-    zone: Zone,
-    item: Item,
-    awaited: boolean,
-    must: boolean,
-  ): { readonly seat: Seat | null; readonly isOwn: boolean } {
+   * when it `must` go there. Where it goes. */
+  change(zone: Zone, item: Item, awaited: boolean, must: boolean): Place {
     const { key } = item;
-    const place = this.servers.place(zone, key);
-    const seat = place.seat ?? (must ? this.servers.sendsTo(zone, key) : null);
-    for (const s of place.skipped) if (s !== seat) this.skipped.push([s, item]);
-    if (seat === null) return { seat, isOwn: false };
-    this.put(zone, seat, item, awaited);
-    return { seat, isOwn: place.isOwn || place.seat === null };
+    const place = this.servers.place(zone, key, must);
+    for (const s of place.skipped) this.skipped.push([s, item]);
+    if (place.seat !== null) this.put(zone, place.seat, item, awaited);
+    return place;
   }
 }
 
@@ -452,6 +444,8 @@ export class ClusterTransport {
       if (this.missed.isEmpty) return;
       for (const name of names) this.replay(name);
     };
+    servers.hasMissed = ({ name }, key) =>
+      this.missed.get(name, key) !== undefined;
     servers.onAnswer = (seat) => this.tellAll(seat);
     servers.onReturn = (seat) => {
       const told = this.catchUp(seat);
@@ -781,12 +775,9 @@ export class ClusterTransport {
     // The first of them has to have it, or it is not done.
     let isDone = true;
     for (const zone of zones) {
-      const place = servers.place(zone, key);
-      // Even if nobody seems to be there.
-      const seat =
-        place.seat ?? (zone === first ? servers.sendsTo(zone, key) : null);
-      for (const s of place.skipped)
-        if (s !== seat) this.missedBy(s, [item], miss);
+      // To the first even if nobody seems to be there.
+      const { seat, isOwn, skipped } = servers.place(zone, key, zone === first);
+      for (const s of skipped) this.missedBy(s, [item], miss);
       if (seat === null) {
         if (zone === first) throw noneLeft(zone);
         continue;
@@ -795,7 +786,7 @@ export class ClusterTransport {
       const land = ({ reply, failure: failed }: Landing) => {
         if (reply !== null) {
           replies.set(zone, reply);
-          if (place.isOwn || place.seat === null) confirmed.add(zone);
+          if (isOwn) confirmed.add(zone);
         } else {
           failure ??= failed;
           isDone &&= zone !== first;
@@ -982,7 +973,7 @@ export class ClusterTransport {
     if (servers.owner(from, key)?.member.isUp) confirmed.add(from.name);
     const waits: Promise<unknown>[] = [];
     for (const zone of servers.view.zones) {
-      const { seat: to, isOwn, skipped } = servers.place(zone, key);
+      const { seat: to, isOwn, skipped } = servers.place(zone, key, false);
       if (zone.name === from.name) continue;
       for (const s of skipped) this.missedBy(s, [item], miss);
       if (to === null) continue;
@@ -1053,7 +1044,7 @@ export class ClusterTransport {
       const until = ttl > 0 ? now + ttl : Number.POSITIVE_INFINITY;
       this.missed.add(seat.name, key, miss, until);
     }
-    return seat.member.isUp ? this.replay(seat.name) : null;
+    return this.replay(seat.name);
   }
 
   /** The same for one that failed with `e`. If it was not sent, the server at the
@@ -1134,12 +1125,13 @@ export class ClusterTransport {
   }
 
   /**
-   * Tell the server called `name` what it has missed, if there is anything, until
-   * it is down again or has been told all. It has to answer a ping first: until it
-   * does, the other zones are to keep what they have. Resolves once that was tried,
-   * and what comes of it is done.
+   * Tell the server called `name` what it has missed, if there is anything and it
+   * is up, wherever that is by now, until it is down again or has been told all. It
+   * has to answer a ping first: until it does, the other zones are to keep what they
+   * have. Resolves once that was tried, and what comes of it is done.
    */
   private replay(name: string): Promise<void> | null {
+    if (!this.servers.named(name)?.member.isUp) return null;
     const of = this.missed.of(name);
     if (of === undefined || of.keys.size === 0) return null;
     const tried = new Promise<void>((resolve) => of.waiting.push(resolve));
@@ -1200,7 +1192,10 @@ export class ClusterTransport {
       if (telling === null) break;
       left -= telling.taken;
       // biome-ignore lint/performance/noAwaitInLoops: no more at once than the server takes
-      if (!(await telling.confirmed)) return false;
+      if (await telling.confirmed) continue;
+      // Used all the same, if it has answered something else meanwhile.
+      this.replay(seat.name);
+      return false;
     }
     return true;
   }
@@ -1209,7 +1204,7 @@ export class ClusterTransport {
    * by now, without waiting for it but ahead of what it is asked then. What it does
    * not confirm it is told again. */
   private tellAll(seat: Seat): void {
-    const { name, member } = seat;
+    const { name } = seat;
     const all: Promise<boolean>[] = [];
     let left = this.missed.of(name)?.keys.size ?? 0;
     while (left > 0) {
@@ -1222,7 +1217,7 @@ export class ClusterTransport {
       Promise.all(all).then((told) => {
         // Not before: until then it may have to be told again.
         this.missed.tidy(name);
-        return told.every(Boolean) || !member.isUp ? null : this.replay(name);
+        return told.every(Boolean) ? null : this.replay(name);
       }),
     );
   }
@@ -1284,7 +1279,7 @@ export class ClusterTransport {
     const putBack = () => {
       if (isTold) return;
       missed.putBack(name, replaced);
-      if (member.isUp) this.replay(name);
+      this.replay(name);
     };
     try {
       if (!member.ordered) await told;

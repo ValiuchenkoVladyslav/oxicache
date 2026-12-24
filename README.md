@@ -373,7 +373,8 @@ written while a server was down is read from the source once after it is back.
 - the network was cut and the client that made the change has ended, and its list with it;
 - the list was full;
 - another client reads from a server that was cut off, until the one that made the change has reached it;
-- a value was copied at the moment another client deleted it. That copy is gone within a minute.
+- a value was copied at the moment another client deleted it. That copy is gone within a minute;
+- a server was added and later taken away: the others still have what they held before it came.
 
 And some things are lost whatever clients do:
 

@@ -463,6 +463,8 @@ export class Servers {
   /** The servers called `names` are used, some of them perhaps at another
    * address. */
   onUse: ((names: readonly string[]) => void) | null = null;
+  /** Whether a server missed a change of a key. */
+  hasMissed: ((seat: Seat, key: Uint8Array) => boolean) | null = null;
 
   constructor(
     servers: readonly Server[],
@@ -571,16 +573,30 @@ export class Servers {
       : this.owner(zone, key);
   }
 
-  /** Where a change of `key` goes in `zone`: as {@link sendsTo}, unless that is
-   * down. */
-  place(zone: Zone, key: Uint8Array): Place {
+  /** Where a change of `key` goes in `zone`: as {@link sendsTo}, but if that is
+   * down only when it `must` go there. */
+  place(zone: Zone, key: Uint8Array, must: boolean): Place {
     const own = this.owner(zone, key);
     if (own === null || own.member.isUp)
       return { seat: own, isOwn: true, skipped: [] };
-    if (zone.name !== this.home?.name || !isZoneUp(zone))
-      return { seat: null, isOwn: false, skipped: [own] };
+    const isHome = zone.name === this.home?.name;
+    const isTakenOver = isHome && isZoneUp(zone);
+    if (must && !isTakenOver) return { seat: own, isOwn: true, skipped: [] };
+    const skipped = new Set([own]);
+    if (!isTakenOver) {
+      // If it missed the key before, another at home may have stood in for it
+      // before that went down too, and misses this as well.
+      let missed = isHome && this.hasMissed?.(own, key);
+      locate(zone, key, (s) => {
+        if (missed && !skipped.has(s)) {
+          skipped.add(s);
+          missed = this.hasMissed?.(s, key);
+        }
+        return !missed || skipped.size === zone.seats.length;
+      });
+      return { seat: null, isOwn: false, skipped: [...skipped] };
+    }
     // Every one on the ring before the one that is up misses it.
-    const skipped = new Set<Seat>();
     const seat = locate(zone, key, (s) => {
       if (!s.member.isUp) skipped.add(s);
       return s.member.isUp;
