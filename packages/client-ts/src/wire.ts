@@ -585,11 +585,8 @@ export function isLabel(s: string): boolean {
 
 /** Who a server says it is in its answer to AUTH: `u64 instance`, `u32`
  * length and name, `u32` length and zone, and its version. A `DecodeError` if
- * it does not say, as one from before servers had names. */
+ * it does not say. */
 export function decodeIdentity(body: Uint8Array): Identity {
-  if (body.length === 0) {
-    throw new DecodeError("the server does not say who it is");
-  }
   const r = new Reader(body);
   r.need(U64);
   const instance = new DataView(body.buffer, body.byteOffset, U64)

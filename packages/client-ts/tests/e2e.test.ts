@@ -741,7 +741,7 @@ describe("who the server is", () => {
     try {
       const err = await dial(fake).catch((e) => e);
       expect(err).toBeInstanceOf(IdentityError);
-      expect((err as Error).message).toContain("older than this client");
+      expect((err as Error).message).toContain("does not say who it is");
     } finally {
       fake.stop();
     }

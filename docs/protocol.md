@@ -354,8 +354,7 @@ identity := u64 instance, u32 nlen, name[nlen], u32 zlen, zone[zlen], version (t
   server reached at two addresses; with another instance it is another server, or one that restarted.
 - `version` is the server's, for people to read.
 
-A server from before names answers with an empty body. The shipped clients refuse such a server, since
-they could not tell which keys it has.
+The shipped clients refuse a server that does not say, since they could not tell which keys it has.
 
 Before `AUTH` succeeds, two limits apply that do not apply afterwards:
 

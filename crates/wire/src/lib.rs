@@ -275,13 +275,9 @@ impl Identity {
         out.freeze()
     }
 
-    /// Read what [`encode`](Self::encode) wrote. A server from before there
-    /// were names answers AUTH with an empty body, which is
-    /// [`DecodeError::Anonymous`], as is a name or zone that is not one.
+    /// Read what [`encode`](Self::encode) wrote; [`DecodeError::Anonymous`] if
+    /// the name or zone is not one.
     pub fn decode(body: &[u8]) -> Result<Self> {
-        if body.is_empty() {
-            return Err(DecodeError::Anonymous);
-        }
         let label = |b: &[u8]| match std::str::from_utf8(b) {
             Ok(s) if is_label(s) => Ok(Box::from(s)),
             _ => Err(DecodeError::Anonymous),
@@ -973,8 +969,7 @@ mod tests {
         };
         let body = id.encode();
         assert_eq!(Identity::decode(&body), Ok(id.clone()));
-        assert_eq!(Identity::decode(b""), Err(DecodeError::Anonymous));
-        for cut in 1..body.len() - id.version.len() {
+        for cut in 0..body.len() - id.version.len() {
             assert!(Identity::decode(&body[..cut]).is_err(), "{cut}");
         }
         for bad in ["", "a b", "a;b", "кеш", &"x".repeat(MAX_LABEL + 1)] {

@@ -151,9 +151,8 @@ pub enum Error {
     Count { expected: usize, got: usize },
     #[error("{0} items in one batch exceeds the limit of {limit}", limit = wire::MAX_ITEMS)]
     TooManyItems(usize),
-    /// A server was refused for who it says it is: it gives no name and zone
-    /// (its version is older than this client), or another one goes by the
-    /// same name.
+    /// A server was refused for who it says it is: it gives no name and zone,
+    /// or another one goes by the same name.
     #[error("{0}")]
     Identity(String),
     /// Refused before sending: a take is one step on one server, and only a
@@ -616,11 +615,8 @@ impl Conn {
     /// Authenticate, and learn who the server is.
     async fn auth(&self, addr: &Addr, token: &Token) -> std::result::Result<Identity, Failure> {
         match self.send(Op::Auth, token.0.clone().into()).await {
-            Ok((_, body)) => Identity::decode(&body).map_err(|e| {
-                Failure::Identity(format!(
-                    "the server at {addr} was refused: {e}; is it older than this client?"
-                ))
-            }),
+            Ok((_, body)) => Identity::decode(&body)
+                .map_err(|e| Failure::Identity(format!("the server at {addr} was refused: {e}"))),
             // Hung up during AUTH: the reader knows whether the server
             // was speaking another protocol, which is as final as a refused
             // token.

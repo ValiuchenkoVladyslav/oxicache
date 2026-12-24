@@ -247,7 +247,7 @@ class HttpTransport implements Transport {
     const who = identityOf(res);
     if (who === null) {
       throw new IdentityError(
-        `the server at ${this.base} was refused, as it does not say who it is: is it older than this client?`,
+        `the server at ${this.base} was refused, as it does not say who it is`,
       );
     }
     this.who = who;

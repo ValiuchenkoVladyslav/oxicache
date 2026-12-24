@@ -218,7 +218,7 @@ function known(body: Uint8Array, addr: string): Identity {
     return decodeIdentity(body);
   } catch (e) {
     throw new IdentityError(
-      `the server at ${addr} was refused, as it does not say who it is: is it older than this client?`,
+      `the server at ${addr} was refused, as it does not say who it is`,
       { cause: e },
     );
   }

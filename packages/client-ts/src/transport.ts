@@ -50,9 +50,8 @@ export class ClosedError extends Error {
 }
 
 /**
- * A server was refused for who it is: it does not say, being older than this
- * client; another one goes by the same name; or it is not the one it was
- * listed as.
+ * A server was refused for who it is: it does not say; another one goes by
+ * the same name; or it is not the one it was listed as.
  */
 export class IdentityError extends Error {
   override name = "IdentityError";

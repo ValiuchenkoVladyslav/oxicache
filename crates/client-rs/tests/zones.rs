@@ -831,19 +831,20 @@ async fn answers(auth: Vec<u8>) -> SocketAddr {
     addr
 }
 
-/// Servers from before they had names answer AUTH with nothing.
 #[tokio::test]
 async fn a_server_that_does_not_say_who_it_is_is_refused() {
-    let old = answers(wire::encode_header(0, 0).to_vec()).await;
-    let err = Cluster::connect([old], "t").await.unwrap_err();
+    let silent = answers(wire::encode_header(0, 0).to_vec()).await;
+    let err = Cluster::connect([silent], "t").await.unwrap_err();
     assert!(matches!(err, Error::Identity(_)), "{err:?}");
-    assert!(err.to_string().contains(&old.to_string()), "{err}");
+    assert!(err.to_string().contains(&silent.to_string()), "{err}");
     let bad = answers(who_is("no spaces", "a", 1)).await;
     let err = Cluster::connect([bad], "t").await.unwrap_err();
     assert!(matches!(err, Error::Identity(_)), "{err:?}");
 
     let new = serve("a");
-    let c = Cluster::connect([old, new.addr(), bad], "t").await.unwrap();
+    let c = Cluster::connect([silent, new.addr(), bad], "t")
+        .await
+        .unwrap();
     assert_eq!(c.live(), [&*new.name]);
 }
 
