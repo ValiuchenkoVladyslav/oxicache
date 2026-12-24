@@ -12,8 +12,9 @@
 //!
 //! The table lives in the shard's mutex, beside the queues, so a write
 //! back is checked and stored in one hold of it, and every write and
-//! delete of the shard cancels in the same hold: an empty table costs a
-//! write one length test. A lease is kept by the key's hash, with the key
+//! delete of the shard cancels in the same hold: a table no
+//! lease was ever asked of costs a write one test for null, an empty one a
+//! length test more. A lease is kept by the key's hash, with the key
 //! to tell the rare two keys that share one apart. What the table holds is
 //! bounded by a share of the shard's budget (see [`Leases::grant`]), past
 //! which a lease is not granted and the read is a plain miss.
@@ -80,7 +81,11 @@ pub enum Grant {
     None,
 }
 
-pub struct Leases {
+/// A shard's leases. In a box, made for the first: most caches grant none,
+/// and the shard's writes go by what lies around this in its mutex.
+pub struct Leases(Option<Box<Table>>);
+
+struct Table {
     map: HashMap<u64, Held, BuildHasherDefault<Id>>,
     /// What the leases held cost, by [`Held::cost`].
     bytes: usize,
@@ -91,41 +96,24 @@ pub struct Leases {
 }
 
 impl Leases {
-    pub fn new() -> Self {
-        // Each `RandomState` draws its own keys, so each shard starts its
-        // tokens somewhere else, and a token from before a restart does not
-        // name a lease of the new process.
-        let next = std::collections::hash_map::RandomState::new().hash_one(0u64);
-        Self {
-            map: HashMap::default(),
-            bytes: 0,
-            next,
-            sweep_at: MIN_SWEEP,
-        }
+    pub const fn new() -> Self {
+        Self(None)
     }
 
     /// Cancel the lease on `hash`, if any: the key was written or deleted,
     /// so a refill computed before that must not land.
     #[inline(always)]
     pub fn cancel(&mut self, hash: u64) {
-        if !self.map.is_empty() {
-            self.cancel_slow(hash);
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn cancel_slow(&mut self, hash: u64) {
-        if let Some(h) = self.map.remove(&hash) {
-            self.bytes -= h.cost();
+        if let Some(t) = &mut self.0
+            && !t.map.is_empty()
+        {
+            t.cancel(hash);
         }
     }
 
     /// Whether `key` has a lease out at `now`.
     pub fn held(&self, hash: u64, key: &[u8], now: u64) -> bool {
-        self.map
-            .get(&hash)
-            .is_some_and(|h| h.deadline > now && *h.key == *key)
+        self.0.as_ref().is_some_and(|t| t.held(hash, key, now))
     }
 
     /// A lease on `key` for `ms` (clamped to 1..=[`MAX_LEASE_MS`]), unless
@@ -138,6 +126,61 @@ impl Leases {
     /// leases, keys included; past that, after dropping the lapsed ones, no
     /// lease is granted.
     pub fn grant(&mut self, hash: u64, key: &[u8], now: u64, ms: u64, capacity: usize) -> Grant {
+        let table = self.0.get_or_insert_with(|| Box::new(Table::new()));
+        table.grant(hash, key, now, ms, capacity)
+    }
+
+    /// Take back the lease `token` names on `key`: whether it was still
+    /// out at `now`. A lease that was not is left alone: it is someone
+    /// else's, or lapsed, which the next grant or sweep sees to.
+    pub fn redeem(&mut self, hash: u64, key: &[u8], token: u64, now: u64) -> bool {
+        self.0
+            .as_mut()
+            .is_some_and(|t| t.redeem(hash, key, token, now))
+    }
+
+    /// Leases out, lapsed ones included until a sweep.
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.0.as_ref().map_or(0, |t| t.map.len())
+    }
+
+    /// What the leases held cost.
+    #[cfg(test)]
+    fn bytes(&self) -> usize {
+        self.0.as_ref().map_or(0, |t| t.bytes)
+    }
+}
+
+impl Table {
+    fn new() -> Self {
+        // Each `RandomState` draws its own keys, so each shard starts its
+        // tokens somewhere else, and a token from before a restart does not
+        // name a lease of the new process.
+        let next = std::collections::hash_map::RandomState::new().hash_one(0u64);
+        Self {
+            map: HashMap::default(),
+            bytes: 0,
+            next,
+            sweep_at: MIN_SWEEP,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn cancel(&mut self, hash: u64) {
+        if let Some(h) = self.map.remove(&hash) {
+            self.bytes -= h.cost();
+        }
+    }
+
+    fn held(&self, hash: u64, key: &[u8], now: u64) -> bool {
+        self.map
+            .get(&hash)
+            .is_some_and(|h| h.deadline > now && *h.key == *key)
+    }
+
+    fn grant(&mut self, hash: u64, key: &[u8], now: u64, ms: u64, capacity: usize) -> Grant {
         if let Some(h) = self.map.get(&hash)
             && h.deadline > now
         {
@@ -172,23 +215,14 @@ impl Leases {
         Grant::Won(token)
     }
 
-    /// Take back the lease `token` names on `key`: whether it was still
-    /// out at `now`. A lease that was not is left alone: it is someone
-    /// else's, or lapsed, which the next grant or sweep sees to.
-    pub fn redeem(&mut self, hash: u64, key: &[u8], token: u64, now: u64) -> bool {
+    fn redeem(&mut self, hash: u64, key: &[u8], token: u64, now: u64) -> bool {
         match self.map.get(&hash) {
             Some(h) if h.token == token && h.deadline > now && *h.key == *key => {
-                self.cancel_slow(hash);
+                self.cancel(hash);
                 true
             }
             _ => false,
         }
-    }
-
-    /// Leases out, lapsed ones included until a sweep.
-    #[cfg(test)]
-    pub fn len(&self) -> usize {
-        self.map.len()
     }
 
     fn token(&mut self) -> u64 {
@@ -266,7 +300,7 @@ mod tests {
         l.cancel(1);
         assert!(!l.redeem(1, b"a", t, 2));
         assert!(matches!(l.grant(1, b"a", 2, 1000, 1 << 20), Grant::Won(_)));
-        assert_eq!(l.bytes, 1 + OVERHEAD);
+        assert_eq!(l.bytes(), 1 + OVERHEAD);
     }
 
     #[test]
@@ -295,12 +329,12 @@ mod tests {
         }
         // 64 KiB of room at least, ~1 KiB each.
         assert_eq!(granted, MIN_ROOM / (key.len() + OVERHEAD));
-        assert!(l.bytes <= MIN_ROOM);
+        assert!(l.bytes() <= MIN_ROOM);
         assert_eq!(l.grant(5000, &key, 5, 10, 0), Grant::None);
         // Once they lapse, the room is there again.
         assert!(matches!(l.grant(5000, &key, 11, 10, 0), Grant::Won(_)));
         assert_eq!(l.len(), 1);
-        assert_eq!(l.bytes, key.len() + OVERHEAD);
+        assert_eq!(l.bytes(), key.len() + OVERHEAD);
     }
 
     #[test]

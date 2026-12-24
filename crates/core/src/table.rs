@@ -682,6 +682,10 @@ struct ReadHot {
     /// that misses re-checks it and retries, so an entry in flight is never
     /// reported absent.
     moving: AtomicU64,
+    /// Whether any entry written here ever had a deadline. Not the index's
+    /// to know, but every write asks before it takes the shard's mutex, and
+    /// the lines after that are other writers' by then.
+    has_ttl: AtomicBool,
 }
 
 /// A slot that held an entry with a key's tag when the entry was
@@ -787,6 +791,7 @@ impl Index {
                 table: AtomicPtr::new(Box::into_raw(Box::new(Table::new(buckets)))),
                 old: AtomicPtr::new(std::ptr::null_mut()),
                 moving: AtomicU64::new(0),
+                has_ttl: AtomicBool::new(false),
             },
             w: WriteHot {
                 len: AtomicUsize::new(0),
@@ -800,6 +805,21 @@ impl Index {
 
     pub fn len(&self) -> usize {
         self.w.len.load(Relaxed)
+    }
+
+    /// Whether any entry written here ever had a deadline.
+    #[inline]
+    pub fn has_ttl(&self) -> bool {
+        self.r.has_ttl.load(Relaxed)
+    }
+
+    /// Note that an entry with a deadline is written here. Stored only when
+    /// it was not: the line stays shared between the cores that read it.
+    #[inline]
+    pub fn mark_ttl(&self) {
+        if !self.has_ttl() {
+            self.r.has_ttl.store(true, Relaxed);
+        }
     }
 
     #[inline]

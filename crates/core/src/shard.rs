@@ -51,9 +51,10 @@ pub(super) mod snapshot;
 
 use std::collections::VecDeque;
 use std::mem::MaybeUninit;
+use std::num::NonZeroU64;
 use std::ptr::NonNull;
 use std::sync::atomic::{
-    AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64,
+    AtomicU8, AtomicU16, AtomicU32, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
 };
 
@@ -1283,7 +1284,16 @@ const _: () = assert!(std::mem::size_of::<Slot>() == 8);
 /// [`BLOCK`] slots of a [`Fifo`], uninitialised as they come. By raw pointer
 /// and not a `Box`, which would claim the slots for itself alone each time
 /// it is moved, while the queue goes to its two end blocks by pointer.
-struct Block(NonNull<Slot>);
+struct Block {
+    slots: NonNull<Slot>,
+    /// A bound on the deadlines of the entries put in the block: the least
+    /// `deadline - 1` (wrapping, so no deadline is `u64::MAX`) of any entry
+    /// ever pushed or filled into it since it joined its queue, or given a
+    /// deadline while there ([`Shard::expire`]). Never raised as entries
+    /// leave, so a block whose bound is not below a clock reading has
+    /// nothing expired at it, and the crawl skips it unread.
+    soonest: u64,
+}
 
 // SAFETY: the block owns its slots, and what they hold (`Entry`) is `Send`.
 unsafe impl Send for Block {}
@@ -1291,48 +1301,48 @@ unsafe impl Send for Block {}
 impl Block {
     fn new() -> Self {
         let slots = Box::into_raw(Box::<[Option<Entry>]>::new_uninit_slice(BLOCK));
-        // SAFETY: from a `Box`, so not null.
-        Self(unsafe { NonNull::new_unchecked(slots.cast()) })
+        Self {
+            // SAFETY: from a `Box`, so not null.
+            slots: unsafe { NonNull::new_unchecked(slots.cast()) },
+            soonest: u64::MAX,
+        }
     }
 }
 
 impl Drop for Block {
     fn drop(&mut self) {
-        let slots = std::ptr::slice_from_raw_parts_mut(self.0.as_ptr(), BLOCK);
+        let slots = std::ptr::slice_from_raw_parts_mut(self.slots.as_ptr(), BLOCK);
         // SAFETY: from the `Box` of `BLOCK` slots in `new`, freed once. What
         // the slots held was popped by the queue.
         drop(unsafe { Box::from_raw(slots) });
     }
 }
 
+/// A queue of [`Slot`]s. In C's order: an overwrite, which only names a slot,
+/// keeps to the first 64 bytes; pushing and popping take the rest.
+#[repr(C)]
 struct Fifo {
     blocks: VecDeque<Block>,
-    /// The slots of the front and the back block, dangling while there is
-    /// none: nearly all a queue does is at its two ends.
-    first: NonNull<Slot>,
-    last: NonNull<Slot>,
-    /// For each block, a bound on the deadlines of the entries put in it:
-    /// the least `deadline - 1` (wrapping, so no deadline is `u64::MAX`)
-    /// of any entry ever pushed or filled into it since it joined the
-    /// queue, or given a deadline while there ([`Shard::expire`]). Never raised as entries leave, so a block whose bound is not
-    /// below a clock reading has nothing expired at it, and the crawl
-    /// skips it unread.
-    soonest: VecDeque<u64>,
-    /// Next slot to pop in the front block.
-    front: usize,
-    /// Next slot to fill in the back block.
-    back: usize,
-    /// Slots, holes included.
-    len: usize,
-    holes: usize,
     /// Slots ever popped: the front's sequence number, so a position kept
     /// as `popped + i` survives pops (see [`Queues::crawl`] and
     /// [`Entry::slot`]).
     popped: u64,
+    /// Slots, holes included. The queue has a block for each, `front` slots
+    /// into the first.
+    len: usize,
+    /// Next slot to pop in the front block.
+    front: u32,
+    /// Next slot to fill in the back block.
+    back: u32,
+    holes: usize,
+    /// The slots of the front and the back block, dangling while there is
+    /// none: nearly all a queue does is at its two ends.
+    first: NonNull<Slot>,
+    last: NonNull<Slot>,
     /// While the queue is being compacted ([`close_holes`](Self::close_holes)):
     /// the holes gathered so far, one run of them, as the sequence numbers it
     /// begins at and ends before. The slots ahead of it are yet to be seen.
-    gap: Option<(u64, u64)>,
+    gap: Option<(u64, NonZeroU64)>,
 }
 
 // SAFETY: `first` and `last` point into blocks the queue owns.
@@ -1342,14 +1352,13 @@ impl Default for Fifo {
     fn default() -> Self {
         Self {
             blocks: VecDeque::new(),
-            first: NonNull::dangling(),
-            last: NonNull::dangling(),
-            soonest: VecDeque::new(),
+            popped: 0,
+            len: 0,
             front: 0,
             back: 0,
-            len: 0,
             holes: 0,
-            popped: 0,
+            first: NonNull::dangling(),
+            last: NonNull::dangling(),
             gap: None,
         }
     }
@@ -1361,18 +1370,30 @@ impl Fifo {
         self.len
     }
 
-    /// Where slot `i` is, which must be below `len`.
+    /// The number of the block slot `i` is in, and its place there.
     #[inline(always)]
-    fn at(&self, i: usize) -> NonNull<Slot> {
+    fn place(&self, i: usize) -> (usize, usize) {
+        let at = self.front as usize + i;
+        (at / BLOCK, at % BLOCK)
+    }
+
+    /// Where slot `i` is.
+    ///
+    /// # Safety
+    /// `i` must be below `len`.
+    #[inline(always)]
+    unsafe fn at(&self, i: usize) -> NonNull<Slot> {
         debug_assert!(i < self.len);
-        let at = self.front + i;
-        let block = if at < BLOCK {
+        let (n, at) = self.place(i);
+        let slots = if n == 0 {
             self.first
         } else {
-            self.blocks[at / BLOCK].0
+            debug_assert!(n < self.blocks.len());
+            // SAFETY: the queue has a block for each of its `len` slots.
+            unsafe { self.blocks.get(n).unwrap_unchecked() }.slots
         };
         // SAFETY: a block has `BLOCK` slots.
-        unsafe { block.add(at % BLOCK) }
+        unsafe { slots.add(at) }
     }
 
     #[inline]
@@ -1386,16 +1407,16 @@ impl Fifo {
         if i >= self.len {
             return None;
         }
-        // SAFETY: the `len` slots from `front` on are initialised, and only
-        // `&mut self` changes them.
+        // SAFETY: `i` is below `len`; the `len` slots from `front` on are
+        // initialised, and only `&mut self` changes them.
         unsafe { self.at(i).as_ref().assume_init_ref() }.as_ref()
     }
 
     #[inline]
     fn slot_mut(&mut self, i: usize) -> &mut Option<Entry> {
         assert!(i < self.len);
-        // SAFETY: the `len` slots from `front` on are initialised, and
-        // `&mut self` is the only way to them.
+        // SAFETY: `i` is below `len`; the `len` slots from `front` on are
+        // initialised, and `&mut self` is the only way to them.
         unsafe { self.at(i).as_mut().assume_init_mut() }
     }
 
@@ -1440,7 +1461,8 @@ impl Fifo {
     fn prefetch_slot(&self, e: &Entry) {
         let i = (e.slot().wrapping_sub(self.popped) & SLOT_MASK) as usize;
         if i < self.len {
-            prefetch_addr(self.at(i).as_ptr().cast());
+            // SAFETY: just compared.
+            prefetch_addr(unsafe { self.at(i) }.as_ptr().cast());
         }
     }
 
@@ -1456,18 +1478,18 @@ impl Fifo {
 
     #[inline]
     fn push_back(&mut self, e: Entry, spare: &mut Vec<Block>) {
-        if self.back == BLOCK || self.blocks.is_empty() {
+        if self.back as usize == BLOCK || self.blocks.is_empty() {
             self.add_block(spare);
         }
         let deadline = e.deadline();
         if deadline != 0 {
-            let b = self.soonest.back_mut().unwrap();
-            *b = (*b).min(deadline - 1);
+            let b = self.blocks.back_mut().expect("just seen to");
+            b.soonest = b.soonest.min(deadline - 1);
         }
         e.set_slot(self.popped + self.len as u64);
         // SAFETY: `back` is below `BLOCK`, so a slot of the back block, free
         // as the queue ends before it.
-        unsafe { self.last.add(self.back).as_mut() }.write(Some(e));
+        unsafe { self.last.add(self.back as usize).as_mut() }.write(Some(e));
         self.back += 1;
         self.len += 1;
     }
@@ -1475,9 +1497,9 @@ impl Fifo {
     /// Fetch the line of the slot that the next push fills.
     #[inline]
     fn warm_back(&self) {
-        if self.back < BLOCK && !self.blocks.is_empty() {
+        if (self.back as usize) < BLOCK && !self.blocks.is_empty() {
             // SAFETY: a slot of the back block, as in `push_back`.
-            mem::prefetch_write(unsafe { self.last.add(self.back) }.as_ptr().cast());
+            mem::prefetch_write(unsafe { self.last.add(self.back as usize) }.as_ptr().cast());
         }
     }
 
@@ -1485,13 +1507,13 @@ impl Fifo {
     #[cold]
     #[inline(never)]
     fn add_block(&mut self, spare: &mut Vec<Block>) {
-        let b = spare.pop().unwrap_or_else(Block::new);
-        self.last = b.0;
+        let mut b = spare.pop().unwrap_or_else(Block::new);
+        b.soonest = u64::MAX;
+        self.last = b.slots;
         if self.blocks.is_empty() {
-            self.first = b.0;
+            self.first = b.slots;
         }
         self.blocks.push_back(b);
-        self.soonest.push_back(u64::MAX);
         self.back = 0;
     }
 
@@ -1504,7 +1526,12 @@ impl Fifo {
         }
         // SAFETY: `len > 0`, so the front slot is initialised; advancing
         // `front` past it hands ownership to the caller.
-        let e = unsafe { self.first.add(self.front).as_ref().assume_init_read() };
+        let e = unsafe {
+            self.first
+                .add(self.front as usize)
+                .as_ref()
+                .assume_init_read()
+        };
         self.holes -= usize::from(e.is_none());
         self.front += 1;
         self.len -= 1;
@@ -1513,8 +1540,8 @@ impl Fifo {
             // Empty: rewind into the one remaining block.
             self.front = 0;
             self.back = 0;
-            self.soonest[0] = u64::MAX;
-        } else if self.front == BLOCK {
+            self.blocks[0].soonest = u64::MAX;
+        } else if self.front as usize == BLOCK {
             self.drop_block(spare);
         }
         e
@@ -1526,12 +1553,11 @@ impl Fifo {
     #[inline(never)]
     fn drop_block(&mut self, spare: &mut Vec<Block>) {
         let b = self.blocks.pop_front().unwrap();
-        self.soonest.pop_front();
         // Keep a few empty blocks for the next push; free the rest.
         if spare.len() < SPARE_BLOCKS {
             spare.push(b);
         }
-        self.first = self.blocks[0].0;
+        self.first = self.blocks[0].slots;
         self.front = 0;
     }
 
@@ -1542,7 +1568,8 @@ impl Fifo {
     #[cold]
     fn close_holes(&mut self, n: usize, spare: &mut Vec<Block>) -> bool {
         let end = self.popped + self.len as u64;
-        let (mut from, mut to) = self.gap.take().unwrap_or((end, end));
+        let gap = self.gap.take();
+        let (mut from, mut to) = gap.map_or((end, end), |(from, to)| (from, to.get()));
         for _ in 0..n {
             if from <= self.popped {
                 break;
@@ -1575,7 +1602,8 @@ impl Fifo {
                 debug_assert!(hole.is_none());
             }
         }
-        self.gap = Some((from, to));
+        // Never 0: there are slots ahead of it that were not popped.
+        self.gap = NonZeroU64::new(to).map(|to| (from, to));
         true
     }
 
@@ -1583,9 +1611,9 @@ impl Fifo {
     /// reading `ms`, and the slot that block ends before (at most `len`).
     #[inline]
     fn due(&self, i: usize, ms: u64) -> (bool, usize) {
-        let at = self.front + i;
-        let end = (at / BLOCK + 1) * BLOCK - self.front;
-        (self.soonest[at / BLOCK] < ms, end.min(self.len))
+        let (n, _) = self.place(i);
+        let end = (n + 1) * BLOCK - self.front as usize;
+        (self.blocks[n].soonest < ms, end.min(self.len))
     }
 
     /// Set the bound of the block of slot `i` to `bound`, the least
@@ -1594,21 +1622,32 @@ impl Fifo {
     /// whose bound stays low is read again by every walk.
     #[inline]
     fn set_due(&mut self, i: usize, bound: u64) {
-        self.soonest[(self.front + i) / BLOCK] = bound;
+        let (n, _) = self.place(i);
+        self.blocks[n].soonest = bound;
+    }
+
+    /// The bound of the block of slot `i`: no entry in it has a deadline
+    /// of this or less.
+    #[inline]
+    fn bound(&self, i: usize) -> u64 {
+        self.blocks[self.place(i).0].soonest
     }
 
     /// Lower the bound of the block of slot `i` for an entry there with
-    /// `deadline`; none (0) wraps to the largest bound and lowers nothing.
+    /// `deadline`, if it has one (not 0).
     #[inline]
     fn lower(&mut self, i: usize, deadline: u64) {
-        let b = &mut self.soonest[(self.front + i) / BLOCK];
-        *b = (*b).min(deadline.wrapping_sub(1));
+        if deadline != 0 {
+            let (n, _) = self.place(i);
+            let b = &mut self.blocks[n];
+            b.soonest = b.soonest.min(deadline - 1);
+        }
     }
 
     /// Whether slot `i` is the first this queue has left of its block.
     #[inline]
     fn block_start(&self, i: usize) -> bool {
-        i == 0 || (self.front + i).is_multiple_of(BLOCK)
+        i == 0 || self.place(i).1 == 0
     }
 
     #[cfg(test)]
@@ -1648,7 +1687,14 @@ const SPARE_BLOCKS: usize = 4;
 /// prefetches, so the misses of consecutive entries overlap.
 const AHEAD: usize = 8;
 
+/// What a shard's writes change, in C's order and by how they change it: the
+/// writer has every one of these lines to fetch from the CPU that wrote here
+/// before it, with the mutex held. An overwrite takes the first two and
+/// one of its queue's; a write that evicts, the queues' other lines and the
+/// last two; the lines between are for what is rare.
+#[repr(C)]
 struct Queues {
+    // The mutex itself comes before this, in the first 8 bytes of its line.
     /// The entry the last write put in the place of another, whose queue
     /// slot is not written yet. The slot is a miss, anywhere in the queue,
     /// and a store to it would have the mutex's release, a locked
@@ -1659,63 +1705,68 @@ struct Queues {
     /// that leaves one evicted nothing, and the rest of its hold stays off
     /// the queues.
     pending: Option<Entry>,
-    /// Proof of exclusive index write access; lives inside the mutex.
-    w: Writer,
-    /// RECENT and FREQUENT, indexed by [`RECENT`]/[`FREQUENT`]. The front
-    /// of each is what the policy calls its tail: the next entry to leave.
-    fifo: [Fifo; 2],
-    /// Empty [`Fifo`] blocks, shared by the queues.
-    spare: Vec<Block>,
+    /// Leases out on this shard's keys; every write and delete here
+    /// cancels its key's.
+    leases: Leases,
+    /// Writes since the last purge, which pay for the next one's walk.
+    since_purge: usize,
+    /// Writes since something last left a queue at its front.
+    quiet: u32,
+    /// Whether an entry with one hit moves to FREQUENT, as two always do.
+    /// Decided by [`judge`](Self::judge) from the tallies below.
+    admit_once: bool,
     /// Bytes of live entries in each queue, and the budget for both.
     bytes: [usize; 2],
     capacity: usize,
+
+    /// What leaving the queues released since the caller last took it.
+    released: Retired,
+    /// Proof of exclusive index write access; lives inside the mutex.
+    w: Writer,
+    /// No entry in the queues has a deadline before this (`u64::MAX` for
+    /// none known): the earliest the last [purge](Self::purge) left, lowered
+    /// by each write since. A lower bound only, as entries that leave by
+    /// other ways do not raise it, so a purge it sets off may find nothing.
+    soonest: u64,
     /// The bytes RECENT is meant to hold: it gives up its tail while it has
     /// this many or more, FREQUENT gives up its own otherwise. Moved by
     /// ghost hits ([`Queues::adapt`]).
     target: usize,
-    /// Whether an entry with one hit moves to FREQUENT, as two always do.
-    /// Decided by [`judge`](Self::judge) from the tallies below.
-    admit_once: bool,
+
+    /// RECENT and FREQUENT, indexed by [`RECENT`]/[`FREQUENT`]. The front
+    /// of each is what the policy calls its tail: the next entry to leave.
+    fifo: [Fifo; 2],
+
+    /// Empty [`Fifo`] blocks, shared by the queues.
+    spare: Vec<Block>,
+    /// Where the crawler resumes: a queue and a sequence number in it
+    /// (`popped` plus the position), so slots leaving the front do not move
+    /// it past ones it has not seen.
+    crawl: (u8, u64),
+    /// How many evictions the last witness to come back had been gone
+    /// for, and how many in a row have come back from that distance.
+    cycle_age: u64,
+    cycle_returns: u32,
     /// One-hit entries whose outcome is known: evicted from RECENT, or
     /// seen at FREQUENT's tail after moving there.
     once_seen: u32,
     /// Those that were wanted again: written again while their ghost
     /// lasted, or hit again in FREQUENT.
     once_wanted: u32,
-    recent_evictions: u64,
+
     /// Keys RECENT evicted that are remembered, by hash, each with
     /// `recent_evictions` at its eviction (0 for none); and the count at
     /// which the next is taken.
     witness: [(u64, u64); WITNESSES],
+
     witness_at: u64,
-    /// How many evictions the last witness to come back had been gone
-    /// for, and how many in a row have come back from that distance.
-    cycle_age: u64,
-    cycle_returns: u32,
+    recent_evictions: u64,
     /// Entries at the back of RECENT that may still be young.
     young: usize,
-    /// What leaving the queues released since the caller last took it.
-    released: Retired,
     /// Entries evicted, and expired entries reclaimed, since the shard last
-    /// added them to its stats.
+    /// added them to its stats, which come next.
     evicted: u64,
     expired: u64,
-    /// Where the crawler resumes: a queue and a sequence number in it
-    /// (`popped` plus the position), so slots leaving the front do not move
-    /// it past ones it has not seen.
-    crawl: (u8, u64),
-    /// Leases out on this shard's keys; every write and delete here
-    /// cancels its key's.
-    leases: Leases,
-    /// No entry in the queues has a deadline before this (`u64::MAX` for
-    /// none known): the earliest the last [purge](Self::purge) left, lowered
-    /// by each write since. A lower bound only, as entries that leave by
-    /// other ways do not raise it, so a purge it sets off may find nothing.
-    soonest: u64,
-    /// Writes since something last left a queue at its front.
-    quiet: u32,
-    /// Writes since the last purge, which pay for the next one's walk.
-    since_purge: usize,
 }
 
 /// What reclaiming an expired entry at a queue tail needs besides the
@@ -2064,7 +2115,7 @@ impl Queues {
                     self.fifo[queue as usize].set_due(pos, bound);
                     bound
                 } else {
-                    fifo.soonest[(fifo.front + pos) / BLOCK]
+                    fifo.bound(pos)
                 };
                 // Back from `deadline - 1` to a deadline (none stays none).
                 soonest = soonest.min(bound.saturating_add(1));
@@ -2077,7 +2128,7 @@ impl Queues {
 
     /// Reclaim the entries in slots `range` of `queue` expired at clock
     /// reading `ms`, leaving holes as deletes do. Returns how many, and
-    /// the least `deadline - 1` (wrapping, as [`Fifo::soonest`] keeps it)
+    /// the least `deadline - 1` (wrapping, as [`Block::soonest`] keeps it)
     /// of the entries left in the range.
     fn reclaim_expired(
         &mut self,
@@ -2261,11 +2312,10 @@ impl Locked {
 }
 
 /// Per-shard writer counters, summed by [`Cache::stats`](super::Cache::stats).
-/// On a line pair of their own (the alignment, inside the 128-aligned
-/// [`Shard`]). Readers count GETs and DELs on per-thread lines instead
-/// (`counters.rs`): a hot key's readers would all write this one.
+/// Beside what else a write that evicts changes. Readers count GETs and DELs
+/// on per-thread lines instead (`counters.rs`): a hot key's readers would
+/// all write this one.
 #[derive(Default)]
-#[repr(align(128))]
 pub(super) struct ShardStats {
     pub(super) evictions: AtomicU64,
     /// Entries reclaimed because their deadline passed.
@@ -2275,17 +2325,34 @@ pub(super) struct ShardStats {
 /// Aligned so consecutive shards in the cache's slice never share a cache
 /// line (at 128 bytes, also not an adjacent-line prefetch pair): one shard's
 /// writer counters must not evict the line another shard's readers need.
-/// Field order keeps the index's reader-hot line first and the mutex, queues
-/// and budgets (writer-only) after it, with the stats line last.
+/// Field order keeps the index's reader-hot line first and the mutex, queues,
+/// budgets and stats (writer-only) after it.
 #[repr(C, align(128))]
 pub struct Shard {
     index: Index,
     q: Locked,
-    /// Set by the first write with a deadline and never cleared: shards
-    /// that never held one are not crawled.
-    has_ttl: AtomicBool,
     pub(super) stats: ShardStats,
+    /// Up to a power of two, or finding a key's shard takes more than a
+    /// shift: two instructions of every lookup.
+    _rest: [u64; 32],
 }
+
+/// The lines that [`Queues`] is laid out by, on the targets it was measured
+/// on: a field added in the wrong place moves the rest.
+#[cfg(all(target_pointer_width = "64", not(miri)))]
+const _: () = {
+    const fn line(field: usize) -> usize {
+        (std::mem::offset_of!(Shard, q) + 8 + field) / 64
+    }
+    use std::mem::{offset_of, size_of};
+    assert!(size_of::<Fifo>() == 96 && offset_of!(Fifo, first) == 64);
+    assert!(size_of::<Locked>() == 8 + size_of::<Queues>());
+    assert!(line(offset_of!(Queues, pending)) == 4 && line(offset_of!(Queues, capacity)) == 4);
+    assert!(line(offset_of!(Queues, released)) == 5 && line(offset_of!(Queues, target)) == 5);
+    assert!(line(offset_of!(Queues, fifo)) == 6 && line(offset_of!(Queues, spare)) == 9);
+    assert!(line(offset_of!(Queues, witness)) == 10 && line(offset_of!(Queues, witness_at)) == 11);
+    assert!(offset_of!(Shard, stats) / 64 == 11 && size_of::<Shard>() == 1024);
+};
 
 /// What one [`Shard::crawl`] call did.
 #[derive(Clone, Copy, Debug, Default)]
@@ -2307,32 +2374,32 @@ impl Shard {
             index: Index::new(),
             q: Locked(Mutex::new(Queues {
                 pending: None,
-                w: Writer::new(),
-                fifo: Default::default(),
-                spare: Vec::new(),
-                bytes: [0; 2],
-                capacity,
-                target: capacity * START_PCT / 100,
-                admit_once: false,
-                once_seen: 0,
-                once_wanted: 0,
-                recent_evictions: 0,
-                witness: [(0, 0); WITNESSES],
-                witness_at: WITNESS_GAP,
-                cycle_age: 0,
-                cycle_returns: 0,
-                young: 0,
-                released: Retired::default(),
-                evicted: 0,
-                expired: 0,
-                crawl: (RECENT, 0),
                 leases: Leases::new(),
-                soonest: u64::MAX,
                 since_purge: 0,
                 quiet: 0,
+                admit_once: false,
+                bytes: [0; 2],
+                capacity,
+                released: Retired::default(),
+                w: Writer::new(),
+                soonest: u64::MAX,
+                target: capacity * START_PCT / 100,
+                fifo: Default::default(),
+                spare: Vec::new(),
+                crawl: (RECENT, 0),
+                cycle_age: 0,
+                cycle_returns: 0,
+                once_seen: 0,
+                once_wanted: 0,
+                witness: [(0, 0); WITNESSES],
+                witness_at: WITNESS_GAP,
+                recent_evictions: 0,
+                young: 0,
+                evicted: 0,
+                expired: 0,
             })),
-            has_ttl: AtomicBool::new(false),
             stats: ShardStats::default(),
+            _rest: [0; 32],
         }
     }
 
@@ -2370,10 +2437,11 @@ impl Shard {
         self.index.len()
     }
 
-    /// Whether any entry written here ever had a deadline.
+    /// Whether any entry written here ever had a deadline: shards that
+    /// never held one are not crawled.
     #[inline]
     pub fn has_ttl(&self) -> bool {
-        self.has_ttl.load(Relaxed)
+        self.index.has_ttl()
     }
 
     /// [`store`](Self::store) of a new entry for `key` and `value`.
@@ -2424,23 +2492,13 @@ impl Shard {
         self.take(&mut q)
     }
 
-    /// Note that the shard holds an entry with a deadline, so it is crawled.
-    /// Stored only when it was not set: the flag's cache line stays shared
-    /// between the cores that read it on every write.
-    #[inline]
-    fn mark_ttl(&self) {
-        if !self.has_ttl.load(Relaxed) {
-            self.has_ttl.store(true, Relaxed);
-        }
-    }
-
     /// The context of a write; `ttl` if it stores an entry with a deadline.
     /// The clock is read only if the write or the shard has a deadline.
     #[inline(always)]
     fn cx<'a>(&'a self, ttl: bool, now: impl FnOnce() -> u64, guard: &'a Guard) -> Cx<'a> {
-        let had_ttl = self.has_ttl.load(Relaxed);
+        let had_ttl = self.has_ttl();
         if ttl && !had_ttl {
-            self.mark_ttl();
+            self.index.mark_ttl();
         }
         Cx {
             index: &self.index,
@@ -2778,7 +2836,7 @@ impl Shard {
         let deadline = deadline(ttl_ms, || now);
         if deadline != 0 {
             // Before the deadline is visible: a shard with one is crawled.
-            self.mark_ttl();
+            self.index.mark_ttl();
             // The bounds the purge and the crawler skip by may only be too
             // low: lower them for a deadline sooner than they allow for. A
             // later deadline, or none, leaves them as safe as they were.
@@ -2968,6 +3026,7 @@ impl Shard {
 mod tests {
     use super::*;
     use crate::epoch;
+    use std::sync::atomic::AtomicBool;
 
     fn h(k: &[u8]) -> u64 {
         use std::hash::{BuildHasher, Hasher};
@@ -4178,7 +4237,7 @@ mod tests {
                 assert_eq!(fifo.entries(), want.len());
                 for (i, e) in (0..fifo.len()).filter_map(|i| Some((i, fifo.get(i)?))) {
                     assert_eq!(fifo.slot_of(e), Some(i));
-                    let bound = fifo.soonest[(fifo.front + i) / BLOCK];
+                    let bound = fifo.bound(i);
                     assert!(bound <= e.deadline().wrapping_sub(1));
                 }
             }

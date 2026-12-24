@@ -1107,7 +1107,7 @@ impl Shard {
                 continue;
             }
             if e.deadline() != 0 {
-                self.mark_ttl();
+                self.index.mark_ttl();
                 q.soonest = q.soonest.min(e.deadline());
             }
             let rank = e.slot();

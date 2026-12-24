@@ -8,6 +8,22 @@
 //! loads that overlap in the middle do, whatever the length in the class:
 //! the way ARM's optimized routines and wyhash read their short inputs.
 
+/// A global on cache lines of its own: what one thread writes to a line
+/// takes all of it out of the other CPUs' caches, whatever else is there.
+/// 128 bytes, since Intel's prefetcher fetches lines in pairs. For the few
+/// globals there are, not for what a cache has many of.
+#[repr(align(128))]
+pub(super) struct Apart<T>(pub T);
+
+impl<T> std::ops::Deref for Apart<T> {
+    type Target = T;
+
+    #[inline(always)]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
 /// Hint the CPU to fetch the line at `p` and to own it, as for a store.
 #[inline(always)]
 pub(super) fn prefetch_write(p: *const u8) {
