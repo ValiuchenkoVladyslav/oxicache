@@ -330,8 +330,8 @@ same GETs pipelined as individual frames.
 
 ## Authentication and the connection lifecycle
 
-The server requires a non-empty token. `AUTH` must be the **first** frame on every connection;
-anything else — `PING` included — is answered `Unauthorized` and the connection is closed
+The server requires a token of 1 to 4096 bytes (`MAX_AUTH_FRAME`). `AUTH` must be the **first**
+frame on every connection; anything else — `PING` included — is answered `Unauthorized` and the connection is closed
 immediately after that reply is flushed. A wrong token is answered the same way: one attempt per
 connection. The token is compared in constant time (the length check does short-circuit; a
 token's length is not secret).

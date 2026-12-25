@@ -43,7 +43,7 @@ Each setting is a flag or an environment variable; the flag wins.
 
 | flag | variable | default | meaning |
 |---|---|---|---|
-| `--token` | `OXICACHE_TOKEN` | required | the shared secret clients present |
+| `--token` | `OXICACHE_TOKEN` | required | the shared secret clients present, 1 to 4096 bytes |
 | `--zone` | `OXICACHE_ZONE` | required | the zone it is in, any label: [each zone holds a full copy](#clusters-and-zones) |
 | `--name` | `OXICACHE_NAME` | the hostname | what it is called; must be unique in the cluster |
 | `--capacity` | `OXICACHE_CAPACITY` | `1G` | memory budget; `K`/`M`/`G` suffixes |
