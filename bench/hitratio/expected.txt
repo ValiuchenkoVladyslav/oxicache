@@ -8,6 +8,12 @@
 # maintenance that many requests apart: what memory the slab holds idle is
 # then taken from the entries, as in a server.
 #
+# A size without shards is the --capacity of an `oxicache-server`, which also
+# keeps its whole process under a ceiling. What the kernel counts as resident
+# differs from run to run, so its hit ratio must only not be below the floor
+# after the >=. A floor lies between what the server gets and what it got when
+# making room under the ceiling evicted entries still in use; `update` leaves it.
+#
 # bytes/shards  workload  hit ratio
 28000000/1  zipf        80.450
 28000000/1  onehit      40.541
@@ -65,3 +71,4 @@
 134217728/4  thrice@50000  62.863
 134217728/4  turn@50000  86.318
 134217728/4  busy@50000  82.510
+32M  shift  >=75.3
