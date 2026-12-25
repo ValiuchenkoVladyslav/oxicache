@@ -2961,6 +2961,45 @@ mod tests {
         }
     }
 
+    /// A client on a Unix socket that sends requests and shuts its write side
+    /// while its worker is busy is answered and then disconnected at once, not
+    /// at the idle timeout. The first receive finds all of it, and waits for a
+    /// wakeup after the most buffers it fills in one go (33): it gets one, for
+    /// the rest of the data and the FIN together (see `Worker::on_watch`).
+    #[test]
+    fn a_half_close_behind_queued_data_is_noticed() {
+        let path = socket_path("half");
+        let mut o = opts();
+        o.workers = Workers::with(1, 512);
+        let workers = o.workers.clone();
+        let cache = Arc::new(Cache::for_tests(128 << 20, 1));
+        let _s = Server::bind_unix(&path, cache, o)
+            .map(Server::start)
+            .unwrap();
+        // Enough clients at once that the worker queues more than 33 buffers,
+        // then one that fills 45.
+        for (clients, len) in [(100, 1), (100, 1), (100, 1), (1, 45 * 512)] {
+            let mut bytes = Vec::new();
+            frame(&mut bytes, Op::Auth as u8, b"t");
+            while bytes.len() < len {
+                frame(&mut bytes, Op::Get as u8, &[b'k'; 100]);
+            }
+            workers.pause(Duration::from_millis(100));
+            let clients: Vec<_> = (0..clients)
+                .map(|_| {
+                    let mut c = UnixStream::connect(&path).unwrap();
+                    std::io::Write::write_all(&mut c, &bytes).unwrap();
+                    c.shutdown(std::net::Shutdown::Write).unwrap();
+                    c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                    c
+                })
+                .collect();
+            for mut c in clients {
+                std::io::Read::read_to_end(&mut c, &mut Vec::new()).expect("closed");
+            }
+        }
+    }
+
     /// Dropping the handle closes the listener and every connection before
     /// it returns: the address can be bound again at once.
     #[tokio::test]
@@ -3349,9 +3388,9 @@ mod tests {
         const IDLE: Duration = Duration::from_millis(500);
         let cache = Arc::new(Cache::for_tests(128 << 20, 1));
         let s = serve(&cache, opts().idle_timeout(Some(IDLE)));
-        let mut c = connect(&s).await;
         let big = vec![7u8; 40 << 20];
         cache.set(b"k", &big).unwrap();
+        let mut c = connect(&s).await;
         send(&mut c, Op::Get, b"k").await;
         let start = Instant::now();
         let mut hdr = [0u8; wire::HEADER_LEN];

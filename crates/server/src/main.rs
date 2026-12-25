@@ -5,7 +5,7 @@
 //! does: the message on stderr and a non-zero exit.
 
 use std::ffi::CStr;
-use std::io::{IsTerminal, Write};
+use std::io::{ErrorKind, IsTerminal, Write};
 use std::net::SocketAddr;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
@@ -243,6 +243,26 @@ fn raise_file_limit(max_conns: NonZeroUsize, workers: NonZeroUsize) {
     }
 }
 
+/// How long an address that is in use is tried again.
+const BIND_PATIENCE: Duration = Duration::from_secs(1);
+
+/// `bind`, and again for a while if the address is in use: the kernel closes the
+/// sockets of a server that was killed only some 10 ms after that is gone, and who
+/// restarts it at once may wait long before doing so again (Kubernetes: 10 s).
+fn bind(bind: impl Fn() -> oxicache_server::Result<Server>) -> oxicache_server::Result<Server> {
+    let end = Instant::now() + BIND_PATIENCE;
+    loop {
+        match bind() {
+            Err(Error::Bind { source, .. } | Error::BindUnix { source, .. })
+                if source.kind() == ErrorKind::AddrInUse && Instant::now() < end =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            bound => return bound,
+        }
+    }
+}
+
 /// Serve `cache` until a signal arrives and the connections have drained.
 fn serve(
     args: &Config,
@@ -253,15 +273,15 @@ fn serve(
     signals: &libc::sigset_t,
 ) -> Result<()> {
     let identity = opts.identity.clone();
-    let server = Server::bind(args.tcp_addr, cache.clone(), opts.clone())?;
+    let server = bind(|| Server::bind(args.tcp_addr, cache.clone(), opts.clone()))?;
     let http = args
         .http_addr
-        .map(|a| Server::bind_http(a, cache.clone(), opts.clone()))
+        .map(|a| bind(|| Server::bind_http(a, cache.clone(), opts.clone())))
         .transpose()?;
     let unix = args
         .unix_socket
         .as_deref()
-        .map(|p| Server::bind_unix(p, cache.clone(), opts))
+        .map(|p| bind(|| Server::bind_unix(p, cache.clone(), opts.clone())))
         .transpose()?;
 
     info!(

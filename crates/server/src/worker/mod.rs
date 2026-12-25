@@ -590,12 +590,12 @@ struct Conn {
     /// Receives left to make straight into `io.acc` before going back to
     /// the ring (see [`DIRECT_STICKY`]).
     sticky: u8,
-    /// The poll for the peer's reset (see [`Worker::on_watch`]) is in
+    /// The poll for the peer's hanging up (see [`Worker::on_watch`]) is in
     /// flight.
     watch: bool,
-    /// That poll saw the peer reset: a receive must not be left waiting
-    /// on an empty socket.
-    reset: bool,
+    /// That poll saw it, a reset or a FIN: a multishot receive must not be left
+    /// waiting.
+    hup: bool,
     /// Requests in flight whose last completion has not been reaped; the
     /// connection is freed only when this is zero.
     ops: u32,
@@ -1057,7 +1057,7 @@ impl Worker {
             recv: Recv::Off,
             sticky: 0,
             watch: false,
-            reset: false,
+            hup: false,
             ops: 0,
             state: State::Open,
             eof: false,
@@ -1124,11 +1124,6 @@ impl Worker {
             // The cancel came while the receive was between two waits, when
             // the kernel does not find it.
             self.cancel(c, RECV);
-        }
-        // The socket is empty, so the receive waits for a wakeup; after a
-        // reset none comes (see `on_watch`): start it over.
-        if c.reset && cqueue::more(cqe.flags()) && !cqueue::sock_nonempty(cqe.flags()) {
-            self.cancel_recv(c);
         }
         self.mark_dirty(c);
     }
@@ -1204,21 +1199,20 @@ impl Worker {
         self.mark_dirty(c);
     }
 
-    /// The poll for the peer's reset completed. A multishot receive misses
-    /// a reset that arrives while data is still queued (Linux 6.18): the
-    /// receive that empties the socket goes back to waiting for a wakeup,
-    /// since only a FIN, not a reset, makes the kernel try once more, and
-    /// the reset's wakeup has already been spent on that data. Its error
-    /// is never posted, and the connection would hold its slot until a
-    /// deadline. So a reset restarts the receive (cancel, and `drive` arms
-    /// it again), and a new one reads what is left and then the error.
+    /// The poll for the peer's hanging up completed. A multishot receive can
+    /// miss that (Linux 6.18): the receive that empties the socket goes back to
+    /// waiting for a wakeup, though the one of a reset, or on a Unix socket of a
+    /// FIN, has already been spent on that data. Its error or end is never
+    /// posted, and the connection would hold its slot until a deadline. So
+    /// unless the end has come by when `c` is driven, its receive is started
+    /// over (see [`arm_recv`](Self::arm_recv)): a new one reads what is left and
+    /// then that.
     fn on_watch(&mut self, c: &mut Conn, res: i32) {
         c.watch = false;
         self.done(c);
-        // A FIN (`POLLRDHUP` alone) is reported by the receive itself.
-        if res > 0 && res & i32::from(libc::POLLERR | libc::POLLHUP) != 0 {
-            c.reset = true;
-            self.cancel_recv(c);
+        if res > 0 {
+            c.hup = true;
+            self.mark_dirty(c);
         }
     }
 
@@ -1510,7 +1504,7 @@ impl Worker {
                     self.recv_direct(c, room);
                 }
             }
-            (true, Recv::On) if direct.is_some() => self.cancel_recv(c),
+            (true, Recv::On) if direct.is_some() || c.hup => self.cancel_recv(c),
             (true, Recv::Off) => {
                 let fd = types::Fd(c.fd.as_raw_fd());
                 let sqe = if self.now < self.share_until {
