@@ -14,8 +14,9 @@ use oxicache_server::Metrics;
 use oxicache_server::tcp::dispatch;
 use oxicache_wire::io::{FrameWriter, split_frame};
 use oxicache_wire::{
-    HEADER_LEN, Op, Status, any_set_body, frames, lease_get_body, lease_set_body, lease_token,
-    expire_body, incr_body, incr_value, retry_ms, set_xf_body, take_body, take_reply, ttl_ms,
+    HEADER_LEN, Op, Status, any_set_body, expire_body, frames, incr_body, incr_value,
+    lease_get_body, lease_set_body, lease_token, retry_ms, set_xf_body, take_body, take_reply,
+    ttl_ms,
 };
 
 /// What a key may read as: a known value, known absent, or either of

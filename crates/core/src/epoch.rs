@@ -34,7 +34,7 @@
 
 use std::cell::{Cell, UnsafeCell};
 use std::collections::VecDeque;
-use std::mem::{self, MaybeUninit};
+use std::mem::{self, DropGuard, MaybeUninit};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering::*, fence};
 
@@ -594,16 +594,10 @@ impl Guard {
     /// borrowed under the pin, which `&mut self` says nothing is, may be freed
     /// meanwhile.
     pub fn unpinned<R>(&mut self, f: impl FnOnce() -> R) -> R {
-        /// Pins again even if `f` panics: the guard's drop unpins.
-        struct Repin<'a>(&'a Local);
-        impl Drop for Repin<'_> {
-            fn drop(&mut self) {
-                self.0.pin();
-            }
-        }
         let local = self.local();
         local.unpin();
-        let _repin = Repin(local);
+        // Pins again even if `f` panics: the guard's drop unpins.
+        let _repin = DropGuard::new(local, Local::pin);
         f()
     }
 
