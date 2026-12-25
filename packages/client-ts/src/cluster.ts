@@ -25,8 +25,10 @@ export type ClusterServers =
   | {
       /**
        * Every server, of every zone, as `host:port`, with an IPv6 address in
-       * brackets; anything else throws a `RangeError`. What each is called and
-       * which zone it is in, it says itself when connected to.
+       * brackets, or for one on this machine the absolute path of its Unix
+       * socket (`--unix-socket`), for less CPU per request; anything else throws
+       * a `RangeError`. What each is called and which zone it is in, it says
+       * itself when connected to.
        *
        * Over `http` they are given with the address, as `{ name, zone, addr }`:
        * a client that lives for one request cannot ask them all first, and does
@@ -60,7 +62,8 @@ export type ClusterServers =
 export type ClusterOptions = ClusterServers & {
   /**
    * Open the connection to a server, given its host (IPv6 without brackets)
-   * and port: `(host, port) => tcp({ host, port, token })`, or `http`
+   * and port, or the path of its Unix socket and 0, which `tcp` takes and
+   * `http` does not: `(host, port) => tcp({ host, port, token })`, or `http`
    * for a server's HTTP listener. What is one server's own goes here, such as
    * its token and `tls`, and may differ between them; what is the cluster's
    * is an option beside this one.

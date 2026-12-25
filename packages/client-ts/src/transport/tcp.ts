@@ -1,6 +1,7 @@
 /**
  * TCP transport on `node:net` (`node:tls` with `tls`), for Node and Bun: one
- * socket, requests pipelined onto it. Calls issued in the same tick, or in the
+ * socket, or a Unix socket to a server on the same machine, requests pipelined
+ * onto it. Calls issued in the same tick, or in the
  * microtasks after it, go out in one write; responses are matched to callers
  * in order. After `keepaliveMs` without a write the transport pings, so the
  * server's idle timeout never closes it. A connection that calls wait on and that brings
@@ -22,7 +23,7 @@
  */
 import { isIP, connect as netConnect, type Socket } from "node:net";
 import { checkServerIdentity, connect as tlsConnect } from "node:tls";
-import { joinAddr } from "../addr.js";
+import { isPath, pathOrAddr } from "../addr.js";
 import { lz4 } from "../lz4.js";
 import {
   ClosedError,
@@ -59,10 +60,12 @@ import {
 export interface TcpOptions {
   /**
    * The server's host: a name, an IPv4 address, or an IPv6 address without
-   * brackets. A `RangeError` for what cannot be one.
+   * brackets. Or the absolute path of the server's Unix socket
+   * (`--unix-socket`), which is served without TLS. A `RangeError` for what
+   * cannot be one.
    */
   host: string;
-  /** The server's port, 0 to 65535. */
+  /** The server's port, 0 to 65535; not looked at for a Unix socket. */
   port: number;
   /** Shared secret; AUTH is sent before `tcp` resolves and a refusal rejects it. */
   token: Bin;
@@ -135,10 +138,11 @@ const ignore = () => {
   // nothing to do
 };
 
-/** A connected socket, and the one that TCP is spoken on: itself without TLS. */
+/** A connected socket, and the one that TCP is spoken on: itself without TLS,
+ * none for a Unix socket. */
 interface Line {
   socket: Socket;
-  raw: Socket;
+  raw: Socket | null;
 }
 
 /**
@@ -156,7 +160,8 @@ function open(
   track: (socket: Socket) => void,
 ): Promise<Line> {
   return new Promise((resolve, reject) => {
-    const raw = netConnect({ host, port }, () => {
+    const isUnix = isPath(host);
+    const raw = netConnect(isUnix ? { path: host } : { host, port }, () => {
       if (tls === null) return connected();
       try {
         secure(tls);
@@ -169,13 +174,13 @@ function open(
     let socket = raw;
     const callOff = deadline(timeoutMs, () => {
       const err = new Error(
-        `connect to ${host}:${port} timed out after ${timeoutMs} ms`,
+        `connect to ${pathOrAddr(host, port)} timed out after ${timeoutMs} ms`,
       );
       socket.destroy(Object.assign(err, { code: "ETIMEDOUT" }));
     });
     function connected() {
       callOff();
-      resolve({ socket, raw });
+      resolve({ socket, raw: isUnix ? null : raw });
     }
     // Until it is open the socket has no link to report to.
     const failed = (err?: unknown) => {
@@ -207,7 +212,7 @@ function open(
       );
       watch();
     }
-    raw.setNoDelay(true);
+    if (!isUnix) raw.setNoDelay(true);
     watch();
   });
 }
@@ -258,7 +263,7 @@ class Link {
   /** Looks in a row that found a call waiting and nothing read. */
   private quiet = 0;
   private socket!: Socket;
-  private raw!: Socket;
+  private raw!: Socket | null;
   /** Who answered AUTH. */
   identity!: Identity;
 
@@ -294,7 +299,7 @@ class Link {
     socket.on("end", gone);
     try {
       const { body } = await link.call(encodeRawFrame(Op.Auth, s.token), false);
-      link.identity = known(body, joinAddr(host, port));
+      link.identity = known(body, pathOrAddr(host, port));
     } catch (e) {
       link.discard();
       throw e;
@@ -392,8 +397,8 @@ class Link {
       }
       // Reset, not closed: the kernel would go on sending what it still has
       // for minutes, and a write that failed here would undo a later one once
-      // the network is back.
-      this.raw.resetAndDestroy();
+      // the network is back. Node throws for a Unix socket, which has neither.
+      this.raw?.resetAndDestroy();
       this.socket.destroy();
       this.lose(timedOut("the server", limit));
     }, ms);
@@ -537,12 +542,17 @@ export class TcpTransport implements Transport {
       }
     }
     const { host, port } = opts;
-    joinAddr(host, port); // refuses a bad one before connecting
+    pathOrAddr(host, port); // refuses a bad one before connecting
+    const tls =
+      opts.tls === true ? {} : opts.tls === false ? null : (opts.tls ?? null);
+    // Not without the TLS that was asked for, though it would work.
+    if (tls !== null && isPath(host)) {
+      throw new RangeError(`${host}: a unix socket is served without TLS`);
+    }
     const t = new TcpTransport({
       host,
       port,
-      tls:
-        opts.tls === true ? {} : opts.tls === false ? null : (opts.tls ?? null),
+      tls,
       token: toBytes(opts.token),
       keepaliveMs,
       connectTimeoutMs,
@@ -731,7 +741,7 @@ export class TcpTransport implements Transport {
 }
 
 /**
- * Open a connection to the server's TCP listener; resolves once it is
+ * Open a connection to the server's TCP listener or Unix socket; resolves once it is
  * authenticated. `close()` on what this returns gives that up, and it rejects
  * with `ClosedError`: a cluster that is closed meanwhile does so.
  */

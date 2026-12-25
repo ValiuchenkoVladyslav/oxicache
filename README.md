@@ -96,9 +96,9 @@ eviction.
 
 A client on the server's machine costs 15 to 30 % less server CPU per request over a Unix socket
 than over loopback; from values of about 16 KB on, the same. Start the server with
-`--unix-socket /run/oxicache/sock` and give the Rust client or the CLI that path as the address.
+`--unix-socket /run/oxicache/sock` and give a client or the CLI that path as the address;
+the TypeScript client takes it over `tcp`, not `http`.
 The token is still needed, TLS is not used, and the umask and the directory say who may connect.
-The TypeScript client cannot use it yet.
 
 ### Kubernetes
 

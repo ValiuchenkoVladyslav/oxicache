@@ -1,9 +1,12 @@
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
 import {
   createServer,
   Socket as NetSocket,
   connect as netConnect,
 } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { Socket } from "bun";
 import {
   ClosedError,
@@ -17,6 +20,7 @@ import {
   StatusError,
 } from "../src/index";
 import type { TlsOptions } from "../src/transport";
+import { http } from "../src/transport/http";
 import { tcp } from "../src/transport/tcp";
 import {
   encodeGetFrame,
@@ -1397,6 +1401,79 @@ describe("a dead transport in a cluster", () => {
       c.close();
     } finally {
       fake.stop();
+    }
+  });
+});
+
+describe("a unix socket", () => {
+  let dir: string;
+  let path: string;
+  const start = () => startServer({ OXICACHE_UNIX_SOCKET: path });
+  beforeAll(async () => {
+    dir = await mkdtemp(join(tmpdir(), "oxicache-"));
+    path = join(dir, "sock");
+  });
+  afterAll(() => rm(dir, { recursive: true }));
+
+  test("is one more server of a cluster, and is connected to again", async () => {
+    let near = await start();
+    const far = await startServer();
+    const c = await cluster({
+      servers: [path, `127.0.0.1:${far.port}`],
+      open: (host, port) => tcp({ host, port, token: "any" }),
+    });
+    const direct = await tcp({ host: path, port: 0, token: "any" });
+    try {
+      const keys = Array.from({ length: 64 }, (_, i) => `k${i}`);
+      expect(new Set(keys.map((k) => c.nodeFor(k)))).toEqual(
+        new Set([near.name, far.name]),
+      );
+      await Promise.all(keys.map((k) => c.set(k, k)));
+      expect(await Promise.all(keys.map((k) => c.get<string>(k)))).toEqual(
+        keys,
+      );
+      // More than a socket's buffer takes at once.
+      const big = "x".repeat(4 << 20);
+      await c.set("big", big);
+      expect(await c.get<string>("big")).toBe(big);
+
+      await near.stop();
+      await until(() => !direct.isOpen);
+      await expect(direct.ping()).rejects.toThrow();
+      near = await start();
+      await direct.ping();
+      expect(direct.reconnects).toBe(1);
+    } finally {
+      direct.close();
+      c.close();
+      await Promise.all([near.stop(), far.stop()]);
+    }
+  });
+
+  test("is refused with TLS, and over http", async () => {
+    await expect(
+      tcp({ host: path, port: 0, token: "any", tls: true }),
+    ).rejects.toThrow("without TLS");
+    expect(() => http({ host: path, port: 0, token: "any" })).toThrow(
+      RangeError,
+    );
+  });
+
+  test("a connection that falls silent is lost", async () => {
+    const silent = join(dir, "silent");
+    const l = createServer((s) => {
+      s.once("data", () => s.write(hello)).on("error", ignore);
+    });
+    await new Promise<void>((r) => l.listen(silent, r));
+    const t = await tcp({ host: silent, port: 0, token: "any", silenceMs: 50 });
+    try {
+      await expect(t.request(encodeSetFrame("k", oneValue))).rejects.toThrow(
+        ClosedError,
+      );
+      expect(t.isOpen).toBe(false);
+    } finally {
+      t.close();
+      l.close();
     }
   });
 });

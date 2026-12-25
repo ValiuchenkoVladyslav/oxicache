@@ -17,6 +17,9 @@ const user = await cache.get<{ id: number; name: string }>("user:7"); // or null
 cache.close();
 ```
 
+A server on the same machine can be reached at its Unix socket: start it with
+`--unix-socket /run/oxicache/sock` and give that path in `servers`, with the same `open`.
+
 Over HTTP the servers are given with their names and zones, as `{ name, zone, addr }`, and whatever a
 call did not wait for is handed to the runtime with `ctx.waitUntil(cache.flush())`. With `confirm: "all"`
 a write or delete that a zone did not confirm fails with an `UnconfirmedError` instead of going unnoticed.
