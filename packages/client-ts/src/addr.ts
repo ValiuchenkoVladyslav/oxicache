@@ -1,4 +1,5 @@
-/** Servers' addresses, `host:port`: read, written and checked. */
+/** Servers' addresses, `host:port` or the path of a Unix socket: read, written
+ * and checked. */
 import { isLabel, type ServerId } from "./wire.js";
 
 /**
@@ -6,12 +7,13 @@ import { isLabel, type ServerId } from "./wire.js";
  * have to be what the server itself says they are.
  */
 export interface NodeAddr extends ServerId {
-  /** `host:port`: `10.0.0.1:4433`, `[::1]:4433`, `cache-a:4433`. */
+  /** `host:port`: `10.0.0.1:4433`, `[::1]:4433`, `cache-a:4433`; or the absolute
+   * path of a Unix socket: `/run/oxicache/sock`. */
   readonly addr: string;
 }
 
 /** An address that was checked, with the host (IPv6 without brackets) and port
- * to connect to. */
+ * to connect to; of a Unix socket its path and 0. */
 export interface Server {
   readonly addr: string;
   readonly host: string;
@@ -45,18 +47,34 @@ export function joinAddr(host: string, port: number): string {
   return host.includes(":") ? `[${host}]:${port}` : `${host}:${port}`;
 }
 
-/** Check a server; a `RangeError` for an address, a name or a zone that cannot
- * be one. */
-export function toServer(node: string | NodeAddr): Server {
-  const addr = typeof node === "string" ? node : node.addr;
+/** Whether a host is the absolute path of a Unix socket. */
+export function isPath(host: string): boolean {
+  return host.startsWith("/");
+}
+
+/** {@link joinAddr}, or the path of a Unix socket as it is. */
+export function pathOrAddr(host: string, port: number): string {
+  return isPath(host) ? host : joinAddr(host, port);
+}
+
+/** Read `host:port` or the absolute path of a Unix socket. */
+function split(addr: string): { host: string; port: number } {
+  if (isPath(addr)) return { host: addr, port: 0 };
   const [, v6, other, digits] = HOST_PORT.exec(addr) ?? [];
   const host = v6 ?? other;
   if (host === undefined) {
     throw new RangeError(
-      `cluster server ${JSON.stringify(addr)}: not host:port`,
+      `cluster server ${JSON.stringify(addr)}: not host:port or an absolute path`,
     );
   }
-  const port = Number(digits);
+  return { host, port: Number(digits) };
+}
+
+/** Check a server; a `RangeError` for an address, a name or a zone that cannot
+ * be one. */
+export function toServer(node: string | NodeAddr): Server {
+  const addr = typeof node === "string" ? node : node.addr;
+  const { host, port } = split(addr);
   let given: ServerId | null = null;
   if (typeof node !== "string") {
     const { name, zone } = node;
@@ -69,5 +87,5 @@ export function toServer(node: string | NodeAddr): Server {
     }
     given = { name, zone };
   }
-  return { addr: joinAddr(host, port), host, port, given };
+  return { addr: pathOrAddr(host, port), host, port, given };
 }

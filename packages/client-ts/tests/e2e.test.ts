@@ -1,9 +1,12 @@
 import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
 import {
   createServer,
   Socket as NetSocket,
   connect as netConnect,
 } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { Socket } from "bun";
 import {
   ClosedError,
@@ -17,6 +20,7 @@ import {
   StatusError,
 } from "../src/index";
 import type { TlsOptions } from "../src/transport";
+import { http } from "../src/transport/http";
 import { tcp } from "../src/transport/tcp";
 import {
   encodeGetFrame,
@@ -25,7 +29,7 @@ import {
   type Frame,
   FrameReader,
 } from "../src/wire";
-import { must, until } from "./must";
+import { keyOn, must, until } from "./must";
 import { over } from "./over";
 import {
   CA_PEM,
@@ -1397,6 +1401,119 @@ describe("a dead transport in a cluster", () => {
       c.close();
     } finally {
       fake.stop();
+    }
+  });
+});
+
+describe("a unix socket", () => {
+  let dir: string;
+  let path: string;
+  const start = () => startServer({ OXICACHE_UNIX_SOCKET: path });
+  beforeAll(async () => {
+    dir = await mkdtemp(join(tmpdir(), "oxicache-"));
+    path = join(dir, "sock");
+  });
+  afterAll(() => rm(dir, { recursive: true }));
+
+  test("is one more server of a cluster, and is connected to again", async () => {
+    let near = await start();
+    const far = await startServer();
+    const c = await cluster({
+      servers: [path, `127.0.0.1:${far.port}`],
+      open: (host, port) => tcp({ host, port, token: "any" }),
+    });
+    const direct = await tcp({ host: path, port: 0, token: "any" });
+    try {
+      const keys = Array.from({ length: 64 }, (_, i) => `k${i}`);
+      expect(new Set(keys.map((k) => c.nodeFor(k)))).toEqual(
+        new Set([near.name, far.name]),
+      );
+      await Promise.all(keys.map((k) => c.set(k, k)));
+      expect(await Promise.all(keys.map((k) => c.get<string>(k)))).toEqual(
+        keys,
+      );
+      // More than a socket's buffer takes at once.
+      const big = "x".repeat(4 << 20);
+      await c.set("big", big);
+      expect(await c.get<string>("big")).toBe(big);
+
+      await near.stop();
+      await until(() => !direct.isOpen);
+      await expect(direct.ping()).rejects.toThrow();
+      near = await start();
+      await direct.ping();
+      expect(direct.reconnects).toBe(1);
+    } finally {
+      direct.close();
+      c.close();
+      await Promise.all([near.stop(), far.stop()]);
+    }
+  });
+
+  test("a server that stops is dropped at once, as its file is gone", async () => {
+    const near = await start();
+    const far = await startServer();
+    const c = await cluster({
+      servers: [path, `127.0.0.1:${far.port}`],
+      open: (host, port) => tcp({ host, port, token: "any" }),
+      failover: { failures: 100, retryMs: 60_000 },
+    });
+    try {
+      const k = keyOn(c, near.name);
+      await near.stop();
+      await c.get(k).catch(ignore);
+      expect(c.nodeFor(k)).toBe(far.name);
+    } finally {
+      c.close();
+      await Promise.all([near.stop(), far.stop()]);
+    }
+  });
+
+  test("is refused with TLS, and over http, also beside a server that is up", async () => {
+    const far = await startServer();
+    try {
+      const tls = (host: string, port: number) =>
+        tcp({ host, port, token: "any", tls: host === path });
+      await expect(tls(path, 0)).rejects.toThrow("without TLS");
+      await expect(
+        cluster({ servers: [path, `127.0.0.1:${far.port}`], open: tls }),
+      ).rejects.toThrow("without TLS");
+
+      const open = (host: string, port: number) =>
+        http({ host, port, token: "any" });
+      expect(() => open(path, 0)).toThrow(RangeError);
+      const near = { name: "near", zone: "a", addr: path };
+      const { name, zone, httpPort } = far;
+      await expect(
+        cluster({
+          servers: [near, { name, zone, addr: `127.0.0.1:${httpPort}` }],
+          open,
+        }),
+      ).rejects.toThrow(RangeError);
+    } finally {
+      await far.stop();
+    }
+  });
+
+  test("a connection that falls silent is lost", async () => {
+    const silent = join(dir, "silent");
+    const l = createServer((s) => {
+      s.once("data", () => s.write(hello)).on("error", ignore);
+    });
+    await new Promise<void>((r) => l.listen(silent, r));
+    const t = await tcp({ host: silent, port: 0, token: "any", silenceMs: 50 });
+    // Node throws, in a timer, when asked to reset one; Bun does not.
+    const reset = spyOn(NetSocket.prototype, "resetAndDestroy");
+    try {
+      await expect(t.request(encodeSetFrame("k", oneValue))).rejects.toThrow(
+        ClosedError,
+      );
+      expect(t.isOpen).toBe(false);
+      expect(reset).not.toHaveBeenCalled();
+    } finally {
+      reset.mockRestore();
+      t.close();
+      l.close();
     }
   });
 });

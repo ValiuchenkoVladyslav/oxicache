@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 
-use oxicache_client::{Batch, Bucket, Builder, Cluster, Error, Expiry, Tcp, Tls};
+use oxicache_client::{Batch, Bucket, Builder, Cluster, Error, Expiry, Failover, Tcp, Tls};
 use oxicache_server::{Options, Server};
 use oxicache_wire::Status;
 
@@ -1198,10 +1198,45 @@ async fn a_server_at_a_unix_socket() {
         }
     }
 
-    let tcp = Tcp::new("t").tls(Tls::trusting(CA_PEM.as_ref()).unwrap());
-    let secure = Cluster::builder([at], move |_, _| tcp.clone());
+    // Nor does it connect to only the other one.
+    let tls = Tls::trusting(CA_PEM.as_ref()).unwrap();
+    let servers = [at, far.addr().to_string()];
+    let secure = Cluster::builder(servers, move |host, _| {
+        let tcp = Tcp::new("t");
+        if host.starts_with('/') {
+            tcp.tls(tls.clone())
+        } else {
+            tcp
+        }
+    });
     let Err(err) = secure.connect().await else {
         panic!("no TLS there")
     };
     assert!(err.to_string().contains("without TLS"), "{err}");
+}
+
+/// A server that stops takes its socket's file with it, which is as good as a
+/// refused connection: it is dropped at once.
+#[tokio::test]
+async fn a_unix_socket_that_is_gone_is_a_refusal() {
+    let path = std::env::temp_dir().join(format!("oxicache-gone-{}", std::process::id()));
+    let near = Server::bind_unix(&path, cache(1, 1), opts().identity("near", "a"))
+        .unwrap()
+        .start();
+    let far = serve();
+    let servers = [path.to_str().unwrap().to_owned(), far.addr().to_string()];
+    let c = Cluster::builder(servers, |_, _| Tcp::new("t"))
+        .failover(Failover {
+            failures: 100.try_into().unwrap(),
+            retry: Duration::from_secs(60),
+        })
+        .connect()
+        .await
+        .unwrap();
+    let k = find_key(|k| c.node_for(k) == "near");
+    tokio::task::spawn_blocking(move || drop(near))
+        .await
+        .unwrap();
+    let _ = c.get::<String>(&k).await;
+    assert_eq!(c.node_for(&k), far.name);
 }

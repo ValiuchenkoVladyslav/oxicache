@@ -309,7 +309,8 @@ impl Tcp {
     }
 
     /// Speak TLS, for a server started with `OXICACHE_TLS_CERT`. Every
-    /// reconnect repeats the handshake.
+    /// reconnect repeats the handshake. A Unix socket is served without: a
+    /// cluster with one that is to have it does not connect.
     #[must_use]
     pub fn tls(mut self, tls: Tls) -> Self {
         self.tls = Some(tls);
@@ -554,9 +555,8 @@ impl Failure {
         }
     }
 
-    /// Whether nothing listens at the address.
     fn is_refused(&self) -> bool {
-        matches!(self, Self::Io(std::io::ErrorKind::ConnectionRefused, _))
+        matches!(self, Self::Io(kind, _) if is_refused(*kind))
     }
 
     fn is_timeout(&self) -> bool {
@@ -571,6 +571,13 @@ impl Failure {
             Self::Status(Status::Unauthorized, _) | Self::InvalidStatus(_) | Self::Desync
         )
     }
+}
+
+/// Whether nothing listens at the address. A server that stops takes the file
+/// of its Unix socket with it.
+pub(crate) fn is_refused(kind: std::io::ErrorKind) -> bool {
+    use std::io::ErrorKind::{ConnectionRefused, NotFound};
+    matches!(kind, ConnectionRefused | NotFound)
 }
 
 /// Where a connection's I/O tasks record why it ended: the reason, set
@@ -630,12 +637,6 @@ impl Conn {
     async fn connect(addr: &Addr, tcp: &Tcp, setbacks: &Arc<AtomicU64>) -> Result<Arc<Self>> {
         let stream = match addr.connect().await? {
             Socket::Tcp(s) => s,
-            // Not without the TLS that was asked for, though it would work.
-            #[cfg(unix)]
-            Socket::Unix(_) if tcp.tls.is_some() => {
-                let why = "a unix socket is served without TLS";
-                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, why).into());
-            }
             #[cfg(unix)]
             Socket::Unix(s) => {
                 let (r, w) = s.into_split();
@@ -1166,6 +1167,17 @@ impl Client {
                 fastest: AtomicU64::new(u64::MAX),
             }),
         }
+    }
+
+    /// Refuse what no connection can be made with. Not without the TLS that
+    /// was asked for, though a Unix socket would work.
+    pub(crate) fn check(&self) -> Result<()> {
+        #[cfg(unix)]
+        if let (Addr::Unix(path), Some(_)) = (&self.inner.addr, &self.inner.tcp.tls) {
+            let why = format!("{path}: a unix socket is served without TLS");
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, why).into());
+        }
+        Ok(())
     }
 
     /// Who the server last said it is; `None` if it never did.
