@@ -6021,8 +6021,8 @@ the second table is not four times the first. 64x16 is 64 connections with 16 re
 
 ### What is not covered
 
-- CI sees what the ceiling costs in hits on `shift` only, and only a point or more: the server has to reach 74.5 %
-  there. It got 75.45 % in every run, on GitHub's machine too, and main's build 69.7 to 73.7 %. The other workloads came
-  out too close to main's, or too far apart from run to run.
+- CI sees what the ceiling costs in hits on `shift` only: the server has to reach 75.3 % there. It got 75.45 % in
+  every run, on GitHub's machine too, and main's build 69.7 to 73.7 %. The other workloads came out too close to
+  main's, or too far apart from run to run.
 - `bench/compare/hard.sh` fails on this machine in `stuck` (137 MiB, for 136) and `wear`, before and after: peaks
   are the same or lower now.
