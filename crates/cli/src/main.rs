@@ -703,7 +703,7 @@ fn format_metrics(text: &str) -> String {
         .lines()
         .filter(|l| !l.starts_with('#'))
         .filter_map(|l| l.rsplit_once(' '))
-        .map(|(n, v)| (n.strip_prefix("oxicache_").unwrap_or(n), v))
+        .map(|(n, v)| (n.trim_prefix("oxicache_"), v))
         .collect();
     let width = samples.iter().map(|(n, _)| n.len()).max().unwrap_or(0);
     let mut out = String::new();

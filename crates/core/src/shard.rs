@@ -1323,10 +1323,8 @@ unsafe impl Send for Block {}
 
 impl Block {
     fn new() -> Self {
-        let slots = Box::into_raw(Box::<[Option<Entry>]>::new_uninit_slice(BLOCK));
         Self {
-            // SAFETY: from a `Box`, so not null.
-            slots: unsafe { NonNull::new_unchecked(slots.cast()) },
+            slots: Box::into_non_null(Box::<[Option<Entry>]>::new_uninit_slice(BLOCK)).cast(),
             soonest: u64::MAX,
         }
     }
@@ -1334,10 +1332,10 @@ impl Block {
 
 impl Drop for Block {
     fn drop(&mut self) {
-        let slots = std::ptr::slice_from_raw_parts_mut(self.slots.as_ptr(), BLOCK);
+        let slots = NonNull::slice_from_raw_parts(self.slots, BLOCK);
         // SAFETY: from the `Box` of `BLOCK` slots in `new`, freed once. What
         // the slots held was popped by the queue.
-        drop(unsafe { Box::from_raw(slots) });
+        drop(unsafe { Box::from_non_null(slots) });
     }
 }
 
@@ -4441,13 +4439,7 @@ mod tests {
             });
             // Stops the writer however this thread ends, a failed
             // assertion included.
-            struct Stop<'a>(&'a AtomicBool);
-            impl Drop for Stop<'_> {
-                fn drop(&mut self) {
-                    self.0.store(true, Relaxed);
-                }
-            }
-            let _stop = Stop(&stop);
+            let _stop = std::mem::DropGuard::new(&stop, |s| s.store(true, Relaxed));
             let until = std::time::Instant::now() + std::time::Duration::from_millis(500);
             while std::time::Instant::now() < until {
                 let (used, own) = s.usage();

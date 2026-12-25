@@ -97,10 +97,7 @@ impl Row {
         let row = Self {
             size: f.next()?.into(),
             workload: f.next()?.into(),
-            expected: {
-                let field = f.next()?;
-                field.strip_prefix(">=").unwrap_or(field).parse().ok()?
-            },
+            expected: f.next()?.trim_prefix(">=").parse().ok()?,
         };
         let floor = line.contains(">=");
         (f.next().is_none() && floor == row.on_server()).then_some(row)

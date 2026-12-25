@@ -26,7 +26,6 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["e
 subtle = "2.6"
 socket2 = "0.6"
 httparse = "1"
-itoa = "1"
 parking_lot.workspace = true
 
 [dev-dependencies]

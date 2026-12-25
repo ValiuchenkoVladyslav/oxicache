@@ -11,6 +11,7 @@
 //! close.
 
 use std::cell::RefCell;
+use std::fmt::NumBuffer;
 use std::hint::black_box;
 use std::mem::MaybeUninit;
 use std::ops::Range;
@@ -191,7 +192,7 @@ fn push_head(out: &mut FrameWriter, status: u16, len: usize, r: Reply, headers: 
     };
     out.put_slices([
         status_line(status),
-        itoa::Buffer::new().format(len).as_bytes(),
+        len.format_into(&mut NumBuffer::new()).as_bytes(),
         connection,
         headers[0].as_bytes(),
         headers[1].as_bytes(),
