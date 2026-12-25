@@ -1,17 +1,17 @@
-use std::future::Future;
 mod common;
 
 use std::net::SocketAddr;
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use oxicache_client::{
-    Batch, Bucket, Cluster, Error, Expiry, Result, ServerName, Tcp, Tls, Tokens,
-};
-use oxicache_server::{Cache, Options, Running, Server};
+use oxicache_client::{Batch, Bucket, Cluster, Error, Expiry, Result, Tcp, Tls, Tokens};
+use oxicache_server::{Options, Running, Server};
 use oxicache_wire::Status;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+use common::{any, cache, frame, listen, opts, read_request, refused, tls_opts, trusting, who};
 
 /// A running server; dropping it stops accepting and closes every
 /// connection it serves.
@@ -21,11 +21,7 @@ struct Served {
 
 impl Served {
     fn bind(addr: SocketAddr, opts: Options) -> Self {
-        let cache = Arc::new(Cache::new(
-            NonZeroUsize::new(64 << 20).unwrap(),
-            NonZeroUsize::new(4).unwrap(),
-        ));
-        let server = Server::bind(addr, cache, opts).unwrap().start();
+        let server = Server::bind(addr, cache(64, 4), opts).unwrap().start();
         Self { server }
     }
 
@@ -48,7 +44,7 @@ impl Served {
 }
 
 fn serve(opts: Options) -> Served {
-    Served::bind("127.0.0.1:0".parse().unwrap(), opts)
+    Served::bind(any(), opts)
 }
 
 /// A cluster of the one server at `addr`.
@@ -58,7 +54,7 @@ async fn connect(addr: SocketAddr, tcp: Tcp) -> Result<Cluster> {
 }
 
 async fn start() -> (Served, Cluster) {
-    let server = serve(Options::new(b"t".to_vec()));
+    let server = serve(opts());
     let client = connect(server.local_addr(), Tcp::new("t")).await.unwrap();
     (server, client)
 }
@@ -75,7 +71,7 @@ async fn ping_round_trips() {
 /// The longest keepalive there is means never, and breaks nothing.
 #[tokio::test]
 async fn a_keepalive_no_clock_can_add_is_never_due() {
-    let s = serve(Options::new(b"t".to_vec()));
+    let s = serve(opts());
     let tcp = Tcp::new("t").keepalive(Duration::MAX);
     let client = connect(s.local_addr(), tcp).await.unwrap();
     client.set("k", 1).await.unwrap();
@@ -85,7 +81,7 @@ async fn a_keepalive_no_clock_can_add_is_never_due() {
 #[tokio::test]
 async fn keepalive_outlives_the_server_idle_timeout() {
     let idle = Duration::from_secs(1);
-    let server = serve(Options::new(b"t".to_vec()).idle_timeout(Some(idle)));
+    let server = serve(opts().idle_timeout(Some(idle)));
     let addr = server.local_addr();
     // Pinging every 200 ms keeps the connection open across 1.5 s of silence;
     // the margins are wide because a loaded runner can stall timers.
@@ -165,11 +161,8 @@ async fn pipelined_concurrent_calls() {
 
 #[tokio::test]
 async fn bad_frame_reports_status() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let (server, _client) = start().await;
-    let mut raw = tokio::net::TcpStream::connect(server.local_addr())
-        .await
-        .unwrap();
+    let mut raw = TcpStream::connect(server.local_addr()).await.unwrap();
     raw.write_all(&oxicache_wire::encode_header(
         oxicache_wire::Op::Auth as u8,
         1,
@@ -194,12 +187,7 @@ async fn bad_frame_reports_status() {
 
 #[tokio::test]
 async fn token_auth() {
-    let cache = Arc::new(Cache::new(
-        NonZeroUsize::new(64 << 20).unwrap(),
-        NonZeroUsize::new(1).unwrap(),
-    ));
-    let opts = Options::new(b"s3cret".to_vec());
-    let server = Server::bind("127.0.0.1:0".parse().unwrap(), cache, opts)
+    let server = Server::bind(any(), cache(64, 1), Options::new("s3cret"))
         .unwrap()
         .start();
     let addr = server.local_addr();
@@ -211,13 +199,7 @@ async fn token_auth() {
             err.to_string(),
             "server returned Unauthorized: auth required"
         );
-        assert!(matches!(
-            err,
-            Error::Status {
-                status: Status::Unauthorized,
-                ..
-            }
-        ));
+        assert!(refused(&err, Status::Unauthorized));
     }
 
     // Right token: everything works.
@@ -251,11 +233,10 @@ struct Fake {
 impl Fake {
     async fn serve<F, Fut>(handle: F) -> Self
     where
-        F: Fn(tokio::net::TcpStream, usize) -> Fut + Send + Sync + 'static,
+        F: Fn(TcpStream, usize) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let (listener, addr) = listen().await;
         let accepts = Arc::new(AtomicUsize::new(0));
         let count = accepts.clone();
         let task = tokio::spawn(async move {
@@ -293,44 +274,26 @@ impl Drop for Fake {
 /// Read the client's AUTH frame and accept it, as any server would, and on
 /// connection `n` 0 the PING a cluster opens with; a later connection starts
 /// with whatever call opened it.
-async fn accept(s: &mut tokio::net::TcpStream, n: usize) {
-    use tokio::io::AsyncWriteExt;
+async fn accept(s: &mut TcpStream, n: usize) {
     let (op, _) = read_frame(s).await;
     assert_eq!(op, oxicache_wire::Op::Auth as u8);
-    s.write_all(&common::who(s.local_addr().unwrap()))
-        .await
-        .unwrap();
-    s.flush().await.unwrap();
+    s.write_all(&who(s.local_addr().unwrap())).await.unwrap();
     if n == 0 {
         let (op, _) = read_frame(s).await;
         assert_eq!(op, oxicache_wire::Op::Ping as u8);
-        s.write_all(&frame(0, b"")).await.unwrap();
-        s.flush().await.unwrap();
+        s.write_all(&frame(Status::Ok, b"")).await.unwrap();
     }
 }
 
 /// One request frame from the client: its op and body.
-async fn read_frame(s: &mut tokio::net::TcpStream) -> (u8, Vec<u8>) {
-    use tokio::io::AsyncReadExt;
-    let mut hdr = [0u8; 5];
-    s.read_exact(&mut hdr).await.unwrap();
-    let (op, len) = oxicache_wire::decode_header(&hdr);
-    let mut body = vec![0u8; len];
-    s.read_exact(&mut body).await.unwrap();
-    (op, body)
-}
-
-/// A complete response frame.
-fn frame(status: u8, body: &[u8]) -> Vec<u8> {
-    let mut f = oxicache_wire::encode_header(status, body.len()).to_vec();
-    f.extend_from_slice(body);
-    f
+async fn read_frame(s: &mut TcpStream) -> (u8, Vec<u8>) {
+    read_request(s).await.expect("a whole request")
 }
 
 /// The reply to a one-key GET whose value is the MessagePack `1u8`.
 fn one_value() -> Vec<u8> {
     let value = rmp_serde::to_vec(&1u8).unwrap();
-    frame(0, &value)
+    frame(Status::Ok, &value)
 }
 
 /// A fake that accepts AUTH, answers every later request with `reply`
@@ -339,12 +302,10 @@ async fn scripted(reply: Vec<u8>) -> Fake {
     Fake::serve(move |mut s, n| {
         let reply = reply.clone();
         async move {
-            use tokio::io::AsyncWriteExt;
             accept(&mut s, n).await;
             loop {
                 read_frame(&mut s).await;
                 s.write_all(&reply).await.unwrap();
-                s.flush().await.unwrap();
             }
         }
     })
@@ -356,14 +317,12 @@ async fn scripted(reply: Vec<u8>) -> Fake {
 #[tokio::test]
 async fn unsolicited_frame_closes_connection() {
     let fake = Fake::serve(|mut s, n| async move {
-        use tokio::io::AsyncWriteExt;
         accept(&mut s, n).await;
         read_frame(&mut s).await;
         // Legit SET reply and a stray one, in one write so both are in the
         // client's buffer before the next request is issued.
         let ok = oxicache_wire::encode_header(0, 0);
         s.write_all(&[ok, ok].concat()).await.unwrap();
-        s.flush().await.unwrap();
         // Keep the socket open; the client should still fail.
         std::future::pending::<()>().await;
     })
@@ -382,7 +341,7 @@ async fn unsolicited_frame_closes_connection() {
 
 #[tokio::test]
 async fn invalid_status_byte_is_permanent() {
-    let fake = scripted(frame(9, b"")).await;
+    let fake = scripted(oxicache_wire::encode_header(9, 0).to_vec()).await;
     let c = connect(fake.addr, Tcp::new("t")).await.unwrap();
     let err = c.get::<u8>(b"a").await.unwrap_err();
     assert!(matches!(err, Error::InvalidStatus(9)), "{err}");
@@ -418,7 +377,7 @@ async fn oversized_response_is_reported() {
 async fn malformed_bodies_are_decode_errors() {
     // As a batch reply: 2521 items announced, none present. As a value: a
     // string of 9 bytes, cut short.
-    let bad = frame(0, &[0xd9, 9, 0, 0, 0]);
+    let bad = frame(Status::Ok, &[0xd9, 9, 0, 0, 0]);
     let fake = scripted(bad).await;
     let c = connect(fake.addr, Tcp::new("t")).await.unwrap();
     let mut b = Batch::new();
@@ -461,7 +420,6 @@ async fn a_lost_heartbeat_does_not_reconnect_by_itself() {
     // Connection 0 hangs up on its first request, the PING; later ones
     // answer.
     let fake = Fake::serve(|mut s, n| async move {
-        use tokio::io::AsyncWriteExt;
         accept(&mut s, n).await;
         loop {
             let (op, _) = read_frame(&mut s).await;
@@ -470,7 +428,6 @@ async fn a_lost_heartbeat_does_not_reconnect_by_itself() {
                 return;
             }
             s.write_all(&one_value()).await.unwrap();
-            s.flush().await.unwrap();
         }
     })
     .await;
@@ -565,7 +522,6 @@ async fn a_desync_during_reconnect_auth_is_permanent() {
     // Connection 0 hangs up on the first GET; every later connection answers
     // AUTH with a stray frame followed by the real reply.
     let fake = Fake::serve(|mut s, n| async move {
-        use tokio::io::AsyncWriteExt;
         if n == 0 {
             accept(&mut s, n).await;
             read_frame(&mut s).await;
@@ -578,9 +534,8 @@ async fn a_desync_during_reconnect_auth_is_permanent() {
         // waiting for it. Sent apart, the retried GET could be queued in
         // between and take the reply instead, a shift that ordered matching
         // cannot detect.
-        let who = common::who(s.local_addr().unwrap());
+        let who = who(s.local_addr().unwrap());
         s.write_all(&[&*who, &who].concat()).await.unwrap();
-        s.flush().await.unwrap();
         std::future::pending::<()>().await;
     })
     .await;
@@ -601,7 +556,7 @@ async fn server_restart_is_repaired_by_the_next_call() {
     // Down: the call fails with a connection error, not a protocol one.
     let err = client.get::<u8>("k").await.unwrap_err();
     assert!(matches!(err, Error::Io(_) | Error::Closed), "{err}");
-    let server = Served::bind(addr, Options::new(b"t".to_vec()));
+    let server = Served::bind(addr, opts());
     assert_eq!(server.local_addr(), addr);
     // Back: the next call reconnects (the cache is new, so the key is gone).
     assert_eq!(client.get::<u8>("k").await.unwrap(), None);
@@ -615,7 +570,6 @@ async fn server_restart_is_repaired_by_the_next_call() {
 /// every later connection: an in-flight call is re-issued once.
 async fn hangs_up_once() -> Fake {
     Fake::serve(|mut s, n| async move {
-        use tokio::io::AsyncWriteExt;
         accept(&mut s, n).await;
         loop {
             read_frame(&mut s).await;
@@ -623,7 +577,6 @@ async fn hangs_up_once() -> Fake {
                 return; // drop with the request unanswered
             }
             s.write_all(&one_value()).await.unwrap();
-            s.flush().await.unwrap();
         }
     })
     .await
@@ -681,31 +634,20 @@ async fn a_retried_call_is_not_retried_again() {
 #[tokio::test]
 async fn a_rotated_token_kills_the_client() {
     let fake = Fake::serve(|mut s, n| async move {
-        use tokio::io::AsyncWriteExt;
         if n == 0 {
             accept(&mut s, n).await;
             return; // hang up right after AUTH: the token was rotated
         }
         read_frame(&mut s).await;
-        s.write_all(&frame(Status::Unauthorized as u8, b"auth required"))
+        s.write_all(&frame(Status::Unauthorized, b"auth required"))
             .await
             .unwrap();
-        s.flush().await.unwrap();
     })
     .await;
     let c = connect(fake.addr, Tcp::new("t")).await.unwrap();
     for _ in 0..2 {
         let err = c.get::<u8>("a").await.unwrap_err();
-        assert!(
-            matches!(
-                err,
-                Error::Status {
-                    status: Status::Unauthorized,
-                    ..
-                }
-            ),
-            "{err}"
-        );
+        assert!(refused(&err, Status::Unauthorized), "{err}");
     }
     // The second call did not even try: the answer would be the same.
     assert_eq!(fake.accepts(), 2);
@@ -715,31 +657,20 @@ async fn a_rotated_token_kills_the_client() {
 #[tokio::test]
 async fn status_errors_do_not_reconnect() {
     let fake = Fake::serve(|mut s, n| async move {
-        use tokio::io::AsyncWriteExt;
         accept(&mut s, n).await;
         read_frame(&mut s).await;
-        s.write_all(&frame(Status::BadRequest as u8, b"nope"))
+        s.write_all(&frame(Status::BadRequest, b"nope"))
             .await
             .unwrap();
         loop {
             read_frame(&mut s).await;
-            s.write_all(&frame(0, b"")).await.unwrap();
-            s.flush().await.unwrap();
+            s.write_all(&frame(Status::Ok, b"")).await.unwrap();
         }
     })
     .await;
     let c = connect(fake.addr, Tcp::new("t")).await.unwrap();
     let err = c.set("a", 1u8).await.unwrap_err();
-    assert!(
-        matches!(
-            err,
-            Error::Status {
-                status: Status::BadRequest,
-                ..
-            }
-        ),
-        "{err}"
-    );
+    assert!(refused(&err, Status::BadRequest), "{err}");
     c.set("a", 1u8).await.unwrap();
     assert_eq!(fake.accepts(), 1);
     assert_eq!(c.reconnects(), 0);
@@ -773,21 +704,6 @@ async fn failed_reconnects_back_off() {
         before = next;
     }
     assert_eq!(c.reconnects(), 0);
-}
-
-const SERVER_PEM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/tls/server.pem");
-const CA_PEM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/tls/ca.pem");
-
-fn tls_opts() -> Options {
-    Options::new(b"t".to_vec()).tls(Some(
-        oxicache_server::tls::server_config(std::path::Path::new(SERVER_PEM)).unwrap(),
-    ))
-}
-
-fn trusting(name: &str) -> Tls {
-    Tls::trusting(std::path::Path::new(CA_PEM))
-        .unwrap()
-        .server_name(ServerName::try_from(name.to_string()).unwrap())
 }
 
 #[tokio::test]
@@ -828,7 +744,7 @@ async fn tls_refuses_an_untrusted_server() {
     let err = connect(addr, Tcp::new("t")).await.err().unwrap();
     assert!(matches!(err, Error::Closed | Error::Io(_)), "{err}");
     // And a TLS client against a plain server does not get through either.
-    let plain = serve(Options::new(b"t".to_vec()));
+    let plain = serve(opts());
     let err = connect(plain.local_addr(), Tcp::new("t").tls(trusting("localhost")))
         .await
         .err()

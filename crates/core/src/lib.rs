@@ -680,13 +680,11 @@ impl Cache {
         guard: &'a epoch::Guard,
         warmed: &mut Warmed<'a>,
     ) {
-        (warmed.n, warmed.next) = (0, 0);
-        let mut n = 0;
         for (w, &key) in warmed.keys.iter_mut().zip(keys) {
             w.write(self.warm_buckets(key, guard));
-            n += 1;
         }
-        warmed.n = n;
+        let n = keys.len().min(PREFETCH_MAX);
+        (warmed.n, warmed.next) = (n, 0);
         // SAFETY: the loop wrote the first `n`.
         let warm = unsafe { warmed.keys[..n].assume_init_mut() };
         for w in &mut *warm {
@@ -1222,8 +1220,7 @@ impl Cache {
         // Not `del_many` of one: its scratch is a heap allocation per call.
         let guard = epoch::pin();
         let (shard, hash) = self.locate(key);
-        let mut now = Now::new(self);
-        let (found, retired) = shard.del(hash, key, || now.get(), &guard);
+        let (found, retired) = shard.del(hash, key, || self.now(), &guard);
         self.counters.dels(&guard, found as u64, !found as u64);
         collect(&guard, retired);
         found
@@ -1246,8 +1243,7 @@ impl Cache {
     #[inline]
     pub fn getdel_in<'g>(&self, key: &[u8], guard: &'g epoch::Guard) -> Option<EntryRef<'g>> {
         let (shard, hash) = self.locate(key);
-        let mut now = Now::new(self);
-        let (found, retired) = shard.getdel(hash, key, || now.get(), guard);
+        let (found, retired) = shard.getdel(hash, key, || self.now(), guard);
         let hit = found.is_some();
         self.counters.dels(guard, hit as u64, !hit as u64);
         collect(guard, retired);
@@ -1278,13 +1274,7 @@ impl Cache {
         let mut now = Now::new(self);
         while keys.peek().is_some() {
             let mut run: [(u64, &[u8]); WRITE_RUN] = [(0, &[]); WRITE_RUN];
-            let (at, n) = self.locate_run(&mut run, &mut keys, &guard);
-            self.warm_run(
-                &at,
-                run[..n].iter().map(|r| r.0),
-                Entry::prefetch_rest,
-                &guard,
-            );
+            let (at, n) = self.take_run(&mut run, &mut keys, Entry::prefetch_rest, &guard);
             let mut found: [Option<Taken<'_>>; WRITE_RUN] = [const { None }; WRITE_RUN];
             let (mut got, mut stop, mut i) = (0, false, 0);
             while i < n && !stop {
@@ -1341,8 +1331,7 @@ impl Cache {
         let mut now = Now::new(self);
         while keys.peek().is_some() {
             let mut run: [(u64, &[u8]); WRITE_RUN] = [(0, &[]); WRITE_RUN];
-            let (at, n) = self.locate_run(&mut run, &mut keys, &guard);
-            self.warm_run(&at, run[..n].iter().map(|r| r.0), |_| (), &guard);
+            let (at, n) = self.take_run(&mut run, &mut keys, |_| (), &guard);
             let mut found = 0u32;
             let mut left = Keys::first(n);
             while let Some((shard, same)) = at.take(&mut left) {
@@ -1364,13 +1353,15 @@ impl Cache {
         collect(&guard, retired);
     }
 
-    /// Take the next keys of `keys` into `run` with their hashes, and
-    /// prefetch their buckets: the shards they are in, and how many.
+    /// Take the next keys of `keys` into `run` with their hashes, and start
+    /// the misses of removing them ([`warm_run`](Self::warm_run), which
+    /// `rest` is for): the shards they are in, and how many.
     #[inline(always)]
-    fn locate_run<'k>(
+    fn take_run<'k>(
         &self,
         run: &mut [(u64, &'k [u8]); WRITE_RUN],
         keys: &mut impl Iterator<Item = &'k [u8]>,
+        rest: impl Fn(&Entry),
         guard: &epoch::Guard,
     ) -> (Shards, usize) {
         let mut at = Shards::new();
@@ -1383,6 +1374,7 @@ impl Cache {
             *r = (hash, k);
             n += 1;
         }
+        self.warm_run(&at, run[..n].iter().map(|r| r.0), rest, guard);
         (at, n)
     }
 
@@ -2185,9 +2177,10 @@ const FLUSH_BYTES: usize = 128 << 10;
 const FLUSH_SMALL: usize = 16;
 
 thread_local! {
-    /// Small entries, large entries and the bytes of the large ones this
-    /// thread has retired since its last flush.
-    static RETIRED: Cell<(usize, usize, usize)> = const { Cell::new((0, 0, 0)) };
+    /// What this thread has retired since its last flush.
+    static RETIRED: Cell<Retired> = const {
+        Cell::new(Retired { small: 0, large: 0, large_bytes: 0 })
+    };
 }
 
 /// Seal this thread's retired entries and free those of its earlier
@@ -2207,18 +2200,11 @@ fn collect(guard: &epoch::Guard, retired: Retired) {
     if retired.small + retired.large == 0 {
         return;
     }
-    let (small, n, b) = RETIRED.with(|r| {
-        let (small, n, b) = r.get();
-        let t = (
-            small + retired.small,
-            n + retired.large,
-            b + retired.large_bytes,
-        );
-        r.set(t);
-        t
-    });
-    if small >= FLUSH_SMALL || n >= FLUSH_ENTRIES || b >= FLUSH_BYTES {
-        RETIRED.with(|r| r.set((0, 0, 0)));
+    let mut all = RETIRED.get();
+    all += retired;
+    RETIRED.set(all);
+    if all.small >= FLUSH_SMALL || all.large >= FLUSH_ENTRIES || all.large_bytes >= FLUSH_BYTES {
+        RETIRED.set(Retired::default());
         guard.flush();
         slab::yield_thread_cache();
     }
@@ -2337,6 +2323,15 @@ mod tests {
         );
     }
 
+    /// What the background thread does to empty spans: move entries out of
+    /// them, free what that retired and give the spans back.
+    fn empty_spans(c: &Cache) {
+        c.relocate();
+        epoch::pin().flush();
+        slab::flush_thread_cache();
+        c.settle();
+    }
+
     /// Delete nine entries in ten, then let the slab act while a reader
     /// checks the tenths that stay: they are moved out of the spans the
     /// slab evacuates, intact and readable all the while. Returns how many
@@ -2379,10 +2374,7 @@ mod tests {
         // keep at it until the slab has acted.
         for _ in 0..500 {
             c.rebalance();
-            c.relocate();
-            epoch::pin().flush();
-            slab::flush_thread_cache();
-            c.settle();
+            empty_spans(&c);
             if slab::usage().evacuating == 0 && moved() > 0 {
                 break;
             }
@@ -2494,10 +2486,7 @@ mod tests {
             let mut low = full;
             for _ in 0..3_000 {
                 c.rebalance();
-                c.relocate();
-                epoch::pin().flush();
-                slab::flush_thread_cache();
-                c.settle();
+                empty_spans(&c);
                 low = low.min(slab::usage().mapped);
                 if low + (100 << 20) < full {
                     break;
@@ -2596,10 +2585,7 @@ mod tests {
                     }
                     c.rebalance();
                     for _ in 0..4 {
-                        c.relocate();
-                        epoch::pin().flush();
-                        slab::flush_thread_cache();
-                        c.settle();
+                        empty_spans(&c);
                     }
                     if tick >= 40 {
                         least = least.min(c.used_bytes() >> 20);
@@ -2692,11 +2678,8 @@ mod tests {
                 let c = Cache::for_tests(32 << 20, 4);
                 let tend = || {
                     c.rebalance();
-                    c.relocate();
                     while c.migrate() {}
-                    epoch::pin().flush();
-                    slab::flush_thread_cache();
-                    c.settle();
+                    empty_spans(&c);
                 };
                 for i in 0..600_000u32 {
                     c.set(&i.to_be_bytes(), b"12345678").unwrap();
@@ -3176,10 +3159,6 @@ mod tests {
         assert_eq!(s.expired, 2);
     }
 
-    /// Batches longer than a run, over several shards: every shard's
-    /// writes are made in the order given, so the last write of a key wins
-    /// wherever it falls, and each DEL answers as it would alone (a key
-    /// deleted twice is found once), in order.
     #[test]
     fn getdel_while_decides_in_order() {
         let c = Cache::for_tests(1 << 20, 4);
@@ -3232,6 +3211,10 @@ mod tests {
         assert_eq!((s.del_hits, s.del_misses), (30, 2));
     }
 
+    /// Batches longer than a run, over several shards: every shard's
+    /// writes are made in the order given, so the last write of a key wins
+    /// wherever it falls, and each DEL answers as it would alone (a key
+    /// deleted twice is found once), in order.
     #[test]
     fn batches_grouped_by_shard_keep_order() {
         let c = Cache::for_tests(1 << 20, 4);
@@ -3751,8 +3734,6 @@ mod tests {
         assert_eq!(deadline(0, || unreachable!()), 0);
     }
 
-    /// The crawler reclaims expired entries nobody reads, and a cache
-    /// without TTLs gives it nothing to do.
     /// Once `rebalance` has shrunk the shards, an entry is checked against
     /// what they hold now: one that fit only the first budget is refused,
     /// rather than stored at the cost of every other entry of its shard.
@@ -3780,12 +3761,7 @@ mod tests {
     fn a_squeezed_budget_comes_back_for_large_entries() {
         alone("a_squeezed_budget_comes_back_for_large_entries", || {
             let c = Cache::for_tests(64 << 20, 4);
-            let squeezed = 32 << 20;
-            c.budget.store(squeezed, Relaxed);
-            c.per_shard.store(squeezed / 4, Relaxed);
-            for s in c.shards.iter() {
-                s.set_capacity(squeezed / 4);
-            }
+            c.set_budget(32 << 20);
             let (fits, whole) = (vec![1u8; 3 << 20], vec![1u8; 10 << 20]);
             assert!(c.set(b"whole", &whole).is_err());
             for i in 0..200u32 {
@@ -3799,6 +3775,8 @@ mod tests {
         });
     }
 
+    /// The crawler reclaims expired entries nobody reads, and a cache
+    /// without TTLs gives it nothing to do.
     #[test]
     fn crawler_reclaims_unread_expired_entries() {
         let c = Cache::for_tests(64 << 20, 4);

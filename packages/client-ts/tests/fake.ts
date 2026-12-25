@@ -9,7 +9,8 @@ import {
 import { isSame } from "../src/transport";
 import {
   decodeIncr,
-  encodeRawFrame,
+  EMPTY,
+  encodePingFrame,
   encodeReplies,
   HEADER_LEN,
   Op,
@@ -17,8 +18,11 @@ import {
   type Reply,
 } from "../src/wire";
 
-const EMPTY = new Uint8Array(0);
 const utf8 = new TextDecoder();
+
+function reply(status: Status, body: Uint8Array = EMPTY): Reply {
+  return { status, body };
+}
 
 /** A `u64` read off a body, exact below 2^53. */
 function readU64(r: Reader): number {
@@ -70,7 +74,7 @@ export class Fake implements Transport {
   }
 
   async ping(): Promise<void> {
-    await this.request(encodeRawFrame(Op.Ping, EMPTY));
+    await this.request(encodePingFrame());
   }
 
   request(frame: Uint8Array, to?: ServerId): Promise<Reply> {
@@ -89,13 +93,9 @@ export class Fake implements Transport {
       for (let i = 0; i < n; i++) replies.push(this.item(r.u8(), r.blob()));
       r.finish();
       if (this.miscount) replies.pop();
-      return Promise.resolve({
-        status: Status.Ok,
-        body: encodeReplies(replies),
-      });
+      return Promise.resolve(reply(Status.Ok, encodeReplies(replies)));
     }
-    if (op === Op.Ping)
-      return Promise.resolve({ status: Status.Ok, body: EMPTY });
+    if (op === Op.Ping) return Promise.resolve(reply(Status.Ok));
     return Promise.resolve(this.item(op, body));
   }
 
@@ -111,17 +111,17 @@ export class Fake implements Transport {
       const n =
         (this.counters.get(key) ?? 0) + (op === Op.Incr ? delta : -delta);
       this.counters.set(key, n);
-      return { status: Status.Ok, body: u64Body(n) };
+      return reply(Status.Ok, u64Body(n));
     }
     if (op === Op.Expire || op === Op.Persist || op === Op.Ttl) {
       const at = op === Op.Expire ? 8 : 0;
       const key = utf8.decode(body.subarray(at));
-      if (!this.store.has(key)) return { status: Status.NotFound, body: EMPTY };
+      if (!this.store.has(key)) return reply(Status.NotFound);
       if (op === Op.Ttl) {
-        return { status: Status.Ok, body: u64Body(this.ttls.get(key) ?? 0) };
+        return reply(Status.Ok, u64Body(this.ttls.get(key) ?? 0));
       }
       this.ttls.set(key, op === Op.Expire ? readU64(new Reader(body)) : 0);
-      return { status: Status.Ok, body: EMPTY };
+      return reply(Status.Ok);
     }
     if (op === Op.Set || op === Op.SetEx || op === Op.SetXf || op === Op.Add) {
       const r = new Reader(body);
@@ -129,11 +129,10 @@ export class Fake implements Transport {
       if (op === Op.SetXf) this.windows.set(utf8.decode(body), r.u32());
       if (op === Op.Add) r.u32();
       const key = utf8.decode(r.blob());
-      if (op === Op.Add && this.store.has(key))
-        return { status: Status.Exists, body: EMPTY };
+      if (op === Op.Add && this.store.has(key)) return reply(Status.Exists);
       this.store.set(key, body.subarray(r.pos));
       this.ttls.set(key, ttl);
-      return { status: Status.Ok, body: EMPTY };
+      return reply(Status.Ok);
     }
     if (op === Op.LeaseSet) {
       const r = new Reader(body);
@@ -141,19 +140,16 @@ export class Fake implements Transport {
       for (let i = 0; i < 5; i++) r.u32();
       const key = utf8.decode(r.blob());
       this.store.set(key, body.subarray(r.pos));
-      return { status: Status.Ok, body: EMPTY };
+      return reply(Status.Ok);
     }
     const key = utf8.decode(body);
     const value = this.store.get(key);
     if (op === Op.Del) {
-      return {
-        status: this.store.delete(key) ? Status.Ok : Status.NotFound,
-        body: EMPTY,
-      };
+      return reply(this.store.delete(key) ? Status.Ok : Status.NotFound);
     }
     if (op === Op.GetDel) this.store.delete(key);
     return value === undefined
-      ? { status: Status.NotFound, body: EMPTY }
-      : { status: Status.Ok, body: value };
+      ? reply(Status.NotFound)
+      : reply(Status.Ok, value);
   }
 }

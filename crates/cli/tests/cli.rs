@@ -7,16 +7,27 @@ use std::time::Duration;
 
 use oxicache_server::{Cache, Options, Running, Server};
 
-async fn start(token: &[u8]) -> Running {
-    start_with(Options::new(token.to_vec())).await
+const SERVER_PEM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/tls/server.pem");
+const CA_PEM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/tls/ca.pem");
+
+fn cache(bytes: usize, shards: usize) -> Arc<Cache> {
+    let [bytes, shards] = [bytes, shards].map(|n| NonZeroUsize::new(n).unwrap());
+    Arc::new(Cache::new(bytes, shards))
 }
 
-async fn start_with(opts: Options) -> Running {
-    let cache = Arc::new(Cache::new(
-        NonZeroUsize::new(64 << 20).unwrap(),
-        NonZeroUsize::new(2).unwrap(),
-    ));
+fn start(token: &[u8]) -> Running {
+    start_with(cache(64 << 20, 2), Options::new(token.to_vec()))
+}
+
+fn start_with(cache: Arc<Cache>, opts: Options) -> Running {
     Server::bind("127.0.0.1:0".parse().unwrap(), cache, opts)
+        .unwrap()
+        .start()
+}
+
+/// The HTTP listener of `cache`.
+fn start_http(cache: Arc<Cache>, opts: Options) -> Running {
+    Server::bind_http("127.0.0.1:0".parse().unwrap(), cache, opts)
         .unwrap()
         .start()
 }
@@ -53,10 +64,7 @@ fn text(o: &Output) -> (String, String) {
 #[tokio::test(flavor = "multi_thread")]
 async fn over_a_unix_socket() {
     let path = std::env::temp_dir().join(format!("oxicache-cli-{}", std::process::id()));
-    let cache = Arc::new(Cache::new(
-        NonZeroUsize::new(1 << 20).unwrap(),
-        NonZeroUsize::MIN,
-    ));
+    let cache = cache(1 << 20, 1);
     let server = Server::bind_unix(&path, cache, Options::new("t"))
         .unwrap()
         .start();
@@ -76,7 +84,7 @@ async fn over_a_unix_socket() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn get_set_del() {
-    let server = start(b"t").await;
+    let server = start(b"t");
     let addr = server.local_addr().to_string();
     let env = [("OXICACHE_TOKEN", "t")];
     let out = cli(&["--addr", &addr, "set", "a", "1", "b", "2"], &env).await;
@@ -150,7 +158,7 @@ async fn get_set_del() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn errors_are_reported() {
-    let server = start(b"t").await;
+    let server = start(b"t");
     let addr = server.local_addr().to_string();
     let out = cli(&["--addr", &addr, "--token", "t", "set", "a"], &[]).await;
     assert!(!out.status.success());
@@ -174,7 +182,7 @@ async fn errors_are_reported() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn flags_take_precedence_over_env() {
-    let server = start(b"s3cret").await;
+    let server = start(b"s3cret");
     let addr = server.local_addr().to_string();
     let out = cli(
         &["--addr", &addr, "--token", "s3cret", "set", "k", "v"],
@@ -200,7 +208,7 @@ async fn flags_take_precedence_over_env() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn bench_runs() {
-    let server = start(b"t").await;
+    let server = start(b"t");
     let addr = server.local_addr().to_string();
     let out = cli(
         &[
@@ -238,7 +246,7 @@ async fn bench_runs() {
 /// present, every read hits however many writes there are.
 #[tokio::test(flavor = "multi_thread")]
 async fn bench_hit_ratio_counts_reads_only() {
-    let server = start(b"t").await;
+    let server = start(b"t");
     let addr = server.local_addr().to_string();
     let env = [("OXICACHE_TOKEN", "t")];
     let out = cli(&["--addr", &addr, "set", "bench:00000000", "v"], &env).await;
@@ -277,10 +285,8 @@ async fn bench_hit_ratio_counts_reads_only() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn tls_ca_connects_over_tls() {
-    const SERVER_PEM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/tls/server.pem");
-    const CA_PEM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/tls/ca.pem");
     let tls = oxicache_server::tls::server_config(std::path::Path::new(SERVER_PEM)).unwrap();
-    let server = start_with(Options::new(b"t".to_vec()).tls(Some(tls))).await;
+    let server = start_with(cache(64 << 20, 2), Options::new("t").tls(Some(tls)));
     let port = server.local_addr().port();
     let env = [("OXICACHE_TOKEN", "t")];
     // `localhost` resolves to ::1 too on many hosts; the CLI tries each address.
@@ -313,7 +319,7 @@ async fn tls_ca_connects_over_tls() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn set_takes_a_ttl() {
-    let server = start(b"t").await;
+    let server = start(b"t");
     let addr = server.local_addr().to_string();
     let env = [("OXICACHE_TOKEN", "t")];
     let out = cli(&["--addr", &addr, "set", "--ttl", "200ms", "a", "1"], &env).await;
@@ -336,7 +342,7 @@ async fn set_takes_a_ttl() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn set_takes_an_early_refresh_window() {
-    let server = start(b"t").await;
+    let server = start(b"t");
     let addr = server.local_addr().to_string();
     let env = [("OXICACHE_TOKEN", "t")];
     let set = ["--addr", &addr, "set", "--ttl", "1h", "--early", "10ms"];
@@ -366,17 +372,11 @@ async fn set_takes_an_early_refresh_window() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn stats_reads_the_http_metrics() {
-    let cache = Arc::new(Cache::new(
-        NonZeroUsize::new(64 << 20).unwrap(),
-        NonZeroUsize::new(2).unwrap(),
-    ));
-    let opts = Options::new(b"t".to_vec());
-    let tcp = Server::bind("127.0.0.1:0".parse().unwrap(), cache.clone(), opts.clone())
-        .unwrap()
-        .start();
-    let http = Server::bind_http("127.0.0.1:0".parse().unwrap(), cache, opts)
-        .unwrap()
-        .start();
+    let cache = cache(64 << 20, 2);
+    // A clone shares the metrics, which the HTTP listener serves.
+    let opts = Options::new("t");
+    let tcp = start_with(cache.clone(), opts.clone());
+    let http = start_http(cache, opts);
     let addr = tcp.local_addr().to_string();
     let http_addr = http.local_addr().to_string();
     let env = [("OXICACHE_TOKEN", "t")];
@@ -430,17 +430,11 @@ async fn stats_reads_the_http_metrics() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn hot_names_the_hot_key() {
-    let cache = Arc::new(Cache::new(
-        NonZeroUsize::new(64 << 20).unwrap(),
-        NonZeroUsize::new(2).unwrap(),
-    ));
-    let opts = Options::new(b"t".to_vec());
-    let tcp = Server::bind("127.0.0.1:0".parse().unwrap(), cache.clone(), opts.clone())
-        .unwrap()
-        .start();
-    let http = Server::bind_http("127.0.0.1:0".parse().unwrap(), cache, opts)
-        .unwrap()
-        .start();
+    let cache = cache(64 << 20, 2);
+    // A clone shares the metrics, which the HTTP listener serves.
+    let opts = Options::new("t");
+    let tcp = start_with(cache.clone(), opts.clone());
+    let http = start_http(cache, opts);
     let http_addr = http.local_addr().to_string();
     let env = [
         ("OXICACHE_TOKEN", "t"),
@@ -469,20 +463,8 @@ async fn hot_names_the_hot_key() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn stats_over_tls() {
-    const SERVER_PEM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/tls/server.pem");
-    const CA_PEM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/tls/ca.pem");
     let tls = oxicache_server::tls::server_config(std::path::Path::new(SERVER_PEM)).unwrap();
-    let cache = Arc::new(Cache::new(
-        NonZeroUsize::new(64 << 20).unwrap(),
-        NonZeroUsize::new(2).unwrap(),
-    ));
-    let http = Server::bind_http(
-        "127.0.0.1:0".parse().unwrap(),
-        cache,
-        Options::new(b"t".to_vec()).tls(Some(tls)),
-    )
-    .unwrap()
-    .start();
+    let http = start_http(cache(64 << 20, 2), Options::new("t").tls(Some(tls)));
     let http_addr = format!("localhost:{}", http.local_addr().port());
     let out = cli(
         &["--tls-ca", CA_PEM, "stats", "--http-addr", &http_addr],
@@ -524,17 +506,7 @@ async fn bench_refuses_zero_sizes() {
 /// Sets that store nothing are not a rate, in batches as one by one.
 #[tokio::test(flavor = "multi_thread")]
 async fn bench_fails_when_its_sets_are_refused() {
-    let cache = Arc::new(Cache::new(
-        NonZeroUsize::new(64 << 10).unwrap(),
-        NonZeroUsize::MIN,
-    ));
-    let server = Server::bind(
-        "127.0.0.1:0".parse().unwrap(),
-        cache,
-        Options::new(b"t".to_vec()),
-    )
-    .unwrap()
-    .start();
+    let server = start_with(cache(64 << 10, 1), Options::new("t"));
     let addr = server.local_addr().to_string();
     for batch in ["1", "2"] {
         let args = [
@@ -578,17 +550,7 @@ async fn bench_refuses_a_write_ratio_that_is_no_fraction() {
 /// taken out of the cache.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_item_leaves_the_others_their_answers() {
-    let cache = Arc::new(Cache::new(
-        NonZeroUsize::new(256 << 20).unwrap(),
-        NonZeroUsize::new(1).unwrap(),
-    ));
-    let server = Server::bind(
-        "127.0.0.1:0".parse().unwrap(),
-        cache,
-        Options::new(b"t".to_vec()),
-    )
-    .unwrap()
-    .start();
+    let server = start_with(cache(256 << 20, 1), Options::new("t"));
     let addr = server.local_addr().to_string();
     let env = [("OXICACHE_TOKEN", "t")];
     let c = oxicache_client::Cluster::connect([addr.clone()], "t")
@@ -609,17 +571,7 @@ async fn a_failed_item_leaves_the_others_their_answers() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_value_the_server_refuses_is_named() {
-    let cache = Arc::new(Cache::new(
-        NonZeroUsize::new(64 << 10).unwrap(),
-        NonZeroUsize::new(1).unwrap(),
-    ));
-    let server = Server::bind(
-        "127.0.0.1:0".parse().unwrap(),
-        cache,
-        Options::new(b"t".to_vec()),
-    )
-    .unwrap()
-    .start();
+    let server = start_with(cache(64 << 10, 1), Options::new("t"));
     let addr = server.local_addr().to_string();
     let big = "x".repeat(100 << 10);
     let args = ["--addr", &addr, "set", "small", "1", "big", &big];
@@ -633,7 +585,7 @@ async fn a_value_the_server_refuses_is_named() {
 /// `oxicache-cli get .. | head -1` is no crash.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reader_that_hangs_up_is_not_an_error() {
-    let server = start(b"t").await;
+    let server = start(b"t");
     let addr = server.local_addr().to_string();
     let out = tokio::task::spawn_blocking(move || {
         let (reader, writer) = std::io::pipe().unwrap();
@@ -655,7 +607,7 @@ async fn a_reader_that_hangs_up_is_not_an_error() {
 /// does not end the process before the other keys' answers are printed.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_error_that_cannot_be_written_costs_no_answer() {
-    let server = start(b"t").await;
+    let server = start(b"t");
     let addr = server.local_addr().to_string();
     let env = [("OXICACHE_TOKEN", "t"), ("OXICACHE_ADDR", &addr)];
     let set = cli(&["set", "text", "x"], &env).await;

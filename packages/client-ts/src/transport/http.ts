@@ -8,6 +8,7 @@ import {
   ClosedError,
   deadline,
   IdentityError,
+  isAnswer,
   isSame,
   MovedError,
   SILENCE_MS,
@@ -93,8 +94,14 @@ const PATH: Readonly<Record<Op, string>> = {
   [Op.Decr]: "/decr",
 };
 
-/** HTTP status codes the server uses for each frame status. */
+/** The frame status of each HTTP status code the server uses, but for 200 and
+ * the 404 of a missing key. */
 const STATUS: Readonly<Record<number, Status>> = {
+  // A LEASEGET's two other answers: the lease won, or a wait.
+  202: Status.Lease,
+  409: Status.Retry,
+  // An ADD's other answer: the key is cached.
+  412: Status.Exists,
   400: Status.BadRequest,
   401: Status.Unauthorized,
   404: Status.UnknownOp,
@@ -144,16 +151,11 @@ function identityOf(res: Response): Identity | null {
 
 /** What a response says; an error of its own for one that no server gives. */
 function replyOf(res: Response, body: Uint8Array): Reply | StatusError {
-  // A LEASEGET's two other answers: the lease won, or a wait.
-  if (res.status === 202) return { status: Status.Lease, body };
-  if (res.status === 409) return { status: Status.Retry, body };
-  // An ADD's other answer: the key is cached.
-  if (res.status === 412) return { status: Status.Exists, body };
-  if (res.ok) return { status: Status.Ok, body };
   // An empty 404 is the key's absence; an unknown path's 404 has a message.
   if (res.status === 404 && body.length === 0)
     return { status: Status.NotFound, body };
-  const status = STATUS[res.status];
+  const status = STATUS[res.status] ?? (res.ok ? Status.Ok : undefined);
+  if (status !== undefined && isAnswer(status)) return { status, body };
   const message = utf8.decode(body);
   if (status === undefined)
     throw new Error(`server returned HTTP ${res.status}: ${message}`);

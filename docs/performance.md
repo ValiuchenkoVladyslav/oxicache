@@ -5861,3 +5861,47 @@ A bounds check never fails, so it is predicted and costs little. What went:
 - Miri finds no undefined behaviour in 18 of the engine's tests that go through what changed, among them the
   vector compare of `run.rs`, the packed maximum of ghosts and the closing of a queue's holes. Four more ran
   into a limit of 2.5 minutes or longer without a finding. The rest were not tried this time.
+
+## The same code, simpler, and what its dependencies could give (2026-12-25)
+
+Engine, server, clients and their tests say the same in some 800 lines less. Nothing was to become slower: the 31
+scenarios of `bench/engine` and `bench/frames` are between −2.0 % (`batch16`) and +0.3 % (`churn`, where a build
+against itself differs by as much) in instructions, all answers and the hit ratios are the same. A whole server
+under load is level with the one before: CPU of a request −2.0 % (−4.3 to +2.6) for GETs, 16 in flight on each of
+64 connections, −0.4 % (−3.2 to +2.7) for batches of 16.
+
+The client and the wire crate take their locks from `parking_lot` now, as the engine and the server did. One place
+had to change for it. The client has a lock for each of 64 parts of the keys, held while a write is queued to all
+zones (`Turns`). One of `std` is 8 bytes, one of `parking_lot` a single one, so all 64 came to lie on one or two
+lines. Median of 15 rounds, ns, all threads writing without a pause:
+
+| threads | what | `std` | packed | a line each |
+|---|---|---|---|---|
+| 4 | lock and unlock | 146 | 178 | 58 |
+| 4 | with the two shared locks a write takes | 879 | 1018 | 853 |
+| 2 | with the two shared locks a write takes | 436 | 551 | 425 |
+
+They have a line each. With one thread, or a microsecond of other work for each write, all three are level.
+
+### Features of the dependencies
+
+`tracing` and `tracing-subscriber` go without `attributes`, `tracing-log` and `smallvec`, which nothing here uses:
+3 crates and 20 KB less, the log is the same.
+
+| tried and dropped | result |
+|---|---|
+| `tokio` with `parking_lot`, for the client | CPU of a request −0.3 to −7.5 %, none shown; 5 more crates |
+| `io-uring` with `direct-syscall` | not shown |
+| `rapidhash` with `unsafe` | level in 31 scenarios |
+| Profile-guided, trained on the binary protocol | wall time mostly level; HTTP, not in the training, +106 to +165 % instructions |
+| `arc-swap` for the client's view and link | CPU of a GET −0.0 % (−0.8 to +0.8) |
+
+### Found, not changed
+
+A TLS handshake costs the server about 800 µs, most of it P-384. `rustls` ranks that above X25519 whenever both
+sides have it, in whatever order they list them: listing X25519 first only adds a round trip. Without P-384 on
+either side it is about 130 µs, with `aws-lc-rs` and a post-quantum key exchange about 150.
+
+`FrameWriter` splits its chunk at each body that it queues by reference, which costs an allocation and atomics.
+Ranges into the chunk do without: −7 to −18 % of the server's own code for values of 2,000 bytes. With the kernel's
+part, nothing is shown for GETs of 4 KiB (+0.6 %, −2.7 to +2.6).

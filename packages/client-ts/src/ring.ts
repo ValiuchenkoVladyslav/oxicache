@@ -79,17 +79,9 @@ export class Ring {
       }
     }
     points.sort((a, b) => a.h - b.h || compare(a.name, b.name));
-    this.hashes = new Uint32Array(points.length);
-    this.owners = new Uint32Array(points.length);
-    let n = 0;
-    for (const p of points) {
-      if (n > 0 && this.hashes[n - 1] === p.h) continue;
-      this.hashes[n] = p.h;
-      this.owners[n] = p.node;
-      n++;
-    }
-    this.hashes = this.hashes.subarray(0, n);
-    this.owners = this.owners.subarray(0, n);
+    const kept = points.filter((p, i) => p.h !== points[i - 1]?.h);
+    this.hashes = Uint32Array.from(kept, (p) => p.h);
+    this.owners = Uint32Array.from(kept, (p) => p.node);
   }
 
   /**

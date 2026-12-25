@@ -11,9 +11,11 @@
 //! The TypeScript client's `src/missed.ts` does the same.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
+
+use parking_lot::{Mutex, MutexGuard};
 
 use crate::ring;
 use crate::route::Ticket;
@@ -86,7 +88,7 @@ impl Changes {
     /// The bit of `server`, up to 32 of them. Those after them have none, and what
     /// they missed is deleted once more than it has to be.
     pub(crate) fn bit(&self, server: &str) -> u32 {
-        let mut bits = self.bits.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut bits = self.bits.lock();
         let next = 1u32.checked_shl(bits.len() as u32).unwrap_or(0);
         *bits.entry(server.into()).or_insert(next)
     }
@@ -95,7 +97,7 @@ impl Changes {
     fn at(&self, key: &[u8]) -> (u32, MutexGuard<'_, Option<Change>>) {
         let hash = ring::hash(key);
         let place = &self.places[hash as usize % PLACES];
-        (hash, place.lock().unwrap_or_else(PoisonError::into_inner))
+        (hash, place.lock())
     }
 
     /// `key` is being changed: `replaced` if nothing is left of its old value
@@ -193,15 +195,11 @@ fn size(key: &[u8]) -> usize {
 }
 
 impl Missed {
-    fn list(&self) -> MutexGuard<'_, List> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
     /// `server` missed `key`. The last change is the one that counts, whichever
     /// failed first. For want of room those that are not `here` any more are
     /// forgotten: they may never come back.
     pub(crate) fn add(&self, server: &str, key: &[u8], miss: Miss, here: impl Fn(&str) -> bool) {
-        let mut list = self.list();
+        let mut list = self.0.lock();
         let list = &mut *list;
         if let Some(known) = list
             .servers
@@ -248,14 +246,14 @@ impl Missed {
 
     /// Whether `server` missed `key`.
     pub(crate) fn has(&self, server: &str, key: &[u8]) -> bool {
-        let list = self.list();
+        let list = self.0.lock();
         let server = list.servers.get(server);
         server.is_some_and(|s| s.keys.contains_key(key))
     }
 
     /// Take `key` off the list of `server`, if it is on it.
     pub(crate) fn forget(&self, server: &str, key: &[u8]) -> Option<Miss> {
-        let mut list = self.list();
+        let mut list = self.0.lock();
         let miss = list.servers.get_mut(server)?.keys.remove(key)?;
         list.size -= size(key);
         Some(miss)
@@ -263,14 +261,15 @@ impl Missed {
 
     /// How many keys `server` missed.
     pub(crate) fn len(&self, server: &str) -> usize {
-        self.list().servers.get(server).map_or(0, |s| s.keys.len())
+        let list = self.0.lock();
+        list.servers.get(server).map_or(0, |s| s.keys.len())
     }
 
     /// Whether a task is to be started for what `server` missed: there is
     /// something, and none is at it. The one that is, or will be, holds `ticket`
     /// until it has tried.
     pub(crate) fn begin(&self, server: &str, ticket: &Arc<Ticket>) -> bool {
-        let mut list = self.list();
+        let mut list = self.0.lock();
         let Some(server) = list.servers.get_mut(server) else {
             return false;
         };
@@ -284,7 +283,7 @@ impl Missed {
     /// What `flush` waits for until the task from [`begin`](Self::begin), which
     /// asks, has tried.
     pub(crate) fn tickets(&self, server: &str) -> Vec<Arc<Ticket>> {
-        let mut list = self.list();
+        let mut list = self.0.lock();
         let of = list.servers.get_mut(server);
         of.map_or_else(Vec::new, |of| std::mem::take(&mut of.tickets))
     }
@@ -292,7 +291,7 @@ impl Missed {
     /// Take some off the list of `server`; `None` if nothing is left. Then, if
     /// it is the task from [`begin`](Self::begin) that asks, it is over.
     pub(crate) fn take(&self, server: &str, task: bool) -> Option<Chunk> {
-        let mut list = self.list();
+        let mut list = self.0.lock();
         let list = &mut *list;
         let of = list.servers.get_mut(server)?;
         let (mut keys, mut bytes) = (Vec::new(), 0);
@@ -316,7 +315,7 @@ impl Missed {
 
     /// The task from [`begin`](Self::begin) gives up on what is left.
     pub(crate) fn end(&self, server: &str) {
-        let tickets = self.list().servers.get_mut(server).map(|of| {
+        let tickets = self.0.lock().servers.get_mut(server).map(|of| {
             of.replaying = false;
             std::mem::take(&mut of.tickets)
         });
@@ -326,7 +325,7 @@ impl Missed {
 
     /// The servers that missed something.
     pub(crate) fn servers(&self) -> Vec<Box<str>> {
-        self.list().servers.keys().cloned().collect()
+        self.0.lock().servers.keys().cloned().collect()
     }
 }
 
@@ -398,7 +397,7 @@ mod tests {
             missed.add("s", b"k", miss(&changes), |_| true);
         }
         missed.add("t", b"k", miss(&changes), |_| true);
-        assert_eq!(missed.list().size, 2 * size(b"k"));
+        assert_eq!(missed.0.lock().size, 2 * size(b"k"));
         let chunk = missed.take("s", false).unwrap();
         assert_eq!(chunk.len(), 1);
         assert!(missed.take("s", false).is_none());
@@ -418,7 +417,7 @@ mod tests {
         for i in 0..9 {
             missed.add("s", &[&long[..], &[i]].concat(), miss(&changes), |_| true);
         }
-        let list = |f: fn(&List) -> usize| f(&missed.list());
+        let list = |f: fn(&List) -> usize| f(&missed.0.lock());
         assert_eq!(list(|l| l.servers["s"].keys.len()), 3);
         assert!(list(|l| l.size) <= MISSED_MAX);
         // There is room again once some were dealt with.
@@ -442,6 +441,6 @@ mod tests {
         }
         missed.add("here", &key(3), miss(&changes), |name| name != "gone");
         assert_eq!((missed.len("here"), missed.len("gone")), (2, 0));
-        assert_eq!(missed.list().size, 2 * size(&key(0)));
+        assert_eq!(missed.0.lock().size, 2 * size(&key(0)));
     }
 }

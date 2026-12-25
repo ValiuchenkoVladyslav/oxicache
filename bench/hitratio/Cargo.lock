@@ -133,6 +133,7 @@ dependencies = [
  "lz4_flex",
  "murmur3",
  "oxicache-wire",
+ "parking_lot",
  "rmp-serde",
  "rustls",
  "rustls-pki-types",
@@ -160,6 +161,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "libc",
+ "parking_lot",
  "thiserror",
  "tokio",
 ]

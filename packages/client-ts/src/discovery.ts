@@ -32,7 +32,13 @@ export interface Discovery {
 const LOOKUP_GAP_MS = 5_000;
 
 /** The longest `setTimeout` waits; past it, it does not wait at all. */
-const MAX_TIMEOUT_MS = 2 ** 31 - 1;
+export const MAX_TIMEOUT_MS = 2 ** 31 - 1;
+
+/** Have `timer` be no reason for the process to stay. Where timers are numbers
+ * there is no process to keep. */
+export function unref(timer: ReturnType<typeof setTimeout>): void {
+  (timer as { unref?: () => void }).unref?.();
+}
 
 /** What an answer changes. */
 export interface Change {
@@ -162,9 +168,7 @@ export class Watcher {
       () => this.look(scheduled),
       Math.max(0, Math.min(soon, this.due) - performance.now()),
     );
-    // Watching is no reason for the process to stay. Where timers are numbers
-    // there is no process to keep.
-    (this.timer as { unref?: () => void }).unref?.();
+    unref(this.timer);
   }
 
   private async look(scheduled: boolean): Promise<void> {

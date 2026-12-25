@@ -1,24 +1,21 @@
 //! Values above a client's threshold are stored compressed, and every client
 //! reads them. What is stored is looked up in the server's own cache.
 
-use std::num::NonZeroUsize;
+mod common;
+
 use std::sync::Arc;
 use std::time::Duration;
 
-use oxicache_client::{Batch, Cluster, Lease, Tcp};
-use oxicache_server::{Cache, Options, Running, Server};
+use oxicache_client::{Batch, Cluster, Lease};
+use oxicache_server::{Cache, Running, Server};
+
+use common::{alike, any, cache, opts};
 
 const MARK: u8 = 0xc1;
 
 fn serve() -> (Running, Arc<Cache>) {
-    let cache = Arc::new(Cache::new(
-        NonZeroUsize::new(16 << 20).unwrap(),
-        NonZeroUsize::new(1).unwrap(),
-    ));
-    let opts = Options::new(b"t".to_vec());
-    let server = Server::bind("127.0.0.1:0".parse().unwrap(), cache.clone(), opts)
-        .unwrap()
-        .start();
+    let cache = cache(16, 1);
+    let server = Server::bind(any(), cache.clone(), opts()).unwrap().start();
     (server, cache)
 }
 
@@ -27,8 +24,7 @@ async fn connect(
     servers: impl IntoIterator<Item = &(Running, Arc<Cache>)>,
     above: Option<usize>,
 ) -> Cluster {
-    let servers = servers.into_iter().map(|(s, _)| s.local_addr());
-    let mut builder = Cluster::builder(servers, |_, _| Tcp::new("t"));
+    let mut builder = alike(servers.into_iter().map(|(s, _)| s.local_addr()));
     if let Some(bytes) = above {
         builder = builder.compress_above(bytes);
     }

@@ -12,10 +12,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, PoisonError, RwLock, Weak};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use oxicache_wire::{self as wire, Op, Status};
+use parking_lot::RwLock;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::{Mutex, Notify, watch};
@@ -284,6 +285,14 @@ pub(crate) struct Seat {
     pub(crate) node: Arc<Node>,
 }
 
+impl Seat {
+    /// Whether it is still this server that is at the address.
+    pub(crate) fn is_there(&self) -> bool {
+        let who = self.node.client.who();
+        who.is_some_and(|who| who.number == self.who)
+    }
+}
+
 /// The servers that split the keys of one copy, and the ring over them.
 pub(crate) struct Zone {
     pub(crate) name: Box<str>,
@@ -367,6 +376,11 @@ impl View {
         self.seats.iter().find(|s| &*s.name == name)
     }
 
+    /// The place of the zone called `name`.
+    pub(crate) fn zone(&self, name: &str) -> Option<usize> {
+        self.zones.iter().position(|z| &*z.name == name)
+    }
+
     /// The addresses at which nobody ever said who they are.
     pub(crate) fn unknown(&self) -> impl Iterator<Item = &Addr> {
         let nodes = self.nodes.iter().filter(|n| n.client.who().is_none());
@@ -404,6 +418,15 @@ pub(crate) struct Inner {
     pub(crate) missed: Missed,
 }
 
+/// Add `seat` to `seats` if it is not among them; whether it was not.
+fn add(seats: &mut Vec<Arc<Seat>>, seat: &Arc<Seat>) -> bool {
+    let is_new = !seats.iter().any(|s| Arc::ptr_eq(s, seat));
+    if is_new {
+        seats.push(seat.clone());
+    }
+    is_new
+}
+
 /// Where a request for a key goes in a zone.
 pub(crate) struct Place<'a> {
     /// Its place in the zone.
@@ -429,7 +452,7 @@ impl Inner {
     }
 
     pub(crate) fn with_view<T>(&self, f: impl FnOnce(&Arc<View>) -> T) -> T {
-        f(&self.view.read().unwrap_or_else(PoisonError::into_inner))
+        f(&self.view.read())
     }
 
     /// The server `key` belongs to in `zone`, up or not, and its place there.
@@ -500,8 +523,7 @@ impl Inner {
             let mut missed = at == HOME && self.missed.has(&seat.name, key);
             zone.locate(key, |i| {
                 let seat = &zone.seats[i];
-                if missed && !skipped[start..].iter().any(|s| Arc::ptr_eq(s, seat)) {
-                    skipped.push(seat.clone());
+                if missed && add(skipped, seat) {
                     missed = self.missed.has(&seat.name, key);
                 }
                 !missed || skipped.len() - start == zone.seats.len()
@@ -510,11 +532,9 @@ impl Inner {
         }
         let (at, seat) = self.seat(zone, key)?;
         // From the first on the ring to that one.
-        let start = skipped.len();
         zone.locate(key, |i| {
-            let seat = &zone.seats[i];
-            if i != at && !skipped[start..].iter().any(|s| Arc::ptr_eq(s, seat)) {
-                skipped.push(seat.clone());
+            if i != at {
+                add(skipped, &zone.seats[i]);
             }
             i == at
         });
@@ -538,12 +558,10 @@ impl Inner {
     ) -> Option<(usize, &'a Arc<Seat>)> {
         let zone = view.zones.get(HOME)?;
         let is_it = |seat: &Seat| seat.name != down.name && seat.node.is_up() && has(seat);
-        let start = skipped.len();
         let at = zone.locate(key, |i| {
             let seat = &zone.seats[i];
-            let is_new = !skipped[start..].iter().any(|s| Arc::ptr_eq(s, seat));
-            if seat.name != down.name && !seat.node.is_up() && is_new {
-                skipped.push(seat.clone());
+            if seat.name != down.name && !seat.node.is_up() {
+                add(skipped, seat);
             }
             is_it(seat)
         });
@@ -553,13 +571,14 @@ impl Inner {
 
     /// The servers of the zone of `seat` that `key` would go to before it.
     pub(crate) fn passed(&self, view: &View, seat: &Seat, key: &[u8]) -> Vec<Arc<Seat>> {
-        let mut passed: Vec<Arc<Seat>> = Vec::new();
-        if let Some(zone) = view.zones.iter().find(|z| z.name == seat.zone) {
+        let mut passed = Vec::new();
+        if let Some(at) = view.zone(&seat.zone) {
+            let zone = &view.zones[at];
             zone.locate(key, |i| {
                 let other = &zone.seats[i];
                 let is_it = other.name == seat.name;
-                if !is_it && !passed.iter().any(|s| Arc::ptr_eq(s, other)) {
-                    passed.push(other.clone());
+                if !is_it {
+                    add(&mut passed, other);
                 }
                 is_it
             });
@@ -574,9 +593,9 @@ impl Inner {
         if zones.len() < 2 {
             return 0;
         }
-        let given = |name: &str| zones.iter().position(|z| &*z.name == name);
+        let given = self.zone.as_deref().and_then(|name| view.zone(name));
         // Before any was timed, the home zone.
-        self.zone.as_deref().and_then(given).unwrap_or_else(|| {
+        given.unwrap_or_else(|| {
             let up = (0..zones.len()).filter(|&at| zones[at].is_up());
             up.min_by_key(|&at| zones[at].fastest()).unwrap_or(HOME)
         })
@@ -620,6 +639,13 @@ impl Inner {
         self.news.notify_one();
     }
 
+    /// The place `node` has on a ring; `None` if it is another server by now: that
+    /// one missed something else.
+    fn seat_at(&self, node: &Node) -> Option<Arc<Seat>> {
+        let seat = self.with_view(|v| v.seat_of(node).cloned());
+        seat.filter(|seat| seat.is_there())
+    }
+
     /// Feed one call's outcome to the failure policy.
     pub(crate) fn note<T>(self: &Arc<Self>, node: &Node, result: &Result<T>) {
         match result {
@@ -637,17 +663,14 @@ impl Inner {
     /// `node` answered. If it was down, it is told what it has missed, ahead of
     /// what it is asked once it is used.
     pub(crate) fn answered(self: &Arc<Self>, node: &Node) {
-        // If it is another server by now, that one missed something else.
-        let is_it = |seat: &Arc<Seat>| node.client.who().is_some_and(|w| w.number == seat.who);
-        let seat = || self.with_view(|v| v.seat_of(node).cloned().filter(is_it));
         if !node.is_up()
-            && let Some(seat) = seat()
+            && let Some(seat) = self.seat_at(node)
         {
             self.tell_all(&seat);
         }
         // What it missed since, or if it was dropped just now, nobody else tells.
         if node.answered()
-            && let Some(seat) = seat()
+            && let Some(seat) = self.seat_at(node)
         {
             self.replay(&seat.name, true, &Ticket::new(self));
         }
@@ -737,7 +760,7 @@ impl Inner {
                 self.tell_all(seat);
             }
         }
-        *self.view.write().unwrap_or_else(PoisonError::into_inner) = view.clone();
+        *self.view.write() = view.clone();
         // One that missed something may be at another address, or in the place it
         // had before.
         for name in self.missed.servers() {
@@ -753,22 +776,16 @@ impl Inner {
         name: &str,
         at: &[usize],
     ) -> std::result::Result<usize, String> {
-        let [first, _, ..] = *at else {
-            return Ok(at[0]);
-        };
-        // The one that has the place keeps it if nothing speaks against it.
-        let has_it = |&at: &usize| {
-            let mut seats = old.seats.iter();
-            seats.any(|s| &*s.name == name && Arc::ptr_eq(&s.node, &nodes[at]))
-        };
+        if let [only] = *at {
+            return Ok(only);
+        }
         let instances = |at: &[usize]| -> BTreeSet<u64> {
             let who = at.iter().filter_map(|&at| nodes[at].client.who());
             who.map(|w| w.identity.instance).collect()
         };
-        let mut at = at.to_vec();
-        if instances(&at).len() > 1 {
+        let up = if instances(at).len() > 1 {
             let mut asked = JoinSet::new();
-            for &at in &at {
+            for &at in at {
                 let node = nodes[at].clone();
                 asked.spawn(async move { (at, there(&node).await) });
             }
@@ -790,18 +807,16 @@ impl Inner {
                     addrs.join(" and ")
                 ));
             }
-            if !up.is_empty() {
-                at = up;
-            }
+            up
         } else {
             let up = at.iter().filter(|&&at| nodes[at].is_up());
-            let up: Vec<_> = up.copied().collect();
-            if !up.is_empty() {
-                at = up;
-            }
-        }
-        let kept = at.iter().copied().find(has_it);
-        Ok(kept.or(at.first().copied()).unwrap_or(first))
+            up.copied().collect()
+        };
+        let at = if up.is_empty() { at } else { &up };
+        // The one that has the place keeps it if nothing speaks against it.
+        let has = old.named(name);
+        let has_it = |&at: &usize| has.is_some_and(|seat| Arc::ptr_eq(&seat.node, &nodes[at]));
+        Ok(at.iter().copied().find(has_it).unwrap_or(at[0]))
     }
 }
 
@@ -871,11 +886,7 @@ async fn returned(inner: Arc<Inner>, node: Arc<Node>) -> bool {
     if !there(&node).await {
         return false;
     }
-    // If it is another server by now, that one missed something else.
-    let seat = inner.with_view(|v| v.seat_of(&node).cloned());
-    if let Some(seat) = seat
-        && node.client.who().is_some_and(|who| who.number == seat.who)
-    {
+    if let Some(seat) = inner.seat_at(&node) {
         return inner.catch_up(&seat).await;
     }
     inner.answered(&node);
@@ -1455,7 +1466,7 @@ impl Cluster {
     pub fn node_in(&self, zone: &str, key: impl AsRef<[u8]>) -> Option<String> {
         let inner = &self.inner;
         let view = inner.view();
-        let at = view.zones.iter().position(|z| &*z.name == zone)?;
+        let at = view.zone(zone)?;
         let (_, seat) = inner.sends_to(&view, at, key.as_ref())?;
         Some(seat.name.to_string())
     }
@@ -1688,22 +1699,21 @@ mod tests {
         };
         let there = c.node_in("b", &key).unwrap();
         let at = there.parse::<usize>().unwrap() - 1;
-        let drop_out = |at: usize| view.nodes[at].drop_out(Failover::default(), c.inner.now());
         assert_eq!(
             places(),
             ([Some(("1", true)), Some((&*there, true))], vec![])
         );
-        drop_out(0);
+        drop_out(&c, 0);
         assert_eq!(c.inner.reads(&view, 0, key.as_bytes()), (1, Some(0)));
         let stands_in = Some(("2", false));
         assert_eq!(
             places(),
             ([stands_in, Some((&*there, true))], vec!["1".into()])
         );
-        drop_out(at);
+        drop_out(&c, at);
         assert_eq!(c.inner.reads(&view, 0, key.as_bytes()), (0, None));
         assert_eq!(places(), ([stands_in, None], vec!["1".into(), there]));
-        drop_out(1);
+        drop_out(&c, 1);
         assert_eq!(places().0, [None, None]);
     }
 
@@ -1726,19 +1736,24 @@ mod tests {
         c
     }
 
+    /// Have the server at address `at` be one that is down.
+    fn drop_out(c: &Cluster, at: usize) {
+        c.inner.view().nodes[at].drop_out(Failover::default(), c.inner.now());
+    }
+
     /// What each server is asked for: its own host and port, once however
     /// often it is listed.
     #[test]
     fn every_server_is_connected_to_its_own_way() {
-        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let asked = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let seen = asked.clone();
         let servers = ["10.0.0.1:1", "[2001:db8::1]:2", "cache-a:3", "10.0.0.1:1"];
         let builder = Cluster::builder(servers, move |host, port| {
-            seen.lock().unwrap().push(format!("{host} {port}"));
+            seen.lock().push(format!("{host} {port}"));
             Tcp::new("t")
         });
         unopened(builder).unwrap();
-        let asked = asked.lock().unwrap();
+        let asked = asked.lock();
         assert_eq!(*asked, ["10.0.0.1 1", "2001:db8::1 2", "cache-a 3"]);
     }
 
@@ -1794,7 +1809,6 @@ mod tests {
         }
         assert_eq!(c.node_in("d", "k"), None);
 
-        let policy = Failover::default();
         let view = c.inner.view();
         let keys = (0..100).map(|i| format!("key:{i}"));
         let (on_1, on_3): (Vec<_>, Vec<_>) =
@@ -1805,19 +1819,18 @@ mod tests {
             assert_eq!(all.len(), 1, "{all:?}");
             all.into_iter().next().unwrap()
         };
-        let drop_out = |at: usize| view.nodes[at].drop_out(policy, c.inner.now());
         assert_eq!((reads(&on_1), reads(&on_3)), ((1, Some(0)), (1, Some(0))));
-        drop_out(0);
+        drop_out(&c, 0);
         assert_eq!(reads(&on_1), (0, Some(2)), "home has them, no neighbour");
         assert_eq!(reads(&on_3), (1, Some(0)), "the other server is up");
         assert_eq!(c.node_for(&on_1[0]), "2");
-        drop_out(1);
+        drop_out(&c, 1);
         assert_eq!(reads(&on_1), (2, None), "home is down: the next by name");
         assert_eq!(reads(&on_3), (1, Some(2)));
-        drop_out(3);
+        drop_out(&c, 3);
         assert_eq!(reads(&on_1), (1, None), "nobody has them");
         assert_eq!(reads(&on_3), (1, None));
-        drop_out(2);
+        drop_out(&c, 2);
         assert_eq!(reads(&on_3), (1, None), "nothing is up");
     }
 
@@ -1838,7 +1851,7 @@ mod tests {
             took(0, 100);
             took(0, 900);
             assert_eq!(c.node_for("k"), "1");
-            view.nodes[0].drop_out(Failover::default(), c.inner.now());
+            drop_out(&c, 0);
             assert_eq!(c.node_for("k"), "3");
         }
     }
@@ -1859,7 +1872,7 @@ mod tests {
         assert_eq!(used(), ["x:1", "x:3"]);
         assert_eq!(format!("{c:?}"), r#"["1 (a) up", "x:2 spare", "2 (a) up"]"#);
         let first = c.inner.view().nodes[0].clone();
-        first.drop_out(Failover::default(), c.inner.now());
+        drop_out(&c, 0);
         c.inner.settle().await;
         assert_eq!(used(), ["x:2", "x:3"]);
         first.answered();
@@ -1943,10 +1956,8 @@ mod tests {
     /// is not the answer that puts a dropped server back in the ring.
     #[tokio::test]
     async fn a_request_too_large_to_send_is_not_an_answer() {
-        let policy = Failover::default();
-        let c = Cluster::alike(["127.0.0.1:1"], "t").failover(policy);
-        let c = known(c, &[("a", "a", 1)]).await;
-        c.inner.view().nodes[0].drop_out(policy, c.inner.now());
+        let c = known(Cluster::alike(["127.0.0.1:1"], "t"), &[("a", "a", 1)]).await;
+        drop_out(&c, 0);
         let key = vec![0; wire::MAX_FRAME + 1];
         let refused = c.del(&key).await;
         assert!(matches!(refused, Err(Error::RequestTooLarge(_))));

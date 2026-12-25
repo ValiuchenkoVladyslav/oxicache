@@ -960,12 +960,7 @@ impl Entry {
     /// flags and [`cost`](Self::cost), which is all a queue walk reads.
     #[inline]
     pub(super) fn prefetch_header(&self) {
-        #[cfg(target_arch = "x86_64")]
-        // SAFETY: prefetch is a pure hint; it never faults or dereferences.
-        unsafe {
-            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-            _mm_prefetch(self.0.as_ptr() as *const i8, _MM_HINT_T0);
-        }
+        prefetch_addr(self.0.as_ptr().cast());
     }
 
     /// Hint the CPU to fetch the end of the entry, for a reader of its value:
@@ -1448,11 +1443,17 @@ impl Fifo {
         unsafe { self.at(i).as_mut().assume_init_mut() }
     }
 
+    /// The first slot that the sequence number `e` keeps may name: the only
+    /// one, but in a queue longer than that number tells apart.
+    #[inline(always)]
+    fn first_slot(&self, e: &Entry) -> usize {
+        (e.slot().wrapping_sub(self.popped) & SLOT_MASK) as usize
+    }
+
     /// The slot holding `e`, from the sequence number `e` keeps.
     #[inline]
     fn find(&self, e: &Entry) -> Option<usize> {
-        let first = e.slot().wrapping_sub(self.popped) & SLOT_MASK;
-        (first as usize..self.len)
+        (self.first_slot(e)..self.len)
             .step_by(1 << SLOT_BITS)
             .find(|&i| self.get(i).is_some_and(|x| Entry::ptr_eq(x, e)))
     }
@@ -1462,7 +1463,7 @@ impl Fifo {
     /// several, which only [`find`](Self::find) tells apart.
     #[inline]
     fn slot_of(&self, e: &Entry) -> Option<usize> {
-        let i = (e.slot().wrapping_sub(self.popped) & SLOT_MASK) as usize;
+        let i = self.first_slot(e);
         debug_assert!(self.len > 1 << SLOT_BITS || self.find(e) == Some(i));
         (self.len <= 1 << SLOT_BITS).then_some(i)
     }
@@ -1487,18 +1488,25 @@ impl Fifo {
     /// first candidate, in a queue long enough to have several).
     #[inline]
     fn prefetch_slot(&self, e: &Entry) {
-        let i = (e.slot().wrapping_sub(self.popped) & SLOT_MASK) as usize;
+        let i = self.first_slot(e);
         if i < self.len {
             // SAFETY: just compared.
             prefetch_addr(unsafe { self.at(i) }.as_ptr().cast());
         }
     }
 
+    /// Have `e` know slot `i` as its own, and the slot's block of `e`'s
+    /// deadline: before `e` is put there.
+    #[inline]
+    fn assign(&mut self, i: usize, e: &Entry) {
+        self.lower(i, e.deadline());
+        e.set_slot(self.popped + i as u64);
+    }
+
     /// Fill the hole in slot `i`.
     #[inline]
     fn fill(&mut self, i: usize, e: Entry) {
-        self.lower(i, e.deadline());
-        e.set_slot(self.popped + i as u64);
+        self.assign(i, &e);
         let old = self.slot_mut(i).replace(e);
         debug_assert!(old.is_none());
         self.holes -= 1;
@@ -1614,8 +1622,7 @@ impl Fifo {
             if to != from {
                 let e = self.slot_mut(i).take().expect("just seen there");
                 let to_slot = (to - self.popped) as usize;
-                self.lower(to_slot, e.deadline());
-                e.set_slot(to);
+                self.assign(to_slot, &e);
                 // A hole until now, and there is one more where `e` was.
                 self.overwrite(to_slot, e);
             }
@@ -1635,13 +1642,14 @@ impl Fifo {
         true
     }
 
-    /// Whether an entry in the block of slot `i` may be expired at clock
-    /// reading `ms`, and the slot that block ends before (at most `len`).
+    /// The [bound](Block::soonest) of the block of slot `i`, which has
+    /// nothing expired at a clock reading up to that, and the slot the block
+    /// ends before (at most `len`).
     #[inline]
-    fn due(&self, i: usize, ms: u64) -> (bool, usize) {
+    fn due(&self, i: usize) -> (u64, usize) {
         let (n, _) = self.place(i);
         let end = (n + 1) * BLOCK - self.front as usize;
-        (self.blocks[n].soonest < ms, end.min(self.len))
+        (self.blocks[n].soonest, end.min(self.len))
     }
 
     /// Set the bound of the block of slot `i` to `bound`, the least
@@ -1652,13 +1660,6 @@ impl Fifo {
     fn set_due(&mut self, i: usize, bound: u64) {
         let (n, _) = self.place(i);
         self.blocks[n].soonest = bound;
-    }
-
-    /// The bound of the block of slot `i`: no entry in it has a deadline
-    /// of this or less.
-    #[inline]
-    fn bound(&self, i: usize) -> u64 {
-        self.blocks[self.place(i).0].soonest
     }
 
     /// Lower the bound of the block of slot `i` for an entry there with
@@ -1814,8 +1815,7 @@ impl Queues {
     fn settle(&mut self) {
         if let Some(e) = self.pending.take() {
             let fifo = &mut self.fifo[e.queue() as usize];
-            let i = (e.slot().wrapping_sub(fifo.popped) & SLOT_MASK) as usize;
-            fifo.overwrite(i, e);
+            fifo.overwrite(fifo.first_slot(&e), e);
         }
     }
 
@@ -1844,19 +1844,16 @@ impl Queues {
         let e = self.pop(queue);
         let quiet = std::mem::take(&mut self.quiet) > QUIET;
         let v = &self.fifo[queue as usize];
-        if quiet {
-            if let Some(e) = v.get(0) {
-                cx.index.prefetch(e.hash(), cx.guard);
-                e.prefetch_chunk(1);
+        let next = if quiet {
+            v.get(0)
+        } else {
+            if let Some(e) = v.get(WARM_HEADER) {
+                e.prefetch_header();
             }
-            return e;
-        }
-        if let Some(e) = v.get(WARM_HEADER) {
-            e.prefetch_header();
-        }
-        if let Some(e) = v.get(WARM_VICTIM)
-            && e.flags().load(Relaxed) & REFERENCED == 0
-        {
+            v.get(WARM_VICTIM)
+                .filter(|e| e.flags().load(Relaxed) & REFERENCED == 0)
+        };
+        if let Some(e) = next {
             cx.index.prefetch(e.hash(), cx.guard);
             e.prefetch_chunk(1);
         }
@@ -2013,6 +2010,17 @@ impl Queues {
         hole
     }
 
+    /// The rest of a delete, which took `e` out of the index: `e` is
+    /// [marked dead](Self::mark_dead), and counted as expired if not `live`.
+    #[inline]
+    fn deleted(&mut self, e: Entry, live: bool, guard: &Guard) {
+        if !live {
+            self.expired += 1;
+        }
+        self.mark_dead(e, guard);
+        self.evict_stranded(guard);
+    }
+
     /// Put `new`, whose cost is `cost`, in slot `i` of its queue in place of
     /// `old`, an entry the index let go of that was charged `was`: what
     /// [`mark_dead`](Self::mark_dead) and then [`Fifo::fill`] would do, for
@@ -2025,8 +2033,7 @@ impl Queues {
             self.soonest = self.soonest.min(new.deadline());
         }
         let fifo = &mut self.fifo[queue as usize];
-        fifo.lower(i, new.deadline());
-        new.set_slot(fifo.popped + i as u64);
+        fifo.assign(i, &new);
         fifo.prefetch_slot(&new);
         debug_assert!(self.pending.is_none());
         self.pending = Some(new);
@@ -2107,7 +2114,7 @@ impl Queues {
                 e.set_stage(if once { ADMITTED_ONCE } else { 0 });
                 self.promote(e);
             } else {
-                self.evict(queue, e, f, cx);
+                self.evict(queue, e, once, cx);
                 return true;
             }
         }
@@ -2134,17 +2141,11 @@ impl Queues {
         for queue in [RECENT, FREQUENT] {
             let mut pos = 0;
             while pos < self.fifo[queue as usize].len() {
-                let fifo = &self.fifo[queue as usize];
-                let (due, end) = fifo.due(pos, cx.ms);
-                let bound = if due {
-                    let (n, bound) =
-                        self.reclaim_expired(queue, pos..end, cx.ms, cx.index, cx.guard);
-                    self.expired += n as u64;
+                let (mut bound, end) = self.fifo[queue as usize].due(pos);
+                if bound < cx.ms {
+                    bound = self.reclaim_expired(queue, pos..end, cx);
                     self.fifo[queue as usize].set_due(pos, bound);
-                    bound
-                } else {
-                    fifo.bound(pos)
-                };
+                }
                 // Back from `deadline - 1` to a deadline (none stays none).
                 soonest = soonest.min(bound.saturating_add(1));
                 pos = end;
@@ -2154,19 +2155,11 @@ impl Queues {
         self.since_purge = 0;
     }
 
-    /// Reclaim the entries in slots `range` of `queue` expired at clock
-    /// reading `ms`, leaving holes as deletes do. Returns how many, and
-    /// the least `deadline - 1` (wrapping, as [`Block::soonest`] keeps it)
-    /// of the entries left in the range.
-    fn reclaim_expired(
-        &mut self,
-        queue: u8,
-        range: std::ops::Range<usize>,
-        ms: u64,
-        index: &Index,
-        guard: &Guard,
-    ) -> (usize, u64) {
-        let (mut n, mut bound) = (0, u64::MAX);
+    /// Reclaim the expired entries in slots `range` of `queue`, leaving
+    /// holes as deletes do. Returns the least `deadline - 1` (wrapping, as
+    /// [`Block::soonest`] keeps it) of the entries left in the range.
+    fn reclaim_expired(&mut self, queue: u8, range: std::ops::Range<usize>, cx: &Cx) -> u64 {
+        let mut bound = u64::MAX;
         for i in range {
             let Queues { w, fifo, .. } = self;
             let fifo = &fifo[queue as usize];
@@ -2176,24 +2169,24 @@ impl Queues {
             let Some(e) = fifo.get(i) else {
                 continue;
             };
-            if !e.expired(ms) {
+            if !e.expired(cx.ms) {
                 bound = bound.min(e.deadline().wrapping_sub(1));
                 continue;
             }
-            if let Some(h) = index.remove_if_same(w, e.hash(), e, None, guard) {
-                self.mark_dead(h, guard);
-                n += 1;
+            if let Some(h) = cx.index.remove_if_same(w, e.hash(), e, None, cx.guard) {
+                self.mark_dead(h, cx.guard);
+                self.expired += 1;
             }
         }
-        (n, bound)
+        bound
     }
 
-    /// Evict `e`, out of `queue` already, whose hit flags were `f`: out of
-    /// the index with a ghost that says where it came from.
-    fn evict(&mut self, queue: u8, e: Entry, f: u8, cx: &Cx) {
+    /// Evict `e`, out of `queue` already, `once` if it leaves RECENT with
+    /// one hit: out of the index with a ghost that says where it came from.
+    fn evict(&mut self, queue: u8, e: Entry, once: bool, cx: &Cx) {
         let mut note = if queue == FREQUENT { FROM_FREQUENT } else { 0 };
-        if queue == RECENT && f & REFERENCED == 0 && f & HALF != 0 {
-            note |= HIT_ONCE;
+        if once {
+            note = HIT_ONCE;
             self.judge(1, 0);
         }
         if queue == RECENT {
@@ -2613,7 +2606,6 @@ impl Shard {
         let v = &mut q.fifo[to as usize];
         if let Some(i) = hole.and_then(|seq: u64| seq.checked_sub(v.popped)) {
             entry.set_queue(to);
-            let v = &mut q.fifo[to as usize];
             v.fill(i as usize, entry);
             q.bytes[to as usize] += cost;
         } else {
@@ -2634,19 +2626,8 @@ impl Shard {
         now: impl FnOnce() -> u64,
         guard: &Guard,
     ) -> (bool, Retired) {
-        let mut q = self.q.lock();
-        q.leases.cancel(hash);
-        let Some(e) = self.index.remove(&mut q.w, hash, key, guard) else {
-            return (false, Retired::default());
-        };
-        let found = !e.expired_by(now);
-        if !found {
-            q.expired += 1;
-        }
-        q.mark_dead(e, guard);
-        q.evict_stranded(guard);
-        q.maybe_compact();
-        (found, self.take(&mut q))
+        let (found, retired) = self.getdel(hash, key, now, guard);
+        (found.is_some(), retired)
     }
 
     /// Remove `key` and hand back its entry if it was live: [`del`](Self::del)
@@ -2666,13 +2647,9 @@ impl Shard {
             return (None, Retired::default());
         };
         let live = !e.expired_by(now);
-        if !live {
-            q.expired += 1;
-        }
-        // SAFETY: `mark_dead` retires `e` under `guard`.
+        // SAFETY: `deleted` retires `e` under `guard`.
         let found = live.then(|| unsafe { EntryRef::unlinked(&e, guard) });
-        q.mark_dead(e, guard);
-        q.evict_stranded(guard);
+        q.deleted(e, live, guard);
         q.maybe_compact();
         (found, self.take(&mut q))
     }
@@ -2704,20 +2681,17 @@ impl Shard {
                 // An expired entry is reclaimed unless this is a stop.
                 verdict == Verdict::Take || (live.is_none() && verdict == Verdict::Keep)
             });
+            if r.is_none() {
+                verdict = decide(None);
+            }
+            if verdict == Verdict::Stop {
+                stopped = true;
+                break;
+            }
             let taken = match r {
-                None => match decide(None) {
-                    Verdict::Stop => {
-                        stopped = true;
-                        break;
-                    }
-                    _ => {
-                        q.leases.cancel(hash);
-                        Taken::Missing
-                    }
-                },
-                Some(None) if verdict == Verdict::Stop => {
-                    stopped = true;
-                    break;
+                None => {
+                    q.leases.cancel(hash);
+                    Taken::Missing
                 }
                 Some(None) => Taken::Kept(live.unwrap_or(0)),
                 Some(Some(e)) => {
@@ -2727,13 +2701,9 @@ impl Shard {
                         // SAFETY: retired below under `guard`, which keeps
                         // the entry alive as long as the reference.
                         Some(_) => Taken::Value(unsafe { EntryRef::unlinked(&e, guard) }),
-                        None => {
-                            q.expired += 1;
-                            Taken::Missing
-                        }
+                        None => Taken::Missing,
                     };
-                    q.mark_dead(e, guard);
-                    q.evict_stranded(guard);
+                    q.deleted(e, live.is_some(), guard);
                     t
                 }
             };
@@ -2764,11 +2734,7 @@ impl Shard {
                 continue;
             };
             let live = !e.expired_by(&mut now);
-            if !live {
-                q.expired += 1;
-            }
-            q.mark_dead(e, guard);
-            q.evict_stranded(guard);
+            q.deleted(e, live, guard);
             removed = true;
             found(live);
         }
@@ -2924,7 +2890,10 @@ impl Shard {
         let mut c = Crawled::default();
         // Slots read; a block skipped unread counts as one.
         let mut read = 0;
+        let index = &self.index;
+        let cx = Cx { index, guard, ms };
         let mut q = self.q.lock();
+        let expired = q.expired;
         while read < budget {
             let (queue, at) = q.crawl;
             let fifo = &q.fifo[queue as usize];
@@ -2939,8 +2908,8 @@ impl Shard {
                 }
                 continue;
             }
-            let (due, block_end) = fifo.due(pos, ms);
-            if !due {
+            let (bound, block_end) = fifo.due(pos);
+            if bound >= ms {
                 c.scanned += block_end - pos;
                 read += 1;
                 q.crawl = (queue, popped + block_end as u64);
@@ -2948,8 +2917,7 @@ impl Shard {
             }
             let end = block_end.min(pos + budget - read);
             let whole = fifo.block_start(pos) && end == block_end;
-            let (n, bound) = q.reclaim_expired(queue, pos..end, ms, &self.index, guard);
-            c.expired += n;
+            let bound = q.reclaim_expired(queue, pos..end, &cx);
             if whole {
                 q.fifo[queue as usize].set_due(pos, bound);
             }
@@ -2957,7 +2925,7 @@ impl Shard {
             read += end - pos;
             q.crawl = (queue, popped + end as u64);
         }
-        q.expired += c.expired as u64;
+        c.expired = (q.expired - expired) as usize;
         q.maybe_compact();
         c.retired = self.take(&mut q);
         c
@@ -3007,17 +2975,14 @@ impl Shard {
     ) -> (Retired, bool) {
         let cx = self.cx(false, now, guard);
         let mut q = self.q.lock();
-        let mut n = 0;
-        while q.used() > to {
-            if n == most {
-                return (self.take(&mut q), true);
-            }
-            n += 1;
-            if !q.replace(&cx) {
+        let mut more = q.used() > to;
+        for _ in 0..most {
+            if !more {
                 break;
             }
+            more = q.replace(&cx) && q.used() > to;
         }
-        (self.take(&mut q), false)
+        (self.take(&mut q), more)
     }
 
     /// Whether the index is part way through a resize.
@@ -3031,21 +2996,19 @@ impl Shard {
     /// queues, if the mutex is free: for the background thread. Returns
     /// whether either is still under way.
     pub fn migrate(&self, buckets: usize, guard: &Guard) -> bool {
-        match self.q.try_lock() {
-            Some(mut q) => {
-                let busy = self.index.migrate_some(&mut q.w, buckets, guard);
-                q.evict_stranded(guard);
-                let shrinks = self.index.shrink(&mut q.w, guard);
-                let holes = q.maybe_compact();
-                drop(q);
-                if shrinks {
-                    // The queues have shed as much, which the allocator keeps.
-                    heap::trim();
-                }
-                busy || shrinks || holes
-            }
-            None => self.index.migrating(guard),
+        let Some(mut q) = self.q.try_lock() else {
+            return self.index.migrating(guard);
+        };
+        let busy = self.index.migrate_some(&mut q.w, buckets, guard);
+        q.evict_stranded(guard);
+        let shrinks = self.index.shrink(&mut q.w, guard);
+        let holes = q.maybe_compact();
+        drop(q);
+        if shrinks {
+            // The queues have shed as much, which the allocator keeps.
+            heap::trim();
         }
+        busy || shrinks || holes
     }
 
     /// Move the entry at `p`, if it is one of this shard's (`hash` read
@@ -3082,8 +3045,9 @@ impl Shard {
         // In the index, so built and published: everything in it is as the
         // writer left it.
         let mut new = old.relocated();
-        let v = &mut q.fifo[queue as usize];
-        let i = v.find(&old).expect("an entry in the index is in its queue");
+        let i = q.fifo[queue as usize]
+            .find(&old)
+            .expect("an entry in the index is in its queue");
         let Inserted::Replaced(prev) = self.index.insert(&mut q.w, hash, new.twin(), guard) else {
             unreachable!("the key is in the index");
         };
@@ -3119,6 +3083,10 @@ mod tests {
         set_ttl(s, i, vlen, 0, 1);
     }
 
+    fn set_all(s: &Shard, keys: std::ops::Range<usize>, vlen: usize) {
+        keys.for_each(|i| set(s, i, vlen));
+    }
+
     fn get(s: &Shard, k: &[u8]) -> Option<Vec<u8>> {
         let g = epoch::pin();
         s.get(h(k), k, &g).map(|e| e.value().to_vec())
@@ -3128,10 +3096,14 @@ mod tests {
         s.getdel(h(k), k, || 1, &epoch::pin()).0.is_some()
     }
 
+    fn entry<'g>(s: &Shard, i: usize, g: &'g Guard) -> Option<EntryRef<'g>> {
+        s.get(h(&key(i)), &key(i), g)
+    }
+
     /// A hit, as `Cache::get` records it.
     fn hit(s: &Shard, i: usize) -> bool {
         let g = epoch::pin();
-        s.get(h(&key(i)), &key(i), &g).map(|e| e.touch()).is_some()
+        entry(s, i, &g).map(|e| e.touch()).is_some()
     }
 
     /// An entry's hit flags and stage bits in one value.
@@ -3141,12 +3113,12 @@ mod tests {
 
     fn state_of(s: &Shard, i: usize) -> u8 {
         let g = epoch::pin();
-        state(&s.get(h(&key(i)), &key(i), &g).expect("resident"))
+        state(&entry(s, i, &g).expect("resident"))
     }
 
     fn queue_of(s: &Shard, i: usize) -> Option<u8> {
         let g = epoch::pin();
-        s.get(h(&key(i)), &key(i), &g).map(|e| e.queue())
+        entry(s, i, &g).map(|e| e.queue())
     }
 
     /// Live entries found by walking the queues, after checking that each
@@ -3295,9 +3267,7 @@ mod tests {
     #[test]
     fn an_overwrite_settles_its_slot_in_the_next_hold() {
         let s = Shard::new(1 << 20);
-        for i in 0..100 {
-            set(&s, i, 50);
-        }
+        set_all(&s, 0..100, 50);
         let unwritten = |s: &Shard| s.q.0.lock().pending.is_some();
         for (n, i) in [0, 1, 50, 99].into_iter().enumerate() {
             set(&s, i, 40 + n);
@@ -3416,9 +3386,7 @@ mod tests {
     fn respects_capacity() {
         let cap = 100 * cost_of(10, 100);
         let s = Shard::new(cap);
-        for i in 0..1000 {
-            set(&s, i, 100);
-        }
+        set_all(&s, 0..1000, 100);
         assert!(s.used_bytes() <= cap);
         assert!(s.len() <= 100 && s.len() >= 90);
         assert!(get(&s, &key(999)).is_some());
@@ -3432,9 +3400,7 @@ mod tests {
     fn keys_read_through_a_scan_stay() {
         let cap = 100 * cost_of(10, 100);
         let s = Shard::new(cap);
-        for i in 0..10 {
-            set(&s, i, 100);
-        }
+        set_all(&s, 0..10, 100);
         for i in 10..5000 {
             set(&s, i, 100);
             if i % 20 == 0 {
@@ -3455,7 +3421,7 @@ mod tests {
         let s = Shard::new(1 << 20);
         set(&s, 0, 10);
         let g = epoch::pin();
-        let e = s.get(h(&key(0)), &key(0), &g).unwrap();
+        let e = entry(&s, 0, &g).unwrap();
         assert_eq!(state(&e), YOUNG);
         e.touch();
         assert_eq!(state(&e), YOUNG | HALF);
@@ -3485,7 +3451,7 @@ mod tests {
         let s = Shard::new(1 << 20);
         set(&s, 0, 10);
         let g = epoch::pin();
-        let e = s.get(h(&key(0)), &key(0), &g).unwrap();
+        let e = entry(&s, 0, &g).unwrap();
         // The reader's half of a hit: load, then (later) store.
         let loaded = e.flags().load(Relaxed);
         assert!(e.grow_up());
@@ -3506,13 +3472,9 @@ mod tests {
         for i in 0..4 * YOUTH {
             set(&s, 5000 + i, 10);
         }
-        for i in 0..3 {
-            set(&s, i, 10);
-        }
+        set_all(&s, 0..3, 10);
         hit(&s, 1);
-        for i in 3..YOUTH {
-            set(&s, i, 10);
-        }
+        set_all(&s, 3..YOUTH, 10);
         assert_eq!([flags(0), flags(1)], [YOUNG, YOUNG | HALF]);
         set(&s, YOUTH, 10);
         assert_eq!([flags(0), flags(1), flags(2)], [0, YOUNG | HALF, YOUNG]);
@@ -3536,9 +3498,7 @@ mod tests {
             assert_eq!(state_of(&s, i), YOUNG);
             assert!((0..i).all(|k| state_of(&s, k) == 0), "after {i}");
         }
-        for i in 3..40 {
-            set(&s, i, 10);
-        }
+        set_all(&s, 3..40, 10);
         assert!((0..=30).all(|i| state_of(&s, i) == 0));
         assert!((31..40).all(|i| state_of(&s, i) == YOUNG));
     }
@@ -3567,9 +3527,7 @@ mod tests {
     fn youth_follows_a_queue_that_shrinks() {
         let small = cost_of(10, 100);
         let s = Shard::new(40 * small);
-        for i in 0..40 {
-            set(&s, i, 100);
-        }
+        set_all(&s, 0..40, 100);
         assert!((31..40).all(|i| state_of(&s, i) == YOUNG));
         // One large value takes the room of half the queue.
         set(&s, 900, 20 * small);
@@ -3591,9 +3549,7 @@ mod tests {
     fn overwrites_and_deletes_leave_no_dead_entries() {
         let n = 1000;
         let s = Shard::new(n * cost_of(10, 100));
-        for i in 0..n {
-            set(&s, i, 100);
-        }
+        set_all(&s, 0..n, 100);
         let order = |s: &Shard| -> Vec<Vec<u8>> {
             let q = s.q.lock();
             let recent = &q.fifo[RECENT as usize];
@@ -3624,9 +3580,7 @@ mod tests {
     fn an_overwrite_whose_slot_was_popped_joins_the_back() {
         let small = cost_of(10, 100);
         let s = Shard::new(10 * small);
-        for i in 0..10 {
-            set(&s, i, 100);
-        }
+        set_all(&s, 0..10, 100);
         set(&s, 0, 5 * 100);
         assert_eq!(get(&s, &key(0)).map(|v| v.len()), Some(500));
         assert!(s.used_bytes() <= 10 * small);
@@ -3644,9 +3598,7 @@ mod tests {
         let cost = cost_of(10, 100);
         let s = Shard::new(800 * cost);
         let flags = |i: usize| state_of(&s, i);
-        for i in 0..600 {
-            set(&s, i, 100);
-        }
+        set_all(&s, 0..600, 100);
         // The second oldest of the young entries.
         let k = 600 - YOUTH + 1;
         assert_eq!([flags(k - 2), flags(k - 1)], [0, YOUNG]);
@@ -3702,9 +3654,7 @@ mod tests {
             [0, 1, 2, 3, 5].map(|i| state_of(&s, i)),
             [HALF | REFERENCED, HALF | REFERENCED, HALF, HALF, 0]
         );
-        for i in n..2 * n {
-            set(&s, i, 100);
-        }
+        set_all(&s, n..2 * n, 100);
         assert_eq!(queue_of(&s, 0), Some(FREQUENT));
         assert_eq!(queue_of(&s, 1), Some(FREQUENT));
         // One hit short again, as every entry that starts a pass there.
@@ -3803,15 +3753,11 @@ mod tests {
     /// writes after key 0 was hit twice.
     fn ten_past_full() -> Shard {
         let s = Shard::new(100 * cost_of(10, 100));
-        for i in 0..100 {
-            set(&s, i, 100);
-        }
+        set_all(&s, 0..100, 100);
         assert!((0..100).all(|i| queue_of(&s, i) == Some(RECENT)));
         hit(&s, 0);
         hit(&s, 0);
-        for i in 100..110 {
-            set(&s, i, 100);
-        }
+        set_all(&s, 100..110, 100);
         s
     }
 
@@ -3832,9 +3778,7 @@ mod tests {
     fn an_old_ghost_counts_for_nothing() {
         let cap = 100 * cost_of(10, 100);
         let s = Shard::new(cap);
-        for i in 0..300 {
-            set(&s, i, 100);
-        }
+        set_all(&s, 0..300, 100);
         // 200 evictions, and the index still holds most of their ghosts:
         // more than the shard has entries.
         assert!(s.index.ghosts()[0] > 150);
@@ -3871,7 +3815,7 @@ mod tests {
         assert_eq!(s.crawl(1, 20, &epoch::pin()).expired, 0, "key 0, dead");
         assert_eq!(s.crawl(1, 20, &epoch::pin()).expired, 1);
         let g = epoch::pin();
-        let e = s.get(h(&key(2)), &key(2), &g).unwrap();
+        let e = entry(&s, 2, &g).unwrap();
         assert_eq!(s.reclaim(&e, 20, &g).small, 1);
         assert_eq!(s.index.ghosts(), [0, 0]);
         for i in 0..3 {
@@ -3881,9 +3825,7 @@ mod tests {
 
         let s = Shard::new(10 * cost_of(10, 100));
         set_ttl(&s, 0, 100, 10, 1);
-        for i in 1..10 {
-            set(&s, i, 100);
-        }
+        set_all(&s, 1..10, 100);
         set_ttl(&s, 10, 100, 0, 20);
         assert_eq!(s.stats.expired.load(Relaxed), 1);
         assert_eq!(s.stats.evictions.load(Relaxed), 0);
@@ -3897,9 +3839,7 @@ mod tests {
         let cost = cost_of(10, 100);
         let s = Shard::new(10 * cost);
         set_ttl(&s, 0, 100, 10, 1);
-        for i in 1..10 {
-            set(&s, i, 100);
-        }
+        set_all(&s, 1..10, 100);
         set_ttl(&s, 99, 3 * cost, 0, 20);
         assert!(s.used_bytes() <= 10 * cost, "{}", s.used_bytes());
         assert_eq!(s.stats.expired.load(Relaxed), 1);
@@ -3919,27 +3859,19 @@ mod tests {
         let target = || s.q.lock().target;
         assert_eq!(target(), cap * START_PCT / 100);
         // Fill, evict 20 unread keys from RECENT, and bring them back.
-        for i in 0..n + 20 {
-            set(&s, i, 100);
-        }
+        set_all(&s, 0..n + 20, 100);
         assert_eq!(s.index.ghosts(), [20, 0]);
         let before = target();
-        for i in 0..20 {
-            set(&s, i, 100);
-        }
+        set_all(&s, 0..20, 100);
         assert_eq!(target(), before + 20 * ADAPT * cost);
         assert!((0..20).all(|i| queue_of(&s, i) == Some(FREQUENT)));
         assert!((0..20).all(|i| state_of(&s, i) == HALF));
         // They sit unread in FREQUENT. With the target above what RECENT
         // holds, FREQUENT's tails go next; bring those back too.
         s.q.lock().target = cap;
-        for i in 2 * n..2 * n + 20 {
-            set(&s, i, 100);
-        }
+        set_all(&s, 2 * n..2 * n + 20, 100);
         assert!((0..20).all(|i| get(&s, &key(i)).is_none()));
-        for i in 0..20 {
-            set(&s, i, 100);
-        }
+        set_all(&s, 0..20, 100);
         assert!(target() <= cap - 20 * ADAPT * cost, "{}", target());
         assert!(s.used_bytes() <= cap);
     }
@@ -3966,9 +3898,7 @@ mod tests {
         let n = 4 * SWEEP_MAX;
         let cap = n * cost_of(10, 100);
         let s = Shard::new(cap);
-        for i in 0..n {
-            set(&s, i, 100);
-        }
+        set_all(&s, 0..n, 100);
         // The newest `YOUTH` are young, and stay one hit short.
         for i in 0..n {
             hit(&s, i);
@@ -3991,9 +3921,7 @@ mod tests {
     fn a_one_hit_entry_evicted_at_the_sweep_bound_is_tallied() {
         let n = SWEEP_MAX + 2 * YOUTH;
         let s = Shard::new(n * cost_of(10, 100));
-        for i in 0..n {
-            set(&s, i, 100);
-        }
+        set_all(&s, 0..n, 100);
         for i in 0..=SWEEP_MAX {
             hit(&s, i);
         }
@@ -4228,9 +4156,7 @@ mod tests {
     fn delete_frees_budget_and_compacts() {
         let cap = 100 * cost_of(10, 100);
         let s = Shard::new(cap);
-        for i in 0..100 {
-            set(&s, i, 100);
-        }
+        set_all(&s, 0..100, 100);
         for i in 0..100 {
             assert!(del(&s, &key(i)));
         }
@@ -4246,9 +4172,7 @@ mod tests {
     fn holes_are_closed_a_little_at_a_time() {
         const N: usize = if cfg!(miri) { 3_000 } else { 100_000 };
         let s = Shard::new(1 << 30);
-        for i in 0..N {
-            set(&s, i, 10);
-        }
+        set_all(&s, 0..N, 10);
         let slots = |s: &Shard| s.q.lock().slots();
         assert_eq!(slots(&s), N);
         let mut gone = (0..N).filter(|i| i % 5 != 0);
@@ -4335,7 +4259,7 @@ mod tests {
                 assert_eq!(fifo.entries(), want.len());
                 for (i, e) in (0..fifo.len()).filter_map(|i| Some((i, fifo.get(i)?))) {
                     assert_eq!(fifo.slot_of(e), Some(i));
-                    let bound = fifo.bound(i);
+                    let bound = fifo.due(i).0;
                     assert!(bound <= e.deadline().wrapping_sub(1));
                 }
             }
@@ -4348,9 +4272,7 @@ mod tests {
         // Ten equal entries fill the shard exactly; overwriting one with a
         // same-sized value must keep the other nine.
         let s = Shard::new(10 * cost_of(key(0).len(), 100));
-        for i in 0..10 {
-            set(&s, i, 100);
-        }
+        set_all(&s, 0..10, 100);
         assert_eq!(s.len(), 10);
         set(&s, 3, 100);
         assert_eq!(s.len(), 10, "replacement must not evict neighbours");
@@ -4371,9 +4293,7 @@ mod tests {
     fn evictions_count_capacity_pressure_only() {
         let cap = 100 * cost_of(10, 100);
         let s = Shard::new(cap);
-        for i in 0..1000 {
-            set(&s, i, 100);
-        }
+        set_all(&s, 0..1000, 100);
         let evicted = s.stats.evictions.load(Relaxed);
         assert!(evicted >= 800, "{evicted}");
         // A same-size replacement and a delete are not evictions.
@@ -4686,13 +4606,13 @@ mod tests {
         let s = Shard::new(1 << 20);
         set_ttl(&s, 0, 10, 10, 1);
         let g = epoch::pin();
-        let e = s.get(h(&key(0)), &key(0), &g).unwrap();
+        let e = entry(&s, 0, &g).unwrap();
         assert!(e.expired(10), "what the reader saw");
         assert!(s.expire(h(&key(0)), &key(0), 1_000, || 9, &g));
         assert_eq!(s.reclaim(&e, 10, &g), Retired::default());
         assert_eq!(s.len(), 1);
         assert_eq!(s.stats.expired.load(Relaxed), 0);
-        assert_eq!(s.get(h(&key(0)), &key(0), &g).unwrap().deadline(), 1_009);
+        assert_eq!(entry(&s, 0, &g).unwrap().deadline(), 1_009);
     }
 
     /// EXPIRE reads the clock with the mutex held, so its reading is no
@@ -4734,7 +4654,7 @@ mod tests {
         let s = Shard::new(1 << 20);
         set_ttl(&s, 0, 10, 10, 1);
         let g = epoch::pin();
-        let e = s.get(h(&key(0)), &key(0), &g).unwrap();
+        let e = entry(&s, 0, &g).unwrap();
         assert!(e.expired(10));
         let r = s.reclaim(&e, 10, &g);
         assert_eq!(r.small, 1);
@@ -4743,7 +4663,7 @@ mod tests {
         assert_eq!(s.reclaim(&e, 10, &g), Retired::default());
         // And never one that is held: the mutex is not waited for.
         set_ttl(&s, 1, 10, 10, 1);
-        let e = s.get(h(&key(1)), &key(1), &g).unwrap();
+        let e = entry(&s, 1, &g).unwrap();
         let held = s.q.lock();
         assert_eq!(s.reclaim(&e, 10, &g), Retired::default());
         drop(held);
@@ -4879,14 +4799,10 @@ mod tests {
     fn idle_frequent_entries_leave_for_reused_keys() {
         let cap = 400 * cost_of(10, 100);
         let s = Shard::new(cap);
-        for i in 0..400 {
-            set(&s, i, 100);
-        }
+        set_all(&s, 0..400, 100);
         hit(&s, 0);
         hit(&s, 0);
-        for i in 400..4000 {
-            set(&s, i, 100);
-        }
+        set_all(&s, 400..4000, 100);
         assert_eq!(queue_of(&s, 0), Some(FREQUENT), "a scan leaves it");
         for i in 4000..5000 {
             set(&s, i, 100);

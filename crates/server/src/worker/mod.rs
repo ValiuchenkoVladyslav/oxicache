@@ -373,6 +373,8 @@ impl Workers {
     }
 
     /// No threads, for connections that no socket feeds.
+    /// Not `with(0, ..)`: that links the workers' loop into `bench/frames`,
+    /// and compiled next to it a receive there takes 22 instructions more.
     #[cfg(feature = "bench")]
     pub fn none() -> Self {
         Self(Arc::new(Pool {
@@ -496,6 +498,16 @@ const SHORT: u64 = 8;
 
 fn user_data(kind: u64, idx: u32, generation: u32) -> u64 {
     kind | u64::from(idx) << 8 | u64::from(generation & 0xff_ffff) << 40
+}
+
+/// The kind of request `cqe` is for (see [`user_data`]).
+fn kind_of(cqe: &cqueue::Entry) -> u64 {
+    cqe.user_data() & 0xff
+}
+
+/// The slot `cqe` is for (see [`user_data`]).
+fn slot_of(cqe: &cqueue::Entry) -> u32 {
+    (cqe.user_data() >> 8) as u32
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -634,6 +646,15 @@ impl Slab {
             .expect("a live connection")
     }
 
+    /// Take the connection out of slot `idx` if it is still the one of this
+    /// `generation`.
+    fn take_live(&mut self, idx: u32, generation: u32) -> Option<Box<Conn>> {
+        match self.slots.get_mut(idx as usize)? {
+            (g, c) if *g == generation => c.take(),
+            _ => None,
+        }
+    }
+
     fn put(&mut self, c: Box<Conn>) {
         let idx = c.idx as usize;
         self.slots[idx].1 = Some(c);
@@ -650,8 +671,8 @@ impl Slab {
     fn prefetch(&self, cqes: &[cqueue::Entry]) {
         let conns = || {
             cqes.iter()
-                .filter(|c| c.user_data() & 0xff == RECV)
-                .filter_map(|c| self.peek((c.user_data() >> 8) as u32))
+                .filter(|c| kind_of(c) == RECV)
+                .filter_map(|c| self.peek(slot_of(c)))
         };
         for c in conns() {
             prefetch(c);
@@ -790,20 +811,7 @@ impl Worker {
         self.arm_wake();
         let mut cqes = Vec::with_capacity(256);
         while !(self.exiting && self.inflight == 0) {
-            let wait = self
-                .timers
-                .peek()
-                .map(|Reverse((t, ..))| *t)
-                .into_iter()
-                .chain(self.trim_at)
-                .chain(self.next_retry())
-                .min()
-                .map(|t| t.saturating_duration_since(self.now));
-            let wait = if self.hellos.is_empty() {
-                wait
-            } else {
-                Some(Duration::ZERO)
-            };
+            let wait = self.wait();
             self.bufs.refill();
             let want = u32::from(!std::mem::take(&mut self.hurry));
             if let Err(e) = self.ring.submit_and_wait(want, wait) {
@@ -848,6 +856,22 @@ impl Worker {
         }
     }
 
+    /// How long to wait for completions at most; `None` for as long as it
+    /// takes.
+    fn wait(&self) -> Option<Duration> {
+        if !self.hellos.is_empty() {
+            return Some(Duration::ZERO);
+        }
+        self.timers
+            .peek()
+            .map(|Reverse((t, ..))| *t)
+            .into_iter()
+            .chain(self.trim_at)
+            .chain(self.next_retry())
+            .min()
+            .map(|t| t.saturating_duration_since(self.now))
+    }
+
     /// Warm the cache lookups of the requests this batch's receives
     /// carry, across connections, before any is served: with many
     /// connections of one request each, every connection's input holds one
@@ -858,13 +882,13 @@ impl Worker {
         let mut warm = Warm::new(guard);
         for c in cqes {
             let n = c.result();
-            if c.user_data() & 0xff != RECV || n <= 0 {
+            if kind_of(c) != RECV || n <= 0 {
                 continue;
             }
             let Some(bid) = cqueue::buffer_select(c.flags()) else {
                 continue;
             };
-            let Some(conn) = self.conns.peek((c.user_data() >> 8) as u32) else {
+            let Some(conn) = self.conns.peek(slot_of(c)) else {
                 continue;
             };
             if conn.state != State::Open || conn.tls.is_some() || !conn.io.serves_in_place() {
@@ -895,8 +919,7 @@ impl Worker {
     }
 
     fn complete(&mut self, c: cqueue::Entry, guard: &Guard) {
-        let kind = c.user_data() & 0xff;
-        let idx = (c.user_data() >> 8) as u32;
+        let (kind, idx) = (kind_of(&c), slot_of(&c));
         match kind {
             WAKE => {
                 self.inflight -= 1;
@@ -1229,10 +1252,9 @@ impl Worker {
         // batch of completions, and nothing below marks a connection dirty.
         let mut dirty = std::mem::take(&mut self.dirty);
         for (idx, generation) in dirty.drain(..) {
-            if self.conns.get_mut(idx, generation).is_none() {
+            let Some(mut c) = self.conns.take_live(idx, generation) else {
                 continue;
-            }
-            let mut c = self.conns.take(idx);
+            };
             c.dirty = false;
             self.drive(&mut c, guard);
             self.settle(c);
@@ -1264,10 +1286,9 @@ impl Worker {
         }
         let end = Instant::now() + HELLO_TIME;
         while let Some((idx, generation)) = self.hellos.pop_front() {
-            if self.conns.get_mut(idx, generation).is_none() {
+            let Some(mut c) = self.conns.take_live(idx, generation) else {
                 continue;
-            }
-            let mut c = self.conns.take(idx);
+            };
             c.hello = false;
             if let Some(tls) = &mut c.tls {
                 let mut hello = tls.take_held();
@@ -1320,9 +1341,8 @@ impl Worker {
             self.hurry = true;
             return;
         }
-        for cqe in cqes.iter().filter(|c| c.user_data() & 0xff == SHORT) {
-            let idx = (cqe.user_data() >> 8) as u32;
-            if let Some(c) = &mut self.conns.slots[idx as usize].1 {
+        for cqe in cqes.iter().filter(|c| kind_of(c) == SHORT) {
+            if let Some(c) = &mut self.conns.slots[slot_of(cqe) as usize].1 {
                 c.quiet = 0;
             }
         }
@@ -1352,10 +1372,7 @@ impl Worker {
         c.sending = false;
         self.done(c);
         match &mut c.tls {
-            Some(tls) => {
-                let buf = tls.reclaim();
-                self.give_back(buf);
-            }
+            Some(tls) => self.give_back(tls.reclaim()),
             None => c.io.out.advance(n),
         }
         c.io.hold = false;
@@ -1413,9 +1430,7 @@ impl Worker {
         // The peer reads: the wait for it to take the rest starts again.
         // (The fixed cap on a peer that has not authenticated stays.)
         if c.state == State::Open {
-            c.deadline =
-                c.io.session
-                    .flush_deadline(self.now, c.io.closing.is_some());
+            self.flush_by(c);
         }
         if let Some(tls) = &mut c.tls {
             tls.advance(n);
@@ -1425,8 +1440,7 @@ impl Worker {
                 return self.arm_timer(c);
             }
             if let Some(tls) = &mut c.tls {
-                let buf = tls.reclaim();
-                self.give_back(buf);
+                self.give_back(tls.reclaim());
             }
         } else {
             c.io.out.advance(n);
@@ -1457,6 +1471,17 @@ impl Worker {
         if c.state == State::Dead {
             return;
         }
+        self.arm_recv(c);
+        if c.quiet > 0 {
+            c.waits = Self::waits(c);
+            self.hurry |= c.waits;
+        }
+        self.arm_timer(c);
+    }
+
+    /// Arm or cancel `c`'s receive, to match whether input is wanted and
+    /// where it is to go. Not for one that is closed.
+    fn arm_recv(&mut self, c: &mut Conn) {
         let want_recv = !c.eof
             && match c.state {
                 // Hold back a peer that sends faster than it reads.
@@ -1506,11 +1531,6 @@ impl Worker {
             (false, Recv::On | Recv::Direct) => self.cancel_recv(c),
             _ => {}
         }
-        if c.quiet > 0 {
-            c.waits = Self::waits(c);
-            self.hurry |= c.waits;
-        }
-        self.arm_timer(c);
     }
 
     fn drive_open(&mut self, c: &mut Conn, guard: &Guard) {
@@ -1555,8 +1575,7 @@ impl Worker {
                 }
                 tls.encrypt(&mut c.io.out);
                 if tls.rest().is_empty() {
-                    let buf = tls.reclaim();
-                    self.give_back(buf);
+                    self.give_back(tls.reclaim());
                     return false;
                 }
             }

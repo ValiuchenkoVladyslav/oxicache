@@ -114,6 +114,14 @@ impl<'a> Answer<'a> {
         push_head(self.out, status, len, self.reply, [self.headers, ""]);
         (!self.reply.head).then_some(self.out)
     }
+
+    /// Answer with `status` and a copy of `body`.
+    #[inline]
+    pub fn copy(self, status: u16, body: &[u8]) {
+        if let Some(out) = self.begin(status, body.len()) {
+            out.put_slice(body);
+        }
+    }
 }
 
 enum Framing {
@@ -264,16 +272,14 @@ fn decode_chunked(buf: &mut &[u8], c: &mut Chunks) -> Chunked {
     loop {
         match c.left {
             // The CRLF that ends a chunk's data.
-            Some(0) => {
-                if buf.len() < 2 {
-                    return Chunked::Need;
+            Some(0) => match buf.first_chunk() {
+                None => return Chunked::Need,
+                Some(b"\r\n") => {
+                    buf.advance(2);
+                    c.left = None;
                 }
-                if &buf[..2] != b"\r\n" {
-                    return Chunked::Bad(bad(400, "malformed chunk"));
-                }
-                buf.advance(2);
-                c.left = None;
-            }
+                Some(_) => return Chunked::Bad(bad(400, "malformed chunk")),
+            },
             Some(n) => {
                 if buf.is_empty() {
                     return Chunked::Need;

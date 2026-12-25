@@ -290,7 +290,7 @@ impl FrameWriter {
     #[inline]
     pub fn begin(&mut self, tag: u8) -> Mark {
         // The header must not straddle a spill; make room first.
-        if self.chunk.len() + HEADER_LEN > BUF && !self.chunk.is_empty() {
+        if self.chunk.len() + HEADER_LEN > BUF {
             self.spill();
         }
         let mark = self.point();
@@ -640,10 +640,11 @@ pub fn tune_allocator() {
 pub fn trim_allocator() -> bool {
     #[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]
     {
-        use std::sync::Mutex;
         use std::time::{Duration, Instant};
+
+        use parking_lot::Mutex;
         static LAST: Mutex<Option<Instant>> = Mutex::new(None);
-        let Ok(mut last) = LAST.try_lock() else {
+        let Some(mut last) = LAST.try_lock() else {
             return false;
         };
         let now = Instant::now();
@@ -662,68 +663,62 @@ pub fn trim_allocator() -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
     use super::*;
+
+    /// Queue `body` as held, by a handle whose release adds one to `released`.
+    fn put_counted(w: &mut FrameWriter, body: Vec<u8>, released: &Arc<AtomicUsize>) {
+        type Owner = (Vec<u8>, Arc<AtomicUsize>);
+        unsafe fn release(p: *const ()) {
+            // SAFETY: a `Box<Owner>` leaked below.
+            let owner = unsafe { Box::from_raw(p as *mut Owner) };
+            owner.1.fetch_add(1, Relaxed);
+        }
+        let owner: Box<Owner> = Box::new((body, released.clone()));
+        let data: *const [u8] = owner.0.as_slice();
+        let owner = Box::into_raw(owner) as *const ();
+        // SAFETY: the box lives until `release` frees it.
+        unsafe { w.put_held(data, owner, release) };
+    }
 
     /// A held body is written in place, survives partial writes, and its
     /// handle is released once: when written, when dropped unwritten, and
     /// at once when it is short enough to be copied.
     #[test]
     fn held_bodies_are_released_once() {
-        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-        static RELEASED: AtomicUsize = AtomicUsize::new(0);
-        unsafe fn release(p: *const ()) {
-            // SAFETY: a `Box<Vec<u8>>` leaked below.
-            drop(unsafe { Box::from_raw(p as *mut Vec<u8>) });
-            RELEASED.fetch_add(1, Relaxed);
-        }
-        let held = |w: &mut FrameWriter, n: usize| {
-            let b = Box::new(vec![7u8; n]);
-            let data: *const [u8] = b.as_slice();
-            let owner = Box::into_raw(b) as *const ();
-            // SAFETY: the box lives until `release` frees it.
-            unsafe { w.put_held(data, owner, release) };
-        };
+        let released = Arc::new(AtomicUsize::new(0));
+        let held = |w: &mut FrameWriter, n| put_counted(w, vec![7u8; n], &released);
         let mut w = FrameWriter::with_inline_limit(16);
         w.header(0, 100);
         held(&mut w, 100);
         held(&mut w, 8); // copied, released now
-        assert_eq!(RELEASED.load(Relaxed), 1);
+        assert_eq!(released.load(Relaxed), 1);
         assert_eq!(w.len(), HEADER_LEN + 108);
         w.advance(HEADER_LEN + 30);
         assert_eq!(w.slices().next().unwrap(), &[7u8; 70][..]);
-        assert_eq!(RELEASED.load(Relaxed), 1);
+        assert_eq!(released.load(Relaxed), 1);
         w.advance(78);
         assert!(w.is_empty());
-        assert_eq!(RELEASED.load(Relaxed), 2);
+        assert_eq!(released.load(Relaxed), 2);
         held(&mut w, 64);
         drop(w);
-        assert_eq!(RELEASED.load(Relaxed), 3);
+        assert_eq!(released.load(Relaxed), 3);
         let mut w = FrameWriter::with_inline_limit(16);
         w.header(0, 50);
         held(&mut w, 50);
         let (tag, body) = w.take_frame();
         assert_eq!((tag, &body[..]), (0, &[7u8; 50][..]));
-        assert_eq!(RELEASED.load(Relaxed), 3);
+        assert_eq!(released.load(Relaxed), 3);
         drop(body);
-        assert_eq!(RELEASED.load(Relaxed), 4);
+        assert_eq!(released.load(Relaxed), 4);
     }
 
     #[test]
     fn rewind_drops_what_followed_the_point() {
-        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-        static RELEASED: AtomicUsize = AtomicUsize::new(0);
-        unsafe fn release(p: *const ()) {
-            // SAFETY: a `Box<Vec<u8>>` leaked below.
-            drop(unsafe { Box::from_raw(p as *mut Vec<u8>) });
-            RELEASED.fetch_add(1, Relaxed);
-        }
-        let held = |w: &mut FrameWriter, n: usize| {
-            let b = Box::new(vec![9u8; n]);
-            let data: *const [u8] = b.as_slice();
-            let owner = Box::into_raw(b) as *const ();
-            // SAFETY: the box lives until `release` frees it.
-            unsafe { w.put_held(data, owner, release) };
-        };
+        let released = Arc::new(AtomicUsize::new(0));
+        let held = |w: &mut FrameWriter, n| put_counted(w, vec![9u8; n], &released);
         // From the middle of the chunk, past held bodies and a spill.
         let mut w = FrameWriter::with_inline_limit(16);
         let mark = w.begin(0);
@@ -734,7 +729,7 @@ mod tests {
         w.put_slice(&[1u8; BUF + 10]);
         held(&mut w, 40);
         w.rewind(at);
-        assert_eq!(RELEASED.load(Relaxed), 2);
+        assert_eq!(released.load(Relaxed), 2);
         assert_eq!(w.since(mark), 4);
         w.put_slice(b"!");
         w.end(mark);
@@ -747,14 +742,14 @@ mod tests {
         held(&mut w, 30);
         w.put_slice(b"cd");
         w.rewind(at);
-        assert_eq!(RELEASED.load(Relaxed), 3);
+        assert_eq!(released.load(Relaxed), 3);
         assert_eq!(w.len(), 32);
         w.put_slice(b"ef");
         let mut want = b"ab".to_vec();
         want.extend_from_slice(&[9u8; 30]);
         want.extend_from_slice(b"ef");
         assert_eq!(w.take(), want);
-        assert_eq!(RELEASED.load(Relaxed), 4);
+        assert_eq!(released.load(Relaxed), 4);
     }
 
     #[cfg(feature = "tokio")]
