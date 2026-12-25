@@ -613,8 +613,6 @@ fn relieve_now(over: usize) {
 /// Bytes of entries that may still be moved, while room is being made
 /// ([`clear`]); no limit otherwise.
 static MOVES: AtomicUsize = AtomicUsize::new(usize::MAX);
-/// Whether entries nobody reads are to go meanwhile rather than move.
-static EVICTS: AtomicBool = AtomicBool::new(false);
 /// Bytes of chunks entries were moved into, in all.
 static MOVED: AtomicUsize = AtomicUsize::new(0);
 /// The free memory at `a` becomes a chunk of `class`.
@@ -2513,8 +2511,9 @@ pub(crate) fn give_back(want: usize) -> usize {
 /// most `most` bytes of it: a copy may need memory that is not resident yet,
 /// before the original's is back. That gains what is free in these units, and
 /// is only done where it is a good part of them ([`CLEAR_GAIN`]). With `evict`
-/// the cache lets go of what nobody reads in them instead, and of everything
-/// once `most` have moved ([`may_move`]), and all of it counts.
+/// the cache lets go of what nobody reads in them instead while it is over its
+/// budget, and of everything once `most` have moved ([`may_move`]), and all of
+/// it counts.
 ///
 /// The caller goes on with moving, and then [`finish`]es. Unlike [`maintain`]
 /// and [`trim`], this waits for whoever is at it already, and takes as many
@@ -2522,7 +2521,6 @@ pub(crate) fn give_back(want: usize) -> usize {
 pub(crate) fn clear(want: usize, evict: bool, most: usize) -> usize {
     let mut ev = EVACUATIONS.lock();
     MOVES.store(most, Relaxed);
-    EVICTS.store(evict, Relaxed);
     let (gain, spans) = PAGES.lock().empty(ev.tick, want, evict, most);
     ev.evacuate_drained(spans);
     gain
@@ -2530,13 +2528,13 @@ pub(crate) fn clear(want: usize, evict: bool, most: usize) -> usize {
 
 /// Whether an entry of `size` bytes in an evacuating span may move. It always
 /// may unless [room is being made](clear). Then it has to go if it is `cold`, one
-/// nobody reads, and entries are to go, as they are if its shard is `over` its
-/// budget; or if there is no memory for a copy.
+/// nobody reads, and its shard is `over` its budget; or if there is no memory
+/// for a copy.
 pub(crate) fn may_move(size: usize, cold: bool, over: bool) -> bool {
     if MOVES.load(Relaxed) == usize::MAX {
         return true;
     }
-    if cold && (over || EVICTS.load(Relaxed)) {
+    if cold && over {
         return false;
     }
     MOVES
@@ -2555,7 +2553,6 @@ pub(crate) fn may_move(size: usize, cold: bool, over: bool) -> bool {
 pub(crate) fn finish() {
     let mut ev = EVACUATIONS.lock();
     MOVES.store(usize::MAX, Relaxed);
-    EVICTS.store(false, Relaxed);
     let spans: Vec<usize> = ev.spans.drain(..).map(|e| e.span).collect();
     let (done, stuck): (Vec<usize>, Vec<usize>) = spans.into_iter().partition(|&s| emptied(s));
     release(&done);

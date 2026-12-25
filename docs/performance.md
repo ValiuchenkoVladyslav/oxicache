@@ -5933,3 +5933,96 @@ served by an old server as well, but gains nothing there: they agree on P-384, a
 
 The server's file is 2 MB larger (3.1 to 5.2), a third of it AES-GCM for AVX-512. A clean build takes 101 s, not 70,
 with two jobs. It needs a C compiler, as with `ring`, and nothing else on Linux.
+
+## Room made at fewer hits, and memcached again (2026-12-25)
+
+Since the capacity holds at every moment, a full cache passed the ceiling again and again: the budget was fitted
+to the ceiling itself. Each time, whole units were cleared, with entries that were still wanted in them. Now the
+budget stays 1 MiB (at most 1/64 of the capacity) below the ceiling, those next in turn are evicted first and units
+are cleared only if that was not enough, and an entry nobody reads is dropped from such a unit only while its
+shard is over its budget. The ceiling is where it was.
+
+Ryzen 5 5600H (6 cores, 12 threads), 7 GB, Linux 6.18, loopback. memcached 1.6.47 in podman.
+
+### Hit ratio
+
+`hitratio` over TCP at 40,000 requests/s, servers on four physical cores, values over 1,000,000 bytes refused, no
+TTLs. "Before" is `826a9a8`, the last build without the ceiling (`7af5488` in the rows marked *), "main" is
+`a0798e0`. GETs that hit, means of 2 runs, or 3 in the rows marked *.
+
+| | limit, MiB | before | main | now | memcached |
+|---|---|---|---|---|---|
+| `zipf` | 32 | 82.00% | 81.34% | 81.53% | 78.82% |
+| `onehit` | 32 | 41.83% | 41.14% | 41.58% | 35.73% |
+| `scan` | 32 | 48.89% | 47.40% | 47.80% | 43.06% |
+| `shift` | 32 | 75.45% | 71.34% | 75.45% | 70.29% |
+| `loop` | 32 | 49.44% | 47.41% | 47.83% | 43.06% |
+| `decay` | 32 | 57.81% | 57.05% | 57.55% | 56.92% |
+| `lfu` | 32 | 27.19% | 26.39% | 26.61% | 19.80% |
+| `burst` | 32 | 59.32% | 57.41% | 59.17% | 57.06% |
+| `burst2` | 32 | 69.03% | 67.43% | 68.97% | 66.01% |
+| `queue` | 32 | 59.25% | 56.62% | 59.15% | 57.06% |
+| `turn` | 32 | 43.88% | 43.34% | 43.64% | 44.89% |
+| `busy` | 32 | 67.78% | 63.83% | 65.53% | 53.18% |
+| Twitter 52 * | 32 | 88.33% | 87.70% | 88.27% | 85.95% |
+| Twitter 52 * | 64 | 89.87% | 89.39% | 89.88% | 89.24% |
+| Twitter 45 | 32 | 62.52% | 61.11% | 62.32% | 61.68% |
+| Twitter 45 | 64 | 63.91% | 62.67% | 63.80% | 63.41% |
+| Meta `mc-1` * | 64 | 85.45% | 84.93% | 85.24% | 87.26% |
+| Meta `mc-1` * | 256 | 90.64% | 90.12% | 90.62% | 90.67% |
+| Meta `kv-202401-1` | 64 | 80.56% | 79.77% | 80.21% | 81.55% |
+| Meta `kv-202401-1` | 256 | 87.01% | 85.69% | 86.84% | 87.32% |
+| Wikimedia `text-0` | 512 | 20.69% | 20.62% | 20.61% | 16.06% |
+| Wikimedia `text-0` | 1024 | 27.61% | 27.54% | 27.53% | 22.58% |
+
+The first 5M requests of the Twitter clusters (10 % of the keys, reads only), 3M rows of Meta's, 2M of Wikimedia's.
+`busy`, `loop` and `scan` are still 1.1 to 2.3 points below "before". At 32 MiB the process is about 2 MiB
+smaller than it was; whether that is all of the reason was not measured.
+
+Whole traces, measured with main and not again since: all five days of Meta's memcache trace (598M requests, 34 GiB
+of objects) and the week of Twitter's cluster 52 (1.34 billion, 2.3 GiB), at full speed over 32 connections, one run
+each, both servers side by side. Such a replay agrees with `hitratio` within about 0.2 points at 256 MiB, and is off
+by up to 1 at 64. Resident memory at its peak, and after 20 s of rest.
+
+| | limit, MiB | GETs that hit, oxicache | memcached | MiB, oxicache | memcached |
+|---|---|---|---|---|---|
+| Meta | 256 | 91.28% | 91.89% | 261, 247 | 264, 264 |
+| Meta | 1024 | 94.33% | 94.19% | 1029, 1014 | 1036, 1036 |
+| Twitter 52 | 128 | 91.80% | 91.60% | 133, 130 | 139, 139 |
+| Twitter 52 | 512 | 94.91% | 94.72% | 520, 513 | 534, 534 |
+
+### Load
+
+`bench/compare/load`, both servers in podman on the host's network, 256-byte values, medians of 3 rounds of 10 s.
+oxicache is this change's build, memcached was measured earlier the same day. CPU is `/proc/stat` of the server's
+CPUs, interrupts included. With one core its sibling was idle; with four the generator ran on the siblings too, so
+the second table is not four times the first. 64x16 is 64 connections with 16 requests under way each.
+
+| one core, both 100 % busy | oxicache req/s | µs a request | memcached req/s | µs a request |
+|---|---|---|---|---|
+| GETs, 64x16 | 2.02M | 0.49 | 732k | 1.37 |
+| 30 % SETs, 64x16 | 1.89M | 0.53 | 765k | 1.31 |
+| GETs, 256x1 | 173k | 5.79 | 129k | 7.75 |
+| 30 % SETs, 256x1 | 172k | 5.81 | 130k | 7.70 |
+| 30 % SETs, 64x16, evicting | 1.91M | 0.53 | 870k | 1.15 |
+
+| four cores | oxicache req/s | busy | µs a request | memcached req/s | busy | µs a request |
+|---|---|---|---|---|---|---|
+| GETs, 64x16 | 5.13M | 100% | 0.78 | 2.35M | 96% | 1.64 |
+| 30 % SETs, 64x16 | 4.44M | 99.9% | 0.90 | 2.00M | 95% | 1.89 |
+| GETs, 256x1 | 472k | 100% | 8.47 | 391k | 99% | 10.15 |
+| 30 % SETs, 256x1 | 469k | 100% | 8.53 | 386k | 99.6% | 10.33 |
+| 30 % SETs, 64x16, evicting | 4.80M | 99.4% | 0.83 | 1.87M | 97% | 1.97 |
+
+- Main's build was within 3.5 % in every row, most within 1 %.
+- Peak memory: 131 to 134 MiB with 400k keys (memcached 159), 257 to 259 with a limit of 256 (268).
+- In the evicting rows, whose keys are uniformly random, 20.2 and 19.9 % of GETs hit, for 20.4 and 20.1 % on main:
+  what the margin costs. memcached: 17.5 %.
+
+### What is not covered
+
+- CI sees what the ceiling costs in hits on `shift` only: the server has to reach 75.3 % there. It got 75.45 % in
+  every run, on GitHub's machine too, and main's build 69.7 to 73.7 %. The other workloads came out too close to
+  main's, or too far apart from run to run.
+- `bench/compare/hard.sh` fails on this machine in `stuck` (137 MiB, for 136) and `wear`, before and after: peaks
+  are the same or lower now.

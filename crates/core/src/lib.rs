@@ -1697,11 +1697,10 @@ impl Cache {
                 self.set_budget(fits.max(self.least()));
                 self.step.store(self.capacity / STEP_SHARE, Relaxed);
             }
-            // Large entries leave no holes: those next in turn go. Of small ones
-            // those go that are in the units picked, or most of what is evicted
-            // would only make room in units that stay.
-            let in_turn = large::in_use() > slab::usage().mapped;
-            if in_turn == tries.is_multiple_of(2) {
+            // First those next in turn, which are worth the least. Small ones may
+            // only leave holes in units that stay: if that was not enough, units
+            // are emptied, whatever is in them.
+            if tries.is_multiple_of(2) {
                 self.shrink(evict);
             } else {
                 slab::clear(evict, true, most);
@@ -1720,7 +1719,9 @@ impl Cache {
     /// what lies free among them. Of that only a usual share counts
     /// ([`IDLE_SHARE`]): if it is more, entries have just left, and it is on its
     /// way back. Less what [`rebalance`](Self::rebalance) has found to be needed
-    /// for what comes and goes.
+    /// for what comes and goes, and a little ([`MARGIN`]): with the budget right
+    /// at the ceiling, a full cache passes it all the time, and
+    /// [making room](Self::make_room) costs hits.
     fn fits(&self) -> usize {
         let ceiling = slab::ceiling();
         if ceiling == usize::MAX {
@@ -1731,7 +1732,9 @@ impl Cache {
         let idle = (slab.free + slab.pool + large::warm()).min(held);
         let others = (held - idle).saturating_sub(live);
         let idle = idle.min(held / IDLE_SHARE);
-        (ceiling + (used - live)).saturating_sub(others + idle + self.grown.load(Relaxed))
+        let margin = MARGIN.min(self.capacity / 64);
+        let taken = others + idle + self.grown.load(Relaxed) + margin;
+        (ceiling + (used - live)).saturating_sub(taken)
     }
 
     /// What making room leaves the entries, whatever it is made for.
@@ -1977,6 +1980,9 @@ const WARM_SHARE: usize = 64;
 
 /// How long one write may be held up to make room for it, at most.
 const ROOM_PATIENCE: Duration = Duration::from_millis(50);
+/// How far below the ceiling the budget is kept, but no more than 1/64 of the
+/// capacity.
+const MARGIN: usize = 1 << 20;
 /// The share of the entries' memory that may lie free among them as a matter of
 /// course (1/8).
 const IDLE_SHARE: usize = 8;
