@@ -89,9 +89,9 @@ there. One that lowers a row is not taken, whatever it wins elsewhere. The check
 sees the eviction policy, what an entry is charged, and in the rows with an `@` what the background
 thread takes off the budget for memory that the slab holds idle, but not what it takes off for the
 process's peak, nor what making room under the memory ceiling evicts. The floor is for those two:
-how much memory is resident differs from run to run, so it catches a loss of a point or more, not a
-small one. The other workloads have none: from run to run and machine to machine they differ by about
-as much as such a loss costs them.
+how much memory is resident differs from run to run, but `shift` comes out at 75.45 % every time, so
+that a loss of 0.15 points on it fails. The other workloads have none: from run to run and machine to
+machine they differ by about as much as such a loss costs them.
 
 ## Production traces (Twitter)
 
