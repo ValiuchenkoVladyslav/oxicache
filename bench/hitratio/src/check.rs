@@ -12,9 +12,10 @@
 //! enough for another admission policy to go in or out unseen.
 //!
 //! These runs leave out the ceiling the server keeps its whole process
-//! under: how much memory is resident is the kernel's to say. So a few
-//! workloads are replayed against `oxicache-server` too, which must not come
-//! out below a floor.
+//! under: how much memory is resident is the kernel's to say. So
+//! `shift`, which loses the most when that goes wrong and is the steadiest
+//! when it does not, is replayed against `oxicache-server` too, which must not
+//! come out below a floor.
 
 use std::fmt::Write as _;
 use std::net::{TcpListener, TcpStream};
