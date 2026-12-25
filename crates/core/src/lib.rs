@@ -381,12 +381,26 @@ pub struct Cache {
     _emptied: Emptied,
 }
 
+/// How many caches the process has.
+static CACHES: AtomicUsize = AtomicUsize::new(0);
+
 /// Gives the slab's pages back when a cache is dropped: its crawler, which
 /// would, stops with it, and a cache made later would be charged for them.
+/// One of the [`CACHES`] until then.
 struct Emptied;
+
+impl Emptied {
+    fn new() -> Self {
+        if CACHES.fetch_add(1, Relaxed) > 0 {
+            slab::set_ceiling(usize::MAX);
+        }
+        Self
+    }
+}
 
 impl Drop for Emptied {
     fn drop(&mut self) {
+        CACHES.fetch_sub(1, Relaxed);
         slab::flush_thread_cache();
         slab::maintain(false);
     }
@@ -417,24 +431,27 @@ impl Cache {
         // The shard index is the top log2(n) bits of the hash and must stay
         // clear of the index's tag (bits 32..48).
         assert!(n <= 1 << 16, "at most 65536 shards");
-        let per = capacity.get() / n;
-        if capacity.get() < SMALL_CACHE {
+        // More than any machine has, such as `usize::MAX` for no limit: with
+        // room for sums and shares of it.
+        let capacity = capacity.get().min(1 << 56);
+        let per = capacity / n;
+        if capacity < SMALL_CACHE {
             slab::use_small_units();
         }
-        slab::keep_for(capacity.get());
+        slab::keep_for(capacity);
         Self {
             shards: (0..n).map(|_| Shard::new(per)).collect(),
             hasher: KeyHash::default(),
-            capacity: capacity.get(),
+            capacity,
             per_shard: AtomicUsize::new(per),
             outside: std::sync::OnceLock::new(),
             loaded: 0,
             grown: Default::default(),
             unfit: AtomicUsize::new(0),
-            budget: AtomicUsize::new(first_budget(capacity.get())),
+            budget: AtomicUsize::new(first_budget(capacity)),
             ceiling: AtomicUsize::new(usize::MAX),
             yielded: AtomicUsize::new(0),
-            step: AtomicUsize::new(capacity.get() / STEP_SHARE),
+            step: AtomicUsize::new(capacity / STEP_SHARE),
             rooms: AtomicUsize::new(0),
             clearing: Mutex::new(()),
             counters: Counters::new(
@@ -444,7 +461,7 @@ impl Cache {
             skew: Default::default(),
             #[cfg(any(test, feature = "hash-seed"))]
             repeats: false,
-            _emptied: Emptied,
+            _emptied: Emptied::new(),
         }
     }
 
@@ -1570,15 +1587,12 @@ impl Cache {
 
     /// From now on, keep the process under a ceiling too, between one
     /// [`rebalance`](Self::rebalance) and the next: whoever takes it over has
-    /// to [make room](Self::make_room). Only one cache can: with a second one
-    /// there is no telling whose entries are to go, and neither does.
+    /// to [make room](Self::make_room). Only the one cache of a process can:
+    /// while there is a second one, it would have to give up its own entries
+    /// for the other's.
     fn keep(self: &Arc<Self>) {
         let mut kept = KEPT.lock();
-        if let Some(other) = kept.upgrade()
-            && !Arc::ptr_eq(&other, self)
-        {
-            other.ceiling.store(usize::MAX, Relaxed);
-            slab::set_ceiling(usize::MAX);
+        if CACHES.load(Relaxed) > 1 || std::ptr::eq(kept.as_ptr(), Arc::as_ptr(self)) {
             return;
         }
         *kept = Arc::downgrade(self);
@@ -1599,6 +1613,10 @@ impl Cache {
     fn measure(&self) -> Option<isize> {
         let ceiling = self.ceiling.load(Relaxed);
         if ceiling == usize::MAX {
+            return None;
+        }
+        if CACHES.load(Relaxed) > 1 {
+            slab::set_ceiling(usize::MAX);
             return None;
         }
         let ceiling = ceiling + self.yielded.load(Relaxed);
@@ -2010,8 +2028,8 @@ const STEP_MAX_SHARE: usize = 8;
 /// Entries evicted in one hold of a shard's mutex to make room.
 const SHRINK_CHUNK: usize = 256;
 
-/// The cache whose memory is kept under the ceiling: the last one that
-/// [`spawn_crawler`] was given.
+/// The cache whose memory is kept under the ceiling, while it is the only one:
+/// the last that was that and had a [crawler](spawn_crawler).
 static KEPT: Mutex<Weak<Cache>> = Mutex::new(Weak::new());
 
 /// Look at how much memory the process has resident, and note if that is over
@@ -2128,8 +2146,8 @@ impl Crawler {
 ///
 /// From here on the process is also kept within the capacity between those
 /// quarters of a second: what `cache` writes waits, if need be, for room to be
-/// made ([`make_room`]). That is for the only cache of a process: once there is
-/// a second one with a crawler, neither does it.
+/// made ([`make_room`]). That is for the only cache of a process: while there is
+/// a second one, neither does it.
 pub fn spawn_crawler(cache: &Arc<Cache>) -> std::io::Result<std::thread::JoinHandle<()>> {
     let weak = Arc::downgrade(cache);
     cache.keep();
@@ -2144,6 +2162,8 @@ pub fn spawn_crawler(cache: &Arc<Cache>) -> std::io::Result<std::thread::JoinHan
                     Some(cache) => {
                         if tick.elapsed() >= REBALANCE_EVERY {
                             tick = Instant::now();
+                            // Others may have gone since.
+                            cache.keep();
                             cache.rebalance();
                         }
                         // Those who write see to it themselves, but what else
@@ -3265,6 +3285,15 @@ mod tests {
         assert_eq!(c.len(), 35);
         let s = c.stats();
         assert_eq!((s.del_hits, s.del_misses), (34, 4));
+    }
+
+    /// "No limit", as a program that embeds the cache may say it.
+    #[test]
+    fn the_largest_capacity_there_is() {
+        let c = Cache::for_tests(usize::MAX, 2);
+        c.set(b"k", b"v").unwrap();
+        c.rebalance();
+        assert_eq!(c.get(b"k").unwrap().value(), b"v");
     }
 
     /// The entry header holds key and value lengths as `u32`: a longer
