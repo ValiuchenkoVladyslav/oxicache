@@ -644,6 +644,8 @@ What keeps the zones alike when servers fail:
   server, and the `DEL` of a copy, after a change that home decided, does not go home. At home the server
   that stood in is sent the `DEL` too. A server that is up but failed to confirm is sent a `PING` at once,
   and then every second.
+- **Refused values.** Zones can differ in size, so one may refuse as `TooLarge` a value that another takes.
+  The server that does is sent a `DEL` for the key, as what it still has is old. With one zone it keeps that.
 - **Confirmation.** A client can be told how many zones have to confirm a write or delete. A server that
   stands in for the key's own does not count.
 

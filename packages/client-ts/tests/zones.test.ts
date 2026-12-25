@@ -31,7 +31,13 @@ import {
 import { timedOut } from "../src/transport";
 import { http } from "../src/transport/http";
 import { tcp } from "../src/transport/tcp";
-import type { Reply } from "../src/wire";
+import {
+  decodeReplies,
+  EMPTY,
+  encodeReplies,
+  MAX_FRAME,
+  type Reply,
+} from "../src/wire";
 import { Fake } from "./fake";
 import { keyOn, must, until } from "./must";
 import { connect, startServer, type TestServer } from "./server";
@@ -119,6 +125,74 @@ class Direct {
     for (const c of this.clients) c.close();
   }
 }
+
+// Zones can differ in size, and one may refuse a value that another takes.
+describe.each(["tcp", "http"] as const)("a small zone over %s", (kind) => {
+  const value = "x".repeat(3 << 20);
+  let servers: TestServer[];
+  let clients: Client[];
+  /** In the large zone, in the small one, and one that needs both. */
+  let a: Client;
+  let b: Client;
+  let all: Client;
+  let direct: Client;
+
+  beforeAll(async () => {
+    servers = await Promise.all([
+      startServer({ OXICACHE_ZONE: "a" }),
+      startServer({ OXICACHE_ZONE: "b", OXICACHE_CAPACITY: "4M" }),
+    ]);
+    clients = await Promise.all([
+      client(kind, servers, "a"),
+      client(kind, servers, "b"),
+      client(kind, servers, "a", { confirm: "all" }),
+      connect(must(servers[1])),
+    ]);
+    [a, b, all, direct] = clients as [Client, Client, Client, Client];
+  });
+  afterAll(async () => {
+    for (const c of clients) c.close();
+    await Promise.all(servers.map((s) => s.stop()));
+  });
+
+  const TOO_LARGE = expect.objectContaining({ status: Status.TooLarge });
+  const NOT_BY_B = expect.objectContaining({ zones: ["b"] });
+  test.each([
+    ["a set", () => a.set("k", value), null],
+    ["a batch", () => a.batch([op.set("k", value), op.set("o", 1)]), null],
+    ["a batch of one", () => a.batch([op.set("k", value)]), null],
+    ["its own set", () => b.set("k", value), TOO_LARGE],
+    [
+      "its own batch",
+      () => b.batch([op.set("k", value), op.set("o", 1)]),
+      TOO_LARGE,
+    ],
+    ["a confirmed set", () => all.set("k", value), NOT_BY_B],
+    ["a confirmed batch", () => all.batch([op.set("k", value)]), NOT_BY_B],
+  ])("does not keep what %s replaces", async (_, write, error) => {
+    await direct.del("o");
+    await a.set("k", "old");
+    await a.flush();
+    const failure = await write().then(
+      () => null,
+      (e) => e,
+    );
+    expect(failure).toEqual(error);
+    await Promise.all([a, b, all].map((c) => c.flush()));
+    expect(await direct.get("k")).toBeNull();
+    expect((await b.get<string>("k"))?.length).toBe(value.length);
+  });
+
+  test("does not keep what a refill replaces", async () => {
+    await a.del("k");
+    const lease = await a.get("k", { lease: 60_000 });
+    await direct.set("k", "old");
+    if (lease.kind !== "won") throw new Error(lease.kind);
+    expect(await a.set("k", value, { lease: lease.token })).toBe(true);
+    await a.flush();
+    expect(await direct.get("k")).toBeNull();
+  });
+});
 
 describe.each(["tcp", "http"] as const)("zones over %s", (kind) => {
   let servers: TestServer[];
@@ -952,6 +1026,55 @@ describe("what callers do not wait for", () => {
     expect(await Promise.race([flushed, Bun.sleep(1000)])).toBe(true);
     stop.abort();
     await writer;
+    c.close();
+  });
+
+  test("is a copy only if a request can hold it", async () => {
+    const { h, o, c } = await two();
+    const long = "k".repeat(1000);
+    const small = new Uint8Array(1 << 19);
+    const large = new Uint8Array(MAX_FRAME - 1000);
+    o.store.set("s", encodeValue(small));
+    o.store.set("l", encodeValue(large));
+    o.store.set(long, encodeValue(large));
+    // The large one fits alone, but not under the long key.
+    const got = await c.batch([op.get("s"), op.get("l"), op.get(long)]);
+    expect(got.map((v) => (v as Uint8Array).length)).toEqual([
+      small.length,
+      large.length,
+      large.length,
+    ]);
+    await c.flush();
+    expect(h.store.has("l")).toBe(true);
+    expect(h.store.has(long)).toBe(false);
+    // Nor for a lease.
+    const { request } = h;
+    h.request = (frame, to) =>
+      frame[0] === Op.LeaseGet
+        ? Promise.resolve({ status: Status.Lease, body: new Uint8Array(8) })
+        : request.call(h, frame, to);
+    const hit = await c.get<Uint8Array>(long, { lease: 1000 });
+    expect(hit.kind === "hit" && hit.value.length).toBe(large.length);
+    expect(o.ops).not.toContain(Op.LeaseGet);
+    c.close();
+  });
+
+  test("a value with no room beside its TTL is asked for alone", async () => {
+    const { o, c } = await two();
+    const large = encodeValue(new Uint8Array(MAX_FRAME - 5));
+    o.store.set("k", large);
+    // As the real one does with what its answer has no room for.
+    const { request } = o;
+    o.request = async (frame, to) => {
+      const reply = await request.call(o, frame, to);
+      if (reply.body.length <= MAX_FRAME) return reply;
+      const no = { status: Status.TooLarge, body: EMPTY };
+      const [ttl] = decodeReplies(reply.body);
+      return { ...reply, body: encodeReplies([must(ttl), no]) };
+    };
+    expect((await c.get<Uint8Array>("k"))?.length).toBe(MAX_FRAME - 5);
+    o.store.delete("k");
+    expect(await c.get("k")).toBeNull();
     c.close();
   });
 

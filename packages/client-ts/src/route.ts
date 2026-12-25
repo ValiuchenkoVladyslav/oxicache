@@ -39,6 +39,7 @@ import {
   ClosedError,
   type Compression,
   IdentityError,
+  isAnswer,
   MovedError,
   UnconfirmedError,
 } from "./transport.js";
@@ -58,6 +59,7 @@ import {
   HEADER_LEN,
   leasePrefix,
   loadU32,
+  MAX_FRAME,
   MAX_ITEMS,
   Op,
   plainSetFrame,
@@ -86,8 +88,11 @@ const BEHIND_MAX = 64 << 20;
  */
 const COPY_TTL_MS = 60_000;
 
-/** The most bytes of copies that go out with one request. */
+/** How many bytes of copies are enough for one request. */
 const COPIES_SIZE = 1 << 20;
+/** What a LEASESET has beside the key and the value, which no other copy has more
+ * of. */
+const LEASE_SET_SIZE = 2 * U64 + 2 * U32;
 
 /** How long to wait before a server that is up is told again what it missed. */
 const REPLAY_GAP_MS = 1_000;
@@ -188,6 +193,16 @@ function tagIn(zone: string, key: Uint8Array): string {
 
 function isMiss(reply: Reply | undefined): boolean {
   return reply === undefined || reply.status === Status.NotFound;
+}
+
+/** Whether a server did what it was asked, or found nothing to do it to. */
+function isTaken(reply: Reply | undefined): boolean {
+  return reply !== undefined && isAnswer(reply.status);
+}
+
+/** Whether a request can store `value`, which was an answer, with its `key`. */
+function fits(key: Uint8Array, value: Uint8Array): boolean {
+  return LEASE_SET_SIZE + key.length + value.length <= MAX_FRAME;
 }
 
 /** The answer to a request that several zones answered: the first that is not a
@@ -702,6 +717,7 @@ export class ClusterTransport {
     if (first.name === this.servers.home?.name && isInteger(found.value))
       return null;
     const seat = this.servers.owner(first, key);
+    if (seat === null || !fits(key, found.value)) return found.value;
     const token = new DataView(lease.buffer, lease.byteOffset, lease.length);
     // Not in anyone's way: a write or delete since has ended the lease.
     const raw = encodeLeaseSetFrame(
@@ -710,7 +726,7 @@ export class ClusterTransport {
       token.getBigUint64(0, true),
       copyTtl(found.until),
     );
-    if (seat !== null) this.follow(seat, [itemOf(key, raw)], raw, null);
+    this.follow(seat, [itemOf(key, raw)], raw, null);
     return found.value;
   }
 
@@ -721,9 +737,14 @@ export class ClusterTransport {
       const both = encodeBatchOf([encodeTtlFrame(key), encodeGetFrame(key)]);
       const asked = performance.now();
       const { body } = await this.send(zone, key, both);
-      const [ttl, get] = decodeReplies(body);
-      if (ttl === undefined || isMiss(ttl) || get?.status !== Status.Ok)
-        return null;
+      const [ttl, inBatch] = decodeReplies(body);
+      if (ttl === undefined || isMiss(ttl)) return null;
+      // One that is as large as an answer can be has no room beside another.
+      const get =
+        inBatch?.status === Status.TooLarge
+          ? await this.send(zone, key, encodeGetFrame(key))
+          : inBatch;
+      if (get?.status !== Status.Ok) return null;
       return { value: get.body, until: asked + left(ttl) };
     } catch {
       return null;
@@ -746,11 +767,17 @@ export class ClusterTransport {
     for (const { zone, key, value, until } of found) {
       const seat = this.servers.owner(zone, key);
       if (!seat?.member.isUp || isInteger(value)) continue;
-      if (!this.changes.isSame(key, since)) continue;
+      if (!this.changes.isSame(key, since) || !fits(key, value)) continue;
       const raw = encodeAddFrame(key, value, copyTtl(until));
+      const item = itemOf(key, raw);
+      // There may be no room for another beside it.
+      if (raw.length >= COPIES_SIZE) {
+        go(seat, [item]);
+        continue;
+      }
       const copies = by.get(seat) ?? { items: [], size: 0 };
       by.set(seat, copies);
-      copies.items.push(itemOf(key, raw));
+      copies.items.push(item);
       copies.size += raw.length;
       if (copies.size < COPIES_SIZE) continue;
       go(seat, copies.items);
@@ -1055,7 +1082,8 @@ export class ClusterTransport {
     changes: readonly Change[],
     miss: Miss,
   ): Promise<void> {
-    if (!unreachable(e) || this.servers.dead) return;
+    if (this.servers.dead) return;
+    if (!unreachable(e)) return this.refused(seat, changes, miss);
     const tried = [this.missedBy(seat, changes, miss)];
     const zone = this.servers.zoneNamed(seat.zone);
     if (zone && (e instanceof MovedError || e instanceof NotSentError))
@@ -1065,6 +1093,25 @@ export class ClusterTransport {
           tried.push(this.missedBy(now, [change], miss));
       }
     await Promise.all(tried);
+  }
+
+  /** `seat` answered `changes` but did not take them, as a value is too large for
+   * it, say. Another zone may have, and then what it still has is old. */
+  private async refused(
+    seat: Seat,
+    changes: readonly Change[],
+    miss: Miss,
+  ): Promise<void> {
+    const zone = this.servers.zoneNamed(seat.zone);
+    if (zone === undefined || this.servers.view.zones.length === 1) return;
+    const parcels = new Parcels(this.servers);
+    for (const { key, raw } of changes) {
+      const op = raw[0] as Op;
+      if (kindOf(op) !== "write" || isTouch(op)) continue;
+      if (this.changes.isReplaced(key, miss.since, seat.name)) continue;
+      parcels.put(zone, seat, delOf(key), false);
+    }
+    await Promise.all(this.leave(parcels, miss, true));
   }
 
   /** The same for those that `change` would have gone to before `seat`, which has
@@ -1105,6 +1152,13 @@ export class ClusterTransport {
         if (to.seat.name !== name) {
           const tries = changes.map((c) => this.passedBy(to.seat, c, miss));
           tried = Promise.all(tries.flat());
+        }
+        // Of several in one request each has an answer of its own, which is empty
+        // unless it says why the item was refused.
+        if (reply.body.length > U32 + HEADER_LEN * changes.length) {
+          const all = decodeReplies(reply.body);
+          const no = changes.filter((_, i) => !isTaken(all[i]));
+          tried = this.refused(to.seat, no, miss);
         }
         return { reply, failure: null };
       },
@@ -1769,14 +1823,15 @@ export class ClusterTransport {
         if (isChanged) stale.push({ key, by });
         return reply;
       }
-      const isOwn = (zone: Zone) => zone !== home || !stoodIn.has(at);
-      try {
-        this.confirmed(
-          zones,
-          (zone) => replies.at(zone, at) !== undefined && isOwn(zone),
-        );
-      } catch (e) {
-        unconfirmed ??= { e };
+      // If the first refused it that is what the caller hears.
+      if (confirm !== null && (reply === undefined || isTaken(reply))) {
+        const isOwn = (zone: Zone) => zone !== home || !stoodIn.has(at);
+        const has = (zone: Zone) => isTaken(replies.at(zone, at));
+        try {
+          this.confirmed(zones, (zone) => has(zone) && isOwn(zone));
+        } catch (e) {
+          unconfirmed ??= { e };
+        }
       }
       if (kind === "write")
         // The first zone has to have it, whatever the others say.
@@ -1866,10 +1921,15 @@ export class ClusterTransport {
           `server answered ${got.length} replies for ${items.length} ops`,
         );
       }
+      const no: Item[] = [];
       for (const [i, item] of items.entries()) {
         // biome-ignore lint/style/noNonNullAssertion: as many replies as items
-        replies.set(zone, item.at, got[i]!);
+        const answer = got[i]!;
+        replies.set(zone, item.at, answer);
+        if (!isAnswer(answer.status)) no.push(item);
       }
+      if (miss !== null && no.length > 0)
+        this.leaveBehind(this.refused(seat, no, miss));
     } catch (e) {
       if (!(e instanceof MovedError) && isLost(e, seat, wasUp))
         for (const { at } of items) replies.lost.add(at);

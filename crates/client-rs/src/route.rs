@@ -39,7 +39,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::{BufMut, Bytes, BytesMut};
-use oxicache_wire::{self as wire, Op, Status};
+use oxicache_wire::{self as wire, MAX_FRAME, Op, Status};
 use parking_lot::{Mutex, MutexGuard, RwLock, RwLockReadGuard};
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
@@ -168,6 +168,33 @@ fn changes_of(op: Op, body: &[u8]) -> Vec<Change<'_>> {
     let items = wire::frames(body).into_iter().flatten();
     let changes = items.filter(|&(op, _)| is_change(op));
     changes.map(|(op, item)| change_of(op, item)).collect()
+}
+
+/// The keys of the values in a request that its server answered but did not
+/// take, as they are too large for it, say.
+fn untaken<'a>(op: Op, body: &'a [u8], result: &Result<Answer>) -> Vec<&'a [u8]> {
+    match result {
+        Ok((_, replies)) if op == Op::Batch => {
+            // The answer to a write is empty, and a refusal says why: mostly
+            // there is nothing to look for.
+            let n = replies.first_chunk().map_or(0, |n| u32::from_le_bytes(*n));
+            if replies.len() == size_of::<u32>() + n as usize * wire::HEADER_LEN {
+                return Vec::new();
+            }
+            let items = wire::frames(body).into_iter().flatten();
+            let replies = wire::frames(replies).into_iter().flatten();
+            let refused = items.zip(replies).filter(|((op, _), (status, _))| {
+                wire::is_set(*op) && !Status::from_u8(*status).is_some_and(Status::is_answer)
+            });
+            refused
+                .map(|((op, item), _)| wire::key_of(op, item))
+                .collect()
+        }
+        Err(e @ Error::Status { .. }) if !is_missed(e) && wire::is_set(op as u8) => {
+            vec![wire::key_of(op as u8, body)]
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// Every server that says it is in `zone` was refused.
@@ -517,12 +544,22 @@ impl Inner {
     ) -> Landing {
         let (seat, op) = (post.seat.clone(), post.op);
         let landed = post.land(self, true).await;
-        if let Ok(Err(e)) = &landed
-            && is_missed(e)
-        {
-            self.missed(&seat, &changes_of(op, body), miss, ticket);
+        match &landed {
+            Ok(Err(e)) if self.may_lack(e) => {
+                self.missed(&seat, &changes_of(op, body), miss, ticket);
+            }
+            Ok(result) => self.refused_by(&seat, &untaken(op, body, result), miss, ticket),
+            Err(_) => {}
         }
         landed
+    }
+
+    /// Whether a server that failed with `e` may lack what others have. The part of
+    /// a batch that was too large to be sent to it is not so where a zone has more
+    /// servers.
+    fn may_lack(&self, e: &Error) -> bool {
+        let is_unsent = matches!(e, Error::RequestTooLarge(_));
+        is_missed(e) || is_unsent && self.with_view(|v| v.zones.len() > 1)
     }
 
     /// `seat` did not confirm `changes`. If the server is up, at whatever address
@@ -545,6 +582,26 @@ impl Inner {
             }
         }
         self.replay(&seat.name, false, ticket);
+    }
+
+    /// `seat` did not take new values for `keys`. Another zone may have, and then
+    /// what it still has is old.
+    fn refused_by(
+        self: &Arc<Self>,
+        seat: &Arc<Seat>,
+        keys: &[&[u8]],
+        miss: Miss,
+        ticket: &Arc<Ticket>,
+    ) {
+        if keys.is_empty() || self.with_view(|v| v.zones.len() == 1) {
+            return;
+        }
+        let _turns = self.turns.of(keys.iter().copied());
+        for key in keys {
+            if !self.changes.is_replaced(key, miss.since, seat.bit) {
+                self.leave(seat, Op::Del, Body::copy(key), Some(miss), ticket);
+            }
+        }
     }
 
     /// The same for changes that were not sent and will not be: the server at the
@@ -647,11 +704,15 @@ impl Inner {
             if let Some((body, miss)) = change {
                 let keys = || changes_of(op, &body);
                 match &landed {
-                    Ok(Err(e)) if is_missed(e) => {
+                    Ok(Err(e)) if inner.may_lack(e) => {
                         inner.missed(&seat, &keys(), miss, &held.ticket);
                     }
+                    Ok(result) => {
+                        let keys = untaken(op, &body, result);
+                        inner.refused_by(&seat, &keys, miss, &held.ticket);
+                    }
                     Err(_) if !awaited => inner.unsent(&seat, &keys(), miss, &held.ticket),
-                    _ => {}
+                    Err(_) => {}
                 }
             }
             landed
@@ -1179,6 +1240,10 @@ impl Inner {
     /// that somebody waits for it. To be seen through in any case, so that what a
     /// server misses is remembered.
     async fn change(self: Arc<Self>, op: Op, body: Body, waits: Arc<Waits>) -> Result<Answer> {
+        if body.len() > MAX_FRAME {
+            // It goes to no zone, and none is to be thought to have missed it.
+            return Err(Error::RequestTooLarge(body.len()));
+        }
         let key = Body::copy(wire::key_of(op as u8, &body));
         let is_del = op == Op::Del;
         let ticket = Ticket::new(&self);
@@ -2259,9 +2324,14 @@ impl Inner {
                     at(first).filter(|_| all).map(|none| found.unwrap_or(none))
                 }
             };
-            if is_change(op) {
+            let has = |zone| {
+                let status = at(zone).and_then(|(status, _)| Status::from_u8(*status));
+                status.is_some_and(Status::is_answer)
+            };
+            // If the first refused it that is what the slot says.
+            if self.confirm.is_some() && is_change(op) && (at(first).is_none() || has(first)) {
                 let is_own = |zone| zone != HOME || !stood_in.contains(&i);
-                let result = self.confirmed(view, |zone| at(zone).is_some() && is_own(zone));
+                let result = self.confirmed(view, |zone| has(zone) && is_own(zone));
                 unconfirmed = unconfirmed.or(result.err());
             }
             let changed = match answer {

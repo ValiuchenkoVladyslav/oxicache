@@ -11,7 +11,9 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
-use oxicache_client::{Batch, Bucket, Cluster, Error, Expiry, Failover, Lease, LeaseToken, Tokens};
+use oxicache_client::{
+    Batch, Bucket, Cluster, Confirm, Error, Expiry, Failover, Lease, LeaseToken, Tokens,
+};
 use oxicache_server::Server;
 use oxicache_wire::{Op, Status};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -104,6 +106,147 @@ async fn a_read_asks_one_other_zone_on_a_miss() {
             assert_eq!(out.get(slot).unwrap(), want, "{client:?}");
         }
     }
+}
+
+/// Zones can differ in size, and one may refuse a value that another takes.
+#[tokio::test]
+async fn a_zone_that_refuses_a_value_does_not_keep_the_old_one() {
+    let large = opts().identity("large", "a");
+    let large = Server::bind(any(), cache(8, 1), large).unwrap().start();
+    let small = serve("b");
+    let addrs = [large.local_addr(), small.addr()];
+    let value = "x".repeat(2 << 20);
+    let sees = async |c: &Cluster, key| c.get::<String>(key).await.unwrap().unwrap();
+    let in_a = client(&addrs, "a", HOUR).await;
+    let in_b = client(&addrs, "b", HOUR).await;
+    let b = direct(small.addr()).await;
+    let unconfirmed = |e: Error| matches!(e, Error::Unconfirmed(zones) if zones == ["b"]);
+    let all = alike(addrs).zone("a").confirm(Confirm::All);
+    let all = all.connect().await.unwrap();
+    let batch = |key, small: Option<&str>| {
+        let mut batch = Batch::new();
+        let slot = batch.set(key, &value).unwrap();
+        small.map(|key| batch.set(key, 1i64).unwrap());
+        (batch, slot)
+    };
+    for key in [
+        "set",
+        "batch",
+        "one",
+        "lease",
+        "own",
+        "own batch",
+        "all",
+        "all batch",
+    ] {
+        if key != "lease" {
+            in_a.set(key, "old").await.unwrap();
+        }
+        in_a.flush().await;
+        match key {
+            "set" => in_a.set(key, &value).await.unwrap(),
+            "batch" => _ = in_a.batch(batch(key, Some("other")).0).await.unwrap(),
+            "one" => _ = in_a.batch(batch(key, None).0).await.unwrap(),
+            "lease" => {
+                let token = win(&in_a, key).await;
+                b.set(key, "old").await.unwrap();
+                assert!(in_a.set(key, &value).lease(token).await.unwrap());
+            }
+            "own" => {
+                let e = in_b.set(key, &value).await.unwrap_err();
+                assert!(
+                    matches!(
+                        e,
+                        Error::Status {
+                            status: Status::TooLarge,
+                            ..
+                        }
+                    ),
+                    "{e}"
+                );
+            }
+            "own batch" => {
+                let (batch, slot) = batch(key, Some("other"));
+                let e = in_b.batch(batch).await.unwrap().get(slot).unwrap_err();
+                assert!(
+                    matches!(
+                        e,
+                        Error::Status {
+                            status: Status::TooLarge,
+                            ..
+                        }
+                    ),
+                    "{e}"
+                );
+            }
+            "all" => assert!(unconfirmed(all.set(key, &value).await.unwrap_err())),
+            _ => assert!(unconfirmed(
+                all.batch(batch(key, None).0).await.unwrap_err()
+            )),
+        }
+        for c in [&in_a, &in_b, &all] {
+            c.flush().await;
+        }
+        assert_eq!(b.get::<String>(key).await.unwrap(), None, "{key}");
+        assert!(sees(&in_b, key).await == value, "{key}");
+    }
+    assert_eq!(b.get("other").await.unwrap(), Some(1));
+}
+
+/// No zone is asked to take it, and so none has anything old.
+#[tokio::test]
+async fn a_value_too_large_to_be_sent_replaces_nothing() {
+    let (_servers, addrs) = each(&["a", "b"]);
+    let c = client(&addrs, "a", HOUR).await;
+    c.set("k", 1i64).await.unwrap();
+    let large = "x".repeat(64 << 20);
+    // With another write under way, which leaves no room for one so large.
+    let (other, refused) = tokio::join!(c.set("other", 1i64), c.set("k", &large));
+    other.unwrap();
+    let e = refused.unwrap_err();
+    assert!(matches!(e, Error::RequestTooLarge(_)), "{e}");
+    c.flush().await;
+    assert_eq!(held(&addrs, "k").await, [Some(1); 2]);
+}
+
+/// What two servers of a zone take between them may be too much for the only one
+/// of another.
+#[tokio::test]
+async fn a_zone_that_cannot_be_sent_a_batch_does_not_keep_the_old_values() {
+    let servers: Vec<_> = ["a", "a", "b"]
+        .iter()
+        .enumerate()
+        .map(|(i, zone)| {
+            let opts = opts().identity(&format!("batch{i}"), zone);
+            Server::bind(any(), cache(128, 1), opts).unwrap().start()
+        })
+        .collect();
+    let addrs: Vec<_> = servers.iter().map(|s| s.local_addr()).collect();
+    let c = client(&addrs, "a", HOUR).await;
+    let keys = ["batch0", "batch1"].map(|name| find_key(|key| c.node_for(key) == name));
+    let value = "x".repeat(40 << 20);
+    let mut batch = Batch::new();
+    for key in &keys {
+        c.set(key, "old").await.unwrap();
+        batch.set(key, &value).unwrap();
+    }
+    c.batch(batch).await.unwrap();
+    c.flush().await;
+    let b = direct(addrs[2]).await;
+    for key in &keys {
+        let held = b.get::<String>(key).await.unwrap();
+        assert!(held.is_none_or(|held| held == value), "{key}");
+    }
+}
+
+/// With one zone nobody else has it, and what there was stays.
+#[tokio::test]
+async fn a_value_that_the_only_zone_refuses_replaces_nothing() {
+    let served = serve("a");
+    let c = client(&[served.addr()], "a", HOUR).await;
+    c.set("k", "old").await.unwrap();
+    c.set("k", "x".repeat(2 << 20)).await.unwrap_err();
+    assert_eq!(c.get::<String>("k").await.unwrap().unwrap(), "old");
 }
 
 #[tokio::test]
