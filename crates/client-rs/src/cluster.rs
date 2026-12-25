@@ -236,7 +236,7 @@ fn due(policy: Failover, now: u64) -> u64 {
 
 /// Whether nothing listens where the server is said to be.
 fn is_refused(e: &Error) -> bool {
-    matches!(e, Error::Io(e) if e.kind() == ErrorKind::ConnectionRefused)
+    matches!(e, Error::Io(e) if crate::is_refused(e.kind()))
 }
 
 /// Whether an error says the server is not answering, as opposed to
@@ -1379,6 +1379,9 @@ impl Cluster {
     async fn open(&self) -> Result<()> {
         let inner = &self.inner;
         let view = inner.view();
+        for node in &view.nodes {
+            node.client.check()?;
+        }
         let mut tasks = JoinSet::new();
         for (i, node) in view.nodes.iter().enumerate() {
             let node = node.clone();

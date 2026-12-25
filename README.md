@@ -350,12 +350,13 @@ lease, which asks one zone only.
   home, until a server of it answers. So does one that follows DNS, once no server of the home zone was in
   three answers in a row: list servers that are down for as long as they are to come back.
 
-A server is taken for down at once if it refuses the connection, and else after `failures` in a row. One
-that says nothing for 5 s while calls wait for it has failed too, as one that lost its power or its network
-does; set the limit with `Tcp::silence` or `silenceMs`. The calls that find that out wait that long;
-with one zone a read is sent once more over TCP, to the same server, and can wait twice as long or more.
-After that none goes there, unless no other server can take it, as with a counter while the whole home zone
-hangs: each of those waits as long. A ping every `retry` finds out when the server is back.
+A server is taken for down at once if it refuses the connection or the file of its Unix socket is gone, and
+else after `failures` in a row. One that says nothing for 5 s while calls wait for it has failed too, as one
+that lost its power or its network does; set the limit with `Tcp::silence` or `silenceMs`. The calls that
+find that out wait that long; with one zone a read is sent once more over TCP, to the same server, and can
+wait twice as long or more. After that none goes there, unless no other server can take it, as with a
+counter while the whole home zone hangs: each of those waits as long. A ping every `retry` finds out when
+the server is back.
 
 **A server that comes back** is empty, or has missed changes if only the network was cut. A client remembers
 the keys of every write and delete that a server did not confirm, up to 32 MiB of them. Once the server

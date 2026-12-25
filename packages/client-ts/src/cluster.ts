@@ -164,7 +164,7 @@ function zoneOfEnvironment(): string {
  * do not within 2 s count as down. A server that is down is tried again by the
  * {@link Failover} policy and joins when it answers. A refused token (or
  * anything else a server answers the handshake with) rejects here, and so does
- * having no server up at all.
+ * a `RangeError` from `open`, or having no server up at all.
  *
  * Over `http`, servers given with their names and zones are not asked anything
  * here: this makes no request, and what is wrong with one of them, its token

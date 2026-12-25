@@ -85,11 +85,13 @@ export function unreachable(e: unknown): boolean {
   return e instanceof StatusError ? e.status === Status.Unauthorized : true;
 }
 
-/** Whether nothing listens where the server is said to be. */
+/** Whether nothing listens where the server is said to be. A server that stops
+ * takes the file of its Unix socket with it. */
 function isRefused(e: unknown): boolean {
   const { code, cause } = (e ?? {}) as { code?: unknown; cause?: unknown };
   return (
     code === "ECONNREFUSED" ||
+    code === "ENOENT" ||
     // Bun's `fetch`.
     code === "ConnectionRefused" ||
     // Node's has it one level down.
@@ -524,9 +526,14 @@ export class Servers {
           (e) => {
             if (done) return;
             // A token one server refuses is not weather, nor is an answer that
-            // is not the protocol's (another port, say): the cluster is
-            // misconfigured.
-            if (e instanceof StatusError || e instanceof DecodeError) reject(e);
+            // is not the protocol's (another port, say), nor what `open`
+            // refuses to try: the cluster is misconfigured.
+            if (
+              e instanceof StatusError ||
+              e instanceof DecodeError ||
+              e instanceof RangeError
+            )
+              reject(e);
             m.startDown(this.failover);
             waiting.delete(m);
             failure ??= { e };

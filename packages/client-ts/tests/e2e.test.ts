@@ -29,7 +29,7 @@ import {
   type Frame,
   FrameReader,
 } from "../src/wire";
-import { must, until } from "./must";
+import { keyOn, must, until } from "./must";
 import { over } from "./over";
 import {
   CA_PEM,
@@ -1450,13 +1450,49 @@ describe("a unix socket", () => {
     }
   });
 
-  test("is refused with TLS, and over http", async () => {
-    await expect(
-      tcp({ host: path, port: 0, token: "any", tls: true }),
-    ).rejects.toThrow("without TLS");
-    expect(() => http({ host: path, port: 0, token: "any" })).toThrow(
-      RangeError,
-    );
+  test("a server that stops is dropped at once, as its file is gone", async () => {
+    const near = await start();
+    const far = await startServer();
+    const c = await cluster({
+      servers: [path, `127.0.0.1:${far.port}`],
+      open: (host, port) => tcp({ host, port, token: "any" }),
+      failover: { failures: 100, retryMs: 60_000 },
+    });
+    try {
+      const k = keyOn(c, near.name);
+      await near.stop();
+      await c.get(k).catch(ignore);
+      expect(c.nodeFor(k)).toBe(far.name);
+    } finally {
+      c.close();
+      await Promise.all([near.stop(), far.stop()]);
+    }
+  });
+
+  test("is refused with TLS, and over http, also beside a server that is up", async () => {
+    const far = await startServer();
+    try {
+      const tls = (host: string, port: number) =>
+        tcp({ host, port, token: "any", tls: host === path });
+      await expect(tls(path, 0)).rejects.toThrow("without TLS");
+      await expect(
+        cluster({ servers: [path, `127.0.0.1:${far.port}`], open: tls }),
+      ).rejects.toThrow("without TLS");
+
+      const open = (host: string, port: number) =>
+        http({ host, port, token: "any" });
+      expect(() => open(path, 0)).toThrow(RangeError);
+      const near = { name: "near", zone: "a", addr: path };
+      const { name, zone, httpPort } = far;
+      await expect(
+        cluster({
+          servers: [near, { name, zone, addr: `127.0.0.1:${httpPort}` }],
+          open,
+        }),
+      ).rejects.toThrow(RangeError);
+    } finally {
+      await far.stop();
+    }
   });
 
   test("a connection that falls silent is lost", async () => {
@@ -1466,12 +1502,16 @@ describe("a unix socket", () => {
     });
     await new Promise<void>((r) => l.listen(silent, r));
     const t = await tcp({ host: silent, port: 0, token: "any", silenceMs: 50 });
+    // Node throws, in a timer, when asked to reset one; Bun does not.
+    const reset = spyOn(NetSocket.prototype, "resetAndDestroy");
     try {
       await expect(t.request(encodeSetFrame("k", oneValue))).rejects.toThrow(
         ClosedError,
       );
       expect(t.isOpen).toBe(false);
+      expect(reset).not.toHaveBeenCalled();
     } finally {
+      reset.mockRestore();
       t.close();
       l.close();
     }
