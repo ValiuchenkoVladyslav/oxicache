@@ -1613,7 +1613,7 @@ impl Cache {
     ///
     /// What clients have the server hold for them (values that have arrived in
     /// part, answers they do not read) may come to more than there is to free.
-    /// The entries give way down to a [share](LEAST_SHARE) of the capacity, and
+    /// The entries give way down to [some](Self::least) of the capacity, and
     /// from there on the ceiling does, until the next
     /// [`rebalance`](Self::rebalance): nobody is to wait for what will not
     /// happen. So it does if there is no room after [`ROOM_PATIENCE`], as when
@@ -1734,14 +1734,16 @@ impl Cache {
         (ceiling + (used - live)).saturating_sub(others + idle + self.grown.load(Relaxed))
     }
 
-    /// What making room leaves the entries, whatever it is made for.
+    /// What making room leaves the entries, whatever it is made for. Not only a
+    /// share: threads and connections take a few MiB themselves once there are
+    /// some, which may be all that a small cache has.
     fn least(&self) -> usize {
-        self.capacity / LEAST_SHARE
+        (self.capacity / LEAST_SHARE).max((self.capacity / 2).min(LEAST_BYTES))
     }
 
     /// The room that [`make_room`](Self::make_room) leaves under the ceiling.
     fn spare(&self) -> usize {
-        (self.capacity / 64).clamp(1 << 20, 8 << 20)
+        (self.capacity / 64).clamp((self.capacity / 32).min(1 << 20), 8 << 20)
     }
 
     /// Evict about `bytes` of the entries that are next in turn.
@@ -1839,6 +1841,7 @@ impl Cache {
                     break;
                 }
                 let guard = epoch::pin();
+                let now = self.now();
                 let mut retired = Retired::default();
                 for (i, &p) in chunks.iter().enumerate() {
                     // Nothing of a chunk is in the CPU's cache: ask for the
@@ -1853,7 +1856,7 @@ impl Cache {
                     }
                     // SAFETY: `p` starts a chunk of an evacuating span.
                     let hash = unsafe { shard::Entry::hash_at(p) };
-                    let r = self.shard_of(hash).relocate(hash, p, &guard);
+                    let r = self.shard_of(hash).relocate(hash, p, now, &guard);
                     moved += r.small + r.large;
                     retired += r;
                 }
@@ -1983,8 +1986,10 @@ const IDLE_SHARE: usize = 8;
 /// The share of the capacity that may be kept free for what comes and goes
 /// (1/16).
 const CUT_SHARE: usize = 16;
-/// What making room leaves the entries of the capacity at least (1/64).
+/// What making room leaves the entries of the capacity at least (1/64), and in
+/// bytes, though no more than half of it.
 const LEAST_SHARE: usize = 64;
+const LEAST_BYTES: usize = 2 << 20;
 /// The share of the capacity that may be moved in one go to make room (1/64),
 /// but no more than two units: up to that much more is resident meanwhile.
 const MOVES_SHARE: usize = 64;

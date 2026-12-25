@@ -411,7 +411,7 @@ struct Pages {
     /// The background thread, which [`Pages::ask_to_trim`] wakes.
     keeper: Option<std::thread::Thread>,
     /// An empty buffer that [`Pages::consolidate`] swaps for a class's
-    /// list, so that it keeps its capacity.
+    /// list, so that it keeps some capacity.
     scratch: Vec<usize>,
 }
 
@@ -929,7 +929,7 @@ impl Pages {
                 let class = w * 64 + i;
                 let size = class_size(class);
                 // Swapped for the emptied buffer of the last class, so that
-                // neither list nor buffer is allocated again.
+                // short ones are not allocated again.
                 let mut chunks = std::mem::take(&mut self.scratch);
                 std::mem::swap(&mut CENTRAL[class].lock().free, &mut chunks);
                 FREE_LARGE.fetch_sub(chunks.len() * size, Relaxed);
@@ -954,6 +954,7 @@ impl Pages {
                     self.uncarve(p, size);
                     span(span_of(p)).free.fetch_sub(size as u32, Relaxed);
                 }
+                trim_list(&mut chunks, LARGE_LIST_ROOM);
                 self.scratch = chunks;
             }
         }
@@ -2171,6 +2172,9 @@ fn evacuate(spans: &[usize]) {
                 }
             }
             listed(size).fetch_sub((parked.len() - had) * size, Relaxed);
+            if from == 0 && class >= MAGAZINES {
+                trim_list(free, LARGE_LIST_ROOM);
+            }
             at = from;
             // Or this would have it again before one that waits wakes up.
             MutexGuard::unlock_fair(list);
@@ -2184,6 +2188,7 @@ fn evacuate(spans: &[usize]) {
 fn unpark(class: usize, mut stays: impl FnMut(usize) -> bool) {
     let mut parked = std::mem::take(&mut CENTRAL[class].lock().parked);
     parked.retain(|&p| stays(p));
+    trim_list(&mut parked, LARGE_LIST_ROOM);
     let mut c = CENTRAL[class].lock();
     parked.append(&mut c.parked);
     c.parked = parked;
@@ -2313,19 +2318,26 @@ pub(crate) fn with_evacuating<R>(f: impl FnOnce(&[usize]) -> R) -> R {
 /// Lists with room for up to this many chunks (4 KiB) keep it. There are two for
 /// each class with a magazine, and values of all lengths use them all.
 const LIST_ROOM: usize = 512;
+/// And for the classes without one, which are thirty times as many. A list there
+/// is little next to its chunks, but the next length's has them, not the room.
+const LARGE_LIST_ROOM: usize = 32;
 
-/// Give up most of the room of the lists that are nearly empty, for the
-/// classes with a magazine: once every entry of a size has gone, a list has
-/// had up to a share of the capacity (8 bytes a chunk) in it. A longer
-/// chunk's list is little next to the chunk.
+/// Give up most of the room of a list that is nearly empty: once every entry of
+/// a size has gone, it has had up to a share of the capacity (8 bytes a chunk)
+/// in it.
+fn trim_list(v: &mut Vec<usize>, room: usize) {
+    if v.capacity() > room && v.len() < v.capacity() / 8 {
+        v.shrink_to((2 * v.len()).max(room));
+    }
+}
+
+/// [`trim_list`] those of the classes with a magazine. The others' are as they
+/// are emptied ([`Pages::consolidate`], [`evacuate`], [`unpark`]).
 fn trim_lists() {
     for list in &CENTRAL[..MAGAZINES] {
         let Class { free, parked } = &mut *list.lock();
-        for v in [free, parked] {
-            if v.capacity() > LIST_ROOM && v.len() < v.capacity() / 8 {
-                v.shrink_to((2 * v.len()).max(LIST_ROOM));
-            }
-        }
+        trim_list(free, LIST_ROOM);
+        trim_list(parked, LIST_ROOM);
     }
 }
 
@@ -2847,29 +2859,33 @@ mod tests {
     }
 
     /// A class whose chunks have all gone back to the pool does not keep
-    /// the lists they were on.
+    /// the lists they were on, whether it has a magazine or not, nor does the
+    /// next one it is swapped with.
     #[test]
     fn emptied_lists_give_up_their_room() {
-        let size = 112;
-        let held: Vec<_> = (0..20 * LIST_ROOM).map(|_| alloc(size).unwrap()).collect();
-        for (p, c) in held {
-            free(p, c);
-        }
-        flush_thread_cache();
-        let class = class_of(size).unwrap();
-        // Other tests' chunks can keep a span or two, and one of them calls
-        // `maintain` all the time, which makes this one's calls do nothing.
-        let start = std::time::Instant::now();
-        loop {
-            maintain(true);
-            let list = CENTRAL[class].lock();
-            let room = list.free.capacity().max(list.parked.capacity());
-            drop(list);
-            if room <= 4 * LIST_ROOM {
-                break;
+        for size in [112, 3056, 3072] {
+            let held: Vec<_> = (0..20 * LIST_ROOM).map(|_| alloc(size).unwrap()).collect();
+            for (p, c) in held {
+                free(p, c);
             }
-            assert!(start.elapsed().as_secs() < 20, "room for {room} chunks");
-            std::thread::yield_now();
+            flush_thread_cache();
+            let class = class_of(size).unwrap();
+            // Other tests' chunks can keep a span or two, and one of them calls
+            // `maintain` all the time, which makes this one's calls do nothing.
+            let start = std::time::Instant::now();
+            loop {
+                maintain(true);
+                let spare = PAGES.lock().scratch.capacity();
+                let list = CENTRAL[class].lock();
+                let room = list.free.capacity().max(list.parked.capacity());
+                drop(list);
+                let room = room.max(spare);
+                if room <= 4 * LIST_ROOM {
+                    break;
+                }
+                assert!(start.elapsed().as_secs() < 20, "room for {room} chunks");
+                std::thread::yield_now();
+            }
         }
     }
 

@@ -3022,8 +3022,8 @@ impl Shard {
     /// out of its turn, but one has to go in any case, and this one's going
     /// frees the span it is in, where that of the next in turn would leave a
     /// hole somewhere else. And so is any entry if there is no room for a copy
-    /// ([`slab::may_move`]).
-    pub fn relocate(&self, hash: u64, p: usize, guard: &Guard) -> Retired {
+    /// ([`slab::may_move`]). One expired at clock reading `ms` is reclaimed.
+    pub fn relocate(&self, hash: u64, p: usize, ms: u64, guard: &Guard) -> Retired {
         let mut q = self.q.lock();
         let Some(old) = self.index.find_ptr(&mut q.w, hash, p, guard) else {
             return Retired::default();
@@ -3031,13 +3031,18 @@ impl Shard {
         let queue = old.queue();
         let read = REFERENCED | if queue == RECENT { HALF } else { 0 };
         let cold = old.flags().load(Relaxed) & read == 0;
-        if !slab::may_move(old.size(), cold, q.used() > q.capacity) {
+        let expired = old.expired(ms);
+        if expired || !slab::may_move(old.size(), cold, q.used() > q.capacity) {
             let note = if queue == FREQUENT { FROM_FREQUENT } else { 0 };
+            let note = (!expired).then_some(note);
             let e = self
                 .index
-                .remove_if_same(&mut q.w, hash, &old, Some(note), guard)
+                .remove_if_same(&mut q.w, hash, &old, note, guard)
                 .expect("just found there");
-            q.evicted += 1;
+            match expired {
+                true => q.expired += 1,
+                false => q.evicted += 1,
+            }
             q.mark_dead(e, guard);
             q.maybe_compact();
             return self.take(&mut q);
@@ -3154,12 +3159,32 @@ mod tests {
             let (k, hash) = (key(i), h(&key(i)));
             let at = |s: &Shard| s.get(hash, &k, &g).expect("resident").as_ptr() as usize;
             let (before, was) = (at(&s), state_of(&s, i));
-            let r = s.relocate(hash, before, &g);
+            let r = s.relocate(hash, before, 0, &g);
             assert_eq!((r.small, r.large), (1, 0));
             assert_ne!(at(&s), before);
             assert_eq!(state_of(&s, i), was);
         }
         assert_eq!(walk(&s.q.lock()), 100);
+    }
+
+    /// An expired entry in the way of emptying a span does not move: it is
+    /// reclaimed, not evicted, and leaves no ghost.
+    #[test]
+    fn expired_entries_in_the_way_go() {
+        let s = Shard::new(1 << 20);
+        let g = epoch::pin();
+        let (k, hash) = (key(1), h(&key(1)));
+        set_ttl(&s, 1, 100, 50, 1);
+        let at = s.get(hash, &k, &g).expect("resident").as_ptr() as usize;
+        s.relocate(hash, at, 51, &g);
+        assert!(s.get(hash, &k, &g).is_none());
+        assert_eq!(walk(&s.q.lock()), 0);
+        assert_eq!(s.index.ghosts(), [0, 0]);
+        let stats = &s.stats;
+        assert_eq!(
+            (stats.expired.load(Relaxed), stats.evictions.load(Relaxed)),
+            (1, 0)
+        );
     }
 
     /// Writes and deletes made a run at a time in one hold of the mutex
