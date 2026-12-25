@@ -2343,6 +2343,10 @@ submission per connection and one more completion at its close. A focused client
 left 2–10 connections stuck in every 5 s run leaves none, and a unit test with 512 B
 buffers reproduces the miss every time without the poll.
 
+(Later: on a Unix socket a FIN is missed in the same way, about once in 10,000 to 100,000
+half-closes. The poll reports `POLLRDHUP` too, and the receive is started over unless it
+has reported the end by then.)
+
 ## Round 32: production traces, and the memtier comparison checked (2026-12-17)
 
 A 4-vCPU cloud VM (Xeon, 260 MiB L3, kernel 6.18), shared, not the Ryzen above. The servers
@@ -5693,8 +5697,15 @@ what has come. Receive buffers are at most 1/32 of the capacity.
 **Nothing to evict.** What clients have under way is not the cache's to drop. The first version waited 50 ms for
 room at every write even if there was none to be had: with 200 clients that stopped in the middle of a 1 MB value,
 a 128 MiB server did 141 requests a second instead of 390,000. Entries now go down to 1/64 of the capacity, and
-from there the ceiling gives way. Such a server comes to 203 MiB and serves 430,000 (before all this, 258 and
+from there the ceiling gives way. (That left a cache of 1 to 8 MiB with 1/64 for good, since threads and
+connections take a few MiB themselves: 25 % hits instead of 54 % at 2 MiB. So it is 2 MiB at least, or half
+of a smaller capacity.) Such a server comes to 203 MiB and serves 430,000 (before all this, 258 and
 390,000). A value is accepted if it fits half the capacity's share of a shard, however little the budget is.
+
+**What the allocator keeps.** `malloc_trim` leaves what is free at the top of every arena but the first, so what a
+worker's largest buffers had once taken was charged to the cache for good: after a burst of refused 20 MB values a
+128 MiB cache held 99 MiB, for 120 before it. A worker now has its own arena's top go back, too
+(`crates/wire/tests/trim_allocator.rs`), and the cache comes back to 115.
 
 **A bug that was there before.** With a few entries left, in units a resting thread keeps from being emptied, the
 background thread moved those entries from one new unit to the next, up to a thousand times in a row: 72 MB of

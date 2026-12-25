@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-use oxicache_core::{Cache, spawn_crawler};
+use oxicache_core::{Cache, Leased, epoch, spawn_crawler};
 
 const MIB: usize = 1 << 20;
 const CAPACITY: usize = 96 * MIB;
@@ -24,9 +24,30 @@ fn resident() -> usize {
     pages * unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize
 }
 
+type Write = fn(&Cache, &[u8], &[u8]);
+
+/// The calls that store a value.
+const WRITES: [Write; 3] = [
+    |c, k, v| c.set(k, v).unwrap(),
+    |c, k, v| {
+        c.add(k, v, 0).unwrap();
+    },
+    |c, k, v| {
+        let guard = epoch::pin();
+        let won = match c.lease_get_in(k, 10_000, &guard) {
+            Leased::Won(token) => Some(token),
+            _ => None,
+        };
+        drop(guard);
+        if let Some(token) = won {
+            c.lease_set(token, k, v, 0).unwrap();
+        }
+    },
+];
+
 /// Each thread writes the cache anew a few times, with values that are all tiny
 /// and then all large, and back.
-fn flip(c: &Cache, value: &[u8]) {
+fn flip(c: &Cache, value: &[u8], write: Write) {
     std::thread::scope(|s| {
         for t in 0..WRITERS as u64 {
             s.spawn(move || {
@@ -41,7 +62,7 @@ fn flip(c: &Cache, value: &[u8]) {
                     for _ in 0..writes {
                         x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
                         let len = lo + (x >> 40) as usize % (hi - lo);
-                        c.set(&(x >> 44).to_be_bytes(), &value[..len]).unwrap();
+                        write(c, &(x >> 44).to_be_bytes(), &value[..len]);
                     }
                 }
             });
@@ -65,7 +86,9 @@ fn the_process_stays_within_the_capacity() {
                 std::thread::sleep(Duration::from_millis(1));
             }
         });
-        flip(&c, &value);
+        for write in WRITES {
+            flip(&c, &value, write);
+        }
         done.store(true, Relaxed);
     });
     let peak = peak.into_inner() - base;

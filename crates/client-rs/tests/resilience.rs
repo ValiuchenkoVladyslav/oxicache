@@ -722,6 +722,35 @@ async fn a_server_is_told_all_it_has_missed_before_it_is_used() {
     assert_eq!(back.count(), 0);
 }
 
+/// A server that was back at its other address was used before it was told what it
+/// had missed: a deleted value was read until then.
+#[tokio::test]
+async fn a_server_back_at_its_other_address_is_told_before_it_is_used() {
+    let (_servers, addrs) = each(&["a", "b"]);
+    let (vias, sets) = lines(&[addrs[1]; 2]).await;
+    let delay = Duration::from_millis(200);
+    let (first, second) = (slow(vias[0], delay).await, slow(vias[1], delay).await);
+    let c = client(&[addrs[0], first, second], "b").await;
+    // Either is the one that did not have the place.
+    for back in &sets {
+        c.set("k", "old").await.unwrap();
+        c.flush().await;
+        for set in &sets {
+            set.send_replace(Line::Cut);
+        }
+        // The one takes over from the other, and then fails too.
+        for _ in 0..5 {
+            find_out(&c, 1).await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        c.del("k").await.unwrap();
+        back.send_replace(Line::Up);
+        until(|| c.live().len() == 2).await;
+        assert_eq!(c.get::<String>("k").await.unwrap(), None);
+        c.flush().await;
+    }
+}
+
 /// With every server down a read goes to one that may be back, and has not been
 /// told anything yet.
 #[tokio::test]

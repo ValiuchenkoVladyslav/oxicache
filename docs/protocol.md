@@ -60,8 +60,7 @@ An unknown op byte is `UnknownOp`, and the connection stays open.
 removal happen together under the shard's lock, so no write gets in between, and of several
 clients racing to `GETDEL` one key exactly one gets its value. It counts as a DEL in the
 metrics, and ignores an early refresh window as DEL does. Clients do not re-send a `GETDEL`
-that may have reached a server whose connection was then lost, as for `DEL`. A server that
-predates it answers it `UnknownOp`.
+that may have reached a server whose connection was then lost, as for `DEL`.
 
 ### Expiry
 
@@ -100,8 +99,6 @@ The server keeps the window to within an eighth below what was asked for, and at
 TTL of 0 makes it exactly `SET`. An early `NotFound` counts as a GET miss in the metrics and
 reclaims nothing; DEL ignores the window. The window costs no memory: it is kept in spare bits
 of the entry's header, which limits keys to 16 MiB less a byte (a longer key is `TooLarge`).
-
-A server that predates `SETXF` answers it `UnknownOp`.
 
 ### Leases
 
@@ -158,8 +155,7 @@ Leases live in server memory beside the shard that owns the key, and are not rep
 client that loses its connection after sending a `LEASEGET` must not re-send it: if the first
 copy won the lease, the second would wait that lease out. A `LEASEGET` hit and miss count as a
 GET hit and miss in the metrics. A `LEASESET` refused for its token counts as nothing, and one
-refused as too large counts in `oxicache_set_too_large_total`. A server that predates leases
-answers both ops `UnknownOp`.
+refused as too large counts in `oxicache_set_too_large_total`.
 
 ### Add
 
@@ -184,8 +180,7 @@ first sighting stores).
   it no longer than its TTL, and do not rely on it where losing it early would do harm.
 
 Clients do not re-send an `ADD` that may have reached a server whose connection was then lost:
-a second copy would find the first one's value and answer `Exists`. A server that predates it
-answers it `UnknownOp`.
+a second copy would find the first one's value and answer `Exists`.
 
 ### Changing a TTL
 
@@ -213,8 +208,7 @@ Only the expiry changes, in place, under the shard's lock. As in memcached, noth
   the same way; only a write or a delete cancels a lease.
 
 Clients re-send a `TTL` that may have reached a server whose connection was then lost, as they
-do a `GET`, but not an `EXPIRE` or a `PERSIST`. A server that predates them answers them
-`UnknownOp`.
+do a `GET`, but not an `EXPIRE` or a `PERSIST`.
 
 ### Counters
 
@@ -239,7 +233,7 @@ is kept beside it. The server writes the shortest form.
 
 In a batch with no room left in its reply for the result, the item is `TooLarge` and changes nothing.
 Clients do not re-send either op if it may have reached a server whose connection was then lost: it
-would count twice. A server that predates them answers them `UnknownOp`.
+would count twice.
 
 ### Rate limits
 
@@ -275,7 +269,7 @@ zone (see Zones), and several to the server of a route the caller names, refusin
 without one if that zone has several servers.
 
 `TAKE` is not allowed in a batch. Clients do not re-send one that may have reached a server whose
-connection was then lost. A server that predates it answers it `UnknownOp`.
+connection was then lost.
 
 `AUTH` sent by a connection that is already authenticated is a no-op that answers as the first did. `PING`'s
 body is ignored rather than validated, so a later client can attach something to it.

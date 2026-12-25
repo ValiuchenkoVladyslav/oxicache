@@ -618,13 +618,18 @@ pub fn tune_allocator() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     // SAFETY: mallopt only adjusts allocator parameters.
     unsafe {
-        libc::mallopt(libc::M_TRIM_THRESHOLD, 256 << 20);
+        libc::mallopt(libc::M_TRIM_THRESHOLD, TRIM_THRESHOLD);
         // glibc rejects thresholds above HEAP_MAX_SIZE / 2 (32 MiB on 64-bit)
         // and silently keeps its dynamic default.
         libc::mallopt(libc::M_MMAP_THRESHOLD, 32 << 20);
-        libc::mallopt(libc::M_TOP_PAD, 16 << 20);
+        libc::mallopt(libc::M_TOP_PAD, TOP_PAD);
     }
 }
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const TRIM_THRESHOLD: i32 = 256 << 20;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const TOP_PAD: i32 = 16 << 20;
 
 /// Give the allocator's free pages back to the kernel, at most once a
 /// second for the whole process. [`tune_allocator`] keeps what bursts free
@@ -633,10 +638,12 @@ pub fn tune_allocator() {
 /// 33 MiB free in glibc's heap for good, and values beyond the cache's slab
 /// freed in eviction order left holes larger ones did not fit (36 MiB over
 /// a 256 MiB budget). `malloc_trim` hands back the whole pages of every free
-/// chunk in every arena; once a second, what it costs is what the next
-/// second's bursts fault back in. `false` if it did nothing because it is too
-/// soon after the last time: what was freed since is still held. No-op on
-/// non-glibc targets.
+/// chunk in every arena, but not what lies free above an arena's last chunk,
+/// up to 64 MiB: that goes for the calling thread's arena only, so each thread
+/// with buffers of its own has to call this. Once a second, what it costs is
+/// what the next second's bursts fault back in. `false` if it did nothing
+/// because it is too soon after the last time: what was freed since is still
+/// held. No-op on non-glibc targets.
 pub fn trim_allocator() -> bool {
     #[cfg(all(target_os = "linux", target_env = "gnu", not(miri)))]
     {
@@ -652,11 +659,19 @@ pub fn trim_allocator() -> bool {
             return false;
         }
         *last = Some(now);
-        drop(last);
-        // SAFETY: malloc_trim only hands free heap pages back.
+        // SAFETY: malloc_trim only hands free heap pages back, and mallopt only
+        // adjusts parameters. A large chunk that is freed has glibc look at the
+        // top of the thread's arena; another thread's that is freed meanwhile
+        // may have it look at that one's, too.
         unsafe {
             libc::malloc_trim(0);
+            libc::mallopt(libc::M_TRIM_THRESHOLD, 0);
+            libc::mallopt(libc::M_TOP_PAD, 0);
+            libc::free(std::hint::black_box(libc::malloc(128 << 10)));
+            libc::mallopt(libc::M_TOP_PAD, TOP_PAD);
+            libc::mallopt(libc::M_TRIM_THRESHOLD, TRIM_THRESHOLD);
         }
+        drop(last);
     }
     true
 }

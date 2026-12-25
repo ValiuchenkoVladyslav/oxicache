@@ -286,6 +286,17 @@ pub(crate) struct Seat {
 }
 
 impl Seat {
+    /// The same place, of the server at `node`, whose number there is `who`.
+    fn at(&self, node: &Arc<Node>, who: u64) -> Self {
+        Self {
+            name: self.name.clone(),
+            bit: self.bit,
+            zone: self.zone.clone(),
+            who,
+            node: node.clone(),
+        }
+    }
+
     /// Whether it is still this server that is at the address.
     pub(crate) fn is_there(&self) -> bool {
         let who = self.node.client.who();
@@ -639,15 +650,23 @@ impl Inner {
         self.news.notify_one();
     }
 
-    /// The place `node` has on a ring; `None` if it is another server by now: that
-    /// one missed something else.
-    fn seat_at(&self, node: &Node) -> Option<Arc<Seat>> {
-        let seat = self.with_view(|v| v.seat_of(node).cloned());
-        seat.filter(|seat| seat.is_there())
+    /// The place `node` has on a ring, or is about to take, as its server is down
+    /// at the address that has it; `None` if it is another server by now: that one
+    /// missed something else.
+    fn seat_at(&self, node: &Arc<Node>) -> Option<Arc<Seat>> {
+        let who = node.client.who()?;
+        self.with_view(|v| match v.seat_of(node) {
+            Some(seat) => (seat.who == who.number).then(|| seat.clone()),
+            None => {
+                let seat = v.named(&who.identity.name)?;
+                let is_free = seat.zone == who.identity.zone && !seat.node.is_up();
+                is_free.then(|| Arc::new(seat.at(node, who.number)))
+            }
+        })
     }
 
     /// Feed one call's outcome to the failure policy.
-    pub(crate) fn note<T>(self: &Arc<Self>, node: &Node, result: &Result<T>) {
+    pub(crate) fn note<T>(self: &Arc<Self>, node: &Arc<Node>, result: &Result<T>) {
         match result {
             Err(e) if unreachable(e) => {
                 if node.new_setback() && node.failed(self.failover, is_refused(e), self.now()) {
@@ -662,7 +681,7 @@ impl Inner {
 
     /// `node` answered. If it was down, it is told what it has missed, ahead of
     /// what it is asked once it is used.
-    pub(crate) fn answered(self: &Arc<Self>, node: &Node) {
+    pub(crate) fn answered(self: &Arc<Self>, node: &Arc<Node>) {
         if !node.is_up()
             && let Some(seat) = self.seat_at(node)
         {

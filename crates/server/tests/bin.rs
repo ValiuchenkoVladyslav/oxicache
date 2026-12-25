@@ -687,6 +687,18 @@ fn http_bind_failure_is_fatal() {
     assert!(err.starts_with(&what), "{err}");
 }
 
+/// The sockets of a server that was killed are there a moment longer than itself.
+#[test]
+fn an_address_that_comes_free_soon_is_waited_for() {
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = taken.local_addr().unwrap();
+    let args = ["--token", "t", "--capacity", "1M"];
+    let mut r = spawn(cmd(&args, &[("OXICACHE_TCP_ADDR", &addr.to_string())]));
+    std::thread::sleep(Duration::from_millis(200));
+    drop(taken);
+    assert_eq!(r.listening("tcp"), addr);
+}
+
 #[test]
 fn rust_log_sets_the_level_and_a_pipe_gets_no_colour() {
     let dir = scratch(env!("CARGO_TARGET_TMPDIR"), "log");
