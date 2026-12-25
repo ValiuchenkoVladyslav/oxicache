@@ -451,7 +451,8 @@ oxicache-server: name=cache-0; zone=a; instance=5f1c09b2e44d7a10
 
 A client over HTTP is given names and zones with the addresses, because it may live for one request
 only, and checks each response against them. When another server answered, the request has been
-applied there, but the shipped client does not take the answer, and stops using the address.
+applied there. The shipped client stops using the address, and takes the answer only if that server is
+the one to ask for the key by then: to ask it again would count twice.
 
 Routing uses the path before the query; an absolute-form target (`http://host/path`) is routed
 by its path. HTTP/1.1 requests must carry exactly one `Host` (400 otherwise). `Expect: 100-continue` is

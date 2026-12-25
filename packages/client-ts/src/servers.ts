@@ -446,6 +446,8 @@ export class Servers {
   private readonly outside = new Set<Member>();
   /** What {@link settle} and {@link change} do, one at a time. */
   private queue: Promise<void> = Promise.resolve();
+  /** The last {@link settle}, until it begins: it does for all that ask before. */
+  private settling: Promise<void> | null = null;
   /** The names that more than one server goes by, and who they are. */
   private refused = new Map<string, string>();
   /** Runs while a server is not used, until {@link nextPing}: it may be up by
@@ -859,7 +861,11 @@ export class Servers {
 
   /** Give every server that says who it is its place, by what they say now. */
   settle(): Promise<void> {
-    return this.change({ joined: [], left: new Set() });
+    this.settling ??= this.queue = this.queue.then(() => {
+      this.settling = null;
+      return this.replace({ joined: [], left: new Set() });
+    });
+    return this.settling;
   }
 
   /**

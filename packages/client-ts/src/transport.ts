@@ -58,10 +58,14 @@ export class IdentityError extends Error {
 }
 
 /** The server at an address is `is`, and not the one a request was meant
- * for. */
+ * for. If it has done the request all the same, `answer` is what it said. */
 export class MovedError extends IdentityError {
   override name = "MovedError";
-  constructor(is: ServerId, meant: ServerId) {
+  constructor(
+    readonly is: ServerId,
+    meant: ServerId,
+    readonly answer: Reply | null = null,
+  ) {
     super(
       `the server refused is ${is.name} in zone ${is.zone}, not ${meant.name} in zone ${meant.zone}`,
     );
@@ -112,7 +116,7 @@ export interface Transport {
    *
    * With `to`, only that server may answer: if another one is at the address,
    * it rejects with `MovedError`, before the request is sent if the transport
-   * knows by then. A server that does not say who it is rejects with
+   * knows by then, and else with the answer in it. A server that does not say who it is rejects with
    * `IdentityError`.
    *
    * With `once`, a read is not sent again after its server said nothing for too

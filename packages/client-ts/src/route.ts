@@ -40,6 +40,7 @@ import {
   type Compression,
   IdentityError,
   isAnswer,
+  isSame,
   MovedError,
   UnconfirmedError,
 } from "./transport.js";
@@ -65,6 +66,7 @@ import {
   plainSetFrame,
   Reader,
   type Reply,
+  type ServerId,
   Status,
   setPrefix,
   toBytes,
@@ -179,6 +181,12 @@ function isLost(e: unknown, seat: Seat, wasUp: boolean): boolean {
     unreachable(e) &&
     !(e instanceof IdentityError || e instanceof NotSentError)
   );
+}
+
+/** The answer in `e`, if the server that gave it is `now` the one to ask: it has
+ * done the request, and would do it twice. */
+function answerOf(e: MovedError, now: ServerId): Reply | null {
+  return isSame(e.is, now) ? e.answer : null;
 }
 
 /** The `u32` a lease token has for the zone that gave it. */
@@ -1481,7 +1489,7 @@ export class ClusterTransport {
       const done = this.servers.moved(seat, key).then((next) => {
         if (next === null) throw e;
         to.seat = next;
-        return this.call(to, key, frame, moves - 1);
+        return answerOf(e, next) ?? this.call(to, key, frame, moves - 1);
       });
       this.hold(seat, [key], done);
       return done;
@@ -1674,7 +1682,10 @@ export class ClusterTransport {
           const sent = this.servers.moved(seat, EMPTY).then((next) => {
             if (next === null) throw e;
             wasMoved = true;
-            return this.stages(items, MOVES - 1);
+            const { zones } = this.servers.view;
+            const isOnly = zones.length === 1 && zones[0]?.seats.length === 1;
+            const answer = isOnly ? answerOf(e, next) : null;
+            return answer ?? this.stages(items, MOVES - 1);
           });
           this.hold(seat, keysOf(items), sent);
           return sent;
@@ -1954,7 +1965,7 @@ export class ClusterTransport {
     // biome-ignore lint/style/noNonNullAssertion: a parcel has an item at least
     const sent = this.servers.moved(seat, keys[0]!).then((next) => {
       if (next === null) throw e;
-      const there = this.split(seat, items, replies, moves, miss);
+      const there = this.split(seat, items, replies, moves, miss, e);
       return there.then((there) => {
         if (!there) throw e;
         return null;
@@ -1965,13 +1976,15 @@ export class ClusterTransport {
   }
 
   /** Send `items`, which were for the server `meant`, to those that its zone has
-   * for them by now, ahead of what waits for them; `false` if it has none. */
+   * for them by now, ahead of what waits for them; `false` if it has none. What
+   * one of those has answered in `e` is not sent. */
   private async split(
     meant: Seat,
     items: readonly Item[],
     replies: Replies,
     moves: number,
     miss: Miss | null,
+    e: MovedError | null = null,
   ): Promise<boolean> {
     const { zone, name } = meant;
     // What is the home zone by now has no copies.
@@ -1979,8 +1992,13 @@ export class ClusterTransport {
     const there = this.servers.zoneNamed(zone);
     if (there === undefined || there.seats.length === 0) return false;
     const parcels = new Parcels(this.servers);
-    for (const item of items) {
-      const seat = parcels.ask(there, item);
+    const got = e?.answer ? decodeReplies(e.answer.body) : [];
+    for (const [i, item] of items.entries()) {
+      const answer = got[i];
+      const now = answer && this.servers.sendsTo(there, item.key);
+      const isDone = now && e && answerOf(e, now) && isAnswer(answer.status);
+      if (isDone) replies.set(there, item.at, answer);
+      const seat = isDone ? now : parcels.ask(there, item);
       if (miss !== null && isToAll(item.op) && seat.name !== name)
         this.passedBy(seat, item, miss);
     }

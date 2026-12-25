@@ -28,7 +28,7 @@ import {
   Status,
   type Transport,
 } from "../src/index";
-import { timedOut } from "../src/transport";
+import { isSame, timedOut } from "../src/transport";
 import { http } from "../src/transport/http";
 import { tcp } from "../src/transport/tcp";
 import {
@@ -1532,6 +1532,70 @@ describe("batches over servers that move", () => {
     await expect(c.batch([op.get("k")])).rejects.toBeInstanceOf(MovedError);
     expect(await c.batch([op.get("k")])).toEqual([1]);
     c.close();
+  });
+
+  test("wait for the servers together when many find that out at once", async () => {
+    const w = new World();
+    w.add("a:1", "n1");
+    const two = w.add("a:2", "n2");
+    let asked = 0;
+    w.dress = (addr, t) => {
+      const ping = t.ping.bind(t);
+      if (addr === "a:1")
+        t.ping = async () => {
+          if (two.who.name === "n1") asked++;
+          await ping();
+        };
+      return t;
+    };
+    const c = await w.cluster();
+    const all = Array.from({ length: 100 }, (_, i) => `k${i}`);
+    const keys = all.filter((k) => c.nodeFor(k) === "n2");
+    // Until it answers no longer at its old address, that is asked each time.
+    two.who = { name: "n1", zone: "a", instance: "1" };
+    await Promise.allSettled(keys.map((k) => c.get(k)));
+    expect(asked).toBeGreaterThan(0);
+    expect(asked).toBeLessThan(5);
+    c.close();
+  });
+
+  test("have nothing done twice where a server says who it is with its answer", async () => {
+    // As `http` does: by then it has done the request.
+    const w = new World();
+    const [one, two] = [w.add("a:1", "n1"), w.add("a:2", "n2")];
+    const ask = one.request.bind(one);
+    one.request = async (frame, to) => {
+      const answer = await ask(frame);
+      if (to === undefined || isSame(one.who, to)) return answer;
+      throw new MovedError(one.who, to, answer);
+    };
+    const c = await w.cluster();
+    const all = Array.from({ length: 400 }, (_, i) => `k${i}`);
+    const keys = all.filter((k) => c.nodeFor(k) === "n1");
+    const move = async (name: string) => {
+      one.who = { name, zone: "a", instance: name };
+      one.counters.clear();
+      two.counters.clear();
+    };
+    const ones = keys.map(() => 1);
+    await move("n3");
+    expect(await c.batch(keys.map((k) => op.incr(k)))).toEqual(ones);
+    // Some are of the other one by now, and that one has to do them.
+    const at = keys.map((k) => c.nodeFor(k));
+    expect(new Set(at)).toEqual(new Set(["n2", "n3"]));
+    expect(two.counters.size).toBe(at.filter((n) => n === "n2").length);
+    const [key] = keys.filter((k) => c.nodeFor(k) === "n3") as [string];
+    await move("n1");
+    expect(await c.incr(key)).toBe(1);
+    expect(one.counters.get(key)).toBe(1);
+    c.close();
+
+    // The only server there is.
+    const only = await w.cluster({ servers: ["a:1"] });
+    await move("n3");
+    expect(await only.batch([op.incr("k"), op.incr("k")])).toEqual([1, 2]);
+    expect(one.counters.get("k")).toBe(2);
+    only.close();
   });
 
   test.each([

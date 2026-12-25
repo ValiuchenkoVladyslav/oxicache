@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
 use std::num::NonZeroU32;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Relaxed};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -406,6 +406,9 @@ pub(crate) struct Inner {
     /// Held while the view is made anew: the names more than one server goes
     /// by, and who they are.
     refused: Mutex<BTreeMap<Box<str>, String>>,
+    /// How many times it was begun: what one of the calls that wait for it asked
+    /// for, the next time does for all of them.
+    begun: AtomicU64,
     failover: Option<Failover>,
     /// The zone to read from; the fastest if none was given.
     zone: Option<Box<str>>,
@@ -701,7 +704,13 @@ impl Inner {
     /// not keep the others from it.
     pub(crate) async fn settle(self: &Arc<Self>) {
         let inner = self.clone();
-        let settling = async move { inner.replace(Vec::new(), &BTreeSet::new()).await };
+        // Not a load: whoever adds to it next sees what led here.
+        let begun = self.begun.fetch_add(0, AcqRel);
+        let settling = async move {
+            inner
+                .replace(Vec::new(), &BTreeSet::new(), Some(begun))
+                .await;
+        };
         // Cancelled only with the runtime, and then nobody is left to serve.
         if let Err(e) = tokio::spawn(settling).await
             && let Ok(panic) = e.try_into_panic()
@@ -720,9 +729,20 @@ impl Inner {
     /// moved no longer answers at its old address. If more than one does, two
     /// servers were given one name, and since no client could say which has
     /// the keys, none of them is used until that changes.
-    async fn replace(self: &Arc<Self>, joined: Vec<Arc<Node>>, left: &BTreeSet<Addr>) {
+    ///
+    /// Not done if it was begun since there were `unless` of them.
+    async fn replace(
+        self: &Arc<Self>,
+        joined: Vec<Arc<Node>>,
+        left: &BTreeSet<Addr>,
+        unless: Option<u64>,
+    ) {
         // One at a time, and the view does not change meanwhile.
         let mut refused = self.refused.lock().await;
+        if unless.is_some_and(|begun| begun != self.begun.fetch_add(0, AcqRel)) {
+            return;
+        }
+        self.begun.fetch_add(1, AcqRel);
         let old = self.view();
         let mut nodes: Vec<_> = old.nodes.to_vec();
         nodes.retain(|n| !left.contains(&n.addr));
@@ -1014,7 +1034,7 @@ async fn watch(
             node.start_down(inner.failover, inner.now());
         }
         let nodes = joined.into_iter().map(|(n, _)| n).collect();
-        inner.replace(nodes, &change.left).await;
+        inner.replace(nodes, &change.left, None).await;
         #[cfg(feature = "tracing")]
         tracing::info!(joined = ?change.joined, left = ?change.left, "servers changed");
     }
@@ -1256,6 +1276,7 @@ impl Settings {
         let inner = Arc::new(Inner {
             view: RwLock::new(Arc::new(View::new(nodes.collect(), Vec::new()))),
             refused: Mutex::default(),
+            begun: AtomicU64::new(0),
             failover: self.failover,
             zone: zone.filter(|z| !z.is_empty()).map(Into::into),
             compress_above: self.compress_above,
@@ -1900,6 +1921,26 @@ mod tests {
         first.answered();
         c.inner.settle().await;
         assert_eq!(used(), ["x:2", "x:3"], "it stays where it is");
+    }
+
+    /// Many calls find out at once that a server is another one: they do not each
+    /// have to wait for all before them to ask the servers.
+    #[tokio::test]
+    async fn calls_that_settle_at_once_do_it_together() {
+        let who = [("1", "a", 7), ("2", "a", 8)];
+        let c = known(Cluster::alike(["x:1", "x:2"], "t"), &who).await;
+        let before = c.inner.begun.load(Relaxed);
+        let mut calls = JoinSet::new();
+        for _ in 0..20 {
+            let inner = c.inner.clone();
+            calls.spawn(async move { inner.settle().await });
+        }
+        calls.join_all().await;
+        let times = c.inner.begun.load(Relaxed) - before;
+        assert!((1..=2).contains(&times), "{times}");
+        // A call that comes later has it done again.
+        c.inner.settle().await;
+        assert_eq!(c.inner.begun.load(Relaxed), before + times + 1);
     }
 
     /// Socket addresses are parsed once; host names are kept to be looked
