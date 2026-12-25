@@ -2652,6 +2652,29 @@ impl Shard {
         (found, self.take(&mut q))
     }
 
+    /// [`redeem`](Self::redeem) for a value there is no space for: `key` is
+    /// removed in its place, in the same hold of the mutex.
+    #[cold]
+    pub fn redeem_unfit(
+        &self,
+        hash: u64,
+        key: &[u8],
+        token: u64,
+        now: u64,
+        guard: &Guard,
+    ) -> (bool, Retired) {
+        let mut q = self.q.lock();
+        if !q.leases.redeem(hash, key, token, now) {
+            return (false, Retired::default());
+        }
+        if let Some(e) = self.index.remove(&mut q.w, hash, key, guard) {
+            let live = !e.expired(now);
+            q.deleted(e, live, guard);
+            q.maybe_compact();
+        }
+        (true, self.take(&mut q))
+    }
+
     /// [`getdel`](Self::getdel) of each `(hash, key)`, in order, asking `decide` about
     /// each key first (the length of its live value, or `None` for one
     /// absent or expired): [`Verdict::Take`] removes it, [`Verdict::Keep`]
@@ -2845,12 +2868,6 @@ impl Shard {
         }
         e.set_deadline(deadline);
         true
-    }
-
-    /// Give back the lease `token` names on `key`, if it is still out: its
-    /// refill will not come.
-    pub fn release(&self, hash: u64, key: &[u8], token: u64, now: u64) {
-        self.q.lock().leases.redeem(hash, key, token, now);
     }
 
     /// Reclaim `e`, which a reader found expired, if the mutex is free and

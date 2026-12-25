@@ -2560,6 +2560,7 @@ mod tests {
     fn batch_items_fail_individually() {
         let cache = Cache::for_tests(1 << 20, 1);
         let big = vec![0u8; 1 << 20];
+        cache.set(b"big", b"old").unwrap();
         let mut b = wire::BatchEncoder::new();
         for (op, body) in [
             (Op::Set as u8, wire::encode_set(b"small", b"v")),
@@ -2587,7 +2588,7 @@ mod tests {
                 .contains("not allowed in a batch")
         );
         assert!(cache.get(b"small").is_some());
-        assert!(cache.get(b"big").is_none());
+        assert!(cache.get(b"big").is_none(), "nor what it was to replace");
         assert!(cache.get(b"after").is_some());
     }
 
@@ -3295,6 +3296,7 @@ mod tests {
         let setxf = wire::encode_set_xf(b"y", &x, 60_000, 1_000);
         frame(&mut req, Op::SetXf as u8, &setxf);
         frame(&mut want, Status::Ok as u8, b"");
+        set(&mut req, &mut want, b"z", b"old");
         let z = wire::encode_set(b"z", &huge);
         frame(&mut req, Op::Set as u8, &z);
         want.extend_from_slice(&wire::encode_header(Status::TooLarge as u8, refused.len()));

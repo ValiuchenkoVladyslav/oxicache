@@ -1548,7 +1548,8 @@ impl Cluster {
     /// A SET of `value` under `key`: awaited, it replaces what was there,
     /// with no expiry unless [`Set::ex`] gives it one (and [`Set::early`]
     /// an early refresh window); with [`Set::lease`] it stores only while
-    /// that lease holds.
+    /// that lease holds. A value too large for the server fails, and what was
+    /// there is gone all the same.
     ///
     /// ```ignore
     /// c.set("session:9", &token).ex(Duration::from_secs(1800)).await?;

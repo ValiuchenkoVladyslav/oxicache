@@ -62,6 +62,15 @@ clients racing to `GETDEL` one key exactly one gets its value. It counts as a DE
 metrics, and ignores an early refresh window as DEL does. Clients do not re-send a `GETDEL`
 that may have reached a server whose connection was then lost, as for `DEL`.
 
+### No space
+
+A write whose entry does not fit the server is `TooLarge`, and removes the key in the same step: what it
+held is what the write was to replace, and a reader is to get a miss rather than that. It cancels a lease
+on the key, as any write does. So do all that would have replaced the entry: `SET`, `SETEX` and `SETXF`; a
+`LEASESET` whose token is good; an `INCR` or a `DECR`; and a `TAKE`, for the key that does not fit. An `ADD`
+replaces nothing, so it removes nothing, and nor does what is refused for another reason. (memcached
+does the same for its `set`.)
+
 ### Expiry
 
 `SETEX` is `SET` with a time to live: its body is a SET body behind a `u64` count of
@@ -143,7 +152,8 @@ it takes that lease back. Otherwise it stores nothing and answers `NotFound`. Th
 - the token was already used;
 - the token came from before a server restart.
 
-A `LEASESET` refused as `TooLarge` takes the lease back too, since no refill is coming. Evicting
+A `LEASESET` refused as `TooLarge` takes the lease back too, since no refill is coming, and removes the
+key (see No space). Without the lease it is `NotFound`, however large the value. Evicting
 the key or letting it expire does not cancel its lease.
 
 `LEASEGET` also works with early refresh. When it finds an entry written with an early refresh
@@ -173,7 +183,8 @@ first sighting stores).
   reader's, not a writer's.
 - An `ADD` that stores is a write like any other: it cancels a lease out on the key (see
   Leases). One answered `Exists` cancels nothing.
-- A value that could never fit is `TooLarge`, whether or not the key is cached. It counts in
+- A value that could never fit is `TooLarge`, whether or not the key is cached, and one that is
+  stays. It counts in
   `oxicache_set_too_large_total`; an `ADD` that stores or is refused for `Exists` counts in no
   metric.
 - Eviction can remove a key at any time, and with it a lock. A lock in a cache is advisory: hold
@@ -281,7 +292,7 @@ body is ignored rather than validated, so a later client can attach something to
 | 0 | Ok | the op's answer; the body is what the op returns |
 | 1 | BadRequest | the body did not parse, or is a `TAKE`, an `INCR` or a `DECR` that cannot be served |
 | 2 | UnknownOp | no such op byte (or not one a batch allows) |
-| 3 | TooLarge | the entry does not fit, or its value would take the response (or a batch's reply) past the limit |
+| 3 | TooLarge | the entry does not fit (see No space), or its value would take the response (or a batch's reply) past the limit |
 | 4 | Unauthorized | wrong or missing token |
 | 5 | NotFound | the key is not cached |
 | 6 | Lease | a `LEASEGET` missed and won the lease; the body is its `u64` token |
@@ -595,7 +606,7 @@ refuses the token, is still of the zone it last said. One that is no longer list
 | `LEASEGET` | the own zone; another on an error. With a lease in hand, a `GET` to that other, and the lease goes to the caller only if that misses too |
 | `SET`, `SETEX`, `SETXF`, `EXPIRE`, `PERSIST` | every zone that is up; waits for the own one |
 | `DEL` | every zone that is up; waits for all of them, and fails if one does not confirm |
-| `LEASESET` | the zone that gave the lease; if accepted, a plain write to the others |
+| `LEASESET` | the zone that gave the lease; if it was good, a plain write to the others |
 | `ADD`, `GETDEL`, `INCR`, `DECR` | the home zone; if it changed the key, a `DEL` to the others |
 | `TAKE` | the home zone |
 | `BATCH` | each item as it would go alone |
@@ -646,7 +657,7 @@ What keeps the zones alike when servers fail:
   that stood in is sent the `DEL` too. A server that is up but failed to confirm is sent a `PING` at once,
   and then every second.
 - **Refused values.** Zones can differ in size, so one may refuse as `TooLarge` a value that another takes.
-  The server that does is sent a `DEL` for the key, as what it still has is old. With one zone it keeps that.
+  It has removed the old one then (see No space), and a `GET` there falls back to the other zone.
 - **Confirmation.** A client can be told how many zones have to confirm a write or delete. A server that
   stands in for the key's own does not count.
 

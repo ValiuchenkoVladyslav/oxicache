@@ -28,7 +28,7 @@ import {
   Status,
   type Transport,
 } from "../src/index";
-import { isSame, timedOut } from "../src/transport";
+import { isSame, StatusError, timedOut } from "../src/transport";
 import { http } from "../src/transport/http";
 import { tcp } from "../src/transport/tcp";
 import {
@@ -126,7 +126,8 @@ class Direct {
   }
 }
 
-// Zones can differ in size, and one may refuse a value that another takes.
+// Zones can differ in size, and one may refuse a value that another takes. It
+// drops the old one itself: the client sends it nothing for that.
 describe.each(["tcp", "http"] as const)("a small zone over %s", (kind) => {
   const value = "x".repeat(3 << 20);
   let servers: TestServer[];
@@ -191,6 +192,21 @@ describe.each(["tcp", "http"] as const)("a small zone over %s", (kind) => {
     expect(await a.set("k", value, { lease: lease.token })).toBe(true);
     await a.flush();
     expect(await direct.get("k")).toBeNull();
+  });
+
+  test("a refill that its own zone refuses reaches the others", async () => {
+    await a.del("k");
+    const lease = await b.get("k", { lease: 60_000 });
+    if (lease.kind !== "won") throw new Error(lease.kind);
+    const large = await connect(must(servers[0]));
+    await large.set("k", "old");
+    await expect(b.set("k", value, { lease: lease.token })).rejects.toEqual(
+      TOO_LARGE,
+    );
+    await b.flush();
+    expect(await direct.get("k")).toBeNull();
+    expect((await large.get<string>("k"))?.length).toBe(value.length);
+    large.close();
   });
 });
 
@@ -918,6 +934,40 @@ describe("what callers do not wait for", () => {
     const c = await w.cluster({ zone: "h", ...options });
     return { w, h, o, c };
   }
+
+  test("sends nothing of its own after a refusal", async () => {
+    const { h, o, c } = await two();
+    const no = { status: Status.TooLarge, body: EMPTY };
+    for (const at of [h, o]) {
+      const { request } = at;
+      at.request = async (frame, to) => {
+        const reply = await request.call(at, frame, to);
+        if (frame[0] === Op.Set) throw new StatusError(no.status, "");
+        if (frame[0] !== Op.Batch) return reply;
+        return { ...reply, body: encodeReplies([no, no]) };
+      };
+    }
+    await expect(c.set("k", 1)).rejects.toThrow("TooLarge");
+    const both = c.batch([op.set("k", 1), op.set("j", 1)]);
+    await expect(both).rejects.toThrow("TooLarge");
+    await c.flush();
+    for (const { ops } of [h, o])
+      expect(ops.filter((x) => x !== Op.Ping)).toEqual([Op.Set, Op.Batch]);
+    c.close();
+  });
+
+  test.each([
+    [Status.BadRequest, false],
+    [Status.TooLarge, true],
+  ])("a refill refused with %d goes to others: %p", async (status, goes) => {
+    const { h, o, c } = await two();
+    h.fail = new StatusError(status, "");
+    const refill = c.set("k", 1, { lease: 1n });
+    await expect(refill).rejects.toBe(h.fail);
+    await c.flush();
+    expect(o.store.has("k")).toBe(goes);
+    c.close();
+  });
 
   test("is waited for by flush, and by the key's next request", async () => {
     const { o, c } = await two();

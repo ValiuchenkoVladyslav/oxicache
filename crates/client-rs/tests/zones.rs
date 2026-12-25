@@ -108,18 +108,25 @@ async fn a_read_asks_one_other_zone_on_a_miss() {
     }
 }
 
-/// Zones can differ in size, and one may refuse a value that another takes.
+/// Zones can differ in size, and one may refuse a value that another takes. It
+/// drops the old one itself: the client sends it nothing for that.
 #[tokio::test]
 async fn a_zone_that_refuses_a_value_does_not_keep_the_old_one() {
     let large = opts().identity("large", "a");
     let large = Server::bind(any(), cache(8, 1), large).unwrap().start();
-    let small = serve("b");
-    let addrs = [large.local_addr(), small.addr()];
+    let small = cache(1, 1);
+    let served = Server::bind(any(), small.clone(), opts().identity("small", "b"));
+    let served = served.unwrap().start();
+    let addrs = [large.local_addr(), served.local_addr()];
     let value = "x".repeat(2 << 20);
     let sees = async |c: &Cluster, key| c.get::<String>(key).await.unwrap().unwrap();
     let in_a = client(&addrs, "a", HOUR).await;
     let in_b = client(&addrs, "b", HOUR).await;
-    let b = direct(small.addr()).await;
+    let (a, b) = (direct(addrs[0]).await, direct(addrs[1]).await);
+    let too_large = |e: Error| {
+        let status = Status::TooLarge;
+        matches!(e, Error::Status { status: s, .. } if s == status)
+    };
     let unconfirmed = |e: Error| matches!(e, Error::Unconfirmed(zones) if zones == ["b"]);
     let all = alike(addrs).zone("a").confirm(Confirm::All);
     let all = all.connect().await.unwrap();
@@ -134,12 +141,13 @@ async fn a_zone_that_refuses_a_value_does_not_keep_the_old_one() {
         "batch",
         "one",
         "lease",
+        "own lease",
         "own",
         "own batch",
         "all",
         "all batch",
     ] {
-        if key != "lease" {
+        if !key.ends_with("lease") {
             in_a.set(key, "old").await.unwrap();
         }
         in_a.flush().await;
@@ -152,32 +160,17 @@ async fn a_zone_that_refuses_a_value_does_not_keep_the_old_one() {
                 b.set(key, "old").await.unwrap();
                 assert!(in_a.set(key, &value).lease(token).await.unwrap());
             }
-            "own" => {
-                let e = in_b.set(key, &value).await.unwrap_err();
-                assert!(
-                    matches!(
-                        e,
-                        Error::Status {
-                            status: Status::TooLarge,
-                            ..
-                        }
-                    ),
-                    "{e}"
-                );
+            "own lease" => {
+                let token = win(&in_b, key).await;
+                a.set(key, "old").await.unwrap();
+                let e = in_b.set(key, &value).lease(token).await.unwrap_err();
+                assert!(too_large(e));
             }
+            "own" => assert!(too_large(in_b.set(key, &value).await.unwrap_err())),
             "own batch" => {
                 let (batch, slot) = batch(key, Some("other"));
                 let e = in_b.batch(batch).await.unwrap().get(slot).unwrap_err();
-                assert!(
-                    matches!(
-                        e,
-                        Error::Status {
-                            status: Status::TooLarge,
-                            ..
-                        }
-                    ),
-                    "{e}"
-                );
+                assert!(too_large(e));
             }
             "all" => assert!(unconfirmed(all.set(key, &value).await.unwrap_err())),
             _ => assert!(unconfirmed(
@@ -191,6 +184,8 @@ async fn a_zone_that_refuses_a_value_does_not_keep_the_old_one() {
         assert!(sees(&in_b, key).await == value, "{key}");
     }
     assert_eq!(b.get("other").await.unwrap(), Some(1));
+    let stats = small.stats();
+    assert_eq!((stats.del_hits, stats.del_misses), (0, 0));
 }
 
 /// No zone is asked to take it, and so none has anything old.
@@ -212,7 +207,7 @@ async fn a_value_too_large_to_be_sent_replaces_nothing() {
 /// What two servers of a zone take between them may be too much for the only one
 /// of another.
 #[tokio::test]
-async fn a_zone_that_cannot_be_sent_a_batch_does_not_keep_the_old_values() {
+async fn a_batch_too_large_for_one_request_reaches_every_zone() {
     let servers: Vec<_> = ["a", "a", "b"]
         .iter()
         .enumerate()
@@ -222,8 +217,16 @@ async fn a_zone_that_cannot_be_sent_a_batch_does_not_keep_the_old_values() {
         })
         .collect();
     let addrs: Vec<_> = servers.iter().map(|s| s.local_addr()).collect();
-    let c = client(&addrs, "a", HOUR).await;
+    // Not waited for, one part might find the queue full of the other.
+    let c = alike(&addrs)
+        .zone("a")
+        .failover(after_one(HOUR))
+        .confirm(Confirm::All)
+        .connect()
+        .await
+        .unwrap();
     let keys = ["batch0", "batch1"].map(|name| find_key(|key| c.node_for(key) == name));
+    let b = direct(addrs[2]).await;
     let value = "x".repeat(40 << 20);
     let mut batch = Batch::new();
     for key in &keys {
@@ -232,21 +235,29 @@ async fn a_zone_that_cannot_be_sent_a_batch_does_not_keep_the_old_values() {
     }
     c.batch(batch).await.unwrap();
     c.flush().await;
-    let b = direct(addrs[2]).await;
     for key in &keys {
-        let held = b.get::<String>(key).await.unwrap();
-        assert!(held.is_none_or(|held| held == value), "{key}");
+        assert!(b.get::<String>(key).await.unwrap() == Some(value.clone()));
+    }
+    // One item that no request can hold keeps the others from being sent too.
+    let mut batch = Batch::new();
+    batch.set(&keys[0], 1i64).unwrap();
+    batch.set(&keys[1], "x".repeat(64 << 20)).unwrap();
+    let e = c.batch(batch).await.unwrap_err();
+    assert!(matches!(e, Error::RequestTooLarge(_)), "{e}");
+    c.flush().await;
+    for key in &keys {
+        assert!(b.get::<String>(key).await.unwrap() == Some(value.clone()));
     }
 }
 
-/// With one zone nobody else has it, and what there was stays.
+/// With one zone nobody else has it, and what there was is as old.
 #[tokio::test]
-async fn a_value_that_the_only_zone_refuses_replaces_nothing() {
+async fn what_the_only_zone_refuses_is_a_miss() {
     let served = serve("a");
     let c = client(&[served.addr()], "a", HOUR).await;
     c.set("k", "old").await.unwrap();
     c.set("k", "x".repeat(2 << 20)).await.unwrap_err();
-    assert_eq!(c.get::<String>("k").await.unwrap().unwrap(), "old");
+    assert_eq!(c.get::<String>("k").await.unwrap(), None);
 }
 
 #[tokio::test]

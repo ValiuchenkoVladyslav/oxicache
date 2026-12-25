@@ -170,33 +170,6 @@ fn changes_of(op: Op, body: &[u8]) -> Vec<Change<'_>> {
     changes.map(|(op, item)| change_of(op, item)).collect()
 }
 
-/// The keys of the values in a request that its server answered but did not
-/// take, as they are too large for it, say.
-fn untaken<'a>(op: Op, body: &'a [u8], result: &Result<Answer>) -> Vec<&'a [u8]> {
-    match result {
-        Ok((_, replies)) if op == Op::Batch => {
-            // The answer to a write is empty, and a refusal says why: mostly
-            // there is nothing to look for.
-            let n = replies.first_chunk().map_or(0, |n| u32::from_le_bytes(*n));
-            if replies.len() == size_of::<u32>() + n as usize * wire::HEADER_LEN {
-                return Vec::new();
-            }
-            let items = wire::frames(body).into_iter().flatten();
-            let replies = wire::frames(replies).into_iter().flatten();
-            let refused = items.zip(replies).filter(|((op, _), (status, _))| {
-                wire::is_set(*op) && !Status::from_u8(*status).is_some_and(Status::is_answer)
-            });
-            refused
-                .map(|((op, item), _)| wire::key_of(op, item))
-                .collect()
-        }
-        Err(e @ Error::Status { .. }) if !is_missed(e) && wire::is_set(op as u8) => {
-            vec![wire::key_of(op as u8, body)]
-        }
-        _ => Vec::new(),
-    }
-}
-
 /// Every server that says it is in `zone` was refused.
 fn refused_all(zone: &str) -> Error {
     Error::Identity(format!(
@@ -544,22 +517,12 @@ impl Inner {
     ) -> Landing {
         let (seat, op) = (post.seat.clone(), post.op);
         let landed = post.land(self, true).await;
-        match &landed {
-            Ok(Err(e)) if self.may_lack(e) => {
-                self.missed(&seat, &changes_of(op, body), miss, ticket);
-            }
-            Ok(result) => self.refused_by(&seat, &untaken(op, body, result), miss, ticket),
-            Err(_) => {}
+        if let Ok(Err(e)) = &landed
+            && is_missed(e)
+        {
+            self.missed(&seat, &changes_of(op, body), miss, ticket);
         }
         landed
-    }
-
-    /// Whether a server that failed with `e` may lack what others have. The part of
-    /// a batch that was too large to be sent to it is not so where a zone has more
-    /// servers.
-    fn may_lack(&self, e: &Error) -> bool {
-        let is_unsent = matches!(e, Error::RequestTooLarge(_));
-        is_missed(e) || is_unsent && self.with_view(|v| v.zones.len() > 1)
     }
 
     /// `seat` did not confirm `changes`. If the server is up, at whatever address
@@ -582,26 +545,6 @@ impl Inner {
             }
         }
         self.replay(&seat.name, false, ticket);
-    }
-
-    /// `seat` did not take new values for `keys`. Another zone may have, and then
-    /// what it still has is old.
-    fn refused_by(
-        self: &Arc<Self>,
-        seat: &Arc<Seat>,
-        keys: &[&[u8]],
-        miss: Miss,
-        ticket: &Arc<Ticket>,
-    ) {
-        if keys.is_empty() || self.with_view(|v| v.zones.len() == 1) {
-            return;
-        }
-        let _turns = self.turns.of(keys.iter().copied());
-        for key in keys {
-            if !self.changes.is_replaced(key, miss.since, seat.bit) {
-                self.leave(seat, Op::Del, Body::copy(key), Some(miss), ticket);
-            }
-        }
     }
 
     /// The same for changes that were not sent and will not be: the server at the
@@ -704,15 +647,11 @@ impl Inner {
             if let Some((body, miss)) = change {
                 let keys = || changes_of(op, &body);
                 match &landed {
-                    Ok(Err(e)) if inner.may_lack(e) => {
+                    Ok(Err(e)) if is_missed(e) => {
                         inner.missed(&seat, &keys(), miss, &held.ticket);
                     }
-                    Ok(result) => {
-                        let keys = untaken(op, &body, result);
-                        inner.refused_by(&seat, &keys, miss, &held.ticket);
-                    }
                     Err(_) if !awaited => inner.unsent(&seat, &keys(), miss, &held.ticket),
-                    Err(_) => {}
+                    _ => {}
                 }
             }
             landed
@@ -1500,7 +1439,7 @@ impl Inner {
         let (op, plain) = plain_set(l.key, l.value, l.ttl_ms, l.early_ms);
         let ttl = l.ttl_ms;
         let post = || {
-            // It may be refused, and then it replaces nothing.
+            // The lease may be gone, and then it replaces nothing.
             let since = self.changes.changed(&key, false, 0);
             let post = self.post(&view, at, Op::LeaseSet, body.clone(), &via);
             (post, since)
@@ -1514,7 +1453,13 @@ impl Inner {
             let mut by = None;
             let landing = inner.land(&zone.name, post, &via, Some(&waits), Some(&mut by));
             let result = landing.await;
-            let taken = matches!(result, Ok((Status::Ok, _)));
+            // With the lease, but no space for the value, the server has dropped
+            // the old one, and the other zones are told as by a SET.
+            let taken = match &result {
+                Ok((status, _)) => *status == Status::Ok,
+                Err(Error::Status { status, .. }) => *status == Status::TooLarge,
+                Err(_) => false,
+            };
             let miss = Miss::new(false, since);
             match (&result, &by) {
                 // It may have been stored there, and only there.
@@ -1554,7 +1499,7 @@ impl Inner {
             while let Some(mut undecided) = inner.filling.end(&key, fill, taken, &mut write) {
                 let _ = undecided.wait_for(|&n| n == 0).await;
             }
-            if !taken || overtaken || inner.confirm.is_none() {
+            if !taken || overtaken || inner.confirm.is_none() || result.is_err() {
                 // What came after it has the zones' answers to itself.
                 sent.tasks.detach_all();
                 return result;
@@ -2151,6 +2096,10 @@ impl Inner {
         ticket: &Arc<Ticket>,
     ) -> Result<Outcome> {
         let items: Vec<(u8, &[u8])> = wire::frames(body)?.collect();
+        if let Some(size) = items.iter().map(alone).find(|&size| size > MAX_FRAME) {
+            // Before any of the others is sent.
+            return Err(Error::RequestTooLarge(size));
+        }
         let mut answers: Vec<(u8, Bytes)> = Vec::with_capacity(items.len());
         while answers.len() < items.len() {
             let start = answers.len();
@@ -2568,7 +2517,15 @@ fn kind(op: u8) -> Kind {
     }
 }
 
+/// The size of a batch's body with this item and no other.
+fn alone((_, item): &(u8, &[u8])) -> usize {
+    size_of::<u32>() + wire::HEADER_LEN + item.len()
+}
+
 /// How many of `items` can go out at once, with several zones or one.
+///
+/// With several, no more than one request can hold: what the servers of one zone
+/// share out may all be for the only one of another.
 ///
 /// The items for one key are applied in order, which takes more than sending
 /// them in order when an item is not done with its first answer: a read that
@@ -2579,7 +2536,12 @@ fn stage(items: &[(u8, &[u8])], zones: bool) -> usize {
         return items.len();
     }
     let (mut read, mut changed) = (HashSet::new(), HashSet::new());
+    let mut size = 0;
     for (i, &(op, item)) in items.iter().enumerate() {
+        size += alone(&(op, item));
+        if i > 0 && size > MAX_FRAME {
+            return i;
+        }
         let key = wire::key_of(op, item);
         let kind = kind(op);
         let at_home = matches!(kind, Kind::Home);

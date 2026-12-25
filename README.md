@@ -331,7 +331,8 @@ same for every client.
 
 `cache.flush()` waits for what calls did not: the writes to the other zones.
 
-A value that is too large for the servers of one zone is deleted there, and read from another that took it.
+A value that is too large for a server is refused, and what its key had is gone: a reader gets a miss, not
+the old value. If the servers of another zone are larger and took it, it is read from there.
 
 What a read finds in the other zone only, it copies into its own, unless something is there by then. The
 copy lives for a minute at most, and no longer than the original. Integers are left out, as they may be

@@ -911,9 +911,10 @@ impl Cache {
     /// `token` is the lease out on `key` from
     /// [`lease_get_in`](Self::lease_get_in): whether it was, and so whether
     /// the value was stored. The lease is taken back either way it can be:
-    /// stored, or refused as too large (no refill is coming then). A token
-    /// whose lease was cancelled by a write or delete of `key`, or ran
-    /// out, stores nothing.
+    /// stored, or refused as too large (no refill is coming then), which
+    /// removes `key` as for `set_ex`. A token whose lease was cancelled by a
+    /// write or delete of `key`, or ran out, changes nothing, however large the
+    /// value.
     pub fn lease_set(
         &self,
         token: u64,
@@ -930,8 +931,9 @@ impl Cache {
             Ok(prepared) => prepared,
             Err(e) => {
                 let (shard, hash) = self.locate(key);
-                shard.release(hash, key, token, now.get());
-                return Err(e);
+                let (held, retired) = shard.redeem_unfit(hash, key, token, now.get(), &guard);
+                collect(&guard, retired);
+                return if held { Err(e) } else { Ok(false) };
             }
         };
         let (stored, retired) = shard.redeem(entry, token, now.get(), &guard);
@@ -946,7 +948,7 @@ impl Cache {
     /// entry inside its early refresh window does not. Storing cancels a
     /// lease on `key` as any write does; a refusal changes nothing. An
     /// entry that could never fit is [`TooLarge`] whether or not `key` is
-    /// cached.
+    /// cached, and an entry that is stays: this would not have replaced it.
     pub fn add(&self, key: &[u8], value: &[u8], ttl: impl Into<Ttl>) -> Result<bool, TooLarge> {
         self.ease();
         let guard = epoch::pin();
@@ -967,7 +969,8 @@ impl Cache {
     ///
     /// Counted as neither a hit nor a miss. It is a write of the key, so it
     /// cancels a lease on it. Refused, for a value that is not an integer or
-    /// a sum past `i64`, it changes nothing.
+    /// a sum past `i64`, it changes nothing; for want of space, it removes
+    /// `key` as [`set_ex`](Self::set_ex) does.
     #[inline]
     pub fn incr(&self, key: &[u8], delta: i64, ttl_ms: u64) -> Result<i64, IncrError> {
         self.count((i64::checked_add, delta), key, ttl_ms)
@@ -989,7 +992,8 @@ impl Cache {
         key: &[u8],
         ttl_ms: u64,
     ) -> Result<i64, IncrError> {
-        shard::check_fits(key, shard::incr::MAX_VALUE, self.per_shard.load(Relaxed))?;
+        shard::check_fits(key, shard::incr::MAX_VALUE, self.per_shard.load(Relaxed))
+            .map_err(|e| self.unfit(key, e))?;
         self.ease();
         let guard = epoch::pin();
         let (shard, hash) = self.locate(key);
@@ -1003,7 +1007,8 @@ impl Cache {
     /// the take; one whose tokens are all back expires. Its limits are not
     /// kept, so each call goes by the ones it brings. One step whatever
     /// shards the keys are in: of callers racing for a bucket's last token
-    /// exactly one gets it. A refused take changes nothing.
+    /// exactly one gets it. A refused take changes nothing, but that a key
+    /// there is no space for is removed, as by [`set_ex`](Self::set_ex).
     ///
     /// Counted as neither a hit nor a miss. A take is a write of its keys,
     /// so it cancels leases on them, and one refused counts as a hit does
@@ -1028,7 +1033,8 @@ impl Cache {
             if b.fill_us().is_none() {
                 return Err(TakeError::Limit(i));
             }
-            shard::check_fits(b.key, shard::gcra::VALUE, capacity)?;
+            shard::check_fits(b.key, shard::gcra::VALUE, capacity)
+                .map_err(|e| self.unfit(b.key, e))?;
             let (shard, hash) = self.locate(b.key);
             if found[..i].iter().any(|f| f.1 == hash && f.2.key == b.key) {
                 return Err(TakeError::Repeated(i));
@@ -1095,23 +1101,39 @@ impl Cache {
     /// Store `value` under `key`, expiring as `ttl` says: a number is
     /// milliseconds from now, 0 for no expiry; a [`Ttl`] may also ask for
     /// early refresh.
+    ///
+    /// An entry there is no space for is refused, and removes what `key` holds:
+    /// that is what the caller meant to replace, and nobody is to go on reading
+    /// it. So it is for every write that would have replaced it.
     #[inline]
     pub fn set_ex(&self, key: &[u8], value: &[u8], ttl: impl Into<Ttl>) -> Result<(), TooLarge> {
         // Not `set_many` of one: its scratch is a heap allocation per write.
         self.ease();
         let guard = epoch::pin();
         let mut now = Now::new(self);
-        let (shard, entry) = self.prepare(
+        let prepared = self.prepare(
             key,
             value,
             ttl.into(),
             self.per_shard.load(Relaxed),
             &mut now,
             &guard,
-        )?;
+        );
+        let (shard, entry) = prepared.map_err(|e| self.unfit(key, e))?;
         let retired = shard.store(entry, || now.get(), &guard);
         collect(&guard, retired);
         Ok(())
+    }
+
+    /// `key` cannot be written for want of space: remove what it holds.
+    #[cold]
+    #[inline(never)]
+    fn unfit(&self, key: &[u8], e: TooLarge) -> TooLarge {
+        let guard = epoch::pin();
+        let (shard, hash) = self.locate(key);
+        let (_, retired) = shard.del(hash, key, || self.now(), &guard);
+        collect(&guard, retired);
+        e
     }
 
     /// An entry for `key` whose value of `len` bytes is written a part at
@@ -1122,7 +1144,7 @@ impl Cache {
     /// Refused too, though it can still be stored whole, while such entries
     /// have half of the address space there is for large ones: a value that is
     /// announced and never written takes no memory, but as much of that as its
-    /// length.
+    /// length. Neither removes what `key` holds: `set_ex` is to decide.
     pub fn vacant(&self, key: &[u8], len: usize, ttl: impl Into<Ttl>) -> Result<Vacant, TooLarge> {
         self.ease();
         let capacity = self.per_shard.load(Relaxed);
@@ -1137,7 +1159,8 @@ impl Cache {
     /// Store an entry made with [`vacant`](Self::vacant), of this cache or
     /// another: its key is hashed here.
     ///
-    /// Refused, and dropped, if it no longer fits its shard: a
+    /// Refused, and dropped, and `key` removed as by [`set_ex`](Self::set_ex),
+    /// if it no longer fits its shard: a
     /// [`rebalance`](Self::rebalance) since `vacant` may have shrunk the
     /// shards, and storing it anyway would evict every other entry of its
     /// shard and still leave it over budget.
@@ -1146,7 +1169,8 @@ impl Cache {
     ///
     /// If its value is not all written.
     pub fn insert(&self, v: Vacant) -> Result<(), TooLarge> {
-        shard::check_fits(v.key(), v.value_len(), self.per_shard.load(Relaxed))?;
+        shard::check_fits(v.key(), v.value_len(), self.per_shard.load(Relaxed))
+            .map_err(|e| self.unfit(v.key(), e))?;
         let guard = epoch::pin();
         let (shard, hash) = self.locate(v.key());
         let deadline = deadline(v.ttl.as_ms(), || self.now());
@@ -1158,8 +1182,8 @@ impl Cache {
     /// Store many `(key, value, ttl)` entries under a single epoch pin; a
     /// TTL is as for [`set_ex`](Self::set_ex), 0 is no expiry, and the
     /// others count from one clock reading for the whole call. An entry that could never fit its shard fails the whole
-    /// batch before anything is written, rather than flushing every resident
-    /// entry of that shard to make room. Buckets and tag-matching entries of
+    /// batch before anything is written or removed, rather than flushing every
+    /// resident entry of that shard to make room. Buckets and tag-matching entries of
     /// every key are prefetched first, so the insert's key-compare misses
     /// overlap across the batch instead of stalling inside a shard's
     /// critical section.
@@ -2318,6 +2342,7 @@ mod tests {
         for i in 0..1_000u32 {
             c.set(&i.to_be_bytes(), b"v").unwrap();
         }
+        c.set(b"big", b"old").unwrap();
         c.rebalance();
         v.extend(&big);
         let err = c.insert(v).unwrap_err();
@@ -3529,6 +3554,85 @@ mod tests {
         let t = won(&c, b"k", 10_000);
         assert!(c.lease_set(t, b"k", &vec![0; 2 << 20], 0).is_err());
         let _ = won(&c, b"k", 10_000);
+    }
+
+    /// A write there is no space for removes what it would have replaced, and
+    /// cancels a lease on it as any write does. One that would not have replaced
+    /// it leaves it.
+    #[test]
+    fn a_write_with_no_space_removes_what_it_was_to_replace() {
+        let c = one_shard(1 << 20);
+        let large = vec![0; 2 << 20];
+        c.set(b"other", b"v").unwrap();
+        let refused = |write: &dyn Fn()| {
+            c.set(b"k", b"old").unwrap();
+            let deleted = c.stats().del_hits;
+            write();
+            assert_eq!(c.stats().del_hits, deleted, "nobody sent a DEL");
+            assert!(c.get(b"other").is_some());
+            c.get(b"k").is_none()
+        };
+        assert!(refused(&|| _ = c.set(b"k", &large).unwrap_err()));
+        assert!(refused(&|| {
+            c.set_ex(b"k", &large, Ttl::with_early(60_000, 1_000))
+                .unwrap_err();
+        }));
+        assert!(!refused(&|| _ = c.add(b"k", &large, 0).unwrap_err()));
+        // Whether to store it is for `set_ex` to say, or one by one.
+        assert!(!refused(&|| _ = c.vacant(b"k", large.len(), 0).unwrap_err()));
+        let both = [(&b"n"[..], &b"v"[..], 0), (b"k", &large, 0)];
+        assert!(!refused(&|| _ = c.set_many(both).unwrap_err()));
+
+        c.del(b"k");
+        let t = won(&c, b"k", 10_000);
+        c.set(b"k", &large).unwrap_err();
+        assert_eq!(c.lease_set(t, b"k", b"stale", 0), Ok(false));
+    }
+
+    /// With the lease, that is, and without it nothing is touched.
+    #[test]
+    fn a_refill_with_no_space_removes_the_key_if_it_has_the_lease() {
+        let c = one_shard(1 << 20);
+        let large = vec![0; 2 << 20];
+        c.set_ex(b"k", b"old", Ttl::with_early(60_000, 1_000))
+            .unwrap();
+        c.advance(59_900);
+        let t = loop {
+            if let Err(Leased::Won(t)) = lease(&c, b"k", 10_000) {
+                break t;
+            }
+        };
+        assert_eq!(c.lease_set(t + 1, b"k", &large, 0), Ok(false));
+        assert!(c.ttl(b"k").is_some());
+        c.lease_set(t, b"k", &large, 0).unwrap_err();
+        assert!(c.ttl(b"k").is_none());
+        c.set(b"k", b"new").unwrap();
+        assert_eq!(c.lease_set(t, b"k", &large, 0), Ok(false));
+        assert_eq!(c.get(b"k").unwrap().value(), b"new");
+    }
+
+    /// The same for what is changed in place, if its key leaves room for a value
+    /// but not for the one it would have.
+    #[test]
+    fn a_change_with_no_space_removes_the_key() {
+        let c = one_shard(1 << 20);
+        let long = (0..1 << 20)
+            .rev()
+            .find(|&n| shard::check_fits(&vec![0; n], 1, 1 << 20).is_ok())
+            .unwrap();
+        let key = vec![0; long];
+        c.set(&key, &[1]).unwrap();
+        c.incr(&key, 1, 0).unwrap_err();
+        assert!(c.get(&key).is_none());
+        c.set(&key, &[1]).unwrap();
+        let bucket = |key| Bucket {
+            key,
+            capacity: 1,
+            refill_us: 1_000,
+        };
+        c.take_tokens(&[bucket(b"b"), bucket(&key)]).unwrap_err();
+        assert!(c.get(&key).is_none());
+        assert!(c.get(b"b").is_none(), "nothing was taken");
     }
 
     /// With early refresh, the reader that draws a refresh wins the lease
