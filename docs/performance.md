@@ -5898,10 +5898,38 @@ They have a line each. With one thread, or a microsecond of other work for each 
 
 ### Found, not changed
 
-A TLS handshake costs the server about 800 µs, most of it P-384. `rustls` ranks that above X25519 whenever both
-sides have it, in whatever order they list them: listing X25519 first only adds a round trip. Without P-384 on
-either side it is about 130 µs, with `aws-lc-rs` and a post-quantum key exchange about 150.
-
 `FrameWriter` splits its chunk at each body that it queues by reference, which costs an allocation and atomics.
 Ranges into the chunk do without: −7 to −18 % of the server's own code for values of 2,000 bytes. With the kernel's
 part, nothing is shown for GETs of 4 KiB (+0.6 %, −2.7 to +2.6).
+
+## TLS by AWS-LC (2026-12-25)
+
+`rustls` has its cryptography from `aws-lc-rs` now, not from `ring`, which it deprecates for having no post-quantum
+key exchange. Client and server agree on X25519MLKEM768. Between them it was P-384 before, which `rustls` ranks
+above X25519 whenever both sides have it, in whatever order they list them.
+
+One handshake, both sides in one process, medians, µs:
+
+| | server | client |
+|---|---|---|
+| `ring`, P-384 (before) | 788 | 910 |
+| `aws-lc-rs`, P-384 | 319 | 440 |
+| `ring`, X25519 | 131 | 253 |
+| `aws-lc-rs`, X25519 | 116 | 236 |
+| `aws-lc-rs`, X25519MLKEM768 (now) | 142 | 351 |
+
+Most of it is the curve, not the library. CPU of the server, with the real client on other CPUs:
+
+| | before | now | |
+|---|---|---|---|
+| A connection with one GET, one after the other (172 µs without TLS) | 1,664 µs | 837 µs | −50 % |
+| The same from a client that still has `ring` | 1,664 µs | 887 µs | −47 % |
+| A request, 128 B values | 597 ns | 588 ns | +0.6 % (−6.3 to +4.5) |
+| A request, 1 KiB values | 833 ns | 802 ns | −5.2 % (−9.8 to −2.6) |
+| A request, 16 KiB values | 9,529 ns | 8,476 ns | −10.0 % (−11.7 to −7.9) |
+
+The changes are medians of pairs with their 95 % interval, for 16 KiB the middle six of eight pairs. A new client is
+served by an old server as well, but gains nothing there: they agree on P-384, as before.
+
+The server's file is 2 MB larger (3.1 to 5.2), a third of it AES-GCM for AVX-512. A clean build takes 101 s, not 70,
+with two jobs. It needs a C compiler, as with `ring`, and nothing else on Linux.

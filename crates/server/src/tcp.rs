@@ -3765,10 +3765,9 @@ mod tests {
     #[tokio::test]
     async fn a_resumed_session_without_a_key_exchange_is_served() {
         let tls12 = [&rustls::version::TLS12];
-        #[allow(deprecated)] // ring: see `tls::provider`
-        let ring = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let cert = crate::tls::testing::server().cert_resolver.clone();
-        let server = rustls::ServerConfig::builder_with_provider(ring)
+        let server = rustls::ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&tls12)
             .unwrap()
             .with_no_client_auth()
@@ -3928,6 +3927,9 @@ mod tests {
         assert!(s.is_tls());
         let addr = s.local_addr();
         let mut c = connect_tls(&s).await;
+        // Post-quantum, and not P-384, which costs twice as much.
+        let kx = c.get_ref().1.negotiated_key_exchange_group();
+        assert_eq!(kx.unwrap().name(), rustls::NamedGroup::X25519MLKEM768);
         send(&mut c, Op::Auth, b"t").await;
         // A TLS stream may keep the last records of a write until it is
         // flushed (see `FrameWriter::flush`).

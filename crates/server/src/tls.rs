@@ -9,20 +9,13 @@ use std::sync::Arc;
 
 use parking_lot::RwLock;
 use rustls::ServerConfig;
-use rustls::crypto::CryptoProvider;
+use rustls::crypto::aws_lc_rs::default_provider;
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 
 use crate::error::{Error, Result};
-
-// rustls 0.23.48 deprecates ring for lacking post-quantum key exchange;
-// kept until ring is replaced on purpose.
-#[allow(deprecated)]
-fn provider() -> CryptoProvider {
-    rustls::crypto::ring::default_provider()
-}
 
 /// A certificate chain and private key read from a PEM file, which can be
 /// read again while connections are served: a renewed certificate is used by
@@ -49,7 +42,7 @@ impl Certificate {
     /// one file.
     pub fn load(pem: &Path) -> Result<Self> {
         let current = Arc::new(Current(RwLock::new(read(pem)?)));
-        let config = ServerConfig::builder_with_provider(Arc::new(provider()))
+        let config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .with_no_client_auth()
             .with_cert_resolver(current.clone());
@@ -86,7 +79,11 @@ fn read(pem: &Path) -> Result<Arc<CertifiedKey>> {
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(failed)?;
     let key = PrivateKeyDer::from_pem_slice(&bytes).map_err(failed)?;
-    Ok(Arc::new(CertifiedKey::from_der(chain, key, &provider())?))
+    Ok(Arc::new(CertifiedKey::from_der(
+        chain,
+        key,
+        &default_provider(),
+    )?))
 }
 
 /// The configuration of [`Certificate::load`], for a certificate that is not
@@ -120,7 +117,7 @@ pub(crate) mod testing {
         roots
             .add(CertificateDer::from_pem_file(CA_PEM).unwrap())
             .unwrap();
-        let config = ClientConfig::builder_with_provider(Arc::new(super::provider()))
+        let config = ClientConfig::builder_with_provider(Arc::new(super::default_provider()))
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_root_certificates(roots)
