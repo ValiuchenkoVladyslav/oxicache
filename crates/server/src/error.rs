@@ -15,8 +15,8 @@ pub enum Error {
     },
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
-    #[error("the token must not be empty")]
-    EmptyToken,
+    #[error("the token must be 1 to {max} bytes", max = crate::tcp::MAX_AUTH_FRAME)]
+    Token,
     #[error(
         "{0:?} is not a name or zone: 1 to {max} letters, digits, '.', '_', '-', ':' and '/'",
         max = oxicache_wire::MAX_LABEL

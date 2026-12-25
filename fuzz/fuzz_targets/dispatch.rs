@@ -69,6 +69,7 @@ fuzz_target!(|data: &[u8]| {
                     let known = match (status, ttl) {
                         // A TTL may run out while the input is served.
                         (Status::Ok, 0) => Known::Value(v.to_vec()),
+                        (Status::TooLarge, _) => Known::Absent,
                         _ => Known::Unknown,
                     };
                     model.insert(k.to_vec(), known);
@@ -99,6 +100,7 @@ fuzz_target!(|data: &[u8]| {
                         (Status::Ok, 0) => Known::Value(l.value.to_vec()),
                         // Refused for a stale token: unchanged.
                         (Status::NotFound, _) => continue,
+                        (Status::TooLarge, _) => Known::Absent,
                         _ => Known::Unknown,
                     };
                     model.insert(l.key.to_vec(), known);
@@ -114,8 +116,8 @@ fuzz_target!(|data: &[u8]| {
                         (Status::Exists, _, Known::Absent) => {
                             panic!("ADD answered Exists for a key known absent")
                         }
-                        (Status::Exists, _, known) => known,
-                        (Status::Ok | Status::TooLarge, ..) => Known::Unknown,
+                        (Status::Exists | Status::TooLarge, _, known) => known,
+                        (Status::Ok, ..) => Known::Unknown,
                         (s, ..) => panic!("ADD answered {s:?}"),
                     };
                     model.insert(k.to_vec(), known);
@@ -180,7 +182,10 @@ fuzz_target!(|data: &[u8]| {
                         (Status::BadRequest, Known::Absent) if delta != i64::MIN => {
                             panic!("INCR refused a key known absent")
                         }
-                        (Status::BadRequest | Status::TooLarge, _) => {}
+                        (Status::BadRequest, _) => {}
+                        (Status::TooLarge, _) => {
+                            model.insert(k.to_vec(), Known::Absent);
+                        }
                         (s, _) => panic!("INCR answered {s:?}"),
                     }
                 }

@@ -544,6 +544,17 @@ fn token_is_required_and_non_empty() {
     }
 }
 
+/// One that no client could present is refused at the start, and not printed.
+#[test]
+fn a_token_is_as_long_as_auth_takes() {
+    let token = "t".repeat(4096);
+    let r = start(&[("OXICACHE_TOKEN", &token)]);
+    let (_c, status, _) = get_as(r.addr, token.as_bytes(), b"k");
+    assert_eq!(status, Status::NotFound);
+    let err = fails(&[], &[("OXICACHE_TOKEN", &format!("{token}t"))]);
+    assert_eq!(err, "Error: the token must be 1 to 4096 bytes\n");
+}
+
 /// Told to every client that authenticates, and in the log.
 #[test]
 fn a_server_says_who_it_is() {

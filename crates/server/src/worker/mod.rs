@@ -67,7 +67,7 @@ use parking_lot::Mutex;
 use tracing::debug;
 
 use crate::tcp::{Acceptor, Permit};
-use crate::uring::{BufRing, QUIET, Ring, quiet};
+use crate::uring::{BufRing, QUIET, Ring, quiet, whole_pages};
 
 mod accept;
 #[cfg(feature = "bench")]
@@ -410,7 +410,7 @@ impl Workers {
     /// Have the workers' buffers be in proportion to a cache of `capacity`
     /// bytes, which they are about to serve.
     pub fn size_for(&self, capacity: usize) {
-        let each = capacity / RECV_SHARE / self.len().max(1) / RECV_BUF;
+        let each = capacity / RECV_SHARE / self.len().max(1) / whole_pages(RECV_BUF);
         let each = u16::try_from(each).unwrap_or(RECV_BUFS);
         let bufs = &self.0.peers.recv_bufs;
         bufs.store(each.clamp(RECV_QUEUED, RECV_BUFS), Ordering::Relaxed);
@@ -1823,7 +1823,8 @@ mod tests {
             (256, 64),
             (16 << 10, RECV_BUFS),
         ] {
-            w.size_for(mib << 20);
+            // Larger pages than a buffer: as many as take that much memory.
+            w.size_for((mib << 20) / RECV_BUF * whole_pages(RECV_BUF));
             assert_eq!(w.0.peers.recv_bufs.load(Ordering::Relaxed), each, "{mib}");
         }
     }

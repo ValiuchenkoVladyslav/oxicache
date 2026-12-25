@@ -71,8 +71,8 @@ pub const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Clone)]
 pub struct Options {
     /// Shared secret every connection must present in an `Auth` frame before
-    /// its first request. Must not be empty: there is no unauthenticated
-    /// mode.
+    /// its first request. Must not be empty, as there is no unauthenticated
+    /// mode, nor longer than [`MAX_AUTH_FRAME`], where it would not fit.
     pub token: Box<[u8]>,
     /// Who this server says it is, to every client of either front end.
     pub identity: Identity,
@@ -361,8 +361,9 @@ impl Shared {
     }
 
     fn new(cache: Arc<Cache>, opts: Options) -> Result<Arc<Self>> {
-        if opts.token.is_empty() {
-            return Err(Error::EmptyToken);
+        // A longer one would be refused as a frame, before it is looked at.
+        if !(1..=MAX_AUTH_FRAME).contains(&opts.token.len()) {
+            return Err(Error::Token);
         }
         let Identity {
             name,
@@ -2559,6 +2560,7 @@ mod tests {
     fn batch_items_fail_individually() {
         let cache = Cache::for_tests(1 << 20, 1);
         let big = vec![0u8; 1 << 20];
+        cache.set(b"big", b"old").unwrap();
         let mut b = wire::BatchEncoder::new();
         for (op, body) in [
             (Op::Set as u8, wire::encode_set(b"small", b"v")),
@@ -2586,7 +2588,7 @@ mod tests {
                 .contains("not allowed in a batch")
         );
         assert!(cache.get(b"small").is_some());
-        assert!(cache.get(b"big").is_none());
+        assert!(cache.get(b"big").is_none(), "nor what it was to replace");
         assert!(cache.get(b"after").is_some());
     }
 
@@ -2833,10 +2835,13 @@ mod tests {
             .err()
             .expect("port in use");
         assert!(matches!(err, Error::Bind { addr, .. } if addr == first.local_addr()));
-        let err = Server::bind("127.0.0.1:0".parse().unwrap(), cache, Options::new(""))
-            .err()
-            .expect("empty token");
-        assert!(matches!(err, Error::EmptyToken), "{err}");
+        for len in [0, MAX_AUTH_FRAME + 1] {
+            let opts = Options::new(vec![b't'; len]);
+            let err = Server::bind("127.0.0.1:0".parse().unwrap(), cache.clone(), opts)
+                .err()
+                .expect("a token nobody can present");
+            assert!(matches!(err, Error::Token), "{err}");
+        }
     }
 
     /// Where a test may put a socket, with nothing there.
@@ -3291,6 +3296,7 @@ mod tests {
         let setxf = wire::encode_set_xf(b"y", &x, 60_000, 1_000);
         frame(&mut req, Op::SetXf as u8, &setxf);
         frame(&mut want, Status::Ok as u8, b"");
+        set(&mut req, &mut want, b"z", b"old");
         let z = wire::encode_set(b"z", &huge);
         frame(&mut req, Op::Set as u8, &z);
         want.extend_from_slice(&wire::encode_header(Status::TooLarge as u8, refused.len()));

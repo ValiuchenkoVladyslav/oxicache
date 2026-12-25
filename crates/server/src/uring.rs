@@ -396,6 +396,15 @@ struct RingBuf {
 
 const _: () = assert!(size_of::<RingBuf>() == size_of::<types::BufRingEntry>());
 
+/// What a buffer of `size` bytes takes of memory if it is to be given back on
+/// its own: the kernel's pages may be larger than a buffer (64 KiB on some ARM
+/// systems).
+pub(crate) fn whole_pages(size: usize) -> usize {
+    // SAFETY: sysconf only reads a constant.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    size.next_multiple_of(usize::try_from(page).unwrap_or(PAGE))
+}
+
 /// A ring of provided buffers (`IORING_REGISTER_PBUF_RING`): the kernel
 /// picks one when data arrives for a multishot receive, so a connection
 /// waiting for input holds no buffer of its own. A buffer is the worker's
@@ -416,6 +425,8 @@ pub(crate) struct BufRing {
     entries: Mapping,
     bufs: Mapping,
     size: usize,
+    /// How far apart the buffers are: [`whole_pages`] of `size`.
+    stride: usize,
     mask: u16,
     /// Our copy of the tail; the kernel reads the shared one.
     tail: u16,
@@ -453,7 +464,8 @@ impl BufRing {
         assert!(count.is_power_of_two() && initial <= count);
         let entries_len = (usize::from(count) * size_of::<RingBuf>()).next_multiple_of(PAGE);
         let entries = Mapping::new(entries_len)?;
-        let bufs = Mapping::new(usize::from(count) * size)?;
+        let stride = whole_pages(size);
+        let bufs = Mapping::new(usize::from(count) * stride)?;
         // SAFETY: `entries` is page aligned and holds `count` entries, and
         // stays mapped until `drop` has unregistered it.
         unsafe {
@@ -468,6 +480,7 @@ impl BufRing {
             entries,
             bufs,
             size,
+            stride,
             mask: count - 1,
             tail: 0,
             group,
@@ -507,7 +520,7 @@ impl BufRing {
     fn get(&self, bid: u16, len: usize) -> *mut [u8] {
         assert!(bid <= self.mask && len <= self.size);
         // SAFETY: in bounds of the mapping, checked above.
-        let start = unsafe { self.bufs.ptr.as_ptr().add(usize::from(bid) * self.size) };
+        let start = unsafe { self.bufs.ptr.as_ptr().add(usize::from(bid) * self.stride) };
         std::ptr::slice_from_raw_parts_mut(start, len)
     }
 
@@ -541,12 +554,12 @@ impl BufRing {
         cold.sort_unstable();
         for run in cold.chunk_by(|a, b| a + 1 == *b) {
             let start = self.get(run[0], 0).cast::<u8>();
-            // SAFETY: whole buffers inside the mapping, all on the free
-            // stack: not in the ring for the kernel to write, and not lent
-            // out by `take`. Their contents are not needed; the next write
-            // faults in zeroed pages.
-            let r =
-                unsafe { libc::madvise(start.cast(), run.len() * self.size, libc::MADV_DONTNEED) };
+            let len = run.len() * self.stride;
+            // SAFETY: whole buffers inside the mapping, which share no page
+            // with others, all on the free stack: not in the ring for the
+            // kernel to write, and not lent out by `take`. Their contents
+            // are not needed; the next write faults in zeroed pages.
+            let r = unsafe { libc::madvise(start.cast(), len, libc::MADV_DONTNEED) };
             if r == 0 {
                 for &bid in run {
                     self.heat[usize::from(bid)] = Heat::Cold;
@@ -710,15 +723,16 @@ mod tests {
     #[test]
     fn trim_gives_back_buffers_left_unused() {
         let ring = Ring::new().unwrap();
-        let mut bufs = BufRing::new(&ring, 0, 8, 4096, 2).unwrap();
+        let size = whole_pages(1);
+        let mut bufs = BufRing::new(&ring, 0, 8, size, 2).unwrap();
         assert!(!bufs.busy());
         bufs.starved(u16::MAX);
         // As the kernel would: fill the two queued buffers, which are then
         // read and recycled.
         for bid in [0, 1] {
-            let p = bufs.take(bid, 4096).cast::<u8>();
+            let p = bufs.take(bid, size).cast::<u8>();
             // SAFETY: the buffer is ours between `take` and `recycle`.
-            unsafe { p.write_bytes(0xaa, 4096) };
+            unsafe { p.write_bytes(0xaa, size) };
             bufs.recycle(bid);
         }
         assert_eq!(bufs.target(), 4);
@@ -735,9 +749,33 @@ mod tests {
         assert_eq!(bufs.target(), 2);
         for bid in [0, 1] {
             // SAFETY: as above.
-            assert_eq!(unsafe { (*bufs.get(bid, 4096)).iter().max() }, Some(&0));
+            assert_eq!(unsafe { (*bufs.get(bid, size)).iter().max() }, Some(&0));
         }
         assert!(!bufs.busy());
+        bufs.unregister(&ring).unwrap();
+    }
+
+    /// Buffers smaller than a page are given back without what their
+    /// neighbours hold, and all of them in the end.
+    #[test]
+    fn trim_leaves_the_neighbours_of_small_buffers_alone() {
+        let ring = Ring::new().unwrap();
+        let size = whole_pages(1) / 2;
+        let mut bufs = BufRing::new(&ring, 0, 8, size, 2).unwrap();
+        for bid in [0, 1] {
+            let p = bufs.take(bid, size).cast::<u8>();
+            // SAFETY: the buffer is ours between `take` and `recycle`.
+            unsafe { p.write_bytes(0xaa, size) };
+        }
+        for (bid, held) in [(0, 0xaa), (1, 0)] {
+            bufs.recycle(bid);
+            bufs.trim();
+            bufs.trim();
+            // SAFETY: as above; read back, nothing written.
+            let max = |bid| unsafe { (*bufs.get(bid, size)).iter().max().copied() };
+            assert_eq!((max(bid), max(1)), (Some(0), Some(held)));
+            assert!(!bufs.busy());
+        }
         bufs.unregister(&ring).unwrap();
     }
 }

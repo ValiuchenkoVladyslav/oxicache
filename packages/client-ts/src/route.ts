@@ -39,7 +39,10 @@ import {
   ClosedError,
   type Compression,
   IdentityError,
+  isAnswer,
+  isSame,
   MovedError,
+  StatusError,
   UnconfirmedError,
 } from "./transport.js";
 import {
@@ -58,11 +61,13 @@ import {
   HEADER_LEN,
   leasePrefix,
   loadU32,
+  MAX_FRAME,
   MAX_ITEMS,
   Op,
   plainSetFrame,
   Reader,
   type Reply,
+  type ServerId,
   Status,
   setPrefix,
   toBytes,
@@ -86,8 +91,11 @@ const BEHIND_MAX = 64 << 20;
  */
 const COPY_TTL_MS = 60_000;
 
-/** The most bytes of copies that go out with one request. */
+/** How many bytes of copies are enough for one request. */
 const COPIES_SIZE = 1 << 20;
+/** What a LEASESET has beside the key and the value, which no other copy has more
+ * of. */
+const LEASE_SET_SIZE = 2 * U64 + 2 * U32;
 
 /** How long to wait before a server that is up is told again what it missed. */
 const REPLAY_GAP_MS = 1_000;
@@ -176,6 +184,12 @@ function isLost(e: unknown, seat: Seat, wasUp: boolean): boolean {
   );
 }
 
+/** The answer in `e`, if the server that gave it is `now` the one to ask: it has
+ * done the request, and would do it twice. */
+function answerOf(e: MovedError, now: ServerId): Reply | null {
+  return isSame(e.is, now) ? e.answer : null;
+}
+
 /** The `u32` a lease token has for the zone that gave it. */
 function zoneHash(name: string): number {
   return hash(utf8.encode(name));
@@ -188,6 +202,26 @@ function tagIn(zone: string, key: Uint8Array): string {
 
 function isMiss(reply: Reply | undefined): boolean {
   return reply === undefined || reply.status === Status.NotFound;
+}
+
+/** Whether a server did what it was asked, or found nothing to do it to. */
+function isTaken(reply: Reply | undefined): boolean {
+  return reply !== undefined && isAnswer(reply.status);
+}
+
+/** Whether a server had no space for a value. What the key had is gone then. */
+function isUnfit(e: unknown): e is StatusError {
+  return e instanceof StatusError && e.status === Status.TooLarge;
+}
+
+function answered(reply: Reply | StatusError): Reply {
+  if (reply instanceof StatusError) throw reply;
+  return reply;
+}
+
+/** Whether a request can store `value`, which was an answer, with its `key`. */
+function fits(key: Uint8Array, value: Uint8Array): boolean {
+  return LEASE_SET_SIZE + key.length + value.length <= MAX_FRAME;
 }
 
 /** The answer to a request that several zones answered: the first that is not a
@@ -702,6 +736,7 @@ export class ClusterTransport {
     if (first.name === this.servers.home?.name && isInteger(found.value))
       return null;
     const seat = this.servers.owner(first, key);
+    if (seat === null || !fits(key, found.value)) return found.value;
     const token = new DataView(lease.buffer, lease.byteOffset, lease.length);
     // Not in anyone's way: a write or delete since has ended the lease.
     const raw = encodeLeaseSetFrame(
@@ -710,7 +745,7 @@ export class ClusterTransport {
       token.getBigUint64(0, true),
       copyTtl(found.until),
     );
-    if (seat !== null) this.follow(seat, [itemOf(key, raw)], raw, null);
+    this.follow(seat, [itemOf(key, raw)], raw, null);
     return found.value;
   }
 
@@ -721,9 +756,14 @@ export class ClusterTransport {
       const both = encodeBatchOf([encodeTtlFrame(key), encodeGetFrame(key)]);
       const asked = performance.now();
       const { body } = await this.send(zone, key, both);
-      const [ttl, get] = decodeReplies(body);
-      if (ttl === undefined || isMiss(ttl) || get?.status !== Status.Ok)
-        return null;
+      const [ttl, inBatch] = decodeReplies(body);
+      if (ttl === undefined || isMiss(ttl)) return null;
+      // One that is as large as an answer can be has no room beside another.
+      const get =
+        inBatch?.status === Status.TooLarge
+          ? await this.send(zone, key, encodeGetFrame(key))
+          : inBatch;
+      if (get?.status !== Status.Ok) return null;
       return { value: get.body, until: asked + left(ttl) };
     } catch {
       return null;
@@ -746,11 +786,17 @@ export class ClusterTransport {
     for (const { zone, key, value, until } of found) {
       const seat = this.servers.owner(zone, key);
       if (!seat?.member.isUp || isInteger(value)) continue;
-      if (!this.changes.isSame(key, since)) continue;
+      if (!this.changes.isSame(key, since) || !fits(key, value)) continue;
       const raw = encodeAddFrame(key, value, copyTtl(until));
+      const item = itemOf(key, raw);
+      // There may be no room for another beside it.
+      if (raw.length >= COPIES_SIZE) {
+        go(seat, [item]);
+        continue;
+      }
       const copies = by.get(seat) ?? { items: [], size: 0 };
       by.set(seat, copies);
-      copies.items.push(itemOf(key, raw));
+      copies.items.push(item);
       copies.size += raw.length;
       if (copies.size < COPIES_SIZE) continue;
       go(seat, copies.items);
@@ -938,9 +984,9 @@ export class ClusterTransport {
     fills.push(fill);
     let isTaken = false;
     let isLast = false;
-    let reply: Reply;
+    let reply: Reply | StatusError;
     const at = { seat };
-    // It may be refused, and then it replaces nothing.
+    // The lease may be gone, and then it replaces nothing.
     const since = this.changes.changed(key, false);
     try {
       const sent = this.sendTo(at, key, frame);
@@ -950,8 +996,13 @@ export class ClusterTransport {
       const change = { key, raw: frame };
       const missed = { isCopy: false, since };
       this.landed(sent, at, [change], missed);
-      reply = await sent;
-      isTaken = reply.status === Status.Ok;
+      // With the lease, but no space for the value, the server has dropped the old
+      // one, and the other zones are told as by a SET.
+      reply = await sent.catch((e) => {
+        if (isUnfit(e)) return e;
+        throw e;
+      });
+      isTaken = reply instanceof StatusError || reply.status === Status.Ok;
       // Its own server may be back by now.
       if (isTaken && at.seat.name === seat.name)
         this.leaveBehind(Promise.all(this.passedBy(seat, change, missed)));
@@ -967,7 +1018,7 @@ export class ClusterTransport {
         this.filling.delete(name);
     }
     // What came after it has the zones' answers to itself.
-    if (!isTaken || !isLast) return reply;
+    if (!isTaken || !isLast) return answered(reply);
     const plain = plainSetFrame(frame);
     const item = itemOf(key, plain);
     const number = this.changes.changedAt(at.seat.name, key, true);
@@ -991,11 +1042,11 @@ export class ClusterTransport {
         this.follow(to, [itemOf(key, fill.since)], fill.since, miss);
       }
     }
-    if (this.confirm !== null) {
+    if (this.confirm !== null && !(reply instanceof StatusError)) {
       await Promise.all(waits);
       this.confirmed(servers.view.zones, (z) => confirmed.has(z.name));
     }
-    return reply;
+    return answered(reply);
   }
 
   /** The lease sets of `key` under way. */
@@ -1427,7 +1478,7 @@ export class ClusterTransport {
       const done = this.servers.moved(seat, key).then((next) => {
         if (next === null) throw e;
         to.seat = next;
-        return this.call(to, key, frame, moves - 1);
+        return answerOf(e, next) ?? this.call(to, key, frame, moves - 1);
       });
       this.hold(seat, [key], done);
       return done;
@@ -1620,7 +1671,10 @@ export class ClusterTransport {
           const sent = this.servers.moved(seat, EMPTY).then((next) => {
             if (next === null) throw e;
             wasMoved = true;
-            return this.stages(items, MOVES - 1);
+            const { zones } = this.servers.view;
+            const isOnly = zones.length === 1 && zones[0]?.seats.length === 1;
+            const answer = isOnly ? answerOf(e, next) : null;
+            return answer ?? this.stages(items, MOVES - 1);
           });
           this.hold(seat, keysOf(items), sent);
           return sent;
@@ -1769,14 +1823,15 @@ export class ClusterTransport {
         if (isChanged) stale.push({ key, by });
         return reply;
       }
-      const isOwn = (zone: Zone) => zone !== home || !stoodIn.has(at);
-      try {
-        this.confirmed(
-          zones,
-          (zone) => replies.at(zone, at) !== undefined && isOwn(zone),
-        );
-      } catch (e) {
-        unconfirmed ??= { e };
+      // If the first refused it that is what the caller hears.
+      if (confirm !== null && (reply === undefined || isTaken(reply))) {
+        const isOwn = (zone: Zone) => zone !== home || !stoodIn.has(at);
+        const has = (zone: Zone) => isTaken(replies.at(zone, at));
+        try {
+          this.confirmed(zones, (zone) => has(zone) && isOwn(zone));
+        } catch (e) {
+          unconfirmed ??= { e };
+        }
       }
       if (kind === "write")
         // The first zone has to have it, whatever the others say.
@@ -1894,7 +1949,7 @@ export class ClusterTransport {
     // biome-ignore lint/style/noNonNullAssertion: a parcel has an item at least
     const sent = this.servers.moved(seat, keys[0]!).then((next) => {
       if (next === null) throw e;
-      const there = this.split(seat, items, replies, moves, miss);
+      const there = this.split(seat, items, replies, moves, miss, e);
       return there.then((there) => {
         if (!there) throw e;
         return null;
@@ -1905,13 +1960,15 @@ export class ClusterTransport {
   }
 
   /** Send `items`, which were for the server `meant`, to those that its zone has
-   * for them by now, ahead of what waits for them; `false` if it has none. */
+   * for them by now, ahead of what waits for them; `false` if it has none. What
+   * one of those has answered in `e` is not sent. */
   private async split(
     meant: Seat,
     items: readonly Item[],
     replies: Replies,
     moves: number,
     miss: Miss | null,
+    e: MovedError | null = null,
   ): Promise<boolean> {
     const { zone, name } = meant;
     // What is the home zone by now has no copies.
@@ -1919,8 +1976,13 @@ export class ClusterTransport {
     const there = this.servers.zoneNamed(zone);
     if (there === undefined || there.seats.length === 0) return false;
     const parcels = new Parcels(this.servers);
-    for (const item of items) {
-      const seat = parcels.ask(there, item);
+    const got = e?.answer ? decodeReplies(e.answer.body) : [];
+    for (const [i, item] of items.entries()) {
+      const answer = got[i];
+      const now = answer && this.servers.sendsTo(there, item.key);
+      const isDone = now && e && answerOf(e, now) && isAnswer(answer.status);
+      if (isDone) replies.set(there, item.at, answer);
+      const seat = isDone ? now : parcels.ask(there, item);
       if (miss !== null && isToAll(item.op) && seat.name !== name)
         this.passedBy(seat, item, miss);
     }

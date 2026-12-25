@@ -307,7 +307,10 @@ describe("http transport e2e", () => {
       { name: "m", zone: "a" },
     ]) {
       // biome-ignore lint/performance/noAwaitInLoops: one refusal at a time
-      await expect(t.request(frame, to)).rejects.toBeInstanceOf(MovedError);
+      const e = await t.request(frame, to).catch((x: unknown) => x);
+      expect(e).toBeInstanceOf(MovedError);
+      // It has done what it was asked.
+      expect((e as MovedError).answer).toEqual(await t.request(frame));
     }
     for (const bad of [
       undefined,

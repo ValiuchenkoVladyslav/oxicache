@@ -1146,21 +1146,40 @@ impl Pages {
     }
 }
 
-/// Reserve address space for the slab: as much as the system lets us of
-/// 512 GiB, aligned to [`REGION`], as its start and length in bytes. Only
-/// reserved: regions are made usable as they are needed ([`commit`]).
+/// Address space for the slab, and as much again for the large entries: the
+/// start of each and their length in bytes, all multiples of [`REGION`]. It is
+/// 512 GiB, or as much as the system lets us (`ulimit -v`) with some left for
+/// the rest of the program. Reserved for both at once, or the first to ask
+/// would take what the other cannot do without. Only reserved: it is made
+/// usable as it is needed ([`commit`]).
+#[cfg(all(unix, not(miri)))]
+pub(super) fn reserved() -> ([usize; 2], usize) {
+    static AREAS: std::sync::OnceLock<([usize; 2], usize)> = std::sync::OnceLock::new();
+    *AREAS.get_or_init(|| {
+        let mut len: usize = 1 << 39;
+        loop {
+            assert!(len > 0, "cannot reserve address space for entries");
+            let all = 2 * len + len / 2 + REGION;
+            let Some(p) = try_map(all, libc::PROT_NONE, libc::MAP_NORESERVE) else {
+                len = (len - len / 8) & !(REGION - 1);
+                continue;
+            };
+            let base = (p.as_ptr() as usize).next_multiple_of(REGION);
+            let end = base + 2 * len;
+            // SAFETY: what is left over after the two areas, a part of the
+            // mapping just made, which nothing uses.
+            unsafe { libc::munmap(end as *mut libc::c_void, p.as_ptr() as usize + all - end) };
+            return ([base, base + len], len);
+        }
+    })
+}
+
+/// The slab's address space, as its start and length in bytes.
 fn reserve() -> (usize, usize) {
     #[cfg(all(unix, not(miri)))]
     {
-        let mut len: usize = 1 << 39;
-        loop {
-            if let Some(p) = try_map(len + REGION, libc::PROT_NONE, 0) {
-                let base = (p.as_ptr() as usize + REGION - 1) & !(REGION - 1);
-                return (base, len);
-            }
-            assert!(len > REGION, "cannot reserve address space for the slab");
-            len /= 2;
-        }
+        let ([base, _], len) = reserved();
+        (base, len)
     }
     #[cfg(any(not(unix), miri))]
     {
@@ -2238,9 +2257,12 @@ const GIVE_UP_CHUNK: usize = 64;
 /// longer, and go to the pool: back on their lists they would make the span the
 /// first to be evacuated again, all of it but those few chunks parked for good.
 fn give_up(s: usize) {
+    // While nothing is carved in it: the class of a chunk that has just been
+    // may not be there to be read yet.
+    let classes = classes_in([s]);
     span(s).evac.store(false, Relaxed);
     SLAB.evacuating.fetch_sub(1, Relaxed);
-    for class in classes_in([s]) {
+    for class in classes {
         let mut ours = Vec::new();
         unpark(class, |p| {
             let stays = span_of(p) != s;
@@ -2855,6 +2877,52 @@ mod tests {
         assert!(done.is_ok());
     }
 
+    /// Chunks are carved in a span again as soon as it is not evacuating any
+    /// more: whoever gives it up is not to look at the new ones, whose starts
+    /// an ARM CPU may show before their classes. `-Zmiri-many-seeds
+    /// -Zmiri-ignore-leaks` finds it where it does. (Beside other tests, the
+    /// span would have chunks that they wrote over the classes of.)
+    #[test]
+    #[cfg_attr(not(miri), ignore = "only Miri sees what an ARM CPU may")]
+    fn a_span_given_up_can_be_carved_at_once() {
+        let _quiet = EVACUATIONS.lock();
+        for _ in 0..4 {
+            // The last two well into the span: it takes a while to get there.
+            let sizes = [64_000, 64_000, 64_000, 8000, 40_000];
+            let chunks = sizes.map(|size| take(class_of(size).unwrap()));
+            let [kept @ .., goes, went] = chunks;
+            let s = span_of(goes.0);
+            let p = NonNull::new(went.0 as *mut u8).unwrap();
+            // SAFETY: the chunk is ours, and at least that long.
+            unsafe { std::ptr::write_bytes(p.as_ptr(), 0xff, 40_000) };
+            unmark(p, went.1 as u16);
+            put_back(went.0, went.1);
+            PAGES.lock().consolidate();
+            evacuate(&[s]);
+            let carved = std::thread::scope(|sc| {
+                let carved = sc.spawn(|| {
+                    while in_flight(s) {
+                        std::thread::yield_now();
+                    }
+                    put_back(goes.0, goes.1);
+                    let mut pages = PAGES.lock();
+                    pages.consolidate();
+                    let mut carved = Vec::new();
+                    pages.carve(class_of(2000).unwrap(), 20, |p| carved.push(p));
+                    carved
+                });
+                give_up(s);
+                carved.join().unwrap()
+            });
+            for p in carved {
+                put_back(p, class_of(2000).unwrap());
+            }
+            for (p, class) in kept {
+                put_back(p, class);
+            }
+        }
+    }
+
     /// A class whose chunks have all gone back to the pool does not keep
     /// the lists they were on, whether it has a magazine or not, nor does the
     /// next one it is swapped with.
@@ -3065,12 +3133,10 @@ mod tests {
         // A 32 KiB hole between two chunks, and the rest of the unit.
         pages.uncarve(b, 32 << 10);
         let gone = pages.shed(usize::MAX, false);
-        assert!(
-            gone >= (32 << 10) - 2 * super::super::large::page(),
-            "{gone}"
-        );
-        assert_eq!(pages.shed.values().sum::<usize>(), gone);
-        assert_eq!(pages.shed(usize::MAX, true), 0, "not twice");
+        assert!(gone + 2 * super::super::large::page() >= 32 << 10, "{gone}");
+        // Of large pages, there may be some in extents that were too short.
+        let gone = gone + pages.shed(usize::MAX, true);
+        assert_eq!(pages.shed.values().sum::<usize>(), gone, "not twice");
         // Carved again, the hole's pages are the process's again.
         let (d, _) = pages.carve_large(32 << 10);
         assert_eq!(d, b);

@@ -43,7 +43,7 @@ Each setting is a flag or an environment variable; the flag wins.
 
 | flag | variable | default | meaning |
 |---|---|---|---|
-| `--token` | `OXICACHE_TOKEN` | required | the shared secret clients present |
+| `--token` | `OXICACHE_TOKEN` | required | the shared secret clients present, 1 to 4096 bytes |
 | `--zone` | `OXICACHE_ZONE` | required | the zone it is in, any label: [each zone holds a full copy](#clusters-and-zones) |
 | `--name` | `OXICACHE_NAME` | the hostname | what it is called; must be unique in the cluster |
 | `--capacity` | `OXICACHE_CAPACITY` | `1G` | memory budget; `K`/`M`/`G` suffixes |
@@ -330,6 +330,9 @@ same for every client.
 | a batch | each item as it would go alone |
 
 `cache.flush()` waits for what calls did not: the writes to the other zones.
+
+A value that is too large for a server is refused, and what its key had is gone: a reader gets a miss, not
+the old value. If the servers of another zone are larger and took it, it is read from there.
 
 What a read finds in the other zone only, it copies into its own, unless something is there by then. The
 copy lives for a minute at most, and no longer than the original. Integers are left out, as they may be

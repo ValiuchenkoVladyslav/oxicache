@@ -100,7 +100,7 @@ export type ClusterOptions = ClusterServers & {
    * after each request, as in a Lambda, should ask for `"all"`.
    *
    * More zones than there are never confirm it. What only the home zone decides
-   * (`incr`, `getdel`, `ifAbsent`, `take`) is not affected.
+   * (`add`, `getdel`, `incr`, `takeTokens`) is not affected.
    */
   readonly confirm?: number | "all";
   /**

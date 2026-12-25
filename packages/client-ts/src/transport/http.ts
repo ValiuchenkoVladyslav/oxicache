@@ -253,7 +253,12 @@ class HttpTransport implements Transport {
       );
     }
     this.who = who;
-    if (to !== undefined && !isSame(who, to)) throw new MovedError(who, to);
+    if (to !== undefined && !isSame(who, to))
+      throw new MovedError(
+        who,
+        to,
+        reply instanceof StatusError ? null : reply,
+      );
     if (reply instanceof StatusError) throw reply;
     return reply;
   }

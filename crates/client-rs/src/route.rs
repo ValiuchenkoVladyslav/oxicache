@@ -39,7 +39,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::{BufMut, Bytes, BytesMut};
-use oxicache_wire::{self as wire, Op, Status};
+use oxicache_wire::{self as wire, MAX_FRAME, Op, Status};
 use parking_lot::{Mutex, MutexGuard, RwLock, RwLockReadGuard};
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
@@ -1179,6 +1179,10 @@ impl Inner {
     /// that somebody waits for it. To be seen through in any case, so that what a
     /// server misses is remembered.
     async fn change(self: Arc<Self>, op: Op, body: Body, waits: Arc<Waits>) -> Result<Answer> {
+        if body.len() > MAX_FRAME {
+            // It goes to no zone, and none is to be thought to have missed it.
+            return Err(Error::RequestTooLarge(body.len()));
+        }
         let key = Body::copy(wire::key_of(op as u8, &body));
         let is_del = op == Op::Del;
         let ticket = Ticket::new(&self);
@@ -1435,7 +1439,7 @@ impl Inner {
         let (op, plain) = plain_set(l.key, l.value, l.ttl_ms, l.early_ms);
         let ttl = l.ttl_ms;
         let post = || {
-            // It may be refused, and then it replaces nothing.
+            // The lease may be gone, and then it replaces nothing.
             let since = self.changes.changed(&key, false, 0);
             let post = self.post(&view, at, Op::LeaseSet, body.clone(), &via);
             (post, since)
@@ -1449,7 +1453,13 @@ impl Inner {
             let mut by = None;
             let landing = inner.land(&zone.name, post, &via, Some(&waits), Some(&mut by));
             let result = landing.await;
-            let taken = matches!(result, Ok((Status::Ok, _)));
+            // With the lease, but no space for the value, the server has dropped
+            // the old one, and the other zones are told as by a SET.
+            let taken = match &result {
+                Ok((status, _)) => *status == Status::Ok,
+                Err(Error::Status { status, .. }) => *status == Status::TooLarge,
+                Err(_) => false,
+            };
             let miss = Miss::new(false, since);
             match (&result, &by) {
                 // It may have been stored there, and only there.
@@ -1489,7 +1499,7 @@ impl Inner {
             while let Some(mut undecided) = inner.filling.end(&key, fill, taken, &mut write) {
                 let _ = undecided.wait_for(|&n| n == 0).await;
             }
-            if !taken || overtaken || inner.confirm.is_none() {
+            if !taken || overtaken || inner.confirm.is_none() || result.is_err() {
                 // What came after it has the zones' answers to itself.
                 sent.tasks.detach_all();
                 return result;
@@ -2086,6 +2096,10 @@ impl Inner {
         ticket: &Arc<Ticket>,
     ) -> Result<Outcome> {
         let items: Vec<(u8, &[u8])> = wire::frames(body)?.collect();
+        if let Some(size) = items.iter().map(alone).find(|&size| size > MAX_FRAME) {
+            // Before any of the others is sent.
+            return Err(Error::RequestTooLarge(size));
+        }
         let mut answers: Vec<(u8, Bytes)> = Vec::with_capacity(items.len());
         while answers.len() < items.len() {
             let start = answers.len();
@@ -2259,9 +2273,14 @@ impl Inner {
                     at(first).filter(|_| all).map(|none| found.unwrap_or(none))
                 }
             };
-            if is_change(op) {
+            let has = |zone| {
+                let status = at(zone).and_then(|(status, _)| Status::from_u8(*status));
+                status.is_some_and(Status::is_answer)
+            };
+            // If the first refused it that is what the slot says.
+            if self.confirm.is_some() && is_change(op) && (at(first).is_none() || has(first)) {
                 let is_own = |zone| zone != HOME || !stood_in.contains(&i);
-                let result = self.confirmed(view, |zone| at(zone).is_some() && is_own(zone));
+                let result = self.confirmed(view, |zone| has(zone) && is_own(zone));
                 unconfirmed = unconfirmed.or(result.err());
             }
             let changed = match answer {
@@ -2498,7 +2517,15 @@ fn kind(op: u8) -> Kind {
     }
 }
 
+/// The size of a batch's body with this item and no other.
+fn alone((_, item): &(u8, &[u8])) -> usize {
+    size_of::<u32>() + wire::HEADER_LEN + item.len()
+}
+
 /// How many of `items` can go out at once, with several zones or one.
+///
+/// With several, no more than one request can hold: what the servers of one zone
+/// share out may all be for the only one of another.
 ///
 /// The items for one key are applied in order, which takes more than sending
 /// them in order when an item is not done with its first answer: a read that
@@ -2509,7 +2536,12 @@ fn stage(items: &[(u8, &[u8])], zones: bool) -> usize {
         return items.len();
     }
     let (mut read, mut changed) = (HashSet::new(), HashSet::new());
+    let mut size = 0;
     for (i, &(op, item)) in items.iter().enumerate() {
+        size += alone(&(op, item));
+        if i > 0 && size > MAX_FRAME {
+            return i;
+        }
         let key = wire::key_of(op, item);
         let kind = kind(op);
         let at_home = matches!(kind, Kind::Home);

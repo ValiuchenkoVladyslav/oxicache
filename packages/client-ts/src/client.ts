@@ -468,6 +468,9 @@ export class Client {
    * only if that is still the lease out on `key`, and the set answers
    * whether it was. A write or delete of `key` since the lease was granted,
    * or its running out, means it is not, and nothing is stored.
+   *
+   * A value too large for the server rejects with a `StatusError`, and what
+   * `key` held is gone: it was to be replaced.
    */
   set<
     V,

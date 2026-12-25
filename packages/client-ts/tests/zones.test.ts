@@ -28,10 +28,16 @@ import {
   Status,
   type Transport,
 } from "../src/index";
-import { timedOut } from "../src/transport";
+import { isSame, StatusError, timedOut } from "../src/transport";
 import { http } from "../src/transport/http";
 import { tcp } from "../src/transport/tcp";
-import type { Reply } from "../src/wire";
+import {
+  decodeReplies,
+  EMPTY,
+  encodeReplies,
+  MAX_FRAME,
+  type Reply,
+} from "../src/wire";
 import { Fake } from "./fake";
 import { keyOn, must, until } from "./must";
 import { connect, startServer, type TestServer } from "./server";
@@ -119,6 +125,90 @@ class Direct {
     for (const c of this.clients) c.close();
   }
 }
+
+// Zones can differ in size, and one may refuse a value that another takes. It
+// drops the old one itself: the client sends it nothing for that.
+describe.each(["tcp", "http"] as const)("a small zone over %s", (kind) => {
+  const value = "x".repeat(3 << 20);
+  let servers: TestServer[];
+  let clients: Client[];
+  /** In the large zone, in the small one, and one that needs both. */
+  let a: Client;
+  let b: Client;
+  let all: Client;
+  let direct: Client;
+
+  beforeAll(async () => {
+    servers = await Promise.all([
+      startServer({ OXICACHE_ZONE: "a" }),
+      startServer({ OXICACHE_ZONE: "b", OXICACHE_CAPACITY: "4M" }),
+    ]);
+    clients = await Promise.all([
+      client(kind, servers, "a"),
+      client(kind, servers, "b"),
+      client(kind, servers, "a", { confirm: "all" }),
+      connect(must(servers[1])),
+    ]);
+    [a, b, all, direct] = clients as [Client, Client, Client, Client];
+  });
+  afterAll(async () => {
+    for (const c of clients) c.close();
+    await Promise.all(servers.map((s) => s.stop()));
+  });
+
+  const TOO_LARGE = expect.objectContaining({ status: Status.TooLarge });
+  const NOT_BY_B = expect.objectContaining({ zones: ["b"] });
+  test.each([
+    ["a set", () => a.set("k", value), null],
+    ["a batch", () => a.batch([op.set("k", value), op.set("o", 1)]), null],
+    ["a batch of one", () => a.batch([op.set("k", value)]), null],
+    ["its own set", () => b.set("k", value), TOO_LARGE],
+    [
+      "its own batch",
+      () => b.batch([op.set("k", value), op.set("o", 1)]),
+      TOO_LARGE,
+    ],
+    ["a confirmed set", () => all.set("k", value), NOT_BY_B],
+    ["a confirmed batch", () => all.batch([op.set("k", value)]), NOT_BY_B],
+  ])("does not keep what %s replaces", async (_, write, error) => {
+    await direct.del("o");
+    await a.set("k", "old");
+    await a.flush();
+    const failure = await write().then(
+      () => null,
+      (e) => e,
+    );
+    expect(failure).toEqual(error);
+    await Promise.all([a, b, all].map((c) => c.flush()));
+    expect(await direct.get("k")).toBeNull();
+    expect((await b.get<string>("k"))?.length).toBe(value.length);
+  });
+
+  test("does not keep what a refill replaces", async () => {
+    await a.del("k");
+    const lease = await a.get("k", { lease: 60_000 });
+    await direct.set("k", "old");
+    if (lease.kind !== "won") throw new Error(lease.kind);
+    expect(await a.set("k", value, { lease: lease.token })).toBe(true);
+    await a.flush();
+    expect(await direct.get("k")).toBeNull();
+  });
+
+  test("a refill that its own zone refuses reaches the others", async () => {
+    await a.del("k");
+    const lease = await b.get("k", { lease: 60_000 });
+    if (lease.kind !== "won") throw new Error(lease.kind);
+    const large = await connect(must(servers[0]));
+    await large.set("k", "old");
+    await expect(b.set("k", value, { lease: lease.token })).rejects.toEqual(
+      TOO_LARGE,
+    );
+    await b.flush();
+    expect(await direct.get("k")).toBeNull();
+    expect((await large.get<string>("k"))?.length).toBe(value.length);
+    large.close();
+  });
+});
 
 describe.each(["tcp", "http"] as const)("zones over %s", (kind) => {
   let servers: TestServer[];
@@ -845,6 +935,40 @@ describe("what callers do not wait for", () => {
     return { w, h, o, c };
   }
 
+  test("sends nothing of its own after a refusal", async () => {
+    const { h, o, c } = await two();
+    const no = { status: Status.TooLarge, body: EMPTY };
+    for (const at of [h, o]) {
+      const { request } = at;
+      at.request = async (frame, to) => {
+        const reply = await request.call(at, frame, to);
+        if (frame[0] === Op.Set) throw new StatusError(no.status, "");
+        if (frame[0] !== Op.Batch) return reply;
+        return { ...reply, body: encodeReplies([no, no]) };
+      };
+    }
+    await expect(c.set("k", 1)).rejects.toThrow("TooLarge");
+    const both = c.batch([op.set("k", 1), op.set("j", 1)]);
+    await expect(both).rejects.toThrow("TooLarge");
+    await c.flush();
+    for (const { ops } of [h, o])
+      expect(ops.filter((x) => x !== Op.Ping)).toEqual([Op.Set, Op.Batch]);
+    c.close();
+  });
+
+  test.each([
+    [Status.BadRequest, false],
+    [Status.TooLarge, true],
+  ])("a refill refused with %d goes to others: %p", async (status, goes) => {
+    const { h, o, c } = await two();
+    h.fail = new StatusError(status, "");
+    const refill = c.set("k", 1, { lease: 1n });
+    await expect(refill).rejects.toBe(h.fail);
+    await c.flush();
+    expect(o.store.has("k")).toBe(goes);
+    c.close();
+  });
+
   test("is waited for by flush, and by the key's next request", async () => {
     const { o, c } = await two();
     const gate = holding(o, (x) => x === Op.Set);
@@ -952,6 +1076,55 @@ describe("what callers do not wait for", () => {
     expect(await Promise.race([flushed, Bun.sleep(1000)])).toBe(true);
     stop.abort();
     await writer;
+    c.close();
+  });
+
+  test("is a copy only if a request can hold it", async () => {
+    const { h, o, c } = await two();
+    const long = "k".repeat(1000);
+    const small = new Uint8Array(1 << 19);
+    const large = new Uint8Array(MAX_FRAME - 1000);
+    o.store.set("s", encodeValue(small));
+    o.store.set("l", encodeValue(large));
+    o.store.set(long, encodeValue(large));
+    // The large one fits alone, but not under the long key.
+    const got = await c.batch([op.get("s"), op.get("l"), op.get(long)]);
+    expect(got.map((v) => (v as Uint8Array).length)).toEqual([
+      small.length,
+      large.length,
+      large.length,
+    ]);
+    await c.flush();
+    expect(h.store.has("l")).toBe(true);
+    expect(h.store.has(long)).toBe(false);
+    // Nor for a lease.
+    const { request } = h;
+    h.request = (frame, to) =>
+      frame[0] === Op.LeaseGet
+        ? Promise.resolve({ status: Status.Lease, body: new Uint8Array(8) })
+        : request.call(h, frame, to);
+    const hit = await c.get<Uint8Array>(long, { lease: 1000 });
+    expect(hit.kind === "hit" && hit.value.length).toBe(large.length);
+    expect(o.ops).not.toContain(Op.LeaseGet);
+    c.close();
+  });
+
+  test("a value with no room beside its TTL is asked for alone", async () => {
+    const { o, c } = await two();
+    const large = encodeValue(new Uint8Array(MAX_FRAME - 5));
+    o.store.set("k", large);
+    // As the real one does with what its answer has no room for.
+    const { request } = o;
+    o.request = async (frame, to) => {
+      const reply = await request.call(o, frame, to);
+      if (reply.body.length <= MAX_FRAME) return reply;
+      const no = { status: Status.TooLarge, body: EMPTY };
+      const [ttl] = decodeReplies(reply.body);
+      return { ...reply, body: encodeReplies([must(ttl), no]) };
+    };
+    expect((await c.get<Uint8Array>("k"))?.length).toBe(MAX_FRAME - 5);
+    o.store.delete("k");
+    expect(await c.get("k")).toBeNull();
     c.close();
   });
 
@@ -1409,6 +1582,70 @@ describe("batches over servers that move", () => {
     await expect(c.batch([op.get("k")])).rejects.toBeInstanceOf(MovedError);
     expect(await c.batch([op.get("k")])).toEqual([1]);
     c.close();
+  });
+
+  test("wait for the servers together when many find that out at once", async () => {
+    const w = new World();
+    w.add("a:1", "n1");
+    const two = w.add("a:2", "n2");
+    let asked = 0;
+    w.dress = (addr, t) => {
+      const ping = t.ping.bind(t);
+      if (addr === "a:1")
+        t.ping = async () => {
+          if (two.who.name === "n1") asked++;
+          await ping();
+        };
+      return t;
+    };
+    const c = await w.cluster();
+    const all = Array.from({ length: 100 }, (_, i) => `k${i}`);
+    const keys = all.filter((k) => c.nodeFor(k) === "n2");
+    // Until it answers no longer at its old address, that is asked each time.
+    two.who = { name: "n1", zone: "a", instance: "1" };
+    await Promise.allSettled(keys.map((k) => c.get(k)));
+    expect(asked).toBeGreaterThan(0);
+    expect(asked).toBeLessThan(5);
+    c.close();
+  });
+
+  test("have nothing done twice where a server says who it is with its answer", async () => {
+    // As `http` does: by then it has done the request.
+    const w = new World();
+    const [one, two] = [w.add("a:1", "n1"), w.add("a:2", "n2")];
+    const ask = one.request.bind(one);
+    one.request = async (frame, to) => {
+      const answer = await ask(frame);
+      if (to === undefined || isSame(one.who, to)) return answer;
+      throw new MovedError(one.who, to, answer);
+    };
+    const c = await w.cluster();
+    const all = Array.from({ length: 400 }, (_, i) => `k${i}`);
+    const keys = all.filter((k) => c.nodeFor(k) === "n1");
+    const move = async (name: string) => {
+      one.who = { name, zone: "a", instance: name };
+      one.counters.clear();
+      two.counters.clear();
+    };
+    const ones = keys.map(() => 1);
+    await move("n3");
+    expect(await c.batch(keys.map((k) => op.incr(k)))).toEqual(ones);
+    // Some are of the other one by now, and that one has to do them.
+    const at = keys.map((k) => c.nodeFor(k));
+    expect(new Set(at)).toEqual(new Set(["n2", "n3"]));
+    expect(two.counters.size).toBe(at.filter((n) => n === "n2").length);
+    const [key] = keys.filter((k) => c.nodeFor(k) === "n3") as [string];
+    await move("n1");
+    expect(await c.incr(key)).toBe(1);
+    expect(one.counters.get(key)).toBe(1);
+    c.close();
+
+    // The only server there is.
+    const only = await w.cluster({ servers: ["a:1"] });
+    await move("n3");
+    expect(await only.batch([op.incr("k"), op.incr("k")])).toEqual([1, 2]);
+    expect(one.counters.get("k")).toBe(2);
+    only.close();
   });
 
   test.each([

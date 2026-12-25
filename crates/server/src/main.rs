@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use clap::Parser;
 use clap::builder::NonEmptyStringValueParser;
 use oxicache_core::Snapshot;
+use oxicache_server::tcp::MAX_AUTH_FRAME;
 use oxicache_server::tls::Certificate;
 use oxicache_server::{Cache, Error, Options, Running, Server};
 use tracing::{error, info, warn};
@@ -41,7 +42,7 @@ struct Config {
     /// Memory budget for cached entries; K, M and G suffixes.
     #[arg(long, env = "OXICACHE_CAPACITY", default_value = "1G", value_parser = parse_size)]
     capacity: NonZeroUsize,
-    /// Shared secret every client must present; must not be empty.
+    /// Shared secret every client must present, 1 to 4096 bytes.
     #[arg(long, env = "OXICACHE_TOKEN", hide_env_values = true, value_parser = NonEmptyStringValueParser::new())]
     token: String,
     /// Which copy of the keyspace this server holds a part of: servers in one
@@ -140,6 +141,11 @@ fn run() -> Result<()> {
     init_logging();
 
     let args = Config::parse();
+    // Refused here rather than when the listeners are bound: by then the
+    // snapshot is loaded. And not by clap, which would print it.
+    if args.token.len() > MAX_AUTH_FRAME {
+        return Err(Error::Token.into());
+    }
     let name = match &args.name {
         Some(name) => name.clone(),
         None => hostname().map_err(|e| format!("the hostname: {e}; give a --name"))?,

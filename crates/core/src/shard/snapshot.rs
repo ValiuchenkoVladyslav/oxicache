@@ -31,8 +31,10 @@
 //! small values have a lot in common that no client could compress away one
 //! value at a time.
 
+use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{self, ErrorKind};
+use std::ops::Range;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -51,8 +53,8 @@ const MAGIC: u64 = u64::from_le_bytes(*b"oxicach2");
 /// of them in memory besides the cache, so they are small.
 const CHUNK: usize = 256 << 10;
 /// Chunks start on a multiple of this: on tmpfs a page of the file is given
-/// back once all of it is read, and one that two chunks share never would
-/// be.
+/// back once all of it is read, and chunks that share none (but where the
+/// kernel's are larger, see [`Pages`]) need not wait for each other.
 const PAGE: u64 = 4096;
 /// Bytes before a chunk's records: the CRC of all after it, and their
 /// length.
@@ -642,6 +644,54 @@ impl Chunk {
     }
 }
 
+/// What was read of the pages that were not read whole: chunks start on a
+/// [`PAGE`], of which the kernel's pages may have several (they are of 16 or
+/// 64 KiB on some ARM systems), and a long record is read in parts that end
+/// anywhere.
+struct Pages {
+    /// The kernel's page size.
+    size: u64,
+    /// By where the page starts, how much of it was read.
+    partly: Mutex<BTreeMap<u64, u64>>,
+}
+
+impl Pages {
+    fn new(size: usize) -> Self {
+        Self {
+            size: size as u64,
+            partly: Mutex::default(),
+        }
+    }
+
+    /// Now that `from` to `to` was read, once, the whole pages that this was
+    /// the last to be read of.
+    fn read(&self, from: u64, to: u64) -> Range<u64> {
+        if from == to {
+            // Nothing, as after a long record that ends where a chunk may start.
+            return from..from;
+        }
+        let size = self.size;
+        let (start, end) = (from - from % size, to - to % size);
+        // Whether `n` more bytes are all that was left of the page at `at`.
+        let completes = |at, n| {
+            let mut partly = self.partly.lock();
+            let read = partly.entry(at).or_insert(0);
+            *read += n;
+            *read == size && partly.remove(&at).is_some()
+        };
+        if start == end {
+            return start..if completes(start, to - from) {
+                start + size
+            } else {
+                start
+            };
+        }
+        let whole = from == start || completes(start, start + size - from);
+        let more = to > end && completes(end, to - end);
+        (if whole { start } else { start + size })..(if more { end + size } else { end })
+    }
+}
+
 /// The parts of the file still to be read, shared by the threads that do.
 struct Source<'a> {
     file: &'a File,
@@ -649,6 +699,7 @@ struct Source<'a> {
     end: u64,
     /// See [`in_memory`].
     in_memory: bool,
+    pages: Pages,
     /// See [`Record::deadline`].
     shift: i64,
     /// Records ranked below are left out: the cache is smaller than the
@@ -754,32 +805,34 @@ impl Source<'_> {
         to.checked_next_multiple_of(PAGE).unwrap_or(u64::MAX)
     }
 
-    /// Give back the storage of the file's whole pages from `from` to `to`,
-    /// all of which has been read. On tmpfs only, where it is memory that
-    /// nothing else would reclaim.
+    /// The file was read from `from` to `to`: give back the storage of the
+    /// pages of which nothing is left to read. On tmpfs only, where it is
+    /// memory that nothing else would reclaim.
     fn punch(&self, from: u64, to: u64) {
+        if !self.in_memory {
+            return;
+        }
+        let Range { start, end } = self.pages.read(from, to);
         #[cfg(target_os = "linux")]
-        if self.in_memory {
+        if start < end {
             use std::os::fd::AsRawFd;
             // SAFETY: plain syscall on a file we own.
             unsafe {
                 libc::fallocate(
                     self.file.as_raw_fd(),
                     libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
-                    from as libc::off_t,
-                    (to - from) as libc::off_t,
+                    start as libc::off_t,
+                    (end - start) as libc::off_t,
                 );
             }
         }
         #[cfg(not(target_os = "linux"))]
-        let _ = (from, to);
+        let _ = (start, end);
     }
 
     /// Read the one record of a chunk longer than one of several, its value
     /// straight into its entry.
     fn load_long(&self, cache: &Cache, mut chunk: Chunk) -> io::Result<()> {
-        // Of the page this is on, what is before was given back or, in a
-        // chunk's first, is another chunk's.
         let mut start = chunk.from - HEAD as u64;
         let mut head = [0; RECORD];
         chunk.read(self.file, &mut head)?;
@@ -800,7 +853,7 @@ impl Source<'_> {
             let part = &mut part[..CHUNK.min(v.remaining())];
             chunk.read(self.file, part)?;
             self.punch(start, chunk.from);
-            start = start.max(chunk.from - chunk.from % PAGE);
+            start = chunk.from;
             v.extend(part);
         }
         self.punch(start, self.chunk_end(chunk.from));
@@ -966,6 +1019,7 @@ impl Cache {
             at: Mutex::new(PAGE),
             end: header.end,
             in_memory: in_memory(&file),
+            pages: Pages::new(large::page()),
             shift: header.wall.saturating_sub(wall - self.now() as i64),
             from_rank: from_rank as u64,
             entries: AtomicU64::new(0),
