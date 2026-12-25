@@ -1,6 +1,6 @@
 use std::cell::Cell;
 use std::os::unix::fs::PermissionsExt;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::*;
 
@@ -11,6 +11,50 @@ static TESTS: Mutex<()> = Mutex::new(());
 thread_local! {
     /// How much longer than it does a save on this thread is to take.
     pub static SAVE_TAKES: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+}
+
+/// Whatever the size of the kernel's pages, and in whatever order the threads
+/// read, each page of the file is given back once, when all of it was read.
+#[test]
+fn a_page_goes_with_the_last_that_is_read_of_it() {
+    // Chunks as long as most are, short ones, one read in parts that end
+    // anywhere, and a part that is empty.
+    let mut ends = vec![0];
+    for len in [
+        260 << 10,
+        4 << 10,
+        0,
+        8 << 10,
+        100_001,
+        70_000,
+        3,
+        9_188,
+        264 << 10,
+    ] {
+        ends.push(ends.last().unwrap() + len);
+    }
+    let reads: Vec<_> = ends.windows(2).map(|w| w[0]..w[1]).collect();
+    let len = *ends.last().unwrap();
+    for size in [4 << 10, 16 << 10, 64 << 10] {
+        for step in [1, 2, 5, 7] {
+            let pages = Pages::new(size);
+            let (mut read, mut gone) = (Vec::new(), 0);
+            for i in 0..reads.len() {
+                let r = reads[i * step % reads.len()].clone();
+                let out = pages.read(r.start, r.end);
+                read.push(r);
+                if out.is_empty() {
+                    continue;
+                }
+                let of_it =
+                    |r: &Range<u64>| r.end.min(out.end).saturating_sub(r.start.max(out.start));
+                let ready: u64 = read.iter().map(of_it).sum();
+                assert_eq!(ready, out.end - out.start, "{out:?} of {read:?}");
+                gone += ready;
+            }
+            assert_eq!(gone, len - len % size as u64, "pages of {size}");
+        }
+    }
 }
 
 struct Dir(PathBuf);
@@ -57,7 +101,16 @@ fn value(i: usize) -> Vec<u8> {
 }
 
 fn hold(d: &Dir) -> Snapshot {
-    Snapshot::hold(&d.file()).unwrap().expect("free")
+    let start = Instant::now();
+    loop {
+        if let Some(s) = Snapshot::hold(&d.file()).unwrap() {
+            return s;
+        }
+        // A process another test starts has a copy of the lock that was let
+        // go of, until it runs its program.
+        assert!(start.elapsed() < Duration::from_secs(10), "free");
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 fn take(d: &Dir) -> File {
