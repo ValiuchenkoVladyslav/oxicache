@@ -68,13 +68,13 @@ to 25. On `turn` the exact LRU is ahead of it at this size.
 `hitratio check` replays all thirteen workloads against the in-process engine at both sizes of the
 table above (4M requests each, the mean of three hash seeds), and with the server's background
 maintenance at 8 MB and 128 MiB, three of them at 32 MiB too, and fails if a hit ratio is not the one in
-`expected.txt`. Then it builds `oxicache-server` and replays three workloads against it at 32 MiB, two
-minutes at 40,000 requests a second, each of which has to reach a floor. It needs no memcached:
+`expected.txt`. Then it builds `oxicache-server` and replays `shift` against it at 32 MiB, two minutes
+at 40,000 requests a second, which has to reach a floor. It needs no memcached:
 
 ```sh
 cd bench/hitratio
 cargo run --release -- check          # compare
-cargo run --release -- check update   # write what was measured to expected.txt, but for the floors
+cargo run --release -- check update   # write what was measured to expected.txt, but for the floor
 ```
 
 The engine's key hashes are seeded at random in production. Here they follow from `HASH_SEED`
@@ -88,9 +88,10 @@ A change that raises hit ratios should be committed with the updated file, so th
 there. One that lowers a row is not taken, whatever it wins elsewhere. The check
 sees the eviction policy, what an entry is charged, and in the rows with an `@` what the background
 thread takes off the budget for memory that the slab holds idle, but not what it takes off for the
-process's peak, nor what making room under the memory ceiling evicts. The floors are for those two:
-how much memory is resident differs from run to run, so they catch a loss of a point or more, not a
-small one. The other workloads have none, as they came out too close with and without such a loss.
+process's peak, nor what making room under the memory ceiling evicts. The floor is for those two:
+how much memory is resident differs from run to run, so it catches a loss of a point or more, not a
+small one. The other workloads have none: from run to run and machine to machine they differ by about
+as much as such a loss costs them.
 
 ## Production traces (Twitter)
 
