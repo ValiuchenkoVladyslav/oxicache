@@ -644,6 +644,34 @@ describe("who the servers are", () => {
     c.close();
   });
 
+  test("a server back at its other address is told what it missed before it is read", async () => {
+    const w = new World();
+    w.add("a:1", "a1");
+    const first = w.add("b:1", "n", "b");
+    const second = w.add("b:2", "n", "b");
+    // One server: what is in it is there at both addresses.
+    Object.assign(second, { store: first.store });
+    const c = await w.cluster({ zone: "b", failover: quick });
+    await c.set("k", 1);
+    await c.flush();
+    // The second takes over from the first, and then fails too.
+    first.fail = new ClosedError();
+    expect(await c.get("k")).toBe(1);
+    await c.flush();
+    second.fail = new ClosedError();
+    expect(await c.get("k")).toBe(1);
+    await until(() => c.live().length === 1);
+    expect(await c.del("k")).toBe(true);
+    // It answers one ping, and is slow to answer another.
+    let pings = 0;
+    const gate = holding(first, (o) => o === Op.Ping && pings++ > 0);
+    first.fail = null;
+    await until(() => c.live().length === 2);
+    expect(await c.get("k")).toBeNull();
+    gate.letGo();
+    c.close();
+  });
+
   test("an old address yields its name to the new one", async () => {
     const w = new World();
     const old = w.add("a:1", "n", "a", "1");

@@ -778,12 +778,13 @@ export class Servers {
       this.dropped();
   }
 
-  /** The place of `member`, if it is still the server that has it. */
+  /** The place of `member`, if it is still the server that has it; or the one it
+   * is about to take, as that server is down at the address that has it. */
   private seatOf(member: Member): Seat | undefined {
     const { who } = member;
-    return this.view.seats.find(
-      (s) => s.member === member && who !== null && isSame(who, s),
-    );
+    const seat = this.view.seats.find((s) => who !== null && isSame(who, s));
+    if (seat === undefined || seat.member === member) return seat;
+    return seat.member.isUp ? undefined : { ...seat, member };
   }
 
   /**
