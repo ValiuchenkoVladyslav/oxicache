@@ -6021,7 +6021,8 @@ the second table is not four times the first. 64x16 is 64 connections with 16 re
 
 ### What is not covered
 
-- CI does not see what the ceiling costs in hits: the exact check leaves it out, and three attempts at a test could
-  not tell main from this build.
+- CI sees what the ceiling costs in hits on `shift`, `burst` and `burst2` only, and only a point or more: the
+  server has to reach a floor there, which main's build missed in all of three runs. The other workloads came out too
+  close to main's, or too far apart from run to run.
 - `bench/compare/hard.sh` fails on this machine in `stuck` (137 MiB, for 136) and `wear`, before and after: peaks
   are the same or lower now.
