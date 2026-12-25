@@ -14,7 +14,8 @@
 //! written (`MADV_POPULATE_WRITE`), which is cheaper than faulting them one
 //! at a time. Only pages about to be written: an entry whose value arrives
 //! a part at a time is [`reserve`]d and [`commit`]ted as it fills, so that
-//! a value announced and never sent holds addresses and no memory.
+//! a value announced and never sent holds addresses and no memory. Of the
+//! addresses such values get half at most ([`spare`]).
 
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -148,6 +149,8 @@ mod imp {
         len: usize,
         /// Bytes from `base` made usable so far.
         top: usize,
+        /// Bytes handed out and not freed, resident or not.
+        out: usize,
         cold: Ranges,
         warm: Ranges,
     }
@@ -156,6 +159,7 @@ mod imp {
         base: 0,
         len: 0,
         top: 0,
+        out: 0,
         cold: Ranges::new(),
         warm: Ranges::new(),
     });
@@ -163,14 +167,13 @@ mod imp {
     impl Arena {
         /// Make at least `len` more bytes usable, as one free range.
         fn grow(&mut self, len: usize) {
-            if self.len == 0 {
-                self.reserve();
-            }
-            let more = len.next_multiple_of(STEP);
+            self.reserve();
+            let left = self.len - self.top;
             assert!(
-                self.top + more <= self.len,
+                len <= left,
                 "the address space for large entries is used up"
             );
+            let more = len.next_multiple_of(STEP).min(left);
             let at = self.base + self.top;
             slab::make_usable(at, more);
             // Small pages: a huge one under a few entries would be resident
@@ -180,25 +183,29 @@ mod imp {
             self.cold.insert(at, more);
         }
 
-        /// Reserve address space: as much as the system lets us of 512 GiB.
+        /// Have the address space reserved.
         fn reserve(&mut self) {
-            let mut len: usize = 1 << 39;
-            loop {
-                if let Some(p) = slab::try_map(len, libc::PROT_NONE, libc::MAP_NORESERVE) {
-                    self.base = p.as_ptr() as usize;
-                    self.len = len;
-                    return;
-                }
-                assert!(len > STEP, "cannot reserve address space for large entries");
-                len /= 2;
+            if self.len == 0 {
+                let ([_, base], len) = slab::reserved();
+                (self.base, self.len) = (base, len);
             }
         }
+    }
+
+    /// Whether `len` more bytes may be handed out before there is anything to
+    /// put there. Half of the address space at most is, so that what is stored
+    /// always has the other.
+    pub fn spare(len: usize) -> bool {
+        let mut arena = ARENA.lock();
+        arena.reserve();
+        arena.out.saturating_sub(super::in_use()) + len <= arena.len / 2
     }
 
     /// `len` bytes of address space, and whether their pages are resident
     /// already (a warm range) rather than still to be asked for.
     pub fn alloc(len: usize) -> (*mut u8, bool) {
         let mut arena = ARENA.lock();
+        arena.out += len;
         // Pages that are resident already, if a warm range has enough.
         if let Some((at, rest)) = arena.warm.take(len) {
             let mut gone = len;
@@ -243,12 +250,17 @@ mod imp {
     /// `resident` says that all its pages are: only then may they be kept
     /// for the next entry.
     pub unsafe fn free(p: *mut u8, len: usize, resident: bool) {
-        if resident && WARM.load(Relaxed) + len <= WARM_LIMIT.load(Relaxed) {
+        let warm = resident && WARM.load(Relaxed) + len <= WARM_LIMIT.load(Relaxed);
+        if warm {
             WARM.fetch_add(len, Relaxed);
-            ARENA.lock().warm.insert(p as usize, len);
         } else {
             decommit(p as usize, len);
-            ARENA.lock().cold.insert(p as usize, len);
+        }
+        let mut arena = ARENA.lock();
+        arena.out -= len;
+        match warm {
+            true => arena.warm.insert(p as usize, len),
+            false => arena.cold.insert(p as usize, len),
         }
     }
 
@@ -293,6 +305,17 @@ mod imp {
     }
 
     pub fn trim(_limit: usize) {}
+
+    pub fn spare(_len: usize) -> bool {
+        true
+    }
+}
+
+/// Whether there is address space to [`reserve`] `size` bytes that may never
+/// come: a client names a value's length and need not send it, and thousands
+/// that all name the largest would use up what the entries need.
+pub fn spare(size: usize) -> bool {
+    imp::spare(round(size))
 }
 
 /// Address space for an entry of `size` bytes, aligned to 64 at least,

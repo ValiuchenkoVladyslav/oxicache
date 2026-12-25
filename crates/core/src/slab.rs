@@ -1146,21 +1146,40 @@ impl Pages {
     }
 }
 
-/// Reserve address space for the slab: as much as the system lets us of
-/// 512 GiB, aligned to [`REGION`], as its start and length in bytes. Only
-/// reserved: regions are made usable as they are needed ([`commit`]).
+/// Address space for the slab, and as much again for the large entries: the
+/// start of each and their length in bytes, all multiples of [`REGION`]. It is
+/// 512 GiB, or as much as the system lets us (`ulimit -v`) with some left for
+/// the rest of the program. Reserved for both at once, or the first to ask
+/// would take what the other cannot do without. Only reserved: it is made
+/// usable as it is needed ([`commit`]).
+#[cfg(all(unix, not(miri)))]
+pub(super) fn reserved() -> ([usize; 2], usize) {
+    static AREAS: std::sync::OnceLock<([usize; 2], usize)> = std::sync::OnceLock::new();
+    *AREAS.get_or_init(|| {
+        let mut len: usize = 1 << 39;
+        loop {
+            assert!(len > 0, "cannot reserve address space for entries");
+            let all = 2 * len + len / 2 + REGION;
+            let Some(p) = try_map(all, libc::PROT_NONE, libc::MAP_NORESERVE) else {
+                len = (len - len / 8) & !(REGION - 1);
+                continue;
+            };
+            let base = (p.as_ptr() as usize).next_multiple_of(REGION);
+            let end = base + 2 * len;
+            // SAFETY: what is left over after the two areas, a part of the
+            // mapping just made, which nothing uses.
+            unsafe { libc::munmap(end as *mut libc::c_void, p.as_ptr() as usize + all - end) };
+            return ([base, base + len], len);
+        }
+    })
+}
+
+/// The slab's address space, as its start and length in bytes.
 fn reserve() -> (usize, usize) {
     #[cfg(all(unix, not(miri)))]
     {
-        let mut len: usize = 1 << 39;
-        loop {
-            if let Some(p) = try_map(len + REGION, libc::PROT_NONE, 0) {
-                let base = (p.as_ptr() as usize + REGION - 1) & !(REGION - 1);
-                return (base, len);
-            }
-            assert!(len > REGION, "cannot reserve address space for the slab");
-            len /= 2;
-        }
+        let ([base, _], len) = reserved();
+        (base, len)
     }
     #[cfg(any(not(unix), miri))]
     {

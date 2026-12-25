@@ -1118,9 +1118,19 @@ impl Cache {
     /// a time, then stored with [`insert`](Self::insert) like
     /// [`set_ex`](Self::set_ex) would store it, the TTL counting from then.
     /// It counts towards no budget until it is stored.
+    ///
+    /// Refused too, though it can still be stored whole, while such entries
+    /// have half of the address space there is for large ones: a value that is
+    /// announced and never written takes no memory, but as much of that as its
+    /// length.
     pub fn vacant(&self, key: &[u8], len: usize, ttl: impl Into<Ttl>) -> Result<Vacant, TooLarge> {
         self.ease();
-        shard::check_fits(key, len, self.per_shard.load(Relaxed))?;
+        let capacity = self.per_shard.load(Relaxed);
+        shard::check_fits(key, len, capacity)?;
+        if len > slab::MAX_SLAB && !large::spare(len) {
+            let cost = shard::cost_of(key.len(), len);
+            return Err(TooLarge { cost, capacity });
+        }
         Ok(Vacant::new(key, len, ttl.into()))
     }
 

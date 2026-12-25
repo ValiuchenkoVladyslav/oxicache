@@ -301,7 +301,7 @@ fn charge(size: usize, class: u16) -> usize {
 /// [`charge`] for an entry not built yet. Saturating: a length from a
 /// caller of [`Cache::vacant`](crate::Cache::vacant) can be anything.
 #[inline]
-fn cost_of(klen: usize, vlen: usize) -> usize {
+pub(super) fn cost_of(klen: usize, vlen: usize) -> usize {
     let size = HEADER.saturating_add(klen).saturating_add(vlen);
     charge(size, slab::class_of(size).map_or(LARGE_CLASS, |c| c as u16))
 }
