@@ -83,12 +83,13 @@ mod imp {
 
     use parking_lot::Mutex;
 
+    use super::super::slab::{self, decommit};
     use super::{WARM, WARM_LIMIT};
 
     /// The arena is made usable this much at a time.
     const STEP: usize = 64 << 20;
     /// A warm range shorter than this serves no entry; it is given back.
-    const MIN_WARM: usize = super::super::slab::MAX_SLAB;
+    const MIN_WARM: usize = slab::MAX_SLAB;
 
     /// Free address ranges, by start and by length then start.
     pub(super) struct Ranges {
@@ -171,22 +172,10 @@ mod imp {
                 "the address space for large entries is used up"
             );
             let at = self.base + self.top;
-            // SAFETY: the range lies in the reservation and is not in use.
+            slab::make_usable(at, more);
             // Small pages: a huge one under a few entries would be resident
             // whole.
-            unsafe {
-                if libc::mprotect(
-                    at as *mut libc::c_void,
-                    more,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                ) != 0
-                {
-                    std::alloc::handle_alloc_error(
-                        std::alloc::Layout::from_size_align(more, 4096).expect("layout"),
-                    );
-                }
-                libc::madvise(at as *mut libc::c_void, more, libc::MADV_NOHUGEPAGE);
-            }
+            slab::advise_huge(at, more, false);
             self.top += more;
             self.cold.insert(at, more);
         }
@@ -195,33 +184,14 @@ mod imp {
         fn reserve(&mut self) {
             let mut len: usize = 1 << 39;
             loop {
-                // SAFETY: a fresh inaccessible mapping; nothing refers to it.
-                let p = unsafe {
-                    libc::mmap(
-                        std::ptr::null_mut(),
-                        len,
-                        libc::PROT_NONE,
-                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
-                        -1,
-                        0,
-                    )
-                };
-                if p != libc::MAP_FAILED {
-                    self.base = p as usize;
+                if let Some(p) = slab::try_map(len, libc::PROT_NONE, libc::MAP_NORESERVE) {
+                    self.base = p.as_ptr() as usize;
                     self.len = len;
                     return;
                 }
                 assert!(len > STEP, "cannot reserve address space for large entries");
                 len /= 2;
             }
-        }
-    }
-
-    /// Hand the pages of `len` bytes at `at` back to the kernel.
-    pub(super) fn discard(at: usize, len: usize) {
-        // SAFETY: the range is in the arena and holds nothing in use.
-        unsafe {
-            libc::madvise(at as *mut libc::c_void, len, libc::MADV_DONTNEED);
         }
     }
 
@@ -236,7 +206,7 @@ mod imp {
                 Some((a, l)) if l >= MIN_WARM => arena.warm.insert(a, l),
                 Some((a, l)) => {
                     gone += l;
-                    discard(a, l);
+                    decommit(a, l);
                     arena.cold.insert(a, l);
                 }
                 None => {}
@@ -277,7 +247,7 @@ mod imp {
             WARM.fetch_add(len, Relaxed);
             ARENA.lock().warm.insert(p as usize, len);
         } else {
-            discard(p as usize, len);
+            decommit(p as usize, len);
             ARENA.lock().cold.insert(p as usize, len);
         }
     }
@@ -291,7 +261,7 @@ mod imp {
                 break;
             };
             arena.warm.remove(at, len);
-            discard(at, len);
+            decommit(at, len);
             WARM.fetch_sub(len, Relaxed);
             arena.cold.insert(at, len);
         }
@@ -374,7 +344,7 @@ pub unsafe fn discard_within(p: *const u8, len: usize) {
         let from = round(p as usize);
         let to = (p as usize + len) & !(page() - 1);
         if to > from {
-            imp::discard(from, to - from);
+            super::slab::decommit(from, to - from);
         }
     }
     #[cfg(not(all(target_os = "linux", not(miri))))]
@@ -397,10 +367,8 @@ pub fn alloc(size: usize) -> NonNull<u8> {
 /// `p` must come from [`alloc`] or [`reserve`] with this `size`, and nothing
 /// may use the memory afterwards.
 pub unsafe fn free(p: NonNull<u8>, size: usize) {
-    let len = round(size);
-    // SAFETY: the caller's contract.
-    unsafe { imp::free(p.as_ptr(), len, true) }
-    IN_USE.fetch_sub(len, Relaxed);
+    // SAFETY: the caller's contract: all of the entry's pages are committed.
+    unsafe { free_reserved(p, size, round(size)) }
 }
 
 /// Return memory from [`reserve`] of which only `done` bytes were
@@ -409,8 +377,9 @@ pub unsafe fn free(p: NonNull<u8>, size: usize) {
 /// # Safety
 /// As for [`free`].
 pub unsafe fn free_reserved(p: NonNull<u8>, size: usize, done: usize) {
+    let len = round(size);
     // SAFETY: the caller's contract.
-    unsafe { imp::free(p.as_ptr(), round(size), done == round(size)) }
+    unsafe { imp::free(p.as_ptr(), len, done == len) }
     IN_USE.fetch_sub(done, Relaxed);
 }
 

@@ -287,11 +287,14 @@ function newFrame(op: Op, len: number): Uint8Array {
   return f;
 }
 
-/** A GET, DEL or GETDEL frame: the body is the key. */
-function keyFrame(op: Op, key: Bin): Uint8Array {
+/**
+ * A frame of `op` whose body is the key, after `prefix` bytes that the caller
+ * writes at `HEADER_LEN`.
+ */
+function keyFrame(op: Op, key: Bin, prefix = 0): Uint8Array {
   const k = scratchKey(key);
-  const f = newFrame(op, k.length);
-  f.set(k, HEADER_LEN);
+  const f = newFrame(op, prefix + k.length);
+  f.set(k, HEADER_LEN + prefix);
   return f;
 }
 
@@ -333,27 +336,12 @@ function expireU64(ttl: number): number {
   return Math.ceil(ttl);
 }
 
-/**
- * A frame of `op` whose body is a `prefix`-byte number, written into the
- * frame at its offset by `put`, and then the key.
- */
-function prefixedKeyFrame(
-  op: Op,
-  key: Bin,
-  prefix: number,
-  put: (f: Uint8Array, at: number) => void,
-): Uint8Array {
-  const k = scratchKey(key);
-  const f = newFrame(op, prefix + k.length);
-  put(f, HEADER_LEN);
-  f.set(k, HEADER_LEN + prefix);
-  return f;
-}
-
 /** `EXPIRE u64 ttl_ms, key`, `ttl_ms` as {@link ttlMs} gives it (above 0). */
 export function encodeExpireFrame(key: Bin, ttl: number): Uint8Array {
   const ms = expireU64(ttl);
-  return prefixedKeyFrame(Op.Expire, key, U64, (f, at) => storeU64(f, at, ms));
+  const f = keyFrame(Op.Expire, key, U64);
+  storeU64(f, HEADER_LEN, ms);
+  return f;
 }
 
 /** An INCR's or DECR's `delta` checked: a safe integer, so sent exactly. */
@@ -386,9 +374,9 @@ export function encodeIncrFrame(
   delta: number,
   ttl = 0,
 ): Uint8Array {
-  return prefixedKeyFrame(op, key, U64 + U64, (f, at) =>
-    storeIncr(f, at, delta, ttl),
-  );
+  const f = keyFrame(op, key, U64 + U64);
+  storeIncr(f, HEADER_LEN, delta, ttl);
+  return f;
 }
 
 /** What an INCR or DECR answers: an `i64`, to the nearest number. */
@@ -505,9 +493,9 @@ export function leaseMs(lease: number): number {
 
 /** `LEASEGET u32 lease_ms, key`, `lease_ms` as {@link leaseMs} gives it. */
 export function encodeLeaseGetFrame(key: Bin, lease: number): Uint8Array {
-  return prefixedKeyFrame(Op.LeaseGet, key, U32, (f, at) =>
-    storeU32(f, at, lease),
-  );
+  const f = keyFrame(Op.LeaseGet, key, U32);
+  storeU32(f, HEADER_LEN, lease);
+  return f;
 }
 
 /**
@@ -784,12 +772,9 @@ export function encodeBatchFrame(items: readonly BatchItem[]): Uint8Array {
  */
 export function encodeBatchOf(items: readonly Uint8Array[]): Uint8Array {
   checkCount(items.length);
-  let size = HEADER_LEN + U32;
+  let size = U32;
   for (const item of items) size += item.length;
-  checkBody(size - HEADER_LEN);
-  const f = new Uint8Array(size);
-  f[0] = Op.Batch;
-  storeU32(f, 1, size - HEADER_LEN);
+  const f = newFrame(Op.Batch, size);
   storeU32(f, HEADER_LEN, items.length);
   let pos = HEADER_LEN + U32;
   for (const item of items) {

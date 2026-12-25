@@ -4,6 +4,7 @@
 //! A missing token or an unparsable value fails startup like a bind error
 //! does: the message on stderr and a non-zero exit.
 
+use std::ffi::CStr;
 use std::io::{IsTerminal, Write};
 use std::net::SocketAddr;
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -106,8 +107,8 @@ fn hostname() -> Result<String> {
     if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len() - 1) } != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
-    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    Ok(label(&String::from_utf8_lossy(&buf[..len]))?)
+    let name = CStr::from_bytes_until_nul(&buf)?;
+    Ok(label(&name.to_string_lossy())?)
 }
 
 fn main() -> ExitCode {

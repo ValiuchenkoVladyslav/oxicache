@@ -11,9 +11,9 @@ COPY crates ./crates
 RUN cargo build --release --locked -p oxicache-server
 
 # Distroless: glibc and libgcc_s, all the binary links (the server tunes
-# glibc's allocator, and TLS is pure Rust). No shell or package manager;
-# `nonroot` runs as uid 65532. Same Debian release as the build stage, so
-# the glibc matches.
+# glibc's allocator; AWS-LC, for TLS, is linked in). No shell or package
+# manager; `nonroot` runs as uid 65532. Same Debian release as the build
+# stage, so the glibc matches.
 FROM gcr.io/distroless/cc-debian13:nonroot
 COPY --from=build /src/target/release/oxicache-server /usr/local/bin/oxicache-server
 # The per-thread tcache holds 7 chunks per size class by default; a 16-item

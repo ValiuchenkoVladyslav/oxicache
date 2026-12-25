@@ -20,8 +20,9 @@ rustls.workspace = true
 rustls-pki-types.workspace = true
 io-uring = "0.7"
 libc = "0.2"
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+# No `tracing-log`: nothing in the server logs through `log`.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "ansi"] }
 subtle = "2.6"
 socket2 = "0.6"
 httparse = "1"

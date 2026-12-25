@@ -39,7 +39,7 @@ impl Sweep {
     pub fn new() -> Self {
         flush_thread_cache();
         let ev = EVACUATIONS.lock();
-        let all = 0..PAGES.lock().next >> SPAN_SHIFT;
+        let all = all_spans();
         let evacuating = |s: &usize| span(*s).evac.load(Relaxed);
         let fresh: Vec<usize> = all
             .clone()
@@ -103,20 +103,9 @@ impl Sweep {
             return;
         }
         // Chunks others freed since the start are on their classes' lists.
-        let mut classes = [0u64; CLASSES / 64];
-        for s in spans_of(at) {
-            each_chunk_in(s, |p| {
-                let c = class_at(p);
-                classes[c / 64] |= 1 << (c % 64);
-            });
-        }
-        for (w, mut x) in classes.into_iter().enumerate() {
-            while x != 0 {
-                let class = w * 64 + x.trailing_zeros() as usize;
-                x &= x - 1;
-                let parked = &mut CENTRAL[class].lock().parked;
-                parked.retain(|&p| unit_start(p) != at);
-            }
+        for class in classes_in(spans_of(at)) {
+            let parked = &mut CENTRAL[class].lock().parked;
+            parked.retain(|&p| unit_start(p) != at);
         }
         for s in spans_of(at) {
             let m = span(s);
@@ -155,8 +144,7 @@ impl Drop for Sweep {
     /// The spans that could not be emptied are ordinary evacuations now.
     fn drop(&mut self) {
         let tick = self.ev.tick;
-        let all = 0..PAGES.lock().next >> SPAN_SHIFT;
-        self.ev.spans = all
+        self.ev.spans = all_spans()
             .filter(|&s| span(s).evac.load(Relaxed))
             .map(|s| Evacuation {
                 span: s,

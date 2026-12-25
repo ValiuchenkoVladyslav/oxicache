@@ -40,6 +40,23 @@ fn cmd(args: &[&str], env: &[(&str, &str)]) -> Command {
     c
 }
 
+/// Have `c` run with these limits on `resource`.
+fn limit(c: &mut Command, resource: impl Into<i64>, soft: u64, hard: u64) {
+    // Its type depends on the C library.
+    let resource = resource.into() as _;
+    let l = libc::rlimit {
+        rlim_cur: soft,
+        rlim_max: hard,
+    };
+    // SAFETY: setrlimit is async-signal-safe; `l` is the closure's own.
+    unsafe {
+        c.pre_exec(move || match libc::setrlimit(resource, &l) {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        });
+    }
+}
+
 /// Start the server on a random port with `env` and wait until it logs the
 /// address; the token is `t` unless `env` sets one.
 fn start(env: &[(&str, &str)]) -> Running {
@@ -56,28 +73,24 @@ fn start_with(args: &[&str], env: &[(&str, &str)]) -> Running {
     start_cmd(cmd(args, &full))
 }
 
-/// [`start`] of a command made with [`cmd`]. (`Running` kills and waits
-/// for the child when dropped, so a failure here leaves no zombie.)
-#[allow(clippy::zombie_processes)]
-fn start_cmd(mut cmd: Command) -> Running {
+/// [`start`] of a command made with [`cmd`].
+fn start_cmd(cmd: Command) -> Running {
+    let mut r = spawn(cmd);
+    r.addr = r.listening("tcp");
+    r
+}
+
+/// Run a command made with [`cmd`], without waiting for it to listen: its
+/// `addr` is not known yet. (`Running` kills and waits for the child when
+/// dropped, so a failure later on leaves no zombie.)
+fn spawn(mut cmd: Command) -> Running {
     let mut child = cmd.spawn().unwrap();
-    let mut stdout = BufReader::new(child.stdout.take().unwrap());
-    let stderr = child.stderr.take().unwrap();
-    let mut log = String::new();
-    loop {
-        let mut raw = String::new();
-        assert!(stdout.read_line(&mut raw).unwrap() > 0, "exited: {log}");
-        log.push_str(&raw);
-        if let Some(rest) = raw.split("listening (tcp) addr=").nth(1) {
-            let addr = rest.split_whitespace().next().unwrap().parse().unwrap();
-            return Running {
-                child,
-                stdout,
-                stderr,
-                addr,
-                log,
-            };
-        }
+    Running {
+        stdout: BufReader::new(child.stdout.take().unwrap()),
+        stderr: child.stderr.take().unwrap(),
+        child,
+        addr: SocketAddr::from(([0; 4], 0)),
+        log: String::new(),
     }
 }
 
@@ -90,10 +103,12 @@ impl Drop for Running {
 }
 
 impl Running {
-    /// The HTTP listener's address, read from the log once it appears.
-    fn http_addr(&mut self) -> SocketAddr {
-        self.log_until("listening (http) addr=");
-        let rest = self.log.split("listening (http) addr=").nth(1).unwrap();
+    /// The address of the `tcp` or `http` listener, read from the log once
+    /// it appears.
+    fn listening(&mut self, front: &str) -> SocketAddr {
+        let what = format!("listening ({front}) addr=");
+        self.log_until(&what);
+        let rest = self.log.split(&what).nth(1).unwrap();
         rest.split_whitespace().next().unwrap().parse().unwrap()
     }
 
@@ -137,9 +152,14 @@ impl Running {
 /// AUTH with `token` on `s`: the status, and who the server says it is or why
 /// it refused.
 fn auth(s: &mut (impl Read + Write), token: &[u8]) -> (Status, Vec<u8>) {
-    s.write_all(&wire::encode_header(Op::Auth as u8, token.len()))
+    ask(s, Op::Auth, token)
+}
+
+/// Send `op` with `body` on `s`, and read the answer.
+fn ask(s: &mut (impl Read + Write), op: Op, body: &[u8]) -> (Status, Vec<u8>) {
+    s.write_all(&wire::encode_header(op as u8, body.len()))
         .unwrap();
-    s.write_all(token).unwrap();
+    s.write_all(body).unwrap();
     let mut hdr = [0u8; wire::HEADER_LEN];
     s.read_exact(&mut hdr).unwrap();
     let (status, len) = wire::decode_header(&hdr);
@@ -164,15 +184,8 @@ fn get_as(addr: SocketAddr, token: &[u8], key: &[u8]) -> (TcpStream, Status, Vec
     if status != Status::Ok {
         return (s, status, body);
     }
-    s.write_all(&wire::encode_header(Op::Get as u8, key.len()))
-        .unwrap();
-    s.write_all(key).unwrap();
-    let mut hdr = [0u8; wire::HEADER_LEN];
-    s.read_exact(&mut hdr).unwrap();
-    let (status, len) = wire::decode_header(&hdr);
-    let mut out = vec![0u8; len];
-    s.read_exact(&mut out).unwrap();
-    (s, Status::from_u8(status).unwrap(), out)
+    let (status, value) = ask(&mut s, Op::Get, key);
+    (s, status, value)
 }
 
 fn get(addr: SocketAddr, key: &[u8]) -> (TcpStream, Status, Vec<u8>) {
@@ -227,12 +240,7 @@ fn a_snapshot_keeps_the_cache_across_a_restart() {
         let (mut conn, status, _) = get(r.addr, b"k");
         assert_eq!(status, Status::NotFound);
         let set = wire::encode_set(b"k", b"kept");
-        conn.write_all(&wire::encode_header(Op::Set as u8, set.len()))
-            .unwrap();
-        conn.write_all(&set).unwrap();
-        let mut hdr = [0u8; wire::HEADER_LEN];
-        conn.read_exact(&mut hdr).unwrap();
-        assert_eq!(wire::decode_header(&hdr), (Status::Ok as u8, 0));
+        assert_eq!(ask(&mut conn, Op::Set, &set), (Status::Ok, vec![]));
         // Saved with a connection still open, which is cut off first.
         let (ok, log) = r.signal("TERM");
         assert!(ok && log.contains("snapshot saved entries=1"), "{log}");
@@ -308,17 +316,7 @@ fn a_snapshot_over_the_file_size_limit_is_an_error() {
         &["--token", "t", "--tcp-addr", "127.0.0.1:0"],
         &[("OXICACHE_SNAPSHOT", file.to_str().unwrap())],
     );
-    let none = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: setrlimit is async-signal-safe, and `none` a live rlimit.
-    unsafe {
-        c.pre_exec(move || match libc::setrlimit(libc::RLIMIT_FSIZE, &none) {
-            0 => Ok(()),
-            _ => Err(std::io::Error::last_os_error()),
-        })
-    };
+    limit(&mut c, libc::RLIMIT_FSIZE, 0, 0);
     let mut child = c.spawn().unwrap();
     let mut log = BufReader::new(child.stdout.take().unwrap()).lines();
     assert!(log.any(|l| l.unwrap().contains("listening (tcp)")));
@@ -348,7 +346,7 @@ fn a_limit_on_threads_costs_no_snapshot() {
         ("OXICACHE_SNAPSHOT", file.to_str().unwrap()),
     ];
     let mut r = start_cmd(cmd(&[], &env));
-    r.http_addr();
+    r.listening("http");
     let none = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
@@ -386,12 +384,7 @@ fn a_unix_socket_reaches_the_cache() {
     s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let set = wire::encode_set(b"k", b"v");
     assert_eq!(auth(&mut s, b"t").0, Status::Ok);
-    s.write_all(&wire::encode_header(Op::Set as u8, set.len()))
-        .unwrap();
-    s.write_all(&set).unwrap();
-    let mut hdr = [0u8; wire::HEADER_LEN];
-    s.read_exact(&mut hdr).unwrap();
-    assert_eq!(wire::decode_header(&hdr), (Status::Ok as u8, 0));
+    assert_eq!(ask(&mut s, Op::Set, &set), (Status::Ok, vec![]));
     let (_conn, status, value) = get(r.addr, b"k");
     assert_eq!((status, &value[..]), (Status::Ok, &b"v"[..]));
     let (ok, log) = r.signal("TERM");
@@ -415,23 +408,10 @@ fn a_replacement_waits_for_the_snapshot() {
     let old = start(&env);
     let (mut conn, ..) = get(old.addr, b"k");
     let set = wire::encode_set(b"k", b"kept");
-    conn.write_all(&wire::encode_header(Op::Set as u8, set.len()))
-        .unwrap();
-    conn.write_all(&set).unwrap();
-    conn.read_exact(&mut [0u8; wire::HEADER_LEN]).unwrap();
+    ask(&mut conn, Op::Set, &set);
 
-    let addr = old.addr;
     let waiting = || {
-        let mut child = cmd(&[], &env).spawn().unwrap();
-        let stdout = BufReader::new(child.stdout.take().unwrap());
-        let stderr = child.stderr.take().unwrap();
-        let mut r = Running {
-            child,
-            stdout,
-            stderr,
-            addr,
-            log: String::new(),
-        };
+        let mut r = spawn(cmd(&[], &env));
         r.log_until("waiting for the server");
         r
     };
@@ -676,23 +656,15 @@ fn http_front_end_serves_alongside_tcp() {
         ("OXICACHE_HTTP_ADDR", "127.0.0.1:0"),
         ("OXICACHE_TOKEN", "t0k"),
     ]);
-    let h = r.http_addr();
+    let h = r.listening("http");
     assert_ne!(h, r.addr);
     assert_eq!(http(h, "GET", "/health", None, b""), (200, vec![]));
     let set = wire::encode_set(b"k", b"v");
     assert_eq!(http(h, "POST", "/set", None, &set).0, 401);
     assert_eq!(http(h, "POST", "/set", Some("t0k"), &set), (200, vec![]));
     // The same cache is behind both front ends.
-    let mut s = TcpStream::connect(r.addr).unwrap();
-    assert_eq!(auth(&mut s, b"t0k").0, Status::Ok);
-    let mut hdr = [0u8; wire::HEADER_LEN];
-    s.write_all(&wire::encode_header(Op::Get as u8, 1)).unwrap();
-    s.write_all(b"k").unwrap();
-    s.read_exact(&mut hdr).unwrap();
-    let (st, len) = wire::decode_header(&hdr);
-    let mut body = vec![0u8; len];
-    s.read_exact(&mut body).unwrap();
-    assert_eq!((st, &body[..]), (Status::Ok as u8, &b"v"[..]));
+    let (_conn, status, value) = get_as(r.addr, b"t0k", b"k");
+    assert_eq!((status, &value[..]), (Status::Ok, &b"v"[..]));
     let (ok, log) = r.interrupt();
     assert!(ok, "{log}");
     assert!(log.contains("http="), "{log}");
@@ -736,28 +708,24 @@ fn rust_log_sets_the_level_and_a_pipe_gets_no_colour() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// The soft limit on open files that the server started by `c` runs with, and
+/// its log.
+fn open_files(c: Command) -> (u64, String) {
+    let r = start_cmd(c);
+    let limits = std::fs::read_to_string(format!("/proc/{}/limits", r.child.id())).unwrap();
+    let line = limits.lines().find(|l| l.starts_with("Max open files"));
+    let soft = line.unwrap().split_whitespace().nth(3).unwrap();
+    (soft.parse().unwrap(), r.interrupt().1)
+}
+
 #[test]
 fn the_open_file_limit_is_raised_to_what_max_conns_takes() {
     // The server with `soft` and `hard` limits on its open files.
     let limited = |soft: u64, hard: u64| {
         let args = ["--token", "t", "--capacity", "1M", "--max-conns", "300"];
         let mut c = cmd(&args, &[("OXICACHE_TCP_ADDR", "127.0.0.1:0")]);
-        let l = libc::rlimit {
-            rlim_cur: soft,
-            rlim_max: hard,
-        };
-        // SAFETY: setrlimit is async-signal-safe; `l` is the closure's own.
-        unsafe {
-            c.pre_exec(move || match libc::setrlimit(libc::RLIMIT_NOFILE, &l) {
-                0 => Ok(()),
-                _ => Err(std::io::Error::last_os_error()),
-            });
-        }
-        let r = start_cmd(c);
-        let limits = std::fs::read_to_string(format!("/proc/{}/limits", r.child.id())).unwrap();
-        let line = limits.lines().find(|l| l.starts_with("Max open files"));
-        let soft = line.unwrap().split_whitespace().nth(3).unwrap();
-        (soft.parse::<u64>().unwrap(), r.interrupt().1)
+        limit(&mut c, libc::RLIMIT_NOFILE, soft, hard);
+        open_files(c)
     };
     let (soft, log) = limited(128, 1024);
     assert!((364..1024).contains(&soft), "{soft}");
@@ -774,23 +742,9 @@ fn an_endless_connection_cap_raises_the_open_file_limit() {
     let max = usize::MAX.to_string();
     let args = ["--token", "t", "--capacity", "1M", "--max-conns", &max];
     let mut c = cmd(&args, &[("OXICACHE_TCP_ADDR", "127.0.0.1:0")]);
-    let l = libc::rlimit {
-        rlim_cur: 128,
-        rlim_max: 1024,
-    };
-    // SAFETY: setrlimit is async-signal-safe; `l` is the closure's own.
-    unsafe {
-        c.pre_exec(move || match libc::setrlimit(libc::RLIMIT_NOFILE, &l) {
-            0 => Ok(()),
-            _ => Err(std::io::Error::last_os_error()),
-        });
-    }
-    let r = start_cmd(c);
-    let limits = std::fs::read_to_string(format!("/proc/{}/limits", r.child.id())).unwrap();
-    let line = limits.lines().find(|l| l.starts_with("Max open files"));
-    let soft = line.unwrap().split_whitespace().nth(3).unwrap();
-    assert_eq!(soft, "1024");
-    let log = r.interrupt().1;
+    limit(&mut c, libc::RLIMIT_NOFILE, 128, 1024);
+    let (soft, log) = open_files(c);
+    assert_eq!(soft, 1024);
     assert!(log.contains("limit on open files is too low"), "{log}");
 }
 
@@ -811,9 +765,8 @@ fn tls_connect(addr: SocketAddr) -> rustls::StreamOwned<rustls::ClientConnection
             .add(rustls_pki_types::CertificateDer::from_pem_file(trusted).unwrap())
             .unwrap();
     }
-    #[allow(deprecated)] // ring: see server_config in src/tls.rs
     let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()
@@ -836,14 +789,10 @@ fn tls_cert_enables_tls_on_both_listeners() {
         ("OXICACHE_HTTP_ADDR", "127.0.0.1:0"),
         ("OXICACHE_TLS_CERT", SERVER_PEM),
     ]);
-    let h = r.http_addr();
+    let h = r.listening("http");
     let mut s = tls_connect(r.addr);
     assert_eq!(auth(&mut s, b"t").0, Status::Ok);
-    let mut hdr = [0u8; wire::HEADER_LEN];
-    s.write_all(&wire::encode_header(Op::Ping as u8, 0))
-        .unwrap();
-    s.read_exact(&mut hdr).unwrap();
-    assert_eq!(wire::decode_header(&hdr), (Status::Ok as u8, 0));
+    assert_eq!(ask(&mut s, Op::Ping, b""), (Status::Ok, vec![]));
     let mut s = tls_connect(h);
     s.write_all(b"GET /health HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
         .unwrap();
@@ -921,24 +870,18 @@ fn refuse(c: &mut Command, calls: &[libc::c_long], errno: libc::c_int) {
 fn a_limit_on_locked_memory_is_named() {
     let args = ["--token", "t", "--tcp-addr", "127.0.0.1:0"];
     let mut c = cmd(&args, &[("OXICACHE_CAPACITY", "1M")]);
-    let none = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: the calls are async-signal-safe, and `none` the closure's own.
+    // SAFETY: the calls are async-signal-safe.
     unsafe {
-        c.pre_exec(move || {
+        c.pre_exec(|| {
             // Ends the server on a kernel that does not count them.
             libc::alarm(3);
             // Which root would be exempt by; nobody else has it to lose.
             const CAP_IPC_LOCK: libc::c_ulong = 14;
             libc::prctl(libc::PR_CAPBSET_DROP, CAP_IPC_LOCK, 0, 0, 0);
-            match libc::setrlimit(libc::RLIMIT_MEMLOCK, &none) {
-                0 => Ok(()),
-                _ => Err(std::io::Error::last_os_error()),
-            }
+            Ok(())
         });
     }
+    limit(&mut c, libc::RLIMIT_MEMLOCK, 0, 0);
     let out = c.output().unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     if let Some(code) = out.status.code() {
@@ -1010,11 +953,7 @@ fn sighup_reloads_the_certificate() {
     r.log_until("certificate reloaded");
     assert_ne!(served(&r).1, old);
     // One that was open is not disturbed.
-    open.write_all(&wire::encode_header(Op::Ping as u8, 0))
-        .unwrap();
-    let mut hdr = [0u8; wire::HEADER_LEN];
-    open.read_exact(&mut hdr).unwrap();
-    assert_eq!(wire::decode_header(&hdr), (Status::Ok as u8, 0));
+    assert_eq!(ask(&mut open, Op::Ping, b""), (Status::Ok, vec![]));
     drop(open);
     let (ok, log) = r.interrupt();
     assert!(ok, "{log}");

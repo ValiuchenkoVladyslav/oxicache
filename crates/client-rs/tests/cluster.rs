@@ -3,36 +3,29 @@
 
 mod common;
 
+use std::collections::BTreeSet;
 use std::net::SocketAddr;
-use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 
-use oxicache_client::{
-    Batch, Bucket, Builder, Cluster, Error, Expiry, Failover, ServerName, Tcp, Tls,
-};
-use oxicache_server::{Cache, Options, Server};
+use oxicache_client::{Batch, Bucket, Builder, Cluster, Error, Expiry, Tcp, Tls};
+use oxicache_server::{Options, Server};
 use oxicache_wire::Status;
 
-use common::{Served, addr_of, any, direct, serve, servers, who};
+use common::{
+    CA_PEM, Served, addr_of, after_one, alike, any, cache, direct, find_key, frame, listen, opts,
+    read_request, refused, scripted, serve, serve_at, servers, tls_opts, trusting, who,
+};
 
 /// A cluster that drops a server after one failure and retries it after
 /// `retry`, so a test does not wait 30 s to see either.
 async fn cluster(addrs: &[SocketAddr], retry: Duration) -> Cluster {
-    let failover = Failover {
-        failures: NonZeroU32::new(1).unwrap(),
-        retry,
-    };
-    alike(addrs).failover(failover).connect().await.unwrap()
+    let to = alike(addrs).failover(after_one(retry));
+    to.connect().await.unwrap()
 }
 
-/// The builder of servers that all take the token `t`.
-fn alike(addrs: &[SocketAddr]) -> Builder {
-    Cluster::builder(addrs, |_, _| Tcp::new("t"))
-}
-
-/// The same, over TLS.
+/// The builder of servers that all take the token `t`, over TLS.
 fn secure(addrs: &[SocketAddr], tls: Tls) -> Builder {
     Cluster::builder(addrs, move |_, _| Tcp::new("t").tls(tls.clone()))
 }
@@ -56,10 +49,7 @@ impl Addrs for Cluster {
 
 /// A key the ring gives to `addr`, found by trying keys in order.
 fn key_on(c: &Cluster, addr: SocketAddr) -> String {
-    (0..10_000)
-        .map(|i| format!("key:{i}"))
-        .find(|k| c.owner(k) == addr)
-        .expect("some key of 10 000 lands on every server")
+    find_key(|k| c.owner(k) == addr)
 }
 
 /// Several buckets are taken from in one step only on one server, which a
@@ -177,7 +167,7 @@ async fn a_dropped_server_is_let_back_in_after_the_retry() {
 
     // Still out while the retry window lasts, whatever happens on the way.
     assert_ne!(c.owner(&key), gone);
-    let back = Served::bind(gone);
+    let back = serve_at(gone, "a");
     assert_eq!(back.addr(), gone);
     tokio::time::sleep(retry + Duration::from_millis(100)).await;
 
@@ -200,7 +190,7 @@ async fn a_cluster_that_is_all_down_still_tries_the_key_owner() {
     assert!(c.live_addrs().is_empty(), "both servers dropped");
     // With nothing in the ring a key still goes to its own server, which is
     // what finds out that server is back.
-    let back = Served::bind(gone);
+    let back = serve_at(gone, "a");
     assert_eq!(back.addr(), gone);
     assert_eq!(c.owner(&keys[0]), gone);
     assert_eq!(c.get::<u8>(&keys[0]).await.unwrap(), None);
@@ -220,16 +210,7 @@ async fn a_refused_call_is_not_a_failed_server() {
     let huge = vec![0u8; 2 << 20];
     for _ in 0..3 {
         let err = c.set("big", &huge).await.unwrap_err();
-        assert!(
-            matches!(
-                err,
-                Error::Status {
-                    status: Status::TooLarge,
-                    ..
-                }
-            ),
-            "{err}"
-        );
+        assert!(refused(&err, Status::TooLarge), "{err}");
     }
     assert_eq!(
         c.live_addrs(),
@@ -263,9 +244,7 @@ async fn a_batch_is_split_over_the_servers_and_answered_in_order() {
     let (_servers, addrs) = servers(3);
     let c = cluster(&addrs, Duration::from_secs(30)).await;
     let keys: Vec<String> = (0..60).map(|i| format!("item:{i}")).collect();
-    let mut owners: Vec<SocketAddr> = keys.iter().map(|k| c.owner(k)).collect();
-    owners.sort_unstable();
-    owners.dedup();
+    let owners: BTreeSet<_> = keys.iter().map(|k| c.owner(k)).collect();
     assert_eq!(owners.len(), 3, "the keys must span the cluster");
     let mut b = Batch::new();
     let sets: Vec<_> = keys
@@ -399,19 +378,10 @@ async fn a_cluster_with_nothing_up_does_not_connect() {
 #[tokio::test]
 async fn a_token_one_server_refuses_fails_the_cluster() {
     let good = serve();
-    let picky = Served::bind("127.0.0.1:0".parse().unwrap());
+    let picky = serve();
     let addrs = vec![good.addr(), picky.addr()];
     let err = Cluster::connect(&addrs, "wrong").await.unwrap_err();
-    assert!(
-        matches!(
-            err,
-            Error::Status {
-                status: Status::Unauthorized,
-                ..
-            }
-        ),
-        "{err}"
-    );
+    assert!(refused(&err, Status::Unauthorized), "{err}");
 }
 
 #[tokio::test]
@@ -448,21 +418,14 @@ async fn calls_from_many_tasks_share_the_connections() {
 #[tokio::test]
 async fn the_default_policy_takes_two_failures_or_one_refusal() {
     let (mut servers, addrs) = servers(2);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let hangs_up = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        loop {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            tokio::spawn(async move {
-                while let Some(op) = read_request(&mut socket).await {
-                    if op == oxicache_wire::Op::Incr as u8 || answer(&mut socket, op).await.is_err()
-                    {
-                        return;
-                    }
-                }
-            });
+    let hangs_up = scripted(|mut socket| async move {
+        while let Some((op, _)) = read_request(&mut socket).await {
+            if op == oxicache_wire::Op::Incr as u8 || answer(&mut socket, op).await.is_err() {
+                return;
+            }
         }
-    });
+    })
+    .await;
     let all = [addrs[0], addrs[1], hangs_up];
     let c = Cluster::connect(all, "t").await.unwrap();
     let key = key_on(&c, hangs_up);
@@ -492,7 +455,7 @@ async fn a_ping_finds_a_dropped_server_before_its_retry_is_due() {
     c.get::<u8>(&key).await.unwrap_err();
     assert_eq!(c.live_addrs(), addrs[1..]);
 
-    let back = Served::bind(gone);
+    let back = serve_at(gone, "a");
     assert_eq!(back.addr(), gone);
     // Still out: the next ping is due in 300 s and nothing has asked.
     assert_ne!(c.owner(&key), gone);
@@ -562,9 +525,7 @@ async fn tls_spreads_keys_over_the_servers_too() {
         .await
         .unwrap();
     let keys: Vec<String> = (0..60).map(|i| format!("tls:{i}")).collect();
-    let mut owners: Vec<SocketAddr> = keys.iter().map(|k| c.owner(k)).collect();
-    owners.sort_unstable();
-    owners.dedup();
+    let owners: BTreeSet<_> = keys.iter().map(|k| c.owner(k)).collect();
     assert_eq!(owners.len(), 3, "the keys must span the cluster");
     let mut b = Batch::new();
     let slots: Vec<_> = keys
@@ -619,55 +580,25 @@ async fn servers_differ_in_tls_and_token() {
     }
 }
 
-const SERVER_PEM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/tls/server.pem");
-const CA_PEM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/tls/ca.pem");
-
-fn tls_opts() -> Options {
-    Options::new(b"t".to_vec()).tls(Some(
-        oxicache_server::tls::server_config(std::path::Path::new(SERVER_PEM)).unwrap(),
-    ))
-}
-
-fn trusting(name: &str) -> Tls {
-    Tls::trusting(std::path::Path::new(CA_PEM))
-        .unwrap()
-        .server_name(ServerName::try_from(name.to_string()).unwrap())
-}
-
 /// A server that authenticates, answers a PING, and then answers every
 /// batch with one reply too few. The task lives until the test ends.
 async fn miscounting_server() -> SocketAddr {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        loop {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            tokio::spawn(async move {
-                loop {
-                    let mut header = [0u8; oxicache_wire::HEADER_LEN];
-                    if socket.read_exact(&mut header).await.is_err() {
-                        return;
-                    }
-                    let (op, len) = oxicache_wire::decode_header(&header);
-                    let mut body = vec![0u8; len];
-                    if socket.read_exact(&mut body).await.is_err() {
-                        return;
-                    }
-                    let reply = match oxicache_wire::Op::from_u8(op) {
-                        Some(oxicache_wire::Op::Batch) => short_replies(&body),
-                        Some(oxicache_wire::Op::Auth) => who(addr),
-                        // PING and anything else: a plain ok.
-                        _ => oxicache_wire::encode_header(Status::Ok as u8, 0).to_vec(),
-                    };
-                    if socket.write_all(&reply).await.is_err() {
-                        return;
-                    }
-                }
-            });
+    use tokio::io::AsyncWriteExt;
+    scripted(|mut socket| async move {
+        let who = who(socket.local_addr().unwrap());
+        while let Some((op, body)) = read_request(&mut socket).await {
+            let reply = match oxicache_wire::Op::from_u8(op) {
+                Some(oxicache_wire::Op::Batch) => short_replies(&body),
+                Some(oxicache_wire::Op::Auth) => who.clone(),
+                // PING and anything else: a plain ok.
+                _ => frame(Status::Ok, b""),
+            };
+            if socket.write_all(&reply).await.is_err() {
+                return;
+            }
         }
-    });
-    addr
+    })
+    .await
 }
 
 /// A BATCH response for `body` with its last reply missing.
@@ -677,9 +608,7 @@ fn short_replies(body: &[u8]) -> Vec<u8> {
     for _ in 0..count {
         replies.extend_from_slice(&oxicache_wire::encode_header(Status::NotFound as u8, 0));
     }
-    let mut frame = oxicache_wire::encode_header(Status::Ok as u8, replies.len()).to_vec();
-    frame.extend_from_slice(&replies);
-    frame
+    frame(Status::Ok, &replies)
 }
 
 /// SETEX items are routed by their key like SETs, alone and in a batch.
@@ -758,13 +687,12 @@ async fn a_silent_server_is_dropped() {
 async fn a_connection_that_falls_silent_is_lost() {
     use tokio::io::AsyncWriteExt;
     let silence = Duration::from_millis(200);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let (listener, addr) = listen().await;
     tokio::spawn(async move {
         let (mut first, _) = listener.accept().await.unwrap();
         // A GET is answered a byte at a time, slower than the limit.
         loop {
-            let op = read_request(&mut first).await.unwrap();
+            let (op, _) = read_request(&mut first).await.unwrap();
             if op == oxicache_wire::Op::Get as u8 {
                 break;
             }
@@ -816,7 +744,7 @@ async fn a_write_that_failed_does_not_arrive_later() {
         let (mut stuck, _) = listener.accept().await.unwrap();
         // AUTH and the ping of the connect.
         for _ in 0..2 {
-            let op = read_request(&mut stuck).await.unwrap();
+            let (op, _) = read_request(&mut stuck).await.unwrap();
             answer(&mut stuck, op).await.unwrap();
         }
         stuck
@@ -844,8 +772,7 @@ async fn a_write_that_failed_does_not_arrive_later() {
 async fn a_silent_connection_over_tls_is_reset() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let server = Served::bind_with(any(), "a", tls_opts());
-    let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = relay.local_addr().unwrap();
+    let (relay, addr) = listen().await;
     let muted = Arc::new(AtomicBool::new(false));
     let mute = muted.clone();
     let end = tokio::spawn(async move {
@@ -887,11 +814,10 @@ async fn a_silent_connection_over_tls_is_reset() {
 #[tokio::test]
 async fn a_large_request_is_given_longer() {
     let silence = Duration::from_millis(100);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let (listener, addr) = listen().await;
     tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
-        while let Some(op) = read_request(&mut socket).await {
+        while let Some((op, _)) = read_request(&mut socket).await {
             if op == oxicache_wire::Op::Set as u8 {
                 tokio::time::sleep(silence * 5).await;
             }
@@ -910,17 +836,6 @@ async fn a_large_request_is_given_longer() {
 #[should_panic(expected = "zero time")]
 fn no_silence_at_all_is_refused() {
     let _ = Tcp::new("t").silence(Duration::ZERO);
-}
-
-/// Read one request, `None` once the client has gone.
-async fn read_request(socket: &mut tokio::net::TcpStream) -> Option<u8> {
-    use tokio::io::AsyncReadExt;
-    let mut header = [0u8; oxicache_wire::HEADER_LEN];
-    socket.read_exact(&mut header).await.ok()?;
-    let (op, len) = oxicache_wire::decode_header(&header);
-    let mut body = vec![0u8; len];
-    socket.read_exact(&mut body).await.ok()?;
-    Some(op)
 }
 
 /// Answer as an empty server would that is called by its address: a miss to a
@@ -945,30 +860,26 @@ async fn answer(socket: &mut tokio::net::TcpStream, op: u8) -> std::io::Result<(
 #[tokio::test]
 async fn a_reconnect_outlives_the_call_that_started_it() {
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
     let accepted = Arc::new(AtomicUsize::new(0));
     let count = accepted.clone();
-    tokio::spawn(async move {
-        loop {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let first = count.fetch_add(1, SeqCst) == 0;
-            tokio::spawn(async move {
-                while let Some(op) = read_request(&mut socket).await {
-                    if op == oxicache_wire::Op::Auth as u8 && !first {
-                        tokio::time::sleep(Duration::from_millis(300)).await;
-                    }
-                    // The first connection is lost at its first GET.
-                    if op == oxicache_wire::Op::Get as u8 && first {
-                        return;
-                    }
-                    if answer(&mut socket, op).await.is_err() {
-                        return;
-                    }
+    let addr = scripted(move |mut socket| {
+        let first = count.fetch_add(1, SeqCst) == 0;
+        async move {
+            while let Some((op, _)) = read_request(&mut socket).await {
+                if op == oxicache_wire::Op::Auth as u8 && !first {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
                 }
-            });
+                // The first connection is lost at its first GET.
+                if op == oxicache_wire::Op::Get as u8 && first {
+                    return;
+                }
+                if answer(&mut socket, op).await.is_err() {
+                    return;
+                }
+            }
         }
-    });
+    })
+    .await;
     let c = direct(addr).await;
     let mut cut_short = 0;
     let answered = loop {
@@ -1017,21 +928,20 @@ async fn an_unreachable_host_is_dropped_by_calls_that_time_out() {
 #[tokio::test]
 async fn a_blocked_write_ends_with_its_connection() {
     use tokio::io::AsyncWriteExt;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let (listener, addr) = listen().await;
     let (queued, go) = tokio::sync::oneshot::channel::<()>();
     tokio::spawn(async move {
         let (mut stuck, _) = listener.accept().await.unwrap();
         // AUTH and the ping of the connect.
         for _ in 0..2 {
-            let op = read_request(&mut stuck).await.unwrap();
+            let (op, _) = read_request(&mut stuck).await.unwrap();
             answer(&mut stuck, op).await.unwrap();
         }
         go.await.unwrap();
         let oversized = oxicache_wire::encode_header(Status::Ok as u8, 80 << 20);
         stuck.write_all(&oversized).await.unwrap();
         let (mut next, _) = listener.accept().await.unwrap();
-        while let Some(op) = read_request(&mut next).await {
+        while let Some((op, _)) = read_request(&mut next).await {
             answer(&mut next, op).await.unwrap();
         }
     });
@@ -1057,39 +967,20 @@ async fn a_blocked_write_ends_with_its_connection() {
 /// has read two SETs, unanswered: the loss of one connection with two
 /// writes on it. The task lives until the test ends.
 async fn closes_after_two_sets() -> SocketAddr {
-    use tokio::io::AsyncReadExt;
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        loop {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            tokio::spawn(async move {
-                let mut sets = 0;
-                loop {
-                    let mut header = [0u8; oxicache_wire::HEADER_LEN];
-                    if socket.read_exact(&mut header).await.is_err() {
-                        return;
-                    }
-                    let (op, len) = oxicache_wire::decode_header(&header);
-                    let mut body = vec![0u8; len];
-                    if socket.read_exact(&mut body).await.is_err() {
-                        return;
-                    }
-                    if op == oxicache_wire::Op::Set as u8 {
-                        sets += 1;
-                        if sets == 2 {
-                            return;
-                        }
-                        continue;
-                    }
-                    if answer(&mut socket, op).await.is_err() {
-                        return;
-                    }
+    scripted(|mut socket| async move {
+        let mut sets = 0;
+        while let Some((op, _)) = read_request(&mut socket).await {
+            if op == oxicache_wire::Op::Set as u8 {
+                sets += 1;
+                if sets == 2 {
+                    return;
                 }
-            });
+            } else if answer(&mut socket, op).await.is_err() {
+                return;
+            }
         }
-    });
-    addr
+    })
+    .await
 }
 
 /// Two writes failed by one lost connection are one failure, not the two
@@ -1256,7 +1147,7 @@ async fn a_call_left_unpolled_holds_up_no_other() {
     let addr = s.stop().await;
     // For the client to have seen it go.
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let _s = Served::bind(addr);
+    let _s = serve_at(addr, "a");
     let mut left = std::pin::pin!(c.set("k", 1).into_future());
     tokio::select! {
         biased;
@@ -1275,9 +1166,7 @@ async fn a_call_left_unpolled_holds_up_no_other() {
 async fn a_server_at_a_unix_socket() {
     let path = std::env::temp_dir().join(format!("oxicache-cluster-{}", std::process::id()));
     let start = || {
-        let mib = NonZeroUsize::new(1 << 20).unwrap();
-        let cache = Arc::new(Cache::new(mib, NonZeroUsize::MIN));
-        Server::bind_unix(&path, cache, Options::new("t").identity("near", "a"))
+        Server::bind_unix(&path, cache(1, 1), opts().identity("near", "a"))
             .unwrap()
             .start()
     };
@@ -1309,8 +1198,7 @@ async fn a_server_at_a_unix_socket() {
         }
     }
 
-    let ca = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/tls/ca.pem");
-    let tcp = Tcp::new("t").tls(Tls::trusting(ca.as_ref()).unwrap());
+    let tcp = Tcp::new("t").tls(Tls::trusting(CA_PEM.as_ref()).unwrap());
     let secure = Cluster::builder([at], move |_, _| tcp.clone());
     let Err(err) = secure.connect().await else {
         panic!("no TLS there")

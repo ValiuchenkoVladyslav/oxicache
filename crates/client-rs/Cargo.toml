@@ -11,6 +11,7 @@ description = "TCP client for oxicache"
 [dependencies]
 oxicache-wire = { workspace = true, features = ["tokio"] }
 bytes.workspace = true
+parking_lot.workspace = true
 tokio = { workspace = true, features = ["rt", "macros", "net", "sync", "time"] }
 thiserror.workspace = true
 rustls.workspace = true

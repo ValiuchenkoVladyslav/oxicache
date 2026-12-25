@@ -7,46 +7,32 @@ mod common;
 use std::collections::BTreeMap;
 use std::future::IntoFuture;
 use std::net::SocketAddr;
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
-use oxicache_client::{
-    Batch, Bucket, Cluster, Error, Expiry, Failover, Lease, LeaseToken, Tcp, Tokens,
-};
-use oxicache_server::{Cache, Options, Server};
-use oxicache_wire::{self as wire, Op};
-use tokio::net::TcpListener;
+use oxicache_client::{Batch, Bucket, Cluster, Error, Expiry, Failover, Lease, LeaseToken, Tokens};
+use oxicache_server::Server;
+use oxicache_wire::{Op, Status};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use common::{Served, any, direct, slow, until, who_is};
+use common::{
+    Served, after_one, alike, any, cache, direct, each, find_key, frame, listen, opts,
+    read_request, scripted, serve_as, serve_at, slow, until, who_is,
+};
 
 const HOUR: Duration = Duration::from_secs(3600);
 
 fn serve(zone: &str) -> Served {
-    Served::bind_with(any(), zone, Options::new(b"t".to_vec()))
-}
-
-fn serve_as(name: &str, zone: &str) -> Served {
-    Served::bind_as(any(), name, zone, Options::new(b"t".to_vec()))
-}
-
-/// A server in each of `zones`.
-fn each(zones: &[&str]) -> (Vec<Served>, Vec<SocketAddr>) {
-    let servers: Vec<_> = zones.iter().map(|z| serve(z)).collect();
-    let addrs = servers.iter().map(Served::addr).collect();
-    (servers, addrs)
+    serve_at(any(), zone)
 }
 
 /// A client in `zone` that drops a server after one failure and tries it
 /// again after `retry`.
 async fn client(addrs: &[SocketAddr], zone: &str, retry: Duration) -> Cluster {
-    let failover = Failover {
-        failures: NonZeroU32::MIN,
-        retry,
-    };
-    Cluster::builder(addrs, |_, _| Tcp::new("t"))
+    alike(addrs)
         .zone(zone)
-        .failover(failover)
+        .failover(after_one(retry))
         .connect()
         .await
         .unwrap()
@@ -244,11 +230,7 @@ async fn a_change_whose_answer_is_lost_leaves_no_stale_copy() {
 async fn a_delete_of_a_copy_that_is_lost_is_repeated() {
     let (a, b) = (serve("a"), serve("b"));
     let (via, way) = gate(b.addr()).await;
-    let c = Cluster::builder([a.addr(), via], |_, _| Tcp::new("t"))
-        .zone("a")
-        .connect()
-        .await
-        .unwrap();
+    let c = alike([a.addr(), via]).zone("a").connect().await.unwrap();
     for in_batch in [false, true] {
         c.set("n", 1i64).await.unwrap();
         c.flush().await;
@@ -270,15 +252,13 @@ async fn a_delete_of_a_copy_that_is_lost_is_repeated() {
 /// However much of what may be queued to a server the lost ones took.
 #[tokio::test]
 async fn many_deletes_of_copies_that_are_lost_are_repeated() {
-    let cache = || Cache::new(NonZeroUsize::new(256 << 20).unwrap(), NonZeroUsize::MIN);
     let [a, b] = ["a", "b"].map(|zone| {
-        let opts = Options::new(b"t".to_vec()).identity(zone, zone);
-        Server::bind(any(), Arc::new(cache()), opts)
+        Server::bind(any(), cache(256, 1), opts().identity(zone, zone))
             .unwrap()
             .start()
     });
     let (via, way) = gate(b.local_addr()).await;
-    let c = Cluster::builder([a.local_addr(), via], |_, _| Tcp::new("t"))
+    let c = alike([a.local_addr(), via])
         .zone("a")
         .connect()
         .await
@@ -306,14 +286,14 @@ async fn many_deletes_of_copies_that_are_lost_are_repeated() {
 async fn a_delete_of_a_copy_goes_to_the_server_that_is_there_now() {
     let a = serve("a");
     for in_batch in [false, true] {
-        let b = serve_as("before", "b");
+        let b = serve_as(any(), "before", "b");
         // One failure drops a server for longer than this takes.
         let retry = Duration::from_secs(60);
         let c = client(&[a.addr(), b.addr()], "a", retry).await;
         c.set("n", 1i64).await.unwrap();
         c.flush().await;
         let addr = b.stop().await;
-        let b = Served::bind_as(addr, "after", "b", Options::new(b"t".to_vec()));
+        let b = serve_as(addr, "after", "b");
         put(addr, "n", 1).await;
         // The client has seen its connection go; the delete opens the next.
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -333,10 +313,8 @@ async fn a_delete_of_a_copy_goes_to_the_server_that_is_there_now() {
 /// Nor is it given up on when the connection to that one is lost.
 #[tokio::test]
 async fn a_delete_of_a_copy_that_moved_and_was_lost_is_repeated() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let a = serve("a");
-    let b = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = b.local_addr().unwrap();
+    let (b, addr) = listen().await;
     let gone = tokio::sync::watch::Sender::new(false);
     let deletes = tokio::sync::watch::Sender::new(0);
     let (is_gone, count) = (gone.subscribe(), deletes.clone());
@@ -347,13 +325,10 @@ async fn a_delete_of_a_copy_that_moved_and_was_lost_is_repeated() {
             let (mut socket, _) = b.accept().await.unwrap();
             let (mut is_gone, count) = (is_gone.clone(), count.clone());
             let answers = async move {
-                let mut header = [0; wire::HEADER_LEN];
-                while socket.read_exact(&mut header).await.is_ok() {
-                    let (asked, len) = wire::decode_header(&header);
-                    socket.read_exact(&mut vec![0; len]).await.unwrap();
+                while let Some((asked, _)) = read_request(&mut socket).await {
                     let reply = match Op::from_u8(asked) {
                         Some(Op::Auth) => who_is(name, "b", 1),
-                        Some(Op::Ping) => wire::encode_header(0, 0).to_vec(),
+                        Some(Op::Ping) => frame(Status::Ok, b""),
                         _ => return count.send_modify(|n| *n += 1),
                     };
                     socket.write_all(&reply).await.unwrap();
@@ -367,11 +342,7 @@ async fn a_delete_of_a_copy_that_moved_and_was_lost_is_repeated() {
             });
         }
     });
-    let c = Cluster::builder([a.addr(), addr], |_, _| Tcp::new("t"))
-        .zone("a")
-        .connect()
-        .await
-        .unwrap();
+    let c = alike([a.addr(), addr]).zone("a").connect().await.unwrap();
     gone.send_replace(true);
     // As above.
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -384,21 +355,18 @@ async fn a_delete_of_a_copy_that_moved_and_was_lost_is_repeated() {
 #[tokio::test]
 async fn each_lost_change_of_a_batch_leaves_no_stale_copy() {
     let home = hangs_up_on(Op::Incr, "home", "a").await;
-    let (gone, other) = (serve_as("gone", "a"), serve("b"));
+    let (gone, other) = (serve_as(any(), "gone", "a"), serve("b"));
     let failover = Failover {
         failures: NonZeroU32::new(5).unwrap(),
         retry: HOUR,
     };
-    let c = Cluster::builder([home, gone.addr(), other.addr()], |_, _| Tcp::new("t"))
+    let c = alike([home, gone.addr(), other.addr()])
         .zone("b")
         .failover(failover)
         .connect()
         .await
         .unwrap();
-    let on = |name| {
-        let mut keys = (0..).map(|i| format!("k{i}"));
-        keys.find(|k| c.node_in("a", k).unwrap() == name).unwrap()
-    };
+    let on = |name| find_key(|k| c.node_in("a", k).unwrap() == name);
     let (lost, unsent) = (on("home"), on("gone"));
     put(other.addr(), &lost, 1).await;
     // Refuses the connection long before the other one hangs up.
@@ -608,7 +576,7 @@ async fn a_server_s_keys_are_read_from_another_zone_while_it_is_down() {
         assert_eq!(has, *from == neighbour, "no neighbour takes {key} over");
     }
     // Back, empty: still not one miss.
-    let _back = Served::bind_with(addr, "b", Options::new(b"t".to_vec()));
+    let _back = serve_at(addr, "b");
     until(|| keys.iter().any(|k| c.node_for(k) == name)).await;
     for key in &keys {
         assert_eq!(c.get::<i64>(key).await.unwrap(), Some(1), "{key}");
@@ -668,7 +636,7 @@ async fn what_is_decided_at_home_fails_without_it() {
     assert_eq!(c.batch(batch).await.unwrap().get(get).unwrap(), Some(2));
 
     // It is back, without what it missed.
-    let _back = Served::bind_with(home, "a", Options::new(b"t".to_vec()));
+    let _back = serve_at(home, "a");
     assert_eq!(c.incr("k", 1).await.unwrap(), 1);
 }
 
@@ -693,7 +661,7 @@ async fn a_del_fails_if_a_zone_that_is_up_does_not_confirm_it() {
         assert_eq!(held(&addrs[..1], "k").await, [None], "but it was deleted");
         // That zone is known to be down now.
         assert!(!del().await.unwrap());
-        servers.push(Served::bind_with(gone, "b", Options::new(b"t".to_vec())));
+        servers.push(serve_at(gone, "b"));
     }
 }
 
@@ -706,7 +674,7 @@ async fn a_late_server_joins_when_it_answers() {
     let c = client(&addrs, "b", Duration::from_millis(100)).await;
     assert_eq!(c.zones(), ["b"]);
     assert_eq!(c.incr("n", 1).await.unwrap(), 1);
-    let _late = Served::bind_with(late, "a", Options::new(b"t".to_vec()));
+    let _late = serve_at(late, "a");
     until(|| c.live().len() == 2).await;
     assert_eq!(c.zones(), ["a", "b"]);
     c.set("k", 1i64).await.unwrap();
@@ -721,12 +689,9 @@ async fn a_server_that_comes_back_in_another_zone_moves_there() {
     let (mut servers, addrs) = each(&["a", "b", "b"]);
     let c = client(&addrs, "b", Duration::from_millis(100)).await;
     let moved = servers.remove(2);
-    let key = (0..1000)
-        .map(|i| format!("key:{i}"))
-        .find(|k| c.node_for(k) == moved.name)
-        .unwrap();
+    let key = find_key(|k| c.node_for(k) == moved.name);
     let (name, addr) = (moved.name.clone(), moved.stop().await);
-    let _back = Served::bind_with(addr, "c", Options::new(b"t".to_vec()));
+    let _back = serve_at(addr, "c");
     // Its connection is gone; the call that opens the next finds out.
     until(|| c.live().len() == 3).await;
     while c.set(&key, 1i64).await.is_err() {
@@ -742,7 +707,7 @@ async fn a_server_that_comes_back_in_another_zone_moves_there() {
 
 #[tokio::test]
 async fn two_servers_of_one_name_are_refused() {
-    let (one, two) = (serve_as("twin", "a"), serve_as("twin", "b"));
+    let (one, two) = (serve_as(any(), "twin", "a"), serve_as(any(), "twin", "b"));
     let both = [one.addr(), two.addr()];
     let err = Cluster::connect(both, "t").await.unwrap_err();
     assert!(matches!(err, Error::Identity(_)), "{err:?}");
@@ -782,58 +747,41 @@ async fn one_server_at_two_addresses_is_connected_to_once_in_use() {
 /// A server that answers AUTH and PING, and takes anything else for `op` and
 /// closes the connection when it comes, alone or in a batch.
 async fn hangs_up_on(op: Op, name: &'static str, zone: &'static str) -> SocketAddr {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        loop {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            tokio::spawn(async move {
-                let mut header = [0; wire::HEADER_LEN];
-                while socket.read_exact(&mut header).await.is_ok() {
-                    let (asked, len) = wire::decode_header(&header);
-                    socket.read_exact(&mut vec![0; len]).await.unwrap();
-                    let reply = match Op::from_u8(asked) {
-                        Some(Op::Auth) => who_is(name, zone, 1),
-                        Some(Op::Ping) => wire::encode_header(0, 0).to_vec(),
-                        asked => {
-                            assert!(asked == Some(op) || asked == Some(Op::Batch));
-                            tokio::time::sleep(Duration::from_millis(100)).await;
-                            return;
-                        }
-                    };
-                    socket.write_all(&reply).await.unwrap();
+    scripted(move |mut socket| async move {
+        while let Some((asked, _)) = read_request(&mut socket).await {
+            let reply = match Op::from_u8(asked) {
+                Some(Op::Auth) => who_is(name, zone, 1),
+                Some(Op::Ping) => frame(Status::Ok, b""),
+                asked => {
+                    assert!(asked == Some(op) || asked == Some(Op::Batch));
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    return;
                 }
-            });
+            };
+            socket.write_all(&reply).await.unwrap();
         }
-    });
-    addr
+    })
+    .await
 }
 
 /// A server that answers every request with `auth`, as one does that takes
 /// the token.
 async fn answers(auth: Vec<u8>) -> SocketAddr {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        loop {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let auth = auth.clone();
-            tokio::spawn(async move {
-                let mut buf = [0; 64];
-                while socket.read(&mut buf).await.is_ok_and(|n| n > 0) {
-                    let _ = socket.write_all(&auth).await;
-                }
-            });
+    scripted(move |mut socket| {
+        let auth = auth.clone();
+        async move {
+            let mut buf = [0; 64];
+            while socket.read(&mut buf).await.is_ok_and(|n| n > 0) {
+                let _ = socket.write_all(&auth).await;
+            }
         }
-    });
-    addr
+    })
+    .await
 }
 
 #[tokio::test]
 async fn a_server_that_does_not_say_who_it_is_is_refused() {
-    let silent = answers(wire::encode_header(0, 0).to_vec()).await;
+    let silent = answers(frame(Status::Ok, b"")).await;
     let err = Cluster::connect([silent], "t").await.unwrap_err();
     assert!(matches!(err, Error::Identity(_)), "{err:?}");
     assert!(err.to_string().contains(&silent.to_string()), "{err}");
@@ -1071,8 +1019,7 @@ enum Way {
 /// A way to `to` that lets nothing through any more once it is `Stuck`, and
 /// hangs up when it is `Cut` then. It is open again to who connects next.
 async fn gate(to: SocketAddr) -> (SocketAddr, tokio::sync::watch::Sender<Way>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let (listener, addr) = listen().await;
     let way = tokio::sync::watch::Sender::new(Way::Open);
     let set = way.clone();
     tokio::spawn(async move {
@@ -1101,11 +1048,7 @@ async fn a_request_sent_again_undoes_no_later_write() {
     let (_servers, addrs) = each(&["a", "b"]);
     for first in ["set", "batch", "getdel", "set and add"] {
         let (via, way) = gate(addrs[0]).await;
-        let c = Cluster::builder([via, addrs[1]], |_, _| Tcp::new("t"))
-            .zone("a")
-            .connect()
-            .await
-            .unwrap();
+        let c = alike([via, addrs[1]]).zone("a").connect().await.unwrap();
         c.set("k", 0i64).await.unwrap();
         c.flush().await;
         way.send_replace(Way::Stuck);
@@ -1179,25 +1122,23 @@ async fn a_request_sent_again_undoes_no_later_write() {
 /// which others need too: they do not wait for this caller to go on.
 #[tokio::test]
 async fn a_moved_call_left_unpolled_holds_up_no_other() {
-    let one = serve_as("left-one", "a");
-    let two = serve_as("left-two", "a");
+    let one = serve_as(any(), "left-one", "a");
+    let two = serve_as(any(), "left-two", "a");
     // It takes a while to say whether it is there.
     let far = slow(two.addr(), Duration::from_millis(300)).await;
     let c = client(&[one.addr(), far], "a", Duration::from_millis(200)).await;
-    let mut keys = (0..).map(|i| format!("k{i}"));
-    let key = keys.find(|k| c.node_for(k) == "left-one").unwrap();
-    let at = |addr, name| Served::bind_as(addr, name, "a", Options::new(b"t".to_vec()));
+    let key = find_key(|k| c.node_for(k) == "left-one");
     // Another server at that address, under a name that is taken.
     let addr = one.stop().await;
     tokio::time::sleep(Duration::from_millis(50)).await;
-    let twin = at(addr, "left-two");
+    let twin = serve_as(addr, "left-two", "a");
     let mut left = Box::pin(c.get::<i64>(&key).into_future());
     tokio::select! {
         r = &mut left => panic!("{r:?}"),
         () = tokio::time::sleep(Duration::from_millis(100)) => {}
     }
     let addr = twin.stop().await;
-    let _one = at(addr, "left-one");
+    let _one = serve_as(addr, "left-one", "a");
     let start = std::time::Instant::now();
     loop {
         let next = tokio::time::timeout(Duration::from_secs(5), c.get::<i64>(&key)).await;

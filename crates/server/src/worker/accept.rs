@@ -51,16 +51,12 @@ impl Worker {
             cancelling: false,
             stopped: None,
         };
-        let li = match self.listeners.iter().position(Option::is_none) {
-            Some(li) => {
-                self.listeners[li] = Some(l);
-                li
-            }
-            None => {
-                self.listeners.push(Some(l));
-                self.listeners.len() - 1
-            }
-        };
+        let free = self.listeners.iter().position(Option::is_none);
+        let li = free.unwrap_or_else(|| {
+            self.listeners.push(None);
+            self.listeners.len() - 1
+        });
+        self.listeners[li] = Some(l);
         self.poll_listener(li);
     }
 
@@ -159,13 +155,14 @@ impl Worker {
     /// ready at once: polled right away, it would bring in new connections
     /// faster than those there are get served, for as long as peers come.
     fn accept(&mut self, li: usize, guard: &Guard) {
+        let l = self.listeners[li].as_ref().expect("a listener");
+        let front = l.acceptor.front();
         for n in 0..ACCEPT_BATCH {
             let l = self.listeners[li].as_mut().expect("a listener");
             // Only a waiting connection queues the listener for a slot.
             if n > 0 && !l.acceptor.waiting() {
                 break;
             }
-            let front = l.acceptor.front();
             let mailbox = &self.mailbox;
             if !l.acceptor.admit(|| Waker {
                 mailbox: mailbox.clone(),
@@ -187,11 +184,6 @@ impl Worker {
                 }
             }
         }
-        let front = self.listeners[li]
-            .as_ref()
-            .expect("a listener")
-            .acceptor
-            .front();
         self.mailbox.send(Cmd::Resume(front));
     }
 

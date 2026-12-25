@@ -290,17 +290,14 @@ impl Members {
             }
         }
         if scheduled {
-            self.known.retain(|addr, missing| {
+            let left = self.known.extract_if(.., |addr, missing| {
                 if servers.contains(addr) {
-                    return true;
+                    return false;
                 }
                 *missing += 1;
-                let stays = *missing < self.remove_after.get();
-                if !stays {
-                    change.left.insert(addr.clone());
-                }
-                stays
+                *missing >= self.remove_after.get()
             });
+            change.left = left.map(|(addr, _)| addr).collect();
         }
         change
     }

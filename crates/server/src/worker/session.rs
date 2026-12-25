@@ -198,10 +198,7 @@ impl Io {
     /// Serve what `data` completes: straight from `data` while nothing is
     /// held back, the rest kept in `acc`.
     pub(super) fn feed(&mut self, mut data: &[u8], guard: &Guard) {
-        loop {
-            if data.is_empty() || self.closing.is_some() {
-                return;
-            }
+        while !data.is_empty() && self.closing.is_none() {
             if let Some(v) = &mut self.value {
                 let (part, rest) = data.split_at(v.remaining().min(data.len()));
                 v.extend(part);
@@ -292,8 +289,9 @@ impl Io {
     /// move it; [`serve_kept`](Self::serve_kept) serves it once the send
     /// is done.
     fn fill_value(&mut self) {
-        if !self.hold && self.value.as_ref().is_some_and(|v| v.remaining() == 0) {
-            let v = self.value.take().expect("checked above");
+        if !self.hold
+            && let Some(v) = self.value.take_if(|v| v.remaining() == 0)
+        {
             self.session.filled(v, &mut self.out);
             #[cfg(test)]
             probe(|p| {

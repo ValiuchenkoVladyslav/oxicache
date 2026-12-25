@@ -325,6 +325,14 @@ impl Table {
         [b1, self.alt(b1, tag_of(hash))]
     }
 
+    /// Prefetch both candidate buckets of `hash`.
+    #[inline(always)]
+    fn prefetch(&self, hash: u64) {
+        let [b1, b2] = self.pair(hash);
+        prefetch_line(self.bucket(b1));
+        prefetch_line(self.bucket(b2));
+    }
+
     /// Whether either candidate bucket of `hash` holds its tag, an entry's
     /// or a ghost's.
     #[inline]
@@ -422,11 +430,11 @@ impl Table {
 }
 
 /// What [`Table::search`] found of a key.
-enum Search {
+enum Search<'t> {
     /// Its entry's slot, and the word there.
-    Entry(usize, usize, u64),
-    /// No entry, but a ghost with its tag.
-    Ghost(usize, usize),
+    Entry(&'t AtomicU64, u64),
+    /// No entry, but a ghost with its tag, in this slot.
+    Ghost(&'t AtomicU64),
     Nothing,
 }
 
@@ -440,7 +448,7 @@ impl Table {
     /// waits for both, a predicted branch goes on with the home bucket's
     /// entry. Overwrites past the caches took 6 % longer with one mask.
     #[inline(always)]
-    fn search(&self, hash: u64, key: &[u8]) -> Search {
+    fn search(&self, hash: u64, key: &[u8]) -> Search<'_> {
         let tag = tag_of(hash);
         let mut ghost = Search::Nothing;
         for b in self.pair(hash) {
@@ -449,10 +457,11 @@ impl Table {
             while m != 0 {
                 let i = m.trailing_zeros() as usize / 2;
                 m &= m - 1;
-                let w = bucket.slot(i).load(Acquire);
+                let s = bucket.slot(i);
+                let w = s.load(Acquire);
                 if w & GHOST != 0 {
                     if matches!(ghost, Search::Nothing) {
-                        ghost = Search::Ghost(b, i);
+                        ghost = Search::Ghost(s);
                     }
                     continue;
                 }
@@ -460,7 +469,7 @@ impl Table {
                 // and only the caller changes slots.
                 let e = unsafe { entry_at(w) };
                 if e.has_key(key) {
-                    return Search::Entry(b, i, w);
+                    return Search::Entry(s, w);
                 }
             }
         }
@@ -470,16 +479,17 @@ impl Table {
     /// Where the word `want` is, that of an entry of `hash`: for the shard's
     /// writer. Reads no entry.
     #[inline(always)]
-    fn find_word(&self, hash: u64, want: u64) -> Option<Slot> {
+    fn find_word(&self, hash: u64, want: u64) -> Option<&AtomicU64> {
         let [b1, b2] = self.pair(hash);
         // As one, as in `prefetch_entries`: either is as likely to have it.
         let mut m = Bucket::matches_either(self.bucket(b1), self.bucket(b2), tag_of_word(want));
         while m != 0 {
             let i = m.trailing_zeros() as usize;
             m &= m - 1;
-            let (b, i) = (select_unpredictable(i < SLOTS, b1, b2), i % SLOTS);
-            if self.bucket(b).slot(i).load(Relaxed) == want {
-                return Some((b, i));
+            let b = select_unpredictable(i < SLOTS, b1, b2);
+            let s = self.bucket(b).slot(i % SLOTS);
+            if s.load(Relaxed) == want {
+                return Some(s);
             }
         }
         None
@@ -561,7 +571,7 @@ fn word(tag: u16, ptr: *const std::ffi::c_void) -> u64 {
     let p = ptr as u64;
     assert_eq!(p & !PTR_MASK, 0, "entry pointer must fit in 48 bits");
     debug_assert_eq!(p & GHOST, 0, "entry pointers are aligned");
-    ((tag as u64) << PTR_BITS) | p
+    tag_bits(tag) | p
 }
 
 /// # Safety
@@ -851,14 +861,9 @@ impl Index {
     /// resize.
     #[inline]
     pub fn prefetch(&self, hash: u64, guard: &Guard) {
-        let t = self.load(guard);
-        let [b1, b2] = t.pair(hash);
-        prefetch_line(t.bucket(b1));
-        prefetch_line(t.bucket(b2));
+        self.load(guard).prefetch(hash);
         if let Some(o) = self.load_old(guard) {
-            let [b1, b2] = o.pair(hash);
-            prefetch_line(o.bucket(b1));
-            prefetch_line(o.bucket(b2));
+            o.prefetch(hash);
         }
     }
 
@@ -876,21 +881,14 @@ impl Index {
         s.map(Candidate)
     }
 
-    /// Where `key` is, for the writer: the table holding it (the live one
-    /// or, during a resize, the outgrown one), its slot, and its word.
+    /// Where `key` is, for the writer: its slot, in the live table or,
+    /// during a resize, the outgrown one, and its word.
     #[inline]
-    fn locate<'g>(
-        &self,
-        hash: u64,
-        key: &[u8],
-        guard: &'g Guard,
-    ) -> Option<(&'g Table, usize, usize, u64)> {
-        let t = self.load(guard);
-        if let Some((b, i, w)) = t.find(hash, key) {
-            return Some((t, b, i, w));
-        }
-        let o = self.load_old(guard)?;
-        o.find(hash, key).map(|(b, i, w)| (o, b, i, w))
+    fn locate<'g>(&self, hash: u64, key: &[u8], guard: &'g Guard) -> Option<(&'g AtomicU64, u64)> {
+        self.tables(guard).find_map(|t| {
+            let (b, i, w) = t.find(hash, key)?;
+            Some((t.bucket(b).slot(i), w))
+        })
     }
 
     #[inline]
@@ -926,17 +924,15 @@ impl Index {
             match t.search(hash, entry.key()) {
                 // A replacement takes the old entry's slot, in whichever
                 // table.
-                Search::Entry(b, i, old) => {
-                    t.bucket(b)
-                        .slot(i)
-                        .store(word(tag, entry.into_raw()), Release);
+                Search::Entry(s, old) => {
+                    s.store(word(tag, entry.into_raw()), Release);
                     // SAFETY: the old handle is no longer reachable from the
                     // table.
                     return Inserted::Replaced(unsafe { entry_from_word(old) });
                 }
                 // During a resize the key's ghost may still be in the
                 // outgrown table: that one goes before the live one's.
-                Search::Ghost(b, i) => ghost = Some(t.bucket(b).slot(i)),
+                Search::Ghost(s) => ghost = Some(s),
                 Search::Nothing => {}
             }
         }
@@ -997,10 +993,7 @@ impl Index {
 
     /// Remove `key`, returning its handle.
     pub fn remove(&self, wr: &mut Writer, hash: u64, key: &[u8], guard: &Guard) -> Option<Entry> {
-        let (t, b, i, w) = self.locate(hash, key, guard)?;
-        let e = self.unlink(t, b, i, w, 0);
-        self.step(MIGRATE_STEP, wr, guard);
-        Some(e)
+        self.remove_if(wr, hash, key, guard, |_| true).flatten()
     }
 
     /// Remove `key` if `take` says so of its entry, in one lookup: `None`
@@ -1015,13 +1008,13 @@ impl Index {
         guard: &Guard,
         take: impl FnOnce(&Entry) -> bool,
     ) -> Option<Option<Entry>> {
-        let (t, b, i, w) = self.locate(hash, key, guard)?;
+        let (s, w) = self.locate(hash, key, guard)?;
         // SAFETY: a live entry's word, found by the writer, who alone can
         // change the slot.
         if !take(&*unsafe { entry_at(w) }) {
             return Some(None);
         }
-        let e = self.unlink(t, b, i, w, 0);
+        let e = self.unlink(s, w, 0);
         self.step(MIGRATE_STEP, wr, guard);
         Some(Some(e))
     }
@@ -1042,16 +1035,14 @@ impl Index {
         // handle keeps the address from being given to another entry, and an
         // entry that was replaced is in no slot.
         let w = word(tag_of(hash), entry.as_ptr());
-        let (t, (b, i)) = self
-            .tables(guard)
-            .find_map(|t| Some((t, t.find_word(hash, w)?)))?;
+        let s = self.tables(guard).find_map(|t| t.find_word(hash, w))?;
         let left = ghost.map_or(0, |note| {
             let seq = self.w.ghost_seq.load(Relaxed);
             self.w.ghost_seq.store(seq.wrapping_add(1), Relaxed);
             bump(&self.w.ghosts[(note & 1) as usize], 1);
             ghost_word(tag_of(hash), seq, note)
         });
-        Some(self.unlink(t, b, i, w, left))
+        Some(self.unlink(s, w, left))
     }
 
     /// The entry at address `p`, if it is in the table under `hash`. Reads
@@ -1119,10 +1110,11 @@ impl Index {
         self.w.ghosts.each_ref().map(|n| n.load(Relaxed))
     }
 
-    /// Take the slot's entry out, leaving `left` there (0 or a ghost).
+    /// Take the entry of the word `w` out of its slot `s`, leaving `left`
+    /// there (0 or a ghost).
     #[inline]
-    fn unlink(&self, t: &Table, b: usize, i: usize, w: u64, left: u64) -> Entry {
-        t.bucket(b).slot(i).store(left, Release);
+    fn unlink(&self, s: &AtomicU64, w: u64, left: u64) -> Entry {
+        s.store(left, Release);
         bump(&self.w.len, -1);
         // SAFETY: unlinked; caller retires or keeps the handle.
         unsafe { entry_from_word(w) }
@@ -1306,27 +1298,26 @@ impl Index {
         let t = self.load(guard);
         let from = self.w.cursor.load(Relaxed);
         let to = from.saturating_add(buckets).min(o.buckets.len());
-        // One bracket over the step: a reader that misses meanwhile retries.
-        self.r.moving.fetch_add(1, Relaxed);
-        fence(Release);
-        let stuck = (from..to).find(|&b| !self.move_bucket(o, t, b));
-        let moved = stuck.unwrap_or(to);
-        self.w.cursor.store(moved, Relaxed);
-        let emptied = moved == o.buckets.len();
         // The pointer as stored, for `Retired`: one made from the `&Table`
         // would only grant shared access, not the `Box`'s to free it.
         let old = self.r.old.load(Relaxed);
-        if emptied {
-            self.r.old.store(std::ptr::null_mut(), Release);
-        }
-        self.r.moving.fetch_add(1, Release);
-        if emptied {
+        // One bracket over the step.
+        let moved = self.moving(|| {
+            let stuck = (from..to).find(|&b| !self.move_bucket(o, t, b));
+            let moved = stuck.unwrap_or(to);
+            self.w.cursor.store(moved, Relaxed);
+            if moved == o.buckets.len() {
+                self.r.old.store(std::ptr::null_mut(), Release);
+            }
+            moved
+        });
+        if moved == o.buckets.len() {
             // Empty of entries now; readers may still borrow it.
             o.owns.store(false, Relaxed);
             // SAFETY: unlinked above; dropping it later frees only the array.
             unsafe { guard.defer_drop_shared(Retired(old)) };
         }
-        stuck.is_none()
+        moved == to
     }
 
     /// Move bucket `b` of the outgrown table `o` to the live table `t`,
@@ -1532,6 +1523,18 @@ mod tests {
         Entry::new(k.as_bytes(), v.as_bytes(), h(k.as_bytes()), 0)
     }
 
+    fn insert(idx: &Index, w: &mut Writer, k: &str, v: &str, g: &Guard) -> Inserted {
+        idx.insert(w, h(k.as_bytes()), e(k, v), g)
+    }
+
+    fn remove(idx: &Index, w: &mut Writer, k: &str, g: &Guard) -> Option<Entry> {
+        idx.remove(w, h(k.as_bytes()), k.as_bytes(), g)
+    }
+
+    fn get<'g>(idx: &Index, k: &str, g: &'g Guard) -> Option<EntryRef<'g>> {
+        idx.get(h(k.as_bytes()), k.as_bytes(), g)
+    }
+
     /// `matches` agrees with a compare per slot over every slot position,
     /// for tags with either sign and one bit apart, entries and ghosts, and
     /// empty slots.
@@ -1683,7 +1686,7 @@ mod tests {
         assert_eq!(idx.len(), 5000);
         for i in 0..5000 {
             let k = format!("key{i}");
-            let got = idx.get(h(k.as_bytes()), k.as_bytes(), &g).expect("present");
+            let got = get(&idx, &k, &g).expect("present");
             assert_eq!(got.value(), i.to_string().as_bytes());
         }
         assert!(idx.get(h(b"nope"), b"nope", &g).is_none());
@@ -1696,10 +1699,7 @@ mod tests {
         assert_eq!(idx.len(), 5000);
         for i in 0..5000 {
             let k = format!("key{i}");
-            assert!(
-                idx.remove(&mut w, h(k.as_bytes()), k.as_bytes(), &g)
-                    .is_some()
-            );
+            assert!(remove(&idx, &mut w, &k, &g).is_some());
         }
         assert_eq!(idx.len(), 0);
         assert!(idx.remove(&mut w, h(b"key1"), b"key1", &g).is_none());
@@ -1722,7 +1722,7 @@ mod tests {
             .collect();
         for &id in &keys {
             let k = format!("c{id}");
-            assert!(idx.insert(&mut w, h(k.as_bytes()), e(&k, "v"), &g).is_new());
+            assert!(insert(&idx, &mut w, &k, "v", &g).is_new());
         }
         let mut seed = 12345u64;
         for _ in 0..1_000_000 {
@@ -1731,12 +1731,12 @@ mod tests {
             seed ^= seed << 17;
             let i = seed as usize % keys.len();
             let k = format!("c{}", keys[i]);
-            let old = idx.remove(&mut w, h(k.as_bytes()), k.as_bytes(), &g);
+            let old = remove(&idx, &mut w, &k, &g);
             assert!(old.is_some(), "lost {k}");
             keys[i] = next;
             next += 1;
             let k = format!("c{}", keys[i]);
-            assert!(idx.insert(&mut w, h(k.as_bytes()), e(&k, "v"), &g).is_new());
+            assert!(insert(&idx, &mut w, &k, "v", &g).is_new());
         }
         assert_eq!(idx.len(), keys.len());
     }
@@ -1778,7 +1778,7 @@ mod tests {
             let g = epoch::pin();
             for i in 0..200 {
                 let k = format!("stable{i}");
-                idx.insert(&mut w, h(k.as_bytes()), e(&k, "stable"), &g);
+                insert(&idx, &mut w, &k, "stable", &g);
             }
         }
         let readers: Vec<_> = (0..4)
@@ -1790,7 +1790,7 @@ mod tests {
                         let g = epoch::pin();
                         for i in 0..200 {
                             let k = format!("stable{i}");
-                            let got = idx.get(h(k.as_bytes()), k.as_bytes(), &g).expect("lost");
+                            let got = get(&idx, &k, &g).expect("lost");
                             assert_eq!(got.value(), b"stable");
                             also(&idx, i, &g);
                             n += 1;
@@ -1817,11 +1817,11 @@ mod tests {
                     let g = epoch::pin();
                     for i in 0..2000 {
                         let k = format!("churn{round}-{i}");
-                        idx.insert(w, h(k.as_bytes()), e(&k, "x"), &g);
+                        insert(idx, w, &k, "x", &g);
                     }
                     for i in 0..2000 {
                         let k = format!("churn{round}-{i}");
-                        if let Some(old) = idx.remove(w, h(k.as_bytes()), k.as_bytes(), &g) {
+                        if let Some(old) = remove(idx, w, &k, &g) {
                             retire(old, &g);
                         }
                     }
@@ -1846,14 +1846,14 @@ mod tests {
                     for i in 0..n {
                         let g = epoch::pin();
                         assert!(!idx.shrink(w, &g), "at {i}");
-                        idx.insert(w, h(k(i).as_bytes()), e(&k(i), "x"), &g);
+                        insert(idx, w, &k(i), "x", &g);
                     }
                     while idx.migrate_some(w, 64, &epoch::pin()) {}
                     let full = buckets();
                     assert!(!idx.shrink(w, &epoch::pin()), "it is full");
                     for i in 0..n {
                         let g = epoch::pin();
-                        let old = idx.remove(w, h(k(i).as_bytes()), k(i).as_bytes(), &g);
+                        let old = remove(idx, w, &k(i), &g);
                         retire(old.unwrap(), &g);
                     }
                     assert!(idx.shrink(w, &epoch::pin()));
@@ -1861,7 +1861,7 @@ mod tests {
                     while idx.migrate_some(w, 8, &epoch::pin()) {
                         let g = epoch::pin();
                         assert!(!idx.shrink(w, &g), "one resize at a time");
-                        idx.insert(w, h(k(i).as_bytes()), e(&k(i), "y"), &g);
+                        insert(idx, w, &k(i), "y", &g);
                         i += 1;
                     }
                     assert!(buckets() * SPARSE / 4 <= full, "{} of {full}", buckets());
@@ -1869,7 +1869,7 @@ mod tests {
                     assert_eq!(idx.len(), 200 + i);
                     let g = epoch::pin();
                     for i in 0..i {
-                        let got = idx.get(h(k(i).as_bytes()), k(i).as_bytes(), &g);
+                        let got = get(idx, &k(i), &g);
                         assert_eq!(got.expect("lost").value(), b"y");
                     }
                     small = small.min(buckets());
@@ -1888,7 +1888,7 @@ mod tests {
         let k = |i: usize| format!("k{i}");
         let put = |w: &mut _, i| {
             let g = epoch::pin();
-            idx.insert(w, h(k(i).as_bytes()), e(&k(i), "x"), &g);
+            insert(&idx, w, &k(i), "x", &g);
         };
         let n = 100_000;
         (0..n).for_each(|i| put(w, i));
@@ -1896,7 +1896,7 @@ mod tests {
         let full = idx.load(&epoch::pin()).buckets.len();
         for i in 0..n {
             let g = epoch::pin();
-            let old = idx.remove(w, h(k(i).as_bytes()), k(i).as_bytes(), &g);
+            let old = remove(&idx, w, &k(i), &g);
             retire(old.unwrap(), &g);
         }
         assert!(idx.shrink(w, &epoch::pin()));
@@ -2003,10 +2003,10 @@ mod tests {
                 let g = epoch::pin();
                 for i in 0..60_000 {
                     let k = format!("grow{i}");
-                    idx.insert(w, h(k.as_bytes()), e(&k, "x"), &g);
+                    insert(idx, w, &k, "x", &g);
                     if i % 3 == 0 {
                         let k = format!("grow{}", i / 2);
-                        if let Some(old) = idx.remove(w, h(k.as_bytes()), k.as_bytes(), &g) {
+                        if let Some(old) = remove(idx, w, &k, &g) {
                             retire(old, &g);
                         }
                     }
@@ -2026,7 +2026,7 @@ mod tests {
         let mut i = 0;
         while idx.load_old(g).is_none() {
             let k = format!("fill{i}");
-            idx.insert(w, h(k.as_bytes()), e(&k, "v"), g);
+            insert(idx, w, &k, "v", g);
             i += 1;
         }
         let o = idx.load_old(g).unwrap();
@@ -2051,7 +2051,7 @@ mod tests {
         let mut i = 0;
         while idx.load(&g).buckets.len() < 2 * MIN_BUCKETS || idx.load_old(&g).is_some() {
             let k = format!("pre{i}");
-            idx.insert(&mut w, h(k.as_bytes()), e(&k, "v"), &g);
+            insert(&idx, &mut w, &k, "v", &g);
             i += 1;
         }
         let hash = (0xC0DE << 32) | (idx.load(&g).buckets.len() as u64 - 1);
@@ -2069,7 +2069,7 @@ mod tests {
         assert!(displaced > 0, "the run of one hash was bounded");
         while idx.migrating(&g) {
             let k = format!("more{i}");
-            idx.insert(&mut w, h(k.as_bytes()), e(&k, "v"), &g);
+            insert(&idx, &mut w, &k, "v", &g);
             i += 1;
         }
         let live = idx
@@ -2147,7 +2147,7 @@ mod tests {
         let mut keys = Vec::new();
         while idx.load_old(&g).is_none() {
             let k = format!("k{i}");
-            idx.insert(&mut w, h(k.as_bytes()), e(&k, "v"), &g);
+            insert(&idx, &mut w, &k, "v", &g);
             keys.push(k);
             i += 1;
         }
@@ -2159,29 +2159,14 @@ mod tests {
         assert_eq!(old.len(), 4, "keys still in the old table");
         let len = idx.len();
         // Replace.
-        let r = idx.insert(&mut w, h(old[0].as_bytes()), e(&old[0], "new"), &g);
+        let r = insert(&idx, &mut w, &old[0], "new", &g);
         retire(r.replaced().expect("replaced in place"), &g);
-        assert_eq!(
-            idx.get(h(old[0].as_bytes()), old[0].as_bytes(), &g)
-                .unwrap()
-                .value(),
-            b"new"
-        );
+        assert_eq!(get(&idx, &old[0], &g).unwrap().value(), b"new");
         // Remove.
-        retire(
-            idx.remove(&mut w, h(old[1].as_bytes()), old[1].as_bytes(), &g)
-                .unwrap(),
-            &g,
-        );
-        assert!(
-            idx.get(h(old[1].as_bytes()), old[1].as_bytes(), &g)
-                .is_none()
-        );
+        retire(remove(&idx, &mut w, &old[1], &g).unwrap(), &g);
+        assert!(get(&idx, &old[1], &g).is_none());
         // Find by address, then evict with a ghost.
-        let e2 = Entry::clone(
-            &idx.get(h(old[2].as_bytes()), old[2].as_bytes(), &g)
-                .unwrap(),
-        );
+        let e2 = Entry::clone(&get(&idx, &old[2], &g).unwrap());
         assert!(
             idx.find_ptr(&mut w, e2.hash(), e2.as_ptr() as usize, &g)
                 .is_some()
@@ -2194,16 +2179,13 @@ mod tests {
         assert_eq!(idx.ghosts(), count_ghosts(&idx, &g));
         while idx.load_old(&g).is_some() {
             let k = format!("k{i}");
-            idx.insert(&mut w, h(k.as_bytes()), e(&k, "v"), &g);
+            insert(&idx, &mut w, &k, "v", &g);
             keys.push(k);
             i += 1;
         }
         assert_eq!(idx.ghosts(), count_ghosts(&idx, &g));
         for k in keys.iter().filter(|k| **k != old[1] && **k != old[2]) {
-            assert!(
-                idx.get(h(k.as_bytes()), k.as_bytes(), &g).is_some(),
-                "{k} lost"
-            );
+            assert!(get(&idx, k, &g).is_some(), "{k} lost");
         }
         drop(e2);
         g.flush();
@@ -2359,14 +2341,14 @@ mod tests {
         let mut i = 0;
         while idx.load(&g).buckets.len() == buckets {
             let k = format!("more{i}");
-            idx.insert(&mut w, h(k.as_bytes()), e(&k, "v"), &g);
+            insert(&idx, &mut w, &k, "v", &g);
             i += 1;
         }
         // The resize moves the old table a few buckets per write; the
         // ghosts are dropped as their buckets are.
         while idx.load_old(&g).is_some() {
             let k = format!("more{i}");
-            idx.insert(&mut w, h(k.as_bytes()), e(&k, "v"), &g);
+            insert(&idx, &mut w, &k, "v", &g);
             i += 1;
         }
         assert_eq!(idx.ghosts(), [0, 0]);
@@ -2445,7 +2427,7 @@ mod tests {
         let idx = with_readers(
             |idx, i, g| {
                 let k = format!("churn{i}");
-                if let Some(got) = idx.get(h(k.as_bytes()), k.as_bytes(), g) {
+                if let Some(got) = get(idx, &k, g) {
                     assert_eq!(got.key(), k.as_bytes());
                     assert_eq!(got.value(), b"x");
                 }

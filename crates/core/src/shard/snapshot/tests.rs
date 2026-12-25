@@ -60,10 +60,20 @@ fn hold(d: &Dir) -> Snapshot {
     Snapshot::hold(&d.file()).unwrap().expect("free")
 }
 
-fn load(d: &Dir, capacity: usize, shards: usize) -> Cache {
+fn take(d: &Dir) -> File {
+    hold(d).take().unwrap().expect("a snapshot")
+}
+
+/// A cache filled from the snapshot, and what loading it returned.
+fn try_load(d: &Dir, capacity: usize, shards: usize) -> (Cache, io::Result<Loaded>) {
     let mut c = Cache::for_tests(capacity, shards);
-    c.load(hold(d).take().unwrap().expect("a snapshot"))
-        .unwrap();
+    let r = c.load(take(d));
+    (c, r)
+}
+
+fn load(d: &Dir, capacity: usize, shards: usize) -> Cache {
+    let (c, r) = try_load(d, capacity, shards);
+    r.unwrap();
     c
 }
 
@@ -155,7 +165,7 @@ fn deadlines_hold_and_the_expired_are_not_saved() {
     // reclaimed by the crawler.
     let mut c = Cache::for_tests(8 << 20, 2);
     c.advance(100_000);
-    let file = hold(&d).take().unwrap().unwrap();
+    let file = take(&d);
     let mut header = FileHeader::read(&file).unwrap();
     header.wall -= 200_000;
     file.write_all_at(&header.encode(), 0).unwrap();
@@ -227,7 +237,7 @@ fn a_wall_clock_set_back_extends_nothing() {
     let hour = Duration::from_secs(3_600);
     for ahead in [true, false] {
         std::fs::write(d.file(), &whole).unwrap();
-        let file = hold(&d).take().unwrap().unwrap();
+        let file = take(&d);
         if ahead {
             // As a clock an hour ahead of this one would have left it.
             let mut header = FileHeader::read(&file).unwrap();
@@ -358,8 +368,8 @@ fn damaged(raw: bool, value: impl Fn(usize) -> Vec<u8>) {
         (whole.len() - PAGE as usize, true),
     ] {
         std::fs::write(d.file(), &whole[..len]).unwrap();
-        let mut c = Cache::for_tests(64 << 20, 2);
-        c.load(hold(&d).take().unwrap().unwrap()).unwrap_err();
+        let (c, r) = try_load(&d, 64 << 20, 2);
+        r.unwrap_err();
         assert_eq!(!c.is_empty(), some, "{len}");
         for i in 0..20_000 {
             assert!(c.get(&key(i)).is_none_or(|e| e.value() == value(i)));
@@ -369,8 +379,7 @@ fn damaged(raw: bool, value: impl Fn(usize) -> Vec<u8>) {
     // it is in; the rest is.
     let load = |bytes: &[u8]| {
         std::fs::write(d.file(), bytes).unwrap();
-        let mut c = Cache::for_tests(64 << 20, 2);
-        let r = c.load(hold(&d).take().unwrap().unwrap());
+        let (c, r) = try_load(&d, 64 << 20, 2);
         for i in 0..20_000 {
             assert!(c.get(&key(i)).is_none_or(|e| e.value() == value(i)));
         }
@@ -475,8 +484,8 @@ fn a_damaged_long_value_is_left_out() {
         let mut bad = whole.clone();
         bad[at] ^= 1;
         std::fs::write(d.file(), &bad).unwrap();
-        let mut c = Cache::for_tests(64 << 20, 1);
-        let l = c.load(hold(&d).take().unwrap().unwrap()).unwrap();
+        let (c, l) = try_load(&d, 64 << 20, 1);
+        let l = l.unwrap();
         assert_eq!((l.entries, l.left_out, l.damaged), (1, 0, 1), "{at}");
         assert!(c.get(b"long").is_none());
         assert_eq!(c.get(b"short").unwrap().value(), b"v");
@@ -537,8 +546,8 @@ fn a_smaller_cache_keeps_what_fits() {
         q.promote(e);
     }
     c.save(&hold(&d)).unwrap();
-    let mut c = Cache::for_tests(60 << 20, 1);
-    let loaded = c.load(hold(&d).take().unwrap().unwrap()).unwrap();
+    let (c, loaded) = try_load(&d, 60 << 20, 1);
+    let loaded = loaded.unwrap();
     assert_eq!((loaded.entries, loaded.left_out), (1, 1));
     let q = c.shards[0].q.lock();
     assert!(q.used() <= q.capacity);
@@ -557,8 +566,8 @@ fn an_overfull_shard_leaves_out_its_coldest() {
     }
     assert_eq!(c.len(), N, "just fits");
     c.save(&hold(&d)).unwrap();
-    let mut c = Cache::for_tests(16 << 20, 16);
-    let loaded = c.load(hold(&d).take().unwrap().unwrap()).unwrap();
+    let (c, loaded) = try_load(&d, 16 << 20, 16);
+    let loaded = loaded.unwrap();
     assert_eq!(loaded.entries, c.len());
     assert_eq!(loaded.entries + loaded.left_out, N);
     assert!(loaded.left_out > 0, "never spread evenly");

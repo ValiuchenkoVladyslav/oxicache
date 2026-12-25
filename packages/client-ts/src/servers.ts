@@ -8,7 +8,12 @@
  * one cluster agree on where a key lives.
  */
 import type { Server } from "./addr.js";
-import type { Change, Watcher } from "./discovery.js";
+import {
+  type Change,
+  MAX_TIMEOUT_MS,
+  unref,
+  type Watcher,
+} from "./discovery.js";
 import { Ring } from "./ring.js";
 import {
   ClosedError,
@@ -429,10 +434,8 @@ const JOIN_TIMEOUT_MS = 2_000;
 /** How long a cluster of which no server answers takes to say so, unless they
  * all fail before. */
 const OPEN_TIMEOUT_MS = 10_000;
-/** The least and the most time between two pings of a server that is not used:
- * `setTimeout` does not wait longer. */
+/** The least time between two pings of a server that is not used. */
 const RETRY_MIN_MS = 100;
-const RETRY_MAX_MS = 2 ** 31 - 1;
 
 export class Servers {
   view: View;
@@ -625,7 +628,7 @@ export class Servers {
 
   /** The servers of the zone of `seat` that `key` would go to before it. */
   passed(seat: Seat, key: Uint8Array): Seat[] {
-    const zone = this.view.zones.find((z) => z.name === seat.zone);
+    const zone = this.zoneNamed(seat.zone);
     const passed = new Set<Seat>();
     const isIt = (s: Seat) => {
       if (s.name !== seat.name) passed.add(s);
@@ -639,7 +642,7 @@ export class Servers {
    * up. `null` if there is none. */
   own(): Zone | null {
     const { zones } = this.view;
-    const given = zones.find((z) => z.name === this.zone);
+    const given = this.zoneNamed(this.zone);
     if (given !== undefined || zones.length < 2) return given ?? this.home;
     let best: Zone | null = null;
     // The first of the fastest: the home zone, before any was timed.
@@ -674,6 +677,11 @@ export class Servers {
   /** The zone whose name sorts first, up or not. */
   get home(): Zone | null {
     return this.view.zones[0] ?? null;
+  }
+
+  /** The zone called `name`, as it is by now. */
+  zoneNamed(name: string): Zone | undefined {
+    return this.view.zones.find((z) => z.name === name);
   }
 
   /** The server called `name`, if it has a place. */
@@ -725,12 +733,7 @@ export class Servers {
     } catch (e) {
       if (e instanceof MovedError) return await anew(e);
       if (isTimeout(e)) member.silent = { e, at: performance.now() };
-      if (!unreachable(e)) this.answered(member);
-      else if (
-        member.newSetback(transport) &&
-        member.failed(this.failover, isRefused(e))
-      )
-        this.dropped();
+      this.failed(member, e, transport);
       throw e;
     } finally {
       member.end();
@@ -758,6 +761,16 @@ export class Servers {
     member.answered();
   }
 
+  /** What was asked of `member`, over `used`, failed with `e`. */
+  private failed(member: Member, e: unknown, used: Transport | null): void {
+    if (!unreachable(e)) this.answered(member);
+    else if (
+      member.newSetback(used) &&
+      member.failed(this.failover, isRefused(e))
+    )
+      this.dropped();
+  }
+
   /** The place of `member`, if it is still the server that has it. */
   private seatOf(member: Member): Seat | undefined {
     const { who } = member;
@@ -780,7 +793,7 @@ export class Servers {
     } else {
       await this.settle();
     }
-    const now = this.view.zones.find((z) => z.name === zone);
+    const now = this.zoneNamed(zone);
     const next = now && this.sendsTo(now, key);
     if (!next || (next.member === member && isSame(next, seat))) return null;
     return next;
@@ -813,9 +826,7 @@ export class Servers {
     } catch (e) {
       if (e instanceof MovedError && this.failover !== null)
         m.dropOut(this.failover);
-      else if (!unreachable(e)) this.answered(m);
-      else if (m.newSetback(m.live()) && m.failed(this.failover, isRefused(e)))
-        this.dropped();
+      else this.failed(m, e, m.live());
       throw e;
     }
   }
@@ -943,7 +954,7 @@ export class Servers {
       }
     }
     // The one that has the place keeps it if nothing speaks against it.
-    const has = this.view.seats.find((s) => s.name === name)?.member;
+    const has = this.named(name)?.member;
     // biome-ignore lint/style/noNonNullAssertion: a name has a member at least
     return left.find((m) => m === has) ?? left[0]!;
   }
@@ -972,11 +983,9 @@ export class Servers {
       this.nextPing = Math.min(this.nextPing, m.askAt);
     }
     if (this.nextPing === Number.POSITIVE_INFINITY) return;
-    const ms = Math.min(Math.max(this.nextPing - now, 0), RETRY_MAX_MS);
+    const ms = Math.min(Math.max(this.nextPing - now, 0), MAX_TIMEOUT_MS);
     this.timer = setTimeout(() => this.ask(), ms);
-    // No reason for the process to stay. Where timers are numbers there is no
-    // process to keep.
-    (this.timer as { unref?: () => void }).unref?.();
+    unref(this.timer);
   }
 
   /** A request is made: send the pings that are due by now, as some runtimes

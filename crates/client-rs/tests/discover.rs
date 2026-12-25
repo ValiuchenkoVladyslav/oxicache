@@ -7,17 +7,21 @@ mod common;
 
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
-use oxicache_client::{Cluster, Dns, Error, Failover, Tcp};
+use oxicache_client::{Cluster, Dns, Error};
 use oxicache_server::Options;
-use oxicache_wire::{self as wire, Op, Status};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, UdpSocket};
+use oxicache_wire::{Op, Status};
+use parking_lot::Mutex;
+use tokio::io::AsyncWriteExt;
+use tokio::net::UdpSocket;
 use tokio::sync::oneshot;
 
-use common::{Line, Served, any, direct, line, serve, slow, until};
+use common::{
+    Line, Served, after_one, alike, any, direct, find_key, frame, line, listen, read_request,
+    refused, serve, serve_as, serve_at, slow, until, who_is,
+};
 
 const NAME: &str = "_oxicache._tcp.cache.test";
 /// Longer than any test: only a failure makes for a lookup.
@@ -52,7 +56,7 @@ impl NameServer {
             loop {
                 let (_, from) = socket.recv_from(&mut buf).await.unwrap();
                 let reply = {
-                    let mut state = state.lock().unwrap();
+                    let mut state = state.lock();
                     state.1 += 1;
                     respond(&buf, &state.0)
                 };
@@ -67,11 +71,11 @@ impl NameServer {
     }
 
     fn set(&self, records: Records) {
-        self.state.lock().unwrap().0 = records;
+        self.state.lock().0 = records;
     }
 
     fn asked(&self) -> usize {
-        self.state.lock().unwrap().1
+        self.state.lock().1
     }
 
     /// Wait until it was asked `n` more times.
@@ -138,10 +142,7 @@ fn live(c: &Cluster) -> Vec<String> {
 }
 
 fn key_on(c: &Cluster, name: &str) -> String {
-    (0..10_000)
-        .map(|i| format!("key:{i}"))
-        .find(|k| c.node_for(k) == name)
-        .unwrap()
+    find_key(|k| c.node_for(k) == name)
 }
 
 #[tokio::test]
@@ -184,10 +185,7 @@ async fn the_ring_follows_the_records() {
 /// A server that moved is followed, and keeps its keys by its name.
 #[tokio::test]
 async fn a_server_is_followed_to_another_address() {
-    let named = |name: &str| {
-        let name = format!("{name}-that-moves");
-        Served::bind_as(any(), &name, "a", Options::new(b"t".to_vec()))
-    };
+    let named = |name| serve_as(any(), &format!("{name}-that-moves"), "a");
     let (a, b, moved) = (named("a"), named("b"), named("a"));
     let ns = NameServer::of(&[&a, &b]).await;
     let cluster = Cluster::discover(ns.dns().refresh(TICK), "t")
@@ -246,13 +244,9 @@ async fn a_first_lookup_that_finds_nothing_is_an_error() {
 async fn a_failed_server_is_looked_up_at_once() {
     let (a, b, c) = (serve(), serve(), serve());
     let ns = NameServer::of(&[&a, &b]).await;
-    let failover = Failover {
-        failures: NonZeroU32::MIN,
-        retry: NEVER,
-    };
     let dns = ns.dns().refresh(Duration::MAX);
-    let cluster = Cluster::builder(dns, |_, _| Tcp::new("t"))
-        .failover(failover)
+    let cluster = alike(dns)
+        .failover(after_one(NEVER))
         .connect()
         .await
         .unwrap();
@@ -310,15 +304,11 @@ async fn a_server_that_joins_down_starts_out_of_the_ring() {
 
 /// A server that authenticates and pings but holds a GET until it is let go.
 async fn slow_server(asked: oneshot::Sender<()>, go: oneshot::Receiver<()>) -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let (listener, addr) = listen().await;
     tokio::spawn(async move {
         let mut hold = Some((asked, go));
         let (mut socket, _) = listener.accept().await.unwrap();
-        let mut header = [0u8; wire::HEADER_LEN];
-        while socket.read_exact(&mut header).await.is_ok() {
-            let (op, len) = wire::decode_header(&header);
-            socket.read_exact(&mut vec![0u8; len]).await.unwrap();
+        while let Some((op, _)) = read_request(&mut socket).await {
             let mut status = Status::Ok;
             if op == Op::Get as u8 {
                 status = Status::NotFound;
@@ -328,13 +318,13 @@ async fn slow_server(asked: oneshot::Sender<()>, go: oneshot::Receiver<()>) -> u
                 }
             }
             let reply = match op == Op::Auth as u8 {
-                true => common::who_is("slow", "a", 1),
-                false => wire::encode_header(status as u8, 0).to_vec(),
+                true => who_is("slow", "a", 1),
+                false => frame(status, b""),
             };
             socket.write_all(&reply).await.unwrap();
         }
     });
-    port
+    addr.port()
 }
 
 #[tokio::test]
@@ -362,21 +352,16 @@ async fn a_call_under_way_finishes_on_a_server_that_left() {
 /// A server that reads nothing more once it has answered AUTH and a PING, and
 /// hangs up when told to.
 async fn stuck_server(hang_up: oneshot::Receiver<()>) -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let (listener, addr) = listen().await;
     tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
-        let auth = common::who_is("stuck", "a", 1);
-        for reply in [auth, wire::encode_header(Status::Ok as u8, 0).to_vec()] {
-            let mut header = [0u8; wire::HEADER_LEN];
-            socket.read_exact(&mut header).await.unwrap();
-            let (_, len) = wire::decode_header(&header);
-            socket.read_exact(&mut vec![0u8; len]).await.unwrap();
+        for reply in [who_is("stuck", "a", 1), frame(Status::Ok, b"")] {
+            read_request(&mut socket).await.unwrap();
             socket.write_all(&reply).await.unwrap();
         }
         hang_up.await.unwrap();
     });
-    port
+    addr.port()
 }
 
 /// All the servers that ever said who they are may be gone from DNS, and those
@@ -385,15 +370,11 @@ async fn stuck_server(hang_up: oneshot::Receiver<()>) -> u16 {
 async fn a_cluster_of_servers_that_never_answered_fails_calls() {
     let (hang_up, told) = oneshot::channel();
     let stuck = stuck_server(told).await;
-    let other = Served::bind_with(any(), "b", Options::new(b"t".to_vec()));
+    let other = serve_at(any(), "b");
     let both = vec![stuck, other.addr().port()];
     let ns = NameServer::start(Records::Ports(both, 3600)).await;
     let dns = ns.dns().refresh(TICK).remove_after(NonZeroU32::MIN);
-    let c = Cluster::builder(dns, |_, _| Tcp::new("t"))
-        .zone("a")
-        .connect()
-        .await
-        .unwrap();
+    let c = alike(dns).zone("a").connect().await.unwrap();
     // The first fills the way, so that the second is not sent.
     let set = |key: &'static str, value: String| {
         let c = c.clone();
@@ -447,23 +428,18 @@ async fn a_server_that_refuses_the_token_keeps_its_zone() {
     assert!(c.set("lock", 1).if_absent().await.unwrap());
     let addr = home.stop().await;
     let home = in_zone(addr, "keeps-a", "a", "another");
-    let refused = async || {
-        matches!(
-            c.set("other", 1).if_absent().await,
-            Err(Error::Status {
-                status: Status::Unauthorized,
-                ..
-            })
-        )
+    let is_refused = async || {
+        let set = c.set("other", 1).if_absent().await;
+        set.is_err_and(|e| refused(&e, Status::Unauthorized))
     };
     let start = std::time::Instant::now();
-    while !refused().await {
+    while !is_refused().await {
         assert!(start.elapsed() < Duration::from_secs(10));
     }
     // Replaced by now, more than once.
     ns.asked_again(4).await;
     assert_eq!(c.zones(), ["a", "b"]);
-    assert!(refused().await);
+    assert!(is_refused().await);
     let copy = direct(other.addr()).await.get::<i32>("other").await;
     assert_eq!(copy.unwrap(), None);
     // And it is let back in once it takes the token.
@@ -480,19 +456,15 @@ async fn a_server_that_refuses_the_token_keeps_its_zone() {
 /// back, and gave out what it had kept.
 #[tokio::test]
 async fn a_server_that_joins_again_is_told_before_it_is_used() {
-    let bind = |zone| Served::bind_with(any(), zone, Options::new(b"t".to_vec()));
-    let (a, b) = (bind("a"), bind("b"));
+    let (a, b) = (serve_at(any(), "a"), serve_at(any(), "b"));
     let (via, set) = line(b.addr()).await;
     let via = slow(via, Duration::from_millis(200)).await;
     let records = |ports: &[u16]| Records::Ports(ports.to_vec(), 3600);
     let ns = NameServer::start(records(&[a.addr().port(), via.port()])).await;
     let dns = ns.dns().refresh(TICK).remove_after(NonZeroU32::MIN);
-    let c = Cluster::builder(dns, |_, _| Tcp::new("t"))
+    let c = alike(dns)
         .zone("b")
-        .failover(Failover {
-            failures: NonZeroU32::MIN,
-            retry: NEVER,
-        })
+        .failover(after_one(NEVER))
         .connect()
         .await
         .unwrap();
@@ -524,11 +496,8 @@ async fn a_server_is_told_at_its_new_address_what_was_lost_at_the_old() {
     let (new, _set) = line(a.addr()).await;
     let ns = NameServer::start(Records::Ports(vec![old.port()], 3600)).await;
     let dns = ns.dns().refresh(TICK).remove_after(NonZeroU32::MIN);
-    let c = Cluster::builder(dns, |_, _| Tcp::new("t"))
-        .failover(Failover {
-            failures: NonZeroU32::MIN,
-            retry: NEVER,
-        })
+    let c = alike(dns)
+        .failover(after_one(NEVER))
         .connect()
         .await
         .unwrap();

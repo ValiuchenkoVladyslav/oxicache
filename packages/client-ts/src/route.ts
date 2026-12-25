@@ -30,6 +30,7 @@
  *
  * The Rust client's `src/route.rs` does the same.
  */
+import { unref } from "./discovery.js";
 import { Changes, type Miss, Missed, type MissedKey, tag } from "./missed.js";
 import { hash } from "./ring.js";
 import type { Place, Seat, Servers, Zone } from "./servers.js";
@@ -189,6 +190,15 @@ function isMiss(reply: Reply | undefined): boolean {
   return reply === undefined || reply.status === Status.NotFound;
 }
 
+/** The answer to a request that several zones answered: the first that is not a
+ * miss, if there is one. */
+function pick(
+  replies: readonly (Reply | null | undefined)[],
+): Reply | undefined {
+  const all = replies.flatMap((reply) => reply ?? []);
+  return all.find((reply) => !isMiss(reply)) ?? all[0];
+}
+
 /** How long an answer to a TTL says is left: an entry without an end has the
  * most. */
 function left({ status, body }: Reply): number {
@@ -264,6 +274,8 @@ interface Fill {
    */
   readonly undecided: Promise<unknown>[];
 }
+
+const NO_FILLS: readonly Fill[] = [];
 
 /** What the next request for some keys waits for. */
 interface Turn {
@@ -476,7 +488,7 @@ export class ClusterTransport {
   }
 
   nodeIn(name: string, key: Bin): string | null {
-    const zone = this.zone(name);
+    const zone = this.servers.zoneNamed(name);
     return (zone && this.servers.sendsTo(zone, toBytes(key))?.name) ?? null;
   }
 
@@ -563,14 +575,13 @@ export class ClusterTransport {
         return sent;
       }
     }
-    const kind = kindOf(op);
-    if (kind !== "home") this.asked(op, key, frame);
-    switch (kind) {
+    switch (kindOf(op)) {
       case "read":
-        return this.read(op, key, frame);
+        return this.read(home, op, key, frame);
       case "write":
       case "del":
-        return this.change(op, key, frame);
+        this.asked(op, key, frame);
+        return this.change(home, op, key, frame);
       case "home": {
         const call = this.track(this.atHome(home, key, frame));
         this.deciding(key, call);
@@ -590,12 +601,11 @@ export class ClusterTransport {
   }
 
   private async read(
+    home: Zone,
     op: number,
     key: Uint8Array,
     frame: Uint8Array,
   ): Promise<Reply> {
-    const { home } = this.servers;
-    if (home === null) throw nobody();
     const [first, second] = this.reads(home, key);
     let from = first;
     let reply: Reply;
@@ -700,8 +710,7 @@ export class ClusterTransport {
       token.getBigUint64(0, true),
       copyTtl(found.until),
     );
-    if (seat !== null)
-      this.follow(seat, [{ at: 0, op: Op.LeaseSet, key, raw }], raw, null);
+    if (seat !== null) this.follow(seat, [itemOf(key, raw)], raw, null);
     return found.value;
   }
 
@@ -731,42 +740,41 @@ export class ClusterTransport {
     found: readonly (Found & { zone: Zone; key: Uint8Array })[],
     since: number,
   ): void {
-    const by = new Map<Seat, Item[]>();
+    const by = new Map<Seat, { items: Item[]; size: number }>();
     const go = (seat: Seat, items: Item[]) =>
       this.follow(seat, items, frameOf(items), null);
-    const sizes = new Map<Seat, number>();
     for (const { zone, key, value, until } of found) {
       const seat = this.servers.owner(zone, key);
       if (!seat?.member.isUp || isInteger(value)) continue;
       if (!this.changes.isSame(key, since)) continue;
       const raw = encodeAddFrame(key, value, copyTtl(until));
-      const items = by.get(seat) ?? [];
-      items.push({ at: 0, op: Op.Add, key, raw });
-      by.set(seat, items);
-      const size = (sizes.get(seat) ?? 0) + raw.length;
-      sizes.set(seat, size);
-      if (size < COPIES_SIZE) continue;
-      go(seat, items);
+      const copies = by.get(seat) ?? { items: [], size: 0 };
+      by.set(seat, copies);
+      copies.items.push(itemOf(key, raw));
+      copies.size += raw.length;
+      if (copies.size < COPIES_SIZE) continue;
+      go(seat, copies.items);
       by.delete(seat);
-      sizes.delete(seat);
     }
-    for (const [seat, items] of by) go(seat, items);
+    for (const [seat, { items }] of by) go(seat, items);
   }
 
   /** A SET, DEL, EXPIRE or PERSIST: to every zone. */
   private async change(
+    home: Zone,
     op: number,
     key: Uint8Array,
     raw: Uint8Array,
   ): Promise<Reply> {
     const { servers, confirm } = this;
     const { zones } = servers.view;
-    const [home] = zones;
-    if (home === undefined) throw nobody();
     const since = this.changes.changedAt(null, key, !isTouch(op));
     const miss = { isCopy: false, since };
-    const item = { at: 0, op, key, raw };
+    const item = itemOf(key, raw);
     const isDel = op === Op.Del;
+    // Every one is waited for: the one that fails may not be the last to delete
+    // it.
+    const needsAll = isDel && confirm === null;
     const [first, second] = this.reads(home, key);
     const waits = new Map<Zone, Promise<unknown>>();
     const replies = new Map<Zone, Reply>();
@@ -802,11 +810,9 @@ export class ClusterTransport {
       }
     }
     const all = [...waits.values()];
-    // Every one is waited for: the one that fails may not be the last to delete
-    // it.
-    if (isDel && confirm === null) await Promise.all(all);
+    if (needsAll) await Promise.all(all);
     else await waits.get(first);
-    if (failure !== null && (!isDone || (isDel && confirm === null)))
+    if (failure !== null && (!isDone || needsAll))
       throw (failure as { readonly e: unknown }).e;
     // The own zone does not have what a read would find in the other: a counter,
     // say, which only the home zone keeps.
@@ -816,11 +822,8 @@ export class ClusterTransport {
       await until(isEnough, all);
       this.confirmed(zones, (zone) => confirmed.has(zone));
     }
-    const found = [first, ...zones].flatMap((z) => replies.get(z) ?? []);
-    const answers = isDel
-      ? found
-      : [first, second].flatMap((z) => (z && replies.get(z)) ?? []);
-    return (answers.find((reply) => !isMiss(reply)) ?? answers[0]) as Reply;
+    const asked = isDel ? [first, ...zones] : [first, second];
+    return pick(asked.map((zone) => zone && replies.get(zone))) as Reply;
   }
 
   /** Throws unless as many zones have confirmed a change as are to. */
@@ -966,7 +969,7 @@ export class ClusterTransport {
     // What came after it has the zones' answers to itself.
     if (!isTaken || !isLast) return reply;
     const plain = plainSetFrame(frame);
-    const item = { at: 0, op: plain[0] as Op, key, raw: plain };
+    const item = itemOf(key, plain);
     const number = this.changes.changedAt(at.seat.name, key, true);
     const miss = { isCopy: false, since: number };
     const confirmed = new Set<string>();
@@ -985,8 +988,7 @@ export class ClusterTransport {
         }),
       );
       if (fill.since instanceof Uint8Array) {
-        const raw = fill.since;
-        this.follow(to, [{ at: 0, op: raw[0] as Op, key, raw }], raw, miss);
+        this.follow(to, [itemOf(key, fill.since)], fill.since, miss);
       }
     }
     if (this.confirm !== null) {
@@ -996,12 +998,17 @@ export class ClusterTransport {
     return reply;
   }
 
-  /** `op`, which is not decided at home, is being sent for `key`; see
+  /** The lease sets of `key` under way. */
+  private fills(key: Uint8Array): readonly Fill[] {
+    // Mostly there are none, and no name has to be made.
+    if (this.filling.size === 0) return NO_FILLS;
+    return this.filling.get(tag(key)) ?? NO_FILLS;
+  }
+
+  /** `op`, which every zone is told, is being sent for `key`; see
    * {@link filling}. */
   private asked(op: number, key: Uint8Array, frame: Uint8Array): void {
-    if (this.filling.size === 0) return;
-    if (kindOf(op) === "read") return;
-    for (const fill of this.filling.get(tag(key)) ?? []) {
+    for (const fill of this.fills(key)) {
       if (fill.since === "overtaken") continue;
       fill.since = isTouch(op) ? frame : "overtaken";
     }
@@ -1010,23 +1017,15 @@ export class ClusterTransport {
   /** `call` was sent to the home zone, which may change `key` or not:
    * {@link changed} is told before it is done. */
   private deciding(key: Uint8Array, call: Promise<unknown>): void {
-    if (this.filling.size === 0) return;
     // In the zone of the lease it comes after the LEASESET, and is answered
     // after it.
-    for (const fill of this.filling.get(tag(key)) ?? [])
+    for (const fill of this.fills(key))
       if (!fill.atHome) fill.undecided.push(settled(call));
   }
 
   /** `key` was changed in the home zone. */
   private changed(key: Uint8Array): void {
-    if (this.filling.size === 0) return;
-    for (const fill of this.filling.get(tag(key)) ?? [])
-      fill.since = "overtaken";
-  }
-
-  /** The zone called that, as it is by now. */
-  private zone(name: string): Zone | undefined {
-    return this.servers.view.zones.find((z) => z.name === name);
+    for (const fill of this.fills(key)) fill.since = "overtaken";
   }
 
   /** `seat` did not confirm `changes`. If it is up it is told at once: done when
@@ -1058,7 +1057,7 @@ export class ClusterTransport {
   ): Promise<void> {
     if (!unreachable(e) || this.servers.dead) return;
     const tried = [this.missedBy(seat, changes, miss)];
-    const zone = this.zone(seat.zone);
+    const zone = this.servers.zoneNamed(seat.zone);
     if (zone && (e instanceof MovedError || e instanceof NotSentError))
       for (const change of changes) {
         const now = this.servers.sendsTo(zone, change.key);
@@ -1076,7 +1075,7 @@ export class ClusterTransport {
     miss: Miss,
   ): (Promise<unknown> | null)[] {
     const { key } = change;
-    const zone = this.zone(seat.zone);
+    const zone = this.servers.zoneNamed(seat.zone);
     const passed = this.servers.passed(seat, key);
     // With something newer for one of them, `seat` has what is old by now.
     const isOld = passed.some((s) =>
@@ -1170,8 +1169,7 @@ export class ClusterTransport {
       tried();
       await new Promise<void>((resolve) => {
         const timer = setTimeout(resolve, REPLAY_GAP_MS);
-        // As in `Servers.keep`.
-        (timer as { unref?: () => void }).unref?.();
+        unref(timer);
       });
     }
     of.isTold = false;
@@ -1368,7 +1366,7 @@ export class ClusterTransport {
     since: number,
   ): Promise<unknown>[] {
     const { servers, changes, missed } = this;
-    const zone = this.zone(seat.zone);
+    const zone = this.servers.zoneNamed(seat.zone);
     if (zone === undefined) return [];
     const parcels = new Parcels(servers);
     for (const { key, miss } of keys) {
@@ -1406,7 +1404,7 @@ export class ClusterTransport {
     const since = performance.now();
     return before.then(() => {
       // It may be down by now, and another in its place.
-      const there = this.zone(to.seat.zone);
+      const there = this.servers.zoneNamed(to.seat.zone);
       to.seat = (there && this.servers.sendsTo(there, key)) ?? to.seat;
       const failure = this.servers.givenUp(to.seat, since);
       if (failure !== null) throw failure;
@@ -1520,7 +1518,7 @@ export class ClusterTransport {
     isThere = false,
   ): Promise<Landing> {
     const { member } = seat;
-    const keys = items.map((i) => i.key);
+    const keys = keysOf(items);
     const size = frame.length + REQUEST_SIZE;
     // One that is larger than the limit goes when nothing else is there.
     if (member.behind > 0 && member.behind + size > BEHIND_MAX) {
@@ -1565,10 +1563,7 @@ export class ClusterTransport {
   ): Promise<Reply> {
     // Nobody hears of these.
     const replies = new Replies();
-    const before = this.before(
-      seat,
-      items.map((i) => i.key),
-    );
+    const before = this.before(seat, keysOf(items));
     if (before !== null) {
       const since = performance.now();
       await before;
@@ -1627,11 +1622,7 @@ export class ClusterTransport {
             wasMoved = true;
             return this.stages(items, MOVES - 1);
           });
-          this.hold(
-            seat,
-            items.map((i) => i.key),
-            sent,
-          );
+          this.hold(seat, keysOf(items), sent);
           return sent;
         });
       } catch (e) {
@@ -1725,10 +1716,10 @@ export class ClusterTransport {
     const n = items.length;
     const { now } = this.changes;
     const again = new Parcels(servers);
-    for (const [i, item] of items.entries()) {
+    for (const item of items) {
       const { op, key, at } = item;
       // biome-ignore lint/style/noNonNullAssertion: one per item
-      const [first, second] = reads[i]!;
+      const [first, second] = reads[at]!;
       if (kindOf(op) !== "read" || second === null) continue;
       const reply = replies.at(first, at);
       if (op === Op.Ttl) {
@@ -1749,13 +1740,9 @@ export class ClusterTransport {
     const stale: Changed[] = [];
     const found: (Found & { zone: Zone; key: Uint8Array })[] = [];
     let unconfirmed: { e: unknown } | null = null;
-    const pick = (replies: readonly (Reply | null | undefined)[]) => {
-      const all = replies.flatMap((reply) => reply ?? []);
-      return all.find((reply) => !isMiss(reply)) ?? all[0];
-    };
-    const answer = ({ op, key, at }: Item, i: number): Reply | undefined => {
+    const answer = ({ op, key, at }: Item): Reply | undefined => {
       // biome-ignore lint/style/noNonNullAssertion: one per item
-      const [first, second] = reads[i]!;
+      const [first, second] = reads[at]!;
       const kind = kindOf(op);
       const reply = replies.at(first, at);
       if (kind === "read") {
@@ -1833,11 +1820,7 @@ export class ClusterTransport {
         // itself about a server that missed something.
         if (this.servers.view.zones.length > 1 || !this.missed.isEmpty) {
           const writes = items.filter(({ op }) => isToAll(op));
-          this.inTurn(
-            seat,
-            writes.map((i) => i.key),
-            landed,
-          );
+          this.inTurn(seat, keysOf(writes), landed);
         }
       } else {
         this.follow(seat, items, frameOf(items), miss);
@@ -1858,13 +1841,7 @@ export class ClusterTransport {
     const wasUp = isZoneUp(zone);
     try {
       // One that is sent anew has had its turn.
-      const before =
-        moves < MOVES
-          ? null
-          : this.before(
-              seat,
-              items.map((i) => i.key),
-            );
+      const before = moves < MOVES ? null : this.before(seat, keysOf(items));
       if (before !== null) {
         await before;
         const failure = this.servers.givenUp(seat, since);
@@ -1913,7 +1890,7 @@ export class ClusterTransport {
     moves: number,
     miss: Miss | null,
   ): Promise<null> {
-    const keys = items.map((i) => i.key);
+    const keys = keysOf(items);
     // biome-ignore lint/style/noNonNullAssertion: a parcel has an item at least
     const sent = this.servers.moved(seat, keys[0]!).then((next) => {
       if (next === null) throw e;
@@ -1939,7 +1916,7 @@ export class ClusterTransport {
     const { zone, name } = meant;
     // What is the home zone by now has no copies.
     if (miss?.isCopy && zone === this.servers.home?.name) return false;
-    const there = this.zone(zone);
+    const there = this.servers.zoneNamed(zone);
     if (there === undefined || there.seats.length === 0) return false;
     const parcels = new Parcels(this.servers);
     for (const item of items) {
@@ -1966,9 +1943,18 @@ function ttlOf(raw: Uint8Array): number {
   return Number(view.getBigUint64(HEADER_LEN + (isLease ? U64 : 0), true));
 }
 
+/** The request `raw` for `key`, as an item. */
+function itemOf(key: Uint8Array, raw: Uint8Array): Item {
+  return { at: 0, op: raw[0] as Op, key, raw };
+}
+
 /** A DEL of `key`, as an item. */
 function delOf(key: Uint8Array): Item {
-  return { at: 0, op: Op.Del, key, raw: encodeDelFrame(key) };
+  return itemOf(key, encodeDelFrame(key));
+}
+
+function keysOf(items: readonly Item[]): Uint8Array[] {
+  return items.map((i) => i.key);
 }
 
 /** The request that is `items`. */

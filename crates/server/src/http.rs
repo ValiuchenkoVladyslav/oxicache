@@ -201,17 +201,8 @@ impl Api {
                     tcp::value_bytes(&e, v, out);
                 }
             }
-            Value::Number(n) => {
-                if let Some(out) = answer.begin(200, n.len()) {
-                    out.put_slice(&n);
-                }
-            }
-            Value::Bytes(v) => {
-                let msg = tcp::over_limit(v.len());
-                if let Some(out) = answer.begin(413, msg.len()) {
-                    out.put_slice(msg.as_bytes());
-                }
-            }
+            Value::Number(n) => answer.copy(200, &n),
+            Value::Bytes(v) => answer.copy(413, tcp::over_limit(v.len()).as_bytes()),
         }
     }
 
@@ -224,9 +215,7 @@ impl Api {
             let mut slices = frame.slices();
             let first = slices.next().expect("a frame");
             if slices.next().is_none() && first.len() < INLINE_BODY {
-                if let Some(out) = answer.begin(code(first[0]), first.len() - HEADER_LEN) {
-                    out.put_slice(&first[HEADER_LEN..]);
-                }
+                answer.copy(code(first[0]), &first[HEADER_LEN..]);
                 drop(slices);
                 frame.advance(frame.len());
             } else {
@@ -293,6 +282,13 @@ mod tests {
             .start()
     }
 
+    /// The TCP front end of `cache`, on a port of its own.
+    fn serve_tcp(cache: &Arc<Cache>, opts: Options) -> Running {
+        Server::bind("127.0.0.1:0".parse().unwrap(), cache.clone(), opts)
+            .unwrap()
+            .start()
+    }
+
     const AUTH: [(&str, &str); 1] = [("Authorization", "Bearer s3cret")];
 
     /// Minimal HTTP/1.1 client: one request on `c`, returns status and body.
@@ -345,6 +341,17 @@ mod tests {
 
     async fn connect(s: &Server) -> TcpStream {
         TcpStream::connect(s.local_addr()).await.unwrap()
+    }
+
+    /// What is still to come on `c`, which the server must close within
+    /// `limit`.
+    async fn rest(c: &mut TcpStream, limit: Duration) -> Vec<u8> {
+        let mut rest = Vec::new();
+        tokio::time::timeout(limit, c.read_to_end(&mut rest))
+            .await
+            .expect("closed by the server")
+            .unwrap();
+        rest
     }
 
     #[tokio::test]
@@ -574,7 +581,7 @@ mod tests {
         let head = String::from_utf8_lossy(&buf[..n]);
         assert!(head.starts_with("HTTP/1.1 413"), "{head}");
         // A SET whose entry does not fit the cache: too large from dispatch.
-        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
+        let mut c = connect(&s).await;
         let big = vec![0u8; 2 << 20];
         let set = wire::encode_set(b"big", &big);
         assert_eq!(call(&mut c, "POST", "/set", &AUTH, &set).await.0, 413);
@@ -631,7 +638,7 @@ mod tests {
         let (st, body) = call(&mut c, "POST", "/get", &[], keys).await;
         assert_eq!((st, &body[..]), (401, &b"auth required"[..]));
         for auth in ["Bearer s3cre", "Basic s3cret", "Bearer", "Bearers3cret"] {
-            let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
+            let mut c = connect(&s).await;
             let h = [("Authorization", auth)];
             assert_eq!(
                 call(&mut c, "POST", "/get", &h, keys).await.0,
@@ -639,7 +646,7 @@ mod tests {
                 "{auth}"
             );
         }
-        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
+        let mut c = connect(&s).await;
         let right = [("Authorization", "Bearer s3cret")];
         assert_eq!(call(&mut c, "POST", "/get", &right, keys).await.0, 404);
         assert_eq!(call(&mut c, "POST", "/get", &right, keys).await.0, 404);
@@ -672,9 +679,9 @@ mod tests {
         // Refused without the token (and counted); wrong method refused.
         let mut c = connect(&s).await;
         assert_eq!(call(&mut c, "GET", "/metrics", &[], b"").await.0, 401);
-        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
+        let mut c = connect(&s).await;
         assert_eq!(call(&mut c, "POST", "/metrics", &AUTH, b"").await.0, 405);
-        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
+        let mut c = connect(&s).await;
         let set = wire::encode_set(b"k", b"v");
         assert_eq!(call(&mut c, "POST", "/set", &AUTH, &set).await.0, 200);
         assert_eq!(call(&mut c, "POST", "/get", &AUTH, b"k").await.0, 200);
@@ -723,9 +730,7 @@ mod tests {
         let cache = Arc::new(Cache::for_tests(16 << 20, 1));
         let opts = opts();
         let s = serve(&cache, opts.clone());
-        let tcp = tcp::Server::bind("127.0.0.1:0".parse().unwrap(), cache, opts)
-            .unwrap()
-            .start();
+        let tcp = serve_tcp(&cache, opts);
         let mut c = connect(&s).await;
         assert_eq!(call(&mut c, "GET", "/hotkeys", &[], b"").await.0, 401);
         let mut c = connect(&s).await;
@@ -742,7 +747,7 @@ mod tests {
             f.extend_from_slice(body);
             f
         };
-        let mut t = TcpStream::connect(tcp.local_addr()).await.unwrap();
+        let mut t = connect(&tcp).await;
         let mut head = [0; wire::HEADER_LEN];
         t.write_all(&frame(Op::Auth, b"s3cret")).await.unwrap();
         t.read_exact(&mut head).await.unwrap();
@@ -759,7 +764,7 @@ mod tests {
 
         // Nor does what a peer without the token asks for.
         for _ in 0..1500 {
-            let mut t = TcpStream::connect(tcp.local_addr()).await.unwrap();
+            let mut t = connect(&tcp).await;
             t.write_all(&frame(Op::Get, b"evil")).await.unwrap();
             t.read_exact(&mut head).await.unwrap();
             assert_eq!(wire::decode_header(&head).0, Status::Unauthorized as u8);
@@ -778,15 +783,11 @@ mod tests {
     #[tokio::test]
     async fn shutdown_closes_idle_keepalive_connections() {
         let s = server();
-        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
+        let mut c = connect(&s).await;
         assert_eq!(call(&mut c, "POST", "/ping", &AUTH, b"").await.0, 200);
         let run = std::thread::spawn(move || s.shutdown());
         // Closed by the stop, well before the drain timeout would abort it.
-        let mut rest = Vec::new();
-        tokio::time::timeout(Duration::from_secs(1), c.read_to_end(&mut rest))
-            .await
-            .expect("an idle keep-alive connection is closed by graceful shutdown")
-            .unwrap();
+        let rest = rest(&mut c, Duration::from_secs(1)).await;
         assert!(rest.is_empty());
         drop(c);
         run.join().unwrap();
@@ -797,7 +798,7 @@ mod tests {
     #[tokio::test]
     async fn shutdown_answers_the_request_in_progress() {
         let s = server();
-        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
+        let mut c = connect(&s).await;
         c.write_all(b"POST /ping HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer s3cret\r\nContent-Length: 2\r\n\r\nh")
             .await
             .unwrap();
@@ -805,11 +806,7 @@ mod tests {
         let run = std::thread::spawn(move || s.shutdown());
         tokio::time::sleep(Duration::from_millis(50)).await;
         c.write_all(b"i").await.unwrap();
-        let mut rest = Vec::new();
-        tokio::time::timeout(Duration::from_secs(1), c.read_to_end(&mut rest))
-            .await
-            .expect("closed after the answer")
-            .unwrap();
+        let rest = rest(&mut c, Duration::from_secs(1)).await;
         let raw = String::from_utf8(rest).unwrap();
         assert!(
             raw.starts_with("HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n"),
@@ -824,15 +821,11 @@ mod tests {
     async fn a_closed_peer_frees_its_slot_at_once() {
         let s = server();
         for _ in 0..3 {
-            let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
+            let mut c = connect(&s).await;
             c.write_all(b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n")
                 .await
                 .unwrap();
-            let mut rest = Vec::new();
-            tokio::time::timeout(Duration::from_secs(1), c.read_to_end(&mut rest))
-                .await
-                .expect("closed after the answer")
-                .unwrap();
+            let rest = rest(&mut c, Duration::from_secs(1)).await;
             assert!(String::from_utf8_lossy(&rest).starts_with("HTTP/1.1 200 "));
             drop(c);
             let start = std::time::Instant::now();
@@ -868,11 +861,7 @@ mod tests {
         ] {
             let mut c = connect(&s).await;
             assert_eq!(call(&mut c, method, path, headers, body).await.0, code);
-            let mut rest = Vec::new();
-            tokio::time::timeout(Duration::from_secs(5), c.read_to_end(&mut rest))
-                .await
-                .expect("closed by the server")
-                .unwrap();
+            let rest = rest(&mut c, Duration::from_secs(5)).await;
             assert!(rest.is_empty(), "{method} {path}");
         }
         // With the token the connection stays open across requests.
@@ -891,11 +880,7 @@ mod tests {
         let mut c = connect(&s).await;
         assert_eq!(call(&mut c, "POST", "/ping", &AUTH, b"").await.0, 200);
         let start = std::time::Instant::now();
-        let mut rest = Vec::new();
-        tokio::time::timeout(Duration::from_secs(5), c.read_to_end(&mut rest))
-            .await
-            .expect("closed by the server")
-            .unwrap();
+        let rest = rest(&mut c, Duration::from_secs(5)).await;
         assert!(rest.is_empty());
         assert!(start.elapsed() >= Duration::from_millis(150), "not before");
     }
@@ -904,12 +889,10 @@ mod tests {
     async fn connection_limit_is_shared_with_the_tcp_front_end() {
         let opts = opts().max_connections(NonZeroUsize::MIN);
         let cache = Arc::new(Cache::for_tests(1 << 20, 1));
-        let t = tcp::Server::bind("127.0.0.1:0".parse().unwrap(), cache.clone(), opts.clone())
-            .unwrap()
-            .start();
+        let t = serve_tcp(&cache, opts.clone());
         let h = serve(&cache, opts);
         // One TCP connection uses up the whole budget...
-        let mut over_tcp = TcpStream::connect(t.local_addr()).await.unwrap();
+        let mut over_tcp = connect(&t).await;
         over_tcp
             .write_all(&wire::encode_header(Op::Auth as u8, 6))
             .await
@@ -919,7 +902,7 @@ mod tests {
         over_tcp.read_exact(&mut hdr).await.unwrap();
         assert_eq!(h.open_connections(), 1);
         // ...so HTTP is not answered until it closes.
-        let mut c = TcpStream::connect(h.local_addr()).await.unwrap();
+        let mut c = connect(&h).await;
         c.write_all(b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n")
             .await
             .unwrap();
@@ -943,9 +926,7 @@ mod tests {
     async fn freed_slots_go_to_the_front_ends_in_the_order_they_waited() {
         let opts = opts().max_connections(NonZeroUsize::MIN);
         let cache = Arc::new(Cache::for_tests(1 << 20, 1));
-        let t = tcp::Server::bind("127.0.0.1:0".parse().unwrap(), cache.clone(), opts.clone())
-            .unwrap()
-            .start();
+        let t = serve_tcp(&cache, opts.clone());
         let h = serve(&cache, opts);
         let auth = |c: TcpStream| async move {
             let mut c = c;
@@ -956,7 +937,7 @@ mod tests {
             c
         };
         let mut hdr = [0u8; wire::HEADER_LEN];
-        let mut first = auth(TcpStream::connect(t.local_addr()).await.unwrap()).await;
+        let mut first = auth(connect(&t).await).await;
         first.read_exact(&mut hdr).await.unwrap();
         // HTTP waits first, then a second TCP connection. The blank line
         // ahead of its request (which a server ignores, RFC 9112 2.2) gets
@@ -964,7 +945,7 @@ mod tests {
         let mut over_http = connect(&h).await;
         over_http.write_all(b"\r\n").await.unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
-        let mut second = auth(TcpStream::connect(t.local_addr()).await.unwrap()).await;
+        let mut second = auth(connect(&t).await).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
         drop(first);
         let (st, _) = tokio::time::timeout(
@@ -1006,11 +987,7 @@ mod tests {
             .write_all(b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n")
             .await
             .unwrap();
-        let mut rest = Vec::new();
-        tokio::time::timeout(Duration::from_secs(5), plain.read_to_end(&mut rest))
-            .await
-            .expect("closed by the server")
-            .unwrap();
+        let rest = rest(&mut plain, Duration::from_secs(5)).await;
         assert!(
             !rest.starts_with(b"HTTP/"),
             "{}",
@@ -1026,7 +1003,7 @@ mod tests {
         let mut rest = Vec::new();
         c.read_to_end(&mut rest).await.unwrap();
         assert!(String::from_utf8_lossy(&rest).starts_with("HTTP/1.1 400"));
-        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
+        let mut c = connect(&s).await;
         assert_eq!(call(&mut c, "GET", "/health", &[], b"").await.0, 200);
     }
 }

@@ -10,6 +10,7 @@ description = "Binary wire format shared by the oxicache server and client"
 
 [dependencies]
 bytes.workspace = true
+parking_lot.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, optional = true }
 libc = "0.2"

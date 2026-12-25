@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use oxicache_core::{Cache, slab_usage, spawn_crawler};
 use oxicache_server::{Options, Server};
-use oxicache_wire::{Op, encode_set};
+use oxicache_wire::{Op, encode_header, encode_set};
 
 const KEYS: u32 = 4000;
 
@@ -17,8 +17,7 @@ const KEYS: u32 = 4000;
 fn ask(c: &mut TcpStream, op: Op, bodies: impl Iterator<Item = Vec<u8>>) {
     let (mut out, mut n) = (Vec::new(), 0);
     for body in bodies {
-        out.push(op as u8);
-        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&encode_header(op as u8, body.len()));
         out.extend_from_slice(&body);
         n += 1;
     }

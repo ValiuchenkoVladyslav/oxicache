@@ -93,10 +93,7 @@ struct Slot {
 impl Slot {
     /// Take a free slot, or push a new one.
     fn acquire() -> &'static Slot {
-        let mut p = SLOTS.load(Acquire);
-        while !p.is_null() {
-            // SAFETY: slots are leaked, never freed.
-            let s = unsafe { &*p };
+        for s in slots() {
             if !s.in_use.load(Relaxed)
                 && s.in_use
                     .compare_exchange(false, true, Acquire, Relaxed)
@@ -104,7 +101,6 @@ impl Slot {
             {
                 return s;
             }
-            p = s.next.load(Relaxed);
         }
         let s: &'static Slot = Box::leak(Box::new(Slot {
             epoch: AtomicU64::new(0),
@@ -123,6 +119,14 @@ impl Slot {
     }
 }
 
+/// Every slot, newest first.
+#[inline]
+fn slots() -> impl Iterator<Item = &'static Slot> {
+    // SAFETY: slots are leaked, never freed.
+    let at = |p: *mut Slot| unsafe { p.as_ref() };
+    std::iter::successors(at(SLOTS.load(Acquire)), move |s| at(s.next.load(Relaxed)))
+}
+
 /// Move the global epoch on from `e` if every pinned thread has seen it.
 /// The caller read `e` before a `SeqCst` fence, which pairs with the fence
 /// every pin makes after writing its slot: a pin the slot reads miss made
@@ -131,15 +135,11 @@ impl Slot {
 /// could be an epoch newer than the slots seen here. Returns the global
 /// epoch after the attempt.
 fn try_advance(e: u64) -> u64 {
-    let mut p = SLOTS.load(Acquire);
-    while !p.is_null() {
-        // SAFETY: slots are leaked, never freed.
-        let s = unsafe { &*p };
+    for s in slots() {
         let w = s.epoch.load(Relaxed);
         if w & 1 == 1 && w >> 1 != e {
             return e;
         }
-        p = s.next.load(Relaxed);
     }
     // What the pinned threads did before they last pinned happens before
     // anything freed under the new epoch.
@@ -205,6 +205,16 @@ impl Items {
         Self {
             words: vec![word_of(value)],
             drop: drop_all::<T>,
+        }
+    }
+
+    /// Take the values, to seal them; it goes on empty, for the same type,
+    /// with one of the `spare` vectors.
+    #[inline]
+    fn take(&mut self, spare: &mut Vec<Vec<Word>>) -> Self {
+        Self {
+            words: mem::replace(&mut self.words, spare.pop().unwrap_or_default()),
+            drop: self.drop,
         }
     }
 
@@ -374,20 +384,15 @@ impl Local {
     #[cold]
     #[inline(never)]
     fn seal_open(&self) {
-        // SAFETY: only this thread touches it.
-        let sealed = unsafe { &mut *self.sealed.get() };
-        sealed.push_back(Bag::seal_now(self.take_open()));
-    }
-
-    /// The open bag's values; it goes on empty, for the same type.
-    #[inline]
-    fn take_open(&self) -> Items {
         // SAFETY: only this thread touches these.
-        let (open, spare) = unsafe { (&mut *self.open.get(), &mut *self.spare.get()) };
-        Items {
-            words: mem::replace(&mut open.words, spare.pop().unwrap_or_default()),
-            drop: open.drop,
-        }
+        let (open, sealed, spare) = unsafe {
+            (
+                &mut *self.open.get(),
+                &mut *self.sealed.get(),
+                &mut *self.spare.get(),
+            )
+        };
+        sealed.push_back(Bag::seal_now(open.take(spare)));
     }
 
     /// Seal the open bag, move the epoch on if possible, and drop every
@@ -413,10 +418,7 @@ impl Local {
         fence(SeqCst);
         let e = EPOCH.0.load(Relaxed);
         if !open.words.is_empty() {
-            let items = Items {
-                words: mem::replace(&mut open.words, spare.pop().unwrap_or_default()),
-                drop: open.drop,
-            };
+            let items = open.take(spare);
             sealed.push_back(Bag { epoch: e, items });
         }
         let global = try_advance(seen);
@@ -638,6 +640,19 @@ mod tests {
         }
     }
 
+    /// Flush until `n` values are dropped. Other tests may hold pins for a
+    /// while, so it tries for long.
+    fn flush_until(dropped: &AtomicUsize, n: usize) {
+        for _ in 0..100_000 {
+            if dropped.load(Relaxed) == n {
+                break;
+            }
+            pin().flush();
+            std::thread::yield_now();
+        }
+        assert_eq!(dropped.load(Relaxed), n);
+    }
+
     /// A thread that lets go of its pin has all that it retired freed by
     /// [`drain`], and is pinned again after it, which `drain` waits for in
     /// others for no longer than it is told.
@@ -769,15 +784,7 @@ mod tests {
             }
             g.flush();
         }
-        // Other tests may hold pins for a while: keep flushing.
-        for _ in 0..100_000 {
-            if dropped.load(Relaxed) == 10 {
-                break;
-            }
-            pin().flush();
-            std::thread::yield_now();
-        }
-        assert_eq!(dropped.load(Relaxed), 10);
+        flush_until(&dropped, 10);
     }
 
     /// A value retired while another thread is pinned is not freed until
@@ -803,14 +810,7 @@ mod tests {
         assert_eq!(dropped.load(Relaxed), 0, "the reader may still see it");
         release_tx.send(()).unwrap();
         reader.join().unwrap();
-        for _ in 0..100_000 {
-            if dropped.load(Relaxed) == 1 {
-                break;
-            }
-            pin().flush();
-            std::thread::yield_now();
-        }
-        assert_eq!(dropped.load(Relaxed), 1);
+        flush_until(&dropped, 1);
     }
 
     /// What an exiting thread could not free is freed by a later flush on
@@ -828,31 +828,17 @@ mod tests {
         })
         .join()
         .unwrap();
-        for _ in 0..100_000 {
-            if dropped.load(Relaxed) == 5 {
-                break;
-            }
-            pin().flush();
-            std::thread::yield_now();
-        }
-        assert_eq!(dropped.load(Relaxed), 5);
-        let count = || {
-            let mut n = 0;
-            let mut p = SLOTS.load(Acquire);
-            while !p.is_null() {
-                n += 1;
-                // SAFETY: slots are never freed, only reused.
-                p = unsafe { &*p }.next.load(Relaxed);
-            }
-            n
-        };
-        let before = count();
+        flush_until(&dropped, 5);
+        let before = slots().count();
         for _ in 0..50 {
             std::thread::spawn(|| drop(pin())).join().unwrap();
         }
         // Tests running alongside take slots too; without reuse this would
         // be 50 more.
-        assert!(count() < before + 25, "slots of exited threads are reused");
+        assert!(
+            slots().count() < before + 25,
+            "slots of exited threads are reused"
+        );
     }
 
     /// A guard that a thread-local keeps past its thread's own state would

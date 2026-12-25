@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
+use clap::builder::RangedU64ValueParser;
 use clap::{Parser, Subcommand};
 use oxicache_client::{Batch, Cluster, Expiry, Reply, ServerName, Slot, Tcp, Tls};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -151,26 +152,26 @@ enum Cmd {
     },
 }
 
+fn at_least_one() -> RangedU64ValueParser<usize> {
+    RangedU64ValueParser::new().range(1..)
+}
+
 #[derive(clap::Args)]
 struct BenchOpts {
     /// Concurrent connections.
-    #[arg(long, default_value_t = 8,
-          value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
+    #[arg(long, default_value_t = 8, value_parser = at_least_one())]
     conns: usize,
     /// In-flight requests per connection.
-    #[arg(long, default_value_t = 16,
-          value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
+    #[arg(long, default_value_t = 16, value_parser = at_least_one())]
     pipeline: usize,
     /// Keys per request.
-    #[arg(long, default_value_t = 16,
-          value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
+    #[arg(long, default_value_t = 16, value_parser = at_least_one())]
     batch: usize,
     /// Value size in bytes.
     #[arg(long, default_value_t = 128)]
     value_size: usize,
     /// Key space size.
-    #[arg(long, default_value_t = 100_000,
-          value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
+    #[arg(long, default_value_t = 100_000, value_parser = at_least_one())]
     keys: usize,
     /// Fraction of requests that are sets (rest are gets).
     #[arg(long, default_value_t = 0.1, value_parser = parse_ratio)]
@@ -334,6 +335,19 @@ async fn each<I, T: Reply>(
     Ok(slots.into_iter().map(|s| out.get(s)).collect())
 }
 
+/// Runs a command on `keys`, as [`each`] does, and prints what `show` makes of
+/// each one's answer.
+async fn on_keys<T: Reply>(
+    client: &Cluster,
+    keys: &[String],
+    one: impl AsyncFnOnce(&String) -> oxicache_client::Result<T>,
+    add: impl Fn(&mut Batch, &String) -> Slot<T>,
+    show: impl Fn(T) -> String,
+) -> Result<()> {
+    let answers = each(client, keys, one, |b, k| Ok(add(b, k))).await?;
+    report(keys, answers, show)
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     // Not returned from here, which would print it as `Debug` does.
@@ -384,65 +398,42 @@ async fn run() -> Result<()> {
         return Err(format!("{}: no address", args.addr).into());
     }
     let tls = tls_for(host, args.tls_ca.as_deref())?;
-    let mut last = None;
-    let mut connected = None;
-    for a in &addrs {
-        match connect(a, tls.as_ref(), token).await {
-            Ok(c) => {
-                connected = Some((a, c));
-                break;
-            }
-            // Only an address nobody answered on is worth skipping: a
-            // server that answered (a refused token, say) is the server.
-            Err(e @ (oxicache_client::Error::Io(_) | oxicache_client::Error::Closed)) => {
-                last = Some(e);
-            }
-            Err(e) => return Err(e.into()),
-        }
-    }
-    let Some((addr, client)) = connected else {
-        return Err(last.expect("at least one address").into());
-    };
+    let (addr, client) = connect_any(&addrs, tls.as_ref(), token).await?;
     match args.cmd {
         Cmd::Get { keys } => {
-            let vals = each(
+            on_keys(
                 &client,
                 &keys,
                 async |k| client.get(k).await,
-                |b, k| Ok(b.get(k)),
+                |b, k| b.get(k),
+                show_value,
             )
             .await?;
-            report(&keys, vals, show_value)?;
         }
         Cmd::Getdel { keys } => {
-            let vals = each(
+            on_keys(
                 &client,
                 &keys,
                 async |k| client.getdel(k).await,
-                |b, k| Ok(b.getdel(k)),
+                |b, k| b.getdel(k),
+                show_value,
             )
             .await?;
-            report(&keys, vals, show_value)?;
         }
         Cmd::Set { ttl, early, kv } => {
             // Values are stored as MessagePack strings.
             let pairs = pairs(&kv);
             // A window of zero (none given) is sent as a plain SETEX.
+            let early = early.unwrap_or_default();
             let set = each(
                 &client,
                 &pairs,
                 async |&(k, v)| match ttl {
-                    Some(ttl) => {
-                        client
-                            .set(k, v)
-                            .ex(ttl)
-                            .early(early.unwrap_or_default())
-                            .await
-                    }
+                    Some(ttl) => client.set(k, v).ex(ttl).early(early).await,
                     None => client.set(k, v).await,
                 },
                 |b, &(k, v)| match ttl {
-                    Some(ttl) => b.set_ex_early(k, v, ttl, early.unwrap_or_default()),
+                    Some(ttl) => b.set_ex_early(k, v, ttl, early),
                     None => b.set(k, v),
                 },
             )
@@ -458,22 +449,19 @@ async fn run() -> Result<()> {
         Cmd::Add { ttl, early, kv } => {
             // Values are stored as MessagePack strings, as for `set`.
             let pairs = pairs(&kv);
+            let early = early.unwrap_or_default();
             let stored = each(
                 &client,
                 &pairs,
-                async |&(k, v)| match ttl {
-                    Some(ttl) => {
-                        client
-                            .set(k, v)
-                            .ex(ttl)
-                            .early(early.unwrap_or_default())
-                            .if_absent()
-                            .await
+                async |&(k, v)| {
+                    let add = client.set(k, v).if_absent();
+                    match ttl {
+                        Some(ttl) => add.ex(ttl).early(early).await,
+                        None => add.await,
                     }
-                    None => client.set(k, v).if_absent().await,
                 },
                 |b, &(k, v)| match ttl {
-                    Some(ttl) => b.add_ex_early(k, v, ttl, early.unwrap_or_default()),
+                    Some(ttl) => b.add_ex_early(k, v, ttl, early),
                     None => b.add(k, v),
                 },
             )
@@ -482,84 +470,80 @@ async fn run() -> Result<()> {
             report(keys, stored, show_flag("stored", "exists"))?;
         }
         Cmd::Del { keys } => {
-            let flags = each(
+            on_keys(
                 &client,
                 &keys,
                 async |k| client.del(k).await,
-                |b, k| Ok(b.del(k)),
+                |b, k| b.del(k),
+                show_flag("deleted", "(nil)"),
             )
             .await?;
-            report(&keys, flags, show_flag("deleted", "(nil)"))?;
         }
         Cmd::Expire { ttl, keys } => {
-            let flags = each(
+            on_keys(
                 &client,
                 &keys,
                 async |k| client.expire(k, ttl).await,
-                |b, k| Ok(b.expire(k, ttl)),
+                |b, k| b.expire(k, ttl),
+                show_flag("updated", "(nil)"),
             )
             .await?;
-            report(&keys, flags, show_flag("updated", "(nil)"))?;
         }
         Cmd::Persist { keys } => {
-            let flags = each(
+            on_keys(
                 &client,
                 &keys,
                 async |k| client.persist(k).await,
-                |b, k| Ok(b.persist(k)),
+                |b, k| b.persist(k),
+                show_flag("persisted", "(nil)"),
             )
             .await?;
-            report(&keys, flags, show_flag("persisted", "(nil)"))?;
         }
         Cmd::Ttl { keys } => {
-            let left = each(
+            on_keys(
                 &client,
                 &keys,
                 async |k| client.ttl(k).await,
-                |b, k| Ok(b.ttl(k)),
+                |b, k| b.ttl(k),
+                |l| match l {
+                    Some(Expiry::In(d)) => format!("{}ms", d.as_millis()),
+                    Some(Expiry::Never) => "no expiry".into(),
+                    None => "(nil)".into(),
+                },
             )
             .await?;
-            report(&keys, left, |l| match l {
-                Some(Expiry::In(d)) => format!("{}ms", d.as_millis()),
-                Some(Expiry::Never) => "no expiry".into(),
-                None => "(nil)".into(),
-            })?;
         }
         Cmd::Incr { by, ttl, keys } => {
-            let sums = each(
+            on_keys(
                 &client,
                 &keys,
                 async |k| match ttl {
                     Some(ttl) => client.incr(k, by).ex(ttl).await,
                     None => client.incr(k, by).await,
                 },
-                |b, k| {
-                    Ok(match ttl {
-                        Some(ttl) => b.incr_ex(k, by, ttl),
-                        None => b.incr(k, by),
-                    })
+                |b, k| match ttl {
+                    Some(ttl) => b.incr_ex(k, by, ttl),
+                    None => b.incr(k, by),
                 },
+                |n| n.to_string(),
             )
             .await?;
-            report(&keys, sums, |n| n.to_string())?;
         }
         Cmd::Decr { by, ttl, keys } => {
-            let left = each(
+            on_keys(
                 &client,
                 &keys,
                 async |k| match ttl {
                     Some(ttl) => client.decr(k, by).ex(ttl).await,
                     None => client.decr(k, by).await,
                 },
-                |b, k| {
-                    Ok(match ttl {
-                        Some(ttl) => b.decr_ex(k, by, ttl),
-                        None => b.decr(k, by),
-                    })
+                |b, k| match ttl {
+                    Some(ttl) => b.decr_ex(k, by, ttl),
+                    None => b.decr(k, by),
                 },
+                |n| n.to_string(),
             )
             .await?;
-            report(&keys, left, |n| n.to_string())?;
         }
         Cmd::Bench(opts) => {
             drop(client);
@@ -633,6 +617,17 @@ async fn report_at(
     }
 }
 
+/// Read some more of a response that is not all there yet.
+async fn read_more(s: &mut (impl AsyncRead + Unpin), buf: &mut Vec<u8>) -> Result<()> {
+    if buf.len() > MAX_REPORT {
+        return Err("response too large".into());
+    }
+    if s.read_buf(buf).await? == 0 {
+        return Err("the server closed the connection mid-response".into());
+    }
+    Ok(())
+}
+
 /// Send `req` and read one response: its status and `content-length` body
 /// (the server frames every response that way).
 async fn http_get<S: AsyncRead + AsyncWrite + Unpin>(
@@ -642,38 +637,28 @@ async fn http_get<S: AsyncRead + AsyncWrite + Unpin>(
     s.write_all(req).await?;
     s.flush().await?;
     let mut buf = Vec::with_capacity(4 << 10);
-    let mut want: Option<(usize, usize)> = None; // (body start, body length)
-    loop {
-        if let Some((start, len)) = want
-            && buf.len() >= start + len
-        {
-            break;
+    let head_end = loop {
+        read_more(&mut s, &mut buf).await?;
+        if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break end;
         }
-        if buf.len() > MAX_REPORT {
-            return Err("response too large".into());
-        }
-        if s.read_buf(&mut buf).await? == 0 {
-            return Err("the server closed the connection mid-response".into());
-        }
-        if want.is_none()
-            && let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n")
-        {
-            let head = std::str::from_utf8(&buf[..end]).map_err(|_| "bad response")?;
-            let len = head
-                .lines()
-                .skip(1)
-                .find_map(|l| {
-                    let (k, v) = l.split_once(':')?;
-                    k.trim()
-                        .eq_ignore_ascii_case("content-length")
-                        .then(|| v.trim())
-                })
-                .and_then(|v| v.parse().ok())
-                .ok_or("response without a content-length")?;
-            want = Some((end + 4, len));
-        }
+    };
+    let head = std::str::from_utf8(&buf[..head_end]).map_err(|_| "bad response")?;
+    let len: usize = head
+        .lines()
+        .skip(1)
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.trim()
+                .eq_ignore_ascii_case("content-length")
+                .then(|| v.trim())
+        })
+        .and_then(|v| v.parse().ok())
+        .ok_or("response without a content-length")?;
+    let start = head_end + 4;
+    while buf.len() < start + len {
+        read_more(&mut s, &mut buf).await?;
     }
-    let (start, len) = want.expect("set before the loop ends");
     let status = std::str::from_utf8(&buf[..start])
         .ok()
         .and_then(|h| h.split(' ').nth(1)?.parse().ok())
@@ -753,6 +738,28 @@ async fn connect(addr: &str, tls: Option<&Tls>, token: &[u8]) -> oxicache_client
     }
     let builder = Cluster::builder([addr], move |_, _| tcp.clone());
     builder.connect().await
+}
+
+/// [`connect`] to the first of `addrs` (at least one) that answers, and which
+/// it was.
+async fn connect_any<'a>(
+    addrs: &'a [String],
+    tls: Option<&Tls>,
+    token: &[u8],
+) -> oxicache_client::Result<(&'a str, Cluster)> {
+    let mut last = None;
+    for addr in addrs {
+        match connect(addr, tls, token).await {
+            Ok(client) => return Ok((addr, client)),
+            // Only an address nobody answered on is worth skipping: a
+            // server that answered (a refused token, say) is the server.
+            Err(e @ (oxicache_client::Error::Io(_) | oxicache_client::Error::Closed)) => {
+                last = Some(e);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last.expect("at least one address"))
 }
 
 /// The bench's `keyspace` keys, `bench:` and a zero-padded index, laid

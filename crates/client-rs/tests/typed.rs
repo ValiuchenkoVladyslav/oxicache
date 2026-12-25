@@ -1,22 +1,16 @@
-use std::collections::BTreeMap;
 mod common;
 
-use std::num::NonZeroUsize;
-use std::sync::Arc;
+use std::collections::BTreeMap;
 
 use oxicache_client::{Batch, Cluster, Error};
-use oxicache_server::{Cache, Options, Running, Server};
+use oxicache_server::{Running, Server};
+use oxicache_wire::Status;
 use serde::{Deserialize, Serialize};
 
+use common::{any, cache, frame, listen, opts, read_request, refused, who};
+
 async fn start() -> (Running, Cluster) {
-    let cache = Arc::new(Cache::new(
-        NonZeroUsize::new(64 << 20).unwrap(),
-        NonZeroUsize::new(2).unwrap(),
-    ));
-    let opts = Options::new(b"t".to_vec());
-    let server = Server::bind("127.0.0.1:0".parse().unwrap(), cache, opts)
-        .unwrap()
-        .start();
+    let server = Server::bind(any(), cache(64, 2), opts()).unwrap().start();
     let client = Cluster::connect([server.local_addr()], "t").await.unwrap();
     (server, client)
 }
@@ -119,8 +113,8 @@ async fn mixed_batch_answers_each_item_in_order() {
 
     // Slots are Copy: an answer can be read twice.
     assert_eq!(out.get(user).unwrap().map(|u| u.id), Some(7));
-    assert_eq!(out.status(0), Some(oxicache_wire::Status::Ok));
-    assert_eq!(out.status(2), Some(oxicache_wire::Status::NotFound));
+    assert_eq!(out.status(0), Some(Status::Ok));
+    assert_eq!(out.status(2), Some(Status::NotFound));
     assert_eq!(out.status(8), None);
 }
 
@@ -150,17 +144,8 @@ async fn refused_item_does_not_hide_the_others() {
     out.get(small).unwrap();
     out.get(after).unwrap();
     let err = out.get(huge).unwrap_err();
-    assert!(
-        matches!(
-            &err,
-            Error::Status {
-                status: oxicache_wire::Status::TooLarge,
-                ..
-            }
-        ),
-        "{err}"
-    );
-    assert_eq!(out.status(1), Some(oxicache_wire::Status::TooLarge));
+    assert!(refused(&err, Status::TooLarge), "{err}");
+    assert_eq!(out.status(1), Some(Status::TooLarge));
     assert_eq!(c.get::<String>("small").await.unwrap(), Some("v".into()));
     assert_eq!(c.get::<String>("after").await.unwrap(), Some("w".into()));
     assert_eq!(c.get::<String>("huge").await.unwrap(), None);
@@ -302,30 +287,17 @@ async fn too_many_items_are_refused_before_sending() {
 /// reported as a count mismatch, not a panic.
 #[tokio::test]
 async fn wrong_count_from_server_is_an_error() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     async fn scripted(reply: Vec<u8>) -> (std::net::SocketAddr, Scripted) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+        let (listener, addr) = listen().await;
         let (hold, held) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(async move {
             let (mut s, _) = listener.accept().await.unwrap();
             // Accept AUTH and the opening PING, then answer the request with the script.
-            for reply in [
-                common::who(addr),
-                oxicache_wire::encode_header(0, 0).to_vec(),
-            ] {
-                let mut hdr = [0u8; 5];
-                s.read_exact(&mut hdr).await.unwrap();
-                let mut body = vec![0u8; oxicache_wire::decode_header(&hdr).1];
-                s.read_exact(&mut body).await.unwrap();
+            for reply in [who(addr), frame(Status::Ok, b""), reply] {
+                read_request(&mut s).await.unwrap();
                 s.write_all(&reply).await.unwrap();
             }
-            let mut hdr = [0u8; 5];
-            s.read_exact(&mut hdr).await.unwrap();
-            let mut body = vec![0u8; oxicache_wire::decode_header(&hdr).1];
-            s.read_exact(&mut body).await.unwrap();
-            s.write_all(&reply).await.unwrap();
-            s.flush().await.unwrap();
             let _ = held.await;
         });
         (addr, Scripted { hold, task })
@@ -341,8 +313,7 @@ async fn wrong_count_from_server_is_an_error() {
         }
     }
     // Zero answers for two items.
-    let mut reply = oxicache_wire::encode_header(0, 4).to_vec();
-    reply.extend_from_slice(&0u32.to_le_bytes());
+    let reply = frame(Status::Ok, &0u32.to_le_bytes());
     let (addr, fake) = scripted(reply).await;
     let c = Cluster::connect([addr], "t").await.unwrap();
     let mut b = Batch::new();
@@ -352,9 +323,8 @@ async fn wrong_count_from_server_is_an_error() {
     assert_eq!(err.to_string(), "server answered 0 items for a batch of 2");
     fake.finish().await;
     // One answer for two items.
-    let mut reply = oxicache_wire::encode_header(0, 9).to_vec();
-    reply.extend_from_slice(&1u32.to_le_bytes());
-    reply.extend_from_slice(&oxicache_wire::encode_header(0, 0));
+    let one = [&1u32.to_le_bytes()[..], &frame(Status::Ok, b"")].concat();
+    let reply = frame(Status::Ok, &one);
     let (addr, fake) = scripted(reply).await;
     let c = Cluster::connect([addr], "t").await.unwrap();
     let mut b = Batch::new();

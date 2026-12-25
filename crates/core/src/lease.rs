@@ -251,12 +251,17 @@ impl Table {
 mod tests {
     use super::*;
 
+    fn won(g: Grant) -> u64 {
+        let Grant::Won(token) = g else {
+            panic!("{g:?}")
+        };
+        token
+    }
+
     #[test]
     fn first_wins_the_rest_wait() {
         let mut l = Leases::new();
-        let Grant::Won(t) = l.grant(7, b"k", 100, 1000, 1 << 20) else {
-            panic!()
-        };
+        let t = won(l.grant(7, b"k", 100, 1000, 1 << 20));
         assert_ne!(t, 0);
         // Waits grow with the time the lease has been out, from 1 ms.
         assert_eq!(l.grant(7, b"k", 100, 1000, 1 << 20), Grant::Wait(1));
@@ -267,9 +272,7 @@ mod tests {
         assert_eq!(l.grant(7, b"j", 140, 1000, 1 << 20), Grant::None);
         assert!(l.held(7, b"k", 1099) && !l.held(7, b"k", 1100));
         // Lapsed: the next reader wins a new one, and the old token is void.
-        let Grant::Won(u) = l.grant(7, b"k", 1100, 1000, 1 << 20) else {
-            panic!()
-        };
+        let u = won(l.grant(7, b"k", 1100, 1000, 1 << 20));
         assert_ne!(t, u);
         assert!(!l.redeem(7, b"k", t, 1100));
         assert!(!l.redeem(7, b"j", u, 1100));
@@ -294,9 +297,7 @@ mod tests {
     #[test]
     fn cancel_voids_the_token() {
         let mut l = Leases::new();
-        let Grant::Won(t) = l.grant(1, b"a", 1, 1000, 1 << 20) else {
-            panic!()
-        };
+        let t = won(l.grant(1, b"a", 1, 1000, 1 << 20));
         l.cancel(1);
         assert!(!l.redeem(1, b"a", t, 2));
         assert!(matches!(l.grant(1, b"a", 2, 1000, 1 << 20), Grant::Won(_)));
@@ -306,14 +307,10 @@ mod tests {
     #[test]
     fn expired_lease_is_not_redeemed() {
         let mut l = Leases::new();
-        let Grant::Won(t) = l.grant(1, b"a", 1, 10, 1 << 20) else {
-            panic!()
-        };
+        let t = won(l.grant(1, b"a", 1, 10, 1 << 20));
         assert!(!l.redeem(1, b"a", t, 11));
         // A lease of 0 ms lasts 1.
-        let Grant::Won(_) = l.grant(2, b"b", 1, 0, 1 << 20) else {
-            panic!()
-        };
+        won(l.grant(2, b"b", 1, 0, 1 << 20));
         assert!(l.held(2, b"b", 1) && !l.held(2, b"b", 2));
     }
 

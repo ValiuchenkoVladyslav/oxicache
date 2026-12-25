@@ -295,22 +295,22 @@ impl Identity {
 }
 
 #[inline]
+fn split_array<const N: usize>(body: &[u8]) -> Result<(&[u8; N], &[u8])> {
+    body.split_first_chunk()
+        .ok_or_else(|| DecodeError::Truncated {
+            needed: N - body.len(),
+        })
+}
+
+#[inline]
 fn split_count(body: &[u8]) -> Result<(usize, &[u8])> {
-    let Some((n, rest)) = body.split_first_chunk::<U32>() else {
-        return Err(DecodeError::Truncated {
-            needed: U32 - body.len(),
-        });
-    };
+    let (n, rest) = split_array(body)?;
     Ok((u32::from_le_bytes(*n) as usize, rest))
 }
 
 #[inline]
 fn split_u64(body: &[u8]) -> Result<(u64, &[u8])> {
-    let Some((n, rest)) = body.split_first_chunk::<U64>() else {
-        return Err(DecodeError::Truncated {
-            needed: U64 - body.len(),
-        });
-    };
+    let (n, rest) = split_array(body)?;
     Ok((u64::from_le_bytes(*n), rest))
 }
 
@@ -620,8 +620,7 @@ pub fn take_body(body: &[u8]) -> Result<([Bucket<'_>; MAX_BUCKETS], usize)> {
     for b in &mut buckets[..n] {
         let (capacity, r) = split_count(rest)?;
         let (refill_us, r) = split_u64(r)?;
-        let (klen, r) = split_count(r)?;
-        let (key, r) = split_len(r, klen)?;
+        let (key, r) = set_body(r)?;
         *b = Bucket {
             key,
             capacity: capacity as u32,
@@ -904,8 +903,8 @@ pub fn frames(body: &[u8]) -> Result<Frames<'_>> {
         return Err(DecodeError::TooMany(n));
     }
     for _ in 0..n {
-        let (h, r) = split_len(rest, HEADER_LEN)?;
-        let (_, len) = decode_header(h.try_into().expect("HEADER_LEN bytes"));
+        let (h, r) = split_array(rest)?;
+        let (_, len) = decode_header(h);
         rest = split_len(r, len)?.1;
     }
     ended(rest)?;
@@ -946,18 +945,22 @@ impl ExactSizeIterator for Frames<'_> {}
 /// The replies of a BATCH response as owned `(status, body)` pairs sharing
 /// the response's allocation.
 pub fn decode_replies(body: Bytes) -> Result<Box<[(u8, Bytes)]>> {
-    let base = body.as_ptr() as usize;
     Ok(frames(&body)?
-        .map(|(tag, b)| {
-            let start = b.as_ptr() as usize - base;
-            (tag, body.slice(start..start + b.len()))
-        })
+        .map(|(tag, b)| (tag, body.slice_ref(b)))
         .collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Writes `value`, for the encoder's `*_with`.
+    fn put(value: &[u8]) -> impl FnOnce(&mut BytesMut) -> std::result::Result<(), ()> {
+        move |out| {
+            out.put_slice(value);
+            Ok(())
+        }
+    }
 
     #[test]
     fn identity_round_trips_and_refuses_what_names_no_one() {
@@ -1080,16 +1083,9 @@ mod tests {
         ));
         // Through a batch: a window makes it SETXF, none SETEX.
         let mut enc = BatchEncoder::new();
-        enc.set_xf_with(b"a", Some((60_000, 500)), |o| {
-            o.put_slice(b"1");
-            Ok::<_, ()>(())
-        })
-        .unwrap();
-        enc.set_xf_with(b"b", Some((60_000, 0)), |o| {
-            o.put_slice(b"2");
-            Ok::<_, ()>(())
-        })
-        .unwrap();
+        enc.set_xf_with(b"a", Some((60_000, 500)), put(b"1"))
+            .unwrap();
+        enc.set_xf_with(b"b", Some((60_000, 0)), put(b"2")).unwrap();
         let body = enc.finish();
         let items: Vec<_> = frames(&body).unwrap().collect();
         assert_eq!(
@@ -1107,11 +1103,7 @@ mod tests {
         assert!(b.is_empty());
         b.get(b"a");
         b.set(b"k", b"v");
-        b.set_ex_with(b"t", Some(1500), |out| {
-            out.put_slice(b"w");
-            Ok::<_, ()>(())
-        })
-        .unwrap();
+        b.set_ex_with(b"t", Some(1500), put(b"w")).unwrap();
         b.del(b"");
         b.getdel(b"g");
         assert_eq!(b.len(), 5);
@@ -1160,21 +1152,13 @@ mod tests {
     fn set_with_writes_in_place() {
         let mut b = BatchEncoder::new();
         b.get(b"a");
-        b.set_with(b"k", |out| {
-            out.put_slice(b"value");
-            Ok::<_, ()>(())
-        })
-        .unwrap();
+        b.set_with(b"k", put(b"value")).unwrap();
         assert_eq!(b.len(), 2);
         // A failed item leaves no trace.
         assert_eq!(b.set_with(b"bad", |_| Err("no")), Err("no"));
         assert_eq!(b.set_ex_with(b"bad", Some(9), |_| Err("no")), Err("no"));
         assert_eq!(b.len(), 2);
-        b.set_ex_with(b"t", Some(250), |out| {
-            out.put_slice(b"ttl");
-            Ok::<_, ()>(())
-        })
-        .unwrap();
+        b.set_ex_with(b"t", Some(250), put(b"ttl")).unwrap();
         b.del(b"z");
         let body = b.finish();
         let items: Vec<_> = frames(&body).unwrap().collect();
@@ -1369,11 +1353,7 @@ mod tests {
     #[test]
     fn add_items_carry_a_setxf_body() {
         let mut enc = BatchEncoder::new();
-        enc.add_with(b"lock", 30_000, 0, |o| {
-            o.put_slice(b"me");
-            Ok::<_, ()>(())
-        })
-        .unwrap();
+        enc.add_with(b"lock", 30_000, 0, put(b"me")).unwrap();
         assert_eq!(enc.add_with(b"bad", 1, 0, |_| Err("no")), Err("no"));
         assert_eq!(enc.len(), 1);
         let body = enc.finish();

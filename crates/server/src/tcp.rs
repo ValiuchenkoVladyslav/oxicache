@@ -401,8 +401,6 @@ impl Shared {
 /// [`start`]: Server::start
 pub struct Server {
     listener: Arc<Listener>,
-    /// The file of a Unix socket, removed when the listener stops.
-    file: Option<SocketFile>,
     shared: Arc<Shared>,
     name: &'static str,
     session: fn(Slot, Instant) -> Box<dyn Session>,
@@ -429,8 +427,7 @@ impl Server {
             source,
         })?;
         Ok(Self {
-            listener: Arc::new(Listener::Unix(listener)),
-            file: Some(file),
+            listener: Arc::new(Listener::Unix(listener, file)),
             shared,
             name: "unix",
             session: FramedConn::start,
@@ -457,7 +454,6 @@ impl Server {
         let listener = listener(addr).map_err(|source| Error::Bind { addr, source })?;
         Ok(Self {
             listener: Arc::new(Listener::Tcp(listener)),
-            file: None,
             shared,
             name,
             session,
@@ -472,7 +468,7 @@ impl Server {
     pub fn local_addr(&self) -> SocketAddr {
         match &*self.listener {
             Listener::Tcp(l) => l.local_addr().expect("bound listener"),
-            Listener::Unix(_) => panic!("a unix socket has no socket address"),
+            Listener::Unix(..) => panic!("a unix socket has no socket address"),
         }
     }
 
@@ -491,9 +487,9 @@ impl Server {
     /// turn. Serves until the handle is shut down ([`Running::shutdown`])
     /// or dropped.
     pub fn start(self) -> Running {
-        let addr = match &self.file {
-            Some(file) => file.path.display().to_string(),
-            None => self.local_addr().to_string(),
+        let addr = match &*self.listener {
+            Listener::Tcp(_) => self.local_addr().to_string(),
+            Listener::Unix(_, file) => file.path.display().to_string(),
         };
         info!(%addr, tls = self.is_tls(), "listening ({})", self.name);
         let acceptor = Acceptor {
@@ -563,7 +559,7 @@ impl Running {
         shared.workers.unlisten(shared.id);
         // Before the socket stops answering: from then on another server may
         // take its place, and the file would be that one's.
-        if let Some(file) = &self.front.file {
+        if let Listener::Unix(_, file) = &*self.front.listener {
             file.remove();
         }
         // Refuse new connections from here on; those in the backlog are
@@ -600,14 +596,15 @@ const DEFER_ACCEPT_SECS: libc::c_int = AUTH_TIMEOUT.as_secs() as libc::c_int;
 /// What connections are accepted from.
 enum Listener {
     Tcp(TcpListener),
-    Unix(UnixListener),
+    /// And its file, removed when the listener stops.
+    Unix(UnixListener, SocketFile),
 }
 
 impl Listener {
     fn fd(&self) -> RawFd {
         match self {
             Self::Tcp(l) => l.as_raw_fd(),
-            Self::Unix(l) => l.as_raw_fd(),
+            Self::Unix(l, _) => l.as_raw_fd(),
         }
     }
 }
@@ -774,7 +771,7 @@ impl Acceptor {
     pub fn accept(&mut self) -> std::io::Result<Option<NewConn>> {
         let accepted = match &*self.listener {
             Listener::Tcp(l) => l.accept().map(|(s, remote)| (s.into(), Some(remote))),
-            Listener::Unix(l) => l.accept().map(|(s, _)| (s.into(), None)),
+            Listener::Unix(l, _) => l.accept().map(|(s, _)| (s.into(), None)),
         };
         let (fd, remote): (OwnedFd, Option<SocketAddr>) =
             accepted.inspect_err(|_| self.permit = None)?;
@@ -844,7 +841,7 @@ impl FramedConn {
             Ok(Some(f)) => f,
             Ok(None) => return (0, Some(Next::Read)),
             Err(e) => {
-                out.frame(Status::TooLarge as u8, Bytes::from(e.to_string()));
+                refuse(out, Status::TooLarge, ALONE, e);
                 return (0, Some(Next::Close));
             }
         };
@@ -891,7 +888,7 @@ impl Session for FramedConn {
                 Ok(Some(f)) => f,
                 Ok(None) => break Next::Read,
                 Err(e) => {
-                    out.frame(Status::TooLarge as u8, Bytes::from(e.to_string()));
+                    refuse(out, Status::TooLarge, ALONE, e);
                     break Next::Close;
                 }
             };
@@ -931,11 +928,8 @@ impl Session for FramedConn {
         }
         let mut frames: [(u8, &[u8]); WARM_FRAMES] = [(0, &[]); WARM_FRAMES];
         let (mut at, mut n) = (0, 0);
-        for i in 0..=WARM_FRAMES {
-            let Ok(Some((op, body))) = split_frame(&input[at..], self.max_frame) else {
-                break;
-            };
-            if i == WARM_FRAMES {
+        while let Ok(Some((op, body))) = split_frame(&input[at..], self.max_frame) {
+            if n == WARM_FRAMES {
                 return;
             }
             at += HEADER_LEN + body.len();
@@ -982,7 +976,7 @@ impl Session for FramedConn {
         if hot::due() {
             self.slot.metrics.hot.sample_key(v.key());
         }
-        stored(self.slot.cache.insert(v), &self.slot.metrics, out);
+        stored(self.slot.cache.insert(v), &self.slot.metrics, out, ALONE);
     }
 
     /// Until AUTH the deadline is fixed; after it the idle clock restarts
@@ -1390,21 +1384,17 @@ fn write_run(
     metrics: &Metrics,
     out: &mut FrameWriter,
 ) -> Option<usize> {
-    let set = wire::is_set(op);
-    let same = |o: u8| same_run(op, o);
-    if !set {
+    if !wire::is_set(op) {
         let mut keys: [&[u8]; WRITE_RUN] = [&[]; WRITE_RUN];
         keys[0] = body;
         let (mut n, mut at) = (1, 0);
-        while n < WRITE_RUN {
-            match split_frame(&rest[at..], max_frame) {
-                Ok(Some((o, k))) if same(o) => {
-                    keys[n] = k;
-                    n += 1;
-                    at += HEADER_LEN + k.len();
-                }
-                _ => break,
-            }
+        while n < WRITE_RUN
+            && let Ok(Some((o, k))) = split_frame(&rest[at..], max_frame)
+            && same_run(op, o)
+        {
+            keys[n] = k;
+            n += 1;
+            at += HEADER_LEN + k.len();
         }
         if n == 1 {
             return None;
@@ -1422,18 +1412,14 @@ fn write_run(
     entries[0] = set_body(op, body).ok()?;
     let (mut n, mut at) = (1, 0);
     // A frame that does not parse ends the run, to be refused on its own.
-    while n < WRITE_RUN {
-        match split_frame(&rest[at..], max_frame) {
-            Ok(Some((o, b))) if same(o) => match set_body(o, b) {
-                Ok(kv) => {
-                    entries[n] = kv;
-                    n += 1;
-                    at += HEADER_LEN + b.len();
-                }
-                Err(_) => break,
-            },
-            _ => break,
-        }
+    while n < WRITE_RUN
+        && let Ok(Some((o, b))) = split_frame(&rest[at..], max_frame)
+        && same_run(op, o)
+        && let Ok(kv) = set_body(o, b)
+    {
+        entries[n] = kv;
+        n += 1;
+        at += HEADER_LEN + b.len();
     }
     if n == 1 {
         return None;
@@ -1449,7 +1435,7 @@ fn write_run(
         // frame answers for itself.
         Err(_) => {
             for &(k, v, ttl) in entries {
-                stored(cache.set_ex(k, v, ttl), metrics, out);
+                stored(cache.set_ex(k, v, ttl), metrics, out, ALONE);
             }
         }
     }
@@ -1488,34 +1474,26 @@ pub fn dispatch(
         Some(Op::Set | Op::SetEx | Op::SetXf) => match set_body(op, body) {
             // The cache copies key and value into its own allocation, so the
             // request body is released as soon as this returns.
-            Ok((k, v, ttl)) => stored(cache.set_ex(k, v, ttl), metrics, out),
-            Err(e) => out.frame(Status::BadRequest as u8, Bytes::from(e.to_string())),
+            Ok((k, v, ttl)) => stored(cache.set_ex(k, v, ttl), metrics, out, ALONE),
+            Err(e) => refuse(out, Status::BadRequest, ALONE, e),
         },
         Some(Op::Del) => found_or_not(cache.del(body), out),
         Some(Op::GetDel) => getdel(body, cache, out, guard),
-        Some(Op::LeaseGet | Op::LeaseSet) => lease(
-            op,
-            body,
-            cache,
-            metrics,
-            out,
-            guard,
-            HEADER_LEN + MAX_RESPONSE,
-        ),
-        Some(Op::Add) => add(body, cache, metrics, out, HEADER_LEN + MAX_RESPONSE),
-        Some(Op::Expire | Op::Persist | Op::Ttl) => {
-            ttl(op, body, cache, out, HEADER_LEN + MAX_RESPONSE)
-        }
+        Some(Op::LeaseGet | Op::LeaseSet) => lease(op, body, cache, metrics, out, guard, ALONE),
+        Some(Op::Add) => add(body, cache, metrics, out, ALONE),
+        Some(Op::Expire | Op::Persist | Op::Ttl) => ttl(op, body, cache, out, ALONE),
         Some(Op::Take) => take(body, cache, out),
-        Some(Op::Incr | Op::Decr) => incr(op, body, cache, out, HEADER_LEN + MAX_RESPONSE),
+        Some(Op::Incr | Op::Decr) => incr(op, body, cache, out, ALONE),
         Some(Op::Batch) => batch(body, cache, metrics, out),
         // AUTH here means already authenticated: a no-op. PING is the
         // client's heartbeat; its body is ignored rather than validated, so
         // a future client can attach something without being refused.
         Some(Op::Auth | Op::Ping) => out.header(Status::Ok as u8, 0),
-        None => out.frame(
-            Status::UnknownOp as u8,
-            Bytes::from(format!("unknown op {op}")),
+        None => refuse(
+            out,
+            Status::UnknownOp,
+            ALONE,
+            format_args!("unknown op {op}"),
         ),
     }
 }
@@ -1536,7 +1514,7 @@ fn got(found: Option<EntryRef<'_>>, out: &mut FrameWriter) {
 #[inline(never)]
 fn got_other(e: &Entry, v: Value<'_>, out: &mut FrameWriter) {
     if v.len() > MAX_RESPONSE {
-        out.frame(Status::TooLarge as u8, over_limit(v.len()).into())
+        refuse(out, Status::TooLarge, ALONE, over_limit(v.len()))
     } else {
         value(e, v, out)
     }
@@ -1548,7 +1526,13 @@ pub(crate) fn over_limit(len: usize) -> String {
     format!("response of {len} bytes exceeds the limit")
 }
 
-/// Serve one GETDEL. Out of line, as [`getdel_run`] is, so that GETDEL's
+/// Why a value of `len` bytes is refused as an item of a batch.
+#[cold]
+fn over_rest(len: usize) -> String {
+    format!("value of {len} bytes does not fit in the rest of the batch's response")
+}
+
+/// Serve one GETDEL. Out of line, as [`getdel_pipelined`] is, so that GETDEL's
 /// code does not grow [`dispatch`], [`batch`] and [`writes`]: grown, they
 /// stop being inlined into their callers, and GET pays for the call.
 #[inline(never)]
@@ -1573,7 +1557,7 @@ fn lease(
     if op == Op::LeaseGet as u8 {
         let (ms, key) = match wire::lease_get_body(body) {
             Ok(b) => b,
-            Err(e) => return refuse(out, Status::BadRequest, room, || e.to_string()),
+            Err(e) => return refuse(out, Status::BadRequest, room, e),
         };
         // A won lease answers with its token, the longest answer that is
         // not a value. Without room for it (the end of a full batch), take
@@ -1581,16 +1565,17 @@ fn lease(
         // of the key wait until it lapses, and an answer past `room` would
         // throw the whole batch reply away after its items took effect.
         if room < U64_ANSWER {
-            return refuse(out, Status::TooLarge, room, || {
-                "no room left in the reply for a lease".to_owned()
-            });
+            return refuse(
+                out,
+                Status::TooLarge,
+                room,
+                "no room left in the reply for a lease",
+            );
         }
         match cache.lease_get_in(key, u64::from(ms), guard) {
             Leased::Hit(e) => match e.value() {
                 v if HEADER_LEN + v.len() <= room => value(&e, v, out),
-                v => refuse(out, Status::TooLarge, room, || {
-                    format!("response of {} bytes exceeds the limit", v.len())
-                }),
+                v => refuse(out, Status::TooLarge, room, over_limit(v.len())),
             },
             Leased::Won(token) => u64_answer(out, Status::Lease, token),
             Leased::Wait(ms) => {
@@ -1603,7 +1588,7 @@ fn lease(
     }
     let l = match wire::lease_set_body(body) {
         Ok(b) => b,
-        Err(e) => return refuse(out, Status::BadRequest, room, || e.to_string()),
+        Err(e) => return refuse(out, Status::BadRequest, room, e),
     };
     let ttl = Ttl::with_early(l.ttl_ms, u64::from(l.early_ms));
     match cache.lease_set(l.token, l.key, l.value, ttl) {
@@ -1620,7 +1605,7 @@ fn lease(
 fn add(body: &[u8], cache: &Cache, metrics: &Metrics, out: &mut FrameWriter, room: usize) {
     let (ttl, early, k, v) = match wire::set_xf_body(body) {
         Ok(b) => b,
-        Err(e) => return refuse(out, Status::BadRequest, room, || e.to_string()),
+        Err(e) => return refuse(out, Status::BadRequest, room, e),
     };
     match cache.add(k, v, Ttl::with_early(ttl, u64::from(early))) {
         Ok(true) => out.header(Status::Ok as u8, 0),
@@ -1647,7 +1632,7 @@ fn ttl(op: u8, body: &[u8], cache: &Cache, out: &mut FrameWriter, room: usize) {
     let found = match Op::from_u8(op) {
         Some(Op::Expire) => match wire::expire_body(body) {
             Ok((ms, key)) => cache.expire(key, ms),
-            Err(e) => return refuse(out, Status::BadRequest, room, || e.to_string()),
+            Err(e) => return refuse(out, Status::BadRequest, room, e),
         },
         Some(Op::Persist) => cache.persist(body),
         _ => return ttl_look(body, cache, out, room),
@@ -1660,9 +1645,12 @@ fn ttl_look(key: &[u8], cache: &Cache, out: &mut FrameWriter, room: usize) {
     // The end of a full batch may have no room for the answer; a look
     // changes nothing, so refusing it loses nothing.
     if room < U64_ANSWER {
-        return refuse(out, Status::TooLarge, room, || {
-            "no room left in the reply for a TTL".to_owned()
-        });
+        return refuse(
+            out,
+            Status::TooLarge,
+            room,
+            "no room left in the reply for a TTL",
+        );
     }
     match cache.ttl(key) {
         Some(left) => u64_answer(out, Status::Ok, left.map_or(0, |ms| ms.get())),
@@ -1676,14 +1664,17 @@ fn ttl_look(key: &[u8], cache: &Cache, out: &mut FrameWriter, room: usize) {
 fn incr(op: u8, body: &[u8], cache: &Cache, out: &mut FrameWriter, room: usize) {
     let (delta, ttl, key) = match wire::incr_body(body) {
         Ok(b) => b,
-        Err(e) => return refuse(out, Status::BadRequest, room, || e.to_string()),
+        Err(e) => return refuse(out, Status::BadRequest, room, e),
     };
     // Before anything is changed: a result that cannot be answered would leave
     // the client not knowing that it was made.
     if room < U64_ANSWER {
-        return refuse(out, Status::TooLarge, room, || {
-            "no room left in the reply for the result".to_owned()
-        });
+        return refuse(
+            out,
+            Status::TooLarge,
+            room,
+            "no room left in the reply for the result",
+        );
     }
     let changed = if op == Op::Decr as u8 {
         cache.decr(key, delta, ttl)
@@ -1692,20 +1683,17 @@ fn incr(op: u8, body: &[u8], cache: &Cache, out: &mut FrameWriter, room: usize) 
     };
     match changed {
         Ok(n) => u64_answer(out, Status::Ok, n as u64),
-        Err(e @ IncrError::TooLarge(_)) => refuse(out, Status::TooLarge, room, || e.to_string()),
-        Err(e) => refuse(out, Status::BadRequest, room, || e.to_string()),
+        Err(e @ IncrError::TooLarge(_)) => refuse(out, Status::TooLarge, room, e),
+        Err(e) => refuse(out, Status::BadRequest, room, e),
     }
 }
 
 /// Serve one TAKE. Out of line, as [`getdel`] is.
 #[inline(never)]
 fn take(body: &[u8], cache: &Cache, out: &mut FrameWriter) {
-    let mut refused = |status, e: &dyn std::fmt::Display| {
-        out.frame(status as u8, Bytes::from(e.to_string()));
-    };
     let (asked, n) = match wire::take_body(body) {
         Ok(b) => b,
-        Err(e) => return refused(Status::BadRequest, &e),
+        Err(e) => return refuse(out, Status::BadRequest, ALONE, e),
     };
     let buckets = asked.map(|b| Bucket {
         key: b.key,
@@ -1721,8 +1709,8 @@ fn take(body: &[u8], cache: &Cache, out: &mut FrameWriter) {
                 out.put_slice(&left.to_le_bytes());
             }
         }
-        Err(e @ TakeError::TooLarge(_)) => refused(Status::TooLarge, &e),
-        Err(e) => refused(Status::BadRequest, &e),
+        Err(e @ TakeError::TooLarge(_)) => refuse(out, Status::TooLarge, ALONE, e),
+        Err(e) => refuse(out, Status::BadRequest, ALONE, e),
     }
 }
 
@@ -1787,11 +1775,10 @@ fn getdel_batched(keys: &[&[u8]], later: usize, cache: &Cache, out: &mut FrameWr
                 }
                 Taken::Missing => taken(None, out),
                 Taken::Kept(l) => {
-                    let room = room(out, mark, later + keys.len() - answered);
+                    let room = room(out, mark, later + keys.len() - answered)
+                        .saturating_sub(pending.get());
                     let before = out.len();
-                    refuse(out, Status::TooLarge, room.saturating_sub(pending.get()), || {
-                        format!("value of {l} bytes does not fit in the rest of the batch's response")
-                    });
+                    refuse(out, Status::TooLarge, room, over_rest(l));
                     // Its header was set aside; its message was not.
                     let msg = out.len() - before - HEADER_LEN;
                     left.set(left.get().saturating_sub(msg));
@@ -1800,6 +1787,9 @@ fn getdel_batched(keys: &[&[u8]], later: usize, cache: &Cache, out: &mut FrameWr
         },
     );
 }
+
+/// The room of an answer that is not a batch's item: any that goes out fits.
+const ALONE: usize = HEADER_LEN + MAX_RESPONSE;
 
 /// Bytes the batch reply begun at `mark` has left for the item being
 /// answered, once each of the `later` items after it has room for its
@@ -1810,12 +1800,12 @@ fn room(out: &FrameWriter, mark: Mark, later: usize) -> usize {
     MAX_RESPONSE.saturating_sub(out.since(mark) + later * HEADER_LEN)
 }
 
-/// An item refused with `status` in `room` bytes: its message if that
-/// fits, else the status alone (a header always does; see [`room`]).
+/// A request or an item refused with `status` in `room` bytes: its message
+/// if that fits, else the status alone (a header always does; see [`room`]).
 #[cold]
 #[inline(never)]
-fn refuse(out: &mut FrameWriter, status: Status, room: usize, msg: impl FnOnce() -> String) {
-    let msg = msg();
+fn refuse(out: &mut FrameWriter, status: Status, room: usize, msg: impl std::fmt::Display) {
+    let msg = msg.to_string();
     if HEADER_LEN + msg.len() <= room {
         out.frame(status as u8, Bytes::from(msg));
     } else {
@@ -1834,12 +1824,7 @@ fn gets_fitted(found: &[Option<EntryRef<'_>>], later: usize, out: &mut FrameWrit
         match e {
             Some(e) => match e.value() {
                 v if HEADER_LEN + v.len() <= room => value(e, v, out),
-                v => refuse(out, Status::TooLarge, room, || {
-                    format!(
-                        "value of {} bytes does not fit in the rest of the batch's response",
-                        v.len()
-                    )
-                }),
+                v => refuse(out, Status::TooLarge, room, over_rest(v.len())),
             },
             None => out.header(Status::NotFound as u8, 0),
         }
@@ -1916,19 +1901,21 @@ fn found_or_not(found: bool, out: &mut FrameWriter) {
 #[cold]
 fn too_large(e: TooLarge, metrics: &Metrics, out: &mut FrameWriter, room: usize) {
     metrics.set_too_large.fetch_add(1, Ordering::Relaxed);
-    refuse(out, Status::TooLarge, room, || e.to_string());
+    refuse(out, Status::TooLarge, room, e);
 }
 
 /// A SET's answer: `Ok`, or `TooLarge` (counted) for an entry that could
-/// never fit its shard.
+/// never fit its shard, its message kept within `room` bytes (header included).
 #[inline]
-fn stored(r: std::result::Result<(), TooLarge>, metrics: &Metrics, out: &mut FrameWriter) {
+fn stored(
+    r: std::result::Result<(), TooLarge>,
+    metrics: &Metrics,
+    out: &mut FrameWriter,
+    room: usize,
+) {
     match r {
         Ok(()) => out.header(Status::Ok as u8, 0),
-        Err(e) => {
-            metrics.set_too_large.fetch_add(1, Ordering::Relaxed);
-            out.frame(Status::TooLarge as u8, Bytes::from(e.to_string()))
-        }
+        Err(e) => too_large(e, metrics, out, room),
     }
 }
 
@@ -2024,9 +2011,12 @@ fn batch_other<'a>(
             Some(Op::Add) => add(body, cache, metrics, out, room),
             Some(Op::Expire | Op::Persist | Op::Ttl) => ttl(op, body, cache, out, room),
             Some(Op::Incr | Op::Decr) => incr(op, body, cache, out, room),
-            _ => refuse(out, Status::UnknownOp, room, || {
-                format!("op {op} is not allowed in a batch")
-            }),
+            _ => refuse(
+                out,
+                Status::UnknownOp,
+                room,
+                format_args!("op {op} is not allowed in a batch"),
+            ),
         }
     }
 }
@@ -2041,7 +2031,7 @@ fn batch_other<'a>(
 fn batch(body: &[u8], cache: &Cache, metrics: &Metrics, out: &mut FrameWriter) {
     let items = match wire::frames(body) {
         Ok(items) => items,
-        Err(e) => return out.frame(Status::BadRequest as u8, Bytes::from(e.to_string())),
+        Err(e) => return refuse(out, Status::BadRequest, ALONE, e),
     };
     let mark = out.begin(Status::Ok as u8);
     out.put_slice(&(items.len() as u32).to_le_bytes());
@@ -2066,12 +2056,7 @@ fn batch(body: &[u8], cache: &Cache, metrics: &Metrics, out: &mut FrameWriter) {
                             e.prefetch_rest();
                         }
                         match e {
-                            Some(e) => match e.value() {
-                                Value::Bytes(v) if v.len() < COPY_VALUE_BELOW => {
-                                    out.frame_slice(Status::Ok as u8, v)
-                                }
-                                v => value(e, v, out),
-                            },
+                            Some(e) => value(e, e.value(), out),
                             None => out.header(Status::NotFound as u8, 0),
                         }
                     }
@@ -2114,18 +2099,14 @@ fn batch(body: &[u8], cache: &Cache, metrics: &Metrics, out: &mut FrameWriter) {
                         let mut later = items.len() + usize::from(bad.is_some()) + entries.len();
                         for &(k, v, ttl) in &entries {
                             later -= 1;
-                            if let Err(e) = cache.set_ex(k, v, ttl) {
-                                let room = room(out, mark, later);
-                                too_large(e, metrics, out, room);
-                            } else {
-                                out.header(Status::Ok as u8, 0);
-                            }
+                            let room = room(out, mark, later);
+                            stored(cache.set_ex(k, v, ttl), metrics, out, room);
                         }
                     }
                 }
                 if let Some(e) = bad {
                     let room = room(out, mark, items.len());
-                    refuse(out, Status::BadRequest, room, || e.to_string());
+                    refuse(out, Status::BadRequest, room, e);
                 }
             }
             Some(Op::Del) => {
@@ -2141,10 +2122,7 @@ fn batch(body: &[u8], cache: &Cache, metrics: &Metrics, out: &mut FrameWriter) {
     debug_assert!(total <= MAX_RESPONSE, "batch reply of {total} bytes");
     if total > MAX_RESPONSE {
         out.rewind(mark);
-        return out.frame(
-            Status::TooLarge as u8,
-            Bytes::from(format!("response of {total} bytes exceeds the limit")),
-        );
+        return refuse(out, Status::TooLarge, ALONE, over_limit(total));
     }
     out.end(mark);
 }
@@ -2165,6 +2143,21 @@ mod tests {
         );
         let (status, body) = out.take_frame();
         (Status::from_u8(status).unwrap(), body)
+    }
+
+    /// The answers to a batch's items.
+    fn run_batch(cache: &Cache, b: wire::BatchEncoder) -> Vec<(Status, Bytes)> {
+        let (st, body) = call(cache, Op::Batch as u8, b.finish());
+        assert_eq!(st, Status::Ok);
+        assert!(body.len() <= MAX_RESPONSE);
+        let replies = wire::decode_replies(body).unwrap().into_iter();
+        replies
+            .map(|(s, body)| (Status::from_u8(s).unwrap(), body))
+            .collect()
+    }
+
+    fn statuses(replies: &[(Status, Bytes)]) -> Vec<Status> {
+        replies.iter().map(|(s, _)| *s).collect()
     }
 
     #[test]
@@ -2222,19 +2215,16 @@ mod tests {
         b.push(Op::Add as u8, &wire::encode_set_xf(b"a", b"z", 0, 0));
         b.get(b"a");
         b.push(Op::Add as u8, b"bad");
-        let (st, body) = call(&cache, Op::Batch as u8, b.finish());
-        assert_eq!(st, Status::Ok);
-        let r = wire::decode_replies(body).unwrap();
-        let statuses: Vec<_> = r.iter().map(|(s, _)| *s).collect();
+        let r = run_batch(&cache, b);
         assert_eq!(
-            statuses,
+            statuses(&r),
             [
-                Status::Ok as u8,
-                Status::Exists as u8,
-                Status::Ok as u8,
-                Status::Ok as u8,
-                Status::Ok as u8,
-                Status::BadRequest as u8,
+                Status::Ok,
+                Status::Exists,
+                Status::Ok,
+                Status::Ok,
+                Status::Ok,
+                Status::BadRequest,
             ]
         );
         assert_eq!(&r[4].1[..], b"z");
@@ -2284,9 +2274,8 @@ mod tests {
         let mut b = wire::BatchEncoder::new();
         b.push(Op::Take as u8, &wire::encode_take([bucket(b"a", 1)]));
         b.get(b"v");
-        let (_, body) = call(&cache, Op::Batch as u8, b.finish());
-        let r = wire::decode_replies(body).unwrap();
-        assert_eq!(r[0].0, Status::UnknownOp as u8);
+        let r = run_batch(&cache, b);
+        assert_eq!(r[0].0, Status::UnknownOp);
         assert_eq!(&r[1].1[..], b"value");
         assert!(cache.get(b"a").is_none());
     }
@@ -2321,10 +2310,9 @@ mod tests {
         b.incr(b"s", 1, 0);
         b.decr(b"a", 2, 0);
         b.get(b"a");
-        let (_, body) = call(&cache, Op::Batch as u8, b.finish());
-        let r = wire::decode_replies(body).unwrap();
+        let r = run_batch(&cache, b);
         assert_eq!(wire::incr_value(&r[1].1), Ok(42));
-        assert_eq!(r[2].0, Status::BadRequest as u8);
+        assert_eq!(r[2].0, Status::BadRequest);
         assert_eq!(wire::incr_value(&r[3].1), Ok(40));
         assert_eq!(&r[4].1[..], [40]);
 
@@ -2383,13 +2371,10 @@ mod tests {
         b.ttl(b"gone");
         b.push(Op::Expire as u8, b"bad");
         let start = Instant::now();
-        let (st, body) = call(&cache, Op::Batch as u8, b.finish());
-        assert_eq!(st, Status::Ok);
-        let r = wire::decode_replies(body).unwrap();
-        let statuses: Vec<_> = r.iter().map(|(s, _)| Status::from_u8(*s)).collect();
+        let r = run_batch(&cache, b);
         let (ok, miss) = (Status::Ok, Status::NotFound);
         let want = [ok, ok, ok, ok, ok, miss, miss, Status::BadRequest];
-        assert_eq!(statuses, want.map(Some));
+        assert_eq!(statuses(&r), want);
         near(wire::ttl_ms(&r[2].1).unwrap(), start);
         assert_eq!(wire::ttl_ms(&r[4].1), Ok(0));
     }
@@ -2456,13 +2441,11 @@ mod tests {
         b.push(Op::LeaseGet as u8, &wire::encode_lease_get(b"b", 1_000));
         b.push(Op::LeaseGet as u8, &wire::encode_lease_get(b"k", 1_000));
         b.get(b"b");
-        let (st, body) = call(&cache, Op::Batch as u8, b.finish());
-        assert_eq!(st, Status::Ok);
-        let r = wire::decode_replies(body).unwrap();
-        assert_eq!(r[0].0, Status::Lease as u8);
-        assert_eq!(r[1].0, Status::Retry as u8);
-        assert_eq!(r[2], (Status::Ok as u8, Bytes::from_static(b"v")));
-        assert_eq!(r[3], (Status::NotFound as u8, Bytes::new()));
+        let r = run_batch(&cache, b);
+        assert_eq!(r[0].0, Status::Lease);
+        assert_eq!(r[1].0, Status::Retry);
+        assert_eq!(r[2], (Status::Ok, Bytes::from_static(b"v")));
+        assert_eq!(r[3], (Status::NotFound, Bytes::new()));
         let token = wire::lease_token(&r[0].1).unwrap();
         let mut b = wire::BatchEncoder::new();
         b.push(
@@ -2474,11 +2457,10 @@ mod tests {
             &wire::encode_lease_set(b"b", b"2", token, 0, 0),
         );
         b.get(b"b");
-        let (_, body) = call(&cache, Op::Batch as u8, b.finish());
-        let r = wire::decode_replies(body).unwrap();
-        assert_eq!(r[0], (Status::Ok as u8, Bytes::new()));
-        assert_eq!(r[1], (Status::NotFound as u8, Bytes::new()));
-        assert_eq!(r[2], (Status::Ok as u8, Bytes::from_static(b"1")));
+        let r = run_batch(&cache, b);
+        assert_eq!(r[0], (Status::Ok, Bytes::new()));
+        assert_eq!(r[1], (Status::NotFound, Bytes::new()));
+        assert_eq!(r[2], (Status::Ok, Bytes::from_static(b"1")));
     }
 
     #[test]
@@ -2497,9 +2479,7 @@ mod tests {
         b.getdel(b"big");
         b.getdel(b"big");
         b.get(b"big");
-        let (st, body) = call(&cache, Op::Batch as u8, b.finish());
-        assert_eq!(st, Status::Ok);
-        let replies = wire::decode_replies(body).unwrap();
+        let replies = run_batch(&cache, b);
         let expect: [(Status, &[u8]); 11] = [
             (Status::NotFound, b""),
             (Status::Ok, b""),
@@ -2515,15 +2495,9 @@ mod tests {
         ];
         assert_eq!(replies.len(), expect.len());
         for (i, ((st, body), (est, eb))) in replies.iter().zip(expect).enumerate() {
-            assert_eq!(
-                (Status::from_u8(*st).unwrap(), &body[..]),
-                (est, eb),
-                "item {i}"
-            );
+            assert_eq!((*st, &body[..]), (est, eb), "item {i}");
         }
-        let (st, body) = call(&cache, Op::Batch as u8, wire::BatchEncoder::new().finish());
-        assert_eq!(st, Status::Ok);
-        assert!(wire::decode_replies(body).unwrap().is_empty());
+        assert!(run_batch(&cache, wire::BatchEncoder::new()).is_empty());
     }
 
     /// Items that are served one by one, in runs longer than are warmed
@@ -2595,15 +2569,9 @@ mod tests {
         ] {
             b.push(op, &body);
         }
-        let (st, body) = call(&cache, Op::Batch as u8, b.finish());
-        assert_eq!(st, Status::Ok);
-        let replies = wire::decode_replies(body).unwrap();
-        let statuses: Vec<_> = replies
-            .iter()
-            .map(|(s, _)| Status::from_u8(*s).unwrap())
-            .collect();
+        let replies = run_batch(&cache, b);
         assert_eq!(
-            statuses,
+            statuses(&replies),
             [
                 Status::Ok,
                 Status::TooLarge,
@@ -2697,14 +2665,7 @@ mod tests {
             &wire::encode_set_xf(b"bx", b"v", 60_000, 1_000),
         );
         b.push(Op::Set as u8, &wire::encode_set(b"bs", b"v"));
-        let (st, body) = call(&cache, Op::Batch as u8, b.finish());
-        assert_eq!(st, Status::Ok);
-        assert!(
-            wire::decode_replies(body)
-                .unwrap()
-                .iter()
-                .all(|(s, _)| *s == 0)
-        );
+        assert_eq!(statuses(&run_batch(&cache, b)), [Status::Ok; 2]);
         assert!(cache.get(b"bx").unwrap().early() > 0);
         assert!(cache.get(b"bs").is_some());
     }
@@ -2725,15 +2686,8 @@ mod tests {
         ] {
             b.push(op, &body);
         }
-        let (st, body) = call(&cache, Op::Batch as u8, b.finish());
-        assert_eq!(st, Status::Ok);
-        let statuses: Vec<_> = wire::decode_replies(body)
-            .unwrap()
-            .iter()
-            .map(|(s, _)| Status::from_u8(*s).unwrap())
-            .collect();
         assert_eq!(
-            statuses,
+            statuses(&run_batch(&cache, b)),
             [
                 Status::Ok,
                 Status::Ok,
@@ -2748,13 +2702,8 @@ mod tests {
         for k in [&b"plain"[..], b"short", b"long", b"after"] {
             b.get(k);
         }
-        let (_, body) = call(&cache, Op::Batch as u8, b.finish());
-        let found: Vec<_> = wire::decode_replies(body)
-            .unwrap()
-            .iter()
-            .map(|(s, _)| *s == Status::Ok as u8)
-            .collect();
-        assert_eq!(found, [true, false, true, true]);
+        let (ok, miss) = (Status::Ok, Status::NotFound);
+        assert_eq!(statuses(&run_batch(&cache, b)), [ok, miss, ok, ok]);
     }
 
     #[test]
@@ -2890,6 +2839,13 @@ mod tests {
         assert!(matches!(err, Error::EmptyToken), "{err}");
     }
 
+    /// Where a test may put a socket, with nothing there.
+    fn socket_path(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("oxicache-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
     /// A Unix socket at `path`, on a cache of its own.
     fn at(path: &Path) -> Result<Running> {
         let cache = Arc::new(Cache::for_tests(16 << 20, 1));
@@ -2900,8 +2856,7 @@ mod tests {
     /// replaced; one in use, and what is not a socket, are not.
     #[test]
     fn a_unix_socket_takes_only_a_stale_place() {
-        let path = std::env::temp_dir().join(format!("oxicache-place-{}", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+        let path = socket_path("place");
         // As a killed server leaves it.
         drop(UnixListener::bind(&path).unwrap());
         assert!(path.exists());
@@ -2926,7 +2881,7 @@ mod tests {
     /// is the one clients reach there.
     #[test]
     fn a_stale_unix_socket_goes_to_one_of_many_servers() {
-        let path = std::env::temp_dir().join(format!("oxicache-race-{}", std::process::id()));
+        let path = socket_path("race");
         for _ in 0..200 {
             let _ = std::fs::remove_file(&path);
             drop(UnixListener::bind(&path).unwrap());
@@ -2951,8 +2906,7 @@ mod tests {
     /// A server leaves a socket that has taken the place of its own.
     #[test]
     fn a_unix_socket_that_was_replaced_stays() {
-        let path = std::env::temp_dir().join(format!("oxicache-other-{}", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+        let path = socket_path("other");
         let old = at(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
         let new = at(&path).unwrap();
@@ -2966,8 +2920,7 @@ mod tests {
     #[test]
     fn a_unix_socket_with_a_full_backlog_is_in_use() {
         use socket2::{Domain, SockAddr, Socket, Type};
-        let path = std::env::temp_dir().join(format!("oxicache-busy-{}", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+        let path = socket_path("busy");
         let addr = SockAddr::unix(&path).unwrap();
         let socket = || Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
         let busy = socket();
@@ -2987,22 +2940,15 @@ mod tests {
     /// socket the poll reports at once, like a reset, with all of them unread.
     #[test]
     fn a_unix_client_may_write_and_leave() {
-        let path = std::env::temp_dir().join(format!("oxicache-leave-{}", std::process::id()));
+        let path = socket_path("leave");
         let s = at(&path).unwrap();
-        let frame = |out: &mut Vec<u8>, op: Op, body: &[u8]| {
-            out.extend(wire::encode_header(op as u8, body.len()));
-            out.extend(body);
-        };
         for i in 0..200 {
             let mut bytes = Vec::new();
-            frame(&mut bytes, Op::Auth, b"t");
+            frame(&mut bytes, Op::Auth as u8, b"t");
             for j in 0..20 {
                 let key = format!("{i}/{j}");
-                frame(
-                    &mut bytes,
-                    Op::Set,
-                    &wire::encode_set(key.as_bytes(), &[7; 1000]),
-                );
+                let set = wire::encode_set(key.as_bytes(), &[7; 1000]);
+                frame(&mut bytes, Op::Set as u8, &set);
             }
             let mut c = UnixStream::connect(&path).unwrap();
             std::io::Write::write_all(&mut c, &bytes).unwrap();
@@ -3021,16 +2967,14 @@ mod tests {
     async fn dropping_the_handle_closes_everything() {
         let s = server();
         let addr = s.local_addr();
-        let mut c = TcpStream::connect(addr).await.unwrap();
-        auth(&mut c).await;
+        let mut c = connect(&s).await;
         drop(s);
         let mut rest = Vec::new();
         let n = c.read_to_end(&mut rest).await.unwrap_or(0);
         assert_eq!(n, 0, "closed without a frame");
         let cache = Arc::new(Cache::for_tests(1 << 20, 1));
         let again = Server::bind(addr, cache, opts()).unwrap().start();
-        let mut c = TcpStream::connect(addr).await.unwrap();
-        auth(&mut c).await;
+        let _c = connect(&again).await;
         assert_eq!(again.open_connections(), 1);
     }
 
@@ -3040,9 +2984,7 @@ mod tests {
         let s = server();
         let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
         send(&mut c, Op::Auth, b"wrong").await;
-        let mut hdr = [0u8; wire::HEADER_LEN];
-        c.read_exact(&mut hdr).await.unwrap();
-        assert_eq!(wire::decode_header(&hdr).0, Status::Unauthorized as u8);
+        assert_eq!(reply(&mut c).await.0, Status::Unauthorized);
         assert_eq!(s.shared.metrics.auth_failures.load(Ordering::Relaxed), 1);
     }
 
@@ -3053,12 +2995,11 @@ mod tests {
         let s = server();
         let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
         send(&mut c, Op::Ping, b"").await;
-        let mut hdr = [0u8; wire::HEADER_LEN];
-        c.read_exact(&mut hdr).await.unwrap();
-        assert_eq!(wire::decode_header(&hdr).0, Status::Unauthorized as u8);
+        let refused = (Status::Unauthorized, b"auth required".to_vec());
+        assert_eq!(reply(&mut c).await, refused);
         let mut rest = Vec::new();
         c.read_to_end(&mut rest).await.unwrap();
-        assert_eq!(rest, b"auth required");
+        assert!(rest.is_empty(), "then disconnected");
     }
 
     /// Requests pipelined in one write, frames split across writes at every
@@ -3068,8 +3009,7 @@ mod tests {
     async fn pipelined_and_split_requests_are_answered_in_order() {
         let cache = Arc::new(Cache::for_tests(64 << 20, 1));
         let s = serve(&cache, opts());
-        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
-        auth(&mut c).await;
+        let c = connect(&s).await;
         let big = vec![3u8; 3 << 20];
         let mut req = Vec::new();
         let mut want = Vec::new();
@@ -3106,8 +3046,7 @@ mod tests {
     async fn pipelined_runs_of_writes_answer_each_frame() {
         let cache = Arc::new(Cache::for_tests(1 << 20, 4));
         let s = serve(&cache, opts());
-        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
-        auth(&mut c).await;
+        let mut c = connect(&s).await;
         let key = |i: u32| i.to_le_bytes();
         let mut req = Vec::new();
         let mut want: Vec<(Status, &[u8])> = Vec::new();
@@ -3282,8 +3221,7 @@ mod tests {
         let opts = opts();
         let workers = opts.workers.clone();
         let s = serve(&cache, opts);
-        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
-        auth(&mut c).await;
+        let c = connect(&s).await;
         let a: Vec<u8> = (0..3u32 << 20).map(|i| (i % 253) as u8).collect();
         let b = vec![9u8; 1 << 20];
         let x: Vec<u8> = (0..200u32 << 10).map(|i| (i % 241) as u8).collect();
@@ -3358,8 +3296,7 @@ mod tests {
     async fn a_large_value_cut_off_is_not_stored() {
         let cache = Arc::new(Cache::for_tests(64 << 20, 1));
         let s = serve(&cache, opts());
-        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
-        auth(&mut c).await;
+        let mut c = connect(&s).await;
         let set = wire::encode_set(b"k", &vec![3u8; 4 << 20]);
         c.write_all(&wire::encode_header(Op::Set as u8, set.len()))
             .await
@@ -3367,8 +3304,7 @@ mod tests {
         c.write_all(&set[..set.len() / 2]).await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         drop(c);
-        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
-        auth(&mut c).await;
+        let mut c = connect(&s).await;
         send(&mut c, Op::Get, b"k").await;
         assert_eq!(reply(&mut c).await, (Status::NotFound, vec![]));
         assert!(cache.get(b"k").is_none());
@@ -3381,8 +3317,7 @@ mod tests {
         let cache = Arc::new(Cache::for_tests(64 << 20, 1));
         let opts = opts().idle_timeout(Some(Duration::from_millis(200)));
         let s = serve(&cache, opts);
-        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
-        auth(&mut c).await;
+        let mut c = connect(&s).await;
         let big = vec![7u8; 4 << 20];
         let set = wire::encode_set(b"k", &big);
         send(&mut c, Op::Set, &set).await;
@@ -3414,8 +3349,7 @@ mod tests {
         const IDLE: Duration = Duration::from_millis(500);
         let cache = Arc::new(Cache::for_tests(128 << 20, 1));
         let s = serve(&cache, opts().idle_timeout(Some(IDLE)));
-        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
-        auth(&mut c).await;
+        let mut c = connect(&s).await;
         let big = vec![7u8; 40 << 20];
         cache.set(b"k", &big).unwrap();
         send(&mut c, Op::Get, b"k").await;
@@ -3444,13 +3378,11 @@ mod tests {
         let cache = Arc::new(Cache::for_tests(64 << 20, 1));
         let opts = opts().idle_timeout(Some(Duration::from_millis(200)));
         let s = serve(&cache, opts);
-        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
-        auth(&mut c).await;
+        let mut c = connect(&s).await;
         let big = vec![7u8; 4 << 20];
         let set = wire::encode_set(b"k", &big);
         send(&mut c, Op::Set, &set).await;
-        let mut hdr = [0u8; wire::HEADER_LEN];
-        c.read_exact(&mut hdr).await.unwrap();
+        assert_eq!(reply(&mut c).await, (Status::Ok, vec![]));
         // A 60 MiB reply, then a frame the server refuses and closes on.
         let mut get = wire::BatchEncoder::new();
         for _ in 0..15 {
@@ -3478,8 +3410,7 @@ mod tests {
     async fn a_large_value_the_budget_shrank_under_is_refused() {
         let cache = Arc::new(Cache::for_tests(8 << 20, 1));
         let s = serve(&cache, opts());
-        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
-        auth(&mut c).await;
+        let mut c = connect(&s).await;
         for i in 0..100u32 {
             cache.set(&i.to_be_bytes(), b"v").unwrap();
         }
@@ -3528,6 +3459,30 @@ mod tests {
         assert_eq!(reply(c).await, (Status::Ok, who().encode().to_vec()));
     }
 
+    /// A connection to `s` past its AUTH.
+    async fn connect(s: &Running) -> TcpStream {
+        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
+        auth(&mut c).await;
+        c
+    }
+
+    /// The same over TLS, before its AUTH.
+    async fn connect_tls(s: &Running) -> tokio_rustls::client::TlsStream<TcpStream> {
+        let (connector, name) = crate::tls::testing::client();
+        let tcp = TcpStream::connect(s.local_addr()).await.unwrap();
+        connector.connect(name, tcp).await.unwrap()
+    }
+
+    /// What `c` still gets until the server closes it, within `limit`.
+    async fn until_closed(c: &mut TcpStream, limit: Duration) -> Vec<u8> {
+        let mut rest = Vec::new();
+        tokio::time::timeout(limit, c.read_to_end(&mut rest))
+            .await
+            .expect("closed by the server")
+            .unwrap();
+        rest
+    }
+
     /// Connections handed to the worker threads are counted under one
     /// limit and all drained at shutdown.
     #[tokio::test]
@@ -3537,8 +3492,7 @@ mod tests {
         let s = server_with(o);
         let mut conns = Vec::new();
         for _ in 0..5 {
-            let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
-            auth(&mut c).await;
+            let c = connect(&s).await;
             conns.push(c);
         }
         assert_eq!(s.open_connections(), 5);
@@ -3557,15 +3511,10 @@ mod tests {
     #[tokio::test]
     async fn shutdown_closes_what_outlasts_the_drain() {
         let s = server();
-        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
-        auth(&mut c).await;
+        let mut c = connect(&s).await;
         let start = Instant::now();
         let run = shut_down(s);
-        let mut rest = Vec::new();
-        tokio::time::timeout(DRAIN_TIMEOUT * 2, c.read_to_end(&mut rest))
-            .await
-            .expect("closed by the server")
-            .unwrap();
+        until_closed(&mut c, DRAIN_TIMEOUT * 2).await;
         assert!(start.elapsed() >= DRAIN_TIMEOUT - Duration::from_millis(100));
         assert!(finishes(&run, Duration::from_secs(1)).await);
     }
@@ -3573,17 +3522,14 @@ mod tests {
     #[tokio::test]
     async fn oversized_frame_is_refused() {
         let s = server();
-        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
-        auth(&mut c).await;
+        let mut c = connect(&s).await;
         c.write_all(&wire::encode_header(Op::Get as u8, MAX_FRAME + 1))
             .await
             .unwrap();
-        let mut hdr = [0u8; wire::HEADER_LEN];
-        c.read_exact(&mut hdr).await.unwrap();
-        assert_eq!(wire::decode_header(&hdr).0, Status::TooLarge as u8);
+        assert_eq!(reply(&mut c).await.0, Status::TooLarge);
         let mut rest = Vec::new();
         c.read_to_end(&mut rest).await.unwrap();
-        assert_eq!(rest.len(), wire::decode_header(&hdr).1, "then disconnected");
+        assert!(rest.is_empty(), "then disconnected");
     }
 
     #[tokio::test]
@@ -3600,12 +3546,9 @@ mod tests {
         // The server is still accepting.
         let (st, _) = call(&s.shared.cache, Op::Get as u8, Bytes::from_static(b"k"));
         assert_eq!(st, Status::NotFound);
-        let mut c = TcpStream::connect(addr).await.unwrap();
-        auth(&mut c).await;
+        let mut c = connect(&s).await;
         send(&mut c, Op::Set, b"").await;
-        let mut hdr = [0u8; wire::HEADER_LEN];
-        c.read_exact(&mut hdr).await.unwrap();
-        assert_eq!(wire::decode_header(&hdr).0, Status::BadRequest as u8);
+        assert_eq!(reply(&mut c).await.0, Status::BadRequest);
         assert_eq!(s.open_connections(), 1, "the reset one is gone");
     }
 
@@ -3621,8 +3564,7 @@ mod tests {
         o.workers = Workers::with(4, 512);
         let workers = o.workers.clone();
         let s = server_with(o);
-        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
-        auth(&mut c).await;
+        let mut c = connect(&s).await;
         workers.pause(Duration::from_millis(300));
         tokio::time::sleep(Duration::from_millis(50)).await;
         let mut req = wire::encode_header(Op::Set as u8, 1 << 20).to_vec();
@@ -3647,13 +3589,11 @@ mod tests {
         o.workers = Workers::with(4, 512);
         let workers = o.workers.len();
         let s = server_with(o);
-        let mut busy = TcpStream::connect(s.local_addr()).await.unwrap();
-        auth(&mut busy).await;
+        let busy = connect(&s).await;
         // Dealt out in turn: the last one is on the busy one's worker.
         let mut others = Vec::new();
         for _ in 0..workers {
-            let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
-            auth(&mut c).await;
+            let c = connect(&s).await;
             others.push(c);
         }
         let c = others.last_mut().expect("a worker");
@@ -3701,8 +3641,7 @@ mod tests {
     async fn many_connections_that_never_pause_share_the_buffers() {
         use std::io::{Read, Write};
         let s = on_one_worker(None);
-        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
-        auth(&mut c).await;
+        let mut c = connect(&s).await;
         let answered = Arc::new(AtomicUsize::new(0));
         let mut busy = Vec::new();
         for _ in 0..12 {
@@ -3742,8 +3681,7 @@ mod tests {
     async fn a_flood_of_connections_starves_no_other() {
         use std::io::{Read, Write};
         let s = on_one_worker(None);
-        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
-        auth(&mut c).await;
+        let mut c = connect(&s).await;
         let addr = s.local_addr();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let floods: Vec<_> = (0..4)
@@ -3791,9 +3729,7 @@ mod tests {
     async fn a_burst_of_handshakes_is_answered_between_other_requests() {
         use std::io::Write;
         let s = on_one_worker(Some(crate::tls::testing::server()));
-        let (connector, name) = crate::tls::testing::client();
-        let tcp = TcpStream::connect(s.local_addr()).await.unwrap();
-        let mut c = connector.connect(name, tcp).await.unwrap();
+        let mut c = connect_tls(&s).await;
         auth(&mut c).await;
         let hello = client_hello();
         let peers: Vec<_> = (0..300)
@@ -3829,10 +3765,9 @@ mod tests {
     #[tokio::test]
     async fn a_resumed_session_without_a_key_exchange_is_served() {
         let tls12 = [&rustls::version::TLS12];
-        #[allow(deprecated)] // ring: see `tls::provider`
-        let ring = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let cert = crate::tls::testing::server().cert_resolver.clone();
-        let server = rustls::ServerConfig::builder_with_provider(ring)
+        let server = rustls::ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&tls12)
             .unwrap()
             .with_no_client_auth()
@@ -3884,11 +3819,7 @@ mod tests {
             tokio::time::sleep(cap / 4).await;
             c.write_all(&[b]).await.unwrap();
         }
-        let mut rest = Vec::new();
-        tokio::time::timeout(cap * 4, c.read_to_end(&mut rest))
-            .await
-            .expect("closed by the server")
-            .unwrap();
+        let rest = until_closed(&mut c, cap * 4).await;
         assert!(rest.is_empty(), "no reply to an incomplete frame");
         assert!(
             start.elapsed() >= cap - Duration::from_millis(50),
@@ -3921,25 +3852,16 @@ mod tests {
             }
         }
         for mut c in kept {
-            let mut rest = Vec::new();
-            tokio::time::timeout(cap * 4, c.read_to_end(&mut rest))
-                .await
-                .expect("closed at the AUTH deadline")
-                .unwrap();
+            until_closed(&mut c, cap * 4).await;
         }
     }
 
     #[tokio::test]
     async fn idle_connection_is_closed_after_the_timeout() {
         let s = server_with(opts().idle_timeout(Some(Duration::from_millis(200))));
-        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
-        auth(&mut c).await;
+        let mut c = connect(&s).await;
         let start = Instant::now();
-        let mut rest = Vec::new();
-        tokio::time::timeout(Duration::from_secs(5), c.read_to_end(&mut rest))
-            .await
-            .expect("closed by the server")
-            .unwrap();
+        let rest = until_closed(&mut c, Duration::from_secs(5)).await;
         assert!(rest.is_empty());
         assert!(start.elapsed() >= Duration::from_millis(150), "not before");
     }
@@ -3949,8 +3871,7 @@ mod tests {
     #[tokio::test]
     async fn activity_keeps_a_connection_open() {
         let s = server_with(opts().idle_timeout(Some(Duration::from_millis(300))));
-        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
-        auth(&mut c).await;
+        let mut c = connect(&s).await;
         for _ in 0..8 {
             tokio::time::sleep(Duration::from_millis(100)).await;
             send(&mut c, Op::Ping, b"").await;
@@ -3962,8 +3883,7 @@ mod tests {
     async fn connections_over_the_limit_wait_for_a_slot() {
         let s = server_with(opts().max_connections(NonZeroUsize::MIN));
         let addr = s.local_addr();
-        let mut first = TcpStream::connect(addr).await.unwrap();
-        auth(&mut first).await;
+        let first = connect(&s).await;
         assert_eq!(s.open_connections(), 1);
         // The second lands in the backlog: connected, but nobody answers.
         let mut second = TcpStream::connect(addr).await.unwrap();
@@ -4006,9 +3926,10 @@ mod tests {
         let s = serve(&cache, opts);
         assert!(s.is_tls());
         let addr = s.local_addr();
-        let (connector, name) = crate::tls::testing::client();
-        let tcp = TcpStream::connect(addr).await.unwrap();
-        let mut c = connector.connect(name, tcp).await.unwrap();
+        let mut c = connect_tls(&s).await;
+        // Post-quantum, and not P-384, which costs twice as much.
+        let kx = c.get_ref().1.negotiated_key_exchange_group();
+        assert_eq!(kx.unwrap().name(), rustls::NamedGroup::X25519MLKEM768);
         send(&mut c, Op::Auth, b"t").await;
         // A TLS stream may keep the last records of a write until it is
         // flushed (see `FrameWriter::flush`).
@@ -4034,11 +3955,7 @@ mod tests {
         // A plain-text peer is not a TLS client: closed without a reply.
         let mut plain = TcpStream::connect(addr).await.unwrap();
         send(&mut plain, Op::Auth, b"t").await;
-        let mut rest = Vec::new();
-        tokio::time::timeout(Duration::from_secs(5), plain.read_to_end(&mut rest))
-            .await
-            .expect("closed by the server")
-            .unwrap();
+        let rest = until_closed(&mut plain, Duration::from_secs(5)).await;
         // At most a TLS alert record (content type 21), never a frame.
         assert!(rest.is_empty() || rest[0] == 0x15, "{rest:?}");
     }
@@ -4078,12 +3995,9 @@ mod tests {
     /// Every worker of `s` still completes handshakes and answers.
     async fn tls_serves_on(s: &Running) {
         for _ in 0..16 {
-            let tcp = TcpStream::connect(s.local_addr()).await.unwrap();
-            let (connector, name) = crate::tls::testing::client();
-            let mut c = tokio::time::timeout(Duration::from_secs(2), connector.connect(name, tcp))
+            let mut c = tokio::time::timeout(Duration::from_secs(2), connect_tls(s))
                 .await
-                .expect("handshake served")
-                .unwrap();
+                .expect("handshake served");
             send(&mut c, Op::Auth, b"t").await;
             c.flush().await.unwrap();
             let answer = tokio::time::timeout(Duration::from_secs(2), reply(&mut c))
@@ -4103,13 +4017,11 @@ mod tests {
         let opts = opts().tls(Some(crate::tls::testing::server()));
         let workers = opts.workers.clone();
         let s = serve(&cache, opts);
-        let (connector, name) = crate::tls::testing::client();
-        let tcp = TcpStream::connect(s.local_addr()).await.unwrap();
-        let mut c = connector.connect(name, tcp).await.unwrap();
+        let mut c = connect_tls(&s).await;
         let big: Vec<u8> = (0..4u32 << 20).map(|i| (i % 251) as u8).collect();
         let set = wire::encode_set(b"k", &big);
-        let mut req = wire::encode_header(Op::Auth as u8, 1).to_vec();
-        req.push(b't');
+        let mut req = Vec::new();
+        frame(&mut req, Op::Auth as u8, b"t");
         frame(&mut req, Op::Set as u8, &set);
         for _ in 0..2 {
             req.extend_from_slice(&wire::encode_header(Op::Get as u8, 1));
@@ -4137,8 +4049,8 @@ mod tests {
         // AUTH, then a SET of 10 KiB: records that end past rustls's first
         // 4 KiB read, then garbage claiming to be a record.
         let set = wire::encode_set(b"k", &[1u8; 10 << 10]);
-        let mut plain = wire::encode_header(Op::Auth as u8, 1).to_vec();
-        plain.push(b't');
+        let mut plain = Vec::new();
+        frame(&mut plain, Op::Auth as u8, b"t");
         frame(&mut plain, Op::Set as u8, &set);
         tls_raw(s.local_addr(), plain, |_, raw| {
             raw.extend_from_slice(&[0x17, 0x03, 0x03, 0x10, 0x00]);
@@ -4153,8 +4065,8 @@ mod tests {
     #[tokio::test]
     async fn input_after_close_notify_is_dropped() {
         let s = server_with(opts().tls(Some(crate::tls::testing::server())));
-        let mut plain = wire::encode_header(Op::Auth as u8, 1).to_vec();
-        plain.push(b't');
+        let mut plain = Vec::new();
+        frame(&mut plain, Op::Auth as u8, b"t");
         tls_raw(s.local_addr(), plain, |tls, raw| {
             tls.send_close_notify();
             while tls.wants_write() {
@@ -4184,11 +4096,7 @@ mod tests {
         // over (`TCP_DEFER_ACCEPT`), and the handshake waits for the rest.
         c.write_all(&[0x16]).await.unwrap();
         let start = Instant::now();
-        let mut rest = Vec::new();
-        tokio::time::timeout(cap * 4, c.read_to_end(&mut rest))
-            .await
-            .expect("closed by the server")
-            .unwrap();
+        let rest = until_closed(&mut c, cap * 4).await;
         assert!(rest.is_empty());
         assert!(
             start.elapsed() >= cap - Duration::from_millis(50),
@@ -4208,21 +4116,12 @@ mod tests {
         b.del(b"c");
         b.get(b"b");
         b.get(b"c");
-        let (st, body) = call(&cache, Op::Batch as u8, b.finish());
-        assert_eq!(st, Status::Ok);
-        assert!(body.len() <= MAX_RESPONSE);
-        let replies = wire::decode_replies(body).unwrap();
-        let st: Vec<_> = replies.iter().map(|(s, _)| Status::from_u8(*s)).collect();
+        let replies = run_batch(&cache, b);
         // The value that does not fit is refused on its own; the rest run
         // and answer as usual.
         assert_eq!(
-            st,
-            [
-                Some(Status::Ok),
-                Some(Status::Ok),
-                Some(Status::TooLarge),
-                Some(Status::NotFound)
-            ]
+            statuses(&replies),
+            [Status::Ok, Status::Ok, Status::TooLarge, Status::NotFound]
         );
         assert_eq!(replies[0].1.len(), v.len());
         assert!(cache.get(b"c").is_none());
@@ -4248,20 +4147,16 @@ mod tests {
         b.getdel(b"none");
         b.get(b"c");
         b.getdel(b"c");
-        let (st, body) = call(&cache, Op::Batch as u8, b.finish());
-        assert_eq!(st, Status::Ok);
-        assert!(body.len() <= MAX_RESPONSE);
-        let replies = wire::decode_replies(body).unwrap();
-        let st: Vec<_> = replies.iter().map(|(s, _)| Status::from_u8(*s)).collect();
+        let replies = run_batch(&cache, b);
         assert_eq!(
-            st,
+            statuses(&replies),
             [
-                Some(Status::Ok),
-                Some(Status::TooLarge),
-                Some(Status::Ok),
-                Some(Status::NotFound),
-                Some(Status::TooLarge),
-                Some(Status::TooLarge),
+                Status::Ok,
+                Status::TooLarge,
+                Status::Ok,
+                Status::NotFound,
+                Status::TooLarge,
+                Status::TooLarge,
             ]
         );
         assert_eq!(replies[0].1.len(), v.len());
@@ -4315,14 +4210,11 @@ mod tests {
         b.getdel(b"gd");
         b.get(b"w");
         b.push(Op::LeaseGet as u8, &wire::encode_lease_get(b"c", 60_000));
-        let (st, body) = call(&cache, Op::Batch as u8, b.finish());
-        assert_eq!(st, Status::Ok);
-        assert!(body.len() <= MAX_RESPONSE);
-        let replies = wire::decode_replies(body).unwrap();
+        let replies = run_batch(&cache, b);
         assert_eq!(replies.len(), 3);
         assert_eq!(&replies[0].1[..], b"precious");
         assert_eq!(replies[1].1.len(), w.len());
-        assert_eq!(Status::from_u8(replies[2].0), Some(Status::TooLarge));
+        assert_eq!(replies[2].0, Status::TooLarge);
         // No lease was taken: the next reader wins one.
         let g = epoch::pin();
         assert!(matches!(
@@ -4351,19 +4243,16 @@ mod tests {
             b.getdel(&[b'm', i]);
         }
         b.getdel(b"c");
-        let (st, body) = call(&cache, Op::Batch as u8, b.finish());
-        assert_eq!(st, Status::Ok);
-        assert!(body.len() <= MAX_RESPONSE);
-        let replies = wire::decode_replies(body).unwrap();
+        let replies = run_batch(&cache, b);
         assert_eq!(replies.len(), 33);
-        assert_eq!(Status::from_u8(replies[0].0), Some(Status::Ok));
+        assert_eq!(replies[0].0, Status::Ok);
         assert_eq!(replies[0].1.len(), room - tail);
-        assert_eq!(Status::from_u8(replies[1].0), Some(Status::TooLarge));
+        assert_eq!(replies[1].0, Status::TooLarge);
         assert!(!replies[1].1.is_empty(), "a refusal says why");
         for (s, _) in &replies[2..32] {
-            assert_eq!(Status::from_u8(*s), Some(Status::NotFound));
+            assert_eq!(*s, Status::NotFound);
         }
-        assert_eq!(Status::from_u8(replies[32].0), Some(Status::TooLarge));
+        assert_eq!(replies[32].0, Status::TooLarge);
         // Only what was returned is gone.
         assert!(cache.get(b"a").is_none());
         assert_eq!(cache.get(b"b").unwrap().value().len(), 2 * tail, "kept");

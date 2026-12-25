@@ -127,13 +127,23 @@ struct FileHeader {
 /// The magic number, the fields, and the CRC of both.
 const FILE_HEADER: usize = 6 * 8 + CRC;
 
+/// Have the last [`CRC`] bytes of `b` be the CRC of those before.
+fn seal(b: &mut [u8]) {
+    let (data, crc) = b.split_at_mut(b.len() - CRC);
+    crc.copy_from_slice(&crc32fast::hash(data).to_le_bytes());
+}
+
+/// Fail unless `ok`: what was read is as it was written.
+fn sound(ok: bool) -> io::Result<()> {
+    if ok { Ok(()) } else { Err(malformed()) }
+}
+
 /// The wall clock at the save, in milliseconds, and its CRC: behind the
 /// header, in what is left of its page.
 fn stamp(saved: i64) -> [u8; 8 + CRC] {
     let mut b = [0; 8 + CRC];
-    let (time, crc) = b.split_at_mut(8);
-    time.copy_from_slice(&saved.to_le_bytes());
-    crc.copy_from_slice(&crc32fast::hash(time).to_le_bytes());
+    b[..8].copy_from_slice(&saved.to_le_bytes());
+    seal(&mut b);
     b
 }
 
@@ -143,11 +153,8 @@ fn saved_at(file: &File) -> io::Result<i64> {
     let mut b = [0; 8 + CRC];
     file.read_exact_at(&mut b, FILE_HEADER as u64)?;
     let saved = i64::from_le_bytes(b[..8].try_into().unwrap());
-    if b == stamp(saved) {
-        Ok(saved)
-    } else {
-        Err(malformed())
-    }
+    sound(b == stamp(saved))?;
+    Ok(saved)
 }
 
 impl FileHeader {
@@ -164,8 +171,7 @@ impl FileHeader {
         for (to, w) in b.as_chunks_mut::<8>().0.iter_mut().zip(words) {
             *to = w.to_le_bytes();
         }
-        let (words, crc) = b.split_at_mut(FILE_HEADER - CRC);
-        crc.copy_from_slice(&crc32fast::hash(words).to_le_bytes());
+        seal(&mut b);
         b
     }
 
@@ -174,9 +180,7 @@ impl FileHeader {
         file.read_exact_at(&mut b, 0)?;
         let (words, crc) = b.split_at(FILE_HEADER - CRC);
         let word = |i: usize| u64::from_le_bytes(words[i * 8..][..8].try_into().unwrap());
-        if word(0) != MAGIC || crc32fast::hash(words).to_le_bytes() != crc {
-            return Err(malformed());
-        }
+        sound(word(0) == MAGIC && crc32fast::hash(words).to_le_bytes() == crc)?;
         Ok(Self {
             end: word(1),
             wall: word(2) as i64,
@@ -613,24 +617,28 @@ impl<'a> Out<'a> {
 
 /// A chunk to be read.
 struct Chunk {
-    /// Where its records start.
+    /// Where what is still to be read of it starts: its records at first.
     from: u64,
-    /// Their length in the file.
+    /// The records' length in the file.
     len: usize,
     packed: bool,
-    /// What `sum`, now of the length alone, has to come to.
+    /// What `sum`, of the length and what was read, has to come to.
     crc: [u8; CRC],
     sum: Crc,
 }
 
 impl Chunk {
+    /// Fill `buf` with what comes next.
+    fn read(&mut self, file: &File, buf: &mut [u8]) -> io::Result<()> {
+        file.read_exact_at(buf, self.from)?;
+        self.sum.update(buf);
+        self.from += buf.len() as u64;
+        Ok(())
+    }
+
     /// Fail unless all of the chunk was added to `sum`, and is as written.
     fn check(self) -> io::Result<()> {
-        if self.sum.finalize().to_le_bytes() == self.crc {
-            Ok(())
-        } else {
-            Err(malformed())
-        }
+        sound(self.sum.finalize().to_le_bytes() == self.crc)
     }
 }
 
@@ -695,15 +703,12 @@ impl Source<'_> {
             from, len, packed, ..
         } = chunk;
         if len > CHUNK {
-            if packed {
-                return Err(malformed());
-            }
+            sound(!packed)?;
             return self.load_long(cache, chunk);
         }
         buf.resize(len, 0);
-        self.file.read_exact_at(buf, from)?;
-        self.punch(from - HEAD as u64, self.chunk_end(from + len as u64));
-        chunk.sum.update(buf);
+        chunk.read(self.file, buf)?;
+        self.punch(from - HEAD as u64, self.chunk_end(chunk.from));
         chunk.check()?;
         let mut rest = &buf[..];
         if packed {
@@ -739,7 +744,7 @@ impl Source<'_> {
         for i in (first..built.len()).chain(0..first) {
             whole &= cache.shards[i].restore(&mut built[i], &guard);
         }
-        if whole { Ok(()) } else { Err(malformed()) }
+        sound(whole)
     }
 
     /// Where the page ends that a chunk's last record ends in at `to`: up to
@@ -773,26 +778,19 @@ impl Source<'_> {
     /// Read the one record of a chunk longer than one of several, its value
     /// straight into its entry.
     fn load_long(&self, cache: &Cache, mut chunk: Chunk) -> io::Result<()> {
-        let Chunk { mut from, len, .. } = chunk;
         // Of the page this is on, what is before was given back or, in a
         // chunk's first, is another chunk's.
-        let mut start = from - HEAD as u64;
+        let mut start = chunk.from - HEAD as u64;
         let mut head = [0; RECORD];
-        self.file.read_exact_at(&mut head, from)?;
+        chunk.read(self.file, &mut head)?;
         let r = Record::decode(&head);
         let vlen = r.vlen as usize;
-        if len != RECORD + r.key_len() + vlen {
-            return Err(malformed());
-        }
-        chunk.sum.update(&head);
+        sound(chunk.len == RECORD + r.key_len() + vlen)?;
         let mut key = vec![0; r.key_len()];
-        from += RECORD as u64;
-        self.file.read_exact_at(&mut key, from)?;
-        chunk.sum.update(&key);
-        from += key.len() as u64;
+        chunk.read(self.file, &mut key)?;
         let fits = check_fits(&key, vlen, cache.capacity / cache.shards.len());
         if r.rank() < self.from_rank || fits.is_err() {
-            self.punch(start, self.chunk_end(from + vlen as u64));
+            self.punch(start, self.chunk_end(chunk.from + vlen as u64));
             self.entries.fetch_add(1, Relaxed);
             return Ok(());
         }
@@ -800,24 +798,18 @@ impl Source<'_> {
         let mut part = vec![0; CHUNK];
         while v.remaining() > 0 {
             let part = &mut part[..CHUNK.min(v.remaining())];
-            self.file.read_exact_at(part, from)?;
-            from += part.len() as u64;
-            self.punch(start, from);
-            start = start.max(from - from % PAGE);
-            chunk.sum.update(part);
+            chunk.read(self.file, part)?;
+            self.punch(start, chunk.from);
+            start = start.max(chunk.from - chunk.from % PAGE);
             v.extend(part);
         }
-        self.punch(start, self.chunk_end(from));
+        self.punch(start, self.chunk_end(chunk.from));
         chunk.check()?;
         self.entries.fetch_add(1, Relaxed);
         let (shard, hash) = cache.locate(&key);
         let e = v.finish(hash, r.deadline(self.shift));
         r.restore(&e);
-        if shard.restore(&mut vec![e], &epoch::pin()) {
-            Ok(())
-        } else {
-            Err(malformed())
-        }
+        sound(shard.restore(&mut vec![e], &epoch::pin()))
     }
 }
 
