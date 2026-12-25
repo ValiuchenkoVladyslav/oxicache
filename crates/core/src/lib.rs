@@ -904,6 +904,7 @@ impl Cache {
         value: &[u8],
         ttl: impl Into<Ttl>,
     ) -> Result<bool, TooLarge> {
+        self.ease();
         let guard = epoch::pin();
         let mut now = Now::new(self);
         let capacity = self.per_shard.load(Relaxed);
@@ -930,6 +931,7 @@ impl Cache {
     /// entry that could never fit is [`TooLarge`] whether or not `key` is
     /// cached.
     pub fn add(&self, key: &[u8], value: &[u8], ttl: impl Into<Ttl>) -> Result<bool, TooLarge> {
+        self.ease();
         let guard = epoch::pin();
         let mut now = Now::new(self);
         let capacity = self.per_shard.load(Relaxed);
@@ -971,6 +973,7 @@ impl Cache {
         ttl_ms: u64,
     ) -> Result<i64, IncrError> {
         shard::check_fits(key, shard::incr::MAX_VALUE, self.per_shard.load(Relaxed))?;
+        self.ease();
         let guard = epoch::pin();
         let (shard, hash) = self.locate(key);
         let (new, retired) = shard.incr(hash, key, change, ttl_ms, || self.now(), &guard)?;
@@ -1000,6 +1003,7 @@ impl Cache {
         let Some(&first) = buckets.first().filter(|_| buckets.len() <= MAX_BUCKETS) else {
             return Err(TakeError::Count(buckets.len()));
         };
+        self.ease();
         let guard = epoch::pin();
         let capacity = self.per_shard.load(Relaxed);
         let mut found = [(&self.shards[0], 0, first); MAX_BUCKETS];
