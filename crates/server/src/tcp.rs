@@ -971,8 +971,8 @@ impl Session for FramedConn {
         Some((start, v))
     }
 
-    /// Answered as a SET that refuses its value: a `rebalance` since
-    /// `vacant` may have shrunk the shards below it.
+    /// Answered as a SET that has stored its value: what `vacant` has taken, the
+    /// cache takes.
     fn filled(&mut self, v: Vacant, out: &mut FrameWriter) {
         if hot::due() {
             self.slot.metrics.hot.sample_key(v.key());
@@ -1897,7 +1897,7 @@ fn found_or_not(found: bool, out: &mut FrameWriter) {
     out.header(if found { Status::Ok } else { Status::NotFound } as u8, 0)
 }
 
-/// Refuse an entry that could never fit its shard, and count it (see
+/// Refuse an entry that is too large for the cache, and count it (see
 /// [`refuse`]).
 #[cold]
 fn too_large(e: TooLarge, metrics: &Metrics, out: &mut FrameWriter, room: usize) {
@@ -1905,8 +1905,8 @@ fn too_large(e: TooLarge, metrics: &Metrics, out: &mut FrameWriter, room: usize)
     refuse(out, Status::TooLarge, room, e);
 }
 
-/// A SET's answer: `Ok`, or `TooLarge` (counted) for an entry that could
-/// never fit its shard, its message kept within `room` bytes (header included).
+/// A SET's answer: `Ok`, or `TooLarge` (counted) for an entry that is too large
+/// for the cache, its message kept within `room` bytes (header included).
 #[inline]
 fn stored(
     r: std::result::Result<(), TooLarge>,
@@ -3447,20 +3447,17 @@ mod tests {
         assert!(n < 15 * big.len(), "reply was not cut short: {n} bytes");
     }
 
-    /// A large value the cache took the start of is checked again once
-    /// all of it is in: if a `rebalance` shrank the shard below it
-    /// meanwhile, it is refused as a SET would be, not stored at the cost
-    /// of every other entry.
+    /// A large value the cache took the start of is stored once all of it is in,
+    /// whatever a `rebalance` made of the budget meanwhile.
     #[tokio::test]
-    async fn a_large_value_the_budget_shrank_under_is_refused() {
+    async fn a_large_value_is_stored_though_the_budget_shrank() {
         let cache = Arc::new(Cache::for_tests(8 << 20, 1));
         let s = serve(&cache, opts());
         let mut c = connect(&s).await;
         for i in 0..100u32 {
             cache.set(&i.to_be_bytes(), b"v").unwrap();
         }
-        // Fits the shard as it starts, not once `rebalance` has run.
-        let big = vec![3u8; (8 << 20) - (128 << 10)];
+        let big = vec![3u8; (4 << 20) - (8 << 10)];
         let set = wire::encode_set(b"big", &big);
         let mut req = Vec::new();
         frame(&mut req, Op::Set as u8, &set);
@@ -3471,10 +3468,8 @@ mod tests {
         cache.rebalance();
         c.write_all(rest).await.unwrap();
         let (status, _) = reply(&mut c).await;
-        assert_eq!(status, Status::TooLarge);
-
-        assert!(cache.get(b"big").is_none());
-        assert_eq!(cache.len(), 100, "nothing evicted");
+        assert_eq!(status, Status::Ok);
+        assert_eq!(cache.get(b"big").unwrap().value(), &big[..]);
     }
 
     /// Append a frame of `tag`, an op or a status, to `out`.

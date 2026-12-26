@@ -44,6 +44,7 @@
 //! reader finds it and the mutex is free, or when the crawler
 //! ([`Shard::crawl`]) walks past.
 
+pub(super) mod common;
 pub(super) mod gcra;
 pub(super) mod incr;
 #[cfg(unix)]
@@ -53,6 +54,7 @@ use std::collections::VecDeque;
 use std::mem::MaybeUninit;
 use std::num::NonZeroU64;
 use std::ptr::NonNull;
+use std::sync::Arc;
 use std::sync::atomic::{
     AtomicU8, AtomicU16, AtomicU32, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
@@ -68,6 +70,7 @@ use super::table::{
     Candidate, EntryRef, Index, Inserted, WARM_LINES, Writer, prefetch_addr, retire_both,
 };
 use super::{Taken, Ttl, Verdict, early, large, mem, slab};
+use common::{Common, WIDE_SHARE};
 
 /// Where RECENT's target starts, as a share of the shard's bytes. ARC
 /// starts at none; from the middle the target reaches either extreme in
@@ -129,6 +132,9 @@ const STAGE: u8 = YOUNG | ADMITTED_ONCE;
 const COUNTER: u8 = 16;
 /// The same of a rate limit's bucket ([`Entry::bucket`]).
 const BUCKET: u8 = 32;
+/// The entry is charged to all shards ([`common`]): set before it joins a queue
+/// ([`Queues::weigh`]) and never changed.
+const WIDE: u8 = 64;
 
 /// A ghost's note, two bits. The queue its entry left: the index counts
 /// ghosts by this one.
@@ -152,11 +158,12 @@ fn ghost_life(len: usize) -> u64 {
     (len - len / 4) as u64
 }
 
-/// An entry whose cost exceeds the byte budget of the shard it hashes to.
+/// An entry whose cost exceeds what the cache takes for one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("entry of {cost} bytes exceeds the per-shard capacity of {capacity} bytes")]
+#[error("entry of {cost} bytes exceeds the limit of {capacity} bytes for one")]
 pub struct TooLarge {
     pub cost: usize,
+    /// The most one may cost: half of the cache's capacity.
     pub capacity: usize,
 }
 
@@ -165,10 +172,13 @@ pub struct TooLarge {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Retired {
     /// Entries whose key and value are shorter than [`NT_MIN`].
-    pub small: usize,
+    pub small: u32,
     /// The longer ones, and their total cost.
-    pub large: usize,
+    pub large: u32,
     pub large_bytes: usize,
+    /// Where the last entry is that was stored and is charged to all shards, 0 if
+    /// none was: the shards are yet to make room for it (`Cache::share_out`).
+    pub wide: usize,
 }
 
 impl Retired {
@@ -184,7 +194,7 @@ impl Retired {
             Self {
                 large: 1,
                 large_bytes: e.cost(),
-                small: 0,
+                ..Self::default()
             }
         }
     }
@@ -196,6 +206,9 @@ impl std::ops::AddAssign for Retired {
         self.small += o.small;
         self.large += o.large;
         self.large_bytes += o.large_bytes;
+        if o.wide != 0 {
+            self.wide = o.wide;
+        }
     }
 }
 
@@ -221,8 +234,9 @@ struct Header {
     flags: AtomicU8,
     /// What only the writer changes, under the mutex: the queue in the low
     /// two bits ([`RECENT`], [`FREQUENT`] or [`DEAD`]), and [`YOUNG`] and
-    /// [`ADMITTED_ONCE`]; and [`COUNTER`] or [`BUCKET`], which never change. Apart from `flags` so that a reader's store of a
-    /// hit can never put back a bit the writer has just cleared.
+    /// [`ADMITTED_ONCE`]; and [`COUNTER`] or [`BUCKET`], and [`WIDE`], which
+    /// never change. Apart from `flags` so that a reader's store of a hit can
+    /// never put back a bit the writer has just cleared.
     state: AtomicU8,
     /// Slab class of the allocation, which is its size, or [`LARGE_CLASS`]
     /// for an entry too large for the slab, so `Drop` knows where to return
@@ -604,10 +618,10 @@ impl std::fmt::Debug for Vacant {
     }
 }
 
-/// Whether an entry for `key` and a value of `len` bytes can ever be
-/// resident in a shard of `capacity` bytes. The header holds the value's
-/// length as `u32` and the key's in [`KEY_BITS`], so no shard takes an
-/// entry costlier than a 4 GiB value, nor a key over [`MAX_KEY`] bytes.
+/// Whether an entry for `key` and a value of `len` bytes costs no more than
+/// `capacity` bytes. The header holds the value's length as `u32` and the
+/// key's in [`KEY_BITS`], so no cache takes an entry costlier than a 4 GiB
+/// value, nor a key over [`MAX_KEY`] bytes.
 #[inline(always)]
 pub fn check_fits(key: &[u8], len: usize, capacity: usize) -> Result<(), TooLarge> {
     // Most are far from any limit, which takes no exact cost to see: a chunk
@@ -1198,6 +1212,18 @@ impl Entry {
         s.store(s.load(Relaxed) & !QUEUE_MASK | queue, Relaxed);
     }
 
+    /// Whether it is charged to all shards.
+    #[inline]
+    fn wide(&self) -> bool {
+        self.header().state.load(Relaxed) & WIDE != 0
+    }
+
+    /// Only for an entry in no queue yet, by the shard's writer.
+    fn set_wide(&self) {
+        let s = &self.header().state;
+        s.store(s.load(Relaxed) | WIDE, Relaxed);
+    }
+
     /// Whether it is in the index still. Only for the shard's writer.
     fn live(&self) -> bool {
         self.queue() != DEAD
@@ -1742,7 +1768,10 @@ struct Queues {
     /// Whether an entry with one hit moves to FREQUENT, as two always do.
     /// Decided by [`judge`](Self::judge) from the tallies below.
     admit_once: bool,
-    /// Bytes of live entries in each queue, and the budget for both.
+    /// Bytes of live entries in each queue, of a [`WIDE`] one its
+    /// [part](Common::part), and the budget for both: the shard's slice less
+    /// its parts of the other shards' wide entries. It may be less than there
+    /// is by now ([`over`](Self::over)), but not more for long.
     bytes: [usize; 2],
     capacity: usize,
 
@@ -1755,9 +1784,10 @@ struct Queues {
     /// by each write since. A lower bound only, as entries that leave by
     /// other ways do not raise it, so a purge it sets off may find nothing.
     soonest: u64,
-    /// The bytes RECENT is meant to hold: it gives up its tail while it has
-    /// this many or more, FREQUENT gives up its own otherwise. Moved by
-    /// ghost hits ([`Queues::adapt`]).
+    /// The bytes RECENT is meant to hold of a slice that is all the shard's
+    /// ([`at_target`](Self::at_target)): it gives up its tail while it has this
+    /// many or more, FREQUENT gives up its own otherwise. Moved by ghost hits
+    /// ([`Queues::adapt`]).
     target: usize,
 
     /// RECENT and FREQUENT, indexed by [`RECENT`]/[`FREQUENT`]. The front
@@ -1790,10 +1820,36 @@ struct Queues {
     recent_evictions: u64,
     /// Entries at the back of RECENT that may still be young.
     young: usize,
+    /// The budget, and what all shards are charged for the wide entries.
+    common: Arc<Common>,
+    /// The parts of those in this shard.
+    wide: usize,
     /// Entries evicted, and expired entries reclaimed, since the shard last
     /// added them to its stats, which come next.
-    evicted: u64,
-    expired: u64,
+    evicted: u32,
+    expired: u32,
+}
+
+/// What is not to be evicted to make room for an entry charged to all shards,
+/// as long as another shard has something to evict.
+#[derive(Clone, Copy, Default)]
+pub struct Spared {
+    /// The entry that is there, which is the one the room is made for.
+    pub at: usize,
+    /// Those that were hit. In its turn an entry that was hit goes round once
+    /// more, which where there are few does not take it past another.
+    pub hit: bool,
+}
+
+/// What came of [`Shard::shrink`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shrunk {
+    /// The shard is down to what it was to come to.
+    Done,
+    /// It is not yet, and there is more to evict.
+    More,
+    /// It is not, with nothing left but what is spared.
+    Stuck,
 }
 
 /// What reclaiming an expired entry at a queue tail needs besides the
@@ -1820,6 +1876,96 @@ impl Queues {
     #[inline]
     fn used(&self) -> usize {
         self.bytes.iter().sum()
+    }
+
+    /// The bytes charged to this shard: [`used`](Self::used), and its parts of
+    /// the other shards' wide entries. Over all shards that is what all entries
+    /// cost.
+    fn load(&self) -> usize {
+        (self.used() + self.common.wide()).saturating_sub(self.wide)
+    }
+
+    /// Learn what there is for this shard by now.
+    #[inline(always)]
+    fn refit(&mut self) {
+        self.capacity = self.common.room(self.wide);
+    }
+
+    /// Whether RECENT, which has `recent` bytes, holds its target or more. Of a
+    /// slice that is partly taken by other shards' wide entries, the target is
+    /// for as large a share of what is left.
+    #[inline(always)]
+    fn at_target(&self, recent: usize) -> bool {
+        let slice = self.common.slice();
+        if self.capacity == slice {
+            return recent >= self.target;
+        }
+        recent as u128 * slice as u128 >= self.target as u128 * self.capacity as u128
+    }
+
+    /// Whether `more` bytes would be over the budget. Asks how much that is
+    /// before it says so: other shards' wide entries may have left.
+    #[inline(always)]
+    fn over(&mut self, more: usize) -> bool {
+        self.used() + more > self.capacity && {
+            self.refit();
+            self.used() + more > self.capacity
+        }
+    }
+
+    /// What this shard is charged for `e`, which is new here: what it costs, or
+    /// if that is much for this shard its part of it, `e` being wide then.
+    #[inline(always)]
+    fn weigh(&mut self, e: &Entry) -> usize {
+        let cost = e.cost();
+        if cost <= self.capacity / WIDE_SHARE {
+            return cost;
+        }
+        self.weigh_wide(e, cost)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn weigh_wide(&mut self, e: &Entry, cost: usize) -> usize {
+        self.refit();
+        // One too small for that is wide all the same if there is no space for it
+        // here at all: other shards' wide entries have it, and are to give way.
+        let own =
+            cost <= self.capacity / WIDE_SHARE || cost <= self.capacity && !self.common.worth(cost);
+        if own || self.common.alone() {
+            return cost;
+        }
+        e.set_wide();
+        self.common.part(cost)
+    }
+
+    /// What this shard is charged for `e`, one of its entries.
+    #[inline(always)]
+    fn weight(&self, e: &Entry) -> usize {
+        match e.cost() {
+            cost if e.wide() => self.common.part(cost),
+            cost => cost,
+        }
+    }
+
+    /// `e` joins a queue, which is charged `weight` for it: if it is wide, so
+    /// are the other shards.
+    #[inline(always)]
+    fn joins(&mut self, e: &Entry, weight: usize) {
+        if e.wide() {
+            self.wide += weight;
+            self.common.join(weight);
+            self.released.wide = e.as_ptr() as usize;
+        }
+    }
+
+    /// `e`, which was charged `weight`, has left its queue.
+    #[inline(always)]
+    fn leaves(&mut self, e: &Entry, weight: usize) {
+        if e.wide() {
+            self.wide -= weight;
+            self.common.leave(weight);
+        }
     }
 
     #[inline]
@@ -1955,16 +2101,19 @@ impl Queues {
     /// slot.
     #[inline]
     fn unqueue(&mut self, e: &Entry) {
-        self.bytes[e.queue() as usize] -= e.cost();
+        let weight = self.weight(e);
+        self.bytes[e.queue() as usize] -= weight;
+        self.leaves(e, weight);
         e.set_queue(DEAD);
         self.released += Retired::one(e);
     }
 
-    /// Append `e`, which is in no queue, to `to`, counting its `cost` there.
-    #[inline]
-    fn enqueue(&mut self, to: u8, e: Entry, cost: usize) {
+    /// Append `e`, which is new, to `to`, counting its `weight` there.
+    #[inline(always)]
+    fn enqueue(&mut self, to: u8, e: Entry, weight: usize) {
         e.set_queue(to);
-        self.bytes[to as usize] += cost;
+        self.bytes[to as usize] += weight;
+        self.joins(&e, weight);
         self.push(to, e);
     }
 
@@ -1988,10 +2137,13 @@ impl Queues {
     }
 
     /// Append `e`, just popped from its queue, to FREQUENT.
+    #[inline(always)]
     fn promote(&mut self, e: Entry) {
-        let cost = e.cost();
-        self.bytes[e.queue() as usize] -= cost;
-        self.enqueue(FREQUENT, e, cost);
+        let weight = self.weight(&e);
+        self.bytes[e.queue() as usize] -= weight;
+        e.set_queue(FREQUENT);
+        self.bytes[FREQUENT as usize] += weight;
+        self.push(FREQUENT, e);
     }
 
     /// An entry the index let go of: empty its queue slot, release its
@@ -2019,13 +2171,15 @@ impl Queues {
         self.evict_stranded(guard);
     }
 
-    /// Put `new`, whose cost is `cost`, in slot `i` of its queue in place of
+    /// Put `new`, which is charged `cost`, in slot `i` of its queue in place of
     /// `old`, an entry the index let go of that was charged `was`: what
     /// [`mark_dead`](Self::mark_dead) and then [`Fifo::fill`] would do, for
     /// an overwrite that needs no room made.
     #[inline]
     fn swap(&mut self, i: usize, old: Entry, was: usize, new: Entry, cost: usize, guard: &Guard) {
         let queue = old.queue();
+        self.leaves(&old, was);
+        self.joins(&new, cost);
         new.set_queue(queue);
         if new.deadline() != 0 {
             self.soonest = self.soonest.min(new.deadline());
@@ -2065,11 +2219,17 @@ impl Queues {
     /// [purge](Self::purge), anywhere, and then count as the room made.
     /// Returns whether anything was taken out.
     fn replace(&mut self, cx: &Cx) -> bool {
+        self.replace_but::<false>(cx, Spared::default())
+    }
+
+    /// [`replace`](Self::replace), which if `CHOOSY` leaves alone what is
+    /// `spared`: nothing is taken out if there is nothing else.
+    fn replace_but<const CHOOSY: bool>(&mut self, cx: &Cx, spared: Spared) -> bool {
         let expired = self.expired;
         let mut swept = 0;
         loop {
             let recent = self.bytes[RECENT as usize];
-            let mut queue = if recent > 0 && recent >= self.target {
+            let mut queue = if recent > 0 && self.at_target(recent) {
                 RECENT
             } else {
                 FREQUENT
@@ -2095,6 +2255,24 @@ impl Queues {
             if self.expired != expired {
                 return true;
             }
+            if CHOOSY {
+                let v = &self.fifo[queue as usize];
+                if v.get(0).is_some_and(|e| e.as_ptr() as usize == spared.at) {
+                    if v.entries() > 1 {
+                        // It has the place of the one it replaced. Those behind it
+                        // are as old by now.
+                        self.pass_over(queue);
+                        continue;
+                    }
+                    queue ^= 1;
+                    if !self.live_front(queue, cx) {
+                        return false;
+                    }
+                }
+                if spared.hit && swept >= self.fifo.iter().map(Fifo::entries).sum() {
+                    return false;
+                }
+            }
             let f = self.fifo[queue as usize]
                 .get(0)
                 .expect("a live front")
@@ -2114,6 +2292,17 @@ impl Queues {
             } else {
                 self.evict(queue, e, once, cx);
                 return true;
+            }
+        }
+    }
+
+    /// Move the entry at the front of `queue` to its back.
+    fn pass_over(&mut self, queue: u8) {
+        if let Some(e) = self.pop(queue) {
+            self.push(queue, e);
+            if queue == RECENT {
+                // The young are one place further from the back.
+                self.young += 1;
             }
         }
     }
@@ -2181,6 +2370,7 @@ impl Queues {
 
     /// Evict `e`, out of `queue` already, `once` if it leaves RECENT with
     /// one hit: out of the index with a ghost that says where it came from.
+    #[inline(always)]
     fn evict(&mut self, queue: u8, e: Entry, once: bool, cx: &Cx) {
         let mut note = if queue == FREQUENT { FROM_FREQUENT } else { 0 };
         if once {
@@ -2216,8 +2406,8 @@ impl Queues {
 
     /// A key evicted from `from` was written again while its ghost lasted:
     /// that queue was too small for it. Move RECENT's target towards it, by
-    /// the new entry's `cost` times ARC's step (the ratio of the two ghost
-    /// populations, so the scarcer kind of evidence weighs more).
+    /// what the new entry is charged (`cost`) times ARC's step (the ratio of
+    /// the two ghost populations, so the scarcer kind of evidence weighs more).
     fn adapt(&mut self, from_frequent: bool, cost: usize, ghosts: [usize; 2]) {
         let [recent, frequent] = ghosts;
         if from_frequent {
@@ -2225,7 +2415,7 @@ impl Queues {
             self.target = self.target.saturating_sub(step);
         } else {
             let step = (frequent / (recent + 1)).max(1) * ADAPT * cost;
-            self.target = self.target.saturating_add(step).min(self.capacity);
+            self.target = self.target.saturating_add(step).min(self.common.slice());
         }
     }
 
@@ -2274,7 +2464,7 @@ impl Queues {
             // entry's cost for every key's.
             let cycle = usize::try_from(age + recent).unwrap_or(usize::MAX);
             let room = (cycle + cycle / 32 + 1).saturating_mul(cost);
-            self.target = self.target.max(room).min(self.capacity);
+            self.target = self.target.max(room).min(self.common.slice());
         }
     }
 
@@ -2387,8 +2577,15 @@ pub struct Crawled {
 }
 
 impl Shard {
-    /// `capacity` is the byte budget of live entries.
+    /// The only shard of a cache of `capacity` bytes.
+    #[cfg(test)]
     pub fn new(capacity: usize) -> Self {
+        Self::one_of(Arc::new(Common::new(capacity, 1)))
+    }
+
+    /// One of those that share `common`.
+    pub fn one_of(common: Arc<Common>) -> Self {
+        let capacity = common.room(0);
         Self {
             index: Index::new(),
             q: Locked(Mutex::new(Queues {
@@ -2414,6 +2611,8 @@ impl Shard {
                 witness_at: WITNESS_GAP,
                 recent_evictions: 0,
                 young: 0,
+                common,
+                wide: 0,
                 evicted: 0,
                 expired: 0,
             })),
@@ -2534,7 +2733,7 @@ impl Shard {
         // The write before this one may have been in the same hold.
         q.settle();
         let (hash, guard) = (entry.hash(), cx.guard);
-        let cost = entry.cost();
+        let cost = q.weigh(&entry);
         q.leases.cancel(hash);
         q.since_purge = q.since_purge.saturating_add(1);
         q.quiet = q.quiet.saturating_add(1);
@@ -2575,7 +2774,7 @@ impl Shard {
                 if !WARM {
                     old.prefetch_chunk(1);
                 }
-                let was = old.cost();
+                let was = q.weight(&old);
                 if q.used() - was + cost <= q.capacity
                     && let Some(i) = q.fifo[old.queue() as usize].slot_of(&old)
                 {
@@ -2594,18 +2793,24 @@ impl Shard {
             }
         }
         q.evict_stranded(guard);
-        while q.used() + cost > q.capacity && q.replace(cx) {}
+        // For one charged to all shards the caller has them make room in turn. To
+        // begin with this one every time would leave it as small as it is, however
+        // many more of its keys are asked for than of another's.
+        if q.over(cost) && !entry.wide() {
+            while q.replace(cx) && q.used() + cost > q.capacity {}
+        }
         // Only now: a purge above learns the soonest deadline anew from the
         // queues, which this entry is not in yet.
         if entry.deadline() != 0 {
             q.soonest = q.soonest.min(entry.deadline());
         }
         // The old entry's slot, unless making room popped it.
-        let v = &mut q.fifo[to as usize];
-        if let Some(i) = hole.and_then(|seq: u64| seq.checked_sub(v.popped)) {
+        let popped = q.fifo[to as usize].popped;
+        if let Some(i) = hole.and_then(|seq: u64| seq.checked_sub(popped)) {
             entry.set_queue(to);
-            v.fill(i as usize, entry);
             q.bytes[to as usize] += cost;
+            q.joins(&entry, cost);
+            q.fifo[to as usize].fill(i as usize, entry);
         } else {
             if to == RECENT {
                 q.end_youth();
@@ -2951,53 +3156,101 @@ impl Shard {
     /// mutex, so the adds need not be locked.
     #[inline]
     fn take(&self, q: &mut Queues) -> Retired {
-        add_unshared(&self.stats.evictions, std::mem::take(&mut q.evicted));
-        add_unshared(&self.stats.expired, std::mem::take(&mut q.expired));
+        let (evicted, expired) = (
+            std::mem::take(&mut q.evicted),
+            std::mem::take(&mut q.expired),
+        );
+        add_unshared(&self.stats.evictions, evicted.into());
+        add_unshared(&self.stats.expired, expired.into());
         std::mem::take(&mut q.released)
     }
 
+    /// The bytes charged to the shard: over all of a cache's shards, those of
+    /// its entries.
     pub fn used_bytes(&self) -> usize {
-        self.q.lock().used()
+        self.q.lock().load()
     }
 
-    /// The bytes charged to the shard's entries, and those of their own
-    /// allocations among them (slab chunks, and pages beyond the slab):
-    /// all but their slots.
+    /// [`used_bytes`](Self::used_bytes), and those of the entries' own
+    /// allocations among them (slab chunks, and pages beyond the slab): all but
+    /// their slots.
     pub fn usage(&self) -> (usize, usize) {
-        // The index's length read under the same lock as `used`: a write
-        // between the two could otherwise take it past `used`.
+        // The index's length read under the same lock: a write between the two
+        // could otherwise take it past the other.
         let q = self.q.lock();
-        let used = q.used();
-        (used, used - self.index.len() * SLOT_OVERHEAD)
+        let used = q.load();
+        let slots = self.index.len() * SLOT_OVERHEAD;
+        (used, used.saturating_sub(slots))
     }
 
-    /// Change the byte budget. A smaller one is reached by the writes that
+    /// Go by the budget there is now. A smaller one is reached by the writes that
     /// follow, each evicting until it fits.
-    pub fn set_capacity(&self, capacity: usize) {
+    pub fn refit(&self) {
         let mut q = self.q.lock();
-        q.capacity = capacity;
-        q.target = q.target.min(capacity);
+        q.refit();
+        q.target = q.target.min(q.common.slice());
     }
 
-    /// Evict in turn until no more than `to` bytes are charged, `most` entries
-    /// at the most. Returns what was retired, and whether there is more to go.
+    /// Check that what the shard is charged is what its entries add up to: its
+    /// parts of its own wide ones.
+    #[cfg(test)]
+    pub fn check_charged(&self) -> usize {
+        let q = self.q.lock();
+        let (mut bytes, mut wide) = ([0; 2], 0);
+        for (sum, fifo) in bytes.iter_mut().zip(&q.fifo) {
+            for e in fifo.iter() {
+                *sum += q.weight(e);
+                wide += if e.wide() { q.weight(e) } else { 0 };
+            }
+        }
+        assert_eq!((bytes, wide), (q.bytes, q.wide));
+        wide
+    }
+
+    /// Have the shard, the only one, keep to `capacity` bytes.
+    #[cfg(test)]
+    pub fn set_capacity(&self, capacity: usize) {
+        self.q.lock().common.set_slice(capacity);
+        self.refit();
+    }
+
+    /// Evict in turn what is not `spared` until no more than `to` bytes are
+    /// charged, or if there is no `to` until the shard is within its budget,
+    /// `most` entries at the most. Returns what was retired, and whether that is
+    /// all.
     pub fn shrink(
         &self,
-        to: usize,
+        to: Option<usize>,
+        spared: Spared,
         most: usize,
         now: impl FnOnce() -> u64,
         guard: &Guard,
-    ) -> (Retired, bool) {
+    ) -> (Retired, Shrunk) {
         let cx = self.cx(false, now, guard);
         let mut q = self.q.lock();
-        let mut more = q.used() > to;
-        for _ in 0..most {
-            if !more {
-                break;
+        // Asked again after each: an entry charged to all shards may have left
+        // another one meanwhile.
+        let over = |q: &mut Queues| match to {
+            Some(to) => q.load() > to,
+            None => {
+                q.refit();
+                q.used() > q.capacity
             }
-            more = q.replace(&cx) && q.used() > to;
-        }
-        (self.take(&mut q), more)
+        };
+        let mut left = most;
+        let shrunk = loop {
+            if !over(&mut q) {
+                break Shrunk::Done;
+            }
+            if left == 0 {
+                break Shrunk::More;
+            }
+            left -= 1;
+            if !q.replace_but::<true>(&cx, spared) {
+                break Shrunk::Stuck;
+            }
+        };
+        (self.take(&mut q), shrunk)
     }
 
     /// Whether the index is part way through a resize.
@@ -3047,7 +3300,7 @@ impl Shard {
         let read = REFERENCED | if queue == RECENT { HALF } else { 0 };
         let cold = old.flags().load(Relaxed) & read == 0;
         let expired = old.expired(ms);
-        if expired || !slab::may_move(old.size(), cold, q.used() > q.capacity) {
+        if expired || !slab::may_move(old.size(), cold, q.over(0)) {
             let note = if queue == FREQUENT { FROM_FREQUENT } else { 0 };
             let note = (!expired).then_some(note);
             let e = self
@@ -3073,7 +3326,10 @@ impl Shard {
         };
         new.flags().store(prev.flags().load(Relaxed), Relaxed);
         // The copy's chunk may be of another size than the old one's.
-        q.bytes[queue as usize] = q.bytes[queue as usize] + new.cost() - prev.cost();
+        let (was, is) = (q.weight(&prev), q.weight(&new));
+        q.bytes[queue as usize] = q.bytes[queue as usize] - was + is;
+        q.leaves(&prev, was);
+        q.joins(&new, is);
         let v = &mut q.fifo[queue as usize];
         let held = v.slot_mut(i).replace(new).expect("just found there");
         let r = Retired::one(&prev);

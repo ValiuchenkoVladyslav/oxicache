@@ -6037,3 +6037,68 @@ the second table is not four times the first. 64x16 is 64 connections with 16 re
   main's, or too far apart from run to run.
 - `bench/compare/hard.sh` fails on this machine in `stuck` (137 MiB, for 136) and `wear`, before and after: peaks
   are the same or lower now.
+
+## A value may take half of the cache, however many shards there are (2026-12-26)
+
+Each shard has an equal slice of the capacity, and a value had to fit in one. So more cores meant a lower limit
+(with `--capacity 1G` and 16 cores some 60 MB), it moved with what else had memory, and servers of the same capacity
+could differ in what they took. Now one of up to half the capacity is stored, always.
+
+**How.** An entry that is large for its shard (over 1/8 of its bytes) is still in one shard's index and queues, but
+charged to all of them, an equal part each. The write that stores it then visits every shard, which evicts what is
+next in its own turn until its part fits. When one leaves, the other shards find out the next time they would have to
+evict. The write of a small entry never takes another shard's lock (`shard/common.rs`).
+
+Half, because that is what the budget may come down to when other things need memory. A server with one core used to
+take nearly all of its capacity, on a good day; that is the one limit that got lower. Above 128 MiB of capacity only
+the 64 MiB a request may have is left.
+
+### Hit ratio
+
+16 MiB in process, GETs and a SET after each miss, Zipf keys, 3 seeds. `large` is 200 values of 64 KB to 1 MB,
+`larger` 100 of 0.5 to 3 MB. `mixed` has 2 % of its requests for 100 values of 64 KB to 2 MB and the rest for 100,000 of
+200 bytes, `mostly small` 0.1 %. GETs of large values that hit / of small ones; in brackets the SETs refused.
+
+| | shards | before | now |
+|---|---|---|---|
+| `large` | 4 | 53.8% | 55.4% |
+| `large` | 16 | 47.1% | 52.6% |
+| `large` | 64 | 38.6% (36,544) | 51.6% |
+| `larger` | 4 | 34.7% | 39.8% |
+| `larger` | 16 | 20.0% (13,902) | 38.2% |
+| `larger` | 64 | 0% (24,000) | 33.6% |
+| `mixed` | 4 | 63.8% / 42.2% | 65.1% / 42.1% |
+| `mixed` | 16 | 63.1% / 53.5% (4,159) | 64.3% / 41.1% |
+| `mixed` | 64 | 36.7% / 80.5% (21,335) | 63.0% / 40.5% |
+| `mostly small` | 4 | 55.6% / 69.6% | 58.4% / 71.0% |
+| `mostly small` | 16 | 53.2% / 74.6% (200) | 59.7% / 71.9% |
+| `mostly small` | 64 | 23.4% / 84.7% (1,079) | 59.1% / 71.7% |
+
+Where small values hit more before, it was because large ones were refused, or did not stay: the same traffic now does
+about as well with 64 shards as with 4. Nothing changes for workloads of small values: every row of `hitratio check`
+is the same to three decimals.
+
+### What it costs
+
+`bench/ab/pairs.py`, 4 vCPUs of a Xeon at 2.1 GHz, ns per operation.
+
+| | before | now | |
+|---|---|---|---|
+| `bigsets` | 274.1 | 264.4 | -3.8 to -2.2 % |
+| `bigevict` | 293.5 | 293.0 | -0.9 to +0.9 % |
+| `evictbatch` | 214.9 | 218.0 | +0.5 to +1.9 % |
+| `evict4k` | 559.8 | 562.0 | 0.0 to +0.6 % |
+| `mtevict` | 890.5 | 894.9 | -0.6 to +1.1 % |
+| `mtruns` | 576.9 | 584.9 | -0.9 to +2.2 % |
+
+- A write that evicts takes 2 to 4 % more instructions, an overwrite about 3 %, a GET none.
+- `hard.sh` with 128 MiB passes as before, with the same peaks. In `rude` a server of 16 to 64 MiB peaks some 10 to
+  30 MiB higher: clients ask it for 1 MB values and do not read them, and more of those are there to be asked for.
+  Without these clients the peaks are alike.
+
+### Tried and dropped
+
+- Making room in the entry's own shard first. That one stays as small as it is, however many of its keys are asked
+  for: 1 point fewer hits with 4 shards and large values alone. The round starts elsewhere every time.
+- RECENT's target cut to what is left of a slice, rather than in proportion. With half the cache in large values it was
+  all of it, and one read all the time was evicted from FREQUENT.

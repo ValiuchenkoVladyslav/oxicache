@@ -782,6 +782,9 @@ impl Source<'_> {
                 continue;
             }
             let (_, hash) = cache.locate(key);
+            if check_fits(key, vlen, cache.largest).is_err() {
+                continue;
+            }
             let e = Entry::with_early(key, value, hash, r.deadline(self.shift), r.early());
             r.restore(&e);
             built[cache.shard_index(hash)].push(e);
@@ -841,7 +844,7 @@ impl Source<'_> {
         sound(chunk.len == RECORD + r.key_len() + vlen)?;
         let mut key = vec![0; r.key_len()];
         chunk.read(self.file, &mut key)?;
-        let fits = check_fits(&key, vlen, cache.capacity / cache.shards.len());
+        let fits = check_fits(&key, vlen, cache.largest);
         if r.rank() < self.from_rank || fits.is_err() {
             self.punch(start, self.chunk_end(chunk.from + vlen as u64));
             self.entries.fetch_add(1, Relaxed);
@@ -896,10 +899,8 @@ impl Cache {
         let saved = millis(SystemTime::now());
         #[cfg(all(test, not(miri)))]
         std::thread::sleep(tests::SAVE_TAKES.get());
-        let (target, capacity) = self.shards.iter().fold((0, 0), |(t, c), s| {
-            let q = s.q.lock();
-            (t + q.target as u64, c + q.capacity as u64)
-        });
+        let target: u64 = self.shards.iter().map(|s| s.q.lock().target as u64).sum();
+        let slices = (self.common.slice() * self.shards.len()) as u64;
         let in_memory = in_memory(file);
         let to = Target {
             file,
@@ -964,7 +965,7 @@ impl Cache {
             end,
             wall: saved - now as i64,
             cost,
-            target: (target << 16) / capacity.max(1),
+            target: (target << 16) / slices.max(1),
             entries,
         };
         file.write_all_at(&header.encode(), 0)?;
@@ -982,7 +983,7 @@ impl Cache {
     /// differ from the saved cache's. Keys fall into other shards than they
     /// did, so even at the same capacity some shards may be given more than
     /// they hold; those leave out the entries that were nearest to
-    /// eviction, as a smaller cache does, and any too large for a shard.
+    /// eviction, as a smaller cache does, and any too large for the cache.
     ///
     /// Entries are taken as they were written: those that have expired
     /// since are loaded and go as expired entries do. Where the wall clock is
@@ -1148,16 +1149,13 @@ impl Shard {
                 self.prefetch(next.hash(), guard);
             }
             let e = entries[i].clone();
-            let cost = e.cost();
-            if cost > q.capacity {
-                continue;
-            }
+            let weight = q.weigh(&e);
             if e.deadline() != 0 {
                 self.index.mark_ttl();
                 q.soonest = q.soonest.min(e.deadline());
             }
             let rank = e.slot();
-            q.enqueue(e.queue(), e.clone(), cost);
+            q.enqueue(e.queue(), e.clone(), weight);
             e.set_slot(rank);
             let (mut old, new) = match self.index.insert(&mut q.w, e.hash(), e, guard) {
                 Inserted::New(_) => (None, true),
@@ -1191,7 +1189,8 @@ impl Shard {
         const BUCKETS: usize = 64;
         let mut q = self.q.lock();
         let q = &mut *q;
-        q.target = ((q.capacity as u128 * u128::from(target.min(1 << 16))) >> 16) as usize;
+        q.refit();
+        q.target = ((q.common.slice() as u128 * u128::from(target.min(1 << 16))) >> 16) as usize;
         let mut ranked: [[Fifo; 2]; BUCKETS] = std::array::from_fn(|_| Default::default());
         for queue in [RECENT, FREQUENT] {
             while q.fifo[queue as usize].len() > 0 {
@@ -1217,7 +1216,7 @@ impl Shard {
                 let Some(e) = b.pop_front(&mut q.spare) else {
                     continue;
                 };
-                if q.used() > q.capacity {
+                if q.over(0) {
                     q.drop_popped(e, None, &cx);
                     q.evicted += 1;
                 } else {

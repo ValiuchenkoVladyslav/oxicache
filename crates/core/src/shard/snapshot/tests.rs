@@ -191,6 +191,48 @@ fn entries_of_every_size_come_back() {
     assert!(c.used_bytes() <= 256 << 20);
 }
 
+/// Entries larger than a shard's slice come back whatever the number of shards,
+/// and count as they did.
+#[test]
+fn entries_larger_than_a_slice_come_back() {
+    let _alone = TESTS.lock();
+    let d = Dir::new("wide");
+    let large = |i: usize| vec![i as u8; (5 + i) << 20];
+    let c = Cache::for_tests(64 << 20, 1);
+    for i in 0..4 {
+        c.set(&key(i), &large(i)).unwrap();
+    }
+    for i in 4..1_000 {
+        c.set(&key(i), &value(i)).unwrap();
+    }
+    let (n, mut from) = (c.len(), c);
+    for shards in [16, 32, 2] {
+        from.save(&hold(&d)).unwrap();
+        let c = load(&d, 64 << 20, shards);
+        assert_eq!(c.len(), n);
+        for i in 0..4 {
+            assert_eq!(c.get(&key(i)).unwrap().value(), &large(i)[..]);
+        }
+        assert!(c.common.wide() >= (26 << 20) / shards);
+        let wide: usize = c.shards.iter().map(|s| s.check_charged()).sum();
+        assert_eq!(c.common.wide(), wide);
+        // They leave like any other.
+        for i in 0..4 {
+            assert!(c.del(&key(i)));
+        }
+        assert_eq!(c.common.wide(), 0);
+        for i in 0..4 {
+            c.set(&key(i), &large(i)).unwrap();
+        }
+        from = c;
+    }
+    // Into a cache they are too large for, or that has no room for them all.
+    from.save(&hold(&d)).unwrap();
+    let c = load(&d, 12 << 20, 16);
+    assert!((0..4).all(|i| i == 0 || c.get(&key(i)).is_none()));
+    assert!(c.used_bytes() <= 12 << 20, "{}", c.used_bytes());
+}
+
 #[test]
 fn deadlines_hold_and_the_expired_are_not_saved() {
     let _alone = TESTS.lock();
@@ -589,11 +631,12 @@ fn a_smaller_cache_keeps_what_fits() {
     let _alone = TESTS.lock();
     let d = Dir::new("smaller");
     let c = Cache::for_tests(64 << 20, 1);
-    let value = vec![1; 31 << 20];
-    c.set(b"a", &value).unwrap();
-    c.set(b"b", &value).unwrap();
+    let value = vec![1; 21 << 20];
+    for key in [b"a", b"b", b"c"] {
+        c.set(key, &value).unwrap();
+    }
     {
-        // One in each queue.
+        // Two in one queue and one in the other.
         let mut q = c.shards[0].q.lock();
         let e = q.pop(RECENT).unwrap();
         q.promote(e);
@@ -601,7 +644,7 @@ fn a_smaller_cache_keeps_what_fits() {
     c.save(&hold(&d)).unwrap();
     let (c, loaded) = try_load(&d, 60 << 20, 1);
     let loaded = loaded.unwrap();
-    assert_eq!((loaded.entries, loaded.left_out), (1, 1));
+    assert_eq!((loaded.entries, loaded.left_out), (2, 1));
     let q = c.shards[0].q.lock();
     assert!(q.used() <= q.capacity);
 }

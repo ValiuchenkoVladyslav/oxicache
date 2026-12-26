@@ -36,6 +36,11 @@
 //! And an integer, as MessagePack has it, may be added to in place of being
 //! read and written back ([`Cache::incr`], [`Cache::decr`]).
 //!
+//! Each shard has an equal slice of the capacity and keeps to it by itself. An
+//! entry that is much for one slice is charged to all of them, which then make
+//! room for it together: one of up to half the capacity is taken, however many
+//! shards there are (see `shard::common`).
+//!
 //! The capacity bounds the memory the entries make resident, as memcached's
 //! limit bounds its slab pages: each entry is charged its allocation and
 //! its index and queue slots, and [`Cache::rebalance`] (run by the same
@@ -95,12 +100,13 @@ pub use large::in_use as large_bytes;
 pub use lease::MAX_LEASE_MS;
 use parking_lot::Mutex;
 use run::{Keys, Shards};
+use shard::common::Common;
 pub use shard::gcra::{Bucket, MAX_BUCKETS, MAX_FILL_US, TakeError, Tokens};
 pub use shard::incr::IncrError;
 #[cfg(unix)]
 pub use shard::snapshot::{Loaded, Saved, Snapshot};
 pub use shard::{Entry, MAX_KEY, TooLarge, Vacant, Value};
-use shard::{Lapse, Retired, Shard, deadline};
+use shard::{Lapse, Retired, Shard, Shrunk, Spared, deadline};
 pub use slab::{Usage as SlabUsage, flush_thread_cache, usage as slab_usage};
 pub use table::EntryRef;
 use table::{Candidate, WARM_LINES};
@@ -332,13 +338,15 @@ pub struct Cache {
     shards: Box<[Shard]>,
     hasher: KeyHash,
     capacity: usize,
-    /// What an entry must fit in: each shard's byte budget, or storing it
-    /// would evict the whole shard and still leave it over. But no less than
-    /// a shard's part of half the capacity: a budget is only below that while
-    /// [room is made](Self::make_room) for something else, and what a cache
-    /// takes is not to depend on that. Kept here so the fit check reads no
-    /// shard's lines, which their writers keep modified.
-    per_shard: AtomicUsize,
+    /// What the shards have in common: the budget, and the entries charged to
+    /// all of them.
+    common: Arc<Common>,
+    /// The most an entry may cost: half of the capacity, which is what
+    /// [`rebalance`](Self::rebalance) leaves the entries at least. It depends on
+    /// nothing else: not on how many shards there are, nor on what else has
+    /// memory now, or a value taken today would be refused tomorrow, and by one
+    /// server of several.
+    largest: usize,
     /// GET and DEL counts, on a line per thread rather than per shard.
     counters: Counters,
     /// Resident memory that is not the entries', at the first
@@ -434,16 +442,17 @@ impl Cache {
         // More than any machine has, such as `usize::MAX` for no limit: with
         // room for sums and shares of it.
         let capacity = capacity.get().min(1 << 56);
-        let per = capacity / n;
+        let common = Arc::new(Common::new(capacity / n, n));
         if capacity < SMALL_CACHE {
             slab::use_small_units();
         }
         slab::keep_for(capacity);
         Self {
-            shards: (0..n).map(|_| Shard::new(per)).collect(),
+            shards: (0..n).map(|_| Shard::one_of(common.clone())).collect(),
             hasher: KeyHash::default(),
             capacity,
-            per_shard: AtomicUsize::new(per),
+            common,
+            largest: capacity / 2,
             outside: std::sync::OnceLock::new(),
             loaded: 0,
             grown: Default::default(),
@@ -925,9 +934,7 @@ impl Cache {
         self.ease();
         let guard = epoch::pin();
         let mut now = Now::new(self);
-        let capacity = self.per_shard.load(Relaxed);
-        let (shard, entry) = match self.prepare(key, value, ttl.into(), capacity, &mut now, &guard)
-        {
+        let (shard, entry) = match self.prepare(key, value, ttl.into(), &mut now, &guard) {
             Ok(prepared) => prepared,
             Err(e) => {
                 let (shard, hash) = self.locate(key);
@@ -937,7 +944,7 @@ impl Cache {
             }
         };
         let (stored, retired) = shard.redeem(entry, token, now.get(), &guard);
-        collect(&guard, retired);
+        self.wrote(retired, &guard);
         Ok(stored)
     }
 
@@ -953,10 +960,9 @@ impl Cache {
         self.ease();
         let guard = epoch::pin();
         let mut now = Now::new(self);
-        let capacity = self.per_shard.load(Relaxed);
-        let (shard, entry) = self.prepare(key, value, ttl.into(), capacity, &mut now, &guard)?;
+        let (shard, entry) = self.prepare(key, value, ttl.into(), &mut now, &guard)?;
         let (stored, retired) = shard.add(entry, now.get(), &guard);
-        collect(&guard, retired);
+        self.wrote(retired, &guard);
         Ok(stored)
     }
 
@@ -992,13 +998,13 @@ impl Cache {
         key: &[u8],
         ttl_ms: u64,
     ) -> Result<i64, IncrError> {
-        shard::check_fits(key, shard::incr::MAX_VALUE, self.per_shard.load(Relaxed))
+        shard::check_fits(key, shard::incr::MAX_VALUE, self.largest)
             .map_err(|e| self.unfit(key, e))?;
         self.ease();
         let guard = epoch::pin();
         let (shard, hash) = self.locate(key);
         let (new, retired) = shard.incr(hash, key, change, ttl_ms, || self.now(), &guard)?;
-        collect(&guard, retired);
+        self.wrote(retired, &guard);
         Ok(new)
     }
 
@@ -1027,13 +1033,12 @@ impl Cache {
         };
         self.ease();
         let guard = epoch::pin();
-        let capacity = self.per_shard.load(Relaxed);
         let mut found = [(&self.shards[0], 0, first); MAX_BUCKETS];
         for (i, &b) in buckets.iter().enumerate() {
             if b.fill_us().is_none() {
                 return Err(TakeError::Limit(i));
             }
-            shard::check_fits(b.key, shard::gcra::VALUE, capacity)
+            shard::check_fits(b.key, shard::gcra::VALUE, self.largest)
                 .map_err(|e| self.unfit(b.key, e))?;
             let (shard, hash) = self.locate(b.key);
             if found[..i].iter().any(|f| f.1 == hash && f.2.key == b.key) {
@@ -1043,7 +1048,7 @@ impl Cache {
             found[i] = (shard, hash, b);
         }
         let (tokens, retired) = shard::gcra::take(&found[..buckets.len()], now, &guard)?;
-        collect(&guard, retired);
+        self.wrote(retired, &guard);
         Ok(tokens)
     }
 
@@ -1111,17 +1116,10 @@ impl Cache {
         self.ease();
         let guard = epoch::pin();
         let mut now = Now::new(self);
-        let prepared = self.prepare(
-            key,
-            value,
-            ttl.into(),
-            self.per_shard.load(Relaxed),
-            &mut now,
-            &guard,
-        );
+        let prepared = self.prepare(key, value, ttl.into(), &mut now, &guard);
         let (shard, entry) = prepared.map_err(|e| self.unfit(key, e))?;
         let retired = shard.store(entry, || now.get(), &guard);
-        collect(&guard, retired);
+        self.wrote(retired, &guard);
         Ok(())
     }
 
@@ -1147,7 +1145,7 @@ impl Cache {
     /// length. Neither removes what `key` holds: `set_ex` is to decide.
     pub fn vacant(&self, key: &[u8], len: usize, ttl: impl Into<Ttl>) -> Result<Vacant, TooLarge> {
         self.ease();
-        let capacity = self.per_shard.load(Relaxed);
+        let capacity = self.largest;
         shard::check_fits(key, len, capacity)?;
         if len > slab::MAX_SLAB && !large::spare(len) {
             let cost = shard::cost_of(key.len(), len);
@@ -1160,39 +1158,37 @@ impl Cache {
     /// another: its key is hashed here.
     ///
     /// Refused, and dropped, and `key` removed as by [`set_ex`](Self::set_ex),
-    /// if it no longer fits its shard: a
-    /// [`rebalance`](Self::rebalance) since `vacant` may have shrunk the
-    /// shards, and storing it anyway would evict every other entry of its
-    /// shard and still leave it over budget.
+    /// if it is too large for this cache, which one that `vacant` of this cache
+    /// has made never is.
     ///
     /// # Panics
     ///
     /// If its value is not all written.
     pub fn insert(&self, v: Vacant) -> Result<(), TooLarge> {
-        shard::check_fits(v.key(), v.value_len(), self.per_shard.load(Relaxed))
+        shard::check_fits(v.key(), v.value_len(), self.largest)
             .map_err(|e| self.unfit(v.key(), e))?;
         let guard = epoch::pin();
         let (shard, hash) = self.locate(v.key());
         let deadline = deadline(v.ttl.as_ms(), || self.now());
         let retired = shard.store(v.finish(hash, deadline), || self.now(), &guard);
-        collect(&guard, retired);
+        self.wrote(retired, &guard);
         Ok(())
     }
 
     /// Store many `(key, value, ttl)` entries under a single epoch pin; a
     /// TTL is as for [`set_ex`](Self::set_ex), 0 is no expiry, and the
-    /// others count from one clock reading for the whole call. An entry that could never fit its shard fails the whole
-    /// batch before anything is written or removed, rather than flushing every
-    /// resident entry of that shard to make room. Buckets and tag-matching entries of
-    /// every key are prefetched first, so the insert's key-compare misses
-    /// overlap across the batch instead of stalling inside a shard's
-    /// critical section.
+    /// others count from one clock reading for the whole call. An entry that is
+    /// too large for the cache fails the whole batch before anything is written
+    /// or removed. Buckets and tag-matching entries of every key are prefetched
+    /// first, so the insert's key-compare misses overlap across the batch instead
+    /// of stalling inside a shard's critical section.
     ///
     /// Entries are taken [`WRITE_RUN`] at a time, and those of one run that
     /// fall in the same shard are stored in one hold of its mutex, in their
     /// order: a shard sees its writes in the order given, so the outcome
     /// (what is stored, replaced and evicted) is the one storing them one
-    /// by one would have.
+    /// by one would have, but for the turn in which shards make room for an
+    /// entry charged to all of them.
     pub fn set_many<'a, I, T>(&self, entries: I) -> Result<(), TooLarge>
     where
         I: IntoIterator<Item = (&'a [u8], &'a [u8], T)>,
@@ -1200,12 +1196,9 @@ impl Cache {
         T: Into<Ttl>,
     {
         let entries = entries.into_iter();
-        // One reading for the whole call: checked against it up front and
-        // stored against it run by run, so a `rebalance` that shrinks the
-        // shards meanwhile cannot fail a run after earlier ones landed.
-        let capacity = self.per_shard.load(Relaxed);
+        // Up front, so that none fails after earlier ones landed.
         for (k, v, _) in entries.clone() {
-            shard::check_fits(k, v.len(), capacity)?;
+            shard::check_fits(k, v.len(), self.largest)?;
         }
         let mut entries = entries.peekable();
         self.ease();
@@ -1218,7 +1211,7 @@ impl Cache {
             let (mut n, mut ttl) = (0, false);
             for (k, v, t) in entries.by_ref().take(WRITE_RUN) {
                 let t = t.into();
-                let (_, entry) = self.prepare(k, v, t, capacity, &mut now, &guard)?;
+                let (_, entry) = self.prepare(k, v, t, &mut now, &guard)?;
                 at.set(n, self.shard_index(entry.hash()));
                 run[n] = Some(entry);
                 ttl |= t.is_some();
@@ -1233,7 +1226,12 @@ impl Cache {
             let mut left = Keys::first(n);
             while let Some((shard, same)) = at.take(&mut left) {
                 let same = same.filter_map(|i| run[i].take());
-                retired += self.shards[shard].store_many(same, ttl, || now.get(), &guard);
+                let shard = &self.shards[shard];
+                let r = shard.store_many(same, ttl, || now.get(), &guard);
+                if r.wide != 0 {
+                    self.share_out(r.wide);
+                }
+                retired += r;
             }
         }
         collect(&guard, retired);
@@ -1249,7 +1247,51 @@ impl Cache {
         }
     }
 
-    /// Check that `key` and `value` fit their shard, prefetch its bucket,
+    /// The rest of a write, which has retired what it has: all shards make room if
+    /// it stored an entry that is charged to all of them.
+    #[inline(always)]
+    fn wrote(&self, mut retired: Retired, guard: &epoch::Guard) {
+        if retired.wide != 0 {
+            self.share_out(retired.wide);
+            retired.wide = 0;
+        }
+        collect(guard, retired);
+    }
+
+    /// Entries were stored that are charged to all shards, the last of them `at`:
+    /// have every shard evict what takes it over its budget.
+    ///
+    /// Small entries give way in all of them alike. But if it is for the large ones
+    /// to go, the first shards may do for all. So each is asked first for what
+    /// nobody has read since its last turn, and the round starts elsewhere every
+    /// time.
+    #[cold]
+    #[inline(never)]
+    fn share_out(&self, at: usize) {
+        for hit in [true, false] {
+            let mut stuck = false;
+            for shard in self.common.round().map(|i| &self.shards[i]) {
+                stuck |= self.evict(shard, None, Spared { at, hit }) == Shrunk::Stuck;
+            }
+            if !stuck {
+                break;
+            }
+        }
+    }
+
+    /// Have `shard` [evict](Shard::shrink) down to `to`, a few at a time.
+    fn evict(&self, shard: &Shard, to: Option<usize>, spared: Spared) -> Shrunk {
+        loop {
+            let guard = epoch::pin();
+            let (retired, shrunk) = shard.shrink(to, spared, SHRINK_CHUNK, || self.now(), &guard);
+            collect(&guard, retired);
+            if shrunk != Shrunk::More {
+                return shrunk;
+            }
+        }
+    }
+
+    /// Check that `key` and `value` fit the cache, prefetch the key's bucket,
     /// and build the entry: taking a chunk and copying the value in then
     /// overlaps the bucket miss, which the insert would otherwise wait out.
     #[inline(always)]
@@ -1258,11 +1300,10 @@ impl Cache {
         key: &[u8],
         value: &[u8],
         ttl: Ttl,
-        capacity: usize,
         now: &mut Now<'_>,
         guard: &epoch::Guard,
     ) -> Result<(&Shard, Entry), TooLarge> {
-        shard::check_fits(key, value.len(), capacity)?;
+        shard::check_fits(key, value.len(), self.largest)?;
         let (shard, hash) = self.locate(key);
         shard.prefetch(hash, guard);
         let deadline = deadline(ttl.as_ms(), || now.get());
@@ -1807,30 +1848,26 @@ impl Cache {
 
     /// Evict about `bytes` of the entries that are next in turn.
     fn shrink(&self, bytes: usize) {
-        for s in &self.shards {
-            let to = s.usage().0.saturating_sub(bytes / self.shards.len());
-            let mut more = true;
-            while more {
-                let guard = epoch::pin();
-                let retired;
-                (retired, more) = s.shrink(to, SHRINK_CHUNK, || self.now(), &guard);
-                collect(&guard, retired);
-            }
+        let wide = self.common.wide();
+        for s in self.common.round().map(|i| &self.shards[i]) {
+            // What it was charged at first: an entry that is charged to all
+            // shards does for all of them once one has evicted it.
+            let was = s.usage().0 + wide.saturating_sub(self.common.wide());
+            let to = was.saturating_sub(bytes / self.shards.len());
+            self.evict(s, Some(to), Spared::default());
         }
     }
 
     /// Have the shards share `budget`.
     fn set_budget(&self, budget: usize) {
-        let n = self.shards.len();
         self.budget.store(budget, Relaxed);
-        let fits = budget.max(self.capacity / 2) / n;
-        // A smaller budget is checked against before the shards shrink to
-        // it, a larger one once they have grown to it.
-        self.per_shard.fetch_min(fits, Relaxed);
-        for s in self.shards.iter() {
-            s.set_capacity(budget / n);
+        self.common.set_slice(budget / self.shards.len());
+        self.shards.iter().for_each(Shard::refit);
+        // Each shard gets there as it is written to. But where those charged to
+        // all leave no room, a write to a shard with none of them cannot make any.
+        if self.common.overflows() {
+            self.share_out(0);
         }
-        self.per_shard.store(fits, Relaxed);
     }
 
     /// The bytes charged to the shards' entries, and those of their own
@@ -1916,7 +1953,7 @@ impl Cache {
                     // SAFETY: `p` starts a chunk of an evacuating span.
                     let hash = unsafe { shard::Entry::hash_at(p) };
                     let r = self.shard_of(hash).relocate(hash, p, now, &guard);
-                    moved += r.small + r.large;
+                    moved += (r.small + r.large) as usize;
                     retired += r;
                 }
                 collect(&guard, retired);
@@ -2237,18 +2274,18 @@ pub fn spawn_crawler(cache: &Arc<Cache>) -> std::io::Result<std::thread::JoinHan
 
 /// Large entries a thread may retire between flushes; under the
 /// collector's own cap on an unflushed bag.
-const FLUSH_ENTRIES: usize = 256;
+const FLUSH_ENTRIES: u32 = 256;
 /// Bytes of large entries a thread may retire between flushes, so a few
 /// huge values do not sit in a bag for hundreds of requests.
 const FLUSH_BYTES: usize = 128 << 10;
 
 /// Small entries a thread may retire between flushes.
-const FLUSH_SMALL: usize = 16;
+const FLUSH_SMALL: u32 = 16;
 
 thread_local! {
     /// What this thread has retired since its last flush.
     static RETIRED: Cell<Retired> = const {
-        Cell::new(Retired { small: 0, large: 0, large_bytes: 0 })
+        Cell::new(Retired { small: 0, large: 0, large_bytes: 0, wide: 0 })
     };
 }
 
@@ -2330,26 +2367,32 @@ mod tests {
         c.insert(v).unwrap();
     }
 
-    /// A `Vacant` that fit when it was made is checked again when it is
-    /// stored: one that a `rebalance` meanwhile left too large for its
-    /// shard is refused, rather than stored at the cost of every other
-    /// entry of the shard and still over its budget.
+    /// What a cache takes does not change: a value there was space for when it was
+    /// announced is stored, whatever the budget came to meanwhile. One of another
+    /// cache's is refused if it is too large for this one, and what its key held
+    /// is gone.
     #[test]
-    fn a_vacant_entry_is_checked_against_the_budget_it_is_stored_in() {
+    fn a_vacant_entry_that_fit_still_does() {
         let c = Cache::for_tests(8 << 20, 1);
-        let big = vec![7u8; (8 << 20) - (128 << 10)];
+        let big = vec![7u8; (4 << 20) - (64 << 10)];
         let mut v = c.vacant(b"big", big.len(), 0).unwrap();
         for i in 0..1_000u32 {
             c.set(&i.to_be_bytes(), b"v").unwrap();
         }
-        c.set(b"big", b"old").unwrap();
         c.rebalance();
         v.extend(&big);
+        c.insert(v).unwrap();
+        assert_eq!(c.get(b"big").unwrap().value(), &big[..]);
+
+        let len = c.len();
+        let mut v = Cache::for_tests(16 << 20, 1)
+            .vacant(b"big", 5 << 20, 0)
+            .unwrap();
+        v.extend(&vec![1; 5 << 20]);
         let err = c.insert(v).unwrap_err();
         assert!(err.cost > err.capacity, "{err}");
-        assert_eq!(c.len(), 1_000, "nothing evicted");
         assert!(c.get(b"big").is_none());
-        assert!(c.used_bytes() <= c.per_shard.load(Relaxed));
+        assert_eq!(c.len(), len - 1, "nothing evicted");
     }
 
     /// A `Vacant` made by one cache and stored in another is filed under
@@ -2462,18 +2505,233 @@ mod tests {
         moved()
     }
 
-    /// The budget goes below half the capacity only to make room for something
-    /// else: what the cache takes, and gives back, stays as it was.
+    /// What a cache takes is up to half its capacity: not a matter of how many
+    /// shards it has, nor of what the budget has come to.
     #[test]
-    fn a_small_budget_refuses_nothing_that_fits_the_capacity() {
-        let c = Cache::for_tests(32 << 20, 4);
-        let large = vec![7u8; 3 << 20];
-        c.set_budget(c.least());
-        c.set(b"large", &large).unwrap();
-        assert_eq!(c.get(b"large").unwrap().value(), &large[..]);
-        c.insert(c.vacant(b"vacant", 0, 0).unwrap()).unwrap();
-        c.vacant(b"parts", large.len(), 0).unwrap();
-        assert!(c.set(b"too large", &vec![0; 5 << 20]).is_err());
+    fn a_value_of_half_the_capacity_is_taken_by_any_number_of_shards() {
+        const CAP: usize = 32 << 20;
+        let most = vec![7u8; CAP / 2 - (8 << 10)];
+        let small = |c: &Cache| {
+            for i in 0..20_000u32 {
+                c.set(&i.to_be_bytes(), &[1; 100]).unwrap();
+            }
+        };
+        for shards in [1, 2, 4, 16, 64, 256] {
+            let c = Cache::for_tests(CAP, shards);
+            let takes = |key: &[u8]| {
+                c.set(key, &most).unwrap();
+                assert_eq!(c.get(key).unwrap().value(), &most[..], "{shards}");
+                c.vacant(key, most.len(), 0).unwrap();
+                let err = c.set(b"more", &vec![0; CAP / 2]).unwrap_err();
+                assert_eq!(err.capacity, CAP / 2);
+            };
+            small(&c);
+            takes(b"new");
+            for i in 0..20 {
+                takes(&[i]);
+                assert!(c.used_bytes() <= CAP, "{} of {shards}", c.used_bytes());
+            }
+            c.rebalance();
+            takes(b"after a rebalance");
+            // Less than the value takes: only while room is made for something
+            // else, and it is stored all the same.
+            c.set_budget(c.least());
+            small(&c);
+            takes(b"with little left");
+            // The next to be stored has it go.
+            c.set(b"next", &vec![0; 1 << 20]).unwrap();
+            assert!(c.get(b"with little left").is_none());
+            check_wide(&c);
+        }
+    }
+
+    /// The sums of what the shards are charged are those of their entries, and
+    /// all have the same idea of the entries charged to them all. Nobody may be
+    /// writing.
+    fn check_wide(c: &Cache) {
+        let wide = c.common.wide();
+        let parts: usize = c.shards.iter().map(|s| s.check_charged()).sum();
+        assert_eq!(wide, parts);
+    }
+
+    /// An entry much larger than a shard's slice costs all shards the same, and
+    /// no more of the small ones than it takes the place of. Once it is gone they
+    /// have it all back.
+    #[test]
+    fn a_wide_entry_costs_every_shard_the_same() {
+        const CAP: usize = 64 << 20;
+        let c = Cache::for_tests(CAP, 16);
+        let fill = |from: u32| {
+            for i in from..from + 600_000 {
+                c.set(&i.to_be_bytes(), &[1; 100]).unwrap();
+            }
+        };
+        let lens = || -> Vec<usize> { c.shards.iter().map(Shard::len).collect() };
+        fill(0);
+        let before = lens();
+        // Five slices.
+        let value = vec![7u8; 20 << 20];
+        c.set(b"wide", &value).unwrap();
+        assert_eq!(c.get(b"wide").unwrap().value(), &value[..]);
+        assert!(c.used_bytes() <= CAP, "{}", c.used_bytes());
+        for (was, is) in before.iter().zip(lens()) {
+            let left = is as f64 / *was as f64;
+            // 44 of 64 MiB.
+            assert!((0.67..0.71).contains(&left), "{was} to {is}");
+        }
+        check_wide(&c);
+
+        // Replaced, it takes nothing more.
+        let before = lens();
+        c.set(b"wide", &value).unwrap();
+        assert_eq!(lens(), before);
+        // Deleted, its place goes to small ones again, in every shard.
+        assert!(c.del(b"wide"));
+        assert_eq!(c.common.wide(), 0);
+        fill(1_000_000);
+        for s in &c.shards {
+            assert!(s.used_bytes() > CAP / 16 - 1_000, "{}", s.used_bytes());
+        }
+        check_wide(&c);
+    }
+
+    /// Entries charged to all shards leave as others do once nobody reads them,
+    /// and stay while somebody does.
+    #[test]
+    fn wide_entries_leave_in_their_turn() {
+        let c = Cache::for_tests(64 << 20, 16);
+        let value = vec![7u8; 6 << 20];
+        c.set(b"read", &value).unwrap();
+        for i in 0..5u8 {
+            c.set(&[i], &value).unwrap();
+        }
+        for i in 0..2_000_000u32 {
+            c.set(&i.to_be_bytes(), &[1; 100]).unwrap();
+            if i % 1_000 == 0 {
+                c.get(b"read").expect("read all the time");
+            }
+        }
+        for i in 0..5u8 {
+            assert!(c.get(&[i]).is_none(), "{i} was never read");
+        }
+        check_wide(&c);
+    }
+
+    /// Whatever is done with entries of every size, the budget holds after each
+    /// write, and what the shards are charged adds up.
+    #[test]
+    fn wide_entries_are_accounted_for() {
+        const CAP: usize = 2 << 20;
+        for (shards, seed) in [(2, 1), (4, 2), (8, 3), (32, 4)] {
+            let c = Cache::for_tests(CAP, shards);
+            let mut x = seed;
+            let mut next = |n: u64| {
+                x = spread(x ^ x >> 29, 1);
+                x % n
+            };
+            let buf = vec![7u8; CAP];
+            for i in 0..if cfg!(miri) { 300 } else { 30_000 } {
+                let key = next(200).to_be_bytes();
+                // Every length from none to the most there is, short ones more
+                // often.
+                let bits = 4 + next(17);
+                let len = next(1 << bits) as usize;
+                let value = &buf[..len.min(CAP / 2 - 8192)];
+                match next(20) {
+                    0..9 => c.set_ex(&key, value, next(3) * 50).unwrap(),
+                    9 => drop(c.add(&key, value, 0).unwrap()),
+                    10 => {
+                        let other = next(200).to_be_bytes();
+                        let batch = [(&key[..], value, 0u64), (&other[..], &buf[..9], 0)];
+                        c.set_many(batch).unwrap();
+                    }
+                    11 => {
+                        let mut v = c.vacant(&key, value.len(), 0).unwrap();
+                        v.extend(value);
+                        c.insert(v).unwrap();
+                    }
+                    12 => {
+                        // A counter's key may be long enough for it, too.
+                        let key = &buf[..next(200 << 10) as usize];
+                        c.incr(key, 1, 0).unwrap();
+                    }
+                    13 => drop(c.del(&key)),
+                    14 => drop(c.getdel(&key)),
+                    15 => drop(c.expire(&key, 1 + next(100))),
+                    16 => c.advance(next(30)),
+                    17 => drop(c.crawler().step(&c)),
+                    18 => {
+                        // As the slab does: move whatever is where.
+                        let g = epoch::pin();
+                        if let Some(e) = c.get_in(&key, &g) {
+                            let (s, h) = c.locate(&key);
+                            if e.value().len() < 32 << 10 {
+                                s.relocate(h, e.as_ptr() as usize, c.now(), &g);
+                            }
+                        }
+                    }
+                    _ => drop(c.get(&key)),
+                }
+                assert!(c.used_bytes() <= CAP, "{} at {i}", c.used_bytes());
+                if i % 64 == 0 {
+                    check_wide(&c);
+                }
+            }
+            c.shrink(CAP / 2);
+            check_wide(&c);
+            c.shrink(usize::MAX);
+            assert_eq!((c.len(), c.used_bytes(), c.common.wide()), (0, 0, 0));
+        }
+    }
+
+    /// Making room takes no more than it is asked for, but for the last entry.
+    #[test]
+    fn shrink_counts_a_wide_entry_once() {
+        let c = Cache::for_tests(64 << 20, 16);
+        for i in 0..12u8 {
+            c.set(&[i], &vec![i; 4 << 20]).unwrap();
+        }
+        assert_eq!(c.len(), 12);
+        c.shrink(1 << 20);
+        assert_eq!(c.len(), 11);
+        c.shrink(6 << 20);
+        assert_eq!(c.len(), 9);
+    }
+
+    /// Writers of large and small entries at once keep to the budget together.
+    #[test]
+    fn wide_entries_from_many_threads() {
+        const CAP: usize = 32 << 20;
+        let c = Cache::for_tests(CAP, 8);
+        std::thread::scope(|s| {
+            for t in 0..4u64 {
+                let c = &c;
+                s.spawn(move || {
+                    let value = vec![t as u8; 6 << 20];
+                    let mut x = t;
+                    for i in 0..400u64 {
+                        x = spread(x, 1);
+                        let len = (x % (value.len() as u64)) as usize;
+                        let key = (x >> 40) % 16;
+                        if i % 5 == 4 {
+                            c.del(&key.to_be_bytes());
+                        } else {
+                            c.set(&key.to_be_bytes(), &value[..len]).unwrap();
+                        }
+                        if let Some(e) = c.get(&key.to_be_bytes()) {
+                            let v = e.value();
+                            assert!(v.is_empty() || v[0] == v[v.len() - 1]);
+                        }
+                        for j in 0..200 {
+                            c.set(&(i * 1000 + j + t).to_le_bytes(), &[1; 100]).unwrap();
+                        }
+                    }
+                });
+            }
+        });
+        check_wide(&c);
+        // The last writers' rounds are done, so every shard has made room.
+        assert!(c.used_bytes() <= CAP, "{}", c.used_bytes());
     }
 
     /// Evicted in turn, down to what each shard may keep and not further.
@@ -3618,7 +3876,7 @@ mod tests {
         let c = one_shard(1 << 20);
         let long = (0..1 << 20)
             .rev()
-            .find(|&n| shard::check_fits(&vec![0; n], 1, 1 << 20).is_ok())
+            .find(|&n| shard::check_fits(&vec![0; n], 1, c.largest).is_ok())
             .unwrap();
         let key = vec![0; long];
         c.set(&key, &[1]).unwrap();
@@ -3892,44 +4150,37 @@ mod tests {
         assert_eq!(deadline(0, || unreachable!()), 0);
     }
 
-    /// Once `rebalance` has shrunk the shards, an entry is checked against
-    /// what they hold now: one that fit only the first budget is refused,
-    /// rather than stored at the cost of every other entry of its shard.
+    /// An entry that the budget might not hold is refused from the start, rather
+    /// than stored at the cost of every other entry.
     #[test]
-    fn entries_fit_the_rebalanced_budget() {
+    fn entries_fit_what_the_budget_may_come_to() {
         let c = Cache::for_tests(8 << 20, 1);
         for i in 0..1_000u32 {
             c.set(&i.to_be_bytes(), b"v").unwrap();
         }
-        c.rebalance();
-        let budget = c.budget.load(Relaxed);
-        assert!(budget < 8 << 20, "{budget}");
-        let big = vec![0u8; (8 << 20) - (128 << 10)];
+        let big = vec![0u8; 4 << 20];
         assert!(c.set(b"big", &big).is_err());
         assert!(c.vacant(b"big", big.len(), 0).is_err());
         assert!(c.set_many([(&b"big"[..], &big[..], 0u64)]).is_err());
         assert_eq!(c.len(), 1_000, "nothing evicted");
-        assert!(c.set(b"small", &big[..budget / 2]).is_ok());
+        assert!(c.set(b"small", &big[..(4 << 20) - 8192]).is_ok());
     }
 
     /// A budget that memory outside the entries once squeezed comes back for
-    /// entries so large that a few of them leave a shard short of it, and
-    /// for those that no longer fit a shard at all.
+    /// entries so large that a few of them leave the cache short of it.
     #[test]
     fn a_squeezed_budget_comes_back_for_large_entries() {
         alone("a_squeezed_budget_comes_back_for_large_entries", || {
             let c = Cache::for_tests(64 << 20, 4);
             c.set_budget(32 << 20);
-            let (fits, whole) = (vec![1u8; 3 << 20], vec![1u8; 10 << 20]);
-            assert!(c.set(b"whole", &whole).is_err());
+            let large = vec![1u8; 3 << 20];
             for i in 0..200u32 {
-                c.set(&i.to_be_bytes(), &fits).unwrap();
+                c.set(&i.to_be_bytes(), &large).unwrap();
                 epoch::pin().flush();
                 c.rebalance();
             }
             let budget = c.budget.load(Relaxed);
             assert!(budget > 56 << 20, "{budget} of {}", c.capacity);
-            c.set(b"whole", &whole).unwrap();
         });
     }
 
