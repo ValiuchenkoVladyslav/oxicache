@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-use oxicache_core::{Cache, Leased, epoch, spawn_crawler};
+use oxicache_core::{Cache, Leased, epoch, make_room, pressed, spawn_crawler};
 
 const MIB: usize = 1 << 20;
 const CAPACITY: usize = 96 * MIB;
@@ -94,6 +94,30 @@ fn the_process_stays_within_the_capacity() {
     let peak = peak.into_inner() - base;
     assert!(peak > CAPACITY / 2, "it was not full: {peak}");
     assert!(peak <= CAPACITY + FEW, "{peak} bytes at its peak");
+
+    // A value of most of the capacity takes their place as it comes in, and stays
+    // once it is there, whatever small ones are written beside it.
+    let parts = CAPACITY / 4 * 3 / MIB;
+    for round in 0..5 {
+        let mut v = c.vacant(b"big", parts * MIB, 0).unwrap();
+        for _ in 0..parts {
+            v.extend(&value);
+            // As the server does between two receives.
+            if pressed() {
+                make_room();
+            }
+        }
+        c.insert(v).unwrap();
+        for i in 0..100u64 {
+            for j in 0..50 {
+                c.set(&(i * 50 + j).to_be_bytes(), &value[..100]).unwrap();
+            }
+            assert!(c.get(b"big").is_some(), "gone after {i} in round {round}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let taken = resident() - base;
+        assert!(taken <= CAPACITY + FEW, "{taken} in round {round}");
+    }
 
     // Something else takes more than all of it: the entries give way, and then
     // writes do not wait for what cannot be, nor are they refused.

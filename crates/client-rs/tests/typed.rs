@@ -10,7 +10,11 @@ use serde::{Deserialize, Serialize};
 use common::{any, cache, frame, listen, opts, read_request, refused, who};
 
 async fn start() -> (Running, Cluster) {
-    let server = Server::bind(any(), cache(64, 2), opts()).unwrap().start();
+    start_with(64).await
+}
+
+async fn start_with(mib: usize) -> (Running, Cluster) {
+    let server = Server::bind(any(), cache(mib, 2), opts()).unwrap().start();
     let client = Cluster::connect([server.local_addr()], "t").await.unwrap();
     (server, client)
 }
@@ -134,7 +138,7 @@ async fn wrong_type_in_one_slot_fails_only_that_slot() {
 
 #[tokio::test]
 async fn refused_item_does_not_hide_the_others() {
-    let (_server, c) = start().await;
+    let (_server, c) = start_with(32).await;
     let big = "x".repeat(48 << 20);
     let mut b = Batch::new();
     let small = b.set("small", "v").unwrap();

@@ -497,7 +497,7 @@ describe("tcp transport e2e", () => {
   });
 
   test("a refused op rejects the batch, naming the op", async () => {
-    // A 4 MiB server takes values of up to half of that.
+    // A 4 MiB server takes no value larger than that.
     const small = await startServer({ OXICACHE_CAPACITY: "4M" });
     try {
       const c = await connect(small);

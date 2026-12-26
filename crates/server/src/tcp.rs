@@ -3457,7 +3457,7 @@ mod tests {
         for i in 0..100u32 {
             cache.set(&i.to_be_bytes(), b"v").unwrap();
         }
-        let big = vec![3u8; (4 << 20) - (8 << 10)];
+        let big = vec![3u8; (8 << 20) - (8 << 10)];
         let set = wire::encode_set(b"big", &big);
         let mut req = Vec::new();
         frame(&mut req, Op::Set as u8, &set);

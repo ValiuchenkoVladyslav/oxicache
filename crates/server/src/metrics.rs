@@ -17,7 +17,7 @@ pub struct Metrics {
     /// Requests refused for a wrong or missing token: one per TCP
     /// connection, one per HTTP request.
     pub auth_failures: AtomicU64,
-    /// SET requests refused because the entry exceeds half of the capacity.
+    /// SET requests refused because the entry exceeds the capacity.
     pub set_too_large: AtomicU64,
     /// The keys asked for most, sampled; served at `GET /hotkeys`.
     pub hot: HotKeys,
@@ -89,7 +89,7 @@ impl Metrics {
         );
         metric(
             "oxicache_set_too_large_total",
-            "SET requests refused because the entry exceeds half of the capacity",
+            "SET requests refused because the entry exceeds the capacity",
             self.set_too_large.load(Relaxed),
         );
         metric(

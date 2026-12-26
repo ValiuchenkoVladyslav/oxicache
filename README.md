@@ -331,10 +331,12 @@ same for every client.
 
 `cache.flush()` waits for what calls did not: the writes to the other zones.
 
-A server takes values of up to half its `--capacity`, however many cores it has, and no request may be over
-64 MiB. A value that is too large is refused, and what its key had is gone: a reader gets a miss, not the old
-value. If the servers of another zone are larger and took it, it is read from there. With more than 128 MiB
-of capacity in every server, none refuses what another takes.
+A server takes values of up to its whole `--capacity`, however many cores it has, and no request may be over
+64 MiB. It evicts others to make room, and the value itself if there is not enough memory: the program and its
+connections need a few MiB of the capacity too, and over HTTP a value is held twice while it comes in. A value
+that is too large is refused, and what its key had is gone: a reader gets a miss, not the old value. If the
+servers of another zone are larger and took it, it is read from there. With more than 64 MiB of capacity in
+every server, none refuses what another takes.
 
 What a read finds in the other zone only, it copies into its own, unless something is there by then. The
 copy lives for a minute at most, and no longer than the original. Integers are left out, as they may be

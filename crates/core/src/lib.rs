@@ -38,8 +38,9 @@
 //!
 //! Each shard has an equal slice of the capacity and keeps to it by itself. An
 //! entry that is much for one slice is charged to all of them, which then make
-//! room for it together: one of up to half the capacity is taken, however many
-//! shards there are (see `shard::common`).
+//! room for it together: one of up to the whole capacity is taken, however many
+//! shards there are (see `shard::common`). If there is no memory for it, as the
+//! program needs some too, it is evicted like any other.
 //!
 //! The capacity bounds the memory the entries make resident, as memcached's
 //! limit bounds its slab pages: each entry is charged its allocation and
@@ -337,16 +338,13 @@ pub struct Cache {
     /// A power of two of them.
     shards: Box<[Shard]>,
     hasher: KeyHash,
+    /// Also the most that one entry may cost. That depends on nothing else, not on
+    /// how many shards there are nor on what else has memory now, or a value taken
+    /// today would be refused tomorrow, and by one server of several.
     capacity: usize,
     /// What the shards have in common: the budget, and the entries charged to
     /// all of them.
     common: Arc<Common>,
-    /// The most an entry may cost: half of the capacity, which is what
-    /// [`rebalance`](Self::rebalance) leaves the entries at least. It depends on
-    /// nothing else: not on how many shards there are, nor on what else has
-    /// memory now, or a value taken today would be refused tomorrow, and by one
-    /// server of several.
-    largest: usize,
     /// GET and DEL counts, on a line per thread rather than per shard.
     counters: Counters,
     /// Resident memory that is not the entries', at the first
@@ -452,7 +450,6 @@ impl Cache {
             hasher: KeyHash::default(),
             capacity,
             common,
-            largest: capacity / 2,
             outside: std::sync::OnceLock::new(),
             loaded: 0,
             grown: Default::default(),
@@ -998,7 +995,7 @@ impl Cache {
         key: &[u8],
         ttl_ms: u64,
     ) -> Result<i64, IncrError> {
-        shard::check_fits(key, shard::incr::MAX_VALUE, self.largest)
+        shard::check_fits(key, shard::incr::MAX_VALUE, self.capacity)
             .map_err(|e| self.unfit(key, e))?;
         self.ease();
         let guard = epoch::pin();
@@ -1038,7 +1035,7 @@ impl Cache {
             if b.fill_us().is_none() {
                 return Err(TakeError::Limit(i));
             }
-            shard::check_fits(b.key, shard::gcra::VALUE, self.largest)
+            shard::check_fits(b.key, shard::gcra::VALUE, self.capacity)
                 .map_err(|e| self.unfit(b.key, e))?;
             let (shard, hash) = self.locate(b.key);
             if found[..i].iter().any(|f| f.1 == hash && f.2.key == b.key) {
@@ -1145,7 +1142,7 @@ impl Cache {
     /// length. Neither removes what `key` holds: `set_ex` is to decide.
     pub fn vacant(&self, key: &[u8], len: usize, ttl: impl Into<Ttl>) -> Result<Vacant, TooLarge> {
         self.ease();
-        let capacity = self.largest;
+        let capacity = self.capacity;
         shard::check_fits(key, len, capacity)?;
         if len > slab::MAX_SLAB && !large::spare(len) {
             let cost = shard::cost_of(key.len(), len);
@@ -1165,8 +1162,11 @@ impl Cache {
     ///
     /// If its value is not all written.
     pub fn insert(&self, v: Vacant) -> Result<(), TooLarge> {
-        shard::check_fits(v.key(), v.value_len(), self.largest)
+        shard::check_fits(v.key(), v.value_len(), self.capacity)
             .map_err(|e| self.unfit(v.key(), e))?;
+        if v.value_len() > slab::MAX_SLAB {
+            self.admit(shard::cost_of(v.key().len(), v.value_len()));
+        }
         let guard = epoch::pin();
         let (shard, hash) = self.locate(v.key());
         let deadline = deadline(v.ttl.as_ms(), || self.now());
@@ -1198,7 +1198,7 @@ impl Cache {
         let entries = entries.into_iter();
         // Up front, so that none fails after earlier ones landed.
         for (k, v, _) in entries.clone() {
-            shard::check_fits(k, v.len(), self.largest)?;
+            shard::check_fits(k, v.len(), self.capacity)?;
         }
         let mut entries = entries.peekable();
         self.ease();
@@ -1303,12 +1303,41 @@ impl Cache {
         now: &mut Now<'_>,
         guard: &epoch::Guard,
     ) -> Result<(&Shard, Entry), TooLarge> {
-        shard::check_fits(key, value.len(), self.largest)?;
+        shard::check_fits(key, value.len(), self.capacity)?;
         let (shard, hash) = self.locate(key);
         shard.prefetch(hash, guard);
         let deadline = deadline(ttl.as_ms(), || now.get());
         let early = ttl.early_code();
-        Ok((shard, Entry::with_early(key, value, hash, deadline, early)))
+        let entry = Entry::with_early(key, value, hash, deadline, early);
+        if value.len() > slab::MAX_SLAB {
+            self.admit(shard::cost_of(key.len(), value.len()));
+        }
+        Ok((shard, entry))
+    }
+
+    /// An entry of `cost` bytes is about to be stored, and has its memory. While
+    /// that was not the entries', it was in their way, and the budget may have been
+    /// [lowered](Self::fits) for it. If it is still, what there is memory for would
+    /// be evicted, this one first of all if it is more than is left. So the budget
+    /// goes back up by as much, as far as there is memory.
+    ///
+    /// Not for one that is little of the capacity, however low the budget is: that
+    /// is so because others hold the memory, and [`rebalance`](Self::rebalance)
+    /// raises it once they do not.
+    #[cold]
+    #[inline(never)]
+    fn admit(&self, cost: usize) {
+        if cost < self.capacity / ADMIT_SHARE {
+            return;
+        }
+        let budget = self.budget.load(Relaxed);
+        let (used, live) = self.usage();
+        if used + cost + budget / 64 > budget {
+            let fits = self.affords(used + cost, live + cost).min(budget + cost);
+            if fits > budget {
+                self.set_budget(fits);
+            }
+        }
     }
 
     #[inline]
@@ -1572,7 +1601,7 @@ impl Cache {
         let (used, live) = self.usage();
         // A little of what large entries leave stays resident for the next.
         large::set_warm_limit(large::in_use() / WARM_SHARE);
-        let ours = slab::usage().mapped + large::in_use() + large::warm();
+        let ours = ours();
         // What the peak is over is kept back a quarter at a time: memory
         // the entries give up takes a few calls to leave the process, and
         // the whole excess each time would be kept back several times over.
@@ -1599,29 +1628,19 @@ impl Cache {
             };
             self.grown.store(kept.min(self.capacity / 2), Relaxed);
         }
-        let grown = self.grown.load(Relaxed);
-        // The pool is there for the next entries, whatever their size, but
-        // for what is in pieces too short for them: as much as it held when
-        // it last had to grow. To count all of it would be to count twice
-        // what the entries just gave up: once as theirs, which they may not
-        // have back, and again as overhead, for which they give up more.
         if let Some(unfit) = slab::unfit() {
             self.unfit.store(unfit, Relaxed);
         }
-        let pool = slab::usage().pool;
-        let useful = pool.saturating_sub(self.unfit.load(Relaxed));
-        let over = ours.saturating_sub(live + useful) + grown;
         // What the entries' memory may come to at any moment: past it (by
         // more than what comes and goes between two calls), the slab gives
         // free pages back at once rather than wait for a unit to empty.
         slab::set_limit(
             self.capacity
                 .saturating_sub(used - live)
-                .saturating_sub(grown),
+                .saturating_sub(self.grown.load(Relaxed)),
             (self.capacity / 128).max(1 << 20),
         );
-        let fits = self.capacity.saturating_sub(over).max(self.capacity / 2);
-        let fits = fits.min(self.fits().max(self.least()));
+        let fits = self.affords(used, live);
         // Down at once; up a step at a time, and past where it starts only
         // while the entries are at the budget. It starts a sixteenth short
         // of the capacity: a cache's first evictions leave memory that is
@@ -1650,6 +1669,22 @@ impl Cache {
             step.min(first_budget(self.capacity)).max(was)
         };
         self.set_budget(fits.min(up));
+    }
+
+    /// What may be charged to the entries, given what the capacity has to do for
+    /// besides, and what the [ceiling](Self::fits) leaves. They come to `used`
+    /// bytes, `live` of them those of their own allocations.
+    fn affords(&self, used: usize, live: usize) -> usize {
+        // The pool is there for the next entries, whatever their size, but
+        // for what is in pieces too short for them: as much as it held when
+        // it last had to grow. To count all of it would be to count twice
+        // what the entries just gave up: once as theirs, which they may not
+        // have back, and again as overhead, for which they give up more.
+        let pool = slab::usage().pool;
+        let useful = pool.saturating_sub(self.unfit.load(Relaxed));
+        let over = ours().saturating_sub(live + useful) + self.grown.load(Relaxed);
+        let fits = self.capacity.saturating_sub(over).max(self.capacity / 2);
+        fits.min(self.fits(used, live).max(self.least()))
     }
 
     /// What the program takes itself, of which `resident` bytes were all it had
@@ -1789,7 +1824,8 @@ impl Cache {
         let evict = evict.min(self.usage().0.saturating_sub(self.least()));
         if evict > 0 {
             // The budget was too much, or what goes would be back at once.
-            let fits = self.fits().saturating_sub(self.spare());
+            let (used, live) = self.usage();
+            let fits = self.fits(used, live).saturating_sub(self.spare());
             if fits < self.budget.load(Relaxed) {
                 self.set_budget(fits.max(self.least()));
                 self.step.store(self.capacity / STEP_SHARE, Relaxed);
@@ -1809,8 +1845,9 @@ impl Cache {
         want
     }
 
-    /// What may be charged to the entries with the process under its ceiling,
-    /// given what everything else takes now: memory that is in use and not
+    /// What may be charged to the entries, which come to `used` bytes and `live`
+    /// without their slots, with the process under its ceiling, given what
+    /// everything else takes now: memory that is in use and not
     /// theirs (values on their way in, and those that have left the cache and
     /// are still being sent, for as long as the client takes to read them), and
     /// what lies free among them. Of that only a usual share counts
@@ -1819,12 +1856,11 @@ impl Cache {
     /// for what comes and goes, and a little ([`MARGIN`]): with the budget right
     /// at the ceiling, a full cache passes it all the time, and
     /// [making room](Self::make_room) costs hits.
-    fn fits(&self) -> usize {
+    fn fits(&self, used: usize, live: usize) -> usize {
         let ceiling = slab::ceiling();
         if ceiling == usize::MAX {
             return ceiling;
         }
-        let (used, live) = self.usage();
         let (held, slab) = (slab::held(), slab::usage());
         let idle = (slab.free + slab.pool + large::warm()).min(held);
         let others = (held - idle).saturating_sub(live);
@@ -2017,6 +2053,11 @@ impl Drop for Reads<'_> {
     }
 }
 
+/// What the slab and the large entries have resident.
+fn ours() -> usize {
+    slab::usage().mapped + large::in_use() + large::warm()
+}
+
 /// What the entries of a new cache of `capacity` bytes may come to, as the
 /// first [`Cache::rebalance`] finds it.
 fn first_budget(capacity: usize) -> usize {
@@ -2096,6 +2137,9 @@ const MOVES_SHARE: usize = 64;
 /// most that comes to as the steps grow (1/8).
 const STEP_SHARE: usize = 64;
 const STEP_MAX_SHARE: usize = 8;
+/// The share of the capacity from which on one entry has the budget [raised](Cache::admit)
+/// (1/8).
+const ADMIT_SHARE: usize = 8;
 /// Entries evicted in one hold of a shard's mutex to make room.
 const SHRINK_CHUNK: usize = 256;
 
@@ -2374,7 +2418,7 @@ mod tests {
     #[test]
     fn a_vacant_entry_that_fit_still_does() {
         let c = Cache::for_tests(8 << 20, 1);
-        let big = vec![7u8; (4 << 20) - (64 << 10)];
+        let big = vec![7u8; (8 << 20) - (64 << 10)];
         let mut v = c.vacant(b"big", big.len(), 0).unwrap();
         for i in 0..1_000u32 {
             c.set(&i.to_be_bytes(), b"v").unwrap();
@@ -2386,9 +2430,9 @@ mod tests {
 
         let len = c.len();
         let mut v = Cache::for_tests(16 << 20, 1)
-            .vacant(b"big", 5 << 20, 0)
+            .vacant(b"big", 9 << 20, 0)
             .unwrap();
-        v.extend(&vec![1; 5 << 20]);
+        v.extend(&vec![1; 9 << 20]);
         let err = c.insert(v).unwrap_err();
         assert!(err.cost > err.capacity, "{err}");
         assert!(c.get(b"big").is_none());
@@ -2505,12 +2549,12 @@ mod tests {
         moved()
     }
 
-    /// What a cache takes is up to half its capacity: not a matter of how many
-    /// shards it has, nor of what the budget has come to.
+    /// What a cache takes is up to its capacity: not a matter of how many shards it
+    /// has, nor of what the budget has come to.
     #[test]
-    fn a_value_of_half_the_capacity_is_taken_by_any_number_of_shards() {
+    fn a_value_as_large_as_the_cache_is_taken_by_any_number_of_shards() {
         const CAP: usize = 32 << 20;
-        let most = vec![7u8; CAP / 2 - (8 << 10)];
+        let most = vec![7u8; CAP - (8 << 10)];
         let small = |c: &Cache| {
             for i in 0..20_000u32 {
                 c.set(&i.to_be_bytes(), &[1; 100]).unwrap();
@@ -2522,12 +2566,12 @@ mod tests {
                 c.set(key, &most).unwrap();
                 assert_eq!(c.get(key).unwrap().value(), &most[..], "{shards}");
                 c.vacant(key, most.len(), 0).unwrap();
-                let err = c.set(b"more", &vec![0; CAP / 2]).unwrap_err();
-                assert_eq!(err.capacity, CAP / 2);
+                let err = c.set(b"more", &vec![0; CAP]).unwrap_err();
+                assert_eq!(err.capacity, CAP);
             };
             small(&c);
             takes(b"new");
-            for i in 0..20 {
+            for i in 0..5 {
                 takes(&[i]);
                 assert!(c.used_bytes() <= CAP, "{} of {shards}", c.used_bytes());
             }
@@ -2543,6 +2587,42 @@ mod tests {
             assert!(c.get(b"with little left").is_none());
             check_wide(&c);
         }
+    }
+
+    /// A value there is memory for stays, though it takes nearly all there is and
+    /// the budget was lowered for it on its way in. What it leaves goes to small
+    /// ones, for which it is not evicted.
+    #[test]
+    fn a_value_of_nearly_all_the_cache_stays() {
+        alone("a_value_of_nearly_all_the_cache_stays", || {
+            let value = vec![7u8; 58 << 20];
+            for shards in [1, 4, 64] {
+                let c = Cache::for_tests(64 << 20, shards);
+                let small = |i: u32| {
+                    for j in 0..500 {
+                        c.set(&(i * 500 + j).to_be_bytes(), &[1; 100]).unwrap();
+                    }
+                };
+                small(0);
+                let mut v = c.vacant(b"big", value.len(), 0).unwrap();
+                v.extend(&value);
+                c.set_budget(c.least());
+                small(1);
+                c.insert(v).unwrap();
+                for i in 2..30 {
+                    small(i);
+                    assert!(c.get(b"big").is_some(), "{i} of {shards}");
+                    c.rebalance();
+                }
+                assert_eq!(c.get(b"big").unwrap().value(), &value[..]);
+                assert!(c.len() > 10_000, "{} of {shards}", c.len());
+                assert!(c.used_bytes() <= 64 << 20, "{}", c.used_bytes());
+                check_wide(&c);
+                drop(c);
+                epoch::pin().flush();
+                slab::flush_thread_cache();
+            }
+        });
     }
 
     /// The sums of what the shards are charged are those of their entries, and
@@ -2636,7 +2716,7 @@ mod tests {
                 // often.
                 let bits = 4 + next(17);
                 let len = next(1 << bits) as usize;
-                let value = &buf[..len.min(CAP / 2 - 8192)];
+                let value = &buf[..len.min(CAP - 8192)];
                 match next(20) {
                     0..9 => c.set_ex(&key, value, next(3) * 50).unwrap(),
                     9 => drop(c.add(&key, value, 0).unwrap()),
@@ -3876,7 +3956,7 @@ mod tests {
         let c = one_shard(1 << 20);
         let long = (0..1 << 20)
             .rev()
-            .find(|&n| shard::check_fits(&vec![0; n], 1, c.largest).is_ok())
+            .find(|&n| shard::check_fits(&vec![0; n], 1, c.capacity).is_ok())
             .unwrap();
         let key = vec![0; long];
         c.set(&key, &[1]).unwrap();
@@ -4150,20 +4230,20 @@ mod tests {
         assert_eq!(deadline(0, || unreachable!()), 0);
     }
 
-    /// An entry that the budget might not hold is refused from the start, rather
-    /// than stored at the cost of every other entry.
+    /// An entry larger than the cache is refused, rather than stored at the cost of
+    /// every other entry.
     #[test]
-    fn entries_fit_what_the_budget_may_come_to() {
+    fn an_entry_larger_than_the_cache_is_refused() {
         let c = Cache::for_tests(8 << 20, 1);
         for i in 0..1_000u32 {
             c.set(&i.to_be_bytes(), b"v").unwrap();
         }
-        let big = vec![0u8; 4 << 20];
+        let big = vec![0u8; 8 << 20];
         assert!(c.set(b"big", &big).is_err());
         assert!(c.vacant(b"big", big.len(), 0).is_err());
         assert!(c.set_many([(&b"big"[..], &big[..], 0u64)]).is_err());
         assert_eq!(c.len(), 1_000, "nothing evicted");
-        assert!(c.set(b"small", &big[..(4 << 20) - 8192]).is_ok());
+        assert!(c.set(b"small", &big[..(8 << 20) - 8192]).is_ok());
     }
 
     /// A budget that memory outside the entries once squeezed comes back for

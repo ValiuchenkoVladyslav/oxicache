@@ -6038,20 +6038,33 @@ the second table is not four times the first. 64x16 is 64 connections with 16 re
 - `bench/compare/hard.sh` fails on this machine in `stuck` (137 MiB, for 136) and `wear`, before and after: peaks
   are the same or lower now.
 
-## A value may take half of the cache, however many shards there are (2026-12-26)
+## A value may take all of the cache, however many shards there are (2026-12-26)
 
 Each shard has an equal slice of the capacity, and a value had to fit in one. So more cores meant a lower limit
 (with `--capacity 1G` and 16 cores some 60 MB), it moved with what else had memory, and servers of the same capacity
-could differ in what they took. Now one of up to half the capacity is stored, always.
+could differ in what they took. Now one of up to the capacity is stored, always, and evicted if there is no memory for it.
 
 **How.** An entry that is large for its shard (over 1/8 of its bytes) is still in one shard's index and queues, but
 charged to all of them, an equal part each. The write that stores it then visits every shard, which evicts what is
 next in its own turn until its part fits. When one leaves, the other shards find out the next time they would have to
 evict. The write of a small entry never takes another shard's lock (`shard/common.rs`).
 
-Half, because that is what the budget may come down to when other things need memory. A server with one core used to
-take nearly all of its capacity, on a good day; that is the one limit that got lower. Above 128 MiB of capacity only
-the 64 MiB a request may have is left.
+A value on its way in is not the entries' yet, so the budget goes down for it, by nearly all if it is that large. It was
+not back up when the value was stored, and the next small write evicted what had just come. So the budget goes back up
+by as much right before (`Cache::admit`), as far as there is memory.
+
+How many of these were still there after 650 ms of small writes, of values that came in while the server was full of
+small ones (1 or 4 CPUs made no difference). None was refused:
+
+| | value | over TCP | value | over HTTP |
+|---|---|---|---|---|
+| 64 MiB | 50 MiB | 21 of 22 | 20 MiB | 5 of 6 |
+| 64 MiB | 57 MiB | 22 of 22 | 30 MiB | 2 of 6 |
+| 64 MiB | 61 MiB | 0 of 6 | 45 MiB | 0 of 5 |
+| 128 MiB | 63.9 MiB | 6 of 6 | 40 MiB | 4 of 5 |
+
+At 61 MiB there is no memory for it and the program. Over HTTP the body is received whole and then copied, so it takes
+twice as much for a moment, as it did before.
 
 ### Hit ratio
 
@@ -6064,8 +6077,8 @@ the 64 MiB a request may have is left.
 | `large` | 4 | 53.8% | 55.4% |
 | `large` | 16 | 47.1% | 52.6% |
 | `large` | 64 | 38.6% (36,544) | 51.6% |
-| `larger` | 4 | 34.7% | 39.8% |
-| `larger` | 16 | 20.0% (13,902) | 38.2% |
+| `larger` | 4 | 34.7% | 40.1% |
+| `larger` | 16 | 20.0% (13,902) | 38.1% |
 | `larger` | 64 | 0% (24,000) | 33.6% |
 | `mixed` | 4 | 63.8% / 42.2% | 65.1% / 42.1% |
 | `mixed` | 16 | 63.1% / 53.5% (4,159) | 64.3% / 41.1% |
@@ -6095,9 +6108,14 @@ is the same to three decimals.
 - `hard.sh` with 128 MiB passes as before, with the same peaks. In `rude` a server of 16 to 64 MiB peaks some 10 to
   30 MiB higher: clients ask it for 1 MB values and do not read them, and more of those are there to be asked for.
   Without these clients the peaks are alike.
+- With 32 MiB `flip` peaks about 1 MiB higher and has 7 % hits, not 8 %, as it did before with one shard. 64 clients
+  have about all of the capacity on its way in there, the entries are down to 2 MiB, and large ones now fill that. It
+  is over what `hard.sh` allows (40 MiB) in some 16 rounds of 24, and was in 10. No difference with 64 MiB.
 
 ### Tried and dropped
 
+- Raising the budget for any value over 1/8 of the budget as it is, rather than of the capacity. On a small server whose
+  clients hold most of the memory that is any value: `rude` peaked at 108 MiB with 16, not 89.
 - Making room in the entry's own shard first. That one stays as small as it is, however many of its keys are asked
   for: 1 point fewer hits with 4 shards and large values alone. The round starts elsewhere every time.
 - RECENT's target cut to what is left of a slice, rather than in proportion. With half the cache in large values it was

@@ -163,7 +163,7 @@ fn ghost_life(len: usize) -> u64 {
 #[error("entry of {cost} bytes exceeds the limit of {capacity} bytes for one")]
 pub struct TooLarge {
     pub cost: usize,
-    /// The most one may cost: half of the cache's capacity.
+    /// The most one may cost: the cache's capacity.
     pub capacity: usize,
 }
 

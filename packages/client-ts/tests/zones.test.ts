@@ -129,7 +129,8 @@ class Direct {
 // Zones can differ in size, and one may refuse a value that another takes. It
 // drops the old one itself: the client sends it nothing for that.
 describe.each(["tcp", "http"] as const)("a small zone over %s", (kind) => {
-  const value = "x".repeat(3 << 20);
+  // More than all of the small zone's capacity.
+  const value = "x".repeat(5 << 20);
   let servers: TestServer[];
   let clients: Client[];
   /** In the large zone, in the small one, and one that needs both. */

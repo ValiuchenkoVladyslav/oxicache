@@ -782,7 +782,7 @@ impl Source<'_> {
                 continue;
             }
             let (_, hash) = cache.locate(key);
-            if check_fits(key, vlen, cache.largest).is_err() {
+            if check_fits(key, vlen, cache.capacity).is_err() {
                 continue;
             }
             let e = Entry::with_early(key, value, hash, r.deadline(self.shift), r.early());
@@ -844,7 +844,7 @@ impl Source<'_> {
         sound(chunk.len == RECORD + r.key_len() + vlen)?;
         let mut key = vec![0; r.key_len()];
         chunk.read(self.file, &mut key)?;
-        let fits = check_fits(&key, vlen, cache.largest);
+        let fits = check_fits(&key, vlen, cache.capacity);
         if r.rank() < self.from_rank || fits.is_err() {
             self.punch(start, self.chunk_end(chunk.from + vlen as u64));
             self.entries.fetch_add(1, Relaxed);

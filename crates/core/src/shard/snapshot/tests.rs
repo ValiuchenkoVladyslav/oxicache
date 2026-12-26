@@ -226,11 +226,23 @@ fn entries_larger_than_a_slice_come_back() {
         }
         from = c;
     }
-    // Into a cache they are too large for, or that has no room for them all.
+    // Into a cache that has room for some of them, and then into one that the
+    // larger ones do not fit at all.
+    let there = |c: &Cache| -> Vec<usize> {
+        (0..4)
+            .filter(|&i| c.get(&key(i)).is_some_and(|e| *e.value() == large(i)[..]))
+            .collect()
+    };
     from.save(&hold(&d)).unwrap();
-    let c = load(&d, 12 << 20, 16);
-    assert!((0..4).all(|i| i == 0 || c.get(&key(i)).is_none()));
-    assert!(c.used_bytes() <= 12 << 20, "{}", c.used_bytes());
+    let c = load(&d, 14 << 20, 16);
+    let kept = there(&c);
+    assert!((1..=2).contains(&kept.len()), "{kept:?}");
+    assert!(c.used_bytes() <= 14 << 20, "{}", c.used_bytes());
+    c.save(&hold(&d)).unwrap();
+    let c = load(&d, 7 << 20, 16);
+    let kept = there(&c);
+    assert!(kept.len() <= 1 && kept.iter().all(|&i| i < 2), "{kept:?}");
+    assert!(c.used_bytes() <= 7 << 20, "{}", c.used_bytes());
 }
 
 #[test]

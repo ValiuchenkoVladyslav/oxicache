@@ -64,10 +64,10 @@ that may have reached a server whose connection was then lost, as for `DEL`.
 
 ### No space
 
-An entry fits if it costs no more than half of the server's capacity: its key, its value and up to a few KiB
-around them. That depends on the capacity alone, not on the number of CPUs nor on what else has memory at the
-time, so servers of one capacity take the same values, and those of more than 128 MiB all that a request can
-hold.
+An entry fits if it costs no more than the server's capacity: its key, its value and up to a few KiB around
+them. That depends on the capacity alone, not on the number of CPUs nor on what else has memory at the time, so
+servers of one capacity take the same values, and those of more than 64 MiB all that a request can hold. To be
+taken is not to be kept: what there is no memory for is evicted, as any entry may be at any time.
 
 A write whose entry does not fit the server is `TooLarge`, and removes the key in the same step: what it
 held is what the write was to replace, and a reader is to get a miss rather than that. It cancels a lease
@@ -499,7 +499,7 @@ private interface, say) to be scrapeable.
 | `oxicache_del_misses_total` | counter | DEL and GETDEL requests answered not found |
 | `oxicache_evictions_total` | counter | live entries evicted to make room; deletes, replacements and expiries do not count, so sustained growth means the capacity is short |
 | `oxicache_expired_total` | counter | entries reclaimed because their TTL ran out |
-| `oxicache_set_too_large_total` | counter | SET requests refused because the entry exceeds half of the capacity |
+| `oxicache_set_too_large_total` | counter | SET requests refused because the entry exceeds the capacity |
 | `oxicache_auth_failures_total` | counter | requests refused for a wrong or missing token |
 | `oxicache_accept_waits_total` | counter | accepts that had to wait for a free connection slot |
 | `oxicache_used_bytes` | gauge | bytes held by cached entries, bookkeeping included |
@@ -662,7 +662,7 @@ What keeps the zones alike when servers fail:
   that stood in is sent the `DEL` too. A server that is up but failed to confirm is sent a `PING` at once,
   and then every second.
 - **Refused values.** Zones can differ in size, so one may refuse as `TooLarge` a value that another takes,
-  if its servers have 128 MiB or less. It has removed the old one then (see No space), and a `GET` there
+  if its servers have 64 MiB or less. It has removed the old one then (see No space), and a `GET` there
   falls back to the other zone.
 - **Confirmation.** A client can be told how many zones have to confirm a write or delete. A server that
   stands in for the key's own does not count.
