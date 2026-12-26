@@ -6040,31 +6040,52 @@ the second table is not four times the first. 64x16 is 64 connections with 16 re
 
 ## A value may take all of the cache, however many shards there are (2026-12-26)
 
-Each shard has an equal slice of the capacity, and a value had to fit in one. So more cores meant a lower limit
-(with `--capacity 1G` and 16 cores some 60 MB), it moved with what else had memory, and servers of the same capacity
-could differ in what they took. Now one of up to the capacity is stored, always, and evicted if there is no memory for it.
+Each shard has an equal slice of the capacity, and a value had to fit in one. So more cores meant a lower limit (with
+`--capacity 1G` and 16 cores some 60 MB), it moved with what else had memory, and servers of the same capacity could
+differ in what they took. Now one of up to the capacity is stored, always, and evicted if there is no memory for it.
 
 **How.** An entry that is large for its shard (over 1/8 of its bytes) is still in one shard's index and queues, but
-charged to all of them, an equal part each. The write that stores it then visits every shard, which evicts what is
-next in its own turn until its part fits. When one leaves, the other shards find out the next time they would have to
-evict. The write of a small entry never takes another shard's lock (`shard/common.rs`).
+charged to all of them, an equal part each. The write that stores it then has the shard whose entries cost most evict
+what is next in its turn, over and over, until all are within their budget: if that is as large, it makes the room for
+all. When one leaves, the other shards find out the next time they would have to evict. The write of a small entry never
+takes another shard's lock (`shard/common.rs`).
+
+Large entries nobody has read (over 1/2048 of the budget or 1/8 of a slice, and 4 KiB) have a limit for all of them
+together. One that is stored while they are over it takes the place of the oldest of them, not of a thousand small ones.
+The limit is learned: it goes up when one that was evicted unread is asked for again, down when one is evicted unread,
+by more the more small ones it has the place of. It starts at all of the budget and goes down to a tenth.
 
 A value on its way in is not the entries' yet, so the budget goes down for it, by nearly all if it is that large. It was
 not back up when the value was stored, and the next small write evicted what had just come. So the budget goes back up
-by as much right before (`Cache::admit`), as far as there is memory.
+by as much right before (`Cache::admit`), as far as there is memory. That was not enough while much else was written:
+
+- The background thread looks at what there is, works for some milliseconds, and sets the budget: to what it was before
+  the value came. All who set it now do both under one lock, and count what has been admitted and is not stored yet.
+- What is kept back for what comes and goes grew whenever room had to be made, to 7 to 20 MiB of 96, and a value of 72
+  did not fit beside it. But it is kept for values on their way in, as this one was. So what one costs is taken off it.
+- A thread that makes room had found some KB missing before the value was stored, and then evicted what was next in
+  turn: the value. It looks again if one was admitted meanwhile.
+
+A cache of 96 MiB in process, four of them at once on 4 CPUs: 4 threads write it anew with values of all sizes, then
+one of 72 MiB is stored, and small ones for 200 ms. After the first that was gone by then, nearly all that followed were
+too: 271 of 352. Now it is 2 of 1024. These go if what gave way to them is not freed yet.
+
+If others hold the memory (values that clients are slow to send or to read), the budget is a few MiB. Then a value that
+is little of the capacity, but over a quarter of that, is not kept at all: what its key had goes, and its memory is free
+at once, not when the last reader could be done with it (`Common::passes`).
 
 How many of these were still there after 650 ms of small writes, of values that came in while the server was full of
-small ones (1 or 4 CPUs made no difference). None was refused:
+small ones, with 4 CPUs. None was refused. Before, the server took 16 MiB at the most with 64 MiB:
 
 | | value | over TCP | value | over HTTP |
 |---|---|---|---|---|
-| 64 MiB | 50 MiB | 21 of 22 | 20 MiB | 5 of 6 |
-| 64 MiB | 57 MiB | 22 of 22 | 30 MiB | 2 of 6 |
-| 64 MiB | 61 MiB | 0 of 6 | 45 MiB | 0 of 5 |
-| 128 MiB | 63.9 MiB | 6 of 6 | 40 MiB | 4 of 5 |
+| 64 MiB | 50 MiB | 24 of 24 | 20 MiB | 16 of 18 |
+| 64 MiB | 57 MiB | 24 of 24 | 30 MiB | 6 of 18 |
+| 64 MiB | 61 MiB | 0 of 6 | | |
+| 128 MiB | 63.9 MiB | 6 of 6 | 40 MiB | 6 of 6 |
 
-At 61 MiB there is no memory for it and the program. Over HTTP the body is received whole and then copied, so it takes
-twice as much for a moment, as it did before.
+With one CPU 47 of 48 of those of 50 and 57 MiB. At 61 MiB there is no memory for it and the program. Over HTTP the body
+is received whole and then copied, so it takes twice as much for a moment, as it did before.
 
 ### Hit ratio
 
@@ -6074,22 +6095,46 @@ twice as much for a moment, as it did before.
 
 | | shards | before | now |
 |---|---|---|---|
-| `large` | 4 | 53.8% | 55.4% |
-| `large` | 16 | 47.1% | 52.6% |
-| `large` | 64 | 38.6% (36,544) | 51.6% |
-| `larger` | 4 | 34.7% | 40.1% |
-| `larger` | 16 | 20.0% (13,902) | 38.1% |
-| `larger` | 64 | 0% (24,000) | 33.6% |
-| `mixed` | 4 | 63.8% / 42.2% | 65.1% / 42.1% |
-| `mixed` | 16 | 63.1% / 53.5% (4,159) | 64.3% / 41.1% |
-| `mixed` | 64 | 36.7% / 80.5% (21,335) | 63.0% / 40.5% |
-| `mostly small` | 4 | 55.6% / 69.6% | 58.4% / 71.0% |
-| `mostly small` | 16 | 53.2% / 74.6% (200) | 59.7% / 71.9% |
-| `mostly small` | 64 | 23.4% / 84.7% (1,079) | 59.1% / 71.7% |
+| `large` | 4 | 53.8% | 54.8% |
+| `large` | 16 | 47.1% | 57.0% |
+| `large` | 64 | 38.6% (36,544) | 52.8% |
+| `larger` | 4 | 34.7% | 41.6% |
+| `larger` | 16 | 20.0% (13,902) | 40.7% |
+| `larger` | 64 | 0% (24,000) | 29.4% |
+| `mixed` | 4 | 63.8% / 42.2% | 64.6% / 45.7% |
+| `mixed` | 16 | 63.1% / 53.5% (4,159) | 62.8% / 48.6% |
+| `mixed` | 64 | 36.7% / 80.5% (21,335) | 65.9% / 55.0% |
+| `mostly small` | 4 | 55.6% / 69.6% | 56.8% / 72.3% |
+| `mostly small` | 16 | 53.2% / 74.6% (200) | 53.3% / 74.2% |
+| `mostly small` | 64 | 23.4% / 84.7% (1,079) | 51.0% / 74.1% |
 
-Where small values hit more before, it was because large ones were refused, or did not stay: the same traffic now does
-about as well with 64 shards as with 4. Nothing changes for workloads of small values: every row of `hitratio check`
-is the same to three decimals.
+Where small values hit more before, it was because large ones were refused, or did not stay.
+
+**All workloads and traces**, in process, one hash seed, against the build before (3bd8eb4). Synthetic: the 13 of
+`bench/hitratio` with values of 200 bytes (32 MiB; 1, 4, 16 and 64 shards), of 4, 64 and 256 KiB (64 MiB; 4, 16 and 64
+shards), `mixed` (here 100 bytes to 1 MiB) and `few` (one key in a hundred has 64 KiB to 4 MiB, the others 200 bytes;
+both with 64 and 256 MiB). Traces: 54 of Twitter's clusters, 8 days of Meta's, 4 of Wikimedia's, 3 of a CDN and 2 of
+photos, at one to three sizes with 4 to 64 shards. Points of GETs that hit:
+
+| | rows | the same | more | fewer | most lost | most gained |
+|---|---|---|---|---|---|---|
+| synthetic, 200 bytes and 4 KiB | 91 | 91 | | | | |
+| synthetic, the others | 234 | 107 | 120 | 7 | -0.95 | +25.97 |
+| traces | 321 | 240 | 74 | 7 | -0.10 | +7.49 |
+
+- The 7 synthetic rows with fewer hits all have 64 shards: `few` with 64 MiB (`busy` -0.85, `queue` -0.66, `turn` -0.49,
+  `decay` -0.10, `thrice` -0.06) and `mixed` with 256 MiB (`queue` -0.95, `thrice` -0.93). All of them have more bytes
+  that hit, by 13 to 23 points and by 1: large values are kept that were not before.
+- The other way round, 17 rows of `few` have fewer bytes that hit, and more GETs. Most by up to 3 points; `queue`
+  and `thrice` by 5 to 10, for 1 to 2 more points of GETs. There a new key is read once or twice, long after its write,
+  and never again: a large one that is not read by then goes first.
+- The most lost in a trace (`tw-29`, 4 MiB, 16 shards) is luck: with 4 more seeds it has as many as before, or more. The
+  most gained: a CDN with 64 shards, and 15 points of bytes with it.
+- Some traces go up and down by a point or more with the size and the seed, before and after. `tw-34` with 4 shards
+  has 2 to 4 more points with 20 to 22 MiB (means of 3 seeds), 5.8 with 24, half a point with 14 and 16, and 1.2 fewer
+  with 18.
+- Over TCP, two servers at once with 4 CPUs: the 13 with 200 bytes (32 MiB), 12 with `few` and `mixed` (64 MiB), 4
+  traces. No row has fewer hits beyond what differs from run to run (5 runs of each that seemed to).
 
 ### What it costs
 
@@ -6097,26 +6142,44 @@ is the same to three decimals.
 
 | | before | now | |
 |---|---|---|---|
-| `bigsets` | 274.1 | 264.4 | -3.8 to -2.2 % |
-| `bigevict` | 293.5 | 293.0 | -0.9 to +0.9 % |
-| `evictbatch` | 214.9 | 218.0 | +0.5 to +1.9 % |
-| `evict4k` | 559.8 | 562.0 | 0.0 to +0.6 % |
-| `mtevict` | 890.5 | 894.9 | -0.6 to +1.1 % |
-| `mtruns` | 576.9 | 584.9 | -0.9 to +2.2 % |
+| `gets` | 54.2 | 53.8 | -3.2 to +1.1 % |
+| `bigsets` | 265.0 | 261.3 | -2.0 to 0.0 % |
+| `bigevict` | 292.0 | 294.6 | +0.2 to +1.2 % |
+| `churn` | 155.5 | 153.2 | -0.9 to +1.8 % |
+| `mixed` | 206.0 | 209.7 | +0.9 to +3.7 % |
+| `evictbatch` | 213.4 | 219.1 | +2.1 to +3.4 % |
+| `evictmany` | 167.6 | 172.1 | +1.9 to +3.7 % |
+| `evict512` | 357.8 | 361.3 | -0.8 to +2.1 % |
+| `evict4k` | 556.0 | 563.5 | +1.0 to +2.0 % |
+| `mtevict` | 768.3 | 806.6 | +3.5 to +5.3 % |
 
-- A write that evicts takes 2 to 4 % more instructions, an overwrite about 3 %, a GET none.
-- `hard.sh` with 128 MiB passes as before, with the same peaks. In `rude` a server of 16 to 64 MiB peaks some 10 to
-  30 MiB higher: clients ask it for 1 MB values and do not read them, and more of those are there to be asked for.
-  Without these clients the peaks are alike.
-- With 32 MiB `flip` peaks about 1 MiB higher and has 7 % hits, not 8 %, as it did before with one shard. 64 clients
-  have about all of the capacity on its way in there, the entries are down to 2 MiB, and large ones now fill that. It
-  is over what `hard.sh` allows (40 MiB) in some 16 rounds of 24, and was in 10. No difference with 64 MiB.
+- A write that evicts takes 3 to 8 ns more, for 4 % more instructions: is it wide, may it be large, has the room
+  changed. `mtevict` differs most from run to run: +0.6, +3.0 and +4.4 % for the same two builds.
+- What a new entry costs is not read back from its header. That was written just before, to a line that is seldom in the
+  cache, so it took 30 ns until it could be read: `bigsets` was 12 % slower for it.
+- `hard.sh` has the same peaks as before, or lower: with 128 MiB it passes, with 32 MiB `rude` and `stuck` are over, as
+  they were. Medians of 8 rounds: `rude`, whose clients ask for 1 MB values and do not read them, peaks at 66 MiB with a
+  capacity of 16 (66 before), 72 with 32 (70 to 73), 88 with 64 (88); `flip` at 34 (34), 38 (39) and 68 (68). Small
+  servers have more hits there: 34 % for 15 in `rude` with 16 MiB, 18 % for 5 with 32.
 
 ### Tried and dropped
 
 - Raising the budget for any value over 1/8 of the budget as it is, rather than of the capacity. On a small server whose
   clients hold most of the memory that is any value: `rude` peaked at 108 MiB with 16, not 89.
-- Making room in the entry's own shard first. That one stays as small as it is, however many of its keys are asked
-  for: 1 point fewer hits with 4 shards and large values alone. The round starts elsewhere every time.
+- Making room in the entry's own shard first. That one stays as small as it is, however many of its keys are asked for:
+  1 point fewer hits with 4 shards and large values alone.
 - RECENT's target cut to what is left of a slice, rather than in proportion. With half the cache in large values it was
   all of it, and one read all the time was evicted from FREQUENT.
+- No limit for large entries nobody has read (eb77a88). They pushed out small ones that are read: with 64 shards and 64
+  MiB `few` had up to 21 points fewer hits than before (`shift`), and 8 to 15 in six others.
+- To have fewer of the evicted come back before the limit goes up: at most every third, fourth or eighth, not every
+  second. Where most large values are asked for again, that cost up to 20 points.
+- A limit that goes down for every large entry evicted, read or not: half the bytes in `queue` and `thrice`.
+- Not to read the line all shards share when nothing is taken off a slice, and to hand on whether a new entry is wide
+  rather than look again. 9 of 73 more instructions less, and no write was faster.
+- To take only as much off what is kept back as the value lacks: the next look found a little less, and 16 of 1344 were
+  gone, not 2.
+- To count a large entry in FREQUENT for its part alone: it stayed for far too long. In full, but also where nothing
+  else is in FREQUENT: a value read all the time was evicted, as every turn was its own.
+- To keep every value while others hold the memory: `rude` peaked at 90 MiB with 16, not 68. To store it and then evict
+  it: its memory waits for readers that may have it, and `flip` was over 40 MiB in 17 rounds of 24.

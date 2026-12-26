@@ -214,7 +214,7 @@ fn entries_larger_than_a_slice_come_back() {
             assert_eq!(c.get(&key(i)).unwrap().value(), &large(i)[..]);
         }
         assert!(c.common.wide() >= (26 << 20) / shards);
-        let wide: usize = c.shards.iter().map(|s| s.check_charged()).sum();
+        let wide: usize = c.shards.iter().map(|s| s.check_charged().0).sum();
         assert_eq!(c.common.wide(), wide);
         // They leave like any other.
         for i in 0..4 {

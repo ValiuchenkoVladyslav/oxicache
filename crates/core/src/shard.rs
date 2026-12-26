@@ -51,7 +51,7 @@ pub(super) mod incr;
 pub(super) mod snapshot;
 
 use std::collections::VecDeque;
-use std::mem::MaybeUninit;
+use std::mem::{ManuallyDrop, MaybeUninit};
 use std::num::NonZeroU64;
 use std::ptr::NonNull;
 use std::sync::Arc;
@@ -70,7 +70,7 @@ use super::table::{
     Candidate, EntryRef, Index, Inserted, WARM_LINES, Writer, prefetch_addr, retire_both,
 };
 use super::{Taken, Ttl, Verdict, early, large, mem, slab};
-use common::{Common, WIDE_SHARE};
+use common::{Common, LARGE_MIN, WIDE_SHARE};
 
 /// Where RECENT's target starts, as a share of the shard's bytes. ARC
 /// starts at none; from the middle the target reaches either extreme in
@@ -135,6 +135,9 @@ const BUCKET: u8 = 32;
 /// The entry is charged to all shards ([`common`]): set before it joins a queue
 /// ([`Queues::weigh`]) and never changed.
 const WIDE: u8 = 64;
+/// The entry is on the shard's list of the large ones in RECENT
+/// ([`Large::unread`]).
+const UNREAD: u8 = 128;
 
 /// A ghost's note, two bits. The queue its entry left: the index counts
 /// ghosts by this one.
@@ -1224,6 +1227,26 @@ impl Entry {
         s.store(s.load(Relaxed) | WIDE, Relaxed);
     }
 
+    /// Whether it is one of the large ones in RECENT that are listed.
+    #[inline]
+    fn unread(&self) -> bool {
+        self.header().state.load(Relaxed) & UNREAD != 0
+    }
+
+    /// Whether it is [wide](WIDE) or [listed](UNREAD): there is more to keep count of
+    /// than its bytes. One look for both, at a byte the writer has read anyway.
+    #[inline(always)]
+    fn apart(&self) -> bool {
+        self.header().state.load(Relaxed) & (WIDE | UNREAD) != 0
+    }
+
+    /// Only for the shard's writer.
+    fn set_unread(&self, unread: bool) {
+        let s = &self.header().state;
+        let is = if unread { UNREAD } else { 0 };
+        s.store(s.load(Relaxed) & !UNREAD | is, Relaxed);
+    }
+
     /// Whether it is in the index still. Only for the shard's writer.
     fn live(&self) -> bool {
         self.queue() != DEAD
@@ -1800,9 +1823,12 @@ struct Queues {
     /// (`popped` plus the position), so slots leaving the front do not move
     /// it past ones it has not seen.
     crawl: (u8, u64),
+    /// Of the large entries, once there are any: a word here, as most shards have
+    /// none.
+    large: Option<Box<Large>>,
     /// How many evictions the last witness to come back had been gone
     /// for, and how many in a row have come back from that distance.
-    cycle_age: u64,
+    cycle_age: u32,
     cycle_returns: u32,
     /// One-hit entries whose outcome is known: evicted from RECENT, or
     /// seen at FREQUENT's tail after moving there.
@@ -1830,26 +1856,95 @@ struct Queues {
     expired: u32,
 }
 
-/// What is not to be evicted to make room for an entry charged to all shards,
-/// as long as another shard has something to evict.
-#[derive(Clone, Copy, Default)]
-pub struct Spared {
-    /// The entry that is there, which is the one the room is made for.
-    pub at: usize,
-    /// Those that were hit. In its turn an entry that was hit goes round once
-    /// more, which where there are few does not take it past another.
-    pub hit: bool,
+/// What a shard has, by which the shards that are to make room for a wide entry
+/// take turns (`Cache::share_out`).
+#[derive(Clone, Copy, Debug)]
+pub struct Holds {
+    /// What its entries cost, whoever is charged for them.
+    pub cost: usize,
+    /// What those cost that it is charged for alone.
+    own: usize,
+    /// Whether any other is there.
+    wide: bool,
+    /// Whether the next to leave is wide.
+    pub wide_next: bool,
+    /// Whether a wide one is there that nobody has read.
+    pub wide_unread: bool,
 }
 
-/// What came of [`Shard::shrink`].
+impl Holds {
+    /// Whether that is over the budget by now.
+    pub fn over(&self, common: &Common) -> bool {
+        self.own > common.room(0) || self.wide && common.overflows()
+    }
+}
+
+/// Which entries of a shard are to [give way](Shard::give_way).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Shrunk {
-    /// The shard is down to what it was to come to.
-    Done,
-    /// It is not yet, and there is more to evict.
-    More,
-    /// It is not, with nothing left but what is spared.
-    Stuck,
+pub enum Next {
+    /// The oldest wide one that nobody has read.
+    Unread,
+    /// The one whose turn it is if it is wide, or as many small ones as the shard
+    /// is over its budget by.
+    Turn,
+}
+
+/// What a shard knows of its large entries.
+#[derive(Default)]
+struct Large {
+    /// Those in RECENT, wide or not, oldest first, but for those a snapshot left
+    /// there. They have a limit of their own ([`common`]).
+    unread: VecDeque<Listed>,
+    /// How many wide ones there are.
+    wide: usize,
+    /// The parts of those in FREQUENT.
+    frequent: usize,
+}
+
+/// An entry on the list of the large ones in RECENT: where it is, and in the lowest
+/// bit whether it is wide, so that looking for one does not read them all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Listed(usize);
+
+impl Listed {
+    fn new(e: &Entry) -> Self {
+        let at = e.as_ptr() as usize;
+        debug_assert_eq!(at & 1, 0);
+        Self(at | e.wide() as usize)
+    }
+
+    /// Whether it is wide and not the one at `spared`.
+    fn wide_but(self, spared: usize) -> bool {
+        self.0 & 1 != 0 && self.0 & !1 != spared
+    }
+
+    /// The entry, whose handle is another's.
+    ///
+    /// # Safety
+    /// It is on the list still, so RECENT has a handle to it.
+    unsafe fn entry(self) -> ManuallyDrop<Entry> {
+        // SAFETY: it is there, as the caller says, and this handle is not dropped.
+        ManuallyDrop::new(unsafe { Entry::from_raw((self.0 & !1) as *const _) })
+    }
+}
+
+/// Whether `e`, a new entry that is charged `weight`, may be [large](Common::large): a
+/// look at what is known, for small ones. What it costs is in its header, but that was
+/// written this moment, and to read it back takes until its line is in the cache.
+#[inline(always)]
+fn may_be_large(e: &Entry, weight: usize) -> bool {
+    weight > LARGE_MIN || e.wide()
+}
+
+/// What came of an entry's [turn](Queues::turn).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Turn {
+    /// It stays, at the back of a queue.
+    Kept,
+    /// It was evicted, or an expired one reclaimed.
+    Gone,
+    /// There is none.
+    None,
 }
 
 /// What reclaiming an expired entry at a queue tail needs besides the
@@ -1900,7 +1995,22 @@ impl Queues {
         if self.capacity == slice {
             return recent >= self.target;
         }
-        recent as u128 * slice as u128 >= self.target as u128 * self.capacity as u128
+        self.at_target_with_wide(recent, slice)
+    }
+
+    /// A wide entry of the shard's own in FREQUENT counts for all it costs, not for
+    /// what the shard is charged: it is to leave in its turn, as if it were in the
+    /// way of this shard's entries alone. But not if there are no others in FREQUENT,
+    /// where every turn would be its own, sooner than anyone could read it again.
+    /// What is in RECENT has a limit instead ([`common`]).
+    fn at_target_with_wide(&self, recent: usize, slice: usize) -> bool {
+        let wide = self.large.as_ref().map_or(0, |l| l.frequent);
+        let more = match self.bytes[FREQUENT as usize] == wide {
+            true => 0,
+            false => wide * (self.common.shards() - 1),
+        };
+        let all = self.capacity + more;
+        recent as u128 * slice as u128 >= self.target as u128 * all as u128
     }
 
     /// Whether `more` bytes would be over the budget. Asks how much that is
@@ -1928,11 +2038,7 @@ impl Queues {
     #[inline(never)]
     fn weigh_wide(&mut self, e: &Entry, cost: usize) -> usize {
         self.refit();
-        // One too small for that is wide all the same if there is no space for it
-        // here at all: other shards' wide entries have it, and are to give way.
-        let own =
-            cost <= self.capacity / WIDE_SHARE || cost <= self.capacity && !self.common.worth(cost);
-        if own || self.common.alone() {
+        if self.common.stays_with_one(cost, self.capacity) {
             return cost;
         }
         e.set_wide();
@@ -1948,14 +2054,107 @@ impl Queues {
         }
     }
 
-    /// `e` joins a queue, which is charged `weight` for it: if it is wide, so
-    /// are the other shards.
+    /// `e` has joined its queue, which is charged `weight` for it: if it is wide,
+    /// so are the other shards.
     #[inline(always)]
     fn joins(&mut self, e: &Entry, weight: usize) {
         if e.wide() {
-            self.wide += weight;
-            self.common.join(weight);
-            self.released.wide = e.as_ptr() as usize;
+            self.wide_joins(e, weight);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn wide_joins(&mut self, e: &Entry, weight: usize) {
+        self.wide += weight;
+        let large = self.large.get_or_insert_default();
+        large.wide += 1;
+        if e.queue() == FREQUENT {
+            large.frequent += weight;
+        }
+        self.common.join(weight);
+        self.released.wide = e.as_ptr() as usize;
+    }
+
+    /// `e`, which is new and charged `weight`, has joined RECENT: list it if it is
+    /// large.
+    #[inline(always)]
+    fn list(&mut self, e: &Entry, weight: usize) {
+        if may_be_large(e, weight) {
+            self.list_large(e);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn list_large(&mut self, e: &Entry) {
+        let cost = e.cost();
+        if self.common.large(cost) {
+            let large = self.large.get_or_insert_default();
+            large.unread.push_back(Listed::new(e));
+            self.common.unread_joins(cost);
+            e.set_unread(true);
+        }
+    }
+
+    /// While there is an entry that counts there.
+    fn large_mut(&mut self) -> &mut Large {
+        self.large.as_mut().expect("made for the first")
+    }
+
+    /// The list of the large entries in RECENT.
+    fn unread(&self) -> impl Iterator<Item = &Listed> {
+        self.large.iter().flat_map(|l| &l.unread)
+    }
+
+    /// `e`, which is listed, leaves RECENT.
+    #[cold]
+    #[inline(never)]
+    fn unlist(&mut self, e: &Entry) {
+        let i = self.listed(e);
+        self.large_mut().unread.remove(i);
+        self.common.unread_leaves(e.cost());
+        e.set_unread(false);
+    }
+
+    /// Where in the list `e` is: at the front, if it is its turn.
+    fn listed(&self, e: &Entry) -> usize {
+        let this = Listed::new(e);
+        let i = self.unread().position(|&l| l == this);
+        i.expect("it is listed")
+    }
+
+    /// `new` takes the place of `old`, which is listed.
+    #[cold]
+    #[inline(never)]
+    fn relist(&mut self, old: &Entry, new: &Entry) {
+        let i = self.listed(old);
+        self.large_mut().unread[i] = Listed::new(new);
+        self.common.unread_joins(new.cost());
+        self.common.unread_leaves(old.cost());
+        old.set_unread(false);
+        new.set_unread(true);
+    }
+
+    /// Where in the list the oldest wide entry is, but for the one at `spared`.
+    fn oldest_unread_wide(&self, spared: usize) -> Option<usize> {
+        self.unread().position(|l| l.wide_but(spared))
+    }
+
+    /// Take the turn of the entry that is `i`th in the list.
+    fn turn_unread(&mut self, i: usize, cx: &Cx) {
+        let listed = self.large_mut().unread[i];
+        // SAFETY: it was found on the list, under the lock that is still held.
+        let e = unsafe { listed.entry() };
+        let recent = &mut self.fifo[RECENT as usize];
+        let i = recent.find(&e).expect("a listed entry is in RECENT");
+        let e = recent.take(i).expect("just found there");
+        if e.expired(cx.ms) {
+            self.drop_popped(e, None, cx);
+            self.expired += 1;
+        } else {
+            let f = e.flags().load(Relaxed);
+            self.goes_round(RECENT, e, f, true, cx);
         }
     }
 
@@ -1963,9 +2162,20 @@ impl Queues {
     #[inline(always)]
     fn leaves(&mut self, e: &Entry, weight: usize) {
         if e.wide() {
-            self.wide -= weight;
-            self.common.leave(weight);
+            self.wide_leaves(e, weight);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn wide_leaves(&mut self, e: &Entry, weight: usize) {
+        self.wide -= weight;
+        let large = self.large_mut();
+        large.wide -= 1;
+        if e.queue() == FREQUENT {
+            large.frequent -= weight;
+        }
+        self.common.leave(weight);
     }
 
     #[inline]
@@ -2103,7 +2313,12 @@ impl Queues {
     fn unqueue(&mut self, e: &Entry) {
         let weight = self.weight(e);
         self.bytes[e.queue() as usize] -= weight;
-        self.leaves(e, weight);
+        if e.apart() {
+            self.leaves(e, weight);
+            if e.unread() {
+                self.unlist(e);
+            }
+        }
         e.set_queue(DEAD);
         self.released += Retired::one(e);
     }
@@ -2141,6 +2356,14 @@ impl Queues {
     fn promote(&mut self, e: Entry) {
         let weight = self.weight(&e);
         self.bytes[e.queue() as usize] -= weight;
+        if e.apart() {
+            if e.wide() && e.queue() == RECENT {
+                self.large_mut().frequent += weight;
+            }
+            if e.unread() {
+                self.unlist(&e);
+            }
+        }
         e.set_queue(FREQUENT);
         self.bytes[FREQUENT as usize] += weight;
         self.push(FREQUENT, e);
@@ -2178,9 +2401,10 @@ impl Queues {
     #[inline]
     fn swap(&mut self, i: usize, old: Entry, was: usize, new: Entry, cost: usize, guard: &Guard) {
         let queue = old.queue();
-        self.leaves(&old, was);
-        self.joins(&new, cost);
         new.set_queue(queue);
+        if old.apart() || may_be_large(&new, cost) {
+            self.swap_large(&old, was, &new, cost);
+        }
         if new.deadline() != 0 {
             self.soonest = self.soonest.min(new.deadline());
         }
@@ -2197,6 +2421,19 @@ impl Queues {
         // over without dropping it.
         let held = unsafe { Entry::from_raw(old.as_ptr()) };
         retire_both(Both::new(old, held), guard);
+    }
+
+    /// What there is to do in [`swap`](Self::swap) if either is large.
+    #[cold]
+    #[inline(never)]
+    fn swap_large(&mut self, old: &Entry, was: usize, new: &Entry, cost: usize) {
+        if old.unread() {
+            self.relist(old, new);
+        } else if old.queue() == RECENT {
+            self.list(new, cost);
+        }
+        self.leaves(old, was);
+        self.joins(new, cost);
     }
 
     /// Evict the entries an index resize had no place for: colliding hashes
@@ -2219,80 +2456,177 @@ impl Queues {
     /// [purge](Self::purge), anywhere, and then count as the room made.
     /// Returns whether anything was taken out.
     fn replace(&mut self, cx: &Cx) -> bool {
-        self.replace_but::<false>(cx, Spared::default())
-    }
-
-    /// [`replace`](Self::replace), which if `CHOOSY` leaves alone what is
-    /// `spared`: nothing is taken out if there is nothing else.
-    fn replace_but<const CHOOSY: bool>(&mut self, cx: &Cx, spared: Spared) -> bool {
-        let expired = self.expired;
         let mut swept = 0;
         loop {
-            let recent = self.bytes[RECENT as usize];
-            let mut queue = if recent > 0 && self.at_target(recent) {
-                RECENT
-            } else {
-                FREQUENT
+            match self.turn::<false>(0, swept < SWEEP_MAX, cx) {
+                Turn::Kept => swept += 1,
+                Turn::Gone => return true,
+                Turn::None => return false,
+            }
+        }
+    }
+
+    /// Before one that costs `cost` is stored: if it is large, make room for it by
+    /// evicting others of those, as long as they are over their limit with it.
+    #[cold]
+    #[inline(never)]
+    fn replace_unread(&mut self, cost: usize, cx: &Cx) {
+        while self.used() + cost > self.capacity
+            && self.common.large(cost)
+            && self.common.unread_over(cost)
+            && self.unread().next().is_some()
+        {
+            self.turn_unread(0, cx);
+        }
+    }
+
+    /// What there is, for [`Cache::share_out`](super::Cache).
+    fn holds(&mut self, spared: usize, cx: &Cx) -> Holds {
+        // Or it would go by what there was before that entry came, if nothing has to
+        // go from here.
+        self.refit();
+        let next = self.next_queue(cx);
+        let next = next.and_then(|q| self.fifo[q as usize].get(0));
+        Holds {
+            cost: self.cost(),
+            own: self.used() - self.wide,
+            wide: self.wide > 0,
+            wide_next: next.is_some_and(Entry::wide),
+            wide_unread: self.oldest_unread_wide(spared).is_some(),
+        }
+    }
+
+    /// The queue whose tail is next in [`replace`](Self::replace), which has a live
+    /// one: `None` if neither has.
+    #[inline(always)]
+    fn next_queue(&mut self, cx: &Cx) -> Option<u8> {
+        let recent = self.bytes[RECENT as usize];
+        let queue = if recent > 0 && self.at_target(recent) {
+            RECENT
+        } else {
+            FREQUENT
+        };
+        if self.live_front(queue, cx) {
+            Some(queue)
+        } else {
+            self.live_front(queue ^ 1, cx).then_some(queue ^ 1)
+        }
+    }
+
+    /// A step of [`replace`](Self::replace): the turn of one entry, which is evicted
+    /// whatever its hits unless it `may_stay`. If `SPARES` it is not that of the
+    /// entry at `spared`.
+    #[inline(always)]
+    fn turn<const SPARES: bool>(&mut self, spared: usize, may_stay: bool, cx: &Cx) -> Turn {
+        let expired = self.expired;
+        let Some(mut queue) = self.next_queue(cx) else {
+            return match self.expired != expired {
+                true => Turn::Gone,
+                false => Turn::None,
             };
-            if !self.live_front(queue, cx) {
+        };
+        // A live entry is about to leave. Expired ones go first: the
+        // other queue's tail, then, if a deadline has passed since the
+        // last purge and the writes since have paid for it, every entry
+        // in both queues.
+        if cx.ms != 0 {
+            self.live_front(queue ^ 1, cx);
+            if self.soonest <= cx.ms && self.since_purge.saturating_mul(PURGE_RATIO) >= self.slots()
+            {
+                self.purge(cx);
+            }
+        }
+        if self.expired != expired {
+            return Turn::Gone;
+        }
+        if SPARES {
+            let v = &self.fifo[queue as usize];
+            if v.get(0).is_some_and(|e| e.as_ptr() as usize == spared) {
+                if v.entries() > 1 {
+                    // It has the place of the one it replaced. Those behind it
+                    // are as old by now.
+                    self.pass_over(queue);
+                    return Turn::Kept;
+                }
                 queue ^= 1;
                 if !self.live_front(queue, cx) {
-                    return self.expired != expired;
+                    return Turn::None;
                 }
             }
-            // A live entry is about to leave. Expired ones go first: the
-            // other queue's tail, then, if a deadline has passed since the
-            // last purge and the writes since have paid for it, every entry
-            // in both queues.
-            if cx.ms != 0 {
-                self.live_front(queue ^ 1, cx);
-                if self.soonest <= cx.ms
-                    && self.since_purge.saturating_mul(PURGE_RATIO) >= self.slots()
-                {
-                    self.purge(cx);
-                }
-            }
-            if self.expired != expired {
-                return true;
-            }
-            if CHOOSY {
-                let v = &self.fifo[queue as usize];
-                if v.get(0).is_some_and(|e| e.as_ptr() as usize == spared.at) {
-                    if v.entries() > 1 {
-                        // It has the place of the one it replaced. Those behind it
-                        // are as old by now.
-                        self.pass_over(queue);
-                        continue;
-                    }
-                    queue ^= 1;
-                    if !self.live_front(queue, cx) {
-                        return false;
-                    }
-                }
-                if spared.hit && swept >= self.fifo.iter().map(Fifo::entries).sum() {
-                    return false;
-                }
-            }
-            let f = self.fifo[queue as usize]
-                .get(0)
-                .expect("a live front")
-                .flags()
-                .load(Relaxed);
-            let e = self.pop_warm(queue, cx).expect("a live front");
-            let twice = f & REFERENCED != 0;
-            if queue == FREQUENT && e.stage() & ADMITTED_ONCE != 0 {
-                self.judge(1, twice as u32);
-            }
-            let once = queue == RECENT && !twice && f & HALF != 0;
-            if swept < SWEEP_MAX && (twice || (once && self.admit_once)) {
-                swept += 1;
-                e.flags().store(HALF, Relaxed);
-                e.set_stage(if once { ADMITTED_ONCE } else { 0 });
-                self.promote(e);
-            } else {
-                self.evict(queue, e, once, cx);
-                return true;
-            }
+        }
+        let f = self.fifo[queue as usize]
+            .get(0)
+            .expect("a live front")
+            .flags()
+            .load(Relaxed);
+        let e = self.pop_warm(queue, cx).expect("a live front");
+        let may_stay = may_stay && (!SPARES || !e.wide() || self.earns_its_place(&e));
+        self.goes_round(queue, e, f, may_stay, cx)
+    }
+
+    /// Whether one read is enough for `e`, a wide entry, to stay when it is its turn to
+    /// make room for another, or to come back to FREQUENT. It is little for as much as
+    /// it takes the place of.
+    fn earns_its_place(&self, e: &Entry) -> bool {
+        self.common.stays(e.cost(), self.mean_cost())
+    }
+
+    /// What an entry costs on average, of those the shard is charged for alone: what
+    /// a large one has the place of. If it has no such entries, there is no other to
+    /// have it, and that is of all.
+    fn mean_cost(&self) -> usize {
+        let entries: usize = self.fifo.iter().map(Fifo::entries).sum();
+        let wide = self.large.as_ref().map_or(0, |l| l.wide);
+        let mean = match entries.saturating_sub(wide) {
+            0 => self.cost() / entries.max(1),
+            own => (self.used() - self.wide) / own,
+        };
+        mean.max(1)
+    }
+
+    /// `e`, which was evicted from RECENT, is back: whether it is to be in FREQUENT.
+    #[cold]
+    #[inline(never)]
+    fn returns(&self, e: &Entry) -> bool {
+        let cost = e.cost();
+        if !self.common.large(cost) {
+            return true;
+        }
+        self.common.unread_returned(cost);
+        // One read is little yet for a wide one, for as many as it would be in the way
+        // of there, where it is last to go. One more, and it is there.
+        !e.wide() || self.earns_its_place(e)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unread_evicted(&self, e: &Entry) {
+        let mean = self.mean_cost();
+        self.common.unread_evicted(e.cost(), e.wide(), mean);
+    }
+
+    /// What the entries of this shard cost, whoever is charged for them.
+    fn cost(&self) -> usize {
+        self.used() + self.wide * (self.common.shards() - 1)
+    }
+
+    /// `e`, just taken from `queue`, with the flags `f`, has had its turn: it goes on
+    /// to FREQUENT if it has the hits for it and `may_stay`, or is evicted.
+    #[inline(always)]
+    fn goes_round(&mut self, queue: u8, e: Entry, f: u8, may_stay: bool, cx: &Cx) -> Turn {
+        let twice = f & REFERENCED != 0;
+        if queue == FREQUENT && e.stage() & ADMITTED_ONCE != 0 {
+            self.judge(1, twice as u32);
+        }
+        let once = queue == RECENT && !twice && f & HALF != 0;
+        if may_stay && (twice || (once && self.admit_once)) {
+            e.flags().store(HALF, Relaxed);
+            e.set_stage(if once { ADMITTED_ONCE } else { 0 });
+            self.promote(e);
+            Turn::Kept
+        } else {
+            self.evict(queue, e, once, cx);
+            Turn::Gone
         }
     }
 
@@ -2378,6 +2712,10 @@ impl Queues {
             self.judge(1, 0);
         }
         if queue == RECENT {
+            // Not one that was read, if too little to stay: its place was put to use.
+            if e.unread() && e.flags().load(Relaxed) & (HALF | REFERENCED) == 0 {
+                self.unread_evicted(&e);
+            }
             self.recent_evictions += 1;
             if self.recent_evictions >= self.witness_at {
                 self.take_witness(e.hash(), cx.index.len() as u64);
@@ -2454,10 +2792,10 @@ impl Queues {
         if at == 0 || age + recent > len as u64 {
             return;
         }
-        if age.abs_diff(self.cycle_age) > age / 32 {
+        if age.abs_diff(self.cycle_age.into()) > age / 32 {
             self.cycle_returns = 0;
         }
-        self.cycle_age = age;
+        self.cycle_age = u32::try_from(age).unwrap_or(u32::MAX);
         self.cycle_returns += 1;
         if self.cycle_returns >= CYCLE_RETURNS {
             // Room for the whole cycle and a little over, taking this
@@ -2603,6 +2941,7 @@ impl Shard {
                 fifo: Default::default(),
                 spare: Vec::new(),
                 crawl: (RECENT, 0),
+                large: None,
                 cycle_age: 0,
                 cycle_returns: 0,
                 once_seen: 0,
@@ -2737,6 +3076,9 @@ impl Shard {
         q.leases.cancel(hash);
         q.since_purge = q.since_purge.saturating_add(1);
         q.quiet = q.quiet.saturating_add(1);
+        if entry.wide() && q.common.passes(entry.cost()) {
+            return self.pass(q, &entry, cx);
+        }
         // Replace first, releasing the old entry's budget before eviction:
         // overwriting a key at full capacity must not evict `cost` bytes of
         // neighbours on top of the entry it replaces.
@@ -2757,7 +3099,11 @@ impl Shard {
                     if g.note() & HIT_ONCE != 0 {
                         q.judge(0, 1);
                     }
-                    q.adapt(g.note() & FROM_FREQUENT != 0, cost, self.index.ghosts());
+                    let from_frequent = g.note() & FROM_FREQUENT != 0;
+                    if !from_frequent && may_be_large(&entry, cost) && !q.returns(&entry) {
+                        to = RECENT;
+                    }
+                    q.adapt(from_frequent, cost, self.index.ghosts());
                 }
                 if let Some(i) = q.witness.iter().position(|w| w.0 == hash) {
                     q.witness_return(i, cost, len);
@@ -2797,7 +3143,10 @@ impl Shard {
         // begin with this one every time would leave it as small as it is, however
         // many more of its keys are asked for than of another's.
         if q.over(cost) && !entry.wide() {
-            while q.replace(cx) && q.used() + cost > q.capacity {}
+            if cost > LARGE_MIN {
+                q.replace_unread(cost, cx);
+            }
+            while q.used() + cost > q.capacity && q.replace(cx) {}
         }
         // Only now: a purge above learns the soonest deadline anew from the
         // queues, which this entry is not in yet.
@@ -2810,13 +3159,39 @@ impl Shard {
             entry.set_queue(to);
             q.bytes[to as usize] += cost;
             q.joins(&entry, cost);
+            if to == RECENT {
+                q.list(&entry, cost);
+            }
             q.fifo[to as usize].fill(i as usize, entry);
         } else {
             if to == RECENT {
                 q.end_youth();
+                q.list(&entry, cost);
             }
             q.enqueue(to, entry, cost);
         }
+        if cost > LARGE_MIN {
+            // `replace_unread` leaves holes. Not before the one above is filled.
+            q.maybe_compact();
+        }
+    }
+
+    /// What is left of [`put`](Self::put) for an entry that would go again at once
+    /// ([`Common::passes`]): what its key had goes, and it counts as evicted. It is
+    /// never in the index, so no reader holds it, and dropping it frees its memory
+    /// there and then.
+    #[cold]
+    #[inline(never)]
+    fn pass(&self, q: &mut Queues, entry: &Entry, cx: &Cx) {
+        if let Some(e) = self
+            .index
+            .remove(&mut q.w, entry.hash(), entry.key(), cx.guard)
+        {
+            let live = !e.expired(cx.ms);
+            q.deleted(e, live, cx.guard);
+            q.maybe_compact();
+        }
+        q.evicted += 1;
     }
 
     /// Remove `key`: whether it was present (an expired entry is removed
@@ -3194,17 +3569,32 @@ impl Shard {
     /// Check that what the shard is charged is what its entries add up to: its
     /// parts of its own wide ones.
     #[cfg(test)]
-    pub fn check_charged(&self) -> usize {
+    pub fn check_charged(&self) -> (usize, usize) {
         let q = self.q.lock();
-        let (mut bytes, mut wide) = ([0; 2], 0);
-        for (sum, fifo) in bytes.iter_mut().zip(&q.fifo) {
-            for e in fifo.iter() {
-                *sum += q.weight(e);
-                wide += if e.wide() { q.weight(e) } else { 0 };
+        let (mut bytes, mut wide, mut number, mut unread) = ([0; 2], [0; 2], 0, vec![]);
+        for queue in [RECENT, FREQUENT] {
+            for e in q.fifo[queue as usize].iter() {
+                bytes[queue as usize] += q.weight(e);
+                wide[queue as usize] += if e.wide() { q.weight(e) } else { 0 };
+                number += e.wide() as usize;
+                assert!(queue == RECENT || !e.unread());
+                if e.unread() {
+                    unread.push(e);
+                }
             }
         }
-        assert_eq!((bytes, wide), (q.bytes, q.wide));
-        wide
+        let sum = wide[0] + wide[1];
+        assert_eq!((bytes, sum), (q.bytes, q.wide));
+        let large = q.large.as_ref().map_or((0, 0), |l| (l.wide, l.frequent));
+        assert_eq!((number, wide[FREQUENT as usize]), large);
+        let cost: usize = unread.iter().map(|e| e.cost()).sum();
+        let mut unread: Vec<_> = unread.into_iter().map(Listed::new).collect();
+        let mut listed: Vec<Listed> = vec![];
+        listed.extend(q.unread());
+        listed.sort_unstable();
+        unread.sort_unstable();
+        assert_eq!(listed, unread);
+        (sum, cost)
     }
 
     /// Have the shard, the only one, keep to `capacity` bytes.
@@ -3214,43 +3604,73 @@ impl Shard {
         self.refit();
     }
 
-    /// Evict in turn what is not `spared` until no more than `to` bytes are
-    /// charged, or if there is no `to` until the shard is within its budget,
-    /// `most` entries at the most. Returns what was retired, and whether that is
-    /// all.
-    pub fn shrink(
+    /// What the shard [holds](Holds), but for the entry at `spared`.
+    pub fn holds(&self, spared: usize, now: impl FnOnce() -> u64, guard: &Guard) -> Holds {
+        let cx = self.cx(false, now, guard);
+        self.q.lock().holds(spared, &cx)
+    }
+
+    /// Have entries of the shard give way to the wide one at `spared`: those that
+    /// are `next`, no more than `most`. Returns what was retired, what the shard
+    /// holds now, and whether anything has changed.
+    pub fn give_way(
         &self,
-        to: Option<usize>,
-        spared: Spared,
+        next: Next,
+        spared: usize,
         most: usize,
         now: impl FnOnce() -> u64,
         guard: &Guard,
-    ) -> (Retired, Shrunk) {
+    ) -> (Retired, Holds, bool) {
         let cx = self.cx(false, now, guard);
         let mut q = self.q.lock();
+        let mut changed = false;
+        if next == Next::Unread {
+            if let Some(i) = q.oldest_unread_wide(spared) {
+                q.turn_unread(i, &cx);
+                changed = true;
+            }
+        } else {
+            for i in 0..most {
+                q.refit();
+                let next = q.next_queue(&cx);
+                let next = next.and_then(|n| q.fifo[n as usize].get(0));
+                let wide = next.is_some_and(Entry::wide);
+                if !wide && q.used() <= q.capacity || wide && i > 0 {
+                    break;
+                }
+                if q.turn::<true>(spared, i < SWEEP_MAX, &cx) == Turn::None {
+                    break;
+                }
+                changed = true;
+                if wide {
+                    // There is room for all now, or it is another shard's turn.
+                    break;
+                }
+            }
+        }
+        q.maybe_compact();
+        let holds = q.holds(spared, &cx);
+        (self.take(&mut q), holds, changed)
+    }
+
+    /// Evict in turn until no more than `to` bytes are charged, `most` entries at
+    /// the most. Returns what was retired, and whether there is more to do.
+    pub fn shrink(
+        &self,
+        to: usize,
+        most: usize,
+        now: impl FnOnce() -> u64,
+        guard: &Guard,
+    ) -> (Retired, bool) {
+        let cx = self.cx(false, now, guard);
+        let mut q = self.q.lock();
+        let mut left = most;
         // Asked again after each: an entry charged to all shards may have left
         // another one meanwhile.
-        let over = |q: &mut Queues| match to {
-            Some(to) => q.load() > to,
-            None => {
-                q.refit();
-                q.used() > q.capacity
-            }
-        };
-        let mut left = most;
-        let shrunk = loop {
-            if !over(&mut q) {
-                break Shrunk::Done;
-            }
-            if left == 0 {
-                break Shrunk::More;
-            }
+        while left > 0 && q.load() > to && q.replace(&cx) {
             left -= 1;
-            if !q.replace_but::<true>(&cx, spared) {
-                break Shrunk::Stuck;
-            }
-        };
-        (self.take(&mut q), shrunk)
+        }
+        (self.take(&mut q), left == 0)
     }
 
     /// Whether the index is part way through a resize.
@@ -3328,6 +3748,9 @@ impl Shard {
         // The copy's chunk may be of another size than the old one's.
         let (was, is) = (q.weight(&prev), q.weight(&new));
         q.bytes[queue as usize] = q.bytes[queue as usize] - was + is;
+        if prev.unread() {
+            q.relist(&prev, &new);
+        }
         q.leaves(&prev, was);
         q.joins(&new, is);
         let v = &mut q.fifo[queue as usize];
