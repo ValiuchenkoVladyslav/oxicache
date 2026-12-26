@@ -49,8 +49,8 @@ use std::cell::RefCell;
 use std::time::Instant;
 
 use bytes::Bytes;
-use oxicache_core::Value;
 use oxicache_core::epoch::Guard;
+use oxicache_core::{Vacant, Value};
 use oxicache_wire::io::{FrameWriter, INLINE_BODY};
 use oxicache_wire::{HEADER_LEN, Op, Status};
 
@@ -163,6 +163,16 @@ impl h1::App for Api {
         }
     }
 
+    fn vacant(&self, op: u8, body: &[u8], len: usize) -> Option<(usize, Vacant)> {
+        tcp::vacant(op, body, len, &self.0.cache)
+    }
+
+    fn filled(&self, v: Vacant, answer: Answer<'_>) {
+        framed(answer, |out| {
+            tcp::insert(v, &self.0.cache, &self.0.metrics, out)
+        });
+    }
+
     fn id(&self) -> u64 {
         self.0.id()
     }
@@ -206,30 +216,38 @@ impl Api {
         }
     }
 
-    /// Serve any other op: its frame made first, since the length of its
-    /// body goes before it.
+    /// Serve any other op.
     #[inline(never)]
     fn other(&self, op: u8, body: &[u8], answer: Answer<'_>, guard: &Guard) {
-        ANSWER.with_borrow_mut(|frame| {
-            tcp::dispatch(op, body, &self.0.cache, &self.0.metrics, frame, guard);
-            let mut slices = frame.slices();
-            let first = slices.next().expect("a frame");
-            if slices.next().is_none() && first.len() < INLINE_BODY {
-                answer.copy(code(first[0]), &first[HEADER_LEN..]);
-                drop(slices);
-                frame.advance(frame.len());
-            } else {
-                // Handed over, not copied, the frame's header stripped.
-                drop(slices);
-                let (status, body) = frame.take_frame();
-                if let Some(out) = answer.begin(code(status), body.len()) {
-                    out.put_bytes(body);
-                }
-                // What is left of its buffer is shared with the body.
-                *frame = FrameWriter::unallocated(FRAME, INLINE_BODY);
-            }
+        framed(answer, |out| {
+            tcp::dispatch(op, body, &self.0.cache, &self.0.metrics, out, guard)
         });
     }
+}
+
+/// Answer with the frame that `make` appends to what it is given: made first,
+/// since the length of its body goes before it.
+#[inline(always)]
+fn framed(answer: Answer<'_>, make: impl FnOnce(&mut FrameWriter)) {
+    ANSWER.with_borrow_mut(|frame| {
+        make(frame);
+        let mut slices = frame.slices();
+        let first = slices.next().expect("a frame");
+        if slices.next().is_none() && first.len() < INLINE_BODY {
+            answer.copy(code(first[0]), &first[HEADER_LEN..]);
+            drop(slices);
+            frame.advance(frame.len());
+        } else {
+            // Handed over, not copied, the frame's header stripped.
+            drop(slices);
+            let (status, body) = frame.take_frame();
+            if let Some(out) = answer.begin(code(status), body.len()) {
+                out.put_bytes(body);
+            }
+            // What is left of its buffer is shared with the body.
+            *frame = FrameWriter::unallocated(FRAME, INLINE_BODY);
+        }
+    });
 }
 
 /// The HTTP status of a frame's.
@@ -607,6 +625,161 @@ mod tests {
         }
         let (st, body) = call(&mut c, "POST", "/get", &AUTH, b"big").await;
         assert!(st == 200 && body == big);
+    }
+
+    /// The request to `path` of a body of `len` bytes, up to that.
+    fn head(path: &str, more: &str, len: usize) -> Vec<u8> {
+        format!(
+            "POST {path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer s3cret\r\n\
+             {more}Content-Length: {len}\r\n\r\n"
+        )
+        .into_bytes()
+    }
+
+    /// Values that went straight into their entries, of `workers`' connections.
+    fn filled(workers: &crate::worker::Workers) -> usize {
+        let filled = &workers.probe().values_filled;
+        filled.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// A large value is received straight into the entry that stores it, however it
+    /// is set and in whatever pieces it arrives, and the requests behind it are
+    /// answered in order. One that is too large or malformed is refused as a small
+    /// one is.
+    #[tokio::test]
+    async fn large_values_are_received_straight_where_they_go() {
+        let cache = Arc::new(Cache::for_tests(8 << 20, 1));
+        let opts = opts();
+        let workers = opts.workers.clone();
+        let s = serve(&cache, opts);
+        let c = connect(&s).await;
+        let big: Vec<u8> = (0..3u32 << 20).map(|i| (i % 253) as u8).collect();
+        let ok = b"HTTP/1.1 200 OK\r\ncontent-length: 0";
+        let huge = vec![1u8; 9 << 20];
+        let too_large = Cache::for_tests(8 << 20, 1).vacant(b"huge", huge.len(), 0);
+        let too_large = too_large.unwrap_err().to_string();
+        let mut malformed = wire::encode_set(b"k", &big[..1 << 20]).to_vec();
+        malformed[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+
+        let mut req = Vec::new();
+        let mut want: Vec<(u16, Vec<u8>)> = Vec::new();
+        let mut post = |path: &str, body: &[u8], status, answer: &[u8]| {
+            req.extend(head(path, "", body.len()));
+            req.extend_from_slice(body);
+            want.push((status, answer.to_vec()));
+        };
+        post("/set", &wire::encode_set(b"a", &big), 200, b"");
+        post("/get", b"a", 200, &big);
+        post(
+            "/setex",
+            &wire::encode_set_ex(b"x", &big[1..], 60_000),
+            200,
+            b"",
+        );
+        let y = wire::encode_set_xf(b"y", &big[2..1 << 20], 60_000, 1_000);
+        post("/setxf", &y, 200, b"");
+        post("/set", &wire::encode_set(b"huge", b"old"), 200, b"");
+        post(
+            "/set",
+            &wire::encode_set(b"huge", &huge),
+            413,
+            too_large.as_bytes(),
+        );
+        post("/get", b"huge", 404, b"");
+        post("/get", b"y", 200, &big[2..1 << 20]);
+        let (mut r, mut w) = c.into_split();
+        let writer = tokio::spawn(async move {
+            for piece in req.chunks(100 << 10) {
+                w.write_all(piece).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            w
+        });
+        let mut got = Vec::new();
+        for (i, (status, body)) in want.iter().enumerate() {
+            got.clear();
+            while !got.ends_with(b"\r\n\r\n") {
+                got.push(r.read_u8().await.unwrap());
+            }
+            let head = String::from_utf8_lossy(&got).into_owned();
+            let line = format!("HTTP/1.1 {status} ");
+            let length = format!("content-length: {}\r\n", body.len());
+            assert!(
+                head.starts_with(&line) && head.contains(&length),
+                "{i}: {head}"
+            );
+            got.resize(body.len(), 0);
+            r.read_exact(&mut got).await.unwrap();
+            assert!(got == *body, "{i}: the body differs");
+        }
+        drop(writer.await.unwrap());
+        assert_eq!(filled(&workers), 3, "values received where they go");
+        let x = cache.get(b"x").unwrap();
+        assert!(x.deadline() != 0 && x.early() == 0 && x.value() == big[1..]);
+        let y = cache.get(b"y").unwrap();
+        assert!(y.deadline() != 0 && y.early() != 0);
+
+        // Its answer may come before all of it is sent, and closes nothing.
+        let mut c = connect(&s).await;
+        let (st, _) = call(&mut c, "POST", "/set", &AUTH, &malformed).await;
+        assert_eq!(st, 400);
+        assert_eq!(call(&mut c, "POST", "/ping", &AUTH, b"").await.0, 200);
+        // As it does after one the client wants to be the last.
+        let set = wire::encode_set(b"b", &big);
+        c.write_all(&head("/set", "Connection: close\r\n", set.len()))
+            .await
+            .unwrap();
+        c.write_all(&set).await.unwrap();
+        let last = rest(&mut c, Duration::from_secs(5)).await;
+        assert!(last.starts_with(ok), "{}", String::from_utf8_lossy(&last));
+        assert!(String::from_utf8_lossy(&last).contains("\r\nconnection: close\r\n"));
+        assert_eq!(filled(&workers), 4);
+        assert!(cache.get(b"b").unwrap().value() == big[..]);
+    }
+
+    /// While a large value comes the connection is not idle: each part of it starts
+    /// the wait again, and a shutdown waits for it, but not for one that has stopped
+    /// coming, of which nothing is stored.
+    #[tokio::test]
+    async fn a_large_value_that_comes_slowly_is_waited_for() {
+        let cache = Arc::new(Cache::for_tests(16 << 20, 1));
+        let opts = opts().idle_timeout(Some(Duration::from_millis(400)));
+        let workers = opts.workers.clone();
+        let s = serve(&cache, opts);
+        let big = vec![7u8; 2 << 20];
+
+        let mut stalled = connect(&s).await;
+        let set = wire::encode_set(b"stalled", &big);
+        let start = std::time::Instant::now();
+        stalled
+            .write_all(&head("/set", "", set.len()))
+            .await
+            .unwrap();
+        stalled.write_all(&set[..set.len() / 2]).await.unwrap();
+        let answer = rest(&mut stalled, Duration::from_secs(5)).await;
+        assert!(answer.is_empty() && cache.get(b"stalled").is_none());
+        assert!(start.elapsed() >= Duration::from_millis(350), "not before");
+
+        let mut slow = connect(&s).await;
+        let set = wire::encode_set(b"slow", &big);
+        slow.write_all(&head("/set", "", set.len())).await.unwrap();
+        let parts: Vec<_> = set.chunks(set.len() / 6).collect();
+        for part in &parts[..4] {
+            slow.write_all(part).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let run = std::thread::spawn(move || s.shutdown());
+        for part in &parts[4..] {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            slow.write_all(part).await.unwrap();
+        }
+        let answer = rest(&mut slow, Duration::from_secs(5)).await;
+        let answer = String::from_utf8(answer).unwrap();
+        assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+        assert!(answer.contains("\r\nconnection: close\r\n"), "{answer}");
+        run.join().unwrap();
+        assert_eq!(filled(&workers), 1);
+        assert!(cache.get(b"slow").unwrap().value() == big[..]);
     }
 
     #[tokio::test]

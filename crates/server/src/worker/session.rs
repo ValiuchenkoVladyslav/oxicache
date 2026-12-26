@@ -71,8 +71,8 @@ pub(crate) trait Session: Send {
     }
 
     /// The request [`vacant`](Self::vacant) started is all received:
-    /// serve it.
-    fn filled(&mut self, _v: Vacant, _out: &mut FrameWriter) {
+    /// serve it. [`Next::Close`] if its answer is the last.
+    fn filled(&mut self, _v: Vacant, _out: &mut FrameWriter) -> Next {
         unreachable!("only a session that makes a `Vacant` gets one back")
     }
 
@@ -292,7 +292,8 @@ impl Io {
         if !self.hold
             && let Some(v) = self.value.take_if(|v| v.remaining() == 0)
         {
-            self.session.filled(v, &mut self.out);
+            let next = self.session.filled(v, &mut self.out);
+            self.next(next);
             #[cfg(test)]
             probe(|p| {
                 p.values_filled.fetch_add(1, Ordering::Relaxed);
@@ -368,9 +369,10 @@ mod tests {
             out.header(9, 0);
             (input.len(), Next::Read)
         }
-        fn filled(&mut self, v: Vacant, out: &mut FrameWriter) {
+        fn filled(&mut self, v: Vacant, out: &mut FrameWriter) -> Next {
             self.0.insert(v).unwrap();
             out.header(0, 0);
+            Next::Read
         }
         fn read_deadline(&mut self, _: Instant) -> Option<Instant> {
             None

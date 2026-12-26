@@ -93,7 +93,7 @@ pub struct Options {
     auth_timeout: Duration,
     /// The threads connections are served on, one per CPU. A clone shares
     /// them, so both front ends bound from one `Options` use one pool.
-    workers: Workers,
+    pub(crate) workers: Workers,
 }
 
 /// Idle timeout every `Options` starts with: three client heartbeats
@@ -960,24 +960,18 @@ impl Session for FramedConn {
         }
         let (h, body) = input.split_first_chunk::<HEADER_LEN>()?;
         let (op, len) = wire::decode_header(h);
-        if len > self.max_frame || !wire::is_set(op) {
+        if len > self.max_frame {
             return None;
         }
-        // `input` holds this request alone: all after the key is value.
-        let (key, arrived, ttl) = set_body(op, body).ok()?;
-        let start = input.len() - arrived.len();
-        let value = (HEADER_LEN + len).checked_sub(start)?;
-        let v = self.slot.cache.vacant(key, value, ttl).ok()?;
-        Some((start, v))
+        let (start, v) = vacant(op, body, len, &self.slot.cache)?;
+        Some((HEADER_LEN + start, v))
     }
 
     /// Answered as a SET that has stored its value: what `vacant` has taken, the
     /// cache takes.
-    fn filled(&mut self, v: Vacant, out: &mut FrameWriter) {
-        if hot::due() {
-            self.slot.metrics.hot.sample_key(v.key());
-        }
-        stored(self.slot.cache.insert(v), &self.slot.metrics, out, ALONE);
+    fn filled(&mut self, v: Vacant, out: &mut FrameWriter) -> Next {
+        insert(v, &self.slot.cache, &self.slot.metrics, out);
+        Next::Read
     }
 
     /// Until AUTH the deadline is fixed; after it the idle clock restarts
@@ -1448,6 +1442,29 @@ fn write_run(
 fn set_body(op: u8, body: &[u8]) -> std::result::Result<(&[u8], &[u8], Ttl), wire::DecodeError> {
     let (k, v, ttl, early) = wire::any_set_body(op, body)?;
     Ok((k, v, Ttl::with_early(ttl, u64::from(early))))
+}
+
+/// For the request `op` of whose body of `len` bytes only the start has come,
+/// `body`: if it is a SET, SETEX or SETXF whose key is in, the entry that takes
+/// the rest of the value, and how much of `body` goes before the value.
+pub(crate) fn vacant(op: u8, body: &[u8], len: usize, cache: &Cache) -> Option<(usize, Vacant)> {
+    if !wire::is_set(op) {
+        return None;
+    }
+    // `body` is of this request alone: all after the key is value.
+    let (key, arrived, ttl) = set_body(op, body).ok()?;
+    let start = body.len() - arrived.len();
+    let v = cache.vacant(key, len.checked_sub(start)?, ttl).ok()?;
+    Some((start, v))
+}
+
+/// Store what [`vacant`] made, all of it in now, and answer on `out` as
+/// [`dispatch`] does a SET.
+pub(crate) fn insert(v: Vacant, cache: &Cache, metrics: &Metrics, out: &mut FrameWriter) {
+    if hot::due() {
+        metrics.hot.sample_key(v.key());
+    }
+    stored(cache.insert(v), metrics, out, ALONE);
 }
 
 /// Constant-time byte comparison (`subtle`), so a wrong token's reply time

@@ -6085,7 +6085,7 @@ small ones, with 4 CPUs. None was refused. Before, the server took 16 MiB at the
 | 128 MiB | 63.9 MiB | 6 of 6 | 40 MiB | 6 of 6 |
 
 With one CPU 47 of 48 of those of 50 and 57 MiB. At 61 MiB there is no memory for it and the program. Over HTTP the body
-is received whole and then copied, so it takes twice as much for a moment, as it did before.
+was received whole and then copied, so it took twice as much for a moment; the next section is about that.
 
 ### Hit ratio
 
@@ -6183,3 +6183,27 @@ photos, at one to three sizes with 4 to 64 shards. Points of GETs that hit:
   else is in FREQUENT: a value read all the time was evicted, as every turn was its own.
 - To keep every value while others hold the memory: `rude` peaked at 90 MiB with 16, not 68. To store it and then evict
   it: its memory waits for readers that may have it, and `flip` was over 40 MiB in 17 rounds of 24.
+
+## A large value over HTTP goes straight to where it stays (2026-12-26)
+
+Over TCP the rest of a large SET is received into the entry that will hold it, once its key is in (`Session::vacant`).
+Over HTTP the body was received whole and then copied into one, so that a value took twice its size while it was stored,
+and what the cache held had to make room for both. Now `h1` does as TCP does, for `/set`, `/setex` and `/setxf` with a
+`Content-Length`. Of a chunked body nobody knows how long the value is before its end, so it is copied as before, as are
+values in a `/batch`, `/add` and `/leaseset`, which are on TCP too.
+
+64 MiB, 4 CPUs, the server full of small values; how many were still there after 650 ms of small writes, and the most
+memory the process had:
+
+| value | before | | now | |
+|---|---|---|---|---|
+| 20 MiB | 16 of 18 | 89 MiB | 12 of 12 | 68 MiB |
+| 30 MiB | 6 of 18 | 99 MiB | 12 of 12 | 67 MiB |
+| 50 MiB | | | 29 of 32 | 68 MiB |
+| 57 MiB | | | 26 of 60 | 68 MiB |
+| 61 MiB | | | 0 of 6 | 72 MiB |
+
+Over TCP those of 57 MiB stay. The difference is the client's: `fetch` had 200 connections open here and the TCP client
+a handful, and what these take is not there for the value.
+
+Instructions per request (`bench/ab/ir.sh`): `http1` -0.1 %, `httpset1` -0.2 %, `get16` 0.0 %, `set1` +0.2 %.

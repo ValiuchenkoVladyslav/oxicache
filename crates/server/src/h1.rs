@@ -18,6 +18,7 @@ use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use bytes::{Buf, Bytes, BytesMut};
+use oxicache_core::Vacant;
 use oxicache_core::epoch::Guard;
 use oxicache_wire::io::FrameWriter;
 
@@ -88,6 +89,17 @@ pub trait App {
     fn head(&self, head: &Head<'_>) -> Verdict;
     /// Serve a request whose body is all here, and answer it with `answer`.
     fn handle(&self, ctx: u8, body: &[u8], answer: Answer<'_>, guard: &Guard);
+    /// Of a request with a body of `len` bytes only the start has come,
+    /// `body`: where the rest of it goes, received straight there, and how much
+    /// of `body` precedes that. `None` to be given the body whole.
+    fn vacant(&self, _ctx: u8, _body: &[u8], _len: usize) -> Option<(usize, Vacant)> {
+        None
+    }
+    /// The request [`vacant`](Self::vacant) took the start of is all in:
+    /// serve it, and answer it with `answer`.
+    fn filled(&self, _v: Vacant, _answer: Answer<'_>) {
+        unreachable!("only an application that makes a `Vacant` gets one back")
+    }
     /// Header lines for every response, refusals made here included, each
     /// starting with `\r\n`.
     fn headers(&self) -> &str;
@@ -762,6 +774,9 @@ pub struct H1<A> {
     idle: Option<Duration>,
     first: Option<Instant>,
     pending: Option<Pending>,
+    /// What the request whose body goes straight where it stays asks of its
+    /// response (see [`App::vacant`]); it is not `pending` any more.
+    filling: Option<Reply>,
     luck: Luck,
     /// The server is stopping: the next answer closes.
     stopping: bool,
@@ -778,6 +793,7 @@ impl<A: App> H1<A> {
             idle,
             first: Some(first),
             pending: None,
+            filling: None,
             luck: Luck::default(),
             stopping: false,
             refresh: false,
@@ -855,10 +871,40 @@ impl<A: App + Send> Session for H1<A> {
         }
     }
 
+    /// Only a body whose length was announced: of a chunked one nobody knows
+    /// how long the value is until all of it is in.
+    fn vacant(&mut self, input: &[u8]) -> Option<(usize, Vacant)> {
+        let p = self.pending.as_ref()?;
+        let Framing::Length(len) = p.framing else {
+            return None;
+        };
+        // The head is consumed: `input` is the body so far.
+        let taken = self.app.vacant(p.ctx, input, len)?;
+        self.filling = self.pending.take().map(|p| p.reply);
+        Some(taken)
+    }
+
+    fn filled(&mut self, v: Vacant, out: &mut FrameWriter) -> Next {
+        let mut reply = self.filling.take().expect("`vacant` has set it");
+        reply.keep_alive &= !self.stopping;
+        let headers = self.app.headers();
+        let answer = Answer {
+            out,
+            reply,
+            headers,
+        };
+        self.app.filled(v, answer);
+        self.refresh = true;
+        match reply.keep_alive {
+            true => Next::Read,
+            false => Next::Close,
+        }
+    }
+
     /// The wait for the next head counts from the end of the flush; a body
     /// read, from the last read.
     fn read_deadline(&mut self, now: Instant) -> Option<Instant> {
-        if std::mem::take(&mut self.refresh) {
+        if std::mem::take(&mut self.refresh) || self.filling.is_some() {
             self.deadline = until(now, self.idle, self.first);
         }
         self.deadline
@@ -876,7 +922,7 @@ impl<A: App + Send> Session for H1<A> {
     }
 
     fn idle_close(&self) -> bool {
-        self.stopping && self.pending.is_none()
+        self.stopping && self.pending.is_none() && self.filling.is_none()
     }
 
     fn lingers(&self) -> bool {
