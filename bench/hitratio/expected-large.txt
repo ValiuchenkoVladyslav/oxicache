@@ -1,0 +1,86 @@
+# What `hitratio check large` compares the engine with, for values of many
+# sizes: the share of the requests that hit and the share of the bytes, both in
+# percent, mean of three hash seeds, a fifth as many requests before as warm-up.
+# Written by `cargo run --release -- check large update`; any other number fails
+# the check, and a change that lowers a row is not taken (see expected.txt).
+#
+# <workload>+few: one key in a hundred has a value of 64 KiB to 4 MiB, the others
+# 200 bytes; 1M requests. <workload>+mixed: 128 bytes to 1 MiB; 200k requests.
+# turn, busy and loop are not among the mixed: in so few requests they are the
+# same as zipf and scan. A number after an @ is as in expected.txt.
+#
+# bytes/shards  workload  hit ratio  of the bytes
+67108864/4     zipf+few            64.315  56.410
+67108864/4     onehit+few          29.818  26.312
+67108864/4     scan+few            33.836  29.407
+67108864/4     shift+few           47.602  24.571
+67108864/4     loop+few            33.798  29.752
+67108864/4     decay+few           43.228  38.483
+67108864/4     lfu+few             13.298   9.385
+67108864/4     burst+few           52.722  47.989
+67108864/4     burst2+few          64.122  61.212
+67108864/4     queue+few           47.866  37.491
+67108864/4     thrice+few          46.272  33.204
+67108864/4     turn+few            51.797  41.645
+67108864/4     busy+few            56.898  47.508
+67108864/4     zipf+mixed          41.306  34.099
+67108864/4     onehit+mixed        14.466  11.209
+67108864/4     scan+mixed          26.265  21.038
+67108864/4     shift+mixed          9.450   9.158
+67108864/4     decay+mixed         24.816  24.502
+67108864/4     lfu+mixed            2.387   1.980
+67108864/4     burst+mixed         42.519  41.310
+67108864/4     burst2+mixed        57.190  56.388
+67108864/4     queue+mixed          6.145   4.536
+67108864/4     thrice+mixed         6.060   4.671
+67108864/64    zipf+few            71.490  53.942
+67108864/64    onehit+few          34.628  24.377
+67108864/64    scan+few            37.658  28.068
+67108864/64    shift+few           50.581  22.345
+67108864/64    loop+few            39.387  26.447
+67108864/64    decay+few           47.469  32.559
+67108864/64    lfu+few             17.718   8.974
+67108864/64    burst+few           56.429  47.643
+67108864/64    burst2+few          66.955  60.699
+67108864/64    queue+few           50.425  34.609
+67108864/64    thrice+few          48.880  29.788
+67108864/64    turn+few            58.182  40.612
+67108864/64    busy+few            60.820  44.987
+67108864/64    zipf+mixed          44.710  35.196
+67108864/64    onehit+mixed        18.370  13.243
+67108864/64    scan+mixed          29.569  21.774
+67108864/64    shift+mixed         11.920   8.117
+67108864/64    decay+mixed         24.016  19.483
+67108864/64    lfu+mixed            4.970   3.260
+67108864/64    burst+mixed         42.544  39.253
+67108864/64    burst2+mixed        56.448  54.108
+67108864/64    queue+mixed         10.710   5.065
+67108864/64    thrice+mixed        10.647   5.077
+268435456/16   zipf+few            79.023  62.652
+268435456/16   onehit+few          38.608  28.902
+268435456/16   scan+few            41.574  34.794
+268435456/16   shift+few           58.950  46.613
+268435456/16   loop+few            54.757  33.962
+268435456/16   decay+few           56.425  40.056
+268435456/16   lfu+few             25.162  12.348
+268435456/16   burst+few           56.964  50.153
+268435456/16   burst2+few          67.268  62.820
+268435456/16   queue+few           53.755  44.775
+268435456/16   thrice+few          51.706  41.796
+268435456/16   turn+few            71.654  55.378
+268435456/16   busy+few            74.304  59.897
+268435456/16   zipf+mixed          49.783  43.108
+268435456/16   onehit+mixed        18.653  15.011
+268435456/16   scan+mixed          33.871  28.656
+268435456/16   shift+mixed         18.080  17.745
+268435456/16   decay+mixed         33.075  32.719
+268435456/16   lfu+mixed            4.103   3.565
+268435456/16   burst+mixed         45.558  43.988
+268435456/16   burst2+mixed        59.060  57.972
+268435456/16   queue+mixed         31.423  29.905
+268435456/16   thrice+mixed        30.930  29.521
+67108864/4     zipf+few@10000      63.395  56.232
+67108864/4     zipf+mixed@10000    41.346  34.183
+67108864/4     scan+few@10000      33.505  29.289
+67108864/4     scan+mixed@10000    26.313  21.095
+67108864/4     turn+few@10000      52.041  41.449

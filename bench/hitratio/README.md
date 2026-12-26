@@ -63,7 +63,13 @@ oxicache's policy is CAR with its ghosts kept in the index's free slots; how it 
 and what it scores at other sizes and shard counts, is in `docs/performance.md`, rounds 23
 to 25. On `turn` the exact LRU is ahead of it at this size.
 
-## The check CI runs
+## The checks CI runs
+
+| | what it replays | expects |
+|---|---|---|
+| `hitratio check` | the thirteen workloads above, 200-byte values | `expected.txt` |
+| `hitratio check large` | the same with values of many sizes, up to 4 MiB | `expected-large.txt` |
+| `hitratio check traces` | 66 production traces: Twitter's 54 clusters, Meta's, Wikimedia's, Tencent's | `expected-traces.txt` |
 
 `hitratio check` replays all thirteen workloads against the in-process engine at both sizes of the
 table above (4M requests each, the mean of three hash seeds), and with the server's background
@@ -92,6 +98,28 @@ process's peak, nor what making room under the memory ceiling evicts. The floor 
 how much memory is resident differs from run to run, but `shift` comes out at 75.45 % every time, so
 that a loss of 0.15 points on it fails. The other workloads have none: from run to run and machine to
 machine they differ by about as much as such a loss costs them.
+
+`check large` gives each key a value of its own length: with `+few` one key in a hundred has one of
+64 KiB to 4 MiB and the others have 200 bytes, with `+mixed` they are from 128 bytes to 1 MiB, each
+power of two as often as another. In small caches of many shards such values are larger than a
+shard's share, and what is done about them is what these rows see and the others do not: one version
+that kept large values had up to 21 points fewer hits, and `check` was content with it. Each row has
+the share of the requests that hit and the share of the bytes: to keep a large value may cost many
+small ones, or the other way round.
+
+`check traces` replays the first requests of each trace of `traces.txt`, a fifth of them as warm-up,
+Twitter's and Meta's with about 1 % and 10 % of their footprint as the capacity. `traces.sh` fetches them
+(660 MB in all, half a minute) and compares them with the checksums in the list. It needs `zstd` and
+`curl`, and the check 12 GB of memory for the CDN's, whose values are up to 64 MiB:
+
+```sh
+bench/hitratio/traces.sh             # from the repo root
+cd bench/hitratio
+cargo run --release -- check traces
+```
+
+`check large update` and `check traces update` write what was measured, as `check update` does, and the
+same goes for them: a change that lowers a row is not taken.
 
 ## Production traces (Twitter)
 
@@ -161,7 +189,8 @@ binary takes the format as its workload: `hitratio <backend> <size> twitter|meta
 
 CMU's mirror is not always up. `oracle.sh` takes the same clusters from libCacheSim's bucket, a
 tenth of their keys each, with the same `fetch`, `stat` and `run`. That format records no
-operations, so writes are replayed as GETs, and 64-bit ids instead of keys.
+operations, so writes are replayed as GETs, and 64-bit ids instead of keys. It has traces of Meta's
+CDN (`cdn-reag`, `cdn-rnha`, `cdn-rprn`) and of Tencent's photo store (`photo-1`, `photo-2`) as well.
 
 ## Production traces (Meta)
 

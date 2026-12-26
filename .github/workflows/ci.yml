@@ -63,6 +63,35 @@ jobs:
       - run: cargo test --release --locked
       - run: cargo run --release --locked -- check
 
+  # The same for values of many sizes, up to 4 MiB: expected-large.txt.
+  hitratio-large:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: bench/hitratio
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo run --release --locked -- check large
+
+  # And for production traces of Twitter, Meta, Wikimedia and Tencent:
+  # expected-traces.txt. They are fetched once, until traces.txt lists others;
+  # what comes is compared with the checksums there, from the cache too.
+  hitratio-traces:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: bench/hitratio/traces
+          key: traces-${{ hashFiles('bench/hitratio/traces.txt') }}
+      - run: cargo build --release --locked
+        working-directory: bench/hitratio
+      - run: bench/hitratio/traces.sh
+      - run: cargo run --release --locked -- check traces
+        working-directory: bench/hitratio
+
   # What the workspace build never compiles, so that it does not rot.
   extras:
     runs-on: ubuntu-latest

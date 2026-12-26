@@ -583,12 +583,14 @@ pub async fn replay(mut be: Backend, name: &str, format: &str, n: usize, warm: u
         }
     };
     println!(
-        "{name} {} miss_ratio={:.4} byte_miss_ratio={:.4} gets={} hits={} sets={} dels={} skipped={} secs={:.1}",
+        "{name} {} miss_ratio={:.4} byte_miss_ratio={:.4} gets={} hits={} hit_bytes={} bytes={} sets={} dels={} skipped={} secs={:.1}",
         format.name(),
         ratio(tally.hits, tally.gets),
         ratio(tally.hit_bytes, tally.get_bytes),
         tally.gets,
         tally.hits,
+        tally.hit_bytes,
+        tally.get_bytes,
         tally.sets,
         tally.dels,
         tally.skipped,

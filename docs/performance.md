@@ -6207,3 +6207,15 @@ Over TCP those of 57 MiB stay. The difference is the client's: `fetch` had 200 c
 a handful, and what these take is not there for the value.
 
 Instructions per request (`bench/ab/ir.sh`): `http1` -0.1 %, `httpset1` -0.2 %, `get16` 0.0 %, `set1` +0.2 %.
+
+## The hit ratios CI holds on to (2026-12-26)
+
+`hitratio check` replays values of 200 bytes. Those came out the same to the last hit when large values began to push
+out small ones, so CI would have let that pass. There are two more checks now, with jobs of their own
+(`bench/hitratio/README.md`): `check large`, the workloads with values of up to 4 MiB in caches of 4, 16 and 64 shards,
+and `check traces`, the start of 66 production traces, all 54 of Twitter's clusters among them. Each row has the share
+of the bytes that hit, too.
+
+As a test of the test, two builds from before, on 11 rows of `check large` with 64 MiB in 64 shards. The one that pushed
+out small values is lower in 20 of 22 numbers, by up to 15.8 points. The one before that, which refused values larger
+than a shard's share, is lower in all of them, by up to 10.4 points of the requests and 40.1 of the bytes.

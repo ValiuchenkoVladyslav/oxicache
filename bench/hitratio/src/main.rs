@@ -6,8 +6,9 @@
 //! backend sees the trace in its exact order (see [`trace`]); [`pace`] holds
 //! the replay to a speed the server's own clocks can follow.
 //!
-//! `check` runs the in-process engine over every workload and fails if its
-//! hit ratio is not the expected one (see [`check`]).
+//! `check` runs the in-process engine over every workload, and with
+//! `large` or `traces` over large values or production traces, and fails if
+//! its hit ratio is not the expected one (see [`check`]).
 //!
 //! `twitter`, `meta` and `wiki` replay a production trace from stdin
 //! instead (see [`trace`] and [`format`]).
@@ -58,6 +59,44 @@ impl Zipf {
     fn sample(&self, r: &mut Rng) -> u64 {
         let u = r.f();
         self.cdf.partition_point(|&c| c < u) as u64
+    }
+}
+
+/// How long a workload's values are.
+#[derive(Clone, Copy)]
+enum Sizes {
+    /// All alike.
+    Same(usize),
+    /// One key in a hundred has one of 64 KiB to 4 MiB, the others of 200 bytes.
+    Few,
+    /// 128 bytes to 1 MiB, each power of two as often as another.
+    Mixed,
+}
+
+impl Sizes {
+    /// What follows the `+` of a workload's name.
+    fn named(name: &str) -> Option<Self> {
+        match name {
+            "few" => Some(Sizes::Few),
+            "mixed" => Some(Sizes::Mixed),
+            _ => None,
+        }
+    }
+
+    /// The length of the value of key `id`, always the same. In whole numbers
+    /// alone, so that every machine comes to the same one.
+    fn of(self, id: u64) -> usize {
+        let mut r = Rng(id ^ 0x5eed);
+        let mut within = |from: u32, to: u32| {
+            let least = 1u64 << (u64::from(from) + r.next() % u64::from(to - from));
+            (least + r.next() % least) as usize
+        };
+        match self {
+            Sizes::Same(len) => len,
+            Sizes::Few if Rng(id ^ 0xfe3).next().is_multiple_of(100) => within(16, 22),
+            Sizes::Few => VALUE_LEN,
+            Sizes::Mixed => within(7, 20),
+        }
     }
 }
 
@@ -307,19 +346,24 @@ async fn main() {
         return format::from_oracle(limit);
     }
     if a.get(1).map(String::as_str) == Some("check") {
-        let update = match a.get(2).map(String::as_str) {
-            None => false,
-            Some("update") => true,
-            Some(_) => {
-                eprintln!("usage: hitratio check [update]");
-                std::process::exit(2);
+        let mut list = check::List::Small;
+        let mut update = false;
+        for arg in &a[2..] {
+            match arg.as_str() {
+                "large" => list = check::List::Large,
+                "traces" => list = check::List::Traces,
+                "update" => update = true,
+                _ => {
+                    eprintln!("usage: hitratio check [large|traces] [update]");
+                    std::process::exit(2);
+                }
             }
-        };
-        std::process::exit(if check::check(update) { 0 } else { 1 });
+        }
+        std::process::exit(if check::check(list, update) { 0 } else { 1 });
     }
     if a.len() < 5 {
         eprintln!(
-            "usage: hitratio <oxi|mc|resp|lru|lrub|lib> <addr|items|bytes|bytes/shards> <workload|fill|twitter|meta|wiki|oracle> <requests> [warmup]\n       hitratio footprint <twitter|meta|wiki|oracle> [lines]   (trace on stdin)\n       hitratio from-oracle [requests]   (libCacheSim's oracleGeneral on stdin, `oracle` on stdout)\n       hitratio check [update]"
+            "usage: hitratio <oxi|mc|resp|lru|lrub|lib> <addr|items|bytes|bytes/shards> <workload[+few|+mixed]|fill|twitter|meta|wiki|oracle> <requests> [warmup]\n       hitratio footprint <twitter|meta|wiki|oracle> [lines]   (trace on stdin)\n       hitratio from-oracle [requests]   (libCacheSim's oracleGeneral on stdin, `oracle` on stdout)\n       hitratio check [large|traces] [update]"
         );
         std::process::exit(2);
     }
@@ -364,39 +408,80 @@ async fn main() {
     if format::Format::NAMES.contains(&a[3].as_str()) {
         return trace::replay(be, &a[1], &a[3], n, warm).await;
     }
-    let ids = if a[3] == "fill" {
+    let (workload, sizes) = match a[3].split_once('+') {
+        Some((w, s)) => (w, Sizes::named(s).expect("sizes: few or mixed")),
+        None => (a[3].as_str(), Sizes::Same(vlen)),
+    };
+    let ids = if workload == "fill" {
         (FRESH..FRESH + n as u64).collect()
     } else {
-        trace(&a[3], n + warm, 42)
+        trace(workload, n + warm, 42)
     };
     let t = std::time::Instant::now();
     let (mut hits, mut total) = (0usize, 0usize);
+    let (mut hit_bytes, mut bytes) = (0usize, 0usize);
     let mut vals = trace::Values::default();
     let mut pace = pace::Pace::from_env();
     for (ci, c) in ids.chunks(CHUNK).enumerate() {
-        let h = if be.is_server() {
-            let ops: Vec<_> = c.iter().map(|&i| trace::Op::read(key(i), vlen)).collect();
+        // The hits, their bytes and all bytes.
+        let (h, hb, b) = if be.is_server() || !matches!(sizes, Sizes::Same(_)) {
+            let read = |&i: &u64| trace::Op::read(key(i), sizes.of(i));
+            let ops: Vec<_> = c.iter().map(read).collect();
             pace.before(ops.len()).await;
             let hit = be.trace_chunk(&ops, &mut vals).await;
-            let h = hit.into_iter().filter(|&h| h).count();
-            pace.wrote((c.len() - h) * vlen);
-            h
+            let (mut h, mut hb, mut b) = (0, 0, 0);
+            for (&i, hit) in c.iter().zip(hit) {
+                let len = sizes.of(i);
+                b += len;
+                if hit {
+                    h += 1;
+                    hb += len;
+                }
+            }
+            pace.wrote(b - hb);
+            (h, hb, b)
         } else {
-            be.chunk(c, &value)
+            let h = be.chunk(c, &value);
+            (h, h * vlen, c.len() * vlen)
         };
         if ci * CHUNK >= warm {
             hits += h;
             total += c.len();
+            hit_bytes += hb;
+            bytes += b;
         }
     }
     trace::report_refused(&a[1]);
     println!(
-        "{} {} miss_ratio={:.4} hits={} total={} secs={:.1}",
+        "{} {} miss_ratio={:.4} hits={} total={} hit_bytes={} bytes={} secs={:.1}",
         a[1],
         a[3],
         1.0 - hits as f64 / total.max(1) as f64,
         hits,
         total,
+        hit_bytes,
+        bytes,
         t.elapsed().as_secs_f64()
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A key's value has the same length every time, and the lengths are spread as
+    /// [`Sizes`] says.
+    #[test]
+    fn sizes_are_a_keys_own_and_spread_out() {
+        let of = |s: Sizes| (0..100_000).map(|id| s.of(id)).collect::<Vec<_>>();
+        let few = of(Sizes::Few);
+        assert_eq!(few, of(Sizes::Few));
+        let large: Vec<_> = few.iter().filter(|&&l| l != VALUE_LEN).collect();
+        assert!((900..1100).contains(&large.len()), "{}", large.len());
+        assert!(large.iter().all(|&&l| (64 << 10..4 << 20).contains(&l)));
+        let mixed = of(Sizes::Mixed);
+        assert!(mixed.iter().all(|l| (128..1 << 20).contains(l)));
+        let below = mixed.iter().filter(|&&l| l < 1 << 13).count();
+        assert!((45_000..48_000).contains(&below), "{below}, not 6 in 13");
+    }
 }
