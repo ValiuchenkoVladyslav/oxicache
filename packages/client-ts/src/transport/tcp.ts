@@ -32,7 +32,6 @@ import {
   IdentityError,
   isAnswer,
   isSame,
-  isTimeout,
   MovedError,
   SILENCE_MS,
   StatusError,
@@ -127,8 +126,6 @@ interface Pending {
   retry: boolean;
   /** The server it is meant for, if not whichever is there. */
   to?: ServerId | undefined;
-  /** Whether it is not to wait a second time for a server that says nothing. */
-  once?: boolean;
 }
 
 const utf8 = new TextDecoder();
@@ -516,8 +513,6 @@ export class TcpTransport implements Transport {
   private reconnected = 0;
   private setbackCount = 0;
   private who: Identity | null = null;
-  /** One connection at a time, and what waits for the next is in line. */
-  readonly ordered = true;
   readonly compression: Compression = lz4;
 
   private constructor(private readonly settings: Settings) {}
@@ -607,10 +602,10 @@ export class TcpTransport implements Transport {
     await this.request(encodePingFrame());
   }
 
-  request(frame: Uint8Array, to?: ServerId, once = false): Promise<Reply> {
+  request(frame: Uint8Array, to?: ServerId): Promise<Reply> {
     if (this.dead) return Promise.reject(this.dead);
     return new Promise((resolve, reject) => {
-      this.enqueue({ frame, resolve, reject, retry: true, to, once });
+      this.enqueue({ frame, resolve, reject, retry: true, to });
     });
   }
 
@@ -636,12 +631,10 @@ export class TcpTransport implements Transport {
       this.link = null;
       this.setbackCount++;
     }
-    const isSilent = isTimeout(err.cause);
     for (const [i, p] of waiting.entries()) {
       const op = p.frame[0];
       const isRead = op === Op.Get || op === Op.Ttl || op === Op.Ping;
-      const isAgain = isRead && !(isSilent && p.once);
-      if (p.retry && (i >= written || isAgain)) {
+      if (p.retry && (i >= written || isRead)) {
         p.retry = false;
         this.enqueue(p);
       } else {

@@ -8,7 +8,7 @@ import { cluster } from "@oxicache/client";
 import { tcp } from "@oxicache/client/transport/tcp";
 
 const cache = await cluster({
-  servers: ["127.0.0.1:4433"], // every server, of every zone
+  servers: ["127.0.0.1:4433"], // every server
   open: (host, port) => tcp({ host, port, token: "s3cret" }),
 });
 
@@ -20,9 +20,22 @@ cache.close();
 A server on the same machine can be reached at its Unix socket: start it with
 `--unix-socket /run/oxicache/sock` and give that path in `servers`, with the same `open`.
 
-Over HTTP the servers are given with their names and zones, as `{ name, zone, addr }`, and whatever a
-call did not wait for is handed to the runtime with `ctx.waitUntil(cache.flush())`. With `confirm: "all"`
-a write or delete that a zone did not confirm fails with an `UnconfirmedError` instead of going unnoticed.
+With several zones they are listed zone by zone. The client uses only its home zone, and another one,
+in the order they are listed, only while home is down:
+
+```ts
+const cache = await cluster({
+  zones: [
+    { name: "eu-1a", servers: ["10.0.1.1:4433", "10.0.1.2:4433"] },
+    { name: "eu-1b", servers: ["10.0.2.1:4433", "10.0.2.2:4433"] },
+  ],
+  home: "eu-1b", // else OXICACHE_ZONE, else the first one
+  open: (host, port) => tcp({ host, port, token: "s3cret" }),
+});
+```
+
+Over HTTP a server of a named zone can be given with its own name, as `{ name, addr }`. Then the client
+makes no request before the first call, which is what a worker wants that lives for one request.
 
 Batches, leases, compression, clusters, zones, DNS discovery and TLS are described in the
 [main README](https://github.com/ValiuchenkoVladyslav/oxicache#typescript-client).

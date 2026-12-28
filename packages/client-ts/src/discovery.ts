@@ -1,6 +1,6 @@
 /**
- * Servers of a cluster that are looked up rather than listed: when to look
- * ({@link Watcher}), and which addresses an answer adds to the cluster or takes
+ * Servers of a zone that are looked up rather than listed: when to look
+ * ({@link Watcher}), and which addresses an answer adds to the zone or takes
  * out of it ({@link Members}). Where to look is a {@link Discovery}; `dns` of
  * `@oxicache/client/dns` is the built-in one.
  *
@@ -9,13 +9,14 @@
  */
 import { type Server, toServer } from "./addr.js";
 
-/** Where a cluster's servers are looked up, and how its answers are taken. */
+/** Where a zone's servers are looked up, and how its answers are taken. */
 export interface Discovery {
   /**
    * The addresses of the servers there are now, in any order, each
    * `host:port`. Who they are, they say themselves. Rejecting, or finding none,
-   * fails `cluster` the first time and changes nothing later.
-   * `signal` is aborted if the cluster is closed meanwhile.
+   * is for the first time as if they were all down, and changes nothing later.
+   * `signal` is aborted if the cluster is closed meanwhile, or if it takes too
+   * long.
    */
   lookup(signal?: AbortSignal): Promise<readonly string[]>;
   /** Milliseconds between lookups. */
@@ -47,7 +48,7 @@ export interface Change {
   readonly left: Set<string>;
 }
 
-/** The addresses in the cluster, each with the scheduled answers in a row it
+/** The addresses in the zone, each with the scheduled answers in a row it
  * has been missing from. */
 class Members {
   private readonly known: Map<string, number>;
@@ -81,14 +82,19 @@ class Members {
   }
 }
 
-/** Look the servers up once: checked, each once, sorted by address. */
+/** Look the servers up once: checked, each once, sorted by address. Not waited
+ * for once `signal` is aborted, whatever the discovery makes of that. */
 export async function lookup(
   discovery: Discovery,
-  signal?: AbortSignal,
+  signal: AbortSignal,
 ): Promise<Server[]> {
   const found = new Map<string, Server>();
-  for (const addr of await discovery.lookup(signal)) {
-    const server = toServer(addr);
+  const aborted = new Promise<never>((_, reject) => {
+    signal.addEventListener("abort", () => reject(signal.reason));
+  });
+  const addrs = await Promise.race([discovery.lookup(signal), aborted]);
+  for (const addr of addrs) {
+    const server = toServer(addr, null);
     found.set(server.addr, server);
   }
   if (found.size === 0) throw new Error("discovery found no servers");

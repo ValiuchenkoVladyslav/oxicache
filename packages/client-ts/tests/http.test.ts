@@ -18,7 +18,7 @@ import { CA_PEM, SERVER_PEM, startServer, type TestServer } from "./server";
 
 /** What a server puts on every response. */
 const HEADERS = {
-  "oxicache-server": "name=n; zone=a; instance=00000000000000ff",
+  "oxicache-server": "name=n; zone=a; instance=00000000000000ff; log=1",
 };
 const AUTH_FRAME = new Uint8Array([Op.Auth, 0, 0, 0, 0]);
 
@@ -301,6 +301,7 @@ describe("http transport e2e", () => {
       name: "n",
       zone: "a",
       instance: "00000000000000ff",
+      hasLog: true,
     });
     for (const to of [
       { name: "n", zone: "b" },
@@ -316,8 +317,10 @@ describe("http transport e2e", () => {
       undefined,
       "",
       "name=n; zone=a",
-      "name=; zone=a; instance=00000000000000ff",
-      "name=n; zone=a b; instance=00000000000000ff",
+      "name=; zone=a; instance=00000000000000ff; log=1",
+      "name=n; zone=a b; instance=00000000000000ff; log=1",
+      "name=n; zone=a; instance=00000000000000ff",
+      "name=n; zone=a; instance=00000000000000ff; log=2",
     ]) {
       header = bad;
       // biome-ignore lint/performance/noAwaitInLoops: one refusal at a time
@@ -383,7 +386,7 @@ describe("http token auth", () => {
 
 describe("a server that says nothing", () => {
   const who = {
-    "oxicache-server": "name=a; zone=a; instance=0000000000000001",
+    "oxicache-server": "name=a; zone=a; instance=0000000000000001; log=0",
   };
   /** Answers what is not a GET, and a GET as `get` does. */
   async function against(get: () => Promise<Response>) {
@@ -457,7 +460,8 @@ describe("a server that says nothing", () => {
         signal?.throwIfAborted();
         return new Response(null, {
           headers: {
-            "oxicache-server": "name=n; zone=a; instance=0000000000000001",
+            "oxicache-server":
+              "name=n; zone=a; instance=0000000000000001; log=0",
           },
         });
       },

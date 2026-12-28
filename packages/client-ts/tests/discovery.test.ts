@@ -11,7 +11,7 @@ import {
   cluster,
   type Discovery,
   type Identity,
-  IdentityError,
+  NoZoneError,
   op,
   Status,
   type Transport,
@@ -41,7 +41,7 @@ class Fake implements Transport {
   readonly identity: Identity;
 
   constructor(name: string) {
-    this.identity = { name, zone: "a", instance: "0" };
+    this.identity = { name, zone: "a", instance: "0", hasLog: true };
   }
 
   async request(frame: Uint8Array): Promise<Reply> {
@@ -234,13 +234,13 @@ describe("a discovered cluster", () => {
     c.close();
   });
 
-  test("a cluster of servers that were never heard of has none to ask", async () => {
+  test("a zone of servers that were never heard of is not up", async () => {
     const w = new World(["a:1"], 5, 1);
     const c = await cluster({ discover: w, open: w.open });
     w.down.add("b:1");
     w.found = ["b:1"];
     await until(() => c.live().length === 0);
-    expect(c.zones()).toEqual([]);
+    expect(c.live()).toEqual([]);
     expect(c.nodeFor("k")).toBe("");
     const bucket = { key: "k", capacity: 1, refillEveryMs: 1 };
     for (const call of [
@@ -249,7 +249,7 @@ describe("a discovered cluster", () => {
       () => c.takeTokens([bucket]),
     ]) {
       // biome-ignore lint/performance/noAwaitInLoops: one refusal at a time
-      await expect(call()).rejects.toBeInstanceOf(IdentityError);
+      await expect(call()).rejects.toBeInstanceOf(NoZoneError);
     }
     w.found = ["a:1"];
     await until(() => c.live().length === 1);

@@ -1,6 +1,7 @@
 /**
  * DNS as the source of a cluster's servers, over `node:dns`, for Node and Bun:
- * `cluster({ discover: dns({ srv: "_oxicache._tcp.cache.internal" }), open })`.
+ * `cluster({ discover: dns({ srv: "_oxicache._tcp.cache.internal" }), open })`,
+ * or one for each of the `zones`.
  * Edge runtimes have no DNS to ask, so this is an entry point of its own.
  */
 import { Resolver } from "node:dns/promises";
@@ -15,10 +16,10 @@ export type DnsName =
   | {
       /**
        * The name of SRV records, such as
-       * `_oxicache._tcp.cache.prod.svc.cluster.local`: the one to use for a
+       * `_oxicache._tcp.cache-eu-1a.prod.svc.cluster.local`: the one to use for a
        * cluster. Each record names a host and a port; what the server there is
-       * called and which zone it is in, it says itself, so one name does for all
-       * zones (on Kubernetes, a headless Service over the pods of every zone).
+       * called it says itself. Every zone has a name of its own (on Kubernetes, a
+       * headless Service over its pods).
        * Priorities and weights are ignored: every client has to put the same
        * servers on its rings, each for an equal share.
        */

@@ -134,18 +134,19 @@ function bearer(token: string): string {
 
 /** The header every response of a server has. */
 const SERVER = "oxicache-server";
-const IDENTITY = /^name=([^;]*); zone=([^;]*); instance=([0-9a-f]{16})$/;
+const IDENTITY =
+  /^name=([^;]*); zone=([^;]*); instance=([0-9a-f]{16}); log=([01])$/;
 
 /** Who a response says the server is; `null` if it does not. */
 function identityOf(res: Response): Identity | null {
-  const [, name, zone, instance] =
+  const [, name, zone, instance, log] =
     IDENTITY.exec(res.headers.get(SERVER) ?? "") ?? [];
   return name !== undefined &&
     zone !== undefined &&
     instance !== undefined &&
     isLabel(name) &&
     isLabel(zone)
-    ? { name, zone, instance }
+    ? { name, zone, instance, hasLog: log === "1" }
     : null;
 }
 

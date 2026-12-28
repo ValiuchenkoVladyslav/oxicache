@@ -1,41 +1,32 @@
 /**
  * A cluster of independent servers. Every server says what it is called and
  * which zone it is in. Within a zone the servers split the keys by consistent
- * hashing (`./ring.ts`), and each zone holds a full copy, so that one zone can
- * answer for another (`./route.ts` has what goes where).
+ * hashing (`./ring.ts`), and every zone holds them all. A client uses one zone at a
+ * time (`./zones.ts`).
  */
-import { type NodeAddr, type Server, toServer } from "./addr.js";
+import { checkLabel, type NodeAddr, type Server, toServer } from "./addr.js";
 import { Client } from "./client.js";
-import {
-  checkDiscovery,
-  type Discovery,
-  lookup,
-  Watcher,
-} from "./discovery.js";
+import { checkDiscovery, type Discovery } from "./discovery.js";
+import { DEFAULT_FAILOVER, type Failover, type OpenServer } from "./member.js";
 import { ClusterTransport } from "./route.js";
-import {
-  DEFAULT_FAILOVER,
-  type Failover,
-  type OpenServer,
-  Servers,
-} from "./servers.js";
+import type { Source } from "./zone.js";
+import { type ZoneSource, Zones } from "./zones.js";
 
-/** Which servers a cluster has: a list, or where to look them up. */
-export type ClusterServers =
+/** Which servers a zone has: a list, or where to look them up. */
+export type ClusterServers<S = string | NodeAddr> =
   | {
       /**
-       * Every server, of every zone, as `host:port`, with an IPv6 address in
-       * brackets, or for one on this machine the absolute path of its Unix
-       * socket (`--unix-socket`), for less CPU per request; anything else throws
-       * a `RangeError`. What each is called and which zone it is in, it says
-       * itself when connected to.
+       * Every server, as `host:port`, with an IPv6 address in brackets, or for one
+       * on this machine the absolute path of its Unix socket (`--unix-socket`),
+       * for less CPU per request; anything else throws a `RangeError`. What each
+       * is called it says itself when connected to.
        *
-       * Over `http` they are given with the address, as `{ name, zone, addr }`:
-       * a client that lives for one request cannot ask them all first, and does
-       * not. A server that turns out to be another one is not used, as if it were
-       * down.
+       * Over `http` they are given with their names, as `{ name, addr }`, in a zone
+       * that has one: a client that lives for one request cannot ask them all
+       * first, and does not. A server that turns out to be another one is not
+       * used, as if it were down.
        */
-      readonly servers: readonly string[] | readonly NodeAddr[];
+      readonly servers: readonly S[];
       readonly discover?: never;
     }
   | {
@@ -51,15 +42,50 @@ export type ClusterServers =
        * Clients look up at different moments, and one that was running keeps a
        * server that left for a few answers more. So for up to a refresh
        * interval after a server joined, and `removeAfter` of them after one
-       * left, they can disagree on which server owns some keys: a delete by one
-       * may miss the value another has just stored, and a lease does not hold
-       * across the two. Give entries a TTL that bounds how stale they may get.
+       * left, they can disagree on which server owns some keys. A lease does not
+       * hold across the two, and without an invalidation log a delete by one may
+       * miss the value another has just stored. Give entries a TTL that bounds how
+       * stale they may get.
        */
       readonly discover: Discovery;
       readonly servers?: never;
     };
 
-export type ClusterOptions = ClusterServers & {
+/** One of the zones of a cluster: what its servers call it (`--zone`), and where
+ * they are. One that says it is in another zone is not used. */
+export type ClusterZone = ClusterServers & { readonly name: string };
+
+/** Where the servers of a cluster are. */
+export type ClusterZones =
+  | (ClusterServers<string> & {
+      readonly zones?: never;
+      readonly home?: never;
+    })
+  | {
+      /**
+       * The zones, each with its servers, in the order the client turns to them
+       * when the one it uses goes down. The servers of several zones need an
+       * invalidation log (`--log`), and one without is not used. Where one zone is
+       * all there is, its `servers` or `discover` do for this.
+       *
+       * While the zone it uses is up, a client stays there. When it goes down (see
+       * `Failover.minUp`), the client tries `home` first and then the others in
+       * their order until one is up, and goes there; calls made meanwhile wait for
+       * that. If none is up, calls fail, and all zones are tried again every
+       * `Failover.retryMs`. From another zone the client returns home once half of
+       * the servers there have been up for `Failover.homeAfterMs`.
+       */
+      readonly zones: readonly ClusterZone[];
+      /**
+       * The zone this client is in. Left out, it is the one that `OXICACHE_ZONE` of
+       * the environment names, and if that is none of them, the first.
+       */
+      readonly home?: string;
+      readonly servers?: never;
+      readonly discover?: never;
+    };
+
+export type ClusterOptions = ClusterZones & {
   /**
    * Open the connection to a server, given its host (IPv6 without brackets)
    * and port, or the path of its Unix socket and 0, which `tcp` takes and
@@ -72,37 +98,17 @@ export type ClusterOptions = ClusterServers & {
    * it: only so can a cluster that is closed give up a connection still being
    * made, which keeps the process alive for seconds otherwise.
    *
-   * Called again on retry if the last attempt never connected, and when the
-   * transport it gave has died for good (`Transport.isDead`: a refused token,
-   * a server that stopped speaking the protocol), which is closed and replaced
-   * on the next call that comes to this server.
+   * Called again on retry if the last attempt never connected, for the servers of
+   * a zone that is turned to again, and when the transport it gave has died for
+   * good (`Transport.isDead`: a refused token, a server that stopped speaking the
+   * protocol), which is closed and replaced on the next call that comes to this
+   * server.
    */
   readonly open: OpenServer;
-  /**
-   * The zone this client is in: the copy it reads from, and waits for when it
-   * writes. Left out, it is `OXICACHE_ZONE` of the environment. If that is
-   * unset too, or no server is in that zone, it is the zone that has answered
-   * fastest so far.
-   */
-  readonly zone?: string;
-  /** How a server that cannot be reached is treated; `null` never drops one. */
-  readonly failover?: Failover | null;
-  /**
-   * How many zones have to confirm a `set`, `del`, `expire` or `persist`, alone
-   * or in a batch, before it is done: at least that many, the one this client
-   * reads from among them, or `"all"`. If fewer do it fails with an
-   * `UnconfirmedError`, or if the one it reads from failed, with the error of
-   * that. The application can repeat it.
-   *
-   * Left out, a write waits for one zone and a `del` for all that are up. What
-   * the others miss this client remembers and deletes there once they answer
-   * again, which takes a process that is still there by then: one that ends
-   * after each request, as in a Lambda, should ask for `"all"`.
-   *
-   * More zones than there are never confirm it. What only the home zone decides
-   * (`add`, `getdel`, `incr`, `takeTokens`) is not affected.
-   */
-  readonly confirm?: number | "all";
+  /** How a server that cannot be reached is treated, and a zone that has lost too
+   * many, where that is not as in {@link DEFAULT_FAILOVER}; `null` never drops
+   * one, nor leaves the home zone. */
+  readonly failover?: Partial<Failover> | null;
   /**
    * Store values whose MessagePack is longer than this many bytes
    * LZ4-compressed, if that makes them smaller. Left out, none are. Reading
@@ -116,11 +122,14 @@ export type ClusterOptions = ClusterServers & {
 };
 
 /** The servers of a list, at least one, and each address once. */
-function listed(nodes: readonly (string | NodeAddr)[]): Server[] {
+function listed(
+  nodes: readonly (string | NodeAddr)[],
+  zone: string | null,
+): Server[] {
   const found = new Map<string, Server>();
   const names = new Set<string>();
   for (const node of nodes) {
-    const server = toServer(node);
+    const server = toServer(node, zone);
     const { given, addr } = server;
     // Given a name twice, clients could not agree on which has its keys.
     if (given !== null && (names.has(given.name) || found.has(addr))) {
@@ -132,9 +141,32 @@ function listed(nodes: readonly (string | NodeAddr)[]): Server[] {
     found.set(addr, server);
   }
   if (found.size === 0) {
-    throw new RangeError("a cluster needs at least one server");
+    throw new RangeError("a cluster needs at least one server in every zone");
   }
   return [...found.values()];
+}
+
+/** Where the servers of the zone `name` are, checked. */
+function sourceOf(servers: ClusterServers, name: string | null): Source {
+  if (servers.servers !== undefined) return listed(servers.servers, name);
+  checkDiscovery(servers.discover);
+  return servers.discover;
+}
+
+function zonesOf(opts: ClusterZones): ZoneSource[] {
+  if (opts.zones === undefined)
+    return [{ name: null, source: sourceOf(opts, null) }];
+  if (opts.zones.length === 0)
+    throw new RangeError("a cluster needs at least one zone");
+  const names = new Set<string>();
+  return opts.zones.map((zone) => {
+    const { name } = zone;
+    checkLabel(name);
+    if (names.has(name))
+      throw new RangeError(`zone ${JSON.stringify(name)} is listed twice`);
+    names.add(name);
+    return { name, source: sourceOf(zone, name) };
+  });
 }
 
 /** `OXICACHE_ZONE`, where there is an environment. */
@@ -145,78 +177,88 @@ function zoneOfEnvironment(): string {
   return process?.env?.OXICACHE_ZONE ?? "";
 }
 
+/** The place of the home zone among `zones`. */
+function placeOf(home: string | undefined, zones: readonly ZoneSource[]) {
+  const at = zones.findIndex((z) => z.name === (home ?? zoneOfEnvironment()));
+  if (at < 0 && home !== undefined)
+    throw new RangeError(`home zone ${JSON.stringify(home)} is not listed`);
+  return Math.max(at, 0);
+}
+
+/** Throws a `RangeError` for a policy that would never have a server used, or
+ * dropped. */
+function checkFailover(failover: Failover): void {
+  // `failures: 0` would drop a server with the count at zero, which no answer
+  // clears; the Rust client rules both out with a `NonZero`.
+  for (const name of ["failures", "minUp"] as const) {
+    if (!Number.isInteger(failover[name]) || failover[name] < 1) {
+      throw new RangeError(
+        `failover.${name} must be a whole number of at least 1, got ${failover[name]}`,
+      );
+    }
+  }
+  for (const name of ["retryMs", "homeAfterMs"] as const) {
+    if (!(failover[name] >= 0)) {
+      throw new RangeError(
+        `failover.${name} must not be negative, got ${failover[name]}`,
+      );
+    }
+  }
+}
+
 /**
- * Connect to every server, and find out what each is called and which zone it
- * is in:
+ * Connect to the servers of a cluster, and find out what each is called:
  *
  * ```ts
  * const c = await cluster({
- *   servers: ["10.0.1.1:4433", "10.0.2.1:4433"],
+ *   servers: ["10.0.1.1:4433", "10.0.1.2:4433"],
  *   open: (host, port) => tcp({ host, port, token }),
  *   compressAbove: 4096,
  * });
  * ```
  *
- * One server is a cluster of one. Two in one zone split the keys, and two in
- * different zones each hold all of them.
+ * One server is a cluster of one, and several split the keys. With several zones
+ * each of them holds all keys, and the client uses one at a time:
  *
- * It waits for all of them, but not for long: once one has answered, those that
- * do not within 2 s count as down. A server that is down is tried again by the
- * {@link Failover} policy and joins when it answers. A refused token (or
- * anything else a server answers the handshake with) rejects here, and so does
- * a `RangeError` from `open`, or having no server up at all.
+ * ```ts
+ * const c = await cluster({
+ *   zones: [
+ *     { name: "eu-1a", servers: ["10.0.1.1:4433", "10.0.1.2:4433"] },
+ *     { name: "eu-1b", servers: ["10.0.2.1:4433", "10.0.2.2:4433"] },
+ *   ],
+ *   home: "eu-1b",
+ *   open: (host, port) => tcp({ host, port, token }),
+ * });
+ * ```
  *
- * Over `http`, servers given with their names and zones are not asked anything
- * here: this makes no request, and what is wrong with one of them, its token
+ * It connects to the first zone that is up, home first, and waits for all of its
+ * servers, but not for long: once enough have answered, those that do not within
+ * 2 s count as down. A server that is down is tried again by the {@link Failover}
+ * policy and joins when it answers. A refused token (or anything else a server
+ * answers the handshake with) rejects here, as does a server that is in another
+ * zone than it is listed in, a `RangeError` from `open`, or having no zone up at
+ * all.
+ *
+ * Over `http`, servers given with their names are not asked anything here: this
+ * makes no request while home is up, and what is wrong with one of them, its token
  * included, is for the first call that goes to it to find out.
  */
 export async function cluster(opts: ClusterOptions): Promise<Client> {
-  // Not for an explicit `null`, which turns dropping servers off.
-  const { failover = DEFAULT_FAILOVER } = opts;
+  // An explicit `null` turns dropping servers off.
+  const failover =
+    opts.failover === null ? null : { ...DEFAULT_FAILOVER, ...opts.failover };
   const { compressAbove = Number.POSITIVE_INFINITY } = opts;
   if (!(compressAbove >= 0)) {
     throw new RangeError(
       `compressAbove must be a number of bytes, got ${compressAbove}`,
     );
   }
-  // `failures: 0` would drop a server with the count at zero, which no answer
-  // clears; the Rust client rules it out with a `NonZeroU32`.
-  if (failover !== null) {
-    if (!Number.isInteger(failover.failures) || failover.failures < 1) {
-      throw new RangeError(
-        `failover.failures must be a whole number of at least 1, got ${failover.failures}`,
-      );
-    }
-    if (!(failover.retryMs >= 0)) {
-      throw new RangeError(
-        `failover.retryMs must not be negative, got ${failover.retryMs}`,
-      );
-    }
-  }
-  const { confirm = null } = opts;
-  if (
-    confirm !== null &&
-    confirm !== "all" &&
-    !(Number.isInteger(confirm) && confirm >= 1)
-  ) {
-    throw new RangeError(
-      `confirm must be a whole number of zones of at least 1 or "all", got ${confirm}`,
-    );
-  }
-  const { discover = null } = opts;
-  if (discover !== null) checkDiscovery(discover);
-  const servers =
-    opts.servers === undefined
-      ? await lookup(opts.discover)
-      : listed(opts.servers);
-  const zone = opts.zone ?? zoneOfEnvironment();
-  const cache = new Servers(servers, opts.open, failover, zone);
-  await cache.open();
-  if (discover !== null) {
-    const watcher = new Watcher(discover, servers, (c) => cache.change(c));
-    cache.watch(watcher);
-  }
-  const transport = new ClusterTransport(cache, confirm);
+  if (failover !== null) checkFailover(failover);
+  const sources = zonesOf(opts);
+  const home = placeOf(opts.home, sources);
+  const zones = new Zones(sources, home, opts.open, failover);
+  await zones.open();
+  const transport = new ClusterTransport(zones);
   if (opts.compressAbove !== undefined && transport.compression === undefined) {
     transport.close();
     throw new Error(

@@ -51,21 +51,19 @@ function frame(status: number, body: number[] = []): Uint8Array {
 const ok = frame(Status.Ok);
 /** The TCP transport, for a process of its own to import. */
 const TCP_SRC = `${import.meta.dir}/../src/transport/tcp.ts`;
-/** An answer to AUTH: the server `n` of zone `a`. */
+/** An answer to AUTH: the server `n` of zone `a`, without a log. */
 const hello = frame(Status.Ok, [
   ...[0, 0, 0, 0, 0, 0, 0, 0],
-  ...[1, 0, 0, 0, 0x6e, 1, 0, 0, 0, 0x61],
+  ...[0, 1, 0, 0, 0, 0x6e, 1, 0, 0, 0, 0x61],
 ]);
 /** What a server that has nothing to say answers `f`. */
 const nothing = (f: Frame) => (f.tag === Op.Auth ? hello : ok);
 /** The reply to a GET whose value is the MessagePack `1`. */
 const oneValue = frame(Status.Ok, [1]);
 
-/** `opened`: past the ping a client opens its first connection with. */
 interface ConnData {
   n: number;
   reader: FrameReader;
-  opened: boolean;
 }
 type Conn = Socket<ConnData>;
 
@@ -94,8 +92,7 @@ function goesDown() {
 /**
  * A scripted server: `onFrame` gets every request frame with the ordinal
  * of the connection it came on (0 for the first), so a test can behave
- * differently before and after a reconnect and count accepts. The ping a
- * client opens connection 0 with is answered here.
+ * differently before and after a reconnect and count accepts.
  */
 function fakeServer(
   onFrame: (s: Conn, n: number, f: Frame) => void,
@@ -108,18 +105,14 @@ function fakeServer(
     socket: {
       open(s) {
         const n = accepts++;
-        s.data = { n, reader: new FrameReader(), opened: n > 0 };
+        s.data = { n, reader: new FrameReader() };
         onOpen(s, s.data.n);
       },
       data(s, chunk) {
         const r = s.data.reader;
         r.push(chunk);
-        for (let f = r.next(); f !== null; f = r.next()) {
-          const opening = !s.data.opened && f.tag === Op.Ping;
-          if (opening) s.write(ok);
-          else onFrame(s, s.data.n, f);
-          s.data.opened ||= f.tag !== Op.Auth;
-        }
+        for (let f = r.next(); f !== null; f = r.next())
+          onFrame(s, s.data.n, f);
       },
     },
   });
@@ -762,7 +755,7 @@ describe("who the server is", () => {
         return;
       }
       const who = hello.slice();
-      who[17] = 0x61 + n;
+      who[18] = 0x61 + n;
       s.write(who);
     });
     try {
@@ -895,8 +888,8 @@ describe("reconnect", () => {
     });
     try {
       const c = await connect(fake);
-      // A repeated DEL would answer "not found" for the key it removed.
-      await expect(c.del("a")).rejects.toBeInstanceOf(ClosedError);
+      // A repeated INCR would count twice.
+      await expect(c.incr("a")).rejects.toBeInstanceOf(ClosedError);
       expect(fake.accepts).toBe(1);
       // The next call reconnects as usual.
       expect(await c.get<number>("a")).toBe(1);
@@ -1270,8 +1263,7 @@ describe("the process", () => {
     try {
       const out = await run(
         fake.port,
-        `await t.ping();
-         for (let i = 0; i < 3; i++) await t.ping().catch(() => {});
+        `for (let i = 0; i < 3; i++) await t.ping().catch(() => {});
          console.log("done");`,
       );
       expect(out).toBe("done");
@@ -1320,9 +1312,9 @@ describe("setbacks", () => {
       expect(t.setbacks).toBe(0);
       // Three writes lost with one connection, none of them repeated.
       const lost = await Promise.allSettled([
-        c.del("a"),
-        c.del("b"),
-        c.del("c"),
+        c.incr("a"),
+        c.incr("b"),
+        c.incr("c"),
       ]);
       expect(lost.map((r) => r.status)).toEqual([
         "rejected",
@@ -1482,14 +1474,13 @@ describe("a unix socket", () => {
       const open = (host: string, port: number) =>
         http({ host, port, token: "any" });
       expect(() => open(path, 0)).toThrow(RangeError);
-      const near = { name: "near", zone: "a", addr: path };
-      const { name, zone, httpPort } = far;
-      await expect(
-        cluster({
-          servers: [near, { name, zone, addr: `127.0.0.1:${httpPort}` }],
-          open,
-        }),
-      ).rejects.toThrow(RangeError);
+      const { name, httpPort } = far;
+      const servers = [
+        { name: "near", addr: path },
+        { name, addr: `127.0.0.1:${httpPort}` },
+      ];
+      const zones = [{ name: far.zone, servers }];
+      await expect(cluster({ zones, open })).rejects.toThrow(RangeError);
     } finally {
       await far.stop();
     }
@@ -1707,7 +1698,7 @@ describe("tcp transport over tls", () => {
     try {
       await c.set("k", 1);
       link.isMute = true;
-      await expect(c.set("k", 2)).rejects.toThrow(ClosedError);
+      await expect(c.incr("n")).rejects.toThrow(ClosedError);
       await until(() => link.end !== "");
       return link.end;
     } finally {

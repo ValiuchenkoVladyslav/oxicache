@@ -72,19 +72,11 @@ export class MovedError extends IdentityError {
   }
 }
 
-/**
- * Fewer zones confirmed a write or delete than `ClusterOptions.confirm` asks
- * for. It is done in those that did, and will be repeated in the others only if
- * this client is there long enough; doing it again is safe.
- */
-export class UnconfirmedError extends Error {
-  override name = "UnconfirmedError";
-  constructor(
-    /** The zones that did not confirm it, and the addresses of servers that
-     * never said which zone they are in. */
-    readonly zones: readonly string[],
-  ) {
-    super(`not confirmed by ${zones.join(", ") || "enough zones"}`);
+/** Too few servers are up in every zone; see `Failover.minUp`. */
+export class NoZoneError extends Error {
+  override name = "NoZoneError";
+  constructor() {
+    super("no zone of the cluster is up");
   }
 }
 
@@ -118,20 +110,11 @@ export interface Transport {
    * it rejects with `MovedError`, before the request is sent if the transport
    * knows by then, and else with the answer in it. A server that does not say who it is rejects with
    * `IdentityError`.
-   *
-   * With `once`, a read is not sent again after its server said nothing for too
-   * long: there may be others to ask.
    */
-  request(frame: Uint8Array, to?: ServerId, once?: boolean): Promise<Reply>;
+  request(frame: Uint8Array, to?: ServerId): Promise<Reply>;
   /** Who the server said it is, the last time it did; `null` if it has not
    * answered yet. */
   readonly identity: Identity | null;
-  /**
-   * Optional: whether requests reach the server in the order they are made,
-   * as over one connection (`tcp`). Left out, one that has to come after
-   * another waits for its answer.
-   */
-  readonly ordered?: boolean;
   /**
    * Round-trip an empty request; resolves once the server has answered. Nobody
    * waits longer than `ms` for it, if given: a transport where each request is
@@ -197,9 +180,4 @@ export function deadline(ms: number, late: () => void): () => void {
 export function timedOut(who: string, ms: number): Error {
   const err = new Error(`${who} said nothing for ${Math.round(ms)} ms`);
   return Object.assign(err, { code: "ETIMEDOUT" });
-}
-
-/** Whether `e` says that nobody answered in time. */
-export function isTimeout(e: unknown): boolean {
-  return (e as { code?: unknown } | null)?.code === "ETIMEDOUT";
 }

@@ -74,8 +74,8 @@ export interface Bucket<K extends Bin = Bin> {
 export interface TakeOptions {
   /**
    * Send the take to the server that owns this rather than to the one that
-   * owns the bucket's key: needed for several buckets when the home zone has
-   * several servers, as they are taken from in one step only on one server. The
+   * owns the bucket's key: needed for several buckets when a zone has several
+   * servers, as they are taken from in one step only on one server. The
    * limit's name does. Every call that names a bucket must give the same
    * route, or finds another one, full; and calls by key, such as `del`, ask
    * the key's own server, so they do not find a routed bucket.
@@ -414,8 +414,9 @@ export class Client {
    * before an invalidation cannot land after it. The lease lasts `lease`
    * milliseconds (rounded up, at most an hour on the server).
    *
-   * Of several zones the client's own gives the lease. If another still has the
-   * value, the answer is that `hit`, and no lease.
+   * With several zones, this is how to store what was read from the database:
+   * such a refill is no change of the data, and stays in the zone it was made
+   * in. A `set` without the lease has the other zones delete their good copies.
    */
   get<T = Value>(
     key: Bin,
@@ -469,6 +470,11 @@ export class Client {
    * whether it was. A write or delete of `key` since the lease was granted,
    * or its running out, means it is not, and nothing is stored.
    *
+   * Without `lease` this says that the data has changed: the servers of all zones
+   * are told to delete what they have under `key`. If the answer is lost, so may
+   * be what they were told, and the client has the next server delete `key` in all
+   * of them; the set still rejects.
+   *
    * A value too large for the server rejects with a `StatusError`, and what
    * `key` held is gone: it was to be replaced.
    */
@@ -507,8 +513,6 @@ export class Client {
     }
     const r = await this.transport.request(
       encodeLeaseSetFrame(key, this.encode(value), lease, t, early),
-      // The zone that gave it.
-      Number(BigInt.asUintN(32, lease >> 64n)),
     );
     return r.status === Status.Ok;
   }
@@ -518,7 +522,8 @@ export class Client {
    * and answer whether it stored. The look and the store are one step on
    * the server, so of several callers racing to add a missing key exactly
    * one gets `true`: the primitive for a lock or for deduplication. Give a
-   * lock a `ttl`, so that a holder that dies does not hold it for good.
+   * lock a `ttl`, so that a holder that dies does not hold it for good. Each
+   * zone has its own: a lock that is held in one is free in another.
    * `ttl` and `early` are as in {@link Client.set}.
    *
    * An entry whose TTL has run out is missing; one inside its early refresh
@@ -630,8 +635,7 @@ export class Client {
    * ones. The look and the take are one step on the server, so of callers
    * racing for a last token exactly one gets it.
    *
-   * Buckets are in the home zone alone (see {@link Client.zones}), so while
-   * that is down as a whole, takes fail.
+   * Each zone has its own buckets, so a limit applies in every zone by itself.
    *
    * With several buckets in a zone of several servers, give a `route` (see
    * {@link TakeOptions}); it rejects without one. Not re-sent if the
@@ -703,43 +707,25 @@ export class Client {
     return out as BatchResults<O>;
   }
 
-  /** Round-trip an empty request; resolves once the server has answered. */
+  /** Round-trip an empty request to every server of the zone in use, those that
+   * are down included; resolves once all have answered. */
   async ping(): Promise<void> {
     await this.transport.request(encodePingFrame());
   }
 
-  /**
-   * Wait until the zones that calls did not wait for have answered: a call
-   * waits for this client's own zone, and the others are told in the
-   * background. Calls made after this one are not waited for. What failed
-   * there is not reported, here either: it is remembered and repeated, by a
-   * client that is there long enough (see `ClusterOptions.confirm`). Where the
-   * runtime ends with the request, as at the edge, hand it to `waitUntil`.
-   */
-  flush(): Promise<void> {
-    return this.transport.flush();
+  /** The name of the zone in use: home, or while that is down another. */
+  get zone(): string {
+    return this.transport.zone;
   }
 
-  /** Which server `key` is read from right now, by name: the one it belongs to
-   * in this client's own zone, or its stand-in while that one is dropped. */
+  /** Which server of the zone in use has `key` right now, by name: its own, or the
+   * one that stands in for it while that is down. Empty if none does. */
   nodeFor(key: Bin): string {
     return this.transport.nodeFor(key);
   }
 
-  /** Which server holds the copy of `key` in `zone` right now, by name; `null`
-   * if there is none. */
-  nodeIn(zone: string, key: Bin): string | null {
-    return this.transport.nodeIn(zone, key);
-  }
-
-  /** The zones, sorted: the first is the home zone, where `add`, `getdel`,
-   * `incr`, `decr` and `takeTokens` are decided. */
-  zones(): string[] {
-    return this.transport.zones();
-  }
-
-  /** The names of the servers that are up, in the order given or found;
-   * dropped ones are missing until retried. */
+  /** The servers of the zone in use that are up, by name, in the order given or
+   * found; dropped ones are missing until they answer. */
   live(): string[] {
     return this.transport.live();
   }

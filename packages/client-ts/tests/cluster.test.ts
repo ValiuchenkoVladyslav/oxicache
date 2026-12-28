@@ -39,6 +39,8 @@ const DUPLICATE = /duplicate/;
 const REFUSED = /refused/;
 const AT_LEAST_ONE_FAILURE = /failover.failures/;
 const NOT_NEGATIVE = /failover.retryMs/;
+const HOME_AFTER = /failover.homeAfterMs/;
+const MIN_UP = /failover.minUp/;
 
 /** A server of a test cluster: its `host:port` (its name too), and how to open it. */
 interface Node {
@@ -322,7 +324,12 @@ describe("failover", () => {
 
   test("the default policy takes two failures", async () => {
     const { fakes: servers, nodes } = fakes(3);
-    expect(DEFAULT_FAILOVER).toEqual({ failures: 2, retryMs: 30_000 });
+    expect(DEFAULT_FAILOVER).toEqual({
+      failures: 2,
+      retryMs: 15_000,
+      minUp: 1,
+      homeAfterMs: 30_000,
+    });
     const c = await cluster({ ...opts(nodes) });
     const key = keyOn(c, "10.0.0.0:4433");
     must(servers[0]).fail = new ClosedError();
@@ -574,38 +581,36 @@ describe("opening and closing", () => {
     const c = await cluster({ servers: ["[::1]:1", "cache-1:2"], open });
     expect(dialed).toEqual(["::1 1", "cache-1 2"]);
     expect(c.live()).toEqual(["Cache-0", "b"]);
-    const zone = "a";
     // The same servers, their names given.
+    const named = [
+      { name: "Cache-0", addr: "[::1]:1" },
+      { name: "b", addr: "cache-1:2" },
+    ];
     const given = await cluster({
-      servers: [
-        { name: "Cache-0", zone, addr: "[::1]:1" },
-        { name: "b", zone, addr: "cache-1:2" },
-      ],
+      zones: [{ name: "a", servers: named }],
       open,
     });
     expect(given.nodeFor("k")).toBe(c.nodeFor("k"));
     for (const node of [
       ...["n0", ":1", "::1:4433", "http://cache:80", "a:65536", "[a]:1"],
-      { name: "", zone, addr: "a:1" },
-      { name: "a", zone: "", addr: "a:1" },
-      { name: "a b", zone, addr: "a:1" },
-      { name: "a".repeat(256), zone, addr: "a:1" },
-      { name: "a", zone, addr: "a" },
+      { name: "", addr: "a:1" },
+      { name: "a b", addr: "a:1" },
+      { name: "a".repeat(256), addr: "a:1" },
+      { name: "a", addr: "a" },
     ]) {
-      const servers = [node] as string[];
-      expect(cluster({ servers, open })).rejects.toThrow(RangeError);
+      const zones = [{ name: "a", servers: [node] }];
+      expect(cluster({ zones, open })).rejects.toThrow(RangeError);
     }
-    for (const servers of [
-      [
-        { name: "a", zone, addr: "a:1" },
-        { name: "a", zone: "b", addr: "b:1" },
-      ],
-      [
-        { name: "a", zone, addr: "a:1" },
-        { name: "b", zone, addr: "a:1" },
-      ],
-    ]) {
-      expect(cluster({ servers, open })).rejects.toThrow(DUPLICATE);
+    for (const [name, addr] of [
+      ["a", "b:1"],
+      ["b", "a:1"],
+    ] as const) {
+      const servers = [
+        { name: "a", addr: "a:1" },
+        { name, addr },
+      ];
+      const zones = [{ name: "a", servers }];
+      expect(cluster({ zones, open })).rejects.toThrow(DUPLICATE);
     }
   });
 
@@ -620,6 +625,12 @@ describe("opening and closing", () => {
     expect(
       cluster({ ...opts(nodes), failover: { failures: 1, retryMs: -1 } }),
     ).rejects.toThrow(NOT_NEGATIVE);
+    expect(
+      cluster({ ...opts(nodes), failover: { homeAfterMs: Number.NaN } }),
+    ).rejects.toThrow(HOME_AFTER);
+    expect(cluster({ ...opts(nodes), failover: { minUp: 0 } })).rejects.toThrow(
+      MIN_UP,
+    );
   });
 
   test("a server that is down at connect starts out of the ring", async () => {
@@ -745,12 +756,10 @@ describe("opening and closing", () => {
     };
     // Given its name, it has its keys though it was never heard of.
     const c = await cluster({
-      ...opts([slow, ...nodes.slice(1)]),
-      servers: [slow, ...nodes.slice(1)].map(({ name }) => ({
-        name,
-        zone: "a",
-        addr: name,
-      })),
+      open: opts([slow, ...nodes.slice(1)]).open,
+      zones: [
+        { name: "a", servers: nodes.map(({ name }) => ({ name, addr: name })) },
+      ],
       failover: quick,
     });
     const key = keyOn(c, "10.0.0.1:4433");
@@ -823,13 +832,17 @@ describe("over the http transport", () => {
       }),
       cluster({
         // Another port, another host name and another order.
-        servers: servers
-          .map(({ name, zone, httpPort }) => ({
-            name,
-            zone,
-            addr: `localhost:${httpPort}`,
-          }))
-          .reverse(),
+        zones: [
+          {
+            name: "a",
+            servers: servers
+              .map(({ name, httpPort }) => ({
+                name,
+                addr: `localhost:${httpPort}`,
+              }))
+              .reverse(),
+          },
+        ],
         open: (host, port) => http({ host, port, token: "any" }),
       }),
     ]);

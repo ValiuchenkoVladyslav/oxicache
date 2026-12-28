@@ -504,10 +504,10 @@ describe("decode", () => {
 });
 
 describe("identity", () => {
-  /** An answer to AUTH: `u64 instance`, name, zone, version. */
-  const body = (name: string, zone: string) =>
+  /** An answer to AUTH: `u64 instance`, `u8 log`, name, zone, version. */
+  const body = (name: string, zone: string, log = 1) =>
     new Uint8Array([
-      ...[0xff, 1, 0, 0, 0, 0, 0, 0],
+      ...[0xff, 1, 0, 0, 0, 0, 0, 0, log],
       ...le32(name.length),
       ...Buffer.from(name),
       ...le32(zone.length),
@@ -515,18 +515,24 @@ describe("identity", () => {
       ...Buffer.from("1.2.3"),
     ]);
 
-  test("is an instance, a name and a zone", () => {
-    expect(decodeIdentity(body("cache-0", "eu/a"))).toEqual({
+  test("is an instance, a name, a zone, and whether there is a log", () => {
+    const who = {
       name: "cache-0",
       zone: "eu/a",
       instance: "00000000000001ff",
+      hasLog: true,
+    };
+    expect(decodeIdentity(body("cache-0", "eu/a"))).toEqual(who);
+    expect(decodeIdentity(body("cache-0", "eu/a", 0))).toEqual({
+      ...who,
+      hasLog: false,
     });
   });
 
   test("is refused if it is none, cut short or not a label", () => {
     for (const bad of [
       new Uint8Array(0),
-      body("a", "b").subarray(0, 14),
+      body("a", "b").subarray(0, 15),
       body("", "b"),
       body("a", "b c"),
       body("a".repeat(256), "b"),
@@ -535,15 +541,15 @@ describe("identity", () => {
     }
   });
 
-  test("a lease token has its zone above the server's 64 bits", () => {
-    const token = new Uint8Array([...Array(8).fill(0xff), 2, 0, 0, 0]);
-    expect(decodeLeaseToken(token)).toBe((3n << 64n) - 1n);
+  test("a lease token is 64 bits of the server's", () => {
+    const token = new Uint8Array([...Array(7).fill(0xff), 2]);
+    expect(decodeLeaseToken(token)).toBe((3n << 56n) - 1n);
     expect(() => decodeLeaseToken(token.subarray(4))).toThrow(DecodeError);
-    // Which it is sent without.
-    const f = encodeLeaseSetFrame("k", new Uint8Array(0), 3n << 64n, 0, 0);
-    expect([...f.subarray(HEADER_LEN, HEADER_LEN + 8)]).toEqual(
-      Array(8).fill(0),
-    );
+    const f = encodeLeaseSetFrame("k", new Uint8Array(0), 3n << 56n, 0, 0);
+    expect([...f.subarray(HEADER_LEN, HEADER_LEN + 8)]).toEqual([
+      ...Array(7).fill(0),
+      3,
+    ]);
   });
 });
 
