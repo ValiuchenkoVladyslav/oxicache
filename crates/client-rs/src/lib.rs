@@ -71,11 +71,16 @@
 //! that server fails with that error (until discovery replaces it). Status, encoding and decoding
 //! errors are the call's alone; the connection stays.
 //!
+//! A `set`, `del`, `getdel` or `expire` that failed so may have been made without
+//! the other servers hearing of it, so the client has the key deleted by another
+//! server before it answers. The answer of a `del` is then that one's.
+//!
 //! A server that cannot be reached is not asked for anything until a ping finds
-//! it back ([`Failover`]). Another zone answers for its keys, and what it missed
-//! is deleted in every zone before it is used again; see [`Cluster`]. The servers
-//! are a list, or what a DNS name answers ([`Cluster::discover`]): SRV records
-//! ([`Dns`], `srv` with the `dns` feature) or addresses.
+//! it back ([`Failover`]), and the next one of its zone takes its keys. A client
+//! uses one zone, its home, and another only while home is down; see [`Cluster`].
+//! The servers of a zone are a list, or what a DNS name answers
+//! ([`Cluster::discover`]): SRV records ([`Dns`], `srv` with the `dns` feature) or
+//! addresses.
 //!
 //! [`Cluster::builder`] has the settings: those of the cluster are its
 //! methods, and those of each server's connection, such as [`Tls`] for one
@@ -84,8 +89,9 @@
 //! The `tracing` feature (off by default) emits connection-lifecycle events
 //! under the `oxicache_client` target: connects at DEBUG, reconnects at INFO,
 //! failed attempts and their backoff at WARN, fatal errors at ERROR,
-//! keepalive pings at TRACE. A cluster's DNS lookups that fail are WARN, and
-//! the servers they add or remove INFO. Requests are never traced.
+//! keepalive pings at TRACE. DNS lookups that fail are WARN, and the servers
+//! they add or remove INFO, as is a change of zones; servers that are refused,
+//! and that no zone is up, are ERROR. Requests are never traced.
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -110,16 +116,19 @@ mod cluster;
 pub mod cmd;
 mod dns;
 mod lz4;
-mod missed;
+mod node;
 mod ring;
 mod route;
+mod zone;
 
-pub use cluster::{Builder, Cluster, Confirm, Failover, Servers};
+pub use cluster::{Builder, Cluster};
 pub use cmd::{Bucket, Get, Incr, Set, TakeTokens, Tokens};
 pub use dns::Dns;
+pub use node::Failover;
 pub use oxicache_wire::{DecodeError, Status};
 pub use rustls;
 pub use rustls_pki_types::ServerName;
+pub use zone::{Servers, Zones};
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -160,14 +169,9 @@ pub enum Error {
     /// [`route`](TakeTokens::route) keeps its buckets together.
     #[error("taking from {0} buckets at once in a zone of several servers needs a route")]
     NoRoute(usize),
-    /// Fewer zones than [`Builder::confirm`] asks for have confirmed a write or
-    /// delete. It was made in those that did, and can be asked for again.
-    #[error("not confirmed by {}", .0.join(", "))]
-    Unconfirmed(
-        /// The zones that did not confirm it, by name, and the address of any
-        /// server that never said which zone it is in.
-        Vec<String>,
-    ),
+    /// Too few servers are up in every zone; see [`Failover::min_up`].
+    #[error("no zone of the cluster is up")]
+    NoZone,
     #[error("reading {}: {source}", path.display())]
     Pem {
         path: std::path::PathBuf,
@@ -929,9 +933,6 @@ struct Inner {
     who: RwLock<Option<Who>>,
     /// Told when that is someone new.
     news: Arc<Notify>,
-    /// The shortest an AUTH or a ping took, in microseconds; `u64::MAX` if
-    /// none was answered yet.
-    fastest: AtomicU64,
 }
 
 impl Drop for Inner {
@@ -1013,12 +1014,11 @@ impl Inner {
     /// Record how an attempt ended.
     fn settle(
         &self,
-        outcome: std::result::Result<(Arc<Conn>, Identity, Duration), Failure>,
+        outcome: std::result::Result<(Arc<Conn>, Identity), Failure>,
     ) -> std::result::Result<Arc<Conn>, Failure> {
         let mut backoff = self.backoff.lock();
         match outcome {
-            Ok((conn, identity, took)) => {
-                self.answered_in(took);
+            Ok((conn, identity)) => {
                 #[cfg(feature = "tracing")]
                 let (name, zone) = (identity.name.clone(), identity.zone.clone());
                 conn.who.store(self.identified(identity), Ordering::Relaxed);
@@ -1085,9 +1085,8 @@ async fn reconnect(inner: Weak<Inner>, mut turn: Turn) {
         let conn = Conn::connect(&addr, &tcp, &setbacks)
             .await
             .map_err(Failure::of)?;
-        let start = Instant::now();
         let identity = conn.auth(&addr, &tcp.token).await?;
-        Ok((conn, identity, start.elapsed()))
+        Ok((conn, identity))
     };
     let opened = opened.await;
     let Some(inner) = inner.upgrade() else { return };
@@ -1136,11 +1135,6 @@ impl Inner {
         });
         number
     }
-
-    fn answered_in(&self, took: Duration) {
-        let micros = u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
-        self.fastest.fetch_min(micros, Ordering::Relaxed);
-    }
 }
 
 impl Client {
@@ -1164,7 +1158,6 @@ impl Client {
                 failed_at: Mutex::new((Instant::now(), false)),
                 who: RwLock::new(who),
                 news,
-                fastest: AtomicU64::new(u64::MAX),
             }),
         }
     }
@@ -1192,20 +1185,9 @@ impl Client {
             name: name.into(),
             zone: zone.into(),
             instance,
+            has_log: true,
             version: "".into(),
         });
-    }
-
-    /// Have it answered in that time.
-    #[cfg(test)]
-    pub(crate) fn took(&self, took: Duration) {
-        self.inner.answered_in(took);
-    }
-
-    /// The shortest an AUTH or a ping took, in microseconds; `u64::MAX` if
-    /// none was answered.
-    pub(crate) fn fastest(&self) -> u64 {
-        self.inner.fastest.load(Ordering::Relaxed)
     }
 
     /// How many times the connection has been re-established.
@@ -1336,17 +1318,10 @@ impl Client {
     /// Round-trip an empty request; resolves once the server has answered.
     pub(crate) async fn ping(&self) -> Result<()> {
         let started = self.start(None, Op::Ping, Body::copy(&[]));
-        let start = Instant::now();
-        let connects = self.inner.connects.load(Ordering::Relaxed);
         match self.finish(started, None, Op::Ping, false).await {
-            Ok(answer) => answer?,
+            Ok(answer) => answer.map(drop),
             Err(Moved(_)) => unreachable!("meant for whoever is there"),
-        };
-        // One that had to connect first says nothing about the way there.
-        if self.inner.connects.load(Ordering::Relaxed) == connects {
-            self.inner.answered_in(start.elapsed());
         }
-        Ok(())
     }
 }
 
@@ -1629,28 +1604,19 @@ pub enum Lease<V> {
 }
 
 /// The token of a lease [`Get::lease`] won, which
-/// [`Set::lease`] hands back to store the refill. It knows the zone that gave
-/// the lease, which is the one that can take it back.
+/// [`Set::lease`] hands back to store the refill.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct LeaseToken {
-    token: u64,
-    /// The hash of the zone's name, as the ring takes it.
-    zone: u32,
-}
+pub struct LeaseToken(u64);
 
 impl LeaseToken {
-    /// The token as a number: what the wire carries in the low 64 bits, and
-    /// the zone above them. The TypeScript client's is the same.
-    pub fn get(self) -> u128 {
-        u128::from(self.token) | u128::from(self.zone) << 64
+    /// The token as a number.
+    pub fn get(self) -> u64 {
+        self.0
     }
 
     /// A token from its number, as [`get`](Self::get) gave it.
-    pub fn new(token: u128) -> Self {
-        Self {
-            token: token as u64,
-            zone: (token >> 64) as u32,
-        }
+    pub fn new(token: u64) -> Self {
+        Self(token)
     }
 }
 
@@ -1658,13 +1624,7 @@ impl<V: DeserializeOwned> Lease<V> {
     fn reply(status: Status, body: Bytes) -> Result<Self> {
         match status {
             Status::Ok => Ok(Self::Hit(lz4::decode(&body)?)),
-            // `route` put the zone behind the token the server gave.
-            Status::Lease => {
-                let (token, zone) = body.split_last_chunk().unwrap_or((&[], &[0; 4]));
-                let token = wire::lease_token(token)?;
-                let zone = u32::from_le_bytes(*zone);
-                Ok(Self::Won(LeaseToken { token, zone }))
-            }
+            Status::Lease => Ok(Self::Won(LeaseToken(wire::lease_token(&body)?))),
             Status::Retry => Ok(Self::Wait(Duration::from_millis(u64::from(
                 wire::retry_ms(&body)?,
             )))),

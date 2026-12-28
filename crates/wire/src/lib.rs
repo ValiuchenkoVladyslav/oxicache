@@ -260,6 +260,9 @@ pub struct Identity {
     /// Drawn at random when the process starts, so that one server at two
     /// addresses can be told from two servers with one name.
     pub instance: u64,
+    /// Whether it writes updates to an invalidation log. Without one the
+    /// other servers never hear of them, so there can be only one zone.
+    pub has_log: bool,
     /// The server's version, for people to read.
     pub version: Box<str>,
 }
@@ -269,6 +272,7 @@ impl Identity {
     pub fn encode(&self) -> Bytes {
         let mut out = BytesMut::new();
         out.put_u64_le(self.instance);
+        out.put_u8(self.has_log.into());
         put_set_key(&mut out, self.name.as_bytes());
         put_set_key(&mut out, self.zone.as_bytes());
         out.put_slice(self.version.as_bytes());
@@ -283,12 +287,14 @@ impl Identity {
             _ => Err(DecodeError::Anonymous),
         };
         let (instance, rest) = split_u64(body)?;
+        let (&[log], rest) = split_array(rest)?;
         let (name, rest) = set_body(rest)?;
         let (zone, version) = set_body(rest)?;
         Ok(Self {
             name: label(name)?,
             zone: label(zone)?,
             instance,
+            has_log: log != 0,
             version: String::from_utf8_lossy(version).into(),
         })
     }
@@ -968,10 +974,16 @@ mod tests {
             name: "cache-a-0".into(),
             zone: "eu/1:a".into(),
             instance: u64::MAX - 1,
+            has_log: true,
             version: "0.1.0".into(),
         };
         let body = id.encode();
         assert_eq!(Identity::decode(&body), Ok(id.clone()));
+        let without = Identity {
+            has_log: false,
+            ..id.clone()
+        };
+        assert_eq!(Identity::decode(&without.encode()), Ok(without));
         for cut in 0..body.len() - id.version.len() {
             assert!(Identity::decode(&body[..cut]).is_err(), "{cut}");
         }

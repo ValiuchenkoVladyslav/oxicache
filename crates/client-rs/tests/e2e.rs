@@ -594,14 +594,13 @@ async fn in_flight_calls_are_retried_once() {
     assert_eq!(c.reconnects(), 1);
 }
 
-/// A write or delete the server may have applied is not repeated on the
-/// next connection: a repeated DEL would answer "not found" for the key its
-/// first copy removed.
+/// What the server may have done is not done again on the next connection: a
+/// repeated INCR would count twice.
 #[tokio::test]
 async fn sent_writes_are_not_repeated() {
     let fake = hangs_up_once().await;
     let c = connect(fake.addr, Tcp::new("t")).await.unwrap();
-    let err = c.del("a").await.unwrap_err();
+    let err = c.incr("a", 1).await.unwrap_err();
     assert!(matches!(err, Error::Closed), "{err}");
     assert_eq!(fake.accepts(), 1, "not re-issued");
     // Nor is a take, which may have taken its tokens.

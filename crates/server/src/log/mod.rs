@@ -1,18 +1,18 @@
 //! The invalidation log: how servers that never talk to each other learn that
 //! a key they hold a copy of has changed elsewhere.
 //!
-//! There are three logs in the broker ([`nats`] or [`kafka`]). The *general* one
+//! There are three logs in the broker (`nats` or `kafka`). The *general* one
 //! has the hash of every key that was updated, and all servers read it. The
 //! *zone* log has those of keys that were filled while a server of the zone was
 //! away, and the *state* log says which are; both are read within the zone. A
 //! server deletes what it reads the hash of, unless it wrote the entry itself.
 //!
-//! No operation waits for any of this: a worker puts a hash in the [`outbox`]
+//! No operation waits for any of this: a worker puts a hash in the `outbox`
 //! and goes on. One thread, `oxicache-log`, sends and reads, on a runtime of its
-//! own. It does so in *sessions* ([`session`]), each over one connection to the
+//! own. It does so in *sessions* (`driver`), each over one connection to the
 //! broker and ended by the first thing that goes wrong. Before a session uses
 //! anything it reads, and every second after, it compares what it has read with
-//! what there is ([`Reading::check`]), so that nothing is missed however the
+//! what there is (`Reading::check`), so that nothing is missed however the
 //! connection or the broker failed.
 
 mod driver;

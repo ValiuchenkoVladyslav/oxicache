@@ -125,6 +125,7 @@ impl Options {
                 name: format!("server-{instance:016x}").into(),
                 zone: "a".into(),
                 instance,
+                has_log: false,
                 version: env!("CARGO_PKG_VERSION").into(),
             },
             idle_timeout: Some(DEFAULT_IDLE_TIMEOUT),
@@ -145,8 +146,9 @@ impl Options {
         self
     }
 
-    /// Write updates to `log`.
+    /// Write updates to `log`, and tell clients whether there is one.
     pub fn log(mut self, log: Option<Arc<Log>>) -> Self {
+        self.identity.has_log = log.is_some();
         self.log = log;
         self
     }
@@ -416,6 +418,7 @@ impl Shared {
             name,
             zone,
             instance,
+            has_log,
             ..
         } = &opts.identity;
         for label in [name, zone] {
@@ -424,8 +427,10 @@ impl Shared {
             }
         }
         opts.workers.size_for(cache.stats().capacity);
-        let server_header =
-            format!("\r\noxicache-server: name={name}; zone={zone}; instance={instance:016x}");
+        let log = u8::from(*has_log);
+        let server_header = format!(
+            "\r\noxicache-server: name={name}; zone={zone}; instance={instance:016x}; log={log}"
+        );
         Ok(Arc::new(Self {
             cache,
             token: opts.token,
@@ -3073,6 +3078,7 @@ mod tests {
             name: "cache-0".into(),
             zone: "eu-1a".into(),
             instance: 7,
+            has_log: false,
             version: "1.2.3".into(),
         }
     }
@@ -3808,7 +3814,11 @@ mod tests {
 
     async fn auth(c: &mut (impl AsyncReadExt + AsyncWriteExt + Unpin)) {
         send(c, Op::Auth, b"t").await;
-        assert_eq!(reply(c).await, (Status::Ok, who().encode().to_vec()));
+        let (status, body) = reply(c).await;
+        let got = Identity::decode(&body).unwrap();
+        // Which it has in few of the tests.
+        let has_log = got.has_log;
+        assert_eq!((status, got), (Status::Ok, Identity { has_log, ..who() }));
     }
 
     /// A connection to `s` past its AUTH.

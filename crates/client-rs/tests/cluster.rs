@@ -1229,6 +1229,7 @@ async fn a_unix_socket_that_is_gone_is_a_refusal() {
         .failover(Failover {
             failures: 100.try_into().unwrap(),
             retry: Duration::from_secs(60),
+            ..Failover::default()
         })
         .connect()
         .await

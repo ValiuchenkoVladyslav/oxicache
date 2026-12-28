@@ -262,6 +262,7 @@ mod tests {
     use oxicache_wire as wire;
 
     use super::*;
+    use crate::log::Log;
     use crate::tcp::{Options, Running, Server};
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
     use tokio::net::TcpStream;
@@ -394,10 +395,12 @@ mod tests {
     /// On every answer, whether the API or the HTTP server under it made it.
     #[tokio::test]
     async fn every_response_names_the_server() {
-        let opts = opts().identity("cache-0", "eu-1a");
+        let log = Arc::new(Log::for_tests(false));
+        let opts = opts().identity("cache-0", "eu-1a").log(Some(log));
         let instance = opts.identity.instance;
-        let want =
-            format!("\r\noxicache-server: name=cache-0; zone=eu-1a; instance={instance:016x}\r\n");
+        let want = format!(
+            "\r\noxicache-server: name=cache-0; zone=eu-1a; instance={instance:016x}; log=1\r\n"
+        );
         let s = server_with(opts);
         let auth = "authorization: Bearer s3cret\r\n";
         for (status, req) in [

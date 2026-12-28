@@ -1,7 +1,6 @@
-//! DNS as the source of a cluster's servers: what is looked up ([`Dns`]),
-//! and which addresses an answer adds to the cluster or takes out of it
-//! ([`Members`]). [`Cluster::discover`](crate::Cluster::discover) puts the
-//! two on a timer.
+//! DNS as the source of a zone's servers: what is looked up ([`Dns`]),
+//! and which addresses an answer adds to a zone or takes out of it
+//! ([`Members`]). `src/zone.rs` puts the two on a timer.
 //!
 //! The TypeScript client's `src/dns.ts` and `src/discovery.ts` follow the
 //! same rules, so that clients of one cluster end up with the same servers.
@@ -26,12 +25,11 @@ const REFRESH_MAX: Duration = Duration::from_secs(365 * 24 * 3600);
 #[cfg(feature = "dns")]
 const TTL_MAX: Duration = Duration::from_secs(300);
 
-/// A DNS name whose records are the servers of a cluster, for
-/// [`Cluster::discover`](crate::Cluster::discover).
+/// A DNS name whose records are the servers of a zone, for
+/// [`Cluster::discover`](crate::Cluster::discover) and [`Zones`](crate::Zones).
 ///
-/// It only says where they are. What they are called and which zone they are
-/// in, they say themselves, so one name does for all the zones there are:
-/// on Kubernetes, one headless Service over the pods of every zone.
+/// It only says where they are. What they are called, they say themselves. Every
+/// zone has a name of its own: on Kubernetes, a headless Service over its pods.
 /// `Dns::srv` (with the `dns` feature) reads SRV records, which name a host
 /// and a port each; [`Dns::host`] reads address records, for servers that all
 /// use one port.
@@ -257,7 +255,7 @@ async fn srv(name: &str, nameserver: Option<std::net::SocketAddr>) -> io::Result
     Ok((servers, Some(ttl)))
 }
 
-/// Where the servers of the cluster are, each with the scheduled answers in a
+/// Where the servers of a zone are, each with the scheduled answers in a
 /// row it has been missing from.
 pub(crate) struct Members {
     known: BTreeMap<Addr, u32>,

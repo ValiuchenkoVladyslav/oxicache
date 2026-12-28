@@ -10,7 +10,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
-use oxicache_client::{Cluster, Dns, Error};
+use oxicache_client::{Cluster, Dns, Error, Failover, Zones};
 use oxicache_server::Options;
 use oxicache_wire::{Op, Status};
 use parking_lot::Mutex;
@@ -20,7 +20,7 @@ use tokio::sync::oneshot;
 
 use common::{
     Line, Served, after_one, alike, any, direct, find_key, frame, line, listen, read_request,
-    refused, serve, serve_as, serve_at, slow, until, who_is,
+    serve, serve_as, serve_at, until, who_is,
 };
 
 const NAME: &str = "_oxicache._tcp.cache.test";
@@ -87,6 +87,10 @@ impl NameServer {
     fn dns(&self) -> Dns {
         Dns::srv(NAME).nameserver(self.addr)
     }
+}
+
+fn ports_of(servers: &[&Served]) -> Vec<u16> {
+    servers.iter().map(|s| s.addr().port()).collect()
 }
 
 fn ports(servers: &[&Served]) -> Records {
@@ -370,11 +374,9 @@ async fn stuck_server(hang_up: oneshot::Receiver<()>) -> u16 {
 async fn a_cluster_of_servers_that_never_answered_fails_calls() {
     let (hang_up, told) = oneshot::channel();
     let stuck = stuck_server(told).await;
-    let other = serve_at(any(), "b");
-    let both = vec![stuck, other.addr().port()];
-    let ns = NameServer::start(Records::Ports(both, 3600)).await;
+    let ns = NameServer::start(Records::Ports(vec![stuck], 3600)).await;
     let dns = ns.dns().refresh(TICK).remove_after(NonZeroU32::MIN);
-    let c = alike(dns).zone("a").connect().await.unwrap();
+    let c = alike(dns).connect().await.unwrap();
     // The first fills the way, so that the second is not sent.
     let set = |key: &'static str, value: String| {
         let c = c.clone();
@@ -386,13 +388,13 @@ async fn a_cluster_of_servers_that_never_answered_fails_calls() {
     tokio::time::sleep(TICK).await;
     let down = serve().stop().await;
     ns.set(Records::Ports(vec![down.port()], 3600));
-    until(|| c.zones().is_empty()).await;
+    until(|| !format!("{c:?}").contains("stuck")).await;
     hang_up.send(()).unwrap();
     sent.await.unwrap().unwrap_err();
     let err = unsent.await.unwrap().unwrap_err();
-    assert!(matches!(err, Error::Identity(_)), "{err:?}");
+    assert!(matches!(err, Error::NoZone), "{err:?}");
     let err = c.get::<u8>("k").await.unwrap_err();
-    assert!(matches!(err, Error::Identity(_)), "{err:?}");
+    assert!(matches!(err, Error::NoZone), "{err:?}");
     assert_eq!(c.node_for("k"), "");
 }
 
@@ -412,117 +414,95 @@ async fn lookups_end_with_the_cluster() {
     assert_eq!(ns.asked(), asked);
 }
 
-/// The home zone is there as long as its servers are listed, also while they
-/// refuse the token: nothing is decided in the next one meanwhile.
+/// Every zone has a name of its own. The one the client is in is looked up, and home
+/// while that is another.
 #[tokio::test]
-async fn a_server_that_refuses_the_token_keeps_its_zone() {
-    let in_zone = |addr, name, zone, token: &str| {
-        Served::bind_as(addr, name, zone, Options::new(token.as_bytes().to_vec()))
-    };
-    let home = in_zone(any(), "keeps-a", "a", "t");
-    let other = in_zone(any(), "keeps-b", "b", "t");
-    let ns = NameServer::of(&[&home, &other]).await;
-    let c = Cluster::discover(ns.dns().refresh(TICK), "t")
-        .await
-        .unwrap();
-    assert!(c.set("lock", 1).if_absent().await.unwrap());
-    let addr = home.stop().await;
-    let home = in_zone(addr, "keeps-a", "a", "another");
-    let is_refused = async || {
-        let set = c.set("other", 1).if_absent().await;
-        set.is_err_and(|e| refused(&e, Status::Unauthorized))
-    };
-    let start = std::time::Instant::now();
-    while !is_refused().await {
-        assert!(start.elapsed() < Duration::from_secs(10));
-    }
-    // Replaced by now, more than once.
-    ns.asked_again(4).await;
-    assert_eq!(c.zones(), ["a", "b"]);
-    assert!(is_refused().await);
-    let copy = direct(other.addr()).await.get::<i32>("other").await;
-    assert_eq!(copy.unwrap(), None);
-    // And it is let back in once it takes the token.
-    let addr = home.stop().await;
-    let _home = in_zone(addr, "keeps-a", "a", "t");
-    let start = std::time::Instant::now();
-    while !matches!(c.set("other", 1).if_absent().await, Ok(true)) {
-        assert!(start.elapsed() < Duration::from_secs(20));
-        tokio::time::sleep(TICK).await;
-    }
-}
-
-/// A server that was off the records while keys changed was used as soon as it was
-/// back, and gave out what it had kept.
-#[tokio::test]
-async fn a_server_that_joins_again_is_told_before_it_is_used() {
+async fn each_zone_has_its_own_name() {
     let (a, b) = (serve_at(any(), "a"), serve_at(any(), "b"));
-    let (via, set) = line(b.addr()).await;
-    let via = slow(via, Duration::from_millis(200)).await;
-    let records = |ports: &[u16]| Records::Ports(ports.to_vec(), 3600);
-    let ns = NameServer::start(records(&[a.addr().port(), via.port()])).await;
-    let dns = ns.dns().refresh(TICK).remove_after(NonZeroU32::MIN);
-    let c = alike(dns)
-        .zone("b")
-        .failover(after_one(NEVER))
-        .connect()
-        .await
-        .unwrap();
-    c.set("k", "old").await.unwrap();
-    c.flush().await;
-    set.send_replace(Line::Cut);
-    while c.live().len() > 1 {
-        let _ = c.get::<String>("nothing").await;
-    }
-    c.del("k").await.unwrap();
-    ns.set(records(&[a.addr().port()]));
-    until(|| !format!("{c:?}").contains(&b.name)).await;
+    let (first, second) = (NameServer::of(&[&a]).await, NameServer::of(&[&b]).await);
+    let zones = Zones::new()
+        .zone("a", first.dns().refresh(TICK))
+        .zone("b", second.dns().refresh(TICK));
+    let policy = Failover {
+        home_after: Duration::ZERO,
+        ..after_one(TICK)
+    };
+    let c = alike(zones).failover(policy).connect().await.unwrap();
+    assert_eq!((c.zone(), live(&c)), ("a", names(&[&a])));
+    first.asked_again(2).await;
+    assert_eq!(second.asked(), 0, "nobody needs it");
 
-    set.send_replace(Line::Up);
-    ns.set(records(&[a.addr().port(), via.port()]));
-    // At the first moment it is used.
-    while c.live().len() < 2 {
-        tokio::task::yield_now().await;
-    }
-    assert_eq!(c.get::<String>("k").await.unwrap(), None);
+    a.stop().await;
+    until_in(&c, "b").await;
+    assert_eq!(live(&c), names(&[&b]));
+    second.asked_again(2).await;
+    // It is at another address, and the client goes home there.
+    let a = serve_at(any(), "a");
+    first.set(Records::Ports(ports_of(&[&a]), 0));
+    until_in(&c, "a").await;
+    assert_eq!(live(&c), names(&[&a]));
+    // The other zone is not in use any more.
+    tokio::time::sleep(TICK).await;
+    let asked = second.asked();
+    tokio::time::sleep(TICK * 5).await;
+    assert_eq!(second.asked(), asked);
 }
 
-/// A write that failed on the way to the address where a server was is one that
-/// it missed: only the one at that address was looked at, and that is down for good.
+/// A zone that DNS does not know now is where it was when it last did.
 #[tokio::test]
-async fn a_server_is_told_at_its_new_address_what_was_lost_at_the_old() {
+async fn a_zone_is_found_without_its_name() {
+    let (a, b) = (serve_at(any(), "a"), serve_at(any(), "b"));
+    let (first, second) = (NameServer::of(&[&a]).await, NameServer::of(&[&b]).await);
+    let zones = Zones::new()
+        .zone("a", first.dns().refresh(TICK))
+        .zone("b", second.dns().refresh(TICK));
+    let policy = Failover {
+        home_after: Duration::ZERO,
+        ..after_one(TICK)
+    };
+    let c = alike(zones).home("b").failover(policy).connect().await;
+    let c = c.unwrap();
+    let addr = b.stop().await;
+    until_in(&c, "a").await;
+    let b = serve_at(addr, "b");
+    until_in(&c, "b").await;
+    // The client was in a before, and not since.
+    first.set(Records::NxDomain);
+    b.stop().await;
+    until_in(&c, "a").await;
+}
+
+async fn until_in(c: &Cluster, zone: &str) {
+    let start = std::time::Instant::now();
+    while c.get::<i32>("nothing").await.is_err() || c.zone() != zone {
+        assert!(start.elapsed() < Duration::from_secs(20), "in {}", c.zone());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// An update that failed on the way to the address where a server was: the one at
+/// its new address is asked to make up for it, if there is no other.
+#[tokio::test]
+async fn an_update_lost_at_the_old_address_is_made_up_for_at_the_new() {
     let a = serve();
     let (old, set) = line(a.addr()).await;
     let (new, _set) = line(a.addr()).await;
     let ns = NameServer::start(Records::Ports(vec![old.port()], 3600)).await;
     let dns = ns.dns().refresh(TICK).remove_after(NonZeroU32::MIN);
-    let c = alike(dns)
-        .failover(after_one(NEVER))
-        .connect()
-        .await
-        .unwrap();
+    let c = alike(dns).failover(after_one(NEVER)).connect().await;
+    let c = c.unwrap();
     c.set("k", "old").await.unwrap();
     set.send_replace(Line::Hung);
     // Its caller is slow to find out what comes of it.
     let mut write = std::pin::pin!(async { c.set("k", "new").await });
     let waited = tokio::time::timeout(TICK, &mut write).await;
     waited.unwrap_err();
-    let mut lost = std::pin::pin!(async { c.set("other", 1).await });
-    let waited = tokio::time::timeout(TICK, &mut lost).await;
-    waited.unwrap_err();
     ns.set(Records::Ports(vec![new.port()], 3600));
     // The old way leads nowhere.
     let get = || tokio::time::timeout(TICK, c.get::<String>("nothing"));
     while !matches!(get().await, Ok(Ok(None))) {}
+    assert_eq!(c.get::<String>("k").await.unwrap().unwrap(), "old");
     set.send_replace(Line::Cut);
-    lost.await.unwrap_err();
-    let direct = direct(a.addr()).await;
-    // By now what is known to be missed was told.
-    tokio::time::sleep(TICK * 3).await;
     write.await.unwrap_err();
-    let start = std::time::Instant::now();
-    while direct.get::<String>("k").await.unwrap().is_some() {
-        assert!(start.elapsed() < Duration::from_secs(10), "it is not told");
-        tokio::time::sleep(TICK).await;
-    }
+    assert_eq!(c.get::<String>("k").await.unwrap(), None);
 }

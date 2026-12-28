@@ -6,13 +6,13 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use oxicache_client::{Builder, Cluster, Error, Failover, ServerName, Servers, Tcp, Tls};
+use oxicache_client::{Builder, Cluster, Error, Failover, ServerName, Tcp, Tls, Zones};
 use oxicache_server::{Cache, Options, Running, Server, tls};
-use oxicache_wire::{self as wire, Identity, Status};
+use oxicache_wire::{self as wire, Identity, Op, Status};
 use parking_lot::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -24,9 +24,12 @@ static NAMES: LazyLock<Mutex<HashMap<SocketAddr, String>>> = LazyLock::new(Mutex
 const SERVER_PEM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/tls/server.pem");
 pub const CA_PEM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/tls/ca.pem");
 
-/// The options of a server that takes the token `t`.
+/// The options of a server that takes the token `t`. It says that it has a log,
+/// which it takes to be one of several zones, though it has none.
 pub fn opts() -> Options {
-    Options::new("t")
+    let mut opts = Options::new("t");
+    opts.identity.has_log = true;
+    opts
 }
 
 /// The same, over TLS.
@@ -69,7 +72,17 @@ impl Served {
     }
 
     pub fn bind_as(addr: SocketAddr, name: &str, zone: &str, opts: Options) -> Self {
-        let server = Server::bind(addr, cache(1, 1), opts.identity(name, zone))
+        Self::bind(addr, name, zone, opts, cache(1, 1))
+    }
+
+    pub fn bind(
+        addr: SocketAddr,
+        name: &str,
+        zone: &str,
+        opts: Options,
+        cache: Arc<Cache>,
+    ) -> Self {
+        let server = Server::bind(addr, cache, opts.identity(name, zone))
             .unwrap()
             .start();
         let addr = server.local_addr();
@@ -124,9 +137,20 @@ pub fn addr_of(name: &str) -> SocketAddr {
     real.unwrap_or_else(|| name.parse().unwrap())
 }
 
+/// What the server at `addr` is called.
+pub fn name_at(addr: SocketAddr) -> String {
+    NAMES.lock()[&addr].clone()
+}
+
 /// The builder of servers that all take the token `t`.
-pub fn alike(servers: impl Into<Servers>) -> Builder {
-    Cluster::builder(servers, |_, _| Tcp::new("t"))
+pub fn alike(zones: impl Into<Zones>) -> Builder {
+    Cluster::builder(zones, |_, _| Tcp::new("t"))
+}
+
+/// Zones of these names and servers, in this order.
+pub fn zones(of: &[(&str, &[SocketAddr])]) -> Zones {
+    of.iter()
+        .fold(Zones::new(), |all, (name, addrs)| all.zone(*name, *addrs))
 }
 
 /// Drops a server after one failure and tries it again after `retry`.
@@ -134,6 +158,7 @@ pub fn after_one(retry: Duration) -> Failover {
     Failover {
         failures: NonZeroU32::MIN,
         retry,
+        ..Failover::default()
     }
 }
 
@@ -168,10 +193,16 @@ pub fn who(addr: SocketAddr) -> Vec<u8> {
 }
 
 pub fn who_is(name: &str, zone: &str, instance: u64) -> Vec<u8> {
+    who_has(name, zone, instance, true)
+}
+
+/// The same of one that has a log, or not.
+pub fn who_has(name: &str, zone: &str, instance: u64, has_log: bool) -> Vec<u8> {
     let identity = Identity {
         name: name.into(),
         zone: zone.into(),
         instance,
+        has_log,
         version: "0".into(),
     };
     frame(Status::Ok, &identity.encode())
@@ -200,6 +231,65 @@ where
     addr
 }
 
+/// A scripted server of that name and zone, and all it was asked but for AUTH and
+/// PING: each item's op and key. It answers `Ok`, unless `hangs_up` says to end the
+/// connection instead.
+pub async fn recorder(
+    name: &'static str,
+    zone: &'static str,
+    has_log: bool,
+    hangs_up: impl Fn(Op) -> bool + Clone + Send + 'static,
+) -> (SocketAddr, Asked) {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let instance = NEXT.fetch_add(1, Relaxed);
+    let asked = Asked::default();
+    let record = asked.clone();
+    let addr = scripted(move |mut socket| {
+        let (record, hangs_up) = (record.clone(), hangs_up.clone());
+        async move {
+            while let Some((op, body)) = read_request(&mut socket).await {
+                let op = Op::from_u8(op).unwrap();
+                let one = |&(op, item): &(u8, &[u8])| {
+                    let key = String::from_utf8_lossy(wire::key_of(op, item));
+                    (Op::from_u8(op).unwrap(), key.into_owned())
+                };
+                let reply = match op {
+                    Op::Auth => who_has(name, zone, instance, has_log),
+                    Op::Ping => frame(Status::Ok, b""),
+                    _ => {
+                        let items: Vec<_> = match op {
+                            Op::Batch => wire::frames(&body).unwrap().collect(),
+                            _ => vec![(op as u8, &body[..])],
+                        };
+                        record.lock().extend(items.iter().map(one));
+                        if items
+                            .iter()
+                            .any(|&(op, _)| hangs_up(Op::from_u8(op).unwrap()))
+                        {
+                            return;
+                        }
+                        let ok = frame(Status::Ok, b"");
+                        match op {
+                            Op::Batch => {
+                                let mut all = (items.len() as u32).to_le_bytes().to_vec();
+                                all.extend(ok.repeat(items.len()));
+                                frame(Status::Ok, &all)
+                            }
+                            _ => ok,
+                        }
+                    }
+                };
+                socket.write_all(&reply).await.unwrap();
+            }
+        }
+    })
+    .await;
+    (addr, asked)
+}
+
+/// What a [`recorder`] was asked.
+pub type Asked = Arc<Mutex<Vec<(Op, String)>>>;
+
 /// Read one request, its op and its body; `None` once the client has gone.
 pub async fn read_request(socket: &mut TcpStream) -> Option<(u8, Vec<u8>)> {
     let mut header = [0; wire::HEADER_LEN];
@@ -218,6 +308,17 @@ pub async fn until(mut done: impl FnMut() -> bool) {
     })
     .await
     .expect("never happened");
+}
+
+/// The servers at `addrs`, each behind a way of its own.
+pub async fn lines(addrs: &[SocketAddr]) -> (Vec<SocketAddr>, Vec<watch::Sender<Line>>) {
+    let (mut vias, mut sets) = (Vec::new(), Vec::new());
+    for &addr in addrs {
+        let (via, set) = line(addr).await;
+        vias.push(via);
+        sets.push(set);
+    }
+    (vias, sets)
 }
 
 /// A way to `to` on which every answer takes `delay`.
