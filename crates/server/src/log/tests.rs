@@ -268,6 +268,29 @@ fn what_expired_unread_empties_the_cache() {
 }
 
 #[test]
+fn what_is_written_while_the_cache_is_emptied_is_not_missed() {
+    let broker = Memory::new();
+    let b = Server::start(&broker, "b", "z1");
+    b.hold(&["first", "other"]);
+    let stamp = Stamp::new(|k| b.cache.hash(k), "a").encode();
+    let entry = move |hash: u64| [&stamp[..], &hash.to_le_bytes()].concat();
+    broker.write("t-general", entry(b.cache.hash(b"first")));
+    soon("read", || !b.has("first"));
+    broker.set_down(true);
+    broker.write("t-general", entry(0));
+    broker.expire();
+    // Another server changes a key that this one has just stored.
+    let (cache, to) = (b.cache.clone(), broker.clone());
+    broker.at_end(move || {
+        cache.set(b"k", b"old").unwrap();
+        to.write("t-general", entry(cache.hash(b"k")));
+    });
+    broker.set_down(false);
+    soon("emptied", || !b.has("other"));
+    soon("deleted", || !b.has("k"));
+}
+
+#[test]
 fn a_full_queue_drops_and_counts() {
     let broker = Memory::new();
     broker.set_down(true);

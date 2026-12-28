@@ -31,6 +31,8 @@ struct World {
     era: u64,
     /// Entries are not told of, and only there for who asks.
     silent: bool,
+    /// Run before someone is told where a log ends.
+    at_end: Option<Box<dyn FnOnce() + Send>>,
     logs: HashMap<String, Entries>,
 }
 
@@ -89,6 +91,11 @@ impl Broker {
     /// Tell nobody of new entries: they are found by looking.
     pub fn set_silent(&self, silent: bool) {
         self.change(|w| w.silent = silent);
+    }
+
+    /// Run `f` once, before the next one who asks is told where a log ends.
+    pub fn at_end(&self, f: impl FnOnce() + Send + 'static) {
+        self.change(|w| w.at_end = Some(Box::new(f)));
     }
 
     /// Forget the last `n` entries of the general log.
@@ -252,6 +259,11 @@ impl Reading for Reader {
     }
 
     async fn find(&mut self, time: u64) -> Result<Mark> {
+        if time == u64::MAX
+            && let Some(f) = self.conn.with(|w| w.at_end.take())?
+        {
+            f();
+        }
         self.conn.with(|w| {
             let log = w.logs.entry(self.name.clone()).or_default();
             let before = log.kept.partition_point(|(t, _)| *t < time);

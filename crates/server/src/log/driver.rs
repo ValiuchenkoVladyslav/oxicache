@@ -222,8 +222,10 @@ async fn keys(
                 continue;
             }
             Standing::Expired => {
-                clear(shared, to);
+                // First where the log ends: what is written from then on is read, and
+                // what was before goes with the cache.
                 mark = answer(reading.find(u64::MAX)).await?;
+                clear(shared, to);
                 continue;
             }
         };

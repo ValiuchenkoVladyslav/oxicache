@@ -4,6 +4,7 @@
 mod common;
 
 use std::collections::HashMap;
+use std::fmt::Debug;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
@@ -13,6 +14,7 @@ use oxicache_server::log::memory::Broker as Memory;
 use oxicache_server::log::{Broker, Following, RETENTION, Settings, Starting};
 use oxicache_server::{Cache, Options};
 use parking_lot::Mutex;
+use serde::de::DeserializeOwned;
 
 use common::{Line, Served, after_one, any, direct, lines, zones};
 
@@ -55,11 +57,14 @@ const SERVERS: [(&str, &str); 5] = [
 ];
 
 /// Wait until every server has `want` under `key`, asked directly.
-async fn until_all_have(servers: &[Logged], key: &str, want: Option<&str>) {
+async fn until_all_have<T>(servers: &[Logged], key: &str, want: Option<T>)
+where
+    T: DeserializeOwned + PartialEq + Debug,
+{
     let start = Instant::now();
     for server in servers {
         let c = direct(server.served.addr()).await;
-        while c.get::<String>(key).await.unwrap().as_deref() != want {
+        while c.get::<T>(key).await.unwrap() != want {
             assert!(start.elapsed() < Duration::from_secs(10), "{want:?}");
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
@@ -84,15 +89,15 @@ async fn a_change_in_one_zone_reaches_the_others() {
         };
         assert!(c.set("k", "1").lease(token).await.unwrap());
     }
-    until_all_have(&servers, "k", Some("1")).await;
+    until_all_have(&servers, "k", Some("1".to_string())).await;
     tokio::time::sleep(TICK).await;
-    until_all_have(&servers, "k", Some("1")).await;
+    until_all_have(&servers, "k", Some("1".to_string())).await;
     // What was changed does not.
     a.set("k", "2").await.unwrap();
-    until_all_have(&servers[1..], "k", None).await;
+    until_all_have::<String>(&servers[1..], "k", None).await;
     assert_eq!(a.get::<String>("k").await.unwrap().unwrap(), "2");
     b.del("k").await.unwrap();
-    until_all_have(&servers, "k", None).await;
+    until_all_have::<String>(&servers, "k", None).await;
     // Counters are each zone's own, until one is deleted.
     for (c, by) in [(a, 5), (b, 7)] {
         assert_eq!(c.incr("n", by).await.unwrap(), by);
@@ -100,7 +105,7 @@ async fn a_change_in_one_zone_reaches_the_others() {
     tokio::time::sleep(TICK).await;
     assert_eq!(a.incr("n", 0).await.unwrap(), 5);
     a.del("n").await.unwrap();
-    until_all_have(&servers, "n", None).await;
+    until_all_have::<i64>(&servers, "n", None).await;
 }
 
 /// Readers fill the cache from the data, and writers change that and delete the
