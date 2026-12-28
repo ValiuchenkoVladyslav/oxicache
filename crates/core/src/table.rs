@@ -29,8 +29,8 @@
 //! The 64-bit key hash is split into disjoint fields: the low bits pick the
 //! home bucket, bits 32..48 are the tag, and the cache takes its shard
 //! index from the top bits, so no field is constant within a shard. The
-//! cache hands over a hash whose every bit depends on the whole key (its
-//! `spread`), so each field is even on its own, whatever the keys look like.
+//! cache hands over a hash whose every bit depends on the whole key, so each
+//! field is even on its own, whatever the keys look like.
 //!
 //! Collisions never grow the table. It doubles only when it is full (7/8
 //! of its slots); a key whose two buckets are full while the table is under
@@ -474,6 +474,27 @@ impl Table {
             }
         }
         ghost
+    }
+
+    /// An entry whose hash is `hash`, whatever its key: for the shard's writer.
+    fn find_hash(&self, hash: u64) -> Option<(&AtomicU64, u64)> {
+        let tag = tag_of(hash);
+        for b in self.pair(hash) {
+            let bucket = self.bucket(b);
+            let mut m = bucket.matches(tag);
+            while m != 0 {
+                let i = m.trailing_zeros() as usize / 2;
+                m &= m - 1;
+                let s = bucket.slot(i);
+                let w = s.load(Acquire);
+                // SAFETY: a tagged word that is no ghost is a live entry, and
+                // only the caller changes slots.
+                if w & GHOST == 0 && unsafe { entry_at(w) }.hash() == hash {
+                    return Some((s, w));
+                }
+            }
+        }
+        None
     }
 
     /// Where the word `want` is, that of an entry of `hash`: for the shard's
@@ -1017,6 +1038,15 @@ impl Index {
         let e = self.unlink(s, w, 0);
         self.step(MIGRATE_STEP, wr, guard);
         Some(Some(e))
+    }
+
+    /// Remove an entry whose hash is `hash`, returning its handle. There may be
+    /// another.
+    pub fn remove_hash(&self, wr: &mut Writer, hash: u64, guard: &Guard) -> Option<Entry> {
+        let (s, w) = self.tables(guard).find_map(|t| t.find_hash(hash))?;
+        let e = self.unlink(s, w, 0);
+        self.step(MIGRATE_STEP, wr, guard);
+        Some(e)
     }
 
     /// Remove `key` only if it still maps to exactly `entry`. For an

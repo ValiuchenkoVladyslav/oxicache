@@ -8,9 +8,9 @@ publish = false
 [workspace]
 
 [dependencies]
-# `hash-seed`: the same requests find the same buckets and evict the same
+# `repeatable`: the same requests find the same buckets and evict the same
 # entries in every run, so two builds must give the same answers.
-oxicache-core = { path = "../../crates/core", features = ["hash-seed"] }
+oxicache-core = { path = "../../crates/core", features = ["repeatable"] }
 oxicache-server = { path = "../../crates/server", features = ["bench"] }
 oxicache-wire = { path = "../../crates/wire" }
 bytes = "1"

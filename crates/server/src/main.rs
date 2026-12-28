@@ -406,7 +406,7 @@ fn save(mut cache: Arc<Cache>, snapshot: &Snapshot) -> std::io::Result<()> {
         std::thread::sleep(Duration::from_millis(1));
     };
     info!(entries = cache.len(), "saving snapshot");
-    let saved = cache.save(snapshot)?;
+    let saved = cache.save(snapshot, &[])?;
     info!(
         entries = saved.entries,
         bytes = saved.bytes,

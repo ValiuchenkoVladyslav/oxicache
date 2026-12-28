@@ -154,7 +154,7 @@ fn entries_of_every_size_come_back() {
     }
     let held = c.get(&key(5)).unwrap();
     let n = c.len();
-    let saved = c.save(&hold(&d)).unwrap();
+    let saved = c.save(&hold(&d), b"").unwrap();
     assert_eq!(saved.entries, n as u64);
     assert_eq!(std::fs::metadata(d.file()).unwrap().len(), saved.bytes);
     assert_eq!(held.value(), value(5));
@@ -203,7 +203,7 @@ fn deadlines_hold_and_the_expired_are_not_saved() {
         c.set(&key(i + 2_000), b"ever").unwrap();
     }
     c.advance(2_000);
-    assert_eq!(c.save(&hold(&d)).unwrap().entries, 2_000);
+    assert_eq!(c.save(&hold(&d), b"").unwrap().entries, 2_000);
 
     let c = load(&d, 8 << 20, 2);
     assert_eq!(c.len(), 2_000);
@@ -212,7 +212,7 @@ fn deadlines_hold_and_the_expired_are_not_saved() {
     let early = c.get(&key(1_000)).unwrap().early();
     assert_eq!(early, Ttl::with_early(1, 500).early_ms());
     assert_eq!(c.ttl(&key(2_000)), Some(None));
-    assert_eq!(c.save(&hold(&d)).unwrap().entries, 2_000);
+    assert_eq!(c.save(&hold(&d), b"").unwrap().entries, 2_000);
 
     // Expired while it was a file: loaded all the same, a miss, and
     // reclaimed by the crawler.
@@ -247,7 +247,7 @@ fn rate_limits_go_on() {
     }
     let before = c.take_tokens(&bucket).unwrap().retry_us;
     assert!(before > 3_590_000_000);
-    c.save(&hold(&d)).unwrap();
+    c.save(&hold(&d), b"").unwrap();
     let c = load(&d, 1 << 20, 4);
     let after = c.take_tokens(&bucket).unwrap().retry_us;
     // The two clocks are read a moment apart, by the millisecond.
@@ -264,7 +264,7 @@ fn the_time_a_save_takes_counts_against_ttls() {
     let c = Cache::for_tests(8 << 20, 1);
     c.set_ex(b"k", b"v", 60_000).unwrap();
     SAVE_TAKES.set(Duration::from_millis(500));
-    c.save(&hold(&d)).unwrap();
+    c.save(&hold(&d), b"").unwrap();
     SAVE_TAKES.set(Duration::ZERO);
     let left = load(&d, 8 << 20, 1).ttl(b"k").unwrap().unwrap().get();
     // 100 ms of slack for the coarse clock's ticks.
@@ -285,7 +285,7 @@ fn a_wall_clock_set_back_extends_nothing() {
         refill_us: 60_000_000,
     }];
     assert!(c.take_tokens(&bucket).unwrap().allowed());
-    c.save(&hold(&d)).unwrap();
+    c.save(&hold(&d), b"").unwrap();
     let whole = std::fs::read(d.file()).unwrap();
     let hour = Duration::from_secs(3_600);
     for ahead in [true, false] {
@@ -349,7 +349,7 @@ fn the_policy_comes_back() {
         q.target = q.capacity / 5;
     }
     let (used, len) = (c.used_bytes(), c.len());
-    c.save(&hold(&d)).unwrap();
+    c.save(&hold(&d), b"").unwrap();
 
     let c = load(&d, 4 << 20, 1);
     assert_eq!((c.used_bytes(), c.len()), (used, len));
@@ -372,7 +372,7 @@ fn the_policy_comes_back() {
             assert_eq!(q.fifo[e.queue() as usize].find(e), Some(i));
         }
     }
-    c.save(&hold(&d)).unwrap();
+    c.save(&hold(&d), b"").unwrap();
 
     // Into a smaller cache: the ones that were next to go are left out.
     let small = used / 2;
@@ -412,7 +412,7 @@ fn damaged(raw: bool, value: impl Fn(usize) -> Vec<u8>) {
     for i in 0..20_000 {
         c.set(&key(i), &value(i)).unwrap();
     }
-    c.save(&hold(&d)).unwrap();
+    c.save(&hold(&d), b"").unwrap();
     let whole = std::fs::read(d.file()).unwrap();
     let in_memory = in_memory(&File::open(d.file()).unwrap());
     for (len, some) in [
@@ -528,7 +528,7 @@ fn a_damaged_long_value_is_left_out() {
     let c = Cache::for_tests(64 << 20, 1);
     c.set(b"long", &vec![7; 3 * CHUNK + 5]).unwrap();
     c.set(b"short", b"v").unwrap();
-    c.save(&hold(&d)).unwrap();
+    c.save(&hold(&d), b"").unwrap();
     let whole = std::fs::read(d.file()).unwrap();
     let c = load(&d, 64 << 20, 1);
     assert!(c.get(b"long").unwrap().value() == vec![7; 3 * CHUNK + 5]);
@@ -598,7 +598,7 @@ fn a_smaller_cache_keeps_what_fits() {
         let e = q.pop(RECENT).unwrap();
         q.promote(e);
     }
-    c.save(&hold(&d)).unwrap();
+    c.save(&hold(&d), b"").unwrap();
     let (c, loaded) = try_load(&d, 60 << 20, 1);
     let loaded = loaded.unwrap();
     assert_eq!((loaded.entries, loaded.left_out), (1, 1));
@@ -618,7 +618,7 @@ fn an_overfull_shard_leaves_out_its_coldest() {
         c.set(&key(i), &[1; 30_000]).unwrap();
     }
     assert_eq!(c.len(), N, "just fits");
-    c.save(&hold(&d)).unwrap();
+    c.save(&hold(&d), b"").unwrap();
     let (c, loaded) = try_load(&d, 16 << 20, 16);
     let loaded = loaded.unwrap();
     assert_eq!(loaded.entries, c.len());
@@ -656,11 +656,11 @@ fn a_failed_save_leaves_nothing() {
         c
     };
     let full = OpenOptions::new().write(true).open("/dev/full").unwrap();
-    let e = fill().save_to(&full).unwrap_err();
+    let e = fill().save_to(&full, b"").unwrap_err();
     assert_eq!(e.kind(), ErrorKind::StorageFull);
     // It cannot replace a directory: the partial file goes.
     std::fs::create_dir(d.file()).unwrap();
-    fill().save(&hold(&d)).unwrap_err();
+    fill().save(&hold(&d), b"").unwrap_err();
     assert_eq!(d.files(), 1);
 }
 
@@ -674,7 +674,7 @@ fn nothing_to_save() {
     assert!(hold(&d).take().unwrap().is_none());
     assert_eq!(d.files(), 0);
     let c = Cache::for_tests(1 << 20, 2);
-    assert_eq!(c.save(&hold(&d)).unwrap().entries, 0);
+    assert_eq!(c.save(&hold(&d), b"").unwrap().entries, 0);
     assert!(load(&d, 1 << 20, 2).is_empty());
 }
 
@@ -698,7 +698,7 @@ fn counters_are_saved_as_their_values() {
         // What follows a counter is read from where its value ends.
         c.set(&[i as u8], &value(i)).unwrap();
     }
-    c.save(&hold(&d)).unwrap();
+    c.save(&hold(&d), b"").unwrap();
     let c = load(&d, 16 << 20, 1);
     assert_eq!(c.len(), 2 * counters.len());
     assert_eq!(c.get(b"bb").unwrap().value(), [0xcd, 2, 88]);
@@ -707,4 +707,36 @@ fn counters_are_saved_as_their_values() {
         assert_eq!(c.incr(key, n, 0), Ok(3 * n));
         assert!(c.ttl(key).unwrap().is_some());
     }
+}
+
+/// What the caller wants to know of a snapshot before it loads it.
+#[test]
+fn a_note_is_kept_with_it() {
+    let _alone = TESTS.lock();
+    let d = Dir::new("note");
+    for note in [&b""[..], b"where the log was", &[7; MAX_NOTE]] {
+        let c = Cache::for_tests(1 << 20, 1);
+        c.set(b"k", b"v").unwrap();
+        c.save(&hold(&d), note).unwrap();
+        let file = take(&d);
+        assert_eq!(super::note(&file).unwrap(), note);
+        let mut c = Cache::for_tests(1 << 20, 1);
+        assert_eq!(c.load(file).unwrap().entries, 1);
+    }
+    let c = Cache::for_tests(1 << 20, 1);
+    c.save(&hold(&d), &[7; MAX_NOTE + 1]).unwrap_err();
+
+    // A damaged one is an error, whichever part of it is damaged.
+    let c = Cache::for_tests(1 << 20, 1);
+    c.save(&hold(&d), b"where").unwrap();
+    let file = take(&d);
+    for at in [0, 3, 4, 8, 9, 12] {
+        let at = (NOTE_AT + at) as u64;
+        let mut b = [0];
+        file.read_exact_at(&mut b, at).unwrap();
+        file.write_all_at(&[b[0] ^ 0x81], at).unwrap();
+        super::note(&file).unwrap_err();
+        file.write_all_at(&b, at).unwrap();
+    }
+    assert_eq!(super::note(&file).unwrap(), b"where");
 }

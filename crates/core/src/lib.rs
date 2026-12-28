@@ -82,7 +82,6 @@ mod slab;
 mod table;
 
 use std::cell::Cell;
-use std::hash::{BuildHasher, Hasher};
 use std::mem::MaybeUninit;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -94,40 +93,43 @@ pub use early::MAX_WINDOW_MS;
 pub use large::in_use as large_bytes;
 pub use lease::MAX_LEASE_MS;
 use parking_lot::Mutex;
+use rapidhash::v3::{RapidSecrets, rapidhash_v3_inline};
 use run::{Keys, Shards};
 pub use shard::gcra::{Bucket, MAX_BUCKETS, MAX_FILL_US, TakeError, Tokens};
 pub use shard::incr::IncrError;
 #[cfg(unix)]
-pub use shard::snapshot::{Loaded, Saved, Snapshot};
+pub use shard::snapshot::{Loaded, MAX_NOTE, Saved, Snapshot, note};
 pub use shard::{Entry, MAX_KEY, TooLarge, Vacant, Value};
 use shard::{Lapse, Retired, Shard, deadline};
 pub use slab::{Usage as SlabUsage, flush_thread_cache, usage as slab_usage};
 pub use table::EntryRef;
 use table::{Candidate, WARM_LINES};
 
-/// Seeded at random, so that nobody outside can choose keys that collide.
-#[cfg(not(any(test, feature = "hash-seed")))]
-type KeyHash = rapidhash::fast::RandomState;
-/// The same hash, seeded at random too unless [`Cache::with_hash_seed`] says
-/// otherwise.
-#[cfg(any(test, feature = "hash-seed"))]
-type KeyHash = rapidhash::fast::SeedableState<'static>;
-
-/// Odd and without a pattern in its bits: 2^64 over the golden ratio.
-const SPREAD: u64 = 0x9E37_79B9_7F4A_7C15;
-
-/// The hash the shards and their indexes work with, made from the hasher's.
+/// What a cache makes of its seed to hash keys with.
 ///
-/// rapidhash's fast flavour does no finishing mix. For keys that share a
-/// prefix and count upwards its output can favour some shards and crowd
-/// some buckets, depending on the secrets the process drew, and keys under
-/// eight bytes that differ in length can share the whole hash. Adding the
-/// length and folding one more product makes every bit that comes out
-/// depend on every bit that went in (`docs/performance.md`, round 26).
-#[inline]
-fn spread(hash: u64, len: usize) -> u64 {
-    let wide = u128::from(hash.wrapping_add(len as u64)) * u128::from(SPREAD);
-    wide as u64 ^ (wide >> 64) as u64
+/// The hash is rapidhash v3 as published, its finishing mix included: caches
+/// with one seed give a key the same hash whatever they run on, so one can be
+/// told by its hash what to delete ([`Cache::del_hashes`]). The secrets come
+/// from the seed as well. rapidhash's own are public, and so would keys be that
+/// collide under every seed.
+struct KeyHash(RapidSecrets);
+
+impl KeyHash {
+    fn new(seed: u64) -> Self {
+        Self(RapidSecrets::seed(seed))
+    }
+
+    /// Every bit of it depends on every bit of the key, and on its length.
+    #[inline(always)]
+    fn of(&self, key: &[u8]) -> u64 {
+        rapidhash_v3_inline::<true, false, false>(key, &self.0)
+    }
+}
+
+/// A seed nobody outside knows, or they could choose keys that collide.
+fn random_seed() -> u64 {
+    use std::hash::BuildHasher;
+    std::collections::hash_map::RandomState::new().hash_one(0u64)
 }
 
 /// A cache below this capacity has the slab take and give back its memory
@@ -220,6 +222,10 @@ impl Default for Warmed<'_> {
 /// the shard's other writers.
 pub const WRITE_RUN: usize = 32;
 
+/// Entries [`Cache::del_all`] takes out of a shard in one hold of its mutex: some
+/// 50 us.
+const CLEAR_RUN: usize = 256;
+
 /// How a write expires: a TTL in milliseconds (0 for none) and, with one,
 /// an optional early refresh window. One word, so the batches of writes
 /// that carry it are no larger for it; a plain `u64` converts to a TTL
@@ -282,6 +288,17 @@ impl Ttl {
     const fn is_some(self) -> bool {
         self.as_ms() != 0
     }
+}
+
+/// What [`Cache::retime`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Retimed {
+    /// Nothing: the key is not cached.
+    Missing,
+    /// The entry goes sooner than it would have.
+    Sooner,
+    /// The entry stays as long as it would have, or longer.
+    Later,
 }
 
 /// What [`Cache::getdel_many_while`]'s `decide` answers for a key.
@@ -374,8 +391,8 @@ pub struct Cache {
     /// Added to the clock, so tests can move time forward.
     #[cfg(any(test, feature = "test-util"))]
     skew: std::sync::atomic::AtomicU64,
-    /// Made by [`with_hash_seed`](Self::with_hash_seed).
-    #[cfg(any(test, feature = "hash-seed"))]
+    /// Made by [`repeatable`](Self::repeatable).
+    #[cfg(any(test, feature = "repeatable"))]
     repeats: bool,
     /// Dropped last, once the entries are.
     _emptied: Emptied,
@@ -425,8 +442,16 @@ pub struct Stats {
 
 impl Cache {
     /// Build a cache with `capacity` bytes split across `shards` (rounded up
-    /// to a power of two) independent shards.
+    /// to a power of two) independent shards. How it hashes keys is its own
+    /// secret.
     pub fn new(capacity: NonZeroUsize, shards: NonZeroUsize) -> Self {
+        Self::with_seed(capacity, shards, random_seed())
+    }
+
+    /// A cache that hashes keys as every other with this `seed` does (see
+    /// [`hash`](Self::hash)). Whoever knows the seed can choose keys that
+    /// collide: keep it from those who choose keys.
+    pub fn with_seed(capacity: NonZeroUsize, shards: NonZeroUsize, seed: u64) -> Self {
         let n = shards.get().next_power_of_two();
         // The shard index is the top log2(n) bits of the hash and must stay
         // clear of the index's tag (bits 32..48).
@@ -441,7 +466,7 @@ impl Cache {
         slab::keep_for(capacity);
         Self {
             shards: (0..n).map(|_| Shard::new(per)).collect(),
-            hasher: KeyHash::default(),
+            hasher: KeyHash::new(seed),
             capacity,
             per_shard: AtomicUsize::new(per),
             outside: std::sync::OnceLock::new(),
@@ -459,7 +484,7 @@ impl Cache {
             ),
             #[cfg(any(test, feature = "test-util"))]
             skew: Default::default(),
-            #[cfg(any(test, feature = "hash-seed"))]
+            #[cfg(any(test, feature = "repeatable"))]
             repeats: false,
             _emptied: Emptied::new(),
         }
@@ -474,29 +499,22 @@ impl Cache {
         )
     }
 
-    /// A cache whose key hashes follow from `seed`: given the same calls on
-    /// one thread, it evicts the same entries every time, on any machine. For
-    /// that [`rebalance`](Self::rebalance) leaves out the process's peak
-    /// memory, which is the kernel's to say.
-    #[cfg(any(test, feature = "hash-seed"))]
-    pub fn with_hash_seed(capacity: NonZeroUsize, shards: NonZeroUsize, seed: u64) -> Self {
-        let mut state = seed;
-        let mut next = || {
-            state = state.wrapping_add(SPREAD);
-            spread(state ^ state >> 31, 0)
-        };
-        // Leaked: a few bytes per cache, in tests only.
-        let secrets = Box::leak(Box::new(std::array::from_fn(|_| next())));
-        let mut cache = Self::new(capacity, shards);
-        cache.hasher = KeyHash::custom(next(), secrets);
-        cache.repeats = true;
-        cache
+    /// A cache with this `seed` that, given the same calls on one thread,
+    /// evicts the same entries every time, on any machine. For that
+    /// [`rebalance`](Self::rebalance) leaves out the process's peak memory,
+    /// which is the kernel's to say.
+    #[cfg(any(test, feature = "repeatable"))]
+    pub fn repeatable(capacity: NonZeroUsize, shards: NonZeroUsize, seed: u64) -> Self {
+        Self {
+            repeats: true,
+            ..Self::with_seed(capacity, shards, seed)
+        }
     }
 
     /// The process's [peak](heap::peak) since the last call, if it is to
     /// count.
     fn peak(&self) -> Option<usize> {
-        #[cfg(any(test, feature = "hash-seed"))]
+        #[cfg(any(test, feature = "repeatable"))]
         if self.repeats {
             return None;
         }
@@ -537,10 +555,15 @@ impl Cache {
 
     #[inline]
     fn locate(&self, key: &[u8]) -> (&Shard, u64) {
-        let mut h = self.hasher.build_hasher();
-        h.write(key);
-        let hash = spread(h.finish(), key.len());
+        let hash = self.hash(key);
         (self.shard_of(hash), hash)
+    }
+
+    /// The hash this cache knows `key` by: rapidhash v3 under its seed, the
+    /// same in every cache with that seed.
+    #[inline]
+    pub fn hash(&self, key: &[u8]) -> u64 {
+        self.hasher.of(key)
     }
 
     /// Look up one key. The returned handle keeps the value alive.
@@ -1055,6 +1078,11 @@ impl Cache {
     /// once it has a TTL), not a lease on the key. An expired entry is
     /// absent and stays expired.
     pub fn expire(&self, key: &[u8], ttl_ms: u64) -> bool {
+        self.retime(key, ttl_ms) != Retimed::Missing
+    }
+
+    /// [`expire`](Self::expire), and which way it moved the deadline.
+    pub fn retime(&self, key: &[u8], ttl_ms: u64) -> Retimed {
         let guard = epoch::pin();
         let (shard, hash) = self.locate(key);
         shard.expire(hash, key, ttl_ms, || self.now(), &guard)
@@ -1408,6 +1436,61 @@ impl Cache {
         collect(&guard, retired);
     }
 
+    /// Delete whatever has one of these [hashes](Self::hash), and cancel the
+    /// leases on it, as deletes of their keys would: how many entries that
+    /// were live went. Two keys with one hash both go. Counted as neither hits
+    /// nor misses, since no client asked.
+    pub fn del_hashes(&self, hashes: &[u64]) -> usize {
+        let guard = epoch::pin();
+        let mut retired = Retired::default();
+        let mut now = Now::new(self);
+        let mut removed = 0;
+        for run in hashes.chunks(WRITE_RUN) {
+            let mut at = Shards::new();
+            for (i, &hash) in run.iter().enumerate() {
+                self.shard_of(hash).prefetch(hash, &guard);
+                at.set(i, self.shard_index(hash));
+            }
+            self.warm_run(&at, run.iter().copied(), |_| (), &guard);
+            let mut left = Keys::first(run.len());
+            while let Some((shard, same)) = at.take(&mut left) {
+                let same = same.map(|i| run[i]);
+                let (n, r) = self.shards[shard].del_hashes(same, || now.get(), &guard);
+                removed += n;
+                retired += r;
+            }
+        }
+        collect(&guard, retired);
+        removed
+    }
+
+    /// Delete everything that is there now, and cancel every lease, while
+    /// others go on using the cache: how many entries went. What is stored
+    /// meanwhile may go as well. The shards are emptied one after the other,
+    /// each a part at a time, for no writer to wait long.
+    pub fn del_all(&self) -> usize {
+        let mut removed = 0;
+        for shard in &self.shards {
+            let mut left = shard.len();
+            shard.cancel_leases();
+            loop {
+                // As many as there were at first, and what came meanwhile: a
+                // few. Were there writers who add more than goes, what is left
+                // by then goes at once.
+                let most = if left == 0 { usize::MAX } else { CLEAR_RUN };
+                let guard = epoch::pin();
+                let (n, retired) = shard.clear(most, &guard);
+                collect(&guard, retired);
+                removed += n;
+                left = left.saturating_sub(CLEAR_RUN);
+                if n < most {
+                    break;
+                }
+            }
+        }
+        removed
+    }
+
     /// Take the next keys of `keys` into `run` with their hashes, and start
     /// the misses of removing them ([`warm_run`](Self::warm_run), which
     /// `rest` is for): the shards they are in, and how many.
@@ -1630,7 +1713,7 @@ impl Cache {
             return;
         }
         *kept = Arc::downgrade(self);
-        #[cfg(any(test, feature = "hash-seed"))]
+        #[cfg(any(test, feature = "repeatable"))]
         if self.repeats {
             return;
         }
@@ -2809,41 +2892,61 @@ mod tests {
         assert_eq!(c.len(), 9_999);
     }
 
-    /// The cache's hasher with secrets under which it favours shards: of
-    /// these keys it gives one shard in sixteen 136 % of its share and
-    /// another 64 %.
+    /// The hash is part of what servers tell each other: another one would have
+    /// them delete nothing, or something else.
     #[test]
-    fn spread_evens_out_a_hasher_that_favours_shards() {
-        const SECRETS: [u64; 7] = [
-            0xd317_144e_6b63_2723,
-            0xc182_f916_c2e9_a4cd,
-            0xebb5_6669_c1fa_a520,
-            0x3f69_e6af_45bb_9f36,
-            0x0375_9da6_fa34_d9e7,
-            0x07af_1621_1f13_d3e9,
-            0x1cb2_c380_9d43_6cdf,
+    fn the_hash_of_a_key_is_the_same_everywhere() {
+        let n = |n| NonZeroUsize::new(n).unwrap();
+        let hash = |seed, key: &[u8]| Cache::with_seed(n(1 << 20), n(4), seed).hash(key);
+        let long: Vec<u8> = (0..=255).cycle().take(1000).collect();
+        let hashes = [
+            hash(0, b""),
+            hash(0, b"user:1"),
+            hash(0x0123_4567_89ab_cdef, b""),
+            hash(0x0123_4567_89ab_cdef, b"user:1"),
+            hash(0x0123_4567_89ab_cdef, b"a key of more than sixteen bytes"),
+            hash(0x0123_4567_89ab_cdef, &long),
         ];
-        let state = rapidhash::fast::SeedableState::custom(0x1a65_e967_a314_9ac5, &SECRETS);
-        let mut shards = [0u32; 16];
-        for i in 0..100_000 {
-            let key = format!("user:{i}");
-            let mut h = state.build_hasher();
-            h.write(key.as_bytes());
-            shards[(spread(h.finish(), key.len()) >> 60) as usize] += 1;
+        let known = [
+            0x880c_2674_d4e1_03b9,
+            0x3fdb_0678_0d40_4234,
+            0x2767_04fb_72ae_58b8,
+            0x97d7_26de_4951_8b86,
+            0x4578_0a6e_014a_6acf,
+            0x6a8a_d66a_7ece_8390,
+        ];
+        assert_eq!(hashes, known);
+        assert_eq!(hash(7, b"k"), hash(7, b"k"));
+        // Without one, each cache has its own.
+        let own = || Cache::for_tests(1 << 20, 1).hash(b"k");
+        assert_ne!(own(), own());
+    }
+
+    /// Of keys that share a prefix and count upwards no shard gets more than its
+    /// share, whatever the seed.
+    #[test]
+    fn keys_that_count_upwards_fall_into_all_shards_alike() {
+        for seed in 0..20 {
+            let hasher = KeyHash::new(seed);
+            let mut shards = [0u32; 16];
+            for i in 0..100_000 {
+                let hash = hasher.of(format!("user:{i}").as_bytes());
+                shards[(hash >> 60) as usize] += 1;
+            }
+            // 6250 each on average, and 77 is one standard deviation.
+            assert!(
+                shards.iter().all(|n| (5850..=6650).contains(n)),
+                "{seed}: {shards:?}"
+            );
         }
-        // 6250 each on average, and 77 is one standard deviation.
-        assert!(
-            shards.iter().all(|n| (5850..=6650).contains(n)),
-            "{shards:?}"
-        );
     }
 
     /// What `bench/hitratio` compares runs by.
     #[test]
-    fn one_hash_seed_evicts_the_same_entries_every_time() {
+    fn one_seed_evicts_the_same_entries_every_time() {
         let left = |seed| {
             let size = NonZeroUsize::new(1 << 20).unwrap();
-            let c = Cache::with_hash_seed(size, NonZeroUsize::new(2).unwrap(), seed);
+            let c = Cache::repeatable(size, NonZeroUsize::new(2).unwrap(), seed);
             let keys = (0..20_000).map(|i| format!("k{i}"));
             for (i, k) in keys.clone().enumerate() {
                 c.set(k.as_bytes(), &[0; 100]).unwrap();
@@ -2857,17 +2960,154 @@ mod tests {
         assert_ne!(left(1), left(2));
     }
 
-    /// The hasher alone gives some pairs of these one hash, eighty or so
-    /// under most seeds: a key of some length and a key one byte longer.
+    /// Also a key of some length and a key one byte longer, which rapidhash's
+    /// fast flavour gives one hash now and then.
     #[test]
     fn keys_of_different_lengths_get_different_hashes() {
         let c = Cache::for_tests(1 << 20, 16);
         let mut hashes: Vec<u64> = (0..100_000)
-            .map(|i| c.locate(format!("k{i}").as_bytes()).1)
+            .map(|i| c.hash(format!("k{i}").as_bytes()))
             .collect();
         hashes.sort_unstable();
         hashes.dedup();
         assert_eq!(hashes.len(), 100_000);
+    }
+
+    /// Deleted by its hash is deleted: from the cache, its leases and its
+    /// memory, and nothing else is.
+    #[test]
+    fn del_hashes_is_del_of_their_keys() {
+        for shards in [1, 4] {
+            let c = Cache::for_tests(8 << 20, shards);
+            let key = |i: u32| format!("key{i}").into_bytes();
+            for i in 0..1_000 {
+                c.set(&key(i), b"v").unwrap();
+            }
+            c.set_ex(b"brief", b"v", 5).unwrap();
+            c.advance(10);
+            // More than a run of them, the same one twice in it, and some that
+            // nothing has.
+            let mut hashes: Vec<u64> = (0..1_000).step_by(2).map(|i| c.hash(&key(i))).collect();
+            hashes.extend([
+                hashes[0],
+                hashes[3],
+                c.hash(b"nothing"),
+                c.hash(b"brief"),
+                0,
+                !0,
+            ]);
+            let before = c.stats();
+            assert_eq!(c.del_hashes(&hashes), 500);
+            assert_eq!(c.del_hashes(&hashes), 0);
+            assert_eq!(c.del_hashes(&[]), 0);
+            for i in 0..1_000 {
+                assert_eq!(c.get(&key(i)).is_some(), i % 2 == 1, "{i}");
+            }
+            assert_eq!(c.len(), 500, "the expired one went too");
+            let after = c.stats();
+            assert_eq!(after.expired, before.expired + 1);
+            assert_eq!(
+                (after.del_hits, after.del_misses),
+                (before.del_hits, before.del_misses)
+            );
+            let guard = epoch::pin();
+            let Leased::Won(token) = c.lease_get_in(&key(0), 1_000, &guard) else {
+                panic!("a lease")
+            };
+            assert_eq!(c.del_hashes(&[c.hash(&key(0))]), 0);
+            assert_eq!(c.lease_set(token, &key(0), b"old", 0), Ok(false));
+        }
+    }
+
+    /// Whatever has the hash goes, during a resize as well, when half of it is
+    /// in the one table and half in the other.
+    #[test]
+    fn del_hashes_finds_what_a_resize_has_yet_to_move() {
+        let c = one_shard(64 << 20);
+        let key = |i: u32| format!("key{i}").into_bytes();
+        let mut n = 0;
+        while !c.shards[0].index_migrating(&epoch::pin()) || n < 2_000 {
+            c.set(&key(n), b"v").unwrap();
+            n += 1;
+        }
+        let hashes: Vec<u64> = (0..n).map(|i| c.hash(&key(i))).collect();
+        assert_eq!(c.del_hashes(&hashes), n as usize);
+        assert_eq!((c.len(), c.used_bytes()), (0, 0));
+    }
+
+    #[test]
+    fn del_all_leaves_nothing() {
+        let c = Cache::for_tests(16 << 20, 4);
+        assert_eq!(c.del_all(), 0);
+        for i in 0..20_000u32 {
+            c.set_ex(&i.to_le_bytes(), b"v", u64::from(i % 2) * 60_000)
+                .unwrap();
+            // Some of them in the other queue, and holes.
+            c.get(&(i / 2).to_le_bytes());
+            if i % 7 == 0 {
+                c.del(&i.to_le_bytes());
+            }
+        }
+        let guard = epoch::pin();
+        let Leased::Won(token) = c.lease_get_in(b"k", 60_000, &guard) else {
+            panic!("a lease")
+        };
+        drop(guard);
+        let n = c.len();
+        assert_eq!(c.del_all(), n);
+        assert_eq!((c.len(), c.used_bytes()), (0, 0));
+        assert_eq!(c.lease_set(token, b"k", b"old", 0), Ok(false));
+        // It goes on as before.
+        for i in 0..20_000u32 {
+            c.set(&i.to_le_bytes(), b"w").unwrap();
+        }
+        assert_eq!(c.len(), 20_000);
+        assert_eq!(c.del_all(), 20_000);
+    }
+
+    /// It ends, with others writing all the time, and what was there before has
+    /// gone, however they move it about.
+    #[test]
+    #[cfg_attr(miri, ignore = "slow")]
+    fn del_all_ends_while_others_write() {
+        let c = Cache::for_tests(4 << 20, 2);
+        for i in 0..40_000u32 {
+            c.set(&i.to_le_bytes(), b"old").unwrap();
+        }
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for t in 1..4u32 {
+                let (c, stop) = (&c, &stop);
+                s.spawn(move || {
+                    for i in (0..).take_while(|_| !stop.load(Relaxed)) {
+                        let i = i % 40_000 * 10 + t;
+                        c.set(&(i + (1 << 20)).to_le_bytes(), b"new").unwrap();
+                        c.get(&(i % 40_000).to_le_bytes());
+                    }
+                });
+            }
+            for _ in 0..5 {
+                c.del_all();
+                let left = (0..40_000u32).filter(|i| c.get(&i.to_le_bytes()).is_some());
+                assert_eq!(left.count(), 0);
+            }
+            stop.store(true, Relaxed);
+        });
+    }
+
+    #[test]
+    fn retime_says_which_way() {
+        let c = Cache::for_tests(1 << 20, 1);
+        assert_eq!(c.retime(b"k", 1_000), Retimed::Missing);
+        assert_eq!(c.retime(b"k", 0), Retimed::Missing);
+        c.set(b"k", b"v").unwrap();
+        assert_eq!(c.retime(b"k", 60_000), Retimed::Sooner);
+        assert_eq!(c.retime(b"k", 30_000), Retimed::Sooner);
+        assert_eq!(c.retime(b"k", 90_000), Retimed::Later);
+        c.advance(60_000);
+        assert_eq!(c.retime(b"k", 60_000), Retimed::Later);
+        assert_eq!(c.retime(b"k", 0), Retimed::Later);
+        assert_eq!(c.retime(b"k", 0), Retimed::Later);
     }
 
     #[test]

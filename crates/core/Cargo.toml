@@ -21,9 +21,9 @@ libc = "0.2"
 # not sleep). The offset costs an atomic load per clock read: never enable
 # this outside tests.
 test-util = []
-# `Cache::with_hash_seed`, for runs that repeat exactly (`bench/hitratio`).
-# Whoever knows the seed can choose keys that collide: not for serving.
-hash-seed = []
+# `Cache::repeatable`, for runs that repeat exactly (`bench/hitratio`): it
+# leaves out what the process takes in memory, so not for serving.
+repeatable = []
 
 [lints]
 workspace = true
