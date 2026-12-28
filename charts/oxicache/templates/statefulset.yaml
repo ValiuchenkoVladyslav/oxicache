@@ -3,12 +3,12 @@
 {{- if not .Values.zones }}
 {{- fail "zones must name one zone at least" }}
 {{- end }}
-{{- $strategy := .Values.updateStrategy | default (ternary "OnDelete" "RollingUpdate" (gt (len .Values.zones) 1)) }}
-{{- if not (has $strategy (list "OnDelete" "RollingUpdate")) }}
-{{- fail (printf "updateStrategy %q: it is OnDelete, RollingUpdate or empty" $strategy) }}
+{{- $log := .Values.log }}
+{{- if and (not $log.url) (gt (len .Values.zones) 1) }}
+{{- fail "several zones need log.url: without a log no zone learns what changed in the others" }}
 {{- end }}
-{{- if and .Values.snapshot.enabled (gt (mul (len .Values.zones) (int .Values.replicas)) 1) }}
-{{- fail "snapshot.enabled is for a single server: one of several would come back with keys that were deleted while it was away" }}
+{{- if and .Values.snapshot.enabled (not $log.url) (gt (int .Values.replicas) 1) }}
+{{- fail "snapshot.enabled needs log.url with more than one server: one would come back with keys that were deleted while it was away" }}
 {{- end }}
 {{- range $z := .Values.zones }}
 {{- $zone := toString $z }}
@@ -37,17 +37,15 @@ metadata:
     {{- include "oxicache.labels" $ | nindent 4 }}
     oxicache/zone: {{ $slug | quote }}
 spec:
-  serviceName: {{ $fullname }}
+  serviceName: {{ $name }}
   replicas: {{ $.Values.replicas }}
   # Servers do not know of each other: none waits for another.
   podManagementPolicy: Parallel
+  # One after another, and all zones at once. A client finds within 15 s that a
+  # server is back; without the wait the next one would stop before.
   updateStrategy:
-    type: {{ $strategy }}
-  {{- if and (eq $strategy "RollingUpdate") (gt (int $.Values.replicas) 1) }}
-  # Clients try a server that was away again after 30 s by default. Without this
-  # the last one is restarted while they still do without all the others.
-  minReadySeconds: 40
-  {{- end }}
+    type: RollingUpdate
+  minReadySeconds: 20
   selector:
     matchLabels:
       {{- include "oxicache.selector" $ | nindent 6 }}
@@ -60,6 +58,9 @@ spec:
       annotations:
         {{- if not $.Values.token.existingSecret }}
         checksum/token: {{ include "oxicache.token" $ | sha256sum }}
+        {{- end }}
+        {{- if and $log.url (not $log.seed.existingSecret) }}
+        checksum/log-seed: {{ include "oxicache.logSeed" $ | sha256sum }}
         {{- end }}
         {{- with $.Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
@@ -93,7 +94,9 @@ spec:
               podAffinityTerm:
                 topologyKey: kubernetes.io/hostname
                 labelSelector:
-                  matchLabels: {{- include "oxicache.selector" $ | nindent 20 }}
+                  matchLabels:
+                    {{- include "oxicache.selector" $ | nindent 20 }}
+                    oxicache/zone: {{ $slug | quote }}
         {{- end }}
       securityContext:
         runAsNonRoot: true
@@ -124,7 +127,7 @@ spec:
                   name: {{ include "oxicache.tokenSecret" $ }}
                   key: {{ $.Values.token.key }}
             - name: OXICACHE_CAPACITY
-              value: {{ include "oxicache.capacity" $ | quote }}
+              value: {{ include "oxicache.size" $.Values.capacity | quote }}
             - name: OXICACHE_TCP_ADDR
               value: "{{ $.Values.listen }}:4433"
             {{- if $.Values.http.enabled }}
@@ -138,6 +141,45 @@ spec:
             {{- if $.Values.snapshot.enabled }}
             - name: OXICACHE_SNAPSHOT
               value: /data/snapshot
+            {{- end }}
+            {{- if $log.url }}
+            - name: OXICACHE_LOG
+              value: {{ $log.url | quote }}
+            - name: OXICACHE_LOG_SEED
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "oxicache.logSeedSecret" $ }}
+                  key: {{ $log.seed.key }}
+            - name: OXICACHE_LOG_PREFIX
+              value: {{ $log.prefix | quote }}
+            - name: OXICACHE_LOG_REPLICAS
+              value: {{ $log.replicas | int64 | quote }}
+            - name: OXICACHE_LOG_QUEUE
+              value: {{ include "oxicache.size" $log.queue | quote }}
+            {{- if $log.auth.user }}
+            - name: OXICACHE_LOG_USER
+              value: {{ $log.auth.user | quote }}
+            - name: OXICACHE_LOG_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "log.auth.user needs log.auth.existingSecret" $log.auth.existingSecret }}
+                  key: {{ $log.auth.passwordKey }}
+            - name: OXICACHE_LOG_SASL
+              value: {{ $log.auth.sasl | quote }}
+            {{- else if $log.auth.existingSecret }}
+            - name: OXICACHE_LOG_CREDENTIALS
+              value: /log-auth/{{ $log.auth.credentialsKey }}
+            {{- end }}
+            {{- if $log.tls.existingSecret }}
+            {{- with $log.tls.caKey }}
+            - name: OXICACHE_LOG_CA
+              value: /log-tls/{{ . }}
+            {{- end }}
+            {{- with $log.tls.certKey }}
+            - name: OXICACHE_LOG_CERT
+              value: /log-tls/{{ . }}
+            {{- end }}
+            {{- end }}
             {{- end }}
             - name: OXICACHE_MAX_CONNS
               value: {{ $.Values.maxConns | int64 | quote }}
@@ -163,27 +205,38 @@ spec:
           {{- with $.Values.resources }}
           resources: {{- toYaml . | nindent 12 }}
           {{- end }}
-          {{- if or $.Values.snapshot.enabled $.Values.tls.existingSecret }}
+          {{- /* The Secrets that are mounted, by the names of their volumes. */}}
+          {{- $secrets := dict }}
+          {{- with $.Values.tls.existingSecret }}{{ $_ := set $secrets "tls" . }}{{ end }}
+          {{- if $log.url }}
+          {{- with $log.tls.existingSecret }}{{ $_ := set $secrets "log-tls" . }}{{ end }}
+          {{- if and $log.auth.existingSecret (not $log.auth.user) }}
+          {{- $_ := set $secrets "log-auth" $log.auth.existingSecret }}
+          {{- end }}
+          {{- end }}
+          {{- if or $.Values.snapshot.enabled $secrets }}
           volumeMounts:
             {{- if $.Values.snapshot.enabled }}
             - name: data
               mountPath: /data
             {{- end }}
-            {{- if $.Values.tls.existingSecret }}
-            - name: tls
-              mountPath: /tls
+            {{- range $volume, $_ := $secrets }}
+            - name: {{ $volume }}
+              mountPath: /{{ $volume }}
               readOnly: true
             {{- end }}
           {{- end }}
-      {{- if $.Values.tls.existingSecret }}
+      {{- if $secrets }}
       volumes:
-        - name: tls
+        {{- range $volume, $secret := $secrets }}
+        - name: {{ $volume }}
           secret:
-            secretName: {{ $.Values.tls.existingSecret }}
+            secretName: {{ $secret }}
+        {{- end }}
       {{- end }}
   {{- if $.Values.snapshot.enabled }}
-  # A volume that outlived this would bring back, with the next one of its name,
-  # what clients have deleted since.
+  # A volume that outlived this would bring back an old cache with the next one of
+  # its name.
   persistentVolumeClaimRetentionPolicy:
     whenDeleted: Delete
   volumeClaimTemplates:

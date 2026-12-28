@@ -5,7 +5,12 @@ all-features = true
 
 [advisories]
 # Every advisory is an error unless listed here with a reason.
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2026-0620", reason = """
+curve25519-dalek 4 from async-nats, which has no release with 5.1 yet. The bug is \
+in the AVX-512 backend, which only a nightly compiler builds, for points that an \
+attacker chooses. The server signs what a NATS broker sends with its own key.""" },
+]
 
 [licenses]
 # The licenses in the dependency tree today, all compatible with MIT.

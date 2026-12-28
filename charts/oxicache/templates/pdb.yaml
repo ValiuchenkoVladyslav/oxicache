@@ -1,11 +1,19 @@
 {{- if .Values.podDisruptionBudget.enabled }}
+{{- range $z := .Values.zones }}
+{{- $slug := include "oxicache.zoneSlug" (toString $z) }}
+---
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
-  name: {{ include "oxicache.fullname" . }}
-  labels: {{- include "oxicache.labels" . | nindent 4 }}
+  name: {{ include "oxicache.fullname" $ }}-{{ $slug }}
+  labels:
+    {{- include "oxicache.labels" $ | nindent 4 }}
+    oxicache/zone: {{ $slug | quote }}
 spec:
   maxUnavailable: 1
   selector:
-    matchLabels: {{- include "oxicache.selector" . | nindent 6 }}
+    matchLabels:
+      {{- include "oxicache.selector" $ | nindent 6 }}
+      oxicache/zone: {{ $slug | quote }}
+{{- end }}
 {{- end }}

@@ -1,25 +1,18 @@
 {{- $name := include "oxicache.fullname" . }}
 {{ .Values.replicas }} server(s) in each of {{ len .Values.zones }} zone(s): {{ join ", " .Values.zones }}.
 
-Clients in the cluster find all of them under one name:
+Clients in the cluster find the servers of a zone under its name:
+{{ range .Values.zones }}
+  {{ . }}:  _oxicache._tcp.{{ $name }}-{{ include "oxicache.zoneSlug" (toString .) }}.{{ $.Release.Namespace }}.svc.cluster.local
+{{- end }}
+{{ if gt (len .Values.zones) 1 }}
+  Rust:        Cluster::builder(Zones::new().zone("{{ index .Values.zones 0 }}", Dns::srv("...")).zone(...), |_, _| Tcp::new(token)).connect()
+  TypeScript:  cluster({ zones: [{ name: "{{ index .Values.zones 0 }}", discover: dns({ srv: "..." }) }, ...], open })
 
-  _oxicache._tcp.{{ $name }}.{{ .Release.Namespace }}.svc.cluster.local
-
+Set OXICACHE_ZONE in client pods: it names the zone they use while that is up.
+{{- else }}
   Rust:        Cluster::discover(Dns::srv("..."), token)
   TypeScript:  cluster({ discover: dns({ srv: "..." }), open: (host, port) => tcp({ host, port, token }) })
-
-A client reads from the zone in its OXICACHE_ZONE, or without one from the zone
-that answers it fastest.
-
-{{- if and .Release.IsUpgrade (gt (len .Values.zones) 1) (ne (.Values.updateStrategy | default "") "RollingUpdate") }}
-
-The servers run on as they were. If this upgrade changes their pods, replace
-them one zone after another, in this order, or no key keeps a copy:
-{{ range .Values.zones | toStrings | sortAlpha | reverse }}
-  kubectl -n {{ $.Release.Namespace }} delete pod -l app.kubernetes.io/instance={{ $.Release.Name }},oxicache/zone={{ include "oxicache.zoneSlug" . }}
-{{- end }}
-
-How to go by a few servers at a time, and what to wait for in between, is under "Upgrades" in the chart's README.
 {{- end }}
 
 The token:
