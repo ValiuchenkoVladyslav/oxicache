@@ -1,6 +1,6 @@
 # ADR 1: What clients do about a server that fails and comes back
 
-- **Status:** accepted, 2026-12-23
+- **Status:** superseded by [ADR 2](0002-one-zone-per-client.md) on 2026-12-28; accepted, 2026-12-23
 - **Covers:** both clients, the Helm chart and the docs
 
 The plan and the messages after it are the maintainer's. Where a later message and the plan differ, the later

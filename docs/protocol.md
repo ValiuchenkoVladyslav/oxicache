@@ -2,7 +2,8 @@
 
 Everything a third client needs: the frame format, the ops, the batch envelope, the
 connection lifecycle, the HTTP mapping, and the two conventions the shipped clients share on
-top of it (MessagePack values, the cluster ring and its zones).
+top of it (MessagePack values, the cluster ring and its zones). At the end is what servers write to the
+invalidation log, which no client sees.
 
 The reference implementation is `crates/wire` (`oxicache-wire`), shared by the server and the
 Rust client; `packages/client-ts/src/wire.ts` is the same protocol in TypeScript.
@@ -38,7 +39,7 @@ waits for `a`'s answer before it sends `b`.
 | 1 | GET | `key` | `Ok, value` \| `NotFound`, empty |
 | 2 | SET | `u32 klen, key, value` | `Ok`, empty \| `TooLarge` |
 | 3 | DEL | `key` | `Ok`, empty (deleted) \| `NotFound`, empty |
-| 4 | AUTH | `token` | `Ok, u64 instance, u32 nlen, name, u32 zlen, zone, version` \| `Unauthorized` |
+| 4 | AUTH | `token` | `Ok, u64 instance, u8 log, u32 nlen, name, u32 zlen, zone, version` \| `Unauthorized` |
 | 5 | PING | ignored | `Ok`, empty |
 | 6 | BATCH | `u32 count, count × (u8 op, u32 len, body)` | `Ok, u32 count, count × (u8 status, u32 len, body)` |
 | 7 | SETEX | `u64 ttl_ms, u32 klen, key, value` | `Ok`, empty \| `TooLarge` |
@@ -275,9 +276,8 @@ Neither counts as a hit or a miss. `DEL` makes a bucket full, `TTL` says how lon
 `PERSIST` and `EXPIRE` set how full it is, which is seldom of use. Eviction makes a bucket full.
 
 All of a `TAKE`'s keys are asked of the server it is sent to. With several servers a client has to
-choose one for all of them; the shipped clients send a single bucket to its key's server in the home
-zone (see Zones), and several to the server of a route the caller names, refusing to send them
-without one if that zone has several servers.
+choose one for all of them; the shipped clients send a single bucket to its key's server, and several to
+the server of a route the caller names, refusing to send them without one if any zone has several servers.
 
 `TAKE` is not allowed in a batch. Clients do not re-send one that may have reached a server whose
 connection was then lost.
@@ -350,13 +350,15 @@ token's length is not secret).
 The answer to a right token says who the server is:
 
 ```
-identity := u64 instance, u32 nlen, name[nlen], u32 zlen, zone[zlen], version (the rest)
+identity := u64 instance, u8 log, u32 nlen, name[nlen], u32 zlen, zone[zlen], version (the rest)
 ```
 
 - `name` and `zone` are what the server was started with, each 1 to 255 ASCII letters, digits and
   `. _ - : /`. They place its keys: see The cluster ring and Zones.
 - `instance` is a random number made at each start. The same name with the same instance is one
   server reached at two addresses; with another instance it is another server, or one that restarted.
+- `log` is 1 if the server has an invalidation log and 0 if not. It decides where a client makes up for an
+  update whose answer was lost, and whether the server can be in a cluster of several zones: see Zones.
 - `version` is the server's, for people to read.
 
 The shipped clients refuse a server that does not say, since they could not tell which keys it has.
@@ -457,7 +459,7 @@ Every response, refusals and `/health` included, says who the server is, as the 
 over TCP. `instance` is written in 16 hexadecimal digits:
 
 ```
-oxicache-server: name=cache-0; zone=a; instance=5f1c09b2e44d7a10
+oxicache-server: name=cache-0; zone=a; instance=5f1c09b2e44d7a10; log=1
 ```
 
 A client over HTTP is given names and zones with the addresses, because it may live for one request
@@ -510,6 +512,21 @@ private interface, say) to be scrapeable.
 | `oxicache_max_connections` | gauge | configured cap on open connections |
 | `oxicache_uptime_seconds` | gauge | seconds since the server started |
 | `oxicache_build_info{version="…"}` | gauge | always 1; the version is the label |
+
+A server with an invalidation log has these too:
+
+| metric | type | meaning |
+|---|---|---|
+| `oxicache_log_up` | gauge | 1 while the log is connected and read |
+| `oxicache_log_behind_seconds{log="…"}` | gauge | how long ago the server is known to have read all of the `general` or the `zone` log |
+| `oxicache_log_queued` | gauge | entries not written to the log yet |
+| `oxicache_log_dropped_total` | counter | entries that found the queue full, so that other servers may keep an old value until its TTL ends |
+| `oxicache_log_sent_total` | counter | entries written to the log |
+| `oxicache_log_read_total` | counter | entries of other servers read from the log |
+| `oxicache_log_removed_total` | counter | cached entries removed because of what was read |
+| `oxicache_log_cleared_total` | counter | times the cache was emptied because log entries expired unread |
+| `oxicache_log_foreign_total` | counter | messages ignored because another seed or version wrote them |
+| `oxicache_log_logs_fills` | gauge | 1 while fills are logged, as a server of the zone is away |
 
 Expired entries count in the byte and item gauges until they are reclaimed. Hits, misses,
 evictions, expiries and the byte/item gauges are summed over the shards when rendered; each item
@@ -577,9 +594,9 @@ so the recipe is fixed:
 - points are sorted by hash, and of two points with the same hash only the one whose server name
   sorts first (by bytes) survives, so the ring does not depend on the order the servers were
   listed in;
-- a key belongs to the first point at or after `hash(key)`, wrapping round the end. While that
-  server is down, the home zone (below) and a cluster of one zone go on to the next point clockwise whose
-  server is up. In every other zone the key has no server until its own is back.
+- a key belongs to the first point at or after `hash(key)`, wrapping round the end: that server is its
+  **owner**. While the owner is down, the key goes on to the next point clockwise whose server is up, the
+  **stand-in**.
 
 The **name** is the ring identity, hashed as it is, without any normalisation. It comes from the
 server, so clients may reach one at different addresses, such as its TCP and its HTTP port, or a
@@ -594,77 +611,63 @@ its own fixture. Regenerate it with `UPDATE_RING_FIXTURE=1 cargo test -p oxicach
 
 ## Zones
 
-Every zone holds a full copy of the keyspace, spread over the servers of that zone. This too is
-between clients: servers do not know of each other. The **own** zone of a client is the one it was
-told it is in, or else the fastest. The **home** zone is the same for every client: the one whose name
-sorts first (by bytes) of all that have a server, whether or not it is up. A server that is down, or
-refuses the token, is still of the zone it last said. One that is no longer listed is of none.
+Every zone is a cache for all keys, spread over the servers of that zone. Servers never talk to each
+other, and a client talks to one zone at a time: it sends every op to the key's server there, and none
+to another zone. What keeps the zones alike is the invalidation log (below), which the servers write and
+read. Without one there can be only one zone.
 
-| op | where it goes |
-|---|---|
-| `GET`, `TTL` | the own zone; on a miss or an error, one other: the home zone, or the next by name if the own one is home |
-| `LEASEGET` | the own zone; another on an error. With a lease in hand, a `GET` to that other, and the lease goes to the caller only if that misses too |
-| `SET`, `SETEX`, `SETXF`, `EXPIRE`, `PERSIST` | every zone that is up; waits for the own one |
-| `DEL` | every zone that is up; waits for all of them, and fails if one does not confirm |
-| `LEASESET` | the zone that gave the lease; if it was good, a plain write to the others |
-| `ADD`, `GETDEL`, `INCR`, `DECR` | the home zone; if it changed the key, a `DEL` to the others |
-| `TAKE` | the home zone |
-| `BATCH` | each item as it would go alone |
+### Which zone
 
-While the key's server in the own zone is down, the first zone by name where it is up takes the own one's
-place, each by its own ring. If it is up nowhere, the home zone's stand-in does.
+A client is given the zones by name, each with its servers, in the order it is to turn to them. One of them
+is its **home**. In the shipped clients that is the one it is told, or else the one in `OXICACHE_ZONE` if it
+is listed, or else the first.
 
-What makes this answer one client as a single server would:
+- A zone is **up** while at least one of its servers is, or as many as the client is told.
+- While its current zone is up a client stays there, unless that is not home and home can be used again.
+- When its current zone goes down it tries home first and then the others in order, until one is up. A zone
+  it has used before counts like any other. It does this each time its current zone goes down.
+- If none is up, calls fail, and it asks all of them again every 15 s.
+- From another zone it pings home every 15 s, and returns once half of the servers there have been up for
+  30 s. The first server that is back would otherwise get the load of them all.
+- Calls made while the client looks for a zone wait for the outcome.
 
-- **Order.** Requests that nobody waits for still go out before what the caller asks next, on the same
-  connection. Over HTTP, which has no order between requests, the next one for the key waits. Of writes
-  and deletes of one key that overlap, the same is last in every zone.
-- **Deleted copies.** After a change at home, a `GET` elsewhere misses and falls back to the home zone.
-  The copies are deleted as well when the answer was lost and the change may have been made. A delete that
-  is lost is repeated (see Missed changes), and goes to the server that has the key now if another one is
-  at the address.
-- **Misses that are not.** `EXPIRE` and `PERSIST` that find no key in the own zone take the answer of
-  the zone a `GET` would fall back to. In a batch they wait for that zone in any case.
-- **Leased values.** The plain writes after a `LEASESET` go out later than it did, so they are left out
-  if the client has sent another write or delete for the key since. An `EXPIRE` or `PERSIST` that it has
-  sent since is sent again after them. The requests of *another* client may still be overtaken: a lease
-  guards one zone.
-- **Early refresh.** A `GET` that draws an early `NotFound` is a miss like any other, so the other zone
-  draws as well, and the caller is told to refresh only if both do. A `LEASEGET` draws once: before a
-  client looks in the other zone it asks its own with a `TTL`, and if the key is still there the lease is for
-  an early refresh and goes to the caller.
-- **Batches.** Items for one key keep their order. A batch in which an item depends on what comes of an
-  earlier one, such as a `GET` after an `INCR`, takes more than one round trip. What the caller asks
-  before such a batch is done may take effect in the middle of it. The Rust client sends nothing more of a
-  batch that is dropped; TypeScript cannot tell that a caller stopped waiting.
+In any zone the client does the same as at home. Data that is only in the cache stays behind.
 
-What keeps the zones alike when servers fail:
+A server that says it is in another zone than it is listed for is not used, and one without a log is not
+used in a cluster of several zones.
 
-- **Copies.** What a read finds in the other zone only is stored in the first with an `ADD`, which replaces
-  nothing, or if it holds the lease there with a `LEASESET`, which ends it. The TTL is what the original
-  has left (from a `TTL` in one `BATCH` with the `GET`), 60 s at most. An integer is not copied: it may be
-  a counter, and those are the home zone's alone. (One that a lease finds is, except into the home zone;
-  there the caller gets the lease.) A client copies nothing it has changed itself since it read. As copies
-  are short, a `TTL` that answers 60 s or less asks the other zone too, and the longer of the two counts.
-- **Servers that are down** are sent a `PING` every so often and no request. A refused connection is enough
-  to take one for down, other failures take several in a row.
-- **Missed changes.** For each server a client keeps the keys of the writes and deletes it did not
-  confirm, each key once and 32 MiB in all. Once the server answers a `PING`, and before it is used again,
-  the client sends a `DEL` for each to every zone at once, unless it has set or deleted the key at that
-  server again since: an old value may have been copied. It does not wait for what the server says to
-  them. Two kinds are left out elsewhere: a value whose TTL has run out by then is deleted only at that
-  server, and the `DEL` of a copy, after a change that home decided, does not go home. At home the server
-  that stood in is sent the `DEL` too. A server that is up but failed to confirm is sent a `PING` at once,
-  and then every second.
-- **Refused values.** Zones can differ in size, so one may refuse as `TooLarge` a value that another takes.
-  It has removed the old one then (see No space), and a `GET` there falls back to the other zone.
-- **Confirmation.** A client can be told how many zones have to confirm a write or delete. A server that
-  stands in for the key's own does not count.
+### Which servers are up
 
-The zone that gave a lease goes with the token: the shipped clients show it as one number, the server's
-token plus the ring hash of the zone's name shifted left by 64 bits.
+- A refused connection is enough to take a server for down, other failures take two in a row.
+- One that is down gets no requests. It is sent a `PING` every 15 s, and is used again once it answers.
 
-With one zone all of this comes to what the ring alone says.
+### Lost answers
+
+A server may have made an update whose answer never came, and may have gone before it wrote that to the log.
+Then other servers keep the old value. So when the answer to a `SET`, `SETEX`, `SETXF`, `DEL`, `GETDEL` or
+`EXPIRE` is lost, or the request could not be delivered at all, the client sends a `DEL` for the key to the
+next server, which writes it to the log. To send the `SET` again could overwrite a newer value of another
+client.
+
+- With `log` = 1, any server will do: the client takes the next one clockwise that is up, or one of the
+  zone it turns to if none is left in this one. Only if there is no other does it ask the same one again.
+- With `log` = 0, only the server itself has what it may have stored, so the client asks that one again if it
+  is still up.
+- The caller of a `DEL` gets the answer to the second one. Every other caller gets the error, although the
+  key is gone.
+- `INCR`, `DECR`, `TAKE`, `ADD`, `LEASESET` and `PERSIST` are not made up for: they do not make other
+  copies wrong.
+
+### What the zones have in common
+
+- **Counters, rate limits and locks** (`INCR`, `DECR`, `TAKE`, `ADD`) are each zone's own: a limit applies
+  in each of them separately, and a lock taken in one is free in the others. A `SET` or `DEL` of such a key
+  removes it in all zones.
+- **Leases** are each zone's own too, so of the clients in several zones that miss, one in each reads the
+  source.
+- **Fills and updates.** What was read from the source after a miss is stored with a `LEASESET`, which other
+  zones are not told of. A plain `SET` says that the data has changed, and removes the key in all other
+  zones: a client that fills its misses that way has the zones delete each other's copies.
 
 ## Writing a client
 
@@ -692,3 +695,38 @@ With one zone all of this comes to what the ring alone says.
     a large request. Have the system forget what it has not delivered (`SO_LINGER` of 0) before you close
     it: it goes on trying for minutes, and a write that failed would come after those made since.
 11. Do not try a server that is down with requests: one that hangs stalls each of them. `PING` it.
+12. When the answer to an update is lost, send a `DEL` for its key to the next server (see Lost answers).
+
+## The invalidation log
+
+Servers with `--log` write to it what other copies are wrong about, and read what the others wrote. It is
+between servers of one version: nothing here is kept stable, and clients have no part in it.
+
+| log | named | has | read by |
+|---|---|---|---|
+| general | `<prefix>-general` | `SET`, `SETEX`, `SETXF`, `DEL`, `GETDEL`, also of a key that was not there and also refused as `TooLarge`; an `EXPIRE` that shortens the TTL or finds no key | every server |
+| zone | `<prefix>-zone-<zone>` | while a server of the zone is away: a `LEASESET` or an `ADD` that stored | the servers of the zone |
+| state | `<prefix>-state-<zone>` | of each server, whether it is away or back | the servers of the zone |
+
+In a zone's name every character but letters, digits and `-` is written as `_` and two hexadecimal digits.
+An entry is kept for an hour and goes by its age alone.
+
+Every integer is little-endian, and hashes are **rapidhash v3** of the key with the seed of `--log-seed`,
+from which its secrets are derived too (`RapidSecrets::seed` of the `rapidhash` crate):
+
+```
+stamp := u8 version (1), check[4], u64 writer
+entry := stamp, count × u64 hash        (general, zone)
+       | stamp, u8 state (1 away, 2 back)
+```
+
+`check` is the first four bytes of the hash of `oxicache invalidation log`, by which a server knows that an
+entry was made with its own seed. `writer` is the hash of the server's name: it skips its own entries.
+
+- **NATS JetStream**: a stream for each log. An entry is a message with up to some thousands of hashes, on
+  `<prefix>.log.general`, `<prefix>.log.zone.<zone>` or `<prefix>.log.state.<zone>.<writer>`. The stream
+  republishes it on the same subject with `live` in place of `log`, which is what servers subscribe to; what
+  they miss they get from the stream.
+- **Kafka**: a topic with one partition for each log. An entry is a record of one hash. The record's key and
+  its value together are the entry, divided so that compaction keeps the newest record of each writer and
+  hash, or of each writer in the state log.
