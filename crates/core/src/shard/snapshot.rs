@@ -401,12 +401,20 @@ impl Snapshot {
         Ok(Some(held))
     }
 
-    /// Open the snapshot here, if there is one, for [`Cache::load`], and
-    /// remove it from its directory: it is loaded once at most, however the
-    /// process ends, since the cache moves on from it. A file that is no
-    /// snapshot, not even a damaged one, or is another user's, is an error
-    /// and stays.
+    /// [`open`](Self::open) the snapshot here and [`remove`](Self::remove) it.
     pub fn take(&self) -> io::Result<Option<File>> {
+        let file = self.open()?;
+        if file.is_some() {
+            self.remove()?;
+        }
+        Ok(file)
+    }
+
+    /// Open the snapshot here, if there is one: to look at its [`note`], and for
+    /// [`Cache::load`] once it is [removed](Self::remove). A file that is no
+    /// snapshot, not even a damaged one, or is another user's, is an error; one
+    /// that another version of this crate wrote is [`ErrorKind::Unsupported`].
+    pub fn open(&self) -> io::Result<Option<File>> {
         let open = OpenOptions::new()
             .read(true)
             .write(true)
@@ -419,16 +427,24 @@ impl Snapshot {
         check_ours(&file)?;
         let mut magic = [0; 8];
         match file.read_exact_at(&mut magic, 0) {
-            Err(e) if e.kind() != ErrorKind::UnexpectedEof => return Err(e),
-            _ if u64::from_le_bytes(magic) != MAGIC => {
-                return Err(io::Error::new(ErrorKind::InvalidData, "not a snapshot"));
-            }
-            _ => {}
+            Err(e) if e.kind() != ErrorKind::UnexpectedEof => Err(e),
+            _ if u64::from_le_bytes(magic) == MAGIC => Ok(Some(file)),
+            // All but the last byte is the same in each.
+            _ if magic[..7] == MAGIC.to_le_bytes()[..7] => Err(io::Error::new(
+                ErrorKind::Unsupported,
+                "a snapshot of another version",
+            )),
+            _ => Err(io::Error::new(ErrorKind::InvalidData, "not a snapshot")),
         }
+    }
+
+    /// Remove the snapshot from its directory. To be done before any of it is
+    /// loaded, for it to be loaded once at most, however the process ends: the
+    /// cache moves on from it.
+    pub fn remove(&self) -> io::Result<()> {
         std::fs::remove_file(&self.path)?;
-        // Before any of it is loaded: a power cut must not bring it back.
-        self.sync_dir()?;
-        Ok(Some(file))
+        // A power cut must not bring it back.
+        self.sync_dir()
     }
 
     /// Where the snapshot is written until it is whole.

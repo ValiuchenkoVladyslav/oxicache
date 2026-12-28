@@ -77,7 +77,7 @@ impl h1::App for Api {
             cache,
             token,
             limit,
-            metrics,
+            effects,
             ..
         } = &*self.0;
         // `None` is a report, read with GET; every op is a POST.
@@ -125,9 +125,8 @@ impl h1::App for Api {
             })
             .is_some_and(|t| tcp::ct_eq(token, t));
         if !authorized {
-            metrics
-                .auth_failures
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let failures = &effects.metrics.auth_failures;
+            failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Verdict::Respond(
                 Response::new(401, "auth required", true)
                     .with_headers("\r\nwww-authenticate: Bearer"),
@@ -140,12 +139,16 @@ impl h1::App for Api {
             },
             None => {
                 Verdict::Respond(if h.path == "/hotkeys" {
-                    Response::new(200, metrics.hot.render(), false)
+                    Response::new(200, effects.metrics.hot.render(), false)
                 } else {
                     // Prometheus takes no answer that does not say its format,
                     // from version 3 on.
-                    Response::new(200, metrics.render(cache, limit), false)
-                        .with_headers("\r\ncontent-type: text/plain; version=0.0.4")
+                    Response::new(
+                        200,
+                        effects.metrics.render(cache, limit, effects.log.as_deref()),
+                        false,
+                    )
+                    .with_headers("\r\ncontent-type: text/plain; version=0.0.4")
                 })
             }
         }
@@ -154,7 +157,7 @@ impl h1::App for Api {
     #[inline]
     fn handle(&self, op: u8, body: &[u8], answer: Answer<'_>, guard: &Guard) {
         if hot::due() {
-            self.0.metrics.hot.sample_request(op, body);
+            self.0.effects.metrics.hot.sample_request(op, body);
         }
         if op == Op::Get as u8 {
             self.get(body, answer, guard)
@@ -211,7 +214,7 @@ impl Api {
     #[inline(never)]
     fn other(&self, op: u8, body: &[u8], answer: Answer<'_>, guard: &Guard) {
         ANSWER.with_borrow_mut(|frame| {
-            tcp::dispatch(op, body, &self.0.cache, &self.0.metrics, frame, guard);
+            tcp::dispatch(op, body, &self.0.cache, &self.0.effects, frame, guard);
             let mut slices = frame.slices();
             let first = slices.next().expect("a frame");
             if slices.next().is_none() && first.len() < INLINE_BODY {

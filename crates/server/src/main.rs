@@ -5,6 +5,7 @@
 //! does: the message on stderr and a non-zero exit.
 
 use std::ffi::CStr;
+use std::fs::File;
 use std::io::{ErrorKind, IsTerminal, Write};
 use std::net::SocketAddr;
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -16,6 +17,8 @@ use std::time::{Duration, Instant};
 use clap::Parser;
 use clap::builder::NonEmptyStringValueParser;
 use oxicache_core::Snapshot;
+use oxicache_server::log::{self, Following, Starting};
+use oxicache_server::size::parse_size;
 use oxicache_server::tcp::MAX_AUTH_FRAME;
 use oxicache_server::tls::Certificate;
 use oxicache_server::{Cache, Error, Options, Running, Server};
@@ -68,26 +71,12 @@ struct Config {
     /// Keep the cache across restarts: written to this file on SIGTERM or
     /// SIGINT, once connections have drained, and loaded from it (and the
     /// file removed) before the listeners open. On tmpfs or on disk; the
-    /// directory must be writable.
+    /// directory must be writable. With other servers this needs a --log, or
+    /// what changed in the meantime comes back as it was.
     #[arg(long, env = "OXICACHE_SNAPSHOT", value_name = "FILE")]
     snapshot: Option<PathBuf>,
-}
-
-fn parse_size(s: &str) -> Result<NonZeroUsize> {
-    let s = s.trim();
-    let (num, mul) = match s.chars().last() {
-        Some(c) if c.is_ascii_digit() => (s, 1usize),
-        Some('K' | 'k') => (&s[..s.len() - 1], 1 << 10),
-        Some('M' | 'm') => (&s[..s.len() - 1], 1 << 20),
-        Some('G' | 'g') => (&s[..s.len() - 1], 1 << 30),
-        _ => return Err(format!("unknown size suffix in {s:?}").into()),
-    };
-    let n = num
-        .trim()
-        .parse::<usize>()?
-        .checked_mul(mul)
-        .ok_or_else(|| format!("size {s:?} is too large"))?;
-    NonZeroUsize::new(n).ok_or_else(|| "the capacity must not be zero".into())
+    #[command(flatten)]
+    log: log::Args,
 }
 
 /// A name or zone, refused here rather than when the listeners are bound: by
@@ -127,7 +116,9 @@ fn main() -> ExitCode {
 /// The listeners are served, and their connections accepted and served,
 /// on the worker threads `Options` starts, one per CPU. The main thread
 /// waits for a signal, then shuts the listeners down. The snapshot, if
-/// there is to be one, is loaded before any of that and saved after it.
+/// there is to be one, is loaded before any of that and saved after it. With an
+/// invalidation log, that is looked at before, and what was missed is read
+/// between loading and listening.
 fn run() -> Result<()> {
     // Before any thread starts, so every thread inherits the mask and the
     // signals stay pending for `sigwait` here.
@@ -154,7 +145,14 @@ fn run() -> Result<()> {
     // One shard per CPU, so writers on different cores rarely share a lock.
     let shards = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
     raise_file_limit(args.max_conns, shards);
-    let mut cache = Cache::new(args.capacity, shards);
+    let log = args.log.read()?;
+    let mut cache = match &log {
+        Some((_, seed)) => Cache::with_seed(args.capacity, shards, *seed),
+        None => Cache::new(args.capacity, shards),
+    };
+    let log = log
+        .map(|(settings, _)| Starting::new(settings, |k| cache.hash(k), &name, &args.zone))
+        .transpose()?;
     let failed = |e: std::io::Error| {
         let path = args.snapshot.as_deref().unwrap_or(Path::new(""));
         format!("--snapshot: {}: {e}", path.display())
@@ -174,26 +172,56 @@ fn run() -> Result<()> {
         .map(Certificate::load)
         .transpose()
         .map_err(|e| format!("--tls-cert: {e}"))?;
-    if let Some(s) = &snapshot {
-        load(&mut cache, s).map_err(failed)?;
+    let file = match &snapshot {
+        Some(s) => open(s).map_err(failed)?,
+        None => None,
+    };
+    let note = file.as_ref().map(oxicache_core::note);
+    let note = note.map(|n| n.unwrap_or_default());
+    // Fails if this server must not take part in the log, and leaves the file.
+    let from = match &log {
+        Some(log) => log.check(note.as_deref())?,
+        None => None,
+    };
+    if let (Some(s), Some(file), Some(note)) = (&snapshot, file, note) {
+        s.remove().map_err(failed)?;
+        if log.is_some() && from.is_some() || log.is_none() && note.is_empty() {
+            load(&mut cache, file);
+        } else if log.is_none() {
+            warn!("starting empty: the snapshot was kept with an invalidation log");
+        }
     }
     let cache = Arc::new(cache);
     // Reclaims expired entries nobody reads, and fits the entries' memory
     // into the capacity (`Cache::rebalance`).
     let crawler = oxicache_core::spawn_crawler(&cache);
-    // One `Options` for all listeners, so they share one connection budget.
-    let opts = Options::new(args.token.clone())
-        .identity(&name, &args.zone)
-        .idle_timeout(Some(Duration::from_secs(args.idle_timeout.get())))
-        .max_connections(args.max_conns)
-        .tls(tls.as_ref().map(Certificate::config));
-    let served = match crawler {
-        Ok(_) => serve(&args, shards, &cache, opts, tls.as_ref(), &signals),
-        Err(e) => Err(format!("starting a thread: {e}").into()),
-    };
+    let mut following = None;
+    // Whether the zone takes this server to be away, and logs what it misses.
+    let mut away = from.is_some();
+    let served = (|| {
+        crawler.map_err(|e| format!("starting a thread: {e}"))?;
+        following = log.map(|l| l.follow(&cache, from)).transpose()?;
+        // One `Options` for all listeners, so they share one connection budget.
+        let opts = Options::new(args.token.clone())
+            .identity(&name, &args.zone)
+            .idle_timeout(Some(Duration::from_secs(args.idle_timeout.get())))
+            .max_connections(args.max_conns)
+            .tls(tls.as_ref().map(Certificate::config))
+            .log(following.as_ref().map(Following::log));
+        let follows = following.as_ref().map(|f| (f, &mut away));
+        serve(&args, shards, &cache, opts, tls.as_ref(), &signals, follows)
+    })();
+    let note = following.map(Following::finish);
     // Also when a thread could not be started or a listener bound: the file
     // it was loaded from is gone.
-    let saved = snapshot.map_or(Ok(()), |s| save(cache, &s).map_err(failed));
+    let saved = match (snapshot, note) {
+        (None, _) => Ok(()),
+        (Some(_), Some(_)) if !away => {
+            warn!("no snapshot is saved: nobody would log what this server misses");
+            Ok(())
+        }
+        (Some(s), note) => save(cache, &s, &note.unwrap_or_default()).map_err(failed),
+    };
     if served.is_err()
         && let Err(e) = &saved
     {
@@ -269,7 +297,9 @@ fn bind(bind: impl Fn() -> oxicache_server::Result<Server>) -> oxicache_server::
     }
 }
 
-/// Serve `cache` until a signal arrives and the connections have drained.
+/// Serve `cache` until a signal arrives and the connections have drained. The zone
+/// is told that this server is back once it listens, and that it is away before
+/// it stops, if it follows a log; whether it knows it to be away comes with that.
 fn serve(
     args: &Config,
     shards: NonZeroUsize,
@@ -277,6 +307,7 @@ fn serve(
     opts: Options,
     tls: Option<&Certificate>,
     signals: &libc::sigset_t,
+    mut follows: Option<(&Following, &mut bool)>,
 ) -> Result<()> {
     let identity = opts.identity.clone();
     let server = bind(|| Server::bind(args.tcp_addr, cache.clone(), opts.clone()))?;
@@ -309,6 +340,10 @@ fn serve(
         .flatten()
         .map(Server::start)
         .collect();
+    if let Some((following, away)) = &mut follows {
+        **away = false;
+        following.back();
+    }
     let signal = loop {
         match wait_for(signals) {
             libc::SIGHUP => reload(tls),
@@ -317,6 +352,9 @@ fn serve(
         }
     };
     info!(signal, "shutting down");
+    if let Some((following, away)) = follows {
+        *away = following.away();
+    }
     Running::shutdown_all(running);
     Ok(())
 }
@@ -357,14 +395,24 @@ fn hold(path: &Path, signals: &libc::sigset_t) -> std::io::Result<Option<Snapsho
     }
 }
 
-/// Fill `cache` from the snapshot, if there is one. Fails only if there is
-/// something else in its place; one that is damaged costs its entries, not
-/// the start.
-fn load(cache: &mut Cache, snapshot: &Snapshot) -> std::io::Result<()> {
-    let Some(file) = snapshot.take()? else {
-        info!("no snapshot, starting empty");
-        return Ok(());
-    };
+/// The snapshot, if there is one. Fails if there is something else in its place.
+fn open(snapshot: &Snapshot) -> std::io::Result<Option<File>> {
+    match snapshot.open() {
+        Ok(None) => {
+            info!("no snapshot, starting empty");
+            Ok(None)
+        }
+        Err(e) if e.kind() == ErrorKind::Unsupported => {
+            warn!("starting empty: {e}");
+            snapshot.remove().map(|()| None)
+        }
+        file => file,
+    }
+}
+
+/// Fill `cache` from a snapshot. One that is damaged costs its entries, not the
+/// start.
+fn load(cache: &mut Cache, file: File) {
     let start = Instant::now();
     let read = cache.load(file);
     let took = start.elapsed();
@@ -383,15 +431,14 @@ fn load(cache: &mut Cache, snapshot: &Snapshot) -> std::io::Result<()> {
         ),
         Err(e) => warn!(entries = cache.len(), "snapshot only partly loaded: {e}"),
     }
-    Ok(())
 }
 
 /// How long the threads that served get to let go of the cache.
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Write `cache` to `snapshot`, once this is its last handle: the workers and
-/// the crawler drop theirs moments after the listeners are shut down.
-fn save(mut cache: Arc<Cache>, snapshot: &Snapshot) -> std::io::Result<()> {
+/// Write `cache` to `snapshot` with `note`, once this is its last handle: the
+/// workers and the crawler drop theirs moments after the listeners are shut down.
+fn save(mut cache: Arc<Cache>, snapshot: &Snapshot, note: &[u8]) -> std::io::Result<()> {
     let start = Instant::now();
     let cache = loop {
         match Arc::try_unwrap(cache) {
@@ -406,7 +453,7 @@ fn save(mut cache: Arc<Cache>, snapshot: &Snapshot) -> std::io::Result<()> {
         std::thread::sleep(Duration::from_millis(1));
     };
     info!(entries = cache.len(), "saving snapshot");
-    let saved = cache.save(snapshot, &[])?;
+    let saved = cache.save(snapshot, note)?;
     info!(
         entries = saved.entries,
         bytes = saved.bytes,

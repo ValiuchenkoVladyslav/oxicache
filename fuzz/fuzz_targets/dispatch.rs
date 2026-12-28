@@ -10,8 +10,7 @@ use std::num::NonZeroUsize;
 
 use libfuzzer_sys::fuzz_target;
 use oxicache_core::{Cache, epoch};
-use oxicache_server::Metrics;
-use oxicache_server::tcp::dispatch;
+use oxicache_server::tcp::{Effects, dispatch};
 use oxicache_wire::io::{FrameWriter, split_frame};
 use oxicache_wire::{
     HEADER_LEN, Op, Status, any_set_body, expire_body, frames, incr_body, incr_value,
@@ -33,13 +32,13 @@ fuzz_target!(|data: &[u8]| {
         NonZeroUsize::new(64 << 10).unwrap(),
         NonZeroUsize::new(2).unwrap(),
     );
-    let metrics = Metrics::new();
+    let effects = Effects::default();
     let mut model: HashMap<Vec<u8>, Known> = HashMap::new();
     let mut rest = data;
     while let Ok(Some((op, body))) = split_frame(rest, 1 << 20) {
         rest = &rest[HEADER_LEN + body.len()..];
         let mut out = FrameWriter::new();
-        dispatch(op, body, &cache, &metrics, &mut out, &epoch::pin());
+        dispatch(op, body, &cache, &effects, &mut out, &epoch::pin());
         let raw = out.take();
         let Ok(Some((status, reply))) = split_frame(&raw, usize::MAX) else {
             panic!("no whole response frame");

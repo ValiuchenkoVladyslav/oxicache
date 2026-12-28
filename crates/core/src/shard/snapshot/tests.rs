@@ -562,6 +562,11 @@ fn only_a_snapshot_is_taken() {
         refused("a file");
         assert_eq!(std::fs::read(d.file()).unwrap(), text);
     }
+    // One of another version can be told from what is not ours at all.
+    std::fs::write(d.file(), b"oxicach2 and all the rest").unwrap();
+    refused("another version");
+    let e = hold(&d).open().unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::Unsupported);
     std::fs::remove_file(d.file()).unwrap();
     std::os::unix::fs::symlink(&kept, d.file()).unwrap();
     refused("a link");
