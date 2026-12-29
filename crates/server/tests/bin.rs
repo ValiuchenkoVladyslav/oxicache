@@ -324,6 +324,14 @@ fn the_log_needs_all_its_settings() {
         &[nats[0], nats[1], "--log-seed", "123"],
         "openssl rand -hex 8",
     );
+    // Not even one that is refused is for the log of an orchestrator to show.
+    let at = ("OXICACHE_LOG", "nats://u:hunter2@a:1");
+    let own = ("OXICACHE_LOG_SEED", "feedfeedfeedfeed\n");
+    for (env, what) in [([at, own], "--log <URL>"), ([own, own], "--log-seed <HEX>")] {
+        let err = usage_error(&args(&[]), &env);
+        assert!(err.contains(what), "{err}");
+        assert!(!err.contains("hunter2") && !err.contains("feed"), "{err}");
+    }
     let log = [nats, seed].concat();
     let and = |more: &[&'static str]| [&log[..], more].concat();
     refused(&and(&["--log-user", "u"]), "--log-password");

@@ -1,11 +1,14 @@
 //! Where the logs are and what they are called.
 
+use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use clap::builder::TypedValueParser;
+use clap::error::ErrorKind;
 use rustls::ClientConfig;
 
 use super::{Error, RETENTION, Result, memory, tls};
@@ -22,7 +25,8 @@ pub struct Args {
         long = "log",
         env = "OXICACHE_LOG",
         value_name = "URL",
-        requires = "log_seed"
+        requires = "log_seed",
+        value_parser = Untold(|s| s.parse::<Address>().map_err(|e| e.to_string()))
     )]
     log: Option<Address>,
     /// What keys are hashed with: 16 hexadecimal digits, drawn at random, the same
@@ -33,7 +37,7 @@ pub struct Args {
         hide_env_values = true,
         value_name = "HEX",
         requires = "log",
-        value_parser = parse_seed
+        value_parser = Untold(parse_seed)
     )]
     log_seed: Option<u64>,
     /// What the names of the streams or topics start with. A new seed needs another.
@@ -128,6 +132,29 @@ impl Args {
             retention: RETENTION,
         };
         Ok(Some((settings, seed)))
+    }
+}
+
+/// Refuses a value without showing it, as clap would: a seed with a line's end
+/// behind it is still the seed, and an address may have a password in it.
+#[derive(Clone)]
+struct Untold<T>(fn(&str) -> Result<T, String>);
+
+impl<T: Clone + Send + Sync + 'static> TypedValueParser for Untold<T> {
+    type Value = T;
+
+    fn parse_ref(
+        &self,
+        cmd: &clap::Command,
+        arg: Option<&clap::Arg>,
+        value: &OsStr,
+    ) -> Result<T, clap::Error> {
+        let value = value.to_str().ok_or_else(|| "not UTF-8".to_string());
+        value.and_then(self.0).map_err(|e| {
+            let arg = arg.map(|a| format!(" for '{a}'")).unwrap_or_default();
+            let what = format!("invalid value{arg}: {e}\n");
+            clap::Error::raw(ErrorKind::ValueValidation, what).with_cmd(cmd)
+        })
     }
 }
 
