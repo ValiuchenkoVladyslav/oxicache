@@ -7,6 +7,7 @@ use std::convert::Infallible;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
+use oxicache_core::{epoch, flush_thread_cache};
 use tokio::sync::watch;
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep, timeout};
 use tokio::{select, try_join};
@@ -127,6 +128,7 @@ pub async fn run<P: Provider>(p: &P, shared: &Shared, orders: watch::Receiver<Or
     select! {
         () = sessions => {}
         () = count_dropped(&shared.log.outbox) => {}
+        () = free() => {}
         () = ended => {}
     }
 }
@@ -147,6 +149,19 @@ async fn count_dropped(outbox: &Outbox) {
             sleep(COMPLAIN).await;
         }
         sleep(CHECK).await;
+    }
+}
+
+/// Free what was removed from the cache. The last of it, and the chunks cached for
+/// this thread, would be kept until it removes more, which may be never.
+async fn free() {
+    loop {
+        sleep(CHECK).await;
+        // What a flush seals is freed two epochs on.
+        for _ in 0..3 {
+            epoch::pin().flush();
+        }
+        flush_thread_cache();
     }
 }
 
