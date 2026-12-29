@@ -515,9 +515,16 @@ impl Reader {
     /// Entries from `mark` on, as any broker has them: some of those that are
     /// known to be there.
     async fn fetch(&self, mark: &mut Mark, sink: &mut impl FnMut(u64, &[u8])) -> Result<bool> {
-        let next = mark.next.unwrap_or(1);
-        let what = json!({ "seq": next, "batch": BATCH, "max_bytes": BATCH_BYTES });
-        let mut first = true;
+        let from = mark.next.unwrap_or(1);
+        let what = json!({ "seq": from, "batch": BATCH, "max_bytes": BATCH_BYTES });
+        let mut take = |mark: &mut Mark, entry: Entry| {
+            *mark = Mark::at(entry.seq + 1, entry.time);
+            sink(entry.time, &entry.body(self.conn.stamp));
+        };
+        // Of the state log only the newest entry of each server is there.
+        let follows = |mark: &Mark, entry: &Entry| {
+            entry.seq == mark.next.unwrap_or(1) || self.of == Of::State
+        };
         let mut entries = self.batch(&what).await?;
         while let Some(m) = timeout(ANSWER, entries.next())
             .await
@@ -528,32 +535,35 @@ impl Reader {
                 break;
             }
             let entry = Entry::told(m)?;
-            if first {
-                first = false;
-                // They were there when the log was looked at.
-                if entry.seq > next && self.of != Of::State && self.info().await?.first_seq > next {
-                    return Ok(true);
-                }
+            // Entries expire while this broker goes through them.
+            if !follows(mark, &entry) {
+                break;
             }
-            *mark = Mark::at(entry.seq + 1, entry.time);
-            sink(entry.time, &entry.body(self.conn.stamp));
+            take(mark, entry);
         }
-        if first {
-            // This broker is behind. The leader is not.
-            let next_one = json!({ "seq": next, "next_by_subj": ">" });
-            match self.conn.message(&self.stream, &next_one).await? {
-                Some(entry) if entry.seq == next || self.of == Of::State => {
-                    *mark = Mark::at(entry.seq + 1, entry.time);
-                    sink(entry.time, &entry.body(self.conn.stamp));
-                }
-                // Somebody deleted entries.
-                _ => {
-                    sleep(Duration::from_millis(100)).await;
-                    if self.info().await?.first_seq <= next {
-                        *mark = Mark::at(self.known + 1, mark.time);
-                    }
+        let next = mark.next.unwrap_or(1);
+        if next > from {
+            return Ok(false);
+        }
+        // This broker is behind, or no longer has the next one. The leader knows what
+        // became of it.
+        let next_one = json!({ "seq": next, "next_by_subj": ">" });
+        match self.conn.message(&self.stream, &next_one).await? {
+            Some(entry) if follows(mark, &entry) => take(mark, entry),
+            Some(entry) => {
+                if self.info().await?.first_seq > next {
                     return Ok(true);
                 }
+                // Somebody deleted what was in between.
+                take(mark, entry);
+            }
+            // Somebody deleted entries.
+            None => {
+                sleep(Duration::from_millis(100)).await;
+                if self.info().await?.first_seq <= next {
+                    *mark = Mark::at(self.known + 1, mark.time);
+                }
+                return Ok(true);
             }
         }
         Ok(false)
@@ -717,7 +727,167 @@ fn rfc3339(nanos: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::ops::RangeInclusive;
+
+    use parking_lot::Mutex;
+
     use super::*;
+
+    /// What a stream's brokers have, by the numbers of its entries. One was written
+    /// each second.
+    #[derive(Default)]
+    struct Stream {
+        /// The one that is asked for batches.
+        any: Vec<u64>,
+        leader: Vec<u64>,
+        first_seq: u64,
+    }
+
+    const fn at(seq: u64) -> u64 {
+        seq * 1_000_000_000
+    }
+
+    impl Stream {
+        fn answer(&self, subject: &str, asked: &Value) -> Vec<(String, String)> {
+            let from = asked["seq"].as_u64().unwrap_or(0);
+            let last = self.leader.last().copied().unwrap_or(0);
+            if subject.starts_with("$JS.API.DIRECT.GET.") {
+                let there = self.any.iter().filter(|&&n| n >= from);
+                let head = |n: &u64| {
+                    let time = rfc3339(at(*n));
+                    format!(
+                        "NATS/1.0\r\nNats-Subject: s\r\nNats-Sequence: {n}\r\n\
+                         Nats-Time-Stamp: {time}\r\n\r\n"
+                    )
+                };
+                let mut all: Vec<_> = there.map(|n| (head(n), n.to_string())).collect();
+                all.push(("NATS/1.0 204 EOB\r\n\r\n".into(), String::new()));
+                return all;
+            }
+            let answer = if subject.starts_with("$JS.API.STREAM.INFO.") {
+                json!({ "config": {}, "state": {
+                    "messages": self.leader.len(), "first_seq": self.first_seq,
+                    "last_seq": last, "last_ts": rfc3339(at(last)),
+                }})
+            } else {
+                assert!(subject.starts_with("$JS.API.STREAM.MSG.GET."), "{subject}");
+                let after = !asked["next_by_subj"].is_null();
+                let mut there = self.leader.iter();
+                match there.find(|&&n| n == from || after && n > from) {
+                    Some(n) => json!({ "message": {
+                        "subject": "s", "seq": n, "time": rfc3339(at(*n)),
+                        "data": BASE64_STANDARD.encode(n.to_string()),
+                    }}),
+                    None => json!({ "error": { "err_code": NO_MESSAGE } }),
+                }
+            };
+            vec![(String::new(), answer.to_string())]
+        }
+
+        /// Answer one client as a broker does.
+        fn serve(this: &Mutex<Self>, mut to: TcpStream) -> std::io::Result<()> {
+            let mut from = BufReader::new(to.try_clone()?);
+            to.write_all(b"INFO {\"headers\":true,\"max_payload\":1048576}\r\n")?;
+            let mut inboxes: Vec<(String, String)> = vec![];
+            let mut line = String::new();
+            while from.read_line(&mut line)? > 0 {
+                let words: Vec<_> = line.split_whitespace().collect();
+                match words[..] {
+                    ["PING"] => to.write_all(b"PONG\r\n")?,
+                    ["SUB", inbox, id] => {
+                        inboxes.push((inbox.trim_end_matches('*').into(), id.into()));
+                    }
+                    ["PUB", subject, reply, len] => {
+                        let mut body = vec![0; len.parse::<usize>().unwrap() + 2];
+                        from.read_exact(&mut body)?;
+                        let asked = serde_json::from_slice(&body).unwrap();
+                        let inbox = inboxes.iter().rfind(|(i, _)| reply.starts_with(i));
+                        let (_, id) = inbox.unwrap();
+                        for (head, body) in this.lock().answer(subject, &asked) {
+                            let (h, all) = (head.len(), head.len() + body.len());
+                            let how = match h {
+                                0 => format!("MSG {reply} {id} {all}"),
+                                _ => format!("HMSG {reply} {id} {h} {all}"),
+                            };
+                            to.write_all(format!("{how}\r\n{head}{body}\r\n").as_bytes())?;
+                        }
+                    }
+                    _ => {}
+                }
+                line.clear();
+            }
+            Ok(())
+        }
+    }
+
+    /// A number that is missing in what a broker sends is one that expired, one this
+    /// broker lacks, or one that somebody deleted.
+    #[tokio::test]
+    async fn a_missing_entry_is_looked_into() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stream: &Mutex<Stream> = Box::leak(Box::default());
+        std::thread::spawn(move || {
+            let (to, _) = listener.accept().unwrap();
+            let _ = Stream::serve(stream, to);
+        });
+        let client = async_nats::connect(format!("nats://{addr}")).await.unwrap();
+        let (_gone, lost) = tokio::sync::watch::channel(false);
+        let names = Names::new("t", "z").unwrap();
+        let stamp = Stamp::new(|_: &[u8]| 1, "a");
+        let conn = Conn {
+            client,
+            names,
+            stamp,
+            lost,
+        };
+        let mut reader = conn.read(Of::Keys(To::General)).await.unwrap();
+        let set = |any: &[u64], leader: RangeInclusive<u64>, first_seq| {
+            *stream.lock() = Stream {
+                any: any.to_vec(),
+                leader: leader.collect(),
+                first_seq,
+            };
+        };
+        let mut mark = Mark::at(5, at(4));
+        // What a read gives, and whether it asks for a check.
+        macro_rules! read {
+            () => {{
+                let mut got = vec![];
+                let until = Instant::now() + ANSWER;
+                let mut sink = |time, body: &[u8]| {
+                    let n = std::str::from_utf8(body).unwrap().parse().unwrap();
+                    assert_eq!(time, at(n));
+                    got.push(n);
+                };
+                let check = reader.read(&mut mark, until, &mut sink).await.unwrap();
+                (got, check)
+            }};
+        }
+
+        set(&[5, 6, 9, 10], 5..=10, 5);
+        assert_eq!(reader.check(mark).await.unwrap(), Standing::Good(11));
+        // 7 and 8 expire while the broker goes through the entries.
+        set(&[5, 6, 9, 10], 9..=10, 9);
+        assert_eq!(read!(), (vec![5, 6], false));
+        assert_eq!(read!(), (vec![], true));
+        assert_eq!(reader.check(mark).await.unwrap(), Standing::Expired);
+
+        // Only by the clock of the broker that was asked.
+        set(&[9, 10], 5..=10, 5);
+        assert_eq!(read!(), (vec![7], false));
+        assert_eq!(read!(), (vec![8], false));
+        assert_eq!(read!(), (vec![9, 10], false));
+
+        // 11 was deleted by hand.
+        set(&[12, 13], 12..=13, 5);
+        assert_eq!(reader.check(mark).await.unwrap(), Standing::Good(14));
+        assert_eq!(read!(), (vec![12], false));
+        assert_eq!(read!(), (vec![13], false));
+        assert_eq!(mark, Mark::at(14, at(13)));
+    }
 
     #[test]
     fn times() {
