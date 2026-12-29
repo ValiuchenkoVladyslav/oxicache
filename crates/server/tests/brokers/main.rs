@@ -394,9 +394,16 @@ fn wrong_settings(kind: Kind) {
                 })
             };
             let good = ask("INFO.good-general", serde_json::Value::Null)["config"].take();
-            for (key, value) in [("max_bytes", 1 << 20), ("max_age", 5_000_000_000_i64)] {
+            // It would repeat entries without what they say.
+            let mut bare = good["republish"].clone();
+            bare["headers_only"] = true.into();
+            for (key, value) in [
+                ("max_bytes", (1 << 20).into()),
+                ("max_age", 5_000_000_000_i64.into()),
+                ("republish", bare),
+            ] {
                 let mut config = good.clone();
-                config[key] = value.into();
+                config[key] = value;
                 // May not be longer than the age.
                 config["duplicate_window"] = 1_000_000_000.into();
                 let r = ask("UPDATE.good-general", config);

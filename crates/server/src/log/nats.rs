@@ -138,7 +138,6 @@ impl<'a> Nats<'a> {
                 Value::Number(n) if n.as_i64() == Some(-1) => {
                     is.as_i64().is_none_or(|n| n == -1 || n == 0)
                 }
-                Value::Object(want) => want.iter().all(|(k, v)| is.get(k) == Some(v)),
                 want => is == want,
             };
             if !same {
