@@ -25,6 +25,7 @@ mod settings;
 pub mod tls;
 
 use std::fmt;
+use std::mem::DropGuard;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::thread::JoinHandle;
@@ -585,11 +586,14 @@ impl Following {
     }
 }
 
-fn runtime() -> Result<Runtime> {
-    tokio::runtime::Builder::new_current_thread()
+/// Dropped by itself, a runtime waits for the names that are still being looked up:
+/// as long as it takes a DNS that does not answer.
+fn runtime() -> Result<DropGuard<Runtime, fn(Runtime)>> {
+    let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|e| Error::Setup(format!("starting a runtime: {e}")))
+        .map_err(|e| Error::Setup(format!("starting a runtime: {e}")))?;
+    Ok(DropGuard::new(rt, Runtime::shutdown_background))
 }
 
 #[cfg(test)]

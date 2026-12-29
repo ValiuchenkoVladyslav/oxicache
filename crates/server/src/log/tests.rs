@@ -442,3 +442,15 @@ fn a_server_starts_and_leaves_without_the_log() {
     following.finish();
     assert!(start.elapsed() < Duration::from_secs(1));
 }
+
+/// As a name does that no DNS server answers for.
+#[test]
+fn what_blocks_a_thread_is_not_waited_for() {
+    let start = Instant::now();
+    let rt = runtime().unwrap();
+    rt.block_on(async {
+        tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_secs(5)));
+    });
+    drop(rt);
+    assert!(start.elapsed() < Duration::from_secs(4));
+}
