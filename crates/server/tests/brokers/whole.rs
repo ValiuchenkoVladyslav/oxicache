@@ -9,7 +9,7 @@ use std::time::Duration;
 use oxicache_wire::{self as wire, Op, Status};
 
 use crate::cluster::{Cluster, Kind, Secured, Way};
-use crate::soon;
+use crate::{soon, within};
 
 struct Server {
     child: Child,
@@ -210,4 +210,26 @@ fn restarts_with_nats() {
 #[ignore = "needs KAFKA_HOME"]
 fn restarts_with_kafka() {
     restarts(Kind::Kafka);
+}
+
+/// The client keeps a connection it lost until it would have another. That had been
+/// a day.
+#[test]
+#[ignore = "needs NATS_SERVER"]
+fn lost_connections_to_nats_are_closed() {
+    let brokers = Cluster::start::<1>(Kind::Nats, "lost", Secured::default());
+    let a = Server::start(&brokers, "a", "z1", None);
+    let up = || a.metric("oxicache_log_up") == 1;
+    let files = || {
+        let all = std::fs::read_dir(format!("/proc/{}/fd", a.child.id()));
+        all.unwrap().count()
+    };
+    soon("connected", up);
+    let before = files();
+    for _ in 0..5 {
+        brokers.cut(Way::A);
+        soon("lost", || !up());
+        soon("connected again", up);
+    }
+    within(Duration::from_secs(90), "closed", || files() <= before);
 }

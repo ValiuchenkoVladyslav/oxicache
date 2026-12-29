@@ -34,6 +34,9 @@ use super::{Error, Of, Provider, Reading, Result, Session, Standing};
 const PING: Duration = Duration::from_secs(1);
 /// For the broker to answer.
 const ANSWER: Duration = Duration::from_secs(5);
+/// From when a connection is lost until the client would have another: by then nobody
+/// uses it any more, and it ends. Until then it keeps its socket.
+const OVER: Duration = Duration::from_secs(60);
 /// The longest a server takes to notice that the broker removed an "away", for
 /// which that leaves an entry behind.
 const MARKER_TTL: Duration = Duration::from_secs(60);
@@ -181,7 +184,7 @@ impl Provider for Nats<'_> {
     const EXPIRES: bool = true;
 
     async fn connect(&self) -> Result<Conn> {
-        // Set once connected: from then on there is no other attempt.
+        // Set once connected: from then on there is no other attempt in time.
         let once = Arc::new(AtomicBool::new(false));
         let done = once.clone();
         let (gone, lost) = tokio::sync::watch::channel(false);
@@ -191,7 +194,7 @@ impl Provider for Nats<'_> {
             .connection_timeout(Duration::from_secs(3))
             .request_timeout(Some(ANSWER))
             .reconnect_delay_callback(move |_| match done.load(Relaxed) {
-                true => Duration::from_secs(24 * 60 * 60),
+                true => OVER,
                 false => Duration::ZERO,
             })
             .event_callback(move |e| {
