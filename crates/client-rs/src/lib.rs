@@ -809,7 +809,8 @@ impl Backoff {
 
 /// Who the server at an address last said it is, numbered: a new number each
 /// time it is another name or zone, so that what was meant for one server is
-/// not sent to the next one at its address.
+/// not sent to the next one at its address; or has a log or none by now, on which
+/// it depends whether it is used and who makes up for what it does not answer.
 #[derive(Clone)]
 pub(crate) struct Who {
     pub(crate) number: u64,
@@ -1120,10 +1121,13 @@ impl Inner {
     /// Take in who the server says it is, and return its number.
     fn identified(&self, identity: Identity) -> u64 {
         let mut who = self.who.write();
+        let is_same = |was: &Identity| {
+            was.name == identity.name
+                && was.zone == identity.zone
+                && was.has_log == identity.has_log
+        };
         let number = match &*who {
-            Some(w) if w.identity.name == identity.name && w.identity.zone == identity.zone => {
-                w.number
-            }
+            Some(w) if is_same(&w.identity) => w.number,
             other => {
                 self.news.notify_one();
                 other.as_ref().map_or(1, |w| w.number + 1)

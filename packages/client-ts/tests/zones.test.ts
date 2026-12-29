@@ -415,20 +415,27 @@ describe("the zones given", () => {
       { ...was, zone: "b" },
       { ...was, hasLog: false },
     ]) {
-      second.who = who;
-      // biome-ignore lint/performance/noAwaitInLoops: one after the other
-      await c.set(key, 1);
-      await until(() => c.live().length === 1);
-      expect(c.nodeFor(key)).toBe("a1");
-      await c.set(key, 2);
-      expect(must(w.fakes.get("a:1")).store.has(key)).toBe(true);
+      // Not even with what finds out: nobody would hear of it.
+      const { store } = must(w.fakes.get("a:1"));
+      for (const set of [
+        () => c.set(key, 1),
+        () => c.batch([op.set(key, 1), op.set("k", 1)]),
+      ]) {
+        second.who = who;
+        store.clear();
+        // biome-ignore lint/performance/noAwaitInLoops: one after the other
+        await set();
+        expect(store.has(key)).toBe(true);
+        expect(c.live()).toEqual(["a1"]);
+        expect(c.nodeFor(key)).toBe("a1");
+        second.who = was;
+        await until(() => c.live().length === 2);
+      }
       // And use it again once it is what it was.
-      second.who = was;
-      await until(() => c.live().length === 2);
       expect(c.nodeFor(key)).toBe("a2");
       expect(c.zone).toBe("a");
     }
-    expect(error).toHaveBeenCalledTimes(2);
+    expect(error).toHaveBeenCalledTimes(4);
     error.mockRestore();
     c.close();
   });

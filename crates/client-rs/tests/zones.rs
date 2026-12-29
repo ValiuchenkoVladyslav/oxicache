@@ -298,6 +298,24 @@ async fn a_server_that_changed_zones_is_not_used() {
     assert_eq!(c.node_for(&key), back.name);
 }
 
+/// Nor is one that comes back without an invalidation log: the other zones would
+/// not hear of what it is told to change.
+#[tokio::test]
+async fn a_server_that_lost_its_log_is_not_used() {
+    let (mut servers, addrs) = each(&["a", "b"]);
+    let c = client(&[("a", &addrs[..1]), ("b", &addrs[1..])]).await;
+    let addr = servers.remove(0).stop().await;
+    let mut opts = opts();
+    opts.identity.has_log = false;
+    let back = Served::bind_with(addr, "a", opts);
+    // For no call to fail, which would have it asked again who it is.
+    tokio::time::sleep(TICK).await;
+    c.set("k", 1).await.unwrap();
+    assert_eq!(c.zone(), "b");
+    let held = direct(back.addr()).await.get::<i64>("k").await.unwrap();
+    assert_eq!(held, None);
+}
+
 /// Alone or in a batch, at home or away: a client reads what it wrote, as from a
 /// single server.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

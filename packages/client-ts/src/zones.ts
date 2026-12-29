@@ -198,6 +198,8 @@ export class Zones {
       transport = member.live() ?? (await member.connect());
       const reply = await transport.request(frame, seat);
       this.answered(member);
+      // Whatever it did, the other zones do not hear of it: it is for another.
+      if (this.isUnfit(member)) throw new MovedError(seat, seat);
       return reply;
     } catch (e) {
       if (e instanceof MovedError) await this.moved(member);
@@ -209,9 +211,13 @@ export class Zones {
   }
 
   private answered(member: Member): void {
-    // One that has no log by now cannot be used if there are several zones.
-    const isUnfit = this.zones.length > 1 && member.identity?.hasLog === false;
-    if (member.answered() || isUnfit) this.look();
+    if (member.answered() || this.isUnfit(member)) this.look();
+  }
+
+  /** Whether it has no log by now, and cannot be used as there are several
+   * zones. */
+  private isUnfit(member: Member): boolean {
+    return this.zones.length > 1 && member.identity?.hasLog === false;
   }
 
   /** What was asked of `member`, over `used`, failed with `e`. */
@@ -230,7 +236,8 @@ export class Zones {
 
   /** The server at the address of `member` is another one than was asked. */
   private async moved(member: Member): Promise<void> {
-    if (member.server.given === null) await this.zoneOf(member)?.settle();
+    if (member.server.given === null || this.isUnfit(member))
+      await this.zoneOf(member)?.settle();
     // It has to be that one: this one is refused until it is.
     else if (this.failover !== null) member.dropOut(this.failover);
     this.dropped(member);
