@@ -47,7 +47,7 @@ const OUT: usize = 1 << (usize::BITS - 2);
 
 pub(crate) struct Inner {
     /// In the order they are turned to.
-    zones: Box<[Arc<Zone>]>,
+    pub(crate) zones: Box<[Arc<Zone>]>,
     /// The place of the zone to be in while it is up.
     home: usize,
     /// The place of the zone in use, with [`TURNING`] and [`OUT`]. Set by
@@ -66,7 +66,7 @@ impl Inner {
         &self.zones[self.at()]
     }
 
-    fn at(&self) -> usize {
+    pub(crate) fn at(&self) -> usize {
         self.state.load(Acquire) & !(TURNING | OUT)
     }
 
@@ -84,8 +84,11 @@ impl Inner {
         if self.is_turning() || self.is_out() {
             return None;
         }
-        self.zone()
-            .with_view(|view| self.seat_in(view, key).map(|(_, seat)| seat.clone()))
+        let seat = self
+            .zone()
+            .with_view(|view| self.seat_in(view, key).map(|(_, seat)| seat.clone()))?;
+        // It is one that is down only if they all are.
+        (seat.node.is_up() || !self.leave(seat.node.zone)).then_some(seat)
     }
 
     /// The same of the servers in `view`, whatever the client is about to do.
@@ -141,7 +144,7 @@ impl Inner {
             loop {
                 let mut turned = std::pin::pin!(self.turned.notified());
                 turned.as_mut().enable();
-                if !self.is_turning() {
+                if !self.is_leaving(self.at()) {
                     return;
                 }
                 turned.await;
@@ -157,13 +160,36 @@ impl Inner {
     /// zone.
     fn dropped(&self, node: &Node) {
         self.zones[node.zone].look_again();
-        if self.zones.len() > 1 && !self.zones[node.zone].is_up() {
-            // Not if another round is due only later.
-            let _ = self
-                .state
-                .compare_exchange(node.zone, node.zone | TURNING, Release, Acquire);
-        }
+        self.leave(node.zone);
         self.common.news.notify_one();
+    }
+
+    /// Have the client look for another zone if `at` is the one in use and is down.
+    /// Whether it is about to.
+    ///
+    /// Whoever finds a zone down does this, and not only who drops its last server:
+    /// between that and this others see the server down already, and are to wait for
+    /// the next zone like everybody else.
+    fn leave(&self, at: usize) -> bool {
+        if self.zones.len() == 1 || self.common.failover.is_none() || self.zones[at].is_up() {
+            return false;
+        }
+        // Not if another round is due only later.
+        let turning = self
+            .state
+            .compare_exchange(at, at | TURNING, Release, Acquire);
+        match turning {
+            Ok(_) => {
+                self.common.news.notify_one();
+                true
+            }
+            Err(state) => state & TURNING != 0,
+        }
+    }
+
+    /// Whether the client is not in zone `at`, or is about to leave it.
+    pub(crate) fn is_leaving(&self, at: usize) -> bool {
+        self.at() != at || self.is_turning() || self.leave(at)
     }
 
     /// Feed one call's outcome to the failure policy.
@@ -457,7 +483,8 @@ async fn is_back(node: Arc<Node>, failover: Option<Failover>) -> bool {
 /// An update (`set`, `del`, `getdel`, `expire`) whose answer was lost may have
 /// been made without the other servers hearing of it. The client then sends a
 /// `del` of the key to the next server, which tells them all. A `del` answers what
-/// that one said; the others fail as before, with the key gone.
+/// that one said; the others fail as before, with the key gone. If no server
+/// could be reached, it is not: repeat an update that failed.
 ///
 /// A server that gives no name and zone is refused, and so is one that says it
 /// is in another zone than it is listed in, and two that go by one name: none of
@@ -941,6 +968,36 @@ mod tests {
     /// Have the server at address `at` of the zone in use be one that is down.
     fn drop_out(c: &Cluster, at: usize) {
         c.inner.zone().view().nodes[at].drop_out(Some(Failover::default()));
+    }
+
+    /// The last server of a zone is down a moment before whoever dropped it has the
+    /// client leave the zone. Others who come by just then wait too, and do not take
+    /// it for a client that has nowhere to go.
+    #[tokio::test(start_paused = true)]
+    async fn whoever_finds_its_zone_down_waits_for_the_next() {
+        for zones in 1..=2 {
+            let of = [("a", ["h:1"]), ("b", ["h:2"])];
+            let mut given = Zones::new();
+            for (name, servers) in of.into_iter().take(zones) {
+                given = given.zone(name, servers);
+            }
+            let several = zones > 1;
+            for calls in [false, true] {
+                let c = unopened(given.clone()).unwrap();
+                known(&c, 0, &[("a-0", 1)]).await;
+                let is_there = c.inner.seat(b"k").is_some();
+                assert!(is_there && !c.inner.is_turning());
+                drop_out(&c, 0);
+                if calls {
+                    assert_eq!(c.inner.seat(b"k").is_none(), several);
+                }
+                // Nothing turns this client, so it waits for as long as it can.
+                let start = Instant::now();
+                c.inner.turned().await;
+                assert_eq!(start.elapsed() > JOIN_TIMEOUT, several);
+                assert_eq!(c.inner.is_turning(), several);
+            }
+        }
     }
 
     /// What each server is asked for: its own host and port, once however

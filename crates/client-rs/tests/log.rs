@@ -111,6 +111,9 @@ async fn a_change_in_one_zone_reaches_the_others() {
 /// Readers fill the cache from the data, and writers change that and delete the
 /// key, while servers and the log are cut off, hang and come back, a whole zone
 /// now and then. After that, no server has a value other than the last.
+///
+/// It goes faster than clients can keep up with: now and then one finds no zone up,
+/// and a delete fails. It is repeated then, as whoever calls has to.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_server_keeps_an_old_value() {
     const KEYS: u64 = 200;
@@ -143,8 +146,11 @@ async fn no_server_keeps_an_old_value() {
                     let key = format!("key:{}", rng.below(KEYS));
                     if n == 0 {
                         *data.lock().entry(key.clone()).or_default() += 1;
-                        let deleted = c.del(&key).await;
-                        counts[usize::from(deleted.is_err())].fetch_add(1, Relaxed);
+                        while c.del(&key).await.is_err() {
+                            counts[1].fetch_add(1, Relaxed);
+                            tokio::time::sleep(TICK).await;
+                        }
+                        counts[0].fetch_add(1, Relaxed);
                         tokio::time::sleep(Duration::from_micros(rng.below(2000))).await;
                         continue;
                     }
@@ -200,7 +206,7 @@ async fn no_server_keeps_an_old_value() {
     let [deleted, failed, stored, refused] = counts;
     println!("deleted {deleted}, failed {failed}, stored {stored}, refused {refused}");
     assert!(deleted > 500 && stored > 500, "{counts:?}");
-    assert_eq!(failed, 0, "a server was always there");
+    assert!(failed * 100 < deleted, "there was nearly always a server");
 
     let end = Instant::now() + Duration::from_secs(20);
     loop {

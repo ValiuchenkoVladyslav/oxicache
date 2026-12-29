@@ -322,8 +322,10 @@ impl Inner {
         };
         for _ in 0..TRIES {
             self.turned().await;
-            let view = self.zone().view();
+            let at = self.at();
+            let view = self.zones[at].view();
             let mut parcels = BTreeMap::new();
+            let mut nowhere = Vec::new();
             for i in std::mem::take(&mut left) {
                 let key = keys[i as usize];
                 // It may be at another address by now.
@@ -338,9 +340,14 @@ impl Inner {
                     let mut seats = view.seats.iter().enumerate();
                     seats.find(|(_, s)| is_it(s) && !has_failed(&tried, s))
                 };
-                if let Some((at, seat)) = next.or_else(itself) {
-                    put(&mut parcels, (at, seat), (i, Op::Del as u8, key));
+                match next.or_else(itself) {
+                    Some(to) => put(&mut parcels, to, (i, Op::Del as u8, key)),
+                    None => nowhere.push(i),
                 }
+            }
+            // The last server may have been dropped just then.
+            if !nowhere.is_empty() && self.is_leaving(at) {
+                left = nowhere;
             }
             for (post, items) in posts(parcels.into_values()) {
                 let node = post.seat.node.clone();
