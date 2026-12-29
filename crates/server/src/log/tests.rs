@@ -365,8 +365,8 @@ fn a_server_returns_with_what_is_still_right() {
     let c = Server::start(&broker, "c", "z2");
     let keys = ["updated here", "updated there", "filled", "same"];
     a.hold(&keys);
-    a.set("last", "1");
     c.hold(&["last"]);
+    a.set("last", "1");
     let (a, kept) = restart(&broker, a, "a", || {
         soon("what it had left to say", || !c.has("last"));
         b.set("updated here", "2");
