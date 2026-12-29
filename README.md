@@ -282,7 +282,8 @@ Every server has a name and a zone, and tells clients both. Clients need the add
 
 Another server in a zone adds capacity. Another zone keeps traffic within zones, and the cache up when a
 whole zone fails. Servers never talk to each other: with several zones, or to keep what is cached across
-restarts, they share an [invalidation log](#the-invalidation-log).
+restarts, they share an [invalidation log](#the-invalidation-log). [How clusters and zones
+work](docs/clusters.md) explains all of this, with its tradeoffs.
 
 One zone is a list of addresses, as in the examples above. Several are listed by name, in the order a client
 is to turn to them:
@@ -363,7 +364,8 @@ oxicache-server --zone eu-1a --log nats://nats-0:4222,nats-1:4222,nats-2:4222 --
   set up in a way that loses entries, such as by size.
 - **Kafka and zones.** Give each broker the zone it is in as its `broker.rack`, by the name the servers have
   for it, and `org.apache.kafka.common.replica.RackAwareReplicaSelector` as its `replica.selector.class`.
-  Servers then read from a broker in their own zone.
+  Servers then read from a broker in their own zone. Set `replica.fetch.wait.max.ms` to 50 as well, or a change
+  takes [half a second](docs/clusters.md#kafka-and-rare-updates) to reach other zones when there are few.
 - **The seed** is a secret: with it someone could choose keys that collide. To change it, stop all servers
   and start them with another `--log-prefix`. One that finds another seed in the log refuses to start.
 - **When the log is down,** servers go on. What changes meanwhile waits in the queue: 64 MiB take about
@@ -401,8 +403,8 @@ With a `min_up` of 1, the last server of a failing zone gets all of its load bef
 it to as many as can carry that.
 
 **An update whose answer is lost** may have been made without the log being told. The client then deletes the
-key through the next server, so no copy of an old value stays, and the call fails: repeat it if you need to.
-A `del` succeeds if that worked.
+key through the next server, and the call fails. A `del` succeeds if that worked. Repeat an update that failed:
+if no server could be reached at all, an old value may have stayed.
 
 **Give entries a TTL** all the same. It is all that clears an old value when:
 
@@ -412,9 +414,9 @@ A `del` succeeds if that worked.
 - the source has replicas, and an old value was read from one that lagged.
 
 **Restarts** go one server after another in each zone, in all zones at once. Wait 20 s after each, for clients
-to find that it is back before the next one stops. That misses about a third of a zone's keys with 3 servers
-and a tenth with 10 if they keep [snapshots](#snapshots), and all of them if not. The Helm chart does this by
-itself.
+to find that it is back before the next one stops. The Helm chart does this by itself. While a server is away,
+its share of the zone's keys is missed: a third with 3 servers, a tenth with 10. Without a
+[snapshot](#snapshots) it is missed once more when the server is back.
 
 Servers are refused, and an error is logged or returned, when:
 
@@ -476,5 +478,5 @@ bun test
 cargo test --workspace
 ```
 
-See also the [wire protocol](docs/protocol.md), to write another client, the
-[performance notes](docs/performance.md), and the [decisions](docs/adr) behind it.
+See also [how clusters and zones work](docs/clusters.md), the [wire protocol](docs/protocol.md), to write
+another client, and the [performance notes](docs/performance.md).

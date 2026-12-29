@@ -614,7 +614,8 @@ its own fixture. Regenerate it with `UPDATE_RING_FIXTURE=1 cargo test -p oxicach
 Every zone is a cache for all keys, spread over the servers of that zone. Servers never talk to each
 other, and a client talks to one zone at a time: it sends every op to the key's server there, and none
 to another zone. What keeps the zones alike is the invalidation log (below), which the servers write and
-read. Without one there can be only one zone.
+read. Without one there can be only one zone. [How clusters and zones work](clusters.md) has the reasons and
+the tradeoffs; here is what a client has to do.
 
 ### Which zone
 
@@ -655,6 +656,7 @@ client.
   is still up.
 - The caller of a `DEL` gets the answer to the second one. Every other caller gets the error, although the
   key is gone.
+- If no server answers, the key is not deleted, and every caller gets the error. It is for them to try again.
 - `INCR`, `DECR`, `TAKE`, `ADD`, `LEASESET` and `PERSIST` are not made up for: they do not make other
   copies wrong.
 

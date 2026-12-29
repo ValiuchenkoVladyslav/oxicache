@@ -6040,7 +6040,7 @@ the second table is not four times the first. 64x16 is 64 connections with 16 re
 
 ## Hashes for the invalidation log, and what the log costs (2026-12-28)
 
-With [ADR 2](adr/0002-one-zone-per-client.md) servers tell each other which keys have changed, by hash. So the
+[Servers tell each other](clusters.md#the-invalidation-log) which keys have changed, by hash. So the
 hash of a key is now rapidhash v3 as published, under a seed that servers share, in place of a faster one with
 a `spread` step after it. Clients use one zone at a time.
 
@@ -6084,6 +6084,22 @@ server that is written to, two in other zones that read the log, and three broke
 
 Every reader read all 50,000, and nothing was dropped. The readers did not have the keys, so what freeing the
 entries takes is not in there. Kafka was measured less than a minute after it started, and with 512 MB of heap.
+
+**Until other zones have deleted a key** that was changed in one, in ms after the client that changed it had its
+answer. Two other zones that ask for the key all the time, three brokers with 3 replicas (2026-12-29):
+
+| log | other updates a second | median | 99 % | most |
+|---|---|---|---|---|
+| NATS | 0 | 7.1 | 8.4 | 14.7 |
+| NATS | 2,000 | 6.4 | 8.7 | 9.8 |
+| Kafka, read in the own zone | 0 | 537 | 562 | 564 |
+| Kafka, read in the own zone | 2,000 | 33 | 72 | 77 |
+| the same with `replica.fetch.wait.max.ms=50` | 0 | 70 | 96 | 100 |
+| Kafka, read from the leader | 0 | 32 | 44 | 48 |
+
+5 ms of it are what a server gathers entries for before it sends them. The half second is Kafka's: a follower hears
+that an entry is committed only with the next answer to its fetch, for which the leader waits 500 ms if nothing else is
+written.
 
 **Clients**, 64 calls at once over one connection, nanoseconds a call, before and after:
 

@@ -79,10 +79,10 @@ of the zone have its keys.
 helm upgrade cache charts/oxicache --reuse-values --set image.tag=0.2.0
 ```
 
-- **What it costs.** Without snapshots every server comes back empty, so each zone misses all of its keys
-  once. With `snapshot.enabled` a server comes back with what it had, less what changed while it was away,
-  and only the keys that moved to the others meanwhile are missed: about a third of a zone's with 3 servers,
-  a tenth with 10.
+- **What it costs.** While a server is away the others start without its share of the zone's keys, so that is
+  missed as far as clients ask for it: a third of the keys with 3 servers, a tenth with 10. With
+  `snapshot.enabled` a server comes back with what it had, less what changed meanwhile. Without, it comes
+  back empty, and its share is missed once more.
 - **One server in a zone** has no other to take its keys: the zone's clients use another zone while it
   restarts, and with a single zone their calls fail.
 - **What must not be mixed.** If the release notes say that the protocol or the hash of keys has changed,
