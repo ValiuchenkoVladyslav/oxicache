@@ -417,6 +417,7 @@ async fn send(
     orders: watch::Receiver<Orders>,
 ) -> Result<Infallible> {
     let outbox = &log.outbox;
+    // How many of `most` it has not written, as there were no more.
     let write = async |taken: &mut Taken<'_>, mut most: usize| {
         while most > 0 && !taken.is_empty() {
             let hashes = taken.next(most.min(MOST));
@@ -426,9 +427,9 @@ async fn send(
             log.stats.sent.fetch_add(n as u64, Relaxed);
             most -= n;
         }
-        Ok::<_, Error>(())
+        Ok::<_, Error>(most)
     };
-    let mut late = To::ALL.map(|to| outbox.take_late(to));
+    let mut late = To::ALL.map(|to| outbox.take_late(to, 0));
     let mut tick = interval(LATE_EVERY);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     loop {
@@ -449,17 +450,15 @@ async fn send(
         if due {
             let flush = orders.borrow().flush;
             for (to, late) in To::ALL.into_iter().zip(&mut late) {
-                loop {
+                let mut most = if flush { usize::MAX } else { LATE_MOST };
+                while most > 0 {
                     if late.is_empty() {
-                        *late = outbox.take_late(to);
+                        *late = outbox.take_late(to, most.min(MOST));
                     }
                     if late.is_empty() {
                         break;
                     }
-                    write(late, if flush { usize::MAX } else { LATE_MOST }).await?;
-                    if !flush {
-                        break;
-                    }
+                    most = write(late, most).await?;
                 }
             }
         }

@@ -209,6 +209,7 @@ fn the_log_comes_back() {
     let last = back.elapsed();
     // 5,000 at 10,000 a second.
     assert!(last > Duration::from_millis(250), "{last:?}");
+    assert!(last < Duration::from_secs(3), "{last:?}");
     assert!(first < last / 2, "{first:?} of {last:?}");
     assert_eq!(a.log().outbox.len(), 0);
     assert_eq!(b.log().stats.removed.load(Relaxed), 5_001);

@@ -153,17 +153,18 @@ impl Outbox {
         self.taken(to, hashes)
     }
 
-    /// Take late entries for `to`: a part's, if any has some.
-    pub fn take_late(&self, to: To) -> Taken<'_> {
+    /// Take `least` late entries for `to` or, as a part is taken whole, more; fewer
+    /// only if there are no more.
+    pub fn take_late(&self, to: To, least: usize) -> Taken<'_> {
         let mut hashes = Vec::new();
         for part in &self.parts {
-            let set = &mut part.0.lock().late[to as usize];
-            if !set.is_empty() {
-                self.in_flight.fetch_add(set.len(), Relaxed);
-                hashes.extend(set.drain());
-                shrink(set);
+            if hashes.len() >= least {
                 break;
             }
+            let set = &mut part.0.lock().late[to as usize];
+            self.in_flight.fetch_add(set.len(), Relaxed);
+            hashes.extend(set.drain());
+            shrink(set);
         }
         self.taken(to, hashes)
     }
@@ -285,11 +286,13 @@ mod tests {
     fn write_late(o: &Outbox, to: To) -> Vec<u64> {
         let mut v = Vec::new();
         loop {
-            let t = o.take_late(to);
+            let t = o.take_late(to, 10);
             if t.is_empty() {
                 return v;
             }
-            v.extend(write(t));
+            let part = write(t);
+            assert!(part.len() >= 10 || o.len() == 0);
+            v.extend(part);
         }
     }
 
