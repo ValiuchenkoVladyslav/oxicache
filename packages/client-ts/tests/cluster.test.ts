@@ -367,57 +367,39 @@ describe("failover", () => {
     expect(c.live().length).toBe(2);
   });
 
-  test("every call to a dead transport is a failure, since it counts nothing more", async () => {
+  test("a transport is used for as long as its server is, whatever it fails with", async () => {
     const { fakes: servers, nodes } = fakes(3);
-    const server = must(servers[0]) as Fake & {
-      setbacks: number;
-      isDead: boolean;
+    const first = must(servers[0]);
+    let opened = 0;
+    const node = must(nodes[0]);
+    const open = () => {
+      opened++;
+      return first;
     };
-    server.setbacks = 0;
-    server.isDead = false;
-    const c = await cluster({ ...opts(nodes) });
-    const key = keyOn(c, "10.0.0.0:4433");
-    server.fail = new ClosedError();
-    server.setbacks = 1;
-    server.isDead = true;
-    expect(c.get(key)).rejects.toBeInstanceOf(ClosedError);
-    await Bun.sleep(0);
-    expect(c.live().length).toBe(3);
-    expect(c.get(key)).rejects.toBeInstanceOf(ClosedError);
-    await Bun.sleep(0);
-    expect(c.live().length).toBe(2);
+    const c = await cluster({
+      ...opts([{ ...node, open }, ...nodes.slice(1)]),
+    });
+    const key = keyOn(c, node.name);
+    await c.set(key, 1);
+    // It sees to its connection itself: this may be put right.
+    first.fail = new StatusError(Status.Unauthorized, "no");
+    await expect(c.get(key)).rejects.toBe(first.fail);
+    first.fail = null;
+    expect(await c.get<number>(key)).toBe(1);
+    expect(opened).toBe(1);
+    c.close();
   });
 
-  test("a transport that is dead for good is replaced by a fresh one", async () => {
-    const { nodes } = fakes(3);
-    const opened: Fake[] = [];
-    // Each open is a new connection to the same server: it sees what the
-    // last one stored.
-    const reopens: Node = {
-      name: "10.0.0.0:4433",
-      open: () => {
-        const f = new Fake("10.0.0.0:4433");
-        for (const [k, v] of opened.at(-1)?.store ?? []) f.store.set(k, v);
-        opened.push(f);
-        return f;
-      },
-    };
-    const c = await cluster({ ...opts([reopens, ...nodes.slice(1)]) });
-    const key = keyOn(c, "10.0.0.0:4433");
-    await c.set(key, 1);
-    // Its token refused on a reconnect, say: the call fails and the
-    // transport is closed, never to answer again.
-    const first = must(opened[0]);
-    first.request = () => {
-      first.isOpen = false;
-      return Promise.reject(new StatusError(Status.Unauthorized, "no"));
-    };
-    expect(c.get(key)).rejects.toBeInstanceOf(StatusError);
-    await Bun.sleep(0);
-    // The next call opens a new connection rather than failing forever.
-    expect(await c.get<number>(key)).toBe(1);
-    expect(opened.length).toBe(2);
-    expect(c.live().length).toBe(3);
+  test("a value that cannot be decoded is an error in its place in a batch", async () => {
+    const { fakes: servers, nodes } = fakes(1);
+    const c = await cluster({ ...opts(nodes) });
+    // A string of five bytes, without them.
+    must(servers[0]).store.set("bad", Uint8Array.of(0xa5));
+    const ops = [op.set("a", 1), op.get("bad"), op.get<number>("a")] as const;
+    const [, bad, good] = await c.batch(ops);
+    expect(bad).toBeInstanceOf(Error);
+    expect(good).toBe(1);
+    c.close();
   });
 
   test("ping reaches every server and reports the one that is down", async () => {

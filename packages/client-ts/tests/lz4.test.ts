@@ -10,6 +10,7 @@ import {
 } from "bun:test";
 import {
   type Client,
+  ClosedError,
   cluster,
   DecodeError,
   encodeValue,
@@ -170,7 +171,7 @@ describe("clients", () => {
           compressAbove: 100,
         }),
       ).rejects.toThrow(COMPRESS_ABOVE);
-      expect(t.isOpen).toBe(false);
+      await expect(t.ping()).rejects.toBeInstanceOf(ClosedError);
     });
 
     test("log a compressed value and take it for a miss", async () => {

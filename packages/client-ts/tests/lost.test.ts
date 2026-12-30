@@ -3,7 +3,7 @@
  * without the others hearing of it, so the next one deletes the key everywhere.
  * The Rust client's `tests/lost.rs` has the same.
  */
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import {
   type Client,
   ClosedError,
@@ -22,6 +22,8 @@ import { Line } from "./line";
 import { keyOn, must, until } from "./must";
 import { connect, startServer } from "./server";
 import { World } from "./world";
+
+const NOT_MADE_UP_FOR = /could not be made up for/;
 
 const utf8 = new TextDecoder();
 
@@ -225,6 +227,21 @@ describe("an update that was not answered", () => {
     await expect(c.del("k")).rejects.toBeInstanceOf(ClosedError);
     expect(asked).toEqual(["Del k", "Del k"]);
     c.close();
+  });
+
+  test("one that nobody deletes is told of", async () => {
+    const warn = spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const w = new World();
+      recorded(w.add("a:1"), (o) => o !== Op.Ping);
+      const c = await w.cluster({ failover: { failures: 100 } });
+      await expect(c.set("k", 1)).rejects.toBeInstanceOf(ClosedError);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn.mock.calls[0]?.[0]).toMatch(NOT_MADE_UP_FOR);
+      c.close();
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   test("servers are asked until one deletes it", async () => {

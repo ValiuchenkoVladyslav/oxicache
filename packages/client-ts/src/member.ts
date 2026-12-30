@@ -5,6 +5,7 @@
  * The Rust client's `src/node.rs` is the same.
  */
 import type { Server } from "./addr.js";
+import { Backoff } from "./backoff.js";
 import {
   ClosedError,
   IdentityError,
@@ -90,8 +91,8 @@ export interface Opening extends Promise<Transport> {
 export type OpenServer = (host: string, port: number) => Transport | Opening;
 
 /** Whether an error says the server is not answering, rather than answering
- * something unwanted. A refused token counts: its transport is dead, until
- * the next call replaces it. */
+ * something unwanted. A refused token counts: until it is right there is no use
+ * for the server. */
 export function unreachable(e: unknown): boolean {
   return e instanceof StatusError ? e.status === Status.Unauthorized : true;
 }
@@ -110,14 +111,9 @@ export function isRefused(e: unknown): boolean {
   );
 }
 
-/** Whether a transport has failed for good, by its own word or, for one that
- * does not say, by being closed. */
-function isDead(t: Transport): boolean {
-  return t.isDead ?? !t.isOpen;
-}
-
 /** One server's connection and what the failure policy knows about it. */
 export class Member {
+  /** Once there was one: it sees to its connection itself from then on. */
   private transport: Transport | null = null;
   private opening: Promise<Transport> | null = null;
   /** Rejects the callers waiting on `opening`. */
@@ -129,9 +125,9 @@ export class Member {
   private closed: boolean = false;
   /** Connection failures since the last answer. */
   private failures = 0;
-  /** Setbacks the current transport does not count: failed `open`
-   * attempts, and those of the dead transports it replaced. */
-  private retired = 0;
+  /** The attempts to `open` a transport that failed. */
+  private unopened = 0;
+  private readonly backoff = new Backoff();
   /** The setbacks count as of the last failure counted, so that the other
    * calls that failed with it are not counted again. */
   private counted = 0;
@@ -148,8 +144,9 @@ export class Member {
   /** Off the ring: closed once nothing is under way. */
   private leaving: (() => void) | null = null;
 
-  /** Who the server said it is, the last time it did. */
-  private said: Identity | null = null;
+  /** Why it cannot be asked for anything, if that is that it does not say who it
+   * is. */
+  refusal: string | null = null;
 
   constructor(
     readonly server: Server,
@@ -164,30 +161,25 @@ export class Member {
 
   /** Who the server last said it is. */
   get identity(): Identity | null {
-    return this.transport?.identity ?? this.said;
+    return this.transport?.identity ?? null;
   }
 
-  /** The connection, if there is one that has not failed for good. */
+  /** The way to it, if it was ever there. */
   live(): Transport | null {
-    const t = this.transport;
-    return t !== null && !isDead(t) ? t : null;
+    return this.transport;
   }
 
   /**
-   * The connection to this server, opened if needed; concurrent callers share
-   * one attempt. It is cleared in a `finally` on the promise, not in `start`:
-   * a factory that throws synchronously would run that clear before
-   * `opening` is assigned. `close` rejects the callers waiting on it, since
-   * an attempt lasts as long as the server takes to answer, if it ever does.
-   * A transport that is dead for good would fail every call: it is replaced.
+   * The way to this server, opened if needed; concurrent callers share one
+   * attempt, and those that fail in a row back off. It is cleared in a `finally`
+   * on the promise, not in `start`: a factory that throws synchronously would run
+   * that clear before `opening` is assigned. `close` rejects the callers waiting
+   * on it, since an attempt lasts as long as the server takes to answer, if it
+   * ever does.
    */
   connect(): Promise<Transport> {
     if (this.closed) return Promise.reject(new ClosedError());
-    const t = this.transport;
-    if (t !== null) {
-      if (!isDead(t)) return Promise.resolve(t);
-      this.retire(t);
-    }
+    if (this.transport !== null) return Promise.resolve(this.transport);
     this.opening ??= new Promise<Transport>((resolve, reject) => {
       this.giveUp = reject;
       this.start().then(resolve, reject);
@@ -200,6 +192,8 @@ export class Member {
 
   private async start(): Promise<Transport> {
     const { host, port } = this.server;
+    await this.backoff.wait();
+    if (this.closed) throw new ClosedError();
     let transport: Transport;
     try {
       const opening = this.openServer(host, port);
@@ -207,13 +201,15 @@ export class Member {
       transport = await opening;
     } catch (e) {
       // One attempt, however many callers wait on it.
-      this.retired++;
+      this.unopened++;
+      this.backoff.failed();
       throw e;
     } finally {
       this.pending = null;
     }
     this.onOpen(transport);
     // Opened after the cluster was closed: nobody wants it.
+    // biome-ignore lint/suspicious/noUnnecessaryConditions: closed meanwhile
     if (this.closed) transport.close();
     else this.transport = transport;
     return transport;
@@ -222,16 +218,26 @@ export class Member {
   /** Have the server answer, and be the one it was given as. That alone does not
    * have it used: see {@link answered}. It may be given up after `ms`. */
   async ping(ms?: number): Promise<void> {
-    const t = await this.connect();
-    await t.ping(ms);
-    this.check(t.identity);
+    let refusal: string | null = null;
+    try {
+      const t = await this.connect();
+      await t.ping(ms);
+      this.check(t.identity);
+    } catch (e) {
+      if (e instanceof IdentityError) refusal = e.message;
+      throw e;
+    } finally {
+      this.refusal = refusal;
+    }
   }
 
   /** Whether a server that answered can be used: it `is` who it says. */
   private check(is: Identity | null): void {
     const { given, addr } = this.server;
     if (is === null)
-      throw new IdentityError(`the server at ${addr} does not say who it is`);
+      throw new IdentityError(
+        `the server at ${addr} was refused, as it does not say who it is`,
+      );
     if (given !== null && !isSame(is, given)) throw new MovedError(is, given);
   }
 
@@ -243,8 +249,7 @@ export class Member {
    */
   async ready(): Promise<void> {
     const t = await this.connect();
-    if (t.identity !== null) this.check(t.identity);
-    else if (this.server.given === null) await this.ping();
+    if (t.identity !== null || this.server.given === null) await this.ping();
   }
 
   /** Whether it answers in {@link JOIN_TIMEOUT_MS}. */
@@ -281,34 +286,22 @@ export class Member {
     );
   }
 
-  /** Drop a dead transport, keeping its setbacks counted, so that the next
-   * `connect` opens a fresh one. */
-  private retire(t: Transport): void {
-    this.retired += t.setbacks ?? 0;
-    this.said = t.identity ?? this.said;
-    this.transport = null;
-    t.close();
-  }
-
   /** Connections lost plus connect attempts failed, or `null` for a
    * transport that does not count them. */
   private setbacks(): number | null {
     const t = this.transport;
-    if (t === null) return this.retired;
+    if (t === null) return this.unopened;
     if (t.setbacks === undefined) return null;
-    return this.retired + t.setbacks;
+    return this.unopened + t.setbacks;
   }
 
   /**
    * Whether a call that failed for want of a connection failed with a lost
    * connection or connect attempt not counted yet, and if so count it: one
    * lost connection fails every call queued on it, and it is one failure.
-   * Without a count from the transport every failed call is one, and so is
-   * every call to a transport that is dead (`used`, the one the call went
-   * to), which counts nothing more.
+   * Without a count from the transport every failed call is one.
    */
-  newSetback(used: Transport | null): boolean {
-    if (used !== null && isDead(used)) return true;
+  newSetback(): boolean {
     const seen = this.setbacks();
     if (seen === null) return true;
     if (seen <= this.counted) return false;
@@ -339,7 +332,13 @@ export class Member {
   /** Not used until it answers. */
   dropOut(policy: Failover): void {
     this.isUp = false;
-    this.askAt = performance.now() + policy.retryMs;
+    this.askAfter(performance.now() + policy.retryMs);
+  }
+
+  /** Send it a ping at `at`, but not before it can be: one that waits for its
+   * turn to connect keeps the process. */
+  askAfter(at: number): void {
+    this.askAt = Math.max(at, this.backoff.notBefore);
   }
 
   /** A request starts; every one is matched by an {@link end}. */
@@ -361,6 +360,7 @@ export class Member {
   close(reason: ClosedError): void {
     this.closed = true;
     this.giveUp?.(reason);
+    this.backoff.cut();
     this.pending?.close?.();
     this.transport?.close();
   }

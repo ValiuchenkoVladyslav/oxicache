@@ -10,20 +10,21 @@
  *
  * A lost connection is reconnected lazily by the next call, which
  * re-authenticates and re-issues the in-flight calls once: every call not yet
- * written, and the reads (get, ttl, ping) that were. A set, add, del, getdel,
- * expire, persist, incr, decr or batch that may
- * have reached the server rejects with `ClosedError` instead, since repeating
- * it could change its answer (a del would report the key absent) or undo a
- * newer write. Failed attempts back off from `BACKOFF_MIN_MS` to
- * `BACKOFF_MAX_MS`; a connect that takes longer than `connectTimeoutMs` is a
- * failed attempt. A refused token or a server that does not speak the
- * protocol is permanent: every later call rejects with that error, as after
- * `close()`. A server that does not say who it is, or is another than the one
- * a call is for, is refused without being sent the call. Status and encoding errors fail only their call.
+ * written, and the reads (get, ttl, ping) that were, unless the server had
+ * fallen silent. A set, add, del, getdel, expire, persist, incr, decr or batch
+ * that may have reached the server rejects with `ClosedError` instead, since
+ * repeating it could change its answer (a del would report the key absent) or
+ * undo a newer write. A connect that takes longer than `connectTimeoutMs` is a
+ * failed attempt, and so is one whose token the server refuses, or that finds a
+ * server of another protocol: any of it may be put right without this client.
+ * Failed attempts back off (`../backoff.ts`). A server that does not say who it
+ * is, or is another than the one a call is for, is refused without being sent
+ * the call. Status and encoding errors fail only their call.
  */
 import { isIP, connect as netConnect, type Socket } from "node:net";
 import { checkServerIdentity, connect as tlsConnect } from "node:tls";
 import { isPath, pathOrAddr } from "../addr.js";
+import { Backoff } from "../backoff.js";
 import { lz4 } from "../lz4.js";
 import {
   ClosedError,
@@ -105,11 +106,6 @@ export const CONNECT_TIMEOUT_MS = 5_000;
 
 /** How often in `silenceMs` a link looks whether it heard anything. */
 const LOOKS = 4;
-
-/** Wait before the second reconnect attempt in a row; the first is immediate. */
-export const BACKOFF_MIN_MS = 100;
-/** Every failed attempt doubles the wait, up to this. */
-export const BACKOFF_MAX_MS = 5_000;
 
 /** How long a server may take to hang up too once this side has. */
 const HANG_UP_MS = 1_000;
@@ -397,7 +393,7 @@ class Link {
       // the network is back. Node throws for a Unix socket, which has neither.
       this.raw?.resetAndDestroy();
       this.socket.destroy();
-      this.lose(timedOut("the server", limit));
+      this.lose(timedOut("the server", limit), true);
     }, ms);
   }
 
@@ -446,12 +442,9 @@ class Link {
         }
       }
     } catch (e) {
-      // The stream is desynchronised and this server cannot be trusted again:
-      // the transport dies. The oldest caller learns why, the rest get
-      // ClosedError.
+      // The stream is desynchronised. The oldest caller learns why.
       const err = e instanceof Error ? e : new Error(String(e));
       this.takePending()?.reject(err);
-      this.owner.condemn(new ClosedError(err));
       this.socket.destroy();
       this.lose(err);
     }
@@ -470,8 +463,9 @@ class Link {
     return p;
   }
 
-  /** The connection is gone: stop the heartbeat and hand the waiting calls back. */
-  private lose(err?: unknown): void {
+  /** The connection is gone, `inSilence` if it was waited for in vain: stop the
+   * heartbeat and hand the waiting calls back. */
+  private lose(err?: unknown, inSilence = false): void {
     if (this.lost) return;
     this.lost = new ClosedError(err);
     clearTimeout(this.keepalive);
@@ -485,31 +479,27 @@ class Link {
     this.outboxBytes = 0;
     this.pending.length = 0;
     this.head = 0;
-    this.owner.onLost(this, this.lost, waiting, written);
+    this.owner.onLost(this, this.lost, waiting, written, inSilence);
   }
 }
 
 /**
- * The connection supervisor: the current link or the reason there will
- * never be one again, plus the reconnect attempt that calls wait on.
+ * The connection supervisor: the current link, or the reconnect attempt that
+ * calls wait on.
  */
 export class TcpTransport implements Transport {
   private link: Link | null = null;
-  /** Set once, by `close()` or a fatal error; reported by every later call. */
-  private dead: Error | null = null;
+  /** Set by `close()`, and what every later call fails with. */
+  private closed: ClosedError | null = null;
   /** The calls that wait for a connection. */
   private readonly line: Pending[] = [];
-  /** Ends the backoff wait early; set only while an attempt is in it. */
-  private wake: (() => void) | null = null;
   /**
    * The socket being opened, until it is authenticated or has failed;
    * `close()` destroys it, which fails the attempt at once rather than after a
    * connect or AUTH that may take as long as the server likes.
    */
   private connecting: Socket | null = null;
-  private backoffMs = BACKOFF_MIN_MS;
-  /** By `performance.now()`: the wall clock may be set back. */
-  private notBefore = 0;
+  private readonly backoff = new Backoff();
   private reconnected = 0;
   private setbackCount = 0;
   private who: Identity | null = null;
@@ -567,12 +557,6 @@ export class TcpTransport implements Transport {
     return this.who;
   }
 
-  /** Whether the transport is closed or has failed for good: it will never
-   * reconnect, and every call rejects with the same error. */
-  get isDead(): boolean {
-    return this.dead !== null;
-  }
-
   /** How many times the connection has been re-established. */
   get reconnects(): number {
     return this.reconnected;
@@ -591,10 +575,10 @@ export class TcpTransport implements Transport {
 
   /** Close for good; every in-flight and later call rejects with ClosedError. */
   close(): void {
-    if (this.dead) return;
-    this.dead = new ClosedError();
+    if (this.closed) return;
+    this.closed = new ClosedError();
     this.link?.discard();
-    this.wake?.();
+    this.backoff.cut();
     this.connecting?.destroy();
   }
 
@@ -603,27 +587,24 @@ export class TcpTransport implements Transport {
   }
 
   request(frame: Uint8Array, to?: ServerId): Promise<Reply> {
-    if (this.dead) return Promise.reject(this.dead);
+    if (this.closed) return Promise.reject(this.closed);
     return new Promise((resolve, reject) => {
       this.enqueue({ frame, resolve, reject, retry: true, to });
     });
   }
 
-  /** Remember a fatal error; the first one stands. */
-  condemn(err: Error): void {
-    this.dead ??= err;
-  }
-
   /**
    * A link is gone: re-issue its calls on the next link where allowed, reject
    * the rest. The first `written` may have reached the server, so of those
-   * only reads are repeated.
+   * only reads are repeated, and not if it was `inSilence`: they would be waited
+   * for as long once more.
    */
   onLost(
     link: Link,
     err: ClosedError,
     waiting: Pending[],
     written: number,
+    inSilence: boolean,
   ): void {
     // A link that never became current (AUTH failed on it) is counted as
     // the failed attempt it belongs to.
@@ -634,7 +615,7 @@ export class TcpTransport implements Transport {
     for (const [i, p] of waiting.entries()) {
       const op = p.frame[0];
       const isRead = op === Op.Get || op === Op.Ttl || op === Op.Ping;
-      if (p.retry && (i >= written || isRead)) {
+      if (p.retry && (i >= written || (isRead && !inSilence))) {
         p.retry = false;
         this.enqueue(p);
       } else {
@@ -649,7 +630,7 @@ export class TcpTransport implements Transport {
    * out in the order they were made.
    */
   private enqueue(p: Pending): void {
-    if (this.dead) p.reject(this.dead);
+    if (this.closed) p.reject(this.closed);
     else if (this.link !== null && this.line.length === 0) {
       const { identity } = this.link;
       if (p.to === undefined || isSame(identity, p.to)) this.link.send(p);
@@ -673,41 +654,17 @@ export class TcpTransport implements Transport {
   }
 
   private async reconnect(): Promise<void> {
-    const wait = this.notBefore - performance.now();
-    if (wait > 0) await this.backOff(wait);
-    if (this.dead) throw this.dead;
+    await this.backoff.wait();
+    if (this.closed) throw this.closed;
     try {
       await this.open();
     } catch (e) {
       this.setbackCount++;
-      // A refused token will be refused again; anything else is retried.
-      if (e instanceof StatusError && e.status === Status.Unauthorized) {
-        this.dead = e;
-      } else {
-        this.notBefore = performance.now() + this.backoffMs;
-        this.backoffMs = Math.min(this.backoffMs * 2, BACKOFF_MAX_MS);
-      }
+      this.backoff.failed();
       throw e;
     }
-    this.backoffMs = BACKOFF_MIN_MS;
+    this.backoff.succeeded();
     this.reconnected++;
-  }
-
-  /**
-   * Sleep `ms`, or less if `close()` comes first: nobody waits on a closed
-   * transport. Not unref'd: only a call starts an attempt, so there is always
-   * one waiting, and the process must not end under it.
-   */
-  private backOff(ms: number): Promise<void> {
-    return new Promise((resolve) => {
-      // Timers drop a fraction, and would end the wait before its time.
-      const timer = setTimeout(() => this.wake?.(), Math.ceil(ms));
-      this.wake = () => {
-        clearTimeout(timer);
-        this.wake = null;
-        resolve();
-      };
-    });
   }
 
   /** Connect, and have the new link for the current one. */
@@ -719,14 +676,14 @@ export class TcpTransport implements Transport {
       });
     } catch (e) {
       // The socket destroyed by `close()`: the callers learn it is closed.
-      throw this.dead && e instanceof ClosedError ? this.dead : e;
+      throw this.closed && e instanceof ClosedError ? this.closed : e;
     } finally {
       this.connecting = null;
     }
-    if (this.dead) {
+    if (this.closed) {
       // Closed while connecting: nobody wants this link.
       link.discard();
-      throw this.dead;
+      throw this.closed;
     }
     this.link = link;
     this.who = link.identity;

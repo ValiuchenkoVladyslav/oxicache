@@ -138,7 +138,11 @@ export class Watcher {
   constructor(
     private readonly discovery: Discovery,
     servers: readonly Server[],
-    private readonly apply: (change: Change) => Promise<void>,
+    /** Handed every answer, and what it changes. */
+    private readonly apply: (
+      servers: readonly Server[],
+      change: Change,
+    ) => Promise<void>,
   ) {
     this.members = new Members(servers, discovery.removeAfter);
     this.due = this.last + discovery.refreshMs;
@@ -150,6 +154,12 @@ export class Watcher {
     if (this.hurried) return;
     this.hurried = true;
     if (this.abort === null) this.plan();
+  }
+
+  /** The lookup before this one failed with `e`: look again soon. */
+  failed(e: unknown): void {
+    this.report(e);
+    this.hurry();
   }
 
   stop(): void {
@@ -186,9 +196,7 @@ export class Watcher {
     try {
       const servers = await lookup(this.discovery, abort.signal);
       if (this.stopped) return;
-      const change = this.members.answer(servers, scheduled);
-      if (change.joined.length > 0 || change.left.size > 0)
-        await this.apply(change);
+      await this.apply(servers, this.members.answer(servers, scheduled));
     } catch (e) {
       if (!this.stopped) this.report(e);
     } finally {

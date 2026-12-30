@@ -21,7 +21,6 @@ import {
   type Compression,
   IdentityError,
   MovedError,
-  type Transport,
 } from "./transport.js";
 import type { Reply } from "./wire.js";
 import {
@@ -172,8 +171,17 @@ export class Zones {
     return this.dead ?? this.zone.whyNot();
   }
 
+  /** Whether the client is not in `zone`, or is about to leave it. */
+  isLeaving(zone: Zone): boolean {
+    // That may have gone down without a call that failed: DNS says that its
+    // servers are gone, or they are refused.
+    if (this.turn === null && this.leave()) this.look();
+    return this.turn !== null || zone !== this.zone;
+  }
+
   /** Wait until the client is not about to change zones. */
   async turned(): Promise<void> {
+    if (!this.isLeaving(this.zone)) return;
     const { turn } = this;
     if (turn === null) return;
     // What it waits for may have been cut short, see `wake`.
@@ -192,10 +200,9 @@ export class Zones {
   async call(seat: Seat, frame: Uint8Array): Promise<Reply> {
     const { member } = seat;
     if (this.dead) throw this.dead;
-    let transport: Transport | null = null;
     member.begin();
     try {
-      transport = member.live() ?? (await member.connect());
+      const transport = member.live() ?? (await member.connect());
       const reply = await transport.request(frame, seat);
       this.answered(member);
       // Whatever it did, the other zones do not hear of it: it is for another.
@@ -203,7 +210,7 @@ export class Zones {
       return reply;
     } catch (e) {
       if (e instanceof MovedError) await this.moved(member);
-      else this.failed(member, e, transport);
+      else this.failed(member, e);
       throw e;
     } finally {
       member.end();
@@ -220,13 +227,10 @@ export class Zones {
     return this.zones.length > 1 && member.identity?.hasLog === false;
   }
 
-  /** What was asked of `member`, over `used`, failed with `e`. */
-  private failed(member: Member, e: unknown, used: Transport | null): void {
+  /** What was asked of `member` failed with `e`. */
+  private failed(member: Member, e: unknown): void {
     if (!unreachable(e)) this.answered(member);
-    else if (
-      member.newSetback(used) &&
-      member.failed(this.failover, isRefused(e))
-    )
+    else if (member.newSetback() && member.failed(this.failover, isRefused(e)))
       this.dropped(member);
   }
 
@@ -248,12 +252,19 @@ export class Zones {
    * another zone. */
   private dropped(member: Member): void {
     this.zoneOf(member)?.lookAgain();
-    // Not if another round is due only later.
-    if (!this.isOut && !this.zone.isUp) this.begin();
+    this.leave();
     this.look();
   }
 
-  /** Have calls wait for the client to find a zone that is up. */
+  /** Have calls wait for the client to find a zone that is up, if the one in use
+   * is not and there may be one. Whether they do. */
+  private leave(): boolean {
+    // Not if another round is due only later.
+    if (this.isOut || this.zone.isUp) return false;
+    this.begin();
+    return this.turn !== null;
+  }
+
   private begin(): void {
     if (this.turn !== null || this.dead || this.failover === null) return;
     if (this.zones.length === 1) return;
@@ -348,6 +359,7 @@ export class Zones {
       }
       if (zone !== this.home && zone !== at) zone.leave();
     }
+    if (!wasOut) console.error("oxicache: no zone of the cluster is up");
     // It may have come back just before, unnoticed by a call.
     this.isOut = !at.isUp;
     this.askAt = performance.now() + this.retryMs;
@@ -374,7 +386,7 @@ export class Zones {
           this.answered(m);
         } catch (e) {
           if (e instanceof MovedError) await this.moved(m);
-          else this.failed(m, e, m.live());
+          else this.failed(m, e);
           throw e;
         }
       }),
@@ -453,7 +465,7 @@ export class Zones {
     for (const m of unused.filter((m) => m.askAt <= now)) {
       m.askAt = later;
       m.isThere().then((isBack) => {
-        m.askAt = next();
+        m.askAfter(next());
         if (!isBack) return this.keep();
         m.answered();
         this.look();

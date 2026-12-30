@@ -235,12 +235,13 @@ const r = await cache.takeTokens(
 );
 if (!r.allowed) return tooManyRequests(r.retryAfterMs);
 
-// many operations in one round trip
+// many operations in one round trip; one that fails has the error in its place
 const [u, hits] = await cache.batch([
   op.get<User>("user:7"),
   op.get<number>("hits:7"),
   op.set("seen:7", Date.now()),
 ]);
+if (u instanceof Error) throw u;                           // User | null from here on
 cache.close();
 ```
 
@@ -390,8 +391,11 @@ owner goes away again, clients can read those old values until their TTL ends.
 
 A server is down at once if it refuses the connection or the file of its Unix socket is gone, and else after
 two failures in a row. One that says nothing for 5 s while calls wait for it has failed too: set that with
-`Tcp::silence` or `silenceMs`. The calls that find out wait for as long. After that none goes there, and a
-ping every 15 s finds out when it is back.
+`Tcp::silence` or `silenceMs`. The calls that find out wait for that long, or for up to half as long again.
+After that none goes there, and a ping every 15 s finds out when it is back.
+
+A server that refuses the token, or that does not speak the protocol, counts as down as well, and is used once
+that is put right. Only when a client starts is it an error.
 
 A client that is not at home returns once half of the servers there have been up for 30 s.
 
@@ -425,15 +429,19 @@ every zone, calls fail unless the zones take turns.
 While a server is away, its share of the zone's keys is missed: a third with 3 servers, a tenth with 10. Without
 a [snapshot](#snapshots) it is missed once more when the server is back.
 
-Servers are refused, and an error is logged or returned, when:
+Servers are refused, which is logged, and an error if it leaves none, when:
 
 - two of one zone go by the same name, though a server that moved may be at its old address and its new one;
 - one does not say what it is called;
 - one is in another zone than it is listed for, or has no log although there are several zones.
 
+The TypeScript client logs this with `console`, as it does that no zone is up, and that an update could not be
+made up for. The Rust client does so with its `tracing` feature, and logs nothing without.
+
 ### DNS
 
-The addresses can also come from DNS, looked up again on a timer. Each zone has a name of its own:
+The addresses can also come from DNS, looked up again every 30 s, and at once when a server is down. Each zone has
+a name of its own:
 
 ```rust
 // needs the `dns` feature

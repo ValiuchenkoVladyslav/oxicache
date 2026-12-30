@@ -72,6 +72,17 @@ export class MovedError extends IdentityError {
   }
 }
 
+/** Several buckets were to be taken from at once in a cluster that has zones of
+ * several servers, and no `route` said which server is to have them. */
+export class NoRouteError extends Error {
+  override name = "NoRouteError";
+  constructor(buckets: number) {
+    super(
+      `taking from ${buckets} buckets at once in a zone of several servers needs a route`,
+    );
+  }
+}
+
 /** Too few servers are up in every zone; see `Failover.minUp`. */
 export class NoZoneError extends Error {
   override name = "NoZoneError";
@@ -103,8 +114,11 @@ export interface Transport {
   /**
    * Send one complete request frame (`u8 op, u32 len, body`) and resolve
    * with the response: its status (`Ok` or `NotFound`, for a LEASEGET
-   * also `Lease` or `Retry`, for an ADD `Exists`: the answers) and body. A refusal rejects with `StatusError`, a dead transport with
-   * `ClosedError`.
+   * also `Lease` or `Retry`, for an ADD `Exists`: the answers) and body. A
+   * refusal rejects with `StatusError`, and a closed transport with
+   * `ClosedError`. One that lost its connection makes a new one for the next
+   * request: a cluster keeps what `open` returned for as long as it uses the
+   * server.
    *
    * With `to`, only that server may answer: if another one is at the address,
    * it rejects with `MovedError`, before the request is sent if the transport
@@ -121,8 +135,6 @@ export interface Transport {
    * its own (`http`) should give it up then.
    */
   ping(ms?: number): Promise<void>;
-  /** Whether requests can still be made. */
-  readonly isOpen: boolean;
   /**
    * Optional: connections lost plus connect attempts failed so far, bumped
    * before the calls that failed with it are rejected. A cluster counts a
@@ -132,13 +144,6 @@ export interface Transport {
    * attempt (`http`).
    */
   readonly setbacks?: number;
-  /**
-   * Optional: whether the transport has failed for good, so that every later
-   * request rejects with the same error and no setback is ever counted again
-   * (`tcp` after a refused token or a server that does not speak the
-   * protocol, or after `close()`). Left out, `!isOpen` is taken for it.
-   */
-  readonly isDead?: boolean;
   /**
    * Optional: LZ4 for values, where the runtime has it (`tcp`). When to
    * compress is the cluster's `compressAbove`. Left out, as by `http`, a

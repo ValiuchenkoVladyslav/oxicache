@@ -373,10 +373,6 @@ describe("http token auth", () => {
     const err = await over(t).catch((e) => e);
     expect(err).toBeInstanceOf(StatusError);
     expect((err as StatusError).status).toBe(Status.Unauthorized);
-    // Which ended the cluster, and it the transport; the refusal does not.
-    const refused = http({ ...server.http, token: "s3cre" });
-    await expect(refused.ping()).rejects.toBeInstanceOf(StatusError);
-    expect(refused.isOpen).toBe(true);
     const ok = await over(http({ ...server.http, token: "s3cret" }));
     await ok.set("a", 1);
     expect(await ok.get<number>("a")).toBe(1);

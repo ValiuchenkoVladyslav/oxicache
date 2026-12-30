@@ -683,7 +683,9 @@ client.
 3. Treat `NotFound` as an answer. Treat statuses 1–4 as this call's own failure, and keep the
    connection: it is still usable.
 4. Treat an unknown status byte, or a response with no request waiting, as fatal — close the
-   connection rather than guess.
+   connection rather than guess. Connect again for the next request, as after any loss, and wait
+   longer after each attempt that failed, one with a refused token included: the shipped clients
+   from 100 ms to 5 s.
 5. Send `PING` after 100 s without a write, or set `OXICACHE_IDLE_TIMEOUT` high enough that you
    do not have to.
 6. Batch what you can: a batch of GETs costs the server less than the same GETs sent as
@@ -694,10 +696,11 @@ client.
    reached a server whose connection was then lost (see Leases, Add, Counters and Rate limits).
 9. Send a TTL as whole milliseconds rounded up, at least 1 for any TTL the caller gave — even
    0 — because on the wire 0 means the entry never expires. The shipped clients do.
-10. Give up a connection that brings nothing for some seconds while requests wait on it. A machine
-    that lost its power or its network does not hang up. The shipped clients take 5 s, and more for
-    a large request. Have the system forget what it has not delivered (`SO_LINGER` of 0) before you close
-    it: it goes on trying for minutes, and a write that failed would come after those made since.
+10. Give up a connection that brings nothing for some seconds while requests wait on it, and do not
+    send them again to the same server. A machine that lost its power or its network does not hang
+    up. The shipped clients take 5 s, and more for a large request. Have the system forget what it
+    has not delivered (`SO_LINGER` of 0) before you close it: it goes on trying for minutes, and a
+    write that failed would come after those made since.
 11. Do not try a server that is down with requests: one that hangs stalls each of them. `PING` it.
 12. When the answer to an update is lost, send a `DEL` for its key to the next server (see Lost answers).
 

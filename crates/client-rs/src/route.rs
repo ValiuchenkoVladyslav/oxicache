@@ -325,6 +325,8 @@ impl Inner {
         let mut left: Vec<u32> = (0..).take(keys.len()).collect();
         // Those that failed, but `failed` only once it was asked again.
         let mut tried: Vec<Arc<Node>> = Vec::new();
+        // Those where another server was than before.
+        let mut moved: Vec<Arc<Node>> = Vec::new();
         let has_failed = |tried: &[Arc<Node>], seat: &Seat| {
             !seat.node.is_up() || tried.iter().any(|n| Arc::ptr_eq(n, &seat.node))
         };
@@ -359,8 +361,10 @@ impl Inner {
             }
             for (post, items) in posts(parcels.into_values()) {
                 let node = post.seat.node.clone();
-                // Another server is there by now: that one is asked, if it may be.
                 let Ok(answer) = post.land(self, false).await else {
+                    // Another server is there by now: that one may be asked, but once.
+                    let is_first = !moved.iter().any(|m| Arc::ptr_eq(m, &node));
+                    if is_first { &mut moved } else { &mut tried }.push(node);
                     left.extend(items);
                     continue;
                 };

@@ -295,9 +295,10 @@ export type BatchResult<O> =
                   ? number
                   : never;
 
-/** The results of a batch, positionally typed after its ops. */
+/** The results of a batch, positionally typed after its ops. That of an op the
+ * server refused, or whose value cannot be decoded, is the error. */
 export type BatchResults<O extends readonly BatchOp[]> = {
-  -readonly [I in keyof O]: BatchResult<O[I]>;
+  -readonly [I in keyof O]: BatchResult<O[I]> | Error;
 };
 
 /**
@@ -679,10 +680,10 @@ export class Client {
 
   /**
    * Send `ops` in one request; one typed result per op, in order (see
-   * {@link op}). A missing key is `null`/`false`, not an error, but an op the
-   * server refuses (a value too large, say) rejects the whole call with a
-   * `StatusError` naming its index. More than `MAX_ITEMS` ops throws a
-   * `RangeError` before anything is sent.
+   * {@link op}). A missing key is `null`/`false`, not an error. An op that fails
+   * alone has the error in its place, and the others their results: a
+   * `StatusError` if the server refused it (a value too large, say). More than
+   * `MAX_ITEMS` ops throws a `RangeError` before anything is sent.
    */
   async batch<const O extends readonly BatchOp[]>(
     ops: O,
@@ -700,8 +701,13 @@ export class Client {
     }
     const out = new Array<unknown>(n);
     for (let i = 0; i < n; i++) {
-      // biome-ignore lint/style/noNonNullAssertion: i < n === sent.length
-      out[i] = this.result(sent[i]!, r.u8(), r.blob(), i);
+      const [status, body] = [r.u8(), r.blob()];
+      try {
+        // biome-ignore lint/style/noNonNullAssertion: i < n === sent.length
+        out[i] = this.result(sent[i]!, status, body, i);
+      } catch (e) {
+        out[i] = e;
+      }
     }
     r.finish();
     return out as BatchResults<O>;
@@ -736,7 +742,10 @@ export class Client {
     return this.transport.isOpen;
   }
 
-  /** Close every connection; every in-flight and later call rejects with `ClosedError`. */
+  /** Close every connection; every in-flight and later call rejects with
+   * `ClosedError`. An update under way may have been made then without the other
+   * servers hearing of it, and nothing makes up for that any more: wait for those
+   * first. */
   close(): void {
     this.transport.close();
   }
@@ -783,7 +792,7 @@ export class Client {
     return plain === null ? null : decodeValue<T>(plain);
   }
 
-  /** One batch reply as its op's result. */
+  /** One batch reply as its op's result, or what is wrong with it is thrown. */
   private result(
     o: BatchOp,
     status: number,

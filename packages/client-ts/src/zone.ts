@@ -83,6 +83,8 @@ export class Zone {
   private settling: Promise<void> | null = null;
   /** Why servers are not used that say who they are. */
   private refused = new Set<string>();
+  /** The same, and of those that do not say it: what was logged. */
+  private logged = new Set<string>();
   /** Asked when a server is dropped: it may be elsewhere now. */
   private watcher: Watcher | null = null;
   /** The {@link find} under way. */
@@ -248,28 +250,32 @@ export class Zone {
     if (up > 0 && this.isUp) return;
     if (this.refused.size > 0) throw this.whyNot();
     if (failure !== null) throw (failure as { e: unknown }).e;
-    throw up > 0
-      ? new NoZoneError()
-      : new Error(`no server answered in ${ms} ms`);
+    if (up > 0) throw new NoZoneError();
+    const late = new Error(`no server answered in ${ms} ms`);
+    throw Object.assign(late, { code: "ETIMEDOUT" });
   }
 
   /** Have a member for each of the servers there are. */
   private async find(ms: number): Promise<void> {
     const { source, left } = this;
-    let servers: readonly Server[];
-    if (isListed(source)) servers = source;
+    if (isListed(source)) this.known = source;
     else {
+      let failure: { e: unknown } | null = null;
       try {
-        servers = await lookup(source, AbortSignal.timeout(ms));
+        this.known = await lookup(source, AbortSignal.timeout(ms));
       } catch (e) {
         if (this.known.length === 0) throw e;
-        servers = this.known;
+        failure = { e };
       }
       if (left !== this.left) throw new ClosedError();
-      this.known = servers;
-      this.watcher = new Watcher(source, servers, (c) => this.change(c));
+      this.watcher = new Watcher(source, this.known, (servers, change) => {
+        this.known = servers;
+        return this.change(change);
+      });
+      // They may be elsewhere by now.
+      if (failure !== null) this.watcher.failed(failure.e);
     }
-    this.view = { ...NOBODY, members: this.membersFor(servers) };
+    this.view = { ...NOBODY, members: this.membersFor(this.known) };
   }
 
   private membersFor(servers: readonly Server[]): Member[] {
@@ -294,6 +300,7 @@ export class Zone {
     this.watcher = null;
     this.view = NOBODY;
     this.refused.clear();
+    this.logged.clear();
   }
 
   private letGo(m: Member): void {
@@ -327,7 +334,7 @@ export class Zone {
   settle(): Promise<void> {
     this.settling ??= this.queue = this.queue.then(() => {
       this.settling = null;
-      return this.replace({ joined: [], left: new Set() }, this.left);
+      return this.replace([], new Set(), this.left);
     });
     return this.settling;
   }
@@ -343,28 +350,35 @@ export class Zone {
    * given one name, and since no client could say which has the keys, none of
    * them is used until that changes.
    */
-  private async change(change: Change): Promise<void> {
-    const { left } = this;
-    this.queue = this.queue.then(() => this.replace(change, left));
-    await this.queue;
-    // The zone may be up by that, or down.
-    this.common.onNews();
-  }
-
-  /** Not done if the zone was left since it was left `since` times. */
-  private async replace(
-    { joined, left }: Change,
-    since: number,
-  ): Promise<void> {
-    if (since !== this.left) return;
+  private async change({ joined, left }: Change): Promise<void> {
+    if (joined.length === 0 && left.size === 0) return;
+    const since = this.left;
     const { failover } = this.common;
     const fresh = this.membersFor(joined);
     for (const m of fresh) this.outside.add(m);
+    // Before its turn: others are not to wait for one that says nothing.
     await Promise.all(
       fresh.map(async (m) => {
         if (!(await m.isThere())) m.startDown(failover);
       }),
     );
+    this.queue = this.queue.then(() => this.replace(fresh, left, since));
+    await this.queue;
+    // The zone may be up by that, or down.
+    this.common.onNews();
+  }
+
+  /** Add the members `fresh` and take out those at the addresses in `left`. Not
+   * done if the zone was left since it was left `since` times. */
+  private async replace(
+    fresh: readonly Member[],
+    left: ReadonlySet<string>,
+    since: number,
+  ): Promise<void> {
+    if (since !== this.left) {
+      for (const m of fresh) this.letGo(m);
+      return;
+    }
     const before = this.view.members;
     const members = [
       ...before.filter((m) => !left.has(m.server.addr)),
@@ -372,8 +386,12 @@ export class Zone {
     ];
     const named = new Map<string, Member[]>();
     const refused = new Set<string>();
+    const nameless = new Set<string>();
     for (const m of members) {
-      if (m.who === null) continue;
+      if (m.who === null) {
+        if (m.refusal !== null) nameless.add(m.refusal);
+        continue;
+      }
       const why = this.misfit(m);
       if (why !== null) {
         refused.add(why);
@@ -395,8 +413,10 @@ export class Zone {
       for (const m of fresh) this.letGo(m);
       return;
     }
-    for (const why of refused)
-      if (!this.refused.has(why)) console.error(`oxicache: ${why}`);
+    const toLog = refused.union(nameless);
+    for (const why of toLog.difference(this.logged))
+      console.error(`oxicache: ${why}`);
+    this.logged = toLog;
     this.refused = refused;
     for (const m of fresh) this.outside.delete(m);
     // Read together: one may have become another meanwhile, which has this done

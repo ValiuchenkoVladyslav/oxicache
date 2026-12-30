@@ -48,6 +48,7 @@ export {
   IdentityError,
   isAnswer,
   MovedError,
+  NoRouteError,
   NoZoneError,
   StatusError,
   type Transport,

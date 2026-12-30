@@ -6,8 +6,10 @@ import {
   afterAll,
   afterEach,
   beforeAll,
+  beforeEach,
   describe,
   expect,
+  type Mock,
   spyOn,
   test,
 } from "bun:test";
@@ -19,6 +21,7 @@ import {
   cluster,
   IdentityError,
   MovedError,
+  NoRouteError,
   NoZoneError,
   Op,
   op,
@@ -69,6 +72,15 @@ async function untilIn(c: Client, zone: string): Promise<void> {
     await Bun.sleep(1);
   }
 }
+
+/** What is logged, which is kept out of the tests' output. */
+let logged: Mock<typeof console.error>;
+beforeEach(() => {
+  logged = spyOn(console, "error").mockImplementation(() => undefined);
+});
+afterEach(() => {
+  logged.mockRestore();
+});
 
 /** Fail with what `call` does. */
 function failure(call: Promise<unknown>): Promise<unknown> {
@@ -191,6 +203,10 @@ describe("the zone in use", () => {
     await untilIn(c, "a");
     c.close();
     expect(await failure(c.get("k"))).toBeInstanceOf(ClosedError);
+    // However often it was looked for.
+    expect(logged.mock.calls).toEqual([
+      ["oxicache: no zone of the cluster is up"],
+    ]);
   });
 
   test("is left for one that comes back by itself meanwhile", async () => {
@@ -512,7 +528,9 @@ describe("the zones given", () => {
       { key: "x", capacity: 1, refillEveryMs: 1 },
       { key: "y", capacity: 1, refillEveryMs: 1 },
     ];
-    await expect(c.takeTokens(buckets)).rejects.toThrow(ROUTE);
+    const err = await failure(c.takeTokens(buckets));
+    expect(err).toBeInstanceOf(NoRouteError);
+    expect((err as Error).message).toMatch(ROUTE);
     c.close();
   });
 
@@ -544,6 +562,105 @@ describe("the zones given", () => {
     w.fail("a", new ClosedError());
     await untilIn(c, "b");
     expect(lookups.filter((name) => name === "b").length).toBe(2);
+    c.close();
+  });
+
+  test("are where they were found last if nothing is found again", async () => {
+    const w = world("a", "b", "b");
+    let found: string[] | null = ["b:1"];
+    let lookups = 0;
+    const errors: unknown[] = [];
+    const discover = {
+      lookup: async () => {
+        lookups++;
+        if (found === null) throw new Error("no such name");
+        return found;
+      },
+      refreshMs: 1,
+      removeAfter: 1,
+      onError: (e: unknown) => errors.push(e),
+    };
+    const zones: ClusterZone[] = [
+      { name: "a", servers: ["a:1"] },
+      { name: "b", discover },
+    ];
+    w.fail("a", new ClosedError());
+    const c = await w.cluster({ zones, failover: often });
+    expect(c.live()).toEqual(["b1"]);
+    found = ["b:2"];
+    await until(() => c.live()[0] === "b2");
+    w.fail("a", null);
+    await untilIn(c, "a");
+    // It is not where it was at first, and that this is not known is told.
+    found = null;
+    discover.refreshMs = NEVER;
+    const { setTimeout: real } = globalThis;
+    const timers = spyOn(globalThis, "setTimeout").mockImplementation(((
+      f: () => void,
+      ms: number,
+    ) => real(f, ms === NEVER ? ms : Math.min(ms, 20))) as typeof setTimeout);
+    w.opened.length = 0;
+    w.fail("a", new ClosedError());
+    await untilIn(c, "b");
+    expect(w.opened).toEqual(["b:2"]);
+    expect(errors.length).toBe(1);
+    // Asked again soon, and not only when it would have been.
+    const before = lookups;
+    await until(() => lookups > before);
+    timers.mockRestore();
+    c.close();
+  });
+
+  test("are waited for if DNS has the servers of one gone", async () => {
+    // No call has failed by then, not even one just as they go.
+    const w = world("a", "b");
+    const gone = must(w.fakes.get("a:1"));
+    let got: Promise<unknown> | null = null;
+    gone.close = () =>
+      queueMicrotask(() => {
+        got = c.get("k");
+      });
+    const gate = holding(must(w.fakes.get("b:1")), (o) => o === Op.Ping);
+    let found = ["a:1"];
+    const discover = {
+      lookup: async () => found,
+      refreshMs: 1,
+      removeAfter: 1,
+      onError: () => undefined,
+    };
+    const zones: ClusterZone[] = [
+      { name: "a", discover },
+      { name: "b", servers: ["b:1"] },
+    ];
+    const c = await w.cluster({ zones, failover: often });
+    found = ["a:2"];
+    await until(() => got !== null && gate.held() > 0);
+    gate.letGo();
+    expect(await got).toBeNull();
+    expect(c.zone).toBe("b");
+    c.close();
+  });
+
+  test("do not wait for a server that joins and says nothing", async () => {
+    const w = world("a", "a");
+    const found = ["a:1", "a:2"];
+    const discover = {
+      lookup: async () => found,
+      refreshMs: 1,
+      removeAfter: 1,
+      onError: () => undefined,
+    };
+    const c = await w.cluster({ discover });
+    const gate = holding(w.add("a:3"), () => true);
+    found.push("a:3");
+    await until(() => gate.held() > 0);
+    // One goes by another name now: its keys are sent on once that is seen to.
+    const key = keyOn(c, "a2");
+    const moved = must(w.fakes.get("a:2"));
+    moved.who = { ...moved.who, name: "new" };
+    const t0 = performance.now();
+    expect(await c.get(key)).toBeNull();
+    expect(performance.now() - t0).toBeLessThan(500);
     c.close();
   });
 
@@ -683,7 +800,9 @@ describe("who the servers are", () => {
       ms: number,
     ) => real(f, Math.min(ms, 20))) as typeof setTimeout);
     try {
-      await expect(w.cluster()).rejects.toThrow(NO_ANSWER);
+      const err = await failure(w.cluster());
+      expect((err as Error).message).toMatch(NO_ANSWER);
+      expect((err as { code?: string }).code).toBe("ETIMEDOUT");
       // Nor is one enough if it takes two.
       w.add("a:2", "a2");
       const two = w.cluster({ failover: { minUp: 2 } });
@@ -874,10 +993,58 @@ describe("who the servers are", () => {
       request: (frame) => fake.request(frame),
       ping: () => fake.ping(),
       close: () => fake.close(),
-      isOpen: true,
       identity: null,
     });
     await expect(w.cluster()).rejects.toBeInstanceOf(IdentityError);
+  });
+
+  test("one that never says so is told of once, beside one that does", async () => {
+    const w = new World();
+    w.add("a:1");
+    const mute = w.add("a:2");
+    w.dress = (addr, t) =>
+      addr === "a:1"
+        ? t
+        : {
+            request: (frame) => mute.request(frame),
+            ping: () => mute.ping(),
+            close: () => mute.close(),
+            identity: null,
+          };
+    const c = await w.cluster({ failover: quick });
+    const asked = mute.seen;
+    await until(() => mute.seen > asked + 3);
+    expect(c.live()).toEqual(["a:1"]);
+    expect(logged.mock.calls).toEqual([
+      ["oxicache: the server at a:2 was refused, as it does not say who it is"],
+    ]);
+    c.close();
+  });
+
+  test("one that is given by its name is asked too where it is connected to", async () => {
+    // What has a connection knows who is there, and may hang all the same.
+    const w = new World();
+    const fake = w.add("a:1");
+    w.dress = (_, t) => {
+      t.identity = t.who;
+      return t;
+    };
+    const servers = [{ name: "a:1", addr: "a:1" }];
+    const c = await w.cluster({ zones: [{ name: "a", servers }] });
+    expect(fake.ops).toEqual([Op.Ping]);
+    c.close();
+  });
+
+  test("one that cannot be connected to is tried ever less often", async () => {
+    const w = new World();
+    w.add("a:1");
+    const c = await w.cluster({ servers: ["a:1", "a:2"], failover: quick });
+    await Bun.sleep(350);
+    // At once, after 100 ms, and after 200 ms more.
+    const tries = w.opened.filter((addr) => addr === "a:2").length;
+    expect(tries).toBeGreaterThan(1);
+    expect(tries).toBeLessThanOrEqual(3);
+    c.close();
   });
 });
 

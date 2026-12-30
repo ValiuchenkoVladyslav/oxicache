@@ -98,11 +98,10 @@ export type ClusterOptions = ClusterZones & {
    * it: only so can a cluster that is closed give up a connection still being
    * made, which keeps the process alive for seconds otherwise.
    *
-   * Called again on retry if the last attempt never connected, for the servers of
-   * a zone that is turned to again, and when the transport it gave has died for
-   * good (`Transport.isDead`: a refused token, a server that stopped speaking the
-   * protocol), which is closed and replaced on the next call that comes to this
-   * server.
+   * Called again if the last attempt failed, after a while that grows with each
+   * (100 ms to 5 s), and for the servers of a zone that is turned to again. The
+   * transport it gave is kept for as long as the server is used, and sees to its
+   * connection itself.
    */
   readonly open: OpenServer;
   /** How a server that cannot be reached is treated, and a zone that has lost too

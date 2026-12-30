@@ -273,10 +273,6 @@ class HttpTransport implements Transport {
     return this.who;
   }
 
-  get isOpen(): boolean {
-    return this.closed === null;
-  }
-
   close(): void {
     if (this.closed) return;
     this.closed = new ClosedError();

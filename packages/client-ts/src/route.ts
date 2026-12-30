@@ -16,7 +16,12 @@
  * The Rust client's `src/route.rs` does the same.
  */
 import { unreachable } from "./member.js";
-import { type Compression, isSame, MovedError } from "./transport.js";
+import {
+  type Compression,
+  isSame,
+  MovedError,
+  NoRouteError,
+} from "./transport.js";
 import {
   type Bin,
   DecodeError,
@@ -160,9 +165,7 @@ export class ClusterTransport {
   ): Promise<Reply> {
     if (this.zones.dead) throw this.zones.dead;
     if (route === undefined && buckets > 1 && this.zones.mostServers > 1) {
-      throw new Error(
-        `taking from ${buckets} buckets at once in a zone of several servers needs a route`,
-      );
+      throw new NoRouteError(buckets);
     }
     this.zones.wake();
     return this.send(toBytes(route ?? first), frame, MOVES);
@@ -250,6 +253,8 @@ export class ClusterTransport {
     let hasLog = logs(failed) ?? true;
     /** Those that failed, but `failed` only once it was asked again. */
     const tried = new Set<unknown>();
+    /** Those where another server was than before. */
+    const moved = new Set<unknown>();
     const isLeft = (s: Seat) => s.member.isUp && !tried.has(s.member);
     // It may be at another address by now.
     const isIt = (s: Seat) => isSame(s, failed);
@@ -260,13 +265,16 @@ export class ClusterTransport {
       await zones.turned();
       const { zone } = zones;
       const parcels = new Map<Seat, typeof left>();
+      const nowhere: typeof left = [];
       for (const item of left) {
         const next = zone.locate(item.key, isNext);
         const itself = zone.view.seats.find((s) => isIt(s) && isLeft(s));
         const seat = next !== null && isNext(next) ? next : itself;
         if (seat !== undefined) put(parcels, seat, item);
+        else nowhere.push(item);
       }
-      left = [];
+      // The last server may have been dropped just then.
+      left = nowhere.length > 0 && zones.isLeaving(zone) ? nowhere : [];
       const asked = [...parcels].map(async ([seat, items]) => {
         const frame = encodeBatchOf(items.map((i) => encodeDelFrame(i.key)));
         try {
@@ -279,13 +287,19 @@ export class ClusterTransport {
           }
           for (const [i, { at }] of items.entries()) replies[at] = got[i];
           return [];
-        } catch {
-          tried.add(seat.member);
+        } catch (e) {
+          // Another server is there by now: that one may be asked, but once.
+          const isFirst = e instanceof MovedError && !moved.has(seat.member);
+          (isFirst ? moved : tried).add(seat.member);
           return items;
         }
       });
-      left = (await Promise.all(asked)).flat();
+      left.push(...(await Promise.all(asked)).flat());
     }
+    if (replies.includes(undefined))
+      console.warn(
+        "oxicache: an update was not confirmed, and could not be made up for: other servers may keep an old value",
+      );
     return replies;
   }
 

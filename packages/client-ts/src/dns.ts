@@ -4,13 +4,14 @@
  * or one for each of the `zones`.
  * Edge runtimes have no DNS to ask, so this is an entry point of its own.
  */
-import { Resolver } from "node:dns/promises";
+import { lookup, Resolver } from "node:dns/promises";
 import { isHost, joinAddr } from "./addr.js";
 import type { Discovery } from "./discovery.js";
 
 /**
- * Which records the servers are. Names are looked up as they are, without the
- * hosts file or the search list, so they have to be full ones.
+ * Which records the servers are. An `srv` name is looked up as it is, without the
+ * hosts file or the search list, so it has to be a full one. A `host` name is
+ * looked up as the system does it, unless `nameservers` are given.
  */
 export type DnsName =
   | {
@@ -29,9 +30,10 @@ export type DnsName =
     }
   | {
       /**
-       * A name whose addresses are the servers: its A records, or its AAAA
-       * records if it has none, since a server with both would otherwise be
-       * connected to twice.
+       * A name whose addresses are the servers: the IPv4 ones, or the IPv6 ones
+       * if it has none, since a server with both would otherwise be connected to
+       * twice. Once it had IPv4 addresses, an answer without is a failed lookup:
+       * all servers would be taken for others.
        */
       readonly host: string;
       /** The port of every server. */
@@ -65,12 +67,22 @@ function noRecords(e: unknown): boolean {
   return code === "ENODATA" || code === "ENOTFOUND";
 }
 
-async function addresses(r: Resolver, host: string): Promise<string[]> {
+/** The addresses of `host`, by family. */
+async function addresses(
+  resolver: Resolver | null,
+  host: string,
+): Promise<{ v4: string[]; v6: string[] }> {
+  if (resolver === null) {
+    const all = await lookup(host, { all: true });
+    const of = (family: number) =>
+      all.filter((a) => a.family === family).map((a) => a.address);
+    return { v4: of(4), v6: of(6) };
+  }
   try {
-    return await r.resolve4(host);
+    return { v4: await resolver.resolve4(host), v6: [] };
   } catch (e) {
     if (!noRecords(e)) throw e;
-    return await r.resolve6(host);
+    return { v4: [], v6: await resolver.resolve6(host) };
   }
 }
 
@@ -87,6 +99,7 @@ function hostName(target: string): string {
 
 /** The servers the records of a name list, for `cluster`'s `discover`. */
 export function dns(opts: DnsOptions): Discovery {
+  let hadV4 = false;
   return {
     refreshMs: opts.refreshMs ?? 30_000,
     removeAfter: opts.removeAfter ?? 3,
@@ -102,8 +115,12 @@ export function dns(opts: DnsOptions): Discovery {
       // A query under way would keep the process up until it timed out.
       signal?.addEventListener("abort", () => resolver.cancel());
       if (opts.srv === undefined) {
-        const found = await addresses(resolver, opts.host);
-        return found.map((a) => joinAddr(a, opts.port));
+        const asked = opts.nameservers ? resolver : null;
+        const { v4, v6 } = await addresses(asked, opts.host);
+        if (v4.length === 0 && hadV4)
+          throw new Error(`${opts.host} has no IPv4 addresses any more`);
+        hadV4 = v4.length > 0;
+        return (hadV4 ? v4 : v6).map((a) => joinAddr(a, opts.port));
       }
       const records = await resolver.resolveSrv(opts.srv);
       return records.flatMap(({ name, port }) => {

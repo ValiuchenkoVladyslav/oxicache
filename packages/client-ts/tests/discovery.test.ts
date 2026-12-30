@@ -29,6 +29,7 @@ const REMOVE = /removeAfter/;
 /** Node says ENODATA, Bun ENOTFOUND. */
 const NO_DATA = /ENODATA|ENOTFOUND/;
 const FAILED = /ESERVFAIL/;
+const NO_V4 = /no IPv4 addresses any more/;
 const CANCELLED = /ECANCELLED/;
 /** Longer than any test: only a failure makes for a lookup. */
 const NEVER = 3_600_000;
@@ -456,6 +457,18 @@ describe("dns", () => {
     // Not knowing whether there are A records is not having none.
     ns.records.set(A, SERVFAIL);
     await expect(d.lookup()).rejects.toThrow(FAILED);
+    // Nor are all servers others by now for want of them.
+    ns.records.delete(A);
+    await expect(d.lookup()).rejects.toThrow(NO_V4);
+    ns.records.set(A, [Buffer.from([10, 0, 0, 2])]);
+    expect(await d.lookup()).toEqual(["10.0.0.2:1"]);
+  });
+
+  test("a host is looked up as the system does without nameservers", async () => {
+    // Which is in the hosts file, and in no DNS.
+    expect(await dns({ host: "localhost", port: 1 }).lookup()).toEqual([
+      "127.0.0.1:1",
+    ]);
   });
 
   test("every lookup asks anew, whatever the TTL", async () => {
