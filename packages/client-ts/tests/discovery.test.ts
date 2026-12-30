@@ -5,6 +5,7 @@
  */
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { createSocket } from "node:dgram";
+import { lookup } from "../src/discovery";
 import { dns } from "../src/dns";
 import {
   ClosedError,
@@ -185,6 +186,23 @@ describe("a discovered cluster", () => {
     w.error = new Error("SERVFAIL");
     await expect(cluster({ discover: w, open: w.open })).rejects.toBe(w.error);
     expect(w.opened.size).toBe(0);
+  });
+
+  test("a lookup that throws at once ends no process later", async () => {
+    // As the signal is aborted when it would have taken too long.
+    const signal = new AbortController();
+    const unhandled: unknown[] = [];
+    const note = (e: unknown) => unhandled.push(e);
+    process.on("unhandledRejection", note);
+    const w = new World([], NEVER);
+    w.lookup = () => {
+      throw new Error("no name");
+    };
+    await expect(lookup(w, signal.signal)).rejects.toThrow("no name");
+    signal.abort();
+    await Bun.sleep(1);
+    process.off("unhandledRejection", note);
+    expect(unhandled).toEqual([]);
   });
 
   test("numbers that would look up non-stop, or never remove, are refused", async () => {

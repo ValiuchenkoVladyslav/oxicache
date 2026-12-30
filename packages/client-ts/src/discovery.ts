@@ -89,10 +89,12 @@ export async function lookup(
   signal: AbortSignal,
 ): Promise<Server[]> {
   const found = new Map<string, Server>();
+  // First: if it throws, nobody is left to hear that it was aborted.
+  const looking = discovery.lookup(signal);
   const aborted = new Promise<never>((_, reject) => {
     signal.addEventListener("abort", () => reject(signal.reason));
   });
-  const addrs = await Promise.race([discovery.lookup(signal), aborted]);
+  const addrs = await Promise.race([looking, aborted]);
   for (const addr of addrs) {
     const server = toServer(addr, null);
     found.set(server.addr, server);
