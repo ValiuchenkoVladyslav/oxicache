@@ -20,6 +20,8 @@ function logged(answer: Buffer): Buffer {
 }
 
 export class Line {
+  /** How many answers were not passed on. */
+  kept = 0;
   private state: State = "up";
   private readonly sockets = new Set<Socket>();
   private readonly listener;
@@ -49,7 +51,10 @@ export class Line {
         // One connection may have many answers of HTTP.
         const isHead = isFirst || d.subarray(0, 5).toString() === "HTTP/";
         isFirst = false;
-        if (this.state !== "up") return;
+        if (this.state !== "up") {
+          this.kept++;
+          return;
+        }
         client.write(this.hasLog && isHead ? logged(d) : d);
       });
     });

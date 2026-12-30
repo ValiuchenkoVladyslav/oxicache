@@ -19,7 +19,7 @@ import { tcp } from "../src/transport/tcp";
 import { HEADER_LEN, Status } from "../src/wire";
 import type { Fake } from "./fake";
 import { Line } from "./line";
-import { keyOn, must } from "./must";
+import { keyOn, must, until } from "./must";
 import { connect, startServer } from "./server";
 import { World } from "./world";
 
@@ -367,13 +367,14 @@ test.each(["tcp", "http"] as const)(
       // biome-ignore lint/performance/noAwaitInLoops: one after the other
       await direct.set("k", "old");
       line.set("mute");
+      const { kept } = line;
       const made = set().then(
         () => null,
         (e) => e,
       );
-      // It is there before anybody hears of it.
-      // biome-ignore lint/performance/noAwaitInLoops: polling is sequential by nature
-      while ((await direct.get<string>("k")) !== "new") await Bun.sleep(1);
+      // It is there, and nobody will hear of it.
+      await until(() => line.kept > kept);
+      expect(await direct.get<string>("k")).toBe("new");
       line.set("up");
       expect(await made).toBeInstanceOf(Error);
       expect(await direct.get("k")).toBeNull();
