@@ -125,7 +125,8 @@ fn nothing_is_missed(kind: Kind) {
     let servers = [
         ("a", "z1", Way::A),
         ("b", "z1", Way::B),
-        ("c", "z2", Way::B),
+        // Called as another is in its own zone, which must not matter.
+        ("a", "z2", Way::B),
     ]
     .map(|(name, zone, way)| Server::start(settings(&brokers, way), name, zone));
     let [a, b, c] = &servers;

@@ -116,6 +116,23 @@ fn an_update_removes_the_other_copies() {
     assert_eq!(b.log().stats.sent.load(Relaxed), 1);
 }
 
+/// A server is who it is in its zone: others may be called the same in theirs.
+#[test]
+fn a_server_hears_its_namesake_in_another_zone() {
+    let broker = Memory::new();
+    let a = Server::start(&broker, "s1", "z1");
+    let b = Server::start(&broker, "s1", "z2");
+    for (one, other) in [(&a, &b), (&b, &a)] {
+        other.hold(&["k"]);
+        one.set("k", "new");
+        soon("gone in the other zone", || !other.has("k"));
+        assert!(one.has("k"), "what it wrote itself is no news to it");
+    }
+    // Nor are two names alike that only read so when put together.
+    let hash = |k: &[u8]| a.cache.hash(k);
+    assert_ne!(Stamp::new(hash, "b", "z:a"), Stamp::new(hash, "a:b", "z"));
+}
+
 #[test]
 fn fills_are_logged_while_a_server_of_the_zone_is_away() {
     let broker = Memory::new();
@@ -273,7 +290,7 @@ fn what_is_written_while_the_cache_is_emptied_is_not_missed() {
     let broker = Memory::new();
     let b = Server::start(&broker, "b", "z1");
     b.hold(&["first", "other"]);
-    let stamp = Stamp::new(|k| b.cache.hash(k), "a").encode();
+    let stamp = Stamp::new(|k| b.cache.hash(k), "a", "z1").encode();
     let entry = move |hash: u64| [&stamp[..], &hash.to_le_bytes()].concat();
     broker.write("t-general", entry(b.cache.hash(b"first")));
     soon("read", || !b.has("first"));
@@ -316,7 +333,7 @@ fn entries_of_another_seed() {
     let b = Server::start(&broker, "b", "z1");
     // One that runs ignores them.
     a.hold(&["k"]);
-    let foreign = Stamp::new(|k| cache(SEED + 1).hash(k), "c");
+    let foreign = Stamp::new(|k| cache(SEED + 1).hash(k), "c", "z1");
     let mut body = foreign.encode().to_vec();
     body.extend_from_slice(&a.cache.hash(b"k").to_le_bytes());
     broker.write("t-general", body);

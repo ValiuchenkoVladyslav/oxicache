@@ -53,8 +53,8 @@ struct Config {
     /// center's. Never detected, as a new zone is a cache that starts empty.
     #[arg(long, env = "OXICACHE_ZONE", value_parser = label)]
     zone: String,
-    /// What this server is called, which places its keys: unique in the
-    /// cluster, and the same after a restart [default: the hostname].
+    /// What this server is called, which places its keys: unique in its
+    /// zone, and the same after a restart [default: the hostname].
     #[arg(long, env = "OXICACHE_NAME", value_parser = label)]
     name: Option<String>,
     /// Close a connection that sends nothing for this many seconds.

@@ -22,19 +22,21 @@ const FIXED_TEXT: &[u8] = b"oxicache invalidation log";
 pub struct Stamp {
     /// Of the hash of [`FIXED_TEXT`].
     pub check: [u8; 4],
-    /// The hash of the server's name.
+    /// The hash of the server's zone and name.
     pub writer: u64,
 }
 
 impl Stamp {
     pub const LEN: usize = 1 + 4 + 8;
 
-    /// Of the server called `name`, which hashes with `hash`.
-    pub fn new(hash: impl Fn(&[u8]) -> u64, name: &str) -> Self {
+    /// Of the server `name` of `zone`, which hashes with `hash`. Another zone may
+    /// have one of the same name.
+    pub fn new(hash: impl Fn(&[u8]) -> u64, name: &str, zone: &str) -> Self {
         let [a, b, c, d, ..] = hash(FIXED_TEXT).to_le_bytes();
         Self {
             check: [a, b, c, d],
-            writer: hash(name.as_bytes()),
+            // Neither has a space in it.
+            writer: hash(format!("{zone} {name}").as_bytes()),
         }
     }
 
@@ -201,8 +203,8 @@ mod tests {
             b.iter()
                 .fold(7, |h: u64, &b| h.wrapping_mul(31).wrapping_add(b.into()))
         };
-        let stamp = Stamp::new(hash, "cache-0");
-        assert_ne!(stamp, Stamp::new(hash, "cache-1"));
+        let stamp = Stamp::new(hash, "cache-0", "eu");
+        assert_ne!(stamp, Stamp::new(hash, "cache-1", "eu"));
         let mut b = stamp.encode().to_vec();
         b.extend_from_slice(&5u64.to_le_bytes());
         b.extend_from_slice(&6u64.to_le_bytes());

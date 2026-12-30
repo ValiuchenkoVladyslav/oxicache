@@ -362,7 +362,7 @@ impl Starting {
         let source = format!("{kind} {} {zone} {name}", settings.prefix);
         Ok(Self {
             names: Names::new(&settings.prefix, zone)?,
-            stamp: Stamp::new(&hash, name),
+            stamp: Stamp::new(&hash, name, zone),
             source: hash(source.as_bytes()),
             settings,
         })

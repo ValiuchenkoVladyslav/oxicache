@@ -602,9 +602,10 @@ The **name** is the ring identity, hashed as it is, without any normalisation. I
 server, so clients may reach one at different addresses, such as its TCP and its HTTP port, or a
 changed one, and still agree. Addresses that come from DNS say nothing about names.
 
-Two servers that say the same name with different instances cannot both be used, because clients
+Two servers of one zone that say the same name with different instances cannot both be used, because clients
 could not agree on which has its keys. The shipped clients ask both again, as one of them may be what
-is left of a server that moved. If both answer they refuse both and log the addresses.
+is left of a server that moved. If both answer they refuse both and log the addresses. In different zones the
+same name is no trouble: each has a ring of its own.
 
 `testdata/ring.tsv` pins both implementations to the same answers; a third client can use it as
 its own fixture. Regenerate it with `UPDATE_RING_FIXTURE=1 cargo test -p oxicache-client`.
@@ -724,7 +725,8 @@ entry := stamp, count × u64 hash        (general, zone)
 ```
 
 `check` is the first four bytes of the hash of `oxicache invalidation log`, by which a server knows that an
-entry was made with its own seed. `writer` is the hash of the server's name: it skips its own entries.
+entry was made with its own seed. `writer` is the hash of the server's zone and name, with a space between
+them: a server skips its own entries, and no other's.
 
 - **NATS JetStream**: a stream for each log. An entry is a message with up to some thousands of hashes, on
   `<prefix>.log.general`, `<prefix>.log.zone.<zone>` or `<prefix>.log.state.<zone>.<writer>`. The stream

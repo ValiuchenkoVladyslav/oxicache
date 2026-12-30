@@ -838,7 +838,7 @@ mod tests {
         let client = async_nats::connect(format!("nats://{addr}")).await.unwrap();
         let (_gone, lost) = tokio::sync::watch::channel(false);
         let names = Names::new("t", "z").unwrap();
-        let stamp = Stamp::new(|_: &[u8]| 1, "a");
+        let stamp = Stamp::new(|_: &[u8]| 1, "a", "z");
         let conn = Conn {
             client,
             names,

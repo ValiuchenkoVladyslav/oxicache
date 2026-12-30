@@ -47,7 +47,7 @@ Each setting is a flag or an environment variable; the flag wins.
 |---|---|---|---|
 | `--token` | `OXICACHE_TOKEN` | required | the shared secret clients present, 1 to 4096 bytes |
 | `--zone` | `OXICACHE_ZONE` | required | the zone it is in, any label: see [clusters and zones](#clusters-and-zones) |
-| `--name` | `OXICACHE_NAME` | the hostname | what it is called; must be unique in the cluster |
+| `--name` | `OXICACHE_NAME` | the hostname | what it is called; must be unique in its zone |
 | `--capacity` | `OXICACHE_CAPACITY` | `1G` | memory budget; `K`/`M`/`G` suffixes |
 | `--tcp-addr` | `OXICACHE_TCP_ADDR` | `0.0.0.0:4433` | TCP listener |
 | `--http-addr` | `OXICACHE_HTTP_ADDR` | off | HTTP listener: the API, `/metrics`, `/hotkeys`, `/health` |
@@ -426,7 +426,7 @@ a [snapshot](#snapshots) it is missed once more when the server is back.
 
 Servers are refused, and an error is logged or returned, when:
 
-- two go by the same name, though a server that moved may be at its old address and its new one;
+- two of one zone go by the same name, though a server that moved may be at its old address and its new one;
 - one does not say what it is called;
 - one is in another zone than it is listed for, or has no log although there are several zones.
 

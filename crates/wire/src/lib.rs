@@ -253,7 +253,7 @@ pub fn is_label(s: &str) -> bool {
 /// Who a server is, as it tells every client that authenticates.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Identity {
-    /// Places the server's keys on its zone's ring; unique in the cluster.
+    /// Places the server's keys on its zone's ring; unique in the zone.
     pub name: Box<str>,
     /// The copy of the keyspace the server holds a part of.
     pub zone: Box<str>,

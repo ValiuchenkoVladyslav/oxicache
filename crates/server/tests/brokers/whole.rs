@@ -139,7 +139,8 @@ fn restarts(kind: Kind) {
     let start_a = || Server::start(&brokers, "a", "z1", Some(&file));
     let a = start_a();
     let b = Server::start(&brokers, "b", "z1", None);
-    let c = Server::start(&brokers, "c", "z2", None);
+    // Called as another is in its own zone, which must not matter.
+    let c = Server::start(&brokers, "a", "z2", None);
     for s in [&a, &b, &c] {
         soon("connected", || s.metric("oxicache_log_up") == 1);
     }
