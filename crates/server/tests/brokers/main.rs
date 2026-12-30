@@ -297,8 +297,12 @@ fn expiry(kind: Kind) {
     assert!(start.check(Some(&note)).unwrap().is_none());
     connected(&[&a, &b], "after that");
 
-    // Nobody waits for one that never returns.
-    soon("fills are not logged", || !a.following.log().logs_fills());
+    // Nobody waits for one that never returns, but for clients of one that is back:
+    // a minute.
+    let waited = Duration::from_secs(90);
+    within(waited, "fills are not logged", || {
+        !a.following.log().logs_fills()
+    });
 }
 
 #[test]
