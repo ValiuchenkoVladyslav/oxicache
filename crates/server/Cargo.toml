@@ -27,12 +27,27 @@ subtle = "2.6"
 socket2 = "0.6"
 httparse = "1"
 parking_lot.workspace = true
+# For the keys that wait for the invalidation log.
+rapidhash.workspace = true
+hashbrown = { version = "0.17", default-features = false }
+# For the invalidation log, on a thread of its own: the workers run no async
+# runtime.
+tokio = { workspace = true, features = ["rt", "macros", "net", "sync", "time"] }
+tokio-rustls.workspace = true
+futures-util = { version = "0.3", default-features = false }
+async-nats = { version = "0.53", default-features = false, features = ["nkeys", "aws-lc-rs"] }
+# `broker` too, or a request does not say what its answer is.
+kafka-protocol = { version = "0.19", default-features = false, features = ["client", "broker"] }
+crc-fast = { version = "1.10", default-features = false, features = ["std"] }
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
+rustls-native-certs = "0.8"
+base64 = "0.22"
+serde = { workspace = true, features = ["derive"] }
+serde_json = "1"
 
 [dev-dependencies]
 oxicache-core = { workspace = true, features = ["test-util"] }
-# Test clients only: the server itself runs no async runtime.
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time"] }
-tokio-rustls.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 rustls = { workspace = true, features = ["tls12"] }
 
 [features]

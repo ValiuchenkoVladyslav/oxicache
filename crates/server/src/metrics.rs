@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
 use crate::hot::HotKeys;
+use crate::log::Log;
 use crate::tcp::ConnLimit;
 use oxicache_core::Cache;
 
@@ -41,22 +42,29 @@ impl Metrics {
     }
 
     /// Every metric, in the Prometheus text exposition format.
-    pub fn render(&self, cache: &Cache, limit: &ConnLimit) -> String {
+    pub fn render(&self, cache: &Cache, limit: &ConnLimit, log: Option<&Log>) -> String {
         use std::fmt::Write;
         let s = cache.stats();
         let mut out = String::with_capacity(2 << 10);
-        let mut metric = |name: &str, help: &str, value: u64| {
+        let mut labelled = |name: &str, help: &str, values: &[(&str, u64)]| {
             // As Prometheus names them: `_total` for counters, and only those.
             let kind = if name.ends_with("_total") {
                 "counter"
             } else {
                 "gauge"
             };
-            let _ = write!(
-                out,
-                "# HELP {name} {help}\n# TYPE {name} {kind}\n{name} {value}\n"
-            );
+            let _ = write!(out, "# HELP {name} {help}\n# TYPE {name} {kind}\n");
+            for (labels, value) in values {
+                let _ = match *labels {
+                    "" => writeln!(out, "{name} {value}"),
+                    labels => writeln!(out, "{name}{{{labels}}} {value}"),
+                };
+            }
         };
+        if let Some(log) = log {
+            log.metrics(&mut labelled);
+        }
+        let mut metric = |name: &str, help: &str, value: u64| labelled(name, help, &[("", value)]);
         metric(
             "oxicache_get_hits_total",
             "GET requests answered with a value",
@@ -167,5 +175,33 @@ impl Metrics {
             env!("CARGO_PKG_VERSION")
         );
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// As Prometheus reads it: help and type once for each name, before its values.
+    #[test]
+    fn the_log_is_reported_if_there_is_one() {
+        let cache = Cache::for_tests(1 << 20, 1);
+        let limit = ConnLimit::new(std::num::NonZeroUsize::MIN);
+        let log = Log::for_tests(true);
+        log.changed(b"k");
+        let metrics = Metrics::new();
+        let all = metrics.render(&cache, &limit, Some(&log));
+        for lines in [
+            "# HELP oxicache_log_queued Keys not written to the log yet\n\
+             # TYPE oxicache_log_queued gauge\n\
+             oxicache_log_queued 1\n",
+            "# TYPE oxicache_log_behind_seconds gauge\n\
+             oxicache_log_behind_seconds{log=\"general\"} 0\n\
+             oxicache_log_behind_seconds{log=\"zone\"} 0\n",
+            "# TYPE oxicache_log_read_total counter\n",
+        ] {
+            assert!(all.contains(lines), "{lines}\n{all}");
+        }
+        assert!(!metrics.render(&cache, &limit, None).contains("_log_"));
     }
 }

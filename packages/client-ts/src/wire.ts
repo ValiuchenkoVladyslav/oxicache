@@ -521,34 +521,13 @@ export function encodeLeaseSetFrame(
   return f;
 }
 
-/** The SET, SETEX or SETXF frame that stores what a LEASESET one does, without
- * the lease. */
-export function plainSetFrame(lease: Uint8Array): Uint8Array {
-  const at = HEADER_LEN + U64;
-  const view = new DataView(lease.buffer, lease.byteOffset, lease.length);
-  const early = view.getUint32(at + U64, true);
-  const op = setOp(view.getBigUint64(at, true) > 0n ? 1 : 0, early);
-  const rest = lease.subarray(at + U64 + U32);
-  const prefix = setPrefix(op);
-  const f = newFrame(op, prefix + rest.length);
-  f.set(lease.subarray(at, at + prefix), HEADER_LEN);
-  f.set(rest, HEADER_LEN + prefix);
-  return f;
-}
-
-/**
- * The token of a `Lease` answer as the cluster passes it on: the server's 64
- * bits and, above them, the `u32` it put behind them for the zone that gave
- * the lease (`./route.ts`). The Rust client's `LeaseToken::get` is the same
- * number, and {@link encodeLeaseSetFrame} sends the low 64 bits of it.
- */
+/** The token of a `Lease` answer. */
 export function decodeLeaseToken(body: Uint8Array): bigint {
-  if (body.length !== U64 + U32) {
-    throw new DecodeError(`lease token of ${body.length - U32} bytes, not 8`);
+  if (body.length !== U64) {
+    throw new DecodeError(`lease token of ${body.length} bytes, not 8`);
   }
   const view = new DataView(body.buffer, body.byteOffset, body.length);
-  const zone = BigInt(view.getUint32(U64, true));
-  return view.getBigUint64(0, true) | (zone << 64n);
+  return view.getBigUint64(0, true);
 }
 
 /** What places a server's keys: its name, and the zone it is in. */
@@ -561,6 +540,9 @@ export interface ServerId {
 export interface Identity extends ServerId {
   /** Made anew each time the server starts, in 16 hexadecimal digits. */
   readonly instance: string;
+  /** Whether it tells the servers of all zones what is changed, over an
+   * invalidation log. */
+  readonly hasLog: boolean;
 }
 
 /** What a server's name and its zone can be. */
@@ -571,9 +553,9 @@ export function isLabel(s: string): boolean {
   return LABEL.test(s);
 }
 
-/** Who a server says it is in its answer to AUTH: `u64 instance`, `u32`
- * length and name, `u32` length and zone, and its version. A `DecodeError` if
- * it does not say. */
+/** Who a server says it is in its answer to AUTH: `u64 instance`, `u8` whether
+ * it has an invalidation log, `u32` length and name, `u32` length and zone, and
+ * its version. A `DecodeError` if it does not say. */
 export function decodeIdentity(body: Uint8Array): Identity {
   const r = new Reader(body);
   r.need(U64);
@@ -582,11 +564,12 @@ export function decodeIdentity(body: Uint8Array): Identity {
     .toString(16)
     .padStart(16, "0");
   r.pos += U64;
+  const hasLog = r.u8() !== 0;
   const [name, zone] = [utf8d.decode(r.blob()), utf8d.decode(r.blob())];
   if (!isLabel(name) || !isLabel(zone)) {
     throw new DecodeError("the server does not say who it is");
   }
-  return { name, zone, instance };
+  return { name, zone, instance, hasLog };
 }
 
 /** The wait in milliseconds of a `Retry` answer. */

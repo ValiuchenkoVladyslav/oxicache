@@ -66,7 +66,7 @@ export class Fake implements Transport {
     name = "a",
     zone = "a",
   ) {
-    this.who = { name, zone, instance: "0" };
+    this.who = { name, zone, instance: "0", hasLog: true };
   }
 
   close(): void {

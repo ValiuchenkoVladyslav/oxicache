@@ -39,6 +39,8 @@ const DUPLICATE = /duplicate/;
 const REFUSED = /refused/;
 const AT_LEAST_ONE_FAILURE = /failover.failures/;
 const NOT_NEGATIVE = /failover.retryMs/;
+const HOME_AFTER = /failover.homeAfterMs/;
+const MIN_UP = /failover.minUp/;
 
 /** A server of a test cluster: its `host:port` (its name too), and how to open it. */
 interface Node {
@@ -322,7 +324,12 @@ describe("failover", () => {
 
   test("the default policy takes two failures", async () => {
     const { fakes: servers, nodes } = fakes(3);
-    expect(DEFAULT_FAILOVER).toEqual({ failures: 2, retryMs: 30_000 });
+    expect(DEFAULT_FAILOVER).toEqual({
+      failures: 2,
+      retryMs: 15_000,
+      minUp: 1,
+      homeAfterMs: 30_000,
+    });
     const c = await cluster({ ...opts(nodes) });
     const key = keyOn(c, "10.0.0.0:4433");
     must(servers[0]).fail = new ClosedError();
@@ -360,57 +367,39 @@ describe("failover", () => {
     expect(c.live().length).toBe(2);
   });
 
-  test("every call to a dead transport is a failure, since it counts nothing more", async () => {
+  test("a transport is used for as long as its server is, whatever it fails with", async () => {
     const { fakes: servers, nodes } = fakes(3);
-    const server = must(servers[0]) as Fake & {
-      setbacks: number;
-      isDead: boolean;
+    const first = must(servers[0]);
+    let opened = 0;
+    const node = must(nodes[0]);
+    const open = () => {
+      opened++;
+      return first;
     };
-    server.setbacks = 0;
-    server.isDead = false;
-    const c = await cluster({ ...opts(nodes) });
-    const key = keyOn(c, "10.0.0.0:4433");
-    server.fail = new ClosedError();
-    server.setbacks = 1;
-    server.isDead = true;
-    expect(c.get(key)).rejects.toBeInstanceOf(ClosedError);
-    await Bun.sleep(0);
-    expect(c.live().length).toBe(3);
-    expect(c.get(key)).rejects.toBeInstanceOf(ClosedError);
-    await Bun.sleep(0);
-    expect(c.live().length).toBe(2);
+    const c = await cluster({
+      ...opts([{ ...node, open }, ...nodes.slice(1)]),
+    });
+    const key = keyOn(c, node.name);
+    await c.set(key, 1);
+    // It sees to its connection itself: this may be put right.
+    first.fail = new StatusError(Status.Unauthorized, "no");
+    await expect(c.get(key)).rejects.toBe(first.fail);
+    first.fail = null;
+    expect(await c.get<number>(key)).toBe(1);
+    expect(opened).toBe(1);
+    c.close();
   });
 
-  test("a transport that is dead for good is replaced by a fresh one", async () => {
-    const { nodes } = fakes(3);
-    const opened: Fake[] = [];
-    // Each open is a new connection to the same server: it sees what the
-    // last one stored.
-    const reopens: Node = {
-      name: "10.0.0.0:4433",
-      open: () => {
-        const f = new Fake("10.0.0.0:4433");
-        for (const [k, v] of opened.at(-1)?.store ?? []) f.store.set(k, v);
-        opened.push(f);
-        return f;
-      },
-    };
-    const c = await cluster({ ...opts([reopens, ...nodes.slice(1)]) });
-    const key = keyOn(c, "10.0.0.0:4433");
-    await c.set(key, 1);
-    // Its token refused on a reconnect, say: the call fails and the
-    // transport is closed, never to answer again.
-    const first = must(opened[0]);
-    first.request = () => {
-      first.isOpen = false;
-      return Promise.reject(new StatusError(Status.Unauthorized, "no"));
-    };
-    expect(c.get(key)).rejects.toBeInstanceOf(StatusError);
-    await Bun.sleep(0);
-    // The next call opens a new connection rather than failing forever.
-    expect(await c.get<number>(key)).toBe(1);
-    expect(opened.length).toBe(2);
-    expect(c.live().length).toBe(3);
+  test("a value that cannot be decoded is an error in its place in a batch", async () => {
+    const { fakes: servers, nodes } = fakes(1);
+    const c = await cluster({ ...opts(nodes) });
+    // A string of five bytes, without them.
+    must(servers[0]).store.set("bad", Uint8Array.of(0xa5));
+    const ops = [op.set("a", 1), op.get("bad"), op.get<number>("a")] as const;
+    const [, bad, good] = await c.batch(ops);
+    expect(bad).toBeInstanceOf(Error);
+    expect(good).toBe(1);
+    c.close();
   });
 
   test("ping reaches every server and reports the one that is down", async () => {
@@ -574,38 +563,36 @@ describe("opening and closing", () => {
     const c = await cluster({ servers: ["[::1]:1", "cache-1:2"], open });
     expect(dialed).toEqual(["::1 1", "cache-1 2"]);
     expect(c.live()).toEqual(["Cache-0", "b"]);
-    const zone = "a";
     // The same servers, their names given.
+    const named = [
+      { name: "Cache-0", addr: "[::1]:1" },
+      { name: "b", addr: "cache-1:2" },
+    ];
     const given = await cluster({
-      servers: [
-        { name: "Cache-0", zone, addr: "[::1]:1" },
-        { name: "b", zone, addr: "cache-1:2" },
-      ],
+      zones: [{ name: "a", servers: named }],
       open,
     });
     expect(given.nodeFor("k")).toBe(c.nodeFor("k"));
     for (const node of [
       ...["n0", ":1", "::1:4433", "http://cache:80", "a:65536", "[a]:1"],
-      { name: "", zone, addr: "a:1" },
-      { name: "a", zone: "", addr: "a:1" },
-      { name: "a b", zone, addr: "a:1" },
-      { name: "a".repeat(256), zone, addr: "a:1" },
-      { name: "a", zone, addr: "a" },
+      { name: "", addr: "a:1" },
+      { name: "a b", addr: "a:1" },
+      { name: "a".repeat(256), addr: "a:1" },
+      { name: "a", addr: "a" },
     ]) {
-      const servers = [node] as string[];
-      expect(cluster({ servers, open })).rejects.toThrow(RangeError);
+      const zones = [{ name: "a", servers: [node] }];
+      expect(cluster({ zones, open })).rejects.toThrow(RangeError);
     }
-    for (const servers of [
-      [
-        { name: "a", zone, addr: "a:1" },
-        { name: "a", zone: "b", addr: "b:1" },
-      ],
-      [
-        { name: "a", zone, addr: "a:1" },
-        { name: "b", zone, addr: "a:1" },
-      ],
-    ]) {
-      expect(cluster({ servers, open })).rejects.toThrow(DUPLICATE);
+    for (const [name, addr] of [
+      ["a", "b:1"],
+      ["b", "a:1"],
+    ] as const) {
+      const servers = [
+        { name: "a", addr: "a:1" },
+        { name, addr },
+      ];
+      const zones = [{ name: "a", servers }];
+      expect(cluster({ zones, open })).rejects.toThrow(DUPLICATE);
     }
   });
 
@@ -620,6 +607,12 @@ describe("opening and closing", () => {
     expect(
       cluster({ ...opts(nodes), failover: { failures: 1, retryMs: -1 } }),
     ).rejects.toThrow(NOT_NEGATIVE);
+    expect(
+      cluster({ ...opts(nodes), failover: { homeAfterMs: Number.NaN } }),
+    ).rejects.toThrow(HOME_AFTER);
+    expect(cluster({ ...opts(nodes), failover: { minUp: 0 } })).rejects.toThrow(
+      MIN_UP,
+    );
   });
 
   test("a server that is down at connect starts out of the ring", async () => {
@@ -745,12 +738,10 @@ describe("opening and closing", () => {
     };
     // Given its name, it has its keys though it was never heard of.
     const c = await cluster({
-      ...opts([slow, ...nodes.slice(1)]),
-      servers: [slow, ...nodes.slice(1)].map(({ name }) => ({
-        name,
-        zone: "a",
-        addr: name,
-      })),
+      open: opts([slow, ...nodes.slice(1)]).open,
+      zones: [
+        { name: "a", servers: nodes.map(({ name }) => ({ name, addr: name })) },
+      ],
       failover: quick,
     });
     const key = keyOn(c, "10.0.0.1:4433");
@@ -823,13 +814,17 @@ describe("over the http transport", () => {
       }),
       cluster({
         // Another port, another host name and another order.
-        servers: servers
-          .map(({ name, zone, httpPort }) => ({
-            name,
-            zone,
-            addr: `localhost:${httpPort}`,
-          }))
-          .reverse(),
+        zones: [
+          {
+            name: "a",
+            servers: servers
+              .map(({ name, httpPort }) => ({
+                name,
+                addr: `localhost:${httpPort}`,
+              }))
+              .reverse(),
+          },
+        ],
         open: (host, port) => http({ host, port, token: "any" }),
       }),
     ]);

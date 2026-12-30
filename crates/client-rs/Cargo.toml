@@ -34,7 +34,7 @@ tracing = ["dep:tracing"]
 
 [dev-dependencies]
 oxicache-server.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
 serde = { workspace = true, features = ["derive"] }
 rmpv.workspace = true
 

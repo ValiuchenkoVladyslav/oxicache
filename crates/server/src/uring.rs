@@ -702,7 +702,7 @@ mod tests {
             assert!(ring.sends_done());
             cqes.iter().map(|c| c.result()).collect::<Vec<_>>()
         };
-        assert_eq!(send(1000), [], "sent whole");
+        assert!(send(1000).is_empty(), "sent whole");
         let short = send(data.len());
         assert!(matches!(short[..], [n] if n > 0 && (n as usize) < data.len()));
         assert_eq!(send(data.len()), [-libc::EAGAIN], "no room");

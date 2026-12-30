@@ -61,21 +61,27 @@
 //! A lost connection (server idle timeout or restart, or the network) is
 //! reconnected lazily by the next call, which re-authenticates and re-issues
 //! the in-flight calls once: every call not yet written, and the reads (get,
-//! ttl, ping) that were. A set, add, del, getdel, expire, persist, incr, decr, lease get or
-//! set, or batch that may have
-//! reached the server fails with [`Error::Closed`] instead, since repeating it could change its
-//! answer (a del that removed the key would report it absent) or undo a
-//! newer write. A connect that takes longer than 5 s (for each address the host has, and for the
-//! TLS handshake) has failed. Failed attempts back off from 100 ms to 5 s. A refused token
-//! or a server that does not speak the protocol is permanent: every call to
-//! that server fails with that error (until discovery replaces it). Status, encoding and decoding
-//! errors are the call's alone; the connection stays.
+//! ttl, ping) that were, unless the server had fallen silent. A set, add, del,
+//! getdel, expire, persist, incr, decr, lease get or set, or batch that may
+//! have reached the server fails with [`Error::Closed`] instead, since
+//! repeating it could change its answer (a del that removed the key would
+//! report it absent) or undo a newer write. A connect that takes longer than
+//! 5 s ([`Tcp::connect_timeout`]) has failed, and so has one whose token the
+//! server refuses, or that finds a server of another protocol: any of it may be
+//! put right without this client. Failed attempts back off from 100 ms to 5 s.
+//! Status, encoding and decoding errors are the call's alone; the connection
+//! stays.
+//!
+//! A `set`, `del`, `getdel` or `expire` that failed so may have been made without
+//! the other servers hearing of it, so the client has the key deleted by another
+//! server before it answers. The answer of a `del` is then that one's.
 //!
 //! A server that cannot be reached is not asked for anything until a ping finds
-//! it back ([`Failover`]). Another zone answers for its keys, and what it missed
-//! is deleted in every zone before it is used again; see [`Cluster`]. The servers
-//! are a list, or what a DNS name answers ([`Cluster::discover`]): SRV records
-//! ([`Dns`], `srv` with the `dns` feature) or addresses.
+//! it back ([`Failover`]), and the next one of its zone takes its keys. A client
+//! uses one zone, its home, and another only while home is down; see [`Cluster`].
+//! The servers of a zone are a list, or what a DNS name answers
+//! ([`Cluster::discover`]): SRV records ([`Dns`], `srv` with the `dns` feature) or
+//! addresses.
 //!
 //! [`Cluster::builder`] has the settings: those of the cluster are its
 //! methods, and those of each server's connection, such as [`Tls`] for one
@@ -83,9 +89,9 @@
 //!
 //! The `tracing` feature (off by default) emits connection-lifecycle events
 //! under the `oxicache_client` target: connects at DEBUG, reconnects at INFO,
-//! failed attempts and their backoff at WARN, fatal errors at ERROR,
-//! keepalive pings at TRACE. A cluster's DNS lookups that fail are WARN, and
-//! the servers they add or remove INFO. Requests are never traced.
+//! failed attempts and their backoff at WARN, keepalive pings at TRACE. DNS lookups that fail are WARN, and the servers
+//! they add or remove INFO, as is a change of zones; servers that are refused,
+//! and that no zone is up, are ERROR. Requests are never traced.
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -110,16 +116,19 @@ mod cluster;
 pub mod cmd;
 mod dns;
 mod lz4;
-mod missed;
+mod node;
 mod ring;
 mod route;
+mod zone;
 
-pub use cluster::{Builder, Cluster, Confirm, Failover, Servers};
+pub use cluster::{Builder, Cluster};
 pub use cmd::{Bucket, Get, Incr, Set, TakeTokens, Tokens};
 pub use dns::Dns;
+pub use node::Failover;
 pub use oxicache_wire::{DecodeError, Status};
 pub use rustls;
 pub use rustls_pki_types::ServerName;
+pub use zone::{Servers, Zones};
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -160,14 +169,13 @@ pub enum Error {
     /// [`route`](TakeTokens::route) keeps its buckets together.
     #[error("taking from {0} buckets at once in a zone of several servers needs a route")]
     NoRoute(usize),
-    /// Fewer zones than [`Builder::confirm`] asks for have confirmed a write or
-    /// delete. It was made in those that did, and can be asked for again.
-    #[error("not confirmed by {}", .0.join(", "))]
-    Unconfirmed(
-        /// The zones that did not confirm it, by name, and the address of any
-        /// server that never said which zone it is in.
-        Vec<String>,
-    ),
+    /// Refused before sending, as the server would: a take is from 1 to 16
+    /// buckets, each with a capacity and a time to refill above zero.
+    #[error("cannot take from {0}")]
+    Buckets(&'static str),
+    /// Too few servers are up in every zone; see [`Failover::min_up`].
+    #[error("no zone of the cluster is up")]
+    NoZone,
     #[error("reading {}: {source}", path.display())]
     Pem {
         path: std::path::PathBuf,
@@ -179,8 +187,8 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// How long each step of a connect may take: looking the host up, reaching
-/// an address, the TLS handshake.
+/// How long a connect may take, the lookup of the host and the TLS handshake
+/// included, unless [`Tcp::connect_timeout`] says otherwise.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long a connection that calls wait on may bring nothing, unless
@@ -189,18 +197,6 @@ const SILENCE: Duration = Duration::from_secs(5);
 
 /// The slowest link a request is given the time for, in bytes a second.
 const SLOWEST: usize = 128 << 10;
-
-/// `step` of a connect, held to [`CONNECT_TIMEOUT`].
-async fn in_time<T>(step: impl Future<Output = std::io::Result<T>>) -> std::io::Result<T> {
-    tokio::time::timeout(CONNECT_TIMEOUT, step)
-        .await
-        .unwrap_or_else(|_| {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                format!("connecting took longer than {CONNECT_TIMEOUT:?}"),
-            ))
-        })
-}
 
 /// Wait before the second reconnect attempt in a row; the first is immediate.
 const BACKOFF_MIN: Duration = Duration::from_millis(100);
@@ -284,6 +280,7 @@ pub struct Tcp {
     token: Token,
     tls: Option<Tls>,
     keepalive: Duration,
+    connect_timeout: Duration,
     silence: Duration,
 }
 
@@ -304,6 +301,7 @@ impl Tcp {
             token: Token(Bytes::copy_from_slice(token.as_ref())),
             tls: None,
             keepalive: wire::KEEPALIVE,
+            connect_timeout: CONNECT_TIMEOUT,
             silence: SILENCE,
         }
     }
@@ -326,6 +324,20 @@ impl Tcp {
         assert!(!interval.is_zero(), "a zero keepalive would ping non-stop");
         // A year: one that no clock can add would be a panic.
         self.keepalive = interval.min(Duration::from_secs(365 * 24 * 60 * 60));
+        self
+    }
+
+    /// Give a connect up after this long (5 s by default), the lookup of the host
+    /// and the TLS handshake included, so that a host that drops packets fails
+    /// the calls rather than holding them. AUTH is under [`silence`](Self::silence),
+    /// like any call.
+    ///
+    /// Panics if `limit` is zero, in which nothing connects.
+    #[must_use]
+    pub fn connect_timeout(mut self, limit: Duration) -> Self {
+        assert!(!limit.is_zero(), "nothing connects in zero time");
+        // As with the keepalive.
+        self.connect_timeout = limit.min(Duration::from_secs(365 * 24 * 60 * 60));
         self
     }
 
@@ -440,8 +452,11 @@ impl Addr {
             return Some(Self::Ip(addr));
         }
         let (host, port) = s.rsplit_once(':')?;
-        port.parse::<u16>().ok()?;
-        (!host.is_empty() && !host.contains([':', '[', ']'])).then(|| Self::Name(s.into()))
+        // Not `+80`, which is a number too.
+        port.parse::<u16>()
+            .ok()
+            .filter(|_| port.bytes().all(|b| b.is_ascii_digit()))?;
+        (!host.contains(':') && is_host(host)).then(|| Self::Name(s.into()))
     }
 
     /// The host, an IPv6 address without its brackets, and the port; of a
@@ -458,36 +473,46 @@ impl Addr {
         }
     }
 
-    /// Open a connection, trying every address a name resolves to in turn,
-    /// as [`TcpStream::connect`] does, but none for too long.
-    async fn connect(&self) -> std::io::Result<Socket> {
+    /// Open a connection, trying every address a name resolves to in turn.
+    /// Each is given an equal share of what is left of `limit`: one that drops
+    /// packets does not keep the next from being tried.
+    async fn connect(&self, limit: Duration) -> std::io::Result<Socket> {
         #[cfg(unix)]
         if let Self::Unix(path) = self {
-            return in_time(tokio::net::UnixStream::connect(&**path))
+            return tokio::net::UnixStream::connect(&**path)
                 .await
                 .map(Socket::Unix);
         }
-        let stream = self.connect_tcp().await?;
-        stream.set_nodelay(true)?;
-        Ok(Socket::Tcp(stream))
-    }
-
-    async fn connect_tcp(&self) -> std::io::Result<TcpStream> {
-        let name = match self {
-            Self::Ip(addr) => return in_time(TcpStream::connect(addr)).await,
-            Self::Name(name) => &**name,
+        let stream = match self {
+            Self::Ip(addr) => TcpStream::connect(addr).await?,
+            Self::Name(name) => connect_any(name, Instant::now() + limit).await?,
             #[cfg(unix)]
             Self::Unix(_) => unreachable!("not over TCP"),
         };
-        let mut last = None;
-        for addr in in_time(tokio::net::lookup_host(name)).await? {
-            match in_time(TcpStream::connect(addr)).await {
-                Ok(stream) => return Ok(stream),
-                Err(e) => last = Some(e),
-            }
-        }
-        Err(last.unwrap_or_else(|| std::io::Error::other(format!("{name}: no address"))))
+        stream.set_nodelay(true)?;
+        Ok(Socket::Tcp(stream))
     }
+}
+
+/// Connect to the first address of `name` that can be reached.
+async fn connect_any(name: &str, end: Instant) -> std::io::Result<TcpStream> {
+    let addrs: Vec<_> = tokio::net::lookup_host(name).await?.collect();
+    let mut last = std::io::Error::other(format!("{name}: no address"));
+    for (i, addr) in addrs.iter().enumerate() {
+        let share = end.saturating_duration_since(Instant::now()) / (addrs.len() - i) as u32;
+        match tokio::time::timeout(share, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(e)) => last = e,
+            Err(_) => last = std::io::ErrorKind::TimedOut.into(),
+        }
+    }
+    Err(last)
+}
+
+/// Whether `host` can be one. The TypeScript client's `isHost` takes the same.
+fn is_host(host: &str) -> bool {
+    let not_in_host = |c: char| c.is_whitespace() || "/?#@\\[]".contains(c);
+    !host.is_empty() && !host.contains(not_in_host)
 }
 
 impl std::fmt::Display for Addr {
@@ -515,8 +540,7 @@ enum Failure {
     Io(std::io::ErrorKind, String),
     /// EOF, reset, or a hang-up before AUTH was answered.
     Closed,
-    /// A refused token is fatal; any other status to AUTH is not our
-    /// server's doing, but no proof of a different protocol either.
+    /// What AUTH was refused with.
     Status(Status, String),
     ResponseTooLarge(usize),
     /// The server sent a status byte the protocol does not have.
@@ -557,19 +581,6 @@ impl Failure {
 
     fn is_refused(&self) -> bool {
         matches!(self, Self::Io(kind, _) if is_refused(*kind))
-    }
-
-    fn is_timeout(&self) -> bool {
-        matches!(self, Self::Io(std::io::ErrorKind::TimedOut, _))
-    }
-
-    /// Whether no reconnect can fix it: once seen, the client is dead and
-    /// every call fails with it.
-    fn is_fatal(&self) -> bool {
-        matches!(
-            self,
-            Self::Status(Status::Unauthorized, _) | Self::InvalidStatus(_) | Self::Desync
-        )
     }
 }
 
@@ -623,8 +634,7 @@ impl Conn {
             Ok((_, body)) => Identity::decode(&body)
                 .map_err(|e| Failure::Identity(format!("the server at {addr} was refused: {e}"))),
             // Hung up during AUTH: the reader knows whether the server
-            // was speaking another protocol, which is as final as a refused
-            // token.
+            // was speaking another protocol.
             Err(Error::Closed) => Err(self.lost().unwrap_or(Failure::Closed)),
             Err(e) => Err(Failure::of(e)),
         }
@@ -635,7 +645,18 @@ impl Conn {
     /// connection: worth another try later, since the server may be
     /// restarted with a certificate this client trusts.
     async fn connect(addr: &Addr, tcp: &Tcp, setbacks: &Arc<AtomicU64>) -> Result<Arc<Self>> {
-        let stream = match addr.connect().await? {
+        let limit = tcp.connect_timeout;
+        let connecting = Self::open(addr, tcp, setbacks);
+        tokio::time::timeout(limit, connecting)
+            .await
+            .unwrap_or_else(|_| {
+                let why = format!("connecting took longer than {limit:?}");
+                Err(std::io::Error::new(std::io::ErrorKind::TimedOut, why).into())
+            })
+    }
+
+    async fn open(addr: &Addr, tcp: &Tcp, setbacks: &Arc<AtomicU64>) -> Result<Arc<Self>> {
+        let stream = match addr.connect(tcp.connect_timeout).await? {
             Socket::Tcp(s) => s,
             #[cfg(unix)]
             Socket::Unix(s) => {
@@ -655,7 +676,7 @@ impl Conn {
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?,
             };
             let tls = TlsConnector::from(tls.config.clone());
-            let stream = in_time(tls.connect(name, stream)).await?;
+            let stream = tls.connect(name, stream).await?;
             let (r, w) = tokio::io::split(stream);
             Ok(Self::spawn(r, w, handle, tcp, setbacks.clone()))
         } else {
@@ -735,6 +756,12 @@ impl Conn {
     fn lost(&self) -> Option<Failure> {
         self.lost.get().cloned()
     }
+
+    /// Whether it ended as the server said nothing for too long.
+    fn fell_silent(&self) -> bool {
+        let timed_out = |f: &Failure| matches!(f, Failure::Io(std::io::ErrorKind::TimedOut, _));
+        self.lost.get().is_some_and(timed_out)
+    }
 }
 
 /// Wait for the reply to a queued request, telling one that never reached the
@@ -766,18 +793,6 @@ enum Link {
     Up(Arc<Conn>),
     /// Lost; the next call reconnects.
     Down,
-    Dead(Failure),
-}
-
-impl Link {
-    /// What is left of a connection that ended for the reason `why`.
-    fn after(why: Failure) -> Self {
-        if why.is_fatal() {
-            Self::Dead(why)
-        } else {
-            Self::Down
-        }
-    }
 }
 
 /// When the next reconnect may start, and how long the one after it waits
@@ -805,7 +820,8 @@ impl Backoff {
 
 /// Who the server at an address last said it is, numbered: a new number each
 /// time it is another name or zone, so that what was meant for one server is
-/// not sent to the next one at its address.
+/// not sent to the next one at its address; or has a log or none by now, on which
+/// it depends whether it is used and who makes up for what it does not answer.
 #[derive(Clone)]
 pub(crate) struct Who {
     pub(crate) number: u64,
@@ -929,9 +945,6 @@ struct Inner {
     who: RwLock<Option<Who>>,
     /// Told when that is someone new.
     news: Arc<Notify>,
-    /// The shortest an AUTH or a ping took, in microseconds; `u64::MAX` if
-    /// none was answered yet.
-    fastest: AtomicU64,
 }
 
 impl Drop for Inner {
@@ -944,13 +957,12 @@ impl Drop for Inner {
 
 impl Inner {
     /// The connection to use, `None` if a reconnect is needed first.
-    fn current(&self) -> Result<Option<Arc<Conn>>> {
+    fn current(&self) -> Option<Arc<Conn>> {
         match &*self.link.read() {
             // A connection whose end is already known is not worth a call
             // that would only come back `Closed`.
-            Link::Up(c) if c.lost().is_none() => Ok(Some(c.clone())),
-            Link::Up(_) | Link::Down => Ok(None),
-            Link::Dead(f) => Err(f.error()),
+            Link::Up(c) if c.lost().is_none() => Some(c.clone()),
+            _ => None,
         }
     }
 
@@ -958,28 +970,11 @@ impl Inner {
         *self.link.write() = link;
     }
 
-    /// Have the next call reconnect, if that was on `conn`: it has ended, for a
-    /// reason that may be final.
+    /// Have the next call reconnect, if that was on `conn`: it has ended.
     fn forsake(&self, conn: &Arc<Conn>) {
         let mut link = self.link.write();
         if matches!(&*link, Link::Up(c) if Arc::ptr_eq(c, conn)) {
-            *link = conn.lost().map_or(Link::Down, Link::after);
-        }
-    }
-
-    /// The connection there is, or why there never will be one; `None` if it
-    /// takes a reconnect.
-    fn settled(&self) -> Option<std::result::Result<Arc<Conn>, Failure>> {
-        let mut link = self.link.write();
-        if let Link::Up(conn) = &*link
-            && let Some(why) = conn.lost()
-        {
-            *link = Link::after(why);
-        }
-        match &*link {
-            Link::Up(conn) => Some(Ok(conn.clone())),
-            Link::Down => None,
-            Link::Dead(why) => Some(Err(why.clone())),
+            *link = Link::Down;
         }
     }
 
@@ -1013,12 +1008,11 @@ impl Inner {
     /// Record how an attempt ended.
     fn settle(
         &self,
-        outcome: std::result::Result<(Arc<Conn>, Identity, Duration), Failure>,
+        outcome: std::result::Result<(Arc<Conn>, Identity), Failure>,
     ) -> std::result::Result<Arc<Conn>, Failure> {
         let mut backoff = self.backoff.lock();
         match outcome {
-            Ok((conn, identity, took)) => {
-                self.answered_in(took);
+            Ok((conn, identity)) => {
                 #[cfg(feature = "tracing")]
                 let (name, zone) = (identity.name.clone(), identity.zone.clone());
                 conn.who.store(self.identified(identity), Ordering::Relaxed);
@@ -1035,22 +1029,16 @@ impl Inner {
             }
             Err(failure) => {
                 let setbacks = self.setbacks.fetch_add(1, Ordering::Release) + 1;
-                if failure.is_fatal() {
-                    #[cfg(feature = "tracing")]
-                    tracing::error!(addr = %self.addr, error = %failure.error(), "client dead");
-                    self.set_link(Link::Dead(failure.clone()));
-                } else {
-                    *self.failed_at.lock() = (Instant::now(), failure.is_refused());
-                    self.failed.store(setbacks, Ordering::Release);
-                    #[cfg(feature = "tracing")]
-                    tracing::warn!(
-                        addr = %self.addr,
-                        error = %failure.error(),
-                        retry_in = ?backoff.delay,
-                        "connect failed"
-                    );
-                    backoff.failed();
-                }
+                *self.failed_at.lock() = (Instant::now(), failure.is_refused());
+                self.failed.store(setbacks, Ordering::Release);
+                #[cfg(feature = "tracing")]
+                tracing::warn!(
+                    addr = %self.addr,
+                    error = %failure.error(),
+                    retry_in = ?backoff.delay,
+                    "connect failed"
+                );
+                backoff.failed();
                 Err(failure)
             }
         }
@@ -1062,9 +1050,9 @@ impl Inner {
 async fn reconnect(inner: Weak<Inner>, mut turn: Turn) {
     let not_before = {
         let Some(inner) = inner.upgrade() else { return };
-        // Another task may have brought it back since, or found it dead.
-        if let Some(settled) = inner.settled() {
-            return turn.end(&settled);
+        // Another task may have brought it back since.
+        if let Some(conn) = inner.current() {
+            return turn.end(&Ok(conn));
         }
         inner.backoff.lock().not_before
     };
@@ -1085,9 +1073,8 @@ async fn reconnect(inner: Weak<Inner>, mut turn: Turn) {
         let conn = Conn::connect(&addr, &tcp, &setbacks)
             .await
             .map_err(Failure::of)?;
-        let start = Instant::now();
         let identity = conn.auth(&addr, &tcp.token).await?;
-        Ok((conn, identity, start.elapsed()))
+        Ok((conn, identity))
     };
     let opened = opened.await;
     let Some(inner) = inner.upgrade() else { return };
@@ -1121,10 +1108,13 @@ impl Inner {
     /// Take in who the server says it is, and return its number.
     fn identified(&self, identity: Identity) -> u64 {
         let mut who = self.who.write();
+        let is_same = |was: &Identity| {
+            was.name == identity.name
+                && was.zone == identity.zone
+                && was.has_log == identity.has_log
+        };
         let number = match &*who {
-            Some(w) if w.identity.name == identity.name && w.identity.zone == identity.zone => {
-                w.number
-            }
+            Some(w) if is_same(&w.identity) => w.number,
             other => {
                 self.news.notify_one();
                 other.as_ref().map_or(1, |w| w.number + 1)
@@ -1136,20 +1126,14 @@ impl Inner {
         });
         number
     }
-
-    fn answered_in(&self, took: Duration) {
-        let micros = u64::try_from(took.as_micros()).unwrap_or(u64::MAX);
-        self.fastest.fetch_min(micros, Ordering::Relaxed);
-    }
 }
 
 impl Client {
     /// A client that has not connected yet: the first call opens the
     /// connection and authenticates, exactly as a reconnect does, so a
     /// server that is down when the cluster starts is one to retry. `news`
-    /// is told when another server than before answers at `addr`; `who` is the
-    /// one before, if a client of it was there.
-    pub(crate) fn new(addr: Addr, tcp: Tcp, news: Arc<Notify>, who: Option<Who>) -> Self {
+    /// is told when another server than before answers at `addr`.
+    pub(crate) fn new(addr: Addr, tcp: Tcp, news: Arc<Notify>) -> Self {
         Self {
             inner: Arc::new(Inner {
                 addr,
@@ -1162,9 +1146,8 @@ impl Client {
                 setbacks: Arc::new(AtomicU64::new(0)),
                 failed: AtomicU64::new(0),
                 failed_at: Mutex::new((Instant::now(), false)),
-                who: RwLock::new(who),
+                who: RwLock::new(None),
                 news,
-                fastest: AtomicU64::new(u64::MAX),
             }),
         }
     }
@@ -1192,20 +1175,9 @@ impl Client {
             name: name.into(),
             zone: zone.into(),
             instance,
+            has_log: true,
             version: "".into(),
         });
-    }
-
-    /// Have it answered in that time.
-    #[cfg(test)]
-    pub(crate) fn took(&self, took: Duration) {
-        self.inner.answered_in(took);
-    }
-
-    /// The shortest an AUTH or a ping took, in microseconds; `u64::MAX` if
-    /// none was answered.
-    pub(crate) fn fastest(&self) -> u64 {
-        self.inner.fastest.load(Ordering::Relaxed)
     }
 
     /// How many times the connection has been re-established.
@@ -1235,12 +1207,6 @@ impl Client {
         *self.inner.failed_at.lock()
     }
 
-    /// Whether the client is dead: every call fails with the same error
-    /// and no new setback is ever recorded.
-    pub(crate) fn is_dead(&self) -> bool {
-        matches!(&*self.inner.link.read(), Link::Dead(_))
-    }
-
     /// Take on one request for the server numbered `who`, or for whichever
     /// is there. With a connection up it is queued before this returns, and
     /// without one it is in line for the next, so requests reach the server in
@@ -1252,10 +1218,7 @@ impl Client {
         let inner = &self.inner;
         // One that this caller started before may still be in line.
         let conn = if !inner.line.busy.load(Ordering::Acquire) {
-            match inner.current() {
-                Ok(conn) => conn,
-                Err(e) => return Started::Placed(Ok(Err(e))),
-            }
+            inner.current()
         } else {
             None
         };
@@ -1281,9 +1244,9 @@ impl Client {
     /// See a request that [`start`](Self::start) took on through.
     ///
     /// It is re-issued once if its connection is lost and it was never
-    /// written or is a read. With `once` an unsent one is handed back instead,
-    /// for the caller to see whether a later request may overtake it, and a
-    /// read is not repeated if the connection fell silent. A write or delete
+    /// written, or is a read and the server hung up: one that fell silent is not
+    /// waited for twice. With `once` an unsent one is handed back instead,
+    /// for the caller to see whether a later request may overtake it. A write or delete
     /// that may have reached the server is not repeated, so its answer is never
     /// one its own first copy caused. Only a read keeps a copy of its body for
     /// that (a key, inline); an unsent request's body comes back from the
@@ -1314,12 +1277,7 @@ impl Client {
                 return Ok(answer.unwrap_or(Err(Error::Closed)));
             }
             let body = match answer {
-                // One that said nothing for so long is not waited for twice if
-                // there may be others to ask.
-                Ok(Err(Error::Closed)) if once && conn.lost().is_some_and(|f| f.is_timeout()) => {
-                    None
-                }
-                Ok(Err(Error::Closed)) => read,
+                Ok(Err(Error::Closed)) => read.filter(|_| !conn.fell_silent()),
                 Ok(res) => return Ok(res),
                 Err(Unsent(Some(body))) if once => return Err(Moved(body)),
                 Err(Unsent(body)) => body,
@@ -1336,17 +1294,10 @@ impl Client {
     /// Round-trip an empty request; resolves once the server has answered.
     pub(crate) async fn ping(&self) -> Result<()> {
         let started = self.start(None, Op::Ping, Body::copy(&[]));
-        let start = Instant::now();
-        let connects = self.inner.connects.load(Ordering::Relaxed);
         match self.finish(started, None, Op::Ping, false).await {
-            Ok(answer) => answer?,
+            Ok(answer) => answer.map(drop),
             Err(Moved(_)) => unreachable!("meant for whoever is there"),
-        };
-        // One that had to connect first says nothing about the way there.
-        if self.inner.connects.load(Ordering::Relaxed) == connects {
-            self.inner.answered_in(start.elapsed());
         }
-        Ok(())
     }
 }
 
@@ -1629,28 +1580,19 @@ pub enum Lease<V> {
 }
 
 /// The token of a lease [`Get::lease`] won, which
-/// [`Set::lease`] hands back to store the refill. It knows the zone that gave
-/// the lease, which is the one that can take it back.
+/// [`Set::lease`] hands back to store the refill.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct LeaseToken {
-    token: u64,
-    /// The hash of the zone's name, as the ring takes it.
-    zone: u32,
-}
+pub struct LeaseToken(u64);
 
 impl LeaseToken {
-    /// The token as a number: what the wire carries in the low 64 bits, and
-    /// the zone above them. The TypeScript client's is the same.
-    pub fn get(self) -> u128 {
-        u128::from(self.token) | u128::from(self.zone) << 64
+    /// The token as a number.
+    pub fn get(self) -> u64 {
+        self.0
     }
 
     /// A token from its number, as [`get`](Self::get) gave it.
-    pub fn new(token: u128) -> Self {
-        Self {
-            token: token as u64,
-            zone: (token >> 64) as u32,
-        }
+    pub fn new(token: u64) -> Self {
+        Self(token)
     }
 }
 
@@ -1658,13 +1600,7 @@ impl<V: DeserializeOwned> Lease<V> {
     fn reply(status: Status, body: Bytes) -> Result<Self> {
         match status {
             Status::Ok => Ok(Self::Hit(lz4::decode(&body)?)),
-            // `route` put the zone behind the token the server gave.
-            Status::Lease => {
-                let (token, zone) = body.split_last_chunk().unwrap_or((&[], &[0; 4]));
-                let token = wire::lease_token(token)?;
-                let zone = u32::from_le_bytes(*zone);
-                Ok(Self::Won(LeaseToken { token, zone }))
-            }
+            Status::Lease => Ok(Self::Won(LeaseToken(wire::lease_token(&body)?))),
             Status::Retry => Ok(Self::Wait(Duration::from_millis(u64::from(
                 wire::retry_ms(&body)?,
             )))),
@@ -2077,11 +2013,7 @@ async fn read_loop<R: AsyncRead + Unpin>(
         }
     };
     #[cfg(feature = "tracing")]
-    if why.is_fatal() {
-        tracing::error!(error = %why.error(), "connection dead");
-    } else {
-        tracing::debug!("connection lost");
-    }
+    tracing::debug!(why = %why.error(), "connection lost");
     lost.record(why);
     if let Some((reply, e)) = last {
         let _ = reply.send(Answered::Reply(Err(e)));

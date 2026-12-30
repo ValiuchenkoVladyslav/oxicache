@@ -54,6 +54,7 @@ helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version }}
 {{- if .Values.http.enabled }}{{ $own = append $own "OXICACHE_HTTP_ADDR" }}{{ end -}}
 {{- if .Values.tls.existingSecret }}{{ $own = append $own "OXICACHE_TLS_CERT" }}{{ end -}}
 {{- if .Values.snapshot.enabled }}{{ $own = append $own "OXICACHE_SNAPSHOT" }}{{ end -}}
+{{- if .Values.log.url }}{{ $own = concat $own (list "OXICACHE_LOG" "OXICACHE_LOG_PREFIX" "OXICACHE_LOG_REPLICAS" "OXICACHE_LOG_QUEUE" "OXICACHE_LOG_USER" "OXICACHE_LOG_PASSWORD" "OXICACHE_LOG_SASL" "OXICACHE_LOG_CREDENTIALS" "OXICACHE_LOG_CA" "OXICACHE_LOG_CERT") }}{{ end -}}
 {{- range .Values.extraEnv }}
 {{- if has .name $own }}
 {{- fail (printf "extraEnv: %s is set by the chart, from another of the values" .name) }}
@@ -63,7 +64,6 @@ helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version }}
 {{- end -}}
 
 {{/* A size as the server takes it: a number of bytes without an exponent. */}}
-{{- define "oxicache.capacity" -}}
-{{- $capacity := .Values.capacity -}}
-{{- if kindIs "string" $capacity }}{{ $capacity }}{{ else }}{{ int64 $capacity }}{{ end -}}
+{{- define "oxicache.size" -}}
+{{- if kindIs "string" . }}{{ . }}{{ else }}{{ int64 . }}{{ end -}}
 {{- end -}}

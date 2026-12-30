@@ -32,6 +32,16 @@ fn cmd(args: &[&str], env: &[(&str, &str)]) -> Command {
         .env_remove("OXICACHE_TLS_CERT")
         .env_remove("OXICACHE_SNAPSHOT")
         .env_remove("OXICACHE_NAME")
+        .env_remove("OXICACHE_LOG")
+        .env_remove("OXICACHE_LOG_PREFIX")
+        .env_remove("OXICACHE_LOG_REPLICAS")
+        .env_remove("OXICACHE_LOG_QUEUE")
+        .env_remove("OXICACHE_LOG_USER")
+        .env_remove("OXICACHE_LOG_PASSWORD")
+        .env_remove("OXICACHE_LOG_SASL")
+        .env_remove("OXICACHE_LOG_CREDENTIALS")
+        .env_remove("OXICACHE_LOG_CA")
+        .env_remove("OXICACHE_LOG_CERT")
         .env("OXICACHE_ZONE", "a")
         .env_remove("RUST_LOG")
         .envs(env.iter().copied())
@@ -281,6 +291,52 @@ fn a_snapshot_keeps_the_cache_across_a_restart() {
         assert_eq!(std::fs::read(&file).unwrap(), b"my data");
         std::fs::remove_dir_all(&dir).unwrap();
     }
+}
+
+/// A snapshot that an older version left is as good as none, and goes.
+#[test]
+fn a_snapshot_of_another_version_is_not_loaded() {
+    let dir = scratch(env!("CARGO_TARGET_TMPDIR"), "version");
+    let file = dir.join("snapshot");
+    std::fs::write(&file, b"oxicach2 and what it had").unwrap();
+    let r = start(&[("OXICACHE_SNAPSHOT", file.to_str().unwrap())]);
+    assert!(r.log.contains("another version"), "{}", r.log);
+    assert!(!file.exists());
+    drop(r);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// What the log is told by flags and by variables, and what does not go together.
+#[test]
+fn the_log_needs_all_its_settings() {
+    let args = |more: &[&'static str]| [&["--token", "t"][..], more].concat();
+    let refused = |more: &[&'static str], what: &str| {
+        let err = usage_error(&args(more), &[]);
+        assert!(err.contains(what), "{more:?}: {err}");
+    };
+    refused(&["--log-ca", "ca.pem"], "--log ");
+    refused(&["--log", "redis://a:1"], "--log <URL>");
+    // Not even a password that has no place there is for the log of an
+    // orchestrator to show.
+    let err = usage_error(&args(&[]), &[("OXICACHE_LOG", "nats://u:hunter2@a:1")]);
+    assert!(err.contains("--log <URL>"), "{err}");
+    assert!(!err.contains("hunter2"), "{err}");
+    let log = ["--log", "nats://127.0.0.1:1"];
+    let and = |more: &[&'static str]| [&log[..], more].concat();
+    refused(&and(&["--log-user", "u"]), "--log-password");
+    refused(&and(&["--log-replicas", "0"]), "--log-replicas");
+    // Nor is one for the help.
+    let out = cmd(&["--help"], &[("OXICACHE_LOG_PASSWORD", "hunter2")]);
+    let out = { out }.output().unwrap();
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("hunter2"));
+
+    let fails = |more: &[&'static str], what: &str| {
+        let err = fails(&args(&and(more)), &[("OXICACHE_TCP_ADDR", "127.0.0.1:0")]);
+        assert!(err.contains(what), "{more:?}: {err}");
+    };
+    fails(&["--log-ca", "ca.pem"], "nats+tls://");
+    fails(&["--log-credentials", "/nowhere"], "/nowhere");
+    fails(&["--log-prefix", "a.b"], "--log-prefix");
 }
 
 /// With nobody left to read its output, as after a Ctrl-C of

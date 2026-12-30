@@ -1,0 +1,485 @@
+//! Servers that share logs within this process, without their front ends.
+
+use super::*;
+use crate::log::memory::Broker as Memory;
+
+fn settings(broker: &Memory) -> Settings {
+    Settings {
+        broker: Broker::Memory(broker.clone()),
+        prefix: "t".into(),
+        replicas: 1,
+        queue: DEFAULT_QUEUE,
+        retention: RETENTION,
+    }
+}
+
+/// Each hashes keys in its own way.
+fn cache() -> Arc<Cache> {
+    Arc::new(Cache::for_tests(4 << 20, 2))
+}
+
+struct Server {
+    cache: Arc<Cache>,
+    following: Following,
+}
+
+fn starting(settings: Settings, name: &str, zone: &str) -> Starting {
+    Starting::new(settings, name, zone).unwrap()
+}
+
+/// An entry of the server `name` of zone z1, that says `keys` were changed.
+fn entry_of(name: &str, keys: &[&str]) -> Vec<u8> {
+    let mut b = Stamp::new(name, "z1").encode().to_vec();
+    keys.iter().for_each(|k| entry::push(&mut b, k.as_bytes()));
+    b
+}
+
+impl Server {
+    /// One that starts empty, and is ready.
+    fn start(broker: &Memory, name: &str, zone: &str) -> Self {
+        let cache = cache();
+        let starting = starting(settings(broker), name, zone);
+        assert_eq!(starting.check(None).unwrap(), None);
+        let following = starting.follow(&cache, None).unwrap();
+        following.back();
+        let this = Self { cache, following };
+        let all = |p: &Progress| p.caught_up == [true; 2] && p.said == Some(State::Back);
+        assert!(this.following.shared.wait(Duration::from_secs(5), all));
+        this
+    }
+
+    fn log(&self) -> &Log {
+        &self.following.shared.log
+    }
+
+    fn set(&self, key: &str, value: &str) {
+        self.cache.set(key.as_bytes(), value.as_bytes()).unwrap();
+        self.log().changed(key.as_bytes());
+    }
+
+    fn fill(&self, key: &str, value: &str) {
+        self.cache.set(key.as_bytes(), value.as_bytes()).unwrap();
+        self.log().filled(key.as_bytes());
+    }
+
+    fn has(&self, key: &str) -> bool {
+        self.cache.get(key.as_bytes()).is_some()
+    }
+
+    /// Store something without telling anyone.
+    fn hold(&self, keys: &[&str]) {
+        for key in keys {
+            self.cache.set(key.as_bytes(), b"old").unwrap();
+        }
+    }
+}
+
+#[track_caller]
+fn soon(what: &str, f: impl Fn() -> bool) {
+    let end = Instant::now() + Duration::from_secs(10);
+    while !f() {
+        assert!(Instant::now() < end, "{what}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Long enough for what is not to happen.
+fn later() {
+    std::thread::sleep(Duration::from_millis(100));
+}
+
+#[test]
+fn an_update_removes_the_other_copies() {
+    let broker = Memory::new();
+    let a = Server::start(&broker, "a", "z1");
+    let b = Server::start(&broker, "b", "z1");
+    let c = Server::start(&broker, "c", "z2");
+    for s in [&a, &b, &c] {
+        s.hold(&["k", "other"]);
+    }
+    a.set("k", "new");
+    soon("gone elsewhere", || !b.has("k") && !c.has("k"));
+    assert_eq!(a.cache.get(b"k").unwrap().value(), b"new");
+    assert!(a.has("other") && b.has("other") && c.has("other"));
+
+    // A lease on it is over as well: what it was for may be the old value.
+    let guard = oxicache_core::epoch::pin();
+    let oxicache_core::Leased::Won(token) = c.cache.lease_get_in(b"k", 60_000, &guard) else {
+        panic!("no lease");
+    };
+    b.set("k", "newer");
+    soon("gone where it was set first", || !a.has("k"));
+    soon("the lease is over", || {
+        c.log().stats.read.load(Relaxed) == 2
+    });
+    let ttl = oxicache_core::Ttl::NONE;
+    assert_eq!(c.cache.lease_set(token, b"k", b"old", ttl), Ok(false));
+    let stats = &c.log().stats;
+    assert_eq!(stats.removed.load(Relaxed), 1);
+    assert_eq!(b.log().stats.sent.load(Relaxed), 1);
+}
+
+/// A server is who it is in its zone: others may be called the same in theirs.
+#[test]
+fn a_server_hears_its_namesake_in_another_zone() {
+    let broker = Memory::new();
+    let a = Server::start(&broker, "s1", "z1");
+    let b = Server::start(&broker, "s1", "z2");
+    for (one, other) in [(&a, &b), (&b, &a)] {
+        other.hold(&["k"]);
+        one.set("k", "new");
+        soon("gone in the other zone", || !other.has("k"));
+        assert!(one.has("k"), "what it wrote itself is no news to it");
+    }
+    // Nor are two names alike that only read so when put together.
+    assert_ne!(Stamp::new("b", "z:a"), Stamp::new("a:b", "z"));
+}
+
+#[test]
+fn fills_are_logged_while_a_server_of_the_zone_is_away() {
+    let broker = Memory::new();
+    let fills = |s: &Server| s.log().logs_fills();
+    let a = Server::start(&broker, "a", "z1");
+    let b = Server::start(&broker, "b", "z1");
+    let c = Server::start(&broker, "c", "z1");
+    let other = Server::start(&broker, "d", "z2");
+    // All of them just came back, and may be missed by clients.
+    soon("others were away", || {
+        fills(&a) && fills(&b) && fills(&c) && !fills(&other)
+    });
+    assert!(a.following.away());
+    a.hold(&["k"]);
+    c.hold(&["k"]);
+    other.hold(&["k"]);
+    b.fill("k", "1");
+    soon("a and c lose it", || !a.has("k") && !c.has("k"));
+    assert!(b.has("k"));
+    later();
+    assert!(other.has("k"), "a fill is no news in another zone");
+    assert!(!fills(&other));
+    assert_eq!(broker.entries("t-general").len(), 0);
+}
+
+/// By what the state log says, how old it is, and who asks.
+#[test]
+fn who_is_away() {
+    let hour = Some(Duration::from_secs(3600));
+    let before = |d: u64| entry::now() - d * 1_000_000_000;
+    let says = |state, ago, expires| {
+        let mut s = driver::States::default();
+        s.put(1, state, before(ago));
+        assert!(!s.log_fills(1, expires), "what it says itself");
+        s.log_fills(2, expires)
+    };
+    assert!(says(State::Away, 0, hour));
+    assert!(says(State::Away, 3500, hour));
+    assert!(!says(State::Away, 3700, hour));
+    assert!(says(State::Away, 3700, None), "the broker says when");
+    assert!(!says(State::Expired, 0, None));
+    assert!(says(State::Back, 0, hour));
+    assert!(says(State::Back, 50, hour), "DNS gave its old address");
+    assert!(!says(State::Back, 90, hour));
+    // The newest counts, and one of several is enough.
+    let mut s = driver::States::default();
+    s.put(1, State::Back, before(100));
+    s.put(3, State::Away, before(100));
+    assert!(s.log_fills(2, hour));
+    s.put(3, State::Back, before(90));
+    assert!(!s.log_fills(2, hour));
+}
+
+#[test]
+fn what_was_not_delivered_is_found() {
+    let broker = Memory::new();
+    let a = Server::start(&broker, "a", "z1");
+    let b = Server::start(&broker, "b", "z1");
+    broker.set_silent(true);
+    b.hold(&["k"]);
+    a.set("k", "new");
+    later();
+    assert!(b.has("k"), "nobody told it");
+    soon("the check of every second", || !b.has("k"));
+}
+
+#[test]
+fn the_log_comes_back() {
+    let broker = Memory::new();
+    let a = Server::start(&broker, "a", "z1");
+    let b = Server::start(&broker, "b", "z1");
+    let up = |s: &Server| s.log().stats.up.load(Relaxed);
+    assert!(up(&a) && up(&b));
+    broker.set_down(true);
+    soon("lost", || !up(&a) && !up(&b));
+    let keys: Vec<String> = (0..5_000).map(|i| format!("k{i}")).collect();
+    for key in &keys {
+        b.hold(&[key]);
+        a.set(key, "new");
+    }
+    assert_eq!(a.log().outbox.len(), keys.len());
+    later();
+    broker.set_down(false);
+    soon("back", || up(&a) && up(&b));
+    b.hold(&["fresh"]);
+    let back = Instant::now();
+    a.set("fresh", "new");
+    soon("new entries first", || !b.has("fresh"));
+    let first = back.elapsed();
+    soon("the others", || keys.iter().all(|k| !b.has(k)));
+    let last = back.elapsed();
+    // 5,000 at 10,000 a second.
+    assert!(last > Duration::from_millis(250), "{last:?}");
+    assert!(last < Duration::from_secs(3), "{last:?}");
+    assert!(first < last / 2, "{first:?} of {last:?}");
+    assert_eq!(a.log().outbox.len(), 0);
+    assert_eq!(b.log().stats.removed.load(Relaxed), 5_001);
+    assert_eq!(b.log().stats.cleared.load(Relaxed), 0);
+}
+
+#[test]
+fn older_data_is_read_again() {
+    let broker = Memory::new();
+    let a = Server::start(&broker, "a", "z1");
+    let b = Server::start(&broker, "b", "z1");
+    for i in 0..10 {
+        a.set(&format!("k{i}"), "1");
+        soon("sent", || a.log().outbox.len() == 0);
+    }
+    soon("read", || b.log().stats.read.load(Relaxed) == 10);
+    // The brokers lose the last three, and more are written in their place while
+    // nobody listens.
+    broker.set_down(true);
+    broker.go_back(3);
+    b.hold(&["x0", "x1", "x2", "x3", "y"]);
+    for i in 0..4 {
+        broker.write("t-general", entry_of("a", &[&format!("x{i}")]));
+    }
+    broker.set_down(false);
+    soon("all four", || (0..4).all(|i| !b.has(&format!("x{i}"))));
+    assert!(b.has("y"));
+    assert_eq!(b.log().stats.cleared.load(Relaxed), 0);
+}
+
+#[test]
+fn what_expired_unread_empties_the_cache() {
+    let broker = Memory::new();
+    let a = Server::start(&broker, "a", "z1");
+    let b = Server::start(&broker, "b", "z1");
+    b.hold(&["k", "other"]);
+    // Read before it expired: nothing was missed.
+    a.set("k", "1");
+    soon("read", || !b.has("k"));
+    broker.expire();
+    std::thread::sleep(Duration::from_millis(1_200));
+    assert!(b.has("other"));
+
+    broker.set_down(true);
+    broker.write("t-general", entry_of("a", &[]));
+    broker.expire();
+    broker.set_down(false);
+    soon("emptied", || !b.has("other"));
+    assert_eq!(b.log().stats.cleared.load(Relaxed), 1);
+    b.hold(&["again"]);
+    later();
+    assert!(b.has("again"), "once");
+}
+
+#[test]
+fn what_is_written_while_the_cache_is_emptied_is_not_missed() {
+    let broker = Memory::new();
+    let b = Server::start(&broker, "b", "z1");
+    b.hold(&["first", "other"]);
+    broker.write("t-general", entry_of("a", &["first"]));
+    soon("read", || !b.has("first"));
+    broker.set_down(true);
+    broker.write("t-general", entry_of("a", &["nothing"]));
+    broker.expire();
+    // Another server changes a key that this one has just stored.
+    let (cache, to) = (b.cache.clone(), broker.clone());
+    broker.at_end(move || {
+        cache.set(b"k", b"old").unwrap();
+        to.write("t-general", entry_of("a", &["k"]));
+    });
+    broker.set_down(false);
+    soon("emptied", || !b.has("other"));
+    soon("deleted", || !b.has("k"));
+}
+
+#[test]
+fn a_full_queue_drops_and_counts() {
+    let broker = Memory::new();
+    broker.set_down(true);
+    let mut settings = settings(&broker);
+    settings.queue = 16 << 10;
+    let following = starting(settings, "a", "z1").follow(&cache(), None);
+    let log = following.unwrap().log();
+    for i in 0..10_000u64 {
+        log.changed(&i.to_le_bytes());
+    }
+    let (kept, dropped) = (log.outbox.len() as u64, log.outbox.dropped());
+    assert_eq!(kept + dropped, 10_000);
+    // Some 18 bytes each.
+    assert!((800..=910).contains(&kept), "{kept}");
+}
+
+#[test]
+fn entries_of_another_version() {
+    let broker = Memory::new();
+    let a = Server::start(&broker, "a", "z1");
+    let b = Server::start(&broker, "b", "z1");
+    // One that runs ignores them.
+    a.hold(&["k"]);
+    let mut foreign = entry_of("c", &["k"]);
+    foreign[0] += 1;
+    broker.write("t-general", foreign.clone());
+    broker.write("t-general", b"no entry".to_vec());
+    soon("counted", || a.log().stats.foreign.load(Relaxed) == 2);
+    b.set("other", "1");
+    soon("the next one", || a.log().stats.read.load(Relaxed) == 1);
+    assert!(a.has("k"));
+
+    // One that starts does not get that far, whichever log they are in.
+    for log in ["t-general", "t-zone-z1", "t-state-z1"] {
+        let broker = Memory::new();
+        broker.write(log, foreign.clone());
+        broker.write("t-state-z2", foreign.clone());
+        let check = |zone| starting(settings(&broker), "a", zone).check(None);
+        assert!(matches!(check("z1"), Err(Error::Setup(_))), "{log}");
+        assert_eq!(check("z3").is_ok(), log != "t-general");
+    }
+}
+
+/// Of any length that a cache takes, and more of them than a message does.
+#[test]
+fn long_keys_are_told_of() {
+    let broker = Memory::new();
+    let a = Server::start(&broker, "a", "z1");
+    let b = Server::start(&broker, "b", "z2");
+    let keys: Vec<_> = (0..20).map(|i| format!("{i:0>65535}")).collect();
+    let too_long = "k".repeat(MAX_KEY + 1);
+    for key in &keys {
+        b.hold(&[key]);
+        a.log().changed(key.as_bytes());
+        a.log().changed(too_long.as_bytes());
+    }
+    soon("all gone", || !keys.iter().any(|k| b.has(k)));
+    assert_eq!(b.log().stats.read.load(Relaxed), 20);
+    let entries = broker.entries("t-general");
+    assert!(entries.len() >= 5);
+    let most = Stamp::LEN + outbox::MOST_BYTES;
+    assert!(entries.iter().all(|e| e.len() <= most));
+}
+
+/// `s` leaves with its cache, and returns when `f` is done. How it does: with the
+/// entries it had, or empty.
+fn restart(broker: &Memory, s: Server, name: &str, f: impl FnOnce()) -> (Server, bool) {
+    let Server { cache, following } = s;
+    assert!(following.away());
+    let note = following.finish();
+    // Stands for the snapshot: nobody else has it any more.
+    assert_eq!(Arc::strong_count(&cache), 1);
+    f();
+    let starting = starting(settings(broker), name, "z1");
+    let from = starting.check(Some(&note)).unwrap();
+    let (cache, kept) = match from {
+        Some(_) => (cache, true),
+        None => (self::cache(), false),
+    };
+    let following = starting.follow(&cache, from).unwrap();
+    (Server { cache, following }, kept)
+}
+
+#[test]
+fn a_server_returns_with_what_is_still_right() {
+    let broker = Memory::new();
+    let a = Server::start(&broker, "a", "z1");
+    let b = Server::start(&broker, "b", "z1");
+    let c = Server::start(&broker, "c", "z2");
+    let keys = ["updated here", "updated there", "filled", "same"];
+    a.hold(&keys);
+    c.hold(&["last"]);
+    a.set("last", "1");
+    let (a, kept) = restart(&broker, a, "a", || {
+        soon("what it had left to say", || !c.has("last"));
+        b.set("updated here", "2");
+        c.set("updated there", "2");
+        b.fill("filled", "2");
+        soon("sent", || {
+            b.log().outbox.len() == 0 && c.log().outbox.len() == 0
+        });
+    });
+    // Before it listens.
+    assert!(kept);
+    assert!(!keys[..3].iter().any(|k| a.has(k)));
+    assert!(a.has("same") && a.has("last"));
+    // The others go on until it says so.
+    let said = || broker.entries("t-state-z1").last().unwrap().clone();
+    assert_eq!(State::decode(&said()[Stamp::LEN..]), Some(State::Away));
+    a.following.back();
+    soon("back", || {
+        State::decode(&said()[Stamp::LEN..]) == Some(State::Back)
+    });
+}
+
+#[test]
+fn a_server_returns_empty() {
+    // What it missed expired.
+    let broker = Memory::new();
+    let a = Server::start(&broker, "a", "z1");
+    let (_, kept) = restart(&broker, a, "a", || broker.expire());
+    assert!(!kept);
+
+    // The brokers lost what it had read, and maybe more.
+    let a = Server::start(&broker, "a", "z1");
+    a.set("k", "1");
+    soon("sent", || a.log().outbox.len() == 0);
+    soon("read", || broker.entries("t-general").len() == 1);
+    std::thread::sleep(Duration::from_millis(100));
+    let (_, kept) = restart(&broker, a, "a", || broker.go_back(1));
+    assert!(!kept);
+
+    // The note is of another server, or of none.
+    let a = Server::start(&broker, "a", "z1");
+    let (_, kept) = restart(&broker, a, "b", || ());
+    assert!(!kept);
+    let start = starting(settings(&broker), "a", "z1");
+    assert_eq!(start.check(Some(b"")).unwrap(), None);
+
+    // Others take it to be there.
+    let a = Server::start(&broker, "a", "z1");
+    let back = [a.following.shared.stamp.encode().to_vec(), vec![2]].concat();
+    let (_, kept) = restart(&broker, a, "a", || broker.write("t-state-z1", back));
+    assert!(!kept);
+}
+
+#[test]
+fn a_server_starts_and_leaves_without_the_log() {
+    let broker = Memory::new();
+    broker.set_down(true);
+    let starting = starting(settings(&broker), "a", "z1");
+    let start = Instant::now();
+    assert_eq!(starting.check(None).unwrap(), None);
+    assert!(start.elapsed() < REACH + Duration::from_secs(1));
+    let following = starting.follow(&cache(), None).unwrap();
+    following.back();
+    let log = following.log();
+    assert!(log.logs_fills(), "who knows");
+    let start = Instant::now();
+    assert!(!following.away());
+    assert!(start.elapsed() < ANNOUNCE + Duration::from_secs(1));
+    // With nothing left to send it does not wait for the log.
+    let start = Instant::now();
+    following.finish();
+    assert!(start.elapsed() < Duration::from_secs(1));
+}
+
+/// As a name does that no DNS server answers for.
+#[test]
+fn what_blocks_a_thread_is_not_waited_for() {
+    let start = Instant::now();
+    let rt = runtime().unwrap();
+    rt.block_on(async {
+        tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_secs(5)));
+    });
+    drop(rt);
+    assert!(start.elapsed() < Duration::from_secs(4));
+}

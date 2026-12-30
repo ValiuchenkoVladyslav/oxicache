@@ -12,8 +12,10 @@ An in-memory cache server in Rust, with clients for Rust and TypeScript.
 - **Counters.** Atomic increments and decrements of any integer value, at no extra memory.
 - **Rate limits.** GCRA token buckets, several in one atomic step, at the cost of a small entry each.
 - **TCP and HTTP.** HTTP is for edge runtimes and lambdas that only have `fetch`.
-- **Clusters.** Servers in a zone split the keys by consistent hashing, and each zone holds a full copy.
-  Clients route and fail over, with no proxy and no extra service.
+- **Clusters.** Servers in a zone split the keys by consistent hashing. Clients route and fail over, with no
+  proxy and no extra service.
+- **Several zones.** A client uses the servers of its own zone, and another zone only while that is down.
+  A log in NATS or Kafka tells all zones what has changed.
 - **Ready to operate.** Token auth, TLS 1.3, Prometheus metrics, a hot-key report, and restarts
   that keep the cache.
 
@@ -35,7 +37,7 @@ cargo run --release -p oxicache-cli -- --help
 ```
 
 It talks to one server (`--addr`): in a [cluster](#clusters-and-zones) it finds, sets and deletes that
-server's share of the keys only, in that zone's copy.
+server's share of the keys only.
 
 ## Settings
 
@@ -44,14 +46,15 @@ Each setting is a flag or an environment variable; the flag wins.
 | flag | variable | default | meaning |
 |---|---|---|---|
 | `--token` | `OXICACHE_TOKEN` | required | the shared secret clients present, 1 to 4096 bytes |
-| `--zone` | `OXICACHE_ZONE` | required | the zone it is in, any label: [each zone holds a full copy](#clusters-and-zones) |
-| `--name` | `OXICACHE_NAME` | the hostname | what it is called; must be unique in the cluster |
+| `--zone` | `OXICACHE_ZONE` | required | the zone it is in, any label: see [clusters and zones](#clusters-and-zones) |
+| `--name` | `OXICACHE_NAME` | the hostname | what it is called; must be unique in its zone |
 | `--capacity` | `OXICACHE_CAPACITY` | `1G` | memory budget; `K`/`M`/`G` suffixes |
 | `--tcp-addr` | `OXICACHE_TCP_ADDR` | `0.0.0.0:4433` | TCP listener |
 | `--http-addr` | `OXICACHE_HTTP_ADDR` | off | HTTP listener: the API, `/metrics`, `/hotkeys`, `/health` |
 | `--unix-socket` | `OXICACHE_UNIX_SOCKET` | off | also listen on a Unix socket at this path |
 | `--tls-cert` | `OXICACHE_TLS_CERT` | off | PEM with certificate chain and key; the TCP and HTTP listeners then speak TLS |
-| `--snapshot` | `OXICACHE_SNAPSHOT` | off | keep the cache in this file across restarts; [for a single server only](#snapshots) |
+| `--snapshot` | `OXICACHE_SNAPSHOT` | off | keep the cache in this file across restarts; [several servers need a log too](#snapshots) |
+| `--log` | `OXICACHE_LOG` | off | [where servers tell each other what changed](#the-invalidation-log), with more settings there |
 | `--max-conns` | `OXICACHE_MAX_CONNS` | `10000` | open connections, of all listeners together |
 | `--idle-timeout` | `OXICACHE_IDLE_TIMEOUT` | `300` | seconds until a silent connection is closed |
 
@@ -102,16 +105,17 @@ The token is still needed, TLS is not used, and the umask and the directory say 
 
 ### Kubernetes
 
-`charts/oxicache` is a Helm chart: one StatefulSet per zone, and one headless Service for all of them.
-Pod names become server names.
+`charts/oxicache` is a Helm chart: one StatefulSet and one headless Service for each zone. Pod names become
+server names.
 
 ```sh
 helm install cache charts/oxicache --set image.repository=registry.example.com/oxicache \
-  --set token.value=s3cret --set 'zones={eu-1a,eu-1b}' --set replicas=2 --set capacity=4G
+  --set token.value=s3cret --set 'zones={eu-1a}' --set replicas=3 --set capacity=4G
 ```
 
-Clients in the cluster look the servers up under one name, `_oxicache._tcp.cache-oxicache.<namespace>.svc.cluster.local`.
-See its [README](charts/oxicache/README.md).
+Clients in the cluster look the servers of a zone up under its name, here
+`_oxicache._tcp.cache-oxicache-eu-1a.<namespace>.svc.cluster.local`. See its [README](charts/oxicache/README.md),
+also for several zones.
 
 ### TLS
 
@@ -128,13 +132,17 @@ one stays.
 
 With `--snapshot` the cache is saved on SIGTERM or SIGINT and loaded at the next start.
 
-**Use it only if there is exactly one server.** One of several misses what clients change while it is
-away, and would come back with values that were deleted. Without a snapshot it comes back empty and
-[fills up from the other zone](#when-something-fails). Servers do not know of each other, so nothing but the
-Helm chart checks this.
+**With more than one server it needs an [invalidation log](#the-invalidation-log).** From that a server
+that returns learns what changed while it was away, before it serves anything. Without a log it would come
+back with values that were deleted, and nothing but the Helm chart checks this, since servers do not know of
+each other.
+
+With a log, a server starts empty all the same if it was away for more than an hour, if the log cannot be
+reached, or if it could not announce that it was leaving. After a crash it always does: a snapshot is
+deleted as it is loaded.
 
 - Give the server time to save before it is killed (`docker stop -t`, `TimeoutStopSec`,
-  `terminationGracePeriodSeconds`), or it starts empty.
+  `terminationGracePeriodSeconds`), or it starts empty. With a log, up to 20 s come before that.
 - The file needs a directory that exists and has room for the cache; in the systemd unit,
   `StateDirectory=oxicache` makes one for `--snapshot /var/lib/oxicache/snapshot`.
   The file is LZ4-compressed where that helps, but not on tmpfs.
@@ -227,12 +235,13 @@ const r = await cache.takeTokens(
 );
 if (!r.allowed) return tooManyRequests(r.retryAfterMs);
 
-// many operations in one round trip
+// many operations in one round trip; one that fails has the error in its place
 const [u, hits] = await cache.batch([
   op.get<User>("user:7"),
   op.get<number>("hits:7"),
   op.set("seen:7", Date.now()),
 ]);
+if (u instanceof Error) throw u;                           // User | null from here on
 cache.close();
 ```
 
@@ -246,6 +255,7 @@ Also: the `early` option for early refresh, and `expire`, `persist` and `ttl`.
   `set` stores strings, which do not count.
 - A TTL is only for a counter the call creates; one that is there keeps its own.
 - An evicted counter starts again from 0, so do not count here what must be exact.
+- With several zones, each one counts for itself. A `set` or `del` of a counter removes it in all of them.
 - A call whose connection was lost is not re-sent, as it may have counted.
 
 ## Rate limits
@@ -257,6 +267,7 @@ there is nothing to set up, and it expires once it is full again.
 - With several servers in a zone, a call with several buckets needs a `route`, any string: its buckets
   live on the server that owns it. Give a key the same route everywhere. `del` and `ttl` do not find a routed
   bucket.
+- With several zones, a limit applies in each one separately.
 - `del(key)` fills a bucket, `ttl(key)` is how long until it is full; do not use `expire` on one.
 - An evicted bucket starts full again. One in use, refusals included, is kept like any key being read.
 - A call whose connection was lost is not re-sent: decide whether to let the request through when the
@@ -266,182 +277,209 @@ there is nothing to set up, and it expires once it is full again.
 
 Every server has a name and a zone, and tells clients both. Clients need the addresses only.
 
-- **Within a zone**, servers split the keys.
-- **Each zone holds a full copy.** What a server that is down had is read from another zone.
+- **Within a zone**, servers split the keys. While one is away, its neighbours take over its keys.
+- **Each zone is a cache of its own**, for the clients that are at home in it. A client uses another zone only
+  while its own is down.
 
-| servers | what you get |
-|---|---|
-| 1 in `a` | one node |
-| 3 in `a` | one copy, split three ways |
-| 1 in `a`, 1 in `b` | two copies |
-| 2 in `a`, 2 in `b` | two copies, each split two ways |
+Another server in a zone adds capacity. Another zone keeps traffic within zones, and the cache up when a
+whole zone fails. Servers never talk to each other: with several zones, or to keep what is cached across
+restarts, they share an [invalidation log](#the-invalidation-log). [How clusters and zones
+work](docs/clusters.md) explains all of this, with its tradeoffs.
 
-Another server in a zone adds capacity. Another zone adds a copy, and one more write per `set`.
-Leave spare memory and capacity in each zone: when a server fails, another zone answers for its
-keys. Each client process opens one connection per server, in every zone, which counts towards
-`--max-conns`.
+One zone is a list of addresses, as in the examples above. Several are listed by name, in the order a client
+is to turn to them:
 
 ```rust
-// Cluster::connect(addresses, token) is the short form
-let cache = Cluster::builder(
-    ["10.0.1.1:4433", "10.0.2.1:4433"],
-    |_host, _port| Tcp::new("s3cret"),
-)
-.zone("a") // the one this client is in; OXICACHE_ZONE by default
-.failover(Failover { failures: NonZeroU32::new(3).unwrap(), retry: Duration::from_secs(10) })
-.compress_above(4096) // LZ4 for larger values
-.connect()
-.await?;
+let zones = Zones::new()
+    .zone("eu-1a", ["10.0.1.1:4433", "10.0.1.2:4433"])
+    .zone("eu-1b", ["10.0.2.1:4433", "10.0.2.2:4433"]);
+let cache = Cluster::builder(zones, |_host, _port| Tcp::new("s3cret"))
+    .home("eu-1a") // OXICACHE_ZONE by default, or else the first that is listed
+    .compress_above(4096) // LZ4 for larger values
+    .connect()
+    .await?;
 ```
 
 ```ts
 const cache = await cluster({
-  servers: ["10.0.1.1:4433", "10.0.2.1:4433"],
+  zones: [
+    { name: "eu-1a", servers: ["10.0.1.1:4433", "10.0.1.2:4433"] },
+    { name: "eu-1b", servers: ["10.0.2.1:4433", "10.0.2.2:4433"] },
+  ],
+  home: "eu-1a", // OXICACHE_ZONE by default, or else the first that is listed
   open: (host, port) => tcp({ host, port, token: "s3cret" }),
-  zone: "a", // the one this client is in; OXICACHE_ZONE by default
-  failover: { failures: 3, retryMs: 10_000 },
   compressAbove: 4096, // LZ4 for larger values; the HTTP transport cannot read them
 });
 ```
 
-A client that is told no zone reads from the one that has answered fastest so far.
+A client opens one connection to each server of the zone it uses, which counts towards `--max-conns`.
 
-`confirm` is how many zones have to confirm a `set`, `del`, `expire` or `persist`: a number, or all of them
-(`.confirm(Confirm::All)`, `confirm: "all"`). If fewer do, the call fails with `Error::Unconfirmed` or an
-`UnconfirmedError` that names the zones that are missing, and can be repeated. If the zone the client reads
-from is what failed, the error is that server's own, such as a lost connection. Ask for all in a process
-that ends with the request, as in a Lambda: it is not there later to
-[make up for what a server missed](#when-something-fails). While a zone is down every such call fails.
+### Fills and updates
 
-### What goes where
+Other zones are told of an **update**, and not of a **fill**, so say which one it is:
 
-The *own* zone is the client's. The *home* zone is the one whose name sorts first, up or not, and is the
-same for every client.
+- **The data has changed:** `set` the new value or `del` the key. Every other copy is deleted, in all zones.
+- **You read it from the source after a miss:** `get` with a lease, and `set` with its token. Other copies
+  stay, as they are still right.
 
-| operation | where it goes |
+With one zone a plain `set` does for both. With several, a client that fills its misses with a plain `set`
+has the zones delete each other's copies.
+
+| operation | what the other zones do |
 |---|---|
-| `get`, `ttl` | own zone; on a miss or an error, one other zone |
-| `get` with a lease | the same; the lease is the own zone's, for what neither has |
-| `set`, `expire`, `persist` | every zone; waits for the own one, or as many as `confirm` says |
-| `del` | every zone; waits for all that are up, and fails if one does not confirm |
-| `set` with a lease | the zone that gave the lease, then the others |
-| add, `getdel`, `incr`, `decr` | home zone; if it changed the key, the other copies are deleted |
-| rate limits | home zone only |
-| a batch | each item as it would go alone |
+| `set`, `del`, `getdel` | delete their copy |
+| `expire` | the same if it shortens the TTL or finds no key |
+| `set` with a lease, add, `persist`, reads | nothing |
+| `incr`, `decr`, rate limits | nothing: each zone counts for itself |
 
-`cache.flush()` waits for what calls did not: the writes to the other zones.
+A lock taken with add is one zone's as well: to have one for all zones, let all of its callers use the same
+zone. `del` of it frees it in every zone.
 
-A value that is too large for a server is refused, and what its key had is gone: a reader gets a miss, not
-the old value. If the servers of another zone are larger and took it, it is read from there.
+### The invalidation log
 
-What a read finds in the other zone only, it copies into its own, unless something is there by then. The
-copy lives for a minute at most, and no longer than the original. Integers are left out, as they may be
-counters.
+Servers write what changed to **NATS JetStream** (2.11 or later) or **Kafka** (3.0 or later), and each
+deletes what others have changed. It is keys, never a value.
 
-With several zones, `early` refreshes less often than with one: a `get` that is told to refresh in its own
-zone asks another first, which decides for itself. To have hot keys refreshed early, read them with a
-lease, which asks one zone only.
+```sh
+oxicache-server --zone eu-1a --log nats://nats-0:4222,nats-1:4222,nats-2:4222
+```
+
+| flag | variable | default | meaning |
+|---|---|---|---|
+| `--log` | `OXICACHE_LOG` | off | some of the brokers: `nats://` or `kafka://`, or with TLS `nats+tls://` or `kafka+tls://` |
+| `--log-prefix` | `OXICACHE_LOG_PREFIX` | `oxicache` | what the names of the streams or topics start with |
+| `--log-replicas` | `OXICACHE_LOG_REPLICAS` | `3` | on how many brokers the servers keep the logs they create |
+| `--log-queue` | `OXICACHE_LOG_QUEUE` | `64M` | memory, within the capacity, for what the log cannot take yet: each key and 10 bytes |
+| `--log-user`, `--log-password` | `OXICACHE_LOG_USER`, `OXICACHE_LOG_PASSWORD` | off | how to log in |
+| `--log-sasl` | `OXICACHE_LOG_SASL` | `scram-sha-512` | how Kafka is shown the password; also `scram-sha-256` or `plain` |
+| `--log-credentials` | `OXICACHE_LOG_CREDENTIALS` | off | a NATS credentials file, in place of a user |
+| `--log-ca` | `OXICACHE_LOG_CA` | the system's | PEM with the certificates to trust |
+| `--log-cert` | `OXICACHE_LOG_CERT` | off | PEM with a certificate and its key to show to the broker |
+
+- **Brokers.** Run at least three. Servers create the streams or topics, and refuse to start with one that is
+  set up in a way that loses entries, such as by size. NATS needs a `max_payload` of at least 257 KiB, and
+  Kafka a `max.message.bytes` of 512 KiB: by default both have more.
+- **Keys can be read** by whoever can read from the brokers, for an hour or longer. If they have names or
+  addresses in them, use TLS and a login there too.
+- **Kafka and zones.** Give each broker the zone it is in as its `broker.rack`, by the name the servers have
+  for it, and `org.apache.kafka.common.replica.RackAwareReplicaSelector` as its `replica.selector.class`.
+  Servers then read from a broker in their own zone. Set `replica.fetch.wait.max.ms` to 50 as well, or a change
+  takes [half a second](docs/clusters.md#kafka-and-rare-updates) to reach other zones when there are few.
+- **Another log,** by its prefix or in other brokers, is for all servers at once. Those with different logs
+  do not hear of each other's changes.
+- **When the log is down,** servers go on. What changes meanwhile waits in the queue: with 10,000 different
+  keys of 30 bytes a second, 64 MiB last almost 3 minutes. Zones differ until the log is back, and longer for
+  what the queue had no room for.
+- **What to watch:** `oxicache_log_up`, `oxicache_log_behind_seconds`, `oxicache_log_dropped_total` and
+  `oxicache_log_foreign_total` in [`/metrics`](docs/protocol.md#metrics). The last one grows if
+  servers of different versions share a log.
+
+A single zone can do without a log. Then a stand-in keeps what it stored while the owner was away: if the
+owner goes away again, clients can read those old values until their TTL ends.
 
 ### When something fails
 
-- **One server:** its keys are read from another zone, wherever they are there. In the home zone its
-  neighbours take over what only that zone decides: locks, counters and rate limits start anew there.
-  With one zone they take over everything.
-- **A whole zone:** reads and writes use the remaining ones.
-- **The whole home zone:** add, `getdel`, counters and rate limits fail until it returns. A client
-  that *starts* while the whole home zone is down has never heard of it and takes the next zone for
-  home, until a server of it answers. So does one that follows DNS, once no server of the home zone was in
-  three answers in a row: list servers that are down for as long as they are to come back.
+- **One server:** its neighbours in the zone take over its keys. They start with none of them, and locks,
+  counters and rate limits start anew.
+- **A whole zone:** its clients turn to home first, and then to the others in the order they are listed. The
+  zone they come to needs room for their load, and misses what only the other one had.
+- **All zones:** calls fail, and clients try all of them again every 15 s.
 
-A server is taken for down at once if it refuses the connection or the file of its Unix socket is gone, and
-else after `failures` in a row. One that says nothing for 5 s while calls wait for it has failed too, as one
-that lost its power or its network does; set the limit with `Tcp::silence` or `silenceMs`. The calls that
-find that out wait that long; with one zone a read is sent once more over TCP, to the same server, and can
-wait twice as long or more. After that none goes there, unless no other server can take it, as with a
-counter while the whole home zone hangs: each of those waits as long. A ping every `retry` finds out when
-the server is back.
+A server is down at once if it refuses the connection or the file of its Unix socket is gone, and else after
+two failures in a row. One that says nothing for 5 s while calls wait for it has failed too: set that with
+`Tcp::silence` or `silenceMs`. The calls that find out wait for that long, or for up to half as long again.
+After that none goes there, and a ping every 15 s finds out when it is back.
 
-**A server that comes back** is empty, or has missed changes if only the network was cut. A client remembers
-the keys of every write and delete that a server did not confirm, up to 32 MiB of them. Once the server
-answers again, the client deletes them in every zone at once, whether the server still had them or not, as an
-old value may have been copied. Only then it uses the server. The next read fills them again, so everything
-written while a server was down is read from the source once after it is back.
+A server that refuses the token, or that does not speak the protocol, counts as down as well, and is used once
+that is put right. Only when a client starts is it an error.
 
-- What was set with a TTL that has run out by then is not deleted in the other zones.
-- Counters, and locks taken with add, stay as they are at home. But if a client gives a lock back with `del`
-  while a server of another zone is down, and another client takes it before the server is back, that lock is
-  deleted too. The same goes for a counter that was set or deleted meanwhile.
+A client that is not at home returns once half of the servers there have been up for 30 s.
+
+| `Failover` (Rust) | `failover` (TypeScript) | default | |
+|---|---|---|---|
+| `failures` | `failures` | 2 | failures in a row until a server is down |
+| `retry` | `retryMs` | 15 s | how often one that is down gets a ping |
+| `min_up` | `minUp` | 1 | servers a zone needs up to be up itself |
+| `home_after` | `homeAfterMs` | 30 s | how long half of home has to be up before clients return |
+
+With a `min_up` of 1, the last server of a failing zone gets all of its load before the zone is given up. Set
+it to as many as can carry that, but to fewer than a zone has. Else a zone is down whenever one of its servers
+restarts, and in an upgrade that is all zones at once.
+
+**An update whose answer is lost** may have been made without the log being told. The client then deletes the
+key through the next server, and the call fails. A `del` succeeds if that worked. Repeat an update that failed:
+if no server could be reached at all, an old value may have stayed.
 
 **Give entries a TTL** all the same. It is all that clears an old value when:
 
-- the network was cut and the client that made the change has ended, and its list with it;
-- the list was full;
-- another client reads from a server that was cut off, until the one that made the change has reached it;
-- a value was copied at the moment another client deleted it. That copy is gone within a minute;
-- a server was added and later taken away: the others still have what they held before it came.
+- the log lost an entry: the queue was full, a server crashed before it had sent it, or the brokers lost
+  data that nobody had read yet;
+- the source changed and nobody called `set` or `del`;
+- the source has replicas, and an old value was read from one that lagged.
 
-And some things are lost whatever clients do:
+**Restarts** go one server after another in each zone, in all zones at once. Wait 20 s after each, for clients
+to find that it is back before the next one stops. If its name has a new address then, wait for as long as DNS may
+give the old one, too. The Helm chart does all this by itself. A zone with one server is down meanwhile: with one in
+every zone, calls fail unless the zones take turns.
 
-- If all zones are down at once, so is everything, and the source takes the full load.
-- With one zone, each restart loses that server's keys, as there is nowhere to read them from.
+While a server is away, its share of the zone's keys is missed: a third with 3 servers, a tenth with 10. Without
+a [snapshot](#snapshots) it is missed once more when the server is back.
 
-**To upgrade,** restart a few servers at a time and one zone after another. A good hit rate in the zone you
-have restarted does not mean that it has its copy back: what it copied goes after a minute, and only what
-was written since stays. So wait about as long as your entries live before the next zone, or watch the load
-on the source as you go on. The [chart's README](charts/oxicache/README.md#upgrades) has the steps.
+Servers are refused, which is logged, and an error if it leaves none, when:
 
-Two clients that change one key at once can leave each zone with the value of another. That goes for
-leases too: the value reaches the other zones a moment after the lease's own, where it may land after a
-delete that another client made in between.
-
-Servers are refused, and an error is logged or returned, when:
-
-- two go by the same name, though a server that moved may be at its old address and its new one;
+- two of one zone go by the same name, though a server that moved may be at its old address and its new one;
 - one does not say what it is called;
-- one given with a name and a zone turns out to be another.
+- one is in another zone than it is listed for, or has no log although there are several zones.
+
+The TypeScript client logs this with `console`, as it does that no zone is up, and that an update could not be
+made up for. The Rust client does so with its `tracing` feature, and logs nothing without.
 
 ### DNS
 
-The addresses can also come from DNS, looked up again on a timer. One SRV name does for all zones:
+The addresses can also come from DNS, looked up again every 30 s, and at once when a server is down. Each zone has
+a name of its own:
 
 ```rust
 // needs the `dns` feature
-let cache = Cluster::discover(Dns::srv("_oxicache._tcp.cache.example.com"), "s3cret").await?;
+let cache = Cluster::discover(Dns::srv("_oxicache._tcp.eu-1a.example.com"), "s3cret").await?;
+
+let zones = Zones::new()
+    .zone("eu-1a", Dns::srv("_oxicache._tcp.eu-1a.example.com"))
+    .zone("eu-1b", Dns::srv("_oxicache._tcp.eu-1b.example.com"));
+let cache = Cluster::builder(zones, |_host, _port| Tcp::new("s3cret")).connect().await?;
 ```
 
 ```ts
 import { dns } from "@oxicache/client/dns"; // Node and Bun
 
 const cache = await cluster({
-  discover: dns({ srv: "_oxicache._tcp.cache.example.com" }),
+  zones: [
+    { name: "eu-1a", discover: dns({ srv: "_oxicache._tcp.eu-1a.example.com" }) },
+    { name: "eu-1b", discover: dns({ srv: "_oxicache._tcp.eu-1b.example.com" }) },
+  ],
   open: (host, port) => tcp({ host, port, token: "s3cret" }),
 });
 ```
 
 ### Edge runtimes
 
-Over HTTP the list has the names and zones too, since a client that lives for one request cannot ask
-every server first. `cluster()` makes no request then. Each response is checked against the list, and a
-wrong token fails the first call. A server that is silent holds up only the calls that go to it, for 5 s
-each before another zone is read, and none once it is [taken for down](#when-something-fails):
-`http({ …, silenceMs: 500 })` makes that shorter.
+Over HTTP the servers are listed with their names, since a client that lives for one request cannot ask every
+one of them first. `cluster()` makes no request then. Each response is checked against the list, and a wrong
+token fails the first call. A server that is silent holds up the calls that go to it for 5 s each, and none
+once it is [down](#when-something-fails): `http({ …, silenceMs: 500 })` makes that shorter.
 
 ```ts
 import { http } from "@oxicache/client/transport/http";
 
 const cache = await cluster({
-  servers: [
-    { name: "cache-a-0", zone: "a", addr: "10.0.1.1:4434" },
-    { name: "cache-b-0", zone: "b", addr: "10.0.2.1:4434" },
+  zones: [
+    { name: "a", servers: [{ name: "cache-a-0", addr: "10.0.1.1:4434" }] },
+    { name: "b", servers: [{ name: "cache-b-0", addr: "10.0.2.1:4434" }] },
   ],
   open: (host, port) => http({ host, port, token: "s3cret" }),
 });
 await cache.set("user:7", user);
-ctx.waitUntil(cache.flush()); // the runtime stops with the request
 ```
-
-A client that ends with the request cannot repeat later what a server missed. Set `confirm: "all"` where an
-old value would do harm, and handle the error.
 
 ## Development
 
@@ -451,5 +489,5 @@ bun test
 cargo test --workspace
 ```
 
-See also the [wire protocol](docs/protocol.md), to write another client, the
-[performance notes](docs/performance.md), and the [decisions](docs/adr) behind it.
+See also [how clusters and zones work](docs/clusters.md), the [wire protocol](docs/protocol.md), to write
+another client, and the [performance notes](docs/performance.md).

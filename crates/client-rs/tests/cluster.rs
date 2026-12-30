@@ -720,9 +720,11 @@ async fn a_connection_that_falls_silent_is_lost() {
     let start = std::time::Instant::now();
     let (set, get) = tokio::join!(c.set("k", 1u8), c.get::<u8>("k"));
     assert!(matches!(set, Err(Error::Closed)), "{set:?}");
-    // The read was sent again, to a connection as silent.
-    let Err(Error::Io(e)) = get else {
-        panic!("{get:?}")
+    // Not sent again: it would be waited for as long once more.
+    assert!(matches!(get, Err(Error::Closed)), "{get:?}");
+    assert!(start.elapsed() >= silence);
+    let Err(Error::Io(e)) = c.get::<u8>("k").await else {
+        panic!("the next connection is as silent")
     };
     assert_eq!(e.kind(), std::io::ErrorKind::TimedOut, "{e}");
     let took = start.elapsed();
@@ -1229,6 +1231,7 @@ async fn a_unix_socket_that_is_gone_is_a_refusal() {
         .failover(Failover {
             failures: 100.try_into().unwrap(),
             retry: Duration::from_secs(60),
+            ..Failover::default()
         })
         .connect()
         .await

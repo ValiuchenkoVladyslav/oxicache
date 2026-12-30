@@ -30,11 +30,12 @@ use tracing::{debug, info, warn};
 
 use crate::error::{Error, Result};
 use crate::hot;
+use crate::log::Log;
 use crate::metrics::Metrics;
 use crate::worker::{FrontId, NewConn, Next, Session, Waker, Warm, Workers};
 use oxicache_core::{
-    Bucket, Cache, Entry, EntryRef, IncrError, Leased, TakeError, Taken, TooLarge, Ttl, Vacant,
-    Value, Verdict, WRITE_RUN, Warmed, epoch,
+    Bucket, Cache, Entry, EntryRef, IncrError, Leased, Retimed, TakeError, Taken, TooLarge, Ttl,
+    Vacant, Value, Verdict, WRITE_RUN, Warmed, epoch,
 };
 
 /// Largest request body accepted from an authenticated peer.
@@ -89,6 +90,9 @@ pub struct Options {
     /// Operation counters, served at `GET /metrics` by the HTTP front end.
     /// A clone shares them, like the connection budget.
     pub metrics: Arc<Metrics>,
+    /// The invalidation log ([`Following::log`](crate::log::Following::log))
+    /// that updates are to be written to.
+    pub log: Option<Arc<Log>>,
     /// [`AUTH_TIMEOUT`], shortened by tests.
     auth_timeout: Duration,
     /// The threads connections are served on, one per CPU. A clone shares
@@ -121,12 +125,14 @@ impl Options {
                 name: format!("server-{instance:016x}").into(),
                 zone: "a".into(),
                 instance,
+                has_log: false,
                 version: env!("CARGO_PKG_VERSION").into(),
             },
             idle_timeout: Some(DEFAULT_IDLE_TIMEOUT),
             limit: Arc::new(ConnLimit::new(DEFAULT_MAX_CONNECTIONS)),
             tls: None,
             metrics: Arc::new(Metrics::new()),
+            log: None,
             auth_timeout: AUTH_TIMEOUT,
             workers,
         }
@@ -137,6 +143,13 @@ impl Options {
     pub fn identity(mut self, name: &str, zone: &str) -> Self {
         self.identity.name = name.into();
         self.identity.zone = zone.into();
+        self
+    }
+
+    /// Write updates to `log`, and tell clients whether there is one.
+    pub fn log(mut self, log: Option<Arc<Log>>) -> Self {
+        self.identity.has_log = log.is_some();
+        self.log = log;
         self
     }
 
@@ -333,6 +346,38 @@ impl Drop for Slot {
     }
 }
 
+/// What requests change besides the cache.
+#[derive(Default)]
+pub struct Effects {
+    pub metrics: Arc<Metrics>,
+    pub log: Option<Arc<Log>>,
+}
+
+impl Effects {
+    /// `key` was updated: what other servers hold of it is wrong.
+    #[inline]
+    fn changed(&self, key: &[u8]) {
+        if let Some(log) = &self.log {
+            log.changed(key);
+        }
+    }
+
+    #[inline]
+    fn all_changed<'a>(&self, keys: impl IntoIterator<Item = &'a [u8]>) {
+        if let Some(log) = &self.log {
+            keys.into_iter().for_each(|key| log.changed(key));
+        }
+    }
+
+    /// A value was stored under `key`, which had none here.
+    #[inline]
+    fn filled(&self, key: &[u8]) {
+        if let Some(log) = &self.log {
+            log.filled(key);
+        }
+    }
+}
+
 /// What a front end serves with, resolved from its `Options` once at bind
 /// and shared by every connection it accepts: one refcount per connection
 /// rather than one per field.
@@ -346,7 +391,7 @@ pub(crate) struct Shared {
     pub(crate) idle_timeout: Option<Duration>,
     pub(crate) limit: Arc<ConnLimit>,
     pub(crate) tls: Option<Arc<rustls::ServerConfig>>,
-    pub(crate) metrics: Arc<Metrics>,
+    pub(crate) effects: Effects,
     auth_timeout: Duration,
     id: FrontId,
     /// Connections being served, for the drain at shutdown.
@@ -369,6 +414,7 @@ impl Shared {
             name,
             zone,
             instance,
+            has_log,
             ..
         } = &opts.identity;
         for label in [name, zone] {
@@ -377,8 +423,10 @@ impl Shared {
             }
         }
         opts.workers.size_for(cache.stats().capacity);
-        let server_header =
-            format!("\r\noxicache-server: name={name}; zone={zone}; instance={instance:016x}");
+        let log = u8::from(*has_log);
+        let server_header = format!(
+            "\r\noxicache-server: name={name}; zone={zone}; instance={instance:016x}; log={log}"
+        );
         Ok(Arc::new(Self {
             cache,
             token: opts.token,
@@ -387,7 +435,10 @@ impl Shared {
             idle_timeout: opts.idle_timeout,
             limit: opts.limit,
             tls: opts.tls,
-            metrics: opts.metrics,
+            effects: Effects {
+                metrics: opts.metrics,
+                log: opts.log,
+            },
             auth_timeout: opts.auth_timeout,
             id: crate::worker::front_id(),
             conns: AtomicUsize::new(0),
@@ -848,7 +899,11 @@ impl FramedConn {
         };
         let used = HEADER_LEN + body.len();
         if op != Op::Auth as u8 || !ct_eq(&shared.token, body) {
-            shared.metrics.auth_failures.fetch_add(1, Ordering::Relaxed);
+            shared
+                .effects
+                .metrics
+                .auth_failures
+                .fetch_add(1, Ordering::Relaxed);
             let why = Bytes::from_static(b"auth required");
             out.frame(Status::Unauthorized as u8, why);
             return (used, Some(Next::Close));
@@ -918,7 +973,7 @@ impl Session for FramedConn {
         if !self.authed {
             return;
         }
-        self.slot.metrics.hot.sample_frames(served);
+        self.slot.effects.metrics.hot.sample_frames(served);
     }
 
     /// The keys of the complete frames, if there are no more than
@@ -975,9 +1030,16 @@ impl Session for FramedConn {
     /// `vacant` may have shrunk the shards below it.
     fn filled(&mut self, v: Vacant, out: &mut FrameWriter) {
         if hot::due() {
-            self.slot.metrics.hot.sample_key(v.key());
+            self.slot.effects.metrics.hot.sample_key(v.key());
         }
-        stored(self.slot.cache.insert(v), &self.slot.metrics, out, ALONE);
+        let Shared { cache, effects, .. } = &*self.slot;
+        // Told of once it is stored, as every update: two servers that tell each
+        // other before that could both keep what they have.
+        let key = effects.log.as_ref().map(|_| v.key().to_vec());
+        stored(cache.insert(v), effects, out, ALONE);
+        if let Some(key) = key {
+            effects.changed(&key);
+        }
     }
 
     /// Until AUTH the deadline is fixed; after it the idle clock restarts
@@ -1147,7 +1209,7 @@ impl<'a> Window<'a> {
     where
         'a: 'g,
     {
-        let Shared { cache, metrics, .. } = shared;
+        let Shared { cache, effects, .. } = shared;
         match self.kind {
             Kind::Gets => {
                 cache.warm(&self.bodies[..self.n], !0, 0, guard, warmed);
@@ -1180,7 +1242,7 @@ impl<'a> Window<'a> {
             used += HEADER_LEN + body.len();
             i += 1;
             let rest = &input[used..];
-            match writes(op, body, rest, max_frame, cache, metrics, out) {
+            match writes(op, body, rest, max_frame, cache, effects, out) {
                 Some(more) => {
                     let end = used + more;
                     while i < ops.len() && used < end {
@@ -1224,7 +1286,7 @@ fn single(op: u8, body: &[u8], shared: &Shared, out: &mut FrameWriter, guard: &G
     if op == Op::Auth as u8 {
         out.frame(Status::Ok as u8, shared.identity.clone());
     } else {
-        dispatch(op, body, &shared.cache, &shared.metrics, out, guard);
+        dispatch(op, body, &shared.cache, &shared.effects, out, guard);
     }
 }
 
@@ -1350,7 +1412,7 @@ fn writes(
     rest: &[u8],
     max_frame: usize,
     cache: &Cache,
-    metrics: &Metrics,
+    effects: &Effects,
     out: &mut FrameWriter,
 ) -> Option<usize> {
     if !has(RUN_OPS, op) {
@@ -1360,7 +1422,7 @@ fn writes(
     if !same_run(op, h[0]) {
         return None;
     }
-    write_run(op, body, rest, max_frame, cache, metrics, out)
+    write_run(op, body, rest, max_frame, cache, effects, out)
 }
 
 /// Whether a frame of op `o` goes on a run that `op` starts: SETs, SETEXs
@@ -1382,7 +1444,7 @@ fn write_run(
     rest: &[u8],
     max_frame: usize,
     cache: &Cache,
-    metrics: &Metrics,
+    effects: &Effects,
     out: &mut FrameWriter,
 ) -> Option<usize> {
     if !wire::is_set(op) {
@@ -1401,12 +1463,15 @@ fn write_run(
             return None;
         }
         if op == Op::Del as u8 {
-            cache.del_many(keys[..n].iter().copied(), |found| found_or_not(found, out));
+            let keys = &keys[..n];
+            cache.del_many(keys.iter().copied(), |found| found_or_not(found, out));
+            effects.all_changed(keys.iter().copied());
             return Some(at);
         }
         // Only the frames answered are consumed: the rest wait, as they
         // would one by one, until the output drains below `MAX_OUT`.
         let answered = getdel_pipelined(&keys[..n], cache, out);
+        effects.all_changed(keys[..answered].iter().copied());
         return Some(keys[1..answered].iter().map(|k| HEADER_LEN + k.len()).sum());
     }
     let mut entries: [(&[u8], &[u8], Ttl); WRITE_RUN] = [(&[], &[], Ttl::NONE); WRITE_RUN];
@@ -1436,10 +1501,12 @@ fn write_run(
         // frame answers for itself.
         Err(_) => {
             for &(k, v, ttl) in entries {
-                stored(cache.set_ex(k, v, ttl), metrics, out, ALONE);
+                stored(cache.set_ex(k, v, ttl), effects, out, ALONE);
             }
         }
     }
+    // Those refused as well: they removed what was there.
+    effects.all_changed(entries.iter().map(|(k, ..)| *k));
     Some(at)
 }
 
@@ -1466,7 +1533,7 @@ pub fn dispatch(
     op: u8,
     body: &[u8],
     cache: &Cache,
-    metrics: &Metrics,
+    effects: &Effects,
     out: &mut FrameWriter,
     guard: &Guard,
 ) {
@@ -1475,17 +1542,23 @@ pub fn dispatch(
         Some(Op::Set | Op::SetEx | Op::SetXf) => match set_body(op, body) {
             // The cache copies key and value into its own allocation, so the
             // request body is released as soon as this returns.
-            Ok((k, v, ttl)) => stored(cache.set_ex(k, v, ttl), metrics, out, ALONE),
+            Ok((k, v, ttl)) => {
+                stored(cache.set_ex(k, v, ttl), effects, out, ALONE);
+                effects.changed(k);
+            }
             Err(e) => refuse(out, Status::BadRequest, ALONE, e),
         },
-        Some(Op::Del) => found_or_not(cache.del(body), out),
-        Some(Op::GetDel) => getdel(body, cache, out, guard),
-        Some(Op::LeaseGet | Op::LeaseSet) => lease(op, body, cache, metrics, out, guard, ALONE),
-        Some(Op::Add) => add(body, cache, metrics, out, ALONE),
-        Some(Op::Expire | Op::Persist | Op::Ttl) => ttl(op, body, cache, out, ALONE),
+        Some(Op::Del) => {
+            found_or_not(cache.del(body), out);
+            effects.changed(body);
+        }
+        Some(Op::GetDel) => getdel(body, cache, effects, out, guard),
+        Some(Op::LeaseGet | Op::LeaseSet) => lease(op, body, cache, effects, out, guard, ALONE),
+        Some(Op::Add) => add(body, cache, effects, out, ALONE),
+        Some(Op::Expire | Op::Persist | Op::Ttl) => ttl(op, body, cache, effects, out, ALONE),
         Some(Op::Take) => take(body, cache, out),
         Some(Op::Incr | Op::Decr) => incr(op, body, cache, out, ALONE),
-        Some(Op::Batch) => batch(body, cache, metrics, out),
+        Some(Op::Batch) => batch(body, cache, effects, out),
         // AUTH here means already authenticated: a no-op. PING is the
         // client's heartbeat; its body is ignored rather than validated, so
         // a future client can attach something without being refused.
@@ -1537,8 +1610,9 @@ fn over_rest(len: usize) -> String {
 /// code does not grow [`dispatch`], [`batch`] and [`writes`]: grown, they
 /// stop being inlined into their callers, and GET pays for the call.
 #[inline(never)]
-fn getdel(key: &[u8], cache: &Cache, out: &mut FrameWriter, guard: &Guard) {
-    taken(cache.getdel_in(key, guard), out)
+fn getdel(key: &[u8], cache: &Cache, effects: &Effects, out: &mut FrameWriter, guard: &Guard) {
+    taken(cache.getdel_in(key, guard), out);
+    effects.changed(key);
 }
 
 /// Serve one LEASEGET or LEASESET, its answer kept within `room` bytes
@@ -1550,7 +1624,7 @@ fn lease(
     op: u8,
     body: &[u8],
     cache: &Cache,
-    metrics: &Metrics,
+    effects: &Effects,
     out: &mut FrameWriter,
     guard: &Guard,
     room: usize,
@@ -1593,9 +1667,12 @@ fn lease(
     };
     let ttl = Ttl::with_early(l.ttl_ms, u64::from(l.early_ms));
     match cache.lease_set(l.token, l.key, l.value, ttl) {
-        Ok(true) => out.header(Status::Ok as u8, 0),
+        Ok(true) => {
+            out.header(Status::Ok as u8, 0);
+            effects.filled(l.key);
+        }
         Ok(false) => out.header(Status::NotFound as u8, 0),
-        Err(e) => too_large(e, metrics, out, room),
+        Err(e) => too_large(e, effects, out, room),
     }
 }
 
@@ -1603,15 +1680,18 @@ fn lease(
 /// refusal kept within `room` bytes (header included). Out of line, as
 /// [`getdel`] is.
 #[inline(never)]
-fn add(body: &[u8], cache: &Cache, metrics: &Metrics, out: &mut FrameWriter, room: usize) {
+fn add(body: &[u8], cache: &Cache, effects: &Effects, out: &mut FrameWriter, room: usize) {
     let (ttl, early, k, v) = match wire::set_xf_body(body) {
         Ok(b) => b,
         Err(e) => return refuse(out, Status::BadRequest, room, e),
     };
     match cache.add(k, v, Ttl::with_early(ttl, u64::from(early))) {
-        Ok(true) => out.header(Status::Ok as u8, 0),
+        Ok(true) => {
+            out.header(Status::Ok as u8, 0);
+            effects.filled(k);
+        }
         Ok(false) => out.header(Status::Exists as u8, 0),
-        Err(e) => too_large(e, metrics, out, room),
+        Err(e) => too_large(e, effects, out, room),
     }
 }
 
@@ -1629,10 +1709,19 @@ fn u64_answer(out: &mut FrameWriter, status: Status, n: u64) {
 /// Serve one EXPIRE, PERSIST or TTL, its answer kept within `room` bytes
 /// (header included). Out of line, as [`getdel`] is.
 #[inline(never)]
-fn ttl(op: u8, body: &[u8], cache: &Cache, out: &mut FrameWriter, room: usize) {
+fn ttl(op: u8, body: &[u8], cache: &Cache, effects: &Effects, out: &mut FrameWriter, room: usize) {
     let found = match Op::from_u8(op) {
         Some(Op::Expire) => match wire::expire_body(body) {
-            Ok((ms, key)) => cache.expire(key, ms),
+            Ok((ms, key)) => {
+                let retimed = cache.retime(key, ms);
+                // Copies that live longer than was asked for are wrong. Without
+                // one here, it is not known how long others do. 0 is no end,
+                // which none is past.
+                if ms > 0 && retimed != Retimed::Later {
+                    effects.changed(key);
+                }
+                retimed != Retimed::Missing
+            }
             Err(e) => return refuse(out, Status::BadRequest, room, e),
         },
         Some(Op::Persist) => cache.persist(body),
@@ -1746,7 +1835,14 @@ fn getdel_pipelined(keys: &[&[u8]], cache: &Cache, out: &mut FrameWriter) -> usi
 /// answered `TooLarge` on its own. So a batch never takes a key whose value
 /// it could not return.
 #[inline(never)]
-fn getdel_batched(keys: &[&[u8]], later: usize, cache: &Cache, out: &mut FrameWriter, mark: Mark) {
+fn getdel_batched(
+    keys: &[&[u8]],
+    later: usize,
+    cache: &Cache,
+    effects: &Effects,
+    out: &mut FrameWriter,
+    mark: Mark,
+) {
     // Bytes left for values and refusal messages, a header for every item
     // set aside. Shared with the answers: a refusal's message is written
     // after later keys of its cache chunk were decided, but before those of
@@ -1768,6 +1864,9 @@ fn getdel_batched(keys: &[&[u8]], later: usize, cache: &Cache, out: &mut FrameWr
             None => Verdict::Take,
         },
         |t| {
+            if !matches!(t, Taken::Kept(_)) {
+                effects.changed(keys[answered]);
+            }
             answered += 1;
             match t {
                 Taken::Value(e) => {
@@ -1900,8 +1999,11 @@ fn found_or_not(found: bool, out: &mut FrameWriter) {
 /// Refuse an entry that could never fit its shard, and count it (see
 /// [`refuse`]).
 #[cold]
-fn too_large(e: TooLarge, metrics: &Metrics, out: &mut FrameWriter, room: usize) {
-    metrics.set_too_large.fetch_add(1, Ordering::Relaxed);
+fn too_large(e: TooLarge, effects: &Effects, out: &mut FrameWriter, room: usize) {
+    effects
+        .metrics
+        .set_too_large
+        .fetch_add(1, Ordering::Relaxed);
     refuse(out, Status::TooLarge, room, e);
 }
 
@@ -1910,13 +2012,13 @@ fn too_large(e: TooLarge, metrics: &Metrics, out: &mut FrameWriter, room: usize)
 #[inline]
 fn stored(
     r: std::result::Result<(), TooLarge>,
-    metrics: &Metrics,
+    effects: &Effects,
     out: &mut FrameWriter,
     room: usize,
 ) {
     match r {
         Ok(()) => out.header(Status::Ok as u8, 0),
-        Err(e) => too_large(e, metrics, out, room),
+        Err(e) => too_large(e, effects, out, room),
     }
 }
 
@@ -1974,13 +2076,13 @@ fn batch_other<'a>(
     items: &mut std::iter::Peekable<wire::Frames<'a>>,
     keys: &mut Keys<'a>,
     cache: &Cache,
-    metrics: &Metrics,
+    effects: &Effects,
     out: &mut FrameWriter,
     mark: Mark,
 ) {
     if op == Op::GetDel as u8 {
         let keys = keys.run(op, first, items);
-        return getdel_batched(keys, items.len(), cache, out, mark);
+        return getdel_batched(keys, items.len(), cache, effects, out, mark);
     }
     let mut some: [(u8, &[u8]); LOOKAHEAD] = [(op, first); LOOKAHEAD];
     let mut n = 1;
@@ -2008,9 +2110,9 @@ fn batch_other<'a>(
     for (i, &(op, body)) in some[..n].iter().enumerate() {
         let room = room(out, mark, items.len() + n - i - 1);
         match Op::from_u8(op) {
-            Some(Op::LeaseGet | Op::LeaseSet) => lease(op, body, cache, metrics, out, &guard, room),
-            Some(Op::Add) => add(body, cache, metrics, out, room),
-            Some(Op::Expire | Op::Persist | Op::Ttl) => ttl(op, body, cache, out, room),
+            Some(Op::LeaseGet | Op::LeaseSet) => lease(op, body, cache, effects, out, &guard, room),
+            Some(Op::Add) => add(body, cache, effects, out, room),
+            Some(Op::Expire | Op::Persist | Op::Ttl) => ttl(op, body, cache, effects, out, room),
             Some(Op::Incr | Op::Decr) => incr(op, body, cache, out, room),
             _ => refuse(
                 out,
@@ -2029,7 +2131,7 @@ fn batch_other<'a>(
 /// pipelined. The reply stays within [`MAX_RESPONSE`]: a value that would
 /// take it past is that item's `TooLarge` (see [`room`]), and a GETDEL
 /// refused so keeps its key.
-fn batch(body: &[u8], cache: &Cache, metrics: &Metrics, out: &mut FrameWriter) {
+fn batch(body: &[u8], cache: &Cache, effects: &Effects, out: &mut FrameWriter) {
     let items = match wire::frames(body) {
         Ok(items) => items,
         Err(e) => return refuse(out, Status::BadRequest, ALONE, e),
@@ -2101,10 +2203,11 @@ fn batch(body: &[u8], cache: &Cache, metrics: &Metrics, out: &mut FrameWriter) {
                         for &(k, v, ttl) in &entries {
                             later -= 1;
                             let room = room(out, mark, later);
-                            stored(cache.set_ex(k, v, ttl), metrics, out, room);
+                            stored(cache.set_ex(k, v, ttl), effects, out, room);
                         }
                     }
                 }
+                effects.all_changed(entries.iter().map(|(k, ..)| *k));
                 if let Some(e) = bad {
                     let room = room(out, mark, items.len());
                     refuse(out, Status::BadRequest, room, e);
@@ -2113,8 +2216,9 @@ fn batch(body: &[u8], cache: &Cache, metrics: &Metrics, out: &mut FrameWriter) {
             Some(Op::Del) => {
                 let keys = keys.run(op, b, &mut items);
                 cache.del_many(keys.iter().copied(), |found| found_or_not(found, out));
+                effects.all_changed(keys.iter().copied());
             }
-            _ => batch_other(op, b, &mut items, &mut keys, cache, metrics, out, mark),
+            _ => batch_other(op, b, &mut items, &mut keys, cache, effects, out, mark),
         }
     }
     let total = out.since(mark);
@@ -2138,7 +2242,7 @@ mod tests {
             op,
             &body,
             cache,
-            &Metrics::new(),
+            &Effects::default(),
             &mut out,
             &oxicache_core::epoch::pin(),
         );
@@ -2464,6 +2568,194 @@ mod tests {
         assert_eq!(r[2], (Status::Ok, Bytes::from_static(b"1")));
     }
 
+    /// Which operations tell other servers of their keys, by [`Op`].
+    #[test]
+    fn what_is_logged() {
+        let cache = Cache::for_tests(64 << 20, 2);
+        let log = Arc::new(Log::for_tests(true));
+        let effects = Effects {
+            log: Some(log.clone()),
+            ..Effects::default()
+        };
+        let huge = vec![0; 60 << 20];
+        let _ = cache.set(b"there", b"v");
+        let lease = |key: &[u8]| {
+            let r = call(
+                &cache,
+                Op::LeaseGet as u8,
+                wire::encode_lease_get(key, 60_000),
+            );
+            assert_eq!(r.0, Status::Lease);
+            wire::lease_token(&r.1).unwrap()
+        };
+        // What it is, the op, the keys updated and the keys filled.
+        type Case<'a> = (Op, Bytes, &'a [&'a str], &'a [&'a str]);
+        let k = |k: &'static str| Bytes::from_static(k.as_bytes());
+        let cases: Vec<Case<'_>> = vec![
+            (Op::Get, k("there"), &[], &[]),
+            (Op::Set, wire::encode_set(b"a", b"1"), &["a"], &[]),
+            (
+                Op::SetEx,
+                wire::encode_set_ex(b"b", b"1", 60_000),
+                &["b"],
+                &[],
+            ),
+            (
+                Op::SetXf,
+                wire::encode_set_xf(b"c", b"1", 60_000, 9),
+                &["c"],
+                &[],
+            ),
+            // Refused, but what was there is wrong.
+            (Op::Set, wire::encode_set(b"a", &huge), &["a"], &[]),
+            (Op::Del, k("b"), &["b"], &[]),
+            (Op::Del, k("nothing"), &["nothing"], &[]),
+            (Op::GetDel, k("c"), &["c"], &[]),
+            (Op::GetDel, k("nothing"), &["nothing"], &[]),
+            (
+                Op::Add,
+                wire::encode_set_xf(b"d", b"1", 60_000, 0),
+                &[],
+                &["d"],
+            ),
+            // It is there.
+            (
+                Op::Add,
+                wire::encode_set_xf(b"d", b"1", 60_000, 0),
+                &[],
+                &[],
+            ),
+            (Op::Expire, wire::encode_expire(b"d", 90_000), &[], &[]),
+            (Op::Expire, wire::encode_expire(b"d", 9_000), &["d"], &[]),
+            (
+                Op::Expire,
+                wire::encode_expire(b"nothing", 9_000),
+                &["nothing"],
+                &[],
+            ),
+            (Op::Persist, k("d"), &[], &[]),
+            (Op::Expire, wire::encode_expire(b"d", 90_000), &["d"], &[]),
+            (Op::Expire, wire::encode_expire(b"d", 0), &[], &[]),
+            (Op::Ttl, k("d"), &[], &[]),
+            (Op::Incr, wire::encode_incr(b"n", 1, 0), &[], &[]),
+            (
+                Op::LeaseSet,
+                wire::encode_lease_set(b"l", b"1", lease(b"l"), 0, 0),
+                &[],
+                &["l"],
+            ),
+            // Its lease is over.
+            (
+                Op::LeaseSet,
+                wire::encode_lease_set(b"l", b"1", 1, 0, 0),
+                &[],
+                &[],
+            ),
+            // What was read is right elsewhere, though it does not fit here.
+            (
+                Op::LeaseSet,
+                wire::encode_lease_set(b"m", &huge, lease(b"m"), 0, 0),
+                &[],
+                &[],
+            ),
+        ];
+        let guard = epoch::pin();
+        let mut out = FrameWriter::new();
+        for (op, body, updated, filled) in &cases {
+            dispatch(*op as u8, body, &cache, &effects, &mut out, &guard);
+            assert_eq!(
+                log.logged(),
+                [*updated, *filled],
+                "{op:?} {updated:?} {filled:?}"
+            );
+        }
+
+        // The same in batches: of a mix, and of several of a kind.
+        let mut mix = wire::BatchEncoder::new();
+        mix.push(Op::Set as u8, &wire::encode_set(b"a", b"1"));
+        mix.push(Op::GetDel as u8, b"b");
+        mix.push(Op::Add as u8, &wire::encode_set_xf(b"new", b"1", 0, 0));
+        mix.push(Op::Expire as u8, &wire::encode_expire(b"x", 5));
+        mix.push(Op::Persist as u8, b"a");
+        let ops = [Op::Set, Op::Del, Op::GetDel];
+        let mut runs = ops.map(|_| wire::BatchEncoder::new());
+        for (op, run) in ops.iter().zip(&mut runs) {
+            for i in 0..100u8 {
+                match op {
+                    Op::Set => run.push(*op as u8, &wire::encode_set(&[b'r', i], b"1")),
+                    op => run.push(*op as u8, &[b'r', i]),
+                }
+            }
+        }
+        let batch = |b: wire::BatchEncoder| {
+            let mut out = FrameWriter::new();
+            let body = b.finish();
+            dispatch(Op::Batch as u8, &body, &cache, &effects, &mut out, &guard);
+            log.logged()
+        };
+        assert_eq!(batch(mix), [&["a", "b", "x"][..], &["new"]]);
+        let all: Vec<_> = (0..100).map(|i| format!("r{}", char::from(i))).collect();
+        for run in runs {
+            assert_eq!(batch(run), [all.clone(), vec![]]);
+        }
+        // One that is left in the cache, as its answer has no room, was not updated.
+        let roomy = Cache::for_tests(256 << 20, 1);
+        let mut kept = wire::BatchEncoder::new();
+        for key in ["big1", "big2", "big3"] {
+            let half = vec![0; MAX_RESPONSE / 2 - 100];
+            roomy.set(key.as_bytes(), &half).unwrap();
+            kept.push(Op::GetDel as u8, key.as_bytes());
+        }
+        let kept = kept.finish();
+        dispatch(Op::Batch as u8, &kept, &roomy, &effects, &mut out, &guard);
+        assert_eq!(log.logged()[0], ["big1", "big2"]);
+        assert!(roomy.get(b"big3").is_some());
+
+        // And as frames that came together, as many as are served at once.
+        let all = all[..WRITE_RUN].to_vec();
+        for op in ops {
+            let mut rest = Vec::new();
+            let body = |i: u8| match op {
+                Op::Set => wire::encode_set(&[b'r', i], b"1"),
+                _ => Bytes::copy_from_slice(&[b'r', i]),
+            };
+            (1..WRITE_RUN as u8).for_each(|i| frame(&mut rest, op as u8, &body(i)));
+            let mut out = FrameWriter::new();
+            let first = body(0);
+            let used = writes(
+                op as u8, &first, &rest, MAX_FRAME, &cache, &effects, &mut out,
+            );
+            assert_eq!(used, Some(rest.len()), "{op:?}");
+            assert_eq!(log.logged(), [all.clone(), vec![]], "{op:?}");
+        }
+
+        // With everybody there, fills are nobody's business.
+        let effects = Effects {
+            log: Some(Arc::new(Log::for_tests(false))),
+            ..Effects::default()
+        };
+        let add = wire::encode_set_xf(b"newer", b"1", 0, 0);
+        dispatch(Op::Add as u8, &add, &cache, &effects, &mut out, &guard);
+        assert!(effects.log.unwrap().logged().iter().all(Vec::is_empty));
+    }
+
+    /// A value received straight into the cache is an update as others are.
+    #[tokio::test]
+    async fn a_large_value_is_logged() {
+        let cache = Arc::new(Cache::for_tests(64 << 20, 2));
+        let log = Arc::new(Log::for_tests(true));
+        let s = serve(&cache, opts().log(Some(log.clone())));
+        let mut c = connect(&s).await;
+        auth(&mut c).await;
+        send(&mut c, Op::Set, &wire::encode_set(b"k", &vec![1; 4 << 20])).await;
+        assert_eq!(reply(&mut c).await.0, Status::Ok);
+        // Refused while it is received.
+        send(&mut c, Op::Set, &wire::encode_set(b"l", &vec![1; 50 << 20])).await;
+        assert_eq!(reply(&mut c).await.0, Status::TooLarge);
+        assert_eq!(log.logged(), [&["k", "l"][..], &[]]);
+        shut_down(s).join().unwrap();
+    }
+
     #[test]
     fn batch_answers_every_item_in_order() {
         let cache = Cache::for_tests(1 << 20, 1);
@@ -2773,6 +3065,7 @@ mod tests {
             name: "cache-0".into(),
             zone: "eu-1a".into(),
             instance: 7,
+            has_log: false,
             version: "1.2.3".into(),
         }
     }
@@ -3029,7 +3322,14 @@ mod tests {
         let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
         send(&mut c, Op::Auth, b"wrong").await;
         assert_eq!(reply(&mut c).await.0, Status::Unauthorized);
-        assert_eq!(s.shared.metrics.auth_failures.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            s.shared
+                .effects
+                .metrics
+                .auth_failures
+                .load(Ordering::Relaxed),
+            1
+        );
     }
 
     /// PING is an op like any other: before AUTH it is refused and the
@@ -3501,7 +3801,11 @@ mod tests {
 
     async fn auth(c: &mut (impl AsyncReadExt + AsyncWriteExt + Unpin)) {
         send(c, Op::Auth, b"t").await;
-        assert_eq!(reply(c).await, (Status::Ok, who().encode().to_vec()));
+        let (status, body) = reply(c).await;
+        let got = Identity::decode(&body).unwrap();
+        // Which it has in few of the tests.
+        let has_log = got.has_log;
+        assert_eq!((status, got), (Status::Ok, Identity { has_log, ..who() }));
     }
 
     /// A connection to `s` past its AUTH.
@@ -4427,14 +4731,14 @@ mod tests {
             frame(&mut rest, Op::GetDel as u8, k);
         }
         let mut out = FrameWriter::new();
-        let metrics = Metrics::new();
+        let effects = Effects::default();
         let used = writes(
             Op::GetDel as u8,
             &keys[0],
             &rest,
             MAX_FRAME,
             &cache,
-            &metrics,
+            &effects,
             &mut out,
         )
         .unwrap();
@@ -4461,7 +4765,7 @@ mod tests {
             &rest,
             MAX_FRAME,
             &cache,
-            &metrics,
+            &effects,
             &mut out,
         )
         .unwrap();

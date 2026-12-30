@@ -3,10 +3,11 @@
 import { isLabel, type ServerId } from "./wire.js";
 
 /**
- * A server of a cluster whose name and zone are given with its address. They
- * have to be what the server itself says they are.
+ * A server of a zone whose name is given with its address. It has to be what the
+ * server itself says it is called.
  */
-export interface NodeAddr extends ServerId {
+export interface NodeAddr {
+  readonly name: string;
   /** `host:port`: `10.0.0.1:4433`, `[::1]:4433`, `cache-a:4433`; or the absolute
    * path of a Unix socket: `/run/oxicache/sock`. */
   readonly addr: string;
@@ -70,22 +71,29 @@ function split(addr: string): { host: string; port: number } {
   return { host, port: Number(digits) };
 }
 
-/** Check a server; a `RangeError` for an address, a name or a zone that cannot
- * be one. */
-export function toServer(node: string | NodeAddr): Server {
-  const addr = typeof node === "string" ? node : node.addr;
-  const { host, port } = split(addr);
-  let given: ServerId | null = null;
-  if (typeof node !== "string") {
-    const { name, zone } = node;
-    for (const label of [name, zone]) {
-      if (!isLabel(label)) {
-        throw new RangeError(
-          `cluster server ${JSON.stringify(addr)}: ${JSON.stringify(label)} is not a name or a zone, which are 1 to 255 letters, digits and . _ - : /`,
-        );
-      }
-    }
-    given = { name, zone };
+/** Check that `label` can be the name of a server or a zone; a `RangeError` if
+ * not. */
+export function checkLabel(label: string): void {
+  if (!isLabel(label)) {
+    throw new RangeError(
+      `${JSON.stringify(label)} is not a name, which is 1 to 255 letters, digits and . _ - : /`,
+    );
   }
-  return { addr: pathOrAddr(host, port), host, port, given };
+}
+
+/** Check a server of `zone`; a `RangeError` for an address or a name that cannot
+ * be one, or a name where the zone has none. */
+export function toServer(node: string | NodeAddr, zone: string | null): Server {
+  if (typeof node === "string") {
+    const { host, port } = split(node);
+    return { addr: pathOrAddr(host, port), host, port, given: null };
+  }
+  const { name } = node;
+  checkLabel(name);
+  if (zone === null) {
+    throw new RangeError(
+      `cluster server ${name}: one that is given by name has to be listed in a zone`,
+    );
+  }
+  return { ...toServer(node.addr, zone), given: { name, zone } };
 }

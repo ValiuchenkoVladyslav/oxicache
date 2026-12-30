@@ -98,7 +98,7 @@ use run::{Keys, Shards};
 pub use shard::gcra::{Bucket, MAX_BUCKETS, MAX_FILL_US, TakeError, Tokens};
 pub use shard::incr::IncrError;
 #[cfg(unix)]
-pub use shard::snapshot::{Loaded, Saved, Snapshot};
+pub use shard::snapshot::{Loaded, MAX_NOTE, Saved, Snapshot, note};
 pub use shard::{Entry, MAX_KEY, TooLarge, Vacant, Value};
 use shard::{Lapse, Retired, Shard, deadline};
 pub use slab::{Usage as SlabUsage, flush_thread_cache, usage as slab_usage};
@@ -220,6 +220,10 @@ impl Default for Warmed<'_> {
 /// the shard's other writers.
 pub const WRITE_RUN: usize = 32;
 
+/// Entries [`Cache::del_all`] takes out of a shard in one hold of its mutex: some
+/// 50 us.
+const CLEAR_RUN: usize = 256;
+
 /// How a write expires: a TTL in milliseconds (0 for none) and, with one,
 /// an optional early refresh window. One word, so the batches of writes
 /// that carry it are no larger for it; a plain `u64` converts to a TTL
@@ -282,6 +286,17 @@ impl Ttl {
     const fn is_some(self) -> bool {
         self.as_ms() != 0
     }
+}
+
+/// What [`Cache::retime`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Retimed {
+    /// Nothing: the key is not cached.
+    Missing,
+    /// The entry goes sooner than it would have.
+    Sooner,
+    /// The entry stays as long as it would have, or longer.
+    Later,
 }
 
 /// What [`Cache::getdel_many_while`]'s `decide` answers for a key.
@@ -1055,6 +1070,11 @@ impl Cache {
     /// once it has a TTL), not a lease on the key. An expired entry is
     /// absent and stays expired.
     pub fn expire(&self, key: &[u8], ttl_ms: u64) -> bool {
+        self.retime(key, ttl_ms) != Retimed::Missing
+    }
+
+    /// [`expire`](Self::expire), and which way it moved the deadline.
+    pub fn retime(&self, key: &[u8], ttl_ms: u64) -> Retimed {
         let guard = epoch::pin();
         let (shard, hash) = self.locate(key);
         shard.expire(hash, key, ttl_ms, || self.now(), &guard)
@@ -1374,19 +1394,38 @@ impl Cache {
     /// `f`, in order. Buckets and candidate entries are prefetched up front,
     /// and each shard's keys among [`WRITE_RUN`] in a row are deleted in one
     /// hold of its mutex, as in [`set_many`](Self::set_many).
-    pub fn del_many<'a, I, F>(&self, keys: I, mut f: F)
+    pub fn del_many<'a, I, F>(&self, keys: I, f: F)
     where
         I: IntoIterator<Item = &'a [u8]>,
         F: FnMut(bool),
     {
         let guard = epoch::pin();
+        let (hits, total) = self.remove_many(keys, f, &guard);
+        self.counters.dels(&guard, hits, total - hits);
+    }
+
+    /// Delete many keys as [`del_many`](Self::del_many) does, since they were
+    /// changed elsewhere: how many entries that were live went. Counted as
+    /// neither hits nor misses, as no client asked.
+    pub fn invalidate<'a>(&self, keys: impl IntoIterator<Item = &'a [u8]>) -> usize {
+        self.remove_many(keys, |_| (), &epoch::pin()).0 as usize
+    }
+
+    /// Delete `keys`, reporting each result to `f`: how many were there, and
+    /// how many there were.
+    fn remove_many<'a>(
+        &self,
+        keys: impl IntoIterator<Item = &'a [u8]>,
+        mut f: impl FnMut(bool),
+        guard: &epoch::Guard,
+    ) -> (u64, u64) {
         let mut keys = keys.into_iter().peekable();
         let (mut total, mut hits) = (0, 0);
         let mut retired = Retired::default();
         let mut now = Now::new(self);
         while keys.peek().is_some() {
             let mut run: [(u64, &[u8]); WRITE_RUN] = [(0, &[]); WRITE_RUN];
-            let (at, n) = self.take_run(&mut run, &mut keys, |_| (), &guard);
+            let (at, n) = self.take_run(&mut run, &mut keys, |_| (), guard);
             let mut found = 0u32;
             let mut left = Keys::first(n);
             while let Some((shard, same)) = at.take(&mut left) {
@@ -1394,7 +1433,7 @@ impl Cache {
                 retired += self.shards[shard].del_many(
                     same.map(|i| run[i]),
                     || now.get(),
-                    &guard,
+                    guard,
                     |hit| found |= u32::from(hit) << next.next().unwrap(),
                 );
             }
@@ -1404,8 +1443,35 @@ impl Cache {
             }
             total += n as u64;
         }
-        self.counters.dels(&guard, hits, total - hits);
-        collect(&guard, retired);
+        collect(guard, retired);
+        (hits, total)
+    }
+
+    /// Delete everything that is there now, and cancel every lease, while
+    /// others go on using the cache: how many entries went. What is stored
+    /// meanwhile may go as well. The shards are emptied one after the other,
+    /// each a part at a time, for no writer to wait long.
+    pub fn del_all(&self) -> usize {
+        let mut removed = 0;
+        for shard in &self.shards {
+            let mut left = shard.len();
+            shard.cancel_leases();
+            loop {
+                // As many as there were at first, and what came meanwhile: a
+                // few. Were there writers who add more than goes, what is left
+                // by then goes at once.
+                let most = if left == 0 { usize::MAX } else { CLEAR_RUN };
+                let guard = epoch::pin();
+                let (n, retired) = shard.clear(most, &guard);
+                collect(&guard, retired);
+                removed += n;
+                left = left.saturating_sub(CLEAR_RUN);
+                if n < most {
+                    break;
+                }
+            }
+        }
+        removed
     }
 
     /// Take the next keys of `keys` into `run` with their hashes, and start
@@ -2870,6 +2936,120 @@ mod tests {
         assert_eq!(hashes.len(), 100_000);
     }
 
+    /// It is a delete, of the leases too, that no client is counted for.
+    #[test]
+    fn invalidate_is_del_uncounted() {
+        for shards in [1, 4] {
+            let c = Cache::for_tests(8 << 20, shards);
+            let key = |i: u32| format!("key{i}").into_bytes();
+            for i in 0..1_000 {
+                c.set(&key(i), b"v").unwrap();
+            }
+            c.set_ex(b"brief", b"v", 5).unwrap();
+            c.advance(10);
+            // More than a run of them, some twice in it, and one that is not
+            // there.
+            let mut keys: Vec<_> = (0..1_000).step_by(2).map(key).collect();
+            keys.extend([key(0), key(6), b"nothing".to_vec(), b"brief".to_vec()]);
+            let invalidate = |keys: &[Vec<u8>]| c.invalidate(keys.iter().map(Vec::as_slice));
+            let before = c.stats();
+            assert_eq!(invalidate(&keys), 500);
+            assert_eq!(invalidate(&keys), 0);
+            assert_eq!(invalidate(&[]), 0);
+            for i in 0..1_000 {
+                assert_eq!(c.get(&key(i)).is_some(), i % 2 == 1, "{i}");
+            }
+            assert_eq!(c.len(), 500, "the expired one went too");
+            let after = c.stats();
+            assert_eq!(after.expired, before.expired + 1);
+            assert_eq!(
+                (after.del_hits, after.del_misses),
+                (before.del_hits, before.del_misses)
+            );
+            let guard = epoch::pin();
+            let Leased::Won(token) = c.lease_get_in(&key(0), 1_000, &guard) else {
+                panic!("a lease")
+            };
+            assert_eq!(invalidate(&[key(0)]), 0);
+            assert_eq!(c.lease_set(token, &key(0), b"old", 0), Ok(false));
+        }
+    }
+
+    #[test]
+    fn del_all_leaves_nothing() {
+        let c = Cache::for_tests(16 << 20, 4);
+        assert_eq!(c.del_all(), 0);
+        for i in 0..20_000u32 {
+            c.set_ex(&i.to_le_bytes(), b"v", u64::from(i % 2) * 60_000)
+                .unwrap();
+            // Some of them in the other queue, and holes.
+            c.get(&(i / 2).to_le_bytes());
+            if i % 7 == 0 {
+                c.del(&i.to_le_bytes());
+            }
+        }
+        let guard = epoch::pin();
+        let Leased::Won(token) = c.lease_get_in(b"k", 60_000, &guard) else {
+            panic!("a lease")
+        };
+        drop(guard);
+        let n = c.len();
+        assert_eq!(c.del_all(), n);
+        assert_eq!((c.len(), c.used_bytes()), (0, 0));
+        assert_eq!(c.lease_set(token, b"k", b"old", 0), Ok(false));
+        // It goes on as before.
+        for i in 0..20_000u32 {
+            c.set(&i.to_le_bytes(), b"w").unwrap();
+        }
+        assert_eq!(c.len(), 20_000);
+        assert_eq!(c.del_all(), 20_000);
+    }
+
+    /// It ends, with others writing all the time, and what was there before has
+    /// gone, however they move it about.
+    #[test]
+    #[cfg_attr(miri, ignore = "slow")]
+    fn del_all_ends_while_others_write() {
+        let c = Cache::for_tests(4 << 20, 2);
+        for i in 0..40_000u32 {
+            c.set(&i.to_le_bytes(), b"old").unwrap();
+        }
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            for t in 1..4u32 {
+                let (c, stop) = (&c, &stop);
+                s.spawn(move || {
+                    for i in (0..).take_while(|_| !stop.load(Relaxed)) {
+                        let i = i % 40_000 * 10 + t;
+                        c.set(&(i + (1 << 20)).to_le_bytes(), b"new").unwrap();
+                        c.get(&(i % 40_000).to_le_bytes());
+                    }
+                });
+            }
+            for _ in 0..5 {
+                c.del_all();
+                let left = (0..40_000u32).filter(|i| c.get(&i.to_le_bytes()).is_some());
+                assert_eq!(left.count(), 0);
+            }
+            stop.store(true, Relaxed);
+        });
+    }
+
+    #[test]
+    fn retime_says_which_way() {
+        let c = Cache::for_tests(1 << 20, 1);
+        assert_eq!(c.retime(b"k", 1_000), Retimed::Missing);
+        assert_eq!(c.retime(b"k", 0), Retimed::Missing);
+        c.set(b"k", b"v").unwrap();
+        assert_eq!(c.retime(b"k", 60_000), Retimed::Sooner);
+        assert_eq!(c.retime(b"k", 30_000), Retimed::Sooner);
+        assert_eq!(c.retime(b"k", 90_000), Retimed::Later);
+        c.advance(60_000);
+        assert_eq!(c.retime(b"k", 60_000), Retimed::Later);
+        assert_eq!(c.retime(b"k", 0), Retimed::Later);
+        assert_eq!(c.retime(b"k", 0), Retimed::Later);
+    }
+
     #[test]
     fn get_many_in_order() {
         let c = Cache::for_tests(1 << 20, 1);
@@ -3343,8 +3523,8 @@ mod tests {
         assert!(c.vacant(b"k", 1 << 20, 0).is_ok());
     }
 
-    /// Keys share their header word with the early refresh code: a longer
-    /// one is too large, not a panic.
+    /// The header has room for the length of the longest key: a longer one is
+    /// too large, not a panic.
     #[test]
     fn keys_past_the_header_are_too_large() {
         let c = one_shard(1 << 30);
@@ -3615,10 +3795,10 @@ mod tests {
     /// but not for the one it would have.
     #[test]
     fn a_change_with_no_space_removes_the_key() {
-        let c = one_shard(1 << 20);
-        let long = (0..1 << 20)
+        let c = one_shard(32 << 10);
+        let long = (0..32 << 10)
             .rev()
-            .find(|&n| shard::check_fits(&vec![0; n], 1, 1 << 20).is_ok())
+            .find(|&n| shard::check_fits(&vec![0; n], 1, 32 << 10).is_ok())
             .unwrap();
         let key = vec![0; long];
         c.set(&key, &[1]).unwrap();

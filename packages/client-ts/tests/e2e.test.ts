@@ -51,21 +51,19 @@ function frame(status: number, body: number[] = []): Uint8Array {
 const ok = frame(Status.Ok);
 /** The TCP transport, for a process of its own to import. */
 const TCP_SRC = `${import.meta.dir}/../src/transport/tcp.ts`;
-/** An answer to AUTH: the server `n` of zone `a`. */
+/** An answer to AUTH: the server `n` of zone `a`, without a log. */
 const hello = frame(Status.Ok, [
   ...[0, 0, 0, 0, 0, 0, 0, 0],
-  ...[1, 0, 0, 0, 0x6e, 1, 0, 0, 0, 0x61],
+  ...[0, 1, 0, 0, 0, 0x6e, 1, 0, 0, 0, 0x61],
 ]);
 /** What a server that has nothing to say answers `f`. */
 const nothing = (f: Frame) => (f.tag === Op.Auth ? hello : ok);
 /** The reply to a GET whose value is the MessagePack `1`. */
 const oneValue = frame(Status.Ok, [1]);
 
-/** `opened`: past the ping a client opens its first connection with. */
 interface ConnData {
   n: number;
   reader: FrameReader;
-  opened: boolean;
 }
 type Conn = Socket<ConnData>;
 
@@ -79,7 +77,7 @@ const ignore = () => {
  * then drops every further connection on accept: reconnects fail with the
  * server "down", and every attempt shows up in the accept count.
  */
-function goesDown() {
+function goesDown(wantsPings = false) {
   return fakeServer(
     (s, _n, f) => {
       if (f.tag === Op.Auth) s.write(hello);
@@ -88,18 +86,20 @@ function goesDown() {
     (s, n) => {
       if (n > 0) s.end();
     },
+    wantsPings,
   );
 }
 
 /**
  * A scripted server: `onFrame` gets every request frame with the ordinal
  * of the connection it came on (0 for the first), so a test can behave
- * differently before and after a reconnect and count accepts. The ping a
- * client opens connection 0 with is answered here.
+ * differently before and after a reconnect and count accepts. A PING, which a
+ * client starts with, is answered here unless it wants those too.
  */
 function fakeServer(
   onFrame: (s: Conn, n: number, f: Frame) => void,
   onOpen: (s: Conn, n: number) => void = ignore,
+  wantsPings = false,
 ) {
   let accepts = 0;
   const l = Bun.listen<ConnData>({
@@ -108,17 +108,15 @@ function fakeServer(
     socket: {
       open(s) {
         const n = accepts++;
-        s.data = { n, reader: new FrameReader(), opened: n > 0 };
+        s.data = { n, reader: new FrameReader() };
         onOpen(s, s.data.n);
       },
       data(s, chunk) {
         const r = s.data.reader;
         r.push(chunk);
         for (let f = r.next(); f !== null; f = r.next()) {
-          const opening = !s.data.opened && f.tag === Op.Ping;
-          if (opening) s.write(ok);
+          if (f.tag === Op.Ping && !wantsPings) s.write(ok);
           else onFrame(s, s.data.n, f);
-          s.data.opened ||= f.tag !== Op.Auth;
         }
       },
     },
@@ -399,8 +397,8 @@ describe("tcp transport e2e", () => {
       op.get<number>("n"),
       op.get<string>("s"),
     ]);
-    expect(must(n2) + 1).toBe(6);
-    expect(must(str2).toUpperCase()).toBe("FIVE");
+    expect(n2).toBe(5);
+    expect(str2).toBe("five");
     expect(str).toBeNull();
     expect(none).toBeNull();
     // A later op sees an earlier one: set, get, del, get of one key.
@@ -496,21 +494,22 @@ describe("tcp transport e2e", () => {
     c.close();
   });
 
-  test("a refused op rejects the batch, naming the op", async () => {
+  test("a refused op of a batch has the error in its place, and the others their results", async () => {
     // A 4 MiB server: the shard count follows the CPU count, but a value
     // bigger than the whole capacity fits no shard either way.
     const small = await startServer({ OXICACHE_CAPACITY: "4M" });
     try {
       const c = await connect(small);
       const huge = new Uint8Array(8 << 20);
-      const err = await c
-        .batch([op.set("ok", 1), op.set("huge", huge), op.get("ok")])
-        .catch((e) => e);
+      const [set, err, got] = await c.batch([
+        op.set("ok", 1),
+        op.set("huge", huge),
+        op.get("ok"),
+      ]);
       expect(err).toBeInstanceOf(StatusError);
-      expect((err as StatusError).status).toBe(Status.TooLarge);
-      expect((err as Error).message).toContain("item 1:");
-      // The ops the server accepted were still applied.
-      expect(await c.get<number>("ok")).toBe(1);
+      expect((err as unknown as StatusError).status).toBe(Status.TooLarge);
+      expect((err as unknown as Error).message).toContain("item 1:");
+      expect([set, got]).toEqual([undefined, 1]);
       await expect(c.set("huge", huge)).rejects.toBeInstanceOf(StatusError);
       // Too many ops never reach the wire.
       expect(() => c.batch(new Array(65537).fill(op.get("x")))).toThrow(
@@ -762,7 +761,7 @@ describe("who the server is", () => {
         return;
       }
       const who = hello.slice();
-      who[17] = 0x61 + n;
+      who[18] = 0x61 + n;
       s.write(who);
     });
     try {
@@ -797,43 +796,44 @@ describe("who the server is", () => {
   });
 });
 
-describe("desync is permanent", () => {
-  test("unsolicited frame closes the connection", async () => {
-    const fake = fakeServer((s, _n, f) => {
-      if (f.tag === Op.Auth) s.write(hello);
-      // Reply to the request and send one stray frame in one write.
-      else s.write(new Uint8Array([...ok, ...ok]));
+describe("a server that does not speak the protocol", () => {
+  test("is hung up on for a frame nobody asked for, and connected to again", async () => {
+    // Connection 0 answers its first write with a stray frame in the same one.
+    const fake = fakeServer((s, n, f) => {
+      if (n === 0 && f.tag === Op.Set) s.write(new Uint8Array([...ok, ...ok]));
+      else s.write(f.tag === Op.Get ? oneValue : nothing(f));
     });
     try {
       const t = await dial(fake);
       const c = await over(t);
       await c.set("a", 1);
-      const err = await c.get("a").catch((e) => e);
-      expect(err).toBeInstanceOf(ClosedError);
-      expect(t.isOpen).toBe(false);
-      // A server that does not speak the protocol is not reconnected to.
-      await expect(c.get("a")).rejects.toBeInstanceOf(ClosedError);
-      expect(fake.accepts).toBe(1);
+      await until(() => !t.isOpen);
+      expect(await c.get<number>("a")).toBe(1);
+      expect(fake.accepts).toBe(2);
+      c.close();
     } finally {
       fake.stop();
     }
   });
 
-  test("an invalid status byte kills the transport", async () => {
-    const fake = fakeServer((s, _n, f) => {
-      s.write(f.tag === Op.Auth ? hello : frame(9));
+  test("fails the call it did so for, and no other", async () => {
+    const fake = fakeServer((s, n, f) => {
+      if (f.tag === Op.Auth) s.write(hello);
+      else s.write(n === 0 ? frame(9) : oneValue);
     });
     try {
-      const t = await dial(fake);
-      const c = await over(t);
-      const err = await c.get("a").catch((e) => e);
+      const c = await over(dial(fake));
+      const [first, second] = await Promise.allSettled([
+        c.get<number>("a"),
+        c.get<number>("a"),
+      ]);
+      const err = first.status === "rejected" && first.reason;
       expect(err).toBeInstanceOf(DecodeError);
       expect((err as Error).message).toBe("invalid status byte 9");
-      const later = await c.get("a").catch((e) => e);
-      expect(later).toBeInstanceOf(ClosedError);
-      expect((later as Error).cause).toBe(err);
-      expect(fake.accepts).toBe(1);
-      expect(t.isOpen).toBe(false);
+      // One that has done nothing is sent again.
+      expect(second.status === "fulfilled" && second.value).toBe(1);
+      expect(fake.accepts).toBe(2);
+      c.close();
     } finally {
       fake.stop();
     }
@@ -895,8 +895,8 @@ describe("reconnect", () => {
     });
     try {
       const c = await connect(fake);
-      // A repeated DEL would answer "not found" for the key it removed.
-      await expect(c.del("a")).rejects.toBeInstanceOf(ClosedError);
+      // A repeated INCR would count twice.
+      await expect(c.incr("a")).rejects.toBeInstanceOf(ClosedError);
       expect(fake.accepts).toBe(1);
       // The next call reconnects as usual.
       expect(await c.get<number>("a")).toBe(1);
@@ -941,27 +941,29 @@ describe("reconnect", () => {
     }
   });
 
-  test("a rotated token kills the client", async () => {
-    // Connection 0 hangs up on the first GET; every later AUTH is refused.
+  test("a refused token is tried again", async () => {
+    // Connection 0 hangs up on the first GET, and the next two are refused.
     const unauthorized = frame(Status.Unauthorized, [...Buffer.from("nope")]);
     const fake = fakeServer((s, n, f) => {
-      if (n === 0) {
-        if (f.tag === Op.Auth) s.write(hello);
-        else s.end();
-      } else {
-        s.write(unauthorized);
-      }
+      if (n === 1 || n === 2) s.write(unauthorized);
+      else if (f.tag === Op.Auth) s.write(hello);
+      else if (n === 0) s.end();
+      else s.write(oneValue);
     });
     try {
-      const t = await dial(fake);
-      const c = await over(t);
-      const err = await c.get("a").catch((e) => e);
-      expect(err).toBeInstanceOf(StatusError);
-      expect((err as StatusError).status).toBe(Status.Unauthorized);
-      // The second call does not even try: the answer would be the same.
-      await expect(c.get("a")).rejects.toBe(err);
-      expect(fake.accepts).toBe(2);
-      expect(t.isOpen).toBe(false);
+      const c = await over(dial(fake));
+      const t0 = performance.now();
+      for (const _ of [1, 2]) {
+        // biome-ignore lint/performance/noAwaitInLoops: the attempts are sequential by design
+        const err = await c.get("a").catch((e) => e);
+        expect(err).toBeInstanceOf(StatusError);
+        expect((err as StatusError).status).toBe(Status.Unauthorized);
+      }
+      // As after any attempt that failed, not at once.
+      expect(performance.now() - t0).toBeGreaterThanOrEqual(100);
+      expect(await c.get<number>("a")).toBe(1);
+      expect(fake.accepts).toBe(4);
+      c.close();
     } finally {
       fake.stop();
     }
@@ -1088,7 +1090,6 @@ describe("reconnect", () => {
     const fake = fakeServer((s, n, f) => {
       if (n > 0) return;
       if (f.tag === Op.Auth) s.write(hello);
-      else if (f.tag === Op.Ping) s.write(nothing(f));
       else if (f.tag === Op.Get && gets++ === 0) {
         for (const [i, byte] of oneValue.entries())
           setTimeout(() => s.write(new Uint8Array([byte])), 100 * (i + 1));
@@ -1102,7 +1103,8 @@ describe("reconnect", () => {
       expect(t.reconnects).toBe(0); // nobody waited
       const t0 = Date.now();
       const [set, get] = await Promise.allSettled([c.set("k", 1), c.get("k")]);
-      // The write may have been applied; the read was sent again.
+      // The write may have been applied, so its key is deleted: that finds
+      // connection 1. The read is not to wait there for as long once more.
       expect(set.status === "rejected" && set.reason).toBeInstanceOf(
         ClosedError,
       );
@@ -1112,6 +1114,26 @@ describe("reconnect", () => {
       expect(took).toBeGreaterThanOrEqual(400);
       expect(took).toBeLessThan(1600);
       c.close();
+    } finally {
+      fake.stop();
+    }
+  });
+
+  test("a read is not sent again to a server that fell silent", async () => {
+    // It would be waited for as long once more. Every connection is greeted,
+    // and then left alone.
+    let gets = 0;
+    const fake = fakeServer((s, _n, f) => {
+      if (f.tag === Op.Auth) s.write(hello);
+      else gets++;
+    });
+    try {
+      const t = await dial(fake, { silenceMs: 100 });
+      const err = await t.request(encodeGetFrame("k")).catch((e) => e);
+      expect(err).toBeInstanceOf(ClosedError);
+      expect(String((err as Error).cause)).toContain("nothing for 100 ms");
+      expect([gets, fake.accepts]).toEqual([1, 1]);
+      t.close();
     } finally {
       fake.stop();
     }
@@ -1201,7 +1223,7 @@ describe("reconnect", () => {
     try {
       const c = await connect(fake);
       // The in-flight call's retry is the first attempt (accept 1).
-      await expect(c.ping()).rejects.toBeInstanceOf(ClosedError);
+      await expect(c.get("a")).rejects.toBeInstanceOf(ClosedError);
       expect(fake.accepts).toBe(2);
       // Eight callers at once: one attempt, one backoff wait, one failure
       // reported to all of them.
@@ -1224,7 +1246,7 @@ describe("reconnect", () => {
     const fake = goesDown();
     try {
       const c = await connect(fake);
-      await expect(c.ping()).rejects.toBeInstanceOf(ClosedError);
+      await expect(c.get("a")).rejects.toBeInstanceOf(ClosedError);
       // The next attempt is no sooner than 100 ms after that failure. A call
       // 20 ms into the wait neither fails fast nor connects on its own; it
       // fails with the attempt. The clock is anchored here, not after the
@@ -1266,12 +1288,11 @@ describe("the process", () => {
   }
 
   test("does not end under a call that waits out the backoff", async () => {
-    const fake = goesDown();
+    const fake = goesDown(true);
     try {
       const out = await run(
         fake.port,
-        `await t.ping();
-         for (let i = 0; i < 3; i++) await t.ping().catch(() => {});
+        `for (let i = 0; i < 3; i++) await t.ping().catch(() => {});
          console.log("done");`,
       );
       expect(out).toBe("done");
@@ -1320,9 +1341,9 @@ describe("setbacks", () => {
       expect(t.setbacks).toBe(0);
       // Three writes lost with one connection, none of them repeated.
       const lost = await Promise.allSettled([
-        c.del("a"),
-        c.del("b"),
-        c.del("c"),
+        c.incr("a"),
+        c.incr("b"),
+        c.incr("c"),
       ]);
       expect(lost.map((r) => r.status)).toEqual([
         "rejected",
@@ -1337,20 +1358,17 @@ describe("setbacks", () => {
       expect(failed.every((r) => r.status === "rejected")).toBe(true);
       expect(fake.accepts).toBe(2);
       expect(t.setbacks).toBe(2);
-      // Down is not dead: the next call tries again.
-      expect(t.isDead).toBe(false);
       c.close();
-      expect(t.isDead).toBe(true);
     } finally {
       fake.stop();
     }
   });
 
   test("a cluster counts the calls one lost connection fails as one failure", async () => {
-    // Connection 0 answers AUTH and the cluster's opening PING, then hangs
-    // up on the first write; every later connection answers everything.
+    // Connection 0 hangs up on the first write; every later connection
+    // answers everything.
     const fake = fakeServer((s, n, f) => {
-      if (n === 0 && f.tag !== Op.Auth && f.tag !== Op.Ping) s.end();
+      if (n === 0 && f.tag !== Op.Auth) s.end();
       else s.write(nothing(f));
     });
     try {
@@ -1368,36 +1386,6 @@ describe("setbacks", () => {
       await c.set("k", 1);
       expect(fake.accepts).toBe(2);
       expect(c.live()).toEqual(["n"]);
-      c.close();
-    } finally {
-      fake.stop();
-    }
-  });
-});
-
-describe("a dead transport in a cluster", () => {
-  test("is replaced by the next call", async () => {
-    // Connection 0 answers its first write with a stray frame too, which
-    // kills its transport; later connections answer as they should.
-    const fake = fakeServer((s, n, f) => {
-      if (n === 0 && f.tag === Op.Set) s.write(new Uint8Array([...ok, ...ok]));
-      else s.write(f.tag === Op.Get ? oneValue : nothing(f));
-    });
-    try {
-      const transports: Awaited<ReturnType<typeof tcp>>[] = [];
-      const c = await cluster({
-        servers: [`127.0.0.1:${fake.port}`],
-        open: async (host, port) => {
-          const made = await tcp({ host, port, token: "any" });
-          transports.push(made);
-          return made;
-        },
-      });
-      await c.set("a", 1);
-      await until(() => must(transports[0]).isDead);
-      expect(await c.get<number>("a")).toBe(1);
-      expect(fake.accepts).toBe(2);
-      expect(transports.length).toBe(2);
       c.close();
     } finally {
       fake.stop();
@@ -1482,14 +1470,13 @@ describe("a unix socket", () => {
       const open = (host: string, port: number) =>
         http({ host, port, token: "any" });
       expect(() => open(path, 0)).toThrow(RangeError);
-      const near = { name: "near", zone: "a", addr: path };
-      const { name, zone, httpPort } = far;
-      await expect(
-        cluster({
-          servers: [near, { name, zone, addr: `127.0.0.1:${httpPort}` }],
-          open,
-        }),
-      ).rejects.toThrow(RangeError);
+      const { name, httpPort } = far;
+      const servers = [
+        { name: "near", addr: path },
+        { name, addr: `127.0.0.1:${httpPort}` },
+      ];
+      const zones = [{ name: far.zone, servers }];
+      await expect(cluster({ zones, open })).rejects.toThrow(RangeError);
     } finally {
       await far.stop();
     }
@@ -1626,11 +1613,14 @@ describe("keepalive", () => {
   });
 
   test("a heartbeat the server does not answer is not an error", async () => {
-    // Hang up on the first PING; answer everything after the reconnect.
-    const fake = fakeServer((s, _n, f) => {
-      if (f.tag === Op.Ping) s.end();
-      else s.write(f.tag === Op.Auth ? hello : oneValue);
-    });
+    // Hang up on the PING after the one the client starts with; answer
+    // everything after the reconnect.
+    let pings = 0;
+    const onFrame = (s: Conn, _n: number, f: Frame) => {
+      if (f.tag === Op.Ping && pings++ === 1) s.end();
+      else s.write(f.tag === Op.Get ? oneValue : nothing(f));
+    };
+    const fake = fakeServer(onFrame, ignore, true);
     try {
       const t = await dial(fake, { keepaliveMs: 20 });
       const c = await over(t);
@@ -1707,7 +1697,7 @@ describe("tcp transport over tls", () => {
     try {
       await c.set("k", 1);
       link.isMute = true;
-      await expect(c.set("k", 2)).rejects.toThrow(ClosedError);
+      await expect(c.incr("n")).rejects.toThrow(ClosedError);
       await until(() => link.end !== "");
       return link.end;
     } finally {

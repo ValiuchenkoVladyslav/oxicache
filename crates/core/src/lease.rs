@@ -111,6 +111,17 @@ impl Leases {
         }
     }
 
+    /// Cancel every lease.
+    pub fn cancel_all(&mut self) {
+        if let Some(t) = &mut self.0 {
+            // Not the tokens' count: one given out before must not name a lease
+            // to come.
+            t.map = HashMap::default();
+            t.bytes = 0;
+            t.sweep_at = MIN_SWEEP;
+        }
+    }
+
     /// Whether `key` has a lease out at `now`.
     pub fn held(&self, hash: u64, key: &[u8], now: u64) -> bool {
         self.0.as_ref().is_some_and(|t| t.held(hash, key, now))
@@ -302,6 +313,21 @@ mod tests {
         assert!(!l.redeem(1, b"a", t, 2));
         assert!(matches!(l.grant(1, b"a", 2, 1000, 1 << 20), Grant::Won(_)));
         assert_eq!(l.bytes(), 1 + OVERHEAD);
+    }
+
+    #[test]
+    fn all_are_cancelled_at_once() {
+        let mut l = Leases::new();
+        l.cancel_all();
+        let old: Vec<u64> = (0..100)
+            .map(|h| won(l.grant(h, b"k", 1, 1000, 1 << 20)))
+            .collect();
+        l.cancel_all();
+        assert_eq!((l.len(), l.bytes()), (0, 0));
+        for (h, &token) in (0..).zip(&old) {
+            assert!(!l.redeem(h, b"k", token, 2));
+            assert!(!old.contains(&won(l.grant(h, b"k", 2, 1000, 1 << 20))));
+        }
     }
 
     #[test]

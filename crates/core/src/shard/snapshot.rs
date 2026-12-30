@@ -19,7 +19,8 @@
 //! its queue's front it was, and [`Shard::arrange`] sorts the queues by
 //! that, to within a 64th of their length, once all is loaded.
 //!
-//! The file is a [`FileHeader`], then chunks: a CRC-32 of the rest of the
+//! The file is a page with a [`FileHeader`], the time and a [note](Cache::save)
+//! of the caller's, then chunks: a CRC-32 of the rest of the
 //! chunk, a length, and that many bytes of records. A record is 16 bytes
 //! (see [`Record`]), the key and the value. One longer than [`CHUNK`] has a
 //! chunk to itself. Each starts on a [`PAGE`]. All in little endian. A chunk
@@ -47,7 +48,7 @@ use super::*;
 use crate::slab::sweep::Sweep;
 use crate::{Cache, TTL_BITS, clock, epoch, heap};
 
-const MAGIC: u64 = u64::from_le_bytes(*b"oxicach2");
+const MAGIC: u64 = u64::from_le_bytes(*b"oxicach3");
 /// Most bytes of records a chunk of several has, and what one read or
 /// write of a longer record moves. Each thread that saves or loads has two
 /// of them in memory besides the cache, so they are small.
@@ -90,6 +91,11 @@ const IN_FREQUENT: u64 = 1;
 const FLAGS_SHIFT: u32 = 1;
 const ONCE: u64 = 8;
 const RANK_MASK: u64 = SLOT_MASK & !15;
+
+/// The longest note a snapshot is kept with: what is left of the first page.
+pub const MAX_NOTE: usize = PAGE as usize - NOTE_AT - 4 - CRC;
+/// Where that is: its length, the note, and the CRC of both.
+const NOTE_AT: usize = FILE_HEADER + STAMP;
 
 /// What [`Cache::save`] wrote.
 #[derive(Clone, Copy, Debug)]
@@ -140,10 +146,12 @@ fn sound(ok: bool) -> io::Result<()> {
     if ok { Ok(()) } else { Err(malformed()) }
 }
 
+const STAMP: usize = 8 + CRC;
+
 /// The wall clock at the save, in milliseconds, and its CRC: behind the
 /// header, in what is left of its page.
-fn stamp(saved: i64) -> [u8; 8 + CRC] {
-    let mut b = [0; 8 + CRC];
+fn stamp(saved: i64) -> [u8; STAMP] {
+    let mut b = [0; STAMP];
     b[..8].copy_from_slice(&saved.to_le_bytes());
     seal(&mut b);
     b
@@ -152,11 +160,24 @@ fn stamp(saved: i64) -> [u8; 8 + CRC] {
 /// When `file` was saved, by the wall clock of the server that did: in
 /// milliseconds.
 fn saved_at(file: &File) -> io::Result<i64> {
-    let mut b = [0; 8 + CRC];
+    let mut b = [0; STAMP];
     file.read_exact_at(&mut b, FILE_HEADER as u64)?;
     let saved = i64::from_le_bytes(b[..8].try_into().unwrap());
     sound(b == stamp(saved))?;
     Ok(saved)
+}
+
+/// The note that the snapshot in `file` was [saved](Cache::save) with.
+pub fn note(file: &File) -> io::Result<Vec<u8>> {
+    let mut b = vec![0; PAGE as usize - NOTE_AT];
+    file.read_exact_at(&mut b, NOTE_AT as u64)?;
+    let len = u32::from_le_bytes(b[..4].try_into().unwrap()) as usize;
+    sound(len <= MAX_NOTE)?;
+    let crc = crc32fast::hash(&b[..4 + len]).to_le_bytes();
+    sound(b[4 + len..][..CRC] == crc)?;
+    b.truncate(4 + len);
+    b.drain(..4);
+    Ok(b)
 }
 
 impl FileHeader {
@@ -380,12 +401,20 @@ impl Snapshot {
         Ok(Some(held))
     }
 
-    /// Open the snapshot here, if there is one, for [`Cache::load`], and
-    /// remove it from its directory: it is loaded once at most, however the
-    /// process ends, since the cache moves on from it. A file that is no
-    /// snapshot, not even a damaged one, or is another user's, is an error
-    /// and stays.
+    /// [`open`](Self::open) the snapshot here and [`remove`](Self::remove) it.
     pub fn take(&self) -> io::Result<Option<File>> {
+        let file = self.open()?;
+        if file.is_some() {
+            self.remove()?;
+        }
+        Ok(file)
+    }
+
+    /// Open the snapshot here, if there is one: to look at its [`note`], and for
+    /// [`Cache::load`] once it is [removed](Self::remove). A file that is no
+    /// snapshot, not even a damaged one, or is another user's, is an error; one
+    /// that another version of this crate wrote is [`ErrorKind::Unsupported`].
+    pub fn open(&self) -> io::Result<Option<File>> {
         let open = OpenOptions::new()
             .read(true)
             .write(true)
@@ -398,16 +427,24 @@ impl Snapshot {
         check_ours(&file)?;
         let mut magic = [0; 8];
         match file.read_exact_at(&mut magic, 0) {
-            Err(e) if e.kind() != ErrorKind::UnexpectedEof => return Err(e),
-            _ if u64::from_le_bytes(magic) != MAGIC => {
-                return Err(io::Error::new(ErrorKind::InvalidData, "not a snapshot"));
-            }
-            _ => {}
+            Err(e) if e.kind() != ErrorKind::UnexpectedEof => Err(e),
+            _ if u64::from_le_bytes(magic) == MAGIC => Ok(Some(file)),
+            // All but the last byte is the same in each.
+            _ if magic[..7] == MAGIC.to_le_bytes()[..7] => Err(io::Error::new(
+                ErrorKind::Unsupported,
+                "a snapshot of another version",
+            )),
+            _ => Err(io::Error::new(ErrorKind::InvalidData, "not a snapshot")),
         }
+    }
+
+    /// Remove the snapshot from its directory. To be done before any of it is
+    /// loaded, for it to be loaded once at most, however the process ends: the
+    /// cache moves on from it.
+    pub fn remove(&self) -> io::Result<()> {
         std::fs::remove_file(&self.path)?;
-        // Before any of it is loaded: a power cut must not bring it back.
-        self.sync_dir()?;
-        Ok(Some(file))
+        // A power cut must not bring it back.
+        self.sync_dir()
     }
 
     /// Where the snapshot is written until it is whole.
@@ -530,15 +567,11 @@ impl<'a> Out<'a> {
             head.extend_from_slice(&(len as u64).to_le_bytes());
             head.extend_from_slice(&record);
             head.extend_from_slice(key);
-            if let Value::Number(n) = value {
-                head.extend_from_slice(&n);
-            }
             let mut crc = Crc::new();
             crc.update(&head[CRC..]);
             let at = self.to.place(HEAD + len);
-            if let Value::Bytes(_) = value {
-                self.long_value(e, at + head.len() as u64, &mut crc);
-            }
+            // No number, or its key would be far too long.
+            self.long_value(e, at + head.len() as u64, &mut crc);
             head[..CRC].copy_from_slice(&crc.finalize().to_le_bytes());
             self.to.write(&head, at);
             return;
@@ -874,10 +907,16 @@ impl Cache {
     /// (tmpfs): the entries' is given back as they are written. The file
     /// appears there once it is whole and on its device; until then,
     /// and if this fails, there is at most a `.tmp` beside it.
-    pub fn save(self, to: &Snapshot) -> io::Result<Saved> {
+    ///
+    /// The `note` is kept with it, for [`note`] to read before it is decided
+    /// whether to load the snapshot: at most [`MAX_NOTE`] bytes.
+    pub fn save(self, to: &Snapshot, note: &[u8]) -> io::Result<Saved> {
+        if note.len() > MAX_NOTE {
+            return Err(io::Error::new(ErrorKind::InvalidInput, "too long a note"));
+        }
         let _alone = SAVES.lock();
         let file = to.create()?;
-        let r = self.save_to(&file).and_then(|saved| {
+        let r = self.save_to(&file, note).and_then(|saved| {
             file.sync_all()?;
             std::fs::rename(to.partial(), &to.path)?;
             to.sync_dir()?;
@@ -889,7 +928,7 @@ impl Cache {
         r
     }
 
-    fn save_to(self, file: &File) -> io::Result<Saved> {
+    fn save_to(self, file: &File, note: &[u8]) -> io::Result<Saved> {
         // Both clocks at once: read when the header is written, the wall
         // clock would add the time the save took to every deadline.
         let now = self.now();
@@ -969,6 +1008,12 @@ impl Cache {
         };
         file.write_all_at(&header.encode(), 0)?;
         file.write_all_at(&stamp(saved), FILE_HEADER as u64)?;
+        let mut b = Vec::with_capacity(4 + note.len() + CRC);
+        b.extend_from_slice(&(note.len() as u32).to_le_bytes());
+        b.extend_from_slice(note);
+        b.extend_from_slice(&[0; CRC]);
+        seal(&mut b);
+        file.write_all_at(&b, NOTE_AT as u64)?;
         // The last chunk's page, whole.
         file.set_len(end)?;
         Ok(Saved {

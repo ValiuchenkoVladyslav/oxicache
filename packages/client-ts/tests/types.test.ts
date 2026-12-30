@@ -58,17 +58,18 @@ async function _shapes() {
     op.del("t"),
     op.getdel<User>("t"),
   ]);
-  assertType<Equal<typeof u, User | null>>();
-  assertType<Equal<typeof s, undefined>>();
-  assertType<Equal<typeof gone, boolean>>();
-  assertType<Equal<typeof taken, User | null>>();
+  assertType<Equal<typeof u, User | null | Error>>();
+  assertType<Equal<typeof s, undefined | Error>>();
+  assertType<Equal<typeof gone, boolean | Error>>();
+  assertType<Equal<typeof taken, User | null | Error>>();
   const mixed = await c.batch([op.get<[User, number]>("a"), op.get("b")]);
-  assertType<Equal<typeof mixed, [[User, number] | null, Value | null]>>();
+  type Mixed = [[User, number] | null | Error, Value | null | Error];
+  assertType<Equal<typeof mixed, Mixed>>();
   await c.batch([]);
   // A list built at runtime is a list of results.
   const dyn = ["a", "b"].map((k) => op.get<User>(k));
   const fromArray = await c.batch(dyn);
-  assertType<Equal<typeof fromArray, (User | null)[]>>();
+  assertType<Equal<typeof fromArray, (User | null | Error)[]>>();
   // Only a refused take has a wait and a bucket to blame, named as given.
   const t = await c.takeTokens([{ key: "k", capacity: 1, refillEveryMs: 5 }]);
   type Refused = Extract<typeof t, { allowed: false }>;
@@ -167,7 +168,7 @@ async function _shapes() {
   const a1 = await c.add("k", 1, { ttl: 1000, early: 50 });
   assertType<Equal<typeof a1, boolean>>();
   const ab = await c.batch([op.add("k", 1), op.add("k", 2, { ttl: 1000 })]);
-  assertType<Equal<typeof ab, [boolean, boolean]>>();
+  assertType<Equal<typeof ab, [boolean | Error, boolean | Error]>>();
   const e0 = await c.expire("k", 1000);
   assertType<Equal<typeof e0, boolean>>();
   const p0 = await c.persist("k");
@@ -179,11 +180,12 @@ async function _shapes() {
     op.persist("k"),
     op.ttl("k"),
   ]);
-  assertType<Equal<typeof eb, [boolean, boolean, number | null]>>();
+  type Eb = [boolean | Error, boolean | Error, number | null | Error];
+  assertType<Equal<typeof eb, Eb>>();
   const n0 = await c.incr("k");
   assertType<Equal<typeof n0, number>>();
   const nb = await c.batch([op.incr("k", 2, { ttl: 1000 }), op.decr("k")]);
-  assertType<Equal<typeof nb, [number, number]>>();
+  assertType<Equal<typeof nb, [number | Error, number | Error]>>();
   // @ts-expect-error a counter has no early refresh window of its own
   await c.incr("k", 1, { ttl: 1000, early: 50 });
   // @ts-expect-error expire needs a ttl

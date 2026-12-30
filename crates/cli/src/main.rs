@@ -26,7 +26,8 @@ struct Args {
     /// Server address, `host:port`, or the absolute path of its Unix socket;
     /// with --tls-ca the host is also the name the server's certificate must
     /// be issued for. Commands go to this one server: in a cluster it has its
-    /// share of the keys, and its zone's copy of them.
+    /// share of its zone's keys. What `set` and `del` change here is deleted
+    /// from the other servers, if they have an invalidation log.
     #[arg(long, env = "OXICACHE_ADDR", default_value = "127.0.0.1:4433")]
     addr: String,
     /// Shared secret presented on every connection.

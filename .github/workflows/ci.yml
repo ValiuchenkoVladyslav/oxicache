@@ -90,6 +90,40 @@ jobs:
       - uses: actions/checkout@v7
       - uses: EmbarkStudios/cargo-deny-action@v2
 
+  # The invalidation log against real brokers, while they and the connections to
+  # them fail: `cargo test --workspace` has it with one in memory alone.
+  brokers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        broker: [nats, kafka]
+    env:
+      NATS_VERSION: 2.15.4
+      KAFKA_VERSION: 4.1.1
+    steps:
+      - uses: actions/checkout@v7
+      - if: matrix.broker == 'nats'
+        run: |
+          at=https://github.com/nats-io/nats-server/releases/download/v$NATS_VERSION
+          name=nats-server-v$NATS_VERSION-linux-amd64
+          curl -fsSLO "$at/$name.tar.gz"
+          curl -fsSL "$at/SHA256SUMS" | grep -F " $name.tar.gz" | sha256sum -c
+          mkdir -p "$RUNNER_TEMP/nats"
+          tar xzf "$name.tar.gz" -C "$RUNNER_TEMP/nats" --strip-components=1
+          echo "NATS_SERVER=$RUNNER_TEMP/nats/nats-server" >> "$GITHUB_ENV"
+      - if: matrix.broker == 'kafka'
+        run: |
+          name=kafka_2.13-$KAFKA_VERSION
+          curl -fsSLO "https://archive.apache.org/dist/kafka/$KAFKA_VERSION/$name.tgz"
+          curl -fsSL "https://archive.apache.org/dist/kafka/$KAFKA_VERSION/$name.tgz.sha512" |
+            tr -d ' \n' | cut -d: -f2 | tr A-F a-f | sed "s/$/  $name.tgz/" | sha512sum -c
+          mkdir -p "$RUNNER_TEMP/kafka"
+          tar xzf "$name.tgz" -C "$RUNNER_TEMP/kafka" --strip-components=1
+          echo "KAFKA_HOME=$RUNNER_TEMP/kafka" >> "$GITHUB_ENV"
+      - run: cargo test -p oxicache-server --test brokers --locked -- --ignored --test-threads=2 ${{ matrix.broker }}
+
   chart:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -98,39 +132,45 @@ jobs:
       # What every branch of the templates comes to: `helm` is in the runner image.
       - run: |
           helm lint --strict charts/oxicache --set token.value=ci
-          helm template cache charts/oxicache --set 'zones={a,eu/b}' --set token.existingSecret=t \
+          log="--set log.url=nats://n:4222"
+          template() { helm template cache charts/oxicache --set token.value=ci "$@"; }
+          helm template cache charts/oxicache --set 'zones={a,eu-b}' --set token.existingSecret=t \
             --set tls.existingSecret=c --set http.enabled=true \
-            --set zoneNodeLabel=topology.kubernetes.io/zone >/dev/null
-          helm template cache charts/oxicache --set token.value=ci --set snapshot.enabled=true |
-            grep -F 'value: /data/snapshot'
+            --set zoneNodeLabel=topology.kubernetes.io/zone --set log.url=kafka+tls://k:9092 \
+            --set log.auth.existingSecret=p --set log.auth.user=u \
+            --set log.tls.existingSecret=ca --set log.tls.certKey=client.pem |
+            grep -F 'value: /log-tls/client.pem'
+          template $log --set log.auth.existingSecret=p | grep -F 'value: /log-auth/user.creds'
+          template --set snapshot.enabled=true --set replicas=1 | grep -F 'value: /data/snapshot'
           # A volume left behind would bring an old cache back later.
-          helm template cache charts/oxicache --set token.value=ci --set snapshot.enabled=true |
-            grep -F 'whenDeleted: Delete'
-          # Several zones are upgraded one by one; a single one by Kubernetes.
-          test "$(helm template cache charts/oxicache --set token.value=ci --set 'zones={a,b}' |
-            grep -c 'type: OnDelete')" = 2
-          helm template cache charts/oxicache --set token.value=ci | grep 'type: RollingUpdate'
-          # The next server is not restarted before clients use the last one again.
-          helm template cache charts/oxicache --set token.value=ci --set replicas=2 | grep 'minReadySeconds: 40'
-          helm template cache charts/oxicache --set token.value=ci --is-upgrade --set 'zones={a,eu/b}' \
-            --set updateStrategy=RollingUpdate | grep 'type: RollingUpdate'
+          template --set snapshot.enabled=true --set replicas=1 | grep -F 'whenDeleted: Delete'
+          template $log --set snapshot.enabled=true --set replicas=3 | grep -F 'value: /data/snapshot'
+          # Every zone has its own name, and is upgraded by Kubernetes.
+          test "$(template $log --set 'zones={a,eu/b}' | grep -c 'type: RollingUpdate')" = 2
+          test "$(template $log --set 'zones={a,eu/b}' | grep -c 'kind: Service$')" = 2
+          template $log --set 'zones={a,eu/b}' | grep -xF '  serviceName: cache-oxicache-eu-b'
+          # A zone has a server left while one restarts, and that one is ready, for an
+          # upgrade or a drain to take the next, once clients use it again.
+          template | grep -xF '  replicas: 2'
+          template | grep -xF '            successThreshold: 10'
+          template | grep -xF '  publishNotReadyAddresses: true'
           # Numbers, which a values file makes floats of.
           printf 'capacity: 4294967296\ntoken: {value: "123456"}\n' |
             helm template cache charts/oxicache -f - | grep -F 'value: "4294967296"'
           helm template cache charts/oxicache --set token.value=123456 | grep -F 'token: "123456"'
-          test "$(helm template cache charts/oxicache --set token.value=ci --set 'zones={1}' |
-            grep -cF 'oxicache/zone: "1"')" = 3
+          test "$(template --set 'zones={1}' | grep -cF 'oxicache/zone: "1"')" = 8
           # Cut to 40 characters, a name does not end in a dash.
           helm template "$(printf 'a%.0s' {1..38})--b" charts/oxicache --set token.value=ci |
             grep -xE '  name: a{38}'
           # A Service's name has no dots, which a release's may.
-          helm template my.cache charts/oxicache --set token.value=ci | grep -xF '  name: my-cache-oxicache'
-          # What would come out as something else, or be lost in an upgrade.
+          helm template my.cache charts/oxicache --set token.value=ci | grep -xF '  name: my-cache-oxicache-a'
+          # What would come out as something else, be lost in an upgrade, or go on with
+          # values that have changed.
           for values in 'image: {tag: 1.10}' 'extraEnv: [{name: RUST_LOG, value: debug}]' \
-            'zones: [_]' 'updateStrategy: Recreate' \
-            '{zones: [a, b], snapshot: {enabled: true}}' \
-            '{replicas: 2, snapshot: {enabled: true}}'; do
-            if echo "$values" | helm template cache charts/oxicache --set token.value=ci -f - >/dev/null; then
+            'zones: [_]' 'zones: [a, b]' '{zones: [eu/b], zoneNodeLabel: zone}' \
+            '{log: {url: "nats://n:4222", auth: {user: u}}}' \
+            'snapshot: {enabled: true}'; do
+            if echo "$values" | template -f - >/dev/null; then
               echo "accepted: $values"; exit 1
             fi
           done

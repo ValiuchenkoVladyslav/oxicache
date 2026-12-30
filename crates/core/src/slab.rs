@@ -1425,8 +1425,9 @@ impl Run {
 }
 
 /// The classes above [`MAGAZINE_MAX`] whose lists may hold chunks: a bit
-/// each, set under the class's lock when one is pushed and cleared, with
-/// the pool's lock held, by [`Pages::consolidate`], which then looks.
+/// each, set under the class's lock when one is pushed and cleared under it
+/// when there are none ([`trim_lists`]), or with the pool's lock held by
+/// [`Pages::consolidate`], which then looks.
 static LISTED: [AtomicU64; CLASSES / 64] = [const { AtomicU64::new(0) }; CLASSES / 64];
 
 /// Count `n` chunks of `size` bytes that have just gone on their class's
@@ -2351,13 +2352,24 @@ fn trim_list(v: &mut Vec<usize>, room: usize) {
     }
 }
 
-/// [`trim_list`] those of the classes with a magazine. The others' are as they
-/// are emptied ([`Pages::consolidate`], [`evacuate`], [`unpark`]).
+/// [`trim_list`] those of all classes. Of the ones without a magazine, those that
+/// had chunks when last looked at or since: entries may have taken them all. (Their
+/// parked chunks only leave by [`unpark`], which does it.)
 fn trim_lists() {
     for list in &CENTRAL[..MAGAZINES] {
         let Class { free, parked } = &mut *list.lock();
         trim_list(free, LIST_ROOM);
         trim_list(parked, LIST_ROOM);
+    }
+    for (w, word) in LISTED.iter().enumerate() {
+        for i in bits(word.load(Relaxed)) {
+            let free = &mut CENTRAL[w * 64 + i].lock().free;
+            trim_list(free, LARGE_LIST_ROOM);
+            // It is set with the list locked.
+            if free.is_empty() {
+                word.fetch_and(!(1 << i), Relaxed);
+            }
+        }
     }
 }
 
@@ -2923,34 +2935,44 @@ mod tests {
         }
     }
 
-    /// A class whose chunks have all gone back to the pool does not keep
-    /// the lists they were on, whether it has a magazine or not, nor does the
-    /// next one it is swapped with.
+    /// A class whose chunks have all gone, to entries or back to the pool, does
+    /// not keep the lists they were on, whether it has a magazine or not, nor
+    /// does the next one it is swapped with.
     #[test]
     fn emptied_lists_give_up_their_room() {
-        for size in [112, 3056, 3072] {
-            let held: Vec<_> = (0..20 * LIST_ROOM).map(|_| alloc(size).unwrap()).collect();
+        let all = |size| -> Vec<_> { (0..20 * LIST_ROOM).map(|_| alloc(size).unwrap()).collect() };
+        let free_all = |held| {
             for (p, c) in held {
                 free(p, c);
             }
             flush_thread_cache();
+        };
+        for size in [112, 3056, 3072] {
             let class = class_of(size).unwrap();
             // Other tests' chunks can keep a span or two, and one of them calls
             // `maintain` all the time, which makes this one's calls do nothing.
-            let start = std::time::Instant::now();
-            loop {
-                maintain(true);
-                let spare = PAGES.lock().scratch.capacity();
-                let list = CENTRAL[class].lock();
-                let room = list.free.capacity().max(list.parked.capacity());
-                drop(list);
-                let room = room.max(spare);
-                if room <= 4 * LIST_ROOM {
-                    break;
+            let trimmed = |by: &str| {
+                let start = std::time::Instant::now();
+                loop {
+                    maintain(true);
+                    let spare = PAGES.lock().scratch.capacity();
+                    let list = CENTRAL[class].lock();
+                    let room = list.free.capacity().max(list.parked.capacity());
+                    drop(list);
+                    let room = room.max(spare);
+                    if room <= 4 * LIST_ROOM {
+                        break;
+                    }
+                    let long = start.elapsed().as_secs();
+                    assert!(long < 20, "{size} bytes, {by}: room for {room} chunks");
+                    std::thread::yield_now();
                 }
-                assert!(start.elapsed().as_secs() < 20, "room for {room} chunks");
-                std::thread::yield_now();
-            }
+            };
+            free_all(all(size));
+            let held = all(size);
+            trimmed("taken");
+            free_all(held);
+            trimmed("freed");
         }
     }
 

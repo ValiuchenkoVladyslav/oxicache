@@ -152,13 +152,13 @@ impl<'a, V> Get<'a, V> {
     /// [`Set::lease`]; the others are told to [`Lease::Wait`] while it
     /// does, instead of all recomputing. A write or delete of the key in
     /// the meantime cancels the lease, and the refill with it, so a value
-    /// read before an invalidation cannot land after it (in the zone the lease
-    /// is of; see [`Cluster`] on the others). The lease lasts
+    /// read before an invalidation cannot land after it. The lease lasts
     /// `lease` (rounded up to whole milliseconds, at most an hour): a
     /// holder that never stores frees the key for the next reader then.
     ///
-    /// Of several zones the client's own gives the lease. If another still has
-    /// the value, the caller gets that as [`Lease::Hit`] and no lease.
+    /// With several zones this is how to fill the cache: what is stored with a
+    /// lease was only read, so it leaves the copies of the other zones alone,
+    /// where a plain set removes them.
     ///
     /// Not re-issued if the connection is lost after it was sent: a second
     /// copy would find the first one's lease and wait it out.
@@ -289,7 +289,7 @@ impl<'a, K, V, E> Set<'a, K, V, E, Unleased> {
     /// set then answers whether it stored. The look and the store are one
     /// step on the server, so of several callers racing to set a missing
     /// key exactly one gets `true`: the primitive for a lock or for
-    /// deduplication. Give a lock a TTL with [`ex`](Self::ex), so that a
+    /// deduplication, among the clients of one zone. Give a lock a TTL with [`ex`](Self::ex), so that a
     /// holder that dies does not hold it for good.
     ///
     /// An entry whose TTL has run out is missing; one inside its early
@@ -314,7 +314,6 @@ impl<'a, K: AsRef<[u8]>, V: Serialize, E, L> Set<'a, K, V, E, L> {
     /// of exactly its size.
     fn send<T: 'a>(
         self,
-        via: Via,
         decode: Decode<T>,
         prefix: impl FnOnce(&mut BytesMut, &[u8], u64, u32) -> Op,
     ) -> Pending<'a, T> {
@@ -323,7 +322,7 @@ impl<'a, K: AsRef<[u8]>, V: Serialize, E, L> Set<'a, K, V, E, L> {
             prefix(buf, key, self.ttl, self.early)
         });
         match encoded {
-            Ok((op, body)) => self.cluster.send(key, op, body.into(), via, decode),
+            Ok((op, body)) => self.cluster.send(key, op, body.into(), Via::Key, decode),
             Err(e) => failed(e),
         }
     }
@@ -334,7 +333,7 @@ impl<'a, K: AsRef<[u8]>, V: Serialize, E> IntoFuture for Set<'a, K, V, E, IfAbse
     type IntoFuture = Pending<'a, bool>;
 
     fn into_future(self) -> Self::IntoFuture {
-        self.send(Via::Key, bool::reply, |buf, key, ttl, early| {
+        self.send(bool::reply, |buf, key, ttl, early| {
             wire::put_set_xf_key(buf, key, ttl, early);
             Op::Add
         })
@@ -349,7 +348,6 @@ impl<'a, K: AsRef<[u8]>, V: Serialize, E> IntoFuture for Set<'a, K, V, E, Unleas
     fn into_future(self) -> Self::IntoFuture {
         // A set's answer is that it was written, whatever its status.
         self.send(
-            Via::Key,
             |_, _| Ok(()),
             |buf, key, ttl, early| match (ttl, early) {
                 (0, _) => {
@@ -374,8 +372,8 @@ impl<'a, K: AsRef<[u8]>, V: Serialize, E> IntoFuture for Set<'a, K, V, E, LeaseT
     type IntoFuture = Pending<'a, bool>;
 
     fn into_future(self) -> Self::IntoFuture {
-        let LeaseToken { token, zone } = self.lease;
-        self.send(Via::Lease(zone), bool::reply, |buf, key, ttl, early| {
+        let LeaseToken(token) = self.lease;
+        self.send(bool::reply, |buf, key, ttl, early| {
             wire::put_lease_set_key(buf, key, token, ttl, early);
             Op::LeaseSet
         })
@@ -541,18 +539,20 @@ impl<'a> IntoFuture for TakeTokens<'a> {
 
     fn into_future(self) -> Self::IntoFuture {
         let n = self.buckets.len();
-        // By how many servers the home zone has, not by where the keys fall: that
+        if let Some(why) = refusal(self.buckets) {
+            return failed(crate::Error::Buckets(why));
+        }
+        // By how many servers a zone has, not by where the keys fall: that
         // would refuse some users' calls and not others'.
-        if self.route.is_none() && n > 1 && self.cluster.home_servers() > 1 {
+        if self.route.is_none() && n > 1 && self.cluster.most_servers() > 1 {
             return failed(crate::Error::NoRoute(n));
         }
-        let first = self.buckets.first().map_or(&[][..], |b| b.key);
         let body = wire::encode_take(self.buckets.iter().map(|b| wire::Bucket {
             key: b.key,
             capacity: b.capacity,
             refill_us: u64::try_from(b.refill_every.as_nanos().div_ceil(1000)).unwrap_or(u64::MAX),
         }));
-        let key = self.route.unwrap_or(first);
+        let key = self.route.unwrap_or(self.buckets[0].key);
         let via = Via::Route(Body::copy(key));
         let answer = self
             .cluster
@@ -564,5 +564,18 @@ impl<'a> IntoFuture for TakeTokens<'a> {
                 got => Err(crate::Error::Count { expected: n, got }),
             }
         })
+    }
+}
+
+/// Why the server would refuse to take from `buckets`.
+fn refusal(buckets: &[Bucket<'_>]) -> Option<&'static str> {
+    match buckets {
+        [] => Some("no bucket"),
+        [_, ..] if buckets.len() > wire::MAX_BUCKETS => Some("more than 16 buckets"),
+        _ if buckets.iter().any(|b| b.capacity == 0) => Some("a bucket with no capacity"),
+        _ if buckets.iter().any(|b| b.refill_every.is_zero()) => {
+            Some("a bucket that refills in no time")
+        }
+        _ => None,
     }
 }

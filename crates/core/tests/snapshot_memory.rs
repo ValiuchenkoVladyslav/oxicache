@@ -86,7 +86,7 @@ fn memory_stays_flat() {
             whole + bytes(std::fs::metadata(&tmp)) + resident()
         };
         let most = peak(taken, || {
-            c.save(&snapshot).unwrap();
+            c.save(&snapshot, b"").unwrap();
         });
         assert!(most < limit, "saving {len}: {most} > {limit}");
 
@@ -104,7 +104,7 @@ fn memory_stays_flat() {
         assert!(after < full + OVER / 2, "loaded {len}: {after}");
         assert!(!c.is_empty());
         // Gives its memory back, so that the next starts from none.
-        c.save(&snapshot).unwrap();
+        c.save(&snapshot, b"").unwrap();
         std::fs::remove_file(&path).unwrap();
     }
     std::fs::remove_dir_all(dir).unwrap();

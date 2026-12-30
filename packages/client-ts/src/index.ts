@@ -31,6 +31,8 @@ export {
 export {
   type ClusterOptions,
   type ClusterServers,
+  type ClusterZone,
+  type ClusterZones,
   cluster,
 } from "./cluster.js";
 export type { Discovery } from "./discovery.js";
@@ -39,16 +41,17 @@ export {
   type Failover,
   type Opening,
   type OpenServer,
-} from "./servers.js";
+} from "./member.js";
 export {
   ClosedError,
   type Compression,
   IdentityError,
   isAnswer,
   MovedError,
+  NoRouteError,
+  NoZoneError,
   StatusError,
   type Transport,
-  UnconfirmedError,
 } from "./transport.js";
 export {
   BIGINT_EXT,

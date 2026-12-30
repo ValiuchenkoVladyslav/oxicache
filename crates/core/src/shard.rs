@@ -67,7 +67,7 @@ use super::lease::{Grant, Leases};
 use super::table::{
     Candidate, EntryRef, Index, Inserted, WARM_LINES, Writer, prefetch_addr, retire_both,
 };
-use super::{Taken, Ttl, Verdict, early, large, mem, slab};
+use super::{Retimed, Taken, Ttl, Verdict, early, large, mem, slab};
 
 /// Where RECENT's target starts, as a share of the shard's bytes. ARC
 /// starts at none; from the middle the target reaches either extreme in
@@ -174,7 +174,7 @@ pub struct Retired {
 impl Retired {
     #[inline]
     fn one(e: &Entry) -> Self {
-        // Not the value alone: a key can be megabytes.
+        // Not the value alone: a key can be as long.
         if e.klen() + e.value_len() < NT_MIN {
             Self {
                 small: 1,
@@ -264,8 +264,10 @@ const SLOT_BITS: u32 = 24;
 const SLOT_MASK: u64 = (1 << SLOT_BITS) - 1;
 /// Bits of [`Header::klen`] that hold the key's length; the byte above
 /// holds the early refresh code.
-const KEY_BITS: u32 = 24;
-/// Longest key an entry takes: 16 MiB less a byte.
+const KEY_BITS: u32 = 16;
+/// Longest key an entry takes: 64 KiB less a byte. The header had room for more,
+/// but servers tell each other which keys have changed, and no broker takes a
+/// message of any length.
 pub const MAX_KEY: usize = (1 << KEY_BITS) - 1;
 /// Values at least this long are copied with non-temporal stores: their
 /// destination is a cold, recycled chunk, and streaming past the cache
@@ -612,7 +614,7 @@ impl std::fmt::Debug for Vacant {
 pub fn check_fits(key: &[u8], len: usize, capacity: usize) -> Result<(), TooLarge> {
     // Most are far from any limit, which takes no exact cost to see: a chunk
     // is less than `STEP` longer than what is in it, or than the shortest.
-    const { assert!(slab::MAX_SLAB <= MAX_KEY && slab::MAX_SLAB <= u32::MAX as usize) };
+    const { assert!(slab::MAX_SLAB - HEADER <= MAX_KEY && slab::MAX_SLAB <= u32::MAX as usize) };
     let size = key.len().saturating_add(len);
     if size <= slab::MAX_SLAB - HEADER && size + SLACK <= capacity {
         return Ok(());
@@ -2765,6 +2767,29 @@ impl Shard {
         self.take(&mut q)
     }
 
+    /// Cancel every lease there is.
+    pub fn cancel_leases(&self) {
+        self.q.lock().leases.cancel_all();
+    }
+
+    /// Take `most` entries out, those next to go first, without a trace: how
+    /// many went (fewer only if none is left), and what was retired.
+    pub fn clear(&self, most: usize, guard: &Guard) -> (usize, Retired) {
+        let cx = self.cx(false, || 0, guard);
+        let mut q = self.q.lock();
+        let mut removed = 0;
+        for queue in [RECENT, FREQUENT] {
+            while removed < most && q.fifo[queue as usize].len() > 0 {
+                // None for the hole that a delete left.
+                if let Some(e) = q.pop_warm(queue, &cx) {
+                    q.drop_popped(e, None, &cx);
+                    removed += 1;
+                }
+            }
+        }
+        (removed, self.take(&mut q))
+    }
+
     /// The lease side of a read of `key` that found no live entry, or only
     /// `early`, one it drew an early refresh on, at clock reading `now`. In
     /// one hold of the mutex, so no write lands between the look and the
@@ -2831,7 +2856,7 @@ impl Shard {
     }
 
     /// Give the live entry of `key` a TTL of `ttl_ms` (0 for none), in
-    /// place: whether there was one. The value, the entry's place in its
+    /// place, if there is one. The value, the entry's place in its
     /// queue, its early refresh window and a lease on the key are left as
     /// they are. An expired entry is absent and stays expired: the clock is
     /// read under the mutex, so no later than any reader that found the
@@ -2843,15 +2868,17 @@ impl Shard {
         ttl_ms: u64,
         now: impl FnOnce() -> u64,
         guard: &Guard,
-    ) -> bool {
+    ) -> Retimed {
         let mut q = self.q.lock();
         let Some(e) = self.index.get(hash, key, guard) else {
-            return false;
+            return Retimed::Missing;
         };
         let now = now();
         if e.expired(now) {
-            return false;
+            return Retimed::Missing;
         }
+        // No deadline is the latest.
+        let was = e.deadline().wrapping_sub(1);
         let deadline = deadline(ttl_ms, || now);
         if deadline != 0 {
             // Before the deadline is visible: a shard with one is crawled.
@@ -2867,7 +2894,10 @@ impl Shard {
             q.soonest = q.soonest.min(deadline);
         }
         e.set_deadline(deadline);
-        true
+        match deadline.wrapping_sub(1) < was {
+            true => Retimed::Sooner,
+            false => Retimed::Later,
+        }
     }
 
     /// Reclaim `e`, which a reader found expired, if the mutex is free and
@@ -3320,7 +3350,8 @@ mod tests {
                 0 => assert!(del(&s, &key(i))),
                 1 => {
                     let g = epoch::pin();
-                    assert!(s.expire(h(&key(i)), &key(i), 5, || 1, &g));
+                    let done = s.expire(h(&key(i)), &key(i), 5, || 1, &g);
+                    assert_eq!(done, Retimed::Sooner);
                     assert_eq!(s.crawl(1000, 1000, &g).expired, 1);
                 }
                 2 => set(&s, i, 70),
@@ -4405,7 +4436,7 @@ mod tests {
     fn a_long_key_is_a_large_retirement() {
         let s = Shard::new(16 << 20);
         let g = epoch::pin();
-        let k = vec![b'k'; 2 << 20];
+        let k = vec![b'k'; MAX_KEY];
         s.set(&k, b"v", h(&k), 0, || 1, &g);
         let r = s.set(&k, b"w", h(&k), 0, || 1, &g);
         assert_eq!((r.small, r.large), (0, 1));
@@ -4642,7 +4673,8 @@ mod tests {
         let g = epoch::pin();
         let e = entry(&s, 0, &g).unwrap();
         assert!(e.expired(10), "what the reader saw");
-        assert!(s.expire(h(&key(0)), &key(0), 1_000, || 9, &g));
+        let done = s.expire(h(&key(0)), &key(0), 1_000, || 9, &g);
+        assert_eq!(done, Retimed::Later);
         assert_eq!(s.reclaim(&e, 10, &g), Retired::default());
         assert_eq!(s.len(), 1);
         assert_eq!(s.stats.expired.load(Relaxed), 0);
@@ -4661,10 +4693,11 @@ mod tests {
             assert!(s.q.try_lock().is_none(), "read without the mutex");
             ms
         };
-        assert!(!s.expire(h(&key(0)), &key(0), 1_000, || held(10), &g));
-        assert!(s.expire(h(&key(0)), &key(0), 1_000, || held(9), &g));
+        let expire = |i, now: &dyn Fn() -> u64| s.expire(h(&key(i)), &key(i), 1_000, now, &g);
+        assert_eq!(expire(0, &|| held(10)), Retimed::Missing);
+        assert_eq!(expire(0, &|| held(9)), Retimed::Later);
         // A miss reads no clock.
-        assert!(!s.expire(h(&key(1)), &key(1), 1_000, || unreachable!(), &g));
+        assert_eq!(expire(1, &|| unreachable!()), Retimed::Missing);
     }
 
     /// Only an EXPIRE that gives an entry a deadline marks the shard as
@@ -4674,13 +4707,18 @@ mod tests {
     fn only_a_deadline_given_marks_the_shard() {
         let s = Shard::new(1 << 20);
         let g = epoch::pin();
-        assert!(!s.expire(h(&key(0)), &key(0), 1_000, || 1, &g));
+        let expire = |ttl| s.expire(h(&key(0)), &key(0), ttl, || 1, &g);
+        assert_eq!(expire(1_000), Retimed::Missing);
         assert!(!s.has_ttl());
         set(&s, 0, 10);
-        assert!(s.expire(h(&key(0)), &key(0), 0, || 1, &g));
+        assert_eq!(expire(0), Retimed::Later);
         assert!(!s.has_ttl());
-        assert!(s.expire(h(&key(0)), &key(0), 1_000, || 1, &g));
+        assert_eq!(expire(1_000), Retimed::Sooner);
         assert!(s.has_ttl());
+        // As long as before is no sooner.
+        assert_eq!(expire(1_000), Retimed::Later);
+        assert_eq!(expire(999), Retimed::Sooner);
+        assert_eq!(expire(0), Retimed::Later);
     }
 
     #[test]

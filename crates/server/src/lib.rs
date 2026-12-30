@@ -5,13 +5,16 @@
 //! application, depend on `oxicache-core`.
 //!
 //! Linux only: connections are served on io_uring event loops, one thread
-//! per CPU.
+//! per CPU. Only the invalidation log ([`log`]) has an async runtime, on a thread
+//! of its own.
 
 pub mod error;
 mod h1;
 pub mod hot;
 pub mod http;
+pub mod log;
 pub mod metrics;
+pub mod size;
 pub mod tcp;
 pub mod tls;
 mod uring;

@@ -1,7 +1,6 @@
-# The zones, each of which holds a full copy of the cache. The names are what
-# servers report, and with `zoneNodeLabel` also the nodes they run on.
-# The home zone is the one that sorts first. A zone more is a copy more, and a
-# write more for every `set`.
+# The zones, each of which holds all keys for the clients that are at home in it.
+# The names are what servers report and clients list, and with `zoneNodeLabel` also
+# the nodes they run on. With more than one, set `log` too.
 zones:
   - a
 
@@ -10,8 +9,9 @@ zones:
 # one zone or on a cluster of one.
 zoneNodeLabel: ""
 
-# Servers in each zone, which split its keys.
-replicas: 1
+# Servers in each zone, which split its keys. With one, calls fail while an upgrade
+# restarts it, in all zones at once.
+replicas: 2
 
 # Memory of each server, all of the process included: `512M`, `4G`, or bytes.
 capacity: 1G
@@ -43,18 +43,40 @@ listen: 0.0.0.0
 http:
   enabled: false
 
-# How an upgrade replaces the servers. With `OnDelete` each goes on until you
-# delete its pod, so that you can go zone by zone: see "Upgrades" in the README.
-# With `RollingUpdate` Kubernetes restarts them all by itself, one after another
-# in each zone, 40 s apart, and every zone at once, and keys are lost with all
-# their copies.
-# Left empty it is `OnDelete` with several zones and `RollingUpdate` with one.
-updateStrategy: ""
+# Where servers tell each other which keys have changed: NATS JetStream (2.11 or
+# later) or Kafka (3.0 or later), which the chart does not install. It is needed
+# with several zones, and to keep the cache of several servers across restarts.
+log:
+  # Some of the brokers: `nats://nats-0.nats:4222,nats-1.nats:4222`, or `kafka://`.
+  # With TLS it is `nats+tls://` or `kafka+tls://`.
+  url: ""
+  # What the names of the streams or topics start with. To change it, or to go to
+  # other brokers, see "Upgrades" in the README.
+  prefix: oxicache
+  # On how many brokers the servers keep the logs that they create.
+  replicas: 3
+  # Memory of each server, out of its `capacity`, for what the log does not take
+  # while it is down. When it is full, other zones are not told of some changes.
+  queue: 64M
+  # What the brokers know the servers by, from a Secret that is there already: a
+  # `user` and its password, or without one a NATS credentials file.
+  auth:
+    user: ""
+    existingSecret: ""
+    passwordKey: password
+    # How Kafka is shown the password: `plain`, `scram-sha-256` or `scram-sha-512`.
+    sasl: scram-sha-512
+    credentialsKey: user.creds
+  # With TLS, PEM files from a Secret: the certificates to trust, in place of the
+  # public ones, and one with a certificate and its key to show. Either can be "".
+  tls:
+    existingSecret: ""
+    caKey: ca.crt
+    certKey: ""
 
-# Keep the cache across restarts, in a volume. For a single server alone, one
-# zone and one replica: with others, clients go on changing keys while it is
-# away, and it would come back with what they have deleted. The volume is deleted
-# with the StatefulSet.
+# Keep the cache across restarts, in a volume for each server. With more than one
+# server (`replicas`) it needs a `log`, to learn what changed while they were away. The volumes are deleted with
+# the StatefulSet.
 snapshot:
   enabled: false
   # Room for a full cache and what the file system takes for itself. There is one
@@ -76,8 +98,9 @@ extraEnv: []
 # A memory limit goes above `capacity`: the server keeps within that.
 resources: {}
 
-# Time to save the snapshot in.
-terminationGracePeriodSeconds: 60
+# Time for a server that stops: up to 20 s to send what the log does not have yet,
+# and then to save the snapshot.
+terminationGracePeriodSeconds: 120
 
 # The server needs io_uring, which the default profiles of container runtimes
 # refuse. A profile of your own that allows the io_uring calls does too:
@@ -85,8 +108,8 @@ terminationGracePeriodSeconds: 60
 seccompProfile:
   type: Unconfined
 
-# At most one server is taken down at a time by drains. The next one may go once
-# that is back, empty as it is: pace the drains as you would an upgrade.
+# At most one server of a zone is taken down at a time by drains, and the next one
+# only once clients have found that the last is back.
 podDisruptionBudget:
   enabled: true
 

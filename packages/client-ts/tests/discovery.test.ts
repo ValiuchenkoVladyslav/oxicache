@@ -5,13 +5,14 @@
  */
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { createSocket } from "node:dgram";
+import { lookup } from "../src/discovery";
 import { dns } from "../src/dns";
 import {
   ClosedError,
   cluster,
   type Discovery,
   type Identity,
-  IdentityError,
+  NoZoneError,
   op,
   Status,
   type Transport,
@@ -28,6 +29,7 @@ const REMOVE = /removeAfter/;
 /** Node says ENODATA, Bun ENOTFOUND. */
 const NO_DATA = /ENODATA|ENOTFOUND/;
 const FAILED = /ESERVFAIL/;
+const NO_V4 = /no IPv4 addresses any more/;
 const CANCELLED = /ECANCELLED/;
 /** Longer than any test: only a failure makes for a lookup. */
 const NEVER = 3_600_000;
@@ -41,7 +43,7 @@ class Fake implements Transport {
   readonly identity: Identity;
 
   constructor(name: string) {
-    this.identity = { name, zone: "a", instance: "0" };
+    this.identity = { name, zone: "a", instance: "0", hasLog: true };
   }
 
   async request(frame: Uint8Array): Promise<Reply> {
@@ -187,6 +189,23 @@ describe("a discovered cluster", () => {
     expect(w.opened.size).toBe(0);
   });
 
+  test("a lookup that throws at once ends no process later", async () => {
+    // As the signal is aborted when it would have taken too long.
+    const signal = new AbortController();
+    const unhandled: unknown[] = [];
+    const note = (e: unknown) => unhandled.push(e);
+    process.on("unhandledRejection", note);
+    const w = new World([], NEVER);
+    w.lookup = () => {
+      throw new Error("no name");
+    };
+    await expect(lookup(w, signal.signal)).rejects.toThrow("no name");
+    signal.abort();
+    await Bun.sleep(1);
+    process.off("unhandledRejection", note);
+    expect(unhandled).toEqual([]);
+  });
+
   test("numbers that would look up non-stop, or never remove, are refused", async () => {
     for (const ms of [0, -1, Number.NaN, 2 ** 31]) {
       const w = new World(["a:1"], ms);
@@ -234,13 +253,13 @@ describe("a discovered cluster", () => {
     c.close();
   });
 
-  test("a cluster of servers that were never heard of has none to ask", async () => {
+  test("a zone of servers that were never heard of is not up", async () => {
     const w = new World(["a:1"], 5, 1);
     const c = await cluster({ discover: w, open: w.open });
     w.down.add("b:1");
     w.found = ["b:1"];
     await until(() => c.live().length === 0);
-    expect(c.zones()).toEqual([]);
+    expect(c.live()).toEqual([]);
     expect(c.nodeFor("k")).toBe("");
     const bucket = { key: "k", capacity: 1, refillEveryMs: 1 };
     for (const call of [
@@ -249,7 +268,7 @@ describe("a discovered cluster", () => {
       () => c.takeTokens([bucket]),
     ]) {
       // biome-ignore lint/performance/noAwaitInLoops: one refusal at a time
-      await expect(call()).rejects.toBeInstanceOf(IdentityError);
+      await expect(call()).rejects.toBeInstanceOf(NoZoneError);
     }
     w.found = ["a:1"];
     await until(() => c.live().length === 1);
@@ -438,6 +457,18 @@ describe("dns", () => {
     // Not knowing whether there are A records is not having none.
     ns.records.set(A, SERVFAIL);
     await expect(d.lookup()).rejects.toThrow(FAILED);
+    // Nor are all servers others by now for want of them.
+    ns.records.delete(A);
+    await expect(d.lookup()).rejects.toThrow(NO_V4);
+    ns.records.set(A, [Buffer.from([10, 0, 0, 2])]);
+    expect(await d.lookup()).toEqual(["10.0.0.2:1"]);
+  });
+
+  test("a host is looked up as the system does without nameservers", async () => {
+    // Which is in the hosts file, and in no DNS.
+    expect(await dns({ host: "localhost", port: 1 }).lookup()).toEqual([
+      "127.0.0.1:1",
+    ]);
   });
 
   test("every lookup asks anew, whatever the TTL", async () => {
