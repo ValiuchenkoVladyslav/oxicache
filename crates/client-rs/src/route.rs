@@ -25,6 +25,7 @@ use std::task::{Context, Poll};
 
 use bytes::{BufMut, Bytes, BytesMut};
 use oxicache_wire::{self as wire, MAX_FRAME, Op, Status};
+use tokio::runtime::Handle;
 
 use crate::cluster::Inner;
 use crate::cmd::{Decode, Pending};
@@ -122,15 +123,18 @@ struct Through<F: Future<Output: Send + 'static> + Send + 'static> {
     work: Option<Pin<Box<F>>>,
     begun: bool,
     is_awaited: Arc<AtomicBool>,
+    /// That of the cluster: whoever drops this may be outside any.
+    runtime: Handle,
 }
 
 impl<F: Future<Output: Send + 'static> + Send + 'static> Through<F> {
-    fn new(work: impl FnOnce(Arc<AtomicBool>) -> F) -> Self {
+    fn new(runtime: &Handle, work: impl FnOnce(Arc<AtomicBool>) -> F) -> Self {
         let is_awaited = Arc::new(AtomicBool::new(true));
         Self {
             work: Some(Box::pin(work(is_awaited.clone()))),
             begun: false,
             is_awaited,
+            runtime: runtime.clone(),
         }
     }
 }
@@ -153,10 +157,9 @@ impl<F: Future<Output: Send + 'static> + Send + 'static> Drop for Through<F> {
     fn drop(&mut self) {
         if let Some(work) = self.work.take()
             && self.begun
-            && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
             self.is_awaited.store(false, Relaxed);
-            runtime.spawn(work);
+            self.runtime.spawn(work);
         }
     }
 }
@@ -191,7 +194,7 @@ impl Cluster {
     ) -> Result<T> {
         let inner = self.inner.clone();
         let work = |is_awaited| inner.update(seat, op, body, is_awaited);
-        let (status, body) = Through::new(work).await?;
+        let (status, body) = Through::new(self.inner.runtime(), work).await?;
         decode(status, body)
     }
 
@@ -242,13 +245,18 @@ impl Cluster {
         }
         let inner = self.inner.clone();
         let body = batch.finish(inner.compress_above)?;
+        // Whatever servers it is for: it is one request to who makes it.
+        if body.len() > MAX_FRAME {
+            return Err(Error::RequestTooLarge(body.len()));
+        }
         if n == 0 {
             return Ok(Outcome {
                 body: Bytes::new(),
                 index: Box::new([]),
             });
         }
-        Through::new(|is_awaited| inner.batch(body, n, is_awaited)).await
+        let work = |is_awaited| inner.batch(body, n, is_awaited);
+        Through::new(self.inner.runtime(), work).await
     }
 }
 
@@ -322,8 +330,7 @@ impl Inner {
         };
         for _ in 0..TRIES {
             self.turned().await;
-            let at = self.at();
-            let view = self.zones[at].view();
+            let (at, view) = self.view();
             let mut parcels = BTreeMap::new();
             let mut nowhere = Vec::new();
             for i in std::mem::take(&mut left) {
@@ -352,7 +359,11 @@ impl Inner {
             }
             for (post, items) in posts(parcels.into_values()) {
                 let node = post.seat.node.clone();
-                let answer = post.land(self, false).await.unwrap_or(Err(Error::Closed));
+                // Another server is there by now: that one is asked, if it may be.
+                let Ok(answer) = post.land(self, false).await else {
+                    left.extend(items);
+                    continue;
+                };
                 match answer.and_then(|(_, body)| Outcome::of(body, items.len())) {
                     Ok(outcome) => fill(&mut replies, &items, &outcome),
                     Err(_) => {
@@ -406,7 +417,7 @@ impl Inner {
 
     /// The one server that has every key in `body`, if there is one.
     fn whole(&self, body: &[u8]) -> Result<Option<Arc<Seat>>> {
-        let view = self.zone().view();
+        let (_, view) = self.view();
         let mut only: Option<&Arc<Seat>> = None;
         for (op, item) in wire::frames(body)? {
             // An item that does not parse routes by its whole body, so that the
@@ -429,16 +440,12 @@ impl Inner {
             .zip(items)
             .map(|(i, (op, item))| (i, op, item))
             .collect();
-        if let Some(size) = left.iter().map(alone).find(|&size| size > MAX_FRAME) {
-            // Before any of the others is sent.
-            return Err(Error::RequestTooLarge(size));
-        }
         let mut replies = vec![None; n];
         let mut failed = None;
         let mut moves = MOVES;
         while !left.is_empty() {
             self.turned().await;
-            let view = self.zone().view();
+            let (_, view) = self.view();
             let mut parcels = BTreeMap::new();
             for item in left.drain(..) {
                 let to = self.seat_in(&view, wire::key_of(item.1, item.2));
@@ -594,9 +601,4 @@ fn merged(replies: Vec<Option<Reply>>) -> Result<Outcome> {
         body: body.freeze(),
         index,
     })
-}
-
-/// The size of a batch's body with this item and no other.
-fn alone((.., item): &Item<'_>) -> usize {
-    size_of::<u32>() + wire::HEADER_LEN + item.len()
 }

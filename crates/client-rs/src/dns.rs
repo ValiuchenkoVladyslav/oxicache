@@ -8,6 +8,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::num::NonZeroU32;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 
 use crate::Addr;
@@ -19,11 +21,6 @@ const REMOVE_AFTER: NonZeroU32 = NonZeroU32::new(3).expect("3 is not zero");
 /// The longest interval kept: [`Dns::refresh`] takes any, and one that no
 /// clock can add would be a panic.
 const REFRESH_MAX: Duration = Duration::from_secs(365 * 24 * 3600);
-/// The longest interval a record's TTL sets; [`REFRESH`] is the shortest,
-/// since a server missing from a few answers a few seconds apart may only be
-/// restarting.
-#[cfg(feature = "dns")]
-const TTL_MAX: Duration = Duration::from_secs(300);
 
 /// A DNS name whose records are the servers of a zone, for
 /// [`Cluster::discover`](crate::Cluster::discover) and [`Zones`](crate::Zones).
@@ -41,7 +38,7 @@ const TTL_MAX: Duration = Duration::from_secs(300);
 #[derive(Clone, Debug)]
 pub struct Dns {
     source: Source,
-    refresh: Option<Duration>,
+    pub(crate) refresh: Duration,
     pub(crate) remove_after: NonZeroU32,
 }
 
@@ -50,8 +47,8 @@ enum Source {
     Host {
         name: Box<str>,
         port: u16,
-        /// Whether it has had IPv4 addresses; see [`host`].
-        v4: bool,
+        /// Whether it has had IPv4 addresses, in any use of this; see [`host`].
+        v4: Arc<AtomicBool>,
     },
     #[cfg(feature = "dns")]
     Srv {
@@ -61,21 +58,11 @@ enum Source {
     },
 }
 
-/// What a lookup answered.
-pub(crate) struct Answer {
-    /// Where the servers are; never empty, and each once.
-    pub(crate) servers: Vec<Addr>,
-    /// How long until the next scheduled lookup.
-    pub(crate) refresh: Duration,
-}
-
 impl Dns {
     /// The servers at the addresses `name` has, all on `port`: its A
     /// records, or its AAAA records if it has none, since a server with
     /// both would otherwise be two. Looked up by the system resolver
-    /// (hosts file and search list included), which does not say how long
-    /// an answer is good for: every 30 s unless [`refresh`](Self::refresh)
-    /// says otherwise.
+    /// (hosts file and search list included).
     ///
     /// The system resolver may leave out the A records when it failed to get
     /// them, so once the name has had some, an answer without any is taken
@@ -84,7 +71,7 @@ impl Dns {
         Self::new(Source::Host {
             name: name.into().into(),
             port,
-            v4: false,
+            v4: Arc::default(),
         })
     }
 
@@ -92,10 +79,7 @@ impl Dns {
     /// `_oxicache._tcp.cache.prod.svc.cluster.local`, a full name (the
     /// search list is not applied). Priorities and weights are ignored:
     /// every client has to put the same servers on its rings, each for an
-    /// equal share. Looked up again when the records' TTL is over (held
-    /// between 30 s and 5 min) unless [`refresh`](Self::refresh) says when.
-    /// The TypeScript client does not see the TTL: give both the same
-    /// interval if they share a cluster.
+    /// equal share.
     #[cfg(feature = "dns")]
     pub fn srv(name: impl Into<String>) -> Self {
         Self::new(Source::Srv {
@@ -107,18 +91,18 @@ impl Dns {
     fn new(source: Source) -> Self {
         Self {
             source,
-            refresh: None,
+            refresh: REFRESH,
             remove_after: REMOVE_AFTER,
         }
     }
 
-    /// Look the name up every `interval`, a year at most.
+    /// Look the name up every `interval`, a year at most; every 30 s by default.
     ///
     /// Panics if `interval` is zero, which would look it up non-stop.
     #[must_use]
     pub fn refresh(mut self, interval: Duration) -> Self {
         assert!(!interval.is_zero(), "a zero refresh would look up non-stop");
-        self.refresh = Some(interval.min(REFRESH_MAX));
+        self.refresh = interval.min(REFRESH_MAX);
         self
     }
 
@@ -142,30 +126,28 @@ impl Dns {
         self
     }
 
-    /// Look the name up once. No servers is an error.
-    pub(crate) async fn lookup(&mut self) -> io::Result<Answer> {
-        let (name, found) = match &mut self.source {
+    /// Where the servers are, each once. None is an error.
+    pub(crate) async fn lookup(&self) -> io::Result<Vec<Addr>> {
+        let (name, found) = match &self.source {
             Source::Host { name, port, v4 } => {
                 let found = host(name, *port, v4).await;
-                (&*name, found)
+                (name, found)
             }
             #[cfg(feature = "dns")]
-            Source::Srv { name, nameserver } => (&*name, srv(name, *nameserver).await),
+            Source::Srv { name, nameserver } => (name, srv(name, *nameserver).await),
         };
         found
-            .and_then(|(mut servers, ttl)| {
+            .and_then(|mut servers| {
                 if servers.is_empty() {
                     return Err(io::Error::new(
                         io::ErrorKind::NotFound,
                         "no servers in the answer",
                     ));
                 }
-                servers.sort_unstable();
+                // By how they are written, as the TypeScript client does.
+                servers.sort_by_cached_key(Addr::to_string);
                 servers.dedup();
-                Ok(Answer {
-                    servers,
-                    refresh: self.refresh.or(ttl).unwrap_or(REFRESH),
-                })
+                Ok(servers)
             })
             .map_err(|e| io::Error::new(e.kind(), format!("dns lookup of {name}: {e}")))
     }
@@ -183,30 +165,26 @@ fn host_name(target: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// The servers a lookup found, and how long the answer is good for if it
-/// says.
-type Found = (Vec<Addr>, Option<Duration>);
-
 /// The addresses of `name`. `had_v4` is whether an earlier answer had IPv4
 /// ones: glibc answers with the AAAA records alone when the A query failed,
 /// and taking those would connect to every server a second time.
-async fn host(name: &str, port: u16, had_v4: &mut bool) -> io::Result<Found> {
+async fn host(name: &str, port: u16, had_v4: &AtomicBool) -> io::Result<Vec<Addr>> {
     let (v4, v6): (Vec<_>, Vec<_>) = tokio::net::lookup_host((name, port))
         .await?
         .partition(|a| a.is_ipv4());
-    if v4.is_empty() && *had_v4 {
+    if v4.is_empty() && had_v4.load(Relaxed) {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             "no IPv4 addresses, though it had some",
         ));
     }
-    *had_v4 = !v4.is_empty();
+    had_v4.store(!v4.is_empty(), Relaxed);
     let addrs = if v4.is_empty() { v6 } else { v4 };
-    Ok((addrs.into_iter().map(Addr::Ip).collect(), None))
+    Ok(addrs.into_iter().map(Addr::Ip).collect())
 }
 
 #[cfg(feature = "dns")]
-async fn srv(name: &str, nameserver: Option<std::net::SocketAddr>) -> io::Result<Found> {
+async fn srv(name: &str, nameserver: Option<std::net::SocketAddr>) -> io::Result<Vec<Addr>> {
     use hickory_resolver::TokioResolver;
     use hickory_resolver::config::{NameServerConfig, ResolverConfig};
     use hickory_resolver::net::runtime::TokioRuntimeProvider;
@@ -236,10 +214,6 @@ async fn srv(name: &str, nameserver: Option<std::net::SocketAddr>) -> io::Result
         .srv_lookup(full)
         .await
         .map_err(io::Error::other)?;
-    let ttl = answer
-        .valid_until()
-        .saturating_duration_since(std::time::Instant::now())
-        .clamp(REFRESH, TTL_MAX);
     let servers = answer
         .answers()
         .iter()
@@ -252,7 +226,7 @@ async fn srv(name: &str, nameserver: Option<std::net::SocketAddr>) -> io::Result
             _ => None,
         })
         .collect();
-    Ok((servers, Some(ttl)))
+    Ok(servers)
 }
 
 /// Where the servers of a zone are, each with the scheduled answers in a
@@ -363,22 +337,19 @@ mod tests {
 
     #[tokio::test]
     async fn a_host_is_its_addresses_of_one_family() {
-        let answer = Dns::host("localhost", 4433).lookup().await.unwrap();
-        assert_eq!(answer.servers, set(&["127.0.0.1:4433"]));
-        assert_eq!(answer.refresh, REFRESH);
-        let mut dns = Dns::host("::1", 4433).refresh(Duration::from_secs(1));
-        let answer = dns.lookup().await.unwrap();
-        assert_eq!(answer.servers, set(&["[::1]:4433"]));
-        assert_eq!(answer.refresh, Duration::from_secs(1));
+        let servers = Dns::host("localhost", 4433).lookup().await.unwrap();
+        assert_eq!(servers, set(&["127.0.0.1:4433"]));
+        let servers = Dns::host("::1", 4433).lookup().await.unwrap();
+        assert_eq!(servers, set(&["[::1]:4433"]));
     }
 
     #[tokio::test]
     async fn a_host_that_had_ipv4_addresses_is_not_taken_without() {
-        let mut v4 = false;
-        host("::1", 1, &mut v4).await.unwrap();
-        host("127.0.0.1", 1, &mut v4).await.unwrap();
-        host("::1", 1, &mut v4).await.unwrap_err();
-        host("127.0.0.1", 1, &mut v4).await.unwrap();
+        let v4 = AtomicBool::new(false);
+        host("::1", 1, &v4).await.unwrap();
+        host("127.0.0.1", 1, &v4).await.unwrap();
+        host("::1", 1, &v4).await.unwrap_err();
+        host("127.0.0.1", 1, &v4).await.unwrap();
     }
 
     #[test]

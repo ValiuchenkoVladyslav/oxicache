@@ -14,11 +14,13 @@ use std::time::Duration;
 
 use oxicache_wire::Identity;
 use parking_lot::RwLock;
+use tokio::runtime::Handle;
 use tokio::sync::{Mutex, Notify};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 
-use crate::dns::{Answer, Dns, Members};
+use crate::cluster::is_stranger;
+use crate::dns::{Dns, Members};
 use crate::node::{Failover, Node};
 use crate::ring::Ring;
 use crate::{Addr, Error, Result, Tcp};
@@ -138,6 +140,7 @@ pub(crate) struct Common {
     pub(crate) news: Arc<Notify>,
     /// Whether there are several zones, which takes an invalidation log.
     pub(crate) several: bool,
+    pub(crate) runtime: Handle,
 }
 
 /// A server with a place on its zone's ring.
@@ -393,9 +396,7 @@ impl Zone {
             match result {
                 Ok(()) => up += 1,
                 // Not weather: the cluster is misconfigured.
-                Err(e) if strict && matches!(e, Error::Status { .. } | Error::InvalidStatus(_)) => {
-                    return Err(e);
-                }
+                Err(e) if strict && is_stranger(&e) => return Err(e),
                 Err(e) => {
                     view.nodes[i].drop_out(self.common.failover);
                     first.get_or_insert(e);
@@ -446,25 +447,24 @@ impl Zone {
         let (addrs, dns) = match &self.source {
             Listed::At(addrs) => (addrs.clone(), None),
             Listed::Dns(dns) => {
-                let mut dns = dns.clone();
-                let answer = self.look_up(&mut dns, patience).await?;
-                (answer.servers.clone(), Some((dns, answer)))
+                let servers = self.look_up(dns, patience).await?;
+                (servers, Some(dns.clone()))
             }
         };
-        let nodes: Vec<_> = addrs.iter().map(|addr| self.node(addr, None)).collect();
+        let nodes: Vec<_> = addrs.iter().map(|addr| self.node(addr)).collect();
         for node in &nodes {
             node.client.check()?;
         }
         *self.view.write() = Arc::new(View::new(nodes, Vec::new()));
-        if let Some((dns, answer)) = dns {
-            let task = tokio::spawn(watch(Arc::downgrade(self), self.wake.clone(), dns, answer));
+        if let Some(dns) = dns {
+            let task = tokio::spawn(watch(Arc::downgrade(self), self.wake.clone(), dns, addrs));
             *self.watcher.lock() = Some(task);
         }
         Ok(())
     }
 
     /// Where DNS says the servers are, or said last if it does not now.
-    async fn look_up(&self, dns: &mut Dns, patience: Duration) -> Result<Answer> {
+    async fn look_up(&self, dns: &Dns, patience: Duration) -> Result<Vec<Addr>> {
         let answer = tokio::time::timeout(patience, dns.lookup()).await;
         let answer = answer.unwrap_or_else(|_| {
             let why = format!("dns: no answer in {patience:?}");
@@ -472,29 +472,28 @@ impl Zone {
         });
         let mut known = self.known.lock();
         match answer {
-            Ok(answer) => {
-                known.clone_from(&answer.servers);
-                Ok(answer)
+            Ok(servers) => {
+                known.clone_from(&servers);
+                Ok(servers)
             }
             Err(e) if known.is_empty() => Err(e.into()),
             Err(_e) => {
                 #[cfg(feature = "tracing")]
                 tracing::warn!(error = %_e, "discovery failed, trying the servers known");
-                Ok(Answer {
-                    servers: known.clone(),
-                    refresh: LOOKUP_GAP,
-                })
+                // They may be elsewhere by now.
+                self.look_again();
+                Ok(known.clone())
             }
         }
     }
 
-    /// A client of the server at `addr`, and who it was if that is known.
-    fn node(&self, addr: &Addr, who: Option<crate::Who>) -> Arc<Node> {
+    /// A client of the server at `addr`.
+    fn node(&self, addr: &Addr) -> Arc<Node> {
         let (host, port) = addr.host_port();
         let Common {
             open, epoch, news, ..
         } = &*self.common;
-        Node::new(addr, self.at, open(&host, port), news, who, *epoch)
+        Node::new(addr, self.at, open(&host, port), news, *epoch)
     }
 
     /// Let go of the servers: calls under way finish where they are.
@@ -666,14 +665,13 @@ pub(crate) async fn is_there(node: &Node) -> bool {
     matches!(ping, Ok(Ok(())))
 }
 
-/// Look `dns` up again `refresh` after the last scheduled lookup, and
+/// Look `dns` up again [`Dns::refresh`] after the last scheduled lookup, and
 /// sooner when a server is dropped, and keep the servers at what [`Members`]
 /// makes of the answers after `first`. Ends with the zone's use.
-async fn watch(zone: Weak<Zone>, wake: Arc<Notify>, mut dns: Dns, first: Answer) {
-    let mut members = Members::new(&first.servers, dns.remove_after);
-    let mut refresh = first.refresh;
+async fn watch(zone: Weak<Zone>, wake: Arc<Notify>, dns: Dns, first: Vec<Addr>) {
+    let mut members = Members::new(&first, dns.remove_after);
     let mut last = Instant::now();
-    let mut due = last + refresh;
+    let mut due = last + dns.refresh;
     loop {
         let scheduled = tokio::select! {
             () = tokio::time::sleep_until(due) => true,
@@ -687,17 +685,14 @@ async fn watch(zone: Weak<Zone>, wake: Arc<Notify>, mut dns: Dns, first: Answer)
         let _ = tokio::time::timeout(Duration::ZERO, wake.notified()).await;
         let answer = dns.lookup().await;
         last = Instant::now();
-        if let Ok(answer) = &answer {
-            refresh = answer.refresh;
-        }
         if scheduled {
-            due = last + refresh;
+            due = last + dns.refresh;
         }
         let Some(zone) = zone.upgrade() else { return };
-        let mut change = match answer {
-            Ok(answer) => {
-                zone.known.lock().clone_from(&answer.servers);
-                members.answer(&answer.servers, scheduled)
+        let change = match answer {
+            Ok(servers) => {
+                zone.known.lock().clone_from(&servers);
+                members.answer(&servers, scheduled)
             }
             // Not an answer: the servers there are stay.
             Err(_e) => {
@@ -706,24 +701,12 @@ async fn watch(zone: Weak<Zone>, wake: Arc<Notify>, mut dns: Dns, first: Answer)
                 continue;
             }
         };
-        let mut was = BTreeMap::new();
-        // A refused token, say, kills a client for good, but the server may
-        // be another by now: it leaves and joins anew.
-        for node in &zone.view().nodes {
-            if node.client.is_dead() && change.left.insert(node.addr.clone()) {
-                change.joined.push(node.addr.clone());
-                // Until it says otherwise it is who it was.
-                if let Some(who) = node.client.who() {
-                    was.insert(node.addr.clone(), who);
-                }
-            }
-        }
         if change.joined.is_empty() && change.left.is_empty() {
             continue;
         }
         let mut asked = JoinSet::new();
         for addr in &change.joined {
-            let node = zone.node(addr, was.remove(addr));
+            let node = zone.node(addr);
             asked.spawn(async move {
                 let up = is_there(&node).await;
                 (node, up)

@@ -539,18 +539,20 @@ impl<'a> IntoFuture for TakeTokens<'a> {
 
     fn into_future(self) -> Self::IntoFuture {
         let n = self.buckets.len();
+        if let Some(why) = refusal(self.buckets) {
+            return failed(crate::Error::Buckets(why));
+        }
         // By how many servers a zone has, not by where the keys fall: that
         // would refuse some users' calls and not others'.
         if self.route.is_none() && n > 1 && self.cluster.most_servers() > 1 {
             return failed(crate::Error::NoRoute(n));
         }
-        let first = self.buckets.first().map_or(&[][..], |b| b.key);
         let body = wire::encode_take(self.buckets.iter().map(|b| wire::Bucket {
             key: b.key,
             capacity: b.capacity,
             refill_us: u64::try_from(b.refill_every.as_nanos().div_ceil(1000)).unwrap_or(u64::MAX),
         }));
-        let key = self.route.unwrap_or(first);
+        let key = self.route.unwrap_or(self.buckets[0].key);
         let via = Via::Route(Body::copy(key));
         let answer = self
             .cluster
@@ -562,5 +564,18 @@ impl<'a> IntoFuture for TakeTokens<'a> {
                 got => Err(crate::Error::Count { expected: n, got }),
             }
         })
+    }
+}
+
+/// Why the server would refuse to take from `buckets`.
+fn refusal(buckets: &[Bucket<'_>]) -> Option<&'static str> {
+    match buckets {
+        [] => Some("no bucket"),
+        [_, ..] if buckets.len() > wire::MAX_BUCKETS => Some("more than 16 buckets"),
+        _ if buckets.iter().any(|b| b.capacity == 0) => Some("a bucket with no capacity"),
+        _ if buckets.iter().any(|b| b.refill_every.is_zero()) => {
+            Some("a bucket that refills in no time")
+        }
+        _ => None,
     }
 }

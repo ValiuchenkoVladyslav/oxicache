@@ -10,7 +10,7 @@ use oxicache_wire::Status;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
-use crate::{Addr, Client, Error, Tcp, Who};
+use crate::{Addr, Client, Error, Tcp};
 
 /// What a cluster does with a server it cannot reach, and with a zone that has
 /// lost too many of them.
@@ -27,8 +27,8 @@ use crate::{Addr, Client, Error, Tcp, Who};
 ///
 /// A failure is a connection that was lost or a connect attempt that
 /// failed, not a call: the calls one lost connection fails together are
-/// one failure between them. An attempt fails if it takes longer than 5 s to
-/// reach the server (for each address it has, and for the TLS handshake),
+/// one failure between them. An attempt fails if it takes longer than
+/// [`Tcp::connect_timeout`], 5 s by default,
 /// and it is a failure even if the calls that waited for it gave up sooner.
 ///
 /// A connection that calls wait on and that brings nothing for
@@ -131,19 +131,18 @@ fn due(policy: Failover, now: u64) -> u64 {
 }
 
 impl Node {
-    /// The server at `addr`, not connected yet, and who it was if that is known.
+    /// The server at `addr`, not connected yet.
     pub(crate) fn new(
         addr: &Addr,
         zone: usize,
         tcp: Tcp,
         news: &Arc<Notify>,
-        who: Option<Who>,
         epoch: Instant,
     ) -> Arc<Self> {
         Arc::new(Self {
             addr: addr.clone(),
             zone,
-            client: Client::new(addr.clone(), tcp, news.clone(), who),
+            client: Client::new(addr.clone(), tcp, news.clone()),
             counted: AtomicU64::new(0),
             health: AtomicU64::new(HEALTHY),
             since: AtomicU64::new(0),
@@ -226,12 +225,8 @@ impl Node {
     /// Whether a call that failed for want of a connection failed with a
     /// connection loss or connect attempt not counted yet, and if so count
     /// it: one lost connection fails every call queued on it, and it is
-    /// one failure. A dead client records nothing more, and each of its
-    /// calls counts.
+    /// one failure.
     fn new_setback(&self) -> bool {
-        if self.client.is_dead() {
-            return true;
-        }
         let seen = self.client.setbacks();
         self.counted.fetch_max(seen, Relaxed) < seen
     }
@@ -280,15 +275,16 @@ fn is_refused(e: &Error) -> bool {
 }
 
 /// Whether an error says the server is not answering, as opposed to
-/// answering something the call did not want. A refused token counts: the
-/// client behind it is dead, so this server is out until it is replaced. So
-/// does one that does not say who it is.
+/// answering something the call did not want. A refused token counts: until it is
+/// right there is no use for the server. So does one that does not say who it is,
+/// or does not speak the protocol.
 pub(crate) fn unreachable(e: &Error) -> bool {
     matches!(
         e,
         Error::Io(_)
             | Error::Closed
             | Error::InvalidStatus(_)
+            | Error::ResponseTooLarge(_)
             | Error::Identity(_)
             | Error::Status {
                 status: Status::Unauthorized,
@@ -303,14 +299,7 @@ mod tests {
 
     fn node() -> Arc<Node> {
         let addr = Addr::parse("127.0.0.1:1").unwrap();
-        Node::new(
-            &addr,
-            0,
-            Tcp::new(""),
-            &Arc::default(),
-            None,
-            Instant::now(),
-        )
+        Node::new(&addr, 0, Tcp::new(""), &Arc::default(), Instant::now())
     }
 
     /// A server that is down stays so until it answers; until then it is due a

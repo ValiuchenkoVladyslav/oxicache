@@ -16,6 +16,7 @@ use std::time::Duration;
 use oxicache_wire::{self as wire, Op};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use tokio::runtime::Handle;
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
@@ -70,6 +71,23 @@ impl Inner {
         self.state.load(Acquire) & !(TURNING | OUT)
     }
 
+    /// Its place, and its servers.
+    pub(crate) fn view(&self) -> (usize, Arc<View>) {
+        loop {
+            let at = self.at();
+            let view = self.zones[at].view();
+            // A zone is let go of after the client has left it.
+            if at == self.at() {
+                return (at, view);
+            }
+        }
+    }
+
+    /// Where what is to go on without its caller does.
+    pub(crate) fn runtime(&self) -> &Handle {
+        &self.common.runtime
+    }
+
     /// How many servers of a zone have to be up for calls to go there.
     fn min_up(&self) -> usize {
         self.common.failover.map_or(1, |f| f.min_up.get())
@@ -84,9 +102,15 @@ impl Inner {
         if self.is_turning() || self.is_out() {
             return None;
         }
-        let seat = self
-            .zone()
-            .with_view(|view| self.seat_in(view, key).map(|(_, seat)| seat.clone()))?;
+        let seat = loop {
+            let at = self.at();
+            let seat = self.zones[at]
+                .with_view(|view| self.seat_in(view, key).map(|(_, seat)| seat.clone()));
+            // None if the client has just left that zone, too.
+            if seat.is_some() || at == self.at() {
+                break seat?;
+            }
+        };
         // It is one that is down only if they all are.
         (seat.node.is_up() || !self.leave(seat.node.zone)).then_some(seat)
     }
@@ -210,9 +234,11 @@ impl Inner {
         }
     }
 
-    /// Another server than before is at the address of `node`.
+    /// Another server than before is at the address of `node`: DNS may know where
+    /// that one is now.
     pub(crate) async fn moved(&self, node: &Node) {
         self.zones[node.zone].settle().await;
+        self.dropped(node);
     }
 
     /// Use zone `to`, and leave the one in use.
@@ -543,8 +569,8 @@ impl Builder {
     /// protocol, or is listed in the wrong zone) fails here, and so does having
     /// no zone up at all, after 10 s at most if there is only one.
     ///
-    /// An address that is not `host:port`, a zone without servers, one that is
-    /// listed twice, and a [`home`](Self::home) that is not listed are an
+    /// An address that is not `host:port`, a zone without servers, one whose name
+    /// cannot be one or is listed twice, and a [`home`](Self::home) that is not listed are an
     /// [`Error::Io`] of kind `InvalidInput`, before anything is connected.
     pub async fn connect(self) -> Result<Cluster> {
         let failover = self.failover;
@@ -564,13 +590,17 @@ impl Builder {
             epoch: Instant::now(),
             news: Arc::default(),
             several: self.zones.0.len() > 1,
+            runtime: Handle::current(),
         });
         let mut zones: Vec<Arc<Zone>> = Vec::new();
         for (name, servers) in self.zones.0 {
-            if let Some(name) = &name
-                && zones.iter().any(|z| z.name() == &**name)
-            {
-                return Err(invalid(format!("zone {name:?} is listed twice")));
+            if let Some(name) = &name {
+                if !wire::is_label(name) {
+                    return Err(invalid(format!("no zone can be called {name:?}")));
+                }
+                if zones.iter().any(|z| z.name() == &**name) {
+                    return Err(invalid(format!("zone {name:?} is listed twice")));
+                }
             }
             zones.push(Zone::new(zones.len(), name, servers, common.clone())?);
         }
@@ -633,9 +663,15 @@ impl Inner {
 fn is_wrong(e: &Error) -> bool {
     match e {
         Error::Io(e) => e.kind() == ErrorKind::InvalidInput,
-        Error::Status { .. } | Error::InvalidStatus(_) | Error::Identity(_) => true,
-        _ => false,
+        Error::Identity(_) => true,
+        e => is_stranger(e),
     }
+}
+
+/// Whether a server refuses the token, or does not speak the protocol.
+pub(crate) fn is_stranger(e: &Error) -> bool {
+    use Error::{InvalidStatus, ResponseTooLarge, Status};
+    matches!(e, Status { .. } | InvalidStatus(_) | ResponseTooLarge(_))
 }
 
 impl Cluster {
@@ -1031,8 +1067,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn what_no_cluster_can_be_made_of_is_an_error() {
+    #[tokio::test]
+    async fn what_no_cluster_can_be_made_of_is_an_error() {
         let is_invalid = |c: Result<Cluster>| {
             let e = c.map(drop).unwrap_err();
             assert!(
@@ -1046,6 +1082,9 @@ mod tests {
             "::1:4433",
             "[cache-a]:4433",
             "cache-a:65536",
+            "cache-a:+80",
+            "cache a:4433",
+            "cache-a/b:4433",
             ":4433",
         ];
         for bad in bad {
@@ -1058,6 +1097,10 @@ mod tests {
         let zones = || Zones::new().zone("a", ["a:1"]).zone("b", ["b:1"]);
         let twice = is_invalid(unopened(zones().zone("a", ["c:1"])));
         assert!(twice.contains("\"a\" is listed twice"), "{twice}");
+        for name in ["", "a b"] {
+            let bad = is_invalid(unopened(zones().zone(name, ["c:1"])));
+            assert!(bad.contains(&format!("called {name:?}")), "{bad}");
+        }
         let nowhere = is_invalid(Cluster::alike(zones(), "t").home("c").unopened());
         assert!(nowhere.contains("\"c\" is not listed"), "{nowhere}");
     }

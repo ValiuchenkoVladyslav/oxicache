@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
-use oxicache_client::{Batch, Bucket, Cluster, Error, Expiry, Failover, Lease, LeaseToken};
+use oxicache_client::{Batch, Bucket, Cluster, Error, Expiry, Failover, Lease, LeaseToken, Tcp};
 use oxicache_wire::Status;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -509,6 +509,54 @@ async fn a_server_that_does_not_say_who_it_is_is_refused() {
         .await
         .unwrap();
     assert_eq!(c.live(), [&*new.name]);
+}
+
+/// What an HTTP server says reads as an answer longer than any can be. That is
+/// the wrong port, as is a server that does not speak the protocol at all.
+#[tokio::test]
+async fn a_port_of_something_else_is_a_mistake() {
+    let good = serve_at(any(), "a");
+    let http = answers(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n".to_vec()).await;
+    let c = alike([good.addr(), http]).connect().await;
+    let err = c.map(drop).unwrap_err();
+    let is_it = matches!(err, Error::ResponseTooLarge(_) | Error::InvalidStatus(_));
+    assert!(is_it, "{err:?}");
+}
+
+/// One limit for all of a connect: a TLS server that never says a word is given up.
+#[tokio::test]
+async fn a_connect_is_given_up_after_its_limit() {
+    let mute = scripted(|socket| async move {
+        let _socket = socket;
+        std::future::pending::<()>().await;
+    })
+    .await;
+    let limit = Duration::from_millis(200);
+    let tls = common::trusting("localhost");
+    let start = Instant::now();
+    let c = Cluster::builder([mute], move |_, _| {
+        Tcp::new("t").tls(tls.clone()).connect_timeout(limit)
+    });
+    let c = c.connect().await;
+    let Err(Error::Io(e)) = c else {
+        panic!("it connected")
+    };
+    assert_eq!(e.kind(), std::io::ErrorKind::TimedOut, "{e}");
+    assert!(start.elapsed() >= limit && start.elapsed() < limit * 8);
+}
+
+/// However many servers a batch is for, it is one request to who makes it.
+#[tokio::test]
+async fn a_batch_is_measured_before_it_is_split() {
+    let (_servers, addrs) = each(&["a", "a"]);
+    let c = client(&[("a", &addrs)]).await;
+    let half = "x".repeat(oxicache_wire::MAX_FRAME / 2);
+    let mut batch = Batch::new();
+    for i in 0..3 {
+        batch.set(format!("k{i}"), &half).unwrap();
+    }
+    let err = c.batch(batch).await.map(drop).unwrap_err();
+    assert!(matches!(err, Error::RequestTooLarge(_)), "{err:?}");
 }
 
 /// A call whose server turned out to be another finds out who has the key now,

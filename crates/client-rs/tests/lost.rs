@@ -255,6 +255,29 @@ async fn an_update_that_nobody_waits_for_is_made_up_for_too() {
     }
 }
 
+/// Nor does it matter where the call is dropped: here, by a thread of no runtime.
+#[tokio::test]
+async fn an_update_dropped_outside_a_runtime_is_made_up_for() {
+    let (_servers, addrs) = each(&["a", "a"]);
+    let (vias, sets) = lines(&addrs).await;
+    let c = alike(vias).failover(after_one(TICK)).connect().await;
+    let c = c.unwrap();
+    let key = find_key(|k| c.node_for(k) == name_at(addrs[0]));
+    let next = direct(addrs[1]).await;
+    next.set(&key, "old").await.unwrap();
+    sets[0].send_replace(Line::Hung);
+    let (of, on) = (key.clone(), c.clone());
+    let mut call = Box::pin(async move { on.set(&of, "new").await });
+    tokio::time::timeout(TICK, &mut call).await.unwrap_err();
+    std::thread::spawn(move || drop(call)).join().unwrap();
+    sets[0].send_replace(Line::Cut);
+    let start = Instant::now();
+    while next.get::<String>(&key).await.unwrap().is_some() {
+        assert!(start.elapsed() < Duration::from_secs(10), "it is not told");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
 /// A server is who it is in its zone: that another zone has one of the same name
 /// makes no difference.
 #[tokio::test]

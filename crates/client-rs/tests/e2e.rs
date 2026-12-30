@@ -313,12 +313,16 @@ async fn scripted(reply: Vec<u8>) -> Fake {
 }
 
 /// A fake server that answers the first request correctly and then sends one
-/// extra, unsolicited OK frame: the client must not hand it to the next caller.
+/// extra, unsolicited OK frame: the client must not hand it to the next caller,
+/// who is answered on a new connection.
 #[tokio::test]
 async fn unsolicited_frame_closes_connection() {
     let fake = Fake::serve(|mut s, n| async move {
         accept(&mut s, n).await;
         read_frame(&mut s).await;
+        if n > 0 {
+            return s.write_all(&one_value()).await.unwrap();
+        }
         // Legit SET reply and a stray one, in one write so both are in the
         // client's buffer before the next request is issued.
         let ok = oxicache_wire::encode_header(0, 0);
@@ -331,25 +335,21 @@ async fn unsolicited_frame_closes_connection() {
     c.set(b"a", "1").await.unwrap();
     // Without detection this call would receive the stray frame as its own
     // reply and decode an empty body as its value.
-    let err = c.get::<u8>(b"a").await.unwrap_err();
-    assert!(matches!(err, Error::Closed), "{err}");
-    // A server that does not speak the protocol is not reconnected to.
-    let err = c.get::<u8>(b"a").await.unwrap_err();
-    assert!(matches!(err, Error::Closed), "{err}");
-    assert_eq!(fake.accepts(), 1);
+    assert_eq!(c.get::<u8>(b"a").await.unwrap(), Some(1));
+    assert_eq!(fake.accepts(), 2);
 }
 
 #[tokio::test]
-async fn invalid_status_byte_is_permanent() {
+async fn invalid_status_byte_closes_connection() {
     let fake = scripted(oxicache_wire::encode_header(9, 0).to_vec()).await;
     let c = connect(fake.addr, Tcp::new("t")).await.unwrap();
-    let err = c.get::<u8>(b"a").await.unwrap_err();
-    assert!(matches!(err, Error::InvalidStatus(9)), "{err}");
-    // The client is dead with that error: no reconnect, no new accept.
-    let err = c.get::<u8>(b"a").await.unwrap_err();
-    assert!(matches!(err, Error::InvalidStatus(9)), "{err}");
-    assert_eq!(fake.accepts(), 1);
-    assert_eq!(c.reconnects(), 0);
+    // The next call connects anew: it may be another server by then.
+    for n in 1..=2 {
+        let err = c.get::<u8>(b"a").await.unwrap_err();
+        assert!(matches!(err, Error::InvalidStatus(9)), "{err}");
+        assert_eq!(fake.accepts(), n);
+    }
+    assert_eq!(c.reconnects(), 1);
 }
 
 #[tokio::test]
@@ -518,14 +518,19 @@ async fn a_call_arriving_during_the_backoff_joins_the_attempt() {
 }
 
 #[tokio::test]
-async fn a_desync_during_reconnect_auth_is_permanent() {
-    // Connection 0 hangs up on the first GET; every later connection answers
-    // AUTH with a stray frame followed by the real reply.
+async fn a_desync_during_reconnect_auth_is_a_loss() {
+    // Connection 0 hangs up on the first GET; the next answers AUTH with a stray
+    // frame followed by the real reply, and later ones as they should.
     let fake = Fake::serve(|mut s, n| async move {
         if n == 0 {
             accept(&mut s, n).await;
             read_frame(&mut s).await;
             return;
+        }
+        if n > 1 {
+            accept(&mut s, n).await;
+            read_frame(&mut s).await;
+            return s.write_all(&one_value()).await.unwrap();
         }
         let (op, _) = read_frame(&mut s).await;
         assert_eq!(op, oxicache_wire::Op::Auth as u8);
@@ -540,12 +545,12 @@ async fn a_desync_during_reconnect_auth_is_permanent() {
     })
     .await;
     let c = connect(fake.addr, Tcp::new("t")).await.unwrap();
-    // The desync is fatal: the client is dead and does not try a third time.
-    let err = c.get::<u8>("a").await.unwrap_err();
-    assert!(matches!(err, Error::Closed), "{err}");
+    // It is repeated once, and not again.
     let err = c.get::<u8>("a").await.unwrap_err();
     assert!(matches!(err, Error::Closed), "{err}");
     assert_eq!(fake.accepts(), 2);
+    assert_eq!(c.get::<u8>("a").await.unwrap(), Some(1));
+    assert_eq!(fake.accepts(), 3);
 }
 
 #[tokio::test]
@@ -631,10 +636,14 @@ async fn a_retried_call_is_not_retried_again() {
 }
 
 #[tokio::test]
-async fn a_rotated_token_kills_the_client() {
+async fn a_refused_token_is_tried_again() {
     let fake = Fake::serve(|mut s, n| async move {
-        if n == 0 {
+        if n == 0 || n > 2 {
             accept(&mut s, n).await;
+            if n > 2 {
+                read_frame(&mut s).await;
+                s.write_all(&one_value()).await.unwrap();
+            }
             return; // hang up right after AUTH: the token was rotated
         }
         read_frame(&mut s).await;
@@ -644,13 +653,14 @@ async fn a_rotated_token_kills_the_client() {
     })
     .await;
     let c = connect(fake.addr, Tcp::new("t")).await.unwrap();
-    for _ in 0..2 {
+    for n in 2..=3 {
         let err = c.get::<u8>("a").await.unwrap_err();
         assert!(refused(&err, Status::Unauthorized), "{err}");
+        assert_eq!(fake.accepts(), n);
     }
-    // The second call did not even try: the answer would be the same.
-    assert_eq!(fake.accepts(), 2);
-    assert_eq!(c.reconnects(), 0);
+    // It is right again.
+    assert_eq!(c.get::<u8>("a").await.unwrap(), Some(1));
+    assert_eq!(c.reconnects(), 1);
 }
 
 #[tokio::test]
@@ -1071,13 +1081,20 @@ async fn take_tokens() {
     tokio::time::sleep(retry_after).await;
     assert!(client.take_tokens(&quick).await.unwrap().allowed());
 
-    // A key that holds something else, and what is no limit at all.
+    // What is no limit at all is refused before it is sent,
+    for bad in [
+        &[][..],
+        &[Bucket::new("k", 1, minute); 17],
+        &[Bucket::new("k", 0, minute)],
+        &[Bucket::new("k", 1, Duration::ZERO)],
+    ] {
+        let e = client.take_tokens(bad).await.unwrap_err();
+        assert!(matches!(e, Error::Buckets(_)), "{bad:?}: {e:?}");
+    }
+    // and by the server a key that holds something else, and what is out of bounds.
     client.set("v", 1).await.unwrap();
     for bad in [
         &[Bucket::new("v", 1, minute)][..],
-        &[],
-        &[Bucket::new("k", 0, minute)],
-        &[Bucket::new("k", 1, Duration::ZERO)],
         &[Bucket::new("k", 1, Duration::MAX)],
         &[Bucket::new("k", 1, minute); 2],
     ] {

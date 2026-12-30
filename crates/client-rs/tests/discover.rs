@@ -262,6 +262,26 @@ async fn a_failed_server_is_looked_up_at_once() {
     assert_eq!(live(&cluster), names(&[&b, &c]));
 }
 
+/// Another server at an address says that the zone has changed: DNS is asked where
+/// the one that was there is, though no call failed for want of a server.
+#[tokio::test]
+async fn a_server_that_was_replaced_is_looked_up_at_once() {
+    let (a, b) = (serve(), serve());
+    let ns = NameServer::of(&[&a, &b]).await;
+    let dns = ns.dns().refresh(Duration::MAX);
+    let c = alike(dns).failover(after_one(NEVER)).connect().await;
+    let c = c.unwrap();
+    let (key, name) = (key_on(&c, &a.name), a.name.clone());
+    let addr = a.stop().await;
+    let other = common::serve_as(addr, "other", "a");
+    let moved = common::serve_as(common::any(), &name, "a");
+    ns.set(ports(&[&other, &b, &moved]));
+    // Whether it is answered or not.
+    let _ = c.get::<u8>(&key).await;
+    until(|| c.live().len() == 3).await;
+    assert_eq!(live(&c), names(&[&other, &b, &moved]));
+}
+
 #[tokio::test]
 async fn a_ttl_of_zero_is_not_a_busy_loop() {
     let a = serve();
@@ -272,8 +292,8 @@ async fn a_ttl_of_zero_is_not_a_busy_loop() {
     assert_eq!(ns.asked(), asked);
 }
 
-/// A refused token is final for a connection, but not for a server that DNS
-/// still names: it is tried anew at every answer.
+/// A server that DNS names and that refuses the token is tried again, like any
+/// that cannot be used.
 #[tokio::test]
 async fn a_server_that_refused_the_token_is_let_in_once_it_takes_it() {
     let (a, wrong) = (serve(), serve_with(any(), "other"));
