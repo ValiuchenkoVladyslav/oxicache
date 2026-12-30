@@ -1,6 +1,6 @@
 apiVersion: v2
 name: oxicache
-description: An in-memory cache whose clients split the keys over servers and copy them across zones
+description: An in-memory cache whose clients split the keys over servers, with a cache of its own in every zone
 type: application
 version: 0.1.0
 appVersion: "0.1.0"

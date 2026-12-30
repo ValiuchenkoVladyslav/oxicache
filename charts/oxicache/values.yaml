@@ -9,7 +9,8 @@ zones:
 # one zone or on a cluster of one.
 zoneNodeLabel: ""
 
-# Servers in each zone, which split its keys.
+# Servers in each zone, which split its keys. With one, calls fail while an upgrade
+# restarts it, in all zones at once.
 replicas: 1
 
 # Memory of each server, all of the process included: `512M`, `4G`, or bytes.
@@ -49,7 +50,8 @@ log:
   # Some of the brokers: `nats://nats-0.nats:4222,nats-1.nats:4222`, or `kafka://`.
   # With TLS it is `nats+tls://` or `kafka+tls://`.
   url: ""
-  # What the names of the streams or topics start with.
+  # What the names of the streams or topics start with. To change it, or to go to
+  # other brokers, see "Upgrades" in the README.
   prefix: oxicache
   # On how many brokers the servers keep the logs that they create.
   replicas: 3
@@ -58,7 +60,7 @@ log:
   queue: 64M
   # What keys are hashed with, the same in all servers: 16 hexadecimal digits in
   # quotes, from `openssl rand -hex 8`, or a Secret that is there already. To
-  # change it see "Upgrades" in the README.
+  # change it see "Upgrades" too.
   seed:
     value: ""
     existingSecret: ""

@@ -61,7 +61,8 @@ Each zone fills its own cache. A client never reads from, writes to or deletes i
 4. From another zone it goes home once half of the servers there have been up for 30 seconds, so that the first one
    back does not get everyone's load.
 
-A zone is up while at least one of its servers is. With `min_up` you can ask for more.
+A zone is up while at least one of its servers is. With `min_up` you can ask for more, but for fewer than it has: in an
+upgrade every zone is without one of its servers.
 
 **Updates and fills.** The servers have to know why a value is stored:
 
@@ -156,8 +157,13 @@ third of the keys with 3 servers, a tenth with 10. With a snapshot that is all. 
 the same share is missed once more when it is back.
 
 **Upgrades** restart one server at a time in each zone, and all zones at once. After each there is a wait of 20 seconds,
-longer than it takes a client to notice that it is back. A version that changes the protocol or the hash of keys cannot
-run beside the old one: stop all servers and start them with a new log.
+longer than it takes a client to notice that it is back. So every zone needs at least two servers. With one, all zones
+are down at the same moment.
+
+Some changes cannot be made one server at a time. Stop all servers for them, and start them with a new log:
+
+- a version that changes the protocol or the hash of keys, as it cannot run beside the old one;
+- a new seed or another log, as servers would not hear of each other's changes until all have it.
 
 ## When an answer is lost
 
@@ -213,8 +219,8 @@ This is why every entry should have a TTL.
   zone had, so the source sees more reads at first.
 - If all zones are down, everything reaches the source.
 
-**What to watch:** `oxicache_log_up`, `oxicache_log_behind_seconds` and `oxicache_log_dropped_total` in the
-[metrics](protocol.md#metrics).
+**What to watch:** `oxicache_log_up`, `oxicache_log_behind_seconds`, `oxicache_log_dropped_total` and
+`oxicache_log_foreign_total` in the [metrics](protocol.md#metrics). The last one grows if servers have different seeds.
 
 ## How it is tested
 

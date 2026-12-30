@@ -48,9 +48,9 @@ struct Config {
     /// Shared secret every client must present, 1 to 4096 bytes.
     #[arg(long, env = "OXICACHE_TOKEN", hide_env_values = true, value_parser = NonEmptyStringValueParser::new())]
     token: String,
-    /// Which copy of the keyspace this server holds a part of: servers in one
-    /// zone split the keys, and every zone holds them all. Any label, such as
-    /// a data center's. Never detected, as a new zone is another full copy.
+    /// The zone this server is in: the servers of one split the keys, and each
+    /// zone is a cache for all of them by itself. Any label, such as a data
+    /// center's. Never detected, as a new zone is a cache that starts empty.
     #[arg(long, env = "OXICACHE_ZONE", value_parser = label)]
     zone: String,
     /// What this server is called, which places its keys: unique in the

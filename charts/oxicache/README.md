@@ -38,6 +38,8 @@ _oxicache._tcp.cache-oxicache-eu-1b.prod.svc.cluster.local
   while that is up. Otherwise it is the first that they list.
 - For clients over HTTP, set `http.enabled` and list the pods: `cache-oxicache-eu-1a-0` is at
   `cache-oxicache-eu-1a-0.cache-oxicache-eu-1a.prod.svc.cluster.local:4434`.
+- With `tls.existingSecret`, clients expect a certificate for that name. A wildcard covers one zone, so list
+  one for each: `*.cache-oxicache-eu-1a.prod.svc.cluster.local`.
 
 ## Things to know
 
@@ -83,10 +85,12 @@ helm upgrade cache charts/oxicache --reuse-values --set image.tag=0.2.0
   missed as far as clients ask for it: a third of the keys with 3 servers, a tenth with 10. With
   `snapshot.enabled` a server comes back with what it had, less what changed meanwhile. Without, it comes
   back empty, and its share is missed once more.
-- **One server in a zone** has no other to take its keys: the zone's clients use another zone while it
-  restarts, and with a single zone their calls fail.
+- **One server in a zone** has no other to take its keys. As all zones restart at once, no zone is up while
+  they do, and calls fail. Run at least two servers in each. The same happens with a `min_up` of the clients as
+  high as `replicas`.
 - **What must not be mixed.** If the release notes say that the protocol or the hash of keys has changed,
-  old and new servers cannot run side by side. Then stop them all, and start again with a new log:
+  old and new servers cannot run side by side. Then stop them all, wait until no pod is left, and start again
+  with a new log:
 
   ```sh
   helm upgrade cache charts/oxicache --reuse-values --set replicas=0
@@ -98,5 +102,8 @@ helm upgrade cache charts/oxicache --reuse-values --set image.tag=0.2.0
 
 - **A new seed** goes the same way, as servers with different seeds cannot share a log: one that starts and
   finds another in the log refuses to. A snapshot of before is not used.
+- **Another log** does too: a new `log.prefix`, or a `log.url` with the brokers of another cluster. In an
+  ordinary upgrade servers with the old and with the new one run side by side. They do not hear of each
+  other's changes, and keep old values.
 - **A new token.** A client has one token, and does not start while a server refuses it. Upgrade the release,
   delete all of its pods at once, and restart the clients with the new token. Until then their calls fail.

@@ -368,11 +368,14 @@ oxicache-server --zone eu-1a --log nats://nats-0:4222,nats-1:4222,nats-2:4222 --
   takes [half a second](docs/clusters.md#kafka-and-rare-updates) to reach other zones when there are few.
 - **The seed** is a secret: with it someone could choose keys that collide. To change it, stop all servers
   and start them with another `--log-prefix`. One that finds another seed in the log refuses to start.
+- **Another log,** by its prefix or in other brokers, is also for all servers at once. Those with different logs
+  do not hear of each other's changes.
 - **When the log is down,** servers go on. What changes meanwhile waits in the queue: 64 MiB take about
   7 minutes of 10,000 different keys a second. Zones differ until the log is back, and longer for what the
   queue had no room for.
-- **What to watch:** `oxicache_log_up`, `oxicache_log_behind_seconds` and `oxicache_log_dropped_total` in
-  [`/metrics`](docs/protocol.md#metrics).
+- **What to watch:** `oxicache_log_up`, `oxicache_log_behind_seconds`, `oxicache_log_dropped_total` and
+  `oxicache_log_foreign_total` in [`/metrics`](docs/protocol.md#metrics). The last one grows if servers have
+  different seeds.
 
 A single zone can do without a log. Then a stand-in keeps what it stored while the owner was away: if the
 owner goes away again, clients can read those old values until their TTL ends.
@@ -400,7 +403,8 @@ A client that is not at home returns once half of the servers there have been up
 | `home_after` | `homeAfterMs` | 30 s | how long half of home has to be up before clients return |
 
 With a `min_up` of 1, the last server of a failing zone gets all of its load before the zone is given up. Set
-it to as many as can carry that.
+it to as many as can carry that, but to fewer than a zone has. Else a zone is down whenever one of its servers
+restarts, and in an upgrade that is all zones at once.
 
 **An update whose answer is lost** may have been made without the log being told. The client then deletes the
 key through the next server, and the call fails. A `del` succeeds if that worked. Repeat an update that failed:
@@ -414,9 +418,11 @@ if no server could be reached at all, an old value may have stayed.
 - the source has replicas, and an old value was read from one that lagged.
 
 **Restarts** go one server after another in each zone, in all zones at once. Wait 20 s after each, for clients
-to find that it is back before the next one stops. The Helm chart does this by itself. While a server is away,
-its share of the zone's keys is missed: a third with 3 servers, a tenth with 10. Without a
-[snapshot](#snapshots) it is missed once more when the server is back.
+to find that it is back before the next one stops. The Helm chart does this by itself. A zone with one server is
+down meanwhile: with one in every zone, calls fail unless the zones take turns.
+
+While a server is away, its share of the zone's keys is missed: a third with 3 servers, a tenth with 10. Without
+a [snapshot](#snapshots) it is missed once more when the server is back.
 
 Servers are refused, and an error is logged or returned, when:
 

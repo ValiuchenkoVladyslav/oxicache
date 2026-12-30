@@ -51,7 +51,8 @@ export interface Failover {
   /**
    * How many servers of a zone have to be up for the zone to be; all of them if
    * it has fewer. The last servers of a failing zone get all its load, so a zone
-   * whose servers cannot carry that needs more than one.
+   * whose servers cannot carry that needs more than one. With as many as a zone
+   * has, it is down whenever one of its servers restarts.
    */
   readonly minUp: number;
   /**

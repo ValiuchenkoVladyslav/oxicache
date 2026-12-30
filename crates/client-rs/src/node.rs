@@ -48,7 +48,8 @@ pub struct Failover {
     pub retry: Duration,
     /// How many servers of a zone have to be up for the zone to be; all of them
     /// if it has fewer. The last servers of a failing zone get all its load, so
-    /// a zone whose servers cannot carry that needs more than one.
+    /// a zone whose servers cannot carry that needs more than one. With as many
+    /// as a zone has, it is down whenever one of its servers restarts.
     pub min_up: NonZeroUsize,
     /// How long half of the home zone's servers have to have been up before a
     /// client that went to another zone returns, for the first one back not to
