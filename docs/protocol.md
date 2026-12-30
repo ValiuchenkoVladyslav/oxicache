@@ -72,6 +72,9 @@ on the key, as any write does. So do all that would have replaced the entry: `SE
 replaces nothing, so it removes nothing, and nor does what is refused for another reason. (memcached
 does the same for its `set`.)
 
+A key has at most 65,535 bytes, so that the brokers of an [invalidation log](#the-invalidation-log) take it. A
+longer one is `TooLarge`, with a log or without.
+
 ### Expiry
 
 `SETEX` is `SET` with a time to live: its body is a SET body behind a `u64` count of
@@ -108,7 +111,7 @@ The server keeps the window to within an eighth below what was asked for, and at
 46.6 days (`15 × 2^28` ms); longer is that. A window of 0 makes `SETXF` exactly `SETEX`, and a
 TTL of 0 makes it exactly `SET`. An early `NotFound` counts as a GET miss in the metrics and
 reclaims nothing; DEL ignores the window. The window costs no memory: it is kept in spare bits
-of the entry's header, which limits keys to 16 MiB less a byte (a longer key is `TooLarge`).
+of the entry's header.
 
 ### Leases
 
@@ -519,13 +522,13 @@ A server with an invalidation log has these too:
 |---|---|---|
 | `oxicache_log_up` | gauge | 1 while the log is connected and read |
 | `oxicache_log_behind_seconds{log="…"}` | gauge | how long ago the server is known to have read all of the `general` or the `zone` log |
-| `oxicache_log_queued` | gauge | entries not written to the log yet |
-| `oxicache_log_dropped_total` | counter | entries that found the queue full, so that other servers may keep an old value until its TTL ends |
-| `oxicache_log_sent_total` | counter | entries written to the log |
-| `oxicache_log_read_total` | counter | entries of other servers read from the log |
+| `oxicache_log_queued` | gauge | keys not written to the log yet |
+| `oxicache_log_dropped_total` | counter | keys that found the queue full, so that other servers may keep an old value until its TTL ends |
+| `oxicache_log_sent_total` | counter | keys written to the log |
+| `oxicache_log_read_total` | counter | keys of other servers read from the log |
 | `oxicache_log_removed_total` | counter | cached entries removed because of what was read |
 | `oxicache_log_cleared_total` | counter | times the cache was emptied because log entries expired unread |
-| `oxicache_log_foreign_total` | counter | messages ignored because another seed or version wrote them |
+| `oxicache_log_foreign_total` | counter | messages ignored because another version wrote them |
 | `oxicache_log_logs_fills` | gauge | 1 while fills are logged, as a server of the zone is away |
 
 Expired entries count in the byte and item gauges until they are reclaimed. Hits, misses,
@@ -718,23 +721,21 @@ between servers of one version: nothing here is kept stable, and clients have no
 In a zone's name every character but letters, digits and `-` is written as `_` and two hexadecimal digits.
 An entry is kept for an hour and goes by its age alone.
 
-Every integer is little-endian, and hashes are **rapidhash v3** of the key with the seed of `--log-seed`,
-from which its secrets are derived too (`RapidSecrets::seed` of the `rapidhash` crate):
+Every integer is little-endian:
 
 ```
-stamp := u8 version (1), check[4], u64 writer
-entry := stamp, count × u64 hash        (general, zone)
-       | stamp, u8 state (1 away, 2 back)
+stamp := u8 version (2), u64 writer
+entry := stamp, count × (u16 len, key[len])        (general, zone)
+       | stamp, u8 state (1 away, 2 back)          (state)
 ```
 
-`check` is the first four bytes of the hash of `oxicache invalidation log`, by which a server knows that an
-entry was made with its own seed. `writer` is the hash of the server's zone and name, with a space between
-them: a server skips its own entries, and no other's.
+`writer` is the **rapidhash v3**, with seed 0, of the server's zone and name with a space between them: a server
+skips its own entries, and no other's.
 
-- **NATS JetStream**: a stream for each log. An entry is a message with up to some thousands of hashes, on
+- **NATS JetStream**: a stream for each log. An entry is a message with up to 8192 keys and 256 KiB of them, on
   `<prefix>.log.general`, `<prefix>.log.zone.<zone>` or `<prefix>.log.state.<zone>.<writer>`. The stream
   republishes it on the same subject with `live` in place of `log`, which is what servers subscribe to; what
   they miss they get from the stream.
-- **Kafka**: a topic with one partition for each log. An entry is a record of one hash. The record's key and
+- **Kafka**: a topic with one partition for each log. An entry is a record of one key. The record's key and
   its value together are the entry, divided so that compaction keeps the newest record of each writer and
-  hash, or of each writer in the state log.
+  key, or of each writer in the state log.

@@ -36,7 +36,8 @@ const MIN_ROOM: usize = 64 << 10;
 /// Tables below this many leases are never swept.
 const MIN_SWEEP: usize = 64;
 
-/// The keys are hashes already; hashing them again would only cost.
+/// The keys are hashes already (see `spread`); hashing them again would
+/// only cost.
 #[derive(Default)]
 struct Id(u64);
 

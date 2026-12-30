@@ -58,13 +58,6 @@ log:
   # Memory of each server, out of its `capacity`, for what the log does not take
   # while it is down. When it is full, other zones are not told of some changes.
   queue: 64M
-  # What keys are hashed with, the same in all servers: 16 hexadecimal digits in
-  # quotes, from `openssl rand -hex 8`, or a Secret that is there already. To
-  # change it see "Upgrades" too.
-  seed:
-    value: ""
-    existingSecret: ""
-    key: log-seed
   # What the brokers know the servers by, from a Secret that is there already: a
   # `user` and its password, or without one a NATS credentials file.
   auth:

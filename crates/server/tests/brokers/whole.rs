@@ -39,7 +39,7 @@ impl Server {
             .args(["--name", name, "--zone", zone])
             .arg("--log")
             .arg(format!("{kind}://{}", brokers.servers(Way::A).join(",")))
-            .args(["--log-seed", "0123456789abcdef", "--log-replicas", "1"])
+            .args(["--log-replicas", "1"])
             .stdout(Stdio::piped());
         if let Some(file) = snapshot {
             c.arg("--snapshot").arg(file);

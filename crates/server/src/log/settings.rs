@@ -25,28 +25,16 @@ pub struct Args {
         long = "log",
         env = "OXICACHE_LOG",
         value_name = "URL",
-        requires = "log_seed",
-        value_parser = Untold(|s| s.parse::<Address>().map_err(|e| e.to_string()))
+        value_parser = Untold
     )]
     log: Option<Address>,
-    /// What keys are hashed with: 16 hexadecimal digits, drawn at random, the same
-    /// for every server and known to nobody else
-    #[arg(
-        long,
-        env = "OXICACHE_LOG_SEED",
-        hide_env_values = true,
-        value_name = "HEX",
-        requires = "log",
-        value_parser = Untold(parse_seed)
-    )]
-    log_seed: Option<u64>,
-    /// What the names of the streams or topics start with. A new seed needs another.
+    /// What the names of the streams or topics start with
     #[arg(long, env = "OXICACHE_LOG_PREFIX", default_value = "oxicache")]
     log_prefix: String,
     /// On how many brokers a log is kept that this server creates
     #[arg(long, env = "OXICACHE_LOG_REPLICAS", default_value = "3")]
     log_replicas: NonZeroUsize,
-    /// Memory for what the log could not take yet, e.g. 64M: about 16 bytes a key
+    /// Memory for keys that the log could not take yet, e.g. 64M
     #[arg(long, env = "OXICACHE_LOG_QUEUE", default_value = "64M", value_parser = parse_size)]
     log_queue: NonZeroUsize,
     /// User name at the broker
@@ -81,10 +69,9 @@ pub struct Args {
 }
 
 impl Args {
-    /// The settings, and the seed to hash keys with; `None` without a log. Reads the
-    /// files that are named.
-    pub fn read(&self) -> Result<Option<(Settings, u64)>> {
-        let (Some(address), Some(seed)) = (&self.log, self.log_seed) else {
+    /// The settings; `None` without a log. Reads the files that are named.
+    pub fn read(&self) -> Result<Option<Settings>> {
+        let Some(address) = &self.log else {
             return Ok(None);
         };
         let setup = |e: String| Error::Setup(e);
@@ -121,7 +108,7 @@ impl Args {
             tls,
             login,
         };
-        let settings = Settings {
+        Ok(Some(Settings {
             broker: match address.kafka {
                 true => Broker::Kafka(cluster),
                 false => Broker::Nats(cluster),
@@ -130,27 +117,26 @@ impl Args {
             replicas: self.log_replicas.get(),
             queue: self.log_queue.get(),
             retention: RETENTION,
-        };
-        Ok(Some((settings, seed)))
+        }))
     }
 }
 
-/// Refuses a value without showing it, as clap would: a seed with a line's end
-/// behind it is still the seed, and an address may have a password in it.
+/// Refuses an address without showing it, as clap would: it may have a password in
+/// it.
 #[derive(Clone)]
-struct Untold<T>(fn(&str) -> Result<T, String>);
+struct Untold;
 
-impl<T: Clone + Send + Sync + 'static> TypedValueParser for Untold<T> {
-    type Value = T;
+impl TypedValueParser for Untold {
+    type Value = Address;
 
     fn parse_ref(
         &self,
         cmd: &clap::Command,
         arg: Option<&clap::Arg>,
         value: &OsStr,
-    ) -> Result<T, clap::Error> {
-        let value = value.to_str().ok_or_else(|| "not UTF-8".to_string());
-        value.and_then(self.0).map_err(|e| {
+    ) -> Result<Address, clap::Error> {
+        let address = value.to_string_lossy().parse::<Address>();
+        address.map_err(|e| {
             let arg = arg.map(|a| format!(" for '{a}'")).unwrap_or_default();
             let what = format!("invalid value{arg}: {e}\n");
             clap::Error::raw(ErrorKind::ValueValidation, what).with_cmd(cmd)
@@ -158,14 +144,7 @@ impl<T: Clone + Send + Sync + 'static> TypedValueParser for Untold<T> {
     }
 }
 
-fn parse_seed(s: &str) -> Result<u64, String> {
-    let digits = s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit());
-    let seed = digits.then(|| u64::from_str_radix(s, 16).ok()).flatten();
-    seed.ok_or_else(|| "a seed is 16 hexadecimal digits, as `openssl rand -hex 8` gives".into())
-}
-
-/// How a server uses the invalidation log. All servers of a cluster need the same,
-/// and hash keys with the same seed.
+/// How a server uses the invalidation log. All servers of a cluster need the same.
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub broker: Broker,
@@ -173,7 +152,7 @@ pub struct Settings {
     pub prefix: String,
     /// On how many brokers logs are kept that this server creates.
     pub replicas: usize,
-    /// Memory for entries not sent yet, in bytes.
+    /// Memory for keys not sent yet, in bytes.
     pub queue: usize,
     /// How long entries are kept: [`RETENTION`](super::RETENTION), or less in
     /// tests.
@@ -387,20 +366,6 @@ mod tests {
             "nats://a/b",
         ] {
             assert!(parse(bad).is_err(), "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn seeds() {
-        assert_eq!(parse_seed("0123456789abcDEF"), Ok(0x0123_4567_89ab_cdef));
-        for bad in [
-            "",
-            "1",
-            "0123456789abcdeg",
-            "+123456789abcdef",
-            "0123456789abcdef0",
-        ] {
-            assert!(parse_seed(bad).is_err(), "{bad:?}");
         }
     }
 

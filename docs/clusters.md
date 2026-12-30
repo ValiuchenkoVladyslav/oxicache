@@ -78,8 +78,8 @@ from the source when it needs it.
 
 ## The invalidation log
 
-After an update a server writes the key's hash to the log, never the key or the value. Every server reads it and
-deletes what it has under that hash. There are three logs:
+After an update a server writes the key to the log, never the value. Every server reads it and deletes what it has
+under that key. There are three logs:
 
 | log | what is in it | who reads it |
 |---|---|---|
@@ -90,7 +90,7 @@ deletes what it has under that hash. There are three logs:
 Fills stay out of the general log, or zones would keep deleting each other's right copies. They are in the zone's log
 only for the server that is away: its own copy may be older than what a stand-in has stored meanwhile.
 
-**Nothing waits for it.** A `set` or `del` is answered as soon as the server has made it. Its hash goes into a queue in
+**Nothing waits for it.** A `set` or `del` is answered as soon as the server has made it. Its key goes into a queue in
 memory, where changes to the same key collapse into one. If the brokers are down the queue grows, and once it is full
 (64 MiB by default) further entries are dropped and counted.
 
@@ -102,8 +102,10 @@ compares that with what the broker has:
 - If entries were deleted before it could read them, which takes an hour, it empties its cache, as it cannot know what
   it missed.
 
-**One seed for all.** The hashes only match if all servers use the same seed. It has to stay secret, since who knows it
-can choose keys that collide. Two keys that share a hash by chance cost a miss and nothing worse.
+**Whole keys.** A hash of 8 bytes would be shorter, but it only means something to servers that hash alike. They would
+have to share a secret seed, or anyone could choose keys that collide. As the log has the keys themselves, each server
+hashes with a seed of its own that nobody has to know or set. In return, whoever can read from the brokers can read the
+keys, and a key can have at most 64 KiB less a byte, so that a broker takes the message.
 
 ### NATS or Kafka
 
@@ -112,8 +114,8 @@ Take the one you already run. If you have neither, NATS takes less CPU and tells
 | | NATS JetStream | Kafka |
 |---|---|---|
 | Until another zone has deleted a changed key | about 7 ms | about 30 ms with many updates, and [about 0.5 s with few](#kafka-and-rare-updates) |
-| CPU of each of three brokers, at 50,000 updates a second | 9 to 17 % of a core | 35 to 74 % of a core |
-| CPU of each server that reads them | 1.2 to 1.3 % of a core | 1.0 % of a core |
+| CPU of each of three brokers, at 50,000 updates a second | 4 to 8 % of a core | 21 to 39 % of a core |
+| CPU of each server that reads them | 0.7 % of a core | 0.6 % of a core |
 | Delay after the leading broker was killed | about 4 s | 10 to 15 s |
 | Traffic between zones | each server's reads may cross zones | servers can read from the broker in their own zone |
 
@@ -165,8 +167,8 @@ one for 30 seconds more. So the chart waits 45 seconds, and drains of nodes do t
 
 Some changes cannot be made one server at a time. Stop all servers for them, and start them with a new log:
 
-- a version that changes the protocol or the hash of keys, as it cannot run beside the old one;
-- a new seed or another log, as servers would not hear of each other's changes until all have it.
+- a version that changes the protocol or what is in the log, as it cannot run beside the old one;
+- another log, as servers would not hear of each other's changes until all have it.
 
 ## When an answer is lost
 
@@ -187,9 +189,9 @@ Without a log only the server itself could have the old value, so that one is as
 | Servers do not know of each other | Nothing to elect or to agree on, and any server can fail alone | Clients do the routing, and may disagree for some seconds about who is up |
 | One owner for each key, no replicas in a zone | All of a zone's memory holds different keys | A server that goes away takes its share with it, and the source gets those reads |
 | A client uses one zone only | Requests stay within a zone, and a slow or dead zone holds up nobody else | A miss goes to the source even if another zone has the key. Every zone needs memory for its own copy |
-| Updates delete and do not copy | The log carries 8-byte hashes and never your data, and no zone stores what it does not use | After a change each zone reads the source again, once for every key that is still wanted |
+| Updates delete and do not copy | The log carries keys and never values, and no zone stores what it does not use | After a change each zone reads the source again, once for every key that is still wanted |
 | No operation waits for the log | Updates are as fast as with one server, and go on while the brokers are down | A `set` that succeeded says nothing about other zones. They may serve the old value a little longer |
-| Every server reads every update | Servers keep no list of who has what, and clients can move to any zone | The work grows with updates times servers: 1.0 to 1.3 % of a core each at 50,000 a second |
+| Every server reads every update | Servers keep no list of who has what, and clients can move to any zone | The work grows with updates times servers: 0.6 to 0.7 % of a core each at 50,000 a second |
 | Fills are told from updates | Zones do not delete each other's right copies | Your code has to use leases for fills. With a plain `set` zones do delete each other's copies |
 | Start empty when in doubt | No old value comes back | Some restarts lose a cache that was still good, and the source gets the load |
 | Counters, limits and locks for each zone | They are as fast as a `get`, and work while other zones are down | A limit of 100 allows 100 in every zone, and a lock holds in one zone only |
@@ -223,7 +225,8 @@ This is why every entry should have a TTL.
 - If all zones are down, everything reaches the source.
 
 **What to watch:** `oxicache_log_up`, `oxicache_log_behind_seconds`, `oxicache_log_dropped_total` and
-`oxicache_log_foreign_total` in the [metrics](protocol.md#metrics). The last one grows if servers have different seeds.
+`oxicache_log_foreign_total` in the [metrics](protocol.md#metrics). The last one grows if servers of
+different versions share a log.
 
 ## How it is tested
 
@@ -234,4 +237,4 @@ has servers and whole zones hang, vanish and return at random, and checks that n
 TypeScript client is tested for each kind of failure by itself.
 
 Not tested: brokers that lose power rather than being killed, and clusters on more than one machine. The other numbers
-are in the [performance notes](performance.md#hashes-for-the-invalidation-log-and-what-the-log-costs-2026-12-28).
+are in the [performance notes](performance.md#what-the-invalidation-log-costs-2026-12-30).

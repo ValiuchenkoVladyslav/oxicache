@@ -2,13 +2,13 @@
 //! a key they hold a copy of has changed elsewhere.
 //!
 //! There are three logs in the broker (`nats` or `kafka`). The *general* one
-//! has the hash of every key that was updated, and all servers read it. The
-//! *zone* log has those of keys that were filled while a server of the zone was
-//! away, and the *state* log says which are; both are read within the zone. A
-//! server deletes what it reads the hash of, unless it wrote the entry itself.
+//! has every key that was updated, and all servers read it. The *zone* log has
+//! those that were filled while a server of the zone was away, and the *state*
+//! log says which are; both are read within the zone. A server deletes the keys
+//! it reads, unless it wrote the entry itself.
 //!
-//! No operation waits for any of this: a worker puts a hash in the `outbox`
-//! and goes on. One thread, `oxicache-log`, sends and reads, on a runtime of its
+//! No operation waits for any of this: a worker puts a key in the `outbox` and
+//! goes on. One thread, `oxicache-log`, sends and reads, on a runtime of its
 //! own. It does so in *sessions* (`driver`), each over one connection to the
 //! broker and ended by the first thing that goes wrong. Before a session uses
 //! anything it reads, and every second after, it compares what it has read with
@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use oxicache_core::Cache;
+use oxicache_core::{Cache, MAX_KEY};
 use parking_lot::{Condvar, Mutex};
 use tokio::runtime::Runtime;
 use tokio::sync::watch;
@@ -47,7 +47,7 @@ use settings::Names;
 
 /// How long entries are kept. A server that was away for longer starts empty.
 pub const RETENTION: Duration = Duration::from_secs(60 * 60);
-/// The memory for entries not sent yet, unless set otherwise.
+/// The memory for keys not sent yet, unless set otherwise.
 pub const DEFAULT_QUEUE: usize = 64 << 20;
 
 /// How long a starting server tries to reach the log before it starts without.
@@ -126,8 +126,9 @@ trait Session {
 
     fn read(&self, of: Of) -> impl Future<Output = Result<Self::Reading>>;
 
-    /// Write these hashes, and return once most of the brokers have them.
-    fn send(&self, to: To, hashes: &[u64]) -> impl Future<Output = Result<()>>;
+    /// Write these keys, as [`entry::keys`] reads them, and return once most of
+    /// the brokers have them.
+    fn send(&self, to: To, keys: &[u8]) -> impl Future<Output = Result<()>>;
 
     /// Write this to the state log, likewise.
     fn announce(&self, state: State) -> impl Future<Output = Result<()>>;
@@ -190,22 +191,25 @@ impl Log {
         }
     }
 
-    /// The key with this hash was changed: every other copy is wrong.
+    /// `key` was changed: every other copy is wrong.
     #[inline]
-    pub fn changed(&self, hash: u64) {
-        self.outbox.put(To::General, hash);
-    }
-
-    /// What was missing was stored under the key with this hash: other copies are
-    /// as good, but one of a server that is away may not be when it returns.
-    #[inline]
-    pub fn filled(&self, hash: u64) {
-        if self.fills.load(Relaxed) {
-            self.outbox.put(To::Zone, hash);
+    pub fn changed(&self, key: &[u8]) {
+        // No cache has a longer one.
+        if key.len() <= MAX_KEY {
+            self.outbox.put(To::General, key);
         }
     }
 
-    /// How many entries are not written yet.
+    /// What was missing was stored under `key`: other copies are as good, but one
+    /// of a server that is away may not be when it returns.
+    #[inline]
+    pub fn filled(&self, key: &[u8]) {
+        if self.logs_fills() && key.len() <= MAX_KEY {
+            self.outbox.put(To::Zone, key);
+        }
+    }
+
+    /// How many keys are not written yet.
     pub fn queued(&self) -> usize {
         self.outbox.len()
     }
@@ -217,13 +221,17 @@ impl Log {
 
     /// What was put in since the last time, of the general and of the zone log.
     #[cfg(test)]
-    pub(crate) fn logged(&self) -> [Vec<u64>; 2] {
+    pub(crate) fn logged(&self) -> [Vec<String>; 2] {
         To::ALL.map(|to| {
             let mut taken = self.outbox.take(to);
-            let mut hashes = taken.next(usize::MAX).to_vec();
-            taken.written(hashes.len());
-            hashes.sort_unstable();
-            hashes
+            let mut keys = Vec::new();
+            while !taken.is_empty() {
+                let next = entry::keys(taken.next(usize::MAX));
+                keys.extend(next.map(|k| String::from_utf8_lossy(k).into_owned()));
+                taken.written();
+            }
+            keys.sort_unstable();
+            keys
         })
     }
 
@@ -250,22 +258,22 @@ impl Log {
         );
         one(
             "oxicache_log_queued",
-            "Entries not written to the log yet",
+            "Keys not written to the log yet",
             self.queued() as u64,
         );
         one(
             "oxicache_log_dropped_total",
-            "Entries that found the queue full and will never be written",
+            "Keys that found the queue full and will never be written",
             self.outbox.dropped(),
         );
         one(
             "oxicache_log_sent_total",
-            "Entries written to the log",
+            "Keys written to the log",
             s.sent.load(Relaxed),
         );
         one(
             "oxicache_log_read_total",
-            "Entries of other servers read from the log",
+            "Keys of other servers read from the log",
             s.read.load(Relaxed),
         );
         one(
@@ -280,7 +288,7 @@ impl Log {
         );
         one(
             "oxicache_log_foreign_total",
-            "Messages ignored since another seed or version wrote them",
+            "Messages ignored since another version wrote them",
             s.foreign.load(Relaxed),
         );
         let now = entry::now();
@@ -351,26 +359,21 @@ pub struct Starting {
 }
 
 impl Starting {
-    /// Of the server `name` of `zone`, which hashes keys with `hash`.
-    pub fn new(
-        settings: Settings,
-        hash: impl Fn(&[u8]) -> u64,
-        name: &str,
-        zone: &str,
-    ) -> Result<Self> {
+    /// Of the server `name` of `zone`.
+    pub fn new(settings: Settings, name: &str, zone: &str) -> Result<Self> {
         let kind = settings.broker.kind();
         let source = format!("{kind} {} {zone} {name}", settings.prefix);
         Ok(Self {
             names: Names::new(&settings.prefix, zone)?,
-            stamp: Stamp::new(&hash, name, zone),
-            source: hash(source.as_bytes()),
+            stamp: Stamp::new(name, zone),
+            source: entry::number(&source),
             settings,
         })
     }
 
     /// Look at the log before this server takes part in it. Fails if it must not:
-    /// the log is not set up as it has to be, or has entries made with another
-    /// seed. A log that cannot be reached is no failure.
+    /// the log is not set up as it has to be, or another version writes to it. A
+    /// log that cannot be reached is no failure.
     ///
     /// `note` is what a snapshot was kept with. Returns where to read on from if
     /// that snapshot is still good: the zone knows this server to be away, and all
@@ -568,7 +571,7 @@ impl Following {
         let lost = outbox.len();
         if lost > 0 {
             error!(
-                entries = lost,
+                keys = lost,
                 "not all could be written to the invalidation log: other servers keep old values"
             );
         }

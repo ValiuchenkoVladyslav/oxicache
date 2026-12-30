@@ -174,7 +174,7 @@ pub struct Retired {
 impl Retired {
     #[inline]
     fn one(e: &Entry) -> Self {
-        // Not the value alone: a key can be megabytes.
+        // Not the value alone: a key can be as long.
         if e.klen() + e.value_len() < NT_MIN {
             Self {
                 small: 1,
@@ -264,8 +264,10 @@ const SLOT_BITS: u32 = 24;
 const SLOT_MASK: u64 = (1 << SLOT_BITS) - 1;
 /// Bits of [`Header::klen`] that hold the key's length; the byte above
 /// holds the early refresh code.
-const KEY_BITS: u32 = 24;
-/// Longest key an entry takes: 16 MiB less a byte.
+const KEY_BITS: u32 = 16;
+/// Longest key an entry takes: 64 KiB less a byte. The header had room for more,
+/// but servers tell each other which keys have changed, and no broker takes a
+/// message of any length.
 pub const MAX_KEY: usize = (1 << KEY_BITS) - 1;
 /// Values at least this long are copied with non-temporal stores: their
 /// destination is a cold, recycled chunk, and streaming past the cache
@@ -612,7 +614,7 @@ impl std::fmt::Debug for Vacant {
 pub fn check_fits(key: &[u8], len: usize, capacity: usize) -> Result<(), TooLarge> {
     // Most are far from any limit, which takes no exact cost to see: a chunk
     // is less than `STEP` longer than what is in it, or than the shortest.
-    const { assert!(slab::MAX_SLAB <= MAX_KEY && slab::MAX_SLAB <= u32::MAX as usize) };
+    const { assert!(slab::MAX_SLAB - HEADER <= MAX_KEY && slab::MAX_SLAB <= u32::MAX as usize) };
     let size = key.len().saturating_add(len);
     if size <= slab::MAX_SLAB - HEADER && size + SLACK <= capacity {
         return Ok(());
@@ -2765,32 +2767,6 @@ impl Shard {
         self.take(&mut q)
     }
 
-    /// Remove whatever has one of `hashes`, in one hold of the mutex, and
-    /// cancel their leases: how many entries were live, and what was retired.
-    /// Keep runs short, as for [`store_many`](Self::store_many).
-    pub fn del_hashes(
-        &self,
-        hashes: impl IntoIterator<Item = u64>,
-        mut now: impl FnMut() -> u64,
-        guard: &Guard,
-    ) -> (usize, Retired) {
-        let mut q = self.q.lock();
-        let (mut removed, mut live) = (false, 0);
-        for hash in hashes {
-            q.leases.cancel(hash);
-            while let Some(e) = self.index.remove_hash(&mut q.w, hash, guard) {
-                let is_live = !e.expired_by(&mut now);
-                q.deleted(e, is_live, guard);
-                removed = true;
-                live += usize::from(is_live);
-            }
-        }
-        if removed {
-            q.maybe_compact();
-        }
-        (live, self.take(&mut q))
-    }
-
     /// Cancel every lease there is.
     pub fn cancel_leases(&self) {
         self.q.lock().leases.cancel_all();
@@ -4460,7 +4436,7 @@ mod tests {
     fn a_long_key_is_a_large_retirement() {
         let s = Shard::new(16 << 20);
         let g = epoch::pin();
-        let k = vec![b'k'; 2 << 20];
+        let k = vec![b'k'; MAX_KEY];
         s.set(&k, b"v", h(&k), 0, || 1, &g);
         let r = s.set(&k, b"w", h(&k), 0, || 1, &g);
         assert_eq!((r.small, r.large), (0, 1));

@@ -683,14 +683,13 @@ fn nothing_to_save() {
     assert!(load(&d, 1 << 20, 2).is_empty());
 }
 
-/// A counter is written as the value it has, whichever way its record goes,
-/// and counted on from after.
+/// A counter is written as the value it has, and counted on from after.
 #[test]
 fn counters_are_saved_as_their_values() {
     let _alone = TESTS.lock();
     let d = Dir::new("counters");
     let c = Cache::for_tests(16 << 20, 1);
-    let long = vec![b'k'; CHUNK + 3];
+    let long = vec![b'k'; crate::MAX_KEY];
     let counters = [
         (&b"a"[..], 1),
         (b"bb", 300),

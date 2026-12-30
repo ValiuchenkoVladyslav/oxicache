@@ -30,7 +30,7 @@ struct Logged {
 impl Logged {
     fn start(broker: &Memory, name: &str, zone: &str) -> Self {
         let n = |n: usize| n.try_into().unwrap();
-        let cache = Arc::new(Cache::with_seed(n(4 << 20), n(2), 7));
+        let cache = Arc::new(Cache::new(n(4 << 20), n(2)));
         let settings = Settings {
             broker: Broker::Memory(broker.clone()),
             prefix: "t".into(),
@@ -38,7 +38,7 @@ impl Logged {
             queue: 1 << 20,
             retention: RETENTION,
         };
-        let starting = Starting::new(settings, |k| cache.hash(k), name, zone).unwrap();
+        let starting = Starting::new(settings, name, zone).unwrap();
         let following = starting.follow(&cache, None).unwrap();
         let opts = Options::new("t").log(Some(following.log()));
         let served = Served::bind(any(), name, zone, opts, cache);

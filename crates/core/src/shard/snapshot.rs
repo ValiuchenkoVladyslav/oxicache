@@ -567,15 +567,11 @@ impl<'a> Out<'a> {
             head.extend_from_slice(&(len as u64).to_le_bytes());
             head.extend_from_slice(&record);
             head.extend_from_slice(key);
-            if let Value::Number(n) = value {
-                head.extend_from_slice(&n);
-            }
             let mut crc = Crc::new();
             crc.update(&head[CRC..]);
             let at = self.to.place(HEAD + len);
-            if let Value::Bytes(_) = value {
-                self.long_value(e, at + head.len() as u64, &mut crc);
-            }
+            // No number, or its key would be far too long.
+            self.long_value(e, at + head.len() as u64, &mut crc);
             head[..CRC].copy_from_slice(&crc.finalize().to_le_bytes());
             self.to.write(&head, at);
             return;

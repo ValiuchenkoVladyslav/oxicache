@@ -20,10 +20,8 @@ helm install cache charts/oxicache \
   --set image.repository=registry.example.com/oxicache --set image.tag=0.1.0 \
   --set token.value=s3cret --set replicas=3 --set capacity=4G \
   --set 'zones={eu-1a,eu-1b}' --set zoneNodeLabel=topology.kubernetes.io/zone \
-  --set log.url=nats://nats.nats:4222 --set-string log.seed.value=$(openssl rand -hex 8)
+  --set log.url=nats://nats.nats:4222
 ```
-
-Keep the seed: an upgrade needs the same one.
 
 ## Clients
 
@@ -92,8 +90,8 @@ helm upgrade cache charts/oxicache --reuse-values --set image.tag=0.2.0
   they do, and calls fail. Keep at least the two in each that are the default. The same happens with a `min_up`
   of the clients as high as `replicas`.
 - **`--wait`** waits for all of them: give it a `--timeout` of about a minute for each server of a zone.
-- **What must not be mixed.** If the release notes say that the protocol or the hash of keys has changed,
-  old and new servers cannot run side by side. Then stop them all, wait until no pod is left, and start again
+- **What must not be mixed.** If the release notes say that the protocol or the log has changed, old and
+  new servers cannot run side by side. Then stop them all, wait until no pod is left, and start again
   with a new log:
 
   ```sh
@@ -104,10 +102,8 @@ helm upgrade cache charts/oxicache --reuse-values --set image.tag=0.2.0
   helm upgrade cache charts/oxicache --reuse-values --set replicas=3 --set image.tag=0.3.0 --set log.prefix=oxicache2
   ```
 
-- **A new seed** goes the same way, as servers with different seeds cannot share a log: one that starts and
-  finds another in the log refuses to. A snapshot of before is not used.
-- **Another log** does too: a new `log.prefix`, or a `log.url` with the brokers of another cluster. In an
-  ordinary upgrade servers with the old and with the new one run side by side. They do not hear of each
+- **Another log** goes the same way: a new `log.prefix`, or a `log.url` with the brokers of another cluster. In
+  an ordinary upgrade servers with the old and with the new one run side by side. They do not hear of each
   other's changes, and keep old values.
 - **A new token.** A client has one token, and does not start while a server refuses it. Upgrade the release,
   delete all of its pods at once, and restart the clients with the new token. Until then their calls fail.

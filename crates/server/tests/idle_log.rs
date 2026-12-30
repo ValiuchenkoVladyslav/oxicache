@@ -12,7 +12,7 @@ const SMALL: u32 = 4000;
 
 fn server(broker: &memory::Broker, name: &str) -> (Arc<Cache>, Following) {
     let n = |n| NonZeroUsize::new(n).unwrap();
-    let cache = Arc::new(Cache::with_seed(n(64 << 20), n(1), 7));
+    let cache = Arc::new(Cache::new(n(64 << 20), n(1)));
     let settings = Settings {
         broker: Broker::Memory(broker.clone()),
         prefix: "t".into(),
@@ -20,7 +20,7 @@ fn server(broker: &memory::Broker, name: &str) -> (Arc<Cache>, Following) {
         queue: 1 << 20,
         retention: RETENTION,
     };
-    let starting = Starting::new(settings, |k| cache.hash(k), name, "z").unwrap();
+    let starting = Starting::new(settings, name, "z").unwrap();
     starting.check(None).unwrap();
     let following = starting.follow(&cache, None).unwrap();
     (cache, following)
@@ -44,7 +44,7 @@ fn what_the_log_removed_last_is_freed() {
     oxicache_core::flush_thread_cache();
     assert!(large_bytes() >= 8 << 20);
     for key in &keys {
-        writer.log().changed(cache.hash(key));
+        writer.log().changed(key);
     }
     let start = Instant::now();
     let late = |since: Instant| since.elapsed() > Duration::from_secs(10);

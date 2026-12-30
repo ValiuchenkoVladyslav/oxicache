@@ -188,11 +188,11 @@ mod tests {
         let cache = Cache::for_tests(1 << 20, 1);
         let limit = ConnLimit::new(std::num::NonZeroUsize::MIN);
         let log = Log::for_tests(true);
-        log.changed(1);
+        log.changed(b"k");
         let metrics = Metrics::new();
         let all = metrics.render(&cache, &limit, Some(&log));
         for lines in [
-            "# HELP oxicache_log_queued Entries not written to the log yet\n\
+            "# HELP oxicache_log_queued Keys not written to the log yet\n\
              # TYPE oxicache_log_queued gauge\n\
              oxicache_log_queued 1\n",
             "# TYPE oxicache_log_behind_seconds gauge\n\

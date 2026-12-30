@@ -1,25 +1,21 @@
 //! Servers that share logs within this process, without their front ends.
 
-use std::num::NonZeroUsize;
-
 use super::*;
 use crate::log::memory::Broker as Memory;
-
-const SEED: u64 = 7;
 
 fn settings(broker: &Memory) -> Settings {
     Settings {
         broker: Broker::Memory(broker.clone()),
         prefix: "t".into(),
         replicas: 1,
-        queue: 1 << 20,
+        queue: DEFAULT_QUEUE,
         retention: RETENTION,
     }
 }
 
-fn cache(seed: u64) -> Arc<Cache> {
-    let n = |n| NonZeroUsize::new(n).unwrap();
-    Arc::new(Cache::with_seed(n(4 << 20), n(2), seed))
+/// Each hashes keys in its own way.
+fn cache() -> Arc<Cache> {
+    Arc::new(Cache::for_tests(4 << 20, 2))
 }
 
 struct Server {
@@ -27,15 +23,22 @@ struct Server {
     following: Following,
 }
 
-fn starting(settings: Settings, cache: &Cache, name: &str, zone: &str) -> Starting {
-    Starting::new(settings, |k| cache.hash(k), name, zone).unwrap()
+fn starting(settings: Settings, name: &str, zone: &str) -> Starting {
+    Starting::new(settings, name, zone).unwrap()
+}
+
+/// An entry of the server `name` of zone z1, that says `keys` were changed.
+fn entry_of(name: &str, keys: &[&str]) -> Vec<u8> {
+    let mut b = Stamp::new(name, "z1").encode().to_vec();
+    keys.iter().for_each(|k| entry::push(&mut b, k.as_bytes()));
+    b
 }
 
 impl Server {
     /// One that starts empty, and is ready.
     fn start(broker: &Memory, name: &str, zone: &str) -> Self {
-        let cache = cache(SEED);
-        let starting = starting(settings(broker), &cache, name, zone);
+        let cache = cache();
+        let starting = starting(settings(broker), name, zone);
         assert_eq!(starting.check(None).unwrap(), None);
         let following = starting.follow(&cache, None).unwrap();
         following.back();
@@ -51,12 +54,12 @@ impl Server {
 
     fn set(&self, key: &str, value: &str) {
         self.cache.set(key.as_bytes(), value.as_bytes()).unwrap();
-        self.log().changed(self.cache.hash(key.as_bytes()));
+        self.log().changed(key.as_bytes());
     }
 
     fn fill(&self, key: &str, value: &str) {
         self.cache.set(key.as_bytes(), value.as_bytes()).unwrap();
-        self.log().filled(self.cache.hash(key.as_bytes()));
+        self.log().filled(key.as_bytes());
     }
 
     fn has(&self, key: &str) -> bool {
@@ -129,8 +132,7 @@ fn a_server_hears_its_namesake_in_another_zone() {
         assert!(one.has("k"), "what it wrote itself is no news to it");
     }
     // Nor are two names alike that only read so when put together.
-    let hash = |k: &[u8]| a.cache.hash(k);
-    assert_ne!(Stamp::new(hash, "b", "z:a"), Stamp::new(hash, "a:b", "z"));
+    assert_ne!(Stamp::new("b", "z:a"), Stamp::new("a:b", "z"));
 }
 
 #[test]
@@ -249,10 +251,7 @@ fn older_data_is_read_again() {
     broker.go_back(3);
     b.hold(&["x0", "x1", "x2", "x3", "y"]);
     for i in 0..4 {
-        let mut body = a.following.shared.stamp.encode().to_vec();
-        let hash = a.cache.hash(format!("x{i}").as_bytes());
-        body.extend_from_slice(&hash.to_le_bytes());
-        broker.write("t-general", body);
+        broker.write("t-general", entry_of("a", &[&format!("x{i}")]));
     }
     broker.set_down(false);
     soon("all four", || (0..4).all(|i| !b.has(&format!("x{i}"))));
@@ -274,8 +273,7 @@ fn what_expired_unread_empties_the_cache() {
     assert!(b.has("other"));
 
     broker.set_down(true);
-    let body = a.following.shared.stamp.encode().to_vec();
-    broker.write("t-general", body);
+    broker.write("t-general", entry_of("a", &[]));
     broker.expire();
     broker.set_down(false);
     soon("emptied", || !b.has("other"));
@@ -290,18 +288,16 @@ fn what_is_written_while_the_cache_is_emptied_is_not_missed() {
     let broker = Memory::new();
     let b = Server::start(&broker, "b", "z1");
     b.hold(&["first", "other"]);
-    let stamp = Stamp::new(|k| b.cache.hash(k), "a", "z1").encode();
-    let entry = move |hash: u64| [&stamp[..], &hash.to_le_bytes()].concat();
-    broker.write("t-general", entry(b.cache.hash(b"first")));
+    broker.write("t-general", entry_of("a", &["first"]));
     soon("read", || !b.has("first"));
     broker.set_down(true);
-    broker.write("t-general", entry(0));
+    broker.write("t-general", entry_of("a", &["nothing"]));
     broker.expire();
     // Another server changes a key that this one has just stored.
     let (cache, to) = (b.cache.clone(), broker.clone());
     broker.at_end(move || {
         cache.set(b"k", b"old").unwrap();
-        to.write("t-general", entry(cache.hash(b"k")));
+        to.write("t-general", entry_of("a", &["k"]));
     });
     broker.set_down(false);
     soon("emptied", || !b.has("other"));
@@ -312,31 +308,29 @@ fn what_is_written_while_the_cache_is_emptied_is_not_missed() {
 fn a_full_queue_drops_and_counts() {
     let broker = Memory::new();
     broker.set_down(true);
-    let cache = cache(SEED);
     let mut settings = settings(&broker);
     settings.queue = 16 << 10;
-    let starting = starting(settings, &cache, "a", "z1");
-    let following = starting.follow(&cache, None).unwrap();
-    let log = following.log();
+    let following = starting(settings, "a", "z1").follow(&cache(), None);
+    let log = following.unwrap().log();
     for i in 0..10_000u64 {
-        log.changed(cache.hash(&i.to_le_bytes()));
+        log.changed(&i.to_le_bytes());
     }
     let (kept, dropped) = (log.outbox.len() as u64, log.outbox.dropped());
     assert_eq!(kept + dropped, 10_000);
-    assert!((800..=1024).contains(&kept), "{kept}");
+    // Some 18 bytes each.
+    assert!((800..=910).contains(&kept), "{kept}");
 }
 
 #[test]
-fn entries_of_another_seed() {
+fn entries_of_another_version() {
     let broker = Memory::new();
     let a = Server::start(&broker, "a", "z1");
     let b = Server::start(&broker, "b", "z1");
     // One that runs ignores them.
     a.hold(&["k"]);
-    let foreign = Stamp::new(|k| cache(SEED + 1).hash(k), "c", "z1");
-    let mut body = foreign.encode().to_vec();
-    body.extend_from_slice(&a.cache.hash(b"k").to_le_bytes());
-    broker.write("t-general", body);
+    let mut foreign = entry_of("c", &["k"]);
+    foreign[0] += 1;
+    broker.write("t-general", foreign.clone());
     broker.write("t-general", b"no entry".to_vec());
     soon("counted", || a.log().stats.foreign.load(Relaxed) == 2);
     b.set("other", "1");
@@ -346,13 +340,33 @@ fn entries_of_another_seed() {
     // One that starts does not get that far, whichever log they are in.
     for log in ["t-general", "t-zone-z1", "t-state-z1"] {
         let broker = Memory::new();
-        broker.write(log, foreign.encode().to_vec());
-        broker.write("t-state-z2", foreign.encode().to_vec());
-        let cache = cache(SEED);
-        let check = |zone| starting(settings(&broker), &cache, "a", zone).check(None);
+        broker.write(log, foreign.clone());
+        broker.write("t-state-z2", foreign.clone());
+        let check = |zone| starting(settings(&broker), "a", zone).check(None);
         assert!(matches!(check("z1"), Err(Error::Setup(_))), "{log}");
         assert_eq!(check("z3").is_ok(), log != "t-general");
     }
+}
+
+/// Of any length that a cache takes, and more of them than a message does.
+#[test]
+fn long_keys_are_told_of() {
+    let broker = Memory::new();
+    let a = Server::start(&broker, "a", "z1");
+    let b = Server::start(&broker, "b", "z2");
+    let keys: Vec<_> = (0..20).map(|i| format!("{i:0>65535}")).collect();
+    let too_long = "k".repeat(MAX_KEY + 1);
+    for key in &keys {
+        b.hold(&[key]);
+        a.log().changed(key.as_bytes());
+        a.log().changed(too_long.as_bytes());
+    }
+    soon("all gone", || !keys.iter().any(|k| b.has(k)));
+    assert_eq!(b.log().stats.read.load(Relaxed), 20);
+    let entries = broker.entries("t-general");
+    assert!(entries.len() >= 5);
+    let most = Stamp::LEN + outbox::MOST_BYTES;
+    assert!(entries.iter().all(|e| e.len() <= most));
 }
 
 /// `s` leaves with its cache, and returns when `f` is done. How it does: with the
@@ -364,11 +378,11 @@ fn restart(broker: &Memory, s: Server, name: &str, f: impl FnOnce()) -> (Server,
     // Stands for the snapshot: nobody else has it any more.
     assert_eq!(Arc::strong_count(&cache), 1);
     f();
-    let starting = starting(settings(broker), &cache, name, "z1");
+    let starting = starting(settings(broker), name, "z1");
     let from = starting.check(Some(&note)).unwrap();
     let (cache, kept) = match from {
         Some(_) => (cache, true),
-        None => (self::cache(SEED), false),
+        None => (self::cache(), false),
     };
     let following = starting.follow(&cache, from).unwrap();
     (Server { cache, following }, kept)
@@ -427,8 +441,7 @@ fn a_server_returns_empty() {
     let a = Server::start(&broker, "a", "z1");
     let (_, kept) = restart(&broker, a, "b", || ());
     assert!(!kept);
-    let empty = cache(SEED);
-    let start = starting(settings(&broker), &empty, "a", "z1");
+    let start = starting(settings(&broker), "a", "z1");
     assert_eq!(start.check(Some(b"")).unwrap(), None);
 
     // Others take it to be there.
@@ -442,12 +455,11 @@ fn a_server_returns_empty() {
 fn a_server_starts_and_leaves_without_the_log() {
     let broker = Memory::new();
     broker.set_down(true);
-    let cache = cache(SEED);
-    let starting = starting(settings(&broker), &cache, "a", "z1");
+    let starting = starting(settings(&broker), "a", "z1");
     let start = Instant::now();
     assert_eq!(starting.check(None).unwrap(), None);
     assert!(start.elapsed() < REACH + Duration::from_secs(1));
-    let following = starting.follow(&cache, None).unwrap();
+    let following = starting.follow(&cache(), None).unwrap();
     following.back();
     let log = following.log();
     assert!(log.logs_fills(), "who knows");

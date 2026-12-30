@@ -338,23 +338,18 @@ zone. `del` of it frees it in every zone.
 ### The invalidation log
 
 Servers write what changed to **NATS JetStream** (2.11 or later) or **Kafka** (3.0 or later), and each
-deletes what others have changed. It is hashes of keys, never a key or a value.
+deletes what others have changed. It is keys, never a value.
 
 ```sh
-openssl rand -hex 8   # once, for all servers
-```
-
-```sh
-oxicache-server --zone eu-1a --log nats://nats-0:4222,nats-1:4222,nats-2:4222 --log-seed 5f1c09b2e44d7a10
+oxicache-server --zone eu-1a --log nats://nats-0:4222,nats-1:4222,nats-2:4222
 ```
 
 | flag | variable | default | meaning |
 |---|---|---|---|
 | `--log` | `OXICACHE_LOG` | off | some of the brokers: `nats://` or `kafka://`, or with TLS `nats+tls://` or `kafka+tls://` |
-| `--log-seed` | `OXICACHE_LOG_SEED` | required | what keys are hashed with: 16 hexadecimal digits, the same for every server |
 | `--log-prefix` | `OXICACHE_LOG_PREFIX` | `oxicache` | what the names of the streams or topics start with |
 | `--log-replicas` | `OXICACHE_LOG_REPLICAS` | `3` | on how many brokers the servers keep the logs they create |
-| `--log-queue` | `OXICACHE_LOG_QUEUE` | `64M` | memory, within the capacity, for what the log cannot take yet: about 16 bytes a key |
+| `--log-queue` | `OXICACHE_LOG_QUEUE` | `64M` | memory, within the capacity, for what the log cannot take yet: each key and 10 bytes |
 | `--log-user`, `--log-password` | `OXICACHE_LOG_USER`, `OXICACHE_LOG_PASSWORD` | off | how to log in |
 | `--log-sasl` | `OXICACHE_LOG_SASL` | `scram-sha-512` | how Kafka is shown the password; also `scram-sha-256` or `plain` |
 | `--log-credentials` | `OXICACHE_LOG_CREDENTIALS` | off | a NATS credentials file, in place of a user |
@@ -362,21 +357,22 @@ oxicache-server --zone eu-1a --log nats://nats-0:4222,nats-1:4222,nats-2:4222 --
 | `--log-cert` | `OXICACHE_LOG_CERT` | off | PEM with a certificate and its key to show to the broker |
 
 - **Brokers.** Run at least three. Servers create the streams or topics, and refuse to start with one that is
-  set up in a way that loses entries, such as by size.
+  set up in a way that loses entries, such as by size. NATS needs a `max_payload` of at least 257 KiB, and
+  Kafka a `max.message.bytes` of 512 KiB: by default both have more.
+- **Keys can be read** by whoever can read from the brokers, for an hour or longer. If they have names or
+  addresses in them, use TLS and a login there too.
 - **Kafka and zones.** Give each broker the zone it is in as its `broker.rack`, by the name the servers have
   for it, and `org.apache.kafka.common.replica.RackAwareReplicaSelector` as its `replica.selector.class`.
   Servers then read from a broker in their own zone. Set `replica.fetch.wait.max.ms` to 50 as well, or a change
   takes [half a second](docs/clusters.md#kafka-and-rare-updates) to reach other zones when there are few.
-- **The seed** is a secret: with it someone could choose keys that collide. To change it, stop all servers
-  and start them with another `--log-prefix`. One that finds another seed in the log refuses to start.
-- **Another log,** by its prefix or in other brokers, is also for all servers at once. Those with different logs
+- **Another log,** by its prefix or in other brokers, is for all servers at once. Those with different logs
   do not hear of each other's changes.
-- **When the log is down,** servers go on. What changes meanwhile waits in the queue: 64 MiB take about
-  7 minutes of 10,000 different keys a second. Zones differ until the log is back, and longer for what the
-  queue had no room for.
+- **When the log is down,** servers go on. What changes meanwhile waits in the queue: with 10,000 different
+  keys of 30 bytes a second, 64 MiB last almost 3 minutes. Zones differ until the log is back, and longer for
+  what the queue had no room for.
 - **What to watch:** `oxicache_log_up`, `oxicache_log_behind_seconds`, `oxicache_log_dropped_total` and
-  `oxicache_log_foreign_total` in [`/metrics`](docs/protocol.md#metrics). The last one grows if servers have
-  different seeds.
+  `oxicache_log_foreign_total` in [`/metrics`](docs/protocol.md#metrics). The last one grows if
+  servers of different versions share a log.
 
 A single zone can do without a log. Then a stand-in keeps what it stored while the owner was away: if the
 owner goes away again, clients can read those old values until their TTL ends.

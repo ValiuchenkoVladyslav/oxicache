@@ -1,49 +1,48 @@
 //! What is written to the logs, and what of them a snapshot is kept with.
 //!
 //! All of it is little-endian. An entry starts with a [`Stamp`]: how it is
-//! written, a few bytes of the hash of a fixed text, by which a server knows
-//! that it was made with its own seed, and who wrote it. Then come the hashes
-//! of keys, or in the state log a byte that says whether the writer is away. The
-//! two together are an entry's *body*.
+//! written and who wrote it. Then come keys, each behind its length, or in the
+//! state log a byte that says whether the writer is away. The two together are
+//! an entry's *body*.
 
 use std::ops::{Index, IndexMut};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use oxicache_core::MAX_KEY;
+use rapidhash::v3::rapidhash_v3;
+
 use super::outbox::To;
 
-/// How entries are written, and what the hashes in them are.
-const VERSION: u8 = 1;
+/// How entries are written.
+const VERSION: u8 = 2;
 
-/// Its hash tells seeds and hash functions apart.
-const FIXED_TEXT: &[u8] = b"oxicache invalidation log";
+/// A number for `text` that is the same on every server, and another for other
+/// texts.
+pub fn number(text: &str) -> u64 {
+    rapidhash_v3(text.as_bytes())
+}
 
-/// Who writes with which seed: what every entry of a server starts with.
+/// Who writes: what every entry of a server starts with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stamp {
-    /// Of the hash of [`FIXED_TEXT`].
-    pub check: [u8; 4],
-    /// The hash of the server's zone and name.
+    /// The [`number`] of the server's zone and name.
     pub writer: u64,
 }
 
 impl Stamp {
-    pub const LEN: usize = 1 + 4 + 8;
+    pub const LEN: usize = 1 + 8;
 
-    /// Of the server `name` of `zone`, which hashes with `hash`. Another zone may
-    /// have one of the same name.
-    pub fn new(hash: impl Fn(&[u8]) -> u64, name: &str, zone: &str) -> Self {
-        let [a, b, c, d, ..] = hash(FIXED_TEXT).to_le_bytes();
+    /// Of the server `name` of `zone`: another zone may have one of the same name.
+    pub fn new(name: &str, zone: &str) -> Self {
+        // Neither has a space in it.
         Self {
-            check: [a, b, c, d],
-            // Neither has a space in it.
-            writer: hash(format!("{zone} {name}").as_bytes()),
+            writer: number(&format!("{zone} {name}")),
         }
     }
 
     pub fn encode(&self) -> [u8; Self::LEN] {
         let mut b = [VERSION; Self::LEN];
-        b[1..5].copy_from_slice(&self.check);
-        b[5..].copy_from_slice(&self.writer.to_le_bytes());
+        b[1..].copy_from_slice(&self.writer.to_le_bytes());
         b
     }
 
@@ -51,17 +50,41 @@ impl Stamp {
     /// of this version wrote.
     pub fn decode(b: &[u8]) -> Option<(Self, &[u8])> {
         let (head, rest) = b.split_first_chunk::<{ Self::LEN }>()?;
-        let stamp = Self {
-            check: head[1..5].try_into().expect("four bytes"),
-            writer: u64::from_le_bytes(head[5..].try_into().expect("eight bytes")),
-        };
-        (head[0] == VERSION).then_some((stamp, rest))
+        let writer = u64::from_le_bytes(head[1..].try_into().expect("eight bytes"));
+        (head[0] == VERSION).then_some((Self { writer }, rest))
     }
 }
 
-/// The hashes in `b`, which follow a [`Stamp`].
-pub fn hashes(b: &[u8]) -> impl Iterator<Item = u64> + '_ {
-    b.as_chunks::<8>().0.iter().map(|h| u64::from_le_bytes(*h))
+/// What comes before a key: its length.
+const PREFIX: usize = size_of::<u16>();
+const _: () = assert!(MAX_KEY <= u16::MAX as usize);
+
+/// The bytes that `key` takes.
+pub fn len_of(key: &[u8]) -> usize {
+    PREFIX + key.len()
+}
+
+/// Append `key` to `b`. No longer one is in any cache than [`MAX_KEY`].
+#[inline]
+pub fn push(b: &mut Vec<u8>, key: &[u8]) {
+    b.extend_from_slice(&(key.len() as u16).to_le_bytes());
+    b.extend_from_slice(key);
+}
+
+/// The key that `b` starts with and what follows it; `None` if it has none.
+#[inline]
+pub fn split(b: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (len, rest) = b.split_first_chunk::<PREFIX>()?;
+    rest.split_at_checked(u16::from_le_bytes(*len).into())
+}
+
+/// The keys in `b`, which follow a [`Stamp`] there.
+pub fn keys(mut b: &[u8]) -> impl Iterator<Item = &[u8]> {
+    std::iter::from_fn(move || {
+        let (key, rest) = split(b)?;
+        b = rest;
+        Some(key)
+    })
 }
 
 /// What a server says of itself to the others of its zone.
@@ -164,15 +187,17 @@ impl Marks {
     }
 
     pub fn decode(b: &[u8], source: u64) -> Option<Self> {
-        let words: Vec<u64> = hashes(b).collect();
-        let &[of, general, general_time, zone, zone_time] = &words[..] else {
+        let (words, []) = b.as_chunks::<8>() else {
+            return None;
+        };
+        let &[of, general, general_time, zone, zone_time] = words else {
             return None;
         };
         let mark = |next, time| Mark {
-            next: (next != u64::MAX).then_some(next),
-            time,
+            next: Some(u64::from_le_bytes(next)).filter(|n| *n != u64::MAX),
+            time: u64::from_le_bytes(time),
         };
-        (b.len() == Self::LEN && of == source).then_some(Self {
+        (u64::from_le_bytes(of) == source).then_some(Self {
             general: mark(general, general_time),
             zone: mark(zone, zone_time),
         })
@@ -199,19 +224,21 @@ mod tests {
 
     #[test]
     fn stamps_come_back_as_they_were() {
-        let hash = |b: &[u8]| {
-            b.iter()
-                .fold(7, |h: u64, &b| h.wrapping_mul(31).wrapping_add(b.into()))
-        };
-        let stamp = Stamp::new(hash, "cache-0", "eu");
-        assert_ne!(stamp, Stamp::new(hash, "cache-1", "eu"));
+        let stamp = Stamp::new("cache-0", "eu");
+        assert_ne!(stamp, Stamp::new("cache-1", "eu"));
+        // The same on every machine, or a server would not know its own.
+        assert_eq!(stamp.writer, 9_384_430_902_866_124_448);
         let mut b = stamp.encode().to_vec();
-        b.extend_from_slice(&5u64.to_le_bytes());
-        b.extend_from_slice(&6u64.to_le_bytes());
+        let written = [&b"user:1"[..], b"", &[b'k'; MAX_KEY]];
+        written.iter().for_each(|key| push(&mut b, key));
         let (read, rest) = Stamp::decode(&b).unwrap();
         assert_eq!(read, stamp);
-        assert_eq!(hashes(rest).collect::<Vec<_>>(), [5, 6]);
-        assert_eq!(Stamp::decode(&b[..12]), None);
+        assert!(keys(rest).eq(written));
+        assert_eq!(rest.len(), written.map(len_of).iter().sum::<usize>());
+        // One that is cut off is none.
+        assert_eq!(keys(&rest[..rest.len() - 1]).count(), 2);
+        assert_eq!(keys(&rest[..9]).count(), 1);
+        assert_eq!(Stamp::decode(&b[..8]), None);
         b[0] = VERSION + 1;
         assert_eq!(Stamp::decode(&b), None);
         for state in [State::Expired, State::Away, State::Back] {
@@ -231,6 +258,7 @@ mod tests {
         assert_eq!(Marks::decode(&b, 77), Some(marks));
         assert_eq!(Marks::decode(&b, 78), None);
         assert_eq!(Marks::decode(&b[1..], 77), None);
+        assert_eq!(Marks::decode(&b[..32], 77), None);
         assert_eq!(Marks::decode(&[], 77), None);
     }
 }

@@ -270,6 +270,17 @@ impl Cluster {
         self.start_all();
     }
 
+    /// Start the brokers again with this in their configuration. Ends them.
+    pub fn configure(&mut self, line: &str) {
+        self.stop_all();
+        for i in 0..self.nodes.len() {
+            let file = self.dir.join(format!("{i}/config"));
+            let config = std::fs::read_to_string(&file).unwrap();
+            std::fs::write(&file, format!("{config}\n{line}\n")).unwrap();
+        }
+        self.start_all();
+    }
+
     fn stop_all(&mut self) {
         (0..self.nodes.len()).for_each(|i| self.signal(i, "-TERM"));
         for n in &mut self.nodes {

@@ -33,7 +33,6 @@ fn cmd(args: &[&str], env: &[(&str, &str)]) -> Command {
         .env_remove("OXICACHE_SNAPSHOT")
         .env_remove("OXICACHE_NAME")
         .env_remove("OXICACHE_LOG")
-        .env_remove("OXICACHE_LOG_SEED")
         .env_remove("OXICACHE_LOG_PREFIX")
         .env_remove("OXICACHE_LOG_REPLICAS")
         .env_remove("OXICACHE_LOG_QUEUE")
@@ -310,36 +309,26 @@ fn a_snapshot_of_another_version_is_not_loaded() {
 /// What the log is told by flags and by variables, and what does not go together.
 #[test]
 fn the_log_needs_all_its_settings() {
-    let seed = ["--log-seed", "0123456789abcdef"];
-    let nats = ["--log", "nats://127.0.0.1:1"];
     let args = |more: &[&'static str]| [&["--token", "t"][..], more].concat();
     let refused = |more: &[&'static str], what: &str| {
         let err = usage_error(&args(more), &[]);
         assert!(err.contains(what), "{more:?}: {err}");
     };
-    refused(&nats, "--log-seed");
-    refused(&seed, "--log ");
-    refused(&["--log", "redis://a:1", seed[0], seed[1]], "--log <URL>");
-    refused(
-        &[nats[0], nats[1], "--log-seed", "123"],
-        "openssl rand -hex 8",
-    );
-    // Not even one that is refused is for the log of an orchestrator to show.
-    let at = ("OXICACHE_LOG", "nats://u:hunter2@a:1");
-    let own = ("OXICACHE_LOG_SEED", "feedfeedfeedfeed\n");
-    for (env, what) in [([at, own], "--log <URL>"), ([own, own], "--log-seed <HEX>")] {
-        let err = usage_error(&args(&[]), &env);
-        assert!(err.contains(what), "{err}");
-        assert!(!err.contains("hunter2") && !err.contains("feed"), "{err}");
-    }
-    let log = [nats, seed].concat();
+    refused(&["--log-ca", "ca.pem"], "--log ");
+    refused(&["--log", "redis://a:1"], "--log <URL>");
+    // Not even a password that has no place there is for the log of an
+    // orchestrator to show.
+    let err = usage_error(&args(&[]), &[("OXICACHE_LOG", "nats://u:hunter2@a:1")]);
+    assert!(err.contains("--log <URL>"), "{err}");
+    assert!(!err.contains("hunter2"), "{err}");
+    let log = ["--log", "nats://127.0.0.1:1"];
     let and = |more: &[&'static str]| [&log[..], more].concat();
     refused(&and(&["--log-user", "u"]), "--log-password");
     refused(&and(&["--log-replicas", "0"]), "--log-replicas");
-    // The seed is not for the help to show.
-    let out = cmd(&["--help"], &[("OXICACHE_LOG_SEED", "feedfeedfeedfeed")]);
+    // Nor is one for the help.
+    let out = cmd(&["--help"], &[("OXICACHE_LOG_PASSWORD", "hunter2")]);
     let out = { out }.output().unwrap();
-    assert!(!String::from_utf8_lossy(&out.stdout).contains("feedfeed"));
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("hunter2"));
 
     let fails = |more: &[&'static str], what: &str| {
         let err = fails(&args(&and(more)), &[("OXICACHE_TCP_ADDR", "127.0.0.1:0")]);

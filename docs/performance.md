@@ -6038,55 +6038,53 @@ the second table is not four times the first. 64x16 is 64 connections with 16 re
 - `bench/compare/hard.sh` fails on this machine in `stuck` (137 MiB, for 136) and `wear`, before and after: peaks
   are the same or lower now.
 
-## Hashes for the invalidation log, and what the log costs (2026-12-28)
+## What the invalidation log costs (2026-12-30)
 
-[Servers tell each other](clusters.md#the-invalidation-log) which keys have changed, by hash. So the
-hash of a key is now rapidhash v3 as published, under a seed that servers share, in place of a faster one with
-a `spread` step after it. Clients use one zone at a time.
+[Servers tell each other](clusters.md#the-invalidation-log) which keys have changed. Clients use one zone at a time.
 
 All on a virtual machine with 4 x86 CPUs, which is noisier than the one above. `bench/ab/serve.py`: server on
 CPU 0, load on the others, medians with the 95 % interval of the difference.
 
-**The server without a log**, before and after:
+**The server without a log**, before there was one and now:
 
 | workload | ns/req | difference |
 |---|---|---|
-| get-64x16 | 705 / 695 | −1.3 % (−4.2 to +1.6) |
-| set-64x16 | 884 / 862 | −4.2 % (−8.5 to −1.5) |
-| mix10-64x16 | 672 / 669 | +1.2 % (−2.7 to +3.4) |
-| mix10-256x1 | 8862 / 8518 | −6.4 % (−14.5 to +7.0) |
-| evict50-64x16 | 820 / 852 | +3.8 % (−0.5 to +8.7) |
+| get-64x16 | 506 / 502 | −0.2 % (−2.3 to +2.9) |
+| set-64x16 | 605 / 601 | −0.3 % (−1.9 to +1.3) |
+| mix10-64x16 | 507 / 511 | +0.5 % (−0.8 to +2.3) |
 
-One is a little faster and the others show no difference. mix10-256x1 is the second run: the first
-had +14.1 % (−7.5 to +29.5), and this one had 8 restarts for the luck of where memory lands. The peak RSS is
-1 to 2 MiB higher.
+None shows a difference. The peak RSS is 2 MiB higher.
 
 **With a log and as fast as it goes**, against the same server without one, in a NATS on the other CPUs:
 
 | workload | ns/req | difference |
 |---|---|---|
-| get-64x16 | 784 / 784 | −0.3 % (−5.0 to +3.5) |
-| mix10-64x16 | 812 / 847 | +3.3 % (+0.8 to +8.6) |
-| set-64x16 | 938 / 1076 | +17.2 % (+4.8 to +24.9) |
+| mix10-64x16 | 514 / 503 | −1.5 % (−4.1 to +0.7) |
+| set-64x16 | 590 / 650 | +7.0 % (+3.8 to +12.3) |
 
-Reads cost nothing more. A set costs some 140 ns more: its hash goes into the queue, and the log's thread
-sends it, here on the same CPU. set-64x16 comes to a million sets a second.
+Reads cost nothing more. A set costs some 50 ns more: its key goes into the queue, and the log's thread sends it, here
+on the same CPU. set-64x16 comes to a million and a half sets a second. Under that load the p99 latency grew from
+896 to 1222 µs. The keys have 14 bytes.
+
+**Keys or hashes of them.** The log had 8-byte hashes at first, made with a seed that all servers had to be given. With
+whole keys set-64x16 takes 652 ns in place of 622: +4.0 % (+2.3 to +5.2).
 
 **With 50,000 updates a second of keys that are all different**, by one client in batches of up to 64: one
 server that is written to, two in other zones that read the log, and three brokers. In % of one core:
 
 | log | the server written to | each reader | each broker |
 |---|---|---|---|
-| none | 4.8 | 0.1 | |
-| NATS, 1 replica | 8.2 | 1.2 to 1.3 | 3, 3, 8 |
-| NATS, 3 replicas | 8.4 | 1.2 to 1.3 | 9, 10, 17 |
-| Kafka, 3 replicas | 8.3 | 1.0 | 35, 39, 74 |
+| none | 2.2 | 0.0 | |
+| NATS, 1 replica | 4.1 | 0.7 | 2, 3, 4 |
+| NATS, 3 replicas | 4.5 | 0.7 | 4, 6, 8 |
+| Kafka, 3 replicas | 4.9 | 0.6 | 21, 22, 39 |
 
 Every reader read all 50,000, and nothing was dropped. The readers did not have the keys, so what freeing the
 entries takes is not in there. Kafka was measured less than a minute after it started, and with 512 MB of heap.
 
 **Until other zones have deleted a key** that was changed in one, in ms after the client that changed it had its
-answer. Two other zones that ask for the key all the time, three brokers with 3 replicas (2026-12-29):
+answer. Two other zones that ask for the key all the time, three brokers with 3 replicas (2026-12-29, when the log had
+hashes; the first three rows came out about the same with keys):
 
 | log | other updates a second | median | 99 % | most |
 |---|---|---|---|---|
@@ -6113,4 +6111,4 @@ The Rust client is as fast as it was (10 runs each, between 1939 and 2209 for a 
 differs as much from run to run as between the versions. An earlier version of the new one was some 16 % slower
 with gets, for an `async` function that did no more than call another.
 
-Not measured: the hash on ARM.
+Not measured: long keys, and all of it on ARM.

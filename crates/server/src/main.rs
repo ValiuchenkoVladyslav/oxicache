@@ -146,13 +146,9 @@ fn run() -> Result<()> {
     let shards = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
     raise_file_limit(args.max_conns, shards);
     let log = args.log.read()?;
-    let mut cache = match &log {
-        Some((_, seed)) => Cache::with_seed(args.capacity, shards, *seed),
-        None => Cache::new(args.capacity, shards),
-    };
-    let log = log
-        .map(|(settings, _)| Starting::new(settings, |k| cache.hash(k), &name, &args.zone))
-        .transpose()?;
+    let log = log.map(|settings| Starting::new(settings, &name, &args.zone));
+    let log = log.transpose()?;
+    let mut cache = Cache::new(args.capacity, shards);
     let failed = |e: std::io::Error| {
         let path = args.snapshot.as_deref().unwrap_or(Path::new(""));
         format!("--snapshot: {}: {e}", path.display())

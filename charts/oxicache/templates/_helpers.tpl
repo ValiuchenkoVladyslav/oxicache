@@ -24,10 +24,6 @@ helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version }}
 {{- .Values.token.existingSecret | default (include "oxicache.fullname" .) -}}
 {{- end -}}
 
-{{- define "oxicache.logSeedSecret" -}}
-{{- .Values.log.seed.existingSecret | default (include "oxicache.fullname" .) -}}
-{{- end -}}
-
 {{/* The name of a zone as Kubernetes takes it in an object's name. */}}
 {{- define "oxicache.zoneSlug" -}}
 {{- . | lower | replace "." "-" | replace "_" "-" | replace ":" "-" | replace "/" "-" | trimAll "-" -}}
@@ -40,15 +36,6 @@ helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version }}
 {{- fail "token.value is a number: put it in quotes" -}}
 {{- end -}}
 {{- toString $token -}}
-{{- end -}}
-
-{{/* The seed that keys are hashed with. Of a number little would be left. */}}
-{{- define "oxicache.logSeed" -}}
-{{- $seed := required "set log.seed.value, or log.seed.existingSecret" .Values.log.seed.value -}}
-{{- if not (and (kindIs "string" $seed) (regexMatch "^[0-9a-fA-F]{16}$" $seed)) -}}
-{{- fail "log.seed.value: 16 hexadecimal digits in quotes, as `openssl rand -hex 8` gives" -}}
-{{- end -}}
-{{- $seed -}}
 {{- end -}}
 
 {{/* The image. A tag of 1.10 from a values file is the number 1.1 by now, and one
@@ -67,7 +54,7 @@ helm.sh/chart: {{ .Chart.Name }}-{{ .Chart.Version }}
 {{- if .Values.http.enabled }}{{ $own = append $own "OXICACHE_HTTP_ADDR" }}{{ end -}}
 {{- if .Values.tls.existingSecret }}{{ $own = append $own "OXICACHE_TLS_CERT" }}{{ end -}}
 {{- if .Values.snapshot.enabled }}{{ $own = append $own "OXICACHE_SNAPSHOT" }}{{ end -}}
-{{- if .Values.log.url }}{{ $own = concat $own (list "OXICACHE_LOG" "OXICACHE_LOG_SEED" "OXICACHE_LOG_PREFIX" "OXICACHE_LOG_REPLICAS" "OXICACHE_LOG_QUEUE" "OXICACHE_LOG_USER" "OXICACHE_LOG_PASSWORD" "OXICACHE_LOG_SASL" "OXICACHE_LOG_CREDENTIALS" "OXICACHE_LOG_CA" "OXICACHE_LOG_CERT") }}{{ end -}}
+{{- if .Values.log.url }}{{ $own = concat $own (list "OXICACHE_LOG" "OXICACHE_LOG_PREFIX" "OXICACHE_LOG_REPLICAS" "OXICACHE_LOG_QUEUE" "OXICACHE_LOG_USER" "OXICACHE_LOG_PASSWORD" "OXICACHE_LOG_SASL" "OXICACHE_LOG_CREDENTIALS" "OXICACHE_LOG_CA" "OXICACHE_LOG_CERT") }}{{ end -}}
 {{- range .Values.extraEnv }}
 {{- if has .name $own }}
 {{- fail (printf "extraEnv: %s is set by the chart, from another of the values" .name) }}

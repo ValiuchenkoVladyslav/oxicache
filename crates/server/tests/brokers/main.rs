@@ -18,7 +18,6 @@ use oxicache_server::log::{
     self, Broker, Error, Following, Login, Marks, Sasl, Settings, Starting,
 };
 
-const SEED: u64 = 7;
 /// Stays in every cache, unless it is emptied.
 const WITNESS: &[u8] = b"witness";
 
@@ -43,11 +42,12 @@ fn settings(brokers: &Cluster, way: Way) -> Settings {
 fn cache() -> Arc<Cache> {
     let n = |n| NonZeroUsize::new(n).unwrap();
     // Nothing is to be evicted: what is gone was deleted.
-    Arc::new(Cache::with_seed(n(256 << 20), n(4), SEED))
+    Arc::new(Cache::new(n(256 << 20), n(4)))
 }
 
-fn starting(settings: Settings, cache: &Cache, name: &str, zone: &str) -> Starting {
-    Starting::new(settings, |k| cache.hash(k), name, zone).unwrap()
+/// The server `name` of zone z1.
+fn starting(settings: Settings, name: &str) -> Starting {
+    Starting::new(settings, name, "z1").unwrap()
 }
 
 /// A server without its front ends.
@@ -60,7 +60,7 @@ impl Server {
     fn start(settings: Settings, name: &str, zone: &str) -> Self {
         let cache = cache();
         cache.set(WITNESS, b"").unwrap();
-        let starting = starting(settings, &cache, name, zone);
+        let starting = Starting::new(settings, name, zone).unwrap();
         assert!(starting.check(None).unwrap().is_none());
         let following = starting.follow(&cache, None).unwrap();
         following.back();
@@ -73,8 +73,7 @@ impl Server {
             o.cache.set(key.as_bytes(), b"old").unwrap();
         }
         self.cache.set(key.as_bytes(), b"new").unwrap();
-        let hash = self.cache.hash(key.as_bytes());
-        self.following.log().changed(hash);
+        self.following.log().changed(key.as_bytes());
     }
 
     fn has(&self, key: &str) -> bool {
@@ -82,10 +81,9 @@ impl Server {
     }
 
     /// Leave, and return the note to come back with.
-    fn leave(self) -> (Arc<Cache>, Vec<u8>) {
+    fn leave(self) -> Vec<u8> {
         assert!(self.following.away());
-        let note = self.following.finish();
-        (self.cache, note)
+        self.following.finish()
     }
 }
 
@@ -131,6 +129,15 @@ fn nothing_is_missed(kind: Kind) {
     .map(|(name, zone, way)| Server::start(settings(&brokers, way), name, zone));
     let [a, b, c] = &servers;
     connected(&[a, b, c], "at first");
+    // As many keys and as long ones as go into a message, and more.
+    let long = (0..20).map(|i| format!("{i:0>65535}"));
+    let keys: Vec<_> = long
+        .chain((0..20_000).map(|i| format!("early{i}")))
+        .collect();
+    keys.iter().for_each(|key| a.update(key, &[b, c]));
+    soon("all are gone", || {
+        !keys.iter().any(|k| b.has(k) || c.has(k))
+    });
     if kind == Kind::Kafka {
         // Have it compact what there is now, not in an hour.
         for log in ["t-general", "t-zone-z1", "t-state-z1"] {
@@ -160,7 +167,7 @@ fn nothing_is_missed(kind: Kind) {
                     by.update(&format!("k{n}"), &others);
                     // And one that is updated over and over, for compaction.
                     let log = by.following.log();
-                    log.changed(by.cache.hash(format!("again{}", n % 100).as_bytes()));
+                    log.changed(format!("again{}", n % 100).as_bytes());
                     n += 1;
                 }
                 std::thread::sleep(Duration::from_millis(10));
@@ -252,9 +259,9 @@ fn older_disks(kind: Kind) {
     // A server that was away while that happened cannot know what it missed.
     brokers.keep();
     connected(&[&a, &b], "again");
-    let (cache, note) = b.leave();
+    let note = b.leave();
     brokers.go_back();
-    let start = starting(settings(&brokers, Way::B), &cache, "b", "z1");
+    let start = starting(settings(&brokers, Way::B), "b");
     assert!(start.check(Some(&note)).unwrap().is_none());
 }
 
@@ -286,14 +293,14 @@ fn expiry(kind: Kind) {
     std::thread::sleep(Duration::from_secs(10));
     assert!(b.has("witness") && c.has("witness"));
 
-    let (cache, note) = c.leave();
+    let note = c.leave();
     brokers.close(Way::B, true);
     a.update("k", &[&b]);
     std::thread::sleep(Duration::from_secs(10));
     assert!(b.has("witness") && b.has("k"));
     brokers.close(Way::B, false);
     soon("emptied", || !b.has("witness") && !b.has("k"));
-    let start = starting(short(Way::B), &cache, "c", "z1");
+    let start = starting(short(Way::B), "c");
     assert!(start.check(Some(&note)).unwrap().is_none());
     connected(&[&a, &b], "after that");
 
@@ -346,11 +353,11 @@ fn secured(kind: Kind) {
     for &sasl in sasls {
         let a = Server::start(with(sasl, PASSWORD, true), "a", "z1");
         connected(&[&a, &b], &format!("{sasl:?}"));
-        let wrong = starting(with(sasl, "wrong", true), &cache(), "a", "z1");
+        let wrong = starting(with(sasl, "wrong", true), "a");
         assert!(matches!(wrong.check(None), Err(Error::Setup(_))));
     }
     // A broker with a certificate that nobody vouches for gets no password.
-    let stranger = starting(with(Sasl::default(), PASSWORD, false), &cache(), "a", "z1");
+    let stranger = starting(with(Sasl::default(), PASSWORD, false), "a");
     assert!(stranger.check(None).unwrap().is_none());
 }
 
@@ -369,11 +376,11 @@ fn secured_kafka() {
 /// A log that drops entries by size, or does not keep them as long as it has to,
 /// is no log.
 fn wrong_settings(kind: Kind) {
-    let brokers = Cluster::start::<1>(kind, &format!("wrong-{kind:?}"), Secured::default());
+    let mut brokers = Cluster::start::<1>(kind, &format!("wrong-{kind:?}"), Secured::default());
     let check = |prefix: &str| {
         let mut s = settings(&brokers, Way::A);
         s.prefix = prefix.into();
-        starting(s, &cache(), "a", "z1").check(None)
+        starting(s, "a").check(None)
     };
     assert!(check("good").unwrap().is_none());
     // As they were created, they pass.
@@ -415,12 +422,19 @@ fn wrong_settings(kind: Kind) {
                 assert!(r.get("error").is_none(), "{r}");
                 refused("good", key);
             }
+            // Nor is a broker of use that takes only short messages.
+            brokers.configure("max_payload: 100000");
+            match starting(settings(&brokers, Way::A), "a").check(None) {
+                Err(Error::Setup(e)) => assert!(e.contains("max_payload"), "{e}"),
+                r => panic!("{:?}", r.map(|m| m.is_some())),
+            }
         }
         Kind::Kafka => {
             for set in [
                 "retention.bytes=1000000",
                 "retention.ms=5000",
                 "message.timestamp.type=CreateTime",
+                "max.message.bytes=100000",
             ] {
                 let (key, _) = set.split_once('=').unwrap();
                 let alter = ["--alter", "--topic", "good-general"];
@@ -432,7 +446,8 @@ fn wrong_settings(kind: Kind) {
                 refused("good", key);
                 with(
                     "--add-config",
-                    "retention.bytes=-1,retention.ms=3600000,message.timestamp.type=LogAppendTime",
+                    "retention.bytes=-1,retention.ms=3600000,\
+                     message.timestamp.type=LogAppendTime,max.message.bytes=1048588",
                 );
                 assert!(check("good").unwrap().is_none());
             }

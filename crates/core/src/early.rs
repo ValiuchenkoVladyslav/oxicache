@@ -104,8 +104,7 @@ fn next() -> u64 {
             // Threads start apart: the state's address differs per thread,
             // the clock per process.
             let seed = (s as *const Cell<u64> as u64) ^ super::clock::now().rotate_left(32);
-            // 2^64 over the golden ratio: odd, and without a pattern in its bits.
-            x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            x = seed.wrapping_mul(super::SPREAD) | 1;
         }
         x ^= x >> 12;
         x ^= x << 25;

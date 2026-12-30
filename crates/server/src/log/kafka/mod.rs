@@ -1,7 +1,7 @@
 //! The logs in Kafka, 3.0 or later: a topic each, with one partition.
 //!
-//! An entry is a record whose key says who wrote it and of which hash, so that
-//! compaction leaves the newest of each; in the state log the key is who wrote it.
+//! An entry is a record whose key says who wrote it and of which key, so that
+//! compaction leaves the newest of each; in the state log it only says who.
 //! A key and its value together are the entry's body.
 //!
 //! Kafka tells nobody when an unclean start or a restored disk took a topic back
@@ -33,8 +33,8 @@ use tokio::sync::Mutex;
 use tokio::time::{Instant, sleep};
 use tracing::info;
 
-use super::entry::{Mark, Stamp, State, now};
-use super::outbox::To;
+use super::entry::{self, Mark, Stamp, State, now};
+use super::outbox::{MOST_BYTES, MOST_KEYS, To};
 use super::settings::{Cluster, Names, Settings};
 use super::{Error, Of, Provider, Reading, Result, Session, Standing};
 use conn::{Access, Connection};
@@ -50,6 +50,9 @@ const WRITE_MS: i32 = 8_000;
 /// How long a broker of this zone is read from before the leader is asked again
 /// which one that is, and how often who leads is looked up.
 const LOOK_AROUND: Duration = Duration::from_secs(10);
+/// The most bytes of a batch: the keys sent at once, and what each has around it.
+const BATCH: usize = 512 << 10;
+const _: () = assert!(MOST_BYTES + MOST_KEYS * (Stamp::LEN + 16) < BATCH);
 /// A segment is not compacted, nor deleted, while it is written to.
 const SEGMENTS: u32 = 6;
 /// Times are in nanoseconds here, and in milliseconds there.
@@ -131,7 +134,7 @@ impl<'a> Kafka<'a> {
     }
 
     /// How the topics are to be set up.
-    fn config(&self) -> [(&'static str, String); 7] {
+    fn config(&self) -> [(&'static str, String); 8] {
         let kept = self.settings.retention;
         [
             // By age, and by nothing else.
@@ -141,6 +144,8 @@ impl<'a> Kafka<'a> {
             // The broker's clock, not that of whoever writes.
             ("message.timestamp.type", "LogAppendTime".into()),
             ("compression.type", "producer".into()),
+            // At the least.
+            ("max.message.bytes", BATCH.to_string()),
             // An entry is written once most of the replicas have it, and none that
             // lacks some can lead.
             ("min.insync.replicas", self.majority().to_string()),
@@ -214,6 +219,7 @@ impl<'a> Kafka<'a> {
                         set(is) == set(&want)
                     }
                     "compression.type" => matches!(is, "producer" | "uncompressed"),
+                    "max.message.bytes" => is.parse().is_ok_and(|n: usize| n >= BATCH),
                     // Of the replicas it has, whoever created it.
                     "min.insync.replicas" => {
                         is.parse().is_ok_and(|n: usize| n > place.replicas / 2)
@@ -353,11 +359,7 @@ impl Conn {
     }
 
     /// Write these records, and return once most of the brokers have them.
-    async fn write(
-        &self,
-        of: Of,
-        records: impl ExactSizeIterator<Item = (Vec<u8>, Vec<u8>)>,
-    ) -> Result<()> {
+    async fn write(&self, of: Of, records: impl Iterator<Item = (Vec<u8>, Vec<u8>)>) -> Result<()> {
         let name = self.names.of(of);
         let writer = match of {
             Of::Keys(to) => &self.writers[to as usize],
@@ -408,12 +410,12 @@ impl Session for Conn {
         self.reader(of).await
     }
 
-    async fn send(&self, to: To, hashes: &[u64]) -> Result<()> {
+    async fn send(&self, to: To, keys: &[u8]) -> Result<()> {
         let stamp = self.stamp.encode();
-        let records = hashes.iter().map(|h| {
-            let mut key = Vec::with_capacity(Stamp::LEN + 8);
+        let records = entry::keys(keys).map(|of| {
+            let mut key = Vec::with_capacity(Stamp::LEN + entry::len_of(of));
             key.extend_from_slice(&stamp);
-            key.extend_from_slice(&h.to_le_bytes());
+            entry::push(&mut key, of);
             // Empty, and not absent: that would stand for a deletion, which
             // compaction forgets.
             (key, Vec::new())

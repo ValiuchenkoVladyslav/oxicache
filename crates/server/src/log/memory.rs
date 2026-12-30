@@ -187,10 +187,9 @@ impl Conn {
         Ok(f(&mut w))
     }
 
-    fn write(&self, of: Of, rest: impl Iterator<Item = u8>) -> Result<()> {
+    fn write(&self, of: Of, rest: &[u8]) -> Result<()> {
         self.with(|_| ())?;
-        let mut body = self.stamp.encode().to_vec();
-        body.extend(rest);
+        let body = [&self.stamp.encode(), rest].concat();
         self.broker.write(&self.names.of(of), body);
         Ok(())
     }
@@ -208,12 +207,12 @@ impl Session for Conn {
         })
     }
 
-    async fn send(&self, to: To, hashes: &[u64]) -> Result<()> {
-        self.write(Of::Keys(to), hashes.iter().flat_map(|h| h.to_le_bytes()))
+    async fn send(&self, to: To, keys: &[u8]) -> Result<()> {
+        self.write(Of::Keys(to), keys)
     }
 
     async fn announce(&self, state: State) -> Result<()> {
-        self.write(Of::State, [state.encode()].into_iter())
+        self.write(Of::State, &[state.encode()])
     }
 
     async fn last(&self, of: Of) -> Result<Option<Vec<u8>>> {

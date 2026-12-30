@@ -60,9 +60,6 @@ spec:
         {{- if not $.Values.token.existingSecret }}
         checksum/token: {{ include "oxicache.token" $ | sha256sum }}
         {{- end }}
-        {{- if and $log.url (not $log.seed.existingSecret) }}
-        checksum/log-seed: {{ include "oxicache.logSeed" $ | sha256sum }}
-        {{- end }}
         {{- with $.Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -146,11 +143,6 @@ spec:
             {{- if $log.url }}
             - name: OXICACHE_LOG
               value: {{ $log.url | quote }}
-            - name: OXICACHE_LOG_SEED
-              valueFrom:
-                secretKeyRef:
-                  name: {{ include "oxicache.logSeedSecret" $ }}
-                  key: {{ $log.seed.key }}
             - name: OXICACHE_LOG_PREFIX
               value: {{ $log.prefix | quote }}
             - name: OXICACHE_LOG_REPLICAS

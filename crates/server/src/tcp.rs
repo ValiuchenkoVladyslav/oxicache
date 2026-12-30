@@ -356,28 +356,24 @@ pub struct Effects {
 impl Effects {
     /// `key` was updated: what other servers hold of it is wrong.
     #[inline]
-    fn changed(&self, cache: &Cache, key: &[u8]) {
+    fn changed(&self, key: &[u8]) {
         if let Some(log) = &self.log {
-            log.changed(cache.hash(key));
+            log.changed(key);
         }
     }
 
     #[inline]
-    fn all_changed<'a>(&self, cache: &Cache, keys: impl IntoIterator<Item = &'a [u8]>) {
+    fn all_changed<'a>(&self, keys: impl IntoIterator<Item = &'a [u8]>) {
         if let Some(log) = &self.log {
-            for key in keys {
-                log.changed(cache.hash(key));
-            }
+            keys.into_iter().for_each(|key| log.changed(key));
         }
     }
 
     /// A value was stored under `key`, which had none here.
     #[inline]
-    fn filled(&self, cache: &Cache, key: &[u8]) {
-        if let Some(log) = &self.log
-            && log.logs_fills()
-        {
-            log.filled(cache.hash(key));
+    fn filled(&self, key: &[u8]) {
+        if let Some(log) = &self.log {
+            log.filled(key);
         }
     }
 }
@@ -1037,10 +1033,12 @@ impl Session for FramedConn {
             self.slot.effects.metrics.hot.sample_key(v.key());
         }
         let Shared { cache, effects, .. } = &*self.slot;
-        let hash = effects.log.as_ref().map(|_| cache.hash(v.key()));
+        // Told of once it is stored, as every update: two servers that tell each
+        // other before that could both keep what they have.
+        let key = effects.log.as_ref().map(|_| v.key().to_vec());
         stored(cache.insert(v), effects, out, ALONE);
-        if let (Some(log), Some(hash)) = (&effects.log, hash) {
-            log.changed(hash);
+        if let Some(key) = key {
+            effects.changed(&key);
         }
     }
 
@@ -1467,13 +1465,13 @@ fn write_run(
         if op == Op::Del as u8 {
             let keys = &keys[..n];
             cache.del_many(keys.iter().copied(), |found| found_or_not(found, out));
-            effects.all_changed(cache, keys.iter().copied());
+            effects.all_changed(keys.iter().copied());
             return Some(at);
         }
         // Only the frames answered are consumed: the rest wait, as they
         // would one by one, until the output drains below `MAX_OUT`.
         let answered = getdel_pipelined(&keys[..n], cache, out);
-        effects.all_changed(cache, keys[..answered].iter().copied());
+        effects.all_changed(keys[..answered].iter().copied());
         return Some(keys[1..answered].iter().map(|k| HEADER_LEN + k.len()).sum());
     }
     let mut entries: [(&[u8], &[u8], Ttl); WRITE_RUN] = [(&[], &[], Ttl::NONE); WRITE_RUN];
@@ -1508,7 +1506,7 @@ fn write_run(
         }
     }
     // Those refused as well: they removed what was there.
-    effects.all_changed(cache, entries.iter().map(|(k, ..)| *k));
+    effects.all_changed(entries.iter().map(|(k, ..)| *k));
     Some(at)
 }
 
@@ -1546,13 +1544,13 @@ pub fn dispatch(
             // request body is released as soon as this returns.
             Ok((k, v, ttl)) => {
                 stored(cache.set_ex(k, v, ttl), effects, out, ALONE);
-                effects.changed(cache, k);
+                effects.changed(k);
             }
             Err(e) => refuse(out, Status::BadRequest, ALONE, e),
         },
         Some(Op::Del) => {
             found_or_not(cache.del(body), out);
-            effects.changed(cache, body);
+            effects.changed(body);
         }
         Some(Op::GetDel) => getdel(body, cache, effects, out, guard),
         Some(Op::LeaseGet | Op::LeaseSet) => lease(op, body, cache, effects, out, guard, ALONE),
@@ -1614,7 +1612,7 @@ fn over_rest(len: usize) -> String {
 #[inline(never)]
 fn getdel(key: &[u8], cache: &Cache, effects: &Effects, out: &mut FrameWriter, guard: &Guard) {
     taken(cache.getdel_in(key, guard), out);
-    effects.changed(cache, key);
+    effects.changed(key);
 }
 
 /// Serve one LEASEGET or LEASESET, its answer kept within `room` bytes
@@ -1671,7 +1669,7 @@ fn lease(
     match cache.lease_set(l.token, l.key, l.value, ttl) {
         Ok(true) => {
             out.header(Status::Ok as u8, 0);
-            effects.filled(cache, l.key);
+            effects.filled(l.key);
         }
         Ok(false) => out.header(Status::NotFound as u8, 0),
         Err(e) => too_large(e, effects, out, room),
@@ -1690,7 +1688,7 @@ fn add(body: &[u8], cache: &Cache, effects: &Effects, out: &mut FrameWriter, roo
     match cache.add(k, v, Ttl::with_early(ttl, u64::from(early))) {
         Ok(true) => {
             out.header(Status::Ok as u8, 0);
-            effects.filled(cache, k);
+            effects.filled(k);
         }
         Ok(false) => out.header(Status::Exists as u8, 0),
         Err(e) => too_large(e, effects, out, room),
@@ -1720,7 +1718,7 @@ fn ttl(op: u8, body: &[u8], cache: &Cache, effects: &Effects, out: &mut FrameWri
                 // one here, it is not known how long others do. 0 is no end,
                 // which none is past.
                 if ms > 0 && retimed != Retimed::Later {
-                    effects.changed(cache, key);
+                    effects.changed(key);
                 }
                 retimed != Retimed::Missing
             }
@@ -1867,7 +1865,7 @@ fn getdel_batched(
         },
         |t| {
             if !matches!(t, Taken::Kept(_)) {
-                effects.changed(cache, keys[answered]);
+                effects.changed(keys[answered]);
             }
             answered += 1;
             match t {
@@ -2209,7 +2207,7 @@ fn batch(body: &[u8], cache: &Cache, effects: &Effects, out: &mut FrameWriter) {
                         }
                     }
                 }
-                effects.all_changed(cache, entries.iter().map(|(k, ..)| *k));
+                effects.all_changed(entries.iter().map(|(k, ..)| *k));
                 if let Some(e) = bad {
                     let room = room(out, mark, items.len());
                     refuse(out, Status::BadRequest, room, e);
@@ -2218,7 +2216,7 @@ fn batch(body: &[u8], cache: &Cache, effects: &Effects, out: &mut FrameWriter) {
             Some(Op::Del) => {
                 let keys = keys.run(op, b, &mut items);
                 cache.del_many(keys.iter().copied(), |found| found_or_not(found, out));
-                effects.all_changed(cache, keys.iter().copied());
+                effects.all_changed(keys.iter().copied());
             }
             _ => batch_other(op, b, &mut items, &mut keys, cache, effects, out, mark),
         }
@@ -2661,18 +2659,15 @@ mod tests {
                 &[],
             ),
         ];
-        let hashes = |keys: &[&str]| {
-            let mut h: Vec<u64> = keys.iter().map(|k| cache.hash(k.as_bytes())).collect();
-            h.sort_unstable();
-            h.dedup();
-            h
-        };
         let guard = epoch::pin();
         let mut out = FrameWriter::new();
         for (op, body, updated, filled) in &cases {
             dispatch(*op as u8, body, &cache, &effects, &mut out, &guard);
-            let logged = [hashes(updated), hashes(filled)];
-            assert_eq!(log.logged(), logged, "{op:?} {updated:?} {filled:?}");
+            assert_eq!(
+                log.logged(),
+                [*updated, *filled],
+                "{op:?} {updated:?} {filled:?}"
+            );
         }
 
         // The same in batches: of a mix, and of several of a kind.
@@ -2698,9 +2693,8 @@ mod tests {
             dispatch(Op::Batch as u8, &body, &cache, &effects, &mut out, &guard);
             log.logged()
         };
-        assert_eq!(batch(mix), [hashes(&["a", "b", "x"]), hashes(&["new"])]);
-        let mut all: Vec<u64> = (0..100).map(|i| cache.hash(&[b'r', i])).collect();
-        all.sort_unstable();
+        assert_eq!(batch(mix), [&["a", "b", "x"][..], &["new"]]);
+        let all: Vec<_> = (0..100).map(|i| format!("r{}", char::from(i))).collect();
         for run in runs {
             assert_eq!(batch(run), [all.clone(), vec![]]);
         }
@@ -2714,16 +2708,11 @@ mod tests {
         }
         let kept = kept.finish();
         dispatch(Op::Batch as u8, &kept, &roomy, &effects, &mut out, &guard);
-        let mut taken = [roomy.hash(b"big1"), roomy.hash(b"big2")];
-        taken.sort_unstable();
-        assert_eq!(log.logged()[0], taken);
+        assert_eq!(log.logged()[0], ["big1", "big2"]);
         assert!(roomy.get(b"big3").is_some());
 
         // And as frames that came together, as many as are served at once.
-        let mut all: Vec<u64> = (0..WRITE_RUN as u8)
-            .map(|i| cache.hash(&[b'r', i]))
-            .collect();
-        all.sort_unstable();
+        let all = all[..WRITE_RUN].to_vec();
         for op in ops {
             let mut rest = Vec::new();
             let body = |i: u8| match op {
@@ -2763,9 +2752,7 @@ mod tests {
         // Refused while it is received.
         send(&mut c, Op::Set, &wire::encode_set(b"l", &vec![1; 50 << 20])).await;
         assert_eq!(reply(&mut c).await.0, Status::TooLarge);
-        let mut hashes = vec![cache.hash(b"k"), cache.hash(b"l")];
-        hashes.sort_unstable();
-        assert_eq!(log.logged(), [hashes, vec![]]);
+        assert_eq!(log.logged(), [&["k", "l"][..], &[]]);
         shut_down(s).join().unwrap();
     }
 

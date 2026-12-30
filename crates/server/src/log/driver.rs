@@ -14,7 +14,7 @@ use tokio::{select, try_join};
 use tracing::{error, info, warn};
 
 use super::entry::{self, Mark, Marks, Stamp, State, nanos, now};
-use super::outbox::{Outbox, Taken, To};
+use super::outbox::{MOST_KEYS, Outbox, Taken, To};
 use super::{Error, Of, Orders, Provider, Reading, Result, Session, Shared, Standing};
 
 /// By how much the clocks of servers and brokers may differ.
@@ -30,15 +30,15 @@ const ANSWER: Duration = Duration::from_secs(10);
 const CHECK: Duration = Duration::from_secs(1);
 /// How long entries are gathered after the first one.
 const LINGER: Duration = Duration::from_millis(5);
-/// The most hashes sent at once.
-const MOST: usize = 8192;
-/// Late entries are sent this often, and this many at a time: 10,000 a second.
+/// Late keys are sent this often, and this many at a time: 10,000 a second.
 const LATE_EVERY: Duration = Duration::from_millis(100);
 const LATE_MOST: usize = 1000;
 /// How long fills are still logged once a server is back: clients that ping it
 /// every 15 s, and are given its old address by DNS for 30 s, may not have noticed
 /// yet.
 const AFTER_BACK: Duration = Duration::from_secs(60);
+/// Bytes of keys to delete from the cache, before more are read.
+const ENOUGH: usize = 256 << 10;
 /// The least time between two complaints about the same.
 const COMPLAIN: Duration = Duration::from_secs(30);
 
@@ -55,11 +55,10 @@ pub async fn look<P: Provider>(
 ) -> Result<Option<Marks>> {
     let s = p.connect().await?;
     for of in Of::ALL {
-        if let Some(body) = s.last(of).await? {
-            match Stamp::decode(&body) {
-                Some((theirs, _)) if theirs.check == stamp.check => {}
-                _ => return Err(another_seed(of)),
-            }
+        if let Some(body) = s.last(of).await?
+            && Stamp::decode(&body).is_none()
+        {
+            return Err(another_version(of));
         }
     }
     let Some(marks) = marks else {
@@ -70,9 +69,7 @@ pub async fn look<P: Provider>(
         Ok(None)
     };
     let mut states = States::default();
-    states
-        .read_all(&mut s.read(Of::State).await?, stamp)
-        .await?;
+    states.read_all(&mut s.read(Of::State).await?).await?;
     match states.of.get(&stamp.writer) {
         Some(s) if s.state == State::Away && age(s.time) < retention => {}
         _ => return empty("the zone does not know this server to be away any more"),
@@ -95,10 +92,10 @@ pub async fn look<P: Provider>(
     Ok(Some(marks))
 }
 
-fn another_seed(of: Of) -> Error {
+fn another_version(of: Of) -> Error {
     Error::Setup(format!(
-        "the {of} log has entries that were made with another seed, or by another version of \
-         oxicache: all servers need the same --log-seed, and a new one a new log (--log-prefix)"
+        "the {of} log has entries of another version of oxicache, which cannot share one with \
+         this: choose another --log-prefix"
     ))
 }
 
@@ -141,9 +138,9 @@ async fn count_dropped(outbox: &Outbox) {
         let dropped = outbox.dropped();
         if dropped > told {
             error!(
-                entries = dropped - told,
+                keys = dropped - told,
                 total = dropped,
-                "the queue for the invalidation log is full, entries are dropped: other servers \
+                "the queue for the invalidation log is full, keys are dropped: other servers \
                  keep old values until their TTL ends"
             );
             told = dropped;
@@ -206,7 +203,7 @@ async fn keys(
     shared: &Shared,
     ready: impl Fn(),
 ) -> Result<Infallible> {
-    let (log, cache) = (&shared.log, &shared.cache);
+    let log = &shared.log;
     let current = &log.stats.current[to as usize];
     let mut ready = Some(ready);
     let mut foreign = Foreign::default();
@@ -257,26 +254,36 @@ async fn keys(
                 current.store(asked, Relaxed);
                 shared.change(|p| p.caught_up[to as usize] = true);
             }
-            let mut hashes = Vec::new();
+            let mut changed = Vec::new();
             let mut sink = |_, body: &[u8]| match Stamp::decode(body) {
                 Some((s, _)) if s == shared.stamp => {}
-                Some((s, theirs)) if s.check == shared.stamp.check => {
-                    hashes.extend(entry::hashes(theirs));
+                Some((_, theirs)) => {
+                    let keys = entry::keys(theirs);
+                    keys.for_each(|key| entry::push(&mut changed, key));
+                    if changed.len() >= ENOUGH {
+                        remove(shared, &mut changed);
+                    }
                 }
-                _ => foreign.count(shared, Of::Keys(to)),
+                None => foreign.count(shared, Of::Keys(to)),
             };
             let read = reading.read(&mut mark, until, &mut sink).await;
-            if !hashes.is_empty() {
-                log.stats.read.fetch_add(hashes.len() as u64, Relaxed);
-                let removed = cache.del_hashes(&hashes);
-                log.stats.removed.fetch_add(removed as u64, Relaxed);
-            }
+            remove(shared, &mut changed);
             shared.progress.lock().marks[to] = mark;
             if read? || Instant::now() >= until {
                 break;
             }
         }
     }
+}
+
+/// Delete the `changed` keys from the cache.
+fn remove(shared: &Shared, changed: &mut Vec<u8>) {
+    let mut n = 0;
+    let keys = entry::keys(changed).inspect(|_| n += 1);
+    let removed = shared.cache.invalidate(keys);
+    shared.log.stats.read.fetch_add(n, Relaxed);
+    shared.log.stats.removed.fetch_add(removed as u64, Relaxed);
+    changed.clear();
 }
 
 /// Empty the cache, since what it should have lost cannot be known.
@@ -299,10 +306,7 @@ impl Foreign {
         shared.log.stats.foreign.fetch_add(1, Relaxed);
         if self.0.is_none_or(|t| t.elapsed() > COMPLAIN) {
             self.0 = Some(Instant::now());
-            error!(
-                "ignoring messages in the {of} log that were made with another seed, or by \
-                 another version of oxicache"
-            );
+            error!("ignoring messages in the {of} log that another version of oxicache wrote");
         }
     }
 }
@@ -341,9 +345,8 @@ impl States {
         })
     }
 
-    /// Everything the log has. Fails on what was made with another seed than
-    /// `me` was.
-    async fn read_all(&mut self, reading: &mut impl Reading, me: Stamp) -> Result<()> {
+    /// Everything the log has. Fails on what another version wrote.
+    async fn read_all(&mut self, reading: &mut impl Reading) -> Result<()> {
         'again: loop {
             self.of.clear();
             let mut mark = reading.find(0).await?;
@@ -358,12 +361,12 @@ impl States {
                         &mut mark,
                         until,
                         &mut |time, body| match Stamp::decode(body) {
-                            Some((s, rest)) if s.check == me.check => {
+                            Some((s, rest)) => {
                                 if let Some(state) = State::decode(rest) {
                                     self.put(s.writer, state, time);
                                 }
                             }
-                            _ => foreign = true,
+                            None => foreign = true,
                         },
                     )
                     .await?;
@@ -372,7 +375,7 @@ impl States {
                 }
             }
             return if foreign {
-                Err(another_seed(Of::State))
+                Err(another_version(Of::State))
             } else {
                 Ok(())
             };
@@ -411,12 +414,12 @@ async fn states<P: Provider>(
                     ready();
                 }
             }
-            let mut sink = |time, body: &[u8]| match Stamp::decode(body) {
-                Some((s, rest)) if s.check == me.check => match State::decode(rest) {
-                    Some(state) => states.put(s.writer, state, time),
+            let mut sink = |time, body: &[u8]| {
+                let said = Stamp::decode(body).and_then(|(s, b)| Some((s, State::decode(b)?)));
+                match said {
+                    Some((s, state)) => states.put(s.writer, state, time),
                     None => foreign.count(shared, Of::State),
-                },
-                _ => foreign.count(shared, Of::State),
+                }
             };
             let again = reading.read(&mut mark, until, &mut sink).await?;
             if again || Instant::now() >= until {
@@ -436,10 +439,9 @@ async fn send(
     // How many of `most` it has not written, as there were no more.
     let write = async |taken: &mut Taken<'_>, mut most: usize| {
         while most > 0 && !taken.is_empty() {
-            let hashes = taken.next(most.min(MOST));
-            answer(s.send(taken.to(), hashes)).await?;
-            let n = hashes.len();
-            taken.written(n);
+            let to = taken.to();
+            answer(s.send(to, taken.next(most))).await?;
+            let n = taken.written();
             log.stats.sent.fetch_add(n as u64, Relaxed);
             most -= n;
         }
@@ -469,7 +471,7 @@ async fn send(
                 let mut most = if flush { usize::MAX } else { LATE_MOST };
                 while most > 0 {
                     if late.is_empty() {
-                        *late = outbox.take_late(to, most.min(MOST));
+                        *late = outbox.take_late(to, most.min(MOST_KEYS));
                     }
                     if late.is_empty() {
                         break;

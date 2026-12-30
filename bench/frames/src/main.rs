@@ -165,7 +165,7 @@ fn scenario(name: &str, requests: u64) -> Scenario {
         (_, false) => (2 << 30, 4, 400_000),
     };
     let n = |n| NonZeroUsize::new(n).unwrap();
-    let cache = Arc::new(Cache::repeatable(n(capacity), n(shards), 7));
+    let cache = Arc::new(Cache::with_hash_seed(n(capacity), n(shards), 7));
     let val = vec![b'x'; 1024];
     for i in 0..keys {
         cache

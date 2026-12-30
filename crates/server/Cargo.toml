@@ -27,6 +27,9 @@ subtle = "2.6"
 socket2 = "0.6"
 httparse = "1"
 parking_lot.workspace = true
+# For the keys that wait for the invalidation log.
+rapidhash.workspace = true
+hashbrown = { version = "0.17", default-features = false }
 # For the invalidation log, on a thread of its own: the workers run no async
 # runtime.
 tokio = { workspace = true, features = ["rt", "macros", "net", "sync", "time"] }

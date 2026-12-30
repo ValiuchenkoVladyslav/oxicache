@@ -132,16 +132,15 @@ jobs:
       # What every branch of the templates comes to: `helm` is in the runner image.
       - run: |
           helm lint --strict charts/oxicache --set token.value=ci
-          log="--set log.url=nats://n:4222 --set-string log.seed.value=0123456789abcdef"
+          log="--set log.url=nats://n:4222"
           template() { helm template cache charts/oxicache --set token.value=ci "$@"; }
           helm template cache charts/oxicache --set 'zones={a,eu-b}' --set token.existingSecret=t \
             --set tls.existingSecret=c --set http.enabled=true \
             --set zoneNodeLabel=topology.kubernetes.io/zone --set log.url=kafka+tls://k:9092 \
-            --set log.seed.existingSecret=s --set log.auth.existingSecret=p --set log.auth.user=u \
+            --set log.auth.existingSecret=p --set log.auth.user=u \
             --set log.tls.existingSecret=ca --set log.tls.certKey=client.pem |
             grep -F 'value: /log-tls/client.pem'
           template $log --set log.auth.existingSecret=p | grep -F 'value: /log-auth/user.creds'
-          template $log | grep -F 'log-seed: "0123456789abcdef"'
           template --set snapshot.enabled=true --set replicas=1 | grep -F 'value: /data/snapshot'
           # A volume left behind would bring an old cache back later.
           template --set snapshot.enabled=true --set replicas=1 | grep -F 'whenDeleted: Delete'
@@ -169,9 +168,7 @@ jobs:
           # values that have changed.
           for values in 'image: {tag: 1.10}' 'extraEnv: [{name: RUST_LOG, value: debug}]' \
             'zones: [_]' 'zones: [a, b]' '{zones: [eu/b], zoneNodeLabel: zone}' \
-            '{log: {url: "nats://n:4222"}}' \
-            '{log: {url: "nats://n:4222", seed: {value: 1234567812345678}}}' \
-            '{log: {url: "nats://n:4222", seed: {value: "0123456789abcdef"}, auth: {user: u}}}' \
+            '{log: {url: "nats://n:4222", auth: {user: u}}}' \
             'snapshot: {enabled: true}'; do
             if echo "$values" | template -f - >/dev/null; then
               echo "accepted: $values"; exit 1

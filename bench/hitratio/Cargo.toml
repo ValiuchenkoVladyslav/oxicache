@@ -9,7 +9,7 @@ publish = false
 
 [dependencies]
 oxicache-client = { path = "../../crates/client-rs" }
-# `repeatable`: runs of the in-process engine repeat exactly.
-oxicache-core = { path = "../../crates/core", features = ["repeatable"] }
+# `hash-seed`: runs of the in-process engine repeat exactly.
+oxicache-core = { path = "../../crates/core", features = ["hash-seed"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
 rmp-serde = "1"

@@ -353,7 +353,7 @@ async fn main() {
         "lib" => {
             let (cap, shards) = a[2].split_once('/').unwrap();
             let seed = std::env::var("HASH_SEED").map_or(1, |v| v.parse().expect("HASH_SEED"));
-            Backend::Lib(oxicache_core::Cache::repeatable(
+            Backend::Lib(oxicache_core::Cache::with_hash_seed(
                 cap.parse().unwrap(),
                 shards.parse().unwrap(),
                 seed,

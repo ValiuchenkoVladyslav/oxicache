@@ -29,22 +29,22 @@ pub struct Batch {
 pub struct Unreadable;
 
 /// A batch of these records, each a key and a value.
-pub fn encode(records: impl ExactSizeIterator<Item = (Vec<u8>, Vec<u8>)>, now: i64) -> Bytes {
-    let count = i32::try_from(records.len()).expect("a batch is small");
-    let mut b = BytesMut::with_capacity(HEADER + 32 * records.len());
+pub fn encode(records: impl Iterator<Item = (Vec<u8>, Vec<u8>)>, now: i64) -> Bytes {
+    let mut b = BytesMut::new();
     b.put_i64(0);
     b.put_i32(0); // its length, below
     b.put_i32(-1);
     b.put_i8(2);
     b.put_u32(0); // the checksum, below
     b.put_i16(0);
-    b.put_i32(count - 1);
+    b.put_i32(0); // the number of the last record, below
     b.put_i64(now);
     b.put_i64(now);
     b.put_i64(-1);
     b.put_i16(-1);
     b.put_i32(-1);
-    b.put_i32(count);
+    b.put_i32(0); // how many there are, below
+    let mut count = 0;
     let mut record = Vec::new();
     for (i, (key, value)) in records.enumerate() {
         record.clear();
@@ -60,9 +60,12 @@ pub fn encode(records: impl ExactSizeIterator<Item = (Vec<u8>, Vec<u8>)>, now: i
         put_varint(&mut len, record.len() as i64);
         b.put_slice(&len);
         b.put_slice(&record);
+        count += 1;
     }
     let len = i32::try_from(b.len() - 12).expect("a batch is small");
     b[8..12].copy_from_slice(&len.to_be_bytes());
+    b[23..27].copy_from_slice(&i32::to_be_bytes(count - 1));
+    b[57..HEADER].copy_from_slice(&i32::to_be_bytes(count));
     let crc = crc32c(&b[CRC + 4..]);
     b[CRC..CRC + 4].copy_from_slice(&crc.to_be_bytes());
     b.freeze()
@@ -161,7 +164,7 @@ mod tests {
 
     use super::*;
 
-    fn some(n: u8) -> impl ExactSizeIterator<Item = (Vec<u8>, Vec<u8>)> {
+    fn some(n: u8) -> impl Iterator<Item = (Vec<u8>, Vec<u8>)> {
         (0..n).map(|i| (vec![i; 21], vec![i; usize::from(i % 3)]))
     }
 

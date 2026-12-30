@@ -26,7 +26,7 @@ use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tracing::{error, info};
 
 use super::entry::{Mark, Stamp, State, nanos};
-use super::outbox::To;
+use super::outbox::{MOST_BYTES, To};
 use super::settings::{Cluster, Login, Names, Settings};
 use super::{Error, Of, Provider, Reading, Result, Session, Standing};
 
@@ -233,6 +233,12 @@ impl Provider for Nats<'_> {
             _ => broker(e),
         })?;
         once.store(true, Relaxed);
+        let (takes, most) = (client.server_info().max_payload, Stamp::LEN + MOST_BYTES);
+        if takes < most {
+            return Err(Error::Setup(format!(
+                "the broker takes messages of {takes} bytes (max_payload), and has to take {most}"
+            )));
+        }
         let conn = Conn {
             client,
             names: self.names.clone(),
@@ -397,10 +403,8 @@ impl Session for Conn {
         })
     }
 
-    async fn send(&self, to: To, hashes: &[u64]) -> Result<()> {
-        let mut body = Vec::with_capacity(Stamp::LEN + 8 * hashes.len());
-        body.extend_from_slice(&self.stamp.encode());
-        body.extend(hashes.iter().flat_map(|h| h.to_le_bytes()));
+    async fn send(&self, to: To, keys: &[u8]) -> Result<()> {
+        let body = [&self.stamp.encode(), keys].concat();
         self.write(subject(&self.names, Of::Keys(to)), body).await
     }
 
@@ -415,7 +419,7 @@ impl Session for Conn {
     async fn last(&self, of: Of) -> Result<Option<Vec<u8>>> {
         let newest = json!({ "last_by_subj": ">" });
         let entry = self.message(&self.names.of(of), &newest).await?;
-        Ok(entry.map(|e| e.body(self.stamp).to_vec()))
+        Ok(entry.map(|e| e.body().to_vec()))
     }
 
     async fn lost(&self) -> Error {
@@ -474,10 +478,10 @@ impl Entry {
         entry().ok_or_else(|| unreadable("a message"))
     }
 
-    fn body(self, me: Stamp) -> Bytes {
+    fn body(self) -> Bytes {
         match self.expired {
             Some(writer) => {
-                let mut body = Stamp { writer, ..me }.encode().to_vec();
+                let mut body = Stamp { writer }.encode().to_vec();
                 body.push(State::Expired.encode());
                 body.into()
             }
@@ -521,7 +525,7 @@ impl Reader {
         let what = json!({ "seq": from, "batch": BATCH, "max_bytes": BATCH_BYTES });
         let mut take = |mark: &mut Mark, entry: Entry| {
             *mark = Mark::at(entry.seq + 1, entry.time);
-            sink(entry.time, &entry.body(self.conn.stamp));
+            sink(entry.time, &entry.body());
         };
         // Of the state log only the newest entry of each server is there.
         let follows = |mark: &Mark, entry: &Entry| {
@@ -659,7 +663,7 @@ impl Reading for Reader {
             let next = mark.next.unwrap_or(1);
             if entry.seq == next {
                 *mark = Mark::at(next + 1, entry.time);
-                sink(entry.time, &entry.body(self.conn.stamp));
+                sink(entry.time, &entry.body());
             } else if entry.seq > next {
                 // The others and this one are fetched.
                 self.known = self.known.max(entry.seq);
@@ -838,7 +842,7 @@ mod tests {
         let client = async_nats::connect(format!("nats://{addr}")).await.unwrap();
         let (_gone, lost) = tokio::sync::watch::channel(false);
         let names = Names::new("t", "z").unwrap();
-        let stamp = Stamp::new(|_: &[u8]| 1, "a", "z");
+        let stamp = Stamp::new("a", "z");
         let conn = Conn {
             client,
             names,

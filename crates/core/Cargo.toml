@@ -12,7 +12,7 @@ description = "In-memory sharded cache engine with adaptive eviction (CAR) and T
 crc32fast = "1.5"
 lz4_flex.workspace = true
 thiserror.workspace = true
-rapidhash = { version = "4.5", default-features = false, features = ["std"] }
+rapidhash.workspace = true
 parking_lot.workspace = true
 libc = "0.2"
 
@@ -21,9 +21,9 @@ libc = "0.2"
 # not sleep). The offset costs an atomic load per clock read: never enable
 # this outside tests.
 test-util = []
-# `Cache::repeatable`, for runs that repeat exactly (`bench/hitratio`): it
-# leaves out what the process takes in memory, so not for serving.
-repeatable = []
+# `Cache::with_hash_seed`, for runs that repeat exactly (`bench/hitratio`).
+# Whoever knows the seed can choose keys that collide: not for serving.
+hash-seed = []
 
 [lints]
 workspace = true

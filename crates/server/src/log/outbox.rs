@@ -1,38 +1,21 @@
-//! The entries a server has yet to write to the logs, in memory. No operation
+//! The keys a server has yet to write to the logs, in memory. No operation
 //! waits for more than one of these locks, and a key that changes again before
-//! its entry is sent is in here once.
+//! it is sent is in here once.
 //!
-//! Entries are *fresh*, or *late* once the log was down while they were here:
+//! Keys are *fresh*, or *late* once the log was down while they were here:
 //! fresh ones go first and as fast as they can, late ones after them and at a
 //! limited rate, or every zone would lose that many keys at once when the log
 //! is back.
 
-use std::collections::HashSet;
-use std::hash::{BuildHasherDefault, Hasher};
+use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 
-use parking_lot::Mutex;
+use hashbrown::HashTable;
+use parking_lot::{Mutex, MutexGuard};
+use rapidhash::quality::RandomState;
 use tokio::sync::Notify;
 
-/// The hashes are hashes already.
-#[derive(Default)]
-struct Id(u64);
-
-impl Hasher for Id {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, _: &[u8]) {
-        unreachable!("only u64 keys")
-    }
-
-    fn write_u64(&mut self, n: u64) {
-        self.0 = n;
-    }
-}
-
-type Set = HashSet<u64, BuildHasherDefault<Id>>;
+use super::entry;
 
 /// The logs that take entries of keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,11 +30,84 @@ impl To {
 
 /// Parts with a lock each, for the workers not to wait for one another.
 const PARTS: usize = 64;
-/// What an entry takes in one of these sets, about: they double as they fill,
-/// so it is 10 to 20 bytes.
-const ENTRY: usize = 16;
-/// A set that was larger than this gives its memory back once it is empty.
-const KEEP: usize = 1024;
+/// What a key takes besides its bytes, about: a table doubles as it fills.
+const ENTRY: usize = 8;
+/// What was larger than this gives its memory back once it is empty.
+const KEEP: usize = 16 << 10;
+/// The most keys sent at once, and the most bytes of them: a broker takes messages
+/// of 1 MiB if it is not told otherwise.
+pub const MOST_KEYS: usize = 8192;
+pub const MOST_BYTES: usize = 256 << 10;
+
+/// A set of keys. They are not chosen by whoever knows how they are hashed.
+#[derive(Default)]
+struct Keys {
+    /// One after the other, as [`entry::push`] writes them, and with those that
+    /// were removed.
+    bytes: Vec<u8>,
+    /// Where each starts, by its hash.
+    starts: HashTable<u32>,
+}
+
+impl Keys {
+    fn len(&self) -> usize {
+        self.starts.len()
+    }
+
+    /// The memory they take, about.
+    fn size(&self) -> usize {
+        self.bytes.len() + ENTRY * self.len()
+    }
+
+    fn has(&self, hash: u64, key: &[u8]) -> bool {
+        let same = |&at: &u32| at_start(&self.bytes, at) == key;
+        self.starts.find(hash, same).is_some()
+    }
+
+    /// Add `key`, which must not be here.
+    fn add(&mut self, hash: u64, key: &[u8], hasher: &RandomState) {
+        let Self { bytes, starts } = self;
+        let room = entry::len_of(key);
+        if bytes.capacity() - bytes.len() < room {
+            // Not twice as much: the cache would have that much less.
+            bytes.reserve_exact(room.max(bytes.capacity() / 4).max(256));
+        }
+        let at = bytes.len() as u32;
+        entry::push(bytes, key);
+        starts.insert_unique(hash, at, |&at| hash_of(hasher, at_start(bytes, at)));
+    }
+
+    fn remove(&mut self, hash: u64, key: &[u8]) {
+        let Self { bytes, starts } = self;
+        if let Ok(found) = starts.find_entry(hash, |&at| at_start(bytes, at) == key) {
+            found.remove();
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &[u8]> {
+        self.starts.iter().map(|&at| at_start(&self.bytes, at))
+    }
+
+    fn clear(&mut self) {
+        if self.bytes.capacity() > KEEP {
+            *self = Self::default();
+        } else {
+            self.bytes.clear();
+            self.starts.clear();
+        }
+    }
+}
+
+/// The key that starts there.
+fn at_start(bytes: &[u8], at: u32) -> &[u8] {
+    entry::split(&bytes[at as usize..]).expect("a key").0
+}
+
+fn hash_of(hasher: &RandomState, key: &[u8]) -> u64 {
+    let mut h = hasher.build_hasher();
+    h.write(key);
+    h.finish()
+}
 
 #[derive(Default)]
 #[repr(align(64))]
@@ -60,34 +116,48 @@ struct Part(Mutex<Sets>);
 #[derive(Default)]
 struct Sets {
     /// By [`To`].
-    fresh: [Set; 2],
-    late: [Set; 2],
+    fresh: [Keys; 2],
+    late: [Keys; 2],
 }
 
 impl Sets {
+    fn all(&self) -> impl Iterator<Item = &Keys> {
+        self.fresh.iter().chain(&self.late)
+    }
+
     fn len(&self) -> usize {
-        self.fresh.iter().chain(&self.late).map(Set::len).sum()
+        self.all().map(Keys::len).sum()
+    }
+
+    /// Whether `key` would be more than `most` bytes of them. There is always room
+    /// for one.
+    fn full(&self, key: &[u8], most: usize) -> bool {
+        let size: usize = self.all().map(Keys::size).sum();
+        size > 0 && size + entry::len_of(key) + ENTRY > most
     }
 }
 
 pub struct Outbox {
     parts: Box<[Part]>,
-    /// The most entries a part holds.
+    /// The most bytes a part holds.
     most: usize,
+    hasher: RandomState,
     /// Whether the sender has to look: set by whoever has something for it.
     work: AtomicBool,
     sender: Notify,
     dropped: AtomicU64,
-    /// Entries that are out in a [`Taken`].
+    /// Keys that are out in a [`Taken`].
     in_flight: AtomicUsize,
 }
 
 impl Outbox {
-    /// Holding `bytes` of entries at the most, about.
+    /// Holding `bytes` of keys at the most, about.
     pub fn new(bytes: usize) -> Self {
         Self {
             parts: (0..PARTS).map(|_| Part::default()).collect(),
-            most: (bytes / ENTRY / PARTS).max(1),
+            // Where a key starts is a `u32`.
+            most: (bytes / PARTS).min(u32::MAX as usize),
+            hasher: RandomState::new(),
             work: AtomicBool::new(false),
             sender: Notify::new(),
             dropped: AtomicU64::new(0),
@@ -95,22 +165,30 @@ impl Outbox {
         }
     }
 
-    /// Have `hash` written to `to`; dropped, and counted, if there is no room.
-    #[inline]
-    pub fn put(&self, to: To, hash: u64) {
-        // Not the bits the sets go by, nor the cache's shards.
+    /// The hash of `key`, and the part that it belongs in.
+    fn part(&self, key: &[u8]) -> (u64, MutexGuard<'_, Sets>) {
+        let hash = hash_of(&self.hasher, key);
+        // Not the bits the tables go by.
         let part = &self.parts[(hash >> 40) as usize % PARTS];
-        let mut sets = part.0.lock();
-        if sets.fresh[to as usize].contains(&hash) {
+        (hash, part.0.lock())
+    }
+
+    /// Have `key` written to `to`; dropped, and counted, if there is no room.
+    pub fn put(&self, to: To, key: &[u8]) {
+        let (hash, mut sets) = self.part(key);
+        if sets.fresh[to as usize].has(hash, key) {
             return;
         }
-        // It is a new entry now.
-        if !sets.late[to as usize].remove(&hash) && sets.len() >= self.most {
-            drop(sets);
-            self.dropped.fetch_add(1, Relaxed);
+        if sets.full(key, self.most) {
+            // One that is here is written all the same, late as it is.
+            if !sets.late[to as usize].has(hash, key) {
+                self.dropped.fetch_add(1, Relaxed);
+            }
             return;
         }
-        sets.fresh[to as usize].insert(hash);
+        // It is a new one now.
+        sets.late[to as usize].remove(hash, key);
+        sets.fresh[to as usize].add(hash, key, &self.hasher);
         drop(sets);
         self.wake();
     }
@@ -140,57 +218,54 @@ impl Outbox {
         self.work.store(false, Relaxed);
     }
 
-    /// Take all the fresh entries for `to`.
+    /// Take all the fresh keys for `to`.
     pub fn take(&self, to: To) -> Taken<'_> {
-        let mut hashes = Vec::new();
+        let mut taken = self.taken(to);
         for part in &self.parts {
-            // Counted before they are gone from here, for `len`.
-            let set = &mut part.0.lock().fresh[to as usize];
-            self.in_flight.fetch_add(set.len(), Relaxed);
-            hashes.extend(set.drain());
-            shrink(set);
+            taken.take(&mut part.0.lock().fresh[to as usize]);
         }
-        self.taken(to, hashes)
+        taken
     }
 
-    /// Take `least` late entries for `to` or, as a part is taken whole, more; fewer
+    /// Take `least` late keys for `to` or, as a part is taken whole, more; fewer
     /// only if there are no more.
     pub fn take_late(&self, to: To, least: usize) -> Taken<'_> {
-        let mut hashes = Vec::new();
+        let mut taken = self.taken(to);
+        let mut n = 0;
         for part in &self.parts {
-            if hashes.len() >= least {
+            if n >= least {
                 break;
             }
-            let set = &mut part.0.lock().late[to as usize];
-            self.in_flight.fetch_add(set.len(), Relaxed);
-            hashes.extend(set.drain());
-            shrink(set);
+            n += taken.take(&mut part.0.lock().late[to as usize]);
         }
-        self.taken(to, hashes)
+        taken
     }
 
-    fn taken(&self, to: To, hashes: Vec<u64>) -> Taken<'_> {
+    fn taken(&self, to: To) -> Taken<'_> {
         Taken {
             outbox: self,
             to,
-            hashes,
+            keys: Vec::new(),
+            start: 0,
+            given: (0, 0),
         }
     }
 
     /// These were taken and could not be written: they are late.
-    fn put_back(&self, to: To, hashes: &[u64]) {
-        for &hash in hashes {
-            let mut sets = self.parts[(hash >> 40) as usize % PARTS].0.lock();
-            if sets.fresh[to as usize].contains(&hash) {
-                continue;
-            }
-            if sets.len() >= self.most {
+    fn put_back(&self, to: To, keys: &[u8]) {
+        for key in entry::keys(keys) {
+            let (hash, mut sets) = self.part(key);
+            let has = |keys: &[Keys; 2]| keys[to as usize].has(hash, key);
+            if has(&sets.fresh) || has(&sets.late) {
+                // Written once is enough.
+            } else if sets.full(key, self.most) {
                 self.dropped.fetch_add(1, Relaxed);
-                continue;
+            } else {
+                sets.late[to as usize].add(hash, key, &self.hasher);
             }
-            sets.late[to as usize].insert(hash);
+            drop(sets);
+            self.in_flight.fetch_sub(1, Relaxed);
         }
-        self.in_flight.fetch_sub(hashes.len(), Relaxed);
     }
 
     /// The log was down until now: all that is here is late.
@@ -198,92 +273,123 @@ impl Outbox {
         for part in &self.parts {
             let Sets { fresh, late } = &mut *part.0.lock();
             for (fresh, late) in fresh.iter_mut().zip(late) {
-                if late.is_empty() {
+                if late.len() == 0 {
+                    late.clear();
                     std::mem::swap(fresh, late);
-                } else {
-                    late.extend(fresh.drain());
-                    shrink(fresh);
+                    continue;
                 }
+                for key in fresh.iter() {
+                    let hash = hash_of(&self.hasher, key);
+                    if !late.has(hash, key) {
+                        late.add(hash, key, &self.hasher);
+                    }
+                }
+                fresh.clear();
             }
         }
     }
 
-    /// Entries not written yet, those being written included.
+    /// Keys not written yet, those being written included.
     pub fn len(&self) -> usize {
         let held: usize = self.parts.iter().map(|p| p.0.lock().len()).sum();
         held + self.in_flight.load(Relaxed)
     }
 
-    /// Entries dropped since the start for want of room.
+    /// Keys dropped since the start for want of room.
     pub fn dropped(&self) -> u64 {
         self.dropped.load(Relaxed)
     }
 }
 
-/// Entries on their way to the log. Those it is dropped with were not written,
-/// and are back in the outbox as late ones.
+/// Keys on their way to the log. Those it is dropped with were not written, and
+/// are back in the outbox as late ones.
 pub struct Taken<'a> {
     outbox: &'a Outbox,
     to: To,
-    hashes: Vec<u64>,
+    /// As [`entry::push`] writes them.
+    keys: Vec<u8>,
+    /// Where those begin that are not written yet.
+    start: usize,
+    /// What [`next`](Self::next) gave: how many bytes, and how many keys.
+    given: (usize, usize),
 }
 
 impl Taken<'_> {
+    /// Take all of `keys`: how many.
+    fn take(&mut self, keys: &mut Keys) -> usize {
+        let n = keys.len();
+        // Counted before they are gone from there, for `Outbox::len`.
+        self.outbox.in_flight.fetch_add(n, Relaxed);
+        keys.iter().for_each(|key| entry::push(&mut self.keys, key));
+        keys.clear();
+        n
+    }
+
     /// The log they are for.
     pub fn to(&self) -> To {
         self.to
     }
 
     pub fn is_empty(&self) -> bool {
-        self.hashes.is_empty()
+        self.start == self.keys.len()
     }
 
-    /// The next to write, `most` of them or fewer.
-    pub fn next(&self, most: usize) -> &[u64] {
-        &self.hashes[self.hashes.len().saturating_sub(most)..]
+    /// The next to write, as [`entry::keys`] reads them: `most` of them or fewer,
+    /// and as many as may be sent at once.
+    pub fn next(&mut self, most: usize) -> &[u8] {
+        let rest = &self.keys[self.start..];
+        let (mut len, mut n) = (0, 0);
+        for key in entry::keys(rest).take(most.min(MOST_KEYS)) {
+            let more = len + entry::len_of(key);
+            if more > MOST_BYTES {
+                break;
+            }
+            (len, n) = (more, n + 1);
+        }
+        self.given = (len, n);
+        &rest[..len]
     }
 
-    /// The `n` that [`next`](Self::next) gave were written.
-    pub fn written(&mut self, n: usize) {
-        self.hashes.truncate(self.hashes.len() - n);
+    /// What [`next`](Self::next) gave was written: how many keys that were.
+    pub fn written(&mut self) -> usize {
+        let (len, n) = std::mem::take(&mut self.given);
+        self.start += len;
         self.outbox.in_flight.fetch_sub(n, Relaxed);
+        n
     }
 }
 
 impl Drop for Taken<'_> {
     fn drop(&mut self) {
-        self.outbox.put_back(self.to, &self.hashes);
+        self.outbox.put_back(self.to, &self.keys[self.start..]);
     }
 }
 
-fn shrink(set: &mut Set) {
-    if set.capacity() > KEEP {
-        *set = Set::default();
-    }
-}
+const _: () = assert!(size_of::<u16>() + oxicache_core::MAX_KEY <= MOST_BYTES);
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
 
-    /// As the cache's hashes are: any bit may be set.
-    fn hash(i: u64) -> u64 {
-        (i + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    fn key(i: usize) -> Vec<u8> {
+        format!("key {i}").into_bytes()
     }
 
     /// Write all of `t`, and say what it was.
-    fn write(mut t: Taken<'_>) -> Vec<u64> {
+    fn write(mut t: Taken<'_>) -> Vec<Vec<u8>> {
         let mut v = Vec::new();
         while !t.is_empty() {
-            let n = t.next(100).len();
-            v.extend_from_slice(t.next(100));
-            t.written(n);
+            let before = v.len();
+            v.extend(entry::keys(t.next(100)).map(<[u8]>::to_vec));
+            assert_eq!(t.written(), v.len() - before);
         }
         v.sort_unstable();
         v
     }
 
-    fn write_late(o: &Outbox, to: To) -> Vec<u64> {
+    fn write_late(o: &Outbox, to: To) -> Vec<Vec<u8>> {
         let mut v = Vec::new();
         loop {
             let t = o.take_late(to, 10);
@@ -300,66 +406,95 @@ mod tests {
     fn repeats_are_one_entry_of_each_log() {
         let o = Outbox::new(1 << 20);
         for i in 0..1000 {
-            o.put(To::General, hash(i % 250));
-            o.put(To::Zone, hash(i % 10));
+            o.put(To::General, &key(i % 250));
+            o.put(To::Zone, &key(i % 10));
         }
         assert_eq!(o.len(), 260);
-        let mut want: Vec<u64> = (0..250).map(hash).collect();
+        let mut want: Vec<_> = (0..250).map(key).collect();
         want.sort_unstable();
         assert_eq!(write(o.take(To::General)), want);
         assert_eq!(write(o.take(To::Zone)).len(), 10);
         assert_eq!((o.len(), o.dropped()), (0, 0));
         // After that it is an entry again.
-        o.put(To::General, hash(0));
-        assert_eq!(write(o.take(To::General)), [hash(0)]);
+        o.put(To::General, &key(0));
+        assert_eq!(write(o.take(To::General)), [key(0)]);
     }
 
     #[test]
     fn what_was_here_while_the_log_was_down_is_late() {
         let o = Outbox::new(1 << 20);
         for i in 0..100 {
-            o.put(To::General, hash(i));
+            o.put(To::General, &key(i));
         }
         let mut sent = o.take(To::General);
         assert_eq!(o.len(), 100, "those being sent count");
-        let written = sent.next(40).to_vec();
-        assert_eq!(written.len(), 40);
-        sent.written(40);
+        let written: HashSet<_> = entry::keys(sent.next(40)).map(<[u8]>::to_vec).collect();
+        assert_eq!((written.len(), sent.written()), (40, 40));
         for i in 100..110 {
-            o.put(To::General, hash(i));
+            o.put(To::General, &key(i));
         }
+        // Asked for, but not written.
+        sent.next(10);
         drop(sent);
         o.grow_late();
         assert_eq!(o.len(), 70);
         assert!(write(o.take(To::General)).is_empty());
         // Changed again since, one of them is new.
-        o.put(To::General, hash(105));
+        o.put(To::General, &key(105));
         assert_eq!(o.len(), 70);
-        assert_eq!(write(o.take(To::General)), [hash(105)]);
-        let late = write_late(&o, To::General);
-        assert_eq!(late.len(), 69);
-        assert!(!late.contains(&hash(105)));
-        assert!(written.iter().all(|h| !late.contains(h)));
+        assert_eq!(write(o.take(To::General)), [key(105)]);
+        // And another is, until the log is lost once more.
+        o.put(To::General, &key(106));
+        o.put(To::General, &key(110));
+        o.grow_late();
+        let late: HashSet<_> = write_late(&o, To::General).into_iter().collect();
+        assert_eq!(late.len(), 70);
+        assert!(late.contains(&key(106)) && late.contains(&key(110)));
+        assert!(!late.contains(&key(105)) && late.is_disjoint(&written));
         assert_eq!(o.len(), 0);
     }
 
     #[test]
     fn past_the_limit_the_new_ones_are_dropped() {
-        let o = Outbox::new(64 << 10);
-        let most = (64 << 10) / ENTRY as u64;
-        for i in 0..2 * most {
-            o.put(To::General, hash(i));
+        let bytes = 64 << 10;
+        let o = Outbox::new(bytes);
+        let most = bytes / (entry::len_of(&key(1000)) + ENTRY);
+        for i in 1000..1000 + 2 * most {
+            o.put(To::General, &key(i));
         }
-        let kept = o.len() as u64;
+        let kept = o.len();
         assert!(kept <= most && kept > most * 9 / 10, "{kept} of {most}");
-        assert_eq!(o.dropped(), 2 * most - kept);
-        // What is there already takes no more room.
+        assert_eq!(o.dropped() as usize, 2 * most - kept);
+        // What is there already takes no more room, nor is it lost.
         let dropped = o.dropped();
-        for h in write(o.take(To::General)) {
-            o.put(To::General, h);
-            o.put(To::General, h);
+        o.grow_late();
+        let late = write_late(&o, To::General);
+        for key in &late {
+            o.put(To::General, key);
+            o.put(To::General, key);
         }
-        assert_eq!(o.dropped(), dropped);
+        o.grow_late();
+        late.iter().for_each(|key| o.put(To::General, key));
+        assert_eq!((o.len(), o.dropped()), (kept, dropped));
+    }
+
+    /// Small as it may be, and long as the keys are.
+    #[test]
+    fn the_longest_keys_fit() {
+        let long = |i: u8| vec![i; oxicache_core::MAX_KEY];
+        let o = Outbox::new(1);
+        o.put(To::General, &long(0));
+        assert_eq!(write(o.take(To::General)), [long(0)]);
+
+        let o = Outbox::new(64 << 20);
+        (0..10).for_each(|i| o.put(To::General, &long(i)));
+        let mut t = o.take(To::General);
+        let mut sent = 0;
+        while !t.is_empty() {
+            assert!(t.next(usize::MAX).len() <= MOST_BYTES);
+            sent += t.written();
+        }
+        assert_eq!(sent, 10);
     }
 
     #[test]
@@ -383,7 +518,7 @@ mod tests {
             });
             for t in 0..4 {
                 let o = &o;
-                s.spawn(move || (0..n).for_each(|i| o.put(To::General, hash((t * n + i) as u64))));
+                s.spawn(move || (0..n).for_each(|i| o.put(To::General, &key(t * n + i))));
             }
             sender.join().unwrap()
         });
