@@ -15,6 +15,9 @@
 {{- if not (regexMatch "^[A-Za-z0-9._:/-]{1,255}$" $zone) }}
 {{- fail (printf "zone %q: a zone is 1 to 255 letters, digits and . _ - : /" $zone) }}
 {{- end }}
+{{- if and $.Values.zoneNodeLabel (not (regexMatch "^([A-Za-z0-9][A-Za-z0-9._-]{0,61})?[A-Za-z0-9]$" $zone)) }}
+{{- fail (printf "zone %q: no node can have it as its zoneNodeLabel, which takes 1 to 63 letters, digits and . _ - with a letter or a digit at both ends" $zone) }}
+{{- end }}
 {{- $slug := include "oxicache.zoneSlug" $zone }}
 {{- if not $slug }}
 {{- fail (printf "zone %q: a zone needs a letter or a digit, for the name of its StatefulSet" $zone) }}

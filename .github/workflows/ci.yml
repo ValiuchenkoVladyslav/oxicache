@@ -134,7 +134,7 @@ jobs:
           helm lint --strict charts/oxicache --set token.value=ci
           log="--set log.url=nats://n:4222 --set-string log.seed.value=0123456789abcdef"
           template() { helm template cache charts/oxicache --set token.value=ci "$@"; }
-          helm template cache charts/oxicache --set 'zones={a,eu/b}' --set token.existingSecret=t \
+          helm template cache charts/oxicache --set 'zones={a,eu-b}' --set token.existingSecret=t \
             --set tls.existingSecret=c --set http.enabled=true \
             --set zoneNodeLabel=topology.kubernetes.io/zone --set log.url=kafka+tls://k:9092 \
             --set log.seed.existingSecret=s --set log.auth.existingSecret=p --set log.auth.user=u \
@@ -165,7 +165,7 @@ jobs:
           # What would come out as something else, be lost in an upgrade, or go on with
           # values that have changed.
           for values in 'image: {tag: 1.10}' 'extraEnv: [{name: RUST_LOG, value: debug}]' \
-            'zones: [_]' 'zones: [a, b]' \
+            'zones: [_]' 'zones: [a, b]' '{zones: [eu/b], zoneNodeLabel: zone}' \
             '{log: {url: "nats://n:4222"}}' \
             '{log: {url: "nats://n:4222", seed: {value: 1234567812345678}}}' \
             '{log: {url: "nats://n:4222", seed: {value: "0123456789abcdef"}, auth: {user: u}}}' \
