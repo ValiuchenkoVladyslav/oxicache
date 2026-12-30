@@ -73,9 +73,12 @@ _oxicache._tcp.cache-oxicache-eu-1b.prod.svc.cluster.local
 
 ## Upgrades
 
-`helm upgrade` restarts the servers one after another in each zone, and all zones at once. After each,
-Kubernetes waits 20 s, for clients to find that it is back before the next one stops. Meanwhile the others
-of the zone have its keys.
+`helm upgrade` restarts the servers one after another in each zone, and all zones at once. While one is away
+the others of the zone have its keys.
+
+A pod is ready only 45 s after it listens, and until then neither an upgrade nor a drain of a node takes the
+next one of its zone. Clients need that long to find that it is back: they look every 15 s, and the cluster's
+DNS may give the pod's old address for 30 s. They use it as soon as they find it, ready or not.
 
 ```sh
 helm upgrade cache charts/oxicache --reuse-values --set image.tag=0.2.0
@@ -86,8 +89,9 @@ helm upgrade cache charts/oxicache --reuse-values --set image.tag=0.2.0
   `snapshot.enabled` a server comes back with what it had, less what changed meanwhile. Without, it comes
   back empty, and its share is missed once more.
 - **One server in a zone** has no other to take its keys. As all zones restart at once, no zone is up while
-  they do, and calls fail. Run at least two servers in each. The same happens with a `min_up` of the clients as
-  high as `replicas`.
+  they do, and calls fail. Keep at least the two in each that are the default. The same happens with a `min_up`
+  of the clients as high as `replicas`.
+- **`--wait`** waits for all of them: give it a `--timeout` of about a minute for each server of a zone.
 - **What must not be mixed.** If the release notes say that the protocol or the hash of keys has changed,
   old and new servers cannot run side by side. Then stop them all, wait until no pod is left, and start again
   with a new log:

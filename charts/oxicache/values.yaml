@@ -11,7 +11,7 @@ zoneNodeLabel: ""
 
 # Servers in each zone, which split its keys. With one, calls fail while an upgrade
 # restarts it, in all zones at once.
-replicas: 1
+replicas: 2
 
 # Memory of each server, all of the process included: `512M`, `4G`, or bytes.
 capacity: 1G
@@ -81,8 +81,8 @@ log:
     caKey: ca.crt
     certKey: ""
 
-# Keep the cache across restarts, in a volume for each server. Several servers need
-# a `log`, to learn what changed while they were away. The volumes are deleted with
+# Keep the cache across restarts, in a volume for each server. With more than one
+# server (`replicas`) it needs a `log`, to learn what changed while they were away. The volumes are deleted with
 # the StatefulSet.
 snapshot:
   enabled: false
@@ -115,7 +115,8 @@ terminationGracePeriodSeconds: 120
 seccompProfile:
   type: Unconfined
 
-# At most one server of a zone is taken down at a time by drains.
+# At most one server of a zone is taken down at a time by drains, and the next one
+# only once clients have found that the last is back.
 podDisruptionBudget:
   enabled: true
 

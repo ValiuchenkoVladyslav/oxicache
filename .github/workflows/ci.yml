@@ -142,16 +142,19 @@ jobs:
             grep -F 'value: /log-tls/client.pem'
           template $log --set log.auth.existingSecret=p | grep -F 'value: /log-auth/user.creds'
           template $log | grep -F 'log-seed: "0123456789abcdef"'
-          template --set snapshot.enabled=true | grep -F 'value: /data/snapshot'
+          template --set snapshot.enabled=true --set replicas=1 | grep -F 'value: /data/snapshot'
           # A volume left behind would bring an old cache back later.
-          template --set snapshot.enabled=true | grep -F 'whenDeleted: Delete'
+          template --set snapshot.enabled=true --set replicas=1 | grep -F 'whenDeleted: Delete'
           template $log --set snapshot.enabled=true --set replicas=3 | grep -F 'value: /data/snapshot'
           # Every zone has its own name, and is upgraded by Kubernetes.
           test "$(template $log --set 'zones={a,eu/b}' | grep -c 'type: RollingUpdate')" = 2
           test "$(template $log --set 'zones={a,eu/b}' | grep -c 'kind: Service$')" = 2
           template $log --set 'zones={a,eu/b}' | grep -xF '  serviceName: cache-oxicache-eu-b'
-          # The next server is not restarted before clients use the last one again.
-          template --set replicas=2 | grep 'minReadySeconds: 20'
+          # A zone has a server left while one restarts, and that one is ready, for an
+          # upgrade or a drain to take the next, once clients use it again.
+          template | grep -xF '  replicas: 2'
+          template | grep -xF '            successThreshold: 10'
+          template | grep -xF '  publishNotReadyAddresses: true'
           # Numbers, which a values file makes floats of.
           printf 'capacity: 4294967296\ntoken: {value: "123456"}\n' |
             helm template cache charts/oxicache -f - | grep -F 'value: "4294967296"'
@@ -169,7 +172,7 @@ jobs:
             '{log: {url: "nats://n:4222"}}' \
             '{log: {url: "nats://n:4222", seed: {value: 1234567812345678}}}' \
             '{log: {url: "nats://n:4222", seed: {value: "0123456789abcdef"}, auth: {user: u}}}' \
-            '{replicas: 2, snapshot: {enabled: true}}'; do
+            'snapshot: {enabled: true}'; do
             if echo "$values" | template -f - >/dev/null; then
               echo "accepted: $values"; exit 1
             fi

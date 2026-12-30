@@ -418,8 +418,9 @@ if no server could be reached at all, an old value may have stayed.
 - the source has replicas, and an old value was read from one that lagged.
 
 **Restarts** go one server after another in each zone, in all zones at once. Wait 20 s after each, for clients
-to find that it is back before the next one stops. The Helm chart does this by itself. A zone with one server is
-down meanwhile: with one in every zone, calls fail unless the zones take turns.
+to find that it is back before the next one stops. If its name has a new address then, wait for as long as DNS may
+give the old one, too. The Helm chart does all this by itself. A zone with one server is down meanwhile: with one in
+every zone, calls fail unless the zones take turns.
 
 While a server is away, its share of the zone's keys is missed: a third with 3 servers, a tenth with 10. Without
 a [snapshot](#snapshots) it is missed once more when the server is back.

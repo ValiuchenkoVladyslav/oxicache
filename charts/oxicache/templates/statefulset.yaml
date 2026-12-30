@@ -8,7 +8,7 @@
 {{- fail "several zones need log.url: without a log no zone learns what changed in the others" }}
 {{- end }}
 {{- if and .Values.snapshot.enabled (not $log.url) (gt (int .Values.replicas) 1) }}
-{{- fail "snapshot.enabled needs log.url with more than one server: one would come back with keys that were deleted while it was away" }}
+{{- fail "snapshot.enabled needs log.url with more than one server: one would come back with keys that were deleted while it was away (or set replicas to 1)" }}
 {{- end }}
 {{- range $z := .Values.zones }}
 {{- $zone := toString $z }}
@@ -44,11 +44,9 @@ spec:
   replicas: {{ $.Values.replicas }}
   # Servers do not know of each other: none waits for another.
   podManagementPolicy: Parallel
-  # One after another, and all zones at once. A client finds within 15 s that a
-  # server is back; without the wait the next one would stop before.
+  # One after another, and all zones at once.
   updateStrategy:
     type: RollingUpdate
-  minReadySeconds: 20
   selector:
     matchLabels:
       {{- include "oxicache.selector" $ | nindent 6 }}
@@ -200,11 +198,15 @@ spec:
             - name: http
               containerPort: 4434
             {{- end }}
-          # It listens once its snapshot is loaded.
+          # It listens once its snapshot is loaded. Clients use it whether it is ready
+          # or not, but until it is, no upgrade or drain takes the next one of its
+          # zone. So it takes 45 s, for clients to have found that it is back: they
+          # look every 15 s, and DNS may give its old address for 30 s.
           readinessProbe:
             tcpSocket:
               port: oxicache
             periodSeconds: 5
+            successThreshold: 10
           {{- with $.Values.resources }}
           resources: {{- toYaml . | nindent 12 }}
           {{- end }}

@@ -156,9 +156,12 @@ With `--snapshot` and a log, a server that is stopped keeps its cache and comes 
 third of the keys with 3 servers, a tenth with 10. With a snapshot that is all. After a crash or without a snapshot,
 the same share is missed once more when it is back.
 
-**Upgrades** restart one server at a time in each zone, and all zones at once. After each there is a wait of 20 seconds,
-longer than it takes a client to notice that it is back. So every zone needs at least two servers. With one, all zones
-are down at the same moment.
+**Upgrades** restart one server at a time in each zone, and all zones at once. So every zone needs at least two servers,
+which is the chart's default. With one, all zones are down at the same moment.
+
+After each server there is a wait, for clients to notice that it is back before the next one stops. They ping it every
+15 seconds, so 20 seconds do if its address stays the same. A pod comes back with a new one, and DNS may give the old
+one for 30 seconds more. So the chart waits 45 seconds, and drains of nodes do too.
 
 Some changes cannot be made one server at a time. Stop all servers for them, and start them with a new log:
 
