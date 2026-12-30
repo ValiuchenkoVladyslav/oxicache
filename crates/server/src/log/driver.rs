@@ -36,8 +36,9 @@ const MOST: usize = 8192;
 const LATE_EVERY: Duration = Duration::from_millis(100);
 const LATE_MOST: usize = 1000;
 /// How long fills are still logged once a server is back: clients that ping it
-/// every 15 s may not have noticed yet.
-const AFTER_BACK: Duration = Duration::from_secs(30);
+/// every 15 s, and are given its old address by DNS for 30 s, may not have noticed
+/// yet.
+const AFTER_BACK: Duration = Duration::from_secs(60);
 /// The least time between two complaints about the same.
 const COMPLAIN: Duration = Duration::from_secs(30);
 

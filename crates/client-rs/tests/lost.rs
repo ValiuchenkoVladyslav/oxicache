@@ -255,6 +255,24 @@ async fn an_update_that_nobody_waits_for_is_made_up_for_too() {
     }
 }
 
+/// A server is who it is in its zone: that another zone has one of the same name
+/// makes no difference.
+#[tokio::test]
+async fn a_namesake_in_the_next_zone_is_another_server() {
+    let (hangs, asked) = recorder("s1", "a", true, |_| true).await;
+    let (next, told) = recorder("s1", "b", true, |_| false).await;
+    let of = zones(&[("a", &[hangs]), ("b", &[next])]);
+    let to = alike(of).failover(after_one(HOUR));
+    let c = to.connect().await.unwrap();
+    change(&c, "k", Op::Set).await.unwrap_err();
+    assert_eq!(taken(&asked), [(Op::Set, "k".into())]);
+    assert_eq!(taken(&told), [(Op::Del, "k".into())]);
+    assert_eq!(c.zone(), "b");
+    assert_eq!(c.node_for("k"), "s1");
+    change(&c, "k", Op::Set).await.unwrap();
+    assert_eq!(taken(&told), [(Op::Set, "k".into())]);
+}
+
 /// With the last server of a zone gone, one of the next zone is told.
 #[tokio::test]
 async fn an_update_lost_with_its_zone_is_made_up_for_in_the_next() {

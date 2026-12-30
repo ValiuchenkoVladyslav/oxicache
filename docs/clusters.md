@@ -144,7 +144,7 @@ With `--snapshot` and a log, a server that is stopped keeps its cache and comes 
 2. It finishes the requests it has, sends what is left in its queue, and saves its cache in a snapshot, with its place
    in the log.
 3. When it starts, it loads the snapshot and reads what was logged since. Only then does it listen.
-4. It says "back". The others go on logging fills for 30 seconds, as some clients have not noticed yet.
+4. It says "back". The others go on logging fills for 60 seconds, as some clients have not noticed yet.
 
 **When it starts empty instead.** The rule is to lose the cache rather than to serve a value that may be old:
 

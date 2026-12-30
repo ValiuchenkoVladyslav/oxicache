@@ -175,8 +175,8 @@ fn who_is_away() {
     assert!(says(State::Away, 3700, None), "the broker says when");
     assert!(!says(State::Expired, 0, None));
     assert!(says(State::Back, 0, hour));
-    assert!(says(State::Back, 25, hour));
-    assert!(!says(State::Back, 60, hour));
+    assert!(says(State::Back, 50, hour), "DNS gave its old address");
+    assert!(!says(State::Back, 90, hour));
     // The newest counts, and one of several is enough.
     let mut s = driver::States::default();
     s.put(1, State::Back, before(100));

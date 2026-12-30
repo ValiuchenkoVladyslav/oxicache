@@ -306,6 +306,20 @@ describe("an update that was not answered", () => {
     c.close();
   });
 
+  test("one of the same name in the next zone is another server", async () => {
+    const w = new World();
+    const lost = recorded(w.add("a:1", "s1"), (o) => o !== Op.Ping);
+    const told = recorded(w.add("b:1", "s1"), () => false);
+    const c = await w.zones();
+    await expect(c.set("k", 1)).rejects.toBeInstanceOf(ClosedError);
+    expect(lost).toEqual(["Set k"]);
+    expect(told).toEqual(["Del k"]);
+    expect([c.zone, c.nodeFor("k")]).toEqual(["b", "s1"]);
+    await c.set("k", 1);
+    expect(told).toEqual(["Del k", "Set k"]);
+    c.close();
+  });
+
   test("one that was refused is not", async () => {
     const { c, w, hangs, told, key } = await two();
     c.close();
