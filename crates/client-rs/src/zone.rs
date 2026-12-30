@@ -15,7 +15,7 @@ use std::time::Duration;
 use oxicache_wire::Identity;
 use parking_lot::RwLock;
 use tokio::sync::{Mutex, Notify};
-use tokio::task::{AbortHandle, JoinSet};
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 
 use crate::dns::{Answer, Dns, Members};
@@ -246,7 +246,7 @@ pub(crate) struct Zone {
     /// if anything does.
     wake: Arc<Notify>,
     /// That task, while the zone is in use.
-    watcher: parking_lot::Mutex<Option<AbortHandle>>,
+    watcher: parking_lot::Mutex<Option<JoinHandle<()>>>,
     /// What DNS answered last, for when it does not.
     known: parking_lot::Mutex<Vec<Addr>>,
 }
@@ -458,7 +458,7 @@ impl Zone {
         *self.view.write() = Arc::new(View::new(nodes, Vec::new()));
         if let Some((dns, answer)) = dns {
             let task = tokio::spawn(watch(Arc::downgrade(self), self.wake.clone(), dns, answer));
-            *self.watcher.lock() = Some(task.abort_handle());
+            *self.watcher.lock() = Some(task);
         }
         Ok(())
     }
@@ -499,8 +499,11 @@ impl Zone {
 
     /// Let go of the servers: calls under way finish where they are.
     pub(crate) async fn close(&self) {
-        if let Some(watcher) = self.watcher.lock().take() {
+        let watcher = self.watcher.lock().take();
+        if let Some(watcher) = watcher {
             watcher.abort();
+            // It goes on until it next waits, and could have servers join after this.
+            let _ = watcher.await;
         }
         let mut refused = self.refused.lock().await;
         refused.clear();
