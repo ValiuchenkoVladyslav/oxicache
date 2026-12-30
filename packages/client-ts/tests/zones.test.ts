@@ -361,6 +361,71 @@ describe("the zone in use", () => {
       c.close();
     },
   );
+
+  test("is not left by what was cut short and goes on after all", async () => {
+    // As where a process is frozen until the next request.
+    const w = world("a", "b");
+    const c = await w.zones();
+    const b = must(w.fakes.get("b:1"));
+    const gate = holding(b, (o) => o === Op.Ping);
+    w.fail("a", new ClosedError());
+    const { setTimeout: real } = globalThis;
+    const late: (() => void)[] = [];
+    let now = performance.now();
+    const spies = [
+      spyOn(globalThis, "setTimeout").mockImplementation(((f: () => void) => {
+        late.push(f);
+        return real(f, NEVER);
+      }) as typeof setTimeout),
+      spyOn(performance, "now").mockImplementation(() => now) as never,
+    ];
+    try {
+      await failure(c.get("k"));
+      await until(() => gate.held() === 1);
+      now += 60_000;
+      const call = c.get("k");
+      await until(() => gate.held() === 2);
+      // The time that the first had is over, but not that of the second.
+      late[0]?.();
+      await Bun.sleep(1);
+      gate.letGo();
+      expect(await call).toBeNull();
+      expect(c.zone).toBe("b");
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
+    c.close();
+  });
+
+  test("is looked for again if that was cut short with none up", async () => {
+    const w = world("a", "b");
+    const retryMs = 60_000;
+    const c = await w.zones({ failover: { failures: 1, retryMs } });
+    const b = must(w.fakes.get("b:1"));
+    w.fail("a", new ClosedError());
+    w.fail("b", new ClosedError());
+    let now = performance.now();
+    const spy = spyOn(performance, "now").mockImplementation(() => now);
+    try {
+      await failure(c.get("k"));
+      expect(await failure(c.get("k"))).toBeInstanceOf(ClosedError);
+      w.fail("b", null);
+      const gate = holding(b, (o) => o === Op.Ping);
+      now += retryMs;
+      await failure(c.get("k"));
+      await until(() => gate.held() === 1);
+      // Long enough to take it for cut short, and not for the next round.
+      now += retryMs / 2;
+      await failure(c.get("k"));
+      await until(() => gate.held() === 2);
+      gate.letGo();
+      await until(() => c.zone === "b");
+      expect(await c.get("k")).toBeNull();
+    } finally {
+      spy.mockRestore();
+    }
+    c.close();
+  });
 });
 
 describe("the zones given", () => {

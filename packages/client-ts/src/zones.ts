@@ -294,8 +294,10 @@ export class Zones {
     if (this.looking !== null || this.dead) return;
     const looking = { since: 0 };
     this.looking = looking;
+    // Closed, or cut short for so long that another has gone on: see `wake`.
+    const isOver = () => this.dead !== null || this.looking !== looking;
     const all = async () => {
-      while (this.isNews && !this.dead && this.looking === looking) {
+      while (this.isNews && !isOver()) {
         looking.since = performance.now();
         this.isNews = false;
         const { isDue } = this;
@@ -303,7 +305,7 @@ export class Zones {
         // biome-ignore lint/performance/noAwaitInLoops: one after the other
         await this.zone.settle();
         if (this.zone !== this.home) await this.home.settle();
-        await this.steer(isDue);
+        if (!isOver()) await this.steer(isDue, isOver);
       }
       if (this.looking === looking) this.looking = null;
       this.keep();
@@ -319,12 +321,16 @@ export class Zones {
    * 2. When it goes down, the client goes to the first that is up: home, or
    *    else the others in their order, wherever it was before.
    * 3. If none is, it stays, and tries them all again when that `isDue`.
+   *
+   * It changes nothing any more once it `isOver`: the zone that it asked in vain
+   * may be the one in use by then.
    */
-  private async steer(isDue: boolean): Promise<void> {
+  private async steer(isDue: boolean, isOver: () => boolean): Promise<void> {
     const at = this.zone;
     if (at.isUp) {
       this.stay();
-      if (at !== this.home && (await this.canGoHome())) this.go(this.home);
+      if (at !== this.home && (await this.canGoHome()) && !isOver())
+        this.go(this.home);
       return;
     }
     const wasOut = this.isOut;
@@ -335,7 +341,7 @@ export class Zones {
       if (zone === at && !wasOut) continue;
       // biome-ignore lint/performance/noAwaitInLoops: one only if the one before is down
       const isUp = await isThere(zone, TURNED);
-      if (this.dead) return;
+      if (isOver()) return;
       if (isUp) {
         this.go(zone);
         return;
@@ -411,10 +417,11 @@ export class Zones {
       return;
     const now = performance.now();
     if (this.nextPing <= now) this.ask();
-    // Those may have ended what was under way with the request that led to it.
+    // Those may have ended what was under way with the request that led to it. A
+    // round of all zones it may have been, so this is one.
     if (this.looking !== null && now - this.looking.since >= this.longest) {
       this.looking = null;
-      this.look();
+      this.look(true);
     }
   }
 
