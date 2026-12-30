@@ -245,14 +245,16 @@ export class ClusterTransport {
     const { zones } = this;
     const replies: (Reply | undefined)[] = keys.map(() => undefined);
     let left = keys.map((key, at) => ({ key, at }));
-    /** Whether the servers have a log, as far as is known. */
-    let hasLog = failed.member.identity?.hasLog ?? true;
+    const logs = (s: Seat) => s.member.identity?.hasLog;
+    /** Whether `failed` has a log, as far as is known. */
+    let hasLog = logs(failed) ?? true;
     /** Those that failed, but `failed` only once it was asked again. */
     const tried = new Set<unknown>();
     const isLeft = (s: Seat) => s.member.isUp && !tried.has(s.member);
     // It may be at another address by now.
     const isIt = (s: Seat) => isSame(s, failed);
-    const isNext = (s: Seat) => hasLog && !isIt(s) && isLeft(s);
+    const isNext = (s: Seat) =>
+      hasLog && logs(s) !== false && !isIt(s) && isLeft(s);
     for (let tries = 0; tries < TRIES && left.length > 0; tries++) {
       // biome-ignore lint/performance/noAwaitInLoops: one after the other
       await zones.turned();
@@ -270,9 +272,11 @@ export class ClusterTransport {
         try {
           const { body } = await zones.call(seat, frame);
           const got = repliesTo(items.length, body);
-          hasLog &&= seat.member.identity?.hasLog !== false;
-          // Without a log it has told nobody.
-          if (!hasLog && !isIt(seat)) return items;
+          // Without a log it has told nobody, and nor may `failed` have one.
+          if (logs(seat) === false && !isIt(seat)) {
+            hasLog = logs(failed) ?? false;
+            return items;
+          }
           for (const [i, { at }] of items.entries()) replies[at] = got[i];
           return [];
         } catch {

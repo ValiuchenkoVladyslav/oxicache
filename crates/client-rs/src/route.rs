@@ -331,7 +331,8 @@ impl Inner {
                 // It may be at another address by now.
                 let is_it =
                     |seat: &Seat| seat.name == failed.name && seat.node.zone == failed.node.zone;
-                let another = |seat: &Seat| !is_it(seat) && !has_failed(&tried, seat);
+                let another =
+                    |seat: &Seat| seat.has_log && !is_it(seat) && !has_failed(&tried, seat);
                 let next = match failed.has_log {
                     true => view.locate(key, another).filter(|(_, s)| another(s)),
                     false => None,

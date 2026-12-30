@@ -147,6 +147,31 @@ describe("an update that was not answered", () => {
     c.close();
   });
 
+  test("one without a log is of no help to one that has it", async () => {
+    // As while a cluster is given one: it would tell nobody.
+    const w = new World();
+    const failover = { failures: 100 };
+    const asked = ["hangs", "without", "with"].map((called, i) => {
+      const fake = w.add(`a:${i + 1}`, called);
+      fake.who = { ...fake.who, hasLog: called !== "without" };
+      return recorded(fake, (o) => i === 0 && o === Op.Set);
+    });
+    const two = await w.cluster({ servers: ["a:1", "a:2"], failover });
+    const mine = keyOn(two, "hangs");
+    await expect(two.set(mine, 1)).rejects.toBeInstanceOf(ClosedError);
+    expect(asked).toEqual([[`Set ${mine}`, `Del ${mine}`], [], []]);
+
+    const others = await w.cluster({ servers: ["a:2", "a:3"], failover });
+    const c = await w.cluster({ failover });
+    const all = Array.from({ length: 1000 }, (_, i) => `k${i}`);
+    const isNext = (k: string) => others.nodeFor(k) === "without";
+    const key = must(all.find((k) => c.nodeFor(k) === "hangs" && isNext(k)));
+    for (const a of asked) a.length = 0;
+    await expect(c.set(key, 1)).rejects.toBeInstanceOf(ClosedError);
+    expect(asked).toEqual([[`Set ${key}`], [], [`Del ${key}`]]);
+    for (const client of [two, others, c]) client.close();
+  });
+
   test("or if that was not known yet", async () => {
     const servers = [
       { name: "hangs", addr: "a:1" },

@@ -650,8 +650,9 @@ Then other servers keep the old value. So when the answer to a `SET`, `SETEX`, `
 next server, which writes it to the log. To send the `SET` again could overwrite a newer value of another
 client.
 
-- With `log` = 1, any server will do: the client takes the next one clockwise that is up, or one of the
-  zone it turns to if none is left in this one. Only if there is no other does it ask the same one again.
+- With `log` = 1, any server that has one too will do: the client takes the next one clockwise that is up, or
+  one of the zone it turns to if none is left in this one. Only if there is no other does it ask the same one
+  again.
 - With `log` = 0, only the server itself has what it may have stored, so the client asks that one again if it
   is still up.
 - The caller of a `DEL` gets the answer to the second one. Every other caller gets the error, although the

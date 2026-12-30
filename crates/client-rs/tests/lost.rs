@@ -106,6 +106,29 @@ async fn without_a_log_the_server_itself_deletes_it() {
     assert_eq!(taken(&told), []);
 }
 
+/// Nor is one without a log of any help to one that has it, as while a cluster is
+/// given one: it would tell nobody.
+#[tokio::test]
+async fn a_server_without_a_log_is_passed_over() {
+    let (hangs, asked) = recorder("hangs", "a", true, |op| op == Op::Set).await;
+    let (without, too) = recorder("without", "a", false, |_| false).await;
+    let c = Cluster::connect([hangs, without], "t").await.unwrap();
+    let key = find_key(|k| c.node_for(k) == "hangs");
+    change(&c, &key, Op::Set).await.unwrap_err();
+    let deleted = [(Op::Set, key.clone()), (Op::Del, key.clone())];
+    assert_eq!(taken(&asked), deleted);
+    assert_eq!(taken(&too), []);
+
+    let (with, told) = recorder("with", "a", true, |_| false).await;
+    let c = Cluster::connect([hangs, without, with], "t").await.unwrap();
+    let two = Cluster::connect([without, with], "t").await.unwrap();
+    let key = find_key(|k| c.node_for(k) == "hangs" && two.node_for(k) == "without");
+    change(&c, &key, Op::Set).await.unwrap_err();
+    assert_eq!(taken(&asked), [(Op::Set, key.clone())]);
+    assert_eq!(taken(&too), []);
+    assert_eq!(taken(&told), [(Op::Del, key)]);
+}
+
 /// As is one that is all there is, with a log or without.
 #[tokio::test]
 async fn the_only_server_is_asked_again() {
