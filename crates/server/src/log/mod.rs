@@ -35,6 +35,7 @@ use oxicache_core::{Cache, MAX_KEY};
 use parking_lot::{Condvar, Mutex};
 use tokio::runtime::Runtime;
 use tokio::sync::watch;
+use tokio::time::timeout;
 use tracing::{error, info, warn};
 
 pub use entry::Marks;
@@ -43,6 +44,9 @@ pub use settings::{Args, Broker, Cluster, Login, Sasl, Settings};
 use crate::tcp::instance;
 use driver::{Left, SKEW};
 use entry::{Mark, Stamp, State};
+use kafka::Kafka;
+use memory::Memory;
+use nats::Nats;
 use outbox::{Outbox, To};
 use settings::Names;
 
@@ -77,6 +81,11 @@ pub enum Error {
 }
 
 type Result<T, E = Error> = std::result::Result<T, E>;
+
+/// What `f` comes to, or [`Error::Timeout`] if that takes longer than `limit`.
+async fn within<T>(limit: Duration, f: impl Future<Output = Result<T>>) -> Result<T> {
+    timeout(limit, f).await.unwrap_or(Err(Error::Timeout))
+}
 
 /// The logs there are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -411,12 +420,9 @@ impl Starting {
         let end = Instant::now() + REACH;
         loop {
             let left = end.saturating_duration_since(Instant::now());
-            let look = async { tokio::time::timeout(left, self.look(snapshot)).await };
-            let failed = match rt.block_on(look) {
-                Ok(Ok(marks)) => return Ok(marks),
-                Ok(Err(e @ Error::Setup(_))) => return Err(e),
-                Ok(Err(e)) => e,
-                Err(_) => Error::Timeout,
+            let failed = match rt.block_on(within(left, self.look(snapshot))) {
+                Err(e) if !matches!(e, Error::Setup(_)) => e,
+                looked => return looked,
             };
             if Instant::now() + driver::PAUSE >= end {
                 return Err(failed);
@@ -426,49 +432,20 @@ impl Starting {
     }
 
     async fn look(&self, snapshot: Left) -> Result<Option<Marks>> {
-        let Self {
-            settings,
-            names,
-            stamp,
-            ..
-        } = self;
-        let (stamp, kept) = (*stamp, settings.retention);
-        match &settings.broker {
-            Broker::Nats(at) => {
-                let nats = nats::Nats::new(at, names, settings, stamp);
-                driver::look(&nats, stamp, kept, snapshot).await
-            }
-            Broker::Kafka(at) => {
-                let kafka = kafka::Kafka::new(at, names, settings, stamp);
-                driver::look(&kafka, stamp, kept, snapshot).await
-            }
-            Broker::Memory(at) => {
-                let memory = memory::Memory::new(at, names, stamp);
-                driver::look(&memory, stamp, kept, snapshot).await
-            }
+        let (server, stamp, kept) = (self, self.stamp, self.settings.retention);
+        match &self.settings.broker {
+            Broker::Nats(at) => driver::look(&Nats { at, server }, stamp, kept, snapshot).await,
+            Broker::Kafka(at) => driver::look(&Kafka { at, server }, stamp, kept, snapshot).await,
+            Broker::Memory(at) => driver::look(&Memory { at, server }, stamp, kept, snapshot).await,
         }
     }
 
     async fn run(&self, shared: &Shared, orders: watch::Receiver<Orders>) {
-        let Self {
-            settings,
-            names,
-            stamp,
-            ..
-        } = self;
-        match &settings.broker {
-            Broker::Nats(at) => {
-                let nats = nats::Nats::new(at, names, settings, *stamp);
-                driver::run(&nats, shared, orders).await;
-            }
-            Broker::Kafka(at) => {
-                let kafka = kafka::Kafka::new(at, names, settings, *stamp);
-                driver::run(&kafka, shared, orders).await;
-            }
-            Broker::Memory(at) => {
-                let memory = memory::Memory::new(at, names, *stamp);
-                driver::run(&memory, shared, orders).await;
-            }
+        let server = self;
+        match &self.settings.broker {
+            Broker::Nats(at) => driver::run(&Nats { at, server }, shared, orders).await,
+            Broker::Kafka(at) => driver::run(&Kafka { at, server }, shared, orders).await,
+            Broker::Memory(at) => driver::run(&Memory { at, server }, shared, orders).await,
         }
     }
 
