@@ -6,7 +6,7 @@
 use std::borrow::Cow;
 use std::fmt::Display;
 use std::io::{IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -209,26 +209,22 @@ fn complain(e: impl Display) {
 /// `text` as `out` is to be given it.
 fn shown<'a>(text: &'a str, out: &impl IsTerminal) -> Cow<'a, str> {
     match out.is_terminal() {
-        true => for_terminal(text),
+        true => for_terminal(text).into(),
         false => text.into(),
     }
 }
 
 /// `text` with its control characters escaped, but for line ends and tabs. What
 /// is cached may come from anyone, and could otherwise rewrite the screen.
-fn for_terminal(text: &str) -> Cow<'_, str> {
-    let acts = |c: char| c.is_control() && !matches!(c, '\n' | '\t');
-    if !text.contains(acts) {
-        return text.into();
-    }
+fn for_terminal(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
-        match acts(c) {
+        match c.is_control() && !matches!(c, '\n' | '\t') {
             true => out.extend(c.escape_default()),
             false => out.push(c),
         }
     }
-    out.into()
+    out
 }
 
 /// One `key: answer` line per key that got one, on stdout; the others' errors
@@ -269,12 +265,6 @@ fn show_value(v: Option<rmpv::Value>) -> String {
 /// `yes` for what was done, `no` for what was not.
 fn show_flag(yes: &str, no: &str) -> impl Fn(bool) -> String {
     move |done| if done { yes } else { no }.to_string()
-}
-
-/// The key/value pairs of alternating arguments, an even number of them.
-fn pairs(kv: &[String]) -> Vec<(&str, &str)> {
-    let (pairs, _) = kv.as_chunks();
-    pairs.iter().map(|[k, v]| (&**k, &**v)).collect()
 }
 
 /// A TTL: a [duration](parse_duration) longer than zero.
@@ -364,13 +354,12 @@ async fn main() -> ExitCode {
 async fn run() -> Result<()> {
     oxicache_wire::io::tune_allocator();
     let args = Args::parse();
-    let token = args.token.as_bytes();
     if let Cmd::Stats { http_addr, raw } = &args.cmd {
-        let text = fetch("/metrics", http_addr, args.tls_ca.as_deref(), token).await?;
+        let text = fetch("/metrics", http_addr, args.tls_ca.as_deref(), &args.token).await?;
         return say(&if *raw { text } else { format_metrics(&text) });
     }
     if let Cmd::Hot { http_addr, raw } = &args.cmd {
-        let text = fetch("/hotkeys", http_addr, args.tls_ca.as_deref(), token).await?;
+        let text = fetch("/hotkeys", http_addr, args.tls_ca.as_deref(), &args.token).await?;
         return say(&if *raw { text } else { format_hot(&text) });
     }
     let socket = args.addr.starts_with('/');
@@ -399,8 +388,11 @@ async fn run() -> Result<()> {
     if addrs.is_empty() {
         return Err(format!("{}: no address", args.addr).into());
     }
-    let tls = tls_for(host, args.tls_ca.as_deref())?;
-    let connected = connect_any(&addrs, tls.as_ref(), token).await;
+    let mut tcp = Tcp::new(&args.token);
+    if let Some(tls) = tls_for(host, args.tls_ca.as_deref())? {
+        tcp = tcp.tls(tls);
+    }
+    let connected = connect_any(&addrs, &tcp).await;
     let (addr, client) = connected.map_err(|e| format!("{}: {e}", args.addr))?;
     match args.cmd {
         Cmd::Get { keys } => {
@@ -425,17 +417,17 @@ async fn run() -> Result<()> {
         }
         Cmd::Set { ttl, early, kv } => {
             // Values are stored as MessagePack strings.
-            let pairs = pairs(&kv);
+            let (pairs, _) = kv.as_chunks();
             // A window of zero (none given) is sent as a plain SETEX.
             let early = early.unwrap_or_default();
             let set = each(
                 &client,
-                &pairs,
-                async |&(k, v)| match ttl {
+                pairs,
+                async |[k, v]| match ttl {
                     Some(ttl) => client.set(k, v).ex(ttl).early(early).await,
                     None => client.set(k, v).await,
                 },
-                |b, &(k, v)| match ttl {
+                |b, [k, v]| match ttl {
                     Some(ttl) => b.set_ex_early(k, v, ttl, early),
                     None => b.set(k, v),
                 },
@@ -446,30 +438,30 @@ async fn run() -> Result<()> {
                 say(&format!("OK ({stored} entries)\n"))?;
             }
             let failed = pairs.iter().zip(set).filter(|(_, r)| r.is_err());
-            let (keys, errors): (Vec<_>, Vec<_>) = failed.map(|(&(k, _), r)| (k, r)).unzip();
+            let (keys, errors): (Vec<_>, Vec<_>) = failed.map(|([k, _], r)| (k, r)).unzip();
             report(keys, errors, |()| String::new())?;
         }
         Cmd::Add { ttl, early, kv } => {
             // Values are stored as MessagePack strings, as for `set`.
-            let pairs = pairs(&kv);
+            let (pairs, _) = kv.as_chunks();
             let early = early.unwrap_or_default();
             let stored = each(
                 &client,
-                &pairs,
-                async |&(k, v)| {
+                pairs,
+                async |[k, v]| {
                     let add = client.set(k, v).if_absent();
                     match ttl {
                         Some(ttl) => add.ex(ttl).early(early).await,
                         None => add.await,
                     }
                 },
-                |b, &(k, v)| match ttl {
+                |b, [k, v]| match ttl {
                     Some(ttl) => b.add_ex_early(k, v, ttl, early),
                     None => b.add(k, v),
                 },
             )
             .await?;
-            let keys = pairs.iter().map(|(k, _)| k);
+            let keys = pairs.iter().map(|[k, _]| k);
             report(keys, stored, show_flag("stored", "exists"))?;
         }
         Cmd::Del { keys } => {
@@ -550,7 +542,7 @@ async fn run() -> Result<()> {
         }
         Cmd::Bench(opts) => {
             drop(client);
-            bench(addr, tls, token, opts).await?;
+            bench(addr, &tcp, opts).await?;
         }
         Cmd::Stats { .. } | Cmd::Hot { .. } => unreachable!("answered before connecting"),
     }
@@ -558,7 +550,7 @@ async fn run() -> Result<()> {
 }
 
 /// TLS for a server at `host` (from a `host:port`) when `ca` is given.
-fn tls_for(host: &str, ca: Option<&std::path::Path>) -> Result<Option<Tls>> {
+fn tls_for(host: &str, ca: Option<&Path>) -> Result<Option<Tls>> {
     let Some(ca) = ca else { return Ok(None) };
     let name = ServerName::try_from(host.trim_matches(['[', ']']).to_string())?;
     Ok(Some(Tls::trusting(ca)?.server_name(name)))
@@ -573,23 +565,13 @@ const REPORT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// `GET path` (`/metrics`, `/hotkeys`) from the HTTP listener at `addr`, its
 /// body as text.
-async fn fetch(
-    path: &str,
-    addr: &str,
-    ca: Option<&std::path::Path>,
-    token: &[u8],
-) -> Result<String> {
+async fn fetch(path: &str, addr: &str, ca: Option<&Path>, token: &str) -> Result<String> {
     tokio::time::timeout(REPORT_TIMEOUT, report_at(path, addr, ca, token))
         .await
         .map_err(|_| format!("{addr}: no answer in {REPORT_TIMEOUT:?}"))?
 }
 
-async fn report_at(
-    path: &str,
-    addr: &str,
-    ca: Option<&std::path::Path>,
-    token: &[u8],
-) -> Result<String> {
+async fn report_at(path: &str, addr: &str, ca: Option<&Path>, token: &str) -> Result<String> {
     let (host, _) = addr
         .rsplit_once(':')
         .ok_or("--http-addr must be host:port")?;
@@ -598,10 +580,10 @@ async fn report_at(
     let tcp = tokio::net::TcpStream::connect(addr)
         .await
         .map_err(|e| format!("{addr}: {e}"))?;
-    let mut req =
-        format!("GET {path} HTTP/1.1\r\nhost: {addr}\r\nauthorization: Bearer ").into_bytes();
-    req.extend_from_slice(token);
-    req.extend_from_slice(b"\r\nconnection: close\r\n\r\n");
+    let req = format!(
+        "GET {path} HTTP/1.1\r\nhost: {addr}\r\nauthorization: Bearer {token}\r\n\
+         connection: close\r\n\r\n"
+    );
     let (status, body) = match tls {
         Some(tls) => {
             let conn = tokio_rustls::TlsConnector::from(tls.config)
@@ -635,18 +617,19 @@ async fn read_more(s: &mut (impl AsyncRead + Unpin), buf: &mut Vec<u8>) -> Resul
 /// (the server frames every response that way).
 async fn http_get<S: AsyncRead + AsyncWrite + Unpin>(
     mut s: S,
-    req: &[u8],
+    req: &str,
 ) -> Result<(u16, Vec<u8>)> {
-    s.write_all(req).await?;
+    s.write_all(req.as_bytes()).await?;
     s.flush().await?;
     let mut buf = Vec::with_capacity(4 << 10);
-    let head_end = loop {
+    let start = loop {
         read_more(&mut s, &mut buf).await?;
         if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break end;
+            break end + 4;
         }
     };
-    let head = std::str::from_utf8(&buf[..head_end]).map_err(|_| "bad response")?;
+    let head = std::str::from_utf8(&buf[..start]).map_err(|_| "bad response")?;
+    let status = head.split(' ').nth(1).and_then(|s| s.parse().ok());
     let len: usize = head
         .lines()
         .skip(1)
@@ -658,14 +641,10 @@ async fn http_get<S: AsyncRead + AsyncWrite + Unpin>(
         })
         .and_then(|v| v.parse().ok())
         .ok_or("response without a content-length")?;
-    let start = head_end + 4;
     while buf.len() < start + len {
         read_more(&mut s, &mut buf).await?;
     }
-    let status = std::str::from_utf8(&buf[..start])
-        .ok()
-        .and_then(|h| h.split(' ').nth(1)?.parse().ok())
-        .ok_or("bad status line")?;
+    let status = status.ok_or("bad status line")?;
     buf.truncate(start + len);
     buf.drain(..start);
     Ok((status, buf))
@@ -674,14 +653,15 @@ async fn http_get<S: AsyncRead + AsyncWrite + Unpin>(
 /// The `/hotkeys` report with its columns lined up; the server's first line,
 /// which says what was sampled, without the `#`.
 fn format_hot(text: &str) -> String {
-    let mut out = String::new();
-    let mut rows = Vec::new();
+    let (mut out, mut rows) = (String::new(), String::new());
     for l in text.lines() {
         // The key is last: it is escaped, so it holds no tab.
         let cols: Vec<&str> = l.split('\t').collect();
-        match (cols[..].try_into(), l.strip_prefix("# ")) {
-            (_, Some(head)) if cols.len() == 1 => out.push_str(&format!("{head}\n")),
-            (Ok::<[&str; 5], _>(row), None) => rows.push(row),
+        match (l.strip_prefix("# "), &cols[..]) {
+            (Some(head), [_]) => out.push_str(&format!("{head}\n")),
+            (None, [share, rate, samples, _, key]) => {
+                rows.push_str(&format!("{share:>6}%  {rate:>10}  {samples:>8}  {key}\n"));
+            }
             _ => {}
         }
     }
@@ -693,10 +673,7 @@ fn format_hot(text: &str) -> String {
         "{:>7}  {:>10}  {:>8}  key\n",
         "share", "req/s", "samples"
     ));
-    for [share, rate, samples, _, key] in rows {
-        out.push_str(&format!("{share:>6}%  {rate:>10}  {samples:>8}  {key}\n"));
-    }
-    out
+    out + &rows
 }
 
 /// One `name value` line per sample, without the `oxicache_` prefix,
@@ -711,10 +688,8 @@ fn format_metrics(text: &str) -> String {
     let width = samples.iter().map(|(n, _)| n.len()).max().unwrap_or(0);
     let mut out = String::new();
     for (name, value) in samples {
-        let human = match value.parse::<u64>() {
-            Ok(b)
-                if (name.ends_with("_bytes") || name.ends_with("_bytes_total")) && b >= 1 << 10 =>
-            {
+        let human = match value.parse() {
+            Ok(b @ 1024..) if name.trim_suffix("_total").ends_with("_bytes") => {
                 format!(" ({})", bytes(b))
             }
             _ => String::new(),
@@ -734,11 +709,8 @@ fn bytes(b: u64) -> String {
 }
 
 /// A connection to the server at `addr`: a cluster of one.
-async fn connect(addr: &str, tls: Option<&Tls>, token: &[u8]) -> oxicache_client::Result<Cluster> {
-    let mut tcp = Tcp::new(token);
-    if let Some(tls) = tls {
-        tcp = tcp.tls(tls.clone());
-    }
+async fn connect(addr: &str, tcp: &Tcp) -> oxicache_client::Result<Cluster> {
+    let tcp = tcp.clone();
     let builder = Cluster::builder([addr], move |_, _| tcp.clone());
     builder.connect().await
 }
@@ -747,12 +719,11 @@ async fn connect(addr: &str, tls: Option<&Tls>, token: &[u8]) -> oxicache_client
 /// it was.
 async fn connect_any<'a>(
     addrs: &'a [String],
-    tls: Option<&Tls>,
-    token: &[u8],
+    tcp: &Tcp,
 ) -> oxicache_client::Result<(&'a str, Cluster)> {
     let mut last = None;
     for addr in addrs {
-        match connect(addr, tls, token).await {
+        match connect(addr, tcp).await {
             Ok(client) => return Ok((addr, client)),
             // Only an address nobody answered on is worth skipping: a
             // server that answered (a refused token, say) is the server.
@@ -782,7 +753,7 @@ fn key_width(keyspace: usize) -> usize {
     keyspace.saturating_sub(1).to_string().len().max(8)
 }
 
-async fn bench(addr: &str, tls: Option<Tls>, token: &[u8], opts: BenchOpts) -> Result<()> {
+async fn bench(addr: &str, tcp: &Tcp, opts: BenchOpts) -> Result<()> {
     let BenchOpts {
         conns,
         pipeline,
@@ -803,7 +774,7 @@ async fn bench(addr: &str, tls: Option<Tls>, token: &[u8], opts: BenchOpts) -> R
 
     let mut clients = Vec::with_capacity(conns);
     for _ in 0..conns {
-        clients.push(connect(addr, tls.as_ref(), token).await?);
+        clients.push(connect(addr, tcp).await?);
     }
     let start = Instant::now();
     // Set once, at the end: the loops read a line nobody writes until then,
