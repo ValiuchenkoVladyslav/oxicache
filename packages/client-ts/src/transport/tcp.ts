@@ -31,6 +31,7 @@ import { lz4 } from "../lz4.js";
 import {
   ClosedError,
   type Compression,
+  checkTimeout,
   deadline,
   IdentityError,
   isAnswer,
@@ -524,17 +525,10 @@ export class TcpTransport implements Transport {
     const keepaliveMs = opts.keepaliveMs ?? KEEPALIVE_MS;
     const connectTimeoutMs = opts.connectTimeoutMs ?? CONNECT_TIMEOUT_MS;
     const silenceMs = opts.silenceMs ?? SILENCE_MS;
-    // setTimeout clamps anything above 2^31-1 to 1 ms: a ping storm, or no
-    // time to connect at all.
-    for (const [name, ms] of [
-      ["keepaliveMs", keepaliveMs],
-      ["connectTimeoutMs", connectTimeoutMs],
-      ["silenceMs", silenceMs],
-    ] as const) {
-      if (!(ms > 0 && ms <= 2147483647)) {
-        throw new RangeError(`${name} must be in 1..2147483647, got ${ms}`);
-      }
-    }
+    // Too long would be none at all: a ping storm, or no time to connect.
+    checkTimeout("keepaliveMs", keepaliveMs);
+    checkTimeout("connectTimeoutMs", connectTimeoutMs);
+    checkTimeout("silenceMs", silenceMs);
     const { host, port } = opts;
     pathOrAddr(host, port); // refuses a bad one before connecting
     const tls =

@@ -140,6 +140,18 @@ export class DecodeError extends Error {
 const U32 = 4;
 const U64 = 8;
 
+/** Throws a RangeError unless `ms`, the time called `name`, is a number from 0
+ * to `max`. */
+export function checkMs(
+  name: string,
+  ms: number,
+  max = Number.MAX_VALUE,
+): void {
+  if (!(ms >= 0 && ms <= max)) {
+    throw new RangeError(`${name} must be a number of milliseconds, got ${ms}`);
+  }
+}
+
 /**
  * A caller's TTL as the wire carries it, in whole milliseconds. Absent
  * (`undefined`, or `null` from untyped callers) is 0, "never expires"; any
@@ -148,9 +160,7 @@ const U64 = 8;
  */
 export function ttlMs(ttl: number | undefined): number {
   if (ttl == null) return 0;
-  if (!(ttl >= 0 && ttl <= Number.MAX_SAFE_INTEGER)) {
-    throw new RangeError(`ttl must be a number of milliseconds, got ${ttl}`);
-  }
+  checkMs("ttl", ttl, Number.MAX_SAFE_INTEGER);
   return Math.max(1, Math.ceil(ttl));
 }
 
@@ -162,11 +172,7 @@ export function ttlMs(ttl: number | undefined): number {
  */
 export function earlyMs(early: number | undefined, ttl: number): number {
   if (early == null) return 0;
-  if (!(early >= 0 && early <= Number.MAX_VALUE)) {
-    throw new RangeError(
-      `early must be a number of milliseconds, got ${early}`,
-    );
-  }
+  checkMs("early", early);
   if (ttl === 0) throw new RangeError("early refresh needs a ttl");
   return msU32(early);
 }
@@ -483,11 +489,7 @@ export function decodeTake(body: Uint8Array, n: number): TakeReply {
  * for a negative or non-finite one.
  */
 export function leaseMs(lease: number): number {
-  if (!(lease >= 0 && lease <= Number.MAX_VALUE)) {
-    throw new RangeError(
-      `lease must be a number of milliseconds, got ${lease}`,
-    );
-  }
+  checkMs("lease", lease);
   return msU32(lease);
 }
 

@@ -6,7 +6,7 @@
  *
  * The Rust client's `src/cluster.rs` does the same.
  */
-import { MAX_TIMEOUT_MS, unref } from "./discovery.js";
+import { unref } from "./discovery.js";
 import {
   DEFAULT_FAILOVER,
   type Failover,
@@ -21,6 +21,7 @@ import {
   ClosedError,
   type Compression,
   IdentityError,
+  MAX_TIMEOUT_MS,
   MovedError,
 } from "./transport.js";
 import type { Reply } from "./wire.js";

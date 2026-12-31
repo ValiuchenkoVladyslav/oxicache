@@ -6,10 +6,12 @@
 import { joinAddr } from "../addr.js";
 import {
   ClosedError,
+  checkTimeout,
   deadline,
   IdentityError,
   isAnswer,
   isSame,
+  MAX_TIMEOUT_MS,
   MovedError,
   SILENCE_MS,
   StatusError,
@@ -181,11 +183,7 @@ class HttpTransport implements Transport {
   constructor(opts: HttpOptions) {
     const addr = joinAddr(opts.host, opts.port);
     this.silenceMs = opts.silenceMs ?? SILENCE_MS;
-    if (!(this.silenceMs > 0 && this.silenceMs <= 2147483647)) {
-      throw new RangeError(
-        `silenceMs must be in 1..2147483647, got ${this.silenceMs}`,
-      );
-    }
+    checkTimeout("silenceMs", this.silenceMs);
     this.base = `${opts.tls ? "https" : "http"}://${addr}`;
     // Called as a plain function: Workers and browsers refuse the global
     // `fetch` with another `this`, which a call through the field would be.
@@ -226,8 +224,7 @@ class HttpTransport implements Transport {
     let body: Uint8Array;
     // `fetch` rejects with the reason it is aborted for.
     const within = (bytes: number) => {
-      // Past 2^31-1 `setTimeout` does not wait at all.
-      const ms = Math.min(silenceMs + timeToSend(bytes), 2147483647);
+      const ms = Math.min(silenceMs + timeToSend(bytes), MAX_TIMEOUT_MS);
       return deadline(ms, () => abort.abort(timedOut(this.base, ms)));
     };
     let callOff = within(frame.length);

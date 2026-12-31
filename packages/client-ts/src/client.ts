@@ -18,6 +18,7 @@ import {
   type BatchItem,
   type Bin,
   checkDelta,
+  checkMs,
   DecodeError,
   decodeIncr,
   decodeLeaseToken,
@@ -381,9 +382,7 @@ export const op = {
 /** An EXPIRE's TTL as the wire carries it: as {@link ttlMs}, but required. */
 function expireMs(ttl: number): number {
   // An untyped caller may leave it out, which must not read as "no expiry".
-  if (!(ttl >= 0)) {
-    throw new RangeError(`ttl must be a number of milliseconds, got ${ttl}`);
-  }
+  checkMs("ttl", ttl);
   return ttlMs(ttl);
 }
 

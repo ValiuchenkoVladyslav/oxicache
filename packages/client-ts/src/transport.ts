@@ -160,6 +160,17 @@ export interface Transport {
  */
 export const SILENCE_MS = 5_000;
 
+/** The longest `setTimeout` waits; past it, it does not wait at all. */
+export const MAX_TIMEOUT_MS = 2 ** 31 - 1;
+
+/** Throws a `RangeError` if `ms`, the option `name`, is no time to set a timer
+ * for. */
+export function checkTimeout(name: string, ms: number): void {
+  if (!(ms > 0 && ms <= MAX_TIMEOUT_MS)) {
+    throw new RangeError(`${name} must be in 1..${MAX_TIMEOUT_MS}, got ${ms}`);
+  }
+}
+
 /** The slowest link a request is given the time for, in bytes a second. */
 const SLOWEST = 128 * 1024;
 
