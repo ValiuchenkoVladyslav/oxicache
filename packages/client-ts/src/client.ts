@@ -35,7 +35,6 @@ import {
   encodeLeaseGetFrame,
   encodeLeaseSetFrame,
   encodePersistFrame,
-  encodePingFrame,
   encodeSetFrame,
   encodeTakeFrame,
   encodeTtlFrame,
@@ -730,7 +729,7 @@ export class Client {
   /** Round-trip an empty request to every server of the zone in use, those that
    * are down included; resolves once all have answered. */
   async ping(): Promise<void> {
-    await this.transport.request(encodePingFrame());
+    await this.transport.ping();
   }
 
   /** The name of the zone in use: home, or while that is down another. */
