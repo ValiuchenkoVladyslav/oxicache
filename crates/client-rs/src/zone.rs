@@ -14,7 +14,6 @@ use std::time::Duration;
 
 use oxicache_wire::Identity;
 use parking_lot::RwLock;
-use tokio::runtime::Handle;
 use tokio::sync::{Mutex, Notify};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
@@ -23,7 +22,7 @@ use crate::cluster::is_stranger;
 use crate::dns::{Dns, Members};
 use crate::node::{Failover, Node};
 use crate::ring::Ring;
-use crate::{Addr, Error, Result, Tcp};
+use crate::{Addr, Error, Result, Runtime, Tcp};
 
 /// Where the servers of one zone are: made from a list of addresses, or from a
 /// [`Dns`] name.
@@ -140,7 +139,7 @@ pub(crate) struct Common {
     pub(crate) news: Arc<Notify>,
     /// Whether there are several zones, which takes an invalidation log.
     pub(crate) several: bool,
-    pub(crate) runtime: Handle,
+    pub(crate) runtime: Runtime,
 }
 
 /// A server with a place on its zone's ring.
@@ -541,7 +540,7 @@ impl Zone {
                 .await;
         };
         // Cancelled only with the runtime, and then nobody is left to serve.
-        if let Err(e) = tokio::spawn(settling).await
+        if let Err(e) = self.common.runtime.spawn(settling).await
             && let Ok(panic) = e.try_into_panic()
         {
             std::panic::resume_unwind(panic);
