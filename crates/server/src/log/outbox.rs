@@ -192,18 +192,22 @@ impl Outbox {
         (hash, part.0.lock())
     }
 
+    /// The most bytes that a part holds before it takes no more keys for `to`.
+    fn most(&self, to: To) -> usize {
+        match to {
+            To::General => self.most,
+            // Half is for updates alone: a fill that is lost costs less.
+            To::Zone => self.most / 2,
+        }
+    }
+
     /// Have `key` written to `to`; dropped, and counted, if there is no room.
     pub fn put(&self, to: To, key: &[u8]) {
         let (hash, mut sets) = self.part(key);
         if sets.fresh[to as usize].has(hash, key) {
             return;
         }
-        // Half is for updates alone: a fill that is lost costs less.
-        let most = match to {
-            To::General => self.most,
-            To::Zone => self.most / 2,
-        };
-        if sets.full(key, most) {
+        if sets.full(key, self.most(to)) {
             // One that is here is written all the same, late as it is.
             if !sets.late[to as usize].has(hash, key) {
                 self.dropped.fetch_add(1, Relaxed);
@@ -290,7 +294,7 @@ impl Outbox {
             let has = |keys: &[Keys; 2]| keys[to as usize].has(hash, key);
             if has(&sets.fresh) || has(&sets.late) {
                 // Written once is enough.
-            } else if sets.full(key, self.most) {
+            } else if sets.full(key, self.most(to)) {
                 self.dropped.fetch_add(1, Relaxed);
             } else {
                 sets.late[to as usize].add(hash, key, &self.hasher);
@@ -592,6 +596,23 @@ mod tests {
             fill(round);
         }
         assert!(first.is_subset(&written));
+    }
+
+    /// The brokers did not take them, and more came in meanwhile.
+    #[test]
+    fn fills_that_are_put_back_leave_the_room_of_updates() {
+        let bytes = 256 << 10;
+        let o = Outbox::new(bytes);
+        (0..20_000).for_each(|i| o.put(To::Zone, &key(i)));
+        let (out, before) = (o.take(To::Zone), o.len());
+        (20_000..40_000).for_each(|i| o.put(To::Zone, &key(i)));
+        drop(out);
+        assert!(o.len() <= before, "{} of {before}", o.len());
+        let dropped = o.dropped();
+        // Half of what there is room for, or some part may get too many.
+        let updates = bytes / 4 / (entry::len_of(&key(10_000)) + ENTRY);
+        (0..updates).for_each(|i| o.put(To::General, &key(i)));
+        assert_eq!(o.dropped(), dropped);
     }
 
     /// Small as it may be, and long as the keys are.

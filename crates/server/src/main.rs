@@ -188,7 +188,7 @@ fn run() -> Result<()> {
     if told_to_stop(&signals) {
         return Ok(());
     }
-    if let (Some(s), Some(file), Some(note)) = (&snapshot, file, note) {
+    if let (Some(s), Some(file), Some(note)) = (&snapshot, file, &note) {
         s.remove().map_err(failed)?;
         if log.is_some() && from.is_some() || log.is_none() && note.is_empty() {
             load(&mut cache, file);
@@ -216,7 +216,9 @@ fn run() -> Result<()> {
         let follows = following.as_ref().map(|f| (f, &mut away));
         serve(&args, shards, &cache, opts, tls.as_ref(), &signals, follows)
     })();
-    let note = following.map(Following::finish);
+    // Where nobody followed the log, what was loaded is still as it was kept.
+    let kept = note.filter(|_| from.is_some());
+    let note = following.map(Following::finish).or(kept);
     // Also when a thread could not be started or a listener bound: the file
     // it was loaded from is gone.
     let saved = match (snapshot, note) {

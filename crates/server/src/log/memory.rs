@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use parking_lot::Mutex;
 use tokio::sync::Notify;
@@ -27,6 +28,10 @@ struct Inner {
 #[derive(Default)]
 struct World {
     down: bool,
+    /// Whoever reads gets no answer.
+    hung: bool,
+    /// Whoever writes is refused, long before one who reads has an answer.
+    full: bool,
     /// Counts the times every connection was lost.
     era: u64,
     /// Entries are not told of, and only there for who asks.
@@ -86,6 +91,16 @@ impl Broker {
             w.down = down;
             w.era += 1;
         });
+    }
+
+    /// Have those who read wait, and not know why.
+    pub fn set_hung(&self, hung: bool) {
+        self.change(|w| w.hung = hung);
+    }
+
+    /// Take no entries, though what there is can be read.
+    pub fn set_full(&self, full: bool) {
+        self.change(|w| w.full = full);
     }
 
     /// Tell nobody of new entries: they are found by looking.
@@ -187,8 +202,25 @@ impl Conn {
         Ok(f(&mut w))
     }
 
+    async fn answers(&self) {
+        loop {
+            let moved = self.broker.0.moved.notified();
+            let (hung, full) = {
+                let w = self.broker.0.world.lock();
+                (w.hung, w.full)
+            };
+            if !hung {
+                let long = if full { 50 } else { 0 };
+                return tokio::time::sleep(Duration::from_millis(long)).await;
+            }
+            moved.await;
+        }
+    }
+
     fn write(&self, of: Of, rest: &[u8]) -> Result<()> {
-        self.with(|_| ())?;
+        if self.with(|w| w.full)? {
+            return Err(Error::Broker("the disk is full".into()));
+        }
         let body = [&self.stamp.encode(), rest].concat();
         self.broker.write(&self.names.of(of), body);
         Ok(())
@@ -242,6 +274,7 @@ pub struct Reader {
 
 impl Reading for Reader {
     async fn check(&mut self, mark: Mark) -> Result<Standing> {
+        self.conn.answers().await;
         let next = mark.next.unwrap_or(1);
         self.conn.with(|w| {
             let log = w.logs.entry(self.name.clone()).or_default();

@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use oxicache_core::{epoch, flush_thread_cache};
 use tokio::sync::watch;
-use tokio::time::{Instant, MissedTickBehavior, interval, sleep, timeout};
-use tokio::{select, try_join};
+use tokio::time::{Instant, MissedTickBehavior, interval, sleep, timeout, timeout_at};
+use tokio::{join, select, try_join};
 use tracing::{error, info, warn};
 
 use super::entry::{self, Mark, Marks, Stamp, State, nanos, now};
@@ -28,6 +28,15 @@ const CONNECT: Duration = Duration::from_secs(10);
 const ANSWER: Duration = Duration::from_secs(10);
 /// Between two looks at whether all was read.
 const CHECK: Duration = Duration::from_secs(1);
+/// The same of the state log.
+const CHECK_STATE: Duration = Duration::from_millis(500);
+/// How much later than it should a broker answers that may never do so again.
+const SILENT: Duration = Duration::from_millis(250);
+/// By the time the clients of one that leaves come here, it was heard, or it is known
+/// that nobody is.
+const _: () = {
+    assert!(CHECK_STATE.as_millis() + SILENT.as_millis() < super::NOTICE.as_millis());
+};
 /// How long entries are gathered after the first one.
 const LINGER: Duration = Duration::from_millis(5);
 /// Late keys are sent this often, and this many at a time: 10,000 a second.
@@ -191,11 +200,22 @@ async fn session<P: Provider>(
         keys(general, To::General, shared, ready),
         keys(zone, To::Zone, shared, ready),
         states::<P>(state, shared, ready),
-        send(&s, &shared.log, orders.clone()),
-        announce(&s, shared, orders.clone()),
+        still_reading(send(&s, &shared.log, orders.clone())),
+        still_reading(announce(&s, shared, orders.clone())),
         async { Err::<Infallible, _>(s.lost().await) },
     )
     .map(|(never, ..)| never)
+}
+
+/// A broker with a full disk, or without its replicas, takes nothing and says so at
+/// once. What others wrote before is there to be read all the same, which needs time.
+async fn still_reading<T>(writes: impl Future<Output = Result<T>>) -> Result<T> {
+    let failed = writes.await;
+    // One that did not answer has given it already.
+    if matches!(failed, Err(Error::Broker(_))) {
+        sleep(CHECK).await;
+    }
+    failed
 }
 
 /// Delete from the cache what the log `to` says was changed.
@@ -396,21 +416,29 @@ async fn states<P: Provider>(
     let mut ready = Some(ready);
     let mut foreign = Foreign::default();
     let mut states = States::default();
+    // As the zone was last heard to be. A broker that is far away may be late each
+    // time, which is not to be told.
+    let mut told = shared.log.fills.load(Relaxed);
+    let late = || shared.log.fills.store(true, Relaxed);
     let mut mark = answer(reading.find(0)).await?;
+    let mut until = Instant::now();
     loop {
-        let Standing::Good(all) = answer(reading.check(mark)).await? else {
+        let check = answer(reading.check(mark));
+        let Standing::Good(all) = or_after(until + SILENT, check, late).await? else {
             // It is short: from the start.
             states.of.clear();
             mark = answer(reading.find(0)).await?;
             continue;
         };
-        let until = Instant::now() + CHECK;
+        until = Instant::now() + CHECK_STATE;
         loop {
             // Not while there is more of it to read: a "back" may follow.
             if mark.next.is_some_and(|n| n >= all) {
                 let fills = states.log_fills(me.writer, expires);
-                if shared.log.fills.swap(fills, Relaxed) != fills {
+                shared.log.fills.store(fills, Relaxed);
+                if told != fills {
                     info!(fills, "logging fills: changed");
+                    told = fills;
                 }
                 if let Some(ready) = ready.take() {
                     ready();
@@ -423,12 +451,23 @@ async fn states<P: Provider>(
                     None => foreign.count(shared, Of::State),
                 }
             };
-            let again = reading.read(&mut mark, until, &mut sink).await?;
+            let read = reading.read(&mut mark, until, &mut sink);
+            let again = or_after(until + SILENT, read, late).await?;
             if again || Instant::now() >= until {
                 break;
             }
         }
     }
+}
+
+/// Wait for `f`, and do `late` if that takes longer than until `end`.
+async fn or_after<T>(end: Instant, f: impl Future<Output = T>, late: impl FnOnce()) -> T {
+    let mut f = std::pin::pin!(f);
+    if let Ok(done) = timeout_at(end, &mut f).await {
+        return done;
+    }
+    late();
+    f.await
 }
 
 /// Write what the workers put in the outbox.
@@ -463,10 +502,12 @@ async fn send(
         };
         outbox.look();
         let [mut general, mut zone] = To::ALL.map(|to| outbox.take(to));
-        try_join!(
+        // One of them may be refused for as long as the other is not.
+        let (general, zone) = join!(
             write(&mut general, usize::MAX),
             write(&mut zone, usize::MAX)
-        )?;
+        );
+        general.and(zone)?;
         if due {
             let flush = orders.borrow().flush;
             for (to, late) in To::ALL.into_iter().zip(&mut late) {

@@ -419,6 +419,7 @@ impl Conn {
             zone: StrBytes::from(self.names.zone.clone()),
             topic: topic(&name),
             place,
+            checked: None,
         })
     }
 }
@@ -499,6 +500,8 @@ pub struct Reader {
     zone: StrBytes,
     topic: TopicName,
     place: Place,
+    /// Where the log ended once its settings were seen to be right.
+    checked: Option<u64>,
 }
 
 impl Reader {
@@ -602,6 +605,15 @@ impl Reader {
                 return Ok(false);
             };
             let next = u64::try_from(batch.next).unwrap_or(0);
+            if batch.compressed {
+                // No server compresses. A broker does if the topic was set to it since:
+                // connecting again tells.
+                if self.checked.is_some_and(|end| next > end) {
+                    let why = format!("a batch of {} is compressed", *self.topic);
+                    return Err(Error::Broker(why));
+                }
+                give(batch.time, &[], &[]);
+            }
             // Leaders take turns, and their clocks need not agree.
             let time = u64::try_from(batch.time).unwrap_or(0) * MS;
             *mark = Mark::at(mark.next.unwrap_or(0).max(next), mark.time.max(time));
@@ -613,6 +625,7 @@ impl Reading for Reader {
     async fn check(&mut self, mark: Mark) -> Result<Standing> {
         let next = mark.next.unwrap_or(0);
         let (end, _) = self.offset(LATEST).await?;
+        self.checked.get_or_insert(end);
         if end < next {
             return Ok(Standing::Older);
         }
