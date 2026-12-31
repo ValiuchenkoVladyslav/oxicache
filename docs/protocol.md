@@ -515,6 +515,7 @@ private interface, say) to be scrapeable.
 | `oxicache_large_bytes` | gauge | pages held by entries too large for the slab |
 | `oxicache_open_connections` | gauge | connections open, of all listeners together |
 | `oxicache_max_connections` | gauge | configured cap on open connections |
+| `oxicache_snapshot_up` | gauge | only with `--snapshot`: 1 if it is in use, 0 if its directory could not be used, so that the server started empty and will not save its cache |
 | `oxicache_uptime_seconds` | gauge | seconds since the server started |
 | `oxicache_build_info{version="…"}` | gauge | always 1; the version is the label |
 
@@ -718,7 +719,7 @@ between servers of one version: nothing here is kept stable, and clients have no
 |---|---|---|---|
 | general | `<prefix>-general` | `SET`, `SETEX`, `SETXF`, `DEL`, `GETDEL`, also of a key that was not there and also refused as `TooLarge`; an `EXPIRE` with a TTL that is shorter or finds no key | every server |
 | zone | `<prefix>-zone-<zone>` | while a server of the zone is away, or may be as the log is not connected: a `LEASESET` or an `ADD` that stored | the servers of the zone |
-| state | `<prefix>-state-<zone>` | of each server, whether it is away or back | the servers of the zone |
+| state | `<prefix>-state-<zone>` | of each server, whether it is back or, if it is to return with its cache, away | the servers of the zone |
 
 In a zone's name every character but letters, digits and `-` is written as `_` and two hexadecimal digits.
 An entry is kept for an hour and goes by its age alone.

@@ -3,6 +3,7 @@
 //! [`Options`](crate::tcp::Options) (a clone shares it, like the connection
 //! budget), and the HTTP front end serves it at `GET /metrics`.
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
@@ -20,6 +21,8 @@ pub struct Metrics {
     pub auth_failures: AtomicU64,
     /// SET requests refused because the entry exceeds the per-shard capacity.
     pub set_too_large: AtomicU64,
+    /// Whether the cache can be kept in its snapshot. Not set if it is not to be.
+    pub snapshot: OnceLock<bool>,
     /// The keys asked for most, sampled; served at `GET /hotkeys`.
     pub hot: HotKeys,
     start: Instant,
@@ -36,6 +39,7 @@ impl Metrics {
         Self {
             auth_failures: AtomicU64::new(0),
             set_too_large: AtomicU64::new(0),
+            snapshot: OnceLock::new(),
             hot: HotKeys::default(),
             start: Instant::now(),
         }
@@ -65,6 +69,13 @@ impl Metrics {
             log.metrics(&mut labelled);
         }
         let mut metric = |name: &str, help: &str, value: u64| labelled(name, help, &[("", value)]);
+        if let Some(&up) = self.snapshot.get() {
+            metric(
+                "oxicache_snapshot_up",
+                "Whether the snapshot is in use, or the server runs without it",
+                u64::from(up),
+            );
+        }
         metric(
             "oxicache_get_hits_total",
             "GET requests answered with a value",
@@ -203,5 +214,19 @@ mod tests {
             assert!(all.contains(lines), "{lines}\n{all}");
         }
         assert!(!metrics.render(&cache, &limit, None).contains("_log_"));
+    }
+
+    #[test]
+    fn the_snapshot_is_reported_if_there_is_to_be_one() {
+        let cache = Cache::for_tests(1 << 20, 1);
+        let limit = ConnLimit::new(std::num::NonZeroUsize::MIN);
+        let render = |m: &Metrics| m.render(&cache, &limit, None);
+        assert!(!render(&Metrics::new()).contains("snapshot"));
+        for up in [false, true] {
+            let metrics = Metrics::new();
+            metrics.snapshot.set(up).unwrap();
+            let line = format!("gauge\noxicache_snapshot_up {}\n", u8::from(up));
+            assert!(render(&metrics).contains(&line));
+        }
     }
 }

@@ -141,6 +141,11 @@ With a log, a server starts empty all the same if it was away for more than an h
 reached, or if it could not announce that it was leaving. After a crash it always does: a snapshot is
 deleted as it is loaded.
 
+If the file's directory cannot be used, since it is missing or not writable, a server without a log does not
+start. One with a log starts empty, logs an error, and saves nothing when it stops, however the directory is by
+then: `oxicache_snapshot_up` is 0 in its [metrics](docs/protocol.md#metrics). It has to say so in the log first,
+and does not start if it cannot reach that either.
+
 - Give the server time to save before it is killed (`docker stop -t`, `TimeoutStopSec`,
   `terminationGracePeriodSeconds`), or it starts empty. With a log, up to 30 s come before that.
 - The file needs a directory that exists and has room for the cache; in the systemd unit,
@@ -375,7 +380,7 @@ oxicache-server --zone eu-1a --log nats://nats-0:4222,nats-1:4222,nats-2:4222
   room for.
 - **What to watch:** `oxicache_log_up`, `oxicache_log_queued`, `oxicache_log_behind_seconds`,
   `oxicache_log_dropped_total` and `oxicache_log_foreign_total` in [`/metrics`](docs/protocol.md#metrics). The
-  last one grows if servers of different versions share a log.
+  last one grows if servers of different versions share a log. With `--snapshot` also `oxicache_snapshot_up`.
 
 A single zone can do without a log. Then a stand-in keeps what it stored while the owner was away: if the
 owner goes away again, clients can read those old values until their TTL ends.

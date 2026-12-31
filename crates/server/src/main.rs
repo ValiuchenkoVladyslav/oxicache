@@ -72,8 +72,10 @@ struct Config {
     /// Keep the cache across restarts: written to this file on SIGTERM or
     /// SIGINT, once connections have drained, and loaded from it (and the
     /// file removed) before the listeners open. On tmpfs or on disk; the
-    /// directory must be writable. With other servers this needs a --log, or
-    /// what changed in the meantime comes back as it was.
+    /// directory must be writable: if not, a server with a --log starts empty
+    /// and saves nothing, and one without does not start. With other servers
+    /// this needs a --log, or what changed in the meantime comes back as it
+    /// was.
     #[arg(long, env = "OXICACHE_SNAPSHOT", value_name = "FILE")]
     snapshot: Option<PathBuf>,
     #[command(flatten)]
@@ -157,10 +159,20 @@ fn run() -> Result<()> {
         let path = args.snapshot.as_deref().unwrap_or(Path::new(""));
         format!("--snapshot: {}: {e}", path.display())
     };
+    // Why there is no snapshot although there was to be one.
+    let mut unusable = None;
     let snapshot = match &args.snapshot {
-        Some(path) => match hold(path, &signals).map_err(failed)? {
-            Some(s) => Some(s),
-            None => return Ok(()),
+        Some(path) => match hold(path, &signals) {
+            Ok(Some(s)) => Some(s),
+            Ok(None) => return Ok(()),
+            // Without a log nothing would tell a later start that what it finds there
+            // is outdated. And only if it is the system that refuses: something else
+            // in the place of the server's files is not to be passed over.
+            Err(e) if log.is_some() && e.raw_os_error().is_some() => {
+                unusable = Some(failed(e));
+                None
+            }
+            Err(e) => return Err(failed(e).into()),
         },
         None => None,
     };
@@ -179,9 +191,15 @@ fn run() -> Result<()> {
     let note = file.as_ref().map(oxicache_core::note);
     let note = note.map(|n| n.unwrap_or_default());
     // Fails if this server must not take part in the log, and leaves the file.
-    let from = match &log {
-        Some(log) => log.check(note.as_deref())?,
-        None => None,
+    let from = match (&log, unusable) {
+        (Some(log), Some(why)) => {
+            log.check_unseen()
+                .map_err(|e| format!("{why}; to start without it takes the log: {e}"))?;
+            error!("starting empty, and the cache will not be saved: {why}");
+            None
+        }
+        (Some(log), None) => log.check(note.as_deref())?,
+        (None, _) => None,
     };
     // Which can take a while without the brokers. The file is then as good for the
     // next start as it was for this one.
@@ -213,7 +231,11 @@ fn run() -> Result<()> {
             .max_connections(args.max_conns)
             .tls(tls.as_ref().map(Certificate::config))
             .log(following.as_ref().map(Following::log));
-        let follows = following.as_ref().map(|f| (f, &mut away));
+        if args.snapshot.is_some() {
+            let _ = opts.metrics.snapshot.set(snapshot.is_some());
+        }
+        let keeps = snapshot.is_some().then_some(&mut away);
+        let follows = following.as_ref().map(|f| (f, keeps));
         serve(&args, shards, &cache, opts, tls.as_ref(), &signals, follows)
     })();
     // Where nobody followed the log, what was loaded is still as it was kept.
@@ -304,9 +326,10 @@ fn bind(bind: impl Fn() -> oxicache_server::Result<Server>) -> oxicache_server::
     }
 }
 
-/// Serve `cache` until a signal arrives and the connections have drained. The zone
-/// is told that this server is back once it listens, and that it is away before
-/// it stops, if it follows a log; whether it knows it to be away comes with that.
+/// Serve `cache` until a signal arrives and the connections have drained. If this
+/// server follows a log, the zone is told that it is back once it listens. If it keeps
+/// its cache, the zone is told that it is away before it stops; whether that is known
+/// comes with it.
 fn serve(
     args: &Config,
     shards: NonZeroUsize,
@@ -314,7 +337,7 @@ fn serve(
     opts: Options,
     tls: Option<&Certificate>,
     signals: &libc::sigset_t,
-    mut follows: Option<(&Following, &mut bool)>,
+    mut follows: Option<(&Following, Option<&mut bool>)>,
 ) -> Result<()> {
     let identity = opts.identity.clone();
     let server = bind(|| Server::bind(args.tcp_addr, cache.clone(), opts.clone()))?;
@@ -348,7 +371,9 @@ fn serve(
         .map(Server::start)
         .collect();
     if let Some((following, away)) = &mut follows {
-        **away = false;
+        if let Some(away) = away {
+            **away = false;
+        }
         following.back();
     }
     let signal = loop {
@@ -359,7 +384,7 @@ fn serve(
         }
     };
     info!(signal, "shutting down");
-    if let Some((following, away)) = follows {
+    if let Some((following, Some(away))) = follows {
         *away = following.away();
     }
     Running::shutdown_all(running);

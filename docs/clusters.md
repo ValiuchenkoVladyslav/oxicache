@@ -156,6 +156,10 @@ With `--snapshot` and a log, a server that is stopped keeps its cache and comes 
 - It crashed. A snapshot is deleted as it is loaded, so no old one can come back.
 - It was away for more than an hour, or the log cannot be reached as it starts.
 - It could not say "away", so nobody logged what it missed.
+- It cannot use the directory of its snapshot. There may be one all the same, for a later start to find, and that
+  would lack what this server changes in the meantime. So it says "back" before it serves, and never "away": a
+  snapshot is good only while "away" is the last that was said. It saves nothing when it stops. If it cannot reach
+  the log to say so, it does not start.
 
 **What a restart costs.** While a server is away, its share of the zone's keys is missed as far as it is asked for: a
 third of the keys with 3 servers, a tenth with 10. With a snapshot that is all. After a crash or without a snapshot,
@@ -211,7 +215,11 @@ Without a log only the server itself could have the old value, so that one is as
 - a server started while it could not reach the brokers, and its clock is more than 10 seconds ahead of theirs;
 - the source changed and nobody called `set` or `del`, or the call failed and was not repeated;
 - the source has replicas, and a client filled the cache from one that lagged;
-- there is no log, and a stand-in kept what it had stored from one absence of the owner to the next.
+- there is no log, and a stand-in kept what it had stored from one absence of the owner to the next;
+- a server did not see its snapshot for one start and did for the next, within an hour, and the log does not tell.
+  That is when it had another directory that it could use, such as the empty mount point of a volume that was
+  missing, when it ran with another log or none, or without `--snapshot` while the log was down, or when the brokers
+  lost what it had said.
 
 This is why every entry should have a TTL.
 
@@ -230,7 +238,8 @@ This is why every entry should have a TTL.
 
 **What to watch:** `oxicache_log_up`, `oxicache_log_queued`, `oxicache_log_behind_seconds`,
 `oxicache_log_dropped_total` and `oxicache_log_foreign_total` in the [metrics](protocol.md#metrics). The last one
-grows if servers of different versions share a log.
+grows if servers of different versions share a log. `oxicache_snapshot_up` is 0 if a server runs without the snapshot
+it was to have.
 
 ## How it is tested
 

@@ -40,7 +40,7 @@ use tracing::{error, info, warn};
 pub use entry::Marks;
 pub use settings::{Args, Broker, Cluster, Login, Sasl, Settings};
 
-use driver::SKEW;
+use driver::{Left, SKEW};
 use entry::{Mark, Stamp, State};
 use outbox::{Outbox, To};
 use settings::Names;
@@ -387,11 +387,30 @@ impl Starting {
             }
             marks
         });
+        match self.reach(marks.map_or(Left::Nothing, Left::Snapshot)) {
+            Err(e) if !matches!(e, Error::Setup(_)) => {
+                error!("starting empty, and without the invalidation log for now: {e}");
+                Ok(None)
+            }
+            looked => looked,
+        }
+    }
+
+    /// [`check`](Self::check) for a server that cannot get to where its snapshot is,
+    /// and starts without. One from before may be there, for a later start to find. It
+    /// is no good once the zone is told that this server is back. Fails if that could
+    /// not be told: this server must not serve then.
+    pub fn check_unseen(&self) -> Result<()> {
+        self.reach(Left::Unseen).map(|_| ())
+    }
+
+    /// Look at the log, for [`REACH`] if it cannot be reached.
+    fn reach(&self, snapshot: Left) -> Result<Option<Marks>> {
         let rt = runtime()?;
         let end = Instant::now() + REACH;
         loop {
             let left = end.saturating_duration_since(Instant::now());
-            let look = async { tokio::time::timeout(left, self.look(marks)).await };
+            let look = async { tokio::time::timeout(left, self.look(snapshot)).await };
             let failed = match rt.block_on(look) {
                 Ok(Ok(marks)) => return Ok(marks),
                 Ok(Err(e @ Error::Setup(_))) => return Err(e),
@@ -399,14 +418,13 @@ impl Starting {
                 Err(_) => Error::Timeout,
             };
             if Instant::now() + driver::PAUSE >= end {
-                error!("starting empty, and without the invalidation log for now: {failed}");
-                return Ok(None);
+                return Err(failed);
             }
             std::thread::sleep(driver::PAUSE);
         }
     }
 
-    async fn look(&self, marks: Option<Marks>) -> Result<Option<Marks>> {
+    async fn look(&self, snapshot: Left) -> Result<Option<Marks>> {
         let Self {
             settings,
             names,
@@ -417,15 +435,15 @@ impl Starting {
         match &settings.broker {
             Broker::Nats(at) => {
                 let nats = nats::Nats::new(at, names, settings, stamp);
-                driver::look(&nats, stamp, kept, marks).await
+                driver::look(&nats, stamp, kept, snapshot).await
             }
             Broker::Kafka(at) => {
                 let kafka = kafka::Kafka::new(at, names, settings, stamp);
-                driver::look(&kafka, stamp, kept, marks).await
+                driver::look(&kafka, stamp, kept, snapshot).await
             }
             Broker::Memory(at) => {
                 let memory = memory::Memory::new(at, names, stamp);
-                driver::look(&memory, stamp, kept, marks).await
+                driver::look(&memory, stamp, kept, snapshot).await
             }
         }
     }
@@ -549,6 +567,9 @@ impl Following {
     /// Tell the zone that this server is about to leave, and wait until the others
     /// count on it. `false` if that could not be told: they will not log what they
     /// store in its place, so it must not come back with the entries it has now.
+    ///
+    /// Only for one that is to come back with them. Nobody has to log anything for
+    /// another, and a snapshot from before it would pass for a good one.
     pub fn away(&self) -> bool {
         self.orders.send_modify(|o| o.say = Some(State::Away));
         let said = self.shared.wait(ANNOUNCE, |p| p.said == Some(State::Away));

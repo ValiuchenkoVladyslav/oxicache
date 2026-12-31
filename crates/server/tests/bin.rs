@@ -315,6 +315,60 @@ fn a_server_stopped_before_it_served_keeps_its_snapshot() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A server that cannot get at its snapshot's directory cannot know what is there. It
+/// starts all the same if it has a log to tell that to, for which see the tests with
+/// brokers.
+#[test]
+fn a_directory_that_cannot_be_used_fails_the_start_without_a_log() {
+    let dir = scratch(env!("CARGO_TARGET_TMPDIR"), "unusable");
+    std::fs::write(dir.join("file"), b"").unwrap();
+    let run = |file: &str, log: &[(&'static str, &str)]| {
+        let file = dir.join(file);
+        let env = [
+            ("OXICACHE_TCP_ADDR", "127.0.0.1:0"),
+            ("OXICACHE_CAPACITY", "1M"),
+            ("OXICACHE_SNAPSHOT", file.to_str().unwrap()),
+        ];
+        let err = fails(&["--token", "t"], &[&env[..], log].concat());
+        let named = format!("--snapshot: {}: ", file.display());
+        assert!(err.contains(&named), "{err}");
+        err
+    };
+    // Nobody is there.
+    let log = [("OXICACHE_LOG", "nats://127.0.0.1:1")];
+    for (file, why) in [
+        ("missing/snapshot", "No such file"),
+        ("file/snapshot", "Not a directory"),
+    ] {
+        let err = run(file, &[]);
+        assert!(err.contains(why) && !err.contains("the log"), "{err}");
+    }
+    let err = run("missing/snapshot", &log);
+    assert!(err.contains("No such file"), "{err}");
+    assert!(err.contains("the log: "), "{err}");
+
+    // Something else in the place of its files is no reason to do without, log or not.
+    std::fs::write(dir.join("other"), b"my data").unwrap();
+    let pipe = std::ffi::CString::new(dir.join("pipe.lock").to_str().unwrap()).unwrap();
+    // SAFETY: a plain libc call on a C string.
+    assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+    // So that it can be opened to be written to.
+    let _reader = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(dir.join("pipe.lock"))
+        .unwrap();
+    for log in [&[][..], &log] {
+        let start = std::time::Instant::now();
+        assert!(run("other", log).contains("not a snapshot"));
+        assert!(run("pipe", log).contains("not a plain file"));
+        // It does not get as far as to look for the log.
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+    assert_eq!(std::fs::read(dir.join("other")).unwrap(), b"my data");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A snapshot that an older version left is as good as none, and goes.
 #[test]
 fn a_snapshot_of_another_version_is_not_loaded() {

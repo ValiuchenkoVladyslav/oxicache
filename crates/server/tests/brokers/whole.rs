@@ -229,6 +229,75 @@ fn restarts_with_kafka() {
     restarts(Kind::Kafka);
 }
 
+/// A server that cannot get at its snapshot for once serves without. The next one that
+/// can finds what an earlier one left, which lacks all that was changed since.
+fn unseen_snapshots(kind: Kind) {
+    let brokers = Cluster::start::<1>(kind, &format!("unseen-{kind:?}"), Secured::default());
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("unseen-{kind:?}"));
+    let hidden = dir.with_extension("hidden");
+    for d in [&dir, &hidden] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join("snapshot");
+    let up = "oxicache_snapshot_up";
+    // It is stopped, or crashes as soon as it listens. Or it is not told to keep one.
+    for (asked, stops) in [(true, true), (true, false), (false, true)] {
+        let a = Server::start(&brokers, "a", "z1", Some(&file));
+        assert_eq!(a.metric(up), 1);
+        soon("connected", || a.metric("oxicache_log_up") == 1);
+        a.set("k");
+        assert!(a.stop().contains("snapshot saved entries=1"));
+
+        std::fs::rename(&dir, &hidden).unwrap();
+        let a = Server::start(&brokers, "a", "z1", asked.then_some(&*file));
+        assert!(!a.has("k"));
+        if asked {
+            assert_eq!(a.metric(up), 0);
+            let named = format!("{}: No such file", file.display());
+            assert!(a.log.contains("will not be saved"), "{}", a.log);
+            assert!(a.log.contains(&named), "{}", a.log);
+        }
+        if stops {
+            soon("connected", || a.metric("oxicache_log_up") == 1);
+            a.set("k");
+            a.ask(Op::Del, b"k");
+            let log = a.stop();
+            assert!(!log.contains("snapshot"), "{log}");
+        } else {
+            drop(a);
+        }
+        std::fs::rename(&hidden, &dir).unwrap();
+
+        assert!(file.exists());
+        let a = Server::start(&brokers, "a", "z1", Some(&file));
+        assert!(a.log.contains("starting empty: the zone"), "{}", a.log);
+        assert!(!a.has("k"));
+        assert!(!file.exists());
+        assert_eq!(a.metric(up), 1);
+        drop(a);
+    }
+
+    // Without the log an earlier one could not be told from a good one.
+    brokers.close(Way::A, true);
+    let missing = hidden.join("snapshot");
+    let out = Server::command(&brokers, "a", "z1", Some(&missing)).output();
+    assert_eq!(out.unwrap().status.code(), Some(1));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+#[ignore = "needs NATS_SERVER"]
+fn unseen_snapshots_with_nats() {
+    unseen_snapshots(Kind::Nats);
+}
+
+#[test]
+#[ignore = "needs KAFKA_HOME"]
+fn unseen_snapshots_with_kafka() {
+    unseen_snapshots(Kind::Kafka);
+}
+
 /// The client keeps a connection it lost until it would have another. That had been
 /// a day.
 #[test]

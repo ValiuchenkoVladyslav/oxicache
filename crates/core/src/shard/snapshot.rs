@@ -373,7 +373,8 @@ pub struct Snapshot {
 impl Snapshot {
     /// Hold `path`, or `None` while another process does. An error also
     /// says that [`Cache::save`] could not write there, while there is
-    /// time to mend it.
+    /// time to mend it. It is one of the system's ([`io::Error::raw_os_error`]),
+    /// unless something else is in the place of the lock.
     pub fn hold(path: &Path) -> io::Result<Option<Self>> {
         let lock = OpenOptions::new()
             .write(true)

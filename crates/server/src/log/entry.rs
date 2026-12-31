@@ -92,9 +92,10 @@ pub fn keys(mut b: &[u8]) -> impl Iterator<Item = &[u8]> {
 pub enum State {
     /// Nothing any more: what it said expired. No server writes this.
     Expired,
-    /// It is about to stop, or has: others take its keys.
+    /// It is about to stop, or has, and is to return with its cache: others take its
+    /// keys.
     Away,
-    /// It serves its keys again.
+    /// It serves its keys again, or is about to with an empty cache.
     Back,
 }
 

@@ -503,6 +503,85 @@ fn a_server_returns_empty() {
     assert!(!kept);
 }
 
+/// The directory of its snapshot is gone for one start, and back for the next, with
+/// what an earlier one left there.
+#[test]
+fn a_snapshot_that_was_not_seen_is_no_good_later() {
+    let broker = Memory::new();
+    let b = Server::start(&broker, "b", "z1");
+    for serves in [false, true] {
+        let a = Server::start(&broker, "a", "z1");
+        a.hold(&["k"]);
+        assert!(a.following.away());
+        let note = a.following.finish();
+        let starting = || starting(settings(&broker), "a", "z1");
+        // It would be good, as often as it is looked at.
+        assert!(starting().check(Some(&note)).unwrap().is_some());
+
+        let unseen = starting();
+        unseen.check_unseen().unwrap();
+        // One that ends before it serves has nobody told more than that.
+        if serves {
+            let cache = cache();
+            let following = unseen.follow(&cache, None).unwrap();
+            let a = Server { cache, following };
+            a.following.back();
+            a.set("k", "new");
+            b.fill("other", "1");
+            a.following.finish();
+        }
+        assert_eq!(starting().check(Some(&note)).unwrap(), None);
+    }
+}
+
+/// Nothing may be served then. As nothing was, the snapshot stays good.
+#[test]
+fn a_snapshot_is_not_given_up_without_the_log() {
+    let fail: [fn(&Memory, bool); 2] = [Memory::set_down, Memory::set_full];
+    std::thread::scope(|s| {
+        for fail in fail {
+            s.spawn(move || {
+                let broker = Memory::new();
+                let a = Server::start(&broker, "a", "z1");
+                assert!(a.following.away());
+                let note = a.following.finish();
+                let starting = starting(settings(&broker), "a", "z1");
+                fail(&broker, true);
+                let start = Instant::now();
+                let unseen = starting.check_unseen();
+                assert!(matches!(unseen, Err(Error::Lost | Error::Broker(_))));
+                assert!(start.elapsed() < REACH + Duration::from_secs(1));
+                fail(&broker, false);
+                assert!(starting.check(Some(&note)).unwrap().is_some());
+            });
+        }
+    });
+}
+
+/// As one does that stops only once its successor serves, which waits for it at the
+/// snapshot unless it cannot get there.
+#[test]
+fn another_of_its_name_does_not_have_a_server_be_away() {
+    let broker = Memory::new();
+    let a = Server::start(&broker, "a", "z1");
+    let away = [&a.following.shared.stamp.encode()[..], &[1]].concat();
+    let says = |state: State| {
+        let all = broker.entries("t-state-z1");
+        all.last().unwrap()[Stamp::LEN..] == [state.encode()]
+    };
+    for down in [false, true] {
+        broker.set_down(down);
+        broker.write("t-state-z1", away.clone());
+        assert!(says(State::Away));
+        broker.set_down(false);
+        soon("it is back all the same", || says(State::Back));
+    }
+    // Not when it leaves itself.
+    assert!(a.following.away());
+    later();
+    assert!(says(State::Away));
+}
+
 #[test]
 fn a_server_starts_and_leaves_without_the_log() {
     let broker = Memory::new();
