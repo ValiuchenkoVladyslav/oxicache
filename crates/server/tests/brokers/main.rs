@@ -324,6 +324,38 @@ fn expiry_on_kafka() {
     expiry(Kind::Kafka);
 }
 
+/// What somebody else writes to a log keeps nobody from reading the rest, compressed
+/// as it may be: no server writes that.
+#[test]
+#[ignore = "needs KAFKA_HOME"]
+fn a_compressed_batch_in_kafka_is_ignored() {
+    let brokers = Cluster::start::<1>(Kind::Kafka, "compressed", Secured::default());
+    let a = Server::start(settings(&brokers, Way::A), "a", "z1");
+    let b = Server::start(settings(&brokers, Way::B), "b", "z2");
+    connected(&[&a, &b], "at first");
+    // Compacted topics take nothing without a key.
+    let write = "--topic t-general --compression-codec gzip --property parse.key=true";
+    let write: Vec<_> = write.split(' ').collect();
+    brokers.kafka_tool_reads("kafka-console-producer.sh", &write, "no\tentry\n");
+    connected(&[&a, &b], "after that");
+    assert!(a.has("witness") && b.has("witness"), "emptied");
+
+    // Not if it is the topic that compresses: then those are entries.
+    let compress = |with: &str| {
+        let args = ["--alter", "--topic", "t-general", "--add-config", with];
+        brokers.kafka_tool("kafka-configs.sh", &args);
+    };
+    let down = || b.following.log().logs_fills();
+    soon("nobody is away", || !down());
+    compress("compression.type=gzip");
+    a.update("k", &[&b]);
+    soon("the log is down", down);
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(down(), "and stays so");
+    compress("compression.type=producer");
+    connected(&[&a, &b], "in the end");
+}
+
 /// Over TLS and with a password, however it is shown.
 fn secured(kind: Kind) {
     let secured = Secured {

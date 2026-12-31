@@ -489,6 +489,9 @@ impl Server {
     /// Bind `addr` serving `cache` over HTTP; requests must carry
     /// `opts.token`.
     pub fn bind_http(addr: SocketAddr, cache: Arc<Cache>, opts: Options) -> Result<Self> {
+        if !crate::http::can_carry(&opts.token) {
+            return Err(Error::HttpToken);
+        }
         Self::bind_as(addr, cache, opts, "http", crate::http::session)
     }
 

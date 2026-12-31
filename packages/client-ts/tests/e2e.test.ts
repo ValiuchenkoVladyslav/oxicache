@@ -1139,6 +1139,29 @@ describe("reconnect", () => {
     }
   });
 
+  test("nor if the socket says that it is closed while it is being reset", async () => {
+    // As Node's does under TLS. The read would be sent again then.
+    const reset = spyOn(NetSocket.prototype, "resetAndDestroy");
+    reset.mockImplementation(function (this: NetSocket) {
+      this.emit("close", false);
+      return this.destroy();
+    });
+    const fake = fakeServer((s, _n, f) => {
+      if (f.tag === Op.Auth) s.write(hello);
+    });
+    try {
+      const t = await dial(fake, { silenceMs: 100 });
+      const err = await t.request(encodeGetFrame("k")).catch((e) => e);
+      expect(reset).toHaveBeenCalledTimes(1);
+      expect(String((err as Error).cause)).toContain("nothing for 100 ms");
+      expect(fake.accepts).toBe(1);
+      t.close();
+    } finally {
+      reset.mockRestore();
+      fake.stop();
+    }
+  });
+
   test("a large request is given longer to be answered", async () => {
     const fake = fakeServer((s, _n, f) => {
       const late = f.tag === Op.Set ? 500 : 0;

@@ -179,6 +179,22 @@ fn fills_are_logged_while_the_log_is_down() {
     assert!(a.log().logs_fills());
 }
 
+/// Nor can one whose broker says nothing any more, long before it is given up.
+#[test]
+fn fills_are_logged_while_the_broker_is_silent() {
+    let broker = Memory::new();
+    let a = Server::start(&broker, "a", "z1");
+    for _ in 0..2 {
+        soon("nobody else is there", || !a.log().logs_fills());
+        broker.set_hung(true);
+        let start = Instant::now();
+        soon("noticed", || a.log().logs_fills());
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(a.log().stats.up.load(Relaxed));
+        broker.set_hung(false);
+    }
+}
+
 /// By what the state log says, how old it is, and who asks.
 #[test]
 fn who_is_away() {
@@ -252,6 +268,23 @@ fn the_log_comes_back() {
     assert_eq!(a.log().outbox.len(), 0);
     assert_eq!(b.log().stats.removed.load(Relaxed), 5_001);
     assert_eq!(b.log().stats.cleared.load(Relaxed), 0);
+}
+
+/// The disks of the brokers are full, or too few of them are left to write.
+#[test]
+fn who_can_write_nothing_reads_all_the_same() {
+    let broker = Memory::new();
+    let a = Server::start(&broker, "a", "z1");
+    broker.set_down(true);
+    a.set("mine", "1");
+    a.hold(&["k"]);
+    broker.write("t-general", entry_of("b", &["k"]));
+    broker.set_full(true);
+    broker.set_down(false);
+    soon("read", || !a.has("k"));
+    assert_eq!(a.log().outbox.len(), 1);
+    broker.set_full(false);
+    soon("written in the end", || a.log().outbox.len() == 0);
 }
 
 #[test]

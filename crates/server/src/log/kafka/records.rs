@@ -23,6 +23,8 @@ pub struct Batch {
     pub next: i64,
     /// When the broker wrote it, in milliseconds since 1970.
     pub time: i64,
+    /// Whether it has records that were not given, as they are compressed.
+    pub compressed: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -95,15 +97,17 @@ pub fn decode(
     if head[16] != 2 || crc32c(&batch[CRC + 4..]) != i32_at(CRC) as u32 {
         return Err(Unreadable);
     }
-    let batch = Batch {
+    let mut batch = Batch {
         next: base + i64::from(last) + 1,
         time: i64_at(35),
+        compressed: false,
     };
     if attributes & CONTROL != 0 || batch.next <= next {
         return Ok(Some(batch));
     }
     if attributes & COMPRESSED != 0 {
-        return Err(Unreadable);
+        batch.compressed = true;
+        return Ok(Some(batch));
     }
     for _ in 0..i32_at(57) {
         let len = varint(&mut records)?;
@@ -201,11 +205,13 @@ mod tests {
             [
                 Batch {
                     next: 300,
-                    time: 1_000
+                    time: 1_000,
+                    compressed: false
                 },
                 Batch {
                     next: 303,
-                    time: 2_000
+                    time: 2_000,
+                    compressed: false
                 }
             ]
         );

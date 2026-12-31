@@ -45,7 +45,7 @@ Each setting is a flag or an environment variable; the flag wins.
 
 | flag | variable | default | meaning |
 |---|---|---|---|
-| `--token` | `OXICACHE_TOKEN` | required | the shared secret clients present, 1 to 4096 bytes |
+| `--token` | `OXICACHE_TOKEN` | required | the shared secret clients present, 1 to 4096 bytes; with `--http-addr` no line end or other control character, and no space at either end |
 | `--zone` | `OXICACHE_ZONE` | required | the zone it is in, any label: see [clusters and zones](#clusters-and-zones) |
 | `--name` | `OXICACHE_NAME` | the hostname | what it is called; must be unique in its zone |
 | `--capacity` | `OXICACHE_CAPACITY` | `1G` | memory budget; `K`/`M`/`G` suffixes |
@@ -365,14 +365,17 @@ oxicache-server --zone eu-1a --log nats://nats-0:4222,nats-1:4222,nats-2:4222
   for it, and `org.apache.kafka.common.replica.RackAwareReplicaSelector` as its `replica.selector.class`.
   Servers then read from a broker in their own zone. Set `replica.fetch.wait.max.ms` to 50 as well, or a change
   takes [half a second](docs/clusters.md#kafka-and-rare-updates) to reach other zones when there are few.
+- **Several caches on the same brokers,** such as one for each application or environment, need a `--log-prefix`
+  each. With the same one they delete each other's keys.
 - **Another log,** by its prefix or in other brokers, is for all servers at once. Those with different logs
   do not hear of each other's changes.
 - **When the log is down,** servers go on. What changes meanwhile waits in the queue: with 10,000 different
-  keys of 30 bytes a second, 64 MiB last almost 3 minutes. Zones differ until the log is back, and longer for
-  what the queue had no room for.
-- **What to watch:** `oxicache_log_up`, `oxicache_log_behind_seconds`, `oxicache_log_dropped_total` and
-  `oxicache_log_foreign_total` in [`/metrics`](docs/protocol.md#metrics). The last one grows if
-  servers of different versions share a log.
+  keys of 30 bytes a second, 64 MiB last almost 3 minutes. Once the log is back, each server sends it 10,000 of
+  them a second, and new changes at once. Zones differ until the queue is empty, and longer for what it had no
+  room for.
+- **What to watch:** `oxicache_log_up`, `oxicache_log_queued`, `oxicache_log_behind_seconds`,
+  `oxicache_log_dropped_total` and `oxicache_log_foreign_total` in [`/metrics`](docs/protocol.md#metrics). The
+  last one grows if servers of different versions share a log.
 
 A single zone can do without a log. Then a stand-in keeps what it stored while the owner was away: if the
 owner goes away again, clients can read those old values until their TTL ends.

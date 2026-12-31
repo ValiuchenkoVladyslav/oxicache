@@ -59,6 +59,12 @@ use crate::hot;
 use crate::tcp::{self, MAX_FRAME, MAX_RESPONSE, Shared, Slot};
 use crate::worker::{Session, Warm};
 
+/// Whether a request can bring `token`: a header's value has no control characters
+/// but tabs, and what is blank around it is no part of it.
+pub fn can_carry(token: &[u8]) -> bool {
+    token.trim_ascii() == token && !token.iter().any(|&b| b.is_ascii_control() && b != b'\t')
+}
+
 /// The same hard cap as AUTH on TCP (`first`), over the TLS handshake and
 /// the first request together: a peer that never authenticates does not
 /// get to sit on a slot.

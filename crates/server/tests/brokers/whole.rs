@@ -28,22 +28,30 @@ impl Drop for Server {
 }
 
 impl Server {
-    fn start(brokers: &Cluster, name: &str, zone: &str, snapshot: Option<&Path>) -> Self {
+    fn command(brokers: &Cluster, name: &str, zone: &str, snapshot: Option<&Path>) -> Command {
         let kind = match brokers.kind() {
             Kind::Nats => "nats",
             Kind::Kafka => "kafka",
         };
+        // To look up a name takes a thread.
+        let at = brokers.servers(Way::A).join(",");
+        let at = at.replace("localhost", "127.0.0.1");
         let mut c = Command::new(env!("CARGO_BIN_EXE_oxicache-server"));
         c.args(["--token", "t", "--capacity", "64M"])
             .args(["--tcp-addr", "127.0.0.1:0", "--http-addr", "127.0.0.1:0"])
             .args(["--name", name, "--zone", zone])
             .arg("--log")
-            .arg(format!("{kind}://{}", brokers.servers(Way::A).join(",")))
+            .arg(format!("{kind}://{at}"))
             .args(["--log-replicas", "1"])
             .stdout(Stdio::piped());
         if let Some(file) = snapshot {
             c.arg("--snapshot").arg(file);
         }
+        c
+    }
+
+    fn start(brokers: &Cluster, name: &str, zone: &str, snapshot: Option<&Path>) -> Self {
+        let mut c = Self::command(brokers, name, zone, snapshot);
         let mut child = c.spawn().unwrap();
         let mut out = BufReader::new(child.stdout.take().unwrap());
         let mut log = String::new();
@@ -165,6 +173,14 @@ fn restarts(kind: Kind) {
             .iter()
             .all(|s| s.metric("oxicache_log_queued") == 0)
     });
+
+    // One that can start no thread keeps it for the next. Kafka gives its brokers'
+    // names, and to look those up takes one before that.
+    if kind == Kind::Nats {
+        let mut fails = Server::command(&brokers, "a", "z1", Some(&file));
+        let failed = fails.env("RUST_MIN_STACK", (1_u64 << 50).to_string());
+        assert_eq!(failed.output().unwrap().status.code(), Some(1));
+    }
 
     // As soon as it listens it has nothing that is outdated.
     let a = start_a();

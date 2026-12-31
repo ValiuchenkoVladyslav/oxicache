@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use clap::Parser;
 use clap::builder::NonEmptyStringValueParser;
 use oxicache_core::Snapshot;
+use oxicache_server::http::can_carry;
 use oxicache_server::log::{self, Following, Starting};
 use oxicache_server::size::parse_size;
 use oxicache_server::tcp::MAX_AUTH_FRAME;
@@ -137,6 +138,9 @@ fn run() -> Result<()> {
     if args.token.len() > MAX_AUTH_FRAME {
         return Err(Error::Token.into());
     }
+    if args.http_addr.is_some() && !can_carry(args.token.as_bytes()) {
+        return Err(Error::HttpToken.into());
+    }
     let name = match &args.name {
         Some(name) => name.clone(),
         None => hostname().map_err(|e| format!("the hostname: {e}; give a --name"))?,
@@ -179,7 +183,12 @@ fn run() -> Result<()> {
         Some(log) => log.check(note.as_deref())?,
         None => None,
     };
-    if let (Some(s), Some(file), Some(note)) = (&snapshot, file, note) {
+    // Which can take a while without the brokers. The file is then as good for the
+    // next start as it was for this one.
+    if told_to_stop(&signals) {
+        return Ok(());
+    }
+    if let (Some(s), Some(file), Some(note)) = (&snapshot, file, &note) {
         s.remove().map_err(failed)?;
         if log.is_some() && from.is_some() || log.is_none() && note.is_empty() {
             load(&mut cache, file);
@@ -207,7 +216,9 @@ fn run() -> Result<()> {
         let follows = following.as_ref().map(|f| (f, &mut away));
         serve(&args, shards, &cache, opts, tls.as_ref(), &signals, follows)
     })();
-    let note = following.map(Following::finish);
+    // Where nobody followed the log, what was loaded is still as it was kept.
+    let kept = note.filter(|_| from.is_some());
+    let note = following.map(Following::finish).or(kept);
     // Also when a thread could not be started or a listener bound: the file
     // it was loaded from is gone.
     let saved = match (snapshot, note) {
@@ -471,6 +482,18 @@ fn block_signals() -> libc::sigset_t {
         libc::sigaddset(&mut set, libc::SIGHUP);
         libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
         set
+    }
+}
+
+/// Whether one of the blocked `signals` that end the server is waiting. It stays.
+fn told_to_stop(signals: &libc::sigset_t) -> bool {
+    // SAFETY: plain libc calls on initialised signal sets.
+    unsafe {
+        let mut waiting = *signals;
+        libc::sigpending(&mut waiting) == 0
+            && [libc::SIGTERM, libc::SIGINT]
+                .iter()
+                .any(|&s| libc::sigismember(&waiting, s) == 1)
     }
 }
 

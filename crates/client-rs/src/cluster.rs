@@ -16,7 +16,6 @@ use std::time::Duration;
 use oxicache_wire::{self as wire, Op};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use tokio::runtime::Handle;
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
@@ -28,7 +27,7 @@ use crate::route::Via;
 use crate::zone::{
     Common, JOIN_TIMEOUT, Open, Seat, Servers, View, Zone, Zones, invalid, is_there, joined,
 };
-use crate::{Body, Error, Expiry, Get, Reply, Result, Set, Tcp, lz4, ttl_ms};
+use crate::{Body, Error, Expiry, Get, Reply, Result, Runtime, Set, Tcp, lz4, ttl_ms};
 
 /// How long a cluster of which no server answers takes to say so, unless they
 /// all fail before.
@@ -84,7 +83,7 @@ impl Inner {
     }
 
     /// Where what is to go on without its caller does.
-    pub(crate) fn runtime(&self) -> &Handle {
+    pub(crate) fn runtime(&self) -> &Runtime {
         &self.common.runtime
     }
 
@@ -579,6 +578,10 @@ impl Builder {
     /// An address that is not `host:port`, a zone without servers, one whose name
     /// cannot be one or is listed twice, and a [`home`](Self::home) that is not listed are an
     /// [`Error::Io`] of kind `InvalidInput`, before anything is connected.
+    ///
+    /// The connections are served by the tokio runtime this is called on. If others
+    /// use the client as well, that one has to keep running: a `current_thread`
+    /// runtime does so only within `block_on`.
     pub async fn connect(self) -> Result<Cluster> {
         let failover = self.failover;
         let cluster = self.unopened()?;
@@ -597,7 +600,7 @@ impl Builder {
             epoch: Instant::now(),
             news: Arc::default(),
             several: self.zones.0.len() > 1,
-            runtime: Handle::current(),
+            runtime: Runtime::here(),
         });
         let mut zones: Vec<Arc<Zone>> = Vec::new();
         for (name, servers) in self.zones.0 {

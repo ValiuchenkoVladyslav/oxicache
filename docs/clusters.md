@@ -89,11 +89,13 @@ under that key. There are three logs:
 
 Fills stay out of the general log, or zones would keep deleting each other's right copies. They are in the zone's log
 only for the server that is away: its own copy may be older than what a stand-in has stored meanwhile. A server
-that has lost the brokers cannot hear who leaves, so until it is connected again it takes someone to be away.
+that has lost the brokers, or gets no answer from them, cannot hear who leaves, so until that is over it takes someone
+to be away.
 
 **Nothing waits for it.** A `set` or `del` is answered as soon as the server has made it. Its key goes into a queue in
 memory, where changes to the same key collapse into one. If the brokers are down the queue grows, and once it is full
-(64 MiB by default) further entries are dropped and counted. Fills get no more than half of it.
+(64 MiB by default) further entries are dropped and counted. Fills get no more than half of it. Once the brokers are
+back, what waited goes out at 10,000 keys a second, so that it does not hold up new changes: a full queue takes minutes.
 
 **How none is missed.** A server remembers how far it has read. Every second, and before it uses a new connection, it
 compares that with what the broker has:
@@ -206,6 +208,7 @@ Without a log only the server itself could have the old value, so that one is as
 
 - an entry of the log was lost: the queue was full, a server crashed before it had sent it or stopped while the brokers
   were down, or they lost data that not all servers had read;
+- a server started while it could not reach the brokers, and its clock is more than 10 seconds ahead of theirs;
 - the source changed and nobody called `set` or `del`, or the call failed and was not repeated;
 - the source has replicas, and a client filled the cache from one that lagged;
 - there is no log, and a stand-in kept what it had stored from one absence of the owner to the next.
@@ -225,9 +228,9 @@ This is why every entry should have a TTL.
   zone had, so the source sees more reads at first.
 - If all zones are down, everything reaches the source.
 
-**What to watch:** `oxicache_log_up`, `oxicache_log_behind_seconds`, `oxicache_log_dropped_total` and
-`oxicache_log_foreign_total` in the [metrics](protocol.md#metrics). The last one grows if servers of
-different versions share a log.
+**What to watch:** `oxicache_log_up`, `oxicache_log_queued`, `oxicache_log_behind_seconds`,
+`oxicache_log_dropped_total` and `oxicache_log_foreign_total` in the [metrics](protocol.md#metrics). The last one
+grows if servers of different versions share a log.
 
 ## How it is tested
 

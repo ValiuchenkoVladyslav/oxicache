@@ -652,6 +652,74 @@ fn a_runtime_that_shuts_down_fails_calls_without_a_panic() {
     });
 }
 
+/// A runtime that nobody drives between calls, as where each thread has its own.
+fn of_a_thread() -> tokio::runtime::Runtime {
+    let mut runtime = tokio::runtime::Builder::new_current_thread();
+    runtime.enable_all().build().unwrap()
+}
+
+/// A connection is not left with the runtime whose call has made it anew: once
+/// that is idle, all others would wait for it for good.
+#[test]
+fn a_call_from_an_idle_runtime_holds_up_no_other() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let server = serve_as(any(), "idle", "a");
+    let c = runtime.block_on(client(&[("a", &[server.addr()])]));
+    let addr = runtime.block_on(server.stop());
+    let _server = serve_as(addr, "idle", "a");
+    let idle = of_a_thread();
+    idle.block_on(until_in(&c, "a"));
+    let get = async { tokio::time::timeout(Duration::from_secs(10), c.get::<i64>("k")).await };
+    assert_eq!(runtime.block_on(get).expect("held up").unwrap(), None);
+}
+
+/// Nor is what a call finds out about the servers, though it was given up.
+#[test]
+fn a_call_given_up_on_an_idle_runtime_holds_up_no_other() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let one = serve_as(any(), "idle-one", "a");
+    let two = serve_as(any(), "idle-two", "a");
+    // It takes a while to say whether it is there.
+    let far = runtime.block_on(slow(two.addr(), Duration::from_millis(500)));
+    let c = runtime.block_on(client(&[("a", &[one.addr(), far])]));
+    let key = find_key(|k| c.node_for(k) == "idle-one");
+    // Another server at that address, under a name that is taken.
+    let addr = runtime.block_on(one.stop());
+    let twin = serve_as(addr, "idle-two", "a");
+    let idle = of_a_thread();
+    idle.block_on(async {
+        let ping = tokio::time::timeout(Duration::from_millis(700), c.ping());
+        ping.await.expect_err("it was not to be over yet");
+    });
+    let addr = runtime.block_on(twin.stop());
+    let _one = serve_as(addr, "idle-one", "a");
+    let back = async { tokio::time::timeout(Duration::from_secs(15), until_in(&c, "a")).await };
+    runtime.block_on(back).expect("held up");
+    let start = Instant::now();
+    while c.node_for(&key) != "idle-one" {
+        assert!(start.elapsed() < Duration::from_secs(15), "held up");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The client goes on in the runtime of its callers once that it was made on has
+/// ended: one kept for many tests is made in the first.
+#[test]
+fn a_client_outlives_its_runtime() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let server = serve_as(any(), "outlived", "a");
+    let c = runtime.block_on(client(&[("a", &[server.addr()])]));
+    drop(runtime);
+    for n in 1..3 {
+        assert_eq!(
+            of_a_thread()
+                .block_on(c.incr("n", 1).into_future())
+                .unwrap(),
+            n
+        );
+    }
+}
+
 /// `OXICACHE_ZONE` names the home zone where the client is not told: the same list
 /// does for clients everywhere. Run by the test after this, with that set.
 #[tokio::test]

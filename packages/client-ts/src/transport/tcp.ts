@@ -388,12 +388,14 @@ class Link {
         this.clock = this.look();
         return;
       }
+      // Before the socket goes: Node says of one under TLS that it is closed
+      // while it is being reset, and that would be what it was lost for.
+      this.lose(timedOut("the server", limit), true);
       // Reset, not closed: the kernel would go on sending what it still has
       // for minutes, and a write that failed here would undo a later one once
       // the network is back. Node throws for a Unix socket, which has neither.
       this.raw?.resetAndDestroy();
       this.socket.destroy();
-      this.lose(timedOut("the server", limit), true);
     }, ms);
   }
 

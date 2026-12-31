@@ -582,6 +582,19 @@ async fn a_value_the_server_refuses_is_named() {
     assert!(stderr.starts_with("Error: big: "), "{stderr}");
 }
 
+/// It may be the default, or a variable that nobody thought of.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_cannot_be_reached_is_named() {
+    let nobody = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = nobody.local_addr().unwrap().to_string();
+    drop(nobody);
+    for addr in [&*addr, "nowhere.invalid:1", "/nowhere/socket"] {
+        let env = [("OXICACHE_TOKEN", "t"), ("OXICACHE_ADDR", addr)];
+        let (_, stderr) = text(&cli(&["get", "k"], &env).await);
+        assert!(stderr.starts_with(&format!("Error: {addr}: ")), "{stderr}");
+    }
+}
+
 /// `oxicache-cli get .. | head -1` is no crash.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reader_that_hangs_up_is_not_an_error() {

@@ -18,6 +18,11 @@ pub enum Error {
     #[error("the token must be 1 to {max} bytes", max = crate::tcp::MAX_AUTH_FRAME)]
     Token,
     #[error(
+        "the token cannot be sent over HTTP: it has a control character, such as a line end, or a \
+         space at its start or end"
+    )]
+    HttpToken,
+    #[error(
         "{0:?} is not a name or zone: 1 to {max} letters, digits, '.', '_', '-', ':' and '/'",
         max = oxicache_wire::MAX_LABEL
     )]

@@ -107,8 +107,9 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
+use tokio::runtime::Handle;
 use tokio::sync::{Notify, mpsc, oneshot};
-use tokio::task::AbortHandle;
+use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::Instant;
 use tokio_rustls::TlsConnector;
 
@@ -788,6 +789,33 @@ impl Drop for Conn {
     }
 }
 
+/// Where the tasks of a cluster go: to the runtime it was made on. That of a caller
+/// may be one that nobody drives any more once the call is over, and all others
+/// would wait for a connection it was made on.
+#[derive(Clone)]
+pub(crate) struct Runtime(Handle);
+
+impl Runtime {
+    pub(crate) fn here() -> Self {
+        Self(Handle::current())
+    }
+
+    /// To the caller's after all if that runtime has ended.
+    pub(crate) fn spawn<F>(&self, task: F) -> JoinHandle<F::Output>
+    where
+        F: Future<Output: Send + 'static> + Send + 'static,
+    {
+        // One that has ended drops what it is given at once.
+        let probe = self.0.spawn(std::future::pending::<()>());
+        let has_ended = probe.is_finished();
+        probe.abort();
+        match Handle::try_current() {
+            Ok(here) if has_ended => here.spawn(task),
+            _ => self.0.spawn(task),
+        }
+    }
+}
+
 /// What a call finds when it starts.
 enum Link {
     Up(Arc<Conn>),
@@ -930,6 +958,7 @@ struct Inner {
     /// The task last started for the line, which ends with the client if not
     /// before.
     attempt: Mutex<Option<AbortHandle>>,
+    runtime: Runtime,
     /// Connections opened, the first included.
     connects: AtomicU64,
     /// Connections lost plus connect attempts failed: what a
@@ -999,7 +1028,7 @@ impl Inner {
                 over: false,
             };
             let mut attempt = self.attempt.lock();
-            let task = tokio::spawn(reconnect(Arc::downgrade(self), turn));
+            let task = self.runtime.spawn(reconnect(Arc::downgrade(self), turn));
             *attempt = Some(task.abort_handle());
         }
         rx
@@ -1142,6 +1171,7 @@ impl Client {
                 backoff: Mutex::new(Backoff::fresh()),
                 line: Arc::default(),
                 attempt: Mutex::new(None),
+                runtime: Runtime::here(),
                 connects: AtomicU64::new(0),
                 setbacks: Arc::new(AtomicU64::new(0)),
                 failed: AtomicU64::new(0),

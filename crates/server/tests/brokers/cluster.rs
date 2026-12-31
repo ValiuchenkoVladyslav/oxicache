@@ -2,9 +2,11 @@
 //! while, cut off from their clients and given back older disks.
 
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU16, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -107,9 +109,17 @@ fn program(var: &str) -> PathBuf {
     PathBuf::from(at.unwrap_or_else(|| panic!("{var} has to say where that is")))
 }
 
+/// Not one that the kernel would give to somebody else's connection while a broker
+/// is down.
 fn free_ports<const N: usize>() -> [u16; N] {
-    let held = [(); N].map(|()| TcpListener::bind((HOST, 0)).unwrap());
-    held.map(|l| l.local_addr().unwrap().port())
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let first = 10_000 + (std::process::id() * 200 % 20_000) as u16;
+    [(); N].map(|()| {
+        let mut ports = std::iter::repeat_with(|| first + NEXT.fetch_add(1, Relaxed));
+        ports
+            .find(|&port| TcpListener::bind((HOST, port)).is_ok())
+            .unwrap()
+    })
 }
 
 pub fn tls_file(name: &str) -> PathBuf {
@@ -302,11 +312,20 @@ impl Cluster {
 
     /// What a tool of Kafka's says, for what no server does.
     pub fn kafka_tool(&self, tool: &str, args: &[&str]) -> String {
+        self.kafka_tool_reads(tool, args, "")
+    }
+
+    /// The same of one that is given this to read.
+    pub fn kafka_tool_reads(&self, tool: &str, args: &[&str], input: &str) -> String {
         let at = self.servers(Way::A).join(",");
+        let (read, mut write) = std::io::pipe().unwrap();
+        write.write_all(input.as_bytes()).unwrap();
+        drop(write);
         let out = Command::new(program("KAFKA_HOME").join("bin").join(tool))
             .args(["--bootstrap-server", &at])
             .args(args)
             .env("LOG_DIR", self.dir.join("logs"))
+            .stdin(read)
             .output()
             .unwrap();
         assert!(out.status.success(), "{out:?}");

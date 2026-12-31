@@ -25,13 +25,12 @@ use std::task::{Context, Poll};
 
 use bytes::{BufMut, Bytes, BytesMut};
 use oxicache_wire::{self as wire, MAX_FRAME, Op, Status};
-use tokio::runtime::Handle;
 
 use crate::cluster::Inner;
 use crate::cmd::{Decode, Pending};
 use crate::node::{Node, unreachable};
 use crate::zone::Seat;
-use crate::{Batch, Body, Cluster, Error, Moved, Outcome, Result, Started};
+use crate::{Batch, Body, Cluster, Error, Moved, Outcome, Result, Runtime, Started};
 
 /// A status and body, as a server answers.
 type Answer = (Status, Bytes);
@@ -124,11 +123,11 @@ struct Through<F: Future<Output: Send + 'static> + Send + 'static> {
     begun: bool,
     is_awaited: Arc<AtomicBool>,
     /// That of the cluster: whoever drops this may be outside any.
-    runtime: Handle,
+    runtime: Runtime,
 }
 
 impl<F: Future<Output: Send + 'static> + Send + 'static> Through<F> {
-    fn new(runtime: &Handle, work: impl FnOnce(Arc<AtomicBool>) -> F) -> Self {
+    fn new(runtime: &Runtime, work: impl FnOnce(Arc<AtomicBool>) -> F) -> Self {
         let is_awaited = Arc::new(AtomicBool::new(true));
         Self {
             work: Some(Box::pin(work(is_awaited.clone()))),
