@@ -159,8 +159,7 @@ impl std::ops::Deref for Piece {
 /// to wrap it, as `Bytes::from_owner` makes for every one. Released once
 /// written or dropped.
 struct Held {
-    ptr: *const u8,
-    len: usize,
+    data: *const [u8],
     owner: *const (),
     release: unsafe fn(*const ()),
 }
@@ -175,7 +174,7 @@ impl std::ops::Deref for Held {
     #[inline]
     fn deref(&self) -> &[u8] {
         // SAFETY: valid until `release`, per `put_held`'s contract.
-        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        unsafe { &*self.data }
     }
 }
 
@@ -291,7 +290,7 @@ impl FrameWriter {
     pub fn begin(&mut self, tag: u8) -> Mark {
         // The header must not straddle a spill; make room first.
         if self.chunk.len() + HEADER_LEN > BUF {
-            self.spill();
+            self.make_room(HEADER_LEN);
         }
         let mark = self.point();
         self.header(tag, 0);
@@ -308,14 +307,12 @@ impl FrameWriter {
     pub fn end(&mut self, mark: Mark) {
         let len = (self.since(mark) as u32).to_le_bytes();
         let at = mark.offset + 1;
-        if mark.piece == self.pieces.len() {
-            self.chunk[at..at + 4].copy_from_slice(&len);
-        } else {
-            let Piece::Own(b) = &mut self.pieces[mark.piece] else {
-                unreachable!("a mark is always in an owned piece")
-            };
-            b[at..at + 4].copy_from_slice(&len);
-        }
+        let b = match self.pieces.get_mut(mark.piece) {
+            None => &mut self.chunk,
+            Some(Piece::Own(b)) => b,
+            Some(_) => unreachable!("a mark is always in an owned piece"),
+        };
+        b[at..at + 4].copy_from_slice(&len);
     }
 
     /// The writer's position, for [`rewind`](Self::rewind): no header, no
@@ -334,28 +331,21 @@ impl FrameWriter {
     pub fn rewind(&mut self, point: Mark) {
         if point.piece < self.pieces.len() {
             self.pieces.truncate(point.piece + 1);
-            match self.pieces.pop() {
-                Some(Piece::Own(mut b)) => {
-                    b.truncate(point.offset);
-                    self.chunk = b;
-                }
-                // The chunk was empty at `point`, and what came next went
-                // straight to the list.
-                _ => {
-                    debug_assert_eq!(point.offset, 0);
-                    self.chunk.clear();
-                }
+            // What was the chunk at `point`. If it is a body, the chunk was
+            // empty then, and that went straight to the list.
+            if let Some(Piece::Own(chunk)) = self.pieces.pop() {
+                self.chunk = chunk;
             }
-        } else {
-            self.chunk.truncate(point.offset);
         }
+        self.chunk.truncate(point.offset);
         self.len = point.len;
     }
 
-    #[inline]
+    /// Move what the chunk holds to the piece list.
     fn spill(&mut self) {
-        self.pieces.push(Piece::Own(self.chunk.split()));
-        self.chunk.reserve(BUF);
+        if !self.chunk.is_empty() {
+            self.pieces.push(Piece::Own(self.chunk.split()));
+        }
     }
 
     /// Append body bytes by copy into the coalescing buffer. The buffer is
@@ -402,13 +392,13 @@ impl FrameWriter {
     /// They fit after it.
     #[cold]
     fn make_room(&mut self, n: usize) {
-        if self.chunk.len() + n > BUF && !self.chunk.is_empty() {
+        let room = if self.chunk.len() + n > BUF {
             self.spill();
-            // More than `BUF` at once, which `spill` leaves room for.
-            self.chunk.reserve(n);
+            BUF
         } else {
-            self.chunk.reserve(n.max(self.cap));
-        }
+            self.cap
+        };
+        self.chunk.reserve(n.max(room));
     }
 
     /// Append body bytes by reference; large ones are written straight from `b`.
@@ -441,12 +431,11 @@ impl FrameWriter {
         release: unsafe fn(*const ()),
     ) {
         let held = Held {
-            ptr: data.cast(),
-            len: data.len(),
+            data,
             owner,
             release,
         };
-        if held.len < self.inline_limit {
+        if held.len() < self.inline_limit {
             self.put_slice(&held);
         } else {
             self.push_body(Piece::Held(held));
@@ -456,9 +445,7 @@ impl FrameWriter {
     /// Queue a body that is written from where it is, after what the chunk
     /// holds.
     fn push_body(&mut self, body: Piece) {
-        if !self.chunk.is_empty() {
-            self.pieces.push(Piece::Own(self.chunk.split()));
-        }
+        self.spill();
         self.len += body.len();
         self.pieces.push(body);
     }
@@ -530,26 +517,22 @@ impl FrameWriter {
             }
             return;
         }
-        let done = self
-            .pieces
-            .iter()
-            .take_while(|p| {
-                let whole = n >= p.len();
-                if whole {
-                    n -= p.len();
-                }
-                whole
-            })
-            .count();
+        let mut done = 0;
+        for p in &self.pieces {
+            if n < p.len() {
+                break;
+            }
+            n -= p.len();
+            done += 1;
+        }
         self.pieces.drain(..done);
         match self.pieces.first_mut() {
             Some(Piece::Own(b)) => b.advance(n),
             Some(Piece::Shared(b)) => b.advance(n),
             Some(Piece::Held(h)) => {
-                debug_assert!(n < h.len);
+                debug_assert!(n < h.len());
                 // SAFETY: `n` is within the body, which is still held.
-                h.ptr = unsafe { h.ptr.add(n) };
-                h.len -= n;
+                h.data = unsafe { h.get_unchecked(n..) };
             }
             None => self.chunk.advance(n),
         }
@@ -557,10 +540,9 @@ impl FrameWriter {
 
     /// Drain queued output as one contiguous buffer, for tests.
     pub fn take(&mut self) -> Vec<u8> {
-        let mut v: Vec<u8> = self.pieces.drain(..).flat_map(|p| p.to_vec()).collect();
-        v.extend_from_slice(&self.chunk.split());
+        self.spill();
         self.len = 0;
-        v
+        self.pieces.drain(..).flat_map(|p| p.to_vec()).collect()
     }
 
     /// Drain the one frame queued as `(tag, body)`, header stripped, for
@@ -573,13 +555,11 @@ impl FrameWriter {
     ///
     /// If nothing is queued.
     pub fn take_frame(&mut self) -> (u8, Bytes) {
+        self.spill();
         let total = std::mem::take(&mut self.len);
-        if !self.chunk.is_empty() {
-            self.pieces.push(Piece::Own(self.chunk.split()));
-        }
         // `put_slice` never splits a header across pieces, so the first
         // piece holds it whole.
-        let (tag, len) = decode_header(self.pieces[0][..HEADER_LEN].try_into().expect("a frame"));
+        let (tag, len) = decode_header(self.pieces[0].first_chunk().expect("a frame"));
         debug_assert_eq!(total, HEADER_LEN + len, "exactly one frame queued");
         let mut pieces = std::mem::take(&mut self.pieces).into_iter();
         let body = match (pieces.next(), pieces.next(), pieces.len()) {
@@ -671,7 +651,6 @@ pub fn trim_allocator() -> bool {
             libc::mallopt(libc::M_TOP_PAD, TOP_PAD);
             libc::mallopt(libc::M_TRIM_THRESHOLD, TRIM_THRESHOLD);
         }
-        drop(last);
     }
     true
 }
