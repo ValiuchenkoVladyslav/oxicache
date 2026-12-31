@@ -228,14 +228,16 @@ fn for_terminal(text: &str) -> String {
 }
 
 /// One `key: answer` line per key that got one, on stdout; the others' errors
-/// go to stderr, and then the command has failed. The answers are printed
-/// either way: those of a `getdel` are held nowhere else any more.
+/// go to stderr, and then the command has failed, for so many of `all` its keys.
+/// The answers are printed either way: those of a `getdel` are held nowhere else
+/// any more.
 fn report<K: Display, T>(
     keys: impl IntoIterator<Item = K>,
     answers: Vec<oxicache_client::Result<T>>,
+    all: usize,
     show: impl Fn(T) -> String,
 ) -> Result<()> {
-    let (mut out, mut failed, all) = (String::new(), 0, answers.len());
+    let (mut out, mut failed) = (String::new(), 0);
     for (k, answer) in keys.into_iter().zip(answers) {
         match answer {
             Ok(v) => out.push_str(&format!("{k}: {}\n", show(v))),
@@ -336,7 +338,7 @@ async fn on_keys<T: Reply>(
     show: impl Fn(T) -> String,
 ) -> Result<()> {
     let answers = each(client, keys, one, |b, k| Ok(add(b, k))).await?;
-    report(keys, answers, show)
+    report(keys, answers, keys.len(), show)
 }
 
 #[tokio::main]
@@ -439,7 +441,7 @@ async fn run() -> Result<()> {
             }
             let failed = pairs.iter().zip(set).filter(|(_, r)| r.is_err());
             let (keys, errors): (Vec<_>, Vec<_>) = failed.map(|([k, _], r)| (k, r)).unzip();
-            report(keys, errors, |()| String::new())?;
+            report(keys, errors, pairs.len(), |()| String::new())?;
         }
         Cmd::Add { ttl, early, kv } => {
             // Values are stored as MessagePack strings, as for `set`.
@@ -462,7 +464,7 @@ async fn run() -> Result<()> {
             )
             .await?;
             let keys = pairs.iter().map(|[k, _]| k);
-            report(keys, stored, show_flag("stored", "exists"))?;
+            report(keys, stored, pairs.len(), show_flag("stored", "exists"))?;
         }
         Cmd::Del { keys } => {
             on_keys(

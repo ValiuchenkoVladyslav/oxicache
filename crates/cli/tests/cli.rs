@@ -580,6 +580,7 @@ async fn a_value_the_server_refuses_is_named() {
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(stdout, "OK (1 entries)\n");
     assert!(stderr.starts_with("Error: big: "), "{stderr}");
+    assert!(stderr.ends_with("Error: 1 of 2 keys failed\n"), "{stderr}");
 }
 
 /// It may be the default, or a variable that nobody thought of.
