@@ -5,7 +5,7 @@
 //! one send, so pipelined requests share a single send each way.
 //!
 //! A connection must authenticate with one `Auth` frame before anything
-//! else; the check is a single well-predicted branch per frame afterwards.
+//! else; the check is a single well-predicted branch per receive afterwards.
 
 use std::collections::VecDeque;
 use std::fs::{File, TryLockError};

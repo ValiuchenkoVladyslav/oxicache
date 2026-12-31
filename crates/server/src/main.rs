@@ -208,7 +208,7 @@ fn run() -> Result<()> {
     }
     if let (Some(s), Some(file), Some(note)) = (&snapshot, file, &note) {
         s.remove().map_err(failed)?;
-        if log.is_some() && from.is_some() || log.is_none() && note.is_empty() {
+        if from.is_some() || log.is_none() && note.is_empty() {
             load(&mut cache, file);
         } else if log.is_none() {
             warn!("starting empty: the snapshot was kept with an invalidation log");
