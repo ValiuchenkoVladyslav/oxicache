@@ -105,16 +105,15 @@ impl FrameReader {
             .buf
             .first_chunk()
             .map_or(0, |h| HEADER_LEN + decode_header(h).1);
-        let pending = need.saturating_sub(self.buf.len());
-        let half_arrived = pending > 0 && self.buf.len() >= pending;
-        let want = if half_arrived {
-            pending
+        let (len, cap) = (self.buf.len(), self.buf.capacity());
+        let pending = need.saturating_sub(len);
+        if (1..=len).contains(&pending) {
+            self.buf.reserve(pending);
         } else {
-            pending.min(self.buf.capacity().max(BUF)).max(BUF / 4)
-        };
-        if self.buf.capacity() - self.buf.len() < want {
-            self.buf
-                .reserve(if half_arrived { want } else { want.max(BUF) });
+            let want = pending.min(cap.max(BUF)).max(BUF / 4);
+            if cap - len < want {
+                self.buf.reserve(want.max(BUF));
+            }
         }
         Ok(r.read_buf(&mut self.buf).await? != 0)
     }

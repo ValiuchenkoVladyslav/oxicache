@@ -40,7 +40,7 @@
 //! `NotFound` so that one reader refreshes the key before it expires; a
 //! window of 0 makes it SETEX. GETDEL is DEL that answers with the value
 //! it removed, read and removed atomically. A batch carries items of
-//! any op but AUTH, PING and BATCH (at most [`MAX_ITEMS`]) and
+//! any op but AUTH, PING, BATCH and TAKE (at most [`MAX_ITEMS`]) and
 //! answers each exactly as the standalone op would, in order; a malformed
 //! envelope is `BadRequest` for the whole frame, a bad item is its own
 //! status. Error bodies are UTF-8 messages.
@@ -68,8 +68,7 @@
 //! TAKE takes a token from each of up to [`MAX_BUCKETS`] rate limit buckets
 //! (GCRA), or from none if one of them is empty: `retry_us` is 0 if it did,
 //! and otherwise how long until each has one, `refused_by` being the place
-//! of the bucket that takes longest. `remaining` is what each has left. Not
-//! allowed in a batch.
+//! of the bucket that takes longest. `remaining` is what each has left.
 //!
 //! INCR adds `delta` to the MessagePack integer a key holds, 0 if it is
 //! absent, and answers the sum. `ttl_ms` (0 for none) is only for the entry
@@ -536,7 +535,7 @@ pub fn retry_ms(body: &[u8]) -> Result<u32> {
     Ok(ms as u32)
 }
 
-/// Append an EXPIRE body: a TTL in milliseconds (0 for none) and the key.
+/// Append the body [`encode_expire`] makes.
 #[inline]
 fn put_expire(out: &mut BytesMut, key: &[u8], ttl_ms: u64) {
     out.put_u64_le(ttl_ms);
@@ -563,8 +562,7 @@ pub fn ttl_ms(body: &[u8]) -> Result<u64> {
     exact_u64(body)
 }
 
-/// Append an INCR or DECR body: what to add or subtract, a TTL in milliseconds for an entry it
-/// makes (0 for none), and the key.
+/// Append the body [`encode_incr`] makes.
 #[inline]
 fn put_incr(out: &mut BytesMut, key: &[u8], delta: i64, ttl_ms: u64) {
     out.put_i64_le(delta);
@@ -624,15 +622,11 @@ pub fn take_body(body: &[u8]) -> Result<([Bucket<'_>; MAX_BUCKETS], usize)> {
     }
     let mut buckets = [Bucket::default(); MAX_BUCKETS];
     for b in &mut buckets[..n] {
-        let (capacity, r) = split_count(rest)?;
-        let (refill_us, r) = split_u64(r)?;
-        let (key, r) = set_body(r)?;
-        *b = Bucket {
-            key,
-            capacity: capacity as u32,
-            refill_us,
-        };
-        rest = r;
+        let capacity;
+        (capacity, rest) = split_count(rest)?;
+        b.capacity = capacity as u32;
+        (b.refill_us, rest) = split_u64(rest)?;
+        (b.key, rest) = set_body(rest)?;
     }
     ended(rest)?;
     Ok((buckets, n))
@@ -924,10 +918,8 @@ impl<'a> Iterator for Frames<'a> {
         self.left -= 1;
         // SAFETY: `frames` walked every header and length once already.
         unsafe {
-            let h = &*(self.rest.as_ptr() as *const [u8; HEADER_LEN]);
-            let (tag, len) = decode_header(h);
+            let (tag, len) = decode_header(self.rest.first_chunk().unwrap_unchecked());
             let rest = self.rest.get_unchecked(HEADER_LEN..);
-            debug_assert!(rest.len() >= len);
             let (body, rest) = rest.split_at_unchecked(len);
             self.rest = rest;
             Some((tag, body))
