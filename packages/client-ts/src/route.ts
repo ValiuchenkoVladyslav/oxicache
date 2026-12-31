@@ -29,7 +29,7 @@ import {
   decodeReplies,
   EMPTY,
   encodeBatchOf,
-  encodeDelFrame,
+  encodeKeyFrame,
   encodeReplies,
   HEADER_LEN,
   loadU32,
@@ -174,20 +174,19 @@ export class ClusterTransport {
     return seats.filter((s) => s.member.isUp).map((s) => s.name);
   }
 
-  /** A TAKE from as many `buckets`, the key of one of them `first`, at the server
-   * of `route`. */
+  /** A TAKE from the buckets `keys`, at the server of `route`. */
   async take(
     frame: Uint8Array,
-    buckets: number,
-    first: Bin,
+    keys: readonly Bin[],
     route: Bin | undefined,
   ): Promise<Reply> {
     if (this.zones.dead) throw this.zones.dead;
-    if (route === undefined && buckets > 1 && this.zones.mostServers > 1) {
-      throw new NoRouteError(buckets);
+    if (route === undefined && keys.length > 1 && this.zones.mostServers > 1) {
+      throw new NoRouteError(keys.length);
     }
     this.zones.wake();
-    return this.send(toBytes(route ?? first), frame, MOVES);
+    // biome-ignore lint/style/noNonNullAssertion: the frame has a bucket at least
+    return this.send(toBytes(route ?? keys[0]!), frame, MOVES);
   }
 
   /** Send a request of one key where it goes. */
@@ -304,7 +303,9 @@ export class ClusterTransport {
         }
       }
       const asked = [...parcels].map(async ([seat, items]) => {
-        const frame = encodeBatchOf(items.map((i) => encodeDelFrame(i.key)));
+        const frame = encodeBatchOf(
+          items.map((i) => encodeKeyFrame(Op.Del, i.key)),
+        );
         try {
           const { body } = await zones.call(seat, frame);
           const got = repliesTo(items.length, body);

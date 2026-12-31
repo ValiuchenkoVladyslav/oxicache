@@ -26,7 +26,7 @@ import {
   decodeReplies,
   EMPTY,
   encodeBatchOf,
-  encodeGetFrame,
+  encodeKeyFrame,
   encodeRawFrame,
   encodeReplies,
   encodeSetFrame,
@@ -669,7 +669,7 @@ describe("tcp transport e2e", () => {
     const held: Uint8Array[] = [];
     for (let i = 0; i < 200; i += 20) {
       const some = Array.from({ length: 20 }, (_, j) =>
-        t.request(encodeGetFrame(`held:${i + j}`)),
+        t.request(encodeKeyFrame(Op.Get, `held:${i + j}`)),
       );
       for (const r of await Promise.all(some)) held.push(r.body);
     }
@@ -1011,7 +1011,7 @@ describe("reconnect", () => {
   });
 
   test("nor is one with anything else in it, which may have been done", async () => {
-    const get = encodeGetFrame("k");
+    const get = encodeKeyFrame(Op.Get, "k");
     const ops = Object.values(Op).filter((o) => typeof o === "number");
     expect(ops.length).toBeGreaterThan(15);
     for (const o of ops) {
@@ -1042,7 +1042,7 @@ describe("reconnect", () => {
     });
     try {
       const t = await dial(fake);
-      const whole = encodeBatchOf([encodeGetFrame("k")]).subarray(5);
+      const whole = encodeBatchOf([encodeKeyFrame(Op.Get, "k")]).subarray(5);
       const cut = encodeRawFrame(Op.Batch, whole.subarray(0, -1));
       await expect(t.request(cut)).rejects.toBeInstanceOf(ClosedError);
       expect([batches, fake.accepts]).toEqual([1, 1]);
@@ -1260,7 +1260,7 @@ describe("reconnect", () => {
     });
     try {
       const t = await dial(fake, { silenceMs: 100 });
-      const err = await t.request(encodeGetFrame("k")).catch((e) => e);
+      const err = await t.request(encodeKeyFrame(Op.Get, "k")).catch((e) => e);
       expect(err).toBeInstanceOf(ClosedError);
       expect(String((err as Error).cause)).toContain("nothing for 100 ms");
       expect([gets, fake.accepts]).toEqual([1, 1]);
@@ -1282,7 +1282,7 @@ describe("reconnect", () => {
     });
     try {
       const t = await dial(fake, { silenceMs: 100 });
-      const err = await t.request(encodeGetFrame("k")).catch((e) => e);
+      const err = await t.request(encodeKeyFrame(Op.Get, "k")).catch((e) => e);
       expect(reset).toHaveBeenCalledTimes(1);
       expect(String((err as Error).cause)).toContain("nothing for 100 ms");
       expect(fake.accepts).toBe(1);

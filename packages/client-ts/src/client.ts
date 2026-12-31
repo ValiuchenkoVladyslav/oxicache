@@ -15,7 +15,6 @@ import {
   type Value,
 } from "./value.js";
 import {
-  type BatchItem,
   type Bin,
   checkDelta,
   checkMs,
@@ -28,17 +27,13 @@ import {
   earlyMs,
   encodeAddFrame,
   encodeBatchFrame,
-  encodeDelFrame,
   encodeExpireFrame,
-  encodeGetDelFrame,
-  encodeGetFrame,
   encodeIncrFrame,
+  encodeKeyFrame,
   encodeLeaseGetFrame,
   encodeLeaseSetFrame,
-  encodePersistFrame,
   encodeSetFrame,
   encodeTakeFrame,
-  encodeTtlFrame,
   leaseMs,
   Op,
   Reader,
@@ -447,7 +442,7 @@ export class Client {
           return { kind: "miss" };
       }
     }
-    const r = await this.transport.request(encodeGetFrame(key));
+    const r = await this.transport.request(encodeKeyFrame(Op.Get, key));
     return r.status === Status.NotFound ? null : this.value<T>(key, r.body);
   }
 
@@ -494,11 +489,7 @@ export class Client {
     value: V & Encodable<V>,
     opts: O & Valid<O, SetOptions>,
   ): Promise<boolean>;
-  async set<V>(
-    key: Bin,
-    value: V & Encodable<V>,
-    opts?: SetOptions,
-  ): Promise<unknown> {
+  async set(key: Bin, value: unknown, opts?: SetOptions): Promise<unknown> {
     const t = ttlMs(opts?.ttl);
     const early = earlyMs(opts?.early, t);
     const lease = opts?.lease;
@@ -546,7 +537,7 @@ export class Client {
 
   /** Remove `key`; whether it existed. */
   async del(key: Bin): Promise<boolean> {
-    const r = await this.transport.request(encodeDelFrame(key));
+    const r = await this.transport.request(encodeKeyFrame(Op.Del, key));
     return r.status === Status.Ok;
   }
 
@@ -567,7 +558,7 @@ export class Client {
 
   /** Take the TTL off `key`, keeping its value; whether `key` is cached. */
   async persist(key: Bin): Promise<boolean> {
-    const r = await this.transport.request(encodePersistFrame(key));
+    const r = await this.transport.request(encodeKeyFrame(Op.Persist, key));
     return r.status === Status.Ok;
   }
 
@@ -576,7 +567,7 @@ export class Client {
    * it is not cached.
    */
   async ttl(key: Bin): Promise<number | null> {
-    const r = await this.transport.request(encodeTtlFrame(key));
+    const r = await this.transport.request(encodeKeyFrame(Op.Ttl, key));
     return r.status === Status.NotFound ? null : ttlLeft(r.body);
   }
 
@@ -621,7 +612,7 @@ export class Client {
    * at runtime.
    */
   async getdel<T = Value>(key: Bin): Promise<T | null> {
-    const r = await this.transport.request(encodeGetDelFrame(key));
+    const r = await this.transport.request(encodeKeyFrame(Op.GetDel, key));
     return r.status === Status.NotFound ? null : this.value<T>(key, r.body);
   }
 
@@ -657,14 +648,7 @@ export class Client {
     const frame = encodeTakeFrame(buckets);
     // The caller may reuse the array before the answer is in.
     const keys = buckets.map((b) => b.key);
-    // biome-ignore lint/style/noNonNullAssertion: the frame has a bucket at least
-    const first = keys[0]!;
-    const { body } = await this.transport.take(
-      frame,
-      keys.length,
-      first,
-      opts?.route,
-    );
+    const { body } = await this.transport.take(frame, keys, opts?.route);
     const t = decodeTake(body, keys.length);
     const left = t.remaining.map((remaining) => ({ remaining }));
     if (t.retryUs === 0) return { allowed: true, buckets: left };
@@ -773,7 +757,7 @@ export class Client {
 
   /** `ops` with the values longer than the threshold compressed: only now,
    * since `op.set` encodes without knowing the client. */
-  private compressed(ops: readonly BatchOp[]): readonly BatchItem[] {
+  private compressed(ops: readonly BatchOp[]): readonly BatchOp[] {
     const c = this.transport.compression;
     if (c === undefined || this.compressAbove === Number.POSITIVE_INFINITY)
       return ops;

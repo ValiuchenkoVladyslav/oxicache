@@ -33,6 +33,7 @@
  *            the key holds, 0 if absent; the TTL only for an entry it makes)
  *   DECR(18) i64 delta, u64 ttl_ms, key -> Ok i64 difference
  */
+import type { BatchOp, Bucket } from "./client.js";
 
 export const HEADER_LEN = 5;
 /** Largest frame body either side accepts. */
@@ -294,39 +295,14 @@ function newFrame(op: Op, len: number): Uint8Array {
 }
 
 /**
- * A frame of `op` whose body is the key, after `prefix` bytes that the caller
- * writes at `HEADER_LEN`.
+ * A frame of `op` whose body is the key: a GET, DEL, GETDEL, PERSIST or TTL. Or
+ * the key after `prefix` bytes, which the caller writes at `HEADER_LEN`.
  */
-function keyFrame(op: Op, key: Bin, prefix = 0): Uint8Array {
+export function encodeKeyFrame(op: Op, key: Bin, prefix = 0): Uint8Array {
   const k = scratchKey(key);
   const f = newFrame(op, prefix + k.length);
   f.set(k, HEADER_LEN + prefix);
   return f;
-}
-
-/** `GET key`. */
-export function encodeGetFrame(key: Bin): Uint8Array {
-  return keyFrame(Op.Get, key);
-}
-
-/** `DEL key`. */
-export function encodeDelFrame(key: Bin): Uint8Array {
-  return keyFrame(Op.Del, key);
-}
-
-/** `GETDEL key`. */
-export function encodeGetDelFrame(key: Bin): Uint8Array {
-  return keyFrame(Op.GetDel, key);
-}
-
-/** `PERSIST key`. */
-export function encodePersistFrame(key: Bin): Uint8Array {
-  return keyFrame(Op.Persist, key);
-}
-
-/** `TTL key`. */
-export function encodeTtlFrame(key: Bin): Uint8Array {
-  return keyFrame(Op.Ttl, key);
 }
 
 /**
@@ -345,7 +321,7 @@ function expireU64(ttl: number): number {
 /** `EXPIRE u64 ttl_ms, key`, `ttl_ms` as {@link ttlMs} gives it (above 0). */
 export function encodeExpireFrame(key: Bin, ttl: number): Uint8Array {
   const ms = expireU64(ttl);
-  const f = keyFrame(Op.Expire, key, U64);
+  const f = encodeKeyFrame(Op.Expire, key, U64);
   storeU64(f, HEADER_LEN, ms);
   return f;
 }
@@ -380,7 +356,7 @@ export function encodeIncrFrame(
   delta: number,
   ttl = 0,
 ): Uint8Array {
-  const f = keyFrame(op, key, U64 + U64);
+  const f = encodeKeyFrame(op, key, U64 + U64);
   storeIncr(f, HEADER_LEN, delta, ttl);
   return f;
 }
@@ -408,13 +384,6 @@ export function decodeTtlMs(body: Uint8Array): number {
   return loadU32(body, 0) + loadU32(body, U32) * 0x1_0000_0000;
 }
 
-/** A rate limit bucket as a TAKE names it. */
-export interface TakeBucket {
-  readonly key: Bin;
-  readonly capacity: number;
-  readonly refillEveryMs: number;
-}
-
 /**
  * `TAKE u32 count, count × (u32 capacity, u64 refill_us, u32 klen, key)`.
  * Throws RangeError for what the server would refuse: other than 1 to
@@ -422,7 +391,7 @@ export interface TakeBucket {
  * 0, or a refill that is not a time above 0. A refill is sent to the nearest
  * microsecond, and at least one.
  */
-export function encodeTakeFrame(buckets: readonly TakeBucket[]): Uint8Array {
+export function encodeTakeFrame(buckets: readonly Bucket[]): Uint8Array {
   if (buckets.length < 1 || buckets.length > MAX_BUCKETS) {
     throw new RangeError(
       `a take is from 1 to ${MAX_BUCKETS} buckets, got ${buckets.length}`,
@@ -495,7 +464,7 @@ export function leaseMs(lease: number): number {
 
 /** `LEASEGET u32 lease_ms, key`, `lease_ms` as {@link leaseMs} gives it. */
 export function encodeLeaseGetFrame(key: Bin, lease: number): Uint8Array {
-  const f = keyFrame(Op.LeaseGet, key, U32);
+  const f = encodeKeyFrame(Op.LeaseGet, key, U32);
   storeU32(f, HEADER_LEN, lease);
   return f;
 }
@@ -653,38 +622,15 @@ export function encodeSetFrame(
 }
 
 /**
- * One request of a batch, ready to encode. A SET with a `ttl` above 0 (whole
- * milliseconds) goes out as a SETEX, and with an `early` window above 0 too
- * as a SETXF. An ADD always carries both, 0 for none.
- */
-export type BatchItem =
-  | {
-      readonly op: Op.Get | Op.Del | Op.GetDel | Op.Persist | Op.Ttl;
-      readonly key: Bin;
-    }
-  | { readonly op: Op.Expire; readonly key: Bin; readonly ttl: number }
-  | {
-      readonly op: Op.Incr | Op.Decr;
-      readonly key: Bin;
-      readonly delta: number;
-      readonly ttl: number;
-    }
-  | {
-      readonly op: Op.Set | Op.Add;
-      readonly key: Bin;
-      readonly value: Uint8Array;
-      readonly ttl?: number;
-      readonly early?: number;
-    };
-
-/**
  * A BATCH frame: `u32 count, count × (u8 op, u32 len, body)`, each body what
- * the standalone op would carry. Throws RangeError past `MAX_ITEMS`.
+ * the standalone op would carry: a SET with a `ttl` above 0 goes out as a SETEX,
+ * and with an `early` window above 0 too as a SETXF; an ADD always carries both,
+ * 0 for none. Throws RangeError past `MAX_ITEMS`.
  *
  * String keys are encoded straight into a frame sized for their longest UTF-8
  * form and then trimmed: one allocation per batch, not one per key.
  */
-export function encodeBatchFrame(items: readonly BatchItem[]): Uint8Array {
+export function encodeBatchFrame(items: readonly BatchOp[]): Uint8Array {
   checkCount(items.length);
   let bound = HEADER_LEN + U32;
   for (let i = 0; i < items.length; i++) {

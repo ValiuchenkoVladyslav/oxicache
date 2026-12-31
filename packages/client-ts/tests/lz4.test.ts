@@ -14,13 +14,14 @@ import {
   cluster,
   DecodeError,
   encodeValue,
+  Op,
   op,
 } from "../src/index";
 import { lz4 } from "../src/lz4";
 import { http } from "../src/transport/http";
 import { tcp } from "../src/transport/tcp";
 import { decodeValue, LZ4_MARK } from "../src/value";
-import { encodeGetFrame, MAX_FRAME } from "../src/wire";
+import { encodeKeyFrame, MAX_FRAME } from "../src/wire";
 import { over } from "./over";
 import { CLI, startServer, type TestServer } from "./server";
 
@@ -67,7 +68,7 @@ describe("clients", () => {
   /** Whether what is stored under `key` is compressed. */
   const packed = async (key: string) => {
     const t = http({ ...server.http, token: "any" });
-    return (await t.request(encodeGetFrame(key))).body[0] === LZ4_MARK;
+    return (await t.request(encodeKeyFrame(Op.Get, key))).body[0] === LZ4_MARK;
   };
 
   beforeAll(async () => {
