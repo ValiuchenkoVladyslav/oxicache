@@ -223,7 +223,7 @@ Only the expiry changes, in place, under the shard's lock. As in memcached, noth
   the same way; only a write or a delete cancels a lease.
 
 Clients re-send a `TTL` that may have reached a server whose connection was then lost, as they
-do a `GET`, but not an `EXPIRE` or a `PERSIST`.
+do a `GET` and a `BATCH` of nothing but these two, but not an `EXPIRE` or a `PERSIST`.
 
 ### Counters
 
@@ -706,7 +706,9 @@ client.
 7. Refuse to send more than `MAX_ITEMS` items or a body over `MAX_FRAME`, so the server never has
    to.
 8. Never re-send a `LEASEGET`, an `ADD`, a `GETDEL`, an `INCR`, a `DECR` or a `TAKE` that may have
-   reached a server whose connection was then lost (see Leases, Add, Counters and Rate limits).
+   reached a server whose connection was then lost (see Leases, Add, Counters and Rate limits), nor a
+   `BATCH` with one of them. The shipped clients re-send a `GET`, a `TTL` and a `BATCH` of nothing but
+   these, once.
 9. Send a TTL as whole milliseconds rounded up, at least 1 for any TTL the caller gave — even
    0 — because on the wire 0 means the entry never expires. The shipped clients do.
 10. Give up a connection that brings nothing for some seconds while requests wait on it, and do not

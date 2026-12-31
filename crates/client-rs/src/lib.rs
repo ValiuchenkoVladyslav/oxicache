@@ -61,14 +61,16 @@
 //! A lost connection (server idle timeout or restart, or the network) is
 //! reconnected lazily by the next call, which re-authenticates and re-issues
 //! the in-flight calls once: every call not yet written, and the reads (get,
-//! ttl, ping) that were, unless the server had fallen silent. A set, add, del,
-//! getdel, expire, persist, incr, decr, lease get or set, or batch that may
-//! have reached the server fails with [`Error::Closed`] instead, since
-//! repeating it could change its answer (a del that removed the key would
-//! report it absent) or undo a newer write. A connect that takes longer than
-//! 5 s ([`Tcp::connect_timeout`]) has failed, and so has one whose token the
-//! server refuses, or that finds a server of another protocol: any of it may be
-//! put right without this client. Failed attempts back off from 100 ms to 5 s.
+//! ttl, ping, and a batch of nothing but gets and ttls) that were, unless the
+//! server had fallen silent. A set, add, del, getdel, expire, persist, incr,
+//! decr, lease get or set, or any other batch that may have reached the server
+//! fails with [`Error::Closed`] instead, since repeating it could change its
+//! answer (a del that removed the key would report it absent) or undo a newer
+//! write. In a cluster this goes for each server's share of a batch by itself. A
+//! connect that takes longer than 5 s ([`Tcp::connect_timeout`]) has failed, and
+//! so has one whose token the server refuses, or that finds a server of another
+//! protocol: any of it may be put right without this client. Failed attempts back
+//! off from 100 ms to 5 s.
 //! Status, encoding and decoding errors are the call's alone; the connection
 //! stays.
 //!
@@ -856,8 +858,8 @@ pub(crate) struct Who {
     pub(crate) identity: Arc<Identity>,
 }
 
-/// A request on a connection: that, where its answer comes, and a copy of the
-/// body of a read, to be repeated with.
+/// A request on a connection: that, where its answer comes, and a copy of its
+/// body, to be repeated with, if it [may be a read](may_be_read).
 type Queued = (Arc<Conn>, oneshot::Receiver<Answered>, Option<Body>);
 
 /// What becomes of a request once there is a connection for it, or none to be
@@ -1122,9 +1124,9 @@ impl Waiter {
         let result = if who.is_some_and(|w| w != conn.who.load(Ordering::Relaxed)) {
             Err(Moved(body))
         } else {
-            let read = is_read(op).then(|| body.clone());
+            let kept = may_be_read(op).then(|| body.clone());
             Ok(match conn.queue(op, body) {
-                Ok(reply) => Ok((conn.clone(), reply, read)),
+                Ok(reply) => Ok((conn.clone(), reply, kept)),
                 // Lost as soon as it was there.
                 Err(_) => Err(Error::Closed),
             })
@@ -1257,9 +1259,9 @@ impl Client {
                 return Started::Placed(Err(Moved(body)));
             }
             Some(conn) => {
-                let read = is_read(op).then(|| body.clone());
+                let kept = may_be_read(op).then(|| body.clone());
                 match conn.queue(op, body) {
-                    Ok(reply) => return Started::Placed(Ok(Ok((conn, reply, read)))),
+                    Ok(reply) => return Started::Placed(Ok(Ok((conn, reply, kept)))),
                     Err(body) => {
                         inner.forsake(&conn);
                         body
@@ -1278,9 +1280,9 @@ impl Client {
     /// waited for twice. With `once` an unsent one is handed back instead,
     /// for the caller to see whether a later request may overtake it. A write or delete
     /// that may have reached the server is not repeated, so its answer is never
-    /// one its own first copy caused. Only a read keeps a copy of its body for
-    /// that (a key, inline); an unsent request's body comes back from the
-    /// connection.
+    /// one its own first copy caused. Only what [may be a read](may_be_read)
+    /// keeps a copy of its body for that (a key, inline, or a batch, shared); an
+    /// unsent request's body comes back from the connection.
     pub(crate) async fn finish(
         &self,
         mut started: Started,
@@ -1297,7 +1299,7 @@ impl Client {
             };
             // The connection is held until it answers, whatever becomes of the
             // link.
-            let (conn, reply, read) = match placed? {
+            let (conn, reply, kept) = match placed? {
                 Ok(queued) => queued,
                 Err(e) => return Ok(Err(e)),
             };
@@ -1307,7 +1309,9 @@ impl Client {
                 return Ok(answer.unwrap_or(Err(Error::Closed)));
             }
             let body = match answer {
-                Ok(Err(Error::Closed)) => read.filter(|_| !conn.fell_silent()),
+                Ok(Err(Error::Closed)) => {
+                    kept.filter(|body| !conn.fell_silent() && is_read(op, body))
+                }
                 Ok(res) => return Ok(res),
                 Err(Unsent(Some(body))) if once => return Err(Moved(body)),
                 Err(Unsent(body)) => body,
@@ -1331,9 +1335,20 @@ impl Client {
     }
 }
 
-/// Whether a request changes nothing, so that repeating it is safe.
-fn is_read(op: Op) -> bool {
-    matches!(op, Op::Get | Op::Ttl | Op::Ping)
+/// Whether a request may be a read, going by its op alone: what is in a batch is
+/// looked at only once its connection is lost.
+fn may_be_read(op: Op) -> bool {
+    matches!(op, Op::Get | Op::Ttl | Op::Ping | Op::Batch)
+}
+
+/// Whether a request changes nothing, so that repeating it is safe: a batch if
+/// every item in it is a GET or a TTL.
+fn is_read(op: Op, body: &[u8]) -> bool {
+    let is_one = |(op, _)| matches!(Op::from_u8(op), Some(Op::Get | Op::Ttl));
+    match op {
+        Op::Batch => wire::frames(body).is_ok_and(|mut items| items.all(is_one)),
+        _ => may_be_read(op),
+    }
 }
 
 /// Items for one [`Cluster::batch`] call, in the order they are added.
@@ -2063,6 +2078,29 @@ async fn read_loop<R: AsyncRead + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A batch is one if all in it is; what is no batch is none.
+    #[test]
+    fn what_is_a_read() {
+        for op in (0..=u8::MAX).filter_map(Op::from_u8) {
+            let is_one = matches!(op, Op::Get | Op::Ttl);
+            assert_eq!(is_read(op, b"k"), is_one || op == Op::Ping, "{op:?}");
+            let mut batch = wire::BatchEncoder::new();
+            batch.get(b"k");
+            batch.push(op as u8, b"k");
+            batch.ttl(b"k");
+            let body = batch.finish();
+            assert_eq!(is_read(Op::Batch, &body), is_one, "{op:?}");
+            assert!(may_be_read(op) || !is_read(op, &body), "{op:?}");
+        }
+        let mut batch = wire::BatchEncoder::new();
+        batch.get(b"k");
+        let body = batch.finish();
+        assert!(is_read(Op::Batch, &body));
+        assert!(!is_read(Op::Batch, &body[..body.len() - 1]));
+        assert!(!is_read(Op::Batch, &[&body[..], b"k"].concat()));
+        assert!(!is_read(Op::Batch, b""));
+    }
 
     /// Run a writer for `rx` that stops at the first request: the reader is gone.
     async fn write_unread(rx: mpsc::UnboundedReceiver<Request>) {

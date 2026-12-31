@@ -4,8 +4,8 @@
 //!
 //! When the server at an address turns out to be another one by now, or a request
 //! was not sent as its connection was lost, it is placed anew. What was sent and
-//! not answered is repeated only if it is a read (see
-//! [`Client::finish`](crate::Client::finish)).
+//! not answered is repeated only if it is a read, as a server's share of a batch
+//! is if all in it are (see [`Client::finish`](crate::Client::finish)).
 //!
 //! An *update* (SET, SETEX, SETXF, DEL, GETDEL, EXPIRE) that was not answered may
 //! have been made without its server having written it to the invalidation log, or

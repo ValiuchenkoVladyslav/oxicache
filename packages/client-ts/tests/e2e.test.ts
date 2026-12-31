@@ -23,8 +23,12 @@ import type { TlsOptions } from "../src/transport";
 import { http } from "../src/transport/http";
 import { tcp } from "../src/transport/tcp";
 import {
+  decodeReplies,
+  EMPTY,
+  encodeBatchOf,
   encodeGetFrame,
   encodeRawFrame,
+  encodeReplies,
   encodeSetFrame,
   type Frame,
   FrameReader,
@@ -51,11 +55,15 @@ function frame(status: number, body: number[] = []): Uint8Array {
 const ok = frame(Status.Ok);
 /** The TCP transport, for a process of its own to import. */
 const TCP_SRC = `${import.meta.dir}/../src/transport/tcp.ts`;
-/** An answer to AUTH: the server `n` of zone `a`, without a log. */
-const hello = frame(Status.Ok, [
-  ...[0, 0, 0, 0, 0, 0, 0, 0],
-  ...[0, 1, 0, 0, 0, 0x6e, 1, 0, 0, 0, 0x61],
-]);
+/** An answer to AUTH: the server `letter` of zone `a`, without a log. */
+const iAm = (letter: string) => {
+  const n = letter.charCodeAt(0);
+  return frame(Status.Ok, [
+    ...[n, 0, 0, 0, 0, 0, 0, 0],
+    ...[0, 1, 0, 0, 0, n, 1, 0, 0, 0, 0x61],
+  ]);
+};
+const hello = iAm("n");
 /** What a server that has nothing to say answers `f`. */
 const nothing = (f: Frame) => (f.tag === Op.Auth ? hello : ok);
 /** The reply to a GET whose value is the MessagePack `1`. */
@@ -66,6 +74,30 @@ interface ConnData {
   reader: FrameReader;
 }
 type Conn = Socket<ConnData>;
+
+/** A fake that answers batches, with a miss for each item, but does what `lose`
+ * does with the first `lost` of them; and the ops of each it was sent. */
+function loses(
+  lost: number,
+  lose: (s: Conn) => void = (s) => s.end(),
+  greeting = hello,
+) {
+  const batches: string[][] = [];
+  const fake = fakeServer((s, _n, f) => {
+    if (f.tag === Op.Auth) {
+      s.write(greeting);
+      return;
+    }
+    expect(f.tag).toBe(Op.Batch);
+    // An item is laid out as a reply is.
+    const items = decodeReplies(f.body);
+    batches.push(items.map((i) => must(Op[i.status])));
+    const misses = items.map(() => ({ status: Status.NotFound, body: EMPTY }));
+    if (batches.length <= lost) lose(s);
+    else s.write(encodeRawFrame(Status.Ok as number, encodeReplies(misses)));
+  });
+  return { fake, batches };
+}
 
 /** Default connection hook: nothing to do on accept. */
 const ignore = () => {
@@ -938,6 +970,105 @@ describe("reconnect", () => {
       expect(t.isOpen).toBe(false);
     } finally {
       fake.stop();
+    }
+  });
+
+  test("a batch of reads is sent again once", async () => {
+    const reads = [op.get("a"), op.ttl("a")] as const;
+    const once = ["Get", "Ttl"];
+    const { fake, batches } = loses(1);
+    const never = loses(Number.POSITIVE_INFINITY);
+    try {
+      const t = await dial(fake);
+      const c = await over(t);
+      expect(await c.batch(reads)).toEqual([null, null]);
+      expect(batches).toEqual([once, once]);
+      expect([fake.accepts, t.reconnects]).toEqual([2, 1]);
+      c.close();
+
+      const d = await connect(never.fake);
+      await expect(d.batch(reads)).rejects.toBeInstanceOf(ClosedError);
+      expect(never.batches).toEqual([once, once]);
+      d.close();
+    } finally {
+      fake.stop();
+      never.fake.stop();
+    }
+  });
+
+  test("but not to a server that fell silent", async () => {
+    const { fake, batches } = loses(1, ignore);
+    try {
+      const c = await connect(fake, { silenceMs: 100 });
+      const lost = c.batch([op.get("a"), op.ttl("a")]);
+      await expect(lost).rejects.toBeInstanceOf(ClosedError);
+      expect(batches).toEqual([["Get", "Ttl"]]);
+      expect(fake.accepts).toBe(1);
+      c.close();
+    } finally {
+      fake.stop();
+    }
+  });
+
+  test("nor is one with anything else in it, which may have been done", async () => {
+    const get = encodeGetFrame("k");
+    const ops = Object.values(Op).filter((o) => typeof o === "number");
+    expect(ops.length).toBeGreaterThan(15);
+    for (const o of ops) {
+      const { fake, batches } = loses(1);
+      const all = [get, encodeRawFrame(o, EMPTY), get];
+      // biome-ignore lint/performance/noAwaitInLoops: one after the other
+      const t = await dial(fake);
+      try {
+        const answer = await t.request(encodeBatchOf(all)).catch((e) => e);
+        const isRead = o === Op.Get || o === Op.Ttl;
+        expect([Op[o], batches.length]).toEqual([Op[o], isRead ? 2 : 1]);
+        expect(answer instanceof ClosedError).toBe(!isRead);
+      } finally {
+        t.close();
+        fake.stop();
+      }
+    }
+  });
+
+  test("nor is what is no batch", async () => {
+    let batches = 0;
+    const fake = fakeServer((s, _n, f) => {
+      if (f.tag === Op.Auth) s.write(hello);
+      else {
+        batches++;
+        s.end();
+      }
+    });
+    try {
+      const t = await dial(fake);
+      const whole = encodeBatchOf([encodeGetFrame("k")]).subarray(5);
+      const cut = encodeRawFrame(Op.Batch, whole.subarray(0, -1));
+      await expect(t.request(cut)).rejects.toBeInstanceOf(ClosedError);
+      expect([batches, fake.accepts]).toEqual([1, 1]);
+      t.close();
+    } finally {
+      fake.stop();
+    }
+  });
+
+  test("a server's share of a batch is one by itself", async () => {
+    // That of the server that is lost is all reads here.
+    const lost = loses(1);
+    const stays = loses(0, ignore, iAm("s"));
+    try {
+      const c = await cluster({
+        servers: ["lost:1", "stays:1"],
+        open: (host) => dial((host === "lost" ? lost : stays).fake),
+      });
+      const items = [op.get(keyOn(c, "n")), op.del(keyOn(c, "s"))] as const;
+      expect(await c.batch(items)).toEqual([null, false]);
+      expect(lost.batches).toEqual([["Get"], ["Get"]]);
+      expect(stays.batches).toEqual([["Del"]]);
+      c.close();
+    } finally {
+      lost.fake.stop();
+      stays.fake.stop();
     }
   });
 
