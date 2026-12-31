@@ -217,6 +217,9 @@ result of every item, writes included: that the call succeeded does not say that
 
 ## What can still go wrong
 
+Most of this is accepted on purpose: the [regression policy](regression.md) says what will not be changed, and what is
+still open.
+
 **An old value can be read** until its TTL ends, or the key is changed again or evicted, when:
 
 - an entry of the log was lost: the queue was full, a server crashed before it had sent it or stopped while the brokers

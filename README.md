@@ -395,6 +395,9 @@ owner goes away again, clients can read those old values until their TTL ends.
 
 ### When something fails
 
+What gives way on purpose rather than failing, and what can be wrong then, is in the
+[regression policy](docs/regression.md).
+
 - **One server:** its neighbours in the zone take over its keys. They start with none of them, and locks,
   counters and rate limits start anew.
 - **A whole zone:** its clients turn to home first, and then to the others in the order they are listed. The
@@ -516,5 +519,6 @@ bun test
 cargo test --workspace
 ```
 
-See also [how clusters and zones work](docs/clusters.md), the [wire protocol](docs/protocol.md), to write
-another client, and the [performance notes](docs/performance.md).
+See also [how clusters and zones work](docs/clusters.md), [what gives way when something breaks](docs/regression.md)
+and stays that way, the [wire protocol](docs/protocol.md), to write another client, and the
+[performance notes](docs/performance.md).
