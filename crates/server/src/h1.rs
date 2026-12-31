@@ -674,7 +674,7 @@ fn route_path(target: &str) -> &str {
     }
 }
 
-/// What [`next`] did.
+/// What [`H1::next`] did.
 enum Step {
     /// Nothing: more input is needed.
     Need,
@@ -685,83 +685,6 @@ enum Step {
     /// There is no memory for the request, and what there was of it is
     /// freed. It gets no answer.
     Refused,
-}
-
-/// Serve the request at the head of `input`; `stopping` closes the
-/// connection after its answer.
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn next<A: App>(
-    input: &mut &[u8],
-    pending: &mut Option<Pending>,
-    luck: &mut Luck,
-    app: &A,
-    stopping: bool,
-    out: &mut FrameWriter,
-    guard: &Guard,
-) -> Step {
-    let handle = |ctx, body: &[u8], mut reply: Reply, out: &mut FrameWriter| {
-        reply.keep_alive &= !stopping;
-        let headers = app.headers();
-        let answer = Answer {
-            out,
-            reply,
-            headers,
-        };
-        app.handle(ctx, body, answer, guard);
-        Step::Answered {
-            keep_alive: reply.keep_alive,
-        }
-    };
-    let p = match pending {
-        Some(p) => p,
-        None if input.is_empty() => return Step::Need,
-        None => match take_head(input, app, luck) {
-            Parsed::Need => return Step::Need,
-            // Most requests arrive whole.
-            Parsed::Ready(Pending {
-                ctx,
-                framing: Framing::Length(l),
-                reply,
-                ..
-            }) if input.len() >= l => {
-                let body = &input[..l];
-                input.advance(l);
-                return handle(ctx, body, reply, out);
-            }
-            Parsed::Ready(p) => pending.insert(p),
-            Parsed::Respond(res, r) => return Step::Respond(res, r),
-        },
-    };
-    let step = match &mut p.framing {
-        // The worker keeps what has arrived; `Session::need` tells it how
-        // much more to expect.
-        Framing::Length(l) if input.len() < *l => None,
-        Framing::Length(l) => {
-            let body = &input[..*l];
-            input.advance(*l);
-            Some(handle(p.ctx, body, p.reply, out))
-        }
-        Framing::Chunked(c) => match decode_chunked(input, c) {
-            Chunked::Need => None,
-            Chunked::Done => Some(handle(p.ctx, &c.body, p.reply, out)),
-            Chunked::Bad(res) => return Step::Respond(res, Reply::closing(p.reply.head)),
-            // No answer, as where the worker finds no memory for a body whose
-            // length is known.
-            Chunked::Refused => {
-                *pending = None;
-                return Step::Refused;
-            }
-        },
-    };
-    let Some(step) = step else {
-        if std::mem::take(&mut p.expect_continue) {
-            out.put_slice(CONTINUE);
-        }
-        return Step::Need;
-    };
-    *pending = None;
-    step
 }
 
 /// One HTTP/1.1 connection, serving `A`.
@@ -799,6 +722,80 @@ impl<A: App> H1<A> {
             deadline: until(Instant::now(), idle, Some(first)),
         }
     }
+
+    /// Serve the request at the head of `input`.
+    #[inline]
+    fn next(&mut self, input: &mut &[u8], out: &mut FrameWriter, guard: &Guard) -> Step {
+        let Self {
+            app,
+            pending,
+            luck,
+            stopping,
+            ..
+        } = self;
+        let handle = |ctx, body: &[u8], mut reply: Reply, out: &mut FrameWriter| {
+            reply.keep_alive &= !*stopping;
+            let headers = app.headers();
+            let answer = Answer {
+                out,
+                reply,
+                headers,
+            };
+            app.handle(ctx, body, answer, guard);
+            Step::Answered {
+                keep_alive: reply.keep_alive,
+            }
+        };
+        let p = match pending {
+            Some(p) => p,
+            None if input.is_empty() => return Step::Need,
+            None => match take_head(input, &*app, luck) {
+                Parsed::Need => return Step::Need,
+                // Most requests arrive whole.
+                Parsed::Ready(Pending {
+                    ctx,
+                    framing: Framing::Length(l),
+                    reply,
+                    ..
+                }) if input.len() >= l => {
+                    let body = &input[..l];
+                    input.advance(l);
+                    return handle(ctx, body, reply, out);
+                }
+                Parsed::Ready(p) => pending.insert(p),
+                Parsed::Respond(res, r) => return Step::Respond(res, r),
+            },
+        };
+        let step = match &mut p.framing {
+            // The worker keeps what has arrived; `Session::need` tells it how
+            // much more to expect.
+            Framing::Length(l) if input.len() < *l => None,
+            Framing::Length(l) => {
+                let body = &input[..*l];
+                input.advance(*l);
+                Some(handle(p.ctx, body, p.reply, out))
+            }
+            Framing::Chunked(c) => match decode_chunked(input, c) {
+                Chunked::Need => None,
+                Chunked::Done => Some(handle(p.ctx, &c.body, p.reply, out)),
+                Chunked::Bad(res) => return Step::Respond(res, Reply::closing(p.reply.head)),
+                // No answer, as where the worker finds no memory for a body whose
+                // length is known.
+                Chunked::Refused => {
+                    *pending = None;
+                    return Step::Refused;
+                }
+            },
+        };
+        let Some(step) = step else {
+            if std::mem::take(&mut p.expect_continue) {
+                out.put_slice(CONTINUE);
+            }
+            return Step::Need;
+        };
+        *pending = None;
+        step
+    }
 }
 
 impl<A: App + Send> Session for H1<A> {
@@ -807,12 +804,10 @@ impl<A: App + Send> Session for H1<A> {
     fn serve(&mut self, input: &[u8], out: &mut FrameWriter, guard: &Guard) -> (usize, Next) {
         let mut rest = input;
         let (mut then, mut answered) = (Next::Read, false);
-        let stopping = self.stopping;
         while then == Next::Read && out.len() < MAX_OUT {
-            let (pending, luck) = (&mut self.pending, &mut self.luck);
             // What does not ask to close was answered to an authenticated
             // request, whose own `connection: close` does not count here.
-            match next(&mut rest, pending, luck, &self.app, stopping, out, guard) {
+            match self.next(&mut rest, out, guard) {
                 Step::Need => break,
                 Step::Answered { keep_alive } => {
                     self.first = None;
@@ -824,7 +819,7 @@ impl<A: App + Send> Session for H1<A> {
                     if !res.close {
                         self.first = None;
                     }
-                    r.keep_alive &= !res.close && !stopping;
+                    r.keep_alive &= !res.close && !self.stopping;
                     if !r.keep_alive {
                         then = Next::Close;
                     }

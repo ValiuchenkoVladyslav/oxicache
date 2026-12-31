@@ -811,7 +811,7 @@ impl Worker {
 
     fn new(index: usize, peers: Arc<Peers>, recv_buf: usize) -> io::Result<Self> {
         let ring = Ring::new()?;
-        let bufs = BufRing::new(&ring, 0, RECV_BUFS, recv_buf, RECV_QUEUED)?;
+        let bufs = BufRing::new(&ring, RECV_BUFS, recv_buf, RECV_QUEUED)?;
         Ok(Self {
             ring,
             bufs,
@@ -1549,11 +1549,11 @@ impl Worker {
                 let fd = types::Fd(c.fd.as_raw_fd());
                 let sqe = if self.now < self.share_until {
                     opcode::Recv::new(fd, std::ptr::null_mut(), 0)
-                        .buf_group(self.bufs.group())
+                        .buf_group(BufRing::GROUP)
                         .build()
                         .flags(squeue::Flags::BUFFER_SELECT)
                 } else {
-                    opcode::RecvMulti::new(fd, self.bufs.group()).build()
+                    opcode::RecvMulti::new(fd, BufRing::GROUP).build()
                 }
                 .user_data(user_data(RECV, c.idx, c.generation));
                 // SAFETY: the buffers are the ring's, which outlives every

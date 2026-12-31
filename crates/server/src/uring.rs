@@ -451,7 +451,6 @@ pub(crate) struct BufRing {
     mask: u16,
     /// Our copy of the tail; the kernel reads the shared one.
     tail: u16,
-    group: u16,
     /// Buffers neither in the ring nor being handled; the last one
     /// recycled on top.
     free: Vec<u16>,
@@ -479,9 +478,13 @@ enum Heat {
 }
 
 impl BufRing {
+    /// The one group of buffers a ring has.
+    pub const GROUP: u16 = 0;
+
     /// `count` (a power of two) buffers of `size` bytes, registered with
-    /// `ring` as buffer group `group`, `initial` of them queued at first.
-    pub fn new(ring: &Ring, group: u16, count: u16, size: usize, initial: u16) -> io::Result<Self> {
+    /// `ring` as buffer group [`GROUP`](Self::GROUP), `initial` of them
+    /// queued at first.
+    pub fn new(ring: &Ring, count: u16, size: usize, initial: u16) -> io::Result<Self> {
         assert!(count.is_power_of_two() && initial <= count);
         let entries_len = (usize::from(count) * size_of::<RingBuf>()).next_multiple_of(PAGE);
         let entries = Mapping::new(entries_len)?;
@@ -493,7 +496,7 @@ impl BufRing {
             ring.ring.submitter().register_buf_ring_with_flags(
                 entries.ptr.as_ptr() as u64,
                 count,
-                group,
+                Self::GROUP,
                 0,
             )?;
         }
@@ -504,7 +507,6 @@ impl BufRing {
             stride,
             mask: count - 1,
             tail: 0,
-            group,
             free: (0..count).rev().collect(),
             queued: 0,
             target: initial,
@@ -515,10 +517,6 @@ impl BufRing {
         };
         r.refill();
         Ok(r)
-    }
-
-    pub fn group(&self) -> u16 {
-        self.group
     }
 
     /// The `len` bytes a completion says the kernel put in buffer `bid`,
@@ -645,7 +643,7 @@ impl BufRing {
     /// Unregister from `ring`. Call once no request that selects from this
     /// group is in flight; the memory is unmapped when `self` drops.
     pub fn unregister(&self, ring: &Ring) -> io::Result<()> {
-        ring.ring.submitter().unregister_buf_ring(self.group)
+        ring.ring.submitter().unregister_buf_ring(Self::GROUP)
     }
 }
 
@@ -745,7 +743,7 @@ mod tests {
     fn trim_gives_back_buffers_left_unused() {
         let ring = Ring::new().unwrap();
         let size = whole_pages(1);
-        let mut bufs = BufRing::new(&ring, 0, 8, size, 2).unwrap();
+        let mut bufs = BufRing::new(&ring, 8, size, 2).unwrap();
         assert!(!bufs.busy());
         bufs.starved(u16::MAX);
         // As the kernel would: fill the two queued buffers, which are then
@@ -782,7 +780,7 @@ mod tests {
     fn trim_leaves_the_neighbours_of_small_buffers_alone() {
         let ring = Ring::new().unwrap();
         let size = whole_pages(1) / 2;
-        let mut bufs = BufRing::new(&ring, 0, 8, size, 2).unwrap();
+        let mut bufs = BufRing::new(&ring, 8, size, 2).unwrap();
         for bid in [0, 1] {
             let p = bufs.take(bid, size).cast::<u8>();
             // SAFETY: the buffer is ours between `take` and `recycle`.

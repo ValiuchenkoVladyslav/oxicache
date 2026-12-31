@@ -271,10 +271,7 @@ impl Io {
     /// take the rest of straight where it goes, start receiving it there:
     /// what `acc` has of it moves over, and `acc` is freed.
     fn start_value(&mut self) {
-        debug_assert!(!self.filling);
-        if self.value.is_some() || self.hold || self.closing.is_some() {
-            return;
-        }
+        debug_assert!(!self.filling && !self.hold && self.value.is_none());
         if self.large_rest().is_none() {
             return;
         }
