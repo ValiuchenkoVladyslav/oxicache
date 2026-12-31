@@ -8,6 +8,7 @@ import type { Server } from "./addr.js";
 import { Backoff } from "./backoff.js";
 import {
   ClosedError,
+  type Compression,
   IdentityError,
   isSame,
   MovedError,
@@ -90,6 +91,19 @@ export interface Opening extends Promise<Transport> {
 /** Opens the connection to one server of a cluster. */
 export type OpenServer = (host: string, port: number) => Transport | Opening;
 
+/** What all servers of a cluster have in common. */
+export interface Common {
+  readonly open: OpenServer;
+  readonly failover: Failover | null;
+  /** Whether there are several zones, which takes an invalidation log. */
+  readonly several: boolean;
+  /** Told when servers of a zone are up by now, or are others than before. */
+  readonly onNews: () => void;
+  /** That of the first transport to open with one: it is the same codec in
+   * all that have it. */
+  compression: Compression | undefined;
+}
+
 /** Whether an error says the server is not answering, rather than answering
  * something unwanted. A refused token counts: until it is right there is no use
  * for the server. */
@@ -128,12 +142,13 @@ export function isRefused(e: unknown): boolean {
 
 /** One server's connection and what the failure policy knows about it. */
 export class Member {
-  /** Once there was one: it sees to its connection itself from then on. */
-  private transport: Transport | null = null;
+  /** The way to it, once there was one: it sees to its connection itself from
+   * then on. */
+  transport: Transport | null = null;
   private opening: Promise<Transport> | null = null;
   /** Rejects the callers waiting on `opening`. */
   private giveUp: ((e: ClosedError) => void) | null = null;
-  /** What `openServer` returned, while it is waited for. */
+  /** What `open` returned, while it is waited for. */
   private pending: { close?(): void } | null = null;
   // Explicit rather than inferred: `false` on its own narrows the field to
   // the literal type and reads as a condition that can never be true.
@@ -165,8 +180,7 @@ export class Member {
 
   constructor(
     readonly server: Server,
-    private readonly openServer: OpenServer,
-    private readonly onOpen: (transport: Transport) => void,
+    private readonly common: Common,
   ) {}
 
   /** Who the server is; `null` if it was not given and it never said. */
@@ -177,11 +191,6 @@ export class Member {
   /** Who the server last said it is. */
   get identity(): Identity | null {
     return this.transport?.identity ?? null;
-  }
-
-  /** The way to it, if it was ever there. */
-  live(): Transport | null {
-    return this.transport;
   }
 
   /**
@@ -209,7 +218,7 @@ export class Member {
     if (this.closed) throw new ClosedError();
     let transport: Transport;
     try {
-      const opening = this.openServer(host, port);
+      const opening = this.common.open(host, port);
       this.pending = opening;
       transport = await opening;
     } catch (e) {
@@ -220,7 +229,7 @@ export class Member {
     } finally {
       this.pending = null;
     }
-    this.onOpen(transport);
+    this.common.compression ??= transport.compression;
     // Opened after the cluster was closed: nobody wants it.
     // biome-ignore lint/suspicious/noUnnecessaryConditions: closed meanwhile
     if (this.closed) transport.close();
@@ -275,20 +284,16 @@ export class Member {
   }
 
   /** Whether it answers in {@link JOIN_TIMEOUT_MS}. */
-  async isThere(): Promise<boolean> {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const late = new Promise<false>((resolve) => {
-      timer = setTimeout(() => resolve(false), JOIN_TIMEOUT_MS);
+  isThere(): Promise<boolean> {
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => resolve(false), JOIN_TIMEOUT_MS);
+      this.ping(JOIN_TIMEOUT_MS)
+        .then(
+          () => resolve(true),
+          () => resolve(false),
+        )
+        .finally(() => clearTimeout(timer));
     });
-    const answered = this.ping(JOIN_TIMEOUT_MS).then(
-      () => true,
-      () => false,
-    );
-    try {
-      return await Promise.race([answered, late]);
-    } finally {
-      clearTimeout(timer);
-    }
   }
 
   /** The server answered something: it is up and past failures are forgiven.
@@ -332,28 +337,31 @@ export class Member {
 
   /** The server was down when it was tried: it starts dropped rather than costing
    * the first keys that hash to it a failure. */
-  startDown(policy: Failover | null): void {
+  startDown(): void {
     // What failed so far is behind the drop: a later call that shares that
     // attempt's outcome is not news.
     this.counted = this.setbacks() ?? this.counted;
-    if (policy !== null) this.dropOut(policy);
+    this.dropOut();
   }
 
   /** One connection failure; drops the server once they add up, or if the
    * connection was `refused`. Whether the server is one to look for elsewhere:
    * it was dropped, or there is no policy that ever would. */
-  failed(policy: Failover | null, refused: boolean): boolean {
+  failed(refused: boolean): boolean {
     this.failures++;
-    if (policy === null) return true;
-    if (this.failures < policy.failures && !refused) return false;
-    this.dropOut(policy);
+    const { failover } = this.common;
+    if (failover === null) return true;
+    if (this.failures < failover.failures && !refused) return false;
+    this.dropOut();
     return true;
   }
 
-  /** Not used until it answers. */
-  dropOut(policy: Failover): void {
+  /** Not used until it answers, if there is a policy. */
+  dropOut(): void {
+    const { failover } = this.common;
+    if (failover === null) return;
     this.isUp = false;
-    this.askAfter(performance.now() + policy.retryMs);
+    this.askAfter(performance.now() + failover.retryMs);
   }
 
   /** Send it a ping at `at`, but not before it can be: one that waits for its

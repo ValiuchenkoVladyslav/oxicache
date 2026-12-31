@@ -17,12 +17,7 @@
  * The Rust client's `src/route.rs` does the same.
  */
 import { unreachable } from "./member.js";
-import {
-  type Compression,
-  isSame,
-  MovedError,
-  NoRouteError,
-} from "./transport.js";
+import { isSame, MovedError, NoRouteError } from "./transport.js";
 import {
   type Bin,
   DecodeError,
@@ -143,36 +138,9 @@ function put<T>(parcels: Map<Seat, T[]>, seat: Seat, item: T): void {
   else parcel.push(item);
 }
 
-/** What `cluster` returns a {@link Client} of: the servers as one. */
+/** The servers of a cluster as one, to a {@link Client}. */
 export class ClusterTransport {
-  constructor(private readonly zones: Zones) {}
-
-  get compression(): Compression | undefined {
-    return this.zones.compression;
-  }
-
-  /** Whether the cluster is usable; its servers come and go under it. */
-  get isOpen(): boolean {
-    return this.zones.dead === null;
-  }
-
-  close(): void {
-    this.zones.close();
-  }
-
-  /** The name of the zone in use. */
-  get zone(): string {
-    return this.zones.zone.name ?? "";
-  }
-
-  nodeFor(key: Bin): string {
-    return this.zones.seat(toBytes(key))?.name ?? "";
-  }
-
-  live(): string[] {
-    const { seats } = this.zones.zone.view;
-    return seats.filter((s) => s.member.isUp).map((s) => s.name);
-  }
+  constructor(readonly zones: Zones) {}
 
   /** A TAKE from the buckets `keys`, at the server of `route`. */
   async take(
@@ -196,12 +164,6 @@ export class ClusterTransport {
     zones.wake();
     const op = frame[0] as Op;
     return this.send(keyOf(op, frame.subarray(HEADER_LEN)), frame, MOVES);
-  }
-
-  /** A ping is for the cluster, not for one key: every server answers it, which is
-   * also how a dropped server is found to be back early. */
-  ping(): Promise<void> {
-    return this.zones.ping();
   }
 
   /** Send a request to the server that has `key`, or by now has it: `moves` times

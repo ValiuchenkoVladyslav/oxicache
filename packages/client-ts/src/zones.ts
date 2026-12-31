@@ -8,6 +8,7 @@
  */
 import { unref } from "./discovery.js";
 import {
+  type Common,
   DEFAULT_FAILOVER,
   type Failover,
   isRefused,
@@ -25,7 +26,7 @@ import {
   MovedError,
 } from "./transport.js";
 import type { Reply } from "./wire.js";
-import { type Patience, type Seat, type Source, Zone } from "./zone.js";
+import { type Patience, type Seat, Zone, type ZoneSource } from "./zone.js";
 
 /** How long a cluster of which no server answers takes to say so, unless they
  * all fail before. */
@@ -37,15 +38,9 @@ const ASKED: Patience = { ms: JOIN_TIMEOUT_MS, graceMs: JOIN_TIMEOUT_MS };
 /** The same for a zone that calls wait to turn to. */
 const TURNED: Patience = { ms: JOIN_TIMEOUT_MS, graceMs: 250 };
 
-/** A zone as it is given. */
-export interface ZoneSource {
-  /** What its servers call it; `null` for whatever they say. */
-  readonly name: string | null;
-  readonly source: Source;
-}
-
 export class Zones {
-  /** In the order they are turned to. */
+  private readonly common: Common;
+  /** In the order they are turned to: home, and then the others. */
   private readonly zones: readonly Zone[];
   /** The one to be in while it is up. */
   private readonly home: Zone;
@@ -75,21 +70,21 @@ export class Zones {
   dead: ClosedError | null = null;
 
   constructor(
+    /** The client's home first. */
     zones: readonly ZoneSource[],
-    /** The place of the client's home. */
-    home: number,
     open: OpenServer,
     private readonly failover: Failover | null,
   ) {
-    const common = {
+    this.common = {
       open,
       failover,
       several: zones.length > 1,
       onNews: () => this.look(),
+      compression: undefined,
     };
-    this.zones = zones.map((z) => new Zone(z.name, z.source, common));
-    // biome-ignore lint/style/noNonNullAssertion: the place of one of them
-    this.home = this.zones[home]!;
+    this.zones = zones.map((z) => new Zone(z, this.common));
+    // biome-ignore lint/style/noNonNullAssertion: there is a zone at least
+    this.home = this.zones[0]!;
     this.zone = this.home;
   }
 
@@ -97,7 +92,7 @@ export class Zones {
   async open(): Promise<void> {
     const ms = this.zones.length > 1 ? JOIN_TIMEOUT_MS : OPEN_TIMEOUT_MS;
     let failure: { e: unknown } | null = null;
-    for (const zone of this.order()) {
+    for (const zone of this.zones) {
       try {
         // biome-ignore lint/performance/noAwaitInLoops: one only if the one before is down
         await zone.callUp({ ms, graceMs: JOIN_TIMEOUT_MS }, true);
@@ -123,11 +118,6 @@ export class Zones {
     throw (failure as { e: unknown }).e;
   }
 
-  /** The zones as they are turned to: home, and then the others. */
-  private order(): Zone[] {
-    return [this.home, ...this.zones.filter((z) => z !== this.home)];
-  }
-
   /** The most servers any zone has, those that are down included, as far as is
    * known: what works at home is to work in every zone. */
   get mostServers(): number {
@@ -135,7 +125,7 @@ export class Zones {
   }
 
   get compression(): Compression | undefined {
-    return this.zones.find((z) => z.compression !== undefined)?.compression;
+    return this.common.compression;
   }
 
   /** Whether calls are to fail, as too few servers are up in every zone. If it
@@ -195,7 +185,7 @@ export class Zones {
     if (this.dead) throw this.dead;
     member.begin();
     try {
-      const transport = member.live() ?? (await member.connect());
+      const transport = member.transport ?? (await member.connect());
       const reply = await transport.request(frame, seat);
       this.answered(member);
       // Whatever it did, the other zones do not hear of it: it is for another.
@@ -223,7 +213,7 @@ export class Zones {
   /** What was asked of `member` failed with `e`. */
   private failed(member: Member, e: unknown): void {
     if (!unreachable(e)) this.answered(member);
-    else if (member.newSetback() && member.failed(this.failover, isRefused(e)))
+    else if (member.newSetback() && member.failed(isRefused(e)))
       this.dropped(member);
   }
 
@@ -236,7 +226,7 @@ export class Zones {
     if (member.server.given === null || this.isUnfit(member))
       await this.zoneOf(member)?.settle();
     // It has to be that one: this one is refused until it is.
-    else if (this.failover !== null) member.dropOut(this.failover);
+    else member.dropOut();
     this.dropped(member);
   }
 
@@ -343,7 +333,7 @@ export class Zones {
     const wasOut = this.isOut;
     if (this.failover === null || (wasOut && !isDue)) return;
     if (!wasOut) this.begin();
-    for (const zone of this.order()) {
+    for (const zone of this.zones) {
       // Not what has gone down just now.
       if (zone === at && !wasOut) continue;
       // biome-ignore lint/performance/noAwaitInLoops: one only if the one before is down
@@ -372,7 +362,8 @@ export class Zones {
     return isSteady() && (await isThere(home, ASKED)) && isSteady();
   }
 
-  /** Ping every server of the zone in use, those that are down included. */
+  /** Ping every server of the zone in use, those that are down included: also how
+   * one is found to be back early. */
   async ping(): Promise<void> {
     if (this.dead) throw this.dead;
     const { zone } = this;
@@ -463,7 +454,7 @@ export class Zones {
       m.askAt = later;
       m.isThere().then((isBack) => {
         // Nor is it another address to turn to.
-        if (!isBack) m.startDown(this.failover);
+        if (!isBack) m.startDown();
         m.askAfter(next());
         if (!isBack && this.zone.isToldOf(m)) return this.keep();
         if (isBack) m.answered();
