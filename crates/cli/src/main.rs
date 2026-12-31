@@ -643,11 +643,12 @@ async fn http_get<S: AsyncRead + AsyncWrite + Unpin>(
         })
         .and_then(|v| v.parse().ok())
         .ok_or("response without a content-length")?;
-    while buf.len() < start + len {
+    let end = start.checked_add(len).ok_or("response too large")?;
+    while buf.len() < end {
         read_more(&mut s, &mut buf).await?;
     }
     let status = status.ok_or("bad status line")?;
-    buf.truncate(start + len);
+    buf.truncate(end);
     buf.drain(..start);
     Ok((status, buf))
 }
