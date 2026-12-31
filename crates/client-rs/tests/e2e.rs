@@ -7,11 +7,13 @@ use std::time::Duration;
 
 use oxicache_client::{Batch, Bucket, Cluster, Error, Expiry, Result, Tcp, Tls, Tokens};
 use oxicache_server::{Options, Running, Server};
-use oxicache_wire::Status;
+use oxicache_wire::{Op, Status};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use common::{any, cache, frame, listen, opts, read_request, refused, tls_opts, trusting, who};
+use common::{
+    any, cache, find_key, frame, listen, opts, read_request, refused, tls_opts, trusting, who,
+};
 
 /// A running server; dropping it stops accepting and closes every
 /// connection it serves.
@@ -633,6 +635,137 @@ async fn a_retried_call_is_not_retried_again() {
     assert!(matches!(err, Error::Closed), "{err}");
     assert_eq!(fake.accepts(), 2);
     assert_eq!(c.reconnects(), 1);
+}
+
+/// The ops of every batch a server was sent.
+type Batches = Arc<parking_lot::Mutex<Vec<Vec<Op>>>>;
+
+/// A fake that answers batches, with a miss for each item, but does what `lose` does
+/// with the first `lost` of them.
+async fn loses<Fut>(lost: usize, lose: fn(TcpStream) -> Fut) -> (Fake, Batches)
+where
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let batches = Batches::default();
+    let seen = batches.clone();
+    let fake = Fake::serve(move |mut s, n| {
+        let seen = seen.clone();
+        async move {
+            accept(&mut s, n).await;
+            while let Some((op, body)) = read_request(&mut s).await {
+                assert_eq!(op, Op::Batch as u8);
+                let items = oxicache_wire::frames(&body).unwrap();
+                let ops: Vec<_> = items.map(|(op, _)| Op::from_u8(op).unwrap()).collect();
+                let mut replies = (ops.len() as u32).to_le_bytes().to_vec();
+                replies.extend(frame(Status::NotFound, b"").repeat(ops.len()));
+                let nth = {
+                    let mut seen = seen.lock();
+                    seen.push(ops);
+                    seen.len()
+                };
+                if nth <= lost {
+                    return lose(s).await;
+                }
+                s.write_all(&frame(Status::Ok, &replies)).await.unwrap();
+            }
+        }
+    })
+    .await;
+    (fake, batches)
+}
+
+async fn hang_up(_: TcpStream) {}
+
+async fn say_nothing(_held: TcpStream) {
+    std::future::pending().await
+}
+
+/// A batch that changes nothing is a read, and is sent again as one is: once, and
+/// not to a server that fell silent.
+#[tokio::test]
+async fn a_batch_of_reads_is_sent_again_once() {
+    let reads = || {
+        let mut b = Batch::new();
+        let slots = (b.get::<u8>("a"), b.ttl("a"));
+        (b, slots)
+    };
+    let sent = vec![Op::Get, Op::Ttl];
+
+    let (fake, batches) = loses(1, hang_up).await;
+    let c = connect(fake.addr, Tcp::new("t")).await.unwrap();
+    let (b, (value, left)) = reads();
+    let out = c.batch(b).await.unwrap();
+    assert_eq!(out.get(value).unwrap(), None);
+    assert_eq!(out.get(left).unwrap(), None);
+    assert_eq!(*batches.lock(), [sent.clone(), sent.clone()]);
+    assert_eq!((fake.accepts(), c.reconnects()), (2, 1));
+
+    let (fake, batches) = loses(usize::MAX, hang_up).await;
+    let c = connect(fake.addr, Tcp::new("t")).await.unwrap();
+    let err = c.batch(reads().0).await.unwrap_err();
+    assert!(matches!(err, Error::Closed), "{err}");
+    assert_eq!(*batches.lock(), [sent.clone(), sent.clone()]);
+
+    let (fake, batches) = loses(1, say_nothing).await;
+    let silence = Duration::from_millis(200);
+    let tcp = Tcp::new("t").silence(silence);
+    let c = connect(fake.addr, tcp).await.unwrap();
+    let err = c.batch(reads().0).await.unwrap_err();
+    assert!(matches!(err, Error::Closed), "{err}");
+    assert_eq!(*batches.lock(), [sent]);
+}
+
+/// One with anything else in it is not: that may have been done.
+#[tokio::test]
+async fn a_batch_that_is_not_all_reads_is_not_repeated() {
+    let sec = Duration::from_secs(1);
+    let others: [fn(&mut Batch, Duration); 10] = [
+        |b, _| _ = b.set("k", 1).unwrap(),
+        |b, ttl| _ = b.set_ex("k", 1, ttl).unwrap(),
+        |b, ttl| _ = b.set_ex_early("k", 1, ttl, ttl).unwrap(),
+        |b, _| _ = b.add("k", 1).unwrap(),
+        |b, _| _ = b.del("k"),
+        |b, _| _ = b.getdel::<u8>("k"),
+        |b, ttl| _ = b.expire("k", ttl),
+        |b, _| _ = b.persist("k"),
+        |b, _| _ = b.incr("k", 1),
+        |b, _| _ = b.decr("k", 1),
+    ];
+    for other in others {
+        let (fake, batches) = loses(1, hang_up).await;
+        let c = connect(fake.addr, Tcp::new("t")).await.unwrap();
+        let mut b = Batch::new();
+        b.get::<u8>("k");
+        other(&mut b, sec);
+        let err = c.batch(b).await.unwrap_err();
+        assert!(matches!(err, Error::Closed), "{err}");
+        let mut batches = std::mem::take(&mut *batches.lock());
+        let sent = batches.remove(0);
+        assert_eq!((sent.len(), sent[0]), (2, Op::Get));
+        // An update is made up for by a DEL.
+        batches.retain(|ops| *ops != [Op::Del]);
+        assert_eq!(batches, [[]; 0], "{sent:?}");
+    }
+}
+
+/// Each server's share of a batch is one by itself: that of the server that is lost
+/// is all reads here.
+#[tokio::test]
+async fn a_share_that_is_all_reads_is_sent_again() {
+    let (lost, first) = loses(1, hang_up).await;
+    let (stays, second) = loses(0, hang_up).await;
+    let c = Cluster::connect([lost.addr, stays.addr], "t")
+        .await
+        .unwrap();
+    let on = |fake: &Fake| find_key(|k| c.node_for(k) == fake.addr.to_string());
+    let mut b = Batch::new();
+    let read = b.get::<u8>(on(&lost));
+    let removed = b.del(on(&stays));
+    let out = c.batch(b).await.unwrap();
+    assert_eq!(out.get(read).unwrap(), None);
+    assert!(!out.get(removed).unwrap());
+    assert_eq!(*first.lock(), [[Op::Get], [Op::Get]]);
+    assert_eq!(*second.lock(), [[Op::Del]]);
 }
 
 #[tokio::test]

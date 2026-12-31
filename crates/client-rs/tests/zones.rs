@@ -9,12 +9,13 @@ use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 
 use oxicache_client::{Batch, Bucket, Cluster, Error, Expiry, Failover, Lease, LeaseToken, Tcp};
+use oxicache_server::Options;
 use oxicache_wire::Status;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use common::{
-    Line, Served, after_one, alike, any, direct, each, find_key, frame, line, opts, scripted,
-    serve_as, serve_at, slow, until, who_is, zones,
+    Line, Served, after_one, alike, any, direct, each, find_key, frame, line, opts, refused,
+    scripted, serve_as, serve_at, slow, taking, until, who_is, zones,
 };
 
 const HOUR: Duration = Duration::from_secs(3600);
@@ -265,7 +266,57 @@ async fn a_client_can_start_away_from_home() {
     assert!(matches!(err, Error::Io(_)), "{err:?}");
 }
 
-/// Mistakes in what a client was given are found when it starts.
+/// One that refuses the token is as good as down, and so is a zone that has no
+/// other.
+#[tokio::test]
+async fn a_client_can_start_away_from_a_home_that_refuses_it() {
+    let picky = Served::bind_with(any(), "a", taking("other"));
+    let (_servers, addrs) = each(&["b", "c"]);
+    let home = [picky.addr()];
+    let of = [("a", &home[..]), ("b", &addrs[..1]), ("c", &addrs[1..])];
+    let c = client(&of).await;
+    assert_eq!(c.zone(), "b");
+    c.set("k", 1).await.unwrap();
+    // Not if a client is to see what is wrong with a server.
+    let strict = alike(zones(&of)).failover(None).connect().await;
+    let err = strict.map(drop).unwrap_err();
+    assert!(refused(&err, Status::Unauthorized), "{err:?}");
+
+    let addr = picky.stop().await;
+    let _home = serve_at(addr, "a");
+    until_in(&c, "a").await;
+}
+
+/// If no zone is up, waiting may help where servers are down, but not where they
+/// refuse the token: so that is the error, the first there was.
+#[tokio::test]
+async fn a_mistake_says_more_than_a_zone_that_is_down() {
+    let picky = Served::bind_with(any(), "b", taking("other"));
+    let misplaced = serve_at(any(), "b");
+    let down = [serve_at(any(), "a").stop().await];
+    let of = zones(&[
+        ("a", &down),
+        ("b", &[picky.addr()]),
+        ("c", &[misplaced.addr()]),
+    ]);
+    let err = alike(of).connect().await.unwrap_err();
+    assert!(refused(&err, Status::Unauthorized), "{err:?}");
+}
+
+/// One of another zone than it is listed in is left out, until it is what was said.
+#[tokio::test]
+async fn a_client_starts_without_a_server_of_another_zone() {
+    let (mut servers, addrs) = each(&["a", "b", "b"]);
+    let c = client(&[("a", &addrs[..2]), ("b", &addrs[2..])]).await;
+    assert_eq!((c.zone(), c.live()), ("a", vec![servers[0].name.clone()]));
+    c.set("k", 1).await.unwrap();
+    let addr = servers.remove(1).stop().await;
+    let _right = serve_at(addr, "a");
+    until(|| c.live().len() == 2).await;
+}
+
+/// Mistakes in what a client was given are found when it starts, if it cannot do
+/// without the server.
 #[tokio::test]
 async fn a_server_that_is_not_what_was_said_is_refused() {
     let (_servers, addrs) = each(&["a", "b"]);
@@ -274,21 +325,30 @@ async fn a_server_that_is_not_what_was_said_is_refused() {
         assert!(matches!(err, Error::Identity(_)), "{err:?}");
         err.to_string()
     };
-    let misplaced = err(&[("a", &addrs), ("b", &addrs[1..])]).await;
-    let says = format!("{} is in zone \"b\" and not in \"a\"", addrs[1]);
-    assert!(misplaced.contains(&says), "{misplaced}");
+    let says = |addr| format!("{addr} is in zone \"b\" and not in \"a\"");
+    let misplaced = err(&[("a", &addrs[1..])]).await;
+    assert!(misplaced.contains(&says(addrs[1])), "{misplaced}");
+    // Without a log it cannot.
+    let logless = ["a", "b"].map(|z| Served::bind_with(any(), z, Options::new("t")));
+    let both = logless.each_ref().map(Served::addr);
+    let misplaced = err(&[("a", &both)]).await;
+    assert!(misplaced.contains(&says(both[1])), "{misplaced}");
     // Of one zone it need not be said what it is called, but it has to be one.
     let c = Cluster::connect(&addrs[1..], "t").await.unwrap();
     assert_eq!(c.zone(), "b");
+    // It would be that of whoever is up first, for each client another.
     let two = Cluster::connect(&addrs, "t").await.unwrap_err();
     assert!(matches!(two, Error::Identity(_)), "{two:?}");
 
     let mut opts = opts();
     opts.identity.has_log = false;
     let without = Served::bind_as(any(), "without", "a", opts);
-    let of = [("a", &[without.addr()][..]), ("b", &addrs[1..])];
-    let no_log = err(&of).await;
+    let home = [without.addr(), addrs[0]];
+    let down = [serve_at(any(), "b").stop().await];
+    let no_log = err(&[("a", &home), ("b", &down)]).await;
     assert!(no_log.contains("no invalidation log"), "{no_log}");
+    let c = client(&[("a", &home), ("b", &addrs[1..])]).await;
+    assert_eq!(c.zone(), "b", "one that can be started in");
     let alone = Cluster::connect([without.addr()], "t").await.unwrap();
     alone.set("k", 1).await.unwrap();
 }
@@ -550,12 +610,18 @@ async fn a_server_that_does_not_say_who_it_is_is_refused() {
 /// the wrong port, as is a server that does not speak the protocol at all.
 #[tokio::test]
 async fn a_port_of_something_else_is_a_mistake() {
-    let good = serve_at(any(), "a");
+    let without = Served::bind_with(any(), "a", Options::new("t"));
     let http = answers(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n".to_vec()).await;
-    let c = alike([good.addr(), http]).connect().await;
-    let err = c.map(drop).unwrap_err();
-    let is_it = matches!(err, Error::ResponseTooLarge(_) | Error::InvalidStatus(_));
-    assert!(is_it, "{err:?}");
+    for with in [&[http][..], &[without.addr(), http]] {
+        let c = alike(with).connect().await;
+        let err = c.map(drop).unwrap_err();
+        let is_it = matches!(err, Error::ResponseTooLarge(_) | Error::InvalidStatus(_));
+        assert!(is_it, "{err:?}");
+    }
+    // But no reason not to use the others, if they have a log.
+    let good = serve_at(any(), "a");
+    let c = alike([good.addr(), http]).connect().await.unwrap();
+    assert_eq!(c.live(), [&*good.name]);
 }
 
 /// One limit for all of a connect: a TLS server that never says a word is given up.

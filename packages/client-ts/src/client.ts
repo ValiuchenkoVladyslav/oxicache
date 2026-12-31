@@ -296,7 +296,8 @@ export type BatchResult<O> =
                   : never;
 
 /** The results of a batch, positionally typed after its ops. That of an op the
- * server refused, or whose value cannot be decoded, is the error. */
+ * server refused, or whose value cannot be decoded, or whose server failed, is the
+ * error. */
 export type BatchResults<O extends readonly BatchOp[]> = {
   -readonly [I in keyof O]: BatchResult<O[I]> | Error;
 };
@@ -682,8 +683,15 @@ export class Client {
    * Send `ops` in one request; one typed result per op, in order (see
    * {@link op}). A missing key is `null`/`false`, not an error. An op that fails
    * alone has the error in its place, and the others their results: a
-   * `StatusError` if the server refused it (a value too large, say). More than
-   * `MAX_ITEMS` ops throws a `RangeError` before anything is sent.
+   * `StatusError` if the server refused it (a value too large, say).
+   *
+   * So do all ops for a server that fails, with the error a call of their own would
+   * have had, a `ClosedError` if the connection was lost. That goes for writes too,
+   * so look at every result: that the call succeeds does not say that they were
+   * made. It rejects only if no server answered, always so with one server that
+   * fails, or if one answered something else than a result for each op.
+   *
+   * More than `MAX_ITEMS` ops throws a `RangeError` before anything is sent.
    */
   async batch<const O extends readonly BatchOp[]>(
     ops: O,
@@ -691,9 +699,10 @@ export class Client {
     const frame = encodeBatchFrame(this.compressed(ops));
     // The caller may reuse the array before the answer is in.
     const sent = ops.slice();
+    const { body: replies, failures } = await this.transport.batch(frame);
     // One pass over the response body, with no intermediate reply objects.
-    const r = new Reader((await this.transport.request(frame)).body);
-    const n = r.u32();
+    const r = new Reader(replies);
+    const n = r.u32() + (failures?.size ?? 0);
     if (n !== sent.length) {
       throw new DecodeError(
         `server answered ${n} replies for ${sent.length} ops`,
@@ -701,6 +710,11 @@ export class Client {
     }
     const out = new Array<unknown>(n);
     for (let i = 0; i < n; i++) {
+      const failure = failures?.get(i);
+      if (failure !== undefined) {
+        out[i] = failure;
+        continue;
+      }
       const [status, body] = [r.u8(), r.blob()];
       try {
         // biome-ignore lint/style/noNonNullAssertion: i < n === sent.length
@@ -743,9 +757,9 @@ export class Client {
   }
 
   /** Close every connection; every in-flight and later call rejects with
-   * `ClosedError`. An update under way may have been made then without the other
-   * servers hearing of it, and nothing makes up for that any more: wait for those
-   * first. */
+   * `ClosedError`, or for a batch has it for what was not answered yet. An update
+   * under way may have been made then without the other servers hearing of it, and
+   * nothing makes up for that any more: wait for those first. */
   close(): void {
     this.transport.close();
   }

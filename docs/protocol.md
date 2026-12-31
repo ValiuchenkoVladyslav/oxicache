@@ -223,7 +223,7 @@ Only the expiry changes, in place, under the shard's lock. As in memcached, noth
   the same way; only a write or a delete cancels a lease.
 
 Clients re-send a `TTL` that may have reached a server whose connection was then lost, as they
-do a `GET`, but not an `EXPIRE` or a `PERSIST`.
+do a `GET` and a `BATCH` of nothing but these two, but not an `EXPIRE` or a `PERSIST`.
 
 ### Counters
 
@@ -380,6 +380,12 @@ closed. Clients keep a quiet connection open by sending `PING` after `KEEPALIVE`
 a write — a third of the server's default, so two lost heartbeats still leave the connection
 open.
 
+A request of more than 4 MiB is received into memory of its own, over HTTP too. If the kernel
+refuses that, the server closes the connection without an answer and serves all others as before.
+Nothing of the request is applied. Of those pipelined before it the client knows as much as after
+any lost connection: only what was answered. The value of a `SET`, `SETEX` or `SETXF` over TCP is
+not received that way, but straight to where the cache keeps it.
+
 There is no unauthenticated mode and no way to drop authentication once made. Without TLS the
 token travels in clear text; see the README's TLS section.
 
@@ -457,8 +463,9 @@ previous response), each read of a body and each write of responses; until a req
 authenticated, the TLS handshake and the first request are also held to the 30 s cap TCP
 applies to `AUTH`. Before closing, the server reads and drops what the client still sends for
 up to 5 s, so a client still sending a body it was refused gets the 401 or 413 rather than a
-reset. A 401 carries `WWW-Authenticate: Bearer` and a 405 `Allow`; a HEAD request, refusals included, gets
-the headers without the body.
+reset. (Not where it had no memory for the body: there is no response then.) A 401 carries
+`WWW-Authenticate: Bearer` and a 405 `Allow`; a HEAD request, refusals included, gets the headers
+without the body.
 
 Every response, refusals and `/health` included, says who the server is, as the answer to `AUTH` does
 over TCP. `instance` is written in 16 hexadecimal digits:
@@ -515,6 +522,7 @@ private interface, say) to be scrapeable.
 | `oxicache_large_bytes` | gauge | pages held by entries too large for the slab |
 | `oxicache_open_connections` | gauge | connections open, of all listeners together |
 | `oxicache_max_connections` | gauge | configured cap on open connections |
+| `oxicache_snapshot_up` | gauge | only with `--snapshot`: 1 if it is in use, 0 if its directory could not be used, so that the server started empty and will not save its cache |
 | `oxicache_uptime_seconds` | gauge | seconds since the server started |
 | `oxicache_build_info{version="…"}` | gauge | always 1; the version is the label |
 
@@ -641,12 +649,19 @@ is listed, or else the first.
 In any zone the client does the same as at home. Data that is only in the cache stays behind.
 
 A server that says it is in another zone than it is listed for is not used, and one without a log is not
-used in a cluster of several zones.
+used in a cluster of several zones. If the client was given no name for its only zone, it is that of its servers, and
+they have to agree on it when the client starts.
 
 ### Which servers are up
 
 - A refused connection is enough to take a server for down, other failures take two in a row.
 - One that is down gets no requests. It is sent a `PING` every 15 s, and is used again once it answers.
+- One that refuses the token, or answers with something else than this protocol, is down for this client.
+
+A client that starts goes without a server that refuses it, or that is in another zone, only if enough others
+of the zone are up and all servers that answered have `log` = 1. A client with another token may go on using that
+server, and without a log an old value would stay there for it. Else it tries the next zone. If there is
+none, the refusal is the error, rather than that others are down.
 
 ### Lost answers
 
@@ -664,6 +679,9 @@ client.
 - The caller of a `DEL` gets the answer to the second one. Every other caller gets the error, although the
   key is gone.
 - If no server answers, the key is not deleted, and every caller gets the error. It is for them to try again.
+- The items of a `BATCH` go to the servers of their keys, and all this is so for each item that one of them
+  did not answer. The shipped clients give such an item the error, and the others their answers. The call
+  fails if no server answered its share, or if one sent something else than a reply to each item.
 - `INCR`, `DECR`, `TAKE`, `ADD`, `LEASESET` and `PERSIST` are not made up for: they do not make other
   copies wrong.
 
@@ -698,7 +716,9 @@ client.
 7. Refuse to send more than `MAX_ITEMS` items or a body over `MAX_FRAME`, so the server never has
    to.
 8. Never re-send a `LEASEGET`, an `ADD`, a `GETDEL`, an `INCR`, a `DECR` or a `TAKE` that may have
-   reached a server whose connection was then lost (see Leases, Add, Counters and Rate limits).
+   reached a server whose connection was then lost (see Leases, Add, Counters and Rate limits), nor a
+   `BATCH` with one of them. The shipped clients re-send a `GET`, a `TTL` and a `BATCH` of nothing but
+   these, once.
 9. Send a TTL as whole milliseconds rounded up, at least 1 for any TTL the caller gave — even
    0 — because on the wire 0 means the entry never expires. The shipped clients do.
 10. Give up a connection that brings nothing for some seconds while requests wait on it, and do not
@@ -718,7 +738,7 @@ between servers of one version: nothing here is kept stable, and clients have no
 |---|---|---|---|
 | general | `<prefix>-general` | `SET`, `SETEX`, `SETXF`, `DEL`, `GETDEL`, also of a key that was not there and also refused as `TooLarge`; an `EXPIRE` with a TTL that is shorter or finds no key | every server |
 | zone | `<prefix>-zone-<zone>` | while a server of the zone is away, or may be as the log is not connected: a `LEASESET` or an `ADD` that stored | the servers of the zone |
-| state | `<prefix>-state-<zone>` | of each server, whether it is away or back | the servers of the zone |
+| state | `<prefix>-state-<zone>` | of each server, whether it is back or, if it is to return with its cache, away | the servers of the zone |
 
 In a zone's name every character but letters, digits and `-` is written as `_` and two hexadecimal digits.
 An entry is kept for an hour and goes by its age alone.
@@ -726,13 +746,15 @@ An entry is kept for an hour and goes by its age alone.
 Every integer is little-endian:
 
 ```
-stamp := u8 version (2), u64 writer
+stamp := u8 version (3), u64 writer
 entry := stamp, count × (u16 len, key[len])        (general, zone)
-       | stamp, u8 state (1 away, 2 back)          (state)
+       | stamp, u8 1, u64 snapshot                 (state: away)
+       | stamp, u8 2                               (state: back)
 ```
 
 `writer` is the **rapidhash v3**, with seed 0, of the server's zone and name with a space between them: a server
-skips its own entries, and no other's.
+skips its own entries, and no other's. `snapshot` is a random number that the snapshot the server leaves is
+kept with. When it returns, it loads the one it finds only if the last it said is "away" with that number.
 
 - **NATS JetStream**: a stream for each log. An entry is a message with up to 8192 keys and 256 KiB of them, on
   `<prefix>.log.general`, `<prefix>.log.zone.<zone>` or `<prefix>.log.state.<zone>.<writer>`. The stream

@@ -138,14 +138,21 @@ back with values that were deleted, and nothing but the Helm chart checks this, 
 each other.
 
 With a log, a server starts empty all the same if it was away for more than an hour, if the log cannot be
-reached, or if it could not announce that it was leaving. After a crash it always does: a snapshot is
-deleted as it is loaded.
+reached, if it could not announce that it was leaving, or if the snapshot is not the one it left last. After a
+crash it always does: a snapshot is deleted as it is loaded.
+
+If the file's directory cannot be used, since it is missing or not writable, a server without a log does not
+start. One with a log starts empty, logs an error, and saves nothing when it stops, however the directory is by
+then: `oxicache_snapshot_up` is 0 in its [metrics](docs/protocol.md#metrics). It has to say so in the log first,
+and does not start if it cannot reach that either.
 
 - Give the server time to save before it is killed (`docker stop -t`, `TimeoutStopSec`,
   `terminationGracePeriodSeconds`), or it starts empty. With a log, up to 30 s come before that.
 - The file needs a directory that exists and has room for the cache; in the systemd unit,
   `StateDirectory=oxicache` makes one for `--snapshot /var/lib/oxicache/snapshot`.
   The file is LZ4-compressed where that helps, but not on tmpfs.
+- If the file is on a volume, do not let the server write to the empty mount point. Without a log it would run there
+  while the volume is missing, and load what is outdated by then once the volume is back.
 - Saving and loading take a few MiB more memory than the capacity, on tmpfs with the file counted.
 - The file holds the cached data unencrypted.
 
@@ -186,10 +193,15 @@ if let Tokens::Refused { retry_after, .. } = cache.take_tokens(&buckets).route("
 let mut b = Batch::new();
 let user = b.get::<User>("user:7");
 let hits = b.get::<u64>("hits:7");
-b.set("seen:7", now)?;
+let seen = b.set("seen:7", now)?;
 let out = cache.batch(b).await?;
 let (user, hits) = (out.get(user)?, out.get(hits)?);
+out.get(seen)?; // a write can fail by itself too
 ```
+
+A batch is split over the servers of its keys, and one that fails costs the items it was sent. Each has
+the error in its place, writes too, while the call succeeds with what the others answered. So look at the
+result of every item. The call itself fails only if no server answered.
 
 Also: `.early(window)` after `.ex(ttl)` for early refresh, and `expire`, `persist` and `ttl` to
 change or read a TTL without touching the value.
@@ -236,14 +248,17 @@ const r = await cache.takeTokens(
 if (!r.allowed) return tooManyRequests(r.retryAfterMs);
 
 // many operations in one round trip; one that fails has the error in its place
-const [u, hits] = await cache.batch([
+const [u, hits, seen] = await cache.batch([
   op.get<User>("user:7"),
   op.get<number>("hits:7"),
   op.set("seen:7", Date.now()),
 ]);
 if (u instanceof Error) throw u;                           // User | null from here on
+if (seen instanceof Error) throw seen;                     // a write can fail by itself too
 cache.close();
 ```
+
+As with Rust, a server that fails costs its items of a batch and not the call, so look at every result.
 
 Also: the `early` option for early refresh, and `expire`, `persist` and `ttl`.
 
@@ -375,12 +390,15 @@ oxicache-server --zone eu-1a --log nats://nats-0:4222,nats-1:4222,nats-2:4222
   room for.
 - **What to watch:** `oxicache_log_up`, `oxicache_log_queued`, `oxicache_log_behind_seconds`,
   `oxicache_log_dropped_total` and `oxicache_log_foreign_total` in [`/metrics`](docs/protocol.md#metrics). The
-  last one grows if servers of different versions share a log.
+  last one grows if servers of different versions share a log. With `--snapshot` also `oxicache_snapshot_up`.
 
 A single zone can do without a log. Then a stand-in keeps what it stored while the owner was away: if the
 owner goes away again, clients can read those old values until their TTL ends.
 
 ### When something fails
+
+What gives way on purpose rather than failing, and what can be wrong then, is in the
+[regression policy](docs/regression.md).
 
 - **One server:** its neighbours in the zone take over its keys. They start with none of them, and locks,
   counters and rate limits start anew.
@@ -394,7 +412,15 @@ two failures in a row. One that says nothing for 5 s while calls wait for it has
 After that none goes there, and a ping every 15 s finds out when it is back.
 
 A server that refuses the token, or that does not speak the protocol, counts as down as well, and is used once
-that is put right. Only when a client starts is it an error.
+that is put right. A client also starts without it, if enough others of the zone are up and all that answer
+have a log. Else it tries the next zone, and if there is none, the refusal is the error. A log is needed
+because clients with another token may go on using that server: without one nothing would tell it what was
+changed at the others, and they would read old values from it. With a `failover` of `None` or `null` a refusal
+is always an error at the start.
+
+As long as one server refuses some of the clients, those have its keys at another one. With a log an update by
+either side still removes the other's copy. But counters, rate limits and leases are each side's own then,
+and a lock can be held on both.
 
 A client that is not at home returns once half of the servers there have been up for 30 s.
 
@@ -432,10 +458,13 @@ Servers are refused, which is logged, and an error if it leaves none, when:
 
 - two of one zone go by the same name, though a server that moved may be at its old address and its new one;
 - one does not say what it is called;
-- one is in another zone than it is listed for, or has no log although there are several zones.
+- one is in another zone than it is listed for, or has no log although there are several zones. When a client
+  starts, this is an error in the same cases as a refused token. Where the zone was given no name it always is
+  one: which of them is the right one would depend on who answers first.
 
-The TypeScript client logs this with `console`, as it does that no zone is up, and that an update could not be
-made up for. The Rust client does so with its `tracing` feature, and logs nothing without.
+The TypeScript client logs this with `console`, as it does that a server refuses the token, that no zone is up,
+and that an update could not be made up for. The Rust client does so with its `tracing` feature, and logs
+nothing without. In both, `live()` names the servers in use.
 
 ### DNS
 
@@ -492,5 +521,6 @@ bun test
 cargo test --workspace
 ```
 
-See also [how clusters and zones work](docs/clusters.md), the [wire protocol](docs/protocol.md), to write
-another client, and the [performance notes](docs/performance.md).
+See also [how clusters and zones work](docs/clusters.md), [what gives way when something breaks](docs/regression.md)
+and stays that way, the [wire protocol](docs/protocol.md), to write another client, and the
+[performance notes](docs/performance.md).

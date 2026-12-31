@@ -253,6 +253,8 @@ pub(crate) struct Zone {
     /// What it was given as, or if it was given no name, what the first of its
     /// servers to say so calls it.
     name: OnceLock<Box<str>>,
+    /// Whether it was given one.
+    is_named: bool,
     source: Listed,
     common: Arc<Common>,
     /// Replaced under `refused` only; see [`View`].
@@ -288,6 +290,7 @@ impl Zone {
     ) -> Result<Arc<Self>> {
         Ok(Arc::new(Self {
             at,
+            is_named: name.is_some(),
             name: name.map(OnceLock::from).unwrap_or_default(),
             source: match servers.0 {
                 Source::Listed(servers) => Listed::At(listed(&servers)?),
@@ -370,21 +373,33 @@ impl Zone {
         })
     }
 
+    /// Whether a client may start without those of the servers in `view` that
+    /// refuse it, or that it refuses.
+    ///
+    /// Others may go on using them, as they have another token or a list of their
+    /// own. The two then change a key at different servers, and with a log each
+    /// server hears of what was changed at the other. Without one it could go on
+    /// answering with an old value.
+    fn can_do_without(&self, view: &View) -> bool {
+        let mut who = view.nodes.iter().filter_map(|n| n.client.who());
+        self.common.failover.is_some() && who.all(|w| w.identity.has_log)
+    }
+
     /// Connect to the servers, if the zone is not in use, and ask each whether it
     /// is there; an error if too few are for the zone to be up.
     ///
     /// Waits for them all, up to `patience`, or `grace` once enough have
-    /// answered: one that is not up by then is not used until it answers. A
+    /// answered: one that is not up by then is not used until it answers. Nor is a
     /// server that refuses the token, or does not speak the protocol, or is not of
-    /// this zone, is one that is not used, unless this is `strict`: it is then
-    /// the error.
+    /// this zone. But at the `start` of a client that is the error, unless it
+    /// [can do without](Self::can_do_without).
     pub(crate) async fn call_up(
         self: &Arc<Self>,
         patience: Duration,
         grace: Duration,
-        strict: bool,
+        start: bool,
     ) -> Result<()> {
-        let start = Instant::now();
+        let begun = Instant::now();
         self.open(patience).await?;
         let view = self.view();
         let mut asked = JoinSet::new();
@@ -401,11 +416,14 @@ impl Zone {
         }
         let min = self.common.failover.map_or(1, |f| f.min_up.get());
         let min = view.min_up(min);
-        let mut first: Option<Error> = None;
+        // The first of a server that is down, and of one that is there but cannot be
+        // used.
+        let mut down: Option<Error> = None;
+        let mut wrong: Option<Error> = None;
         let mut waiting: BTreeSet<_> = (0..view.nodes.len()).collect();
         let mut up = 0;
         while !waiting.is_empty() {
-            let until = start + if up >= min { grace } else { patience };
+            let until = begun + if up >= min { grace } else { patience };
             let Ok(Some(result)) = tokio::time::timeout_at(until, asked.join_next()).await else {
                 break;
             };
@@ -413,12 +431,19 @@ impl Zone {
             waiting.remove(&i);
             match result {
                 Ok(()) => up += 1,
-                // Not weather: the cluster is misconfigured.
-                Err(e) if strict && is_stranger(&e) => return Err(e),
                 Err(e) => {
                     view.nodes[i].drop_out(self.common.failover);
-                    first.get_or_insert(e);
+                    let why = if is_stranger(&e) {
+                        &mut wrong
+                    } else {
+                        &mut down
+                    };
+                    why.get_or_insert(e);
                 }
+            }
+            // What the others answer changes nothing.
+            if start && wrong.is_some() && !self.can_do_without(&view) {
+                break;
             }
         }
         for i in waiting {
@@ -433,18 +458,25 @@ impl Zone {
         // They go on, and are news when they answer.
         asked.detach_all();
         self.settle().await;
-        if strict {
+        let mut is_good = up > 0 && self.is_up();
+        if start {
             let who = view.nodes.iter().filter_map(|n| Some((n, n.client.who()?)));
             let mut misfits = who.filter_map(|(n, who)| self.misfit(&n.addr, &who.identity));
-            if let Some(why) = misfits.next() {
-                return Err(Error::Identity(why));
-            }
+            let misfit = misfits.next();
+            // Without a name the zone is that of the first server to be up, and which
+            // one that is differs from client to client.
+            let is_sure = self.is_named || misfit.is_none();
+            wrong = wrong.or(misfit.map(Error::Identity));
+            is_good &= wrong.is_none() || is_sure && self.can_do_without(&view);
         }
-        if up > 0 && self.is_up() {
+        if is_good {
             return Ok(());
         }
+        if let Some(e) = wrong {
+            return Err(e);
+        }
         let refused = self.refused().await;
-        Err(match first {
+        Err(match down {
             _ if !refused.is_empty() => Error::Identity(refused.join("; ")),
             Some(e) => e,
             None if up > 0 => Error::NoZone,

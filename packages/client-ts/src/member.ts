@@ -14,7 +14,7 @@ import {
   StatusError,
   type Transport,
 } from "./transport.js";
-import { type Identity, type ServerId, Status } from "./wire.js";
+import { DecodeError, type Identity, type ServerId, Status } from "./wire.js";
 
 /**
  * What a cluster does with a server it cannot reach, and with a zone that has
@@ -97,6 +97,21 @@ export function unreachable(e: unknown): boolean {
   return e instanceof StatusError ? e.status === Status.Unauthorized : true;
 }
 
+/** Whether a server refuses the token, or does not speak the protocol (another
+ * port, say). */
+export function isStranger(e: unknown): e is StatusError | DecodeError {
+  return e instanceof StatusError || e instanceof DecodeError;
+}
+
+/** Why the server at `addr` cannot be used, if it answered, and with `e`. */
+function refusalOf(e: unknown, addr: string): string | null {
+  if (isStranger(e)) return `the server at ${addr} is not used: ${e.message}`;
+  // One that is another than it was given as says who it is.
+  return e instanceof IdentityError && !(e instanceof MovedError)
+    ? e.message
+    : null;
+}
+
 /** Whether nothing listens where the server is said to be. A server that stops
  * takes the file of its Unix socket with it. */
 export function isRefused(e: unknown): boolean {
@@ -144,8 +159,8 @@ export class Member {
   /** Off the ring: closed once nothing is under way. */
   private leaving: (() => void) | null = null;
 
-  /** Why it cannot be asked for anything, if that is that it does not say who it
-   * is. */
+  /** Why it cannot be used though it is there: it refuses the token, or does not
+   * speak the protocol, or does not say who it is. */
   refusal: string | null = null;
 
   constructor(
@@ -217,14 +232,23 @@ export class Member {
 
   /** Have the server answer, and be the one it was given as. That alone does not
    * have it used: see {@link answered}. It may be given up after `ms`. */
-  async ping(ms?: number): Promise<void> {
+  ping(ms?: number): Promise<void> {
+    return this.reach(() => true, ms);
+  }
+
+  /** Connect to it, and have it answer if it `isAsked` to. */
+  private async reach(
+    isAsked: (t: Transport) => boolean,
+    ms?: number,
+  ): Promise<void> {
     let refusal: string | null = null;
     try {
       const t = await this.connect();
+      if (!isAsked(t)) return;
       await t.ping(ms);
       this.check(t.identity);
     } catch (e) {
-      if (e instanceof IdentityError) refusal = e.message;
+      refusal = refusalOf(e, this.server.addr);
       throw e;
     } finally {
       this.refusal = refusal;
@@ -247,9 +271,9 @@ export class Member {
    * ask: a client that lives for one request would wait for servers it has no use
    * for. Each answer says who it is from.
    */
-  async ready(): Promise<void> {
-    const t = await this.connect();
-    if (t.identity !== null || this.server.given === null) await this.ping();
+  ready(): Promise<void> {
+    const { given } = this.server;
+    return this.reach((t) => t.identity !== null || given === null);
   }
 
   /** Whether it answers in {@link JOIN_TIMEOUT_MS}. */
@@ -273,6 +297,7 @@ export class Member {
    * Whether it was down. */
   answered(): boolean {
     this.failures = 0;
+    this.refusal = null;
     if (this.isUp) return false;
     this.isUp = true;
     this.since = performance.now();

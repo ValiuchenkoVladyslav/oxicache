@@ -42,9 +42,14 @@ read is a miss.
 
 - A refused connection counts at once, and other failures after two in a row.
 - A server that is away gets no requests, only a ping every 15 seconds.
+- One that refuses the client's token, or is not what the client was told, is away for that client, until somebody puts
+  it right.
 
 So for some seconds one client may still use the owner while another uses the stand-in, and both servers have the key.
-With a log that does cached values no harm, since an update at one removes the copy at the other.
+If the owner refuses one of them, that lasts for as long as it does. With a log it does cached values no harm, since an
+update at one removes the copy at the other. Without a log the owner could keep an old value and answer with it. So a
+client that starts goes without a server that refuses it only if the others have a log, and else fails. One that runs
+already goes on in either case.
 
 **Leases** let one client refill a missing key while the others wait. They also keep an old value out: if the key is
 changed after the client has read the source, its lease is gone and the late `set` stores nothing.
@@ -145,9 +150,10 @@ The second makes idle followers ask ten times as often, and the third sends the 
 
 With `--snapshot` and a log, a server that is stopped keeps its cache and comes back without old values:
 
-1. It says "away" in the log. The others in its zone start to log what they fill.
+1. It says "away" in the log, with a number for the snapshot it is about to leave. The others in its zone start to log
+   what they fill.
 2. It finishes the requests it has, sends what is left in its queue, for which it waits up to 20 seconds if brokers have
-   failed, and saves its cache in a snapshot, with its place in the log.
+   failed, and saves its cache in a snapshot, with that number and its place in the log.
 3. When it starts, it loads the snapshot and reads what was logged since. Only then does it listen.
 4. It says "back". The others go on logging fills for 60 seconds, as some clients have not noticed yet.
 
@@ -156,6 +162,12 @@ With `--snapshot` and a log, a server that is stopped keeps its cache and comes 
 - It crashed. A snapshot is deleted as it is loaded, so no old one can come back.
 - It was away for more than an hour, or the log cannot be reached as it starts.
 - It could not say "away", so nobody logged what it missed.
+- It finds another snapshot than the one it left last. Its volume may have been missing for one start, which then used
+  the empty directory below, or it was put back from a backup. What was changed since that snapshot is not in it.
+- It cannot use the directory of its snapshot. There may be one all the same, for a later start to find, and that would
+  lack what this server changes in the meantime. So it says "back" before it serves, and never "away": a snapshot is
+  good only while the "away" with its number is the last that was said. It saves nothing when it stops. If it cannot
+  reach the log to say so, it does not start.
 
 **What a restart costs.** While a server is away, its share of the zone's keys is missed as far as it is asked for: a
 third of the keys with 3 servers, a tenth with 10. With a snapshot that is all. After a crash or without a snapshot,
@@ -185,11 +197,15 @@ repeat an update that failed.
 
 Without a log only the server itself could have the old value, so that one is asked again if it is still up.
 
+A batch goes to several servers at once. One that fails costs the items it was sent: each has the error, and is made up
+for as a single update is, while the others have their answers. The call fails only if no server answered. So look at the
+result of every item, writes included: that the call succeeded does not say that all of them were made.
+
 ## Tradeoffs
 
 | choice | what it gives | what it costs |
 |---|---|---|
-| Servers do not know of each other | Nothing to elect or to agree on, and any server can fail alone | Clients do the routing, and may disagree for some seconds about who is up |
+| Servers do not know of each other | Nothing to elect or to agree on, and any server can fail alone | Clients do the routing, and may disagree for some seconds about who is up, or for as long as a server refuses some of them |
 | One owner for each key, no replicas in a zone | All of a zone's memory holds different keys | A server that goes away takes its share with it, and the source gets those reads |
 | A client uses one zone only | Requests stay within a zone, and a slow or dead zone holds up nobody else | A miss goes to the source even if another zone has the key. Every zone needs memory for its own copy |
 | Updates delete and do not copy | The log carries keys and never values, and no zone stores what it does not use | After a change each zone reads the source again, once for every key that is still wanted |
@@ -204,14 +220,22 @@ Without a log only the server itself could have the old value, so that one is as
 
 ## What can still go wrong
 
+Most of this is accepted on purpose: the [regression policy](regression.md) says what will not be changed, and what is
+still open.
+
 **An old value can be read** until its TTL ends, or the key is changed again or evicted, when:
 
 - an entry of the log was lost: the queue was full, a server crashed before it had sent it or stopped while the brokers
   were down, or they lost data that not all servers had read;
 - a server started while it could not reach the brokers, and its clock is more than 10 seconds ahead of theirs;
-- the source changed and nobody called `set` or `del`, or the call failed and was not repeated;
+- the source changed and nobody called `set` or `del`, or the call, or its item of a batch, failed and was not repeated;
 - the source has replicas, and a client filled the cache from one that lagged;
-- there is no log, and a stand-in kept what it had stored from one absence of the owner to the next.
+- there is no log, and a stand-in kept what it had stored from one absence of the owner to the next;
+- there is no log, and a server refuses clients that were running before, while others still use it;
+- a server did not see its snapshot for one start and did for the next, within an hour, and the log does not tell.
+  That is when it ran with another log or none in between, when the log was down all that time, or when the brokers lost
+  what it had said;
+- a server without a log finds a snapshot that is not the one it left last, however old. Nothing tells it.
 
 This is why every entry should have a TTL.
 
@@ -219,8 +243,8 @@ This is why every entry should have a TTL.
 
 - What is only in the cache is gone when it is evicted, when its server crashes, and for clients that change zones. Keep
   nothing here that has no other source.
-- A lock or a counter starts anew at the stand-in when its server goes away. Two clients can hold the same lock then,
-  so do not use one where that would do harm.
+- A lock or a counter starts anew at the stand-in when its server goes away, or refuses the client. Two clients can hold
+  the same lock then, so do not use one where that would do harm.
 
 **Load can move:**
 
@@ -230,7 +254,8 @@ This is why every entry should have a TTL.
 
 **What to watch:** `oxicache_log_up`, `oxicache_log_queued`, `oxicache_log_behind_seconds`,
 `oxicache_log_dropped_total` and `oxicache_log_foreign_total` in the [metrics](protocol.md#metrics). The last one
-grows if servers of different versions share a log.
+grows if servers of different versions share a log. `oxicache_snapshot_up` is 0 if a server runs without the snapshot
+it was to have.
 
 ## How it is tested
 

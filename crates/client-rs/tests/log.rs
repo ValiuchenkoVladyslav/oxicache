@@ -16,7 +16,7 @@ use oxicache_server::{Cache, Options};
 use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
 
-use common::{Line, Served, after_one, any, direct, lines, zones};
+use common::{Line, Served, after_one, any, direct, find_key, lines, zones};
 
 const HOUR: Duration = Duration::from_secs(3600);
 const TICK: Duration = Duration::from_millis(100);
@@ -29,6 +29,11 @@ struct Logged {
 
 impl Logged {
     fn start(broker: &Memory, name: &str, zone: &str) -> Self {
+        Self::taking("t", broker, name, zone)
+    }
+
+    /// One that takes that token.
+    fn taking(token: &str, broker: &Memory, name: &str, zone: &str) -> Self {
         let n = |n: usize| n.try_into().unwrap();
         let cache = Arc::new(Cache::new(n(4 << 20), n(2)));
         let settings = Settings {
@@ -40,7 +45,7 @@ impl Logged {
         };
         let starting = Starting::new(settings, name, zone).unwrap();
         let following = starting.follow(&cache, None).unwrap();
-        let opts = Options::new("t").log(Some(following.log()));
+        let opts = Options::new(token).log(Some(following.log()));
         let served = Served::bind(any(), name, zone, opts, cache);
         following.back();
         Self { served, following }
@@ -106,6 +111,63 @@ async fn a_change_in_one_zone_reaches_the_others() {
     assert_eq!(a.incr("n", 0).await.unwrap(), 5);
     a.del("n").await.unwrap();
     until_all_have::<i64>(&servers, "n", None).await;
+}
+
+/// One client is refused by a server that another one goes on using, so they change
+/// a key at different servers. Neither reads what the other has replaced, nor
+/// stores what it read before that. What is counted, each counts for itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clients_of_different_servers_read_no_old_value() {
+    let broker = Memory::new();
+    let servers = [("a-0", "t"), ("a-1", "other")]
+        .map(|(name, token)| Logged::taking(token, &broker, name, "a"));
+    let addrs = servers.each_ref().map(|s| s.served.addr());
+    let all = Cluster::builder(addrs, move |_, port| {
+        Tcp::new(if port == addrs[1].port() {
+            "other"
+        } else {
+            "t"
+        })
+    });
+    let all = all.connect().await.unwrap();
+    let some = Cluster::connect(addrs, "t").await.unwrap();
+    assert_eq!((all.live().len(), some.live().len()), (2, 1));
+    let key = find_key(|k| all.node_for(k) == "a-1");
+    let is_gone = async |c: &Cluster, key: &str| {
+        let start = Instant::now();
+        while c.get::<i64>(key).await.unwrap().is_some() {
+            assert!(start.elapsed() < Duration::from_secs(10), "{key}");
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    };
+    all.set(&key, 1).await.unwrap();
+    some.set(&key, 2).await.unwrap();
+    is_gone(&all, &key).await;
+    all.set(&key, 3).await.unwrap();
+    is_gone(&some, &key).await;
+
+    let Lease::Won(token) = some.get::<i64>(&key).lease(HOUR).await.unwrap() else {
+        panic!("it is gone");
+    };
+    some.set("last", 1).await.unwrap();
+    all.set(&key, 4).await.unwrap();
+    let start = Instant::now();
+    while servers[1].following.log().queued() > 0 {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    all.del("last").await.unwrap();
+    is_gone(&some, "last").await;
+    // That is after it in the log.
+    assert!(!some.set(&key, 3).lease(token).await.unwrap());
+    assert_eq!(all.get(&key).await.unwrap(), Some(4));
+
+    let count = find_key(|k| all.node_for(k) == "a-1" && k != key);
+    let lock = find_key(|k| all.node_for(k) == "a-1" && k != key && k != count);
+    for c in [&all, &some] {
+        assert_eq!(c.incr(&count, 1).await.unwrap(), 1);
+        assert!(c.set(&lock, 1).if_absent().await.unwrap(), "both have it");
+    }
 }
 
 /// Readers fill the cache from the data, and writers change that and delete the

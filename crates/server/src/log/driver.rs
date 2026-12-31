@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
 use oxicache_core::{epoch, flush_thread_cache};
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::time::{Instant, MissedTickBehavior, interval, sleep, timeout, timeout_at};
 use tokio::{join, select, try_join};
 use tracing::{error, info, warn};
@@ -55,12 +55,23 @@ async fn answer<T>(f: impl Future<Output = Result<T>>) -> Result<T> {
     timeout(ANSWER, f).await.unwrap_or(Err(Error::Timeout))
 }
 
-/// See [`Starting::check`](super::Starting::check).
+/// What a starting server knows of the snapshot that was left for it.
+#[derive(Clone, Copy)]
+pub enum Left {
+    /// There is none, or none that was kept with this log.
+    Nothing,
+    Snapshot(Marks),
+    /// It cannot get there. What it does not see, a later start may find.
+    Unseen,
+}
+
+/// See [`Starting::check`](super::Starting::check), and
+/// [`Starting::check_unseen`](super::Starting::check_unseen).
 pub async fn look<P: Provider>(
     p: &P,
     stamp: Stamp,
     retention: Duration,
-    marks: Option<Marks>,
+    snapshot: Left,
 ) -> Result<Option<Marks>> {
     let s = p.connect().await?;
     for of in Of::ALL {
@@ -70,8 +81,13 @@ pub async fn look<P: Provider>(
             return Err(another_version(of));
         }
     }
-    let Some(marks) = marks else {
-        return Ok(None);
+    let marks = match snapshot {
+        Left::Nothing => return Ok(None),
+        // Before it changes anything: a snapshot is good only while the last word is
+        // the "away" it was kept with, and no server is told later of what it wrote
+        // itself.
+        Left::Unseen => return s.announce(State::Back).await.map(|()| None),
+        Left::Snapshot(marks) => marks,
     };
     let empty = |why: &str| {
         warn!("starting empty: {why}");
@@ -79,12 +95,14 @@ pub async fn look<P: Provider>(
     };
     let mut states = States::default();
     states.read_all(&mut s.read(Of::State).await?).await?;
-    match states.of.get(&stamp.writer) {
-        Some(s) if s.state == State::Away && age(s.time) < retention => {}
+    let said = states.of.get(&stamp.writer);
+    match said.filter(|s| age(s.time) < retention).map(|s| s.state) {
+        Some(State::Away(snapshot)) if snapshot == marks.snapshot => {}
+        Some(State::Away(_)) => return empty("this server left a later snapshot than this one"),
         _ => return empty("the zone does not know this server to be away any more"),
     }
     // It lasts as long again: the entries have yet to be loaded.
-    s.announce(State::Away).await?;
+    s.announce(State::Away(marks.snapshot)).await?;
     for to in To::ALL {
         let mark = marks[to];
         let standing = match mark.next {
@@ -196,12 +214,13 @@ async fn session<P: Provider>(
             info!("invalidation log connected");
         }
     };
+    let belied = Notify::new();
     try_join!(
         keys(general, To::General, shared, ready),
         keys(zone, To::Zone, shared, ready),
-        states::<P>(state, shared, ready),
+        states::<P>(state, shared, ready, &belied),
         still_reading(send(&s, &shared.log, orders.clone())),
-        still_reading(announce(&s, shared, orders.clone())),
+        still_reading(announce(&s, shared, orders.clone(), &belied)),
         async { Err::<Infallible, _>(s.lost().await) },
     )
     .map(|(never, ..)| never)
@@ -352,13 +371,18 @@ impl States {
         self.of.insert(writer, Said { state, time, heard });
     }
 
+    /// What `writer` said, which is forgotten.
+    fn take(&mut self, writer: u64) -> Option<State> {
+        self.of.remove(&writer).map(|s| s.state)
+    }
+
     /// Whether what `me` stores for others is to be logged.
     pub fn log_fills(&self, me: u64, expires: Option<Duration>) -> bool {
         self.of.iter().any(|(&writer, s)| {
             writer != me
                 && match s.state {
                     State::Expired => false,
-                    State::Away => expires.is_none_or(|most| age(s.time) < most + SKEW),
+                    State::Away(_) => expires.is_none_or(|most| age(s.time) < most + SKEW),
                     // Read long after it was written, it is over.
                     State::Back => {
                         s.heard.elapsed() < AFTER_BACK && age(s.time) < AFTER_BACK + SKEW
@@ -405,11 +429,13 @@ impl States {
     }
 }
 
-/// Keep [`Log::fills`](super::Log::fills) as the state log says.
+/// Keep [`Log::fills`](super::Log::fills) as the state log says, and notify `belied`
+/// when that has this server be away.
 async fn states<P: Provider>(
     mut reading: impl Reading,
     shared: &Shared,
     ready: impl Fn(),
+    belied: &Notify,
 ) -> Result<Infallible> {
     let me = shared.stamp;
     let expires = (!P::EXPIRES).then_some(shared.retention);
@@ -439,6 +465,9 @@ async fn states<P: Provider>(
                 if told != fills {
                     info!(fills, "logging fills: changed");
                     told = fills;
+                }
+                if let Some(State::Away(_)) = states.take(me.writer) {
+                    belied.notify_one();
                 }
                 if let Some(ready) = ready.take() {
                     ready();
@@ -526,11 +555,14 @@ async fn send(
     }
 }
 
-/// Tell the zone what this server is to say.
+/// Tell the zone what this server is to say. That it is back is said again when it is
+/// `belied`: by one of its name that stopped only now, or by brokers that lost it. The
+/// snapshot of that "away" would pass for a good one.
 async fn announce(
     s: &impl Session,
     shared: &Shared,
     mut orders: watch::Receiver<Orders>,
+    belied: &Notify,
 ) -> Result<Infallible> {
     loop {
         let say = orders.borrow_and_update().say;
@@ -540,8 +572,13 @@ async fn announce(
             answer(s.announce(state)).await?;
             shared.change(|p| p.said = say);
         }
-        if orders.changed().await.is_err() {
-            std::future::pending::<()>().await;
+        select! {
+            changed = orders.changed() => if changed.is_err() {
+                std::future::pending::<()>().await;
+            },
+            () = belied.notified() => if say == Some(State::Back) {
+                shared.change(|p| p.said = None);
+            },
         }
     }
 }

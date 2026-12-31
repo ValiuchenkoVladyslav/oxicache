@@ -1,7 +1,8 @@
 //! The io_uring parts the worker loop ([`crate::worker`]) is built on: a
 //! ring set up for one thread, a ring of provided buffers that multishot
 //! receives fill, and the input buffer a connection keeps a partial request
-//! in. Everything `unsafe` about buffers the kernel writes into lives here.
+//! or a chunked body in. Everything `unsafe` about buffers the kernel writes
+//! into lives here.
 
 use std::io;
 use std::ptr::NonNull;
@@ -150,6 +151,10 @@ struct Mapping {
     len: usize,
 }
 
+// SAFETY: the memory is this mapping's alone, as a `Box`'s is, and any thread
+// may use it.
+unsafe impl Send for Mapping {}
+
 impl Mapping {
     fn new(len: usize) -> io::Result<Self> {
         // SAFETY: a fresh anonymous mapping; no existing memory is affected.
@@ -204,14 +209,15 @@ impl Drop for Mapping {
     }
 }
 
-/// A connection's input buffer: received bytes not consumed yet. On the
-/// heap while it is small. Once a large request needs more than
-/// [`INPUT_MAP_MIN`], it moves to an anonymous mapping of its own, grown
-/// with `mremap` and unmapped as soon as it is no longer needed. A heap
-/// buffer grown step by step to a large request's size leaves every step
-/// it outgrew resident in its thread's arena (the allocator keeps freed
-/// memory, see `tune_allocator`), about the request's size again; a
-/// mapping grows without copying and leaves nothing behind.
+/// A connection's input buffer: received bytes not consumed yet, or what a
+/// chunked body decodes to. On the heap while it is small. Once a large
+/// request needs more than [`INPUT_MAP_MIN`], it moves to an anonymous
+/// mapping of its own, grown with `mremap` and unmapped as soon as it is no
+/// longer needed. A heap buffer grown step by step to a large request's size
+/// leaves every step it outgrew resident in its thread's arena (the
+/// allocator keeps freed memory, see `tune_allocator`), about the request's
+/// size again; a mapping grows without copying and leaves nothing behind.
+/// The kernel may refuse one, which costs this connection and no other.
 pub(crate) struct InputBuf(Repr);
 
 enum Repr {
@@ -239,6 +245,12 @@ fn map_len(want: usize) -> usize {
     let len = want.next_multiple_of(PAGE);
     assert!(len <= INPUT_MAP_MAX, "input buffer of {want} bytes");
     len
+}
+
+/// `e`, naming the `len` bytes the kernel refused.
+#[cold]
+fn refused(len: usize, e: &io::Error) -> io::Error {
+    io::Error::new(e.kind(), format!("a buffer of {len} bytes: {e}"))
 }
 
 impl Default for InputBuf {
@@ -275,17 +287,23 @@ impl InputBuf {
     }
 
     /// Make room for at least `additional` more bytes, growing to at least
-    /// twice the current size if it must grow.
-    pub fn reserve(&mut self, additional: usize) {
+    /// twice the current size if it must grow. If the kernel refuses the
+    /// memory of a mapping, the bytes are all still there.
+    #[inline]
+    pub fn reserve(&mut self, additional: usize) -> io::Result<()> {
         if self.spare() >= additional {
-            return;
+            return Ok(());
         }
+        self.grow(additional)
+    }
+
+    fn grow(&mut self, additional: usize) -> io::Result<()> {
         let len = self.len();
         match &mut self.0 {
             Repr::Heap(b) if len + additional <= INPUT_MAP_MIN => b.reserve(additional),
             Repr::Heap(b) => {
-                let cap = (len + additional).max(2 * b.capacity());
-                let map = Mapping::new(map_len(cap)).expect("map an input buffer");
+                let cap = map_len((len + additional).max(2 * b.capacity()));
+                let map = Mapping::new(cap).map_err(|e| refused(cap, &e))?;
                 // SAFETY: a fresh mapping of at least `len` bytes, disjoint
                 // from `b`.
                 unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), map.ptr.as_ptr(), len) };
@@ -308,15 +326,17 @@ impl InputBuf {
                 }
                 if map.len - len < additional {
                     let cap = map_len((len + additional).max(2 * map.len));
-                    map.grow(cap).expect("grow an input buffer");
+                    map.grow(cap).map_err(|e| refused(cap, &e))?;
                 }
             }
         }
+        Ok(())
     }
 
-    /// Append `data`.
-    pub fn extend_from_slice(&mut self, data: &[u8]) {
-        self.reserve(data.len());
+    /// Append `data`, or nothing if there is no memory for it (see
+    /// [`reserve`](Self::reserve)).
+    pub fn extend_from_slice(&mut self, data: &[u8]) -> io::Result<()> {
+        self.reserve(data.len())?;
         match &mut self.0 {
             Repr::Heap(b) => b.extend_from_slice(data),
             Repr::Map { map, end, .. } => {
@@ -332,6 +352,7 @@ impl InputBuf {
                 *end += data.len() as u32;
             }
         }
+        Ok(())
     }
 
     /// Where the room after the bytes starts, for the kernel to write
@@ -644,12 +665,12 @@ mod tests {
             .map(|i| (i % 251) as u8)
             .collect();
         let (head, tail) = data.split_at(1000);
-        b.extend_from_slice(head);
+        b.extend_from_slice(head).unwrap();
         assert!(matches!(b.0, Repr::Heap(_)));
         let mut off = 0;
         while off < tail.len() {
             let n = (tail.len() - off).min(INPUT_MAP_MIN / 3 + 7);
-            b.reserve(n);
+            b.reserve(n).unwrap();
             assert!(b.spare() >= n);
             // SAFETY: `reserve` made room for `n` bytes there.
             unsafe {
@@ -663,7 +684,7 @@ mod tests {
         b.consume(INPUT_MAP_MIN, 32 << 10);
         assert!(b[..] == data[INPUT_MAP_MIN..]);
         // Growing again moves the bytes to the front first.
-        b.extend_from_slice(&data);
+        b.extend_from_slice(&data).unwrap();
         assert_eq!(b.len(), 5 * INPUT_MAP_MIN);
         assert!(b[..2 * INPUT_MAP_MIN] == data[INPUT_MAP_MIN..]);
         assert!(b[2 * INPUT_MAP_MIN..] == data[..]);

@@ -5,17 +5,20 @@ mod common;
 
 use std::collections::BTreeSet;
 use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use oxicache_client::{Batch, Bucket, Builder, Cluster, Error, Expiry, Failover, Tcp, Tls};
 use oxicache_server::{Options, Server};
-use oxicache_wire::Status;
+use oxicache_wire::{Op, Status};
+use tokio::io::AsyncWriteExt;
 
 use common::{
-    CA_PEM, Served, addr_of, after_one, alike, any, cache, direct, find_key, frame, listen, opts,
-    read_request, refused, scripted, serve, serve_at, servers, tls_opts, trusting, who,
+    CA_PEM, Line, Served, addr_of, after_one, alike, any, cache, direct, find_key, frame, lines,
+    listen, opts, read_request, refused, scripted, serve, serve_at, servers, taking, tls_opts,
+    trusting, until, who,
 };
 
 /// A cluster that drops a server after one failure and retries it after
@@ -294,21 +297,41 @@ async fn a_batch_of_one_server_s_keys_goes_to_that_server() {
     assert_eq!(c.owner(&key), addrs[1]);
 }
 
+/// Keys enough for each of a few servers to have some.
+fn many() -> Vec<String> {
+    (0..60).map(|i| format!("item:{i}")).collect()
+}
+
+/// A GET for each of `keys`: what is stored there, or for those that `is_lost`
+/// says so of the error of their server, which is `why`.
+async fn read(c: &Cluster, keys: &[String], is_lost: &[bool], why: fn(&Error) -> bool) {
+    assert!(is_lost.contains(&false));
+    let mut b = Batch::new();
+    let slots: Vec<_> = keys.iter().map(|k| b.get::<u32>(k)).collect();
+    let out = c.batch(b).await.unwrap();
+    assert_eq!(out.len(), keys.len());
+    for (i, (slot, is_lost)) in slots.into_iter().zip(is_lost).enumerate() {
+        match (out.get(slot), out.status(i)) {
+            (Err(e), None) if *is_lost && why(&e) => {}
+            (Ok(Some(n)), Some(Status::Ok)) if !is_lost => assert_eq!(n, i as u32),
+            got => panic!("{}, lost: {is_lost}: {got:?}", keys[i]),
+        }
+    }
+}
+
 #[tokio::test]
-async fn a_batch_fails_while_one_of_its_servers_is_down_and_moves_on_after() {
+async fn a_batch_loses_what_a_server_that_is_down_has_and_moves_on_after() {
     let (mut servers, addrs) = servers(3);
     let c = cluster(&addrs, Duration::from_secs(30)).await;
-    let dying = servers.remove(0);
-    let gone = dying.stop().await;
-    let keys: Vec<String> = (0..60).map(|i| format!("item:{i}")).collect();
-    assert!(keys.iter().any(|k| c.owner(k) == gone));
-
-    let mut b = Batch::new();
-    for k in &keys {
-        b.get::<u32>(k);
+    let keys = many();
+    for (i, k) in keys.iter().enumerate() {
+        c.set(k, i as u32).await.unwrap();
     }
-    let err = c.batch(b).await.unwrap_err();
-    assert!(matches!(err, Error::Io(_) | Error::Closed), "{err}");
+    let gone = servers.remove(0).stop().await;
+    let is_lost: Vec<_> = keys.iter().map(|k| c.owner(k) == gone).collect();
+    assert!(is_lost.contains(&true));
+    let is_down = |e: &Error| matches!(e, Error::Io(_) | Error::Closed);
+    read(&c, &keys, &is_lost, is_down).await;
     assert_eq!(c.live_addrs(), addrs[1..]);
 
     // With the server out of the ring the same batch is served by the two
@@ -316,9 +339,108 @@ async fn a_batch_fails_while_one_of_its_servers_is_down_and_moves_on_after() {
     let mut b = Batch::new();
     let slots: Vec<_> = keys.iter().map(|k| b.get::<u32>(k)).collect();
     let out = c.batch(b).await.unwrap();
-    for s in slots {
-        assert_eq!(out.get(s).unwrap(), None);
+    for (i, slot) in slots.into_iter().enumerate() {
+        let kept = (!is_lost[i]).then_some(i as u32);
+        assert_eq!(out.get(slot).unwrap(), kept);
     }
+}
+
+/// The error of an item is the one that a call of its own would have had, and
+/// says as much.
+#[tokio::test]
+async fn an_item_has_the_error_of_its_server() {
+    let refusing = scripted(|mut socket| async move {
+        let addr = socket.local_addr().unwrap();
+        while let Some((op, _)) = read_request(&mut socket).await {
+            let reply = match Op::from_u8(op).unwrap() {
+                Op::Auth => who(addr),
+                Op::Ping => frame(Status::Ok, b""),
+                _ => frame(Status::TooLarge, b"no room"),
+            };
+            socket.write_all(&reply).await.unwrap();
+        }
+    })
+    .await;
+    let real = serve();
+    let c = cluster(&[real.addr(), refusing], Duration::from_secs(30)).await;
+    let keys = many();
+    let is_lost: Vec<_> = keys.iter().map(|k| c.owner(k) == refusing).collect();
+    assert!(is_lost.contains(&true));
+    let on = direct(real.addr()).await;
+    for (i, k) in keys.iter().enumerate() {
+        on.set(k, i as u32).await.unwrap();
+    }
+    let why = |e: &Error| matches!(e, Error::Status { status: Status::TooLarge, message } if message == "no room");
+    read(&c, &keys, &is_lost, why).await;
+}
+
+/// One that hangs is waited for, once, and then costs what it has.
+#[tokio::test]
+async fn a_batch_loses_what_a_silent_server_has() {
+    let (_servers, addrs) = servers(3);
+    let (vias, sets) = lines(&addrs).await;
+    let silence = Duration::from_millis(300);
+    let c = Cluster::builder(vias, move |_, _| Tcp::new("t").silence(silence));
+    let c = c.connect().await.unwrap();
+    let keys = many();
+    for (i, k) in keys.iter().enumerate() {
+        c.set(k, i as u32).await.unwrap();
+    }
+    sets[0].send_replace(Line::Hung);
+    let is_lost: Vec<_> = keys.iter().map(|k| c.owner(k) == addrs[0]).collect();
+    assert!(is_lost.contains(&true));
+    let start = std::time::Instant::now();
+    read(&c, &keys, &is_lost, |e| matches!(e, Error::Closed)).await;
+    assert!(start.elapsed() >= silence);
+}
+
+/// Nobody answered anything: that is a failure of the call, the first there was.
+#[tokio::test]
+async fn a_batch_fails_if_all_of_its_servers_do() {
+    let (servers, addrs) = servers(3);
+    let c = cluster(&addrs, Duration::from_secs(30)).await;
+    let keys = many();
+    let owners: BTreeSet<_> = keys.iter().map(|k| c.owner(k)).collect();
+    assert_eq!(owners.len(), 3);
+    for s in servers {
+        s.stop().await;
+    }
+    let mut b = Batch::new();
+    for k in &keys {
+        b.get::<u32>(k);
+    }
+    let err = c.batch(b).await.unwrap_err();
+    assert!(matches!(err, Error::Io(_) | Error::Closed), "{err}");
+}
+
+/// The server at an address is another one by now, and with that its zone is
+/// down: there is no other to send its share to. What the first had is in hand.
+#[tokio::test]
+async fn a_batch_loses_what_has_no_server_left() {
+    let (mut servers, addrs) = servers(2);
+    let failover = Failover {
+        min_up: NonZeroUsize::new(2).unwrap(),
+        ..after_one(Duration::from_secs(30))
+    };
+    let c = alike(&addrs[..]).failover(failover);
+    let c = c.connect().await.unwrap();
+    let keys = many();
+    for (i, k) in keys.iter().enumerate() {
+        c.set(k, i as u32).await.unwrap();
+    }
+    let is_lost: Vec<_> = keys.iter().map(|k| c.owner(k) == addrs[1]).collect();
+    assert!(is_lost.contains(&true));
+    let gone = servers.remove(1).stop().await;
+    let _another = serve_at(gone, "b");
+    read(&c, &keys, &is_lost, |e| matches!(e, Error::Identity(_))).await;
+
+    // Now there is nobody for any of them.
+    let mut b = Batch::new();
+    for k in &keys {
+        b.get::<u32>(k);
+    }
+    let err = c.batch(b).await.unwrap_err();
+    assert!(matches!(err, Error::Identity(_)), "{err}");
 }
 
 #[tokio::test]
@@ -376,12 +498,70 @@ async fn a_cluster_with_nothing_up_does_not_connect() {
 }
 
 #[tokio::test]
-async fn a_token_one_server_refuses_fails_the_cluster() {
-    let good = serve();
-    let picky = serve();
-    let addrs = vec![good.addr(), picky.addr()];
+async fn a_token_every_server_refuses_fails_the_cluster() {
+    let (_servers, addrs) = servers(2);
     let err = Cluster::connect(&addrs, "wrong").await.unwrap_err();
     assert!(refused(&err, Status::Unauthorized), "{err}");
+}
+
+/// It is as if that one were down: the others have its keys until it takes the
+/// token.
+#[tokio::test]
+async fn a_client_starts_without_a_server_that_refuses_its_token() {
+    let (_servers, mut addrs) = servers(2);
+    let picky = Served::bind_with(any(), "a", taking("other"));
+    addrs.insert(0, picky.addr());
+    let start = Instant::now();
+    let c = cluster(&addrs, Duration::from_millis(50)).await;
+    // Which is what it would wait for one that says nothing.
+    assert!(start.elapsed() < Duration::from_secs(2));
+    assert_eq!(c.live_addrs(), addrs[1..]);
+    for i in 0..60 {
+        let key = format!("key:{i}");
+        c.set(&key, i).await.unwrap();
+        assert_eq!(c.get(&key).await.unwrap(), Some(i));
+    }
+    let addr = picky.stop().await;
+    let _right = serve_at(addr, "a");
+    until(|| c.live().len() == 3).await;
+    assert_eq!(c.live_addrs(), addrs);
+    c.set(key_on(&c, addr), 1).await.unwrap();
+}
+
+/// A client with the other token goes on using that server, and nothing would tell
+/// it what was changed at the others.
+#[tokio::test]
+async fn a_server_that_refuses_the_token_is_an_error_without_a_log() {
+    let without = |token: &str| Served::bind_with(any(), "a", Options::new(token));
+    let picky = Served::bind_with(any(), "a", taking("other"));
+    // Not even if only one has none.
+    for good in [[without("t"), without("t")], [serve(), without("t")]] {
+        let addrs = [good[0].addr(), picky.addr(), good[1].addr()];
+        let err = Cluster::connect(addrs, "t").await.unwrap_err();
+        assert!(refused(&err, Status::Unauthorized), "{err}");
+    }
+}
+
+/// Where too few are left, that they refuse the token is the error, and not that
+/// others are down. And without a policy there is no doing without a server.
+#[tokio::test]
+async fn a_refused_token_is_the_error_if_too_few_servers_are_left() {
+    let (good, down) = (serve(), serve().stop().await);
+    let picky = Served::bind_with(any(), "a", taking("other"));
+    let err = Cluster::connect([down, picky.addr()], "t")
+        .await
+        .unwrap_err();
+    assert!(refused(&err, Status::Unauthorized), "{err}");
+    let both = [good.addr(), picky.addr()];
+    let two = Failover {
+        min_up: 2.try_into().unwrap(),
+        ..Failover::default()
+    };
+    for policy in [Some(two), None] {
+        let c = alike(both).failover(policy).connect().await;
+        let err = c.map(drop).unwrap_err();
+        assert!(refused(&err, Status::Unauthorized), "{policy:?}: {err}");
+    }
 }
 
 #[tokio::test]
@@ -465,7 +645,7 @@ async fn a_ping_finds_a_dropped_server_before_its_retry_is_due() {
 }
 
 #[tokio::test]
-async fn the_servers_a_failed_batch_did_reach_keep_their_share() {
+async fn the_servers_a_batch_did_reach_keep_their_share() {
     let (mut servers, addrs) = servers(2);
     let c = cluster(&addrs, Duration::from_secs(30)).await;
     let dying = servers.remove(0);
@@ -483,10 +663,12 @@ async fn the_servers_a_failed_batch_did_reach_keep_their_share() {
         .collect();
     assert!(!mine.is_empty());
     let mut b = Batch::new();
-    for (i, k) in keys.iter().enumerate() {
-        b.set(k, i as u32).unwrap();
-    }
-    c.batch(b).await.unwrap_err();
+    let sets = keys.iter().zip(0u32..).map(|(k, i)| b.set(k, i).unwrap());
+    let sets: Vec<_> = sets.collect();
+    let out = c.batch(b).await.unwrap();
+    // The slots say which were made.
+    let made = (0..keys.len()).filter(|&i| out.get(sets[i]).is_ok());
+    assert!(made.eq(mine.iter().map(|(i, _)| *i)));
     // The server that was up wrote its share of the batch: a failure
     // somewhere else does not cut its request short.
     let live = direct(addrs[1]).await;

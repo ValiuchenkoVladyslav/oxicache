@@ -518,6 +518,10 @@ async fn is_back(node: Arc<Node>, failover: Option<Failover>) -> bool {
 /// that one said; the others fail as before, with the key gone. If no server
 /// could be reached, it is not: repeat an update that failed.
 ///
+/// A [`batch`](Self::batch) loses what a server that failed has of it, and no more:
+/// each of those items has the error in its slot, updates too, and the call fails
+/// only if no server answered.
+///
 /// A server that gives no name and zone is refused, and so is one that says it
 /// is in another zone than it is listed in, and two that go by one name: none of
 /// them is used until that changes. (One server given under two addresses is
@@ -550,7 +554,8 @@ impl Builder {
     /// What to do with a server that cannot be reached, instead of the
     /// default [`Failover`]. `None` keeps every server in the ring however
     /// it behaves, and the client in its home zone: a key then always goes to its
-    /// own server and a failure is the call's error, never a move. (With a
+    /// own server and a failure is the call's error, never a move; and a server that
+    /// refuses the token is an error at the start. (With a
     /// [`Dns`] every connection failure then looks the name up again.)
     pub fn failover(mut self, policy: impl Into<Option<Failover>>) -> Self {
         self.failover = policy.into();
@@ -571,9 +576,17 @@ impl Builder {
     /// Connect to the servers of the home zone, or if that is down, of the first
     /// zone that is up, and authenticate. The others are not held up for longer
     /// than 2 s by a server that is down or late: it counts as failed, and joins
-    /// when it answers. But a refused token (or a server that does not speak the
-    /// protocol, or is listed in the wrong zone) fails here, and so does having
-    /// no zone up at all, after 10 s at most if there is only one.
+    /// when it answers. Having no zone up at all fails here, after 10 s at most if
+    /// there is only one.
+    ///
+    /// A server that refuses the token (or does not speak the protocol, or is
+    /// listed in the wrong zone) counts as down as well, if all servers of the zone
+    /// that answer have an invalidation log. Other clients may go on using it, and
+    /// without a log they would read there what this one has replaced elsewhere. So
+    /// then it fails the zone, and here if no other zone is up. It always does with
+    /// a [`failover`](Self::failover) of `None`, and so do servers of different zones
+    /// if the zone was given no name. What is refused is only logged, by the
+    /// `tracing` feature; [`Cluster::live`] has the servers in use.
     ///
     /// An address that is not `host:port`, a zone without servers, one whose name
     /// cannot be one or is listed twice, and a [`home`](Self::home) that is not listed are an
@@ -646,7 +659,8 @@ impl Inner {
             1 => OPEN_TIMEOUT,
             _ => JOIN_TIMEOUT,
         };
-        let mut why = None;
+        let is_strict = self.common.failover.is_none();
+        let mut why: Option<Error> = None;
         for to in self.order() {
             let zone = &self.zones[to];
             match zone.call_up(patience, JOIN_TIMEOUT, true).await {
@@ -654,8 +668,11 @@ impl Inner {
                     self.set(to);
                     return Ok(());
                 }
-                // It would not be better in the next one.
-                Err(e) if is_wrong(&e) => return Err(e),
+                // It would not be better in the next one. Nor is a mistake passed over
+                // without a policy.
+                Err(e) if is_own(&e) || is_strict && is_wrong(&e) => return Err(e),
+                // What waiting does not put right is what to tell.
+                Err(e) if is_wrong(&e) && !why.as_ref().is_some_and(is_wrong) => why = Some(e),
                 Err(e) => _ = why.get_or_insert(e),
             }
             if to != self.home {
@@ -671,11 +688,12 @@ impl Inner {
 /// Whether an error is about how the cluster is set up, and not about servers
 /// that are down.
 fn is_wrong(e: &Error) -> bool {
-    match e {
-        Error::Io(e) => e.kind() == ErrorKind::InvalidInput,
-        Error::Identity(_) => true,
-        e => is_stranger(e),
-    }
+    matches!(e, Error::Identity(_)) || is_own(e) || is_stranger(e)
+}
+
+/// Whether it is about what this client was given, whatever the servers are.
+fn is_own(e: &Error) -> bool {
+    matches!(e, Error::Io(e) if e.kind() == ErrorKind::InvalidInput)
 }
 
 /// Whether a server refuses the token, or does not speak the protocol.

@@ -10,16 +10,20 @@
  */
 import type { Server } from "./addr.js";
 import { type Change, type Discovery, lookup, Watcher } from "./discovery.js";
-import { type Failover, Member, type OpenServer } from "./member.js";
+import {
+  type Failover,
+  isStranger,
+  Member,
+  type OpenServer,
+} from "./member.js";
 import { Ring } from "./ring.js";
 import {
   ClosedError,
   type Compression,
   IdentityError,
   NoZoneError,
-  StatusError,
 } from "./transport.js";
-import { DecodeError, type ServerId } from "./wire.js";
+import type { ServerId } from "./wire.js";
 
 /** A server with a place on its zone's ring. */
 export interface Seat extends ServerId {
@@ -61,17 +65,6 @@ export interface Patience {
   readonly graceMs: number;
 }
 
-/** Whether an error is about how the cluster is set up, and not about servers
- * that are down: a token that one refuses is not weather, nor is an answer that
- * is not the protocol's (another port, say), nor what `open` refuses to try. */
-export function isWrong(e: unknown): boolean {
-  return (
-    e instanceof StatusError ||
-    e instanceof DecodeError ||
-    e instanceof RangeError
-  );
-}
-
 export class Zone {
   view: View = NOBODY;
   /** Members with a connection to close that are not in the view: joining it,
@@ -83,7 +76,7 @@ export class Zone {
   private settling: Promise<void> | null = null;
   /** Why servers are not used that say who they are. */
   private refused = new Set<string>();
-  /** The same, and of those that do not say it: what was logged. */
+  /** The same, and {@link Member.refusal} of the others: what was logged. */
   private logged = new Set<string>();
   /** Asked when a server is dropped: it may be elsewhere now. */
   private watcher: Watcher | null = null;
@@ -95,6 +88,8 @@ export class Zone {
   private known: readonly Server[] = [];
   /** How many times it was left: what was begun before is of no use. */
   private left = 0;
+  /** Whether it was given a name. */
+  private readonly isNamed: boolean;
   /** That of the first transport to open with one: it is the same codec in
    * all that have it. */
   compression: Compression | undefined;
@@ -105,7 +100,9 @@ export class Zone {
     public name: string | null,
     private readonly source: Source,
     private readonly common: Common,
-  ) {}
+  ) {
+    this.isNamed = name !== null;
+  }
 
   /** How many servers it has, those that are down included; of one that is not
    * in use, how many are listed. */
@@ -193,15 +190,38 @@ export class Zone {
     this.watcher?.hurry();
   }
 
+  /** Whether nothing is left to log of why `m` cannot be used. */
+  isToldOf(m: Member): boolean {
+    return m.refusal === null || this.logged.has(m.refusal);
+  }
+
+  /**
+   * Whether a client may start without those of the servers that refuse it, or that
+   * it refuses.
+   *
+   * Others may go on using them, as they have another token or a list of their own.
+   * The two then change a key at different servers, and with a log each server hears
+   * of what was changed at the other. Without one it could go on answering with an
+   * old value. Of one that is used without being asked ({@link Member.ready}) it is
+   * not known whether it has one; those still `waiting` are not used yet.
+   */
+  private canDoWithout(waiting: ReadonlySet<Member>): boolean {
+    const isUnused = (m: Member) => !m.isUp || waiting.has(m);
+    return (
+      this.common.failover !== null &&
+      this.view.members.every((m) => m.identity?.hasLog ?? isUnused(m))
+    );
+  }
+
   /**
    * Connect to the servers, if the zone is not in use, and find out whether each
    * is there; an error if too few are for the zone to be up. One that is not up
    * by then is not used until it answers.
    *
-   * A server that refuses the token, or does not speak the protocol, or is not of
-   * this zone, is one that is not used. But not at the `start`: it is then the
-   * error. And then a server whose name is known is not asked where it takes no
-   * connection ({@link Member.ready}).
+   * Nor is a server that refuses the token, or does not speak the protocol, or is
+   * not of this zone. But at the `start` of a client that is the error, unless it
+   * {@link canDoWithout}. And then a server whose name is known is not asked where
+   * it takes no connection ({@link Member.ready}).
    */
   async callUp({ ms, graceMs }: Patience, start = false): Promise<void> {
     const begun = performance.now();
@@ -215,7 +235,10 @@ export class Zone {
     const { members } = this.view;
     const { minUp } = this;
     const waiting = new Set(members);
+    // The first of a server that is down, and of one that is there but cannot be
+    // used.
     let failure: { e: unknown } | null = null;
+    let wrong: { e: unknown } | null = null;
     let up = 0;
     let done = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -226,6 +249,11 @@ export class Zone {
         timer = setTimeout(resolve, Math.max(0, left));
       };
       wait(ms);
+      const next = () => {
+        // Else what the others answer changes nothing.
+        const goesOn = !start || wrong === null || this.canDoWithout(waiting);
+        if (waiting.size === 0 || !goesOn) resolve();
+      };
       for (const m of members) {
         const asked = start ? m.ready() : m.ping();
         asked.then(
@@ -234,16 +262,19 @@ export class Zone {
             // Also when nobody waits for it any more.
             if (m.answered() || done) this.common.onNews();
             up++;
-            if (waiting.size === 0) resolve();
-            else if (up === minUp) wait(graceMs);
+            if (done) return;
+            if (up === minUp) wait(graceMs);
+            next();
           },
           (e) => {
             if (done) return;
-            if (start && isWrong(e)) reject(e);
+            // What `open` refuses to try is for the caller to put right.
+            if (start && e instanceof RangeError) reject(e);
             m.startDown(this.common.failover);
             waiting.delete(m);
-            failure ??= { e };
-            if (waiting.size === 0) resolve();
+            if (isStranger(e)) wrong ??= { e };
+            else failure ??= { e };
+            next();
           },
         );
       }
@@ -257,11 +288,17 @@ export class Zone {
     if (left !== this.left) throw new ClosedError();
     for (const m of waiting) m.startDown(this.common.failover);
     await this.settle();
+    let isGood = up > 0 && this.isUp;
     if (start) {
-      const why = members.flatMap((m) => this.misfit(m) ?? [])[0];
-      if (why !== undefined) throw new IdentityError(why);
+      const misfit = members.flatMap((m) => this.misfit(m) ?? [])[0];
+      if (misfit !== undefined) wrong ??= { e: new IdentityError(misfit) };
+      // Without a name the zone is that of the first server to be up, and which one
+      // that is differs from client to client.
+      const isSure = this.isNamed || misfit === undefined;
+      isGood &&= wrong === null || (isSure && this.canDoWithout(waiting));
     }
-    if (up > 0 && this.isUp) return;
+    if (isGood) return;
+    if (wrong !== null) throw (wrong as { e: unknown }).e;
     if (this.refused.size > 0) throw this.whyNot();
     if (failure !== null) throw (failure as { e: unknown }).e;
     if (up > 0) throw new NoZoneError();
@@ -402,12 +439,10 @@ export class Zone {
     ];
     const named = new Map<string, Member[]>();
     const refused = new Set<string>();
-    const nameless = new Set<string>();
+    const strangers = new Set<string>();
     for (const m of members) {
-      if (m.who === null) {
-        if (m.refusal !== null) nameless.add(m.refusal);
-        continue;
-      }
+      if (m.refusal !== null) strangers.add(m.refusal);
+      if (m.who === null) continue;
       const why = this.misfit(m);
       if (why !== null) {
         refused.add(why);
@@ -429,7 +464,7 @@ export class Zone {
       for (const m of fresh) this.letGo(m);
       return;
     }
-    const toLog = refused.union(nameless);
+    const toLog = refused.union(strangers);
     for (const why of toLog.difference(this.logged))
       console.error(`oxicache: ${why}`);
     this.logged = toLog;

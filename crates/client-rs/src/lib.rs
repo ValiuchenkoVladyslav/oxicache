@@ -29,10 +29,13 @@
 //! let mut b = Batch::new();
 //! let user = b.get::<User>("user:7");
 //! let hits = b.get::<u64>("hits:7");
-//! b.set("seen:7", true)?;
-//! b.set_ex("lock:7", 1, Duration::from_millis(500))?;
+//! let seen = b.set("seen:7", true)?;
+//! let lock = b.set_ex("lock:7", 1, Duration::from_millis(500))?;
 //! let out = c.batch(b).await?;
 //! let (user, hits) = (out.get(user)?, out.get(hits)?);  // Option<User>, Option<u64>
+//! // A write can fail by itself too.
+//! out.get(seen)?;
+//! out.get(lock)?;
 //! ```
 //!
 //! `get` and `set` hand back a [`Get`] and a [`Set`]: builders whose
@@ -42,9 +45,10 @@
 //! A [`Batch`] hands out a typed [`Slot`] per item; the [`Outcome`] answers
 //! each slot as the standalone call would (`Option<V>` for a get, `()` for
 //! a set, `bool` for a del, an add, an expire or a persist, `Option<V>` for
-//! a getdel, `Option<Expiry>` for a ttl, `i64` for an incr or a decr) or with that item's
-//! own error, so one refused
-//! item does not hide the others.
+//! a getdel, `Option<Expiry>` for a ttl, `i64` for an incr or a decr) or with that
+//! item's own error, so one refused item does not hide the others. Nor does a
+//! server that fails: its items have that error, and the call fails only if no
+//! server answered. So look at every slot, those of writes too.
 //!
 //! [`Builder::compress_above`] has values longer than a threshold stored
 //! LZ4-compressed. Compressed values are recognised and read by every
@@ -61,14 +65,16 @@
 //! A lost connection (server idle timeout or restart, or the network) is
 //! reconnected lazily by the next call, which re-authenticates and re-issues
 //! the in-flight calls once: every call not yet written, and the reads (get,
-//! ttl, ping) that were, unless the server had fallen silent. A set, add, del,
-//! getdel, expire, persist, incr, decr, lease get or set, or batch that may
-//! have reached the server fails with [`Error::Closed`] instead, since
-//! repeating it could change its answer (a del that removed the key would
-//! report it absent) or undo a newer write. A connect that takes longer than
-//! 5 s ([`Tcp::connect_timeout`]) has failed, and so has one whose token the
-//! server refuses, or that finds a server of another protocol: any of it may be
-//! put right without this client. Failed attempts back off from 100 ms to 5 s.
+//! ttl, ping, and a batch of nothing but gets and ttls) that were, unless the
+//! server had fallen silent. A set, add, del, getdel, expire, persist, incr,
+//! decr, lease get or set, or any other batch that may have reached the server
+//! fails with [`Error::Closed`] instead, since repeating it could change its
+//! answer (a del that removed the key would report it absent) or undo a newer
+//! write. In a cluster this goes for each server's share of a batch by itself. A
+//! connect that takes longer than 5 s ([`Tcp::connect_timeout`]) has failed, and
+//! so has one whose token the server refuses, or that finds a server of another
+//! protocol: any of it may be put right without this client. Failed attempts back
+//! off from 100 ms to 5 s.
 //! Status, encoding and decoding errors are the call's alone; the connection
 //! stays.
 //!
@@ -534,9 +540,10 @@ pub(crate) struct Client {
     inner: Arc<Inner>,
 }
 
-/// Why a connection ended or a connect + AUTH failed, in a form every call
-/// it fails can be handed (an [`Error`] is not `Clone`).
-#[derive(Clone)]
+/// Why a connection ended or a connect + AUTH failed, or a server its share of a
+/// batch, in a form every call or item it fails can be handed (an [`Error`] is
+/// not `Clone`).
+#[derive(Clone, Debug)]
 enum Failure {
     Io(std::io::ErrorKind, String),
     /// EOF, reset, or a hang-up before AUTH was answered.
@@ -551,17 +558,21 @@ enum Failure {
     /// The server takes the token but does not say who it is. It may be
     /// replaced by one that does.
     Identity(String),
+    /// There was no server to send an item of a batch to.
+    NoZone,
 }
 
 impl Failure {
-    /// Every error AUTH can produce; the others are of other requests, and
-    /// read as a hang-up.
+    /// Every error AUTH can produce, and a server's share of a batch; the others
+    /// are of other requests, and read as a hang-up.
     fn of(err: Error) -> Self {
         match err {
             Error::Io(e) => Self::Io(e.kind(), e.to_string()),
             Error::Status { status, message } => Self::Status(status, message),
             Error::ResponseTooLarge(n) => Self::ResponseTooLarge(n),
             Error::InvalidStatus(b) => Self::InvalidStatus(b),
+            Error::Identity(why) => Self::Identity(why),
+            Error::NoZone => Self::NoZone,
             _ => Self::Closed,
         }
     }
@@ -577,6 +588,7 @@ impl Failure {
             Self::ResponseTooLarge(n) => Error::ResponseTooLarge(*n),
             Self::InvalidStatus(b) => Error::InvalidStatus(*b),
             Self::Identity(why) => Error::Identity(why.clone()),
+            Self::NoZone => Error::NoZone,
         }
     }
 
@@ -856,8 +868,8 @@ pub(crate) struct Who {
     pub(crate) identity: Arc<Identity>,
 }
 
-/// A request on a connection: that, where its answer comes, and a copy of the
-/// body of a read, to be repeated with.
+/// A request on a connection: that, where its answer comes, and a copy of its
+/// body, to be repeated with, if it [may be a read](may_be_read).
 type Queued = (Arc<Conn>, oneshot::Receiver<Answered>, Option<Body>);
 
 /// What becomes of a request once there is a connection for it, or none to be
@@ -1122,9 +1134,9 @@ impl Waiter {
         let result = if who.is_some_and(|w| w != conn.who.load(Ordering::Relaxed)) {
             Err(Moved(body))
         } else {
-            let read = is_read(op).then(|| body.clone());
+            let kept = may_be_read(op).then(|| body.clone());
             Ok(match conn.queue(op, body) {
-                Ok(reply) => Ok((conn.clone(), reply, read)),
+                Ok(reply) => Ok((conn.clone(), reply, kept)),
                 // Lost as soon as it was there.
                 Err(_) => Err(Error::Closed),
             })
@@ -1257,9 +1269,9 @@ impl Client {
                 return Started::Placed(Err(Moved(body)));
             }
             Some(conn) => {
-                let read = is_read(op).then(|| body.clone());
+                let kept = may_be_read(op).then(|| body.clone());
                 match conn.queue(op, body) {
-                    Ok(reply) => return Started::Placed(Ok(Ok((conn, reply, read)))),
+                    Ok(reply) => return Started::Placed(Ok(Ok((conn, reply, kept)))),
                     Err(body) => {
                         inner.forsake(&conn);
                         body
@@ -1278,9 +1290,9 @@ impl Client {
     /// waited for twice. With `once` an unsent one is handed back instead,
     /// for the caller to see whether a later request may overtake it. A write or delete
     /// that may have reached the server is not repeated, so its answer is never
-    /// one its own first copy caused. Only a read keeps a copy of its body for
-    /// that (a key, inline); an unsent request's body comes back from the
-    /// connection.
+    /// one its own first copy caused. Only what [may be a read](may_be_read)
+    /// keeps a copy of its body for that (a key, inline, or a batch, shared); an
+    /// unsent request's body comes back from the connection.
     pub(crate) async fn finish(
         &self,
         mut started: Started,
@@ -1297,7 +1309,7 @@ impl Client {
             };
             // The connection is held until it answers, whatever becomes of the
             // link.
-            let (conn, reply, read) = match placed? {
+            let (conn, reply, kept) = match placed? {
                 Ok(queued) => queued,
                 Err(e) => return Ok(Err(e)),
             };
@@ -1307,7 +1319,9 @@ impl Client {
                 return Ok(answer.unwrap_or(Err(Error::Closed)));
             }
             let body = match answer {
-                Ok(Err(Error::Closed)) => read.filter(|_| !conn.fell_silent()),
+                Ok(Err(Error::Closed)) => {
+                    kept.filter(|body| !conn.fell_silent() && is_read(op, body))
+                }
                 Ok(res) => return Ok(res),
                 Err(Unsent(Some(body))) if once => return Err(Moved(body)),
                 Err(Unsent(body)) => body,
@@ -1331,9 +1345,20 @@ impl Client {
     }
 }
 
-/// Whether a request changes nothing, so that repeating it is safe.
-fn is_read(op: Op) -> bool {
-    matches!(op, Op::Get | Op::Ttl | Op::Ping)
+/// Whether a request may be a read, going by its op alone: what is in a batch is
+/// looked at only once its connection is lost.
+fn may_be_read(op: Op) -> bool {
+    matches!(op, Op::Get | Op::Ttl | Op::Ping | Op::Batch)
+}
+
+/// Whether a request changes nothing, so that repeating it is safe: a batch if
+/// every item in it is a GET or a TTL.
+fn is_read(op: Op, body: &[u8]) -> bool {
+    let is_one = |(op, _)| matches!(Op::from_u8(op), Some(Op::Get | Op::Ttl));
+    match op {
+        Op::Batch => wire::frames(body).is_ok_and(|mut items| items.all(is_one)),
+        _ => may_be_read(op),
+    }
 }
 
 /// Items for one [`Cluster::batch`] call, in the order they are added.
@@ -1675,12 +1700,23 @@ impl<T> std::fmt::Debug for Slot<T> {
     }
 }
 
-/// The server's answers to a [`Batch`], one per item.
+/// What became of a [`Batch`], item by item: its answer, or why its server
+/// failed. A write may have failed too, so look at every slot.
 #[derive(Debug)]
 pub struct Outcome {
     body: Bytes,
-    /// Per item: status, and where its body lies in `body`.
-    index: Box<[(u8, u32, u32)]>,
+    index: Box<[Entry]>,
+    /// Of the servers that failed, each once.
+    failures: Vec<Failure>,
+}
+
+/// What an [`Outcome`] knows of an item.
+#[derive(Clone, Copy, Debug)]
+enum Entry {
+    /// The status of its reply, and where in `body` the rest of that is.
+    Reply(u8, u32, u32),
+    /// Its server failed, with this one of `failures`.
+    Failed(u32),
 }
 
 impl Outcome {
@@ -1697,12 +1733,18 @@ impl Outcome {
         // per item, only for the slots that are read.
         let base = body.as_ptr() as usize;
         let index = frames
-            .map(|(status, b)| (status, (b.as_ptr() as usize - base) as u32, b.len() as u32))
+            .map(|(status, b)| {
+                Entry::Reply(status, (b.as_ptr() as usize - base) as u32, b.len() as u32)
+            })
             .collect();
-        Ok(Self { body, index })
+        Ok(Self {
+            body,
+            index,
+            failures: Vec::new(),
+        })
     }
 
-    /// Answers, which is the batch's item count.
+    /// The batch's item count, those that were not answered included.
     pub fn len(&self) -> usize {
         self.index.len()
     }
@@ -1711,25 +1753,39 @@ impl Outcome {
         self.index.is_empty()
     }
 
-    /// The raw status of item `index`; `None` past the end or for a status
-    /// byte this client does not know.
+    /// The raw status of item `index`; `None` past the end, for a status byte
+    /// this client does not know, or if the item's server failed: only
+    /// [`get`](Self::get) says why.
     pub fn status(&self, index: usize) -> Option<Status> {
-        self.index
-            .get(index)
-            .and_then(|(s, _, _)| Status::from_u8(*s))
+        match *self.index.get(index)? {
+            Entry::Reply(status, ..) => Status::from_u8(status),
+            Entry::Failed(_) => None,
+        }
     }
 
     /// The answer in `slot`: the item's value, or the error the server
-    /// refused it with.
+    /// refused it with, or the one that this server failed with. That one says as
+    /// much as it does of a call: after an [`Error::Closed`] a write may have been
+    /// made or not.
     ///
     /// `slot` must come from the batch this answers: another batch's reads
     /// whatever item is at its place, or panics if there is none.
     pub fn get<T: Reply>(&self, slot: Slot<T>) -> Result<T> {
-        // The count was checked when the answers arrived.
-        let (status, start, len) = self.index[slot.index];
+        let (status, body) = self.reply(slot.index)?;
         let status = Status::from_u8(status).ok_or(Error::InvalidStatus(status))?;
-        let (start, len) = (start as usize, len as usize);
-        T::reply(status, self.body.slice(start..start + len))
+        T::reply(status, body)
+    }
+
+    /// The status and body that item `index` was answered with.
+    fn reply(&self, index: usize) -> Result<(u8, Bytes)> {
+        // The count was checked when the answers arrived.
+        match self.index[index] {
+            Entry::Reply(status, start, len) => {
+                let (start, len) = (start as usize, len as usize);
+                Ok((status, self.body.slice(start..start + len)))
+            }
+            Entry::Failed(failure) => Err(self.failures[failure as usize].error()),
+        }
     }
 }
 
@@ -2063,6 +2119,56 @@ async fn read_loop<R: AsyncRead + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What several items or calls are told of one failure is what it was.
+    #[test]
+    fn a_failure_is_the_error_it_was() {
+        let refused = std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "nobody there");
+        let status = Error::Status {
+            status: Status::TooLarge,
+            message: "no room".into(),
+        };
+        for err in [
+            Error::Io(refused),
+            Error::Closed,
+            status,
+            Error::ResponseTooLarge(7),
+            Error::InvalidStatus(99),
+            Error::Identity("another".into()),
+            Error::NoZone,
+        ] {
+            let was = (std::mem::discriminant(&err), err.to_string());
+            let failure = Failure::of(err);
+            for err in [failure.error(), failure.clone().error()] {
+                let is_refused = matches!(&err, Error::Io(e) if e.kind() == std::io::ErrorKind::ConnectionRefused);
+                assert_eq!(is_refused, matches!(err, Error::Io(_)));
+                assert_eq!((std::mem::discriminant(&err), err.to_string()), was);
+            }
+        }
+    }
+
+    /// A batch is one if all in it is; what is no batch is none.
+    #[test]
+    fn what_is_a_read() {
+        for op in (0..=u8::MAX).filter_map(Op::from_u8) {
+            let is_one = matches!(op, Op::Get | Op::Ttl);
+            assert_eq!(is_read(op, b"k"), is_one || op == Op::Ping, "{op:?}");
+            let mut batch = wire::BatchEncoder::new();
+            batch.get(b"k");
+            batch.push(op as u8, b"k");
+            batch.ttl(b"k");
+            let body = batch.finish();
+            assert_eq!(is_read(Op::Batch, &body), is_one, "{op:?}");
+            assert!(may_be_read(op) || !is_read(op, &body), "{op:?}");
+        }
+        let mut batch = wire::BatchEncoder::new();
+        batch.get(b"k");
+        let body = batch.finish();
+        assert!(is_read(Op::Batch, &body));
+        assert!(!is_read(Op::Batch, &body[..body.len() - 1]));
+        assert!(!is_read(Op::Batch, &[&body[..], b"k"].concat()));
+        assert!(!is_read(Op::Batch, b""));
+    }
 
     /// Run a writer for `rx` that stops at the first request: the reader is gone.
     async fn write_unread(rx: mpsc::UnboundedReceiver<Request>) {

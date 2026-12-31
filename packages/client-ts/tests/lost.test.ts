@@ -279,7 +279,9 @@ describe("an update that was not answered", () => {
       op.incr(`n:${k}`),
       op.get(`r:${k}`),
     ]);
-    await expect(c.batch(mixed)).rejects.toBeInstanceOf(ClosedError);
+    const made = await c.batch(mixed);
+    const isLost = mixed.map((o) => c.nodeFor(o.key) === "hangs");
+    expect(made.map((m) => m instanceof ClosedError)).toEqual(isLost);
     expect(of(lost, "Set")).toEqual(as("Set", on("hangs")));
     expect(of(lost, "Del")).toEqual([]);
     expect(of(told, "Set")).toEqual(as("Set", on("takes")));
@@ -291,6 +293,30 @@ describe("an update that was not answered", () => {
     expect(found).toEqual(keys.map((k) => c.nodeFor(k) === "takes"));
     expect(told.length).toBe(keys.length);
     expect(new Set(told)).toEqual(new Set(as("Del", keys)));
+    c.close();
+  });
+
+  test("what a batch lost is told by its results", async () => {
+    const { c, told, key } = await two();
+    const other = keyOn(c, "takes");
+    const [set, removed, kept, counted] = await c.batch([
+      op.set(key, 1),
+      op.del(key),
+      op.set(other, 1),
+      op.incr(key),
+    ]);
+    expect(set).toBeInstanceOf(ClosedError);
+    expect(counted).toBeInstanceOf(ClosedError);
+    // It was made by what makes up for it.
+    expect(removed).toBe(false);
+    expect(kept).toBeUndefined();
+    expect(told).toEqual([`Set ${other}`, `Del ${key}`, `Del ${key}`]);
+
+    // Alone: no server answered its share.
+    told.length = 0;
+    const alone = c.batch([op.set(key, 1), op.del(key)]);
+    await expect(alone).rejects.toBeInstanceOf(ClosedError);
+    expect(told).toEqual([`Del ${key}`, `Del ${key}`]);
     c.close();
   });
 
@@ -362,7 +388,9 @@ describe("an update that was not answered", () => {
     const d = await w.cluster({ failover: { failures: 100 } });
     await expect(d.set(key, 1)).rejects.toBe(refusal);
     const batch = [op.set(key, 1), op.set(keyOn(d, "takes"), 1)] as const;
-    await expect(d.batch(batch)).rejects.toBe(refusal);
+    const made = await d.batch(batch);
+    expect(made[0]).toBe(refusal);
+    expect(made[1]).toBeUndefined();
     expect(told.filter((a) => a.startsWith("Del"))).toEqual([]);
     d.close();
   });
@@ -382,14 +410,53 @@ describe("an update that was not answered", () => {
     };
     // Some go to the other one on their way.
     const keys = Array.from({ length: 400 }, (_, i) => `k${i}`);
-    const batch = c.batch(keys.map((k) => op.set(k, 1)));
-    await expect(batch).rejects.toBeInstanceOf(MovedError);
+    const made = await c.batch(keys.map((k) => op.set(k, 1)));
+    // Those are deleted, and the others were made.
+    const ops = made.map((m) => (m instanceof MovedError ? "Del" : "Set"));
+    expect(new Set(told)).toEqual(
+      new Set(keys.map((k, i) => `${ops[i]} ${k}`)),
+    );
     const done = new Set(told.map((a) => a.split(" ")[1]));
     expect(done.size).toBe(keys.length);
     expect(told.some((a) => a.startsWith("Del"))).toBe(true);
     c.close();
   });
 });
+
+test.each(["tcp", "http"] as const)(
+  "a batch loses over %s what a silent server has",
+  async (kind) => {
+    const servers = await Promise.all([startServer(), startServer()]);
+    const lines = servers.map(
+      (s) => new Line(kind === "tcp" ? s.port : s.httpPort),
+    );
+    const ports = await Promise.all(lines.map((l) => l.listen()));
+    const via = kind === "tcp" ? tcp : http;
+    const c = await cluster({
+      servers: ports.map((port) => `127.0.0.1:${port}`),
+      open: (host, port) => via({ host, port, token: "any", silenceMs: 300 }),
+      failover: { failures: 100 },
+    });
+    const keys = Array.from({ length: 40 }, (_, i) => `k${i}`);
+    await c.batch(keys.map((k, i) => op.set(k, i)));
+    const gets = keys.map((k) => op.get<number>(k));
+    const isLost = keys.map((k) => c.nodeFor(k) === must(servers[0]).name);
+    expect(new Set(isLost).size).toBe(2);
+    must(lines[0]).set("hung");
+    const Failure = kind === "tcp" ? ClosedError : Error;
+    const isRight = (got: unknown, i: number) =>
+      isLost[i] ? got instanceof Failure : got === i;
+    expect((await c.batch(gets)).filter((g, i) => !isRight(g, i))).toEqual([]);
+
+    // Or one that is not waited for any longer.
+    const closed = c.batch(gets);
+    await Bun.sleep(100);
+    c.close();
+    expect((await closed).filter((g, i) => !isRight(g, i))).toEqual([]);
+    for (const line of lines) line.close();
+    await Promise.all(servers.map((s) => s.stop()));
+  },
+);
 
 test.each(["tcp", "http"] as const)(
   "a real server deletes over %s what it did not say that it had set",

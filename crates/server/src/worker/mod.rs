@@ -64,7 +64,7 @@ use io_uring::{cqueue, opcode, squeue, types};
 use oxicache_core::epoch::{self, Guard};
 use oxicache_wire::io::{BUF, MAX_IOV};
 use parking_lot::Mutex;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::tcp::{Acceptor, Permit};
 use crate::uring::{BufRing, QUIET, Ring, quiet, whole_pages};
@@ -147,6 +147,9 @@ const OUT_POOL_BUSY: usize = 1 << 20;
 /// next ones, about 1 KiB each: as many as are in flight at once under a
 /// steady load of large answers.
 const GATHER_POOL: usize = 64;
+/// The process warns this often at most of requests it has no memory for:
+/// clients may well send them again.
+const REFUSED_WARN_EVERY: Duration = Duration::from_secs(60);
 /// What the tests read of how their server's workers served, kept per
 /// set of workers: tests run at once, each with a server of its own, and
 /// counts shared by all of them would mix theirs together.
@@ -776,6 +779,19 @@ fn make_room(guard: &mut Guard) {
     }
 }
 
+/// Warn that a connection is closed for want of memory for its input.
+#[cold]
+pub(crate) fn warn_refused(e: &io::Error) {
+    static WARNED: Mutex<Option<Instant>> = Mutex::new(None);
+    let now = Instant::now();
+    let mut warned = WARNED.lock();
+    if warned.is_none_or(|t| now >= t + REFUSED_WARN_EVERY) {
+        *warned = Some(now);
+        drop(warned);
+        warn!(error = %e, "no memory for a large request, closing its connection");
+    }
+}
+
 impl Worker {
     /// [`new`](Self::new), and again for a while if it finds no memory: the kernel
     /// counts the rings of a server that ended towards the limit on locked memory
@@ -1159,13 +1175,18 @@ impl Worker {
     /// Receive up to `room` bytes straight into `value`, or into `acc`. A
     /// request's length is a claim, not bytes on the wire, so `acc` grows
     /// with what arrives: doubling, and once half the request is in, by all
-    /// of the rest in one step, so the tail is not copied again.
+    /// of the rest in one step, so the tail is not copied again. If the
+    /// kernel refuses the memory for that, `c` is closed: nothing is being
+    /// sent or received, and no answer is left to send.
     fn recv_direct(&mut self, c: &mut Conn, room: usize) {
         let (ptr, room) = match &mut c.io.value {
             Some(v) => v.spare(),
             None => {
                 let acc = &mut c.io.acc;
-                acc.reserve(room.min(acc.len().max(RECV_BUF)));
+                if let Err(e) = acc.reserve(room.min(acc.len().max(RECV_BUF))) {
+                    warn_refused(&e);
+                    return self.close(c);
+                }
                 (acc.spare_ptr(), acc.spare().min(room))
             }
         };
@@ -1492,7 +1513,8 @@ impl Worker {
     }
 
     /// Arm or cancel `c`'s receive, to match whether input is wanted and
-    /// where it is to go. Not for one that is closed.
+    /// where it is to go. Not for one that is closed; closes one there is no
+    /// memory to receive for.
     fn arm_recv(&mut self, c: &mut Conn) {
         let want_recv = !c.eof
             && match c.state {

@@ -10,13 +10,15 @@
  *
  * A lost connection is reconnected lazily by the next call, which
  * re-authenticates and re-issues the in-flight calls once: every call not yet
- * written, and the reads (get, ttl, ping) that were, unless the server had
- * fallen silent. A set, add, del, getdel, expire, persist, incr, decr or batch
- * that may have reached the server rejects with `ClosedError` instead, since
- * repeating it could change its answer (a del would report the key absent) or
- * undo a newer write. A connect that takes longer than `connectTimeoutMs` is a
- * failed attempt, and so is one whose token the server refuses, or that finds a
- * server of another protocol: any of it may be put right without this client.
+ * written, and the reads (get, ttl, ping, and a batch of nothing but gets and
+ * ttls) that were, unless the server had fallen silent. A set, add, del, getdel,
+ * expire, persist, incr, decr, lease get or set, or any other batch that may have
+ * reached the server rejects with `ClosedError` instead, since repeating it could
+ * change its answer (a del would report the key absent) or undo a newer write.
+ * In a cluster this goes for each server's share of a batch by itself. A connect
+ * that takes longer than `connectTimeoutMs` is a failed attempt, and so is one whose
+ * token the server refuses, or that finds a server of another protocol: any of it
+ * may be put right without this client.
  * Failed attempts back off (`../backoff.ts`). A server that does not say who it
  * is, or is another than the one a call is for, is refused without being sent
  * the call. Status and encoding errors fail only their call.
@@ -45,9 +47,11 @@ import {
   type Bin,
   DecodeError,
   decodeIdentity,
+  decodeReplies,
   encodePingFrame,
   encodeRawFrame,
   FrameReader,
+  HEADER_LEN,
   type Identity,
   KEEPALIVE_MS,
   Op,
@@ -219,6 +223,22 @@ function known(body: Uint8Array, addr: string): Identity {
       `the server at ${addr} was refused, as it does not say who it is`,
       { cause: e },
     );
+  }
+}
+
+/** Whether a request changes nothing, so that repeating it is safe: a batch if
+ * every item in it is a GET or a TTL. What is in one is looked at only here, once
+ * its connection is lost. */
+function isRead(frame: Uint8Array): boolean {
+  const op = frame[0];
+  if (op !== Op.Batch) return op === Op.Get || op === Op.Ttl || op === Op.Ping;
+  try {
+    // Its items are laid out as its replies are, with an op for the status.
+    const items = decodeReplies(frame.subarray(HEADER_LEN));
+    return items.every((i) => i.status === Op.Get || i.status === Op.Ttl);
+  } catch {
+    // Not a batch, whatever the server made of it.
+    return false;
   }
 }
 
@@ -615,9 +635,7 @@ export class TcpTransport implements Transport {
       this.setbackCount++;
     }
     for (const [i, p] of waiting.entries()) {
-      const op = p.frame[0];
-      const isRead = op === Op.Get || op === Op.Ttl || op === Op.Ping;
-      if (p.retry && (i >= written || (isRead && !inSilence))) {
+      if (p.retry && (i >= written || (!inSilence && isRead(p.frame)))) {
         p.retry = false;
         this.enqueue(p);
       } else {

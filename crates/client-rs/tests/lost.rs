@@ -172,13 +172,18 @@ async fn each_update_of_a_batch_is_made_up_for() {
     let (c, asked, told, _) = two(true).await;
     let keys: Vec<_> = (0..40).map(|i| format!("key:{i}")).collect();
     let mut batch = Batch::new();
+    let mut items = Vec::new();
     for key in &keys {
         batch.set(key, 1).unwrap();
         batch.incr(format!("n:{key}"), 1);
         batch.get::<i64>(format!("r:{key}"));
+        items.extend([key.clone(), format!("n:{key}"), format!("r:{key}")]);
     }
-    let result = c.batch(batch).await;
-    assert!(matches!(result, Err(Error::Closed)), "{result:?}");
+    let out = c.batch(batch).await.unwrap();
+    for (i, item) in items.iter().enumerate() {
+        let is_lost = c.node_for(item) == "hangs";
+        assert_eq!(out.status(i).is_none(), is_lost, "{item}");
+    }
     let on = |name: &str| {
         let of = keys.iter().filter(|k| c.node_for(k) == name);
         of.cloned().collect::<Vec<_>>()
@@ -209,6 +214,36 @@ async fn each_update_of_a_batch_is_made_up_for() {
     let out = c.batch(batch).await.unwrap();
     assert!(out.get(first).unwrap() && out.get(second).unwrap());
     assert_eq!(taken(&told), [(Op::Del, key.clone()), (Op::Del, key)]);
+}
+
+/// What a server did not confirm is an error in its own slot, of the call only if
+/// that was all there was.
+#[tokio::test]
+async fn what_a_batch_lost_is_told_by_its_slots() {
+    let (c, _asked, told, key) = two(true).await;
+    let other = find_key(|k| c.node_for(k) == "takes");
+    let mut batch = Batch::new();
+    let set = batch.set(&key, 1).unwrap();
+    let removed = batch.del(&key);
+    let kept = batch.set(&other, 1).unwrap();
+    let counted = batch.incr(&key, 1);
+    let out = c.batch(batch).await.unwrap();
+    assert!(matches!(out.get(set), Err(Error::Closed)));
+    assert!(matches!(out.get(counted), Err(Error::Closed)));
+    assert!(out.get(removed).unwrap());
+    out.get(kept).unwrap();
+    let of = |op, key: &String| (op, key.clone());
+    let expected = [of(Op::Set, &other), of(Op::Del, &key), of(Op::Del, &key)];
+    assert_eq!(taken(&told), expected);
+
+    // Alone: no server answered its share.
+    let (c, _asked, told, key) = two(true).await;
+    let mut batch = Batch::new();
+    batch.set(&key, 1).unwrap();
+    batch.del(&key);
+    let result = c.batch(batch).await;
+    assert!(matches!(result, Err(Error::Closed)), "{result:?}");
+    assert_eq!(taken(&told), [of(Op::Del, &key), of(Op::Del, &key)]);
 }
 
 /// Reads and counters alone have nothing to make up for.

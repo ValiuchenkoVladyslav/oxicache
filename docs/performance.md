@@ -2092,6 +2092,8 @@ there is no accept thread.
   `mremap` and unmapped once the request is served: a heap buffer grown step by step to a
   32 MiB request left every step it outgrew resident in the worker's malloc arena (the
   allocator keeps freed memory, see `tune_allocator`), about 30 MiB per worker for good.
+  A chunked HTTP body is collected in one too. If the kernel refuses to make or to grow the
+  mapping, that connection is closed and no other.
 - **Large requests skip the ring.** A request with at least 64 KiB still to come is
   received with single-shot receives straight into the connection's input buffer (plain
   connections), growing it with what arrives, and so are the connection's next few

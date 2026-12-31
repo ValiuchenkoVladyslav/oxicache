@@ -17,12 +17,13 @@ use std::mem::MaybeUninit;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Buf, Bytes};
 use oxicache_core::epoch::Guard;
 use oxicache_wire::io::FrameWriter;
 
 use crate::tcp::MAX_OUT;
-use crate::worker::{LINGER, Next, Session, Warm};
+use crate::uring::InputBuf;
+use crate::worker::{LINGER, Next, Session, Warm, warn_refused};
 
 /// Largest request head (and chunked trailer section) accepted.
 const MAX_HEAD: usize = 16 << 10;
@@ -133,7 +134,7 @@ enum Framing {
 /// A chunked body being decoded.
 struct Chunks {
     /// The body decoded so far.
-    body: BytesMut,
+    body: InputBuf,
     limit: usize,
     /// Bytes left in the current chunk; `None` before a size line.
     left: Option<usize>,
@@ -266,6 +267,8 @@ enum Chunked {
     Need,
     Done,
     Bad(Response),
+    /// The kernel refused the memory for the body, which was warned of.
+    Refused,
 }
 
 /// Decode chunked framing from `buf` into `c.body`.
@@ -286,7 +289,10 @@ fn decode_chunked(buf: &mut &[u8], c: &mut Chunks) -> Chunked {
                     return Chunked::Need;
                 }
                 let take = n.min(buf.len());
-                c.body.extend_from_slice(&buf[..take]);
+                if let Err(e) = c.body.extend_from_slice(&buf[..take]) {
+                    warn_refused(&e);
+                    return Chunked::Refused;
+                }
                 buf.advance(take);
                 c.left = Some(n - take);
             }
@@ -618,7 +624,7 @@ fn parse_head<A: App>(buf: &mut &[u8], app: &A, keep: bool) -> Parsed {
         Some(l) if l > limit => return refuse(too_large(Some(l), limit)),
         Some(l) => Framing::Length(l),
         None if chunked => Framing::Chunked(Chunks {
-            body: BytesMut::new(),
+            body: InputBuf::default(),
             limit,
             left: None,
         }),
@@ -676,6 +682,9 @@ enum Step {
     Answered { keep_alive: bool },
     /// The request is to be answered with this.
     Respond(Response, Reply),
+    /// There is no memory for the request, and what there was of it is
+    /// freed. It gets no answer.
+    Refused,
 }
 
 /// Serve the request at the head of `input`; `stopping` closes the
@@ -737,6 +746,12 @@ fn next<A: App>(
             Chunked::Need => None,
             Chunked::Done => Some(handle(p.ctx, &c.body, p.reply, out)),
             Chunked::Bad(res) => return Step::Respond(res, Reply::closing(p.reply.head)),
+            // No answer, as where the worker finds no memory for a body whose
+            // length is known.
+            Chunked::Refused => {
+                *pending = None;
+                return Step::Refused;
+            }
         },
     };
     let Some(step) = step else {
@@ -791,9 +806,9 @@ impl<A: App + Send> Session for H1<A> {
     /// responses at a time.
     fn serve(&mut self, input: &[u8], out: &mut FrameWriter, guard: &Guard) -> (usize, Next) {
         let mut rest = input;
-        let (mut close, mut answered) = (false, false);
+        let (mut then, mut answered) = (Next::Read, false);
         let stopping = self.stopping;
-        while !close && out.len() < MAX_OUT {
+        while then == Next::Read && out.len() < MAX_OUT {
             let (pending, luck) = (&mut self.pending, &mut self.luck);
             // What does not ask to close was answered to an authenticated
             // request, whose own `connection: close` does not count here.
@@ -801,15 +816,23 @@ impl<A: App + Send> Session for H1<A> {
                 Step::Need => break,
                 Step::Answered { keep_alive } => {
                     self.first = None;
-                    close = !keep_alive;
+                    if !keep_alive {
+                        then = Next::Close;
+                    }
                 }
                 Step::Respond(res, mut r) => {
                     if !res.close {
                         self.first = None;
                     }
                     r.keep_alive &= !res.close && !stopping;
-                    close = !r.keep_alive;
+                    if !r.keep_alive {
+                        then = Next::Close;
+                    }
                     push(out, res, r, self.app.headers());
+                }
+                Step::Refused => {
+                    then = Next::Refused;
+                    break;
                 }
             }
             answered = true;
@@ -819,14 +842,10 @@ impl<A: App + Send> Session for H1<A> {
             self.first = None;
         }
         self.refresh |= answered || self.pending.is_some();
-        let next = if close {
-            Next::Close
-        } else if out.len() >= MAX_OUT {
-            Next::Full
-        } else {
-            Next::Read
-        };
-        (input.len() - rest.len(), next)
+        if then == Next::Read && out.len() >= MAX_OUT {
+            then = Next::Full;
+        }
+        (input.len() - rest.len(), then)
     }
 
     /// The keys of the first request, if its head is one seen before: found
@@ -1332,8 +1351,8 @@ mod tests {
     /// Decode a chunked body `req` whole in one read, or a byte at a time.
     fn decode(req: &[u8], dribble: bool) -> Result<Vec<u8>, u16> {
         let mut c = Chunks {
-            body: BytesMut::new(),
-            limit: 64,
+            body: InputBuf::default(),
+            limit: 8 << 20,
             left: None,
         };
         let ends = if dribble {
@@ -1351,9 +1370,25 @@ mod tests {
                 Chunked::Need => {}
                 Chunked::Done => return Ok(c.body.to_vec()),
                 Chunked::Bad(res) => return Err(res.status),
+                Chunked::Refused => panic!("no memory"),
             }
         }
         panic!("incomplete");
+    }
+
+    /// A body that moves from the heap to a mapping (see [`InputBuf`]) is
+    /// the one that was sent.
+    #[test]
+    fn a_large_body_is_whole() {
+        let body: Vec<u8> = (0..6u32 << 20).map(|i| (i % 251) as u8).collect();
+        let mut req = Vec::new();
+        for part in body.chunks(100_003) {
+            req.extend_from_slice(format!("{:x}\r\n", part.len()).as_bytes());
+            req.extend_from_slice(part);
+            req.extend_from_slice(b"\r\n");
+        }
+        req.extend_from_slice(b"0\r\n\r\n");
+        assert!(decode(&req, false) == Ok(body));
     }
 
     /// A chunk-size line over [`MAX_CHUNK_LINE`] is refused however it
