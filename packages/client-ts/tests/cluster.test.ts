@@ -510,21 +510,50 @@ describe("batches", () => {
     expect(servers.map((s) => s.seen)).toEqual([0, 0]);
   });
 
-  test("a batch fails as a whole when one of its servers does", async () => {
+  test("a batch loses what a server that fails has", async () => {
     const { servers, c } = await open({ failover: quick });
     const keys = Array.from({ length: 30 }, (_, i) => `item:${i}`);
-    must(servers[0]).fail = new ClosedError();
-    expect(c.batch(keys.map((k, i) => op.set(k, i)))).rejects.toBeInstanceOf(
-      ClosedError,
-    );
-    await Bun.sleep(0);
+    const failing = must(servers[0]);
+    const isLost = keys.map((k) => c.nodeFor(k) === failing.who.name);
+    expect(new Set(isLost).size).toBe(2);
+    const failure = new ClosedError();
+    failing.fail = failure;
+    const made = await c.batch(keys.map((k, i) => op.set(k, i)));
+    // Each has the very error that a call of its own would have had.
+    expect(made.map((m) => m === failure)).toEqual(isLost);
+    expect(made.every((m) => m === failure || m === undefined)).toBe(true);
     // The servers that did answer applied their share, and the one that did
     // not is out of the ring.
     expect(must(servers[1]).store.size).toBeGreaterThan(0);
     expect(c.live().length).toBe(2);
     // With it dropped the same batch is served by the two that are left.
     const results = await c.batch(keys.map((k) => op.get<number>(k)));
-    expect(results.length).toBe(keys.length);
+    expect(results).toEqual(isLost.map((is, i) => (is ? null : i)));
+  });
+
+  test("a batch fails if all of its servers do", async () => {
+    const { servers, c } = await open();
+    const keys = Array.from({ length: 30 }, (_, i) => `item:${i}`);
+    expect(new Set(keys.map((k) => c.nodeFor(k))).size).toBe(servers.length);
+    const failures = servers.map((s) => {
+      s.fail = new ClosedError();
+      return s.fail;
+    });
+    const gets = keys.map((k) => op.get(k));
+    const failure = await c.batch(gets).catch((e) => e);
+    expect(failures).toContain(failure);
+  });
+
+  test("what a server failed with is an error, whatever it was", async () => {
+    // Or it would be taken for a value.
+    const { servers, c } = await open();
+    const [failing, other] = [must(servers[0]), must(servers[1])];
+    failing.fail = "no room" as unknown as Error;
+    const keys = [failing, other].map((s) => keyOn(c, s.who.name));
+    const [lost, got] = await c.batch(keys.map((k) => op.get(k)));
+    expect(lost).toBeInstanceOf(Error);
+    expect(lost).toMatchObject({ message: "no room", cause: "no room" });
+    expect(got).toBeNull();
   });
 
   test("a server that answers a batch short is a decode error", async () => {

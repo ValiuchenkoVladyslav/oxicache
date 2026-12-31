@@ -1,8 +1,9 @@
 /**
  * What becomes of a request. It goes to the server that has its key in the zone in
  * use (`./zones.ts`), and its answer to the caller. A batch is split over the
- * servers of its keys. When the server at an address turns out to be another one
- * by now, a request is placed anew.
+ * servers of its keys, and one that fails costs the items it was sent. When the
+ * server at an address turns out to be another one by now, a request is placed
+ * anew.
  *
  * An *update* (`SET`, `SETEX`, `SETXF`, `DEL`, `GETDEL`, `EXPIRE`) that was not
  * answered may have been made without its server having written it to the
@@ -102,6 +103,26 @@ interface Item {
   readonly raw: Uint8Array;
 }
 
+/** Items of a batch that were not answered, all for the same reason. */
+interface Failed {
+  readonly items: readonly Item[];
+  readonly e: unknown;
+}
+
+/** What became of a batch. */
+export interface Answers {
+  /** The replies to the items that were answered, in order, laid out as a server
+   * lays out its own. */
+  readonly body: Uint8Array;
+  /** Why the others were not, by their place in the batch: what their server
+   * failed with. */
+  readonly failures?: ReadonlyMap<number, Error>;
+}
+
+/** A server answered a batch with what is no reply to it. That is wrong with more
+ * than its items. */
+class NoReplyError extends DecodeError {}
+
 /** The items of a batch's body. */
 function itemsOf(body: Uint8Array): Item[] {
   const r = new Reader(body);
@@ -171,7 +192,7 @@ export class ClusterTransport {
     return this.send(toBytes(route ?? first), frame, MOVES);
   }
 
-  /** Send a request where it goes, and answer as if one server had. */
+  /** Send a request of one key where it goes, or a ping everywhere. */
   request(frame: Uint8Array): Promise<Reply> {
     const { zones } = this;
     if (zones.dead) return Promise.reject(zones.dead);
@@ -180,7 +201,6 @@ export class ClusterTransport {
     // which is also how a dropped server is found to be back early.
     if (op === Op.Ping) return this.ping();
     zones.wake();
-    if (op === Op.Batch) return this.batch(frame);
     return this.send(keyOf(op, frame.subarray(HEADER_LEN)), frame, MOVES);
   }
 
@@ -317,51 +337,73 @@ export class ClusterTransport {
 
   /**
    * Send every item of a batch where it would go alone, one request per server
-   * and all at once, and put the answers back in order. The call fails if any
-   * server does, but that is not atomic: those that answered have applied their
-   * share.
+   * and all at once, and put the answers back in order. A server that fails costs
+   * its items: each has that failure, and the others their answers. The call fails
+   * if no server answered its share, or one with something else than a reply to
+   * each item.
    */
-  private async batch(frame: Uint8Array): Promise<Reply> {
+  async batch(frame: Uint8Array): Promise<Answers> {
+    const { zones } = this;
+    if (zones.dead) throw zones.dead;
+    zones.wake();
     const body = frame.subarray(HEADER_LEN);
+    const n = loadU32(body, 0);
     // An empty batch asks nobody anything.
-    if (loadU32(body, 0) === 0)
-      return { status: Status.Ok, body: encodeReplies([]) };
-    await this.zones.turned();
-    const { seats } = this.zones.zone.view;
-    const only = seats.length === 1 ? this.zones.seat(EMPTY) : null;
+    if (n === 0) return { body: encodeReplies([]) };
+    await zones.turned();
+    const { seats } = zones.zone.view;
+    const only = seats.length === 1 ? zones.seat(EMPTY) : null;
     const replies: Reply[] = [];
-    if (only === null) await this.split(itemsOf(body), MOVES, replies);
+    let failed: Failed[];
+    if (only === null) failed = await this.split(itemsOf(body), MOVES, replies);
     else {
       // The only server there is gets it whole, with no key looked at.
       try {
-        return await this.zones.call(only, frame);
+        return await zones.call(only, frame);
       } catch (e) {
         const items = itemsOf(body);
         const again = await this.notAnswered(only, items, e, MOVES, replies);
-        await this.split(again, MOVES - 1, replies);
+        failed = await this.split(again, MOVES - 1, replies);
       }
     }
-    return { status: Status.Ok, body: encodeReplies(replies) };
+    const [first] = failed;
+    if (first === undefined) return { body: encodeReplies(replies) };
+    const missed = failed.reduce((sum, f) => sum + f.items.length, 0);
+    if (missed === n || failed.some((f) => f.e instanceof NoReplyError))
+      throw first.e;
+    const failures = new Map<number, Error>();
+    for (const { items, e } of failed) {
+      // The caller tells it from a value by that.
+      const why = e instanceof Error ? e : new Error(String(e), { cause: e });
+      // A delete among them may have been made up for.
+      for (const { at } of items) if (!replies[at]) failures.set(at, why);
+    }
+    // Nothing is at the places of those.
+    const answered = Object.values(replies);
+    return { body: encodeReplies(answered), failures };
   }
 
   /** Send `items` in a parcel for each server, and have `replies` at the place of
-   * each. */
+   * each but those that failed. */
   private async split(
     items: readonly Item[],
     moves: number,
     replies: Reply[],
-  ): Promise<void> {
+  ): Promise<Failed[]> {
     let left = items;
-    const failures: unknown[] = [];
+    const failed: Failed[] = [];
     for (let more = moves; left.length > 0; more--) {
       // biome-ignore lint/performance/noAwaitInLoops: again only if servers are others
       await this.zones.turned();
       const parcels = new Map<Seat, Item[]>();
+      const nowhere: Item[] = [];
       for (const item of left) {
         const seat = this.zones.seat(item.key);
-        if (seat === null) throw failures[0] ?? this.zones.noSeat();
-        put(parcels, seat, item);
+        if (seat === null) nowhere.push(item);
+        else put(parcels, seat, item);
       }
+      if (nowhere.length > 0)
+        failed.push({ items: nowhere, e: this.zones.noSeat() });
       // Every server is waited for even after one fails: each is applying its
       // share.
       const landed = [...parcels].map(async ([seat, items]) => {
@@ -375,7 +417,7 @@ export class ClusterTransport {
         } catch (e) {
           return this.notAnswered(seat, items, e, more, replies).catch(
             (e: unknown) => {
-              failures.push(e);
+              failed.push({ items, e });
               return [];
             },
           );
@@ -384,14 +426,14 @@ export class ClusterTransport {
       const again = (await Promise.all(landed)).flat();
       left = again.sort((a, b) => a.at - b.at);
     }
-    if (failures.length > 0) throw failures[0];
+    return failed;
   }
 
   /**
    * The `items` that went to `seat` were not answered, for the reason `e`: those
    * of them to send again, as another server is there by now. If there are none,
-   * what they update is deleted, which is an answer if that was all they were to
-   * do. Else it fails with `e`.
+   * what they update is deleted, which is the answer to those that were to do just
+   * that. If there are others it fails with `e`: they have none.
    */
   private async notAnswered(
     seat: Seat,
@@ -421,20 +463,26 @@ export class ClusterTransport {
       seat,
       updates.map((i) => i.key),
     );
-    if (items.some((i) => i.op !== Op.Del)) throw e;
-    for (const [i, { at }] of items.entries()) {
+    for (const [i, { op, at }] of updates.entries()) {
       const reply = deleted[i];
-      if (reply === undefined) throw e;
-      replies[at] = reply;
+      if (op === Op.Del && reply !== undefined) replies[at] = reply;
     }
+    if (items.some((i) => replies[i.at] === undefined)) throw e;
     return [];
   }
 }
 
 /** The replies to `n` items. */
 function repliesTo(n: number, body: Uint8Array): Reply[] {
-  const got = decodeReplies(body);
+  let got: Reply[];
+  try {
+    got = decodeReplies(body);
+  } catch (e) {
+    throw new NoReplyError((e as Error).message);
+  }
   if (got.length !== n)
-    throw new DecodeError(`server answered ${got.length} replies for ${n} ops`);
+    throw new NoReplyError(
+      `server answered ${got.length} replies for ${n} ops`,
+    );
   return got;
 }

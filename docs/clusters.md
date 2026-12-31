@@ -194,6 +194,10 @@ repeat an update that failed.
 
 Without a log only the server itself could have the old value, so that one is asked again if it is still up.
 
+A batch goes to several servers at once. One that fails costs the items it was sent: each has the error, and is made up
+for as a single update is, while the others have their answers. The call fails only if no server answered. So look at the
+result of every item, writes included: that the call succeeded does not say that all of them were made.
+
 ## Tradeoffs
 
 | choice | what it gives | what it costs |
@@ -218,7 +222,7 @@ Without a log only the server itself could have the old value, so that one is as
 - an entry of the log was lost: the queue was full, a server crashed before it had sent it or stopped while the brokers
   were down, or they lost data that not all servers had read;
 - a server started while it could not reach the brokers, and its clock is more than 10 seconds ahead of theirs;
-- the source changed and nobody called `set` or `del`, or the call failed and was not repeated;
+- the source changed and nobody called `set` or `del`, or the call, or its item of a batch, failed and was not repeated;
 - the source has replicas, and a client filled the cache from one that lagged;
 - there is no log, and a stand-in kept what it had stored from one absence of the owner to the next;
 - there is no log, and a server refuses clients that were running before, while others still use it;

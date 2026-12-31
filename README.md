@@ -191,10 +191,15 @@ if let Tokens::Refused { retry_after, .. } = cache.take_tokens(&buckets).route("
 let mut b = Batch::new();
 let user = b.get::<User>("user:7");
 let hits = b.get::<u64>("hits:7");
-b.set("seen:7", now)?;
+let seen = b.set("seen:7", now)?;
 let out = cache.batch(b).await?;
 let (user, hits) = (out.get(user)?, out.get(hits)?);
+out.get(seen)?; // a write can fail by itself too
 ```
+
+A batch is split over the servers of its keys, and one that fails costs the items it was sent. Each has
+the error in its place, writes too, while the call succeeds with what the others answered. So look at the
+result of every item. The call itself fails only if no server answered.
 
 Also: `.early(window)` after `.ex(ttl)` for early refresh, and `expire`, `persist` and `ttl` to
 change or read a TTL without touching the value.
@@ -241,14 +246,17 @@ const r = await cache.takeTokens(
 if (!r.allowed) return tooManyRequests(r.retryAfterMs);
 
 // many operations in one round trip; one that fails has the error in its place
-const [u, hits] = await cache.batch([
+const [u, hits, seen] = await cache.batch([
   op.get<User>("user:7"),
   op.get<number>("hits:7"),
   op.set("seen:7", Date.now()),
 ]);
 if (u instanceof Error) throw u;                           // User | null from here on
+if (seen instanceof Error) throw seen;                     // a write can fail by itself too
 cache.close();
 ```
+
+As with Rust, a server that fails costs its items of a batch and not the call, so look at every result.
 
 Also: the `early` option for early refresh, and `expire`, `persist` and `ttl`.
 

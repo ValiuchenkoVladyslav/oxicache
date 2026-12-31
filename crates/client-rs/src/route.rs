@@ -1,6 +1,6 @@
 //! What becomes of a request. It goes to the server that has its key in the zone
 //! in use ([`Inner::seat`]), and its answer to the caller. A batch is split over
-//! the servers of its keys.
+//! the servers of its keys, and one that fails costs the items it was sent.
 //!
 //! When the server at an address turns out to be another one by now, or a request
 //! was not sent as its connection was lost, it is placed anew. What was sent and
@@ -30,7 +30,9 @@ use crate::cluster::Inner;
 use crate::cmd::{Decode, Pending};
 use crate::node::{Node, unreachable};
 use crate::zone::Seat;
-use crate::{Batch, Body, Cluster, Error, Moved, Outcome, Result, Runtime, Started};
+use crate::{
+    Batch, Body, Cluster, Entry, Error, Failure, Moved, Outcome, Result, Runtime, Started,
+};
 
 /// A status and body, as a server answers.
 type Answer = (Status, Bytes);
@@ -231,10 +233,16 @@ impl Cluster {
     /// Send every item of `batch` where it would go alone (one request per
     /// server, all at once) and answer each slot in build order.
     ///
-    /// The call fails if any server does. That is all-or-nothing about the
-    /// servers, not the writes: those that answered have applied their share. The
-    /// keys that a server was to update and did not confirm are deleted, as for a
-    /// single update (see [`Cluster`]). An empty batch asks nobody.
+    /// A server that fails costs its items, not the batch: the slot of each has
+    /// that failure ([`Outcome::get`]), and the others have their answers. So the
+    /// call succeeding does not say that every write was made: look at the slots of
+    /// writes too. The keys that a server was to update and did not confirm are
+    /// deleted, as for a single update (see [`Cluster`]).
+    ///
+    /// The call itself fails if no server answered its share, with the first
+    /// failure, so always if all keys are on one server and that fails. It also
+    /// does if a server answered with something else than a reply to each item.
+    /// An empty batch asks nobody.
     ///
     /// Items for one key are applied in build order.
     pub async fn batch(&self, batch: Batch) -> Result<Outcome> {
@@ -252,6 +260,7 @@ impl Cluster {
             return Ok(Outcome {
                 body: Bytes::new(),
                 index: Box::new([]),
+                failures: Vec::new(),
             });
         }
         let work = |is_awaited| inner.batch(body, n, is_awaited);
@@ -272,6 +281,9 @@ type Item<'a> = (u32, u8, &'a [u8]);
 
 /// The reply to an item of a batch.
 type Reply = (u8, Bytes);
+
+/// Items of a batch that were not answered, all for the same reason.
+type Failed = (Vec<u32>, Error);
 
 impl Inner {
     /// Make an update, or if it is not known to have been made, at least see that
@@ -410,10 +422,10 @@ impl Inner {
                 Ok(result) => {
                     let outcome = result.and_then(|(_, body)| Outcome::of(body, n));
                     let Err(e) = outcome else { return outcome };
-                    let items = (0..).take(n).collect();
+                    let items: Vec<_> = (0..).take(n).collect();
                     let mut replies = vec![None; n];
-                    Box::pin(self.not_answered(&seat, &body, items, e, &mut replies)).await?;
-                    return merged(replies);
+                    Box::pin(self.not_answered(&seat, &body, &items, e, &mut replies)).await?;
+                    return merged(&replies, Vec::new());
                 }
                 Err(Moved(_)) if is_awaited.load(Relaxed) => {}
                 Err(Moved(_)) => {
@@ -452,21 +464,22 @@ impl Inner {
             .map(|(i, (op, item))| (i, op, item))
             .collect();
         let mut replies = vec![None; n];
-        let mut failed = None;
+        let mut failures: Vec<Failed> = Vec::new();
         let mut moves = MOVES;
         while !left.is_empty() {
             self.turned().await;
             let (_, view) = self.view();
             let mut parcels = BTreeMap::new();
+            let mut nowhere = Vec::new();
             for item in left.drain(..) {
                 let to = self.seat_in(&view, wire::key_of(item.1, item.2));
-                let Some(to) = to.filter(|_| !self.is_out()) else {
-                    return Err(match failed {
-                        Some(e) => e,
-                        None => self.no_seat().await,
-                    });
-                };
-                put(&mut parcels, to, item);
+                match to.filter(|_| !self.is_out()) {
+                    Some(to) => put(&mut parcels, to, item),
+                    None => nowhere.push(item.0),
+                }
+            }
+            if !nowhere.is_empty() {
+                failures.push((nowhere, self.no_seat().await));
             }
             // Every server is waited for even after one fails: each is applying
             // its share.
@@ -489,8 +502,10 @@ impl Inner {
                     }
                     Err(Moved(_)) => Error::Closed,
                 };
-                let result = self.not_answered(&seat, body, items, e, &mut replies).await;
-                failed = failed.or(result.err());
+                let missed = self.not_answered(&seat, body, &items, e, &mut replies);
+                if let Err(e) = missed.await {
+                    failures.push((items, e));
+                }
             }
             moves = moves.saturating_sub(1);
             if !again.is_empty() {
@@ -502,20 +517,21 @@ impl Inner {
                     .collect();
             }
         }
-        match failed {
-            Some(e) => Err(e),
-            None => merged(replies),
+        let missed: usize = failures.iter().map(|(items, _)| items.len()).sum();
+        if missed == n || failures.iter().any(|(_, e)| is_no_reply(e)) {
+            return Err(failures.swap_remove(0).1);
         }
+        merged(&replies, failures)
     }
 
     /// The `items` of the batch `body` that went to `seat` were not answered, for
-    /// the reason `e`. What they update is deleted, which is an answer if that was
-    /// all they were to do.
+    /// the reason `e`. What they update is deleted, which is the answer to those
+    /// that were to do just that. An error if there are others: they have none.
     async fn not_answered(
         &self,
         seat: &Seat,
         body: &[u8],
-        items: Vec<u32>,
+        items: &[u32],
         e: Error,
         replies: &mut [Option<Reply>],
     ) -> Result<()> {
@@ -534,17 +550,22 @@ impl Inner {
             .map(|&(_, (op, item))| wire::key_of(op, item))
             .collect();
         let deleted = self.make_up(seat, &keys).await;
-        let is_done = updates.len() == items.len()
-            && updates.iter().all(|(_, (op, _))| *op == Op::Del as u8)
-            && deleted.iter().all(Option::is_some);
-        if !is_done {
-            return Err(e);
+        for ((i, (op, _)), reply) in updates.iter().zip(deleted) {
+            if *op == Op::Del as u8 {
+                replies[*i as usize] = reply;
+            }
         }
-        for ((i, _), reply) in updates.iter().zip(deleted) {
-            replies[*i as usize] = reply;
+        match items.iter().all(|&i| replies[i as usize].is_some()) {
+            true => Ok(()),
+            false => Err(e),
         }
-        Ok(())
     }
+}
+
+/// Whether a server answered a batch with what is no reply to it. That is wrong
+/// with more than its items.
+fn is_no_reply(e: &Error) -> bool {
+    matches!(e, Error::Count { .. } | Error::Decode(_))
 }
 
 fn is_update_op(op: u8) -> bool {
@@ -583,33 +604,43 @@ fn posts(parcels: impl Iterator<Item = Parcel>) -> Vec<(Post, Vec<u32>)> {
         .collect()
 }
 
-/// Take in the replies to `items`.
+/// Take in the replies to `items`, from the server that had them.
 fn fill(replies: &mut [Option<Reply>], items: &[u32], outcome: &Outcome) {
-    for (&i, &(status, at, len)) in items.iter().zip(&outcome.index) {
-        let (at, len) = (at as usize, len as usize);
-        replies[i as usize] = Some((status, outcome.body.slice(at..at + len)));
+    for (at, &i) in items.iter().enumerate() {
+        replies[i as usize] = outcome.reply(at).ok();
     }
 }
 
 /// The replies copied into one buffer that the outcome indexes, so slots read as
-/// if one server had answered.
-fn merged(replies: Vec<Option<Reply>>) -> Result<Outcome> {
-    let replies: Vec<_> = replies.into_iter().flatten().collect();
-    let total = replies.iter().map(|(_, b)| b.len()).sum();
+/// if one server had answered. An item without one is among those that failed.
+fn merged(replies: &[Option<Reply>], failures: Vec<Failed>) -> Result<Outcome> {
+    let total = replies.iter().flatten().map(|(_, b)| b.len()).sum();
     if total > u32::MAX as usize {
         return Err(Error::ResponseTooLarge(total));
     }
     let mut body = BytesMut::with_capacity(total);
-    let index = replies
+    let mut index: Box<[_]> = replies
         .iter()
-        .map(|(status, reply)| {
-            let at = body.len() as u32;
-            body.put_slice(reply);
-            (*status, at, reply.len() as u32)
+        .map(|reply| match reply {
+            Some((status, reply)) => {
+                let at = body.len() as u32;
+                body.put_slice(reply);
+                Entry::Reply(*status, at, reply.len() as u32)
+            }
+            None => Entry::Failed(0),
         })
         .collect();
+    for (nth, (items, _)) in (0..).zip(&failures) {
+        for &i in items {
+            // A delete among them may have been made up for.
+            if let Entry::Failed(failure) = &mut index[i as usize] {
+                *failure = nth;
+            }
+        }
+    }
     Ok(Outcome {
         body: body.freeze(),
         index,
+        failures: failures.into_iter().map(|(_, e)| Failure::of(e)).collect(),
     })
 }

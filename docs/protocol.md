@@ -672,6 +672,9 @@ client.
 - The caller of a `DEL` gets the answer to the second one. Every other caller gets the error, although the
   key is gone.
 - If no server answers, the key is not deleted, and every caller gets the error. It is for them to try again.
+- The items of a `BATCH` go to the servers of their keys, and all this is so for each item that one of them
+  did not answer. The shipped clients give such an item the error, and the others their answers. The call
+  fails if no server answered its share, or if one sent something else than a reply to each item.
 - `INCR`, `DECR`, `TAKE`, `ADD`, `LEASESET` and `PERSIST` are not made up for: they do not make other
   copies wrong.
 

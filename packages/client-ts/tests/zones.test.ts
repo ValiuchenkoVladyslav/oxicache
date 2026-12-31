@@ -1401,6 +1401,29 @@ describe("batches over servers that move", () => {
     only.close();
   });
 
+  test("lose what has no server left", async () => {
+    // The one there is of another zone by now, and with that this one is down.
+    const error = spyOn(console, "error").mockImplementation(() => undefined);
+    const w = new World();
+    w.add("a:1", "n1");
+    const two = w.add("a:2", "n2");
+    const failover = { failures: 1, retryMs: NEVER, minUp: 2 };
+    const c = await w.cluster({ failover });
+    const keys = Array.from({ length: 40 }, (_, i) => `k${i}`);
+    await c.batch(keys.map((k, i) => op.set(k, i)));
+    const isLost = keys.map((k) => c.nodeFor(k) === "n2");
+    expect(new Set(isLost).size).toBe(2);
+    two.who = { ...two.who, zone: "b" };
+    const gets = keys.map((k) => op.get<number>(k));
+    const got = await c.batch(gets);
+    expect(got.map((g) => g instanceof IdentityError)).toEqual(isLost);
+    expect(got.every((g, i) => isLost[i] || g === i)).toBe(true);
+    // Now there is nobody for any of them.
+    expect(await failure(c.batch(gets))).toBeInstanceOf(IdentityError);
+    error.mockRestore();
+    c.close();
+  });
+
   test("a server that keeps changing is a failure in the end", async () => {
     const w = new World();
     const one = w.add("a:1", "n0");
@@ -1413,10 +1436,13 @@ describe("batches over servers that move", () => {
       one.who = { ...one.who, name: `n${n}` };
       return real(frame, to);
     };
+    // Of what it has: the other one has some, and answers.
     const keys = Array.from({ length: 400 }, (_, i) => `k${i}`);
-    await expect(c.batch(keys.map((k) => op.get(k)))).rejects.toBeInstanceOf(
-      MovedError,
-    );
+    const got = await c.batch(keys.map((k) => op.get(k)));
+    const lost = got.filter((g) => g instanceof MovedError);
+    expect(lost.length).toBeGreaterThan(0);
+    expect(got.filter((g) => g === null).length).toBe(400 - lost.length);
+    expect(lost.length).toBeLessThan(400);
     one.request = real;
     expect(await c.get("k")).toBeNull();
     c.close();

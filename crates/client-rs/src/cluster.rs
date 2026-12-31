@@ -518,6 +518,10 @@ async fn is_back(node: Arc<Node>, failover: Option<Failover>) -> bool {
 /// that one said; the others fail as before, with the key gone. If no server
 /// could be reached, it is not: repeat an update that failed.
 ///
+/// A [`batch`](Self::batch) loses what a server that failed has of it, and no more:
+/// each of those items has the error in its slot, updates too, and the call fails
+/// only if no server answered.
+///
 /// A server that gives no name and zone is refused, and so is one that says it
 /// is in another zone than it is listed in, and two that go by one name: none of
 /// them is used until that changes. (One server given under two addresses is
