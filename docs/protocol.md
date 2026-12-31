@@ -380,6 +380,12 @@ closed. Clients keep a quiet connection open by sending `PING` after `KEEPALIVE`
 a write — a third of the server's default, so two lost heartbeats still leave the connection
 open.
 
+A request of more than 4 MiB is received into memory of its own, over HTTP too. If the kernel
+refuses that, the server closes the connection without an answer and serves all others as before.
+Nothing of the request is applied. Of those pipelined before it the client knows as much as after
+any lost connection: only what was answered. The value of a `SET`, `SETEX` or `SETXF` over TCP is
+not received that way, but straight to where the cache keeps it.
+
 There is no unauthenticated mode and no way to drop authentication once made. Without TLS the
 token travels in clear text; see the README's TLS section.
 
@@ -457,8 +463,9 @@ previous response), each read of a body and each write of responses; until a req
 authenticated, the TLS handshake and the first request are also held to the 30 s cap TCP
 applies to `AUTH`. Before closing, the server reads and drops what the client still sends for
 up to 5 s, so a client still sending a body it was refused gets the 401 or 413 rather than a
-reset. A 401 carries `WWW-Authenticate: Bearer` and a 405 `Allow`; a HEAD request, refusals included, gets
-the headers without the body.
+reset. (Not where it had no memory for the body: there is no response then.) A 401 carries
+`WWW-Authenticate: Bearer` and a 405 `Allow`; a HEAD request, refusals included, gets the headers
+without the body.
 
 Every response, refusals and `/health` included, says who the server is, as the answer to `AUTH` does
 over TCP. `instance` is written in 16 hexadecimal digits:

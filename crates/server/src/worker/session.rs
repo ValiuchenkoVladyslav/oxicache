@@ -6,6 +6,7 @@
 //! straight into the entry that keeps it ([`Session::vacant`]). The worker
 //! owns the socket, the receive buffers and TLS.
 
+use std::io;
 #[cfg(test)]
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -16,7 +17,7 @@ use oxicache_wire::io::{FrameWriter, INLINE_BODY};
 
 #[cfg(test)]
 use super::probe;
-use super::{DIRECT_MIN, RECV_BUF};
+use super::{DIRECT_MIN, RECV_BUF, warn_refused};
 use crate::hot;
 use crate::uring::InputBuf;
 
@@ -30,6 +31,9 @@ pub(crate) enum Next {
     Full,
     /// Write the queued answers, then close.
     Close,
+    /// The kernel refused the memory for the request that is arriving, of
+    /// which nothing is kept: as [`Close`](Self::Close), but never lingering.
+    Refused,
 }
 
 /// A protocol: turns input into queued answers. The worker owns the
@@ -171,7 +175,8 @@ pub(super) struct Io {
     /// A receive is writing into `acc`'s spare capacity, or into `value`:
     /// neither may be touched until it completes.
     pub(super) filling: bool,
-    /// The session answered for the last time; `Some(linger)`.
+    /// The session answered for the last time, or there is no memory for
+    /// its next request; `Some(linger)`.
     pub(super) closing: Option<bool>,
 }
 
@@ -311,6 +316,7 @@ impl Io {
             Next::Read => return true,
             Next::Full => self.hold = true,
             Next::Close => self.closing = Some(self.session.lingers()),
+            Next::Refused => self.closing = Some(false),
         }
         false
     }
@@ -328,11 +334,22 @@ impl Io {
         (rest >= DIRECT_MIN).then_some(rest)
     }
 
-    /// Append `data` to `acc`.
+    /// Append `data` to `acc`. If the kernel refuses the memory for it, no
+    /// more is served: the queued answers go out and the connection closes,
+    /// without lingering even over HTTP. `acc` is freed now, since a peer may
+    /// take its time to read those answers.
     fn keep(&mut self, data: &[u8]) {
+        if let Err(e) = self.append(data) {
+            warn_refused(&e);
+            self.acc = InputBuf::default();
+            self.next(Next::Refused);
+        }
+    }
+
+    fn append(&mut self, data: &[u8]) -> io::Result<()> {
         debug_assert!(!self.filling);
         if data.is_empty() {
-            return;
+            return Ok(());
         }
         if self.acc.spare() < data.len() {
             // Room for the whole request when its length is known, but no
@@ -344,9 +361,9 @@ impl Io {
                 None => 0,
             };
             self.acc
-                .reserve(data.len().max(want).max(RECV_BUF.min(have * 2)));
+                .reserve(data.len().max(want).max(RECV_BUF.min(have * 2)))?;
         }
-        self.acc.extend_from_slice(data);
+        self.acc.extend_from_slice(data)
     }
 }
 

@@ -1002,6 +1002,113 @@ fn tls_cert_enables_tls_on_both_listeners() {
     assert!(log.contains("server.pem"), "{log}");
 }
 
+/// Let `r` have `more` bytes of address space than it has.
+fn limit_memory(r: &Running, more: u64) {
+    let pid = r.child.id();
+    let statm = std::fs::read_to_string(format!("/proc/{pid}/statm")).unwrap();
+    let pages: u64 = statm.split_whitespace().next().unwrap().parse().unwrap();
+    // SAFETY: takes no pointers.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.cast_unsigned();
+    let l = libc::rlimit {
+        rlim_cur: pages * page + more,
+        rlim_max: libc::RLIM_INFINITY,
+    };
+    // SAFETY: a live rlimit, and no room for the old one.
+    let set =
+        unsafe { libc::prlimit(pid.cast_signed(), libc::RLIMIT_AS, &l, std::ptr::null_mut()) };
+    assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+}
+
+/// The body of a request there is no memory for.
+const HUGE: usize = 48 << 20;
+
+/// Have `r`, which may take `more` MiB, receive a request of [`HUGE`] bytes that
+/// starts with `head` on `s`. Only `s` is closed: every other connection, made
+/// with `open`, is served as before.
+fn refuses_one<S: Read + Write>(
+    r: Running,
+    more: u64,
+    mut s: S,
+    head: &[u8],
+    open: impl Fn(SocketAddr) -> S,
+) {
+    let authed = || {
+        let mut s = open(r.addr);
+        assert_eq!(auth(&mut s, b"t").0, Status::Ok);
+        s
+    };
+    // Dealt out in turn: the worker of `s` has another one of these.
+    let workers = std::thread::available_parallelism().unwrap().get();
+    let mut others: Vec<S> = (0..workers).map(|_| authed()).collect();
+    let set = wire::encode_set(b"k", b"kept");
+    assert_eq!(ask(&mut others[0], Op::Set, &set), (Status::Ok, vec![]));
+    limit_memory(&r, more << 20);
+
+    let part = vec![0; 1 << 20];
+    let sent = s
+        .write_all(head)
+        .and_then(|()| (0..HUGE >> 20).try_for_each(|_| s.write_all(&part)));
+    let end = s.read(&mut [0]);
+    let closed = match &end {
+        Ok(n) => *n == 0,
+        // How a read that times out fails.
+        Err(e) => e.kind() != std::io::ErrorKind::WouldBlock,
+    };
+    assert!(closed, "{more}: sent {sent:?}, then {end:?}");
+
+    others.push(authed());
+    for s in &mut others {
+        assert_eq!(ask(s, Op::Get, b"k"), (Status::Ok, b"kept".to_vec()));
+    }
+    drop(others);
+    let (ok, log) = r.interrupt();
+    assert!(ok, "{log}");
+    let said: Vec<_> = log.split("closing its connection").collect();
+    assert_eq!(said.len(), 2, "{log}");
+    let bytes = said[1].split("a buffer of ").nth(1).unwrap();
+    let bytes: u64 = bytes.split(' ').next().unwrap().parse().unwrap();
+    // Which of the two it was.
+    assert_eq!(bytes > 16 << 20, more > 4, "{log}");
+}
+
+/// A request that the kernel refuses the memory for costs its own connection,
+/// not the server. Input moves to a mapping of its own once it takes more than
+/// 4 MiB, and that is of 16 at most at first: so with 4 MiB left it gets none,
+/// and with 20 one that cannot grow to the whole request.
+#[test]
+fn a_request_there_is_no_memory_for_costs_one_connection() {
+    let plain = |addr| {
+        let s = TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s
+    };
+    let batch = wire::encode_header(Op::Batch as u8, HUGE);
+    // The second is of one chunk.
+    let posts = [
+        format!("Content-Length: {HUGE}\r\n\r\n"),
+        format!("Transfer-Encoding: chunked\r\n\r\n{HUGE:x}\r\n"),
+    ]
+    .map(|body| format!("POST /batch HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer t\r\n{body}"));
+    for more in [4, 20] {
+        for post in &posts {
+            let mut r = start(&[("OXICACHE_HTTP_ADDR", "127.0.0.1:0")]);
+            let s = plain(r.listening("http"));
+            refuses_one(r, more, s, post.as_bytes(), plain);
+        }
+
+        let r = start(&[]);
+        let mut s = plain(r.addr);
+        assert_eq!(auth(&mut s, b"t").0, Status::Ok);
+        refuses_one(r, more, s, &batch, plain);
+
+        // Decrypted first, and appended a record at a time.
+        let r = start(&[("OXICACHE_TLS_CERT", SERVER_PEM)]);
+        let mut s = tls_connect(r.addr);
+        assert_eq!(auth(&mut s, b"t").0, Status::Ok);
+        refuses_one(r, more, s, &batch, tls_connect);
+    }
+}
+
 /// Have `calls` fail with `errno` in `c`, which ends after ten seconds: a
 /// server that starts all the same.
 fn refuse(c: &mut Command, calls: &[libc::c_long], errno: libc::c_int) {
