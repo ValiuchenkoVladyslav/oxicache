@@ -263,7 +263,7 @@ impl Outbox {
             } else {
                 sets.late[to as usize].add(hash, key, &self.hasher);
             }
-            drop(sets);
+            // With the part still locked, for `len`.
             self.in_flight.fetch_sub(1, Relaxed);
         }
     }
@@ -291,7 +291,10 @@ impl Outbox {
 
     /// Keys not written yet, those being written included.
     pub fn len(&self) -> usize {
-        let held: usize = self.parts.iter().map(|p| p.0.lock().len()).sum();
+        // All at once: one that is put back into a part already counted would be
+        // in neither number.
+        let parts: Vec<_> = self.parts.iter().map(|p| p.0.lock()).collect();
+        let held: usize = parts.iter().map(|sets| sets.len()).sum();
         held + self.in_flight.load(Relaxed)
     }
 
@@ -400,6 +403,26 @@ mod tests {
             assert!(part.len() >= 10 || o.len() == 0);
             v.extend(part);
         }
+    }
+
+    /// Who waits until all is written must not miss a key that could not be.
+    #[test]
+    fn one_that_is_put_back_is_counted_all_along() {
+        let o = Outbox::new(1 << 20);
+        let first = |k: &Vec<u8>| ((hash_of(&o.hasher, k) >> 40) as usize).is_multiple_of(PARTS);
+        o.put(To::General, &(0..).map(key).find(first).unwrap());
+        let done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !done.load(Relaxed) {
+                    drop(o.take(To::General));
+                    drop(o.take_late(To::General, 1));
+                }
+            });
+            let missed = (0..20_000).filter(|_| o.len() == 0).count();
+            done.store(true, Relaxed);
+            assert_eq!(missed, 0);
+        });
     }
 
     #[test]

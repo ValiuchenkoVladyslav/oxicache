@@ -1171,7 +1171,7 @@ impl Cache {
         shard::check_fits(key, len, capacity)?;
         if len > slab::MAX_SLAB && !large::spare(len) {
             let cost = shard::cost_of(key.len(), len);
-            return Err(TooLarge { cost, capacity });
+            return Err(TooLarge::Entry { cost, capacity });
         }
         Ok(Vacant::new(key, len, ttl.into()))
     }
@@ -2412,7 +2412,10 @@ mod tests {
         c.rebalance();
         v.extend(&big);
         let err = c.insert(v).unwrap_err();
-        assert!(err.cost > err.capacity, "{err}");
+        assert!(
+            matches!(err, TooLarge::Entry { cost, capacity } if cost > capacity),
+            "{err}"
+        );
         assert_eq!(c.len(), 1_000, "nothing evicted");
         assert!(c.get(b"big").is_none());
         assert!(c.used_bytes() <= c.per_shard.load(Relaxed));
@@ -3518,7 +3521,10 @@ mod tests {
         let c = one_shard(1 << 40);
         let len = u32::MAX as usize + 1;
         let err = c.vacant(b"k", len, 0).unwrap_err();
-        assert!(err.cost > err.capacity, "{err}");
+        assert!(
+            matches!(err, TooLarge::Entry { cost, capacity } if cost > capacity),
+            "{err}"
+        );
         assert!(c.vacant(b"k", usize::MAX, 0).is_err());
         assert!(c.vacant(b"k", 1 << 20, 0).is_ok());
     }
@@ -3532,7 +3538,7 @@ mod tests {
         let err = c
             .set_ex(&long, b"v", Ttl::with_early(1_000, 100))
             .unwrap_err();
-        assert!(err.cost > err.capacity, "{err}");
+        assert_eq!(err, TooLarge::Key(MAX_KEY + 1));
         assert!(c.vacant(&long, 1, 0).is_err());
         let longest = vec![b'k'; MAX_KEY];
         c.set_ex(&longest, b"v", Ttl::with_early(60_000, 1_000))

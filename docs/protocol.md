@@ -714,7 +714,7 @@ between servers of one version: nothing here is kept stable, and clients have no
 
 | log | named | has | read by |
 |---|---|---|---|
-| general | `<prefix>-general` | `SET`, `SETEX`, `SETXF`, `DEL`, `GETDEL`, also of a key that was not there and also refused as `TooLarge`; an `EXPIRE` that shortens the TTL or finds no key | every server |
+| general | `<prefix>-general` | `SET`, `SETEX`, `SETXF`, `DEL`, `GETDEL`, also of a key that was not there and also refused as `TooLarge`; an `EXPIRE` with a TTL that is shorter or finds no key | every server |
 | zone | `<prefix>-zone-<zone>` | while a server of the zone is away: a `LEASESET` or an `ADD` that stored | the servers of the zone |
 | state | `<prefix>-state-<zone>` | of each server, whether it is away or back | the servers of the zone |
 
