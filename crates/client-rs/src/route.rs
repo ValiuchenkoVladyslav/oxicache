@@ -52,23 +52,10 @@ const MOVES: usize = 3;
 /// How many times servers are asked to delete what an update has left behind.
 const TRIES: usize = 16;
 
-/// Whether what a request asked for may have been done although it failed: its
-/// answer was lost, or was not one.
-fn is_lost(e: &Error) -> bool {
-    matches!(
-        e,
-        Error::Closed
-            | Error::InvalidStatus(_)
-            | Error::ResponseTooLarge(_)
-            | Error::Count { .. }
-            | Error::Decode(_)
-    )
-}
-
 /// Whether a server may not have done what it was asked for, or not have told the
 /// others, as opposed to having refused it.
 fn is_missed(e: &Error) -> bool {
-    unreachable(e) || is_lost(e)
+    unreachable(e) || is_no_reply(e)
 }
 
 /// Whether the other copies of its key are wrong once it is made.
@@ -378,7 +365,7 @@ impl Inner {
                     left = nowhere;
                 }
             }
-            for (post, items) in posts(parcels.into_values()) {
+            for (post, items) in posts(parcels) {
                 let node = post.seat.node.clone();
                 let Ok(answer) = post.land(self, false).await else {
                     // Another server is there by now: that one may be asked, but once.
@@ -484,7 +471,7 @@ impl Inner {
             // Every server is waited for even after one fails: each is applying
             // its share.
             let mut again: Vec<u32> = Vec::new();
-            for (post, items) in posts(parcels.into_values()) {
+            for (post, items) in posts(parcels) {
                 let seat = post.seat.clone();
                 let e = match post.land(self, true).await {
                     Ok(answer) => {
@@ -595,8 +582,9 @@ fn put(
 }
 
 /// Queue every parcel, before any is waited for.
-fn posts(parcels: impl Iterator<Item = Parcel>) -> Vec<(Post, Vec<u32>)> {
+fn posts(parcels: BTreeMap<usize, Parcel>) -> Vec<(Post, Vec<u32>)> {
     parcels
+        .into_values()
         .map(|parcel| {
             let body = parcel.enc.finish().into();
             (Post::new(parcel.seat, Op::Batch, body), parcel.items)

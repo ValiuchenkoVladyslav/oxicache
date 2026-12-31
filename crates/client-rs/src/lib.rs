@@ -520,15 +520,14 @@ pub(crate) struct Client {
 #[derive(Clone, Debug)]
 enum Failure {
     Io(std::io::ErrorKind, String),
-    /// EOF, reset, or a hang-up before AUTH was answered.
+    /// EOF, reset, a hang-up before AUTH was answered, or an answer nobody
+    /// asked for.
     Closed,
     /// What AUTH was refused with.
     Status(Status, String),
     ResponseTooLarge(usize),
     /// The server sent a status byte the protocol does not have.
     InvalidStatus(u8),
-    /// The server sent a frame nobody asked for: matching can't be trusted.
-    Desync,
     /// The server takes the token but does not say who it is. It may be
     /// replaced by one that does.
     Identity(String),
@@ -554,7 +553,7 @@ impl Failure {
     fn error(&self) -> Error {
         match self {
             Self::Io(kind, message) => Error::Io(std::io::Error::new(*kind, message.clone())),
-            Self::Closed | Self::Desync => Error::Closed,
+            Self::Closed => Error::Closed,
             Self::Status(status, message) => Error::Status {
                 status: *status,
                 message: message.clone(),
@@ -1972,7 +1971,7 @@ async fn read_loop<R: AsyncRead + Unpin>(
                     // so a response with no reply waiting is unsolicited: the
                     // stream is desynchronised and matching can't be trusted.
                     let Some((reply, _)) = oldest.take().or_else(|| pending.try_recv().ok()) else {
-                        break 'read Failure::Desync;
+                        break 'read Failure::Closed;
                     };
                     let res = match Status::from_u8(status) {
                         Some(status) if status.is_answer() => Ok((status, body)),

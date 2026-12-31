@@ -782,10 +782,6 @@ impl Cluster {
         Self::alike(dns, token).connect().await
     }
 
-    pub(crate) fn compress_above(&self) -> usize {
-        self.inner.compress_above
-    }
-
     /// How many times a connection to a server in use has been re-established.
     #[doc(hidden)]
     pub fn reconnects(&self) -> u64 {
