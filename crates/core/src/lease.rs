@@ -122,9 +122,15 @@ impl Leases {
         }
     }
 
+    /// The lease out on `key` at `now`.
+    fn find(&self, hash: u64, key: &[u8], now: u64) -> Option<&Held> {
+        let held = self.0.as_ref()?.map.get(&hash)?;
+        (held.deadline > now && *held.key == *key).then_some(held)
+    }
+
     /// Whether `key` has a lease out at `now`.
     pub fn held(&self, hash: u64, key: &[u8], now: u64) -> bool {
-        self.0.as_ref().is_some_and(|t| t.held(hash, key, now))
+        self.find(hash, key, now).is_some()
     }
 
     /// A lease on `key` for `ms` (clamped to 1..=[`MAX_LEASE_MS`]), unless
@@ -145,9 +151,11 @@ impl Leases {
     /// out at `now`. A lease that was not is left alone: it is someone
     /// else's, or lapsed, which the next grant or sweep sees to.
     pub fn redeem(&mut self, hash: u64, key: &[u8], token: u64, now: u64) -> bool {
-        self.0
-            .as_mut()
-            .is_some_and(|t| t.redeem(hash, key, token, now))
+        let ours = self.find(hash, key, now).is_some_and(|h| h.token == token);
+        if ours {
+            self.cancel(hash);
+        }
+        ours
     }
 
     /// Leases out, lapsed ones included until a sweep.
@@ -185,12 +193,6 @@ impl Table {
         }
     }
 
-    fn held(&self, hash: u64, key: &[u8], now: u64) -> bool {
-        self.map
-            .get(&hash)
-            .is_some_and(|h| h.deadline > now && *h.key == *key)
-    }
-
     fn grant(&mut self, hash: u64, key: &[u8], now: u64, ms: u64, capacity: usize) -> Grant {
         if let Some(h) = self.map.get(&hash)
             && h.deadline > now
@@ -224,16 +226,6 @@ impl Table {
         );
         self.bytes += cost;
         Grant::Won(token)
-    }
-
-    fn redeem(&mut self, hash: u64, key: &[u8], token: u64, now: u64) -> bool {
-        match self.map.get(&hash) {
-            Some(h) if h.token == token && h.deadline > now && *h.key == *key => {
-                self.cancel(hash);
-                true
-            }
-            _ => false,
-        }
     }
 
     fn token(&mut self) -> u64 {

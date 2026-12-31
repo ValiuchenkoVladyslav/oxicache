@@ -35,12 +35,8 @@ pub const fn code(ms: u64) -> u8 {
         ms
     };
     let e = 63 - ms.leading_zeros();
-    let m = if e >= 3 {
-        (ms >> (e - 3)) & 7
-    } else {
-        (ms << (3 - e)) & 7
-    };
-    let c = (e << 3) as u64 | m;
+    // The three bits below the highest one, zeros where `ms` has none.
+    let c = (e << 3) as u64 | ((ms << 3) >> e) & 7;
     // A window under 2 ms codes as 0 or 1 by its mantissa: both are 1 ms.
     if c == 0 { 1 } else { c as u8 }
 }

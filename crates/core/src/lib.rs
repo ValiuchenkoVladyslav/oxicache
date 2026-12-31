@@ -1127,7 +1127,6 @@ impl Cache {
     /// it. So it is for every write that would have replaced it.
     #[inline]
     pub fn set_ex(&self, key: &[u8], value: &[u8], ttl: impl Into<Ttl>) -> Result<(), TooLarge> {
-        // Not `set_many` of one: its scratch is a heap allocation per write.
         self.ease();
         let guard = epoch::pin();
         let mut now = Now::new(self);
@@ -1292,13 +1291,7 @@ impl Cache {
 
     #[inline]
     pub fn del(&self, key: &[u8]) -> bool {
-        // Not `del_many` of one: its scratch is a heap allocation per call.
-        let guard = epoch::pin();
-        let (shard, hash) = self.locate(key);
-        let (found, retired) = shard.del(hash, key, || self.now(), &guard);
-        self.counters.dels(&guard, found as u64, !found as u64);
-        collect(&guard, retired);
-        found
+        self.getdel_in(key, &epoch::pin()).is_some()
     }
 
     /// Delete `key` and return the value it held: GETDEL, a read and a
