@@ -10,7 +10,7 @@ use oxicache_wire::Status;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
-use crate::{Addr, Client, Error, Tcp};
+use crate::{Addr, Client, Error, LONGEST, Tcp};
 
 /// What a cluster does with a server it cannot reach, and with a zone that has
 /// lost too many of them.
@@ -100,9 +100,6 @@ pub(crate) struct Node {
 const DEADLINE_BITS: u32 = 48;
 const DEADLINE_MAX: u64 = (1 << DEADLINE_BITS) - 1;
 const FAILURES_MAX: u32 = (u64::MAX >> DEADLINE_BITS) as u32;
-
-/// The longest a clock is asked to wait: none could not add it.
-pub(crate) const LONGEST: Duration = Duration::from_secs(365 * 24 * 3600);
 
 /// The failures `policy` drops a server after, within what the count can
 /// hold: a limit above it could never be reached.

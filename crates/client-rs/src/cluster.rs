@@ -22,12 +22,12 @@ use tokio::time::Instant;
 
 use crate::cmd::{Bucket, Incr, TakeTokens};
 use crate::dns::Dns;
-use crate::node::{Failover, LONGEST, Node, unreachable};
+use crate::node::{Failover, Node, unreachable};
 use crate::route::Via;
 use crate::zone::{
     Common, JOIN_TIMEOUT, Open, Seat, Servers, View, Zone, Zones, invalid, is_there, joined,
 };
-use crate::{Body, Error, Expiry, Get, Reply, Result, Runtime, Set, Tcp, lz4, ttl_ms};
+use crate::{Body, Error, Expiry, Get, LONGEST, Reply, Result, Runtime, Set, Tcp, lz4, ttl_ms};
 
 /// How long a cluster of which no server answers takes to say so, unless they
 /// all fail before.
