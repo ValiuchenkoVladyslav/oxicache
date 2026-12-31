@@ -6,47 +6,22 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use oxicache_client::{Batch, Bucket, Cluster, Error, Expiry, Result, Tcp, Tls, Tokens};
-use oxicache_server::{Options, Running, Server};
+use oxicache_server::Options;
 use oxicache_wire::{Op, Status};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use common::{
-    any, cache, find_key, frame, listen, opts, read_request, refused, tls_opts, trusting, who,
+    Served, any, cache, find_key, frame, listen, opts, read_request, refused, tls_opts, trusting,
+    who,
 };
 
-/// A running server; dropping it stops accepting and closes every
-/// connection it serves.
-struct Served {
-    server: Running,
-}
-
-impl Served {
-    fn bind(addr: SocketAddr, opts: Options) -> Self {
-        let server = Server::bind(addr, cache(64, 4), opts).unwrap().start();
-        Self { server }
-    }
-
-    fn local_addr(&self) -> SocketAddr {
-        self.server.local_addr()
-    }
-
-    fn open_connections(&self) -> usize {
-        self.server.open_connections()
-    }
-
-    /// Stop and release the address: the listener is gone when this returns.
-    async fn stop(self) -> SocketAddr {
-        let addr = self.local_addr();
-        tokio::task::spawn_blocking(move || drop(self))
-            .await
-            .unwrap();
-        addr
-    }
-}
-
 fn serve(opts: Options) -> Served {
-    Served::bind(any(), opts)
+    serve_at(any(), opts)
+}
+
+fn serve_at(addr: SocketAddr, opts: Options) -> Served {
+    Served::bind(addr, "s", "a", opts, cache(64, 4))
 }
 
 /// A cluster of the one server at `addr`.
@@ -57,7 +32,7 @@ async fn connect(addr: SocketAddr, tcp: Tcp) -> Result<Cluster> {
 
 async fn start() -> (Served, Cluster) {
     let server = serve(opts());
-    let client = connect(server.local_addr(), Tcp::new("t")).await.unwrap();
+    let client = connect(server.addr(), Tcp::new("t")).await.unwrap();
     (server, client)
 }
 
@@ -75,7 +50,7 @@ async fn ping_round_trips() {
 async fn a_keepalive_no_clock_can_add_is_never_due() {
     let s = serve(opts());
     let tcp = Tcp::new("t").keepalive(Duration::MAX);
-    let client = connect(s.local_addr(), tcp).await.unwrap();
+    let client = connect(s.addr(), tcp).await.unwrap();
     client.set("k", 1).await.unwrap();
     assert_eq!(client.get::<i32>("k").await.unwrap(), Some(1));
 }
@@ -84,7 +59,7 @@ async fn a_keepalive_no_clock_can_add_is_never_due() {
 async fn keepalive_outlives_the_server_idle_timeout() {
     let idle = Duration::from_secs(1);
     let server = serve(opts().idle_timeout(Some(idle)));
-    let addr = server.local_addr();
+    let addr = server.addr();
     // Pinging every 200 ms keeps the connection open across 1.5 s of silence;
     // the margins are wide because a loaded runner can stall timers.
     let quiet = connect(addr, Tcp::new("t").keepalive(Duration::from_millis(200)))
@@ -99,10 +74,10 @@ async fn keepalive_outlives_the_server_idle_timeout() {
     quiet.set("k", 1u8).await.unwrap();
     silent.set("k", 1u8).await.unwrap();
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    assert_eq!(server.open_connections(), 1);
+    assert_eq!(server.server.open_connections(), 1);
     assert_eq!(quiet.get::<u8>("k").await.unwrap(), Some(1));
     assert_eq!(silent.get::<u8>("k").await.unwrap(), Some(1));
-    assert_eq!(server.open_connections(), 2);
+    assert_eq!(server.server.open_connections(), 2);
     assert_eq!(quiet.reconnects(), 0);
     assert_eq!(silent.reconnects(), 1);
 }
@@ -164,7 +139,7 @@ async fn pipelined_concurrent_calls() {
 #[tokio::test]
 async fn bad_frame_reports_status() {
     let (server, _client) = start().await;
-    let mut raw = TcpStream::connect(server.local_addr()).await.unwrap();
+    let mut raw = TcpStream::connect(server.addr()).await.unwrap();
     raw.write_all(&oxicache_wire::encode_header(
         oxicache_wire::Op::Auth as u8,
         1,
@@ -189,10 +164,8 @@ async fn bad_frame_reports_status() {
 
 #[tokio::test]
 async fn token_auth() {
-    let server = Server::bind(any(), cache(64, 1), Options::new("s3cret"))
-        .unwrap()
-        .start();
-    let addr = server.local_addr();
+    let server = serve(Options::new("s3cret"));
+    let addr = server.addr();
 
     // Wrong (or empty) token: no client comes out of `connect`.
     for wrong in [&b"s3cre"[..], b""] {
@@ -563,14 +536,14 @@ async fn server_restart_is_repaired_by_the_next_call() {
     // Down: the call fails with a connection error, not a protocol one.
     let err = client.get::<u8>("k").await.unwrap_err();
     assert!(matches!(err, Error::Io(_) | Error::Closed), "{err}");
-    let server = Served::bind(addr, opts());
-    assert_eq!(server.local_addr(), addr);
+    let server = serve_at(addr, opts());
+    assert_eq!(server.addr(), addr);
     // Back: the next call reconnects (the cache is new, so the key is gone).
     assert_eq!(client.get::<u8>("k").await.unwrap(), None);
     client.set("k", 2u8).await.unwrap();
     assert_eq!(client.get::<u8>("k").await.unwrap(), Some(2));
     assert_eq!(client.reconnects(), 1);
-    assert_eq!(server.open_connections(), 1);
+    assert_eq!(server.server.open_connections(), 1);
 }
 
 /// A fake that hangs up on the first GET of connection 0 and answers it on
@@ -851,7 +824,7 @@ async fn failed_reconnects_back_off() {
 #[tokio::test]
 async fn tls_round_trips_and_reconnects() {
     let server = serve(tls_opts());
-    let addr = server.local_addr();
+    let addr = server.addr();
     let client = connect(addr, Tcp::new("t").tls(trusting("127.0.0.1")))
         .await
         .unwrap();
@@ -862,16 +835,16 @@ async fn tls_round_trips_and_reconnects() {
     );
     // A restart is a new handshake as well as a new AUTH.
     let addr = server.stop().await;
-    let server = Served::bind(addr, tls_opts());
+    let server = serve_at(addr, tls_opts());
     assert_eq!(client.get::<String>("k").await.unwrap(), None);
     assert_eq!(client.reconnects(), 1);
-    assert_eq!(server.open_connections(), 1);
+    assert_eq!(server.server.open_connections(), 1);
 }
 
 #[tokio::test]
 async fn tls_refuses_an_untrusted_server() {
     let server = serve(tls_opts());
-    let addr = server.local_addr();
+    let addr = server.addr();
     // The certificate is for localhost / 127.0.0.1, not this name.
     let err = connect(addr, Tcp::new("t").tls(trusting("example.com")))
         .await
@@ -887,7 +860,7 @@ async fn tls_refuses_an_untrusted_server() {
     assert!(matches!(err, Error::Closed | Error::Io(_)), "{err}");
     // And a TLS client against a plain server does not get through either.
     let plain = serve(opts());
-    let err = connect(plain.local_addr(), Tcp::new("t").tls(trusting("localhost")))
+    let err = connect(plain.addr(), Tcp::new("t").tls(trusting("localhost")))
         .await
         .err()
         .unwrap();
