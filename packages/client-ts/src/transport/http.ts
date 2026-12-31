@@ -166,7 +166,7 @@ function replyOf(res: Response, body: Uint8Array): Reply | StatusError {
 }
 
 class HttpTransport implements Transport {
-  private who: Identity | null = null;
+  identity: Identity | null = null;
   private readonly base: string;
   private readonly fetch: Fetch;
   private readonly silenceMs: number;
@@ -250,7 +250,7 @@ class HttpTransport implements Transport {
         `the server at ${this.base} was refused, as it does not say who it is`,
       );
     }
-    this.who = who;
+    this.identity = who;
     if (to !== undefined && !isSame(who, to))
       throw new MovedError(
         who,
@@ -264,10 +264,6 @@ class HttpTransport implements Transport {
   async ping(ms = this.silenceMs): Promise<void> {
     const silenceMs = Math.min(ms, this.silenceMs);
     await this.send(encodePingFrame(), undefined, silenceMs);
-  }
-
-  get identity(): Identity | null {
-    return this.who;
   }
 
   close(): void {

@@ -241,14 +241,9 @@ function isRead(frame: Uint8Array): boolean {
 }
 
 /** What {@link TcpOptions} come to: every default filled in. */
-interface Settings {
-  host: string;
-  port: number;
-  tls: TlsOptions | null;
+interface Settings extends Required<Omit<TcpOptions, "token" | "tls">> {
   token: Uint8Array;
-  keepaliveMs: number;
-  connectTimeoutMs: number;
-  silenceMs: number;
+  tls: TlsOptions | null;
 }
 
 /**
