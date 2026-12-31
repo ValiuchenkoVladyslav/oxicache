@@ -7,7 +7,7 @@
 //! op 1 GET   key                          -> Ok, value | NotFound
 //! op 2 SET   u32 klen, key, value         -> Ok | TooLarge
 //! op 3 DEL   key                          -> Ok (deleted) | NotFound
-//! op 4 AUTH  token                        -> Ok, u64 instance, u32 nlen, name,
+//! op 4 AUTH  token                        -> Ok, u64 instance, u8 log, u32 nlen, name,
 //!                                            u32 zlen, zone, version | Unauthorized
 //! op 5 PING  (ignored)                    -> Ok
 //! op 6 BATCH u32 count, count × (u8 op, u32 len, body)
