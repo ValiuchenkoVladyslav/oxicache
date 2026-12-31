@@ -491,6 +491,25 @@ fn a_server_starts_and_leaves_without_the_log() {
     assert!(start.elapsed() < Duration::from_secs(1));
 }
 
+/// A server is told to leave in the same moment as a broker dies.
+#[test]
+fn who_leaves_waits_for_the_log_to_come_back() {
+    let broker = Memory::new();
+    let a = Server::start(&broker, "a", "z1");
+    assert!(a.following.away());
+    broker.set_down(true);
+    a.set("k", "new");
+    let before = broker.entries("t-general").len();
+    let back = broker.clone();
+    let brokers = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(15));
+        back.set_down(false);
+    });
+    a.following.finish();
+    assert_eq!(broker.entries("t-general").len(), before + 1);
+    brokers.join().unwrap();
+}
+
 /// As a name does that no DNS server answers for.
 #[test]
 fn what_blocks_a_thread_is_not_waited_for() {

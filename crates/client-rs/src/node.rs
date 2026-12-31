@@ -264,8 +264,12 @@ impl Node {
         // that attempt's outcome is not news.
         self.counted.fetch_max(self.client.setbacks(), Relaxed);
         if let Some(policy) = failover {
-            self.health
-                .store(health(limit(policy), due(policy, self.now())), Relaxed);
+            let now = self.now();
+            // It has the time of the next one already if this was the ping that was
+            // due.
+            let next = deadline(self.health.load(Relaxed));
+            let next = if next > now { next } else { due(policy, now) };
+            self.health.store(health(limit(policy), next), Relaxed);
         }
     }
 }
@@ -301,6 +305,24 @@ mod tests {
     fn node() -> Arc<Node> {
         let addr = Addr::parse("127.0.0.1:1").unwrap();
         Node::new(&addr, 0, Tcp::new(""), &Arc::default(), Instant::now())
+    }
+
+    /// However long it is waited for: a server whose address leads nowhere any more
+    /// is found at its new one as soon as another.
+    #[tokio::test(start_paused = true)]
+    async fn the_next_ping_is_due_from_when_the_last_was_sent() {
+        let policy = Failover::default();
+        let (n, start) = (node(), Instant::now());
+        let second = Duration::from_secs(1);
+        n.drop_out(Some(policy));
+        assert_eq!(n.due(), Some(start + 15 * second));
+        for round in 1..4 {
+            tokio::time::sleep_until(start + round * 15 * second).await;
+            n.pinged(policy);
+            tokio::time::advance(2 * second).await;
+            n.drop_out(Some(policy));
+            assert_eq!(n.due(), Some(start + (round + 1) * 15 * second));
+        }
     }
 
     /// A server that is down stays so until it answers; until then it is due a

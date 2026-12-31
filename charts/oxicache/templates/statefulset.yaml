@@ -147,8 +147,10 @@ spec:
               value: {{ $log.prefix | quote }}
             - name: OXICACHE_LOG_REPLICAS
               value: {{ $log.replicas | int64 | quote }}
+            {{- with $log.queue }}
             - name: OXICACHE_LOG_QUEUE
-              value: {{ include "oxicache.size" $log.queue | quote }}
+              value: {{ include "oxicache.size" . | quote }}
+            {{- end }}
             {{- if $log.auth.user }}
             - name: OXICACHE_LOG_USER
               value: {{ $log.auth.user | quote }}

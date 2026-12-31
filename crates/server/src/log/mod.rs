@@ -58,8 +58,9 @@ const ANNOUNCE: Duration = Duration::from_secs(5);
 const NOTICE: Duration = Duration::from_secs(1);
 /// How long a server that comes back gets to read what it missed.
 const REPLAY: Duration = Duration::from_secs(60);
-/// How long a server that leaves gets to send what it still has.
-const FLUSH: Duration = Duration::from_secs(10);
+/// How long a server that leaves gets to send what it still has. A broker may have
+/// died just then, and others take its place within 15 s.
+const FLUSH: Duration = Duration::from_secs(20);
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

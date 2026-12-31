@@ -337,6 +337,8 @@ fn the_log_needs_all_its_settings() {
     fails(&["--log-ca", "ca.pem"], "nats+tls://");
     fails(&["--log-credentials", "/nowhere"], "/nowhere");
     fails(&["--log-prefix", "a.b"], "--log-prefix");
+    // Its queue would be more than the server may take in all.
+    fails(&["--capacity", "63M", "--log-queue", "64M"], "--log-queue");
 }
 
 /// With nobody left to read its output, as after a Ctrl-C of

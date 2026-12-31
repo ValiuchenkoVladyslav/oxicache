@@ -55,9 +55,10 @@ log:
   prefix: oxicache
   # On how many brokers the servers keep the logs that they create.
   replicas: 3
-  # Memory of each server, out of its `capacity`, for what the log does not take
-  # while it is down. When it is full, other zones are not told of some changes.
-  queue: 64M
+  # Memory of each server, out of its `capacity` and no more than that, for what the
+  # log does not take while it is down. When it is full, other zones are not told of
+  # some changes. Without one it is 64M, or the `capacity` if that is less.
+  queue: ""
   # What the brokers know the servers by, from a Secret that is there already: a
   # `user` and its password, or without one a NATS credentials file.
   auth:
@@ -98,7 +99,7 @@ extraEnv: []
 # A memory limit goes above `capacity`: the server keeps within that.
 resources: {}
 
-# Time for a server that stops: up to 20 s to send what the log does not have yet,
+# Time for a server that stops: up to 30 s to send what the log does not have yet,
 # and then to save the snapshot.
 terminationGracePeriodSeconds: 120
 

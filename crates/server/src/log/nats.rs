@@ -18,6 +18,7 @@ use async_nats::{Client, ConnectErrorKind, ConnectOptions, Event, Message, Subsc
 use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD;
 use bytes::Bytes;
+use futures_util::stream::FuturesUnordered;
 use futures_util::{FutureExt as _, StreamExt as _};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -34,6 +35,9 @@ use super::{Error, Of, Provider, Reading, Result, Session, Standing};
 const PING: Duration = Duration::from_secs(1);
 /// For the broker to answer.
 const ANSWER: Duration = Duration::from_secs(5);
+/// How often one is asked for a stream until it does. While that has no leader, for
+/// 4 to 9 s after a broker died, the question is lost.
+const AGAIN: Duration = Duration::from_secs(1);
 /// From when a connection is lost until the client would have another: by then nobody
 /// uses it any more, and it ends. Until then it keeps its socket.
 const OVER: Duration = Duration::from_secs(60);
@@ -357,8 +361,15 @@ impl Conn {
 
     /// How the stream is, as its leader knows; `None` if there is none.
     async fn info(&self, stream: &str) -> Result<Option<Info>> {
-        let what = format!("STREAM.INFO.{stream}");
-        match self.ask(&what, &json!({})).await? {
+        let (what, with) = (format!("STREAM.INFO.{stream}"), json!({}));
+        let mut asked = FuturesUnordered::new();
+        let answer = loop {
+            asked.push(self.ask(&what, &with));
+            if let Ok(Some(answer)) = timeout(AGAIN, asked.next()).await {
+                break answer?;
+            }
+        };
+        match answer {
             Ok(info) => Ok(Some(info)),
             Err(e) if e.err_code == NO_STREAM => Ok(None),
             Err(e) => Err(e.into_error(stream)),
@@ -749,6 +760,8 @@ mod tests {
         any: Vec<u64>,
         leader: Vec<u64>,
         first_seq: u64,
+        /// How many more questions are lost, as there is no leader yet.
+        lost: usize,
     }
 
     const fn at(seq: u64) -> u64 {
@@ -756,7 +769,11 @@ mod tests {
     }
 
     impl Stream {
-        fn answer(&self, subject: &str, asked: &Value) -> Vec<(String, String)> {
+        fn answer(&mut self, subject: &str, asked: &Value) -> Vec<(String, String)> {
+            if self.lost > 0 {
+                self.lost -= 1;
+                return vec![];
+            }
             let from = asked["seq"].as_u64().unwrap_or(0);
             let last = self.leader.last().copied().unwrap_or(0);
             if subject.starts_with("$JS.API.DIRECT.GET.") {
@@ -828,10 +845,8 @@ mod tests {
         }
     }
 
-    /// A number that is missing in what a broker sends is one that expired, one this
-    /// broker lacks, or one that somebody deleted.
-    #[tokio::test]
-    async fn a_missing_entry_is_looked_into() {
+    /// A connection to the brokers of a stream, which are yet to have something.
+    async fn connected() -> (&'static Mutex<Stream>, Conn) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let stream: &Mutex<Stream> = Box::leak(Box::default());
@@ -839,22 +854,41 @@ mod tests {
             let (to, _) = listener.accept().unwrap();
             let _ = Stream::serve(stream, to);
         });
-        let client = async_nats::connect(format!("nats://{addr}")).await.unwrap();
-        let (_gone, lost) = tokio::sync::watch::channel(false);
-        let names = Names::new("t", "z").unwrap();
-        let stamp = Stamp::new("a", "z");
         let conn = Conn {
-            client,
-            names,
-            stamp,
-            lost,
+            client: async_nats::connect(format!("nats://{addr}")).await.unwrap(),
+            names: Names::new("t", "z").unwrap(),
+            stamp: Stamp::new("a", "z"),
+            lost: tokio::sync::watch::channel(false).1,
         };
+        (stream, conn)
+    }
+
+    /// Nobody hears what is asked while a stream has no leader. To wait for an answer
+    /// to that would take longer than to elect one.
+    #[tokio::test]
+    async fn what_nobody_heard_is_asked_again() {
+        let (stream, conn) = connected().await;
+        stream.lock().lost = 2;
+        let start = Instant::now();
+        assert!(conn.info("s").await.unwrap().is_some());
+        assert!(start.elapsed() < ANSWER, "{:?}", start.elapsed());
+        // It is not waited for for ever.
+        stream.lock().lost = usize::MAX;
+        assert!(matches!(conn.info("s").await, Err(Error::Timeout)));
+    }
+
+    /// A number that is missing in what a broker sends is one that expired, one this
+    /// broker lacks, or one that somebody deleted.
+    #[tokio::test]
+    async fn a_missing_entry_is_looked_into() {
+        let (stream, conn) = connected().await;
         let mut reader = conn.read(Of::Keys(To::General)).await.unwrap();
         let set = |any: &[u64], leader: RangeInclusive<u64>, first_seq| {
             *stream.lock() = Stream {
                 any: any.to_vec(),
                 leader: leader.collect(),
                 first_seq,
+                lost: 0,
             };
         };
         let mut mark = Mark::at(5, at(4));

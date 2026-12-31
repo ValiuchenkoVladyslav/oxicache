@@ -117,12 +117,12 @@ Take the one you already run. If you have neither, NATS takes less CPU and tells
 | Until another zone has deleted a changed key | about 7 ms | about 30 ms with many updates, and [about 0.5 s with few](#kafka-and-rare-updates) |
 | CPU of each of three brokers, at 50,000 updates a second | 4 to 8 % of a core | 21 to 39 % of a core |
 | CPU of each server that reads them | 0.7 % of a core | 0.6 % of a core |
-| Delay after the leading broker was killed | about 4 s | 10 to 15 s |
+| Delay after the leading broker was killed | 5 to 9 s | 10 to 15 s |
 | Traffic between zones | each server's reads may cross zones | servers can read from the broker in their own zone |
 
 All of this was measured on a single machine, so real networks add their own delay. Kafka's CPU was measured less than a
-minute after it had started. The delays after a killed broker are from earlier tests with Go clients. Run at least three
-brokers with replicas in either case.
+minute after it had started. Kafka's delay after a killed broker is from earlier tests with Go clients. Run at least
+three brokers with replicas in either case.
 
 #### Kafka and rare updates
 
@@ -144,8 +144,8 @@ The second makes idle followers ask ten times as often, and the third sends the 
 With `--snapshot` and a log, a server that is stopped keeps its cache and comes back without old values:
 
 1. It says "away" in the log. The others in its zone start to log what they fill.
-2. It finishes the requests it has, sends what is left in its queue, and saves its cache in a snapshot, with its place
-   in the log.
+2. It finishes the requests it has, sends what is left in its queue, for which it waits up to 20 seconds if brokers have
+   failed, and saves its cache in a snapshot, with its place in the log.
 3. When it starts, it loads the snapshot and reads what was logged since. Only then does it listen.
 4. It says "back". The others go on logging fills for 60 seconds, as some clients have not noticed yet.
 
@@ -204,8 +204,8 @@ Without a log only the server itself could have the old value, so that one is as
 
 **An old value can be read** until its TTL ends, or the key is changed again or evicted, when:
 
-- an entry of the log was lost: the queue was full, a server crashed before it had sent it, or the brokers lost data
-  that not all servers had read;
+- an entry of the log was lost: the queue was full, a server crashed before it had sent it or stopped while the brokers
+  were down, or they lost data that not all servers had read;
 - the source changed and nobody called `set` or `del`, or the call failed and was not repeated;
 - the source has replicas, and a client filled the cache from one that lagged;
 - there is no log, and a stand-in kept what it had stored from one absence of the owner to the next.

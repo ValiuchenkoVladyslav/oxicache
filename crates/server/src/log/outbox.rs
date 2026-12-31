@@ -38,6 +38,9 @@ const KEEP: usize = 16 << 10;
 /// of 1 MiB if it is not told otherwise.
 pub const MOST_KEYS: usize = 8192;
 pub const MOST_BYTES: usize = 256 << 10;
+/// How many full parts' worth of fresh keys are out at a time. They leave room for
+/// as many new ones, so all of them at once would take twice the memory.
+const OUT: usize = PARTS / 16;
 
 /// A set of keys. They are not chosen by whoever knows how they are hashed.
 #[derive(Default)]
@@ -161,6 +164,8 @@ pub struct Outbox {
     dropped: AtomicU64,
     /// Keys that are out in a [`Taken`].
     in_flight: AtomicUsize,
+    /// By [`To`]: the part to [`take`](Self::take) from first.
+    first: [AtomicUsize; 2],
 }
 
 impl Outbox {
@@ -175,6 +180,7 @@ impl Outbox {
             sender: Notify::new(),
             dropped: AtomicU64::new(0),
             in_flight: AtomicUsize::new(0),
+            first: Default::default(),
         }
     }
 
@@ -222,7 +228,7 @@ impl Outbox {
     }
 
     /// Wait until something came in since the last call. For the one sender,
-    /// which has to [take](Self::take) all there is after it.
+    /// which has to [`look`](Self::look) and [`take`](Self::take) after it.
     pub async fn arrived(&self) {
         while !self.work.load(Relaxed) {
             self.sender.notified().await;
@@ -236,11 +242,19 @@ impl Outbox {
         self.work.store(false, Relaxed);
     }
 
-    /// Take all the fresh keys for `to`.
+    /// Take the fresh keys for `to`. If they are too many to be out at once,
+    /// [`arrived`](Self::arrived) returns again for the others.
     pub fn take(&self, to: To) -> Taken<'_> {
         let mut taken = self.taken(to);
-        for part in &self.parts {
-            taken.take(&mut part.0.lock().fresh[to as usize]);
+        let first = &self.first[to as usize];
+        let start = first.load(Relaxed);
+        for at in (start..start + PARTS).map(|at| at % PARTS) {
+            if taken.keys.len() > OUT * self.most {
+                first.store(at, Relaxed);
+                self.wake();
+                break;
+            }
+            taken.take(&mut self.parts[at].0.lock().fresh[to as usize]);
         }
         taken
     }
@@ -547,6 +561,37 @@ mod tests {
         o.grow_late();
         let late: HashSet<_> = write_late(&o, To::General).into_iter().collect();
         assert_eq!(late, (0..1000).map(key).collect());
+    }
+
+    /// What is being written takes memory as well, for as long as the brokers take.
+    #[test]
+    fn what_is_out_leaves_little_room_for_more() {
+        let o = Outbox::new(1 << 20);
+        let fill = |round: usize| {
+            for i in 0..50_000 {
+                o.put(To::General, &key(round * 50_000 + i));
+            }
+        };
+        fill(0);
+        let full = o.len();
+        let first: HashSet<_> = o
+            .parts
+            .iter()
+            .flat_map(|p| {
+                let fresh = &p.0.lock().fresh[To::General as usize];
+                fresh.iter().map(<[u8]>::to_vec).collect::<Vec<_>>()
+            })
+            .collect();
+        let out = o.take(To::General);
+        fill(1);
+        assert!(o.len() < full * 5 / 4, "{} of {full}", o.len());
+        // And every part has its turn, though those before it fill again.
+        let mut written = HashSet::from_iter(write(out));
+        for round in 2..2 + PARTS / OUT {
+            written.extend(write(o.take(To::General)));
+            fill(round);
+        }
+        assert!(first.is_subset(&written));
     }
 
     /// Small as it may be, and long as the keys are.
