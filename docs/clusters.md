@@ -42,9 +42,14 @@ read is a miss.
 
 - A refused connection counts at once, and other failures after two in a row.
 - A server that is away gets no requests, only a ping every 15 seconds.
+- One that refuses the client's token, or is not what the client was told, is away for that client, until somebody puts
+  it right.
 
 So for some seconds one client may still use the owner while another uses the stand-in, and both servers have the key.
-With a log that does cached values no harm, since an update at one removes the copy at the other.
+If the owner refuses one of them, that lasts for as long as it does. With a log it does cached values no harm, since an
+update at one removes the copy at the other. Without a log the owner could keep an old value and answer with it. So a
+client that starts goes without a server that refuses it only if the others have a log, and else fails. One that runs
+already goes on in either case.
 
 **Leases** let one client refill a missing key while the others wait. They also keep an old value out: if the key is
 changed after the client has read the source, its lease is gone and the late `set` stores nothing.
@@ -193,7 +198,7 @@ Without a log only the server itself could have the old value, so that one is as
 
 | choice | what it gives | what it costs |
 |---|---|---|
-| Servers do not know of each other | Nothing to elect or to agree on, and any server can fail alone | Clients do the routing, and may disagree for some seconds about who is up |
+| Servers do not know of each other | Nothing to elect or to agree on, and any server can fail alone | Clients do the routing, and may disagree for some seconds about who is up, or for as long as a server refuses some of them |
 | One owner for each key, no replicas in a zone | All of a zone's memory holds different keys | A server that goes away takes its share with it, and the source gets those reads |
 | A client uses one zone only | Requests stay within a zone, and a slow or dead zone holds up nobody else | A miss goes to the source even if another zone has the key. Every zone needs memory for its own copy |
 | Updates delete and do not copy | The log carries keys and never values, and no zone stores what it does not use | After a change each zone reads the source again, once for every key that is still wanted |
@@ -216,6 +221,7 @@ Without a log only the server itself could have the old value, so that one is as
 - the source changed and nobody called `set` or `del`, or the call failed and was not repeated;
 - the source has replicas, and a client filled the cache from one that lagged;
 - there is no log, and a stand-in kept what it had stored from one absence of the owner to the next;
+- there is no log, and a server refuses clients that were running before, while others still use it;
 - a server did not see its snapshot for one start and did for the next, within an hour, and the log does not tell.
   That is when it had another directory that it could use, such as the empty mount point of a volume that was
   missing, when it ran with another log or none, or without `--snapshot` while the log was down, or when the brokers
@@ -227,8 +233,8 @@ This is why every entry should have a TTL.
 
 - What is only in the cache is gone when it is evicted, when its server crashes, and for clients that change zones. Keep
   nothing here that has no other source.
-- A lock or a counter starts anew at the stand-in when its server goes away. Two clients can hold the same lock then,
-  so do not use one where that would do harm.
+- A lock or a counter starts anew at the stand-in when its server goes away, or refuses the client. Two clients can hold
+  the same lock then, so do not use one where that would do harm.
 
 **Load can move:**
 

@@ -41,6 +41,7 @@ const AT_LEAST_ONE_FAILURE = /failover.failures/;
 const NOT_NEGATIVE = /failover.retryMs/;
 const HOME_AFTER = /failover.homeAfterMs/;
 const MIN_UP = /failover.minUp/;
+const UNAUTHORIZED = /Unauthorized/;
 
 /** A server of a test cluster: its `host:port` (its name too), and how to open it. */
 interface Node {
@@ -647,8 +648,9 @@ describe("opening and closing", () => {
     expect(cluster({ ...opts(nodes) })).rejects.toThrow(REFUSED);
   });
 
-  test("a token one server refuses fails the cluster", async () => {
+  test("a token one server refuses fails the cluster without a log", async () => {
     const { fakes: servers, nodes } = fakes(2);
+    for (const s of servers) s.who = { ...s.who, hasLog: false };
     const picky: Node = {
       name: "10.0.0.2:4433",
       open: () => Promise.reject(new StatusError(Status.Unauthorized, "no")),
@@ -661,8 +663,9 @@ describe("opening and closing", () => {
     expect(servers.map((s) => s.isOpen)).toEqual([false, false]);
   });
 
-  test("a server that does not speak the protocol fails the cluster", async () => {
+  test("a server that does not speak the protocol fails the cluster without a log", async () => {
     const { fakes: servers, nodes } = fakes(2);
+    for (const s of servers) s.who = { ...s.who, hasLog: false };
     const other: Node = {
       name: "10.0.0.2:4433",
       open: () => Promise.reject(new DecodeError("invalid status byte 72")),
@@ -771,10 +774,12 @@ describe("opening and closing", () => {
     const opening: Opening = Object.assign(new Promise<Transport>(() => null), {
       close: () => gaveUp++,
     });
-    // One refuses the token, so the cluster does not wait for the other.
+    // One refuses the token, so the cluster does not wait for the other: it does
+    // without none.
     const failed = cluster({
       servers: ["a:1", "b:1"],
       open: (host) => (host === "a" ? refused : opening),
+      failover: null,
     });
     await expect(failed).rejects.toBe(refused.fail);
     expect(gaveUp).toBe(1);
@@ -899,6 +904,27 @@ describe("servers of different kinds", () => {
       c.close();
     } finally {
       await Promise.all([tls.stop(), plain.stop()]);
+    }
+  });
+});
+
+describe("a server with another token", () => {
+  test("is an error without a log, and what all refuse is one", async () => {
+    const [good, picky] = await Promise.all([
+      startServer(),
+      startServer({ OXICACHE_TOKEN: "other" }),
+    ]);
+    try {
+      for (const servers of [[good, picky], [picky]]) {
+        const failed = cluster({
+          servers: servers.map((s) => `127.0.0.1:${s.port}`),
+          open: (host, port) => tcp({ host, port, token: "any" }),
+        });
+        // biome-ignore lint/performance/noAwaitInLoops: one after the other
+        await expect(failed).rejects.toThrow(UNAUTHORIZED);
+      }
+    } finally {
+      await Promise.all([good.stop(), picky.stop()]);
     }
   });
 });

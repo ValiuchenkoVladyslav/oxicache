@@ -64,6 +64,13 @@ export class World {
     } as Partial<ClusterOptions>);
   }
 
+  /** Have no server have an invalidation log. */
+  withoutLog(): this {
+    for (const fake of this.fakes.values())
+      fake.who = { ...fake.who, hasLog: false };
+    return this;
+  }
+
   /** Have the servers in `zone` fail with `e`, or answer again. */
   fail(zone: string, e: Error | null): void {
     for (const [addr, fake] of this.fakes)

@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use oxicache_client::{Batch, Bucket, Builder, Cluster, Error, Expiry, Failover, Tcp, Tls};
 use oxicache_server::{Options, Server};
@@ -15,7 +15,8 @@ use oxicache_wire::Status;
 
 use common::{
     CA_PEM, Served, addr_of, after_one, alike, any, cache, direct, find_key, frame, listen, opts,
-    read_request, refused, scripted, serve, serve_at, servers, tls_opts, trusting, who,
+    read_request, refused, scripted, serve, serve_at, servers, taking, tls_opts, trusting, until,
+    who,
 };
 
 /// A cluster that drops a server after one failure and retries it after
@@ -376,12 +377,70 @@ async fn a_cluster_with_nothing_up_does_not_connect() {
 }
 
 #[tokio::test]
-async fn a_token_one_server_refuses_fails_the_cluster() {
-    let good = serve();
-    let picky = serve();
-    let addrs = vec![good.addr(), picky.addr()];
+async fn a_token_every_server_refuses_fails_the_cluster() {
+    let (_servers, addrs) = servers(2);
     let err = Cluster::connect(&addrs, "wrong").await.unwrap_err();
     assert!(refused(&err, Status::Unauthorized), "{err}");
+}
+
+/// It is as if that one were down: the others have its keys until it takes the
+/// token.
+#[tokio::test]
+async fn a_client_starts_without_a_server_that_refuses_its_token() {
+    let (_servers, mut addrs) = servers(2);
+    let picky = Served::bind_with(any(), "a", taking("other"));
+    addrs.insert(0, picky.addr());
+    let start = Instant::now();
+    let c = cluster(&addrs, Duration::from_millis(50)).await;
+    // Which is what it would wait for one that says nothing.
+    assert!(start.elapsed() < Duration::from_secs(2));
+    assert_eq!(c.live_addrs(), addrs[1..]);
+    for i in 0..60 {
+        let key = format!("key:{i}");
+        c.set(&key, i).await.unwrap();
+        assert_eq!(c.get(&key).await.unwrap(), Some(i));
+    }
+    let addr = picky.stop().await;
+    let _right = serve_at(addr, "a");
+    until(|| c.live().len() == 3).await;
+    assert_eq!(c.live_addrs(), addrs);
+    c.set(key_on(&c, addr), 1).await.unwrap();
+}
+
+/// A client with the other token goes on using that server, and nothing would tell
+/// it what was changed at the others.
+#[tokio::test]
+async fn a_server_that_refuses_the_token_is_an_error_without_a_log() {
+    let without = |token: &str| Served::bind_with(any(), "a", Options::new(token));
+    let picky = Served::bind_with(any(), "a", taking("other"));
+    // Not even if only one has none.
+    for good in [[without("t"), without("t")], [serve(), without("t")]] {
+        let addrs = [good[0].addr(), picky.addr(), good[1].addr()];
+        let err = Cluster::connect(addrs, "t").await.unwrap_err();
+        assert!(refused(&err, Status::Unauthorized), "{err}");
+    }
+}
+
+/// Where too few are left, that they refuse the token is the error, and not that
+/// others are down. And without a policy there is no doing without a server.
+#[tokio::test]
+async fn a_refused_token_is_the_error_if_too_few_servers_are_left() {
+    let (good, down) = (serve(), serve().stop().await);
+    let picky = Served::bind_with(any(), "a", taking("other"));
+    let err = Cluster::connect([down, picky.addr()], "t")
+        .await
+        .unwrap_err();
+    assert!(refused(&err, Status::Unauthorized), "{err}");
+    let both = [good.addr(), picky.addr()];
+    let two = Failover {
+        min_up: 2.try_into().unwrap(),
+        ..Failover::default()
+    };
+    for policy in [Some(two), None] {
+        let c = alike(both).failover(policy).connect().await;
+        let err = c.map(drop).unwrap_err();
+        assert!(refused(&err, Status::Unauthorized), "{policy:?}: {err}");
+    }
 }
 
 #[tokio::test]

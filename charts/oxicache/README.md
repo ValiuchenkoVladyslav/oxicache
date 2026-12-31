@@ -106,5 +106,15 @@ helm upgrade cache charts/oxicache --reuse-values --set image.tag=0.2.0
 - **Another log** goes the same way: a new `log.prefix`, or a `log.url` with the brokers of another cluster. In
   an ordinary upgrade servers with the old and with the new one run side by side. They do not hear of each
   other's changes, and keep old values.
-- **A new token.** A client has one token, and does not start while a server refuses it. Upgrade the release,
-  delete all of its pods at once, and restart the clients with the new token. Until then their calls fail.
+- **A new token.** A server takes one token and a client has one. Upgrade the release, delete all of its pods at
+  once, and restart the clients with the new token. Until then their calls fail.
+
+  With a log you can also leave the pods to the upgrade, which replaces them one after another (with
+  `token.existingSecret`, `kubectl rollout restart` does). Meanwhile clients with the old token go on with the
+  servers that still take it, and clients with the new one start with those that take that. Restart the clients
+  after the first pods are replaced, since one that every server refuses does not start, and before the last ones
+  are, since nothing takes the old token then. The servers that a side has left get all of its load, and
+  counters, rate limits and locks are each side's own until all is done.
+
+  Without a log this is not possible: clients with the new token do not start while a server still has the old
+  one. Those would not hear of each other's changes, and clients would read old values.

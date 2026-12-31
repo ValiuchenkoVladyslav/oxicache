@@ -399,7 +399,15 @@ two failures in a row. One that says nothing for 5 s while calls wait for it has
 After that none goes there, and a ping every 15 s finds out when it is back.
 
 A server that refuses the token, or that does not speak the protocol, counts as down as well, and is used once
-that is put right. Only when a client starts is it an error.
+that is put right. A client also starts without it, if enough others of the zone are up and all that answer
+have a log. Else it tries the next zone, and if there is none, the refusal is the error. A log is needed
+because clients with another token may go on using that server: without one nothing would tell it what was
+changed at the others, and they would read old values from it. With a `failover` of `None` or `null` a refusal
+is always an error at the start.
+
+As long as one server refuses some of the clients, those have its keys at another one. With a log an update by
+either side still removes the other's copy. But counters, rate limits and leases are each side's own then,
+and a lock can be held on both.
 
 A client that is not at home returns once half of the servers there have been up for 30 s.
 
@@ -437,10 +445,13 @@ Servers are refused, which is logged, and an error if it leaves none, when:
 
 - two of one zone go by the same name, though a server that moved may be at its old address and its new one;
 - one does not say what it is called;
-- one is in another zone than it is listed for, or has no log although there are several zones.
+- one is in another zone than it is listed for, or has no log although there are several zones. When a client
+  starts, this is an error in the same cases as a refused token. Where the zone was given no name it always is
+  one: which of them is the right one would depend on who answers first.
 
-The TypeScript client logs this with `console`, as it does that no zone is up, and that an update could not be
-made up for. The Rust client does so with its `tracing` feature, and logs nothing without.
+The TypeScript client logs this with `console`, as it does that a server refuses the token, that no zone is up,
+and that an update could not be made up for. The Rust client does so with its `tracing` feature, and logs
+nothing without. In both, `live()` names the servers in use.
 
 ### DNS
 

@@ -11,6 +11,7 @@ import {
   DEFAULT_FAILOVER,
   type Failover,
   isRefused,
+  isStranger,
   JOIN_TIMEOUT_MS,
   type Member,
   type OpenServer,
@@ -23,13 +24,7 @@ import {
   MovedError,
 } from "./transport.js";
 import type { Reply } from "./wire.js";
-import {
-  isWrong,
-  type Patience,
-  type Seat,
-  type Source,
-  Zone,
-} from "./zone.js";
+import { type Patience, type Seat, type Source, Zone } from "./zone.js";
 
 /** How long a cluster of which no server answers takes to say so, unless they
  * all fail before. */
@@ -116,12 +111,14 @@ export class Zones {
         this.keep();
         return;
       } catch (e) {
-        failure ??= { e };
-        // It would not be better in the next one.
-        if (isWrong(e) || e instanceof IdentityError) {
+        // It would not be better in the next one. Nor is a mistake passed over
+        // without a policy.
+        const isLast =
+          e instanceof RangeError || (this.failover === null && isWrong(e));
+        // What waiting does not put right is what to tell.
+        if (isLast || failure === null || (isWrong(e) && !isWrong(failure.e)))
           failure = { e };
-          break;
-        }
+        if (isLast) break;
         if (zone !== this.home) zone.leave();
       }
     }
@@ -473,8 +470,8 @@ export class Zones {
         // Nor is it another address to turn to.
         if (!isBack) m.startDown(this.failover);
         m.askAfter(next());
-        if (!isBack) return this.keep();
-        m.answered();
+        if (!isBack && this.zone.isToldOf(m)) return this.keep();
+        if (isBack) m.answered();
         this.look();
       });
     }
@@ -487,6 +484,12 @@ export class Zones {
     for (const zone of this.zones) zone.close(this.dead);
     this.end();
   }
+}
+
+/** Whether an error is about how the cluster is set up, and not about servers
+ * that are down. */
+function isWrong(e: unknown): boolean {
+  return isStranger(e) || e instanceof IdentityError || e instanceof RangeError;
 }
 
 /** Whether enough of the servers of `zone` are up. */

@@ -642,12 +642,19 @@ is listed, or else the first.
 In any zone the client does the same as at home. Data that is only in the cache stays behind.
 
 A server that says it is in another zone than it is listed for is not used, and one without a log is not
-used in a cluster of several zones.
+used in a cluster of several zones. If the client was given no name for its only zone, it is that of its servers, and
+they have to agree on it when the client starts.
 
 ### Which servers are up
 
 - A refused connection is enough to take a server for down, other failures take two in a row.
 - One that is down gets no requests. It is sent a `PING` every 15 s, and is used again once it answers.
+- One that refuses the token, or answers with something else than this protocol, is down for this client.
+
+A client that starts goes without a server that refuses it, or that is in another zone, only if enough others
+of the zone are up and all servers that answered have `log` = 1. A client with another token may go on using that
+server, and without a log an old value would stay there for it. Else it tries the next zone. If there is
+none, the refusal is the error, rather than that others are down.
 
 ### Lost answers
 

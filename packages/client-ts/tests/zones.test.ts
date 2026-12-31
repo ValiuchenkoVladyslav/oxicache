@@ -25,11 +25,13 @@ import {
   NoZoneError,
   Op,
   op,
+  Status,
+  StatusError,
 } from "../src/index";
 import { isSame } from "../src/transport";
 import { http } from "../src/transport/http";
 import { tcp } from "../src/transport/tcp";
-import type { Reply } from "../src/wire";
+import { DecodeError, type Reply } from "../src/wire";
 import { Line } from "./line";
 import { keyOn, must, until } from "./must";
 import { connect, startServer, type TestServer } from "./server";
@@ -92,6 +94,19 @@ beforeEach(() => {
 afterEach(() => {
   logged.mockRestore();
 });
+
+/** A server's answer to a token that it does not take. */
+const UNAUTHORIZED = new StatusError(Status.Unauthorized, "auth required");
+
+/** Have the server at `addr` refuse every connection with `e`, or none. */
+function refuse(w: World, addr: string, e: Error | null): void {
+  const was = w.dress;
+  w.dress = (at, t) => {
+    if (at !== addr) return was(at, t);
+    if (e !== null) throw e;
+    return t;
+  };
+}
 
 /** Fail with what `call` does. */
 function failure(call: Promise<unknown>): Promise<unknown> {
@@ -351,6 +366,33 @@ describe("the zone in use", () => {
     await expect(w.zones()).rejects.toThrow("a is down");
   });
 
+  test("can be another from the start if home refuses the client", async () => {
+    const w = world("a", "b", "c");
+    refuse(w, "a:1", UNAUTHORIZED);
+    const c = await w.zones({ failover: often });
+    expect(c.zone).toBe("b");
+    expect(logged.mock.calls).toEqual([
+      [`oxicache: the server at a:1 is not used: ${UNAUTHORIZED.message}`],
+    ]);
+    refuse(w, "a:1", null);
+    await untilIn(c, "a");
+    c.close();
+    // Not if the client is to see what is wrong with a server.
+    refuse(w, "a:1", UNAUTHORIZED);
+    expect(await failure(w.zones({ failover: null }))).toBe(UNAUTHORIZED);
+    // Of a zone that is down and one that refuses it, waiting may help the first.
+    w.fail("a", new Error("a is down"));
+    refuse(w, "a:1", null);
+    refuse(w, "b:1", UNAUTHORIZED);
+    const third = must(w.fakes.get("c:1"));
+    third.who = { ...third.who, zone: "a" };
+    expect(await failure(w.zones())).toBe(UNAUTHORIZED);
+    // But what `open` refuses to try is no better anywhere.
+    const wrong = new RangeError("no such option");
+    refuse(w, "c:1", wrong);
+    expect(await failure(w.zones())).toBe(wrong);
+  });
+
   test("is left alone without a policy", async () => {
     const w = world("a", "b");
     const c = await w.zones({ failover: null });
@@ -522,10 +564,7 @@ describe("the zones given", () => {
   test("are those of their servers", async () => {
     const error = spyOn(console, "error").mockImplementation(() => undefined);
     const w = world("a", "b");
-    const zones = [
-      { name: "a", servers: ["a:1", "b:1"] },
-      { name: "b", servers: ["b:1"] },
-    ];
+    const zones = [{ name: "a", servers: ["b:1"] }];
     const misplaced = await failure(w.cluster({ zones }));
     expect(misplaced).toBeInstanceOf(IdentityError);
     expect(String(misplaced)).toMatch(NOT_IN_A);
@@ -533,16 +572,44 @@ describe("the zones given", () => {
     const c = await w.cluster({ servers: ["b:1"] });
     expect(c.zone).toBe("b");
     c.close();
+    // That of whoever is up first would be another for each client.
     await expect(w.cluster()).rejects.toBeInstanceOf(IdentityError);
     // Several take a log.
     const b = must(w.fakes.get("b:1"));
     b.who = { ...b.who, hasLog: false };
+    const away = await w.zones({ home: "b" });
+    expect(away.zone).toBe("a");
+    away.close();
+    w.fail("a", new Error("a is down"));
     await expect(w.zones({ home: "b" })).rejects.toThrow(NO_LOG);
     const alone = await w.cluster({ servers: ["b:1"] });
     await alone.set("k", 1);
     expect(error).toHaveBeenCalled();
     error.mockRestore();
     alone.close();
+  });
+
+  test("can do without a server that is one of another", async () => {
+    const w = world("a", "b", "b");
+    const zones = [
+      { name: "a", servers: ["a:1", "b:1"] },
+      { name: "b", servers: ["b:2"] },
+    ];
+    const c = await w.cluster({ zones, failover: often });
+    expect(c.zone).toBe("a");
+    expect(c.live()).toEqual(["a1"]);
+    expect(await c.set("k", 1)).toBeUndefined();
+    const misplaced = must(w.fakes.get("b:1"));
+    misplaced.who = { ...misplaced.who, zone: "a" };
+    await until(() => c.live().length === 2);
+    expect(logged).toHaveBeenCalledTimes(1);
+    expect(logged.mock.calls[0]?.[0]).toMatch(NOT_IN_A);
+    c.close();
+    // But not without a log.
+    misplaced.who = { ...misplaced.who, zone: "b" };
+    w.withoutLog();
+    const one = w.cluster({ zones: zones.slice(0, 1) });
+    await expect(one).rejects.toThrow(NOT_IN_A);
   });
 
   test("lose a server that is one of another zone by now, or has no log", async () => {
@@ -1134,6 +1201,76 @@ describe("who the servers are", () => {
     expect(logged.mock.calls).toEqual([
       ["oxicache: the server at a:2 was refused, as it does not say who it is"],
     ]);
+    c.close();
+  });
+
+  test("one that refuses the client is left out until it does not", async () => {
+    for (const e of [UNAUTHORIZED, new DecodeError("invalid status byte 72")]) {
+      const w = world("a", "a", "a");
+      refuse(w, "a:1", e);
+      const start = performance.now();
+      // biome-ignore lint/performance/noAwaitInLoops: one after the other
+      const c = await w.cluster({ failover: quick });
+      // It is not waited for, as one is that says nothing.
+      expect(performance.now() - start).toBeLessThan(2000);
+      expect(c.live()).toEqual(["a2", "a3"]);
+      await c.batch(Array.from({ length: 60 }, (_, i) => op.set(`k${i}`, i)));
+      expect(await c.get("k7")).toBe(7);
+      // It is asked again meanwhile, and that is told once.
+      const { length } = w.opened;
+      await until(() => w.opened.length > length + 1);
+      expect(logged.mock.calls).toEqual([
+        [`oxicache: the server at a:1 is not used: ${e.message}`],
+      ]);
+      logged.mockClear();
+      refuse(w, "a:1", null);
+      await until(() => c.live().length === 3);
+      await c.set(keyOn(c, "a1"), 1);
+      expect(must(w.fakes.get("a:1")).store.size).toBe(1);
+      expect(logged).not.toHaveBeenCalled();
+      c.close();
+    }
+  });
+
+  test("one that refuses the client is the error if it cannot do without", async () => {
+    const w = world("a", "a", "a");
+    refuse(w, "a:1", UNAUTHORIZED);
+    const wrong = (options: Partial<ClusterOptions> = {}) =>
+      failure(w.cluster(options));
+    expect(await wrong({ failover: null })).toBe(UNAUTHORIZED);
+    // Too few are left, and that others are down says less.
+    expect(await wrong({ failover: { minUp: 3 } })).toBe(UNAUTHORIZED);
+    expect(await wrong({ servers: ["a:9", "a:1"] })).toBe(UNAUTHORIZED);
+    // One may have no log that was not asked, as `http` asks none given by name.
+    const named = [{ name: "a2", addr: "a:2" }, "a:1"] as unknown as string[];
+    const zones = [{ name: "a", servers: named }];
+    expect(await wrong({ zones })).toBe(UNAUTHORIZED);
+    // Nor may the others miss what is changed: not if only one has no log.
+    const last = must(w.fakes.get("a:3"));
+    last.who = { ...last.who, hasLog: false };
+    expect(await wrong()).toBe(UNAUTHORIZED);
+    w.withoutLog();
+    expect(await wrong()).toBe(UNAUTHORIZED);
+    // Over `http` it says who it is all the same.
+    refuse(w, "a:1", null);
+    w.fail("a", UNAUTHORIZED);
+    expect(await wrong()).toBe(UNAUTHORIZED);
+  });
+
+  test("one that refuses the client later is told of, too", async () => {
+    const w = world("a", "a");
+    const c = await w.cluster({ failover: quick });
+    const first = must(w.fakes.get("a:1"));
+    first.fail = UNAUTHORIZED;
+    await failure(c.get(keyOn(c, "a1")));
+    expect(c.live()).toEqual(["a2"]);
+    await until(() => logged.mock.calls.length > 0);
+    await Bun.sleep(20);
+    expect(logged.mock.calls).toEqual([
+      [`oxicache: the server at a:1 is not used: ${UNAUTHORIZED.message}`],
+    ]);
+    first.fail = null;
+    await until(() => c.live().length === 2);
     c.close();
   });
 

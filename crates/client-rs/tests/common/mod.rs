@@ -27,7 +27,12 @@ pub const CA_PEM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/tl
 /// The options of a server that takes the token `t`. It says that it has a log,
 /// which it takes to be one of several zones, though it has none.
 pub fn opts() -> Options {
-    let mut opts = Options::new("t");
+    taking("t")
+}
+
+/// The same of one that takes another token.
+pub fn taking(token: &str) -> Options {
+    let mut opts = Options::new(token);
     opts.identity.has_log = true;
     opts
 }

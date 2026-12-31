@@ -106,7 +106,7 @@ export type ClusterOptions = ClusterZones & {
   readonly open: OpenServer;
   /** How a server that cannot be reached is treated, and a zone that has lost too
    * many, where that is not as in {@link DEFAULT_FAILOVER}; `null` never drops
-   * one, nor leaves the home zone. */
+   * one, nor leaves the home zone, nor starts without one that refuses the token. */
   readonly failover?: Partial<Failover> | null;
   /**
    * Store values whose MessagePack is longer than this many bytes
@@ -233,10 +233,16 @@ function checkFailover(failover: Failover): void {
  * It connects to the first zone that is up, home first, and waits for all of its
  * servers, but not for long: once enough have answered, those that do not within
  * 2 s count as down. A server that is down is tried again by the {@link Failover}
- * policy and joins when it answers. A refused token (or anything else a server
- * answers the handshake with) rejects here, as does a server that is in another
- * zone than it is listed in, a `RangeError` from `open`, or having no zone up at
- * all.
+ * policy and joins when it answers. Having no zone up at all rejects here, as does
+ * a `RangeError` from `open`.
+ *
+ * A server that refuses the token (or answers the handshake with anything else, or
+ * is in another zone than it is listed in) counts as down as well, which is logged,
+ * if all servers of the zone that answer have an invalidation log. Other clients
+ * may go on using it, and without a log they would read there what this one has
+ * replaced elsewhere. So then it fails the zone, and rejects here if no other zone is
+ * up. It always does with a `failover` of `null`, and so do servers of different
+ * zones if the zone was given no name.
  *
  * Over `http`, servers given with their names are not asked anything here: this
  * makes no request while home is up, and what is wrong with one of them, its token
