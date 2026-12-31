@@ -102,12 +102,16 @@ impl Connection {
             })
         };
         let stream = timeout(CONNECT, connect).await;
-        let stream = stream.map_err(|_| Error::Broker(format!("{at}: no answer")))?;
+        let no_answer = |_| Error::Broker(format!("{at}: no answer"));
+        let stream = stream.map_err(no_answer)?;
         let mut this = Self {
             stream: stream.map_err(failed)?,
             asked: 0,
         };
-        this.check_versions(at).await?;
+        // One that hangs is connected to all the same, by its system. There may be
+        // time to try another one.
+        let versions = timeout(CONNECT, this.check_versions(at)).await;
+        versions.map_err(no_answer)??;
         if let Some(login) = &access.login {
             this.log_in(login).await?;
         }
@@ -327,6 +331,25 @@ impl<'a> Scram<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// It has its share of the 10 s in which a server that starts tries them all.
+    #[test]
+    fn a_broker_that_hangs_is_given_up() {
+        let hangs = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = hangs.local_addr().unwrap().to_string();
+        let access = Access {
+            tls: None,
+            login: None,
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let start = std::time::Instant::now();
+        let opened = rt.block_on(Connection::open(&at, &access));
+        assert!(matches!(opened, Err(Error::Broker(_))));
+        assert!(start.elapsed() < ANSWER * 2 / 3, "{:?}", start.elapsed());
+    }
 
     /// The example of RFC 7677.
     #[test]

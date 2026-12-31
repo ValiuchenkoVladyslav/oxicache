@@ -273,8 +273,20 @@ export class ClusterTransport {
         if (seat !== undefined) put(parcels, seat, item);
         else nowhere.push(item);
       }
-      // The last server may have been dropped just then.
-      left = nowhere.length > 0 && zones.isLeaving(zone) ? nowhere : [];
+      left = [];
+      if (nowhere.length > 0) {
+        // The last server may have been dropped just then. Or they all failed, but
+        // not often enough for the client to leave the zone: until it does, or one
+        // answers, they are asked again.
+        const isUp = zone.view.seats.some(
+          (s) => tried.has(s.member) && s.member.isUp,
+        );
+        if (zones.isLeaving(zone)) left = nowhere;
+        else if (isUp && zones.canLeave) {
+          tried.clear();
+          left = nowhere;
+        }
+      }
       const asked = [...parcels].map(async ([seat, items]) => {
         const frame = encodeBatchOf(items.map((i) => encodeDelFrame(i.key)));
         try {

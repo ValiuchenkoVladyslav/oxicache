@@ -14,6 +14,9 @@ use rustls::ClientConfig;
 use super::{Error, RETENTION, Result, memory, tls};
 use crate::size::parse_size;
 
+/// The memory of the queue, if the cache has as much.
+const QUEUE: NonZeroUsize = NonZeroUsize::new(64 << 20).unwrap();
+
 /// The options of the server that are about the log.
 #[derive(Debug, clap::Args)]
 #[command(next_help_heading = "Invalidation log")]
@@ -34,9 +37,10 @@ pub struct Args {
     /// On how many brokers a log is kept that this server creates
     #[arg(long, env = "OXICACHE_LOG_REPLICAS", default_value = "3")]
     log_replicas: NonZeroUsize,
-    /// Memory for keys that the log could not take yet, e.g. 64M
-    #[arg(long, env = "OXICACHE_LOG_QUEUE", default_value = "64M", value_parser = parse_size)]
-    log_queue: NonZeroUsize,
+    /// Memory, out of the capacity, for keys that the log could not take yet, e.g.
+    /// 256M [default: 64M, or the capacity if that is less]
+    #[arg(long, env = "OXICACHE_LOG_QUEUE", value_parser = parse_size)]
+    log_queue: Option<NonZeroUsize>,
     /// User name at the broker
     #[arg(long, env = "OXICACHE_LOG_USER", requires_all = ["log", "log_password"])]
     log_user: Option<String>,
@@ -69,12 +73,20 @@ pub struct Args {
 }
 
 impl Args {
-    /// The settings; `None` without a log. Reads the files that are named.
-    pub fn read(&self) -> Result<Option<Settings>> {
+    /// The settings for a cache of `capacity` bytes; `None` without a log. Reads the
+    /// files that are named.
+    pub fn read(&self, capacity: NonZeroUsize) -> Result<Option<Settings>> {
         let Some(address) = &self.log else {
             return Ok(None);
         };
         let setup = |e: String| Error::Setup(e);
+        let queue = self.log_queue.unwrap_or(QUEUE.min(capacity));
+        if queue > capacity {
+            return Err(setup(format!(
+                "--log-queue: {queue} bytes are more than the --capacity of {capacity}, which \
+                 they are a part of"
+            )));
+        }
         let tls = match address.tls {
             true => Some(tls::client(
                 self.log_ca.as_deref(),
@@ -115,7 +127,7 @@ impl Args {
             },
             prefix: self.log_prefix.clone(),
             replicas: self.log_replicas.get(),
-            queue: self.log_queue.get(),
+            queue: queue.get(),
             retention: RETENTION,
         }))
     }
@@ -367,6 +379,26 @@ mod tests {
         ] {
             assert!(parse(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn the_queue_is_a_part_of_the_capacity() {
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(flatten)]
+            log: Args,
+        }
+        let queue = |args: &[&str], capacity| {
+            let args = [&["server", "--log", "nats://a"], args].concat();
+            let log = <Cli as clap::Parser>::parse_from(args).log;
+            let settings = log.read(parse_size(capacity).unwrap());
+            settings.map(|s| s.unwrap().queue >> 20)
+        };
+        assert_eq!(queue(&[], "1G").unwrap(), 64);
+        // Whoever has less did not choose it.
+        assert_eq!(queue(&[], "32M").unwrap(), 32);
+        assert_eq!(queue(&["--log-queue", "32M"], "32M").unwrap(), 32);
+        assert!(queue(&["--log-queue", "33M"], "32M").is_err());
     }
 
     #[test]

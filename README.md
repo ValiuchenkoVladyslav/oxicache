@@ -142,7 +142,7 @@ reached, or if it could not announce that it was leaving. After a crash it alway
 deleted as it is loaded.
 
 - Give the server time to save before it is killed (`docker stop -t`, `TimeoutStopSec`,
-  `terminationGracePeriodSeconds`), or it starts empty. With a log, up to 20 s come before that.
+  `terminationGracePeriodSeconds`), or it starts empty. With a log, up to 30 s come before that.
 - The file needs a directory that exists and has room for the cache; in the systemd unit,
   `StateDirectory=oxicache` makes one for `--snapshot /var/lib/oxicache/snapshot`.
   The file is LZ4-compressed where that helps, but not on tmpfs.
@@ -349,7 +349,7 @@ oxicache-server --zone eu-1a --log nats://nats-0:4222,nats-1:4222,nats-2:4222
 | `--log` | `OXICACHE_LOG` | off | some of the brokers: `nats://` or `kafka://`, or with TLS `nats+tls://` or `kafka+tls://` |
 | `--log-prefix` | `OXICACHE_LOG_PREFIX` | `oxicache` | what the names of the streams or topics start with |
 | `--log-replicas` | `OXICACHE_LOG_REPLICAS` | `3` | on how many brokers the servers keep the logs they create |
-| `--log-queue` | `OXICACHE_LOG_QUEUE` | `64M` | memory, within the capacity, for what the log cannot take yet: each key and 10 bytes |
+| `--log-queue` | `OXICACHE_LOG_QUEUE` | `64M`, or the capacity if less | memory, a part of the capacity, for what the log cannot take yet: each key and 10 bytes |
 | `--log-user`, `--log-password` | `OXICACHE_LOG_USER`, `OXICACHE_LOG_PASSWORD` | off | how to log in |
 | `--log-sasl` | `OXICACHE_LOG_SASL` | `scram-sha-512` | how Kafka is shown the password; also `scram-sha-256` or `plain` |
 | `--log-credentials` | `OXICACHE_LOG_CREDENTIALS` | off | a NATS credentials file, in place of a user |
@@ -412,8 +412,8 @@ if no server could be reached at all, an old value may have stayed.
 
 **Give entries a TTL** all the same. It is all that clears an old value when:
 
-- the log lost an entry: the queue was full, a server crashed before it had sent it, or the brokers lost
-  data that nobody had read yet;
+- the log lost an entry: the queue was full, a server crashed before it had sent it or stopped while the
+  brokers were down, or they lost data that nobody had read yet;
 - the source changed and nobody called `set` or `del`;
 - the source has replicas, and an old value was read from one that lagged.
 

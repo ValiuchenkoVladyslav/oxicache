@@ -468,6 +468,54 @@ async fn each_zone_has_its_own_name() {
     assert_eq!(second.asked(), asked);
 }
 
+/// How long servers were up that DNS did not know before is not known either, so
+/// the client waits before it goes home to them.
+#[tokio::test]
+async fn a_home_first_heard_of_late_has_to_be_up_for_a_while() {
+    let (a, b) = (serve_at(any(), "a"), serve_at(any(), "b"));
+    let ns = NameServer::start(Records::NxDomain).await;
+    let zones = Zones::new()
+        .zone("a", ns.dns().refresh(TICK))
+        .zone("b", [b.addr()]);
+    let policy = Failover {
+        home_after: TICK * 10,
+        ..after_one(TICK)
+    };
+    let c = alike(zones).failover(policy).connect().await.unwrap();
+    assert_eq!(c.zone(), "b");
+    let start = std::time::Instant::now();
+    ns.set(ports(&[&a]));
+    until_in(&c, "a").await;
+    assert!(start.elapsed() >= TICK * 10, "{:?}", start.elapsed());
+}
+
+/// Servers that came back at other addresses are as many as before, although DNS
+/// has the old ones still.
+#[tokio::test]
+async fn a_client_goes_home_to_servers_at_new_addresses() {
+    let old = ["a", "a", "a"].map(|zone| serve_at(any(), zone));
+    let b = serve_at(any(), "b");
+    let ns = NameServer::start(Records::Ports(ports_of(&old.each_ref()), 0)).await;
+    let zones = Zones::new()
+        .zone("a", ns.dns().refresh(TICK).remove_after(NonZeroU32::MAX))
+        .zone("b", [b.addr()]);
+    let policy = Failover {
+        home_after: TICK,
+        ..after_one(TICK)
+    };
+    let c = alike(zones).failover(policy).connect().await.unwrap();
+    let mut called = Vec::new();
+    for server in old {
+        called.push(server.name.clone());
+        server.stop().await;
+    }
+    until_in(&c, "b").await;
+    let new = [0, 1].map(|i| serve_as(any(), &called[i], "a"));
+    ns.set(ports(&new.each_ref()));
+    until_in(&c, "a").await;
+    assert_eq!(live(&c), names(&new.each_ref()));
+}
+
 /// A zone that DNS does not know now is where it was when it last did.
 #[tokio::test]
 async fn a_zone_is_found_without_its_name() {

@@ -89,6 +89,8 @@ export class Zone {
   private watcher: Watcher | null = null;
   /** The {@link find} under way. */
   private finding: Promise<void> | null = null;
+  /** Cancels its lookup. */
+  private abort: AbortController | null = null;
   /** What was found last, for when nothing is. */
   private known: readonly Server[] = [];
   /** How many times it was left: what was begun before is of no use. */
@@ -116,17 +118,18 @@ export class Zone {
 
   /** How many servers have to be up for it to be. */
   private get minUp(): number {
-    const { failover } = this.common;
-    return Math.min(failover?.minUp ?? 1, this.view.members.length);
+    const servers = this.view.members.filter((m) => !this.isTwin(m));
+    return Math.min(this.common.failover?.minUp ?? 1, servers.length);
   }
 
   /** Whether enough of its servers are up; without a policy it never counts as
    * down. */
   get isUp(): boolean {
     const { seats } = this.view;
-    if (this.common.failover === null) return seats.length > 0;
-    const up = seats.filter((s) => s.member.isUp);
-    return up.length > 0 && up.length >= this.minUp;
+    const { failover } = this.common;
+    if (failover === null) return seats.length > 0;
+    const up = seats.filter((s) => s.member.isUp).length;
+    return up > 0 && (up >= failover.minUp || up >= this.minUp);
   }
 
   /**
@@ -135,13 +138,23 @@ export class Zone {
    */
   isSteadyFor(ms: number): boolean {
     const { members, seats } = this.view;
-    const spare = members.filter((m) => m.isUp && !this.hasSeat(m));
+    const spare = members.filter(
+      (m) => this.isTwin(m) || (m.isUp && !this.hasSeat(m)),
+    );
     const steady = seats.filter((s) => s.member.isUpFor(ms));
     return steady.length * 2 >= members.length - spare.length;
   }
 
   private hasSeat(member: Member): boolean {
     return this.view.seats.some((s) => s.member === member);
+  }
+
+  /** Whether it is another address of a server that has a place, or was until that
+   * moved. */
+  private isTwin(member: Member): boolean {
+    const name = member.who?.name;
+    const seat = this.view.seats.find((s) => s.name === name);
+    return seat !== undefined && seat.member !== member;
   }
 
   /** Those that are not used: down, or without a place on the ring. */
@@ -209,7 +222,8 @@ export class Zone {
     const settled = new Promise<void>((resolve, reject) => {
       const wait = (ms: number) => {
         clearTimeout(timer);
-        timer = setTimeout(resolve, begun + ms - performance.now());
+        const left = begun + ms - performance.now();
+        timer = setTimeout(resolve, Math.max(0, left));
       };
       wait(ms);
       for (const m of members) {
@@ -262,7 +276,8 @@ export class Zone {
     else {
       let failure: { e: unknown } | null = null;
       try {
-        this.known = await lookup(source, AbortSignal.timeout(ms));
+        this.abort = new AbortController();
+        this.known = await lookup(source, this.abort, ms);
       } catch (e) {
         if (this.known.length === 0) throw e;
         failure = { e };
@@ -296,6 +311,7 @@ export class Zone {
 
   private stop(): void {
     this.left++;
+    this.abort?.abort();
     this.watcher?.stop();
     this.watcher = null;
     this.view = NOBODY;

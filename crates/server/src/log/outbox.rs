@@ -38,6 +38,9 @@ const KEEP: usize = 16 << 10;
 /// of 1 MiB if it is not told otherwise.
 pub const MOST_KEYS: usize = 8192;
 pub const MOST_BYTES: usize = 256 << 10;
+/// How many full parts' worth of fresh keys are out at a time. They leave room for
+/// as many new ones, so all of them at once would take twice the memory.
+const OUT: usize = PARTS / 16;
 
 /// A set of keys. They are not chosen by whoever knows how they are hashed.
 #[derive(Default)]
@@ -45,6 +48,8 @@ struct Keys {
     /// One after the other, as [`entry::push`] writes them, and with those that
     /// were removed.
     bytes: Vec<u8>,
+    /// How many bytes those that were removed take: at most half of them.
+    gone: usize,
     /// Where each starts, by its hash.
     starts: HashTable<u32>,
 }
@@ -66,7 +71,7 @@ impl Keys {
 
     /// Add `key`, which must not be here.
     fn add(&mut self, hash: u64, key: &[u8], hasher: &RandomState) {
-        let Self { bytes, starts } = self;
+        let Self { bytes, starts, .. } = self;
         let room = entry::len_of(key);
         if bytes.capacity() - bytes.len() < room {
             // Not twice as much: the cache would have that much less.
@@ -77,10 +82,20 @@ impl Keys {
         starts.insert_unique(hash, at, |&at| hash_of(hasher, at_start(bytes, at)));
     }
 
-    fn remove(&mut self, hash: u64, key: &[u8]) {
-        let Self { bytes, starts } = self;
-        if let Ok(found) = starts.find_entry(hash, |&at| at_start(bytes, at) == key) {
-            found.remove();
+    fn remove(&mut self, hash: u64, key: &[u8], hasher: &RandomState) {
+        let Self { bytes, starts, .. } = self;
+        let Ok(found) = starts.find_entry(hash, |&at| at_start(bytes, at) == key) else {
+            return;
+        };
+        found.remove();
+        self.gone += entry::len_of(key);
+        if self.gone > self.bytes.len() / 2 {
+            let mut left = Self::default();
+            left.bytes.reserve_exact(self.bytes.len() - self.gone);
+            for key in self.iter() {
+                left.add(hash_of(hasher, key), key, hasher);
+            }
+            *self = left;
         }
     }
 
@@ -93,6 +108,7 @@ impl Keys {
             *self = Self::default();
         } else {
             self.bytes.clear();
+            self.gone = 0;
             self.starts.clear();
         }
     }
@@ -148,6 +164,8 @@ pub struct Outbox {
     dropped: AtomicU64,
     /// Keys that are out in a [`Taken`].
     in_flight: AtomicUsize,
+    /// By [`To`]: the part to [`take`](Self::take) from first.
+    first: [AtomicUsize; 2],
 }
 
 impl Outbox {
@@ -162,6 +180,7 @@ impl Outbox {
             sender: Notify::new(),
             dropped: AtomicU64::new(0),
             in_flight: AtomicUsize::new(0),
+            first: Default::default(),
         }
     }
 
@@ -179,7 +198,12 @@ impl Outbox {
         if sets.fresh[to as usize].has(hash, key) {
             return;
         }
-        if sets.full(key, self.most) {
+        // Half is for updates alone: a fill that is lost costs less.
+        let most = match to {
+            To::General => self.most,
+            To::Zone => self.most / 2,
+        };
+        if sets.full(key, most) {
             // One that is here is written all the same, late as it is.
             if !sets.late[to as usize].has(hash, key) {
                 self.dropped.fetch_add(1, Relaxed);
@@ -187,7 +211,7 @@ impl Outbox {
             return;
         }
         // It is a new one now.
-        sets.late[to as usize].remove(hash, key);
+        sets.late[to as usize].remove(hash, key, &self.hasher);
         sets.fresh[to as usize].add(hash, key, &self.hasher);
         drop(sets);
         self.wake();
@@ -204,7 +228,7 @@ impl Outbox {
     }
 
     /// Wait until something came in since the last call. For the one sender,
-    /// which has to [take](Self::take) all there is after it.
+    /// which has to [`look`](Self::look) and [`take`](Self::take) after it.
     pub async fn arrived(&self) {
         while !self.work.load(Relaxed) {
             self.sender.notified().await;
@@ -218,11 +242,19 @@ impl Outbox {
         self.work.store(false, Relaxed);
     }
 
-    /// Take all the fresh keys for `to`.
+    /// Take the fresh keys for `to`. If they are too many to be out at once,
+    /// [`arrived`](Self::arrived) returns again for the others.
     pub fn take(&self, to: To) -> Taken<'_> {
         let mut taken = self.taken(to);
-        for part in &self.parts {
-            taken.take(&mut part.0.lock().fresh[to as usize]);
+        let first = &self.first[to as usize];
+        let start = first.load(Relaxed);
+        for at in (start..start + PARTS).map(|at| at % PARTS) {
+            if taken.keys.len() > OUT * self.most {
+                first.store(at, Relaxed);
+                self.wake();
+                break;
+            }
+            taken.take(&mut self.parts[at].0.lock().fresh[to as usize]);
         }
         taken
     }
@@ -263,7 +295,7 @@ impl Outbox {
             } else {
                 sets.late[to as usize].add(hash, key, &self.hasher);
             }
-            drop(sets);
+            // With the part still locked, for `len`.
             self.in_flight.fetch_sub(1, Relaxed);
         }
     }
@@ -291,7 +323,10 @@ impl Outbox {
 
     /// Keys not written yet, those being written included.
     pub fn len(&self) -> usize {
-        let held: usize = self.parts.iter().map(|p| p.0.lock().len()).sum();
+        // All at once: one that is put back into a part already counted would be
+        // in neither number.
+        let parts: Vec<_> = self.parts.iter().map(|p| p.0.lock()).collect();
+        let held: usize = parts.iter().map(|sets| sets.len()).sum();
         held + self.in_flight.load(Relaxed)
     }
 
@@ -402,6 +437,26 @@ mod tests {
         }
     }
 
+    /// Who waits until all is written must not miss a key that could not be.
+    #[test]
+    fn one_that_is_put_back_is_counted_all_along() {
+        let o = Outbox::new(1 << 20);
+        let first = |k: &Vec<u8>| ((hash_of(&o.hasher, k) >> 40) as usize).is_multiple_of(PARTS);
+        o.put(To::General, &(0..).map(key).find(first).unwrap());
+        let done = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !done.load(Relaxed) {
+                    drop(o.take(To::General));
+                    drop(o.take_late(To::General, 1));
+                }
+            });
+            let missed = (0..20_000).filter(|_| o.len() == 0).count();
+            done.store(true, Relaxed);
+            assert_eq!(missed, 0);
+        });
+    }
+
     #[test]
     fn repeats_are_one_entry_of_each_log() {
         let o = Outbox::new(1 << 20);
@@ -476,6 +531,67 @@ mod tests {
         o.grow_late();
         late.iter().for_each(|key| o.put(To::General, key));
         assert_eq!((o.len(), o.dropped()), (kept, dropped));
+
+        // Fills do not take the room of updates.
+        let o = Outbox::new(bytes);
+        for i in 1000..1000 + 2 * most {
+            o.put(To::Zone, &key(i));
+        }
+        let fills = o.len();
+        assert!(fills <= most / 2 && fills > most * 4 / 10, "{fills}");
+        for i in 1000..1000 + 2 * most {
+            o.put(To::General, &key(i));
+        }
+        assert_eq!(o.len(), kept);
+    }
+
+    /// Brokers may take nothing for long while they are there otherwise.
+    #[test]
+    fn keys_that_are_late_again_and_again_take_no_more_room() {
+        let o = Outbox::new(256 << 10);
+        // Of these many are not changed again.
+        (0..500).for_each(|i| o.put(To::General, &key(i)));
+        for _ in 0..1000 {
+            o.grow_late();
+            (0..100).for_each(|i| o.put(To::General, &key(i)));
+            drop(o.take(To::General));
+        }
+        (500..1000).for_each(|i| o.put(To::General, &key(i)));
+        assert_eq!((o.len(), o.dropped()), (1000, 0));
+        o.grow_late();
+        let late: HashSet<_> = write_late(&o, To::General).into_iter().collect();
+        assert_eq!(late, (0..1000).map(key).collect());
+    }
+
+    /// What is being written takes memory as well, for as long as the brokers take.
+    #[test]
+    fn what_is_out_leaves_little_room_for_more() {
+        let o = Outbox::new(1 << 20);
+        let fill = |round: usize| {
+            for i in 0..50_000 {
+                o.put(To::General, &key(round * 50_000 + i));
+            }
+        };
+        fill(0);
+        let full = o.len();
+        let first: HashSet<_> = o
+            .parts
+            .iter()
+            .flat_map(|p| {
+                let fresh = &p.0.lock().fresh[To::General as usize];
+                fresh.iter().map(<[u8]>::to_vec).collect::<Vec<_>>()
+            })
+            .collect();
+        let out = o.take(To::General);
+        fill(1);
+        assert!(o.len() < full * 5 / 4, "{} of {full}", o.len());
+        // And every part has its turn, though those before it fill again.
+        let mut written = HashSet::from_iter(write(out));
+        for round in 2..2 + PARTS / OUT {
+            written.extend(write(o.take(To::General)));
+            fill(round);
+        }
+        assert!(first.is_subset(&written));
     }
 
     /// Small as it may be, and long as the keys are.

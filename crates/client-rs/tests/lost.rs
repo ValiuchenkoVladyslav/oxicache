@@ -320,6 +320,27 @@ async fn an_update_lost_with_its_zone_is_made_up_for_in_the_next() {
     }
 }
 
+/// So it is if it takes more failures to give the zone up than the update met with.
+#[tokio::test]
+async fn an_update_is_made_up_for_once_its_zone_is_left() {
+    let (_servers, addrs) = each(&["a", "a", "b"]);
+    let (vias, sets) = lines(&addrs[..2]).await;
+    let of = zones(&[("a", &vias), ("b", &addrs[2..])]);
+    let policy = Failover {
+        failures: Failover::default().failures,
+        ..after_one(HOUR)
+    };
+    let c = alike(of).failover(policy).connect().await.unwrap();
+    let next = direct(addrs[2]).await;
+    next.set("k", "old").await.unwrap();
+    for set in &sets {
+        set.send_replace(Line::Cut);
+    }
+    change(&c, "k", Op::Set).await.unwrap_err();
+    assert_eq!(c.zone(), "b");
+    assert_eq!(next.get::<String>("k").await.unwrap(), None);
+}
+
 /// A server that refuses an update has told what became of it.
 #[tokio::test]
 async fn what_a_server_refuses_is_not_made_up_for() {

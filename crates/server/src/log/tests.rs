@@ -160,6 +160,25 @@ fn fills_are_logged_while_a_server_of_the_zone_is_away() {
     assert_eq!(broker.entries("t-general").len(), 0);
 }
 
+/// Whoever is cut off from the log cannot know who leaves.
+#[test]
+fn fills_are_logged_while_the_log_is_down() {
+    let broker = Memory::new();
+    let a = Server::start(&broker, "a", "z1");
+    soon("nobody else is there", || !a.log().logs_fills());
+    a.fill("before", "1");
+    broker.set_down(true);
+    soon("lost", || !a.log().stats.up.load(Relaxed));
+    a.fill("k", "1");
+    let away = [&Stamp::new("b", "z1").encode()[..], &[State::Away.encode()]].concat();
+    broker.write("t-state-z1", away);
+    broker.set_down(false);
+    soon("told", || {
+        broker.entries("t-zone-z1") == [entry_of("a", &["k"])]
+    });
+    assert!(a.log().logs_fills());
+}
+
 /// By what the state log says, how old it is, and who asks.
 #[test]
 fn who_is_away() {
@@ -470,6 +489,25 @@ fn a_server_starts_and_leaves_without_the_log() {
     let start = Instant::now();
     following.finish();
     assert!(start.elapsed() < Duration::from_secs(1));
+}
+
+/// A server is told to leave in the same moment as a broker dies.
+#[test]
+fn who_leaves_waits_for_the_log_to_come_back() {
+    let broker = Memory::new();
+    let a = Server::start(&broker, "a", "z1");
+    assert!(a.following.away());
+    broker.set_down(true);
+    a.set("k", "new");
+    let before = broker.entries("t-general").len();
+    let back = broker.clone();
+    let brokers = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(15));
+        back.set_down(false);
+    });
+    a.following.finish();
+    assert_eq!(broker.entries("t-general").len(), before + 1);
+    brokers.join().unwrap();
 }
 
 /// As a name does that no DNS server answers for.

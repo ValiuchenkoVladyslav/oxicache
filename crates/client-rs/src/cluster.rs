@@ -195,7 +195,7 @@ impl Inner {
     /// between that and this others see the server down already, and are to wait for
     /// the next zone like everybody else.
     fn leave(&self, at: usize) -> bool {
-        if self.zones.len() == 1 || self.common.failover.is_none() || self.zones[at].is_up() {
+        if !self.can_leave() || self.zones[at].is_up() {
             return false;
         }
         // Not if another round is due only later.
@@ -209,6 +209,11 @@ impl Inner {
             }
             Err(state) => state & TURNING != 0,
         }
+    }
+
+    /// Whether there is another zone to go to when the one in use is down.
+    pub(crate) fn can_leave(&self) -> bool {
+        self.zones.len() > 1 && self.common.failover.is_some()
     }
 
     /// Whether the client is not in zone `at`, or is about to leave it.
@@ -327,10 +332,12 @@ impl Inner {
     /// Whether half of the servers at home were up for long enough, and are.
     async fn can_go_home(&self) -> bool {
         let home = &self.zones[self.home];
-        let time = self.common.failover.map_or(LONGEST, |f| f.home_after);
+        let time = self.common.failover.unwrap_or_default().home_after;
         let is_steady = || home.is_up() && home.with_view(|v| v.is_steady_for(time));
-        // Asked again: the last answers may be a while ago.
-        is_steady() && home.call_up(JOIN_TIMEOUT, GRACE, false).await.is_ok() && is_steady()
+        // Asked again: the last answers may be a while ago. No call waits for it,
+        // and a server that takes a while is not one that was down.
+        let asked = home.call_up(JOIN_TIMEOUT, JOIN_TIMEOUT, false);
+        is_steady() && asked.await.is_ok() && is_steady()
     }
 
     /// When [`keep`] is to ask servers that are not used whether they are there,
@@ -1187,6 +1194,8 @@ mod tests {
         let view = c.inner.zone().view();
         let is_steady = || view.is_steady_for(minute);
         view.nodes[4].drop_out(Some(Failover::default()));
+        assert!(!is_steady(), "nobody knows for how long they were up");
+        tokio::time::advance(minute).await;
         assert!(is_steady(), "three of four");
         drop_out(&c, 0);
         assert!(is_steady(), "two of four");

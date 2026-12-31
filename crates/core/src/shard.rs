@@ -152,12 +152,15 @@ fn ghost_life(len: usize) -> u64 {
     (len - len / 4) as u64
 }
 
-/// An entry whose cost exceeds the byte budget of the shard it hashes to.
+/// An entry that can never be stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("entry of {cost} bytes exceeds the per-shard capacity of {capacity} bytes")]
-pub struct TooLarge {
-    pub cost: usize,
-    pub capacity: usize,
+pub enum TooLarge {
+    /// Its cost exceeds the byte budget of the shard it hashes to.
+    #[error("entry of {cost} bytes exceeds the per-shard capacity of {capacity} bytes")]
+    Entry { cost: usize, capacity: usize },
+    /// Its key is this long, over [`MAX_KEY`], whatever the capacity.
+    #[error("key of {0} bytes exceeds the limit of {MAX_KEY} bytes")]
+    Key(usize),
 }
 
 /// What a write handed to the epoch collector, split by size class because
@@ -629,18 +632,16 @@ const SLACK: usize = HEADER + slab::MIN_CHUNK + slab::STEP + SLOT_OVERHEAD;
 #[cold]
 #[inline(never)]
 fn check_cost(key: &[u8], len: usize, capacity: usize) -> Result<(), TooLarge> {
+    if key.len() > MAX_KEY {
+        // Too long for the header.
+        return Err(TooLarge::Key(key.len()));
+    }
     // Not `cost_of` a `u32::MAX` value: that is rounded up to a page, and
     // so is the cost of a value a little longer.
     let capacity = capacity.min(HEADER + u32::MAX as usize + SLOT_OVERHEAD);
     let cost = cost_of(key.len(), len);
     if cost > capacity {
-        return Err(TooLarge { cost, capacity });
-    }
-    if key.len() > MAX_KEY {
-        // Too long for the header whatever the capacity: as large as the
-        // longest key's entry allows.
-        let capacity = cost_of(MAX_KEY, 0).min(cost - 1);
-        return Err(TooLarge { cost, capacity });
+        return Err(TooLarge::Entry { cost, capacity });
     }
     Ok(())
 }

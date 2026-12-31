@@ -73,6 +73,17 @@ async function untilIn(c: Client, zone: string): Promise<void> {
   }
 }
 
+/** A zone where `find` says, asked all the time; an address stays for good. */
+function looked(name: string, find: () => string[]): ClusterZone {
+  const discover = {
+    lookup: async () => find(),
+    refreshMs: 1,
+    removeAfter: NEVER,
+    onError: () => undefined,
+  };
+  return { name, discover };
+}
+
 /** What is logged, which is kept out of the tests' output. */
 let logged: Mock<typeof console.error>;
 beforeEach(() => {
@@ -241,6 +252,55 @@ describe("the zone in use", () => {
     expect(performance.now() - start).toBeGreaterThanOrEqual(HOME_AFTER);
     c.close();
   });
+
+  test("is home only after a while, too, if that was first heard of late", async () => {
+    const w = world("a", "b");
+    let found: string[] = [];
+    const zones = [looked("a", () => found), { name: "b", servers: ["b:1"] }];
+    const failover = { ...often, homeAfterMs: 500 };
+    const c = await w.cluster({ zones, failover });
+    expect(c.zone).toBe("b");
+    const start = performance.now();
+    found = ["a:1"];
+    await untilIn(c, "a");
+    expect(performance.now() - start).toBeGreaterThanOrEqual(500);
+    c.close();
+  });
+
+  test("is home again with half of its servers at new addresses", async () => {
+    const w = world("a", "a", "a", "b");
+    let found = ["a:1", "a:2", "a:3"];
+    const zones = [looked("a", () => found), { name: "b", servers: ["b:1"] }];
+    const c = await w.cluster({ zones, failover: often });
+    w.fail("a", new ClosedError());
+    await failure(c.ping());
+    await untilIn(c, "b");
+    w.add("a:4", "a1", "1");
+    w.add("a:5", "a2", "1");
+    found = ["a:4", "a:5"];
+    await untilIn(c, "a");
+    expect(new Set(c.live())).toEqual(new Set(["a1", "a2"]));
+    c.close();
+  });
+
+  test("is home again however long its servers take to answer a ping", async () => {
+    const w = world("a", "a", "a", "b");
+    // Longer than a call waits for one more once there is one.
+    w.dress = (addr, t) => {
+      const real = t.ping.bind(t);
+      if (addr.startsWith("a:"))
+        t.ping = () => Bun.sleep(300 * Number(addr.slice(2))).then(real);
+      return t;
+    };
+    const failover = { ...often, retryMs: 500 };
+    const c = await w.zones({ failover });
+    w.fail("a", new ClosedError());
+    await failure(c.ping());
+    await untilIn(c, "b");
+    w.fail("a", null);
+    await untilIn(c, "a");
+    c.close();
+  }, 15_000);
 
   test("can need more than one server", async () => {
     const w = world("a", "a", "a", "b", "b");
@@ -691,6 +751,32 @@ describe("the zones given", () => {
     expect(w.opened).not.toContain("b:1");
   });
 
+  test("are not looked up any more once the client is closed", async () => {
+    const w = world("a");
+    let signal: AbortSignal | undefined;
+    const discover = {
+      lookup: (s?: AbortSignal) => {
+        signal = s;
+        return Promise.withResolvers<never>().promise;
+      },
+      refreshMs: NEVER,
+      removeAfter: 1,
+      onError: () => undefined,
+    };
+    const zones: ClusterZone[] = [
+      { name: "a", servers: ["a:1"] },
+      { name: "b", discover },
+    ];
+    const c = await w.cluster({ zones });
+    w.fail("a", new ClosedError());
+    const got = failure(c.get("k"));
+    await until(() => signal !== undefined);
+    expect(signal?.aborted).toBe(false);
+    c.close();
+    expect(signal?.aborted).toBe(true);
+    await got;
+  });
+
   test("have a server join that they were left by", async () => {
     // The answer of a lookup is still being looked at when the zone is left.
     const w = world("a", "b");
@@ -885,6 +971,36 @@ describe("who the servers are", () => {
     await Bun.sleep(1);
     expect(c.live()).toEqual([]);
     expect(c.nodeFor("k")).toBe("n");
+    c.close();
+  });
+
+  test("one server at two addresses is all that can be up", async () => {
+    const w = new World();
+    w.add("a:1", "n", "1");
+    w.add("a:2", "n", "1");
+    const failover = { failures: 1, retryMs: NEVER, minUp: 2 };
+    const c = await w.cluster({ failover });
+    expect(c.live()).toEqual(["n"]);
+    await c.set("k", 1);
+    c.close();
+  });
+
+  test("its other address is not turned to if that is silent", async () => {
+    const w = new World();
+    const first = w.add("a:1", "n", "1");
+    const second = w.add("a:2", "n", "1");
+    const c = await w.cluster({ failover: quick });
+    let pings = 0;
+    second.fail = new ClosedError();
+    second.ping = () => {
+      pings++;
+      return Promise.reject(second.fail);
+    };
+    await until(() => pings > 1);
+    first.fail = new ClosedError();
+    expect(await failure(c.get("k"))).toBe(first.fail);
+    await Bun.sleep(0);
+    expect(c.live()).toEqual([]);
     c.close();
   });
 

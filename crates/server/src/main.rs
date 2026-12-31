@@ -145,7 +145,7 @@ fn run() -> Result<()> {
     // One shard per CPU, so writers on different cores rarely share a lock.
     let shards = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
     raise_file_limit(args.max_conns, shards);
-    let log = args.log.read()?;
+    let log = args.log.read(args.capacity)?;
     let log = log.map(|settings| Starting::new(settings, &name, &args.zone));
     let log = log.transpose()?;
     let mut cache = Cache::new(args.capacity, shards);

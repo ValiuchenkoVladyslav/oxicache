@@ -265,9 +265,13 @@ export class Zones {
     return this.turn !== null;
   }
 
+  /** Whether there is another zone to go to when the one in use is down. */
+  get canLeave(): boolean {
+    return this.failover !== null && this.zones.length > 1;
+  }
+
   private begin(): void {
-    if (this.turn !== null || this.dead || this.failover === null) return;
-    if (this.zones.length === 1) return;
+    if (this.turn !== null || this.dead || !this.canLeave) return;
     const { promise, resolve } = Promise.withResolvers<void>();
     this.turn = { done: promise, end: resolve };
   }
@@ -371,8 +375,9 @@ export class Zones {
     const { home, failover } = this;
     const ms = (failover ?? DEFAULT_FAILOVER).homeAfterMs;
     const isSteady = () => home.isUp && home.isSteadyFor(ms);
-    // Asked again: the last answers may be a while ago.
-    return isSteady() && (await isThere(home, TURNED)) && isSteady();
+    // Asked again: the last answers may be a while ago. No call waits for it, and
+    // a server that takes a while is not one that was down.
+    return isSteady() && (await isThere(home, ASKED)) && isSteady();
   }
 
   /** Ping every server of the zone in use, those that are down included. */
@@ -465,6 +470,8 @@ export class Zones {
     for (const m of unused.filter((m) => m.askAt <= now)) {
       m.askAt = later;
       m.isThere().then((isBack) => {
+        // Nor is it another address to turn to.
+        if (!isBack) m.startDown(this.failover);
         m.askAfter(next());
         if (!isBack) return this.keep();
         m.answered();

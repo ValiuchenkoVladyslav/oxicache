@@ -529,7 +529,7 @@ A server with an invalidation log has these too:
 | `oxicache_log_removed_total` | counter | cached entries removed because of what was read |
 | `oxicache_log_cleared_total` | counter | times the cache was emptied because log entries expired unread |
 | `oxicache_log_foreign_total` | counter | messages ignored because another version wrote them |
-| `oxicache_log_logs_fills` | gauge | 1 while fills are logged, as a server of the zone is away |
+| `oxicache_log_logs_fills` | gauge | 1 while fills are logged, as a server of the zone is away or, without a connection to the log, may be |
 
 Expired entries count in the byte and item gauges until they are reclaimed. Hits, misses,
 evictions, expiries and the byte/item gauges are summed over the shards when rendered; each item
@@ -714,8 +714,8 @@ between servers of one version: nothing here is kept stable, and clients have no
 
 | log | named | has | read by |
 |---|---|---|---|
-| general | `<prefix>-general` | `SET`, `SETEX`, `SETXF`, `DEL`, `GETDEL`, also of a key that was not there and also refused as `TooLarge`; an `EXPIRE` that shortens the TTL or finds no key | every server |
-| zone | `<prefix>-zone-<zone>` | while a server of the zone is away: a `LEASESET` or an `ADD` that stored | the servers of the zone |
+| general | `<prefix>-general` | `SET`, `SETEX`, `SETXF`, `DEL`, `GETDEL`, also of a key that was not there and also refused as `TooLarge`; an `EXPIRE` with a TTL that is shorter or finds no key | every server |
+| zone | `<prefix>-zone-<zone>` | while a server of the zone is away, or may be as the log is not connected: a `LEASESET` or an `ADD` that stored | the servers of the zone |
 | state | `<prefix>-state-<zone>` | of each server, whether it is away or back | the servers of the zone |
 
 In a zone's name every character but letters, digits and `-` is written as `_` and two hexadecimal digits.
