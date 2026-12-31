@@ -1781,6 +1781,12 @@ impl Cache {
             // If it only takes long, by no more than it is over already.
             let spent = tries > 0 && self.usage().0 <= self.least();
             if spent || Instant::now() >= end {
+                // Before the ceiling gives way: the allocator's free pages are
+                // nobody's, and may be all that is over.
+                heap::trim();
+                let Some(want) = short() else {
+                    break;
+                };
                 let kept = if spent { 0 } else { spare as usize };
                 self.yielded.fetch_add(want.saturating_sub(kept), Relaxed);
                 self.measure();
