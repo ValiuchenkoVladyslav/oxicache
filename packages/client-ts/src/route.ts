@@ -32,7 +32,6 @@ import {
   encodeDelFrame,
   encodeReplies,
   HEADER_LEN,
-  leasePrefix,
   loadU32,
   Op,
   Reader,
@@ -64,7 +63,7 @@ const TRIES = 16;
  * allocates nothing.
  */
 function keyOf(op: number, body: Uint8Array): Uint8Array {
-  if (op === Op.LeaseGet) return body.subarray(leasePrefix(op));
+  if (op === Op.LeaseGet) return body.subarray(U32);
   if (op === Op.Expire) return body.subarray(U64);
   if (op === Op.Incr || op === Op.Decr) return body.subarray(U64 + U64);
   if (
@@ -75,7 +74,7 @@ function keyOf(op: number, body: Uint8Array): Uint8Array {
     op !== Op.LeaseSet
   )
     return body;
-  const s = op === Op.LeaseSet ? leasePrefix(op) : setPrefix(op);
+  const s = op === Op.LeaseSet ? U64 + U64 + U32 : setPrefix(op);
   const len = loadU32(body, s);
   return body.subarray(s + U32, s + U32 + len);
 }
@@ -195,8 +194,8 @@ export class ClusterTransport {
   request(frame: Uint8Array): Promise<Reply> {
     const { zones } = this;
     if (zones.dead) return Promise.reject(zones.dead);
-    const op = frame[0] as Op;
     zones.wake();
+    const op = frame[0] as Op;
     return this.send(keyOf(op, frame.subarray(HEADER_LEN)), frame, MOVES);
   }
 

@@ -516,7 +516,7 @@ export function encodeLeaseSetFrame(
   const p = U64 + U64 + U32;
   const f = newFrame(Op.LeaseSet, p + U32 + k.length + value.length);
   const view = new DataView(f.buffer);
-  view.setBigUint64(HEADER_LEN, BigInt.asUintN(64, token), true);
+  view.setBigUint64(HEADER_LEN, token, true);
   storeU64(f, HEADER_LEN + U64, Math.ceil(ttl));
   storeU32(f, HEADER_LEN + U64 + U64, msU32(early));
   storeKeyValue(f, HEADER_LEN + p, k, value);
@@ -525,10 +525,8 @@ export function encodeLeaseSetFrame(
 
 /** The token of a `Lease` answer. */
 export function decodeLeaseToken(body: Uint8Array): bigint {
-  if (body.length !== U64) {
-    throw new DecodeError(`lease token of ${body.length} bytes, not 8`);
-  }
-  const view = new DataView(body.buffer, body.byteOffset, body.length);
+  checkU64(body, "lease token");
+  const view = new DataView(body.buffer, body.byteOffset, U64);
   return view.getBigUint64(0, true);
 }
 
@@ -580,11 +578,6 @@ export function decodeRetryMs(body: Uint8Array): number {
     throw new DecodeError(`retry wait of ${body.length} bytes, not 4`);
   }
   return loadU32(body, 0);
-}
-
-/** Bytes of a lease op's prefix before its key (LEASEGET) or `u32 klen` (LEASESET). */
-export function leasePrefix(op: Op): number {
-  return op === Op.LeaseGet ? U32 : U64 + U64 + U32;
 }
 
 /** The op a SET with `ttl` and `early` (whole milliseconds) goes out as. */

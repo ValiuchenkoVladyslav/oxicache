@@ -44,12 +44,6 @@ export interface ZoneSource {
   readonly source: Source;
 }
 
-/** Calls that wait for the client to have changed zones. */
-interface Turn {
-  readonly done: Promise<void>;
-  readonly end: () => void;
-}
-
 export class Zones {
   /** In the order they are turned to. */
   private readonly zones: readonly Zone[];
@@ -59,8 +53,9 @@ export class Zones {
   zone: Zone;
   /** No zone is up. */
   private isOut: boolean = false;
-  /** Set while the zone in use has gone down and the client looks for another. */
-  private turn: Turn | null = null;
+  /** Set while the zone in use has gone down and the client looks for another: what
+   * calls wait for. */
+  private turn: PromiseWithResolvers<void> | null = null;
   /** The {@link look} under way, and when it last began one. There is none before
    * the cluster is open. */
   private looking: { since: number } | null = {
@@ -125,7 +120,7 @@ export class Zones {
     }
     // Fail now rather than return a cluster that fails every call.
     this.close();
-    throw (failure as unknown as { e: unknown }).e;
+    throw (failure as { e: unknown }).e;
   }
 
   /** The zones as they are turned to: home, and then the others. */
@@ -140,7 +135,7 @@ export class Zones {
   }
 
   get compression(): Compression | undefined {
-    return this.zones.map((z) => z.compression).find((c) => c !== undefined);
+    return this.zones.find((z) => z.compression !== undefined)?.compression;
   }
 
   /** Whether calls are to fail, as too few servers are up in every zone. If it
@@ -184,7 +179,7 @@ export class Zones {
     if (turn === null) return;
     // What it waits for may have been cut short, see `wake`.
     const timer = setInterval(() => this.wake(), this.longest);
-    await turn.done;
+    await turn.promise;
     clearInterval(timer);
     // The next one may be down just then.
     return this.turned();
@@ -270,8 +265,7 @@ export class Zones {
 
   private begin(): void {
     if (this.turn !== null || this.dead || !this.canLeave) return;
-    const { promise, resolve } = Promise.withResolvers<void>();
-    this.turn = { done: promise, end: resolve };
+    this.turn = Promise.withResolvers();
   }
 
   /** Use `zone`, and leave the one in use. Home stays connected to, to be asked
@@ -292,7 +286,7 @@ export class Zones {
   }
 
   private end(): void {
-    this.turn?.end();
+    this.turn?.resolve();
     this.turn = null;
   }
 
