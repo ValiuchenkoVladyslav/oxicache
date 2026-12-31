@@ -87,7 +87,8 @@ pub(crate) struct Node {
     /// word, so an answering call and a failing call cannot interleave into
     /// "dropped, with a clear count", which no later answer would clear.
     health: AtomicU64,
-    /// The millisecond it was last put back at, or 0 if it never was dropped.
+    /// The millisecond it was last put back at, or if it never was dropped, that
+    /// it was first heard of.
     since: AtomicU64,
     /// What those milliseconds are counted from.
     epoch: Instant,
@@ -145,7 +146,7 @@ impl Node {
             client: Client::new(addr.clone(), tcp, news.clone()),
             counted: AtomicU64::new(0),
             health: AtomicU64::new(HEALTHY),
-            since: AtomicU64::new(0),
+            since: AtomicU64::new(epoch.elapsed().as_millis() as u64),
             epoch,
         })
     }
@@ -160,10 +161,10 @@ impl Node {
         deadline(self.health.load(Relaxed)) == 0
     }
 
-    /// Whether it is up and was not down in the last `time`.
+    /// Whether it is up and is known to have been for `time`.
     pub(crate) fn is_up_for(&self, time: Duration) -> bool {
         let since = Duration::from_millis(self.since.load(Relaxed));
-        self.is_up() && (since.is_zero() || self.epoch.elapsed().saturating_sub(since) >= time)
+        self.is_up() && self.epoch.elapsed().saturating_sub(since) >= time
     }
 
     /// The server answered, whatever it answered: it is up, and whatever
@@ -175,7 +176,7 @@ impl Node {
         if self.health.load(Relaxed) != HEALTHY {
             was_down = deadline(self.health.swap(HEALTHY, Relaxed)) != 0;
             if was_down {
-                self.since.store(self.now().max(1), Relaxed);
+                self.since.store(self.now(), Relaxed);
             }
         }
         let failed = self.client.failed();
@@ -313,7 +314,8 @@ mod tests {
         n.fail(Some(policy), false, 1);
         assert!(n.is_up(), "it takes two");
         assert!(!n.answered(), "it was not down");
-        assert!(n.is_up_for(LONGEST), "it always was");
+        assert!(n.is_up_for(Duration::ZERO));
+        assert!(!n.is_up_for(second), "it was not heard of before");
         n.fail(Some(policy), true, 1);
         assert!(!n.is_up(), "but one if it is refused");
         assert_eq!(

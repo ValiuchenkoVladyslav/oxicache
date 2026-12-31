@@ -8,6 +8,7 @@
  * clients of one cluster end up with the same servers.
  */
 import { type Server, toServer } from "./addr.js";
+import { timedOut } from "./transport.js";
 
 /** Where a zone's servers are looked up, and how its answers are taken. */
 export interface Discovery {
@@ -31,6 +32,9 @@ export interface Discovery {
 /** The least time between two lookups when failing servers ask for them; a
  * second failure within it waits for its end. */
 const LOOKUP_GAP_MS = 5_000;
+
+/** How long a lookup may take while the servers known before are used. */
+const LOOKUP_MS = 30_000;
 
 /** The longest `setTimeout` waits; past it, it does not wait at all. */
 export const MAX_TIMEOUT_MS = 2 ** 31 - 1;
@@ -83,18 +87,26 @@ class Members {
 }
 
 /** Look the servers up once: checked, each once, sorted by address. Not waited
- * for once `signal` is aborted, whatever the discovery makes of that. */
+ * for once it is aborted, as it is after `ms`, whatever the discovery makes of
+ * that. */
 export async function lookup(
   discovery: Discovery,
-  signal: AbortSignal,
+  abort: AbortController,
+  ms: number,
 ): Promise<Server[]> {
+  const { signal } = abort;
   const found = new Map<string, Server>();
   // First: if it throws, nobody is left to hear that it was aborted.
   const looking = discovery.lookup(signal);
   const aborted = new Promise<never>((_, reject) => {
     signal.addEventListener("abort", () => reject(signal.reason));
   });
-  const addrs = await Promise.race([looking, aborted]);
+  const late = () => abort.abort(timedOut("discovery", ms));
+  const timer = setTimeout(late, ms);
+  unref(timer);
+  const addrs = await Promise.race([looking, aborted]).finally(() =>
+    clearTimeout(timer),
+  );
   for (const addr of addrs) {
     const server = toServer(addr, null);
     found.set(server.addr, server);
@@ -194,7 +206,7 @@ export class Watcher {
     const abort = new AbortController();
     this.abort = abort;
     try {
-      const servers = await lookup(this.discovery, abort.signal);
+      const servers = await lookup(this.discovery, abort, LOOKUP_MS);
       if (this.stopped) return;
       await this.apply(servers, this.members.answer(servers, scheduled));
     } catch (e) {

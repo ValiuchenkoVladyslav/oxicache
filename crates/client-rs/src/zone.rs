@@ -210,12 +210,31 @@ impl View {
         self.seats.iter().filter(|s| s.node.is_up())
     }
 
+    /// Whether `node` is another address of a server that has a place, or was until
+    /// that moved.
+    fn is_twin(&self, node: &Node) -> bool {
+        let who = node.client.who();
+        let has_name = |s: &&Arc<Seat>| who.as_ref().is_some_and(|w| w.identity.name == s.name);
+        let seat = self.seats.iter().find(has_name);
+        seat.is_some_and(|s| !std::ptr::eq(&*s.node, node))
+    }
+
+    /// How many servers have to be up for the zone to be, if that is `min` of them,
+    /// or all if it has fewer.
+    fn min_up(&self, min: usize) -> usize {
+        match min {
+            0 | 1 => min,
+            _ => min.min(self.nodes.iter().filter(|n| !self.is_twin(n)).count()),
+        }
+    }
+
     /// Whether half of the servers are up and were for `time`. An address where
     /// nobody has answered counts as one, but not another address of the same
     /// server.
     pub(crate) fn is_steady_for(&self, time: Duration) -> bool {
         let nodes = self.nodes.iter();
-        let spare = nodes.filter(|n| n.is_up() && self.seat_of(n).is_none());
+        let is_unseated = |n: &Node| n.is_up() && self.seat_of(n).is_none();
+        let spare = nodes.filter(|n| self.is_twin(n) || is_unseated(n));
         let there = self.nodes.len() - spare.count();
         let steady = self.seats.iter().filter(|s| s.node.is_up_for(time));
         steady.count() * 2 >= there
@@ -314,7 +333,7 @@ impl Zone {
         let failover = self.common.failover;
         let min = failover.map_or(0, |f| f.min_up.get());
         self.with_view(|v| {
-            let min = min.min(v.nodes.len());
+            let min = v.min_up(min);
             !v.seats.is_empty() && v.up().take(min).count() == min
         })
     }
@@ -382,7 +401,7 @@ impl Zone {
             });
         }
         let min = self.common.failover.map_or(1, |f| f.min_up.get());
-        let min = min.min(view.nodes.len());
+        let min = view.min_up(min);
         let mut first: Option<Error> = None;
         let mut waiting: BTreeSet<_> = (0..view.nodes.len()).collect();
         let mut up = 0;

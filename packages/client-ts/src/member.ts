@@ -136,9 +136,9 @@ export class Member {
   /** While it is not used: when it is to be sent a ping, by `performance.now()`,
    * as the wall clock may be set back. */
   askAt = 0;
-  /** When it was last put back, by `performance.now()`; `null` if it never was
-   * dropped. */
-  private since: number | null = null;
+  /** When it was last put back, by `performance.now()`, or if it never was
+   * dropped, when it was first heard of. */
+  private since = performance.now();
   /** Requests under way. */
   private active = 0;
   /** Off the ring: closed once nothing is under way. */
@@ -279,11 +279,9 @@ export class Member {
     return true;
   }
 
-  /** Whether it is up and was not down in the last `ms`. */
+  /** Whether it is up and is known to have been for `ms`. */
   isUpFor(ms: number): boolean {
-    return (
-      this.isUp && (this.since === null || performance.now() - this.since >= ms)
-    );
+    return this.isUp && performance.now() - this.since >= ms;
   }
 
   /** Connections lost plus connect attempts failed, or `null` for a

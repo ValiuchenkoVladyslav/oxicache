@@ -323,6 +323,18 @@ describe("an update that was not answered", () => {
     c.close();
   });
 
+  test("so it does if it takes more failures to leave this one", async () => {
+    const w = new World();
+    const home = [w.add("a:1"), w.add("a:2")];
+    const told = recorded(w.add("b:1"), () => false);
+    const c = await w.zones({ failover: { failures: 2, retryMs: 3_600_000 } });
+    for (const fake of home) fake.fail = new ClosedError();
+    await expect(c.set("k", 1)).rejects.toBeInstanceOf(ClosedError);
+    expect(c.zone).toBe("b");
+    expect(told).toEqual(["Del k"]);
+    c.close();
+  });
+
   test("one of the same name in the next zone is another server", async () => {
     const w = new World();
     const lost = recorded(w.add("a:1", "s1"), (o) => o !== Op.Ping);

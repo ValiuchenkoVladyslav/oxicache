@@ -355,9 +355,17 @@ impl Inner {
                     None => nowhere.push(i),
                 }
             }
-            // The last server may have been dropped just then.
-            if !nowhere.is_empty() && self.is_leaving(at) {
-                left = nowhere;
+            // The last server may have been dropped just then. Or they all failed, but
+            // not often enough for the client to leave the zone: until it does, or
+            // one answers, they are asked again.
+            if !nowhere.is_empty() {
+                let is_up = |n: &Arc<Node>| n.is_up() && view.seat_of(n).is_some();
+                if self.is_leaving(at) {
+                    left = nowhere;
+                } else if self.can_leave() && tried.iter().any(is_up) {
+                    tried.clear();
+                    left = nowhere;
+                }
             }
             for (post, items) in posts(parcels.into_values()) {
                 let node = post.seat.node.clone();

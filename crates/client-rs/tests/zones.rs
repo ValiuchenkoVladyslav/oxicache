@@ -13,8 +13,8 @@ use oxicache_wire::Status;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use common::{
-    Served, after_one, alike, any, direct, each, find_key, frame, opts, scripted, serve_as,
-    serve_at, slow, until, who_is, zones,
+    Line, Served, after_one, alike, any, direct, each, find_key, frame, line, opts, scripted,
+    serve_as, serve_at, slow, until, who_is, zones,
 };
 
 const HOUR: Duration = Duration::from_secs(3600);
@@ -193,6 +193,26 @@ async fn a_client_goes_home_once_half_of_it_is_back() {
     let _second = serve_at(addrs[1], "a");
     until_in(&c, "a").await;
     assert!(start.elapsed() >= HOME_AFTER, "{:?}", start.elapsed());
+}
+
+/// No call waits for the pings that ask whether home is there, so a server may take
+/// as long for them as any may, whichever answers first.
+#[tokio::test]
+async fn a_client_goes_home_to_servers_that_are_slow() {
+    let (_servers, addrs) = each(&["a", "a", "a", "b"]);
+    let (mut home, mut sets) = (Vec::new(), Vec::new());
+    for (&addr, ms) in addrs.iter().zip([100, 600, 600]) {
+        let (via, set) = line(addr).await;
+        home.push(slow(via, Duration::from_millis(ms)).await);
+        sets.push(set);
+    }
+    let c = client(&[("a", &home), ("b", &addrs[3..])]).await;
+    for (to, zone) in [(Line::Cut, "b"), (Line::Up, "a")] {
+        for set in &sets {
+            set.send_replace(to);
+        }
+        until_in(&c, zone).await;
+    }
 }
 
 /// A zone can be given up before its last servers have to carry it all.
@@ -465,6 +485,21 @@ async fn one_server_at_two_addresses_is_connected_to_once_in_use() {
     assert_eq!(c.incr("n", 1).await.unwrap(), 1);
     let two = [Bucket::new("x", 1, HOUR), Bucket::new("y", 1, HOUR)];
     assert!(c.take_tokens(&two).await.unwrap().allowed(), "it is one");
+}
+
+/// It is all that can be up, however many a zone needs.
+#[tokio::test]
+async fn one_server_at_two_addresses_is_enough() {
+    let server = serve_at(any(), "a");
+    let port = server.addr().port();
+    let addrs = [format!("127.0.0.1:{port}"), format!("localhost:{port}")];
+    let policy = Failover {
+        min_up: NonZeroUsize::new(2).unwrap(),
+        ..quick()
+    };
+    let c = alike(addrs).failover(policy).connect().await.unwrap();
+    assert_eq!(c.live(), [&*server.name]);
+    c.set("k", 1).await.unwrap();
 }
 
 /// What works at home is to work in the next zone, so a take needs a route if any

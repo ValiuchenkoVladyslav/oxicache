@@ -190,8 +190,8 @@ describe("a discovered cluster", () => {
   });
 
   test("a lookup that throws at once ends no process later", async () => {
-    // As the signal is aborted when it would have taken too long.
-    const signal = new AbortController();
+    // As it is aborted when it would have taken too long.
+    const abort = new AbortController();
     const unhandled: unknown[] = [];
     const note = (e: unknown) => unhandled.push(e);
     process.on("unhandledRejection", note);
@@ -199,8 +199,8 @@ describe("a discovered cluster", () => {
     w.lookup = () => {
       throw new Error("no name");
     };
-    await expect(lookup(w, signal.signal)).rejects.toThrow("no name");
-    signal.abort();
+    await expect(lookup(w, abort, NEVER)).rejects.toThrow("no name");
+    abort.abort();
     await Bun.sleep(1);
     process.off("unhandledRejection", note);
     expect(unhandled).toEqual([]);
@@ -320,6 +320,30 @@ describe("a discovered cluster", () => {
     expect(signal?.aborted).toBe(false);
     c.close();
     expect(signal?.aborted).toBe(true);
+  });
+
+  test("a lookup that never ends is not the last", async () => {
+    const w = new World(["a:1"]);
+    const c = await cluster({ discover: w, open: w.open });
+    const signals: (AbortSignal | undefined)[] = [];
+    const { setTimeout: real } = globalThis;
+    const timers = spyOn(globalThis, "setTimeout").mockImplementation(((
+      f: () => void,
+      ms: number,
+    ) => real(f, Math.min(ms, 20))) as typeof setTimeout);
+    try {
+      w.lookup = (s?: AbortSignal) => {
+        signals.push(s);
+        return Promise.withResolvers<never>().promise;
+      };
+      await until(() => signals.length > 1);
+    } finally {
+      timers.mockRestore();
+    }
+    expect(signals[0]?.aborted).toBe(true);
+    expect((w.errors[0] as { code?: string }).code).toBe("ETIMEDOUT");
+    expect(c.live()).toEqual(["a:1"]);
+    c.close();
   });
 
   test("a server that moves is reconnected and keeps its keys", async () => {
