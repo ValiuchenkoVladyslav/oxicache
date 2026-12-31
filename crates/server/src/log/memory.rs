@@ -12,7 +12,7 @@ use tokio::time::Instant;
 use super::entry::{Mark, Stamp, State, now};
 use super::outbox::To;
 use super::settings::Names;
-use super::{Error, Of, Provider, Reading, Result, Session, Standing};
+use super::{Error, Of, Provider, Reading, Result, Session, Standing, Starting};
 
 /// Keeps the logs of the servers it is given to. A clone is the same one.
 #[derive(Clone, Default)]
@@ -154,19 +154,8 @@ impl Broker {
 
 /// [`Broker`] as one server uses it.
 pub struct Memory<'a> {
-    broker: &'a Broker,
-    names: &'a Names,
-    stamp: Stamp,
-}
-
-impl<'a> Memory<'a> {
-    pub(super) fn new(broker: &'a Broker, names: &'a Names, stamp: Stamp) -> Self {
-        Self {
-            broker,
-            names,
-            stamp,
-        }
-    }
+    pub(super) at: &'a Broker,
+    pub(super) server: &'a Starting,
 }
 
 impl Provider for Memory<'_> {
@@ -175,10 +164,10 @@ impl Provider for Memory<'_> {
 
     async fn connect(&self) -> Result<Conn> {
         let conn = Conn {
-            broker: self.broker.clone(),
-            names: self.names.clone(),
-            stamp: self.stamp,
-            era: self.broker.0.world.lock().era,
+            broker: self.at.clone(),
+            names: self.server.names.clone(),
+            stamp: self.server.stamp,
+            era: self.at.0.world.lock().era,
         };
         conn.with(|_| ())?;
         Ok(conn)

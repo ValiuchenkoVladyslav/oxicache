@@ -32,12 +32,10 @@ import {
   encodeDelFrame,
   encodeReplies,
   HEADER_LEN,
-  leasePrefix,
   loadU32,
   Op,
   Reader,
   type Reply,
-  Status,
   setPrefix,
   toBytes,
 } from "./wire.js";
@@ -65,7 +63,7 @@ const TRIES = 16;
  * allocates nothing.
  */
 function keyOf(op: number, body: Uint8Array): Uint8Array {
-  if (op === Op.LeaseGet) return body.subarray(leasePrefix(op));
+  if (op === Op.LeaseGet) return body.subarray(U32);
   if (op === Op.Expire) return body.subarray(U64);
   if (op === Op.Incr || op === Op.Decr) return body.subarray(U64 + U64);
   if (
@@ -76,7 +74,7 @@ function keyOf(op: number, body: Uint8Array): Uint8Array {
     op !== Op.LeaseSet
   )
     return body;
-  const s = op === Op.LeaseSet ? leasePrefix(op) : setPrefix(op);
+  const s = op === Op.LeaseSet ? U64 + U64 + U32 : setPrefix(op);
   const len = loadU32(body, s);
   return body.subarray(s + U32, s + U32 + len);
 }
@@ -192,21 +190,19 @@ export class ClusterTransport {
     return this.send(toBytes(route ?? first), frame, MOVES);
   }
 
-  /** Send a request of one key where it goes, or a ping everywhere. */
+  /** Send a request of one key where it goes. */
   request(frame: Uint8Array): Promise<Reply> {
     const { zones } = this;
     if (zones.dead) return Promise.reject(zones.dead);
-    const op = frame[0] as Op;
-    // A ping is for the cluster, not for one key: every server answers it,
-    // which is also how a dropped server is found to be back early.
-    if (op === Op.Ping) return this.ping();
     zones.wake();
+    const op = frame[0] as Op;
     return this.send(keyOf(op, frame.subarray(HEADER_LEN)), frame, MOVES);
   }
 
-  private async ping(): Promise<Reply> {
-    await this.zones.ping();
-    return { status: Status.Ok, body: EMPTY };
+  /** A ping is for the cluster, not for one key: every server answers it, which is
+   * also how a dropped server is found to be back early. */
+  ping(): Promise<void> {
+    return this.zones.ping();
   }
 
   /** Send a request to the server that has `key`, or by now has it: `moves` times

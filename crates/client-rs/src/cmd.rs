@@ -318,7 +318,7 @@ impl<'a, K: AsRef<[u8]>, V: Serialize, E, L> Set<'a, K, V, E, L> {
         prefix: impl FnOnce(&mut BytesMut, &[u8], u64, u32) -> Op,
     ) -> Pending<'a, T> {
         let key = self.key.as_ref();
-        let encoded = encode_value(self.value, self.cluster.compress_above(), |buf| {
+        let encoded = encode_value(self.value, self.cluster.inner.compress_above, |buf| {
             prefix(buf, key, self.ttl, self.early)
         });
         match encoded {

@@ -8,7 +8,7 @@
  * clients of one cluster end up with the same servers.
  */
 import { type Server, toServer } from "./addr.js";
-import { timedOut } from "./transport.js";
+import { MAX_TIMEOUT_MS, timedOut } from "./transport.js";
 
 /** Where a zone's servers are looked up, and how its answers are taken. */
 export interface Discovery {
@@ -35,9 +35,6 @@ const LOOKUP_GAP_MS = 5_000;
 
 /** How long a lookup may take while the servers known before are used. */
 const LOOKUP_MS = 30_000;
-
-/** The longest `setTimeout` waits; past it, it does not wait at all. */
-export const MAX_TIMEOUT_MS = 2 ** 31 - 1;
 
 /** Have `timer` be no reason for the process to stay. Where timers are numbers
  * there is no process to keep. */

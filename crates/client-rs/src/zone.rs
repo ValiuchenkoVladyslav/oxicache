@@ -98,11 +98,8 @@ impl<S: Into<Servers>> From<S> for Zones {
 }
 
 /// A mistake in what the cluster was given.
-pub(crate) fn invalid(why: impl Into<Box<str>>) -> Error {
-    Error::Io(std::io::Error::new(
-        ErrorKind::InvalidInput,
-        String::from(why.into()),
-    ))
+pub(crate) fn invalid(why: impl Into<String>) -> Error {
+    Error::Io(std::io::Error::new(ErrorKind::InvalidInput, why.into()))
 }
 
 /// The addresses of a list, each once, in the order given.
@@ -164,6 +161,7 @@ impl Seat {
 /// The servers of a zone and their ring. Never changed, only replaced as
 /// a whole; a call keeps the servers it started with, and so their
 /// connections, until it is answered.
+#[derive(Default)]
 pub(crate) struct View {
     /// Every address there is, in the order given; none if the zone is not in
     /// use.
@@ -297,7 +295,7 @@ impl Zone {
                 Source::Dns(dns) => Listed::Dns(dns),
             },
             common,
-            view: RwLock::new(Arc::new(View::new(Vec::new(), Vec::new()))),
+            view: RwLock::default(),
             refused: Mutex::default(),
             begun: AtomicU64::new(0),
             wake: Arc::default(),
@@ -494,20 +492,18 @@ impl Zone {
         if self.with_view(|v| !v.nodes.is_empty()) {
             return Ok(());
         }
-        let (addrs, dns) = match &self.source {
-            Listed::At(addrs) => (addrs.clone(), None),
-            Listed::Dns(dns) => {
-                let servers = self.look_up(dns, patience).await?;
-                (servers, Some(dns.clone()))
-            }
+        let addrs = match &self.source {
+            Listed::At(addrs) => addrs.clone(),
+            Listed::Dns(dns) => self.look_up(dns, patience).await?,
         };
         let nodes: Vec<_> = addrs.iter().map(|addr| self.node(addr)).collect();
         for node in &nodes {
             node.client.check()?;
         }
         *self.view.write() = Arc::new(View::new(nodes, Vec::new()));
-        if let Some(dns) = dns {
-            let task = tokio::spawn(watch(Arc::downgrade(self), self.wake.clone(), dns, addrs));
+        if let Listed::Dns(dns) = &self.source {
+            let (zone, wake) = (Arc::downgrade(self), self.wake.clone());
+            let task = tokio::spawn(watch(zone, wake, dns.clone(), addrs));
             *self.watcher.lock() = Some(task);
         }
         Ok(())
@@ -556,7 +552,7 @@ impl Zone {
         }
         let mut refused = self.refused.lock().await;
         refused.clear();
-        *self.view.write() = Arc::new(View::new(Vec::new(), Vec::new()));
+        *self.view.write() = Arc::default();
     }
 
     /// Give every server that says who it is its place, by what they say now.

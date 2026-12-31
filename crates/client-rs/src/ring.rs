@@ -41,6 +41,7 @@ pub(crate) fn hash(bytes: &[u8]) -> u32 {
 
 /// The servers of a cluster as points on a circle. Built once, read by
 /// every call.
+#[derive(Default)]
 pub(crate) struct Ring {
     /// `(hash, server index)`, sorted by hash and free of duplicates.
     points: Box<[(u32, u32)]>,

@@ -484,11 +484,6 @@ impl Vacant {
         }
     }
 
-    /// The entry's whole size, for one on pages of its own.
-    fn size(&self) -> usize {
-        self.entry.size()
-    }
-
     /// Have the pages of the value's first `upto` bytes resident.
     #[inline]
     fn commit(&mut self, upto: usize) {
@@ -496,7 +491,7 @@ impl Vacant {
             let before = HEADER + self.entry.klen();
             self.resident = large::commit(
                 self.entry.0.cast(),
-                self.size(),
+                self.entry.size(),
                 self.resident,
                 before + upto,
             );
@@ -592,7 +587,7 @@ impl Drop for Vacant {
             // Not every page of it may be resident, which `Entry`'s drop
             // takes for granted.
             // SAFETY: the only handle to the entry, which is used no more.
-            unsafe { large::free_reserved(self.entry.0.cast(), self.size(), self.resident) };
+            unsafe { large::free_reserved(self.entry.0.cast(), self.entry.size(), self.resident) };
         } else {
             // SAFETY: dropped once, here.
             unsafe { std::mem::ManuallyDrop::drop(&mut self.entry) };
@@ -1518,12 +1513,7 @@ impl Fifo {
         if self.back as usize == BLOCK || self.blocks.is_empty() {
             self.add_block(spare);
         }
-        let deadline = e.deadline();
-        if deadline != 0 {
-            let b = self.blocks.back_mut().expect("just seen to");
-            b.soonest = b.soonest.min(deadline - 1);
-        }
-        e.set_slot(self.popped + self.len as u64);
+        self.assign(self.len, &e);
         // SAFETY: `back` is below `BLOCK`, so a slot of the back block, free
         // as the queue ends before it.
         unsafe { self.last.add(self.back as usize).as_mut() }.write(Some(e));
@@ -1939,7 +1929,7 @@ impl Queues {
     #[inline]
     fn drop_popped(&mut self, e: Entry, ghost: Option<u8>, cx: &Cx) {
         let index = cx.index;
-        let h = index.remove_if_same(&mut self.w, e.hash(), &e, ghost, cx.guard);
+        let h = index.remove_if_same(&mut self.w, &e, ghost, cx.guard);
         self.unqueue(&e);
         if let Some(h) = h {
             retire_both(Both::new(h, e), cx.guard);
@@ -2174,7 +2164,7 @@ impl Queues {
                 bound = bound.min(e.deadline().wrapping_sub(1));
                 continue;
             }
-            if let Some(h) = cx.index.remove_if_same(w, e.hash(), e, None, cx.guard) {
+            if let Some(h) = cx.index.remove_if_same(w, e, None, cx.guard) {
                 self.mark_dead(h, cx.guard);
                 self.expired += 1;
             }
@@ -2916,10 +2906,7 @@ impl Shard {
         }
         // No compaction here: a reader never pays for a queue walk; the
         // next write does it.
-        if let Some(h) = self
-            .index
-            .remove_if_same(&mut q.w, e.hash(), e, None, guard)
-        {
+        if let Some(h) = self.index.remove_if_same(&mut q.w, e, None, guard) {
             q.mark_dead(h, guard);
             q.expired += 1;
         }
@@ -3083,7 +3070,7 @@ impl Shard {
             let note = (!expired).then_some(note);
             let e = self
                 .index
-                .remove_if_same(&mut q.w, hash, &old, note, guard)
+                .remove_if_same(&mut q.w, &old, note, guard)
                 .expect("just found there");
             match expired {
                 true => q.expired += 1,

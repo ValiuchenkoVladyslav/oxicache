@@ -12,15 +12,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::Duration;
 
-use crate::Addr;
+use crate::{Addr, LONGEST};
 
 /// How often a name is looked up when nothing else says.
 const REFRESH: Duration = Duration::from_secs(30);
 /// Scheduled answers in a row a server has to be missing from to go.
 const REMOVE_AFTER: NonZeroU32 = NonZeroU32::new(3).expect("3 is not zero");
-/// The longest interval kept: [`Dns::refresh`] takes any, and one that no
-/// clock can add would be a panic.
-const REFRESH_MAX: Duration = Duration::from_secs(365 * 24 * 3600);
 
 /// A DNS name whose records are the servers of a zone, for
 /// [`Cluster::discover`](crate::Cluster::discover) and [`Zones`](crate::Zones).
@@ -102,7 +99,7 @@ impl Dns {
     #[must_use]
     pub fn refresh(mut self, interval: Duration) -> Self {
         assert!(!interval.is_zero(), "a zero refresh would look up non-stop");
-        self.refresh = interval.min(REFRESH_MAX);
+        self.refresh = interval.min(LONGEST);
         self
     }
 
@@ -129,10 +126,7 @@ impl Dns {
     /// Where the servers are, each once. None is an error.
     pub(crate) async fn lookup(&self) -> io::Result<Vec<Addr>> {
         let (name, found) = match &self.source {
-            Source::Host { name, port, v4 } => {
-                let found = host(name, *port, v4).await;
-                (name, found)
-            }
+            Source::Host { name, port, v4 } => (name, host(name, *port, v4).await),
             #[cfg(feature = "dns")]
             Source::Srv { name, nameserver } => (name, srv(name, *nameserver).await),
         };

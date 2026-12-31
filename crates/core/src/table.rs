@@ -1019,19 +1019,19 @@ impl Index {
         Some(Some(e))
     }
 
-    /// Remove `key` only if it still maps to exactly `entry`. For an
+    /// Remove `entry` if its key still maps to exactly it. For an
     /// eviction, `ghost` is a note (two bits) and the slot keeps a ghost
     /// carrying it, until an insert of the same tag consumes it or an insert
     /// into the bucket needs the slot.
     pub fn remove_if_same(
         &self,
         _w: &mut Writer,
-        hash: u64,
         entry: &Entry,
         ghost: Option<u8>,
         guard: &Guard,
     ) -> Option<Entry> {
-        // By its address, not its key, so no entry is read. The caller's
+        let hash = entry.hash();
+        // By its address, not its key, so no other entry is read. The caller's
         // handle keeps the address from being given to another entry, and an
         // entry that was replaced is in no slot.
         let w = word(tag_of(hash), entry.as_ptr());
@@ -1354,11 +1354,8 @@ impl Index {
     fn rebuild(&self, wr: &mut Writer, guard: &Guard) {
         let tables: Vec<&Table> = self.tables(guard).collect();
         // The pointers as stored, in the same order, for `Retired` (see
-        // `migrate`).
-        let stored: Vec<*mut Table> = [self.r.table.load(Relaxed), self.r.old.load(Relaxed)]
-            .into_iter()
-            .filter(|p| !p.is_null())
-            .collect();
+        // `migrate`): the second is null if there is one table.
+        let stored = [self.r.table.load(Relaxed), self.r.old.load(Relaxed)];
         debug_assert!(
             tables
                 .iter()
@@ -1755,10 +1752,10 @@ mod tests {
             .replaced()
             .unwrap();
         assert!(
-            idx.remove_if_same(&mut w, h(b"k"), &a2, None, &g).is_none(),
+            idx.remove_if_same(&mut w, &a2, None, &g).is_none(),
             "stale handle must not remove"
         );
-        assert!(idx.remove_if_same(&mut w, h(b"k"), &b, None, &g).is_some());
+        assert!(idx.remove_if_same(&mut w, &b, None, &g).is_some());
         drop(old);
         assert_eq!(idx.len(), 0);
     }
@@ -2171,9 +2168,7 @@ mod tests {
             idx.find_ptr(&mut w, e2.hash(), e2.as_ptr() as usize, &g)
                 .is_some()
         );
-        let gone = idx
-            .remove_if_same(&mut w, e2.hash(), &e2, Some(1), &g)
-            .unwrap();
+        let gone = idx.remove_if_same(&mut w, &e2, Some(1), &g).unwrap();
         retire(gone, &g);
         assert_eq!(idx.len(), len - 2);
         assert_eq!(idx.ghosts(), count_ghosts(&idx, &g));
@@ -2205,7 +2200,7 @@ mod tests {
         assert!(idx.insert(&mut w, hash, a.clone(), &g).is_new());
         assert!(idx.get(hash, b"a", &g).is_some());
         assert!(idx.get(hash, b"b", &g).is_none());
-        assert!(idx.remove_if_same(&mut w, hash, &a, Some(1), &g).is_some());
+        assert!(idx.remove_if_same(&mut w, &a, Some(1), &g).is_some());
         assert!(idx.get(hash, b"a", &g).is_none());
         assert!(matches!(
             idx.insert(&mut w, hash, a, &g),
@@ -2229,23 +2224,16 @@ mod tests {
             ));
             let stale = e(k, "v");
             assert!(
-                idx.remove_if_same(&mut w, hash, &stale, Some(note), &g)
-                    .is_none(),
+                idx.remove_if_same(&mut w, &stale, Some(note), &g).is_none(),
                 "another handle of the same key must not evict"
             );
-            assert!(
-                idx.remove_if_same(&mut w, hash, &a, Some(note), &g)
-                    .is_some()
-            );
+            assert!(idx.remove_if_same(&mut w, &a, Some(note), &g).is_some());
             assert_eq!(idx.len(), 0);
             assert_eq!(idx.ghosts()[(note & 1) as usize], 1);
             assert_eq!(count_ghosts(&idx, &g), idx.ghosts());
             assert!(idx.get(hash, k.as_bytes(), &g).is_none());
             assert!(idx.remove(&mut w, hash, k.as_bytes(), &g).is_none());
-            assert!(
-                idx.remove_if_same(&mut w, hash, &a, Some(note), &g)
-                    .is_none()
-            );
+            assert!(idx.remove_if_same(&mut w, &a, Some(note), &g).is_none());
             match idx.insert(&mut w, hash, a.clone(), &g) {
                 Inserted::New(got) => assert_eq!(got, Some(Ghost::new(note, 1))),
                 _ => panic!("the key was not present"),
@@ -2280,9 +2268,8 @@ mod tests {
             assert!(idx.insert(&mut w, *hash, e.clone(), &g).is_new());
         }
         // Evict the first three, oldest first.
-        for i in 0..3 {
-            let evicted =
-                idx.remove_if_same(&mut w, keys[i].1, &handles[i], Some((i == 1) as u8), &g);
+        for (e, note) in handles.iter().zip([0, 1, 0]) {
+            let evicted = idx.remove_if_same(&mut w, e, Some(note), &g);
             assert!(evicted.is_some());
         }
         assert_eq!(idx.ghosts(), [2, 1]);
@@ -2331,7 +2318,7 @@ mod tests {
         }
         for (i, e) in handles.iter().enumerate().take(100) {
             assert!(
-                idx.remove_if_same(&mut w, e.hash(), e, Some((i % 2 == 0) as u8), &g)
+                idx.remove_if_same(&mut w, e, Some((i % 2 == 0) as u8), &g)
                     .is_some()
             );
         }
@@ -2388,8 +2375,7 @@ mod tests {
             let (id, old) = &keys[i];
             let note = (seed >> 40) as u8 & 3;
             assert!(
-                idx.remove_if_same(&mut w, old.hash(), old, Some(note), &g)
-                    .is_some(),
+                idx.remove_if_same(&mut w, old, Some(note), &g).is_some(),
                 "lost c{id}"
             );
             gone.push(*id);
@@ -2445,9 +2431,7 @@ mod tests {
                     }
                     for (i, e) in handles.iter().enumerate() {
                         let note = ((i + round) % 4) as u8;
-                        let old = idx
-                            .remove_if_same(w, e.hash(), e, Some(note), &g)
-                            .expect("present");
+                        let old = idx.remove_if_same(w, e, Some(note), &g).expect("present");
                         retire(old, &g);
                     }
                 }

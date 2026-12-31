@@ -28,8 +28,8 @@ use tracing::{error, info};
 
 use super::entry::{Mark, Stamp, State, nanos};
 use super::outbox::{MOST_BYTES, To};
-use super::settings::{Cluster, Login, Names, Settings};
-use super::{Error, Of, Provider, Reading, Result, Session, Standing};
+use super::settings::{Cluster, Login, Names};
+use super::{Error, Of, Provider, Reading, Result, Session, Standing, Starting};
 
 /// A connection that brings nothing for two of these is lost.
 const PING: Duration = Duration::from_secs(1);
@@ -60,25 +60,14 @@ fn unreadable(what: &str) -> Error {
 
 /// The logs of one server's zone in NATS.
 pub struct Nats<'a> {
-    at: &'a Cluster,
-    names: &'a Names,
-    settings: &'a Settings,
-    stamp: Stamp,
+    pub at: &'a Cluster,
+    pub server: &'a Starting,
 }
 
-impl<'a> Nats<'a> {
-    pub fn new(at: &'a Cluster, names: &'a Names, settings: &'a Settings, stamp: Stamp) -> Self {
-        Self {
-            at,
-            names,
-            settings,
-            stamp,
-        }
-    }
-
+impl Nats<'_> {
     /// How a log's stream is to be set up, as far as it matters.
     fn config(&self, of: Of) -> Value {
-        let subject = subject(self.names, of);
+        let subject = subject(&self.server.names, of);
         let (written, told) = match of {
             Of::Keys(_) => (subject.clone(), live(&subject)),
             Of::State => (
@@ -87,11 +76,11 @@ impl<'a> Nats<'a> {
             ),
         };
         let mut config = json!({
-            "name": self.names.of(of),
+            "name": self.server.names.of(of),
             "subjects": [written],
             "retention": "limits",
             // By age, and by nothing else.
-            "max_age": nanos(self.settings.retention),
+            "max_age": nanos(self.server.settings.retention),
             "max_msgs": -1,
             "max_bytes": -1,
             "max_msgs_per_subject": -1,
@@ -114,12 +103,12 @@ impl<'a> Nats<'a> {
     /// be.
     async fn prepare(&self, conn: &Conn, of: Of) -> Result<()> {
         let want = self.config(of);
-        let name = self.names.of(of);
+        let name = self.server.names.of(of);
         let info: Info = match conn.info(&name).await? {
             Some(info) => info,
             None => {
                 let mut config = want.clone();
-                config["num_replicas"] = json!(self.settings.replicas);
+                config["num_replicas"] = json!(self.server.settings.replicas);
                 config["storage"] = json!("file");
                 config["discard"] = json!("old");
                 info!(log = name, "creating a log");
@@ -245,8 +234,8 @@ impl Provider for Nats<'_> {
         }
         let conn = Conn {
             client,
-            names: self.names.clone(),
-            stamp: self.stamp,
+            names: self.server.names.clone(),
+            stamp: self.server.stamp,
             lost,
         };
         for of in Of::ALL {
@@ -386,8 +375,10 @@ impl Conn {
         }
     }
 
-    /// Write `body`, and return once most of the brokers have it.
-    async fn write(&self, subject: String, body: Vec<u8>) -> Result<()> {
+    /// Write an entry of this server that has `rest` after its stamp, and return
+    /// once most of the brokers have it.
+    async fn write(&self, subject: String, rest: &[u8]) -> Result<()> {
+        let body = [&self.stamp.encode(), rest].concat();
         let ack = self.request(subject.clone(), body).await?;
         let ack: Reply = serde_json::from_slice(&ack.payload).map_err(|_| unreadable("an ack"))?;
         ack.error.map_or(Ok(()), |e| Err(e.into_error(&subject)))
@@ -415,16 +406,13 @@ impl Session for Conn {
     }
 
     async fn send(&self, to: To, keys: &[u8]) -> Result<()> {
-        let body = [&self.stamp.encode(), keys].concat();
-        self.write(subject(&self.names, Of::Keys(to)), body).await
+        self.write(subject(&self.names, Of::Keys(to)), keys).await
     }
 
     async fn announce(&self, state: State) -> Result<()> {
         let subject = subject(&self.names, Of::State);
-        let mut body = self.stamp.encode().to_vec();
-        body.extend(state.encode());
-        self.write(format!("{subject}.{:016x}", self.stamp.writer), body)
-            .await
+        let subject = format!("{subject}.{:016x}", self.stamp.writer);
+        self.write(subject, &state.encode()).await
     }
 
     async fn last(&self, of: Of) -> Result<Option<Vec<u8>>> {
@@ -492,9 +480,8 @@ impl Entry {
     fn body(self) -> Bytes {
         match self.expired {
             Some(writer) => {
-                let mut body = Stamp { writer }.encode().to_vec();
-                body.extend(State::Expired.encode());
-                body.into()
+                let stamp = Stamp { writer }.encode();
+                [&stamp[..], &State::Expired.encode()].concat().into()
             }
             None => self.body,
         }
@@ -566,12 +553,11 @@ impl Reader {
         // became of it.
         let next_one = json!({ "seq": next, "next_by_subj": ">" });
         match self.conn.message(&self.stream, &next_one).await? {
-            Some(entry) if follows(mark, &entry) => take(mark, entry),
             Some(entry) => {
-                if self.info().await?.first_seq > next {
+                if !follows(mark, &entry) && self.info().await?.first_seq > next {
                     return Ok(true);
                 }
-                // Somebody deleted what was in between.
+                // Somebody deleted what was in between, if anything was.
                 take(mark, entry);
             }
             // Somebody deleted entries.

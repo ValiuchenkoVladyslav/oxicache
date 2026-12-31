@@ -237,8 +237,8 @@ export class Zone {
     const waiting = new Set(members);
     // The first of a server that is down, and of one that is there but cannot be
     // used.
-    let failure: { e: unknown } | null = null;
-    let wrong: { e: unknown } | null = null;
+    let failure = null as { e: unknown } | null;
+    let wrong = null as { e: unknown } | null;
     let up = 0;
     let done = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -298,9 +298,9 @@ export class Zone {
       isGood &&= wrong === null || (isSure && this.canDoWithout(waiting));
     }
     if (isGood) return;
-    if (wrong !== null) throw (wrong as { e: unknown }).e;
+    if (wrong !== null) throw wrong.e;
     if (this.refused.size > 0) throw this.whyNot();
-    if (failure !== null) throw (failure as { e: unknown }).e;
+    if (failure !== null) throw failure.e;
     if (up > 0) throw new NoZoneError();
     const late = new Error(`no server answered in ${ms} ms`);
     throw Object.assign(late, { code: "ETIMEDOUT" });

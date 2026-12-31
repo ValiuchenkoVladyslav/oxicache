@@ -453,15 +453,9 @@ impl Lengths {
         self.0.remove(&Self::key(len, a));
     }
 
-    /// The shortest extent of at least `len` bytes, the lowest among
-    /// equals, as its length and start.
+    /// The extents of at least `len` bytes, as length and start: shortest
+    /// first, and the lowest first among equals.
     #[inline]
-    fn first_from(&self, len: usize) -> Option<(usize, usize)> {
-        let k = ((len / STEP) as u64) << LEN_SHIFT;
-        self.0.range(k..).next().map(|&k| Self::unkey(k))
-    }
-
-    /// The extents of at least `len` bytes, shortest first.
     fn from(&self, len: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
         let k = ((len / STEP) as u64) << LEN_SHIFT;
         self.0.range(k..).map(|&k| Self::unkey(k))
@@ -781,7 +775,7 @@ impl Pages {
     /// free chunks go back to the pool first, then units are made resident.
     fn fitting(&mut self, size: usize) -> (usize, usize) {
         loop {
-            if let Some(extent) = self.by_len.first_from(size) {
+            if let Some(extent) = self.by_len.from(size).next() {
                 return extent;
             }
             if !self.consolidate() {
@@ -2297,14 +2291,12 @@ pub(crate) fn settle() -> bool {
     };
     let done: Vec<usize> = ev
         .spans
-        .iter()
+        .extract_if(.., |e| emptied(e.span))
         .map(|e| e.span)
-        .filter(|&s| emptied(s))
         .collect();
     if done.is_empty() {
         return false;
     }
-    ev.spans.retain(|e| !done.contains(&e.span));
     release(&done);
     // A unit that was being emptied may be free now.
     PAGES.lock().cool();

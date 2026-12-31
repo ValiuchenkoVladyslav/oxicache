@@ -35,9 +35,9 @@ use tracing::info;
 
 use super::entry::{self, Mark, Stamp, State, now};
 use super::outbox::{MOST_BYTES, MOST_KEYS, To};
-use super::settings::{Cluster, Names, Settings};
-use super::{Error, Of, Provider, Reading, Result, Session, Standing};
-use conn::{Access, Connection};
+use super::settings::{Cluster, Names};
+use super::{Error, Of, Provider, Reading, Result, Session, Standing, Starting};
+use conn::Connection;
 
 /// How long the broker gathers entries before it answers a read.
 const GATHER_MS: i32 = 50;
@@ -105,30 +105,19 @@ fn topic(name: &str) -> TopicName {
 
 /// The logs of one server's zone in Kafka.
 pub struct Kafka<'a> {
-    at: &'a Cluster,
-    names: &'a Names,
-    settings: &'a Settings,
-    stamp: Stamp,
+    pub at: &'a Cluster,
+    pub server: &'a Starting,
 }
 
-impl<'a> Kafka<'a> {
-    pub fn new(at: &'a Cluster, names: &'a Names, settings: &'a Settings, stamp: Stamp) -> Self {
-        Self {
-            at,
-            names,
-            settings,
-            stamp,
-        }
-    }
-
+impl Kafka<'_> {
     /// A connection to any broker.
-    async fn enter(&self, access: &Access) -> Result<Connection> {
+    async fn enter(&self) -> Result<Connection> {
         let mut last = Error::Setup("--log names no broker".into());
         // Another one first each time: the last may be cut off from the others.
         let start = now() as usize / 1_000 % self.at.servers.len().max(1);
         let servers = self.at.servers.iter();
         for at in servers.cycle().skip(start).take(self.at.servers.len()) {
-            match Connection::open(at, access).await {
+            match Connection::open(at, self.at).await {
                 Ok(c) => return Ok(c),
                 Err(e @ Error::Setup(_)) => return Err(e),
                 Err(e) => last = e,
@@ -139,11 +128,12 @@ impl<'a> Kafka<'a> {
 
     /// How the topics are to be set up.
     fn config(&self) -> [(&'static str, String); 8] {
-        let kept = self.settings.retention;
+        let settings = &self.server.settings;
+        let majority = settings.replicas / 2 + 1;
         [
             // By age, and by nothing else.
             ("cleanup.policy", "compact,delete".into()),
-            ("retention.ms", kept.as_millis().to_string()),
+            ("retention.ms", settings.retention.as_millis().to_string()),
             ("retention.bytes", "-1".into()),
             // The broker's clock, not that of whoever writes.
             ("message.timestamp.type", "LogAppendTime".into()),
@@ -152,18 +142,14 @@ impl<'a> Kafka<'a> {
             ("max.message.bytes", BATCH.to_string()),
             // An entry is written once most of the replicas have it, and none that
             // lacks some can lead.
-            ("min.insync.replicas", self.majority().to_string()),
+            ("min.insync.replicas", majority.to_string()),
             ("unclean.leader.election.enable", "false".into()),
         ]
     }
 
-    fn majority(&self) -> usize {
-        self.settings.replicas / 2 + 1
-    }
-
     /// Create the topics of `missing`.
     async fn create(&self, conn: &mut Connection, missing: &[String]) -> Result<()> {
-        let segment = (self.settings.retention / SEGMENTS).as_millis();
+        let segment = (self.server.settings.retention / SEGMENTS).as_millis();
         let extra = [("segment.ms", segment.to_string())];
         let configs = self.config().into_iter().chain(extra);
         let configs: Vec<_> = configs
@@ -173,7 +159,7 @@ impl<'a> Kafka<'a> {
                     .with_value(Some(value.into()))
             })
             .collect();
-        let replicas = i16::try_from(self.settings.replicas).unwrap_or(i16::MAX);
+        let replicas = i16::try_from(self.server.settings.replicas).unwrap_or(i16::MAX);
         let topics = missing.iter().map(|name| {
             info!(log = name, "creating a log");
             CreatableTopic::default()
@@ -300,12 +286,8 @@ impl Provider for Kafka<'_> {
     const EXPIRES: bool = false;
 
     async fn connect(&self) -> Result<Conn> {
-        let access = Access {
-            tls: self.at.tls.clone(),
-            login: self.at.login.clone(),
-        };
-        let mut conn = self.enter(&access).await?;
-        let names = Of::ALL.map(|of| self.names.of(of));
+        let mut conn = self.enter().await?;
+        let names = Of::ALL.map(|of| self.server.names.of(of));
         let (known, brokers) = loop {
             let known = metadata(&mut conn, &names).await?;
             let brokers = addresses(&known);
@@ -322,7 +304,7 @@ impl Provider for Kafka<'_> {
             // With ZooKeeper, as before Kafka 4, no other broker takes this.
             let controller = brokers.get(&known.controller_id);
             let controller = controller.ok_or_else(|| missing("controller"))?;
-            let mut controller = Connection::open(controller, &access).await?;
+            let mut controller = Connection::open(controller, self.at).await?;
             self.create(&mut controller, &absent).await?;
             // Not every broker knows at once.
             sleep(Duration::from_millis(100)).await;
@@ -336,9 +318,9 @@ impl Provider for Kafka<'_> {
         Ok(Conn {
             brokers,
             places,
-            access,
-            names: self.names.clone(),
-            stamp: self.stamp,
+            cluster: self.at.clone(),
+            names: self.server.names.clone(),
+            stamp: self.server.stamp,
             guide: Mutex::new(conn),
             writers: Default::default(),
         })
@@ -349,7 +331,7 @@ impl Provider for Kafka<'_> {
 pub struct Conn {
     brokers: HashMap<BrokerId, String>,
     places: HashMap<String, Place>,
-    access: Access,
+    cluster: Cluster,
     names: Names,
     stamp: Stamp,
     /// To the broker that told who leads.
@@ -363,7 +345,7 @@ impl Conn {
     async fn open(&self, broker: BrokerId) -> Result<Connection> {
         let at = self.brokers.get(&broker);
         let at = at.ok_or_else(|| Error::Broker(format!("no address of broker {}", broker.0)))?;
-        Connection::open(at, &self.access).await
+        Connection::open(at, &self.cluster).await
     }
 
     fn place(&self, name: &str) -> Result<Place> {
@@ -407,28 +389,24 @@ impl Conn {
             code => Err(failed(&format!("writing to {name}"), code)),
         }
     }
-
-    async fn reader(&self, of: Of) -> Result<Reader> {
-        let name = self.names.of(of);
-        let place = self.place(&name)?;
-        Ok(Reader {
-            leader: self.open(place.leader).await?,
-            source: None,
-            brokers: self.brokers.clone(),
-            access: self.access.clone(),
-            zone: StrBytes::from(self.names.zone.clone()),
-            topic: topic(&name),
-            place,
-            checked: None,
-        })
-    }
 }
 
 impl Session for Conn {
     type Reading = Reader;
 
     async fn read(&self, of: Of) -> Result<Reader> {
-        self.reader(of).await
+        let name = self.names.of(of);
+        let place = self.place(&name)?;
+        Ok(Reader {
+            leader: self.open(place.leader).await?,
+            source: None,
+            brokers: self.brokers.clone(),
+            cluster: self.cluster.clone(),
+            zone: StrBytes::from(self.names.zone.clone()),
+            topic: topic(&name),
+            place,
+            checked: None,
+        })
     }
 
     async fn send(&self, to: To, keys: &[u8]) -> Result<()> {
@@ -450,7 +428,7 @@ impl Session for Conn {
     }
 
     async fn last(&self, of: Of) -> Result<Option<Vec<u8>>> {
-        let mut reader = self.reader(of).await?;
+        let mut reader = self.read(of).await?;
         let (end, _) = reader.offset(LATEST).await?;
         let (start, _) = reader.offset(EARLIEST).await?;
         // The newest batch is never compacted away, but may hold no more than one
@@ -496,7 +474,7 @@ pub struct Reader {
     /// since when.
     source: Option<(Connection, Instant)>,
     brokers: HashMap<BrokerId, String>,
-    access: Access,
+    cluster: Cluster,
     zone: StrBytes,
     topic: TopicName,
     place: Place,
@@ -580,7 +558,7 @@ impl Reader {
         if !near && preferred.0 >= 0 && preferred != self.place.leader {
             let at = self.brokers.get(&preferred);
             let at = at.ok_or_else(|| missing("broker"))?;
-            let conn = Connection::open(at, &self.access).await?;
+            let conn = Connection::open(at, &self.cluster).await?;
             self.source = Some((conn, Instant::now()));
         }
         let records: Bytes = got.records.unwrap_or_default();
@@ -786,7 +764,8 @@ mod tests {
     #[tokio::test]
     async fn an_idle_connection_is_not_written_to() {
         let at = format!("127.0.0.1:{}", Brokers::start().await.ports[0]);
-        let access = Access {
+        let cluster = Cluster {
+            servers: vec![at.clone()],
             tls: None,
             login: None,
         };
@@ -800,8 +779,8 @@ mod tests {
         let conn = Conn {
             brokers: [(BrokerId(0), at.clone())].into(),
             places: Of::ALL.map(|of| (names.of(of), place)).into(),
-            guide: Mutex::new(Connection::open(&at, &access).await.unwrap()),
-            access,
+            guide: Mutex::new(Connection::open(&at, &cluster).await.unwrap()),
+            cluster,
             names,
             stamp: Stamp::new("a", "z"),
             writers: Default::default(),
@@ -821,20 +800,20 @@ mod tests {
     #[tokio::test]
     async fn the_controller_creates_topics() {
         let mut brokers = Brokers::start().await;
-        let names = Names::new("t", "z").unwrap();
         let at = Cluster {
             servers: vec![format!("127.0.0.1:{}", brokers.ports[0])],
             tls: None,
             login: None,
         };
-        let settings = Settings {
+        let settings = super::super::Settings {
             broker: super::super::Broker::Kafka(at.clone()),
             prefix: "t".into(),
             replicas: 2,
             queue: 1,
             retention: super::super::RETENTION,
         };
-        let kafka = Kafka::new(&at, &names, &settings, Stamp::new("a", "z"));
+        let server = &Starting::new(settings, "a", "z").unwrap();
+        let kafka = Kafka { at: &at, server };
         assert!(kafka.connect().await.is_err(), "it hangs up");
         assert_eq!(brokers.creates.recv().await, Some(1));
     }

@@ -11,11 +11,11 @@ use clap::builder::TypedValueParser;
 use clap::error::ErrorKind;
 use rustls::ClientConfig;
 
-use super::{Error, RETENTION, Result, memory, tls};
+use super::{DEFAULT_QUEUE, Error, RETENTION, Result, memory, tls};
 use crate::size::parse_size;
 
 /// The memory of the queue, if the cache has as much.
-const QUEUE: NonZeroUsize = NonZeroUsize::new(64 << 20).unwrap();
+const QUEUE: NonZeroUsize = NonZeroUsize::new(DEFAULT_QUEUE).unwrap();
 
 /// The options of the server that are about the log.
 #[derive(Debug, clap::Args)]
@@ -80,10 +80,9 @@ impl Args {
         let Some(address) = &self.log else {
             return Ok(None);
         };
-        let setup = |e: String| Error::Setup(e);
         let queue = self.log_queue.unwrap_or(QUEUE.min(capacity));
         if queue > capacity {
-            return Err(setup(format!(
+            return Err(Error::Setup(format!(
                 "--log-queue: {queue} bytes are more than the --capacity of {capacity}, which \
                  they are a part of"
             )));
@@ -94,7 +93,7 @@ impl Args {
                 self.log_cert.as_deref(),
             )?),
             false if self.log_ca.is_some() || self.log_cert.is_some() => {
-                return Err(setup(
+                return Err(Error::Setup(
                     "--log-ca and --log-cert are for TLS: nats+tls:// or kafka+tls://".into(),
                 ));
             }
@@ -102,7 +101,7 @@ impl Args {
         };
         let credentials = |path: &Path| {
             let file = std::fs::read_to_string(path);
-            file.map_err(|e| setup(format!("--log-credentials: {}: {e}", path.display())))
+            file.map_err(|e| Error::Setup(format!("--log-credentials: {}: {e}", path.display())))
         };
         let login = match (&self.log_user, &self.log_password, &self.log_credentials) {
             (Some(user), Some(password), _) => Some(Login::Password {
@@ -111,7 +110,7 @@ impl Args {
                 sasl: self.log_sasl,
             }),
             (_, _, Some(_)) if address.kafka => {
-                return Err(setup("--log-credentials are for NATS".into()));
+                return Err(Error::Setup("--log-credentials are for NATS".into()));
             }
             (_, _, Some(path)) => Some(Login::Credentials(credentials(path)?)),
             _ => None,

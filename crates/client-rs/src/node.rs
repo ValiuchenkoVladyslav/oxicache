@@ -10,7 +10,7 @@ use oxicache_wire::Status;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
-use crate::{Addr, Client, Error, Tcp};
+use crate::{Addr, Client, Error, LONGEST, Tcp};
 
 /// What a cluster does with a server it cannot reach, and with a zone that has
 /// lost too many of them.
@@ -100,9 +100,6 @@ pub(crate) struct Node {
 const DEADLINE_BITS: u32 = 48;
 const DEADLINE_MAX: u64 = (1 << DEADLINE_BITS) - 1;
 const FAILURES_MAX: u32 = (u64::MAX >> DEADLINE_BITS) as u32;
-
-/// The longest a clock is asked to wait: none could not add it.
-pub(crate) const LONGEST: Duration = Duration::from_secs(365 * 24 * 3600);
 
 /// The failures `policy` drops a server after, within what the count can
 /// hold: a limit above it could never be reached.
@@ -235,25 +232,18 @@ impl Node {
     /// One connection failure; drops the server once they add up, or if the
     /// connection was `refused`.
     fn fail(&self, failover: Option<Failover>, refused: bool, now: u64) -> bool {
-        let mut seen = self.health.load(Relaxed);
-        loop {
+        let mut gone = false;
+        self.health.update(Relaxed, Relaxed, |seen| {
             let failures = failures(seen) + 1;
-            let (deadline, gone) = match failover {
+            let next;
+            (next, gone) = match failover {
                 Some(policy) if refused || failures >= limit(policy) => (due(policy, now), true),
                 // Below the limit the server stays as it is, up or down.
                 _ => (deadline(seen), failover.is_none()),
             };
-            match self.health.compare_exchange_weak(
-                seen,
-                health(failures, deadline),
-                Relaxed,
-                Relaxed,
-            ) {
-                Ok(_) => return gone,
-                // Another call moved the word first; count from what it left.
-                Err(current) => seen = current,
-            }
-        }
+            health(failures, next)
+        });
+        gone
     }
 
     /// The server did not answer in time when it was asked whether it is there:

@@ -186,11 +186,9 @@ export class Member {
 
   /**
    * The way to this server, opened if needed; concurrent callers share one
-   * attempt, and those that fail in a row back off. It is cleared in a `finally`
-   * on the promise, not in `start`: a factory that throws synchronously would run
-   * that clear before `opening` is assigned. `close` rejects the callers waiting
-   * on it, since an attempt lasts as long as the server takes to answer, if it
-   * ever does.
+   * attempt, and those that fail in a row back off. `close` rejects the callers
+   * waiting on it, since an attempt lasts as long as the server takes to answer, if
+   * it ever does.
    */
   connect(): Promise<Transport> {
     if (this.closed) return Promise.reject(new ClosedError());

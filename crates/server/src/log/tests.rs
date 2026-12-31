@@ -418,7 +418,8 @@ fn long_keys_are_told_of() {
         a.log().changed(too_long.as_bytes());
     }
     soon("all gone", || !keys.iter().any(|k| b.has(k)));
-    assert_eq!(b.log().stats.read.load(Relaxed), 20);
+    // They are counted right after they are gone.
+    soon("counted", || b.log().stats.read.load(Relaxed) == 20);
     let entries = broker.entries("t-general");
     assert!(entries.len() >= 5);
     let most = Stamp::LEN + outbox::MOST_BYTES;

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use oxicache_server::{Cache, Options, Running, Server};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const SERVER_PEM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/tls/server.pem");
 const CA_PEM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/tls/ca.pem");
@@ -488,6 +489,25 @@ async fn stats_gives_up_on_a_silent_server() {
     assert!(text(&out).1.contains("no answer"), "{}", text(&out).1);
 }
 
+/// A length that no response can have is an error, not a crash.
+#[tokio::test(flavor = "multi_thread")]
+async fn stats_refuses_a_length_that_no_response_has() {
+    let odd = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = odd.local_addr().unwrap().to_string();
+    let answers = tokio::spawn(async move {
+        let (mut s, _) = odd.accept().await.unwrap();
+        let answer = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", usize::MAX);
+        s.write_all(answer.as_bytes()).await.unwrap();
+        // Until it hangs up: closed before all is read, the answer could be lost.
+        let _ = s.read_to_end(&mut Vec::new()).await;
+    });
+    let args = ["--token", "t", "stats", "--http-addr", &addr];
+    let out = cli(&args, &[]).await;
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out).1);
+    assert!(text(&out).1.contains("too large"), "{}", text(&out).1);
+    answers.await.unwrap();
+}
+
 /// A bench with no connections, no pipeline or empty batches would run
 /// nothing and report a rate; each is refused up front, like `--keys 0`.
 #[tokio::test(flavor = "multi_thread")]
@@ -580,6 +600,7 @@ async fn a_value_the_server_refuses_is_named() {
     assert_eq!(out.status.code(), Some(1));
     assert_eq!(stdout, "OK (1 entries)\n");
     assert!(stderr.starts_with("Error: big: "), "{stderr}");
+    assert!(stderr.ends_with("Error: 1 of 2 keys failed\n"), "{stderr}");
 }
 
 /// It may be the default, or a variable that nobody thought of.

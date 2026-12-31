@@ -111,7 +111,7 @@ fn each_key<'a>(op: u8, body: &'a [u8], f: &mut dyn FnMut(&'a [u8])) {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Counter {
     /// Requests and samples counted since the key took it over.
     requests: u64,
@@ -161,12 +161,7 @@ impl Window {
         let i = if self.counters.len() < KEYS {
             self.hashes.push(hash);
             self.counts.push(0);
-            self.counters.push(Counter {
-                requests: 0,
-                samples: 0,
-                len: 0,
-                key: Vec::new(),
-            });
+            self.counters.push(Counter::default());
             self.counters.len() - 1
         } else {
             let least = self.counts.iter().min().expect("KEYS counters");

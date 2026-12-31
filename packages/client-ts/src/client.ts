@@ -18,6 +18,7 @@ import {
   type BatchItem,
   type Bin,
   checkDelta,
+  checkMs,
   DecodeError,
   decodeIncr,
   decodeLeaseToken,
@@ -35,7 +36,6 @@ import {
   encodeLeaseGetFrame,
   encodeLeaseSetFrame,
   encodePersistFrame,
-  encodePingFrame,
   encodeSetFrame,
   encodeTakeFrame,
   encodeTtlFrame,
@@ -382,9 +382,7 @@ export const op = {
 /** An EXPIRE's TTL as the wire carries it: as {@link ttlMs}, but required. */
 function expireMs(ttl: number): number {
   // An untyped caller may leave it out, which must not read as "no expiry".
-  if (!(ttl >= 0)) {
-    throw new RangeError(`ttl must be a number of milliseconds, got ${ttl}`);
-  }
+  checkMs("ttl", ttl);
   return ttlMs(ttl);
 }
 
@@ -730,7 +728,7 @@ export class Client {
   /** Round-trip an empty request to every server of the zone in use, those that
    * are down included; resolves once all have answered. */
   async ping(): Promise<void> {
-    await this.transport.request(encodePingFrame());
+    await this.transport.ping();
   }
 
   /** The name of the zone in use: home, or while that is down another. */

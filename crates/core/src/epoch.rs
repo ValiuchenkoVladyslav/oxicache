@@ -40,12 +40,10 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering:
 
 use parking_lot::Mutex;
 
-/// The global epoch, on a line of its own: every flush reads it, and an
-/// advance writes it.
-#[repr(align(128))]
-struct Global(AtomicU64);
+use super::mem::Apart;
 
-static EPOCH: Global = Global(AtomicU64::new(0));
+/// The global epoch: every flush reads it, and an advance writes it.
+static EPOCH: Apart<AtomicU64> = Apart(AtomicU64::new(0));
 /// The slots, newest first. Slots are pushed and never unlinked.
 static SLOTS: AtomicPtr<Slot> = AtomicPtr::new(ptr::null_mut());
 /// Bags any thread frees: those of exited threads that were not yet safe
@@ -144,7 +142,7 @@ fn try_advance(e: u64) -> u64 {
     // What the pinned threads did before they last pinned happens before
     // anything freed under the new epoch.
     fence(Acquire);
-    match EPOCH.0.compare_exchange(e, e + 1, Release, Relaxed) {
+    match EPOCH.compare_exchange(e, e + 1, Release, Relaxed) {
         Ok(_) => e + 1,
         Err(now) => now,
     }
@@ -244,7 +242,7 @@ impl Bag {
     fn seal_now(items: Items) -> Self {
         fence(SeqCst);
         Self {
-            epoch: EPOCH.0.load(Relaxed),
+            epoch: EPOCH.load(Relaxed),
             items,
         }
     }
@@ -267,6 +265,40 @@ fn two_behind(epoch: u64, global: u64) -> bool {
     global >= epoch.saturating_add(2)
 }
 
+/// What a thread has retired and not freed yet.
+struct Bags {
+    /// Retired since the last flush.
+    open: Items,
+    /// Sealed by earlier flushes, oldest first.
+    sealed: VecDeque<Bag>,
+    /// Emptied bags' vectors, so a flush allocates nothing: up to
+    /// [`SPARE_BAGS`].
+    spare: Vec<Vec<Word>>,
+}
+
+impl Bags {
+    /// Have the open bag take values that `drop` is for. Its own are sealed
+    /// first: a bag holds one type. The cache retires all but one of its
+    /// kinds of value one way, and that one as shared.
+    #[cold]
+    #[inline(never)]
+    fn open_for(&mut self, drop: unsafe fn(&mut [Word])) {
+        if !self.open.words.is_empty() {
+            self.seal_open();
+        }
+        self.open.drop = drop;
+    }
+
+    /// Seal the open bag without freeing anything: the caller may hold
+    /// a shard's lock.
+    #[cold]
+    #[inline(never)]
+    fn seal_open(&mut self) {
+        let items = self.open.take(&mut self.spare);
+        self.sealed.push_back(Bag::seal_now(items));
+    }
+}
+
 /// A thread's side of the collector.
 struct Local {
     slot: &'static Slot,
@@ -274,13 +306,8 @@ struct Local {
     pins: Cell<usize>,
     /// Outermost unpins, counted to collect every [`UNPIN_COLLECT`].
     unpins: Cell<u32>,
-    /// Retired since the last flush.
-    open: UnsafeCell<Items>,
-    /// Sealed by earlier flushes, oldest first.
-    sealed: UnsafeCell<VecDeque<Bag>>,
-    /// Emptied bags' vectors, so a flush allocates nothing: up to
-    /// [`SPARE_BAGS`].
-    spare: UnsafeCell<Vec<Vec<Word>>>,
+    /// Only this thread touches them.
+    bags: UnsafeCell<Bags>,
 }
 
 impl Local {
@@ -289,9 +316,11 @@ impl Local {
             slot: Slot::acquire(),
             pins: Cell::new(0),
             unpins: Cell::new(0),
-            open: UnsafeCell::new(Items::new()),
-            sealed: UnsafeCell::new(VecDeque::new()),
-            spare: UnsafeCell::new(Vec::new()),
+            bags: UnsafeCell::new(Bags {
+                open: Items::new(),
+                sealed: VecDeque::new(),
+                spare: Vec::new(),
+            }),
         }
     }
 
@@ -300,7 +329,7 @@ impl Local {
         let n = self.pins.get();
         self.pins.set(n + 1);
         if n == 0 {
-            let w = EPOCH.0.load(Relaxed) << 1 | 1;
+            let w = EPOCH.load(Relaxed) << 1 | 1;
             // The slot write must be visible before any of the pinned
             // thread's loads of shared pointers. On x86 a locked
             // instruction is a full barrier and cheaper than a store and
@@ -334,8 +363,8 @@ impl Local {
             let u = self.unpins.get().wrapping_add(1);
             self.unpins.set(u);
             if u.is_multiple_of(UNPIN_COLLECT)
-                // SAFETY: only this thread touches `sealed`.
-                && (unsafe { !(*self.sealed.get()).is_empty() }
+                // SAFETY: only this thread touches `bags`.
+                && (unsafe { !(*self.bags.get()).sealed.is_empty() }
                     || SHARED_OLDEST.load(Relaxed) != NONE)
             {
                 self.collect_unpinned();
@@ -351,62 +380,28 @@ impl Local {
 
     #[inline]
     fn defer<T: Retire>(&self, value: T) {
-        // SAFETY: only this thread touches `open`, and never re-entrantly:
+        // SAFETY: only this thread touches `bags`, and never re-entrantly:
         // nothing here runs a value's code.
-        let open = unsafe { &mut *self.open.get() };
-        if open.drop as *const () != drop_all::<T> as *const () {
-            self.open_for(drop_all::<T>);
+        let bags = unsafe { &mut *self.bags.get() };
+        if bags.open.drop as *const () != drop_all::<T> as *const () {
+            bags.open_for(drop_all::<T>);
         }
-        // SAFETY: as above; `open_for` is done with it.
-        let open = unsafe { &mut *self.open.get() };
-        open.words.push(word_of(value));
-        if open.words.len() >= BAG_CAP {
-            self.seal_open();
+        bags.open.words.push(word_of(value));
+        if bags.open.words.len() >= BAG_CAP {
+            bags.seal_open();
         }
-    }
-
-    /// Have the open bag take values that `drop` is for. Its own are sealed
-    /// first: a bag holds one type. The cache retires all but one of its
-    /// kinds of value one way, and that one as shared.
-    #[cold]
-    #[inline(never)]
-    fn open_for(&self, drop: unsafe fn(&mut [Word])) {
-        // SAFETY: only this thread touches `open`.
-        if unsafe { !(*self.open.get()).words.is_empty() } {
-            self.seal_open();
-        }
-        // SAFETY: as above.
-        unsafe { (*self.open.get()).drop = drop };
-    }
-
-    /// Seal the open bag without freeing anything: the caller may hold
-    /// a shard's lock.
-    #[cold]
-    #[inline(never)]
-    fn seal_open(&self) {
-        // SAFETY: only this thread touches these.
-        let (open, sealed, spare) = unsafe {
-            (
-                &mut *self.open.get(),
-                &mut *self.sealed.get(),
-                &mut *self.spare.get(),
-            )
-        };
-        sealed.push_back(Bag::seal_now(open.take(spare)));
     }
 
     /// Seal the open bag, move the epoch on if possible, and drop every
     /// bag of this thread (and of exited threads) that is old enough.
     fn flush(&self) {
-        // SAFETY: only this thread touches these, and dropping an item runs
+        // SAFETY: only this thread touches `bags`, and dropping an item runs
         // no code that pins or retires (an `Entry` or a table frees memory).
-        let (open, sealed, spare) = unsafe {
-            (
-                &mut *self.open.get(),
-                &mut *self.sealed.get(),
-                &mut *self.spare.get(),
-            )
-        };
+        let Bags {
+            open,
+            sealed,
+            spare,
+        } = unsafe { &mut *self.bags.get() };
         let shared = SHARED_OLDEST.load(Relaxed);
         if open.words.is_empty() && sealed.is_empty() && shared == NONE {
             return;
@@ -414,9 +409,9 @@ impl Local {
         // The epoch to move on from is read before the fence, for
         // `try_advance`; the one that seals the open bag after it, so that
         // the unlinks of everything in the bag come first.
-        let seen = EPOCH.0.load(Relaxed);
+        let seen = EPOCH.load(Relaxed);
         fence(SeqCst);
-        let e = EPOCH.0.load(Relaxed);
+        let e = EPOCH.load(Relaxed);
         if !open.words.is_empty() {
             let items = open.take(spare);
             sealed.push_back(Bag { epoch: e, items });
@@ -474,7 +469,7 @@ impl Drop for Local {
         // is another thread's next. A panic here aborts the process.
         assert_eq!(self.pins.get(), 0, "a guard outlived its thread");
         self.flush();
-        let sealed = mem::take(self.sealed.get_mut());
+        let sealed = mem::take(&mut self.bags.get_mut().sealed);
         if !sealed.is_empty() {
             push_shared(sealed);
         }
@@ -527,8 +522,9 @@ pub(crate) fn drain(end: std::time::Instant) -> bool {
     loop {
         let left = LOCAL.try_with(|l| {
             l.flush();
-            // SAFETY: only this thread touches these.
-            unsafe { !(*l.open.get()).words.is_empty() || !(*l.sealed.get()).is_empty() }
+            // SAFETY: only this thread touches `bags`, and `flush` is done.
+            let bags = unsafe { &*l.bags.get() };
+            !bags.open.words.is_empty() || !bags.sealed.is_empty()
         });
         if !left.unwrap_or(false) {
             return true;
@@ -743,8 +739,8 @@ mod tests {
             std::thread::yield_now();
         }
         let g = pin();
-        // SAFETY: only this thread touches `spare`, and nothing does now.
-        let spare = unsafe { (*g.local().spare.get()).len() };
+        // SAFETY: only this thread touches `bags`, and nothing does now.
+        let spare = unsafe { (*g.local().bags.get()).spare.len() };
         assert!(spare <= SPARE_BAGS, "{spare} vectors kept");
     }
 

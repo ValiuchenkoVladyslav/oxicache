@@ -22,12 +22,12 @@ use tokio::time::Instant;
 
 use crate::cmd::{Bucket, Incr, TakeTokens};
 use crate::dns::Dns;
-use crate::node::{Failover, LONGEST, Node, unreachable};
+use crate::node::{Failover, Node, unreachable};
 use crate::route::Via;
 use crate::zone::{
     Common, JOIN_TIMEOUT, Open, Seat, Servers, View, Zone, Zones, invalid, is_there, joined,
 };
-use crate::{Body, Error, Expiry, Get, Reply, Result, Runtime, Set, Tcp, lz4, ttl_ms};
+use crate::{Body, Error, Expiry, Get, LONGEST, Reply, Result, Runtime, Set, Tcp, lz4, ttl_ms};
 
 /// How long a cluster of which no server answers takes to say so, unless they
 /// all fail before.
@@ -780,10 +780,6 @@ impl Cluster {
     /// ```
     pub async fn discover(dns: Dns, token: impl AsRef<[u8]>) -> Result<Self> {
         Self::alike(dns, token).connect().await
-    }
-
-    pub(crate) fn compress_above(&self) -> usize {
-        self.inner.compress_above
     }
 
     /// How many times a connection to a server in use has been re-established.

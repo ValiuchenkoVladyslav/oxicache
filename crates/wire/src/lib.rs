@@ -7,7 +7,7 @@
 //! op 1 GET   key                          -> Ok, value | NotFound
 //! op 2 SET   u32 klen, key, value         -> Ok | TooLarge
 //! op 3 DEL   key                          -> Ok (deleted) | NotFound
-//! op 4 AUTH  token                        -> Ok, u64 instance, u32 nlen, name,
+//! op 4 AUTH  token                        -> Ok, u64 instance, u8 log, u32 nlen, name,
 //!                                            u32 zlen, zone, version | Unauthorized
 //! op 5 PING  (ignored)                    -> Ok
 //! op 6 BATCH u32 count, count × (u8 op, u32 len, body)
@@ -737,15 +737,8 @@ impl BatchEncoder {
         self.count += 1;
     }
 
-    /// An item whose body is just the key.
-    #[inline]
-    fn key_item(&mut self, op: Op, key: &[u8]) {
-        self.item(op, key.len());
-        self.out.put_slice(key);
-    }
-
     pub fn get(&mut self, key: &[u8]) {
-        self.key_item(Op::Get, key);
+        self.push(Op::Get as u8, key);
     }
 
     pub fn set(&mut self, key: &[u8], value: &[u8]) {
@@ -839,11 +832,11 @@ impl BatchEncoder {
     }
 
     pub fn del(&mut self, key: &[u8]) {
-        self.key_item(Op::Del, key);
+        self.push(Op::Del as u8, key);
     }
 
     pub fn getdel(&mut self, key: &[u8]) {
-        self.key_item(Op::GetDel, key);
+        self.push(Op::GetDel as u8, key);
     }
 
     /// An EXPIRE item: a TTL in milliseconds, 0 for none.
@@ -853,11 +846,11 @@ impl BatchEncoder {
     }
 
     pub fn persist(&mut self, key: &[u8]) {
-        self.key_item(Op::Persist, key);
+        self.push(Op::Persist as u8, key);
     }
 
     pub fn ttl(&mut self, key: &[u8]) {
-        self.key_item(Op::Ttl, key);
+        self.push(Op::Ttl as u8, key);
     }
 
     /// An INCR item: what to add, and a TTL in milliseconds, 0 for none.

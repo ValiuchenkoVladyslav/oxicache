@@ -9,13 +9,13 @@ use std::time::Duration;
 
 use oxicache_core::{epoch, flush_thread_cache};
 use tokio::sync::{Notify, watch};
-use tokio::time::{Instant, MissedTickBehavior, interval, sleep, timeout, timeout_at};
+use tokio::time::{Instant, MissedTickBehavior, interval, sleep, timeout_at};
 use tokio::{join, select, try_join};
 use tracing::{error, info, warn};
 
 use super::entry::{self, Mark, Marks, Stamp, State, nanos, now};
 use super::outbox::{MOST_KEYS, Outbox, Taken, To};
-use super::{Error, Of, Orders, Provider, Reading, Result, Session, Shared, Standing};
+use super::{Error, Of, Orders, Provider, Reading, Result, Session, Shared, Standing, within};
 
 /// By how much the clocks of servers and brokers may differ.
 pub const SKEW: Duration = Duration::from_secs(10);
@@ -52,7 +52,7 @@ const ENOUGH: usize = 256 << 10;
 const COMPLAIN: Duration = Duration::from_secs(30);
 
 async fn answer<T>(f: impl Future<Output = Result<T>>) -> Result<T> {
-    timeout(ANSWER, f).await.unwrap_or(Err(Error::Timeout))
+    within(ANSWER, f).await
 }
 
 /// What a starting server knows of the snapshot that was left for it.
@@ -198,9 +198,7 @@ async fn session<P: Provider>(
     shared: &Shared,
     orders: &watch::Receiver<Orders>,
 ) -> Result<Infallible> {
-    let s = timeout(CONNECT, p.connect())
-        .await
-        .unwrap_or(Err(Error::Timeout))?;
+    let s = within(CONNECT, p.connect()).await?;
     let general = answer(s.read(Of::Keys(To::General))).await?;
     let zone = answer(s.read(Of::Keys(To::Zone))).await?;
     let state = answer(s.read(Of::State)).await?;

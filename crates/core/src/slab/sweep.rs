@@ -40,10 +40,9 @@ impl Sweep {
         flush_thread_cache();
         let ev = EVACUATIONS.lock();
         let all = all_spans();
-        let evacuating = |s: &usize| span(*s).evac.load(Relaxed);
         let fresh: Vec<usize> = all
             .clone()
-            .filter(|s| !evacuating(s) && span(*s).carved.load(Relaxed) != 0)
+            .filter(|&s| !in_flight(s) && span(s).carved.load(Relaxed) != 0)
             .collect();
         stop_carving(&fresh);
         // Sized up front: grown, it would be copied, at twice the memory.
@@ -67,7 +66,7 @@ impl Sweep {
         }
         parked.sort_unstable();
         let mut units: Vec<usize> = all
-            .filter(evacuating)
+            .filter(|&s| in_flight(s))
             .map(|s| unit_start(span_base(s)))
             .collect();
         units.dedup();
@@ -93,8 +92,7 @@ impl Sweep {
         let mut pages = PAGES.lock();
         // A span that had no chunks at the start is not evacuating, and may
         // have been carved since.
-        let empty =
-            |s| emptied(s) && (span(s).evac.load(Relaxed) || span(s).carved.load(Relaxed) == 0);
+        let empty = |s| emptied(s) && (in_flight(s) || span(s).carved.load(Relaxed) == 0);
         if !spans_of(at).all(empty) {
             drop(pages);
             for p in parked {
@@ -145,7 +143,7 @@ impl Drop for Sweep {
     fn drop(&mut self) {
         let tick = self.ev.tick;
         self.ev.spans = all_spans()
-            .filter(|&s| span(s).evac.load(Relaxed))
+            .filter(|&s| in_flight(s))
             .map(|s| Evacuation {
                 span: s,
                 since: tick,
@@ -158,7 +156,7 @@ impl Drop for Sweep {
 impl Unit {
     /// Call `f` with each chunk of the unit an entry may live in.
     pub fn each_in_use(&self, mut f: impl FnMut(usize)) {
-        for s in spans_of(self.at).filter(|&s| span(s).evac.load(Relaxed)) {
+        for s in spans_of(self.at).filter(|&s| in_flight(s)) {
             each_chunk_in(s, |p| {
                 if in_use(p) {
                     f(p);

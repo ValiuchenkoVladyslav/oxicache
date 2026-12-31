@@ -31,6 +31,7 @@ import { lz4 } from "../lz4.js";
 import {
   ClosedError,
   type Compression,
+  checkTimeout,
   deadline,
   IdentityError,
   isAnswer,
@@ -146,14 +147,11 @@ interface Line {
  * A connected socket: plain, or with the TLS handshake done and the
  * certificate checked. Rejects with the socket's error (`ECONNREFUSED`, a
  * refused certificate) if it never gets there, or with `ETIMEDOUT` if it
- * takes longer than `timeoutMs`. `track` is handed the socket as soon as it
+ * takes longer than `connectTimeoutMs`. `track` is handed the socket as soon as it
  * exists, so that it can be destroyed before then.
  */
 function open(
-  host: string,
-  port: number,
-  tls: TlsOptions | null,
-  timeoutMs: number,
+  { host, port, tls, connectTimeoutMs }: Settings,
   track: (socket: Socket) => void,
 ): Promise<Line> {
   return new Promise((resolve, reject) => {
@@ -169,9 +167,9 @@ function open(
       }
     });
     let socket = raw;
-    const callOff = deadline(timeoutMs, () => {
+    const callOff = deadline(connectTimeoutMs, () => {
       const err = new Error(
-        `connect to ${pathOrAddr(host, port)} timed out after ${timeoutMs} ms`,
+        `connect to ${pathOrAddr(host, port)} timed out after ${connectTimeoutMs} ms`,
       );
       socket.destroy(Object.assign(err, { code: "ETIMEDOUT" }));
     });
@@ -264,32 +262,24 @@ class Link {
   private outboxBytes = 0;
   private flushScheduled: boolean = false;
   private lost: ClosedError | null = null;
-  private readonly reader: FrameReader;
-  private readonly keepaliveMs: number;
+  private readonly reader = new FrameReader();
   private keepalive: ReturnType<typeof setTimeout> | undefined;
   private lastWrite = 0;
-  private readonly silenceMs: number;
   /** Runs while a call waits. */
   private clock: ReturnType<typeof setTimeout> | undefined;
   /** Whether anything was read since the clock was last looked at. */
   private heard: boolean = false;
   /** Looks in a row that found a call waiting and nothing read. */
   private quiet = 0;
-  private socket!: Socket;
-  private raw!: Socket | null;
   /** Who answered AUTH. */
   identity!: Identity;
 
-  // Explicit rather than a field initialiser: Bun's coverage counts a
-  // synthesised constructor as a function it never sees run.
   private constructor(
     private readonly owner: TcpTransport,
-    s: Settings,
-  ) {
-    this.reader = new FrameReader();
-    this.keepaliveMs = s.keepaliveMs;
-    this.silenceMs = s.silenceMs;
-  }
+    private readonly settings: Settings,
+    private readonly socket: Socket,
+    private readonly raw: Socket | null,
+  ) {}
 
   /** Connect and authenticate; the link is usable when this resolves. */
   static async open(
@@ -297,12 +287,8 @@ class Link {
     s: Settings,
     track: (socket: Socket) => void,
   ): Promise<Link> {
-    const link = new Link(owner, s);
-    const { host, port, tls, connectTimeoutMs } = s;
-    const line = await open(host, port, tls, connectTimeoutMs, track);
-    const { socket } = line;
-    link.socket = socket;
-    link.raw = line.raw;
+    const { socket, raw } = await open(s, track);
+    const link = new Link(owner, s, socket, raw);
     socket.removeAllListeners("error").removeAllListeners("close");
     socket.on("data", (chunk: Uint8Array) => link.onData(chunk));
     // Any way the socket goes away ends with the same bookkeeping.
@@ -312,7 +298,7 @@ class Link {
     socket.on("end", gone);
     try {
       const { body } = await link.call(encodeRawFrame(Op.Auth, s.token), false);
-      link.identity = known(body, pathOrAddr(host, port));
+      link.identity = known(body, pathOrAddr(s.host, s.port));
     } catch (e) {
       link.discard();
       throw e;
@@ -388,7 +374,8 @@ class Link {
    * was sent right before the first look is given one look more.
    */
   private look(): ReturnType<typeof setTimeout> {
-    const ms = Math.max(1, Math.ceil(this.silenceMs / LOOKS));
+    const { silenceMs } = this.settings;
+    const ms = Math.max(1, Math.ceil(silenceMs / LOOKS));
     return setTimeout(() => {
       // Not after every large answer, as the next one may be large too.
       this.reader.trim();
@@ -403,7 +390,7 @@ class Link {
       this.heard = false;
       // In whole seconds: a fraction would cost one look more.
       const more = Math.floor(timeToSend(oldest.frame.length) / 1_000) * 1_000;
-      const limit = this.silenceMs + more;
+      const limit = silenceMs + more;
       if ((this.quiet - 1) * ms < limit) {
         this.clock = this.look();
         return;
@@ -427,12 +414,13 @@ class Link {
    */
   private armKeepalive(): void {
     this.lastWrite = performance.now();
-    this.keepalive ??= this.keepaliveTimer(this.keepaliveMs);
+    this.keepalive ??= this.keepaliveTimer(this.settings.keepaliveMs);
   }
 
   private keepaliveTimer(ms: number): ReturnType<typeof setTimeout> {
     const t = setTimeout(() => {
-      const left = this.lastWrite + this.keepaliveMs - performance.now();
+      const { keepaliveMs } = this.settings;
+      const left = this.lastWrite + keepaliveMs - performance.now();
       if (left > 0) {
         this.keepalive = this.keepaliveTimer(left);
       } else {
@@ -537,17 +525,10 @@ export class TcpTransport implements Transport {
     const keepaliveMs = opts.keepaliveMs ?? KEEPALIVE_MS;
     const connectTimeoutMs = opts.connectTimeoutMs ?? CONNECT_TIMEOUT_MS;
     const silenceMs = opts.silenceMs ?? SILENCE_MS;
-    // setTimeout clamps anything above 2^31-1 to 1 ms: a ping storm, or no
-    // time to connect at all.
-    for (const [name, ms] of [
-      ["keepaliveMs", keepaliveMs],
-      ["connectTimeoutMs", connectTimeoutMs],
-      ["silenceMs", silenceMs],
-    ] as const) {
-      if (!(ms > 0 && ms <= 2147483647)) {
-        throw new RangeError(`${name} must be in 1..2147483647, got ${ms}`);
-      }
-    }
+    // Too long would be none at all: a ping storm, or no time to connect.
+    checkTimeout("keepaliveMs", keepaliveMs);
+    checkTimeout("connectTimeoutMs", connectTimeoutMs);
+    checkTimeout("silenceMs", silenceMs);
     const { host, port } = opts;
     pathOrAddr(host, port); // refuses a bad one before connecting
     const tls =

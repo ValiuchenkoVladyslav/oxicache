@@ -140,6 +140,18 @@ export class DecodeError extends Error {
 const U32 = 4;
 const U64 = 8;
 
+/** Throws a RangeError unless `ms`, the time called `name`, is a number from 0
+ * to `max`. */
+export function checkMs(
+  name: string,
+  ms: number,
+  max = Number.MAX_VALUE,
+): void {
+  if (!(ms >= 0 && ms <= max)) {
+    throw new RangeError(`${name} must be a number of milliseconds, got ${ms}`);
+  }
+}
+
 /**
  * A caller's TTL as the wire carries it, in whole milliseconds. Absent
  * (`undefined`, or `null` from untyped callers) is 0, "never expires"; any
@@ -148,9 +160,7 @@ const U64 = 8;
  */
 export function ttlMs(ttl: number | undefined): number {
   if (ttl == null) return 0;
-  if (!(ttl >= 0 && ttl <= Number.MAX_SAFE_INTEGER)) {
-    throw new RangeError(`ttl must be a number of milliseconds, got ${ttl}`);
-  }
+  checkMs("ttl", ttl, Number.MAX_SAFE_INTEGER);
   return Math.max(1, Math.ceil(ttl));
 }
 
@@ -162,11 +172,7 @@ export function ttlMs(ttl: number | undefined): number {
  */
 export function earlyMs(early: number | undefined, ttl: number): number {
   if (early == null) return 0;
-  if (!(early >= 0 && early <= Number.MAX_VALUE)) {
-    throw new RangeError(
-      `early must be a number of milliseconds, got ${early}`,
-    );
-  }
+  checkMs("early", early);
   if (ttl === 0) throw new RangeError("early refresh needs a ttl");
   return msU32(early);
 }
@@ -483,11 +489,7 @@ export function decodeTake(body: Uint8Array, n: number): TakeReply {
  * for a negative or non-finite one.
  */
 export function leaseMs(lease: number): number {
-  if (!(lease >= 0 && lease <= Number.MAX_VALUE)) {
-    throw new RangeError(
-      `lease must be a number of milliseconds, got ${lease}`,
-    );
-  }
+  checkMs("lease", lease);
   return msU32(lease);
 }
 
@@ -514,7 +516,7 @@ export function encodeLeaseSetFrame(
   const p = U64 + U64 + U32;
   const f = newFrame(Op.LeaseSet, p + U32 + k.length + value.length);
   const view = new DataView(f.buffer);
-  view.setBigUint64(HEADER_LEN, BigInt.asUintN(64, token), true);
+  view.setBigUint64(HEADER_LEN, token, true);
   storeU64(f, HEADER_LEN + U64, Math.ceil(ttl));
   storeU32(f, HEADER_LEN + U64 + U64, msU32(early));
   storeKeyValue(f, HEADER_LEN + p, k, value);
@@ -523,10 +525,8 @@ export function encodeLeaseSetFrame(
 
 /** The token of a `Lease` answer. */
 export function decodeLeaseToken(body: Uint8Array): bigint {
-  if (body.length !== U64) {
-    throw new DecodeError(`lease token of ${body.length} bytes, not 8`);
-  }
-  const view = new DataView(body.buffer, body.byteOffset, body.length);
+  checkU64(body, "lease token");
+  const view = new DataView(body.buffer, body.byteOffset, U64);
   return view.getBigUint64(0, true);
 }
 
@@ -578,11 +578,6 @@ export function decodeRetryMs(body: Uint8Array): number {
     throw new DecodeError(`retry wait of ${body.length} bytes, not 4`);
   }
   return loadU32(body, 0);
-}
-
-/** Bytes of a lease op's prefix before its key (LEASEGET) or `u32 klen` (LEASESET). */
-export function leasePrefix(op: Op): number {
-  return op === Op.LeaseGet ? U32 : U64 + U64 + U32;
 }
 
 /** The op a SET with `ttl` and `early` (whole milliseconds) goes out as. */

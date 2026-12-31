@@ -1,6 +1,5 @@
 //! A connection to one Kafka broker: requests, one at a time, and the login.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use aws_lc_rs::{digest, hmac, pbkdf2, rand};
@@ -15,15 +14,14 @@ use kafka_protocol::messages::{
 use kafka_protocol::protocol::{
     Decodable, HeaderVersion, Request, StrBytes, encode_request_header_into_buffer,
 };
-use rustls::ClientConfig;
 use rustls_pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 
-use super::super::settings::{Login, Sasl};
-use super::super::{Error, Result};
+use super::super::settings::{Cluster, Login, Sasl};
+use super::super::{Error, Result, within};
 
 const CONNECT: Duration = Duration::from_secs(3);
 /// Kafka moves a leader in some 10 s, and no answer takes longer than that by
@@ -73,23 +71,16 @@ pub struct Connection {
     asked: i32,
 }
 
-/// What is needed for every connection to a cluster.
-#[derive(Clone)]
-pub struct Access {
-    pub tls: Option<Arc<ClientConfig>>,
-    pub login: Option<Login>,
-}
-
 impl Connection {
-    /// Connect to `host:port`, and log in.
-    pub async fn open(at: &str, access: &Access) -> Result<Self> {
+    /// Connect to `host:port`, a broker of `cluster`, and log in.
+    pub async fn open(at: &str, cluster: &Cluster) -> Result<Self> {
         let failed = |e: std::io::Error| Error::Broker(format!("{at}: {e}"));
         let connect = async {
             let tcp = TcpStream::connect(at).await?;
             tcp.set_nodelay(true)?;
             // One that is gone without a word: the checks of every second fail
             // long before the kernel gives up.
-            Ok::<Box<dyn Stream>, std::io::Error>(match &access.tls {
+            Ok::<Box<dyn Stream>, std::io::Error>(match &cluster.tls {
                 None => Box::new(tcp),
                 Some(config) => {
                     let host = at.rsplit_once(':').map_or(at, |(host, _)| host);
@@ -112,7 +103,7 @@ impl Connection {
         // time to try another one.
         let versions = timeout(CONNECT, this.check_versions(at)).await;
         versions.map_err(no_answer)??;
-        if let Some(login) = &access.login {
+        if let Some(login) = &cluster.login {
             this.log_in(login).await?;
         }
         Ok(this)
@@ -120,9 +111,7 @@ impl Connection {
 
     /// Send a request, and wait for its answer.
     pub async fn ask<R: Used>(&mut self, request: &R) -> Result<R::Response> {
-        timeout(ANSWER, self.exchange(request))
-            .await
-            .unwrap_or(Err(Error::Timeout))
+        within(ANSWER, self.exchange(request)).await
     }
 
     async fn exchange<R: Used>(&mut self, request: &R) -> Result<R::Response> {
@@ -337,7 +326,8 @@ mod tests {
     fn a_broker_that_hangs_is_given_up() {
         let hangs = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let at = hangs.local_addr().unwrap().to_string();
-        let access = Access {
+        let cluster = Cluster {
+            servers: vec![at.clone()],
             tls: None,
             login: None,
         };
@@ -346,7 +336,7 @@ mod tests {
             .build()
             .unwrap();
         let start = std::time::Instant::now();
-        let opened = rt.block_on(Connection::open(&at, &access));
+        let opened = rt.block_on(Connection::open(&at, &cluster));
         assert!(matches!(opened, Err(Error::Broker(_))));
         assert!(start.elapsed() < ANSWER * 2 / 3, "{:?}", start.elapsed());
     }

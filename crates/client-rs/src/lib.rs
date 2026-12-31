@@ -194,6 +194,10 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// The longest a clock is asked to wait, a year: one that it could not add
+/// would be a panic.
+const LONGEST: Duration = Duration::from_secs(365 * 24 * 3600);
+
 /// How long a connect may take, the lookup of the host and the TLS handshake
 /// included, unless [`Tcp::connect_timeout`] says otherwise.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -210,18 +214,15 @@ const BACKOFF_MIN: Duration = Duration::from_millis(100);
 /// Every failed attempt doubles the wait, up to this.
 const BACKOFF_MAX: Duration = Duration::from_secs(5);
 
-/// What a caller waits for: the response as the reader hands it over (`Ok`
-/// and `NotFound` with their body, any other status already turned into the
-/// error it means), or the body of a request the writer gave up on unsent.
+/// What a caller waits for: the response as the reader hands it over (an answer
+/// with its body, a refusal already turned into the error it means), or the body
+/// of a request the writer gave up on unsent.
 enum Answered {
     Reply(Result<(Status, Bytes)>),
     Unsent(Body),
 }
 type Answer = oneshot::Sender<Answered>;
 
-/// A request the connection lost before writing it, with its body if it
-/// came back (it does unless the writer died outright).
-struct Unsent(Option<Body>);
 type Request = (Op, Body, Answer);
 /// What the writer tells the reader it wrote: whom to answer, and how long
 /// the body was.
@@ -329,8 +330,7 @@ impl Tcp {
     #[must_use]
     pub fn keepalive(mut self, interval: Duration) -> Self {
         assert!(!interval.is_zero(), "a zero keepalive would ping non-stop");
-        // A year: one that no clock can add would be a panic.
-        self.keepalive = interval.min(Duration::from_secs(365 * 24 * 60 * 60));
+        self.keepalive = interval.min(LONGEST);
         self
     }
 
@@ -343,8 +343,7 @@ impl Tcp {
     #[must_use]
     pub fn connect_timeout(mut self, limit: Duration) -> Self {
         assert!(!limit.is_zero(), "nothing connects in zero time");
-        // As with the keepalive.
-        self.connect_timeout = limit.min(Duration::from_secs(365 * 24 * 60 * 60));
+        self.connect_timeout = limit.min(LONGEST);
         self
     }
 
@@ -437,13 +436,6 @@ pub(crate) enum Addr {
     Unix(Box<str>),
 }
 
-/// A connected socket.
-enum Socket {
-    Tcp(TcpStream),
-    #[cfg(unix)]
-    Unix(tokio::net::UnixStream),
-}
-
 impl Addr {
     /// Read `host:port`, or the absolute path of a Unix socket; `None` if it
     /// is neither. An IPv6 address without brackets is not: its last group
@@ -479,29 +471,11 @@ impl Addr {
             Self::Unix(path) => (path.to_string(), 0),
         }
     }
-
-    /// Open a connection, trying every address a name resolves to in turn.
-    /// Each is given an equal share of what is left of `limit`: one that drops
-    /// packets does not keep the next from being tried.
-    async fn connect(&self, limit: Duration) -> std::io::Result<Socket> {
-        #[cfg(unix)]
-        if let Self::Unix(path) = self {
-            return tokio::net::UnixStream::connect(&**path)
-                .await
-                .map(Socket::Unix);
-        }
-        let stream = match self {
-            Self::Ip(addr) => TcpStream::connect(addr).await?,
-            Self::Name(name) => connect_any(name, Instant::now() + limit).await?,
-            #[cfg(unix)]
-            Self::Unix(_) => unreachable!("not over TCP"),
-        };
-        stream.set_nodelay(true)?;
-        Ok(Socket::Tcp(stream))
-    }
 }
 
-/// Connect to the first address of `name` that can be reached.
+/// Connect to the first address of `name` that can be reached, trying them in
+/// turn. Each is given an equal share of the time left until `end`: one that
+/// drops packets does not keep the next from being tried.
 async fn connect_any(name: &str, end: Instant) -> std::io::Result<TcpStream> {
     let addrs: Vec<_> = tokio::net::lookup_host(name).await?.collect();
     let mut last = std::io::Error::other(format!("{name}: no address"));
@@ -546,15 +520,14 @@ pub(crate) struct Client {
 #[derive(Clone, Debug)]
 enum Failure {
     Io(std::io::ErrorKind, String),
-    /// EOF, reset, or a hang-up before AUTH was answered.
+    /// EOF, reset, a hang-up before AUTH was answered, or an answer nobody
+    /// asked for.
     Closed,
     /// What AUTH was refused with.
     Status(Status, String),
     ResponseTooLarge(usize),
     /// The server sent a status byte the protocol does not have.
     InvalidStatus(u8),
-    /// The server sent a frame nobody asked for: matching can't be trusted.
-    Desync,
     /// The server takes the token but does not say who it is. It may be
     /// replaced by one that does.
     Identity(String),
@@ -580,7 +553,7 @@ impl Failure {
     fn error(&self) -> Error {
         match self {
             Self::Io(kind, message) => Error::Io(std::io::Error::new(*kind, message.clone())),
-            Self::Closed | Self::Desync => Error::Closed,
+            Self::Closed => Error::Closed,
             Self::Status(status, message) => Error::Status {
                 status: *status,
                 message: message.clone(),
@@ -657,7 +630,7 @@ impl Conn {
     /// (refused certificate included) is an I/O error like a refused
     /// connection: worth another try later, since the server may be
     /// restarted with a certificate this client trusts.
-    async fn connect(addr: &Addr, tcp: &Tcp, setbacks: &Arc<AtomicU64>) -> Result<Arc<Self>> {
+    async fn connect(addr: &Addr, tcp: &Tcp, setbacks: Arc<AtomicU64>) -> Result<Arc<Self>> {
         let limit = tcp.connect_timeout;
         let connecting = Self::open(addr, tcp, setbacks);
         tokio::time::timeout(limit, connecting)
@@ -668,15 +641,18 @@ impl Conn {
             })
     }
 
-    async fn open(addr: &Addr, tcp: &Tcp, setbacks: &Arc<AtomicU64>) -> Result<Arc<Self>> {
-        let stream = match addr.connect(tcp.connect_timeout).await? {
-            Socket::Tcp(s) => s,
+    async fn open(addr: &Addr, tcp: &Tcp, setbacks: Arc<AtomicU64>) -> Result<Arc<Self>> {
+        let stream = match addr {
+            Addr::Ip(addr) => TcpStream::connect(addr).await?,
+            Addr::Name(name) => connect_any(name, Instant::now() + tcp.connect_timeout).await?,
             #[cfg(unix)]
-            Socket::Unix(s) => {
-                let (r, w) = s.into_split();
-                return Ok(Self::spawn(r, w, None, tcp, setbacks.clone()));
+            Addr::Unix(path) => {
+                let stream = tokio::net::UnixStream::connect(&**path).await?;
+                let (r, w) = stream.into_split();
+                return Ok(Self::spawn(r, w, None, tcp, setbacks));
             }
         };
+        stream.set_nodelay(true)?;
         let stream = stream.into_std()?;
         // For `forget_unsent`, which is worth less than the connection.
         let handle = stream.try_clone().ok();
@@ -691,10 +667,10 @@ impl Conn {
             let tls = TlsConnector::from(tls.config.clone());
             let stream = tls.connect(name, stream).await?;
             let (r, w) = tokio::io::split(stream);
-            Ok(Self::spawn(r, w, handle, tcp, setbacks.clone()))
+            Ok(Self::spawn(r, w, handle, tcp, setbacks))
         } else {
             let (r, w) = stream.into_split();
-            Ok(Self::spawn(r, w, handle, tcp, setbacks.clone()))
+            Ok(Self::spawn(r, w, handle, tcp, setbacks))
         }
     }
 
@@ -749,9 +725,12 @@ impl Conn {
     /// Queue one request and wait for its reply. `Closed` means this
     /// connection is gone, nothing else does.
     async fn send(&self, op: Op, body: Body) -> Result<(Status, Bytes)> {
-        match self.queue(op, body) {
-            Ok(reply) => answered(reply).await.unwrap_or(Err(Error::Closed)),
-            Err(_) => Err(Error::Closed),
+        let Ok(reply) = self.queue(op, body) else {
+            return Err(Error::Closed);
+        };
+        match reply.await {
+            Ok(Answered::Reply(res)) => res,
+            _ => Err(Error::Closed),
         }
     }
 
@@ -774,23 +753,6 @@ impl Conn {
     fn fell_silent(&self) -> bool {
         let timed_out = |f: &Failure| matches!(f, Failure::Io(std::io::ErrorKind::TimedOut, _));
         self.lost.get().is_some_and(timed_out)
-    }
-}
-
-/// Wait for the reply to a queued request, telling one that never reached the
-/// socket (`Unsent`, so re-issuing it cannot apply it twice) from one that
-/// may have (`Closed`).
-async fn answered(
-    reply: oneshot::Receiver<Answered>,
-) -> std::result::Result<Result<(Status, Bytes)>, Unsent> {
-    // The reader answers every request handed to the socket, `Closed` if the
-    // connection went first; the writer hands back the ones it still held
-    // when it stopped, and a reply dropped unanswered was still queued in a
-    // writer that died.
-    match reply.await {
-        Ok(Answered::Reply(res)) => Ok(res),
-        Ok(Answered::Unsent(body)) => Err(Unsent(Some(body))),
-        Err(_) => Err(Unsent(None)),
     }
 }
 
@@ -826,13 +788,6 @@ impl Runtime {
             _ => self.0.spawn(task),
         }
     }
-}
-
-/// What a call finds when it starts.
-enum Link {
-    Up(Arc<Conn>),
-    /// Lost; the next call reconnects.
-    Down,
 }
 
 /// When the next reconnect may start, and how long the one after it waits
@@ -964,7 +919,8 @@ pub(crate) struct Moved(pub(crate) Body);
 struct Inner {
     addr: Addr,
     tcp: Tcp,
-    link: RwLock<Link>,
+    /// The connection, unless it was lost: the next call reconnects then.
+    link: RwLock<Option<Arc<Conn>>>,
     backoff: Mutex<Backoff>,
     line: Arc<Line>,
     /// The task last started for the line, which ends with the client if not
@@ -999,24 +955,15 @@ impl Drop for Inner {
 impl Inner {
     /// The connection to use, `None` if a reconnect is needed first.
     fn current(&self) -> Option<Arc<Conn>> {
-        match &*self.link.read() {
-            // A connection whose end is already known is not worth a call
-            // that would only come back `Closed`.
-            Link::Up(c) if c.lost().is_none() => Some(c.clone()),
-            _ => None,
-        }
-    }
-
-    fn set_link(&self, link: Link) {
-        *self.link.write() = link;
+        // A connection whose end is already known is not worth a call
+        // that would only come back `Closed`.
+        let link = self.link.read();
+        link.as_ref().filter(|c| c.lost().is_none()).cloned()
     }
 
     /// Have the next call reconnect, if that was on `conn`: it has ended.
     fn forsake(&self, conn: &Arc<Conn>) {
-        let mut link = self.link.write();
-        if matches!(&*link, Link::Up(c) if Arc::ptr_eq(c, conn)) {
-            *link = Link::Down;
-        }
+        self.link.write().take_if(|c| Arc::ptr_eq(c, conn));
     }
 
     /// Put a request in line for the next connection.
@@ -1057,7 +1004,7 @@ impl Inner {
                 #[cfg(feature = "tracing")]
                 let (name, zone) = (identity.name.clone(), identity.zone.clone());
                 conn.who.store(self.identified(identity), Ordering::Relaxed);
-                self.set_link(Link::Up(conn.clone()));
+                *self.link.write() = Some(conn.clone());
                 *backoff = Backoff::fresh();
                 let _before = self.connects.fetch_add(1, Ordering::Relaxed);
                 #[cfg(feature = "tracing")]
@@ -1111,13 +1058,13 @@ async fn reconnect(inner: Weak<Inner>, mut turn: Turn) {
         )
     };
     let opened = async {
-        let conn = Conn::connect(&addr, &tcp, &setbacks)
+        let conn = Conn::connect(&addr, &tcp, setbacks)
             .await
             .map_err(Failure::of)?;
         let identity = conn.auth(&addr, &tcp.token).await?;
         Ok((conn, identity))
-    };
-    let opened = opened.await;
+    }
+    .await;
     let Some(inner) = inner.upgrade() else { return };
     turn.end(&inner.settle(opened));
 }
@@ -1125,23 +1072,18 @@ async fn reconnect(inner: Weak<Inner>, mut turn: Turn) {
 impl Waiter {
     /// Queue it on `conn`, if that is to whom it was meant for.
     fn queue(self, conn: &Arc<Conn>) {
-        let Self {
-            who,
-            op,
-            body,
-            placed,
-        } = self;
-        let result = if who.is_some_and(|w| w != conn.who.load(Ordering::Relaxed)) {
-            Err(Moved(body))
+        let is_other = |who| who != conn.who.load(Ordering::Relaxed);
+        let result = if self.who.is_some_and(is_other) {
+            Err(Moved(self.body))
         } else {
-            let kept = may_be_read(op).then(|| body.clone());
-            Ok(match conn.queue(op, body) {
+            let kept = may_be_read(self.op).then(|| self.body.clone());
+            Ok(match conn.queue(self.op, self.body) {
                 Ok(reply) => Ok((conn.clone(), reply, kept)),
                 // Lost as soon as it was there.
                 Err(_) => Err(Error::Closed),
             })
         };
-        let _ = placed.send(result);
+        let _ = self.placed.send(result);
     }
 }
 
@@ -1179,7 +1121,7 @@ impl Client {
             inner: Arc::new(Inner {
                 addr,
                 tcp,
-                link: RwLock::new(Link::Down),
+                link: RwLock::new(None),
                 backoff: Mutex::new(Backoff::fresh()),
                 line: Arc::default(),
                 attempt: Mutex::new(None),
@@ -1199,8 +1141,9 @@ impl Client {
     pub(crate) fn check(&self) -> Result<()> {
         #[cfg(unix)]
         if let (Addr::Unix(path), Some(_)) = (&self.inner.addr, &self.inner.tcp.tls) {
-            let why = format!("{path}: a unix socket is served without TLS");
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, why).into());
+            return Err(zone::invalid(format!(
+                "{path}: a unix socket is served without TLS"
+            )));
         }
         Ok(())
     }
@@ -1313,18 +1256,20 @@ impl Client {
                 Ok(queued) => queued,
                 Err(e) => return Ok(Err(e)),
             };
-            let answer = answered(reply).await;
-            if again {
-                // The last attempt: one that was not sent is `Closed` too.
-                return Ok(answer.unwrap_or(Err(Error::Closed)));
-            }
-            let body = match answer {
-                Ok(Err(Error::Closed)) => {
+            // The reader answers every request handed to the socket, `Closed` if the
+            // connection went first; the writer hands back those it still held when
+            // it stopped, so re-issuing one cannot apply it twice.
+            let body = match reply.await {
+                Ok(Answered::Reply(Err(Error::Closed))) if !again => {
                     kept.filter(|body| !conn.fell_silent() && is_read(op, body))
                 }
-                Ok(res) => return Ok(res),
-                Err(Unsent(Some(body))) if once => return Err(Moved(body)),
-                Err(Unsent(body)) => body,
+                Ok(Answered::Reply(res)) => return Ok(res),
+                // The last attempt: one that was not sent is `Closed` too.
+                _ if again => None,
+                Ok(Answered::Unsent(body)) if once => return Err(Moved(body)),
+                Ok(Answered::Unsent(body)) => Some(body),
+                // Still queued in a writer that died.
+                Err(_) => None,
             };
             let Some(body) = body else {
                 return Ok(Err(Error::Closed));
@@ -1914,62 +1859,48 @@ async fn write_requests<W: AsyncWrite + Unpin>(
     let idle = tokio::time::sleep(keepalive);
     tokio::pin!(idle);
     loop {
-        let msg = tokio::select! {
+        let mut msg = tokio::select! {
             msg = rx.recv() => match msg {
-                Some(msg) => Some(msg),
+                Some(msg) => msg,
                 None => return,
             },
-            () = idle.as_mut() => None,
+            () = idle.as_mut() => {
+                #[cfg(feature = "tracing")]
+                tracing::trace!("keepalive ping");
+                // Nobody waits for the answer: handing it over fails silently.
+                (Op::Ping, Body::copy(&[]), oneshot::channel().0)
+            }
             _ = &mut stop => return,
         };
-        match msg {
-            Some(mut msg) => {
-                let (mut yielded, mut queued) = (false, 0);
-                loop {
-                    let (op, body, reply) = msg;
-                    if let Err(e) = pending.send((reply, body.len())) {
-                        let _ = e.0.0.send(Answered::Unsent(body));
-                        return;
-                    }
-                    queued += body.len();
-                    match body {
-                        Body::Inline { len, buf } => {
-                            out.header(op as u8, len as usize);
-                            out.put_slice(&buf[..len as usize]);
-                        }
-                        Body::Shared(body) => out.frame(op as u8, body),
-                    }
+        let (mut yielded, mut queued) = (false, 0);
+        loop {
+            let (op, body, reply) = msg;
+            if let Err(e) = pending.send((reply, body.len())) {
+                let _ = e.0.0.send(Answered::Unsent(body));
+                return;
+            }
+            queued += body.len();
+            match body {
+                Body::Inline { .. } => out.frame_slice(op as u8, &body),
+                Body::Shared(body) => out.frame(op as u8, body),
+            }
+            msg = match rx.try_recv() {
+                Ok(next) => next,
+                // Callers woken by the last reply batch are about
+                // to queue their next request; one scheduler turn
+                // lets this flush carry those too. Only while the
+                // flush is small: large bodies fill a packet each,
+                // and holding them back only delays the server.
+                Err(_) if !yielded && queued < YIELD_BELOW => {
+                    yielded = true;
+                    tokio::task::yield_now().await;
                     match rx.try_recv() {
-                        Ok(next) => msg = next,
-                        // Callers woken by the last reply batch are about
-                        // to queue their next request; one scheduler turn
-                        // lets this flush carry those too. Only while the
-                        // flush is small: large bodies fill a packet each,
-                        // and holding them back only delays the server.
-                        Err(_) if !yielded && queued < YIELD_BELOW => {
-                            yielded = true;
-                            tokio::task::yield_now().await;
-                            match rx.try_recv() {
-                                Ok(next) => msg = next,
-                                Err(_) => break,
-                            }
-                        }
+                        Ok(next) => next,
                         Err(_) => break,
                     }
                 }
-            }
-            None => {
-                #[cfg(feature = "tracing")]
-                tracing::trace!("keepalive ping");
-                // The reply goes through the same in-order queue as every
-                // request, so the reader matches it; nobody waits on the
-                // receiver, and a send to it fails silently.
-                let (reply, _discard) = oneshot::channel();
-                if pending.send((reply, 0)).is_err() {
-                    return;
-                }
-                out.frame(Op::Ping as u8, Bytes::new());
-            }
+                Err(_) => break,
+            };
         }
         // A reader that stopped has given up on what is being written, and a
         // peer that does not read would hold it up for good.
@@ -2040,7 +1971,7 @@ async fn read_loop<R: AsyncRead + Unpin>(
                     // so a response with no reply waiting is unsolicited: the
                     // stream is desynchronised and matching can't be trusted.
                     let Some((reply, _)) = oldest.take().or_else(|| pending.try_recv().ok()) else {
-                        break 'read Failure::Desync;
+                        break 'read Failure::Closed;
                     };
                     let res = match Status::from_u8(status) {
                         Some(status) if status.is_answer() => Ok((status, body)),
