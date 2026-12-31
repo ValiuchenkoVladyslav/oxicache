@@ -150,9 +150,10 @@ The second makes idle followers ask ten times as often, and the third sends the 
 
 With `--snapshot` and a log, a server that is stopped keeps its cache and comes back without old values:
 
-1. It says "away" in the log. The others in its zone start to log what they fill.
+1. It says "away" in the log, with a number for the snapshot it is about to leave. The others in its zone start to log
+   what they fill.
 2. It finishes the requests it has, sends what is left in its queue, for which it waits up to 20 seconds if brokers have
-   failed, and saves its cache in a snapshot, with its place in the log.
+   failed, and saves its cache in a snapshot, with that number and its place in the log.
 3. When it starts, it loads the snapshot and reads what was logged since. Only then does it listen.
 4. It says "back". The others go on logging fills for 60 seconds, as some clients have not noticed yet.
 
@@ -161,10 +162,12 @@ With `--snapshot` and a log, a server that is stopped keeps its cache and comes 
 - It crashed. A snapshot is deleted as it is loaded, so no old one can come back.
 - It was away for more than an hour, or the log cannot be reached as it starts.
 - It could not say "away", so nobody logged what it missed.
-- It cannot use the directory of its snapshot. There may be one all the same, for a later start to find, and that
-  would lack what this server changes in the meantime. So it says "back" before it serves, and never "away": a
-  snapshot is good only while "away" is the last that was said. It saves nothing when it stops. If it cannot reach
-  the log to say so, it does not start.
+- It finds another snapshot than the one it left last. Its volume may have been missing for one start, which then used
+  the empty directory below, or it was put back from a backup. What was changed since that snapshot is not in it.
+- It cannot use the directory of its snapshot. There may be one all the same, for a later start to find, and that would
+  lack what this server changes in the meantime. So it says "back" before it serves, and never "away": a snapshot is
+  good only while the "away" with its number is the last that was said. It saves nothing when it stops. If it cannot
+  reach the log to say so, it does not start.
 
 **What a restart costs.** While a server is away, its share of the zone's keys is missed as far as it is asked for: a
 third of the keys with 3 servers, a tenth with 10. With a snapshot that is all. After a crash or without a snapshot,
@@ -230,9 +233,9 @@ still open.
 - there is no log, and a stand-in kept what it had stored from one absence of the owner to the next;
 - there is no log, and a server refuses clients that were running before, while others still use it;
 - a server did not see its snapshot for one start and did for the next, within an hour, and the log does not tell.
-  That is when it had another directory that it could use, such as the empty mount point of a volume that was
-  missing, when it ran with another log or none, or without `--snapshot` while the log was down, or when the brokers
-  lost what it had said.
+  That is when it ran with another log or none in between, when the log was down all that time, or when the brokers lost
+  what it had said;
+- a server without a log finds a snapshot that is not the one it left last, however old. Nothing tells it.
 
 This is why every entry should have a TTL.
 

@@ -445,7 +445,7 @@ impl Session for Conn {
     }
 
     async fn announce(&self, state: State) -> Result<()> {
-        let record = (self.stamp.encode().to_vec(), vec![state.encode()]);
+        let record = (self.stamp.encode().to_vec(), state.encode());
         self.write(Of::State, [record].into_iter()).await
     }
 

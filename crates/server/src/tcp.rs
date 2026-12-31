@@ -176,9 +176,9 @@ impl Options {
     }
 }
 
-/// An identifier no other start of a server has, but for a chance of one in
-/// 2^64.
-fn instance() -> u64 {
+/// An identifier no other start of a server has, and no other call, but for a chance
+/// of one in 2^64.
+pub(crate) fn instance() -> u64 {
     use std::hash::{BuildHasher, RandomState};
     // Seeded by the system's randomness, once per thread and stepped on
     // every use; the process and the time tell apart what a snapshot of a

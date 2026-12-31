@@ -40,6 +40,7 @@ use tracing::{error, info, warn};
 pub use entry::Marks;
 pub use settings::{Args, Broker, Cluster, Login, Sasl, Settings};
 
+use crate::tcp::instance;
 use driver::{Left, SKEW};
 use entry::{Mark, Stamp, State};
 use outbox::{Outbox, To};
@@ -377,8 +378,8 @@ impl Starting {
     /// log that cannot be reached is no failure.
     ///
     /// `note` is what a snapshot was kept with. Returns where to read on from if
-    /// that snapshot is still good: the zone knows this server to be away, and all
-    /// that was logged since is there to be read.
+    /// that snapshot is still good: the last that the zone heard of this server is that
+    /// it left just this one, and all that was logged since is there to be read.
     pub fn check(&self, note: Option<&[u8]>) -> Result<Option<Marks>> {
         let marks = note.and_then(|n| {
             let marks = Marks::decode(n, self.source);
@@ -499,6 +500,8 @@ impl Starting {
         let now = entry::now();
         let since = Mark::since(now.saturating_sub(entry::nanos(SKEW)));
         let from = Marks {
+            // No snapshot has it, and none is kept before `away` gives it another.
+            snapshot: 0,
             general: since,
             zone: since,
         };
@@ -568,11 +571,15 @@ impl Following {
     /// count on it. `false` if that could not be told: they will not log what they
     /// store in its place, so it must not come back with the entries it has now.
     ///
-    /// Only for one that is to come back with them. Nobody has to log anything for
-    /// another, and a snapshot from before it would pass for a good one.
+    /// Only for one that is to come back with them: nobody has to log anything for
+    /// another. No earlier snapshot is good from then on, as this one has a number of
+    /// its own.
     pub fn away(&self) -> bool {
-        self.orders.send_modify(|o| o.say = Some(State::Away));
-        let said = self.shared.wait(ANNOUNCE, |p| p.said == Some(State::Away));
+        let snapshot = instance();
+        let away = Some(State::Away(snapshot));
+        self.shared.change(|p| p.marks.snapshot = snapshot);
+        self.orders.send_modify(|o| o.say = away);
+        let said = self.shared.wait(ANNOUNCE, |p| p.said == away);
         if said {
             std::thread::sleep(NOTICE);
         } else {

@@ -278,6 +278,38 @@ fn unseen_snapshots(kind: Kind) {
         drop(a);
     }
 
+    // The volume it is on is missing, and the directory below that can be used. So the
+    // start without it leaves a snapshot too, and that is not the one found next.
+    let a = Server::start(&brokers, "a", "z1", Some(&file));
+    a.set("k");
+    assert!(a.stop().contains("snapshot saved entries=1"));
+    std::fs::rename(&dir, &hidden).unwrap();
+    std::fs::create_dir(&dir).unwrap();
+    let a = Server::start(&brokers, "a", "z1", Some(&file));
+    assert!(!a.has("k"));
+    assert_eq!(a.metric(up), 1);
+    a.set("k");
+    a.ask(Op::Del, b"k");
+    a.set("other");
+    assert!(a.stop().contains("snapshot saved entries=1"));
+    let below = dir.with_extension("below");
+    let _ = std::fs::remove_dir_all(&below);
+    std::fs::rename(&dir, &below).unwrap();
+    std::fs::rename(&hidden, &dir).unwrap();
+    let a = Server::start(&brokers, "a", "z1", Some(&file));
+    assert!(!a.has("k"), "{}", a.log);
+    assert!(a.log.contains("starting empty: this server"), "{}", a.log);
+    assert!(!file.exists());
+    a.set("k");
+    assert!(a.stop().contains("snapshot saved entries=1"));
+    // Nor is the one below, should the volume be missing again.
+    std::fs::rename(&dir, &hidden).unwrap();
+    std::fs::rename(&below, &dir).unwrap();
+    let a = Server::start(&brokers, "a", "z1", Some(&file));
+    assert!(!a.has("other"), "{}", a.log);
+    drop(a);
+    std::fs::remove_dir_all(&hidden).unwrap();
+
     // Without the log an earlier one could not be told from a good one.
     brokers.close(Way::A, true);
     let missing = hidden.join("snapshot");

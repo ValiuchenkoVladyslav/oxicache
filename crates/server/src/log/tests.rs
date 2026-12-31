@@ -170,7 +170,11 @@ fn fills_are_logged_while_the_log_is_down() {
     broker.set_down(true);
     soon("lost", || !a.log().stats.up.load(Relaxed));
     a.fill("k", "1");
-    let away = [&Stamp::new("b", "z1").encode()[..], &[State::Away.encode()]].concat();
+    let away = [
+        &Stamp::new("b", "z1").encode()[..],
+        &State::Away(1).encode(),
+    ]
+    .concat();
     broker.write("t-state-z1", away);
     broker.set_down(false);
     soon("told", || {
@@ -206,10 +210,10 @@ fn who_is_away() {
         assert!(!s.log_fills(1, expires), "what it says itself");
         s.log_fills(2, expires)
     };
-    assert!(says(State::Away, 0, hour));
-    assert!(says(State::Away, 3500, hour));
-    assert!(!says(State::Away, 3700, hour));
-    assert!(says(State::Away, 3700, None), "the broker says when");
+    assert!(says(State::Away(1), 0, hour));
+    assert!(says(State::Away(1), 3500, hour));
+    assert!(!says(State::Away(1), 3700, hour));
+    assert!(says(State::Away(1), 3700, None), "the broker says when");
     assert!(!says(State::Expired, 0, None));
     assert!(says(State::Back, 0, hour));
     assert!(says(State::Back, 50, hour), "DNS gave its old address");
@@ -217,7 +221,7 @@ fn who_is_away() {
     // The newest counts, and one of several is enough.
     let mut s = driver::States::default();
     s.put(1, State::Back, before(100));
-    s.put(3, State::Away, before(100));
+    s.put(3, State::Away(1), before(100));
     assert!(s.log_fills(2, hour));
     s.put(3, State::Back, before(90));
     assert!(!s.log_fills(2, hour));
@@ -465,7 +469,8 @@ fn a_server_returns_with_what_is_still_right() {
     assert!(a.has("same") && a.has("last"));
     // The others go on until it says so.
     let said = || broker.entries("t-state-z1").last().unwrap().clone();
-    assert_eq!(State::decode(&said()[Stamp::LEN..]), Some(State::Away));
+    let state = State::decode(&said()[Stamp::LEN..]);
+    assert!(matches!(state, Some(State::Away(_))), "{state:?}");
     a.following.back();
     soon("back", || {
         State::decode(&said()[Stamp::LEN..]) == Some(State::Back)
@@ -534,6 +539,49 @@ fn a_snapshot_that_was_not_seen_is_no_good_later() {
     }
 }
 
+/// Its volume is missing for one start, which finds the empty directory below it, and
+/// keeps a snapshot there. The next one finds what was left before that.
+#[test]
+fn a_snapshot_is_no_good_once_a_later_one_was_kept() {
+    let broker = Memory::new();
+    let b = Server::start(&broker, "b", "z1");
+    let starting = || starting(settings(&broker), "a", "z1");
+    let leave = |a: Server| {
+        assert!(a.following.away());
+        a.following.finish()
+    };
+    let mut notes = Vec::new();
+    for value in ["1", "2", "3"] {
+        // It is told of no snapshot.
+        let a = Server::start(&broker, "a", "z1");
+        a.set("k", value);
+        notes.push(leave(a));
+    }
+    let last = notes.pop().unwrap();
+    for note in &notes {
+        assert_eq!(starting().check(Some(note)).unwrap(), None);
+    }
+    // The last one is not worse for it, however often it is looked at.
+    let from = starting().check(Some(&last)).unwrap();
+    assert!(from.is_some());
+    assert_eq!(starting().check(Some(&last)).unwrap(), from);
+
+    // Nor if that start fails before it serves, and keeps what it loaded once more.
+    b.set("other", "1");
+    let again = starting().follow(&cache(), from).unwrap().finish();
+    assert_ne!(again, last, "it read on");
+    let from = starting().check(Some(&again)).unwrap();
+    assert!(from.is_some());
+
+    // One that serves leaves another.
+    let cache = cache();
+    let following = starting().follow(&cache, from).unwrap();
+    following.back();
+    let newest = leave(Server { cache, following });
+    assert_eq!(starting().check(Some(&again)).unwrap(), None);
+    assert!(starting().check(Some(&newest)).unwrap().is_some());
+}
+
 /// Nothing may be served then. As nothing was, the snapshot stays good.
 #[test]
 fn a_snapshot_is_not_given_up_without_the_log() {
@@ -564,22 +612,27 @@ fn a_snapshot_is_not_given_up_without_the_log() {
 fn another_of_its_name_does_not_have_a_server_be_away() {
     let broker = Memory::new();
     let a = Server::start(&broker, "a", "z1");
-    let away = [&a.following.shared.stamp.encode()[..], &[1]].concat();
-    let says = |state: State| {
+    let away = [
+        &a.following.shared.stamp.encode()[..],
+        &State::Away(1).encode(),
+    ]
+    .concat();
+    let says = |is: fn(State) -> bool| {
         let all = broker.entries("t-state-z1");
-        all.last().unwrap()[Stamp::LEN..] == [state.encode()]
+        State::decode(&all.last().unwrap()[Stamp::LEN..]).is_some_and(is)
     };
+    let (is_away, is_back) = (|s| matches!(s, State::Away(_)), |s| s == State::Back);
     for down in [false, true] {
         broker.set_down(down);
         broker.write("t-state-z1", away.clone());
-        assert!(says(State::Away));
+        assert!(says(is_away));
         broker.set_down(false);
-        soon("it is back all the same", || says(State::Back));
+        soon("it is back all the same", || says(is_back));
     }
     // Not when it leaves itself.
     assert!(a.following.away());
     later();
-    assert!(says(State::Away));
+    assert!(says(is_away));
 }
 
 #[test]

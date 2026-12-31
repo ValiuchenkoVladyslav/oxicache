@@ -26,9 +26,9 @@ This is why every entry needs a TTL, and why a lock here must not guard anything
 
 | when | instead of failing | what can be wrong then | how to notice |
 |---|---|---|---|
-| The directory of `--snapshot` cannot be used, and there is a [log](clusters.md#the-invalidation-log) | It starts empty and does not save its cache when it stops | The cache is lost twice, now and at the next restart. A mistyped path does not stop an upgrade. If the directory is back, it is not used before a restart. An older snapshot in it can be loaded later, with old values, if the brokers lose what this server said, or if it ran with another log or none before or after | `oxicache_snapshot_up` is 0, and an error is logged |
+| The directory of `--snapshot` cannot be used, and there is a [log](clusters.md#the-invalidation-log) | It starts empty and does not save its cache when it stops | The cache is lost twice, now and at the next restart. A mistyped path does not stop an upgrade. If the directory is back, it is not used before a restart. An older snapshot in it can be loaded later, with old values, if the brokers lose what this server said, or if it runs with another log or none before or after | `oxicache_snapshot_up` is 0, and an error is logged |
 | A snapshot is damaged, or of another version | It loads what is whole, or starts empty | Entries are missing | A warning is logged |
-| It is not certain that a snapshot is still right: it crashed, was away for over an hour, or could not say that it leaves | It starts empty | A cache that was still good is lost | A warning or an error is logged, but after a crash only that there is no snapshot |
+| It is not certain that a snapshot is still right: it crashed, was away for over an hour, could not say that it leaves, or the snapshot is not the one it left last | It starts empty | A cache that was still good is lost | A warning or an error is logged, but after a crash only that there is no snapshot |
 | What was logged since the snapshot cannot be read within 60 s | It starts empty | The same | An error is logged |
 | The log cannot be reached for 10 s at the start | It starts empty, and without the log for now | The same as in the next row. Old values can also be filled in if its clock is over 10 s ahead of the brokers' | `oxicache_log_up` is 0, and an error is logged |
 | The log is lost while it runs | It goes on, and its updates wait in a queue | Other servers have old values for as long as that lasts, or until their TTL ends if this one crashes or is stopped before the queue is sent | `oxicache_log_up` is 0, `oxicache_log_queued` grows |
@@ -111,10 +111,11 @@ happens, so leave it more memory than its capacity.
 
 These go wrong in the same way, but nobody decided that they should. They are open.
 
-- **An old snapshot can be loaded** if the volume with it is missing for one start, and its empty mount point can be
-  written to. The server then runs with a snapshot of its own there, and nothing says that there are two. When the volume
-  is back within an hour, the older one is loaded, with values that were changed in the meantime. Until this is fixed, do
-  not let the server write to the mount point.
+- **An old snapshot can be loaded by a server without a log** if the volume with it is missing for one start, and its
+  empty mount point can be written to. The server then runs with a snapshot of its own there. When the volume is back,
+  however much later, the older one is loaded, with values that were changed in the meantime. The same happens if the
+  volume is put back from a backup. With a log the server notices, and starts empty. Without one it has nowhere to look
+  that up, so do not let it write to the mount point: it then does not start without the volume.
 - **`getdel` in TypeScript over HTTP** answers `null` for a value that is LZ4-compressed, but has deleted it. The value
   is lost, though that is logged.
 

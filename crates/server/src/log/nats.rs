@@ -422,7 +422,7 @@ impl Session for Conn {
     async fn announce(&self, state: State) -> Result<()> {
         let subject = subject(&self.names, Of::State);
         let mut body = self.stamp.encode().to_vec();
-        body.push(state.encode());
+        body.extend(state.encode());
         self.write(format!("{subject}.{:016x}", self.stamp.writer), body)
             .await
     }
@@ -493,7 +493,7 @@ impl Entry {
         match self.expired {
             Some(writer) => {
                 let mut body = Stamp { writer }.encode().to_vec();
-                body.push(State::Expired.encode());
+                body.extend(State::Expired.encode());
                 body.into()
             }
             None => self.body,

@@ -2,8 +2,7 @@
 //!
 //! All of it is little-endian. An entry starts with a [`Stamp`]: how it is
 //! written and who wrote it. Then come keys, each behind its length, or in the
-//! state log a byte that says whether the writer is away. The two together are
-//! an entry's *body*.
+//! state log the writer's [`State`]. The two together are an entry's *body*.
 
 use std::ops::{Index, IndexMut};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -14,7 +13,7 @@ use rapidhash::v3::rapidhash_v3;
 use super::outbox::To;
 
 /// How entries are written.
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
 
 /// A number for `text` that is the same on every server, and another for other
 /// texts.
@@ -93,25 +92,29 @@ pub enum State {
     /// Nothing any more: what it said expired. No server writes this.
     Expired,
     /// It is about to stop, or has, and is to return with its cache: others take its
-    /// keys.
-    Away,
+    /// keys. The number is that of the snapshot it leaves, and of no other: it may find
+    /// one that is older, where a volume was missing or was put back.
+    Away(u64),
     /// It serves its keys again, or is about to with an empty cache.
     Back,
 }
 
 impl State {
-    pub fn encode(self) -> u8 {
+    pub fn encode(self) -> Vec<u8> {
         match self {
-            Self::Expired => 0,
-            Self::Away => 1,
-            Self::Back => 2,
+            Self::Expired => vec![0],
+            Self::Away(snapshot) => [&[1], &snapshot.to_le_bytes()[..]].concat(),
+            Self::Back => vec![2],
         }
     }
 
     pub fn decode(b: &[u8]) -> Option<Self> {
         match b {
             [0] => Some(Self::Expired),
-            [1] => Some(Self::Away),
+            [1, snapshot @ ..] => {
+                let snapshot = snapshot.try_into().ok()?;
+                Some(Self::Away(u64::from_le_bytes(snapshot)))
+            }
             [2] => Some(Self::Back),
             _ => None,
         }
@@ -143,10 +146,12 @@ impl Mark {
     }
 }
 
-/// Where the general log and the zone's were left: the note a snapshot is kept
-/// with.
+/// Where the general log and the zone's were left, and what the state log has if
+/// nothing came after that: the note a snapshot is kept with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Marks {
+    /// The number of the snapshot, which the "away" said for it has as well.
+    pub snapshot: u64,
     pub general: Mark,
     pub zone: Mark,
 }
@@ -172,13 +177,14 @@ impl IndexMut<To> for Marks {
 }
 
 impl Marks {
-    const LEN: usize = 8 + 2 * 16;
+    const LEN: usize = 2 * 8 + 2 * 16;
 
     /// `source` tells these logs from others, and is to be the same when the
     /// marks are read.
     pub fn encode(&self, source: u64) -> Vec<u8> {
         let mut b = Vec::with_capacity(Self::LEN);
         b.extend_from_slice(&source.to_le_bytes());
+        b.extend_from_slice(&self.snapshot.to_le_bytes());
         for mark in [self.general, self.zone] {
             // No log gets that far.
             b.extend_from_slice(&mark.next.unwrap_or(u64::MAX).to_le_bytes());
@@ -191,7 +197,7 @@ impl Marks {
         let (words, []) = b.as_chunks::<8>() else {
             return None;
         };
-        let &[of, general, general_time, zone, zone_time] = words else {
+        let &[of, snapshot, general, general_time, zone, zone_time] = words else {
             return None;
         };
         let mark = |next, time| Mark {
@@ -199,6 +205,7 @@ impl Marks {
             time: u64::from_le_bytes(time),
         };
         (u64::from_le_bytes(of) == source).then_some(Self {
+            snapshot: u64::from_le_bytes(snapshot),
             general: mark(general, general_time),
             zone: mark(zone, zone_time),
         })
@@ -242,16 +249,19 @@ mod tests {
         assert_eq!(Stamp::decode(&b[..8]), None);
         b[0] = VERSION + 1;
         assert_eq!(Stamp::decode(&b), None);
-        for state in [State::Expired, State::Away, State::Back] {
-            assert_eq!(State::decode(&[state.encode()]), Some(state));
+        for state in [State::Expired, State::Away(1 << 60 | 7), State::Back] {
+            assert_eq!(State::decode(&state.encode()), Some(state));
         }
-        assert_eq!(State::decode(&[]), None);
-        assert_eq!(State::decode(&[3]), None);
+        // An "away" of no snapshot, or of half a number, is none.
+        for b in [&[][..], &[1], &[1; 8], &[1; 10], &[2, 0], &[3]] {
+            assert_eq!(State::decode(b), None, "{b:?}");
+        }
     }
 
     #[test]
     fn marks_come_back_for_the_same_logs() {
         let marks = Marks {
+            snapshot: 3,
             general: Mark::at(0, 5),
             zone: Mark::since(9),
         };
@@ -259,7 +269,7 @@ mod tests {
         assert_eq!(Marks::decode(&b, 77), Some(marks));
         assert_eq!(Marks::decode(&b, 78), None);
         assert_eq!(Marks::decode(&b[1..], 77), None);
-        assert_eq!(Marks::decode(&b[..32], 77), None);
+        assert_eq!(Marks::decode(&b[..40], 77), None);
         assert_eq!(Marks::decode(&[], 77), None);
     }
 }

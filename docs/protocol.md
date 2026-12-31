@@ -746,13 +746,15 @@ An entry is kept for an hour and goes by its age alone.
 Every integer is little-endian:
 
 ```
-stamp := u8 version (2), u64 writer
+stamp := u8 version (3), u64 writer
 entry := stamp, count × (u16 len, key[len])        (general, zone)
-       | stamp, u8 state (1 away, 2 back)          (state)
+       | stamp, u8 1, u64 snapshot                 (state: away)
+       | stamp, u8 2                               (state: back)
 ```
 
 `writer` is the **rapidhash v3**, with seed 0, of the server's zone and name with a space between them: a server
-skips its own entries, and no other's.
+skips its own entries, and no other's. `snapshot` is a random number that the snapshot the server leaves is
+kept with. When it returns, it loads the one it finds only if the last it said is "away" with that number.
 
 - **NATS JetStream**: a stream for each log. An entry is a message with up to 8192 keys and 256 KiB of them, on
   `<prefix>.log.general`, `<prefix>.log.zone.<zone>` or `<prefix>.log.state.<zone>.<writer>`. The stream

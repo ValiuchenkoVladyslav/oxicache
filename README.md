@@ -138,8 +138,8 @@ back with values that were deleted, and nothing but the Helm chart checks this, 
 each other.
 
 With a log, a server starts empty all the same if it was away for more than an hour, if the log cannot be
-reached, or if it could not announce that it was leaving. After a crash it always does: a snapshot is
-deleted as it is loaded.
+reached, if it could not announce that it was leaving, or if the snapshot is not the one it left last. After a
+crash it always does: a snapshot is deleted as it is loaded.
 
 If the file's directory cannot be used, since it is missing or not writable, a server without a log does not
 start. One with a log starts empty, logs an error, and saves nothing when it stops, however the directory is by
@@ -151,6 +151,8 @@ and does not start if it cannot reach that either.
 - The file needs a directory that exists and has room for the cache; in the systemd unit,
   `StateDirectory=oxicache` makes one for `--snapshot /var/lib/oxicache/snapshot`.
   The file is LZ4-compressed where that helps, but not on tmpfs.
+- If the file is on a volume, do not let the server write to the empty mount point. Without a log it would run there
+  while the volume is missing, and load what is outdated by then once the volume is back.
 - Saving and loading take a few MiB more memory than the capacity, on tmpfs with the file counted.
 - The file holds the cached data unencrypted.
 

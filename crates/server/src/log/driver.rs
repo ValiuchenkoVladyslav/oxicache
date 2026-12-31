@@ -84,7 +84,8 @@ pub async fn look<P: Provider>(
     let marks = match snapshot {
         Left::Nothing => return Ok(None),
         // Before it changes anything: a snapshot is good only while the last word is
-        // "away", and no server is told later of what it wrote itself.
+        // the "away" it was kept with, and no server is told later of what it wrote
+        // itself.
         Left::Unseen => return s.announce(State::Back).await.map(|()| None),
         Left::Snapshot(marks) => marks,
     };
@@ -94,12 +95,14 @@ pub async fn look<P: Provider>(
     };
     let mut states = States::default();
     states.read_all(&mut s.read(Of::State).await?).await?;
-    match states.of.get(&stamp.writer) {
-        Some(s) if s.state == State::Away && age(s.time) < retention => {}
+    let said = states.of.get(&stamp.writer);
+    match said.filter(|s| age(s.time) < retention).map(|s| s.state) {
+        Some(State::Away(snapshot)) if snapshot == marks.snapshot => {}
+        Some(State::Away(_)) => return empty("this server left a later snapshot than this one"),
         _ => return empty("the zone does not know this server to be away any more"),
     }
     // It lasts as long again: the entries have yet to be loaded.
-    s.announce(State::Away).await?;
+    s.announce(State::Away(marks.snapshot)).await?;
     for to in To::ALL {
         let mark = marks[to];
         let standing = match mark.next {
@@ -379,7 +382,7 @@ impl States {
             writer != me
                 && match s.state {
                     State::Expired => false,
-                    State::Away => expires.is_none_or(|most| age(s.time) < most + SKEW),
+                    State::Away(_) => expires.is_none_or(|most| age(s.time) < most + SKEW),
                     // Read long after it was written, it is over.
                     State::Back => {
                         s.heard.elapsed() < AFTER_BACK && age(s.time) < AFTER_BACK + SKEW
@@ -463,7 +466,7 @@ async fn states<P: Provider>(
                     info!(fills, "logging fills: changed");
                     told = fills;
                 }
-                if states.take(me.writer) == Some(State::Away) {
+                if let Some(State::Away(_)) = states.take(me.writer) {
                     belied.notify_one();
                 }
                 if let Some(ready) = ready.take() {
@@ -553,8 +556,8 @@ async fn send(
 }
 
 /// Tell the zone what this server is to say. That it is back is said again when it is
-/// `belied`: by one of its name that stopped only now, or by brokers that lost it. A
-/// snapshot from before would pass for a good one.
+/// `belied`: by one of its name that stopped only now, or by brokers that lost it. The
+/// snapshot of that "away" would pass for a good one.
 async fn announce(
     s: &impl Session,
     shared: &Shared,

@@ -244,7 +244,7 @@ impl Session for Conn {
     }
 
     async fn announce(&self, state: State) -> Result<()> {
-        self.write(Of::State, &[state.encode()])
+        self.write(Of::State, &state.encode())
     }
 
     async fn last(&self, of: Of) -> Result<Option<Vec<u8>>> {
