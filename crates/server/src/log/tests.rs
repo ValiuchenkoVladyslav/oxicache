@@ -568,6 +568,7 @@ fn a_snapshot_is_no_good_once_a_later_one_was_kept() {
 
     // Nor if that start fails before it serves, and keeps what it loaded once more.
     b.set("other", "1");
+    soon("sent", || b.log().outbox.len() == 0);
     let again = starting().follow(&cache(), from).unwrap().finish();
     assert_ne!(again, last, "it read on");
     let from = starting().check(Some(&again)).unwrap();
