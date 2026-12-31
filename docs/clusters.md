@@ -88,11 +88,12 @@ under that key. There are three logs:
 | state | which servers are away or back | the servers of that zone |
 
 Fills stay out of the general log, or zones would keep deleting each other's right copies. They are in the zone's log
-only for the server that is away: its own copy may be older than what a stand-in has stored meanwhile.
+only for the server that is away: its own copy may be older than what a stand-in has stored meanwhile. A server
+that has lost the brokers cannot hear who leaves, so until it is connected again it takes someone to be away.
 
 **Nothing waits for it.** A `set` or `del` is answered as soon as the server has made it. Its key goes into a queue in
 memory, where changes to the same key collapse into one. If the brokers are down the queue grows, and once it is full
-(64 MiB by default) further entries are dropped and counted.
+(64 MiB by default) further entries are dropped and counted. Fills get no more than half of it.
 
 **How none is missed.** A server remembers how far it has read. Every second, and before it uses a new connection, it
 compares that with what the broker has:

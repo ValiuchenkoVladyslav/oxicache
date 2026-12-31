@@ -111,6 +111,8 @@ pub async fn run<P: Provider>(p: &P, shared: &Shared, orders: watch::Receiver<Or
         loop {
             let Err(e) = session(p, shared, &orders).await;
             let was_up = shared.log.stats.up.swap(false, Relaxed);
+            // Who leaves from now on is not heard.
+            shared.log.fills.store(true, Relaxed);
             if was_up {
                 warn!("the invalidation log is lost, connecting again: {e}");
                 complained = Some(Instant::now());

@@ -253,7 +253,7 @@ impl Log {
         );
         one(
             "oxicache_log_logs_fills",
-            "Whether fills are logged, since a server of the zone is away",
+            "Whether fills are logged, since a server of the zone is away or may be",
             u64::from(self.logs_fills()),
         );
         one(

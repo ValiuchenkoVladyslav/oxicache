@@ -45,6 +45,8 @@ struct Keys {
     /// One after the other, as [`entry::push`] writes them, and with those that
     /// were removed.
     bytes: Vec<u8>,
+    /// How many bytes those that were removed take: at most half of them.
+    gone: usize,
     /// Where each starts, by its hash.
     starts: HashTable<u32>,
 }
@@ -66,7 +68,7 @@ impl Keys {
 
     /// Add `key`, which must not be here.
     fn add(&mut self, hash: u64, key: &[u8], hasher: &RandomState) {
-        let Self { bytes, starts } = self;
+        let Self { bytes, starts, .. } = self;
         let room = entry::len_of(key);
         if bytes.capacity() - bytes.len() < room {
             // Not twice as much: the cache would have that much less.
@@ -77,10 +79,20 @@ impl Keys {
         starts.insert_unique(hash, at, |&at| hash_of(hasher, at_start(bytes, at)));
     }
 
-    fn remove(&mut self, hash: u64, key: &[u8]) {
-        let Self { bytes, starts } = self;
-        if let Ok(found) = starts.find_entry(hash, |&at| at_start(bytes, at) == key) {
-            found.remove();
+    fn remove(&mut self, hash: u64, key: &[u8], hasher: &RandomState) {
+        let Self { bytes, starts, .. } = self;
+        let Ok(found) = starts.find_entry(hash, |&at| at_start(bytes, at) == key) else {
+            return;
+        };
+        found.remove();
+        self.gone += entry::len_of(key);
+        if self.gone > self.bytes.len() / 2 {
+            let mut left = Self::default();
+            left.bytes.reserve_exact(self.bytes.len() - self.gone);
+            for key in self.iter() {
+                left.add(hash_of(hasher, key), key, hasher);
+            }
+            *self = left;
         }
     }
 
@@ -93,6 +105,7 @@ impl Keys {
             *self = Self::default();
         } else {
             self.bytes.clear();
+            self.gone = 0;
             self.starts.clear();
         }
     }
@@ -179,7 +192,12 @@ impl Outbox {
         if sets.fresh[to as usize].has(hash, key) {
             return;
         }
-        if sets.full(key, self.most) {
+        // Half is for updates alone: a fill that is lost costs less.
+        let most = match to {
+            To::General => self.most,
+            To::Zone => self.most / 2,
+        };
+        if sets.full(key, most) {
             // One that is here is written all the same, late as it is.
             if !sets.late[to as usize].has(hash, key) {
                 self.dropped.fetch_add(1, Relaxed);
@@ -187,7 +205,7 @@ impl Outbox {
             return;
         }
         // It is a new one now.
-        sets.late[to as usize].remove(hash, key);
+        sets.late[to as usize].remove(hash, key, &self.hasher);
         sets.fresh[to as usize].add(hash, key, &self.hasher);
         drop(sets);
         self.wake();
@@ -499,6 +517,36 @@ mod tests {
         o.grow_late();
         late.iter().for_each(|key| o.put(To::General, key));
         assert_eq!((o.len(), o.dropped()), (kept, dropped));
+
+        // Fills do not take the room of updates.
+        let o = Outbox::new(bytes);
+        for i in 1000..1000 + 2 * most {
+            o.put(To::Zone, &key(i));
+        }
+        let fills = o.len();
+        assert!(fills <= most / 2 && fills > most * 4 / 10, "{fills}");
+        for i in 1000..1000 + 2 * most {
+            o.put(To::General, &key(i));
+        }
+        assert_eq!(o.len(), kept);
+    }
+
+    /// Brokers may take nothing for long while they are there otherwise.
+    #[test]
+    fn keys_that_are_late_again_and_again_take_no_more_room() {
+        let o = Outbox::new(256 << 10);
+        // Of these many are not changed again.
+        (0..500).for_each(|i| o.put(To::General, &key(i)));
+        for _ in 0..1000 {
+            o.grow_late();
+            (0..100).for_each(|i| o.put(To::General, &key(i)));
+            drop(o.take(To::General));
+        }
+        (500..1000).for_each(|i| o.put(To::General, &key(i)));
+        assert_eq!((o.len(), o.dropped()), (1000, 0));
+        o.grow_late();
+        let late: HashSet<_> = write_late(&o, To::General).into_iter().collect();
+        assert_eq!(late, (0..1000).map(key).collect());
     }
 
     /// Small as it may be, and long as the keys are.

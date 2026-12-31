@@ -50,6 +50,10 @@ const WRITE_MS: i32 = 8_000;
 /// How long a broker of this zone is read from before the leader is asked again
 /// which one that is, and how often who leads is looked up.
 const LOOK_AROUND: Duration = Duration::from_secs(10);
+/// A connection that was not written to for this long is not used again. Brokers
+/// close it after ten minutes, and what is between here and there may do so earlier
+/// without a word.
+const IDLE: Duration = Duration::from_secs(60);
 /// The most bytes of a batch: the keys sent at once, and what each has around it.
 const BATCH: usize = 512 << 10;
 const _: () = assert!(MOST_BYTES + MOST_KEYS * (Stamp::LEN + 16) < BATCH);
@@ -262,6 +266,18 @@ async fn metadata(conn: &mut Connection, names: &[String]) -> Result<MetadataRes
     conn.ask(&request).await
 }
 
+/// Where the brokers are.
+fn addresses(known: &MetadataResponse) -> HashMap<BrokerId, String> {
+    let brokers = known.brokers.iter().map(|b| {
+        let host = match b.host.contains(':') {
+            true => format!("[{}]", b.host),
+            false => b.host.to_string(),
+        };
+        (b.node_id, format!("{host}:{}", b.port))
+    });
+    brokers.collect()
+}
+
 fn place(t: &MetadataResponseTopic) -> Result<Place> {
     let name = t.name.as_ref().map_or("a topic", |n| n.as_str());
     if t.error_code != 0 {
@@ -290,8 +306,9 @@ impl Provider for Kafka<'_> {
         };
         let mut conn = self.enter(&access).await?;
         let names = Of::ALL.map(|of| self.names.of(of));
-        let known = loop {
+        let (known, brokers) = loop {
             let known = metadata(&mut conn, &names).await?;
+            let brokers = addresses(&known);
             let absent = known
                 .topics
                 .iter()
@@ -300,19 +317,16 @@ impl Provider for Kafka<'_> {
                 .filter_map(|t| t.name.as_ref().map(|n| n.as_str().to_string()))
                 .collect();
             if absent.is_empty() {
-                break known;
+                break (known, brokers);
             }
-            self.create(&mut conn, &absent).await?;
+            // With ZooKeeper, as before Kafka 4, no other broker takes this.
+            let controller = brokers.get(&known.controller_id);
+            let controller = controller.ok_or_else(|| missing("controller"))?;
+            let mut controller = Connection::open(controller, &access).await?;
+            self.create(&mut controller, &absent).await?;
             // Not every broker knows at once.
             sleep(Duration::from_millis(100)).await;
         };
-        let brokers = known.brokers.iter().map(|b| {
-            let host = match b.host.contains(':') {
-                true => format!("[{}]", b.host),
-                false => b.host.to_string(),
-            };
-            (b.node_id, format!("{host}:{}", b.port))
-        });
         let mut places = HashMap::new();
         for t in &known.topics {
             let name = t.name.as_ref().ok_or_else(|| missing("topic"))?;
@@ -320,7 +334,7 @@ impl Provider for Kafka<'_> {
         }
         self.check(&mut conn, &places).await?;
         Ok(Conn {
-            brokers: brokers.collect(),
+            brokers,
             places,
             access,
             names: self.names.clone(),
@@ -340,8 +354,9 @@ pub struct Conn {
     stamp: Stamp,
     /// To the broker that told who leads.
     guide: Mutex<Connection>,
-    /// To those that take entries, by log: made when first needed.
-    writers: [Mutex<Option<Connection>>; 3],
+    /// To those that take entries, by log, and since when they are idle: made when
+    /// needed.
+    writers: [Mutex<Option<(Connection, Instant)>>; 3],
 }
 
 impl Conn {
@@ -366,9 +381,13 @@ impl Conn {
             Of::State => &self.writers[2],
         };
         let mut writer = writer.lock().await;
-        let conn = match &mut *writer {
+        writer.take_if(|(_, idle)| idle.elapsed() > IDLE);
+        let (conn, idle) = match &mut *writer {
             Some(c) => c,
-            none => none.insert(self.open(self.place(&name)?.leader).await?),
+            none => {
+                let conn = self.open(self.place(&name)?.leader).await?;
+                none.insert((conn, Instant::now()))
+            }
         };
         let records = records::encode(records, (now() / MS) as i64);
         let partition = PartitionProduceData::default().with_records(Some(records));
@@ -380,6 +399,7 @@ impl Conn {
             .with_timeout_ms(WRITE_MS)
             .with_topic_data(vec![data]);
         let answer = conn.ask(&request).await?;
+        *idle = Instant::now();
         let partition = answer.responses.first();
         let partition = partition.and_then(|t| t.partition_responses.first());
         match partition.ok_or_else(|| missing("partition"))?.error_code {
@@ -628,5 +648,181 @@ impl Reading for Reader {
         sink: &mut impl FnMut(u64, &[u8]),
     ) -> Result<bool> {
         self.fetch(mark, sink).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use bytes::{BufMut, BytesMut};
+    use kafka_protocol::messages::api_versions_response::ApiVersion;
+    use kafka_protocol::messages::metadata_response::MetadataResponseBroker;
+    use kafka_protocol::messages::produce_response::{
+        PartitionProduceResponse, TopicProduceResponse,
+    };
+    use kafka_protocol::messages::{
+        ApiKey, ApiVersionsResponse, ProduceResponse, RequestHeader, ResponseHeader,
+    };
+    use kafka_protocol::protocol::{Encodable, HeaderVersion, decode_request_header_from_buffer};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::mpsc;
+
+    use super::*;
+
+    /// Two brokers without topics, of which the second is the controller.
+    struct Brokers {
+        ports: [u16; 2],
+        /// By number, who was asked to create topics.
+        creates: mpsc::UnboundedReceiver<usize>,
+    }
+
+    impl Brokers {
+        async fn start() -> Self {
+            let listeners = [
+                TcpListener::bind("127.0.0.1:0").await.unwrap(),
+                TcpListener::bind("127.0.0.1:0").await.unwrap(),
+            ];
+            let ports = [0, 1].map(|i: usize| listeners[i].local_addr().unwrap().port());
+            let (asked, creates) = mpsc::unbounded_channel();
+            for (i, l) in listeners.into_iter().enumerate() {
+                let asked = asked.clone();
+                tokio::spawn(async move {
+                    while let Ok((to, _)) = l.accept().await {
+                        tokio::spawn(serve(to, i, ports, asked.clone()));
+                    }
+                });
+            }
+            Self { ports, creates }
+        }
+    }
+
+    /// Answer as a broker does. It hangs up once something was written.
+    async fn serve(
+        mut to: TcpStream,
+        i: usize,
+        ports: [u16; 2],
+        asked: mpsc::UnboundedSender<usize>,
+    ) -> std::io::Result<()> {
+        fn encode<T: Encodable + HeaderVersion>(to: &RequestHeader, body: &T) -> BytesMut {
+            let version = to.request_api_version;
+            let head = ResponseHeader::default().with_correlation_id(to.correlation_id);
+            let mut b = BytesMut::new();
+            head.encode(&mut b, T::header_version(version)).unwrap();
+            body.encode(&mut b, version).unwrap();
+            b
+        }
+        loop {
+            let mut b = BytesMut::zeroed(to.read_i32().await? as usize);
+            to.read_exact(&mut b).await?;
+            let head = decode_request_header_from_buffer(&mut b.freeze()).unwrap();
+            let api = ApiKey::try_from(head.request_api_key).unwrap();
+            let answer = match api {
+                ApiKey::ApiVersions => {
+                    let all = (0..100).map(|key| {
+                        let api = ApiVersion::default().with_api_key(key);
+                        api.with_max_version(99)
+                    });
+                    encode(
+                        &head,
+                        &ApiVersionsResponse::default().with_api_keys(all.collect()),
+                    )
+                }
+                ApiKey::Metadata => {
+                    let brokers = [0, 1].map(|i: usize| {
+                        MetadataResponseBroker::default()
+                            .with_node_id(BrokerId(i as i32))
+                            .with_host("127.0.0.1".into())
+                            .with_port(ports[i].into())
+                    });
+                    let absent = MetadataResponseTopic::default()
+                        .with_name(Some(topic("t-general")))
+                        .with_error_code(UNKNOWN_TOPIC);
+                    let known = MetadataResponse::default()
+                        .with_brokers(brokers.into())
+                        .with_controller_id(BrokerId(1))
+                        .with_topics(vec![absent]);
+                    encode(&head, &known)
+                }
+                ApiKey::Produce => {
+                    let partition = PartitionProduceResponse::default();
+                    let topic = TopicProduceResponse::default();
+                    let topic = topic.with_partition_responses(vec![partition]);
+                    encode(
+                        &head,
+                        &ProduceResponse::default().with_responses(vec![topic]),
+                    )
+                }
+                ApiKey::CreateTopics => {
+                    let _ = asked.send(i);
+                    return Ok(());
+                }
+                other => panic!("{other:?}"),
+            };
+            let mut b = BytesMut::new();
+            b.put_i32(answer.len() as i32);
+            b.extend_from_slice(&answer);
+            to.write_all(&b).await?;
+            if api == ApiKey::Produce {
+                return Ok(());
+            }
+        }
+    }
+
+    /// A broker ends a connection that nothing was written to for ten minutes. That
+    /// is no failure.
+    #[tokio::test]
+    async fn an_idle_connection_is_not_written_to() {
+        let at = format!("127.0.0.1:{}", Brokers::start().await.ports[0]);
+        let access = Access {
+            tls: None,
+            login: None,
+        };
+        let names = Names::new("t", "z").unwrap();
+        let place = Place {
+            leader: BrokerId(0),
+            epoch: 0,
+            partitions: 1,
+            replicas: 1,
+        };
+        let conn = Conn {
+            brokers: [(BrokerId(0), at.clone())].into(),
+            places: Of::ALL.map(|of| (names.of(of), place)).into(),
+            guide: Mutex::new(Connection::open(&at, &access).await.unwrap()),
+            access,
+            names,
+            stamp: Stamp::new("a", "z"),
+            writers: Default::default(),
+        };
+        for of in Of::ALL {
+            let write = || conn.write(of, [(vec![1], vec![])].into_iter());
+            write().await.unwrap();
+            for writer in &conn.writers {
+                if let Some((_, idle)) = &mut *writer.lock().await {
+                    *idle = Instant::now().checked_sub(2 * IDLE).unwrap();
+                }
+            }
+            write().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn the_controller_creates_topics() {
+        let mut brokers = Brokers::start().await;
+        let names = Names::new("t", "z").unwrap();
+        let at = Cluster {
+            servers: vec![format!("127.0.0.1:{}", brokers.ports[0])],
+            tls: None,
+            login: None,
+        };
+        let settings = Settings {
+            broker: super::super::Broker::Kafka(at.clone()),
+            prefix: "t".into(),
+            replicas: 2,
+            queue: 1,
+            retention: super::super::RETENTION,
+        };
+        let kafka = Kafka::new(&at, &names, &settings, Stamp::new("a", "z"));
+        assert!(kafka.connect().await.is_err(), "it hangs up");
+        assert_eq!(brokers.creates.recv().await, Some(1));
     }
 }
