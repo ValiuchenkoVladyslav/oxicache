@@ -392,14 +392,16 @@ async fn run() -> Result<()> {
     let addrs: Vec<String> = if socket {
         vec![args.addr.clone()]
     } else {
-        let found = tokio::net::lookup_host(&args.addr).await?;
+        let found = tokio::net::lookup_host(&args.addr).await;
+        let found = found.map_err(|e| format!("{}: {e}", args.addr))?;
         found.map(|a| a.to_string()).collect()
     };
     if addrs.is_empty() {
         return Err(format!("{}: no address", args.addr).into());
     }
     let tls = tls_for(host, args.tls_ca.as_deref())?;
-    let (addr, client) = connect_any(&addrs, tls.as_ref(), token).await?;
+    let connected = connect_any(&addrs, tls.as_ref(), token).await;
+    let (addr, client) = connected.map_err(|e| format!("{}: {e}", args.addr))?;
     match args.cmd {
         Cmd::Get { keys } => {
             on_keys(

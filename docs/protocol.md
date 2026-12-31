@@ -447,7 +447,9 @@ on a known path is 405. No content type is
 declared on either side but for `/metrics`; neither reads one.
 
 There is no `AUTH` op here. Every request except `/health` carries `Authorization: Bearer
-<token>`, checked the same way per request. Every response sent before the token has been
+<token>`, checked the same way per request. A header cannot carry every token that `AUTH` can: a
+server with an HTTP listener does not start with one that has control characters other than tabs, or
+a space at either end. Every response sent before the token has been
 verified — `/health`, 401, 404, 405 — carries `Connection: close`, so an unauthenticated peer
 never gets to keep a connection alive. Otherwise keep-alive is on, and pipelined requests are
 answered in order. The idle timeout bounds the wait for each request head (counted from the

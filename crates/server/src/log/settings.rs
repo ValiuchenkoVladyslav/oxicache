@@ -27,6 +27,7 @@ pub struct Args {
     #[arg(
         long = "log",
         env = "OXICACHE_LOG",
+        hide_env_values = true,
         value_name = "URL",
         value_parser = Untold
     )]

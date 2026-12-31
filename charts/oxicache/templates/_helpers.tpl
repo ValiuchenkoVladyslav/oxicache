@@ -1,7 +1,9 @@
-{{/* A release's name may have dots, a Service's may not. */}}
+{{/* A release's name may have dots or start with a digit, a Service's may not. */}}
 {{- define "oxicache.fullname" -}}
 {{- $release := .Release.Name | replace "." "-" -}}
-{{- if contains .Chart.Name $release -}}
+{{- if regexMatch "^[0-9]" $release -}}
+{{- printf "%s-%s" .Chart.Name $release | trunc 40 | trimAll "-" -}}
+{{- else if contains .Chart.Name $release -}}
 {{- $release | trunc 40 | trimAll "-" -}}
 {{- else -}}
 {{- printf "%s-%s" $release .Chart.Name | trunc 40 | trimAll "-" -}}

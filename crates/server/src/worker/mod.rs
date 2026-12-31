@@ -101,6 +101,8 @@ const DRY_MAX: Duration = Duration::from_millis(50);
 /// How often a busy worker has the process's memory looked at
 /// ([`oxicache_core::measure`]).
 const MEASURE_EVERY: Duration = Duration::from_millis(2);
+/// How long a worker that finds no memory for its ring tries again.
+const RING_PATIENCE: Duration = Duration::from_secs(1);
 /// How often idle provided buffers are given back (see [`BufRing::trim`]).
 const TRIM_EVERY: Duration = Duration::from_secs(1);
 /// Input kept while answers are being written is capped here: past it the
@@ -340,7 +342,7 @@ impl Workers {
                 .spawn(move || {
                     #[cfg(test)]
                     PROBE.set(Some(peers.probe.clone()));
-                    match Worker::new(i, peers, recv_buf) {
+                    match Worker::patiently(i, &peers, recv_buf) {
                         Ok(mut w) => {
                             let _ = tx.send(Ok(()));
                             drop(tx);
@@ -775,6 +777,22 @@ fn make_room(guard: &mut Guard) {
 }
 
 impl Worker {
+    /// [`new`](Self::new), and again for a while if it finds no memory: the kernel
+    /// counts the rings of a server that ended towards the limit on locked memory
+    /// for some 10 to 50 ms more, and one that is started at once may find no room
+    /// beside them.
+    fn patiently(index: usize, peers: &Arc<Peers>, recv_buf: usize) -> io::Result<Self> {
+        let end = Instant::now() + RING_PATIENCE;
+        loop {
+            match Self::new(index, peers.clone(), recv_buf) {
+                Err(e) if e.kind() == io::ErrorKind::OutOfMemory && Instant::now() < end => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                made => return made,
+            }
+        }
+    }
+
     fn new(index: usize, peers: Arc<Peers>, recv_buf: usize) -> io::Result<Self> {
         let ring = Ring::new()?;
         let bufs = BufRing::new(&ring, 0, RECV_BUFS, recv_buf, RECV_QUEUED)?;

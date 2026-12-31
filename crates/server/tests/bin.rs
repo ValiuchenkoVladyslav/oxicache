@@ -293,6 +293,28 @@ fn a_snapshot_keeps_the_cache_across_a_restart() {
     }
 }
 
+/// One that is stopped while it looks for its log leaves the file to the next.
+#[test]
+fn a_server_stopped_before_it_served_keeps_its_snapshot() {
+    let dir = scratch(env!("CARGO_TARGET_TMPDIR"), "unserved");
+    let file = dir.join("snapshot");
+    let env = [
+        ("OXICACHE_TCP_ADDR", "127.0.0.1:0"),
+        ("OXICACHE_TOKEN", "t"),
+        ("OXICACHE_CAPACITY", "1M"),
+        ("OXICACHE_SNAPSHOT", file.to_str().unwrap()),
+        ("OXICACHE_LOG", "nats://127.0.0.1:1"),
+    ];
+    assert!(start(&env[..4]).interrupt().0);
+    let had = std::fs::read(&file).unwrap();
+    let mut r = spawn(cmd(&[], &env));
+    r.log_until("holding the snapshot file");
+    let (ok, log) = r.signal("TERM");
+    assert!(ok && !log.contains("cache ready"), "{log}");
+    assert!(std::fs::read(&file).is_ok_and(|has| has == had), "{log}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A snapshot that an older version left is as good as none, and goes.
 #[test]
 fn a_snapshot_of_another_version_is_not_loaded() {
@@ -326,9 +348,13 @@ fn the_log_needs_all_its_settings() {
     refused(&and(&["--log-user", "u"]), "--log-password");
     refused(&and(&["--log-replicas", "0"]), "--log-replicas");
     // Nor is one for the help.
-    let out = cmd(&["--help"], &[("OXICACHE_LOG_PASSWORD", "hunter2")]);
-    let out = { out }.output().unwrap();
-    assert!(!String::from_utf8_lossy(&out.stdout).contains("hunter2"));
+    for env in [
+        ("OXICACHE_LOG_PASSWORD", "hunter2"),
+        ("OXICACHE_LOG", "nats://u:hunter2@a:1"),
+    ] {
+        let out = cmd(&["--help"], &[env]).output().unwrap();
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("hunter2"));
+    }
 
     let fails = |more: &[&'static str], what: &str| {
         let err = fails(&args(&and(more)), &[("OXICACHE_TCP_ADDR", "127.0.0.1:0")]);
@@ -611,6 +637,22 @@ fn a_token_is_as_long_as_auth_takes() {
     assert_eq!(status, Status::NotFound);
     let err = fails(&[], &[("OXICACHE_TOKEN", &format!("{token}t"))]);
     assert_eq!(err, "Error: the token must be 1 to 4096 bytes\n");
+}
+
+/// Such as from a file that ends in a line end. Every request would be refused.
+#[test]
+fn a_token_that_no_header_can_carry_is_refused_with_http() {
+    let http = ("OXICACHE_HTTP_ADDR", "127.0.0.1:0");
+    // No address of this machine: one that is not refused fails all the same.
+    let nowhere = ("OXICACHE_TCP_ADDR", "192.0.2.1:1");
+    for token in ["t\n", "t ", " t", "t\r", "a\tb\u{1}"] {
+        let err = fails(&[], &[("OXICACHE_TOKEN", token), http, nowhere]);
+        assert!(err.contains("cannot be sent over HTTP"), "{token:?}: {err}");
+        let r = start(&[("OXICACHE_TOKEN", token)]);
+        let (_c, status, _) = get_as(r.addr, token.as_bytes(), b"k");
+        assert_eq!(status, Status::NotFound);
+    }
+    start(&[("OXICACHE_TOKEN", "a\tb é"), http]);
 }
 
 /// Told to every client that authenticates, and in the log.
@@ -945,24 +987,55 @@ fn refuse(c: &mut Command, calls: &[libc::c_long], errno: libc::c_int) {
     }
 }
 
-/// Rings that go over the limit on locked memory, which newer kernels count
-/// them towards, are not reported as a machine without memory.
-#[test]
-fn a_limit_on_locked_memory_is_named() {
+/// A server that may lock no memory for its rings, which newer kernels count
+/// towards that limit; `hard` is what the limit can be raised to.
+fn without_locked_memory(hard: u64) -> Command {
     let args = ["--token", "t", "--tcp-addr", "127.0.0.1:0"];
     let mut c = cmd(&args, &[("OXICACHE_CAPACITY", "1M")]);
-    // SAFETY: the calls are async-signal-safe.
+    // SAFETY: the call is async-signal-safe.
     unsafe {
         c.pre_exec(|| {
-            // Ends the server on a kernel that does not count them.
-            libc::alarm(3);
             // Which root would be exempt by; nobody else has it to lose.
             const CAP_IPC_LOCK: libc::c_ulong = 14;
             libc::prctl(libc::PR_CAPBSET_DROP, CAP_IPC_LOCK, 0, 0, 0);
             Ok(())
         });
     }
-    limit(&mut c, libc::RLIMIT_MEMLOCK, 0, 0);
+    limit(&mut c, libc::RLIMIT_MEMLOCK, 0, hard);
+    c
+}
+
+/// The rings of a server that ended are counted a moment longer than it runs.
+#[test]
+fn locked_memory_that_comes_free_soon_is_waited_for() {
+    let mut l = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `l` is a live rlimit.
+    assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut l) }, 0);
+    let mut r = spawn(without_locked_memory(l.rlim_max));
+    std::thread::sleep(Duration::from_millis(200));
+    l.rlim_cur = l.rlim_max;
+    let pid = r.child.id().cast_signed();
+    // SAFETY: as above, and no old limit is asked for.
+    let raised = unsafe { libc::prlimit(pid, libc::RLIMIT_MEMLOCK, &l, std::ptr::null_mut()) };
+    assert_eq!(raised, 0);
+    r.listening("tcp");
+}
+
+/// Rings that go over that limit are not reported as a machine without memory.
+#[test]
+fn a_limit_on_locked_memory_is_named() {
+    let mut c = without_locked_memory(0);
+    // SAFETY: the call is async-signal-safe.
+    unsafe {
+        c.pre_exec(|| {
+            // Ends the server on a kernel that does not count them.
+            libc::alarm(5);
+            Ok(())
+        });
+    }
     let out = c.output().unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     if let Some(code) = out.status.code() {

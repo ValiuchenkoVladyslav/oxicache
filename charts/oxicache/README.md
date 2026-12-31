@@ -52,7 +52,8 @@ _oxicache._tcp.cache-oxicache-eu-1b.prod.svc.cluster.local
   until the connection ends, and once they come to nearly all of the `capacity`, they go over it.
 - **The log.** With Kafka, servers read from the broker in their own zone if it is
   [set up for that](../../README.md#the-invalidation-log). The first server that starts creates the streams or
-  topics, with `log.replicas` replicas: for a single broker, set that to 1.
+  topics, with `log.replicas` replicas: for a single broker, set that to 1. Releases that use the same brokers
+  need a `log.prefix` each, or they delete each other's keys.
 - **More servers.** `replicas` can change at any time. The keys that move to another server are missed
   once, in all zones at the same time.
 - **Fewer servers.** With a log, take servers away whenever you like. Without one, wait first for about as long

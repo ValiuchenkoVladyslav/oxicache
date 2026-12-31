@@ -50,8 +50,9 @@ log:
   # Some of the brokers: `nats://nats-0.nats:4222,nats-1.nats:4222`, or `kafka://`.
   # With TLS it is `nats+tls://` or `kafka+tls://`.
   url: ""
-  # What the names of the streams or topics start with. To change it, or to go to
-  # other brokers, see "Upgrades" in the README.
+  # What the names of the streams or topics start with. Releases that use the same
+  # brokers need one each, or they delete each other's keys. To change it, or to go
+  # to other brokers, see "Upgrades" in the README.
   prefix: oxicache
   # On how many brokers the servers keep the logs that they create.
   replicas: 3
