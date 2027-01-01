@@ -5,10 +5,12 @@
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
+use common::{peak, resident};
 use oxicache_core::{Cache, spawn_crawler};
+
+mod common;
 
 const MIB: usize = 1 << 20;
 const CAPACITY: usize = 48 * MIB;
@@ -18,36 +20,11 @@ fn cache() -> Arc<Cache> {
     Arc::new(Cache::new(n(CAPACITY), n(2)))
 }
 
-fn resident() -> usize {
-    let statm = std::fs::read_to_string("/proc/self/statm").unwrap();
-    let pages: usize = statm.split_whitespace().nth(1).unwrap().parse().unwrap();
-    // SAFETY: takes no pointers.
-    pages * unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize
-}
-
 fn fill(c: &Cache, bytes: usize, len: usize) {
     let value = vec![7; len];
     for i in 0..(bytes / len) as u32 {
         c.set(&i.to_le_bytes(), &value).unwrap();
     }
-}
-
-/// The most the process has resident while `write` runs.
-fn peak(write: impl FnOnce()) -> usize {
-    let done = AtomicBool::new(false);
-    std::thread::scope(|s| {
-        let watch = s.spawn(|| {
-            let mut most = 0;
-            while !done.load(Relaxed) {
-                most = most.max(resident());
-                std::thread::sleep(Duration::from_micros(200));
-            }
-            most
-        });
-        write();
-        done.store(true, Relaxed);
-        watch.join().unwrap()
-    })
 }
 
 #[test]
@@ -75,7 +52,7 @@ fn each_keeps_its_entries_and_the_last_its_capacity() {
     loop {
         std::thread::sleep(Duration::from_millis(600));
         // Small values give way to large ones, at once.
-        let most = peak(|| {
+        let most = peak(resident, || {
             fill(&second, CAPACITY / 2, 40);
             fill(&second, 2 * CAPACITY, 512 << 10);
         });

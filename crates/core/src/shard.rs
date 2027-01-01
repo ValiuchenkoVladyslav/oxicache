@@ -3089,7 +3089,8 @@ impl Shard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::epoch;
+    use crate::{epoch, tests::random};
+    use std::ops::Range;
     use std::sync::atomic::AtomicBool;
 
     fn h(k: &[u8]) -> u64 {
@@ -3103,12 +3104,28 @@ mod tests {
         format!("key-{i:06}").into_bytes()
     }
 
+    /// A shard that `n` of these entries, of 100 bytes, fill.
+    fn room_for(n: usize) -> Shard {
+        Shard::new(n * cost_of(10, 100))
+    }
+
     fn set(s: &Shard, i: usize, vlen: usize) {
         set_ttl(s, i, vlen, 0, 1);
     }
 
-    fn set_all(s: &Shard, keys: std::ops::Range<usize>, vlen: usize) {
+    /// `set` with a deadline at clock reading `ms`.
+    fn set_ttl(s: &Shard, i: usize, vlen: usize, deadline: u64, ms: u64) {
+        let (k, v) = (key(i), vec![0; vlen]);
+        s.set(&k, &v, h(&k), deadline, || ms, &epoch::pin());
+    }
+
+    fn set_all(s: &Shard, keys: Range<usize>, vlen: usize) {
         keys.for_each(|i| set(s, i, vlen));
+    }
+
+    /// [`set_ttl`] of these keys, with 100 bytes each.
+    fn set_all_ttl(s: &Shard, keys: Range<usize>, deadline: u64, ms: u64) {
+        keys.for_each(|i| set_ttl(s, i, 100, deadline, ms));
     }
 
     fn get(s: &Shard, k: &[u8]) -> Option<Vec<u8>> {
@@ -3143,6 +3160,17 @@ mod tests {
     fn queue_of(s: &Shard, i: usize) -> Option<u8> {
         let g = epoch::pin();
         entry(s, i, &g).map(|e| e.queue())
+    }
+
+    /// How many entries have expired and been evicted.
+    fn gone(s: &Shard) -> (u64, u64) {
+        let n = &s.stats;
+        (n.expired.load(Relaxed), n.evictions.load(Relaxed))
+    }
+
+    /// The keys in a queue, in its order.
+    fn keys_in(fifo: &Fifo) -> Vec<Vec<u8>> {
+        fifo.iter().map(|e| e.key().to_vec()).collect()
     }
 
     /// Live entries found by walking the queues, after checking that each
@@ -3199,11 +3227,7 @@ mod tests {
         assert!(s.get(hash, &k, &g).is_none());
         assert_eq!(walk(&s.q.lock()), 0);
         assert_eq!(s.index.ghosts(), [0, 0]);
-        let stats = &s.stats;
-        assert_eq!(
-            (stats.expired.load(Relaxed), stats.evictions.load(Relaxed)),
-            (1, 0)
-        );
+        assert_eq!(gone(&s), (1, 0));
     }
 
     /// Writes and deletes made a run at a time in one hold of the mutex
@@ -3213,20 +3237,14 @@ mod tests {
     fn runs_of_writes_and_deletes_match_single_ones() {
         let (a, b) = (Shard::new(200 << 10), Shard::new(200 << 10));
         let g = epoch::pin();
-        let mut rng = 0x2545_F491_4F6C_DD1Du64;
-        let mut next = move || {
-            rng ^= rng << 13;
-            rng ^= rng >> 7;
-            rng ^= rng << 17;
-            rng
-        };
+        let mut next = random(0x2545_F491_4F6C_DD1D);
         let value = [7u8; 300];
         let (mut ms, mut taken) = (1, 0);
         for round in 0..600 {
             let run: Vec<(usize, usize, u64)> = (0..20)
                 .map(|_| {
                     let r = next();
-                    let deadline = if r % 7 == 0 { ms + 5_000 } else { 0 };
+                    let deadline = if r.is_multiple_of(7) { ms + 5_000 } else { 0 };
                     (
                         (r % 3_000) as usize,
                         50 + (r >> 20) as usize % 250,
@@ -3287,14 +3305,10 @@ mod tests {
             }
             ms += 100;
         }
-        assert!(a.stats.evictions.load(Relaxed) > 1_000);
-        assert!(a.stats.expired.load(Relaxed) > 0);
+        let (expired, evicted) = gone(&a);
+        assert!(expired > 0 && evicted > 1_000, "{expired}, {evicted}");
         assert!(taken > 0, "some GETDELs found their key");
-        assert_eq!(
-            a.stats.evictions.load(Relaxed),
-            b.stats.evictions.load(Relaxed)
-        );
-        assert_eq!(a.stats.expired.load(Relaxed), b.stats.expired.load(Relaxed));
+        assert_eq!(gone(&b), (expired, evicted));
         assert_eq!(walk(&a.q.lock()), walk(&b.q.lock()));
         assert_eq!(a.used_bytes(), b.used_bytes());
         for i in 0..3_000 {
@@ -3424,15 +3438,14 @@ mod tests {
         set_ttl(&s, 0, 10, 10, 1);
         assert!(s.getdel(h(&key(0)), &key(0), || 10, &g).0.is_none());
         assert_eq!(s.len(), 0);
-        assert_eq!(s.stats.expired.load(Relaxed), 1);
+        assert_eq!(gone(&s), (1, 0));
     }
 
     #[test]
     fn respects_capacity() {
-        let cap = 100 * cost_of(10, 100);
-        let s = Shard::new(cap);
+        let s = room_for(100);
         set_all(&s, 0..1000, 100);
-        assert!(s.used_bytes() <= cap);
+        assert!(s.used_bytes() <= 100 * cost_of(10, 100));
         assert!(s.len() <= 100 && s.len() >= 90);
         assert!(get(&s, &key(999)).is_some());
         assert!(get(&s, &key(0)).is_none());
@@ -3443,8 +3456,7 @@ mod tests {
     /// keep being moved on there.
     #[test]
     fn keys_read_through_a_scan_stay() {
-        let cap = 100 * cost_of(10, 100);
-        let s = Shard::new(cap);
+        let s = room_for(100);
         set_all(&s, 0..10, 100);
         for i in 10..5000 {
             set(&s, i, 100);
@@ -3552,7 +3564,7 @@ mod tests {
     /// written, however few the shard holds.
     #[test]
     fn two_hits_count_in_a_shard_of_three() {
-        let s = Shard::new(3 * cost_of(10, 100));
+        let s = room_for(3);
         let mut kept = 0;
         for i in 0..200 {
             set(&s, i, 100);
@@ -3571,7 +3583,7 @@ mod tests {
     #[test]
     fn youth_follows_a_queue_that_shrinks() {
         let small = cost_of(10, 100);
-        let s = Shard::new(40 * small);
+        let s = room_for(40);
         set_all(&s, 0..40, 100);
         assert!((31..40).all(|i| state_of(&s, i) == YOUNG));
         // One large value takes the room of half the queue.
@@ -3593,20 +3605,12 @@ mod tests {
     #[test]
     fn overwrites_and_deletes_leave_no_dead_entries() {
         let n = 1000;
-        let s = Shard::new(n * cost_of(10, 100));
+        let s = room_for(n);
         set_all(&s, 0..n, 100);
-        let order = |s: &Shard| -> Vec<Vec<u8>> {
-            let q = s.q.lock();
-            let recent = &q.fifo[RECENT as usize];
-            recent.iter().map(|e| e.key().to_vec()).collect()
-        };
-        let before = order(&s);
-        for round in 0..20 {
-            for i in 0..n {
-                set(&s, i, 100 - round);
-            }
-        }
-        assert_eq!(order(&s), before);
+        let order = || keys_in(&s.q.lock().fifo[RECENT as usize]);
+        let before = order();
+        (81..=100).rev().for_each(|len| set_all(&s, 0..n, len));
+        assert_eq!(order(), before);
         for i in (0..n).step_by(3) {
             assert!(del(&s, &key(i)));
         }
@@ -3624,7 +3628,7 @@ mod tests {
     #[test]
     fn an_overwrite_whose_slot_was_popped_joins_the_back() {
         let small = cost_of(10, 100);
-        let s = Shard::new(10 * small);
+        let s = room_for(10);
         set_all(&s, 0..10, 100);
         set(&s, 0, 5 * 100);
         assert_eq!(get(&s, &key(0)).map(|v| v.len()), Some(500));
@@ -3640,8 +3644,7 @@ mod tests {
     /// never skipped.
     #[test]
     fn compaction_keeps_the_young_young() {
-        let cost = cost_of(10, 100);
-        let s = Shard::new(800 * cost);
+        let s = room_for(800);
         let flags = |i: usize| state_of(&s, i);
         set_all(&s, 0..600, 100);
         // The second oldest of the young entries.
@@ -3680,8 +3683,7 @@ mod tests {
     #[test]
     fn one_hit_entries_wait_for_evidence() {
         let n = 4 * YOUTH;
-        let cap = n * cost_of(10, 100);
-        let s = Shard::new(cap);
+        let s = room_for(n);
         for i in 0..n {
             set(&s, i, 100);
             if i % 2 == 0 {
@@ -3750,7 +3752,7 @@ mod tests {
     /// a place in FREQUENT.
     #[test]
     fn one_hit_admission_is_earned() {
-        let s = Shard::new(2000 * cost_of(10, 100));
+        let s = room_for(2000);
         let mut written = Vec::new();
         for k in 0..3000 {
             write_then_read(&s, &mut written, k);
@@ -3777,7 +3779,7 @@ mod tests {
     /// that stops.
     #[test]
     fn one_hit_admission_is_lost() {
-        let s = Shard::new(2000 * cost_of(10, 100));
+        let s = room_for(2000);
         s.q.lock().admit_once = true;
         let mut written = Vec::new();
         for k in 0..2200 {
@@ -3797,7 +3799,7 @@ mod tests {
     /// A shard of 100 entries, all new and in RECENT, then ten more
     /// writes after key 0 was hit twice.
     fn ten_past_full() -> Shard {
-        let s = Shard::new(100 * cost_of(10, 100));
+        let s = room_for(100);
         set_all(&s, 0..100, 100);
         assert!((0..100).all(|i| queue_of(&s, i) == Some(RECENT)));
         hit(&s, 0);
@@ -3821,8 +3823,7 @@ mod tests {
     /// whether or not the index still holds its ghost.
     #[test]
     fn an_old_ghost_counts_for_nothing() {
-        let cap = 100 * cost_of(10, 100);
-        let s = Shard::new(cap);
+        let s = room_for(100);
         set_all(&s, 0..300, 100);
         // 200 evictions, and the index still holds most of their ghosts:
         // more than the shard has entries.
@@ -3868,12 +3869,11 @@ mod tests {
             assert_eq!(queue_of(&s, i), Some(RECENT));
         }
 
-        let s = Shard::new(10 * cost_of(10, 100));
+        let s = room_for(10);
         set_ttl(&s, 0, 100, 10, 1);
         set_all(&s, 1..10, 100);
         set_ttl(&s, 10, 100, 0, 20);
-        assert_eq!(s.stats.expired.load(Relaxed), 1);
-        assert_eq!(s.stats.evictions.load(Relaxed), 0);
+        assert_eq!(gone(&s), (1, 0));
         assert_eq!(s.index.ghosts(), [0, 0]);
     }
 
@@ -3882,13 +3882,13 @@ mod tests {
     #[test]
     fn a_write_makes_room_beyond_the_expired_tails() {
         let cost = cost_of(10, 100);
-        let s = Shard::new(10 * cost);
+        let s = room_for(10);
         set_ttl(&s, 0, 100, 10, 1);
         set_all(&s, 1..10, 100);
         set_ttl(&s, 99, 3 * cost, 0, 20);
         assert!(s.used_bytes() <= 10 * cost, "{}", s.used_bytes());
-        assert_eq!(s.stats.expired.load(Relaxed), 1);
-        assert!(s.stats.evictions.load(Relaxed) >= 2);
+        let (expired, evicted) = gone(&s);
+        assert!(expired == 1 && evicted >= 2, "{expired}, {evicted}");
         assert!(get(&s, &key(99)).is_some());
     }
 
@@ -3941,8 +3941,7 @@ mod tests {
     #[test]
     fn a_sweep_is_bounded() {
         let n = 4 * SWEEP_MAX;
-        let cap = n * cost_of(10, 100);
-        let s = Shard::new(cap);
+        let s = room_for(n);
         set_all(&s, 0..n, 100);
         // The newest `YOUTH` are young, and stay one hit short.
         for i in 0..n {
@@ -3951,7 +3950,7 @@ mod tests {
         }
         set(&s, n, 100);
         assert_eq!(s.len(), n);
-        assert_eq!(s.stats.evictions.load(Relaxed), 1);
+        assert_eq!(gone(&s), (0, 1));
         let still = (0..n)
             .filter(|&i| queue_of(&s, i).is_some() && state_of(&s, i) & REFERENCED != 0)
             .count();
@@ -3965,7 +3964,7 @@ mod tests {
     #[test]
     fn a_one_hit_entry_evicted_at_the_sweep_bound_is_tallied() {
         let n = SWEEP_MAX + 2 * YOUTH;
-        let s = Shard::new(n * cost_of(10, 100));
+        let s = room_for(n);
         set_all(&s, 0..n, 100);
         for i in 0..=SWEEP_MAX {
             hit(&s, i);
@@ -3990,17 +3989,15 @@ mod tests {
     /// again only after it has given them up.)
     #[test]
     fn a_sliding_working_set_that_fits_is_never_evicted() {
-        let (window, cost) = (500, cost_of(10, 100));
-        let s = Shard::new(2 * window * cost);
-        let mut seed = 7u64;
+        let window = 500;
+        let s = room_for(2 * window);
+        let mut next = random(7);
         let mut misses = 0;
         let requests = 200_000;
         for i in 0..requests {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
+            let r = next();
             // Skewed towards the keys about to leave the window.
-            let rank = (seed % window as u64).min((seed >> 32) % window as u64) as usize;
+            let rank = (r % window as u64).min((r >> 32) % window as u64) as usize;
             let k = i / 8 + rank;
             if !hit(&s, k) {
                 misses += 1;
@@ -4024,7 +4021,7 @@ mod tests {
     /// full of keys (`10_000..`) that are no longer read, and next to no
     /// RECENT.
     fn after_a_skewed_phase(n: usize) -> Shard {
-        let s = Shard::new(n * cost_of(10, 100));
+        let s = room_for(n);
         for i in 0..n {
             set(&s, 10_000 + i, 100);
         }
@@ -4070,7 +4067,7 @@ mod tests {
     #[test]
     fn witnesses_are_taken_apart_and_kept_for_one_turn_of_the_shard() {
         let n = 1000;
-        let s = Shard::new(n * cost_of(10, 100));
+        let s = room_for(n);
         let mut next = 0;
         let mut after = |evictions: u64| {
             while s.q.lock().recent_evictions < evictions {
@@ -4098,7 +4095,7 @@ mod tests {
     #[test]
     fn a_cycle_takes_witnesses_in_a_row_from_one_distance() {
         let (n, cost) = (1000, cost_of(10, 100));
-        let s = Shard::new(n * cost);
+        let s = room_for(n);
         let mut q = s.q.lock();
         q.target = 0;
         let mut back = |age: u64| {
@@ -4199,8 +4196,7 @@ mod tests {
 
     #[test]
     fn delete_frees_budget_and_compacts() {
-        let cap = 100 * cost_of(10, 100);
-        let s = Shard::new(cap);
+        let s = room_for(100);
         set_all(&s, 0..100, 100);
         for i in 0..100 {
             assert!(del(&s, &key(i)));
@@ -4239,12 +4235,11 @@ mod tests {
         // The rest are there, in the order they came.
         let q = s.q.lock();
         assert_eq!(walk(&q), N / 5);
-        let left: Vec<Vec<u8>> = q.fifo[RECENT as usize]
-            .iter()
-            .map(|e| e.key().to_vec())
-            .collect();
         let want: Vec<_> = (0..N).step_by(5).map(key).collect();
-        assert!(left == want, "in another order");
+        assert!(
+            keys_in(&q.fifo[RECENT as usize]) == want,
+            "in another order"
+        );
     }
 
     /// Closing holes a few slots at a time, between pushes, pops, deletes and
@@ -4255,11 +4250,8 @@ mod tests {
         let (mut fifo, mut spare) = (Fifo::default(), Vec::new());
         // The entries' hashes, which are their numbers.
         let mut want: VecDeque<u64> = VecDeque::new();
-        let mut x = 7u64;
-        let mut rand = move |n: usize| {
-            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-            (x >> 33) as usize % n
-        };
+        let mut numbers = random(7);
+        let mut rand = |n: usize| numbers() as usize % n;
         let rounds = if cfg!(miri) { 6_000 } else { 200_000 };
         let (mut next, mut closed) = (0, 0);
         for round in 0..rounds {
@@ -4316,7 +4308,7 @@ mod tests {
     fn replacing_at_full_capacity_evicts_only_the_old_entry() {
         // Ten equal entries fill the shard exactly; overwriting one with a
         // same-sized value must keep the other nine.
-        let s = Shard::new(10 * cost_of(key(0).len(), 100));
+        let s = room_for(10);
         set_all(&s, 0..10, 100);
         assert_eq!(s.len(), 10);
         set(&s, 3, 100);
@@ -4336,16 +4328,14 @@ mod tests {
 
     #[test]
     fn evictions_count_capacity_pressure_only() {
-        let cap = 100 * cost_of(10, 100);
-        let s = Shard::new(cap);
+        let s = room_for(100);
         set_all(&s, 0..1000, 100);
-        let evicted = s.stats.evictions.load(Relaxed);
+        let (_, evicted) = gone(&s);
         assert!(evicted >= 800, "{evicted}");
         // A same-size replacement and a delete are not evictions.
-        let before = s.stats.evictions.load(Relaxed);
         set(&s, 999, 100);
         assert!(del(&s, &key(999)));
-        assert_eq!(s.stats.evictions.load(Relaxed), before);
+        assert_eq!(gone(&s), (0, evicted));
     }
 
     /// Entries a resize has no place for, for colliding hashes, are evicted:
@@ -4378,7 +4368,7 @@ mod tests {
             hashes.push(i << 48 | tag);
             put(hashes.len() - 1, i << 48 | tag);
         }
-        let evicted = s.stats.evictions.load(Relaxed) as usize;
+        let evicted = gone(&s).1 as usize;
         assert!(evicted > 168, "{evicted}");
         assert_eq!(s.len(), hashes.len() - evicted);
         let left = |s: &Shard| s.q.lock().fifo.iter().map(Fifo::entries).sum::<usize>();
@@ -4400,7 +4390,7 @@ mod tests {
             s.set(&key(i), &[0; 50], 0xDEAD_BEEF_0000_0001, 0, || 1, &g);
         }
         assert!(s.len() <= 16, "{}", s.len());
-        assert_eq!(s.stats.evictions.load(Relaxed), 1000 - s.len() as u64);
+        assert_eq!(gone(&s), (0, 1000 - s.len() as u64));
         assert_eq!(walk(&s.q.lock()), s.len());
     }
 
@@ -4511,18 +4501,6 @@ mod tests {
         assert_eq!(walk(&s.q.lock()), s.len());
     }
 
-    /// `set` with a deadline at clock reading `ms`.
-    fn set_ttl(s: &Shard, i: usize, vlen: usize, deadline: u64, ms: u64) {
-        s.set(
-            &key(i),
-            &vec![0u8; vlen],
-            h(&key(i)),
-            deadline,
-            || ms,
-            &epoch::pin(),
-        );
-    }
-
     #[test]
     fn deadline_round_trips_through_the_header() {
         for d in [0, 1, 0xFFFF_FFFF, 1 << 32, 0x12_3456_789A, MAX_DEADLINE] {
@@ -4542,55 +4520,37 @@ mod tests {
     /// entry is evicted, and they count as expired, not evicted.
     #[test]
     fn expired_entries_go_before_live_ones_are_evicted() {
-        let cap = 100 * cost_of(key(0).len(), 100);
-        let s = Shard::new(cap);
+        let s = room_for(100);
         // Fifty that expire at 10, then fifty that never do: full.
-        for i in 0..50 {
-            set_ttl(&s, i, 100, 10, 1);
-        }
-        for i in 50..100 {
-            set_ttl(&s, i, 100, 0, 1);
-        }
+        set_all_ttl(&s, 0..50, 10, 1);
+        set_all(&s, 50..100, 100);
         assert_eq!(s.len(), 100);
         // Past the deadline, fifty more writes fit without an eviction.
-        for i in 100..150 {
-            set_ttl(&s, i, 100, 0, 20);
-        }
-        assert_eq!(s.stats.evictions.load(Relaxed), 0);
-        assert_eq!(s.stats.expired.load(Relaxed), 50);
+        set_all_ttl(&s, 100..150, 0, 20);
+        assert_eq!(gone(&s), (50, 0));
         assert_eq!(s.len(), 100);
         assert!((50..150).all(|i| get(&s, &key(i)).is_some()));
-        assert!(s.used_bytes() <= cap);
+        assert!(s.used_bytes() <= 100 * cost_of(10, 100));
     }
 
     /// Expired entries behind live ones in their queue, which no tail
     /// reaches, still go before a live entry is evicted.
     #[test]
     fn expired_entries_behind_live_ones_go_before_them() {
-        let cap = 100 * cost_of(key(0).len(), 100);
-        let s = Shard::new(cap);
+        let s = room_for(100);
         // Fifty that never expire, then fifty that expire at 10: full.
-        for i in 0..50 {
-            set_ttl(&s, i, 100, 0, 1);
-        }
-        for i in 50..100 {
-            set_ttl(&s, i, 100, 10, 1);
-        }
-        for i in 100..110 {
-            set_ttl(&s, i, 100, 0, 20);
-        }
-        assert_eq!(s.stats.evictions.load(Relaxed), 0);
-        assert_eq!(s.stats.expired.load(Relaxed), 50);
+        set_all(&s, 0..50, 100);
+        set_all_ttl(&s, 50..100, 10, 1);
+        set_all_ttl(&s, 100..110, 0, 20);
+        assert_eq!(gone(&s), (50, 0));
         assert!((0..50).chain(100..110).all(|i| get(&s, &key(i)).is_some()));
         assert_eq!(s.len(), 60);
-        assert!(s.used_bytes() <= cap);
+        assert!(s.used_bytes() <= 100 * cost_of(10, 100));
         // Nothing left has a deadline, and the purge learnt it: the next
         // writes evict without walking a queue.
         assert_eq!(s.q.lock().soonest, u64::MAX);
-        for i in 110..160 {
-            set_ttl(&s, i, 100, 0, 30);
-        }
-        assert_eq!(s.stats.evictions.load(Relaxed), 10);
+        set_all_ttl(&s, 110..160, 0, 30);
+        assert_eq!(gone(&s), (50, 10));
         assert_eq!(s.len(), 100);
     }
 
@@ -4598,27 +4558,19 @@ mod tests {
     /// yet; its deadline still counts towards when the next purge is due.
     #[test]
     fn a_purge_does_not_forget_the_deadline_of_the_write_it_serves() {
-        let cap = 100 * cost_of(key(0).len(), 100);
-        let s = Shard::new(cap);
+        let s = room_for(100);
         // Fifty that never expire, then fifty that expire at 10: full.
-        for i in 0..50 {
-            set_ttl(&s, i, 100, 0, 1);
-        }
-        for i in 50..100 {
-            set_ttl(&s, i, 100, 10, 1);
-        }
+        set_all(&s, 0..50, 100);
+        set_all_ttl(&s, 50..100, 10, 1);
         // This one purges those fifty, and expires at 30.
         set_ttl(&s, 100, 100, 30, 20);
-        assert_eq!(s.stats.expired.load(Relaxed), 50);
+        assert_eq!(gone(&s), (50, 0));
         // Full again, with it behind live entries: past its deadline it goes
         // before any of them.
-        for i in 101..150 {
-            set_ttl(&s, i, 100, 0, 20);
-        }
+        set_all_ttl(&s, 101..150, 0, 20);
         assert_eq!(s.len(), 100);
         set_ttl(&s, 150, 100, 0, 40);
-        assert_eq!(s.stats.evictions.load(Relaxed), 0);
-        assert_eq!(s.stats.expired.load(Relaxed), 51);
+        assert_eq!(gone(&s), (51, 0));
         assert!(get(&s, &key(0)).is_some());
     }
 
@@ -4635,7 +4587,7 @@ mod tests {
         assert!(s.getdel(h(&key(1)), &key(1), || 10, &g).0.is_none());
         assert_eq!(s.len(), 0);
         assert_eq!(s.used_bytes(), 0);
-        assert_eq!(s.stats.expired.load(Relaxed), 1);
+        assert_eq!(gone(&s), (1, 0));
     }
 
     /// A reader that found an entry expired does not reclaim it once an
@@ -4651,7 +4603,7 @@ mod tests {
         assert_eq!(done, Retimed::Later);
         assert_eq!(s.reclaim(&e, 10, &g), Retired::default());
         assert_eq!(s.len(), 1);
-        assert_eq!(s.stats.expired.load(Relaxed), 0);
+        assert_eq!(gone(&s), (0, 0));
         assert_eq!(entry(&s, 0, &g).unwrap().deadline(), 1_009);
     }
 
@@ -4714,7 +4666,7 @@ mod tests {
         assert_eq!(s.reclaim(&e, 10, &g), Retired::default());
         drop(held);
         assert_eq!(s.len(), 1);
-        assert_eq!(s.stats.expired.load(Relaxed), 1);
+        assert_eq!(gone(&s), (1, 0));
     }
 
     /// The crawler finds expired entries anywhere in the queues, in chunks,
@@ -4735,7 +4687,7 @@ mod tests {
         // After them, every expired entry goes and nothing else does.
         assert_eq!(crawl_pass(&s, 100, 100, || {}).1, 2000);
         assert_eq!(s.len(), 1000);
-        assert_eq!(s.stats.expired.load(Relaxed), 2000);
+        assert_eq!(gone(&s), (2000, 0));
         assert!((0..3000).all(|i| get(&s, &key(i)).is_some() == (i % 3 == 0)));
         assert_eq!(walk(&s.q.lock()), 1000);
     }
@@ -4781,18 +4733,8 @@ mod tests {
         // is due from the new entry's deadline on.
         set_ttl(&s, 10, 8, 150, 1);
         // Past both deadlines: their blocks are read in chunks, no other.
-        let mut calls = 0;
-        let (mut scanned, mut expired) = (0, 0);
-        loop {
-            let c = s.crawl(256, 200, &g);
-            calls += 1;
-            scanned += c.scanned;
-            expired += c.expired;
-            if c.done {
-                break;
-            }
-        }
-        assert_eq!((scanned, expired), (n, 2));
+        let mut calls = 1;
+        assert_eq!(crawl_pass(&s, 256, 200, || calls += 1), (n, 2));
         assert!(calls <= 2 * BLOCK / 256 + 1, "{calls} calls");
         assert!(get(&s, &key(soon)).is_none() && get(&s, &key(10)).is_none());
         // Past the rest: every block is due, and every entry with a
@@ -4843,8 +4785,7 @@ mod tests {
     /// read again and need the room there.
     #[test]
     fn idle_frequent_entries_leave_for_reused_keys() {
-        let cap = 400 * cost_of(10, 100);
-        let s = Shard::new(cap);
+        let s = room_for(400);
         set_all(&s, 0..400, 100);
         hit(&s, 0);
         hit(&s, 0);

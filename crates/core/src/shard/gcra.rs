@@ -234,6 +234,7 @@ mod tests {
 
     use super::*;
     use crate::Cache;
+    use crate::tests::{random, won};
 
     const S: u64 = 1_000_000;
 
@@ -326,13 +327,8 @@ mod tests {
         let c = Cache::for_tests(16 << 20, 4);
         let mut model: HashMap<Vec<u8>, u64> = HashMap::new();
         let mut now = c.now_us();
-        let mut x = 0x9e37_79b9_u64;
-        let mut rand = |n: u64| {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            x % n
-        };
+        let mut next = random(0x9e37_79b9);
+        let mut rand = |n: u64| next() % n;
         let (mut allowed, mut refused) = (0, 0);
         for _ in 0..50_000 {
             now += rand(3_000);
@@ -536,10 +532,7 @@ mod tests {
     #[test]
     fn a_take_cancels_a_lease() {
         let c = Cache::for_tests(1 << 20, 1);
-        let guard = crate::epoch::pin();
-        let crate::Leased::Won(token) = c.lease_get_in(b"k", 10_000, &guard) else {
-            panic!("a miss wins the lease");
-        };
+        let token = won(&c, b"k", 10_000);
         assert!(c.take_tokens(&[bucket(b"k", 1, S)]).unwrap().allowed());
         assert!(!c.lease_set(token, b"k", b"v", 0).unwrap());
     }

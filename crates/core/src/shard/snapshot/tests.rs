@@ -2,11 +2,10 @@ use std::cell::Cell;
 use std::os::unix::fs::PermissionsExt;
 use std::time::{Duration, Instant};
 
-use super::*;
+use parking_lot::MutexGuard;
 
-/// Saves empty the slab all tests of the process share and look at its
-/// size, so one at a time.
-static TESTS: Mutex<()> = Mutex::new(());
+use super::*;
+use crate::tests::random;
 
 thread_local! {
     /// How much longer than it does a save on this thread is to take.
@@ -57,29 +56,36 @@ fn a_page_goes_with_the_last_that_is_read_of_it() {
     }
 }
 
-struct Dir(PathBuf);
+/// Where a test keeps its snapshot. Saves empty the slab all tests of the
+/// process share and look at its size, so there is one at a time.
+struct Dir {
+    path: PathBuf,
+    _alone: MutexGuard<'static, ()>,
+}
 
 impl Dir {
     fn new(name: &str) -> Self {
+        static ONE: Mutex<()> = Mutex::new(());
+        let _alone = ONE.lock();
         let d = std::env::temp_dir().join(format!("oxicache-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir(&d).unwrap();
-        Self(d)
+        Self { path: d, _alone }
     }
 
     fn file(&self) -> PathBuf {
-        self.0.join("snapshot")
+        self.path.join("snapshot")
     }
 
     /// Files other than the lock.
     fn files(&self) -> usize {
-        std::fs::read_dir(&self.0).unwrap().count() - 1
+        std::fs::read_dir(&self.path).unwrap().count() - 1
     }
 }
 
 impl Drop for Dir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = std::fs::remove_dir_all(&self.path);
     }
 }
 
@@ -139,7 +145,6 @@ fn order(c: &Cache, queue: u8) -> Vec<Vec<u8>> {
 
 #[test]
 fn entries_of_every_size_come_back() {
-    let _alone = TESTS.lock();
     let d = Dir::new("sizes");
     const N: usize = 5_000;
     // Another cache in the slab, which a save must leave alone.
@@ -193,7 +198,6 @@ fn entries_of_every_size_come_back() {
 
 #[test]
 fn deadlines_hold_and_the_expired_are_not_saved() {
-    let _alone = TESTS.lock();
     let d = Dir::new("ttl");
     let c = Cache::for_tests(8 << 20, 2);
     for i in 0..1_000 {
@@ -234,7 +238,6 @@ fn deadlines_hold_and_the_expired_are_not_saved() {
 /// to the microsecond but for the time in between.
 #[test]
 fn rate_limits_go_on() {
-    let _alone = TESTS.lock();
     let d = Dir::new("buckets");
     let c = Cache::for_tests(1 << 20, 2);
     let bucket = [crate::Bucket {
@@ -259,7 +262,6 @@ fn rate_limits_go_on() {
 
 #[test]
 fn the_time_a_save_takes_counts_against_ttls() {
-    let _alone = TESTS.lock();
     let d = Dir::new("slow");
     let c = Cache::for_tests(8 << 20, 1);
     c.set_ex(b"k", b"v", 60_000).unwrap();
@@ -275,7 +277,6 @@ fn the_time_a_save_takes_counts_against_ttls() {
 /// live for an entry, nor to refuse for a rate limit.
 #[test]
 fn a_wall_clock_set_back_extends_nothing() {
-    let _alone = TESTS.lock();
     let d = Dir::new("set-back");
     let c = Cache::for_tests(8 << 20, 1);
     c.set_ex(b"k", b"v", 60_000).unwrap();
@@ -317,7 +318,7 @@ fn a_directory_that_cannot_be_read_is_refused_at_once() {
         return; // root reads everything
     }
     let d = Dir::new("unreadable");
-    let mode = |m| std::fs::set_permissions(&d.0, PermissionsExt::from_mode(m)).unwrap();
+    let mode = |m| std::fs::set_permissions(&d.path, PermissionsExt::from_mode(m)).unwrap();
     mode(0o300);
     let held = Snapshot::hold(&d.file()).map(|_| ());
     mode(0o700);
@@ -326,7 +327,6 @@ fn a_directory_that_cannot_be_read_is_refused_at_once() {
 
 #[test]
 fn the_policy_comes_back() {
-    let _alone = TESTS.lock();
     let d = Dir::new("policy");
     const N: usize = 6_400;
     let c = Cache::for_tests(4 << 20, 1);
@@ -388,11 +388,9 @@ fn the_policy_comes_back() {
 
 /// 200 bytes that LZ4 makes nothing of.
 fn noise(i: usize) -> Vec<u8> {
-    let mut x = i as u64 * 2 + 1;
+    let mut next = random(i as u64 * 2 + 1);
     let words = std::iter::repeat_with(|| {
-        x ^= x << 13;
-        x ^= x >> 7;
-        x ^= x << 17;
+        let x = next();
         x.wrapping_mul(0x2545_f491_4f6c_dd1d).to_le_bytes()
     });
     words.take(25).flatten().collect()
@@ -406,7 +404,6 @@ fn a_damaged_file_loads_what_it_can() {
 
 /// A cache of these values, whose chunks are written `raw` or compressed.
 fn damaged(raw: bool, value: impl Fn(usize) -> Vec<u8>) {
-    let _alone = TESTS.lock();
     let d = Dir::new("damaged");
     let c = Cache::for_tests(64 << 20, 2);
     for i in 0..20_000 {
@@ -523,7 +520,6 @@ fn a_file_said_to_end_past_the_last_page() {
 /// An entry with a chunk to itself is checked before it is stored too.
 #[test]
 fn a_damaged_long_value_is_left_out() {
-    let _alone = TESTS.lock();
     let d = Dir::new("long");
     let c = Cache::for_tests(64 << 20, 1);
     c.set(b"long", &vec![7; 3 * CHUNK + 5]).unwrap();
@@ -549,7 +545,7 @@ fn a_damaged_long_value_is_left_out() {
 #[test]
 fn only_a_snapshot_is_taken() {
     let d = Dir::new("other");
-    let kept = d.0.join("kept");
+    let kept = d.path.join("kept");
     std::fs::write(&kept, b"my data").unwrap();
     let refused = |what: &str| {
         let ino = || std::fs::symlink_metadata(d.file()).unwrap().ino();
@@ -591,7 +587,6 @@ fn one_holder_at_a_time() {
 /// every queue, which may be all there is.
 #[test]
 fn a_smaller_cache_keeps_what_fits() {
-    let _alone = TESTS.lock();
     let d = Dir::new("smaller");
     let c = Cache::for_tests(64 << 20, 1);
     let value = vec![1; 31 << 20];
@@ -615,7 +610,6 @@ fn a_smaller_cache_keeps_what_fits() {
 /// than they were saved from, keep the entries furthest from eviction.
 #[test]
 fn an_overfull_shard_leaves_out_its_coldest() {
-    let _alone = TESTS.lock();
     let d = Dir::new("skew");
     let c = Cache::for_tests(16 << 20, 1);
     const N: usize = 540;
@@ -651,7 +645,6 @@ fn an_overfull_shard_leaves_out_its_coldest() {
 
 #[test]
 fn a_failed_save_leaves_nothing() {
-    let _alone = TESTS.lock();
     let d = Dir::new("failed");
     let fill = || {
         let c = Cache::for_tests(16 << 20, 2);
@@ -673,7 +666,6 @@ fn a_failed_save_leaves_nothing() {
 /// cleared away.
 #[test]
 fn nothing_to_save() {
-    let _alone = TESTS.lock();
     let d = Dir::new("empty");
     std::fs::write(beside(&d.file(), ".tmp"), b"half").unwrap();
     assert!(hold(&d).take().unwrap().is_none());
@@ -686,7 +678,6 @@ fn nothing_to_save() {
 /// A counter is written as the value it has, and counted on from after.
 #[test]
 fn counters_are_saved_as_their_values() {
-    let _alone = TESTS.lock();
     let d = Dir::new("counters");
     let c = Cache::for_tests(16 << 20, 1);
     let long = vec![b'k'; crate::MAX_KEY];
@@ -716,7 +707,6 @@ fn counters_are_saved_as_their_values() {
 /// What the caller wants to know of a snapshot before it loads it.
 #[test]
 fn a_note_is_kept_with_it() {
-    let _alone = TESTS.lock();
     let d = Dir::new("note");
     for note in [&b""[..], b"where the log was", &[7; MAX_NOTE]] {
         let c = Cache::for_tests(1 << 20, 1);

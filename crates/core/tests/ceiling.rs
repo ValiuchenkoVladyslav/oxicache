@@ -5,10 +5,12 @@
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
+use common::{peak, resident};
 use oxicache_core::{Cache, Leased, epoch, spawn_crawler};
+
+mod common;
 
 const MIB: usize = 1 << 20;
 const CAPACITY: usize = 96 * MIB;
@@ -16,13 +18,6 @@ const WRITERS: usize = 4;
 /// What may come on top: each writer may have a value under way when the ceiling
 /// is reached, and there are the threads themselves.
 const FEW: usize = (WRITERS + 4) * MIB;
-
-fn resident() -> usize {
-    let statm = std::fs::read_to_string("/proc/self/statm").unwrap();
-    let pages: usize = statm.split_whitespace().nth(1).unwrap().parse().unwrap();
-    // SAFETY: takes no pointers.
-    pages * unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize
-}
 
 type Write = fn(&Cache, &[u8], &[u8]);
 
@@ -78,20 +73,10 @@ fn the_process_stays_within_the_capacity() {
     let c = Arc::new(Cache::new(n(CAPACITY), n(4)));
     let crawler = spawn_crawler(&c).unwrap();
 
-    let (peak, done) = (AtomicUsize::new(0), AtomicBool::new(false));
-    std::thread::scope(|s| {
-        s.spawn(|| {
-            while !done.load(Relaxed) {
-                peak.fetch_max(resident(), Relaxed);
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        });
-        for write in WRITES {
-            flip(&c, &value, write);
-        }
-        done.store(true, Relaxed);
+    let peak = peak(resident, || {
+        WRITES.iter().for_each(|&write| flip(&c, &value, write));
     });
-    let peak = peak.into_inner() - base;
+    let peak = peak - base;
     assert!(peak > CAPACITY / 2, "it was not full: {peak}");
     assert!(peak <= CAPACITY + FEW, "{peak} bytes at its peak");
 

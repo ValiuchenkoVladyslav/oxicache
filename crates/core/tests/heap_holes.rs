@@ -5,17 +5,13 @@
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
+use common::resident;
 use oxicache_core::{Cache, measure, spawn_crawler};
+
+mod common;
 
 const MIB: usize = 1 << 20;
 const CAPACITY: usize = 64 * MIB;
-
-fn resident() -> usize {
-    let statm = std::fs::read_to_string("/proc/self/statm").unwrap();
-    let pages: usize = statm.split_whitespace().nth(1).unwrap().parse().unwrap();
-    // SAFETY: takes no pointers.
-    pages * unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize
-}
 
 #[test]
 fn free_pages_of_the_allocator_go_before_the_ceiling_does() {

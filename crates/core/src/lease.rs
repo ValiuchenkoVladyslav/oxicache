@@ -290,10 +290,7 @@ mod tests {
     #[test]
     fn a_reading_older_than_the_grant_waits_one_ms() {
         let mut l = Leases::new();
-        assert!(matches!(
-            l.grant(7, b"k", 105, 3_600_000, 1 << 20),
-            Grant::Won(_)
-        ));
+        won(l.grant(7, b"k", 105, 3_600_000, 1 << 20));
         assert_eq!(l.grant(7, b"k", 104, 3_600_000, 1 << 20), Grant::Wait(1));
     }
 
@@ -303,7 +300,7 @@ mod tests {
         let t = won(l.grant(1, b"a", 1, 1000, 1 << 20));
         l.cancel(1);
         assert!(!l.redeem(1, b"a", t, 2));
-        assert!(matches!(l.grant(1, b"a", 2, 1000, 1 << 20), Grant::Won(_)));
+        won(l.grant(1, b"a", 2, 1000, 1 << 20));
         assert_eq!(l.bytes(), 1 + OVERHEAD);
     }
 
@@ -347,7 +344,7 @@ mod tests {
         assert!(l.bytes() <= MIN_ROOM);
         assert_eq!(l.grant(5000, &key, 5, 10, 0), Grant::None);
         // Once they lapse, the room is there again.
-        assert!(matches!(l.grant(5000, &key, 11, 10, 0), Grant::Won(_)));
+        won(l.grant(5000, &key, 11, 10, 0));
         assert_eq!(l.len(), 1);
         assert_eq!(l.bytes(), key.len() + OVERHEAD);
     }
