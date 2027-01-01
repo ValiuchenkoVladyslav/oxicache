@@ -630,6 +630,14 @@ mod tests {
         }
     }
 
+    /// Retire `n` values that count in `dropped` when they are.
+    fn retire(g: &Guard, dropped: &Arc<AtomicUsize>, n: usize) {
+        for _ in 0..n {
+            // SAFETY: a fresh value nothing else refers to.
+            unsafe { g.defer_drop(Counted(dropped.clone())) };
+        }
+    }
+
     /// Flush until `n` values are dropped. Other tests may hold pins for a
     /// while, so it tries for long.
     fn flush_until(dropped: &AtomicUsize, n: usize) {
@@ -651,10 +659,7 @@ mod tests {
         let freed = Arc::new(AtomicUsize::new(0));
         let soon = || std::time::Instant::now() + std::time::Duration::from_secs(20);
         let mut g = pin();
-        for _ in 0..1000 {
-            // SAFETY: never shared.
-            unsafe { g.defer_drop(Counted(freed.clone())) };
-        }
+        retire(&g, &freed, 1000);
         assert!(pinned());
         g.unpinned(|| {
             assert!(!pinned());
@@ -673,8 +678,7 @@ mod tests {
                 over.wait();
             });
             is.wait();
-            // SAFETY: as above.
-            unsafe { pin().defer_drop(Counted(freed.clone())) };
+            retire(&pin(), &freed, 1);
             assert!(!drain(std::time::Instant::now()));
             over.wait();
         });
@@ -728,16 +732,8 @@ mod tests {
     fn a_burst_of_retirements_leaves_few_vectors() {
         let n = 100 * BAG_CAP;
         let dropped = Arc::new(AtomicUsize::new(0));
-        let g = pin();
-        for _ in 0..n {
-            // SAFETY: nothing else has the value.
-            unsafe { g.defer_drop(Counted(dropped.clone())) };
-        }
-        drop(g);
-        while dropped.load(Relaxed) < n {
-            pin().flush();
-            std::thread::yield_now();
-        }
+        retire(&pin(), &dropped, n);
+        flush_until(&dropped, n);
         let g = pin();
         // SAFETY: only this thread touches `bags`, and nothing does now.
         let spare = unsafe { (*g.local().bags.get()).spare.len() };
@@ -766,14 +762,10 @@ mod tests {
     #[test]
     fn retired_values_are_freed_after_flushes() {
         let dropped = Arc::new(AtomicUsize::new(0));
-        {
-            let g = pin();
-            for _ in 0..10 {
-                // SAFETY: a fresh value nothing else refers to.
-                unsafe { g.defer_drop(Counted(dropped.clone())) };
-            }
-            g.flush();
-        }
+        let g = pin();
+        retire(&g, &dropped, 10);
+        g.flush();
+        drop(g);
         flush_until(&dropped, 10);
     }
 
@@ -790,10 +782,7 @@ mod tests {
             release_rx.recv().unwrap();
         });
         pinned_rx.recv().unwrap();
-        let g = pin();
-        // SAFETY: a fresh value nothing else refers to.
-        unsafe { g.defer_drop(Counted(dropped.clone())) };
-        drop(g);
+        retire(&pin(), &dropped, 1);
         for _ in 0..100 {
             pin().flush();
         }
@@ -809,15 +798,8 @@ mod tests {
     fn exited_threads_leave_orphans_and_slots() {
         let dropped = Arc::new(AtomicUsize::new(0));
         let d = dropped.clone();
-        std::thread::spawn(move || {
-            let g = pin();
-            for _ in 0..5 {
-                // SAFETY: a fresh value nothing else refers to.
-                unsafe { g.defer_drop(Counted(d.clone())) };
-            }
-        })
-        .join()
-        .unwrap();
+        let thread = std::thread::spawn(move || retire(&pin(), &d, 5));
+        thread.join().unwrap();
         flush_until(&dropped, 5);
         let before = slots().count();
         for _ in 0..50 {

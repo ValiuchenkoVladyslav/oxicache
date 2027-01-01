@@ -674,7 +674,7 @@ fn route_path(target: &str) -> &str {
     }
 }
 
-/// What [`next`] did.
+/// What [`H1::next`] did.
 enum Step {
     /// Nothing: more input is needed.
     Need,
@@ -685,83 +685,6 @@ enum Step {
     /// There is no memory for the request, and what there was of it is
     /// freed. It gets no answer.
     Refused,
-}
-
-/// Serve the request at the head of `input`; `stopping` closes the
-/// connection after its answer.
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn next<A: App>(
-    input: &mut &[u8],
-    pending: &mut Option<Pending>,
-    luck: &mut Luck,
-    app: &A,
-    stopping: bool,
-    out: &mut FrameWriter,
-    guard: &Guard,
-) -> Step {
-    let handle = |ctx, body: &[u8], mut reply: Reply, out: &mut FrameWriter| {
-        reply.keep_alive &= !stopping;
-        let headers = app.headers();
-        let answer = Answer {
-            out,
-            reply,
-            headers,
-        };
-        app.handle(ctx, body, answer, guard);
-        Step::Answered {
-            keep_alive: reply.keep_alive,
-        }
-    };
-    let p = match pending {
-        Some(p) => p,
-        None if input.is_empty() => return Step::Need,
-        None => match take_head(input, app, luck) {
-            Parsed::Need => return Step::Need,
-            // Most requests arrive whole.
-            Parsed::Ready(Pending {
-                ctx,
-                framing: Framing::Length(l),
-                reply,
-                ..
-            }) if input.len() >= l => {
-                let body = &input[..l];
-                input.advance(l);
-                return handle(ctx, body, reply, out);
-            }
-            Parsed::Ready(p) => pending.insert(p),
-            Parsed::Respond(res, r) => return Step::Respond(res, r),
-        },
-    };
-    let step = match &mut p.framing {
-        // The worker keeps what has arrived; `Session::need` tells it how
-        // much more to expect.
-        Framing::Length(l) if input.len() < *l => None,
-        Framing::Length(l) => {
-            let body = &input[..*l];
-            input.advance(*l);
-            Some(handle(p.ctx, body, p.reply, out))
-        }
-        Framing::Chunked(c) => match decode_chunked(input, c) {
-            Chunked::Need => None,
-            Chunked::Done => Some(handle(p.ctx, &c.body, p.reply, out)),
-            Chunked::Bad(res) => return Step::Respond(res, Reply::closing(p.reply.head)),
-            // No answer, as where the worker finds no memory for a body whose
-            // length is known.
-            Chunked::Refused => {
-                *pending = None;
-                return Step::Refused;
-            }
-        },
-    };
-    let Some(step) = step else {
-        if std::mem::take(&mut p.expect_continue) {
-            out.put_slice(CONTINUE);
-        }
-        return Step::Need;
-    };
-    *pending = None;
-    step
 }
 
 /// One HTTP/1.1 connection, serving `A`.
@@ -799,6 +722,80 @@ impl<A: App> H1<A> {
             deadline: until(Instant::now(), idle, Some(first)),
         }
     }
+
+    /// Serve the request at the head of `input`.
+    #[inline]
+    fn next(&mut self, input: &mut &[u8], out: &mut FrameWriter, guard: &Guard) -> Step {
+        let Self {
+            app,
+            pending,
+            luck,
+            stopping,
+            ..
+        } = self;
+        let handle = |ctx, body: &[u8], mut reply: Reply, out: &mut FrameWriter| {
+            reply.keep_alive &= !*stopping;
+            let headers = app.headers();
+            let answer = Answer {
+                out,
+                reply,
+                headers,
+            };
+            app.handle(ctx, body, answer, guard);
+            Step::Answered {
+                keep_alive: reply.keep_alive,
+            }
+        };
+        let p = match pending {
+            Some(p) => p,
+            None if input.is_empty() => return Step::Need,
+            None => match take_head(input, &*app, luck) {
+                Parsed::Need => return Step::Need,
+                // Most requests arrive whole.
+                Parsed::Ready(Pending {
+                    ctx,
+                    framing: Framing::Length(l),
+                    reply,
+                    ..
+                }) if input.len() >= l => {
+                    let body = &input[..l];
+                    input.advance(l);
+                    return handle(ctx, body, reply, out);
+                }
+                Parsed::Ready(p) => pending.insert(p),
+                Parsed::Respond(res, r) => return Step::Respond(res, r),
+            },
+        };
+        let step = match &mut p.framing {
+            // The worker keeps what has arrived; `Session::need` tells it how
+            // much more to expect.
+            Framing::Length(l) if input.len() < *l => None,
+            Framing::Length(l) => {
+                let body = &input[..*l];
+                input.advance(*l);
+                Some(handle(p.ctx, body, p.reply, out))
+            }
+            Framing::Chunked(c) => match decode_chunked(input, c) {
+                Chunked::Need => None,
+                Chunked::Done => Some(handle(p.ctx, &c.body, p.reply, out)),
+                Chunked::Bad(res) => return Step::Respond(res, Reply::closing(p.reply.head)),
+                // No answer, as where the worker finds no memory for a body whose
+                // length is known.
+                Chunked::Refused => {
+                    *pending = None;
+                    return Step::Refused;
+                }
+            },
+        };
+        let Some(step) = step else {
+            if std::mem::take(&mut p.expect_continue) {
+                out.put_slice(CONTINUE);
+            }
+            return Step::Need;
+        };
+        *pending = None;
+        step
+    }
 }
 
 impl<A: App + Send> Session for H1<A> {
@@ -807,12 +804,10 @@ impl<A: App + Send> Session for H1<A> {
     fn serve(&mut self, input: &[u8], out: &mut FrameWriter, guard: &Guard) -> (usize, Next) {
         let mut rest = input;
         let (mut then, mut answered) = (Next::Read, false);
-        let stopping = self.stopping;
         while then == Next::Read && out.len() < MAX_OUT {
-            let (pending, luck) = (&mut self.pending, &mut self.luck);
             // What does not ask to close was answered to an authenticated
             // request, whose own `connection: close` does not count here.
-            match next(&mut rest, pending, luck, &self.app, stopping, out, guard) {
+            match self.next(&mut rest, out, guard) {
                 Step::Need => break,
                 Step::Answered { keep_alive } => {
                     self.first = None;
@@ -824,7 +819,7 @@ impl<A: App + Send> Session for H1<A> {
                     if !res.close {
                         self.first = None;
                     }
-                    r.keep_alive &= !res.close && !stopping;
+                    r.keep_alive &= !res.close && !self.stopping;
                     if !r.keep_alive {
                         then = Next::Close;
                     }
@@ -917,9 +912,11 @@ mod tests {
     use std::sync::LazyLock;
 
     use super::*;
+    use crate::tcp::tests::{SOON, until_closed};
     use crate::worker::{FrontId, NewConn, Workers, front_id};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UnixStream;
+    use tokio::time::sleep;
 
     /// Echoes the body with status 200; `/close` answers and closes,
     /// `/early` answers from the head, `/big` answers 600 KiB.
@@ -980,29 +977,33 @@ mod tests {
         (UnixStream::from_std(client).unwrap(), front)
     }
 
-    /// Read until the server closes, which must be within `limit`.
-    async fn rest(c: &mut UnixStream, limit: Duration) -> Vec<u8> {
-        let mut out = Vec::new();
-        tokio::time::timeout(limit, c.read_to_end(&mut out))
-            .await
-            .expect("closed by the server")
-            .unwrap();
-        out
+    async fn send(c: &mut UnixStream, bytes: &[u8]) {
+        c.write_all(bytes).await.unwrap();
     }
 
     /// Send `req`, then read until the server closes.
     async fn exchange(req: &[u8]) -> String {
         let (mut c, _) = start(None);
-        c.write_all(req).await.unwrap();
+        send(&mut c, req).await;
         c.shutdown().await.unwrap();
-        String::from_utf8_lossy(&rest(&mut c, Duration::from_secs(5)).await).into_owned()
+        String::from_utf8(until_closed(&mut c, SOON).await).unwrap()
+    }
+
+    /// The answer 200 with this body.
+    fn ok(body: &str) -> String {
+        let len = body.len();
+        format!("HTTP/1.1 200 OK\r\ncontent-length: {len}\r\n\r\n{body}")
     }
 
     /// Read exactly `want` from `c`.
-    async fn expect(c: &mut UnixStream, want: &[u8]) {
-        let mut buf = vec![0; want.len()];
-        c.read_exact(&mut buf).await.unwrap();
-        assert_eq!(String::from_utf8_lossy(&buf), String::from_utf8_lossy(want));
+    async fn expect(c: &mut UnixStream, want: impl AsRef<[u8]>) {
+        let want = want.as_ref();
+        let mut got = vec![0; want.len()];
+        c.read_exact(&mut got).await.unwrap();
+        assert_eq!(
+            got.escape_ascii().to_string(),
+            want.escape_ascii().to_string()
+        );
     }
 
     /// Echoes the body of a request that carries its token.
@@ -1070,12 +1071,8 @@ mod tests {
                         forget();
                         served(app(), req);
                         assert!(seen(req, 1));
-                        assert_eq!(
-                            served(app(), &other),
-                            want,
-                            "{:?}",
-                            String::from_utf8_lossy(&other)
-                        );
+                        let got = served(app(), &other);
+                        assert_eq!(got, want, "{}", other.escape_ascii());
                     }
                 }
             }
@@ -1115,17 +1112,11 @@ mod tests {
     fn a_head_seen_by_another_app_is_not() {
         let req = b"POST /a HTTP/1.1\r\nhost: h\r\nauthorization: T1\r\ncontent-length: 0\r\n\r\n";
         forget();
-        assert!(
-            served(Guarded(1, b"T1"), req)
-                .2
-                .starts_with(b"HTTP/1.1 200 ")
-        );
+        let (.., accepted) = served(Guarded(1, b"T1"), req);
+        assert!(accepted.starts_with(b"HTTP/1.1 200 "));
         assert!(!seen(req, 2));
-        assert!(
-            served(Guarded(2, b"T2"), req)
-                .2
-                .starts_with(b"HTTP/1.1 401 ")
-        );
+        let (.., refused) = served(Guarded(2, b"T2"), req);
+        assert!(refused.starts_with(b"HTTP/1.1 401 "));
         assert!(!seen(req, 2));
     }
 
@@ -1162,7 +1153,6 @@ mod tests {
     /// byte the server answers before it closes.
     #[tokio::test]
     async fn requests_get_exactly_these_answers() {
-        const OK_1: &str = "HTTP/1.1 200 OK\r\ncontent-length: 1\r\n\r\n\x02";
         const OK_1_CLOSE: &str =
             "HTTP/1.1 200 OK\r\ncontent-length: 1\r\nconnection: close\r\n\r\n\x02";
         const EARLY: &str = "HTTP/1.1 404 Not Found\r\ncontent-length: 5\r\n\r\nearly";
@@ -1171,26 +1161,25 @@ mod tests {
             (
                 b"POST /a HTTP/1.1\r\nhost: h\r\ncontent-length: 1\r\n\r\nx\
                   POST /bb HTTP/1.1\r\nhost: h\r\ncontent-length: 2\r\n\r\nyz",
-                "HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n\x02x\
-                 HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\n\x03yz",
+                &[ok("\x02x"), ok("\x03yz")].concat(),
             ),
             // Chunk extensions and trailers are skipped, zero-padded sizes
             // accepted.
             (
                 b"POST /a HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n\
                   3;ext=1\r\nabc\r\n2\r\nde\r\n0\r\ntrailer: x\r\n\r\n",
-                "HTTP/1.1 200 OK\r\ncontent-length: 6\r\n\r\n\x02abcde",
+                &ok("\x02abcde"),
             ),
             (
                 b"POST /a HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n\
                   00000000000000002\r\nhi\r\n00000000000000000\r\n\r\n",
-                "HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\n\x02hi",
+                &ok("\x02hi"),
             ),
             // An answer from the head keeps the connection only without a
             // body to skip; the route is the path of the target.
             (
                 b"POST /early HTTP/1.1\r\nhost: h\r\n\r\nPOST /a HTTP/1.1\r\nhost: h\r\n\r\n",
-                &[EARLY, OK_1].concat(),
+                &[EARLY, &ok("\x02")].concat(),
             ),
             (
                 b"POST /early HTTP/1.1\r\nhost: h\r\ncontent-length: 1\r\n\r\nx\
@@ -1242,109 +1231,120 @@ mod tests {
             ),
         ];
         for (req, want) in cases {
-            assert_eq!(
-                exchange(req).await,
-                *want,
-                "{}",
-                String::from_utf8_lossy(req)
-            );
+            assert_eq!(exchange(req).await, *want, "{}", req.escape_ascii());
         }
     }
 
     #[tokio::test]
     async fn malformed_requests_are_refused_and_close() {
-        let cases: &[(&[u8], &str)] = &[
+        let cases: &[(&[u8], &str, &str)] = &[
             (
                 b"POST /a HTTP/1.1\r\nhost: h\r\ncontent-length: +1\r\n\r\nx",
-                "400 Bad Request\r\ncontent-length: 24\r\nconnection: close\r\n\r\nmalformed content-length",
+                "400 Bad Request",
+                "malformed content-length",
             ),
             (
                 b"POST /a HTTP/1.1\r\nhost: h\r\ncontent-length: 1\r\ncontent-length: 2\r\n\r\nxy",
-                "400 Bad Request\r\ncontent-length: 26\r\nconnection: close\r\n\r\nconflicting content-length",
+                "400 Bad Request",
+                "conflicting content-length",
             ),
             (
                 b"POST /a HTTP/1.1\r\nhost: h\r\ncontent-length: 1\r\ntransfer-encoding: chunked\r\n\r\n",
-                "400 Bad Request\r\ncontent-length: 27\r\nconnection: close\r\n\r\ncontent-length with chunked",
+                "400 Bad Request",
+                "content-length with chunked",
             ),
             (
                 b"POST /a HTTP/1.1\r\nhost: h\r\ntransfer-encoding: gzip, chunked\r\n\r\n",
-                "501 Not Implemented\r\ncontent-length: 29\r\nconnection: close\r\n\r\nunsupported transfer-encoding",
+                "501 Not Implemented",
+                "unsupported transfer-encoding",
             ),
             (
                 b"POST /a HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n+3\r\nabc\r\n0\r\n\r\n",
-                "400 Bad Request\r\ncontent-length: 20\r\nconnection: close\r\n\r\nmalformed chunk size",
+                "400 Bad Request",
+                "malformed chunk size",
             ),
             (
                 b"POST /a HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n3\r\nabcXY",
-                "400 Bad Request\r\ncontent-length: 15\r\nconnection: close\r\n\r\nmalformed chunk",
+                "400 Bad Request",
+                "malformed chunk",
             ),
             // Refusals of HEAD carry the length but not the body.
             (
                 b"HEAD /a HTTP/1.1\r\n\r\n",
-                "400 Bad Request\r\ncontent-length: 12\r\nconnection: close\r\n\r\n",
+                "400 Bad Request",
+                "missing host",
             ),
             (
                 b"HEAD /a HTTP/1.1\r\nhost: h\r\ncontent-length: 65\r\n\r\n",
-                "413 Content Too Large\r\ncontent-length: 40\r\nconnection: close\r\n\r\n",
+                "413 Content Too Large",
+                "frame body of 65 bytes exceeds the limit",
             ),
             (
                 b"HEAD /a HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n+3\r\n",
-                "400 Bad Request\r\ncontent-length: 20\r\nconnection: close\r\n\r\n",
+                "400 Bad Request",
+                "malformed chunk size",
             ),
             (
                 b"POST /a HTTP/1.1\r\nhost: h\r\ncontent-length: 65\r\n\r\n",
-                "413 Content Too Large\r\ncontent-length: 40\r\nconnection: close\r\n\r\n\
-                 frame body of 65 bytes exceeds the limit",
+                "413 Content Too Large",
+                "frame body of 65 bytes exceeds the limit",
             ),
             (
                 b"POST /a HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n41\r\n",
-                "413 Content Too Large\r\ncontent-length: 40\r\nconnection: close\r\n\r\n\
-                 frame body exceeds the limit of 64 bytes",
+                "413 Content Too Large",
+                "frame body exceeds the limit of 64 bytes",
             ),
             (
                 b"NOT HTTP\r\n\r\n",
-                "400 Bad Request\r\ncontent-length: 17\r\nconnection: close\r\n\r\nmalformed request",
+                "400 Bad Request",
+                "malformed request",
             ),
             (
                 b"POST /a HTTP/1.1\r\n\r\n",
-                "400 Bad Request\r\ncontent-length: 12\r\nconnection: close\r\n\r\nmissing host",
+                "400 Bad Request",
+                "missing host",
             ),
             (
                 b"POST /a HTTP/1.1\r\nhost: a\r\nhost: b\r\n\r\n",
-                "400 Bad Request\r\ncontent-length: 14\r\nconnection: close\r\n\r\nduplicate host",
+                "400 Bad Request",
+                "duplicate host",
             ),
             (
                 b"POST /a HTTP/1.1\r\nhost: h\r\nauthorization: Bearer a\r\nAuthorization: Bearer b\r\n\r\n",
-                "400 Bad Request\r\ncontent-length: 23\r\nconnection: close\r\n\r\nduplicate authorization",
+                "400 Bad Request",
+                "duplicate authorization",
             ),
             // 16 significant hex digits: malformed, not too large.
             (
                 b"POST /a HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n01000000000000000\r\n",
-                "400 Bad Request\r\ncontent-length: 20\r\nconnection: close\r\n\r\nmalformed chunk size",
+                "400 Bad Request",
+                "malformed chunk size",
             ),
             // Bare LF in a chunk line or a trailer.
             (
                 b"POST /a HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n2;a\nX\r\nhi\r\n0\r\n\r\n",
-                "400 Bad Request\r\ncontent-length: 20\r\nconnection: close\r\n\r\nmalformed chunk size",
+                "400 Bad Request",
+                "malformed chunk size",
             ),
             (
                 b"POST /a HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n0\r\nfoo\nGET /x HTTP/1.1\r\n\r\n",
-                "400 Bad Request\r\ncontent-length: 17\r\nconnection: close\r\n\r\nmalformed trailer",
+                "400 Bad Request",
+                "malformed trailer",
             ),
             (
                 b"POST /a HTTP/1.1\r\nhost: h\r\ntransfer-encoding: chunked\r\n\r\n0\r\nno colon\r\n\r\n",
-                "400 Bad Request\r\ncontent-length: 17\r\nconnection: close\r\n\r\nmalformed trailer",
+                "400 Bad Request",
+                "malformed trailer",
             ),
         ];
-        for (req, want) in cases {
-            // Nothing after the one response.
-            let want = format!("HTTP/1.1 {want}");
-            assert_eq!(
-                exchange(req).await,
-                want,
-                "{}",
-                String::from_utf8_lossy(req)
+        for (req, status, why) in cases {
+            let body = if req.starts_with(b"HEAD") { "" } else { why };
+            let want = format!(
+                "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                why.len()
             );
+            // Nothing after the one response.
+            assert_eq!(exchange(req).await, want, "{}", req.escape_ascii());
         }
     }
 
@@ -1401,11 +1401,7 @@ mod tests {
         let mut long = fits.clone();
         long.push(b'x');
         for dribble in [false, true] {
-            assert_eq!(
-                decode(&body(&fits), dribble),
-                Ok(b"ab".to_vec()),
-                "{dribble}"
-            );
+            assert_eq!(decode(&body(&fits), dribble), Ok("ab".into()), "{dribble}");
             assert_eq!(decode(&body(&long), dribble), Err(400), "{dribble}");
         }
     }
@@ -1424,7 +1420,7 @@ mod tests {
         for dribble in [false, true] {
             assert_eq!(
                 decode(&body(MAX_HEAD), dribble),
-                Ok(b"ab".to_vec()),
+                Ok("ab".into()),
                 "{dribble}"
             );
             assert_eq!(decode(&body(MAX_HEAD + 1), dribble), Err(431), "{dribble}");
@@ -1441,18 +1437,14 @@ mod tests {
     #[tokio::test]
     async fn expect_continue_is_answered_before_the_body() {
         let (mut c, _) = start(None);
-        c.write_all(
+        send(
+            &mut c,
             b"POST /a HTTP/1.1\r\nhost: h\r\nexpect: 100-continue\r\ncontent-length: 2\r\n\r\n",
         )
-        .await
-        .unwrap();
-        expect(&mut c, CONTINUE).await;
-        c.write_all(b"hi").await.unwrap();
-        expect(
-            &mut c,
-            b"HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\n\x02hi",
-        )
         .await;
+        expect(&mut c, CONTINUE).await;
+        send(&mut c, b"hi").await;
+        expect(&mut c, ok("\x02hi")).await;
     }
 
     #[tokio::test]
@@ -1464,9 +1456,9 @@ mod tests {
         ] {
             let (mut c, _) = start(Some(idle));
             let begin = Instant::now();
-            c.write_all(req).await.unwrap();
+            send(&mut c, req).await;
             // Nothing was answered: closed without a response, or lingering.
-            assert!(rest(&mut c, idle * 5).await.is_empty());
+            assert!(until_closed(&mut c, idle * 5).await.is_empty());
             assert!(begin.elapsed() >= idle - Duration::from_millis(50));
         }
     }
@@ -1474,14 +1466,16 @@ mod tests {
     #[tokio::test]
     async fn stop_finishes_the_request_in_progress() {
         let (mut c, front) = start(None);
-        c.write_all(b"POST /a HTTP/1.1\r\nhost: h\r\ncontent-length: 2\r\n\r\nh")
-            .await
-            .unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        send(
+            &mut c,
+            b"POST /a HTTP/1.1\r\nhost: h\r\ncontent-length: 2\r\n\r\nh",
+        )
+        .await;
+        sleep(Duration::from_millis(50)).await;
         WORKERS.stop(front);
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        c.write_all(b"i").await.unwrap();
-        let out = rest(&mut c, Duration::from_secs(5)).await;
+        sleep(Duration::from_millis(50)).await;
+        send(&mut c, b"i").await;
+        let out = until_closed(&mut c, SOON).await;
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "HTTP/1.1 200 OK\r\ncontent-length: 3\r\nconnection: close\r\n\r\n\x02hi"
@@ -1508,40 +1502,35 @@ mod tests {
         // Answered from the head and closed; without the lingering read the
         // server would drop its end and this write would fail.
         let (mut c, _) = start(None);
-        c.write_all(b"POST /early HTTP/1.1\r\nhost: h\r\ncontent-length: 1000000\r\n\r\n")
-            .await
-            .unwrap();
-        c.write_all(&vec![b'x'; 1_000_000]).await.unwrap();
+        send(
+            &mut c,
+            b"POST /early HTTP/1.1\r\nhost: h\r\ncontent-length: 1000000\r\n\r\n",
+        )
+        .await;
+        send(&mut c, &vec![b'x'; 1_000_000]).await;
         c.shutdown().await.unwrap();
-        let out = rest(&mut c, Duration::from_secs(5)).await;
+        let out = until_closed(&mut c, SOON).await;
         assert!(String::from_utf8_lossy(&out).starts_with("HTTP/1.1 404 "));
     }
 
     #[tokio::test]
     async fn output_past_the_cap_arrives_whole_and_in_order() {
         let (mut c, _) = start(None);
-        c.write_all(&b"POST /big HTTP/1.1\r\nhost: h\r\n\r\n".repeat(4))
-            .await
-            .unwrap();
-        let one = format!(
-            "HTTP/1.1 200 OK\r\ncontent-length: {BIG}\r\n\r\n{}",
-            "b".repeat(BIG)
-        );
-        let mut buf = vec![0; one.len() * 4];
-        c.read_exact(&mut buf).await.unwrap();
-        assert!(buf == one.repeat(4).into_bytes());
+        send(&mut c, &b"POST /big HTTP/1.1\r\nhost: h\r\n\r\n".repeat(4)).await;
+        let want = ok(&"b".repeat(BIG)).repeat(4);
+        let mut got = vec![0; want.len()];
+        c.read_exact(&mut got).await.unwrap();
+        assert!(got == want.as_bytes());
     }
 
     #[tokio::test]
     async fn a_peer_that_never_reads_is_cut_at_the_idle_timeout() {
         let idle = Duration::from_millis(300);
         let (mut c, _) = start(Some(idle));
-        c.write_all(&b"POST /big HTTP/1.1\r\nhost: h\r\n\r\n".repeat(4))
-            .await
-            .unwrap();
-        tokio::time::sleep(idle * 3).await;
+        send(&mut c, &b"POST /big HTTP/1.1\r\nhost: h\r\n\r\n".repeat(4)).await;
+        sleep(idle * 3).await;
         // What the socket buffer took before the flush was given up.
-        let got = rest(&mut c, Duration::from_secs(5)).await;
+        let got = until_closed(&mut c, SOON).await;
         assert!(
             got.len() < 4 * BIG,
             "closed though its responses were never read"
@@ -1553,16 +1542,14 @@ mod tests {
         let first = Duration::from_millis(300);
         // No idle timeout at all: the first deadline still applies...
         let (mut c, _) = start_with(None, first);
-        c.write_all(b"POST /a HTTP/1.1\r\n").await.unwrap();
-        assert!(rest(&mut c, first * 5).await.is_empty());
+        send(&mut c, b"POST /a HTTP/1.1\r\n").await;
+        assert!(until_closed(&mut c, first * 5).await.is_empty());
         // ...until a response keeps the connection open.
         let (mut c, _) = start_with(None, first);
         for _ in 0..2 {
-            c.write_all(b"POST /a HTTP/1.1\r\nhost: h\r\n\r\n")
-                .await
-                .unwrap();
-            expect(&mut c, b"HTTP/1.1 200 OK\r\ncontent-length: 1\r\n\r\n\x02").await;
-            tokio::time::sleep(first * 2).await;
+            send(&mut c, b"POST /a HTTP/1.1\r\nhost: h\r\n\r\n").await;
+            expect(&mut c, ok("\x02")).await;
+            sleep(first * 2).await;
         }
     }
 
@@ -1570,28 +1557,28 @@ mod tests {
     async fn an_authenticated_body_is_not_held_to_the_first_deadline() {
         let first = Duration::from_millis(300);
         let (mut c, _) = start_with(Some(Duration::from_secs(300)), first);
-        c.write_all(b"POST /a HTTP/1.1\r\nhost: h\r\ncontent-length: 2\r\n\r\nh")
-            .await
-            .unwrap();
-        tokio::time::sleep(first * 2).await;
-        c.write_all(b"i").await.unwrap();
-        expect(
+        send(
             &mut c,
-            b"HTTP/1.1 200 OK\r\ncontent-length: 3\r\n\r\n\x02hi",
+            b"POST /a HTTP/1.1\r\nhost: h\r\ncontent-length: 2\r\n\r\nh",
         )
         .await;
+        sleep(first * 2).await;
+        send(&mut c, b"i").await;
+        expect(&mut c, ok("\x02hi")).await;
     }
 
     #[tokio::test]
     async fn an_authenticated_last_answer_is_not_held_to_the_first_deadline() {
         let first = Duration::from_millis(300);
         let (mut c, _) = start_with(Some(Duration::from_secs(300)), first);
-        c.write_all(b"POST /big HTTP/1.1\r\nhost: h\r\nconnection: close\r\n\r\n")
-            .await
-            .unwrap();
+        send(
+            &mut c,
+            b"POST /big HTTP/1.1\r\nhost: h\r\nconnection: close\r\n\r\n",
+        )
+        .await;
         // The answer does not fit the socket's buffer: the rest waits.
-        tokio::time::sleep(first * 2).await;
-        let out = rest(&mut c, Duration::from_secs(5)).await;
+        sleep(first * 2).await;
+        let out = until_closed(&mut c, SOON).await;
         assert!(out.len() > BIG, "{}", out.len());
     }
 
@@ -1599,20 +1586,15 @@ mod tests {
     async fn the_wait_for_a_request_counts_from_the_end_of_the_flush() {
         let idle = Duration::from_millis(1000);
         let (mut c, _) = start(Some(idle));
-        c.write_all(b"POST /big HTTP/1.1\r\nhost: h\r\n\r\n")
-            .await
-            .unwrap();
+        send(&mut c, b"POST /big HTTP/1.1\r\nhost: h\r\n\r\n").await;
         // A slow reader: the flush takes 0.8 s of the 1...
-        tokio::time::sleep(idle * 4 / 5).await;
-        let mut buf = vec![0; BIG + 64];
-        let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {BIG}\r\n\r\n");
-        c.read_exact(&mut buf[..head.len() + BIG]).await.unwrap();
+        sleep(idle * 4 / 5).await;
+        let mut answer = vec![0; ok(&"b".repeat(BIG)).len()];
+        c.read_exact(&mut answer).await.unwrap();
         // ...and the next request, 0.4 s later, is still answered.
-        tokio::time::sleep(idle * 2 / 5).await;
-        c.write_all(b"POST /a HTTP/1.1\r\nhost: h\r\n\r\n")
-            .await
-            .unwrap();
-        expect(&mut c, b"HTTP/1.1 200 OK\r\ncontent-length: 1\r\n\r\n\x02").await;
+        sleep(idle * 2 / 5).await;
+        send(&mut c, b"POST /a HTTP/1.1\r\nhost: h\r\n\r\n").await;
+        expect(&mut c, ok("\x02")).await;
     }
 
     #[tokio::test]
@@ -1622,11 +1604,11 @@ mod tests {
         let (mut c, front) = start(None);
         let mut req = b"POST /big HTTP/1.1\r\nhost: h\r\n\r\n".repeat(4);
         req.extend_from_slice(b"POST /a HTTP/1.1\r\nhost: h\r\n\r\n");
-        c.write_all(&req).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        send(&mut c, &req).await;
+        sleep(Duration::from_millis(100)).await;
         WORKERS.stop(front);
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let out = rest(&mut c, Duration::from_secs(5)).await;
+        sleep(Duration::from_millis(50)).await;
+        let out = until_closed(&mut c, SOON).await;
         // Answered up to the stop, the last with `connection: close`; the
         // rest were never processed, so the client may retry them.
         let out = String::from_utf8_lossy(&out);

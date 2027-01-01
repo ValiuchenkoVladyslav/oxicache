@@ -134,7 +134,8 @@ impl Shard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Cache, Leased, Ttl, epoch};
+    use crate::tests::won;
+    use crate::{Cache, Ttl, epoch};
 
     /// Every length's bounds, and what each is in MessagePack.
     #[test]
@@ -256,11 +257,7 @@ mod tests {
     #[test]
     fn a_lease_is_cancelled() {
         let c = Cache::for_tests(1 << 20, 1);
-        let lease = |key: &[u8]| match c.lease_get_in(key, 10_000, &epoch::pin()) {
-            Leased::Won(token) => token,
-            _ => panic!("no lease"),
-        };
-        let token = lease(b"k");
+        let token = won(&c, b"k", 10_000);
         assert_eq!(c.incr(b"k", 1, 0), Ok(1));
         assert_eq!(c.lease_set(token, b"k", &[9], 0), Ok(false));
         assert_eq!(c.incr(b"k", 1, 0), Ok(2));

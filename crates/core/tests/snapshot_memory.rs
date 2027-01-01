@@ -8,9 +8,11 @@ use std::fs::File;
 use std::num::NonZeroUsize;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
+use common::peak;
 use oxicache_core::{Cache, Snapshot};
+
+mod common;
 
 const MIB: usize = 1 << 20;
 const CAPACITY: usize = 192 * MIB;
@@ -23,27 +25,6 @@ fn resident() -> usize {
     let line = s.lines().find(|l| l.starts_with("RssAnon:")).unwrap();
     let kb: usize = line.split_whitespace().nth(1).unwrap().parse().unwrap();
     kb << 10
-}
-
-/// The most that `taken` returned while `f` ran. It adds up what is read one
-/// after the other while memory moves between them, so it has to read where
-/// memory goes to before where it comes from: the other way round, some
-/// would be counted twice.
-fn peak(taken: impl Fn() -> usize + Sync, f: impl FnOnce()) -> usize {
-    let done = AtomicBool::new(false);
-    std::thread::scope(|s| {
-        let watch = s.spawn(|| {
-            let mut most = 0;
-            while !done.load(Relaxed) {
-                most = most.max(taken());
-                std::thread::sleep(std::time::Duration::from_micros(500));
-            }
-            most
-        });
-        f();
-        done.store(true, Relaxed);
-        watch.join().unwrap()
-    })
 }
 
 #[test]
@@ -81,6 +62,9 @@ fn memory_stays_flat() {
         let expected = base + CAPACITY / 2..base + CAPACITY + OVER;
         assert!(expected.contains(&before), "{len}: {before}");
         let tmp = dir.join("snapshot.tmp");
+        // Memory moves between what is added up, so that where it goes to is
+        // read before where it comes from: the other way round, some would be
+        // counted twice.
         let taken = || {
             let whole = bytes(std::fs::metadata(&path));
             whole + bytes(std::fs::metadata(&tmp)) + resident()

@@ -9,17 +9,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
-use oxicache_client::{Cluster, Failover, Lease, Tcp};
+use oxicache_client::{Cluster, Lease, Tcp};
 use oxicache_server::log::memory::Broker as Memory;
 use oxicache_server::log::{Broker, Following, RETENTION, Settings, Starting};
 use oxicache_server::{Cache, Options};
 use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
 
-use common::{Line, Served, after_one, any, direct, find_key, lines, zones};
-
-const HOUR: Duration = Duration::from_secs(3600);
-const TICK: Duration = Duration::from_millis(100);
+use common::{
+    HOUR, Line, Rng, Served, TICK, alike, any, direct, find_key, home_after, lines, until_gone,
+    zones,
+};
 
 /// A server that takes part in a log.
 struct Logged {
@@ -83,7 +83,7 @@ async fn a_change_in_one_zone_reaches_the_others() {
     let addrs = [0, 1].map(|i| [servers[i].served.addr()]);
     let mut clients = Vec::new();
     for home in ["a", "b"] {
-        let to = common::alike(zones(&[("a", &addrs[0]), ("b", &addrs[1])]));
+        let to = alike(zones(&[("a", &addrs[0]), ("b", &addrs[1])]));
         clients.push(to.home(home).connect().await.unwrap());
     }
     let [a, b] = &clients[..] else { unreachable!() };
@@ -133,18 +133,11 @@ async fn clients_of_different_servers_read_no_old_value() {
     let some = Cluster::connect(addrs, "t").await.unwrap();
     assert_eq!((all.live().len(), some.live().len()), (2, 1));
     let key = find_key(|k| all.node_for(k) == "a-1");
-    let is_gone = async |c: &Cluster, key: &str| {
-        let start = Instant::now();
-        while c.get::<i64>(key).await.unwrap().is_some() {
-            assert!(start.elapsed() < Duration::from_secs(10), "{key}");
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-    };
     all.set(&key, 1).await.unwrap();
     some.set(&key, 2).await.unwrap();
-    is_gone(&all, &key).await;
+    until_gone(&all, &key).await;
     all.set(&key, 3).await.unwrap();
-    is_gone(&some, &key).await;
+    until_gone(&some, &key).await;
 
     let Lease::Won(token) = some.get::<i64>(&key).lease(HOUR).await.unwrap() else {
         panic!("it is gone");
@@ -157,7 +150,7 @@ async fn clients_of_different_servers_read_no_old_value() {
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
     all.del("last").await.unwrap();
-    is_gone(&some, "last").await;
+    until_gone(&some, "last").await;
     // That is after it in the log.
     assert!(!some.set(&key, 3).lease(token).await.unwrap());
     assert_eq!(all.get(&key).await.unwrap(), Some(4));
@@ -183,10 +176,7 @@ async fn no_server_keeps_an_old_value() {
     let servers = SERVERS.map(|(name, zone)| Logged::start(&broker, name, zone));
     let addrs = servers.each_ref().map(|s| s.served.addr());
     let (vias, sets) = lines(&addrs).await;
-    let policy = Failover {
-        home_after: TICK * 2,
-        ..after_one(TICK)
-    };
+    let policy = home_after(TICK * 2);
     let mut clients = Vec::new();
     for home in ["a", "a", "b", "b"] {
         let of = zones(&[("a", &vias[..3]), ("b", &vias[3..])]);
@@ -291,17 +281,5 @@ async fn no_server_keeps_an_old_value() {
         }
         assert!(Instant::now() < end, "{queued} queued, {old:#?}");
         tokio::time::sleep(TICK).await;
-    }
-}
-
-struct Rng(u64);
-
-impl Rng {
-    fn below(&mut self, n: u64) -> u64 {
-        self.0 = self
-            .0
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        (self.0 >> 33) % n
     }
 }

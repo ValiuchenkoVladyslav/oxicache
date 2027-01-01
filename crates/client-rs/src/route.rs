@@ -37,13 +37,9 @@ use crate::{
 /// A status and body, as a server answers.
 type Answer = (Status, Bytes);
 
-/// What places a request, when it is not the key in its body.
-#[derive(Clone)]
-pub(crate) enum Via {
-    Key,
-    /// A TAKE's route, or its first bucket's key.
-    Route(Body),
-}
+/// What places a request, when it is not the key in its body: a TAKE's route, or its
+/// first bucket's key.
+pub(crate) type Route = Option<Body>;
 
 /// How often a request looks for its server anew when another one answers at
 /// the address, before it is a failure.
@@ -78,7 +74,7 @@ struct Post {
 
 impl Post {
     fn new(seat: Arc<Seat>, op: Op, body: Body) -> Self {
-        let started = seat.node.client.start(Some(seat.who), op, body);
+        let started = seat.node.client.start(Some(seat.who.number), op, body);
         Self { seat, op, started }
     }
 
@@ -88,8 +84,8 @@ impl Post {
     /// sent.
     async fn land(self, inner: &Inner, once: bool) -> Landing {
         let Self { seat, op, started } = self;
-        let client = &seat.node.client;
-        match client.finish(started, Some(seat.who), op, once).await {
+        let (client, who) = (&seat.node.client, Some(seat.who.number));
+        match client.finish(started, who, op, once).await {
             Ok(result) => {
                 inner.note(&seat.node, &result);
                 Ok(result)
@@ -109,7 +105,6 @@ impl Post {
 /// something else.
 struct Through<F: Future<Output: Send + 'static> + Send + 'static> {
     work: Option<Pin<Box<F>>>,
-    begun: bool,
     is_awaited: Arc<AtomicBool>,
     /// That of the cluster: whoever drops this may be outside any.
     runtime: Runtime,
@@ -120,7 +115,6 @@ impl<F: Future<Output: Send + 'static> + Send + 'static> Through<F> {
         let is_awaited = Arc::new(AtomicBool::new(true));
         Self {
             work: Some(Box::pin(work(is_awaited.clone()))),
-            begun: false,
             is_awaited,
             runtime: runtime.clone(),
         }
@@ -131,7 +125,6 @@ impl<F: Future<Output: Send + 'static> + Send + 'static> Future for Through<F> {
     type Output = F::Output;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
-        self.begun = true;
         let work = self.work.as_mut().expect("polled after it was done");
         let done = work.as_mut().poll(cx);
         if done.is_ready() {
@@ -143,9 +136,7 @@ impl<F: Future<Output: Send + 'static> + Send + 'static> Future for Through<F> {
 
 impl<F: Future<Output: Send + 'static> + Send + 'static> Drop for Through<F> {
     fn drop(&mut self) {
-        if let Some(work) = self.work.take()
-            && self.begun
-        {
+        if let Some(work) = self.work.take() {
             self.is_awaited.store(false, Relaxed);
             self.runtime.spawn(work);
         }
@@ -160,7 +151,7 @@ impl Cluster {
         key: &[u8],
         op: Op,
         body: Body,
-        via: Via,
+        route: Route,
         decode: Decode<T>,
     ) -> Pending<'a, T> {
         let seat = self.inner.seat(key);
@@ -168,8 +159,8 @@ impl Cluster {
             return Box::pin(self.update(seat, op, body, decode));
         }
         match seat {
-            Some(seat) => Box::pin(self.call(seat, op, body, via, decode)),
-            None => Box::pin(self.place(op, body, via, decode)),
+            Some(seat) => Box::pin(self.call(seat, op, body, route, decode)),
+            None => Box::pin(self.place(op, body, route, decode)),
         }
     }
 
@@ -191,22 +182,22 @@ impl Cluster {
         seat: Arc<Seat>,
         op: Op,
         body: Body,
-        via: Via,
+        route: Route,
         decode: Decode<T>,
     ) -> Result<T> {
         let post = Post::new(seat, op, body);
         match post.land(&self.inner, false).await {
             Ok(result) => result.and_then(|(status, body)| decode(status, body)),
-            Err(Moved(body)) => Box::pin(self.place(op, body, via, decode)).await,
+            Err(Moved(body)) => Box::pin(self.place(op, body, route, decode)).await,
         }
     }
 
     /// Send a request that has no server yet, or not the right one.
-    async fn place<T>(&self, op: Op, mut body: Body, via: Via, decode: Decode<T>) -> Result<T> {
+    async fn place<T>(&self, op: Op, mut body: Body, route: Route, decode: Decode<T>) -> Result<T> {
         for _ in 0..MOVES {
-            let key = match &via {
-                Via::Route(route) => route,
-                Via::Key => wire::key_of(op as u8, &body),
+            let key = match &route {
+                Some(route) => route,
+                None => wire::key_of(op as u8, &body),
             };
             let seat = self.inner.find(key).await?;
             match Post::new(seat, op, body).land(&self.inner, false).await {
@@ -244,11 +235,7 @@ impl Cluster {
             return Err(Error::RequestTooLarge(body.len()));
         }
         if n == 0 {
-            return Ok(Outcome {
-                body: Bytes::new(),
-                index: Box::new([]),
-                failures: Vec::new(),
-            });
+            return merged(&[], Vec::new());
         }
         let work = |is_awaited| inner.batch(body, n, is_awaited);
         Through::new(self.inner.runtime(), work).await
@@ -336,11 +323,12 @@ impl Inner {
             for i in std::mem::take(&mut left) {
                 let key = keys[i as usize];
                 // It may be at another address by now.
-                let is_it =
-                    |seat: &Seat| seat.name == failed.name && seat.node.zone == failed.node.zone;
+                let is_it = |seat: &Seat| {
+                    seat.name() == failed.name() && seat.node.zone == failed.node.zone
+                };
                 let another =
-                    |seat: &Seat| seat.has_log && !is_it(seat) && !has_failed(&tried, seat);
-                let next = match failed.has_log {
+                    |seat: &Seat| seat.has_log() && !is_it(seat) && !has_failed(&tried, seat);
+                let next = match failed.has_log() {
                     true => view.locate(key, another).filter(|(_, s)| another(s)),
                     false => None,
                 };
@@ -405,21 +393,17 @@ impl Inner {
         // keys all land on one server is sent exactly as it was built.
         if let Some(seat) = self.whole(&body)? {
             let post = Post::new(seat.clone(), Op::Batch, body.clone().into());
-            match post.land(&self, true).await {
-                Ok(result) => {
-                    let outcome = result.and_then(|(_, body)| Outcome::of(body, n));
-                    let Err(e) = outcome else { return outcome };
-                    let items: Vec<_> = (0..).take(n).collect();
-                    let mut replies = vec![None; n];
-                    Box::pin(self.not_answered(&seat, &body, &items, e, &mut replies)).await?;
-                    return merged(&replies, Vec::new());
-                }
-                Err(Moved(_)) if is_awaited.load(Relaxed) => {}
-                Err(Moved(_)) => {
-                    let keys = updated(&body).collect::<Vec<_>>();
-                    Box::pin(self.make_up(&seat, &keys)).await;
-                    return Err(Error::Closed);
-                }
+            let outcome = match post.land(&self, true).await {
+                Ok(result) => Some(result.and_then(|(_, body)| Outcome::of(body, n))),
+                Err(Moved(_)) if is_awaited.load(Relaxed) => None,
+                Err(Moved(_)) => Some(Err(Error::Closed)),
+            };
+            if let Some(outcome) = outcome {
+                let Err(e) = outcome else { return outcome };
+                let items: Vec<_> = (0..).take(n).collect();
+                let mut replies = vec![None; n];
+                Box::pin(self.not_answered(&seat, &body, &items, e, &mut replies)).await?;
+                return merged(&replies, Vec::new());
             }
         }
         Box::pin(self.split(&body, n, is_awaited)).await
@@ -473,23 +457,21 @@ impl Inner {
             let mut again: Vec<u32> = Vec::new();
             for (post, items) in posts(parcels) {
                 let seat = post.seat.clone();
-                let e = match post.land(self, true).await {
-                    Ok(answer) => {
-                        match answer.and_then(|(_, body)| Outcome::of(body, items.len())) {
-                            Ok(outcome) => {
-                                fill(&mut replies, &items, &outcome);
-                                continue;
-                            }
-                            Err(e) => e,
-                        }
-                    }
+                let outcome = match post.land(self, true).await {
+                    Ok(answer) => answer.and_then(|(_, body)| Outcome::of(body, items.len())),
                     Err(Moved(_)) if moves > 0 && is_awaited.load(Relaxed) => {
                         again.extend(items);
                         continue;
                     }
-                    Err(Moved(_)) => Error::Closed,
+                    Err(Moved(_)) => Err(Error::Closed),
                 };
-                let missed = self.not_answered(&seat, body, &items, e, &mut replies);
+                let missed = match outcome {
+                    Ok(outcome) => {
+                        fill(&mut replies, &items, &outcome);
+                        continue;
+                    }
+                    Err(e) => self.not_answered(&seat, body, &items, e, &mut replies),
+                };
                 if let Err(e) = missed.await {
                     failures.push((items, e));
                 }
@@ -526,9 +508,8 @@ impl Inner {
             return Err(e);
         }
         let all: Vec<_> = wire::frames(body)?.collect();
-        let of = |&i: &u32| (i, all[i as usize]);
-        let updates = items.iter().map(of);
-        let updates: Vec<_> = updates.filter(|(_, (op, _))| is_update_op(*op)).collect();
+        let mut updates: Vec<_> = items.iter().map(|&i| (i, all[i as usize])).collect();
+        updates.retain(|(_, (op, _))| Op::from_u8(*op).is_some_and(is_update));
         if updates.is_empty() {
             return Err(e);
         }
@@ -553,17 +534,6 @@ impl Inner {
 /// with more than its items.
 fn is_no_reply(e: &Error) -> bool {
     matches!(e, Error::Count { .. } | Error::Decode(_))
-}
-
-fn is_update_op(op: u8) -> bool {
-    Op::from_u8(op).is_some_and(is_update)
-}
-
-/// The keys that a batch updates.
-fn updated(body: &[u8]) -> impl Iterator<Item = &[u8]> {
-    let items = wire::frames(body).into_iter().flatten();
-    let updates = items.filter(|(op, _)| is_update_op(*op));
-    updates.map(|(op, item)| wire::key_of(op, item))
 }
 
 /// Put an item in the parcel for the server at place `at` of the ring.

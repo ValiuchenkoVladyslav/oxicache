@@ -40,7 +40,7 @@
 //! `NotFound` so that one reader refreshes the key before it expires; a
 //! window of 0 makes it SETEX. GETDEL is DEL that answers with the value
 //! it removed, read and removed atomically. A batch carries items of
-//! any op but AUTH, PING and BATCH (at most [`MAX_ITEMS`]) and
+//! any op but AUTH, PING, BATCH and TAKE (at most [`MAX_ITEMS`]) and
 //! answers each exactly as the standalone op would, in order; a malformed
 //! envelope is `BadRequest` for the whole frame, a bad item is its own
 //! status. Error bodies are UTF-8 messages.
@@ -68,8 +68,7 @@
 //! TAKE takes a token from each of up to [`MAX_BUCKETS`] rate limit buckets
 //! (GCRA), or from none if one of them is empty: `retry_us` is 0 if it did,
 //! and otherwise how long until each has one, `refused_by` being the place
-//! of the bucket that takes longest. `remaining` is what each has left. Not
-//! allowed in a batch.
+//! of the bucket that takes longest. `remaining` is what each has left.
 //!
 //! INCR adds `delta` to the MessagePack integer a key holds, 0 if it is
 //! absent, and answers the sum. `ttl_ms` (0 for none) is only for the entry
@@ -536,7 +535,7 @@ pub fn retry_ms(body: &[u8]) -> Result<u32> {
     Ok(ms as u32)
 }
 
-/// Append an EXPIRE body: a TTL in milliseconds (0 for none) and the key.
+/// Append the body [`encode_expire`] makes.
 #[inline]
 fn put_expire(out: &mut BytesMut, key: &[u8], ttl_ms: u64) {
     out.put_u64_le(ttl_ms);
@@ -563,8 +562,7 @@ pub fn ttl_ms(body: &[u8]) -> Result<u64> {
     exact_u64(body)
 }
 
-/// Append an INCR or DECR body: what to add or subtract, a TTL in milliseconds for an entry it
-/// makes (0 for none), and the key.
+/// Append the body [`encode_incr`] makes.
 #[inline]
 fn put_incr(out: &mut BytesMut, key: &[u8], delta: i64, ttl_ms: u64) {
     out.put_i64_le(delta);
@@ -624,15 +622,11 @@ pub fn take_body(body: &[u8]) -> Result<([Bucket<'_>; MAX_BUCKETS], usize)> {
     }
     let mut buckets = [Bucket::default(); MAX_BUCKETS];
     for b in &mut buckets[..n] {
-        let (capacity, r) = split_count(rest)?;
-        let (refill_us, r) = split_u64(r)?;
-        let (key, r) = set_body(r)?;
-        *b = Bucket {
-            key,
-            capacity: capacity as u32,
-            refill_us,
-        };
-        rest = r;
+        let capacity;
+        (capacity, rest) = split_count(rest)?;
+        b.capacity = capacity as u32;
+        (b.refill_us, rest) = split_u64(rest)?;
+        (b.key, rest) = set_body(rest)?;
     }
     ended(rest)?;
     Ok((buckets, n))
@@ -924,10 +918,8 @@ impl<'a> Iterator for Frames<'a> {
         self.left -= 1;
         // SAFETY: `frames` walked every header and length once already.
         unsafe {
-            let h = &*(self.rest.as_ptr() as *const [u8; HEADER_LEN]);
-            let (tag, len) = decode_header(h);
+            let (tag, len) = decode_header(self.rest.first_chunk().unwrap_unchecked());
             let rest = self.rest.get_unchecked(HEADER_LEN..);
-            debug_assert!(rest.len() >= len);
             let (body, rest) = rest.split_at_unchecked(len);
             self.rest = rest;
             Some((tag, body))
@@ -961,6 +953,19 @@ mod tests {
         }
     }
 
+    fn truncated<T>(needed: usize) -> Result<T> {
+        Err(DecodeError::Truncated { needed })
+    }
+
+    /// Checks that `batch` holds the items `want`, in order.
+    #[track_caller]
+    fn assert_items(batch: BatchEncoder, want: &[(Op, &[u8])]) {
+        let body = batch.finish();
+        let items: Vec<_> = frames(&body).unwrap().collect();
+        let want: Vec<_> = want.iter().map(|&(op, b)| (op as u8, b)).collect();
+        assert_eq!(items, want);
+    }
+
     #[test]
     fn identity_round_trips_and_refuses_what_names_no_one() {
         let id = Identity {
@@ -980,22 +985,15 @@ mod tests {
         for cut in 0..body.len() - id.version.len() {
             assert!(Identity::decode(&body[..cut]).is_err(), "{cut}");
         }
+        let named = |name: &str, zone: &str| Identity {
+            name: name.into(),
+            zone: zone.into(),
+            ..id.clone()
+        };
         for bad in ["", "a b", "a;b", "кеш", &"x".repeat(MAX_LABEL + 1)] {
-            for id in [
-                Identity {
-                    name: bad.into(),
-                    ..id.clone()
-                },
-                Identity {
-                    zone: bad.into(),
-                    ..id.clone()
-                },
-            ] {
-                assert_eq!(
-                    Identity::decode(&id.encode()),
-                    Err(DecodeError::Anonymous),
-                    "{id:?}"
-                );
+            for id in [named(bad, &id.zone), named(&id.name, bad)] {
+                let decoded = Identity::decode(&id.encode());
+                assert_eq!(decoded, Err(DecodeError::Anonymous), "{id:?}");
             }
         }
     }
@@ -1010,96 +1008,48 @@ mod tests {
     fn set_body_roundtrip() {
         let b = encode_set(b"key", b"value bytes");
         assert_eq!(b.len(), set_size(b"key", b"value bytes"));
-        assert_eq!(set_body(&b).unwrap(), (&b"key"[..], &b"value bytes"[..]));
-        assert_eq!(
-            set_body(&encode_set(b"", b"")).unwrap(),
-            (&b""[..], &b""[..])
-        );
-        assert!(matches!(
-            set_body(&[1, 0]),
-            Err(DecodeError::Truncated { needed: 2 })
-        ));
-        assert!(matches!(
-            set_body(&[9, 0, 0, 0, 1]),
-            Err(DecodeError::Truncated { needed: 8 })
-        ));
+        assert_eq!(set_body(&b), Ok((&b"key"[..], &b"value bytes"[..])));
+        assert_eq!(set_body(&encode_set(b"", b"")), Ok((&b""[..], &b""[..])));
+        assert_eq!(set_body(&[1, 0]), truncated(2));
+        assert_eq!(set_body(&[9, 0, 0, 0, 1]), truncated(8));
     }
 
     #[test]
     fn set_ex_body_roundtrip() {
-        let b = encode_set_ex(b"key", b"value", 0x0102_0304_0506_0708);
-        assert_eq!(b.len(), set_ex_size(b"key", b"value"));
-        assert_eq!(&b[..8], &0x0102_0304_0506_0708u64.to_le_bytes());
-        assert_eq!(&b[8..], &encode_set(b"key", b"value")[..]);
-        assert_eq!(
-            set_ex_body(&b).unwrap(),
-            (0x0102_0304_0506_0708, &b"key"[..], &b"value"[..])
-        );
-        assert_eq!(
-            any_set_body(Op::SetEx as u8, &b).unwrap(),
-            (&b"key"[..], &b"value"[..], 0x0102_0304_0506_0708, 0)
-        );
-        assert_eq!(
-            any_set_body(Op::Set as u8, &encode_set(b"k", b"v")).unwrap(),
-            (&b"k"[..], &b"v"[..], 0, 0)
-        );
-        assert!(matches!(
-            set_ex_body(&[1, 2, 3]),
-            Err(DecodeError::Truncated { needed: 5 })
-        ));
-        assert!(matches!(
-            set_ex_body(&[0; 10]),
-            Err(DecodeError::Truncated { needed: 2 })
-        ));
+        let (k, v, ttl) = (&b"key"[..], &b"value"[..], 0x0102_0304_0506_0708);
+        let (set, b) = (encode_set(k, v), encode_set_ex(k, v, ttl));
+        assert_eq!(b.len(), set_ex_size(k, v));
+        assert_eq!(b, [&ttl.to_le_bytes()[..], &set].concat());
+        assert_eq!(set_ex_body(&b), Ok((ttl, k, v)));
+        assert_eq!(any_set_body(Op::SetEx as u8, &b), Ok((k, v, ttl, 0)));
+        assert_eq!(any_set_body(Op::Set as u8, &set), Ok((k, v, 0, 0)));
+        assert_eq!(set_ex_body(&[1, 2, 3]), truncated(5));
+        assert_eq!(set_ex_body(&[0; 10]), truncated(2));
     }
 
     #[test]
     fn set_xf_body_roundtrip() {
-        let b = encode_set_xf(b"key", b"value", 0x0102_0304_0506_0708, 0x0A0B_0C0D);
-        assert_eq!(b.len(), set_xf_size(b"key", b"value"));
-        assert_eq!(&b[..8], &0x0102_0304_0506_0708u64.to_le_bytes());
-        assert_eq!(&b[8..12], &0x0A0B_0C0Du32.to_le_bytes());
-        assert_eq!(&b[12..], &encode_set(b"key", b"value")[..]);
-        assert_eq!(
-            set_xf_body(&b).unwrap(),
-            (
-                0x0102_0304_0506_0708,
-                0x0A0B_0C0D,
-                &b"key"[..],
-                &b"value"[..]
-            )
-        );
-        assert_eq!(
-            any_set_body(Op::SetXf as u8, &b).unwrap(),
-            (
-                &b"key"[..],
-                &b"value"[..],
-                0x0102_0304_0506_0708,
-                0x0A0B_0C0D
-            )
-        );
-        assert!(matches!(
-            set_xf_body(&[0; 10]),
-            Err(DecodeError::Truncated { needed: 2 })
-        ));
-        assert!(matches!(
-            set_xf_body(&[0; 13]),
-            Err(DecodeError::Truncated { needed: 3 })
-        ));
+        let (k, v) = (&b"key"[..], &b"value"[..]);
+        let (ttl, early) = (0x0102_0304_0506_0708, 0x0A0B_0C0D);
+        let b = encode_set_xf(k, v, ttl, early);
+        assert_eq!(b.len(), set_xf_size(k, v));
+        assert_eq!(b[..8], ttl.to_le_bytes());
+        assert_eq!(b[8..12], early.to_le_bytes());
+        assert_eq!(b[12..], encode_set(k, v));
+        assert_eq!(set_xf_body(&b), Ok((ttl, early, k, v)));
+        assert_eq!(any_set_body(Op::SetXf as u8, &b), Ok((k, v, ttl, early)));
+        assert_eq!(set_xf_body(&[0; 10]), truncated(2));
+        assert_eq!(set_xf_body(&[0; 13]), truncated(3));
         // Through a batch: a window makes it SETXF, none SETEX.
         let mut enc = BatchEncoder::new();
         enc.set_xf_with(b"a", Some((60_000, 500)), put(b"1"))
             .unwrap();
         enc.set_xf_with(b"b", Some((60_000, 0)), put(b"2")).unwrap();
-        let body = enc.finish();
-        let items: Vec<_> = frames(&body).unwrap().collect();
-        assert_eq!(
-            items,
-            [
-                (Op::SetXf as u8, &encode_set_xf(b"a", b"1", 60_000, 500)[..]),
-                (Op::SetEx as u8, &encode_set_ex(b"b", b"2", 60_000)[..]),
-            ]
-        );
+        let want = [
+            (Op::SetXf, &encode_set_xf(b"a", b"1", 60_000, 500)[..]),
+            (Op::SetEx, &encode_set_ex(b"b", b"2", 60_000)),
+        ];
+        assert_items(enc, &want);
     }
 
     #[test]
@@ -1112,19 +1062,15 @@ mod tests {
         b.del(b"");
         b.getdel(b"g");
         assert_eq!(b.len(), 5);
-        let body = b.finish();
-        let items: Vec<_> = frames(&body).unwrap().collect();
-        assert_eq!(
-            items,
-            vec![
-                (Op::Get as u8, &b"a"[..]),
-                (Op::Set as u8, &encode_set(b"k", b"v")[..]),
-                (Op::SetEx as u8, &encode_set_ex(b"t", b"w", 1500)[..]),
-                (Op::Del as u8, &b""[..]),
-                (Op::GetDel as u8, &b"g"[..]),
-            ]
-        );
-        assert_eq!(frames(&BatchEncoder::new().finish()).unwrap().len(), 0);
+        let want = [
+            (Op::Get, &b"a"[..]),
+            (Op::Set, &encode_set(b"k", b"v")),
+            (Op::SetEx, &encode_set_ex(b"t", b"w", 1500)),
+            (Op::Del, b""),
+            (Op::GetDel, b"g"),
+        ];
+        assert_items(b, &want);
+        assert_items(BatchEncoder::new(), &[]);
     }
 
     #[test]
@@ -1143,14 +1089,8 @@ mod tests {
             }
         }
         assert_eq!((even.len(), odd.len()), (2, 1));
-        assert_eq!(
-            frames(&even.finish()).unwrap().collect::<Vec<_>>(),
-            vec![(Op::Get as u8, &b"a"[..]), (Op::Del as u8, &b"z"[..])]
-        );
-        assert_eq!(
-            frames(&odd.finish()).unwrap().collect::<Vec<_>>(),
-            vec![(Op::Set as u8, &encode_set(b"k", b"v")[..])]
-        );
+        assert_items(even, &[(Op::Get, b"a"), (Op::Del, b"z")]);
+        assert_items(odd, &[(Op::Set, &encode_set(b"k", b"v"))]);
     }
 
     #[test]
@@ -1165,17 +1105,13 @@ mod tests {
         assert_eq!(b.len(), 2);
         b.set_ex_with(b"t", Some(250), put(b"ttl")).unwrap();
         b.del(b"z");
-        let body = b.finish();
-        let items: Vec<_> = frames(&body).unwrap().collect();
-        assert_eq!(
-            items,
-            vec![
-                (Op::Get as u8, &b"a"[..]),
-                (Op::Set as u8, &encode_set(b"k", b"value")[..]),
-                (Op::SetEx as u8, &encode_set_ex(b"t", b"ttl", 250)[..]),
-                (Op::Del as u8, &b"z"[..]),
-            ]
-        );
+        let want = [
+            (Op::Get, &b"a"[..]),
+            (Op::Set, &encode_set(b"k", b"value")),
+            (Op::SetEx, &encode_set_ex(b"t", b"ttl", 250)),
+            (Op::Del, b"z"),
+        ];
+        assert_items(b, &want);
     }
 
     #[test]
@@ -1196,30 +1132,17 @@ mod tests {
 
     #[test]
     fn rejects_malformed() {
-        assert!(matches!(
-            frames(&[1, 0]),
-            Err(DecodeError::Truncated { .. })
-        ));
+        let items = |body: &[u8]| frames(body).map(|f| f.len());
+        assert_eq!(items(&[1, 0]), truncated(2));
         // One item announced, only part of its header present.
-        assert!(matches!(
-            frames(&[1, 0, 0, 0, 1, 0]),
-            Err(DecodeError::Truncated { needed: 3 })
-        ));
+        assert_eq!(items(&[1, 0, 0, 0, 1, 0]), truncated(3));
         // Item claims 100 bytes, has none.
-        assert!(matches!(
-            frames(&[1, 0, 0, 0, 1, 100, 0, 0, 0]),
-            Err(DecodeError::Truncated { needed: 100 })
-        ));
-        assert!(matches!(
-            frames(&[0, 0, 0, 0, 9]),
-            Err(DecodeError::Trailing(1))
-        ));
+        assert_eq!(items(&[1, 0, 0, 0, 1, 100, 0, 0, 0]), truncated(100));
+        assert_eq!(items(&[0, 0, 0, 0, 9]), Err(DecodeError::Trailing(1)));
         let mut too_many = ((MAX_ITEMS + 1) as u32).to_le_bytes().to_vec();
         too_many.resize(U32 + HEADER_LEN * (MAX_ITEMS + 1), 0);
-        assert_eq!(
-            frames(&too_many).unwrap_err(),
-            DecodeError::TooMany(MAX_ITEMS + 1)
-        );
+        let refusal = Err(DecodeError::TooMany(MAX_ITEMS + 1));
+        assert_eq!(items(&too_many), refusal);
         assert_eq!(
             DecodeError::TooMany(70000).to_string(),
             "70000 items in one batch exceeds the limit of 65536"
@@ -1243,7 +1166,6 @@ mod tests {
         ]);
         let (buckets, n) = take_body(&body).unwrap();
         assert_eq!(buckets[..n], [a, empty]);
-        assert_eq!(Op::from_u8(16), Some(Op::Take));
         assert_eq!(key_of(Op::Take as u8, &body), b"a");
         assert_eq!(key_of(Op::Take as u8, b"junk"), b"junk");
         for cut in 0..body.len() {
@@ -1274,29 +1196,32 @@ mod tests {
 
     #[test]
     fn unknown_status_byte() {
-        assert_eq!(Status::from_u8(5), Some(Status::NotFound));
-        assert_eq!(Status::from_u8(6), Some(Status::Lease));
-        assert_eq!(Status::from_u8(7), Some(Status::Retry));
-        assert_eq!(Status::from_u8(8), Some(Status::Exists));
+        let statuses = [
+            (Status::Ok, true),
+            (Status::BadRequest, false),
+            (Status::UnknownOp, false),
+            (Status::TooLarge, false),
+            (Status::Unauthorized, false),
+            (Status::NotFound, true),
+            (Status::Lease, true),
+            (Status::Retry, true),
+            (Status::Exists, true),
+        ];
+        for (b, (status, is_answer)) in (0..).zip(statuses) {
+            assert_eq!((Status::from_u8(b), status as u8), (Some(status), b));
+            assert_eq!(status.is_answer(), is_answer, "{status:?}");
+        }
         assert_eq!(Status::from_u8(9), None);
-        assert_eq!(Op::from_u8(6), Some(Op::Batch));
-        assert_eq!(Op::from_u8(7), Some(Op::SetEx));
-        assert_eq!(Op::from_u8(8), Some(Op::SetXf));
-        assert_eq!(Op::from_u8(9), Some(Op::GetDel));
-        assert_eq!(Op::from_u8(10), Some(Op::LeaseGet));
-        assert_eq!(Op::from_u8(11), Some(Op::LeaseSet));
-        assert_eq!(Op::from_u8(12), Some(Op::Add));
-        assert_eq!(Op::from_u8(13), Some(Op::Expire));
-        assert_eq!(Op::from_u8(14), Some(Op::Persist));
-        assert_eq!(Op::from_u8(15), Some(Op::Ttl));
-        assert_eq!(Op::from_u8(17), Some(Op::Incr));
-        assert_eq!(Op::from_u8(18), Some(Op::Decr));
-        assert_eq!(Op::from_u8(19), None);
-        assert!(is_set(2) && is_set(7) && is_set(8));
-        assert!(!is_set(1) && !is_set(3) && !is_set(9) && !is_set(10) && !is_set(11));
-        assert!(!is_set(12) && !is_set(13) && !is_set(14) && !is_set(15));
-        assert!(Status::Retry.is_answer() && !Status::TooLarge.is_answer());
-        assert!(Status::Exists.is_answer());
+        use Op::*;
+        let ops = [
+            Get, Set, Del, Auth, Ping, Batch, SetEx, SetXf, GetDel, LeaseGet, LeaseSet, Add,
+            Expire, Persist, Ttl, Take, Incr, Decr,
+        ];
+        for (b, op) in (1..).zip(ops) {
+            assert_eq!((Op::from_u8(b), op as u8), (Some(op), b));
+            assert_eq!(is_set(b), [Set, SetEx, SetXf].contains(&op), "{op:?}");
+        }
+        assert_eq!((Op::from_u8(0), Op::from_u8(19)), (None, None));
     }
 
     #[test]
@@ -1305,17 +1230,13 @@ mod tests {
         enc.expire(b"k", 30_000);
         enc.persist(b"k");
         enc.ttl(b"k");
-        let body = enc.finish();
-        let items: Vec<_> = frames(&body).unwrap().collect();
         let expire = encode_expire(b"k", 30_000);
-        assert_eq!(
-            items,
-            [
-                (Op::Expire as u8, &expire[..]),
-                (Op::Persist as u8, &b"k"[..]),
-                (Op::Ttl as u8, &b"k"[..]),
-            ]
-        );
+        let want = [
+            (Op::Expire, &expire[..]),
+            (Op::Persist, b"k"),
+            (Op::Ttl, b"k"),
+        ];
+        assert_items(enc, &want);
         assert_eq!(expire_body(&expire), Ok((30_000, &b"k"[..])));
         assert_eq!(expire_body(&expire[..8]), Ok((30_000, &b""[..])));
         assert!(expire_body(&expire[..7]).is_err());
@@ -1344,12 +1265,7 @@ mod tests {
         let mut enc = BatchEncoder::new();
         enc.incr(b"k", -2, 1 << 33);
         enc.decr(b"k", -2, 1 << 33);
-        let batch = enc.finish();
-        let items: Vec<_> = frames(&batch).unwrap().collect();
-        assert_eq!(
-            items,
-            [(Op::Incr as u8, &body[..]), (Op::Decr as u8, &body[..])]
-        );
+        assert_items(enc, &[(Op::Incr, &body), (Op::Decr, &body)]);
         assert_eq!(incr_value(&(-7i64).to_le_bytes()), Ok(-7));
         assert!(incr_value(&[0; 7]).is_err());
         assert!(incr_value(&[0; 9]).is_err());
@@ -1361,10 +1277,8 @@ mod tests {
         enc.add_with(b"lock", 30_000, 0, put(b"me")).unwrap();
         assert_eq!(enc.add_with(b"bad", 1, 0, |_| Err("no")), Err("no"));
         assert_eq!(enc.len(), 1);
-        let body = enc.finish();
-        let items: Vec<_> = frames(&body).unwrap().collect();
         let want = encode_set_xf(b"lock", b"me", 30_000, 0);
-        assert_eq!(items, [(Op::Add as u8, &want[..])]);
+        assert_items(enc, &[(Op::Add, &want)]);
         assert_eq!(key_of(Op::Add as u8, &want), b"lock");
         assert_eq!(key_of(Op::Add as u8, &want[..3]), &want[..3]);
     }
@@ -1375,10 +1289,7 @@ mod tests {
         assert_eq!(&g[..4], &0x0102_0304u32.to_le_bytes());
         assert_eq!(lease_get_body(&g).unwrap(), (0x0102_0304, &b"key"[..]));
         assert_eq!(key_of(Op::LeaseGet as u8, &g), b"key");
-        assert!(matches!(
-            lease_get_body(&[1, 2]),
-            Err(DecodeError::Truncated { needed: 2 })
-        ));
+        assert_eq!(lease_get_body(&[1, 2]), truncated(2));
         let b = encode_lease_set(b"key", b"value", 9, 60_000, 500);
         assert_eq!(b.len(), lease_set_size(b"key", b"value"));
         assert_eq!(&b[..8], &9u64.to_le_bytes());

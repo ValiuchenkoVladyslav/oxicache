@@ -269,9 +269,11 @@ mod tests {
 
     use super::*;
     use crate::log::Log;
+    use crate::tcp::tests::{SOON, frame, open, reply, send, until_closed};
     use crate::tcp::{Options, Running, Server};
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
     use tokio::net::TcpStream;
+    use tokio::time::{sleep, timeout};
 
     fn opts() -> Options {
         Options::new(b"s3cret".to_vec())
@@ -302,8 +304,8 @@ mod tests {
     const AUTH: [(&str, &str); 1] = [("Authorization", "Bearer s3cret")];
 
     /// Minimal HTTP/1.1 client: one request on `c`, returns status and body.
-    async fn call<S: AsyncRead + AsyncWrite + Unpin>(
-        c: &mut S,
+    async fn call(
+        c: &mut (impl AsyncRead + AsyncWrite + Unpin),
         method: &str,
         path: &str,
         headers: &[(&str, &str)],
@@ -320,82 +322,66 @@ mod tests {
         c.flush().await.unwrap();
         let mut buf = Vec::new();
         let head_end = loop {
-            let mut chunk = [0u8; 4096];
-            let n = c.read(&mut chunk).await.unwrap();
+            let n = c.read_buf(&mut buf).await.unwrap();
             assert!(n > 0, "connection closed before a response");
-            buf.extend_from_slice(&chunk[..n]);
             if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                 break i + 4;
             }
         };
-        let head = String::from_utf8(buf[..head_end].to_vec()).unwrap();
-        let status: u16 = head.split_whitespace().nth(1).unwrap().parse().unwrap();
-        let len: usize = head
-            .lines()
-            .find_map(|l| {
-                l.to_ascii_lowercase()
-                    .strip_prefix("content-length: ")
-                    .map(String::from)
-            })
-            .map_or(0, |v| v.trim().parse().unwrap());
-        let mut body = buf[head_end..].to_vec();
-        while body.len() < len {
-            let mut chunk = vec![0u8; len - body.len()];
-            let n = c.read(&mut chunk).await.unwrap();
-            assert!(n > 0);
-            body.extend_from_slice(&chunk[..n]);
-        }
-        assert_eq!(body.len(), len);
+        let mut body = buf.split_off(head_end);
+        let head = String::from_utf8(buf).unwrap();
+        let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+        let mut lines = head.lines();
+        let len = lines.find_map(|l| l.strip_prefix("content-length: "));
+        let (len, got) = (len.unwrap().parse().unwrap(), body.len());
+        assert!(got <= len, "{got} bytes of a body of {len}");
+        body.resize(len, 0);
+        c.read_exact(&mut body[got..]).await.unwrap();
         (status, body)
     }
 
-    async fn connect(s: &Server) -> TcpStream {
-        TcpStream::connect(s.local_addr()).await.unwrap()
+    /// [`call`] with the token, as every operation is asked for.
+    async fn post(
+        c: &mut (impl AsyncRead + AsyncWrite + Unpin),
+        path: &str,
+        body: &[u8],
+    ) -> (u16, Vec<u8>) {
+        call(c, "POST", path, &AUTH, body).await
     }
 
-    /// What is still to come on `c`, which the server must close within
-    /// `limit`.
-    async fn rest(c: &mut TcpStream, limit: Duration) -> Vec<u8> {
-        let mut rest = Vec::new();
-        tokio::time::timeout(limit, c.read_to_end(&mut rest))
-            .await
-            .expect("closed by the server")
-            .unwrap();
-        rest
+    const HEALTH: &str = "GET /health HTTP/1.1\r\nHost: x\r\n\r\n";
+
+    /// Send `req` and return all that comes until the server closes.
+    async fn last(c: &mut TcpStream, req: &str) -> String {
+        c.write_all(req.as_bytes()).await.unwrap();
+        String::from_utf8(until_closed(c, SOON).await).unwrap()
     }
 
     #[tokio::test]
     async fn roundtrip_on_one_keepalive_connection() {
         let s = server();
-        let mut c = connect(&s).await;
+        let mut c = open(&s).await;
         let (st, body) = call(&mut c, "GET", "/health", &[], b"").await;
         assert_eq!((st, body.len()), (200, 0));
         // `/health` closed that one; the token keeps the next one open.
-        let mut c = connect(&s).await;
+        let mut c = open(&s).await;
         let set = wire::encode_set(b"k", b"v");
-        let (st, body) = call(&mut c, "POST", "/set", &AUTH, &set).await;
-        assert_eq!((st, body.len()), (200, 0));
-        let (st, body) = call(&mut c, "POST", "/get", &AUTH, b"k").await;
-        assert_eq!((st, &body[..]), (200, &b"v"[..]));
+        assert_eq!(post(&mut c, "/set", &set).await, (200, vec![]));
+        assert_eq!(post(&mut c, "/get", b"k").await, (200, "v".into()));
         // A missing key is 404 with no body, on the same connection.
-        let (st, body) = call(&mut c, "POST", "/get", &AUTH, b"x").await;
-        assert_eq!((st, body.len()), (404, 0));
+        assert_eq!(post(&mut c, "/get", b"x").await, (404, vec![]));
         let mut b = wire::BatchEncoder::new();
         b.get(b"k");
         b.del(b"k");
         b.del(b"k");
-        let (st, body) = call(&mut c, "POST", "/batch", &AUTH, &b.finish()).await;
+        let (st, body) = post(&mut c, "/batch", &b.finish()).await;
         assert_eq!(st, 200);
-        let replies = wire::decode_replies(body.into()).unwrap();
-        assert_eq!(replies.len(), 3);
+        let (ok, miss) = (Status::Ok as u8, Status::NotFound as u8);
         assert_eq!(
-            (replies[0].0, &replies[0].1[..]),
-            (Status::Ok as u8, &b"v"[..])
+            wire::decode_replies(body.into()).unwrap()[..],
+            [(ok, "v".into()), (ok, "".into()), (miss, "".into())]
         );
-        assert_eq!(replies[1], (Status::Ok as u8, Bytes::new()));
-        assert_eq!(replies[2], (Status::NotFound as u8, Bytes::new()));
-        let (st, body) = call(&mut c, "POST", "/del", &AUTH, b"k").await;
-        assert_eq!((st, body.len()), (404, 0));
+        assert_eq!(post(&mut c, "/del", b"k").await, (404, vec![]));
     }
 
     /// On every answer, whether the API or the HTTP server under it made it.
@@ -408,38 +394,34 @@ mod tests {
             "\r\noxicache-server: name=cache-0; zone=eu-1a; instance={instance:016x}; log=1\r\n"
         );
         let s = server_with(opts);
-        let auth = "authorization: Bearer s3cret\r\n";
-        for (status, req) in [
-            (
-                200,
-                format!("POST /ping HTTP/1.1\r\nhost: h\r\n{auth}connection: close\r\n\r\n"),
-            ),
+        let host = "host: h\r\n";
+        let auth = format!("{host}authorization: Bearer s3cret\r\nconnection: close\r\n");
+        for (status, line, headers, body) in [
+            (200, "POST /ping", &auth[..], ""),
             (
                 404,
-                format!(
-                    "POST /get HTTP/1.1\r\nhost: h\r\n{auth}connection: close\r\ncontent-length: 1\r\n\r\nk"
-                ),
+                "POST /get",
+                &format!("{auth}content-length: 1\r\n"),
+                "k",
             ),
-            (200, "GET /health HTTP/1.1\r\nhost: h\r\n\r\n".into()),
-            (200, "HEAD /health HTTP/1.1\r\nhost: h\r\n\r\n".into()),
-            (405, "POST /health HTTP/1.1\r\nhost: h\r\n\r\n".into()),
-            (401, "POST /ping HTTP/1.1\r\nhost: h\r\n\r\n".into()),
-            (404, "GET /nope HTTP/1.1\r\nhost: h\r\n\r\n".into()),
-            (405, "GET /get HTTP/1.1\r\nhost: h\r\n\r\n".into()),
-            (400, "GET /health HTTP/1.1\r\n\r\n".into()),
+            (200, "GET /health", host, ""),
+            (200, "HEAD /health", host, ""),
+            (405, "POST /health", host, ""),
+            (401, "POST /ping", host, ""),
+            (404, "GET /nope", host, ""),
+            (405, "GET /get", host, ""),
+            (400, "GET /health", "", ""),
             (
                 501,
-                "POST /ping HTTP/1.1\r\nhost: h\r\ntransfer-encoding: gzip\r\n\r\n".into(),
+                "POST /ping",
+                &format!("{host}transfer-encoding: gzip\r\n"),
+                "",
             ),
         ] {
-            let mut c = connect(&s).await;
-            c.write_all(req.as_bytes()).await.unwrap();
-            let mut raw = String::new();
-            c.read_to_string(&mut raw).await.unwrap();
-            assert!(
-                raw.starts_with(&format!("HTTP/1.1 {status} ")),
-                "{req}: {raw}"
-            );
+            let req = format!("{line} HTTP/1.1\r\n{headers}\r\n{body}");
+            let raw = last(&mut open(&s).await, &req).await;
+            let line = format!("HTTP/1.1 {status} ");
+            assert!(raw.starts_with(&line), "{req}: {raw}");
             assert_eq!(raw.matches(&want).count(), 1, "{req}: {raw}");
         }
     }
@@ -448,81 +430,67 @@ mod tests {
     async fn set_ex_path_takes_a_ttl() {
         let cache = Arc::new(Cache::for_tests(1 << 20, 1));
         let s = serve(&cache, opts());
-        let mut c = connect(&s).await;
+        let mut c = open(&s).await;
         let set = wire::encode_set_ex(b"t", b"v", 60_000);
-        let (st, body) = call(&mut c, "POST", "/setex", &AUTH, &set).await;
-        assert_eq!((st, body.len()), (200, 0));
-        let (st, body) = call(&mut c, "POST", "/get", &AUTH, b"t").await;
-        assert_eq!((st, &body[..]), (200, &b"v"[..]));
+        assert_eq!(post(&mut c, "/setex", &set).await, (200, vec![]));
+        assert_eq!(post(&mut c, "/get", b"t").await, (200, "v".into()));
         assert!(cache.get(b"t").unwrap().deadline() > 0);
         cache.advance(61_000);
-        let (st, body) = call(&mut c, "POST", "/get", &AUTH, b"t").await;
-        assert_eq!((st, body.len()), (404, 0));
-        let (st, _) = call(&mut c, "POST", "/setex", &AUTH, &[0; 3]).await;
-        assert_eq!(st, 400);
+        assert_eq!(post(&mut c, "/get", b"t").await, (404, vec![]));
     }
 
     #[tokio::test]
     async fn set_xf_path_takes_a_ttl_and_a_window() {
         let cache = Arc::new(Cache::for_tests(1 << 20, 1));
         let s = serve(&cache, opts());
-        let mut c = connect(&s).await;
+        let mut c = open(&s).await;
         let set = wire::encode_set_xf(b"t", b"v", 60_000, 1_000);
-        let (st, body) = call(&mut c, "POST", "/setxf", &AUTH, &set).await;
-        assert_eq!((st, body.len()), (200, 0));
-        let (st, body) = call(&mut c, "POST", "/get", &AUTH, b"t").await;
-        assert_eq!((st, &body[..]), (200, &b"v"[..]));
+        assert_eq!(post(&mut c, "/setxf", &set).await, (200, vec![]));
+        assert_eq!(post(&mut c, "/get", b"t").await, (200, "v".into()));
         let e = cache.get(b"t").unwrap();
         assert!(e.deadline() > 0 && e.early() > 0);
-        let (st, _) = call(&mut c, "POST", "/setxf", &AUTH, &[0; 3]).await;
-        assert_eq!(st, 400);
     }
 
     #[tokio::test]
     async fn lease_paths_answer_202_and_409() {
         let s = server();
-        let mut c = connect(&s).await;
+        let mut c = open(&s).await;
         let get = wire::encode_lease_get(b"k", 10_000);
-        let (st, token) = call(&mut c, "POST", "/leaseget", &AUTH, &get).await;
+        let (st, token) = post(&mut c, "/leaseget", &get).await;
         assert_eq!(st, 202);
         let token = wire::lease_token(&token).unwrap();
-        let (st, wait) = call(&mut c, "POST", "/leaseget", &AUTH, &get).await;
+        let (st, wait) = post(&mut c, "/leaseget", &get).await;
         assert_eq!(st, 409);
         assert!(wire::retry_ms(&wait).unwrap() >= 1);
         let set = wire::encode_lease_set(b"k", b"v", token, 0, 0);
-        assert_eq!(call(&mut c, "POST", "/leaseset", &AUTH, &set).await.0, 200);
-        let (st, body) = call(&mut c, "POST", "/leaseset", &AUTH, &set).await;
-        assert_eq!((st, &body[..]), (404, &b""[..]));
-        let (st, body) = call(&mut c, "POST", "/leaseget", &AUTH, &get).await;
-        assert_eq!((st, &body[..]), (200, &b"v"[..]));
+        assert_eq!(post(&mut c, "/leaseset", &set).await.0, 200);
+        assert_eq!(post(&mut c, "/leaseset", &set).await, (404, vec![]));
+        assert_eq!(post(&mut c, "/leaseget", &get).await, (200, "v".into()));
     }
 
     #[tokio::test]
     async fn ttl_paths() {
         let s = server();
-        let mut c = connect(&s).await;
+        let mut c = open(&s).await;
         let expire = wire::encode_expire(b"k", 30_000);
-        assert_eq!(call(&mut c, "POST", "/expire", &AUTH, &expire).await.0, 404);
-        assert_eq!(call(&mut c, "POST", "/ttl", &AUTH, b"k").await.0, 404);
+        assert_eq!(post(&mut c, "/expire", &expire).await.0, 404);
+        assert_eq!(post(&mut c, "/ttl", b"k").await.0, 404);
         let set = wire::encode_set(b"k", b"v");
-        assert_eq!(call(&mut c, "POST", "/set", &AUTH, &set).await.0, 200);
-        let (st, body) = call(&mut c, "POST", "/expire", &AUTH, &expire).await;
-        assert_eq!((st, body.len()), (200, 0));
-        let (st, body) = call(&mut c, "POST", "/ttl", &AUTH, b"k").await;
+        assert_eq!(post(&mut c, "/set", &set).await.0, 200);
+        assert_eq!(post(&mut c, "/expire", &expire).await, (200, vec![]));
+        let (st, body) = post(&mut c, "/ttl", b"k").await;
         assert_eq!(st, 200);
         let left = wire::ttl_ms(&body).unwrap();
         assert!((29_000..=30_000).contains(&left), "{left}");
-        let (st, body) = call(&mut c, "POST", "/persist", &AUTH, b"k").await;
-        assert_eq!((st, body.len()), (200, 0));
-        let (st, body) = call(&mut c, "POST", "/ttl", &AUTH, b"k").await;
+        assert_eq!(post(&mut c, "/persist", b"k").await, (200, vec![]));
+        let (st, body) = post(&mut c, "/ttl", b"k").await;
         assert_eq!((st, wire::ttl_ms(&body)), (200, Ok(0)));
-        assert_eq!(call(&mut c, "POST", "/expire", &AUTH, &[0; 3]).await.0, 400);
     }
 
     #[tokio::test]
     async fn take_path() {
         let s = server();
-        let mut c = connect(&s).await;
+        let mut c = open(&s).await;
         let body = wire::encode_take([wire::Bucket {
             key: b"b",
             capacity: 1,
@@ -530,73 +498,62 @@ mod tests {
         }]);
         // Refused or not, it is an answer.
         for allowed in [true, false] {
-            let (st, body) = call(&mut c, "POST", "/take", &AUTH, &body).await;
+            let (st, body) = post(&mut c, "/take", &body).await;
             assert_eq!(st, 200);
             let r = wire::take_reply(&body, 1).unwrap();
             assert_eq!((r.retry_us == 0, r.remaining), (allowed, vec![0]));
         }
-        assert_eq!(call(&mut c, "POST", "/take", &AUTH, &[0; 3]).await.0, 400);
     }
 
     #[tokio::test]
     async fn incr_and_decr_paths() {
         let s = server();
-        let mut c = connect(&s).await;
+        let mut c = open(&s).await;
         for (path, n) in [("/incr", 3), ("/incr", 6), ("/decr", 3), ("/decr", 0)] {
             let body = wire::encode_incr(b"n", 3, 0);
-            let (st, body) = call(&mut c, "POST", path, &AUTH, &body).await;
+            let (st, body) = post(&mut c, path, &body).await;
             assert_eq!((st, wire::incr_value(&body)), (200, Ok(n)));
         }
-        assert_eq!(call(&mut c, "POST", "/incr", &AUTH, &[0; 3]).await.0, 400);
     }
 
     #[tokio::test]
     async fn add_path_answers_412_when_the_key_is_cached() {
         let s = server();
-        let mut c = connect(&s).await;
+        let mut c = open(&s).await;
         let add = wire::encode_set_xf(b"lock", b"me", 30_000, 0);
-        let (st, body) = call(&mut c, "POST", "/add", &AUTH, &add).await;
-        assert_eq!((st, body.len()), (200, 0));
+        assert_eq!(post(&mut c, "/add", &add).await, (200, vec![]));
         let other = wire::encode_set_xf(b"lock", b"you", 30_000, 0);
-        let (st, body) = call(&mut c, "POST", "/add", &AUTH, &other).await;
-        assert_eq!((st, body.len()), (412, 0));
-        let (st, body) = call(&mut c, "POST", "/get", &AUTH, b"lock").await;
-        assert_eq!((st, &body[..]), (200, &b"me"[..]));
-        assert_eq!(call(&mut c, "POST", "/add", &AUTH, &[0; 3]).await.0, 400);
+        assert_eq!(post(&mut c, "/add", &other).await, (412, vec![]));
+        assert_eq!(post(&mut c, "/get", b"lock").await, (200, "me".into()));
     }
 
     #[tokio::test]
     async fn errors_map_to_http_statuses() {
         let s = server();
-        let mut c = connect(&s).await;
-        let (st, body) = call(&mut c, "POST", "/nope", &[], b"").await;
-        assert_eq!(st, 404);
-        assert_eq!(body, b"unknown path /nope");
-        let mut c = connect(&s).await;
+        let mut c = open(&s).await;
+        let unknown = call(&mut c, "POST", "/nope", &[], b"").await;
+        assert_eq!(unknown, (404, "unknown path /nope".into()));
+        let mut c = open(&s).await;
         assert_eq!(call(&mut c, "GET", "/get", &[], b"").await.0, 405);
-        let mut c = connect(&s).await;
-        let (st, body) = call(&mut c, "POST", "/set", &AUTH, &[9, 0, 0, 0, 1]).await;
+        let mut c = open(&s).await;
+        let (st, body) = post(&mut c, "/set", &[9, 0, 0, 0, 1]).await;
         assert_eq!(st, 400);
-        assert!(
-            std::str::from_utf8(&body)
-                .unwrap()
-                .contains("unexpected end")
-        );
+        let why = str::from_utf8(&body).unwrap();
+        assert!(why.contains("unexpected end"), "{why}");
+        for path in ["/setex", "/setxf", "/expire", "/take", "/incr", "/add"] {
+            assert_eq!(post(&mut c, path, &[0; 3]).await.0, 400, "{path}");
+        }
         // Announced length over the limit: refused without reading the body.
         let req = format!(
             "POST /get HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer s3cret\r\nContent-Length: {}\r\n\r\n",
             MAX_FRAME + 1
         );
-        c.write_all(req.as_bytes()).await.unwrap();
-        let mut buf = vec![0u8; 4096];
-        let n = c.read(&mut buf).await.unwrap();
-        let head = String::from_utf8_lossy(&buf[..n]);
-        assert!(head.starts_with("HTTP/1.1 413"), "{head}");
+        let refused = last(&mut c, &req).await;
+        assert!(refused.starts_with("HTTP/1.1 413"), "{refused}");
         // A SET whose entry does not fit the cache: too large from dispatch.
-        let mut c = connect(&s).await;
-        let big = vec![0u8; 2 << 20];
-        let set = wire::encode_set(b"big", &big);
-        assert_eq!(call(&mut c, "POST", "/set", &AUTH, &set).await.0, 413);
+        let mut c = open(&s).await;
+        let set = wire::encode_set(b"big", &vec![0; 2 << 20]);
+        assert_eq!(post(&mut c, "/set", &set).await.0, 413);
     }
 
     /// A large body (received straight into the connection's buffer) is
@@ -605,52 +562,45 @@ mod tests {
     async fn a_large_body_and_the_requests_after_it_are_served() {
         let cache = Arc::new(Cache::for_tests(64 << 20, 1));
         let s = serve(&cache, opts());
-        let mut c = connect(&s).await;
+        let mut c = open(&s).await;
         let big: Vec<u8> = (0..2u32 << 20).map(|i| (i % 251) as u8).collect();
         let set = wire::encode_set(b"big", &big);
-        assert_eq!(call(&mut c, "POST", "/set", &AUTH, &set).await.0, 200);
+        assert_eq!(post(&mut c, "/set", &set).await.0, 200);
         for i in 0..20u8 {
             let set = wire::encode_set(&[i], &[i; 3]);
-            assert_eq!(call(&mut c, "POST", "/set", &AUTH, &set).await.0, 200);
-            assert_eq!(
-                call(&mut c, "POST", "/get", &AUTH, &[i]).await,
-                (200, vec![i; 3])
-            );
+            assert_eq!(post(&mut c, "/set", &set).await.0, 200);
+            assert_eq!(post(&mut c, "/get", &[i]).await, (200, vec![i; 3]));
         }
-        let (st, body) = call(&mut c, "POST", "/get", &AUTH, b"big").await;
-        assert!(st == 200 && body == big);
+        assert!(post(&mut c, "/get", b"big").await == (200, big));
     }
 
     #[tokio::test]
     async fn chunked_body_over_the_limit_is_refused() {
         let s = server();
-        let mut c = connect(&s).await;
+        let mut c = open(&s).await;
         // Refused at the chunk size line, before any of its data.
         let req = format!(
             "POST /get HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer s3cret\r\n\
              Transfer-Encoding: chunked\r\n\r\n{:x}\r\n",
             MAX_FRAME + 1
         );
-        c.write_all(req.as_bytes()).await.unwrap();
-        let mut rest = Vec::new();
-        c.read_to_end(&mut rest).await.unwrap();
-        let head = String::from_utf8_lossy(&rest);
-        assert!(head.starts_with("HTTP/1.1 413"), "{head}");
+        let refused = last(&mut c, &req).await;
+        assert!(refused.starts_with("HTTP/1.1 413"), "{refused}");
     }
 
     #[tokio::test]
     async fn bearer_token_is_required_except_for_health() {
         let s = server();
-        let mut c = connect(&s).await;
+        let mut c = open(&s).await;
         assert_eq!(call(&mut c, "GET", "/health", &[], b"").await.0, 200);
         let keys = b"k";
         // Every response before the token is verified closes the
         // connection, so each attempt gets a fresh one.
-        let mut c = connect(&s).await;
+        let mut c = open(&s).await;
         let (st, body) = call(&mut c, "POST", "/get", &[], keys).await;
         assert_eq!((st, &body[..]), (401, &b"auth required"[..]));
         for auth in ["Bearer s3cre", "Basic s3cret", "Bearer", "Bearers3cret"] {
-            let mut c = connect(&s).await;
+            let mut c = open(&s).await;
             let h = [("Authorization", auth)];
             assert_eq!(
                 call(&mut c, "POST", "/get", &h, keys).await.0,
@@ -658,7 +608,7 @@ mod tests {
                 "{auth}"
             );
         }
-        let mut c = connect(&s).await;
+        let mut c = open(&s).await;
         let right = [("Authorization", "Bearer s3cret")];
         assert_eq!(call(&mut c, "POST", "/get", &right, keys).await.0, 404);
         assert_eq!(call(&mut c, "POST", "/get", &right, keys).await.0, 404);
@@ -671,14 +621,8 @@ mod tests {
     #[tokio::test]
     async fn metrics_say_their_format() {
         let s = server();
-        let mut c = connect(&s).await;
-        c.write_all(
-            b"GET /metrics HTTP/1.1\r\nhost: h\r\nauthorization: Bearer s3cret\r\nconnection: close\r\n\r\n",
-        )
-        .await
-        .unwrap();
-        let mut raw = String::new();
-        c.read_to_string(&mut raw).await.unwrap();
+        let req = "GET /metrics HTTP/1.1\r\nhost: h\r\nauthorization: Bearer s3cret\r\nconnection: close\r\n\r\n";
+        let raw = last(&mut open(&s).await, req).await;
         let (head, body) = raw.split_once("\r\n\r\n").unwrap();
         let format = "\r\ncontent-type: text/plain; version=0.0.4";
         assert!(head.contains(format), "{head}");
@@ -689,23 +633,22 @@ mod tests {
     async fn metrics_are_authenticated_and_count_operations() {
         let s = server();
         // Refused without the token (and counted); wrong method refused.
-        let mut c = connect(&s).await;
+        let mut c = open(&s).await;
         assert_eq!(call(&mut c, "GET", "/metrics", &[], b"").await.0, 401);
-        let mut c = connect(&s).await;
-        assert_eq!(call(&mut c, "POST", "/metrics", &AUTH, b"").await.0, 405);
-        let mut c = connect(&s).await;
+        let mut c = open(&s).await;
+        assert_eq!(post(&mut c, "/metrics", b"").await.0, 405);
+        let mut c = open(&s).await;
         let set = wire::encode_set(b"k", b"v");
-        assert_eq!(call(&mut c, "POST", "/set", &AUTH, &set).await.0, 200);
-        assert_eq!(call(&mut c, "POST", "/get", &AUTH, b"k").await.0, 200);
-        assert_eq!(call(&mut c, "POST", "/get", &AUTH, b"x").await.0, 404);
-        assert_eq!(call(&mut c, "POST", "/del", &AUTH, b"k").await.0, 200);
-        assert_eq!(call(&mut c, "POST", "/del", &AUTH, b"k").await.0, 404);
-        assert_eq!(call(&mut c, "POST", "/set", &AUTH, &set).await.0, 200);
-        let (st, body) = call(&mut c, "POST", "/getdel", &AUTH, b"k").await;
-        assert_eq!((st, &body[..]), (200, &b"v"[..]));
-        assert_eq!(call(&mut c, "POST", "/getdel", &AUTH, b"k").await.0, 404);
+        assert_eq!(post(&mut c, "/set", &set).await.0, 200);
+        assert_eq!(post(&mut c, "/get", b"k").await.0, 200);
+        assert_eq!(post(&mut c, "/get", b"x").await.0, 404);
+        assert_eq!(post(&mut c, "/del", b"k").await.0, 200);
+        assert_eq!(post(&mut c, "/del", b"k").await.0, 404);
+        assert_eq!(post(&mut c, "/set", &set).await.0, 200);
+        assert_eq!(post(&mut c, "/getdel", b"k").await, (200, "v".into()));
+        assert_eq!(post(&mut c, "/getdel", b"k").await.0, 404);
         let big = wire::encode_set(b"big", &vec![0u8; 2 << 20]);
-        assert_eq!(call(&mut c, "POST", "/set", &AUTH, &big).await.0, 413);
+        assert_eq!(post(&mut c, "/set", &big).await.0, 413);
         let (st, body) = call(&mut c, "GET", "/metrics", &AUTH, b"").await;
         assert_eq!(st, 200);
         let text = String::from_utf8(body).unwrap();
@@ -743,43 +686,35 @@ mod tests {
         let opts = opts();
         let s = serve(&cache, opts.clone());
         let tcp = serve_tcp(&cache, opts);
-        let mut c = connect(&s).await;
+        let mut c = open(&s).await;
         assert_eq!(call(&mut c, "GET", "/hotkeys", &[], b"").await.0, 401);
-        let mut c = connect(&s).await;
-        assert_eq!(call(&mut c, "POST", "/hotkeys", &AUTH, b"").await.0, 405);
+        let mut c = open(&s).await;
+        assert_eq!(post(&mut c, "/hotkeys", b"").await.0, 405);
 
-        let mut c = connect(&s).await;
+        let mut c = open(&s).await;
         // `call` writes the head and the body apart.
         c.set_nodelay(true).unwrap();
         for _ in 0..3000 {
-            assert_eq!(call(&mut c, "POST", "/get", &AUTH, b"web").await.0, 404);
+            assert_eq!(post(&mut c, "/get", b"web").await.0, 404);
         }
-        let frame = |op: Op, body: &[u8]| {
-            let mut f = wire::encode_header(op as u8, body.len()).to_vec();
-            f.extend_from_slice(body);
-            f
-        };
-        let mut t = connect(&tcp).await;
-        let mut head = [0; wire::HEADER_LEN];
-        t.write_all(&frame(Op::Auth, b"s3cret")).await.unwrap();
-        t.read_exact(&mut head).await.unwrap();
-        let mut identity = vec![0; wire::decode_header(&head).1];
-        t.read_exact(&mut identity).await.unwrap();
+        let mut t = open(&tcp).await;
+        send(&mut t, Op::Auth, b"s3cret").await;
+        assert_eq!(reply(&mut t).await.0, Status::Ok);
         // Sent again: answered, and still not a key.
-        let two = [frame(Op::Auth, b"s3cret"), frame(Op::Del, b"\x01tcp")].concat();
+        let mut two = Vec::new();
+        frame(&mut two, Op::Auth as u8, b"s3cret");
+        frame(&mut two, Op::Del as u8, b"\x01tcp");
         for _ in 0..3000 {
             t.write_all(&two).await.unwrap();
-            t.read_exact(&mut head).await.unwrap();
-            t.read_exact(&mut identity).await.unwrap();
-            t.read_exact(&mut head).await.unwrap();
+            assert_eq!(reply(&mut t).await.0, Status::Ok);
+            assert_eq!(reply(&mut t).await.0, Status::NotFound);
         }
 
         // Nor does what a peer without the token asks for.
         for _ in 0..1500 {
-            let mut t = connect(&tcp).await;
-            t.write_all(&frame(Op::Get, b"evil")).await.unwrap();
-            t.read_exact(&mut head).await.unwrap();
-            assert_eq!(wire::decode_header(&head).0, Status::Unauthorized as u8);
+            let mut t = open(&tcp).await;
+            send(&mut t, Op::Get, b"evil").await;
+            assert_eq!(reply(&mut t).await.0, Status::Unauthorized);
         }
 
         let (st, body) = call(&mut c, "GET", "/hotkeys", &AUTH, b"").await;
@@ -795,11 +730,11 @@ mod tests {
     #[tokio::test]
     async fn shutdown_closes_idle_keepalive_connections() {
         let s = server();
-        let mut c = connect(&s).await;
-        assert_eq!(call(&mut c, "POST", "/ping", &AUTH, b"").await.0, 200);
+        let mut c = open(&s).await;
+        assert_eq!(post(&mut c, "/ping", b"").await.0, 200);
         let run = std::thread::spawn(move || s.shutdown());
         // Closed by the stop, well before the drain timeout would abort it.
-        let rest = rest(&mut c, Duration::from_secs(1)).await;
+        let rest = until_closed(&mut c, Duration::from_secs(1)).await;
         assert!(rest.is_empty());
         drop(c);
         run.join().unwrap();
@@ -810,16 +745,16 @@ mod tests {
     #[tokio::test]
     async fn shutdown_answers_the_request_in_progress() {
         let s = server();
-        let mut c = connect(&s).await;
+        let mut c = open(&s).await;
         c.write_all(b"POST /ping HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer s3cret\r\nContent-Length: 2\r\n\r\nh")
             .await
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        sleep(Duration::from_millis(50)).await;
         let run = std::thread::spawn(move || s.shutdown());
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        sleep(Duration::from_millis(50)).await;
         c.write_all(b"i").await.unwrap();
-        let rest = rest(&mut c, Duration::from_secs(1)).await;
-        let raw = String::from_utf8(rest).unwrap();
+        let raw = until_closed(&mut c, Duration::from_secs(1)).await;
+        let raw = String::from_utf8(raw).unwrap();
         assert!(
             raw.starts_with("HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n"),
             "{raw}"
@@ -833,12 +768,10 @@ mod tests {
     async fn a_closed_peer_frees_its_slot_at_once() {
         let s = server();
         for _ in 0..3 {
-            let mut c = connect(&s).await;
-            c.write_all(b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n")
-                .await
-                .unwrap();
-            let rest = rest(&mut c, Duration::from_secs(1)).await;
-            assert!(String::from_utf8_lossy(&rest).starts_with("HTTP/1.1 200 "));
+            let mut c = open(&s).await;
+            c.write_all(HEALTH.as_bytes()).await.unwrap();
+            let answer = until_closed(&mut c, Duration::from_secs(1)).await;
+            assert!(answer.starts_with(b"HTTP/1.1 200 "));
             drop(c);
             let start = std::time::Instant::now();
             while s.open_connections() != 0 {
@@ -846,7 +779,7 @@ mod tests {
                     start.elapsed() < Duration::from_millis(300),
                     "the slot is still held"
                 );
-                tokio::time::sleep(Duration::from_millis(2)).await;
+                sleep(Duration::from_millis(2)).await;
             }
         }
     }
@@ -857,42 +790,34 @@ mod tests {
     #[tokio::test]
     async fn responses_before_auth_close_the_connection() {
         let s = server_with(opts().idle_timeout(None));
-        let keys = Bytes::from_static(b"k");
+        let wrong = [("Authorization", "Bearer wrong")];
         for (method, path, headers, body, code) in [
-            ("GET", "/health", &[][..], &b""[..], 200),
-            ("POST", "/nope", &[], &b""[..], 404),
-            ("GET", "/get", &[], &b""[..], 405),
-            ("POST", "/get", &[], &b""[..], 401),
-            (
-                "POST",
-                "/ping",
-                &[("Authorization", "Bearer wrong")],
-                &keys[..],
-                401,
-            ),
+            ("GET", "/health", &[][..], "", 200),
+            ("POST", "/nope", &[], "", 404),
+            ("GET", "/get", &[], "", 405),
+            ("POST", "/get", &[], "", 401),
+            ("POST", "/ping", &wrong, "k", 401),
         ] {
-            let mut c = connect(&s).await;
-            assert_eq!(call(&mut c, method, path, headers, body).await.0, code);
-            let rest = rest(&mut c, Duration::from_secs(5)).await;
+            let mut c = open(&s).await;
+            let answer = call(&mut c, method, path, headers, body.as_bytes()).await;
+            assert_eq!(answer.0, code, "{method} {path}");
+            let rest = until_closed(&mut c, SOON).await;
             assert!(rest.is_empty(), "{method} {path}");
         }
         // With the token the connection stays open across requests.
-        let mut c = connect(&s).await;
+        let mut c = open(&s).await;
         for _ in 0..2 {
-            assert_eq!(
-                call(&mut c, "POST", "/ping", &AUTH, b"").await,
-                (200, vec![])
-            );
+            assert_eq!(post(&mut c, "/ping", b"").await, (200, vec![]));
         }
     }
 
     #[tokio::test]
     async fn idle_keepalive_connection_is_closed_after_the_timeout() {
         let s = server_with(opts().idle_timeout(Some(Duration::from_millis(200))));
-        let mut c = connect(&s).await;
-        assert_eq!(call(&mut c, "POST", "/ping", &AUTH, b"").await.0, 200);
+        let mut c = open(&s).await;
+        assert_eq!(post(&mut c, "/ping", b"").await.0, 200);
         let start = std::time::Instant::now();
-        let rest = rest(&mut c, Duration::from_secs(5)).await;
+        let rest = until_closed(&mut c, SOON).await;
         assert!(rest.is_empty());
         assert!(start.elapsed() >= Duration::from_millis(150), "not before");
     }
@@ -904,32 +829,18 @@ mod tests {
         let t = serve_tcp(&cache, opts.clone());
         let h = serve(&cache, opts);
         // One TCP connection uses up the whole budget...
-        let mut over_tcp = connect(&t).await;
-        over_tcp
-            .write_all(&wire::encode_header(Op::Auth as u8, 6))
-            .await
-            .unwrap();
-        over_tcp.write_all(b"s3cret").await.unwrap();
-        let mut hdr = [0u8; wire::HEADER_LEN];
-        over_tcp.read_exact(&mut hdr).await.unwrap();
+        let mut over_tcp = open(&t).await;
+        send(&mut over_tcp, Op::Auth, b"s3cret").await;
+        assert_eq!(reply(&mut over_tcp).await.0, Status::Ok);
         assert_eq!(h.open_connections(), 1);
         // ...so HTTP is not answered until it closes.
-        let mut c = connect(&h).await;
-        c.write_all(b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n")
-            .await
-            .unwrap();
-        let mut buf = [0u8; 64];
-        assert!(
-            tokio::time::timeout(Duration::from_millis(300), c.read(&mut buf))
-                .await
-                .is_err()
-        );
+        let mut c = open(&h).await;
+        c.write_all(HEALTH.as_bytes()).await.unwrap();
+        let early = timeout(Duration::from_millis(300), c.read(&mut [0])).await;
+        assert!(early.is_err(), "served while the limit is reached");
         drop(over_tcp);
-        let n = tokio::time::timeout(Duration::from_secs(5), c.read(&mut buf))
-            .await
-            .expect("served once the slot frees up")
-            .unwrap();
-        assert!(String::from_utf8_lossy(&buf[..n]).starts_with("HTTP/1.1 200"));
+        let answer = until_closed(&mut c, SOON).await;
+        assert!(answer.starts_with(b"HTTP/1.1 200"));
     }
 
     /// A slot freed at the limit goes to the front end that has waited
@@ -940,82 +851,51 @@ mod tests {
         let cache = Arc::new(Cache::for_tests(1 << 20, 1));
         let t = serve_tcp(&cache, opts.clone());
         let h = serve(&cache, opts);
-        let auth = |c: TcpStream| async move {
-            let mut c = c;
-            c.write_all(&wire::encode_header(Op::Auth as u8, 6))
-                .await
-                .unwrap();
-            c.write_all(b"s3cret").await.unwrap();
-            c
-        };
-        let mut hdr = [0u8; wire::HEADER_LEN];
-        let mut first = auth(connect(&t).await).await;
-        first.read_exact(&mut hdr).await.unwrap();
+        let mut first = open(&t).await;
+        send(&mut first, Op::Auth, b"s3cret").await;
+        assert_eq!(reply(&mut first).await.0, Status::Ok);
         // HTTP waits first, then a second TCP connection. The blank line
         // ahead of its request (which a server ignores, RFC 9112 2.2) gets
         // it handed over by the listener (`TCP_DEFER_ACCEPT`).
-        let mut over_http = connect(&h).await;
+        let mut over_http = open(&h).await;
         over_http.write_all(b"\r\n").await.unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let mut second = auth(connect(&t).await).await;
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        sleep(Duration::from_millis(100)).await;
+        let mut second = open(&t).await;
+        send(&mut second, Op::Auth, b"s3cret").await;
+        sleep(Duration::from_millis(100)).await;
         drop(first);
-        let (st, _) = tokio::time::timeout(
-            Duration::from_secs(5),
-            call(&mut over_http, "POST", "/ping", &AUTH, b""),
-        )
-        .await
-        .expect("HTTP served first");
-        assert_eq!(st, 200);
-        assert!(
-            tokio::time::timeout(Duration::from_millis(300), second.read_exact(&mut hdr))
-                .await
-                .is_err(),
-            "served while HTTP holds the slot"
-        );
+        let served = timeout(SOON, post(&mut over_http, "/ping", b"")).await;
+        assert_eq!(served.expect("HTTP served first").0, 200);
+        let early = timeout(Duration::from_millis(300), reply(&mut second)).await;
+        assert!(early.is_err(), "served while HTTP holds the slot");
         drop(over_http);
-        tokio::time::timeout(Duration::from_secs(5), second.read_exact(&mut hdr))
-            .await
-            .expect("served once the slot frees up")
-            .unwrap();
-        assert_eq!(wire::decode_header(&hdr).0, Status::Ok as u8);
+        let served = timeout(SOON, reply(&mut second)).await;
+        assert_eq!(served.expect("served once the slot frees up").0, Status::Ok);
     }
 
     #[tokio::test]
     async fn tls_serves_the_same_api() {
         let s = server_with(opts().tls(Some(crate::tls::testing::server())));
         assert!(s.is_tls());
-        let addr = s.local_addr();
         let (connector, name) = crate::tls::testing::client();
-        let tcp = TcpStream::connect(addr).await.unwrap();
-        let mut c = connector.connect(name, tcp).await.unwrap();
+        let mut c = connector.connect(name, open(&s).await).await.unwrap();
         let set = wire::encode_set(b"k", b"v");
-        assert_eq!(call(&mut c, "POST", "/set", &AUTH, &set).await.0, 200);
-        let (st, body) = call(&mut c, "POST", "/get", &AUTH, b"k").await;
-        assert_eq!((st, &body[..]), (200, &b"v"[..]));
+        assert_eq!(post(&mut c, "/set", &set).await.0, 200);
+        assert_eq!(post(&mut c, "/get", b"k").await, (200, "v".into()));
         // Plain HTTP to a TLS listener gets no HTTP answer at all.
-        let mut plain = TcpStream::connect(addr).await.unwrap();
-        plain
-            .write_all(b"GET /health HTTP/1.1\r\nHost: x\r\n\r\n")
-            .await
-            .unwrap();
-        let rest = rest(&mut plain, Duration::from_secs(5)).await;
-        assert!(
-            !rest.starts_with(b"HTTP/"),
-            "{}",
-            String::from_utf8_lossy(&rest)
-        );
+        let mut plain = open(&s).await;
+        plain.write_all(HEALTH.as_bytes()).await.unwrap();
+        let rest = until_closed(&mut plain, SOON).await;
+        assert!(!rest.starts_with(b"HTTP/"), "{}", rest.escape_ascii());
     }
 
     #[tokio::test]
     async fn broken_request_is_reported_not_fatal() {
         let s = server();
-        let mut c = connect(&s).await;
-        c.write_all(b"NOT HTTP\r\n\r\n").await.unwrap();
-        let mut rest = Vec::new();
-        c.read_to_end(&mut rest).await.unwrap();
-        assert!(String::from_utf8_lossy(&rest).starts_with("HTTP/1.1 400"));
-        let mut c = connect(&s).await;
+        let mut c = open(&s).await;
+        let refused = last(&mut c, "NOT HTTP\r\n\r\n").await;
+        assert!(refused.starts_with("HTTP/1.1 400"), "{refused}");
+        let mut c = open(&s).await;
         assert_eq!(call(&mut c, "GET", "/health", &[], b"").await.0, 200);
     }
 }

@@ -141,6 +141,13 @@ fn seal(b: &mut [u8]) {
     crc.copy_from_slice(&crc32fast::hash(data).to_le_bytes());
 }
 
+/// What [`seal`] was given in `b`, if that is as it was written.
+fn unseal(b: &[u8]) -> io::Result<&[u8]> {
+    let (data, crc) = b.split_at(b.len() - CRC);
+    sound(crc32fast::hash(data).to_le_bytes() == crc)?;
+    Ok(data)
+}
+
 /// Fail unless `ok`: what was read is as it was written.
 fn sound(ok: bool) -> io::Result<()> {
     if ok { Ok(()) } else { Err(malformed()) }
@@ -162,22 +169,16 @@ fn stamp(saved: i64) -> [u8; STAMP] {
 fn saved_at(file: &File) -> io::Result<i64> {
     let mut b = [0; STAMP];
     file.read_exact_at(&mut b, FILE_HEADER as u64)?;
-    let saved = i64::from_le_bytes(b[..8].try_into().unwrap());
-    sound(b == stamp(saved))?;
-    Ok(saved)
+    Ok(i64::from_le_bytes(unseal(&b)?.try_into().unwrap()))
 }
 
 /// The note that the snapshot in `file` was [saved](Cache::save) with.
 pub fn note(file: &File) -> io::Result<Vec<u8>> {
-    let mut b = vec![0; PAGE as usize - NOTE_AT];
+    let mut b = [0; PAGE as usize - NOTE_AT];
     file.read_exact_at(&mut b, NOTE_AT as u64)?;
     let len = u32::from_le_bytes(b[..4].try_into().unwrap()) as usize;
     sound(len <= MAX_NOTE)?;
-    let crc = crc32fast::hash(&b[..4 + len]).to_le_bytes();
-    sound(b[4 + len..][..CRC] == crc)?;
-    b.truncate(4 + len);
-    b.drain(..4);
-    Ok(b)
+    Ok(unseal(&b[..4 + len + CRC])?[4..].to_vec())
 }
 
 impl FileHeader {
@@ -201,9 +202,9 @@ impl FileHeader {
     fn read(file: &File) -> io::Result<Self> {
         let mut b = [0; FILE_HEADER];
         file.read_exact_at(&mut b, 0)?;
-        let (words, crc) = b.split_at(FILE_HEADER - CRC);
+        let words = unseal(&b)?;
         let word = |i: usize| u64::from_le_bytes(words[i * 8..][..8].try_into().unwrap());
-        sound(word(0) == MAGIC && crc32fast::hash(words).to_le_bytes() == crc)?;
+        sound(word(0) == MAGIC)?;
         Ok(Self {
             end: word(1),
             wall: word(2) as i64,
@@ -1235,6 +1236,7 @@ impl Shard {
     /// and set RECENT's target.
     fn arrange(&self, target: u64, guard: &Guard) {
         const BUCKETS: usize = 64;
+        let cx = self.cx(false, || 0, guard);
         let mut q = self.q.lock();
         let q = &mut *q;
         q.target = ((q.capacity as u128 * u128::from(target.min(1 << 16))) >> 16) as usize;
@@ -1250,11 +1252,6 @@ impl Shard {
                 }
             }
         }
-        let cx = Cx {
-            index: &self.index,
-            guard,
-            ms: 0,
-        };
         for (queue, b) in ranked.iter_mut().flat_map(|b| (RECENT..).zip(b)) {
             while b.len() > 0 {
                 if let Some(e) = b.get(AHEAD) {

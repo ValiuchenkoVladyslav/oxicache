@@ -1150,7 +1150,7 @@ impl Cache {
     fn unfit(&self, key: &[u8], e: TooLarge) -> TooLarge {
         let guard = epoch::pin();
         let (shard, hash) = self.locate(key);
-        let (_, retired) = shard.del(hash, key, || self.now(), &guard);
+        let (_, retired) = shard.getdel(hash, key, || self.now(), &guard);
         collect(&guard, retired);
         e
     }
@@ -2006,11 +2006,44 @@ impl Cache {
         busy
     }
 
-    /// A [`Crawler`] for this cache, with every shard due at once.
-    fn crawler(&self) -> Crawler {
-        Crawler {
-            sched: vec![Sched::default(); self.shards.len()].into_boxed_slice(),
+    /// The schedule of [`crawl`](Self::crawl), with every shard due at once.
+    fn schedule(&self) -> Vec<Sched> {
+        vec![Sched::default(); self.shards.len()]
+    }
+
+    /// One step of the background walk that reclaims expired entries nobody
+    /// reads (see [`spawn_crawler`]): a chunk of every shard whose pass is
+    /// due. Returns whether a pass is still under way, i.e. whether to step
+    /// again soon.
+    fn crawl(&self, sched: &mut [Sched]) -> bool {
+        let now = self.now();
+        let guard = epoch::pin();
+        let mut retired = Retired::default();
+        let mut busy = false;
+        for (shard, s) in self.shards.iter().zip(sched) {
+            if now < s.due || !shard.has_ttl() {
+                continue;
+            }
+            let c = shard.crawl(CRAWL_CHUNK, now, &guard);
+            retired += c.retired;
+            s.scanned += c.scanned;
+            s.expired += c.expired;
+            if !c.done {
+                busy = true;
+                continue;
+            }
+            // At least one in eight expired: there is more to find, sooner.
+            s.wait = if s.expired > 0 && s.expired * 8 >= s.scanned {
+                (s.wait / 2).max(CRAWL_MIN_WAIT)
+            } else {
+                (s.wait * 2).min(CRAWL_MAX_WAIT)
+            };
+            s.due = now + s.wait;
+            s.scanned = 0;
+            s.expired = 0;
         }
+        collect(&guard, retired);
+        busy
     }
 }
 
@@ -2164,14 +2197,8 @@ pub fn make_room() {
     }
 }
 
-/// The schedule of the background walk that reclaims expired entries
-/// nobody reads (see [`spawn_crawler`]). How often a shard is walked
+/// One shard's place in the [crawl](Cache::crawl). How often it is walked
 /// follows how much each pass finds.
-struct Crawler {
-    sched: Box<[Sched]>,
-}
-
-/// One shard's place in the crawl.
 #[derive(Clone, Copy, Debug)]
 struct Sched {
     /// Clock reading at which the next pass may start.
@@ -2191,41 +2218,6 @@ impl Default for Sched {
             scanned: 0,
             expired: 0,
         }
-    }
-}
-
-impl Crawler {
-    /// One step: a chunk of every shard whose pass is due. Returns whether
-    /// a pass is still under way, i.e. whether to step again soon.
-    fn step(&mut self, cache: &Cache) -> bool {
-        let now = cache.now();
-        let guard = epoch::pin();
-        let mut retired = Retired::default();
-        let mut busy = false;
-        for (shard, s) in cache.shards.iter().zip(self.sched.iter_mut()) {
-            if now < s.due || !shard.has_ttl() {
-                continue;
-            }
-            let c = shard.crawl(CRAWL_CHUNK, now, &guard);
-            retired += c.retired;
-            s.scanned += c.scanned;
-            s.expired += c.expired;
-            if !c.done {
-                busy = true;
-                continue;
-            }
-            // At least one in eight expired: there is more to find, sooner.
-            s.wait = if s.expired > 0 && s.expired * 8 >= s.scanned {
-                (s.wait / 2).max(CRAWL_MIN_WAIT)
-            } else {
-                (s.wait * 2).min(CRAWL_MAX_WAIT)
-            };
-            s.due = now + s.wait;
-            s.scanned = 0;
-            s.expired = 0;
-        }
-        collect(&guard, retired);
-        busy
     }
 }
 
@@ -2250,7 +2242,7 @@ impl Crawler {
 pub fn spawn_crawler(cache: &Arc<Cache>) -> std::io::Result<std::thread::JoinHandle<()>> {
     let weak = Arc::downgrade(cache);
     cache.keep();
-    let mut crawler = cache.crawler();
+    let mut sched = cache.schedule();
     std::thread::Builder::new()
         .name("oxicache-crawler".into())
         .spawn(move || {
@@ -2273,7 +2265,7 @@ pub fn spawn_crawler(cache: &Arc<Cache>) -> std::io::Result<std::thread::JoinHan
                         cache.relocate();
                         let start = Instant::now();
                         let busy = loop {
-                            let busy = cache.migrate() | crawler.step(&cache);
+                            let busy = cache.migrate() | cache.crawl(&mut sched);
                             if !busy || start.elapsed() >= CRAWL_BUDGET {
                                 break busy;
                             }
@@ -2348,6 +2340,27 @@ fn collect(guard: &epoch::Guard, retired: Retired) {
 mod tests {
     use super::*;
     use crate::shard::MAX_DEADLINE;
+
+    /// Numbers in no order, the same every time (xorshift).
+    pub(crate) fn random(mut x: u64) -> impl FnMut() -> u64 {
+        move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        }
+    }
+
+    /// The value of `k`, if a GET finds it.
+    fn value_of(c: &Cache, k: &[u8]) -> Option<Vec<u8>> {
+        c.get(k).map(|e| e.value().to_vec())
+    }
+
+    /// The values of `keys`, by [`Cache::get_many`].
+    fn values_of<'a>(c: &Cache, keys: impl IntoIterator<Item = &'a [u8]>) -> Vec<Option<Vec<u8>>> {
+        let value = |e: &Option<EntryRef<'_>>| Some(e.as_ref()?.value().to_vec());
+        c.get_many(keys, |es| es.iter().map(value).collect())
+    }
 
     /// A value written into a `Vacant` a part at a time is stored as
     /// `set_ex` would store it, replacing what was there; one dropped
@@ -2869,10 +2882,7 @@ mod tests {
             c.shards.iter().all(|s| s.len() > 300),
             "hash should distribute keys evenly"
         );
-        assert_eq!(
-            c.get(b"42").map(|e| e.value().to_vec()).as_deref(),
-            Some(&b"v"[..])
-        );
+        assert_eq!(value_of(&c, b"42").as_deref(), Some(&b"v"[..]));
         assert!(c.del(b"42"));
         assert_eq!(c.len(), 9_999);
     }
@@ -2968,10 +2978,7 @@ mod tests {
                 (after.del_hits, after.del_misses),
                 (before.del_hits, before.del_misses)
             );
-            let guard = epoch::pin();
-            let Leased::Won(token) = c.lease_get_in(&key(0), 1_000, &guard) else {
-                panic!("a lease")
-            };
+            let token = won(&c, &key(0), 1_000);
             assert_eq!(invalidate(&[key(0)]), 0);
             assert_eq!(c.lease_set(token, &key(0), b"old", 0), Ok(false));
         }
@@ -2990,11 +2997,7 @@ mod tests {
                 c.del(&i.to_le_bytes());
             }
         }
-        let guard = epoch::pin();
-        let Leased::Won(token) = c.lease_get_in(b"k", 60_000, &guard) else {
-            panic!("a lease")
-        };
-        drop(guard);
+        let token = won(&c, b"k", 60_000);
         let n = c.len();
         assert_eq!(c.del_all(), n);
         assert_eq!((c.len(), c.used_bytes()), (0, 0));
@@ -3056,12 +3059,8 @@ mod tests {
     fn get_many_in_order() {
         let c = Cache::for_tests(1 << 20, 1);
         c.set(b"k", b"v").unwrap();
-        let seen: Vec<Option<Vec<u8>>> = c.get_many([&b"k"[..], &b"x"[..], &b"k"[..]], |es| {
-            es.iter()
-                .map(|e| e.as_ref().map(|e| e.value().to_vec()))
-                .collect()
-        });
-        assert_eq!(seen, vec![Some(b"v".to_vec()), None, Some(b"v".to_vec())]);
+        let v = Some(b"v".to_vec());
+        assert_eq!(values_of(&c, [&b"k"[..], b"x", b"k"]), [v.clone(), None, v]);
     }
 
     /// Keys there and not, twice over, with values that end in the first
@@ -3162,19 +3161,12 @@ mod tests {
         let keys: Vec<[u8; 4]> = (0..200u32).map(|i| (i * 37 % 200).to_be_bytes()).collect();
         for n in (0..=70).chain([128, 200]) {
             let before = c.stats();
-            let got: Vec<Option<Vec<u8>>> = c.get_many(keys[..n].iter().map(|k| &k[..]), |es| {
-                es.iter()
-                    .map(|e| e.as_ref().map(|e| e.value().to_vec()))
-                    .collect()
-            });
+            let got = values_of(&c, keys[..n].iter().map(|k| &k[..]));
             let s = c.stats();
             let hits = got.iter().flatten().count() as u64;
             assert_eq!(s.get_hits - before.get_hits, hits);
             assert_eq!(s.get_misses - before.get_misses, n as u64 - hits);
-            let want: Vec<Option<Vec<u8>>> = keys[..n]
-                .iter()
-                .map(|k| c.get(k).map(|e| e.value().to_vec()))
-                .collect();
+            let want: Vec<_> = keys[..n].iter().map(|k| value_of(&c, k)).collect();
             assert_eq!(got, want, "{n} keys");
         }
     }
@@ -3612,10 +3604,22 @@ mod tests {
         }
     }
 
-    fn won(c: &Cache, k: &[u8], ms: u64) -> u64 {
+    pub(crate) fn won(c: &Cache, k: &[u8], ms: u64) -> u64 {
         match lease(c, k, ms) {
             Err(Leased::Won(t)) => t,
             _ => panic!("no lease won"),
+        }
+    }
+
+    /// Store `k` in `c`, as good as at the end of its early refresh window,
+    /// and have a reader win the lease to refresh it: most would.
+    fn won_early(c: &Cache, k: &[u8]) -> u64 {
+        c.set_ex(k, b"old", Ttl::with_early(60_000, 1_000)).unwrap();
+        c.advance(59_900);
+        loop {
+            if let Err(Leased::Won(t)) = lease(c, k, 10_000) {
+                return t;
+            }
         }
     }
 
@@ -3645,41 +3649,35 @@ mod tests {
     #[test]
     fn a_delete_or_write_cancels_the_lease() {
         let c = one_shard(1 << 20);
-        let t = won(&c, b"k", 1_000);
-        // DEL of a key that is not there still cancels.
-        assert!(!c.del(b"k"));
-        assert_eq!(c.lease_set(t, b"k", b"stale", 0), Ok(false));
-        assert!(c.get(b"k").is_none());
-        // ...and the next reader wins a new lease at once.
-        let t = won(&c, b"k", 1_000);
-        c.set(b"k", b"fresh").unwrap();
-        assert_eq!(c.lease_set(t, b"k", b"stale", 0), Ok(false));
-        assert_eq!(c.get(b"k").unwrap().value(), b"fresh");
-        // GETDEL and the batch forms cancel too.
-        c.del(b"k");
-        let t = won(&c, b"k", 1_000);
-        assert!(c.getdel(b"k").is_none());
-        assert_eq!(c.lease_set(t, b"k", b"stale", 0), Ok(false));
-        let t = won(&c, b"k", 1_000);
-        c.del_many([&b"k"[..]], |_| {});
-        assert_eq!(c.lease_set(t, b"k", b"stale", 0), Ok(false));
-        let t = won(&c, b"k", 1_000);
-        c.getdel_many_while([&b"k"[..]], |_| Verdict::Take, |_| {});
-        assert_eq!(c.lease_set(t, b"k", b"stale", 0), Ok(false));
-        let t = won(&c, b"k", 1_000);
-        c.set_many([(&b"k"[..], &b"x"[..], 0)]).unwrap();
-        assert_eq!(c.lease_set(t, b"k", b"stale", 0), Ok(false));
-        assert_eq!(c.get(b"k").unwrap().value(), b"x");
-        // An ADD that stores cancels; one refused leaves it alone (a lease
-        // is out only on a key with no live entry, or an entry being
-        // refreshed early, and ADD refuses only the latter).
-        c.del(b"k");
-        let t = won(&c, b"k", 1_000);
-        assert_eq!(c.add(b"k", b"added", 0), Ok(true));
-        assert_eq!(c.lease_set(t, b"k", b"stale", 0), Ok(false));
-        assert_eq!(c.get(b"k").unwrap().value(), b"added");
+        // `left` is the value that the write leaves.
+        let cancels = |what: &str, left: Option<&[u8]>, write: &dyn Fn()| {
+            // At once, though the one before was never given back.
+            let t = won(&c, b"k", 1_000);
+            write();
+            assert_eq!(c.lease_set(t, b"k", b"stale", 0), Ok(false), "{what}");
+            assert_eq!(value_of(&c, b"k").as_deref(), left, "{what}");
+            if left.is_some() {
+                c.del(b"k");
+            }
+        };
+        // A delete cancels where there is nothing to delete, too.
+        cancels("DEL", None, &|| assert!(!c.del(b"k")));
+        cancels("GETDEL", None, &|| assert!(c.getdel(b"k").is_none()));
+        cancels("DELs", None, &|| c.del_many([&b"k"[..]], |_| {}));
+        cancels("GETDELs", None, &|| {
+            c.getdel_many_while([&b"k"[..]], |_| Verdict::Take, |_| {});
+        });
+        cancels("SET", Some(b"1"), &|| c.set(b"k", b"1").unwrap());
+        cancels("SETs", Some(b"2"), &|| {
+            c.set_many([(&b"k"[..], &b"2"[..], 0)]).unwrap();
+        });
+        // One refused leaves the lease alone (a lease is out only on a key with
+        // no live entry, or an entry being refreshed early, and ADD refuses
+        // only the latter).
+        cancels("ADD", Some(b"3"), &|| {
+            assert_eq!(c.add(b"k", b"3", 0), Ok(true));
+        });
         // Other keys' writes leave a lease alone.
-        c.del(b"k");
         let t = won(&c, b"k", 1_000);
         c.set(b"j", b"1").unwrap();
         c.del(b"i");
@@ -3779,14 +3777,7 @@ mod tests {
     fn a_refill_with_no_space_removes_the_key_if_it_has_the_lease() {
         let c = one_shard(1 << 20);
         let large = vec![0; 2 << 20];
-        c.set_ex(b"k", b"old", Ttl::with_early(60_000, 1_000))
-            .unwrap();
-        c.advance(59_900);
-        let t = loop {
-            if let Err(Leased::Won(t)) = lease(&c, b"k", 10_000) {
-                break t;
-            }
-        };
+        let t = won_early(&c, b"k");
         assert_eq!(c.lease_set(t + 1, b"k", &large, 0), Ok(false));
         assert!(c.ttl(b"k").is_some());
         c.lease_set(t, b"k", &large, 0).unwrap_err();
@@ -3955,16 +3946,16 @@ mod tests {
     #[test]
     fn the_crawler_reclaims_what_expire_gave_a_deadline() {
         let c = Cache::for_tests(64 << 20, 4);
-        let mut crawler = c.crawler();
+        let mut sched = c.schedule();
         for i in 0..8_000u32 {
             c.set(format!("p{i}").as_bytes(), b"v").unwrap();
         }
-        assert!(!crawler.step(&c), "no shard has a TTL entry");
+        assert!(!c.crawl(&mut sched), "no shard has a TTL entry");
         for i in (0..8_000u32).step_by(2) {
             assert!(c.expire(format!("p{i}").as_bytes(), 1_000));
         }
         c.advance(1_000);
-        while crawler.step(&c) {}
+        while c.crawl(&mut sched) {}
         assert_eq!(c.len(), 4_000);
         assert_eq!(c.stats().expired, 4_000);
 
@@ -3974,13 +3965,13 @@ mod tests {
                 .unwrap();
         }
         c.advance(CRAWL_MAX_WAIT);
-        while crawler.step(&c) {}
+        while c.crawl(&mut sched) {}
         assert_eq!(c.len(), 12_000);
         for i in (0..8_000u32).step_by(4) {
             assert!(c.expire(format!("q{i}").as_bytes(), 10));
         }
         c.advance(CRAWL_MAX_WAIT);
-        while crawler.step(&c) {}
+        while c.crawl(&mut sched) {}
         assert_eq!(c.len(), 10_000);
         assert_eq!(c.stats().expired, 6_000);
     }
@@ -4023,14 +4014,7 @@ mod tests {
     #[test]
     fn expire_leaves_a_lease_and_the_window_alone() {
         let c = one_shard(1 << 20);
-        c.set_ex(b"e", b"old", Ttl::with_early(60_000, 1_000))
-            .unwrap();
-        c.advance(59_900);
-        let t = loop {
-            if let Err(Leased::Won(t)) = lease(&c, b"e", 5_000) {
-                break t;
-            }
-        };
+        let t = won_early(&c, b"e");
         assert!(c.expire(b"e", 60_000));
         assert!(c.get(b"e").unwrap().early() > 0, "the window is kept");
         assert!(c.persist(b"e"));
@@ -4123,11 +4107,11 @@ mod tests {
     #[test]
     fn crawler_reclaims_unread_expired_entries() {
         let c = Cache::for_tests(64 << 20, 4);
-        let mut crawler = c.crawler();
+        let mut sched = c.schedule();
         for i in 0..5_000u32 {
             c.set(format!("p{i}").as_bytes(), b"v").unwrap();
         }
-        assert!(!crawler.step(&c), "no shard has a TTL entry");
+        assert!(!c.crawl(&mut sched), "no shard has a TTL entry");
         // One deadline for all, a second off once they are written, however
         // long that takes.
         let deadline = c.now() + 600_000;
@@ -4138,17 +4122,17 @@ mod tests {
         c.advance(deadline - 1_000 - c.now());
         let used = c.used_bytes();
         // Nothing expired yet: one pass over every shard reclaims nothing.
-        while crawler.step(&c) {}
+        while c.crawl(&mut sched) {}
         assert_eq!(c.len(), 25_000);
         // Having found nothing, the next pass waits twice the minimum, even
         // though the entries have expired meanwhile.
-        assert!(crawler.sched.iter().all(|s| s.wait == 2 * CRAWL_MIN_WAIT));
+        assert!(sched.iter().all(|s| s.wait == 2 * CRAWL_MIN_WAIT));
         c.advance(1_500);
-        assert!(!crawler.step(&c));
+        assert!(!c.crawl(&mut sched));
         assert_eq!(c.len(), 25_000);
         c.advance(1_000);
         let mut steps = 1;
-        while crawler.step(&c) {
+        while c.crawl(&mut sched) {
             steps += 1;
         }
         assert!(steps >= 20_000 / 4 / CRAWL_CHUNK, "chunked: {steps} steps");
@@ -4156,11 +4140,11 @@ mod tests {
         assert_eq!(c.stats().expired, 20_000);
         assert!(c.used_bytes() < used / 3);
         // Having found plenty, each shard is due again at the minimum wait.
-        assert!(crawler.sched.iter().all(|s| s.wait == CRAWL_MIN_WAIT));
+        assert!(sched.iter().all(|s| s.wait == CRAWL_MIN_WAIT));
         // A pass that finds nothing backs off.
         c.advance(CRAWL_MIN_WAIT);
-        while crawler.step(&c) {}
-        assert!(crawler.sched.iter().all(|s| s.wait == 2 * CRAWL_MIN_WAIT));
+        while c.crawl(&mut sched) {}
+        assert!(sched.iter().all(|s| s.wait == 2 * CRAWL_MIN_WAIT));
     }
 
     /// A resize that writes stopped moving along, in a cache that is only

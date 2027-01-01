@@ -69,6 +69,11 @@ export class Fake implements Transport {
     this.who = { name, zone, instance: "0", hasLog: true };
   }
 
+  /** Be another server from now on, as far as `change` says. */
+  become(change: Partial<Identity>): void {
+    this.who = { ...this.who, ...change };
+  }
+
   close(): void {
     this.isOpen = false;
   }

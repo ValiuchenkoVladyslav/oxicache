@@ -81,7 +81,6 @@ use oxicache_wire::{self as wire, Op, Status};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::route::Via;
 use crate::{
     Body, Cluster, Lease, LeaseToken, Reply, Result, encode_value, millis_u32, refused, ttl_ms,
 };
@@ -179,7 +178,7 @@ impl<'a, V: DeserializeOwned + 'a> IntoFuture for Get<'a, V> {
     fn into_future(self) -> Self::IntoFuture {
         let key = self.key.clone();
         self.cluster
-            .send(&key, Op::Get, self.key, Via::Key, Option::<V>::reply)
+            .send(&key, Op::Get, self.key, None, Option::<V>::reply)
     }
 }
 
@@ -193,7 +192,7 @@ impl<'a, V: DeserializeOwned + 'a> IntoFuture for Get<'a, V, Leased> {
             &self.key,
             Op::LeaseGet,
             body.into(),
-            Via::Key,
+            None,
             Lease::<V>::reply,
         )
     }
@@ -322,7 +321,7 @@ impl<'a, K: AsRef<[u8]>, V: Serialize, E, L> Set<'a, K, V, E, L> {
             prefix(buf, key, self.ttl, self.early)
         });
         match encoded {
-            Ok((op, body)) => self.cluster.send(key, op, body.into(), Via::Key, decode),
+            Ok((op, body)) => self.cluster.send(key, op, body.into(), None, decode),
             Err(e) => failed(e),
         }
     }
@@ -428,7 +427,7 @@ impl<'a, E> IntoFuture for Incr<'a, E> {
     fn into_future(self) -> Self::IntoFuture {
         let body = wire::encode_incr(&self.key, self.delta, self.ttl);
         self.cluster
-            .send(&self.key, self.op, body.into(), Via::Key, i64::reply)
+            .send(&self.key, self.op, body.into(), None, i64::reply)
     }
 }
 
@@ -553,10 +552,10 @@ impl<'a> IntoFuture for TakeTokens<'a> {
             refill_us: u64::try_from(b.refill_every.as_nanos().div_ceil(1000)).unwrap_or(u64::MAX),
         }));
         let key = self.route.unwrap_or(self.buckets[0].key);
-        let via = Via::Route(Body::copy(key));
+        let route = Some(Body::copy(key));
         let answer = self
             .cluster
-            .send(key, Op::Take, body.into(), via, Tokens::reply);
+            .send(key, Op::Take, body.into(), route, Tokens::reply);
         Box::pin(async move {
             let tokens = answer.await?;
             match tokens.remaining().len() {
@@ -571,7 +570,7 @@ impl<'a> IntoFuture for TakeTokens<'a> {
 fn refusal(buckets: &[Bucket<'_>]) -> Option<&'static str> {
     match buckets {
         [] => Some("no bucket"),
-        [_, ..] if buckets.len() > wire::MAX_BUCKETS => Some("more than 16 buckets"),
+        _ if buckets.len() > wire::MAX_BUCKETS => Some("more than 16 buckets"),
         _ if buckets.iter().any(|b| b.capacity == 0) => Some("a bucket with no capacity"),
         _ if buckets.iter().any(|b| b.refill_every.is_zero()) => {
             Some("a bucket that refills in no time")

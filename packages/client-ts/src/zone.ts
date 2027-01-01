@@ -10,19 +10,9 @@
  */
 import type { Server } from "./addr.js";
 import { type Change, type Discovery, lookup, Watcher } from "./discovery.js";
-import {
-  type Failover,
-  isStranger,
-  Member,
-  type OpenServer,
-} from "./member.js";
+import { type Common, isStranger, Member } from "./member.js";
 import { Ring } from "./ring.js";
-import {
-  ClosedError,
-  type Compression,
-  IdentityError,
-  NoZoneError,
-} from "./transport.js";
+import { ClosedError, IdentityError, NoZoneError } from "./transport.js";
 import type { ServerId } from "./wire.js";
 
 /** A server with a place on its zone's ring. */
@@ -43,18 +33,15 @@ export interface View {
 
 const NOBODY: View = { members: [], seats: [], ring: new Ring([]) };
 
-/** What all zones of a cluster have in common. */
-export interface Common {
-  readonly open: OpenServer;
-  readonly failover: Failover | null;
-  /** Whether there are several zones, which takes an invalidation log. */
-  readonly several: boolean;
-  /** Told when servers of a zone are up by now, or are others than before. */
-  readonly onNews: () => void;
-}
-
 /** Where a zone's servers are. */
 export type Source = readonly Server[] | Discovery;
+
+/** A zone as it is given. */
+export interface ZoneSource {
+  /** What its servers call it; `null` for whatever they say. */
+  readonly name: string | null;
+  readonly source: Source;
+}
 
 /** How long to wait for the servers of a zone. */
 export interface Patience {
@@ -88,28 +75,24 @@ export class Zone {
   private known: readonly Server[] = [];
   /** How many times it was left: what was begun before is of no use. */
   private left = 0;
-  /** Whether it was given a name. */
-  private readonly isNamed: boolean;
-  /** That of the first transport to open with one: it is the same codec in
-   * all that have it. */
-  compression: Compression | undefined;
+  /** What it was given as, or if it was given no name, what the first of its
+   * servers to say so calls it. */
+  name: string | null;
 
   constructor(
-    /** What it was given as, or if it was given no name, what the first of its
-     * servers to say so calls it. */
-    public name: string | null,
-    private readonly source: Source,
+    private readonly given: ZoneSource,
     private readonly common: Common,
   ) {
-    this.isNamed = name !== null;
+    this.name = given.name;
   }
 
   /** How many servers it has, those that are down included; of one that is not
    * in use, how many are listed. */
   get size(): number {
     const { seats } = this.view;
-    return seats.length === 0 && isListed(this.source)
-      ? this.source.length
+    const { source } = this.given;
+    return seats.length === 0 && isListed(source)
+      ? source.length
       : seats.length;
   }
 
@@ -270,7 +253,7 @@ export class Zone {
             if (done) return;
             // What `open` refuses to try is for the caller to put right.
             if (start && e instanceof RangeError) reject(e);
-            m.startDown(this.common.failover);
+            m.startDown();
             waiting.delete(m);
             if (isStranger(e)) wrong ??= { e };
             else failure ??= { e };
@@ -286,7 +269,7 @@ export class Zone {
       clearTimeout(timer);
     }
     if (left !== this.left) throw new ClosedError();
-    for (const m of waiting) m.startDown(this.common.failover);
+    for (const m of waiting) m.startDown();
     await this.settle();
     let isGood = up > 0 && this.isUp;
     if (start) {
@@ -294,7 +277,7 @@ export class Zone {
       if (misfit !== undefined) wrong ??= { e: new IdentityError(misfit) };
       // Without a name the zone is that of the first server to be up, and which one
       // that is differs from client to client.
-      const isSure = this.isNamed || misfit === undefined;
+      const isSure = this.given.name !== null || misfit === undefined;
       isGood &&= wrong === null || (isSure && this.canDoWithout(waiting));
     }
     if (isGood) return;
@@ -308,7 +291,8 @@ export class Zone {
 
   /** Have a member for each of the servers there are. */
   private async find(ms: number): Promise<void> {
-    const { source, left } = this;
+    const { left } = this;
+    const { source } = this.given;
     if (isListed(source)) this.known = source;
     else {
       let failure: { e: unknown } | null = null;
@@ -327,16 +311,8 @@ export class Zone {
       // They may be elsewhere by now.
       if (failure !== null) this.watcher.failed(failure.e);
     }
-    this.view = { ...NOBODY, members: this.membersFor(this.known) };
-  }
-
-  private membersFor(servers: readonly Server[]): Member[] {
-    return servers.map(
-      (s) =>
-        new Member(s, this.common.open, (transport) => {
-          this.compression ??= transport.compression;
-        }),
-    );
+    const members = this.known.map((s) => new Member(s, this.common));
+    this.view = { ...NOBODY, members };
   }
 
   /** Not in use any more: calls under way finish where they are. */
@@ -406,13 +382,12 @@ export class Zone {
   private async change({ joined, left }: Change): Promise<void> {
     if (joined.length === 0 && left.size === 0) return;
     const since = this.left;
-    const { failover } = this.common;
-    const fresh = this.membersFor(joined);
+    const fresh = joined.map((s) => new Member(s, this.common));
     for (const m of fresh) this.outside.add(m);
     // Before its turn: others are not to wait for one that says nothing.
     await Promise.all(
       fresh.map(async (m) => {
-        if (!(await m.isThere())) m.startDown(failover);
+        if (!(await m.isThere())) m.startDown();
       }),
     );
     this.queue = this.queue.then(() => this.replace(fresh, left, since));

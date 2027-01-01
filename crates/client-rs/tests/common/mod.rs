@@ -8,15 +8,19 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, LazyLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use oxicache_client::{Builder, Cluster, Error, Failover, ServerName, Tcp, Tls, Zones};
 use oxicache_server::{Cache, Options, Running, Server, tls};
 use oxicache_wire::{self as wire, Identity, Op, Status};
 use parking_lot::Mutex;
+use serde::de::IgnoredAny;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
+
+pub const HOUR: Duration = Duration::from_secs(3600);
+pub const TICK: Duration = Duration::from_millis(100);
 
 /// The name of the server at every address there was one at.
 static NAMES: LazyLock<Mutex<HashMap<SocketAddr, String>>> = LazyLock::new(Mutex::default);
@@ -167,6 +171,14 @@ pub fn after_one(retry: Duration) -> Failover {
     }
 }
 
+/// The same after a [`TICK`], and goes home once that was up for `wait`.
+pub fn home_after(wait: Duration) -> Failover {
+    Failover {
+        home_after: wait,
+        ..after_one(TICK)
+    }
+}
+
 /// A cluster of only the server at `addr`, to look at what that one holds.
 pub async fn direct(addr: SocketAddr) -> Cluster {
     alike([addr]).connect().await.unwrap()
@@ -211,6 +223,25 @@ pub fn who_has(name: &str, zone: &str, instance: u64, has_log: bool) -> Vec<u8> 
         version: "0".into(),
     };
     frame(Status::Ok, &identity.encode())
+}
+
+/// Answer as an empty server would that is called by its address: a miss to a
+/// GET, `Ok` to anything else.
+pub async fn answer(socket: &mut TcpStream, op: u8) -> std::io::Result<()> {
+    let reply = match Op::from_u8(op) {
+        Some(Op::Auth) => who(socket.local_addr()?),
+        Some(Op::Get) => frame(Status::NotFound, b""),
+        _ => frame(Status::Ok, b""),
+    };
+    socket.write_all(&reply).await
+}
+
+/// The same of the two requests that a cluster opens with, AUTH and PING.
+pub async fn greet(socket: &mut TcpStream) {
+    for _ in 0..2 {
+        let (op, _) = read_request(socket).await.unwrap();
+        answer(socket, op).await.unwrap();
+    }
 }
 
 pub async fn listen() -> (TcpListener, SocketAddr) {
@@ -315,6 +346,24 @@ pub async fn until(mut done: impl FnMut() -> bool) {
     .expect("never happened");
 }
 
+/// Call until the client is in `zone`.
+pub async fn until_in(c: &Cluster, zone: &str) {
+    let start = Instant::now();
+    while c.get::<i64>("nothing").await.is_err() || c.zone() != zone {
+        assert!(start.elapsed() < Duration::from_secs(20), "in {}", c.zone());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Read `key` until there is nothing.
+pub async fn until_gone(c: &Cluster, key: &str) {
+    let start = Instant::now();
+    while c.get::<IgnoredAny>(key).await.unwrap().is_some() {
+        assert!(start.elapsed() < Duration::from_secs(10), "{key} is there");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
 /// The servers at `addrs`, each behind a way of its own.
 pub async fn lines(addrs: &[SocketAddr]) -> (Vec<SocketAddr>, Vec<watch::Sender<Line>>) {
     let (mut vias, mut sets) = (Vec::new(), Vec::new());
@@ -328,26 +377,20 @@ pub async fn lines(addrs: &[SocketAddr]) -> (Vec<SocketAddr>, Vec<watch::Sender<
 
 /// A way to `to` on which every answer takes `delay`.
 pub async fn slow(to: SocketAddr, delay: Duration) -> SocketAddr {
-    let (listener, addr) = listen().await;
-    tokio::spawn(async move {
-        loop {
-            let (socket, _) = listener.accept().await.unwrap();
-            let server = TcpStream::connect(to).await.unwrap();
-            let (mut from_client, mut to_client) = socket.into_split();
-            let (mut from_server, mut to_server) = server.into_split();
-            tokio::spawn(async move { tokio::io::copy(&mut from_client, &mut to_server).await });
-            tokio::spawn(async move {
-                let mut buf = [0; 4096];
-                while let Ok(n @ 1..) = from_server.read(&mut buf).await {
-                    tokio::time::sleep(delay).await;
-                    if to_client.write_all(&buf[..n]).await.is_err() {
-                        return;
-                    }
-                }
-            });
+    scripted(move |client| async move {
+        let server = TcpStream::connect(to).await.unwrap();
+        let (mut from_client, mut to_client) = client.into_split();
+        let (mut from_server, mut to_server) = server.into_split();
+        tokio::spawn(async move { tokio::io::copy(&mut from_client, &mut to_server).await });
+        let mut buf = [0; 4096];
+        while let Ok(n @ 1..) = from_server.read(&mut buf).await {
+            tokio::time::sleep(delay).await;
+            if to_client.write_all(&buf[..n]).await.is_err() {
+                return;
+            }
         }
-    });
-    addr
+    })
+    .await
 }
 
 /// A way to a server.
@@ -362,26 +405,36 @@ pub enum Line {
 
 /// A way to `to`, and what sets how it is.
 pub async fn line(to: SocketAddr) -> (SocketAddr, watch::Sender<Line>) {
-    let (listener, addr) = listen().await;
     let set = watch::Sender::new(Line::Up);
     let line = set.subscribe();
-    tokio::spawn(async move {
-        loop {
-            let (mut client, _) = listener.accept().await.unwrap();
-            let mut line = line.clone();
-            tokio::spawn(async move {
-                let was = *line.borrow_and_update();
-                if was == Line::Up {
-                    let mut server = TcpStream::connect(to).await.unwrap();
-                    tokio::select! {
-                        _ = tokio::io::copy_bidirectional(&mut client, &mut server) => return,
-                        _ = line.wait_for(|&l| l != Line::Up) => {}
-                    }
+    let addr = scripted(move |mut client| {
+        let mut line = line.clone();
+        async move {
+            let was = *line.borrow_and_update();
+            if was == Line::Up {
+                let mut server = TcpStream::connect(to).await.unwrap();
+                tokio::select! {
+                    _ = tokio::io::copy_bidirectional(&mut client, &mut server) => return,
+                    _ = line.wait_for(|&l| l != Line::Up) => {}
                 }
-                // Not one that hung goes on later.
-                let _ = line.wait_for(|&l| l != Line::Hung).await;
-            });
+            }
+            // Not one that hung goes on later.
+            let _ = line.wait_for(|&l| l != Line::Hung).await;
         }
-    });
+    })
+    .await;
     (addr, set)
+}
+
+/// Numbers that are the same in every run of a test.
+pub struct Rng(pub u64);
+
+impl Rng {
+    pub fn below(&mut self, n: u64) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (self.0 >> 33) % n
+    }
 }

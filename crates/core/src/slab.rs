@@ -2757,6 +2757,7 @@ impl Pages {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::random;
 
     /// Every size maps to the class whose chunk is that size rounded up to
     /// [`STEP`].
@@ -2848,19 +2849,15 @@ mod tests {
     fn maintain_takes_counts_that_do_not_match() {
         let stop = AtomicBool::new(false);
         let done = std::thread::scope(|sc| {
-            for t in 0..3 {
+            for t in 1..4 {
                 let stop = &stop;
                 sc.spawn(move || {
-                    let mut seed = t;
-                    let mut next = move || {
-                        seed = (seed * 6_364_136_223_846_793_005_u128 + 1) & u128::from(u64::MAX);
-                        (seed >> 33) as usize
-                    };
+                    let mut next = random(t);
                     let mut held = Vec::new();
                     while !stop.load(Relaxed) {
-                        held.push(alloc(2100 + next() % 50_000).unwrap());
+                        held.push(alloc(2100 + next() as usize % 50_000).unwrap());
                         if held.len() > 20 {
-                            let (p, c) = held.swap_remove(next() % held.len());
+                            let (p, c) = held.swap_remove(next() as usize % held.len());
                             free(p, c);
                         }
                     }
@@ -3028,11 +3025,7 @@ mod tests {
             let fits = class_size(longer.1) <= 8000 + slack(8000);
             let got = k.take(class, limit);
             assert_eq!(got == longer, fits);
-            if got != longer {
-                k.keep(got.0, got.1, limit);
-            } else {
-                k.keep(longer.0, longer.1, limit);
-            }
+            k.keep(got.0, got.1, limit);
             k.spill(usize::MAX);
             assert!(k.chunks.is_empty() && k.bytes == 0);
         }

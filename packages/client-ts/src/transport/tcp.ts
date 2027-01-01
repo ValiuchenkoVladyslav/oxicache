@@ -241,14 +241,9 @@ function isRead(frame: Uint8Array): boolean {
 }
 
 /** What {@link TcpOptions} come to: every default filled in. */
-interface Settings {
-  host: string;
-  port: number;
-  tls: TlsOptions | null;
+interface Settings extends Required<Omit<TcpOptions, "token" | "tls">> {
   token: Uint8Array;
-  keepaliveMs: number;
-  connectTimeoutMs: number;
-  silenceMs: number;
+  tls: TlsOptions | null;
 }
 
 /**
@@ -438,7 +433,7 @@ class Link {
     this.reader.push(chunk);
     try {
       for (let f = this.reader.next(); f !== null; f = this.reader.next()) {
-        const status = f.tag;
+        const { status } = f;
         // Statuses are dense from Ok: anything past the last is unknown.
         if (status > Status.Exists)
           throw new DecodeError(`invalid status byte ${status}`);
@@ -446,7 +441,7 @@ class Link {
         if (p === undefined)
           throw new DecodeError("unsolicited response from server");
         if (isAnswer(status)) {
-          p.resolve({ status, body: f.body });
+          p.resolve(f);
         } else {
           p.reject(new StatusError(status as Status, utf8.decode(f.body)));
         }

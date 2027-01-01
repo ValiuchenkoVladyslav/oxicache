@@ -61,12 +61,8 @@ impl Ring {
                 points.push((hash(&point), i as u32));
             }
         }
-        points.sort_unstable_by(|a, b| {
-            a.0.cmp(&b.0).then_with(|| {
-                let name = |p: &(u32, u32)| names[p.1 as usize].as_ref().as_bytes();
-                name(a).cmp(name(b))
-            })
-        });
+        let name = |p: &(u32, u32)| names[p.1 as usize].as_ref();
+        points.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| name(a).cmp(name(b))));
         points.dedup_by_key(|p| p.0);
         Self {
             points: points.into_boxed_slice(),

@@ -14,13 +14,14 @@ import {
   cluster,
   DecodeError,
   encodeValue,
+  Op,
   op,
 } from "../src/index";
 import { lz4 } from "../src/lz4";
 import { http } from "../src/transport/http";
 import { tcp } from "../src/transport/tcp";
 import { decodeValue, LZ4_MARK } from "../src/value";
-import { encodeGetFrame, MAX_FRAME } from "../src/wire";
+import { encodeKeyFrame, MAX_FRAME } from "../src/wire";
 import { over } from "./over";
 import { CLI, startServer, type TestServer } from "./server";
 
@@ -66,8 +67,8 @@ describe("clients", () => {
     });
   /** Whether what is stored under `key` is compressed. */
   const packed = async (key: string) => {
-    const t = http({ ...server.http, token: "any" });
-    return (await t.request(encodeGetFrame(key))).body[0] === LZ4_MARK;
+    const t = http(server.http);
+    return (await t.request(encodeKeyFrame(Op.Get, key))).body[0] === LZ4_MARK;
   };
 
   beforeAll(async () => {
@@ -163,7 +164,7 @@ describe("clients", () => {
     afterAll(() => error.mockRestore());
 
     test("cannot have a threshold", async () => {
-      const t = http({ ...server.http, token: "any" });
+      const t = http(server.http);
       await expect(
         cluster({
           servers: ["a:1"],
@@ -175,7 +176,7 @@ describe("clients", () => {
     });
 
     test("log a compressed value and take it for a miss", async () => {
-      const c = await over(http({ ...server.http, token: "any" }));
+      const c = await over(http(server.http));
       await low.batch([op.set("h", text), op.set("small", 1)]);
       expect(await c.get("h")).toBeNull();
       expect(error).toHaveBeenCalledTimes(1);

@@ -21,6 +21,7 @@ import { tcp } from "../src/transport/tcp";
 import { Op, type Reply } from "../src/wire";
 import { keyOn, must, until } from "./must";
 import { startServer } from "./server";
+import { NEVER, timed } from "./world";
 
 const EMPTY = new Uint8Array(0);
 const NO_SERVERS = /no servers/;
@@ -31,8 +32,6 @@ const NO_DATA = /ENODATA|ENOTFOUND/;
 const FAILED = /ESERVFAIL/;
 const NO_V4 = /no IPv4 addresses any more/;
 const CANCELLED = /ECANCELLED/;
-/** Longer than any test: only a failure makes for a lookup. */
-const NEVER = 3_600_000;
 
 /** A server that has nothing cached. */
 class Fake implements Transport {
@@ -326,20 +325,12 @@ describe("a discovered cluster", () => {
     const w = new World(["a:1"]);
     const c = await cluster({ discover: w, open: w.open });
     const signals: (AbortSignal | undefined)[] = [];
-    const { setTimeout: real } = globalThis;
-    const timers = spyOn(globalThis, "setTimeout").mockImplementation(((
-      f: () => void,
-      ms: number,
-    ) => real(f, Math.min(ms, 20))) as typeof setTimeout);
-    try {
-      w.lookup = (s?: AbortSignal) => {
-        signals.push(s);
-        return Promise.withResolvers<never>().promise;
-      };
-      await until(() => signals.length > 1);
-    } finally {
-      timers.mockRestore();
-    }
+    using _ = timed((ms) => Math.min(ms, 20));
+    w.lookup = (s?: AbortSignal) => {
+      signals.push(s);
+      return Promise.withResolvers<never>().promise;
+    };
+    await until(() => signals.length > 1);
     expect(signals[0]?.aborted).toBe(true);
     expect((w.errors[0] as { code?: string }).code).toBe("ETIMEDOUT");
     expect(c.live()).toEqual(["a:1"]);
@@ -520,7 +511,8 @@ describe("dns", () => {
   });
 
   test("a cluster follows the records", async () => {
-    const [a, b] = await Promise.all([startServer(), startServer()]);
+    await using a = await startServer();
+    await using b = await startServer();
     const discover = dns({
       srv: "_oxicache._tcp.cache.test",
       refreshMs: 20,
@@ -529,24 +521,20 @@ describe("dns", () => {
     });
     const open = (host: string, port: number) =>
       tcp({ host, port, token: "any" });
-    try {
-      await expect(cluster({ discover, open })).rejects.toThrow(NO_DATA);
-      ns.records.set(SRV, [srv(a.port)]);
-      const c = await cluster({ discover, open });
-      expect(c.live()).toEqual([a.name]);
-      ns.records.set(SRV, [srv(a.port), srv(b.port)]);
-      await until(() => c.live().length === 2);
-      const key = keyOn(c, b.name);
-      await c.set(key, 7);
-      ns.records.clear();
-      await Bun.sleep(100);
-      expect(await c.get<number>(key)).toBe(7);
-      ns.records.set(SRV, [srv(b.port)]);
-      await until(() => c.live().length === 1);
-      expect(await c.get<number>(key)).toBe(7);
-      c.close();
-    } finally {
-      await Promise.all([a.stop(), b.stop()]);
-    }
+    await expect(cluster({ discover, open })).rejects.toThrow(NO_DATA);
+    ns.records.set(SRV, [srv(a.port)]);
+    const c = await cluster({ discover, open });
+    expect(c.live()).toEqual([a.name]);
+    ns.records.set(SRV, [srv(a.port), srv(b.port)]);
+    await until(() => c.live().length === 2);
+    const key = keyOn(c, b.name);
+    await c.set(key, 7);
+    ns.records.clear();
+    await Bun.sleep(100);
+    expect(await c.get<number>(key)).toBe(7);
+    ns.records.set(SRV, [srv(b.port)]);
+    await until(() => c.live().length === 1);
+    expect(await c.get<number>(key)).toBe(7);
+    c.close();
   }, 60_000);
 });

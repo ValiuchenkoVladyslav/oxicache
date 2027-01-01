@@ -15,7 +15,6 @@ import {
   type Value,
 } from "./value.js";
 import {
-  type BatchItem,
   type Bin,
   checkDelta,
   checkMs,
@@ -28,21 +27,18 @@ import {
   earlyMs,
   encodeAddFrame,
   encodeBatchFrame,
-  encodeDelFrame,
   encodeExpireFrame,
-  encodeGetDelFrame,
-  encodeGetFrame,
   encodeIncrFrame,
+  encodeKeyFrame,
   encodeLeaseGetFrame,
   encodeLeaseSetFrame,
-  encodePersistFrame,
   encodeSetFrame,
   encodeTakeFrame,
-  encodeTtlFrame,
   leaseMs,
   Op,
   Reader,
   Status,
+  toBytes,
   ttlMs,
 } from "./wire.js";
 
@@ -447,7 +443,7 @@ export class Client {
           return { kind: "miss" };
       }
     }
-    const r = await this.transport.request(encodeGetFrame(key));
+    const r = await this.transport.request(encodeKeyFrame(Op.Get, key));
     return r.status === Status.NotFound ? null : this.value<T>(key, r.body);
   }
 
@@ -494,11 +490,7 @@ export class Client {
     value: V & Encodable<V>,
     opts: O & Valid<O, SetOptions>,
   ): Promise<boolean>;
-  async set<V>(
-    key: Bin,
-    value: V & Encodable<V>,
-    opts?: SetOptions,
-  ): Promise<unknown> {
+  async set(key: Bin, value: unknown, opts?: SetOptions): Promise<unknown> {
     const t = ttlMs(opts?.ttl);
     const early = earlyMs(opts?.early, t);
     const lease = opts?.lease;
@@ -546,7 +538,7 @@ export class Client {
 
   /** Remove `key`; whether it existed. */
   async del(key: Bin): Promise<boolean> {
-    const r = await this.transport.request(encodeDelFrame(key));
+    const r = await this.transport.request(encodeKeyFrame(Op.Del, key));
     return r.status === Status.Ok;
   }
 
@@ -567,7 +559,7 @@ export class Client {
 
   /** Take the TTL off `key`, keeping its value; whether `key` is cached. */
   async persist(key: Bin): Promise<boolean> {
-    const r = await this.transport.request(encodePersistFrame(key));
+    const r = await this.transport.request(encodeKeyFrame(Op.Persist, key));
     return r.status === Status.Ok;
   }
 
@@ -576,7 +568,7 @@ export class Client {
    * it is not cached.
    */
   async ttl(key: Bin): Promise<number | null> {
-    const r = await this.transport.request(encodeTtlFrame(key));
+    const r = await this.transport.request(encodeKeyFrame(Op.Ttl, key));
     return r.status === Status.NotFound ? null : ttlLeft(r.body);
   }
 
@@ -621,7 +613,7 @@ export class Client {
    * at runtime.
    */
   async getdel<T = Value>(key: Bin): Promise<T | null> {
-    const r = await this.transport.request(encodeGetDelFrame(key));
+    const r = await this.transport.request(encodeKeyFrame(Op.GetDel, key));
     return r.status === Status.NotFound ? null : this.value<T>(key, r.body);
   }
 
@@ -657,14 +649,7 @@ export class Client {
     const frame = encodeTakeFrame(buckets);
     // The caller may reuse the array before the answer is in.
     const keys = buckets.map((b) => b.key);
-    // biome-ignore lint/style/noNonNullAssertion: the frame has a bucket at least
-    const first = keys[0]!;
-    const { body } = await this.transport.take(
-      frame,
-      keys.length,
-      first,
-      opts?.route,
-    );
+    const { body } = await this.transport.take(frame, keys, opts?.route);
     const t = decodeTake(body, keys.length);
     const left = t.remaining.map((remaining) => ({ remaining }));
     if (t.retryUs === 0) return { allowed: true, buckets: left };
@@ -728,30 +713,31 @@ export class Client {
   /** Round-trip an empty request to every server of the zone in use, those that
    * are down included; resolves once all have answered. */
   async ping(): Promise<void> {
-    await this.transport.ping();
+    await this.transport.zones.ping();
   }
 
   /** The name of the zone in use: home, or while that is down another. */
   get zone(): string {
-    return this.transport.zone;
+    return this.transport.zones.zone.name ?? "";
   }
 
   /** Which server of the zone in use has `key` right now, by name: its own, or the
    * one that stands in for it while that is down. Empty if none does. */
   nodeFor(key: Bin): string {
-    return this.transport.nodeFor(key);
+    return this.transport.zones.seat(toBytes(key))?.name ?? "";
   }
 
   /** The servers of the zone in use that are up, by name, in the order given or
    * found; dropped ones are missing until they answer. */
   live(): string[] {
-    return this.transport.live();
+    const { seats } = this.transport.zones.zone.view;
+    return seats.filter((s) => s.member.isUp).map((s) => s.name);
   }
 
   /** Whether the client can still be used: until {@link close}, since its
    * servers come and go under it. */
   get isOpen(): boolean {
-    return this.transport.isOpen;
+    return this.transport.zones.dead === null;
   }
 
   /** Close every connection; every in-flight and later call rejects with
@@ -759,13 +745,13 @@ export class Client {
    * under way may have been made then without the other servers hearing of it, and
    * nothing makes up for that any more: wait for those first. */
   close(): void {
-    this.transport.close();
+    this.transport.zones.close();
   }
 
   /** `value` as it is stored: compressed if longer than the threshold. */
   private encode(value: unknown): Uint8Array {
     const encoded = encodeValue(value);
-    const c = this.transport.compression;
+    const c = this.transport.zones.compression;
     return c !== undefined && encoded.length > this.compressAbove
       ? c.compress(encoded)
       : encoded;
@@ -773,8 +759,8 @@ export class Client {
 
   /** `ops` with the values longer than the threshold compressed: only now,
    * since `op.set` encodes without knowing the client. */
-  private compressed(ops: readonly BatchOp[]): readonly BatchItem[] {
-    const c = this.transport.compression;
+  private compressed(ops: readonly BatchOp[]): readonly BatchOp[] {
+    const c = this.transport.zones.compression;
     if (c === undefined || this.compressAbove === Number.POSITIVE_INFINITY)
       return ops;
     return ops.map((o) =>
@@ -789,7 +775,7 @@ export class Client {
    * one the transports cannot decompress. */
   private plain(key: Bin, stored: Uint8Array): Uint8Array | null {
     if (stored[0] !== LZ4_MARK) return stored;
-    const c = this.transport.compression;
+    const c = this.transport.zones.compression;
     if (c !== undefined) return c.decompress(stored);
     const name = typeof key === "string" ? key : utf8.decode(key);
     console.error(

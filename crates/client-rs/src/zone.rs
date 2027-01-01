@@ -22,7 +22,7 @@ use crate::cluster::is_stranger;
 use crate::dns::{Dns, Members};
 use crate::node::{Failover, Node};
 use crate::ring::Ring;
-use crate::{Addr, Error, Result, Runtime, Tcp};
+use crate::{Addr, Error, Result, Runtime, Tcp, Who};
 
 /// Where the servers of one zone are: made from a list of addresses, or from a
 /// [`Dns`] name.
@@ -33,11 +33,12 @@ use crate::{Addr, Error, Result, Runtime, Tcp};
 /// the absolute path of its Unix socket (`--unix-socket`), for less CPU per
 /// request, and without TLS.
 #[derive(Clone, Debug)]
-pub struct Servers(Source);
+pub struct Servers(Source<String>);
 
+/// A list, or the name that finds them.
 #[derive(Clone, Debug)]
-enum Source {
-    Listed(Vec<String>),
+enum Source<A> {
+    Listed(Vec<A>),
     Dns(Dns),
 }
 
@@ -129,8 +130,6 @@ pub(crate) type Open = dyn Fn(&str, u16) -> Tcp + Send + Sync;
 pub(crate) struct Common {
     pub(crate) open: Box<Open>,
     pub(crate) failover: Option<Failover>,
-    /// What the times in [`Node`] are counted from.
-    pub(crate) epoch: Instant,
     /// Told when a server says it is another than before, or is dropped or
     /// back, and when the cluster is gone.
     pub(crate) news: Arc<Notify>,
@@ -139,22 +138,35 @@ pub(crate) struct Common {
     pub(crate) runtime: Runtime,
 }
 
+impl Common {
+    /// How many servers of a zone have to be up for calls to go there.
+    pub(crate) fn min_up(&self) -> usize {
+        self.failover.map_or(1, |f| f.min_up.get())
+    }
+}
+
 /// A server with a place on its zone's ring.
 pub(crate) struct Seat {
-    pub(crate) name: Box<str>,
-    /// The number the client gave who it is: what is sent to it goes to this
-    /// server, or nowhere ([`Client::start`](crate::Client::start)).
-    pub(crate) who: u64,
-    /// Whether it writes updates to an invalidation log.
-    pub(crate) has_log: bool,
+    /// Who it is: what is sent to it goes to the server of this number, or nowhere
+    /// ([`Client::start`](crate::Client::start)).
+    pub(crate) who: Who,
     pub(crate) node: Arc<Node>,
 }
 
 impl Seat {
+    pub(crate) fn name(&self) -> &str {
+        &self.who.identity.name
+    }
+
+    /// Whether it writes updates to an invalidation log.
+    pub(crate) fn has_log(&self) -> bool {
+        self.who.identity.has_log
+    }
+
     /// Whether it is still this server that is at the address.
     pub(crate) fn is_there(&self) -> bool {
         let who = self.node.client.who();
-        who.is_some_and(|who| who.number == self.who)
+        who.is_some_and(|who| who.number == self.who.number)
     }
 }
 
@@ -173,7 +185,7 @@ pub(crate) struct View {
 
 impl View {
     fn new(nodes: Vec<Arc<Node>>, seats: Vec<Arc<Seat>>) -> Self {
-        let names: Vec<&str> = seats.iter().map(|s| &*s.name).collect();
+        let names: Vec<_> = seats.iter().map(|s| s.name()).collect();
         Self {
             ring: Ring::new(&names),
             nodes: nodes.into(),
@@ -211,7 +223,7 @@ impl View {
     /// that moved.
     fn is_twin(&self, node: &Node) -> bool {
         let who = node.client.who();
-        let has_name = |s: &&Arc<Seat>| who.as_ref().is_some_and(|w| w.identity.name == s.name);
+        let has_name = |s: &&Arc<Seat>| who.as_ref().is_some_and(|w| *w.identity.name == *s.name());
         let seat = self.seats.iter().find(has_name);
         seat.is_some_and(|s| !std::ptr::eq(&*s.node, node))
     }
@@ -253,7 +265,7 @@ pub(crate) struct Zone {
     name: OnceLock<Box<str>>,
     /// Whether it was given one.
     is_named: bool,
-    source: Listed,
+    source: Source<Addr>,
     common: Arc<Common>,
     /// Replaced under `refused` only; see [`View`].
     view: RwLock<Arc<View>>,
@@ -272,12 +284,6 @@ pub(crate) struct Zone {
     known: parking_lot::Mutex<Vec<Addr>>,
 }
 
-/// A [`Servers`] whose addresses are known to be some.
-enum Listed {
-    At(Vec<Addr>),
-    Dns(Dns),
-}
-
 impl Zone {
     /// The zone at place `at`, not connected to.
     pub(crate) fn new(
@@ -291,8 +297,8 @@ impl Zone {
             is_named: name.is_some(),
             name: name.map(OnceLock::from).unwrap_or_default(),
             source: match servers.0 {
-                Source::Listed(servers) => Listed::At(listed(&servers)?),
-                Source::Dns(dns) => Listed::Dns(dns),
+                Source::Listed(servers) => Source::Listed(listed(&servers)?),
+                Source::Dns(dns) => Source::Dns(dns),
             },
             common,
             view: RwLock::default(),
@@ -323,7 +329,7 @@ impl Zone {
     pub(crate) fn servers(&self) -> usize {
         let seats = self.with_view(|v| v.seats.len());
         match &self.source {
-            Listed::At(addrs) if seats == 0 => addrs.len(),
+            Source::Listed(addrs) if seats == 0 => addrs.len(),
             _ => seats,
         }
     }
@@ -338,9 +344,11 @@ impl Zone {
         })
     }
 
-    /// Why those of its servers are not used that say who they are.
-    pub(crate) async fn refused(&self) -> Vec<String> {
-        self.refused.lock().await.iter().cloned().collect()
+    /// Why those of its servers are not used that say who they are, if there are any.
+    pub(crate) async fn refused(&self) -> Option<Error> {
+        let refused = self.refused.lock().await;
+        let why: Vec<_> = refused.iter().map(String::as_str).collect();
+        (!why.is_empty()).then(|| Error::Identity(why.join("; ")))
     }
 
     #[cfg(test)]
@@ -354,8 +362,9 @@ impl Zone {
     }
 
     /// Whether every server that says it is `who` can be one of this zone; if
-    /// not, why the one at `addr` cannot.
-    fn misfit(&self, addr: &Addr, who: &Identity) -> Option<String> {
+    /// not, why the one at the address of `node` cannot.
+    fn misfit(&self, node: &Node, who: &Identity) -> Option<String> {
+        let addr = &node.client.addr;
         let name = self.name.get_or_init(|| who.zone.clone());
         if *name != who.zone {
             return Some(format!(
@@ -412,8 +421,7 @@ impl Zone {
                 (i, result)
             });
         }
-        let min = self.common.failover.map_or(1, |f| f.min_up.get());
-        let min = view.min_up(min);
+        let min = view.min_up(self.common.min_up());
         // The first of a server that is down, and of one that is there but cannot be
         // used.
         let mut down: Option<Error> = None;
@@ -430,7 +438,7 @@ impl Zone {
             match result {
                 Ok(()) => up += 1,
                 Err(e) => {
-                    view.nodes[i].drop_out(self.common.failover);
+                    view.nodes[i].drop_out();
                     let why = if is_stranger(&e) {
                         &mut wrong
                     } else {
@@ -445,7 +453,7 @@ impl Zone {
             }
         }
         for i in waiting {
-            view.nodes[i].drop_out(self.common.failover);
+            view.nodes[i].drop_out();
         }
         // One may have answered just then.
         while let Some(result) = asked.try_join_next() {
@@ -458,9 +466,8 @@ impl Zone {
         self.settle().await;
         let mut is_good = up > 0 && self.is_up();
         if start {
-            let who = view.nodes.iter().filter_map(|n| Some((n, n.client.who()?)));
-            let mut misfits = who.filter_map(|(n, who)| self.misfit(&n.addr, &who.identity));
-            let misfit = misfits.next();
+            let misfit_at = |n: &Arc<Node>| self.misfit(n, &n.client.who()?.identity);
+            let misfit = view.nodes.iter().find_map(misfit_at);
             // Without a name the zone is that of the first server to be up, and which
             // one that is differs from client to client.
             let is_sure = self.is_named || misfit.is_none();
@@ -473,9 +480,10 @@ impl Zone {
         if let Some(e) = wrong {
             return Err(e);
         }
-        let refused = self.refused().await;
+        if let Some(e) = self.refused().await {
+            return Err(e);
+        }
         Err(match down {
-            _ if !refused.is_empty() => Error::Identity(refused.join("; ")),
             Some(e) => e,
             None if up > 0 => Error::NoZone,
             None => Error::Io(std::io::Error::new(
@@ -493,15 +501,16 @@ impl Zone {
             return Ok(());
         }
         let addrs = match &self.source {
-            Listed::At(addrs) => addrs.clone(),
-            Listed::Dns(dns) => self.look_up(dns, patience).await?,
+            Source::Listed(addrs) => addrs.clone(),
+            Source::Dns(dns) => self.look_up(dns, patience).await?,
         };
-        let nodes: Vec<_> = addrs.iter().map(|addr| self.node(addr)).collect();
+        let node = |addr| Node::new(addr, self.at, &self.common);
+        let nodes: Vec<_> = addrs.iter().map(node).collect();
         for node in &nodes {
             node.client.check()?;
         }
         *self.view.write() = Arc::new(View::new(nodes, Vec::new()));
-        if let Listed::Dns(dns) = &self.source {
+        if let Source::Dns(dns) = &self.source {
             let (zone, wake) = (Arc::downgrade(self), self.wake.clone());
             let task = tokio::spawn(watch(zone, wake, dns.clone(), addrs));
             *self.watcher.lock() = Some(task);
@@ -533,15 +542,6 @@ impl Zone {
         }
     }
 
-    /// A client of the server at `addr`.
-    fn node(&self, addr: &Addr) -> Arc<Node> {
-        let (host, port) = addr.host_port();
-        let Common {
-            open, epoch, news, ..
-        } = &*self.common;
-        Node::new(addr, self.at, open(&host, port), news, *epoch)
-    }
-
     /// Let go of the servers: calls under way finish where they are.
     pub(crate) async fn close(&self) {
         let watcher = self.watcher.lock().take();
@@ -568,11 +568,7 @@ impl Zone {
                 .await;
         };
         // Cancelled only with the runtime, and then nobody is left to serve.
-        if let Err(e) = self.common.runtime.spawn(settling).await
-            && let Ok(panic) = e.try_into_panic()
-        {
-            std::panic::resume_unwind(panic);
-        }
+        let _ = joined(self.common.runtime.spawn(settling).await);
     }
 
     /// Add the servers `joined` and take those at the addresses in `left` out;
@@ -596,14 +592,14 @@ impl Zone {
         self.begun.fetch_add(1, AcqRel);
         let old = self.view();
         let mut nodes: Vec<_> = old.nodes.to_vec();
-        nodes.retain(|n| !left.contains(&n.addr));
+        nodes.retain(|n| !left.contains(&n.client.addr));
         nodes.extend(joined);
 
         let mut named: BTreeMap<Box<str>, Vec<usize>> = BTreeMap::new();
         let mut now_refused = BTreeSet::new();
         for (at, node) in nodes.iter().enumerate() {
             if let Some(who) = node.client.who() {
-                if let Some(why) = self.misfit(&node.addr, &who.identity) {
+                if let Some(why) = self.misfit(node, &who.identity) {
                     now_refused.insert(why);
                 } else {
                     let name = who.identity.name.clone();
@@ -632,15 +628,10 @@ impl Zone {
             .filter_map(|at| {
                 let node = &nodes[at];
                 let who = node.client.who()?;
-                let fits = self.misfit(&node.addr, &who.identity).is_none();
-                (fits && names.insert(who.identity.name.clone())).then(|| {
-                    Arc::new(Seat {
-                        name: who.identity.name.clone(),
-                        who: who.number,
-                        has_log: who.identity.has_log,
-                        node: node.clone(),
-                    })
-                })
+                let fits = self.misfit(node, &who.identity).is_none();
+                let node = node.clone();
+                (fits && names.insert(who.identity.name.clone()))
+                    .then(|| Arc::new(Seat { who, node }))
             })
             .collect();
         *self.view.write() = Arc::new(View::new(nodes, seats));
@@ -687,7 +678,10 @@ async fn choose(
         }
         up.sort_unstable();
         if instances(&up).len() > 1 {
-            let addrs: Vec<_> = up.iter().map(|&at| nodes[at].addr.to_string()).collect();
+            let addrs: Vec<_> = up
+                .iter()
+                .map(|&at| nodes[at].client.addr.to_string())
+                .collect();
             return Err(format!(
                 "servers refused: those at {} are all named {name:?}",
                 addrs.join(" and ")
@@ -700,7 +694,7 @@ async fn choose(
     };
     let at = if up.is_empty() { at } else { &up };
     // The one that has the place keeps it if nothing speaks against it.
-    let has = old.seats.iter().find(|s| &*s.name == name);
+    let has = old.seats.iter().find(|s| s.name() == name);
     let has_it = |&at: &usize| has.is_some_and(|seat| Arc::ptr_eq(&seat.node, &nodes[at]));
     Ok(at.iter().copied().find(has_it).unwrap_or(at[0]))
 }
@@ -752,7 +746,7 @@ async fn watch(zone: Weak<Zone>, wake: Arc<Notify>, dns: Dns, first: Vec<Addr>) 
         }
         let mut asked = JoinSet::new();
         for addr in &change.joined {
-            let node = zone.node(addr);
+            let node = Node::new(addr, zone.at, &zone.common);
             asked.spawn(async move {
                 let up = is_there(&node).await;
                 (node, up)
@@ -762,8 +756,8 @@ async fn watch(zone: Weak<Zone>, wake: Arc<Notify>, dns: Dns, first: Vec<Addr>) 
         for (node, up) in asked.join_all().await {
             if !up {
                 #[cfg(feature = "tracing")]
-                tracing::warn!(server = %node.addr, "a server joins down");
-                node.drop_out(zone.common.failover);
+                tracing::warn!(server = %node.client.addr, "a server joins down");
+                node.drop_out();
             }
             nodes.push(node);
         }

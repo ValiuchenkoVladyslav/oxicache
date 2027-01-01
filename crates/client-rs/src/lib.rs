@@ -507,13 +507,6 @@ impl std::fmt::Display for Addr {
     }
 }
 
-/// A connection to one server, kept alive across losses: cheap to clone,
-/// shared by any number of tasks. See the crate docs for what is retried.
-#[derive(Clone)]
-pub(crate) struct Client {
-    inner: Arc<Inner>,
-}
-
 /// Why a connection ended or a connect + AUTH failed, or a server its share of a
 /// batch, in a form every call or item it fails can be handed (an [`Error`] is
 /// not `Clone`).
@@ -609,8 +602,8 @@ struct Conn {
     /// Which of the client's [`Who`]s answered AUTH.
     who: AtomicU64,
     lost: Arc<OnceLock<Failure>>,
-    writer: tokio::task::JoinHandle<()>,
-    reader: tokio::task::JoinHandle<()>,
+    writer: JoinHandle<()>,
+    reader: JoinHandle<()>,
 }
 
 impl Conn {
@@ -913,10 +906,11 @@ pub(crate) enum Started {
 /// to be tried [once](Client::finish): its body.
 pub(crate) struct Moved(pub(crate) Body);
 
-/// The connection supervisor. `link` is all the hot path touches (one read
-/// lock, one `Arc` clone); callers that find the link down wait in `line` for
-/// the one attempt in progress.
-struct Inner {
+/// A connection to one server, kept alive across losses and shared by any number
+/// of tasks. See the crate docs for what is retried. `link` is all the hot path
+/// touches (one read lock, one `Arc` clone); callers that find the link down wait
+/// in `line` for the one attempt in progress.
+pub(crate) struct Client {
     addr: Addr,
     tcp: Tcp,
     /// The connection, unless it was lost: the next call reconnects then.
@@ -944,7 +938,7 @@ struct Inner {
     news: Arc<Notify>,
 }
 
-impl Drop for Inner {
+impl Drop for Client {
     fn drop(&mut self) {
         if let Some(attempt) = self.attempt.get_mut() {
             attempt.abort();
@@ -952,7 +946,7 @@ impl Drop for Inner {
     }
 }
 
-impl Inner {
+impl Client {
     /// The connection to use, `None` if a reconnect is needed first.
     fn current(&self) -> Option<Arc<Conn>> {
         // A connection whose end is already known is not worth a call
@@ -1035,14 +1029,16 @@ impl Inner {
 
 /// Reconnect for those in line, and queue their requests, or fail them all with
 /// what the attempt failed with.
-async fn reconnect(inner: Weak<Inner>, mut turn: Turn) {
+async fn reconnect(client: Weak<Client>, mut turn: Turn) {
     let not_before = {
-        let Some(inner) = inner.upgrade() else { return };
+        let Some(client) = client.upgrade() else {
+            return;
+        };
         // Another task may have brought it back since.
-        if let Some(conn) = inner.current() {
+        if let Some(conn) = client.current() {
             return turn.end(&Ok(conn));
         }
-        inner.backoff.lock().not_before
+        client.backoff.lock().not_before
     };
     tokio::time::sleep_until(not_before).await;
     if turn.is_given_up() {
@@ -1050,11 +1046,13 @@ async fn reconnect(inner: Weak<Inner>, mut turn: Turn) {
     }
     // Without the client, which may be dropped meanwhile.
     let (addr, tcp, setbacks) = {
-        let Some(inner) = inner.upgrade() else { return };
+        let Some(client) = client.upgrade() else {
+            return;
+        };
         (
-            inner.addr.clone(),
-            inner.tcp.clone(),
-            inner.setbacks.clone(),
+            client.addr.clone(),
+            client.tcp.clone(),
+            client.setbacks.clone(),
         )
     };
     let opened = async {
@@ -1065,8 +1063,9 @@ async fn reconnect(inner: Weak<Inner>, mut turn: Turn) {
         Ok((conn, identity))
     }
     .await;
-    let Some(inner) = inner.upgrade() else { return };
-    turn.end(&inner.settle(opened));
+    if let Some(client) = client.upgrade() {
+        turn.end(&client.settle(opened));
+    }
 }
 
 impl Waiter {
@@ -1087,7 +1086,7 @@ impl Waiter {
     }
 }
 
-impl Inner {
+impl Client {
     /// Take in who the server says it is, and return its number.
     fn identified(&self, identity: Identity) -> u64 {
         let mut who = self.who.write();
@@ -1109,38 +1108,34 @@ impl Inner {
         });
         number
     }
-}
 
-impl Client {
     /// A client that has not connected yet: the first call opens the
     /// connection and authenticates, exactly as a reconnect does, so a
     /// server that is down when the cluster starts is one to retry. `news`
     /// is told when another server than before answers at `addr`.
-    pub(crate) fn new(addr: Addr, tcp: Tcp, news: Arc<Notify>) -> Self {
-        Self {
-            inner: Arc::new(Inner {
-                addr,
-                tcp,
-                link: RwLock::new(None),
-                backoff: Mutex::new(Backoff::fresh()),
-                line: Arc::default(),
-                attempt: Mutex::new(None),
-                runtime: Runtime::here(),
-                connects: AtomicU64::new(0),
-                setbacks: Arc::new(AtomicU64::new(0)),
-                failed: AtomicU64::new(0),
-                failed_at: Mutex::new((Instant::now(), false)),
-                who: RwLock::new(None),
-                news,
-            }),
-        }
+    pub(crate) fn new(addr: Addr, tcp: Tcp, news: Arc<Notify>) -> Arc<Self> {
+        Arc::new(Self {
+            addr,
+            tcp,
+            link: RwLock::new(None),
+            backoff: Mutex::new(Backoff::fresh()),
+            line: Arc::default(),
+            attempt: Mutex::new(None),
+            runtime: Runtime::here(),
+            connects: AtomicU64::new(0),
+            setbacks: Arc::new(AtomicU64::new(0)),
+            failed: AtomicU64::new(0),
+            failed_at: Mutex::new((Instant::now(), false)),
+            who: RwLock::new(None),
+            news,
+        })
     }
 
     /// Refuse what no connection can be made with. Not without the TLS that
     /// was asked for, though a Unix socket would work.
     pub(crate) fn check(&self) -> Result<()> {
         #[cfg(unix)]
-        if let (Addr::Unix(path), Some(_)) = (&self.inner.addr, &self.inner.tcp.tls) {
+        if let (Addr::Unix(path), Some(_)) = (&self.addr, &self.tcp.tls) {
             return Err(zone::invalid(format!(
                 "{path}: a unix socket is served without TLS"
             )));
@@ -1150,13 +1145,13 @@ impl Client {
 
     /// Who the server last said it is; `None` if it never did.
     pub(crate) fn who(&self) -> Option<Who> {
-        self.inner.who.read().clone()
+        self.who.read().clone()
     }
 
     /// Have the server say who it is without connecting to it.
     #[cfg(test)]
     pub(crate) fn identify(&self, name: &str, zone: &str, instance: u64) {
-        self.inner.identified(Identity {
+        self.identified(Identity {
             name: name.into(),
             zone: zone.into(),
             instance,
@@ -1167,10 +1162,7 @@ impl Client {
 
     /// How many times the connection has been re-established.
     pub(crate) fn reconnects(&self) -> u64 {
-        self.inner
-            .connects
-            .load(Ordering::Relaxed)
-            .saturating_sub(1)
+        self.connects.load(Ordering::Relaxed).saturating_sub(1)
     }
 
     /// Connections lost plus connect attempts failed so far. A call that
@@ -1178,32 +1170,31 @@ impl Client {
     /// call one lost connection (or one failed attempt) fails reads the
     /// same count, which is how a [`Cluster`] tells one failure from many.
     pub(crate) fn setbacks(&self) -> u64 {
-        self.inner.setbacks.load(Ordering::Acquire)
+        self.setbacks.load(Ordering::Acquire)
     }
 
     /// [`setbacks`](Self::setbacks) as of the last connect attempt that
     /// failed, whether or not a call was still waiting for it; 0 for none.
     pub(crate) fn failed(&self) -> u64 {
-        self.inner.failed.load(Ordering::Acquire)
+        self.failed.load(Ordering::Acquire)
     }
 
     /// When that was, and whether the connection was refused.
     pub(crate) fn failed_at(&self) -> (Instant, bool) {
-        *self.inner.failed_at.lock()
+        *self.failed_at.lock()
     }
 
     /// Take on one request for the server numbered `who`, or for whichever
     /// is there. With a connection up it is queued before this returns, and
     /// without one it is in line for the next, so requests reach the server in
     /// the order they were started. [`finish`](Self::finish) sees it through.
-    pub(crate) fn start(&self, who: Option<u64>, op: Op, body: Body) -> Started {
+    pub(crate) fn start(self: &Arc<Self>, who: Option<u64>, op: Op, body: Body) -> Started {
         if body.len() > MAX_FRAME {
             return Started::Placed(Ok(Err(Error::RequestTooLarge(body.len()))));
         }
-        let inner = &self.inner;
         // One that this caller started before may still be in line.
-        let conn = if !inner.line.busy.load(Ordering::Acquire) {
-            inner.current()
+        let conn = if !self.line.busy.load(Ordering::Acquire) {
+            self.current()
         } else {
             None
         };
@@ -1216,14 +1207,14 @@ impl Client {
                 match conn.queue(op, body) {
                     Ok(reply) => return Started::Placed(Ok(Ok((conn, reply, kept)))),
                     Err(body) => {
-                        inner.forsake(&conn);
+                        self.forsake(&conn);
                         body
                     }
                 }
             }
             None => body,
         };
-        Started::Waiting(inner.wait(who, op, body))
+        Started::Waiting(self.wait(who, op, body))
     }
 
     /// See a request that [`start`](Self::start) took on through.
@@ -1237,7 +1228,7 @@ impl Client {
     /// keeps a copy of its body for that (a key, inline, or a batch, shared); an
     /// unsent request's body comes back from the connection.
     pub(crate) async fn finish(
-        &self,
+        self: &Arc<Self>,
         mut started: Started,
         who: Option<u64>,
         op: Op,
@@ -1274,14 +1265,14 @@ impl Client {
             let Some(body) = body else {
                 return Ok(Err(Error::Closed));
             };
-            self.inner.forsake(&conn);
+            self.forsake(&conn);
             started = self.start(who, op, body);
             again = true;
         }
     }
 
     /// Round-trip an empty request; resolves once the server has answered.
-    pub(crate) async fn ping(&self) -> Result<()> {
+    pub(crate) async fn ping(self: &Arc<Self>) -> Result<()> {
         let started = self.start(None, Op::Ping, Body::copy(&[]));
         match self.finish(started, None, Op::Ping, false).await {
             Ok(answer) => answer.map(drop),

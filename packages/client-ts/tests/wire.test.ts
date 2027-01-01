@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import type { AddOp } from "../src/index";
 import {
   DecodeError,
   decodeIdentity,
@@ -11,17 +12,13 @@ import {
   earlyMs,
   encodeAddFrame,
   encodeBatchFrame,
-  encodeDelFrame,
   encodeExpireFrame,
-  encodeGetDelFrame,
-  encodeGetFrame,
   encodeIncrFrame,
+  encodeKeyFrame,
   encodeLeaseSetFrame,
-  encodePersistFrame,
   encodeRawFrame,
   encodeSetFrame,
   encodeTakeFrame,
-  encodeTtlFrame,
   FrameReader,
   HEADER_LEN,
   leaseMs,
@@ -46,17 +43,23 @@ const le32 = (n: number) => [
   (n >>> 24) & 255,
 ];
 
+/** A BATCH frame of `items`, each written out. */
+const batchOf = (...items: number[][]) => {
+  const all = items.flat();
+  return [6, ...le32(4 + all.length), ...le32(items.length), ...all];
+};
+
 describe("encode", () => {
   test("get and del frames carry the key", () => {
-    expect([...encodeGetFrame("a")]).toEqual([1, ...le32(1), 0x61]);
-    expect([...encodeDelFrame(new Uint8Array([0, 255]))]).toEqual([
+    expect([...encodeKeyFrame(Op.Get, "a")]).toEqual([1, ...le32(1), 0x61]);
+    expect([...encodeKeyFrame(Op.Del, new Uint8Array([0, 255]))]).toEqual([
       3,
       ...le32(2),
       0,
       255,
     ]);
-    expect([...encodeGetFrame("")]).toEqual([1, ...le32(0)]);
-    expect([...encodeGetDelFrame("a")]).toEqual([9, ...le32(1), 0x61]);
+    expect([...encodeKeyFrame(Op.Get, "")]).toEqual([1, ...le32(0)]);
+    expect([...encodeKeyFrame(Op.GetDel, "a")]).toEqual([9, ...le32(1), 0x61]);
   });
 
   test("set frame", () => {
@@ -120,20 +123,12 @@ describe("encode", () => {
     ]);
     const setxf = [8, ...le32(8 + 4 + 4 + 1 + 1), ...le32(300), ...le32(0)];
     const setex = [7, ...le32(8 + 4 + 1 + 1), ...le32(300), ...le32(0)];
-    expect([...b]).toEqual([
-      6,
-      ...le32(4 + setxf.length + 10 + setex.length + 6),
-      ...le32(2),
-      ...setxf,
-      ...le32(7),
-      ...le32(1),
-      0x6b,
-      9,
-      ...setex,
-      ...le32(1),
-      0x70,
-      8,
-    ]);
+    expect([...b]).toEqual(
+      batchOf(
+        [...setxf, ...le32(7), ...le32(1), 0x6b, 9],
+        [...setex, ...le32(1), 0x70, 8],
+      ),
+    );
   });
 
   test("expire carries a u64 ttl before its key; persist and ttl the key alone", () => {
@@ -152,23 +147,16 @@ describe("encode", () => {
       ...le32(2),
       0x6b,
     ]);
-    const p = encodePersistFrame("k");
+    const p = encodeKeyFrame(Op.Persist, "k");
     expect([...p]).toEqual([14, ...le32(1), 0x6b]);
-    const t = encodeTtlFrame("k");
+    const t = encodeKeyFrame(Op.Ttl, "k");
     expect([...t]).toEqual([15, ...le32(1), 0x6b]);
     const b = encodeBatchFrame([
       { op: Op.Expire, key: "k", ttl: 1500 },
       { op: Op.Persist, key: "k" },
       { op: Op.Ttl, key: "k" },
     ]);
-    expect([...b]).toEqual([
-      6,
-      ...le32(4 + e.length + p.length + t.length),
-      ...le32(3),
-      ...e,
-      ...p,
-      ...t,
-    ]);
+    expect([...b]).toEqual(batchOf([...e], [...p], [...t]));
     expect(decodeTtlMs(new Uint8Array([...le32(7), ...le32(1)]))).toBe(
       2 ** 32 + 7,
     );
@@ -215,13 +203,7 @@ describe("encode", () => {
       { op: Op.Incr, key: "k", delta: -2, ttl: 1500 },
       { op: Op.Decr, key: "k", delta: 2 ** 33 + 1, ttl: 0 },
     ]);
-    expect([...b]).toEqual([
-      6,
-      ...le32(4 + i.length + d.length),
-      ...le32(2),
-      ...i,
-      ...d,
-    ]);
+    expect([...b]).toEqual(batchOf([...i], [...d]));
     expect(() => decodeIncr(new Uint8Array(7))).toThrow(DecodeError);
   });
 
@@ -288,14 +270,16 @@ describe("encode", () => {
       0x6b,
       2,
     ]);
-    const bare = [12, ...le32(8 + 4 + 4 + 1 + 1), ...le32(0), ...le32(0)];
-    expect([...encodeAddFrame("k", new Uint8Array([2]))]).toEqual([
-      ...bare,
-      ...le32(0),
+    const unset = [...le32(0), ...le32(0), ...le32(0)];
+    const bare = [
+      12,
+      ...le32(8 + 4 + 4 + 1 + 1),
+      ...unset,
       ...le32(1),
       0x6b,
       2,
-    ]);
+    ];
+    expect([...encodeAddFrame("k", new Uint8Array([2]))]).toEqual(bare);
     const b = encodeBatchFrame([
       {
         op: Op.Add,
@@ -304,19 +288,9 @@ describe("encode", () => {
         ttl: 1500,
         early: 200,
       },
-      { op: Op.Add, key: "k", value: new Uint8Array([2]) },
+      { op: Op.Add, key: "k", value: new Uint8Array([2]) } as AddOp,
     ]);
-    expect([...b]).toEqual([
-      6,
-      ...le32(4 + 2 * f.length),
-      ...le32(2),
-      ...f,
-      ...bare,
-      ...le32(0),
-      ...le32(1),
-      0x6b,
-      2,
-    ]);
+    expect([...b]).toEqual(batchOf([...f], bare));
     expect(Status[8]).toBe("Exists");
   });
 
@@ -357,10 +331,10 @@ describe("encode", () => {
     expect(() =>
       encodeBatchFrame([{ op: Op.Set, key: "k", value: big }]),
     ).toThrow(RangeError);
-    expect(encodeGetFrame(new Uint8Array(MAX_FRAME)).length).toBe(
+    expect(encodeKeyFrame(Op.Get, new Uint8Array(MAX_FRAME)).length).toBe(
       HEADER_LEN + MAX_FRAME,
     );
-    expect(() => encodeGetFrame(new Uint8Array(MAX_FRAME + 1))).toThrow(
+    expect(() => encodeKeyFrame(Op.Get, new Uint8Array(MAX_FRAME + 1))).toThrow(
       RangeError,
     );
   });
@@ -387,7 +361,7 @@ describe("encode", () => {
 
   test("a string key longer than any before it", () => {
     const k = "é".repeat(5000);
-    expect([...encodeGetFrame(k).subarray(HEADER_LEN)]).toEqual([
+    expect([...encodeKeyFrame(Op.Get, k).subarray(HEADER_LEN)]).toEqual([
       ...toBytes(k),
     ]);
   });
@@ -406,14 +380,7 @@ describe("encode", () => {
     const get = [1, ...le32(1), 0x61];
     const set = [2, ...le32(4 + 1 + 1), ...le32(1), 0x6b, 9];
     const del = [3, ...le32(0)];
-    expect([...f]).toEqual([
-      6,
-      ...le32(4 + get.length + set.length + del.length),
-      ...le32(3),
-      ...get,
-      ...set,
-      ...del,
-    ]);
+    expect([...f]).toEqual(batchOf(get, set, del));
     expect([...encodeBatchFrame([])]).toEqual([6, ...le32(4), ...le32(0)]);
   });
 
@@ -424,28 +391,19 @@ describe("encode", () => {
     ]);
     const setex = [7, ...le32(8 + 4 + 1 + 1), ...le32(300), ...le32(0)];
     const set = [2, ...le32(4 + 1 + 1), ...le32(1), 0x70, 8];
-    expect([...f]).toEqual([
-      6,
-      ...le32(4 + setex.length + 6 + set.length),
-      ...le32(2),
-      ...setex,
-      ...le32(1),
-      0x6b,
-      9,
-      ...set,
-    ]);
+    expect([...f]).toEqual(batchOf([...setex, ...le32(1), 0x6b, 9], set));
   });
 
   test("raw frame and utf-8 strings", () => {
     const f = encodeRawFrame(Op.Auth, new TextEncoder().encode("é"));
     expect([...f]).toEqual([4, ...le32(2), 0xc3, 0xa9]);
-    expect(encodeGetFrame("é").length).toBe(HEADER_LEN + 2);
+    expect(encodeKeyFrame(Op.Get, "é").length).toBe(HEADER_LEN + 2);
   });
 
   test("a string key with a lone surrogate is refused, not collapsed to U+FFFD", () => {
     // Each would encode as ef bf bd: two keys sharing one entry.
     for (const key of ["\ud800", "a\udc00", "😀".slice(0, 1)]) {
-      expect(() => encodeGetFrame(key)).toThrow(LONE_SURROGATE);
+      expect(() => encodeKeyFrame(Op.Get, key)).toThrow(LONE_SURROGATE);
       expect(() => encodeSetFrame(key, new Uint8Array(0))).toThrow(
         LONE_SURROGATE,
       );
@@ -455,7 +413,7 @@ describe("encode", () => {
       expect(() => toBytes(key)).toThrow(LONE_SURROGATE);
     }
     // A whole surrogate pair is an ordinary character.
-    expect([...encodeGetFrame("😀").subarray(HEADER_LEN)]).toEqual([
+    expect([...encodeKeyFrame(Op.Get, "😀").subarray(HEADER_LEN)]).toEqual([
       0xf0, 0x9f, 0x98, 0x80,
     ]);
   });
@@ -561,7 +519,7 @@ describe("FrameReader", () => {
     const got: number[][] = [];
     for (let i = 0; i < all.length; i++) {
       r.push(all.subarray(i, i + 1));
-      for (let f = r.next(); f; f = r.next()) got.push([f.tag, ...f.body]);
+      for (let f = r.next(); f; f = r.next()) got.push([f.status, ...f.body]);
     }
     expect(got).toEqual([[0, 7, 8, 9], [0, 7, 8, 9], [1]]);
   });

@@ -23,7 +23,6 @@ use tokio::time::Instant;
 use crate::cmd::{Bucket, Incr, TakeTokens};
 use crate::dns::Dns;
 use crate::node::{Failover, Node, unreachable};
-use crate::route::Via;
 use crate::zone::{
     Common, JOIN_TIMEOUT, Open, Seat, Servers, View, Zone, Zones, invalid, is_there, joined,
 };
@@ -87,11 +86,6 @@ impl Inner {
         &self.common.runtime
     }
 
-    /// How many servers of a zone have to be up for calls to go there.
-    fn min_up(&self) -> usize {
-        self.common.failover.map_or(1, |f| f.min_up.get())
-    }
-
     /// The server that has `key` right now: its own one, or if that is down the
     /// next on the ring that is not. If all are, its own, as trying that is what
     /// finds out it is back. `None` if the client is about to change zones, if no
@@ -118,7 +112,7 @@ impl Inner {
     pub(crate) fn seat_in<'a>(&self, view: &'a View, key: &[u8]) -> Option<(usize, &'a Arc<Seat>)> {
         loop {
             let (at, seat) = view.locate(key, |seat| seat.node.is_up())?;
-            if !seat.node.unreported(self.common.failover) {
+            if !seat.node.unreported() {
                 return Some((at, seat));
             }
             // Dropped just now: the key may have moved.
@@ -143,18 +137,14 @@ impl Inner {
 
     /// Why there is no server for a key.
     pub(crate) async fn no_seat(&self) -> Error {
-        let refused = self.zone().refused().await;
-        match refused.is_empty() {
-            true => Error::NoZone,
-            false => Error::Identity(refused.join("; ")),
-        }
+        self.zone().refused().await.unwrap_or(Error::NoZone)
     }
 
     /// Whether calls are to fail, as too few servers are up in every zone. If it
     /// takes only one for a zone to be up they are tried all the same: one that is
     /// answered is what finds out soonest that a server is back.
     pub(crate) fn is_out(&self) -> bool {
-        self.state.load(Acquire) & OUT != 0 && self.min_up() > 1
+        self.state.load(Acquire) & OUT != 0 && self.common.min_up() > 1
     }
 
     fn is_turning(&self) -> bool {
@@ -224,7 +214,7 @@ impl Inner {
     pub(crate) fn note<T>(&self, node: &Node, result: &Result<T>) {
         match result {
             Err(e) if unreachable(e) => {
-                if node.failed(self.common.failover, e) {
+                if node.failed(e) {
                     self.dropped(node);
                 }
             }
@@ -340,33 +330,27 @@ impl Inner {
     }
 
     /// When [`keep`] is to ask servers that are not used whether they are there,
-    /// if the last time that all were was `asked`.
-    fn due(&self, asked: Instant, retry: Duration) -> Option<Instant> {
+    /// if it is to ask all of them `next`.
+    fn due(&self, next: Instant) -> Option<Instant> {
         let state = self.state.load(Acquire);
         if state & OUT != 0 {
-            return Some(asked + retry);
+            return Some(next);
         }
-        let away = (state != self.home).then(|| asked + retry);
-        self.zones[self.at()].with_view(|view| {
-            let due = view.nodes.iter().filter_map(|node| match node.due() {
-                Some(due) => Some(due),
-                None => view.seat_of(node).is_none().then(|| asked + retry),
-            });
-            due.chain(away).min()
-        })
+        let away = (state != self.home).then_some(next);
+        let unused = self.unused(next).into_iter().map(|(due, _)| due);
+        unused.chain(away).min()
     }
 
-    /// Those of the zone in use to be asked now: the ones that are down and due,
-    /// and if it is `all`, those without a place on the ring, as they may have
-    /// another name by now.
-    fn unused(&self, all: bool) -> Vec<Arc<Node>> {
-        let now = Instant::now();
+    /// Those of the zone in use that are not, and when each is to be asked: one
+    /// that is down when it is due, and one without a place on the ring `next`, as
+    /// it may have another name by now.
+    fn unused(&self, next: Instant) -> Vec<(Instant, Arc<Node>)> {
         self.zone().with_view(|view| {
-            let nodes = view.nodes.iter().filter(|node| match node.due() {
-                Some(due) => due <= now,
-                None => all && view.seat_of(node).is_none(),
+            let nodes = view.nodes.iter().filter_map(|node| {
+                let spare = || view.seat_of(node).is_none().then_some(next);
+                Some((node.due().or_else(spare)?, node.clone()))
             });
-            nodes.cloned().collect()
+            nodes.collect()
         })
     }
 
@@ -390,29 +374,33 @@ impl Drop for Inner {
 /// Keep the client in the zone it is to be in, and the rings at what the servers
 /// say of themselves; and send a ping to those that are not used, every `retry`.
 /// Ends once the cluster is gone.
-async fn keep(inner: Weak<Inner>, news: Arc<Notify>, failover: Option<Failover>) {
-    let retry = failover.unwrap_or_default().retry;
+async fn keep(inner: Weak<Inner>, common: Arc<Common>) {
+    let retry = common.failover.unwrap_or_default().retry;
     let retry = retry.clamp(RETRY_MIN, LONGEST);
     let mut asked = Instant::now();
     let mut pings = JoinSet::new();
     loop {
+        let next = asked + retry;
         let due = {
             let Some(inner) = inner.upgrade() else { return };
-            inner.due(asked, retry)
+            inner.due(next)
         };
         let mut round = false;
         tokio::select! {
             () = tokio::time::sleep_until(due.unwrap_or(asked)), if due.is_some() && pings.is_empty() => {
                 let Some(inner) = inner.upgrade() else { return };
-                let all = asked + retry <= Instant::now();
+                let now = Instant::now();
+                let all = next <= now;
                 if all {
-                    asked = Instant::now();
+                    asked = now;
                 }
                 round = inner.state.load(Acquire) & OUT != 0;
                 if !round {
-                    for node in inner.unused(all) {
-                        node.pinged(failover.unwrap_or_default());
-                        pings.spawn(is_back(node, failover));
+                    for (due, node) in inner.unused(next) {
+                        if due <= now {
+                            node.pinged();
+                            pings.spawn(is_back(node));
+                        }
                     }
                     if all && inner.at() != inner.home {
                         let home = inner.zones[inner.home].clone();
@@ -429,7 +417,7 @@ async fn keep(inner: Weak<Inner>, news: Arc<Notify>, failover: Option<Failover>)
                     continue;
                 }
             },
-            () = news.notified() => {},
+            () = common.news.notified() => {},
         }
         let Some(inner) = inner.upgrade() else { return };
         inner.settle().await;
@@ -440,12 +428,12 @@ async fn keep(inner: Weak<Inner>, news: Arc<Notify>, failover: Option<Failover>)
 }
 
 /// Whether `node`, which is not used, is there.
-async fn is_back(node: Arc<Node>, failover: Option<Failover>) -> bool {
+async fn is_back(node: Arc<Node>) -> bool {
     let is_there = is_there(&node).await;
     if is_there {
         node.answered();
     } else {
-        node.drop_out(failover);
+        node.drop_out();
     }
     is_there
 }
@@ -596,12 +584,10 @@ impl Builder {
     /// use the client as well, that one has to keep running: a `current_thread`
     /// runtime does so only within `block_on`.
     pub async fn connect(self) -> Result<Cluster> {
-        let failover = self.failover;
         let cluster = self.unopened()?;
         let inner = &cluster.inner;
         inner.begin().await?;
-        let news = inner.common.news.clone();
-        tokio::spawn(keep(Arc::downgrade(inner), news, failover));
+        tokio::spawn(keep(Arc::downgrade(inner), inner.common.clone()));
         Ok(cluster)
     }
 
@@ -610,7 +596,6 @@ impl Builder {
         let common = Arc::new(Common {
             open: self.open,
             failover: self.failover,
-            epoch: Instant::now(),
             news: Arc::default(),
             several: self.zones.0.len() > 1,
             runtime: Runtime::here(),
@@ -798,7 +783,7 @@ impl Cluster {
     /// the one that stands in for it while that is down. Empty if none does.
     pub fn node_for(&self, key: impl AsRef<[u8]>) -> String {
         let seat = self.inner.seat(key.as_ref());
-        seat.map_or_else(String::new, |seat| seat.name.to_string())
+        seat.map_or_else(String::new, |seat| seat.name().into())
     }
 
     /// The servers of the zone in use that are up, by name, in the order their
@@ -806,13 +791,12 @@ impl Cluster {
     /// dropped after failing are missing until they answer.
     pub fn live(&self) -> Vec<String> {
         let view = self.inner.zone().view();
-        view.up().map(|s| s.name.to_string()).collect()
+        view.up().map(|s| s.name().into()).collect()
     }
 
     /// One request whose body is `key`.
     async fn on_key<T: Reply>(&self, op: Op, key: &[u8]) -> Result<T> {
-        self.send(key, op, Body::copy(key), Via::Key, T::reply)
-            .await
+        self.send(key, op, Body::copy(key), None, T::reply).await
     }
 
     /// A GET of `key`, decoded as `V`: awaited, the value under `key`,
@@ -857,8 +841,7 @@ impl Cluster {
     pub async fn expire(&self, key: impl AsRef<[u8]>, ttl: Duration) -> Result<bool> {
         let key = key.as_ref();
         let body = wire::encode_expire(key, ttl_ms(ttl)).into();
-        self.send(key, Op::Expire, body, Via::Key, bool::reply)
-            .await
+        self.send(key, Op::Expire, body, None, bool::reply).await
     }
 
     /// Take the TTL off `key`, keeping its value: whether `key` is cached.
@@ -949,14 +932,13 @@ impl Cluster {
         let zone = inner.zone();
         let view = zone.view();
         let mut tasks = JoinSet::new();
-        for (i, node) in view.nodes.iter().enumerate() {
-            let client = node.client.clone();
-            tasks.spawn(async move { (i, client.ping().await) });
+        for node in view.nodes.iter().cloned() {
+            tasks.spawn(async move { (node.client.ping().await, node) });
         }
         let mut first = None;
         while let Some(answer) = tasks.join_next().await {
-            let (i, result) = joined(answer)?;
-            inner.note(&view.nodes[i], &result);
+            let (result, node) = joined(answer)?;
+            inner.note(&node, &result);
             if let Err(e) = result {
                 first.get_or_insert(e);
             }
@@ -979,8 +961,8 @@ impl std::fmt::Debug for Cluster {
             list.entries(view.nodes.iter().map(|node| {
                 let (up, zone) = (node.is_up(), zone.name());
                 match view.seat_of(node) {
-                    Some(s) => format!("{} ({zone}) {}", s.name, if up { "up" } else { "down" }),
-                    None => format!("{} {}", node.addr, if up { "spare" } else { "down" }),
+                    Some(s) => format!("{} ({zone}) {}", s.name(), if up { "up" } else { "down" }),
+                    None => format!("{} {}", node.client.addr, if up { "spare" } else { "down" }),
                 }
             }));
         }
@@ -1006,14 +988,8 @@ mod tests {
         let zone = &c.inner.zones[at];
         zone.open(JOIN_TIMEOUT).await.unwrap();
         for (node, &(name, instance)) in zone.view().nodes.iter().zip(who) {
-            let name_of = |name: &str| {
-                if name.is_empty() {
-                    "a".into()
-                } else {
-                    name.to_owned()
-                }
-            };
-            node.client.identify(name, &name_of(zone.name()), instance);
+            let zone = Some(zone.name()).filter(|name| !name.is_empty());
+            node.client.identify(name, zone.unwrap_or("a"), instance);
         }
         zone.settle().await;
     }
@@ -1027,7 +1003,7 @@ mod tests {
 
     /// Have the server at address `at` of the zone in use be one that is down.
     fn drop_out(c: &Cluster, at: usize) {
-        c.inner.zone().view().nodes[at].drop_out(Some(Failover::default()));
+        c.inner.zone().view().nodes[at].drop_out();
     }
 
     /// The last server of a zone is down a moment before whoever dropped it has the
@@ -1210,7 +1186,7 @@ mod tests {
         known(&c, 0, &[("1", 1), ("2", 2), ("3", 3), ("3", 3)]).await;
         let view = c.inner.zone().view();
         let is_steady = || view.is_steady_for(minute);
-        view.nodes[4].drop_out(Some(Failover::default()));
+        view.nodes[4].drop_out();
         assert!(!is_steady(), "nobody knows for how long they were up");
         tokio::time::advance(minute).await;
         assert!(is_steady(), "three of four");
@@ -1239,7 +1215,7 @@ mod tests {
         let zone = c.inner.zone();
         let used = || {
             let view = zone.view();
-            let addrs = view.seats.iter().map(|s| s.node.addr.to_string());
+            let addrs = view.seats.iter().map(|s| s.node.client.addr.to_string());
             addrs.collect::<Vec<_>>()
         };
         assert_eq!(used(), ["x:1", "x:3"]);

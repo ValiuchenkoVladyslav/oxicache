@@ -656,6 +656,15 @@ impl Inserted {
             _ => None,
         }
     }
+
+    /// The ghost that a new key found.
+    #[track_caller]
+    fn ghost(self) -> Option<Ghost> {
+        match self {
+            Self::New(ghost) => ghost,
+            _ => panic!("the key was there, or the table is full"),
+        }
+    }
 }
 
 /// Single-writer token: constructed once per shard and kept inside the
@@ -962,7 +971,7 @@ impl Index {
             // most inserts look at two buckets and move nothing.
             if let Some(o) = self.load_old(guard)
                 && o.holds_tag(hash)
-                && !self.move_buckets_of(o, hash)
+                && !self.move_buckets_of(o, self.load(guard), hash)
             {
                 self.rebuild(wr, guard);
             }
@@ -1276,12 +1285,9 @@ impl Index {
     }
 
     /// Move the buckets of `hash` in the outgrown table `o` to the live
-    /// one, out of turn (the step that reaches them later finds them empty).
-    /// Returns false if an entry found no place.
-    fn move_buckets_of(&self, o: &Table, hash: u64) -> bool {
-        let t = self.r.table.load(Relaxed);
-        // SAFETY: the live table, which only this writer replaces.
-        let t = unsafe { &*t };
+    /// one, `t`, out of turn (the step that reaches them later finds them
+    /// empty). Returns false if an entry found no place.
+    fn move_buckets_of(&self, o: &Table, t: &Table, hash: u64) -> bool {
         let [b1, b2] = o.pair(hash);
         self.moving(|| self.move_bucket(o, t, b1) && self.move_bucket(o, t, b2))
     }
@@ -1507,7 +1513,7 @@ pub(super) fn retire_both(entry: Both, guard: &Guard) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::epoch;
+    use crate::{epoch, tests::random};
 
     fn h(k: &[u8]) -> u64 {
         use std::hash::{BuildHasher, Hasher};
@@ -1520,8 +1526,37 @@ mod tests {
         Entry::new(k.as_bytes(), v.as_bytes(), h(k.as_bytes()), 0)
     }
 
+    fn at(k: &str, hash: u64) -> Entry {
+        Entry::new(k.as_bytes(), b"v", hash, 0)
+    }
+
+    fn empty() -> (Index, Writer, Guard) {
+        (Index::new(), Writer::new(), epoch::pin())
+    }
+
+    fn put(idx: &Index, w: &mut Writer, e: &Entry, g: &Guard) -> Inserted {
+        idx.insert(w, e.hash(), e.clone(), g)
+    }
+
     fn insert(idx: &Index, w: &mut Writer, k: &str, v: &str, g: &Guard) -> Inserted {
-        idx.insert(w, h(k.as_bytes()), e(k, v), g)
+        put(idx, w, &e(k, v), g)
+    }
+
+    /// Insert `name` with a number behind it, from 0 up, until `done`: the keys.
+    fn fill(
+        idx: &Index,
+        w: &mut Writer,
+        name: &str,
+        g: &Guard,
+        done: impl Fn() -> bool,
+    ) -> Vec<String> {
+        let left = (0..).take_while(|_| !done());
+        let fill = left.map(|i| {
+            let k = format!("{name}{i}");
+            insert(idx, w, &k, "v", g);
+            k
+        });
+        fill.collect()
     }
 
     fn remove(idx: &Index, w: &mut Writer, k: &str, g: &Guard) -> Option<Entry> {
@@ -1670,15 +1705,10 @@ mod tests {
 
     #[test]
     fn insert_get_remove_and_grow() {
-        let idx = Index::new();
-        let mut w = Writer::new();
-        let g = epoch::pin();
+        let (idx, mut w, g) = empty();
         for i in 0..5000 {
             let k = format!("key{i}");
-            assert!(
-                idx.insert(&mut w, h(k.as_bytes()), e(&k, &i.to_string()), &g)
-                    .is_new()
-            );
+            assert!(insert(&idx, &mut w, &k, &i.to_string(), &g).is_new());
         }
         assert_eq!(idx.len(), 5000);
         for i in 0..5000 {
@@ -1686,52 +1716,37 @@ mod tests {
             let got = get(&idx, &k, &g).expect("present");
             assert_eq!(got.value(), i.to_string().as_bytes());
         }
-        assert!(idx.get(h(b"nope"), b"nope", &g).is_none());
-        let old = idx
-            .insert(&mut w, h(b"key7"), e("key7", "new"), &g)
-            .replaced()
-            .expect("replaced");
-        assert_eq!(old.value(), b"7");
-        assert_eq!(idx.get(h(b"key7"), b"key7", &g).unwrap().value(), b"new");
+        assert!(get(&idx, "nope", &g).is_none());
+        let old = insert(&idx, &mut w, "key7", "new", &g).replaced();
+        assert_eq!(old.expect("replaced").value(), b"7");
+        assert_eq!(get(&idx, "key7", &g).unwrap().value(), b"new");
         assert_eq!(idx.len(), 5000);
         for i in 0..5000 {
             let k = format!("key{i}");
             assert!(remove(&idx, &mut w, &k, &g).is_some());
         }
         assert_eq!(idx.len(), 0);
-        assert!(idx.remove(&mut w, h(b"key1"), b"key1", &g).is_none());
+        assert!(remove(&idx, &mut w, "key1", &g).is_none());
     }
 
     /// A small table at maximum load makes the displacement walk long
     /// enough to revisit slots; every key inserted must stay reachable.
     #[test]
     fn churn_at_full_load_loses_nothing() {
-        let idx = Index::new();
-        let mut w = Writer::new();
-        let g = epoch::pin();
+        let (idx, mut w, g) = empty();
         let live = MIN_BUCKETS * SLOTS * MAX_LOAD_EIGHTHS / 8 - 8;
-        let mut next = 0usize;
-        let mut keys: Vec<usize> = (0..live)
-            .map(|_| {
-                next += 1;
-                next - 1
-            })
-            .collect();
+        let mut keys: Vec<usize> = (0..live).collect();
         for &id in &keys {
             let k = format!("c{id}");
             assert!(insert(&idx, &mut w, &k, "v", &g).is_new());
         }
-        let mut seed = 12345u64;
-        for _ in 0..1_000_000 {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            let i = seed as usize % keys.len();
+        let mut rand = random(12345);
+        for next in live..live + 1_000_000 {
+            let i = rand() as usize % keys.len();
             let k = format!("c{}", keys[i]);
             let old = remove(&idx, &mut w, &k, &g);
             assert!(old.is_some(), "lost {k}");
             keys[i] = next;
-            next += 1;
             let k = format!("c{}", keys[i]);
             assert!(insert(&idx, &mut w, &k, "v", &g).is_new());
         }
@@ -1740,19 +1755,12 @@ mod tests {
 
     #[test]
     fn remove_if_same_checks_identity() {
-        let idx = Index::new();
-        let mut w = Writer::new();
-        let g = epoch::pin();
-        let a = e("k", "a");
-        let a2 = a.clone();
-        idx.insert(&mut w, h(b"k"), a, &g);
-        let b = e("k", "b");
-        let old = idx
-            .insert(&mut w, h(b"k"), b.clone(), &g)
-            .replaced()
-            .unwrap();
+        let (idx, mut w, g) = empty();
+        let (a, b) = (e("k", "a"), e("k", "b"));
+        put(&idx, &mut w, &a, &g);
+        let old = put(&idx, &mut w, &b, &g).replaced().unwrap();
         assert!(
-            idx.remove_if_same(&mut w, &a2, None, &g).is_none(),
+            idx.remove_if_same(&mut w, &a, None, &g).is_none(),
             "stale handle must not remove"
         );
         assert!(idx.remove_if_same(&mut w, &b, None, &g).is_some());
@@ -1917,14 +1925,12 @@ mod tests {
     /// another; the table never grows for them.
     #[test]
     fn colliding_hashes_displace_instead_of_growing() {
-        let idx = Index::new();
-        let mut w = Writer::new();
-        let g = epoch::pin();
+        let (idx, mut w, g) = empty();
         let hash = 0x0123_4567_89AB_CDEFu64;
         let (mut new, mut displaced) = (0, 0);
         for i in 0..1000 {
             let k = format!("col{i}");
-            match idx.insert(&mut w, hash, Entry::new(k.as_bytes(), b"v", hash, 0), &g) {
+            match put(&idx, &mut w, &at(&k, hash), &g) {
                 Inserted::New(_) => new += 1,
                 Inserted::Displaced(old) => {
                     displaced += 1;
@@ -1948,17 +1954,12 @@ mod tests {
     /// and grow it: the guard only stops growth that collisions cause.
     #[test]
     fn shared_tags_still_grow_at_full_load() {
-        let idx = Index::new();
-        let mut w = Writer::new();
-        let g = epoch::pin();
+        let (idx, mut w, g) = empty();
         let n = 4 * MIN_BUCKETS * SLOTS;
         for i in 0..n {
             let k = format!("k{i}");
             let hash = (0xBEEFu64 << 32) | ((i as u64).wrapping_mul(0x9E37_79B9) & 0xFFFF_FFFF);
-            assert!(
-                idx.insert(&mut w, hash, Entry::new(k.as_bytes(), b"v", hash, 0), &g)
-                    .is_new()
-            );
+            assert!(put(&idx, &mut w, &at(&k, hash), &g).is_new());
         }
         assert_eq!(idx.len(), n);
         assert!(idx.load(&g).buckets.len() >= 4 * MIN_BUCKETS);
@@ -1968,10 +1969,6 @@ mod tests {
     /// is `bucket` and whose tag is `tag`.
     fn hash_in(bucket: u32, tag: u16) -> u64 {
         ((tag as u64) << 32) | bucket as u64
-    }
-
-    fn at(k: &str, hash: u64) -> Entry {
-        Entry::new(k.as_bytes(), b"v", hash, 0)
     }
 
     /// Ghost words actually in the table, by the low bit of their note.
@@ -2018,14 +2015,9 @@ mod tests {
     /// table that is about to be outgrown; returns that key's entry, still
     /// in the outgrown table.
     fn resize_with(idx: &Index, w: &mut Writer, hash: u64, g: &Guard) -> Entry {
-        let k1 = Entry::new(b"k1", b"v", hash, 0);
-        idx.insert(w, hash, k1.clone(), g);
-        let mut i = 0;
-        while idx.load_old(g).is_none() {
-            let k = format!("fill{i}");
-            insert(idx, w, &k, "v", g);
-            i += 1;
-        }
+        let k1 = at("k1", hash);
+        put(idx, w, &k1, g);
+        fill(idx, w, "fill", g, || idx.load_old(g).is_some());
         let o = idx.load_old(g).unwrap();
         assert!(o.find(hash, b"k1").is_some(), "k1 not moved yet");
         k1
@@ -2039,36 +2031,25 @@ mod tests {
     /// either however large it made the table.
     #[test]
     fn colliding_keys_written_during_a_resize_do_not_strand_an_entry() {
-        let idx = Index::new();
-        let mut w = Writer::new();
-        let g = epoch::pin();
+        let (idx, mut w, g) = empty();
         // The table doubles from 64 buckets at 448 entries: the key goes in
         // the 128-bucket table's last bucket, which the resize to 256 moves
         // last.
-        let mut i = 0;
-        while idx.load(&g).buckets.len() < 2 * MIN_BUCKETS || idx.load_old(&g).is_some() {
-            let k = format!("pre{i}");
-            insert(&idx, &mut w, &k, "v", &g);
-            i += 1;
-        }
+        fill(&idx, &mut w, "pre", &g, || {
+            idx.load(&g).buckets.len() == 2 * MIN_BUCKETS && !idx.migrating(&g)
+        });
         let hash = (0xC0DE << 32) | (idx.load(&g).buckets.len() as u64 - 1);
         let k1 = resize_with(&idx, &mut w, hash, &g);
         let mut displaced = 0;
         for i in 0..40 {
             let k = format!("col{i}");
-            if let Inserted::Displaced(old) =
-                idx.insert(&mut w, hash, Entry::new(k.as_bytes(), b"v", hash, 0), &g)
-            {
+            if let Inserted::Displaced(old) = put(&idx, &mut w, &at(&k, hash), &g) {
                 displaced += 1;
                 retire(old, &g);
             }
         }
         assert!(displaced > 0, "the run of one hash was bounded");
-        while idx.migrating(&g) {
-            let k = format!("more{i}");
-            insert(&idx, &mut w, &k, "v", &g);
-            i += 1;
-        }
+        fill(&idx, &mut w, "more", &g, || !idx.migrating(&g));
         let live = idx
             .tables(&g)
             .flat_map(|t| t.buckets.iter())
@@ -2086,9 +2067,7 @@ mod tests {
     /// its whole hash, so a larger table separates them.
     #[test]
     fn a_stuck_resize_step_rebuilds_at_once() {
-        let idx = Index::new();
-        let mut w = Writer::new();
-        let g = epoch::pin();
+        let (idx, mut w, g) = empty();
         let tag = 0xBEEFu16;
         // The last bucket of the table about to be outgrown (64 buckets).
         let hash = (u64::from(tag) << 32) | (MIN_BUCKETS as u64 - 1);
@@ -2103,7 +2082,7 @@ mod tests {
             for s in &t.bucket(b).0 {
                 if s.load(Relaxed) == 0 {
                     let k = format!("pair{}", held.len());
-                    let en = Entry::new(k.as_bytes(), b"v", other, 0);
+                    let en = at(&k, other);
                     s.store(word(tag, en.clone().into_raw()), Release);
                     bump(&idx.w.len, 1);
                     held.push((k, en));
@@ -2118,7 +2097,7 @@ mod tests {
         // A lookup is under way, begun before the rebuild.
         let at = idx.prefetch_entries(hash, &g).expect("k1's slot");
         assert!(at.get(b"k1").is_some());
-        idx.insert(&mut w, h(b"unrelated"), e("unrelated", "v"), &g);
+        insert(&idx, &mut w, "unrelated", "v", &g);
         assert!(!idx.migrating(&g), "rebuilt, not stuck");
         // It does not end in a table that is no longer written to.
         assert!(at.entry().is_none(), "k1 is still in the table left");
@@ -2137,17 +2116,8 @@ mod tests {
     /// the resize is done, the counts match what the table holds.
     #[test]
     fn writes_reach_keys_not_moved_yet() {
-        let idx = Index::new();
-        let mut w = Writer::new();
-        let g = epoch::pin();
-        let mut i = 0;
-        let mut keys = Vec::new();
-        while idx.load_old(&g).is_none() {
-            let k = format!("k{i}");
-            insert(&idx, &mut w, &k, "v", &g);
-            keys.push(k);
-            i += 1;
-        }
+        let (idx, mut w, g) = empty();
+        let mut keys = fill(&idx, &mut w, "k", &g, || idx.migrating(&g));
         let in_old = |k: &str| {
             let o = idx.load_old(&g).unwrap();
             o.find(h(k.as_bytes()), k.as_bytes()).is_some()
@@ -2172,12 +2142,7 @@ mod tests {
         retire(gone, &g);
         assert_eq!(idx.len(), len - 2);
         assert_eq!(idx.ghosts(), count_ghosts(&idx, &g));
-        while idx.load_old(&g).is_some() {
-            let k = format!("k{i}");
-            insert(&idx, &mut w, &k, "v", &g);
-            keys.push(k);
-            i += 1;
-        }
+        keys.extend(fill(&idx, &mut w, "more", &g, || !idx.migrating(&g)));
         assert_eq!(idx.ghosts(), count_ghosts(&idx, &g));
         for k in keys.iter().filter(|k| **k != old[1] && **k != old[2]) {
             assert!(get(&idx, k, &g).is_some(), "{k} lost");
@@ -2192,36 +2157,27 @@ mod tests {
         assert_eq!(tag_of(0xFFFF_0000_FFFF_FFFF), 1);
         assert_eq!(tag_of(0x0000_BEEF_0000_0000), 0xBEEF);
         // A key whose hash has no tag bits works like any other.
-        let idx = Index::new();
-        let mut w = Writer::new();
-        let g = epoch::pin();
+        let (idx, mut w, g) = empty();
         let hash = hash_in(3, 0);
         let a = at("a", hash);
-        assert!(idx.insert(&mut w, hash, a.clone(), &g).is_new());
+        assert!(put(&idx, &mut w, &a, &g).is_new());
         assert!(idx.get(hash, b"a", &g).is_some());
         assert!(idx.get(hash, b"b", &g).is_none());
         assert!(idx.remove_if_same(&mut w, &a, Some(1), &g).is_some());
         assert!(idx.get(hash, b"a", &g).is_none());
-        assert!(matches!(
-            idx.insert(&mut w, hash, a, &g),
-            Inserted::New(Some(g)) if g == Ghost::new(1, 1)
-        ));
+        let ghost = put(&idx, &mut w, &a, &g).ghost();
+        assert_eq!(ghost, Some(Ghost::new(1, 1)));
     }
 
     /// An eviction leaves a ghost that lookups never see; the key's next
     /// insert consumes it and learns its note. A removal leaves nothing.
     #[test]
     fn an_eviction_leaves_a_ghost_for_the_next_insert() {
-        let idx = Index::new();
-        let mut w = Writer::new();
-        let g = epoch::pin();
+        let (idx, mut w, g) = empty();
         for (k, note) in [("a", 0u8), ("b", 1), ("c", 2), ("d", 3)] {
             let hash = h(k.as_bytes());
             let a = e(k, "v");
-            assert!(matches!(
-                idx.insert(&mut w, hash, a.clone(), &g),
-                Inserted::New(None)
-            ));
+            assert_eq!(put(&idx, &mut w, &a, &g).ghost(), None);
             let stale = e(k, "v");
             assert!(
                 idx.remove_if_same(&mut w, &stale, Some(note), &g).is_none(),
@@ -2234,19 +2190,14 @@ mod tests {
             assert!(idx.get(hash, k.as_bytes(), &g).is_none());
             assert!(idx.remove(&mut w, hash, k.as_bytes(), &g).is_none());
             assert!(idx.remove_if_same(&mut w, &a, Some(note), &g).is_none());
-            match idx.insert(&mut w, hash, a.clone(), &g) {
-                Inserted::New(got) => assert_eq!(got, Some(Ghost::new(note, 1))),
-                _ => panic!("the key was not present"),
-            }
+            let ghost = put(&idx, &mut w, &a, &g).ghost();
+            assert_eq!(ghost, Some(Ghost::new(note, 1)));
             assert_eq!(idx.ghosts(), [0, 0]);
             assert_eq!(idx.len(), 1);
             assert!(idx.get(hash, k.as_bytes(), &g).is_some());
             // Removed, not evicted: nothing to find next time.
             assert!(idx.remove(&mut w, hash, k.as_bytes(), &g).is_some());
-            assert!(matches!(
-                idx.insert(&mut w, hash, a, &g),
-                Inserted::New(None)
-            ));
+            assert_eq!(put(&idx, &mut w, &a, &g).ghost(), None);
             assert!(idx.remove(&mut w, hash, k.as_bytes(), &g).is_some());
         }
         assert_eq!(count_ghosts(&idx, &g), [0, 0]);
@@ -2256,16 +2207,14 @@ mod tests {
     /// there, and leaves the newer ones for their keys to find.
     #[test]
     fn inserts_reuse_the_oldest_ghost() {
-        let idx = Index::new();
-        let mut w = Writer::new();
-        let g = epoch::pin();
+        let (idx, mut w, g) = empty();
         // Eight keys with one home bucket and a tag each fill that bucket.
         let keys: Vec<(String, u64)> = (1..=SLOTS as u16)
             .map(|t| (format!("k{t}"), hash_in(5, t)))
             .collect();
         let handles: Vec<Entry> = keys.iter().map(|(k, hash)| at(k, *hash)).collect();
-        for ((_, hash), e) in keys.iter().zip(&handles) {
-            assert!(idx.insert(&mut w, *hash, e.clone(), &g).is_new());
+        for e in &handles {
+            assert!(put(&idx, &mut w, e, &g).is_new());
         }
         // Evict the first three, oldest first.
         for (e, note) in handles.iter().zip([0, 1, 0]) {
@@ -2275,28 +2224,18 @@ mod tests {
         assert_eq!(idx.ghosts(), [2, 1]);
         // A new key of that bucket takes the slot of the oldest ghost.
         let fresh = hash_in(5, 100);
-        assert!(matches!(
-            idx.insert(&mut w, fresh, at("fresh", fresh), &g),
-            Inserted::New(None)
-        ));
+        let ghost = put(&idx, &mut w, &at("fresh", fresh), &g).ghost();
+        assert_eq!(ghost, None);
         assert_eq!(idx.ghosts(), [1, 1]);
         assert_eq!(count_ghosts(&idx, &g), [1, 1]);
         // The second key's ghost is still there; the first one's is gone,
         // and its insert takes the third's.
         // Two evictions ago: its own and the third key's.
-        assert!(matches!(
-            idx.insert(&mut w, keys[1].1, handles[1].clone(), &g),
-            Inserted::New(Some(g)) if g == Ghost::new(1, 2)
-        ));
-        assert!(matches!(
-            idx.insert(&mut w, keys[0].1, handles[0].clone(), &g),
-            Inserted::New(None)
-        ));
+        let ghost = put(&idx, &mut w, &handles[1], &g).ghost();
+        assert_eq!(ghost, Some(Ghost::new(1, 2)));
+        assert_eq!(put(&idx, &mut w, &handles[0], &g).ghost(), None);
         assert_eq!(idx.ghosts(), [0, 0]);
-        assert!(matches!(
-            idx.insert(&mut w, keys[2].1, handles[2].clone(), &g),
-            Inserted::New(None)
-        ));
+        assert_eq!(put(&idx, &mut w, &handles[2], &g).ghost(), None);
         assert_eq!(count_ghosts(&idx, &g), [0, 0]);
         for (k, hash) in &keys {
             assert!(idx.get(*hash, k.as_bytes(), &g).is_some(), "lost {k}");
@@ -2308,13 +2247,11 @@ mod tests {
     /// Ghosts do not survive a doubling, and the counts say so.
     #[test]
     fn growing_drops_ghosts() {
-        let idx = Index::new();
-        let mut w = Writer::new();
-        let g = epoch::pin();
+        let (idx, mut w, g) = empty();
         let n = MIN_BUCKETS * SLOTS / 2;
         let handles: Vec<Entry> = (0..n).map(|i| e(&format!("g{i}"), "v")).collect();
         for e in &handles {
-            idx.insert(&mut w, e.hash(), e.clone(), &g);
+            put(&idx, &mut w, e, &g);
         }
         for (i, e) in handles.iter().enumerate().take(100) {
             assert!(
@@ -2325,25 +2262,14 @@ mod tests {
         assert_eq!(idx.ghosts(), [50, 50]);
         assert_eq!(count_ghosts(&idx, &g), [50, 50]);
         let buckets = idx.load(&g).buckets.len();
-        let mut i = 0;
-        while idx.load(&g).buckets.len() == buckets {
-            let k = format!("more{i}");
-            insert(&idx, &mut w, &k, "v", &g);
-            i += 1;
-        }
         // The resize moves the old table a few buckets per write; the
         // ghosts are dropped as their buckets are.
-        while idx.load_old(&g).is_some() {
-            let k = format!("more{i}");
-            insert(&idx, &mut w, &k, "v", &g);
-            i += 1;
-        }
+        fill(&idx, &mut w, "more", &g, || {
+            idx.load(&g).buckets.len() > buckets && !idx.migrating(&g)
+        });
         assert_eq!(idx.ghosts(), [0, 0]);
         assert_eq!(count_ghosts(&idx, &g), [0, 0]);
-        assert!(matches!(
-            idx.insert(&mut w, handles[0].hash(), handles[0].clone(), &g),
-            Inserted::New(None)
-        ));
+        assert_eq!(put(&idx, &mut w, &handles[0], &g).ghost(), None);
         for e in &handles[100..] {
             assert!(idx.get(e.hash(), e.key(), &g).is_some());
         }
@@ -2354,26 +2280,23 @@ mod tests {
     /// that is not there, and some of the keys that come back find theirs.
     #[test]
     fn eviction_churn_keeps_keys_and_ghost_counts() {
-        let idx = Index::new();
-        let mut w = Writer::new();
-        let g = epoch::pin();
+        let (idx, mut w, g) = empty();
         let live = MIN_BUCKETS * SLOTS * MAX_LOAD_EIGHTHS / 8 - 8;
         let mut next = live;
         let mut keys: Vec<(usize, Entry)> = (0..live)
             .map(|id| (id, e(&format!("c{id}"), "v")))
             .collect();
         for (_, e) in &keys {
-            assert!(idx.insert(&mut w, e.hash(), e.clone(), &g).is_new());
+            assert!(put(&idx, &mut w, e, &g).is_new());
         }
         let mut gone: Vec<usize> = Vec::new();
-        let (mut seed, mut back, mut remembered) = (12345u64, 0usize, 0usize);
+        let (mut back, mut remembered) = (0usize, 0usize);
+        let mut rand = random(12345);
         for round in 0..300_000 {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            let i = seed as usize % keys.len();
+            let r = rand();
+            let i = r as usize % keys.len();
             let (id, old) = &keys[i];
-            let note = (seed >> 40) as u8 & 3;
+            let note = (r >> 40) as u8 & 3;
             assert!(
                 idx.remove_if_same(&mut w, old, Some(note), &g).is_some(),
                 "lost c{id}"
@@ -2382,16 +2305,16 @@ mod tests {
             // Every third insert brings an evicted key back.
             let id = if round % 3 == 0 {
                 back += 1;
-                gone.swap_remove((seed >> 20) as usize % gone.len())
+                gone.swap_remove((r >> 20) as usize % gone.len())
             } else {
                 next += 1;
                 next - 1
             };
             let fresh = e(&format!("c{id}"), "v");
-            match idx.insert(&mut w, fresh.hash(), fresh.clone(), &g) {
-                Inserted::New(ghost) => remembered += ghost.is_some() as usize,
-                _ => panic!("c{id} was not present and the table is full"),
-            }
+            let Inserted::New(ghost) = put(&idx, &mut w, &fresh, &g) else {
+                panic!("c{id} was not present and the table is full")
+            };
+            remembered += ghost.is_some() as usize;
             keys[i] = (id, fresh);
         }
         assert_eq!(idx.len(), keys.len());
@@ -2424,10 +2347,7 @@ mod tests {
                     let handles: Vec<Entry> =
                         (0..200).map(|i| e(&format!("churn{i}"), "x")).collect();
                     for e in &handles {
-                        match idx.insert(w, e.hash(), e.clone(), &g) {
-                            Inserted::New(_) => {}
-                            _ => panic!("every churn key was evicted last round"),
-                        }
+                        assert!(put(idx, w, e, &g).is_new(), "evicted last round");
                     }
                     for (i, e) in handles.iter().enumerate() {
                         let note = ((i + round) % 4) as u8;

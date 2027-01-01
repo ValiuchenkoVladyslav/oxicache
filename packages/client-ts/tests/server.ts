@@ -89,12 +89,13 @@ export interface TestServer {
   zone: string;
   port: number;
   httpPort: number;
-  /** Where the HTTP listener is, as `http()` takes it; `tls` when started
-   * with `OXICACHE_TLS_CERT`. */
-  http: { host: string; port: number; tls: boolean };
+  /** Where the HTTP listener is and its token, as `http()` takes them; `tls`
+   * when started with `OXICACHE_TLS_CERT`. */
+  http: { host: string; port: number; tls: boolean; token: string };
   proc: Subprocess;
   /** Kill the server; resolves once it has exited and its ports are free again. */
   stop(): Promise<void>;
+  [Symbol.asyncDispose](): Promise<void>;
 }
 
 let started = 0;
@@ -110,8 +111,11 @@ export async function startServer(
   port = 0,
 ): Promise<TestServer> {
   started++;
-  const { OXICACHE_NAME: name = `s${started}`, OXICACHE_ZONE: zone = "a" } =
-    env;
+  const {
+    OXICACHE_NAME: name = `s${started}`,
+    OXICACHE_ZONE: zone = "a",
+    OXICACHE_TOKEN: token = "any",
+  } = env;
   const proc = Bun.spawn([bin], {
     cwd: root,
     stdout: "pipe",
@@ -124,8 +128,8 @@ export async function startServer(
       OXICACHE_TCP_ADDR: `127.0.0.1:${port}`,
       OXICACHE_HTTP_ADDR: "127.0.0.1:0",
       OXICACHE_CAPACITY: "256M",
-      OXICACHE_TOKEN: "any",
       ...env,
+      OXICACHE_TOKEN: token,
       OXICACHE_NAME: name,
       OXICACHE_ZONE: zone,
     },
@@ -144,9 +148,11 @@ export async function startServer(
         host: "127.0.0.1",
         port: bound.httpPort,
         tls: Boolean(env.OXICACHE_TLS_CERT),
+        token,
       },
       proc,
       stop,
+      [Symbol.asyncDispose]: stop,
     };
   } catch (e) {
     await stop();

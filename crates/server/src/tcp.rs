@@ -1060,7 +1060,7 @@ impl Session for FramedConn {
     fn flush_deadline(&self, now: Instant, closing: bool) -> Option<Instant> {
         let d = self.deadline(now);
         if closing {
-            d.or_else(|| now.checked_add(AUTH_TIMEOUT))
+            d.or_else(|| now.checked_add(self.slot.auth_timeout))
         } else {
             d
         }
@@ -2236,26 +2236,52 @@ fn batch(body: &[u8], cache: &Cache, effects: &Effects, out: &mut FrameWriter) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+pub(crate) mod tests {
+    use std::os::unix::net::UnixStream;
+    use std::thread::JoinHandle;
 
-    fn call(cache: &Cache, op: u8, body: Bytes) -> (Status, Bytes) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest};
+    use tokio::net::TcpStream;
+    use tokio::time::{sleep, timeout};
+
+    use super::*;
+    use crate::tls::testing;
+
+    const OK: (Status, Bytes) = (Status::Ok, Bytes::new());
+    const MISS: (Status, Bytes) = (Status::NotFound, Bytes::new());
+
+    fn ok(body: &[u8]) -> (Status, Bytes) {
+        (Status::Ok, Bytes::copy_from_slice(body))
+    }
+
+    /// What a request is answered.
+    fn call(cache: &Cache, op: Op, body: impl AsRef<[u8]>) -> (Status, Bytes) {
+        call_raw(cache, op as u8, body.as_ref())
+    }
+
+    fn call_raw(cache: &Cache, op: u8, body: &[u8]) -> (Status, Bytes) {
         let mut out = FrameWriter::new();
         dispatch(
             op,
-            &body,
+            body,
             cache,
             &Effects::default(),
             &mut out,
-            &oxicache_core::epoch::pin(),
+            &epoch::pin(),
         );
         let (status, body) = out.take_frame();
         (Status::from_u8(status).unwrap(), body)
     }
 
+    fn batch_of(items: &[(Op, Bytes)]) -> wire::BatchEncoder {
+        let mut b = wire::BatchEncoder::new();
+        items.iter().for_each(|(op, body)| b.push(*op as u8, body));
+        b
+    }
+
     /// The answers to a batch's items.
     fn run_batch(cache: &Cache, b: wire::BatchEncoder) -> Vec<(Status, Bytes)> {
-        let (st, body) = call(cache, Op::Batch as u8, b.finish());
+        let (st, body) = call(cache, Op::Batch, b.finish());
         assert_eq!(st, Status::Ok);
         assert!(body.len() <= MAX_RESPONSE);
         let replies = wire::decode_replies(body).unwrap().into_iter();
@@ -2272,70 +2298,62 @@ mod tests {
     fn dispatch_roundtrip() {
         let cache = Cache::for_tests(1 << 20, 2);
         let big = vec![9u8; COPY_VALUE_BELOW * 2];
-        let set = |k: &[u8], v: &[u8]| call(&cache, Op::Set as u8, wire::encode_set(k, v));
-        let get = |k: &'static [u8]| call(&cache, Op::Get as u8, Bytes::from_static(k));
-        let del = |k: &'static [u8]| call(&cache, Op::Del as u8, Bytes::from_static(k));
-        assert_eq!(set(b"k", b"v"), (Status::Ok, Bytes::new()));
-        assert_eq!(set(b"big", &big), (Status::Ok, Bytes::new()));
-        assert_eq!(get(b"k"), (Status::Ok, Bytes::from_static(b"v")));
-        assert_eq!(get(b"x"), (Status::NotFound, Bytes::new()));
-        assert_eq!(get(b"big"), (Status::Ok, Bytes::from(big.clone())));
-        assert_eq!(del(b"k"), (Status::Ok, Bytes::new()));
-        assert_eq!(del(b"k"), (Status::NotFound, Bytes::new()));
+        let set = |k: &[u8], v: &[u8]| call(&cache, Op::Set, wire::encode_set(k, v));
+        let get = |k: &[u8]| call(&cache, Op::Get, k);
+        let del = |k: &[u8]| call(&cache, Op::Del, k);
+        assert_eq!(set(b"k", b"v"), OK);
+        assert_eq!(set(b"big", &big), OK);
+        assert_eq!(get(b"k"), ok(b"v"));
+        assert_eq!(get(b"x"), MISS);
+        assert_eq!(get(b"big"), ok(&big));
+        assert_eq!(del(b"k"), OK);
+        assert_eq!(del(b"k"), MISS);
         assert_eq!(get(b"k").0, Status::NotFound);
-        let getdel = |k: &'static [u8]| call(&cache, Op::GetDel as u8, Bytes::from_static(k));
-        assert_eq!(set(b"k", b"w"), (Status::Ok, Bytes::new()));
-        assert_eq!(getdel(b"k"), (Status::Ok, Bytes::from_static(b"w")));
-        assert_eq!(getdel(b"k"), (Status::NotFound, Bytes::new()));
+        let getdel = |k: &[u8]| call(&cache, Op::GetDel, k);
+        assert_eq!(set(b"k", b"w"), OK);
+        assert_eq!(getdel(b"k"), ok(b"w"));
+        assert_eq!(getdel(b"k"), MISS);
         assert_eq!(get(b"k").0, Status::NotFound);
-        assert_eq!(getdel(b"big"), (Status::Ok, Bytes::from(big.clone())));
+        assert_eq!(getdel(b"big"), ok(&big));
         assert_eq!(get(b"big").0, Status::NotFound);
         // An empty key is a key.
-        assert_eq!(set(b"", b""), (Status::Ok, Bytes::new()));
-        assert_eq!(get(b""), (Status::Ok, Bytes::new()));
+        assert_eq!(set(b"", b""), OK);
+        assert_eq!(get(b""), OK);
     }
 
     #[test]
     fn add_over_dispatch_and_in_a_batch() {
         let cache = Cache::for_tests(1 << 20, 1);
-        let add = |k: &[u8], v: &[u8], ttl| {
-            call(&cache, Op::Add as u8, wire::encode_set_xf(k, v, ttl, 0))
-        };
-        let get = |k: &'static [u8]| call(&cache, Op::Get as u8, Bytes::from_static(k));
-        assert_eq!(add(b"k", b"1", 0), (Status::Ok, Bytes::new()));
-        assert_eq!(add(b"k", b"2", 0), (Status::Exists, Bytes::new()));
-        assert_eq!(get(b"k"), (Status::Ok, Bytes::from_static(b"1")));
-        assert_eq!(add(b"t", b"1", 100), (Status::Ok, Bytes::new()));
+        let add =
+            |k: &[u8], v: &[u8], ttl| call(&cache, Op::Add, wire::encode_set_xf(k, v, ttl, 0));
+        let get = |k: &[u8]| call(&cache, Op::Get, k);
+        assert_eq!(add(b"k", b"1", 0), OK);
+        let exists = (Status::Exists, Bytes::new());
+        assert_eq!(add(b"k", b"2", 0), exists);
+        assert_eq!(get(b"k"), ok(b"1"));
+        assert_eq!(add(b"t", b"1", 100), OK);
         cache.advance(100);
-        assert_eq!(add(b"t", b"2", 0), (Status::Ok, Bytes::new()), "expired");
-        assert_eq!(get(b"t"), (Status::Ok, Bytes::from_static(b"2")));
+        assert_eq!(add(b"t", b"2", 0), OK, "expired");
+        assert_eq!(get(b"t"), ok(b"2"));
         assert_eq!(add(b"big", &vec![0; 2 << 20], 0).0, Status::TooLarge);
-        assert_eq!(
-            call(&cache, Op::Add as u8, Bytes::from_static(b"k")).0,
-            Status::BadRequest
-        );
+        assert_eq!(call(&cache, Op::Add, b"k").0, Status::BadRequest);
 
         // In a batch: each ADD sees the items before it.
-        let mut b = wire::BatchEncoder::new();
-        b.push(Op::Add as u8, &wire::encode_set_xf(b"a", b"x", 0, 0));
-        b.push(Op::Add as u8, &wire::encode_set_xf(b"a", b"y", 0, 0));
-        b.del(b"a");
-        b.push(Op::Add as u8, &wire::encode_set_xf(b"a", b"z", 0, 0));
-        b.get(b"a");
-        b.push(Op::Add as u8, b"bad");
-        let r = run_batch(&cache, b);
-        assert_eq!(
-            statuses(&r),
-            [
-                Status::Ok,
-                Status::Exists,
-                Status::Ok,
-                Status::Ok,
-                Status::Ok,
-                Status::BadRequest,
-            ]
+        let add = |v| (Op::Add, wire::encode_set_xf(b"a", v, 0, 0));
+        let a = Bytes::from_static(b"a");
+        let r = run_batch(
+            &cache,
+            batch_of(&[
+                add(b"x"),
+                add(b"y"),
+                (Op::Del, a.clone()),
+                add(b"z"),
+                (Op::Get, a),
+                (Op::Add, Bytes::from_static(b"bad")),
+            ]),
         );
-        assert_eq!(&r[4].1[..], b"z");
+        assert_eq!(r[..5], [OK, exists, OK, OK, ok(b"z")]);
+        assert_eq!(r[5].0, Status::BadRequest);
     }
 
     #[test]
@@ -2350,7 +2368,7 @@ mod tests {
         };
         let take = |buckets: &[wire::Bucket<'_>]| {
             let body = wire::encode_take(buckets.iter().copied());
-            let (st, body) = call(&cache, Op::Take as u8, body);
+            let (st, body) = call(&cache, Op::Take, body);
             assert_eq!(st, Status::Ok);
             wire::take_reply(&body, buckets.len()).unwrap()
         };
@@ -2369,13 +2387,13 @@ mod tests {
             wire::encode_take([bucket(b"a", 1), bucket(b"a", 1)]),
             wire::encode_take([bucket(b"a", 1), bucket(b"v", 1)]),
         ] {
-            let (st, message) = call(&cache, Op::Take as u8, body);
+            let (st, message) = call(&cache, Op::Take, body);
             assert_eq!(st, Status::BadRequest);
             assert!(!message.is_empty());
         }
         let long = vec![0; 2 << 20];
         let body = wire::encode_take([bucket(b"a", 1), bucket(&long, 1)]);
-        assert_eq!(call(&cache, Op::Take as u8, body).0, Status::TooLarge);
+        assert_eq!(call(&cache, Op::Take, body).0, Status::TooLarge);
         assert!(cache.get(b"a").is_none(), "nothing was taken");
 
         // Not an op a batch carries.
@@ -2391,14 +2409,14 @@ mod tests {
     #[test]
     fn incr_over_dispatch_and_in_a_batch() {
         let cache = Cache::for_tests(1 << 20, 1);
-        let incr = |k: &[u8], delta| call(&cache, Op::Incr as u8, wire::encode_incr(k, delta, 0));
+        let incr = |k: &[u8], delta| call(&cache, Op::Incr, wire::encode_incr(k, delta, 0));
         let sum = |(st, body): (Status, Bytes)| {
             assert_eq!(st, Status::Ok);
             wire::incr_value(&body).unwrap()
         };
         assert_eq!(sum(incr(b"n", 5)), 5);
         assert_eq!(sum(incr(b"n", -7)), -2);
-        let decr = call(&cache, Op::Decr as u8, wire::encode_incr(b"n", 3, 0));
+        let decr = call(&cache, Op::Decr, wire::encode_incr(b"n", 3, 0));
         assert_eq!(sum(decr), -5);
         cache.set(b"s", b"\xa15").unwrap();
         for (k, delta) in [(b"s", 1), (b"n", i64::MIN)] {
@@ -2406,7 +2424,7 @@ mod tests {
             assert_eq!(st, Status::BadRequest);
             assert!(!message.is_empty());
         }
-        let bad = call(&cache, Op::Incr as u8, Bytes::from_static(b"bad"));
+        let bad = call(&cache, Op::Incr, b"bad");
         assert_eq!(bad.0, Status::BadRequest);
         assert_eq!(incr(&vec![0; 2 << 20], 1).0, Status::TooLarge);
 
@@ -2434,15 +2452,15 @@ mod tests {
     #[test]
     fn ttl_ops_over_dispatch_and_in_a_batch() {
         let cache = Cache::for_tests(1 << 20, 1);
-        let expire = |k: &[u8], ms| call(&cache, Op::Expire as u8, wire::encode_expire(k, ms));
-        let persist = |k: &'static [u8]| call(&cache, Op::Persist as u8, Bytes::from_static(k));
-        let ttl = |k: &'static [u8]| {
-            let (st, body) = call(&cache, Op::Ttl as u8, Bytes::from_static(k));
+        let expire = |k: &[u8], ms| call(&cache, Op::Expire, wire::encode_expire(k, ms));
+        let persist = |k: &[u8]| call(&cache, Op::Persist, k);
+        let ttl = |k: &[u8]| {
+            let (st, body) = call(&cache, Op::Ttl, k);
             (st, (st == Status::Ok).then(|| wire::ttl_ms(&body).unwrap()))
         };
-        let get = |k: &'static [u8]| call(&cache, Op::Get as u8, Bytes::from_static(k));
-        assert_eq!(expire(b"k", 100), (Status::NotFound, Bytes::new()));
-        assert_eq!(persist(b"k"), (Status::NotFound, Bytes::new()));
+        let get = |k: &[u8]| call(&cache, Op::Get, k);
+        assert_eq!(expire(b"k", 100), MISS);
+        assert_eq!(persist(b"k"), MISS);
         assert_eq!(ttl(b"k"), (Status::NotFound, None));
         cache.set(b"k", b"v").unwrap();
         assert_eq!(ttl(b"k"), (Status::Ok, Some(0)), "0 is no expiry");
@@ -2453,20 +2471,17 @@ mod tests {
             assert!((60_000 - gone..=60_000).contains(&ms), "{ms}");
         };
         let start = Instant::now();
-        assert_eq!(expire(b"k", 60_000), (Status::Ok, Bytes::new()));
+        assert_eq!(expire(b"k", 60_000), OK);
         let (st, left) = ttl(b"k");
         assert_eq!(st, Status::Ok);
         near(left.unwrap(), start);
-        assert_eq!(persist(b"k"), (Status::Ok, Bytes::new()));
+        assert_eq!(persist(b"k"), OK);
         assert_eq!(ttl(b"k"), (Status::Ok, Some(0)));
-        assert_eq!(expire(b"k", 100), (Status::Ok, Bytes::new()));
+        assert_eq!(expire(b"k", 100), OK);
         cache.advance(100);
         assert_eq!(get(b"k").0, Status::NotFound);
         assert_eq!(expire(b"k", 100).0, Status::NotFound);
-        assert_eq!(
-            call(&cache, Op::Expire as u8, Bytes::from_static(b"k")).0,
-            Status::BadRequest
-        );
+        assert_eq!(call(&cache, Op::Expire, b"k").0, Status::BadRequest);
 
         // In a batch: each sees the items before it.
         let mut b = wire::BatchEncoder::new();
@@ -2492,19 +2507,9 @@ mod tests {
     #[test]
     fn leases_over_dispatch_and_in_a_batch() {
         let cache = Cache::for_tests(1 << 20, 1);
-        let lget = |k: &[u8]| {
-            call(
-                &cache,
-                Op::LeaseGet as u8,
-                wire::encode_lease_get(k, 10_000),
-            )
-        };
+        let lget = |k: &[u8]| call(&cache, Op::LeaseGet, wire::encode_lease_get(k, 10_000));
         let lset = |k: &[u8], v: &[u8], t: u64| {
-            call(
-                &cache,
-                Op::LeaseSet as u8,
-                wire::encode_lease_set(k, v, t, 0, 0),
-            )
+            call(&cache, Op::LeaseSet, wire::encode_lease_set(k, v, t, 0, 0))
         };
         let start = Instant::now();
         let (st, body) = lget(b"k");
@@ -2519,56 +2524,31 @@ mod tests {
             (1..=start.elapsed().as_millis() + 10).contains(&wait),
             "{wait}"
         );
-        assert_eq!(
-            lset(b"k", b"v", token ^ 1),
-            (Status::NotFound, Bytes::new())
-        );
-        assert_eq!(lset(b"k", b"v", token), (Status::Ok, Bytes::new()));
-        assert_eq!(lget(b"k"), (Status::Ok, Bytes::from_static(b"v")));
-        assert_eq!(lset(b"k", b"w", token), (Status::NotFound, Bytes::new()));
+        assert_eq!(lset(b"k", b"v", token ^ 1), MISS);
+        assert_eq!(lset(b"k", b"v", token), OK);
+        assert_eq!(lget(b"k"), ok(b"v"));
+        assert_eq!(lset(b"k", b"w", token), MISS);
         // A DEL between the lease and the refill turns the refill away.
         let token = wire::lease_token(&lget(b"j").1).unwrap();
-        call(&cache, Op::Del as u8, Bytes::from_static(b"j"));
+        call(&cache, Op::Del, b"j");
         assert_eq!(lset(b"j", b"stale", token).0, Status::NotFound);
-        assert_eq!(
-            call(&cache, Op::Get as u8, Bytes::from_static(b"j")).0,
-            Status::NotFound
-        );
-        assert_eq!(
-            call(&cache, Op::LeaseGet as u8, Bytes::from_static(b"k")).0,
-            Status::BadRequest
-        );
-        assert_eq!(
-            call(&cache, Op::LeaseSet as u8, Bytes::from_static(b"k")).0,
-            Status::BadRequest
-        );
+        assert_eq!(call(&cache, Op::Get, b"j").0, Status::NotFound);
+        assert_eq!(call(&cache, Op::LeaseGet, b"k").0, Status::BadRequest);
+        assert_eq!(call(&cache, Op::LeaseSet, b"k").0, Status::BadRequest);
 
         // In a batch: the items answer as they would alone, in order.
-        let mut b = wire::BatchEncoder::new();
-        b.push(Op::LeaseGet as u8, &wire::encode_lease_get(b"b", 1_000));
-        b.push(Op::LeaseGet as u8, &wire::encode_lease_get(b"b", 1_000));
-        b.push(Op::LeaseGet as u8, &wire::encode_lease_get(b"k", 1_000));
-        b.get(b"b");
-        let r = run_batch(&cache, b);
-        assert_eq!(r[0].0, Status::Lease);
-        assert_eq!(r[1].0, Status::Retry);
-        assert_eq!(r[2], (Status::Ok, Bytes::from_static(b"v")));
-        assert_eq!(r[3], (Status::NotFound, Bytes::new()));
+        let get = (Op::Get, Bytes::from_static(b"b"));
+        let lget = |k| (Op::LeaseGet, wire::encode_lease_get(k, 1_000));
+        let r = run_batch(
+            &cache,
+            batch_of(&[lget(b"b"), lget(b"b"), lget(b"k"), get.clone()]),
+        );
+        assert_eq!((r[0].0, r[1].0), (Status::Lease, Status::Retry));
+        assert_eq!(r[2..], [ok(b"v"), MISS]);
         let token = wire::lease_token(&r[0].1).unwrap();
-        let mut b = wire::BatchEncoder::new();
-        b.push(
-            Op::LeaseSet as u8,
-            &wire::encode_lease_set(b"b", b"1", token, 0, 0),
-        );
-        b.push(
-            Op::LeaseSet as u8,
-            &wire::encode_lease_set(b"b", b"2", token, 0, 0),
-        );
-        b.get(b"b");
-        let r = run_batch(&cache, b);
-        assert_eq!(r[0], (Status::Ok, Bytes::new()));
-        assert_eq!(r[1], (Status::NotFound, Bytes::new()));
-        assert_eq!(r[2], (Status::Ok, Bytes::from_static(b"1")));
+        let lset = |v| (Op::LeaseSet, wire::encode_lease_set(b"b", v, token, 0, 0));
+        let r = run_batch(&cache, batch_of(&[lset(b"1"), lset(b"2"), get]));
+        assert_eq!(r, [OK, MISS, ok(b"1")]);
     }
 
     /// Which operations tell other servers of their keys, by [`Op`].
@@ -2583,11 +2563,7 @@ mod tests {
         let huge = vec![0; 60 << 20];
         let _ = cache.set(b"there", b"v");
         let lease = |key: &[u8]| {
-            let r = call(
-                &cache,
-                Op::LeaseGet as u8,
-                wire::encode_lease_get(key, 60_000),
-            );
+            let r = call(&cache, Op::LeaseGet, wire::encode_lease_get(key, 60_000));
             assert_eq!(r.0, Status::Lease);
             wire::lease_token(&r.1).unwrap()
         };
@@ -2674,57 +2650,47 @@ mod tests {
         }
 
         // The same in batches: of a mix, and of several of a kind.
-        let mut mix = wire::BatchEncoder::new();
-        mix.push(Op::Set as u8, &wire::encode_set(b"a", b"1"));
-        mix.push(Op::GetDel as u8, b"b");
-        mix.push(Op::Add as u8, &wire::encode_set_xf(b"new", b"1", 0, 0));
-        mix.push(Op::Expire as u8, &wire::encode_expire(b"x", 5));
-        mix.push(Op::Persist as u8, b"a");
-        let ops = [Op::Set, Op::Del, Op::GetDel];
-        let mut runs = ops.map(|_| wire::BatchEncoder::new());
-        for (op, run) in ops.iter().zip(&mut runs) {
-            for i in 0..100u8 {
-                match op {
-                    Op::Set => run.push(*op as u8, &wire::encode_set(&[b'r', i], b"1")),
-                    op => run.push(*op as u8, &[b'r', i]),
-                }
-            }
-        }
-        let batch = |b: wire::BatchEncoder| {
+        let batch = |cache: &Cache, items: &[(Op, Bytes)]| {
             let mut out = FrameWriter::new();
-            let body = b.finish();
-            dispatch(Op::Batch as u8, &body, &cache, &effects, &mut out, &guard);
+            let body = batch_of(items).finish();
+            dispatch(Op::Batch as u8, &body, cache, &effects, &mut out, &guard);
             log.logged()
         };
-        assert_eq!(batch(mix), [&["a", "b", "x"][..], &["new"]]);
+        let mix = [
+            (Op::Set, wire::encode_set(b"a", b"1")),
+            (Op::GetDel, k("b")),
+            (Op::Add, wire::encode_set_xf(b"new", b"1", 0, 0)),
+            (Op::Expire, wire::encode_expire(b"x", 5)),
+            (Op::Persist, k("a")),
+        ];
+        assert_eq!(batch(&cache, &mix), [&["a", "b", "x"][..], &["new"]]);
+        let ops = [Op::Set, Op::Del, Op::GetDel];
+        let item = |op, i: u8| match op {
+            Op::Set => (op, wire::encode_set(&[b'r', i], b"1")),
+            _ => (op, Bytes::copy_from_slice(&[b'r', i])),
+        };
         let all: Vec<_> = (0..100).map(|i| format!("r{}", char::from(i))).collect();
-        for run in runs {
-            assert_eq!(batch(run), [all.clone(), vec![]]);
+        for op in ops {
+            let run: Vec<_> = (0..100).map(|i| item(op, i)).collect();
+            assert_eq!(batch(&cache, &run), [all.clone(), vec![]], "{op:?}");
         }
         // One that is left in the cache, as its answer has no room, was not updated.
         let roomy = Cache::for_tests(256 << 20, 1);
-        let mut kept = wire::BatchEncoder::new();
-        for key in ["big1", "big2", "big3"] {
+        let kept = ["big1", "big2", "big3"].map(|key| {
             let half = vec![0; MAX_RESPONSE / 2 - 100];
             roomy.set(key.as_bytes(), &half).unwrap();
-            kept.push(Op::GetDel as u8, key.as_bytes());
-        }
-        let kept = kept.finish();
-        dispatch(Op::Batch as u8, &kept, &roomy, &effects, &mut out, &guard);
-        assert_eq!(log.logged()[0], ["big1", "big2"]);
+            (Op::GetDel, k(key))
+        });
+        assert_eq!(batch(&roomy, &kept)[0], ["big1", "big2"]);
         assert!(roomy.get(b"big3").is_some());
 
         // And as frames that came together, as many as are served at once.
         let all = all[..WRITE_RUN].to_vec();
         for op in ops {
             let mut rest = Vec::new();
-            let body = |i: u8| match op {
-                Op::Set => wire::encode_set(&[b'r', i], b"1"),
-                _ => Bytes::copy_from_slice(&[b'r', i]),
-            };
-            (1..WRITE_RUN as u8).for_each(|i| frame(&mut rest, op as u8, &body(i)));
+            (1..WRITE_RUN as u8).for_each(|i| frame(&mut rest, op as u8, &item(op, i).1));
             let mut out = FrameWriter::new();
-            let first = body(0);
+            let first = item(op, 0).1;
             let used = writes(
                 op as u8, &first, &rest, MAX_FRAME, &cache, &effects, &mut out,
             );
@@ -2776,22 +2742,23 @@ mod tests {
         b.getdel(b"big");
         b.get(b"big");
         let replies = run_batch(&cache, b);
-        let expect: [(Status, &[u8]); 11] = [
-            (Status::NotFound, b""),
-            (Status::Ok, b""),
-            (Status::Ok, b""),
-            (Status::Ok, b"v"),
-            (Status::Ok, &big),
-            (Status::Ok, b""),
-            (Status::NotFound, b""),
-            (Status::NotFound, b""),
-            (Status::Ok, &big),
-            (Status::NotFound, b""),
-            (Status::NotFound, b""),
+        let big = ok(&big);
+        let expect = [
+            MISS,
+            OK,
+            OK,
+            ok(b"v"),
+            big.clone(),
+            OK,
+            MISS,
+            MISS,
+            big,
+            MISS,
+            MISS,
         ];
         assert_eq!(replies.len(), expect.len());
-        for (i, ((st, body), (est, eb))) in replies.iter().zip(expect).enumerate() {
-            assert_eq!((*st, &body[..]), (est, eb), "item {i}");
+        for (i, (got, want)) in replies.iter().zip(&expect).enumerate() {
+            assert_eq!(got, want, "item {i}");
         }
         assert!(run_batch(&cache, wire::BatchEncoder::new()).is_empty());
     }
@@ -2824,22 +2791,15 @@ mod tests {
                 _ => {}
             }
         }
-        let mut body = (items.len() as u32).to_le_bytes().to_vec();
-        for (op, b) in &items {
-            body.extend(wire::encode_header(*op as u8, b.len()));
-            body.extend(&b[..]);
-        }
-        let (status, replies) = call(&batched, Op::Batch as u8, body.into());
-        assert_eq!(status, Status::Ok);
-        let replies = wire::decode_replies(replies).unwrap();
+        let replies = run_batch(&batched, batch_of(&items));
         assert_eq!(replies.len(), items.len());
         for (i, ((op, b), (status, reply))) in items.into_iter().zip(replies).enumerate() {
             if op == Op::Ping {
-                assert_eq!(status, Status::UnknownOp as u8, "item {i}");
+                assert_eq!(status, Status::UnknownOp, "item {i}");
                 continue;
             }
-            let (want, answer) = call(&alone, op as u8, b);
-            assert_eq!(status, want as u8, "item {i}, {op:?}");
+            let (want, answer) = call(&alone, op, b);
+            assert_eq!(status, want, "item {i}, {op:?}");
             // A lease's token is drawn at random.
             if want != Status::Lease {
                 assert_eq!(reply, answer, "item {i}, {op:?}");
@@ -2856,16 +2816,13 @@ mod tests {
         let cache = Cache::for_tests(1 << 20, 1);
         let big = vec![0u8; 1 << 20];
         cache.set(b"big", b"old").unwrap();
-        let mut b = wire::BatchEncoder::new();
-        for (op, body) in [
-            (Op::Set as u8, wire::encode_set(b"small", b"v")),
-            (Op::Set as u8, wire::encode_set(b"big", &big)),
-            (Op::Set as u8, wire::encode_set(b"after", b"w")),
-            (Op::Set as u8, Bytes::from_static(&[9, 0, 0, 0, 1])),
-            (Op::Ping as u8, Bytes::new()),
-        ] {
-            b.push(op, &body);
-        }
+        let b = batch_of(&[
+            (Op::Set, wire::encode_set(b"small", b"v")),
+            (Op::Set, wire::encode_set(b"big", &big)),
+            (Op::Set, wire::encode_set(b"after", b"w")),
+            (Op::Set, Bytes::from_static(&[9, 0, 0, 0, 1])),
+            (Op::Ping, Bytes::new()),
+        ]);
         let replies = run_batch(&cache, b);
         assert_eq!(
             statuses(&replies),
@@ -2877,11 +2834,8 @@ mod tests {
                 Status::UnknownOp
             ]
         );
-        assert!(
-            std::str::from_utf8(&replies[4].1)
-                .unwrap()
-                .contains("not allowed in a batch")
-        );
+        let why = str::from_utf8(&replies[4].1).unwrap();
+        assert!(why.contains("not allowed in a batch"), "{why}");
         assert!(cache.get(b"small").is_some());
         assert!(cache.get(b"big").is_none(), "nor what it was to replace");
         assert!(cache.get(b"after").is_some());
@@ -2891,26 +2845,16 @@ mod tests {
     fn set_ex_expires() {
         let cache = Cache::for_tests(1 << 20, 2);
         let set_ex =
-            |k: &[u8], v: &[u8], ttl| call(&cache, Op::SetEx as u8, wire::encode_set_ex(k, v, ttl));
-        let get = |k: &'static [u8]| call(&cache, Op::Get as u8, Bytes::from_static(k));
-        assert_eq!(set_ex(b"t", b"v", 1_000), (Status::Ok, Bytes::new()));
-        assert_eq!(set_ex(b"n", b"v", 0), (Status::Ok, Bytes::new()));
-        assert_eq!(get(b"t"), (Status::Ok, Bytes::from_static(b"v")));
+            |k: &[u8], v: &[u8], ttl| call(&cache, Op::SetEx, wire::encode_set_ex(k, v, ttl));
+        let get = |k: &[u8]| call(&cache, Op::Get, k);
+        assert_eq!(set_ex(b"t", b"v", 1_000), OK);
+        assert_eq!(set_ex(b"n", b"v", 0), OK);
+        assert_eq!(get(b"t"), ok(b"v"));
         cache.advance(1_500);
-        assert_eq!(get(b"t"), (Status::NotFound, Bytes::new()));
-        assert_eq!(
-            get(b"n"),
-            (Status::Ok, Bytes::from_static(b"v")),
-            "0 is no TTL"
-        );
-        assert_eq!(
-            call(&cache, Op::Del as u8, Bytes::from_static(b"t")).0,
-            Status::NotFound
-        );
-        assert_eq!(
-            call(&cache, Op::SetEx as u8, Bytes::from_static(&[1, 0, 0])).0,
-            Status::BadRequest
-        );
+        assert_eq!(get(b"t"), MISS);
+        assert_eq!(get(b"n"), ok(b"v"), "0 is no TTL");
+        assert_eq!(call(&cache, Op::Del, b"t").0, Status::NotFound);
+        assert_eq!(call(&cache, Op::SetEx, [1, 0, 0]).0, Status::BadRequest);
         assert_eq!(set_ex(b"big", &vec![0; 2 << 20], 1_000).0, Status::TooLarge);
     }
 
@@ -2922,19 +2866,12 @@ mod tests {
     fn set_xf_refreshes_early() {
         let cache = Cache::for_tests(1 << 20, 2);
         let set_xf = |k: &[u8], v: &[u8], ttl, early| {
-            call(
-                &cache,
-                Op::SetXf as u8,
-                wire::encode_set_xf(k, v, ttl, early),
-            )
+            call(&cache, Op::SetXf, wire::encode_set_xf(k, v, ttl, early))
         };
-        let get = |k: &'static [u8]| call(&cache, Op::Get as u8, Bytes::from_static(k)).0;
-        assert_eq!(
-            set_xf(b"e", b"v", 60_000, 1_000),
-            (Status::Ok, Bytes::new())
-        );
-        assert_eq!(set_xf(b"t", b"v", 60_000, 0), (Status::Ok, Bytes::new()));
-        assert_eq!(set_xf(b"n", b"v", 0, 1_000), (Status::Ok, Bytes::new()));
+        let get = |k: &[u8]| call(&cache, Op::Get, k).0;
+        assert_eq!(set_xf(b"e", b"v", 60_000, 1_000), OK);
+        assert_eq!(set_xf(b"t", b"v", 60_000, 0), OK);
+        assert_eq!(set_xf(b"n", b"v", 0, 1_000), OK);
         assert!(cache.get(b"e").unwrap().early() > 0);
         assert_eq!(cache.get(b"t").unwrap().early(), 0, "no window is SETEX");
         assert_eq!(cache.get(b"n").unwrap().deadline(), 0, "0 is no TTL");
@@ -2948,7 +2885,7 @@ mod tests {
         assert_eq!(get(b"e"), Status::NotFound);
         assert_eq!(get(b"n"), Status::Ok);
         assert_eq!(
-            call(&cache, Op::SetXf as u8, wire::encode_set_ex(b"k", b"v", 1)).0,
+            call(&cache, Op::SetXf, wire::encode_set_ex(b"k", b"v", 1)).0,
             Status::BadRequest
         );
         assert_eq!(
@@ -2956,12 +2893,10 @@ mod tests {
             Status::TooLarge
         );
         // In a batch, in one run with a SET.
-        let mut b = wire::BatchEncoder::new();
-        b.push(
-            Op::SetXf as u8,
-            &wire::encode_set_xf(b"bx", b"v", 60_000, 1_000),
-        );
-        b.push(Op::Set as u8, &wire::encode_set(b"bs", b"v"));
+        let b = batch_of(&[
+            (Op::SetXf, wire::encode_set_xf(b"bx", b"v", 60_000, 1_000)),
+            (Op::Set, wire::encode_set(b"bs", b"v")),
+        ]);
         assert_eq!(statuses(&run_batch(&cache, b)), [Status::Ok; 2]);
         assert!(cache.get(b"bx").unwrap().early() > 0);
         assert!(cache.get(b"bs").is_some());
@@ -2972,95 +2907,54 @@ mod tests {
     #[test]
     fn batch_mixes_set_and_set_ex() {
         let cache = Cache::for_tests(1 << 20, 1);
-        let mut b = wire::BatchEncoder::new();
-        for (op, body) in [
-            (Op::Set as u8, wire::encode_set(b"plain", b"1")),
-            (Op::SetEx as u8, wire::encode_set_ex(b"short", b"2", 1_000)),
-            (Op::SetEx as u8, wire::encode_set_ex(b"long", b"3", 60_000)),
-            (Op::SetEx as u8, Bytes::from_static(&[0; 9])),
-            (Op::Set as u8, wire::encode_set(b"after", b"4")),
-            (Op::Get as u8, Bytes::from_static(b"short")),
-        ] {
-            b.push(op, &body);
-        }
-        assert_eq!(
-            statuses(&run_batch(&cache, b)),
-            [
-                Status::Ok,
-                Status::Ok,
-                Status::Ok,
-                Status::BadRequest,
-                Status::Ok,
-                Status::Ok
-            ]
-        );
+        let (ok, miss) = (Status::Ok, Status::NotFound);
+        let b = batch_of(&[
+            (Op::Set, wire::encode_set(b"plain", b"1")),
+            (Op::SetEx, wire::encode_set_ex(b"short", b"2", 1_000)),
+            (Op::SetEx, wire::encode_set_ex(b"long", b"3", 60_000)),
+            (Op::SetEx, Bytes::from_static(&[0; 9])),
+            (Op::Set, wire::encode_set(b"after", b"4")),
+            (Op::Get, Bytes::from_static(b"short")),
+        ]);
+        let want = [ok, ok, ok, Status::BadRequest, ok, ok];
+        assert_eq!(statuses(&run_batch(&cache, b)), want);
         cache.advance(2_000);
         let mut b = wire::BatchEncoder::new();
         for k in [&b"plain"[..], b"short", b"long", b"after"] {
             b.get(k);
         }
-        let (ok, miss) = (Status::Ok, Status::NotFound);
         assert_eq!(statuses(&run_batch(&cache, b)), [ok, miss, ok, ok]);
     }
 
     #[test]
     fn dispatch_ping_is_ok_and_ignores_its_body() {
         let cache = Cache::for_tests(1 << 20, 1);
-        assert_eq!(
-            call(&cache, Op::Ping as u8, Bytes::new()),
-            (Status::Ok, Bytes::new())
-        );
-        assert_eq!(
-            call(&cache, Op::Ping as u8, Bytes::from_static(b"anything")),
-            (Status::Ok, Bytes::new())
-        );
+        assert_eq!(call(&cache, Op::Ping, b""), OK);
+        assert_eq!(call(&cache, Op::Ping, b"anything"), OK);
     }
 
     #[test]
     fn dispatch_errors() {
         let cache = Cache::for_tests(1 << 20, 1);
-        assert_eq!(call(&cache, 42, Bytes::new()).0, Status::UnknownOp);
+        assert_eq!(call_raw(&cache, 42, b"").0, Status::UnknownOp);
         // A SET whose key length runs past the body.
-        assert_eq!(
-            call(&cache, Op::Set as u8, Bytes::from_static(&[9, 0, 0, 0, 1])).0,
-            Status::BadRequest
-        );
+        let cut = call(&cache, Op::Set, [9, 0, 0, 0, 1]);
+        assert_eq!(cut.0, Status::BadRequest);
+        let big = call(&cache, Op::Set, wire::encode_set(b"big", &[0; 1 << 20]));
+        assert_eq!(big.0, Status::TooLarge);
+        assert!(cache.get(b"big").is_none());
         // A batch envelope that ends mid-item is refused whole.
-        assert_eq!(
-            call(
-                &cache,
-                Op::Batch as u8,
-                Bytes::from_static(&[1, 0, 0, 0, 1, 0])
-            )
-            .0,
-            Status::BadRequest
-        );
+        let cut = call(&cache, Op::Batch, [1, 0, 0, 0, 1, 0]);
+        assert_eq!(cut.0, Status::BadRequest);
         // A count beyond the item limit is rejected before any work is done.
         let mut huge = Vec::new();
         huge.extend_from_slice(&((wire::MAX_ITEMS + 1) as u32).to_le_bytes());
         huge.resize(4 + wire::HEADER_LEN * (wire::MAX_ITEMS + 1), 0);
-        let (st, msg) = call(&cache, Op::Batch as u8, Bytes::from(huge));
+        let (st, msg) = call(&cache, Op::Batch, huge);
         assert_eq!(st, Status::BadRequest);
-        assert!(
-            std::str::from_utf8(&msg)
-                .unwrap()
-                .contains("exceeds the limit")
-        );
+        let msg = str::from_utf8(&msg).unwrap();
+        assert!(msg.contains("exceeds the limit"), "{msg}");
     }
-
-    #[test]
-    fn oversized_set_is_refused() {
-        let cache = Cache::for_tests(1 << 20, 1);
-        let big = vec![0u8; 1 << 20];
-        let (st, _) = call(&cache, Op::Set as u8, wire::encode_set(b"big", &big));
-        assert_eq!(st, Status::TooLarge);
-        assert!(cache.get(b"big").is_none());
-    }
-
-    use std::os::unix::net::UnixStream;
-    use std::thread::JoinHandle;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpStream;
 
     /// What [`opts`] has a server say it is.
     fn who() -> Identity {
@@ -3118,7 +3012,7 @@ mod tests {
     async fn finishes(t: &JoinHandle<()>, limit: Duration) -> bool {
         let end = Instant::now() + limit;
         while !t.is_finished() && Instant::now() < end {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            sleep(Duration::from_millis(5)).await;
         }
         t.is_finished()
     }
@@ -3272,9 +3166,8 @@ mod tests {
         let path = socket_path("half");
         let mut o = opts();
         o.workers = Workers::with(1, 512);
-        let workers = o.workers.clone();
         let cache = Arc::new(Cache::for_tests(128 << 20, 1));
-        let _s = Server::bind_unix(&path, cache, o)
+        let s = Server::bind_unix(&path, cache, o)
             .map(Server::start)
             .unwrap();
         // Enough clients at once that the worker queues more than 33 buffers,
@@ -3285,7 +3178,7 @@ mod tests {
             while bytes.len() < len {
                 frame(&mut bytes, Op::Get as u8, &[b'k'; 100]);
             }
-            workers.pause(Duration::from_millis(100));
+            s.shared.workers.pause(Duration::from_millis(100));
             let clients: Vec<_> = (0..clients)
                 .map(|_| {
                     let mut c = UnixStream::connect(&path).unwrap();
@@ -3322,17 +3215,11 @@ mod tests {
     #[tokio::test]
     async fn wrong_token_counts_an_auth_failure() {
         let s = server();
-        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
+        let mut c = open(&s).await;
         send(&mut c, Op::Auth, b"wrong").await;
         assert_eq!(reply(&mut c).await.0, Status::Unauthorized);
-        assert_eq!(
-            s.shared
-                .effects
-                .metrics
-                .auth_failures
-                .load(Ordering::Relaxed),
-            1
-        );
+        let failures = &s.shared.effects.metrics.auth_failures;
+        assert_eq!(failures.load(Ordering::Relaxed), 1);
     }
 
     /// PING is an op like any other: before AUTH it is refused and the
@@ -3340,13 +3227,41 @@ mod tests {
     #[tokio::test]
     async fn ping_before_auth_is_unauthorized() {
         let s = server();
-        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
+        let mut c = open(&s).await;
         send(&mut c, Op::Ping, b"").await;
-        let refused = (Status::Unauthorized, b"auth required".to_vec());
+        let refused = (Status::Unauthorized, "auth required".into());
         assert_eq!(reply(&mut c).await, refused);
-        let mut rest = Vec::new();
-        c.read_to_end(&mut rest).await.unwrap();
+        let rest = until_closed(&mut c, SOON).await;
         assert!(rest.is_empty(), "then disconnected");
+    }
+
+    /// Requests that are sent together, and the answers expected.
+    #[derive(Default)]
+    struct Exchange {
+        asked: Vec<u8>,
+        want: Vec<u8>,
+    }
+
+    impl Exchange {
+        fn ask(&mut self, op: Op, body: &[u8], status: Status, answer: &[u8]) {
+            frame(&mut self.asked, op as u8, body);
+            frame(&mut self.want, status as u8, answer);
+        }
+
+        fn set(&mut self, key: &[u8], value: &[u8]) {
+            self.ask(Op::Set, &wire::encode_set(key, value), Status::Ok, b"");
+        }
+
+        fn get(&mut self, key: &[u8], value: &[u8]) {
+            self.ask(Op::Get, key, Status::Ok, value);
+        }
+
+        /// See that these are what comes over `r`.
+        async fn answered(self, mut r: impl AsyncReadExt + Unpin) {
+            let mut got = vec![0; self.want.len()];
+            r.read_exact(&mut got).await.unwrap();
+            assert!(got == self.want, "answers differ");
+        }
     }
 
     /// Requests pipelined in one write, frames split across writes at every
@@ -3358,29 +3273,24 @@ mod tests {
         let s = serve(&cache, opts());
         let c = connect(&s).await;
         let big = vec![3u8; 3 << 20];
-        let mut req = Vec::new();
-        let mut want = Vec::new();
+        let mut x = Exchange::default();
         for i in 0..200u32 {
             let k = i.to_le_bytes();
             let v = if i == 7 { &big[..] } else { &k[..] };
-            let set = wire::encode_set(&k, v);
-            frame(&mut req, Op::Set as u8, &set);
-            frame(&mut req, Op::Get as u8, &k);
-            frame(&mut want, Status::Ok as u8, b"");
-            frame(&mut want, Status::Ok as u8, v);
+            x.set(&k, v);
+            x.get(&k, v);
         }
-        let (mut r, mut w) = c.into_split();
+        let (r, mut w) = c.into_split();
+        let asked = std::mem::take(&mut x.asked);
         let writer = tokio::spawn(async move {
             // Small writes first, a byte at a time, then the rest at once.
-            for b in &req[..300] {
+            for b in &asked[..300] {
                 w.write_all(std::slice::from_ref(b)).await.unwrap();
             }
-            w.write_all(&req[300..]).await.unwrap();
+            w.write_all(&asked[300..]).await.unwrap();
             w
         });
-        let mut got = vec![0u8; want.len()];
-        r.read_exact(&mut got).await.unwrap();
-        assert!(got == want, "answers differ");
+        x.answered(r).await;
         drop(writer.await.unwrap());
     }
 
@@ -3394,100 +3304,64 @@ mod tests {
         let cache = Arc::new(Cache::for_tests(1 << 20, 4));
         let s = serve(&cache, opts());
         let mut c = connect(&s).await;
-        let key = |i: u32| i.to_le_bytes();
-        let mut req = Vec::new();
-        let mut want: Vec<(Status, &[u8])> = Vec::new();
-        for i in 0..40 {
-            frame(
-                &mut req,
-                Op::Set as u8,
-                &wire::encode_set(&key(i), b"first"),
-            );
-            want.push((Status::Ok, b""));
-        }
-        frame(
-            &mut req,
-            Op::Set as u8,
-            &wire::encode_set(&key(3), b"later"),
-        );
-        frame(&mut req, Op::Set as u8, b"\xff");
-        frame(
-            &mut req,
-            Op::SetEx as u8,
-            &wire::encode_set_ex(&key(5), b"brief", 60_000),
-        );
-        frame(
-            &mut req,
-            Op::SetXf as u8,
-            &wire::encode_set_xf(&key(9), b"early", 60_000, 1_000),
-        );
-        frame(
-            &mut req,
-            Op::Set as u8,
-            &wire::encode_set(b"big", &vec![0u8; 2 << 20]),
-        );
-        frame(
-            &mut req,
-            Op::Set as u8,
-            &wire::encode_set(&key(6), b"after"),
-        );
-        want.extend([
-            (Status::Ok, &b""[..]),
-            (Status::BadRequest, b"*"),
-            (Status::Ok, b""),
-            (Status::Ok, b""),
-            (Status::TooLarge, b"*"),
-            (Status::Ok, b""),
+        let key = |i: u32| Bytes::from_owner(i.to_le_bytes());
+        let set = |i, v| wire::encode_set(&key(i), v);
+        let refused = |status| (status, Bytes::from_static(b"*"));
+        let mut asked: Vec<_> = (0..40).map(|i| (Op::Set, set(i, b"first"), OK)).collect();
+        asked.extend([
+            (Op::Set, set(3, b"later"), OK),
+            (
+                Op::Set,
+                Bytes::from_static(b"\xff"),
+                refused(Status::BadRequest),
+            ),
+            (
+                Op::SetEx,
+                wire::encode_set_ex(&key(5), b"brief", 60_000),
+                OK,
+            ),
+            (
+                Op::SetXf,
+                wire::encode_set_xf(&key(9), b"early", 60_000, 1_000),
+                OK,
+            ),
+            (
+                Op::Set,
+                wire::encode_set(b"big", &vec![0u8; 2 << 20]),
+                refused(Status::TooLarge),
+            ),
+            (Op::Set, set(6, b"after"), OK),
+            (Op::Del, key(0), OK),
+            (Op::Del, key(1), OK),
+            (Op::Del, key(2), OK),
+            (Op::Del, key(1), MISS),
+            (Op::Del, key(99), MISS),
+            (Op::Del, key(7), OK),
+            // A run of GETDELs answers each with its value, a key taken twice
+            // once.
+            (Op::GetDel, key(10), ok(b"first")),
+            (Op::GetDel, key(11), ok(b"first")),
+            (Op::GetDel, key(10), MISS),
+            (Op::GetDel, key(99), MISS),
+            (Op::GetDel, key(12), ok(b"first")),
+            (Op::Get, key(10), MISS),
+            (Op::Get, key(3), ok(b"later")),
+            (Op::Get, key(5), ok(b"brief")),
+            (Op::Get, key(6), ok(b"after")),
+            (Op::Get, key(1), MISS),
+            (Op::Get, key(8), ok(b"first")),
         ]);
-        for (i, found) in [
-            (0, true),
-            (1, true),
-            (2, true),
-            (1, false),
-            (99, false),
-            (7, true),
-        ] {
-            frame(&mut req, Op::Del as u8, &key(i));
-            want.push((if found { Status::Ok } else { Status::NotFound }, b""));
-        }
-        // A run of GETDELs answers each with its value, a key taken twice
-        // once.
-        for (i, v) in [
-            (10, &b"first"[..]),
-            (11, b"first"),
-            (10, b""),
-            (99, b""),
-            (12, b"first"),
-        ] {
-            frame(&mut req, Op::GetDel as u8, &key(i));
-            want.push(if v.is_empty() {
-                (Status::NotFound, v)
-            } else {
-                (Status::Ok, v)
-            });
-        }
-        for (i, v) in [
-            (10, &b""[..]),
-            (3, &b"later"[..]),
-            (5, b"brief"),
-            (6, b"after"),
-            (1, b""),
-            (8, b"first"),
-        ] {
-            frame(&mut req, Op::Get as u8, &key(i));
-            want.push(if v.is_empty() {
-                (Status::NotFound, v)
-            } else {
-                (Status::Ok, v)
-            });
+        let mut req = Vec::new();
+        for (op, body, _) in &asked {
+            frame(&mut req, *op as u8, body);
         }
         c.write_all(&req).await.unwrap();
-        for (i, (status, body)) in want.into_iter().enumerate() {
-            let (st, got) = reply(&mut c).await;
-
-            assert_eq!(st, status, "frame {i}");
-            if body != b"*" {
-                assert_eq!(got, body, "frame {i}");
+        for (i, (op, _, want)) in asked.iter().enumerate() {
+            let got = reply(&mut c).await;
+            assert_eq!(got.0, want.0, "frame {i}, {op:?}");
+            // Refused with some message.
+            if want.1 != "*" {
+                assert_eq!(got.1, want.1, "frame {i}, {op:?}");
             }
         }
         assert_eq!(cache.len(), 40 - 4 - 3);
@@ -3508,53 +3382,36 @@ mod tests {
         for _ in 0..20 {
             frame(&mut refused, Op::Get as u8, b"k");
         }
-        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
+        let mut c = open(&s).await;
         c.write_all(&refused).await.unwrap();
-        let mut rest = Vec::new();
-        c.read_to_end(&mut rest).await.unwrap();
-        assert_eq!(
-            wire::decode_header(rest.first_chunk().unwrap()).0,
-            Status::Unauthorized as u8
-        );
-        assert_eq!(&rest[wire::HEADER_LEN..], b"auth required");
+        let mut want = Vec::new();
+        frame(&mut want, Status::Unauthorized as u8, b"auth required");
+        assert_eq!(until_closed(&mut c, SOON).await, want);
 
-        let (mut req, mut want) = (Vec::new(), Vec::new());
+        let mut x = Exchange::default();
         // Twice: the second is no error, and answered alike.
         for _ in 0..2 {
-            frame(&mut req, Op::Auth as u8, b"t");
-            frame(&mut want, Status::Ok as u8, &who().encode());
+            x.ask(Op::Auth, b"t", Status::Ok, &who().encode());
         }
         for i in 0..40u32 {
-            let k = (i % 7).to_le_bytes();
+            let key = |i: u32| (i % 7).to_le_bytes();
             let v = i.to_le_bytes();
             match i % 4 {
                 0 => {
-                    frame(&mut req, Op::Set as u8, &wire::encode_set(&k, &v));
-                    frame(&mut want, Status::Ok as u8, b"");
-                    frame(&mut req, Op::Get as u8, &k);
-                    frame(&mut want, Status::Ok as u8, &v);
+                    x.set(&key(i), &v);
+                    x.get(&key(i), &v);
                 }
-                1 => {
-                    frame(&mut req, Op::Get as u8, b"absent");
-                    frame(&mut want, Status::NotFound as u8, b"");
-                }
-                2 => {
-                    frame(&mut req, Op::Del as u8, b"never set");
-                    frame(&mut want, Status::NotFound as u8, b"");
-                }
+                1 => x.ask(Op::Get, b"absent", Status::NotFound, b""),
+                2 => x.ask(Op::Del, b"never set", Status::NotFound, b""),
                 _ => {
-                    frame(&mut req, Op::Del as u8, &(((i - 3) % 7).to_le_bytes()));
-                    frame(&mut want, Status::Ok as u8, b"");
-                    frame(&mut req, Op::Get as u8, &(((i - 3) % 7).to_le_bytes()));
-                    frame(&mut want, Status::NotFound as u8, b"");
+                    x.ask(Op::Del, &key(i - 3), Status::Ok, b"");
+                    x.ask(Op::Get, &key(i - 3), Status::NotFound, b"");
                 }
             }
         }
-        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
-        c.write_all(&req).await.unwrap();
-        let mut got = vec![0u8; want.len()];
-        c.read_exact(&mut got).await.unwrap();
-        assert!(got == want, "answers differ");
+        let mut c = open(&s).await;
+        c.write_all(&x.asked).await.unwrap();
+        x.answered(c).await;
     }
 
     /// A large value is received straight into the entry that stores it,
@@ -3565,77 +3422,58 @@ mod tests {
     #[tokio::test]
     async fn large_values_are_received_straight_where_they_go() {
         let cache = Arc::new(Cache::for_tests(8 << 20, 1));
-        let opts = opts();
-        let workers = opts.workers.clone();
-        let s = serve(&cache, opts);
+        let s = serve(&cache, opts());
         let c = connect(&s).await;
         let a: Vec<u8> = (0..3u32 << 20).map(|i| (i % 253) as u8).collect();
         let b = vec![9u8; 1 << 20];
-        let x: Vec<u8> = (0..200u32 << 10).map(|i| (i % 241) as u8).collect();
+        let v: Vec<u8> = (0..200u32 << 10).map(|i| (i % 241) as u8).collect();
         let huge = vec![1u8; 9 << 20];
         let refused = Cache::for_tests(8 << 20, 1)
             .vacant(b"z", huge.len(), 0)
             .unwrap_err()
             .to_string();
-        let mut req = Vec::new();
-        let mut want = Vec::new();
-        let set = |req: &mut Vec<u8>, want: &mut Vec<u8>, k: &[u8], v: &[u8]| {
-            let set = wire::encode_set(k, v);
-            frame(req, Op::Set as u8, &set);
-            frame(want, Status::Ok as u8, b"");
-        };
-        let get = |req: &mut Vec<u8>, want: &mut Vec<u8>, k: &[u8], v: &[u8]| {
-            frame(req, Op::Get as u8, k);
-            frame(want, Status::Ok as u8, v);
-        };
-        set(&mut req, &mut want, b"a", &a);
+        let mut x = Exchange::default();
+        x.set(b"a", &a);
         for i in 0..20u8 {
-            set(&mut req, &mut want, &[i], &[i; 3]);
-            get(&mut req, &mut want, &[i], &[i; 3]);
+            x.set(&[i], &[i; 3]);
+            x.get(&[i], &[i; 3]);
         }
-        let setex = wire::encode_set_ex(b"x", &x, 60_000);
-        frame(&mut req, Op::SetEx as u8, &setex);
-        frame(&mut want, Status::Ok as u8, b"");
-        let setxf = wire::encode_set_xf(b"y", &x, 60_000, 1_000);
-        frame(&mut req, Op::SetXf as u8, &setxf);
-        frame(&mut want, Status::Ok as u8, b"");
-        set(&mut req, &mut want, b"z", b"old");
+        let setex = wire::encode_set_ex(b"x", &v, 60_000);
+        x.ask(Op::SetEx, &setex, Status::Ok, b"");
+        let setxf = wire::encode_set_xf(b"y", &v, 60_000, 1_000);
+        x.ask(Op::SetXf, &setxf, Status::Ok, b"");
+        x.set(b"z", b"old");
         let z = wire::encode_set(b"z", &huge);
-        frame(&mut req, Op::Set as u8, &z);
-        want.extend_from_slice(&wire::encode_header(Status::TooLarge as u8, refused.len()));
-        want.extend_from_slice(refused.as_bytes());
-        set(&mut req, &mut want, b"b", &b);
-        get(&mut req, &mut want, b"a", &a);
-        get(&mut req, &mut want, b"x", &x);
-        get(&mut req, &mut want, b"y", &x);
-        get(&mut req, &mut want, b"b", &b);
-        let (mut r, mut w) = c.into_split();
+        x.ask(Op::Set, &z, Status::TooLarge, refused.as_bytes());
+        x.set(b"b", &b);
+        for (key, value) in [(b"a", &a), (b"x", &v), (b"y", &v), (b"b", &b)] {
+            x.get(key, value);
+        }
+        let (r, mut w) = c.into_split();
+        let asked = std::mem::take(&mut x.asked);
         let writer = tokio::spawn(async move {
-            for piece in req.chunks(100 << 10) {
+            for piece in asked.chunks(100 << 10) {
                 w.write_all(piece).await.unwrap();
-                tokio::time::sleep(Duration::from_millis(2)).await;
+                sleep(Duration::from_millis(2)).await;
             }
             w
         });
-        let mut got = vec![0u8; want.len()];
-        r.read_exact(&mut got).await.unwrap();
-        assert!(got == want, "answers differ");
+        x.answered(r).await;
         drop(writer.await.unwrap());
-        let direct = workers.probe().direct_received.load(Ordering::Relaxed);
+        let probe = s.shared.workers.probe();
+        let direct = probe.direct_received.load(Ordering::Relaxed);
         assert!(direct >= 3 << 20, "only {direct} bytes received directly");
-        let filled = workers.probe().values_filled.load(Ordering::Relaxed);
+        let filled = probe.values_filled.load(Ordering::Relaxed);
         assert!(filled >= 3, "only {filled} values received where they go");
         assert!(cache.get(b"z").is_none());
-        assert!(
-            cache.get(b"x").unwrap().deadline() != 0,
-            "SETEX keeps its TTL"
-        );
+        let x = cache.get(b"x").unwrap();
+        assert!(x.deadline() != 0, "SETEX keeps its TTL");
+        assert_eq!(x.early(), 0);
         let y = cache.get(b"y").unwrap();
         assert!(
             y.deadline() != 0 && y.early() != 0,
             "SETXF keeps its window"
         );
-        assert_eq!(cache.get(b"x").unwrap().early(), 0);
     }
 
     /// A peer that goes away halfway through a large value stores nothing,
@@ -3650,44 +3488,90 @@ mod tests {
             .await
             .unwrap();
         c.write_all(&set[..set.len() / 2]).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        sleep(Duration::from_millis(50)).await;
         drop(c);
         let mut c = connect(&s).await;
         send(&mut c, Op::Get, b"k").await;
-        assert_eq!(reply(&mut c).await, (Status::NotFound, vec![]));
+        assert_eq!(reply(&mut c).await, MISS);
         assert!(cache.get(b"k").is_none());
     }
 
-    /// A peer that sends a batch and then never reads its reply is closed
-    /// by the idle timeout too, so it cannot pin a connection slot.
+    /// A peer that sends a batch and then never reads its reply is closed by
+    /// the idle timeout too, so it cannot pin a connection slot. So is one
+    /// that goes on with an oversized frame, which the server refuses and
+    /// closes on once that reply is out.
     #[tokio::test]
-    async fn stalled_reader_is_closed_after_the_timeout() {
-        let cache = Arc::new(Cache::for_tests(64 << 20, 1));
-        let opts = opts().idle_timeout(Some(Duration::from_millis(200)));
-        let s = serve(&cache, opts);
-        let mut c = connect(&s).await;
-        let big = vec![7u8; 4 << 20];
-        let set = wire::encode_set(b"k", &big);
-        send(&mut c, Op::Set, &set).await;
-        assert_eq!(reply(&mut c).await, (Status::Ok, vec![]));
-        // 15 × 4 MiB stays under the response cap but far above what the
-        // socket buffers can absorb unread.
-        let mut get = wire::BatchEncoder::new();
-        for _ in 0..15 {
-            get.get(b"k");
+    async fn a_stalled_reader_is_closed_after_the_timeout() {
+        let oversized = wire::encode_header(Op::Get as u8, MAX_FRAME + 1);
+        for then in [&b""[..], &oversized] {
+            let cache = Arc::new(Cache::for_tests(64 << 20, 1));
+            let s = serve(
+                &cache,
+                opts().idle_timeout(Some(Duration::from_millis(200))),
+            );
+            let mut c = connect(&s).await;
+            let big = vec![7u8; 4 << 20];
+            send(&mut c, Op::Set, &wire::encode_set(b"k", &big)).await;
+            assert_eq!(reply(&mut c).await, OK);
+            // 15 × 4 MiB stays under the response cap but far above what the
+            // socket buffers can absorb unread.
+            let gets = vec![(Op::Get, Bytes::from_static(b"k")); 15];
+            let mut req = Vec::new();
+            frame(&mut req, Op::Batch as u8, &batch_of(&gets).finish());
+            req.extend_from_slice(then);
+            c.write_all(&req).await.unwrap();
+            // Do not read for a while: the server's flush blocks on our full
+            // receive buffer, gives up, and closes. Draining afterwards must
+            // then end well short of the full 60 MiB reply.
+            sleep(Duration::from_millis(600)).await;
+            let mut drained = Vec::new();
+            let n = timeout(SOON, c.read_to_end(&mut drained))
+                .await
+                .unwrap_or_else(|_| panic!("not closed by the server, {then:?}"))
+                .unwrap_or(drained.len());
+            assert!(n < 15 * big.len(), "reply was not cut: {n} bytes, {then:?}");
         }
-        let get = get.finish();
-        send(&mut c, Op::Batch, &get).await;
-        // Do not read for a while: the server's flush blocks on our full
-        // receive buffer, gives up, and closes. Draining afterwards must
-        // then end well short of the full 60 MiB reply.
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        let mut drained = Vec::new();
-        let n = tokio::time::timeout(Duration::from_secs(5), c.read_to_end(&mut drained))
-            .await
-            .expect("closed by the server")
-            .unwrap_or(drained.len());
-        assert!(n < 15 * big.len(), "reply was not cut short: {n} bytes");
+    }
+
+    /// A connection is closed on a frame that is refused once its last answers
+    /// are out. A peer that does not read them holds that up no longer than the
+    /// idle timeout, or the AUTH one if there is none.
+    #[tokio::test]
+    async fn the_last_flush_before_a_refused_connection_closes_is_bounded() {
+        const LIMIT: Duration = Duration::from_millis(500);
+        // Less than `MAX_OUT`, so that the server comes to the refused frame
+        // before it sends any of this, and more than a Unix socket holds
+        // unread (a TCP one may grow to hold it all).
+        let value = vec![7u8; MAX_OUT - 1024];
+        let mut req = Vec::new();
+        frame(&mut req, Op::Auth as u8, b"t");
+        frame(&mut req, Op::Get as u8, b"k");
+        req.extend_from_slice(&wire::encode_header(Op::Get as u8, MAX_FRAME + 1));
+        for (which, opts) in [
+            ("an idle timeout", opts().idle_timeout(Some(LIMIT))),
+            ("none", opts().idle_timeout(None).auth_timeout(LIMIT)),
+        ] {
+            let cache = Arc::new(Cache::for_tests(16 << 20, 1));
+            cache.set(b"k", &value).unwrap();
+            let path = socket_path("refused");
+            let _s = Server::bind_unix(&path, cache, opts).unwrap().start();
+            let mut c = tokio::net::UnixStream::connect(&path).await.unwrap();
+            let start = Instant::now();
+            c.write_all(&req).await.unwrap();
+            // Seen without a read, which would let the server go on.
+            let closed = async {
+                while !c.ready(Interest::READABLE).await.unwrap().is_read_closed() {
+                    sleep(Duration::from_millis(5)).await;
+                }
+            };
+            let closed = timeout(SOON, closed).await;
+            closed.unwrap_or_else(|_| panic!("{which}: still open"));
+            let took = start.elapsed();
+            assert!(
+                took >= LIMIT - Duration::from_millis(50),
+                "{which}: {took:?}"
+            );
+        }
     }
 
     /// An answer that takes longer than the idle timeout to read is not cut
@@ -3709,45 +3593,13 @@ mod tests {
             if let Err(e) = c.read_exact(&mut part).await {
                 panic!("cut after {i} of 40 MiB, {:?}: {e}", start.elapsed());
             }
-            tokio::time::sleep(IDLE / 10).await;
+            sleep(IDLE / 10).await;
             send(&mut c, Op::Ping, b"").await;
         }
         assert!(start.elapsed() > 3 * IDLE);
         for _ in 0..40 {
-            assert_eq!(reply(&mut c).await, (Status::Ok, vec![]));
+            assert_eq!(reply(&mut c).await, OK);
         }
-    }
-
-    /// The reply flushed before a refusing close is under the idle timeout
-    /// too: a peer that sends an oversized frame and stops reading does not
-    /// keep the connection open.
-    #[tokio::test]
-    async fn closing_flush_is_bounded_by_the_timeout() {
-        let cache = Arc::new(Cache::for_tests(64 << 20, 1));
-        let opts = opts().idle_timeout(Some(Duration::from_millis(200)));
-        let s = serve(&cache, opts);
-        let mut c = connect(&s).await;
-        let big = vec![7u8; 4 << 20];
-        let set = wire::encode_set(b"k", &big);
-        send(&mut c, Op::Set, &set).await;
-        assert_eq!(reply(&mut c).await, (Status::Ok, vec![]));
-        // A 60 MiB reply, then a frame the server refuses and closes on.
-        let mut get = wire::BatchEncoder::new();
-        for _ in 0..15 {
-            get.get(b"k");
-        }
-        let get = get.finish();
-        let mut req = Vec::new();
-        frame(&mut req, Op::Batch as u8, &get);
-        req.extend_from_slice(&wire::encode_header(Op::Get as u8, MAX_FRAME + 1));
-        c.write_all(&req).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        let mut drained = Vec::new();
-        let n = tokio::time::timeout(Duration::from_secs(5), c.read_to_end(&mut drained))
-            .await
-            .expect("closed by the server")
-            .unwrap_or(drained.len());
-        assert!(n < 15 * big.len(), "reply was not cut short: {n} bytes");
     }
 
     /// A large value the cache took the start of is checked again once
@@ -3770,7 +3622,7 @@ mod tests {
         let (head, rest) = req.split_at(1 << 20);
         c.write_all(head).await.unwrap();
         // Time for the server to start receiving it into its entry.
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        sleep(Duration::from_millis(200)).await;
         cache.rebalance();
         c.write_all(rest).await.unwrap();
         let (status, _) = reply(&mut c).await;
@@ -3781,25 +3633,28 @@ mod tests {
     }
 
     /// Append a frame of `tag`, an op or a status, to `out`.
-    fn frame(out: &mut Vec<u8>, tag: u8, body: &[u8]) {
+    pub(crate) fn frame(out: &mut Vec<u8>, tag: u8, body: &[u8]) {
         out.extend_from_slice(&wire::encode_header(tag, body.len()));
         out.extend_from_slice(body);
     }
 
-    async fn send(c: &mut (impl AsyncWriteExt + Unpin), op: Op, body: &[u8]) {
+    pub(crate) async fn send(c: &mut (impl AsyncWriteExt + Unpin), op: Op, body: &[u8]) {
         let mut req = Vec::new();
         frame(&mut req, op as u8, body);
         c.write_all(&req).await.unwrap();
+        // A TLS stream may keep the last records of a write until it is
+        // flushed (see `FrameWriter::flush`).
+        c.flush().await.unwrap();
     }
 
     /// The next answer: its status and body.
-    async fn reply(c: &mut (impl AsyncReadExt + Unpin)) -> (Status, Vec<u8>) {
+    pub(crate) async fn reply(c: &mut (impl AsyncReadExt + Unpin)) -> (Status, Bytes) {
         let mut hdr = [0u8; wire::HEADER_LEN];
         c.read_exact(&mut hdr).await.unwrap();
         let (status, len) = wire::decode_header(&hdr);
         let mut body = vec![0u8; len];
         c.read_exact(&mut body).await.unwrap();
-        (Status::from_u8(status).unwrap(), body)
+        (Status::from_u8(status).unwrap(), body.into())
     }
 
     async fn auth(c: &mut (impl AsyncReadExt + AsyncWriteExt + Unpin)) {
@@ -3811,24 +3666,40 @@ mod tests {
         assert_eq!((status, got), (Status::Ok, Identity { has_log, ..who() }));
     }
 
+    /// A connection to `s` before its AUTH.
+    pub(crate) async fn open(s: &Running) -> TcpStream {
+        TcpStream::connect(s.local_addr()).await.unwrap()
+    }
+
     /// A connection to `s` past its AUTH.
     async fn connect(s: &Running) -> TcpStream {
-        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
+        let mut c = open(s).await;
         auth(&mut c).await;
         c
     }
 
-    /// The same over TLS, before its AUTH.
-    async fn connect_tls(s: &Running) -> tokio_rustls::client::TlsStream<TcpStream> {
-        let (connector, name) = crate::tls::testing::client();
-        let tcp = TcpStream::connect(s.local_addr()).await.unwrap();
-        connector.connect(name, tcp).await.unwrap()
+    /// End `c` with an RST rather than a FIN.
+    fn reset(c: TcpStream) {
+        let linger = socket2::SockRef::from(&c).set_linger(Some(Duration::ZERO));
+        linger.unwrap();
     }
 
+    /// A connection to `s` over TLS, before its AUTH.
+    async fn connect_tls(s: &Running) -> tokio_rustls::client::TlsStream<TcpStream> {
+        let (connector, name) = testing::client();
+        connector.connect(name, open(s).await).await.unwrap()
+    }
+
+    /// Long enough for what is to happen at once.
+    pub(crate) const SOON: Duration = Duration::from_secs(5);
+
     /// What `c` still gets until the server closes it, within `limit`.
-    async fn until_closed(c: &mut TcpStream, limit: Duration) -> Vec<u8> {
+    pub(crate) async fn until_closed(
+        c: &mut (impl AsyncReadExt + Unpin),
+        limit: Duration,
+    ) -> Vec<u8> {
         let mut rest = Vec::new();
-        tokio::time::timeout(limit, c.read_to_end(&mut rest))
+        timeout(limit, c.read_to_end(&mut rest))
             .await
             .expect("closed by the server")
             .unwrap();
@@ -3844,16 +3715,15 @@ mod tests {
         let s = server_with(o);
         let mut conns = Vec::new();
         for _ in 0..5 {
-            let c = connect(&s).await;
-            conns.push(c);
+            conns.push(connect(&s).await);
         }
         assert_eq!(s.open_connections(), 5);
         let run = shut_down(s);
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        sleep(Duration::from_millis(50)).await;
         assert!(!run.is_finished(), "open connections are drained first");
         drop(conns);
         assert!(
-            finishes(&run, Duration::from_secs(5)).await,
+            finishes(&run, SOON).await,
             "drain ends once the connections close"
         );
         assert_eq!(limit.open(), 0);
@@ -3879,24 +3749,19 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(reply(&mut c).await.0, Status::TooLarge);
-        let mut rest = Vec::new();
-        c.read_to_end(&mut rest).await.unwrap();
+        let rest = until_closed(&mut c, SOON).await;
         assert!(rest.is_empty(), "then disconnected");
     }
 
     #[tokio::test]
     async fn reset_connection_is_reported_not_fatal() {
         let s = server();
-        let addr = s.local_addr();
-        let c = TcpStream::connect(addr).await.unwrap();
-        socket2::SockRef::from(&c)
-            .set_linger(Some(Duration::ZERO))
-            .unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        drop(c); // RST rather than FIN
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let c = open(&s).await;
+        sleep(Duration::from_millis(50)).await;
+        reset(c);
+        sleep(Duration::from_millis(50)).await;
         // The server is still accepting.
-        let (st, _) = call(&s.shared.cache, Op::Get as u8, Bytes::from_static(b"k"));
+        let (st, _) = call(&s.shared.cache, Op::Get, b"k");
         assert_eq!(st, Status::NotFound);
         let mut c = connect(&s).await;
         send(&mut c, Op::Set, b"").await;
@@ -3914,21 +3779,17 @@ mod tests {
     async fn a_reset_behind_queued_data_is_noticed() {
         let mut o = opts();
         o.workers = Workers::with(4, 512);
-        let workers = o.workers.clone();
         let s = server_with(o);
         let mut c = connect(&s).await;
-        workers.pause(Duration::from_millis(300));
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        s.shared.workers.pause(Duration::from_millis(300));
+        sleep(Duration::from_millis(50)).await;
         let mut req = wire::encode_header(Op::Set as u8, 1 << 20).to_vec();
         req.resize(48 << 10, 7);
         c.write_all(&req).await.unwrap();
-        socket2::SockRef::from(&c)
-            .set_linger(Some(Duration::ZERO))
-            .unwrap();
-        drop(c); // RST, behind the data
+        reset(c);
         let end = Instant::now() + Duration::from_secs(3);
         while s.open_connections() != 0 && Instant::now() < end {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(s.open_connections(), 0, "the reset one is gone");
     }
@@ -3945,8 +3806,7 @@ mod tests {
         // Dealt out in turn: the last one is on the busy one's worker.
         let mut others = Vec::new();
         for _ in 0..workers {
-            let c = connect(&s).await;
-            others.push(c);
+            others.push(connect(&s).await);
         }
         let c = others.last_mut().expect("a worker");
         let busy = busy.into_std().unwrap();
@@ -3957,14 +3817,8 @@ mod tests {
             let pings = wire::encode_header(Op::Ping as u8, 0).repeat(200_000);
             while std::io::Write::write_all(&mut w, &pings).is_ok() {}
         });
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let served = tokio::time::timeout(Duration::from_secs(10), async {
-            for _ in 0..200 {
-                send(c, Op::Ping, b"").await;
-                assert_eq!(reply(c).await.0, Status::Ok);
-            }
-        })
-        .await;
+        sleep(Duration::from_millis(100)).await;
+        let served = timeout(Duration::from_secs(10), async { pings(c, 200).await }).await;
         busy.shutdown(std::net::Shutdown::Both).unwrap();
         writes.join().unwrap();
         let _ = reads.join().unwrap();
@@ -3982,7 +3836,6 @@ mod tests {
     async fn pings(c: &mut (impl AsyncReadExt + AsyncWriteExt + Unpin), n: u32) {
         for _ in 0..n {
             send(c, Op::Ping, b"").await;
-            c.flush().await.unwrap();
             assert_eq!(reply(c).await.0, Status::Ok);
         }
     }
@@ -4014,7 +3867,7 @@ mod tests {
                 while w.write_all(&pings).is_ok() {}
             }));
         }
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        sleep(Duration::from_millis(300)).await;
         let before = answered.load(Ordering::Relaxed);
         pings(&mut c, 20).await;
         let n = answered.load(Ordering::Relaxed) - before;
@@ -4055,8 +3908,8 @@ mod tests {
                 })
             })
             .collect();
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let served = tokio::time::timeout(Duration::from_secs(10), pings(&mut c, 50)).await;
+        sleep(Duration::from_millis(500)).await;
+        let served = timeout(Duration::from_secs(10), pings(&mut c, 50)).await;
         stop.store(true, Ordering::Relaxed);
         // Those still connected would wait for their turn as well.
         drop(s);
@@ -4068,7 +3921,7 @@ mod tests {
 
     /// A client's first message of a TLS handshake.
     fn client_hello() -> Vec<u8> {
-        let (connector, name) = crate::tls::testing::client();
+        let (connector, name) = testing::client();
         let mut tls = rustls::ClientConnection::new(connector.config().clone(), name).unwrap();
         let mut hello = Vec::new();
         tls.write_tls(&mut hello).unwrap();
@@ -4080,7 +3933,7 @@ mod tests {
     #[tokio::test]
     async fn a_burst_of_handshakes_is_answered_between_other_requests() {
         use std::io::Write;
-        let s = on_one_worker(Some(crate::tls::testing::server()));
+        let s = on_one_worker(Some(testing::server()));
         let mut c = connect_tls(&s).await;
         auth(&mut c).await;
         let hello = client_hello();
@@ -4094,11 +3947,11 @@ mod tests {
             })
             .collect();
         while s.open_connections() <= peers.len() {
-            tokio::time::sleep(Duration::from_millis(1)).await;
+            sleep(Duration::from_millis(1)).await;
         }
         // The worker finds them all, and the ping behind them, at once.
         s.shared.workers.pause(Duration::from_millis(300));
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        sleep(Duration::from_millis(100)).await;
         for mut p in &peers {
             p.write_all(&hello[1..]).unwrap();
         }
@@ -4107,7 +3960,7 @@ mod tests {
         let n = peers.iter().filter(answered).count();
         assert!(n < peers.len() / 2, "{n} were answered first");
         while peers.iter().filter(answered).count() < peers.len() {
-            tokio::time::sleep(Duration::from_millis(1)).await;
+            sleep(Duration::from_millis(1)).await;
         }
     }
 
@@ -4118,18 +3971,18 @@ mod tests {
     async fn a_resumed_session_without_a_key_exchange_is_served() {
         let tls12 = [&rustls::version::TLS12];
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let cert = crate::tls::testing::server().cert_resolver.clone();
+        let cert = testing::server().cert_resolver.clone();
         let server = rustls::ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&tls12)
             .unwrap()
             .with_no_client_auth()
             .with_cert_resolver(cert);
         let s = on_one_worker(Some(Arc::new(server)));
-        let (connector, name) = crate::tls::testing::client();
+        let (connector, name) = testing::client();
         let value = vec![7; 256 << 10];
         for resumed in [false, true] {
-            let tcp = TcpStream::connect(s.local_addr()).await.unwrap();
-            let mut c = connector.connect(name.clone(), tcp).await.unwrap();
+            let c = connector.connect(name.clone(), open(&s).await);
+            let mut c = c.await.unwrap();
             let kind = c.get_ref().1.handshake_kind();
             let is = kind == Some(rustls::HandshakeKind::Resumed);
             assert_eq!(is, resumed, "{kind:?}");
@@ -4139,44 +3992,52 @@ mod tests {
             for _ in 0..64 {
                 send(&mut c, Op::Get, b"k").await;
             }
-            c.flush().await.unwrap();
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            sleep(Duration::from_millis(100)).await;
             // The worker finds the ping, and behind it that the peer took a
             // part of the answers, at once.
             s.shared.workers.pause(Duration::from_millis(300));
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            sleep(Duration::from_millis(100)).await;
             send(&mut c, Op::Ping, b"").await;
-            c.flush().await.unwrap();
             let answers = async {
                 for _ in 0..64 {
-                    assert_eq!(reply(&mut c).await, (Status::Ok, value.clone()));
+                    assert_eq!(reply(&mut c).await, ok(&value));
                 }
                 assert_eq!(reply(&mut c).await.0, Status::Ok);
             };
-            let answered = tokio::time::timeout(Duration::from_secs(20), answers).await;
+            let answered = timeout(Duration::from_secs(20), answers).await;
             answered.unwrap_or_else(|_| panic!("resumed: {resumed}"));
         }
     }
 
     /// The cap is fixed from accept; trickling bytes does not extend it,
-    /// and no idle timeout (here: none at all) softens it.
+    /// and no idle timeout (here: none at all) softens it. A TLS handshake
+    /// is under it too.
     #[tokio::test]
     async fn unauthenticated_connection_is_cut_at_the_hard_cap() {
         let cap = Duration::from_millis(500);
-        let s = server_with(opts().idle_timeout(None).auth_timeout(cap));
-        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
-        let start = Instant::now();
-        // Half an AUTH header, a byte at a time: never a complete frame.
-        for b in [Op::Auth as u8, 1] {
-            tokio::time::sleep(cap / 4).await;
-            c.write_all(&[b]).await.unwrap();
+        // Half an AUTH header, and the first byte of a handshake record: never
+        // a complete frame, or ClientHello.
+        for (tls, bytes) in [
+            (None, &[Op::Auth as u8, 1][..]),
+            (Some(testing::server()), &[0x16]),
+        ] {
+            let which = if tls.is_some() { "tls" } else { "plain" };
+            let opts = opts().idle_timeout(None).auth_timeout(cap).tls(tls);
+            let s = server_with(opts);
+            let mut c = open(&s).await;
+            // The first byte has it accepted (`TCP_DEFER_ACCEPT`).
+            c.write_all(&bytes[..1]).await.unwrap();
+            let start = Instant::now();
+            for b in &bytes[1..] {
+                sleep(cap / 4).await;
+                c.write_all(&[*b]).await.unwrap();
+            }
+            let cut = timeout(cap * 4, c.read(&mut [0])).await;
+            let n = cut.unwrap_or_else(|_| panic!("{which}: not cut"));
+            assert_eq!(n.unwrap(), 0, "{which}: a reply to incomplete input");
+            let took = start.elapsed();
+            assert!(took >= cap - Duration::from_millis(50), "{which}: {took:?}");
         }
-        let rest = until_closed(&mut c, cap * 4).await;
-        assert!(rest.is_empty(), "no reply to an incomplete frame");
-        assert!(
-            start.elapsed() >= cap - Duration::from_millis(50),
-            "cut early"
-        );
     }
 
     /// Connections that come and go leave stale entries in a worker's
@@ -4190,7 +4051,7 @@ mod tests {
         // Each sends a first byte, or the listener would not hand it over
         // yet (`TCP_DEFER_ACCEPT`).
         let open = || async {
-            let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
+            let mut c = open(&s).await;
             c.write_all(&[Op::Auth as u8]).await.unwrap();
             c
         };
@@ -4198,7 +4059,7 @@ mod tests {
             for _ in 0..8 {
                 drop(open().await);
             }
-            tokio::time::sleep(Duration::from_millis(30)).await;
+            sleep(Duration::from_millis(30)).await;
             for _ in 0..4 {
                 kept.push(open().await);
             }
@@ -4213,7 +4074,7 @@ mod tests {
         let s = server_with(opts().idle_timeout(Some(Duration::from_millis(200))));
         let mut c = connect(&s).await;
         let start = Instant::now();
-        let rest = until_closed(&mut c, Duration::from_secs(5)).await;
+        let rest = until_closed(&mut c, SOON).await;
         assert!(rest.is_empty());
         assert!(start.elapsed() >= Duration::from_millis(150), "not before");
     }
@@ -4225,34 +4086,25 @@ mod tests {
         let s = server_with(opts().idle_timeout(Some(Duration::from_millis(300))));
         let mut c = connect(&s).await;
         for _ in 0..8 {
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            sleep(Duration::from_millis(100)).await;
             send(&mut c, Op::Ping, b"").await;
-            assert_eq!(reply(&mut c).await, (Status::Ok, vec![]));
+            assert_eq!(reply(&mut c).await, OK);
         }
     }
 
     #[tokio::test]
     async fn connections_over_the_limit_wait_for_a_slot() {
         let s = server_with(opts().max_connections(NonZeroUsize::MIN));
-        let addr = s.local_addr();
         let first = connect(&s).await;
         assert_eq!(s.open_connections(), 1);
         // The second lands in the backlog: connected, but nobody answers.
-        let mut second = TcpStream::connect(addr).await.unwrap();
+        let mut second = open(&s).await;
         send(&mut second, Op::Auth, b"t").await;
-        let mut hdr = [0u8; wire::HEADER_LEN];
-        assert!(
-            tokio::time::timeout(Duration::from_millis(300), second.read_exact(&mut hdr))
-                .await
-                .is_err(),
-            "served while the limit is reached"
-        );
+        let early = timeout(Duration::from_millis(300), reply(&mut second)).await;
+        assert!(early.is_err(), "served while the limit is reached");
         drop(first);
-        tokio::time::timeout(Duration::from_secs(5), second.read_exact(&mut hdr))
-            .await
-            .expect("served once a slot frees up")
-            .unwrap();
-        assert_eq!(wire::decode_header(&hdr).0, Status::Ok as u8);
+        let served = timeout(SOON, reply(&mut second)).await;
+        assert_eq!(served.expect("served once a slot frees up").0, Status::Ok);
         assert_eq!(s.open_connections(), 1);
     }
 
@@ -4261,35 +4113,27 @@ mod tests {
     #[tokio::test]
     async fn a_silent_connection_takes_no_slot() {
         let s = server_with(opts().max_connections(NonZeroUsize::MIN));
-        let addr = s.local_addr();
-        let _silent = TcpStream::connect(addr).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let _silent = open(&s).await;
+        sleep(Duration::from_millis(100)).await;
         assert_eq!(s.open_connections(), 0);
-        let mut c = TcpStream::connect(addr).await.unwrap();
-        tokio::time::timeout(Duration::from_secs(5), auth(&mut c))
-            .await
-            .expect("served beside the silent one");
+        let mut c = open(&s).await;
+        let served = timeout(SOON, auth(&mut c)).await;
+        served.expect("served beside the silent one");
     }
 
     #[tokio::test]
     async fn tls_connection_authenticates_and_serves() {
         let cache = Arc::new(Cache::for_tests(64 << 20, 1));
-        let opts = opts().tls(Some(crate::tls::testing::server()));
+        let opts = opts().tls(Some(testing::server()));
         let s = serve(&cache, opts);
         assert!(s.is_tls());
-        let addr = s.local_addr();
         let mut c = connect_tls(&s).await;
         // Post-quantum, and not P-384, which costs twice as much.
         let kx = c.get_ref().1.negotiated_key_exchange_group();
         assert_eq!(kx.unwrap().name(), rustls::NamedGroup::X25519MLKEM768);
-        send(&mut c, Op::Auth, b"t").await;
-        // A TLS stream may keep the last records of a write until it is
-        // flushed (see `FrameWriter::flush`).
-        c.flush().await.unwrap();
-        assert_eq!(reply(&mut c).await.0, Status::Ok);
+        auth(&mut c).await;
         send(&mut c, Op::Del, b"k").await;
-        c.flush().await.unwrap();
-        assert_eq!(reply(&mut c).await, (Status::NotFound, vec![]));
+        assert_eq!(reply(&mut c).await, MISS);
         // Pipelined, and a value larger than a TLS record, both ways.
         let big = vec![5u8; 100 << 10];
         let set = wire::encode_set(b"big", &big);
@@ -4300,28 +4144,35 @@ mod tests {
         }
         c.write_all(&req).await.unwrap();
         c.flush().await.unwrap();
-        assert_eq!(reply(&mut c).await, (Status::Ok, vec![]));
+        assert_eq!(reply(&mut c).await, OK);
         for _ in 0..3 {
-            assert!(reply(&mut c).await == (Status::Ok, big.clone()));
+            assert!(reply(&mut c).await == ok(&big));
         }
         // A plain-text peer is not a TLS client: closed without a reply.
-        let mut plain = TcpStream::connect(addr).await.unwrap();
+        let mut plain = open(&s).await;
         send(&mut plain, Op::Auth, b"t").await;
-        let rest = until_closed(&mut plain, Duration::from_secs(5)).await;
+        let rest = until_closed(&mut plain, SOON).await;
         // At most a TLS alert record (content type 21), never a frame.
         assert!(rest.is_empty() || rest[0] == 0x15, "{rest:?}");
     }
 
-    /// Complete a TLS handshake with `addr` on a blocking socket, then send
-    /// the records of `plain` followed by whatever `then` adds, in one
-    /// write, and read until the server closes.
+    /// Complete a TLS handshake with a server on a blocking socket, then send
+    /// the records of an AUTH and the requests `plain`, followed by whatever
+    /// `then` adds, in one write, and read until the server closes. Every
+    /// worker of the server still serves after that.
     async fn tls_raw(
-        addr: SocketAddr,
-        plain: Vec<u8>,
+        plain: &[(Op, Bytes)],
         then: impl FnOnce(&mut rustls::ClientConnection, &mut Vec<u8>) + Send + 'static,
     ) {
         use std::io::{Read, Write};
-        let (connector, name) = crate::tls::testing::client();
+        let s = server_with(opts().tls(Some(testing::server())));
+        let addr = s.local_addr();
+        let mut requests = Vec::new();
+        frame(&mut requests, Op::Auth as u8, b"t");
+        for (op, body) in plain {
+            frame(&mut requests, *op as u8, body);
+        }
+        let (connector, name) = testing::client();
         let config = connector.config().clone();
         tokio::task::spawn_blocking(move || {
             let mut tcp = std::net::TcpStream::connect(addr).unwrap();
@@ -4329,33 +4180,24 @@ mod tests {
             while tls.is_handshaking() {
                 tls.complete_io(&mut tcp).unwrap();
             }
-            tls.writer().write_all(&plain).unwrap();
+            tls.writer().write_all(&requests).unwrap();
             let mut raw = Vec::new();
             while tls.wants_write() {
                 tls.write_tls(&mut raw).unwrap();
             }
             then(&mut tls, &mut raw);
             tcp.write_all(&raw).unwrap();
-            tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            tcp.set_read_timeout(Some(SOON)).unwrap();
             let mut rest = Vec::new();
             let _ = tcp.read_to_end(&mut rest);
         })
         .await
         .unwrap();
-    }
-
-    /// Every worker of `s` still completes handshakes and answers.
-    async fn tls_serves_on(s: &Running) {
         for _ in 0..16 {
-            let mut c = tokio::time::timeout(Duration::from_secs(2), connect_tls(s))
-                .await
-                .expect("handshake served");
-            send(&mut c, Op::Auth, b"t").await;
-            c.flush().await.unwrap();
-            let answer = tokio::time::timeout(Duration::from_secs(2), reply(&mut c))
-                .await
-                .expect("answered");
-            assert_eq!(answer.0, Status::Ok);
+            let c = timeout(Duration::from_secs(2), connect_tls(&s)).await;
+            let mut c = c.expect("handshake served");
+            let served = timeout(Duration::from_secs(2), auth(&mut c)).await;
+            served.expect("answered");
         }
     }
 
@@ -4366,9 +4208,7 @@ mod tests {
     #[tokio::test]
     async fn a_large_tls_answer_is_encrypted_in_parts() {
         let cache = Arc::new(Cache::for_tests(64 << 20, 1));
-        let opts = opts().tls(Some(crate::tls::testing::server()));
-        let workers = opts.workers.clone();
-        let s = serve(&cache, opts);
+        let s = serve(&cache, opts().tls(Some(testing::server())));
         let mut c = connect_tls(&s).await;
         let big: Vec<u8> = (0..4u32 << 20).map(|i| (i % 251) as u8).collect();
         let set = wire::encode_set(b"k", &big);
@@ -4376,19 +4216,19 @@ mod tests {
         frame(&mut req, Op::Auth as u8, b"t");
         frame(&mut req, Op::Set as u8, &set);
         for _ in 0..2 {
-            req.extend_from_slice(&wire::encode_header(Op::Get as u8, 1));
-            req.push(b'k');
+            frame(&mut req, Op::Get as u8, b"k");
         }
         c.write_all(&req).await.unwrap();
         // Without it, the request's last records can stay in the client's
         // TLS stream when the socket is full, and the server waits for them.
         c.flush().await.unwrap();
         assert_eq!(reply(&mut c).await.0, Status::Ok);
-        assert_eq!(reply(&mut c).await, (Status::Ok, vec![]));
+        assert_eq!(reply(&mut c).await, OK);
         for _ in 0..2 {
-            assert!(reply(&mut c).await == (Status::Ok, big.clone()));
+            assert!(reply(&mut c).await == ok(&big));
         }
-        let peak = workers.probe().tls_out_peak.load(Ordering::Relaxed);
+        let probe = s.shared.workers.probe();
+        let peak = probe.tls_out_peak.load(Ordering::Relaxed);
         assert!(peak <= 64 << 10, "ciphertext buffer grew to {peak} bytes");
     }
 
@@ -4397,29 +4237,21 @@ mod tests {
     /// closes, and the worker serves on.
     #[tokio::test]
     async fn a_bad_record_after_answered_ones_closes_only_its_connection() {
-        let s = server_with(opts().tls(Some(crate::tls::testing::server())));
-        // AUTH, then a SET of 10 KiB: records that end past rustls's first
-        // 4 KiB read, then garbage claiming to be a record.
+        // A SET of 10 KiB: records that end past rustls's first 4 KiB read,
+        // then garbage claiming to be a record.
         let set = wire::encode_set(b"k", &[1u8; 10 << 10]);
-        let mut plain = Vec::new();
-        frame(&mut plain, Op::Auth as u8, b"t");
-        frame(&mut plain, Op::Set as u8, &set);
-        tls_raw(s.local_addr(), plain, |_, raw| {
+        tls_raw(&[(Op::Set, set)], |_, raw| {
             raw.extend_from_slice(&[0x17, 0x03, 0x03, 0x10, 0x00]);
             raw.extend_from_slice(&[0x55; 0x1000]);
         })
         .await;
-        tls_serves_on(&s).await;
     }
 
     /// Bytes after the peer's `close_notify`, in the same receive, are
     /// dropped: rustls takes nothing after it.
     #[tokio::test]
     async fn input_after_close_notify_is_dropped() {
-        let s = server_with(opts().tls(Some(crate::tls::testing::server())));
-        let mut plain = Vec::new();
-        frame(&mut plain, Op::Auth as u8, b"t");
-        tls_raw(s.local_addr(), plain, |tls, raw| {
+        tls_raw(&[], |tls, raw| {
             tls.send_close_notify();
             while tls.wants_write() {
                 tls.write_tls(raw).unwrap();
@@ -4428,32 +4260,6 @@ mod tests {
             raw.extend_from_slice(&[0x17; 10 << 10]);
         })
         .await;
-        tls_serves_on(&s).await;
-    }
-
-    /// The handshake is under the AUTH cap: a peer that opens a socket to
-    /// a TLS listener and never finishes its ClientHello is cut at the
-    /// deadline.
-    #[tokio::test]
-    async fn unfinished_tls_handshake_is_cut_at_the_hard_cap() {
-        let cap = Duration::from_millis(500);
-        let s = server_with(
-            opts()
-                .idle_timeout(None)
-                .auth_timeout(cap)
-                .tls(Some(crate::tls::testing::server())),
-        );
-        let mut c = TcpStream::connect(s.local_addr()).await.unwrap();
-        // The first byte of a handshake record: the connection is handed
-        // over (`TCP_DEFER_ACCEPT`), and the handshake waits for the rest.
-        c.write_all(&[0x16]).await.unwrap();
-        let start = Instant::now();
-        let rest = until_closed(&mut c, cap * 4).await;
-        assert!(rest.is_empty());
-        assert!(
-            start.elapsed() >= cap - Duration::from_millis(50),
-            "cut early"
-        );
     }
 
     #[test]
@@ -4529,7 +4335,7 @@ mod tests {
             b.getdel(b"b");
             b.push(42, b"x");
         }
-        let (st, body) = call(&cache, Op::Batch as u8, b.finish());
+        let (st, body) = call(&cache, Op::Batch, b.finish());
         assert_eq!(st, Status::Ok);
         assert_eq!(body.len(), MAX_RESPONSE, "filled exactly");
         let replies = wire::decode_replies(body).unwrap();
@@ -4733,22 +4539,17 @@ mod tests {
         for k in &keys[1..] {
             frame(&mut rest, Op::GetDel as u8, k);
         }
-        let mut out = FrameWriter::new();
-        let effects = Effects::default();
-        let used = writes(
-            Op::GetDel as u8,
-            &keys[0],
-            &rest,
-            MAX_FRAME,
-            &cache,
-            &effects,
-            &mut out,
-        )
-        .unwrap();
+        // How much of `rest` is served after `first`, and what is queued.
+        let run = |first: &[u8], rest: &[u8]| {
+            let mut out = FrameWriter::new();
+            let (op, effects) = (Op::GetDel as u8, Effects::default());
+            let used = writes(op, first, rest, MAX_FRAME, &cache, &effects, &mut out);
+            (used.unwrap(), out.len())
+        };
         // Two answered (the second starts below the limit and ends past
         // it): one frame of `rest` consumed.
-        assert_eq!(used, HEADER_LEN + 1);
-        assert_eq!(out.len(), 2 * (HEADER_LEN + v.len()));
+        let queued = 2 * (HEADER_LEN + v.len());
+        assert_eq!(run(&keys[0], &rest), (HEADER_LEN + 1, queued));
         assert!(cache.get(&keys[0]).is_none() && cache.get(&keys[1]).is_none());
         assert!(keys[2..].iter().all(|k| cache.get(k).is_some()));
 
@@ -4757,22 +4558,10 @@ mod tests {
         for i in 0..20u32 {
             cache.set(&i.to_be_bytes(), b"v").unwrap();
             if i > 0 {
-                rest.extend_from_slice(&wire::encode_header(Op::GetDel as u8, 4));
-                rest.extend_from_slice(&i.to_be_bytes());
+                frame(&mut rest, Op::GetDel as u8, &i.to_be_bytes());
             }
         }
-        let mut out = FrameWriter::new();
-        let used = writes(
-            Op::GetDel as u8,
-            &0u32.to_be_bytes(),
-            &rest,
-            MAX_FRAME,
-            &cache,
-            &effects,
-            &mut out,
-        )
-        .unwrap();
-        assert_eq!(used, rest.len());
-        assert_eq!(out.len(), 20 * (HEADER_LEN + 1));
+        let queued = 20 * (HEADER_LEN + 1);
+        assert_eq!(run(&0u32.to_be_bytes(), &rest), (rest.len(), queued));
     }
 }

@@ -14,35 +14,16 @@ use oxicache_wire::Status;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use common::{
-    Line, Served, after_one, alike, any, direct, each, find_key, frame, line, opts, refused,
-    scripted, serve_as, serve_at, slow, taking, until, who_is, zones,
+    HOUR, Line, Rng, Served, TICK, alike, any, direct, each, find_key, frame, home_after, line,
+    refused, scripted, serve_as, serve_at, slow, taking, trusting, until, until_in, who_is, zones,
 };
 
-const HOUR: Duration = Duration::from_secs(3600);
-const TICK: Duration = Duration::from_millis(100);
 /// How long home has to be up again.
 const HOME_AFTER: Duration = Duration::from_millis(400);
 
-/// Drops a server after one failure, and goes home soon.
-fn quick() -> Failover {
-    Failover {
-        home_after: HOME_AFTER,
-        ..after_one(TICK)
-    }
-}
-
 async fn client(of: &[(&str, &[SocketAddr])]) -> Cluster {
-    let to = alike(zones(of)).failover(quick());
+    let to = alike(zones(of)).failover(home_after(HOME_AFTER));
     to.connect().await.unwrap()
-}
-
-/// Call until the client is in `zone`.
-async fn until_in(c: &Cluster, zone: &str) {
-    let start = Instant::now();
-    while c.get::<i64>("nothing").await.is_err() || c.zone() != zone {
-        assert!(start.elapsed() < Duration::from_secs(20), "in {}", c.zone());
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
 }
 
 async fn win(c: &Cluster, key: &str) -> LeaseToken {
@@ -222,7 +203,7 @@ async fn a_zone_can_need_more_than_one_server() {
     let (mut servers, addrs) = each(&["a", "a", "a", "b", "b"]);
     let policy = Failover {
         min_up: NonZeroUsize::new(2).unwrap(),
-        ..quick()
+        ..home_after(HOME_AFTER)
     };
     let of = zones(&[("a", &addrs[..3]), ("b", &addrs[3..])]);
     let c = alike(of).failover(policy).connect().await.unwrap();
@@ -340,9 +321,7 @@ async fn a_server_that_is_not_what_was_said_is_refused() {
     let two = Cluster::connect(&addrs, "t").await.unwrap_err();
     assert!(matches!(two, Error::Identity(_)), "{two:?}");
 
-    let mut opts = opts();
-    opts.identity.has_log = false;
-    let without = Served::bind_as(any(), "without", "a", opts);
+    let without = Served::bind_as(any(), "without", "a", Options::new("t"));
     let home = [without.addr(), addrs[0]];
     let down = [serve_at(any(), "b").stop().await];
     let no_log = err(&[("a", &home), ("b", &down)]).await;
@@ -385,9 +364,7 @@ async fn a_server_that_lost_its_log_is_not_used() {
     let (mut servers, addrs) = each(&["a", "b"]);
     let c = client(&[("a", &addrs[..1]), ("b", &addrs[1..])]).await;
     let addr = servers.remove(0).stop().await;
-    let mut opts = opts();
-    opts.identity.has_log = false;
-    let back = Served::bind_with(addr, "a", opts);
+    let back = Served::bind_with(addr, "a", Options::new("t"));
     // For no call to fail, which would have it asked again who it is.
     tokio::time::sleep(TICK).await;
     c.set("k", 1).await.unwrap();
@@ -425,13 +402,8 @@ async fn a_zone_answers_as_one_server_does() {
 }
 
 async fn compare(c: &Cluster, alone: &Cluster, name: &str, seed: u64) {
-    let mut rng = seed;
-    let mut next = move |n: u64| {
-        rng = rng
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1_442_695_040_888_963_407);
-        (rng >> 33) % n
-    };
+    let mut rng = Rng(seed);
+    let mut next = |n| rng.below(n);
     for step in 0..1500 {
         let ops: Vec<_> = (0..if next(3) == 0 { 1 + next(12) } else { 0 })
             .map(|_| (next(9), format!("{name}:{}", next(5)), next(100) as i64))
@@ -555,7 +527,7 @@ async fn one_server_at_two_addresses_is_enough() {
     let addrs = [format!("127.0.0.1:{port}"), format!("localhost:{port}")];
     let policy = Failover {
         min_up: NonZeroUsize::new(2).unwrap(),
-        ..quick()
+        ..home_after(HOME_AFTER)
     };
     let c = alike(addrs).failover(policy).connect().await.unwrap();
     assert_eq!(c.live(), [&*server.name]);
@@ -633,7 +605,7 @@ async fn a_connect_is_given_up_after_its_limit() {
     })
     .await;
     let limit = Duration::from_millis(200);
-    let tls = common::trusting("localhost");
+    let tls = trusting("localhost");
     let start = Instant::now();
     let c = Cluster::builder([mute], move |_, _| {
         Tcp::new("t").tls(tls.clone()).connect_timeout(limit)

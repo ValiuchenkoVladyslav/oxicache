@@ -17,19 +17,14 @@
  * The Rust client's `src/route.rs` does the same.
  */
 import { unreachable } from "./member.js";
-import {
-  type Compression,
-  isSame,
-  MovedError,
-  NoRouteError,
-} from "./transport.js";
+import { isSame, MovedError, NoRouteError } from "./transport.js";
 import {
   type Bin,
   DecodeError,
   decodeReplies,
   EMPTY,
   encodeBatchOf,
-  encodeDelFrame,
+  encodeKeyFrame,
   encodeReplies,
   HEADER_LEN,
   loadU32,
@@ -143,51 +138,23 @@ function put<T>(parcels: Map<Seat, T[]>, seat: Seat, item: T): void {
   else parcel.push(item);
 }
 
-/** What `cluster` returns a {@link Client} of: the servers as one. */
+/** The servers of a cluster as one, to a {@link Client}. */
 export class ClusterTransport {
-  constructor(private readonly zones: Zones) {}
+  constructor(readonly zones: Zones) {}
 
-  get compression(): Compression | undefined {
-    return this.zones.compression;
-  }
-
-  /** Whether the cluster is usable; its servers come and go under it. */
-  get isOpen(): boolean {
-    return this.zones.dead === null;
-  }
-
-  close(): void {
-    this.zones.close();
-  }
-
-  /** The name of the zone in use. */
-  get zone(): string {
-    return this.zones.zone.name ?? "";
-  }
-
-  nodeFor(key: Bin): string {
-    return this.zones.seat(toBytes(key))?.name ?? "";
-  }
-
-  live(): string[] {
-    const { seats } = this.zones.zone.view;
-    return seats.filter((s) => s.member.isUp).map((s) => s.name);
-  }
-
-  /** A TAKE from as many `buckets`, the key of one of them `first`, at the server
-   * of `route`. */
+  /** A TAKE from the buckets `keys`, at the server of `route`. */
   async take(
     frame: Uint8Array,
-    buckets: number,
-    first: Bin,
+    keys: readonly Bin[],
     route: Bin | undefined,
   ): Promise<Reply> {
     if (this.zones.dead) throw this.zones.dead;
-    if (route === undefined && buckets > 1 && this.zones.mostServers > 1) {
-      throw new NoRouteError(buckets);
+    if (route === undefined && keys.length > 1 && this.zones.mostServers > 1) {
+      throw new NoRouteError(keys.length);
     }
     this.zones.wake();
-    return this.send(toBytes(route ?? first), frame, MOVES);
+    // biome-ignore lint/style/noNonNullAssertion: the frame has a bucket at least
+    return this.send(toBytes(route ?? keys[0]!), frame, MOVES);
   }
 
   /** Send a request of one key where it goes. */
@@ -197,12 +164,6 @@ export class ClusterTransport {
     zones.wake();
     const op = frame[0] as Op;
     return this.send(keyOf(op, frame.subarray(HEADER_LEN)), frame, MOVES);
-  }
-
-  /** A ping is for the cluster, not for one key: every server answers it, which is
-   * also how a dropped server is found to be back early. */
-  ping(): Promise<void> {
-    return this.zones.ping();
   }
 
   /** Send a request to the server that has `key`, or by now has it: `moves` times
@@ -304,7 +265,9 @@ export class ClusterTransport {
         }
       }
       const asked = [...parcels].map(async ([seat, items]) => {
-        const frame = encodeBatchOf(items.map((i) => encodeDelFrame(i.key)));
+        const frame = encodeBatchOf(
+          items.map((i) => encodeKeyFrame(Op.Del, i.key)),
+        );
         try {
           const { body } = await zones.call(seat, frame);
           const got = repliesTo(items.length, body);

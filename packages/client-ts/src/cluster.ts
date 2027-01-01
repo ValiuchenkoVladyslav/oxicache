@@ -9,8 +9,8 @@ import { Client } from "./client.js";
 import { checkDiscovery, type Discovery } from "./discovery.js";
 import { DEFAULT_FAILOVER, type Failover, type OpenServer } from "./member.js";
 import { ClusterTransport } from "./route.js";
-import type { Source } from "./zone.js";
-import { type ZoneSource, Zones } from "./zones.js";
+import type { Source, ZoneSource } from "./zone.js";
+import { Zones } from "./zones.js";
 
 /** Which servers a zone has: a list, or where to look them up. */
 export type ClusterServers<S = string | NodeAddr> =
@@ -176,12 +176,13 @@ function zoneOfEnvironment(): string {
   return process?.env?.OXICACHE_ZONE ?? "";
 }
 
-/** The place of the home zone among `zones`. */
-function placeOf(home: string | undefined, zones: readonly ZoneSource[]) {
-  const at = zones.findIndex((z) => z.name === (home ?? zoneOfEnvironment()));
-  if (at < 0 && home !== undefined)
+/** `zones` in the order a client turns to them: its home, and then the others. */
+function homeFirst(home: string | undefined, zones: readonly ZoneSource[]) {
+  const name = home ?? zoneOfEnvironment();
+  const first = zones.filter((z) => z.name === name);
+  if (first.length === 0 && home !== undefined)
     throw new RangeError(`home zone ${JSON.stringify(home)} is not listed`);
-  return Math.max(at, 0);
+  return [...first, ...zones.filter((z) => z.name !== name)];
 }
 
 /** Throws a `RangeError` for a policy that would never have a server used, or
@@ -259,16 +260,14 @@ export async function cluster(opts: ClusterOptions): Promise<Client> {
     );
   }
   if (failover !== null) checkFailover(failover);
-  const sources = zonesOf(opts);
-  const home = placeOf(opts.home, sources);
-  const zones = new Zones(sources, home, opts.open, failover);
+  const sources = homeFirst(opts.home, zonesOf(opts));
+  const zones = new Zones(sources, opts.open, failover);
   await zones.open();
-  const transport = new ClusterTransport(zones);
-  if (opts.compressAbove !== undefined && transport.compression === undefined) {
-    transport.close();
+  if (opts.compressAbove !== undefined && zones.compression === undefined) {
+    zones.close();
     throw new Error(
       "compressAbove needs a transport that can compress: tcp, not http",
     );
   }
-  return new Client(transport, compressAbove);
+  return new Client(new ClusterTransport(zones), compressAbove);
 }
