@@ -738,10 +738,7 @@ mod tests {
         assert_eq!(released.load(Relaxed), 3);
         assert_eq!(w.len(), 32);
         w.put_slice(b"ef");
-        let mut want = b"ab".to_vec();
-        want.extend_from_slice(&[9u8; 30]);
-        want.extend_from_slice(b"ef");
-        assert_eq!(w.take(), want);
+        assert_eq!(w.take(), [&b"ab"[..], &[9; 30], b"ef"].concat());
         assert_eq!(released.load(Relaxed), 4);
     }
 
@@ -759,16 +756,13 @@ mod tests {
         let mut r = FrameReader::new(1 << 20);
         let mut got = Vec::new();
         while got.len() < 3 {
-            while let Some((tag, body)) = r.next_buffered().unwrap() {
-                got.push((tag, Bytes::copy_from_slice(body)));
-            }
-            if got.len() < 3 {
-                assert!(r.fill(&mut b).await.unwrap());
+            assert!(r.fill(&mut b).await.unwrap());
+            while let Some(frame) = r.next_buffered_owned().unwrap() {
+                got.push(frame);
             }
         }
-        assert_eq!(got[0], (1, Bytes::from_static(b"small")));
-        assert_eq!(got[1], (2, big));
-        assert_eq!(got[2], (3, Bytes::new()));
+        let small = Bytes::from_static(b"small");
+        assert_eq!(got, [(1, small), (2, big), (3, Bytes::new())]);
     }
 
     /// A released writer hands its buffer back, and another writer takes it
@@ -801,36 +795,26 @@ mod tests {
     #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn writer_reuses_its_buffer() {
-        let (mut a, mut b) = tokio::io::duplex(1 << 20);
+        let mut out = tokio::io::sink();
         let mut w = FrameWriter::new();
         w.frame(1, Bytes::from_static(b"x"));
-        w.flush(&mut a).await.unwrap();
+        w.flush(&mut out).await.unwrap();
         let ptr = w.chunk.as_ptr();
         for _ in 0..8 {
             w.frame(1, Bytes::from_static(b"y"));
-            w.flush(&mut a).await.unwrap();
+            w.flush(&mut out).await.unwrap();
             assert_eq!(w.chunk.as_ptr(), ptr, "flush must not reallocate the chunk");
         }
-        let mut sink = vec![0u8; 1024];
-        let _ = tokio::io::AsyncReadExt::read(&mut b, &mut sink)
-            .await
-            .unwrap();
     }
 
     #[cfg(feature = "tokio")]
     #[tokio::test]
     async fn claimed_large_frame_reserves_incrementally() {
-        let (mut a, mut b) = tokio::io::duplex(1 << 20);
         let mut r = FrameReader::new(64 << 20);
-        tokio::io::AsyncWriteExt::write_all(&mut a, &encode_header(1, 64 << 20))
-            .await
-            .unwrap();
-        assert!(r.fill(&mut b).await.unwrap());
+        let header = encode_header(1, 64 << 20);
+        assert!(r.fill(&mut &header[..]).await.unwrap());
         assert_eq!(r.next_buffered().unwrap(), None);
-        tokio::io::AsyncWriteExt::write_all(&mut a, &[0u8; 16])
-            .await
-            .unwrap();
-        assert!(r.fill(&mut b).await.unwrap());
+        assert!(r.fill(&mut &[0u8; 16][..]).await.unwrap());
         assert!(
             r.buf.capacity() <= 4 * BUF,
             "an unsent frame must not reserve its claimed size: {}",
@@ -863,13 +847,8 @@ mod tests {
         w.put_bytes(big.clone());
         w.put_slice(b"cd");
         w.end(m);
-        let (tag, body) = w.take_frame();
-        assert_eq!(tag, 3);
-        assert_eq!(body.len(), 4 + big.len());
-        assert_eq!(
-            (&body[..2], &body[body.len() - 2..]),
-            (&b"ab"[..], &b"cd"[..])
-        );
+        let body = [&b"ab"[..], &big, b"cd"].concat();
+        assert_eq!(w.take_frame(), (3, body.into()));
         w.header(4, 0);
         assert_eq!(w.take_frame(), (4, Bytes::new()));
         assert!(w.is_empty());
@@ -902,30 +881,21 @@ mod tests {
         w.put_bytes(Bytes::from(vec![7u8; 32])); // referenced: splits the chunk
         w.put_slice(&vec![3u8; BUF]); // spills
         w.put_slice(b"cd");
-        assert_eq!(w.since(m), 2 + 32 + BUF + 2);
+        let body = [&b"ab"[..], &[7; 32], &[3; BUF], b"cd"].concat();
+        assert_eq!(w.since(m), body.len());
         w.end(m);
         let m2 = w.begin(2);
         w.put_slice(b"dropped");
         w.rewind(m2);
         w.frame(9, Bytes::from_static(b"after"));
         let out = w.take();
-        let frames = |mut b: &[u8]| {
-            let mut v = Vec::new();
-            while !b.is_empty() {
-                let (tag, len) = decode_header(b[..HEADER_LEN].try_into().unwrap());
-                v.push((tag, b[HEADER_LEN..HEADER_LEN + len].to_vec()));
-                b = &b[HEADER_LEN + len..];
-            }
-            v
-        };
-        let f = frames(&out);
-        assert_eq!(f.len(), 3);
-        assert_eq!((f[0].0, &f[0].1[..]), (9, &b"before"[..]));
-        assert_eq!(f[1].0, 1);
-        assert_eq!(f[1].1.len(), 2 + 32 + BUF + 2);
-        assert_eq!(&f[1].1[..2], b"ab");
-        assert_eq!(&f[1].1[f[1].1.len() - 2..], b"cd");
-        assert_eq!((f[2].0, &f[2].1[..]), (9, &b"after"[..]));
+        let mut rest = &out[..];
+        for want in [(9, &b"before"[..]), (1, &body), (9, b"after")] {
+            let frame = split_frame(rest, BUF * 2).unwrap().expect("a frame");
+            assert_eq!(frame, want);
+            rest = &rest[HEADER_LEN + frame.1.len()..];
+        }
+        assert!(rest.is_empty());
         // Aborting a frame whose header is still in the chunk.
         let mut w = FrameWriter::new();
         let m = w.begin(1);
@@ -997,9 +967,7 @@ mod tests {
         w.put_bytes(Bytes::from(vec![7u8; 32]));
         w.put_slice(b"cd");
         let all = |w: &FrameWriter| w.slices().flatten().copied().collect::<Vec<u8>>();
-        let mut want = b"ab".to_vec();
-        want.extend_from_slice(&[7u8; 32]);
-        want.extend_from_slice(b"cd");
+        let mut want = [&b"ab"[..], &[7; 32], b"cd"].concat();
         assert_eq!(all(&w), want);
         for step in [1, 2, 30, 1] {
             w.advance(step);
