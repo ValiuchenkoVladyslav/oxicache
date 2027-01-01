@@ -29,6 +29,7 @@ This is why every entry needs a TTL, and why a lock here must not guard anything
 | The directory of `--snapshot` cannot be used, and there is a [log](clusters.md#the-invalidation-log) | It starts empty and does not save its cache when it stops | The cache is lost twice, now and at the next restart. A mistyped path does not stop an upgrade. If the directory is back, it is not used before a restart. An older snapshot in it can be loaded later, with old values, if the brokers lose what this server said, or if it runs with another log or none before or after | `oxicache_snapshot_up` is 0, and an error is logged |
 | A snapshot is damaged, or of another version | It loads what is whole, or starts empty | Entries are missing | A warning is logged |
 | It is not certain that a snapshot is still right: it crashed, was away for over an hour, could not say that it leaves, or the snapshot is not the one it left last | It starts empty | A cache that was still good is lost | A warning or an error is logged, but after a crash only that there is no snapshot |
+| The snapshot cannot be saved when it stops, on a full disk say | It stops without | The cache is lost | An error is printed, and the exit code is 1 |
 | What was logged since the snapshot cannot be read within 60 s | It starts empty | The same | An error is logged |
 | The log cannot be reached for 10 s at the start | It starts empty, and without the log for now | The same as in the next row. Old values can also be filled in if its clock is over 10 s ahead of the brokers' | `oxicache_log_up` is 0, and an error is logged |
 | The log is lost while it runs | It goes on, and its updates wait in a queue | Other servers have old values for as long as that lasts, or until their TTL ends if this one crashes or is stopped before the queue is sent | `oxicache_log_up` is 0, `oxicache_log_queued` grows |
@@ -37,7 +38,7 @@ This is why every entry needs a TTL, and why a lock here must not guard anything
 | Another version of oxicache writes to its log | It ignores those entries | It keeps old values of what those servers change, until their TTL ends | `oxicache_log_foreign_total` |
 | The kernel refuses memory for a request of more than 4 MiB | It closes that connection and serves all others | The client is not told why. It sees a lost connection, and does not know what became of the updates it had not had an answer to | A warning is logged, once a minute at most |
 | A new certificate cannot be read on `SIGHUP` | It keeps the old one | The old one may expire | An error is logged |
-| The limit on open files is too low for `--max-conns` | It starts | Connections wait before that number is reached | A warning is logged |
+| The limit on open files is too low for `--max-conns` | It starts, and takes as many connections as leave files for the rest | Connections wait before that number is reached | A warning is logged, and `oxicache_max_connections` is lower |
 | No lease can be granted | It answers a plain miss | Several clients compute the same value | It is not counted |
 
 ## Where the clients regress
@@ -93,7 +94,8 @@ not come up.
 - the brokers refuse its login, or the log is of another version or is set up to lose entries;
 - the directory of the snapshot cannot be used and there is no log, or none that it can reach. It could not rule out then
   that an old snapshot is loaded later;
-- the file of the snapshot is not one, belongs to another user, or is an old one that cannot be deleted.
+- the file of the snapshot is not one, belongs to another user, or is an old one that cannot be deleted;
+- the system does not let it use io_uring, start its threads or lock the little memory it needs.
 
 **A server ends** if it finds its own data inconsistent, as it could not trust what it serves. It also does if memory is
 refused for its entries, a large `set` over TCP among them, or for small buffers. Nothing makes up for that where it

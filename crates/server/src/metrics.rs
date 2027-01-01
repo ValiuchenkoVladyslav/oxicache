@@ -165,7 +165,7 @@ impl Metrics {
         );
         metric(
             "oxicache_max_connections",
-            "Configured cap on open connections",
+            "Cap on open connections",
             limit.max().get() as u64,
         );
         metric(

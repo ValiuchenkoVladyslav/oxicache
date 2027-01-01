@@ -509,6 +509,33 @@ fn a_server_returns_empty() {
     assert!(!kept);
 }
 
+/// It loaded its snapshot, and then the broker does not say what changed since.
+#[test]
+fn a_server_that_cannot_read_what_it_missed_is_empty() {
+    let broker = Memory::new();
+    let a = Server::start(&broker, "a", "z1");
+    let b = Server::start(&broker, "b", "z1");
+    a.hold(&["changed", "same"]);
+    let Server { cache, following } = a;
+    assert!(following.away());
+    let note = following.finish();
+    b.set("changed", "2");
+    soon("sent", || b.log().outbox.len() == 0);
+    let starting = starting(settings(&broker), "a", "z1");
+    let from = starting.check(Some(&note)).unwrap();
+    assert!(from.is_some());
+    broker.set_hung(true);
+    let following = starting.follow(&cache, from).unwrap();
+    let a = Server { cache, following };
+    assert!(!a.has("changed") && !a.has("same"));
+    // It hears of what is changed from then on.
+    broker.set_hung(false);
+    a.following.back();
+    a.hold(&["later"]);
+    b.set("later", "2");
+    soon("read", || !a.has("later"));
+}
+
 /// The directory of its snapshot is gone for one start, and back for the next, with
 /// what an earlier one left there.
 #[test]

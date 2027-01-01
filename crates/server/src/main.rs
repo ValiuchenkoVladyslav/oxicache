@@ -134,7 +134,7 @@ fn run() -> Result<()> {
     oxicache_wire::io::tune_allocator();
     init_logging();
 
-    let args = Config::parse();
+    let mut args = Config::parse();
     // Refused here rather than when the listeners are bound: by then the
     // snapshot is loaded. And not by clap, which would print it.
     if args.token.len() > MAX_AUTH_FRAME {
@@ -150,7 +150,7 @@ fn run() -> Result<()> {
 
     // One shard per CPU, so writers on different cores rarely share a lock.
     let shards = std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN);
-    raise_file_limit(args.max_conns, shards);
+    args.max_conns = raise_file_limit(args.max_conns, shards);
     let log = args.log.read(args.capacity)?;
     let log = log.map(|settings| Starting::new(settings, &name, &args.zone));
     let log = log.transpose()?;
@@ -279,31 +279,42 @@ fn init_logging() {
 }
 
 /// Files the server has open besides its connections, at most: listeners, the
-/// snapshot, and a ring and its wakeup per worker.
+/// snapshot, the log's connections, and a ring and its wakeup per worker.
 const OTHER_FILES: u64 = 64;
 
 /// Raise the soft limit on open files, often 1024, to what `max_conns`
-/// connections take; warn if the hard limit is below that.
-fn raise_file_limit(max_conns: NonZeroUsize, workers: NonZeroUsize) {
-    let want = (max_conns.get() as u64).saturating_add(2 * workers.get() as u64 + OTHER_FILES);
+/// connections take. If the hard limit is below that, warn and return how many
+/// there can be: with no file left for anything else, a log that is lost would
+/// stay so, and a new certificate could not be read.
+fn raise_file_limit(max_conns: NonZeroUsize, workers: NonZeroUsize) -> NonZeroUsize {
+    let others = 2 * workers.get() as u64 + OTHER_FILES;
+    let want = (max_conns.get() as u64).saturating_add(others);
     let mut l = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
     };
     // SAFETY: `l` is a live rlimit.
     if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) } != 0 || l.rlim_cur >= want {
-        return;
+        return max_conns;
     }
+    let soft = l.rlim_cur;
     l.rlim_cur = want.min(l.rlim_max);
     // SAFETY: as above.
     let raised = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &l) } == 0;
-    if !raised || l.rlim_cur < want {
-        warn!(
-            hard_limit = l.rlim_max,
-            wanted = want,
-            "the limit on open files is too low for --max-conns connections"
-        );
+    let most = if raised { l.rlim_cur } else { soft };
+    if most >= want {
+        return max_conns;
     }
+    // At least half of them: on few CPUs nearly all of that is to spare.
+    let conns = usize::try_from(most - others.min(most / 2)).unwrap_or(usize::MAX);
+    let conns = NonZeroUsize::new(conns).map_or(NonZeroUsize::MIN, |n| n.min(max_conns));
+    warn!(
+        hard_limit = l.rlim_max,
+        wanted = want,
+        max_conns = conns,
+        "the limit on open files is too low for --max-conns connections"
+    );
+    conns
 }
 
 /// How long an address that is in use is tried again.

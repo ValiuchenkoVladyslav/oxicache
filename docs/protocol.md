@@ -521,7 +521,7 @@ private interface, say) to be scrapeable.
 | `oxicache_slab_moved_bytes_total` | counter | slab chunks that entries were moved into, in bytes |
 | `oxicache_large_bytes` | gauge | pages held by entries too large for the slab |
 | `oxicache_open_connections` | gauge | connections open, of all listeners together |
-| `oxicache_max_connections` | gauge | configured cap on open connections |
+| `oxicache_max_connections` | gauge | cap on open connections: `--max-conns`, or fewer if the limit on open files is too low for that |
 | `oxicache_snapshot_up` | gauge | only with `--snapshot`: 1 if it is in use, 0 if its directory could not be used, so that the server started empty and will not save its cache |
 | `oxicache_uptime_seconds` | gauge | seconds since the server started |
 | `oxicache_build_info{version="…"}` | gauge | always 1; the version is the label |
