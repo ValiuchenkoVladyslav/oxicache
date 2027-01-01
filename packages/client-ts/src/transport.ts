@@ -147,7 +147,8 @@ export interface Transport {
   /**
    * Optional: LZ4 for values, where the runtime has it (`tcp`). When to
    * compress is the cluster's `compressAbove`. Left out, as by `http`, a
-   * value another client compressed is logged as an error and read as a miss.
+   * value another client compressed is logged as an error and read as a miss,
+   * but for a `getdel`, which fails.
    */
   readonly compression?: Compression | undefined;
   /** Release the transport; in-flight and later requests reject with `ClosedError`. */

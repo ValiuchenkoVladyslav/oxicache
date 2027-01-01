@@ -328,8 +328,9 @@ export class ClusterTransport {
     const [first] = failed;
     if (first === undefined) return { body: encodeReplies(replies) };
     const missed = failed.reduce((sum, f) => sum + f.items.length, 0);
-    if (missed === n || failed.some((f) => f.e instanceof NoReplyError))
-      throw first.e;
+    // That is why it fails then, and not a server that is down besides.
+    const noReply = failed.find((f) => f.e instanceof NoReplyError);
+    if (missed === n || noReply !== undefined) throw (noReply ?? first).e;
     const failures = new Map<number, Error>();
     for (const { items, e } of failed) {
       // The caller tells it from a value by that.

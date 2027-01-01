@@ -561,7 +561,11 @@ describe("batches", () => {
     const { servers, nodes, c } = await open();
     must(servers[0]).miscount = true;
     const keys = Array.from({ length: 30 }, (_, i) => `item:${i}`);
-    expect(c.batch(keys.map((k) => op.get(k)))).rejects.toThrow(REPLIES);
+    const gets = keys.map((k) => op.get(k));
+    await expect(c.batch(gets)).rejects.toThrow(REPLIES);
+    // That is the error, whatever else has failed before.
+    must(servers[1]).fail = new ClosedError();
+    await expect(c.batch(gets)).rejects.toThrow(REPLIES);
     // And from the only server, which gets the batch whole.
     const one = await cluster(opts(nodes.slice(0, 1)));
     expect(one.batch([op.get("a")])).rejects.toThrow(REPLIES);

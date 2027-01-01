@@ -487,8 +487,10 @@ impl Inner {
             }
         }
         let missed: usize = failures.iter().map(|(items, _)| items.len()).sum();
-        if missed == n || failures.iter().any(|(_, e)| is_no_reply(e)) {
-            return Err(failures.swap_remove(0).1);
+        // That is why it fails then, and not a server that is down besides.
+        let no_reply = failures.iter().position(|(_, e)| is_no_reply(e));
+        if missed == n || no_reply.is_some() {
+            return Err(failures.swap_remove(no_reply.unwrap_or(0)).1);
         }
         merged(&replies, failures)
     }

@@ -191,5 +191,17 @@ describe("clients", () => {
       expect(await c.get("h")).toBe(text);
       expect(error).toHaveBeenCalledTimes(3);
     });
+
+    test("fail to remove a compressed value, rather than lose it as a miss", async () => {
+      const c = await over(http(server.http));
+      await low.batch([op.set("r", text), op.set("s", text), op.set("t", 1)]);
+      const lost = expect(c.getdel("r")).rejects;
+      await lost.toThrow('the value of "r" was deleted, and is lost');
+      const [s, t] = await c.batch([op.getdel("s"), op.getdel("t")]);
+      expect(s).toBeInstanceOf(DecodeError);
+      expect(t).toBe(1);
+      expect(await c.getdel("r")).toBeNull();
+      expect(await c.batch([op.getdel("s")])).toEqual([null]);
+    });
   });
 });

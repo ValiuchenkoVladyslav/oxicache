@@ -48,7 +48,7 @@ This is why every entry needs a TTL, and why a lock here must not guard anything
 | A zone is down | Another zone is used | The same, and requests take longer | `live()` |
 | A server refuses the client: another token or protocol, or it is not of the zone it is listed in | A client that runs goes on without it. One that starts does so too, [if there is a log](#a-server-that-refuses-some-of-the-clients) | See [below](#a-server-that-refuses-some-of-the-clients) | `live()`, the client's own log, and `oxicache_auth_failures_total` at the server |
 | A server fails during a batch | Its items have the error, and the others their results | The call succeeds though some of its writes failed. **Code that does not look at the result of every item does not find out** | The result of each item |
-| The connection is lost before a read is answered, or a batch of only `get` and `ttl` | It is sent once more, but not if the server had fallen silent | The call takes longer. The server may count the read twice, and draw twice for an early refresh | It is not logged |
+| The connection is lost before a read is answered, or a batch of only `get` and `ttl` | It is sent once more, but not if the server had fallen silent, nor over HTTP: then it fails | The call takes longer. The server may count the read twice, and draw twice for an early refresh | It is not logged |
 | An update is not answered | The key is deleted through the next server. The call fails all the same, but a `del` succeeds if that worked | A value that had just been stored is missed. A `del` can say that there was no such key though there was. If no server can be reached, the old value stays until its TTL ends | The error, which does not tell these apart. If the key could not be deleted, that is logged |
 | DNS fails | The servers known before are used | A new server is not used, and one that is gone is still tried | It is logged |
 | A value is LZ4-compressed, and the TypeScript client reads it over HTTP | It is a miss | It is one every time, until the value is stored without compression | It is logged |
@@ -105,7 +105,8 @@ happens, so leave it more memory than its capacity.
 - servers are refused, and [no others may take their place](#a-server-that-refuses-some-of-the-clients);
 - an update was not answered. An `add`, `incr`, `decr`, `getdel` or `persist`, a lease and a token bucket are never asked
   for again, since the first time may have counted;
-- a value cannot be decoded. As a miss, a mistake in the code or a damaged value would stay hidden.
+- a value cannot be decoded. As a miss, a mistake in the code or a damaged value would stay hidden. A
+  `getdel` that fails so has deleted it all the same, as it does in TypeScript over HTTP if it is LZ4-compressed.
 
 ## Known gaps
 
@@ -116,8 +117,6 @@ These go wrong in the same way, but nobody decided that they should. They are op
   however much later, the older one is loaded, with values that were changed in the meantime. The same happens if the
   volume is put back from a backup. With a log the server notices, and starts empty. Without one it has nowhere to look
   that up, so do not let it write to the mount point: it then does not start without the volume.
-- **`getdel` in TypeScript over HTTP** answers `null` for a value that is LZ4-compressed, but has deleted it. The value
-  is lost, though that is logged.
 
 ## Adding to this page
 
