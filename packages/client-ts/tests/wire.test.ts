@@ -43,6 +43,12 @@ const le32 = (n: number) => [
   (n >>> 24) & 255,
 ];
 
+/** A BATCH frame of `items`, each written out. */
+const batchOf = (...items: number[][]) => {
+  const all = items.flat();
+  return [6, ...le32(4 + all.length), ...le32(items.length), ...all];
+};
+
 describe("encode", () => {
   test("get and del frames carry the key", () => {
     expect([...encodeKeyFrame(Op.Get, "a")]).toEqual([1, ...le32(1), 0x61]);
@@ -117,20 +123,12 @@ describe("encode", () => {
     ]);
     const setxf = [8, ...le32(8 + 4 + 4 + 1 + 1), ...le32(300), ...le32(0)];
     const setex = [7, ...le32(8 + 4 + 1 + 1), ...le32(300), ...le32(0)];
-    expect([...b]).toEqual([
-      6,
-      ...le32(4 + setxf.length + 10 + setex.length + 6),
-      ...le32(2),
-      ...setxf,
-      ...le32(7),
-      ...le32(1),
-      0x6b,
-      9,
-      ...setex,
-      ...le32(1),
-      0x70,
-      8,
-    ]);
+    expect([...b]).toEqual(
+      batchOf(
+        [...setxf, ...le32(7), ...le32(1), 0x6b, 9],
+        [...setex, ...le32(1), 0x70, 8],
+      ),
+    );
   });
 
   test("expire carries a u64 ttl before its key; persist and ttl the key alone", () => {
@@ -158,14 +156,7 @@ describe("encode", () => {
       { op: Op.Persist, key: "k" },
       { op: Op.Ttl, key: "k" },
     ]);
-    expect([...b]).toEqual([
-      6,
-      ...le32(4 + e.length + p.length + t.length),
-      ...le32(3),
-      ...e,
-      ...p,
-      ...t,
-    ]);
+    expect([...b]).toEqual(batchOf([...e], [...p], [...t]));
     expect(decodeTtlMs(new Uint8Array([...le32(7), ...le32(1)]))).toBe(
       2 ** 32 + 7,
     );
@@ -212,13 +203,7 @@ describe("encode", () => {
       { op: Op.Incr, key: "k", delta: -2, ttl: 1500 },
       { op: Op.Decr, key: "k", delta: 2 ** 33 + 1, ttl: 0 },
     ]);
-    expect([...b]).toEqual([
-      6,
-      ...le32(4 + i.length + d.length),
-      ...le32(2),
-      ...i,
-      ...d,
-    ]);
+    expect([...b]).toEqual(batchOf([...i], [...d]));
     expect(() => decodeIncr(new Uint8Array(7))).toThrow(DecodeError);
   });
 
@@ -285,14 +270,16 @@ describe("encode", () => {
       0x6b,
       2,
     ]);
-    const bare = [12, ...le32(8 + 4 + 4 + 1 + 1), ...le32(0), ...le32(0)];
-    expect([...encodeAddFrame("k", new Uint8Array([2]))]).toEqual([
-      ...bare,
-      ...le32(0),
+    const unset = [...le32(0), ...le32(0), ...le32(0)];
+    const bare = [
+      12,
+      ...le32(8 + 4 + 4 + 1 + 1),
+      ...unset,
       ...le32(1),
       0x6b,
       2,
-    ]);
+    ];
+    expect([...encodeAddFrame("k", new Uint8Array([2]))]).toEqual(bare);
     const b = encodeBatchFrame([
       {
         op: Op.Add,
@@ -303,17 +290,7 @@ describe("encode", () => {
       },
       { op: Op.Add, key: "k", value: new Uint8Array([2]) } as AddOp,
     ]);
-    expect([...b]).toEqual([
-      6,
-      ...le32(4 + 2 * f.length),
-      ...le32(2),
-      ...f,
-      ...bare,
-      ...le32(0),
-      ...le32(1),
-      0x6b,
-      2,
-    ]);
+    expect([...b]).toEqual(batchOf([...f], bare));
     expect(Status[8]).toBe("Exists");
   });
 
@@ -403,14 +380,7 @@ describe("encode", () => {
     const get = [1, ...le32(1), 0x61];
     const set = [2, ...le32(4 + 1 + 1), ...le32(1), 0x6b, 9];
     const del = [3, ...le32(0)];
-    expect([...f]).toEqual([
-      6,
-      ...le32(4 + get.length + set.length + del.length),
-      ...le32(3),
-      ...get,
-      ...set,
-      ...del,
-    ]);
+    expect([...f]).toEqual(batchOf(get, set, del));
     expect([...encodeBatchFrame([])]).toEqual([6, ...le32(4), ...le32(0)]);
   });
 
@@ -421,16 +391,7 @@ describe("encode", () => {
     ]);
     const setex = [7, ...le32(8 + 4 + 1 + 1), ...le32(300), ...le32(0)];
     const set = [2, ...le32(4 + 1 + 1), ...le32(1), 0x70, 8];
-    expect([...f]).toEqual([
-      6,
-      ...le32(4 + setex.length + 6 + set.length),
-      ...le32(2),
-      ...setex,
-      ...le32(1),
-      0x6b,
-      9,
-      ...set,
-    ]);
+    expect([...f]).toEqual(batchOf([...setex, ...le32(1), 0x6b, 9], set));
   });
 
   test("raw frame and utf-8 strings", () => {
