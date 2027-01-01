@@ -988,14 +988,8 @@ mod tests {
         let zone = &c.inner.zones[at];
         zone.open(JOIN_TIMEOUT).await.unwrap();
         for (node, &(name, instance)) in zone.view().nodes.iter().zip(who) {
-            let name_of = |name: &str| {
-                if name.is_empty() {
-                    "a".into()
-                } else {
-                    name.to_owned()
-                }
-            };
-            node.client.identify(name, &name_of(zone.name()), instance);
+            let zone = Some(zone.name()).filter(|name| !name.is_empty());
+            node.client.identify(name, zone.unwrap_or("a"), instance);
         }
         zone.settle().await;
     }

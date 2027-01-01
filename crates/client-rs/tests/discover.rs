@@ -10,7 +10,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
-use oxicache_client::{Cluster, Dns, Error, Failover, Zones};
+use oxicache_client::{Cluster, Dns, Error, Zones};
 use oxicache_server::Options;
 use oxicache_wire::{Op, Status};
 use parking_lot::Mutex;
@@ -19,14 +19,11 @@ use tokio::net::UdpSocket;
 use tokio::sync::oneshot;
 
 use common::{
-    Line, Served, after_one, alike, any, direct, find_key, frame, line, listen, read_request,
-    serve, serve_as, serve_at, until, who_is,
+    HOUR, Line, Served, TICK, after_one, alike, any, direct, find_key, frame, home_after, line,
+    listen, read_request, serve, serve_as, serve_at, until, until_in, who_is,
 };
 
 const NAME: &str = "_oxicache._tcp.cache.test";
-/// Longer than any test: only a failure makes for a lookup.
-const NEVER: Duration = Duration::from_secs(3600);
-const TICK: Duration = Duration::from_millis(100);
 
 /// What the name server answers.
 #[derive(Clone)]
@@ -87,6 +84,12 @@ impl NameServer {
     fn dns(&self) -> Dns {
         Dns::srv(NAME).nameserver(self.addr)
     }
+
+    /// A cluster of the servers it names, which it is asked for all the time.
+    async fn cluster(&self) -> Cluster {
+        let dns = self.dns().refresh(TICK);
+        Cluster::discover(dns, "t").await.unwrap()
+    }
 }
 
 fn ports_of(servers: &[&Served]) -> Vec<u16> {
@@ -94,7 +97,7 @@ fn ports_of(servers: &[&Served]) -> Vec<u16> {
 }
 
 fn ports(servers: &[&Served]) -> Records {
-    Records::Ports(servers.iter().map(|s| s.addr().port()).collect(), 3600)
+    Records::Ports(ports_of(servers), 3600)
 }
 
 /// The response to `query`, which asks one question.
@@ -192,9 +195,7 @@ async fn a_server_is_followed_to_another_address() {
     let named = |name| serve_as(any(), &format!("{name}-that-moves"), "a");
     let (a, b, moved) = (named("a"), named("b"), named("a"));
     let ns = NameServer::of(&[&a, &b]).await;
-    let cluster = Cluster::discover(ns.dns().refresh(TICK), "t")
-        .await
-        .unwrap();
+    let cluster = ns.cluster().await;
     assert_eq!(live(&cluster), names(&[&a, &b]));
     let key = key_on(&cluster, &a.name);
     cluster.set(&key, 1).await.unwrap();
@@ -250,7 +251,7 @@ async fn a_failed_server_is_looked_up_at_once() {
     let ns = NameServer::of(&[&a, &b]).await;
     let dns = ns.dns().refresh(Duration::MAX);
     let cluster = alike(dns)
-        .failover(after_one(NEVER))
+        .failover(after_one(HOUR))
         .connect()
         .await
         .unwrap();
@@ -269,12 +270,12 @@ async fn a_server_that_was_replaced_is_looked_up_at_once() {
     let (a, b) = (serve(), serve());
     let ns = NameServer::of(&[&a, &b]).await;
     let dns = ns.dns().refresh(Duration::MAX);
-    let c = alike(dns).failover(after_one(NEVER)).connect().await;
+    let c = alike(dns).failover(after_one(HOUR)).connect().await;
     let c = c.unwrap();
     let (key, name) = (key_on(&c, &a.name), a.name.clone());
     let addr = a.stop().await;
-    let other = common::serve_as(addr, "other", "a");
-    let moved = common::serve_as(common::any(), &name, "a");
+    let other = serve_as(addr, "other", "a");
+    let moved = serve_as(any(), &name, "a");
     ns.set(ports(&[&other, &b, &moved]));
     // Whether it is answered or not.
     let _ = c.get::<u8>(&key).await;
@@ -299,9 +300,7 @@ async fn a_server_that_refused_the_token_is_let_in_once_it_takes_it() {
     let (a, wrong) = (serve(), serve_with(any(), "other"));
     let addr = wrong.addr();
     let ns = NameServer::of(&[&a]).await;
-    let c = Cluster::discover(ns.dns().refresh(TICK), "t")
-        .await
-        .unwrap();
+    let c = ns.cluster().await;
     let both = names(&[&a, &wrong]);
     ns.set(ports(&[&a, &wrong]));
     let name = wrong.name.clone();
@@ -316,9 +315,7 @@ async fn a_server_that_refused_the_token_is_let_in_once_it_takes_it() {
 async fn a_server_that_joins_down_starts_out_of_the_ring() {
     let (a, b) = (serve(), serve());
     let ns = NameServer::of(&[&a]).await;
-    let c = Cluster::discover(ns.dns().refresh(TICK), "t")
-        .await
-        .unwrap();
+    let c = ns.cluster().await;
     let records = ports(&[&a, &b]);
     let down = b.stop().await;
     ns.set(records);
@@ -422,9 +419,7 @@ async fn a_cluster_of_servers_that_never_answered_fails_calls() {
 async fn lookups_end_with_the_cluster() {
     let a = serve();
     let ns = NameServer::of(&[&a]).await;
-    let c = Cluster::discover(ns.dns().refresh(TICK), "t")
-        .await
-        .unwrap();
+    let c = ns.cluster().await;
     ns.asked_again(2).await;
     drop(c);
     // One may be under way.
@@ -443,10 +438,7 @@ async fn each_zone_has_its_own_name() {
     let zones = Zones::new()
         .zone("a", first.dns().refresh(TICK))
         .zone("b", second.dns().refresh(TICK));
-    let policy = Failover {
-        home_after: Duration::ZERO,
-        ..after_one(TICK)
-    };
+    let policy = home_after(Duration::ZERO);
     let c = alike(zones).failover(policy).connect().await.unwrap();
     assert_eq!((c.zone(), live(&c)), ("a", names(&[&a])));
     first.asked_again(2).await;
@@ -477,10 +469,7 @@ async fn a_home_first_heard_of_late_has_to_be_up_for_a_while() {
     let zones = Zones::new()
         .zone("a", ns.dns().refresh(TICK))
         .zone("b", [b.addr()]);
-    let policy = Failover {
-        home_after: TICK * 10,
-        ..after_one(TICK)
-    };
+    let policy = home_after(TICK * 10);
     let c = alike(zones).failover(policy).connect().await.unwrap();
     assert_eq!(c.zone(), "b");
     let start = std::time::Instant::now();
@@ -499,10 +488,7 @@ async fn a_client_goes_home_to_servers_at_new_addresses() {
     let zones = Zones::new()
         .zone("a", ns.dns().refresh(TICK).remove_after(NonZeroU32::MAX))
         .zone("b", [b.addr()]);
-    let policy = Failover {
-        home_after: TICK,
-        ..after_one(TICK)
-    };
+    let policy = home_after(TICK);
     let c = alike(zones).failover(policy).connect().await.unwrap();
     let mut called = Vec::new();
     for server in old {
@@ -524,10 +510,7 @@ async fn a_zone_is_found_without_its_name() {
     let zones = Zones::new()
         .zone("a", first.dns().refresh(TICK))
         .zone("b", second.dns().refresh(TICK));
-    let policy = Failover {
-        home_after: Duration::ZERO,
-        ..after_one(TICK)
-    };
+    let policy = home_after(Duration::ZERO);
     let c = alike(zones).home("b").failover(policy).connect().await;
     let c = c.unwrap();
     let addr = b.stop().await;
@@ -540,14 +523,6 @@ async fn a_zone_is_found_without_its_name() {
     until_in(&c, "a").await;
 }
 
-async fn until_in(c: &Cluster, zone: &str) {
-    let start = std::time::Instant::now();
-    while c.get::<i32>("nothing").await.is_err() || c.zone() != zone {
-        assert!(start.elapsed() < Duration::from_secs(20), "in {}", c.zone());
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-}
-
 /// An update that failed on the way to the address where a server was: the one at
 /// its new address is asked to make up for it, if there is no other.
 #[tokio::test]
@@ -557,7 +532,7 @@ async fn an_update_lost_at_the_old_address_is_made_up_for_at_the_new() {
     let (new, _set) = line(a.addr()).await;
     let ns = NameServer::start(Records::Ports(vec![old.port()], 3600)).await;
     let dns = ns.dns().refresh(TICK).remove_after(NonZeroU32::MIN);
-    let c = alike(dns).failover(after_one(NEVER)).connect().await;
+    let c = alike(dns).failover(after_one(HOUR)).connect().await;
     let c = c.unwrap();
     c.set("k", "old").await.unwrap();
     set.send_replace(Line::Hung);

@@ -3,19 +3,15 @@
 
 mod common;
 
-use std::future::IntoFuture;
 use std::time::{Duration, Instant};
 
 use oxicache_client::{Batch, Bucket, Cluster, Error, Expiry, Failover, Lease, LeaseToken};
 use oxicache_wire::Op;
 
 use common::{
-    Asked, Line, after_one, alike, direct, each, find_key, line, lines, name_at, recorder, until,
-    zones,
+    Asked, HOUR, Line, TICK, after_one, alike, direct, each, find_key, home_after, line, lines,
+    name_at, recorder, until, until_gone, zones,
 };
-
-const HOUR: Duration = Duration::from_secs(3600);
-const TICK: Duration = Duration::from_millis(100);
 
 fn is_update(op: Op) -> bool {
     use Op::{Del, Expire, GetDel, Set, SetEx, SetXf};
@@ -259,57 +255,39 @@ async fn a_batch_without_updates_only_fails() {
 }
 
 /// A caller that gave up, as with a timeout, does not learn what became of its
-/// update: it is made up for all the same.
+/// update: it is made up for all the same. Nor does it matter where the call is
+/// dropped: in the last round, by a thread of no runtime.
 #[tokio::test]
 async fn an_update_that_nobody_waits_for_is_made_up_for_too() {
-    for is_batch in [false, true] {
+    for (is_batch, is_elsewhere) in [(false, false), (true, false), (false, true)] {
+        println!("batch: {is_batch}, elsewhere: {is_elsewhere}");
         let (_servers, addrs) = each(&["a", "a"]);
         let (vias, sets) = lines(&addrs).await;
         let c = alike(vias).failover(after_one(TICK)).connect().await;
         let c = c.unwrap();
         let key = find_key(|k| c.node_for(k) == name_at(addrs[0]));
         // An old copy that the next server would be left with.
-        direct(addrs[1]).await.set(&key, "old").await.unwrap();
+        let next = direct(addrs[1]).await;
+        next.set(&key, "old").await.unwrap();
         sets[0].send_replace(Line::Hung);
-        if is_batch {
-            let mut batch = Batch::new();
-            batch.set(&key, "new").unwrap();
-            let call = tokio::time::timeout(TICK, c.batch(batch));
-            call.await.map(drop).unwrap_err();
+        let (on, of) = (c.clone(), key.clone());
+        let mut call = Box::pin(async move {
+            if is_batch {
+                let mut batch = Batch::new();
+                batch.set(&of, "new").unwrap();
+                on.batch(batch).await.map(drop)
+            } else {
+                on.set(&of, "new").await
+            }
+        });
+        tokio::time::timeout(TICK, &mut call).await.unwrap_err();
+        if is_elsewhere {
+            std::thread::spawn(move || drop(call)).join().unwrap();
         } else {
-            let call = tokio::time::timeout(TICK, c.set(&key, "new").into_future());
-            call.await.unwrap_err();
+            drop(call);
         }
         sets[0].send_replace(Line::Cut);
-        let next = direct(addrs[1]).await;
-        let start = Instant::now();
-        while next.get::<String>(&key).await.unwrap().is_some() {
-            assert!(start.elapsed() < Duration::from_secs(10), "it is not told");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    }
-}
-
-/// Nor does it matter where the call is dropped: here, by a thread of no runtime.
-#[tokio::test]
-async fn an_update_dropped_outside_a_runtime_is_made_up_for() {
-    let (_servers, addrs) = each(&["a", "a"]);
-    let (vias, sets) = lines(&addrs).await;
-    let c = alike(vias).failover(after_one(TICK)).connect().await;
-    let c = c.unwrap();
-    let key = find_key(|k| c.node_for(k) == name_at(addrs[0]));
-    let next = direct(addrs[1]).await;
-    next.set(&key, "old").await.unwrap();
-    sets[0].send_replace(Line::Hung);
-    let (of, on) = (key.clone(), c.clone());
-    let mut call = Box::pin(async move { on.set(&of, "new").await });
-    tokio::time::timeout(TICK, &mut call).await.unwrap_err();
-    std::thread::spawn(move || drop(call)).join().unwrap();
-    sets[0].send_replace(Line::Cut);
-    let start = Instant::now();
-    while next.get::<String>(&key).await.unwrap().is_some() {
-        assert!(start.elapsed() < Duration::from_secs(10), "it is not told");
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        until_gone(&next, &key).await;
     }
 }
 
@@ -337,11 +315,8 @@ async fn an_update_lost_with_its_zone_is_made_up_for_in_the_next() {
     let (_servers, addrs) = each(&["a", "b"]);
     let (via, set) = line(addrs[0]).await;
     let of = zones(&[("a", &[via]), ("b", &addrs[1..])]);
-    let policy = Failover {
-        home_after: Duration::ZERO,
-        ..after_one(TICK)
-    };
-    let c = alike(of).failover(policy).connect().await.unwrap();
+    let to = alike(of).failover(home_after(Duration::ZERO));
+    let c = to.connect().await.unwrap();
     for op in [Op::Set, Op::Del, Op::GetDel, Op::Expire] {
         let next = direct(addrs[1]).await;
         next.set("k", "old").await.unwrap();
@@ -415,26 +390,19 @@ async fn a_request_sent_again_undoes_no_later_write() {
         // Fills the way, so that the rest stays with the client.
         let stuck = spawn_set("big", "x".repeat(16 << 20));
         sent().await;
+        let call = async {
+            match first {
+                "set" => c.set("k", "1").await,
+                "batch" => {
+                    let mut batch = Batch::new();
+                    batch.set("k", "1").unwrap();
+                    c.batch(batch).await.map(drop)
+                }
+                _ => c.getdel::<String>("k").await.map(drop),
+            }
+        };
         let limit = Duration::from_millis(50);
-        match first {
-            "set" => {
-                let given_up = tokio::time::timeout(limit, c.set("k", "1").into_future()).await;
-                given_up.map(drop).unwrap_err();
-            }
-            "batch" => {
-                let mut batch = Batch::new();
-                batch.set("k", "1").unwrap();
-                let given_up = tokio::time::timeout(limit, c.batch(batch)).await;
-                given_up.map(drop).unwrap_err();
-            }
-            _ => {
-                let call = c.getdel::<String>("k").into_future();
-                tokio::time::timeout(limit, call)
-                    .await
-                    .map(drop)
-                    .unwrap_err();
-            }
-        }
+        tokio::time::timeout(limit, call).await.unwrap_err();
         let second = spawn_set("k", "2".into());
         sent().await;
         set.send_replace(Line::Up);

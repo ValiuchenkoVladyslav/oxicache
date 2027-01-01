@@ -6,8 +6,9 @@ use oxicache_client::{Batch, Cluster, Error};
 use oxicache_server::{Running, Server};
 use oxicache_wire::Status;
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncWriteExt;
 
-use common::{any, cache, frame, listen, opts, read_request, refused, who};
+use common::{any, cache, frame, greet, opts, read_request, refused, scripted};
 
 async fn start() -> (Running, Cluster) {
     let server = Server::bind(any(), cache(64, 2), opts()).unwrap().start();
@@ -287,50 +288,30 @@ async fn too_many_items_are_refused_before_sending() {
 /// reported as a count mismatch, not a panic.
 #[tokio::test]
 async fn wrong_count_from_server_is_an_error() {
-    use tokio::io::AsyncWriteExt;
-    async fn scripted(reply: Vec<u8>) -> (std::net::SocketAddr, Scripted) {
-        let (listener, addr) = listen().await;
-        let (hold, held) = tokio::sync::oneshot::channel::<()>();
-        let task = tokio::spawn(async move {
-            let (mut s, _) = listener.accept().await.unwrap();
-            // Accept AUTH and the opening PING, then answer the request with the script.
-            for reply in [who(addr), frame(Status::Ok, b""), reply] {
-                read_request(&mut s).await.unwrap();
-                s.write_all(&reply).await.unwrap();
-            }
-            let _ = held.await;
-        });
-        (addr, Scripted { hold, task })
-    }
-    struct Scripted {
-        hold: tokio::sync::oneshot::Sender<()>,
-        task: tokio::task::JoinHandle<()>,
-    }
-    impl Scripted {
-        async fn finish(self) {
-            drop(self.hold);
-            self.task.await.unwrap();
-        }
-    }
-    // Zero answers for two items.
-    let reply = frame(Status::Ok, &0u32.to_le_bytes());
-    let (addr, fake) = scripted(reply).await;
-    let c = Cluster::connect([addr], "t").await.unwrap();
-    let mut b = Batch::new();
-    b.get::<String>("a");
-    b.del("b");
-    let err = c.batch(b).await.unwrap_err();
-    assert_eq!(err.to_string(), "server answered 0 items for a batch of 2");
-    fake.finish().await;
-    // One answer for two items.
+    let none = 0u32.to_le_bytes().to_vec();
     let one = [&1u32.to_le_bytes()[..], &frame(Status::Ok, b"")].concat();
-    let reply = frame(Status::Ok, &one);
-    let (addr, fake) = scripted(reply).await;
-    let c = Cluster::connect([addr], "t").await.unwrap();
-    let mut b = Batch::new();
-    b.del("a");
-    b.del("b");
-    let err = c.batch(b).await.unwrap_err();
-    assert_eq!(err.to_string(), "server answered 1 items for a batch of 2");
-    fake.finish().await;
+    for (n, answers) in [(0, none), (1, one)] {
+        let addr = scripted(move |mut socket| {
+            let reply = frame(Status::Ok, &answers);
+            async move {
+                greet(&mut socket).await;
+                read_request(&mut socket).await.unwrap();
+                socket.write_all(&reply).await.unwrap();
+                // It is asked again for the DEL, and hangs up.
+                let _ = read_request(&mut socket).await;
+            }
+        })
+        .await;
+        let c = Cluster::connect([addr], "t").await.unwrap();
+        let mut b = Batch::new();
+        if n == 0 {
+            b.get::<String>("a");
+        } else {
+            b.del("a");
+        }
+        b.del("b");
+        let err = c.batch(b).await.unwrap_err();
+        let why = format!("server answered {n} items for a batch of 2");
+        assert_eq!(err.to_string(), why);
+    }
 }
